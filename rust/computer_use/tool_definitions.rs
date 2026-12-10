@@ -104,15 +104,15 @@ pub const TEACH_TOOL_NAMES: [&str; 3] = ["request_teach_access", "teach_step", "
 const COORD_PIXELS_X: &str = "Horizontal pixel position read directly from the most recent screenshot image, measured from the left edge. The server handles all scaling.";
 /// `COORD_DESC.normalized_0_100.x` (`tools.ts:26`).
 const COORD_NORM_X: &str = "Horizontal position as a percentage of screen width, 0.0–100.0 (0 = left edge, 100 = right edge).";
-/// `COORD_DESC.pixels.y` (`tools.ts:23`) — dead in legacy, kept only so the
-/// port can prove it stays unemitted. See
-/// [`vertical_coordinate_text_is_never_emitted`]. Test-only because production
-/// code must never reach it.
-#[cfg(test)]
-const COORD_PIXELS_Y: &str = "Vertical pixel position read directly from the most recent screenshot image, measured from the top edge. The server handles all scaling.";
-/// `COORD_DESC.normalized_0_100.y` (`tools.ts:27`) — dead in legacy.
-#[cfg(test)]
-const COORD_NORM_Y: &str = "Vertical position as a percentage of screen height, 0.0–100.0 (0 = top edge, 100 = bottom edge).";
+
+
+
+
+
+                                                                                                                                                                        
+
+
+                                                                                                                              
 
 /// `FRONTMOST_GATE_DESC` (`tools.ts:31-32`) — the sentence appended to every
 /// action-taking tool.
@@ -819,682 +819,682 @@ fn sha256_hex(text: &str) -> String {
     })
 }
 
-#[cfg(test)]
-mod golden {
-    /// `<coordinateMode>|<screenshotFiltering>|<teachMode>|<apps>` →
-    /// SHA-256 of the canonical serialization of `buildComputerUseTools`'s
-    /// return value, produced by `bun .tmp-laneCU-probe/emit.ts` against
-    /// `packages/@ant/computer-use-mcp/src/tools.ts`.
-    ///
-    /// All 2 × 2 × 2 × 3 = 24 combinations are enumerated. `apps` is
-    /// `absent` / `empty` / `list` (`["Slack","Calendar"]`).
-    pub const COMBOS: &[(&str, &str)] = &[
-        (
-            "pixels|native|plain|absent",
-            "55e51c3ae056da79a0299e355402c3f636e7f9053b9382637f9163bd41b5522a",
-        ),
-        (
-            "pixels|native|plain|empty",
-            "55e51c3ae056da79a0299e355402c3f636e7f9053b9382637f9163bd41b5522a",
-        ),
-        (
-            "pixels|native|plain|list",
-            "517b7b119ef73b699a17f71cca4fa77262fede9e09073b86370d437e8f7e8f04",
-        ),
-        (
-            "pixels|native|teach|absent",
-            "ae97e77ff0ca5acc5c36ea50cb7867f833938dac04b878dfc394cd8614292460",
-        ),
-        (
-            "pixels|native|teach|empty",
-            "ae97e77ff0ca5acc5c36ea50cb7867f833938dac04b878dfc394cd8614292460",
-        ),
-        (
-            "pixels|native|teach|list",
-            "f883a68a6b3aabf09688840bfc4a44253a1bc8cab497bac80e135efa76aa54bf",
-        ),
-        (
-            "pixels|none|plain|absent",
-            "a803f5cf856e689231bebabfb89570d184fac427ecb4617b5ba18b2a88c6ba1b",
-        ),
-        (
-            "pixels|none|plain|empty",
-            "a803f5cf856e689231bebabfb89570d184fac427ecb4617b5ba18b2a88c6ba1b",
-        ),
-        (
-            "pixels|none|plain|list",
-            "4e4dc0ed5df7ab49e2df7fcd47703cab73440934d25ae70b46284524d3904a59",
-        ),
-        (
-            "pixels|none|teach|absent",
-            "9e899fc9f69ebe2c3e5094d9197cd489331610b212491e78ff640e917680ad31",
-        ),
-        (
-            "pixels|none|teach|empty",
-            "9e899fc9f69ebe2c3e5094d9197cd489331610b212491e78ff640e917680ad31",
-        ),
-        (
-            "pixels|none|teach|list",
-            "49093f01f5d76ff5ab459f4d5293f849bf348c6c0b6f4b449807aef3d75d5827",
-        ),
-        (
-            "normalized_0_100|native|plain|absent",
-            "0b9129aa37481ce8ac7bf1e1283d97f8bcb7e1ed4ad4aedb7cd102105685470f",
-        ),
-        (
-            "normalized_0_100|native|plain|empty",
-            "0b9129aa37481ce8ac7bf1e1283d97f8bcb7e1ed4ad4aedb7cd102105685470f",
-        ),
-        (
-            "normalized_0_100|native|plain|list",
-            "a632f405986024e1a73b504627118006f9033a6c3feac99a69749c23d4158e0b",
-        ),
-        (
-            "normalized_0_100|native|teach|absent",
-            "2d4755e8b98cac0cad164cc92c51f8ed073508b184ae8741cf3b736f0d22f206",
-        ),
-        (
-            "normalized_0_100|native|teach|empty",
-            "2d4755e8b98cac0cad164cc92c51f8ed073508b184ae8741cf3b736f0d22f206",
-        ),
-        (
-            "normalized_0_100|native|teach|list",
-            "9a223565b2c48096de6f5e83bbfb91bb2c7e0ca3a9c6e564f650ee065191512f",
-        ),
-        (
-            "normalized_0_100|none|plain|absent",
-            "1cfa6f4b50dbb7c2f5292900ddc7f71bac2b04051641d11221900c81ce0c7c37",
-        ),
-        (
-            "normalized_0_100|none|plain|empty",
-            "1cfa6f4b50dbb7c2f5292900ddc7f71bac2b04051641d11221900c81ce0c7c37",
-        ),
-        (
-            "normalized_0_100|none|plain|list",
-            "f1752b9d2f243a89b49ff9e9f17dbc6e35752a4cf1ef9282b0d233a8e341131d",
-        ),
-        (
-            "normalized_0_100|none|teach|absent",
-            "3c9bc1dd487d3d170956ffe085342edbbf20dfeb8b14b6955721866ab4204c2d",
-        ),
-        (
-            "normalized_0_100|none|teach|empty",
-            "3c9bc1dd487d3d170956ffe085342edbbf20dfeb8b14b6955721866ab4204c2d",
-        ),
-        (
-            "normalized_0_100|none|teach|list",
-            "62dcca5d60d1c39fbad5ace76a5b1a9e705958e227f683058fc9b1756b9f2f0b",
-        ),
-    ];
 
-    /// Per-tool canonical SHA-256 for `pixels|native|plain|absent`, so a
-    /// mismatch names the offending tool instead of just the whole array.
-    pub const PER_TOOL: &[(&str, &str)] = &[
-        (
-            "request_access",
-            "409c476ef4f4af6736a0da569c86a63050df48d92578a759cf25ca3d70af2726",
-        ),
-        (
-            "screenshot",
-            "d7b99a585df8ffecc5567a123a8fbcec27d10ad77c808dc7b2e41c378bf0ff3f",
-        ),
-        (
-            "zoom",
-            "944ba6f46c85353795c8c1d2add5c3f915616ed6413b7c92328fd8f0431529e9",
-        ),
-        (
-            "left_click",
-            "9386625ee044c6229074ebb0e7a7ac16d0361bc31b352d5fa52855f516991687",
-        ),
-        (
-            "double_click",
-            "ebc4c0fbd8e17a8929823b08d25fe62d0a5f10aca73b35824a21194369004f41",
-        ),
-        (
-            "triple_click",
-            "9685794f99d5774e24bb5e5131ba72895de0c91046b4264e849dea5cbb9e2b21",
-        ),
-        (
-            "right_click",
-            "7a4b4a339c9ce051dab32eea399bbd4b775dd0cbbdcab3db7e4d9f622063eea7",
-        ),
-        (
-            "middle_click",
-            "980e6a8db8c399a6f8bea056b3532a62b1c111a39005a3d39cc20ab4c1d56bff",
-        ),
-        (
-            "type",
-            "77ca688e28e885d8e0e246e449e164c9a6d38648cedac56e29dd85cea737dfa3",
-        ),
-        (
-            "key",
-            "096c5134bf1b153a71e003b04bd0f8a229a293cb22b208e21529fbe9fe3478d8",
-        ),
-        (
-            "scroll",
-            "0d9cab0de0ae2b4b2de617b085561c2a9c95d63b1d5445d961e76148fc283fee",
-        ),
-        (
-            "left_click_drag",
-            "8a561e5a63b4ba5c764983df2ce28f75188fc8d69ae5c58e7d13e4591a0e6282",
-        ),
-        (
-            "mouse_move",
-            "846688be314d1eb8341c191b4ee1d8bcce7d598bd00ebf61f05e1f676d5ca0f2",
-        ),
-        (
-            "open_application",
-            "15ebefb61cfff26de596418e1a8893797c4658dcc16e7b8bc8abbf1721a6b6a3",
-        ),
-        (
-            "switch_display",
-            "d97f770f6970fa1c2b0eca51d317b2f1033382c00b88001757caeebdca4d650b",
-        ),
-        (
-            "list_granted_applications",
-            "41d2f76cb8b129a9dfc1948a19af14bdde24d564035c767e5e6e9bbde5962a47",
-        ),
-        (
-            "read_clipboard",
-            "7aa676993927b6faf17a2ca50597578d53215fe348d76b74f9bbe1563fab4b20",
-        ),
-        (
-            "write_clipboard",
-            "f16849424370484622d414abcb255a3ce09fb0d37e091320a01d0086a8694753",
-        ),
-        (
-            "wait",
-            "6d2e34cd4a4475ff700a60f6caf15451def765d5c9cdbe69b253f3d52507e5ae",
-        ),
-        (
-            "cursor_position",
-            "a9fda5025c15c89f7c8f57f6126dc14ad4487834cb2cc00e0d7ae63933138f5e",
-        ),
-        (
-            "hold_key",
-            "c20d87a1afd682c88db8b57f6b5f898f89f2b4b1ecc7916c96a4bb6d5636dbd2",
-        ),
-        (
-            "left_mouse_down",
-            "675502c867e1cb7625a097bbb2b67992bd1fcb6701ad7a442561ab0f2875c04e",
-        ),
-        (
-            "left_mouse_up",
-            "471909112fa482496e37a850abf0b82bc4fd2ea0654296c5baf3b6578901bf27",
-        ),
-        (
-            "computer_batch",
-            "81f0f716178e1081ba1067604fe93877c3100e3663a295489ffffee2000d574c",
-        ),
-    ];
 
-    /// Legacy's property key order for all 27 definitions, so the count check
-    /// below never falls back to a guess for the teach trio.
-    pub const ALL_LEGACY_PROPERTY_ORDER: &[(&str, &str)] = &[
-        (
-            "request_access",
-            "apps,reason,clipboardRead,clipboardWrite,systemKeyCombos",
-        ),
-        ("screenshot", "save_to_disk"),
-        ("zoom", "region,save_to_disk"),
-        ("left_click", "coordinate,text"),
-        ("double_click", "coordinate,text"),
-        ("triple_click", "coordinate,text"),
-        ("right_click", "coordinate,text"),
-        ("middle_click", "coordinate,text"),
-        ("type", "text"),
-        ("key", "text,repeat"),
-        ("scroll", "coordinate,scroll_direction,scroll_amount"),
-        ("left_click_drag", "coordinate,start_coordinate"),
-        ("mouse_move", "coordinate"),
-        ("open_application", "app"),
-        ("switch_display", "display"),
-        ("list_granted_applications", ""),
-        ("read_clipboard", ""),
-        ("write_clipboard", "text"),
-        ("wait", "duration"),
-        ("cursor_position", ""),
-        ("hold_key", "text,duration"),
-        ("left_mouse_down", ""),
-        ("left_mouse_up", ""),
-        ("computer_batch", "actions"),
-        ("request_teach_access", "apps,reason"),
-        ("teach_step", "explanation,next_preview,anchor,actions"),
-        ("teach_batch", "steps"),
-    ];
 
-    /// Tools whose whole-object serialization changes with `coordinateMode`.
-    /// Measured off legacy (`bun .tmp-laneCU-probe/sets.ts`), not inferred.
-    pub const COORD_VARYING_TOOLS: &[&str] = &[
-        "left_click",
-        "double_click",
-        "triple_click",
-        "right_click",
-        "middle_click",
-        "scroll",
-        "left_click_drag",
-        "mouse_move",
-        "teach_step",
-        "teach_batch",
-    ];
 
-    /// Tools whose description contains `FRONTMOST_GATE_DESC` (legacy count: 14).
-    pub const FRONTMOST_GATED_TOOLS: &[&str] = &[
-        "left_click",
-        "double_click",
-        "triple_click",
-        "right_click",
-        "middle_click",
-        "type",
-        "key",
-        "scroll",
-        "left_click_drag",
-        "mouse_move",
-        "hold_key",
-        "left_mouse_down",
-        "left_mouse_up",
-        "computer_batch",
-    ];
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn caps(filtering: ScreenshotFiltering, platform: CuPlatform, teach: bool) -> ToolCapabilities {
-        ToolCapabilities::new(filtering, platform, teach)
-    }
 
-    /// The legacy call shape for one golden label.
-    fn build_for(label: &str) -> Vec<ToolDefinition> {
-        let mut parts = label.split('|');
-        let (mode, filtering, teach, apps) = (
-            parts.next().unwrap(),
-            parts.next().unwrap(),
-            parts.next().unwrap(),
-            parts.next().unwrap(),
-        );
-        assert!(parts.next().is_none(), "unparsed label {label}");
-        let mode = match mode {
-            "pixels" => CoordinateMode::Pixels,
-            "normalized_0_100" => CoordinateMode::Normalized0100,
-            other => panic!("unknown coordinate mode {other}"),
-        };
-        let filtering = match filtering {
-            // The Windows-only build only ever emits the unfiltered text;
-            // darwin's `native` golden rows are skipped by the golden test
-            // (see `golden_matches_legacy_for_every_combination`).
-            "native" | "none" => ScreenshotFiltering::None,
-            other => panic!("unknown filtering {other}"),
-        };
-        let list: Vec<String> = match apps {
-            "absent" => {
-                return build_computer_use_tools(
-                    &caps(filtering, CuPlatform::Windows, teach == "teach"),
-                    mode,
-                    None,
-                );
-            }
-            "empty" => vec![],
-            "list" => vec!["Slack".into(), "Calendar".into()],
-            other => panic!("unknown apps arm {other}"),
-        };
-        build_computer_use_tools(
-            &caps(filtering, CuPlatform::Windows, teach == "teach"),
-            mode,
-            Some(&list),
-        )
-    }
 
-    #[test]
-    fn golden_matches_legacy_for_every_combination() {
-        let mut mismatches = 0;
-        let mut skipped = 0;
-        for (label, expected) in golden::COMBOS {
-            // Windows-only build: darwin's `native` screenshot text cannot be
-            // produced here; those rows are recorded, not asserted.
-            if label.contains("|native|") {
-                skipped += 1;
-                continue;
-            }
-            let got = sha256_hex(&canonical(&to_mcp_json(&build_for(label))));
-            if got != *expected {
-                mismatches += 1;
-                eprintln!("{label}\n  legacy {expected}\n  rust   {got}");
-            }
-        }
-        assert_eq!(
-            mismatches,
-            0,
-            "{} of {} combinations diverge from legacy",
-            mismatches,
-            golden::COMBOS.len()
-        );
-        // The 12 darwin `native` combinations are skipped on Windows.
-        assert_eq!(skipped, 12);
-        // The golden's own coverage claim, restated so a silent edit to the
-        // table cannot reduce it below "all combinations".
-        assert_eq!(golden::COMBOS.len(), 24);
-    }
 
-    #[test]
-    fn golden_matches_legacy_per_tool() {
-        let built = build_for("pixels|none|plain|absent");
-        assert_eq!(built.len(), golden::PER_TOOL.len());
-        let mut diverging: Vec<&str> = vec![];
-        for (tool, expected) in golden::PER_TOOL {
-            let found = built
-                .iter()
-                .find(|t| &t.name == tool)
-                .unwrap_or_else(|| panic!("legacy defines {tool}, the port does not"));
-            // The golden hashed a single Tool OBJECT, so compare the element,
-            // not the one-entry array around it.
-            let wire = to_mcp_json(std::slice::from_ref(found));
-            let got = sha256_hex(&canonical(&wire[0]));
-            if got != *expected {
-                diverging.push(tool);
-                eprintln!("{tool}\n  legacy {expected}\n  rust   {got}");
-            }
-        }
-        // Windows-only build: `screenshotFiltering` is always "none", so the
-        // single diverging tool is `screenshot`, whose darwin golden carries
-        // the compositor-filtered wording. Everything else must match legacy.
-        assert_eq!(diverging, vec!["screenshot"]);
-    }
 
-    #[test]
-    fn names_and_order_match_legacy_exactly() {
-        let built = build_for("pixels|native|plain|absent");
-        let names: Vec<&str> = built.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, TOOL_NAMES.to_vec());
-        let taught = build_for("pixels|native|teach|absent");
-        let taught_names: Vec<&str> = taught.iter().map(|t| t.name.as_str()).collect();
-        let mut expected = TOOL_NAMES.to_vec();
-        expected.extend(TEACH_TOOL_NAMES);
-        assert_eq!(taught_names, expected);
-        assert_eq!(taught.len(), TEACH_TOOL_COUNT);
-    }
 
-    #[test]
-    fn teach_mode_never_perturbs_the_first_24() {
-        for label in [
-            "pixels|native|plain|absent",
-            "normalized_0_100|none|plain|list",
-        ] {
-            let plain = build_for(label);
-            let taught = build_for(&label.replace("|plain|", "|teach|"));
-            assert_eq!(plain, &taught[..TOOL_COUNT], "{label}");
-        }
-    }
 
-    #[test]
-    fn platform_never_changes_the_output() {
-        for mode in [CoordinateMode::Pixels, CoordinateMode::Normalized0100] {
-            let list: Vec<String> = vec!["Slack".into(), "Calendar".into()];
-            let a = sha256_hex(&canonical(&to_mcp_json(&build_computer_use_tools(
-                &caps(ScreenshotFiltering::None, CuPlatform::Windows, true),
-                mode,
-                Some(&list),
-            ))));
-            assert!(!a.is_empty());
-        }
-    }
 
-    #[test]
-    fn coordinate_mode_changes_exactly_the_measured_tools() {
-        let pixels = build_for("pixels|native|teach|absent");
-        let norm = build_for("normalized_0_100|native|teach|absent");
-        assert_eq!(pixels.len(), norm.len());
-        let mut changed: Vec<&str> = vec![];
-        for (p, n) in pixels.iter().zip(norm.iter()) {
-            assert_eq!(p.name, n.name);
-            let one = |t: &ToolDefinition| canonical(&to_mcp_json(std::slice::from_ref(t)));
-            if one(p) != one(n) {
-                changed.push(p.name.as_str());
-            }
-        }
-        assert_eq!(changed, golden::COORD_VARYING_TOOLS.to_vec());
-        // The "model sees one convention" invariant: the other arm's sentence
-        // appears nowhere.
-        let norm_text = canonical(&to_mcp_json(&norm));
-        assert!(!norm_text.contains(COORD_PIXELS_X));
-        assert!(!canonical(&to_mcp_json(&pixels)).contains(COORD_NORM_X));
-    }
 
-    #[test]
-    fn vertical_coordinate_text_is_never_emitted() {
-        // Dead data in legacy: every consumer reads `coord.x`. Pinning it here
-        // means a future edit cannot start describing a Y space the host never
-        // scales against.
-        for label in golden::COMBOS {
-            let text = canonical(&to_mcp_json(&build_for(label.0)));
-            assert!(!text.contains(COORD_PIXELS_Y), "{}", label.0);
-            assert!(!text.contains(COORD_NORM_Y), "{}", label.0);
-        }
-    }
 
-    #[test]
-    fn screenshot_description_is_the_unfiltered_wording_on_windows() {
-        let none = build_for("pixels|none|plain|absent");
-        let shot = |tools: &[ToolDefinition]| {
-            tools
-                .iter()
-                .find(|t| t.name == "screenshot")
-                .unwrap()
-                .description
-                .clone()
-        };
-        let u = shot(&none);
-        assert!(u.contains("On this platform, screenshots are NOT filtered"));
-        assert!(!u.contains("compositor level"));
-        let tail = " Returns an error if the allowlist is empty. The returned image is what subsequent click coordinates are relative to.";
-        assert!(u.ends_with(tail));
-    }
 
-    #[test]
-    fn installed_apps_hint_reaches_both_access_tools_and_empty_is_absent() {
-        let with = build_for("pixels|native|teach|list");
-        let without = build_for("pixels|native|teach|absent");
-        let empty = build_for("pixels|native|teach|empty");
-        assert_eq!(
-            sha256_hex(&canonical(&to_mcp_json(&empty))),
-            sha256_hex(&canonical(&to_mcp_json(&without))),
-            "an empty name list must behave exactly like omission"
-        );
-        let apps_desc = |tools: &[ToolDefinition], name: &str| {
-            tools
-                .iter()
-                .find(|t| t.name == name)
-                .unwrap()
-                .input_schema["properties"]["apps"]["description"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        };
-        for name in ["request_access", "request_teach_access"] {
-            let a = apps_desc(&with, name);
-            let b = apps_desc(&without, name);
-            assert!(
-                a.ends_with(" Available applications on this machine: Slack, Calendar."),
-                "{name}: {a}"
-            );
-            assert!(b.ends_with("installed apps."), "{name}: {b}");
-            assert_eq!(
-                a,
-                format!("{b} Available applications on this machine: Slack, Calendar.")
-            );
-        }
-        // No other tool mentions the enumeration.
-        for t in &with {
-            if t.name != "request_access" && t.name != "request_teach_access" {
-                let text = canonical(&to_mcp_json(std::slice::from_ref(t)));
-                assert!(!text.contains("on this machine"), "{}", t.name);
-            }
-        }
-    }
 
-    #[test]
-    fn frontmost_gate_sits_on_exactly_the_measured_tools() {
-        let built = build_for("pixels|native|teach|absent");
-        let gated: Vec<&str> = built
-            .iter()
-            .filter(|t| t.description.contains(FRONTMOST_GATE_DESC))
-            .map(|t| t.name.as_str())
-            .collect();
-        assert_eq!(gated, golden::FRONTMOST_GATED_TOOLS.to_vec());
-    }
 
-    #[test]
-    fn batch_action_enum_is_shared_by_all_three_arrays() {
-        let built = build_for("pixels|native|teach|absent");
-        let at = |tool: &str, path: &[&str]| -> Vec<String> {
-            let t = built.iter().find(|x| x.name == tool).unwrap();
-            let mut v = &t.input_schema;
-            for key in path {
-                v = &v[key];
-            }
-            v.as_array()
-                .unwrap_or_else(|| panic!("{tool} {} is not an array", path.join(".")))
-                .iter()
-                .map(|s| s.as_str().unwrap().to_owned())
-                .collect()
-        };
-        let batch = at(
-            "computer_batch",
-            &[
-                "properties",
-                "actions",
-                "items",
-                "properties",
-                "action",
-                "enum",
-            ],
-        );
-        let step = at(
-            "teach_step",
-            &[
-                "properties",
-                "actions",
-                "items",
-                "properties",
-                "action",
-                "enum",
-            ],
-        );
-        let teach_batch = at(
-            "teach_batch",
-            &[
-                "properties",
-                "steps",
-                "items",
-                "properties",
-                "actions",
-                "items",
-                "properties",
-                "action",
-                "enum",
-            ],
-        );
-        assert_eq!(batch.len(), 16);
-        assert_eq!(batch, step);
-        assert_eq!(batch, teach_batch);
-        // The enum must cover the click/move tools it can stand in for.
-        for name in ["left_click", "type", "key", "screenshot", "wait"] {
-            assert!(batch.contains(&name.to_string()), "missing {name}");
-        }
-        assert!(!batch.contains(&"request_access".to_string()));
-    }
 
-    #[test]
-    fn every_definition_is_a_wellformed_object_schema() {
-        let built = build_for("normalized_0_100|none|teach|list");
-        assert_eq!(built.len(), TEACH_TOOL_COUNT);
-        for t in &built {
-            assert!(!t.name.is_empty() && !t.description.is_empty());
-            assert_eq!(t.input_schema["type"], "object", "{}", t.name);
-            assert!(t.input_schema["properties"].is_object(), "{}", t.name);
-            assert!(t.input_schema["required"].is_array(), "{}", t.name);
-            assert!(!t.defer_loading);
-            assert_eq!(
-                t.input_schema["properties"].as_object().unwrap().len(),
-                property_count(&t.name)
-            );
-        }
-    }
 
-    #[test]
-    fn wire_shape_uses_mcp_field_names() {
-        let built = build_for("pixels|native|plain|absent");
-        let wire = to_mcp_json(&built);
-        let first = &wire[0];
-        let keys: Vec<&str> = first
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(|s| s.as_str())
-            .collect();
-        // Legacy's literal object order; `serde_json/preserve_order` keeps it.
-        assert_eq!(keys, ["name", "description", "inputSchema"]);
-        assert_eq!(first["inputSchema"]["type"], "object");
-        assert_eq!(wire.as_array().unwrap().len(), TOOL_COUNT);
-    }
 
-    #[test]
-    fn legacy_property_order_matches_with_preserve_order() {
-        // The table records each legacy definition's top-level `properties`
-        // insertion order. With `serde_json/preserve_order` enabled this is now
-        // directly comparable, not merely a record of a gap: request_access,
-        // key, scroll and hold_key are the four whose order is not code-unit
-        // sorted, so a regression to a sorted map fails here.
-        assert_eq!(golden::ALL_LEGACY_PROPERTY_ORDER.len(), TEACH_TOOL_COUNT);
-        let built = build_for("pixels|native|teach|absent");
-        for (name, order) in golden::ALL_LEGACY_PROPERTY_ORDER {
-            let t = built
-                .iter()
-                .find(|x| &x.name == name)
-                .unwrap_or_else(|| panic!("legacy defines {name}, the port does not"));
-            let mine: Vec<&str> = t.input_schema["properties"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect();
-            let theirs: Vec<&str> = order.split(',').filter(|s| !s.is_empty()).collect();
-            assert_eq!(mine, theirs, "property order diverged for {name}");
-        }
-    }
 
-    /// Property counts read off legacy, for the shape check above. Every
-    /// definition appears in the table, so there is no fallback arm.
-    fn property_count(name: &str) -> usize {
-        let (_, order) = golden::ALL_LEGACY_PROPERTY_ORDER
-            .iter()
-            .find(|(n, _)| *n == name)
-            .unwrap_or_else(|| panic!("no legacy property record for {name}"));
-        order.split(',').filter(|s| !s.is_empty()).count()
-    }
 
-    #[test]
-    fn description_constants_are_reproduced_verbatim_where_used() {
-        // Guards against a reflowed string literal silently changing the
-        // model-facing text; these three sentences are load-bearing contracts
-        // with the host's scaleCoord and with the approval dialog.
-        let built = build_for("pixels|native|plain|absent");
-        let by = |n: &str| {
-            built
-                .iter()
-                .find(|t| t.name == n)
-                .unwrap()
-                .description
-                .clone()
-        };
-        assert!(by("left_click").ends_with(FRONTMOST_GATE_DESC));
-        assert_eq!(
-            by("left_click"),
-            format!("Left-click at the given coordinates. {FRONTMOST_GATE_DESC}")
-        );
-        assert!(by("type").contains("For keyboard shortcuts use `key` instead."));
-        assert!(by("open_application").contains("call request_access first."));
-        assert!(by("switch_display").contains("Pass \"auto\" to return"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -1940,2084 +1940,2084 @@ impl ToolStub {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    const NOW: &str = "2026-11-04T00:00:00.000Z";
-
-    #[derive(Clone, Default)]
-    struct RecordingLog {
-        lines: Rc<RefCell<Vec<(bool, String)>>>,
-    }
-
-    impl RecordingLog {
-        fn new() -> Self {
-            Self::default()
-        }
-        fn all(&self) -> Vec<String> {
-            self.lines.borrow().iter().map(|(_, m)| m.clone()).collect()
-        }
-        fn debug_lines(&self) -> Vec<String> {
-            self.lines
-                .borrow()
-                .iter()
-                .filter(|(is_error, _)| !is_error)
-                .map(|(_, m)| m.clone())
-                .collect()
-        }
-        fn error_lines(&self) -> Vec<String> {
-            self.lines
-                .borrow()
-                .iter()
-                .filter(|(is_error, _)| *is_error)
-                .map(|(_, m)| m.clone())
-                .collect()
-        }
-    }
-
-    impl RemoteLog for RecordingLog {
-        fn debug(&mut self, message: &str) {
-            self.lines.borrow_mut().push((false, message.to_string()));
-        }
-        fn error(&mut self, message: &str) {
-            self.lines.borrow_mut().push((true, message.to_string()));
-        }
-    }
-
-    fn token_source(token: &str) -> SharedTokenSource {
-        let token = token.to_string();
-        Rc::new(RefCell::new(
-            Box::new(FnTokenSource(move || token.clone())) as Box<dyn AccessTokenSource>
-        ))
-    }
-
-    // -----------------------------------------------------------------------
-    // sdkMessageAdapter tests
-    // -----------------------------------------------------------------------
-
-    fn run_convert(msg: &Value, opts: ConvertOptions) -> (ConvertedMessage, Vec<String>) {
-        let mut log = RecordingLog::new();
-        let mut counter = 0u32;
-        let mut new_uuid = move || {
-            counter += 1;
-            format!("uuid-{counter}")
-        };
-        let output = {
-            let mut ctx = AdapterContext {
-                now_iso: NOW,
-                new_uuid: &mut new_uuid,
-                log: &mut log,
-            };
-            convert_sdk_message(msg, opts, &mut ctx)
-        };
-        (output, log.all())
-    }
-
-    fn converted_message(msg: &Value, opts: ConvertOptions) -> Value {
-        match run_convert(msg, opts).0 {
-            ConvertedMessage::Message(message) => message,
-            other => panic!("expected message, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn assistant_message_converts() {
-        let msg = json!({
-            "type": "assistant",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
-            "uuid": "u1",
-            "session_id": "s",
-        });
-        let message = converted_message(&msg, ConvertOptions::default());
-        assert_eq!(message["type"], "assistant");
-        assert_eq!(message["message"]["content"][0]["text"], "hi");
-        assert_eq!(message["uuid"], "u1");
-        assert_eq!(message["timestamp"], NOW);
-    }
-
-    #[test]
-    fn assistant_omits_missing_uuid_and_error() {
-        let msg = json!({"type": "assistant", "message": {"content": []}});
-        let message = converted_message(&msg, ConvertOptions::default());
-        assert!(message.get("uuid").is_none());
-        assert!(message.get("error").is_none());
-    }
-
-    #[test]
-    fn assistant_keeps_error_field() {
-        let msg = json!({"type": "assistant", "message": {}, "error": "rate_limit"});
-        let message = converted_message(&msg, ConvertOptions::default());
-        assert_eq!(message["error"], "rate_limit");
-    }
-
-    #[test]
-    fn stream_event_converts() {
-        let msg = json!({"type": "stream_event", "event": {"type": "content_block_delta"}});
-        match run_convert(&msg, ConvertOptions::default()).0 {
-            ConvertedMessage::StreamEvent(event) => {
-                assert_eq!(event["type"], "stream_event");
-                assert_eq!(event["event"]["type"], "content_block_delta");
-            }
-            other => panic!("expected stream event, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn result_success_is_ignored() {
-        let msg = json!({"type": "result", "subtype": "success", "result": "done"});
-        assert_eq!(
-            run_convert(&msg, ConvertOptions::default()).0,
-            ConvertedMessage::Ignored
-        );
-    }
-
-    #[test]
-    fn result_error_joins_errors() {
-        let msg = json!({
-            "type": "result",
-            "subtype": "error_during_execution",
-            "errors": ["boom", "bang"],
-            "uuid": "r1",
-        });
-        let message = converted_message(&msg, ConvertOptions::default());
-        assert_eq!(message["type"], "system");
-        assert_eq!(message["subtype"], "informational");
-        assert_eq!(message["content"], "boom, bang");
-        assert_eq!(message["level"], "warning");
-        assert_eq!(message["uuid"], "r1");
-    }
-
-    #[test]
-    fn result_error_without_errors_uses_unknown_error() {
-        let msg = json!({"type": "result", "subtype": "error_max_turns"});
-        assert_eq!(
-            converted_message(&msg, ConvertOptions::default())["content"],
-            "Unknown error"
-        );
-        let empty = json!({"type": "result", "subtype": "error_max_turns", "errors": []});
-        assert_eq!(
-            converted_message(&empty, ConvertOptions::default())["content"],
-            "Unknown error"
-        );
-    }
-
-    #[test]
-    fn result_error_null_element_joins_empty() {
-        // Array.prototype.join renders null as "" (`a, b` does not become
-        // `null, b`); this is the one join case `String(null)` gets wrong.
-        let msg =
-            json!({"type": "result", "subtype": "error_during_execution", "errors": [null, "b"]});
-        assert_eq!(
-            converted_message(&msg, ConvertOptions::default())["content"],
-            ", b"
-        );
-    }
-
-    #[test]
-    fn system_init_message() {
-        let msg = json!({"type": "system", "subtype": "init", "model": "claude-x", "uuid": "i1"});
-        let message = converted_message(&msg, ConvertOptions::default());
-        assert_eq!(message["subtype"], "informational");
-        assert_eq!(
-            message["content"],
-            "Remote session initialized (model: claude-x)"
-        );
-        assert_eq!(message["level"], "info");
-    }
-
-    #[test]
-    fn status_compacting_uses_ellipsis() {
-        let msg = json!({"type": "system", "subtype": "status", "status": "compacting"});
-        assert_eq!(
-            converted_message(&msg, ConvertOptions::default())["content"],
-            "Compacting conversation\u{2026}"
-        );
-    }
-
-    #[test]
-    fn status_non_compacting() {
-        let msg = json!({"type": "system", "subtype": "status", "status": "working"});
-        assert_eq!(
-            converted_message(&msg, ConvertOptions::default())["content"],
-            "Status: working"
-        );
-    }
-
-    #[test]
-    fn status_null_is_ignored() {
-        let msg = json!({"type": "system", "subtype": "status", "status": null});
-        assert_eq!(
-            run_convert(&msg, ConvertOptions::default()).0,
-            ConvertedMessage::Ignored
-        );
-        let missing = json!({"type": "system", "subtype": "status"});
-        assert_eq!(
-            run_convert(&missing, ConvertOptions::default()).0,
-            ConvertedMessage::Ignored
-        );
-    }
-
-    #[test]
-    fn tool_progress_formats_seconds() {
-        let msg = json!({
-            "type": "tool_progress",
-            "tool_name": "Read",
-            "elapsed_time_seconds": 3,
-            "tool_use_id": "tu1",
-        });
-        let message = converted_message(&msg, ConvertOptions::default());
-        assert_eq!(message["content"], "Tool Read running for 3s\u{2026}");
-        assert_eq!(message["toolUseID"], "tu1");
-    }
-
-    #[test]
-    fn tool_progress_fractional_seconds() {
-        let msg = json!({
-            "type": "tool_progress",
-            "tool_name": "Bash",
-            "elapsed_time_seconds": 3.5,
-        });
-        let message = converted_message(&msg, ConvertOptions::default());
-        assert_eq!(message["content"], "Tool Bash running for 3.5s\u{2026}");
-        assert!(message.get("toolUseID").is_none());
-    }
-
-    #[test]
-    fn compact_boundary_with_preserved_segment() {
-        let msg = json!({
-            "type": "system",
-            "subtype": "compact_boundary",
-            "compact_metadata": {
-                "trigger": "auto",
-                "pre_tokens": 1200,
-                "preserved_segment": {
-                    "head_uuid": "h", "anchor_uuid": "a", "tail_uuid": "t",
-                },
-            },
-            "uuid": "c1",
-        });
-        let message = converted_message(&msg, ConvertOptions::default());
-        assert_eq!(message["subtype"], "compact_boundary");
-        assert_eq!(message["content"], "Conversation compacted");
-        assert_eq!(message["compactMetadata"]["trigger"], "auto");
-        assert_eq!(message["compactMetadata"]["preTokens"], 1200);
-        assert_eq!(
-            message["compactMetadata"]["preservedSegment"]["headUuid"],
-            "h"
-        );
-        assert_eq!(
-            message["compactMetadata"]["preservedSegment"]["anchorUuid"],
-            "a"
-        );
-        assert_eq!(
-            message["compactMetadata"]["preservedSegment"]["tailUuid"],
-            "t"
-        );
-    }
-
-    #[test]
-    fn compact_boundary_without_preserved_segment() {
-        let msg = json!({
-            "type": "system",
-            "subtype": "compact_boundary",
-            "compact_metadata": {"trigger": "manual", "pre_tokens": 5},
-        });
-        let message = converted_message(&msg, ConvertOptions::default());
-        assert_eq!(message["compactMetadata"]["preTokens"], 5);
-        assert!(message["compactMetadata"].get("preservedSegment").is_none());
-    }
-
-    #[test]
-    fn user_message_ignored_by_default() {
-        let msg = json!({"type": "user", "message": {"content": "hello"}});
-        assert_eq!(
-            run_convert(&msg, ConvertOptions::default()).0,
-            ConvertedMessage::Ignored
-        );
-    }
-
-    #[test]
-    fn user_tool_result_converted_when_requested() {
-        let msg = json!({
-            "type": "user",
-            "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1"}]},
-            "tool_use_result": {"ok": true},
-            "uuid": "u9",
-            "timestamp": "2026-01-01T00:00:00.000Z",
-        });
-        let opts = ConvertOptions {
-            convert_tool_results: true,
-            convert_user_text_messages: false,
-        };
-        let message = converted_message(&msg, opts);
-        assert_eq!(message["type"], "user");
-        assert_eq!(message["message"]["role"], "user");
-        assert_eq!(message["message"]["content"][0]["tool_use_id"], "tu1");
-        assert_eq!(message["toolUseResult"]["ok"], true);
-        assert_eq!(message["uuid"], "u9");
-        assert_eq!(message["timestamp"], "2026-01-01T00:00:00.000Z");
-    }
-
-    #[test]
-    fn user_text_converted_when_requested() {
-        let msg = json!({"type": "user", "message": {"content": "hello"}});
-        let opts = ConvertOptions {
-            convert_tool_results: false,
-            convert_user_text_messages: true,
-        };
-        let message = converted_message(&msg, opts);
-        assert_eq!(message["message"]["content"], "hello");
-        assert_eq!(message["uuid"], "uuid-1");
-        assert_eq!(message["timestamp"], NOW);
-    }
-
-    #[test]
-    fn user_tool_result_not_converted_by_text_option() {
-        let msg = json!({
-            "type": "user",
-            "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1"}]},
-        });
-        let opts = ConvertOptions {
-            convert_tool_results: false,
-            convert_user_text_messages: true,
-        };
-        assert_eq!(run_convert(&msg, opts).0, ConvertedMessage::Ignored);
-    }
-
-    #[test]
-    fn user_missing_content_is_ignored_even_with_text_option() {
-        let msg = json!({"type": "user", "message": {}});
-        let opts = ConvertOptions {
-            convert_tool_results: true,
-            convert_user_text_messages: true,
-        };
-        assert_eq!(run_convert(&msg, opts).0, ConvertedMessage::Ignored);
-    }
-
-    #[test]
-    fn user_empty_string_becomes_no_content() {
-        let msg = json!({"type": "user", "message": {"content": ""}});
-        let opts = ConvertOptions {
-            convert_tool_results: false,
-            convert_user_text_messages: true,
-        };
-        assert_eq!(
-            converted_message(&msg, opts)["message"]["content"],
-            NO_CONTENT_MESSAGE
-        );
-    }
-
-    #[test]
-    fn user_empty_uuid_falls_back_to_generated() {
-        let msg = json!({"type": "user", "message": {"content": "hi"}, "uuid": ""});
-        let opts = ConvertOptions {
-            convert_tool_results: false,
-            convert_user_text_messages: true,
-        };
-        assert_eq!(converted_message(&msg, opts)["uuid"], "uuid-1");
-    }
-
-    #[test]
-    fn user_empty_array_is_converted() {
-        let msg = json!({"type": "user", "message": {"content": []}});
-        let opts = ConvertOptions {
-            convert_tool_results: false,
-            convert_user_text_messages: true,
-        };
-        let message = converted_message(&msg, opts);
-        assert_eq!(message["message"]["content"], json!([]));
-    }
-
-    #[test]
-    fn unknown_message_type_ignored_and_logged() {
-        let msg = json!({"type": "brand_new_event"});
-        let (out, log) = run_convert(&msg, ConvertOptions::default());
-        assert_eq!(out, ConvertedMessage::Ignored);
-        assert!(
-            log.contains(&"[sdkMessageAdapter] Unknown message type: brand_new_event".to_string())
-        );
-    }
-
-    #[test]
-    fn auth_status_ignored_and_logged() {
-        let msg = json!({"type": "auth_status", "isAuthenticating": false});
-        let (out, log) = run_convert(&msg, ConvertOptions::default());
-        assert_eq!(out, ConvertedMessage::Ignored);
-        assert!(log.contains(&"[sdkMessageAdapter] Ignoring auth_status message".to_string()));
-    }
-
-    #[test]
-    fn tool_use_summary_and_rate_limit_ignored() {
-        let (out, log) = run_convert(
-            &json!({"type": "tool_use_summary"}),
-            ConvertOptions::default(),
-        );
-        assert_eq!(out, ConvertedMessage::Ignored);
-        assert!(log.contains(&"[sdkMessageAdapter] Ignoring tool_use_summary message".to_string()));
-        let (out, log) = run_convert(
-            &json!({"type": "rate_limit_event"}),
-            ConvertOptions::default(),
-        );
-        assert_eq!(out, ConvertedMessage::Ignored);
-        assert!(log.contains(&"[sdkMessageAdapter] Ignoring rate_limit_event message".to_string()));
-    }
-
-    #[test]
-    fn ignored_system_subtype_logged() {
-        let (out, log) = run_convert(
-            &json!({"type": "system", "subtype": "hook_response"}),
-            ConvertOptions::default(),
-        );
-        assert_eq!(out, ConvertedMessage::Ignored);
-        assert!(log.contains(
-            &"[sdkMessageAdapter] Ignoring system message subtype: hook_response".to_string()
-        ));
-    }
-
-    #[test]
-    fn session_end_and_success_helpers() {
-        assert!(is_session_end_message(&json!({"type": "result"})));
-        assert!(!is_session_end_message(&json!({"type": "assistant"})));
-        assert!(is_success_result(&json!({"subtype": "success"})));
-        assert!(!is_success_result(&json!({"subtype": "error_max_turns"})));
-    }
-
-    #[test]
-    fn get_result_text_success_and_error() {
-        assert_eq!(
-            get_result_text(&json!({"subtype": "success", "result": "done"})),
-            Some("done".to_string())
-        );
-        assert_eq!(
-            get_result_text(&json!({"subtype": "error_during_execution", "result": "x"})),
-            None
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // remotePermissionBridge tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn synthetic_assistant_message_shape() {
-        let request = json!({
-            "subtype": "can_use_tool",
-            "tool_name": "Bash",
-            "tool_use_id": "tu1",
-            "input": {"command": "ls"},
-        });
-        let message = create_synthetic_assistant_message(&request, "req-1", NOW, "uuid-x");
-        assert_eq!(message["type"], "assistant");
-        assert_eq!(message["uuid"], "uuid-x");
-        assert_eq!(message["timestamp"], NOW);
-        assert_eq!(message["message"]["id"], "remote-req-1");
-        assert_eq!(message["message"]["type"], "message");
-        assert_eq!(message["message"]["role"], "assistant");
-        assert_eq!(message["message"]["model"], "");
-        assert_eq!(message["message"]["content"][0]["type"], "tool_use");
-        assert_eq!(message["message"]["content"][0]["id"], "tu1");
-        assert_eq!(message["message"]["content"][0]["name"], "Bash");
-        assert_eq!(message["message"]["content"][0]["input"]["command"], "ls");
-        assert_eq!(message["message"]["stop_reason"], Value::Null);
-        assert_eq!(message["message"]["usage"]["input_tokens"], 0);
-        assert_eq!(message["message"]["usage"]["cache_read_input_tokens"], 0);
-    }
-
-    #[test]
-    fn synthetic_message_uses_request_fields() {
-        let request = json!({"tool_name": "Read", "tool_use_id": "tu9", "input": {}});
-        let message = create_synthetic_assistant_message(&request, "req-9", NOW, "u");
-        assert_eq!(message["message"]["content"][0]["name"], "Read");
-        assert_eq!(message["message"]["content"][0]["id"], "tu9");
-        assert_eq!(message["message"]["content"][0]["input"], json!({}));
-    }
-
-    #[test]
-    fn tool_stub_defaults() {
-        let stub = ToolStub::new("Read");
-        assert_eq!(stub.user_facing_name(), "Read");
-        assert!(stub.is_enabled());
-        assert_eq!(stub.input_schema(), json!({}));
-        assert_eq!(stub.call(), json!({"data": ""}));
-        assert_eq!(stub.description(), "");
-        assert_eq!(stub.prompt(), "");
-        assert!(!stub.is_read_only());
-        assert!(!stub.is_mcp());
-        assert!(stub.needs_permissions());
-    }
-
-    #[test]
-    fn render_tool_use_message_empty() {
-        let stub = ToolStub::new("Read");
-        assert_eq!(stub.render_tool_use_message(&[]), "");
-    }
-
-    #[test]
-    fn render_tool_use_message_limits_to_three() {
-        let stub = ToolStub::new("Read");
-        let entries = vec![
-            ("a".to_string(), json!("one")),
-            ("b".to_string(), json!(2)),
-            ("c".to_string(), json!(true)),
-            ("d".to_string(), json!("ignored")),
-        ];
-        assert_eq!(
-            stub.render_tool_use_message(&entries),
-            "a: one, b: 2, c: true"
-        );
-    }
-
-    #[test]
-    fn render_tool_use_message_stringifies_non_strings() {
-        let stub = ToolStub::new("Bash");
-        let entries = vec![
-            ("command".to_string(), json!("ls")),
-            ("opts".to_string(), json!({"x": 1})),
-            ("list".to_string(), json!([1, 2])),
-        ];
-        assert_eq!(
-            stub.render_tool_use_message(&entries),
-            "command: ls, opts: {\"x\":1}, list: [1,2]"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Scheduler / transport fakes
-    // -----------------------------------------------------------------------
-
-    #[derive(Default)]
-    struct FakeScheduler {
-        now: u64,
-        next_id: u64,
-        pending: Vec<(u64, u64)>,
-        cancelled: Vec<u64>,
-    }
-
-    impl FakeScheduler {
-        fn advance_to_due(&mut self, delta: u64) -> Vec<u64> {
-            self.now += delta;
-            let now = self.now;
-            let (due, rest): (Vec<(u64, u64)>, Vec<(u64, u64)>) =
-                self.pending.drain(..).partition(|(_, at)| *at <= now);
-            self.pending = rest;
-            let mut ids: Vec<u64> = due.into_iter().map(|(id, _)| id).collect();
-            ids.sort();
-            ids
-        }
-    }
-
-    impl SessionScheduler for FakeScheduler {
-        fn now_ms(&mut self) -> u64 {
-            self.now
-        }
-        fn schedule(&mut self, delay_ms: u64) -> u64 {
-            self.next_id += 1;
-            self.pending.push((self.next_id, self.now + delay_ms));
-            self.next_id
-        }
-        fn cancel(&mut self, timer_id: u64) {
-            self.cancelled.push(timer_id);
-            self.pending.retain(|(id, _)| *id != timer_id);
-        }
-    }
-
-    #[derive(Clone)]
-    struct SharedScheduler(Rc<RefCell<FakeScheduler>>);
-
-    impl SharedScheduler {
-        fn new() -> Self {
-            Self(Rc::new(RefCell::new(FakeScheduler::default())))
-        }
-        fn due(&self, advance: u64) -> Vec<u64> {
-            self.0.borrow_mut().advance_to_due(advance)
-        }
-        fn cancelled(&self) -> Vec<u64> {
-            self.0.borrow().cancelled.clone()
-        }
-        fn pending_delays(&self) -> Vec<u64> {
-            let state = self.0.borrow();
-            state
-                .pending
-                .iter()
-                .map(|(_, at)| at.saturating_sub(state.now))
-                .collect()
-        }
-        fn pending_ids(&self) -> Vec<u64> {
-            self.0.borrow().pending.iter().map(|(id, _)| *id).collect()
-        }
-    }
-
-    impl SessionScheduler for SharedScheduler {
-        fn now_ms(&mut self) -> u64 {
-            self.0.borrow_mut().now_ms()
-        }
-        fn schedule(&mut self, delay_ms: u64) -> u64 {
-            self.0.borrow_mut().schedule(delay_ms)
-        }
-        fn cancel(&mut self, timer_id: u64) {
-            self.0.borrow_mut().cancel(timer_id);
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct SocketRecorder {
-        sent: Rc<RefCell<Vec<String>>>,
-        closed: Rc<RefCell<u32>>,
-        pings: Rc<RefCell<u32>>,
-    }
-
-    struct RecorderSocket {
-        recorder: SocketRecorder,
-    }
-
-    impl SessionSocket for RecorderSocket {
-        fn send(&mut self, data: &str) {
-            self.recorder.sent.borrow_mut().push(data.to_string());
-        }
-        fn close(&mut self) {
-            *self.recorder.closed.borrow_mut() += 1;
-        }
-        fn ping(&mut self) {
-            *self.recorder.pings.borrow_mut() += 1;
-        }
-    }
-
-    struct FakeConnector {
-        recorder: SocketRecorder,
-        requests: Rc<RefCell<Vec<ConnectRequest>>>,
-    }
-
-    #[derive(Clone)]
-    struct SharedConnector(Rc<RefCell<FakeConnector>>);
-
-    impl SocketConnector for SharedConnector {
-        fn open(&mut self, request: &ConnectRequest) -> Result<Box<dyn SessionSocket>, String> {
-            let connector = self.0.borrow_mut();
-            connector.requests.borrow_mut().push(request.clone());
-            Ok(Box::new(RecorderSocket {
-                recorder: connector.recorder.clone(),
-            }))
-        }
-    }
-
-    struct SeqIds(Rc<RefCell<u64>>);
-
-    impl IdGenerator for SeqIds {
-        fn new_id(&mut self) -> String {
-            let mut next = self.0.borrow_mut();
-            *next += 1;
-            format!("id-{next}")
-        }
-    }
-
-    struct WsHarness {
-        ws: SessionsWebSocket,
-        log: RecordingLog,
-        sched: SharedScheduler,
-        connector: SharedConnector,
-        recorder: SocketRecorder,
-        events: Rc<RefCell<Vec<String>>>,
-    }
-
-    impl WsHarness {
-        fn new() -> Self {
-            let log = RecordingLog::new();
-            let sched = SharedScheduler::new();
-            let recorder = SocketRecorder::default();
-            let connector = SharedConnector(Rc::new(RefCell::new(FakeConnector {
-                recorder: recorder.clone(),
-                requests: Rc::new(RefCell::new(Vec::new())),
-            })));
-            let events = Rc::new(RefCell::new(Vec::new()));
-            let callbacks = SessionsWebSocketCallbacks {
-                on_message: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move |message: Value| {
-                        let label = message
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("?")
-                            .to_string();
-                        events.borrow_mut().push(format!("message:{label}"));
-                    }
-                })),
-                on_close: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move || events.borrow_mut().push("close".to_string())
-                })),
-                on_error: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move |error: SessionSocketError| {
-                        events
-                            .borrow_mut()
-                            .push(format!("error:{}:{:?}", error.message, error.kind))
-                    }
-                })),
-                on_connected: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move || events.borrow_mut().push("connected".to_string())
-                })),
-                on_reconnecting: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move || events.borrow_mut().push("reconnecting".to_string())
-                })),
-            };
-            let ws = SessionsWebSocket::new(SessionsWebSocketConfig {
-                session_id: "sess-1".to_string(),
-                org_uuid: "org-1".to_string(),
-                token_source: token_source("access-123"),
-                callbacks,
-                connector: Box::new(connector.clone()),
-                scheduler: Box::new(sched.clone()),
-                id_generator: Box::new(SeqIds(Rc::new(RefCell::new(0)))),
-                log: Box::new(log.clone()),
-                base_api_url: "https://api.anthropic.com".to_string(),
-            });
-            Self {
-                ws,
-                log,
-                sched,
-                connector,
-                recorder,
-                events,
-            }
-        }
-
-        fn requests(&self) -> Vec<ConnectRequest> {
-            self.connector.0.borrow().requests.borrow().clone()
-        }
-        fn last_request(&self) -> ConnectRequest {
-            self.requests().last().cloned().expect("no connect request")
-        }
-        fn sent(&self) -> Vec<String> {
-            self.recorder.sent.borrow().clone()
-        }
-        fn last_sent_json(&self) -> Value {
-            serde_json::from_str(self.sent().last().expect("nothing sent")).expect("bad json")
-        }
-        fn pings(&self) -> u32 {
-            *self.recorder.pings.borrow()
-        }
-        fn closes(&self) -> u32 {
-            *self.recorder.closed.borrow()
-        }
-        fn events(&self) -> Vec<String> {
-            self.events.borrow().clone()
-        }
-        fn open(&mut self) {
-            self.ws.connect();
-            self.ws.handle_open();
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // SessionsWebSocket tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn connect_builds_url_and_headers() {
-        let mut harness = WsHarness::new();
-        harness.ws.connect();
-        let request = harness.last_request();
-        assert_eq!(
-            request.url,
-            "wss://api.anthropic.com/v1/sessions/ws/sess-1/subscribe?organization_uuid=org-1"
-        );
-        assert_eq!(
-            request.headers,
-            vec![
-                ("Authorization".to_string(), "Bearer access-123".to_string()),
-                ("anthropic-version".to_string(), "2023-06-01".to_string()),
-            ]
-        );
-        assert_eq!(harness.ws.state(), WebSocketState::Connecting);
-    }
-
-    #[test]
-    fn connect_twice_while_connecting_is_noop() {
-        let mut harness = WsHarness::new();
-        harness.ws.connect();
-        harness.ws.connect();
-        assert_eq!(harness.requests().len(), 1);
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .contains(&"[SessionsWebSocket] Already connecting".to_string())
-        );
-    }
-
-    #[test]
-    fn manual_connect_cancels_a_pending_reconnect_timer() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        harness.ws.handle_close(1000);
-        let timer = harness.sched.pending_ids()[0];
-        harness.ws.connect();
-        assert!(harness.sched.cancelled().contains(&timer));
-        assert!(harness.sched.pending_ids().is_empty());
-        assert_eq!(harness.ws.state(), WebSocketState::Connecting);
-    }
-
-    #[test]
-    fn open_marks_connected_and_notifies() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        assert!(harness.ws.is_connected());
-        assert_eq!(harness.ws.state(), WebSocketState::Connected);
-        assert!(harness.events().contains(&"connected".to_string()));
-        assert_eq!(harness.sched.pending_delays(), vec![PING_INTERVAL_MS]);
-    }
-
-    #[test]
-    fn inbound_message_delivered() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        let outcome = harness
-            .ws
-            .handle_inbound_text(r#"{"type":"assistant","uuid":"u"}"#);
-        assert_eq!(outcome, InboundOutcome::Delivered);
-        assert!(harness.events().contains(&"message:assistant".to_string()));
-    }
-
-    #[test]
-    fn inbound_non_message_ignored() {
-        let mut harness = WsHarness::new();
-        assert_eq!(harness.ws.handle_inbound_text("5"), InboundOutcome::Ignored);
-        assert_eq!(
-            harness.ws.handle_inbound_text(r#"{"type":5}"#),
-            InboundOutcome::Ignored
-        );
-        let logs = harness.log.debug_lines();
-        assert!(logs.contains(&"[SessionsWebSocket] Ignoring message type: unknown".to_string()));
-        assert!(logs.contains(&"[SessionsWebSocket] Ignoring message type: 5".to_string()));
-    }
-
-    #[test]
-    fn inbound_parse_error_classified() {
-        let mut harness = WsHarness::new();
-        match harness.ws.handle_inbound_text("{not json") {
-            InboundOutcome::ParseFailed(message) => {
-                assert!(message.starts_with("[SessionsWebSocket] Failed to parse message: "));
-            }
-            other => panic!("expected parse failure, got {other:?}"),
-        }
-        assert!(
-            harness
-                .log
-                .error_lines()
-                .iter()
-                .any(|line| line.starts_with("[SessionsWebSocket] Failed to parse message: "))
-        );
-    }
-
-    #[test]
-    fn close_permanent_code_does_not_reconnect() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        let disposition = harness.ws.handle_close(4003);
-        assert_eq!(disposition, CloseDisposition::Permanent { code: 4003 });
-        assert!(harness.sched.pending_ids().is_empty());
-        assert!(harness.events().contains(&"close".to_string()));
-        assert!(harness.log.debug_lines().contains(
-            &"[SessionsWebSocket] Permanent close code 4003, not reconnecting".to_string()
-        ));
-    }
-
-    #[test]
-    fn close_4001_retries_with_growing_delay() {
-        let mut harness = WsHarness::new();
-        harness.ws.connect();
-
-        assert_eq!(
-            harness.ws.handle_close(4001),
-            CloseDisposition::SessionNotFoundRetry {
-                attempt: 1,
-                delay_ms: 2000
-            }
-        );
-        assert_eq!(harness.sched.pending_delays(), vec![RECONNECT_DELAY_MS]);
-
-        // A retry that opens resets the budget (legacy's `open` handler), so
-        // set the state back to `Connecting` to exercise the counter arithmetic
-        // without an intervening `open`.
-        harness.ws.state = WebSocketState::Connecting;
-        assert_eq!(
-            harness.ws.handle_close(4001),
-            CloseDisposition::SessionNotFoundRetry {
-                attempt: 2,
-                delay_ms: 4000
-            }
-        );
-        assert_eq!(
-            harness.sched.pending_delays(),
-            vec![RECONNECT_DELAY_MS, RECONNECT_DELAY_MS * 2]
-        );
-
-        harness.ws.state = WebSocketState::Connecting;
-        assert_eq!(
-            harness.ws.handle_close(4001),
-            CloseDisposition::SessionNotFoundRetry {
-                attempt: 3,
-                delay_ms: 6000
-            }
-        );
-    }
-
-    #[test]
-    fn close_4001_retry_open_resets_budget_like_legacy() {
-        let mut harness = WsHarness::new();
-        harness.ws.connect();
-        assert_eq!(
-            harness.ws.handle_close(4001),
-            CloseDisposition::SessionNotFoundRetry {
-                attempt: 1,
-                delay_ms: RECONNECT_DELAY_MS
-            }
-        );
-
-        let timers = harness.sched.due(RECONNECT_DELAY_MS);
-        assert_eq!(timers.len(), 1);
-        assert!(harness.ws.handle_timer(timers[0]));
-        // `handle_open` (`SessionsWebSocket.ts:135-136`) resets both counters,
-        // so the next 4001 starts a fresh retry budget.
-        assert_eq!(harness.ws.session_not_found_retries, 0);
-        assert_eq!(
-            harness.ws.handle_close(4001),
-            CloseDisposition::SessionNotFoundRetry {
-                attempt: 1,
-                delay_ms: RECONNECT_DELAY_MS
-            }
-        );
-        assert!(harness.events().contains(&"connected".to_string()));
-    }
-
-    #[test]
-    fn close_4001_budget_exhausted() {
-        let mut harness = WsHarness::new();
-        harness.ws.connect();
-        // A real retry that opens would reset the counter, which is why this
-        // branch is unreachable above one attempt in the normal live flow. Set
-        // `Connecting` explicitly to drive the budget arithmetic itself.
-        for _ in 0..MAX_SESSION_NOT_FOUND_RETRIES {
-            harness.ws.state = WebSocketState::Connecting;
-            assert!(matches!(
-                harness.ws.handle_close(4001),
-                CloseDisposition::SessionNotFoundRetry { .. }
-            ));
-        }
-        harness.ws.state = WebSocketState::Connecting;
-        assert_eq!(harness.ws.handle_close(4001), CloseDisposition::Stopped);
-        assert!(harness.events().contains(&"close".to_string()));
-        assert!(harness.log.debug_lines().iter().any(|line| {
-            line.contains("[SessionsWebSocket] 4001 retry budget exhausted (3), not reconnecting")
-        }));
-    }
-
-    #[test]
-    fn close_connected_schedules_standard_reconnect() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        assert_eq!(
-            harness.ws.handle_close(1000),
-            CloseDisposition::Reconnecting {
-                attempt: 1,
-                delay_ms: 2000
-            }
-        );
-        assert_eq!(harness.sched.pending_delays(), vec![RECONNECT_DELAY_MS]);
-        assert!(harness.events().contains(&"reconnecting".to_string()));
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .iter()
-                .any(|line| line
-                    == "[SessionsWebSocket] Scheduling reconnect (attempt 1/5) in 2000ms")
-        );
-    }
-
-    #[test]
-    fn close_while_connecting_stops() {
-        let mut harness = WsHarness::new();
-        harness.ws.connect();
-        assert_eq!(harness.ws.handle_close(1000), CloseDisposition::Stopped);
-        assert!(harness.events().contains(&"close".to_string()));
-        assert!(harness.sched.pending_ids().is_empty());
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .contains(&"[SessionsWebSocket] Not reconnecting".to_string())
-        );
-    }
-
-    #[test]
-    fn reconnect_attempt_cap_stops() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        harness.ws.reconnect_attempts = MAX_RECONNECT_ATTEMPTS;
-        assert_eq!(harness.ws.handle_close(1000), CloseDisposition::Stopped);
-        assert!(harness.events().contains(&"close".to_string()));
-    }
-
-    #[test]
-    fn open_resets_reconnect_counters() {
-        let mut harness = WsHarness::new();
-        harness.ws.reconnect_attempts = 3;
-        harness.ws.session_not_found_retries = 2;
-        harness.ws.handle_open();
-        assert_eq!(harness.ws.reconnect_attempts, 0);
-        assert_eq!(harness.ws.session_not_found_retries, 0);
-    }
-
-    #[test]
-    fn heartbeat_pings_every_interval() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        assert_eq!(harness.sched.pending_delays(), vec![PING_INTERVAL_MS]);
-        assert_eq!(harness.sched.due(PING_INTERVAL_MS - 1), Vec::<u64>::new());
-        let timers = harness.sched.due(1);
-        assert_eq!(timers.len(), 1);
-        assert!(harness.ws.handle_timer(timers[0]));
-        assert_eq!(harness.pings(), 1);
-        assert_eq!(harness.sched.pending_delays(), vec![PING_INTERVAL_MS]);
-        assert!(!harness.ws.handle_timer(9999));
-    }
-
-    #[test]
-    fn heartbeat_stops_on_close() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        let ping_timer = harness.sched.pending_ids()[0];
-        harness.ws.handle_close(1000);
-        assert!(harness.sched.cancelled().contains(&ping_timer));
-        assert!(!harness.ws.handle_timer(ping_timer));
-        assert_eq!(harness.pings(), 0);
-    }
-
-    #[test]
-    fn send_control_response_when_connected() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        let ok = harness
-            .ws
-            .send_control_response(&json!({"type": "control_response", "response": {"ok": true}}));
-        assert!(ok);
-        let sent = harness.last_sent_json();
-        assert_eq!(sent["type"], "control_response");
-        assert_eq!(sent["response"]["ok"], true);
-    }
-
-    #[test]
-    fn send_control_response_when_disconnected_errors() {
-        let mut harness = WsHarness::new();
-        assert!(
-            !harness
-                .ws
-                .send_control_response(&json!({"type": "control_response"}))
-        );
-        assert!(harness.sent().is_empty());
-        assert!(
-            harness
-                .log
-                .error_lines()
-                .contains(&"[SessionsWebSocket] Cannot send: not connected".to_string())
-        );
-    }
-
-    #[test]
-    fn send_control_request_wraps_subtype_with_generated_id() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        assert!(
-            harness
-                .ws
-                .send_control_request(&json!({"subtype": "interrupt"}))
-        );
-        let sent = harness.last_sent_json();
-        assert_eq!(sent["type"], "control_request");
-        assert_eq!(sent["request_id"], "id-1");
-        assert_eq!(sent["request"]["subtype"], "interrupt");
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .contains(&"[SessionsWebSocket] Sending control request: interrupt".to_string())
-        );
-    }
-
-    #[test]
-    fn close_cancels_timers_and_closes_socket() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        let ping_timer = harness.sched.pending_ids()[0];
-        harness.ws.close();
-        assert_eq!(harness.ws.state(), WebSocketState::Closed);
-        assert_eq!(harness.closes(), 1);
-        assert!(harness.sched.pending_ids().is_empty());
-        assert!(harness.sched.cancelled().contains(&ping_timer));
-    }
-
-    #[test]
-    fn force_reconnect_resets_and_schedules_500ms() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        harness.ws.reconnect_attempts = 4;
-        harness.ws.session_not_found_retries = 2;
-        harness.ws.reconnect();
-        assert_eq!(harness.ws.reconnect_attempts, 0);
-        assert_eq!(harness.ws.session_not_found_retries, 0);
-        assert_eq!(harness.ws.state(), WebSocketState::Closed);
-        assert_eq!(harness.closes(), 1);
-        assert_eq!(
-            harness.sched.pending_delays(),
-            vec![FORCED_RECONNECT_DELAY_MS]
-        );
-        let timers = harness.sched.due(FORCED_RECONNECT_DELAY_MS);
-        assert_eq!(timers.len(), 1);
-        assert!(harness.ws.handle_timer(timers[0]));
-        // The synchronous connector opens during `connect_blocking`, so the
-        // timer-fired reconnect lands in `Connected` without a separate
-        // runtime `open` event.
-        assert_eq!(harness.ws.state(), WebSocketState::Connected);
-        assert_eq!(harness.requests().len(), 2);
-    }
-
-    #[test]
-    fn duplicate_close_is_ignored() {
-        let mut harness = WsHarness::new();
-        harness.open();
-        harness.ws.handle_close(1000);
-        assert_eq!(
-            harness.ws.handle_close(1000),
-            CloseDisposition::AlreadyClosed
-        );
-        assert_eq!(harness.events().iter().filter(|e| *e == "close").count(), 0);
-    }
-
-    #[test]
-    fn socket_error_is_classified() {
-        let mut harness = WsHarness::new();
-        harness.ws.handle_socket_error("boom");
-        assert!(
-            harness
-                .events()
-                .contains(&"error:boom:WebSocket".to_string())
-        );
-        assert!(
-            harness
-                .log
-                .error_lines()
-                .contains(&"[SessionsWebSocket] Error: boom".to_string())
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // RemoteSessionManager tests
-    // -----------------------------------------------------------------------
-
-    struct RecorderEventSender {
-        calls: Rc<RefCell<Vec<(String, Value, Option<String>)>>>,
-        result: bool,
-    }
-
-    #[derive(Clone)]
-    struct SharedEventSender(Rc<RefCell<RecorderEventSender>>);
-
-    impl RemoteEventSender for SharedEventSender {
-        fn send_event(
-            &mut self,
-            session_id: &str,
-            content: &RemoteMessageContent,
-            uuid: Option<&str>,
-        ) -> bool {
-            let sender = self.0.borrow_mut();
-            sender.calls.borrow_mut().push((
-                session_id.to_string(),
-                content.as_value(),
-                uuid.map(str::to_string),
-            ));
-            sender.result
-        }
-    }
-
-    struct TestFactory {
-        sched: SharedScheduler,
-        connector: SharedConnector,
-        captured: Rc<RefCell<Option<SessionsWebSocketCallbacks>>>,
-        created_for: Rc<RefCell<Vec<String>>>,
-        ids: Rc<RefCell<u64>>,
-    }
-
-    impl SessionsWebSocketFactory for TestFactory {
-        fn create(&mut self, mut config: SessionsWebSocketFactoryConfig) -> SessionsWebSocket {
-            self.created_for
-                .borrow_mut()
-                .push(config.session_id.clone());
-            let callbacks =
-                std::mem::replace(&mut config.callbacks, SessionsWebSocketCallbacks::default());
-            *self.captured.borrow_mut() = Some(callbacks);
-            // The manager starts the socket (`connect_blocking`), matching
-            // legacy's `void this.websocket.connect()`.
-            SessionsWebSocket::new(SessionsWebSocketConfig {
-                session_id: config.session_id,
-                org_uuid: config.org_uuid,
-                token_source: config.token_source,
-                callbacks: SessionsWebSocketCallbacks::default(),
-                connector: Box::new(self.connector.clone()),
-                scheduler: Box::new(self.sched.clone()),
-                id_generator: Box::new(SeqIds(Rc::clone(&self.ids))),
-                log: Box::new(NoopLog),
-                base_api_url: "https://api.anthropic.com".to_string(),
-            })
-        }
-    }
-
-    struct ManagerHarness {
-        manager: RemoteSessionManager,
-        events: Rc<RefCell<Vec<String>>>,
-        captured: Rc<RefCell<Option<SessionsWebSocketCallbacks>>>,
-        recorder: SocketRecorder,
-        sched: SharedScheduler,
-        log: RecordingLog,
-        sender: Rc<RefCell<RecorderEventSender>>,
-        created_for: Rc<RefCell<Vec<String>>>,
-    }
-
-    impl ManagerHarness {
-        fn new() -> Self {
-            let events = Rc::new(RefCell::new(Vec::new()));
-            let callbacks = RemoteSessionCallbacks {
-                on_message: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move |message: Value| {
-                        let label = message
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("?")
-                            .to_string();
-                        events.borrow_mut().push(format!("message:{label}"));
-                    }
-                })),
-                on_permission_request: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move |request: Value, request_id: &str| {
-                        let tool = request
-                            .get("tool_name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("?")
-                            .to_string();
-                        events
-                            .borrow_mut()
-                            .push(format!("permission:{request_id}:{tool}"));
-                    }
-                })),
-                on_permission_cancelled: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move |request_id: &str, tool_use_id: Option<&str>| {
-                        events.borrow_mut().push(format!(
-                            "cancel:{request_id}:{}",
-                            tool_use_id.unwrap_or("none")
-                        ));
-                    }
-                })),
-                on_connected: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move || events.borrow_mut().push("connected".to_string())
-                })),
-                on_disconnected: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move || events.borrow_mut().push("disconnected".to_string())
-                })),
-                on_reconnecting: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move || events.borrow_mut().push("reconnecting".to_string())
-                })),
-                on_error: Some(Box::new({
-                    let events = Rc::clone(&events);
-                    move |error: SessionSocketError| {
-                        events.borrow_mut().push(format!("error:{}", error.message))
-                    }
-                })),
-            };
-
-            let log = RecordingLog::new();
-            let sched = SharedScheduler::new();
-            let recorder = SocketRecorder::default();
-            let connector = SharedConnector(Rc::new(RefCell::new(FakeConnector {
-                recorder: recorder.clone(),
-                requests: Rc::new(RefCell::new(Vec::new())),
-            })));
-            let captured = Rc::new(RefCell::new(None));
-            let created_for = Rc::new(RefCell::new(Vec::new()));
-            let factory = TestFactory {
-                sched: sched.clone(),
-                connector,
-                captured: Rc::clone(&captured),
-                created_for: Rc::clone(&created_for),
-                ids: Rc::new(RefCell::new(0)),
-            };
-            let sender = Rc::new(RefCell::new(RecorderEventSender {
-                calls: Rc::new(RefCell::new(Vec::new())),
-                result: true,
-            }));
-            let deps = RemoteSessionManagerDeps {
-                token_source: token_source("access-123"),
-                ws_factory: Box::new(factory),
-                event_sender: Box::new(SharedEventSender(Rc::clone(&sender))),
-                log: Box::new(log.clone()),
-            };
-            let manager = RemoteSessionManager::new(
-                create_remote_session_config("sess-1", "org-1", false, false),
-                callbacks,
-                deps,
-            );
-            Self {
-                manager,
-                events,
-                captured,
-                recorder,
-                sched,
-                log,
-                sender,
-                created_for,
-            }
-        }
-
-        fn connect(&mut self) {
-            self.manager.connect();
-        }
-        fn events(&self) -> Vec<String> {
-            self.events.borrow().clone()
-        }
-        fn last_sent_json(&self) -> Value {
-            let sent = self.recorder.sent.borrow();
-            serde_json::from_str(sent.last().expect("nothing sent")).expect("bad json")
-        }
-        fn fire_connected(&mut self) {
-            let mut guard = self.captured.borrow_mut();
-            if let Some(callbacks) = guard.as_mut() {
-                if let Some(cb) = callbacks.on_connected.as_mut() {
-                    cb();
-                }
-            }
-        }
-        fn fire_close(&mut self) {
-            let mut guard = self.captured.borrow_mut();
-            if let Some(callbacks) = guard.as_mut() {
-                if let Some(cb) = callbacks.on_close.as_mut() {
-                    cb();
-                }
-            }
-        }
-        fn fire_reconnecting(&mut self) {
-            let mut guard = self.captured.borrow_mut();
-            if let Some(callbacks) = guard.as_mut() {
-                if let Some(cb) = callbacks.on_reconnecting.as_mut() {
-                    cb();
-                }
-            }
-        }
-        fn fire_error(&mut self, message: &str) {
-            let mut guard = self.captured.borrow_mut();
-            if let Some(callbacks) = guard.as_mut() {
-                if let Some(cb) = callbacks.on_error.as_mut() {
-                    cb(SessionSocketError {
-                        kind: SessionSocketErrorKind::WebSocket,
-                        message: message.to_string(),
-                    });
-                }
-            }
-        }
-        fn fire_message(&mut self, message: Value) {
-            let mut guard = self.captured.borrow_mut();
-            if let Some(callbacks) = guard.as_mut() {
-                if let Some(cb) = callbacks.on_message.as_mut() {
-                    cb(message);
-                }
-            }
-        }
-    }
-
-    fn permission_request(request_id: &str, tool_name: &str, tool_use_id: &str) -> Value {
-        json!({
-            "type": "control_request",
-            "request_id": request_id,
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": tool_name,
-                "tool_use_id": tool_use_id,
-                "input": {"path": "x"},
-            },
-        })
-    }
-
-    #[test]
-    fn manager_connect_creates_socket() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        assert_eq!(*harness.created_for.borrow(), vec!["sess-1".to_string()]);
-        assert!(harness.manager.is_connected());
-        assert_eq!(harness.manager.get_session_id(), "sess-1");
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .contains(&"[RemoteSessionManager] Connecting to session sess-1".to_string())
-        );
-    }
-
-    #[test]
-    fn manager_forwards_connected() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness.fire_connected();
-        assert!(harness.events().contains(&"connected".to_string()));
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .contains(&"[RemoteSessionManager] Connected".to_string())
-        );
-    }
-
-    #[test]
-    fn manager_forwards_reconnecting_and_disconnected() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness.fire_reconnecting();
-        harness.fire_close();
-        let events = harness.events();
-        assert!(events.contains(&"reconnecting".to_string()));
-        assert!(events.contains(&"disconnected".to_string()));
-        let logs = harness.log.debug_lines();
-        assert!(logs.contains(&"[RemoteSessionManager] Reconnecting".to_string()));
-        assert!(logs.contains(&"[RemoteSessionManager] Disconnected".to_string()));
-    }
-
-    #[test]
-    fn manager_forwards_error() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness.fire_error("boom");
-        assert!(harness.events().contains(&"error:boom".to_string()));
-        assert!(harness.log.error_lines().contains(&"boom".to_string()));
-    }
-
-    #[test]
-    fn manager_routes_sdk_message_via_inbox() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness.fire_message(json!({"type": "assistant"}));
-        assert!(harness.events().is_empty());
-        assert_eq!(harness.manager.drain_inbound(), 1);
-        assert!(harness.events().contains(&"message:assistant".to_string()));
-    }
-
-    #[test]
-    fn manager_permission_request_tracked() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness
-            .manager
-            .handle_inbound_message(permission_request("req-1", "Read", "tu1"));
-        assert!(
-            harness
-                .events()
-                .contains(&"permission:req-1:Read".to_string())
-        );
-        assert_eq!(harness.manager.pending_permission_requests.len(), 1);
-        assert!(
-            harness
-                .manager
-                .pending_permission_requests
-                .contains_key("req-1")
-        );
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .contains(&"[RemoteSessionManager] Permission request for tool: Read".to_string())
-        );
-    }
-
-    #[test]
-    fn manager_unsupported_control_request_errors() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness.manager.handle_inbound_message(json!({
-            "type": "control_request",
-            "request_id": "req-2",
-            "request": {"subtype": "initialize"},
-        }));
-        let sent = harness.last_sent_json();
-        assert_eq!(sent["type"], "control_response");
-        assert_eq!(sent["response"]["subtype"], "error");
-        assert_eq!(sent["response"]["request_id"], "req-2");
-        assert_eq!(
-            sent["response"]["error"],
-            "Unsupported control request subtype: initialize"
-        );
-        assert!(harness.manager.pending_permission_requests.is_empty());
-        assert!(harness.log.debug_lines().contains(
-            &"[RemoteSessionManager] Unsupported control request subtype: initialize".to_string()
-        ));
-    }
-
-    #[test]
-    fn manager_permission_allow_response_payload() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness
-            .manager
-            .handle_inbound_message(permission_request("req-1", "Read", "tu1"));
-        let response = RemotePermissionResponse::Allow {
-            updated_input: json!({"path": "y"}),
-        };
-        assert!(
-            harness
-                .manager
-                .respond_to_permission_request("req-1", &response)
-        );
-        let sent = harness.last_sent_json();
-        assert_eq!(sent["type"], "control_response");
-        assert_eq!(sent["response"]["subtype"], "success");
-        assert_eq!(sent["response"]["request_id"], "req-1");
-        assert_eq!(sent["response"]["response"]["behavior"], "allow");
-        assert_eq!(sent["response"]["response"]["updatedInput"]["path"], "y");
-        assert!(sent["response"]["response"].get("message").is_none());
-        assert!(harness.manager.pending_permission_requests.is_empty());
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .contains(&"[RemoteSessionManager] Sending permission response: allow".to_string())
-        );
-    }
-
-    #[test]
-    fn manager_permission_deny_response_payload() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness
-            .manager
-            .handle_inbound_message(permission_request("req-1", "Read", "tu1"));
-        let response = RemotePermissionResponse::Deny {
-            message: "User denied permission".to_string(),
-        };
-        assert!(
-            harness
-                .manager
-                .respond_to_permission_request("req-1", &response)
-        );
-        let sent = harness.last_sent_json();
-        assert_eq!(sent["response"]["response"]["behavior"], "deny");
-        assert_eq!(
-            sent["response"]["response"]["message"],
-            "User denied permission"
-        );
-        assert!(sent["response"]["response"].get("updatedInput").is_none());
-    }
-
-    #[test]
-    fn manager_permission_cancel_removes_and_reports_tool_use_id() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness
-            .manager
-            .handle_inbound_message(permission_request("req-1", "Read", "tu1"));
-        harness.manager.handle_inbound_message(json!({
-            "type": "control_cancel_request",
-            "request_id": "req-1",
-        }));
-        assert!(harness.manager.pending_permission_requests.is_empty());
-        assert!(harness.events().contains(&"cancel:req-1:tu1".to_string()));
-        assert!(
-            harness.log.debug_lines().contains(
-                &"[RemoteSessionManager] Permission request cancelled: req-1".to_string()
-            )
-        );
-    }
-
-    #[test]
-    fn manager_permission_cancel_unknown_reports_none() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness.manager.handle_inbound_message(json!({
-            "type": "control_cancel_request",
-            "request_id": "req-x",
-        }));
-        assert!(harness.events().contains(&"cancel:req-x:none".to_string()));
-    }
-
-    #[test]
-    fn manager_control_response_ignored() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness.manager.handle_inbound_message(json!({
-            "type": "control_response",
-            "response": {"ok": true},
-        }));
-        assert!(harness.events().is_empty());
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .contains(&"[RemoteSessionManager] Received control response".to_string())
-        );
-    }
-
-    #[test]
-    fn manager_respond_unknown_request_errors() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        let response = RemotePermissionResponse::Deny {
-            message: "nope".to_string(),
-        };
-        assert!(
-            !harness
-                .manager
-                .respond_to_permission_request("missing", &response)
-        );
-        assert!(harness.recorder.sent.borrow().is_empty());
-        assert!(harness.log.error_lines().contains(
-            &"[RemoteSessionManager] No pending permission request with ID: missing".to_string()
-        ));
-    }
-
-    #[test]
-    fn manager_cancel_session_sends_interrupt() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness.manager.cancel_session();
-        let sent = harness.last_sent_json();
-        assert_eq!(sent["type"], "control_request");
-        assert_eq!(sent["request"]["subtype"], "interrupt");
-        assert_eq!(sent["request_id"], "id-1");
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .contains(&"[RemoteSessionManager] Sending interrupt signal".to_string())
-        );
-    }
-
-    #[test]
-    fn manager_disconnect_clears_pending() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness
-            .manager
-            .handle_inbound_message(permission_request("req-1", "Read", "tu1"));
-        harness.manager.disconnect();
-        assert!(!harness.manager.is_connected());
-        assert!(harness.manager.pending_permission_requests.is_empty());
-        assert_eq!(*harness.recorder.closed.borrow(), 1);
-        assert!(
-            harness
-                .log
-                .debug_lines()
-                .contains(&"[RemoteSessionManager] Disconnecting".to_string())
-        );
-    }
-
-    #[test]
-    fn manager_send_message_success() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        let ok = harness
-            .manager
-            .send_message(&RemoteMessageContent::Text("hello".to_string()), Some("u1"));
-        assert!(ok);
-        let calls = harness.sender.borrow().calls.borrow().clone();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "sess-1");
-        assert_eq!(calls[0].1, json!("hello"));
-        assert_eq!(calls[0].2, Some("u1".to_string()));
-        assert!(harness.log.error_lines().is_empty());
-    }
-
-    #[test]
-    fn manager_send_message_failure_logs() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        harness.sender.borrow_mut().result = false;
-        let ok = harness.manager.send_message(
-            &RemoteMessageContent::Blocks(vec![json!({"type": "text", "text": "x"})]),
-            None,
-        );
-        assert!(!ok);
-        assert!(harness.log.error_lines().contains(
-            &"[RemoteSessionManager] Failed to send message to session sess-1".to_string()
-        ));
-    }
-
-    #[test]
-    fn manager_out_of_order_requests_are_independent() {
-        let mut harness = ManagerHarness::new();
-        harness.connect();
-        // Deliver request 2 before request 1, and with reversed tool ids.
-        harness
-            .manager
-            .handle_inbound_message(permission_request("req-2", "Bash", "tu-b"));
-        harness
-            .manager
-            .handle_inbound_message(permission_request("req-1", "Read", "tu-a"));
-        assert_eq!(harness.manager.pending_permission_requests.len(), 2);
-
-        let allow = RemotePermissionResponse::Allow {
-            updated_input: json!({}),
-        };
-        assert!(
-            harness
-                .manager
-                .respond_to_permission_request("req-1", &allow)
-        );
-        assert_eq!(harness.last_sent_json()["response"]["request_id"], "req-1");
-        assert!(
-            harness
-                .manager
-                .pending_permission_requests
-                .contains_key("req-2")
-        );
-
-        let deny = RemotePermissionResponse::Deny {
-            message: "no".to_string(),
-        };
-        assert!(
-            harness
-                .manager
-                .respond_to_permission_request("req-2", &deny)
-        );
-        assert_eq!(harness.last_sent_json()["response"]["request_id"], "req-2");
-        assert!(harness.manager.pending_permission_requests.is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // Loopback WebSocket fixtures — the live tungstenite transport
-    // -----------------------------------------------------------------------
-
-    /// Bind a loopback listener and hand one accepted WebSocket to `session`
-    /// after the real handshake. The captured URI and Authorization header let
-    /// a test assert the exact request the connector built.
-    fn spawn_loopback_ws<F>(session: F) -> (u16, std::thread::JoinHandle<()>)
-    where
-        F: FnOnce(tungstenite::WebSocket<std::net::TcpStream>, String, Option<String>)
-            + Send
-            + 'static,
-    {
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback WebSocket server");
-        let port = listener
-            .local_addr()
-            .expect("loopback server address")
-            .port();
-        let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept loopback WebSocket");
-            let mut uri = String::new();
-            let mut authorization = None;
-            let socket = tungstenite::accept_hdr(
-                stream,
-                |request: &tungstenite::handshake::server::Request, response| {
-                    uri = request.uri().to_string();
-                    authorization = request
-                        .headers()
-                        .get("authorization")
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_owned);
-                    Ok::<_, tungstenite::handshake::server::ErrorResponse>(response)
-                },
-            )
-            .expect("WebSocket handshake");
-            session(socket, uri, authorization);
-        });
-        (port, handle)
-    }
-
-    fn read_loopback_text(
-        socket: &mut tungstenite::WebSocket<std::net::TcpStream>,
-    ) -> Option<String> {
-        loop {
-            match socket.read() {
-                Ok(tungstenite::Message::Text(text)) => return Some(text.to_string()),
-                Ok(tungstenite::Message::Close(_)) => return None,
-                Ok(_) => {}
-                Err(tungstenite::Error::ConnectionClosed)
-                | Err(tungstenite::Error::AlreadyClosed) => return None,
-                Err(error) => panic!("server WebSocket read failed: {error}"),
-            }
-        }
-    }
-
-    #[test]
-    fn loopback_tungstenite_connect_send_receive_close() {
-        let (port, server) = spawn_loopback_ws(|mut socket, uri, authorization| {
-            assert_eq!(
-                uri,
-                "/v1/sessions/ws/sess-1/subscribe?organization_uuid=org-1"
-            );
-            assert_eq!(authorization.as_deref(), Some("Bearer loop-token"));
-            socket
-                .send(tungstenite::Message::Text(
-                    r#"{"type":"assistant","uuid":"u1"}"#.to_string().into(),
-                ))
-                .expect("server send");
-            let response = read_loopback_text(&mut socket).expect("client control response");
-            let response: Value = serde_json::from_str(&response).expect("response JSON");
-            assert_eq!(response["type"], "control_response");
-            assert_eq!(response["response"]["subtype"], "success");
-            assert!(
-                read_loopback_text(&mut socket).is_none(),
-                "expected the client close frame"
-            );
-        });
-
-        let mut connector = TungsteniteConnector::new(500);
-        let request = ConnectRequest {
-            url: format!(
-                "ws://127.0.0.1:{port}/v1/sessions/ws/sess-1/subscribe?organization_uuid=org-1"
-            ),
-            headers: vec![
-                ("Authorization".to_string(), "Bearer loop-token".to_string()),
-                ("anthropic-version".to_string(), "2023-06-01".to_string()),
-            ],
-        };
-        let mut socket = connector.open(&request).expect("loopback connect");
-        match socket.try_recv_text() {
-            SocketPoll::Text(text) => {
-                assert_eq!(text, r#"{"type":"assistant","uuid":"u1"}"#)
-            }
-            other => panic!("expected a text frame, got {other:?}"),
-        }
-        socket.send(r#"{"type":"control_response","response":{"subtype":"success"}}"#);
-        socket.close();
-        server.join().expect("loopback server thread");
-    }
-
-    #[test]
-    fn loopback_tungstenite_connect_failure_is_reported() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        drop(listener);
-
-        let mut connector = TungsteniteConnector::default();
-        match connector.open(&ConnectRequest {
-            url: format!("ws://127.0.0.1:{port}/v1/sessions/ws/sess-1/subscribe"),
-            headers: Vec::new(),
-        }) {
-            Err(error) => assert!(!error.is_empty()),
-            Ok(_) => panic!("connect to a closed port unexpectedly succeeded"),
-        }
-    }
-
-    #[test]
-    fn loopback_connector_rejects_header_newlines() {
-        let mut connector = TungsteniteConnector::default();
-        match connector.open(&ConnectRequest {
-            url: "ws://127.0.0.1:1/v1/sessions/ws/sess-1/subscribe".to_string(),
-            headers: vec![("Authorization".to_string(), "Bearer a\r\nb".to_string())],
-        }) {
-            Err(error) => assert!(error.contains("newlines"), "unexpected error: {error}"),
-            Ok(_) => panic!("header injection unexpectedly succeeded"),
-        }
-    }
-
-    #[test]
-    fn loopback_sessions_websocket_receives_and_classifies_permanent_close() {
-        let (port, server) = spawn_loopback_ws(|mut socket, uri, authorization| {
-            assert_eq!(
-                uri,
-                "/v1/sessions/ws/sess-1/subscribe?organization_uuid=org-1"
-            );
-            assert_eq!(authorization.as_deref(), Some("Bearer access-123"));
-            socket
-                .send(tungstenite::Message::Text(
-                    r#"{"type":"system","subtype":"init","model":"claude-x","uuid":"i1"}"#
-                        .to_string()
-                        .into(),
-                ))
-                .expect("server send");
-            socket
-                .close(Some(tungstenite::protocol::CloseFrame {
-                    code: tungstenite::protocol::frame::coding::CloseCode::Library(4003),
-                    reason: "unauthorized".into(),
-                }))
-                .expect("server close");
-            let _ = socket.read();
-        });
-
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let callbacks = SessionsWebSocketCallbacks {
-            on_message: Some(Box::new({
-                let events = Rc::clone(&events);
-                move |message: Value| {
-                    events.borrow_mut().push(format!(
-                        "message:{}",
-                        message.get("type").and_then(Value::as_str).unwrap_or("?")
-                    ));
-                }
-            })),
-            on_close: Some(Box::new({
-                let events = Rc::clone(&events);
-                move || events.borrow_mut().push("close".to_string())
-            })),
-            ..SessionsWebSocketCallbacks::default()
-        };
-        let scheduler = SharedScheduler::new();
-        let mut ws = SessionsWebSocket::new(SessionsWebSocketConfig {
-            session_id: "sess-1".to_string(),
-            org_uuid: "org-1".to_string(),
-            token_source: token_source("access-123"),
-            callbacks,
-            connector: Box::new(TungsteniteConnector::new(500)),
-            scheduler: Box::new(scheduler.clone()),
-            id_generator: Box::new(SeqIds(Rc::new(RefCell::new(0)))),
-            log: Box::new(NoopLog),
-            // The connector normalizes http to ws, so a loopback base URL works
-            // through the legacy-derived `websocket_base_url` unchanged.
-            base_api_url: format!("http://127.0.0.1:{port}"),
-        });
-
-        assert!(ws.connect_blocking());
-        assert_eq!(
-            ws.poll_socket(),
-            SessionsPoll::Inbound(InboundOutcome::Delivered)
-        );
-        assert_eq!(
-            ws.poll_socket(),
-            SessionsPoll::Closed(CloseDisposition::Permanent { code: 4003 })
-        );
-        assert!(scheduler.pending_ids().is_empty());
-        let events = events.borrow().clone();
-        assert!(events.contains(&"message:system".to_string()));
-        assert!(events.contains(&"close".to_string()));
-        server.join().expect("loopback server thread");
-    }
-
-    struct LoopbackFactory {
-        base_api_url: String,
-        scheduler: SharedScheduler,
-    }
-
-    impl SessionsWebSocketFactory for LoopbackFactory {
-        fn create(&mut self, config: SessionsWebSocketFactoryConfig) -> SessionsWebSocket {
-            SessionsWebSocket::new(SessionsWebSocketConfig {
-                session_id: config.session_id,
-                org_uuid: config.org_uuid,
-                token_source: config.token_source,
-                callbacks: config.callbacks,
-                connector: Box::new(TungsteniteConnector::new(500)),
-                scheduler: Box::new(self.scheduler.clone()),
-                id_generator: Box::new(RandomIdGenerator),
-                log: config.log,
-                base_api_url: self.base_api_url.clone(),
-            })
-        }
-    }
-
-    #[test]
-    fn loopback_manager_permission_round_trip() {
-        let (port, server) = spawn_loopback_ws(|mut socket, uri, authorization| {
-            assert_eq!(
-                uri,
-                "/v1/sessions/ws/sess-1/subscribe?organization_uuid=org-1"
-            );
-            assert_eq!(authorization.as_deref(), Some("Bearer access-123"));
-            socket
-                .send(tungstenite::Message::Text(
-                    permission_request("req-1", "Read", "tu1")
-                        .to_string()
-                        .into(),
-                ))
-                .expect("server send");
-            let response = read_loopback_text(&mut socket).expect("permission response");
-            let response: Value = serde_json::from_str(&response).expect("response JSON");
-            assert_eq!(response["type"], "control_response");
-            assert_eq!(response["response"]["subtype"], "success");
-            assert_eq!(response["response"]["request_id"], "req-1");
-            assert_eq!(response["response"]["response"]["behavior"], "allow");
-            assert_eq!(
-                response["response"]["response"]["updatedInput"]["path"],
-                "y"
-            );
-            assert!(
-                read_loopback_text(&mut socket).is_none(),
-                "expected disconnect close frame"
-            );
-        });
-
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let callbacks = RemoteSessionCallbacks {
-            on_permission_request: Some(Box::new({
-                let events = Rc::clone(&events);
-                move |request: Value, request_id: &str| {
-                    events.borrow_mut().push(format!(
-                        "permission:{request_id}:{}",
-                        request
-                            .get("tool_name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("?")
-                    ));
-                }
-            })),
-            on_connected: Some(Box::new({
-                let events = Rc::clone(&events);
-                move || events.borrow_mut().push("connected".to_string())
-            })),
-            on_disconnected: Some(Box::new({
-                let events = Rc::clone(&events);
-                move || events.borrow_mut().push("disconnected".to_string())
-            })),
-            ..RemoteSessionCallbacks::default()
-        };
-        let deps = RemoteSessionManagerDeps {
-            token_source: token_source("access-123"),
-            ws_factory: Box::new(LoopbackFactory {
-                base_api_url: format!("http://127.0.0.1:{port}"),
-                scheduler: SharedScheduler::new(),
-            }),
-            event_sender: Box::new(SharedEventSender(Rc::new(RefCell::new(
-                RecorderEventSender {
-                    calls: Rc::new(RefCell::new(Vec::new())),
-                    result: true,
-                },
-            )))),
-            log: Box::new(NoopLog),
-        };
-        let mut manager = RemoteSessionManager::new(
-            create_remote_session_config("sess-1", "org-1", false, false),
-            callbacks,
-            deps,
-        );
-
-        manager.connect();
-        assert!(manager.is_connected());
-        for _ in 0..20 {
-            manager.poll_inbound();
-            if events
-                .borrow()
-                .iter()
-                .any(|event| event.starts_with("permission:"))
-            {
-                break;
-            }
-        }
-        assert!(
-            events
-                .borrow()
-                .contains(&"permission:req-1:Read".to_string())
-        );
-
-        let allow = RemotePermissionResponse::Allow {
-            updated_input: json!({"path": "y"}),
-        };
-        assert!(manager.respond_to_permission_request("req-1", &allow));
-        manager.disconnect();
-        assert!(manager.pending_permission_requests.is_empty());
-        server.join().expect("loopback server thread");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

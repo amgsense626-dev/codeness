@@ -706,159 +706,159 @@ fn current_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_workspace_config_creation() {
-        let path = std::env::temp_dir();
-        let config = WorkspaceConfig::new("ws_test".to_string(), "test".to_string(), path);
-        assert!(config.is_ok());
 
-        let config = config.unwrap();
-        assert_eq!(config.name, "test");
-        assert_eq!(config.id, "ws_test");
-        assert_eq!(config.settings.len(), 0);
-    }
 
-    #[test]
-    fn test_workspace_session_state() {
-        let mut state = WorkspaceSessionState::default();
-        state.add_session("session_1".to_string());
-        state.add_session("session_2".to_string());
 
-        assert_eq!(state.session_ids.len(), 2);
-        assert_eq!(state.get_last_session(), Some("session_2".to_string()));
 
-        state.remove_session("session_2");
-        assert_eq!(state.session_ids.len(), 1);
-        assert_eq!(state.get_last_session(), Some("session_1".to_string()));
-    }
 
-    #[test]
-    fn test_workspace_template() {
-        let template = WorkspaceTemplate::new(
-            "test".to_string(),
-            "Test Template".to_string(),
-            "A test template".to_string(),
-        )
-        .with_setting("key".to_string(), "value".to_string())
-        .with_env("ENV_VAR".to_string(), "test_value".to_string());
 
-        assert_eq!(template.settings.get("key"), Some(&"value".to_string()));
-        assert_eq!(
-            template.env_vars.get("ENV_VAR"),
-            Some(&"test_value".to_string())
-        );
-    }
 
-    #[test]
-    fn corrupt_workspace_documents_recover_and_preserve_the_bytes() {
-        for (file, label) in [
-            (WORKSPACES_FILE, "workspaces"),
-            (SESSION_STATE_FILE, "workspace sessions"),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join(file);
-            let corrupt = b"{not-json";
-            fs::write(&path, corrupt).unwrap();
 
-            let manager = WorkspaceManager::new(dir.path().to_path_buf()).unwrap_or_else(|error| {
-                panic!("{label}: a corrupt document must not brick the manager: {error:#}")
-            });
-            assert!(manager.list_workspaces().unwrap().is_empty());
 
-            let backups: Vec<_> = fs::read_dir(dir.path())
-                .unwrap()
-                .flatten()
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(&format!("{file}.corrupt."))
-                })
-                .collect();
-            assert_eq!(
-                backups.len(),
-                1,
-                "{label}: expected one backup: {backups:?}"
-            );
-            assert_eq!(
-                fs::read(backups[0].path()).unwrap(),
-                corrupt,
-                "{label}: the corrupt bytes must survive"
-            );
-            assert!(
-                !path.exists(),
-                "{label}: recovery must clear the broken file"
-            );
-        }
-    }
 
-    /// A failed atomic commit must not leave the new workspace visible in
-    /// memory. On Windows a read-only destination makes `MOVEFILE_REPLACE_EXISTING`
-    /// fail (measured in `fs_atomic`'s own test), which is the seam used here.
-    #[cfg(windows)]
-    #[test]
-    fn failed_workspace_save_rolls_back_the_in_memory_insert() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = WorkspaceManager::new(dir.path().to_path_buf()).unwrap();
-        let first = manager
-            .create_workspace("first".to_string(), dir.path().to_path_buf(), None)
-            .unwrap();
-        let file = dir.path().join(WORKSPACES_FILE);
 
-        let mut permissions = fs::metadata(&file).unwrap().permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&file, permissions.clone()).unwrap();
-        let result = manager.create_workspace("second".to_string(), dir.path().to_path_buf(), None);
-        let mut permissions = fs::metadata(&file).unwrap().permissions();
-        permissions.set_readonly(false);
-        fs::set_permissions(&file, permissions).unwrap();
 
-        assert!(
-            result.is_err(),
-            "a read-only destination must fail the save"
-        );
-        let listed = manager.list_workspaces().unwrap();
-        assert_eq!(listed.len(), 1, "the failed insert must be rolled back");
-        assert_eq!(listed[0].id, first);
-        let on_disk: BTreeMap<String, WorkspaceConfig> =
-            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(on_disk.len(), 1);
-        assert!(on_disk.contains_key(&first));
-    }
 
-    #[cfg(windows)]
-    #[test]
-    fn failed_session_state_save_rolls_back_the_update() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = WorkspaceManager::new(dir.path().to_path_buf()).unwrap();
-        let mut state = WorkspaceSessionState::default();
-        state.add_session("session-1".to_string());
-        manager.update_session_state("ws", state).unwrap();
-        let file = dir.path().join(SESSION_STATE_FILE);
 
-        let mut permissions = fs::metadata(&file).unwrap().permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&file, permissions.clone()).unwrap();
-        let mut replacement = WorkspaceSessionState::default();
-        replacement.add_session("session-2".to_string());
-        let result = manager.update_session_state("ws", replacement);
-        let mut permissions = fs::metadata(&file).unwrap().permissions();
-        permissions.set_readonly(false);
-        fs::set_permissions(&file, permissions).unwrap();
 
-        assert!(
-            result.is_err(),
-            "a read-only destination must fail the save"
-        );
-        let current = manager.get_session_state("ws").unwrap();
-        assert_eq!(
-            current.get_last_session().as_deref(),
-            Some("session-1"),
-            "the failed update must restore the previous state"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

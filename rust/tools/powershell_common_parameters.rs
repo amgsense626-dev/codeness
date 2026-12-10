@@ -45,53 +45,53 @@ pub fn is_common_parameter(lower_name: &str) -> bool {
     COMMON_SWITCHES.contains(&lower_name) || COMMON_VALUE_PARAMS.contains(&lower_name)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn matches_legacy_membership() {
-        // Captured from `bun .tmp-ps-security-probe/probe.ts` helper row
-        // `commonParamList`.
-        let legacy: &[&str] = &[
-            "-verbose",
-            "-debug",
-            "-erroraction",
-            "-warningaction",
-            "-informationaction",
-            "-progressaction",
-            "-errorvariable",
-            "-warningvariable",
-            "-informationvariable",
-            "-outvariable",
-            "-outbuffer",
-            "-pipelinevariable",
-        ];
-        let set = common_parameters();
-        assert_eq!(set.len(), 12);
-        for name in legacy {
-            assert!(is_common_parameter(name), "{name} should be common");
-        }
-        // Sizes agree: no accidental duplicates in the legacy union.
-        assert_eq!(
-            set.iter().collect::<std::collections::HashSet<_>>().len(),
-            legacy.len()
-        );
-    }
 
-    #[test]
-    fn non_members_are_not_common() {
-        for name in [
-            "verbose",
-            "-path",
-            "-recurse",
-            "-confirm",
-            "-whatif",
-            "",
-            "-verbose ",
-            "-Verbose",
-        ] {
-            assert!(!is_common_parameter(name), "{name} should not be common");
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

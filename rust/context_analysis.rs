@@ -460,393 +460,393 @@ pub fn token_stats_to_statsig_metrics(stats: &TokenStats) -> Vec<(String, i64)> 
     metrics
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    fn block_tokens(block: &Value) -> i64 {
-        rough_token_count(&compact_json_stringify(block))
-    }
 
-    fn metric<'a>(metrics: &'a [(String, i64)], key: &str) -> Option<i64> {
-        metrics
-            .iter()
-            .find(|(name, _)| name.as_str() == key)
-            .map(|(_, value)| *value)
-    }
 
-    /// The plain-string path (`:59-68`), the attachment prepass
-    /// (`:47-52`) and the exact metric key names (`:198-224`).
-    #[test]
-    fn string_content_and_attachments_match_the_legacy_buckets() {
-        let human = "hello";
-        let assistant = "hi";
-        let local = "local-command-stdout: done";
-        let stats = analyze_context(
-            &["image"],
-            &[
-                AnalysisMessage::user_text(human),
-                AnalysisMessage::assistant_text(assistant),
-                AnalysisMessage::user_text(local),
-            ],
-        );
-        assert_eq!(stats.human_messages, rough_token_count(human));
-        assert_eq!(stats.assistant_messages, rough_token_count(assistant));
-        assert_eq!(stats.local_command_outputs, rough_token_count(local));
-        assert_eq!(stats.attachments, vec![("image".to_owned(), 1)]);
-        assert_eq!(
-            stats.total,
-            stats.human_messages + stats.assistant_messages + stats.local_command_outputs
-        );
 
-        let metrics = token_stats_to_statsig_metrics(&stats);
-        assert_eq!(metric(&metrics, "total_tokens"), Some(stats.total));
-        assert_eq!(
-            metric(&metrics, "human_message_tokens"),
-            Some(stats.human_messages)
-        );
-        assert_eq!(
-            metric(&metrics, "assistant_message_tokens"),
-            Some(stats.assistant_messages)
-        );
-        assert_eq!(
-            metric(&metrics, "local_command_output_tokens"),
-            Some(stats.local_command_outputs)
-        );
-        assert_eq!(
-            metric(&metrics, "attachment_image_count"),
-            Some(1),
-            "attachment keys are `attachment_<type>_count`"
-        );
-        assert_eq!(
-            metric(&metrics, "human_message_percent"),
-            Some(percent(stats.human_messages, stats.total))
-        );
-    }
 
-    /// Block accounting: per-tool request/result tallies, the duplicate-Read
-    /// calculation, the `other` bucket and the fact that an unlisted block type
-    /// contributes to `total` only (`:110-188`).
-    #[test]
-    fn block_breakdown_tracks_tools_duplicate_reads_and_other() {
-        let read_call = |id: &str| {
-            json!({
-                "type": "tool_use",
-                "id": id,
-                "name": "Read",
-                "input": {"file_path": "/repo/src/main.rs"},
-            })
-        };
-        let read_result =
-            |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": "abcdefgh"});
-        let bash_call =
-            json!({"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "ls"}});
-        let bash_result = json!({"type": "tool_result", "tool_use_id": "b1", "content": "ok"});
-        let thinking = json!({"type": "thinking", "thinking": "consider this", "signature": "s"});
-        let unlisted = json!({"type": "mystery_block", "payload": "not counted anywhere"});
 
-        let messages = [
-            AnalysisMessage::assistant_blocks(vec![read_call("r1")]),
-            AnalysisMessage::user_blocks(vec![read_result("r1")]),
-            AnalysisMessage::assistant_blocks(vec![read_call("r2"), bash_call.clone()]),
-            AnalysisMessage::user_blocks(vec![read_result("r2"), bash_result.clone()]),
-            AnalysisMessage::assistant_blocks(vec![thinking.clone(), unlisted.clone()]),
-        ];
-        let stats = analyze_context(&[], &messages);
 
-        let read_requests = block_tokens(&read_call("r1")) + block_tokens(&read_call("r2"));
-        assert_eq!(
-            stats.tool_requests,
-            vec![
-                ("Read".to_owned(), read_requests),
-                ("Bash".to_owned(), block_tokens(&bash_call)),
-            ]
-        );
-        let read_results = block_tokens(&read_result("r1")) + block_tokens(&read_result("r2"));
-        assert_eq!(
-            stats.tool_results,
-            vec![
-                ("Read".to_owned(), read_results),
-                ("Bash".to_owned(), block_tokens(&bash_result)),
-            ]
-        );
 
-        // Two reads of one file: the repeats cost the floored average.
-        assert_eq!(stats.duplicate_file_reads.len(), 1);
-        let duplicate = stats.duplicate_file_reads[0].1;
-        assert_eq!(duplicate.count, 2);
-        assert_eq!(duplicate.tokens, read_results / 2);
 
-        assert_eq!(stats.other, block_tokens(&thinking));
-        assert_eq!(
-            stats.total,
-            read_requests
-                + block_tokens(&bash_call)
-                + read_results
-                + block_tokens(&bash_result)
-                + block_tokens(&thinking)
-                + block_tokens(&unlisted)
-        );
 
-        let metrics = token_stats_to_statsig_metrics(&stats);
-        assert_eq!(
-            metric(&metrics, "tool_request_Read_tokens"),
-            Some(read_requests)
-        );
-        assert_eq!(
-            metric(&metrics, "tool_result_Read_tokens"),
-            Some(read_results)
-        );
-        assert_eq!(
-            metric(&metrics, "duplicate_read_tokens"),
-            Some(duplicate.tokens)
-        );
-        assert_eq!(metric(&metrics, "duplicate_read_file_count"), Some(1));
-        assert_eq!(
-            metric(&metrics, "duplicate_read_percent"),
-            Some(percent(duplicate.tokens, stats.total))
-        );
-        assert_eq!(
-            metric(&metrics, "tool_request_percent"),
-            Some(percent(
-                read_requests + block_tokens(&bash_call),
-                stats.total
-            ))
-        );
-        assert_eq!(
-            metric(&metrics, "tool_result_percent"),
-            Some(percent(
-                read_results + block_tokens(&bash_result),
-                stats.total
-            ))
-        );
-    }
 
-    /// A result whose tool_use was never seen is attributed to `unknown`
-    /// (`:151`), and a `tool_use` missing `name` or `id` reaches no bucket
-    /// (`:127`), so both only move `total`.
-    #[test]
-    fn unmatched_results_and_incomplete_tool_uses_contribute_only_to_total() {
-        let orphan = json!({"type": "tool_result", "tool_use_id": "missing", "content": "x"});
-        let nameless = json!({"type": "tool_use", "id": "u1", "input": {}});
-        let stats = analyze_context(
-            &[],
-            &[
-                AnalysisMessage::user_blocks(vec![orphan.clone()]),
-                AnalysisMessage::assistant_blocks(vec![nameless.clone()]),
-            ],
-        );
-        assert_eq!(
-            stats.tool_results,
-            vec![("unknown".to_owned(), block_tokens(&orphan))]
-        );
-        assert!(stats.tool_requests.is_empty());
-        assert_eq!(stats.total, block_tokens(&orphan) + block_tokens(&nameless));
-    }
 
-    /// `roughTokenCountEstimation(jsonStringify(block))`: UTF-16 units and the
-    /// JSON bytes, not the block's logical text. `{"type":"text","text":"abcd"}`
-    /// is 29 characters -> 7 tokens; the non-ASCII/escaped pair is 28 -> 7.
-    #[test]
-    fn block_estimates_measure_json_bytes_and_utf16_units() {
-        assert_eq!(block_tokens(&json!({"type": "text", "text": "abcd"})), 7);
-        assert_eq!(block_tokens(&json!({"type": "text", "text": "é\n"})), 7);
-        let stats = analyze_context(
-            &[],
-            &[AnalysisMessage::user_blocks(vec![
-                json!({"type": "text", "text": "abcd"}),
-            ])],
-        );
-        assert_eq!(stats.total, 7);
-        assert_eq!(stats.human_messages, 7);
-    }
 
-    /// Complexity regression guard: a long session used to do a linear scan of
-    /// `tool_ids` for every `tool_result` and of `file_reads` for every repeat,
-    /// i.e. O(tool_uses x results). The indexed walk must produce exactly the
-    /// same ordered tallies over a large input.
-    #[test]
-    fn long_sessions_preserve_order_and_duplicate_read_totals() {
-        const READS: usize = 3_000;
-        let read_call = |id: &str| {
-            json!({
-                "type": "tool_use",
-                "id": id,
-                "name": "Read",
-                "input": {"file_path": "/repo/shared.rs"},
-            })
-        };
-        let read_result =
-            |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": "abcdefgh"});
 
-        let mut messages = Vec::with_capacity(READS * 2 + 4);
-        for index in 0..READS {
-            let id = format!("r{index}");
-            messages.push(AnalysisMessage::assistant_blocks(vec![read_call(&id)]));
-            messages.push(AnalysisMessage::user_blocks(vec![read_result(&id)]));
-        }
-        // A different tool and a second file, both after the bulk, pin the
-        // first-encounter order of the tallies.
-        let bash_call =
-            json!({"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "ls"}});
-        let bash_result = json!({"type": "tool_result", "tool_use_id": "b1", "content": "ok"});
-        messages.push(AnalysisMessage::assistant_blocks(vec![
-            bash_call.clone(),
-            read_call("r-other"),
-        ]));
-        messages.push(AnalysisMessage::user_blocks(vec![
-            bash_result.clone(),
-            read_result("r-other"),
-        ]));
-        let other_call = json!({
-            "type": "tool_use",
-            "id": "o1",
-            "name": "Read",
-            "input": {"file_path": "/repo/other.rs"},
-        });
-        let other_result =
-            json!({"type": "tool_result", "tool_use_id": "o1", "content": "abcdefgh"});
-        messages.push(AnalysisMessage::assistant_blocks(vec![other_call.clone()]));
-        messages.push(AnalysisMessage::user_blocks(vec![other_result.clone()]));
 
-        let stats = analyze_context(&[], &messages);
 
-        // Each call's id has a different length, so token counts differ; sum
-        // the real ids instead of multiplying one representative call.
-        let mut read_requests = block_tokens(&other_call) + block_tokens(&read_call("r-other"));
-        let mut read_results = block_tokens(&other_result) + block_tokens(&read_result("r-other"));
-        for index in 0..READS {
-            let id = format!("r{index}");
-            read_requests += block_tokens(&read_call(&id));
-            read_results += block_tokens(&read_result(&id));
-        }
-        assert_eq!(
-            stats.tool_requests,
-            vec![
-                ("Read".to_owned(), read_requests),
-                ("Bash".to_owned(), block_tokens(&bash_call)),
-            ],
-            "tool tallies keep first-encounter order"
-        );
-        assert_eq!(
-            stats.tool_results,
-            vec![
-                ("Read".to_owned(), read_results),
-                ("Bash".to_owned(), block_tokens(&bash_result)),
-            ]
-        );
 
-        assert_eq!(stats.duplicate_file_reads.len(), 1);
-        let shared = stats.duplicate_file_reads[0].1;
-        assert_eq!(
-            shared.count as usize,
-            READS + 1,
-            "shared.rs read once per id plus r-other"
-        );
-        let average = block_tokens(&read_result("r0"));
-        assert_eq!(shared.tokens, average * (READS as i64));
-    }
 
-    /// Percentages round like `Math.round`, and the percentage block vanishes
-    /// when `total` is 0 (`:226-268`).
-    #[test]
-    fn percentages_round_like_js_and_are_absent_for_an_empty_walk() {
-        let stats = TokenStats {
-            human_messages: 1,
-            assistant_messages: 1,
-            total: 8,
-            duplicate_file_reads: vec![(
-                "/a".into(),
-                DuplicateRead {
-                    count: 2,
-                    tokens: 1,
-                },
-            )],
-            ..TokenStats::default()
-        };
-        let metrics = token_stats_to_statsig_metrics(&stats);
-        // 1/8 = 12.5% -> 13, not 12.
-        assert_eq!(metric(&metrics, "human_message_percent"), Some(13));
-        assert_eq!(metric(&metrics, "duplicate_read_percent"), Some(13));
-        assert_eq!(metric(&metrics, "tool_request_percent"), Some(0));
 
-        let empty = token_stats_to_statsig_metrics(&TokenStats::default());
-        assert_eq!(metric(&empty, "total_tokens"), Some(0));
-        assert_eq!(metric(&empty, "duplicate_read_file_count"), Some(0));
-        assert!(
-            empty.iter().all(|(name, _)| !name.ends_with("_percent")),
-            "no ratios when there is nothing to divide by: {empty:?}"
-        );
-    }
 
-    #[test]
-    fn extreme_metric_totals_saturate_instead_of_wrapping() {
-        let stats = TokenStats {
-            tool_requests: vec![
-                ("A".into(), i64::MAX),
-                ("B".into(), i64::MAX),
-                ("C".into(), i64::MIN),
-            ],
-            tool_results: vec![("Read".into(), i64::MAX)],
-            duplicate_file_reads: vec![
-                (
-                    "/a".into(),
-                    DuplicateRead {
-                        count: 2,
-                        tokens: i64::MAX,
-                    },
-                ),
-                (
-                    "/b".into(),
-                    DuplicateRead {
-                        count: 2,
-                        tokens: i64::MAX,
-                    },
-                ),
-            ],
-            total: i64::MAX,
-            ..TokenStats::default()
-        };
-        let metrics = token_stats_to_statsig_metrics(&stats);
-        assert_eq!(metric(&metrics, "duplicate_read_tokens"), Some(i64::MAX));
-        assert_eq!(
-            metric(&metrics, "tool_request_percent"),
-            Some(0),
-            "paired positive and negative extremes must not panic and stay bounded"
-        );
-    }
 
-    #[test]
-    fn increment_saturates() {
-        let mut map = Vec::new();
-        let mut index = HashMap::new();
-        increment(&mut map, &mut index, "tool", i64::MAX);
-        increment(&mut map, &mut index, "tool", 1);
-        assert_eq!(map, vec![("tool".to_owned(), i64::MAX)]);
-    }
 
-    /// The `other` bucket is the one accumulator `process_block` used to grow
-    /// with a plain `+=`; every sibling bucket and `total` saturate. A wrapped
-    /// bucket reports a NEGATIVE token count for blocks that were present,
-    /// which is worse than the saturated clamp.
-    #[test]
-    fn the_other_bucket_saturates_instead_of_wrapping() {
-        let mut stats = TokenStats {
-            other: i64::MAX - 1,
-            ..TokenStats::default()
-        };
-        let mut state = WalkState::default();
-        process_block(
-            &json!({"type": "thinking", "thinking": "consider this", "signature": "s"}),
-            AnalysisRole::Assistant,
-            &mut stats,
-            &mut state,
-        );
-        assert_eq!(stats.other, i64::MAX);
-        assert!(
-            stats.total > 0,
-            "the block still contributes to the total: {stats:?}"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

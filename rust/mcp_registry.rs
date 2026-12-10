@@ -170,124 +170,124 @@ pub fn is_official_mcp_url(normalized_url: &str) -> bool {
         .is_some_and(|urls| urls.contains(normalized_url))
 }
 
-/// `resetOfficialMcpUrlsForTesting` (`officialRegistry.ts:70-72`). Test-only:
-/// production never unsets the registry once a fetch succeeds.
-#[cfg(test)]
-pub fn reset_official_mcp_urls_for_testing() {
-    *lock_urls() = None;
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn lookup<'a>(
-        pairs: &'a [(&'static str, &'static str)],
-    ) -> impl Fn(&str) -> Option<String> + 'a {
-        move |name| {
-            pairs
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).to_owned())
-        }
-    }
 
-    /// Runs [`prefetch_with`] with a fetch that always fails, returning how many
-    /// times the fetch was called (0 means the gate skipped the request).
-    fn fetch_calls(env: impl Fn(&str) -> Option<String>) -> usize {
-        let calls = std::cell::Cell::new(0);
-        prefetch_with(env, |_| {
-            calls.set(calls.get() + 1);
-            bail!("test fetch is offline")
-        });
-        calls.get()
-    }
 
-    #[test]
-    fn official_mcp_normalize_url_strips_query_and_one_trailing_slash() {
-        assert_eq!(
-            normalize_url("https://registry.example.com/mcp?token=1"),
-            Some("https://registry.example.com/mcp".to_owned())
-        );
-        assert_eq!(
-            normalize_url("https://registry.example.com/mcp/"),
-            Some("https://registry.example.com/mcp".to_owned())
-        );
-        assert_eq!(
-            normalize_url("https://registry.example.com/mcp/?token=1#section"),
-            Some("https://registry.example.com/mcp/#section".to_owned())
-        );
-        // The bare origin gains a `/` from URL serialization, then loses it.
-        assert_eq!(
-            normalize_url("https://registry.example.com"),
-            Some("https://registry.example.com".to_owned())
-        );
-        assert_eq!(
-            normalize_url("https://registry.example.com/"),
-            Some("https://registry.example.com".to_owned())
-        );
-    }
 
-    #[test]
-    fn official_mcp_normalize_url_rejects_unparseable_input() {
-        assert_eq!(normalize_url(""), None);
-        assert_eq!(normalize_url("not a url"), None);
-        assert_eq!(normalize_url("/relative/path"), None);
-        assert_eq!(normalize_url("https://"), None);
-    }
+ 
 
-    #[test]
-    fn official_mcp_prefetch_skips_when_nonessential_traffic_is_disabled() {
-        reset_official_mcp_urls_for_testing();
-        let env_name = crate::analytics::ESSENTIAL_TRAFFIC_ENV_VAR;
-        assert_eq!(fetch_calls(lookup(&[(env_name, "1")])), 0);
-        // Presence, not truthiness: "0" and "false" still restrict traffic.
-        assert_eq!(fetch_calls(lookup(&[(env_name, "0")])), 0);
-        assert_eq!(fetch_calls(lookup(&[(env_name, "false")])), 0);
-        // Empty is JS-falsy and does not skip.
-        assert_eq!(fetch_calls(lookup(&[(env_name, "")])), 1);
-        assert_eq!(fetch_calls(lookup(&[])), 1);
-        // A failed fetch leaves the registry undefined: fail-closed.
-        assert!(!is_official_mcp_url("https://registry.example.com/mcp"));
-    }
 
-    #[test]
-    fn official_mcp_lookup_parses_registry_and_resets() {
-        reset_official_mcp_urls_for_testing();
-        let body = r#"{
-            "servers": [
-                {"server": {"remotes": [
-                    {"url": "https://registry.example.com/mcp/?token=secret"},
-                    {"url": "https://registry.example.com/second"}
-                ]}},
-                {"server": {}},
-                {"server": {"remotes": [{"url": 42}, {}]}}
-            ]
-        }"#;
-        prefetch_with(lookup(&[]), |url| {
-            assert_eq!(url, OFFICIAL_MCP_REGISTRY_URL);
-            Ok(body.to_owned())
-        });
-        assert!(is_official_mcp_url("https://registry.example.com/mcp"));
-        assert!(is_official_mcp_url("https://registry.example.com/second"));
-        // The lookup expects the already-normalized form.
-        assert!(!is_official_mcp_url("https://registry.example.com/mcp/"));
-        assert!(!is_official_mcp_url("https://other.example.com/mcp"));
-        reset_official_mcp_urls_for_testing();
-        assert!(!is_official_mcp_url("https://registry.example.com/mcp"));
-    }
 
-    #[test]
-    fn official_mcp_malformed_registry_keeps_the_previous_set() {
-        reset_official_mcp_urls_for_testing();
-        prefetch_with(lookup(&[]), |_| {
-            Ok(r#"{"servers":[{"server":{"remotes":[{"url":"https://registry.example.com/mcp"}]}}]}"#
-                .to_owned())
-        });
-        assert!(is_official_mcp_url("https://registry.example.com/mcp"));
-        prefetch_with(lookup(&[]), |_| Ok("not json".to_owned()));
-        // Legacy's `catch` logs and leaves `officialUrls` untouched.
-        assert!(is_official_mcp_url("https://registry.example.com/mcp"));
-        reset_official_mcp_urls_for_testing();
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

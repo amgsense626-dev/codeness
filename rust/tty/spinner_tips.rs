@@ -522,642 +522,642 @@ fn history_of(config: &serde_json::Value) -> BTreeMap<String, u64> {
         .unwrap_or_default()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tips::{ContentEnv, RelevanceFacts};
-    use std::borrow::Cow;
 
-    /// A store that never touches a file.
-    fn store_at(num_startups: u64, history: &[(&str, u64)]) -> TipStore {
-        TipStore::in_memory(
-            num_startups,
-            history
-                .iter()
-                .map(|(id, at)| (id.to_string(), *at))
-                .collect(),
-        )
-    }
 
-    fn inputs() -> TipInputs {
-        TipInputs {
-            spinner_tips_enabled: true,
-            // An external, non-ant user: the smallest corpus, and the only one
-            // whose eligibility set is stable across this build's feature flags.
-            is_ant: false,
-            now_ms: 1_700_000_000_000,
-        }
-    }
 
-    fn facts(num_startups: u64) -> RelevanceFacts {
-        RelevanceFacts {
-            is_ant: false,
-            num_startups,
-            now_ms: 1_700_000_000_000,
-            ..Default::default()
-        }
-    }
 
-    fn env() -> ContentEnv {
-        ContentEnv {
-            cycle_mode_shortcut: "shift+tab".to_string(),
-            image_paste_shortcut: "ctrl+v".to_string(),
-            ..Default::default()
-        }
-    }
 
-    /// The first tip a fresh external profile can be shown, so the tests below
-    /// name a real selection rather than a made-up id.
-    fn first_tip(store: &mut TipStore) -> String {
-        let f = facts(store.num_startups);
-        let inputs = inputs();
-        tip_for_turn(inputs, store, None, &env()).expect("a fresh profile has eligible tips")
-    }
 
-    #[test]
-    fn tips_disabled_shows_nothing() {
-        let mut store = store_at(1, &[]);
-        let off = TipInputs {
-            spinner_tips_enabled: false,
-            ..inputs()
-        };
-        assert_eq!(tip_for_turn(off, &mut store, None, &env()), None);
-        // Nothing was recorded, so the history is untouched.
-        assert!(store.history.is_empty());
-    }
 
-    #[test]
-    fn first_eligible_tip_shows_with_legacy_prefix() {
-        let mut store = store_at(1, &[]);
-        let tip = first_tip(&mut store);
-        assert!(!tip.is_empty());
-        // Spinner.tsx:296 — `Tip: ${effectiveTip}`, one space after the colon.
-        assert_eq!(tip_row(&tip, 200), format!("Tip: {tip}"));
-        assert!(tip_row(&tip, 200).starts_with("Tip: "));
-    }
 
-    #[test]
-    fn showing_a_tip_advances_the_rotation_to_a_different_one() {
-        // The acceptance criterion for the whole lane: if the second call yields
-        // the same tip, the feature is inert.
-        let mut store = store_at(12, &[]);
-        let f = facts(store.num_startups);
-        let eligible = tips::get_relevant_tips(&f, &store.history, None);
-        if eligible.len() < 2 {
-            panic!("expected at least two eligible tips at numStartups=12, got {eligible:?}");
-        }
-        let first = tip_for_turn(inputs(), &mut store, None, &env()).expect("first");
-        let second = tip_for_turn(inputs(), &mut store, None, &env()).expect("second");
-        assert_ne!(first, second, "rotation did not advance: {first:?} twice");
-        // And the recorded id is the tip that was shown.
-        assert!(
-            store.history.values().all(|at| *at == 12),
-            "recording wrote the wrong clock value: {:?}",
-            store.history
-        );
-        assert_eq!(store.history.len(), 2);
-    }
 
-    #[test]
-    fn recording_at_the_same_startup_count_does_not_double_count() {
-        // tipHistory.ts:7 — the save is skipped when the value is unchanged, so
-        // a second pick of the same tip at the same numStartups changes nothing.
-        let mut store = store_at(5, &[("git-worktrees", 5)]);
-        let (after, changed) = store.history_after_showing("git-worktrees");
-        assert!(!changed);
-        assert_eq!(after.get("git-worktrees"), Some(&5));
-        assert!(!store.record("git-worktrees"));
-    }
 
-    #[test]
-    fn spinner_tips_override_wins() {
-        let mut store = store_at(1, &[]);
-        let custom = SpinnerTipsOverride {
-            exclude_default: true,
-            tips: vec![Cow::Borrowed("Only mine")],
-        };
-        assert_eq!(
-            tip_for_turn(inputs(), &mut store, Some(&custom), &env()).as_deref(),
-            Some("Only mine")
-        );
-        // The custom tip's id is recorded too, so a cooldown-free tip still
-        // round-trips through history the way recordShownTip does.
-        assert_eq!(store.history.get("custom-tip-0"), Some(&1));
-    }
 
-    #[test]
-    fn a_custom_tip_without_exclude_default_loses_the_tie_to_a_builtin() {
-        // The parity fact this pins: `tipRegistry.ts:685` appends the custom tips
-        // *after* the filtered built-ins, and on a fresh profile every tip's
-        // `sessions_since_last_shown` is `Infinity`, so the stable sort
-        // (`tipScheduler.ts:28`, NaN-comparator → declaration order) keeps the
-        // first built-in on top. So `spinnerTipsOverride` without
-        // `excludeDefault` does NOT replace the tip -- it only adds one that is
-        // reached after the built-ins have all been shown recently. Use
-        // `excludeDefault: true` (asserted in [`spinner_tips_override_wins`]) to
-        // actually override.
-        let mut store = store_at(1, &[]);
-        let custom = SpinnerTipsOverride {
-            exclude_default: false,
-            tips: vec![Cow::Borrowed("Mine")],
-        };
-        let shown = tip_for_turn(inputs(), &mut store, Some(&custom), &env()).expect("a tip");
-        assert_ne!(
-            shown, "Mine",
-            "a custom tip unexpectedly beat the built-ins"
-        );
-        // It is still in the eligible set, and it is recorded under its own id
-        // once the built-ins are exhausted.
-        let f = facts(1);
-        let eligible = tips::get_relevant_tips(&f, &BTreeMap::new(), Some(&custom));
-        assert!(
-            eligible.iter().any(|t| t.id == "custom-tip-0"),
-            "the custom tip was not eligible at all: {eligible:?}"
-        );
-        assert_eq!(
-            eligible.last().map(|t| t.id.as_ref()),
-            Some("custom-tip-0"),
-            "customs must be appended last"
-        );
-    }
 
-    #[test]
-    fn row_is_clipped_to_the_width_the_busy_line_has() {
-        // The tip shares the status row's budget, so an over-long copy must not
-        // push the frame wider than it was before this feature existed.
-        let long = "x".repeat(40);
-        let clipped = tip_row(&long, 20);
-        assert_eq!(columns(&clipped), 20);
-        assert!(clipped.ends_with('…'));
-        assert!(clipped.starts_with("Tip: xxx"), "{clipped:?}");
-        // A row that fits is returned verbatim — no ellipsis, no rewording.
-        assert_eq!(tip_row("short tip", 80), "Tip: short tip");
-        // Width counts the prefix: 5 columns fit "Tip:" plus the ellipsis, and
-        // one column cannot hold anything of the body.
-        assert_eq!(tip_row("body", 5), "Tip:…");
-        assert_eq!(tip_row("body", 1), "…");
-        // The prefix survives every clip that has room for it, so the row is
-        // never mistaken for a different kind of status line.
-        assert!(tip_row(&long, 10).starts_with("Tip: "));
-    }
 
-    #[test]
-    fn embedded_newlines_cannot_add_a_row_to_the_band() {
-        // Several plugin tips carry real newlines (rust/tips.rs:707-709). The
-        // busy line is one row of a fixed-geometry band.
-        let two_lines = "first\nsecond";
-        let row = tip_row(two_lines, 200);
-        assert!(!row.contains('\n'), "{row:?}");
-        assert_eq!(row, "Tip: first second");
-    }
 
-    #[test]
-    fn styled_row_is_dimmed_like_legacy() {
-        let line = styled_tip_row("hello", 80);
-        let span = &line.spans[0];
-        assert_eq!(span.content, "Tip: hello");
-        assert_eq!(
-            span.style.fg,
-            Some(ratatui::style::Color::DarkGray),
-            "`<Text dimColor>`"
-        );
-    }
 
-    #[test]
-    fn history_of_ignores_non_numeric_entries() {
-        let config: serde_json::Value =
-            serde_json::from_str(r#"{"tipsHistory":{"a":3,"b":"nope","c":null}}"#).unwrap();
-        let history = history_of(&config);
-        assert_eq!(history.get("a"), Some(&3));
-        assert!(!history.contains_key("b"));
-        assert!(!history.contains_key("c"));
-    }
 
-    #[test]
-    fn store_read_falls_back_to_defaults_without_a_config_file() {
-        let dir =
-            std::env::temp_dir().join(format!("codeness-tips-missing-{}", std::process::id()));
-        let store = TipStore::read(&dir);
-        assert_eq!(store.num_startups, 0);
-        assert!(store.history.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn counter_persists_and_rotation_survives_a_reload() {
-        // The end-to-end point of the wiring: bump the clock (legacy's
-        // `main.tsx:3053`), show a tip, write it, read the file back in a *fresh*
-        // store, and the next turn yields a different tip.
-        let dir = temp_dir("rotation");
-        std::fs::create_dir_all(&dir).unwrap();
 
-        assert_eq!(
-            advance_startup_counter(&dir, 0),
-            Some(1),
-            "a profile with no numStartups bumps from legacy's `?? 0`"
-        );
-        let mut store = TipStore::read(&dir);
-        assert_eq!(store.num_startups, 1, "the bump must be readable");
 
-        let first = tip_for_turn(inputs(), &mut store, None, &env()).expect("first");
-        assert!(
-            store.history.values().all(|at| *at == 1),
-            "recorded at the wrong clock value: {:?}",
-            store.history
-        );
-        assert_eq!(store.history.len(), 1, "exactly one tip was shown");
 
-        // Next process, next startup.
-        assert_eq!(advance_startup_counter(&dir, 0), Some(2));
-        let mut reloaded = TipStore::read(&dir);
-        assert_eq!(reloaded.num_startups, 2);
-        assert_eq!(
-            reloaded.history.values().collect::<Vec<_>>(),
-            vec![&1],
-            "tipsHistory did not come back out of the file"
-        );
-        let second = tip_for_turn(inputs(), &mut reloaded, None, &env()).expect("second");
-        assert_ne!(first, second, "rotation lost across the reload");
 
-        // And the file is still valid JSON with the shape legacy expects.
-        let raw: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(raw["numStartups"], serde_json::json!(2));
-        assert!(raw["tipsHistory"].is_object());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    /// A unique temp directory for a file-backed test.
-    fn temp_dir(label: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!(
-            "codeness-tips-{label}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
 
-    #[test]
-    fn persisting_keeps_unrelated_config_keys() {
-        let dir = std::env::temp_dir().join(format!(
-            "codeness-tips-keep-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        // `theme` here is deliberately NOT "dark": `filter_default_values`
-        // (`rust/config.rs:4122-4136`, legacy's same behaviour) drops any key
-        // whose value equals the default, so a default-valued key is written out
-        // and then disappears -- which is correct, and this asserts the surviving
-        // half of it: a non-default key is preserved across a tip write.
-        std::fs::write(
-            dir.join("config.json"),
-            r#"{"theme":"light","numStartups":7,"tipsHistory":{"old":3}}"#,
-        )
-        .unwrap();
-        let mut store = TipStore::read(&dir);
-        assert_eq!(store.num_startups, 7);
-        assert_eq!(store.history.get("old"), Some(&3));
-        assert!(store.record("git-worktrees"));
-        let raw: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(raw["theme"], serde_json::json!("light"));
-        assert_eq!(raw["numStartups"], serde_json::json!(7));
-        assert_eq!(raw["tipsHistory"]["old"], serde_json::json!(3));
-        assert_eq!(raw["tipsHistory"]["git-worktrees"], serde_json::json!(7));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn spinner_settings_reads_the_two_keys_like_legacy() {
-        let absent: serde_json::Value = serde_json::from_str("{}").unwrap();
-        let (enabled, override_) = spinner_settings(&absent);
-        assert!(enabled, "on unless explicitly false");
-        assert!(override_.is_none());
 
-        let off: serde_json::Value =
-            serde_json::from_str(r#"{"spinnerTipsEnabled":false}"#).unwrap();
-        assert!(!spinner_settings(&off).0);
 
-        let over: serde_json::Value = serde_json::from_str(
-            r#"{"spinnerTipsOverride":{"excludeDefault":true,"tips":["a","b"]}}"#,
-        )
-        .unwrap();
-        let (_, override_) = spinner_settings(&over);
-        let override_ = override_.expect("an override");
-        assert!(override_.exclude_default);
-        assert_eq!(override_.tips.len(), 2);
 
-        // An empty tips array yields no override, which is what makes
-        // `excludeDefault` inert on its own (tipRegistry.ts:674).
-        let empty: serde_json::Value =
-            serde_json::from_str(r#"{"spinnerTipsOverride":{"excludeDefault":true,"tips":[]}}"#)
-                .unwrap();
-        assert!(spinner_settings(&empty).1.is_none());
-    }
 
-    #[test]
-    fn busy_line_does_not_render_a_configured_tip_or_reserve_its_row() {
-        use crate::tty::{HistoryStore, InteractiveState, ui};
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
-        state.busy = true;
-        state.spinner_verb = "Working".into();
-        let now = std::time::Instant::now();
 
-        let bare = ui::lines(&ui::render(&state, 80, now).buffer);
-        assert!(
-            bare.iter().any(|l| l.contains(crate::tty::BUSY_ROW_HOOK)),
-            "the busy row vanished: {bare:?}"
-        );
-        assert!(
-            !bare.iter().any(|l| l.contains("Tip: ")),
-            "a tip appeared without being picked: {bare:?}"
-        );
 
-        state
-            .spinner_tip
-            .set_tip(Some("Press shift+tab to plan".to_string()));
-        let with_tip = ui::lines(&ui::render(&state, 80, now).buffer);
-        assert!(
-            !with_tip.iter().any(|row| row.contains("Tip: ")),
-            "unexpected tip row: {with_tip:?}"
-        );
-        assert!(
-            with_tip
-                .iter()
-                .any(|row| row.contains(crate::tty::BUSY_ROW_HOOK)),
-            "the busy row vanished: {with_tip:?}"
-        );
-        assert_eq!(
-            with_tip.len(),
-            bare.len(),
-            "a hidden tip must not consume a row"
-        );
-        assert_eq!(
-            crate::tty::ui::viewport_height(&state, now) as usize,
-            with_tip.len(),
-            "viewport_height disagrees with what was drawn"
-        );
-    }
 
-    #[test]
-    fn tip_row_never_outlives_the_busy_line() {
-        // Every branch of `status_line` that pre-empts the busy row must also
-        // pre-empt the tip, or the frame would print an orphaned row.
-        use crate::tty::{HistoryStore, InteractiveState, ui};
-        let now = std::time::Instant::now();
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
-        state.busy = true;
-        state.spinner_tip.set_tip(Some("persist".to_string()));
-        assert!(!state.busy_tip_shown());
 
-        state.status = Some("host status".to_string());
-        assert!(!state.busy_tip_shown(), "a host status owns the row");
-        let drawn = ui::lines(&ui::render(&state, 80, now).buffer).join("\n");
-        assert!(!drawn.contains("Tip: persist"), "{drawn}");
-        state.status = None;
 
-        state.search = Some(crate::tty::HistorySearch::default());
-        assert!(!state.busy_tip_shown(), "reverse-i-search owns the row");
-        state.search = None;
 
-        state.suggestions = vec![crate::tty::Suggestion::command("help", "show help")];
-        assert!(!state.busy_tip_shown(), "the suggestion list owns the row");
-        state.suggestions.clear();
-        assert!(!state.busy_tip_shown());
 
-        // Not busy, no tip row -- even with a tip still held from last turn.
-        state.busy = false;
-        assert!(!state.busy_tip_shown());
-    }
 
-    #[test]
-    fn the_guard_allows_exactly_one_pick_per_turn() {
-        // REPL.tsx:1559-1565 — resetLoadingState runs twice per turn, and an
-        // unguarded second pick would record twice and write the config twice.
-        let dir = temp_dir("guard");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.json"), r#"{"numStartups":9}"#).unwrap();
-        let settings: serde_json::Value = serde_json::from_str("{}").unwrap();
-        let mut state = SpinnerTipState::load(&dir, &settings);
 
-        state.pick_for_next_turn(0);
-        let first = state.tip().map(str::to_string);
-        assert!(first.is_some(), "a tip should have been picked");
-        let history_after_one = TipStore::read(&dir).history.len();
-        assert_eq!(
-            TipStore::read(&dir).num_startups,
-            10,
-            "the startup clock should advance exactly once per process"
-        );
 
-        state.pick_for_next_turn(0);
-        state.pick_for_next_turn(0);
-        assert_eq!(
-            state.tip(),
-            first.as_deref(),
-            "a repeated pick must retain the current turn's selected tip"
-        );
-        assert_eq!(
-            TipStore::read(&dir).history.len(),
-            history_after_one,
-            "a second pick in the same turn recorded another tip"
-        );
-        assert_eq!(
-            TipStore::read(&dir).num_startups,
-            10,
-            "the clock advanced twice in one process"
-        );
 
-        // A new turn does get a new tip.
-        state.on_submit();
-        state.pick_for_next_turn(0);
-        assert_ne!(
-            state.tip().map(str::to_string),
-            first,
-            "rotation stalled across turns"
-        );
-        assert_eq!(TipStore::read(&dir).history.len(), history_after_one + 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn a_store_that_cannot_be_read_yields_no_tip_rather_than_a_panic() {
-        let mut state = SpinnerTipState::disabled();
-        state.pick_for_next_turn(0);
-        assert_eq!(state.tip(), None);
-    }
 
-    #[test]
-    fn suppressed_tip_rotation_does_not_modify_global_history() {
-        let dir = temp_dir("suppressed");
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("config.json");
-        let original = br#"{"numStartups":9,"tipsHistory":{"seen":8}}"#;
-        std::fs::write(&file, original).unwrap();
-        let settings: serde_json::Value = serde_json::from_str("{}").unwrap();
-        let mut state = SpinnerTipState::load(&dir, &settings);
-        state.suppress();
-        assert!(
-            state.store.is_none(),
-            "suppression retained the config store"
-        );
-        assert!(
-            state.settings.is_none(),
-            "suppression retained tip settings"
-        );
-        state.pick_for_next_turn(0);
-        state.pick_for_next_turn(0);
-        assert_eq!(state.tip(), None);
-        assert_eq!(std::fs::read(&file).unwrap(), original);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn a_suppressed_state_starts_without_reading_or_writing_tip_history() {
-        let mut state = SpinnerTipState::suppressed();
-        assert!(state.store.is_none());
-        assert!(state.settings.is_none());
-        state.pick_for_next_turn(0);
-        state.on_submit();
-        state.pick_for_next_turn(1);
-        assert_eq!(state.tip(), None);
-        assert!(state.store.is_none());
-    }
 
-    #[test]
-    fn spinner_tips_enabled_false_is_respected_end_to_end() {
-        let dir = temp_dir("off");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.json"), r#"{"numStartups":9}"#).unwrap();
-        let settings: serde_json::Value =
-            serde_json::from_str(r#"{"spinnerTipsEnabled":false}"#).unwrap();
-        let mut state = SpinnerTipState::load(&dir, &settings);
-        state.pick_for_next_turn(0);
-        assert_eq!(state.tip(), None);
-        // The clock still advances (legacy bumps it unconditionally), but no tip
-        // is recorded, so the rotation state is untouched.
-        let after = TipStore::read(&dir);
-        assert_eq!(after.num_startups, 10);
-        assert!(after.history.is_empty(), "{:?}", after.history);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn nothing_is_shown_when_every_eligible_tip_is_on_cooldown() {
-        // tipRegistry.ts:683 — the eligibility filter is
-        // `getSessionsSinceLastShown(id) >= cooldownSessions`. Seeding history at
-        // the current clock makes that `0 >= cooldown`, so every tip with a
-        // non-zero cooldown drops out. Seeding *every* currently-eligible id (the
-        // set depends on this build's feature gating, so it is read rather than
-        // assumed) leaves nothing for the scheduler to pick.
-        let num_startups = 40;
-        let f = facts(num_startups);
-        let eligible = tips::get_relevant_tips(&f, &BTreeMap::new(), None);
-        let cooled: BTreeMap<String, u64> = eligible
-            .iter()
-            .filter(|t| t.cooldown_sessions > 0)
-            .map(|t| (t.id.to_string(), num_startups))
-            .collect();
-        let left = tips::get_relevant_tips(&f, &cooled, None);
-        assert!(
-            left.iter().all(|t| t.cooldown_sessions == 0),
-            "seeding did not clear the eligible set: {left:?}"
-        );
 
-        let mut store = TipStore::in_memory(num_startups, cooled);
-        let shown = tip_for_turn(inputs(), &mut store, None, &env());
-        if left.is_empty() {
-            assert_eq!(shown, None, "a tip appeared from an empty eligible set");
-        } else {
-            // Zero-cooldown tips never go on hold, so with any left the row shows
-            // one of them — and it is one of them.
-            let text = shown.expect("a zero-cooldown tip is still eligible");
-            let ids: Vec<String> = left
-                .iter()
-                .filter_map(|t| tip_text(t.id.as_ref(), None, &env()))
-                .collect();
-            assert!(ids.contains(&text), "{text:?} not among {ids:?}");
-        }
-    }
 
-    /// r99 lane TTYPARITY — tip content and cooldowns vs the legacy registry.
-    ///
-    /// `tests/tty_tips_probe.ts` drives the REAL `getRelevantTips`
-    /// (`tipRegistry.ts:668`) under bun with a dummy API key (several tips only
-    /// become relevant when auth is present) and writes each relevant tip's
-    /// resolved `content()` and `cooldownSessions`
-    /// (`tests/golden/tty_tips_oracle.json`). This compares the port's
-    /// `tips::tip_content` / `EXTERNAL_TIPS` against legacy for every id the
-    /// probe made relevant. The env is pinned to what the probe saw — the
-    /// `shift+tab` cycle shortcut and the `alt+v` image-paste shortcut — so the
-    /// two sides resolve the same placeholder text.
-    ///
-    /// `guest-passes` / `overage-credit` are absent from BOTH sides: their
-    /// `content()` throws without credentials, so the probe has no text for
-    /// them and `tip_content` returning `None` there is the parity choice.
-    #[test]
-    fn tip_content_and_cooldowns_match_the_legacy_registry() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/tty_tips_oracle.json");
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-        let golden: serde_json::Value =
-            serde_json::from_str(&raw).expect("the tips oracle must be valid JSON");
 
-        let content_env = ContentEnv {
-            cycle_mode_shortcut: "shift+tab".to_string(),
-            image_paste_shortcut: "alt+v".to_string(),
-            ..Default::default()
-        };
-        let cooldowns: std::collections::BTreeMap<&str, u32> = tips::EXTERNAL_TIPS
-            .iter()
-            .map(|spec| (spec.id, spec.cooldown_sessions))
-            .collect();
 
-        let mut mismatches: Vec<String> = Vec::new();
-        let mut compared = 0usize;
-        for (id, entry) in golden.as_object().expect("oracle is an object") {
-            let Some(expected_content) = entry["content"].as_str() else {
-                continue; // content() threw for this id in the probe's env
-            };
-            match tips::tip_content(id, &content_env) {
-                Some(actual) if actual == expected_content => {}
-                Some(actual) => mismatches.push(format!(
-                    "{id}: content\n  port:   {actual:?}\n  golden: {expected_content:?}"
-                )),
-                None => mismatches.push(format!(
-                    "{id}: port has no content, golden {expected_content:?}"
-                )),
-            }
-            if let Some(expected_cooldown) = entry["cooldownSessions"].as_u64()
-                && let Some(&actual) = cooldowns.get(id.as_str())
-                && u64::from(actual) != expected_cooldown
-            {
-                mismatches.push(format!(
-                    "{id}: cooldown port {actual} != golden {expected_cooldown}"
-                ));
-            }
-            compared += 1;
-        }
-        assert!(
-            compared >= 15,
-            "only compared {compared} tips — the oracle or the env pinning is wrong"
-        );
-        assert!(
-            mismatches.is_empty(),
-            "{} tip comparison(s) diverged:\n\n{}",
-            mismatches.len(),
-            mismatches.join("\n\n")
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

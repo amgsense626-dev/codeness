@@ -879,18 +879,18 @@ fn write_full_report(
     write_private(&path, html.as_bytes())
 }
 
-#[cfg(test)]
-fn report_text_for_home(home: &Path) -> Result<String> {
-    let data = collect_for_home(home)?;
-    Ok(render_report(&data, &session::legacy_projects_dir(home)))
-}
 
-#[cfg(test)]
-fn report_prompt_for_home(home: &Path) -> Result<String> {
-    // The fallback root only matters when the config home refuses the write;
-    // the degradation tests call `report_prompt_at` with their own tempdir.
-    report_prompt_at(home, &home.join("tmp"))
-}
+
+
+
+ 
+
+
+
+
+
+
+ 
 
 /// Where the prompt points the model for the HTML report.
 ///
@@ -1925,1187 +1925,1187 @@ fn group_thousands(value: u64) -> String {
     grouped
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    const SESSION_ONE: &str = "11111111-1111-4111-8111-111111111111";
-    const SESSION_TWO: &str = "22222222-2222-4222-8222-222222222222";
-    const META_SESSION: &str = "33333333-3333-4333-8333-333333333333";
-
-    fn write_session(home: &Path, project: &str, session_id: &str, contents: &str) {
-        let directory = home.join("projects").join(project);
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(directory.join(format!("{session_id}.jsonl")), contents).unwrap();
-    }
-
-    fn entry(kind: &str, uuid: &str, timestamp: &str, message: serde_json::Value) -> String {
-        format!(
-            "{{\"type\":\"{kind}\",\"uuid\":\"{uuid}\",\"sessionId\":\"{SESSION_ONE}\",\"cwd\":\"C:/work/demo\",\"timestamp\":\"{timestamp}\",\"message\":{message}}}"
-        )
-    }
-
-    /// One cached facet file, the shape legacy's extraction call leaves in
-    /// `<usage-data>/facets` (`insights.ts:963-974`).
-    fn write_facets(home: &Path, session_id: &str, contents: serde_json::Value) {
-        let directory = home.join(USAGE_DATA_DIR).join("facets");
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(
-            directory.join(format!("{session_id}.json")),
-            contents.to_string(),
-        )
-        .unwrap();
-    }
-
-    fn fixture_home() -> tempfile::TempDir {
-        let home = tempfile::tempdir().unwrap();
-        let session_one = [
-            entry(
-                "user",
-                "u1",
-                "2026-11-01T10:00:00.000Z",
-                serde_json::json!({"content": "Add a feature\nplease"}),
-            ),
-            entry(
-                "assistant",
-                "a1",
-                "2026-11-01T10:00:10.000Z",
-                serde_json::json!({
-                    "usage": {"input_tokens": 100, "output_tokens": 50},
-                    "content": [
-                        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "git commit -m x"}},
-                        {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": "src/a.rs", "old_string": "a\nb", "new_string": "a\nc\nd"}}
-                    ]
-                }),
-            ),
-            entry(
-                "user",
-                "u2",
-                "2026-11-01T10:02:00.000Z",
-                serde_json::json!({"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "exit code 1"}]}),
-            ),
-            entry(
-                "user",
-                "u3",
-                "2026-11-01T10:03:00.000Z",
-                serde_json::json!({"content": "thanks [Request interrupted by user"}),
-            ),
-        ]
-        .join("\n");
-        write_session(home.path(), "demo", SESSION_ONE, &session_one);
-
-        let session_two = [
-            entry(
-                "user",
-                "v1",
-                "2026-11-02T09:00:00.000Z",
-                serde_json::json!({"content": "Write tests"}),
-            ),
-            entry(
-                "assistant",
-                "v2",
-                "2026-11-02T09:00:05.000Z",
-                serde_json::json!({
-                    "usage": {"input_tokens": 10, "output_tokens": 5},
-                    "content": [{"type": "tool_use", "id": "t3", "name": "Write", "input": {"file_path": "tests/x.py", "content": "one\ntwo"}}]
-                }),
-            ),
-            entry(
-                "user",
-                "v3",
-                "2026-11-02T09:05:00.000Z",
-                serde_json::json!({"content": "done"}),
-            ),
-        ]
-        .join("\n");
-        write_session(home.path(), "demo", SESSION_TWO, &session_two);
-        home
-    }
-
-    #[test]
-    fn aggregates_two_sessions_and_renders_the_report_sections() {
-        let home = fixture_home();
-        let data = collect_for_home(home.path()).unwrap();
-        assert_eq!(data.total_sessions_scanned, 2);
-        assert_eq!(data.total_sessions, 2);
-        assert_eq!(data.total_messages, 4);
-        assert_eq!(data.date_start, "2026-11-01");
-        assert_eq!(data.date_end, "2026-11-02");
-        assert_eq!(data.total_input_tokens, 110);
-        assert_eq!(data.total_output_tokens, 55);
-        assert_eq!(data.git_commits, 1);
-        assert_eq!(data.tool_counts.get("Edit"), Some(&1));
-        assert_eq!(data.languages.get("Rust"), Some(&1));
-        assert_eq!(data.languages.get("Python"), Some(&1));
-        assert_eq!(data.total_tool_errors, 1);
-        assert_eq!(data.tool_error_categories.get("Command Failed"), Some(&1));
-        assert_eq!(data.total_interruptions, 1);
-        assert_eq!(data.total_files_modified, 2);
-        // Edit: "a\nb" -> "a\nc\nd" adds two lines and removes one; Write adds two.
-        assert_eq!(data.total_lines_added, 4);
-        assert_eq!(data.total_lines_removed, 1);
-        assert_eq!(data.days_active, 2);
-        assert_eq!(data.messages_per_day, 2.0);
-        assert_eq!(data.session_summaries.len(), 2);
-
-        let report = report_text_for_home(home.path()).unwrap();
-        assert!(report.starts_with("# Claude Code Insights\n"));
-        assert!(report.contains("2 sessions · 4 messages"));
-        assert!(report.contains("2026-11-01 to 2026-11-02"));
-        assert!(report.contains("## Overview"));
-        assert!(report.contains("## Projects"));
-        assert!(report.contains("C:/work/demo: 2"));
-        assert!(report.contains("## Tools"));
-        assert!(report.contains("## Sessions"));
-        assert!(report.contains("## Not generated in this build"));
-        assert!(report.contains("legacy analytics backend"));
-        assert!(!report.contains("unavailable"));
-    }
-
-    #[test]
-    fn prompt_languages_keep_first_seen_order() {
-        let mut data = AggregatedData::default();
-        data.languages.insert("Python".to_owned(), 1);
-        data.languages.insert("Rust".to_owned(), 1);
-        data.language_order = vec!["Rust".to_owned(), "Python".to_owned()];
-        let prompt = prompt_data_json(&data);
-        let rust = prompt.find("\"Rust\"").expect("Rust entry");
-        let python = prompt.find("\"Python\"").expect("Python entry");
-        assert!(
-            rust < python,
-            "first-seen order must beat BTreeMap order: {prompt}"
-        );
-    }
-
-    #[test]
-    fn report_prompt_carries_the_legacy_prompt_shape() {
-        let home = fixture_home();
-        let prompt = report_prompt_for_home(home.path()).unwrap();
-        assert!(prompt.starts_with(
-            "The user just ran /insights to generate a usage report analyzing their Claude Code \
-             sessions."
-        ));
-        assert!(prompt.contains("Here is the full insights data:"));
-        assert!(prompt.contains("\"sessions\": 2"));
-        assert!(prompt.contains("\"sessions_scanned\": 2"));
-        assert!(prompt.contains("\"date_range\""));
-        assert!(prompt.contains("\"languages\""));
-        assert!(prompt.contains("\"Rust\": 1"));
-        assert!(prompt.contains("\"Python\": 1"));
-        assert!(prompt.contains("\"top_tools\""));
-        assert!(prompt.contains("2 sessions · 4 messages · 0h · 1 commits"));
-        assert!(prompt.contains("2026-11-01 to 2026-11-02"));
-        assert!(prompt.contains("SESSION SUMMARIES:"));
-        assert!(prompt.contains("- 2026-11-02 · 22222222 · Write tests"));
-        assert!(prompt.contains("Report URL: file://"));
-        assert!(prompt.contains("HTML file: "));
-        assert!(prompt.contains("usage-data"));
-        assert!(prompt.contains("report.html"));
-        assert!(prompt.contains("Facets directory: "));
-        assert!(prompt.contains("_No insights generated_"));
-        for section in NARRATIVE_SECTIONS {
-            assert!(
-                prompt.contains(&format!("## {section}")),
-                "missing section {section}"
-            );
-        }
-        assert!(prompt.contains("Facet extraction (goal categories"));
-        assert!(prompt.contains("not available in this build"));
-        assert!(
-            prompt.contains("Now output the following message exactly:"),
-            "legacy's closing instruction is missing"
-        );
-        assert!(prompt.contains("<message>"));
-        assert!(prompt.contains("Your shareable insights report is ready:"));
-        assert!(prompt.contains("Want to dig into any section or try one of the suggestions?"));
-        // Legacy's prompt never renders the local aggregate template; the
-        // renderer only runs on the provider-free fallback.
-        assert!(!prompt.contains("## Overview"));
-        assert!(!prompt.contains("## Not generated in this build"));
-    }
-
-    #[test]
-    fn report_prompt_for_an_empty_home_still_carries_legacy_shape() {
-        let home = tempfile::tempdir().unwrap();
-        let prompt = report_prompt_for_home(home.path()).unwrap();
-        assert!(prompt.contains("\"sessions\": 0"));
-        assert!(prompt.contains("\"sessions_scanned\": 0"));
-        assert!(prompt.contains("0 sessions · 0 messages · 0h · 0 commits"));
-        assert!(prompt.contains("no date range"));
-        assert!(prompt.contains("- none captured"));
-        // No facet cache at all: the segment exists with zero counts
-        // (`insights.ts:278`, `:2670-2693`).
-        assert!(prompt.contains("\"sessions_with_facets\": 0"), "{prompt}");
-        assert!(prompt.contains("\"goal_categories\": {}"), "{prompt}");
-        assert!(prompt.contains("\"outcomes\": {}"), "{prompt}");
-        assert!(prompt.contains("\"satisfaction\": {}"), "{prompt}");
-        assert!(prompt.contains("\"friction\": {}"), "{prompt}");
-        assert!(prompt.contains("\"success\": {}"), "{prompt}");
-        assert!(prompt.contains("\"facets_extracted\": false"), "{prompt}");
-        assert!(prompt.contains("Your shareable insights report is ready:"));
-    }
-
-    #[test]
-    fn cached_facet_files_are_rolled_up_without_a_model_call() {
-        let home = fixture_home();
-        write_facets(
-            home.path(),
-            SESSION_ONE,
-            serde_json::json!({
-                "session_id": SESSION_ONE,
-                "underlying_goal": "ship the build",
-                "goal_categories": {"build": 2, "test": 1, "skipped": 0},
-                "outcome": "mostly_achieved",
-                "user_satisfaction_counts": {"satisfied": 3, "unsatisfied": 0},
-                "claude_helpfulness": "very_helpful",
-                "session_type": "single_task",
-                "friction_counts": {"tool_failure": 2},
-                "friction_detail": "",
-                "primary_success": "correct_code_edits",
-                "brief_summary": "You shipped the build."
-            }),
-        );
-        // Fails `isValidSessionFacets` (`insights.ts:3184`): ignored, and unlike
-        // legacy the file is not deleted.
-        write_facets(
-            home.path(),
-            SESSION_TWO,
-            serde_json::json!({"underlying_goal": "incomplete"}),
-        );
-
-        let data = collect_for_home(home.path()).unwrap();
-        assert_eq!(data.facets.sessions_with_facets, 1);
-        assert_eq!(data.facets.goal_categories.get("build"), Some(&2));
-        assert_eq!(data.facets.goal_categories.get("test"), Some(&1));
-        assert_eq!(data.facets.goal_categories.get("skipped"), None);
-        assert_eq!(data.facets.outcomes.get("mostly_achieved"), Some(&1));
-        assert_eq!(data.facets.satisfaction.get("satisfied"), Some(&3));
-        assert_eq!(data.facets.satisfaction.get("unsatisfied"), None);
-        assert_eq!(data.facets.helpfulness.get("very_helpful"), Some(&1));
-        assert_eq!(data.facets.session_types.get("single_task"), Some(&1));
-        assert_eq!(data.facets.friction.get("tool_failure"), Some(&2));
-        assert_eq!(data.facets.success.get("correct_code_edits"), Some(&1));
-
-        let prompt = report_prompt_for_home(home.path()).unwrap();
-        assert!(prompt.contains("\"sessions_with_facets\": 1"), "{prompt}");
-        assert!(prompt.contains("\"build\": 2"), "{prompt}");
-        assert!(prompt.contains("\"mostly_achieved\": 1"), "{prompt}");
-        assert!(prompt.contains("\"satisfied\": 3"), "{prompt}");
-        assert!(prompt.contains("\"friction\": {"), "{prompt}");
-        // `primary_success: "none"` is the one label legacy never counts
-        // (`insights.ts:1280-1283`); zero-valued facet counts are dropped too.
-        assert!(!prompt.contains("\"none\": 1"), "{prompt}");
-        assert!(!prompt.contains("\"skipped\""), "{prompt}");
-        assert!(!prompt.contains("\"unsatisfied\""), "{prompt}");
-        // The cache is read, never written: the corrupt file stays put.
-        assert!(
-            home.path()
-                .join(USAGE_DATA_DIR)
-                .join("facets")
-                .join(format!("{SESSION_TWO}.json"))
-                .is_file()
-        );
-    }
-
-    #[test]
-    fn report_prompt_keeps_legacy_order_around_the_facet_segment() {
-        let home = fixture_home();
-        write_facets(
-            home.path(),
-            SESSION_ONE,
-            serde_json::json!({
-                "underlying_goal": "ship the build",
-                "goal_categories": {"build": 1},
-                "outcome": "fully_achieved",
-                "user_satisfaction_counts": {"satisfied": 1},
-                "claude_helpfulness": "essential",
-                "session_type": "multi_task",
-                "friction_counts": {},
-                "friction_detail": "",
-                "primary_success": "good_debugging",
-                "brief_summary": "You shipped the build."
-            }),
-        );
-        let prompt = report_prompt_for_home(home.path()).unwrap();
-        // The facet block rides inside the data JSON; every legacy paragraph
-        // keeps the position it had before the block existed.
-        assert_in_order(
-            &prompt,
-            &[
-                "Here is the full insights data:",
-                "\"facets\":",
-                "\"sessions_with_facets\": 1",
-                "SESSION SUMMARIES:",
-                "Report URL: file://",
-                "HTML file: ",
-                "Facets directory: ",
-                "Here is what the user sees:",
-                "# Claude Code Insights",
-                "2 sessions · 4 messages",
-                "_No insights generated_",
-                "Your full shareable insights report is ready: file://",
-                "Write the full shareable HTML report",
-                "## At a Glance",
-                "Facet extraction (goal categories",
-                "Now output the following message exactly:",
-                "<message>",
-            ],
-        );
-    }
-
-    #[test]
-    fn report_prompt_for_an_empty_home_points_at_a_writable_report_dir() {
-        // No `projects` tree at all: the scan finds nothing, and the report
-        // pointers must still name the `usage-data` directory this run
-        // created rather than a path nothing can be written to.
-        let home = tempfile::tempdir().unwrap();
-        let prompt = report_prompt_for_home(home.path()).unwrap();
-        assert!(prompt.contains("\"sessions\": 0"), "{prompt}");
-
-        let usage_data = home.path().join(USAGE_DATA_DIR);
-        let html = usage_data.join("report.html");
-        let html_line = prompt
-            .lines()
-            .find(|line| line.starts_with("HTML file: "))
-            .expect("HTML file line");
-        assert_eq!(html_line, format!("HTML file: {}", html.display()));
-        let url_line = prompt
-            .lines()
-            .find(|line| line.starts_with("Report URL: file://"))
-            .expect("report URL line");
-        assert_eq!(url_line, format!("Report URL: file://{}", html.display()));
-        assert!(usage_data.is_dir(), "usage-data was not created");
-        let probe = usage_data.join("write-probe");
-        fs::write(&probe, b"probe").expect("the empty-session report directory is not writable");
-        fs::remove_file(&probe).unwrap();
-        assert!(!prompt.contains("could not be created"), "{prompt}");
-        assert!(!prompt.contains(FALLBACK_USAGE_DATA_DIR), "{prompt}");
-    }
-
-    #[test]
-    fn report_prompt_creates_the_legacy_usage_data_directory() {
-        let home = fixture_home();
-        let usage_data = home.path().join(USAGE_DATA_DIR);
-        assert!(!usage_data.exists(), "fixture must not pre-create the dir");
-
-        let prompt = report_prompt_for_home(home.path()).unwrap();
-
-        // Legacy `mkdir(getDataDir(), { recursive: true })` (`insights.ts:3005`).
-        assert!(usage_data.is_dir(), "usage-data was not created");
-        let html = usage_data.join("report.html");
-        assert!(
-            prompt.contains(&format!("Report URL: file://{}", html.display())),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains(&format!("HTML file: {}", html.display())),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains(&format!(
-                "Facets directory: {}",
-                usage_data.join("facets").display()
-            )),
-            "{prompt}"
-        );
-        // The prompt says the directory exists instead of telling the model to
-        // create it, which is what legacy's own write already relied on.
-        assert!(prompt.contains("is already created"), "{prompt}");
-        assert!(!prompt.contains("could not be created"), "{prompt}");
-        assert!(!prompt.contains(FALLBACK_USAGE_DATA_DIR), "{prompt}");
-
-        // `mkdir(..., { recursive: true })` on an existing directory is not an
-        // error, so a second run keeps the same pointers.
-        let again = report_prompt_for_home(home.path()).unwrap();
-        assert!(usage_data.is_dir());
-        assert_eq!(again, prompt);
-    }
-
-    #[test]
-    fn report_prompt_writes_the_aggregate_html_without_overwriting_it() {
-        let home = fixture_home();
-        let html_path = home.path().join(USAGE_DATA_DIR).join("report.html");
-        assert!(
-            !html_path.exists(),
-            "fixture must not pre-create the report"
-        );
-
-        let prompt = report_prompt_for_home(home.path()).unwrap();
-        let written = fs::read_to_string(&html_path).expect("report.html was not written");
-        // The provider-free page (`insights_html::render_html`) lands where the
-        // prompt points, with the aggregate tables legacy renders
-        // (`insights.ts:2494-2540`).
-        assert!(
-            written.contains("<title>Claude Code Insights</title>"),
-            "{written}"
-        );
-        assert!(written.contains("C:/work/demo"), "{written}");
-        assert!(written.contains("id=\"section-tools\""), "{written}");
-        assert!(
-            written.contains("id=\"section-not-generated\""),
-            "{written}"
-        );
-
-        // A report already on disk (the model's full one, or a cached run) is
-        // never clobbered by the fallback writer.
-        fs::write(&html_path, "model report").unwrap();
-        let again = report_prompt_for_home(home.path()).unwrap();
-        assert_eq!(fs::read_to_string(&html_path).unwrap(), "model report");
-        assert_eq!(again, prompt);
-    }
-
-    /// A model call that answers every prompt with a valid facet record. The
-    /// facet phase parses it and the narrative phase relays it as text, so one
-    /// stub drives both phases without a provider.
-    const FACET_REPLY: &str = r#"{
-      "underlying_goal": "ship the demo",
-      "goal_categories": {"implement_feature": 1},
-      "outcome": "mostly_achieved",
-      "user_satisfaction_counts": {"satisfied": 1},
-      "claude_helpfulness": "very_helpful",
-      "session_type": "single_task",
-      "friction_counts": {},
-      "friction_detail": "",
-      "primary_success": "good_debugging",
-      "brief_summary": "You shipped the demo.",
-      "user_instructions_to_claude": []
-    }"#;
-
-    fn stub_call(_: &str) -> Result<String> {
-        Ok(FACET_REPLY.to_owned())
-    }
-
-    /// Legacy's `writeFile(..., { mode: 0o600 })` for the report
-    /// (`insights.ts:3010-3014`) and for cached facets (`:970-972`) is
-    /// owner-only on Unix, including an existing report that this run
-    /// truncates.
-    #[cfg(unix)]
-    #[test]
-    fn generate_writes_the_report_and_facets_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let home = fixture_home();
-        let usage_data = home.path().join(USAGE_DATA_DIR);
-        fs::create_dir_all(&usage_data).unwrap();
-        let html_path = usage_data.join("report.html");
-        fs::write(&html_path, "stale report").unwrap();
-        fs::set_permissions(&html_path, fs::Permissions::from_mode(0o644)).unwrap();
-
-        let report = generate_with(&stub_call, home.path(), home.path()).unwrap();
-
-        assert!(report.written);
-        assert!(report.user_message().contains("is ready"));
-        assert_ne!(fs::read_to_string(&html_path).unwrap(), "stale report");
-        let mode = fs::metadata(&html_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "report.html mode {mode:o}");
-        let facet = usage_data
-            .join("facets")
-            .join(format!("{SESSION_ONE}.json"));
-        let facet_mode = fs::metadata(&facet).unwrap().permissions().mode() & 0o777;
-        assert_eq!(facet_mode, 0o600, "facet cache mode {facet_mode:o}");
-    }
-
-    /// A report path the run cannot write to finishes the analysis without
-    /// panicking, reports `written = false`, and its user message never claims
-    /// the report is ready. A directory at the report path fails the open on
-    /// every platform.
-    #[test]
-    fn a_report_path_that_cannot_be_written_is_reported_not_claimed() {
-        let home = fixture_home();
-        let html_path = home.path().join(USAGE_DATA_DIR).join("report.html");
-        fs::create_dir_all(&html_path).unwrap();
-
-        let report = generate_with(&stub_call, home.path(), home.path()).unwrap();
-
-        assert!(!report.written);
-        let message = report.user_message();
-        assert!(!message.contains("is ready"), "{message}");
-        assert!(
-            message.contains(&format!(
-                "could not be written to:\nfile://{}",
-                html_path.display()
-            )),
-            "{message}"
-        );
-        assert!(html_path.is_dir(), "the blocking directory was replaced");
-    }
-
-    #[test]
-    fn report_prompt_falls_back_to_a_writable_report_dir() {
-        let home = fixture_home();
-        // A regular file where `usage-data` belongs makes the mkdir fail; it
-        // stands in for a permission-denied home because it fails the same way
-        // (`create_dir_all` errors) on every platform.
-        let blocked = home.path().join(USAGE_DATA_DIR);
-        fs::write(&blocked, "not a directory").unwrap();
-        let temp = tempfile::tempdir().unwrap();
-
-        let prompt = report_prompt_at(home.path(), temp.path()).unwrap();
-
-        let fallback = temp.path().join(FALLBACK_USAGE_DATA_DIR);
-        assert!(fallback.is_dir(), "the fallback report dir was not created");
-        let html = fallback.join("report.html");
-        let html_line = prompt
-            .lines()
-            .find(|line| line.starts_with("HTML file: "))
-            .expect("HTML file line");
-        assert_eq!(html_line, format!("HTML file: {}", html.display()));
-        assert!(prompt.contains(&format!("Report URL: file://{}", html.display())));
-        // Both pointers and the facets line name the directory this run
-        // actually created, not the blocked legacy one.
-        let url_line = prompt
-            .lines()
-            .find(|line| line.starts_with("Report URL: file://"))
-            .expect("report URL line");
-        assert_eq!(url_line, format!("Report URL: file://{}", html.display()));
-        assert!(
-            prompt.contains(&format!(
-                "Facets directory: {}",
-                fallback.join("facets").display()
-            )),
-            "{prompt}"
-        );
-        let probe = fallback.join("write-probe");
-        fs::write(&probe, b"probe").expect("the fallback report directory is not writable");
-        fs::remove_file(&probe).unwrap();
-        // The replacement is disclosed, not silent.
-        assert!(
-            prompt.contains(&format!("{} could not be created", blocked.display())),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains(&format!(
-                "so this build uses {}, which is already created",
-                fallback.display()
-            )),
-            "{prompt}"
-        );
-        // The scan still ran against the real home, and the blocked path was
-        // left alone rather than removed.
-        assert!(prompt.contains("\"sessions\": 2"), "{prompt}");
-        assert!(
-            prompt.contains("- 2026-11-02 · 22222222 · Write tests"),
-            "{prompt}"
-        );
-        assert!(blocked.is_file(), "the blocked path was replaced");
-    }
-
-    #[test]
-    fn report_prompt_discloses_a_report_dir_it_cannot_create() {
-        let home = fixture_home();
-        let blocked = home.path().join(USAGE_DATA_DIR);
-        fs::write(&blocked, "not a directory").unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join(FALLBACK_USAGE_DATA_DIR), "not a directory").unwrap();
-
-        // Neither location is creatable: the command still returns a prompt.
-        let prompt = report_prompt_at(home.path(), temp.path()).unwrap();
-
-        assert!(
-            prompt.contains(&format!(
-                "HTML file: {}",
-                blocked.join("report.html").display()
-            )),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("write it to a writable path of your own"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("\"sessions\": 2"), "{prompt}");
-        assert!(prompt.contains("<message>"), "{prompt}");
-    }
-
-    fn assert_in_order(haystack: &str, needles: &[&str]) {
-        let mut cursor = 0;
-        for needle in needles {
-            let needle = *needle;
-            let offset = haystack[cursor..]
-                .find(needle)
-                .unwrap_or_else(|| panic!("missing or out of order: {needle:?}\n{haystack}"));
-            cursor += offset + needle.len();
-        }
-    }
-
-    #[test]
-    fn report_prompt_orders_every_legacy_paragraph() {
-        let home = fixture_home();
-        let prompt = report_prompt_for_home(home.path()).unwrap();
-        // Legacy's prompt skeleton (`insights.ts:3150-3180`) with this port's
-        // narrative and HTML-write substitution wedged in before the closing
-        // message, exactly where legacy places its `userSummary`.
-        assert_in_order(
-            &prompt,
-            &[
-                "The user just ran /insights to generate a usage report",
-                "Here is the full insights data:",
-                "\"sessions\": 2",
-                "\"sessions_scanned\": 2",
-                "SESSION SUMMARIES:",
-                "Report URL: file://",
-                "HTML file: ",
-                "Facets directory: ",
-                "Here is what the user sees:",
-                "# Claude Code Insights",
-                "2 sessions · 4 messages · 0h · 1 commits",
-                "2026-11-01 to 2026-11-02",
-                "_No insights generated_",
-                "Your full shareable insights report is ready: file://",
-                "Write the full shareable HTML report",
-                "## At a Glance",
-                "## On the Horizon",
-                "## Fun Ending",
-                "Facet extraction (goal categories",
-                "Now output the following message exactly:",
-                "<message>\nYour shareable insights report is ready:",
-                "Want to dig into any section or try one of the suggestions?",
-            ],
-        );
-    }
-
-    #[test]
-    fn report_prompt_counts_a_single_substantive_session() {
-        let home = tempfile::tempdir().unwrap();
-        let session = [
-            entry(
-                "user",
-                "s1",
-                "2026-11-08T10:00:00.000Z",
-                serde_json::json!({"content": "one"}),
-            ),
-            entry(
-                "assistant",
-                "s2",
-                "2026-11-08T10:00:30.000Z",
-                serde_json::json!({"content": "ok"}),
-            ),
-            entry(
-                "user",
-                "s3",
-                "2026-11-08T10:04:00.000Z",
-                serde_json::json!({"content": "two"}),
-            ),
-        ]
-        .join("\n");
-        write_session(home.path(), "demo", SESSION_ONE, &session);
-
-        let data = collect_for_home(home.path()).unwrap();
-        assert_eq!(data.total_sessions_scanned, 1);
-        assert_eq!(data.total_sessions, 1);
-        assert_eq!(data.total_messages, 2);
-
-        let prompt = report_prompt_for_home(home.path()).unwrap();
-        // `total_sessions_scanned == total_sessions`, so legacy uses the plain
-        // `N sessions` label instead of `N sessions total · M analyzed`
-        // (`insights.ts:3103-3109`), and keeps the plural.
-        assert!(prompt.contains("\"sessions\": 1"));
-        assert!(prompt.contains("\"sessions_scanned\": 1"));
-        assert!(prompt.contains("1 sessions · 2 messages · 0h · 0 commits"));
-        assert!(!prompt.contains("sessions total"));
-        assert!(prompt.contains("2026-11-08 to 2026-11-08"));
-        // No summary in the transcript, so the first prompt is the summary.
-        assert!(prompt.contains("- 2026-11-08 · 11111111 · one"));
-    }
-
-    #[test]
-    fn report_prompt_never_mentions_ant_only_homespace_collection() {
-        let home = fixture_home();
-        let prompt = report_prompt_for_home(home.path()).unwrap();
-        // `getPromptForCommand` gates remote collection, the `--homespaces`
-        // tip and the S3 upload hint on `USER_TYPE === 'ant'`
-        // (`insights.ts:3047-3100`, `:3118-3128`); an external build must not
-        // advertise them.
-        for needle in [
-            "--homespaces",
-            "homespace",
-            "Collected ",
-            "s3://",
-            "s3-frontend",
-            "SAFEUSER",
-            "ff cp",
-        ] {
-            assert!(
-                !prompt.contains(needle),
-                "external prompt leaked ant-only text {needle:?}: {prompt}"
-            );
-        }
-        assert!(prompt.contains("Facets directory: "));
-        assert!(prompt.contains("Your full shareable insights report is ready: file://"));
-    }
-
-    #[test]
-    fn filters_meta_sessions_non_uuid_files_and_one_message_sessions() {
-        let home = tempfile::tempdir().unwrap();
-        let meta = [
-            entry(
-                "user",
-                "m1",
-                "2026-11-03T10:00:00.000Z",
-                serde_json::json!({"content": "record_facets"}),
-            ),
-            entry(
-                "assistant",
-                "m2",
-                "2026-11-03T10:05:00.000Z",
-                serde_json::json!({"content": "ok"}),
-            ),
-        ]
-        .join("\n");
-        write_session(home.path(), "demo", META_SESSION, &meta);
-        // A one-message, instant session is not substantive (`insights.ts:2919`).
-        let minimal = entry(
-            "user",
-            "s1",
-            "2026-11-04T10:00:00.000Z",
-            serde_json::json!({"content": "hi"}),
-        );
-        write_session(home.path(), "demo", SESSION_ONE, &minimal);
-        // Legacy only loads `<uuid>.jsonl` (`sessionStorage.ts:4593`).
-        let stray = entry(
-            "user",
-            "x1",
-            "2026-11-04T10:00:00.000Z",
-            serde_json::json!({"content": "stray"}),
-        );
-        write_session(home.path(), "demo", "not-a-session", &stray);
-
-        let data = collect_for_home(home.path()).unwrap();
-        assert_eq!(data.total_sessions_scanned, 2);
-        assert_eq!(data.total_sessions, 0);
-        assert_eq!(data.total_messages, 0);
-        let report = report_text_for_home(home.path()).unwrap();
-        assert!(report.contains("2 sessions total · 0 analyzed"));
-        assert!(report.contains("No substantive sessions found"));
-    }
-
-    #[test]
-    fn empty_projects_directory_is_not_an_error() {
-        let home = tempfile::tempdir().unwrap();
-        let data = collect_for_home(home.path()).unwrap();
-        assert_eq!(data.total_sessions_scanned, 0);
-        assert_eq!(data.total_sessions, 0);
-        let report = report_text_for_home(home.path()).unwrap();
-        assert!(report.contains("# Claude Code Insights"));
-        assert!(report.contains("no date range"));
-    }
-
-    /// A substantive transcript for an arbitrary session id: two human
-    /// messages three minutes apart, which clears `isSubstantiveSession`.
-    fn substantive_transcript(session_id: &str) -> String {
-        [
-            format!(
-                "{{\"type\":\"user\",\"uuid\":\"{session_id}-u1\",\"sessionId\":\"{session_id}\",\"cwd\":\"C:/work/demo\",\"timestamp\":\"2026-11-03T10:00:00.000Z\",\"message\":{{\"content\":\"first request\"}}}}"
-            ),
-            format!(
-                "{{\"type\":\"assistant\",\"uuid\":\"{session_id}-a1\",\"sessionId\":\"{session_id}\",\"cwd\":\"C:/work/demo\",\"timestamp\":\"2026-11-03T10:01:00.000Z\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"on it\"}}]}}}}"
-            ),
-            format!(
-                "{{\"type\":\"user\",\"uuid\":\"{session_id}-u2\",\"sessionId\":\"{session_id}\",\"cwd\":\"C:/work/demo\",\"timestamp\":\"2026-11-03T10:03:00.000Z\",\"message\":{{\"content\":\"second request\"}}}}"
-            ),
-        ]
-        .join("\n")
-    }
-
-    fn session_meta_path(home: &Path, session_id: &str) -> PathBuf {
-        home.join(USAGE_DATA_DIR)
-            .join(SESSION_META_DIR)
-            .join(format!("{session_id}.json"))
-    }
-
-    /// Legacy `loadCachedSessionMeta` (`insights.ts:976-990`): a second run
-    /// reads `<usage-data>/session-meta` instead of parsing, so a transcript
-    /// that shrank on disk cannot change the meta the run works from.
-    #[test]
-    fn session_meta_cache_replaces_the_second_parse() {
-        let home = fixture_home();
-        let (scanned, first, transcripts) = load_sessions(home.path()).unwrap();
-        assert_eq!(scanned, 2);
-        assert_eq!(first.len(), 2);
-        assert_eq!(transcripts.len(), 2);
-        for meta in &first {
-            let path = session_meta_path(home.path(), &meta.session_id);
-            let text = fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("missing meta cache {}: {error}", path.display()));
-            assert_eq!(
-                serde_json::from_str::<SessionMeta>(&text).unwrap(),
-                *meta,
-                "the cache must round-trip the meta"
-            );
-        }
-
-        // Both transcripts become non-substantive one-message files. A run that
-        // parsed them would drop both sessions; a run that reads the cache
-        // cannot even see the difference.
-        for session in [SESSION_ONE, SESSION_TWO] {
-            let thin = format!(
-                "{{\"type\":\"user\",\"uuid\":\"thin-{session}\",\"sessionId\":\"{session}\",\"cwd\":\"C:/work/demo\",\"timestamp\":\"2026-11-01T10:00:00.000Z\",\"message\":{{\"content\":\"only one message\"}}}}"
-            );
-            write_session(home.path(), "demo", session, &thin);
-        }
-
-        let (_, second, transcripts) = load_sessions(home.path()).unwrap();
-        assert_eq!(second, first, "the cached metas must not be re-derived");
-        assert!(transcripts.is_empty(), "a cache hit costs no parse");
-    }
-
-    /// Legacy caps only the *uncached* parses at `MAX_SESSIONS_TO_LOAD`
-    /// (`insights.ts:2829-2845`), so a warm cache is free: it can carry more
-    /// than 200 sessions through one run.
-    #[test]
-    fn cached_session_metas_do_not_count_toward_the_load_cap() {
-        let home = fixture_home();
-        let (_, warm, _) = load_sessions_capped(home.path(), MAX_SESSIONS_TO_LOAD).unwrap();
-        assert_eq!(warm.len(), 2);
-        let third = "55555555-5555-4555-8555-555555555555";
-        write_session(home.path(), "demo", third, &substantive_transcript(third));
-
-        // One parse is left in the budget, and only one session still needs
-        // one: the two cached sessions cost nothing.
-        let (scanned, metas, transcripts) = load_sessions_capped(home.path(), 1).unwrap();
-        assert_eq!(scanned, 3);
-        assert_eq!(metas.len(), 3);
-        assert_eq!(transcripts.len(), 1);
-        assert!(transcripts.contains_key(third));
-
-        // Control: the same budget on a cold tree parses exactly one session.
-        let cold = fixture_home();
-        write_session(cold.path(), "demo", third, &substantive_transcript(third));
-        let (scanned, metas, _) = load_sessions_capped(cold.path(), 1).unwrap();
-        assert_eq!(scanned, 3);
-        assert_eq!(metas.len(), 1);
-    }
-
-    /// A cache file that does not deserialize is a miss, never a deletion:
-    /// legacy re-parses and `saveSessionMeta` overwrites it.
-    #[test]
-    fn corrupt_session_meta_cache_is_ignored_and_rewritten() {
-        let home = fixture_home();
-        let (_, before, _) = load_sessions(home.path()).unwrap();
-        let path = session_meta_path(home.path(), SESSION_ONE);
-        fs::write(&path, "{ not json").unwrap();
-
-        let (_, after, transcripts) = load_sessions(home.path()).unwrap();
-        assert_eq!(after, before, "a corrupt cache falls back to a parse");
-        // Only the session whose cache was corrupt is parsed again; the other
-        // one is served from its cache and carries no transcript.
-        assert!(
-            transcripts.contains_key(SESSION_ONE),
-            "the corrupt cache must fall back to a transcript parse"
-        );
-        let text = fs::read_to_string(&path).expect("the corrupt cache was replaced");
-        assert!(
-            serde_json::from_str::<SessionMeta>(&text).is_ok(),
-            "the corrupt cache was not replaced: {text}"
-        );
-    }
-
-    #[test]
-    fn line_diff_counts_match_added_and_removed_lines() {
-        assert_eq!(line_diff_counts("a\nb", "a\nc\nd"), (2, 1));
-        assert_eq!(line_diff_counts("", "one"), (1, 0));
-        assert_eq!(line_diff_counts("same", "same"), (0, 0));
-    }
-
-    #[test]
-    fn groups_thousands_like_to_locale_string() {
-        assert_eq!(group_thousands(0), "0");
-        assert_eq!(group_thousands(999), "999");
-        assert_eq!(group_thousands(1000), "1,000");
-        assert_eq!(group_thousands(12_345_678), "12,345,678");
-    }
-
-    fn synthetic_meta(index: usize, summary: Option<&str>) -> SessionMeta {
-        SessionMeta {
-            session_id: format!("s{index:02}"),
-            project_path: "C:/work/demo".to_owned(),
-            start_time: format!("2026-11-{:02}T10:00:00.000Z", (index % 28) + 1),
-            duration_minutes: 5,
-            user_message_count: 2,
-            first_prompt: "first prompt".to_owned(),
-            summary: summary.map(ToOwned::to_owned),
-            ..SessionMeta::default()
-        }
-    }
-
-    #[test]
-    fn aggregate_caps_session_summaries_at_fifty() {
-        let sessions = (0..55)
-            .map(|index| synthetic_meta(index, None))
-            .collect::<Vec<_>>();
-        let data = aggregate(&sessions);
-        assert_eq!(data.total_sessions, 55);
-        assert_eq!(data.session_summaries.len(), MAX_SESSION_SUMMARIES);
-        let first = data.session_summaries.first().expect("one summary");
-        let last = data.session_summaries.last().expect("one summary");
-        assert_eq!(first.id, "s00");
-        assert_eq!(last.id, "s49");
-    }
-
-    #[test]
-    fn aggregate_saturates_extreme_cached_counts() {
-        let mut first = synthetic_meta(1, None);
-        first.user_message_count = u64::MAX;
-        first.input_tokens = u64::MAX;
-        first.output_tokens = u64::MAX;
-        first.git_commits = u64::MAX;
-        first.git_pushes = u64::MAX;
-        first.user_interruptions = u64::MAX;
-        first.tool_errors = u64::MAX;
-        first.lines_added = u64::MAX;
-        first.lines_removed = u64::MAX;
-        first.files_modified = u64::MAX;
-        first.tool_counts.insert("Bash".into(), u64::MAX);
-        first.languages.insert("Rust".into(), u64::MAX);
-        first.tool_error_categories.insert("other".into(), u64::MAX);
-        let mut second = first.clone();
-        second.session_id = "s02".into();
-
-        let data = aggregate(&[first, second]);
-        assert_eq!(data.total_messages, u64::MAX);
-        assert_eq!(data.total_input_tokens, u64::MAX);
-        assert_eq!(data.total_output_tokens, u64::MAX);
-        assert_eq!(data.git_commits, u64::MAX);
-        assert_eq!(data.git_pushes, u64::MAX);
-        assert_eq!(data.total_interruptions, u64::MAX);
-        assert_eq!(data.total_tool_errors, u64::MAX);
-        assert_eq!(data.total_lines_added, u64::MAX);
-        assert_eq!(data.total_lines_removed, u64::MAX);
-        assert_eq!(data.total_files_modified, u64::MAX);
-        assert_eq!(data.tool_counts["Bash"], u64::MAX);
-        assert_eq!(data.languages["Rust"], u64::MAX);
-        assert_eq!(data.tool_error_categories["other"], u64::MAX);
-    }
-
-    #[test]
-    fn aggregate_falls_back_to_the_first_prompt_only_for_missing_summaries() {
-        let mut missing = synthetic_meta(0, None);
-        missing.first_prompt = "p".repeat(150);
-        let mut empty = synthetic_meta(1, Some(""));
-        empty.first_prompt = "fallback".to_owned();
-
-        let data = aggregate(&[missing, empty]);
-        assert_eq!(data.session_summaries.len(), 2);
-        assert_eq!(data.session_summaries[0].summary, "p".repeat(100));
-        // Legacy's `session.summary || …` also falls back for an empty string
-        // (`insights.ts:1290`); this port keeps `Some("")`.
-        assert_eq!(data.session_summaries[1].summary, "");
-    }
-
-    #[test]
-    fn deduplicates_one_session_id_across_projects_by_user_message_count() {
-        let home = tempfile::tempdir().unwrap();
-        let fewer_messages = [
-            entry(
-                "user",
-                "a1",
-                "2026-11-05T09:00:00Z",
-                serde_json::json!({"content": "one"}),
-            ),
-            entry(
-                "assistant",
-                "a2",
-                "2026-11-05T09:00:30Z",
-                serde_json::json!({"content": "ok"}),
-            ),
-            entry(
-                "user",
-                "a3",
-                "2026-11-05T09:05:00Z",
-                serde_json::json!({"content": "two"}),
-            ),
-        ]
-        .join("\n");
-        write_session(home.path(), "alpha", SESSION_ONE, &fewer_messages);
-
-        let more_messages = [
-            entry(
-                "user",
-                "b1",
-                "2026-11-05T09:00:00Z",
-                serde_json::json!({"content": "one"}),
-            ),
-            entry(
-                "assistant",
-                "b2",
-                "2026-11-05T09:00:30Z",
-                serde_json::json!({"content": "ok"}),
-            ),
-            entry(
-                "user",
-                "b3",
-                "2026-11-05T09:01:00Z",
-                serde_json::json!({"content": "two"}),
-            ),
-            entry(
-                "user",
-                "b4",
-                "2026-11-05T09:02:00Z",
-                serde_json::json!({"content": "three"}),
-            ),
-        ]
-        .join("\n");
-        write_session(home.path(), "beta", SESSION_ONE, &more_messages);
-
-        let data = collect_for_home(home.path()).unwrap();
-        assert_eq!(data.total_sessions_scanned, 2);
-        assert_eq!(data.total_sessions, 1);
-        assert_eq!(data.total_messages, 3);
-        assert_eq!(data.date_start, "2026-11-05");
-        assert_eq!(data.session_summaries.len(), 1);
-    }
-
-    #[test]
-    fn detects_multi_clauding_when_two_sessions_overlap() {
-        let home = tempfile::tempdir().unwrap();
-        let session_one = [
-            entry(
-                "user",
-                "s1u1",
-                "2026-11-06T10:00:00.000Z",
-                serde_json::json!({"content": "start"}),
-            ),
-            entry(
-                "assistant",
-                "s1a1",
-                "2026-11-06T10:01:00.000Z",
-                serde_json::json!({"content": "ok"}),
-            ),
-            entry(
-                "user",
-                "s1u2",
-                "2026-11-06T10:10:00.000Z",
-                serde_json::json!({"content": "next"}),
-            ),
-            entry(
-                "assistant",
-                "s1a2",
-                "2026-11-06T10:11:00.000Z",
-                serde_json::json!({"content": "ok"}),
-            ),
-            entry(
-                "user",
-                "s1u3",
-                "2026-11-06T10:20:00.000Z",
-                serde_json::json!({"content": "done"}),
-            ),
-        ]
-        .join("\n");
-        write_session(home.path(), "demo", SESSION_ONE, &session_one);
-
-        let session_two = [
-            entry(
-                "user",
-                "s2u1",
-                "2026-11-06T10:05:00.000Z",
-                serde_json::json!({"content": "parallel"}),
-            ),
-            entry(
-                "assistant",
-                "s2a1",
-                "2026-11-06T10:06:00.000Z",
-                serde_json::json!({"content": "ok"}),
-            ),
-            entry(
-                "user",
-                "s2u2",
-                "2026-11-06T10:15:00.000Z",
-                serde_json::json!({"content": "still here"}),
-            ),
-        ]
-        .join("\n");
-        write_session(home.path(), "demo", SESSION_TWO, &session_two);
-
-        let data = collect_for_home(home.path()).unwrap();
-        assert_eq!(data.total_sessions, 2);
-        assert_eq!(data.total_messages, 5);
-        // One session pair, both sessions involved, every message sits inside
-        // an s1 -> s2 -> s1 overlap.
-        assert_eq!(
-            data.multi_clauding,
-            MultiClauding {
-                overlap_events: 1,
-                sessions_involved: 2,
-                user_messages_during: 5,
-            }
-        );
-
-        let report = report_text_for_home(home.path()).unwrap();
-        assert!(report.contains("## Multi-Clauding (Parallel Sessions)"));
-        assert!(report.contains("Overlap events: 1"));
-        assert!(report.contains("Sessions involved: 2"));
-        assert!(report.contains("Of messages: 100% (5 of 5)"));
-        assert!(report.contains("You run multiple Claude Code sessions simultaneously."));
-    }
-
-    #[test]
-    fn reports_no_multi_clauding_for_sequential_sessions() {
-        let home = tempfile::tempdir().unwrap();
-        let first = [
-            entry(
-                "user",
-                "q1",
-                "2026-11-07T09:00:00.000Z",
-                serde_json::json!({"content": "one"}),
-            ),
-            entry(
-                "assistant",
-                "q2",
-                "2026-11-07T09:01:00.000Z",
-                serde_json::json!({"content": "ok"}),
-            ),
-            entry(
-                "user",
-                "q3",
-                "2026-11-07T09:10:00.000Z",
-                serde_json::json!({"content": "two"}),
-            ),
-        ]
-        .join("\n");
-        write_session(home.path(), "demo", SESSION_ONE, &first);
-
-        // 110 minutes after session one ends: outside the 30-minute window.
-        let second = [
-            entry(
-                "user",
-                "r1",
-                "2026-11-07T11:00:00.000Z",
-                serde_json::json!({"content": "later"}),
-            ),
-            entry(
-                "assistant",
-                "r2",
-                "2026-11-07T11:01:00.000Z",
-                serde_json::json!({"content": "ok"}),
-            ),
-            entry(
-                "user",
-                "r3",
-                "2026-11-07T11:10:00.000Z",
-                serde_json::json!({"content": "done"}),
-            ),
-        ]
-        .join("\n");
-        write_session(home.path(), "demo", SESSION_TWO, &second);
-
-        let data = collect_for_home(home.path()).unwrap();
-        assert_eq!(data.total_sessions, 2);
-        assert_eq!(data.total_messages, 4);
-        assert_eq!(
-            data.multi_clauding,
-            MultiClauding {
-                overlap_events: 0,
-                sessions_involved: 0,
-                user_messages_during: 0,
-            }
-        );
-
-        let report = report_text_for_home(home.path()).unwrap();
-        assert!(report.contains(
-            "No parallel session usage detected. You typically work with one Claude Code \
-             session at a time."
-        ));
-        assert!(!report.contains("Overlap events:"));
-        assert!(!report.contains("Sessions involved:"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

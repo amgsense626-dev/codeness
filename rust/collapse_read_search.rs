@@ -1868,428 +1868,428 @@ impl Default for FrameCollapseEnv {
 const ORACLE: &str = r###"{"corpusInputs":{"bash_cat_only":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"cat foo.txt"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"bash_cat_plus_read":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"cat foo.txt"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"bash_grep_search":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"grep -r foo ."},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"command":"rg bar src"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"bash_list":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"ls -la"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"command":"tree . -L 2"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"bash_read_only_output":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"wc -l foo.txt"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"command":"head -50 foo.txt"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"big_sequence":[{"message":{"content":[{"id":"M0T0:c","input":{"path":"/x","pattern":"alpha"},"name":"Grep","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/1.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/2.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"},{"message":{"content":[{"id":"M3T0:c","input":{"path":"/y","pattern":"**/*.rs"},"name":"Glob","type":"tool_use"}]},"timestamp":"TST3_0","type":"assistant","uuid":"M3T0"},{"message":{"content":[{"id":"M4T0:c","input":{"command":"ls"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST4_0","type":"assistant","uuid":"M4T0"},{"message":{"content":[{"text":"done looking","type":"text"}]},"timestamp":"TST5_0","type":"assistant","uuid":"M5T0"},{"message":{"content":[{"id":"M6T0:c","input":{"file_path":"/Users/dev/.claude/memory/MEMORY.md"},"name":"Read","type":"tool_use"}]},"timestamp":"TST6_0","type":"assistant","uuid":"M6T0"},{"message":{"content":[{"id":"M7T0:c","input":{"query":"note"},"name":"mcp__slack__search","type":"tool_use"}]},"timestamp":"TST7_0","type":"assistant","uuid":"M7T0"}],"blank_text_does_not_break":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"text":"   \n ","type":"text"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"comment_label_cmd":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"# tidy up\nrm -rf /tmp/x"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"dup_paths":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"edit_breaks":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/a.ts","new_string":"q","old_string":"p"},"name":"Edit","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"empty":[],"empty_file_path":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":""},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"fs_bash_comment_label":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"# commit the fix\ngit commit -m x"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"fs_bash_mixed_read":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"command":"git status"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"fs_bash_plain":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"git status"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"command":"echo hi"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"fs_git_commit_output":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"git commit -m \"add thing\""},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"content":"x","tool_use_id":"M0T0:c","type":"tool_result"}]},"timestamp":"TST1_0","toolUseResult":{"stderr":"","stdout":"[main 1a2b3c4] add thing\n 1 file changed"},"type":"user","uuid":"M1T0"}],"fs_long_command_hint":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa ; do echo $f; done"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"fs_multiline_hint":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"echo 1\n\necho   2\n  \necho 3"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"fs_pr_output":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"gh pr create --title t"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"content":"x","tool_use_id":"M0T0:c","type":"tool_result"}]},"timestamp":"TST1_0","toolUseResult":{"stderr":"","stdout":"https://github.com/o/r/pull/42"},"type":"user","uuid":"M1T0"}],"fs_push_output":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"git push -u origin feature/x"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"content":"x","tool_use_id":"M0T0:c","type":"tool_result"}]},"timestamp":"TST1_0","toolUseResult":{"stderr":" * [new branch]      feature/x -> feature/x","stdout":"To github.com:o/r.git"},"type":"user","uuid":"M1T0"}],"fs_snip_absorb":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{},"name":"snip","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"fs_toolsearch_absorb":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"query":"q"},"name":"ToolSearch","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"grouped_mixed_dup":[{"displayMessage":{"timestamp":"dm","type":"assistant","uuid":"dm"},"messages":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M0T1:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_1","type":"assistant","uuid":"M0T1"},{"message":{"content":[{"id":"M0T2:c","input":{"file_path":"/x/c.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_2","type":"assistant","uuid":"M0T2"}],"timestamp":"TS0","toolName":"Read","type":"grouped_tool_use","uuid":"M0"}],"grouped_read":[{"displayMessage":{"timestamp":"dm","type":"assistant","uuid":"dm"},"messages":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M0T1:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_1","type":"assistant","uuid":"M0T1"}],"timestamp":"TS0","toolName":"Read","type":"grouped_tool_use","uuid":"M0"}],"grouped_search":[{"displayMessage":{"timestamp":"dm","type":"assistant","uuid":"dm"},"messages":[{"message":{"content":[{"id":"M0T0:c","input":{"path":"/x","pattern":"p1"},"name":"Grep","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M0T1:c","input":{"path":"/x","pattern":"p2"},"name":"Grep","type":"tool_use"}]},"timestamp":"TST0_1","type":"assistant","uuid":"M0T1"}],"timestamp":"TS0","toolName":"Grep","type":"grouped_tool_use","uuid":"M0"}],"hook_absorb":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"hookCount":2,"hookInfos":[{"command":"h1","durationMs":100}],"hookLabel":"PreToolUse","message":{"content":[]},"subtype":"stop_hook_summary","timestamp":"TST1_0","totalDurationMs":340,"type":"system","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"hook_no_group":[{"hookCount":1,"hookInfos":[],"hookLabel":"PreToolUse","message":{"content":[]},"subtype":"stop_hook_summary","timestamp":"TST0_0","totalDurationMs":50,"type":"system","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"long_command_hint":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa ; do echo $f; done"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"mcp_mixed":[{"message":{"content":[{"id":"M0T0:c","input":{"query":"hello"},"name":"mcp__slack__search","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{},"name":"mcp__slack__search","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"mcp_only":[{"message":{"content":[{"id":"M0T0:c","input":{"query":"hello"},"name":"mcp__slack__search","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"memory_pattern_glob":[{"message":{"content":[{"id":"M0T0:c","input":{"glob":"agent-memory/x","path":"/tmp","pattern":"**/*.md"},"name":"Glob","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"memory_read":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/Users/dev/.claude/memory/MEMORY.md"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"memory_search":[{"message":{"content":[{"id":"M0T0:c","input":{"path":"/Users/dev/.claude/agent-memory/proj","pattern":"p"},"name":"Grep","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"memory_write":[{"message":{"content":[{"id":"M0T0:c","input":{"content":"c","file_path":"/Users/dev/.claude/memory/MEMORY.md"},"name":"Write","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/Users/dev/.claude/memory/MEMORY.md","new_string":"b","old_string":"a"},"name":"Edit","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"mixed_search_read":[{"message":{"content":[{"id":"M0T0:c","input":{"path":"/x","pattern":"foo"},"name":"Grep","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"path":"/x","pattern":"**/*.ts"},"name":"Glob","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"multiline_command_hint":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"echo 1\n\necho   2\n  \necho 3"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"nested_mem_passthrough":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"attachment":{"path":"/Users/dev/.claude/memory/MEMORY.md","type":"nested_memory"},"message":{"content":[]},"timestamp":"TST1_0","type":"attachment","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"offsets_read":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts","limit":5,"offset":10},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/a.ts","limit":5,"offset":20},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"one_read":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"orphan_result_breaks":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"content":"x","tool_use_id":"nope","type":"tool_result"}]},"timestamp":"TST1_0","type":"user","uuid":"M1T0"}],"read_plus_result":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"content":"x","tool_use_id":"M0T0:c","type":"tool_result"}]},"timestamp":"TST1_0","toolUseResult":{"stdout":""},"type":"user","uuid":"M1T0"}],"read_result_plus_text_break":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"content":"x","tool_use_id":"M0T0:c","type":"tool_result"}]},"timestamp":"TST1_0","type":"user","uuid":"M1T0"},{"message":{"content":[{"text":"after","type":"text"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"real_mem_mixed":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"<<MEM>>"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"path":"<<MEM>>","pattern":"k"},"name":"Grep","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"},{"message":{"content":[{"id":"M3T0:c","input":{"path":"/x","pattern":"j"},"name":"Grep","type":"tool_use"}]},"timestamp":"TST3_0","type":"assistant","uuid":"M3T0"}],"real_mem_read":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"<<MEM>>"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"real_mem_read_plus_text":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"<<MEM>>"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"text":"noted","type":"text"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"real_mem_search":[{"message":{"content":[{"id":"M0T0:c","input":{"path":"<<MEM>>","pattern":"p"},"name":"Grep","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"path":"<<MEM>>","pattern":"q"},"name":"Glob","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"real_mem_write":[{"message":{"content":[{"id":"M0T0:c","input":{"content":"c","file_path":"<<MEM>>"},"name":"Write","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"<<MEM>>","new_string":"b","old_string":"a"},"name":"Edit","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"rel_mem_absorb":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"attachment":{"memories":[{"content":"c1","mtimeMs":11,"path":"/Users/dev/.claude/memory/MEMORY.md"},{"content":"c2","mtimeMs":22,"path":"/x/other.md"}],"type":"relevant_memories"},"message":{"content":[]},"timestamp":"TST1_0","type":"attachment","uuid":"M1T0"}],"rel_mem_real":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"cat notes.txt"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"attachment":{"memories":[{"content":"c1","mtimeMs":5,"path":"<<MEM>>"}],"type":"relevant_memories"},"message":{"content":[]},"timestamp":"TST1_0","type":"attachment","uuid":"M1T0"}],"repl_absorbed":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"code":"x"},"name":"REPL","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"result_two_ids_partial":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"url":"u"},"name":"WebFetch","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"content":"x","tool_use_id":"M0T0:c","type":"tool_result"},{"content":"x","tool_use_id":"M1T0:c","type":"tool_result"}]},"timestamp":"TST2_0","type":"user","uuid":"M2T0"}],"shebang_cmd":[{"message":{"content":[{"id":"M0T0:c","input":{"command":"#!/bin/sh\necho hi"},"name":"Bash","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"system_passthrough_no_group":[{"message":{"content":[]},"subtype":"x","timestamp":"TST0_0","type":"system","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"}],"text_breaks":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"text":"looking now","type":"text"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"thinking_deferred":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"thinking":"hmm","type":"thinking"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"path":"/x","pattern":"z"},"name":"Grep","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}],"tilde_path":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"~/.claude/settings.json"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"toolsearch_name":[{"message":{"content":[{"id":"M0T0:c","input":{"query":"q"},"name":"ToolSearch","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"}],"unknown_breaks":[{"message":{"content":[{"id":"M0T0:c","input":{"file_path":"/x/a.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST0_0","type":"assistant","uuid":"M0T0"},{"message":{"content":[{"id":"M1T0:c","input":{"url":"http://x"},"name":"WebFetch","type":"tool_use"}]},"timestamp":"TST1_0","type":"assistant","uuid":"M1T0"},{"message":{"content":[{"id":"M2T0:c","input":{"file_path":"/x/b.ts"},"name":"Read","type":"tool_use"}]},"timestamp":"TST2_0","type":"assistant","uuid":"M2T0"}]},"fullscreen_off":{"bash_cat_only":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"$ cat foo.txt","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"bash_cat_plus_read":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"bash_grep_search":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":2,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"bash_list":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"$ tree . -L 2","listCount":2,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"bash_read_only_output":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"$ head -50 foo.txt","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"big_sequence":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0","assistant:M3T0","assistant:M4T0"],"kind":"group","latestDisplayHint":"$ ls","listCount":1,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/1.ts","/x/2.ts"],"replCount":0,"searchArgs":["alpha","**/*.rs"],"searchCount":2,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"text:done looking","kind":"pass","type":"assistant","uuid":"M5T0"},{"__messages":["assistant:M6T0","assistant:M7T0"],"kind":"group","latestDisplayHint":"\"note\"","listCount":0,"mcpCallCount":1,"mcpServerNames":["slack"],"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/Users/dev/.claude/memory/MEMORY.md"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST6_0","type":"collapsed_read_search","uuid":"collapsed-M6T0"}],"blank_text_does_not_break":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"text:   \n ","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"comment_label_cmd":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"}],"dup_paths":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"edit_breaks":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"tool_use:Edit","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"empty":[],"empty_file_path":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"fs_bash_comment_label":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"}],"fs_bash_mixed_read":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"fs_bash_plain":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"},{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M1T0"}],"fs_git_commit_output":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"},{"detail":"toolresult:M0T0:c","kind":"pass","type":"user","uuid":"M1T0"}],"fs_long_command_hint":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"}],"fs_multiline_hint":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"}],"fs_pr_output":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"},{"detail":"toolresult:M0T0:c","kind":"pass","type":"user","uuid":"M1T0"}],"fs_push_output":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"},{"detail":"toolresult:M0T0:c","kind":"pass","type":"user","uuid":"M1T0"}],"fs_snip_absorb":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"tool_use:snip","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"fs_toolsearch_absorb":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"tool_use:ToolSearch","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"grouped_mixed_dup":[{"__messages":["grouped_tool_use:M0"],"kind":"group","latestDisplayHint":"X:\\c.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/c.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TS0","type":"collapsed_read_search","uuid":"collapsed-M0"}],"grouped_read":[{"__messages":["grouped_tool_use:M0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TS0","type":"collapsed_read_search","uuid":"collapsed-M0"}],"grouped_search":[{"__messages":["grouped_tool_use:M0"],"kind":"group","latestDisplayHint":"\"p1\"","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":["p1"],"searchCount":2,"timestamp":"TS0","type":"collapsed_read_search","uuid":"collapsed-M0"}],"hook_absorb":[{"__messages":["assistant:M0T0","assistant:M2T0"],"hookCount":2,"hookInfos":[{"command":"h1","durationMs":100}],"hookTotalMs":340,"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"hook_no_group":[{"detail":"sys:stop_hook_summary","kind":"pass","type":"system","uuid":"M0T0"},{"__messages":["assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST1_0","type":"collapsed_read_search","uuid":"collapsed-M1T0"}],"long_command_hint":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"}],"mcp_mixed":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"mcpCallCount":2,"mcpServerNames":["slack"],"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"mcp_only":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"\"hello\"","listCount":0,"mcpCallCount":1,"mcpServerNames":["slack"],"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"memory_pattern_glob":[{"__messages":["assistant:M0T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":1,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"memory_read":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/Users/dev/.claude/memory/MEMORY.md","/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"memory_search":[{"__messages":["assistant:M0T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":1,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"memory_write":[{"detail":"tool_use:Write","kind":"pass","type":"assistant","uuid":"M0T0"},{"detail":"tool_use:Edit","kind":"pass","type":"assistant","uuid":"M1T0"}],"mixed_search_read":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":["foo","**/*.ts"],"searchCount":2,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"multiline_command_hint":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"}],"nested_mem_passthrough":[{"detail":"att:nested_memory","kind":"pass","type":"attachment","uuid":"M1T0"},{"__messages":["assistant:M0T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"offsets_read":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"one_read":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"orphan_result_breaks":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"toolresult:nope","kind":"pass","type":"user","uuid":"M1T0"}],"read_plus_result":[{"__messages":["assistant:M0T0","user:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"read_result_plus_text_break":[{"__messages":["assistant:M0T0","user:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"text:after","kind":"pass","type":"assistant","uuid":"M2T0"}],"real_mem_mixed":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0","assistant:M3T0"],"kind":"group","latestDisplayHint":"\"j\"","listCount":0,"memoryReadCount":1,"memorySearchCount":1,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":["j"],"searchCount":1,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"real_mem_read":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":1,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"real_mem_read_plus_text":[{"__messages":["assistant:M0T0"],"kind":"group","listCount":0,"memoryReadCount":1,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"text:noted","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"real_mem_search":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":2,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"real_mem_write":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":2,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"rel_mem_absorb":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":2,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"relevantMemories":[{"content":"c1","mtimeMs":11,"path":"/Users/dev/.claude/memory/MEMORY.md"},{"content":"c2","mtimeMs":22,"path":"/x/other.md"}],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"rel_mem_real":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"$ cat notes.txt","listCount":0,"memoryReadCount":1,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":[],"relevantMemories":[{"content":"c1","mtimeMs":5,"path":"<<MEM>>"}],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"repl_absorbed":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"result_two_ids_partial":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"tool_use:WebFetch","kind":"pass","type":"assistant","uuid":"M1T0"},{"detail":"toolresult:M0T0:c+M1T0:c","kind":"pass","type":"user","uuid":"M2T0"}],"shebang_cmd":[{"detail":"tool_use:Bash","kind":"pass","type":"assistant","uuid":"M0T0"}],"system_passthrough_no_group":[{"detail":"sys:x","kind":"pass","type":"system","uuid":"M0T0"},{"__messages":["assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST1_0","type":"collapsed_read_search","uuid":"collapsed-M1T0"}],"text_breaks":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"text:looking now","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"thinking_deferred":[{"__messages":["assistant:M0T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"\"z\"","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":["z"],"searchCount":1,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"thinking:","kind":"pass","type":"assistant","uuid":"M1T0"}],"tilde_path":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"C:\\Users\\Administrator\\.claude\\settings.json","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["~/.claude/settings.json"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"toolsearch_name":[{"detail":"tool_use:ToolSearch","kind":"pass","type":"assistant","uuid":"M0T0"}],"unknown_breaks":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"tool_use:WebFetch","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}]},"fullscreen_on":{"bash_cat_only":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"$ cat foo.txt","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"bash_cat_plus_read":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"bash_grep_search":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":2,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"bash_list":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"$ tree . -L 2","listCount":2,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"bash_read_only_output":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"$ head -50 foo.txt","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"big_sequence":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0","assistant:M3T0","assistant:M4T0"],"kind":"group","latestDisplayHint":"$ ls","listCount":1,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/1.ts","/x/2.ts"],"replCount":0,"searchArgs":["alpha","**/*.rs"],"searchCount":2,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"text:done looking","kind":"pass","type":"assistant","uuid":"M5T0"},{"__messages":["assistant:M6T0","assistant:M7T0"],"kind":"group","latestDisplayHint":"\"note\"","listCount":0,"mcpCallCount":1,"mcpServerNames":["slack"],"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/Users/dev/.claude/memory/MEMORY.md"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST6_0","type":"collapsed_read_search","uuid":"collapsed-M6T0"}],"blank_text_does_not_break":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"text:   \n ","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"comment_label_cmd":[{"__messages":["assistant:M0T0"],"bashCount":1,"gitOpBashCount":0,"kind":"group","latestDisplayHint":"tidy up","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"dup_paths":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"edit_breaks":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"tool_use:Edit","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"empty":[],"empty_file_path":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"fs_bash_comment_label":[{"__messages":["assistant:M0T0"],"bashCount":1,"gitOpBashCount":0,"kind":"group","latestDisplayHint":"commit the fix","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"fs_bash_mixed_read":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0"],"bashCount":1,"gitOpBashCount":0,"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"fs_bash_plain":[{"__messages":["assistant:M0T0","assistant:M1T0"],"bashCount":2,"gitOpBashCount":0,"kind":"group","latestDisplayHint":"$ echo hi","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"fs_git_commit_output":[{"__messages":["assistant:M0T0","user:M1T0"],"bashCount":1,"commits":[{"kind":"committed","sha":"1a2b3c"}],"gitOpBashCount":1,"kind":"group","latestDisplayHint":"$ git commit -m \"add thing\"","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"fs_long_command_hint":[{"__messages":["assistant:M0T0"],"bashCount":1,"gitOpBashCount":0,"kind":"group","latestDisplayHint":"$ for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alp…","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"fs_multiline_hint":[{"__messages":["assistant:M0T0"],"bashCount":1,"gitOpBashCount":0,"kind":"group","latestDisplayHint":"$ echo 1\necho 2\necho 3","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"fs_pr_output":[{"__messages":["assistant:M0T0","user:M1T0"],"bashCount":1,"gitOpBashCount":1,"kind":"group","latestDisplayHint":"$ gh pr create --title t","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"prs":[{"action":"created","number":42,"url":"https://github.com/o/r/pull/42"}],"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"fs_push_output":[{"__messages":["assistant:M0T0","user:M1T0"],"bashCount":1,"gitOpBashCount":1,"kind":"group","latestDisplayHint":"$ git push -u origin feature/x","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"pushes":[{"branch":"feature/x"}],"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"fs_snip_absorb":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"tool_use:snip","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"fs_toolsearch_absorb":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"grouped_mixed_dup":[{"__messages":["grouped_tool_use:M0"],"kind":"group","latestDisplayHint":"X:\\c.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/c.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TS0","type":"collapsed_read_search","uuid":"collapsed-M0"}],"grouped_read":[{"__messages":["grouped_tool_use:M0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TS0","type":"collapsed_read_search","uuid":"collapsed-M0"}],"grouped_search":[{"__messages":["grouped_tool_use:M0"],"kind":"group","latestDisplayHint":"\"p1\"","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":["p1"],"searchCount":2,"timestamp":"TS0","type":"collapsed_read_search","uuid":"collapsed-M0"}],"hook_absorb":[{"__messages":["assistant:M0T0","assistant:M2T0"],"hookCount":2,"hookInfos":[{"command":"h1","durationMs":100}],"hookTotalMs":340,"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"hook_no_group":[{"detail":"sys:stop_hook_summary","kind":"pass","type":"system","uuid":"M0T0"},{"__messages":["assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST1_0","type":"collapsed_read_search","uuid":"collapsed-M1T0"}],"long_command_hint":[{"__messages":["assistant:M0T0"],"bashCount":1,"gitOpBashCount":0,"kind":"group","latestDisplayHint":"$ for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alp…","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"mcp_mixed":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"mcpCallCount":2,"mcpServerNames":["slack"],"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"mcp_only":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"\"hello\"","listCount":0,"mcpCallCount":1,"mcpServerNames":["slack"],"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"memory_pattern_glob":[{"__messages":["assistant:M0T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":1,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"memory_read":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/Users/dev/.claude/memory/MEMORY.md","/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"memory_search":[{"__messages":["assistant:M0T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":1,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"memory_write":[{"detail":"tool_use:Write","kind":"pass","type":"assistant","uuid":"M0T0"},{"detail":"tool_use:Edit","kind":"pass","type":"assistant","uuid":"M1T0"}],"mixed_search_read":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":["foo","**/*.ts"],"searchCount":2,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"multiline_command_hint":[{"__messages":["assistant:M0T0"],"bashCount":1,"gitOpBashCount":0,"kind":"group","latestDisplayHint":"$ echo 1\necho 2\necho 3","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"nested_mem_passthrough":[{"detail":"att:nested_memory","kind":"pass","type":"attachment","uuid":"M1T0"},{"__messages":["assistant:M0T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"offsets_read":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"one_read":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"orphan_result_breaks":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"toolresult:nope","kind":"pass","type":"user","uuid":"M1T0"}],"read_plus_result":[{"__messages":["assistant:M0T0","user:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"read_result_plus_text_break":[{"__messages":["assistant:M0T0","user:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"text:after","kind":"pass","type":"assistant","uuid":"M2T0"}],"real_mem_mixed":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0","assistant:M3T0"],"kind":"group","latestDisplayHint":"\"j\"","listCount":0,"memoryReadCount":1,"memorySearchCount":1,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":["j"],"searchCount":1,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"real_mem_read":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":1,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"real_mem_read_plus_text":[{"__messages":["assistant:M0T0"],"kind":"group","listCount":0,"memoryReadCount":1,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"text:noted","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"real_mem_search":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":2,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"real_mem_write":[{"__messages":["assistant:M0T0","assistant:M1T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":2,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"rel_mem_absorb":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":2,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"relevantMemories":[{"content":"c1","mtimeMs":11,"path":"/Users/dev/.claude/memory/MEMORY.md"},{"content":"c2","mtimeMs":22,"path":"/x/other.md"}],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"rel_mem_real":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"$ cat notes.txt","listCount":0,"memoryReadCount":1,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":[],"relevantMemories":[{"content":"c1","mtimeMs":5,"path":"<<MEM>>"}],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"repl_absorbed":[{"__messages":["assistant:M0T0","assistant:M1T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":2,"readFilePaths":["/x/a.ts","/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"result_two_ids_partial":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"tool_use:WebFetch","kind":"pass","type":"assistant","uuid":"M1T0"},{"detail":"toolresult:M0T0:c+M1T0:c","kind":"pass","type":"user","uuid":"M2T0"}],"shebang_cmd":[{"__messages":["assistant:M0T0"],"bashCount":1,"gitOpBashCount":0,"kind":"group","latestDisplayHint":"$ #!/bin/sh\necho hi","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"system_passthrough_no_group":[{"detail":"sys:x","kind":"pass","type":"system","uuid":"M0T0"},{"__messages":["assistant:M1T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST1_0","type":"collapsed_read_search","uuid":"collapsed-M1T0"}],"text_breaks":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"text:looking now","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}],"thinking_deferred":[{"__messages":["assistant:M0T0","assistant:M2T0"],"kind":"group","latestDisplayHint":"\"z\"","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":["z"],"searchCount":1,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"thinking:","kind":"pass","type":"assistant","uuid":"M1T0"}],"tilde_path":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"C:\\Users\\Administrator\\.claude\\settings.json","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["~/.claude/settings.json"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"toolsearch_name":[{"__messages":["assistant:M0T0"],"kind":"group","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":0,"readFilePaths":[],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"}],"unknown_breaks":[{"__messages":["assistant:M0T0"],"kind":"group","latestDisplayHint":"X:\\a.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/a.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST0_0","type":"collapsed_read_search","uuid":"collapsed-M0T0"},{"detail":"tool_use:WebFetch","kind":"pass","type":"assistant","uuid":"M1T0"},{"__messages":["assistant:M2T0"],"kind":"group","latestDisplayHint":"X:\\b.ts","listCount":0,"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":0,"readCount":1,"readFilePaths":["/x/b.ts"],"replCount":0,"searchArgs":[],"searchCount":0,"timestamp":"TST2_0","type":"collapsed_read_search","uuid":"collapsed-M2T0"}]},"meta":{"cfg":"C:\\Users\\Administrator\\.doge","env":{"cwd":"E:\\agent\\doge-code-main","home":"C:\\Users\\Administrator"},"fullscreen_states":{"fs_default":false,"fs_off":false,"fs_on":true},"names":{"BASH_TOOL_NAME":"Bash","Edit":"Edit","FILE_EDIT_TOOL_NAME":"Edit","FILE_WRITE_TOOL_NAME":"Write","Glob":"Glob","Grep":"Grep","REPL_TOOL_NAME":"REPL","Read":"Read","TOOL_SEARCH_TOOL_NAME":"ToolSearch","Write":"Write"},"note":"generated by .tmp-laneH-probe/p5-embed.ts from real legacy calls","realMem":"<<MEM>>"},"seams":{"classify":[{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"command":"cat foo.txt"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"/x/a.ts"},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"command":"grep -r foo ."},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"command":"rg bar src"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"ls -la"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"tree . -L 2"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"command":"wc -l foo.txt"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"command":"head -50 foo.txt"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"/x","pattern":"alpha"},"name":"Grep"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"/x/1.ts"},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"/x/2.ts"},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"/y","pattern":"**/*.rs"},"name":"Glob"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"ls"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"/Users/dev/.claude/memory/MEMORY.md"},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true,"mcpServerName":"slack"},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true,"mcpServerName":"slack"}},"input":{"query":"note"},"name":"mcp__slack__search"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"/x/b.ts"},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"# tidy up\nrm -rf /tmp/x"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"file_path":"/x/a.ts","new_string":"q","old_string":"p"},"name":"Edit"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":""},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"# commit the fix\ngit commit -m x"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"git status"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"echo hi"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"git commit -m \"add thing\""},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa ; do echo $f; done"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"echo 1\n\necho   2\n  \necho 3"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"gh pr create --title t"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"git push -u origin feature/x"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{},"name":"snip"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"query":"q"},"name":"ToolSearch"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"/x/c.ts"},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"/x","pattern":"p1"},"name":"Grep"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"/x","pattern":"p2"},"name":"Grep"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true,"mcpServerName":"slack"},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true,"mcpServerName":"slack"}},"input":{"query":"hello"},"name":"mcp__slack__search"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true,"mcpServerName":"slack"},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true,"mcpServerName":"slack"}},"input":{},"name":"mcp__slack__search"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"glob":"agent-memory/x","path":"/tmp","pattern":"**/*.md"},"name":"Glob"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"/Users/dev/.claude/agent-memory/proj","pattern":"p"},"name":"Grep"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"content":"c","file_path":"/Users/dev/.claude/memory/MEMORY.md"},"name":"Write"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"file_path":"/Users/dev/.claude/memory/MEMORY.md","new_string":"b","old_string":"a"},"name":"Edit"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"/x","pattern":"foo"},"name":"Grep"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"/x","pattern":"**/*.ts"},"name":"Glob"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"/x/a.ts","limit":5,"offset":10},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"/x/a.ts","limit":5,"offset":20},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"<<MEM>>"},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"<<MEM>>","pattern":"k"},"name":"Grep"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"/x","pattern":"j"},"name":"Grep"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"<<MEM>>","pattern":"p"},"name":"Grep"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"<<MEM>>","pattern":"q"},"name":"Glob"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":true,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":true,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"content":"c","file_path":"<<MEM>>"},"name":"Write"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":true,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":true,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"file_path":"<<MEM>>","new_string":"b","old_string":"a"},"name":"Edit"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"command":"cat notes.txt"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":true,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":true,"isRead":false,"isSearch":false}},"input":{"code":"x"},"name":"REPL"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"url":"u"},"name":"WebFetch"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"#!/bin/sh\necho hi"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"/x","pattern":"z"},"name":"Grep"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"~/.claude/settings.json"},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"url":"http://x"},"name":"WebFetch"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"file_path":"/x"},"name":"Read"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"path":"/x","pattern":"p"},"name":"Grep"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"pattern":"**/*.ts"},"name":"Glob"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}},"input":{"command":"cat f"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"command":"grep x ."},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"tree"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"command":"du -sh"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}},"input":{"command":"find . -name x"},"name":"Bash"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"file_path":"/x","new_string":"b","old_string":"a"},"name":"Edit"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"content":"c","file_path":"/Users/dev/.claude/memory/MEMORY.md"},"name":"Write"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false},"on":{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}},"input":{"content":"c","file_path":"/x"},"name":"Write"},{"info":{"off":{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true,"mcpServerName":"slack"},"on":{"isAbsorbedSilently":false,"isBash":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true,"mcpServerName":"slack"}},"input":{"query":"q"},"name":"mcp__slack__search"}],"display":[{"path":"/x/a.ts","value":"X:\\a.ts"},{"path":"/x","value":"/x"},{"path":"/x/1.ts","value":"X:\\1.ts"},{"path":"/x/2.ts","value":"X:\\2.ts"},{"path":"/y","value":"/y"},{"path":"/Users/dev/.claude/memory/MEMORY.md","value":"/Users/dev/.claude/memory/MEMORY.md"},{"path":"/x/b.ts","value":"X:\\b.ts"},{"path":"","value":""},{"path":"/x/c.ts","value":"X:\\c.ts"},{"path":"/tmp","value":"/tmp"},{"path":"/Users/dev/.claude/agent-memory/proj","value":"/Users/dev/.claude/agent-memory/proj"},{"path":"<<MEM>>","value":"C:\\Users\\Administrator\\.doge\\session-memory\\abc.md"},{"path":"~/.claude/settings.json","value":"C:\\Users\\Administrator\\.claude\\settings.json"}],"gitOps":[{"command":"cat foo.txt","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"grep -r foo .","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"ls -la","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"wc -l foo.txt","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"# tidy up\nrm -rf /tmp/x","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"# commit the fix\ngit commit -m x","ops":{"commit":{"kind":"committed","sha":"1a2b3c"}},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"git status","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"git commit -m \"add thing\"","ops":{"commit":{"kind":"committed","sha":"1a2b3c"}},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa ; do echo $f; done","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"echo 1\n\necho   2\n  \necho 3","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"gh pr create --title t","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"git push -u origin feature/x","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"cat notes.txt","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"#!/bin/sh\necho hi","ops":{},"output":"[main 1a2b3c4] add thing\n 1 file changed\n"},{"command":"cat foo.txt","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"grep -r foo .","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"ls -la","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"wc -l foo.txt","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"# tidy up\nrm -rf /tmp/x","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"# commit the fix\ngit commit -m x","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"git status","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"git commit -m \"add thing\"","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa ; do echo $f; done","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"echo 1\n\necho   2\n  \necho 3","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"gh pr create --title t","ops":{"pr":{"action":"created","number":42,"url":"https://github.com/o/r/pull/42"}},"output":"https://github.com/o/r/pull/42\n"},{"command":"git push -u origin feature/x","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"cat notes.txt","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"#!/bin/sh\necho hi","ops":{},"output":"https://github.com/o/r/pull/42\n"},{"command":"cat foo.txt","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"grep -r foo .","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"ls -la","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"wc -l foo.txt","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"# tidy up\nrm -rf /tmp/x","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"# commit the fix\ngit commit -m x","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"git status","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"git commit -m \"add thing\"","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa ; do echo $f; done","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"echo 1\n\necho   2\n  \necho 3","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"gh pr create --title t","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"git push -u origin feature/x","ops":{"push":{"branch":"feature/x"}},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"cat notes.txt","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"#!/bin/sh\necho hi","ops":{},"output":"To github.com:o/r.git\n * [new branch]      feature/x -> feature/x"},{"command":"cat foo.txt","ops":{},"output":"\n"},{"command":"grep -r foo .","ops":{},"output":"\n"},{"command":"ls -la","ops":{},"output":"\n"},{"command":"wc -l foo.txt","ops":{},"output":"\n"},{"command":"# tidy up\nrm -rf /tmp/x","ops":{},"output":"\n"},{"command":"# commit the fix\ngit commit -m x","ops":{},"output":"\n"},{"command":"git status","ops":{},"output":"\n"},{"command":"git commit -m \"add thing\"","ops":{},"output":"\n"},{"command":"for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa ; do echo $f; done","ops":{},"output":"\n"},{"command":"echo 1\n\necho   2\n  \necho 3","ops":{},"output":"\n"},{"command":"gh pr create --title t","ops":{},"output":"\n"},{"command":"git push -u origin feature/x","ops":{},"output":"\n"},{"command":"cat notes.txt","ops":{},"output":"\n"},{"command":"#!/bin/sh\necho hi","ops":{},"output":"\n"}],"label":[{"command":"cat foo.txt","value":null},{"command":"grep -r foo .","value":null},{"command":"rg bar src","value":null},{"command":"ls -la","value":null},{"command":"tree . -L 2","value":null},{"command":"wc -l foo.txt","value":null},{"command":"head -50 foo.txt","value":null},{"command":"ls","value":null},{"command":"# tidy up\nrm -rf /tmp/x","value":"tidy up"},{"command":"# commit the fix\ngit commit -m x","value":"commit the fix"},{"command":"git status","value":null},{"command":"echo hi","value":null},{"command":"git commit -m \"add thing\"","value":null},{"command":"for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa ; do echo $f; done","value":null},{"command":"echo 1\n\necho   2\n  \necho 3","value":null},{"command":"gh pr create --title t","value":null},{"command":"git push -u origin feature/x","value":null},{"command":"cat notes.txt","value":null},{"command":"#!/bin/sh\necho hi","value":null}],"memDir":[{"path":"/x/a.ts","value":false},{"path":"/x","value":false},{"path":"/x/1.ts","value":false},{"path":"/x/2.ts","value":false},{"path":"/y","value":false},{"path":"/Users/dev/.claude/memory/MEMORY.md","value":false},{"path":"/x/b.ts","value":false},{"path":"","value":false},{"path":"/x/c.ts","value":false},{"path":"/tmp","value":false},{"path":"/Users/dev/.claude/agent-memory/proj","value":true},{"path":"<<MEM>>","value":true},{"path":"~/.claude/settings.json","value":false}],"memFile":[{"path":"/x/a.ts","value":false},{"path":"/x","value":false},{"path":"/x/1.ts","value":false},{"path":"/x/2.ts","value":false},{"path":"/y","value":false},{"path":"/Users/dev/.claude/memory/MEMORY.md","value":false},{"path":"/x/b.ts","value":false},{"path":"","value":false},{"path":"/x/c.ts","value":false},{"path":"/tmp","value":false},{"path":"/Users/dev/.claude/agent-memory/proj","value":false},{"path":"<<MEM>>","value":true},{"path":"~/.claude/settings.json","value":false}],"memPattern":[{"pattern":"agent-memory/x","value":true}],"memShell":[{"command":"cat foo.txt","value":false},{"command":"grep -r foo .","value":false},{"command":"rg bar src","value":false},{"command":"ls -la","value":false},{"command":"tree . -L 2","value":false},{"command":"wc -l foo.txt","value":false},{"command":"head -50 foo.txt","value":false},{"command":"ls","value":false},{"command":"# tidy up\nrm -rf /tmp/x","value":false},{"command":"# commit the fix\ngit commit -m x","value":false},{"command":"git status","value":false},{"command":"echo hi","value":false},{"command":"git commit -m \"add thing\"","value":false},{"command":"for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa ; do echo $f; done","value":false},{"command":"echo 1\n\necho   2\n  \necho 3","value":false},{"command":"gh pr create --title t","value":false},{"command":"git push -u origin feature/x","value":false},{"command":"cat notes.txt","value":false},{"command":"#!/bin/sh\necho hi","value":false}]},"textVectors":{"classify":[["Read","{\"file_path\":\"/x\"}",{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}],["Grep","{\"pattern\":\"p\",\"path\":\"/x\"}",{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}],["Glob","{\"pattern\":\"**/*.ts\"}",{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}],["Bash","{\"command\":\"ls -la\"}",{"isAbsorbedSilently":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}],["Bash","{\"command\":\"cat f\"}",{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":true,"isSearch":false}],["Bash","{\"command\":\"grep x .\"}",{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}],["Bash","{\"command\":\"tree\"}",{"isAbsorbedSilently":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}],["Bash","{\"command\":\"du -sh\"}",{"isAbsorbedSilently":false,"isCollapsible":true,"isList":true,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}],["Bash","{\"command\":\"find . -name x\"}",{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true}],["Bash","{\"command\":\"git status\"}",{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}],["Edit","{\"file_path\":\"/x\",\"old_string\":\"a\",\"new_string\":\"b\"}",{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}],["Write","{\"file_path\":\"/Users/dev/.claude/memory/MEMORY.md\",\"content\":\"c\"}",{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}],["Write","{\"file_path\":\"/x\",\"content\":\"c\"}",{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}],["REPL","{\"code\":\"x\"}",{"isAbsorbedSilently":true,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":true,"isRead":false,"isSearch":false}],["mcp__slack__search","{\"query\":\"q\"}",{"isAbsorbedSilently":false,"isCollapsible":true,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":true,"mcpServerName":"slack"}],["ToolSearch","{\"query\":\"q\"}",{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}],["snip","{}",{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}],["WebFetch","{\"url\":\"u\"}",{"isAbsorbedSilently":false,"isCollapsible":false,"isList":false,"isMemoryWrite":false,"isREPL":false,"isRead":false,"isSearch":false}]],"commentLabel":[["ls -la",null],["for f in alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa alpha beta gamma delta epsilon zeta eta theta iota kappa ; do echo $f; done",null],["echo 1\n\necho   2\n  \necho 3",null],["  spaced   out  ",null],["a\nb\nc",null],["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",null],["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",null],["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",null],["# comment only","comment only"],["#!/bin/sh\necho hi",null],["##  double hash","double hash"],["#\tempty-ish","empty-ish"],["",null]],"displayPath":[["/x/a.ts","X:\\a.ts"],["/Users/dev/.claude/memory/MEMORY.md","/Users/dev/.claude/memory/MEMORY.md"],["E:\\agent\\doge-code-main/rel/file.ts","rel\\file.ts"],["rel/file.ts","rel\\file.ts"],["~/.claude/settings.json","C:\\Users\\Administrator\\.claude\\settings.json"]],"memory":{"dirs":[["/Users/dev/.claude/agent-memory/proj",true],["/x",false],["/Users/dev/.claude",false]],"files":[["/x/a.ts",false],["/Users/dev/.claude/memory/MEMORY.md",false],["/Users/dev/.claude/projects/p/memory/x.md",false],["/tmp/memory.md",false]],"patterns":[["**/*.md",false],["agent-memory/x",true],["agent-memory-local/y",true],["a\\b/agent-memory/",true]],"shell":[["cat ~/.claude/memory/MEMORY.md",false],["ls /x",false],["grep x /Users/dev/.claude/agent-memory/proj",false]]},"recent":[[[],null],[[{"activityDescription":"Ran ls"}],"Ran ls"],[[{"isRead":true}],null],[[{"isRead":true},{"isSearch":true}],"Searching for 1 pattern, reading 1 file…"],[[{"activityDescription":"A"},{"isRead":true},{"isRead":true}],"Reading 2 files…"],[[{"isRead":true},{"activityDescription":"B"},{"isSearch":true}],"B"],[[{"activityDescription":""},{"isSearch":true}],null]],"summary":[[0,0,0,true,"…"],[0,0,0,false,""],[0,0,1,true,"Listing 1 directory…"],[0,0,1,false,"Listed 1 directory"],[0,0,2,true,"Listing 2 directories…"],[0,0,2,false,"Listed 2 directories"],[0,1,0,true,"Reading 1 file…"],[0,1,0,false,"Read 1 file"],[0,1,1,true,"Reading 1 file, listing 1 directory…"],[0,1,1,false,"Read 1 file, listed 1 directory"],[0,1,2,true,"Reading 1 file, listing 2 directories…"],[0,1,2,false,"Read 1 file, listed 2 directories"],[0,2,0,true,"Reading 2 files…"],[0,2,0,false,"Read 2 files"],[0,2,1,true,"Reading 2 files, listing 1 directory…"],[0,2,1,false,"Read 2 files, listed 1 directory"],[0,2,2,true,"Reading 2 files, listing 2 directories…"],[0,2,2,false,"Read 2 files, listed 2 directories"],[1,0,0,true,"Searching for 1 pattern…"],[1,0,0,false,"Searched for 1 pattern"],[1,0,1,true,"Searching for 1 pattern, listing 1 directory…"],[1,0,1,false,"Searched for 1 pattern, listed 1 directory"],[1,0,2,true,"Searching for 1 pattern, listing 2 directories…"],[1,0,2,false,"Searched for 1 pattern, listed 2 directories"],[1,1,0,true,"Searching for 1 pattern, reading 1 file…"],[1,1,0,false,"Searched for 1 pattern, read 1 file"],[1,1,1,true,"Searching for 1 pattern, reading 1 file, listing 1 directory…"],[1,1,1,false,"Searched for 1 pattern, read 1 file, listed 1 directory"],[1,1,2,true,"Searching for 1 pattern, reading 1 file, listing 2 directories…"],[1,1,2,false,"Searched for 1 pattern, read 1 file, listed 2 directories"],[1,2,0,true,"Searching for 1 pattern, reading 2 files…"],[1,2,0,false,"Searched for 1 pattern, read 2 files"],[1,2,1,true,"Searching for 1 pattern, reading 2 files, listing 1 directory…"],[1,2,1,false,"Searched for 1 pattern, read 2 files, listed 1 directory"],[1,2,2,true,"Searching for 1 pattern, reading 2 files, listing 2 directories…"],[1,2,2,false,"Searched for 1 pattern, read 2 files, listed 2 directories"],[2,0,0,true,"Searching for 2 patterns…"],[2,0,0,false,"Searched for 2 patterns"],[2,0,1,true,"Searching for 2 patterns, listing 1 directory…"],[2,0,1,false,"Searched for 2 patterns, listed 1 directory"],[2,0,2,true,"Searching for 2 patterns, listing 2 directories…"],[2,0,2,false,"Searched for 2 patterns, listed 2 directories"],[2,1,0,true,"Searching for 2 patterns, reading 1 file…"],[2,1,0,false,"Searched for 2 patterns, read 1 file"],[2,1,1,true,"Searching for 2 patterns, reading 1 file, listing 1 directory…"],[2,1,1,false,"Searched for 2 patterns, read 1 file, listed 1 directory"],[2,1,2,true,"Searching for 2 patterns, reading 1 file, listing 2 directories…"],[2,1,2,false,"Searched for 2 patterns, read 1 file, listed 2 directories"],[2,2,0,true,"Searching for 2 patterns, reading 2 files…"],[2,2,0,false,"Searched for 2 patterns, read 2 files"],[2,2,1,true,"Searching for 2 patterns, reading 2 files, listing 1 directory…"],[2,2,1,false,"Searched for 2 patterns, read 2 files, listed 1 directory"],[2,2,2,true,"Searching for 2 patterns, reading 2 files, listing 2 directories…"],[2,2,2,false,"Searched for 2 patterns, read 2 files, listed 2 directories"],[3,0,0,true,"Searching for 3 patterns…"],[3,0,0,false,"Searched for 3 patterns"],[3,0,1,true,"Searching for 3 patterns, listing 1 directory…"],[3,0,1,false,"Searched for 3 patterns, listed 1 directory"],[3,0,2,true,"Searching for 3 patterns, listing 2 directories…"],[3,0,2,false,"Searched for 3 patterns, listed 2 directories"],[3,1,0,true,"Searching for 3 patterns, reading 1 file…"],[3,1,0,false,"Searched for 3 patterns, read 1 file"],[3,1,1,true,"Searching for 3 patterns, reading 1 file, listing 1 directory…"],[3,1,1,false,"Searched for 3 patterns, read 1 file, listed 1 directory"],[3,1,2,true,"Searching for 3 patterns, reading 1 file, listing 2 directories…"],[3,1,2,false,"Searched for 3 patterns, read 1 file, listed 2 directories"],[3,2,0,true,"Searching for 3 patterns, reading 2 files…"],[3,2,0,false,"Searched for 3 patterns, read 2 files"],[3,2,1,true,"Searching for 3 patterns, reading 2 files, listing 1 directory…"],[3,2,1,false,"Searched for 3 patterns, read 2 files, listed 1 directory"],[3,2,2,true,"Searching for 3 patterns, reading 2 files, listing 2 directories…"],[3,2,2,false,"Searched for 3 patterns, read 2 files, listed 2 directories"],[0,0,0,true,"…","repl",0],[0,0,0,false,"","repl",0],[0,0,0,true,"REPL'ing 1 time…","repl",1],[0,0,0,false,"REPL'd 1 time","repl",1],[0,0,0,true,"REPL'ing 5 times…","repl",5],[0,0,0,false,"REPL'd 5 times","repl",5],[1,1,1,true,"Searching for 1 pattern, reading 1 file, listing 1 directory…","mem",null],[1,1,1,false,"Searched for 1 pattern, read 1 file, listed 1 directory","mem",null],[1,1,1,true,"Recalling 1 memory, searching for 1 pattern, reading 1 file, listing 1 directory…","mem",{"memoryReadCount":1,"memorySearchCount":0,"memoryWriteCount":0}],[1,1,1,false,"Recalled 1 memory, searched for 1 pattern, read 1 file, listed 1 directory","mem",{"memoryReadCount":1,"memorySearchCount":0,"memoryWriteCount":0}],[1,1,1,true,"Recalling 3 memories, searching memories, writing 4 memories, searching for 1 pattern, reading 1 file, listing 1 directory…","mem",{"memoryReadCount":3,"memorySearchCount":2,"memoryWriteCount":4}],[1,1,1,false,"Recalled 3 memories, searched memories, wrote 4 memories, searched for 1 pattern, read 1 file, listed 1 directory","mem",{"memoryReadCount":3,"memorySearchCount":2,"memoryWriteCount":4}],[1,1,1,true,"Writing 1 memory, searching for 1 pattern, reading 1 file, listing 1 directory…","mem",{"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":1}],[1,1,1,false,"Wrote 1 memory, searched for 1 pattern, read 1 file, listed 1 directory","mem",{"memoryReadCount":0,"memorySearchCount":0,"memoryWriteCount":1}],[1,1,1,true,"Searching memories, searching for 1 pattern, reading 1 file, listing 1 directory…","mem",{"memoryReadCount":0,"memorySearchCount":1,"memoryWriteCount":0}],[1,1,1,false,"Searched memories, searched for 1 pattern, read 1 file, listed 1 directory","mem",{"memoryReadCount":0,"memorySearchCount":1,"memoryWriteCount":0}]]}}"###;
 // ORACLE_JSON_END
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
 
-    const MEM_SENTINEL: &str = "<<MEM>>";
-    const MEM_PATH: &str = "/fake/config/session-memory/abc.md";
 
-    fn oracle() -> &'static Value {
-        static O: OnceLock<Value> = OnceLock::new();
-        O.get_or_init(|| serde_json::from_str(ORACLE).expect("oracle JSON parses"))
-    }
 
-    fn subst_str(s: &str) -> String {
-        if s == MEM_SENTINEL {
-            MEM_PATH.to_string()
-        } else {
-            s.to_string()
-        }
-    }
 
-    fn subst(v: &Value) -> Value {
-        match v {
-            Value::String(s) => json!(subst_str(s)),
-            Value::Array(a) => Value::Array(a.iter().map(subst).collect()),
-            Value::Object(o) => {
-                Value::Object(o.iter().map(|(k, val)| (k.clone(), subst(val))).collect())
-            }
-            other => other.clone(),
-        }
-    }
 
-    /// Stand-in for the modules this lane does not own (tool registry, memory
-    /// detection, `getDisplayPath`, `extractBashCommentLabel`,
-    /// `detectGitOperation`), populated ONLY from rows the legacy code itself printed.
-    /// Every lookup panics on a miss so a missing seam row can never be quietly
-    /// defaulted into a green test.
-    #[derive(Default)]
-    struct OracleEnv {
-        classify: Vec<(String, Value, SearchOrReadInfo, SearchOrReadInfo)>,
-        mem_file: HashMap<String, bool>,
-        mem_dir: HashMap<String, bool>,
-        mem_pattern: HashMap<String, bool>,
-        mem_shell: HashMap<String, bool>,
-        display: HashMap<String, String>,
-        label: HashMap<String, Option<String>>,
-        git_ops: Vec<(String, String, GitOps)>,
-        fullscreen: bool,
-    }
 
-    fn rows(path: &str) -> Vec<Value> {
-        let mut cur = oracle();
-        for seg in path.split('.') {
-            cur = &cur[seg];
-        }
-        cur.as_array()
-            .unwrap_or_else(|| panic!("oracle path {path} is not an array"))
-            .clone()
-    }
 
-    fn build_env(fullscreen: bool) -> OracleEnv {
-        let s = &oracle()["seams"];
-        let mut env = OracleEnv {
-            fullscreen,
-            ..Default::default()
-        };
-        for r in s["classify"].as_array().unwrap() {
-            env.classify.push((
-                r["name"].as_str().unwrap().to_string(),
-                subst(&r["input"]),
-                serde_json::from_value(r["info"]["off"].clone()).unwrap(),
-                serde_json::from_value(r["info"]["on"].clone()).unwrap(),
-            ));
-        }
-        for r in s["memFile"].as_array().unwrap() {
-            env.mem_file.insert(
-                subst_str(r["path"].as_str().unwrap()),
-                r["value"].as_bool().unwrap(),
-            );
-        }
-        for r in s["memDir"].as_array().unwrap() {
-            env.mem_dir.insert(
-                subst_str(r["path"].as_str().unwrap()),
-                r["value"].as_bool().unwrap(),
-            );
-        }
-        for r in s["memPattern"].as_array().unwrap() {
-            env.mem_pattern.insert(
-                r["pattern"].as_str().unwrap().to_string(),
-                r["value"].as_bool().unwrap(),
-            );
-        }
-        for r in s["memShell"].as_array().unwrap() {
-            env.mem_shell.insert(
-                r["command"].as_str().unwrap().to_string(),
-                r["value"].as_bool().unwrap(),
-            );
-        }
-        for r in s["display"].as_array().unwrap() {
-            env.display.insert(
-                subst_str(r["path"].as_str().unwrap()),
-                subst_str(r["value"].as_str().unwrap()),
-            );
-        }
-        for r in s["label"].as_array().unwrap() {
-            env.label.insert(
-                r["command"].as_str().unwrap().to_string(),
-                r["value"].as_str().map(str::to_string),
-            );
-        }
-        for r in s["gitOps"].as_array().unwrap() {
-            env.git_ops.push((
-                r["command"].as_str().unwrap().to_string(),
-                r["output"].as_str().unwrap().to_string(),
-                serde_json::from_value(r["ops"].clone()).unwrap(),
-            ));
-        }
-        env
-    }
 
-    impl CollapseEnv for OracleEnv {
-        fn classify(&self, tool_name: &str, input: &Value) -> SearchOrReadInfo {
-            for (name, tin, off, on) in &self.classify {
-                if name == tool_name && tin == input {
-                    return if self.fullscreen {
-                        on.clone()
-                    } else {
-                        off.clone()
-                    };
-                }
-            }
-            panic!("seam miss: classify({tool_name}, {input})");
-        }
-        fn is_auto_managed_memory_file(&self, path: &str) -> bool {
-            *self
-                .mem_file
-                .get(path)
-                .unwrap_or_else(|| panic!("seam miss: isAutoManagedMemoryFile({path})"))
-        }
-        fn is_memory_directory(&self, path: &str) -> bool {
-            *self
-                .mem_dir
-                .get(path)
-                .unwrap_or_else(|| panic!("seam miss: isMemoryDirectory({path})"))
-        }
-        fn is_auto_managed_memory_pattern(&self, pattern: &str) -> bool {
-            *self
-                .mem_pattern
-                .get(pattern)
-                .unwrap_or_else(|| panic!("seam miss: isAutoManagedMemoryPattern({pattern})"))
-        }
-        fn shell_command_targets_memory(&self, command: &str) -> bool {
-            *self
-                .mem_shell
-                .get(command)
-                .unwrap_or_else(|| panic!("seam miss: isShellCommandTargetingMemory({command})"))
-        }
-        fn display_path(&self, path: &str) -> String {
-            self.display
-                .get(path)
-                .cloned()
-                .unwrap_or_else(|| panic!("seam miss: getDisplayPath({path})"))
-        }
-        fn bash_comment_label(&self, command: &str) -> Option<String> {
-            self.label
-                .get(command)
-                .cloned()
-                .unwrap_or_else(|| panic!("seam miss: extractBashCommentLabel({command})"))
-        }
-        fn detect_git_operation(&self, command: &str, output: &str) -> GitOps {
-            for (c, o, ops) in &self.git_ops {
-                if c == command && o == output {
-                    return ops.clone();
-                }
-            }
-            panic!("seam miss: detectGitOperation({command:?}, {output:?})");
-        }
-    }
 
-    fn parse_msgs(v: &Value) -> Vec<RenderableMessage> {
-        serde_json::from_value(subst(v)).unwrap_or_else(|e| panic!("input parse: {e}"))
-    }
 
-    fn msg_type(m: &RenderableMessage) -> &str {
-        match m {
-            RenderableMessage::Assistant { .. } => "assistant",
-            RenderableMessage::User { .. } => "user",
-            RenderableMessage::GroupedToolUse { .. } => "grouped_tool_use",
-            RenderableMessage::Attachment { .. } => "attachment",
-            RenderableMessage::System { .. } => "system",
-            RenderableMessage::Other => "other",
-        }
-    }
 
-    fn msg_uuid(m: &RenderableMessage) -> String {
-        m.uuid()
-            .unwrap_or_else(|| panic!("uuid needed on a {}/{} message", msg_type(m), "Other"))
-            .to_string()
-    }
 
-    fn group_to_value(g: &CollapsedReadSearchGroup) -> Value {
-        let mut v = serde_json::to_value(g).expect("group serialises");
-        let obj = v.as_object_mut().unwrap();
-        obj.insert("kind".into(), json!("group"));
-        obj.insert(
-            "__messages".into(),
-            json!(
-                g.messages
-                    .iter()
-                    .map(|m| format!("{}:{}", msg_type(m), msg_uuid(m)))
-                    .collect::<Vec<_>>()
-            ),
-        );
-        v
-    }
 
-    fn pass_detail(m: &RenderableMessage) -> String {
-        match m {
-            RenderableMessage::Assistant { message, .. } => {
-                let c = message.content.first().expect("assistant content");
-                let tail = if c.is_tool_use() {
-                    c.name.clone()
-                } else if c.r#type == "text" {
-                    c.text.clone()
-                } else {
-                    String::new()
-                };
-                format!("{}:{tail}", c.r#type)
-            }
-            RenderableMessage::User { message, .. } => format!(
-                "toolresult:{}",
-                message
-                    .content
-                    .iter()
-                    .filter(|c| c.r#type == "tool_result")
-                    .map(|c| c.tool_use_id.as_str())
-                    .collect::<Vec<_>>()
-                    .join("+")
-            ),
-            RenderableMessage::Attachment { attachment, .. } => format!("att:{}", attachment.kind),
-            RenderableMessage::System { subtype, .. } => {
-                format!("sys:{}", subtype.clone().unwrap_or_default())
-            }
-            other => panic!("unexpected pass-through message type {}", msg_type(other)),
-        }
-    }
 
-    fn output_to_values(out: &[CollapseOutput]) -> Vec<Value> {
-        out.iter()
-            .map(|o| match o {
-                CollapseOutput::Group(g) => group_to_value(g),
-                CollapseOutput::Pass(m) => json!({
-                    "detail": pass_detail(m),
-                    "kind": "pass",
-                    "type": msg_type(m),
-                    "uuid": msg_uuid(m),
-                }),
-            })
-            .collect()
-    }
 
-    /// The oracle: replay every legacy corpus case through the port and compare the
-    /// full rendered sequence (group fields, counts, hints, absorbed records) as JSON.
-    fn replay(label_path: &str, fullscreen: bool) -> Vec<String> {
-        let env = build_env(fullscreen);
-        let fs = Fullscreen(fullscreen);
-        let golden = &oracle()[label_path];
-        let mut diffs = Vec::new();
-        for (case, expected) in golden.as_object().unwrap() {
-            let input = &oracle()["corpusInputs"][case];
-            let got = output_to_values(&collapse_read_search_groups(&parse_msgs(input), &env, fs));
-            let want = subst(expected);
-            if got != want.as_array().unwrap().to_vec() {
-                diffs.push(format!(
-                    "{label_path}:{case}\n  want {}\n  got  {}",
-                    serde_json::to_string(&want).unwrap(),
-                    serde_json::to_string(&got).unwrap()
-                ));
-            }
-        }
-        diffs
-    }
 
-    #[test]
-    fn collapse_read_search_state_machine_matches_legacy_fullscreen_off() {
-        let diffs = replay("fullscreen_off", false);
-        assert!(
-            diffs.is_empty(),
-            "{} differing case(s):\n{}",
-            diffs.len(),
-            diffs.join("\n")
-        );
-    }
 
-    #[test]
-    fn collapse_read_search_state_machine_matches_legacy_fullscreen_on() {
-        let diffs = replay("fullscreen_on", true);
-        assert!(
-            diffs.is_empty(),
-            "{} differing case(s):\n{}",
-            diffs.len(),
-            diffs.join("\n")
-        );
-    }
 
-    #[test]
-    fn summary_text_matches_legacy() {
-        let mut diffs = Vec::new();
-        for row in rows("textVectors.summary") {
-            let (s, r, l, act) = (
-                row[0].as_i64().unwrap(),
-                row[1].as_i64().unwrap(),
-                row[2].as_i64().unwrap(),
-                row[3].as_bool().unwrap(),
-            );
-            let want = row[4].as_str().unwrap();
-            let got = match row[5].as_str() {
-                None => get_search_read_summary_text(s, r, act, 0, None, l),
-                Some("repl") => {
-                    get_search_read_summary_text(s, r, act, row[6].as_i64().unwrap(), None, 0)
-                }
-                Some("mem") => {
-                    // The first mem vector passes `memoryCounts: undefined`, which the
-                    // generator records as null — that means "no counts at all", not a
-                    // zeroed struct.
-                    if row[6].is_null() {
-                        get_search_read_summary_text(s, r, act, 0, None, l)
-                    } else {
-                        let mc = row[6]
-                            .as_object()
-                            .unwrap_or_else(|| panic!("mem row must carry its counts: {row}"));
-                        let counts = MemoryCounts {
-                            memory_search_count: mc["memorySearchCount"].as_i64().unwrap(),
-                            memory_read_count: mc["memoryReadCount"].as_i64().unwrap(),
-                            memory_write_count: mc["memoryWriteCount"].as_i64().unwrap(),
-                        };
-                        get_search_read_summary_text(s, r, act, 0, Some(&counts), l)
-                    }
-                }
-                Some(tag) => panic!("unknown summary vector tag {tag:?}"),
-            };
-            if got != want {
-                diffs.push(format!("{row} want {want:?} got {got:?}"));
-            }
-        }
-        assert!(
-            diffs.is_empty(),
-            "{} summary mismatches:\n{}",
-            diffs.len(),
-            diffs.join("\n")
-        );
-    }
 
-    #[test]
-    fn summarize_recent_activities_matches_legacy() {
-        let mut diffs = Vec::new();
-        for row in rows("textVectors.recent") {
-            let acts: Vec<RecentActivity> =
-                serde_json::from_value(row[0].clone()).expect("activity shape");
-            let want = row[1].as_str().map(str::to_string);
-            let got = summarize_recent_activities(&acts);
-            if got != want {
-                diffs.push(format!("{} want {want:?} got {got:?}", row[0]));
-            }
-        }
-        assert!(
-            diffs.is_empty(),
-            "{} mismatches:\n{}",
-            diffs.len(),
-            diffs.join("\n")
-        );
-    }
 
-    #[test]
-    fn seam_is_not_masking_behaviour_tool_classification() {
-        // Guards the oracle's own premise: the classify rows the port injects must
-        // reproduce legacy's getToolSearchOrReadInfo for every tool the corpus names.
-        let env = build_env(false);
-        let mut diffs = Vec::new();
-        for row in rows("textVectors.classify") {
-            let name = row[0].as_str().unwrap();
-            let input: Value = serde_json::from_str(row[1].as_str().unwrap()).unwrap();
-            let want: SearchOrReadInfo = serde_json::from_value(row[2].clone()).unwrap();
-            let input = subst(&input);
-            let known = env
-                .classify
-                .iter()
-                .any(|(n, i, _, _)| *n == name && *i == input);
-            if !known {
-                // Cases outside the corpus tables are asserted directly against the
-                // golden rather than through the injected seam.
-                diffs.push(format!(
-                    "{name} {input} has no seam row (seam coverage gap)"
-                ));
-                continue;
-            }
-            let got = env.classify(&name, &input);
-            if got != want {
-                diffs.push(format!("{name} {input} want {want:?} got {got:?}"));
-            }
-        }
-        assert!(
-            diffs.is_empty(),
-            "{} mismatches:\n{}",
-            diffs.len(),
-            diffs.join("\n")
-        );
-    }
 
-    #[test]
-    fn command_as_hint_caps_at_300_utf16_units() {
-        // Structural check on the ported hint formatter (the value itself is covered
-        // by the corpus via latestDisplayHint).
-        let long = "x".repeat(400);
-        let h = command_as_hint(&long);
-        assert_eq!(js_len(&h), MAX_HINT_CHARS);
-        assert!(h.ends_with('…'));
-        assert_eq!(
-            command_as_hint("echo 1\n\necho   2\n  \necho 3"),
-            "$ echo 1\necho 2\necho 3"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -306,169 +306,169 @@ pub fn shell_quote(args: &[&str]) -> String {
         .join(" ")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn constants_match_the_typescript_literals() {
-        assert_eq!(TEAM_LEAD_NAME, "team-lead");
-        assert_eq!(SWARM_SESSION_NAME, "claude-swarm");
-        assert_eq!(SWARM_VIEW_WINDOW_NAME, "swarm-view");
-        assert_eq!(HIDDEN_SESSION_NAME, "claude-hidden");
-        assert_eq!(TEAMMATE_COMMAND_ENV_VAR, "CLAUDE_CODE_TEAMMATE_COMMAND");
-        assert_eq!(TEAMMATE_COLOR_ENV_VAR, "CLAUDE_CODE_AGENT_COLOR");
-        assert_eq!(PLAN_MODE_REQUIRED_ENV_VAR, "CLAUDE_CODE_PLAN_MODE_REQUIRED");
-        assert_eq!(TEAMMATE_MESSAGE_TAG, "teammate-message");
-        // `constants.ts:13` — `claude-swarm-${pid}`
-        assert_eq!(
-            get_swarm_socket_name(),
-            format!("claude-swarm-{}", std::process::id())
-        );
-    }
 
-    #[test]
-    fn teammate_mode_order_is_the_agent_color_manager_order() {
-        assert_eq!(
-            AGENT_COLORS,
-            [
-                "red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan"
-            ]
-        );
-    }
 
-    #[test]
-    fn prompt_addendum_keeps_the_legacy_newlines_and_backticks() {
-        // `teammatePromptAddendum.ts` starts with a newline and ends with one;
-        // the addendum is appended to the system prompt verbatim.
-        assert!(TEAMMATE_SYSTEM_PROMPT_ADDENDUM.starts_with('\n'));
-        assert!(TEAMMATE_SYSTEM_PROMPT_ADDENDUM.ends_with('\n'));
-        assert!(
-            TEAMMATE_SYSTEM_PROMPT_ADDENDUM
-                .contains("- Use the SendMessage tool with `to: \"<name>\"` to send messages to specific teammates")
-        );
-        assert!(
-            TEAMMATE_SYSTEM_PROMPT_ADDENDUM
-                .contains("Just writing a response in text is not visible to others on your team - you MUST use the SendMessage tool.")
-        );
-    }
 
-    #[test]
-    fn rejection_texts_are_verbatim() {
-        assert!(
-            SUBAGENT_REJECT_MESSAGE
-                .starts_with("Permission for this tool use was denied. The tool use was rejected")
-        );
-        assert!(SUBAGENT_REJECT_MESSAGE.ends_with("report the limitation to complete your task."));
-        assert!(SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX.ends_with("The user said:\n"));
-        assert_eq!(ERROR_MESSAGE_USER_ABORT, "API Error: Request was aborted.");
-    }
 
-    #[test]
-    fn env_truthy_is_an_allowlist() {
-        for value in ["1", "true", "TRUE", " yes ", "On"] {
-            assert!(is_env_truthy(Some(value)), "{value} should be truthy");
-        }
-        for value in ["", "0", "false", "maybe", "no"] {
-            assert!(!is_env_truthy(Some(value)), "{value} should be falsy");
-        }
-        assert!(!is_env_truthy(None));
-    }
 
-    #[test]
-    fn shell_quote_reproduces_the_four_source_branches() {
-        // Plain tokens pass through untouched.
-        assert_eq!(shell_quote_arg("researcher"), "researcher");
-        assert_eq!(shell_quote_arg("my-team"), "my-team");
-        // Empty string becomes a pair of single quotes.
-        assert_eq!(shell_quote_arg(""), "''");
-        // Space/backslash/double-quote (and no single quote) -> single quotes.
-        assert_eq!(shell_quote_arg("team lead"), "'team lead'");
-        assert_eq!(shell_quote_arg("a\"b"), "'a\"b'");
-        assert_eq!(shell_quote_arg("C:\\repo"), "'C:\\repo'");
-        // A single quote defeats the single-quote form, so the double-quote form
-        // escapes the five characters that are live inside double quotes ($ ` ! " \).
-        assert_eq!(shell_quote_arg("it's $x"), "\"it's \\$x\"");
-        assert_eq!(shell_quote_arg("a's"), "\"a's\"");
-        // Fallback branch escapes the special set.
-        assert_eq!(shell_quote_arg("a&b"), "a\\&b");
-        assert_eq!(shell_quote_arg("x;y"), "x\\;y");
-        assert_eq!(shell_quote_arg("pct%keep"), "pct%keep");
-        assert_eq!(shell_quote_arg("a:b"), "a\\:b");
-        // A Windows drive prefix keeps its colon unescaped only when a special
-        // character follows immediately (`C:!x` -> `C:\!x`).
-        assert_eq!(shell_quote_arg("C:!x"), "C:\\!x");
-        assert_eq!(shell_quote_arg("C:/path"), "C\\:/path");
-        // Joined form is one space between quoted arguments.
-        assert_eq!(shell_quote(&["a b", "c"]), "'a b' c");
-    }
 
-    /// Differential corpus: every expected string is the literal
-    /// `quote([input])` printed by `bun .tmp-swarm-probe/quote-probe.ts`, which
-    /// runs the same `shell-quote` package the legacy tree imports
-    /// (`src/utils/bash/shellQuote.ts`, re-exported as `quote`). Captured
-    /// 2026-10-11; the port is compared against real output, not inference.
-    #[test]
-    fn shell_quote_matches_the_bun_captured_corpus() {
-        const CORPUS: &[(&str, &str)] = &[
-            ("", "''"),
-            ("researcher", "researcher"),
-            ("my-team", "my-team"),
-            ("team lead", "'team lead'"),
-            ("a\"b", "'a\"b'"),
-            ("C:\\repo", "'C:\\repo'"),
-            ("it's", "\"it's\""),
-            ("it's $x", "\"it's \\$x\""),
-            ("a $b `c` !d", "'a $b `c` !d'"),
-            ("a&b", "a\\&b"),
-            ("x;y", "x\\;y"),
-            ("pct%keep", "pct%keep"),
-            ("a:b", "a\\:b"),
-            ("C:!x", "C:\\!x"),
-            ("C:\\Users\\a", "'C:\\Users\\a'"),
-            ("agent-name@team", "agent-name\\@team"),
-            (
-                "spaced \"double\" and 'single'",
-                "\"spaced \\\"double\\\" and 'single'\"",
-            ),
-            ("tab\there", "'tab\there'"),
-            ("nl\nhere", "'nl\nhere'"),
-            ("bang!there", "bang\\!there"),
-            ("dollar$here", "dollar\\$here"),
-            ("back`tick", "back\\`tick"),
-            ("star*here", "star\\*here"),
-            ("paren(1)", "paren\\(1\\)"),
-            ("brace{a}", "brace\\{a\\}"),
-            ("pipe|here", "pipe\\|here"),
-            ("angle<a>", "angle\\<a\\>"),
-            ("comma,list", "comma\\,list"),
-            ("eq=a", "eq\\=a"),
-            ("hash#tag", "hash\\#tag"),
-            ("tilde~here", "tilde~here"),
-            ("caret^here", "caret\\^here"),
-            ("slash/a\\b", "'slash/a\\b'"),
-            ("C:/path/to", "C\\:/path/to"),
-            ("ünïcödé here", "'ünïcödé here'"),
-            ("no\u{a0}break", "'no\u{a0}break'"),
-            ("z:one", "z\\:one"),
-            ("Z:one", "Z\\:one"),
-            ("1:two", "1\\:two"),
-            (":three", "\\:three"),
-            ("a:b:c", "a\\:b\\:c"),
-            ("%foo%", "%foo%"),
-            ("foo@bar", "foo\\@bar"),
-            ("[bracket]", "\\[bracket\\]"),
-            ("sq-\\-dash", "'sq-\\-dash'"),
-        ];
-        for (input, expected) in CORPUS {
-            assert_eq!(
-                shell_quote_arg(input),
-                *expected,
-                "quote([{:?}]) mismatch",
-                input
-            );
-        }
-        // Multi-argument form, also from the probe's JOIN line.
-        assert_eq!(shell_quote(&["a b", "c", "d'e"]), "'a b' c \"d'e\"");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

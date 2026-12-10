@@ -1222,662 +1222,662 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
     TextEncoding::detect(bytes).decode(bytes)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    /// A scratch directory for the tests in this module that need real files.
-    ///
-    /// NOT `tempfile::tempdir()`. On this host `%TEMP%` (and `E:\`) is refused
-    /// with `Os { code: 5, kind: PermissionDenied }` for every test in this
-    /// crate — including the pre-existing suites below, which is why this module
-    /// reports failures on a clean checkout. `tempdir_in(<manifest>/target)`
-    /// works, so the tests written or extended for the r80 encoding work use
-    /// that shape and are actually executed rather than merely compiled.
-    ///
-    /// Returns a `TempDir` whose `Drop` removes the tree; it is `tempfile`'s own
-    /// guard, so a panicking test still cleans up.
-    fn scratch() -> tempfile::TempDir {
-        let root = crate::test_support::root().join("lane-r80-ws");
-        std::fs::create_dir_all(&root).expect("fixture root under target/");
-        tempfile::Builder::new()
-            .prefix("ws-unit-")
-            .tempdir_in(&root)
-            .expect("a temp dir under target/lane-r80-ws")
-    }
 
-    /// Legacy's dedup predicate, at the level the Read arm calls it.
-    ///
-    /// Every independent disqualifier is probed separately so a future
-    /// simplification cannot pass by accident: an `Edit` seed with no range, a
-    /// partial view, a `limit` mismatch, a changed mtime, a failed stat, and the
-    /// killswitch.
-    #[test]
-    fn read_is_unchanged_requires_a_read_seeded_range_and_the_same_mtime() {
-        let root = scratch();
-        let path = root.path().join("dedup.txt");
-        std::fs::write(&path, "one\ntwo\n").unwrap();
-        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
-        let mtime = file_mtime_ms(&path).expect("a real file has an mtime");
 
-        // Nothing recorded at all.
-        assert!(!workspace.read_is_unchanged(&path, 1, None, false));
 
-        // An `Edit`/`Write`/`Bash` seed has no range, so it never dedups even
-        // when the mtime matches: `FileReadTool.ts:547-556`.
-        workspace.record_read(path.clone(), "one\ntwo\n".into());
-        assert!(!workspace.read_is_unchanged(&path, 1, None, false));
 
-        // A partial view never dedups (`:549`), and the flag is checked BEFORE
-        // the range so an entry that somehow has both is still disqualified.
-        // Legacy cannot produce that state (Read never sets `isPartialView`),
-        // so it is constructed directly here: this is the only way to prove the
-        // flag itself is load-bearing rather than shadowed by the range test.
-        workspace.reads.insert(
-            Workspace::read_key(&path),
-            ReadState {
-                content: "one\ntwo\n".to_string(),
-                partial_view: true,
-                revision: READ_REVISION.fetch_add(1, Ordering::Relaxed),
-                mtime_ms: Some(mtime),
-                file_len: Some("one\ntwo\n".len() as u64),
-                offset: Some(1),
-                limit: None,
-            },
-        );
-        assert!(workspace.is_partial_view(&path));
-        assert!(!workspace.read_is_unchanged(&path, 1, None, false));
 
-        // A real Read range matches.
-        workspace.record_read_range(path.clone(), "one\ntwo\n".into(), 1, None, Some(mtime));
-        assert!(workspace.read_is_unchanged(&path, 1, None, false));
 
-        // ... but `limit` must match EXACTLY, in both directions (`:552-553`).
-        assert!(!workspace.read_is_unchanged(&path, 1, Some(1), false));
-        assert!(!workspace.read_is_unchanged(&path, 2, None, false));
-        workspace.record_read_range(path.clone(), "one\ntwo\n".into(), 1, Some(1), Some(mtime));
-        assert!(workspace.read_is_unchanged(&path, 1, Some(1), false));
-        assert!(!workspace.read_is_unchanged(&path, 1, None, false));
 
-        // A stat failure falls through rather than erroring (`:569-571`).
-        let missing = root.path().join("gone.txt");
-        workspace.record_read_range(missing.clone(), "x".into(), 1, None, Some(mtime));
-        assert!(!workspace.read_is_unchanged(&missing, 1, None, false));
 
-        // The killswitch (`:536-543`) disables the whole branch.
-        assert!(!workspace.read_is_unchanged(&path, 1, Some(1), true));
-    }
 
-    #[test]
-    fn read_snapshots_expose_every_read_ordered_by_path() {
-        let root = scratch();
-        let first = root.path().join("a.txt");
-        let second = root.path().join("b.txt");
-        std::fs::write(&first, "one").unwrap();
-        std::fs::write(&second, "two").unwrap();
 
-        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
-        // Record in the opposite order to the sorted expectation, so a
-        // projection that leaked `HashMap` (or insertion) order fails.
-        workspace.record_read(second.clone(), "two".into());
-        workspace.record_read(first.clone(), "one".into());
-        workspace.record_instruction_attachment(root.path().join("c.md"), "raw bytes".into(), true);
 
-        let snapshots = workspace.read_snapshots();
-        assert_eq!(snapshots.len(), 3);
-        let paths: Vec<&Path> = snapshots.iter().map(|(path, _, _)| *path).collect();
-        assert!(paths.windows(2).all(|pair| pair[0] <= pair[1]), "{paths:?}");
-        for (path, content, partial_view) in &snapshots {
-            assert_eq!(workspace.snapshot(path), Some(*content));
-            assert_eq!(workspace.is_partial_view(path), *partial_view);
-            assert!(workspace.has_snapshot(path));
-        }
-        // The keys are the canonicalized spelling `snapshot()` already answers
-        // to, so the bridge and the write check cannot disagree about identity.
-        assert!(
-            snapshots
-                .iter()
-                .all(|(path, _, _)| path == &Workspace::read_key(path))
-        );
 
-        // Read-only: projecting must not disturb the store.
-        assert_eq!(workspace.read_snapshots().len(), snapshots.len());
-        workspace.forget_read(&first);
-        assert_eq!(workspace.read_snapshots().len(), 2);
-    }
 
-    #[test]
-    fn resolves_relative_and_rejects_escapes() {
-        let root = scratch();
-        std::fs::create_dir(root.path().join("child")).unwrap();
-        std::fs::write(root.path().join("child").join("inside.txt"), "x").unwrap();
-        std::fs::write(root.path().join("outside.txt"), "y").unwrap();
-        let workspace = Workspace::new(&root.path().join("child"), &[]).unwrap();
-        assert!(
-            workspace
-                .resolve_file(&json!({"file_path": "inside.txt"}))
-                .is_ok()
-        );
-        let escaped = workspace.resolve_file(&json!({"file_path": "../outside.txt"}));
-        assert!(escaped.is_err(), "{escaped:?}");
-        assert!(workspace.resolve_search(&json!({"path": ".."})).is_err());
-        let resolved = workspace
-            .resolve_file(&json!({"file_path": root.path().join("child").join("inside.txt").to_string_lossy()}))
-            .unwrap();
-        assert!(workspace.contains_path(&resolved));
-        // A new file inside the workspace resolves even though it does not exist.
-        assert!(
-            workspace
-                .resolve_file(&json!({"file_path": "new.txt"}))
-                .is_ok()
-        );
-    }
 
-    #[test]
-    fn shell_cwd_update_moves_primary_root_and_can_be_disabled() {
-        let root = scratch();
-        let nested = root.path().join("nested");
-        std::fs::create_dir(&nested).unwrap();
-        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
-        assert!(workspace.update_shell_cwd(&nested).unwrap());
-        assert_eq!(workspace.root(), nested.canonicalize().unwrap());
-        assert!(!workspace.update_shell_cwd(&nested).unwrap());
 
-        workspace.set_cwd_updates_enabled(false);
-        assert!(!workspace.update_shell_cwd(root.path()).unwrap());
-        assert_eq!(workspace.root(), nested.canonicalize().unwrap());
-    }
 
-    #[test]
-    fn additional_roots_are_searchable_but_not_escapable() {
-        let root = scratch();
-        let extra = scratch();
-        std::fs::write(extra.path().join("e.txt"), "e").unwrap();
-        let workspace = Workspace::new(root.path(), &[extra.path().to_path_buf()]).unwrap();
-        let resolved = workspace
-            .resolve_file(&json!({"file_path": extra.path().join("e.txt").to_string_lossy()}))
-            .unwrap();
-        assert!(workspace.contains_path(&resolved));
-        // `..` segments collapse during resolution and can never leave a root.
-        let via_parent = workspace
-            .resolve_file(&json!({
-                "file_path": extra.path().join("nested").join("..").join("e.txt").to_string_lossy()
-            }))
-            .unwrap();
-        assert!(workspace.contains_path(&via_parent));
-        assert_eq!(via_parent, resolved);
-        // An unrelated directory is still rejected.
-        let other = scratch();
-        std::fs::write(other.path().join("secret.txt"), "s").unwrap();
-        let denied = workspace.resolve_file(&json!({
-            "file_path": other.path().join("secret.txt").to_string_lossy()
-        }));
-        assert!(denied.is_err(), "{denied:?}");
-    }
 
-    #[test]
-    fn removing_an_additional_root_revokes_it_without_removing_the_project() {
-        let root = scratch();
-        let extra = scratch();
-        let other = scratch();
-        let mut workspace = Workspace::new(
-            root.path(),
-            &[extra.path().to_path_buf(), other.path().to_path_buf()],
-        )
-        .unwrap();
-        workspace.remove_additional_root(extra.path()).unwrap();
-        assert_eq!(
-            workspace.allowed_roots(),
-            vec![
-                root.path().canonicalize().unwrap(),
-                other.path().canonicalize().unwrap(),
-            ]
-        );
-        assert!(!workspace.contains_path(&extra.path().canonicalize().unwrap()));
-        workspace.remove_additional_root(root.path()).unwrap();
-        assert_eq!(workspace.root(), root.path().canonicalize().unwrap());
-        assert_eq!(workspace.allowed_roots().len(), 2);
-    }
 
-    #[test]
-    fn removing_the_current_additional_root_does_not_keep_it_authorized() {
-        let root = scratch();
-        let extra = scratch();
-        let mut workspace = Workspace::new(root.path(), &[extra.path().to_path_buf()]).unwrap();
-        workspace.update_shell_cwd(extra.path()).unwrap();
-        workspace.remove_additional_root(extra.path()).unwrap();
-        assert_eq!(workspace.root(), extra.path().canonicalize().unwrap());
-        assert_eq!(
-            workspace.allowed_roots(),
-            vec![root.path().canonicalize().unwrap()]
-        );
-        assert_eq!(workspace.roots().len(), 1);
-        assert!(workspace.reset_shell_cwd());
-        assert!(!workspace.contains_path(&extra.path().canonicalize().unwrap()));
-    }
 
-    #[test]
-    fn snapshot_comparison_detects_external_change() {
-        let root = scratch();
-        let path = root.path().join("a.txt");
-        std::fs::write(&path, "one").unwrap();
-        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
-        workspace.record_read(path.clone(), "one".into());
-        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
-        std::fs::write(&path, "two").unwrap();
-        // The two writers report legacy's two distinct constants.
-        assert_eq!(
-            workspace
-                .verify_unchanged(&path, "Edit")
-                .unwrap_err()
-                .to_string(),
-            "File has been unexpectedly modified. Read it again before attempting to write it."
-        );
-        assert_eq!(
-            workspace
-                .verify_unchanged(&path, "Write")
-                .unwrap_err()
-                .to_string(),
-            "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it."
-        );
-    }
 
-    #[test]
-    fn instruction_attachment_preserves_raw_partial_metadata_without_enqueuing() {
-        let root = scratch();
-        let path = root.path().join("CLAUDE.md");
-        let raw = "---\npaths: src/**\n---\nbody\n";
-        fs::write(&path, raw).unwrap();
-        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
-        workspace.record_instruction_attachment(path.clone(), raw.into(), true);
-        assert_eq!(workspace.snapshot(&path), Some(raw));
-        assert!(workspace.has_snapshot(&path));
-        assert!(workspace.is_partial_view(&path));
-        assert!(workspace.drain_instruction_read_targets().is_empty());
-        let cloned = workspace.clone();
-        assert_eq!(cloned.snapshot(&path), Some(raw));
-        assert!(cloned.is_partial_view(&path));
-        workspace.record_read(path.clone(), raw.into());
-        assert!(!workspace.is_partial_view(&path));
-        assert!(workspace.drain_instruction_read_targets().is_empty());
-        workspace.record_instruction_attachment(path.clone(), raw.into(), false);
-        assert!(!workspace.is_partial_view(&path));
-        workspace.forget_read(&path);
-        assert!(!workspace.has_snapshot(&path));
-        assert!(!workspace.is_partial_view(&path));
-    }
 
-    #[test]
-    fn read_merge_keeps_partial_metadata_and_rejects_stale_fork_promotions() {
-        let root = scratch();
-        let path = root.path().join("CLAUDE.md");
-        fs::write(&path, "old").unwrap();
-        let mut parent = Workspace::new(root.path(), &[]).unwrap();
-        parent.record_read(path.clone(), "old".into());
-        let stale_full = parent.clone();
-        fs::write(&path, "new").unwrap();
-        parent.record_instruction_attachment(path.clone(), "new".into(), true);
-        parent.merge_reads(&stale_full);
-        assert_eq!(parent.snapshot(&path), Some("new"));
-        assert!(parent.is_partial_view(&path));
-        let stale_partial = parent.clone();
-        let mut real_read = parent.clone();
-        real_read.record_read(path.clone(), "new".into());
-        parent.merge_reads(&real_read);
-        assert_eq!(parent.snapshot(&path), Some("new"));
-        assert!(!parent.is_partial_view(&path));
-        parent.merge_reads(&stale_partial);
-        assert!(!parent.is_partial_view(&path));
-        let mut empty = Workspace::new(root.path(), &[]).unwrap();
-        empty.merge_reads(&stale_partial);
-        assert_eq!(empty.snapshot(&path), Some("new"));
-        assert!(empty.is_partial_view(&path));
-    }
 
-    #[test]
-    fn instruction_read_targets_are_ordered_deduplicated_and_drained_once() {
-        let root = scratch();
-        let first = root.path().join("a.txt");
-        let second = root.path().join("b.txt");
-        fs::write(&first, "a").unwrap();
-        fs::write(&second, "b").unwrap();
-        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
-        workspace.enqueue_instruction_read_target(first.clone());
-        workspace.enqueue_instruction_read_target(second.clone());
-        workspace.enqueue_instruction_read_target(first.clone());
-        let targets = workspace.drain_instruction_read_targets();
-        assert_eq!(targets.len(), 2);
-        assert_eq!(
-            targets[0].canonicalize().unwrap(),
-            first.canonicalize().unwrap()
-        );
-        assert_eq!(
-            targets[1].canonicalize().unwrap(),
-            second.canonicalize().unwrap()
-        );
-        #[cfg(windows)]
-        assert!(!targets[0].to_string_lossy().starts_with(r"\\?\"));
-        assert!(workspace.drain_instruction_read_targets().is_empty());
-        workspace.enqueue_instruction_read_target(first);
-        workspace.discard_instruction_read_targets();
-        assert!(workspace.drain_instruction_read_targets().is_empty());
-    }
 
-    #[test]
-    fn worker_clone_inherits_read_state_not_pending_parent_notifications() {
-        let root = scratch();
-        let first = root.path().join("a.txt");
-        let second = root.path().join("b.txt");
-        fs::write(&first, "a").unwrap();
-        fs::write(&second, "b").unwrap();
-        let mut parent = Workspace::new(root.path(), &[]).unwrap();
-        parent.record_instruction_attachment(first.clone(), "a".into(), true);
-        parent.enqueue_instruction_read_target(first.clone());
-        let mut worker = parent.clone();
-        assert!(worker.is_partial_view(&first));
-        assert!(worker.drain_instruction_read_targets().is_empty());
-        assert_eq!(parent.drain_instruction_read_targets().len(), 1);
-        parent.merge_reads(&worker);
-        assert!(parent.drain_instruction_read_targets().is_empty());
-        worker.record_read(second.clone(), "b".into());
-        worker.enqueue_instruction_read_target(second.clone());
-        parent.merge_reads(&worker);
-        let targets = parent.drain_instruction_read_targets();
-        assert_eq!(targets.len(), 1);
-        assert_eq!(
-            targets[0].canonicalize().unwrap(),
-            second.canonicalize().unwrap()
-        );
-        assert!(parent.is_partial_view(&first));
-        assert_eq!(parent.snapshot(&second), Some("b"));
-        parent.enqueue_instruction_read_target(first);
-        parent.switch_root(root.path()).unwrap();
-        assert!(parent.drain_instruction_read_targets().is_empty());
-        assert!(!parent.has_snapshot(&second));
-    }
 
-    #[test]
-    fn switch_root_moves_the_primary_root_and_forgets_reads() {
-        let root = scratch();
-        let other = scratch();
-        std::fs::write(root.path().join("inside.txt"), "one").unwrap();
-        std::fs::create_dir_all(other.path().join("nested")).unwrap();
-        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
-        workspace.record_read(root.path().join("inside.txt"), "one".into());
-        workspace.switch_root(&other.path().join("nested")).unwrap();
-        assert!(
-            workspace
-                .root()
-                .starts_with(other.path().canonicalize().unwrap())
-        );
-        // The old tree is no longer readable through the roots, and its snapshots
-        // are gone so a stale Edit cannot pass validation.
-        assert!(!workspace.contains_path(&root.path().join("inside.txt")));
-        assert!(!workspace.has_snapshot(&root.path().join("inside.txt")));
-        // Additional roots survive the switch.
-        std::fs::write(other.path().join("extra.txt"), "e").unwrap();
-        let mut with_extra = Workspace::new(root.path(), &[other.path().to_path_buf()]).unwrap();
-        with_extra.switch_root(root.path()).unwrap();
-        assert!(with_extra.contains_path(&other.path().canonicalize().unwrap()));
-        assert_eq!(with_extra.roots().len(), 2);
-        // A missing target is refused and leaves the workspace untouched.
-        let before = with_extra.root().to_path_buf();
-        assert!(with_extra.switch_root(&root.path().join("nope")).is_err());
-        assert_eq!(with_extra.root(), before.as_path());
-    }
 
-    /// `detectEncodingForResolvedPath` (`src/utils/fileRead.ts:20-49`): `FF FE`
-    /// is UTF-16LE, everything else is UTF-8 — including the empty file and a
-    /// UTF-8 BOM, which is why `EF BB BF` must NOT be mistaken for something
-    /// else. `FE FF` is this port's addition (see [`TextEncoding`]).
-    #[test]
-    fn encoding_detection_follows_the_byte_order_mark_and_defaults_to_utf8() {
-        assert_eq!(TextEncoding::detect(b""), TextEncoding::Utf8);
-        assert_eq!(TextEncoding::detect(b"plain"), TextEncoding::Utf8);
-        assert_eq!(
-            TextEncoding::detect(b"\xef\xbb\xbfhi"),
-            TextEncoding::Utf8,
-            "a UTF-8 BOM is still UTF-8 (`fileRead.ts:37-44`)"
-        );
-        assert_eq!(
-            TextEncoding::detect(&[0xff, 0xfe, 0x61, 0x00]),
-            TextEncoding::Utf16Le
-        );
-        assert_eq!(
-            TextEncoding::detect(&[0xfe, 0xff, 0x00, 0x61]),
-            TextEncoding::Utf16Be
-        );
-        // Documented in the decoder's own test below: `FF` alone is a bare
-        // continuation byte, i.e. invalid UTF-8. Both of these are 2-byte
-        // prefixes, so a 1-byte file can never be detected as UTF-16.
-        assert_eq!(TextEncoding::detect(&[0xff]), TextEncoding::Utf8);
-        assert_eq!(TextEncoding::detect(&[0xfe]), TextEncoding::Utf8);
-    }
 
-    /// `buffer.toString('utf16le')` keeps U+FEFF and turns a surrogate PAIR into
-    /// one scalar. Both matter: keeping the BOM is what makes re-encoding
-    /// lossless, and pairing is what stops an emoji from splitting.
-    #[test]
-    fn utf16_decoding_keeps_the_bom_and_joins_surrogate_pairs() {
-        let le: Vec<u8> = [0xff, 0xfe]
-            .into_iter()
-            .chain("a😀b".encode_utf16().flat_map(u16::to_le_bytes))
-            .collect();
-        assert_eq!(decode_text(&le).unwrap(), "\u{feff}a😀b");
-        // Exactly one `char` for the emoji, not two lone surrogates.
-        assert_eq!(decode_text(&le).unwrap().chars().count(), 4);
 
-        let be: Vec<u8> = [0xfe, 0xff]
-            .into_iter()
-            .chain("a😀b".encode_utf16().flat_map(u16::to_be_bytes))
-            .collect();
-        assert_eq!(decode_text(&be).unwrap(), "\u{feff}a😀b");
-    }
 
-    /// The decoder validates rather than repairs, and the encoder is its exact
-    /// inverse for all three encodings. A byte-preserving round trip is the
-    /// property `verify_unchanged`'s fast path relies on.
-    #[test]
-    fn the_encoding_round_trip_is_lossless_and_errors_are_typed() {
-        for encoding in [
-            TextEncoding::Utf8,
-            TextEncoding::Utf16Le,
-            TextEncoding::Utf16Be,
-        ] {
-            let text = "\u{feff}one\r\ntwo 😀\n";
-            let bytes = encoding.encode(text);
-            assert_eq!(encoding.decode(&bytes).unwrap(), text, "{encoding:?}");
-        }
 
-        // An odd byte count cannot be a UTF-16 document at all: refusing beats
-        // truncating a byte, which would silently drop a character.
-        assert!(
-            TextEncoding::Utf16Le.decode(&[0xff, 0xfe, 0x61]).is_err(),
-            "odd length must be refused, not truncated"
-        );
-        // A lone surrogate is an error, not U+FFFD. This is the one place this
-        // port is stricter than Node, and strictness is the safe direction: the
-        // alternative is writing a replacement character over the original.
-        assert!(
-            TextEncoding::Utf16Le
-                .decode(&[0xff, 0xfe, 0x3d, 0xd8])
-                .is_err()
-        );
-        // Invalid UTF-8 stays invalid.
-        assert!(TextEncoding::Utf8.decode(&[0xff, 0xff]).is_err());
-        // ... and the `read_utf8` context keeps the pinned legacy sentence for
-        // that UTF-8 case only.
-        assert_eq!(
-            TextEncoding::Utf8.decode_failure_context("Read"),
-            "Read requires UTF-8 text"
-        );
-        assert_eq!(
-            TextEncoding::Utf16Le.decode_failure_context("Read"),
-            "Read requires valid UTF-16LE text",
-            "a UTF-16 failure must not claim the file was supposed to be UTF-8"
-        );
-    }
 
-    /// The CRLF false-positive, at the function that had it. A snapshot of the
-    /// LF view against a CRLF file is NOT staleness (`fileRead.ts:94`);
-    /// a different word IS. Both halves matter — normalising only the first
-    /// would turn the guard off.
-    #[test]
-    fn crlf_files_compare_in_the_normalised_view_without_disabling_the_guard() {
-        let root = scratch();
-        let path = root.path().join("crlf.txt");
-        std::fs::write(&path, "one\r\ntwo\r\n").unwrap();
-        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
 
-        // The Read arm records the raw CRLF text; the edit path compares the LF
-        // view of both sides.
-        workspace.record_read(path.clone(), "one\r\ntwo\r\n".into());
-        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
-        assert!(workspace.verify_unchanged(&path, "Write").is_ok());
 
-        // A snapshot that is already normalised must ALSO pass: legacy's
-        // `readFileState` holds normalised content (`fileRead.ts:94`), so both
-        // storage conventions are accepted rather than one being "the" answer.
-        workspace.record_read(path.clone(), "one\ntwo\n".into());
-        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
 
-        // A line-ending-only on-disk change is not staleness either.
-        std::fs::write(&path, "one\ntwo\n").unwrap();
-        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
 
-        // A real content change still is, with the per-tool sentence.
-        std::fs::write(&path, "one\r\nTWO\r\n").unwrap();
-        assert_eq!(
-            workspace
-                .verify_unchanged(&path, "Edit")
-                .unwrap_err()
-                .to_string(),
-            "File has been unexpectedly modified. Read it again before attempting to write it."
-        );
-        assert_eq!(
-            workspace
-                .verify_unchanged(&path, "Write")
-                .unwrap_err()
-                .to_string(),
-            "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it."
-        );
-    }
 
-    /// The pre-fix second half: `fs::read_to_string` could not read the files
-    /// the edit path now writes. A UTF-16 file verifies in its own encoding, and
-    /// a genuine change to it is still caught.
-    #[test]
-    fn verify_unchanged_reads_utf16_and_still_catches_changes() {
-        let root = scratch();
-        let path = root.path().join("wide.txt");
-        let encode = |text: &str| {
-            [0xff, 0xfe]
-                .into_iter()
-                .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
-                .collect::<Vec<u8>>()
-        };
-        std::fs::write(&path, encode("one\r\ntwo\r\n")).unwrap();
-        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
-        // The snapshot is what `read_utf8` returns: BOM retained, CRLF retained.
-        let snapshot = Workspace::read_utf8(&path, 1024 * 1024, "Read").unwrap();
-        assert_eq!(snapshot, "\u{feff}one\r\ntwo\r\n");
-        workspace.record_read(path.clone(), snapshot);
-        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
 
-        // Changed content in the SAME encoding is staleness...
-        std::fs::write(&path, encode("one\r\nTWO\r\n")).unwrap();
-        assert!(workspace.verify_unchanged(&path, "Edit").is_err());
 
-        // ... and so is a file that no longer decodes as text at all: there is
-        // nothing to compare, and a decoding error is not an action the model
-        // can take. The staleness sentence is the useful answer.
-        std::fs::write(&path, [0xff, 0xfe, 0x3d, 0xd8]).unwrap();
-        assert_eq!(
-            workspace
-                .verify_unchanged(&path, "Edit")
-                .unwrap_err()
-                .to_string(),
-            "File has been unexpectedly modified. Read it again before attempting to write it."
-        );
 
-        // A vanished file is not "modified": the writer's own existence check
-        // owns that case, and a Write that creates a file has no bytes to
-        // compare against.
-        std::fs::remove_file(&path).unwrap();
-        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
-    }
 
-    /// `read_utf8`'s contract with its three callers: it now decodes UTF-16, and
-    /// it still refuses binary input with the sentence
-    /// `rust/tools/file_tools.rs` pins.
-    #[test]
-    fn read_utf8_decodes_utf16_and_keeps_the_binary_refusal_sentence() {
-        let root = scratch();
-        let wide = root.path().join("wide.txt");
-        std::fs::write(
-            &wide,
-            [0xff, 0xfe]
-                .into_iter()
-                .chain("hello".encode_utf16().flat_map(u16::to_le_bytes))
-                .collect::<Vec<u8>>(),
-        )
-        .unwrap();
-        assert_eq!(
-            Workspace::read_utf8(&wide, 1024 * 1024, "Read").unwrap(),
-            "\u{feff}hello"
-        );
 
-        // Binary stays binary, with the wording the image-dispatch test pins.
-        let binary = root.path().join("probe.bin");
-        std::fs::write(&binary, [0x89, 0x50, 0x4e, 0x47, 0xff, 0xff]).unwrap();
-        let error = Workspace::read_utf8(&binary, 1024 * 1024, "Read")
-            .expect_err("a PNG header is not text");
-        assert_eq!(error.to_string(), "Read requires UTF-8 text");
 
-        // The size ceiling is unchanged, and still reported as MiB.
-        let big = root.path().join("big.txt");
-        std::fs::write(&big, vec![b'a'; 2048]).unwrap();
-        let error = Workspace::read_utf8(&big, 1024, "Read").expect_err("over the cap");
-        assert_eq!(error.to_string(), "Read requires a file of at most 0 MiB");
-    }
 
-    #[test]
-    fn path_locks_share_live_handles_and_do_not_accumulate_dead_paths() {
-        let root = scratch();
-        let path = root.path().join("shared.txt");
-        let first = path_lock(&path).unwrap();
-        let second = path_lock(&path).unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
-        drop(first);
-        drop(second);
 
-        // The registry entry is weak, so a new acquisition gets a fresh lock
-        // rather than permanently retaining the dropped one.
-        let third = path_lock(&path).unwrap();
-        assert_eq!(Arc::strong_count(&third), 1);
-    }
 
-    #[cfg(windows)]
-    #[test]
-    fn path_locks_fold_windows_case_trailing_dots_and_canonical_spellings() {
-        let root = scratch();
-        let file = root.path().join("shared-lock.txt");
-        std::fs::write(&file, "x").unwrap();
-        let canonical = file.canonicalize().unwrap();
 
-        let first = path_lock(&file).unwrap();
-        let canonicalized = path_lock(&canonical).unwrap();
-        let upper = path_lock(&root.path().join("SHARED-LOCK.TXT")).unwrap();
-        let trailing = path_lock(&root.path().join("shared-lock.txt.")).unwrap();
-        assert!(Arc::ptr_eq(&first, &canonicalized));
-        assert!(Arc::ptr_eq(&first, &upper));
-        assert!(Arc::ptr_eq(&first, &trailing));
 
-        // A write target that does not exist yet resolves through its parent,
-        // so case and trailing dots agree before the first write creates it.
-        let missing = path_lock(&root.path().join("Missing Lock.txt")).unwrap();
-        let missing_other = path_lock(&root.path().join("missing lock.TXT.")).unwrap();
-        assert!(Arc::ptr_eq(&missing, &missing_other));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

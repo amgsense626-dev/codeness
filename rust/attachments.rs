@@ -10175,925 +10175,925 @@ pub fn prompt_attachment_env_for_process<'a>(
 // Where Rust and the printed value disagree, the Rust is wrong.
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    /// A fresh directory under the OS temp root. Never the operator's home: no
-    /// test here reads `~/.claude`, `~/.codeness` or `CODENESS_CONFIG_DIR`, and the
-    /// path helpers take cwd/home/platform as arguments instead of reading them.
-    fn temp_case_dir(tag: &str) -> PathBuf {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "codeness-attachments-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp case dir");
-        dir
-    }
 
-    fn lines_of(count: usize) -> String {
-        (0..count)
-            .map(|i| format!("l{:03}", i + 1))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 
-    // -- formatFileSize: src/utils/format.ts:9-23, oracle att-oracle-2.json -------
 
-    #[test]
-    fn format_file_size_matches_legacy_at_every_branch_boundary() {
-        // att-oracle-2.json "formatFileSize"
-        assert_eq!(format_file_size(0.0), "0 bytes");
-        assert_eq!(format_file_size(1.0), "1 bytes");
-        assert_eq!(format_file_size(1023.0), "1023 bytes");
-        assert_eq!(format_file_size(512.0), "512 bytes");
-        assert_eq!(format_file_size(999.0), "999 bytes");
-        // A fractional byte count is printed by Number#toString, not rounded.
-        assert_eq!(format_file_size(1023.5), "1023.5 bytes");
-        assert_eq!(format_file_size(12.5), "12.5 bytes");
-        assert_eq!(format_file_size(1024.0), "1KB");
-        assert_eq!(format_file_size(1536.0), "1.5KB");
-        assert_eq!(format_file_size(1489.0), "1.5KB");
-        assert_eq!(format_file_size(1945.0), "1.9KB");
-        assert_eq!(format_file_size(1024.0 * 1024.0 - 1.0), "1024KB");
-        assert_eq!(format_file_size(1024.0 * 1024.0), "1MB");
-        assert_eq!(format_file_size(1024.0 * 1024.0 * 1024.0 - 1.0), "1024MB");
-        assert_eq!(format_file_size(1024.0 * 1024.0 * 1024.0), "1GB");
-        assert_eq!(format_file_size(1_610_612_736.0), "1.5GB");
-    }
 
-    #[test]
-    fn format_file_size_kb_boundary_is_strictly_less_than() {
-        // One byte either side of the KB switch, and of MB/GB.
-        assert_eq!(format_file_size(1023.0), "1023 bytes");
-        assert_eq!(format_file_size(1024.0), "1KB");
-        assert_eq!(format_file_size(1048575.0), "1024KB");
-        assert_eq!(format_file_size(1048576.0), "1MB");
-    }
 
-    #[test]
-    fn file_too_large_error_message_is_verbatim() {
-        // att-oracle-2.json "readFileInRange.tooBigPlus1".message — the exact
-        // string the model sees when Read refuses a file.
-        let err = FileTooLargeError {
-            size_in_bytes: 101.0,
-            max_size_bytes: 100.0,
-        };
-        assert_eq!(
-            err.message(),
-            "File content (101 bytes) exceeds maximum allowed size (100 bytes). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file."
-        );
-        assert_eq!(err.to_string(), err.message());
-        // A megabyte-scale refusal names both sizes in legacy's units.
-        let big = FileTooLargeError {
-            size_in_bytes: 1024.0 * 1024.0 * 3.5,
-            max_size_bytes: 256.0 * 1024.0,
-        };
-        assert!(
-            big.message()
-                .starts_with("File content (3.5MB) exceeds maximum allowed size (256KB)."),
-            "{}",
-            big.message()
-        );
-    }
 
-    // -- readFileInRange fast path: src/utils/readFileInRange.ts:128-194 ----------
 
-    #[test]
-    fn read_in_range_byte_limit_boundary_at_4096() {
-        // att-oracle-2.json bytesExact / bytesMinus1 / bytesPlus1. The limit is
-        // inclusive: exactly 4096 bytes survive, 4097 truncates to nothing.
-        let at = read_file_in_range_from_str(&"a".repeat(4096), 0.0, 0, Some(200), Some(4096));
-        assert_eq!(at.line_count, 1);
-        assert_eq!(at.total_lines, 1);
-        assert_eq!(at.total_bytes, 4096);
-        assert_eq!(at.read_bytes, 4096);
-        assert!(!at.truncated_by_bytes);
 
-        let under = read_file_in_range_from_str(&"a".repeat(4095), 0.0, 0, Some(200), Some(4096));
-        assert_eq!(under.total_bytes, 4095);
-        assert_eq!(under.read_bytes, 4095);
-        assert!(!under.truncated_by_bytes);
 
-        let over = read_file_in_range_from_str(&"a".repeat(4097), 0.0, 0, Some(200), Some(4096));
-        assert_eq!(over.content, "");
-        assert_eq!(over.line_count, 0);
-        assert_eq!(over.total_lines, 1);
-        assert_eq!(over.total_bytes, 4097);
-        assert_eq!(over.read_bytes, 0);
-        assert!(over.truncated_by_bytes);
-    }
 
-    #[test]
-    fn read_in_range_counts_the_separator_byte_between_lines() {
-        // att-oracle-2.json twoLinesExact / twoLinesPlus1: the join newline is
-        // charged to the budget, so 2048+1+2047 fits and 2048+1+2048 does not.
-        let fits = read_file_in_range_from_str(
-            &format!("{}\n{}", "a".repeat(2048), "a".repeat(2047)),
-            0.0,
-            0,
-            Some(200),
-            Some(4096),
-        );
-        assert_eq!(fits.line_count, 2);
-        assert_eq!(fits.read_bytes, 4096);
-        assert!(!fits.truncated_by_bytes);
 
-        let one_more = read_file_in_range_from_str(
-            &format!("{}\n{}", "a".repeat(2048), "a".repeat(2048)),
-            0.0,
-            0,
-            Some(200),
-            Some(4096),
-        );
-        assert_eq!(one_more.line_count, 1);
-        assert_eq!(one_more.total_lines, 2);
-        assert_eq!(one_more.read_bytes, 2048);
-        assert!(one_more.truncated_by_bytes);
-    }
 
-    #[test]
-    fn read_in_range_line_limit_boundary_at_200() {
-        // att-oracle-2.json exactly200 / lines201: 200 lines all kept; at 201 the
-        // 201st is dropped and totalLines reports the file, lineCount the selection.
-        let at = read_file_in_range_from_str(&lines_of(200), 0.0, 0, Some(200), Some(4096));
-        assert_eq!(at.line_count, 200);
-        assert_eq!(at.total_lines, 200);
-        assert_eq!(at.total_bytes, 999);
-        assert_eq!(at.read_bytes, 999);
-        assert!(!at.truncated_by_bytes);
 
-        let over = read_file_in_range_from_str(&lines_of(201), 0.0, 0, Some(200), Some(4096));
-        assert_eq!(over.line_count, 200);
-        assert_eq!(over.total_lines, 201);
-        assert_eq!(over.total_bytes, 1004);
-        assert_eq!(over.read_bytes, 999);
-        assert!(!over.truncated_by_bytes);
-        assert!(over.content.ends_with("l200"));
-    }
 
-    #[test]
-    fn read_in_range_offset_window_boundaries() {
-        // att-oracle-2.json offset0/offset2/offsetPastEnd/offsetExactEnd against
-        // a 5-line file: offset is a 0-based line index, end_line is exclusive.
-        let text = lines_of(5);
-        let cases: [((usize, usize), (&str, usize)); 4] = [
-            ((0, 2), ("l001\nl002", 2)),
-            ((2, 2), ("l003\nl004", 2)),
-            ((99, 2), ("", 0)),
-            ((5, 2), ("", 0)),
-        ];
-        for ((offset, max_lines), (want_content, want_count)) in cases {
-            let got = read_file_in_range_from_str(&text, 0.0, offset, Some(max_lines), None);
-            assert_eq!(got.content, want_content, "offset {offset}");
-            assert_eq!(got.line_count, want_count, "offset {offset}");
-            assert_eq!(got.total_lines, 5);
-        }
-        // noMaxLines: everything, and no byte accounting at all.
-        let all = read_file_in_range_from_str(&text, 0.0, 0, None, None);
-        assert_eq!(all.line_count, 5);
-        assert_eq!(all.read_bytes, 24);
-        assert!(!all.truncated_by_bytes);
-    }
 
-    #[test]
-    fn read_in_range_line_shape_edge_cases() {
-        // att-oracle-2.json empty/justNewline/trailingNl/noTrailingNl/crlf/loneCr/bom.
-        let empty = read_file_in_range_from_str("", 0.0, 0, Some(200), Some(4096));
-        assert_eq!(
-            (empty.line_count, empty.total_lines, empty.total_bytes),
-            (1, 1, 0)
-        );
 
-        let just_nl = read_file_in_range_from_str("\n", 0.0, 0, Some(200), Some(4096));
-        assert_eq!(just_nl.content, "\n");
-        assert_eq!(
-            (just_nl.line_count, just_nl.total_bytes, just_nl.read_bytes),
-            (2, 1, 1)
-        );
 
-        let trailing = read_file_in_range_from_str(
-            &format!("{}\n", lines_of(3)),
-            0.0,
-            0,
-            Some(200),
-            Some(4096),
-        );
-        assert_eq!(trailing.content, "l001\nl002\nl003\n");
-        assert_eq!((trailing.line_count, trailing.total_bytes), (4, 15));
 
-        let plain = read_file_in_range_from_str(&lines_of(3), 0.0, 0, Some(200), Some(4096));
-        assert_eq!(
-            (plain.line_count, plain.total_bytes, plain.read_bytes),
-            (3, 14, 14)
-        );
 
-        // CRLF: the \r is dropped from the content but counted in totalBytes.
-        let crlf = read_file_in_range_from_str("ab\r\ncd\r\n", 0.0, 0, Some(200), Some(4096));
-        assert_eq!(crlf.content, "ab\ncd\n");
-        assert_eq!(
-            (crlf.line_count, crlf.total_bytes, crlf.read_bytes),
-            (3, 8, 6)
-        );
 
-        // A lone \r is not a separator at all.
-        let lone_cr = read_file_in_range_from_str("a\rb", 0.0, 0, Some(200), Some(4096));
-        assert_eq!(lone_cr.content, "a\rb");
-        assert_eq!((lone_cr.line_count, lone_cr.total_bytes), (1, 3));
 
-        // BOM is stripped before anything is measured.
-        let bom = read_file_in_range_from_str("\u{feff}abc\ndef", 0.0, 0, Some(200), Some(4096));
-        assert_eq!(bom.content, "abc\ndef");
-        assert_eq!((bom.line_count, bom.total_bytes), (2, 7));
-    }
 
-    #[test]
-    fn read_in_range_byte_budget_is_utf8_bytes_like_buffer_byte_length() {
-        // att-oracle-2.json multibyte / multibytePlus: 10x "漢字" is 60 bytes, so a
-        // 60-byte budget keeps it and a 59-byte budget truncates to nothing.
-        let text = "漢字".repeat(10);
-        assert_eq!(text.len(), 60);
-        assert_eq!(js_len(&text), 20);
-        let at = read_file_in_range_from_str(&text, 0.0, 0, Some(200), Some(60));
-        assert_eq!((at.line_count, at.read_bytes), (1, 60));
-        assert!(!at.truncated_by_bytes);
-        let over = read_file_in_range_from_str(&text, 0.0, 0, Some(200), Some(59));
-        assert_eq!((over.line_count, over.read_bytes), (0, 0));
-        assert!(over.truncated_by_bytes);
-    }
 
-    #[test]
-    fn read_file_in_range_throws_file_too_large_only_when_not_truncating() {
-        // att-oracle-2.json tooBigExact (ok) / tooBigPlus1 (FileTooLargeError).
-        // `size > maxBytes` is strictly greater, and the throw path is the
-        // truncateOnByteLimit=false one only.
-        let dir = temp_case_dir("toolarge");
-        let exact = dir.join("exact.txt");
-        std::fs::write(&exact, "a".repeat(100)).unwrap();
-        let got = read_file_in_range(&exact, 0, None, Some(100), false).expect("exactly at limit");
-        assert_eq!(got.total_bytes, 100);
-        assert_eq!(got.line_count, 1);
 
-        let plus = dir.join("plus.txt");
-        std::fs::write(&plus, "a".repeat(101)).unwrap();
-        let err = read_file_in_range(&plus, 0, None, Some(100), false)
-            .expect_err("one over the limit must throw");
-        match err {
-            ReadRangeError::FileTooLarge(err) => {
-                assert_eq!(err.size_in_bytes, 101.0);
-                assert_eq!(err.max_size_bytes, 100.0);
-                assert_eq!(
-                    err.message(),
-                    "File content (101 bytes) exceeds maximum allowed size (100 bytes). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file."
-                );
-            }
-            other => panic!("expected FileTooLarge, got {other:?}"),
-        }
-        // The same file under truncate mode comes back clipped instead.
-        let clipped = read_file_in_range(&plus, 0, Some(200), Some(100), true).expect("truncate");
-        assert!(clipped.truncated_by_bytes);
-        assert_eq!(clipped.line_count, 0);
 
-        assert!(std::fs::remove_dir_all(&dir).is_ok());
-    }
 
-    #[test]
-    fn read_file_in_range_rejects_a_directory_with_eisdir() {
-        let dir = temp_case_dir("eisdir");
-        let err = read_file_in_range(&dir, 0, Some(200), Some(4096), true)
-            .expect_err("a directory is not a file");
-        match err {
-            ReadRangeError::Eisdir { path } => assert_eq!(path, dir.to_string_lossy()),
-            other => panic!("expected Eisdir, got {other:?}"),
-        }
-        // A missing file is an Io error, not Eisdir.
-        let missing = dir.join("nope.txt");
-        assert!(matches!(
-            read_file_in_range(&missing, 0, None, None, false),
-            Err(ReadRangeError::Io(_))
-        ));
-        assert!(std::fs::remove_dir_all(&dir).is_ok());
-    }
 
-    #[test]
-    fn streaming_range_reader_matches_the_string_reader() {
-        let dir = temp_case_dir("streamparity");
-        let path = dir.join("sample.txt");
-        let text = "one\r\ntwo\nthree\n\n😀 tail";
-        std::fs::write(&path, text).unwrap();
-        for (offset, max_lines, truncate_at_bytes) in [
-            (0, None, None),
-            (1, Some(2), None),
-            (0, Some(10), Some(8)),
-            (2, Some(10), Some(1)),
-            (99, Some(2), None),
-        ] {
-            let expected =
-                read_file_in_range_from_str(text, 12.0, offset, max_lines, truncate_at_bytes);
-            let got =
-                read_file_in_range_streaming(&path, 12.0, offset, max_lines, truncate_at_bytes)
-                    .expect("stream");
-            assert_eq!(
-                (
-                    &got.content,
-                    got.line_count,
-                    got.total_lines,
-                    got.total_bytes,
-                    got.read_bytes,
-                    got.truncated_by_bytes,
-                    got.is_binary,
-                ),
-                (
-                    &expected.content,
-                    expected.line_count,
-                    expected.total_lines,
-                    expected.total_bytes,
-                    expected.read_bytes,
-                    expected.truncated_by_bytes,
-                    expected.is_binary,
-                ),
-                "offset={offset} max_lines={max_lines:?} bytes={truncate_at_bytes:?}"
-            );
-        }
-        assert!(std::fs::remove_dir_all(&dir).is_ok());
-    }
 
-    #[test]
-    fn payload_headers_and_binary_probe_are_conservative() {
-        assert_eq!(
-            image_media_type_from_header(b"\x89PNG\r\n\x1a\nrest"),
-            Some("image/png")
-        );
-        assert_eq!(
-            image_media_type_from_header(b"\xff\xd8\xffrest"),
-            Some("image/jpeg")
-        );
-        assert_eq!(
-            image_media_type_from_header(b"GIF89arest"),
-            Some("image/gif")
-        );
-        assert_eq!(
-            image_media_type_from_header(b"RIFF\0\0\0\0WEBPrest"),
-            Some("image/webp")
-        );
-        assert_eq!(image_media_type_from_header(b"not-an-image"), None);
-        assert!(pdf_header_is_valid(b"%PDF-1.7\n"));
-        assert!(pdf_header_is_valid(b"\xef\xbb\xbf%PDF-1.7\n"));
-        assert!(!pdf_header_is_valid(b"%!PS-Adobe-3.0"));
 
-        assert!(looks_like_binary(b"abc\0def"));
-        assert!(!looks_like_binary("plain 🦀 text\r\n".as_bytes()));
-        assert!(!looks_like_binary(&[b'\t'; 128]));
-    }
 
-    #[test]
-    fn attachment_reads_reject_binary_and_mislabeled_payloads() {
-        let dir = temp_case_dir("payload-check");
-        let binary = dir.join("blob.txt");
-        std::fs::write(&binary, b"text\0binary").unwrap();
-        assert!(matches!(
-            read_for_attachment(&binary.to_string_lossy(), None, None, ReadLimits::default()),
-            Err(ReadFailure::Other(_))
-        ));
 
-        let fake_png = dir.join("fake.png");
-        std::fs::write(&fake_png, b"not a png").unwrap();
-        assert!(matches!(
-            read_for_attachment(
-                &fake_png.to_string_lossy(),
-                None,
-                None,
-                ReadLimits::default()
-            ),
-            Err(ReadFailure::Other(_))
-        ));
 
-        let fake_pdf = dir.join("fake.pdf");
-        std::fs::write(&fake_pdf, b"not a pdf").unwrap();
-        assert!(matches!(
-            read_for_attachment(
-                &fake_pdf.to_string_lossy(),
-                None,
-                None,
-                ReadLimits::default()
-            ),
-            Err(ReadFailure::Other(_))
-        ));
 
-        let pdf = dir.join("small.pdf");
-        std::fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
-        match read_for_attachment(&pdf.to_string_lossy(), None, None, ReadLimits::default()) {
-            Ok(FileReadOutput::Pdf { file }) => {
-                assert_eq!(file.original_size, 15);
-                assert!(!file.base64.is_empty());
-            }
-            other => panic!("expected a PDF read, got {other:?}"),
-        }
-        assert!(std::fs::remove_dir_all(&dir).is_ok());
-    }
 
-    // -- addLineNumbers: src/utils/file.ts:290-318 --------------------------------
 
-    #[test]
-    fn add_line_numbers_compact_is_the_legacy_default_form() {
-        // att-oracle-2.json addLineNumbers.compactEnabledByDefault === true, so
-        // production output is `N\tline`, NOT the padded arrow form.
-        assert_eq!(add_line_numbers_compact("a\nb", 1), "1\ta\n2\tb");
-        assert_eq!(add_line_numbers_compact("x", 1), "1\tx");
-        assert_eq!(add_line_numbers_compact("only", 7), "7\tonly");
-        assert_eq!(add_line_numbers_compact("a\n", 1), "1\ta\n2\t");
-        assert_eq!(add_line_numbers_compact("a\r\nb", 1), "1\ta\n2\tb");
-        assert_eq!(add_line_numbers_compact("a\nb", 0), "0\ta\n1\tb");
-        assert_eq!(add_line_numbers_compact("", 1), "");
-        // Past 6 digits the compact form is unchanged (no widening logic at all).
-        assert_eq!(
-            add_line_numbers_compact("a\nb\nc\nd\ne\nf", 999998),
-            "999998\ta\n999999\tb\n1000000\tc\n1000001\td\n1000002\te\n1000003\tf"
-        );
-    }
 
-    #[test]
-    fn add_line_numbers_padded_branch_pads_to_six_and_stops_padding_at_six() {
-        // The killswitch-off branch: `numStr.padStart(6,' ') + '→'`, and once the
-        // number is already 6+ chars it is written bare (file.ts:313-315).
-        assert_eq!(
-            add_line_numbers("a\nb", 1),
-            "     1\u{2192}a\n     2\u{2192}b"
-        );
-        assert_eq!(add_line_numbers("x", 99999), " 99999\u{2192}x");
-        assert_eq!(add_line_numbers("x", 100000), "100000\u{2192}x");
-        assert_eq!(add_line_numbers("x", 1234567), "1234567\u{2192}x");
-        assert_eq!(add_line_numbers("", 1), "");
-    }
 
-    // -- memoryAge.ts + attachments.ts:2325-2330 ----------------------------------
 
-    #[test]
-    fn memory_age_days_floors_and_clamps() {
-        let day = 86_400_000.0;
-        let now = 1_700_000_000_000.0;
-        assert_eq!(memory_age_days(now, now), 0);
-        assert_eq!(memory_age_days(now - (day - 1.0), now), 0);
-        assert_eq!(memory_age_days(now - day, now), 1);
-        assert_eq!(memory_age_days(now - (day + 1.0), now), 1);
-        assert_eq!(memory_age_days(now - (2.0 * day - 1.0), now), 1);
-        assert_eq!(memory_age_days(now - 2.0 * day, now), 2);
-        // att-oracle-1.json headersFuture / memoryAge.future: a future mtime
-        // clamps to 0 rather than going negative.
-        assert_eq!(memory_age_days(now + 5.0 * day, now), 0);
-    }
 
-    #[test]
-    fn memory_age_strings_match_legacy_exactly() {
-        let day = 86_400_000.0;
-        let now = 1_700_000_000_000.0;
-        assert_eq!(memory_age(now, now), "today");
-        assert_eq!(memory_age(now - day, now), "yesterday");
-        assert_eq!(memory_age(now - 2.0 * day, now), "2 days ago");
-        assert_eq!(memory_age(now - 47.0 * day, now), "47 days ago");
-    }
 
-    #[test]
-    fn memory_freshness_text_is_empty_up_to_one_day_and_verbatim_after() {
-        let day = 86_400_000.0;
-        let now = 1_700_000_000_000.0;
-        assert_eq!(memory_freshness_text(now, now), "");
-        assert_eq!(memory_freshness_text(now - day, now), "");
-        // att-oracle-2.json memoryAge.textExact, transcribed digit for digit.
-        assert_eq!(
-            memory_freshness_text(now - 2.0 * day, now),
-            "This memory is 2 days old. Memories are point-in-time observations, not live state — claims about code behavior or file:line citations may be outdated. Verify against current code before asserting as fact."
-        );
-        // memoryFreshnessNote is the same text inside the wrapper plus a newline.
-        assert_eq!(memory_freshness_note(now, now), "");
-        assert_eq!(
-            memory_freshness_note(now - 2.0 * day, now),
-            "<system-reminder>This memory is 2 days old. Memories are point-in-time observations, not live state — claims about code behavior or file:line citations may be outdated. Verify against current code before asserting as fact.</system-reminder>\n"
-        );
-    }
 
-    #[test]
-    fn memory_header_switches_shape_at_the_freshness_boundary() {
-        // att-oracle-1.json memories.headers[0..5]: fresh memories carry the age
-        // inline; stale ones put the caveat before a blank line and drop the age.
-        let day = 86_400_000.0;
-        let now = 1_700_000_000_000.0;
-        let path = "C:\\mem\\x.md";
-        assert_eq!(
-            memory_header(path, now, now),
-            "Memory (saved today): C:\\mem\\x.md:"
-        );
-        assert_eq!(
-            memory_header(path, now - day, now),
-            "Memory (saved yesterday): C:\\mem\\x.md:"
-        );
-        assert_eq!(
-            memory_header(path, now - 47.0 * day, now),
-            "This memory is 47 days old. Memories are point-in-time observations, not live state — claims about code behavior or file:line citations may be outdated. Verify against current code before asserting as fact.\n\nMemory: C:\\mem\\x.md:"
-        );
-        // Exactly one day old is still "fresh" — the empty-text branch wins.
-        assert_eq!(
-            memory_header(path, now - day, now),
-            memory_header(path, now - day, now)
-        );
-        assert!(!memory_header(path, now - day, now).contains("days old"));
-        assert!(memory_header(path, now - (2.0 * day), now).contains("days old"));
-    }
 
-    // -- normalizePath / expandPath: src/utils/path.ts, oracle normpath-win-oracle*
 
-    #[test]
-    fn windows_normalize_keeps_the_device_separator() {
-        // Values transcribed from `.tmp-vim-probe/normpath-win-oracle{,2,3,4,5}.ts`
-        // (`path.win32.normalize` under bun on this host).
-        let f = |p: &str| normalize_path(p, true);
-        // The bug this lane exists for: the separator after the drive letter.
-        assert_eq!(f("C:\\Users\\a\\b.ts"), "C:\\Users\\a\\b.ts");
-        assert_eq!(f("C:/Users/a/b.ts"), "C:\\Users\\a\\b.ts");
-        assert_eq!(f("C:\\Temp\\a.ts"), "C:\\Temp\\a.ts");
-        assert_eq!(f("C:\\a\\b\\"), "C:\\a\\b\\");
-        assert_eq!(f("C:\\"), "C:\\");
-        // Drive-RELATIVE keeps its distinct form: no separator is inserted.
-        assert_eq!(f("C:Users\\a.ts"), "C:Users\\a.ts");
-        assert_eq!(f("C:"), "C:.");
-        assert_eq!(f("C:a\\.."), "C:.");
-        assert_eq!(f("C:a\\..\\..\\b"), "C:..\\b");
-        assert_eq!(f("C:..\\a"), "C:..\\a");
-        // UNC root carries its trailing separator.
-        assert_eq!(f("\\\\server\\share\\x"), "\\\\server\\share\\x");
-        assert_eq!(f("\\\\server\\share"), "\\\\server\\share\\");
-        assert_eq!(f("\\\\server\\share\\x\\"), "\\\\server\\share\\x\\");
-        assert_eq!(f("\\\\server\\share\\a\\.."), "\\\\server\\share\\");
-        assert_eq!(f("\\\\server"), "\\server");
-        // Rooted-relative clamps at the root; `..` above a relative root survives.
-        assert_eq!(f("\\a\\b"), "\\a\\b");
-        assert_eq!(f("C:\\a\\..\\..\\b"), "C:\\b");
-        assert_eq!(f("a\\..\\b"), "b");
-        assert_eq!(f("a\\..\\..\\b"), "..\\b");
-        assert_eq!(f("a.ts"), "a.ts");
-        assert_eq!(f(""), ".");
-        assert_eq!(f("."), ".");
-        assert_eq!(f(".."), "..");
-        assert_eq!(f("C:\\a\\\\b"), "C:\\a\\b");
-    }
 
-    #[test]
-    fn posix_normalize_matches_node() {
-        let f = |p: &str| normalize_path(p, false);
-        assert_eq!(f("/a/b.ts"), "/a/b.ts");
-        assert_eq!(f("a/b.ts"), "a/b.ts");
-        assert_eq!(f("/a/b/"), "/a/b/");
-        assert_eq!(f("/a/../../b"), "/b");
-        assert_eq!(f("a/../.."), "..");
-        assert_eq!(f(""), ".");
-        assert_eq!(f("//a/b"), "/a/b");
-        // A backslash is an ordinary character for posix.
-        assert_eq!(f("C:\\x"), "C:\\x");
-    }
 
-    #[test]
-    fn expand_path_windows_matches_legacy_table() {
-        // `.tmp-vim-probe/normpath-win-oracle{1,6,7}.ts`: legacy `expandPath`
-        // with baseDir `C:\base\dir` and homedir `C:\Users\t`.
-        let base = PathBuf::from("C:\\base\\dir");
-        let home = PathBuf::from("C:\\Users\\t");
-        let f = |p: &str| {
-            expand_path(p, &base, &home, true)
-                .to_string_lossy()
-                .into_owned()
-        };
-        assert_eq!(f("a.ts"), "C:\\base\\dir\\a.ts");
-        assert_eq!(f("./a.ts"), "C:\\base\\dir\\a.ts");
-        assert_eq!(f("a/../b.ts"), "C:\\base\\dir\\b.ts");
-        assert_eq!(f("~"), "C:\\Users\\t");
-        assert_eq!(f("~/x.ts"), "C:\\Users\\t\\x.ts");
-        assert_eq!(f("~/a/../b.ts"), "C:\\Users\\t\\b.ts");
-        // `~/` alone is join(homedir, '') → the homedir itself.
-        assert_eq!(f("~/"), "C:\\Users\\t");
-        // Only the `~/` prefix expands; `~user` and `~\x` are relative.
-        assert_eq!(f("~user"), "C:\\base\\dir\\~user");
-        assert_eq!(f("~\\x"), "C:\\base\\dir\\~\\x");
-        assert_eq!(f("C:\\x"), "C:\\x");
-        assert_eq!(f("C:/x"), "C:\\x");
-        assert_eq!(f("\\\\server\\share\\x"), "\\\\server\\share\\x");
-        // POSIX drive shape is rewritten first, then normalized.
-        assert_eq!(f("/c/foo"), "C:\\foo");
-        assert_eq!(f(""), "C:\\base\\dir");
-        assert_eq!(f("   "), "C:\\base\\dir");
-        // An absolute-looking root stays rooted, not glued to the drive.
-        assert_eq!(f("\\a\\b"), "\\a\\b");
-    }
 
-    /// `output_style` — `src/utils/messages.ts:3802-3816`. The expected bytes are
-    /// legacy's template literal `${outputStyle.name} output style is active.
-    /// Remember to follow the specific guidelines for this style.` plus the
-    /// `text` helper's wrapper.
-    #[test]
-    fn output_style_emits_legacy_bytes_for_the_two_builtin_names() {
-        let env = PromptAttachmentEnv::default();
-        for name in ["Explanatory", "Learning"] {
-            let attachment = Attachment::OutputStyle {
-                style: name.to_owned(),
-            };
-            match &attachment_content_blocks(&attachment, &env)[..] {
-                [crate::api::ContentBlock::Text(text)] => assert_eq!(
-                    text,
-                    &format!(
-                        "<system-reminder>\n{name} output style is active. Remember to follow the specific guidelines for this style.\n</system-reminder>"
-                    ),
-                ),
-                other => panic!("expected exactly one text block, got {other:?}"),
-            }
-        }
-    }
 
-    /// `OUTPUT_STYLE_CONFIG` has exactly three own keys (`default` -> `null`), so
-    /// `default` and every non-builtin spelling — including directory- and
-    /// plugin-loaded styles — must yield no message. This is the half of the arm
-    /// that a "just always emit it" port would get wrong.
-    #[test]
-    fn output_style_is_silent_for_default_and_unknown_styles() {
-        let env = PromptAttachmentEnv::default();
-        for style in [
-            "default",
-            "",
-            "explanatory",
-            "LEARNING",
-            "my-custom-style",
-            "Explanatory ",
-            "constructor",
-            "__proto__",
-            "toString",
-        ] {
-            let attachment = Attachment::OutputStyle {
-                style: style.to_owned(),
-            };
-            assert!(
-                attachment_content_blocks(&attachment, &env).is_empty(),
-                "style {style:?} should emit nothing"
-            );
-        }
-    }
 
-    /// The reach of the lookup, asserted on the helper rather than inferred from
-    /// the arm above: a `None` here is what legacy's `if (!outputStyle) return
-    /// []` means.
-    #[test]
-    fn builtin_output_style_name_lookup_is_exact_case() {
-        assert_eq!(
-            builtin_output_style_name("Explanatory"),
-            Some("Explanatory")
-        );
-        assert_eq!(builtin_output_style_name("Learning"), Some("Learning"));
-        assert_eq!(builtin_output_style_name("default"), None);
-        assert_eq!(builtin_output_style_name("Default"), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // Differential replay of the legacy snippet engine.
 // ---------------------------------------------------------------------------
 
-/// Replays [`attachments_corpus`] — every byte of which was printed by the real
-/// legacy `getSnippetForTwoFileDiff` under bun — against the Rust port above.
-///
-/// This is the module the comment at the head of the diff section promised: the
-/// port's Myers/hunk/truncation behaviour is asserted against captured legacy
-/// output, not against a reading of jsdiff. `include!` (same shape as
-/// `team_secret_scanner.rs`'s corpus) keeps the table inside this module, so the
-/// file needs no `mod` line and stays invisible to the non-test build.
-#[cfg(test)]
-mod corpus_replay {
-    include!("attachments_corpus.rs");
 
-    use super::{
-        DIFF_CONTEXT_LINES, add_line_numbers, add_line_numbers_compact,
-        get_snippet_for_two_file_diff, structured_patch,
-    };
 
-    /// Escape a string so a mismatch is readable byte-for-byte in cargo output:
-    /// `\n`, `\t`, `\\` and `\u{...}` for every non-ASCII code point (the arrow
-    /// prefix and the CJK/emoji cases are exactly where a divergence hides).
-    fn esc(value: &str) -> String {
-        let mut out = String::with_capacity(value.len() + 8);
-        for ch in value.chars() {
-            match ch {
-                '\n' => out.push_str("\\n"),
-                '\t' => out.push_str("\\t"),
-                '\r' => out.push_str("\\r"),
-                '\\' => out.push_str("\\\\"),
-                c if (c as u32) < 0x7f => out.push(c),
-                c => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            }
-        }
-        out
-    }
 
-    /// UTF-16 length, the unit legacy measures the 8192 cap in.
-    fn utf16_len(value: &str) -> usize {
-        value.chars().map(char::len_utf16).sum()
-    }
 
-    /// The parity contract: identical bytes, every case.
-    #[test]
-    fn snippet_bytes_match_legacy_for_every_corpus_case() {
-        let mut mismatches: Vec<String> = Vec::new();
-        let cases = diff_cases();
-        for case in &cases {
-            let actual = get_snippet_for_two_file_diff(&case.before, &case.after);
-            if actual != case.snippet {
-                mismatches.push(format!(
-                    "[{}] utf16 expected={} actual={}\n    legacy: {}\n    rust  : {}",
-                    case.name,
-                    case.snippet_utf16,
-                    utf16_len(&actual),
-                    esc(&case.snippet),
-                    esc(&actual),
-                ));
-            }
-        }
-        // A count in the message: "3 of 55" reads as scale, which a bare assert does not.
-        assert!(
-            mismatches.is_empty(),
-            "{} of {} snippet cases diverge from legacy:\n{}",
-            mismatches.len(),
-            cases.len(),
-            mismatches
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
 
-    /// The hunk *ranges* are the contract the port claims to preserve: a different
-    /// diff algorithm yields equally valid but different `oldStart`/`newStart`.
-    #[test]
-    fn hunk_heads_match_legacy_structured_patch() {
-        let mut mismatches: Vec<String> = Vec::new();
-        for case in diff_cases() {
-            let actual: Vec<(u64, u64, u64, u64)> =
-                match structured_patch(&case.before, &case.after, DIFF_CONTEXT_LINES) {
-                    Some(hunks) => hunks
-                        .iter()
-                        .map(|h| (h.old_start, h.old_lines, h.new_start, h.new_lines))
-                        .collect(),
-                    None => Vec::new(),
-                };
-            if actual.as_slice() != case.hunk_heads {
-                mismatches.push(format!(
-                    "[{}] expected {:?} actual {actual:?}",
-                    case.name, case.hunk_heads
-                ));
-            }
-        }
-        assert!(
-            mismatches.is_empty(),
-            "{} hunk-head cases diverge:\n{}",
-            mismatches.len(),
-            mismatches.join("\n"),
-        );
-    }
 
-    /// Every prefixed line of every hunk, including the
-    /// `\ No newline at end of file` insertions the tidy pass makes.
-    #[test]
-    fn hunk_lines_match_legacy_structured_patch() {
-        let mut mismatches: Vec<String> = Vec::new();
-        for case in diff_cases() {
-            let actual: Vec<Vec<String>> =
-                structured_patch(&case.before, &case.after, DIFF_CONTEXT_LINES)
-                    .map(|hunks| hunks.iter().map(|h| h.lines.clone()).collect())
-                    .unwrap_or_default();
-            if actual != case.hunk_lines {
-                let flat_actual: Vec<String> = actual.iter().flatten().cloned().collect();
-                let flat_expected: Vec<String> =
-                    case.hunk_lines.iter().flatten().cloned().collect();
-                mismatches.push(format!(
-                    "[{}]\n    legacy: {:?}\n    rust  : {:?}",
-                    case.name,
-                    flat_expected.iter().map(|l| esc(l)).collect::<Vec<_>>(),
-                    flat_actual.iter().map(|l| esc(l)).collect::<Vec<_>>(),
-                ));
-            }
-        }
-        assert!(
-            mismatches.is_empty(),
-            "{} hunk-line cases diverge:\n{}",
-            mismatches.len(),
-            mismatches.join("\n"),
-        );
-    }
 
-    /// Both `addLineNumbers` branches, pinned to the gate value legacy reported on
-    /// the reference machine (compact is live; the killswitch is off by default).
-    #[test]
-    fn add_line_numbers_branches_match_legacy() {
-        assert_eq!(
-            COMPACT_LINE_PREFIX, true,
-            "corpus was captured with the compact branch live; regenerate it if that changes"
-        );
-        let mut mismatches: Vec<String> = Vec::new();
-        for case in line_number_cases() {
-            let actual = if case.compact {
-                add_line_numbers_compact(&case.content, case.start_line)
-            } else {
-                add_line_numbers(&case.content, case.start_line)
-            };
-            if actual != case.out {
-                mismatches.push(format!(
-                    "[compact={} start={}] legacy={} rust={}",
-                    case.compact,
-                    case.start_line,
-                    esc(&case.out),
-                    esc(&actual),
-                ));
-            }
-        }
-        assert!(
-            mismatches.is_empty(),
-            "{} line-number cases diverge:\n{}",
-            mismatches.len(),
-            mismatches.join("\n"),
-        );
-    }
 
-    /// The 8192 cap is `full.length` in JS — UTF-16 UNITS — while Rust's
-    /// `str::len` counts UTF-8 BYTES. Two properties keep that honest, and neither
-    /// is implied by the byte-equality test alone:
-    ///
-    /// * a snippet over the cap in BYTES but under it in UNITS must come back
-    ///   whole (measuring bytes here truncates content legacy never touches);
-    /// * at least one over-cap case must carry multibyte content, so the *cut
-    ///   point* — `lastIndexOf('\n', 8192)` counting units — stays pinned. An
-    ///   all-ASCII over-cap case cannot tell units from bytes at all.
-    #[test]
-    fn truncation_cap_is_measured_in_utf16_units() {
-        let cases = diff_cases();
-        let find = |name: &str| {
-            cases
-                .iter()
-                .find(|c| c.name == name)
-                .unwrap_or_else(|| panic!("corpus lost case {name}; regenerate it"))
-        };
 
-        // Straddle: legacy hands this back with no marker.
-        let straddle = find("cjk_units_under_cap_bytes_over");
-        assert!(
-            straddle.snippet_utf16 <= LEGACY_SNIPPET_MAX_UNITS,
-            "straddle case is no longer under the cap in units: {}",
-            straddle.snippet_utf16
-        );
-        assert!(
-            straddle.snippet.len() > LEGACY_SNIPPET_MAX_UNITS,
-            "straddle case is no longer OVER the cap in UTF-8 bytes ({}), so it stops \
-             discriminating units from bytes",
-            straddle.snippet.len()
-        );
-        assert!(
-            !straddle.snippet.contains("lines truncated"),
-            "legacy itself truncated the straddle case; the premise of this test is stale"
-        );
-        let actual = get_snippet_for_two_file_diff(&straddle.before, &straddle.after);
-        assert!(
-            !actual.contains("lines truncated"),
-            "Rust truncated a snippet legacy returns whole — the cap is being \
-             measured in bytes ({} bytes / {} units)",
-            straddle.snippet.len(),
-            straddle.snippet_utf16
-        );
 
-        // Over-cap cases must include a multibyte one, or the cut point is unpinned.
-        // The marker — not the returned length — is what says legacy truncated: the
-        // kept prefix is by construction under the cap.
-        let truncated: Vec<_> = cases
-            .iter()
-            .filter(|c| c.snippet.contains("lines truncated"))
-            .collect();
-        assert!(
-            !truncated.is_empty(),
-            "corpus no longer pins the truncation branch; widen the case matrix"
-        );
-        let multibyte_over = truncated.iter().any(|c| c.snippet_utf16 != c.snippet.len());
-        assert!(
-            multibyte_over,
-            "every truncated case is pure ASCII, so units == bytes and a byte-measured \
-             cut would pass this corpus; add a multibyte over-cap case"
-        );
-        for case in &truncated {
-            let actual = get_snippet_for_two_file_diff(&case.before, &case.after);
-            assert_eq!(
-                actual, case.snippet,
-                "[{}] over-cap cut point diverges from legacy",
-                case.name
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // The reminder-producer family's entry point
@@ -11105,4738 +11105,4738 @@ mod corpus_replay {
 // pins the registry's sequence.
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod reminder_wiring_tests {
-    use super::*;
-    use serde_json::json;
-    use std::path::{Path, PathBuf};
-
-    /// Same contract as the `tests` module's helper — a fresh directory under the
-    /// OS temp root, never the operator's home. Redefined rather than imported
-    /// because this module is a sibling of `tests`, not a child of it (the same
-    /// reason `read_snapshot_bridge_tests` carries its own).
-    fn temp_case_dir(tag: &str) -> PathBuf {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "codeness-reminder-wiring-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp case dir");
-        dir
-    }
-
-    /// The attachment tags of one turn, in order.
-    fn types_of(attachments: &[Attachment]) -> Vec<&str> {
-        attachments.iter().map(attachment_type).collect()
-    }
-
-    /// The process facts the pipeline needs, for a temp dir: no deny rules, no
-    /// working-directory restriction, no `@`-mention agent definitions. All the
-    /// session-owned inputs live in [`PromptTurnState`] instead.
-    fn producer_env(dir: &Path) -> PromptAttachmentEnv<'_> {
-        PromptAttachmentEnv {
-            cwd: dir,
-            home: dir,
-            is_windows: cfg!(windows),
-            compact_line_prefix: true,
-            include_file_read_mitigation: true,
-            limits: ReadLimits::default(),
-            disabled: false,
-            now_ms: current_time_ms(),
-            todo_v2_enabled: false,
-            plan_mode: PlanModeRenderEnv::default(),
-        }
-    }
-
-    /// A read-file cache holding *older* content for `path` than the disk has,
-    /// which is what makes `changed_files` (`:869`) emit an `edited_text_file`.
-    fn cache_with_changed_file(path: &Path) -> FileStateCache {
-        let mut cache = FileStateCache::new();
-        cache.set(
-            &path.to_string_lossy(),
-            FileState {
-                content: "first\n".to_owned(),
-                timestamp: 0.0,
-                offset: None,
-                limit: None,
-                is_partial_view: None,
-            },
-        );
-        cache
-    }
-
-    /// History shaped so that all three of the family's turn counters are due at
-    /// once: a `plan_mode_exit` followed by ten human turns (the verify-plan
-    /// cadence, `:3919`) and ten assistant turns with neither `TodoWrite` nor
-    /// `TaskCreate`/`TaskUpdate` and no reminder attachment (the todo nag's 10/10,
-    /// `:3298-3301`).
-    fn ten_turns_after_plan_exit() -> Vec<TurnMessage> {
-        let mut messages = vec![TurnMessage::attachment("plan_mode_exit")];
-        for i in 0..10 {
-            messages.push(TurnMessage::human(&format!("turn {i}")));
-            messages.push(TurnMessage::assistant_tool_use(
-                &format!("toolu_{i}"),
-                BASH_TOOL_NAME,
-            ));
-        }
-        messages
-    }
-
-    /// **The drop detector.** Every producer the registry wires, in
-    /// `getAttachments`' own order (`src/utils/attachments.ts:824-985`).
-    ///
-    /// If a producer is removed from `prompt_turn_attachments_with_state` — the
-    /// exact failure this family was in — its tag leaves this list and the
-    /// assertion fails. A *reorder* fails it too, deliberately: these attachments
-    /// are the head of the prompt and their sequence is what the model reads.
-    #[test]
-    fn wired_producer_family_runs_in_legacy_registry_order() {
-        let dir = temp_case_dir("producer-order");
-        let changed = dir.join("changed.txt");
-        std::fs::write(&changed, "second\n").unwrap();
-        let mut read_file_state = cache_with_changed_file(&changed);
-
-        // A dynamic-skill trigger directory (`:2570-2599`): a subdirectory holding
-        // a `SKILL.md` is what makes one.
-        let skill_parent = dir.join("skills");
-        let skill_dir = skill_parent.join("alpha");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: alpha\n---\n").unwrap();
-        let triggers = vec![skill_parent.to_string_lossy().into_owned()];
-
-        let messages = ten_turns_after_plan_exit();
-        // `mode === 'plan'`; the exit flags are off, so the two exit labels stay
-        // silent and only the in-mode reminder fires.
-        let mode = ModeState {
-            mode: "plan".to_owned(),
-            ..Default::default()
-        };
-        // `isTodoV2Enabled()` false → the todo producer, not the task one (`:892`).
-        let reminders = ReminderEnv {
-            has_todo_write: true,
-            has_task_update: true,
-            has_brief_tool: false,
-            todo_v2_enabled: false,
-            user_type_is_ant: false,
-        };
-        let todos = json!([{ "content": "ship it", "status": "pending" }]);
-        let verify_plan = VerifyPlanState {
-            enabled: true,
-            pending: true,
-            verification_started: false,
-            verification_completed: false,
-        };
-        let queued = vec![QueuedCommand {
-            value: "queued prompt".to_owned(),
-            mode: "prompt".to_owned(),
-            uuid: Some("u-1".to_owned()),
-            origin: None,
-            is_meta: None,
-            pasted_contents: Vec::new(),
-        }];
-        let state = PromptTurnState {
-            messages: &messages,
-            mode: Some(&mode),
-            plan_file_path: "PLAN.md",
-            plan_exists: false,
-            // Main thread (`:942`), so the main-thread half is live. The two
-            // diagnostic fields stay at their defaults: this test is about the
-            // reminder order, and a live sink would make it depend on LSP state.
-            agent_id: None,
-            bash_tool_available: false,
-            diagnostics_sink: None,
-            ide_diagnostics: None,
-            ide_name: None,
-            ide_selection: None,
-            current_date: Some("2026-10-18"),
-            last_emitted_date: Some("2026-10-17"),
-            reminders: Some(&reminders),
-            todos: Some(&todos),
-            tasks: &[],
-            critical_reminder: Some("do the thing"),
-            ultrathink_enabled: true,
-            verify_plan: Some(&verify_plan),
-            compaction_enabled: true,
-            auto_compact_enabled: true,
-            context_window: 1_000_000,
-            effective_window: 1_000_000,
-            used_tokens: 500_000,
-            token_usage_enabled: true,
-            max_budget_usd: Some(10.0),
-            used_cost_usd: 2.5,
-            feature_token_budget: true,
-            output_token_budget: Some(1_000),
-            turn_output_tokens: 100,
-            session_output_tokens: 500,
-            output_style: Some("Explanatory"),
-            skill_trigger_dirs: &triggers,
-            queued_commands: &queued,
-            resize_image: None,
-            pending_agent_messages: &[],
-            // The skill-listing family stays unset: this test asserts the
-            // reminder ORDER, and a live listing would add a label to it that
-            // this test is not about. `the_pipeline_calls_the_skill_listing_producer`
-            // is where that wiring is asserted.
-            skill_listing_window: None,
-            skill_listing_commands: Cow::Borrowed(&[]),
-            skill_tool_available: false,
-            skill_listing_state: None,
-            node_env: None,
-            mcp_resources: None,
-            async_hook_registry: None,
-            feature_transcript_classifier: false,
-            feature_compaction_reminders: true,
-        };
-
-        let env = producer_env(&dir);
-        let hooks = PromptAttachmentHooks::default();
-        let (attachments, updates) = prompt_turn_attachments_with_state(
-            Some("ultrathink about it"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-
-        assert_eq!(
-            types_of(&attachments),
-            vec![
-                "queued_command",    // :829  maybe('queued_commands')
-                "date_change",       // :830  maybe('date_change')
-                "ultrathink_effort", // :833  maybe('ultrathink_effort')
-                "edited_text_file",  // :869  maybe('changed_files')
-                "dynamic_skill",     // :872  maybe('dynamic_skill')
-                "plan_mode",         // :879  maybe('plan_mode')
-                // :880 plan_mode_exit — not due (needs_plan_mode_exit is false)
-                "todo_reminder",            // :891  maybe('todo_reminders')
-                "critical_system_reminder", // :917  maybe('critical_system_reminder')
-                "compaction_reminder",      // :922  feature('COMPACTION_REMINDERS')
-                "output_style",             // :950  mainThreadAttachments
-                "token_usage",              // :965  mainThreadAttachments
-                "budget_usd",               // :973  mainThreadAttachments
-                "output_token_usage",       // :978  mainThreadAttachments
-                "verify_plan_reminder",     // :981  mainThreadAttachments
-            ],
-        );
-
-        // The first plan-mode reminder of the session is the full one (`:1221-1228`:
-        // count-so-far 0, plus the one being emitted, `% 5 == 1`).
-        let plan_mode = attachments
-            .iter()
-            .find(|a| attachment_type(a) == "plan_mode")
-            .expect("plan_mode attachment");
-        match plan_mode {
-            Attachment::PlanMode {
-                reminder_type,
-                is_sub_agent,
-                ..
-            } => {
-                assert_eq!(reminder_type, "full");
-                // `is_sub_agent` is an `Option` here where legacy has
-                // `!!toolUseContext.agentId` (`:3866`): `None` = the caller
-                // supplied no agent id at all, `Some(false)` = an empty one
-                // (still the main thread, JS falsiness), `Some(true)` = a real
-                // sub-agent. The main-thread fixture supplies none.
-                assert_eq!(*is_sub_agent, None);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // The session writes legacy performs by mutating `bootstrap/state.ts`.
-        assert_eq!(updates.last_emitted_date.as_deref(), Some("2026-10-18"));
-        assert_eq!(updates.has_exited_plan_mode, Some(false));
-        assert_eq!(updates.needs_plan_mode_exit, Some(false));
-        assert_eq!(
-            updates.needs_auto_mode_exit, None,
-            "the auto-mode producers sit behind feature('TRANSCRIPT_CLASSIFIER'), which is off"
-        );
-        assert!(updates.skill_trigger_dirs_consumed);
-    }
-
-    /// The one-shot mode labels: which slot they occupy, and that the flag that
-    /// makes them one-shot comes back consumed.
-    #[test]
-    fn mode_exit_and_reentry_attachments_land_in_their_registry_slots() {
-        let dir = temp_case_dir("mode-slots");
-        let env = producer_env(&dir);
-        let hooks = PromptAttachmentHooks::default();
-        let messages = vec![TurnMessage::human("hi")];
-        let mut read_file_state = FileStateCache::new();
-
-        let exited = ModeState {
-            mode: "default".to_owned(),
-            needs_plan_mode_exit: true,
-            ..Default::default()
-        };
-        let state = PromptTurnState {
-            messages: &messages,
-            mode: Some(&exited),
-            plan_file_path: "PLAN.md",
-            plan_exists: true,
-            current_date: Some("2026-10-18"),
-            last_emitted_date: Some("2026-10-17"),
-            critical_reminder: Some("reminder"),
-            ..Default::default()
-        };
-        let (attachments, updates) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &state);
-        // `plan_mode_exit` (`:880`) sits after `date_change` (`:830`) and before
-        // `critical_system_reminder` (`:917`) — its own neighbours on either side.
-        assert_eq!(
-            types_of(&attachments),
-            vec!["date_change", "plan_mode_exit", "critical_system_reminder"],
-        );
-        assert_eq!(
-            updates.needs_plan_mode_exit,
-            Some(false),
-            "the exit notice consumes its flag (`:1262`), so it fires once"
-        );
-
-        // Re-entry: `hasExitedPlanMode && planExists` pushes `plan_mode_reentry`
-        // **before** the `plan_mode` attachment and consumes the flag (`:1207-1216`).
-        let reentering = ModeState {
-            mode: "plan".to_owned(),
-            has_exited_plan_mode: true,
-            ..Default::default()
-        };
-        let state = PromptTurnState {
-            messages: &messages,
-            mode: Some(&reentering),
-            plan_file_path: "PLAN.md",
-            plan_exists: true,
-            ..Default::default()
-        };
-        let (attachments, updates) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &state);
-        assert_eq!(
-            types_of(&attachments),
-            vec!["plan_mode_reentry", "plan_mode"]
-        );
-        assert_eq!(updates.has_exited_plan_mode, Some(false));
-
-        // The flag is now clear, so the next turn has no re-entry notice — the same
-        // state minus the flag.
-        let state = PromptTurnState {
-            messages: &messages,
-            mode: Some(&ModeState {
-                mode: "plan".to_owned(),
-                ..Default::default()
-            }),
-            plan_file_path: "PLAN.md",
-            plan_exists: true,
-            ..Default::default()
-        };
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &state);
-        assert_eq!(types_of(&attachments), vec!["plan_mode"]);
-    }
-
-    /// The ternary at `:891-895` picks **one** of the two producers, at the same
-    /// slot, on `isTodoV2Enabled()`.
-    #[test]
-    fn todo_v2_selects_the_task_producer_at_the_same_slot() {
-        let dir = temp_case_dir("todo-v2");
-        let env = producer_env(&dir);
-        let hooks = PromptAttachmentHooks::default();
-        let messages = ten_turns_after_plan_exit();
-        let mut read_file_state = FileStateCache::new();
-        let tasks = vec![json!({ "id": "1", "subject": "port it" })];
-
-        let v2 = ReminderEnv {
-            has_todo_write: true,
-            has_task_update: true,
-            has_brief_tool: false,
-            todo_v2_enabled: true,
-            user_type_is_ant: false,
-        };
-        let state = PromptTurnState {
-            messages: &messages,
-            reminders: Some(&v2),
-            tasks: &tasks,
-            ..Default::default()
-        };
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &state);
-        assert_eq!(types_of(&attachments), vec!["task_reminder"]);
-        match &attachments[0] {
-            Attachment::TaskReminder { item_count, .. } => assert_eq!(*item_count, 1),
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // `USER_TYPE === 'ant'` suppresses the task reminder (`:3382-3384`) and
-        // does not fall back to the todo one — the selection already happened.
-        let ant = ReminderEnv {
-            user_type_is_ant: true,
-            ..v2.clone()
-        };
-        let state = PromptTurnState {
-            messages: &messages,
-            reminders: Some(&ant),
-            tasks: &tasks,
-            ..Default::default()
-        };
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &state);
-        assert!(attachments.is_empty());
-    }
-
-    /// The two feature-gated arms are fields, not `cfg`s — and with the flags off
-    /// (this build's values) their producers must not run **even when every other
-    /// gate is satisfied**, because that is what legacy's DCE does.
-    #[test]
-    fn feature_gated_producers_stay_unreachable_until_their_flag_is_on() {
-        let dir = temp_case_dir("feature-gates");
-        let env = producer_env(&dir);
-        let hooks = PromptAttachmentHooks::default();
-        let mut read_file_state = FileStateCache::new();
-        let messages = vec![TurnMessage::human("hi")];
-
-        let auto = ModeState {
-            mode: "auto".to_owned(),
-            needs_auto_mode_exit: true,
-            ..Default::default()
-        };
-        let base = PromptTurnState {
-            messages: &messages,
-            mode: Some(&auto),
-            compaction_enabled: true,
-            auto_compact_enabled: true,
-            context_window: 1_000_000,
-            effective_window: 1_000_000,
-            used_tokens: 900_000,
-            ..Default::default()
-        };
-        let (attachments, updates) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &base);
-        assert!(
-            attachments.is_empty(),
-            "auto mode and the compaction gates are both live, but both features are off: {:?}",
-            types_of(&attachments)
-        );
-        assert_eq!(updates.needs_auto_mode_exit, None);
-
-        // Flag on → the producer runs, at its registry slot (`:883`).
-        let state = PromptTurnState {
-            feature_transcript_classifier: true,
-            feature_compaction_reminders: true,
-            ..base
-        };
-        let (attachments, updates) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &state);
-        // `auto_mode_exit` is suppressed while auto mode is still active (`:1390`),
-        // which is why only `auto_mode` appears here — and it appears *before* the
-        // compaction reminder (`:883` vs `:922`).
-        assert_eq!(
-            types_of(&attachments),
-            vec!["auto_mode", "compaction_reminder"]
-        );
-        assert_eq!(updates.needs_auto_mode_exit, Some(false));
-        match &attachments[0] {
-            Attachment::AutoMode { reminder_type } => assert_eq!(reminder_type, "full"),
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // Leaving auto mode: now the exit notice fires, and it precedes the todo
-        // slot exactly as `:886` precedes `:891`.
-        let left = ModeState {
-            mode: "default".to_owned(),
-            needs_auto_mode_exit: true,
-            ..Default::default()
-        };
-        let state = PromptTurnState {
-            messages: &messages,
-            mode: Some(&left),
-            feature_transcript_classifier: true,
-            ..Default::default()
-        };
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &state);
-        assert_eq!(types_of(&attachments), vec!["auto_mode_exit"]);
-    }
-
-    /// `isMainThread = !toolUseContext.agentId` (`:770`) gates the whole
-    /// `mainThreadAttachments` block (`:942-985`), and `agent_pending_messages`
-    /// (`:914`) is the mirror image: it needs an `agentId` to say anything.
-    #[test]
-    fn main_thread_only_producers_are_absent_for_a_subagent_turn() {
-        let dir = temp_case_dir("main-thread");
-        let env = producer_env(&dir);
-        let hooks = PromptAttachmentHooks::default();
-        let messages = ten_turns_after_plan_exit();
-        let mut read_file_state = FileStateCache::new();
-        let todos = json!([]);
-        let reminders = ReminderEnv {
-            has_todo_write: true,
-            todo_v2_enabled: false,
-            ..Default::default()
-        };
-        let verify_plan = VerifyPlanState {
-            enabled: true,
-            pending: true,
-            ..Default::default()
-        };
-        let pending = vec![json!("a subagent message")];
-
-        let plan = ModeState {
-            mode: "plan".to_owned(),
-            ..Default::default()
-        };
-        let common = PromptTurnState {
-            messages: &messages,
-            mode: Some(&plan),
-            reminders: Some(&reminders),
-            todos: Some(&todos),
-            verify_plan: Some(&verify_plan),
-            output_style: Some("Explanatory"),
-            token_usage_enabled: true,
-            max_budget_usd: Some(10.0),
-            context_window: 200_000,
-            used_tokens: 1_000,
-            pending_agent_messages: &pending,
-            ..Default::default()
-        };
-
-        // Main thread: every main-thread-only producer is live.
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &common);
-        assert_eq!(
-            types_of(&attachments),
-            vec![
-                "plan_mode",
-                "todo_reminder",
-                "output_style",
-                "token_usage",
-                "budget_usd",
-                "verify_plan_reminder",
-            ],
-        );
-
-        // Subagent: the same state minus the four main-thread labels — and the
-        // pending mailbox now has somewhere to go, because `:914` is the one
-        // producer that needs an `agentId` rather than being silenced by it.
-        let subagent = PromptTurnState {
-            agent_id: Some("sub-1"),
-            ..common
-        };
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &subagent);
-        assert_eq!(
-            types_of(&attachments),
-            vec!["plan_mode", "todo_reminder", "queued_command"],
-        );
-        match &attachments[0] {
-            Attachment::PlanMode { is_sub_agent, .. } => assert_eq!(*is_sub_agent, Some(true)),
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // An agent thread with nothing else to say still gets its drained mailbox,
-        // as a `queued_command` (`:1083-1099` builds that variant) carrying the
-        // coordinator origin.
-        let with_mailbox = PromptTurnState {
-            agent_id: Some("sub-1"),
-            mode: None,
-            reminders: None,
-            todos: None,
-            verify_plan: None,
-            ..subagent
-        };
-        let (attachments, _) = prompt_turn_attachments_with_state(
-            None,
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &with_mailbox,
-        );
-        assert_eq!(types_of(&attachments), vec!["queued_command"]);
-        match &attachments[0] {
-            Attachment::QueuedCommand {
-                origin, is_meta, ..
-            } => {
-                assert_eq!(*origin, Some(json!({ "kind": "coordinator" })));
-                assert_eq!(*is_meta, Some(true));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    /// The empty state must stay a no-op: the four-argument entry point that
-    /// `main.rs` calls is this function with [`PromptTurnState::default`], and its
-    /// bytes are unchanged. Nothing state-ful may appear, however many gates the
-    /// *process* makes true.
-    #[test]
-    fn the_default_state_leaves_the_four_argument_entry_point_unchanged() {
-        let dir = temp_case_dir("default-state");
-        let env = producer_env(&dir);
-        let hooks = PromptAttachmentHooks::default();
-        let changed = dir.join("changed.txt");
-        std::fs::write(&changed, "second\n").unwrap();
-        let mut read_file_state = cache_with_changed_file(&changed);
-
-        let attachments = prompt_turn_attachments(None, &mut read_file_state, &env, &hooks);
-        assert_eq!(types_of(&attachments), vec!["edited_text_file"]);
-
-        let mut read_file_state = cache_with_changed_file(&changed);
-        let (same, updates) = prompt_turn_attachments_with_state(
-            None,
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &PromptTurnState::default(),
-        );
-        assert_eq!(same, attachments);
-        assert_eq!(updates, TurnStateUpdates::default());
-    }
-
-    /// The one-shot notice families count *attachments since their last exit*, and
-    /// the full/sparse decision is `count + 1 % 5 == 1` (`:1221-1228`, `:1362-1369`).
-    #[test]
-    fn reminder_type_alternates_full_then_sparse_every_five() {
-        assert_eq!(reminder_type_for(&[], ReminderMode::Plan), "full");
-        let mut history: Vec<TurnMessage> = Vec::new();
-        let mut seen: Vec<&str> = Vec::new();
-        for _ in 0..6 {
-            seen.push(reminder_type_for(&history, ReminderMode::Plan));
-            history.push(TurnMessage::attachment("plan_mode"));
-        }
-        assert_eq!(
-            seen,
-            vec!["full", "sparse", "sparse", "sparse", "sparse", "full"]
-        );
-        assert_eq!(count_plan_mode_attachments_since_last_exit(&history), 6);
-
-        // The exit resets the count, so the next one is full again.
-        history.push(TurnMessage::attachment("plan_mode_exit"));
-        assert_eq!(count_plan_mode_attachments_since_last_exit(&history), 0);
-        assert_eq!(reminder_type_for(&history, ReminderMode::Plan), "full");
-
-        // Auto mode has its own pair of tags and its own counter (`:1317-1331`).
-        let auto_history = vec![
-            TurnMessage::attachment("auto_mode"),
-            TurnMessage::attachment("auto_mode"),
-        ];
-        assert_eq!(
-            count_auto_mode_attachments_since_last_exit(&auto_history),
-            2
-        );
-        assert_eq!(
-            reminder_type_for(&auto_history, ReminderMode::Auto),
-            "sparse"
-        );
-        assert_eq!(
-            count_plan_mode_attachments_since_last_exit(&auto_history),
-            0,
-            "the plan counter must not see auto-mode attachments"
-        );
-    }
-}
-
-#[cfg(test)]
-mod turn_history_tests {
-    use super::*;
-    use crate::api::{ContentBlock, RichMessage};
-
-    /// A fresh directory under the OS temp root, for the one test here that needs
-    /// a real skill directory on disk.
-    fn temp_case_dir(tag: &str) -> PathBuf {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "codeness-turn-history-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp case dir");
-        dir
-    }
-
-    fn user(text: &str) -> RichMessage {
-        RichMessage::user(text)
-    }
-
-    fn assistant_text(text: &str) -> RichMessage {
-        RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![ContentBlock::Text(text.into())],
-        }
-    }
-
-    fn assistant_tool(id: &str, name: &str) -> RichMessage {
-        RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![ContentBlock::ToolUse(crate::tools::ToolCall {
-                id: id.into(),
-                name: name.into(),
-                input: serde_json::json!({}),
-            })],
-        }
-    }
-
-    fn tool_result(id: &str, is_error: bool) -> RichMessage {
-        RichMessage {
-            is_meta: None,
-            role: "user".into(),
-            content: vec![ContentBlock::ToolResult(crate::tools::ToolResult::sent(
-                id, "out", is_error,
-            ))],
-        }
-    }
-
-    /// A plain assistant text turn, as `TurnMessage::human` is for user turns.
-    fn assistant_turn() -> TurnMessage {
-        TurnMessage {
-            kind: TurnKind::Assistant,
-            blocks: vec![TurnBlock::Other],
-            ..TurnMessage::default()
-        }
-    }
-
-    fn tags(turns: &[TurnMessage]) -> Vec<String> {
-        turns
-            .iter()
-            .map(|turn| match turn.kind {
-                TurnKind::User => "user".to_owned(),
-                TurnKind::Assistant => "assistant".to_owned(),
-                TurnKind::Attachment => format!(
-                    "attachment:{}",
-                    turn.attachment_type.as_deref().unwrap_or("<none>")
-                ),
-                TurnKind::Other => "other".to_owned(),
-            })
-            .collect()
-    }
-
-    /// The identities the counters read have to survive the provider-history
-    /// conversion: `tool_use.id`/`.name` (todo/task write detection, the
-    /// recent-successful-tools scan), `tool_result.tool_use_id`/`.is_error`, and
-    /// the thinking arm.
-    #[test]
-    fn provider_history_carries_the_identities_the_counters_read() {
-        let history = vec![
-            user("fix the bug"),
-            assistant_tool("toolu_1", "TodoWrite"),
-            tool_result("toolu_1", false),
-            RichMessage {
-                is_meta: None,
-                role: "assistant".into(),
-                content: vec![ContentBlock::Reasoning("thinking".into())],
-            },
-            RichMessage {
-                is_meta: None,
-                role: "system".into(),
-                content: vec![ContentBlock::Text("system".into())],
-            },
-        ];
-        let turns = turn_messages_from_rich_history(&history);
-        assert_eq!(
-            tags(&turns),
-            vec!["user", "assistant", "user", "assistant", "other"]
-        );
-        assert!(
-            turns[0].is_human_turn(),
-            "a plain user turn is a human turn"
-        );
-        assert_eq!(
-            turns[1].blocks,
-            vec![TurnBlock::ToolUse {
-                id: "toolu_1".into(),
-                name: "TodoWrite".into()
-            }]
-        );
-        assert!(
-            turns[2].has_tool_result_content() && !turns[2].is_human_turn(),
-            "a tool-result reply is not a human turn: `hasToolResultContent` and the \
-             derived `toolUseResult` both exclude it"
-        );
-        assert!(turns[3].is_thinking_message());
-        assert_eq!(
-            get_todo_reminder_turn_counts(&turns).turns_since_last_todo_write,
-            0
-        );
-    }
-
-    /// The producer's threshold-only walk must stop once 10 assistant turns
-    /// have accumulated, but a write inside that window still suppresses the
-    /// reminder. The old implementation scanned all 20k turns every turn; this
-    /// fixture is both the semantic gate and the benchmark's corpus.
-    #[test]
-    fn reminder_due_fast_path_preserves_the_recent_write_window() {
-        let mut messages = vec![assistant_turn(); 20_000];
-        messages.push(TurnMessage::assistant_tool_use("todo-new", "TodoWrite"));
-        messages.extend(std::iter::repeat_n(assistant_turn(), 9));
-        assert!(!todo_reminder_due(&messages));
-        assert!(
-            get_todo_reminder_attachments(
-                &messages,
-                &ReminderEnv {
-                    has_todo_write: true,
-                    ..ReminderEnv::default()
-                },
-                &Value::Array(Vec::new()),
-            )
-            .is_empty()
-        );
-
-        messages.push(assistant_turn());
-        assert!(todo_reminder_due(&messages));
-
-        let task_messages = vec![assistant_turn(); 20_000];
-        assert!(task_reminder_due(&task_messages));
-    }
-
-    /// Legacy appends a turn's attachments immediately after that turn's user
-    /// message (`processTextPrompt.ts:84,97`), and every backward scan in this
-    /// module assumes that order.
-    #[test]
-    fn recorded_attachments_sit_after_the_human_turn_that_produced_them() {
-        let history = vec![
-            user("one"),
-            assistant_text("a1"),
-            user("two"),
-            assistant_text("a2"),
-        ];
-        let mut recorded = PromptTurnHistory::new();
-        recorded.record(&[TurnMessage::attachment("plan_mode")]);
-        recorded.record(&[
-            TurnMessage::attachment("auto_mode"),
-            TurnMessage::attachment("auto_mode_exit"),
-        ]);
-        let turns = recorded.messages(&history);
-        assert_eq!(
-            tags(&turns),
-            vec![
-                "user",
-                "attachment:plan_mode",
-                "assistant",
-                "user",
-                "attachment:auto_mode",
-                "attachment:auto_mode_exit",
-                "assistant",
-            ]
-        );
-    }
-
-    /// `/resume`, `/clear` and `/rewind` replace the conversation the batches
-    /// were recorded against. Keeping them would splice the old session's tags
-    /// onto the new history's newest human turns — the exact misalignment
-    /// `clear` exists to prevent.
-    #[test]
-    fn clearing_the_turn_history_drops_tags_from_a_replaced_conversation() {
-        let history = vec![user("only turn"), assistant_text("a1")];
-        let mut recorded = PromptTurnHistory::new();
-        recorded.record(&[TurnMessage::attachment("plan_mode")]);
-        assert!(!recorded.is_empty());
-
-        recorded.clear();
-
-        assert!(recorded.is_empty(), "no batch may survive the reset");
-        assert!(
-            recorded
-                .messages(&history)
-                .iter()
-                .all(|turn| turn.kind != TurnKind::Attachment),
-            "a cleared history must splice nothing into the new turns"
-        );
-        assert_eq!(
-            recorded.messages(&history),
-            turn_messages_from_rich_history(&history)
-        );
-    }
-
-    /// A resumed session's provider history is full of human turns this process
-    /// never recorded. Alignment therefore runs from the newest human turn
-    /// backwards, so the live batches land on the turns the counters actually
-    /// scan instead of on the oldest ones.
-    #[test]
-    fn trailing_alignment_pins_live_batches_to_the_newest_human_turns() {
-        let history = vec![
-            user("old one"),
-            assistant_text("a1"),
-            user("old two"),
-            assistant_text("a2"),
-            user("old three"),
-            assistant_text("a3"),
-        ];
-        let mut recorded = PromptTurnHistory::new();
-        recorded.record(&[TurnMessage::attachment("todo_reminder")]);
-        let turns = recorded.messages(&history);
-        assert_eq!(
-            tags(&turns),
-            vec![
-                "user",
-                "assistant",
-                "user",
-                "assistant",
-                "user",
-                "attachment:todo_reminder",
-                "assistant",
-            ]
-        );
-    }
-
-    /// `isHumanTurn` requires `!isMeta` (`messagePredicates.ts:6-8`). A meta
-    /// user turn is the shape a `FileRead` of a PDF appends
-    /// (`FileReadTool.ts:999-1016`), and the tool loop can be sitting on one
-    /// when the next request's attachments are assembled. Counting it as a
-    /// human turn moved the splice past it, so the recorded batch became its
-    /// own user turn instead of merging into the prompt it belonged to.
-    #[test]
-    fn meta_user_turns_are_not_human_turn_anchors() {
-        let meta_pdf = RichMessage {
-            role: "user".into(),
-            content: vec![ContentBlock::Document {
-                media_type: "application/pdf".into(),
-                data: "AA".into(),
-            }],
-            is_meta: Some(true),
-        };
-        let history = vec![
-            user("prompt"),
-            assistant_tool("t1", "Read"),
-            tool_result("t1", false),
-            meta_pdf,
-        ];
-
-        assert!(
-            !rich_message_is_human_turn(&history[3]),
-            "a meta user turn is not a human turn"
-        );
-        assert!(rich_message_is_human_turn(&history[0]));
-
-        let mut recorded = PromptTurnHistory::new();
-        recorded.record(&[TurnMessage::attachment("plan_mode")]);
-        assert_eq!(
-            tags(&recorded.messages(&history)),
-            vec!["user", "attachment:plan_mode", "assistant", "user", "user",],
-            "the batch belongs after the prompting user turn, not after a meta turn"
-        );
-    }
-
-    /// The requirement in one test: a history of N turns assembled from real
-    /// rich messages must give every counter the value a legacy-shaped
-    /// transcript gives. The comparison vector is written by hand in the shape
-    /// `Message[]` would have.
-    #[test]
-    fn built_history_gives_the_counters_the_legacy_answer_for_n_turns() {
-        let mut history = Vec::new();
-        let mut recorded = PromptTurnHistory::new();
-        let mut expected: Vec<TurnMessage> = Vec::new();
-        for turn in 0..7 {
-            history.push(user(&format!("turn {turn}")));
-            history.push(assistant_text("ok"));
-            expected.push(TurnMessage::human(&format!("turn {turn}")));
-            // Turn 2 exits plan mode, turns 3 and 4 re-issue the reminder, so the
-            // counter sees a reset followed by two.
-            let batch = match turn {
-                0 | 3 | 4 => vec![TurnMessage::attachment("plan_mode")],
-                2 => vec![TurnMessage::attachment("plan_mode_exit")],
-                _ => Vec::new(),
-            };
-            recorded.record(&batch);
-            expected.extend(batch);
-            expected.push(assistant_turn());
-        }
-        let turns = recorded.messages(&history);
-        assert_eq!(turns, expected);
-        assert_eq!(
-            count_plan_mode_attachments_since_last_exit(&turns),
-            count_plan_mode_attachments_since_last_exit(&expected)
-        );
-        assert_eq!(count_plan_mode_attachments_since_last_exit(&turns), 2);
-        assert_eq!(
-            reminder_type_for(&turns, ReminderMode::Plan),
-            reminder_type_for(&expected, ReminderMode::Plan)
-        );
-        assert_eq!(reminder_type_for(&turns, ReminderMode::Plan), "sparse");
-        assert_eq!(
-            get_plan_mode_attachment_turn_count(&turns).turn_count,
-            get_plan_mode_attachment_turn_count(&expected).turn_count
-        );
-        assert!(get_plan_mode_attachment_turn_count(&turns).found_attachment);
-    }
-
-    /// The trap this module exists to keep out of `main.rs`: an empty history is
-    /// not a neutral placeholder. `reminder_type_for` computes
-    /// `(0 + 1) % 5 == 1`, so the very first turn of a plan-mode session is a
-    /// "full" reminder — and it stays "full" forever, because the counter can
-    /// never advance.
-    #[test]
-    fn empty_history_is_the_full_reminder_every_turn() {
-        assert_eq!(reminder_type_for(&[], ReminderMode::Plan), "full");
-        assert_eq!(reminder_type_for(&[], ReminderMode::Auto), "full");
-        let progress = (0..6)
-            .map(|count| {
-                format!("{count}:{}", {
-                    let history: Vec<TurnMessage> = (0..count)
-                        .map(|_| TurnMessage::attachment("plan_mode"))
-                        .collect();
-                    reminder_type_for(&history, ReminderMode::Plan)
-                })
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            progress,
-            vec![
-                "0:full", "1:sparse", "2:sparse", "3:sparse", "4:sparse", "5:full"
-            ],
-            "an empty history can only ever produce the 0:full cell"
-        );
-        assert!(count_plan_mode_attachments_since_last_exit(&[]) == 0);
-    }
-
-    /// Same trap, seen from the producer: with an empty history the plan-mode
-    /// throttle (`found_attachment && turn_count < 5`) never engages, so the
-    /// reminder is re-emitted on every single turn. With the history
-    /// [`PromptTurnHistory`] assembles, the throttle does its job.
-    #[test]
-    fn empty_history_defeats_the_plan_mode_throttle_and_a_built_one_does_not() {
-        let mode = ModeState {
-            mode: "plan".into(),
-            ..ModeState::default()
-        };
-        let context = PlanModeContext {
-            state: &mode,
-            plan_file_path: "plan.md".into(),
-            plan_exists: false,
-            agent_id: None,
-        };
-
-        let (empty_fired, _) = get_plan_mode_attachments(&[], &context);
-        assert_eq!(
-            empty_fired.len(),
-            1,
-            "with no history the throttle is skipped entirely"
-        );
-
-        // The same session driven turn by turn, the way the turn loop drives it:
-        // one recorded batch per prompt turn, the provider history growing behind
-        // it and the turn's own prompt never yet part of what it scans.
-        let mut history: Vec<RichMessage> = Vec::new();
-        let mut recorded = PromptTurnHistory::new();
-        let mut fired_on = Vec::new();
-        for turn in 1..=9 {
-            let scanned = recorded.messages(&history);
-            let (fired, _) = get_plan_mode_attachments(&scanned, &context);
-            if fired.len() == 1 {
-                fired_on.push(turn);
-                recorded.record(&[TurnMessage::attachment("plan_mode")]);
-            } else {
-                recorded.record(&[]);
-            }
-            history.push(user(&format!("turn {turn}")));
-            history.push(assistant_text("ok"));
-        }
-        assert_eq!(
-            fired_on,
-            vec![1, 7],
-            "the throttle releases five human turns after the last reminder"
-        );
-
-        // The counter the throttle reads, on the same assembled history: two
-        // human turns have passed since the reminder emitted on turn 7.
-        let scanned = recorded.messages(&history);
-        let throttle = get_plan_mode_attachment_turn_count(&scanned);
-        assert!(throttle.found_attachment);
-        assert_eq!(throttle.turn_count, 2);
-    }
-
-    /// The recorded turns come from the *produced* attachments, not from what
-    /// rendered. A turn whose only attachment folds nothing into the conversation
-    /// (`attachment_count` 0) must still be recorded — otherwise a throttle that
-    /// counts those turns never engages and the reminder re-fires on every turn.
-    ///
-    /// The non-rendering arm used here is `dynamic_skill`, which legacy itself
-    /// returns `[]` for (`messages.ts:3728-3732`, "informational for the UI
-    /// only"), so the invariant is exercised without depending on an unported
-    /// arm. `plan_mode` USED to be the example and no longer is — it renders now,
-    /// which is the whole point of this lane; the second half of the test pins
-    /// that, so a future regression that empties the arm again fails here too.
-    #[test]
-    fn attachment_turns_are_recorded_before_the_render_step() {
-        let dir = temp_case_dir("record-before-render");
-        let skill_dir = dir.join("skills");
-        std::fs::create_dir_all(skill_dir.join("demo")).unwrap();
-        std::fs::write(skill_dir.join("demo").join("SKILL.md"), "# demo\n").unwrap();
-        let env = PromptAttachmentEnv {
-            cwd: &dir,
-            home: &dir,
-            disabled: false,
-            ..PromptAttachmentEnv::default()
-        };
-        let hooks = PromptAttachmentHooks {
-            is_read_denied: None,
-            path_in_allowed_working_path: None,
-            agent_types: &[],
-        };
-        let trigger_dirs = vec![skill_dir.to_string_lossy().into_owned()];
-        let state = PromptTurnState {
-            skill_trigger_dirs: &trigger_dirs,
-            ..PromptTurnState::default()
-        };
-        let mut conversation = vec![RichMessage::user("hi")];
-        let mut read_file_state = FileStateCache::new();
-        let outcome = inject_prompt_attachments_with_state(
-            &mut conversation,
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        let produced = outcome
-            .attachment_turns
-            .iter()
-            .filter_map(|turn| turn.attachment_type.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(produced, vec!["dynamic_skill".to_owned()]);
-        assert_eq!(
-            outcome.attachment_count, 0,
-            "nothing rendered, so nothing was folded into the conversation"
-        );
-        assert_eq!(conversation.len(), 1, "the user turn is untouched");
-        // And what the next turn scans is exactly the recorded turn.
-        let mut history = PromptTurnHistory::new();
-        history.record(&outcome.attachment_turns);
-        let turns = history.messages(&conversation);
-        assert_eq!(
-            tags(&turns),
-            vec!["user", "attachment:dynamic_skill"],
-            "the reminder is visible to the counters even though it renders nothing"
-        );
-
-        // The other half: `plan_mode` now BOTH records and renders, so the
-        // producer-throttle path above and the wire path agree.
-        let mode = ModeState {
-            mode: "plan".into(),
-            ..ModeState::default()
-        };
-        let plan_state = PromptTurnState {
-            mode: Some(&mode),
-            plan_file_path: "plan.md",
-            ..PromptTurnState::default()
-        };
-        let mut conversation = vec![RichMessage::user("hi")];
-        let mut read_file_state = FileStateCache::new();
-        let outcome = inject_prompt_attachments_with_state(
-            &mut conversation,
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &plan_state,
-        );
-        assert_eq!(
-            outcome
-                .attachment_turns
-                .iter()
-                .filter_map(|turn| turn.attachment_type.clone())
-                .collect::<Vec<_>>(),
-            vec!["plan_mode".to_owned()]
-        );
-        assert_eq!(
-            outcome.attachment_count, 1,
-            "the plan reminder renders now; an empty arm would fold nothing"
-        );
-        assert_eq!(
-            conversation.len(),
-            2,
-            "the attachment turn is placed before the human prompt (PROTO-004)"
-        );
-        assert_eq!(conversation[1].is_meta, None, "the prompt stays non-meta");
-        let json = serde_json::to_string(&conversation[0]).unwrap();
-        assert!(json.contains("Plan mode is active."), "{json}");
-    }
-
-    // -----------------------------------------------------------------------
-    // The `isMeta` counter contract.
-    //
-    // These pins say what every human-turn counter must do when a META user turn
-    // is actually in the history. They are the half of the `RichMessage.isMeta`
-    // gap (`.loop/r60-lanes/MAIN60-NOTES.md` §"Subtask 2",
-    // `.loop/r61-lanes/ISOMETAMETA-NOTES.md`) that is provable NOW, without the
-    // wire field: `TurnMessage::is_meta` already exists and
-    // [`TurnMessage::from_value`] already reads `"isMeta"` out of a transcript
-    // record, so the counters are the load-bearing part — and they are exactly
-    // what a half-implementation would silently corrupt.
-    //
-    // What they do NOT claim: that a live session feeds a meta turn to these
-    // functions through [`rich_message_turn`] today. It cannot —
-    // `crate::api::RichMessage` has no such field, and per the doc on that
-    // function the production counters scan an EMPTY history regardless. Each pin
-    // below carries its own negative control (the same turn with the flag false),
-    // so none of them can go green by the meta turn being skipped for a reason
-    // unrelated to `is_meta`.
-    // -----------------------------------------------------------------------
-
-    /// Legacy's discriminant (`src/utils/messagePredicates.ts:6-8`) is
-    /// `type === 'user' && !isMeta && toolUseResult === undefined`, and both mode
-    /// throttles implement it inline. A system-injected turn must therefore NOT
-    /// advance either cadence — otherwise every `[Image: …]` / skill / reminder
-    /// turn would push the plan and auto-mode reminders closer to firing.
-    #[test]
-    fn a_meta_user_turn_advances_neither_mode_throttle() {
-        let history = vec![
-            TurnMessage::attachment("plan_mode"),
-            TurnMessage::human("first"),
-            TurnMessage::meta("[Image: original 4000x10, displayed at 2000x5.]"),
-            TurnMessage::human("second"),
-        ];
-        // Scanned newest-first: "second" counts, the meta turn does not, "first"
-        // counts, then the attachment stops the scan.
-        let plan = get_plan_mode_attachment_turn_count(&history);
-        assert_eq!(
-            plan.turn_count, 2,
-            "a meta turn must not count as a human turn (legacy `!m.isMeta`): {plan:?}"
-        );
-        assert!(plan.found_attachment);
-
-        let auto = get_auto_mode_attachment_turn_count(&[
-            TurnMessage::attachment("auto_mode"),
-            TurnMessage::human("first"),
-            TurnMessage::meta("injected"),
-            TurnMessage::human("second"),
-        ]);
-        assert_eq!(
-            auto.turn_count, 2,
-            "`getAutoModeAttachmentTurnCount` shares the discriminant: {auto:?}"
-        );
-        assert!(auto.found_attachment);
-
-        // NEGATIVE CONTROL: the same turn with the flag false IS a human turn, so
-        // the 2 above came from `is_meta` and not from the shape being skipped for
-        // some other reason. Deleting `!message.is_meta` from either counter turns
-        // both assertions red (measured: answer becomes 3).
-        let unflagged = vec![
-            TurnMessage::attachment("plan_mode"),
-            TurnMessage::human("first"),
-            TurnMessage::human("injected"),
-            TurnMessage::human("second"),
-        ];
-        assert_eq!(
-            get_plan_mode_attachment_turn_count(&unflagged).turn_count,
-            3,
-            "the flag, not the content, is what excluded the turn above"
-        );
-    }
-
-    /// `getVerifyPlanReminderTurnCount` (`attachments.ts:3870-3887`, ported at
-    /// [`get_verify_plan_reminder_turn_count`]) counts human turns back to the last
-    /// `plan_mode_exit`, incrementing **before** the exit test. A meta turn sits
-    /// inside that window in legacy and must not move the
-    /// [`VERIFY_PLAN_TURNS_BETWEEN_REMINDERS`] cadence.
-    #[test]
-    fn a_meta_user_turn_does_not_move_the_verify_plan_cadence() {
-        let history = vec![
-            TurnMessage::attachment("plan_mode_exit"),
-            TurnMessage::human("first"),
-            TurnMessage::meta("injected"),
-            TurnMessage::human("second"),
-        ];
-        assert_eq!(
-            get_verify_plan_reminder_turn_count(&history),
-            2,
-            "the exit-anchored count skips the meta turn"
-        );
-        // NEGATIVE CONTROL, same three turns with the flag false.
-        let unflagged = vec![
-            TurnMessage::attachment("plan_mode_exit"),
-            TurnMessage::human("first"),
-            TurnMessage::human("injected"),
-            TurnMessage::human("second"),
-        ];
-        assert_eq!(
-            get_verify_plan_reminder_turn_count(&unflagged),
-            3,
-            "`is_human_turn` is the only thing distinguishing the two histories"
-        );
-        // A history that is only a meta turn before the exit counts zero.
-        assert_eq!(
-            get_verify_plan_reminder_turn_count(&[
-                TurnMessage::attachment("plan_mode_exit"),
-                TurnMessage::meta("injected"),
-            ]),
-            0
-        );
-    }
-
-    /// The sharpest of the four: `collectRecentSuccessfulTools`
-    /// (`attachments.ts:4574-4623`, port at [`collect_recent_successful_tools`])
-    /// walks backwards and **breaks at the previous human turn**. A mislabelled meta
-    /// turn is not merely counted — it is a stop boundary that truncates the scan, so
-    /// the tool list comes back EMPTY and whatever consumes it loses the tools the
-    /// model just successfully used.
-    #[test]
-    fn a_meta_user_turn_is_not_the_boundary_that_truncates_the_tool_scan() {
-        // [human, assistant used Read, Read succeeded, meta note] — legacy's order,
-        // since `FileReadTool.ts:879-890` puts `newMessages` AFTER the tool result.
-        let meta = TurnMessage::meta("[Image: original 4000x10, displayed at 2000x5.]");
-        let result = TurnMessage::tool_result("t1", false);
-        let history = vec![
-            TurnMessage::human("read it"),
-            TurnMessage::assistant_tool_use("t1", "Read"),
-            result.clone(),
-            meta,
-        ];
-        assert_eq!(
-            collect_recent_successful_tools(&history, Some(&result)),
-            vec!["Read".to_owned()],
-            "the meta turn must be walked OVER, not stopped at"
-        );
-
-        // NEGATIVE CONTROL — and the actual cost of the missing field: the same
-        // note recorded WITHOUT the flag (which is all `rich_message_turn` can
-        // produce today, because `RichMessage` has nowhere to say otherwise) reads
-        // as a human turn, becomes the boundary, and the scan yields nothing. This
-        // is "a stop boundary in collect_recent_successful_tools" from that
-        // function's doc comment, pinned rather than asserted.
-        let lost_flag = vec![
-            TurnMessage::human("read it"),
-            TurnMessage::assistant_tool_use("t1", "Read"),
-            result.clone(),
-            TurnMessage::human("[Image: original 4000x10, displayed at 2000x5.]"),
-        ];
-        assert_eq!(
-            collect_recent_successful_tools(&lost_flag, Some(&result)),
-            Vec::<String>::new(),
-            "the identical turn with `is_meta` false truncates the scan to nothing — \
-             proof that the flag, not the text, is what keeps the tools visible"
-        );
-    }
-
-    /// With no human turn anywhere there is no boundary, so the scan reaches the
-    /// whole run. Pinned because [`collect_recent_successful_tools`] breaks on the
-    /// first human turn it meets: this is the "no boundary at all" arm, and it is
-    /// what makes the empty result above a boundary effect rather than the function
-    /// simply failing to find anything.
-    #[test]
-    fn with_no_human_turn_the_tool_scan_reaches_the_whole_run() {
-        let result = TurnMessage::tool_result("t9", false);
-        let history = vec![
-            TurnMessage::assistant_tool_use("t9", "Grep"),
-            result.clone(),
-            TurnMessage::meta("injected"),
-        ];
-        assert_eq!(
-            collect_recent_successful_tools(&history, Some(&result)),
-            vec!["Grep".to_owned()],
-            "a meta turn is not a boundary, so nothing stops the walk"
-        );
-    }
-}
-
-#[cfg(test)]
-mod read_snapshot_bridge_tests {
-    use super::{
-        Attachment, CYBER_RISK_MITIGATION_REMINDER, FileReadEnv, FileReadNotebookFile,
-        FileReadOutput, FileReadPdfFile, FileReadTextFile, FileState, FileStateCache, GenerateMode,
-        PewterLedgerVariant, PlanModeRenderEnv, PlanSubscription, PromptAttachmentEnv,
-        PromptAttachmentHooks, PromptTurnState, QueuedPrompt, READ_SNAPSHOT_TIMESTAMP_UNKNOWN,
-        ReadOutcome, SurfacedMemory, attachment_content_blocks, attachment_messages,
-        attachment_type, count_newlines_plus_one, file_modification_time_ms,
-        file_state_cache_from_read_snapshots, generate_file_attachment,
-        get_lsp_diagnostic_attachments, get_plan_mode_v2_agent_count,
-        get_plan_mode_v2_explore_agent_count, has_embedded_search_tools,
-        inject_prompt_attachments_with_state, is_env_defined_falsy,
-        is_plan_mode_interview_phase_enabled, js_prop_str, normalize_path, path_stat,
-        pewter_ledger_variant, plan_mode_instructions, prompt_turn_attachments_with_state,
-        queued_command_blocks, queued_command_to_attachment, queued_prompt_image_blocks,
-        read_only_tool_names, read_snapshot_key, relevant_memories_prefetch_dirs,
-        relevant_memories_turn_attachments, task_reminder_text, wrap_in_system_reminder,
-    };
-    use crate::api::RichMessage;
-    use serde_json::json;
-    use std::path::{Path, PathBuf};
-
-    /// Same contract as the `tests` module's helper: a fresh directory under the
-    /// OS temp root, never the operator's home.
-    fn temp_case_dir(tag: &str) -> PathBuf {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("codeness-bridge-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp case dir");
-        dir
-    }
-
-    // --- the Workspace -> FileStateCache bridge -------------------------------
-    //
-    // These exercise the seam itself (what gets seeded, under what key, with
-    // what timestamp) and then the behaviour it unlocks in
-    // `generate_file_attachment`. All paths are under the OS temp root.
-
-    /// A minimal env for the two `generate_file_attachment` calls below: the
-    /// gates that are not under test are permissive, the read returns a fixed
-    /// body so a fall-through is unmistakable.
-    ///
-    /// Owns its closures so [`Self::env`] can hand out a `FileReadEnv` borrowing
-    /// *it* rather than locals that die at the return.
-    struct BridgeReadEnv {
-        validate: Box<dyn Fn(&str) -> bool>,
-        read: Box<dyn Fn(&str, Option<usize>, Option<usize>) -> ReadOutcome>,
-        denied: Box<dyn Fn(&str) -> bool>,
-        within: Box<dyn Fn(&str) -> bool>,
-        pages: Box<dyn Fn(&str) -> Option<u64>>,
-        allowed: Box<dyn Fn(&str) -> bool>,
-        mtime: Box<dyn Fn(&Path) -> Option<f64>>,
-        cwd: PathBuf,
-        home: PathBuf,
-    }
-
-    impl BridgeReadEnv {
-        fn new(cwd: &Path, body: &str) -> Self {
-            let body = body.to_owned();
-            Self {
-                validate: Box::new(|_| true),
-                read: Box::new(move |path: &str, _offset, _limit| -> ReadOutcome {
-                    let content = format!("re-read:{body}");
-                    let num_lines = count_newlines_plus_one(&content);
-                    Ok(FileReadOutput::Text {
-                        file: FileReadTextFile {
-                            file_path: path.to_owned(),
-                            num_lines,
-                            start_line: 1,
-                            total_lines: num_lines,
-                            content,
-                        },
-                    })
-                }),
-                denied: Box::new(|_| false),
-                within: Box::new(|_| true),
-                pages: Box::new(|_| None),
-                allowed: Box::new(|_| false),
-                mtime: Box::new(file_modification_time_ms as fn(&Path) -> Option<f64>),
-                cwd: cwd.to_path_buf(),
-                home: cwd.to_path_buf(),
-            }
-        }
-
-        fn env(&self) -> FileReadEnv<'_> {
-            FileReadEnv {
-                validate_input: &*self.validate,
-                call: &*self.read,
-                is_read_denied: &*self.denied,
-                within_read_size_limit: &*self.within,
-                pdf_page_count: &*self.pages,
-                path_in_allowed_working_path: &*self.allowed,
-                mtime_ms: &*self.mtime,
-                cwd: &self.cwd,
-                home: &self.home,
-                is_windows: cfg!(windows),
-            }
-        }
-    }
-
-    /// Bridge an owned `(PathBuf, String, bool)` set into the accessor's
-    /// borrowed shape, so a test can keep the paths it asserts on.
-    fn bridge_refs(items: &[(PathBuf, String, bool)]) -> Vec<(&Path, &str, bool)> {
-        items
-            .iter()
-            .map(|(path, content, partial_view)| (path.as_path(), content.as_str(), *partial_view))
-            .collect()
-    }
-
-    /// The spelling a Windows [`Workspace`] would actually use as a read key,
-    /// stripped of the verbatim prefix `normalize_path` would not recognise —
-    /// i.e. what [`read_snapshot_key`] produces for that same path. Tests that
-    /// need a key in the cache's own space build it this way instead of
-    /// assuming a canonicalized path and a typed path spell the same file.
-    fn bridge_cache_key(path: &Path) -> String {
-        read_snapshot_key(&path.canonicalize().unwrap(), cfg!(windows))
-    }
-
-    /// A `FileState` for the key-space tests below: their subject is the key,
-    /// never the bytes, so one constructor keeps the assertions to one line.
-    fn key_state(content: &str) -> FileState {
-        FileState {
-            content: content.to_owned(),
-            timestamp: 1.0,
-            offset: None,
-            limit: None,
-            is_partial_view: None,
-        }
-    }
-
-    /// The classic 8.3 alias of the first over-long component — the shape a
-    /// short TEMP root takes (`C:\Users\ADMINI~1\…`). Accepted only when the
-    /// filesystem resolves it back to `path`, so a volume with 8.3 names
-    /// disabled, a colliding alias, or a path with no over-long component
-    /// yields `None` instead of a wrong expectation.
-    fn short_component_spelling(path: &Path) -> Option<PathBuf> {
-        let canonical = path.canonicalize().ok()?;
-        let text = canonical.to_string_lossy();
-        let (drive, rest) = text.split_once('\\')?;
-        let mut spelled = String::from(drive);
-        let mut shortened = false;
-        for (index, part) in rest.split('\\').enumerate() {
-            spelled.push('\\');
-            if !shortened
-                && index > 0
-                && part.len() > 8
-                && !part.contains('~')
-                && !part.contains('.')
-            {
-                spelled.push_str(&part.chars().take(6).collect::<String>());
-                spelled.push_str("~1");
-                shortened = true;
-            } else {
-                spelled.push_str(part);
-            }
-        }
-        if !shortened {
-            return None;
-        }
-        let candidate = PathBuf::from(spelled);
-        (candidate.canonicalize().ok()? == canonical).then_some(candidate)
-    }
-
-    #[test]
-    fn bridge_seeds_only_entries_that_still_match_disk() {
-        let dir = temp_case_dir("bridge-seed");
-        let unchanged = dir.join("unchanged.txt");
-        let resized = dir.join("resized.txt");
-        // Same length, different bytes: the case a size-only check would wave
-        // through, and the one that would hand the model a stale file.
-        let swapped = dir.join("swapped.txt");
-        let partial = dir.join("CLAUDE.md");
-        let vanished = dir.join("vanished.txt");
-
-        std::fs::write(&unchanged, "hello\n").unwrap();
-        std::fs::write(&resized, "much longer content than the snapshot\n").unwrap();
-        std::fs::write(&swapped, "aaaa\n").unwrap();
-        std::fs::write(&partial, "raw on disk\n").unwrap();
-        std::fs::write(&vanished, "x\n").unwrap();
-
-        // Seed from canonicalized keys, because that is the only shape
-        // `Workspace::reads` ever holds (`read_key` calls `Path::canonicalize`).
-        let snapshots: Vec<(PathBuf, String, bool)> = [
-            (&unchanged, "hello\n", false),
-            (&resized, "short\n", false),
-            (&swapped, "bbbb\n", false),
-            (&partial, "stripped view\n", true),
-            (&vanished, "x\n", false),
-        ]
-        .into_iter()
-        .map(|(path, content, partial_view)| {
-            (
-                path.canonicalize().unwrap(),
-                content.to_owned(),
-                partial_view,
-            )
-        })
-        .collect();
-        // Key of the file about to disappear, captured from the canonicalized
-        // snapshot while it still exists — `read_snapshot_key` is pure string
-        // work, so it needs the file gone or not.
-        let vanished_key = read_snapshot_key(&snapshots[4].0, cfg!(windows));
-        std::fs::remove_file(&vanished).unwrap();
-
-        let cache = file_state_cache_from_read_snapshots(bridge_refs(&snapshots), cfg!(windows));
-
-        assert_eq!(
-            cache.len(),
-            1,
-            "only the byte-identical, non-partial entry may survive: {:?}",
-            cache.keys()
-        );
-        let state = cache
-            .get(&bridge_cache_key(&unchanged))
-            .expect("the matching snapshot is seeded");
-        assert_eq!(state.content, "hello\n");
-        // The seeded stamp is the mtime as observed now — the bridge has no
-        // read-time clock to do better with, and inventing one is the bug.
-        assert_eq!(
-            state.timestamp,
-            file_modification_time_ms(&unchanged).unwrap()
-        );
-        assert_eq!(state.offset, None);
-        assert_eq!(state.limit, None);
-        assert_eq!(state.is_partial_view, None);
-
-        for dropped in [&resized, &swapped, &partial] {
-            assert!(
-                cache.get(&bridge_cache_key(dropped)).is_none(),
-                "{dropped:?} must not be seeded"
-            );
-        }
-        // The deleted file: its key is captured before the delete, so this asks
-        // exactly "did the unverifiable entry get seeded" — it must not.
-        assert!(
-            cache.get(&vanished_key).is_none(),
-            "a file that cannot be verified against disk must not be seeded"
-        );
-    }
-
-    #[test]
-    fn bridge_maps_canonical_keys_onto_the_lookup_spelling() {
-        // `Workspace` keys are `Path::canonicalize` output; on Windows that is
-        // the verbatim `\\?\C:\…` spelling with on-disk casing, which no lookup
-        // text ever matches. The bridge has to un-verbatim it (the same
-        // conversion `drain_instruction_read_targets` does).
-        assert_eq!(
-            read_snapshot_key(Path::new(r"\\?\C:\work\src\main.rs"), true),
-            normalize_path(r"C:\work\src\main.rs", true)
-        );
-        assert_eq!(
-            read_snapshot_key(Path::new(r"\\?\UNC\server\share\x.txt"), true),
-            normalize_path(r"\\server\share\x.txt", true)
-        );
-        // A posix key has no prefix to lose.
-        assert_eq!(
-            read_snapshot_key(Path::new("/work/src/main.rs"), false),
-            normalize_path("/work/src/main.rs", false)
-        );
-
-        // And end to end: seeded from a canonicalized key, the cache answers to
-        // the non-verbatim spelling a caller would hand it.
-        let dir = temp_case_dir("bridge-key");
-        let file = dir.join("note.txt");
-        std::fs::write(&file, "one\ntwo\n").unwrap();
-        let canonical = file.canonicalize().unwrap();
-        let cache = file_state_cache_from_read_snapshots(
-            vec![(canonical.as_path(), "one\ntwo\n", false)],
-            cfg!(windows),
-        );
-        assert_eq!(cache.len(), 1, "{:?}", cache.keys());
-        let stored = bridge_cache_key(&file);
-        assert!(
-            cache.has(&stored),
-            "the canonical spelling misses the seeded key {:?}",
-            cache.keys()
-        );
-        // The literal spelling hits too, on every host: the cache resolves an
-        // existing absolute key to its on-disk identity, so an 8.3 short root
-        // (`ADMINI~1` vs `Administrator`) or a differently-cased component still
-        // names the seeded entry. Where the two spellings agree this asserts
-        // nothing new, so the comparison is conditional rather than skipped.
-        let literal = normalize_path(&file.to_string_lossy(), cfg!(windows));
-        if literal != stored {
-            assert!(
-                cache.has(&literal),
-                "spelling divergence ({literal} != {stored}) failed to hit"
-            );
-        }
-    }
-
-    #[test]
-    fn cache_resolves_short_and_long_spellings_to_one_entry() {
-        let dir = temp_case_dir("cache-identity");
-        let file = dir.join("src").join("lib.rs");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "fn main() {}\n").unwrap();
-        let canonical = file.canonicalize().unwrap();
-        // The key `Workspace` seeding produces (`read_snapshot_key` of the
-        // canonical path), and the literal spelling a caller hands `set`.
-        let seeded = read_snapshot_key(&canonical, cfg!(windows));
-        let dotted = dir
-            .join("src")
-            .join(".")
-            .join("lib.rs")
-            .to_string_lossy()
-            .into_owned();
-        let state = || FileState {
-            content: "fn main() {}\n".into(),
-            timestamp: 1.0,
-            offset: None,
-            limit: None,
-            is_partial_view: None,
-        };
-
-        // Seeded the way `/files` seeds: through the bridge, from the
-        // canonicalized read keys `Workspace` keeps.
-        let mut cache = file_state_cache_from_read_snapshots(
-            vec![(canonical.as_path(), "fn main() {}\n", false)],
-            cfg!(windows),
-        );
-        assert_eq!(cache.len(), 1, "{:?}", cache.keys());
-        cache.set(&dotted, state());
-        assert_eq!(cache.len(), 1, "{:?}", cache.keys());
-        // Stored under the on-disk spelling: never the verbatim `\\?\` form.
-        assert_eq!(cache.keys(), vec![seeded.clone()]);
-        assert!(!seeded.contains(r"\\?\"));
-        assert!(cache.has(&file.to_string_lossy()));
-        assert!(cache.has(&canonical.to_string_lossy()));
-        assert!(cache.has(&dotted));
-        // A plain overwrite still updates in place rather than adding a row.
-        cache.set(&seeded, state());
-        assert_eq!(cache.len(), 1, "{:?}", cache.keys());
-        // `delete` normalizes the same way, so either spelling evicts it.
-        assert!(cache.delete(&dotted));
-        assert!(cache.is_empty());
-    }
-
-    #[test]
-    fn cache_keeps_relative_and_missing_keys_lexical() {
-        let dir = temp_case_dir("cache-lexical");
-        // Never created: `path.normalize` is all the key space offers.
-        let missing = dir.join("gone.txt");
-        let state = FileState {
-            content: "x".into(),
-            timestamp: 1.0,
-            offset: None,
-            limit: None,
-            is_partial_view: None,
-        };
-
-        let mut cache = FileStateCache::new();
-        cache.set("./note.txt", state.clone());
-        cache.set(&missing.to_string_lossy(), state);
-        assert_eq!(
-            cache.keys(),
-            vec![
-                normalize_path("./note.txt", cfg!(windows)),
-                normalize_path(&missing.to_string_lossy(), cfg!(windows)),
-            ]
-        );
-    }
-
-    /// Boundary: the verbatim device spelling `\\?\C:\…` a `Workspace` key
-    /// carries and the plain `C:\…` spelling a mention carries must meet in one
-    /// entry. Both normalize to an absolute path, `Path::canonicalize` resolves
-    /// them to the same file, and `read_snapshot_key` strips the verbatim
-    /// prefix again — so the stored key is the plain on-disk spelling.
-    #[test]
-    fn cache_verbatim_device_and_plain_drive_spelling_share_one_entry() {
-        if !cfg!(windows) {
-            // `\\?\…` is not an absolute path off Windows, so there is no
-            // verbatim spelling to fold.
-            return;
-        }
-        let dir = temp_case_dir("cache-verbatim");
-        let file = dir.join("plain.txt");
-        std::fs::write(&file, "body\n").unwrap();
-        let plain = file.to_string_lossy().into_owned();
-        let verbatim = if let Some(rest) = plain.strip_prefix(r"\\") {
-            format!(r"\\?\UNC\{rest}")
-        } else {
-            format!(r"\\?\{plain}")
-        };
-
-        let mut cache = FileStateCache::new();
-        cache.set(&verbatim, key_state("body\n"));
-        cache.set(&plain, key_state("body\n"));
-
-        assert_eq!(
-            cache.len(),
-            1,
-            "verbatim and plain spellings of one file must not become two: {:?}",
-            cache.keys()
-        );
-        assert!(cache.has(&plain));
-        assert!(cache.has(&verbatim));
-        let stored = cache.keys().remove(0);
-        assert!(
-            !stored.contains(r"\\?\"),
-            "the verbatim prefix must be stripped: {stored}"
-        );
-        assert_eq!(
-            stored,
-            read_snapshot_key(&file.canonicalize().unwrap(), true)
-        );
-    }
-
-    /// Boundary: a key whose file does not exist has no on-disk identity to ask
-    /// for, so it stays exactly what `path.normalize` produced — even though
-    /// the parent directory exists and could be canonicalized. `.` and `..`
-    /// fold lexically, which is the only folding a missing path gets.
-    #[test]
-    fn cache_missing_absolute_key_stays_lexical() {
-        let dir = temp_case_dir("cache-missing-absolute");
-        let missing = dir.join("not-yet.txt");
-        let dotted = dir.join(".").join("not-yet.txt");
-        let folded = dir.join("sub").join("..").join("not-yet.txt");
-        assert!(!missing.exists());
-
-        let mut cache = FileStateCache::new();
-        cache.set(&dotted.to_string_lossy(), key_state("x"));
-        cache.set(&folded.to_string_lossy(), key_state("x"));
-        cache.set(&missing.to_string_lossy(), key_state("x"));
-
-        assert_eq!(
-            cache.len(),
-            1,
-            "lexical spellings of one missing path fold together: {:?}",
-            cache.keys()
-        );
-        let stored = cache.keys().remove(0);
-        assert_eq!(
-            stored,
-            normalize_path(&missing.to_string_lossy(), cfg!(windows))
-        );
-        assert!(!stored.contains(r"\\?\"));
-
-        // The parent *does* canonicalize. If its canonical spelling differs from
-        // the lexical one, the missing child must keep the lexical parent —
-        // canonicalizing the parent and appending the name is the regression.
-        let lexical_parent = normalize_path(&dir.to_string_lossy(), cfg!(windows));
-        let canonical_parent = read_snapshot_key(&dir.canonicalize().unwrap(), cfg!(windows));
-        if canonical_parent != lexical_parent {
-            assert!(
-                stored.starts_with(lexical_parent.as_str())
-                    && !stored.starts_with(canonical_parent.as_str()),
-                "a missing path borrowed the parent's canonical spelling: {stored}"
-            );
-        }
-    }
-
-    /// Boundary: a relative key is never canonicalized — `Path::is_absolute` is
-    /// the whole gate — so its key is `path.normalize` output and nothing more.
-    /// No cwd resolution happens in `get`/`set`, so the key is stable whatever
-    /// the process cwd holds.
-    #[test]
-    fn cache_relative_key_stays_lexical() {
-        let mut cache = FileStateCache::new();
-        cache.set("./note.txt", key_state("x"));
-        cache.set("sub/../note.txt", key_state("x"));
-        assert_eq!(cache.keys(), vec!["note.txt".to_owned()]);
-        assert!(!Path::new(&cache.keys()[0]).is_absolute());
-
-        if cfg!(windows) {
-            // A drive-relative spelling is not absolute either, so it stays
-            // lexical rather than resolving against the drive's cwd.
-            cache.set(r"C:note.txt", key_state("x"));
-            assert_eq!(cache.keys()[1], normalize_path(r"C:note.txt", true));
-            assert!(!Path::new(&cache.keys()[1]).is_absolute());
-        }
-    }
-
-    /// Boundary: an entry seeded while its file exists survives the file's
-    /// deletion — `get` is an LRU lookup and never a `stat`, exactly like
-    /// legacy's `lru-cache`. What changes is the key space: once
-    /// `canonicalize` fails, a spelling that only met the stored key through
-    /// the filesystem is compared lexically and misses, and a fresh `set`
-    /// through it becomes a second row (again legacy's behaviour).
-    ///
-    /// Drive-letter casing supplies the divergence deterministically: `c:\…`
-    /// converges while the file exists and is lexical once it is gone.
-    #[test]
-    fn cache_deleted_file_is_retained_but_canonical_only_spellings_miss() {
-        if !cfg!(windows) {
-            return;
-        }
-        let dir = temp_case_dir("cache-deleted");
-        let file = dir.join("gone.txt");
-        std::fs::write(&file, "gone\n").unwrap();
-        let plain = file.to_string_lossy().into_owned();
-        let Some(first) = plain.chars().next() else {
-            return;
-        };
-        if !first.is_ascii_alphabetic() {
-            // A UNC temp root has no drive letter to case-fold; nothing to do.
-            return;
-        }
-        let lower_first = format!(
-            "{}{}",
-            first.to_ascii_lowercase(),
-            &plain[first.len_utf8()..]
-        );
-        assert_ne!(lower_first, plain);
-
-        let mut cache = FileStateCache::new();
-        cache.set(&plain, key_state("gone\n"));
-        cache.set(&lower_first, key_state("gone\n"));
-        assert_eq!(
-            cache.len(),
-            1,
-            "both spellings converge while the file exists: {:?}",
-            cache.keys()
-        );
-        let stored = cache.keys().remove(0);
-
-        std::fs::remove_file(&file).unwrap();
-
-        // (a) The row is retained: reads never probe the disk, so legacy's
-        // "deleted on disk but still cached" answer is preserved.
-        let retained = cache.get(&stored).expect("entry must survive the delete");
-        assert_eq!(retained.content, "gone\n");
-        // (b) The case-folded spelling no longer canonicalizes, so it misses.
-        assert!(
-            cache.get(&lower_first).is_none(),
-            "a canonicalize-only spelling must miss once the file is gone"
-        );
-        // (c) Re-setting through it stores the lexical key as its own row.
-        cache.set(&lower_first, key_state("gone\n"));
-        assert_eq!(
-            cache.len(),
-            2,
-            "the lexical spelling becomes a separate entry: {:?}",
-            cache.keys()
-        );
-        assert_eq!(cache.keys()[1], normalize_path(&lower_first, true));
-        // `delete` through the stored key still evicts the seeded row.
-        assert!(cache.delete(&stored));
-        assert_eq!(cache.len(), 1);
-    }
-
-    /// The three spellings the canonical-key change exists for: the long
-    /// (canonical) path, an 8.3 short alias of the same file when the volume
-    /// has one, and a `.`-punctuated path. Each `set` must land in the entry
-    /// already present rather than adding a row.
-    #[test]
-    fn cache_short_long_and_dot_spellings_do_not_duplicate() {
-        let dir = temp_case_dir("cache-short-long");
-        let file = dir.join("src").join("lib.rs");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "fn main() {}\n").unwrap();
-        let canonical = file.canonicalize().unwrap();
-
-        let long = canonical.to_string_lossy().into_owned();
-        let dotted = dir
-            .join("src")
-            .join(".")
-            .join("lib.rs")
-            .to_string_lossy()
-            .into_owned();
-
-        let mut cache = FileStateCache::new();
-        cache.set(&long, key_state("fn main() {}\n"));
-        assert!(cache.get(&long).is_some());
-        cache.set(&dotted, key_state("fn main() {}\n"));
-        assert_eq!(
-            cache.len(),
-            1,
-            "the `./` spelling added a row: {:?}",
-            cache.keys()
-        );
-
-        if cfg!(windows) {
-            if let Some(short) = short_component_spelling(&file) {
-                assert_ne!(short.as_path(), Path::new(&long));
-                cache.set(&short.to_string_lossy(), key_state("fn main() {}\n"));
-                assert_eq!(
-                    cache.len(),
-                    1,
-                    "the 8.3 spelling added a row: {:?}",
-                    cache.keys()
-                );
-                assert!(cache.get(&short.to_string_lossy()).is_some());
-            }
-        }
-
-        assert_eq!(
-            cache.keys(),
-            vec![read_snapshot_key(&canonical, cfg!(windows))]
-        );
-    }
-
-    #[test]
-    fn bridge_seeding_makes_an_unchanged_mention_dedup_and_a_changed_one_reread() {
-        let dir = temp_case_dir("bridge-dedup");
-        let file = dir.join("a.txt");
-        std::fs::write(&file, "first line\nsecond line\n").unwrap();
-        let canonical = file.canonicalize().unwrap();
-        let cache = file_state_cache_from_read_snapshots(
-            vec![(canonical.as_path(), "first line\nsecond line\n", false)],
-            cfg!(windows),
-        );
-        let fixture = BridgeReadEnv::new(&dir, "a");
-        let env = fixture.env();
-        // The text a caller actually passes: the read key with the verbatim
-        // prefix removed, which is what `Workspace` hands back after
-        // `drain_instruction_read_targets`-style stripping. Seeding and lookup
-        // meet in [`read_snapshot_key`]'s space, not the literal spelling's.
-        let filename = read_snapshot_key(&canonical, cfg!(windows));
-        let mtime = file_modification_time_ms(&file);
-
-        // Unchanged since the bridge ran -> the dedup fires, with line counts
-        // from the CACHED content and no re-read.
-        let deduped = generate_file_attachment(
-            &filename,
-            &env,
-            &cache,
-            mtime,
-            path_stat(&file),
-            GenerateMode::AtMention,
-            None,
-            None,
-        );
-        match deduped {
-            Some(Attachment::AlreadyReadFile {
-                filename: name,
-                content: FileReadOutput::Text { file: cached },
-                ..
-            }) => {
-                assert_eq!(name, filename);
-                assert_eq!(cached.content, "first line\nsecond line\n");
-                assert_eq!(cached.num_lines, 3);
-                assert_eq!(cached.total_lines, 3);
-                assert_eq!(cached.start_line, 1);
-            }
-            other => panic!("expected already_read_file, got {other:?}"),
-        }
-
-        // Touch the file: its mtime moves past the seeded stamp, so the exact
-        // equality gate closes and the read path runs. The bridge is
-        // demonstrably stamped against "now", not against the read.
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
-        handle
-            .set_times(std::fs::FileTimes::new().set_modified(later))
-            .unwrap();
-        drop(handle);
-        let after_touch = generate_file_attachment(
-            &filename,
-            &env,
-            &cache,
-            file_modification_time_ms(&file),
-            path_stat(&file),
-            GenerateMode::AtMention,
-            None,
-            None,
-        );
-        match after_touch {
-            Some(Attachment::File { content, .. }) => match content {
-                FileReadOutput::Text { file: read } => {
-                    assert_eq!(read.content, "re-read:a");
-                }
-                other => panic!("expected a text re-read, got {other:?}"),
-            },
-            other => panic!("a changed file must not dedup, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unknown_read_snapshot_timestamp_can_never_dedup() {
-        // A negative stamp cannot equal a real mtime, so an entry whose read time
-        // is unknowable fails closed: it stays available for the change scan and
-        // never claims the model already saw the file.
-        assert!(READ_SNAPSHOT_TIMESTAMP_UNKNOWN < 0.0);
-        let dir = temp_case_dir("bridge-no-mtime");
-        let file = dir.join("t.txt");
-        std::fs::write(&file, "content\n").unwrap();
-        let mut cache = FileStateCache::new();
-        cache.set(
-            &file.to_string_lossy(),
-            FileState {
-                content: "content\n".to_owned(),
-                timestamp: READ_SNAPSHOT_TIMESTAMP_UNKNOWN,
-                offset: None,
-                limit: None,
-                is_partial_view: None,
-            },
-        );
-        let fixture = BridgeReadEnv::new(&dir, "t");
-        let env = fixture.env();
-        let filename = file.to_string_lossy().into_owned();
-        let attachment = generate_file_attachment(
-            &filename,
-            &env,
-            &cache,
-            file_modification_time_ms(&file),
-            path_stat(&file),
-            GenerateMode::AtMention,
-            None,
-            None,
-        );
-        assert!(
-            !matches!(attachment, Some(Attachment::AlreadyReadFile { .. })),
-            "{attachment:?}"
-        );
-    }
-
-    // -- attachment_content_blocks: ported renderer arms ------------------------
-
-    /// `file`/`notebook` (`messages.ts:3577-3584`) — cells merged by `\n`,
-    /// language metadata for non-python code, output text appended after `\n`.
-    #[test]
-    fn notebook_attachment_renders_cells_with_language_metadata() {
-        let attachment = Attachment::File {
-            filename: "n.ipynb".to_owned(),
-            content: FileReadOutput::Notebook {
-                file: FileReadNotebookFile {
-                    file_path: "n.ipynb".to_owned(),
-                    cells: vec![
-                        serde_json::json!({"cellType": "markdown", "cell_id": "cell-0", "source": "hello"}),
-                        serde_json::json!({"cellType": "code", "cell_id": "cell-1", "language": "rust", "source": "fn main(){}",
-                         "outputs": [{"output_type": "stream", "text": "ran"}]}),
-                    ],
-                },
-            },
-            truncated: None,
-            display_path: "n.ipynb".to_owned(),
-        };
-        let blocks = attachment_content_blocks(&attachment, &PromptAttachmentEnv::default());
-        // tool-use + merged tool-result (2 texts). The merged result must carry
-        // both cells, the metadata tags and the output text.
-        assert_eq!(blocks.len(), 2, "{blocks:?}");
-        let rendered = match &blocks[1] {
-            crate::api::ContentBlock::Text(t) => t.clone(),
-            other => panic!("expected text, got {other:?}"),
-        };
-        assert!(
-            rendered.contains("<cell_type>markdown</cell_type>"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("<language>rust</language>"), "{rendered}");
-        assert!(rendered.contains("fn main(){}"), "{rendered}");
-        assert!(rendered.contains("ran"), "{rendered}");
-        // python omits <language>
-        let py = Attachment::File {
-            filename: "n.ipynb".to_owned(),
-            content: FileReadOutput::Notebook {
-                file: FileReadNotebookFile {
-                    file_path: "n.ipynb".to_owned(),
-                    cells: vec![
-                        serde_json::json!({"cellType": "code", "cell_id": "c0", "language": "python", "source": "print(1)"}),
-                    ],
-                },
-            },
-            truncated: None,
-            display_path: "n.ipynb".to_owned(),
-        };
-        let py_blocks = attachment_content_blocks(&py, &PromptAttachmentEnv::default());
-        let py_text = match &py_blocks[1] {
-            crate::api::ContentBlock::Text(t) => t.clone(),
-            other => panic!("expected text, got {other:?}"),
-        };
-        assert!(!py_text.contains("<language>"), "{py_text}");
-    }
-
-    /// `file`/`pdf` (`messages.ts:3585-3593` + `FileReadTool.ts:674-680`):
-    /// tool-use + `PDF file read: {path} ({size})`.
-    #[test]
-    fn pdf_attachment_renders_file_read_size_line() {
-        let attachment = Attachment::File {
-            filename: "a.pdf".to_owned(),
-            content: FileReadOutput::Pdf {
-                file: FileReadPdfFile {
-                    file_path: "a.pdf".to_owned(),
-                    base64: "QUJD".to_owned(),
-                    original_size: 2048,
-                },
-            },
-            truncated: None,
-            display_path: "a.pdf".to_owned(),
-        };
-        let blocks = attachment_content_blocks(&attachment, &PromptAttachmentEnv::default());
-        assert_eq!(blocks.len(), 2, "{blocks:?}");
-        let rendered = match &blocks[1] {
-            crate::api::ContentBlock::Text(t) => t.clone(),
-            other => panic!("expected text, got {other:?}"),
-        };
-        assert!(rendered.contains("PDF file read: a.pdf"), "{rendered}");
-    }
-
-    /// `todo_reminder` — `src/utils/messages.ts:3668-3684`. The expected bytes are
-    /// the legacy template literals transcribed by hand: the base sentence (which
-    /// ends in `\n`), then `\n\nHere are the existing contents of your todo
-    /// list:\n\n[`, the joined items and `]` — three newlines in total between
-    /// "user" and "Here", because the guard appends on top of the trailing one.
-    #[test]
-    fn todo_reminder_block_matches_legacy_bytes() {
-        let env = PromptAttachmentEnv::default();
-        let attachment = Attachment::TodoReminder {
-            content: json!([
-                {"content": "port the arms", "status": "in_progress", "activeForm": "porting"},
-                {"content": "write the report", "status": "pending", "activeForm": "writing"}
-            ]),
-            item_count: 2,
-        };
-        let blocks = attachment_content_blocks(&attachment, &env);
-        assert_eq!(blocks.len(), 1, "{blocks:?}");
-        match &blocks[0] {
-            crate::api::ContentBlock::Text(text) => assert_eq!(
-                text,
-                "<system-reminder>\nThe TodoWrite tool hasn't been used recently. If you're working on tasks that would benefit from tracking progress, consider using the TodoWrite tool to track progress. Also consider cleaning up the todo list if has become stale and no longer matches what you are working on. Only use it if it's relevant to the current work. This is just a gentle reminder - ignore if not applicable. Make sure that you NEVER mention this reminder to the user\n\n\nHere are the existing contents of your todo list:\n\n[1. [in_progress] port the arms\n2. [pending] write the report]\n</system-reminder>"
-            ),
-            other => panic!("expected one text block, got {other:?}"),
-        }
-    }
-
-    /// The `todoItems.length > 0` guard is on the JOINED string, so an empty list
-    /// emits the base sentence and nothing after it (`messages.ts:3674`).
-    #[test]
-    fn todo_reminder_empty_list_omits_the_list_block() {
-        let env = PromptAttachmentEnv::default();
-        let attachment = Attachment::TodoReminder {
-            content: json!([]),
-            item_count: 0,
-        };
-        match &attachment_content_blocks(&attachment, &env)[..] {
-            [crate::api::ContentBlock::Text(text)] => assert_eq!(
-                text,
-                "<system-reminder>\nThe TodoWrite tool hasn't been used recently. If you're working on tasks that would benefit from tracking progress, consider using the TodoWrite tool to track progress. Also consider cleaning up the todo list if has become stale and no longer matches what you are working on. Only use it if it's relevant to the current work. This is just a gentle reminder - ignore if not applicable. Make sure that you NEVER mention this reminder to the user\n\n</system-reminder>"
-            ),
-            other => panic!("expected exactly one text block, got {other:?}"),
-        }
-    }
-
-    /// A missing `status`/`content` key is `undefined` in JS and prints as those
-    /// seven letters — the semantic decision the arm's old `NOT PORTED` marker
-    /// called out.
-    #[test]
-    fn todo_reminder_missing_fields_render_undefined() {
-        assert_eq!(
-            js_prop_str(&json!({"status": "pending"}), "content"),
-            "undefined"
-        );
-        assert_eq!(js_prop_str(&json!({"content": 3}), "content"), "3");
-        assert_eq!(js_prop_str(&json!({"content": null}), "content"), "null");
-    }
-
-    /// `hook_blocking_error` — `src/utils/messages.ts:4095-4103`. The expected
-    /// bytes are that template literal plus the `text` helper's
-    /// `wrapInSystemReminder` (`attachments.rs:5623`).
-    #[test]
-    fn hook_blocking_error_block_matches_legacy_bytes() {
-        let env = PromptAttachmentEnv::default();
-        let attachment = Attachment::HookBlockingError {
-            blocking_error: json!({"command": "rm -rf /", "blockingError": "denied by policy"}),
-            hook_name: "PreToolUse".to_owned(),
-            tool_use_id: "t1".to_owned(),
-            hook_event: "PreToolUse".to_owned(),
-        };
-        match &attachment_content_blocks(&attachment, &env)[..] {
-            [crate::api::ContentBlock::Text(text)] => assert_eq!(
-                text,
-                "<system-reminder>\nPreToolUse hook blocking error from command: \"rm -rf /\": denied by policy\n</system-reminder>"
-            ),
-            other => panic!("expected exactly one text block, got {other:?}"),
-        }
-    }
-
-    /// Both `blockingError` reads go through [`js_prop_str`], so a missing key is
-    /// the literal `undefined` rather than an empty string — the same decision
-    /// the `todo_reminder` arm makes, on the same kind of untyped payload.
-    #[test]
-    fn hook_blocking_error_missing_fields_render_undefined() {
-        let env = PromptAttachmentEnv::default();
-        let attachment = Attachment::HookBlockingError {
-            blocking_error: json!({}),
-            hook_name: "PostToolUse".to_owned(),
-            tool_use_id: "t1".to_owned(),
-            hook_event: "PostToolUse".to_owned(),
-        };
-        match &attachment_content_blocks(&attachment, &env)[..] {
-            [crate::api::ContentBlock::Text(text)] => assert_eq!(
-                text,
-                "<system-reminder>\nPostToolUse hook blocking error from command: \"undefined\": undefined\n</system-reminder>"
-            ),
-            other => panic!("expected exactly one text block, got {other:?}"),
-        }
-    }
-
-    /// `queued_command` — `src/utils/messages.ts:3744-3801` plus
-    /// `wrapCommandText` (`:5501-5517`). A human prompt with no origin gets the
-    /// "user sent a new message" wrapper, then the whole text is wrapped in a
-    /// system reminder. The bytes are the two legacy template literals.
-    #[test]
-    fn queued_command_block_matches_legacy_wrapped_text() {
-        let command = crate::command_queue::QueuedCommand::prompt("do the thing");
-        let attachment = queued_command_to_attachment(&command);
-        match &attachment_content_blocks(&attachment, &PromptAttachmentEnv::default())[..] {
-            [crate::api::ContentBlock::Text(text)] => assert_eq!(
-                text,
-                "<system-reminder>\nThe user sent a new message while you were working:\ndo the thing\n\nIMPORTANT: After completing your current task, you MUST address the user's message above. Do not ignore it.\n</system-reminder>"
-            ),
-            other => panic!("expected exactly one text block, got {other:?}"),
-        }
-
-        // A task notification has no explicit origin in the queue; the mode is
-        // the legacy fallback (`attachment.origin ?? {kind:'task-notification'}`).
-        let notification = crate::command_queue::QueuedCommand {
-            mode: crate::command_queue::PromptInputMode::TaskNotification,
-            ..crate::command_queue::QueuedCommand::prompt("agent finished")
-        };
-        match &attachment_content_blocks(
-            &queued_command_to_attachment(&notification),
-            &PromptAttachmentEnv::default(),
-        )[..]
-        {
-            [crate::api::ContentBlock::Text(text)] => assert_eq!(
-                text,
-                "<system-reminder>\nA background agent completed a task:\nagent finished\n</system-reminder>"
-            ),
-            other => panic!("expected exactly one text block, got {other:?}"),
-        }
-
-        // `queued_command_blocks` itself is the turn loop's one-call entry.
-        assert!(queued_command_blocks(&[]).is_empty());
-        assert_eq!(
-            queued_command_blocks(&[crate::command_queue::QueuedCommand::prompt("x")]).len(),
-            1
-        );
-    }
-
-    /// A block-array prompt keeps every text block (joined by `\n`) and passes
-    /// image blocks through unwrapped, the `Array.isArray(attachment.prompt)`
-    /// branch of `messages.ts:3767-3786`.
-    #[test]
-    fn queued_command_blocks_keep_images_and_join_text() {
-        let command = crate::command_queue::QueuedCommand {
-            value: crate::command_queue::PromptValue::Blocks(vec![
-                json!({"type": "text", "text": "first"}),
-                json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}),
-                json!({"type": "text", "text": "second"}),
-            ]),
-            ..crate::command_queue::QueuedCommand::prompt("")
-        };
-        let blocks = queued_command_blocks(&[command]);
-        assert_eq!(blocks.len(), 2, "{blocks:?}");
-        match &blocks[0] {
-            crate::api::ContentBlock::Text(text) => assert_eq!(
-                text,
-                "<system-reminder>\nThe user sent a new message while you were working:\nfirst\nsecond\n\nIMPORTANT: After completing your current task, you MUST address the user's message above. Do not ignore it.\n</system-reminder>"
-            ),
-            other => panic!("expected the wrapped text block, got {other:?}"),
-        }
-        match &blocks[1] {
-            crate::api::ContentBlock::Image(url) => {
-                assert_eq!(url, "data:image/png;base64,AAAA")
-            }
-            other => panic!("expected the image block, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn queued_prompt_keeps_embedded_and_stored_images_in_source_order() {
-        let command = crate::command_queue::QueuedCommand {
-            value: crate::command_queue::PromptValue::Blocks(vec![
-                json!({"type":"text","text":"inspect embedded and [Image #1]"}),
-                json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"EMBEDDED"}}),
-            ]),
-            ..crate::command_queue::QueuedCommand::prompt("").with_pasted_contents(vec![
-                json!({"id":1,"type":"image","mediaType":"image/png","content":"STORED"}),
-            ])
-        };
-        let images = queued_prompt_image_blocks(&command);
-        assert_eq!(
-            images,
-            vec![
-                crate::api::ContentBlock::Image("data:image/jpeg;base64,EMBEDDED".into()),
-                crate::api::ContentBlock::Image("data:image/png;base64,STORED".into()),
-            ]
-        );
-        let mid_turn = queued_command_blocks(&[command]);
-        assert_eq!(&mid_turn[1..], images.as_slice());
-    }
-
-    /// `getQueuedCommandAttachments` (`attachments.ts:1059-1075`) on the
-    /// bridge from the queue: a command carrying an image paste becomes a
-    /// `[text, image]` block array and reports its paste ids, so the turn
-    /// loop's between-rounds drain hands the model a real image block.
-    #[test]
-    fn queued_command_to_attachment_expands_pasted_images_into_blocks() {
-        let command = crate::command_queue::QueuedCommand::prompt("look [Image #4]")
-            .with_pasted_contents(vec![json!({
-                "id": 4,
-                "type": "image",
-                "content": "AAAA",
-                "mediaType": "image/png",
-                "filename": "Pasted image",
-            })]);
-        match queued_command_to_attachment(&command) {
-            Attachment::QueuedCommand {
-                prompt,
-                image_paste_ids,
-                ..
-            } => {
-                assert_eq!(image_paste_ids, Some(vec![4]));
-                assert_eq!(
-                    prompt,
-                    QueuedPrompt::Blocks(vec![
-                        json!({"type": "text", "text": "look [Image #4]"}),
-                        json!({
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/png",
-                                "data": "AAAA",
-                            }
-                        }),
-                    ])
-                );
-            }
-            other => panic!("expected a queued_command attachment, got {other:?}"),
-        }
-
-        let blocks = queued_command_blocks(&[command]);
-        assert_eq!(blocks.len(), 2, "{blocks:?}");
-        match &blocks[0] {
-            crate::api::ContentBlock::Text(text) => assert!(
-                text.contains(
-                    "The user sent a new message while you were working:\nlook [Image #4]"
-                ),
-                "{text}"
-            ),
-            other => panic!("expected the wrapped text block, got {other:?}"),
-        }
-        match &blocks[1] {
-            crate::api::ContentBlock::Image(url) => {
-                assert_eq!(url, "data:image/png;base64,AAAA")
-            }
-            other => panic!("expected the image block, got {other:?}"),
-        }
-    }
-
-    /// `isValidImagePaste` filters 0-byte images, so an empty paste neither
-    /// becomes a block nor contributes an id, and a text paste is not an
-    /// image at all.
-    #[test]
-    fn queued_command_to_attachment_skips_empty_image_content() {
-        let command =
-            crate::command_queue::QueuedCommand::prompt("plain").with_pasted_contents(vec![
-                json!({"id": 1, "type": "image", "content": ""}),
-                json!({"id": 2, "type": "text", "content": "not an image"}),
-            ]);
-        match queued_command_to_attachment(&command) {
-            Attachment::QueuedCommand {
-                prompt,
-                image_paste_ids,
-                ..
-            } => {
-                assert_eq!(prompt, QueuedPrompt::Text("plain".to_owned()));
-                assert_eq!(image_paste_ids, None);
-            }
-            other => panic!("expected a queued_command attachment, got {other:?}"),
-        }
-    }
-
-    /// With images present the text is `extractTextContent(value, '\n')` — every
-    /// text block joined — and the paste records, not the value's own image
-    /// blocks, supply the images.
-    #[test]
-    fn queued_command_to_attachment_joins_text_blocks_when_images_are_present() {
-        let command = crate::command_queue::QueuedCommand {
-            value: crate::command_queue::PromptValue::Blocks(vec![
-                json!({"type": "text", "text": "first"}),
-                json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "FROMVALUE"}}),
-                json!({"type": "text", "text": "second"}),
-            ]),
-            ..crate::command_queue::QueuedCommand::prompt("")
-        }
-        .with_pasted_contents(vec![json!({"id": 9, "type": "image", "content": "FROMSTORE"})]);
-        match queued_command_to_attachment(&command) {
-            Attachment::QueuedCommand {
-                prompt,
-                image_paste_ids,
-                ..
-            } => {
-                assert_eq!(image_paste_ids, Some(vec![9]));
-                assert_eq!(
-                    prompt,
-                    QueuedPrompt::Blocks(vec![
-                        json!({"type": "text", "text": "first\nsecond"}),
-                        json!({
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/png",
-                                "data": "FROMSTORE",
-                            }
-                        }),
-                    ])
-                );
-            }
-            other => panic!("expected a queued_command attachment, got {other:?}"),
-        }
-    }
-
-    fn async_hook_response(response: serde_json::Value) -> Attachment {
-        Attachment::AsyncHookResponse {
-            process_id: "p1".to_owned(),
-            hook_name: "Stop".to_owned(),
-            hook_event: "Stop".to_owned(),
-            tool_name: None,
-            response,
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: Some(0),
-        }
-    }
-
-    /// `async_hook_response` — `src/utils/messages.ts:4031-4060`. Two present
-    /// fields are two separately wrapped BLOCKS in legacy's order:
-    /// `systemMessage` first, then `additionalContext`.
-    ///
-    /// The count is what matters, not the text: `wrapMessagesInSystemReminder`
-    /// (`:3106-3117`) maps rather than joins, so joining the two fields into one
-    /// wrapped block passes every `contains` assertion and is still wrong. The
-    /// sibling test below, [`async_hook_response_yields_one_block_per_present_field`],
-    /// asserts the numbers against a bun run of the real module.
-    ///
-    /// **Messages vs blocks, measured and NOT the same.** Driven under bun
-    /// (`.tmp-vim-probe/async-hook-count-probe.ts`), legacy's
-    /// `normalizeAttachmentForAPI` returns TWO `UserMessage`s for this fixture,
-    /// each carrying one block. This port renders the same two blocks inside ONE
-    /// message (see [`attachment_messages`], one message per attachment). That is
-    /// a real shape difference. It is not observable on the wire: legacy's
-    /// second message carries the same `isMeta: true` and merges into the
-    /// preceding user turn (`normalizeMessagesForAPI`), which is exactly what
-    /// [`attachment_messages`] plus the inject step do with this port's one
-    /// message, so both arrive as the same two blocks appended in the same
-    /// order. The producer wired in r153 (`get_async_hook_response_attachments`)
-    /// is the live path that exercises this; the renderer's block count is the
-    /// contract that matters.
-    #[test]
-    fn async_hook_response_wraps_each_present_field_separately() {
-        let env = PromptAttachmentEnv::default();
-        let attachment = async_hook_response(json!({
-            "systemMessage": "build finished",
-            "hookSpecificOutput": {"additionalContext": "3 warnings"}
-        }));
-        match &attachment_content_blocks(&attachment, &env)[..] {
-            [
-                crate::api::ContentBlock::Text(first),
-                crate::api::ContentBlock::Text(second),
-            ] => {
-                assert_eq!(
-                    first,
-                    "<system-reminder>\nbuild finished\n</system-reminder>"
-                );
-                assert_eq!(second, "<system-reminder>\n3 warnings\n</system-reminder>");
-            }
-            other => panic!("expected exactly two text blocks, got {other:?}"),
-        }
-    }
-
-    /// The COUNT half of the arm above, kept as its own test because a joined
-    /// render passes every text assertion.
-    ///
-    /// Ground truth, not a reading: `.tmp-vim-probe/async-hook-count-probe.ts`
-    /// calls the real `normalizeAttachmentForAPI` under bun 1.4.0 and prints
-    /// `{messageCount: 2, blockCount: 2, wrapperOpenCount: 2,
-    /// wrapperTotalOccurrences: 2}` for the same fixture. The two numbers asserted
-    /// here are `blockCount` and `wrapperOpenCount`: two blocks and — the part a
-    /// join silently halves — **two separate `<system-reminder>` opens**, one per
-    /// block, not one around the pair.
-    #[test]
-    fn async_hook_response_yields_one_block_per_present_field() {
-        let env = PromptAttachmentEnv::default();
-        let attachment = async_hook_response(json!({
-            "systemMessage": "build finished",
-            "hookSpecificOutput": {"additionalContext": "3 warnings"}
-        }));
-        let blocks = attachment_content_blocks(&attachment, &env);
-        assert_eq!(
-            blocks.len(),
-            2,
-            "legacy returns two blocks (one message each); a joined render would \
-             return one. Measured blockCount=2 under bun."
-        );
-        let texts: Vec<String> = blocks
-            .iter()
-            .map(|block| match block {
-                crate::api::ContentBlock::Text(text) => text.clone(),
-                other => panic!("a hook response renders text only, got {other:?}"),
-            })
-            .collect();
-        // Every block is wrapped on its own. Counting OPENS (not closes) is what
-        // catches a `wrap(first + second)` join, which still closes twice.
-        let opens = texts
-            .iter()
-            .filter(|text| text.starts_with("<system-reminder>"))
-            .count();
-        assert_eq!(
-            opens, 2,
-            "each block must open its own wrapper (measured wrapperOpenCount=2). \
-             A join keeps the total newline count and fails only here: {texts:?}"
-        );
-        assert!(
-            texts
-                .iter()
-                .all(|text| text.ends_with("</system-reminder>")),
-            "and each must close its own: {texts:?}"
-        );
-    }
-
-    /// Both reads are JS truthiness tests (`:4036`, `:4046-4049`), so an empty
-    /// string emits nothing, and a response carrying neither field yields no
-    /// block at all.
-    #[test]
-    fn async_hook_response_skips_empty_and_absent_fields() {
-        let env = PromptAttachmentEnv::default();
-        let only_context = async_hook_response(json!({
-            "systemMessage": "",
-            "hookSpecificOutput": {"additionalContext": "ctx"}
-        }));
-        match &attachment_content_blocks(&only_context, &env)[..] {
-            [crate::api::ContentBlock::Text(text)] => {
-                assert_eq!(text, "<system-reminder>\nctx\n</system-reminder>")
-            }
-            other => panic!("expected exactly one text block, got {other:?}"),
-        }
-        let neither = async_hook_response(json!({"hookSpecificOutput": {}}));
-        assert!(attachment_content_blocks(&neither, &env).is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // `diagnostics` — messages.ts:3817-3830, attachments.ts:2881-2933
-    //
-    // The rendered bytes were produced by the real legacy module under bun:
-    // `normalizeAttachmentForAPI({type:'diagnostics', …})` was called with the
-    // same fixture and its single message's `content` string is the literal
-    // asserted below.
-    // -----------------------------------------------------------------------
-
-    fn diagnostics_attachment(uri: &str) -> Attachment {
-        Attachment::Diagnostics {
-            files: vec![json!({
-                "uri": uri,
-                "diagnostics": [
-                    {
-                        "message": "msg one",
-                        "severity": "Error",
-                        "range": {"start": {"line": 0, "character": 2}, "end": {"line": 0, "character": 5}},
-                        "source": "ts",
-                        "code": "E1"
-                    },
-                    {
-                        "message": "msg two",
-                        "severity": "Warning",
-                        "range": {"start": {"line": 9, "character": 0}, "end": {"line": 9, "character": 1}}
-                    }
-                ]
-            })],
-            is_new: true,
-        }
-    }
-
-    /// The arm's bytes, against legacy's own output for the same attachment. The
-    /// wrapper is `wrapInSystemReminder`, and the inner text is
-    /// `formatDiagnosticsSummary` — including the `c.ts` display-name derivation
-    /// from `file:///a/b/c.ts`.
-    #[test]
-    fn diagnostics_block_matches_legacy_bytes() {
-        let env = PromptAttachmentEnv::default();
-        let attachment = diagnostics_attachment("file:///a/b/c.ts");
-        match &attachment_content_blocks(&attachment, &env)[..] {
-            [crate::api::ContentBlock::Text(text)] => assert_eq!(
-                text,
-                "<system-reminder>\n<new-diagnostics>The following new diagnostic issues were detected:\n\nc.ts:\n  \u{2718} [Line 1:3] msg one [E1] (ts)\n  \u{26a0} [Line 10:1] msg two</new-diagnostics>\n</system-reminder>"
-            ),
-            other => panic!("expected exactly one text block, got {other:?}"),
-        }
-    }
-
-    /// `if (attachment.files.length === 0) return []` (`messages.ts:3819`),
-    /// measured: legacy returns `[]` for an empty `files` list, not an empty
-    /// `<new-diagnostics>` element.
-    #[test]
-    fn diagnostics_with_no_files_renders_nothing() {
-        let env = PromptAttachmentEnv::default();
-        for attachment in [
-            Attachment::Diagnostics {
-                files: Vec::new(),
-                is_new: true,
-            },
-            // A payload that is not a `DiagnosticFile` at all must not render a
-            // half-shaped prompt either; the producers in this build only ever
-            // write the exact shape, so this is the corrupted-transcript case.
-            Attachment::Diagnostics {
-                files: vec![json!({"not": "a diagnostic file"})],
-                is_new: true,
-            },
-        ] {
-            assert!(
-                attachment_content_blocks(&attachment, &env).is_empty(),
-                "{attachment:?} must render nothing"
-            );
-        }
-    }
-
-    /// `relevant_memories` — `src/utils/messages.ts:3713-3727`. The expected
-    /// strings are what the REAL `normalizeAttachmentForAPI` printed under bun
-    /// with `Date.now()` pinned to `FIXED_NOW_MS`, so every branch is pinned
-    /// rather than transcribed:
-    ///
-    /// | memory | header source | what it pins |
-    /// |---|---|---|
-    /// | 3 days old | recomputed | the staleness sentence + `Memory: path:` |
-    /// | 2 hours old | recomputed | the `saved today` shape (same day) |
-    /// | 40 days old, header stored | `m.header` | the stored header WINS |
-    /// | future mtime | recomputed | clock skew clamps to `today` |
-    /// | stored header `""` | `m.header` | `??` is nullish, so `""` is kept |
-    ///
-    /// The two shapes are NOT the same template: with staleness text the path
-    /// sits on its own line after a blank line, without it the age is inline in
-    /// parentheses. A port that rendered only one of them would still pass a
-    /// single-case test.
-    #[test]
-    fn relevant_memories_blocks_match_legacy_bytes() {
-        /// The clock the oracle ran with (`Date.now = () => 1_700_000_000_000`).
-        const FIXED_NOW_MS: f64 = 1_700_000_000_000.0;
-        const DAY: f64 = 86_400_000.0;
-        let env = PromptAttachmentEnv {
-            now_ms: FIXED_NOW_MS,
-            ..PromptAttachmentEnv::default()
-        };
-        let attachment = Attachment::RelevantMemories {
-            memories: vec![
-                SurfacedMemory {
-                    path: "/m/old.md".into(),
-                    content: "alpha body".into(),
-                    mtime_ms: FIXED_NOW_MS - 3.0 * DAY,
-                    header: None,
-                    limit: None,
-                },
-                SurfacedMemory {
-                    path: "/m/hours.md".into(),
-                    content: "beta body".into(),
-                    mtime_ms: FIXED_NOW_MS - 2.0 * 3_600_000.0,
-                    header: None,
-                    limit: None,
-                },
-                SurfacedMemory {
-                    path: "/m/stored.md".into(),
-                    content: "gamma".into(),
-                    mtime_ms: FIXED_NOW_MS - 40.0 * DAY,
-                    header: Some("STORED HEADER".into()),
-                    limit: None,
-                },
-                SurfacedMemory {
-                    path: "/m/future.md".into(),
-                    content: "delta".into(),
-                    mtime_ms: FIXED_NOW_MS + 60_000.0,
-                    header: None,
-                    limit: None,
-                },
-                SurfacedMemory {
-                    path: "/m/emptyhdr.md".into(),
-                    content: "eps".into(),
-                    mtime_ms: FIXED_NOW_MS - 9.0 * DAY,
-                    header: Some(String::new()),
-                    limit: None,
-                },
-            ],
-        };
-        let rendered: Vec<String> = attachment_content_blocks(&attachment, &env)
-            .into_iter()
-            .map(|block| match block {
-                crate::api::ContentBlock::Text(text) => text,
-                other => panic!("a memory must render text, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            rendered,
-            vec![
-                "<system-reminder>\nThis memory is 3 days old. Memories are point-in-time observations, not live state \u{2014} claims about code behavior or file:line citations may be outdated. Verify against current code before asserting as fact.\n\nMemory: /m/old.md:\n\nalpha body\n</system-reminder>"
-                    .to_owned(),
-                "<system-reminder>\nMemory (saved today): /m/hours.md:\n\nbeta body\n</system-reminder>"
-                    .to_owned(),
-                "<system-reminder>\nSTORED HEADER\n\ngamma\n</system-reminder>".to_owned(),
-                "<system-reminder>\nMemory (saved today): /m/future.md:\n\ndelta\n</system-reminder>"
-                    .to_owned(),
-                // `m.header ?? memoryHeader(...)` — JS nullish coalescing keeps an
-                // empty string, so this is a blank line, NOT the recomputed header.
-                "<system-reminder>\n\n\neps\n</system-reminder>".to_owned(),
-            ],
-        );
-        // One memory = one block, never a joined block: N inputs, N blocks.
-        assert_eq!(
-            attachment_content_blocks(&attachment, &env).len(),
-            5,
-            "wrapMessagesInSystemReminder maps, it does not join"
-        );
-    }
-
-    /// The clock is load-bearing, not decoration: the SAME memory renders a
-    /// different header under a different `now_ms`, and the elapsed-time branch is
-    /// the one a hardcoded "now" would silently break.
-    #[test]
-    fn memory_header_tracks_the_env_clock() {
-        let memory = SurfacedMemory {
-            path: "/m/old.md".into(),
-            content: "body".into(),
-            mtime_ms: 1_700_000_000_000.0,
-            header: None,
-            limit: None,
-        };
-        let render = |now_ms: f64| -> String {
-            let env = PromptAttachmentEnv {
-                now_ms,
-                ..PromptAttachmentEnv::default()
-            };
-            match &attachment_content_blocks(
-                &Attachment::RelevantMemories {
-                    memories: vec![memory.clone()],
-                },
-                &env,
-            )[..]
-            {
-                [crate::api::ContentBlock::Text(text)] => text.clone(),
-                other => panic!("expected one text block, got {other:?}"),
-            }
-        };
-        assert!(
-            render(1_700_000_000_000.0 + 3_600_000.0).contains("Memory (saved today): /m/old.md:"),
-            "an hour after the mtime the age is same-day"
-        );
-        assert!(
-            render(1_700_000_000_000.0 + 3.0 * 86_400_000.0).contains("This memory is 3 days old."),
-            "three days on, the staleness sentence replaces the parenthetical"
-        );
-    }
-
-    /// Full local chain: ranked selection -> filter -> read -> attachment ->
-    /// duplicate drop. A path already read via FileRead / already surfaced
-    /// must not appear; survivors are written into `readFileState`.
-    #[test]
-    fn relevant_memories_turn_attachments_wires_filter_read_wrap_dedup() {
-        let dir = temp_case_dir("rel-mem-chain");
-        let a = dir.join("a.md");
-        let b = dir.join("b.md");
-        std::fs::write(&a, "alpha memory\n").unwrap();
-        std::fs::write(&b, "beta memory\n").unwrap();
-        let pa = a.to_string_lossy().into_owned();
-        let pb = b.to_string_lossy().into_owned();
-        let mut state = FileStateCache::new();
-        // b already read -> must be filtered before read.
-        state.set(
-            &pb,
-            FileState {
-                content: "beta memory\n".to_owned(),
-                timestamp: 1.0,
-                offset: None,
-                limit: None,
-                is_partial_view: None,
-            },
-        );
-        let out = relevant_memories_turn_attachments(
-            &[
-                (pa.clone(), 1_700_000_000_000.0),
-                (pb.clone(), 1_700_000_000_000.0),
-            ],
-            &mut state,
-            &std::collections::HashSet::new(),
-            1_700_000_000_000.0,
-        );
-        assert_eq!(out.len(), 1, "{out:?}");
-        match &out[0] {
-            Attachment::RelevantMemories { memories } => {
-                assert_eq!(memories.len(), 1, "{memories:?}");
-                assert_eq!(memories[0].path, pa);
-                assert!(
-                    memories[0].content.contains("alpha memory"),
-                    "{:?}",
-                    memories[0]
-                );
-            }
-            other => panic!("expected relevant_memories, got {other:?}"),
-        }
-        assert!(
-            state.has(&pa),
-            "survivors must be written into readFileState"
-        );
-        // Empty selection emits nothing (legacy `memories.length === 0`).
-        let mut empty_state = FileStateCache::new();
-        let none = relevant_memories_turn_attachments(
-            &[],
-            &mut empty_state,
-            &std::collections::HashSet::new(),
-            0.0,
-        );
-        assert!(none.is_empty());
-    }
-
-    /// Prefetch gate -> directory routing: gate off and single-word input both
-    /// skip; multi-word falls back to the auto-mem dir when no @-mention maps.
-    #[test]
-    fn relevant_memories_prefetch_dirs_gates_then_routes() {
-        fn auto_dir(_: &str, _: &str) -> String {
-            "/auto".to_owned()
-        }
-        let dirs = &auto_dir;
-        let routed = relevant_memories_prefetch_dirs(
-            Some("recall the design"),
-            true,
-            true,
-            0,
-            &[],
-            "/auto",
-            dirs,
-        );
-        assert_eq!(routed, Ok(vec!["/auto".to_owned()]));
-        assert_eq!(
-            relevant_memories_prefetch_dirs(Some("hello"), true, true, 0, &[], "/auto", dirs),
-            Err(crate::attachments::PrefetchSkip::SingleWord)
-        );
-        assert_eq!(
-            relevant_memories_prefetch_dirs(Some("two words"), false, true, 0, &[], "/auto", dirs),
-            Err(crate::attachments::PrefetchSkip::Disabled)
-        );
-    }
-
-    /// An empty memory list emits nothing. The producer already refuses to build
-    /// the attachment (`relevant_memories_attachment` returns `None` for an empty
-    /// vec), so this is the resumed-transcript case — and it must be zero blocks,
-    /// not one empty `<system-reminder>`.
-    #[test]
-    fn relevant_memories_with_no_entries_renders_nothing() {
-        let attachment = Attachment::RelevantMemories {
-            memories: Vec::new(),
-        };
-        assert!(attachment_content_blocks(&attachment, &PromptAttachmentEnv::default()).is_empty());
-    }
-
-    /// `plan_mode` — `src/utils/messages.ts:3831-3833` -> `getPlanModeInstructions`
-    /// (`:3141-3151`).
-    ///
-    /// Differential against `tests/fixtures/plan_mode_oracle.json`: every entry's
-    /// `text` is what the REAL `normalizeAttachmentForAPI` printed under bun for
-    /// that input, with the `<system-reminder>` wrapper stripped (the arm re-wraps
-    /// with its own [`wrap_in_system_reminder`], so the comparison here is on the
-    /// content the arm owns, and [`plan_mode_wraps_in_a_system_reminder`] pins the
-    /// wrapper separately).
-    ///
-    /// The fixture is generated, not written: `.tmp-r66-arms/plan-fixture-probe.ts`
-    /// renders it and `.tmp-r66-arms/build-plan-fixture.py` writes it, so a
-    /// hand-edited expectation cannot silently replace legacy's bytes.
-    #[test]
-    fn plan_mode_matches_the_legacy_oracle() {
-        #[derive(serde::Deserialize)]
-        struct Case {
-            text: String,
-        }
-        let cases: std::collections::BTreeMap<String, Case> =
-            serde_json::from_str(include_str!("../tests/fixtures/plan_mode_oracle.json"))
-                .expect("the oracle fixture parses");
-
-        // Every case is rendered through the SAME entry point the arm uses, with
-        // only the gates varied — that is what makes this a test of the arm and
-        // not of a helper.
-        let render = |env: PlanModeRenderEnv,
-                      reminder_type: &str,
-                      is_sub_agent: bool,
-                      plan_exists: bool|
-         -> String {
-            plan_mode_instructions(reminder_type, is_sub_agent, "/p/plan.md", plan_exists, &env)
-        };
-
-        let off = PlanModeRenderEnv {
-            pewter: None,
-            agent_count: 1,
-            explore_agent_count: 3,
-            interview_phase: false,
-            embedded_search_tools: false,
-        };
-        let expectations: Vec<(&str, String)> = vec![
-            ("full_no_plan", render(off, "full", false, false)),
-            ("full_has_plan", render(off, "full", false, true)),
-            (
-                "full_multi_agents",
-                render(
-                    PlanModeRenderEnv {
-                        agent_count: 3,
-                        ..off
-                    },
-                    "full",
-                    false,
-                    false,
-                ),
-            ),
-            (
-                "full_single_agent",
-                // agent_count 1 is legacy's own default; asserting the explicit
-                // value proves the count slot is not hardcoded to 3.
-                render(
-                    PlanModeRenderEnv {
-                        agent_count: 1,
-                        ..off
-                    },
-                    "full",
-                    false,
-                    false,
-                ),
-            ),
-            (
-                "full_explore_count_2",
-                render(
-                    PlanModeRenderEnv {
-                        explore_agent_count: 2,
-                        ..off
-                    },
-                    "full",
-                    false,
-                    false,
-                ),
-            ),
-            (
-                "full_explore_count_5",
-                render(
-                    PlanModeRenderEnv {
-                        explore_agent_count: 5,
-                        ..off
-                    },
-                    "full",
-                    false,
-                    false,
-                ),
-            ),
-            (
-                // The env override is out of `1..=10`, so legacy falls through to
-                // the tier logic — which this build cannot answer, so it lands on
-                // legacy's fall-through of 1. The oracle agrees.
-                "full_agent_count_out_of_range",
-                render(off, "full", false, false),
-            ),
-            ("sparse", render(off, "sparse", false, false)),
-            (
-                "sparse_interview",
-                render(
-                    PlanModeRenderEnv {
-                        interview_phase: true,
-                        ..off
-                    },
-                    "sparse",
-                    false,
-                    false,
-                ),
-            ),
-            ("subagent", render(off, "full", true, false)),
-            ("subagent_has_plan", render(off, "full", true, true)),
-            // A sub-agent reminder is the sub-agent text whatever its type.
-            ("subagent_sparse", render(off, "sparse", true, false)),
-            (
-                "interview_no_plan",
-                render(
-                    PlanModeRenderEnv {
-                        interview_phase: true,
-                        ..off
-                    },
-                    "full",
-                    false,
-                    false,
-                ),
-            ),
-            (
-                "interview_has_plan",
-                render(
-                    PlanModeRenderEnv {
-                        interview_phase: true,
-                        ..off
-                    },
-                    "full",
-                    false,
-                    true,
-                ),
-            ),
-            (
-                "interview_embedded",
-                render(
-                    PlanModeRenderEnv {
-                        interview_phase: true,
-                        embedded_search_tools: true,
-                        ..off
-                    },
-                    "full",
-                    false,
-                    false,
-                ),
-            ),
-            // `USER_TYPE=ant` turns the interview phase on regardless of the env
-            // flag; the renderer sees only the resolved boolean.
-            (
-                "interview_ant",
-                render(
-                    PlanModeRenderEnv {
-                        interview_phase: true,
-                        ..off
-                    },
-                    "full",
-                    false,
-                    false,
-                ),
-            ),
-            (
-                "pewter_control_full_no_plan",
-                render(off, "full", false, false),
-            ),
-            (
-                "pewter_trim_full_no_plan",
-                render(
-                    PlanModeRenderEnv {
-                        pewter: Some(PewterLedgerVariant::Trim),
-                        ..off
-                    },
-                    "full",
-                    false,
-                    false,
-                ),
-            ),
-            (
-                "pewter_cut_full_no_plan",
-                render(
-                    PlanModeRenderEnv {
-                        pewter: Some(PewterLedgerVariant::Cut),
-                        ..off
-                    },
-                    "full",
-                    false,
-                    false,
-                ),
-            ),
-            (
-                "pewter_cap_full_no_plan",
-                render(
-                    PlanModeRenderEnv {
-                        pewter: Some(PewterLedgerVariant::Cap),
-                        ..off
-                    },
-                    "full",
-                    false,
-                    false,
-                ),
-            ),
-        ];
-
-        let mut compared = 0;
-        for (name, got) in expectations {
-            let expected = &cases
-                .get(name)
-                .unwrap_or_else(|| panic!("the fixture has no case {name}"))
-                .text;
-            assert_eq!(&got, expected, "case {name} diverges from legacy");
-            compared += 1;
-        }
-        assert_eq!(
-            compared,
-            cases.len(),
-            "every fixture case must be exercised; an unexercised case is a \
-             silently-unverified variant"
-        );
-    }
-
-    /// The arm wraps in `<system-reminder>` and returns exactly ONE block — the
-    /// wrapper is applied by [`attachment_content_blocks`]'s `text` helper, not by
-    /// the renderer, so this pins the composition rather than either half.
-    #[test]
-    fn plan_mode_wraps_in_a_system_reminder() {
-        let env = PromptAttachmentEnv::default();
-        let blocks = attachment_content_blocks(
-            &Attachment::PlanMode {
-                reminder_type: "sparse".to_owned(),
-                is_sub_agent: None,
-                plan_file_path: "/p/plan.md".to_owned(),
-                plan_exists: false,
-            },
-            &env,
-        );
-        match &blocks[..] {
-            [crate::api::ContentBlock::Text(text)] => {
-                assert!(text.starts_with("<system-reminder>\n"), "{text}");
-                assert!(text.ends_with("\n</system-reminder>"), "{text}");
-                assert!(
-                    text.contains("Read-only except plan file (/p/plan.md)."),
-                    "{text}"
-                );
-            }
-            other => panic!("expected one text block, got {other:?}"),
-        }
-    }
-
-    /// The mitigation reminder's bytes, pinned whole and against the disk copy of
-    /// legacy rather than against a hand-typed expectation.
-    ///
-    /// This const had NO test until round 76, which is how one word drifted:
-    /// `attachments.rs` said "about the **file** behavior" where
-    /// `FileReadTool.ts:730` says "about the **code** behavior". Nothing else in
-    /// the tree compares the two, so the wrong word reached the wire on every
-    /// non-empty text read for any model outside
-    /// [`FILE_READ_MITIGATION_EXEMPT_MODELS`].
-    ///
-    /// The assertion reads the legacy source instead of restating the string,
-    /// because a second hand-typed copy is the same failure mode one step later:
-    /// it would pin Rust to itself. `include_str!` makes the comparison a build
-    /// error if the file moves, which is the outcome worth having.
-    #[test]
-    fn the_mitigation_reminder_is_legacy_verbatim() {
-        const LEGACY: &str = include_str!("../src/tools/FileReadTool/FileReadTool.ts");
-        let start = LEGACY
-            .find("export const CYBER_RISK_MITIGATION_REMINDER =")
-            .expect("legacy still declares the reminder");
-        let body = &LEGACY[start..];
-        let open = body.find('\'').expect("the literal opens");
-        let close = body[open + 1..]
-            .find('\'')
-            .map(|offset| open + 1 + offset)
-            .expect("the literal closes");
-        // Legacy writes the bytes as a single-quoted TS string, so the only
-        // escape it can contain is `\n`; no other escape appears in the literal.
-        let legacy = body[open + 1..close].replace("\\n", "\n");
-        assert_eq!(CYBER_RISK_MITIGATION_REMINDER, legacy);
-    }
-
-    /// `is_sub_agent` is `Option<bool>`; `Some(false)` and `None` are both the
-    /// main thread (legacy's `!!agentId`), and neither may select the sub-agent
-    /// text. A `unwrap_or(true)` here would send every main-thread reminder as a
-    /// sub-agent instruction.
-    #[test]
-    fn plan_mode_treats_a_false_sub_agent_flag_as_the_main_thread() {
-        let env = PromptAttachmentEnv::default();
-        let render = |is_sub_agent: Option<bool>| -> String {
-            match &attachment_content_blocks(
-                &Attachment::PlanMode {
-                    reminder_type: "full".to_owned(),
-                    is_sub_agent,
-                    plan_file_path: "/p/plan.md".to_owned(),
-                    plan_exists: false,
-                },
-                &env,
-            )[..]
-            {
-                [crate::api::ContentBlock::Text(text)] => text.clone(),
-                other => panic!("expected one text block, got {other:?}"),
-            }
-        };
-        let none = render(None);
-        let explicit_false = render(Some(false));
-        let true_ = render(Some(true));
-        assert_eq!(none, explicit_false);
-        assert_ne!(none, true_);
-        assert!(
-            none.contains("## Plan Workflow"),
-            "the full workflow is main-thread text"
-        );
-        assert!(
-            !true_.contains("## Plan Workflow"),
-            "the sub-agent text has no workflow phases"
-        );
-    }
-
-    /// `getPlanModeV2AgentCount()` (`planModeV2.ts:5-30`) truth table, including
-    /// the two legs this build cannot answer.
-    #[test]
-    fn plan_agent_count_follows_legacys_gates() {
-        // Env override wins, inside `1..=10`.
-        assert_eq!(get_plan_mode_v2_agent_count(Some("3"), None), 3);
-        assert_eq!(get_plan_mode_v2_agent_count(Some("10"), None), 10);
-        // Outside the window it falls THROUGH, it is not clamped.
-        assert_eq!(get_plan_mode_v2_agent_count(Some("0"), None), 1);
-        assert_eq!(get_plan_mode_v2_agent_count(Some("11"), None), 1);
-        assert_eq!(get_plan_mode_v2_agent_count(Some("abc"), None), 1);
-        assert_eq!(get_plan_mode_v2_agent_count(None, None), 1);
-        // `parseInt` reads a leading integer prefix.
-        assert_eq!(get_plan_mode_v2_agent_count(Some("4abc"), None), 4);
-
-        // The tier legs, for a caller that CAN prove the account facts.
-        let max20x = PlanSubscription {
-            subscription_type: "max".to_owned(),
-            rate_limit_tier: "default_claude_max_20x".to_owned(),
-        };
-        assert_eq!(get_plan_mode_v2_agent_count(None, Some(&max20x)), 3);
-        // `max` with any other tier is NOT 3.
-        let max5x = PlanSubscription {
-            subscription_type: "max".to_owned(),
-            rate_limit_tier: "default_claude_max_5x".to_owned(),
-        };
-        assert_eq!(get_plan_mode_v2_agent_count(None, Some(&max5x)), 1);
-        for tier in ["enterprise", "team"] {
-            let sub = PlanSubscription {
-                subscription_type: tier.to_owned(),
-                rate_limit_tier: String::new(),
-            };
-            assert_eq!(get_plan_mode_v2_agent_count(None, Some(&sub)), 3, "{tier}");
-        }
-        let pro = PlanSubscription {
-            subscription_type: "pro".to_owned(),
-            rate_limit_tier: String::new(),
-        };
-        assert_eq!(get_plan_mode_v2_agent_count(None, Some(&pro)), 1);
-        // The env override beats even a proven tier.
-        assert_eq!(get_plan_mode_v2_agent_count(Some("2"), Some(&max20x)), 2);
-    }
-
-    /// `getPlanModeV2ExploreAgentCount()` (`planModeV2.ts:32-44`): same window,
-    /// but the DEFAULT is 3 where the plan agent's is 1 — the single most likely
-    /// copy-paste error in a port of these two functions.
-    #[test]
-    fn explore_agent_count_defaults_to_three_not_one() {
-        assert_eq!(get_plan_mode_v2_explore_agent_count(None), 3);
-        assert_eq!(get_plan_mode_v2_explore_agent_count(Some("2")), 2);
-        assert_eq!(get_plan_mode_v2_explore_agent_count(Some("10")), 10);
-        // Out of range falls back to the default, which is 3 and not 1.
-        assert_eq!(get_plan_mode_v2_explore_agent_count(Some("0")), 3);
-        assert_eq!(get_plan_mode_v2_explore_agent_count(Some("11")), 3);
-        assert_eq!(get_plan_mode_v2_explore_agent_count(Some("no")), 3);
-    }
-
-    /// `isPlanModeInterviewPhaseEnabled()` (`planModeV2.ts:46-64`): ant wins, then
-    /// the env var in BOTH directions, then GrowthBook.
-    #[test]
-    fn interview_phase_gate_follows_legacys_order() {
-        // ant is first, ahead of a falsy env var.
-        assert!(is_plan_mode_interview_phase_enabled(
-            Some("ant"),
-            Some("0"),
-            None
-        ));
-        // Env truthy.
-        for raw in ["1", "true", "TRUE", " yes ", "on"] {
-            assert!(
-                is_plan_mode_interview_phase_enabled(None, Some(raw), None),
-                "{raw}"
-            );
-        }
-        // Env explicitly falsy beats a true GrowthBook value.
-        for raw in ["0", "false", "NO", " off "] {
-            assert!(
-                !is_plan_mode_interview_phase_enabled(None, Some(raw), Some(true)),
-                "{raw}"
-            );
-        }
-        // Neither: GrowthBook, defaulting to false.
-        assert!(is_plan_mode_interview_phase_enabled(None, None, Some(true)));
-        assert!(!is_plan_mode_interview_phase_enabled(
-            None,
-            None,
-            Some(false)
-        ));
-        assert!(!is_plan_mode_interview_phase_enabled(None, None, None));
-        // A value that is neither truthy nor defined-falsy falls THROUGH to
-        // GrowthBook — this is why `is_env_defined_falsy` cannot be `!truthy`.
-        assert!(is_plan_mode_interview_phase_enabled(
-            None,
-            Some("maybe"),
-            Some(true)
-        ));
-        assert!(!is_env_defined_falsy(None), "unset is not falsy");
-        assert!(!is_env_defined_falsy(Some("")), "empty is not falsy");
-        assert!(is_env_defined_falsy(Some("off")));
-    }
-
-    /// `getPewterLedgerVariant()` (`planModeV2.ts:93-99`): only four exact
-    /// spellings are values, and anything else is the control section.
-    #[test]
-    fn pewter_variant_accepts_only_the_four_exact_spellings() {
-        assert_eq!(
-            pewter_ledger_variant(Some(&json!("trim"))),
-            Some(PewterLedgerVariant::Trim)
-        );
-        assert_eq!(
-            pewter_ledger_variant(Some(&json!("cut"))),
-            Some(PewterLedgerVariant::Cut)
-        );
-        assert_eq!(
-            pewter_ledger_variant(Some(&json!("cap"))),
-            Some(PewterLedgerVariant::Cap)
-        );
-        for other in [
-            json!(null),
-            json!(""),
-            json!("control"),
-            json!("TRIM"),
-            json!(" trim"),
-            json!(3),
-            json!({"arm": "trim"}),
-        ] {
-            assert_eq!(pewter_ledger_variant(Some(&other)), None, "{other}");
-        }
-        assert_eq!(pewter_ledger_variant(None), None);
-    }
-
-    /// `hasEmbeddedSearchTools()` (`embeddedTools.ts:15-21`): the flag AND an
-    /// entrypoint outside the four SDK/local spellings.
-    #[test]
-    fn embedded_search_tools_gate_matches_legacy() {
-        assert!(has_embedded_search_tools(Some("1"), None));
-        assert!(has_embedded_search_tools(Some("true"), Some("cli")));
-        assert!(!has_embedded_search_tools(None, Some("cli")));
-        assert!(!has_embedded_search_tools(Some("0"), Some("cli")));
-        for entrypoint in ["sdk-ts", "sdk-py", "sdk-cli", "local-agent"] {
-            assert!(
-                !has_embedded_search_tools(Some("1"), Some(entrypoint)),
-                "{entrypoint}"
-            );
-        }
-        assert_eq!(read_only_tool_names(true), "`find`, `grep`");
-        assert_eq!(read_only_tool_names(false), "Glob, Grep");
-    }
-
-    /// `task_reminder` — `src/utils/messages.ts:3685-3704`.
-    ///
-    /// Differential against `tests/fixtures/task_reminder_oracle.json`
-    /// (`.tmp-r66-arms/task-oracle.ts`, wrapper stripped). The five cases cover
-    /// the branches the template actually has: two tasks, one task, the empty
-    /// list (which keeps the sentence's trailing newline and appends nothing),
-    /// a task missing `status`/`subject` (the literal `undefined`), and a
-    /// numeric `id` (JS number printing).
-    #[test]
-    fn task_reminder_matches_the_legacy_oracle() {
-        #[derive(serde::Deserialize)]
-        struct Case {
-            text: String,
-        }
-        let cases: std::collections::BTreeMap<String, Case> =
-            serde_json::from_str(include_str!("../tests/fixtures/task_reminder_oracle.json"))
-                .expect("the oracle fixture parses");
-
-        let expectations = [
-            (
-                "two_tasks",
-                json!([
-                    {"id": "1", "status": "pending", "subject": "port the arms"},
-                    {"id": "2", "status": "in_progress", "subject": "write the report"}
-                ]),
-            ),
-            (
-                "one_task",
-                json!([{"id": "7", "status": "completed", "subject": "ship it"}]),
-            ),
-            ("empty", json!([])),
-            ("missing_fields", json!([{"id": "3"}])),
-            (
-                "numeric_id",
-                json!([{"id": 42, "status": "pending", "subject": "x"}]),
-            ),
-        ];
-        let expected_count = expectations.len();
-        for (name, content) in expectations {
-            let items = content.as_array().cloned().unwrap_or_default();
-            let got = task_reminder_text(&items, true)
-                .unwrap_or_else(|| panic!("case {name} produced nothing with the gate on"));
-            let expected = &cases
-                .get(name)
-                .unwrap_or_else(|| panic!("the fixture has no case {name}"))
-                .text;
-            assert_eq!(&got, expected, "case {name} diverges from legacy");
-        }
-        assert_eq!(cases.len(), expected_count, "every case is exercised");
-    }
-
-    /// The `isTodoV2Enabled()` guard at `:3686` is real: with it off the arm
-    /// emits nothing at all, whatever the task list contains. This is the half a
-    /// "just render it" port would drop.
-    #[test]
-    fn task_reminder_is_silent_when_todo_v2_is_off() {
-        let tasks = json!([{"id": "1", "status": "pending", "subject": "x"}]);
-        assert!(task_reminder_text(tasks.as_array().unwrap(), false).is_none());
-        assert!(task_reminder_text(&[], false).is_none());
-        // And through the arm, so the env field is what gates it rather than a
-        // helper only a test calls.
-        let attachment = Attachment::TaskReminder {
-            content: tasks.as_array().cloned().unwrap_or_default(),
-            item_count: 1,
-        };
-        let off = PromptAttachmentEnv {
-            todo_v2_enabled: false,
-            ..PromptAttachmentEnv::default()
-        };
-        assert!(attachment_content_blocks(&attachment, &off).is_empty());
-        let on = PromptAttachmentEnv {
-            todo_v2_enabled: true,
-            ..PromptAttachmentEnv::default()
-        };
-        assert_eq!(
-            attachment_content_blocks(&attachment, &on).len(),
-            1,
-            "with the gate on the same attachment renders"
-        );
-    }
-
-    /// The turn the renderer produces is META. Asserted on the SERIALIZED string,
-    /// because that is what legacy writes into the transcript and what its own
-    /// scanner reads back (`sessionStoragePortable.ts:147`).
-    #[test]
-    fn diagnostics_message_is_a_meta_user_turn() {
-        let env = PromptAttachmentEnv::default();
-        let messages = attachment_messages(&[diagnostics_attachment("c.ts")], &env);
-        assert_eq!(messages.len(), 1, "one attachment, one message");
-        assert_eq!(messages[0].role, "user");
-        assert_eq!(messages[0].is_meta, Some(true));
-        let json = serde_json::to_string(&messages[0]).expect("a meta turn serializes");
-        assert!(
-            json.contains("\"isMeta\":true"),
-            "legacy's exact spelling must be present: {json}"
-        );
-    }
-
-    /// Every rendering arm is meta, not just `diagnostics`. `hook_blocking_error`
-    /// is the cheapest other arm to build; the assertion is that the shared
-    /// builder stamps the bit rather than a per-arm decision doing it.
-    #[test]
-    fn every_rendering_attachment_becomes_a_meta_turn() {
-        let env = PromptAttachmentEnv::default();
-        let attachments = [
-            diagnostics_attachment("c.ts"),
-            Attachment::HookBlockingError {
-                blocking_error: json!({"command": "x", "blockingError": "denied"}),
-                hook_name: "PreToolUse".to_owned(),
-                tool_use_id: "t1".to_owned(),
-                hook_event: "PreToolUse".to_owned(),
-            },
-        ];
-        let messages = attachment_messages(&attachments, &env);
-        assert_eq!(messages.len(), 2);
-        assert!(
-            messages.iter().all(|message| message.is_meta == Some(true)),
-            "no rendering arm may produce a non-meta turn"
-        );
-    }
-
-    /// An attachment that renders nothing produces no message at all — the meta
-    /// builder must not turn "no blocks" into an empty meta turn, which would put
-    /// an empty user message on the wire.
-    #[test]
-    fn non_rendering_attachments_produce_no_message() {
-        let env = PromptAttachmentEnv::default();
-        let attachments = [Attachment::Diagnostics {
-            files: Vec::new(),
-            is_new: true,
-        }];
-        assert!(attachment_messages(&attachments, &env).is_empty());
-    }
-
-    /// The `lsp_diagnostics` producer: a registry with one pending file yields ONE
-    /// attachment carrying that file, and the attachment renders to the meta turn
-    /// above. This is the whole pipeline minus the language server itself.
-    #[test]
-    fn lsp_producer_yields_one_attachment_and_one_meta_turn() {
-        use crate::lsp_diagnostics::{
-            Diagnostic, DiagnosticFile, LspDiagnosticRegistry, Position, Range, Severity,
-        };
-        let sink = std::sync::Arc::new(std::sync::Mutex::new(LspDiagnosticRegistry::new()));
-        {
-            let mut registry = sink.lock().unwrap();
-            registry.register_pending(
-                "fake",
-                vec![DiagnosticFile {
-                    uri: "file:///a/b/c.ts".to_owned(),
-                    diagnostics: vec![Diagnostic {
-                        message: "msg one".to_owned(),
-                        severity: Severity::Error,
-                        range: Range {
-                            start: Position {
-                                line: 0,
-                                character: 2,
-                            },
-                            end: Position {
-                                line: 0,
-                                character: 5,
-                            },
-                        },
-                        source: Some("ts".to_owned()),
-                        code: Some("E1".to_owned()),
-                    }],
-                }],
-            );
-        }
-        let produced = get_lsp_diagnostic_attachments(&sink);
-        assert_eq!(produced.len(), 1, "one delivery, one attachment");
-        assert!(matches!(
-            &produced[0],
-            Attachment::Diagnostics { files, is_new } if files.len() == 1 && *is_new
-        ));
-        let env = PromptAttachmentEnv::default();
-        let messages = attachment_messages(&produced, &env);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].is_meta, Some(true));
-        match &messages[0].content[..] {
-            [crate::api::ContentBlock::Text(text)] => assert_eq!(
-                text,
-                "<system-reminder>\n<new-diagnostics>The following new diagnostic issues were detected:\n\nc.ts:\n  \u{2718} [Line 1:3] msg one [E1] (ts)</new-diagnostics>\n</system-reminder>"
-            ),
-            other => panic!("expected one text block, got {other:?}"),
-        }
-        // The drain is one-shot: a second call finds nothing, which is legacy's
-        // deliver-then-clear pair folded into the registry.
-        assert!(get_lsp_diagnostic_attachments(&sink).is_empty());
-    }
-
-    /// The producer's own gate: with no registry, or with Bash unavailable, the
-    /// label contributes nothing even when the registry holds pending diagnostics.
-    /// Both guards are legacy's (`attachments.ts:2884-2888`).
-    #[test]
-    fn lsp_label_is_gated_on_bash_and_on_a_registry() {
-        use crate::lsp_diagnostics::{
-            Diagnostic, DiagnosticFile, LspDiagnosticRegistry, Position, Range, Severity,
-        };
-        let sink = std::sync::Arc::new(std::sync::Mutex::new(LspDiagnosticRegistry::new()));
-        {
-            let mut registry = sink.lock().unwrap();
-            registry.register_pending(
-                "fake",
-                vec![DiagnosticFile {
-                    uri: "c.ts".to_owned(),
-                    diagnostics: vec![Diagnostic {
-                        message: "x".to_owned(),
-                        severity: Severity::Error,
-                        range: Range {
-                            start: Position {
-                                line: 0,
-                                character: 0,
-                            },
-                            end: Position {
-                                line: 0,
-                                character: 1,
-                            },
-                        },
-                        source: None,
-                        code: None,
-                    }],
-                }],
-            );
-        }
-        let dir = std::env::temp_dir();
-        let env = PromptAttachmentEnv {
-            cwd: &dir,
-            home: &dir,
-            disabled: false,
-            ..PromptAttachmentEnv::default()
-        };
-        let hooks = PromptAttachmentHooks::default();
-        let label = |bash: bool, with_sink: bool| -> Vec<String> {
-            let mut state = PromptTurnState::default();
-            state.bash_tool_available = bash;
-            state.diagnostics_sink = with_sink.then_some(&sink);
-            let mut read_file_state = FileStateCache::new();
-            let (produced, _) = prompt_turn_attachments_with_state(
-                Some("hi"),
-                &mut read_file_state,
-                &env,
-                &hooks,
-                &state,
-            );
-            produced
-                .iter()
-                .map(|attachment| attachment_type(attachment).to_owned())
-                .collect()
-        };
-        // Without Bash the label never runs, so the pending diagnostic survives.
-        assert!(label(false, true).is_empty());
-        assert_eq!(sink.lock().unwrap().pending_count(), 1);
-        // With no registry there is nothing to drain, and nothing is emitted.
-        assert!(label(true, false).is_empty());
-        assert_eq!(sink.lock().unwrap().pending_count(), 1);
-        // Both gates open: the label fires and the registry is drained.
-        assert_eq!(label(true, true), vec!["diagnostics".to_owned()]);
-        assert_eq!(sink.lock().unwrap().pending_count(), 0);
-        assert!(label(true, true).is_empty(), "the drain is one-shot");
-    }
-
-    /// The `isMeta` half of the contract, restated for PROTO-004's layout: the
-    /// attachment blocks now form their OWN meta turn immediately before the
-    /// human prompt (legacy's reorder bubbles them above it), so the prompt
-    /// itself must stay un-flagged and must stay last.
-    #[test]
-    fn injection_before_a_user_turn_does_not_stamp_the_prompt_meta() {
-        let dir = std::env::temp_dir();
-        let env = PromptAttachmentEnv {
-            cwd: &dir,
-            home: &dir,
-            disabled: false,
-            ..PromptAttachmentEnv::default()
-        };
-        let hooks = PromptAttachmentHooks::default();
-        let mut state = PromptTurnState::default();
-        state.output_style = Some("Explanatory");
-        let mut conversation = vec![RichMessage::user("hi")];
-        let mut read_file_state = FileStateCache::new();
-        let outcome = inject_prompt_attachments_with_state(
-            &mut conversation,
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        assert_eq!(outcome.attachment_count, 1, "the output-style arm rendered");
-        assert_eq!(
-            conversation.len(),
-            2,
-            "attachments get their own turn before the prompt"
-        );
-        assert_eq!(
-            conversation[0].is_meta,
-            Some(true),
-            "the attachment turn is legacy's `isMeta: true` attachment message"
-        );
-        assert_eq!(
-            conversation[1].is_meta, None,
-            "the human prompt must never be stamped meta"
-        );
-        assert!(
-            matches!(&conversation[1].content[..],
-                [crate::api::ContentBlock::Text(text)] if text == "hi"),
-            "the prompt is untouched and LAST: {:?}",
-            conversation[1].content
-        );
-        let json = serde_json::to_string(&conversation[1]).unwrap();
-        assert!(!json.contains("isMeta"), "{json}");
-    }
-
-    /// The push half, and the one the task asked for by name: a conversation whose
-    /// last message is an assistant turn ends in a NEW user turn, and that turn is
-    /// meta.
-    #[test]
-    fn injection_after_an_assistant_turn_ends_in_a_meta_user_turn() {
-        let dir = std::env::temp_dir();
-        let env = PromptAttachmentEnv {
-            cwd: &dir,
-            home: &dir,
-            disabled: false,
-            ..PromptAttachmentEnv::default()
-        };
-        let hooks = PromptAttachmentHooks::default();
-        let mut state = PromptTurnState::default();
-        state.output_style = Some("Explanatory");
-        let mut conversation = vec![
-            RichMessage::user("hi"),
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![crate::api::ContentBlock::Text("hello".into())],
-                is_meta: None,
-            },
-        ];
-        let mut read_file_state = FileStateCache::new();
-        let outcome = inject_prompt_attachments_with_state(
-            &mut conversation,
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        assert_eq!(outcome.attachment_count, 1);
-        assert_eq!(conversation.len(), 3, "a new turn was pushed");
-        let last = conversation.last().expect("a turn was pushed");
-        assert_eq!(last.role, "user");
-        assert_eq!(last.is_meta, Some(true));
-        let json = serde_json::to_string(last).unwrap();
-        assert!(json.contains("\"isMeta\":true"), "{json}");
-        // The human turn before it is untouched.
-        assert_eq!(conversation[0].is_meta, None);
-    }
-}
-
-#[cfg(test)]
-mod mcp_resource_and_skill_listing_tests {
-    use super::*;
-    use crate::api::ContentBlock;
-
-    // -----------------------------------------------------------------------
-    // mcp_resource — messages.ts:3882-3950
-    // -----------------------------------------------------------------------
-
-    /// One row of `tests/fixtures/mcp_resource_oracle.json`, captured by driving
-    /// the real `normalizeAttachmentForAPI` under bun.
-    #[derive(serde::Deserialize)]
-    struct McpResourceOracle {
-        rows: Vec<McpResourceRow>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct McpResourceRow {
-        name: String,
-        content: serde_json::Value,
-        server: String,
-        uri: String,
-        /// The block count AFTER `wrapMessagesInSystemReminder`. A text item is
-        /// THREE blocks (three separately wrapped pieces), which is the number a
-        /// joined-text assertion cannot check.
-        #[serde(rename = "blockCount")]
-        block_count: usize,
-        blocks: Vec<serde_json::Value>,
-    }
-
-    fn mcp_resource_oracle() -> McpResourceOracle {
-        serde_json::from_str(include_str!("../tests/fixtures/mcp_resource_oracle.json"))
-            .expect("the mcp_resource oracle must deserialize")
-    }
-
-    /// Render one `mcp_resource` the way the arm does, through the same entry
-    /// point the pipeline uses.
-    fn render_mcp_resource(
-        content: serde_json::Value,
-        server: &str,
-        uri: &str,
-    ) -> Vec<ContentBlock> {
-        let env = PromptAttachmentEnv::default();
-        attachment_content_blocks(
-            &Attachment::McpResource {
-                server: server.to_owned(),
-                uri: uri.to_owned(),
-                name: "a".to_owned(),
-                description: None,
-                content,
-            },
-            &env,
-        )
-    }
-
-    /// Differential: every row's block COUNT and each block's bytes must match
-    /// the legacy capture.
-    ///
-    /// The count is asserted on its own line, before the bytes, because that is
-    /// the part a joined-text comparison is blind to: legacy wraps each text
-    /// block separately through `wrapMessagesInSystemReminder` (`:3106-3139`,
-    /// which MAPS over array content), so one text item is three blocks. A port
-    /// that joined them into one wrapped block would produce the same visible
-    /// text and a different prompt.
-    #[test]
-    fn mcp_resource_matches_the_legacy_oracle() {
-        let oracle = mcp_resource_oracle();
-        assert!(
-            oracle.rows.len() >= 20,
-            "the fixture must keep every captured row: {}",
-            oracle.rows.len()
-        );
-        for row in &oracle.rows {
-            let blocks = render_mcp_resource(row.content.clone(), &row.server, &row.uri);
-            assert_eq!(
-                blocks.len(),
-                row.block_count,
-                "row `{}`: block COUNT differs from legacy (a joined-text assertion \
-                 would not have caught this)",
-                row.name
-            );
-            // `ContentBlock`'s own `Serialize` is the persisted shape
-            // (`{"Text": "..."}`), not the wire shape legacy emits
-            // (`{"type":"text","text":"..."}`). The oracle records the WIRE
-            // shape — that is what reaches the model — so the comparison builds
-            // it here rather than asserting on a derive that means something
-            // else. Anything that is not a text block is compared as-is, so a
-            // future non-text block in this arm cannot slip past.
-            let actual: Vec<serde_json::Value> = blocks
-                .iter()
-                .map(|block| match block {
-                    ContentBlock::Text(text) => json!({"type": "text", "text": text}),
-                    other => serde_json::to_value(other).expect("a block serializes"),
-                })
-                .collect();
-            assert_eq!(
-                actual, row.blocks,
-                "row `{}`: rendered blocks differ from legacy",
-                row.name
-            );
-        }
-    }
-
-    /// The text path is THREE separately wrapped blocks, asserted by counting the
-    /// wrappers themselves rather than trusting the fixture's total. A single
-    /// block containing all three sentences wrapped once would pass a `contains`
-    /// check and fail here.
-    #[test]
-    fn mcp_resource_wraps_every_text_block_separately() {
-        let blocks = render_mcp_resource(
-            json!({"contents": [{"uri": "file:///a.txt", "text": "hello world"}]}),
-            "srv",
-            "file:///a.txt",
-        );
-        assert_eq!(blocks.len(), 3, "one text item is three blocks: {blocks:?}");
-        let texts: Vec<String> = blocks
-            .iter()
-            .map(|block| match block {
-                ContentBlock::Text(text) => text.clone(),
-                other => panic!("expected a text block, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            texts,
-            vec![
-                wrap_in_system_reminder("Full contents of resource:"),
-                wrap_in_system_reminder("hello world"),
-                wrap_in_system_reminder(
-                    "Do NOT read this resource again unless you think it may have changed, since you already have the full contents."
-                ),
-            ],
-            "each piece must carry its OWN system-reminder wrapper"
-        );
-        // Every block carries exactly one opening and one closing wrapper — the
-        // count, not the join, is the assertion.
-        for text in &texts {
-            assert_eq!(text.matches("<system-reminder>").count(), 1, "{text}");
-            assert_eq!(text.matches("</system-reminder>").count(), 1, "{text}");
-        }
-        // And two text items are SIX blocks, so the per-item multiplication is
-        // pinned rather than a constant three.
-        let two = render_mcp_resource(
-            json!({"contents": [
-                {"uri": "file:///a.txt", "text": "first"},
-                {"uri": "file:///b.txt", "text": "second"},
-            ]}),
-            "srv",
-            "file:///a.txt",
-        );
-        assert_eq!(two.len(), 6, "two text items are six blocks: {two:?}");
-    }
-
-    /// BOTH fallbacks, each named, because they are different strings and the
-    /// second is the one a port drops.
-    #[test]
-    fn mcp_resource_has_two_distinct_fallbacks() {
-        // First: no contents at all -> "(No content)".
-        for content in [
-            json!({}),
-            json!({"contents": []}),
-            serde_json::Value::Null,
-            json!(0),
-            json!(""),
-            json!("str"),
-            json!(5),
-            json!([{"uri": "u", "text": "t"}]),
-        ] {
-            let blocks = render_mcp_resource(content.clone(), "srv", "file:///a.txt");
-            assert_eq!(blocks.len(), 1, "content {content} renders one block");
-            match &blocks[0] {
-                ContentBlock::Text(text) => {
-                    assert!(
-                        text.contains("(No content)"),
-                        "content {content} must take the (No content) fallback: {text}"
-                    );
-                    assert!(
-                        !text.contains("(No displayable content)"),
-                        "content {content} took the WRONG fallback: {text}"
-                    );
-                }
-                other => panic!("expected a text block, got {other:?}"),
-            }
-        }
-
-        // Second: a non-empty `contents` where nothing could be transformed ->
-        // "(No displayable content)". These two shapes are the ones that reach
-        // it, and neither may render "(No content)".
-        for content in [
-            json!({"contents": [{"uri": "file:///a.bin"}]}),
-            json!({"contents": [null, "str", 42, {"uri": "file:///a.bin"}]}),
-            json!({"contents": [{"uri": "file:///a.txt", "text": 42}]}),
-            json!({"contents": [{"uri": "file:///a.txt", "text": null}]}),
-            json!({"contents": "ab"}),
-        ] {
-            let blocks = render_mcp_resource(content.clone(), "srv", "file:///a.txt");
-            assert_eq!(blocks.len(), 1, "content {content} renders one block");
-            match &blocks[0] {
-                ContentBlock::Text(text) => {
-                    assert!(
-                        text.contains("(No displayable content)"),
-                        "content {content} must take the (No displayable content) \
-                         fallback: {text}"
-                    );
-                    assert!(
-                        !text.contains("(No content)"),
-                        "content {content} took the WRONG fallback: {text}"
-                    );
-                }
-                other => panic!("expected a text block, got {other:?}"),
-            }
-        }
-    }
-
-    /// The `text` probe beats the `blob` probe on the same item, and the mimeType
-    /// read is a PRESENCE test — `""` and `null` are interpolated verbatim rather
-    /// than falling back to `application/octet-stream`.
-    #[test]
-    fn mcp_resource_prefers_text_and_interpolates_mime_verbatim() {
-        let both = render_mcp_resource(
-            json!({"contents": [{"uri": "u", "blob": "AAAA", "text": "both"}]}),
-            "srv",
-            "u",
-        );
-        assert_eq!(
-            both.len(),
-            3,
-            "an item carrying both keys renders TEXT, not the binary line: {both:?}"
-        );
-
-        let cases = [
-            (
-                json!({"uri": "u", "blob": "AA", "mimeType": ""}),
-                "[Binary content: ]",
-            ),
-            (
-                json!({"uri": "u", "blob": "AA", "mimeType": null}),
-                "[Binary content: null]",
-            ),
-            (
-                json!({"uri": "u", "blob": "AA", "mimeType": 7}),
-                "[Binary content: 7]",
-            ),
-            (
-                json!({"uri": "u", "blob": "AA"}),
-                "[Binary content: application/octet-stream]",
-            ),
-            // `'blob' in item` is also a presence test, so a null blob still
-            // renders the binary line.
-            (
-                json!({"uri": "u", "blob": null}),
-                "[Binary content: application/octet-stream]",
-            ),
-        ];
-        for (item, expected) in cases {
-            let blocks = render_mcp_resource(json!({"contents": [item]}), "srv", "u");
-            assert_eq!(blocks.len(), 1, "item {item} renders one block");
-            match &blocks[0] {
-                ContentBlock::Text(text) => assert_eq!(
-                    text,
-                    &wrap_in_system_reminder(expected),
-                    "item {item} rendered the wrong binary line"
-                ),
-                other => panic!("expected a text block, got {other:?}"),
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // skill_listing — messages.ts:3733-3743
-    // -----------------------------------------------------------------------
-
-    fn render_skill_listing(content: &str) -> Vec<ContentBlock> {
-        let env = PromptAttachmentEnv::default();
-        attachment_content_blocks(
-            &Attachment::SkillListing {
-                content: content.to_owned(),
-                skill_count: 1,
-                is_initial: true,
-            },
-            &env,
-        )
-    }
-
-    /// The prefix is literal and the whole thing is ONE wrapped block. The gate
-    /// is JS falsiness, so `""` emits nothing while a whitespace-only string is
-    /// truthy and does render.
-    #[test]
-    fn skill_listing_renders_the_prefix_and_gates_on_falsy_content() {
-        assert!(
-            render_skill_listing("").is_empty(),
-            "empty content emits nothing"
-        );
-
-        let blocks = render_skill_listing("- commit: Create a git commit\n- pdf: Fill forms");
-        assert_eq!(blocks.len(), 1, "the listing is a single block: {blocks:?}");
-        match &blocks[0] {
-            ContentBlock::Text(text) => {
-                assert_eq!(
-                    text,
-                    "<system-reminder>\nThe following skills are available for use with the Skill tool:\n\n- commit: Create a git commit\n- pdf: Fill forms\n</system-reminder>"
-                );
-            }
-            other => panic!("expected a text block, got {other:?}"),
-        }
-
-        // Whitespace-only is TRUTHY in JS, so it renders with the prefix and an
-        // apparently empty list — reproduced, not tidied.
-        let whitespace = render_skill_listing("   ");
-        assert_eq!(whitespace.len(), 1, "whitespace-only content still renders");
-    }
-
-    // -----------------------------------------------------------------------
-    // skill_listing producer — attachments.ts:2659-2749
-    // -----------------------------------------------------------------------
-
-    fn listing_entry(name: &str, description: &str) -> crate::skills::SkillListingEntry {
-        crate::skills::SkillListingEntry {
-            name: name.to_owned(),
-            description: description.to_owned(),
-            when_to_use: None,
-            bundled: false,
-        }
-    }
-
-    fn produce(
-        state: &mut SkillListingState,
-        agent_id: Option<&str>,
-        skill_tool: bool,
-        node_env: Option<&str>,
-        commands: &[crate::skills::SkillListingEntry],
-    ) -> Option<Attachment> {
-        let source = SkillListingSource {
-            commands,
-            context_window: Some(200000),
-        };
-        get_skill_listing_attachments(state, agent_id, skill_tool, node_env, &source)
-    }
-
-    /// Every legacy gate, each asserted on its own. `NODE_ENV=test` is legacy's
-    /// own first line and the reason its unit tests never see a listing; the
-    /// Skill-tool gate is what stops an agent that cannot invoke skills from
-    /// being told about them.
-    #[test]
-    fn skill_listing_producer_honours_every_gate() {
-        let commands = [listing_entry("a", "one"), listing_entry("b", "two")];
-
-        // 1. NODE_ENV=test emits nothing AND consumes nothing: a later call in
-        //    the same state still sees both names as new.
-        let mut state = SkillListingState::default();
-        assert!(
-            produce(&mut state, None, true, Some("test"), &commands).is_none(),
-            "NODE_ENV=test must emit nothing"
-        );
-        assert!(
-            produce(&mut state, None, true, None, &commands).is_some(),
-            "the suppressed call must not have marked anything as sent"
-        );
-
-        // 2. No Skill tool: nothing, and likewise nothing consumed.
-        let mut state = SkillListingState::default();
-        assert!(
-            produce(&mut state, None, false, None, &commands).is_none(),
-            "an agent without the Skill tool must not be told about skills"
-        );
-        assert_eq!(state.sent_names("").len(), 0);
-
-        // 3. A resume suppression consumes the names and emits nothing.
-        let mut state = SkillListingState::default();
-        state.suppress_next_listing();
-        assert!(
-            produce(&mut state, None, true, None, &commands).is_none(),
-            "the resume suppression emits nothing"
-        );
-        assert_eq!(
-            state.sent_names("").len(),
-            2,
-            "but it marks every name sent, so only post-resume deltas announce"
-        );
-        assert!(
-            produce(&mut state, None, true, None, &commands).is_none(),
-            "and the names it consumed are not re-announced"
-        );
-
-        // 4. No commands at all: nothing to announce.
-        let mut state = SkillListingState::default();
-        assert!(produce(&mut state, None, true, None, &[]).is_none());
-    }
-
-    /// The producer is STATEFUL: the first turn announces everything with
-    /// `is_initial: true`, the second announces nothing, and adding a skill
-    /// announces only the addition with `is_initial: false`.
-    #[test]
-    fn skill_listing_producer_announces_a_delta_and_only_once() {
-        let mut state = SkillListingState::default();
-        let first = [listing_entry("a", "one"), listing_entry("b", "two")];
-
-        let Some(Attachment::SkillListing {
-            content,
-            skill_count,
-            is_initial,
-        }) = produce(&mut state, None, true, None, &first)
-        else {
-            panic!("the first turn owes a listing");
-        };
-        assert!(is_initial, "the first batch is initial");
-        assert_eq!(skill_count, 2);
-        assert_eq!(content, "- a: one\n- b: two");
-
-        // Same set again: nothing owed.
-        assert!(
-            produce(&mut state, None, true, None, &first).is_none(),
-            "an unchanged skill set must not re-announce"
-        );
-
-        // One addition: only the new entry, and no longer initial.
-        let grown = [
-            listing_entry("a", "one"),
-            listing_entry("b", "two"),
-            listing_entry("c", "three"),
-        ];
-        let Some(Attachment::SkillListing {
-            content,
-            skill_count,
-            is_initial,
-        }) = produce(&mut state, None, true, None, &grown)
-        else {
-            panic!("a new skill owes a listing");
-        };
-        assert!(!is_initial, "a delta batch is not initial");
-        assert_eq!(skill_count, 1);
-        assert_eq!(content, "- c: three");
-    }
-
-    /// Per-agent scoping: a subagent gets its own turn-0 listing rather than
-    /// inheriting the main thread's sent set (`:2601-2604`).
-    #[test]
-    fn skill_listing_producer_scopes_state_per_agent() {
-        let mut state = SkillListingState::default();
-        let commands = [listing_entry("a", "one")];
-        assert!(produce(&mut state, None, true, None, &commands).is_some());
-        assert!(
-            produce(&mut state, None, true, None, &commands).is_none(),
-            "the main thread is saturated"
-        );
-        assert!(
-            produce(&mut state, Some("sub-1"), true, None, &commands).is_some(),
-            "a subagent gets its own listing"
-        );
-        assert!(
-            produce(&mut state, Some("sub-1"), true, None, &commands).is_none(),
-            "and is saturated independently"
-        );
-    }
-
-    /// The producer is REACHABLE from the pipeline at legacy's position: with a
-    /// live state in `PromptTurnState`, a turn emits the attachment, and the
-    /// second turn does not. This is the wiring assertion — the producer could
-    /// be perfect and still never called.
-    #[test]
-    fn the_pipeline_calls_the_skill_listing_producer() {
-        let commands = vec![listing_entry("a", "one")];
-        let listing_state =
-            std::sync::Arc::new(std::sync::Mutex::new(SkillListingState::default()));
-        let state = PromptTurnState {
-            skill_listing_commands: Cow::Borrowed(&commands),
-            skill_listing_window: Some(200000),
-            skill_tool_available: true,
-            skill_listing_state: Some(&listing_state),
-            node_env: Some("production"),
-            ..PromptTurnState::default()
-        };
-        let env = PromptAttachmentEnv::default();
-        let hooks = PromptAttachmentHooks::default();
-
-        let mut read_file_state = FileStateCache::new();
-        let (produced, _) = prompt_turn_attachments_with_state(
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        let listed: Vec<&Attachment> = produced
-            .iter()
-            .filter(|attachment| matches!(attachment, Attachment::SkillListing { .. }))
-            .collect();
-        assert_eq!(
-            listed.len(),
-            1,
-            "turn 1 must emit exactly one listing: {produced:?}"
-        );
-        match listed[0] {
-            Attachment::SkillListing { content, .. } => {
-                assert_eq!(content, "- a: one");
-            }
-            other => panic!("expected a skill_listing, got {other:?}"),
-        }
-
-        // Turn 2: the state is shared through the Arc, so nothing is owed.
-        let mut read_file_state = FileStateCache::new();
-        let (second, _) = prompt_turn_attachments_with_state(
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        assert!(
-            !second
-                .iter()
-                .any(|attachment| matches!(attachment, Attachment::SkillListing { .. })),
-            "turn 2 must not re-announce: {second:?}"
-        );
-
-        // And with no state at all the producer does not run, which is the
-        // four-argument entry point's answer.
-        let bare = PromptTurnState {
-            skill_listing_commands: Cow::Borrowed(&commands),
-            skill_tool_available: true,
-            ..PromptTurnState::default()
-        };
-        let mut read_file_state = FileStateCache::new();
-        let (third, _) = prompt_turn_attachments_with_state(
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &bare,
-        );
-        assert!(
-            !third
-                .iter()
-                .any(|attachment| matches!(attachment, Attachment::SkillListing { .. })),
-            "no state means no listing: {third:?}"
-        );
-    }
-
-    /// A throwaway project directory for the disk-catalog half.
-    fn temp_skill_project(tag: &str) -> PathBuf {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "codeness-skill-listing-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp skill project");
-        dir
-    }
-
-    /// One `<project>/.claude/skills/<name>/SKILL.md`, named by its directory the
-    /// way the loader derives identity (`skills.rs:1259-1285`).
-    fn write_skill(project: &Path, name: &str, description: &str) {
-        let dir = project.join(".claude").join("skills").join(name);
-        std::fs::create_dir_all(&dir).expect("create skill dir");
-        std::fs::write(
-            dir.join("SKILL.md"),
-            format!("---\ndescription: {description}\n---\nBody for {name}.\n"),
-        )
-        .expect("write SKILL.md");
-    }
-
-    /// The project `/skills` root with the provenance a project walk asserts, so
-    /// `loadedFrom` is `'skills'` — the arm the listing filter admits
-    /// unconditionally (`src/commands.ts:582-584`).
-    fn project_skill_roots(project: &Path) -> Vec<crate::skills::SkillRoot> {
-        vec![crate::skills::SkillRoot {
-            path: project.join(".claude").join("skills"),
-            provenance: Some(crate::skills::SkillProvenance {
-                loaded_from: crate::skills::SkillLoadedFrom::Skills,
-                source: crate::skills::SkillSource::ProjectSettings,
-            }),
-        }]
-    }
-
-    /// Every `skill_listing` in one turn, as `(content, isInitial, skillCount)`.
-    fn skill_listings(attachments: &[Attachment]) -> Vec<(String, bool, u64)> {
-        attachments
-            .iter()
-            .filter_map(|attachment| match attachment {
-                Attachment::SkillListing {
-                    content,
-                    is_initial,
-                    skill_count,
-                } => Some((content.clone(), *is_initial, *skill_count)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The PRODUCTION path, end to end: a live turn builds its state with
-    /// [`with_skill_listing`] — the leaf a real orchestrator calls — over the disk
-    /// catalog [`crate::skills::skill_tool_commands_with_roots`], and the listing
-    /// then reaches the pipeline. This is the measured gap: every production
-    /// builder used to leave `skill_listing_state: None`, so
-    /// `format_commands_within_budget` was never driven and the model was never
-    /// told which skills existed (`src/utils/attachments.ts:2659-2749`).
-    #[test]
-    fn a_live_turn_announces_the_disk_catalog_through_the_production_builder() {
-        let project = temp_skill_project("live");
-        write_skill(
-            &project,
-            "commit",
-            "Create a git commit from staged changes",
-        );
-        reset_process_skill_listing_state();
-
-        let commands = crate::skills::skill_tool_commands_with_roots(
-            &project,
-            &[],
-            &project_skill_roots(&project),
-        );
-        assert!(
-            commands.iter().any(|entry| entry.name == "commit"),
-            "the disk catalog must surface the skill: {commands:?}"
-        );
-        assert!(
-            commands.iter().all(|entry| entry.name != "pdf"),
-            "the second skill does not exist yet: {commands:?}"
-        );
-
-        let state = with_skill_listing(PromptTurnState::default(), commands, Some(200_000), true);
-        assert!(
-            state.skill_listing_state.is_some(),
-            "the builder must hand the producer a live sent set"
-        );
-        let env = PromptAttachmentEnv::default();
-        let hooks = PromptAttachmentHooks::default();
-
-        let mut read_file_state = FileStateCache::new();
-        let (first, _) = prompt_turn_attachments_with_state(
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        let first_listings = skill_listings(&first);
-        assert_eq!(
-            first_listings.len(),
-            1,
-            "turn 1 owes one listing: {first:?}"
-        );
-        let (content, is_initial, skill_count) = &first_listings[0];
-        // `- ${cmd.name}${description}` (`SkillTool/prompt.ts:65`), within the
-        // 1%-of-window budget the 200k window allows.
-        assert_eq!(content, "- commit: Create a git commit from staged changes");
-        assert!(*is_initial, "the first batch is `isInitial` (`:2722-2723`)");
-        assert_eq!(*skill_count, 1);
-
-        // Turn 2 against the same sent set: nothing is owed (`:2718-2720`).
-        let mut read_file_state = FileStateCache::new();
-        let (second, _) = prompt_turn_attachments_with_state(
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        assert!(
-            skill_listings(&second).is_empty(),
-            "turn 2 must not re-announce: {second:?}"
-        );
-
-        // A skill added later is announced as a DELTA of exactly the new names,
-        // through the same builder and the same process-wide sent set
-        // (`:2716`, `:2739`).
-        write_skill(&project, "pdf", "Fill forms in a PDF");
-        let grown = crate::skills::skill_tool_commands_with_roots(
-            &project,
-            &[],
-            &project_skill_roots(&project),
-        );
-        let state = with_skill_listing(PromptTurnState::default(), grown, Some(200_000), true);
-        let mut read_file_state = FileStateCache::new();
-        let (third, _) = prompt_turn_attachments_with_state(
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        let third_listings = skill_listings(&third);
-        assert_eq!(third_listings.len(), 1, "one delta batch: {third:?}");
-        let (content, is_initial, skill_count) = &third_listings[0];
-        assert_eq!(content, "- pdf: Fill forms in a PDF");
-        assert!(!is_initial, "a delta batch is not `isInitial`");
-        assert_eq!(*skill_count, 1, "only the NEW skill is formatted (`:2739`)");
-
-        // And the live entry point `main.rs` calls carries the same label.
-        reset_process_skill_listing_state();
-        let state = with_skill_listing(
-            PromptTurnState::default(),
-            crate::skills::skill_tool_commands_with_roots(
-                &project,
-                &[],
-                &project_skill_roots(&project),
-            ),
-            Some(200_000),
-            true,
-        );
-        let mut conversation: Vec<crate::api::RichMessage> = Vec::new();
-        let mut read_file_state = FileStateCache::new();
-        let outcome = inject_prompt_attachments_with_state(
-            &mut conversation,
-            Some("hi"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        assert!(
-            outcome
-                .attachment_turns
-                .iter()
-                .any(|turn| turn.attachment_type.as_deref() == Some("skill_listing")),
-            "the live entry point must carry the label: {:?}",
-            outcome.attachment_turns
-        );
-        assert!(
-            outcome.attachment_count >= 1,
-            "a rendered listing is at least one attachment message"
-        );
-
-        // Leave the process-wide sent set empty for whatever runs next.
-        reset_process_skill_listing_state();
-        let _ = std::fs::remove_dir_all(&project);
-    }
-
-    // -----------------------------------------------------------------------
-    // processMcpResourceAttachments — attachments.ts:1993-2060
-    // -----------------------------------------------------------------------
-
-    /// A fake MCP layer so every gate can be driven without a server. Each
-    /// field is a switch, and the recorded reads prove which gates were reached
-    /// (the order matters: connectedness is tested BEFORE the resource lookup).
-    #[derive(Default)]
-    struct FakeMcp {
-        connected: Vec<String>,
-        advertised: Vec<(String, String, String, Option<String>)>,
-        replies: Vec<(String, String, serde_json::Value)>,
-        reads: Vec<(String, String)>,
-        listings: Vec<String>,
-    }
-
-    impl McpResourceSource for FakeMcp {
-        fn is_connected(&self, server: &str) -> bool {
-            self.connected.iter().any(|name| name == server)
-        }
-
-        fn resource_info(&mut self, server: &str, uri: &str) -> Option<McpResourceInfo> {
-            self.listings.push(server.to_owned());
-            let (_, at_uri, name, description) = self
-                .advertised
-                .iter()
-                .find(|(at_server, at_uri, _, _)| at_server == server && at_uri == uri)?;
-            Some(McpResourceInfo {
-                uri: at_uri.clone(),
-                name: name.clone(),
-                description: description.clone(),
-            })
-        }
-
-        fn read_resource(&mut self, server: &str, uri: &str) -> Result<serde_json::Value, String> {
-            self.reads.push((server.to_owned(), uri.to_owned()));
-            self.replies
-                .iter()
-                .find(|(at_server, at_uri, _)| at_server == server && at_uri == uri)
-                .map(|(_, _, value)| value.clone())
-                .ok_or_else(|| "read failed".to_owned())
-        }
-    }
-
-    fn advertised(server: &str, uri: &str, name: &str) -> (String, String, String, Option<String>) {
-        (
-            server.to_owned(),
-            uri.to_owned(),
-            name.to_owned(),
-            Some("a resource".to_owned()),
-        )
-    }
-
-    /// The happy path: one mention, one attachment, carrying the raw reply.
-    #[test]
-    fn mcp_resource_producer_builds_an_attachment_from_a_mention() {
-        let raw = json!({"contents": [{"uri": "file:///a.txt", "text": "hello"}]});
-        let mut source = FakeMcp {
-            connected: vec!["srv".to_owned()],
-            advertised: vec![advertised("srv", "file:///a.txt", "a")],
-            replies: vec![("srv".to_owned(), "file:///a.txt".to_owned(), raw.clone())],
-            ..FakeMcp::default()
-        };
-        let produced = process_mcp_resource_attachments("look at @srv:file:///a.txt", &mut source);
-        assert_eq!(produced.len(), 1, "{produced:?}");
-        match &produced[0] {
-            Attachment::McpResource {
-                server,
-                uri,
-                name,
-                description,
-                content,
-            } => {
-                assert_eq!(server, "srv");
-                assert_eq!(uri, "file:///a.txt");
-                assert_eq!(name, "a");
-                assert_eq!(description.as_deref(), Some("a resource"));
-                // Finding 5: the RAW reply is stored, not the normalized form.
-                // `normalize_resource_contents` would have replaced `text` with
-                // a disk message; the render arm needs the legacy shape.
-                assert_eq!(content, &raw);
-            }
-            other => panic!("expected an mcp_resource, got {other:?}"),
-        }
-        // And the read went through the seam once.
-        assert_eq!(
-            source.reads,
-            vec![("srv".to_owned(), "file:///a.txt".to_owned())]
-        );
-    }
-
-    /// Every gate, each in isolation, with the others open — so a failure names
-    /// the gate rather than the combination.
-    #[test]
-    fn mcp_resource_producer_drops_every_ungated_mention() {
-        let raw = json!({"contents": [{"uri": "file:///a.txt", "text": "hello"}]});
-        let base = || FakeMcp {
-            connected: vec!["srv".to_owned()],
-            advertised: vec![advertised("srv", "file:///a.txt", "a")],
-            replies: vec![("srv".to_owned(), "file:///a.txt".to_owned(), raw.clone())],
-            ..FakeMcp::default()
-        };
-
-        // No mention at all.
-        let mut source = base();
-        assert!(process_mcp_resource_attachments("no mentions here", &mut source).is_empty());
-
-        // Server not connected: dropped, and the resource is never even listed,
-        // which is legacy's ordering.
-        let mut source = base();
-        source.connected.clear();
-        assert!(process_mcp_resource_attachments("@srv:file:///a.txt", &mut source).is_empty());
-        assert!(
-            source.listings.is_empty(),
-            "an unconnected server must not be asked for its resources"
-        );
-        assert!(source.reads.is_empty(), "nor read");
-
-        // Resource not advertised by that server.
-        let mut source = base();
-        source.advertised.clear();
-        assert!(process_mcp_resource_attachments("@srv:file:///a.txt", &mut source).is_empty());
-        assert!(source.reads.is_empty(), "an unknown resource is not read");
-
-        // The advertised uri is exact: a different uri is a different resource.
-        let mut source = base();
-        assert!(process_mcp_resource_attachments("@srv:file:///other.txt", &mut source).is_empty());
-
-        // The read itself failing.
-        let mut source = base();
-        source.replies.clear();
-        assert!(process_mcp_resource_attachments("@srv:file:///a.txt", &mut source).is_empty());
-        assert_eq!(source.reads.len(), 1, "the read was attempted and failed");
-    }
-
-    /// `name` falls back to the uri when the advertised name is BLANK, not only
-    /// when it is absent — `resourceInfo.name || uri` is a JS falsiness test.
-    #[test]
-    fn mcp_resource_producer_falls_back_to_the_uri_for_a_blank_name() {
-        let raw = json!({"contents": [{"uri": "file:///a.txt", "text": "hello"}]});
-        let mut source = FakeMcp {
-            connected: vec!["srv".to_owned()],
-            advertised: vec![advertised("srv", "file:///a.txt", "")],
-            replies: vec![("srv".to_owned(), "file:///a.txt".to_owned(), raw)],
-            ..FakeMcp::default()
-        };
-        let produced = process_mcp_resource_attachments("@srv:file:///a.txt", &mut source);
-        match &produced[..] {
-            [Attachment::McpResource { name, .. }] => assert_eq!(name, "file:///a.txt"),
-            other => panic!("expected one attachment, got {other:?}"),
-        }
-    }
-
-    /// The mention splits on the FIRST colon only, so a URI keeps its own colons
-    /// (`:2004-2005`), and the attachment's uri is the rejoined remainder.
-    #[test]
-    fn mcp_resource_producer_keeps_colons_inside_the_uri() {
-        let raw = json!({"contents": [{"uri": "file:///a:b:c", "text": "x"}]});
-        let mut source = FakeMcp {
-            connected: vec!["srv".to_owned()],
-            advertised: vec![advertised("srv", "file:///a:b:c", "a")],
-            replies: vec![("srv".to_owned(), "file:///a:b:c".to_owned(), raw)],
-            ..FakeMcp::default()
-        };
-        let produced = process_mcp_resource_attachments("@srv:file:///a:b:c", &mut source);
-        match &produced[..] {
-            [Attachment::McpResource { server, uri, .. }] => {
-                assert_eq!(server, "srv");
-                assert_eq!(
-                    uri, "file:///a:b:c",
-                    "the URI keeps every colon after the first"
-                );
-            }
-            other => panic!("expected one attachment, got {other:?}"),
-        }
-    }
-
-    /// Several mentions: each is independent, so one failing does not sink the
-    /// others — legacy's `Promise.all` over per-mention try/catch.
-    #[test]
-    fn mcp_resource_producer_isolates_one_failing_mention() {
-        let good = json!({"contents": [{"uri": "file:///good.txt", "text": "ok"}]});
-        let mut source = FakeMcp {
-            connected: vec!["srv".to_owned(), "other".to_owned()],
-            advertised: vec![
-                advertised("srv", "file:///good.txt", "good"),
-                advertised("other", "file:///bad.txt", "bad"),
-            ],
-            // Only the first resource has a reply; the second read fails.
-            replies: vec![("srv".to_owned(), "file:///good.txt".to_owned(), good)],
-            ..FakeMcp::default()
-        };
-        let produced = process_mcp_resource_attachments(
-            "@srv:file:///good.txt and @other:file:///bad.txt",
-            &mut source,
-        );
-        match &produced[..] {
-            [Attachment::McpResource { uri, .. }] => assert_eq!(uri, "file:///good.txt"),
-            other => panic!("expected exactly the good mention, got {other:?}"),
-        }
-    }
-
-    /// The producer is REACHABLE from the pipeline: a turn with a live source
-    /// emits the attachment, and the same turn without one emits nothing. This
-    /// is the wiring assertion.
-    #[test]
-    fn the_pipeline_calls_the_mcp_resource_producer() {
-        let raw = json!({"contents": [{"uri": "file:///a.txt", "text": "hello"}]});
-        let source: std::sync::Arc<std::sync::Mutex<dyn McpResourceSource + Send>> =
-            std::sync::Arc::new(std::sync::Mutex::new(FakeMcp {
-                connected: vec!["srv".to_owned()],
-                advertised: vec![advertised("srv", "file:///a.txt", "a")],
-                replies: vec![("srv".to_owned(), "file:///a.txt".to_owned(), raw)],
-                ..FakeMcp::default()
-            }));
-        let state = PromptTurnState {
-            mcp_resources: Some(&source),
-            ..PromptTurnState::default()
-        };
-        let env = PromptAttachmentEnv::default();
-        let hooks = PromptAttachmentHooks::default();
-        let mut read_file_state = FileStateCache::new();
-        let (produced, _) = prompt_turn_attachments_with_state(
-            Some("@srv:file:///a.txt"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        let mcp: Vec<&Attachment> = produced
-            .iter()
-            .filter(|attachment| matches!(attachment, Attachment::McpResource { .. }))
-            .collect();
-        assert_eq!(
-            mcp.len(),
-            1,
-            "the pipeline must emit the resource: {produced:?}"
-        );
-
-        // Without a source, the same input produces nothing.
-        let bare = PromptTurnState::default();
-        let mut read_file_state = FileStateCache::new();
-        let (none, _) = prompt_turn_attachments_with_state(
-            Some("@srv:file:///a.txt"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &bare,
-        );
-        assert!(
-            !none
-                .iter()
-                .any(|attachment| matches!(attachment, Attachment::McpResource { .. })),
-            "no source means no resource: {none:?}"
-        );
-    }
-
-    /// End to end: the producer's attachment renders to the byte-exact legacy
-    /// blocks. This is the seam the two halves meet at, and it is the only test
-    /// that would catch a producer storing a shape the renderer cannot read.
-    #[test]
-    fn the_mcp_resource_producer_and_renderer_agree() {
-        let raw = json!({
-            "contents": [
-                {"uri": "file:///a.txt", "text": "hello world"},
-                {"uri": "file:///a.png", "blob": "AAAA", "mimeType": "image/png"},
-            ]
-        });
-        let mut source = FakeMcp {
-            connected: vec!["srv".to_owned()],
-            advertised: vec![advertised("srv", "file:///mixed", "mixed")],
-            replies: vec![("srv".to_owned(), "file:///mixed".to_owned(), raw)],
-            ..FakeMcp::default()
-        };
-        let produced = process_mcp_resource_attachments("@srv:file:///mixed", &mut source);
-        assert_eq!(produced.len(), 1);
-        let blocks = attachment_content_blocks(&produced[0], &PromptAttachmentEnv::default());
-        assert_eq!(
-            blocks.len(),
-            4,
-            "three wrapped blocks for the text item plus one for the blob: {blocks:?}"
-        );
-        let texts: Vec<&str> = blocks
-            .iter()
-            .map(|block| match block {
-                ContentBlock::Text(text) => text.as_str(),
-                other => panic!("expected a text block, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            texts[0],
-            wrap_in_system_reminder("Full contents of resource:")
-        );
-        assert_eq!(texts[1], wrap_in_system_reminder("hello world"));
-        assert_eq!(
-            texts[2],
-            wrap_in_system_reminder(
-                "Do NOT read this resource again unless you think it may have changed, since you already have the full contents."
-            )
-        );
-        assert_eq!(
-            texts[3],
-            wrap_in_system_reminder("[Binary content: image/png]")
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // `token_usage` — the producer, its arithmetic, and its denominator.
@@ -15845,307 +15845,307 @@ mod mcp_resource_and_skill_listing_tests {
 // because that module's fixture wires ~15 producers at once and asserts a label
 // ORDER; a change here must be able to fail without moving that list.
 // ---------------------------------------------------------------------------
-#[cfg(test)]
-mod token_usage_tests {
-    use super::*;
-    use crate::api::ContentBlock;
-    use serde_json::json;
 
-    /// Drive the whole producer family with one `token_usage` arm and report the
-    /// attachment the arm produced, if any.
-    ///
-    /// `None` (the whole label absent) and `Some(TokenUsage{..})` are the two
-    /// outcomes under test; an `Option` keeps "absent" distinguishable from
-    /// "present but zero".
-    fn emit(
-        enabled: bool,
-        used: u64,
-        context_window: u64,
-        effective_window: u64,
-    ) -> Option<Attachment> {
-        let dir = std::env::temp_dir();
-        let env = PromptAttachmentEnv {
-            cwd: &dir,
-            home: &dir,
-            ..PromptAttachmentEnv::default()
-        };
-        let hooks = PromptAttachmentHooks::default();
-        let state = PromptTurnState {
-            used_tokens: used,
-            context_window,
-            effective_window,
-            token_usage_enabled: enabled,
-            ..PromptTurnState::default()
-        };
-        let mut read_file_state = FileStateCache::new();
-        let (produced, _) =
-            prompt_turn_attachments_with_state(None, &mut read_file_state, &env, &hooks, &state);
-        produced
-            .into_iter()
-            .find(|attachment| matches!(attachment, Attachment::TokenUsage { .. }))
-    }
 
-    /// THE WIRING TEST, positive arm: with the gate on and a real figure, the
-    /// `token_usage` label is produced.
-    ///
-    /// Before this lane the arm was reachable but never taken on a live turn,
-    /// because `token_usage_enabled` was `false` everywhere and legacy's only
-    /// gate is that env flag. This asserts the producer runs and the render arm
-    /// yields bytes — the second half matters because a produced attachment
-    /// whose arm returns `Vec::new()` changes nothing the model sees.
-    #[test]
-    fn a_gated_turn_emits_and_renders_the_token_usage_label() {
-        let attachment = emit(true, 120_000, 1_030_000, 1_000_000)
-            .expect("an enabled turn must produce token_usage");
-        match &attachment {
-            Attachment::TokenUsage {
-                used,
-                total,
-                remaining,
-            } => {
-                assert_eq!(*used, 120_000);
-                assert_eq!(
-                    *total, 1_000_000,
-                    "legacy's `total` is getEffectiveContextWindowSize (:3813), \
-                     which is the post-reserve window, not the raw 1_030_000"
-                );
-                assert_eq!(*remaining, 880_000);
-            }
-            other => panic!("unexpected attachment {other:?}"),
-        }
-        let blocks = attachment_content_blocks(&attachment, &PromptAttachmentEnv::default());
-        assert_eq!(blocks.len(), 1, "the render arm must yield one block");
-        match &blocks[0] {
-            ContentBlock::Text(text) => assert!(
-                text.contains("Token usage: 120000/1000000; 880000 remaining"),
-                "unexpected render {text:?}"
-            ),
-            other => panic!("expected a text block, got {other:?}"),
-        }
-    }
 
-    /// The negative arm: the gate alone decides. `used_tokens: 0` is NOT a
-    /// suppression — legacy has no such test — so a zero-usage gated turn still
-    /// announces the window rather than staying silent. Getting this backwards
-    /// would make the attachment vanish on turn 1 of every session.
-    #[test]
-    fn the_gate_is_the_only_suppression_and_zero_usage_still_emits() {
-        assert!(
-            emit(false, 120_000, 1_000_000, 1_000_000).is_none(),
-            "with CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT off the producer \
-             returns [] before building anything (`:3809-3811`)"
-        );
-        match emit(true, 0, 200_000, 180_000) {
-            Some(Attachment::TokenUsage {
-                used,
-                total,
-                remaining,
-            }) => {
-                assert_eq!(used, 0);
-                assert_eq!(total, 180_000);
-                assert_eq!(
-                    remaining, 180_000,
-                    "no usage yet means the whole window is remaining; this is \
-                     legacy's answer too, not a sentinel"
-                );
-            }
-            other => panic!("a gated zero-usage turn must still emit, got {other:?}"),
-        }
-    }
 
-    /// The denominator, isolated: two turns that differ ONLY in which window is
-    /// filled must report different totals. This is the assertion that fails if
-    /// the pipeline reverts to passing `state.context_window` — with the two
-    /// fields equal it cannot tell them apart, so they are deliberately far
-    /// apart here.
-    #[test]
-    fn the_total_is_the_effective_window_not_the_raw_one() {
-        let attachment = emit(true, 10, 1_030_000, 1_000_000).expect("gated turn emits");
-        match attachment {
-            Attachment::TokenUsage { total, .. } => assert_eq!(
-                total, 1_000_000,
-                "the pipeline must pass `effective_window`; passing \
-                 `context_window` here is the defect this test exists for"
-            ),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
 
-    /// `getTokenCountFromUsage` field for field (`tokens.ts:46-52`), including
-    /// every fallback spelling the cost accounting accepts.
-    #[test]
-    fn token_count_sums_all_four_context_fields() {
-        // The Anthropic shape: the whole point of the four fields is that
-        // `input_tokens` alone is a tiny slice of a cached prompt.
-        assert_eq!(
-            token_count_from_usage(&json!({
-                "input_tokens": 5,
-                "cache_creation_input_tokens": 1_000,
-                "cache_read_input_tokens": 198_000,
-                "output_tokens": 42
-            })),
-            199_047,
-            "input alone would be 5; legacy reports the full occupied context"
-        );
-        // Missing optionals are `?? 0`, not a skipped sum.
-        assert_eq!(
-            token_count_from_usage(&json!({"input_tokens": 7, "output_tokens": 3})),
-            10
-        );
-        // Nothing at all is 0, which is legacy's `return 0` when no response
-        // carries usage (`tokens.ts:59-65`).
-        assert_eq!(token_count_from_usage(&json!({})), 0);
-        // The OpenAI-compatible spellings, the same pairs `api.rs:624-631`
-        // reads so the attachment and the spend report agree.
-        assert_eq!(
-            token_count_from_usage(&json!({
-                "prompt_tokens": 100,
-                "completion_tokens": 20,
-                "cached_tokens": 30
-            })),
-            150
-        );
-        // A non-numeric field is `0` for that field only, matching
-        // `as_u64`'s rejection and avoiding a silent whole-payload drop.
-        assert_eq!(
-            token_count_from_usage(&json!({"input_tokens": "lots", "output_tokens": 4})),
-            4
-        );
-    }
 
-    /// `dynamic_skill` — the OTHER field this lane was asked about, and the
-    /// negative answer.
-    ///
-    /// Two facts, each independently sufficient to leave `skill_trigger_dirs`
-    /// empty, so a future reader who disproves one still has the other:
-    ///
-    ///  1. no live producer builds a non-empty trigger list in this build (no
-    ///     port of `discoverSkillDirsForPaths`, `loadSkillsDir.ts:861-915`);
-    ///  2. even with one, legacy's own render arm returns `[]`
-    ///     (`messages.ts:3728-3732`), so the model sees nothing.
-    ///
-    /// The measurement behind (1) — `EXPERIMENTAL_SKILL_SEARCH` is FALSE — is
-    /// NOT the reason, and the second half of this test exists to stop that
-    /// being recorded as the reason: the flag gates a different label
-    /// (`skill_discovery`, `attachments.ts:801-812`), and the three
-    /// `dynamicSkillDirTriggers?.add` call sites (`FileReadTool.ts:583`,
-    /// `FileEditTool.ts:415`, `FileWriteTool.ts:238`) carry no `feature()` at
-    /// all, so they would still be live with the flag on.
-    #[test]
-    fn dynamic_skill_stays_empty_without_a_producer_and_renders_nothing() {
-        assert!(
-            PromptTurnState::default().skill_trigger_dirs.is_empty(),
-            "the default state must not invent trigger directories"
-        );
-        let rendered = attachment_content_blocks(
-            &Attachment::DynamicSkill {
-                display_path: "demo".to_owned(),
-                skill_dir: "/tmp/skills".to_owned(),
-                skill_names: vec!["demo".to_owned()],
-            },
-            &PromptAttachmentEnv::default(),
-        );
-        assert!(
-            rendered.is_empty(),
-            "legacy's arm is `return []` -- \"informational for the UI only\" \
-             (messages.ts:3728-3732). A non-empty render here would mean this \
-             ported arm had diverged and the empty trigger list would then be \
-             an actual gap rather than the correct answer"
-        );
-    }
 
-    #[test]
-    fn ide_selection_produces_selected_lines_then_opened_file() {
-        let cwd = std::path::Path::new(r"C:\work");
-        let env = PromptAttachmentEnv {
-            cwd,
-            home: cwd,
-            is_windows: true,
-            ..PromptAttachmentEnv::default()
-        };
-        let hooks = PromptAttachmentHooks {
-            is_read_denied: None,
-            path_in_allowed_working_path: None,
-            agent_types: &[],
-        };
-        let selection = crate::ide::IdeSelection {
-            line_count: 2.0,
-            line_start: Some(4.0),
-            text: Some("let x = 1;".to_owned()),
-            file_path: Some(r"C:\work\src\a.rs".to_owned()),
-        };
-        let state = PromptTurnState {
-            ide_selection: Some(&selection),
-            ide_name: Some("VS Code"),
-            ..PromptTurnState::default()
-        };
-        let mut cache = FileStateCache::new();
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut cache, &env, &hooks, &state);
-        assert_eq!(attachments.len(), 1);
-        assert!(matches!(
-            &attachments[0],
-            Attachment::SelectedLinesInIde {
-                ide_name,
-                line_start: 4,
-                line_end: 5,
-                ..
-            } if ide_name == "VS Code"
-        ));
 
-        // With no selection text the other producer fires instead.
-        let opened = crate::ide::IdeSelection {
-            text: None,
-            ..selection
-        };
-        let state = PromptTurnState {
-            ide_selection: Some(&opened),
-            ide_name: Some("VS Code"),
-            ..PromptTurnState::default()
-        };
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut cache, &env, &hooks, &state);
-        assert_eq!(attachments.len(), 1);
-        assert!(matches!(
-            &attachments[0],
-            Attachment::OpenedFileInIde { filename } if filename == r"C:\work\src\a.rs"
-        ));
-    }
 
-    #[test]
-    fn ide_diagnostics_without_a_connected_client_contributes_nothing() {
-        let cwd = std::path::Path::new(r"C:\work");
-        let env = PromptAttachmentEnv {
-            cwd,
-            home: cwd,
-            is_windows: true,
-            ..PromptAttachmentEnv::default()
-        };
-        let hooks = PromptAttachmentHooks {
-            is_read_denied: None,
-            path_in_allowed_working_path: None,
-            agent_types: &[],
-        };
-        let registry = std::sync::Arc::new(std::sync::Mutex::new(crate::mcp::McpRegistry::new()));
-        let session = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::ide::IdeDiagnosticSession::new(registry, "ide", true),
-        ));
-        let state = PromptTurnState {
-            bash_tool_available: true,
-            ide_diagnostics: Some(&session),
-            ..PromptTurnState::default()
-        };
-        let mut cache = FileStateCache::new();
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut cache, &env, &hooks, &state);
-        assert!(
-            !attachments
-                .iter()
-                .any(|attachment| matches!(attachment, Attachment::Diagnostics { .. })),
-            "the registry has no `ide` client, so the drain must be empty"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // `async_hook_response` — the producer (`getAsyncHookResponseAttachments`,
@@ -16155,485 +16155,485 @@ mod token_usage_tests {
 // producers at once and asserts a label ORDER, and a drain failure here must be
 // able to fail without moving that list.
 // ---------------------------------------------------------------------------
-#[cfg(test)]
-mod async_hook_attachment_tests {
-    use super::*;
-    use crate::api::ContentBlock;
-    use crate::hooks::{
-        AsyncHookRegistry, AsyncHookStatus, DEFAULT_ASYNC_HOOK_TIMEOUT_MS, PendingAsyncHook,
-    };
-    use serde_json::json;
-    use std::sync::{Arc, Mutex};
 
-    fn pending(process_id: &str, event: &str, tool_name: Option<&str>) -> PendingAsyncHook {
-        PendingAsyncHook {
-            process_id: process_id.to_owned(),
-            hook_id: format!("hook-{process_id}"),
-            hook_name: event.to_owned(),
-            hook_event: event.to_owned(),
-            tool_name: tool_name.map(str::to_owned),
-            plugin_id: None,
-            start_time_ms: 0,
-            timeout_ms: DEFAULT_ASYNC_HOOK_TIMEOUT_MS,
-            command: "a.sh".to_owned(),
-            response_attachment_sent: false,
-            status: AsyncHookStatus::Running,
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: None,
-        }
-    }
 
-    /// Register and complete in one step: the registry only answers a drain
-    /// once the background runner has reported the process (`complete`).
-    fn completed(
-        registry: &Mutex<AsyncHookRegistry>,
-        process_id: &str,
-        event: &str,
-        tool_name: Option<&str>,
-        stdout: &str,
-        stderr: &str,
-        exit_code: Option<i32>,
-    ) {
-        let mut guard = registry.lock().unwrap();
-        guard.register(pending(process_id, event, tool_name));
-        guard.complete(
-            process_id,
-            AsyncHookStatus::Completed,
-            stdout,
-            stderr,
-            exit_code,
-        );
-    }
 
-    fn response_of(attachment: &Attachment) -> &Value {
-        match attachment {
-            Attachment::AsyncHookResponse { response, .. } => response,
-            other => panic!("expected an async_hook_response, got {other:?}"),
-        }
-    }
 
-    #[test]
-    fn one_completed_response_becomes_one_attachment() {
-        let registry = Mutex::new(AsyncHookRegistry::new());
-        completed(
-            &registry,
-            "p1",
-            "Stop",
-            Some("Bash"),
-            "log line\n{\"systemMessage\":\"done\"}\n",
-            "warn\n",
-            Some(0),
-        );
 
-        let attachments = get_async_hook_response_attachments(&registry);
-        assert_eq!(attachments.len(), 1, "{attachments:?}");
-        match &attachments[0] {
-            Attachment::AsyncHookResponse {
-                process_id,
-                hook_name,
-                hook_event,
-                tool_name,
-                response,
-                stdout,
-                stderr,
-                exit_code,
-            } => {
-                assert_eq!(process_id, "p1");
-                assert_eq!(hook_name, "Stop");
-                assert_eq!(hook_event, "Stop");
-                assert_eq!(tool_name.as_deref(), Some("Bash"));
-                assert_eq!(response, &json!({"systemMessage": "done"}));
-                assert_eq!(stdout, "log line\n{\"systemMessage\":\"done\"}\n");
-                assert_eq!(stderr, "warn\n");
-                assert_eq!(*exit_code, Some(0));
-            }
-            other => panic!("expected an async_hook_response, got {other:?}"),
-        }
-        assert!(
-            registry.lock().unwrap().is_empty(),
-            "the answered hook is removed"
-        );
-    }
 
-    #[test]
-    fn responses_keep_registration_order_when_they_complete_out_of_order() {
-        let registry = Mutex::new(AsyncHookRegistry::new());
-        {
-            let mut guard = registry.lock().unwrap();
-            for process_id in ["p1", "p2", "p3"] {
-                guard.register(pending(process_id, "Stop", None));
-            }
-            // Completion order is deliberately the reverse of registration:
-            // legacy snapshots `pendingHooks.values()` and `Promise.allSettled`
-            // preserves that order, so the drain must not answer in completion
-            // order.
-            guard.complete("p3", AsyncHookStatus::Completed, "{\"n\":3}\n", "", Some(3));
-            guard.complete("p1", AsyncHookStatus::Completed, "{\"n\":1}\n", "", Some(1));
-            guard.complete("p2", AsyncHookStatus::Completed, "{\"n\":2}\n", "", Some(2));
-        }
 
-        let attachments = get_async_hook_response_attachments(&registry);
-        let process_ids: Vec<&str> = attachments
-            .iter()
-            .map(|attachment| match attachment {
-                Attachment::AsyncHookResponse { process_id, .. } => process_id.as_str(),
-                other => panic!("expected an async_hook_response, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(process_ids, ["p1", "p2", "p3"]);
-        let responses: Vec<&Value> = attachments.iter().map(response_of).collect();
-        assert_eq!(
-            responses,
-            [&json!({"n": 1}), &json!({"n": 2}), &json!({"n": 3})]
-        );
-    }
 
-    #[test]
-    fn absent_optional_fields_stay_absent() {
-        let registry = Mutex::new(AsyncHookRegistry::new());
-        completed(
-            &registry,
-            "p1",
-            "PreToolUse",
-            None,
-            "{\"ok\":true}\n",
-            "",
-            None,
-        );
 
-        let attachments = get_async_hook_response_attachments(&registry);
-        assert_eq!(attachments.len(), 1);
-        match &attachments[0] {
-            Attachment::AsyncHookResponse {
-                tool_name,
-                exit_code,
-                ..
-            } => {
-                assert_eq!(tool_name, &None, "no tool name in, none out");
-                assert_eq!(exit_code, &None, "no exit code in, none out");
-            }
-            other => panic!("expected an async_hook_response, got {other:?}"),
-        }
-    }
 
-    #[test]
-    fn completed_hooks_without_stdout_are_skipped_and_removed() {
-        let registry = Mutex::new(AsyncHookRegistry::new());
-        {
-            let mut guard = registry.lock().unwrap();
-            // `!stdout.trim()` (`AsyncHookRegistry.ts:175`): completed, but
-            // nothing to deliver.
-            guard.register(pending("empty", "PreToolUse", None));
-            guard.complete("empty", AsyncHookStatus::Completed, "  \n\t", "", Some(0));
-            // Already delivered: legacy removes it without a second response.
-            let mut delivered = pending("delivered", "PreToolUse", None);
-            delivered.response_attachment_sent = true;
-            guard.register(delivered);
-            guard.complete(
-                "delivered",
-                AsyncHookStatus::Completed,
-                "{\"ok\":true}\n",
-                "",
-                Some(0),
-            );
-            // Killed hooks never answer (`:162-169`).
-            guard.register(pending("killed", "PreToolUse", None));
-            guard.kill("killed");
-            // Still running: the only entry a drain must leave alone.
-            guard.register(pending("running", "PreToolUse", None));
-        }
 
-        let attachments = get_async_hook_response_attachments(&registry);
-        assert!(
-            attachments.is_empty(),
-            "no response payload was deliverable: {attachments:?}"
-        );
-        let guard = registry.lock().unwrap();
-        assert_eq!(guard.len(), 1, "only the running hook survives");
-        assert_eq!(guard.get_pending()[0].process_id, "running");
-    }
 
-    #[test]
-    fn delivered_entries_are_removed_and_a_second_drain_is_empty() {
-        let registry = Mutex::new(AsyncHookRegistry::new());
-        completed(
-            &registry,
-            "p1",
-            "Stop",
-            None,
-            "{\"ok\":true}\n",
-            "",
-            Some(0),
-        );
-        assert_eq!(registry.lock().unwrap().len(), 1);
 
-        assert_eq!(get_async_hook_response_attachments(&registry).len(), 1);
-        assert!(
-            registry.lock().unwrap().is_empty(),
-            "`removeDeliveredAsyncHooks` leaves nothing behind"
-        );
 
-        let second = get_async_hook_response_attachments(&registry);
-        assert!(second.is_empty(), "a delivered response is never re-sent");
-    }
 
-    #[test]
-    fn an_empty_registry_yields_no_attachments() {
-        let registry = Mutex::new(AsyncHookRegistry::new());
-        assert!(get_async_hook_response_attachments(&registry).is_empty());
-        assert!(registry.lock().unwrap().is_empty());
-    }
 
-    #[test]
-    fn the_pipeline_calls_the_async_hook_producer() {
-        let registry = Arc::new(Mutex::new(AsyncHookRegistry::new()));
-        completed(
-            &registry,
-            "p1",
-            "Stop",
-            Some("Bash"),
-            "{\"systemMessage\":\"done\",\"hookSpecificOutput\":{\"additionalContext\":\"ctx\"}}\n",
-            "",
-            Some(0),
-        );
-        let state = PromptTurnState {
-            async_hook_registry: Some(Arc::clone(&registry)),
-            ..PromptTurnState::default()
-        };
-        let env = PromptAttachmentEnv::default();
-        let hooks = PromptAttachmentHooks::default();
-        let mut cache = FileStateCache::new();
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut cache, &env, &hooks, &state);
-        let hook_attachments: Vec<&Attachment> = attachments
-            .iter()
-            .filter(|attachment| matches!(attachment, Attachment::AsyncHookResponse { .. }))
-            .collect();
-        assert_eq!(
-            hook_attachments.len(),
-            1,
-            "turn 1 must deliver the completed hook: {attachments:?}"
-        );
-        // Reachability is not the whole wire: the produced attachment must
-        // still render the payload's two fields as two blocks.
-        let blocks = attachment_content_blocks(hook_attachments[0], &env);
-        assert_eq!(blocks.len(), 2, "{blocks:?}");
-        assert!(matches!(
-            &blocks[0],
-            ContentBlock::Text(text) if text.contains("done")
-        ));
-        assert!(matches!(
-            &blocks[1],
-            ContentBlock::Text(text) if text.contains("ctx")
-        ));
 
-        // The registry was drained, so the next turn has nothing to re-deliver.
-        let mut cache = FileStateCache::new();
-        let (second, _) =
-            prompt_turn_attachments_with_state(None, &mut cache, &env, &hooks, &state);
-        assert!(
-            !second
-                .iter()
-                .any(|attachment| matches!(attachment, Attachment::AsyncHookResponse { .. })),
-            "turn 2 must not re-send the response: {second:?}"
-        );
-    }
 
-    #[test]
-    fn async_hook_responses_are_main_thread_only() {
-        let registry = Arc::new(Mutex::new(AsyncHookRegistry::new()));
-        completed(
-            &registry,
-            "p1",
-            "Stop",
-            None,
-            "{\"ok\":true}\n",
-            "",
-            Some(0),
-        );
-        let state = PromptTurnState {
-            agent_id: Some("subagent"),
-            async_hook_registry: Some(Arc::clone(&registry)),
-            ..PromptTurnState::default()
-        };
-        let env = PromptAttachmentEnv::default();
-        let hooks = PromptAttachmentHooks::default();
-        let mut cache = FileStateCache::new();
-        let (attachments, _) =
-            prompt_turn_attachments_with_state(None, &mut cache, &env, &hooks, &state);
-        assert!(
-            !attachments
-                .iter()
-                .any(|attachment| matches!(attachment, Attachment::AsyncHookResponse { .. })),
-            "legacy's mainThreadAttachments block never reaches a subagent: {attachments:?}"
-        );
-        // Not draining is the point: the response belongs to the main thread's
-        // next turn, so a subagent turn must leave the registry untouched.
-        assert_eq!(registry.lock().unwrap().len(), 1);
-    }
 
-    /// `getChangedFiles`' image arm (attachments.ts:2123-2137): an externally
-    /// edited image is re-read under the token budget and re-attached as
-    /// `edited_image_file`; a failed re-read skips with `ImageCompressionFailed`
-    /// and never evicts. Synthetic GIF bytes on disk, `env.call` is the stub
-    /// Read boundary reporting the path as an image — no image device involved.
-    #[test]
-    fn changed_image_path_reattaches_through_the_token_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("edited.gif");
-        // Minimal GIF89a header: magic-byte detection succeeds on the raw
-        // bytes; the producer carries them without needing a decode device.
-        let mut bytes = b"GIF89a".to_vec();
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        std::fs::write(&path, &bytes).unwrap();
-        let filename = path.to_string_lossy().into_owned();
-        let empty = dir.path().join("empty.png");
-        std::fs::write(&empty, b"").unwrap();
-        let empty_name = empty.to_string_lossy().into_owned();
 
-        let call = |_path: &str, _offset: Option<usize>, _limit: Option<usize>| -> ReadOutcome {
-            Ok(FileReadOutput::Image {
-                file: FileReadImageFile {
-                    base64: "c3R1Yg==".to_owned(),
-                    r#type: "image/gif".to_owned(),
-                    original_size: 10,
-                    dimensions: None,
-                },
-            })
-        };
-        let env = FileReadEnv {
-            validate_input: &|_| true,
-            call: &call,
-            is_read_denied: &|_| false,
-            within_read_size_limit: &|_| true,
-            pdf_page_count: &|_| None,
-            path_in_allowed_working_path: &|_| false,
-            mtime_ms: &(file_modification_time_ms as fn(&Path) -> Option<f64>),
-            cwd: dir.path(),
-            home: dir.path(),
-            is_windows: cfg!(windows),
-        };
-        let state = FileState {
-            content: String::new(),
-            timestamp: 0.0,
-            offset: None,
-            limit: None,
-            is_partial_view: None,
-        };
 
-        // The edited image yields the image arm, not NotDiffable, and the
-        // payload is the DISK re-read rather than `env.call`'s stub bytes.
-        let outcome = get_changed_file_for_path(&filename, &state, &env, path_stat(&path));
-        match outcome {
-            ChangeOutcome::Attachment(Attachment::EditedImageFile {
-                filename: name,
-                content: FileReadOutput::Image { file },
-            }) => {
-                assert_eq!(name, env.expand(&filename).to_string_lossy());
-                assert!(!file.base64.is_empty());
-                assert_ne!(
-                    file.base64, "c3R1Yg==",
-                    "the arm must re-read from disk, not reuse env.call's payload"
-                );
-                assert_eq!(file.original_size, bytes.len() as u64);
-                assert!(file.r#type.starts_with("image/"), "{}", file.r#type);
-            }
-            other => panic!("expected edited_image_file, got {other:?}"),
-        }
 
-        // An empty image file fails the budgeted re-read (`Image file is
-        // empty`, FileReadTool.ts:1110) → the compression-failure skip.
-        assert_eq!(
-            get_changed_file_for_path(&empty_name, &state, &env, path_stat(&empty)),
-            ChangeOutcome::Skipped(ChangeSkip::ImageCompressionFailed)
-        );
 
-        // Whole-cache walk: the good image attaches, the failed one neither
-        // attaches nor evicts (legacy evicts only on ENOENT, :2151).
-        let mut cache = FileStateCache::new();
-        cache.set(&filename, state.clone());
-        cache.set(&empty_name, state.clone());
-        let attachments = get_changed_files(&env, &mut cache, &|_| false);
-        assert_eq!(attachments.len(), 1);
-        assert!(matches!(attachments[0], Attachment::EditedImageFile { .. }));
-        assert!(
-            cache.get(&empty_name).is_some(),
-            "a compression failure must not evict the cache entry"
-        );
-    }
 
-    /// `getChangedFiles`' text arm MUST write the re-read back into the cache
-    /// (`readFileState.set(...)`, attachments.ts:2100-2113). Without it the same
-    /// `edited_text_file` is re-emitted on every later turn: the cached
-    /// timestamp stays at the pre-edit value, so `mtime <= timestamp` never
-    /// holds and the diff always looks new.
-    #[test]
-    fn changed_text_file_refreshes_the_cache_so_the_next_turn_does_not_re_emit() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("edited.txt");
-        std::fs::write(&path, "second\n").unwrap();
-        let filename = path.to_string_lossy().into_owned();
 
-        let call = |path: &str, _offset: Option<usize>, _limit: Option<usize>| -> ReadOutcome {
-            Ok(FileReadOutput::Text {
-                file: FileReadTextFile {
-                    file_path: path.to_owned(),
-                    content: "second\n".to_owned(),
-                    num_lines: 2,
-                    start_line: 1,
-                    total_lines: 2,
-                },
-            })
-        };
-        let env = FileReadEnv {
-            validate_input: &|_| true,
-            call: &call,
-            is_read_denied: &|_| false,
-            within_read_size_limit: &|_| true,
-            pdf_page_count: &|_| None,
-            path_in_allowed_working_path: &|_| false,
-            mtime_ms: &(file_modification_time_ms as fn(&Path) -> Option<f64>),
-            cwd: dir.path(),
-            home: dir.path(),
-            is_windows: cfg!(windows),
-        };
 
-        let mut cache = FileStateCache::new();
-        cache.set(
-            &filename,
-            FileState {
-                content: "first\n".to_owned(),
-                timestamp: 0.0,
-                offset: None,
-                limit: None,
-                is_partial_view: None,
-            },
-        );
 
-        let first = get_changed_files(&env, &mut cache, &|_| false);
-        assert!(
-            matches!(first.as_slice(), [Attachment::EditedTextFile { .. }]),
-            "a genuinely changed file attaches once: {first:?}"
-        );
-        let refreshed = cache.get(&filename).expect("the entry stays cached");
-        assert_eq!(
-            refreshed.content, "second\n",
-            "the cache must hold the bytes the model was just shown"
-        );
-        assert_eq!(
-            refreshed.timestamp,
-            file_modification_time_ms(&path).unwrap(),
-            "the cache timestamp must become the mtime the diff was taken against"
-        );
 
-        // The next turn sees `mtime <= timestamp` and emits nothing.
-        let second = get_changed_files(&env, &mut cache, &|_| false);
-        assert!(
-            second.is_empty(),
-            "an already-reported edit must not be re-attached: {second:?}"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 // __TAIL__

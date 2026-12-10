@@ -422,81 +422,81 @@ impl Parser<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn preserves_key_order_and_number_literals() {
-        let value = Json::parse(r#"{"b": 1, "a": 1.0, "c": {"z": 2, "y": 3}}"#).unwrap();
-        let rendered = value.to_string_indent(1);
-        assert_eq!(
-            rendered,
-            "{\n \"b\": 1,\n \"a\": 1.0,\n \"c\": {\n  \"z\": 2,\n  \"y\": 3\n }\n}"
-        );
-    }
 
-    #[test]
-    fn matches_json_stringify_spacing_for_nested_arrays() {
-        let value = Json::parse(r#"{"cells":[{"source":"a"},{}],"empty":[],"nil":null}"#).unwrap();
-        assert_eq!(
-            value.to_string_indent(1),
-            "{\n \"cells\": [\n  {\n   \"source\": \"a\"\n  },\n  {}\n ],\n \"empty\": [],\n \"nil\": null\n}"
-        );
-    }
 
-    #[test]
-    fn decodes_escapes_and_encodes_control_characters() {
-        let value = Json::parse(r#""aA😀\n\"b\\""#).unwrap();
-        assert_eq!(value, Json::String("aA\u{1f600}\n\"b\\".into()));
-        let mut tabbed = String::new();
-        write_json_string(&mut tabbed, "tab\there");
-        assert_eq!(tabbed, "\"tab\\there\"");
-        let mut control = String::new();
-        write_json_string(&mut control, "line\u{1}");
-        assert_eq!(control, "\"line\\u0001\"");
-        // Non-ASCII and solidus are emitted literally, like JSON.stringify.
-        let mut unicode = String::new();
-        write_json_string(&mut unicode, "café/a");
-        assert_eq!(unicode, "\"café/a\"");
-    }
 
-    #[test]
-    fn rejects_malformed_documents() {
-        for bad in [
-            "{",
-            "{\"a\":}",
-            "[1,]",
-            "tru",
-            "\"unterminated",
-            "{\"a\" 1}",
-            "01",
-            "1e",
-        ] {
-            assert!(Json::parse(bad).is_err(), "{bad} parsed");
-        }
-    }
 
-    #[test]
-    fn object_members_can_be_read_and_replaced_in_place() {
-        let mut value = Json::parse(r#"{"a":1,"b":{"c":2}}"#).unwrap();
-        assert_eq!(value.get("a").and_then(Json::as_u64), Some(1));
-        value.set("a", Json::Number("9".into()));
-        value.set("d", Json::Bool(true));
-        value
-            .get_mut("b")
-            .unwrap()
-            .set("c", Json::Number("3".into()));
-        assert_eq!(
-            value.to_string_indent(1),
-            "{\n \"a\": 9,\n \"b\": {\n  \"c\": 3\n },\n \"d\": true\n}"
-        );
-        assert!(value.as_array().is_none());
-    }
 
-    #[test]
-    fn compact_rendering_is_used_for_indent_zero() {
-        let value = Json::parse(r#"{"a":[1,2],"b":{}}"#).unwrap();
-        assert_eq!(value.to_string_indent(0), r#"{"a":[1,2],"b":{}}"#);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

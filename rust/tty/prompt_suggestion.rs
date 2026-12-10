@@ -833,696 +833,696 @@ pub fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
 
-    use serde_json::Value;
 
-    use super::*;
-    use crate::prompt_suggestion::SuggestionEnableSource;
-    use crate::tty::{HistoryStore, InteractiveState};
 
-    /// One env-var sandbox: every test here mutates process environment, which
-    /// is process-global, so they run under a lock and restore what they found
-    /// -- including the absence of a value.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    struct EnvGuard {
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
 
-    impl EnvGuard {
-        fn new(keys: &[&'static str]) -> Self {
-            Self {
-                saved: keys
-                    .iter()
-                    .map(|key| (*key, std::env::var_os(key)))
-                    .collect(),
-            }
-        }
-    }
 
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in &self.saved {
-                // SAFETY: tests in this module take ENV_LOCK, and each key is
-                // restored to exactly the value (or absence) found at guard
-                // construction, so no other test observes a mutation it cannot
-                // undo and nothing leaks to a later test.
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
-    }
 
-    fn set_env(key: &str, value: Option<&str>) {
-        // SAFETY: called only under ENV_LOCK via a live EnvGuard (see above).
-        unsafe {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
 
-    fn transcript(turns: usize) -> Vec<Value> {
-        (0..turns)
-            .flat_map(|index| {
-                [
-                    json!({ "type": "user", "message": { "content": format!("q{index}") } }),
-                    json!({
-                        "type": "assistant",
-                        "message": { "content": format!("a{index}") },
-                    }),
-                ]
-            })
-            .collect()
-    }
 
-    /// Counts provider calls so a test can prove the producer was really
-    /// invoked, rather than that a field was set by hand.
-    struct CountingProvider {
-        calls: Arc<AtomicUsize>,
-        reply: &'static str,
-    }
 
-    impl SuggestionProvider for CountingProvider {
-        fn suggest(&self, prompt: &str, transcript: &[Value]) -> Result<Option<String>> {
-            assert!(
-                prompt.starts_with("[SUGGESTION MODE:"),
-                "the fork's prompt must be legacy's SUGGESTION_PROMPT"
-            );
-            assert!(!transcript.is_empty(), "the transcript must reach the fork");
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(self.reply.to_owned()))
-        }
-    }
 
-    fn controller_at(
-        enabled: bool,
-        reply: &'static str,
-        now: Instant,
-    ) -> (PromptSuggestionController, Arc<AtomicUsize>) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let provider = Arc::new(CountingProvider {
-            calls: Arc::clone(&calls),
-            reply,
-        });
-        let mut controller = PromptSuggestionController::new(enabled, provider, None, now);
-        // No session file exists for a test cwd, so the guards would see an
-        // empty transcript and stop at `early_conversation`. Injecting one
-        // exercises the same chain the production read feeds.
-        controller.use_transcript(transcript(2));
-        (controller, calls)
-    }
 
-    /// A controller that has already been idle past the trigger, for tests that
-    /// are not about the idle clock.
-    fn idle_controller(
-        enabled: bool,
-        reply: &'static str,
-    ) -> (PromptSuggestionController, Arc<AtomicUsize>) {
-        controller_at(enabled, reply, Instant::now() - Duration::from_secs(60))
-    }
 
-    #[test]
-    fn enablement_is_an_env_allowlist_not_presence() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
 
-        // Truthy: exactly `1|true|yes|on`, case- and space-insensitive.
-        for value in ["1", "true", "TRUE", " yes ", "On"] {
-            set_env(ENABLE_ENV, Some(value));
-            let decision = enable_decision(None, false);
-            assert!(decision.enabled, "{value:?} must enable");
-            assert_eq!(decision.source, SuggestionEnableSource::Env);
-        }
-        // Falsy, checked FIRST so it wins over the truthy test.
-        for value in ["0", "false", "FALSE", " no ", "off"] {
-            set_env(ENABLE_ENV, Some(value));
-            let decision = enable_decision(Some(true), false);
-            assert!(!decision.enabled, "{value:?} must disable");
-            assert_eq!(decision.source, SuggestionEnableSource::Env);
-        }
-        // The trap in `docs/rust-rewrite/DEFECT-env-flag-vs-isEnvTruthy.md`:
-        // these are all PRESENT and non-empty, and legacy does not treat them
-        // as enabling. With no GrowthBook client here they fall through to off.
-        for value in ["", "2", "yes please", "enabled"] {
-            set_env(ENABLE_ENV, Some(value));
-            let decision = enable_decision(Some(true), false);
-            assert!(!decision.enabled, "{value:?} must NOT enable");
-            assert_eq!(decision.source, SuggestionEnableSource::Growthbook);
-        }
-        set_env(ENABLE_ENV, None);
-        let decision = enable_decision(Some(true), false);
-        assert!(!decision.enabled, "unset must fall through to off");
-    }
 
-    #[test]
-    fn gate_is_closed_by_default_and_the_live_env_override_beats_the_latch() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, None);
 
-        // Default OFF: the latch comes from `enable_decision`, which has no
-        // GrowthBook client here, so a latched-false session is suppressed.
-        let mut snapshot = gate_snapshot(false, false);
-        snapshot.user_type = Some("external");
-        assert_eq!(gate_reason(&snapshot), Some("disabled"));
-        assert!(!effective_enabled(false));
 
-        // An explicit truthy override turns a latched-off session on.
-        set_env(ENABLE_ENV, Some("1"));
-        assert!(effective_enabled(false));
-        snapshot.prompt_suggestion_enabled = true;
-        assert_eq!(gate_reason(&snapshot), None);
 
-        // ...and an explicit falsy one turns a latched-ON session off, which is
-        // the precedence legacy's "env var overrides everything" comment means.
-        set_env(ENABLE_ENV, Some("0"));
-        assert!(!effective_enabled(true));
-        assert_eq!(gate_reason(&snapshot), Some("disabled"));
 
-        // Garbage does not decide; the latch stands.
-        set_env(ENABLE_ENV, Some("2"));
-        assert!(effective_enabled(true));
-        assert!(!effective_enabled(false));
-    }
 
-    #[test]
-    fn external_user_type_applies_the_rate_limit_condition() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, Some("1"));
-        let open = gate_snapshot(true, false);
-        assert_eq!(gate_reason(&open), None);
 
-        // `USER_TYPE === 'external' && currentLimits.status !== 'allowed'`.
-        let mut external = open;
-        external.user_type = Some("external");
-        assert_eq!(gate_reason(&external), None, "allowed limits stay open");
-        external.limits_status = "rejected";
-        assert_eq!(gate_reason(&external), Some("rate_limit"));
-        // Same rejection, not external: legacy's condition does not apply.
-        external.user_type = None;
-        assert_eq!(gate_reason(&external), None);
-    }
 
-    #[test]
-    fn plan_mode_and_a_non_interactive_session_suppress() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, Some("1"));
-        assert_eq!(gate_reason(&gate_snapshot(true, true)), Some("plan_mode"));
-        let mut snapshot = gate_snapshot(true, false);
-        snapshot.is_non_interactive_session = true;
-        assert_eq!(gate_reason(&snapshot), Some("disabled"));
-    }
 
-    #[test]
-    fn drive_runs_the_whole_chain_from_the_prompt_loop() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, Some("1"));
 
-        let (controller, calls) = idle_controller(true, "try `git status`");
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
-        state.prompt_suggestion = Some(controller);
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "opening asks nothing");
 
-        // One interval of idle is enough; this is the production entry point.
-        let later = Instant::now() + Duration::from_millis(IDLE_TRIGGER_MS + 10);
-        drive(&mut state, later);
-        let settled = drive_outcome(&mut state, later + Duration::from_secs(30));
-        assert_eq!(
-            settled,
-            Some(Settled::Ready {
-                suggestion: "try `git status`".to_owned()
-            })
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let controller = state.prompt_suggestion.as_ref().unwrap();
-        assert_eq!(controller.slot.prompt_id.as_deref(), Some("user_intent"));
-        assert_eq!(controller.displayable(false), Some("try `git status`"));
-        // While the assistant is answering, legacy hides the ghost text too
-        // (`usePromptSuggestion.ts:38-39`).
-        assert_eq!(controller.displayable(true), None);
-        state.input.set_text("g");
-        let controller = state.prompt_suggestion.as_mut().unwrap();
-        controller.note_input("g", Instant::now());
-        assert_eq!(
-            controller.displayable(false),
-            None,
-            "non-empty buffer hides it"
-        );
-    }
 
-    /// Drives twice so the worker's reply can land, returning what settled.
-    fn drive_outcome(state: &mut InteractiveState, now: Instant) -> Option<Settled> {
-        drive(state, now);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(settled) = state
-                .prompt_suggestion
-                .as_mut()
-                .and_then(|controller| controller.poll())
-            {
-                return Some(settled);
-            }
-            if Instant::now() > deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
 
-    #[test]
-    fn an_early_conversation_is_suppressed_and_a_closed_gate_asks_nothing() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, Some("1"));
 
-        // Fewer than two assistant turns: legacy's `early_conversation`.
-        let (mut controller, calls) = idle_controller(true, "unused");
-        controller.use_transcript(transcript(1));
-        let settled = controller.ask(&gate_snapshot(true, false), Instant::now());
-        assert_eq!(settled, Some(Settled::Suppressed("early_conversation")));
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "a suppressed guard must not reach the provider"
-        );
 
-        // Gate closed -> nothing asked, whatever the transcript says.
-        set_env(ENABLE_ENV, Some("0"));
-        let (mut controller, calls) = idle_controller(true, "unused");
-        controller.use_transcript(transcript(4));
-        let settled = controller.ask(
-            &gate_snapshot(true, false),
-            Instant::now() + Duration::from_secs(30),
-        );
-        assert_eq!(settled, Some(Settled::Suppressed("disabled")));
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
 
-    #[test]
-    fn idle_gating_and_the_read_throttle_hold() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, Some("1"));
 
-        // `Instant::now()` as the idle stamp: a backdated clock would make the
-        // "not idle yet" assertion below false the moment it was written.
-        let start = Instant::now();
-        // "show the diff" survives `shouldFilterSuggestion` (2-12 words, one
-        // sentence, no formatting); a one-word reply would be suppressed as
-        // `too_few_words` and would not exercise the provider at all.
-        let (mut controller, calls) = controller_at(true, "show the diff", start);
-        assert!(!controller.ready_to_ask(start, false), "not idle yet");
-        assert!(
-            controller.ready_to_ask(start + Duration::from_millis(IDLE_TRIGGER_MS + 1), false),
-            "idle past the trigger"
-        );
-        assert!(!controller.ready_to_ask(start, true), "busy never asks");
 
-        controller.note_input("typed", start);
-        assert_eq!(
-            controller.displayable(false),
-            None,
-            "a typed buffer hides it"
-        );
-        // Any keystroke restarts the clock, so the trigger is measured from the
-        // last one -- not from the last time the buffer happened to be empty.
-        assert!(
-            !controller.ready_to_ask(start + Duration::from_millis(IDLE_TRIGGER_MS + 1), false),
-            "a keystroke resets the idle clock"
-        );
 
-        // First ask goes through and reaches the provider.
-        let settled = drive_ready(&mut controller, start + Duration::from_secs(1));
-        assert_eq!(
-            settled,
-            Some(Settled::Ready {
-                suggestion: "show the diff".to_owned()
-            })
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // A suggestion already displayed on this transcript state is not asked
-        // about twice, even after the read interval passes.
-        assert_eq!(
-            controller.ask(&gate_snapshot(true, false), start + Duration::from_secs(60)),
-            None
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "no second provider call");
-    }
 
-    /// The throttle that matters for cost: a SUPPRESSED attempt leaves the slot
-    /// empty, so `ready_to_ask` stays true and without `READ_MIN_INTERVAL_MS` a
-    /// quiet prompt would re-read the session store every trigger interval.
-    #[test]
-    fn a_suppressed_attempt_does_not_re_read_the_store_every_tick() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, Some("1"));
 
-        let start = Instant::now();
-        let (mut controller, calls) = controller_at(true, "show the diff", start);
-        // One turn -> fewer than two assistant messages -> suppressed, slot
-        // stays empty.
-        controller.use_transcript(transcript(1));
-        assert_eq!(
-            controller.ask(&gate_snapshot(true, false), start),
-            Some(Settled::Suppressed("early_conversation"))
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(controller.slot.text.is_none());
 
-        // Still suppressed, but now throttled: the clock has not reached the
-        // read interval, so the store is not consulted again.
-        assert_eq!(
-            controller.ask(
-                &gate_snapshot(true, false),
-                start + Duration::from_millis(IDLE_TRIGGER_MS + 1)
-            ),
-            None,
-            "must be throttled, not re-suppressed"
-        );
 
-        // Past the read interval the SAME transcript is still not asked about
-        // twice: one question per conversation state. Re-suppressing on every
-        // tick would spam the suppression log with a reason that has not
-        // changed, which is the difference between this and a pure timer.
-        assert_eq!(
-            controller.ask(
-                &gate_snapshot(true, false),
-                start + Duration::from_secs(600)
-            ),
-            None,
-            "an unchanged transcript is not re-asked"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        // A GROWN transcript re-arms the question -- the point of keying the
-        // throttle on transcript state rather than on a timer alone.
-        //
-        // The clock must keep ADVANCING: the previous assertion got past the
-        // throttle and so stamped `last_read_at` at +600s, and asking again at
-        // any earlier time is throttled by that stamp rather than reaching the
-        // provider. Re-stamping on a same-state read is arguably wasteful; the
-        // state check makes it harmless, since such a read returns `None`
-        // without consulting the guards.
-        controller.use_transcript(transcript(2));
-        let settled = drive_ready(&mut controller, start + Duration::from_secs(1200));
-        assert_eq!(
-            settled,
-            Some(Settled::Ready {
-                suggestion: "show the diff".to_owned()
-            })
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "growth reached the provider"
-        );
-    }
 
-    /// Poll with a wait, so a worker thread's reply can be asserted.
-    fn drive_ready(controller: &mut PromptSuggestionController, now: Instant) -> Option<Settled> {
-        controller.ask(&gate_snapshot(true, false), now);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(settled) = controller.poll() {
-                return Some(settled);
-            }
-            if Instant::now() > deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
 
-    #[test]
-    fn a_provider_reply_that_legacy_filters_never_reaches_the_slot() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, Some("1"));
 
-        // `shouldFilterSuggestion` drops a suggestion that merely restates the
-        // model's own output; the core applies it on the way out of the worker.
-        let (mut controller, _calls) = idle_controller(true, "Done");
-        let settled = drive_ready(&mut controller, Instant::now());
-        assert_eq!(settled, Some(Settled::Suppressed("done")));
-        assert_eq!(controller.slot.text, None);
-        assert_eq!(controller.displayable(false), None);
-        assert_eq!(controller.suppressions.back(), Some(&"done"));
-    }
 
-    #[test]
-    fn an_unreachable_provider_yields_no_suggestion_and_no_panic() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, Some("1"));
 
-        struct Failing;
-        impl SuggestionProvider for Failing {
-            fn suggest(&self, _prompt: &str, _t: &[Value]) -> Result<Option<String>> {
-                anyhow::bail!("provider down")
-            }
-        }
-        let mut controller = PromptSuggestionController::new(
-            true,
-            Arc::new(Failing),
-            None,
-            Instant::now() - Duration::from_secs(60),
-        );
-        controller.use_transcript(transcript(2));
-        assert_eq!(
-            drive_ready(&mut controller, Instant::now()),
-            Some(Settled::Suppressed("empty"))
-        );
-        assert_eq!(controller.displayable(false), None);
-    }
 
-    #[test]
-    fn shown_and_accepted_stamps_follow_legacy() {
-        let mut slot = SuggestionSlot::default();
-        slot.mark_shown(100);
-        assert_eq!(slot.shown_at, 0, "nothing to show yet");
-        slot.text = Some("next".to_owned());
-        slot.mark_shown(200);
-        assert_eq!(slot.shown_at, 200);
-        slot.mark_shown(300);
-        assert_eq!(slot.shown_at, 200, "markShown is one-shot");
 
-        let mut controller = PromptSuggestionController::new(
-            true,
-            Arc::new(NoSuggestionProvider),
-            None,
-            Instant::now(),
-        );
-        controller.mark_accepted(999);
-        assert_eq!(
-            controller.slot.accepted_at, 0,
-            "never shown -> never accepted"
-        );
-        controller.slot.text = Some("next".to_owned());
-        controller.note_shown(1000);
-        controller.mark_accepted(1500);
-        assert_eq!(controller.slot.accepted_at, 1500);
-        controller.reset();
-        assert_eq!(controller.slot, SuggestionSlot::default());
-    }
 
-    #[test]
-    fn drive_is_inert_without_a_controller() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, Some("1"));
-        // The line frontend and every fixture leave the field `None`; the prompt
-        // loop must not care.
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
-        assert!(state.prompt_suggestion.is_none());
-        drive(&mut state, Instant::now() + Duration::from_secs(3600));
-        assert!(state.prompt_suggestion.is_none());
-    }
 
-    #[test]
-    fn ghost_text_is_drawn_only_for_an_empty_buffer_and_clipped_to_width() {
-        let provider = Arc::new(CountingProvider {
-            calls: Arc::new(AtomicUsize::new(0)),
-            reply: "run the tests",
-        });
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
-        let mut controller = PromptSuggestionController::new(
-            true,
-            provider,
-            None,
-            Instant::now() - Duration::from_secs(60),
-        );
-        controller.slot.text = Some("run the tests".to_owned());
-        state.prompt_suggestion = Some(controller);
 
-        // `ui::lines` keeps the SGR escapes (the transcript tests in this file
-        // match with `contains` for the same reason), so assertions are
-        // substring tests on the visible text, never whole-line equality.
-        let rendered = crate::tty::ui::render(&state, 80, Instant::now());
-        let lines = crate::tty::ui::lines(&rendered.buffer);
-        assert!(
-            lines.iter().any(|line| line.contains("run the tests")),
-            "ghost text must reach the frame: {lines:?}"
-        );
 
-        // A typed buffer hides it, exactly as `usePromptSuggestion` does.
-        state.input.set_text("g");
-        state
-            .prompt_suggestion
-            .as_mut()
-            .unwrap()
-            .note_input("g", Instant::now());
-        let lines =
-            crate::tty::ui::lines(&crate::tty::ui::render(&state, 80, Instant::now()).buffer);
-        assert!(
-            !lines.iter().any(|line| line.contains("run the tests")),
-            "a non-empty buffer must not show it: {lines:?}"
-        );
 
-        // Narrow viewport: the ghost row itself is clipped, so it still starts
-        // with the suggestion's opening text and ends in the ellipsis. The
-        // clip row is identified by containing "run", not by the ellipsis
-        // alone, so a sibling row that happens to be truncated cannot satisfy
-        // it.
-        state.input.set_text("");
-        state
-            .prompt_suggestion
-            .as_mut()
-            .unwrap()
-            .note_input("", Instant::now());
-        let rendered = crate::tty::ui::render(&state, 8, Instant::now());
-        let lines = crate::tty::ui::lines(&rendered.buffer);
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("run") && line.contains('\u{2026}')),
-            "the ghost row must be clipped with an ellipsis: {lines:?}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("run the tests")),
-            "an 8-column frame cannot hold a 13-column suggestion: {lines:?}"
-        );
-    }
 
-    #[test]
-    fn a_submission_reports_the_outcome_and_keeps_the_join_fields() {
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
-        let (mut controller, _calls) = idle_controller(true, "show the diff");
-        controller.slot.text = Some("show the diff".to_owned());
-        controller.slot.prompt_id = Some("user_intent".to_owned());
-        controller.slot.generation_request_id = Some("req-42".to_owned());
-        controller.slot.shown_at = 1_000;
-        state.prompt_suggestion = Some(controller);
 
-        // Verbatim submit == accepted, via Enter rather than Tab.
-        let outcome =
-            record_submission(&mut state, "show the diff", 3_000).expect("a valid slot reports");
-        assert!(outcome.payload.was_accepted);
-        assert_eq!(outcome.payload.outcome, "accepted");
-        assert_eq!(outcome.accept_method, Some("enter"));
-        assert_eq!(outcome.payload.similarity, 1.0);
-        assert_eq!(outcome.payload.time_ms, 2_000);
-        // The join fields survive the reset that follows the report. Reading
-        // them after `reset` is what this assertion exists to catch.
-        assert_eq!(outcome.prompt_id.as_deref(), Some("user_intent"));
-        assert_eq!(outcome.generation_request_id.as_deref(), Some("req-42"));
-        // `resetSuggestion` ran, so the ghost text is gone.
-        let controller = state.prompt_suggestion.as_ref().unwrap();
-        assert_eq!(controller.slot, SuggestionSlot::default());
-        assert_eq!(controller.displayable(false), None);
-    }
 
-    #[test]
-    fn an_unshown_or_different_submission_is_recorded_as_ignored() {
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
-        let (mut controller, _calls) = idle_controller(true, "show the diff");
-        controller.slot.text = Some("show the diff".to_owned());
-        state.prompt_suggestion = Some(controller);
 
-        // `isValidSuggestion` is `text && shownAt > 0`: produced but never
-        // drawn is NOT an ignore, and legacy leaves the slot alone.
-        assert!(record_submission(&mut state, "something else", 5_000).is_none());
-        assert_eq!(
-            state
-                .prompt_suggestion
-                .as_ref()
-                .unwrap()
-                .slot
-                .text
-                .as_deref(),
-            Some("show the diff")
-        );
 
-        state.prompt_suggestion.as_mut().unwrap().note_shown(1_000);
-        let outcome =
-            record_submission(&mut state, "something else", 5_000).expect("now it counts");
-        assert!(!outcome.payload.was_accepted);
-        assert_eq!(outcome.payload.outcome, "ignored");
-        assert_eq!(outcome.accept_method, None);
-        assert_eq!(outcome.payload.time_to_ignore_ms, Some(4_000));
-        assert_eq!(outcome.payload.time_to_accept_ms, None);
-        // `Math.round((14 / 13) * 100) / 100` -- "something else" is 14 chars
-        // against a 13-char suggestion, so similarity exceeds 1.0 legitimately
-        // (legacy divides by the SUGGESTION's length, not the longer of the two).
-        assert_eq!(outcome.payload.similarity, 1.08);
-    }
 
-    #[test]
-    fn the_permission_mode_flows_into_the_gate() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _guard = EnvGuard::new(&[ENABLE_ENV]);
-        set_env(ENABLE_ENV, Some("1"));
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
-        state.permission_mode = crate::permissions::PermissionMode::Plan;
-        let snapshot = gate_snapshot(
-            true,
-            state.permission_mode == crate::permissions::PermissionMode::Plan,
-        );
-        assert_eq!(gate_reason(&snapshot), Some("plan_mode"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -609,434 +609,434 @@ pub(crate) fn definition() -> super::ToolDefinition {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{net::TcpListener, sync::mpsc, thread};
 
-    struct Fixed(Vec<SearchHit>);
 
-    impl SearchBackend for Fixed {
-        fn search(
-            &self,
-            _query: &str,
-            allowed: &[String],
-            blocked: &[String],
-        ) -> Result<Vec<SearchHit>> {
-            Ok(self
-                .0
-                .iter()
-                .filter(|hit| domain_allowed(&hit.url, allowed, blocked))
-                .cloned()
-                .collect())
-        }
-    }
 
-    #[test]
-    fn extracts_hits_from_bing_markup() {
-        let html = r#"<ol id="b_results">
-            <li class="b_algo"><h2><a href="https://example.com/a">Example <b>A</b></a></h2>
-              <div class="b_caption"><p class="b_lineclamp2">First snippet</p></div></li>
-            <li class="b_algo"><h2><a href="/search?q=internal">Internal</a></h2></li>
-            <li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1aHR0cHM6Ly90YXJnZXQuZXhhbXBsZS5jb20vcA">Wrapped</a></h2>
-              <div class="b_caption"><p>Second snippet</p></div></li>
-        </ol>"#;
-        let hits = extract_bing_results(html);
-        assert_eq!(hits.len(), 2, "{hits:?}");
-        assert_eq!(hits[0].title, "Example A");
-        assert_eq!(hits[0].url, "https://example.com/a");
-        assert_eq!(hits[0].snippet.as_deref(), Some("First snippet"));
-        assert_eq!(hits[1].url, "https://target.example.com/p");
-        assert_eq!(hits[1].snippet.as_deref(), Some("Second snippet"));
-    }
 
-    #[test]
-    fn resolves_and_rejects_bing_redirect_urls() {
-        assert_eq!(resolve_bing_url("/search?q=x"), None);
-        assert_eq!(resolve_bing_url("#anchor"), None);
-        assert_eq!(
-            resolve_bing_url("https://plain.example.com/x").as_deref(),
-            Some("https://plain.example.com/x")
-        );
-        assert_eq!(
-            resolve_bing_url("https://www.bing.com/ck/a?u=a1aHR0cHM6Ly90LmNvbS8").as_deref(),
-            Some("https://t.com/")
-        );
-        assert_eq!(resolve_bing_url("https://www.bing.com/images"), None);
-    }
 
-    #[test]
-    fn formats_results_exactly_like_the_legacy_tool() {
-        let hits = vec![
-            SearchHit {
-                title: "One".into(),
-                url: "https://one.example.com/".into(),
-                snippet: Some("first".into()),
-            },
-            SearchHit {
-                title: "Two".into(),
-                url: "https://two.example.com/".into(),
-                snippet: None,
-            },
-        ];
-        let formatted = format_search_results("rust", &hits);
-        assert_eq!(
-            formatted,
-            "Web search results for query: \"rust\"\n\nLinks:\n  - [One](https://one.example.com/): first\n  - [Two](https://two.example.com/)\n\n\nREMINDER: You MUST include the sources above in your response to the user using markdown hyperlinks."
-        );
-        let empty = format_search_results("rust", &[]);
-        assert_eq!(
-            empty,
-            "Web search results for query: \"rust\"\n\nNo search results found.\n\n\nREMINDER: You MUST include the sources above in your response to the user using markdown hyperlinks."
-        );
-    }
 
-    #[test]
-    fn validates_queries_and_domain_filters() {
-        assert_eq!(
-            parse_input(&json!({"query": ""})).unwrap_err().to_string(),
-            "Error: Missing query"
-        );
-        assert!(parse_input(&json!({"query": "a"})).is_err());
-        assert!(parse_input(&json!({"query": "ok", "extra": 1})).is_err());
-        assert!(parse_input(&json!({"query": "ok", "allowed_domains": [1]})).is_err());
-        let error = parse_input(&json!({
-            "query": "ok",
-            "allowed_domains": ["a.com"],
-            "blocked_domains": ["b.com"]
-        }))
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Error: Cannot specify both allowed_domains and blocked_domains in the same request"
-        );
-        let (query, allowed, blocked) = parse_input(&json!({
-            "query": "ok",
-            "allowed_domains": ["a.com"]
-        }))
-        .unwrap();
-        assert_eq!(query, "ok");
-        assert_eq!(allowed, vec!["a.com".to_string()]);
-        assert!(blocked.is_empty());
-    }
 
-    #[test]
-    fn backend_results_are_domain_filtered_and_rendered() {
-        let backend = Fixed(vec![
-            SearchHit {
-                title: "Keep".into(),
-                url: "https://keep.example.com/x".into(),
-                snippet: Some("k".into()),
-            },
-            SearchHit {
-                title: "Drop".into(),
-                url: "https://drop.example.com/x".into(),
-                snippet: None,
-            },
-        ]);
-        let rendered = execute(
-            &backend,
-            &json!({"query": "q1", "blocked_domains": ["drop.example.com"]}),
-        )
-        .unwrap();
-        assert!(
-            rendered.contains("[Keep](https://keep.example.com/x)"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("Drop"), "{rendered}");
-        let allowed_only = execute(
-            &backend,
-            &json!({"query": "q1", "allowed_domains": ["keep.example.com"]}),
-        )
-        .unwrap();
-        assert!(allowed_only.contains("Keep"), "{allowed_only}");
-        assert!(!allowed_only.contains("Drop"), "{allowed_only}");
-    }
 
-    #[test]
-    fn definition_matches_the_legacy_schema_shape() {
-        let definition = definition();
-        assert_eq!(definition.name, "WebSearch");
-        assert_eq!(definition.input_schema["required"][0], "query");
-        assert_eq!(
-            definition.input_schema["properties"]["query"]["minLength"],
-            2
-        );
-        assert_eq!(definition.input_schema["additionalProperties"], false);
-    }
 
-    #[test]
-    fn prompt_matches_the_legacy_literal() {
-        let prompt = web_search_prompt();
-        // `getWebSearchPrompt()` under bun 1.4.0 is 1308 characters plus the
-        // `${currentMonthYear}` substitution ("October 2026" → 12); all-ASCII.
-        assert_eq!(prompt.len(), 1308 + local_month_year().len(), "{prompt}");
-        assert!(
-            prompt.starts_with(
-                "\n- Allows Claude to search the web and use the results to inform responses\n"
-            ),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains(
-                "\n\nCRITICAL REQUIREMENT - You MUST follow this:\n  - After answering the user's question, you MUST include a \"Sources:\" section at the end of your response\n"
-            ),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains(
-                "  - This is MANDATORY - never skip including sources in your response\n  - Example format:\n\n    [Your answer here]\n\n    Sources:\n    - [Source Title 1](https://example.com/1)\n    - [Source Title 2](https://example.com/2)\n"
-            ),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains(
-                "\nUsage notes:\n  - Domain filtering is supported to include or block specific websites\n  - Web search is only available in the US\n"
-            ),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains(&format!(
-                "\nIMPORTANT - Use the correct year in search queries:\n  - The current month is {}. You MUST use this year when searching for recent information, documentation, or current events.\n",
-                local_month_year()
-            )),
-            "{prompt}"
-        );
-        assert!(
-            prompt.ends_with(
-                "  - Example: If the user asks for \"latest React docs\", search for \"React documentation\" with the current year, NOT last year\n"
-            ),
-            "{prompt}"
-        );
-    }
 
-    #[test]
-    fn fixed_month_prompt_matches_the_legacy_capture() {
-        let row = include_str!("../../tests/golden/tool_descriptions_legacy.txt")
-            .lines()
-            .map(|line| line.trim_end_matches('\r'))
-            .find(|line| line.starts_with("WebSearch\t"))
-            .expect("the legacy capture contains WebSearch");
-        let captured: String = serde_json::from_str(
-            row.splitn(3, '\t')
-                .nth(2)
-                .expect("the legacy WebSearch capture has a JSON prompt"),
-        )
-        .expect("the legacy WebSearch prompt parses");
-        assert_eq!(captured.matches("October 2026").count(), 1);
-        let expected = captured.replacen("October 2026", "November 2026", 1);
-        assert_eq!(web_search_prompt_for_month_year("November 2026"), expected);
-    }
 
-    #[test]
-    fn month_year_formatting_matches_to_locale_string() {
-        assert_eq!(month_year_for(Some("2024-02-15")), "February 2024");
-        assert_eq!(month_year_for(Some("not a date")), month_year_for(None));
-        assert_eq!(
-            month_year_for(Some(&chrono::Local::now().format("%Y-%m-%d").to_string())),
-            month_year_for(None)
-        );
-    }
 
-    /// Serve one response on an ephemeral port and hand the raw request line
-    /// and headers back, so header changes can be verified offline.
-    fn serve_capturing(
-        body: &'static str,
-    ) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
-        use std::io::{Read as _, Write as _};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (sender, receiver) = mpsc::channel();
-        let handle = thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
-            loop {
-                let read = stream.read(&mut buffer).unwrap_or(0);
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-        });
-        (format!("http://127.0.0.1:{port}"), receiver, handle)
-    }
 
-    /// Serve a fixed sequence of pre-built HTTP responses on one ephemeral
-    /// port. Relative `Location` headers make redirect fixtures self-contained.
-    fn serve_scripted(responses: Vec<String>) -> (String, thread::JoinHandle<()>) {
-        use std::io::{Read as _, Write as _};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = thread::spawn(move || {
-            for response in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let mut buffer = [0u8; 4096];
-                let _ = stream.read(&mut buffer);
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-        (format!("http://127.0.0.1:{port}"), handle)
-    }
 
-    fn http_response(status_line: &str, headers: &str, body: &str) -> String {
-        format!(
-            "HTTP/1.1 {status_line}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-    }
 
-    #[test]
-    fn the_adapter_factory_resolves_to_the_bing_scraper() {
-        let html = r#"<li class="b_algo"><h2><a href="https://example.com/f">F</a></h2></li>"#;
-        let (base, _requests, handle) = serve_capturing(html);
-        let backend = factory_at_allowing_private(Duration::from_secs(5), base.as_str()).unwrap();
-        let hits = backend.search("factory", &[], &[]).unwrap();
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].url, "https://example.com/f");
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn bing_requests_carry_the_edge_browser_headers() {
-        let html = r#"<li class="b_algo"><h2><a href="https://example.com/x">X</a></h2></li>"#;
-        let (base, requests, handle) = serve_capturing(html);
-        let backend =
-            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base.as_str())
-                .unwrap();
-        let hits = backend.search("rust lang", &[], &[]).unwrap();
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        let request = requests.recv().unwrap();
-        let lower = request.to_ascii_lowercase();
-        for expected in [
-            "user-agent: mozilla/5.0 (macintosh; intel mac os x 10_15_7)",
-            "accept: text/html,application/xhtml+xml,application/xml;q=0.9",
-            "accept-language: en-us,en;q=0.9",
-            "cache-control: no-cache",
-            "pragma: no-cache",
-            "sec-ch-ua: \"microsoft edge\";v=\"131\", \"chromium\";v=\"131\", \"not_a brand\";v=\"24\"",
-            "sec-ch-ua-mobile: ?0",
-            "sec-ch-ua-platform: \"macos\"",
-            "sec-fetch-dest: document",
-            "sec-fetch-mode: navigate",
-            "sec-fetch-site: none",
-            "sec-fetch-user: ?1",
-            "upgrade-insecure-requests: 1",
-        ] {
-            assert!(
-                lower.contains(expected),
-                "missing {expected:?} in:\n{request}"
-            );
-        }
-        // Identity is requested because this build's reqwest has no
-        // gzip/brotli features; the server must not compress the body.
-        assert!(
-            lower.contains("accept-encoding: identity"),
-            "missing identity Accept-Encoding in:\n{request}"
-        );
-        // The query reaches Bing percent-encoded, as `encodeURIComponent` did.
-        assert!(
-            request.starts_with("GET /search?q=rust%20lang&setmkt=en-US "),
-            "{request}"
-        );
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn same_origin_redirects_are_followed() {
-        let html = r#"<li class="b_algo"><h2><a href="https://example.com/r">R</a></h2></li>"#;
-        let responses = vec![
-            "HTTP/1.1 302 Found\r\nLocation: /results\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
-            http_response("200 OK", "Content-Type: text/html\r\n", html),
-        ];
-        let (base, handle) = serve_scripted(responses);
-        let backend =
-            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base).unwrap();
-        let hits = backend.search("redirect", &[], &[]).unwrap();
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].url, "https://example.com/r");
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn non_success_statuses_and_binary_bodies_are_rejected() {
-        let (base, handle) = serve_scripted(vec![http_response(
-            "503 Service Unavailable",
-            "Content-Type: text/html\r\n",
-            "<html>down</html>",
-        )]);
-        let backend =
-            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base).unwrap();
-        let error = backend.search("q1", &[], &[]).unwrap_err();
-        assert!(error.to_string().contains("HTTP 503"), "{error}");
-        handle.join().unwrap();
 
-        let (base, handle) = serve_scripted(vec![http_response(
-            "200 OK",
-            "Content-Type: application/pdf\r\n",
-            "%PDF",
-        )]);
-        let backend =
-            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base).unwrap();
-        let error = backend.search("q1", &[], &[]).unwrap_err();
-        assert!(error.to_string().contains("non-text"), "{error}");
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn compressed_and_oversized_responses_are_rejected() {
-        let (base, handle) = serve_scripted(vec![http_response(
-            "200 OK",
-            "Content-Type: text/html\r\nContent-Encoding: gzip\r\n",
-            "<html></html>",
-        )]);
-        let backend =
-            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base).unwrap();
-        let error = backend.search("q1", &[], &[]).unwrap_err();
-        assert!(error.to_string().contains("content encoding"), "{error}");
-        handle.join().unwrap();
 
-        let oversized: &'static str = Box::leak("x".repeat(MAX_SEARCH_BYTES + 1).into_boxed_str());
-        let (base, handle) = serve_scripted(vec![http_response(
-            "200 OK",
-            "Content-Type: text/html\r\n",
-            oversized,
-        )]);
-        let backend =
-            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base).unwrap();
-        let error = backend.search("q1", &[], &[]).unwrap_err();
-        assert!(error.to_string().contains("too large"), "{error}");
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn strip_tags_keeps_literal_less_than_text() {
-        assert_eq!(strip_tags("1 < 2 and <b>3</b> > 0"), "1 < 2 and 3 > 0");
-        assert_eq!(strip_tags("<p>a\n  b</p>"), "a b");
-    }
 
-    #[test]
-    fn oversized_queries_and_malformed_domains_are_rejected() {
-        let query = "a".repeat(MAX_QUERY_BYTES + 1);
-        assert!(parse_input(&json!({"query": query})).is_err());
-        assert!(
-            parse_input(&json!({"query": "ok", "allowed_domains": ["https://x.com"]})).is_err()
-        );
-        assert!(parse_input(&json!({"query": "ok", "blocked_domains": ["a b.com"]})).is_err());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

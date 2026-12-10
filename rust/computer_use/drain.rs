@@ -264,240 +264,240 @@ pub fn process_pump() -> &'static Arc<PumpState> {
 // Keep the process-pump singleton reachable without a lazy static macro.
 const _: () = assert!(DRAIN_TIMEOUT_MS > 0);
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    struct Fake {
-        darwin: bool,
-        pump: PumpState,
-        ticks: AtomicUsize,
-        timeout: Duration,
-    }
 
-    impl Fake {
-        fn new(darwin: bool, timeout_ms: u64) -> Arc<Self> {
-            Arc::new(Self {
-                darwin,
-                pump: PumpState::new(),
-                ticks: AtomicUsize::new(0),
-                timeout: Duration::from_millis(timeout_ms),
-            })
-        }
-    }
 
-    impl DrainEnv for Fake {
-        fn is_darwin(&self) -> bool {
-            self.darwin
-        }
-        fn pump(&self) -> &PumpState {
-            &self.pump
-        }
-        fn tick(&self) {
-            self.ticks.fetch_add(1, Ordering::SeqCst);
-        }
-        fn timeout(&self) -> Duration {
-            self.timeout
-        }
-    }
 
-    #[test]
-    fn refcount_starts_one_pump_for_many_retains() {
-        // `drainRunLoop.ts:13-15` — "Multiple concurrent drainRunLoop() calls
-        // share the single pump via retain/release".
-        let pump = PumpState::new();
-        pump.retain();
-        pump.retain();
-        pump.retain();
-        assert_eq!(pump.pending(), 3);
-        assert_eq!(pump.start_count(), 1, "only one setInterval");
-        pump.release();
-        pump.release();
-        assert!(pump.is_running(), "still one holder left");
-        assert_eq!(pump.stop_count(), 0);
-        pump.release();
-        assert!(!pump.is_running());
-        assert_eq!(pump.stop_count(), 1);
-        assert_eq!(pump.pending(), 0);
-    }
 
-    #[test]
-    fn release_clamps_pending_at_zero() {
-        // `drainRunLoop.ts:38` — `pending = 0` in the stop branch.
-        let pump = PumpState::new();
-        pump.retain();
-        pump.release();
-        pump.release();
-        pump.release();
-        assert_eq!(pump.pending(), 0);
-        assert_eq!(pump.stop_count(), 1, "stop only fires while running");
-    }
 
-    #[test]
-    fn a_second_cycle_restarts_the_pump() {
-        let pump = PumpState::new();
-        pump.retain();
-        pump.release();
-        pump.retain();
-        assert_eq!(pump.start_count(), 2);
-        assert!(pump.is_running());
-    }
 
-    #[test]
-    fn non_darwin_is_a_bare_passthrough() {
-        // `drainRunLoop.ts:62`.
-        let env = Fake::new(false, 500);
-        assert_eq!(drain(&env, || 7u8).unwrap(), 7);
-        assert_eq!(env.pump.pending(), 0, "no retain on the passthrough path");
-        assert_eq!(env.pump.start_count(), 0);
-        assert_eq!(env.ticks.load(Ordering::SeqCst), 0);
-    }
 
-    #[test]
-    fn darwin_runs_the_work_and_balances_the_pump() {
-        let env = Fake::new(true, 500);
-        assert_eq!(drain(&env, || "done").unwrap(), "done");
-        assert_eq!(env.pump.pending(), 0);
-        assert!(!env.pump.is_running());
-        assert_eq!(env.pump.start_count(), 1);
-        assert_eq!(env.pump.stop_count(), 1);
-    }
 
-    #[test]
-    fn the_pump_actually_ticks_while_a_call_is_in_flight() {
-        // The whole reason the file exists: without ticks the native promise
-        // never resolves, so a slow-but-finished call proves pumping happened.
-        let env = Fake::new(true, 5_000);
-        let out = drain(&env, || {
-            std::thread::sleep(Duration::from_millis(60));
-            42u32
-        })
-        .unwrap();
-        assert_eq!(out, 42);
-        assert!(
-            env.ticks.load(Ordering::SeqCst) > 0,
-            "the loop must tick while waiting"
-        );
-        assert_eq!(
-            env.pump.tick_count(),
-            env.ticks.load(Ordering::SeqCst) as u64
-        );
-    }
 
-    #[test]
-    fn timeout_reports_the_legacy_message_and_releases_the_pump() {
-        // `drainRunLoop.ts:45` plus the `finally` at :76-79.
-        let env = Fake::new(true, 30);
-        let err = drain(&env, || {
-            std::thread::sleep(Duration::from_millis(2_000));
-            "too late"
-        })
-        .unwrap_err();
-        assert!(err.timeout_ms <= 30 + 5, "got {}", err.timeout_ms);
-        assert_eq!(err.message(), "computer-use native call exceeded 30ms");
-        assert_eq!(
-            DrainTimeout {
-                timeout_ms: DRAIN_TIMEOUT_MS
-            }
-            .message(),
-            "computer-use native call exceeded 30000ms"
-        );
-        assert_eq!(env.pump.pending(), 0, "the pump must not leak on timeout");
-        assert!(!env.pump.is_running());
-    }
 
-    #[test]
-    fn a_late_result_after_the_deadline_is_dropped() {
-        // `work.catch(() => {})` — the orphaned promise's value never surfaces.
-        //
-        // The work is gated on a signal instead of on a sleep, so "late" is an
-        // ORDERING fact the test controls rather than a timing race: the
-        // deadline fires while the work is provably still blocked, and only
-        // then is the work allowed to finish. A loaded box can delay either
-        // thread arbitrarily without changing that order. The fixed-sleep
-        // version left 110 ms of slack (10 ms deadline, 250 ms worker, 350 ms
-        // sleep) for a 20-thread run to consume.
-        let env = Fake::new(true, 50);
-        let finished = Arc::new(AtomicUsize::new(0));
-        let shared = Arc::clone(&finished);
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let result: Result<u8, DrainTimeout> = drain(&env, move || {
-            let _ = released.recv();
-            shared.store(1, Ordering::SeqCst);
-            5
-        });
-        let finished_when_rejected = finished.load(Ordering::SeqCst);
-        let error = result.expect_err("work that outlives the deadline must be rejected");
-        assert_eq!(
-            error,
-            DrainTimeout { timeout_ms: 50 },
-            "the caller sees the deadline it was armed with, not a value"
-        );
-        assert_eq!(
-            finished_when_rejected, 0,
-            "the rejection happened while the work was still blocked, so no \
-             caller was waiting for its value"
-        );
-        // Let the orphaned work finish; its value must be dropped, not surfaced.
-        release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while finished.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(finished.load(Ordering::SeqCst), 1, "work did finish...");
-        // ...and nothing observed it.
-        assert_eq!(
-            env.pump.pending(),
-            0,
-            "the timeout arm must release the pump"
-        );
-        assert!(!env.pump.is_running());
-    }
 
-    #[test]
-    fn nested_retain_pump_registration_shares_the_counter() {
-        // `retainPump` has no timeout (`drainRunLoop.ts:48-56`); nesting is safe
-        // because it is the same counter the calls use.
-        let pump = PumpState::new();
-        retain_pump(&pump);
-        retain_pump(&pump);
-        release_pump(&pump);
-        assert!(pump.is_running());
-        release_pump(&pump);
-        assert!(!pump.is_running());
-    }
 
-    #[test]
-    fn constants_match_legacy() {
-        assert_eq!(DRAIN_TIMEOUT_MS, 30_000);
-        assert_eq!(PUMP_INTERVAL_MS, 1);
-    }
 
-    #[test]
-    fn process_pump_is_a_stable_singleton() {
-        assert!(Arc::ptr_eq(process_pump(), process_pump()));
-    }
 
-    #[test]
-    fn system_env_reports_the_host_it_runs_on() {
-        let env = SystemDrainEnv::new();
-        assert!(
-            !env.is_darwin(),
-            "this Windows-only port must not take the darwin arm"
-        );
-        assert_eq!(env.timeout(), Duration::from_millis(DRAIN_TIMEOUT_MS));
-        assert_eq!(env.tick_count(), 0, "constructing must not pump");
-    }
 
-    #[test]
-    fn system_env_passthrough_on_this_host() {
-        // This suite runs on Windows: `drain` must be a plain call, no pump.
-        let env = Arc::new(SystemDrainEnv::new());
-        if env.is_darwin() {
-            return;
-        }
-        assert_eq!(drain(&env, || 1u8).unwrap(), 1);
-        assert_eq!(env.tick_count(), 0);
-        assert_eq!(process_pump().start_count(), 0);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

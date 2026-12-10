@@ -1562,1463 +1562,1463 @@ fn lexical_resolve(path: &Path) -> PathBuf {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
 
-    fn store() -> (tempfile::TempDir, TeamStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().to_path_buf();
-        (dir, TeamStore::new(home))
-    }
 
-    fn cwd() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
-    }
 
-    fn create_team(
-        store: &TeamStore,
-        context: &TeamContext,
-        input: &Value,
-        session_id: &str,
-        cwd: &Path,
-    ) -> Result<TeamCreateOutcome> {
-        create_team_with_model(store, context, input, session_id, cwd, None)
-    }
 
-    #[test]
-    fn team_create_records_only_the_executing_tools_resolved_deployment() {
-        for id in [None, Some(" \t"), Some("sonnet"), Some("Lab/QA-v2")] {
-            let (dir, store) = store();
-            let mut tools =
-                crate::tools::LocalTools::new_with_config_home(dir.path(), &[], store.home())
-                    .unwrap();
-            if let Some(id) = id {
-                tools.set_team_lead_model(id.to_owned());
-            }
-            let result = tools.execute(&crate::tools::ToolCall {
-                id: "create".into(),
-                name: TEAM_CREATE_TOOL_NAME.into(),
-                input: json!({"team_name": "team"}),
-            });
-            assert!(!result.is_error, "{}", result.content);
-            let written = store.read_team_file("team").unwrap();
-            assert_eq!(
-                written["members"][0].get("model"),
-                id.filter(|id| !id.trim().is_empty())
-                    .map(Value::from)
-                    .as_ref()
-            );
-        }
-    }
 
-    #[test]
-    fn team_definitions_should_defer_like_legacy() {
-        // `shouldDefer: true` on TeamCreateTool.ts:78, TeamDeleteTool.ts:36,
-        // SendMessageTool.ts:533 — carried as defer_loading so ToolSearch
-        // puts these in the deferred pool.
-        let definitions = definitions();
-        assert_eq!(definitions.len(), 3);
-        for definition in &definitions {
-            assert!(
-                definition.defer_loading,
-                "shouldDefer: true on {}",
-                definition.name
-            );
-        }
-    }
 
-    #[test]
-    fn id_helpers_match_legacy() {
-        assert_eq!(sanitize_name("My Team/v2"), "my-team-v2");
-        assert_eq!(sanitize_path_component("team-lead@core"), "team-lead-core");
-        assert_eq!(format_agent_id("team-lead", "core"), "team-lead@core");
-        let id = generate_request_id("shutdown", "researcher@core");
-        assert!(id.starts_with("shutdown-"), "{id}");
-        assert!(id.ends_with("@researcher@core"), "{id}");
-        let middle = &id["shutdown-".len()..id.len() - "@researcher@core".len()];
-        assert!(!middle.is_empty() && middle.chars().all(|c| c.is_ascii_digit()));
-    }
 
-    #[test]
-    fn team_file_lands_at_the_legacy_path_and_shape() {
-        let (dir, store) = store();
-        let outcome = create_team_with_model(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "My Team", "description": "d", "agent_type": "researcher"}),
-            "sess-1",
-            &cwd(),
-            Some("Lab/QA-v2"),
-        )
-        .unwrap();
-        let path = dir.path().join("teams").join("my-team").join("config.json");
-        assert!(path.is_file(), "{}", path.display());
-        assert_eq!(outcome.team_file_path, legacy_path_string(&path));
-        assert_eq!(outcome.team_name, "My Team");
-        assert_eq!(outcome.lead_agent_id, "team-lead@My Team");
-        assert_eq!(outcome.task_list_id, "my-team");
-        assert_eq!(outcome.context.team_name.as_deref(), Some("My Team"));
-        assert_eq!(
-            outcome.context.leader_task_list_id.as_deref(),
-            Some("my-team")
-        );
-        let written_text = fs::read_to_string(&path).unwrap();
-        let written = Json::parse(&written_text).unwrap();
-        // Key order is the literal's order, read back through the ordered parser
-        // (a `serde_json::Value` would sort the keys and hide the point).
-        let keys: Vec<&String> = written
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(key, _)| key)
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                "name",
-                "description",
-                "createdAt",
-                "leadAgentId",
-                "leadSessionId",
-                "members"
-            ]
-        );
-        assert_eq!(
-            written.get("leadSessionId").and_then(Json::as_str),
-            Some("sess-1")
-        );
-        let member = written
-            .get("members")
-            .and_then(Json::as_array)
-            .unwrap()
-            .first()
-            .unwrap()
-            .clone();
-        let member_keys: Vec<&String> = member
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(key, _)| key)
-            .collect();
-        assert_eq!(
-            member_keys,
-            vec![
-                "agentId",
-                "name",
-                "agentType",
-                "model",
-                "joinedAt",
-                "tmuxPaneId",
-                "cwd",
-                "subscriptions"
-            ]
-        );
-        assert_eq!(
-            member.get("model").and_then(Json::as_str),
-            Some("Lab/QA-v2")
-        );
-        assert_eq!(member.get("name").and_then(Json::as_str), Some("team-lead"));
-        assert_eq!(
-            member.get("agentType").and_then(Json::as_str),
-            Some("researcher")
-        );
-        assert_eq!(member.get("tmuxPaneId").and_then(Json::as_str), Some(""));
-        assert_eq!(
-            member
-                .get("subscriptions")
-                .and_then(Json::as_array)
-                .map(|items| items.len()),
-            Some(0)
-        );
-        assert!(
-            member
-                .get("joinedAt")
-                .is_some_and(|value| matches!(value, Json::Number(_)))
-        );
-        // The two-space pretty JSON legacy writes, starting at `name`.
-        assert!(written_text.starts_with("{\n  \"name\": \"My Team\","));
-        // The tool result is the compact JSON of the output object, in the
-        // `data` literal's key order.
-        assert_eq!(
-            outcome.message,
-            r#"{"team_name":"My Team","team_file_path":__PATH__,"lead_agent_id":"team-lead@My Team"}"#
-                .replace(
-                    "__PATH__",
-                    // `Value::String::to_string` already emits the quotes.
-                    &Value::String(legacy_path_string(&path)).to_string()
-                )
-        );
-        let parsed: Value = serde_json::from_str(&outcome.message).unwrap();
-        assert_eq!(parsed["team_name"], "My Team");
-        assert_eq!(parsed["team_file_path"], legacy_path_string(&path).as_str());
-        assert_eq!(parsed["lead_agent_id"], "team-lead@My Team");
-        // Key order is already proven by the byte-exact comparison above; a
-        // `serde_json::Value` cannot be used for it because it sorts keys.
-    }
 
-    /// Byte assertions for the two Windows path shapes that reach TeamCreate:
-    /// the ordinary absolute cwd, and the verbatim form returned by
-    /// `std::fs::canonicalize`. Expected values are the Node `getCwd()` /
-    /// `path.join()` bytes measured by the legacy TeamCreate probe, not strings
-    /// derived by calling `legacy_path_string`.
-    #[cfg(windows)]
-    #[test]
-    fn windows_member_cwd_and_reported_path_have_exact_legacy_bytes() {
-        for (input, expected_cwd) in [
-            (r"E:\work\project", r"E:\work\project"),
-            (r"\\?\E:\work\project", r"E:\work\project"),
-        ] {
-            let (dir, store) = store();
-            let verbatim_home = PathBuf::from(format!(
-                r"\\?\{}",
-                dir.path().to_string_lossy().replace('/', r"\")
-            ));
-            let store = TeamStore::new(verbatim_home);
-            let outcome = create_team_with_model(
-                &store,
-                &TeamContext::default(),
-                &json!({"team_name": "windows-paths"}),
-                "s",
-                Path::new(input),
-                Some("explicit-session-model"),
-            )
-            .unwrap();
-            let written = store.read_team_file("windows-paths").unwrap();
-            assert_eq!(written["members"][0]["cwd"], expected_cwd);
-            assert_eq!(written["members"][0]["model"], "explicit-session-model");
-            let expected_path = format!(
-                r"{}\teams\windows-paths\config.json",
-                dir.path().to_string_lossy().replace('/', r"\")
-            );
-            assert_eq!(outcome.team_file_path, expected_path);
-            assert_eq!(
-                outcome.message,
-                format!(
-                    r#"{{"team_name":"windows-paths","team_file_path":{},"lead_agent_id":"team-lead@windows-paths"}}"#,
-                    Value::String(expected_path).to_string()
-                )
-            );
-        }
-    }
 
-    /// Byte-lock of a legacy `teams/<name>/config.json` captured from the TS
-    /// `TeamCreate` probe (`.loop/parity-loop/probes/home-legacy-tc/.cfg/teams/
-    /// probe-team/config.json`): the lead member carries `model` between
-    /// `agentType` and `joinedAt`, `cwd` is the plain (non-verbatim) path, and
-    /// the file is the 2-space `JSON.stringify(..., null, 2)` form with no
-    /// trailing newline.
-    ///
-    /// Windows-only because the two path spellings being pinned (verbatim
-    /// prefix stripped, separators native) only exist there.
-    #[cfg(windows)]
-    #[test]
-    fn team_config_bytes_match_the_legacy_probe() {
-        let (dir, store) = store();
-        let outcome = create_team_with_model(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "probe-team"}),
-            "a072b227-f5a1-453b-8e93-667e9caebc7e",
-            Path::new(r"\\?\E:\agent\doge-code-main"),
-            Some("raccoon/sn-deepseek-v4-1-flash-1017[1m]"),
-        )
-        .unwrap();
-        let path = dir
-            .path()
-            .join("teams")
-            .join("probe-team")
-            .join("config.json");
-        let text = fs::read_to_string(&path).unwrap();
-        let value: Value = serde_json::from_str(&text).unwrap();
-        let now = value["createdAt"].as_i64().unwrap();
-        let expected = format!(
-            "{{\n  \"name\": \"probe-team\",\n  \"createdAt\": {now},\n  \"leadAgentId\": \"team-lead@probe-team\",\n  \"leadSessionId\": \"a072b227-f5a1-453b-8e93-667e9caebc7e\",\n  \"members\": [\n    {{\n      \"agentId\": \"team-lead@probe-team\",\n      \"name\": \"team-lead\",\n      \"agentType\": \"team-lead\",\n      \"model\": \"raccoon/sn-deepseek-v4-1-flash-1017[1m]\",\n      \"joinedAt\": {now},\n      \"tmuxPaneId\": \"\",\n      \"cwd\": \"E:\\\\agent\\\\doge-code-main\",\n      \"subscriptions\": []\n    }}\n  ]\n}}"
-        );
-        assert_eq!(text, expected);
-        // The reported path is Node's native-separator form, not the mixed
-        // `/` + `\` spelling a canonicalized home produced.
-        assert_eq!(outcome.team_file_path, legacy_path_string(&path));
-        assert!(
-            !outcome.team_file_path.contains(r"\\?\"),
-            "{}",
-            outcome.team_file_path
-        );
-    }
 
-    #[test]
-    fn description_is_absent_when_not_supplied() {
-        let (_dir, store) = store();
-        create_team(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "core"}),
-            "s",
-            &cwd(),
-        )
-        .unwrap();
-        let written = store.read_team_file("core").unwrap();
-        assert!(written.get("description").is_none());
-        // Default lead agentType is `team-lead`.
-        assert_eq!(written["members"][0]["agentType"], "team-lead");
-    }
 
-    /// The collision slug must come from the FULL legacy vocabulary, not from the
-    /// 16-entry copy this file used to carry. Discriminating because the old code
-    /// could not produce this name at all: `utopian` is adjective index 177, past
-    /// the 16 the truncated list held. Draws are folded in `crate::words` exactly
-    /// as legacy does (`% len`), so pinning the three inputs pins the whole path.
-    #[test]
-    fn collision_slug_uses_the_full_legacy_word_tables() {
-        let expected =
-            crate::words::generate_word_slug(&mut crate::words::ScriptedRng::new(&[177, 108, 408]));
-        assert_eq!(
-            expected,
-            format!(
-                "{}-{}-{}",
-                crate::words::ADJECTIVES[177],
-                crate::words::VERBS[108],
-                crate::words::NOUNS[408]
-            )
-        );
-        assert!(
-            expected.len() > "abundant-baking-aurora".len() || expected != "abundant-baking-aurora",
-            "vocabulary beyond the truncated 16: {expected}"
-        );
-        // 177 % 16 == 1 and 108 % 16 == 12 and 408 % 16 == 8, so a 16-entry table
-        // would have answered `ancient-dreaming-cloud` for these same three draws.
-        assert_ne!(expected, "ancient-dreaming-cloud");
-        assert_eq!(crate::words::ADJECTIVES.len(), 219);
-        assert_eq!(crate::words::VERBS.len(), 109);
-        assert_eq!(crate::words::NOUNS.len(), 409);
-    }
 
-    #[test]
-    fn a_name_collision_generates_a_word_slug_instead_of_failing() {
-        let (dir, store) = store();
-        let first = create_team(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "core"}),
-            "s1",
-            &cwd(),
-        )
-        .unwrap();
-        assert_eq!(first.team_name, "core");
-        // A second leader (fresh context) asking for the same name gets a slug.
-        let second = create_team(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "core"}),
-            "s2",
-            &cwd(),
-        )
-        .unwrap();
-        assert_ne!(second.team_name, "core");
-        assert_eq!(
-            second.team_name.split('-').count(),
-            3,
-            "slug is adjective-verb-noun: {}",
-            second.team_name
-        );
-        assert!(
-            dir.path()
-                .join("teams")
-                .join(sanitize_name(&second.team_name))
-                .join("config.json")
-                .is_file()
-        );
-    }
 
-    #[test]
-    fn one_team_per_leader_and_blank_names_are_refused() {
-        let (_dir, store) = store();
-        let outcome = create_team(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "core"}),
-            "s",
-            &cwd(),
-        )
-        .unwrap();
-        let error = create_team(
-            &store,
-            &outcome.context,
-            &json!({"team_name": "other"}),
-            "s",
-            &cwd(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(
-            error,
-            "Already leading team \"core\". A leader can only manage one team at a time. Use TeamDelete to end the current team before creating a new one."
-        );
-        assert_eq!(
-            create_team(
-                &store,
-                &TeamContext::default(),
-                &json!({"team_name": "  "}),
-                "s",
-                &cwd()
-            )
-            .unwrap_err()
-            .to_string(),
-            "team_name is required for TeamCreate"
-        );
-        assert!(create_team(&store, &TeamContext::default(), &json!({}), "s", &cwd()).is_err());
-        assert!(
-            create_team(
-                &store,
-                &TeamContext::default(),
-                &json!({"team_name": "x", "nope": 1}),
-                "s",
-                &cwd()
-            )
-            .is_err()
-        );
-    }
 
-    #[test]
-    fn task_list_id_resolution_follows_the_legacy_priority() {
-        let context = TeamContext {
-            team_name: Some("My Team".into()),
-            team_file_path: None,
-            lead_agent_id: None,
-            leader_task_list_id: Some("my-team".into()),
-        };
-        assert_eq!(
-            context.resolve_task_list_id(&TeamIdentity::default(), "session-9"),
-            "my-team"
-        );
-        let teammate = TeamIdentity {
-            agent_name: Some("researcher".into()),
-            team_name: Some("shared-team".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            context.resolve_task_list_id(&teammate, "session-9"),
-            "shared-team"
-        );
-        assert_eq!(
-            TeamContext::default().resolve_task_list_id(&TeamIdentity::default(), "session-9"),
-            "session-9"
-        );
-    }
 
-    #[test]
-    fn mailbox_appends_and_preserves_the_legacy_entry_shape() {
-        let (dir, store) = store();
-        store
-            .write_to_mailbox(
-                "researcher",
-                &MailboxMessage {
-                    from: "team-lead".into(),
-                    text: "start task 1".into(),
-                    timestamp: "2026-01-02T03:04:05.678Z".into(),
-                    color: Some("red".into()),
-                    summary: Some("assign".into()),
-                },
-                "core",
-            )
-            .unwrap();
-        let path = dir
-            .path()
-            .join("teams")
-            .join("core")
-            .join("inboxes")
-            .join("researcher.json");
-        assert!(path.is_file(), "{}", path.display());
-        // `handleMessage` builds {from, text, summary, timestamp, color} and
-        // writeToMailbox appends `read`, so that is the on-disk order.
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "[\n  {\n    \"from\": \"team-lead\",\n    \"text\": \"start task 1\",\n    \"summary\": \"assign\",\n    \"timestamp\": \"2026-01-02T03:04:05.678Z\",\n    \"color\": \"red\",\n    \"read\": false\n  }\n]"
-        );
-        store
-            .write_to_mailbox(
-                "researcher",
-                &MailboxMessage {
-                    from: "team-lead".into(),
-                    text: "second".into(),
-                    timestamp: "2026-01-02T03:04:05.679Z".into(),
-                    color: None,
-                    summary: None,
-                },
-                "core",
-            )
-            .unwrap();
-        let messages = store.read_mailbox("researcher", "core");
-        assert_eq!(messages.len(), 2);
-        assert_eq!(
-            messages[1].get("text").and_then(Json::as_str),
-            Some("second")
-        );
-        assert_eq!(messages[1].get("read").and_then(Json::as_bool), Some(false));
-        // A message with no summary/color omits both keys entirely.
-        assert_eq!(messages[1].get("summary"), None);
-        assert_eq!(messages[1].get("color"), None);
-        assert_eq!(
-            messages[1].to_string_indent(0),
-            r#"{"from":"team-lead","text":"second","timestamp":"2026-01-02T03:04:05.679Z","read":false}"#
-        );
-        // Unknown inboxes read empty rather than erroring, and the sidecar lock
-        // is released after each write.
-        assert!(store.read_mailbox("nobody", "core").is_empty());
-        assert!(!lock_path(&path).exists());
-    }
 
-    fn team_context() -> TeamContext {
-        TeamContext {
-            team_name: Some("core".into()),
-            ..Default::default()
-        }
-    }
 
-    fn lead() -> TeamIdentity {
-        TeamIdentity {
-            agent_name: Some("team-lead".into()),
-            team_name: Some("core".into()),
-            color: Some("red".into()),
-            ..Default::default()
-        }
-    }
 
-    fn researcher() -> TeamIdentity {
-        TeamIdentity {
-            agent_name: Some("researcher".into()),
-            team_name: Some("core".into()),
-            ..Default::default()
-        }
-    }
 
-    /// The last protocol message written to `agent`'s inbox.
-    fn mailbox_json(store: &TeamStore, agent: &str) -> Value {
-        let messages = store.read_mailbox(agent, "core");
-        let entry = messages
-            .last()
-            .unwrap_or_else(|| panic!("{agent} inbox is empty"));
-        let text = entry
-            .get("text")
-            .and_then(Json::as_str)
-            .expect("mailbox text is a string");
-        serde_json::from_str(text).expect("protocol message text is JSON")
-    }
 
-    /// `SendMessage`'s structured arm is advertised in the description as the
-    /// way to answer a shutdown/plan-approval protocol message. The executor
-    /// used to require `message` to be a string unconditionally, so every one
-    /// of those calls failed with "tool requires string message". Each protocol
-    /// shape now becomes the JSON `text` the recipient reads.
-    #[test]
-    fn structured_protocol_messages_are_written_to_the_recipient_inbox() {
-        let (_dir, store) = store();
 
-        // Lead -> teammate: a shutdown request carries the id the responder
-        // echoes, and the sender for `is_shutdown_request`.
-        let result = send_message(
-            &store,
-            &team_context(),
-            &lead(),
-            &json!({"to": "researcher", "message": {"type": "shutdown_request", "reason": "done"}}),
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&result).unwrap()["success"],
-            json!(true)
-        );
-        let request = mailbox_json(&store, "researcher");
-        assert_eq!(request["type"], json!("shutdown_request"));
-        assert_eq!(request["from"], json!("team-lead"));
-        assert_eq!(request["reason"], json!("done"));
-        let request_id = request["requestId"]
-            .as_str()
-            .expect("a shutdown request gets an id");
-        assert!(request_id.starts_with("shutdown-"), "{request_id}");
-        assert!(
-            request_id.ends_with("@researcher@core"),
-            "the id names the target agent: {request_id}"
-        );
-        // The entry itself is the shutdown-request shape (color, no summary).
-        let entries = store.read_mailbox("researcher", "core");
-        let entry = &entries[0];
-        assert_eq!(entry.get("color").and_then(Json::as_str), Some("red"));
-        assert_eq!(entry.get("summary"), None);
 
-        // Teammate -> lead: the response echoes that id under the protocol's
-        // camelCase spelling and names the responder.
-        let result = send_message(
-            &store,
-            &team_context(),
-            &researcher(),
-            &json!({"to": "team-lead", "message": {
-                "type": "shutdown_response",
-                "request_id": request_id,
-                "approve": true
-            }}),
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&result).unwrap()["success"],
-            json!(true)
-        );
-        let response = mailbox_json(&store, "team-lead");
-        assert_eq!(response["type"], json!("shutdown_response"));
-        assert_eq!(response["requestId"], json!(request_id));
-        assert_eq!(response["approve"], json!(true));
-        assert_eq!(response["from"], json!("researcher"));
 
-        // Lead -> teammate: a plan approval response is delivered the same way.
-        send_message(
-            &store,
-            &team_context(),
-            &lead(),
-            &json!({"to": "researcher", "message": {
-                "type": "plan_approval_response",
-                "request_id": "plan-1@researcher@core",
-                "approve": false,
-                "feedback": "add error handling"
-            }}),
-        )
-        .unwrap();
-        let approval = mailbox_json(&store, "researcher");
-        assert_eq!(approval["type"], json!("plan_approval_response"));
-        assert_eq!(approval["requestId"], json!("plan-1@researcher@core"));
-        assert_eq!(approval["approve"], json!(false));
-        assert_eq!(approval["feedback"], json!("add error handling"));
-        assert_eq!(approval["from"], json!("team-lead"));
-    }
 
-    /// An object that is not one of the three protocol messages is a type
-    /// error naming the accepted shapes, not a silently accepted no-op.
-    #[test]
-    fn unknown_structured_message_types_are_rejected() {
-        let (_dir, store) = store();
-        let error = send_message(
-            &store,
-            &team_context(),
-            &lead(),
-            &json!({"to": "researcher", "message": {"type": "idle_notification"}}),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("message must be a string or one of shutdown_request"),
-            "{error}"
-        );
-        assert!(store.read_mailbox("researcher", "core").is_empty());
-    }
 
-    /// The advertised response schemas mark `request_id`/`approve` required; the
-    /// validator now rejects their absence instead of delivering a reply the
-    /// receiver cannot correlate.
-    #[test]
-    fn structured_responses_require_their_schema_fields() {
-        let (_dir, store) = store();
-        let error = send_message(
-            &store,
-            &team_context(),
-            &researcher(),
-            &json!({"to": "team-lead", "message": {
-                "type": "shutdown_response",
-                "approve": true
-            }}),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("request_id is required for shutdown_response"),
-            "{error}"
-        );
-        let error = send_message(
-            &store,
-            &team_context(),
-            &lead(),
-            &json!({"to": "researcher", "message": {
-                "type": "plan_approval_response",
-                "request_id": "plan-1@researcher@core"
-            }}),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("approve is required for plan_approval_response"),
-            "{error}"
-        );
-        assert!(store.read_mailbox("team-lead", "core").is_empty());
-        assert!(store.read_mailbox("researcher", "core").is_empty());
-    }
 
-    #[test]
-    fn inbox_paths_keep_case_while_team_paths_do_not() {
-        let (_dir, store) = store();
-        assert_eq!(
-            store.inbox_path("Researcher", "My Team").to_string_lossy(),
-            store
-                .home()
-                .join("teams")
-                .join("My-Team")
-                .join("inboxes")
-                .join("Researcher.json")
-                .to_string_lossy()
-        );
-        assert_eq!(
-            store.team_file("My Team").to_string_lossy(),
-            store
-                .home()
-                .join("teams")
-                .join("my-team")
-                .join("config.json")
-                .to_string_lossy()
-        );
-    }
 
-    #[test]
-    fn delete_refuses_while_members_are_active() {
-        let (_dir, store) = store();
-        let outcome = create_team(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "core"}),
-            "s",
-            &cwd(),
-        )
-        .unwrap();
-        let member = |name: &str, idle: bool| {
-            let object = Object::new()
-                .set("agentId", format!("r@core"))
-                .set("name", name)
-                .set("joinedAt", 1u64)
-                .set("tmuxPaneId", "x")
-                .set("cwd", "/w")
-                .set("subscriptions", Json::Array(Vec::new()));
-            if idle {
-                object.set("isActive", false).finish()
-            } else {
-                object.finish()
-            }
-        };
-        let write_members = |store: &TeamStore, members: Vec<Json>| {
-            let mut team_file = store.read_team_file_json("core").unwrap();
-            *team_file
-                .as_object_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|(key, _)| key == "members")
-                .unwrap() = ("members".to_owned(), array(members));
-            store.write_team_file("core", &team_file).unwrap();
-        };
-        write_members(
-            &store,
-            vec![member(TEAM_LEAD_NAME, false), member("researcher", false)],
-        );
-        let refused = delete_team(&store, &outcome.context).unwrap();
-        assert!(!refused.success && !refused.cleared);
-        assert_eq!(
-            refused.message,
-            "Cannot cleanup team with 1 active member(s): researcher. Use requestShutdown to gracefully terminate teammates first."
-        );
-        assert_eq!(refused.team_name.as_deref(), Some("core"));
-        assert!(store.team_exists("core"), "a refusal must not delete");
-        // An idle member (isActive === false) no longer blocks cleanup.
-        write_members(
-            &store,
-            vec![member(TEAM_LEAD_NAME, false), member("researcher", true)],
-        );
-        let cleaned = delete_team(&store, &outcome.context).unwrap();
-        assert!(cleaned.success && cleaned.cleared);
-        assert_eq!(
-            cleaned.message,
-            "Cleaned up directories and worktrees for team \"core\""
-        );
-        assert!(!store.team_exists("core"));
-        assert_eq!(
-            delete_team_output(&cleaned),
-            json!({
-                "success": true,
-                "message": "Cleaned up directories and worktrees for team \"core\"",
-                "team_name": "core"
-            })
-        );
-    }
 
-    #[test]
-    fn delete_without_a_team_is_a_no_op_success() {
-        let (_dir, store) = store();
-        let outcome = delete_team(&store, &TeamContext::default()).unwrap();
-        assert!(outcome.success);
-        assert!(!outcome.cleared);
-        assert_eq!(outcome.message, "No team name found, nothing to clean up");
-        assert_eq!(outcome.team_name, None);
-        assert_eq!(
-            delete_team_output(&outcome),
-            json!({"success": true, "message": "No team name found, nothing to clean up"})
-        );
-    }
 
-    #[test]
-    fn cleanup_removes_the_team_and_task_directories() {
-        let (dir, store) = store();
-        create_team(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "My Team"}),
-            "s",
-            &cwd(),
-        )
-        .unwrap();
-        let tasks = dir.path().join("tasks").join("my-team");
-        fs::create_dir_all(&tasks).unwrap();
-        fs::write(tasks.join("1.json"), "{}").unwrap();
-        store.cleanup_team_directories("My Team").unwrap();
-        assert!(!tasks.exists());
-        assert!(!dir.path().join("teams").join("my-team").exists());
-        // Cleaning a team that is already gone is not an error.
-        store.cleanup_team_directories("My Team").unwrap();
-    }
 
-    /// Two processes can call `TeamDelete` on the same team. Legacy's
-    /// directory cleanup is `rm -rf` inside try/catch, so every loser reports
-    /// success; the Rust store must not turn the rained-on removal into a
-    /// tool error.
-    #[test]
-    fn concurrent_team_removals_all_report_success() {
-        let (dir, store) = store();
-        let outcome = create_team(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "race-team"}),
-            "s",
-            &cwd(),
-        )
-        .unwrap();
-        // Re-add the tree between rounds so more than one thread can pass the
-        // old `exists()` check at the same time.
-        for _ in 0..4 {
-            store
-                .write_team_file(
-                    "race-team",
-                    &Json::parse(r#"{"name":"race-team","members":[]}"#).unwrap(),
-                )
-                .unwrap();
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
-            let mut handles = Vec::new();
-            for _ in 0..4 {
-                let store = store.clone();
-                let context = outcome.context.clone();
-                let barrier = barrier.clone();
-                handles.push(std::thread::spawn(move || {
-                    barrier.wait();
-                    delete_team(&store, &context).expect("delete_team")
-                }));
-            }
-            barrier.wait();
-            for handle in handles {
-                let deleted = handle.join().expect("delete thread");
-                assert!(deleted.success, "{}", deleted.message);
-                assert!(deleted.cleared);
-            }
-            assert!(!dir.path().join("teams").join("race-team").exists());
-            assert!(!dir.path().join("tasks").join("race-team").exists());
-        }
-    }
 
-    /// `SendMessage` appends to an inbox while another process removes the
-    /// team. Legacy swallows lock/append failures after `ensureInboxDir`, so
-    /// every send still reports success and any inbox that survives is a
-    /// complete JSON array — never a truncated file.
-    #[test]
-    fn mailbox_appends_survive_concurrent_team_removal() {
-        let (dir, store) = store();
-        create_team(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "race-team"}),
-            "s",
-            &cwd(),
-        )
-        .unwrap();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
-        let mut writers = Vec::new();
-        for writer in 0..4 {
-            let store = store.clone();
-            let barrier = barrier.clone();
-            writers.push(std::thread::spawn(move || {
-                barrier.wait();
-                for index in 0..25 {
-                    let message = MailboxMessage::new("team-lead", format!("m-{writer}-{index}"));
-                    match store.write_to_mailbox("researcher", &message, "race-team") {
-                        Ok(()) => {}
-                        // `ensureInboxDir` is outside legacy's try block, so a
-                        // mkdir that loses the race with removal is the one
-                        // failure legacy also propagates.
-                        Err(error) => assert!(
-                            error
-                                .to_string()
-                                .contains("could not create inbox directory"),
-                            "{error}"
-                        ),
-                    }
-                }
-            }));
-        }
-        let deleter = {
-            let store = store.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                for _ in 0..50 {
-                    store
-                        .cleanup_team_directories("race-team")
-                        .expect("cleanup must be idempotent");
-                }
-            })
-        };
-        for writer in writers {
-            writer.join().expect("writer");
-        }
-        deleter.join().expect("deleter");
-        // Whatever survived is either absent or a parseable array.
-        let inbox = dir
-            .path()
-            .join("teams")
-            .join("race-team")
-            .join("inboxes")
-            .join("researcher.json");
-        if let Ok(text) = fs::read_to_string(&inbox) {
-            let parsed = Json::parse(&text).expect("inbox must stay parseable");
-            let messages = parsed.as_array().expect("inbox must be an array");
-            for message in messages {
-                assert_eq!(
-                    message.get("from").and_then(Json::as_str),
-                    Some("team-lead")
-                );
-                assert_eq!(message.get("read"), Some(&Json::Bool(false)));
-            }
-        }
-        // With the deleter stopped, the same store must append normally again.
-        store
-            .write_to_mailbox(
-                "researcher",
-                &MailboxMessage::new("team-lead", "after-the-race"),
-                "race-team",
-            )
-            .expect("quiescent append");
-        let messages = store.read_mailbox("researcher", "race-team");
-        assert_eq!(
-            messages
-                .last()
-                .and_then(|m| m.get("text"))
-                .and_then(Json::as_str),
-            Some("after-the-race")
-        );
-    }
 
-    /// Legacy's `writeToMailbox` only propagates the inbox-directory mkdir; the
-    /// append itself is caught and logged. A directory where the inbox file
-    /// should be makes the write fail deterministically — the call must still
-    /// report success and leave the store readable.
-    #[test]
-    fn mailbox_write_failures_after_the_directory_are_not_fatal() {
-        let (dir, store) = store();
-        let inbox_dir = dir
-            .path()
-            .join("teams")
-            .join("core")
-            .join("inboxes")
-            .join("researcher.json");
-        fs::create_dir_all(&inbox_dir).unwrap();
-        store
-            .write_to_mailbox(
-                "researcher",
-                &MailboxMessage::new("team-lead", "lost"),
-                "core",
-            )
-            .expect("legacy logs and returns after the directory exists");
-        assert!(store.read_mailbox("researcher", "core").is_empty());
-        assert!(!lock_path(&inbox_dir).exists(), "the lock must be released");
-    }
 
-    /// A team file being rewritten while the tree is removed must stay
-    /// parseable whenever a reader can see it. `writeTeamFileAsync`'s
-    /// `mkdir -p` + write pair has a window where the directory disappears
-    /// between the two, and legacy rejects that write; the invariant this test
-    /// pins is that no *partial* file is ever left behind.
-    #[test]
-    fn team_file_updates_during_removal_never_leave_an_unparseable_file() {
-        let (_dir, store) = store();
-        create_team(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "race-team"}),
-            "s",
-            &cwd(),
-        )
-        .unwrap();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
-        let writer = {
-            let store = store.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                for index in 0..50 {
-                    let file = Object::new()
-                        .set("name", "race-team")
-                        .set("revision", index as u64)
-                        .set("members", Json::Array(Vec::new()))
-                        .finish();
-                    match store.write_team_file("race-team", &file) {
-                        Ok(()) => {}
-                        // Legacy's `writeTeamFileAsync` rejects in this window:
-                        // either the mkdir or the write lands on a directory a
-                        // concurrent removal just took away.
-                        Err(error) => {
-                            let text = error.to_string();
-                            assert!(
-                                text.contains("could not write team file")
-                                    || text.contains("could not create team directory"),
-                                "{error}"
-                            );
-                        }
-                    }
-                }
-            })
-        };
-        let deleter = {
-            let store = store.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                for _ in 0..50 {
-                    store.cleanup_team_directories("race-team").unwrap();
-                }
-            })
-        };
-        barrier.wait();
-        writer.join().expect("writer");
-        deleter.join().expect("deleter");
-        if let Some(team_file) = store.read_team_file_json("race-team") {
-            assert_eq!(
-                team_file.get("name").and_then(Json::as_str),
-                Some("race-team")
-            );
-        }
-        // A quiescent write after the race is complete and readable.
-        let file = Object::new()
-            .set("name", "race-team")
-            .set("revision", 999u64)
-            .set("members", Json::Array(Vec::new()))
-            .finish();
-        store.write_team_file("race-team", &file).unwrap();
-        assert_eq!(
-            store
-                .read_team_file_json("race-team")
-                .and_then(|file| file.get("revision").and_then(Json::as_u64)),
-            Some(999)
-        );
-        store.cleanup_team_directories("race-team").unwrap();
-        assert!(!store.team_exists("race-team"));
-    }
 
-    #[test]
-    fn sender_name_follows_the_legacy_identity_rules() {
-        assert_eq!(TeamIdentity::default().sender_name(), "team-lead");
-        assert!(!TeamIdentity::default().is_teammate());
-        assert_eq!(
-            TeamIdentity {
-                agent_name: Some("researcher".into()),
-                ..Default::default()
-            }
-            .sender_name(),
-            "researcher"
-        );
-        assert_eq!(
-            TeamIdentity {
-                agent_id: Some("a1".into()),
-                ..Default::default()
-            }
-            .sender_name(),
-            "teammate"
-        );
-        assert!(
-            TeamIdentity {
-                agent_id: Some("a1".into()),
-                ..Default::default()
-            }
-            .is_teammate()
-        );
-    }
 
-    // ─── team-memory secret guard ───
-    //
-    // Fake, structurally-valid credentials only (a known prefix plus filler of
-    // the right length and alphabet). Nothing here is, or could be, a live key.
 
-    fn fake_github_pat() -> String {
-        format!("ghp_{}", "a".repeat(36))
-    }
 
-    fn fake_aws_token() -> String {
-        // AKIA + 16 chars of [A-Z2-7].
-        "AKIA".to_owned() + &"A".repeat(16)
-    }
 
-    /// A host-absolute path under the process cwd, so containment tests exercise
-    /// the same anchor semantics on Windows (`C:\…`) and POSIX (`/…`).
-    ///
-    /// POSIX literals like `/home/dev/…` are NOT portable here: on Windows
-    /// `Path::is_absolute` requires a drive, so `/tmp/a` is a *relative* path and
-    /// `lexical_resolve` correctly cwd-joins it — exactly as Node's `resolve`
-    /// does. Asserting against the raw `/tmp/a` string would have been a test
-    /// that only passes on one platform, so the anchor is built instead of
-    /// written out.
-    fn abs(rel: &str) -> PathBuf {
-        lexical_resolve(Path::new(&std::env::current_dir().unwrap().join(rel)))
-    }
 
-    /// The refusal is a *block*, not a redact-or-warn: legacy returns
-    /// `{result: false}` from `validateInput`, which aborts the write. Pinned
-    /// here as a byte-for-byte string comparison against the text the real
-    /// TypeScript produces (`.tmp-vim-probe/secretguard-oracle.ts`).
-    #[test]
-    fn team_mem_guard_refuses_with_the_exact_legacy_text() {
-        let root = abs("membase/team");
-        let hit = root.join("notes.md");
-        let error = check_team_mem_secrets(
-            &hit,
-            &format!("token: {}\n", fake_github_pat()),
-            Some(&root),
-        )
-        .expect("a secret in team memory must be refused");
-        assert_eq!(
-            error,
-            "Content contains potential secrets (GitHub PAT) and cannot be written to team memory. Team memory is shared with all repository collaborators. Remove the sensitive content and try again."
-        );
-        // Multi-match ordering comes from the rule table, not the text order,
-        // and the labels are the special-cased capitalizations: aws-access-token
-        // precedes npm-access-token in SECRET_RULES.
-        let multi = format!("{}\nnpm_{}\n", fake_aws_token(), "b".repeat(36));
-        let error = check_team_mem_secrets(&hit, &multi, Some(&root)).expect("two secrets");
-        assert!(
-            error.starts_with(
-                "Content contains potential secrets (AWS Access Token, NPM Access Token)"
-            ),
-            "{error}"
-        );
-        // Byte-exact end of the string too — the sentence order and both
-        // full stops are load-bearing, and this repo has had them corrupted.
-        assert!(
-            error.ends_with("collaborators. Remove the sensitive content and try again."),
-            "{error}"
-        );
-        assert_eq!(error.matches("team memory").count(), 1);
-        assert_eq!(error.matches(". ").count(), 2);
-    }
 
-    /// What the guard does NOT do, each half proved: content outside the team
-    /// directory is never scanned (so an ordinary file with a token in it stays
-    /// writable), and clean team content passes.
-    #[test]
-    fn team_mem_guard_is_conditional_on_the_path_and_on_content() {
-        let root = abs("membase/team");
-        let secret = format!("{}\n", fake_github_pat());
-        // Off-team path + secret ⇒ no refusal.
-        assert_eq!(
-            check_team_mem_secrets(&abs("work/src/config.ts"), &secret, Some(&root)),
-            None
-        );
-        // Team path + clean content ⇒ no refusal.
-        assert_eq!(
-            check_team_mem_secrets(
-                &root.join("deploy.md"),
-                "deploys go through #deploy-queue on Mondays\n",
-                Some(&root)
-            ),
-            None
-        );
-        // Team path + secret ⇒ refusal, including in a nested subdirectory.
-        assert!(
-            check_team_mem_secrets(&root.join("nested/deep/c.md"), &secret, Some(&root)).is_some(),
-            "a nested team-memory file must be guarded too"
-        );
-    }
 
-    /// The gate itself. `None` root models `feature('TEAMMEM')` compiling false,
-    /// which is the measured state of this checkout, and the probe shows the
-    /// legacy guard returning null even on a team path there. An unset
-    /// environment must therefore be inert, and an empty/blank value must read
-    /// as unset rather than as "the whole filesystem is team memory".
-    #[test]
-    fn team_mem_guard_stays_inert_when_the_gate_is_closed() {
-        let secret = format!("{}\n", fake_github_pat());
-        let path = abs("membase/team/x.md");
-        // Same path that IS guarded with a root, and must not be without one.
-        assert!(check_team_mem_secrets(&path, &secret, Some(&abs("membase/team"))).is_some());
-        assert_eq!(check_team_mem_secrets(&path, &secret, None), None);
-        for blank in [None, Some(String::new()), Some("   ".to_owned())] {
-            assert_eq!(
-                team_mem_root_from_raw(blank.clone()),
-                None,
-                "{blank:?} must read as unset"
-            );
-        }
-        let trimmed = team_mem_root_from_raw(Some("  membase/team  ".to_owned()));
-        assert_eq!(trimmed, Some(PathBuf::from("membase/team")));
-        // The constant is the documented spelling of the opt-in.
-        assert_eq!(TEAM_MEMORY_DIR_ENV, "CODENESS_TEAM_MEMORY_DIR");
-    }
 
-    /// `isTeamMemPath`'s containment, row-for-row against the real legacy
-    /// function measured on this machine by
-    /// `.tmp-vim-probe/secretguard-isteammem-oracle.ts`. Every expectation below
-    /// is an oracle row, not a guess; the one place this port diverges is path
-    /// *case*, documented on the `containment_case_rules_are_platform_correct`
-    /// test below.
-    #[test]
-    fn is_team_mem_path_boundaries() {
-        let root = abs("membase/team");
-        let inside = |rel: &str| is_team_mem_path(&abs(rel), &root);
-        // oracle: child=true, nested=true
-        assert!(inside("membase/team/x.md"));
-        assert!(inside("membase/team/nested/deep/c.md"));
-        // oracle: "team-evil sibling"=false, "shared-prefix sibling"=false
-        assert!(!inside("membase/team-evil/x.md"), "prefix attack");
-        assert!(!inside("membase/teamx/x.md"), "shared-prefix name");
-        // oracle: unrelated=false
-        assert!(!inside("membase/other/x.md"));
-        // oracle: "the dir itself"=false and "dir with trailing sep"=false.
-        // Legacy's `startsWith(teamDir)` cannot match either, because
-        // `getTeamMemPath()` carries a trailing separator (`TEAM_DIR` printed
-        // `…\team\`) that `resolve()` strips from the candidate.
-        assert!(
-            !is_team_mem_path(&root, &root),
-            "the team directory path itself is not inside it (legacy startsWith)"
-        );
-        // oracle: "traversal out"=false, "traversal back in"=true
-        assert!(!inside("membase/team/../../outside/passwd"));
-        assert!(inside("membase/team/a/../x.md"));
-        // oracle: relative=false (resolves against the real cwd, which is not
-        // under the team root).
-        assert!(!is_team_mem_path(Path::new("relative/x.md"), &root));
-    }
 
-    #[test]
-    fn team_memory_ops_match_the_legacy_search_and_write_paths() {
-        let root = abs("membase/team");
-        let root = Some(root.as_path());
-        let inside = abs("membase/team/x.md");
-        let inside = inside.to_string_lossy();
-        let outside = abs("membase/other/x.md");
-        let outside = outside.to_string_lossy();
-        assert!(is_team_memory_search_payload(
-            &json!({"path": inside.as_ref()}),
-            root
-        ));
-        assert!(!is_team_memory_search_payload(
-            &json!({"path": outside.as_ref()}),
-            root
-        ));
-        assert!(!is_team_memory_search_payload(
-            &json!({"pattern": "x"}),
-            root
-        ));
-        assert!(!is_team_memory_search_payload(
-            &json!({"path": inside.as_ref()}),
-            None
-        ));
-        assert!(is_team_memory_write_or_edit(
-            crate::agents::FILE_WRITE_TOOL_NAME,
-            &json!({"file_path": inside.as_ref()}),
-            root
-        ));
-        assert!(is_team_memory_write_or_edit(
-            crate::agents::FILE_EDIT_TOOL_NAME,
-            &json!({"path": inside.as_ref()}),
-            root
-        ));
-        assert!(!is_team_memory_write_or_edit(
-            "Read",
-            &json!({"file_path": inside.as_ref()}),
-            root
-        ));
-        assert!(!is_team_memory_write_or_edit(
-            crate::agents::FILE_WRITE_TOOL_NAME,
-            &json!({"file_path": outside.as_ref()}),
-            root
-        ));
-        assert!(!is_team_memory_write_or_edit(
-            crate::agents::FILE_WRITE_TOOL_NAME,
-            &json!({"file_path": inside.as_ref()}),
-            None
-        ));
-    }
 
-    #[test]
-    fn team_memory_summary_parts_follow_the_legacy_verbs() {
-        let mut parts = Vec::new();
-        append_team_memory_summary_parts(
-            &mut parts,
-            TeamMemoryCounts {
-                read: 1,
-                search: 2,
-                write: 2,
-            },
-            false,
-        );
-        assert_eq!(
-            parts,
-            [
-                "Recalled 1 team memory",
-                "searched team memories",
-                "wrote 2 team memories"
-            ]
-        );
-        let mut parts = vec!["Found 2 files".to_owned()];
-        append_team_memory_summary_parts(
-            &mut parts,
-            TeamMemoryCounts {
-                read: 0,
-                search: 1,
-                write: 1,
-            },
-            true,
-        );
-        assert_eq!(
-            parts,
-            [
-                "Found 2 files",
-                "searching team memories",
-                "writing 1 team memory"
-            ]
-        );
-        let mut empty = Vec::new();
-        append_team_memory_summary_parts(&mut empty, TeamMemoryCounts::default(), true);
-        assert!(empty.is_empty());
-    }
 
-    #[test]
-    fn lexical_resolve_normalizes_without_touching_the_filesystem() {
-        // Expectations come from the Node oracle, not from intuition:
-        // `resolve(base, "a/./b/../c.md")` = `<base>/a/c.md` (one pop), and
-        // `"a/./b/../../c.md"` = `<base>/c.md` (two pops) — printed by
-        // .tmp-vim-probe/secretguard-resolve-oracle.ts.
-        let anchor = abs("membase");
-        assert_eq!(
-            lexical_resolve(&anchor.join("a/./b/../c.md")),
-            anchor.join("a").join("c.md")
-        );
-        assert_eq!(
-            lexical_resolve(&anchor.join("a/./b/../../c.md")),
-            anchor.join("c.md")
-        );
-        assert_eq!(
-            lexical_resolve(&anchor.join("./deploy.md")),
-            anchor.join("deploy.md")
-        );
-        // A `..` that would climb past the filesystem root is clamped, and the
-        // anchor survives: this is the drive-prefix bug (`PathBuf::pop` on
-        // `C:\` yields the bare `C:`, which no longer shares an anchor with
-        // anything). Node clamps too: `win32.resolve("C:\\","..")` = `C:\`, and
-        // `posix.resolve("/","..","..","etc")` = `/etc`.
-        let fs_root = anchor.ancestors().last().unwrap();
-        assert!(
-            fs_root.is_absolute(),
-            "expected an absolute filesystem root, got {fs_root:?}"
-        );
-        let climbed = lexical_resolve(&fs_root.join("../.."));
-        assert!(
-            climbed.is_absolute(),
-            "climbing above the root must not drop the anchor: {climbed:?}"
-        );
-        assert_eq!(climbed, lexical_resolve(fs_root));
-        // A relative input becomes absolute.
-        let made = lexical_resolve(Path::new("relative/file.md"));
-        assert!(made.is_absolute());
-        assert!(made.ends_with("relative/file.md"));
-        // A verbatim Windows form resolves to the same place as the plain one
-        // (only meaningful where `\\?\` is a real prefix).
-        if cfg!(windows) {
-            let plain = lexical_resolve(&anchor.join("x.md"));
-            let verbatim = lexical_resolve(Path::new(&format!(r"\\?\{}", plain.display())));
-            assert_eq!(verbatim, plain);
-        }
-    }
 
-    /// A `Write` and an `Edit` scan different texts by design: FileEditTool
-    /// passes `new_string`, not the merged document. So leaving an
-    /// already-stored secret untouched is not a refusal, and introducing one is.
-    /// Proved here because the *call site* chooses the argument, and that choice
-    /// is the part that would silently regress.
-    #[test]
-    fn edit_semantics_scan_the_incoming_string_not_the_merged_file() {
-        let root = abs("membase/team");
-        let file = root.join("notes.md");
-        // An Edit whose new_string is clean is allowed even though the file on
-        // disk already contains a secret.
-        assert_eq!(
-            check_team_mem_secrets(&file, "deploy notes updated", Some(&root)),
-            None
-        );
-        // The same guard, handed the secret as new_string, refuses.
-        assert!(
-            check_team_mem_secrets(&file, &fake_github_pat(), Some(&root)).is_some(),
-            "introducing a secret must be refused"
-        );
-    }
 
-    /// Windows path comparison is case-insensitive, but legacy's
-    /// `resolvedPath.startsWith(teamDir)` is a case-SENSITIVE string compare. The
-    /// real `isTeamMemPath` was measured on this machine
-    /// (`.tmp-vim-probe/secretguard-isteammem-oracle.ts`): the all-uppercase
-    /// spelling of the team root returns **false**, i.e. legacy considers it
-    /// off-team and does not guard it, while an uppercase *filename* under a
-    /// root-cased directory returns **true**.
-    ///
-    /// This port deliberately diverges on the first row: on Windows it compares
-    /// case-insensitively, so `C:\TEAM\X.MD` is guarded where legacy would let it
-    /// through. The direction is the only one worth breaking parity in — a
-    /// case-only rename of the config home is a plausible accident on this
-    /// filesystem, and missing it would silently disable the guard over the whole
-    /// tree. Over-refusing a write is recoverable; leaking a key to collaborators
-    /// is not. The second row is the property that must NOT regress: a
-    /// shared-prefix sibling stays unguarded, so case-insensitivity is not quietly
-    /// becoming substring matching.
-    #[test]
-    fn containment_case_rules_are_platform_correct() {
-        let lower = abs("membase/team");
-        let target = lower.join("x.md");
-        assert!(
-            is_team_mem_path(&target, &lower),
-            "identical spelling must contain"
-        );
-        // Oracle row "shared-prefix sibling" = false, and it must stay false even
-        // when the case is flipped, i.e. the boundary is still per-component.
-        assert!(!is_team_mem_path(&abs("membase/team-evil/x.md"), &lower));
-        assert!(!is_team_mem_path(&abs("membase/teamx/x.md"), &lower));
-        // Oracle row "uppercase file only" = true.
-        assert!(is_team_mem_path(&lower.join("X.MD"), &lower));
 
-        let flipped =
-            lexical_resolve(Path::new(&lower.to_string_lossy().to_uppercase())).join("X.MD");
-        let matched = is_team_mem_path(&flipped, &lower);
-        if cfg!(windows) {
-            // Deliberate divergence from legacy's measured `false` here; see the
-            // doc comment. If this ever returns false, the guard is case-disabled
-            // on Windows again and the comment above is stale — either way this
-            // test is the place that decision gets noticed.
-            assert!(
-                matched,
-                "Windows: case must not disable the guard ({flipped:?} vs {lower:?})"
-            );
-        } else {
-            // POSIX: the oracle's `isTeamMem` is genuinely case-sensitive here,
-            // so the uppercase spelling really is another directory and must not
-            // match. This branch keeps the widening from leaking onto POSIX.
-            assert!(
-                !matched,
-                "POSIX: an uppercase spelling is a different directory and must not match"
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

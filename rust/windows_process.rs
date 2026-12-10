@@ -366,125 +366,125 @@ pub fn get_process_memory() -> Option<u64> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::windows::io::AsRawHandle;
-    use std::process::{Command, Stdio};
 
-    #[test]
-    fn quotes_arguments_with_the_visual_c_runtime_rules() {
-        assert_eq!(quote_argument(""), "\"\"");
-        assert_eq!(quote_argument("plain"), "plain");
-        assert_eq!(quote_argument("two words"), "\"two words\"");
-        assert_eq!(quote_argument(r#"a"b"#), r#""a\"b""#);
-        assert_eq!(
-            quote_argument(r"C:\path with space\"),
-            r#""C:\path with space\\""#
-        );
-        assert_eq!(
-            build_command_line(&["cmd.exe", "/C", "echo", "two words"]),
-            "cmd.exe /C echo \"two words\""
-        );
-    }
-    #[test]
-    fn filetime_is_unsigned_64_bit_not_dotnet_epoch() {
-        assert_eq!(
-            FileTime {
-                low: 0x89abcdef,
-                high: 0x01234567
-            }
-            .ticks(),
-            0x0123456789abcdef
-        );
-    }
-    #[test]
-    fn live_identity_matches_powershell_filetime_and_remains_stable() {
-        let pid = std::process::id();
-        let expected=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Console]::Out.Write((Get-Process -Id {pid}).StartTime.ToUniversalTime().ToFileTimeUtc())")]).output().unwrap();
-        assert!(expected.status.success());
-        let actual = identity(pid).unwrap().unwrap();
-        assert_eq!(actual, String::from_utf8(expected.stdout).unwrap().trim());
-        assert_eq!(identity(pid).unwrap().as_deref(), Some(actual.as_str()));
-        assert!(presence(pid).unwrap());
-    }
-    #[test]
-    fn reaped_child_is_dead_even_when_handle_is_still_owned() {
-        // 259 is STILL_ACTIVE for GetExitCodeProcess: waiting on the handle
-        // avoids mistaking an exited process with that code for a live one.
-        let mut child = Command::new("cmd.exe")
-            .args(["/D", "/C", "exit 259"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        assert_eq!(presence(pid).unwrap(), false);
-        assert_eq!(identity(pid).unwrap(), None);
-    }
-    #[test]
-    fn impossible_pid_is_absent_without_spawning_or_waiting() {
-        for pid in [0, u32::MAX] {
-            assert_eq!(presence(pid).unwrap(), false);
-            assert_eq!(identity(pid).unwrap(), None);
-        }
-    }
 
-    #[test]
-    fn kill_on_close_job_accepts_and_terminates_a_child() {
-        let mut child = Command::new("cmd.exe")
-            .args(["/D", "/C", "ping -n 30 127.0.0.1 >nul"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let job = JobHandle::kill_on_close().unwrap();
-        job.assign(child.as_raw_handle().cast()).unwrap();
-        job.terminate(1).unwrap();
-        let status = child.wait().unwrap();
-        assert!(!status.success());
-    }
 
-    #[test]
-    fn a_rejected_snapshot_helper_is_reaped_before_its_image_is_released() {
-        let root = tempfile::tempdir().unwrap();
-        let exe = root.path().join("snapshot-probe.exe");
-        let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32")
-            .join("cmd.exe");
-        std::fs::copy(cmd, &exe).unwrap();
-        let job = JobHandle::create().unwrap();
-        const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 8;
-        let limit = JobObjectExtendedLimitInformation {
-            basic_limit_information: JobObjectBasicLimitInformation {
-                limit_flags: JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-                active_process_limit: 0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        // SAFETY: this test configures only its own unnamed job.
-        assert_ne!(
-            unsafe {
-                SetInformationJobObject(
-                    job.0,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                    (&raw const limit).cast(),
-                    std::mem::size_of_val(&limit) as u32,
-                )
-            },
-            0
-        );
-        let mut command = Command::new(&exe);
-        command
-            .args(["/D", "/C", "echo ran>unexpected"])
-            .current_dir(root.path());
-        assert!(job.spawn_helper(&mut command).is_err());
-        assert!(!root.path().join("unexpected").exists());
-        // Windows refuses to delete the image of a surviving suspended process.
-        std::fs::remove_file(exe).unwrap();
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

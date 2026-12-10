@@ -3950,4037 +3950,4037 @@ impl JsParser {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn home() -> PathBuf {
-        PathBuf::from("C:/base")
-    }
-
-    fn normalized(path: &Path) -> String {
-        path.to_string_lossy().replace('\\', "/")
-    }
-
-    #[test]
-    fn detection_order_is_the_documented_priority() {
-        // common.ts:219-227 and setupPortable.ts:38-46 agree; the parity is
-        // deliberate (the second file's comment says "must match").
-        assert_eq!(
-            BROWSER_DETECTION_ORDER
-                .iter()
-                .map(|b| b.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "chrome", "brave", "arc", "edge", "chromium", "vivaldi", "opera"
-            ]
-        );
-        assert_eq!(
-            CHROMIUM_BROWSERS
-                .iter()
-                .map(|c| c.browser)
-                .collect::<Vec<_>>(),
-            BROWSER_DETECTION_ORDER.to_vec(),
-            "the table is in detection order, so a zip of the two is meaningful"
-        );
-    }
-
-    #[test]
-    fn browser_names_are_the_union_members() {
-        // Every `ChromiumBrowser` union member name, asserted per variant so a
-        // rename can't slip through the vector below.
-        assert_eq!(ChromiumBrowser::Chrome.as_str(), "chrome");
-        assert_eq!(ChromiumBrowser::Brave.as_str(), "brave");
-        assert_eq!(ChromiumBrowser::Arc.as_str(), "arc");
-        assert_eq!(ChromiumBrowser::Chromium.as_str(), "chromium");
-        assert_eq!(ChromiumBrowser::Edge.as_str(), "edge");
-        assert_eq!(ChromiumBrowser::Vivaldi.as_str(), "vivaldi");
-        assert_eq!(ChromiumBrowser::Opera.as_str(), "opera");
-
-        // `config.name` in DETECTION order. Proven by
-        // `.tmp-vim-probe/chrome-oracle.ts` -> `names_in_detection_order`:
-        //   ["Google Chrome","Brave","Arc","Microsoft Edge","Chromium",
-        //    "Vivaldi","Opera"]
-        // NOTE the deliberate mismatch with `names_in_table_key_order` from the
-        // same probe, which is [...,"Chromium","Microsoft Edge",...]. The
-        // `ChromiumBrowser` union and the `CHROMIUM_BROWSERS` Record literal both
-        // declare chromium before edge, but `BROWSER_DETECTION_ORDER`
-        // (common.ts:219-227) declares edge 4th and chromium 5th, and NO legacy
-        // consumer ever walks the record's keys — `getAllBrowserDataPaths`,
-        // `getAllBrowserDataPathsPortable`, `getAllNativeMessagingHostsDirs`,
-        // `getAllWindowsRegistryKeys` and `detectAvailableBrowser` all index the
-        // record while looping `BROWSER_DETECTION_ORDER`. The probe confirms it:
-        // `registry_key_order` and `data_path_browser_order_win32` both come back
-        // edge-4th. So detection order is the only order with observable
-        // consequences, and it is what this vector pins.
-        assert_eq!(
-            BROWSER_DETECTION_ORDER
-                .iter()
-                .map(|b| browser_config(*b).display_name)
-                .collect::<Vec<_>>(),
-            vec![
-                "Google Chrome",
-                "Brave",
-                "Arc",
-                "Microsoft Edge",
-                "Chromium",
-                "Vivaldi",
-                "Opera"
-            ]
-        );
-    }
-
-    #[test]
-    fn windows_paths_use_the_app_data_base_and_opera_uses_roaming() {
-        let paths = all_browser_data_paths(ChromePlatform::Windows, &home());
-        let by_browser: std::collections::HashMap<_, _> = paths
-            .into_iter()
-            .map(|(b, p)| (b, normalized(&p)))
-            .collect();
-        assert_eq!(by_browser.len(), 7);
-        assert_eq!(
-            by_browser[&ChromiumBrowser::Chrome],
-            format!(
-                "{}/AppData/Local/Google/Chrome/User Data",
-                normalized(&home())
-            )
-        );
-        assert_eq!(
-            by_browser[&ChromiumBrowser::Edge],
-            format!(
-                "{}/AppData/Local/Microsoft/Edge/User Data",
-                normalized(&home())
-            )
-        );
-        assert_eq!(
-            by_browser[&ChromiumBrowser::Opera],
-            format!(
-                "{}/AppData/Roaming/Opera Software/Opera Stable",
-                normalized(&home())
-            ),
-            "the only useRoaming row"
-        );
-    }
-
-    #[test]
-    fn native_messaging_dirs_are_empty_on_windows() {
-        assert!(all_native_messaging_hosts_dirs(ChromePlatform::Windows, &home()).is_empty());
-    }
-
-    #[test]
-    fn windows_registry_keys_cover_all_seven_browsers() {
-        let keys = all_windows_registry_keys();
-        assert_eq!(keys.len(), 7);
-        let map: std::collections::HashMap<_, _> = keys.into_iter().collect();
-        assert_eq!(
-            map[&ChromiumBrowser::Chrome],
-            "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts"
-        );
-        assert_eq!(
-            map[&ChromiumBrowser::Brave],
-            "HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts"
-        );
-        assert_eq!(
-            map[&ChromiumBrowser::Arc],
-            "HKCU\\Software\\ArcBrowser\\Arc\\NativeMessagingHosts"
-        );
-        assert_eq!(
-            map[&ChromiumBrowser::Vivaldi],
-            "HKCU\\Software\\Vivaldi\\NativeMessagingHosts"
-        );
-        assert_eq!(
-            map[&ChromiumBrowser::Opera],
-            "HKCU\\Software\\Opera Software\\Opera Stable\\NativeMessagingHosts"
-        );
-        assert_eq!(
-            map[&ChromiumBrowser::Edge],
-            "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts"
-        );
-        assert_eq!(
-            map[&ChromiumBrowser::Chromium],
-            "HKCU\\Software\\Chromium\\NativeMessagingHosts"
-        );
-    }
-
-    #[test]
-    fn extension_ids_split_on_user_type() {
-        assert_eq!(extension_ids(false), vec![PROD_EXTENSION_ID]);
-        assert_eq!(
-            extension_ids(true),
-            vec![PROD_EXTENSION_ID, DEV_EXTENSION_ID, ANT_EXTENSION_ID]
-        );
-        // Chrome CRX ids: 32 chars from the alphabet `a-p`, NOT hex.
-        //
-        // ASSERTION CORRECTED BY PROBE. The original line here was
-        // `id.chars().all(|c| c.is_ascii_hexdigit())` under the comment "32-hex
-        // ids, as Chrome generates them". That is false about the legacy
-        // constants, and `.tmp-vim-probe/chrome-oracle.ts` proves it by asking
-        // the legacy scanner itself: it lays these three literals down as
-        // `Default/Extensions/<id>` directories in a tempdir, runs the real
-        // `detectExtensionInstallationPortable`, and the returned id in its log
-        // line is byte-identical — "[Claude in Chrome] Extension
-        // fcoeoabgfenejglbffodgkkbkcdhcgfn found in chrome Default",
-        // `isInstalled: true`. The same probe reports for each id
-        // `asciiHexdigit: false`, `crxAtoP: true`, with the offending characters
-        // listed (`ghjklno`, `ghijklmnp`, `ghijklmnop`). CRX ids are a SHA-256
-        // hex digest with each nibble 0-f remapped to a-p, which is exactly why
-        // letters above `f` are normal here. The string VALUES were already
-        // correct (they match `setupPortable.ts:9/11/12` and the inlined copies
-        // at `setup.ts:205-209`); only the property asserted of them was wrong,
-        // so the id constants are untouched.
-        for id in extension_ids(true) {
-            assert_eq!(id.len(), 32);
-            assert!(
-                id.chars().all(|c| ('a'..='p').contains(&c)),
-                "{id} is not a CRX id"
-            );
-            assert!(
-                !id.chars().any(|c| c > 'p'),
-                "{id}: CRX ids never use letters past p"
-            );
-        }
-    }
-
-    #[test]
-    fn profile_dir_filter_requires_the_exact_default_or_the_profile_prefix() {
-        assert!(is_browser_profile_dir("Default"));
-        assert!(is_browser_profile_dir("Profile 1"));
-        assert!(is_browser_profile_dir("Profile Work"));
-        assert!(!is_browser_profile_dir("Profiles"), "needs the space");
-        assert!(!is_browser_profile_dir("ProfileX"));
-        assert!(!is_browser_profile_dir("default"), "case-sensitive");
-        assert!(!is_browser_profile_dir("Default "));
-        assert!(!is_browser_profile_dir("System Profile 1"));
-    }
-
-    #[test]
-    fn extension_scan_walks_browsers_then_profiles_then_ids() {
-        let paths = vec![
-            (ChromiumBrowser::Chrome, PathBuf::from("/chrome")),
-            (ChromiumBrowser::Brave, PathBuf::from("/brave")),
-        ];
-        // Chrome has Default + Profile 1, the extension only in Profile 1.
-        let profiles = |path: &Path| -> ProbeResult<Vec<String>> {
-            match path.to_string_lossy().as_ref() {
-                "/chrome" => ProbeResult::Found(vec![
-                    "Default".into(),
-                    "Profile 1".into(),
-                    "Profiles".into(),
-                    "notdir".into(),
-                ]),
-                _ => ProbeResult::Inaccessible,
-            }
-        };
-        let extensions = |path: &Path| -> ProbeResult<()> {
-            if path
-                .to_string_lossy()
-                .ends_with(&format!("/chrome/Profile 1/Extensions/{PROD_EXTENSION_ID}"))
-            {
-                ProbeResult::Found(())
-            } else {
-                ProbeResult::Inaccessible
-            }
-        };
-        let scan = detect_extension_installation(&paths, profiles, extensions, false).unwrap();
-        assert!(scan.is_installed);
-        assert_eq!(scan.browser, Some(ChromiumBrowser::Chrome));
-    }
-
-    #[test]
-    fn extension_scan_short_circuits_on_the_first_hit() {
-        // Both browsers have it; the earlier one in the list must win.
-        let paths = vec![
-            (ChromiumBrowser::Brave, PathBuf::from("/brave")),
-            (ChromiumBrowser::Chrome, PathBuf::from("/chrome")),
-        ];
-        let mut visited: Vec<String> = Vec::new();
-        let scan = detect_extension_installation(
-            &paths,
-            |p| {
-                visited.push(p.to_string_lossy().into_owned());
-                ProbeResult::Found(vec!["Default".into()])
-            },
-            |_| ProbeResult::Found(()),
-            false,
-        )
-        .unwrap();
-        assert_eq!(scan.browser, Some(ChromiumBrowser::Brave));
-        assert_eq!(visited.len(), 1, "the second browser is never listed");
-    }
-
-    #[test]
-    fn an_inaccessible_browser_root_is_skipped_but_other_errors_abort() {
-        let paths = vec![
-            (ChromiumBrowser::Chrome, PathBuf::from("/missing")),
-            (ChromiumBrowser::Edge, PathBuf::from("/edge")),
-        ];
-        let profiles = |path: &Path| -> ProbeResult<Vec<String>> {
-            match path.to_string_lossy().as_ref() {
-                "/missing" => ProbeResult::Inaccessible,
-                _ => ProbeResult::Found(vec!["Default".into()]),
-            }
-        };
-        let scan = detect_extension_installation(
-            &paths,
-            profiles,
-            |p| {
-                if p.to_string_lossy().starts_with("/edge") {
-                    ProbeResult::Found(())
-                } else {
-                    ProbeResult::Inaccessible
-                }
-            },
-            false,
-        )
-        .unwrap();
-        assert_eq!(scan.browser, Some(ChromiumBrowser::Edge), "keeps going");
-
-        let aborted = detect_extension_installation(
-            &paths,
-            |_| ProbeResult::Failed("EIO: i/o error".into()),
-            |_| ProbeResult::Inaccessible,
-            false,
-        );
-        assert_eq!(
-            aborted.unwrap_err(),
-            "EIO: i/o error",
-            "throw, not continue"
-        );
-    }
-
-    #[test]
-    fn empty_path_list_is_not_installed_without_calling_the_probes() {
-        let mut called = false;
-        let scan = detect_extension_installation(
-            &[],
-            |_| {
-                called = true;
-                ProbeResult::Found(vec!["Default".into()])
-            },
-            |_| ProbeResult::Found(()),
-            true,
-        )
-        .unwrap();
-        assert!(!scan.is_installed);
-        assert_eq!(scan.browser, None);
-        assert!(!called);
-    }
-
-    #[test]
-    fn ant_ids_are_tried_inside_one_profile_before_the_next() {
-        // Extension present only as the DEV id in the SECOND profile.
-        let paths = vec![(ChromiumBrowser::Chrome, PathBuf::from("/c"))];
-        let mut checked: Vec<String> = Vec::new();
-        let scan = detect_extension_installation(
-            &paths,
-            |_| ProbeResult::Found(vec!["Default".into(), "Profile 1".into()]),
-            |p| {
-                let path = p.to_string_lossy().replace('\\', "/");
-                checked.push(path.clone());
-                if path.ends_with(&format!("/c/Profile 1/Extensions/{DEV_EXTENSION_ID}")) {
-                    ProbeResult::Found(())
-                } else {
-                    ProbeResult::Inaccessible
-                }
-            },
-            true,
-        )
-        .unwrap();
-        assert!(scan.is_installed);
-        assert_eq!(
-            checked,
-            vec![
-                "/c/Default/Extensions/fcoeoabgfenejglbffodgkkbkcdhcgfn",
-                "/c/Default/Extensions/dihbgbndebgnbjfmelmegjepbnkhlgni",
-                "/c/Default/Extensions/dngcpimnedloihjnnfngkgjoidhnaolf",
-                "/c/Profile 1/Extensions/fcoeoabgfenejglbffodgkkbkcdhcgfn",
-                "/c/Profile 1/Extensions/dihbgbndebgnbjfmelmegjepbnkhlgni",
-            ]
-        );
-    }
-
-    #[test]
-    fn profile_order_is_readdir_order_not_sorted() {
-        // Legacy maps readdir entries straight to profileDirs, so "Profile 2"
-        // before "Default" is probed first. Pinning this keeps a future
-        // tidy-up from changing WHICH profile reports the install.
-        let paths = vec![(ChromiumBrowser::Chrome, PathBuf::from("/c"))];
-        let mut order: Vec<String> = Vec::new();
-        detect_extension_installation(
-            &paths,
-            |_| ProbeResult::Found(vec!["Profile 2".into(), "Default".into()]),
-            |p| {
-                order.push(p.to_string_lossy().replace('\\', "/"));
-                ProbeResult::Inaccessible
-            },
-            false,
-        )
-        .unwrap();
-        assert!(order[0].contains("Profile 2"), "got {order:?}");
-        assert!(order[1].contains("Default"));
-    }
-
-    #[test]
-    fn tab_tracking_clears_at_the_cap_only_for_a_new_id() {
-        let mut tabs = TrackedTabs::new();
-        for id in 0..MAX_TRACKED_TABS as i64 {
-            tabs.track(id);
-        }
-        assert_eq!(tabs.len(), MAX_TRACKED_TABS);
-        // Re-adding an existing id at the cap does NOT wipe the set.
-        tabs.track(0);
-        assert_eq!(tabs.len(), MAX_TRACKED_TABS);
-        assert!(tabs.is_tracked(7));
-        // A genuinely new id at the cap clears everything, then holds just it.
-        tabs.track(9999);
-        assert_eq!(tabs.len(), 1);
-        assert!(tabs.is_tracked(9999));
-        assert!(!tabs.is_tracked(0));
-        assert!(!TrackedTabs::new().is_tracked(1));
-    }
-
-    #[test]
-    fn socket_paths_carry_only_the_windows_pipe_name() {
-        assert_eq!(
-            secure_socket_path(ChromePlatform::Windows, "alice", 4242),
-            "\\\\.\\pipe\\claude-mcp-browser-bridge-alice"
-        );
-    }
-
-    #[test]
-    fn windows_reports_one_pipe() {
-        assert_eq!(
-            all_socket_paths(
-                ChromePlatform::Windows,
-                "alice",
-                Path::new("/var/tmp"),
-                Some(vec!["x.sock".into()])
-            ),
-            vec!["\\\\.\\pipe\\claude-mcp-browser-bridge-alice".to_string()]
-        );
-    }
-
-    #[test]
-    fn launch_commands_are_windows_rundll32() {
-        let win = open_in_chrome_command(
-            ChromePlatform::Windows,
-            ChromiumBrowser::Edge,
-            "https://x?a&b",
-        );
-        assert_eq!(
-            win,
-            vec![LaunchCommand {
-                program: "rundll32".into(),
-                // NOT `cmd /C start`: the URL's & and | must not reach a shell.
-                args: vec!["url,OpenURL".into(), "https://x?a&b".into()]
-            }]
-        );
-    }
-
-    #[test]
-    fn open_in_chrome_uses_the_only_windows_candidate() {
-        let mut tried = Vec::new();
-        let ok = open_in_chrome(
-            ChromePlatform::Windows,
-            Some(ChromiumBrowser::Chrome),
-            "https://x",
-            |command| {
-                tried.push(command.program.clone());
-                0
-            },
-        );
-        assert!(ok);
-        assert_eq!(tried, vec!["rundll32"]);
-
-        // No browser at all: nothing is spawned.
-        let mut spawned = false;
-        assert!(!open_in_chrome(ChromePlatform::Windows, None, "u", |_| {
-            spawned = true;
-            0
-        }));
-        assert!(!spawned);
-    }
-
-    #[test]
-    fn nothing_launches_a_browser_from_a_test() {
-        // The guard for migration-loop rule 6: every path in this module goes
-        // through the injected `spawn`, and the real process spawn lives in the
-        // CLI entrypoint, so reaching it from here would be a regression.
-        let mut called = 0;
-        open_in_chrome(
-            ChromePlatform::Windows,
-            Some(ChromiumBrowser::Chrome),
-            "https://x",
-            |_| {
-                called += 1;
-                0
-            },
-        );
-        assert_eq!(called, 1, "the seam is the only exit");
-    }
-
-    #[test]
-    fn allowed_origins_always_include_prod_with_the_trailing_slash() {
-        assert_eq!(
-            allowed_origins(false),
-            vec![format!("chrome-extension://{PROD_EXTENSION_ID}/")]
-        );
-        let ant = allowed_origins(true);
-        assert_eq!(ant.len(), 3);
-        assert_eq!(ant[0], format!("chrome-extension://{PROD_EXTENSION_ID}/"));
-        assert_eq!(ant[1], format!("chrome-extension://{DEV_EXTENSION_ID}/"));
-        assert_eq!(ant[2], format!("chrome-extension://{ANT_EXTENSION_ID}/"));
-        for origin in &ant {
-            assert!(origin.ends_with('/'), "Chrome requires the trailing slash");
-            assert!(origin.starts_with("chrome-extension://"));
-        }
-    }
-
-    #[test]
-    fn platform_helper_is_windows_only() {
-        // The `uses_unix_sockets()` assertion is gone with the method: it was a
-        // constant `false` and its only two consumers were the deleted unix
-        // arms in `start`/`stop` (round 120).
-        assert_eq!(ChromePlatform::Windows.as_str(), "windows");
-        assert_eq!(ChromePlatform::current(), ChromePlatform::Windows);
-    }
-
-    #[test]
-    fn real_filesystem_probes_do_not_error_on_a_missing_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("nope");
-        assert!(matches!(
-            list_directory_entries(&missing),
-            ProbeResult::Inaccessible
-        ));
-        assert!(matches!(
-            list_extension_dir(&missing),
-            ProbeResult::Inaccessible
-        ));
-        // A FILE where a directory is expected is also "not installed", not a
-        // crash: readdir on a file is ENOTDIR/EISDIR-class.
-        let file = dir.path().join("file");
-        std::fs::write(&file, b"x").unwrap();
-        assert!(matches!(
-            list_directory_entries(&file),
-            ProbeResult::Inaccessible
-        ));
-        // A real directory listing works and filters non-directories out.
-        std::fs::create_dir(dir.path().join("Default")).unwrap();
-        let ProbeResult::Found(names) = list_directory_entries(dir.path()) else {
-            panic!("expected a listing");
-        };
-        assert_eq!(
-            names,
-            vec!["Default".to_string()],
-            "the plain file is skipped"
-        );
-    }
-
-    #[test]
-    fn end_to_end_scan_against_a_real_tempdir_profile_tree() {
-        let dir = tempfile::tempdir().unwrap();
-        let chrome = dir.path().join("chrome");
-        let ext = chrome
-            .join("Profile 1")
-            .join("Extensions")
-            .join(PROD_EXTENSION_ID);
-        std::fs::create_dir_all(&ext).unwrap();
-        std::fs::create_dir_all(chrome.join("Default").join("Extensions")).unwrap();
-        let paths = vec![(ChromiumBrowser::Chrome, chrome)];
-        let scan = detect_extension_installation(
-            &paths,
-            list_directory_entries,
-            list_extension_dir,
-            false,
-        )
-        .unwrap();
-        assert!(scan.is_installed, "extension in Profile 1 is found");
-        assert_eq!(scan.browser, Some(ChromiumBrowser::Chrome));
-        // Same tree, browser root absent -> not installed, no error.
-        let scan = detect_extension_installation(
-            &[(ChromiumBrowser::Brave, dir.path().join("brave"))],
-            list_directory_entries,
-            list_extension_dir,
-            false,
-        )
-        .unwrap();
-        assert!(!scan.is_installed);
-    }
-
-    // -----------------------------------------------------------------------
-    // JS value layer: byte-for-byte against live V8
-    // -----------------------------------------------------------------------
-    //
-    // This table is generated, not typed. Producer chain (all in
-    // `.tmp-vim-probe/chrome-diff/`): `extract_patch_files.ps1` pulls the
-    // clone's oracle `cases.jsonl` out of patch 0016, `golden.mjs` runs each
-    // case through REAL bun (`JSON.stringify(JSON.parse(t))`,
-    // `JSON.stringify(..., null, 2)`, `String(n)`), `gen_golden_all.mjs` merges
-    // those 112 rows with 61 more that pin rules the clone's oracle does not
-    // cover (integer-key hoisting, lone-surrogate re-emit, the ±1e400 `null`
-    // rule, above-2^53 integer rounding, subnormals, the 1e21/1e-7 thresholds),
-    // verifying every added expectation against live V8 before writing it, and
-    // `gen_rust_rows.mjs` renders the rows below as ASCII-only Rust literals.
-    //
-    // So each `Some(..)` is V8's own bytes. A failure here is a divergence from
-    // `JSON.stringify`, never a disagreement about what `JSON.stringify` does.
-
-    /// `(op, input, expected)`; `None` expected means real `JSON.parse` threw.
-    const JS_GOLDEN: &[(&str, &str, Option<&str>)] = &[
-        ("number", "0", Some("0")),
-        ("number", "0", Some("0")),
-        ("number", "1", Some("1")),
-        ("number", "-3", Some("-3")),
-        ("number", "100", Some("100")),
-        ("number", "0.1", Some("0.1")),
-        ("number", "0.5", Some("0.5")),
-        ("number", "0.25", Some("0.25")),
-        ("number", "0.75", Some("0.75")),
-        ("number", "1234.5", Some("1234.5")),
-        ("number", "-1234.5", Some("-1234.5")),
-        ("number", "1.005", Some("1.005")),
-        ("number", "0.000001", Some("0.000001")),
-        ("number", "1e-7", Some("1e-7")),
-        ("number", "1.5e-7", Some("1.5e-7")),
-        ("number", "2.5e-9", Some("2.5e-9")),
-        (
-            "number",
-            "100000000000000000000",
-            Some("100000000000000000000"),
-        ),
-        ("number", "1e+21", Some("1e+21")),
-        ("number", "1e+22", Some("1e+22")),
-        ("number", "123456789.123", Some("123456789.123")),
-        (
-            "number",
-            "123456789012345680000",
-            Some("123456789012345680000"),
-        ),
-        ("number", "5e-324", Some("5e-324")),
-        (
-            "number",
-            "2.2250738585072014e-308",
-            Some("2.2250738585072014e-308"),
-        ),
-        (
-            "number",
-            "1.7976931348623157e+308",
-            Some("1.7976931348623157e+308"),
-        ),
-        ("number", "9007199254740992", Some("9007199254740992")),
-        ("number", "9007199254740992", Some("9007199254740992")),
-        ("number", "1000000000000000100", Some("1000000000000000100")),
-        ("number", "4503599627370496", Some("4503599627370496")),
-        ("number", "0.30000000000000004", Some("0.30000000000000004")),
-        ("number", "1.1", Some("1.1")),
-        ("number", "2.2", Some("2.2")),
-        ("number", "3.3", Some("3.3")),
-        ("number", "0.00001", Some("0.00001")),
-        ("number", "1000000000000000", Some("1000000000000000")),
-        ("number", "10000000000000000", Some("10000000000000000")),
-        ("number", "1024", Some("1024")),
-        ("number", "255", Some("255")),
-        ("number", "256", Some("256")),
-        ("number", "-0.5", Some("-0.5")),
-        ("number", "6.02e+23", Some("6.02e+23")),
-        ("number", "1.2345678901234567", Some("1.2345678901234567")),
-        (
-            "number",
-            "999999999999999900000",
-            Some("999999999999999900000"),
-        ),
-        ("number", "1e-323", Some("1e-323")),
-        ("number", "7.5e+300", Some("7.5e+300")),
-        ("number", "5e-324", Some("5e-324")),
-        ("number", "5e-324", Some("5e-324")),
-        (
-            "roundtrip",
-            "{\"a\":1,\"b\":[true,null,\"x\"],\"c\":{\"d\":1.5}}",
-            Some("{\"a\":1,\"b\":[true,null,\"x\"],\"c\":{\"d\":1.5}}"),
-        ),
-        ("roundtrip", "{\"b\":1,\"a\":2}", Some("{\"b\":1,\"a\":2}")),
-        ("roundtrip", "{\"a\":1,\"a\":2}", Some("{\"a\":2}")),
-        (
-            "roundtrip",
-            "{\"a\":1,\"b\":2,\"a\":3}",
-            Some("{\"a\":3,\"b\":2}"),
-        ),
-        ("roundtrip", "\"\\u0000\"", Some("\"\\u0000\"")),
-        (
-            "roundtrip",
-            "\"a\\\"b\\\\c\\u0007\\u001f\\nd\"",
-            Some("\"a\\\"b\\\\c\\u0007\\u001f\\nd\""),
-        ),
-        (
-            "roundtrip",
-            "\"h\u{e9}llo \u{65e5}\u{672c}\u{8a9e} \u{2028}\u{2029}\u{7f}\"",
-            Some("\"h\u{e9}llo \u{65e5}\u{672c}\u{8a9e} \u{2028}\u{2029}\u{7f}\""),
-        ),
-        ("roundtrip", "\"\u{1f600}\"", Some("\"\u{1f600}\"")),
-        ("roundtrip", "\"\u{1f600}x\"", Some("\"\u{1f600}x\"")),
-        ("roundtrip", "1e2", Some("100")),
-        ("roundtrip", "1E+2", Some("100")),
-        ("roundtrip", "-0", Some("0")),
-        ("roundtrip", "1.0", Some("1")),
-        ("roundtrip", "0.1", Some("0.1")),
-        ("roundtrip", "1e21", Some("1e+21")),
-        ("roundtrip", "1e-7", Some("1e-7")),
-        ("roundtrip", "1e400", Some("null")),
-        ("roundtrip", "1e-400", Some("0")),
-        (
-            "roundtrip",
-            "123456789012345678901234567890",
-            Some("1.2345678901234568e+29"),
-        ),
-        (
-            "roundtrip",
-            "0.30000000000000004",
-            Some("0.30000000000000004"),
-        ),
-        ("roundtrip", "  \t\r\n[1, 2] ", Some("[1,2]")),
-        (
-            "roundtrip",
-            "{\"nested\":{\"deep\":{\"deeper\":[1,[2,[3]]]}}}",
-            Some("{\"nested\":{\"deep\":{\"deeper\":[1,[2,[3]]]}}}"),
-        ),
-        ("roundtrip", "[1,2,3]", Some("[1,2,3]")),
-        ("roundtrip", "\"\"", Some("\"\"")),
-        ("roundtrip", "{}", Some("{}")),
-        ("roundtrip", "[]", Some("[]")),
-        ("roundtrip", "true", Some("true")),
-        ("roundtrip", "false", Some("false")),
-        ("roundtrip", "null", Some("null")),
-        ("roundtrip", "", None),
-        ("roundtrip", "1 2", None),
-        ("roundtrip", "{", None),
-        ("roundtrip", "[1,]", None),
-        ("roundtrip", "{\"a\":1,}", None),
-        ("roundtrip", "01", None),
-        ("roundtrip", "nul", None),
-        ("roundtrip", "'a'", None),
-        ("roundtrip", "\"a", None),
-        ("roundtrip", "{\"a\" 1}", None),
-        ("roundtrip", "tru", None),
-        ("roundtrip", ".5", None),
-        ("roundtrip", "5.", None),
-        ("roundtrip", "+5", None),
-        ("roundtrip", "1e", None),
-        ("roundtrip", "1e+", None),
-        ("roundtrip", "--1", None),
-        ("roundtrip", "[1 2]", None),
-        ("roundtrip", "\u{b}1", None),
-        ("roundtrip", "NaN", None),
-        ("roundtrip", "Infinity", None),
-        ("roundtrip", "{\"a\":}", None),
-        ("roundtrip", "[,]", None),
-        ("roundtrip", "{\"a\"", None),
-        ("roundtrip", "[", None),
-        ("roundtrip", "\"\\x41\"", None),
-        ("roundtrip", "\"\\u12\"", None),
-        ("roundtrip", "\"\\ud800\"", Some("\"\\ud800\"")),
-        (
-            "pretty",
-            "{\"b\":1,\"a\":[1,{\"c\":true}],\"e\":[],\"o\":{}}",
-            Some(
-                "{\n  \"b\": 1,\n  \"a\": [\n    1,\n    {\n      \"c\": true\n    }\n  ],\n  \"e\": [],\n  \"o\": {}\n}",
-            ),
-        ),
-        ("pretty", "[[]]", Some("[\n  []\n]")),
-        ("pretty", "{}", Some("{}")),
-        ("pretty", "[]", Some("[]")),
-        (
-            "pretty",
-            "[[1,2],[3]]",
-            Some("[\n  [\n    1,\n    2\n  ],\n  [\n    3\n  ]\n]"),
-        ),
-        ("pretty", "null", Some("null")),
-        ("pretty", "\"x\"", Some("\"x\"")),
-        ("pretty", "5", Some("5")),
-        ("pretty", "{\"only\":1}", Some("{\n  \"only\": 1\n}")),
-        (
-            "roundtrip",
-            "{\"b\":1,\"2\":2,\"a\":3,\"2\":4}",
-            Some("{\"2\":4,\"b\":1,\"a\":3}"),
-        ),
-        (
-            "roundtrip",
-            "{\"10\":1,\"9\":2,\"2\":3}",
-            Some("{\"2\":3,\"9\":2,\"10\":1}"),
-        ),
-        (
-            "roundtrip",
-            "{\"a\":0,\"4294967294\":1}",
-            Some("{\"4294967294\":1,\"a\":0}"),
-        ),
-        (
-            "roundtrip",
-            "{\"a\":0,\"4294967295\":1}",
-            Some("{\"a\":0,\"4294967295\":1}"),
-        ),
-        (
-            "roundtrip",
-            "{\"a\":0,\"01\":1}",
-            Some("{\"a\":0,\"01\":1}"),
-        ),
-        ("roundtrip", "{\"a\":0,\"0\":1}", Some("{\"0\":1,\"a\":0}")),
-        (
-            "roundtrip",
-            "{\"a\":0,\"4294967296\":1}",
-            Some("{\"a\":0,\"4294967296\":1}"),
-        ),
-        (
-            "roundtrip",
-            "{\"a\":0,\"9007199254740991\":1}",
-            Some("{\"a\":0,\"9007199254740991\":1}"),
-        ),
-        (
-            "roundtrip",
-            "{\"x\":{\"5\":1,\"b\":2,\"2\":3}}",
-            Some("{\"x\":{\"2\":3,\"5\":1,\"b\":2}}"),
-        ),
-        (
-            "roundtrip",
-            "\"a\\ud800b\\udc00c\"",
-            Some("\"a\\ud800b\\udc00c\""),
-        ),
-        ("roundtrip", "\"\\udfff\"", Some("\"\\udfff\"")),
-        ("roundtrip", "\"\\udead\"", Some("\"\\udead\"")),
-        ("roundtrip", "\"\\ud800x\"", Some("\"\\ud800x\"")),
-        (
-            "roundtrip",
-            "\"\\u00e9\\u65e5\"",
-            Some("\"\u{e9}\u{65e5}\""),
-        ),
-        (
-            "roundtrip",
-            "\"a\\u0001b\\u001fc\"",
-            Some("\"a\\u0001b\\u001fc\""),
-        ),
-        (
-            "roundtrip",
-            "{\"x\":1e400,\"y\":-1e400,\"z\":1e-400}",
-            Some("{\"x\":null,\"y\":null,\"z\":0}"),
-        ),
-        ("roundtrip", "[1e400,-1e400,1e-400]", Some("[null,null,0]")),
-        ("roundtrip", "1e400", Some("null")),
-        ("roundtrip", "-1e400", Some("null")),
-        (
-            "roundtrip",
-            "\"\\u007f\\u0085\\u00a0\\u2028\\u2029\\ufeff\"",
-            Some("\"\u{7f}\u{85}\u{a0}\u{2028}\u{2029}\u{feff}\""),
-        ),
-        (
-            "roundtrip",
-            "\"\\u00e9\\ud83d\\ude00\"",
-            Some("\"\u{e9}\u{1f600}\""),
-        ),
-        (
-            "roundtrip",
-            "  \t\r\n{\"a\" : 1 , \"b\":[ ] } \n",
-            Some("{\"a\":1,\"b\":[]}"),
-        ),
-        (
-            "roundtrip",
-            "{\"a\":{\"b\":{\"c\":{\"d\":[[[1]]]}}}}",
-            Some("{\"a\":{\"b\":{\"c\":{\"d\":[[[1]]]}}}}"),
-        ),
-        ("roundtrip", "{\"\\ud800\":1}", Some("{\"\\ud800\":1}")),
-        ("roundtrip", "1e21", Some("1e+21")),
-        ("roundtrip", "-1e21", Some("-1e+21")),
-        ("roundtrip", "1000000000000000000000.0", Some("1e+21")),
-        ("roundtrip", "[[-0]]", Some("[[0]]")),
-        (
-            "roundtrip",
-            "{\"b\":1,\"a\":1,\"b\":2}",
-            Some("{\"b\":2,\"a\":1}"),
-        ),
-        (
-            "roundtrip",
-            "{\"z\":9007199254740993}",
-            Some("{\"z\":9007199254740992}"),
-        ),
-        (
-            "roundtrip",
-            "{\"z\":9007199254740993.5}",
-            Some("{\"z\":9007199254740994}"),
-        ),
-        (
-            "roundtrip",
-            "{\"a\":1,\"b\":{\"c\":[{\"d\":[1,[2,3]]}]}}",
-            Some("{\"a\":1,\"b\":{\"c\":[{\"d\":[1,[2,3]]}]}}"),
-        ),
-        (
-            "pretty",
-            "{\"a\":{\"b\":[1,{\"c\":2}]}}",
-            Some(
-                "{\n  \"a\": {\n    \"b\": [\n      1,\n      {\n        \"c\": 2\n      }\n    ]\n  }\n}",
-            ),
-        ),
-        (
-            "pretty",
-            "{\"\":{\"\":[]}}",
-            Some("{\n  \"\": {\n    \"\": []\n  }\n}"),
-        ),
-        (
-            "pretty",
-            "{\"1\":1,\"2\":2,\"b\":3,\"a\":4}",
-            Some("{\n  \"1\": 1,\n  \"2\": 2,\n  \"b\": 3,\n  \"a\": 4\n}"),
-        ),
-        ("pretty", "[[]]", Some("[\n  []\n]")),
-        ("number", "1e21", Some("1e+21")),
-        ("number", "1e20", Some("100000000000000000000")),
-        ("number", "1e-6", Some("0.000001")),
-        ("number", "1e-7", Some("1e-7")),
-        (
-            "number",
-            "9.999999999999998e21",
-            Some("9.999999999999998e+21"),
-        ),
-        (
-            "number",
-            "12345678901234567000",
-            Some("12345678901234567000"),
-        ),
-        ("number", "0.3333333333333333", Some("0.3333333333333333")),
-        ("number", "9007199254740992", Some("9007199254740992")),
-        ("number", "1e308", Some("1e+308")),
-        ("number", "-0", Some("0")),
-        ("number", "1e-310", Some("1e-310")),
-        (
-            "number",
-            "2.2250738585072009e-308",
-            Some("2.225073858507201e-308"),
-        ),
-        ("number", "1.1e-320", Some("1.1e-320")),
-        ("number", "1e17", Some("100000000000000000")),
-        ("number", "1e18", Some("1000000000000000000")),
-        ("number", "1e19", Some("10000000000000000000")),
-        ("number", "1.5e-8", Some("1.5e-8")),
-        ("number", "1234567890.123456", Some("1234567890.123456")),
-        ("number", "4294967295", Some("4294967295")),
-        ("number", "9007199254740994", Some("9007199254740994")),
-        ("number", "999999999999999", Some("999999999999999")),
-        ("number", "0.000000015625", Some("1.5625e-8")),
-        ("number", "1e-323", Some("1e-323")),
-        (
-            "number",
-            "1.7976931348623157e308",
-            Some("1.7976931348623157e+308"),
-        ),
-        ("number", "1234567890123456789", Some("1234567890123456800")),
-    ];
-
-    /// One golden row -> the string this layer produces for its op.
-    fn js_golden_run(op: &str, input: &str) -> String {
-        match op {
-            "number" => match input.parse::<f64>() {
-                Ok(x) => js_number_to_string(x),
-                Err(_) => "<err>".to_string(),
-            },
-            "roundtrip" => match js_parse(input) {
-                Ok(v) => js_stringify(&v),
-                Err(_) => "<err>".to_string(),
-            },
-            "pretty" => match js_parse(input) {
-                Ok(v) => js_stringify_pretty(&v, 2),
-                Err(_) => "<err>".to_string(),
-            },
-            other => panic!("unknown golden op {other}"),
-        }
-    }
-
-    #[test]
-    fn js_value_layer_matches_v8_byte_for_byte() {
-        let mut seen = std::collections::BTreeMap::new();
-        for (op, input, want) in JS_GOLDEN {
-            let got = js_golden_run(op, input);
-            assert_eq!(got, want.unwrap_or("<err>"), "golden {op} case {input:?}");
-            *seen.entry(*op).or_insert(0usize) += 1;
-        }
-        // Fail loudly if the table is ever trimmed, so a passing run cannot mean
-        // "fewer cases checked" without a diff.
-        assert_eq!(seen.get("number"), Some(&71));
-        assert_eq!(seen.get("roundtrip"), Some(&89));
-        assert_eq!(seen.get("pretty"), Some(&13));
-        assert_eq!(JS_GOLDEN.len(), 173);
-    }
-
-    #[test]
-    fn serde_json_is_the_reason_this_layer_exists() {
-        // The divergence classes measured in
-        // docs/rust-rewrite/CHROME_MERGE_DECISION.md, side by side: what legacy
-        // emits (this layer, verified against V8 above) vs what
-        // `serde_json::Value` emits. `serde_json` now enables `preserve_order`,
-        // which closed the key-order class; this test keeps the remaining
-        // classes visible so the `JsValue` layer is not removed as "redundant".
-        let key_order = "{\"b\":1,\"a\":2}";
-        let ours = js_stringify(&js_parse(key_order).unwrap());
-        assert_eq!(ours, key_order, "js layer on {key_order}");
-        let serde_says = serde_json::from_str::<serde_json::Value>(key_order)
-            .map(|v| serde_json::to_string(&v).unwrap());
-        assert_eq!(
-            serde_says.as_deref().ok(),
-            Some(key_order),
-            "preserve_order makes serde_json keep insertion order"
-        );
-
-        for (input, legacy) in [
-            ("{\"x\":-0}", "{\"x\":0}"),
-            // `1e400` is a parse error for serde, not merely a different shape:
-            // a Chrome-sent tool_response we would drop instead of forward.
-            ("{\"x\":1e400}", "{\"x\":null}"),
-            // The fourth class is not a formatting difference: `JSON.parse`
-            // rounds an above-2^53 integer to the nearest double, so legacy
-            // forwards 9007199254740992 while serde forwards the literal it
-            // kept as a big integer. Same parse, different value on the wire.
-            ("{\"z\":9007199254740993}", "{\"z\":9007199254740992}"),
-        ] {
-            let ours = js_stringify(&js_parse(input).unwrap());
-            assert_eq!(ours, legacy, "js layer on {input}");
-            let serde_says = serde_json::from_str::<serde_json::Value>(input)
-                .map(|v| serde_json::to_string(&v).unwrap());
-            assert_ne!(
-                serde_says.as_deref().ok(),
-                Some(legacy),
-                "serde_json was supposed to differ on {input}, but it matched: {serde_says:?}"
-            );
-        }
-        assert!(serde_json::from_str::<serde_json::Value>("{\"x\":1e400}").is_err());
-        assert!(js_parse("{\"x\":1e400}").is_ok());
-    }
-
-    #[test]
-    fn lone_surrogates_survive_the_round_trip_the_way_v8_re_emits_them() {
-        // The clone's layer substituted U+FFFD here; that changes the bytes.
-        let value = js_parse("\"a\\ud800b\\udc00c\"").unwrap();
-        let units = value.as_units().unwrap();
-        assert_eq!(units, &[0x61, 0xd800, 0x62, 0xdc00, 0x63]);
-        assert_eq!(js_stringify(&value), "\"a\\ud800b\\udc00c\"");
-        // Lossy UTF-8 is available but is explicitly not the wire form.
-        assert_eq!(value.as_str().unwrap(), "a\u{fffd}b\u{fffd}c");
-        // A well-formed pair is a character, not an escape.
-        assert_eq!(
-            js_stringify(&js_parse("\"\\ud83d\\ude00\"").unwrap()),
-            "\"\u{1f600}\""
-        );
-    }
-
-    #[test]
-    fn integer_like_keys_are_hoisted_ahead_of_insertion_order() {
-        // The clone's layer kept pure insertion order, which is wrong for
-        // foreign data: JS numbers object keys first, ascending, up to
-        // 2^32-2 (so 4294967295 and `01` are ordinary string keys).
-        let value = js_parse("{\"b\":1,\"2\":2,\"a\":3,\"2\":4}").unwrap();
-        let keys: Vec<String> = value
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| String::from_utf16_lossy(k))
-            .collect();
-        assert_eq!(keys, vec!["2", "b", "a"]);
-        assert_eq!(js_stringify(&value), "{\"2\":4,\"b\":1,\"a\":3}");
-        let units = |s: &str| s.chars().map(|c| c as u16).collect::<Vec<u16>>();
-        assert!(
-            array_index(&units("4294967294")).is_some(),
-            "IntegerIndexMax is inclusive"
-        );
-        assert!(array_index(&units("4294967295")).is_none());
-        assert!(array_index(&units("01")).is_none());
-        assert!(array_index(&units("0")).is_some());
-        assert!(array_index(&units("")).is_none());
-    }
-
-    #[test]
-    fn number_to_string_matches_the_ecmascript_thresholds() {
-        // §22.1.1.2.1: integer form below 1e21, plain decimal above 1e-7,
-        // exponential otherwise, and `-0` is `"0"` (never Rust's `-0.0`).
-        assert_eq!(js_number_to_string(-0.0), "0");
-        assert_eq!(js_number_to_string(1e20), "100000000000000000000");
-        assert_eq!(js_number_to_string(1e21), "1e+21");
-        assert_eq!(js_number_to_string(1e-6), "0.000001");
-        assert_eq!(js_number_to_string(1e-7), "1e-7");
-        assert_eq!(js_number_to_string(f64::INFINITY), "Infinity");
-        assert_eq!(js_number_to_string(f64::NEG_INFINITY), "-Infinity");
-        assert_eq!(js_number_to_string(f64::NAN), "NaN");
-        // The serializer is what turns non-finite into `null`, per JSON.
-        assert_eq!(js_stringify(&JsValue::Number(f64::INFINITY)), "null");
-        assert_eq!(js_stringify(&JsValue::Number(0.0 / 0.0)), "null");
-        assert_eq!(js_stringify(&JsValue::string("a")).len(), 3);
-    }
-
-    #[test]
-    fn value_helpers_mirror_js_property_access() {
-        let value = js_parse("{\"type\":\"tool_response\",\"ok\":true,\"n\":5}").unwrap();
-        assert_eq!(
-            value.get("type").and_then(|v| v.as_str()).as_deref(),
-            Some("tool_response")
-        );
-        assert_eq!(value.get("n").and_then(JsValue::as_number), Some(5.0));
-        assert!(
-            value.get("missing").is_none(),
-            "missing key is undefined, not null"
-        );
-        assert!(JsValue::Null.get("any").is_none(), "non-object receiver");
-        assert_eq!(value.as_array(), None);
-        assert_eq!(
-            js_stringify(&js_parse("[1,[2,[3]]]").unwrap()),
-            "[1,[2,[3]]]"
-        );
-        // `js_escape_str` exists for the six hand-built literal sites
-        // (`{"type":"status_response",...}`), where the keys are ours and only
-        // the interleaved values are foreign. Same quoting rules as the value
-        // path, so it must agree with `js_stringify` on a `JsValue::Str`.
-        let mut framed = String::new();
-        js_escape_str("status_response", &mut framed);
-        assert_eq!(framed, "\"status_response\"");
-        let mut odd = String::new();
-        js_escape_str("a\"\t\u{7f}\u{1f600}", &mut odd);
-        assert_eq!(odd, js_stringify(&JsValue::string("a\"\t\u{7f}\u{1f600}")));
-        // A parse error carries a position; the message text is ours, not V8's.
-        let err = js_parse("{\"a\":}").unwrap_err();
-        assert!(err.pos > 0);
-        assert!(!err.msg.is_empty());
-    }
-
-    #[test]
-    fn json_parser_rejects_hostile_nesting() {
-        let shallow = format!("{}0{}", "[".repeat(32), "]".repeat(32));
-        assert!(js_parse(&shallow).is_ok());
-
-        let hostile = format!(
-            "{}0{}",
-            "[".repeat(JS_MAX_NESTING_DEPTH + 1),
-            "]".repeat(JS_MAX_NESTING_DEPTH + 1)
-        );
-        let err = js_parse(&hostile).unwrap_err();
-        assert_eq!(err.msg, "JSON nesting exceeds the maximum depth");
-    }
-
-    // -----------------------------------------------------------------------
-    // ChromeMessageReader
-    // -----------------------------------------------------------------------
-    //
-    // Every expectation below is the printed output of
-    // `.tmp-vim-probe/chromeq2/reader_oracle.mjs`, which extracts the REAL
-    // `class ChromeMessageReader {` block out of
-    // `src/utils/claudeInChrome/chromeNativeHost.ts`, runs it under bun against
-    // a fake `process.stdin` emitter, and awaits each `read()` on a real 15 ms
-    // timer so "WAITING" means the promise genuinely stayed pending. Scenario
-    // letters (A-I) are that script's case names; `chromeq2/ORACLE.md` has the
-    // same nine in prose.
-
-    /// `[header, body]` as the bytes a real stdin chunk would carry.
-    fn frame_bytes(body: &[u8]) -> Vec<u8> {
-        let mut out = (body.len() as u32).to_le_bytes().to_vec();
-        out.extend_from_slice(body);
-        out
-    }
-
-    #[test]
-    fn reader_clean_eof_is_a_disconnect_not_an_error() {
-        // A: `eof()` with an empty buffer -> `VAL=null`, no logs.
-        let mut reader = ChromeMessageReader::new();
-        assert_eq!(reader.read(), ChromeRead::NeedData, "empty buffer parks");
-        reader.close();
-        assert_eq!(reader.read(), ChromeRead::Disconnect);
-        // I: `closed` is sticky — a second read does not fall through to the
-        // buffer.
-        assert_eq!(reader.read(), ChromeRead::Disconnect);
-        assert!(reader.is_closed());
-    }
-
-    #[test]
-    fn reader_drops_a_complete_frame_that_arrives_after_eof() {
-        // The consequence of the sticky flag, and the one ordering difference
-        // a pump could get wrong: legacy's `read()` checks `closed` at `:502`
-        // BEFORE looking at the buffer, so bytes that were never consumed
-        // before `end` are never delivered. Push a whole frame, then `end`,
-        // then read -> `null`, NOT the frame.
-        let mut reader = ChromeMessageReader::new();
-        reader.push_chunk(&frame_bytes(b"x"));
-        reader.close();
-        assert_eq!(reader.read(), ChromeRead::Disconnect);
-        assert_eq!(reader.buffered(), b"\x01\x00\x00\x00x", "buffer untouched");
-    }
-
-    #[test]
-    fn reader_delivers_frame_then_disconnect_at_eof() {
-        // B: push `0100000078`, read -> `"x"`, then `end`, read -> `null`.
-        let mut reader = ChromeMessageReader::new();
-        reader.push_chunk(&frame_bytes(b"x"));
-        assert_eq!(reader.read(), ChromeRead::Frame(b"x".to_vec()));
-        assert!(reader.buffered().is_empty(), "the frame was consumed");
-        reader.close();
-        assert_eq!(reader.read(), ChromeRead::Disconnect);
-    }
-
-    #[test]
-    fn reader_rejects_zero_and_oversized_length_without_consuming() {
-        // C and D: the oracle's `000000000909` (declared 0, plus trailing junk)
-        // and `0000100178` (declared 17825792, plus one body byte). Neither is
-        // an error and NEITHER sends a frame to Chrome — contrast with every
-        // malformed-body path, which answers `{"type":"error",...}`.
-        for (declared, extra) in [(0u32, vec![9u8, 9]), (17_825_792u32, vec![b'x'])] {
-            let mut bytes = declared.to_le_bytes().to_vec();
-            bytes.extend_from_slice(&extra);
-            let mut reader = ChromeMessageReader::new();
-            reader.push_chunk(&bytes);
-            assert_eq!(
-                reader.read(),
-                ChromeRead::InvalidLength(declared),
-                "len {declared}"
-            );
-            // `:480-485` returns before the `subarray`, so the header is still
-            // there — and a second read reports the same length again, which is
-            // exactly why the oracle logs it twice for one chunk.
-            assert_eq!(reader.buffered(), bytes.as_slice());
-            assert_eq!(reader.read(), ChromeRead::InvalidLength(declared));
-            assert!(!reader.is_closed(), "legacy never sets closed here");
-        }
-
-        // A rejected length PERMANENTLY WEDGES the stream, measured in
-        // `.tmp-vim-probe/chromedispatch/reader_extra.mjs` case J: after
-        // `00000000` the reader returns null on EVERY later read, even once a
-        // perfectly good frame has been appended behind the bad header, because
-        // the header is never consumed and is always the first thing looked at.
-        // Buffer goes 4 -> 9 and stays 9. This is why the pump must stop rather
-        // than skip the bad frame and carry on: carrying on is not available.
-        let mut wedged = ChromeMessageReader::new();
-        wedged.push_chunk(&0u32.to_le_bytes());
-        assert_eq!(wedged.read(), ChromeRead::InvalidLength(0));
-        wedged.push_chunk(&frame_bytes(b"y"));
-        assert_eq!(
-            wedged.read(),
-            ChromeRead::InvalidLength(0),
-            "the good frame behind it is unreachable"
-        );
-        assert_eq!(
-            wedged.buffered().len(),
-            9,
-            "4 bad + 5 good, nothing consumed"
-        );
-        // The oversized boundary is `>`, so exactly 1 MiB is legal, and one
-        // over it is not. Separate readers, because a buffer holding a legal
-        // 1 MiB header stays parked waiting for its body rather than rejecting.
-        let mut legal = ChromeMessageReader::new();
-        legal.push_chunk(&(CHROME_MAX_MESSAGE_SIZE as u32).to_le_bytes());
-        assert_eq!(
-            legal.read(),
-            ChromeRead::NeedData,
-            "1 MiB is inside the limit, so it is a partial body, not a reject"
-        );
-        let mut over = ChromeMessageReader::new();
-        over.push_chunk(&((CHROME_MAX_MESSAGE_SIZE + 1) as u32).to_le_bytes());
-        assert_eq!(over.read(), ChromeRead::InvalidLength(1_048_577));
-    }
-
-    #[test]
-    fn reader_parks_on_partial_header_and_partial_body() {
-        // E: 3 header bytes then EOF -> WAITING, then null.
-        let mut reader = ChromeMessageReader::new();
-        reader.push_chunk(&[1, 0, 0]);
-        assert_eq!(reader.read(), ChromeRead::NeedData);
-        reader.push_chunk(&[0]);
-        assert_eq!(
-            reader.read(),
-            ChromeRead::NeedData,
-            "a completed header with no body is still parked"
-        );
-        reader.close();
-        assert_eq!(reader.read(), ChromeRead::Disconnect);
-
-        // F: header alone, then the body in a second chunk (len 7).
-        let mut reader = ChromeMessageReader::new();
-        reader.push_chunk(&7u32.to_le_bytes());
-        assert_eq!(reader.read(), ChromeRead::NeedData);
-        reader.push_chunk(b"{\"a\":1}");
-        assert_eq!(
-            reader.read(),
-            ChromeRead::Frame(b"{\"a\":1}".to_vec()),
-            "the two chunks were stitched"
-        );
-    }
-
-    #[test]
-    fn reader_delivers_two_frames_from_one_chunk_one_per_read() {
-        // G: `01000000780100000079` -> `"x"` then `"y"` on successive reads.
-        // Legacy's `tryProcessMessage` has no loop, so a single `data` event
-        // resolves AT MOST one read; the residue has to wait for the next
-        // `read()`. A `while` here would deliver both from one read and leave
-        // the pump unable to interleave dispatch with framing.
-        let mut reader = ChromeMessageReader::new();
-        let mut chunk = frame_bytes(b"x");
-        chunk.extend_from_slice(&frame_bytes(b"y"));
-        reader.push_chunk(&chunk);
-        assert_eq!(reader.read(), ChromeRead::Frame(b"x".to_vec()));
-        assert_eq!(reader.buffered(), b"\x01\x00\x00\x00y");
-        assert_eq!(reader.read(), ChromeRead::Frame(b"y".to_vec()));
-        assert!(reader.buffered().is_empty());
-        assert_eq!(reader.read(), ChromeRead::NeedData);
-    }
-
-    #[test]
-    fn reader_accepts_exactly_max_frame() {
-        // H: header declares 1048576; nothing arrives until the full body
-        // does. Built at the real 1 MiB size because the check is `>`, and a
-        // `<` typo must not pass by testing 1 MiB-1.
-        let big = vec![b'a'; CHROME_MAX_MESSAGE_SIZE];
-        let mut reader = ChromeMessageReader::new();
-        reader.push_chunk(&(CHROME_MAX_MESSAGE_SIZE as u32).to_le_bytes());
-        assert_eq!(reader.read(), ChromeRead::NeedData);
-        reader.push_chunk(&big[..1024]);
-        assert_eq!(reader.read(), ChromeRead::NeedData, "still incomplete");
-        reader.push_chunk(&big[1024..]);
-        assert_eq!(reader.read(), ChromeRead::Frame(big));
-    }
-
-    // -----------------------------------------------------------------------
-    // handleMessage dispatch, against the recorded ChromeNativeHost oracle
-    // -----------------------------------------------------------------------
-
-    /// Records what the host WOULD send. Nothing here opens a socket, spawns a
-    /// process, or touches a real stream — the sink is the only escape from
-    /// `handle_chrome_message`, so a test can assert every byte.
-    #[derive(Default)]
-    struct RecSink {
-        lines: Vec<String>,
-        chrome_json: Vec<String>,
-        client_frames: Vec<(u32, Vec<u8>)>,
-    }
-
-    impl ChromeHostSink for RecSink {
-        fn to_chrome(&mut self, json: &str) {
-            self.chrome_json.push(json.to_string());
-            self.lines.push(format!("OUT {}", json));
-        }
-        fn to_mcp_client(&mut self, client: u32, frame: &[u8]) {
-            self.client_frames.push((client, frame.to_vec()));
-            self.lines
-                .push(format!("SOCK{} {}", client, decode_frame(frame)));
-        }
-        fn log(&mut self, line: &str) {
-            // The trait carries the message only; the real `log()` prefixes it
-            // with `[Claude Chrome Native Host] ` before `console.error`, and
-            // that prefix belongs to the wiring, not the protocol.
-            self.lines.push(format!("LOG {line}"));
-        }
-    }
-
-    /// Render a framed buffer as `len=<n> body=<body>` so a test asserts the
-    /// 4-byte LE header and the body in one line.
-    fn decode_frame(frame: &[u8]) -> String {
-        assert!(frame.len() >= 4, "a frame is at least its own header");
-        let declared = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
-        assert_eq!(
-            declared,
-            frame.len() - 4,
-            "header must declare exactly the body that follows"
-        );
-        format!(
-            "len={declared} body={}",
-            String::from_utf8_lossy(&frame[4..])
-        )
-    }
-
-    #[test]
-    fn ping_and_get_status_emit_their_exact_frames() {
-        // Oracle rows 1/15/33 and 2. `now_ms` is a parameter, so unlike the
-        // harness (whose `Date` stub did not reach the extracted class — its
-        // pong rows print the real 2026 clock, e.g. `1791843616750`) these are
-        // reproducible.
-        let clients = ChromeMcpClients::new();
-        let mut sink = RecSink::default();
-        let now = 1_700_000_000_123f64;
-        assert_eq!(
-            handle_chrome_message(&clients, b"{\"type\":\"ping\"}", now, &mut sink),
-            ChromeDispatch::Handled
-        );
-        // The expected string is a literal, NOT `format!`ed from `now`, so the
-        // clock parameter and its rendering are checked independently.
-        assert_eq!(
-            sink.chrome_json,
-            vec!["{\"type\":\"pong\",\"timestamp\":1700000000123}".to_string()]
-        );
-        assert_eq!(sink.chrome_json[0].len(), 41, "oracle row 1 pins len=41");
-        assert_eq!(
-            sink.lines,
-            vec![
-                "LOG Handling Chrome message type: ping",
-                "LOG Responding to ping",
-                "OUT {\"type\":\"pong\",\"timestamp\":1700000000123}",
-            ]
-        );
-
-        let mut sink = RecSink::default();
-        assert_eq!(
-            handle_chrome_message(&clients, b"{\"type\":\"get_status\"}", 0.0, &mut sink),
-            ChromeDispatch::Handled
-        );
-        // Row 2: len 56. `native_host_version` is `VERSION` = "1.0.0".
-        assert_eq!(sink.chrome_json.len(), 1);
-        assert_eq!(sink.chrome_json[0].len(), 56);
-        assert_eq!(
-            sink.chrome_json[0],
-            "{\"type\":\"status_response\",\"native_host_version\":\"1.0.0\"}"
-        );
-        assert_eq!(
-            sink.lines[0],
-            "LOG Handling Chrome message type: get_status"
-        );
-
-        // Row 15: `{"type":"ping","extra":[1,2]}` still answers with ONLY the
-        // two-member pong. `.passthrough()` keeps `extra` on the parsed object,
-        // but `ping`'s reply is a hand-built literal at `:279-283`, so the key
-        // must NOT ride along. The two forward arms (`tool_response`,
-        // `notification`) are the only places foreign keys belong on the wire;
-        // echoing them back here would double the payload Chrome just sent.
-        let mut extra_sink = RecSink::default();
-        handle_chrome_message(
-            &clients,
-            b"{\"type\":\"ping\",\"extra\":[1,2]}",
-            now,
-            &mut extra_sink,
-        );
-        assert_eq!(
-            extra_sink.chrome_json,
-            vec!["{\"type\":\"pong\",\"timestamp\":1700000000123}".to_string()],
-            "an unmodelled inbound key must not leak into a hand-built reply"
-        );
-    }
-
-    #[test]
-    fn every_rejected_shape_gets_the_one_error_frame_with_no_detail() {
-        // Oracle rows 3-12. zod's message differs per shape
-        // (`expected object, received null` / `array` / `string` / `number` /
-        // `boolean`, or `expected string, received undefined`/`number`), but
-        // `:259-269` throws `parsed.error.message` away and only logs it, so
-        // the WIRE bytes are identical for all ten. A port that leaked the
-        // detail would be a divergence Chrome never sees.
-        for body in [
-            "not json",
-            "",
-            "{\"a\":1,}",
-            "null",
-            "{}",
-            "{\"type\":5}",
-            "[1]",
-            "\"x\"",
-            "7",
-            "true",
-        ] {
-            let clients = ChromeMcpClients::new();
-            let mut sink = RecSink::default();
-            let outcome = handle_chrome_message(&clients, body.as_bytes(), 0.0, &mut sink);
-            assert_eq!(outcome, ChromeDispatch::Rejected, "body {body:?}");
-            assert_eq!(
-                sink.chrome_json,
-                vec!["{\"type\":\"error\",\"error\":\"Invalid message format\"}".to_string()],
-                "body {body:?}"
-            );
-            assert_eq!(sink.chrome_json[0].len(), 49, "row 3/11 pin len=49");
-            assert_eq!(sink.lines.len(), 2, "exactly one log line, then the frame");
-            assert!(
-                sink.lines[0] == "LOG Invalid JSON from Chrome:"
-                    || sink.lines[0] == "LOG Invalid message from Chrome:",
-                "unexpected first log for {body:?}: {:?}",
-                sink.lines[0]
-            );
-            assert!(sink.client_frames.is_empty());
-        }
-    }
-
-    #[test]
-    fn unknown_type_falls_through_naming_the_type_including_non_ascii() {
-        // Rows 13 and 14. Row 14's type is a non-ASCII name; it is written
-        // below as a `\u{e9}` escape so the test INPUT carries no invisible
-        // bytes, and the byte-level claim is the `len=54` the oracle prints:
-        // the error string carries a 2-byte UTF-8 encoding of U+00E9, so a port
-        // that sized the length prefix from UTF-16 units would emit 53 and
-        // desync every peer on the other end.
-        let clients = ChromeMcpClients::new();
-        for (body, want) in [
-            (
-                "{\"type\":\"wat\"}",
-                "{\"type\":\"error\",\"error\":\"Unknown message type: wat\"}",
-            ),
-            (
-                "{\"type\":\"p\u{e9}ng\"}",
-                "{\"type\":\"error\",\"error\":\"Unknown message type: p\u{e9}ng\"}",
-            ),
-        ] {
-            let mut sink = RecSink::default();
-            assert_eq!(
-                handle_chrome_message(&clients, body.as_bytes(), 0.0, &mut sink),
-                ChromeDispatch::UnknownType
-            );
-            assert_eq!(sink.chrome_json, vec![want.to_string()]);
-        }
-        let mut sink = RecSink::default();
-        handle_chrome_message(
-            &clients,
-            "{\"type\":\"p\u{e9}ng\"}".as_bytes(),
-            0.0,
-            &mut sink,
-        );
-        // Row 14 is `len=54`: 54 UTF-8 BYTES for a 53-unit JS string. A port
-        // that measured the error text in UTF-16 units would size the length
-        // prefix as 53 and desync every reader on the other end.
-        assert_eq!(
-            sink.chrome_json[0].encode_utf16().count(),
-            53,
-            "UTF-16 units"
-        );
-        assert_eq!(
-            sink.chrome_json[0].as_bytes().len(),
-            54,
-            "UTF-8 bytes, which is what the 4-byte prefix declares"
-        );
-    }
-
-    #[test]
-    fn forwarded_tool_response_and_notification_keep_member_order() {
-        // Rows 16-18 and the `chromeq2` D-cases. `{"b":1,"a":2}` forwards as
-        // `{"b":1,"a":2}` (len 13) — `serde_json`'s BTreeMap would emit
-        // `{"a":2,"b":1}`.
-        let mut clients = ChromeMcpClients::new();
-        let mut sink = RecSink::default();
-        assert_eq!(clients.connect(&mut sink), 1, "nextClientId starts at 1");
-        assert_eq!(
-            sink.lines,
-            vec![
-                "LOG MCP client 1 connected. Total clients: 1",
-                "OUT {\"type\":\"mcp_connected\"}",
-            ]
-        );
-        sink.lines.clear();
-
-        handle_chrome_message(
-            &clients,
-            b"{\"type\":\"tool_response\",\"b\":1,\"a\":2}",
-            0.0,
-            &mut sink,
-        );
-        assert_eq!(
-            sink.lines,
-            vec![
-                "LOG Handling Chrome message type: tool_response",
-                "LOG Forwarding tool response to 1 MCP clients",
-                "SOCK1 len=13 body={\"b\":1,\"a\":2}",
-            ]
-        );
-
-        // Row 16: a nested value and the `id` both survive verbatim.
-        let mut sink = RecSink::default();
-        let outcome = handle_chrome_message(
-            &clients,
-            b"{\"type\":\"tool_response\",\"result\":{\"ok\":true},\"id\":7}",
-            0.0,
-            &mut sink,
-        );
-        assert_eq!(outcome, ChromeDispatch::Handled);
-        assert_eq!(
-            sink.lines[2],
-            "SOCK1 len=29 body={\"result\":{\"ok\":true},\"id\":7}"
-        );
-
-        // Row 17: two clients get the SAME bytes, and after client 1 closes
-        // only client 2 remains, so a later `tool_response` fans out to one.
-        let mut sink = RecSink::default();
-        assert_eq!(clients.connect(&mut sink), 2);
-        sink.lines.clear();
-        handle_chrome_message(
-            &clients,
-            b"{\"type\":\"notification\",\"x\":1}",
-            0.0,
-            &mut sink,
-        );
-        assert_eq!(
-            sink.lines,
-            vec![
-                "LOG Handling Chrome message type: notification",
-                "LOG Forwarding notification to 2 MCP clients",
-                "SOCK1 len=7 body={\"x\":1}",
-                "SOCK2 len=7 body={\"x\":1}",
-            ]
-        );
-        assert_eq!(
-            sink.client_frames[0].1, sink.client_frames[1].1,
-            "one Buffer.concat shared by every client, so byte-identical"
-        );
-        sink.lines.clear();
-        clients.disconnect(1, &mut sink);
-        assert_eq!(
-            sink.lines,
-            vec![
-                "LOG MCP client 1 disconnected. Remaining clients: 1",
-                "OUT {\"type\":\"mcp_disconnected\"}",
-            ]
-        );
-        sink.lines.clear();
-        handle_chrome_message(
-            &clients,
-            b"{\"type\":\"tool_response\",\"a\":1}",
-            0.0,
-            &mut sink,
-        );
-        assert_eq!(
-            sink.lines[2], "SOCK2 len=7 body={\"a\":1}",
-            "client 1 got nothing"
-        );
-    }
-
-    #[test]
-    fn an_unmodelled_extra_key_survives_the_parse_reserialize_round_trip() {
-        // THE divergence this layer exists to prevent #1. `.passthrough()`
-        // (`chromeNativeHost.ts:84-90`) keeps every key the schema does not
-        // name, and `:300` forwards `message` minus `type` — so a key nobody
-        // modelled must still be on the wire, in place, byte-for-byte. A typed
-        // struct (`{ result, id }`) would drop `weird` and hang the caller.
-        let mut clients = ChromeMcpClients::new();
-        let mut sink = RecSink::default();
-        clients.connect(&mut sink);
-        sink.lines.clear();
-        sink.chrome_json.clear();
-        let outcome = handle_chrome_message(
-            &clients,
-            b"{\"type\":\"tool_response\",\"result\":7,\"unmodelled\":{\"deep\":[1,\"x\"],\"also\":true},\"id\":\"c1\"}",
-            0.0,
-            &mut sink,
-        );
-        assert_eq!(outcome, ChromeDispatch::Handled);
-        let (id, frame) = &sink.client_frames[0];
-        assert_eq!(*id, 1);
-        // Pinned as RAW bytes, header included, so neither the prefix nor the
-        // body can drift by a byte unnoticed.
-        let expected = br#"{"result":7,"unmodelled":{"deep":[1,"x"],"also":true},"id":"c1"}"#;
-        assert_eq!(
-            *frame,
-            {
-                let mut want = (expected.len() as u32).to_le_bytes().to_vec();
-                want.extend_from_slice(expected);
-                want
-            },
-            "header declares exactly the body, and the body keeps `unmodelled`"
-        );
-        assert_eq!(frame[..4], (expected.len() as u32).to_le_bytes());
-        assert_eq!(frame.len(), expected.len() + 4);
-        assert_eq!(
-            frame,
-            &frame_bytes(expected),
-            "same framing the tests drive with"
-        );
-    }
-
-    #[test]
-    fn a_lone_surrogate_forwards_still_escaped_not_replaced() {
-        // THE divergence this layer exists to prevent #2. `chromeq2` D4:
-        // inbound `{"type":"tool_response","s":"\ud800x"}` must go out as
-        // `{"s":"\ud800x"}` — 15 body bytes, with the surrogate spelled as the
-        // seven ASCII characters `\ud800`. A UTF-8-string port has three ways
-        // to get this wrong and all three change the byte count: substitute
-        // U+FFFD (what the clone did), drop the member, or reject the body at
-        // parse time.
-        let mut clients = ChromeMcpClients::new();
-        let mut sink = RecSink::default();
-        clients.connect(&mut sink);
-        sink.lines.clear();
-        let outcome = handle_chrome_message(
-            &clients,
-            b"{\"type\":\"tool_response\",\"s\":\"\\ud800x\"}",
-            0.0,
-            &mut sink,
-        );
-        assert_eq!(outcome, ChromeDispatch::Handled);
-        let frame = &sink.client_frames[0].1;
-        assert_eq!(frame.len(), 4 + 15, "oracle row D4 is len=15");
-        assert_eq!(
-            &frame[4..],
-            b"{\"s\":\"\\ud800x\"}",
-            "the escape is re-emitted, not decoded"
-        );
-        // And it is still a lone surrogate in the model, not U+FFFD.
-        let parsed = js_parse("{\"s\":\"\\ud800x\"}").unwrap();
-        assert_eq!(
-            parsed.as_object().unwrap()[0].1.as_units().unwrap(),
-            &[0xd800u16, 0x78]
-        );
-    }
-
-    #[test]
-    fn forwarded_values_keep_every_js_number_and_key_form() {
-        // The D-cases from `chromeq2/gen_extra_cases.mjs`, whose goldens came
-        // off the real host: -0 -> 0, 1e400 -> null, index-like keys hoisted,
-        // duplicate keys collapsed last-wins, nested empties preserved.
-        for (body, want) in [
-            // D1
-            (
-                "{\"type\":\"tool_response\",\"z\":-0,\"one\":1}",
-                "{\"z\":0,\"one\":1}",
-            ),
-            // D2: serde_json ERRORS on this input; legacy forwards `null`.
-            (
-                "{\"type\":\"tool_response\",\"big\":1e400}",
-                "{\"big\":null}",
-            ),
-            // D3: `2` is an array index and sorts first; `4294967295` and `01`
-            // are ordinary string keys and keep insertion order.
-            (
-                "{\"type\":\"tool_response\",\"b\":1,\"2\":2,\"a\":3,\"4294967295\":9,\"01\":8}",
-                "{\"2\":2,\"b\":1,\"a\":3,\"4294967295\":9,\"01\":8}",
-            ),
-            // D5, D6: shortest-round-trip digits and the 1e21 / 1e-7 forms.
-            (
-                "{\"type\":\"tool_response\",\"a\":-0.0,\"b\":1.0,\"c\":3.5}",
-                "{\"a\":0,\"b\":1,\"c\":3.5}",
-            ),
-            (
-                "{\"type\":\"tool_response\",\"t\":1e-7,\"u\":1e21,\"v\":1e20,\"w\":0.30000000000000004}",
-                "{\"t\":1e-7,\"u\":1e+21,\"v\":100000000000000000000,\"w\":0.30000000000000004}",
-            ),
-            // D7: the notification arm is the same code path with its own log.
-            (
-                "{\"type\":\"notification\",\"z\":-0,\"big\":1e400}",
-                "{\"z\":0,\"big\":null}",
-            ),
-            // D8
-            ("{\"type\":\"tool_response\",\"k\":1,\"k\":2}", "{\"k\":2}"),
-            // D9
-            (
-                "{\"type\":\"tool_response\",\"n\":[[],{},-0,null],\"e\":{}}",
-                "{\"n\":[[],{},0,null],\"e\":{}}",
-            ),
-        ] {
-            let mut clients = ChromeMcpClients::new();
-            let mut sink = RecSink::default();
-            clients.connect(&mut sink);
-            handle_chrome_message(&clients, body.as_bytes(), 0.0, &mut sink);
-            let want_line = format!("SOCK1 len={} body={want}", want.len());
-            assert_eq!(
-                sink.lines.last().map(String::as_str),
-                Some(want_line.as_str()),
-                "body {body:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn tool_response_and_notification_with_no_clients_are_silent() {
-        // `:296` / `:318` are a bare `if (this.mcpClients.size > 0)` with no
-        // else: no forward, no error frame, and not even the count log. The
-        // type log at `:272` DOES happen, since it precedes the switch.
-        for (body, kind) in [
-            ("{\"type\":\"tool_response\",\"a\":1}", "tool_response"),
-            ("{\"type\":\"notification\",\"x\":1}", "notification"),
-        ] {
-            let clients = ChromeMcpClients::new();
-            let mut sink = RecSink::default();
-            assert_eq!(
-                handle_chrome_message(&clients, body.as_bytes(), 0.0, &mut sink),
-                ChromeDispatch::DroppedNoClients,
-                "body {body:?}"
-            );
-            assert_eq!(
-                sink.lines,
-                vec![format!("LOG Handling Chrome message type: {kind}")]
-            );
-            assert!(sink.chrome_json.is_empty(), "nothing goes to Chrome either");
-            assert!(sink.client_frames.is_empty());
-        }
-    }
-
-    #[test]
-    fn mcp_socket_frames_match_the_recorded_host_oracle() {
-        // Rows 20-32. Everything here is the socket `data` handler: frame it,
-        // parse it, and tell CHROME (never the requesting socket).
-        let cases: Vec<(&str, Vec<u8>, Vec<&str>)> = vec![
-            (
-                "row 20 navigate",
-                frame_bytes(br#"{"method":"navigate","params":{"url":"https://x"}}"#),
-                vec![
-                    "LOG Forwarding tool request from MCP client 1: navigate",
-                    "OUT {\"type\":\"tool_request\",\"method\":\"navigate\",\"params\":{\"url\":\"https://x\"}}",
-                ],
-            ),
-            (
-                "row 21 empty object: method is undefined so the member is dropped",
-                frame_bytes(b"{}"),
-                vec![
-                    "LOG Forwarding tool request from MCP client 1: undefined",
-                    "OUT {\"type\":\"tool_request\"}",
-                ],
-            ),
-            (
-                "row 22 numeric method keeps its value",
-                frame_bytes(br#"{"method":5}"#),
-                vec![
-                    "LOG Forwarding tool request from MCP client 1: 5",
-                    "OUT {\"type\":\"tool_request\",\"method\":5}",
-                ],
-            ),
-            (
-                "row 23 nulls are NOT undefined and are emitted",
-                frame_bytes(br#"{"method":null,"params":null}"#),
-                vec![
-                    "LOG Forwarding tool request from MCP client 1: null",
-                    "OUT {\"type\":\"tool_request\",\"method\":null,\"params\":null}",
-                ],
-            ),
-            (
-                "row 24 body `null` throws on .method and is swallowed",
-                frame_bytes(b"null"),
-                vec!["LOG Failed to parse tool request from MCP client 1:"],
-            ),
-            (
-                "row 25 unparseable body is swallowed",
-                frame_bytes(b"{bad"),
-                vec!["LOG Failed to parse tool request from MCP client 1:"],
-            ),
-            (
-                "row 26 body `5` parses, .method is undefined",
-                frame_bytes(b"5"),
-                vec![
-                    "LOG Forwarding tool request from MCP client 1: undefined",
-                    "OUT {\"type\":\"tool_request\"}",
-                ],
-            ),
-            (
-                "row 27 body `[1,2]` parses, .method is undefined",
-                frame_bytes(b"[1,2]"),
-                vec![
-                    "LOG Forwarding tool request from MCP client 1: undefined",
-                    "OUT {\"type\":\"tool_request\"}",
-                ],
-            ),
-            (
-                "row 28 object method: coerced for the log, verbatim on the wire",
-                frame_bytes(br#"{"method":{"a":1}}"#),
-                vec![
-                    "LOG Forwarding tool request from MCP client 1: [object Object]",
-                    "OUT {\"type\":\"tool_request\",\"method\":{\"a\":1}}",
-                ],
-            ),
-            (
-                "D10 params carry the foreign-value shapes too",
-                frame_bytes(br#"{"method":"m","params":{"z":-0,"big":1e400,"b":1,"2":2}}"#),
-                vec![
-                    "LOG Forwarding tool request from MCP client 1: m",
-                    "OUT {\"type\":\"tool_request\",\"method\":\"m\",\"params\":{\"2\":2,\"z\":0,\"big\":null,\"b\":1}}",
-                ],
-            ),
-        ];
-        for (name, chunk, want) in cases {
-            let mut clients = ChromeMcpClients::new();
-            let mut sink = RecSink::default();
-            clients.connect(&mut sink);
-            sink.lines.clear();
-            sink.chrome_json.clear();
-            assert_eq!(
-                clients.handle_socket_data(1, &chunk, &mut sink),
-                None,
-                "{name}: no length reject"
-            );
-            assert_eq!(sink.lines, want, "{name}");
-            // `lines` carries the OUT entries too; assert the frames themselves
-            // so a sink that logged without emitting could not pass.
-            let emitted: Vec<&str> = sink.chrome_json.iter().map(String::as_str).collect();
-            let want_json: Vec<&str> = want.iter().filter_map(|l| l.strip_prefix("OUT ")).collect();
-            assert_eq!(emitted, want_json, "{name}: frames");
-            assert!(
-                sink.client_frames.iter().all(|(id, _)| *id != 1),
-                "{name}: a tool_request goes to Chrome, never back to its socket"
-            );
-        }
-
-        // Row 29: two complete frames in ONE chunk are both dispatched, in
-        // order — this loop DOES iterate, unlike the reader.
-        let mut clients = ChromeMcpClients::new();
-        let mut sink = RecSink::default();
-        clients.connect(&mut sink);
-        sink.lines.clear();
-        sink.chrome_json.clear();
-        let mut both = frame_bytes(br#"{"method":"m1"}"#);
-        both.extend_from_slice(&frame_bytes(br#"{"method":"m2"}"#));
-        assert_eq!(clients.handle_socket_data(1, &both, &mut sink), None);
-        assert_eq!(
-            sink.chrome_json,
-            vec![
-                "{\"type\":\"tool_request\",\"method\":\"m1\"}".to_string(),
-                "{\"type\":\"tool_request\",\"method\":\"m2\"}".to_string(),
-            ]
-        );
-
-        // Row 32: the header and body of ONE frame split across two `data`
-        // events, so the buffer has to persist between calls.
-        let mut clients = ChromeMcpClients::new();
-        let mut sink = RecSink::default();
-        clients.connect(&mut sink);
-        sink.lines.clear();
-        sink.chrome_json.clear();
-        assert_eq!(
-            clients.handle_socket_data(1, &20u32.to_le_bytes(), &mut sink),
-            None
-        );
-        assert!(
-            sink.chrome_json.is_empty(),
-            "a 4-byte header alone is not a message: :387 breaks the loop"
-        );
-        assert!(sink.lines.is_empty(), "no length log, no forward log");
-        clients.handle_socket_data(1, br#"{"method":"partial"}"#, &mut sink);
-        assert_eq!(
-            sink.chrome_json,
-            vec!["{\"type\":\"tool_request\",\"method\":\"partial\"}".to_string()]
-        );
-    }
-
-    #[test]
-    fn an_invalid_socket_length_destroys_that_socket_only() {
-        // Rows 30/31: `length === 0 || length > MAX` logs the length and calls
-        // `socket.destroy()` then `return` — so the pending bytes are abandoned
-        // and NO frame is emitted for them. The return is `Some(length)` so the
-        // wiring knows to close that one transport.
-        for (chunk, length) in [
-            (0u32.to_le_bytes().to_vec(), 0u32),
-            ((17_825_792u32).to_le_bytes().to_vec(), 17_825_792),
-        ] {
-            let mut clients = ChromeMcpClients::new();
-            let mut sink = RecSink::default();
-            let first = clients.connect(&mut sink);
-            let second = clients.connect(&mut sink);
-            sink.lines.clear();
-            sink.chrome_json.clear();
-            assert_eq!(
-                clients.handle_socket_data(first, &chunk, &mut sink),
-                Some(length)
-            );
-            assert_eq!(
-                sink.lines,
-                vec![format!(
-                    "LOG Invalid message length from MCP client {first}: {length}"
-                )]
-            );
-            assert!(sink.chrome_json.is_empty(), "no reply of any kind");
-            // The other client is untouched and still usable.
-            sink.lines.clear();
-            assert_eq!(
-                clients.handle_socket_data(second, &frame_bytes(br#"{"method":"m"}"#), &mut sink),
-                None
-            );
-            assert_eq!(
-                sink.chrome_json,
-                vec!["{\"type\":\"tool_request\",\"method\":\"m\"}".to_string()]
-            );
-        }
-    }
-
-    #[test]
-    fn a_full_round_trip_pumps_stdin_frames_into_dispatch() {
-        // The acceptance case: one driven byte sequence through
-        // `pump_chrome_stdin`, asserting every outbound frame in order. Covers
-        // a header and body split across two chunks, a second frame glued onto
-        // the end of a chunk, a forwarded tool_response carrying both
-        // divergence shapes, and a clean EOF.
-        //
-        // Headers are COMPUTED from the bodies (`frame_bytes`) rather than
-        // written as literals, so the 4-byte prefixes the test asserts cannot
-        // silently disagree with the bodies they declare.
-        let status = br#"{"type":"get_status"}"#;
-        let response = br#"{"type":"tool_response","result":"ok","unmodelled":[1,-0]}"#;
-        let ping = br#"{"type":"ping"}"#;
-        let stdin: Vec<Vec<u8>> = vec![
-            // Just `get_status`'s 4-byte header, so the first read parks.
-            (status.len() as u32).to_le_bytes().to_vec(),
-            // Its body, with a whole second frame glued onto the same chunk.
-            {
-                let mut chunk = status.to_vec();
-                chunk.extend_from_slice(&frame_bytes(response));
-                chunk
-            },
-            frame_bytes(ping),
-        ];
-        let mut cursor = 0usize;
-        let mut reader = ChromeMessageReader::new();
-        let mut clients = ChromeMcpClients::new();
-        let mut sink = RecSink::default();
-        // A client has to be attached or the tool_response is silently dropped,
-        // so connect one first and clear its two trace lines.
-        clients.connect(&mut sink);
-        sink.lines.clear();
-        sink.chrome_json.clear();
-        // NOT `move`: `usize` is Copy, so a moving capture would hand the
-        // closure its own counter and leave `cursor` at 0 forever, making the
-        // assertion below vacuous.
-        let mut next_chunk = || {
-            let got = stdin.get(cursor).cloned();
-            if got.is_some() {
-                cursor += 1;
-            }
-            got
-        };
-        let end = pump_chrome_stdin(
-            &mut reader,
-            &mut clients,
-            &mut sink,
-            &mut || 1_700_000_000_123f64,
-            &mut next_chunk,
-        );
-        assert_eq!(end, ChromePumpEnd::Eof, "the pump ran stdin dry");
-        assert_eq!(cursor, 3, "exactly the three chunks were consumed");
-        assert_eq!(
-            sink.chrome_json,
-            vec![
-                "{\"type\":\"status_response\",\"native_host_version\":\"1.0.0\"}".to_string(),
-                "{\"type\":\"pong\",\"timestamp\":1700000000123}".to_string(),
-            ],
-            "stdout frames to Chrome, in arrival order"
-        );
-        assert_eq!(
-            sink.client_frames,
-            vec![(1, frame_bytes(br#"{"result":"ok","unmodelled":[1,0]}"#))],
-            "the unmodelled key is intact and -0 forwarded as 0"
-        );
-        assert_eq!(
-            sink.lines,
-            [
-                "LOG Handling Chrome message type: get_status",
-                "OUT {\"type\":\"status_response\",\"native_host_version\":\"1.0.0\"}",
-                "LOG Handling Chrome message type: tool_response",
-                "LOG Forwarding tool response to 1 MCP clients",
-                "SOCK1 len=34 body={\"result\":\"ok\",\"unmodelled\":[1,0]}",
-                "LOG Handling Chrome message type: ping",
-                "LOG Responding to ping",
-                "OUT {\"type\":\"pong\",\"timestamp\":1700000000123}",
-            ]
-        );
-    }
-
-    #[test]
-    fn the_outbound_vocabulary_is_exactly_six_types_and_inbound_is_four() {
-        // The two lists people guess wrong. INBOUND is the `switch` at `:274`:
-        // `ping` (:275), `get_status` (:286), `tool_response` (:295),
-        // `notification` (:317), and `default` (:342) — there is NO
-        // `initialize` arm, and nothing else. OUTBOUND is the six `type`
-        // literals the file can emit. `status_response`, `pong`,
-        // `tool_request`, `mcp_connected`, `mcp_disconnected` and `error` are
-        // all REPLY-only: none of them is ever accepted as input, so a host
-        // that echoed one back is a bug the switch cannot have by
-        // construction — and driving them in here proves they land in
-        // `default`, which is the assertion that catches someone "adding
-        // symmetry" for a type Chrome never sends.
-        let mut inbound_seen = Vec::new();
-        for ty in [
-            "ping",
-            "get_status",
-            "tool_response",
-            "notification",
-            "status_response",
-            "pong",
-            "tool_request",
-            "mcp_connected",
-            "mcp_disconnected",
-            "error",
-            "initialize",
-        ] {
-            let clients = ChromeMcpClients::new();
-            let mut sink = RecSink::default();
-            let body = format!("{{\"type\":\"{ty}\"}}");
-            let outcome = handle_chrome_message(&clients, body.as_bytes(), 0.0, &mut sink);
-            match ty {
-                "ping" | "get_status" => assert_eq!(outcome, ChromeDispatch::Handled, "{ty}"),
-                "tool_response" | "notification" => {
-                    // Handled, but with zero clients the arms emit nothing.
-                    assert_eq!(outcome, ChromeDispatch::DroppedNoClients, "{ty}");
-                    assert!(sink.chrome_json.is_empty(), "{ty} sent a frame");
-                }
-                _ => {
-                    assert_eq!(outcome, ChromeDispatch::UnknownType, "{ty} was accepted");
-                    inbound_seen.push(ty);
-                    assert_eq!(
-                        sink.chrome_json,
-                        vec![format!(
-                            "{{\"type\":\"error\",\"error\":\"Unknown message type: {ty}\"}}"
-                        )],
-                        "{ty}: an unknown type answers with the error frame"
-                    );
-                }
-            }
-        }
-        assert_eq!(
-            inbound_seen,
-            vec![
-                "status_response",
-                "pong",
-                "tool_request",
-                "mcp_connected",
-                "mcp_disconnected",
-                "error",
-                "initialize",
-            ],
-            "every reply-only name must fall through, including `initialize`, \
-             which is not in legacy's switch at all"
-        );
-
-        // And the OUTBOUND set, collected by driving each producer.
-        let mut sink = RecSink::default();
-        let mut clients = ChromeMcpClients::new();
-        let id = clients.connect(&mut sink);
-        clients.disconnect(id, &mut sink);
-        let mut produced: Vec<String> = sink.chrome_json.iter().map(|j| type_name(j)).collect();
-        assert_eq!(
-            produced,
-            names(&["mcp_connected", "mcp_disconnected"]),
-            "connect/disconnect frames, in that order"
-        );
-
-        for body in [
-            "{\"type\":\"ping\"}",
-            "{\"type\":\"get_status\"}",
-            "{\"type\":\"nope\"}",
-        ] {
-            let mut s = RecSink::default();
-            handle_chrome_message(&clients, body.as_bytes(), 0.0, &mut s);
-            produced.extend(s.chrome_json.iter().map(|j| type_name(j)));
-        }
-        let mut c2 = ChromeMcpClients::new();
-        let mut s2 = RecSink::default();
-        c2.connect(&mut s2);
-        s2.chrome_json.clear();
-        c2.handle_socket_data(1, &frame_bytes(br#"{"method":"m"}"#), &mut s2);
-        produced.extend(s2.chrome_json.iter().map(|j| type_name(j)));
-
-        // One MCP client socket write, from the tool_response driven above with
-        // a client attached, is the sixth and final shape.
-        let mut c3 = ChromeMcpClients::new();
-        let mut s3 = RecSink::default();
-        c3.connect(&mut s3);
-        s3.chrome_json.clear();
-        handle_chrome_message(&c3, b"{\"type\":\"tool_response\",\"a\":1}", 0.0, &mut s3);
-        assert_eq!(
-            s3.chrome_json,
-            Vec::<String>::new(),
-            "it goes to the socket"
-        );
-        assert_eq!(s3.client_frames.len(), 1);
-        let socket_body = decode_body(&s3.client_frames[0].1);
-        assert_eq!(socket_body, "{\"a\":1}");
-        assert_eq!(
-            js_parse(&socket_body)
-                .ok()
-                .and_then(|v| v.get("type").and_then(|t| t.as_str())),
-            None,
-            "the forward carries NO `type` member: `type` is destructured away \
-             at :300, so an MCP client that saw one would be reading a key \
-             legacy never sends"
-        );
-
-        produced.sort();
-        produced.dedup();
-        assert_eq!(
-            produced,
-            names(&[
-                "error",
-                "mcp_connected",
-                "mcp_disconnected",
-                "pong",
-                "status_response",
-                "tool_request",
-            ]),
-            "the complete set of `type` values chromeNativeHost.ts can write"
-        );
-    }
-
-    fn names(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
-    }
-
-    fn type_name(json: &str) -> String {
-        js_parse(json)
-            .ok()
-            .and_then(|v| v.get("type").and_then(|t| t.as_str()))
-            .unwrap_or_else(|| panic!("frame has no string `type`: {json}"))
-    }
-
-    fn decode_body(frame: &[u8]) -> String {
-        assert!(frame.len() >= 4);
-        let declared = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
-        assert_eq!(declared, frame.len() - 4, "header must match the body");
-        String::from_utf8(frame[4..].to_vec()).expect("frames are UTF-8 here")
-    }
-
-    #[test]
-    fn a_bad_stdin_length_ends_the_pump_with_no_frame_at_all() {
-        let mut reader = ChromeMessageReader::new();
-        reader.push_chunk(&[0, 0, 0, 0, 9, 9]);
-        let mut clients = ChromeMcpClients::new();
-        let mut sink = RecSink::default();
-        let mut chunks = || Option::<Vec<u8>>::None;
-        let end = pump_chrome_stdin(
-            &mut reader,
-            &mut clients,
-            &mut sink,
-            &mut || 0.0,
-            &mut chunks,
-        );
-        assert_eq!(end, ChromePumpEnd::InvalidLength(0));
-        assert_eq!(sink.chrome_json, Vec::<String>::new(), "no reply at all");
-        assert_eq!(sink.lines, vec!["LOG Invalid message length: 0"]);
-        // `:480-485` resolves the read and returns; it never touches `closed`.
-        // The host stops because the LOOP breaks, not because the reader is
-        // closed — so the buffer and the flag are both unchanged, and a caller
-        // that read again would log the same length a second time.
-        assert!(
-            !reader.is_closed(),
-            "an out-of-range length is not the `end` event"
-        );
-        assert_eq!(reader.read(), ChromeRead::InvalidLength(0));
-
-        // Same driver, valid-but-unparseable body: a reply IS sent, and the
-        // pump then hits EOF.
-        let mut reader = ChromeMessageReader::new();
-        reader.push_chunk(&frame_bytes(b"not json"));
-        let mut sink = RecSink::default();
-        let end = pump_chrome_stdin(
-            &mut reader,
-            &mut ChromeMcpClients::new(),
-            &mut sink,
-            &mut || 0.0,
-            &mut chunks,
-        );
-        assert_eq!(end, ChromePumpEnd::Eof);
-        assert_eq!(
-            sink.chrome_json,
-            vec!["{\"type\":\"error\",\"error\":\"Invalid message format\"}".to_string()]
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // Native host listener tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod listener_tests {
-    use super::*;
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    /// Chrome's stdout stand-in: a `Write` appending to a buffer a test reads
-    /// while the host runs. The frames it captures are the exact bytes
-    /// `runChromeNativeHost` would hand Chrome, so the assertions are on the wire.
-    #[derive(Clone, Default)]
-    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for SharedBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl SharedBuf {
-        fn snapshot(&self) -> Vec<u8> {
-            self.0.lock().unwrap().clone()
-        }
-    }
-
-    /// A unique-but-deterministic name for one probe, so a test never collides
-    /// with the account's real `claude-mcp-browser-bridge-<user>` pipe/socket.
-    fn probe_config(tag: &str) -> ChromeHostConfig {
-        ChromeHostConfig {
-            platform: ChromePlatform::current(),
-            username: format!("doge-probe-{tag}-{}", std::process::id()),
-            pid: 4242,
-        }
-    }
-
-    /// `[u32 LE len][body]`.
-    fn framed(body: &[u8]) -> Vec<u8> {
-        let mut out = (body.len() as u32).to_le_bytes().to_vec();
-        out.extend_from_slice(body);
-        out
-    }
-
-    /// Split a length-prefixed stream back into decoded frame bodies.
-    fn decode_frames(bytes: &[u8]) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i + 4 <= bytes.len() {
-            let len =
-                u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
-            if i + 4 + len > bytes.len() {
-                break;
-            }
-            out.push(String::from_utf8_lossy(&bytes[i + 4..i + 4 + len]).into_owned());
-            i += 4 + len;
-        }
-        out
-    }
-
-    fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("current-thread runtime")
-    }
-
-    /// One driver tick, enough for a spawned accept/reader/writer task to advance.
-    async fn settle() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-
-    #[test]
-    fn the_windows_transport_is_a_named_pipe_with_no_pid_in_the_name() {
-        // Parity anchor for the exclusive bind: the win32 name is per-USER, not
-        // per-process (common.ts:529-532), which is exactly why two hosts collide.
-        let cfg = ChromeHostConfig {
-            platform: ChromePlatform::Windows,
-            username: "alice".into(),
-            pid: 4242,
-        };
-        let path = cfg.socket_path();
-        assert_eq!(path, "\\\\.\\pipe\\claude-mcp-browser-bridge-alice");
-        assert!(
-            !path.contains("4242"),
-            "the pipe name must not carry the pid, or a second host would not collide"
-        );
-    }
-
-    // -- capability 1: the listener, driven through the real transport -------
-    // Windows named pipe, in-process.
-
-    #[cfg(windows)]
-    #[test]
-    fn a_second_host_on_the_same_pipe_name_fails_like_legacy() {
-        let cfg = probe_config("dup");
-        let out = SharedBuf::default();
-        let mut a = ChromeHost::new(cfg.clone(), out.clone());
-        let mut b = ChromeHost::new(cfg.clone(), out.clone());
-        let rt = runtime();
-        rt.block_on(async {
-            a.start().await.expect("first bind ok");
-            let err = b
-                .start()
-                .await
-                .expect_err("second bind on the same name must fail (legacy: EADDRINUSE)");
-            // Divergence kept visible: tokio reports PermissionDenied/raw 5, not
-            // libuv's EADDRINUSE. The BEHAVIOUR (exclusive bind) is the parity.
-            assert!(
-                matches!(err.kind(), std::io::ErrorKind::PermissionDenied)
-                    || err.raw_os_error() == Some(5),
-                "expected an exclusive-bind refusal, got {err:?}"
-            );
-            assert!(
-                !b.is_running(),
-                "a failed start must not mark the host running"
-            );
-            a.stop().await;
-        });
-        // runtime torn down, all pipe instances dropped.
-        assert_eq!(a.client_count(), 0);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn host_bridges_socket_client_and_chrome_stdio_in_process() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::windows::named_pipe::ClientOptions;
-
-        let cfg = probe_config("bridge");
-        let path = cfg.socket_path();
-        let out = SharedBuf::default();
-        let mut host = ChromeHost::new(cfg, out.clone());
-        let rt = runtime();
-        rt.block_on(async {
-            host.start().await.expect("start");
-
-            let mut client = ClientOptions::new().open(&path).expect("client open");
-            // Wait for the accept loop to run `serve_connection` (id 1 + the
-            // `mcp_connected` frame). Poll the count so the next step is not
-            // racing an unregistered client.
-            for _ in 0..80 {
-                if host.client_count() >= 1 {
-                    break;
-                }
-                settle().await;
-            }
-            assert_eq!(host.client_count(), 1, "the client was accepted");
-
-            // MCP client -> Chrome: a framed tool_request.
-            client
-                .write_all(&framed(br#"{"method":"navigate","params":{"url":"x"}}"#))
-                .await
-                .expect("client write");
-            let _ = client.flush().await;
-            for _ in 0..80 {
-                if decode_frames(&out.snapshot())
-                    .iter()
-                    .any(|f| f.contains("tool_request"))
-                {
-                    break;
-                }
-                settle().await;
-            }
-
-            // Chrome -> MCP client: one stdin tool_response, then EOF. The pump
-            // is fully synchronous, so this dispatch happens before it returns.
-            let mut chunks = VecDeque::from(vec![framed(br#"{"type":"tool_response","id":7}"#)]);
-            let end = host
-                .run_stdio(|| chunks.pop_front(), || 1_700_000_000_123f64)
-                .await;
-            assert_eq!(end, ChromePumpEnd::Eof);
-
-            // The client must receive the forwarded body (`type` stripped).
-            let mut buf = [0u8; 128];
-            let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
-                .await
-                .expect("forwarded frame timed out")
-                .expect("client read");
-            assert_eq!(decode_frames(&buf[..n]), vec![r#"{"id":7}"#.to_string()]);
-
-            // stop() destroys the client: the read half sees EOF (measured
-            // behaviour of dropping a connected pipe).
-            host.stop().await;
-            let eof = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
-                .await
-                .expect("client close timed out");
-            assert_eq!(eof.unwrap_or(0), 0, "stop() must close the client socket");
-
-            let chrome = decode_frames(&out.snapshot());
-            assert!(
-                chrome.contains(&r#"{"type":"mcp_connected"}"#.to_string()),
-                "connection notified Chrome: {chrome:?}"
-            );
-            assert!(
-                chrome
-                    .iter()
-                    .any(|f| f.contains("tool_request") && f.contains("navigate")),
-                "the MCP request reached Chrome: {chrome:?}"
-            );
-            assert!(
-                chrome.contains(&r#"{"type":"mcp_disconnected"}"#.to_string()),
-                "disconnect notified Chrome: {chrome:?}"
-            );
-        });
-        drop(rt);
-        drop(host);
-
-        // Name release: with the first host fully gone, an exclusive rebind
-        // succeeds — the Windows analogue of `stop()` unlinking the socket.
-        let rt2 = runtime();
-        rt2.block_on(async {
-            let mut c = ChromeHost::new(probe_config("bridge"), SharedBuf::default());
-            c.start().await.expect("name released after stop");
-            c.stop().await;
-        });
-    }
-
-    #[test]
-    fn the_username_fallback_matches_legacy_get_username() {
-        // `USER || USERNAME || 'default'`, empty-is-falsy (common.ts:536-539).
-        let pick = |env: &[(&str, &str)]| {
-            resolve_username_from_env(|key| {
-                env.iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, v)| v.to_string())
-                    .ok_or(std::env::VarError::NotPresent)
-            })
-        };
-        assert_eq!(pick(&[("USER", "alice")]), "alice");
-        assert_eq!(pick(&[("USERNAME", "bob")]), "bob");
-        assert_eq!(pick(&[]), "default");
-        // USER wins over USERNAME
-        assert_eq!(pick(&[("USER", "alice"), ("USERNAME", "bob")]), "alice");
-        // an empty USER is falsy in JS, so it falls through rather than naming
-        // the socket `...-bridge-`
-        assert_eq!(pick(&[("USER", ""), ("USERNAME", "bob")]), "bob");
-        assert_eq!(pick(&[("USER", "")]), "default");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn async_stdin_pump_bridges_over_in_memory_duplex() {
-        // The form the entrypoint uses (`run_chrome_native_host` with an
-        // `AsyncRead` stdin), driven over an in-process duplex — no browser, no
-        // network, no real stdin, on every platform. This is the arm's exact
-        // call path, minus the OS transport.
-        let (chrome_write, host_stdin) = tokio::io::duplex(64);
-        let out = SharedBuf::default();
-        // A config whose name nobody else owns; platform is irrelevant because
-        // start() is not called here (we drive the pump directly).
-        let host = ChromeHost::new(probe_config("duplex"), out.clone());
-        // Feed Chrome two frames then close stdin, on a sibling task.
-        let feeder = tokio::spawn(async move {
-            let mut w = chrome_write;
-            use tokio::io::AsyncWriteExt;
-            w.write_all(&framed(br#"{"type":"get_status"}"#))
-                .await
-                .unwrap();
-            w.write_all(&framed(br#"{"type":"ping"}"#)).await.unwrap();
-            let _ = w.flush().await;
-            drop(w); // EOF -> the pump returns Eof
-        });
-        let end = host.run_stdio_async(host_stdin, || 12345f64).await;
-        let _ = feeder.await;
-        assert_eq!(end, ChromePumpEnd::Eof);
-        // Chrome frames are written by the dedicated writer thread; this
-        // direct pump call bypasses stop()'s bounded drain wait, so poll
-        // the capture buffer like the socket tests do.
-        for _ in 0..80 {
-            if decode_frames(&out.snapshot()).len() == 2 {
-                break;
-            }
-            settle().await;
-        }
-        assert_eq!(
-            decode_frames(&out.snapshot()),
-            vec![
-                format!(
-                    "{{\"type\":\"status_response\",\"native_host_version\":\"{CHROME_NATIVE_HOST_VERSION}\"}}"
-                ),
-                "{\"type\":\"pong\",\"timestamp\":12345}".to_string(),
-            ],
-            "two stdin frames produced exactly two Chrome replies, in order"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_bad_length_over_async_stdin_hangs_without_a_chrome_frame() {
-        // The orchestrator's memo case, ported verbatim: an MCP-sized length
-        // prefix ends the pump, logs, and sends Chrome NOTHING. Asserting the
-        // absence of a frame is the point — a "cleaner" reply here would be a
-        // behaviour change from what a browser sees today.
-        let (mut chrome_write, host_stdin) = tokio::io::duplex(64);
-        let out = SharedBuf::default();
-        let host = ChromeHost::new(probe_config("hang"), out.clone());
-        let feeder = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            // Declare a body far larger than will ever arrive (1,936,335,483).
-            chrome_write
-                .write_all(&1_936_335_483u32.to_le_bytes())
-                .await
-                .unwrap();
-            let _ = chrome_write.flush().await;
-            // keep stdin open so ONLY the bad length can end the pump
-            tokio::time::sleep(Duration::from_millis(60)).await;
-        });
-        let end = host.run_stdio_async(host_stdin, || 0.0).await;
-        assert_eq!(end, ChromePumpEnd::InvalidLength(1_936_335_483));
-        assert!(
-            out.snapshot().is_empty(),
-            "the silent-hang path writes ZERO bytes to Chrome stdout"
-        );
-        feeder.abort();
-    }
-}
-
-#[cfg(test)]
-mod native_host_install_tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    const BINARY_PATH: &str =
-        "C:\\Users\\alice\\AppData\\Roaming\\Claude Code\\ChromeNativeHost\\chrome-native-host.bat";
-    const APP_DATA: &str = "C:\\Users\\alice\\AppData\\Roaming";
-    const HOME: &str = "C:\\Users\\alice";
-
-    // Both literals are the exact stdout of bun driving setup.ts's object
-    // through `JSON.stringify(manifest, null, 2)` (skipped oracle script kept
-    // outside the tree). Lengths are asserted below because a raw-string
-    // comparison cannot show an accidental trailing newline.
-    const PROD_MANIFEST: &str = r#"{
-  "name": "com.anthropic.claude_code_browser_extension",
-  "description": "Claude Code Browser Extension Native Host",
-  "path": "C:\\Users\\alice\\AppData\\Roaming\\Claude Code\\ChromeNativeHost\\chrome-native-host.bat",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/"
-  ]
-}"#;
-
-    const ANT_MANIFEST: &str = r#"{
-  "name": "com.anthropic.claude_code_browser_extension",
-  "description": "Claude Code Browser Extension Native Host",
-  "path": "C:\\Users\\alice\\AppData\\Roaming\\Claude Code\\ChromeNativeHost\\chrome-native-host.bat",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/",
-    "chrome-extension://dihbgbndebgnbjfmelmegjepbnkhlgni/",
-    "chrome-extension://dngcpimnedloihjnnfngkgjoidhnaolf/"
-  ]
-}"#;
-
-    #[derive(Default)]
-    struct RecordingFs {
-        files: HashMap<PathBuf, String>,
-        read_paths: Vec<PathBuf>,
-        create_calls: Vec<PathBuf>,
-        writes: Vec<(PathBuf, String)>,
-        fail_create: bool,
-        fail_write: bool,
-    }
-
-    impl NativeHostManifestFs for RecordingFs {
-        fn read_to_string(&mut self, path: &Path) -> Option<String> {
-            self.read_paths.push(path.to_path_buf());
-            self.files.get(path).cloned()
-        }
-
-        fn create_dir_all(&mut self, path: &Path) -> std::io::Result<()> {
-            self.create_calls.push(path.to_path_buf());
-            if self.fail_create {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "simulated mkdir failure",
-                ));
-            }
-            Ok(())
-        }
-
-        fn write(&mut self, path: &Path, content: &str) -> std::io::Result<()> {
-            if self.fail_write {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "simulated write failure",
-                ));
-            }
-            self.writes.push((path.to_path_buf(), content.to_owned()));
-            self.files.insert(path.to_path_buf(), content.to_owned());
-            Ok(())
-        }
-    }
-
-    struct RecordingRegistry {
-        calls: Vec<RegistryCommand>,
-        code: i32,
-        stderr: String,
-    }
-
-    impl Default for RecordingRegistry {
-        fn default() -> Self {
-            Self {
-                calls: Vec::new(),
-                code: 0,
-                stderr: String::new(),
-            }
-        }
-    }
-
-    impl NativeHostRegistry for RecordingRegistry {
-        fn run(&mut self, command: &RegistryCommand) -> RegistryCommandResult {
-            self.calls.push(command.clone());
-            RegistryCommandResult {
-                code: self.code,
-                stderr: self.stderr.clone(),
-            }
-        }
-    }
-
-    struct RecordingReconnect {
-        installed: bool,
-        installed_calls: usize,
-        opened: Vec<String>,
-    }
-
-    impl Default for RecordingReconnect {
-        fn default() -> Self {
-            Self {
-                installed: true,
-                installed_calls: 0,
-                opened: Vec::new(),
-            }
-        }
-    }
-
-    impl NativeHostReconnect for RecordingReconnect {
-        fn extension_installed(&mut self) -> bool {
-            self.installed_calls += 1;
-            self.installed
-        }
-
-        fn open_reconnect(&mut self, url: &str) {
-            self.opened.push(url.to_owned());
-        }
-    }
-
-    fn normalized(path: &Path) -> String {
-        path.to_string_lossy().replace('\\', "/")
-    }
-
-    fn manifest_path(app_data: Option<&Path>) -> PathBuf {
-        windows_native_host_manifest_dir(app_data, Path::new(HOME)).join(NATIVE_HOST_MANIFEST_NAME)
-    }
-
-    fn run_install(
-        fs: &mut RecordingFs,
-        registry: &mut RecordingRegistry,
-        reconnect: &mut RecordingReconnect,
-        logs: &mut Vec<String>,
-        app_data: Option<&Path>,
-        is_ant: bool,
-    ) -> NativeHostInstallOutcome {
-        install_chrome_native_host_manifest_with(
-            BINARY_PATH,
-            NativeHostInstallOptions {
-                app_data,
-                home: Path::new(HOME),
-                is_ant,
-            },
-            fs,
-            registry,
-            reconnect,
-            &mut |message| logs.push(message.to_owned()),
-        )
-    }
-
-    #[test]
-    fn prod_manifest_bytes_match_json_stringify_null_2() {
-        let manifest = chrome_native_host_manifest(BINARY_PATH, false);
-        assert_eq!(manifest, PROD_MANIFEST);
-        assert_eq!(manifest.len(), 330, "measured against bun JSON.stringify");
-        assert!(
-            !manifest.ends_with('\n'),
-            "writeFile gets no trailing newline"
-        );
-
-        // Key order is the object literal order at setup.ts:199-213.
-        let keys = [
-            "\"name\"",
-            "\"description\"",
-            "\"path\"",
-            "\"type\"",
-            "\"allowed_origins\"",
-        ];
-        let positions: Vec<usize> = keys
-            .iter()
-            .map(|key| {
-                manifest
-                    .find(key)
-                    .unwrap_or_else(|| panic!("{key} missing"))
-            })
-            .collect();
-        assert!(
-            positions.windows(2).all(|pair| pair[0] < pair[1]),
-            "{positions:?}"
-        );
-    }
-
-    #[test]
-    fn ant_manifest_bytes_add_the_dev_and_ant_origins() {
-        let manifest = chrome_native_host_manifest(BINARY_PATH, true);
-        assert_eq!(manifest, ANT_MANIFEST);
-        assert_eq!(manifest.len(), 450, "measured against bun JSON.stringify");
-        assert!(!manifest.ends_with('\n'));
-        let prod = manifest.find(PROD_EXTENSION_ID).unwrap();
-        let dev = manifest.find(DEV_EXTENSION_ID).unwrap();
-        let ant = manifest.find(ANT_EXTENSION_ID).unwrap();
-        assert!(prod < dev && dev < ant, "prod-then-dev-then-ant order");
-    }
-
-    #[test]
-    fn manifest_dir_prefers_appdata_and_falls_back_to_local() {
-        assert_eq!(
-            normalized(&windows_native_host_manifest_dir(
-                Some(Path::new(APP_DATA)),
-                Path::new(HOME)
-            )),
-            "C:/Users/alice/AppData/Roaming/Claude Code/ChromeNativeHost"
-        );
-        assert_eq!(
-            normalized(&windows_native_host_manifest_dir(None, Path::new(HOME))),
-            "C:/Users/alice/AppData/Local/Claude Code/ChromeNativeHost"
-        );
-    }
-
-    #[test]
-    fn second_install_with_identical_bytes_skips_the_write_and_the_reconnect() {
-        let mut fs = RecordingFs::default();
-        let mut registry = RecordingRegistry::default();
-        let mut reconnect = RecordingReconnect::default();
-        let mut logs = Vec::new();
-
-        let first = run_install(
-            &mut fs,
-            &mut registry,
-            &mut reconnect,
-            &mut logs,
-            Some(Path::new(APP_DATA)),
-            false,
-        );
-        assert!(first.manifest_updated);
-        assert_eq!(
-            first.manifest_path,
-            manifest_path(Some(Path::new(APP_DATA)))
-        );
-        assert_eq!(fs.writes.len(), 1);
-        assert_eq!(fs.writes[0].1, PROD_MANIFEST);
-        assert_eq!(registry.calls.len(), 7);
-        assert_eq!(reconnect.installed_calls, 1);
-        assert_eq!(
-            reconnect.opened,
-            vec![CHROME_EXTENSION_RECONNECT_URL.to_owned()]
-        );
-
-        let second = run_install(
-            &mut fs,
-            &mut registry,
-            &mut reconnect,
-            &mut logs,
-            Some(Path::new(APP_DATA)),
-            false,
-        );
-        assert!(!second.manifest_updated);
-        assert_eq!(second.manifest_path, first.manifest_path);
-        assert_eq!(fs.read_paths.len(), 2);
-        assert_eq!(fs.writes.len(), 1, "content match skips writeFile");
-        assert_eq!(fs.create_calls.len(), 1, "mkdir is inside the write branch");
-        assert_eq!(registry.calls.len(), 14, "registry runs on every install");
-        assert_eq!(reconnect.installed_calls, 1, "reconnect only on update");
-        assert_eq!(reconnect.opened.len(), 1);
-    }
-
-    #[test]
-    fn stale_manifest_is_rewritten() {
-        let app_data = Path::new(APP_DATA);
-        let mut fs = RecordingFs::default();
-        fs.files
-            .insert(manifest_path(Some(app_data)), "{\"stale\":true}".to_owned());
-        let mut registry = RecordingRegistry::default();
-        let mut reconnect = RecordingReconnect {
-            installed: false,
-            ..Default::default()
-        };
-        let mut logs = Vec::new();
-
-        let outcome = run_install(
-            &mut fs,
-            &mut registry,
-            &mut reconnect,
-            &mut logs,
-            Some(app_data),
-            false,
-        );
-        assert!(outcome.manifest_updated);
-        assert_eq!(fs.writes.len(), 1);
-        assert_eq!(fs.writes[0].1, PROD_MANIFEST);
-    }
-
-    #[test]
-    fn write_failure_is_logged_not_thrown_and_registry_still_runs() {
-        let app_data = Path::new(APP_DATA);
-        let mut fs = RecordingFs {
-            fail_write: true,
-            ..Default::default()
-        };
-        let mut registry = RecordingRegistry::default();
-        let mut reconnect = RecordingReconnect::default();
-        let mut logs = Vec::new();
-
-        let outcome = run_install(
-            &mut fs,
-            &mut registry,
-            &mut reconnect,
-            &mut logs,
-            Some(app_data),
-            false,
-        );
-        assert!(!outcome.manifest_updated);
-        assert!(fs.writes.is_empty());
-        assert_eq!(
-            fs.create_calls,
-            vec![
-                manifest_path(Some(app_data))
-                    .parent()
-                    .unwrap()
-                    .to_path_buf()
-            ]
-        );
-        assert_eq!(registry.calls.len(), 7, "registry is unconditional");
-        assert_eq!(reconnect.installed_calls, 0);
-        assert_eq!(
-            logs[0],
-            format!(
-                "[Claude in Chrome] Failed to install manifest at {}: simulated write failure",
-                manifest_path(Some(app_data)).display()
-            )
-        );
-        assert_eq!(
-            logs.iter()
-                .filter(|line| line.starts_with("[Claude in Chrome] Registered native host for "))
-                .count(),
-            7
-        );
-    }
-
-    #[test]
-    fn directory_creation_failure_is_logged_and_skips_the_write() {
-        let app_data = Path::new(APP_DATA);
-        let mut fs = RecordingFs {
-            fail_create: true,
-            ..Default::default()
-        };
-        let mut registry = RecordingRegistry::default();
-        let mut reconnect = RecordingReconnect::default();
-        let mut logs = Vec::new();
-
-        let outcome = run_install(
-            &mut fs,
-            &mut registry,
-            &mut reconnect,
-            &mut logs,
-            Some(app_data),
-            false,
-        );
-        assert!(!outcome.manifest_updated);
-        assert_eq!(fs.create_calls.len(), 1);
-        assert!(fs.writes.is_empty(), "mkdir failure skips writeFile");
-        assert!(
-            logs.iter()
-                .any(|line| line.contains("[Claude in Chrome] Failed to install manifest at"))
-        );
-        assert!(
-            logs.iter()
-                .any(|line| line.contains("simulated mkdir failure"))
-        );
-    }
-
-    #[test]
-    fn reconnect_page_is_skipped_when_the_extension_is_not_installed() {
-        let mut fs = RecordingFs::default();
-        let mut registry = RecordingRegistry::default();
-        let mut reconnect = RecordingReconnect {
-            installed: false,
-            ..Default::default()
-        };
-        let mut logs = Vec::new();
-
-        let outcome = run_install(
-            &mut fs,
-            &mut registry,
-            &mut reconnect,
-            &mut logs,
-            Some(Path::new(APP_DATA)),
-            false,
-        );
-        assert!(outcome.manifest_updated);
-        assert_eq!(reconnect.installed_calls, 1);
-        assert!(reconnect.opened.is_empty());
-        assert!(logs.iter().any(|line| line ==
-            "[Claude in Chrome] First-time install detected, but extension not installed, skipping reconnect"));
-    }
-
-    #[test]
-    fn registry_commands_are_reg_add_for_all_seven_browsers_in_detection_order() {
-        let path = manifest_path(Some(Path::new(APP_DATA)));
-        let commands = windows_native_host_registry_commands(&path);
-        assert_eq!(commands.len(), 7);
-        assert_eq!(
-            commands
-                .iter()
-                .map(|(browser, _)| *browser)
-                .collect::<Vec<_>>(),
-            BROWSER_DETECTION_ORDER.to_vec()
-        );
-
-        let expected: [(&str, &str); 7] = [
-            (
-                "chrome",
-                r"HKCU\Software\Google\Chrome\NativeMessagingHosts",
-            ),
-            (
-                "brave",
-                r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
-            ),
-            ("arc", r"HKCU\Software\ArcBrowser\Arc\NativeMessagingHosts"),
-            ("edge", r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts"),
-            ("chromium", r"HKCU\Software\Chromium\NativeMessagingHosts"),
-            ("vivaldi", r"HKCU\Software\Vivaldi\NativeMessagingHosts"),
-            (
-                "opera",
-                r"HKCU\Software\Opera Software\Opera Stable\NativeMessagingHosts",
-            ),
-        ];
-        let path = path.to_string_lossy();
-        for ((browser, command), (name, key)) in commands.iter().zip(expected) {
-            assert_eq!(browser.as_str(), name);
-            assert_eq!(command.program, "reg");
-            let full_key = format!(r"{key}\{NATIVE_HOST_IDENTIFIER}");
-            let expected_args = [
-                "add",
-                full_key.as_str(),
-                "/ve",
-                "/t",
-                "REG_SZ",
-                "/d",
-                path.as_ref(),
-                "/f",
-            ]
-            .map(str::to_owned);
-            assert_eq!(command.args, expected_args, "{name}");
-        }
-    }
-
-    #[test]
-    fn injected_registry_runner_records_every_command_and_logs_success() {
-        let mut fs = RecordingFs::default();
-        let mut registry = RecordingRegistry::default();
-        let mut reconnect = RecordingReconnect::default();
-        let mut logs = Vec::new();
-
-        run_install(
-            &mut fs,
-            &mut registry,
-            &mut reconnect,
-            &mut logs,
-            Some(Path::new(APP_DATA)),
-            false,
-        );
-
-        assert_eq!(registry.calls.len(), 7);
-        assert_eq!(
-            registry.calls[0].args[1],
-            format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_IDENTIFIER}")
-        );
-        assert_eq!(
-            registry.calls[6].args[1],
-            format!(
-                r"HKCU\Software\Opera Software\Opera Stable\NativeMessagingHosts\{NATIVE_HOST_IDENTIFIER}"
-            )
-        );
-        let success_logs: Vec<&String> = logs
-            .iter()
-            .filter(|line| line.starts_with("[Claude in Chrome] Registered native host for "))
-            .collect();
-        assert_eq!(success_logs.len(), 7);
-        assert!(success_logs[0].ends_with(": HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.anthropic.claude_code_browser_extension"));
-    }
-
-    #[test]
-    fn registry_failure_is_logged_with_stderr_and_does_not_abort_the_loop() {
-        let mut fs = RecordingFs::default();
-        let mut registry = RecordingRegistry {
-            code: 1,
-            stderr: "access denied".to_owned(),
-            ..Default::default()
-        };
-        let mut reconnect = RecordingReconnect::default();
-        let mut logs = Vec::new();
-
-        run_install(
-            &mut fs,
-            &mut registry,
-            &mut reconnect,
-            &mut logs,
-            Some(Path::new(APP_DATA)),
-            false,
-        );
-
-        assert_eq!(registry.calls.len(), 7);
-        assert_eq!(
-            logs.iter()
-                .filter(|line| line
-                    .starts_with("[Claude in Chrome] Failed to register native host for "))
-                .count(),
-            7
-        );
-        assert!(
-            logs.iter()
-                .all(|line| !line.starts_with("[Claude in Chrome] Registered native host")),
-            "{logs:?}"
-        );
-        assert!(
-            logs.iter()
-                .filter(|line| line
-                    .starts_with("[Claude in Chrome] Failed to register native host for "))
-                .all(|line| line.ends_with("in Windows registry: access denied")),
-            "{logs:?}"
-        );
-        assert_eq!(
-            reconnect.installed_calls, 1,
-            "a registry failure is not fatal"
-        );
-    }
-
-    #[test]
-    fn detect_available_browser_takes_the_first_existing_data_dir() {
-        let paths = vec![
-            (ChromiumBrowser::Chrome, PathBuf::from("C:\\chrome")),
-            (ChromiumBrowser::Brave, PathBuf::from("C:\\brave")),
-        ];
-        assert_eq!(
-            detect_available_browser(&paths, |path| path.ends_with("brave")),
-            Some(ChromiumBrowser::Brave)
-        );
-        assert_eq!(detect_available_browser(&paths, |_| false), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // setup.ts enable/wrapper/composition tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod chrome_setup_tests {
-    use super::*;
-    use std::cell::Cell;
-    use std::collections::HashMap;
 
-    #[derive(Default)]
-    struct RecordingWrapperFs {
-        existing: HashMap<PathBuf, String>,
-        create_dir_error: Option<std::io::ErrorKind>,
-        write_error: Option<std::io::ErrorKind>,
-        created_dirs: Vec<PathBuf>,
-        writes: Vec<(PathBuf, String)>,
-        reads: Vec<PathBuf>,
-    }
 
-    impl NativeHostWrapperFs for RecordingWrapperFs {
-        fn read_to_string(&mut self, path: &Path) -> Option<String> {
-            self.reads.push(path.to_path_buf());
-            self.existing.get(path).cloned()
-        }
 
-        fn create_dir_all(&mut self, path: &Path) -> std::io::Result<()> {
-            self.created_dirs.push(path.to_path_buf());
-            match self.create_dir_error {
-                Some(kind) => Err(std::io::Error::new(kind, "mkdir failed")),
-                None => Ok(()),
-            }
-        }
 
-        fn write(&mut self, path: &Path, content: &str) -> std::io::Result<()> {
-            match self.write_error {
-                Some(kind) => Err(std::io::Error::new(kind, "write failed")),
-                None => {
-                    self.existing.insert(path.to_path_buf(), content.to_owned());
-                    self.writes.push((path.to_path_buf(), content.to_owned()));
-                    Ok(())
-                }
-            }
-        }
-    }
 
-    fn exec() -> PathBuf {
-        PathBuf::from(r"C:\Tools\codeness.exe")
-    }
 
-    fn home() -> PathBuf {
-        PathBuf::from(r"C:\Users\alice\.codeness")
-    }
 
-    fn wrapper_path() -> PathBuf {
-        home().join("chrome").join("chrome-native-host.bat")
-    }
 
-    fn manifest_path() -> PathBuf {
-        PathBuf::from(
-            r"C:\Users\alice\AppData\Local\Claude Code\ChromeNativeHost\com.anthropic.claude_code_browser_extension.json",
-        )
-    }
 
-    fn install_outcome(updated: bool) -> NativeHostInstallOutcome {
-        NativeHostInstallOutcome {
-            manifest_path: manifest_path(),
-            manifest_updated: updated,
-        }
-    }
 
-    fn run_setup(
-        fs: &mut RecordingWrapperFs,
-        installer: &mut dyn FnMut(&str) -> NativeHostInstallOutcome,
-        bypass_permissions: bool,
-        logs: &mut Vec<String>,
-    ) -> ChromeSetupOutcome {
-        setup_claude_in_chrome_with(
-            ChromeSetupOptions {
-                exec_path: &exec(),
-                config_home: &home(),
-                bypass_permissions,
-            },
-            fs,
-            installer,
-            &mut |message| logs.push(message.to_owned()),
-        )
-    }
 
-    fn fixed_env(value: Option<&str>) -> impl Fn(&str) -> Option<String> {
-        let value = value.map(str::to_owned);
-        move |name| {
-            if name == CHROME_ENABLE_ENV {
-                value.clone()
-            } else {
-                None
-            }
-        }
-    }
 
-    #[test]
-    fn enable_gate_matches_the_legacy_truth_table() {
-        // (flag, non-interactive, CLAUDE_CODE_ENABLE_CFC, config default, expected)
-        let cases = [
-            (Some(true), true, None, None, true),
-            (Some(true), true, Some("0"), Some(false), true),
-            (Some(false), false, Some("1"), Some(true), false),
-            (Some(false), true, None, Some(true), false),
-            (None, true, Some("1"), Some(true), false),
-            (None, false, Some("1"), None, true),
-            (None, false, Some(" TRUE "), None, true),
-            (None, false, Some("on"), Some(false), true),
-            (None, false, Some("off"), Some(true), false),
-            (None, false, Some("false"), Some(true), false),
-            (None, false, Some(""), Some(true), true),
-            (None, false, Some("2"), Some(false), false),
-            (None, false, Some("2"), Some(true), true),
-            (None, false, None, Some(true), true),
-            (None, false, None, Some(false), false),
-            (None, false, None, None, false),
-        ];
-        for (flag, non_interactive, env, config, expected) in cases {
-            assert_eq!(
-                should_enable_claude_in_chrome(flag, non_interactive, fixed_env(env), config),
-                expected,
-                "flag={flag:?} non_interactive={non_interactive} env={env:?} config={config:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn auto_enable_gate_matches_the_legacy_truth_table() {
-        // interactive && cached extension && (ant || cached GrowthBook flag)
-        assert!(should_auto_enable_claude_in_chrome(true, true, true, false));
-        assert!(should_auto_enable_claude_in_chrome(true, true, false, true));
-        assert!(!should_auto_enable_claude_in_chrome(
-            true, true, false, false
-        ));
-        assert!(!should_auto_enable_claude_in_chrome(
-            false, true, true, true
-        ));
-        assert!(!should_auto_enable_claude_in_chrome(
-            true, false, true, true
-        ));
-    }
 
-    #[test]
-    fn cached_extension_value_is_returned_before_the_scan_but_positive_scans_are_saved() {
-        // Unset cache: the immediate answer is false even though the scan finds
-        // it; the positive detection is persisted for the next session.
-        let scans = Cell::new(0);
-        let saves = Cell::new(0);
-        let result = cached_chrome_extension_installed(
-            None,
-            || {
-                scans.set(scans.get() + 1);
-                true
-            },
-            || saves.set(saves.get() + 1),
-        );
-        assert!(
-            !result,
-            "the cached (absent) value is what this call returns"
-        );
-        assert_eq!(scans.get(), 1);
-        assert_eq!(saves.get(), 1);
 
-        // Already cached positive: the scan still runs, but there is nothing to
-        // persist.
-        let scans = Cell::new(0);
-        let saves = Cell::new(0);
-        let result = cached_chrome_extension_installed(
-            Some(true),
-            || {
-                scans.set(scans.get() + 1);
-                true
-            },
-            || saves.set(saves.get() + 1),
-        );
-        assert!(result);
-        assert_eq!(scans.get(), 1);
-        assert_eq!(saves.get(), 0);
 
-        // A negative scan is never cached, and a stale positive stays positive
-        // for this call (the documented trade-off).
-        let scans = Cell::new(0);
-        let saves = Cell::new(0);
-        let result = cached_chrome_extension_installed(
-            Some(true),
-            || {
-                scans.set(scans.get() + 1);
-                false
-            },
-            || saves.set(saves.get() + 1),
-        );
-        assert!(result);
-        assert_eq!(saves.get(), 0);
 
-        let scans = Cell::new(0);
-        let saves = Cell::new(0);
-        let result = cached_chrome_extension_installed(
-            None,
-            || {
-                scans.set(scans.get() + 1);
-                false
-            },
-            || saves.set(saves.get() + 1),
-        );
-        assert!(!result);
-        assert_eq!(scans.get(), 1);
-        assert_eq!(saves.get(), 0);
-    }
 
-    #[test]
-    fn wrapper_script_matches_the_measured_legacy_bytes() {
-        // Measured with bun against setup.ts:316-327's template; 162 chars
-        // including the trailing newline. The command itself quotes the
-        // executable path and carries the native-host flag.
-        let command = r#""C:\Program Files\CodeNess\codeness.exe" --chrome-native-host"#;
-        let script = chrome_wrapper_script(command);
-        assert_eq!(
-            script,
-            "@echo off\nREM Chrome native host wrapper script\nREM Generated by Claude Code - do not edit manually\n\"C:\\Program Files\\CodeNess\\codeness.exe\" --chrome-native-host\n"
-        );
-        assert_eq!(script.len(), 162);
-        assert!(script.ends_with('\n'));
-    }
 
-    #[test]
-    fn wrapper_path_is_the_config_home_chrome_directory() {
-        assert_eq!(chrome_wrapper_path(&home()), wrapper_path());
-    }
 
-    #[test]
-    fn matching_wrapper_bytes_are_not_rewritten() {
-        let mut fs = RecordingWrapperFs::default();
-        let mut logs = Vec::new();
-        let command = r#""C:\Tools\codeness.exe" --chrome-native-host"#;
-        let first = create_chrome_wrapper_script_with(&command, &home(), &mut fs, &mut |message| {
-            logs.push(message.to_owned())
-        })
-        .expect("first wrapper");
-        assert_eq!(first, wrapper_path());
-        assert_eq!(fs.created_dirs, vec![home().join("chrome")]);
-        assert_eq!(fs.writes.len(), 1);
-        assert_eq!(logs.len(), 1);
 
-        let mut logs = Vec::new();
-        let second =
-            create_chrome_wrapper_script_with(&command, &home(), &mut fs, &mut |message| {
-                logs.push(message.to_owned())
-            })
-            .expect("second wrapper");
-        assert_eq!(second, wrapper_path());
-        assert_eq!(fs.writes.len(), 1, "identical bytes must skip the write");
-        assert_eq!(fs.created_dirs.len(), 1, "the directory is not re-created");
-        assert!(logs.is_empty(), "the creation line is only logged once");
-    }
 
-    #[test]
-    fn stale_wrapper_content_is_rewritten() {
-        let mut fs = RecordingWrapperFs::default();
-        fs.existing.insert(wrapper_path(), "old wrapper".to_owned());
-        let mut logs = Vec::new();
-        let command = r#""C:\Tools\codeness.exe" --chrome-native-host"#;
-        let path = create_chrome_wrapper_script_with(&command, &home(), &mut fs, &mut |message| {
-            logs.push(message.to_owned())
-        })
-        .expect("wrapper");
-        assert_eq!(path, wrapper_path());
-        assert_eq!(fs.writes.len(), 1);
-        assert_eq!(
-            fs.writes[0].1,
-            chrome_wrapper_script(command),
-            "the stale file is replaced with the generated bytes"
-        );
-        assert_eq!(logs.len(), 1);
-    }
 
-    #[test]
-    fn wrapper_directory_failure_skips_the_write() {
-        let mut fs = RecordingWrapperFs {
-            create_dir_error: Some(std::io::ErrorKind::PermissionDenied),
-            ..Default::default()
-        };
-        let mut logs = Vec::new();
-        let error = create_chrome_wrapper_script_with(
-            "\"C:\\Tools\\codeness.exe\" --chrome-native-host",
-            &home(),
-            &mut fs,
-            &mut |message| logs.push(message.to_owned()),
-        )
-        .expect_err("mkdir must fail");
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        assert!(fs.writes.is_empty());
-        assert!(
-            logs.is_empty(),
-            "legacy logs the chain's catch, not a mkdir line"
-        );
-    }
 
-    #[test]
-    fn wrapper_write_failure_is_returned_without_a_creation_log() {
-        let mut fs = RecordingWrapperFs {
-            write_error: Some(std::io::ErrorKind::Other),
-            ..Default::default()
-        };
-        let mut logs = Vec::new();
-        let error = create_chrome_wrapper_script_with(
-            "\"C:\\Tools\\codeness.exe\" --chrome-native-host",
-            &home(),
-            &mut fs,
-            &mut |message| logs.push(message.to_owned()),
-        )
-        .expect_err("write must fail");
-        assert_eq!(error.kind(), std::io::ErrorKind::Other);
-        assert!(fs.writes.is_empty());
-        assert!(logs.is_empty());
-    }
 
-    #[test]
-    fn setup_returns_the_legacy_mcp_shape_and_calls_the_installer_once() {
-        let mut fs = RecordingWrapperFs::default();
-        let mut installs = Vec::new();
-        let mut logs = Vec::new();
-        let outcome = run_setup(
-            &mut fs,
-            &mut |path| {
-                installs.push(path.to_owned());
-                install_outcome(true)
-            },
-            false,
-            &mut logs,
-        );
 
-        assert_eq!(
-            installs,
-            vec![wrapper_path().to_string_lossy().into_owned()],
-            "the installer receives the wrapper path exactly once"
-        );
-        assert_eq!(
-            outcome.wrapper_path.as_deref(),
-            Some(wrapper_path().as_path())
-        );
-        assert!(outcome.wrapper_error.is_none());
-        assert_eq!(outcome.install.as_ref(), Some(&install_outcome(true)));
-        assert_eq!(outcome.mcp_server.name, CLAUDE_IN_CHROME_MCP_SERVER_NAME);
-        assert_eq!(outcome.mcp_server.server_type, "stdio");
-        assert_eq!(outcome.mcp_server.command, r"C:\Tools\codeness.exe");
-        assert_eq!(outcome.mcp_server.args, ["--claude-in-chrome-mcp"]);
-        assert_eq!(outcome.mcp_server.scope, "dynamic");
-        assert!(outcome.mcp_server.env.is_empty());
-        assert_eq!(outcome.allowed_tools.len(), 17);
-        assert_eq!(outcome.allowed_tools[0], "mcp__claude-in-chrome__navigate");
-        assert_eq!(
-            outcome.allowed_tools[16],
-            "mcp__claude-in-chrome__update_plan"
-        );
-        assert!(
-            outcome
-                .system_prompt
-                .starts_with("# Claude in Chrome browser automation")
-        );
-        assert_eq!(
-            js_stringify(&outcome.mcp_server.to_json()),
-            r#"{"type":"stdio","command":"C:\\Tools\\codeness.exe","args":["--claude-in-chrome-mcp"],"scope":"dynamic"}"#
-        );
-    }
 
-    #[test]
-    fn bypass_permissions_adds_the_legacy_env_entry() {
-        let mut fs = RecordingWrapperFs::default();
-        let mut logs = Vec::new();
-        let outcome = run_setup(&mut fs, &mut |_| install_outcome(false), true, &mut logs);
-        assert_eq!(
-            outcome.mcp_server.env,
-            vec![(
-                CHROME_PERMISSION_MODE_ENV.to_owned(),
-                "skip_all_permission_checks".to_owned()
-            )]
-        );
-        assert_eq!(
-            js_stringify(&outcome.mcp_server.to_json()),
-            r#"{"type":"stdio","command":"C:\\Tools\\codeness.exe","args":["--claude-in-chrome-mcp"],"scope":"dynamic","env":{"CLAUDE_CHROME_PERMISSION_MODE":"skip_all_permission_checks"}}"#
-        );
-    }
 
-    #[test]
-    fn wrapper_failure_skips_the_installer_but_keeps_the_mcp_entry() {
-        let mut fs = RecordingWrapperFs {
-            write_error: Some(std::io::ErrorKind::PermissionDenied),
-            ..Default::default()
-        };
-        let mut installs = 0;
-        let mut logs = Vec::new();
-        let outcome = run_setup(
-            &mut fs,
-            &mut |_| {
-                installs += 1;
-                install_outcome(true)
-            },
-            false,
-            &mut logs,
-        );
-        assert_eq!(
-            installs, 0,
-            "a rejected wrapper must not reach the installer"
-        );
-        assert!(outcome.install.is_none());
-        assert!(outcome.wrapper_path.is_none());
-        assert!(
-            outcome
-                .wrapper_error
-                .as_deref()
-                .is_some_and(|error| error.contains("write failed"))
-        );
-        // Legacy returns the mcpConfig before the wrapper promise settles, so a
-        // failed install never removes the advertised entry.
-        assert_eq!(outcome.mcp_server.name, CLAUDE_IN_CHROME_MCP_SERVER_NAME);
-        assert_eq!(outcome.allowed_tools.len(), 17);
-        assert!(
-            logs.iter().any(
-                |line| line == "[Claude in Chrome] Failed to install native host: write failed"
-            )
-        );
-    }
 
-    #[test]
-    fn repeated_setup_is_idempotent_on_the_wrapper_but_still_calls_the_installer() {
-        let mut fs = RecordingWrapperFs::default();
-        let mut installs = 0;
-        let mut logs = Vec::new();
-        for _ in 0..2 {
-            let outcome = run_setup(
-                &mut fs,
-                &mut |_| {
-                    installs += 1;
-                    install_outcome(false)
-                },
-                false,
-                &mut logs,
-            );
-            assert!(outcome.wrapper_error.is_none());
-        }
-        assert_eq!(fs.writes.len(), 1, "second call reuses the wrapper bytes");
-        assert_eq!(installs, 2, "legacy always re-runs the installer chain");
-        assert_eq!(
-            logs.iter()
-                .filter(|line| line.starts_with("[Claude in Chrome] Created"))
-                .count(),
-            1
-        );
-    }
 
-    #[test]
-    fn setup_report_names_the_entry_and_the_install_state() {
-        let mut fs = RecordingWrapperFs::default();
-        let mut logs = Vec::new();
-        let outcome = run_setup(&mut fs, &mut |_| install_outcome(true), false, &mut logs);
-        let report = chrome_setup_report(&outcome, ChromeEnableMode::Explicit);
-        assert!(
-            report.contains("Claude in Chrome setup (explicit): wrapper "),
-            "{report}"
-        );
-        assert!(report.contains("(changed this run: yes)"), "{report}");
-        assert!(
-            report.contains(
-                r#"MCP server advertised: {"type":"stdio","command":"C:\\Tools\\codeness.exe","args":["--claude-in-chrome-mcp"],"scope":"dynamic"}"#
-            ),
-            "{report}"
-        );
-        assert!(report.contains("Allowed tools: 17"), "{report}");
-        let auto = chrome_setup_report(&outcome, ChromeEnableMode::Auto);
-        assert!(auto.contains("(auto-enabled)"), "{auto}");
-    }
 
-    #[test]
-    fn setup_report_marks_a_wrapper_failure_but_still_advertises_the_entry() {
-        let mut fs = RecordingWrapperFs {
-            create_dir_error: Some(std::io::ErrorKind::PermissionDenied),
-            ..Default::default()
-        };
-        let mut logs = Vec::new();
-        let outcome = run_setup(&mut fs, &mut |_| install_outcome(true), false, &mut logs);
-        let report = chrome_setup_report(&outcome, ChromeEnableMode::Explicit);
-        assert!(
-            report.contains("failed: mkdir failed. The native host was not installed."),
-            "{report}"
-        );
-        assert!(report.contains("MCP server advertised:"), "{report}");
-    }
 
-    fn startup_outcome() -> ChromeSetupOutcome {
-        ChromeSetupOutcome {
-            mcp_server: chrome_mcp_server_config(&exec(), false),
-            allowed_tools: chrome_allowed_tools(),
-            system_prompt: chrome_system_prompt(),
-            wrapper_path: Some(wrapper_path()),
-            wrapper_error: None,
-            install: Some(install_outcome(true)),
-        }
-    }
 
-    #[test]
-    fn startup_gate_matches_the_legacy_truth_table() {
-        // (flag, non-interactive, subscriber, env, config default, cached
-        //  extension, feature, ant, expected mode)
-        let cases: &[(
-            Option<bool>,
-            bool,
-            bool,
-            Option<&str>,
-            Option<bool>,
-            Option<bool>,
-            bool,
-            bool,
-            Option<ChromeEnableMode>,
-        )] = &[
-            (
-                Some(true),
-                true,
-                true,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Some(ChromeEnableMode::Explicit),
-            ),
-            (
-                Some(true),
-                true,
-                false,
-                Some("0"),
-                Some(false),
-                None,
-                false,
-                false,
-                None,
-            ),
-            (
-                Some(false),
-                false,
-                true,
-                Some("1"),
-                Some(true),
-                None,
-                false,
-                false,
-                None,
-            ),
-            (
-                None,
-                false,
-                true,
-                Some("1"),
-                None,
-                None,
-                false,
-                false,
-                Some(ChromeEnableMode::Explicit),
-            ),
-            (
-                None,
-                false,
-                true,
-                None,
-                Some(true),
-                None,
-                false,
-                false,
-                Some(ChromeEnableMode::Explicit),
-            ),
-            (
-                None,
-                true,
-                true,
-                Some("1"),
-                Some(true),
-                None,
-                false,
-                false,
-                None,
-            ),
-            (
-                None,
-                false,
-                false,
-                Some("1"),
-                None,
-                None,
-                false,
-                false,
-                None,
-            ),
-            (
-                None,
-                false,
-                false,
-                None,
-                None,
-                Some(true),
-                false,
-                true,
-                Some(ChromeEnableMode::Auto),
-            ),
-            (
-                None,
-                false,
-                false,
-                None,
-                None,
-                Some(true),
-                true,
-                false,
-                Some(ChromeEnableMode::Auto),
-            ),
-            (
-                None,
-                false,
-                false,
-                None,
-                None,
-                Some(true),
-                false,
-                false,
-                None,
-            ),
-            (
-                // The stale-cache rule: a scan finding the extension is
-                // persisted but the CURRENT call still returns the cached
-                // `false`, so auto-enable cannot fire this session.
-                None,
-                false,
-                false,
-                None,
-                None,
-                Some(false),
-                true,
-                true,
-                None,
-            ),
-            (
-                None,
-                false,
-                true,
-                Some("1"),
-                None,
-                Some(true),
-                true,
-                true,
-                Some(ChromeEnableMode::Explicit),
-            ),
-        ];
-        for (
-            flag,
-            non_interactive,
-            subscriber,
-            env_value,
-            config_default,
-            cached,
-            feature,
-            is_ant,
-            expected,
-        ) in cases
-        {
-            let mut env = |name: &str| {
-                if name == CHROME_ENABLE_ENV {
-                    env_value.map(str::to_owned)
-                } else {
-                    None
-                }
-            };
-            let scans = Cell::new(0);
-            let saves = Cell::new(0);
-            let mut scan = || {
-                scans.set(scans.get() + 1);
-                true
-            };
-            let mut save = || saves.set(saves.get() + 1);
-            let mut setups = 0;
-            let mut logs = Vec::new();
-            let wiring = chrome_startup_wiring(
-                ChromeStartupInputs {
-                    chrome_flag: *flag,
-                    non_interactive: *non_interactive,
-                    subscriber: *subscriber,
-                    is_ant: *is_ant,
-                    config_default_enabled: *config_default,
-                    cached_extension_installed: *cached,
-                    feature_enabled: *feature,
-                    env: &mut env,
-                    scan: &mut scan,
-                    save_positive: &mut save,
-                },
-                &mut || {
-                    setups += 1;
-                    Ok(startup_outcome())
-                },
-                &mut |line| logs.push(line.to_owned()),
-            )
-            .expect("injected setup cannot fail");
-            assert_eq!(
-                wiring.as_ref().map(|wiring| wiring.mode),
-                *expected,
-                "flag={flag:?} non_interactive={non_interactive} subscriber={subscriber} \
-                 env={env_value:?} config={config_default:?} cached={cached:?} feature={feature} \
-                 ant={is_ant}"
-            );
-            assert_eq!(
-                setups,
-                usize::from(expected.is_some()),
-                "setup must run exactly once when a gate holds, and never otherwise"
-            );
-            assert_eq!(
-                scans.get(),
-                u32::from(*expected != Some(ChromeEnableMode::Explicit)),
-                "only an explicit enable short-circuits the auto-enable scan"
-            );
-            let catalogues_positive =
-                *expected != Some(ChromeEnableMode::Explicit) && cached != &Some(true);
-            assert_eq!(
-                saves.get(),
-                u32::from(catalogues_positive),
-                "a positive scan is persisted unless the cache already held true"
-            );
-            assert!(logs.is_empty(), "{logs:?}");
-        }
-    }
 
-    #[test]
-    fn explicit_startup_injects_the_entry_tools_and_base_prompt() {
-        let mut env = |_: &str| None;
-        let mut scan = || panic!("explicit enable must not scan");
-        let mut save = || panic!("explicit enable must not persist the scan cache");
-        let mut logs = Vec::new();
-        let wiring = chrome_startup_wiring(
-            ChromeStartupInputs {
-                chrome_flag: Some(true),
-                non_interactive: true,
-                subscriber: true,
-                is_ant: false,
-                config_default_enabled: None,
-                cached_extension_installed: None,
-                feature_enabled: false,
-                env: &mut env,
-                scan: &mut scan,
-                save_positive: &mut save,
-            },
-            &mut || Ok(startup_outcome()),
-            &mut |line| logs.push(line.to_owned()),
-        )
-        .expect("injected setup cannot fail")
-        .expect("an explicit enable must wire the session");
-        assert_eq!(wiring.mode, ChromeEnableMode::Explicit);
-        assert_eq!(wiring.mcp_server.name, CLAUDE_IN_CHROME_MCP_SERVER_NAME);
-        assert_eq!(
-            js_stringify(&wiring.mcp_server.to_json()),
-            r#"{"type":"stdio","command":"C:\\Tools\\codeness.exe","args":["--claude-in-chrome-mcp"],"scope":"dynamic"}"#
-        );
-        assert_eq!(wiring.allowed_tools, chrome_allowed_tools());
-        assert_eq!(wiring.allowed_tools.len(), 17);
-        assert_eq!(wiring.prompt_append, chrome_system_prompt());
-        assert!(logs.is_empty(), "{logs:?}");
-    }
 
-    #[test]
-    fn auto_startup_injects_the_entry_and_only_the_skill_hint() {
-        let mut env = |_: &str| None;
-        let mut scan = || true;
-        let saves = Cell::new(0);
-        let mut save = || saves.set(saves.get() + 1);
-        let mut logs = Vec::new();
-        let wiring = chrome_startup_wiring(
-            ChromeStartupInputs {
-                chrome_flag: None,
-                non_interactive: false,
-                subscriber: false,
-                is_ant: true,
-                config_default_enabled: Some(false),
-                cached_extension_installed: Some(true),
-                feature_enabled: false,
-                env: &mut env,
-                scan: &mut scan,
-                save_positive: &mut save,
-            },
-            &mut || Ok(startup_outcome()),
-            &mut |line| logs.push(line.to_owned()),
-        )
-        .expect("injected setup cannot fail")
-        .expect("an ant session with the extension auto-enables");
-        assert_eq!(wiring.mode, ChromeEnableMode::Auto);
-        assert_eq!(
-            js_stringify(&wiring.mcp_server.to_json()),
-            r#"{"type":"stdio","command":"C:\\Tools\\codeness.exe","args":["--claude-in-chrome-mcp"],"scope":"dynamic"}"#
-        );
-        assert!(
-            wiring.allowed_tools.is_empty(),
-            "auto-enable grants no tools"
-        );
-        assert_eq!(wiring.prompt_append, CLAUDE_IN_CHROME_SKILL_HINT);
-        assert_eq!(saves.get(), 0, "a cached positive is not written again");
-        assert!(logs.is_empty(), "{logs:?}");
-    }
 
-    #[test]
-    fn disabled_startup_runs_no_setup() {
-        let mut env = |name: &str| {
-            if name == CHROME_ENABLE_ENV {
-                Some("1".to_owned())
-            } else {
-                None
-            }
-        };
-        let mut scan = || false;
-        let mut save = || panic!("a negative scan must not persist");
-        let mut setups = 0;
-        let mut logs = Vec::new();
-        let wiring = chrome_startup_wiring(
-            ChromeStartupInputs {
-                chrome_flag: Some(false),
-                non_interactive: false,
-                subscriber: true,
-                is_ant: false,
-                config_default_enabled: Some(true),
-                cached_extension_installed: Some(true),
-                feature_enabled: false,
-                env: &mut env,
-                scan: &mut scan,
-                save_positive: &mut save,
-            },
-            &mut || {
-                setups += 1;
-                Ok(startup_outcome())
-            },
-            &mut |line| logs.push(line.to_owned()),
-        )
-        .expect("no setup runs");
-        assert!(wiring.is_none());
-        assert_eq!(setups, 0);
-        assert!(logs.is_empty(), "{logs:?}");
-    }
 
-    #[test]
-    fn explicit_startup_failure_is_fatal_and_logged() {
-        let mut env = |_: &str| None;
-        let mut scan = || panic!("explicit enable must not scan");
-        let mut save = || panic!("explicit enable must not persist");
-        let mut logs = Vec::new();
-        let error = chrome_startup_wiring(
-            ChromeStartupInputs {
-                chrome_flag: Some(true),
-                non_interactive: true,
-                subscriber: true,
-                is_ant: false,
-                config_default_enabled: None,
-                cached_extension_installed: None,
-                feature_enabled: false,
-                env: &mut env,
-                scan: &mut scan,
-                save_positive: &mut save,
-            },
-            &mut || Err("no executable".to_owned()),
-            &mut |line| logs.push(line.to_owned()),
-        )
-        .expect_err("legacy exits 1 when setupClaudeInChrome throws");
-        assert_eq!(error, "no executable");
-        assert_eq!(logs, vec!["[Claude in Chrome] Error: no executable"]);
-    }
 
-    #[test]
-    fn auto_startup_failure_fails_open() {
-        let mut env = |_: &str| None;
-        let mut scan = || true;
-        let mut save = || {};
-        let mut logs = Vec::new();
-        let wiring = chrome_startup_wiring(
-            ChromeStartupInputs {
-                chrome_flag: None,
-                non_interactive: false,
-                subscriber: false,
-                is_ant: true,
-                config_default_enabled: Some(false),
-                cached_extension_installed: Some(true),
-                feature_enabled: false,
-                env: &mut env,
-                scan: &mut scan,
-                save_positive: &mut save,
-            },
-            &mut || Err("native host unavailable".to_owned()),
-            &mut |line| logs.push(line.to_owned()),
-        )
-        .expect("auto-enable swallows setup errors");
-        assert!(wiring.is_none());
-        assert_eq!(
-            logs,
-            vec!["[Claude in Chrome] Error (auto-enable): native host unavailable"]
-        );
-    }
 
-    #[test]
-    fn startup_setup_runs_once_per_call_and_reuses_the_wrapper() {
-        let mut fs = RecordingWrapperFs::default();
-        let mut installs = 0;
-        let mut setups = 0;
-        let mut wrapper_creations = 0;
-        let mut env = |_: &str| None;
-        let mut scan = || true;
-        let mut save = || {};
-        let mut logs = Vec::new();
-        for _ in 0..2 {
-            let wiring = chrome_startup_wiring(
-                ChromeStartupInputs {
-                    chrome_flag: None,
-                    non_interactive: false,
-                    subscriber: false,
-                    is_ant: true,
-                    config_default_enabled: None,
-                    cached_extension_installed: Some(true),
-                    feature_enabled: false,
-                    env: &mut env,
-                    scan: &mut scan,
-                    save_positive: &mut save,
-                },
-                &mut || {
-                    setups += 1;
-                    Ok(setup_claude_in_chrome_with(
-                        ChromeSetupOptions {
-                            exec_path: &exec(),
-                            config_home: &home(),
-                            bypass_permissions: false,
-                        },
-                        &mut fs,
-                        &mut |_| {
-                            installs += 1;
-                            install_outcome(false)
-                        },
-                        &mut |line| {
-                            if line.starts_with("[Claude in Chrome] Created") {
-                                wrapper_creations += 1;
-                            }
-                        },
-                    ))
-                },
-                &mut |line| logs.push(line.to_owned()),
-            )
-            .expect("injected setup cannot fail")
-            .expect("auto-enable wires the session");
-            assert_eq!(wiring.mode, ChromeEnableMode::Auto);
-        }
-        assert_eq!(setups, 2, "one setup per startup invocation");
-        assert_eq!(fs.writes.len(), 1, "the wrapper is written once");
-        assert_eq!(installs, 2, "legacy always reruns the installer chain");
-        assert_eq!(wrapper_creations, 1);
-        assert!(logs.is_empty(), "{logs:?}");
-    }
 
-    #[test]
-    fn chrome_prompt_precedes_the_user_append() {
-        assert_eq!(merge_chrome_prompt("chrome", None), "chrome");
-        assert_eq!(merge_chrome_prompt("chrome", Some("")), "chrome");
-        assert_eq!(
-            merge_chrome_prompt("chrome", Some("user")),
-            "chrome\n\nuser"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

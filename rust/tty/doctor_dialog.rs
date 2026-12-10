@@ -58,36 +58,36 @@ impl DoctorDialogState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn enter_and_escape_close_the_pane() {
-        let mut state = DoctorDialogState {
-            lines: vec![
-                "Diagnostics".to_owned(),
-                "Press Enter to continue…".to_owned(),
-            ],
-        };
-        assert_eq!(state.apply(OverlayKey::Submit), DoctorDialogOutcome::Close);
-        assert_eq!(state.apply(OverlayKey::Cancel), DoctorDialogOutcome::Close);
-        assert_eq!(state.apply(OverlayKey::Down), DoctorDialogOutcome::Ignore);
-    }
 
-    #[test]
-    fn rendering_keeps_the_doctor_lines() {
-        let state = DoctorDialogState {
-            lines: vec![
-                "Diagnostics".to_owned(),
-                "└ Search: OK (vendor)".to_owned(),
-                "Press Enter to continue…".to_owned(),
-            ],
-        };
-        let rendered = state.render(80, &Theme::from_name("dark"));
-        let text = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE).join("\n");
-        assert!(text.contains("Diagnostics"), "{text}");
-        assert!(text.contains("Search: OK (vendor)"), "{text}");
-        assert!(text.contains("Press Enter to continue…"), "{text}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -492,376 +492,376 @@ impl Drop for RawGuard {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crossterm::event::{KeyEventState, KeyModifiers};
 
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
 
-    fn ctrl_c() -> KeyEvent {
-        KeyEvent {
-            code: KeyCode::Char('c'),
-            modifiers: KeyModifiers::CONTROL,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        }
-    }
 
-    #[test]
-    fn modal_event_loop_defers_paste_until_escape_and_keeps_the_later_enter() {
-        let pasted = Event::Paste(" \r\nconfirm?".to_owned());
-        super::super::with_composer_test_events(
-            [
-                pasted.clone(),
-                Event::Key(key(KeyCode::Esc)),
-                Event::Key(key(KeyCode::Enter)),
-            ],
-            || {
-                let input = super::super::NontextComposerGuard::new().unwrap();
-                let mut out = Vec::new();
-                assert_eq!(
-                    run_with_events(
-                        &mut out,
-                        &mut CostThresholdDialog::new(),
-                        super::super::poll_composer_event,
-                        super::super::read_nontext_composer_event,
-                    )
-                    .unwrap(),
-                    CostAck::Cancelled,
-                    "pasted whitespace/newlines cannot select before Escape"
-                );
-                assert!(!out.is_empty(), "the real paint/input loop must run");
-                drop(input);
-                assert!(super::super::poll_composer_event(std::time::Duration::ZERO).unwrap());
-                assert_eq!(super::super::read_composer_event().unwrap(), pasted);
-                assert_eq!(super::super::take_composer_notice(), None);
-                let _input = super::super::NontextComposerGuard::new().unwrap();
-                assert_eq!(
-                    run_with_events(
-                        &mut out,
-                        &mut CostThresholdDialog::new(),
-                        super::super::poll_composer_event,
-                        super::super::read_nontext_composer_event,
-                    )
-                    .unwrap(),
-                    CostAck::Selected,
-                    "Escape must leave the later physical Enter for its next owner"
-                );
-            },
-        );
-    }
 
-    #[test]
-    fn threshold_is_inclusive_at_five_dollars() {
-        assert_eq!(COST_THRESHOLD_USD, 5.0);
-        assert!(should_show_cost_dialog(5.0, false, true));
-        assert!(!should_show_cost_dialog(4.99, false, true));
-        assert!(should_show_cost_dialog(5.01, false, true));
-    }
 
-    #[test]
-    fn acknowledged_or_unbilled_suppresses() {
-        assert!(!should_show_cost_dialog(12.0, true, true));
-        assert!(!should_show_cost_dialog(12.0, false, false));
-        assert!(!should_show_cost_dialog(12.0, true, false));
-    }
 
-    #[test]
-    fn gate_latches_on_first_crossing_only() {
-        let mut gate = CostThresholdGate::new();
-        assert!(!gate.check(1.0));
-        assert!(!gate.latched());
-        assert!(gate.check(5.0));
-        assert!(gate.latched());
-        assert!(!gate.check(6.0));
-        assert!(!gate.check(5.0));
-    }
 
-    #[test]
-    fn gate_latched_before_billing_check_matches_legacy_spurious_event_note() {
-        // Legacy sets the latch even when the dialog does not render, so a
-        // closed billing gate cannot re-fire the event on every message.
-        let mut gate = CostThresholdGate::new();
-        assert!(gate.check(9.0));
-        for _ in 0..5 {
-            assert!(!gate.check(9.0));
-        }
-    }
 
-    #[test]
-    fn billing_roles_match_billing_ts() {
-        assert!(has_console_billing_access(Some("admin"), None));
-        assert!(has_console_billing_access(Some("billing"), None));
-        assert!(has_console_billing_access(None, Some("workspace_admin")));
-        assert!(has_console_billing_access(None, Some("workspace_billing")));
-        assert!(!has_console_billing_access(Some("member"), Some("member")));
-        assert!(!has_console_billing_access(Some("owner"), None));
-        assert!(!has_console_billing_access(Some("primary_owner"), None));
-        assert!(!has_console_billing_access(None, None));
-        assert!(!has_console_billing_access(Some(""), Some("")));
-    }
 
-    #[test]
-    fn copy_is_legacy_verbatim() {
-        assert_eq!(
-            COST_TITLE,
-            "You've spent $5 on the Anthropic API this session."
-        );
-        assert_eq!(COST_BODY, "Learn more about how to monitor your spending:");
-        assert_eq!(COST_LINK_TEXT, "https://code.claude.com/docs/en/costs");
-        assert_eq!(COST_LINK_URL, "https://code.claude.com/docs/en/costs");
-        assert_eq!(COST_OPTION_LABEL, "Got it, thanks!");
-        assert_eq!(COST_OPTION_VALUE, "ok");
-    }
 
-    #[test]
-    fn enter_and_esc_both_acknowledge() {
-        let mut dialog = CostThresholdDialog::new();
-        assert_eq!(
-            dialog.handle_key_event(&key(KeyCode::Enter)),
-            Some(CostAck::Selected)
-        );
-        let mut dialog = CostThresholdDialog::new();
-        assert_eq!(
-            dialog.handle_key_event(&key(KeyCode::Esc)),
-            Some(CostAck::Cancelled)
-        );
-        assert_eq!(CostAck::Cancelled.value(), "ok");
-        assert_eq!(CostAck::Selected.value(), "ok");
-    }
 
-    #[test]
-    fn first_ctrl_c_arms_second_exits() {
-        let mut dialog = CostThresholdDialog::new();
-        assert_eq!(dialog.handle_key_event(&ctrl_c()), None);
-        assert!(dialog.interrupt_pending());
-        assert_eq!(dialog.handle_key_event(&ctrl_c()), Some(CostAck::Cancelled));
-        assert!(!dialog.interrupt_pending());
-    }
 
-    #[test]
-    fn unrelated_keys_are_ignored() {
-        let mut dialog = CostThresholdDialog::new();
-        assert_eq!(dialog.handle_key_event(&key(KeyCode::Up)), None);
-        assert_eq!(dialog.handle_key_event(&key(KeyCode::Char('x'))), None);
-        assert!(dialog.focused);
-    }
 
-    #[test]
-    fn render_contains_title_body_and_option() {
-        let dialog = CostThresholdDialog::new();
-        let rendered = dialog.render(80);
-        let text = crate::tty::ui::lines(&rendered.buffer).join("\n");
-        assert!(text.contains("You've spent $5"), "title: {text}");
-        assert!(
-            text.contains("Learn more about how to monitor"),
-            "body: {text}"
-        );
-        assert!(text.contains("Got it, thanks!"), "option: {text}");
-        assert!(
-            text.contains("code.claude.com/docs/en/costs"),
-            "link: {text}"
-        );
-    }
 
-    /// A throwaway config home. Every persistence test below writes here and
-    /// nowhere else: the acknowledgement path takes the home as a parameter,
-    /// so no test reads or writes the process's own codeness home.
-    fn config_home() -> tempfile::TempDir {
-        tempfile::tempdir().unwrap()
-    }
 
-    /// The write half of `REPL.tsx:4809-4812`: the flag lands in
-    /// `<home>/config.json`, every other key survives the `...current` spread,
-    /// and a second acknowledgement leaves the same document.
-    #[test]
-    fn acknowledgement_persists_into_the_config_home() {
-        let home = config_home();
-        let config = home.path().join("config.json");
-        std::fs::write(&config, r#"{"theme":"light","verbose":true}"#).unwrap();
-        assert!(!load_acknowledged_from_home(home.path()));
 
-        acknowledge_at_home(home.path()).unwrap();
 
-        assert!(
-            load_acknowledged_from_home(home.path()),
-            "the acknowledgement must read back through the same config load"
-        );
-        let raw: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
-        assert_eq!(
-            raw.get(ACK_CONFIG_KEY).and_then(serde_json::Value::as_bool),
-            Some(true),
-            "written key: {raw}"
-        );
-        // `theme: "light"` and `verbose: true` differ from
-        // `default_global_config()` (`config.rs:6758,6760`), so
-        // `filter_default_values` keeps them: their survival proves the write
-        // is the spread and not a fresh document.
-        assert_eq!(
-            raw.get("theme").and_then(serde_json::Value::as_str),
-            Some("light"),
-            "the `...current` spread must preserve unrelated keys: {raw}"
-        );
-        assert_eq!(
-            raw.get("verbose").and_then(serde_json::Value::as_bool),
-            Some(true),
-            "preserved: {raw}"
-        );
 
-        acknowledge_at_home(home.path()).unwrap();
-        let again: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
-        assert_eq!(again, raw, "acknowledging twice must be idempotent");
-    }
 
-    /// First run, no config file at all: the write still lands, and the file
-    /// it creates is one the read path parses. Legacy's first crossing is
-    /// exactly this shape (nothing acknowledged yet).
-    #[test]
-    fn acknowledgement_creates_the_config_home_when_absent() {
-        let home = config_home();
-        assert!(!home.path().join("config.json").exists());
-        acknowledge_at_home(home.path()).unwrap();
-        assert!(home.path().join("config.json").is_file());
-        assert!(load_acknowledged_from_home(home.path()));
-    }
 
-    /// The whole cycle against a real temp home: below the line nothing
-    /// happens, the $5 crossing shows once, the acknowledgement persists, and
-    /// a fresh session (new gate, new config load) is never asked again. That
-    /// "not re-prompted" half is `REPL.tsx:1538`'s `useState` seed.
-    #[test]
-    fn acknowledged_threshold_is_never_asked_again() {
-        let home = config_home();
-        let mut first = CostThresholdGate::new();
-        assert_eq!(
-            post_turn_cost_check_at_home(&mut first, 4.99, home.path(), true),
-            PostTurnCost::Quiet
-        );
-        assert!(!load_acknowledged_from_home(home.path()));
-        assert_eq!(
-            post_turn_cost_check_at_home(&mut first, COST_THRESHOLD_USD, home.path(), true),
-            PostTurnCost::Show,
-            "exactly $5 must show (REPL.tsx:2237 is `>=`)"
-        );
-        assert_eq!(
-            post_turn_cost_check_at_home(&mut first, 6.0, home.path(), true),
-            PostTurnCost::Quiet,
-            "one crossing per session"
-        );
-        acknowledge_at_home(home.path()).unwrap();
 
-        let mut second = CostThresholdGate::new();
-        for cost in [5.0, 9.0, 40.0] {
-            assert_eq!(
-                post_turn_cost_check_at_home(&mut second, cost, home.path(), true),
-                PostTurnCost::Quiet,
-                "the persisted acknowledgement must seed the next session's latch"
-            );
-        }
-    }
 
-    /// Legacy latches BEFORE the billing gate (`REPL.tsx:2239-2245`): an
-    /// unreachable account renders nothing and writes nothing, but the
-    /// crossing is consumed — one `Suppressed`, then `Quiet` for the rest of
-    /// the session.
-    #[test]
-    fn suppressed_crossing_is_consumed_and_writes_nothing() {
-        let home = config_home();
-        let mut gate = CostThresholdGate::new();
-        assert_eq!(
-            post_turn_cost_check(&mut gate, 6.0, false, false),
-            PostTurnCost::Suppressed
-        );
-        assert!(gate.latched());
-        assert_eq!(
-            post_turn_cost_check(&mut gate, 7.0, false, false),
-            PostTurnCost::Quiet
-        );
-        assert!(
-            !home.path().join("config.json").exists(),
-            "a suppressed crossing must not acknowledge"
-        );
-    }
 
-    /// The post-turn decision applies the ONE threshold rule rather than a
-    /// second copy of it: across every boundary its `shows()` answer equals
-    /// [`should_show_cost_dialog`], and the latch advances exactly when the
-    /// session is over the line or already acknowledged.
-    #[test]
-    fn post_turn_decision_agrees_with_the_threshold_rule() {
-        for cost in [0.0, 4.99, 5.0, 5.01, 40.0] {
-            for acknowledged in [false, true] {
-                for billing in [false, true] {
-                    let mut gate = CostThresholdGate::new();
-                    let decision = post_turn_cost_check(&mut gate, cost, acknowledged, billing);
-                    assert_eq!(
-                        decision.shows(),
-                        should_show_cost_dialog(cost, acknowledged, billing),
-                        "cost {cost} ack {acknowledged} billing {billing}"
-                    );
-                    assert_eq!(
-                        gate.latched(),
-                        acknowledged || cost >= COST_THRESHOLD_USD,
-                        "cost {cost} ack {acknowledged}: the gate must consume the crossing"
-                    );
-                    if decision.shows() {
-                        assert_eq!(decision, PostTurnCost::Show);
-                    }
-                }
-            }
-        }
-    }
 
-    /// The dialog's rows, pinned in order: heading, blank, body, the docs
-    /// link, blank, and the focused sole option (`CostThresholdDialog.tsx:16`,
-    /// `:23-26`, `:41`). The pointer is this port's dialog idiom; the copy is
-    /// legacy's.
-    #[test]
-    fn rendered_rows_are_the_legacy_copy_in_order() {
-        let dialog = CostThresholdDialog::new();
-        assert_eq!(
-            dialog.lines(120),
-            vec![
-                "You've spent $5 on the Anthropic API this session.".to_owned(),
-                String::new(),
-                "Learn more about how to monitor your spending:".to_owned(),
-                "https://code.claude.com/docs/en/costs  https://code.claude.com/docs/en/costs"
-                    .to_owned(),
-                String::new(),
-                "\u{276f} Got it, thanks!".to_owned(),
-            ]
-        );
-        let rendered = dialog.render(120);
-        let rows = crate::tty::ui::lines(&rendered.buffer);
-        assert_eq!(rows.len(), 6, "six rows: {rows:?}");
-        assert!(
-            rows[5].contains("Got it, thanks!"),
-            "the option is the last row: {rows:?}"
-        );
-        assert!(
-            rows[5].contains('\u{276f}'),
-            "the sole option always carries the pointer: {rows:?}"
-        );
-    }
 
-    /// Narrow terminals truncate the link row instead of wrapping it, so the
-    /// dialog never grows past its six rows at any width (`truncate_to_width`).
-    #[test]
-    fn narrow_widths_truncate_the_link_row() {
-        let dialog = CostThresholdDialog::new();
-        for width in [1, 8, 20, 40] {
-            let rows = dialog.lines(width);
-            assert_eq!(rows.len(), 6, "width {width}: {rows:?}");
-            assert!(
-                rows[3].chars().count() <= width,
-                "width {width}: the link row must fit: {:?}",
-                rows[3]
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

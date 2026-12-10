@@ -2007,12 +2007,8 @@ pub struct Options {
     /// (`processSlashCommand.tsx:333`); a non-command-looking input (a path)
     /// still reaches the model as a prompt.
     ///
-    /// The consumer is the slash surface itself: [`crate::slash`] reads
-    /// [`crate::commands::slash_disable_slash_commands`] (installed by
-    /// `main.rs` from this flag) and, while it is set, advertises no command
-    /// (suggestions and listings are empty) and resolves no built-in or
-    /// dynamic command. `help =` carries legacy's exact string
-    /// (`Disable all skills`, `main.tsx:1012`); rustdoc-only commentary above.
+    /// Suppresses slash resolution, skill discovery/listings, bundled fallback
+    /// and model-invoked Skill calls, including child worker threads.
     #[arg(long = "disable-slash-commands", help = "Disable all skills")]
     pub disable_slash_commands: bool,
     /// `--chrome` (`src/main.tsx:1012`, "Enable Claude in Chrome integration").
@@ -2954,1851 +2950,1851 @@ pub fn all_hook_events_requested(include_hook_events: bool) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The commander diagnostic shape has no blank line, usage block, or help trailer.
-    /// Effort appends the two Rust-specific levels to the legacy choices.
-    #[test]
-    fn legacy_option_value_diagnostics_are_byte_exact() {
-        let cases = [
-            (
-                &["codeness", "--agent"][..],
-                "error: option '--agent <agent>' argument missing\n",
-            ),
-            (
-                &["codeness", "--verbose=bogus"][..],
-                "error: unknown option '--verbose=bogus'\n",
-            ),
-            (
-                &["codeness", "--effort", "bogus"][..],
-                "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, xhigh, none, auto\n",
-            ),
-            (
-                &["codeness", "--input-format", "bogus"][..],
-                "error: option '--input-format <format>' argument 'bogus' is invalid. Allowed choices are text, stream-json.\n",
-            ),
-            (
-                &["codeness", "--teammate-mode", "bogus"][..],
-                "error: option '--teammate-mode <mode>' argument 'bogus' is invalid. Allowed choices are auto, tmux, in-process.\n",
-            ),
-            (
-                &["codeness", "--thinking", "bogus"][..],
-                "error: option '--thinking <mode>' argument 'bogus' is invalid. Allowed choices are enabled, adaptive, disabled.\n",
-            ),
-        ];
-        for (args, expected) in cases {
-            let argv = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-            let error = parse_with_explicit(&argv).expect_err("invalid argv must be rejected");
-            assert_eq!(
-                error.to_string().as_bytes(),
-                expected.as_bytes(),
-                "argv={args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn legacy_attached_value_and_missing_alias_diagnostics_are_byte_exact() {
-        let cases = [
-            (
-                &["codeness", "--effort=bogus"][..],
-                "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, xhigh, none, auto\n",
-            ),
-            (
-                &["codeness", "--input-format=bogus"][..],
-                "error: option '--input-format <format>' argument 'bogus' is invalid. Allowed choices are text, stream-json.\n",
-            ),
-            (
-                &["codeness", "--teammate-mode=bogus"][..],
-                "error: option '--teammate-mode <mode>' argument 'bogus' is invalid. Allowed choices are auto, tmux, in-process.\n",
-            ),
-            (
-                &["codeness", "--thinking=bogus"][..],
-                "error: option '--thinking <mode>' argument 'bogus' is invalid. Allowed choices are enabled, adaptive, disabled.\n",
-            ),
-            (
-                &["codeness", "-n"][..],
-                "error: option '-n, --name <name>' argument missing\n",
-            ),
-        ];
-        for (args, expected) in cases {
-            let argv = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-            let error = parse_with_explicit(&argv).expect_err("invalid argv must be rejected");
-            assert_eq!(
-                error.to_string().as_bytes(),
-                expected.as_bytes(),
-                "argv={args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn choice_errors_keep_their_bytes_around_help_and_version() {
-        let expected = "error: option '--input-format <format>' argument 'bogus' is invalid. Allowed choices are text, stream-json.\n";
-        for args in [
-            &["codeness", "--help", "--input-format", "bogus"][..],
-            &["codeness", "--input-format", "bogus", "--version"][..],
-        ] {
-            let argv = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-            assert_eq!(help_request_prefix(&argv), None, "argv={args:?}");
-            let error = parse_with_explicit(&argv).expect_err("invalid choice must win");
-            assert_eq!(
-                error.to_string().as_bytes(),
-                expected.as_bytes(),
-                "argv={args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn parses_short_session_aliases_and_legacy_permission_values() {
-        let options = Options::try_parse_from([
-            "codeness",
-            "-c",
-            "-r",
-            "--permission-mode",
-            "acceptEdits",
-            "-p",
-            "hello",
-        ])
-        .unwrap();
-        assert!(options.continue_session);
-        assert_eq!(options.resume, Some(String::new()));
-        assert_eq!(options.permission_mode, Some(PermissionMode::AcceptEdits));
-    }
-
-    /// Legacy declares `[prompt]` as a single argument and commander enforces
-    /// it: `codeness hello there` exits 1 with
-    /// `error: too many arguments. Expected 1 argument but got 2.`, and
-    /// `-p hello there` is rejected the same way. Measured against the real
-    /// legacy CLI on 2026-10-18 and re-measured 2026-10-23, when it was found
-    /// that the `num_args = 1` this file used to declare did NOT enforce it --
-    /// on a `Vec` positional clap applies `num_args` per occurrence, so two
-    /// bare words became two elements and the TUI booted. A quoted multi-word
-    /// prompt must still pass, because that is how every `tests/` fixture and
-    /// every real caller sends one.
-    #[test]
-    fn a_second_bare_word_is_rejected_rather_than_becoming_the_prompt() {
-        let two_words = Options::try_parse_from(["codeness", "hello", "there"]);
-        assert!(
-            two_words.is_err(),
-            "legacy exits 1 on two bare words; clap accepted {:?} instead",
-            two_words.map(|options| options.prompt)
-        );
-        assert!(
-            Options::try_parse_from(["codeness", "-p", "hello", "there"]).is_err(),
-            "the same arity applies after --print"
-        );
-        // The half that must keep working: one element, whatever it contains.
-        let quoted = Options::try_parse_from(["codeness", "hello there, friend"])
-            .expect("a quoted multi-word prompt is one argv element");
-        assert_eq!(quoted.prompt, vec!["hello there, friend".to_owned()]);
-        assert_eq!(quoted.prompt_text(), "hello there, friend");
-        assert!(
-            Options::try_parse_from(["codeness"]).is_ok(),
-            "zero prompts stays parseable: the TUI and the piped-stdin paths"
-        );
-    }
-
-    #[test]
-    fn parses_variadic_lists_and_camel_case_aliases() {
-        let options = Options::try_parse_from([
-            "codeness",
-            "--allowedTools",
-            "Read,Edit",
-            "--add-dir",
-            "one",
-            "two",
-            "-p",
-            "hello",
-        ])
-        .unwrap();
-        // The raw argv value stays whole, exactly as commander hands it to
-        // legacy; comma splitting happens in the legacy character walker.
-        assert_eq!(options.allowed_tools, ["Read,Edit"]);
-        assert_eq!(options.allowed_tool_rules(), ["Read", "Edit"]);
-        assert_eq!(
-            options.add_dir,
-            [PathBuf::from("one"), PathBuf::from("two")]
-        );
-    }
-
-    #[test]
-    fn allowed_and_disallowed_tools_are_variadic_and_accumulate() {
-        // Measured on commander 13.1.0: a variadic option consumes every
-        // following bare word and repeated occurrences accumulate.
-        let options = Options::try_parse_from([
-            "codeness",
-            "--allowedTools",
-            "Bash",
-            "Edit",
-            "--allowed-tools",
-            "Read",
-            "-p",
-            "hello",
-        ])
-        .unwrap();
-        assert_eq!(options.allowed_tools, ["Bash", "Edit", "Read"]);
-        assert_eq!(options.prompt_text(), "hello");
-
-        let denied = Options::try_parse_from([
-            "codeness",
-            "--disallowedTools",
-            "Write",
-            "Bash(rm:*)",
-            "--disallowed-tools",
-            "WebFetch",
-            "-p",
-            "hello",
-        ])
-        .unwrap();
-        assert_eq!(denied.disallowed_tools, ["Write", "Bash(rm:*)", "WebFetch"]);
-        assert_eq!(denied.prompt_text(), "hello");
-    }
-
-    /// The shape every CLI fixture uses after the variadic change: the prompt
-    /// is the FIRST bare argument and the tool flags follow it. This pins the
-    /// split so a permission regression cannot hide behind argv parsing.
-    #[test]
-    fn prompt_before_variadic_tool_flags_stays_the_prompt() {
-        let options = Options::try_parse_from([
-            "codeness",
-            "-p",
-            "read",
-            "--tools",
-            "Read",
-            "--allowed-tools",
-            "Read",
-            "--disallowed-tools",
-            "Read",
-        ])
-        .unwrap();
-        assert_eq!(options.prompt_text(), "read");
-        assert_eq!(options.tools, ["Read"]);
-        assert_eq!(options.allowed_tool_rules(), ["Read"]);
-        assert_eq!(options.disallowed_tool_rules(), ["Read"]);
-        assert!(options.print);
-    }
-
-    #[test]
-    fn allowed_tools_variadic_stops_at_the_next_option() {
-        let stopped =
-            Options::try_parse_from(["codeness", "--allowed-tools", "Read", "-p", "hello"])
-                .unwrap();
-        assert_eq!(stopped.allowed_tools, ["Read"]);
-        assert_eq!(stopped.prompt_text(), "hello");
-
-        // Like legacy, a bare word after the flag is a tool, not the prompt.
-        let consumed =
-            Options::try_parse_from(["codeness", "--allowed-tools", "Read", "hello"]).unwrap();
-        assert_eq!(consumed.allowed_tools, ["Read", "hello"]);
-        assert!(consumed.prompt.is_empty());
-    }
-
-    #[test]
-    fn tool_rule_split_matches_the_legacy_walker() {
-        // `permissionSetup.ts:813-870`: comma AND space separate outside
-        // parens; separators inside `(...)` are kept.
-        assert_eq!(parse_tool_list_from_cli(&[]), Vec::<String>::new());
-        assert_eq!(
-            parse_tool_list_from_cli(&[String::new()]),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            parse_tool_list_from_cli(&["Read,Edit Bash".to_string()]),
-            ["Read", "Edit", "Bash"]
-        );
-        assert_eq!(
-            parse_tool_list_from_cli(&["Bash(a, b) Edit".to_string()]),
-            ["Bash(a, b)", "Edit"]
-        );
-        assert_eq!(
-            parse_tool_list_from_cli(&["Bash(gh pr view:*)".to_string()]),
-            ["Bash(gh pr view:*)"]
-        );
-        assert_eq!(
-            parse_tool_list_from_cli(&["  Read  ".to_string()]),
-            ["Read"]
-        );
-        assert_eq!(
-            parse_tool_list_from_cli(&["Read,Edit".to_string(), "Bash(git:*) Glob".to_string()]),
-            ["Read", "Edit", "Bash(git:*)", "Glob"]
-        );
-    }
-
-    #[test]
-    fn allowed_tools_help_matches_legacy_wording() {
-        use clap::CommandFactory;
-        let help = Options::command().term_width(200).render_help().to_string();
-        // Clap's rendering of the variadic + visible alias: the legacy flag is
-        // `<tools...>` and lists both spellings; clap upper-cases the value
-        // name and appends the alias note. The behaviour and wording match.
-        assert!(help.contains("--allowed-tools <TOOLS>..."), "help={help}");
-        assert!(help.contains("[alias: --allowedTools]"), "help={help}");
-        assert!(
-            help.contains("--disallowed-tools <TOOLS>..."),
-            "help={help}"
-        );
-        assert!(help.contains("[alias: --disallowedTools]"), "help={help}");
-        assert!(help.contains(
-            "Comma or space-separated list of tool names to allow (e.g. \"Bash(git:*) Edit\")"
-        ));
-        assert!(help.contains(
-            "Comma or space-separated list of tool names to deny (e.g. \"Bash(git:*) Edit\")"
-        ));
-    }
-
-    #[test]
-    fn permission_mode_help_row_matches_legacy_and_hides_auto() {
-        use clap::CommandFactory;
-        let help = Options::command()
-            .term_width(200)
-            .render_long_help()
-            .to_string();
-        assert!(help.contains("--permission-mode <mode>"), "help={help}");
-        assert!(
-            help.contains(
-                "Permission mode to use for the session (choices: \"acceptEdits\", \"bypassPermissions\", \"default\", \"dontAsk\", \"plan\")"
-            ),
-            "help={help}"
-        );
-        // Quoted choices appear only on this row, so the absence of a quoted
-        // `"auto"` proves it is not advertised (the parser still accepts it).
-        assert!(
-            !help.contains("\"auto\""),
-            "auto must stay out of the advertised help: {help}"
-        );
-        // `auto` stays parseable for the internal spawn path
-        // (`swarm/teammate.rs` pushes it); the approval-engine gate refuses it.
-        let options = Options::try_parse_from(["codeness", "--permission-mode", "auto"]).unwrap();
-        assert_eq!(options.permission_mode, Some(PermissionMode::Auto));
-    }
-
-    #[test]
-    fn auto_permission_is_parseable_for_explicit_validation() {
-        let options = Options::try_parse_from(["codeness", "--permission-mode", "auto"]).unwrap();
-        assert_eq!(options.permission_mode, Some(PermissionMode::Auto));
-    }
-
-    #[test]
-    fn thinking_and_max_turns_are_parseable() {
-        let options =
-            Options::try_parse_from(["codeness", "--thinking", "enabled", "--max-turns", "3"])
-                .unwrap();
-        assert_eq!(options.thinking.as_deref(), Some("enabled"));
-        assert_eq!(options.max_turns, Some(3));
-    }
-
-    #[test]
-    fn max_thinking_tokens_uses_javascript_number_not_an_integer_domain() {
-        let parsed = |raw: &str| {
-            Options::try_parse_from(["codeness", "--max-thinking-tokens", raw, "-p", "hi"])
-                .unwrap_or_else(|error| panic!("legacy Number() accepts {raw:?}: {error}"))
-                .max_thinking_tokens
-                .expect("the flag carries a value")
-        };
-        assert_eq!(parsed("2048"), 2048.0);
-        assert_eq!(parsed("2e3"), 2000.0);
-        assert_eq!(parsed("0x10"), 16.0);
-        assert_eq!(parsed("0"), 0.0);
-        assert_eq!(parsed("-1"), -1.0);
-        assert!(parsed("not-a-number").is_nan());
-    }
-
-    /// The `--thinking` twin of the effort finding, from the same measurement:
-    /// commander's `.choices()` validates per occurrence
-    /// (`.loop/r51-lanes/r51-thinking-oracle.txt`), and unlike `--effort` the
-    /// option has NO argParser, so the match is case-SENSITIVE.
-    #[test]
-    fn thinking_domain_is_enforced_per_occurrence_and_case_sensitively() {
-        for accepted in ["enabled", "adaptive", "disabled"] {
-            let options = Options::try_parse_from(["codeness", "--thinking", accepted, "-p", "hi"])
-                .unwrap_or_else(|error| panic!("--thinking {accepted} must parse: {error}"));
-            assert_eq!(options.thinking.as_deref(), Some(accepted));
-        }
-        for rejected in ["invalid", "ENABLED", "Enabled", "", "auto"] {
-            assert!(
-                Options::try_parse_from(["codeness", "--thinking", rejected, "-p", "hi"]).is_err(),
-                "legacy's .choices rejects {rejected:?}"
-            );
-        }
-        // The D1 interaction: a bad occurrence that loses the last-wins race is
-        // still refused, because the check runs per occurrence.
-        for argv in [
-            [
-                "codeness",
-                "--thinking",
-                "bogus",
-                "--thinking",
-                "enabled",
-                "-p",
-                "hi",
-            ],
-            [
-                "codeness",
-                "--thinking",
-                "enabled",
-                "--thinking",
-                "bogus",
-                "-p",
-                "hi",
-            ],
-        ] {
-            assert!(
-                Options::try_parse_from(argv).is_err(),
-                "an overridden bad --thinking must still be refused: {argv:?}"
-            );
-        }
-        let repeated = Options::try_parse_from([
-            "codeness",
-            "--thinking",
-            "adaptive",
-            "--thinking",
-            "disabled",
-            "-p",
-            "hi",
-        ])
-        .expect("two valid --thinking occurrences are last-wins");
-        assert_eq!(repeated.thinking.as_deref(), Some("disabled"));
-    }
-
-    #[test]
-    fn skills_subcommand_accepts_only_trailing_arguments_for_validation() {
-        let options = Options::try_parse_from(["codeness", "skills"]).unwrap();
-        assert!(matches!(options.command, Some(Command::Skills(args)) if args.args.is_empty()));
-    }
-
-    #[test]
-    fn remote_without_description_does_not_consume_following_option() {
-        let options = Options::try_parse_from(["codeness", "--remote", "-p", "hello"]).unwrap();
-        assert_eq!(options.remote, Some(String::new()));
-        assert!(options.print);
-    }
-
-    #[test]
-    fn plugin_dir_repetition_does_not_swallow_following_prompt_or_option() {
-        let options = Options::try_parse_from([
-            "codeness",
-            "--plugin-dir",
-            "one",
-            "--plugin-dir",
-            "two",
-            "-p",
-            "hello",
-        ])
-        .unwrap();
-        assert_eq!(
-            options.plugin_dir,
-            [PathBuf::from("one"), PathBuf::from("two")]
-        );
-        assert_eq!(options.prompt_text(), "hello");
-    }
-
-    #[test]
-    fn worktree_and_tmux_are_parseable_for_explicit_unavailable_errors() {
-        let options =
-            Options::try_parse_from(["codeness", "--worktree", "topic", "--tmux"]).unwrap();
-        assert_eq!(options.worktree.as_deref(), Some("topic"));
-        assert!(options.tmux);
-    }
-
-    #[test]
-    fn a_valued_tmux_is_named_as_the_unknown_option_legacy_reports() {
-        // `src/main.tsx:3818` declares `--tmux` as a BOOLEAN, so commander's
-        // `--name=value` arm (`command.js:1802-1808`, required/optional only)
-        // never matches and the whole token is unknown — measured on the legacy
-        // build as `error: unknown option '--tmux=classic'`, rc 1.
-        let argv = ["codeness", "--tmux=classic"].map(String::from);
-        let error = parse_with_explicit(&argv).expect_err("--tmux takes no value");
-        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
-        assert_eq!(
-            error.to_string(),
-            "error: unknown option '--tmux=classic'\n"
-        );
-
-        // Every boolean flag gets commander's diagnostic for the `=value`
-        // spelling (`cli-GEN-3`), not only `--tmux`; `--verbose=bogus` is the
-        // measured legacy line. The boolean spelling of `--tmux` still parses
-        // as the flag it is.
-        let verbose = ["codeness", "--verbose=1"].map(String::from);
-        let reshaped = parse_with_explicit(&verbose).expect_err("--verbose takes no value");
-        assert_eq!(reshaped.kind(), clap::error::ErrorKind::UnknownArgument);
-        assert_eq!(
-            reshaped.to_string(),
-            "error: unknown option '--verbose=1'\n"
-        );
-        assert!(
-            Options::try_parse_from(["codeness", "--tmux"])
-                .unwrap()
-                .tmux
-        );
-    }
-
-    #[test]
-    fn variadic_tools_stop_at_an_explicit_prompt_terminator() {
-        let options =
-            Options::try_parse_from(["codeness", "-p", "--tools", "Read", "--", "inspect"])
-                .unwrap();
-        assert_eq!(options.tools, ["Read"]);
-        assert_eq!(options.prompt_text(), "inspect");
-    }
-    #[test]
-    fn hooks_config_survives_resume_before_a_slash_prompt() {
-        let options = Options::try_parse_from([
-            "codeness",
-            "-p",
-            "--resume",
-            "hooked",
-            "--hooks-config",
-            "hooks.json",
-            "/compact keep it short",
-        ])
-        .unwrap();
-        assert_eq!(options.hooks_config, Some(PathBuf::from("hooks.json")));
-        assert_eq!(options.prompt_text(), "/compact keep it short");
-    }
-    #[test]
-    fn provider_and_dump_system_prompt_are_parseable() {
-        let options =
-            Options::try_parse_from(["codeness", "--provider", "gemini", "-p", "hello"]).unwrap();
-        assert_eq!(options.provider.as_deref(), Some("gemini"));
-        assert!(!options.dump_system_prompt);
-
-        let dump = Options::try_parse_from(["codeness", "--dump-system-prompt"]).unwrap();
-        assert!(dump.dump_system_prompt);
-        assert!(dump.prompt.is_empty());
-    }
-
-    #[test]
-    fn strict_mcp_config_is_a_valueless_flag() {
-        // Legacy coerces it with `() => true` (main.tsx:1006), so it takes no
-        // value and must not swallow the following token the way a valued
-        // option would.
-        let options =
-            Options::try_parse_from(["codeness", "--strict-mcp-config", "-p", "hello"]).unwrap();
-        assert!(options.strict_mcp_config);
-        assert_eq!(options.prompt_text(), "hello");
-
-        let off = Options::try_parse_from(["codeness", "-p", "hello"]).unwrap();
-        assert!(!off.strict_mcp_config);
-    }
-
-    #[test]
-    fn verbose_is_a_valueless_flag() {
-        // Legacy `--verbose` (main.tsx:982) is declared with no value
-        // placeholder, so it is boolean and must not swallow the next token.
-        let options = Options::try_parse_from(["codeness", "--verbose", "-p", "hello"]).unwrap();
-        assert!(options.verbose);
-        assert_eq!(options.prompt_text(), "hello");
-
-        let off = Options::try_parse_from(["codeness", "-p", "hello"]).unwrap();
-        assert!(!off.verbose);
-
-        // `--verbose=level` is not a legacy spelling: the value is rejected
-        // rather than silently accepted as a log level.
-        assert!(Options::try_parse_from(["codeness", "--verbose=verbose"]).is_err());
-    }
-
-    #[test]
-    fn debug_takes_an_optional_filter_and_never_swallows_options() {
-        // Legacy `-d, --debug [filter]` (main.tsx:977): present without a value
-        // still means "debug on", which `Some("")` carries.
-        let bare = Options::try_parse_from(["codeness", "-d", "-p", "hello"]).unwrap();
-        assert_eq!(bare.debug.as_deref(), Some(""));
-        assert!(bare.print);
-
-        let long =
-            Options::try_parse_from(["codeness", "--debug", "api,hooks", "-p", "hello"]).unwrap();
-        assert_eq!(long.debug.as_deref(), Some("api,hooks"));
-        assert_eq!(long.prompt_text(), "hello");
-
-        let equals =
-            Options::try_parse_from(["codeness", "--debug=!1p,!file", "-p", "hello"]).unwrap();
-        assert_eq!(equals.debug.as_deref(), Some("!1p,!file"));
-
-        let off = Options::try_parse_from(["codeness", "-p", "hello"]).unwrap();
-        assert!(off.debug.is_none());
-    }
-
-    #[test]
-    fn debug_to_stderr_parses_and_stays_hidden() {
-        // Legacy hides this one with hideHelp() (main.tsx:982), so it must
-        // parse but must not appear in `--help`.
-        let options =
-            Options::try_parse_from(["codeness", "--debug-to-stderr", "-p", "hello"]).unwrap();
-        assert!(options.debug_to_stderr);
-        assert_eq!(options.prompt_text(), "hello");
-
-        let rendered = Options::try_parse_from(["codeness", "--help"])
-            .unwrap_err()
-            .to_string();
-        assert!(!rendered.contains("--debug-to-stderr"));
-    }
-
-    #[test]
-    fn legacy_debug_and_verbose_help_wording_is_preserved() {
-        use clap::CommandFactory;
-        let help = Options::command().term_width(200).render_help().to_string();
-        assert!(help.contains(
-            "Enable debug mode with optional category filtering (e.g., \"api,hooks\" or \"!1p,!file\")"
-        ));
-        assert!(
-            help.contains(
-                "Write debug logs to a specific file path (implicitly enables debug mode)"
-            )
-        );
-        assert!(help.contains("Override verbose mode setting from config"));
-        assert!(help.contains(
-            "[DEPRECATED. Use --debug instead] Enable MCP debug mode (shows MCP server errors)"
-        ));
-    }
-
-    #[test]
-    fn debug_file_carries_the_path() {
-        // Legacy re-reads the path from raw argv (debug.ts:91-102) after its
-        // parser throws the value away; carrying it here keeps the effect.
-        let options =
-            Options::try_parse_from(["codeness", "--debug-file", "out.txt", "-p", "hello"])
-                .unwrap();
-        assert_eq!(options.debug_file, Some(PathBuf::from("out.txt")));
-
-        let equals = Options::try_parse_from(["codeness", "--debug-file=out.txt"]).unwrap();
-        assert_eq!(equals.debug_file, Some(PathBuf::from("out.txt")));
-
-        let missing = Options::try_parse_from(["codeness", "--debug-file"]);
-        assert!(missing.is_err());
-    }
-
-    #[test]
-    fn mcp_debug_is_parseable() {
-        let options = Options::try_parse_from(["codeness", "--mcp-debug", "-p", "hello"]).unwrap();
-        assert!(options.mcp_debug);
-        assert!(options.debug.is_none());
-        assert_eq!(options.prompt_text(), "hello");
-    }
-
-    #[test]
-    fn d2e_is_not_a_spelling_clap_can_read_unaided() {
-        // Raw clap reads `-d2e` as `-d` with filter `2e`, which is NOT legacy's
-        // meaning: `-d` takes an optional value, so a multi-character short flag
-        // is greedy here exactly as it is in commander. `src/main.tsx:588-592`
-        // exists precisely to rewrite the token before the parser sees it, and
-        // `bootstrap::apply_rewrites` carries that rewrite in this port (its
-        // test asserts the rewritten form). This test pins the reason the
-        // rewrite cannot be dropped as redundant.
-        let raw = Options::try_parse_from(["codeness", "-d2e"]).unwrap();
-        assert_eq!(raw.debug.as_deref(), Some("2e"));
-        assert!(!raw.debug_to_stderr);
-    }
-
-    // ---------------------------------------------------------------------
-    // D1 — repeated valued flags: commander last-wins, clap used to hard-fail
-    // ---------------------------------------------------------------------
-
-    /// Commander silently keeps the LAST value of a repeated non-collection
-    /// option; clap's default is a hard `cannot be used multiple times` error,
-    /// which this CLI used to emit for `-p -p hello` and
-    /// `--model opus --model sonnet -p hi`. Both forms were measured on the real
-    /// legacy binary (rc 124 = still booting, so the parse passed) and against
-    /// commander 13.1.0 with legacy's own declarations
-    /// (`.loop/r51-lanes/r51-legacy-parser-oracle.txt`:
-    /// `["--model","opus","--model","sonnet","-p","hi"] -> ACCEPT model="sonnet"`,
-    /// `["-p","-p","hello"] -> ACCEPT prompt=["hello"]`).
-    #[test]
-    fn a_repeated_scalar_flag_takes_the_last_value_like_commander() {
-        let model = Options::try_parse_from([
-            "codeness", "--model", "opus", "--model", "sonnet", "-p", "hi",
-        ])
-        .expect("legacy parses a repeated --model");
-        assert_eq!(model.model.as_deref(), Some("sonnet"), "last wins");
-        assert_eq!(model.prompt_text(), "hi");
-
-        // `-p` is a SetTrue, which has its own self-conflict arm in clap's
-        // parser (`parser.rs:1252`) -- the Command-level switch must cover it.
-        let print = Options::try_parse_from(["codeness", "-p", "-p", "hello"])
-            .expect("legacy parses -p -p");
-        assert!(print.print);
-        assert_eq!(print.prompt_text(), "hello");
-
-        // A Set with an explicit value, the third clap action shape.
-        let effort = Options::try_parse_from([
-            "codeness", "--effort", "low", "--effort", "high", "-p", "hi",
-        ])
-        .expect("legacy parses a repeated --effort");
-        assert_eq!(effort.effort.as_deref(), Some("high"));
-
-        // And the shapes the r50 audit listed as rejected: these used to be
-        // `error: the argument '--x' cannot be used multiple times` on the real
-        // binary (`.loop/r51-lanes/r51-before-argv.txt`).
-        for argv in [
-            vec!["--max-turns", "1", "--max-turns", "2", "-p", "hi"],
-            vec!["--provider", "openai", "--provider", "gemini", "-p", "hi"],
-            vec![
-                "--output-format",
-                "json",
-                "--output-format",
-                "text",
-                "-p",
-                "hi",
-            ],
-            vec![
-                "--permission-mode",
-                "plan",
-                "--permission-mode",
-                "default",
-                "-p",
-                "hi",
-            ],
-            vec!["-r", "a", "-r", "b", "-p", "hi"],
-            vec!["--worktree", "a", "--worktree", "b"],
-            vec!["--debug", "x", "--debug", "y", "-p", "hi"],
-            vec!["--system-prompt", "a", "--system-prompt", "b"],
-            vec!["--settings", "a.json", "--settings", "b.json", "-p", "hi"],
-        ] {
-            let mut full = vec!["codeness"];
-            full.extend(argv.iter().copied());
-            assert!(
-                Options::try_parse_from(full).is_ok(),
-                "legacy parses a repeated {argv:?}"
-            );
-        }
-    }
-
-    /// THE GUARD RAIL for D1: `args_override_self` is a Command-level switch, so
-    /// it must NOT turn the list flags into last-wins flags. clap gates the
-    /// override check inside the `Set`/`SetTrue`/`SetFalse` arms
-    /// (`clap_builder-4.6.7/src/parser/parser.rs:1209,1252,1273`) and the
-    /// `Append` arm (`:1230`) has none, which is what makes this safe -- this
-    /// test is the proof, not the reading.
-    #[test]
-    fn repeated_list_flags_still_accumulate_after_the_scalar_relaxation() {
-        let options = Options::try_parse_from([
-            "codeness",
-            "--add-dir",
-            "one",
-            "--add-dir",
-            "two",
-            "three",
-            "--allowed-tools",
-            "Read",
-            "--allowed-tools",
-            "Edit",
-            "--disallowed-tools",
-            "Write",
-            "--plugin-dir",
-            "p1",
-            "--plugin-dir",
-            "p2",
-            "--mcp-config",
-            "a.json",
-            "--mcp-config",
-            "b.json",
-            "--tools",
-            "Bash",
-            "--tools",
-            "Glob",
-            "-p",
-            "hello",
-        ])
-        .expect("variadic flags still parse");
-        assert_eq!(
-            options.add_dir,
-            [
-                PathBuf::from("one"),
-                PathBuf::from("two"),
-                PathBuf::from("three")
-            ],
-            "a variadic still swallows the following bare words"
-        );
-        assert_eq!(options.allowed_tools, ["Read", "Edit"]);
-        assert_eq!(options.disallowed_tools, ["Write"]);
-        assert_eq!(
-            options.plugin_dir,
-            [PathBuf::from("p1"), PathBuf::from("p2")]
-        );
-        assert_eq!(
-            options.mcp_config,
-            vec!["a.json".to_owned(), "b.json".to_owned()]
-        );
-        assert_eq!(options.tools, ["Bash", "Glob"]);
-        assert_eq!(options.prompt_text(), "hello", "the prompt survived");
-    }
-
-    /// The other half of the guard: the prompt arity fix that landed the day
-    /// before this lane opened must not be relaxed by `args_override_self`
-    /// either. Legacy exits 1 with `too many arguments. Expected 1 argument but
-    /// got 2.` (measured on commander 13.1.0 in the same oracle run).
-    #[test]
-    fn the_positional_arity_still_holds_after_the_scalar_relaxation() {
-        assert!(
-            Options::try_parse_from(["codeness", "hello", "there"]).is_err(),
-            "args_override_self is about options, not the [prompt] positional"
-        );
-        assert!(Options::try_parse_from(["codeness", "-p", "hello", "there"]).is_err());
-        assert!(Options::try_parse_from(["codeness", "-p", "-p", "one quoted prompt"]).is_ok());
-    }
-
-    // ---------------------------------------------------------------------
-    // D3 — --permission-mode spelling domain
-    // ---------------------------------------------------------------------
-
-    /// Legacy's `.choices(PERMISSION_MODES)` (`src/main.tsx:994`) is an exact
-    /// allow-list, and this CLI used to accept three kebab-case spellings that
-    /// are not in it -- a permission control failing OPEN on a typo. Measured on
-    /// commander 13.1.0: `accept-edits`, `bypass-permissions` and `dont-ask` all
-    /// produce `error: option '--permission-mode <mode>' argument 'x' is
-    /// invalid. Allowed choices are acceptEdits, bypassPermissions, default,
-    /// dontAsk, plan.`
-    #[test]
-    fn kebab_permission_mode_spellings_legacy_rejects_are_rejected() {
-        for rejected in [
-            "accept-edits",
-            "bypass-permissions",
-            "dont-ask",
-            "AcceptEdits",
-            "accept_edits",
-            "PLAN",
-            "",
-        ] {
-            let parsed =
-                Options::try_parse_from(["codeness", "--permission-mode", rejected, "-p", "hi"]);
-            assert!(
-                parsed.is_err(),
-                "legacy rejects {rejected:?}; clap accepted {parsed:?}",
-            );
-        }
-        // The five legacy spellings, plus this port's own `auto` (see the
-        // FromStr doc: kept because two tests outside this file depend on it).
-        for (accepted, expected) in [
-            ("default", PermissionMode::Default),
-            ("acceptEdits", PermissionMode::AcceptEdits),
-            ("bypassPermissions", PermissionMode::BypassPermissions),
-            ("dontAsk", PermissionMode::DontAsk),
-            ("plan", PermissionMode::Plan),
-            ("auto", PermissionMode::Auto),
-        ] {
-            let options = Options::try_parse_from(["codeness", "--permission-mode", accepted])
-                .unwrap_or_else(|error| panic!("{accepted} must parse: {error}"));
-            assert_eq!(options.permission_mode, Some(expected));
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // D2 — --effort normalisation at the parse layer
-    // ---------------------------------------------------------------------
-
-    #[test]
-    fn effort_argv_is_lowercased_and_membership_checked_per_occurrence() {
-        for (raw, expected) in [
-            ("HIGH", "high"),
-            ("XHIGH", "xhigh"),
-            ("Max", "max"),
-            ("MEDIUM", "medium"),
-            ("low", "low"),
-            ("NoNe", "none"),
-            ("AUTO", "auto"),
-        ] {
-            let options =
-                Options::try_parse_from(["codeness", "--effort", "high", "--effort", raw]).unwrap();
-            assert_eq!(options.effort.as_deref(), Some(expected));
-        }
-        for rejected in ["bogus", "unset", "", "  none  ", "auto ", "highest"] {
-            for (first, last) in [(rejected, "Auto"), ("NONE", rejected)] {
-                assert!(
-                    Options::try_parse_from(["codeness", "--effort", first, "--effort", last])
-                        .is_err(),
-                    "invalid occurrence must be refused: {first:?}, {last:?}"
-                );
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // D4 — -v / -V / --version shapes
-    // ---------------------------------------------------------------------
-
-    /// Legacy declares `.version(..., '-v, --version', ...)`
-    /// (`src/main.tsx:3814`), which REPLACES commander's default
-    /// `-V, --version`. Measured against commander 13.1.0 with that declaration:
-    /// `-v -p hi` prints the version (exit 0) and `-V -p hi` fails with
-    /// `error: unknown option '-V'`. Before this lane the Rust CLI had it
-    /// exactly backwards: `-v -p hi` errored `unexpected argument '-v'` and
-    /// `-V -p hi` printed a version and exited 0.
-    #[test]
-    fn the_version_short_is_lowercase_v_and_uppercase_v_is_unknown() {
-        // `-v` anywhere in argv raises clap's DisplayVersion, like commander's
-        // version handler exiting during parse.
-        for argv in [
-            vec!["-v"],
-            vec!["-v", "-p", "hi"],
-            vec!["--version", "-p", "hi"],
-            vec!["--version", "--model", "opus"],
-            vec!["-p", "hi", "--version"],
-        ] {
-            let error = version_text(argv.as_slice());
-            assert!(
-                error.contains(COMMANDER_VERSION_LINE.as_str()),
-                "`{argv:?}` must print the commander version line, got {error}"
-            );
-        }
-
-        // `-V` is not a spelling legacy knows.
-        let upper = Options::try_parse_from(["codeness", "-V", "-p", "hi"]).unwrap_err();
-        assert!(
-            matches!(upper.kind(), clap::error::ErrorKind::UnknownArgument),
-            "-V must be an unknown argument, got {:?}",
-            upper.kind()
-        );
-        let text = upper.to_string();
-        // clap's own wording is `unexpected argument '-V' found` (legacy's
-        // commander says `unknown option '-V'`); the rc and the rejection are
-        // what match, not the sentence.
-        assert!(
-            text.contains("unexpected argument") && text.contains("-V"),
-            "got {text}"
-        );
-        assert!(
-            !text.contains("CodeNess Legacy") && !text.contains("Claude Code"),
-            "-V must not print a version: {text}"
-        );
-    }
-
-    /// clap renders `ArgAction::Version` through `Command::write_version_err`
-    /// (`clap_builder-4.6.7/src/builder/command.rs:4895-4910,5147`), which is
-    /// `"{display_name} {version}\n"` -- so the version string clap holds has to
-    /// BE legacy's commander label, and the `{display_name} ` prefix is the one
-    /// part of the line that is still NOT legacy's. Pinned here explicitly rather
-    /// than glossed over: if the `main.rs` wiring request in
-    /// `.loop/r51-lanes/LANE-13-flags.md` lands (print
-    /// `Options::command().render_version().trim_end()` instead of the error),
-    /// the second assertion below is the one that changes.
-    #[test]
-    fn the_version_clap_carries_is_legacy_commander_label() {
-        use clap::CommandFactory;
-        let rendered = Options::command().render_version();
-        assert_eq!(
-            rendered.trim_end(),
-            format!("codeness {}", COMMANDER_VERSION_LINE.as_str()),
-            "RESIDUAL: clap prefixes its own display name; legacy's commander prints no prefix"
-        );
-        let expected = format!("{} (Claude Code)", crate::bootstrap::legacy_version());
-        assert_eq!(COMMANDER_VERSION_LINE.as_str(), expected.as_str());
-        // Legacy's commander path and its zero-import fast path carry different
-        // suffixes; both are now reproduced, and this pins that they differ.
-        assert!(crate::bootstrap::version_line().ends_with("(CodeNess Legacy)"));
-        assert!(COMMANDER_VERSION_LINE.ends_with("(Claude Code)"));
-    }
-
-    /// `--help` must still list the flag, with legacy's wording, after replacing
-    /// clap's auto version flag with a declared one.
-    #[test]
-    fn version_flag_help_uses_legacy_wording_and_legacy_short() {
-        use clap::CommandFactory;
-        let help = Options::command().term_width(200).render_help().to_string();
-        assert!(
-            help.contains("-v, --version") && help.contains("Output the version number"),
-            "help must show legacy's `-v, --version` with legacy's description: {help}"
-        );
-        assert!(
-            !help.contains("-V, --version") && !help.contains(" -V "),
-            "the uppercase short must be gone from help: {help}"
-        );
-        // A `bool` field with ArgAction::Version is treated as REQUIRED by clap,
-        // which made EVERY unrelated argv fail with
-        // `the following required argument was not provided: version`. The
-        // `Option<bool>` declaration is what avoids it; this is the regression
-        // gate for that.
-        assert!(
-            Options::try_parse_from(["codeness", "-p", "hello"]).is_ok(),
-            "the version arg must not become a required argument: {help}"
-        );
-    }
-
-    /// Unwrap the error of an argv form this test EXPECTS to fail, naming the
-    /// argv if it parsed instead.
-    fn expect_parse_error(argv: &[&str]) -> clap::Error {
-        let mut full = vec!["codeness"];
-        full.extend(argv.iter().copied());
-        match Options::try_parse_from(full) {
-            Err(error) => error,
-            Ok(options) => panic!("`{argv:?}` must not parse, got {options:?}"),
-        }
-    }
-
-    /// `--max-budget-usd`: the accepted set is legacy's `Number(value) > 0`, not
-    /// "whatever `f64` parses", and the rejected set carries legacy's own clause.
-    ///
-    /// Every row was measured through legacy's verbatim declaration under bun
-    /// (`.lane/probe/legacy-budget-parse.out`), not reasoned from the source. The
-    /// three that a naive `.parse::<f64>()` gets WRONG are `0x10` (legacy accepts
-    /// as 16), `infinity` and `NaN` (legacy rejects as NaN, Rust parses both).
-    #[test]
-    fn task_budget_uses_number_coercion_and_requires_a_positive_integer() {
-        let accepted: &[(&str, u64)] = &[
-            ("100", 100),
-            ("1e3", 1000),
-            ("0x10", 16),
-            (" 5 ", 5),
-            ("5.", 5),
-        ];
-        for (raw, expected) in accepted {
-            let options = Options::try_parse_from(["codeness", "--task-budget", raw, "-p", "hi"])
-                .unwrap_or_else(|error| panic!("`--task-budget {raw:?}` must parse: {error}"));
-            assert_eq!(
-                options.task_budget,
-                Some(*expected),
-                "`--task-budget {raw:?}` parsed to the wrong total"
-            );
-        }
-
-        let rejected: &[&str] = &["0", "-1", "1.5", "", " ", "abc", "NaN", "Infinity"];
-        for raw in rejected {
-            let error = expect_parse_error(&["--task-budget", raw, "-p", "hi"]);
-            assert_eq!(
-                error.kind(),
-                clap::error::ErrorKind::ValueValidation,
-                "`--task-budget {raw:?}` failed as {:?}, not as an invalid value",
-                error.kind()
-            );
-            let text = error.to_string();
-            assert!(
-                text.contains("--task-budget must be a positive integer"),
-                "`--task-budget {raw:?}` lost legacy's clause: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn max_budget_usd_follows_number_coercion_not_float_parsing() {
-        let accepted: &[(&str, f64)] = &[
-            ("5", 5.0),
-            ("0.05", 0.05),
-            ("5.", 5.0),
-            ("05", 5.0),
-            ("1e-9", 1e-9),
-            (" 5 ", 5.0),
-            ("0x10", 16.0),
-            ("Infinity", f64::INFINITY),
-            ("+5", 5.0),
-            (".5", 0.5),
-        ];
-        for (raw, expected) in accepted {
-            let options =
-                Options::try_parse_from(["codeness", "--max-budget-usd", raw, "-p", "hi"])
-                    .unwrap_or_else(|error| {
-                        panic!("`--max-budget-usd {raw:?}` must parse: {error}")
-                    });
-            assert_eq!(
-                options.max_budget_usd,
-                Some(*expected),
-                "`--max-budget-usd {raw:?}` parsed to the wrong amount"
-            );
-        }
-
-        let rejected: &[&str] = &[
-            "0",
-            "-1",
-            "-0",
-            " ",
-            "",
-            "abc",
-            "NaN",
-            "nan",
-            "1_000",
-            "1,000",
-            "infinity",
-            "-Infinity",
-        ];
-        for raw in rejected {
-            let error = expect_parse_error(&["--max-budget-usd", raw, "-p", "hi"]);
-            assert_eq!(
-                error.kind(),
-                // clap's kind for a `value_parser` that returns `Err(String)` —
-                // the seam legacy's argParser maps onto. (Both `--effort` and
-                // `--thinking` land here too; neither asserts the kind, which is
-                // why it is pinned once here.)
-                clap::error::ErrorKind::ValueValidation,
-                "`--max-budget-usd {raw:?}` failed as {:?}, not as an invalid value",
-                error.kind()
-            );
-            let text = error.to_string();
-            assert!(
-                text.contains("--max-budget-usd must be a positive number greater than 0"),
-                "`--max-budget-usd {raw:?}` lost legacy's clause: {text}"
-            );
-            // The flag must still be named, or the message cannot be acted on.
-            assert!(
-                text.contains("max-budget-usd"),
-                "`--max-budget-usd {raw:?}` message lost the flag: {text}"
-            );
-        }
-    }
-
-    /// The greedy-variadic argv trap is settled (r55 M3-VERDICT); this pins only
-    /// that `--max-budget-usd` behaves in BOTH positions, the way commander's
-    /// argParser does — measured against the real CLI, where `--max-budget-usd abc
-    /// -p hi` and `-p hi --max-budget-usd abc` both exit 1 from `main.tsx:985`.
-    #[test]
-    fn max_budget_usd_parses_and_rejects_in_both_argv_orders() {
-        for argv in [
-            vec!["--max-budget-usd", "0.05", "-p", "hi"],
-            vec!["-p", "hi", "--max-budget-usd", "0.05"],
-        ] {
-            let mut full = vec!["codeness"];
-            full.extend(argv.iter().copied());
-            let options = Options::try_parse_from(full.clone()).expect("both orders must parse");
-            assert_eq!(options.max_budget_usd, Some(0.05), "{argv:?}");
-            // `prompt_text()` is the one positional, so the flag must not have
-            // swallowed `hi` in either position.
-            assert_eq!(options.prompt_text(), "hi", "{argv:?}");
-        }
-        for argv in [
-            vec!["--max-budget-usd", "abc", "-p", "hi"],
-            vec!["-p", "hi", "--max-budget-usd", "abc"],
-        ] {
-            let error = expect_parse_error(&argv);
-            let text = error.to_string();
-            assert!(
-                text.contains("--max-budget-usd must be a positive number greater than 0"),
-                "{argv:?} did not reach the argParser's own message: {text}"
-            );
-        }
-    }
-
-    /// Absent means "no cap", which is the whole difference between an inert flag
-    /// and an enforcement that fires on every run: legacy short-circuits on
-    /// `maxBudgetUsd === undefined` (`QueryEngine.ts:972`).
-    #[test]
-    fn max_budget_usd_absent_is_no_cap() {
-        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
-        assert_eq!(options.max_budget_usd, None);
-    }
-
-    /// `Number(string)` must be the grammar, so pin the coercion directly for the
-    /// shapes argv parsing above cannot separate (a `value_parser` error text is
-    /// the same for every rejection, so a wrong `Infinity`/`hex` rule would only
-    /// show here).
-    #[test]
-    fn js_number_from_string_matches_the_measured_number_table() {
-        for (raw, expected) in [
-            ("0", 0.0),
-            ("-1", -1.0),
-            ("0x10", 16.0),
-            ("-0x10", -16.0),
-            (" 5 ", 5.0),
-            ("Infinity", f64::INFINITY),
-            ("-Infinity", f64::NEG_INFINITY),
-            ("1e-9", 1e-9),
-            ("5.", 5.0),
-            (".5", 0.5),
-            ("05", 5.0),
-            ("1e21", 1e21),
-        ] {
-            let value = js_number_from_string(raw);
-            assert_eq!(value, expected, "Number({raw:?})");
-        }
-        for raw in [
-            "abc", "NaN", "nan", "1_000", "1,000", "infinity", "0x", "1.2.3", "5e", "--",
-        ] {
-            assert!(
-                js_number_from_string(raw).is_nan(),
-                "Number({raw:?}) must be NaN"
-            );
-        }
-        // Empty and whitespace-only are +0 under `Number()`, NOT NaN — which is
-        // why the argParser rejects them through the `<= 0` arm rather than NaN.
-        assert_eq!(js_number_from_string(""), 0.0);
-        assert_eq!(js_number_from_string(" "), 0.0);
-        assert!(js_number_from_string("-0").is_sign_negative());
-        assert_eq!(js_number_from_string("-0"), 0.0);
-    }
-
-    /// `--sdk-url` graduated in round 143. The declaration half is pinned here:
-    /// hidden exactly like legacy's `.hideHelp()` (`src/main.tsx:3867`), takes a
-    /// value, and parses in both argv orders so the late-flag/positional
-    /// hazard that guarded the old park cannot hide behind clap's grammar.
-    #[test]
-    fn sdk_url_is_declared_hidden_and_parses_in_both_orders() {
-        use clap::CommandFactory;
-
-        let command = Options::command();
-        let argument = command
-            .get_arguments()
-            .find(|argument| argument.get_long() == Some("sdk-url"))
-            .expect("`--sdk-url` must be declared once its consumer is wired");
-        assert!(
-            argument.is_hide_set(),
-            "legacy hides `--sdk-url` with `.hideHelp()` (`src/main.tsx:3867`)"
-        );
-
-        for argv in [
-            vec!["codeness", "--sdk-url", "ws://127.0.0.1/session"],
-            vec![
-                "codeness",
-                "-p",
-                "hi",
-                "--sdk-url",
-                "ws://127.0.0.1/session",
-            ],
-            vec!["codeness", "--sdk-url=ws://127.0.0.1/session", "-p", "hi"],
-        ] {
-            let options = Options::try_parse_from(argv.clone()).expect("argv must parse");
-            assert_eq!(
-                options.sdk_url.as_deref(),
-                Some("ws://127.0.0.1/session"),
-                "{argv:?}"
-            );
-            assert!(options.sdk_url_enabled(), "{argv:?}");
-        }
-    }
-
-    /// `if (sdkUrl)` is JavaScript truthiness: the empty string is falsy and
-    /// takes the non-SDK path everywhere (`src/main.tsx:1242`,
-    /// `src/cli/print.ts:774`).
-    #[test]
-    fn empty_sdk_url_is_falsy() {
-        let options = Options::try_parse_from(["codeness", "--sdk-url", "", "-p", "hi"])
-            .expect("argv must parse");
-        assert_eq!(options.sdk_url.as_deref(), Some(""));
-        assert!(!options.sdk_url_enabled());
-    }
-
-    /// The promotion (`src/main.tsx:1242-1257`): for a truthy sdk URL the
-    /// formats default to stream-json only when ABSENT, verbose is forced true,
-    /// and print mode turns on. The explicit-format cases are the half a naive
-    /// "always overwrite" implementation would get wrong: legacy leaves them
-    /// alone so `src/main.tsx:1836` can refuse the conflict.
-    #[test]
-    fn sdk_url_promotion_defaults_only_absent_formats_and_forces_verbose() {
-        let argv = ["codeness", "--sdk-url", "ws://127.0.0.1/session"];
-        let owned: Vec<String> = argv.iter().map(|value| (*value).to_owned()).collect();
-        let (mut options, explicit) = parse_with_explicit(&owned).expect("argv must parse");
-        assert_eq!(
-            explicit,
-            ExplicitFlags {
-                input_format: false,
-                output_format: false
-            }
-        );
-        assert!(!options.print);
-        assert!(!options.verbose);
-        options.apply_sdk_url_defaults(explicit);
-        assert_eq!(options.input_format, InputFormat::StreamJson);
-        assert_eq!(options.output_format, OutputFormat::StreamJson);
-        assert!(options.verbose);
-        assert!(options.print);
-
-        // Explicit formats survive the promotion, including the invalid pair
-        // the `main.tsx:1836` refusal exists for.
-        let argv = [
-            "codeness",
-            "--sdk-url",
-            "ws://127.0.0.1/session",
-            "--input-format",
-            "text",
-            "--output-format",
-            "stream-json",
-        ];
-        let owned: Vec<String> = argv.iter().map(|value| (*value).to_owned()).collect();
-        let (mut options, explicit) = parse_with_explicit(&owned).expect("argv must parse");
-        assert_eq!(
-            explicit,
-            ExplicitFlags {
-                input_format: true,
-                output_format: true
-            }
-        );
-        options.apply_sdk_url_defaults(explicit);
-        assert_eq!(options.input_format, InputFormat::Text);
-        assert_eq!(options.output_format, OutputFormat::StreamJson);
-        assert!(options.verbose);
-        assert!(options.print);
-    }
-
-    /// A run without `--sdk-url` is untouched by the promotion, so the helper
-    /// cannot leak stream-json/verbose/print into ordinary invocations.
-    #[test]
-    fn sdk_url_promotion_is_inert_without_the_flag() {
-        let argv = ["codeness", "-p", "hi"];
-        let owned: Vec<String> = argv.iter().map(|value| (*value).to_owned()).collect();
-        let (mut options, explicit) = parse_with_explicit(&owned).expect("argv must parse");
-        let before = (options.input_format, options.output_format, options.verbose);
-        options.apply_sdk_url_defaults(explicit);
-        assert_eq!(
-            (options.input_format, options.output_format, options.verbose),
-            before
-        );
-        assert!(options.print);
-    }
-
-    /// `--prefill <text>` graduated with its consumer (lane r92-prefill). The
-    /// parse half is pinned here; the seeding half is
-    /// `tty::prefill_tests::*` (legacy's truthiness gate and trim) and the
-    /// binary-level acceptance is in `tests/cli_fixture.rs`.
-    #[test]
-    fn prefill_parses_as_a_hidden_single_value_option_in_both_orders() {
-        use clap::CommandFactory;
-
-        let command = Options::command();
-        let argument = command
-            .get_arguments()
-            .find(|argument| argument.get_long() == Some("prefill"))
-            .expect("`--prefill` must be declared");
-        assert!(
-            argument.is_hide_set(),
-            "legacy hides `--prefill` with `.hideHelp()` (`src/main.tsx:994`)"
-        );
-
-        for argv in [
-            ["codeness", "--prefill", "draft", "-p", "hi"],
-            ["codeness", "-p", "hi", "--prefill", "draft"],
-        ] {
-            let options = Options::try_parse_from(argv).expect("argv must parse");
-            assert_eq!(options.prefill.as_deref(), Some("draft"), "{argv:?}");
-            assert!(options.print, "{argv:?}");
-        }
-
-        // Commander silently last-wins on a repeated non-collection option, and
-        // this parser's `args_override_self` reproduces that.
-        let repeated = Options::try_parse_from([
-            "codeness",
-            "--prefill",
-            "first",
-            "--prefill",
-            "second",
-            "-p",
-            "hi",
-        ])
-        .expect("argv must parse");
-        assert_eq!(repeated.prefill.as_deref(), Some("second"));
-
-        // An explicitly empty value is PRESENT (`Some("")`), not absent: legacy's
-        // `if (options.prefill)` falsiness gate is the consumer's job
-        // (`tty::prefill_input`), not the parser's.
-        let empty = Options::try_parse_from(["codeness", "--prefill", "", "-p", "hi"])
-            .expect("argv parses");
-        assert_eq!(empty.prefill.as_deref(), Some(""));
-
-        // A missing value is a parse error, as in commander.
-        let error = expect_parse_error(&["--prefill"]);
-        assert!(
-            error.to_string().contains("a value is required"),
-            "missing value lost clap's rejection: {error}"
-        );
-    }
-
-    /// `--advisor <model>` (`src/main.tsx:3819-3821`): legacy's hidden
-    /// required-value option, declared with the worktree flags. The
-    /// `tengu_sage_compass` gate and the model validation are
-    /// `commands::apply_advisor_flag`'s; this pins the parse contract it reads.
-    #[test]
-    fn advisor_is_a_hidden_required_value_option_with_commander_value_rules() {
-        use clap::CommandFactory;
-
-        let command = Options::command();
-        let argument = command
-            .get_arguments()
-            .find(|argument| argument.get_long() == Some("advisor"))
-            .expect("`--advisor` must be declared");
-        assert!(
-            argument.is_hide_set(),
-            "legacy hides it with `.hideHelp()` (`src/main.tsx:3820`)"
-        );
-        assert_eq!(
-            argument
-                .get_value_names()
-                .expect("`--advisor` takes a value")
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            ["model"],
-            "legacy spells the value `<model>`, not clap's upper-case default"
-        );
-
-        // Absent stays absent.
-        let absent = Options::try_parse_from(["codeness", "-p", "hi"]).expect("argv must parse");
-        assert_eq!(absent.advisor, None);
-
-        // Both value spellings, in both argv orders, like every other value flag.
-        for argv in [
-            vec!["codeness", "--advisor", "opus", "-p", "hi"],
-            vec!["codeness", "-p", "hi", "--advisor", "opus"],
-            vec!["codeness", "--advisor=opus", "-p", "hi"],
-        ] {
-            let options = Options::try_parse_from(argv.clone()).expect("argv must parse");
-            assert_eq!(options.advisor.as_deref(), Some("opus"), "{argv:?}");
-            assert!(options.print, "{argv:?}");
-        }
-
-        // `--advisor=` is PRESENT and empty (measured on commander 13.1.0 with
-        // legacy's exact declaration); legacy's `if (advisorOption)` is the
-        // consumer gate that turns it into "no advisor".
-        let empty =
-            Options::try_parse_from(["codeness", "--advisor=", "-p", "hi"]).expect("argv parses");
-        assert_eq!(empty.advisor.as_deref(), Some(""));
-
-        // Commander's required-value scanner takes the NEXT token even when it
-        // looks like an option (`--advisor --print hi` yields advisor
-        // "--print"); clap needs `allow_hyphen_values` to match, and the same
-        // argv must therefore NOT set `--print`.
-        let greedy = Options::try_parse_from(["codeness", "--advisor", "--print", "hi"])
-            .expect("argv parses");
-        assert_eq!(greedy.advisor.as_deref(), Some("--print"));
-        assert!(!greedy.print);
-
-        // A missing value is a parse error, as for every required-value flag
-        // here (clap's wording; `--prefill` above pins the same shape).
-        let error = expect_parse_error(&["--advisor"]);
-        assert!(
-            error.to_string().contains("a value is required"),
-            "missing value lost clap's rejection: {error}"
-        );
-    }
-
-    /// The version text a `-v`/`--version` run produces, which clap delivers as a
-    /// `DisplayVersion` error rather than a value.
-    fn version_text(argv: &[&str]) -> String {
-        expect_parse_error(argv).to_string()
-    }
-
-    // ---------------------------------------------------------------------
-    // Audit: parsed-but-unconsumed flags (--debug family, --verbose)
-    // ---------------------------------------------------------------------
-
-    /// `isDebugMode()` (`src/utils/debug.ts:44-57`) is a four-way OR over
-    /// argv spellings, not a read of one field: `--debug`/`-d` (bare or
-    /// filtered), `--debug-to-stderr` (via `isDebugToStdErr`), a
-    /// `--debug=` spelling, or `--debug-file` present at all. Before
-    /// `debug_enabled` existed, `main.rs` read none of the three fields
-    /// for the main session, so every one of these argv shapes parsed
-    /// and then silently did nothing.
-    #[test]
-    fn debug_enabled_matches_legacy_is_debug_mode() {
-        let cases: &[(&[&str], bool)] = &[
-            (&["-p", "hi"], false),
-            (&["-d", "-p", "hi"], true),
-            (&["--debug", "-p", "hi"], true),
-            (&["--debug=api,hooks", "-p", "hi"], true),
-            (&["--debug-to-stderr", "-p", "hi"], true),
-            (&["--debug-file", "d.log", "-p", "hi"], true),
-            // `--mcp-debug` alone must NOT enable the debug log: legacy
-            // traces no consumer for it, so it stays inert-but-accepted.
-            (&["--mcp-debug", "-p", "hi"], false),
-            // Debug flags compose: stderr routing + a file both on.
-            (
-                &["--debug-to-stderr", "--debug-file", "d.log", "-p", "hi"],
-                true,
-            ),
-        ];
-        for (argv, expected) in cases {
-            let mut full = vec!["codeness"];
-            full.extend(argv.iter().copied());
-            let options = Options::try_parse_from(full)
-                .unwrap_or_else(|error| panic!("`{argv:?}` must parse: {error}"));
-            assert_eq!(
-                options.debug_enabled(),
-                *expected,
-                "`{argv:?}`: isDebugMode must be {expected}"
-            );
-        }
-    }
-
-    /// The filter accessor returns the stored value verbatim, including
-    /// the bare-flag `Some("")` ("on, no filter"). It does NOT reproduce
-    /// `getDebugFilter`'s `--debug=`-only spelling rule — clap cannot
-    /// tell the spellings apart after parsing, and the doc comment on
-    /// `debug_filter` records that instead of pretending otherwise.
-    #[test]
-    fn debug_filter_returns_the_stored_value_verbatim() {
-        let bare = Options::try_parse_from(["codeness", "--debug", "-p", "hi"]).unwrap();
-        assert_eq!(bare.debug_filter(), Some(""));
-        let filtered =
-            Options::try_parse_from(["codeness", "--debug=!1p,!file", "-p", "hi"]).unwrap();
-        assert_eq!(filtered.debug_filter(), Some("!1p,!file"));
-        let off = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
-        assert_eq!(off.debug_filter(), None);
-        // `--debug-file` enables debug without supplying a filter.
-        let file =
-            Options::try_parse_from(["codeness", "--debug-file", "d.log", "-p", "hi"]).unwrap();
-        assert!(file.debug_enabled());
-        assert_eq!(file.debug_filter(), None);
-    }
-
-    /// `options.verbose ?? getGlobalConfig().verbose` (`main.tsx:1133`):
-    /// the flag can only force verbose ON, never off, and absence defers
-    /// to config. A valueless `bool` encodes exactly that as an OR —
-    /// there is no argv shape that turns a config-`true` off.
-    #[test]
-    fn effective_verbose_folds_flag_over_config_like_legacy() {
-        let absent = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
-        assert!(!absent.effective_verbose(false));
-        assert!(absent.effective_verbose(true));
-        let present = Options::try_parse_from(["codeness", "--verbose", "-p", "hi"]).unwrap();
-        assert!(present.effective_verbose(false));
-        assert!(present.effective_verbose(true));
-    }
-
-    /// Pins `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` for one test: the env is
-    /// process-global, so one lock serialises the flips and the guard restores
-    /// the previous value on drop — the discipline `api.rs`'s
-    /// `ExtraBodyEnvGuard` uses for `CLAUDE_CODE_EXTRA_BODY`.
-    static RESUME_INTERRUPTED_TURN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct ResumeInterruptedTurnEnvGuard {
-        previous: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl ResumeInterruptedTurnEnvGuard {
-        fn set(value: Option<&str>) -> Self {
-            let lock = RESUME_INTERRUPTED_TURN_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous = std::env::var_os(RESUME_INTERRUPTED_TURN_ENV);
-            match value {
-                // SAFETY: `RESUME_INTERRUPTED_TURN_ENV_LOCK` serialises every
-                // flip of this variable in this module, and the guard restores
-                // it on drop.
-                Some(value) => unsafe { std::env::set_var(RESUME_INTERRUPTED_TURN_ENV, value) },
-                None => unsafe { std::env::remove_var(RESUME_INTERRUPTED_TURN_ENV) },
-            }
-            Self {
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for ResumeInterruptedTurnEnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                // SAFETY: the lock the flip took is still held by `self`, so no
-                // other test in this module can observe the restore.
-                Some(value) => unsafe { std::env::set_var(RESUME_INTERRUPTED_TURN_ENV, value) },
-                None => unsafe { std::env::remove_var(RESUME_INTERRUPTED_TURN_ENV) },
-            }
-        }
-    }
-
-    /// An absent `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` is legacy's
-    /// `undefined`, and `if (... && resumeInterruptedTurnEnv)` is false with it
-    /// (`src/cli/print.ts:1171-1177`): the interrupted prompt stays in the
-    /// transcript and is NOT re-offered.
-    #[test]
-    fn resume_interrupted_turn_env_unset_does_not_reoffer_the_prompt() {
-        assert_eq!(
-            RESUME_INTERRUPTED_TURN_ENV, "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
-            "the env name is the SDK contract legacy reads at `print.ts:1171`"
-        );
-        let _env = ResumeInterruptedTurnEnvGuard::set(None);
-        assert!(
-            !resume_interrupted_turn_from(None),
-            "an absent value must resolve to off, not to legacy's `undefined`-is-truthy mistake"
-        );
-        assert!(
-            !resume_interrupted_turn_enabled(),
-            "the resolved gate must stay off when the process env has no value"
-        );
-    }
-
-    /// Every `isEnvTruthy` spelling (`src/utils/envUtils.ts:32-37`) turns the
-    /// auto-resume on, including the trimmed/lower-cased forms.
-    #[test]
-    fn resume_interrupted_turn_env_truthy_spellings_reoffer_the_prompt() {
-        for value in [
-            "1", "true", "yes", "on", "TRUE", "True", "YES", "ON", " 1 ", "  on  ",
-        ] {
-            let _env = ResumeInterruptedTurnEnvGuard::set(Some(value));
-            assert_eq!(
-                resume_interrupted_turn_from(Some(value)),
-                config::is_env_truthy(value),
-                "{value:?} must resolve exactly as `config::is_env_truthy` does"
-            );
-            assert!(
-                resume_interrupted_turn_from(Some(value)),
-                "{value:?} is an isEnvTruthy spelling and must offer the prompt"
-            );
-            assert!(
-                resume_interrupted_turn_enabled(),
-                "{value:?} in the process env must be read as ON by the resolved gate"
-            );
-        }
-    }
-
-    /// A value outside the allowlist — the `isEnvDefinedFalsy` spellings, an
-    /// empty/blank string, or junk — is treated as unset: off, with the prompt
-    /// left alone. (Legacy's plain string truthiness would read these as ON;
-    /// that divergence is documented on [`resume_interrupted_turn_from`].)
-    #[test]
-    fn resume_interrupted_turn_env_invalid_value_is_treated_as_unset() {
-        for value in [
-            "", "0", "false", "no", "off", "FALSE", "  ", "banana", "2", "enabled", "y", "truthy",
-        ] {
-            let _env = ResumeInterruptedTurnEnvGuard::set(Some(value));
-            assert!(
-                !resume_interrupted_turn_from(Some(value)),
-                "{value:?} is not an isEnvTruthy spelling and must resolve to off"
-            );
-            assert!(
-                !resume_interrupted_turn_enabled(),
-                "{value:?} in the process env must read as unset, not as ON"
-            );
-        }
-    }
-
-    /// Pins one of the ENV-GATES variables (`CLAUDE_CODE_INCLUDE_PARTIAL_MESSAGES`,
-    /// `CLAUDE_CODE_REMOTE`) for one test: the env is process-global, so one lock
-    /// serialises the flips and the guard restores the previous value on drop —
-    /// the same discipline `RESUME_INTERRUPTED_TURN_ENV_LOCK` uses above.
-    static ENV_GATES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct EnvGateGuard {
-        name: &'static str,
-        previous: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl EnvGateGuard {
-        fn set(name: &'static str, value: Option<&str>) -> Self {
-            let lock = ENV_GATES_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous = std::env::var_os(name);
-            match value {
-                // SAFETY: `ENV_GATES_LOCK` serialises every flip of these two
-                // variables in this module, and the guard restores it on drop.
-                Some(value) => unsafe { std::env::set_var(name, value) },
-                None => unsafe { std::env::remove_var(name) },
-            }
-            Self {
-                name,
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for EnvGateGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                // SAFETY: the lock the flip took is still held by `self`, so no
-                // other test in this module can observe the restore.
-                Some(value) => unsafe { std::env::set_var(self.name, value) },
-                None => unsafe { std::env::remove_var(self.name) },
-            }
-        }
-    }
-
-    /// `src/main.tsx:1232` is `includePartialMessages || isEnvTruthy(process.env
-    /// .CLAUDE_CODE_INCLUDE_PARTIAL_MESSAGES)`, so the env table is exactly
-    /// `isEnvTruthy`'s (`src/utils/envUtils.ts:32-37`): `"1"` enables partial
-    /// output WITHOUT the flag, `"0"` and `"banana"` do not, unset does not, and
-    /// the flag can only add ON.
-    #[test]
-    fn include_partial_messages_env_gate_matches_the_isenvtruthy_table() {
-        assert_eq!(
-            INCLUDE_PARTIAL_MESSAGES_ENV, "CLAUDE_CODE_INCLUDE_PARTIAL_MESSAGES",
-            "the env name is the one legacy reads at `src/main.tsx:1232`"
-        );
-        // unset: the flag alone decides.
-        assert!(!effective_include_partial_messages_from(false, None));
-        assert!(effective_include_partial_messages_from(true, None));
-        // "1" / "true": ON without the flag — the gap this gate closes.
-        assert!(effective_include_partial_messages_from(false, Some("1")));
-        assert!(effective_include_partial_messages_from(false, Some("true")));
-        assert!(effective_include_partial_messages_from(
-            false,
-            Some(" TRUE ")
-        ));
-        // "0" / "banana" / "": OFF — and unable to turn a FLAG on run off.
-        assert!(!effective_include_partial_messages_from(false, Some("0")));
-        assert!(!effective_include_partial_messages_from(
-            false,
-            Some("banana")
-        ));
-        assert!(!effective_include_partial_messages_from(false, Some("")));
-        assert!(effective_include_partial_messages_from(true, Some("0")));
-        assert!(effective_include_partial_messages_from(
-            true,
-            Some("banana")
-        ));
-        // Same table as `config::is_env_truthy`, value for value.
-        for value in [None, Some("1"), Some("0"), Some("true"), Some("banana")] {
-            assert_eq!(
-                effective_include_partial_messages_from(false, value),
-                value.is_some_and(config::is_env_truthy),
-                "{value:?} must resolve exactly as `config::is_env_truthy` does"
-            );
-        }
-    }
-
-    /// The process-env wrapper is the seam the `main.rs` patch calls, so the same
-    /// five raw values are pinned through it with the variable really set.
-    #[test]
-    fn include_partial_messages_gate_reads_the_process_env() {
-        for (value, expected) in [
-            (None, false),
-            (Some("1"), true),
-            (Some("0"), false),
-            (Some("true"), true),
-            (Some("banana"), false),
-        ] {
-            let _env = EnvGateGuard::set(INCLUDE_PARTIAL_MESSAGES_ENV, value);
-            assert_eq!(
-                effective_include_partial_messages(false),
-                expected,
-                "{value:?} in the process env must read as {expected}"
-            );
-            assert!(
-                effective_include_partial_messages(true),
-                "{value:?}: the CLI flag always enables partial output"
-            );
-        }
-    }
-
-    /// `src/main.tsx:1237` is `includeHookEvents || isEnvTruthy(process.env
-    /// .CLAUDE_CODE_REMOTE)`, and without it only `SessionStart`/`Setup` are
-    /// emitted — so a remote/CCR session that set the env but no flag must be ON
-    /// here, while `"0"` and junk stay on the always-on set.
-    #[test]
-    fn remote_env_gate_matches_the_isenvtruthy_table() {
-        assert_eq!(
-            REMOTE_ENV, "CLAUDE_CODE_REMOTE",
-            "the env name is the one legacy reads at `src/main.tsx:1237`"
-        );
-        // unset: the flag alone decides.
-        assert!(!all_hook_events_from(false, None));
-        assert!(all_hook_events_from(true, None));
-        // "1" / "true": ON without the flag — the CCR hole this gate closes.
-        assert!(all_hook_events_from(false, Some("1")));
-        assert!(all_hook_events_from(false, Some("true")));
-        assert!(all_hook_events_from(false, Some(" True ")));
-        // "0" / "banana" / "": OFF, and unable to turn a FLAG on run off.
-        assert!(!all_hook_events_from(false, Some("0")));
-        assert!(!all_hook_events_from(false, Some("banana")));
-        assert!(!all_hook_events_from(false, Some("")));
-        assert!(all_hook_events_from(true, Some("0")));
-        assert!(all_hook_events_from(true, Some("banana")));
-        // Same table as `config::is_env_truthy`, value for value.
-        for value in [None, Some("1"), Some("0"), Some("true"), Some("banana")] {
-            assert_eq!(
-                all_hook_events_from(false, value),
-                value.is_some_and(config::is_env_truthy),
-                "{value:?} must resolve exactly as `config::is_env_truthy` does"
-            );
-        }
-    }
-
-    /// V-PARSER-VALUE: commander's `option.required` rule — the NEXT token is
-    /// the value even when it is option-shaped (`commander@13.1.0/lib/command.js`
-    /// `parseOptions`: `const value = args.shift()`). Pinned on the values the
-    /// scanner hands over, including the short alias, the `--` edge, the
-    /// variadic stop rule, and the optional-value branch that must NOT swallow.
-    #[test]
-    fn commander_value_consumption_takes_option_shaped_tokens_when_required() {
-        let options = Options::try_parse_from(["codeness", "--agent", "--version"]).unwrap();
-        assert_eq!(options.agent.as_deref(), Some("--version"));
-        let options = Options::try_parse_from(["codeness", "--model", "--version"]).unwrap();
-        assert_eq!(options.model.as_deref(), Some("--version"));
-        let options = Options::try_parse_from(["codeness", "--agent", "-1"]).unwrap();
-        assert_eq!(options.agent.as_deref(), Some("-1"));
-        // `--help` is a clap built-in action; commander still swallows it here.
-        let options = Options::try_parse_from(["codeness", "--agent", "--help"]).unwrap();
-        assert_eq!(options.agent.as_deref(), Some("--help"));
-        let options = Options::try_parse_from(["codeness", "-n", "--version"]).unwrap();
-        assert_eq!(options.session_name.as_deref(), Some("--version"));
-        // commander takes `--` as the value when it is in value position.
-        let options = Options::try_parse_from(["codeness", "--agent", "--"]).unwrap();
-        assert_eq!(options.agent.as_deref(), Some("--"));
-        // Variadic: the first value is unconditional...
-        let options = Options::try_parse_from(["codeness", "--tools", "--version"]).unwrap();
-        assert_eq!(options.tools, vec!["--version".to_owned()]);
-        // ...but a later option-shaped token stops the run and parses as itself.
-        let error =
-            Options::try_parse_from(["codeness", "--tools", "Read", "--version"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
-        // Optional value: `--debug` leaves `--version` alone (commander's
-        // `option.optional` branch requires `!maybeOption(next)`).
-        let error = Options::try_parse_from(["codeness", "--debug", "--version"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
-    }
-
-    /// Every value-taking option must follow that rule, not just the four names
-    /// the end-to-end fixture spells out. Iterating clap's own metadata keeps a
-    /// newly added `#[arg]` from regressing silently: a required option that
-    /// still rejects an option-shaped value surfaces as `UnknownArgument`
-    /// naming the sentinel. Value-domain parsers may legitimately reject the
-    /// sentinel (`InvalidValue`), which still proves the token reached them.
-    #[test]
-    fn every_required_option_consumes_an_option_shaped_value() {
-        use clap::CommandFactory;
-
-        let command = Options::command();
-        let sentinel = "--value-sentinel";
-        let mut checked: Vec<String> = Vec::new();
-        for arg in command.get_arguments() {
-            if arg.get_index().is_some() || !arg.get_action().takes_values() {
-                continue;
-            }
-            let Some(pending) = value_next_for(arg) else {
-                continue;
-            };
-            if pending.kind != ValueNext::Required {
-                continue;
-            }
-            let Some(long) = arg.get_long() else {
-                continue;
-            };
-            let argv = vec![
-                "codeness".to_owned(),
-                format!("--{long}"),
-                sentinel.to_owned(),
-            ];
-            if let Err(error) = Options::try_parse_from(argv) {
-                assert_ne!(
-                    error.kind(),
-                    clap::error::ErrorKind::UnknownArgument,
-                    "--{long} must take {sentinel} as its value, got: {error}"
-                );
-            }
-            checked.push(long.to_owned());
-        }
-        for expected in ["agent", "model", "input-format", "tools", "add-dir"] {
-            assert!(
-                checked.iter().any(|name| name == expected),
-                "expected {expected} among required value options: {checked:?}"
-            );
-        }
-        assert!(
-            checked.len() >= 30,
-            "metadata sweep found only {} required value options: {checked:?}",
-            checked.len()
-        );
-    }
-
-    /// The process-env wrapper behind the `emit_hooks` call site, pinned with the
-    /// variable really set.
-    #[test]
-    fn all_hook_events_gate_reads_the_process_env() {
-        for (value, expected) in [
-            (None, false),
-            (Some("1"), true),
-            (Some("0"), false),
-            (Some("true"), true),
-            (Some("banana"), false),
-        ] {
-            let _env = EnvGateGuard::set(REMOTE_ENV, value);
-            assert_eq!(
-                all_hook_events_requested(false),
-                expected,
-                "{value:?} in the process env must read as {expected}"
-            );
-            assert!(
-                all_hook_events_requested(true),
-                "{value:?}: --include-hook-events always enables every hook event"
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

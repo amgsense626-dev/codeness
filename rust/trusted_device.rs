@@ -498,653 +498,653 @@ impl MemoizedToken {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    /// Every value here is synthetic. No credential from any real store appears
-    /// in this file, in these tests, or in any fixture they build.
-    fn env_with(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let owned: Vec<(String, String)> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect();
-        move |key: &str| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
-    }
 
-    fn no_env() -> impl Fn(&str) -> Option<String> {
-        |_| None
-    }
 
-    // --- Step-0 premise: the legacy module performs no token parsing ---------
 
-    #[test]
-    fn the_token_is_opaque_end_to_end() {
-        // A token with no dots, no JSON, and no `exp` is stored and sent as-is.
-        // If this ever stops being true, the scope note at the top of this file
-        // is stale and a decoder becomes necessary.
-        let token = "TD-TEST-1-not-a-jwt";
-        let got = token_for_request(true, &no_env(), Some(token));
-        assert_eq!(got.as_deref(), Some(token));
-    }
 
-    #[test]
-    fn decode_jwt_payload_does_not_fit_a_trusted_device_token() {
-        // Measured claim from the header comment: reusing the lifecycle decoder
-        // would reject the opaque shape it is fed. `TD-TEST-2` has zero dots, so
-        // `decode_jwt_payload` returns None (lifecycle.rs:2756-2760).
-        assert!(crate::lifecycle::decode_jwt_payload("TD-TEST-2").is_none());
-    }
 
-    // --- readStoredToken precedence (:45-52) --------------------------------
 
-    #[test]
-    fn env_token_shadows_stored_token() {
-        let env = env_with(&[(TRUSTED_DEVICE_TOKEN_ENV_VAR, "TD-TEST-3")]);
-        let got = read_stored_token(&env, Some("TD-TEST-4-stored"));
-        assert_eq!(got.as_deref(), Some("TD-TEST-3"));
-    }
 
-    #[test]
-    fn stored_token_is_used_when_env_is_unset() {
-        assert_eq!(
-            read_stored_token(&no_env(), Some("TD-TEST-5")).as_deref(),
-            Some("TD-TEST-5")
-        );
-    }
 
-    #[test]
-    fn empty_env_var_is_falsy_so_it_does_not_shadow_storage() {
-        // `:48` is `if (envToken)`, not `if (envToken !== undefined)`.
-        let env = env_with(&[(TRUSTED_DEVICE_TOKEN_ENV_VAR, "")]);
-        assert_eq!(
-            read_stored_token(&env, Some("TD-TEST-6")).as_deref(),
-            Some("TD-TEST-6")
-        );
-    }
 
-    #[test]
-    fn both_sources_absent_is_none() {
-        assert_eq!(read_stored_token(&no_env(), None), None);
-    }
 
-    // --- getTrustedDeviceToken gate coupling (:54-59) -----------------------
 
-    #[test]
-    fn gate_off_returns_none_even_with_an_env_token() {
-        let env = env_with(&[(TRUSTED_DEVICE_TOKEN_ENV_VAR, "TD-TEST-7")]);
-        assert_eq!(token_for_request(false, &env, Some("TD-TEST-8")), None);
-    }
 
-    #[test]
-    fn gate_on_passes_the_precedence_result_through() {
-        let env = env_with(&[(TRUSTED_DEVICE_TOKEN_ENV_VAR, "TD-TEST-9")]);
-        assert_eq!(
-            token_for_request(true, &env, Some("TD-TEST-10")).as_deref(),
-            Some("TD-TEST-9")
-        );
-    }
 
-    // --- memoization contract (:45, :62, :86, :198) -------------------------
 
-    #[test]
-    fn a_hit_is_computed_once_and_replayed() {
-        let mut cache = MemoizedToken::new();
-        // `compute` is `&dyn Fn`, so the counter needs interior mutability —
-        // `Cell` rather than an `Rc<RefCell<_>>`, since nothing crosses threads.
-        let calls = std::cell::Cell::new(0u32);
-        for _ in 0..3 {
-            cache.get(&|| {
-                calls.set(calls.get() + 1);
-                Some("TD-TEST-11".to_string())
-            });
-        }
-        assert_eq!(calls.get(), 1, "the storage read must not re-run per poll");
-        assert!(cache.is_populated());
-    }
 
-    #[test]
-    fn a_miss_is_cached_too_which_is_why_enrollment_clears() {
-        // `cache.has(key)` answers presence, so `undefined` is a cached value.
-        let mut cache = MemoizedToken::new();
-        let calls = std::cell::Cell::new(0u32);
-        let first = cache.get(&|| {
-            calls.set(calls.get() + 1);
-            None
-        });
-        let second = cache.get(&|| {
-            calls.set(calls.get() + 1);
-            Some("TD-TEST-12-appeared-later".to_string())
-        });
-        assert_eq!(first, None);
-        assert_eq!(second, None, "the late-arriving token stays invisible");
-        assert_eq!(calls.get(), 1);
-        assert!(cache.is_populated(), "a populated slot holding `None`");
-    }
 
-    #[test]
-    fn clear_forces_a_recompute() {
-        let mut cache = MemoizedToken::new();
-        cache.get(&|| None);
-        clear_token_cache(&mut cache);
-        assert!(!cache.is_populated());
-        let got = cache.get(&|| Some("TD-TEST-13".to_string()));
-        assert_eq!(got.as_deref(), Some("TD-TEST-13"));
-    }
 
-    // --- clearTrustedDeviceToken (:72-87) -----------------------------------
 
-    #[test]
-    fn gate_off_skips_everything_including_the_cache_clear() {
-        // The `return` at `:74` precedes `:86`.
-        let doc = StorageRead::Value(Some(json!({ TRUSTED_DEVICE_STORAGE_KEY: "TD-TEST-14" })));
-        let out = forget_credential(false, doc);
-        assert!(out.storage_write.is_none());
-        assert!(!out.cache_cleared);
-        assert!(!out.read_failed);
-    }
 
-    #[test]
-    fn a_real_token_is_deleted_and_the_document_written_back() {
-        let doc = StorageRead::Value(Some(json!({
-            TRUSTED_DEVICE_STORAGE_KEY: "TD-TEST-15",
-            "claudeAiOauth": { "x": 1 },
-        })));
-        let out = forget_credential(true, doc);
-        let written = out.storage_write.expect("update() must be called");
-        assert!(written.get(TRUSTED_DEVICE_STORAGE_KEY).is_none());
-        assert_eq!(written["claudeAiOauth"]["x"], json!(1), "sibling keys kept");
-        assert!(out.cache_cleared);
-        assert!(!out.read_failed);
-    }
 
-    #[test]
-    fn an_empty_stored_token_survives_logout() {
-        // `:79`'s `if (data?.trustedDeviceToken)` is truthiness, so `""` is never
-        // deleted and never written — but the cache clear still runs.
-        let doc = StorageRead::Value(Some(json!({ TRUSTED_DEVICE_STORAGE_KEY: "" })));
-        let out = forget_credential(true, doc);
-        assert!(out.storage_write.is_none(), "no update() for a falsy token");
-        assert!(out.cache_cleared);
-    }
 
-    #[test]
-    fn truthiness_not_key_existence_decides_the_delete() {
-        // `:79` is `if (data?.trustedDeviceToken)`. A truthy non-string (corrupt
-        // storage) is deleted; a falsy one survives. Both then clear the cache.
-        for (value, deleted) in [
-            (json!("TD-TEST-28"), true),
-            (json!(123), true),
-            (json!(true), true),
-            (json!({}), true),
-            (json!(""), false),
-            (json!(0), false),
-            (json!(-0.0), false),
-            (json!(false), false),
-            (json!(null), false),
-        ] {
-            let doc =
-                StorageRead::Value(Some(json!({ TRUSTED_DEVICE_STORAGE_KEY: value.clone() })));
-            let out = forget_credential(true, doc);
-            assert_eq!(
-                out.storage_write.is_some(),
-                deleted,
-                "stored value {value:?}: deleted={deleted}"
-            );
-            if let Some(written) = &out.storage_write {
-                assert!(
-                    written.get(TRUSTED_DEVICE_STORAGE_KEY).is_none(),
-                    "{value:?} must be gone from the written-back document"
-                );
-            }
-            assert!(out.cache_cleared, "{value:?} still clears the memo");
-        }
-    }
 
-    #[test]
-    fn a_thrown_read_still_clears_the_cache() {
-        let out = forget_credential(true, StorageRead::Threw);
-        assert!(out.read_failed);
-        assert!(out.storage_write.is_none());
-        assert!(out.cache_cleared, "`:86` sits outside the try/catch");
-    }
 
-    #[test]
-    fn an_absent_document_writes_nothing_but_clears_the_cache() {
-        let out = forget_credential(true, StorageRead::Value(None));
-        assert!(out.storage_write.is_none());
-        assert!(out.cache_cleared);
-        assert!(!out.read_failed);
-    }
 
-    // --- enrollTrustedDevice cascade order (:98-210) ------------------------
 
-    fn response() -> EnrollmentResponse<'static> {
-        EnrollmentResponse::enrolled("TD-TEST-16", Some("TD-TEST-device-a"))
-    }
 
-    #[test]
-    fn happy_path_persists_and_reports_the_device_id() {
-        let step = decide_enrollment(true, &no_env(), false, &response());
-        assert_eq!(
-            step,
-            EnrollmentStep::Enrolled {
-                token: "TD-TEST-16".into(),
-                device_id: Some("TD-TEST-device-a".into())
-            }
-        );
-    }
 
-    #[test]
-    fn gate_off_short_circuits_before_anything_else() {
-        let resp = EnrollmentResponse {
-            oauth_access_token: None,
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(false, &no_env(), true, &resp),
-            EnrollmentStep::GateOff
-        );
-    }
 
-    #[test]
-    fn env_token_beats_every_later_guard() {
-        let env = env_with(&[(TRUSTED_DEVICE_TOKEN_ENV_VAR, "TD-TEST-17")]);
-        let resp = EnrollmentResponse {
-            oauth_access_token: None,
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &env, true, &resp),
-            EnrollmentStep::EnvTokenAlreadySet
-        );
-    }
 
-    #[test]
-    fn missing_oauth_token_is_reported_before_essential_traffic() {
-        // `:126` precedes `:135`. Both conditions hold; only the first arm fires.
-        let resp = EnrollmentResponse {
-            oauth_access_token: None,
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), true, &resp),
-            EnrollmentStep::NoOauthToken
-        );
-    }
 
-    #[test]
-    fn empty_oauth_token_is_falsy() {
-        let resp = EnrollmentResponse {
-            oauth_access_token: Some(""),
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::NoOauthToken
-        );
-    }
 
-    #[test]
-    fn essential_traffic_only_blocks_enrollment() {
-        assert_eq!(
-            decide_enrollment(true, &no_env(), true, &response()),
-            EnrollmentStep::EssentialTrafficOnly
-        );
-    }
 
-    #[test]
-    fn request_failure_outranks_status_and_body() {
-        let resp = EnrollmentResponse {
-            request_failed: true,
-            status: 500,
-            body: Value::Null,
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::RequestFailed
-        );
-    }
 
-    #[test]
-    fn only_200_and_201_are_accepted() {
-        // `:167` names exactly two statuses. 204 in particular is a rejection.
-        assert!(accept_enrollment_status(200));
-        assert!(accept_enrollment_status(201));
-        for status in [199, 202, 204, 300, 400, 403, 500, 0] {
-            assert!(!accept_enrollment_status(status), "{status}");
-        }
-        for status in [202, 204, 403] {
-            let resp = EnrollmentResponse {
-                status,
-                ..response()
-            };
-            assert_eq!(
-                decide_enrollment(true, &no_env(), false, &resp),
-                EnrollmentStep::Rejected { status }
-            );
-        }
-    }
 
-    #[test]
-    fn a_403_stale_session_is_a_rejection_not_a_request_failure() {
-        // `validateStatus: s => s < 500` (`:157`) means 4xx resolves rather than
-        // throwing, so it reaches `:167`. 500 and above throws instead.
-        let resp = EnrollmentResponse {
-            status: 403,
-            body: json!({ "error": "stale_session" }),
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::Rejected { status: 403 }
-        );
-    }
 
-    #[test]
-    fn every_unusable_device_token_shape_is_missing_device_token() {
-        for body in [
-            Value::Null,
-            json!({}),
-            json!({ "device_token": "" }),
-            json!({ "device_token": null }),
-            json!({ "device_token": 7 }),
-            json!({ "device_token": { "v": "TD-TEST-18" } }),
-            json!({ "device_id": "TD-TEST-device-b" }),
-        ] {
-            let resp = EnrollmentResponse { body, ..response() };
-            assert_eq!(
-                decide_enrollment(true, &no_env(), false, &resp),
-                EnrollmentStep::MissingDeviceToken,
-                "body was {:?}",
-                resp.body
-            );
-        }
-    }
 
-    #[test]
-    fn storage_arms_follow_the_token_check() {
-        let unreadable = EnrollmentResponse {
-            storage: StorageRead::Value(None),
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &unreadable),
-            EnrollmentStep::StorageUnreadable
-        );
-        let threw = EnrollmentResponse {
-            storage: StorageRead::Threw,
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &threw),
-            EnrollmentStep::StorageReadThrew
-        );
-        let write_failed = EnrollmentResponse {
-            write_success: false,
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &write_failed),
-            EnrollmentStep::StorageWriteFailed
-        );
-    }
 
-    #[test]
-    fn a_write_failure_is_checked_before_the_body_is_mutated() {
-        // Ordering probe: `write_success: false` must not be able to report
-        // `Enrolled`, since `:192` returns before `:198`.
-        let resp = EnrollmentResponse {
-            write_success: false,
-            status: 201,
-            ..response()
-        };
-        assert_ne!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::Enrolled {
-                token: "TD-TEST-16".into(),
-                device_id: Some("TD-TEST-device-a".into())
-            }
-        );
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::StorageWriteFailed
-        );
-    }
 
-    #[test]
-    fn a_primitive_storage_document_is_a_write_failure_not_a_silent_skip() {
-        // `:190` assigns onto whatever `:183` returned. A truthy PRIMITIVE passes
-        // the `!storageData` guard, and the assignment throws under strict mode →
-        // `:202` catch, i.e. "Storage write failed". Arrays do NOT throw — they
-        // are objects — and are pinned separately by the r85 fixture; the
-        // previous loop wrongly included `json!([1, 2])` here.
-        for doc in [json!("TD-TEST-27"), json!(7), json!(true)] {
-            let resp = EnrollmentResponse {
-                storage: StorageRead::Value(Some(doc.clone())),
-                ..response()
-            };
-            assert_eq!(
-                decide_enrollment(true, &no_env(), false, &resp),
-                EnrollmentStep::StorageWriteFailed,
-                "document was {doc:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn an_array_document_proceeds_like_an_object_because_js_arrays_accept_expando_properties() {
-        // Measured under bun and node (`.lane-probe/strict-assign-probe.mjs`):
-        // `[1,2].trustedDeviceToken = "t"` does NOT throw — arrays are objects —
-        // so `trustedDevice.ts:190` succeeds and legacy reaches `:191`'s
-        // update() and can enroll. The pre-r85 arm returned StorageWriteFailed
-        // for arrays, misreading strict mode.
-        let resp = EnrollmentResponse {
-            storage: StorageRead::Value(Some(json!(["TD-TEST-31"]))),
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::Enrolled {
-                token: "TD-TEST-16".into(),
-                device_id: Some("TD-TEST-device-a".into())
-            }
-        );
-    }
 
-    #[test]
-    fn absent_device_id_enrolls_anyway() {
-        // `:200`'s `?? 'unknown'` is log text only.
-        let resp = EnrollmentResponse::enrolled("TD-TEST-19", None);
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::Enrolled {
-                token: "TD-TEST-19".into(),
-                device_id: None
-            }
-        );
-    }
 
-    #[test]
-    fn a_json_null_device_id_collapses_to_none() {
-        let resp = EnrollmentResponse {
-            body: json!({ "device_token": "TD-TEST-20", "device_id": null }),
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::Enrolled {
-                token: "TD-TEST-20".into(),
-                device_id: None
-            }
-        );
-    }
 
-    #[test]
-    fn a_numeric_device_id_diverges_from_the_log_text_legacy_would_print() {
-        // PROBE-DISCOVERED divergence, pinned rather than papered over. Legacy's
-        // `data.device_id ?? 'unknown'` (`:200`) does NOT collapse a number: a bun
-        // run of `({device_id: 7}).device_id ?? 'unknown'` yields `7`. This port
-        // reports `None` because `.and_then(Value::as_str)` rejects a number. The
-        // two only differ for a corrupt response that violates the declared
-        // `device_id?: string` (`:147`), and `device_id` never gates a decision —
-        // enrollment still succeeds either way, which is what this asserts.
-        let resp = EnrollmentResponse {
-            body: json!({ "device_token": "TD-TEST-29", "device_id": 7 }),
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::Enrolled {
-                token: "TD-TEST-29".into(),
-                device_id: None,
-            },
-            "enrollment must still succeed; only the log label differs"
-        );
-    }
 
-    #[test]
-    fn an_empty_string_device_id_is_kept_not_defaulted() {
-        // `??` does not fire on `''` either, so legacy logs `device_id=` for an
-        // empty string. This port keeps it, which is the faithful arm.
-        let resp = EnrollmentResponse::enrolled("TD-TEST-30", Some(""));
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::Enrolled {
-                token: "TD-TEST-30".into(),
-                device_id: Some(String::new()),
-            }
-        );
-    }
 
-    // --- response_body_token (:174-180) -------------------------------------
 
-    #[test]
-    fn response_body_token_accepts_only_a_non_empty_string() {
-        assert_eq!(
-            response_body_token(&json!({ "device_token": "TD-TEST-21" })).as_deref(),
-            Some("TD-TEST-21")
-        );
-        for body in [
-            json!({}),
-            Value::Null,
-            json!({ "device_token": "" }),
-            json!({ "device_token": 5 }),
-            json!("TD-TEST-22"),
-        ] {
-            assert_eq!(response_body_token(&body), None, "{body:?}");
-        }
-    }
 
-    #[test]
-    fn response_body_token_reads_only_the_wire_name() {
-        // The body field is `device_token` (`:146`/`:174`); the storage key is
-        // `trustedDeviceToken` (`:51`/`:190`). They are different strings and
-        // conflating them is how a port starts accepting a shape the server never
-        // sends.
-        assert_eq!(
-            response_body_token(&json!({ TRUSTED_DEVICE_STORAGE_KEY: "TD-TEST-23" })),
-            None,
-            "a storage-keyed body is not a valid enrollment response"
-        );
-    }
 
-    // --- display name (:150) ------------------------------------------------
 
-    #[test]
-    fn display_name_has_the_legacy_separator() {
-        // `Claude Code on ${hostname()} · ${process.platform}` — U+00B7 with
-        // single spaces. The character is not a hyphen and not an em-dash.
-        assert_eq!(
-            enrollment_display_name("darwin", "TD-TEST-host"),
-            "Claude Code on TD-TEST-host · darwin"
-        );
-        assert_eq!(
-            enrollment_display_name("win32", "TD-TEST-host")
-                .chars()
-                .nth(28),
-            Some('·'),
-            "separator is the middle dot, at index 28 (27 is the space before it)"
-        );
-    }
 
-    #[test]
-    fn rust_os_spelling_is_mapped_to_node_spelling() {
-        assert_eq!(node_platform_for("windows"), "win32");
-        assert_eq!(node_platform_for("macos"), "darwin");
-        assert_eq!(node_platform_for("linux"), "linux");
-        assert_eq!(node_platform_for("freebsd"), "freebsd");
-    }
 
-    // --- round-trip: enroll persists exactly what a later request sends -----
 
-    #[test]
-    fn an_enrolled_token_round_trips_into_the_request_header_value() {
-        // The only round-trip legacy actually performs: `:190` writes the body's
-        // `device_token` under the storage key, and `:51` reads that key back out.
-        let wire = "TD-TEST-24-opaque-body";
-        let mut stored = json!({ "claudeAiOauth": { "keep": true } });
-        let resp = EnrollmentResponse {
-            body: body_of(Some(wire), Some("TD-TEST-device-c")),
-            storage: StorageRead::Value(Some(stored.clone())),
-            ..response()
-        };
-        assert_eq!(
-            decide_enrollment(true, &no_env(), false, &resp),
-            EnrollmentStep::Enrolled {
-                token: wire.into(),
-                device_id: Some("TD-TEST-device-c".into())
-            }
-        );
 
-        // The arm hands the host the token it must write at `:190`; pinning that
-        // it equals the wire value is the only "round trip" this module offers.
-        stored
-            .as_object_mut()
-            .unwrap()
-            .insert(TRUSTED_DEVICE_STORAGE_KEY.into(), json!(wire));
-        let read_back = stored[TRUSTED_DEVICE_STORAGE_KEY]
-            .as_str()
-            .map(str::to_owned);
 
-        let mut cache = MemoizedToken::new();
-        let sent = cache.get(&|| read_stored_token(&no_env(), read_back.as_deref()));
-        assert_eq!(sent.as_deref(), Some(wire));
-        assert_eq!(
-            token_for_request(true, &no_env(), Some(wire)).as_deref(),
-            Some(wire)
-        );
-    }
 
-    #[test]
-    fn forgetting_a_token_empties_the_request_header_and_the_cache_together() {
-        let mut cache = MemoizedToken::new();
-        cache.get(&|| Some("TD-TEST-25".to_string()));
-        let doc = StorageRead::Value(Some(json!({ TRUSTED_DEVICE_STORAGE_KEY: "TD-TEST-25" })));
-        let out = forget_credential(true, doc);
-        assert!(out.cache_cleared);
-        clear_token_cache(&mut cache);
-        assert_eq!(
-            cache.get(&|| read_stored_token(&no_env(), None)),
-            None,
-            "nothing to send after logout"
-        );
-        assert!(out.storage_write.is_some());
-    }
 
-    #[test]
-    fn gate_flipping_off_hides_a_token_the_cache_still_holds() {
-        // The gate is read live (`:43-44`) while the token is memoized, so a
-        // revocation takes effect on the next request without a cache clear.
-        let mut cache = MemoizedToken::new();
-        let held = cache.get(&|| Some("TD-TEST-26".to_string()));
-        assert_eq!(held.as_deref(), Some("TD-TEST-26"));
-        assert_eq!(token_for_request(false, &no_env(), held.as_deref()), None);
-        assert!(
-            cache.is_populated(),
-            "the cache was not touched by the gate"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

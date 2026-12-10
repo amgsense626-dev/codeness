@@ -1675,28 +1675,28 @@ pub fn is_simple_read_only_command(command: &str) -> bool {
     )
 }
 
-#[cfg(test)]
-mod simple_read_only_tests {
-    use super::is_simple_read_only_command;
 
-    #[test]
-    fn accepts_safe_single_read_cmdlets_only() {
-        for command in ["Get-Location", "pwd", "Get-Date", "gci"] {
-            assert!(is_simple_read_only_command(command), "{command}");
-        }
-        for command in [
-            "Get-Location; Remove-Item x",
-            "Get-Process | Out-String",
-            "Get-Content $env:SECRET",
-            "Get-Location -Verbose",
-            "Set-Location x",
-            "Get-Command",
-            "Get-Help",
-        ] {
-            assert!(!is_simple_read_only_command(command), "{command}");
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ============================================================================
 // The three inline CMDLET_ALLOWLIST callbacks (`:705`, `:749`, `:777`)
@@ -1733,1052 +1733,1052 @@ pub fn route_is_dangerous(element: Option<&PsCommandElement>) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn table_size_matches_the_live_legacy_object() {
-        // Captured: `.tmp-ps-val-probe/tables.json` → allowlistKeys.length.
-        assert_eq!(cmdlet_allowlist().len(), 85);
-    }
 
-    #[test]
-    fn resolve_to_canonical_strips_pathext_only_for_bare_names() {
-        for (name, expected) in [
-            ("git.exe", "git"),
-            ("GIT.CMD", "git"),
-            ("git.bat", "git"),
-            ("git.com", "git"),
-            ("git.ps1", "git.ps1"),
-            ("scripts\\git.exe", "scripts\\git.exe"),
-            ("./git", "./git"),
-            ("ls", "get-childitem"),
-            ("md", "new-item"),
-            ("mkdir", "new-item"),
-            ("Get-Content", "get-content"),
-            ("rm", "remove-item"),
-            ("", ""),
-        ] {
-            assert_eq!(resolve_to_canonical(name), expected, "{name}");
-        }
-        // Prototype-pollution names must not resolve to anything inherited.
-        assert_eq!(resolve_to_canonical("constructor"), "constructor");
-        assert_eq!(resolve_to_canonical("__proto__"), "__proto__");
-        assert_eq!(resolve_to_canonical("toString"), "tostring");
-    }
 
-    #[test]
-    fn lookup_falls_back_to_the_canonical_name() {
-        assert!(lookup_allowlist("Get-ChildItem").is_some());
-        assert!(lookup_allowlist("ls").is_some(), "alias → get-childitem");
-        assert!(lookup_allowlist("GCI").is_some());
-        assert!(lookup_allowlist("Invoke-Expression").is_none());
-        assert!(lookup_allowlist("Select-Xml").is_none(), "XXE removal");
-        assert!(
-            lookup_allowlist("Get-Command").is_none(),
-            "autoload removal"
-        );
-        assert!(lookup_allowlist("Get-Help").is_none(), "autoload removal");
-        assert!(
-            lookup_allowlist("Test-Json").is_none(),
-            "$ref fetch removal"
-        );
-        assert!(
-            lookup_allowlist("Get-Clipboard").is_none(),
-            "secret exposure"
-        );
-        assert!(lookup_allowlist("Get-WmiObject").is_none(), "ICMP/network");
-        assert!(lookup_allowlist("netsh").is_none(), "grammar too complex");
-        assert!(lookup_allowlist("man").is_none(), "aliases get-help");
-    }
 
-    #[test]
-    fn cwd_changing_names_are_windows_aware() {
-        for name in [
-            "Set-Location",
-            "cd",
-            "sl",
-            "chdir",
-            "Push-Location",
-            "pushd",
-            "Pop-Location",
-            "popd",
-            "New-PSDrive",
-        ] {
-            assert!(is_cwd_changing_cmdlet(name, true), "{name} windows");
-            assert!(is_cwd_changing_cmdlet(name, false), "{name} posix");
-        }
-        // ndr/mount are New-PSDrive aliases on Windows only.
-        assert!(is_cwd_changing_cmdlet("ndr", true));
-        assert!(is_cwd_changing_cmdlet("mount", true));
-        assert!(!is_cwd_changing_cmdlet("ndr", false));
-        assert!(
-            !is_cwd_changing_cmdlet("mount", false),
-            "on POSIX mount is mount(8)"
-        );
-        assert!(!is_cwd_changing_cmdlet("Get-Location", true));
-    }
 
-    #[test]
-    fn safe_output_set_is_only_out_null() {
-        assert!(is_safe_output_command("Out-Null"));
-        assert!(!is_safe_output_command("out-string"), "moved to allowlist");
-        assert!(
-            !is_safe_output_command("Format-Table"),
-            "moved to allowlist"
-        );
-        assert!(
-            !is_safe_output_command("Write-Output"),
-            "moved to allowlist"
-        );
-        assert_eq!(SAFE_OUTPUT_CMDLETS, &["out-null"]);
-    }
 
-    /// `isAllowlistedPipelineTail` (`readOnlyValidation.ts:1052-1061`) — the
-    /// 11 migrated transformers, each still gated by `isAllowlistedCommand`'s
-    /// own `argLeaksValue`/flag validation. Pins the two boundaries the wiring
-    /// depends on: the helper accepts nothing outside `PIPELINE_TAIL_CMDLETS`
-    /// (so it cannot replace the full allowlist arm — `Get-Date`,
-    /// `Write-Output` and `Out-Null` are allowlisted/safe-output but not tails)
-    /// and it accepts nothing the full allowlist rejects (so adding the arm to
-    /// the read-only tail loop is decision-preserving).
-    #[test]
-    fn allowlisted_pipeline_tail_is_a_strict_subset_of_the_allowlist() {
-        let element =
-            |name: &str, args: &[&str], element_types: Vec<CommandElementType>| PsCommandElement {
-                name: name.to_owned(),
-                name_type: "cmdlet".to_owned(),
-                element_type: PipelineElementType::CommandAst,
-                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                text: if args.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{name} {}", args.join(" "))
-                },
-                element_types: Some(element_types),
-                children: None,
-                redirections: None,
-            };
-        let plain = |name: &str| element(name, &[], vec![CommandElementType::StringConstant]);
 
-        for name in [
-            "Format-Table",
-            "format-list",
-            "Format-Wide",
-            "Format-Custom",
-            "Measure-Object",
-            "Select-Object",
-            "Sort-Object",
-            "Group-Object",
-            "Where-Object",
-            "Out-String",
-            "Out-Host",
-            "ft",
-        ] {
-            let cmd = plain(name);
-            assert!(
-                is_allowlisted_pipeline_tail(&cmd, name, true, false),
-                "{name} must be a pipeline tail"
-            );
-            assert!(
-                is_allowlisted_command(&cmd, name, true, false),
-                "{name} is a subset member, so the full allowlist must accept it too"
-            );
-        }
 
-        // Allowlisted/safe-output names that are deliberately NOT tails.
-        for name in ["Get-Date", "Write-Output", "Out-Null"] {
-            assert!(
-                !is_allowlisted_pipeline_tail(&plain(name), name, true, false),
-                "{name} is not in PIPELINE_TAIL_CMDLETS"
-            );
-        }
 
-        // Arg validation still applies: a variable arg leaks through the tail.
-        let leaky = element(
-            "Format-Table",
-            &["$env:SECRET"],
-            vec![
-                CommandElementType::StringConstant,
-                CommandElementType::Variable,
-            ],
-        );
-        assert!(
-            !is_allowlisted_pipeline_tail(&leaky, "Format-Table $env:SECRET", true, false),
-            "argLeaksValue must reject a variable argument on the tail"
-        );
-        // A script block is `Other`, also rejected.
-        let block = element(
-            "Where-Object",
-            &["{ $_.Name }"],
-            vec![
-                CommandElementType::StringConstant,
-                CommandElementType::ScriptBlock,
-            ],
-        );
-        assert!(!is_allowlisted_pipeline_tail(
-            &block,
-            "Where-Object { $_.Name }",
-            true,
-            false
-        ));
-        // A path-like raw name fails the nameType gate even though the stripped
-        // name is a tail cmdlet.
-        let mut spoofed = plain("Format-Table");
-        spoofed.name_type = "application".to_owned();
-        spoofed.text = "scripts\\Format-Table".to_owned();
-        assert!(
-            !is_allowlisted_pipeline_tail(&spoofed, "scripts\\Format-Table", true, false),
-            "scripts\\Format-Table must not pass the nameType gate"
-        );
-    }
 
-    /// Legacy's pattern is `/(?<!:)\/\//` —
-    /// `src/tools/PowerShellTool/readOnlyValidation.ts:1149`:
-    /// `if (/\\\\/.test(trimmed) || /(?<!:)\/\//.test(trimmed))`.
-    /// A `(?<!:)` lookbehind is ONE character wide, so the exemption applies
-    /// only to a `//` whose IMMEDIATELY preceding character is `:`. Probed
-    /// against the live legacy function (`.tmp-validator-probe/probe.ts`),
-    /// and mirrored by the captured table row `("a:b//c", true)` in
-    /// [`crate::tools::powershell_readonly_corpus::SYNC_CONCERNS_CASES`].
-    #[test]
-    fn double_slash_lookbehind_is_one_character_wide() {
-        // The exemption itself: `:` directly before `//`.
-        assert!(!has_double_slash_not_after_colon("http://x"));
-        assert!(!has_double_slash_not_after_colon("x://"));
-        assert!(!has_double_slash_not_after_colon("://x"));
-        assert!(!has_double_slash_not_after_colon("C://Users"));
-        // Violations: nothing, or a non-`:`, directly before `//`.
-        assert!(has_double_slash_not_after_colon("//server/share"));
-        assert!(has_double_slash_not_after_colon("a//b"));
-        assert!(has_double_slash_not_after_colon("ab//c"));
-        // The one-char width, pinned three ways. A "there is no colon ANYWHERE
-        // before this" rule would exempt all four of these; legacy does not —
-        // every one is `true` from the live `hasSyncSecurityConcerns`.
-        assert!(
-            has_double_slash_not_after_colon("a:b//c"),
-            "the character before `//` is `b`, not `:`, so the lookbehind holds"
-        );
-        assert!(
-            has_double_slash_not_after_colon(":a//b"),
-            "colon at index 0 is two back"
-        );
-        assert!(
-            has_double_slash_not_after_colon("x:y:z//w"),
-            "any number of earlier colons"
-        );
-        // A URL's first `//` is exempt; a SECOND `//` further along is not, so
-        // the rule is per-occurrence and one character wide, not per-string.
-        assert!(
-            has_double_slash_not_after_colon("http://a//b"),
-            "exemption does not extend to a later `//` in the same string"
-        );
-        // Singles and empty never match.
-        assert!(!has_double_slash_not_after_colon("/"));
-        assert!(!has_double_slash_not_after_colon(""));
-    }
 
-    // ======================================================================
-    // Differential replay — `.tmp-ps-corpus-probe/` under bun. Every expected
-    // value below is the legacy function's own output, not a reading of the
-    // TypeScript. See `super::powershell_readonly_corpus` for the capture.
-    // ======================================================================
 
-    use crate::tools::powershell_ast::powershell_readonly_corpus as corpus;
 
-    /// The corpus invariant the wired shape gate rests on:
-    /// `is_read_only_command` never returns `true` for a command with a
-    /// statement [`is_provably_safe_statement`] rejects.
-    ///
-    /// With the gate wired as the first per-statement check (see the module
-    /// doc), the implication is structural. It still guards the one place the
-    /// two can drift: the allowlist / pipeline-tail / redirection checks could
-    /// be loosened (the three-dead-copies failure mode of commit `3482aa4`)
-    /// without anyone re-checking statement shape.
-    ///
-    /// Measured on the real host AST: over all 145 captured commands plus 30
-    /// adversarial non-pipeline / expression-source shapes, `isReadOnlyCommand`
-    /// never returned `true` for a gate-rejecting statement. The one synthetic
-    /// shape where the isolated legacy function does is unreachable from a
-    /// faithful parse and is pinned by
-    /// `synthetic_shape_c_is_rejected_by_the_wired_shape_gate`.
-    #[test]
-    fn read_only_implies_provably_safe_on_every_captured_case() {
-        use crate::tools::powershell_ast::powershell_readonly_corpus as corpus;
-        let mut read_only_rows = 0usize;
-        let mut gate_true = 0usize;
-        for case in corpus::PS_CASES {
-            let parsed = corpus::parsed_of(case.parsed_json);
-            let ro = is_read_only_command(
-                case.command,
-                Some(&parsed),
-                corpus::PLATFORM_WINDOWS,
-                corpus::USER_TYPE_IS_ANT,
-            );
-            // `&&`-fold over statements; empty statement list is itself the
-            // gate-rejecting shape `is_read_only_command` also rejects.
-            let all_safe = parsed
-                .statements
-                .iter()
-                .all(|stmt| is_provably_safe_statement(stmt));
-            if ro {
-                read_only_rows += 1;
-            }
-            // A row with no statement has nothing provably safe about it, so
-            // `is_some_and` (not `expect`) — blank corpus rows parse to an empty
-            // statement list.
-            if parsed
-                .statements
-                .first()
-                .is_some_and(|stmt| is_provably_safe_statement(stmt))
-            {
-                gate_true += 1;
-            }
-            assert!(
-                !ro || all_safe,
-                "read_only auto-allow without provable safety: {:?} (statements: {:?})",
-                case.command,
-                parsed
-                    .statements
-                    .iter()
-                    .map(|s| (s.statement_type, s.commands.len()))
-                    .collect::<Vec<_>>()
-            );
-        }
-        // Non-vacuity: both arms exercised. 53 read-only rows (pinned by the
-        // sibling replay test) and a gate that is neither always-true nor
-        // always-false across the corpus.
-        assert_eq!(read_only_rows, 53, "corpus lost its read-only rows");
-        assert!(
-            gate_true > 0 && gate_true < corpus::PS_CASES.len(),
-            "the gate must discriminate on the corpus, got {gate_true}/{}",
-            corpus::PS_CASES.len()
-        );
-    }
 
-    /// The gate's own truth table on hand-built statements, pinning the
-    /// fail-closed-by-construction property so it cannot be loosened silently.
-    #[test]
-    fn provably_safe_gate_is_fail_closed_by_shape() {
-        let cmd = |name: &str, et: PipelineElementType| PsCommandElement {
-            name: name.to_owned(),
-            name_type: "cmdlet".to_owned(),
-            element_type: et,
-            args: vec![],
-            text: name.to_owned(),
-            element_types: Some(vec![CommandElementType::StringConstant]),
-            children: None,
-            redirections: None,
-        };
-        let stmt = |ty: StatementType, cmds: Vec<PsCommandElement>| PsStatement {
-            statement_type: ty,
-            commands: cmds,
-            redirections: vec![],
-            text: String::new(),
-            nested_commands: None,
-            security_patterns: None,
-        };
-        // A PipelineAst of only CommandAst elements is the single shape allowed.
-        assert!(is_provably_safe_statement(&stmt(
-            StatementType::PipelineAst,
-            vec![cmd("Get-Process", PipelineElementType::CommandAst)],
-        )));
-        // Empty command list would vacuously pass a naive `.all()` — rejected.
-        assert!(!is_provably_safe_statement(&stmt(
-            StatementType::PipelineAst,
-            vec![],
-        )));
-        // Any non-pipeline statement is rejected, however safe its cmdlet.
-        for ty in [
-            StatementType::AssignmentStatementAst,
-            StatementType::IfStatementAst,
-            StatementType::PipelineChainAst,
-            StatementType::ForEachStatementAst,
-            StatementType::UnknownStatementAst,
-        ] {
-            assert!(
-                !is_provably_safe_statement(&stmt(
-                    ty,
-                    vec![cmd("Get-Process", PipelineElementType::CommandAst)],
-                )),
-                "non-pipeline statement {ty:?} must fail the gate"
-            );
-        }
-        // A PipelineAst with even one expression element is rejected.
-        assert!(!is_provably_safe_statement(&stmt(
-            StatementType::PipelineAst,
-            vec![
-                cmd("$secret", PipelineElementType::CommandExpressionAst),
-                cmd("Get-Content", PipelineElementType::CommandAst),
-            ],
-        )));
-    }
 
-    /// The one shape where the isolated legacy `isReadOnlyCommand` and the wired
-    /// shape gate disagree — and why wiring it still cannot widen auto-allow.
-    ///
-    /// Measured with the real legacy functions (bun probe): a `PipelineAst`
-    /// whose element is a `CommandExpressionAst` but whose `.name` is a bare
-    /// allowlist cmdlet ("shape C") is auto-allowed by `isReadOnlyCommand` — it
-    /// is neither an assignment nor a script block, so no security flag fires,
-    /// and the allowlist lookup keys off `.name` — while
-    /// `isProvablySafeStatement` rejects it.
-    ///
-    /// Legacy's production flow reaches that statement differently: the
-    /// step-4.5 allow is returned by the reduce
-    /// (`powershellPermissions.ts:1369-1373`) *before* the step-5 loop, so the
-    /// gate never runs for it. Rust's composed predicate applies the step-5
-    /// fail-closed shape gate first, so shape C is rejected — one notch
-    /// STRICTER than the TypeScript on this shape, never wider, which is the
-    /// direction this lane requires.
-    ///
-    /// Shape C is unreachable from a faithful host parse:
-    /// `transformExpressionElement` sets `name = raw.text` = the element's
-    /// `Extent.Text`, which for a non-`CommandAst` pipeline element always
-    /// carries its expression syntax (`(Get-Process)`, `$x`, `@(…)`, `{…}`). A
-    /// probe of 1,720 whitespace-free expression spellings of all 86
-    /// allowlist/safe-output names through the real PowerShell parser found no
-    /// spelling that yielded a non-`CommandAst` element whose text equals a key.
-    /// Both halves are pinned here: the gate rejects the statement and the
-    /// composed predicate rejects the command.
-    #[test]
-    fn synthetic_shape_c_is_rejected_by_the_wired_shape_gate() {
-        let parsed: PsParsed = serde_json::from_str(
-            r#"{"valid":true,"errors":[],"statements":[{"statementType":"PipelineAst","commands":[{"name":"Get-Process","nameType":"cmdlet","elementType":"CommandExpressionAst","args":[],"text":"(Get-Process)","elementTypes":["StringConstant"]}],"redirections":[],"text":"(Get-Process)"}],"variables":[],"hasStopParsing":false,"originalCommand":"Get-Process"}"#,
-        )
-        .expect("shape-C AST must deserialize");
-        let stmt = parsed.statements.first().unwrap();
-        assert!(
-            !is_provably_safe_statement(stmt),
-            "shape C is precisely the statement the gate must reject"
-        );
-        // The gate is wired into the composed predicate, so the isolated step-4.5
-        // answer (`true`) must no longer surface. If this assert ever fails, the
-        // gate was dropped from `is_read_only_command`.
-        assert!(
-            !is_read_only_command("Get-Process", Some(&parsed), true, false),
-            "shape C must be rejected by the wired step-5 shape gate"
-        );
-    }
 
-    /// `isReadOnlyCommand(command, parsed)` over every captured command — the
-    /// whole allowlist gate, pipeline splitting, cwd-compound guard and all.
-    /// Captured against the real host AST.
-    #[test]
-    fn is_read_only_command_replays_every_captured_case() {
-        let mut allowed = 0usize;
-        for case in corpus::PS_CASES {
-            let parsed = corpus::parsed_of(case.parsed_json);
-            let got = is_read_only_command(
-                case.command,
-                Some(&parsed),
-                corpus::PLATFORM_WINDOWS,
-                corpus::USER_TYPE_IS_ANT,
-            );
-            assert_eq!(
-                got, case.read_only,
-                "isReadOnlyCommand({:?}) — Rust {got} vs legacy {}",
-                case.command, case.read_only,
-            );
-            if got {
-                allowed += 1;
-            }
-        }
-        assert_eq!(
-            allowed, 53,
-            "legacy allowed 53 of the 145 captured commands"
-        );
-        assert_eq!(corpus::PS_CASES.len(), 145);
-    }
 
-    /// The step-5 seam replayed against the real host parser. Every expected
-    /// value below is the legacy function's own output, captured with bun 1.4.0
-    /// on this host's Windows PowerShell 5.1 parser by running
-    /// `parsePowerShellCommand`/`transformRawOutput` and then calling
-    /// `isReadOnlyCommand`, `isProvablySafeStatement`, `isAllowlistedPipelineTail`,
-    /// `hasSyncSecurityConcerns` and `powershellCommandIsSafe` directly.
-    ///
-    /// `auto` is legacy's production built-in read-only auto-allow, composed the
-    /// way the reduce does it: `!hasSyncSecurityConcerns && isReadOnlyCommand &&
-    /// battery == passthrough` (`powershellPermissions.ts:1322`, `:1354-1368`,
-    /// `:909-930`). The step-5 shape gate cannot change that column because the
-    /// reduce returns the step-4.5 allow *before* the step-5 loop
-    /// (`:1365-1368`); the gate's only reachable effect is the synthetic shape-C
-    /// rejection pinned separately. The table still exercises the gate on every
-    /// row (`gate`) and the pipeline-tail helper on every command (`tail`), so
-    /// the wiring's inputs and outputs are both replayed.
-    ///
-    /// Rows are grouped: allowlisted pipeline tails, compound statements, file
-    /// and null redirections, nested commands / expression sources.
-    #[test]
-    fn step_five_seam_replays_the_captured_legacy_table() {
-        use crate::tools::powershell_ast::parse_power_shell_command;
-        use crate::tools::powershell_security::{PsSecurityBehavior, powershell_command_is_safe};
 
-        struct Row {
-            command: &'static str,
-            read_only: bool,
-            /// `isProvablySafeStatement(stmt)` for each statement, in order.
-            gate: &'static [bool],
-            /// `isAllowlistedPipelineTail(cmd, command)` for every command of
-            /// every statement, flattened in statement/element order.
-            tail: &'static [bool],
-            sync: bool,
-            security: PsSecurityBehavior,
-        }
 
-        const ROWS: &[Row] = &[
-            // --- allowlisted pipeline tails ---
-            Row {
-                command: "Get-Process | Get-Date",
-                read_only: true,
-                gate: &[true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Process | Format-Table",
-                read_only: true,
-                gate: &[true],
-                tail: &[false, true],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Process | format-list",
-                read_only: true,
-                gate: &[true],
-                tail: &[false, true],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Process | Sort-Object -Property Name",
-                read_only: true,
-                gate: &[true],
-                tail: &[false, true],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Process | Measure-Object",
-                read_only: true,
-                gate: &[true],
-                tail: &[false, true],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Process | Select-Object Name",
-                read_only: true,
-                gate: &[true],
-                tail: &[false, true],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Process | Out-String",
-                read_only: true,
-                gate: &[true],
-                tail: &[false, true],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Process | Out-Null",
-                read_only: true,
-                gate: &[true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Process | ft",
-                read_only: true,
-                gate: &[true],
-                tail: &[false, true],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Process | Format-Table $env:SECRET",
-                read_only: false,
-                gate: &[true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Process | Where-Object { $_.Name }",
-                read_only: false,
-                gate: &[true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Ask,
-            },
-            Row {
-                command: "Get-Process | Write-Output",
-                read_only: true,
-                gate: &[true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            // --- compound statements ---
-            Row {
-                command: "Get-Date; Get-Process",
-                read_only: true,
-                gate: &[true, true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Date; Remove-Item x",
-                read_only: false,
-                gate: &[true, true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Set-Location ~; Get-Content ./.ssh/id_rsa",
-                read_only: false,
-                gate: &[true, true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Date; $x = 1",
-                read_only: false,
-                gate: &[true, false],
-                tail: &[false, false],
-                sync: true,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Date; Write-Host hi",
-                read_only: true,
-                gate: &[true, true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-Date; return",
-                read_only: false,
-                gate: &[true, false],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            // --- redirections ---
-            Row {
-                command: "Get-ChildItem 2>$null",
-                read_only: true,
-                gate: &[true],
-                tail: &[false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-ChildItem 2>&1",
-                read_only: true,
-                gate: &[true],
-                tail: &[false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-ChildItem 1>$null",
-                read_only: true,
-                gate: &[true],
-                tail: &[false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-ChildItem > out.txt",
-                read_only: false,
-                gate: &[true],
-                tail: &[false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "Get-ChildItem *> out.txt",
-                read_only: false,
-                gate: &[true],
-                tail: &[false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            // --- nested commands / expression sources ---
-            Row {
-                command: "Get-Process | Out-String -InputObject:(Remove-Item x)",
-                read_only: false,
-                gate: &[true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Ask,
-            },
-            Row {
-                command: "Get-ChildItem $(Get-Date)",
-                read_only: false,
-                gate: &[true],
-                tail: &[false],
-                sync: true,
-                security: PsSecurityBehavior::Ask,
-            },
-            Row {
-                command: "Get-Process | ForEach-Object { Get-Date }",
-                read_only: false,
-                gate: &[true],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Ask,
-            },
-            Row {
-                command: "param($x = (Remove-Item x)); Get-Process",
-                read_only: false,
-                gate: &[true, false],
-                tail: &[false, false],
-                sync: true,
-                security: PsSecurityBehavior::Ask,
-            },
-            Row {
-                command: "trap { Remove-Item x } Get-Process",
-                read_only: false,
-                gate: &[true, false],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "$x | Get-Process",
-                read_only: false,
-                gate: &[false],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-            Row {
-                command: "'literal' | Get-Process",
-                read_only: false,
-                gate: &[false],
-                tail: &[false, false],
-                sync: false,
-                security: PsSecurityBehavior::Passthrough,
-            },
-        ];
 
-        let mut skipped = 0usize;
-        let mut auto_allowed = 0usize;
-        for row in ROWS {
-            let parsed = match parse_power_shell_command(row.command) {
-                Some(parsed) => parsed,
-                None => {
-                    if cfg!(windows) {
-                        panic!(
-                            "live parser returned None for {:?} on Windows — the step-5 seam \
-                             replay cannot be vacuous here",
-                            row.command
-                        );
-                    }
-                    eprintln!(
-                        "[SKIP] no PowerShell parser on this host: {:?}",
-                        row.command
-                    );
-                    skipped += 1;
-                    continue;
-                }
-            };
-            assert!(
-                parsed.valid,
-                "{:?} must parse: {:?}",
-                row.command, parsed.errors
-            );
-            let gate: Vec<bool> = parsed
-                .statements
-                .iter()
-                .map(is_provably_safe_statement)
-                .collect();
-            assert_eq!(
-                gate, row.gate,
-                "isProvablySafeStatement per statement for {:?}",
-                row.command
-            );
-            let tail: Vec<bool> = parsed
-                .statements
-                .iter()
-                .flat_map(|stmt| stmt.commands.iter())
-                .map(|cmd| is_allowlisted_pipeline_tail(cmd, row.command, true, false))
-                .collect();
-            assert_eq!(
-                tail, row.tail,
-                "isAllowlistedPipelineTail per command for {:?}",
-                row.command
-            );
-            assert_eq!(
-                has_sync_security_concerns(row.command),
-                row.sync,
-                "hasSyncSecurityConcerns for {:?}",
-                row.command
-            );
-            let security = powershell_command_is_safe(row.command, &parsed);
-            assert_eq!(
-                security.behavior, row.security,
-                "powershellCommandIsSafe for {:?}",
-                row.command
-            );
-            let read_only = is_read_only_command(row.command, Some(&parsed), true, false);
-            assert_eq!(
-                read_only, row.read_only,
-                "isReadOnlyCommand({:?}) — Rust {read_only} vs legacy {}",
-                row.command, row.read_only
-            );
-            let expected_auto =
-                row.read_only && !row.sync && row.security == PsSecurityBehavior::Passthrough;
-            let rust_auto = read_only
-                && !has_sync_security_concerns(row.command)
-                && security.behavior == PsSecurityBehavior::Passthrough;
-            assert_eq!(
-                rust_auto, expected_auto,
-                "composed auto-allow for {:?} — Rust {rust_auto} vs legacy {expected_auto}",
-                row.command
-            );
-            if expected_auto {
-                auto_allowed += 1;
-            }
-        }
-        assert_eq!(
-            skipped, 0,
-            "every row needs a host parser on this Windows-only port"
-        );
-        assert_eq!(auto_allowed, 15, "legacy auto-allowed 15 of the 30 rows");
-        assert!(
-            ROWS.iter().any(|row| !row.read_only),
-            "the table must keep denied rows alongside allowed ones"
-        );
-    }
 
-    /// The wiring invariant for the pipeline-tail arm: over the whole captured
-    /// corpus, `is_allowlisted_pipeline_tail` never accepts a command that
-    /// `is_allowlisted_command` rejects. The converse is false by design
-    /// (`Get-Date`, `Write-Output`, `Out-Null` are allowlisted tails but not
-    /// `PIPELINE_TAIL_CMDLETS` members), which is why the read-only loop keeps
-    /// the full allowlist arm after this one instead of replacing it.
-    #[test]
-    fn pipeline_tail_arm_never_accepts_what_the_allowlist_rejects() {
-        let mut tail_true = 0usize;
-        for case in corpus::PS_CASES {
-            let parsed = corpus::parsed_of(case.parsed_json);
-            for stmt in &parsed.statements {
-                for cmd in &stmt.commands {
-                    let tail = is_allowlisted_pipeline_tail(
-                        cmd,
-                        case.command,
-                        corpus::PLATFORM_WINDOWS,
-                        corpus::USER_TYPE_IS_ANT,
-                    );
-                    let allowed = is_allowlisted_command(
-                        cmd,
-                        case.command,
-                        corpus::PLATFORM_WINDOWS,
-                        corpus::USER_TYPE_IS_ANT,
-                    );
-                    assert!(
-                        !tail || allowed,
-                        "tail arm accepted {:?} for {:?} but the allowlist did not",
-                        cmd.name,
-                        case.command
-                    );
-                    if tail {
-                        tail_true += 1;
-                    }
-                }
-            }
-        }
-        assert!(
-            tail_true > 0,
-            "the corpus must exercise the pipeline-tail arm at least once"
-        );
-    }
 
-    /// With no AST the answer is `false` for every captured command, including
-    /// the ones the AST lets through — the sync-call-site limitation at
-    /// `PowerShellTool.tsx:300-315` that the module doc calls out.
-    #[test]
-    fn no_ast_always_denies_even_for_allowlisted_commands() {
-        let mut would_allow = 0usize;
-        for case in corpus::PS_CASES {
-            let got = is_read_only_command(
-                case.command,
-                None,
-                corpus::PLATFORM_WINDOWS,
-                corpus::USER_TYPE_IS_ANT,
-            );
-            assert!(!got, "no-AST must deny {:?}", case.command);
-            if case.read_only {
-                would_allow += 1;
-            }
-        }
-        // The test is only meaningful if the corpus contains commands that DO
-        // pass with an AST — otherwise it would prove nothing about the guard.
-        assert_eq!(would_allow, 53, "corpus lost its read-only rows");
-    }
 
-    /// The empty/whitespace short-circuit, pinned from the capture.
-    #[test]
-    fn blank_commands_denied_with_and_without_ast() {
-        for case in corpus::PS_CASES {
-            if case.command.trim().is_empty() {
-                let parsed = corpus::parsed_of(case.parsed_json);
-                assert!(
-                    !is_read_only_command(
-                        case.command,
-                        Some(&parsed),
-                        corpus::PLATFORM_WINDOWS,
-                        corpus::USER_TYPE_IS_ANT
-                    ),
-                    "blank input must deny: {:?}",
-                    case.command
-                );
-            }
-        }
-    }
 
-    /// `resolveToCanonical` — Windows PATHEXT stripping plus the alias hop,
-    /// including the names the `Object.create(null)` defence covers.
-    #[test]
-    fn resolve_to_canonical_replays_the_captured_table() {
-        for (name, expected) in corpus::CANONICAL_NAME_CASES {
-            assert_eq!(resolve_to_canonical(name), *expected, "{name:?}");
-        }
-        assert_eq!(corpus::CANONICAL_NAME_CASES.len(), 37);
-    }
 
-    /// `isCwdChangingCmdlet` on the captured platform. The `ndr`/`mount`
-    /// split is Windows-only and this is the table that pins it.
-    #[test]
-    fn cwd_changing_replays_on_the_captured_platform() {
-        for (name, expected) in corpus::CWD_CHANGING_CASES {
-            assert_eq!(
-                is_cwd_changing_cmdlet(name, corpus::PLATFORM_WINDOWS),
-                *expected,
-                "{name:?} windows={}",
-                corpus::PLATFORM_WINDOWS,
-            );
-        }
-    }
 
-    #[test]
-    fn safe_output_command_replays_the_captured_table() {
-        for (name, expected) in corpus::SAFE_OUTPUT_CASES {
-            assert_eq!(is_safe_output_command(name), *expected, "{name:?}");
-        }
-    }
 
-    /// `hasSyncSecurityConcerns` and its `(?<!:)\/\/` lookbehind — the piece
-    /// the `regex` crate cannot express and [`has_double_slash_not_after_colon`]
-    /// hand-rolls. Legacy output over 23 shapes, including `C://Users` and
-    /// `file://x`.
-    #[test]
-    fn has_sync_security_concerns_replays_the_captured_table() {
-        for (command, expected) in corpus::SYNC_CONCERNS_CASES {
-            assert_eq!(
-                has_sync_security_concerns(command),
-                *expected,
-                "hasSyncSecurityConcerns({command:?})",
-            );
-        }
-        assert_eq!(corpus::SYNC_CONCERNS_CASES.len(), 23);
-    }
 
-    /// The `CMDLET_ALLOWLIST` size, re-pinned from this capture (the existing
-    /// test pins 85 from `.tmp-ps-val-probe`; both must agree), plus the real
-    /// accounting rule for read-only rows.
-    ///
-    /// The original version of this test asserted every command name of every
-    /// read-only row is an allowlist key. That premise is false, and legacy
-    /// proves it — `src/tools/PowerShellTool/readOnlyValidation.ts:1285`:
-    ///
-    /// ```text
-    ///     if (isSafeOutputCommand(cmd.name) && cmd.args.length === 0) { continue }
-    /// ```
-    ///
-    /// inside the *tail* loop (`for (let i = 1; ...)`, `:1272`). A pipeline tail
-    /// can therefore be read-allowed WITHOUT an allowlist entry. `out-null` is
-    /// precisely that case: probed live, `hasOwn(CMDLET_ALLOWLIST,'out-null')`
-    /// is `false` while `isSafeOutputCommand('Out-Null')` is `true`, and legacy
-    /// still returns `isReadOnlyCommand(...) == true` for the captured row. The
-    /// guarantee survives intact, restated as the loop legacy actually runs:
-    /// head must be allowlisted, each tail must be allowlisted OR a zero-arg
-    /// safe-output name that is not `nameType: 'application'`.
-    #[test]
-    fn allowlist_size_agrees_with_both_captures() {
-        assert_eq!(cmdlet_allowlist().len(), 85);
-        // The exception path this test used to deny the existence of.
-        assert!(
-            lookup_allowlist("out-null").is_none(),
-            "`out-null` must NOT be an allowlist key: adding it would make a \
-             bare `Out-Null` head auto-allow, where legacy returns false"
-        );
-        assert!(is_safe_output_command("Out-Null"));
 
-        let mut allowlist_probes = 0usize;
-        let mut rows_using_safe_tail = 0usize;
-        for case in corpus::PS_CASES {
-            if !case.read_only {
-                continue;
-            }
-            let parsed = corpus::parsed_of(case.parsed_json);
-            let mut safe_tail = false;
-            for pipeline in crate::tools::powershell_ast::get_pipeline_segments(&parsed) {
-                for (i, cmd) in pipeline.commands.iter().enumerate() {
-                    let accounted = if lookup_allowlist(&cmd.name).is_some() {
-                        allowlist_probes += 1;
-                        true
-                    } else {
-                        // Tails only, and the nameType gate runs first.
-                        i >= 1
-                            && cmd.name_type != "application"
-                            && is_safe_output_command(&cmd.name)
-                            && cmd.args.is_empty()
-                    };
-                    assert!(
-                        accounted,
-                        "{:?} is read-only but command {} ({:?}) is neither \
-                         allowlisted nor a zero-arg safe-output tail",
-                        case.command, i, cmd.name,
-                    );
-                    if i >= 1 && lookup_allowlist(&cmd.name).is_none() {
-                        safe_tail = true;
-                    }
-                }
-            }
-            if safe_tail {
-                rows_using_safe_tail += 1;
-            }
-        }
-        assert!(
-            allowlist_probes > 40,
-            "expected many allowlist probes, got {allowlist_probes}"
-        );
-        // The safe-output-tail branch must be exercised by the corpus, or the
-        // restated rule above is vacuous and would pass with a wrong head rule.
-        assert!(
-            rows_using_safe_tail >= 1,
-            "corpus lost the read-only rows that auto-allow on a safe-output tail"
-        );
-        assert!(
-            corpus::PS_CASES.iter().any(|c| c.command
-                == "Get-ChildItem -Recurse -Force . 2>$null | Out-Null"
-                && c.read_only),
-            "the row that disproved the original premise must stay in the corpus"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

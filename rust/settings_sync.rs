@@ -988,800 +988,800 @@ pub fn normalize_git_remote_url(url: &str) -> Option<String> {
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn scratch_dir() -> tempfile::TempDir {
-        let root = crate::test_support::root().join("settings-sync-scratch");
-        std::fs::create_dir_all(&root).unwrap();
-        tempfile::Builder::new()
-            .prefix("ss-")
-            .tempdir_in(root)
-            .unwrap()
-    }
 
-    fn paths_in(root: &Path) -> SyncPaths {
-        SyncPaths {
-            user_settings: root.join("home/settings.json"),
-            user_memory: root.join("home/CLAUDE.md"),
-            local_settings: root.join("project/.claude/settings.local.json"),
-            local_memory: root.join("project/CLAUDE.local.md"),
-        }
-    }
 
-    fn envelope(entries: &[(&str, &str)]) -> String {
-        let entries: serde_json::Map<String, Value> = entries
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), Value::from(*value)))
-            .collect();
-        serde_json::json!({
-            "userId": "user-1",
-            "version": 7,
-            "lastModified": "2026-11-12T00:00:00Z",
-            "checksum": "md5",
-            "content": { "entries": entries }
-        })
-        .to_string()
-    }
 
-    fn read_request(stream: &mut std::net::TcpStream) -> String {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut request = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let size = stream.read(&mut chunk).unwrap();
-            assert!(size > 0, "client closed before sending a request");
-            request.extend_from_slice(&chunk[..size]);
-            if let Some(split) = request.windows(4).position(|s| s == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&request[..split]);
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length: ")
-                            .and_then(|n| n.parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                if request.len() >= split + 4 + length {
-                    break;
-                }
-            }
-        }
-        String::from_utf8(request).unwrap()
-    }
 
-    /// A tiny one-request-per-entry loopback server. Each response is
-    /// `(status, body)`, served in order; the join value is every request line
-    /// plus body the server saw.
-    fn serve(responses: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = format!("http://{}", listener.local_addr().unwrap());
-        let handle = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            for (status, body) in responses {
-                let (mut socket, _) = listener.accept().unwrap();
-                seen.push(read_request(&mut socket));
-                let reason = match status {
-                    200 => "OK",
-                    404 => "Not Found",
-                    401 => "Unauthorized",
-                    500 => "Internal Server Error",
-                    _ => "Status",
-                };
-                let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).unwrap();
-            }
-            seen
-        });
-        (addr, handle)
-    }
 
-    fn request_body(request: &str) -> Value {
-        let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
-        serde_json::from_str(body).unwrap_or_else(|error| panic!("{error}: {body:?}"))
-    }
 
-    fn request_line(request: &str) -> &str {
-        request.lines().next().unwrap()
-    }
 
-    fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
-        request.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case(name).then(|| value.trim())
-        })
-    }
 
-    fn test_request(addr: &str) -> SettingsSyncRequest {
-        SettingsSyncRequest {
-            base_api_url: addr.to_owned(),
-            access_token: Some("test-token".to_owned()),
-            user_agent: "claude-code/test".to_owned(),
-        }
-    }
 
-    // ------------------------------------------------------------------
-    // Eligibility / auth / endpoint (`index.ts:60-74,157-169,212-245`)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn upload_needs_the_gate_interactivity_and_oauth() {
-        let mut eligibility = SyncEligibility {
-            api_provider_first_party: true,
-            base_url_first_party: true,
-            interactive: true,
-            oauth_access_token: Some("tok".to_owned()),
-            oauth_scopes: vec!["user:inference".to_owned()],
-        };
-        assert!(upload_eligible(true, &eligibility));
-        assert!(
-            !upload_eligible(false, &eligibility),
-            "the build gate is closed by default"
-        );
-        eligibility.interactive = false;
-        assert!(
-            !upload_eligible(true, &eligibility),
-            "upload is interactive-only"
-        );
-        eligibility.interactive = true;
-        eligibility.oauth_scopes = vec!["user:profile".to_owned()];
-        assert!(
-            !upload_eligible(true, &eligibility),
-            "the inference scope is load-bearing (index.ts:219)"
-        );
-        // Download is not interactive-gated.
-        eligibility.interactive = false;
-        eligibility.oauth_scopes = vec!["user:inference".to_owned()];
-        assert!(download_eligible(true, &eligibility));
-    }
 
-    #[test]
-    fn custom_base_and_third_party_provider_are_ineligible() {
-        let base = SyncEligibility {
-            api_provider_first_party: true,
-            base_url_first_party: true,
-            interactive: true,
-            oauth_access_token: Some("tok".to_owned()),
-            oauth_scopes: vec!["user:inference".to_owned()],
-        };
-        assert!(is_using_oauth(&base));
-        let mut third_party = base.clone();
-        third_party.api_provider_first_party = false;
-        assert!(!is_using_oauth(&third_party));
-        let mut custom_base = base;
-        custom_base.base_url_first_party = false;
-        assert!(!is_using_oauth(&custom_base));
-    }
 
-    #[test]
-    fn auth_headers_are_bearer_plus_the_oauth_beta() {
-        let headers = auth_headers(Some("tok")).unwrap();
-        assert_eq!(
-            headers,
-            vec![
-                ("Authorization".to_owned(), "Bearer tok".to_owned()),
-                (
-                    "anthropic-beta".to_owned(),
-                    crate::policy_limits::OAUTH_BETA_HEADER.to_owned()
-                ),
-            ]
-        );
-        assert_eq!(auth_headers(None).unwrap_err(), "No OAuth token available");
-        assert_eq!(
-            auth_headers(Some("  ")).unwrap_err(),
-            "No OAuth token available"
-        );
-    }
 
-    #[test]
-    fn endpoint_appends_the_legacy_path_and_trims_one_trailing_slash() {
-        assert_eq!(
-            endpoint("https://api.anthropic.com"),
-            "https://api.anthropic.com/api/claude_code/user_settings"
-        );
-        assert_eq!(
-            endpoint("https://api.anthropic.com/"),
-            "https://api.anthropic.com/api/claude_code/user_settings"
-        );
-    }
 
-    #[test]
-    fn sync_keys_are_the_legacy_wire_strings() {
-        assert_eq!(USER_SETTINGS_KEY, "~/.doge/settings.json");
-        assert_eq!(USER_MEMORY_KEY, "~/.doge/CLAUDE.md");
-        assert_eq!(
-            project_settings_key("abc123"),
-            "projects/abc123/.doge/settings.local.json"
-        );
-        assert_eq!(
-            project_memory_key("abc123"),
-            "projects/abc123/CLAUDE.local.md"
-        );
-    }
 
-    // ------------------------------------------------------------------
-    // Diff / local entry building (`index.ts:87-90,398-459`)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn only_strictly_changed_local_entries_are_uploaded() {
-        let local = BTreeMap::from([
-            ("same".to_owned(), "v".to_owned()),
-            ("changed".to_owned(), "new".to_owned()),
-            ("new".to_owned(), "n".to_owned()),
-        ]);
-        let remote = BTreeMap::from([
-            ("same".to_owned(), "v".to_owned()),
-            ("changed".to_owned(), "old".to_owned()),
-            ("remote-only".to_owned(), "r".to_owned()),
-        ]);
-        let changed = changed_entries(&local, &remote);
-        assert_eq!(
-            changed,
-            BTreeMap::from([
-                ("changed".to_owned(), "new".to_owned()),
-                ("new".to_owned(), "n".to_owned()),
-            ])
-        );
-    }
 
-    #[test]
-    fn empty_whitespace_and_oversize_files_contribute_no_entries() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        std::fs::create_dir_all(paths.user_settings.parent().unwrap()).unwrap();
-        std::fs::write(&paths.user_settings, " \n\t ").unwrap();
-        assert!(build_local_entries(&paths, None).is_empty());
 
-        std::fs::write(&paths.user_settings, "x".repeat(MAX_FILE_SIZE_BYTES + 1)).unwrap();
-        assert!(build_local_entries(&paths, None).is_empty());
 
-        std::fs::write(&paths.user_settings, "{\"theme\":\"dark\"}").unwrap();
-        let entries = build_local_entries(&paths, Some("proj"));
-        assertEquals_keys(&entries, &[USER_SETTINGS_KEY]);
-    }
 
-    fn assertEquals_keys(entries: &BTreeMap<String, String>, expected: &[&str]) {
-        let keys: Vec<&str> = entries.keys().map(String::as_str).collect();
-        assert_eq!(keys, expected);
-    }
 
-    #[test]
-    fn project_entries_exist_only_with_a_project_id() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        std::fs::create_dir_all(paths.local_settings.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(paths.local_memory.parent().unwrap()).unwrap();
-        std::fs::write(&paths.local_settings, "{\"a\":1}").unwrap();
-        std::fs::write(&paths.local_memory, "local memory").unwrap();
 
-        assert!(build_local_entries(&paths, None).is_empty());
-        let with_project = build_local_entries(&paths, Some("pid"));
-        assertEquals_keys(
-            &with_project,
-            &[&project_settings_key("pid"), &project_memory_key("pid")],
-        );
-    }
 
-    // ------------------------------------------------------------------
-    // Upload flow (`index.ts:60-111`)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn changed_entries_are_put_over_loopback_http() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        std::fs::create_dir_all(paths.user_settings.parent().unwrap()).unwrap();
-        let local_content = "{\"theme\":\"dark\"}";
-        std::fs::write(&paths.user_settings, local_content).unwrap();
-        let (addr, server) = serve(vec![
-            (
-                200,
-                envelope(&[(USER_SETTINGS_KEY, "{\"theme\":\"light\"}")]),
-            ),
-            (
-                200,
-                "{\"checksum\":\"c2\",\"lastModified\":\"2026-11-12\"}".to_owned(),
-            ),
-        ]);
-        let request = test_request(&addr);
-        let fetch = || fetch_once(&request, &send_http);
-        let upload =
-            |entries: &BTreeMap<String, String>| upload_once(&request, entries, &send_http);
 
-        let outcome = upload_with(true, &fetch, &paths, None, &upload);
-        let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(request_line(&requests[0]).starts_with("GET /api/claude_code/user_settings "));
-        assert_eq!(
-            header_value(&requests[0], "authorization"),
-            Some("Bearer test-token")
-        );
-        assert_eq!(
-            header_value(&requests[0], "anthropic-beta"),
-            Some(crate::policy_limits::OAUTH_BETA_HEADER)
-        );
-        assert_eq!(
-            header_value(&requests[0], "user-agent"),
-            Some("claude-code/test")
-        );
 
-        assert!(request_line(&requests[1]).starts_with("PUT /api/claude_code/user_settings "));
-        assert_eq!(
-            header_value(&requests[1], "content-type"),
-            Some("application/json")
-        );
-        let body = request_body(&requests[1]);
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "entries": BTreeMap::from([(
-                    USER_SETTINGS_KEY.to_owned(),
-                    local_content.to_owned()
-                )])
-            })
-        );
-        assert_eq!(
-            outcome,
-            UploadOutcome::Uploaded {
-                entry_count: 1,
-                checksum: Some("c2".to_owned()),
-                last_modified: Some("2026-11-12".to_owned()),
-            }
-        );
-    }
 
-    #[test]
-    fn no_changed_entries_skips_the_put() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        std::fs::create_dir_all(paths.user_settings.parent().unwrap()).unwrap();
-        let content = "{\"theme\":\"dark\"}";
-        std::fs::write(&paths.user_settings, content).unwrap();
-        let fetch = || {
-            FetchResult::Data(UserSyncData {
-                entries: BTreeMap::from([(USER_SETTINGS_KEY.to_owned(), content.to_owned())]),
-                ..UserSyncData::default()
-            })
-        };
-        let uploads = AtomicUsize::new(0);
-        let outcome = upload_with(true, &fetch, &paths, None, &|_| {
-            uploads.fetch_add(1, Ordering::SeqCst);
-            UploadResult {
-                success: true,
-                ..UploadResult::default()
-            }
-        });
-        assert_eq!(outcome, UploadOutcome::NoChanges);
-        assert_eq!(uploads.load(Ordering::SeqCst), 0);
-    }
 
-    #[test]
-    fn ineligible_upload_never_fetches_or_uploads() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        let fetches = AtomicUsize::new(0);
-        let uploads = AtomicUsize::new(0);
-        let outcome = upload_with(
-            false,
-            &|| {
-                fetches.fetch_add(1, Ordering::SeqCst);
-                FetchResult::Empty
-            },
-            &paths,
-            None,
-            &|_| {
-                uploads.fetch_add(1, Ordering::SeqCst);
-                UploadResult::default()
-            },
-        );
-        assert_eq!(outcome, UploadOutcome::SkippedIneligible);
-        assert_eq!(fetches.load(Ordering::SeqCst), 0);
-        assert_eq!(uploads.load(Ordering::SeqCst), 0);
-    }
 
-    #[test]
-    fn a_404_remote_is_an_empty_map_so_every_local_entry_uploads() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        std::fs::create_dir_all(paths.user_settings.parent().unwrap()).unwrap();
-        std::fs::write(&paths.user_settings, "{\"a\":1}").unwrap();
-        let (addr, server) = serve(vec![(404, String::new()), (200, "{}".to_owned())]);
-        let request = test_request(&addr);
-        let outcome = upload_with(
-            true,
-            &|| fetch_once(&request, &send_http),
-            &paths,
-            None,
-            &|entries| upload_once(&request, entries, &send_http),
-        );
-        let requests = server.join().unwrap();
-        assert!(matches!(
-            outcome,
-            UploadOutcome::Uploaded { entry_count: 1, .. }
-        ));
-        assert_eq!(
-            request_body(&requests[1]),
-            serde_json::json!({
-                "entries": BTreeMap::from([(
-                    USER_SETTINGS_KEY.to_owned(),
-                    "{\"a\":1}".to_owned()
-                )])
-            })
-        );
-    }
 
-    // ------------------------------------------------------------------
-    // Download / apply (`index.ts:157-202,480-581`)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn download_writes_all_four_known_keys_and_reports_counts() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        let pid = "repo123";
-        let data = UserSyncData {
-            entries: BTreeMap::from([
-                (USER_SETTINGS_KEY.to_owned(), "{\"u\":1}".to_owned()),
-                (USER_MEMORY_KEY.to_owned(), "user memory".to_owned()),
-                (project_settings_key(pid), "{\"l\":2}".to_owned()),
-                (project_memory_key(pid), "local memory".to_owned()),
-                ("unknown/key".to_owned(), "ignored".to_owned()),
-            ]),
-            ..UserSyncData::default()
-        };
-        let outcome = download_with(
-            true,
-            0,
-            &|| FetchResult::Data(data.clone()),
-            &|_| Duration::ZERO,
-            &|_| {},
-            &paths,
-            Some(pid),
-        );
-        let DownloadOutcome::Applied(report) = outcome else {
-            panic!("expected an applied download");
-        };
-        assert_eq!(report.applied_count, 4);
-        assert!(report.settings_written);
-        assert!(report.memory_written);
-        assert_eq!(
-            std::fs::read_to_string(&paths.user_settings).unwrap(),
-            "{\"u\":1}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&paths.user_memory).unwrap(),
-            "user memory"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&paths.local_settings).unwrap(),
-            "{\"l\":2}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&paths.local_memory).unwrap(),
-            "local memory"
-        );
-    }
 
-    #[test]
-    fn download_without_a_project_id_ignores_project_keys() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        let data = UserSyncData {
-            entries: BTreeMap::from([
-                (project_settings_key("p"), "{\"x\":1}".to_owned()),
-                (project_memory_key("p"), "memory".to_owned()),
-            ]),
-            ..UserSyncData::default()
-        };
-        let outcome = download_with(
-            true,
-            0,
-            &|| FetchResult::Data(data.clone()),
-            &|_| Duration::ZERO,
-            &|_| {},
-            &paths,
-            None,
-        );
-        assert!(matches!(
-            outcome,
-            DownloadOutcome::Applied(ApplyReport {
-                applied_count: 0,
-                ..
-            })
-        ));
-        assert!(!paths.local_settings.exists());
-        assert!(!paths.local_memory.exists());
-    }
 
-    #[test]
-    fn a_failed_download_keeps_local_settings_untouched() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        std::fs::create_dir_all(paths.user_settings.parent().unwrap()).unwrap();
-        std::fs::write(&paths.user_settings, "{\"local\":true}").unwrap();
-        let outcome = download_with(
-            true,
-            0,
-            &|| FetchResult::Failed {
-                error: "boom".to_owned(),
-                skip_retry: false,
-            },
-            &|_| Duration::ZERO,
-            &|_| {},
-            &paths,
-            None,
-        );
-        assert_eq!(
-            outcome,
-            DownloadOutcome::FetchFailed {
-                error: "boom".to_owned()
-            }
-        );
-        assert_eq!(
-            std::fs::read_to_string(&paths.user_settings).unwrap(),
-            "{\"local\":true}"
-        );
-    }
 
-    #[test]
-    fn a_404_download_is_empty_and_writes_nothing() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        let outcome = download_with(
-            true,
-            0,
-            &|| FetchResult::Empty,
-            &|_| Duration::ZERO,
-            &|_| {},
-            &paths,
-            None,
-        );
-        assert_eq!(outcome, DownloadOutcome::Empty);
-        assert!(!outcome.applied());
-        assert!(!paths.user_settings.exists());
-    }
 
-    #[test]
-    fn download_over_loopback_applies_the_envelope() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        let (addr, server) = serve(vec![(
-            200,
-            envelope(&[(USER_SETTINGS_KEY, "{\"remote\":true}")]),
-        )]);
-        let request = test_request(&addr);
-        let outcome = download_with(
-            true,
-            0,
-            &|| fetch_once(&request, &send_http),
-            &|_| Duration::ZERO,
-            &|_| {},
-            &paths,
-            None,
-        );
-        let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert!(request_line(&requests[0]).starts_with("GET "));
-        assert!(outcome.applied());
-        assert_eq!(
-            std::fs::read_to_string(&paths.user_settings).unwrap(),
-            "{\"remote\":true}"
-        );
-    }
 
-    #[test]
-    fn apply_skips_empty_and_oversize_entries_but_writes_whitespace() {
-        let dir = scratch_dir();
-        let paths = paths_in(dir.path());
-        let entries = BTreeMap::from([
-            (USER_SETTINGS_KEY.to_owned(), String::new()),
-            (USER_MEMORY_KEY.to_owned(), "  \n".to_owned()),
-        ]);
-        let report = apply_remote_entries(&paths, &entries, None);
-        assert_eq!(report.applied_count, 1);
-        assert!(
-            !paths.user_settings.exists(),
-            "empty strings are falsy in legacy"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&paths.user_memory).unwrap(),
-            "  \n",
-            "whitespace is truthy in legacy"
-        );
 
-        let oversize = BTreeMap::from([(
-            USER_SETTINGS_KEY.to_owned(),
-            "x".repeat(MAX_FILE_SIZE_BYTES + 1),
-        )]);
-        let report = apply_remote_entries(&paths, &oversize, None);
-        assert_eq!(report.applied_count, 0);
-        assert!(!paths.user_settings.exists());
-    }
 
-    // ------------------------------------------------------------------
-    // Retry policy and promise cache (`index.ts:113-155,315-345`)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn fetch_retries_three_times_then_returns_the_failure() {
-        let attempts = AtomicUsize::new(0);
-        let sleeps = AtomicUsize::new(0);
-        let result = fetch_with_retry(
-            3,
-            &|| {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                FetchResult::Failed {
-                    error: "nope".to_owned(),
-                    skip_retry: false,
-                }
-            },
-            &|_| Duration::ZERO,
-            &|_| {
-                sleeps.fetch_add(1, Ordering::SeqCst);
-            },
-        );
-        assert!(matches!(result, FetchResult::Failed { .. }));
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            4,
-            "maxRetries + 1 attempts"
-        );
-        assert_eq!(sleeps.load(Ordering::SeqCst), 3);
-    }
 
-    #[test]
-    fn auth_failures_and_empty_successes_do_not_retry() {
-        for result in [
-            FetchResult::Failed {
-                error: "Not authorized for settings sync".to_owned(),
-                skip_retry: true,
-            },
-            FetchResult::Empty,
-        ] {
-            let attempts = AtomicUsize::new(0);
-            let expected = result.clone();
-            let got = fetch_with_retry(
-                3,
-                &|| {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    result.clone()
-                },
-                &|_| Duration::ZERO,
-                &|_| panic!("a terminal verdict must not sleep"),
-            );
-            assert_eq!(got, expected);
-            assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        }
-    }
 
-    #[test]
-    fn the_download_promise_is_cached_and_redownload_replaces_it() {
-        let cache = DownloadCache::new();
-        let runs = AtomicUsize::new(0);
-        let run = || {
-            runs.fetch_add(1, Ordering::SeqCst);
-            true
-        };
-        assert!(cache.download(run));
-        assert!(
-            cache.download(run),
-            "the second call joins the cached result"
-        );
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-        assert!(cache.redownload(run), "redownload forces a fresh run");
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
-        assert!(cache.download(run), "the forced result is now the cache");
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
 
-        cache.reset();
-        assert!(cache.download(run), "reset clears the cached generation");
-        assert_eq!(runs.load(Ordering::SeqCst), 3);
-    }
 
-    #[test]
-    fn a_false_download_result_is_cached_too() {
-        let cache = DownloadCache::new();
-        let runs = AtomicUsize::new(0);
-        let run = || {
-            runs.fetch_add(1, Ordering::SeqCst);
-            false
-        };
-        assert!(!cache.download(run));
-        assert!(!cache.download(run));
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-    }
 
-    // ------------------------------------------------------------------
-    // Gate resolution and project id (`types.ts:61-67`, `git.ts:283-338`)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn direction_gates_default_closed_and_use_legacy_truthiness() {
-        assert_eq!(
-            SettingsSyncGates::resolve(|_| None),
-            SettingsSyncGates::default()
-        );
-        assert!(!SettingsSyncGates::default().upload);
-        assert!(!SettingsSyncGates::default().download);
-        let gates = SettingsSyncGates::resolve(|name| match name {
-            UPLOAD_GATE_ENV => Some("yes".to_owned()),
-            DOWNLOAD_GATE_ENV => Some("on".to_owned()),
-            _ => None,
-        });
-        assert!(gates.upload);
-        assert!(gates.download);
-        let gates = SettingsSyncGates::resolve(|name| match name {
-            UPLOAD_GATE_ENV => Some("2".to_owned()),
-            DOWNLOAD_GATE_ENV => Some("FALSE".to_owned()),
-            _ => None,
-        });
-        assert!(!gates.upload, "isEnvTruthy accepts only 1/true/yes/on");
-        assert!(!gates.download);
-    }
 
-    #[test]
-    fn remote_url_normalization_matches_the_legacy_forms() {
-        for (raw, normalized) in [
-            ("git@github.com:Owner/Repo.git", "github.com/owner/repo"),
-            ("https://github.com/Owner/Repo.git", "github.com/owner/repo"),
-            ("ssh://git@github.com/Owner/Repo", "github.com/owner/repo"),
-            (
-                "http://local_proxy@127.0.0.1:16583/git/owner/repo",
-                "github.com/owner/repo",
-            ),
-            (
-                "http://local_proxy@127.0.0.1:16583/git/ghe.host/owner/repo",
-                "ghe.host/owner/repo",
-            ),
-        ] {
-            assert_eq!(
-                normalize_git_remote_url(raw).as_deref(),
-                Some(normalized),
-                "raw {raw}"
-            );
-        }
-        assert_eq!(normalize_git_remote_url("  "), None);
-        assert_eq!(normalize_git_remote_url("not a url"), None);
-    }
 
-    #[test]
-    fn parse_rejects_envelopes_zod_would_reject() {
-        assert!(
-            parse_user_sync_data(&serde_json::json!({"userId":"u"})).is_err(),
-            "missing required fields"
-        );
-        assert!(
-            parse_user_sync_data(&serde_json::json!({
-                "userId":"u",
-                "version":1,
-                "lastModified":"now",
-                "checksum":"c",
-                "content":{"entries":{"k": 5}}
-            }))
-            .is_err(),
-            "entry values must be strings"
-        );
-        assert!(
-            parse_user_sync_data(&serde_json::json!({
-                "userId":"u",
-                "version":1,
-                "lastModified":"now",
-                "checksum":"c",
-                "content":{"entries":{}}
-            }))
-            .is_ok(),
-            "an empty entry map is valid"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

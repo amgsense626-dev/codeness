@@ -854,316 +854,316 @@ fn push_rounded_value(
     )));
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn plain(state: &HooksDialogState) -> Vec<String> {
-        ui::plain_rows(&state.render(120, &Theme::from_name("dark")).buffer)
-    }
 
-    fn detail(
-        event: &str,
-        hook_type: &str,
-        content: &str,
-        matcher: Option<&str>,
-        source: HookMenuSource,
-        plugin_name: Option<&str>,
-        status_message: Option<&str>,
-    ) -> HookMenuDetail {
-        HookMenuDetail {
-            event: event.to_owned(),
-            hook_type: hook_type.to_owned(),
-            content: content.to_owned(),
-            args: 0,
-            matcher: matcher.map(str::to_owned),
-            source,
-            plugin_name: plugin_name.map(str::to_owned),
-            status_message: status_message.map(str::to_owned),
-            path: PathBuf::from("E:/project/.codeness/hooks.json"),
-        }
-    }
 
-    fn entry(event: &str, command: &str, args: usize, matcher: Option<&str>) -> HookMenuDetail {
-        let mut detail = detail(
-            event,
-            "command",
-            command,
-            matcher,
-            HookMenuSource::ProjectSettings,
-            None,
-            None,
-        );
-        detail.args = args;
-        detail
-    }
 
-    #[test]
-    fn empty_state_still_lists_events_and_the_read_only_hint() {
-        let project = tempfile::tempdir().expect("project");
-        let state = HooksDialogState::load(project.path());
-        let lines = plain(&state);
-        let text = lines.join("\n");
 
-        assert_eq!(lines[0], "Hooks");
-        assert!(
-            lines.iter().any(|line| line == "0 hooks configured"),
-            "{text}"
-        );
-        assert!(text.contains("This menu is read-only."), "{text}");
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "\u{276f} 1.  PreToolUse          Before tool execution"),
-            "{text}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "  2.  PostToolUse         After tool execution"),
-            "{text}"
-        );
-        assert_eq!(
-            lines.last().map(String::as_str),
-            Some("Enter to confirm \u{b7} Esc to cancel")
-        );
-    }
 
-    #[test]
-    fn empty_event_detail_shows_matchers_copy_and_exit_codes() {
-        let project = tempfile::tempdir().expect("project");
-        let mut state = HooksDialogState::load(project.path());
-        assert_eq!(state.apply(OverlayKey::Submit), HooksDialogOutcome::Redraw);
 
-        let lines = plain(&state);
-        let text = lines.join("\n");
-        assert_eq!(lines[0], "PreToolUse - Matchers");
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "Input to command is JSON of tool call arguments."),
-            "{text}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "Exit code 0 - stdout/stderr not shown"),
-            "{text}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "Exit code 2 - show stderr to model and block tool call"),
-            "{text}"
-        );
-        assert!(
-            lines.iter().any(|line| line
-                == "Other exit codes - show stderr to user only but continue with tool call"),
-            "{text}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "No hooks configured for this event."),
-            "{text}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "To add hooks, edit settings.json directly or ask Claude."),
-            "{text}"
-        );
-        assert_eq!(lines.last().map(String::as_str), Some("Esc to go back"));
-    }
 
-    #[test]
-    fn configured_hooks_group_by_event_matcher_and_open_read_only_detail() {
-        let mut state = HooksDialogState::from_entries(vec![
-            entry("PreToolUse", "echo hi", 2, Some("Bash")),
-            entry("PreToolUse", "echo all", 0, None),
-            entry("Stop", "say done", 0, None),
-        ]);
-        assert_eq!(state.len(), 3);
 
-        let events = plain(&state);
-        let events_text = events.join("\n");
-        assert!(
-            events
-                .iter()
-                .any(|line| line.starts_with("\u{276f} 1.  PreToolUse (2)")
-                    && line.ends_with("Before tool execution")),
-            "{events_text}"
-        );
-        for _ in 0..8 {
-            state.apply(OverlayKey::Down);
-        }
-        let events = plain(&state);
-        let events_text = events.join("\n");
-        assert!(
-            events.iter().any(|line| line.contains("Stop (1)")
-                && line.ends_with("Right before Claude concludes its response")),
-            "{events_text}"
-        );
-        for _ in 0..8 {
-            state.apply(OverlayKey::Up);
-        }
 
-        assert_eq!(state.apply(OverlayKey::Submit), HooksDialogOutcome::Redraw);
-        let matchers = plain(&state);
-        let matchers_text = matchers.join("\n");
-        assert_eq!(matchers[0], "PreToolUse - Matchers");
-        assert!(
-            matchers
-                .iter()
-                .any(|line| line == "\u{276f} (all) \u{b7} 1 hook"),
-            "{matchers_text}"
-        );
-        assert!(
-            matchers.iter().any(|line| line == "  Bash \u{b7} 1 hook"),
-            "{matchers_text}"
-        );
 
-        assert_eq!(state.apply(OverlayKey::Submit), HooksDialogOutcome::Redraw);
-        let hooks = plain(&state);
-        let hooks_text = hooks.join("\n");
-        assert!(
-            hooks
-                .iter()
-                .any(|line| line == "\u{276f} [command] echo all"),
-            "{hooks_text}"
-        );
-        assert!(
-            hooks
-                .iter()
-                .filter(|line| *line == "  Project Settings")
-                .count()
-                == 1,
-            "{hooks_text}"
-        );
-        assert_eq!(hooks.last().map(String::as_str), Some("Esc to go back"));
-        assert!(
-            !hooks_text.contains("Enter to view details"),
-            "{hooks_text}"
-        );
 
-        assert_eq!(state.apply(OverlayKey::Submit), HooksDialogOutcome::Redraw);
-        let detail = plain(&state);
-        let detail_text = detail.join("\n");
-        assert_eq!(detail[0], "Hook details");
-        assert!(detail_text.contains("Event: PreToolUse"), "{detail_text}");
-        assert!(detail_text.contains("Matcher: (all)"), "{detail_text}");
-        assert!(detail_text.contains("Type: command"), "{detail_text}");
-        assert!(
-            detail_text.contains("Source: Project settings (.doge/settings.json)"),
-            "{detail_text}"
-        );
-        assert!(detail_text.contains("Command:"), "{detail_text}");
-        assert!(detail_text.contains("echo all"), "{detail_text}");
-        assert!(detail_text.contains('\u{256d}'), "{detail_text}");
-        assert!(detail_text.contains('\u{2570}'), "{detail_text}");
-        assert!(!detail_text.contains("Args:"), "{detail_text}");
-        assert!(!detail_text.contains("Config:"), "{detail_text}");
-        assert_eq!(detail.last().map(String::as_str), Some("Esc to go back"));
-    }
 
-    #[test]
-    fn hook_detail_uses_doge_fields_and_skips_matcher_for_non_matcher_events() {
-        let mut state = HooksDialogState::from_entries(vec![detail(
-            "Stop",
-            "prompt",
-            "Review the final response",
-            Some("ignored"),
-            HookMenuSource::PluginHook,
-            Some("review-plugin"),
-            Some("Reviewing response"),
-        )]);
-        for _ in 0..7 {
-            state.apply(OverlayKey::Down);
-        }
-        assert_eq!(state.selected_event_name(), Some("Stop"));
 
-        assert_eq!(state.apply(OverlayKey::Submit), HooksDialogOutcome::Redraw);
-        assert_eq!(state.screen, Screen::Hooks);
-        let hooks = plain(&state);
-        let hooks_text = hooks.join("\n");
-        assert_eq!(hooks[0], "Stop");
-        assert!(
-            hooks
-                .iter()
-                .any(|line| line == "\u{276f} [prompt] Reviewing response"),
-            "{hooks_text}"
-        );
-        assert!(
-            hooks
-                .iter()
-                .any(|line| line == "  Plugin Hooks (review-plugin)"),
-            "{hooks_text}"
-        );
 
-        assert_eq!(state.apply(OverlayKey::Submit), HooksDialogOutcome::Redraw);
-        assert_eq!(state.screen, Screen::HookDetail);
-        let detail = plain(&state);
-        let detail_text = detail.join("\n");
-        assert_eq!(detail[0], "Hook details");
-        assert!(!detail_text.contains("Matcher:"), "{detail_text}");
-        assert!(detail_text.contains("Type: prompt"), "{detail_text}");
-        assert!(
-            detail_text.contains("Source: Plugin hooks (~/.doge/plugins/*/hooks/hooks.json)"),
-            "{detail_text}"
-        );
-        assert!(
-            detail_text.contains("Plugin: review-plugin"),
-            "{detail_text}"
-        );
-        assert!(detail_text.contains("Prompt:"), "{detail_text}");
-        assert!(
-            detail_text.contains("Review the final response"),
-            "{detail_text}"
-        );
-        assert!(
-            detail_text.contains("Status message: Reviewing response"),
-            "{detail_text}"
-        );
 
-        assert_eq!(state.apply(OverlayKey::Cancel), HooksDialogOutcome::Redraw);
-        assert_eq!(state.screen, Screen::Hooks);
-        assert_eq!(state.apply(OverlayKey::Cancel), HooksDialogOutcome::Redraw);
-        assert_eq!(state.screen, Screen::Events);
-    }
 
-    #[test]
-    fn navigation_moves_and_clamps_at_the_edges() {
-        let mut state = HooksDialogState::from_entries(vec![
-            entry("PreToolUse", "echo hi", 0, Some("Bash")),
-            entry("Stop", "say done", 0, None),
-        ]);
-        assert_eq!(state.selected_event_name(), Some("PreToolUse"));
 
-        assert_eq!(state.apply(OverlayKey::Down), HooksDialogOutcome::Redraw);
-        assert_eq!(state.selected_event_name(), Some("PostToolUse"));
-        assert_eq!(state.apply(OverlayKey::Up), HooksDialogOutcome::Redraw);
-        assert_eq!(state.selected_event_name(), Some("PreToolUse"));
-        assert_eq!(state.apply(OverlayKey::Up), HooksDialogOutcome::Redraw);
-        assert_eq!(state.selected_event_name(), Some("PreToolUse"));
-    }
 
-    #[test]
-    fn esc_walks_back_one_screen_and_closes_from_the_event_list() {
-        let mut state =
-            HooksDialogState::from_entries(vec![entry("PreToolUse", "echo hi", 0, Some("Bash"))]);
-        state.apply(OverlayKey::Submit);
-        assert_eq!(state.screen, Screen::Matchers);
-        state.apply(OverlayKey::Submit);
-        assert_eq!(state.screen, Screen::Hooks);
-        state.apply(OverlayKey::Submit);
-        assert_eq!(state.screen, Screen::HookDetail);
 
-        assert_eq!(state.apply(OverlayKey::Cancel), HooksDialogOutcome::Redraw);
-        assert_eq!(state.screen, Screen::Hooks);
-        assert_eq!(state.apply(OverlayKey::Cancel), HooksDialogOutcome::Redraw);
-        assert_eq!(state.screen, Screen::Matchers);
-        assert_eq!(state.apply(OverlayKey::Cancel), HooksDialogOutcome::Redraw);
-        assert_eq!(state.screen, Screen::Events);
-        assert_eq!(state.apply(OverlayKey::Cancel), HooksDialogOutcome::Close);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

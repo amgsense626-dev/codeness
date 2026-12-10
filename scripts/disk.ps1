@@ -114,7 +114,14 @@ function Assert-Contained {
 }
 
 function Set-StorageEnvironment {
-    $values = @{ CARGO_TARGET_DIR = $target; CARGO_HOME = $cargoHome; TEMP = $temporary; TMP = $temporary }
+    $values = @{
+        CARGO_TARGET_DIR = $target
+        CARGO_BUILD_BUILD_DIR = $target
+        CARGO_HOME = $cargoHome
+        TEMP = $temporary
+        TMP = $temporary
+        TMPDIR = $temporary
+    }
     foreach ($entry in $values.GetEnumerator()) {
         [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
         if ($PersistEnvironment) {
@@ -220,13 +227,20 @@ try {
         foreach ($directory in Get-ChildItem -LiteralPath $temporary -Directory -Force -ErrorAction SilentlyContinue) {
             $scratchLease = $null
             try {
-                $candidate = Assert-Contained $directory.FullName $temporary
+                # Unowned directories may contain large tool caches. Check the
+                # direct path and ownership before walking their contents.
+                $candidate = $directory.FullName
+                Assert-RegularTree $candidate
                 $marker = Join-Path $candidate '.codeness-scratch.json'
                 if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { continue }
+                Assert-RegularTree $marker
                 $record = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
                 if ($record.owner -isnot [string] -or $record.owner -cne 'codeness' -or
                     $record.disposable -isnot [bool] -or -not $record.disposable) { continue }
-                $newest = (Get-ChildItem -LiteralPath $candidate -File -Recurse -Force |
+                $candidate = Assert-Contained $candidate $temporary
+                # A newly created empty directory is work too, even if every
+                # file (and the root directory) has an older timestamp.
+                $newest = (Get-ChildItem -LiteralPath $candidate -Recurse -Force |
                     Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
                 if ($directory.LastWriteTimeUtc -ge $cutoff -or ($newest -and $newest -ge $cutoff)) { continue }
                 if (-not $PSCmdlet.ShouldProcess($candidate, 'Remove expired CodeNess scratch directory')) { continue }

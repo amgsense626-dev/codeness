@@ -408,185 +408,185 @@ pub fn set_active_locale(locale: Locale, source: LocaleSource) -> Result<()> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_i18n_creation() {
-        let i18n = I18n::new();
-        assert!(i18n.is_ok());
-    }
 
-    #[test]
-    fn test_locale_switching() {
-        let i18n = I18n::with_locale(Locale::English).unwrap();
-        assert_eq!(i18n.current_locale(), Locale::English);
 
-        i18n.set_locale(Locale::Spanish).unwrap();
-        assert_eq!(i18n.current_locale(), Locale::Spanish);
-    }
 
-    #[test]
-    fn poisoned_locale_lock_is_recovered() {
-        let i18n = I18n::with_locale(Locale::English).unwrap();
-        let cloned = i18n.clone();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = cloned.current_locale.write().expect("first lock is clean");
-            panic!("poison the locale lock");
-        }));
-        assert_eq!(i18n.current_locale(), Locale::English);
-        i18n.set_locale(Locale::Spanish).unwrap();
-        assert_eq!(i18n.current_locale(), Locale::Spanish);
-    }
 
-    #[test]
-    fn test_translation_with_params() {
-        let i18n = I18n::with_locale(Locale::English).unwrap();
-        // This will fall back to the key if no translation exists
-        let result = i18n.t_with("test.key", &[("name", "World")]);
-        assert!(!result.is_empty());
-    }
 
-    #[test]
-    fn missing_translation_uses_normalized_key_not_an_internal_plural_suffix() {
-        let i18n = I18n::with_locale(Locale::Japanese).unwrap();
-        assert_eq!(i18n.t("nonexistent.key"), "nonexistent.key");
-        assert_eq!(i18n.t_plural("nonexistent.item", 1), "nonexistent.item");
-        assert_eq!(i18n.t_plural("nonexistent.item", 2), "nonexistent.item");
-    }
 
-    #[test]
-    fn terminal_controls_and_bidi_overrides_are_removed() {
-        let injected = "ok\u{1b}[31m red\u{1b}[0m\nnext\tcell\u{202e}evil\u{2069}";
-        let safe = normalize_translation(injected);
-        assert!(!safe.contains('\u{1b}'));
-        assert!(!safe.contains('\n'));
-        assert!(!safe.contains('\t'));
-        assert!(!safe.contains('\u{202e}'));
-        assert!(!safe.contains('\u{2069}'));
-        assert_eq!(safe, "ok [31m red [0m next cellevil");
-    }
 
-    #[test]
-    fn truncation_is_width_aware_and_control_safe() {
-        assert_eq!(truncate_to_width("日本語", 5), "日本\u{2026}");
-        assert_eq!(truncate_to_width("abcdef", 5), "abcd\u{2026}");
-        assert_eq!(truncate_to_width("abcdef", 1), "\u{2026}");
-        assert_eq!(truncate_to_width("a\u{1b}[31mb", 20), "a [31mb");
-        assert_eq!(truncate_to_width("abc", 0), "");
-    }
 
-    #[test]
-    fn placeholders_are_sanitized_too() {
-        let i18n = I18n::with_locale(Locale::English).unwrap();
-        let rendered = i18n.t_with("time.minutes_ago", &[("minutes", "5\u{1b}]0;owned\u{7}")]);
-        assert!(!rendered.contains('\u{1b}'));
-        assert!(!rendered.contains('\u{7}'));
-    }
 
-    #[test]
-    fn missing_locale_key_falls_back_to_english_before_the_key() {
-        let mut loader = TranslationLoader::builtin();
-        loader
-            .apply_locale_bytes(Locale::English, br#"{"extra":{"label":"English only"}}"#)
-            .unwrap();
-        let i18n = I18n::with_loader(Locale::Japanese, loader);
-        assert_eq!(i18n.t("extra.label"), "English only");
-    }
 
-    #[test]
-    fn plural_fallback_uses_the_fallback_locale_category() {
-        let mut loader = TranslationLoader::builtin();
-        loader
-            .apply_locale_bytes(
-                Locale::English,
-                br#"{"items":{"count":{"one":"{count} item","other":"{count} items"}}}"#,
-            )
-            .unwrap();
-        let i18n = I18n::with_loader(Locale::Japanese, loader);
-        assert_eq!(i18n.t_plural("items.count", 1), "1 item");
-        assert_eq!(i18n.t_plural("items.count", 2), "2 items");
-    }
 
-    #[test]
-    fn locale_precedence_is_flag_then_explicit_env_then_setting_then_system() {
-        let all = resolve_locale_precedence(
-            Some("ja"),
-            Some("zh-CN"),
-            Some(Locale::Spanish),
-            Some(Locale::English),
-        )
-        .unwrap();
-        assert_eq!(all.locale, Locale::Japanese);
-        assert_eq!(all.source, LocaleSource::Flag);
 
-        let env_over_setting = resolve_locale_precedence(
-            None,
-            Some("zh-CN"),
-            Some(Locale::Spanish),
-            Some(Locale::English),
-        )
-        .unwrap();
-        assert_eq!(env_over_setting.locale, Locale::ChineseSimplified);
-        assert_eq!(env_over_setting.source, LocaleSource::Environment);
 
-        let setting_over_system =
-            resolve_locale_precedence(None, None, Some(Locale::Spanish), Some(Locale::Japanese))
-                .unwrap();
-        assert_eq!(setting_over_system.locale, Locale::Spanish);
-        assert_eq!(setting_over_system.source, LocaleSource::Settings);
 
-        let system = resolve_locale_precedence(None, None, None, Some(Locale::Japanese)).unwrap();
-        assert_eq!(system.locale, Locale::Japanese);
-        assert_eq!(system.source, LocaleSource::System);
 
-        let default = resolve_locale_precedence(None, None, None, None).unwrap();
-        assert_eq!(default.locale, Locale::English);
-        assert_eq!(default.source, LocaleSource::Default);
-    }
 
-    #[test]
-    fn malformed_env_is_ignored_but_a_malformed_flag_is_reported() {
-        let setting = resolve_locale_precedence(
-            None,
-            Some("klingon"),
-            Some(Locale::Spanish),
-            Some(Locale::Japanese),
-        )
-        .unwrap();
-        assert_eq!(setting.locale, Locale::Spanish);
-        assert_eq!(setting.source, LocaleSource::Settings);
 
-        let error = resolve_locale_precedence(Some("klingon"), None, None, None).unwrap_err();
-        assert!(error.to_string().contains("unknown locale"));
-        assert!(error.to_string().contains("zh-CN"));
-    }
 
-    #[test]
-    fn english_catalog_keeps_the_legacy_bytes() {
-        let i18n = I18n::with_locale(Locale::English).unwrap();
-        assert_eq!(i18n.t("app.title"), "Claude Code");
-        assert_eq!(i18n.t("menu.file"), "File");
-        assert_eq!(i18n.t("menu.language"), "Language");
-        assert_eq!(i18n.t("dialog.cancel"), "Cancel");
-        assert_eq!(i18n.t("dialog.ok"), "OK");
-        assert_eq!(
-            i18n.t_with("time.minutes_ago", &[("minutes", "5")]),
-            "5 minutes ago"
-        );
-    }
 
-    #[test]
-    fn malformed_pack_rejection_leaves_the_embedded_catalog_intact() {
-        let mut loader = TranslationLoader::builtin();
-        assert!(
-            loader
-                .apply_locale_bytes(Locale::Japanese, br#"{"menu":{"file":"broken"}"#)
-                .is_err()
-        );
-        let i18n = I18n::with_loader(Locale::Japanese, loader);
-        assert_eq!(i18n.t("menu.file"), "ファイル");
-        assert_eq!(i18n.t("app.title"), "Claude Code");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

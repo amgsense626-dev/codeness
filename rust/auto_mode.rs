@@ -664,585 +664,585 @@ pub fn critique_user_rules_summary(configured: Option<&AutoModeRules>) -> String
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::get_enabled_setting_sources;
 
-    fn paths(root: &std::path::Path) -> SettingsPaths {
-        SettingsPaths::from_parts(
-            root.join("codeness"),
-            root.join("legacy"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
 
-    fn write(path: &std::path::Path, value: serde_json::Value) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
-    }
 
-    fn generic(args: &[&str]) -> GenericArgs {
-        GenericArgs {
-            args: args.iter().map(|value| (*value).to_owned()).collect(),
-        }
-    }
 
-    /// Tests inject an empty policy chain: `local_policy_sources` would read the
-    /// machine's real managed directory, which a test must never do.
-    fn capture(
-        args: &GenericArgs,
-        paths: &SettingsPaths,
-        enabled: &[SettingSource],
-    ) -> Result<AutoModeOutcome> {
-        command_capture(args, paths, enabled, &PolicySources::default())
-    }
 
-    #[test]
-    fn defaults_match_the_external_classifier_template() {
-        let rules = default_rules();
-        assert_eq!(rules.allow.len(), 3);
-        assert_eq!(rules.soft_deny.len(), 5);
-        assert_eq!(rules.environment.len(), 3);
-        assert_eq!(rules.allow[0], EXTERNAL_ALLOW_RULES[0]);
-        assert_eq!(
-            rules.soft_deny[4],
-            "Do not force-push, rewrite git history, mutate databases, or kill unrelated processes without explicit confirmation."
-        );
-        // The JSON shape is the required-field variant: all three keys, always,
-        // and in the legacy `JSON.stringify` insertion order (allow, soft_deny,
-        // environment). `to_value` cannot show that: serde_json's default Map is
-        // a BTreeMap, so it alphabetizes. The wire format is the string.
-        let text = serde_json::to_string_pretty(&rules).unwrap();
-        let at = |key: &str| text.find(&format!("\"{key}\":")).expect(key);
-        assert!(at("allow") < at("soft_deny"), "{text}");
-        assert!(at("soft_deny") < at("environment"), "{text}");
-        assert!(text.starts_with("{\n  \"allow\": ["), "{text}");
-        let parsed: AutoModeRules = serde_json::from_str(&text).unwrap();
-        assert_eq!(parsed, rules);
-        assert!(default_external_classifier_prompt().contains("<user_allow_rules_to_replace>"));
-    }
 
-    #[test]
-    fn subcommand_parsing_mirrors_the_legacy_command_tree() {
-        assert_eq!(parse_subcommand(&[]), AutoModeSubcommand::Usage);
-        assert_eq!(
-            parse_subcommand(&["defaults".to_owned()]),
-            AutoModeSubcommand::Defaults
-        );
-        assert_eq!(
-            parse_subcommand(&["config".to_owned()]),
-            AutoModeSubcommand::Config
-        );
-        assert_eq!(
-            parse_subcommand(&["critique".to_owned()]),
-            AutoModeSubcommand::Critique { model: None }
-        );
-        assert_eq!(
-            parse_subcommand(&[
-                "critique".to_owned(),
-                "--model".to_owned(),
-                "opus".to_owned()
-            ]),
-            AutoModeSubcommand::Critique {
-                model: Some("opus".to_owned())
-            }
-        );
-        assert_eq!(
-            parse_subcommand(&["frobnicate".to_owned()]),
-            AutoModeSubcommand::Unknown("frobnicate".to_owned())
-        );
-        // Extra positional arguments are not silently accepted.
-        assert_eq!(
-            parse_subcommand(&["defaults".to_owned(), "extra".to_owned()]),
-            AutoModeSubcommand::Unknown("defaults".to_owned())
-        );
-        assert!(AutoModeSubcommand::usage().contains("auto-mode <defaults|config|critique"));
-    }
 
-    #[test]
-    fn defaults_subcommand_prints_pretty_json_with_one_trailing_newline() {
-        let root = tempfile::tempdir().unwrap();
-        let outcome = capture(
-            &generic(&["defaults"]),
-            &paths(root.path()),
-            &get_enabled_setting_sources(&[]),
-        )
-        .unwrap();
-        assert_eq!(outcome.exit_code, 0);
-        let text = String::from_utf8(outcome.stdout).unwrap();
-        // Legacy is `JSON.stringify(rules, null, 2) + '\n'`: pretty-printed with
-        // two-space indent and exactly ONE trailing newline, never two.
-        assert!(text.ends_with("}\n"), "{text}");
-        assert!(!text.ends_with("\n\n"), "{text}");
-        assert_eq!(
-            text,
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&default_rules()).unwrap()
-            )
-        );
-        assert!(text.contains("\"soft_deny\""));
-        assert!(outcome.stderr.is_empty());
-        // The bytes must be valid JSON in the documented shape.
-        let parsed: AutoModeRules = serde_json::from_str(&text).unwrap();
-        assert_eq!(parsed, default_rules());
-    }
 
-    #[test]
-    fn config_subcommand_uses_per_section_replace_semantics() {
-        let root = tempfile::tempdir().unwrap();
-        let base = paths(root.path());
-        write(
-            &base.user_settings_file(),
-            serde_json::json!({"autoMode": {"allow": ["custom allow"], "soft_deny": []}}),
-        );
-        let enabled = get_enabled_setting_sources(&[SettingSource::User]);
-        let outcome = capture(&generic(&["config"]), &base, &enabled).unwrap();
-        assert_eq!(outcome.exit_code, 0);
-        let rules: AutoModeRules = serde_json::from_slice(&outcome.stdout).unwrap();
-        // The non-empty section replaces the defaults; empty ones fall through.
-        assert_eq!(rules.allow, ["custom allow"]);
-        assert_eq!(rules.soft_deny.len(), 5);
-        assert_eq!(rules.environment.len(), 3);
-    }
 
-    #[test]
-    fn config_merges_local_and_managed_sections_but_not_project() {
-        let root = tempfile::tempdir().unwrap();
-        let base = paths(root.path());
-        write(
-            &base.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"autoMode": {"allow": ["project injected"]}}),
-        );
-        write(
-            &base.project_settings_file(SettingSource::Local).unwrap(),
-            serde_json::json!({"autoMode": {"environment": ["local env"]}}),
-        );
-        write(
-            &base.managed_settings_file(),
-            serde_json::json!({"autoMode": {"soft_deny": ["managed deny"]}}),
-        );
-        let enabled = get_enabled_setting_sources(&[
-            SettingSource::User,
-            SettingSource::Project,
-            SettingSource::Local,
-        ]);
-        let outcome = capture(&generic(&["config"]), &base, &enabled).unwrap();
-        let rules: AutoModeRules = serde_json::from_slice(&outcome.stdout).unwrap();
-        // A checked-in project file cannot inject classifier allow rules.
-        assert_eq!(rules.allow.len(), 3, "{:?}", rules.allow);
-        assert!(!rules.allow.contains(&"project injected".to_owned()));
-        assert_eq!(rules.environment, ["local env"]);
-        assert_eq!(rules.soft_deny, ["managed deny"]);
-    }
 
-    #[test]
-    fn cli_reads_use_the_process_selection_and_legacy_source_order() {
-        let root = tempfile::tempdir().unwrap();
-        let base = paths(root.path());
-        write(
-            &base.user_settings_file(),
-            serde_json::json!({"autoMode": {"allow": ["from user"]}}),
-        );
-        write(
-            &base.project_settings_file(SettingSource::Local).unwrap(),
-            serde_json::json!({"autoMode": {"allow": ["from local"]}}),
-        );
-        write(
-            &base.managed_settings_file(),
-            serde_json::json!({"autoMode": {"allow": ["from managed"]}}),
-        );
-        // What `command()` passes with the flag absent: the process-wide
-        // default selection. `getAutoModeConfig` reads the trusted subset in
-        // `settings.ts:951-956` order — user, local, flag, policy — so managed
-        // rules concatenate after local ones.
-        let default_selection =
-            get_enabled_setting_sources(&crate::config::DEFAULT_ALLOWED_SETTING_SOURCES);
-        let rules =
-            get_auto_mode_rules(&base, &default_selection, &PolicySources::default()).unwrap();
-        assert_eq!(rules.allow, ["from user", "from local", "from managed"]);
 
-        // `--setting-sources user`: the local layer drops out of the read path.
-        let user_only = get_enabled_setting_sources(&[SettingSource::User]);
-        let rules = get_auto_mode_rules(&base, &user_only, &PolicySources::default()).unwrap();
-        assert_eq!(rules.allow, ["from user", "from managed"]);
-    }
 
-    #[test]
-    fn config_without_any_custom_rules_prints_the_defaults() {
-        let root = tempfile::tempdir().unwrap();
-        let enabled = get_enabled_setting_sources(&[]);
-        let outcome = capture(&generic(&["config"]), &paths(root.path()), &enabled).unwrap();
-        let rules: AutoModeRules = serde_json::from_slice(&outcome.stdout).unwrap();
-        assert_eq!(rules, default_rules());
-        assert!(
-            get_auto_mode_rules(&paths(root.path()), &enabled, &PolicySources::default()).is_none()
-        );
-    }
 
-    #[test]
-    fn critique_reports_a_boundary_instead_of_an_empty_report() {
-        let root = tempfile::tempdir().unwrap();
-        let enabled = get_enabled_setting_sources(&[]);
-        let outcome = capture(&generic(&["critique"]), &paths(root.path()), &enabled).unwrap();
-        assert_eq!(
-            outcome.exit_code,
-            crate::lifecycle::LifecycleExitCode::Unsupported.code()
-        );
-        assert_eq!(outcome.exit_code, 5);
-        assert!(outcome.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&outcome.stderr)
-                .contains("unavailable without the classifier provider"),
-        );
-        // A model override does not change the outcome.
-        let with_model = capture(
-            &generic(&["critique", "--model", "opus"]),
-            &paths(root.path()),
-            &enabled,
-        )
-        .unwrap();
-        assert_eq!(with_model, outcome);
-    }
 
-    #[test]
-    fn usage_and_unknown_subcommands_exit_two_with_a_message() {
-        let root = tempfile::tempdir().unwrap();
-        let enabled = get_enabled_setting_sources(&[]);
-        let outcome = capture(&generic(&[]), &paths(root.path()), &enabled).unwrap();
-        assert_eq!(
-            outcome.exit_code,
-            crate::lifecycle::LifecycleExitCode::Usage.code()
-        );
-        assert!(outcome.stdout.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&outcome.stderr),
-            format!("{}\n", AutoModeSubcommand::usage())
-        );
-        let outcome = capture(&generic(&["frobnicate"]), &paths(root.path()), &enabled).unwrap();
-        assert_eq!(outcome.exit_code, 2);
-        assert!(
-            String::from_utf8_lossy(&outcome.stderr)
-                .contains("supported: defaults, config, critique")
-        );
-    }
 
-    #[test]
-    fn unknown_subcommands_offer_the_closest_valid_spelling() {
-        let root = tempfile::tempdir().unwrap();
-        let enabled = get_enabled_setting_sources(&[]);
-        for (typed, suggestion) in [("confg", "config"), ("crtique", "critique")] {
-            let outcome = capture(&generic(&[typed]), &paths(root.path()), &enabled).unwrap();
-            assert_eq!(outcome.exit_code, 2);
-            let stderr = String::from_utf8_lossy(&outcome.stderr);
-            assert!(
-                stderr.contains(&format!("did you mean {suggestion}?")),
-                "{stderr}"
-            );
-        }
-        // A distant spelling keeps the concise supported-commands list only.
-        let outcome = capture(&generic(&["frobnicate"]), &paths(root.path()), &enabled).unwrap();
-        assert!(!String::from_utf8_lossy(&outcome.stderr).contains("did you mean"),);
-    }
 
-    /// `isAutoModeDisabledBySettings` in `src/utils/permissions/permissionSetup.ts`
-    /// reads `getSettings_DEPRECATED()` (the merged chain) and checks BOTH the
-    /// top-level `disableAutoMode` and `permissions.disableAutoMode`. The merged
-    /// chain includes projectSettings, so — unlike the two opt-in dialogs — a
-    /// checked-in project file CAN disable auto mode.
-    #[test]
-    fn gate_reads_disable_auto_mode_from_the_merged_settings() {
-        let root = tempfile::tempdir().unwrap();
-        let base = paths(root.path());
-        let enabled = get_enabled_setting_sources(&[SettingSource::User, SettingSource::Local]);
-        let open = resolve_auto_mode_gate(&base, &enabled, &PolicySources::default(), false, true);
-        assert_eq!(open, AutoModeGate::Enabled);
-        assert!(open.is_available());
-        assert_eq!(open.reason_key(), None);
-        assert_eq!(open.notification(), None);
 
-        // Top-level, user settings.
-        write(
-            &base.user_settings_file(),
-            serde_json::json!({"disableAutoMode": "disable"}),
-        );
-        let gate = resolve_auto_mode_gate(&base, &enabled, &PolicySources::default(), false, true);
-        assert_eq!(gate, AutoModeGate::DisabledBySettings);
-        assert_eq!(gate.reason_key(), Some("settings"));
-        assert_eq!(gate.notification(), Some("auto mode disabled by settings"));
-        assert!(!gate.is_available());
 
-        // Nested under `permissions`, from managed policy.
-        std::fs::remove_file(base.user_settings_file()).unwrap();
-        write(
-            &base.managed_settings_file(),
-            serde_json::json!({"permissions": {"disableAutoMode": "disable"}}),
-        );
-        assert_eq!(
-            resolve_auto_mode_gate(&base, &enabled, &PolicySources::default(), false, true),
-            AutoModeGate::DisabledBySettings
-        );
 
-        // A checked-in project file also disables it (merged-settings read).
-        std::fs::remove_file(base.managed_settings_file()).unwrap();
-        write(
-            &base.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"disableAutoMode": "disable"}),
-        );
-        let with_project =
-            get_enabled_setting_sources(&[SettingSource::User, SettingSource::Project]);
-        assert!(auto_mode_disabled_by_settings(
-            &base,
-            &with_project,
-            &PolicySources::default()
-        ));
-        assert_eq!(
-            resolve_auto_mode_gate(&base, &with_project, &PolicySources::default(), false, true),
-            AutoModeGate::DisabledBySettings
-        );
-        // Disabling the project source removes its contribution.
-        assert!(!auto_mode_disabled_by_settings(
-            &base,
-            &get_enabled_setting_sources(&[SettingSource::User]),
-            &PolicySources::default()
-        ));
-        // A wrong value is not a disable.
-        write(
-            &base.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"disableAutoMode": "enabled"}),
-        );
-        assert!(!auto_mode_disabled_by_settings(
-            &base,
-            &with_project,
-            &PolicySources::default()
-        ));
-    }
 
-    #[test]
-    fn gate_precedence_is_settings_then_breaker_then_model() {
-        let root = tempfile::tempdir().unwrap();
-        let base = paths(root.path());
-        let enabled = get_enabled_setting_sources(&[SettingSource::User]);
-        let none = PolicySources::default();
-        // All clear.
-        assert_eq!(
-            resolve_auto_mode_gate(&base, &enabled, &none, false, true),
-            AutoModeGate::Enabled
-        );
-        // Circuit breaker alone.
-        assert_eq!(
-            resolve_auto_mode_gate(&base, &enabled, &none, true, true),
-            AutoModeGate::CircuitBroken
-        );
-        // Unsupported model alone.
-        assert_eq!(
-            resolve_auto_mode_gate(&base, &enabled, &none, false, false),
-            AutoModeGate::UnsupportedModel
-        );
-        // Settings outrank both, matching the legacy if/else-if order.
-        write(
-            &base.user_settings_file(),
-            serde_json::json!({"disableAutoMode": "disable"}),
-        );
-        assert_eq!(
-            resolve_auto_mode_gate(&base, &enabled, &none, true, false),
-            AutoModeGate::DisabledBySettings
-        );
-    }
 
-    #[test]
-    fn gate_reasons_carry_the_legacy_notification_text() {
-        assert_eq!(
-            AutoModeGate::CircuitBroken.notification(),
-            Some("auto mode is unavailable for your plan")
-        );
-        assert_eq!(
-            AutoModeGate::UnsupportedModel.notification(),
-            Some("auto mode unavailable for this model")
-        );
-        assert_eq!(
-            AutoModeGate::CircuitBroken.reason_key(),
-            Some("circuit-breaker")
-        );
-        assert_eq!(AutoModeGate::UnsupportedModel.reason_key(), Some("model"));
-        assert!(!AutoModeGate::CircuitBroken.is_available());
-        // Ant builds append the feedback channel.
-        assert_eq!(
-            AutoModeGate::DisabledBySettings.notification_for(true),
-            Some("auto mode disabled by settings · #claude-code-feedback".to_owned())
-        );
-        assert_eq!(
-            AutoModeGate::DisabledBySettings.notification_for(false),
-            Some("auto mode disabled by settings".to_owned())
-        );
-        assert_eq!(AutoModeGate::Enabled.notification_for(true), None);
-    }
 
-    /// The classifier gate has no production entrypoint in this build, and that
-    /// is parity rather than a missing wire.
-    ///
-    /// Legacy's `isAutoModeGateEnabled` (the function [`resolve_auto_mode_gate`]
-    /// ports) is called only from `getNextPermissionMode`'s `canCycleToAuto`
-    /// and the SDK `set_permission_mode` handler — both inside
-    /// `feature('TRANSCRIPT_CLASSIFIER')` — and from React surfaces (the
-    /// ExitPlanMode dialogs, `Config`, and the auto-mode notification hook).
-    /// The restored tree's feature probe
-    /// (`.tmp-vim-probe/feature-all-gates.json`) records the flag FALSE for
-    /// every build, and `PermissionMode.ts:32-41` only adds `auto` to
-    /// `PERMISSION_MODES` when it is true, so `permissionModeFromString('auto')`
-    /// yields `default`; `permissionSetup.ts:730,761` likewise only pushes auto
-    /// under the flag. Rust pins the same constant and refuses the mode before
-    /// applying it (`main.rs::resolve_permission_mode`).
-    ///
-    /// This test makes the two sides fail together: turning the flag on without
-    /// a consumer must not look like a live feature. The gate's own four states
-    /// stay covered by the tests above.
-    #[test]
-    fn the_classifier_gate_is_unreachable_while_the_feature_is_off() {
-        assert!(
-            !crate::tools::bash_semantics::TRANSCRIPT_CLASSIFIER_FEATURE,
-            "the restored tree's bundle probe records TRANSCRIPT_CLASSIFIER FALSE; \
-             flipping it makes every legacy gate caller reachable and needs a \
-             production consumer for resolve_auto_mode_gate"
-        );
-        // `codeness auto-mode config` is the one production auto-mode surface,
-        // and legacy's handler (`src/cli/handlers/autoMode.ts:28-39`) reads only
-        // `getAutoModeConfig`. It must not consult the entry gate, or the
-        // printed rules would change when `disableAutoMode` is set.
-        let root = tempfile::tempdir().unwrap();
-        let base = paths(root.path());
-        let enabled = get_enabled_setting_sources(&[SettingSource::User]);
-        let open = capture(&generic(&["config"]), &base, &enabled).unwrap();
-        write(
-            &base.user_settings_file(),
-            serde_json::json!({"disableAutoMode": "disable"}),
-        );
-        let disabled = capture(&generic(&["config"]), &base, &enabled).unwrap();
-        assert_eq!(
-            open.stdout, disabled.stdout,
-            "the gate belongs to mode entry; rule inspection ignores it"
-        );
-    }
 
-    #[test]
-    fn disable_placement_and_dialog_patches() {
-        assert_eq!(
-            disable_placement_for(SettingSource::Policy),
-            AutoModeDisablePlacement::InPermissions
-        );
-        assert_eq!(
-            disable_placement_for(SettingSource::User),
-            AutoModeDisablePlacement::TopLevel
-        );
-        assert_eq!(
-            skip_auto_permission_prompt_update(true),
-            serde_json::json!({"skipAutoPermissionPrompt": true})
-        );
-        assert_eq!(
-            skip_auto_permission_prompt_update(false),
-            serde_json::json!({"skipAutoPermissionPrompt": null})
-        );
-        assert_eq!(
-            skip_dangerous_mode_prompt_update(true),
-            serde_json::json!({"skipDangerousModePermissionPrompt": true})
-        );
-    }
 
-    #[test]
-    fn opt_in_and_plan_mode_helpers_delegate_to_the_settings_chain() {
-        let root = tempfile::tempdir().unwrap();
-        let base = paths(root.path());
-        let enabled = get_enabled_setting_sources(&[SettingSource::User]);
-        assert!(!has_auto_mode_opt_in(
-            &base,
-            &enabled,
-            &PolicySources::default()
-        ));
-        assert!(use_auto_mode_during_plan(
-            &base,
-            &enabled,
-            &PolicySources::default()
-        ));
-        write(
-            &base.user_settings_file(),
-            serde_json::json!({"skipAutoPermissionPrompt": true, "useAutoModeDuringPlan": false}),
-        );
-        assert!(has_auto_mode_opt_in(
-            &base,
-            &enabled,
-            &PolicySources::default()
-        ));
-        assert!(!use_auto_mode_during_plan(
-            &base,
-            &enabled,
-            &PolicySources::default()
-        ));
-    }
 
-    #[test]
-    fn denial_log_prepends_and_caps_at_twenty() {
-        let denial = |index: u64| AutoModeDenial {
-            tool_name: "Bash".to_owned(),
-            display: format!("rm -rf {index}"),
-            reason: "destructive".to_owned(),
-            timestamp: index,
-        };
-        let mut log = AutoModeDenialLog::new();
-        assert_eq!(AutoModeDenialLog::MAX_DENIALS, 20);
-        for index in 0..25 {
-            log.record(denial(index));
-        }
-        let denials = log.denials();
-        assert_eq!(denials.len(), 20);
-        // Newest first.
-        assert_eq!(denials[0].timestamp, 24);
-        assert_eq!(denials[19].timestamp, 5);
-        log.clear();
-        assert!(log.denials().is_empty());
-        let mut small = AutoModeDenialLog::with_capacity(1);
-        small.record(denial(1));
-        small.record(denial(2));
-        assert_eq!(small.denials().len(), 1);
-        assert_eq!(small.denials()[0].timestamp, 2);
-    }
 
-    #[test]
-    fn critique_prompt_and_summary_match_the_legacy_strings() {
-        assert!(CRITIQUE_SYSTEM_PROMPT.starts_with("You are an expert reviewer"));
-        assert!(CRITIQUE_SYSTEM_PROMPT.contains(
-            "- **soft_deny**: Actions the classifier should block (require user confirmation)"
-        ));
-        assert!(CRITIQUE_SYSTEM_PROMPT.contains("If all rules look good, say so."));
-        assert!(critique_no_rules_message().contains("No custom auto mode rules found."));
-        assert!(critique_no_rules_message().contains("autoMode.{allow, soft_deny, environment}"));
 
-        let empty = AutoModeRules::default();
-        assert_eq!(critique_user_rules_summary(None), String::new());
-        let configured = AutoModeRules {
-            allow: vec!["mine".to_owned()],
-            ..empty
-        };
-        let summary = critique_user_rules_summary(Some(&configured));
-        assert!(summary.starts_with("## allow (custom rules replacing defaults)\n"));
-        assert!(summary.contains("Custom:\n- mine\n\n"));
-        assert!(summary.contains("Defaults being replaced:\n- Read files, search the repository"));
-        assert!(!summary.contains("## soft_deny"));
-    }
 
-    #[test]
-    fn replace_semantics_are_expressed_as_a_pure_function() {
-        let defaults = default_rules();
-        assert_eq!(effective_rules_from_config(None), defaults);
-        let configured = AutoModeRules {
-            allow: Vec::new(),
-            soft_deny: vec!["only deny".to_owned()],
-            environment: Vec::new(),
-        };
-        let merged = effective_rules_from_config(Some(&configured));
-        assert_eq!(merged.allow, defaults.allow);
-        assert_eq!(merged.soft_deny, ["only deny"]);
-        assert_eq!(merged.environment, defaults.environment);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

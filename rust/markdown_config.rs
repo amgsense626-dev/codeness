@@ -1010,65 +1010,65 @@ fn is_inside(path: &Path, ancestor: &Path) -> bool {
         .is_some_and(|rest| rest.starts_with('\\'))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    /// The canonical-root body lives in `git_state`; this owner only strips the
-    /// Windows verbatim prefix. A real linked-worktree layout proves both the
-    /// delegation and the plain-path adapter.
-    #[test]
-    fn canonical_root_delegates_worktrees_to_the_main_repository_with_plain_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let main = temp.path().join("main");
-        let worktree = temp.path().join("worktree");
-        let git_dir = main.join(".git/worktrees/fixture");
-        std::fs::create_dir_all(&git_dir).unwrap();
-        std::fs::create_dir_all(&worktree).unwrap();
-        std::fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}", git_dir.display()),
-        )
-        .unwrap();
-        std::fs::write(git_dir.join("commondir"), "../..").unwrap();
-        std::fs::write(
-            git_dir.join("gitdir"),
-            worktree.join(".git").to_string_lossy().into_owned(),
-        )
-        .unwrap();
 
-        let root = canonical_git_root(&worktree).expect("linked worktree resolves");
-        assert!(
-            !root.to_string_lossy().starts_with(r"\\?\"),
-            "verbatim prefix leaked: {}",
-            root.display()
-        );
-        assert!(paths_agree(&root, &main));
 
-        let main_commands = main.join(".claude/commands");
-        std::fs::create_dir_all(&main_commands).unwrap();
-        let home = worktree.join("profile");
-        let project = home.join("project");
-        let local_commands = project.join(".claude/commands");
-        std::fs::create_dir_all(&local_commands).unwrap();
 
-        let project = project.canonicalize().unwrap();
-        let commands = get_project_dirs_up_to_home_in("commands", &project, Some(&home), None);
-        assert_eq!(commands, [project.join(".claude/commands")]);
 
-        let outside = tempfile::tempdir().unwrap();
-        assert_eq!(canonical_git_root(outside.path()), None);
-        let commands =
-            get_project_dirs_up_to_home_in("commands", &project, Some(outside.path()), None);
-        assert_eq!(commands, [project.join(".claude/commands"), main_commands]);
-    }
 
-    #[test]
-    fn an_ordinary_checkout_has_no_worktree_fallback_for_a_missing_generation() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let repo = repo.canonicalize().unwrap();
-        assert!(get_project_dirs_up_to_home_in("commands", &repo, None, None).is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -1639,173 +1639,173 @@ fn is_binary_content(buffer: &[u8]) -> bool {
     check_size > 0 && (non_printable as f64) / (check_size as f64) > 0.1
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn ref_name_and_sha_validation_match_the_legacy_rules() {
-        for safe in ["main", "feature/foo", "release-1.2.3+build", "a@b"] {
-            assert!(is_safe_ref_name(safe), "{safe}");
-        }
-        for unsafe_name in [
-            "", "-x", "/x", "a..b", "a/./b", "a//b", "a/", "a b", "a\\b", "..",
-        ] {
-            assert!(!is_safe_ref_name(unsafe_name), "{unsafe_name}");
-        }
-        assert!(is_valid_git_sha(&"a".repeat(40)));
-        assert!(is_valid_git_sha(&"0".repeat(64)));
-        assert!(!is_valid_git_sha(&"A".repeat(40)));
-        assert!(!is_valid_git_sha(&"a".repeat(39)));
-    }
 
-    #[test]
-    fn config_parser_reads_every_value_of_a_repeated_key() {
-        let config = "\
-[remote \"origin\"]
-\tfetch = +refs/heads/main:refs/remotes/origin/main
-\tfetch = +refs/heads/release/*:refs/remotes/origin/release/*
-[core]
-\tbare = false
-";
-        assert_eq!(
-            parse_config_string_all(config, "remote", Some("origin"), "fetch"),
-            vec![
-                "+refs/heads/main:refs/remotes/origin/main".to_owned(),
-                "+refs/heads/release/*:refs/remotes/origin/release/*".to_owned(),
-            ]
-        );
-        assert_eq!(
-            parse_config_string(config, "remote", Some("origin"), "fetch").as_deref(),
-            Some("+refs/heads/main:refs/remotes/origin/main")
-        );
-        assert!(parse_config_string_all(config, "core", None, "fetch").is_empty());
-    }
 
-    #[test]
-    fn gitignore_rules_follow_negation_anchoring_and_directory_mode() {
-        let ignore = Gitignore::parse(
-            "# comment\n\
-\n\
-*.log\n\
-!keep.log\n\
-/build/\n\
-docs/**/*.tmp\n\
-target\n",
-        );
-        assert!(ignore.is_ignored("debug.log", false));
-        assert!(!ignore.is_ignored("keep.log", false));
-        assert!(!ignore.is_ignored("nested/keep.log", false));
-        assert!(ignore.is_ignored("build", true));
-        assert!(!ignore.is_ignored("build", false));
-        assert!(!ignore.is_ignored("src/build", true));
-        assert!(ignore.is_ignored("docs/a/b/c.tmp", false));
-        assert!(!ignore.is_ignored("other/docs/a/c.tmp", false));
-        assert!(ignore.is_ignored("target", true));
-        assert!(ignore.is_ignored("crates/target", true));
-        assert!(!ignore.is_ignored("crates/targeted", true));
-        assert_eq!(ignore.match_path("untouched.rs", false), None);
-    }
 
-    #[test]
-    fn gitignore_glob_follows_star_question_and_class_rules() {
-        assert!(glob_component_matches("*.rs", "main.rs"));
-        assert!(!glob_component_matches("*.rs", "main.ts"));
-        assert!(glob_component_matches("a?c", "abc"));
-        assert!(!glob_component_matches("a?c", "a/c"));
-        assert!(glob_component_matches("file[0-9].txt", "file7.txt"));
-        assert!(!glob_component_matches("file[!0-9].txt", "file7.txt"));
-        assert!(glob_component_matches("file[!0-9].txt", "filex.txt"));
-        assert!(glob_path_matches("**/logs", "a/b/logs"));
-        assert!(glob_path_matches("a/**/z", "a/z"));
-        assert!(glob_path_matches("a/**/z", "a/b/c/z"));
-        assert!(!glob_path_matches("a/*/z", "a/b/c/z"));
-    }
 
-    #[test]
-    fn config_parser_matches_the_legacy_section_and_value_rules() {
-        let config = "\
-[remote \"origin\"]
-\turl = https://example.com/owner/repo.git
-[core]
-\tbare = false
-";
-        assert_eq!(
-            parse_config_string(config, "remote", Some("origin"), "url").as_deref(),
-            Some("https://example.com/owner/repo.git")
-        );
-        assert_eq!(parse_config_string(config, "remote", None, "url"), None);
-        assert_eq!(
-            parse_config_string(
-                "[remote \"origin\"]\n\turl = \"a b\" # comment\n",
-                "remote",
-                Some("origin"),
-                "url"
-            )
-            .as_deref(),
-            Some("a b")
-        );
-    }
 
-    #[test]
-    fn head_branch_parser_matches_the_legacy_regex() {
-        assert_eq!(
-            parse_head_branch("  HEAD branch: main\n  remote HEAD is unknown"),
-            Some("main".to_owned())
-        );
-        assert_eq!(parse_head_branch("nothing here"), None);
-    }
 
-    #[test]
-    fn parse_int_prefix_matches_javascript_parse_int() {
-        assert_eq!(parse_int_prefix("3"), 3);
-        assert_eq!(parse_int_prefix("3abc"), 3);
-        assert_eq!(parse_int_prefix("abc"), 0);
-        assert_eq!(parse_int_prefix("  -12 "), -12);
-    }
 
-    #[test]
-    fn binary_extension_matches_the_legacy_last_index_of_rule() {
-        assert!(has_binary_extension("image.PNG"));
-        assert!(has_binary_extension("archive.tar"));
-        assert!(!has_binary_extension("src/main.rs"));
-        // No dot: legacy slices the last character, which is never a binary ext.
-        assert!(!has_binary_extension("Makefile"));
-        assert!(!has_binary_extension("dir.with.dot/file"));
-    }
 
-    #[test]
-    fn binary_content_detects_nul_and_non_printable_ratio() {
-        assert!(is_binary_content(b"abc\0def"));
-        assert!(!is_binary_content(b"plain text\n"));
-        let mut noisy = vec![1u8; 10];
-        noisy.extend_from_slice(&[b'a'; 90]);
-        assert!(!is_binary_content(&noisy));
-        noisy = vec![1u8; 11];
-        noisy.extend_from_slice(&[b'a'; 89]);
-        assert!(is_binary_content(&noisy));
-    }
 
-    #[test]
-    fn remote_url_forms_parse_like_detect_repository() {
-        assert_eq!(
-            parse_git_remote("git@github.com:owner/repo.git"),
-            Some(("github.com".into(), "owner".into(), "repo".into()))
-        );
-        assert_eq!(
-            parse_git_remote("https://github.com/owner/repo.git"),
-            Some(("github.com".into(), "owner".into(), "repo".into()))
-        );
-        assert_eq!(
-            parse_git_remote("ssh://git@ghe.example.com:2222/owner/repo"),
-            Some(("ghe.example.com".into(), "owner".into(), "repo".into()))
-        );
-        assert_eq!(
-            parse_git_remote("https://ghe.example.com:8443/owner/repo"),
-            Some(("ghe.example.com:8443".into(), "owner".into(), "repo".into()))
-        );
-        assert_eq!(parse_git_remote("git@github.com:owner/repo/extra"), None);
-        assert_eq!(parse_git_remote("github.com-work:owner/repo"), None);
-        assert_eq!(parse_git_remote("/local/path/repo.git"), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

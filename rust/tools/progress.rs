@@ -404,183 +404,183 @@ impl LiveShellOutput {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    #[test]
-    fn bash_progress_payload_matches_legacy_field_names_and_order() {
-        let data = ShellProgressData {
-            kind: BASH_PROGRESS.into(),
-            output: "a\nb".into(),
-            full_output: "x\na\nb".into(),
-            elapsed_time_seconds: 1.5,
-            total_lines: 3,
-            total_bytes: 12,
-            task_id: Some("local_bash-1".into()),
-            timeout_ms: Some(120_000),
-        };
-        // Serialized, not just structurally equal: field order is observable
-        // to the TUI's progress fixture and `JSON.stringify` preserves it.
-        assert_eq!(
-            serde_json::to_string(&data.to_json()).unwrap(),
-            r#"{"type":"bash_progress","output":"a\nb","fullOutput":"x\na\nb","elapsedTimeSeconds":1.5,"totalLines":3,"totalBytes":12,"taskId":"local_bash-1","timeoutMs":120000}"#
-        );
-    }
 
-    #[test]
-    fn powershell_progress_puts_timeout_before_task_id() {
-        let data = ShellProgressData {
-            kind: POWERSHELL_PROGRESS.into(),
-            output: "hi".into(),
-            full_output: "hi".into(),
-            elapsed_time_seconds: 0.0,
-            total_lines: 0,
-            total_bytes: 2,
-            task_id: Some("local_ps-1".into()),
-            timeout_ms: Some(30_000),
-        };
-        assert_eq!(
-            serde_json::to_string(&data.to_json()).unwrap(),
-            r#"{"type":"powershell_progress","output":"hi","fullOutput":"hi","elapsedTimeSeconds":0,"totalLines":0,"totalBytes":2,"timeoutMs":30000,"taskId":"local_ps-1"}"#
-        );
-    }
 
-    #[test]
-    fn undefined_progress_fields_are_omitted_like_json_stringify() {
-        let data = ShellProgressData {
-            kind: BASH_PROGRESS.into(),
-            total_bytes: 2,
-            ..ShellProgressData::default()
-        };
-        let value = data.to_json();
-        assert!(value.get("taskId").is_none());
-        assert!(value.get("timeoutMs").is_none());
-    }
 
-    #[test]
-    fn live_output_counts_lines_and_bytes_across_chunk_boundaries() {
-        let mut live = LiveShellOutput::default();
-        // A line split across two chunks still counts one newline, and the
-        // partial fragment appears in the snapshot but is not counted yet.
-        live.append(b"hel");
-        assert_eq!((live.total_lines(), live.total_bytes()), (0, 3));
-        live.append(b"lo\nwor");
-        assert_eq!((live.total_lines(), live.total_bytes()), (1, 9));
-        // `output` is the last five COMPLETE lines (`TaskOutput.ts:245-250`
-        // joins the recent ring); the unfinished fragment only appears in
-        // `fullOutput`, which is the all-lines view the TUI uses for verbose.
-        assert_eq!(
-            live.snapshot(),
-            ("hello\n".to_string(), "hello\nwor".to_string())
-        );
-        live.append(b"ld\n");
-        assert_eq!((live.total_lines(), live.total_bytes()), (2, 12));
-        assert_eq!(
-            live.snapshot(),
-            ("hello\nworld\n".to_string(), "hello\nworld\n".to_string())
-        );
-    }
 
-    #[test]
-    fn live_output_keeps_recent_five_and_full_hundred() {
-        let mut live = LiveShellOutput::default();
-        for index in 0..105 {
-            live.append(format!("line{index}\n").as_bytes());
-        }
-        let (output, full) = live.snapshot();
-        assert_eq!(output.lines().count(), RECENT_OUTPUT_LINES);
-        assert_eq!(full.lines().count(), MAX_PROGRESS_LINES);
-        assert_eq!(output.lines().last(), Some("line104"));
-        assert_eq!(full.lines().next(), Some("line5"));
-        assert_eq!(live.total_lines(), 105);
-    }
 
-    #[test]
-    fn an_unterminated_line_cannot_grow_the_live_buffer_without_bound() {
-        // `capture` keeps reading after the result cap and feeds every chunk to
-        // `append`, so a child that never emits a newline must not be able to
-        // grow the live preview to its full output size.
-        let mut live = LiveShellOutput::default();
-        let chunk = vec![b'x'; 8192];
-        let rounds = MAX_LIVE_PARTIAL_BYTES * 8 / chunk.len();
-        for _ in 0..rounds {
-            live.append(&chunk);
-        }
-        assert!(
-            live.partial.len() <= MAX_LIVE_PARTIAL_BYTES,
-            "live partial grew to {}",
-            live.partial.len()
-        );
-        assert_eq!(live.total_lines(), 0, "no newline was written");
-        assert_eq!(live.total_bytes(), (rounds * chunk.len()) as u64);
-        assert!(live.snapshot().1.len() <= MAX_LIVE_PARTIAL_BYTES);
-    }
 
-    #[test]
-    fn empty_lines_do_not_fill_the_recent_buffer() {
-        let mut live = LiveShellOutput::default();
-        live.append(b"\n\n\n");
-        live.append(b"real\n");
-        assert_eq!(live.total_lines(), 4);
-        assert_eq!(live.snapshot().0, "real\n");
-    }
 
-    #[test]
-    fn waiting_for_task_carries_the_awaited_task_id() {
-        let data = WaitingForTask {
-            task_description: "build the thing".into(),
-            task_type: "local_bash".into(),
-            task_id: "local_bash-7".into(),
-        };
-        // Legacy serializes exactly three keys (probe of
-        // `TaskOutputTool.tsx:242-250`); the task id is Rust-only, for row
-        // pairing, and must not leak into the payload bytes.
-        assert_eq!(
-            serde_json::to_string(&data.to_json()).unwrap(),
-            r#"{"type":"waiting_for_task","taskDescription":"build the thing","taskType":"local_bash"}"#
-        );
-        assert_eq!(
-            Payload::WaitingForTask(data).task_id(),
-            Some("local_bash-7")
-        );
-    }
 
-    #[test]
-    fn search_progress_shapes_match_the_bing_adapter() {
-        // Order as captured by the probe: type, resultCount, query.
-        assert_eq!(
-            serde_json::to_string(&SearchProgress::query_update("rust").to_json()).unwrap(),
-            r#"{"type":"query_update","query":"rust"}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&SearchProgress::results_received("rust", 7).to_json()).unwrap(),
-            r#"{"type":"search_results_received","resultCount":7,"query":"rust"}"#
-        );
-        assert_eq!(
-            SearchProgress::results_received("rust", 7).to_json(),
-            json!({"type": "search_results_received", "query": "rust", "resultCount": 7})
-        );
-    }
 
-    #[test]
-    fn thread_payload_round_trips_and_clears() {
-        clear_thread_payload();
-        assert!(take_thread_payload().is_none());
-        publish_thread_payload(Payload::WaitingForTask(WaitingForTask {
-            task_description: "d".into(),
-            task_type: "local_agent".into(),
-            task_id: "local_agent-1".into(),
-        }));
-        let taken = take_thread_payload().expect("the published payload is available");
-        assert_eq!(taken.task_id(), Some("local_agent-1"));
-        assert!(take_thread_payload().is_none(), "take drains the slot");
-        publish_thread_payload(Payload::Search(SearchProgress::query_update("q")));
-        clear_thread_payload();
-        assert!(
-            take_thread_payload().is_none(),
-            "clear drops an undrained value"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

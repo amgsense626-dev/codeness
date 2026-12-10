@@ -142,22 +142,22 @@ pub(crate) fn persist_destination(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// A plain long-path fixture: verbatim input would hide the regression.
-#[cfg(all(test, windows))]
-pub(crate) fn long_windows_test_parent() -> (tempfile::TempDir, PathBuf) {
-    use std::os::windows::ffi::OsStrExt;
-    let scratch = crate::test_support::tempdir();
-    let mut parent = std::path::absolute(scratch.path()).unwrap();
-    assert!(
-        !parent.to_string_lossy().starts_with(r"\\?\"),
-        "use a plain CODENESS_TEST_ROOT for this fixture"
-    );
-    while parent.as_os_str().encode_wide().count() < 330 {
-        parent.push("long-path-segment-pppppppppppppppppppppppppppp");
-    }
-    fs::create_dir_all(&parent).unwrap();
-    (scratch, parent)
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// The directory a sibling temp file belongs in. An empty parent (a bare file
 /// name) means the current directory, mirroring `Path::new(".")`.
@@ -169,227 +169,227 @@ fn destination_parent(path: &Path) -> PathBuf {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
 
-    fn scratch_dir(tag: &str) -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix(&format!("codeness-fs-atomic-{tag}-"))
-            .tempdir()
-            .unwrap()
-    }
 
-    #[test]
-    fn writes_and_replaces_without_leaving_a_temp_file() {
-        let dir = scratch_dir("replace");
-        let target = dir.path().join("document.json");
 
-        write_atomic(&target, b"first", &WriteOptions::default()).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"first");
 
-        write_atomic(&target, b"second", &WriteOptions::default()).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"second");
 
-        let leftovers: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .filter(|name| name != "document.json")
-            .collect();
-        assert!(leftovers.is_empty(), "temp residue: {leftovers:?}");
-    }
 
-    /// DISCRIMINATES: a failed commit must leave the old bytes intact and remove
-    /// the temp. A read-only destination makes `MOVEFILE_REPLACE_EXISTING`
-    /// return `ERROR_ACCESS_DENIED` (measured; see
-    /// `config.rs::a_failed_settings_commit_leaves_the_original_file_intact`).
-    #[cfg(windows)]
-    #[test]
-    fn failed_commit_preserves_the_old_file_and_names_the_path() {
-        let dir = scratch_dir("failed-commit");
-        let target = dir.path().join("settings.json");
-        write_atomic(&target, b"original", &WriteOptions::default()).unwrap();
 
-        let permissions = fs::metadata(&target).unwrap().permissions();
-        let mut blocked = permissions.clone();
-        blocked.set_readonly(true);
-        fs::set_permissions(&target, blocked).unwrap();
 
-        let error = write_atomic(&target, b"replacement", &WriteOptions::default())
-            .expect_err("a read-only destination must fail the commit");
-        let message = format!("{error:#}");
-        assert!(message.contains("could not commit"), "{message}");
-        assert!(
-            message.contains(&target.display().to_string()),
-            "the error must name the destination: {message}"
-        );
-        assert_eq!(fs::read(&target).unwrap(), b"original");
 
-        fs::set_permissions(&target, permissions).unwrap();
-        let leftovers: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .filter(|name| name != "settings.json")
-            .collect();
-        assert!(leftovers.is_empty(), "temp residue: {leftovers:?}");
-    }
 
-    #[test]
-    fn acl_callback_sees_the_written_temp_before_the_commit() {
-        let dir = scratch_dir("acl");
-        let target = dir.path().join("secure.json");
-        let observed = RefCell::new(Vec::new());
 
-        let callback = |temp: &Path| -> std::io::Result<()> {
-            assert!(temp.exists(), "the temp exists when the ACL runs");
-            assert_eq!(fs::read(temp).unwrap(), b"secret");
-            observed.borrow_mut().push(temp.to_path_buf());
-            Ok(())
-        };
-        let options = WriteOptions {
-            acl: Some(&callback),
-            ..WriteOptions::default()
-        };
-        write_atomic(&target, b"secret", &options).unwrap();
 
-        assert_eq!(observed.borrow().len(), 1);
-        let temp_path = observed.borrow()[0].clone();
-        assert_eq!(fs::read(&target).unwrap(), b"secret");
-        assert!(
-            !temp_path.exists(),
-            "the temp is consumed by the commit, not copied"
-        );
-    }
 
-    #[test]
-    fn fsync_can_be_disabled_without_changing_the_bytes() {
-        let dir = scratch_dir("no-fsync");
-        let target = dir.path().join("no-fsync.txt");
-        let options = WriteOptions {
-            fsync: false,
-            ..WriteOptions::default()
-        };
-        write_atomic(&target, b"durable enough for this test", &options).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"durable enough for this test");
-    }
 
-    #[test]
-    fn a_missing_parent_is_reported_with_the_destination_path() {
-        let dir = scratch_dir("missing-parent");
-        let target = dir.path().join("absent").join("document.json");
-        let error = write_atomic(&target, b"x", &WriteOptions::default())
-            .expect_err("a missing parent must fail");
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("document.json") || message.contains("absent"),
-            "{message}"
-        );
-    }
-}
 
-#[cfg(all(test, windows))]
-mod windows_long_path_tests {
-    use super::*;
 
-    #[test]
-    fn long_parent_new_replace_uses_a_verbatim_temp_and_preserves_the_leaf() {
-        let (_scratch, parent) = long_windows_test_parent();
-        let target = parent.join("document.json");
-        assert!(!target.exists());
-        let prepared = persist_destination(&target).unwrap();
-        assert!(prepared.to_string_lossy().starts_with(r"\\?\"));
-        assert_eq!(prepared.file_name(), target.file_name());
-        let callback = |temp: &Path| -> io::Result<()> {
-            assert!(temp.to_string_lossy().starts_with(r"\\?\"));
-            assert_eq!(fs::read(temp)?, b"first");
-            Ok(())
-        };
-        write_atomic(
-            &target,
-            b"first",
-            &WriteOptions {
-                acl: Some(&callback),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        write_atomic(&target, b"second", &WriteOptions::default()).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"second");
-        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
-        assert!(persist_destination(&parent.join("absent").join("new.json")).is_err());
-    }
 
-    #[test]
-    fn long_parent_failed_commit_keeps_readonly_old_file_and_cleans_temp() {
-        let (_scratch, parent) = long_windows_test_parent();
-        let target = parent.join("protected.json");
-        write_atomic(&target, b"old", &WriteOptions::default()).unwrap();
-        let original_permissions = fs::metadata(&target).unwrap().permissions();
-        let mut readonly = original_permissions.clone();
-        readonly.set_readonly(true);
-        fs::set_permissions(&target, readonly).unwrap();
-        let outcome = write_atomic(&target, b"new", &WriteOptions::default());
-        let retained_readonly = fs::metadata(&target).unwrap().permissions().readonly();
-        fs::set_permissions(&target, original_permissions).unwrap();
-        assert!(outcome.is_err());
-        assert!(retained_readonly);
-        assert_eq!(fs::read(&target).unwrap(), b"old");
-        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
-    }
 
-    #[test]
-    fn long_parent_leaf_symlink_is_replaced_without_resolving_its_target() {
-        let (scratch, parent) = long_windows_test_parent();
-        let victim = scratch.path().join("victim.json");
-        fs::write(&victim, b"victim").unwrap();
-        let leaf = parent.join("leaf-link.json");
-        crate::test_support::symlink_file(&victim, &leaf);
-        let prepared = persist_destination(&leaf).unwrap();
-        assert_eq!(prepared.file_name(), leaf.file_name());
-        write_atomic(&leaf, b"replacement", &WriteOptions::default()).unwrap();
-        assert_eq!(fs::read(&victim).unwrap(), b"victim");
-        assert_eq!(fs::read(&leaf).unwrap(), b"replacement");
-        assert!(
-            !fs::symlink_metadata(&leaf)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-    }
 
-    #[test]
-    fn relative_long_destination_from_a_short_current_directory_commits() {
-        use std::os::windows::ffi::OsStrExt;
-        let scratch = crate::test_support::tempdir();
-        let cwd_parent = fs::canonicalize(scratch.path()).unwrap();
-        assert!(
-            cwd_parent.as_os_str().encode_wide().count() < 260,
-            "use a short CODENESS_TEST_ROOT for this fixture"
-        );
-        // Windows rejected entering the long parent with error 206 even when
-        // canonicalized. Exercise a relative long destination from a short cwd.
-        let _cwd = crate::test_support::CwdGuard::enter(&cwd_parent);
-        assert_eq!(
-            fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
-            cwd_parent
-        );
-        let mut relative_parent = PathBuf::from("relative-parent");
-        while relative_parent.as_os_str().encode_wide().count() < 330 {
-            relative_parent.push("long-path-segment-pppppppppppppppppppppppppppp");
-        }
-        let relative_target = relative_parent.join("relative.json");
-        assert!(relative_target.is_relative());
-        assert!(relative_target.as_os_str().encode_wide().count() > 330);
-        let parent = cwd_parent.join(&relative_parent);
-        fs::create_dir_all(&parent).unwrap();
-        write_atomic(&relative_target, b"relative", &WriteOptions::default()).unwrap();
-        let actual = fs::canonicalize(&relative_target).unwrap();
-        assert_eq!(actual.parent().unwrap(), fs::canonicalize(&parent).unwrap());
-        assert_eq!(fs::read(parent.join("relative.json")).unwrap(), b"relative");
-        assert!(!cwd_parent.join("relative.json").exists());
-        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

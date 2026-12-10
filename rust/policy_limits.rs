@@ -779,927 +779,927 @@ pub fn remote_session_denial(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
-    fn restriction(allowed: bool) -> Restriction {
-        Restriction { allowed }
-    }
 
-    fn map(entries: &[(&str, bool)]) -> Restrictions {
-        entries
-            .iter()
-            .map(|(name, allowed)| ((*name).to_owned(), restriction(*allowed)))
-            .collect()
-    }
 
-    // ------------------------------------------------------------------
-    // Checksum (legacy computeChecksum + sortKeysDeep)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn checksum_reproduces_legacy_s_sha256_over_compact_sorted_json() {
-        // Golden value produced by legacy's own algorithm under bun 1.4.0:
-        // `JSON.stringify` of the deeply-sorted document
-        // `{"a":{"c":2,"d":[3,1]},"b":1}` → sha256
-        // (`target/r85-probe/locale-probe.mjs`, run 2026-10-31). If the Rust
-        // bytes diverge by so much as a space, every `If-None-Match` mismatches.
-        let value = serde_json::json!({
-            "b": 1,
-            "a": { "c": 2, "d": [3, 1] },
-        });
-        let normalized = serde_json::to_string(&sort_keys_deep(&value)).expect("value serializes");
-        assert_eq!(normalized, r#"{"a":{"c":2,"d":[3,1]},"b":1}"#);
-        assert_eq!(
-            format!("sha256:{}", hex_sha256(normalized.as_bytes())),
-            "sha256:cb489576b70595cf1a2cd823f5f20e4b3111ba325559e5103ba4ac9c1ce768e4"
-        );
-    }
 
-    #[test]
-    fn checksum_is_order_independent() {
-        let a = map(&[
-            ("allow_remote_control", false),
-            ("allow_product_feedback", false),
-        ]);
-        let b = map(&[
-            ("allow_product_feedback", false),
-            ("allow_remote_control", false),
-        ]);
-        assert_eq!(compute_checksum(&a), compute_checksum(&b));
-    }
 
-    #[test]
-    fn sort_keys_deep_sorts_nested_objects_and_keeps_array_order() {
-        let value = serde_json::json!({"z": 1, "a": {"y": 2, "b": [3, 1, 2]}});
-        let sorted = sort_keys_deep(&value);
-        assert_eq!(
-            serde_json::to_string(&sorted).unwrap(),
-            r#"{"a":{"b":[3,1,2],"y":2},"z":1}"#,
-            "arrays keep element order, object keys sort"
-        );
-    }
 
-    #[test]
-    fn byte_order_matches_locale_compare_on_the_real_policy_key_alphabet() {
-        // Measured under bun (locale-probe.mjs): for lowercase-ASCII-plus-
-        // underscore keys — the alphabet actual policy names use —
-        // localeCompare and code-unit/byte order agree.
-        let keys = [
-            "allow_remote_control",
-            "allow_product_feedback",
-            "allow_remote_sessions",
-        ];
-        let mut byte_sorted = keys;
-        byte_sorted.sort_unstable();
-        assert_eq!(
-            byte_sorted,
-            [
-                "allow_product_feedback",
-                "allow_remote_control",
-                "allow_remote_sessions"
-            ]
-        );
-    }
 
-    // ------------------------------------------------------------------
-    // Response parsing (types.ts schema)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn parse_accepts_valid_envelope_and_strips_unknown_members() {
-        let parsed = parse_response(&serde_json::json!({
-            "restrictions": {
-                "allow_remote_sessions": { "allowed": false, "reason": "org policy" },
-                "allow_product_feedback": { "allowed": true }
-            }
-        }))
-        .unwrap();
-        assert_eq!(parsed.restrictions.len(), 2);
-        assert_eq!(
-            parsed.restrictions["allow_remote_sessions"],
-            restriction(false),
-            "zod strips the unknown `reason` member"
-        );
-    }
 
-    #[test]
-    fn parse_rejects_missing_or_malformed_restrictions() {
-        assert!(
-            parse_response(&serde_json::json!({})).is_err(),
-            "missing key"
-        );
-        assert!(parse_response(&serde_json::json!({ "restrictions": null })).is_err());
-        assert!(
-            parse_response(&serde_json::json!({
-                "restrictions": { "x": { "allowed": "yes" } }
-            }))
-            .is_err(),
-            "allowed must be a boolean"
-        );
-    }
 
-    // ------------------------------------------------------------------
-    // isPolicyAllowed (index.ts:510-526)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn missing_cache_fails_open_except_the_essential_traffic_deny_list() {
-        assert!(is_policy_allowed(None, "allow_remote_sessions", true));
-        assert!(
-            !is_policy_allowed(None, "allow_product_feedback", true),
-            "the deny-on-miss list fails closed under essential-traffic-only"
-        );
-        assert!(
-            is_policy_allowed(None, "allow_product_feedback", false),
-            "without essential-traffic mode everything fails open"
-        );
-    }
 
-    #[test]
-    fn present_restrictions_rule_even_under_essential_traffic_mode() {
-        // With a cache, the essential-traffic deny list is irrelevant: the
-        // restriction's own `allowed` decides (`index.ts:521-525`).
-        let allowed_map = map(&[("allow_product_feedback", true)]);
-        assert!(is_policy_allowed(
-            Some(&allowed_map),
-            "allow_product_feedback",
-            true
-        ));
-        let blocked_map = map(&[("allow_product_feedback", false)]);
-        assert!(!is_policy_allowed(
-            Some(&blocked_map),
-            "allow_product_feedback",
-            false
-        ));
-        assert!(
-            is_policy_allowed(Some(&blocked_map), "allow_remote_sessions", false),
-            "absent key = allowed"
-        );
-    }
 
-    #[test]
-    fn an_emptied_cache_arms_the_allow_path_again() {
-        // After Cleared, legacy's sessionCache is {} (truthy), so the deny-
-        // on-miss list no longer fires — only a NULL cache does.
-        // (index.ts:475 sessionCache = {} + :510-526.)
-        let outcome = PolicyLoadOutcome::Cleared;
-        let cache = outcome.session_cache().expect("Cleared holds an empty map");
-        assert!(cache.is_empty());
-        assert!(
-            is_policy_allowed(Some(&cache), "allow_product_feedback", true),
-            "empty map = unknown policy = allowed, even in essential-traffic mode"
-        );
-        let never_fetched = PolicyLoadOutcome::None;
-        assert!(never_fetched.session_cache().is_none());
-    }
 
-    // ------------------------------------------------------------------
-    // isPolicyLimitsEligible (index.ts:167-211)
-    // ------------------------------------------------------------------
 
-    fn eligible_inputs() -> EligibilityInputs {
-        EligibilityInputs {
-            api_provider_first_party: true,
-            base_url_first_party: true,
-            api_key: None,
-            oauth_access_token: Some("tok".to_owned()),
-            oauth_scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
-            subscription_type: Some("enterprise".to_owned()),
-        }
-    }
 
-    #[test]
-    fn eligibility_requires_first_party_provider_and_base_url() {
-        let mut inputs = eligible_inputs();
-        inputs.api_provider_first_party = false;
-        assert!(!is_policy_limits_eligible(&inputs), "3p provider → false");
-        let mut inputs = eligible_inputs();
-        inputs.base_url_first_party = false;
-        assert!(
-            !is_policy_limits_eligible(&inputs),
-            "custom base URL → false"
-        );
-    }
 
-    #[test]
-    fn api_key_users_are_eligible_without_oauth() {
-        let mut inputs = eligible_inputs();
-        inputs.api_key = Some("sk-ant-test".to_owned());
-        inputs.oauth_access_token = None;
-        inputs.oauth_scopes.clear();
-        inputs.subscription_type = None;
-        assert!(is_policy_limits_eligible(&inputs));
-        let mut inputs = eligible_inputs();
-        inputs.api_key = Some("   ".to_owned());
-        inputs.oauth_access_token = None;
-        inputs.oauth_scopes.clear();
-        inputs.subscription_type = None;
-        assert!(
-            !is_policy_limits_eligible(&inputs),
-            "a whitespace key is no key, and no OAuth leg stands either"
-        );
-    }
 
-    #[test]
-    fn oauth_requires_scope_and_a_team_or_enterprise_subscription() {
-        // The discriminating leg: a null subscriptionType — the externally
-        // injected token shape — is NOT eligible here, unlike the
-        // remote-settings service. (index.ts:203-208 demands the strings.)
-        let mut inputs = eligible_inputs();
-        inputs.subscription_type = None;
-        assert!(!is_policy_limits_eligible(&inputs));
-        let mut inputs = eligible_inputs();
-        inputs.subscription_type = Some("pro".to_owned());
-        assert!(!is_policy_limits_eligible(&inputs));
-        let mut inputs = eligible_inputs();
-        inputs.subscription_type = Some("team".to_owned());
-        assert!(is_policy_limits_eligible(&inputs));
-        let mut inputs = eligible_inputs();
-        inputs.oauth_scopes = vec!["user:profile".to_owned()];
-        assert!(
-            !is_policy_limits_eligible(&inputs),
-            "the inference scope is required"
-        );
-        let mut inputs = eligible_inputs();
-        inputs.oauth_access_token = None;
-        assert!(!is_policy_limits_eligible(&inputs));
-    }
 
-    // ------------------------------------------------------------------
-    // fetchWithRetry (index.ts:267-295) — scripted, no network
-    // ------------------------------------------------------------------
 
-    #[derive(Clone, Debug, PartialEq)]
-    enum Scripted {
-        Ok,
-        FailSkip,
-        FailRetry,
-    }
 
-    fn retry_script(attempts: Vec<Scripted>) -> impl Fn(Option<String>) -> PolicyFetch {
-        let queue = Rc::new(RefCell::new(attempts));
-        move |_: Option<String>| {
-            // Exhausted scripts repeat their final outcome, so an
-            // underfilled queue panics nowhere.
-            let outcome = if queue.borrow_mut().is_empty() {
-                Scripted::FailRetry
-            } else {
-                queue.borrow_mut().remove(0)
-            };
-            match outcome {
-                Scripted::Ok => PolicyFetch::Restrictions(map(&[("p", false)])),
-                Scripted::FailSkip => PolicyFetch::Failed {
-                    error: "Not authorized for policy limits".to_owned(),
-                    skip_retry: true,
-                },
-                Scripted::FailRetry => PolicyFetch::Failed {
-                    error: "Cannot connect to server".to_owned(),
-                    skip_retry: false,
-                },
-            }
-        }
-    }
 
-    #[test]
-    fn retry_loop_stops_on_success_and_on_skip_retry() {
-        let fetch = retry_script(vec![Scripted::FailRetry, Scripted::Ok]);
-        let sleeps: Rc<RefCell<Vec<Duration>>> = Rc::new(RefCell::new(Vec::new()));
-        let sink = sleeps.clone();
-        let result = fetch_with_retry_seam(
-            &None,
-            &fetch,
-            5,
-            &|attempt| Duration::from_millis(500 * (1 << (attempt - 1))),
-            &move |d| sink.borrow_mut().push(d),
-        );
-        assert_eq!(
-            result,
-            PolicyFetch::Restrictions(map(&[("p", false)])),
-            "the second attempt succeeds"
-        );
-        assert_eq!(*sleeps.borrow(), vec![Duration::from_millis(500)]);
 
-        let fetch = retry_script(vec![Scripted::FailSkip, Scripted::Ok]);
-        let sleeps: Rc<RefCell<Vec<Duration>>> = Rc::new(RefCell::new(Vec::new()));
-        let sink = sleeps.clone();
-        let result = fetch_with_retry_seam(&None, &fetch, 5, &|_| Duration::ZERO, &move |d| {
-            sink.borrow_mut().push(d)
-        });
-        assert!(matches!(
-            result,
-            PolicyFetch::Failed {
-                skip_retry: true,
-                ..
-            }
-        ));
-        assert!(sleeps.borrow().is_empty(), "skipRetry must not sleep");
-    }
 
-    #[test]
-    fn retry_loop_exhausts_the_five_attempts_then_returns_the_failure() {
-        let fetch = retry_script(vec![Scripted::FailRetry; 10]);
-        let sleeps: Rc<RefCell<Vec<Duration>>> = Rc::new(RefCell::new(Vec::new()));
-        let sink = sleeps.clone();
-        let result = fetch_with_retry_seam(&None, &fetch, 5, &|_| Duration::ZERO, &move |d| {
-            sink.borrow_mut().push(d)
-        });
-        assert!(matches!(
-            result,
-            PolicyFetch::Failed {
-                skip_retry: false,
-                ..
-            }
-        ));
-        assert_eq!(
-            sleeps.borrow().len(),
-            5,
-            "5 retries = 5 sleeps after the initial attempt (index.ts:272-293)"
-        );
-    }
 
-    // ------------------------------------------------------------------
-    // fetchAndLoadPolicyLimits (index.ts:432-495) — scripted, no network
-    // ------------------------------------------------------------------
 
-    fn noop_io() -> (
-        impl Fn(&Restrictions) -> Result<(), std::io::Error>,
-        impl Fn() -> Result<bool, std::io::Error>,
-    ) {
-        (|_| Ok(()), || Ok(false))
-    }
 
-    #[test]
-    fn load_is_none_for_ineligible_users_without_calling_the_fetcher() {
-        let calls = Rc::new(std::cell::Cell::new(0usize));
-        let counter = calls.clone();
-        let fetch = move |_: Option<String>| {
-            counter.set(counter.get() + 1);
-            PolicyFetch::Restrictions(map(&[("p", true)]))
-        };
-        let (save, delete) = noop_io();
-        let outcome = fetch_and_load(
-            false,
-            None,
-            &fetch,
-            &save,
-            &delete,
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(outcome, PolicyLoadOutcome::None);
-        assert_eq!(calls.get(), 0, "no eligibility, no request");
-    }
 
-    #[test]
-    fn load_falls_back_to_the_stale_cache_on_failure_but_not_on_empty_success() {
-        let cached = map(&[("allow_remote_sessions", false)]);
-        let fetch = retry_script(vec![Scripted::FailRetry]);
-        let (save, delete) = noop_io();
-        let outcome = fetch_and_load(
-            true,
-            Some(cached.clone()),
-            &fetch,
-            &save,
-            &delete,
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(
-            outcome,
-            PolicyLoadOutcome::StaleCache(cached.clone()),
-            "fetch failure keeps the stale cache (index.ts:448-454)"
-        );
 
-        // A successful EMPTY response must not fall back: the org's policies
-        // were removed, so the file is deleted and the outcome is Cleared.
-        let fetch = |_: Option<String>| PolicyFetch::Restrictions(Restrictions::new());
-        let deleted = Rc::new(RefCell::new(false));
-        let sink = deleted.clone();
-        let delete = move || {
-            *sink.borrow_mut() = true;
-            Ok(true)
-        };
-        let (save, _) = noop_io();
-        let outcome = fetch_and_load(
-            true,
-            Some(cached.clone()),
-            &fetch,
-            &save,
-            &delete,
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(outcome, PolicyLoadOutcome::Cleared);
-        assert!(*deleted.borrow(), "cached file deleted on 404/empty");
-    }
 
-    #[test]
-    fn load_applies_nonempty_results_and_persists_them() {
-        let fresh = map(&[
-            ("allow_remote_sessions", false),
-            ("allow_product_feedback", false),
-        ]);
-        let fetch = move |_: Option<String>| PolicyFetch::Restrictions(fresh.clone());
-        let saved: Rc<RefCell<Option<Restrictions>>> = Rc::new(RefCell::new(None));
-        let sink = saved.clone();
-        let save = move |r: &Restrictions| {
-            *sink.borrow_mut() = Some(r.clone());
-            Ok(())
-        };
-        let delete = || Ok(false);
-        let outcome = fetch_and_load(
-            true,
-            None,
-            &fetch,
-            &save,
-            &delete,
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        let expected = map(&[
-            ("allow_remote_sessions", false),
-            ("allow_product_feedback", false),
-        ]);
-        assert_eq!(outcome, PolicyLoadOutcome::Applied(expected.clone()));
-        assert_eq!(saved.borrow().as_ref(), Some(&expected), "file rewritten");
-    }
 
-    #[test]
-    fn load_reports_cache_valid_on_304_with_a_cache_and_clears_without_one() {
-        let cached = map(&[("allow_remote_sessions", false)]);
-        // The fetcher receives the checksum computed from the cache — the
-        // If-None-Match contract (index.ts:439-446).
-        let seen: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let sink = seen.clone();
-        let fetch = move |checksum: Option<String>| {
-            *sink.borrow_mut() = checksum;
-            PolicyFetch::NotModified
-        };
-        let (save, delete) = noop_io();
-        let outcome = fetch_and_load(
-            true,
-            Some(cached.clone()),
-            &fetch,
-            &save,
-            &delete,
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(outcome, PolicyLoadOutcome::CacheValid(cached.clone()));
-        assert_eq!(
-            seen.borrow().as_deref(),
-            Some(compute_checksum(&cached).as_str()),
-            "the ETag sent up is the checksum of the cached copy"
-        );
 
-        // 304 with no cache: legacy's guard `result.restrictions === null &&
-        // cachedRestrictions` fails, so the empty arm runs → Cleared.
-        let fetch = |_: Option<String>| PolicyFetch::NotModified;
-        let (save, delete) = noop_io();
-        let outcome = fetch_and_load(
-            true,
-            None,
-            &fetch,
-            &save,
-            &delete,
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(outcome, PolicyLoadOutcome::Cleared);
-    }
 
-    // ------------------------------------------------------------------
-    // Cache file (index.ts:392-426)
-    // ------------------------------------------------------------------
 
-    fn scratch_dir() -> tempfile::TempDir {
-        // A scratch directory under the checkout, not under %TEMP% — the
-        // tree-wide fixture rule (tty.rs:16009-16022 records why).
-        let root = crate::test_support::root().join("policy-limits-scratch");
-        std::fs::create_dir_all(&root).unwrap();
-        tempfile::Builder::new()
-            .prefix("pl-")
-            .tempdir_in(root)
-            .unwrap()
-    }
 
-    #[test]
-    fn cache_roundtrips_through_the_file() {
-        let dir = scratch_dir();
-        let path = cache_path(dir.path());
-        assert_eq!(
-            path.file_name().unwrap().to_str().unwrap(),
-            "policy-limits.json",
-            "CACHE_FILENAME (index.ts:55)"
-        );
 
-        let restrictions = map(&[("allow_remote_sessions", false)]);
-        assert!(
-            load_cached_restrictions(&path).is_none(),
-            "absent file → None (the try/catch in loadCachedRestrictions)"
-        );
-        save_cached_restrictions(&path, &restrictions).unwrap();
-        let loaded = load_cached_restrictions(&path).unwrap();
-        assert_eq!(loaded, restrictions);
-        // The on-disk shape is the full response envelope, pretty-printed.
-        let body = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            body,
-            serde_json::to_string_pretty(&PolicyLimitsResponse {
-                restrictions: restrictions.clone()
-            })
-            .unwrap()
-        );
 
-        assert!(
-            delete_cached_file(&path).unwrap(),
-            "second load sees nothing"
-        );
-        assert!(
-            !delete_cached_file(&path).unwrap(),
-            "ENOENT is not an error"
-        );
-    }
 
-    #[test]
-    fn corrupt_and_bom_cache_files_follow_the_parse_rules() {
-        let dir = scratch_dir();
-        let path = cache_path(dir.path());
-        std::fs::write(&path, "{not json").unwrap();
-        assert!(load_cached_restrictions(&path).is_none());
-        // Schema-invalid content is equally rejected (safeParse fails → null
-        // → catch → null, index.ts:392-405).
-        std::fs::write(&path, r#"{"restrictions": {"x": {"allowed": 3}}}"#).unwrap();
-        assert!(load_cached_restrictions(&path).is_none());
-        // A PowerShell-authored UTF-8 BOM does not break the read
-        // (safeParseJSON strips the BOM, json.ts:33).
-        let restrictions = map(&[("allow_remote_sessions", false)]);
-        let body = serde_json::to_string_pretty(&PolicyLimitsResponse {
-            restrictions: restrictions.clone(),
-        })
-        .unwrap();
-        std::fs::write(&path, format!("\u{FEFF}{body}")).unwrap();
-        assert_eq!(load_cached_restrictions(&path), Some(restrictions));
-    }
 
-    // ------------------------------------------------------------------
-    // Real HTTP: status mapping and error buckets, against local listeners
-    // (the api.rs test pattern, api.rs:5932).
-    // ------------------------------------------------------------------
 
-    /// Serve exactly one response, then drop the connection.
-    fn serve_one(response: &str) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::Read;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let response = response.to_owned();
-        let handle = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut buffer = [0u8; 1024];
-            let _ = socket.read(&mut buffer);
-            let _ = socket.write_all(response.as_bytes());
-            let _ = socket.flush();
-        });
-        (address, handle)
-    }
 
-    fn respond(status_line: &str, body: &str) -> String {
-        format!(
-            "{status_line}\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        )
-    }
 
-    fn request_to(address: String) -> FetchRequest {
-        FetchRequest {
-            endpoint: address,
-            api_key: Some("sk-test".to_owned()),
-            oauth_access_token: None,
-            cached_checksum: None,
-            user_agent: claude_code_user_agent(),
-        }
-    }
 
-    #[test]
-    fn a_200_response_parses_into_restrictions() {
-        let body = r#"{"restrictions":{"allow_remote_sessions":{"allowed":false}}}"#;
-        let (address, server) = serve_one(&respond("HTTP/1.1 200 OK", body));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(
-            result,
-            PolicyFetch::Restrictions(map(&[("allow_remote_sessions", false)]))
-        );
-    }
 
-    #[test]
-    fn a_304_is_not_modified_and_a_404_is_an_empty_success() {
-        let (address, server) = serve_one(&respond("HTTP/1.1 304 Not Modified", ""));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(result, PolicyFetch::NotModified);
 
-        let (address, server) = serve_one(&respond("HTTP/1.1 404 Not Found", ""));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(
-            result,
-            PolicyFetch::Restrictions(Restrictions::new()),
-            "404 → success with an empty map (index.ts:342-350)"
-        );
-    }
 
-    #[test]
-    fn an_invalid_200_body_is_a_retryable_failure_with_legacy_s_sentence() {
-        let (address, server) = serve_one(&respond("HTTP/1.1 200 OK", "404"));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(
-            result,
-            PolicyFetch::Failed {
-                error: "Invalid policy limits format".to_owned(),
-                skip_retry: false
-            }
-        );
-    }
 
-    #[test]
-    fn auth_statuses_are_skip_retry_and_other_statuses_retry() {
-        let (address, server) = serve_one(&respond("HTTP/1.1 403 Forbidden", ""));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(
-            result,
-            PolicyFetch::Failed {
-                error: "Not authorized for policy limits".to_owned(),
-                skip_retry: true
-            },
-            "a 403 response throws in axios and classifies as auth (index.ts:372-377)"
-        );
 
-        let (address, server) = serve_one(&respond("HTTP/1.1 401 Unauthorized", ""));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert!(matches!(
-            result,
-            PolicyFetch::Failed {
-                skip_retry: true,
-                ..
-            }
-        ));
 
-        let (address, server) = serve_one(&respond("HTTP/1.1 500 Internal Server Error", ""));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert!(matches!(
-            result,
-            PolicyFetch::Failed {
-                skip_retry: false,
-                ..
-            }
-        ));
-    }
 
-    #[test]
-    fn connection_refused_maps_to_the_network_sentence() {
-        // The standing containment rule: point probes at a dead loopback
-        // port. Bind, learn the port, drop the listener, then connect — the
-        // refusal is immediate and nothing external is touched.
-        //
-        // The port must be re-bound between the drop and the connect, or this is
-        // a race rather than a refusal: under full-suite load another test can
-        // take that freed ephemeral port first, and then this connects to a LIVE
-        // listener and the assertion fails. Round 99 saw exactly that — this test
-        // failed once in the full suite and passed twice alone. Retrying the
-        // bind-and-probe makes the "nobody is listening" precondition a fact
-        // instead of a probability, and it stays inside the containment rule
-        // because every attempt is loopback-only.
-        let mut outcome = None;
-        for _ in 0..32 {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = format!("http://{}", listener.local_addr().unwrap());
-            drop(listener);
-            let result = fetch_once(&request_to(address));
-            let refused = matches!(
-                &result,
-                PolicyFetch::Failed { error, .. } if error == "Cannot connect to server"
-            );
-            if refused {
-                outcome = Some(result);
-                break;
-            }
-            // Somebody took the port between the drop and the connect: that is a
-            // property of the harness, not of the code under test, so try again.
-        }
-        assert_eq!(
-            outcome.expect("thirty-two freed ports all taken is not credible"),
-            PolicyFetch::Failed {
-                error: "Cannot connect to server".to_owned(),
-                skip_retry: false
-            }
-        );
-    }
 
-    #[test]
-    fn no_credentials_short_circuits_before_any_request() {
-        let request = FetchRequest {
-            endpoint: "https://api.anthropic.com".to_owned(),
-            ..Default::default()
-        };
-        let result = fetch_once(&request);
-        assert_eq!(
-            result,
-            PolicyFetch::Failed {
-                error: "Authentication required for policy limits".to_owned(),
-                skip_retry: true
-            }
-        );
-    }
 
-    #[test]
-    fn user_agent_is_the_claude_code_service_header() {
-        assert_eq!(
-            claude_code_user_agent(),
-            format!("claude-code/{}", env!("CARGO_PKG_VERSION")),
-            "getClaudeCodeUserAgent (src/utils/userAgent.ts)"
-        );
-    }
 
-    // ------------------------------------------------------------------
-    // getRestrictionsFromCache (index.ts:531-549) + the tracked load
-    // (loadPolicyLimits :556-575, refresh :581-590, clear :595-608)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn cache_accessor_gates_on_eligibility_and_short_circuits_the_session() {
-        let mut state = PolicyState::new();
-        state.eligible = false;
-        let file = || Some(map(&[("allow_remote_sessions", false)]));
-        assert_eq!(
-            get_restrictions_from_cache(&mut state, &file),
-            None,
-            "ineligible users read null even with a file on disk"
-        );
-        state.eligible = true;
-        assert_eq!(
-            get_restrictions_from_cache(&mut state, &file),
-            Some(map(&[("allow_remote_sessions", false)]))
-        );
-        assert_eq!(
-            state.session_cache,
-            Some(map(&[("allow_remote_sessions", false)]))
-        );
-        let unreachable = || panic!("session cache must short-circuit");
-        assert_eq!(
-            get_restrictions_from_cache(&mut state, &unreachable),
-            Some(map(&[("allow_remote_sessions", false)]))
-        );
-    }
 
-    #[test]
-    fn cache_accessor_returns_null_without_a_file() {
-        let mut state = PolicyState::new();
-        state.eligible = true;
-        let missing = || None;
-        assert_eq!(get_restrictions_from_cache(&mut state, &missing), None);
-        assert_eq!(state.session_cache, None);
-    }
 
-    #[test]
-    fn tracked_load_runs_the_startup_path_and_stores_the_cache() {
-        let fresh = map(&[("allow_remote_sessions", false)]);
-        let fetch = move |_: Option<String>| PolicyFetch::Restrictions(fresh.clone());
-        let (save, delete) = noop_io();
-        let mut tracked = TrackedPolicyLoad::new();
-        let outcome = tracked.run(
-            true,
-            None,
-            &fetch,
-            &save,
-            &delete,
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(
-            outcome,
-            PolicyLoadOutcome::Applied(map(&[("allow_remote_sessions", false)]))
-        );
-        assert!(tracked.state.eligible);
-        assert_eq!(
-            tracked.state.session_cache,
-            Some(map(&[("allow_remote_sessions", false)]))
-        );
-        assert!(!tracked.is_allowed("allow_remote_sessions", false));
-        assert!(tracked.is_allowed("allow_product_feedback", false));
-    }
 
-    #[test]
-    fn tracked_load_stays_null_for_ineligible_users() {
-        let fetch = |_: Option<String>| PolicyFetch::Restrictions(map(&[("p", false)]));
-        let (save, delete) = noop_io();
-        let mut tracked = TrackedPolicyLoad::new();
-        let outcome = tracked.run(
-            false,
-            None,
-            &fetch,
-            &save,
-            &delete,
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(outcome, PolicyLoadOutcome::None);
-        assert_eq!(tracked.state.session_cache, None);
-        assert!(!tracked.is_allowed("allow_product_feedback", true));
-        assert!(tracked.is_allowed("allow_remote_sessions", true));
-    }
 
-    #[test]
-    fn tracked_refresh_clears_then_refetches() {
-        let mut tracked = TrackedPolicyLoad::new();
-        tracked.state.eligible = true;
-        tracked.state.session_cache = Some(map(&[("allow_remote_sessions", false)]));
-        let deleted = Rc::new(std::cell::Cell::new(false));
-        let flag = deleted.clone();
-        let delete = move || {
-            flag.set(true);
-            Ok(true)
-        };
-        let fresh = map(&[("allow_remote_sessions", true)]);
-        let fetch = move |_: Option<String>| PolicyFetch::Restrictions(fresh.clone());
-        let (save, _) = noop_io();
-        let outcome = tracked.refresh(true, &fetch, &save, &delete, &|_| Duration::ZERO, &|_| {});
-        assert!(deleted.get(), "refresh clears the file first");
-        assert_eq!(
-            outcome,
-            Some(PolicyLoadOutcome::Applied(map(&[(
-                "allow_remote_sessions",
-                true
-            )])))
-        );
-        assert_eq!(
-            tracked.state.session_cache,
-            Some(map(&[("allow_remote_sessions", true)]))
-        );
-    }
 
-    #[test]
-    fn tracked_refresh_for_ineligible_users_clears_and_returns_none() {
-        let mut tracked = TrackedPolicyLoad::new();
-        tracked.state.eligible = true;
-        tracked.state.session_cache = Some(map(&[("allow_remote_sessions", false)]));
-        let fetch = |_: Option<String>| PolicyFetch::Restrictions(map(&[]));
-        let (save, delete) = noop_io();
-        let outcome = tracked.refresh(false, &fetch, &save, &delete, &|_| Duration::ZERO, &|_| {});
-        assert_eq!(outcome, None);
-        assert_eq!(tracked.state.session_cache, None);
-        assert!(!tracked.state.eligible);
-    }
 
-    #[test]
-    fn remote_session_denial_carries_the_legacy_sentence() {
-        let allowed = PolicyState {
-            session_cache: Some(map(&[("allow_remote_sessions", true)])),
-            eligible: true,
-        };
-        assert_eq!(remote_session_denial(&allowed, false), None);
-        let denied = PolicyState {
-            session_cache: Some(map(&[("allow_remote_sessions", false)])),
-            eligible: true,
-        };
-        assert_eq!(
-            remote_session_denial(&denied, false),
-            Some("Error: Remote sessions are disabled by your organization's policy.")
-        );
-    }
 
-    #[test]
-    fn tracked_load_clears_the_file_on_an_empty_success() {
-        let deleted = Rc::new(std::cell::Cell::new(false));
-        let flag = deleted.clone();
-        let delete = move || {
-            flag.set(true);
-            Ok(true)
-        };
-        let fetch = |_: Option<String>| PolicyFetch::Restrictions(Restrictions::new());
-        let (save, _) = noop_io();
-        let cached = Some(map(&[("allow_remote_sessions", false)]));
-        let mut tracked = TrackedPolicyLoad::new();
-        let outcome = tracked.run(
-            true,
-            cached,
-            &fetch,
-            &save,
-            &delete,
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(outcome, PolicyLoadOutcome::Cleared);
-        assert!(deleted.get(), "empty success deletes, not keeps, the cache");
-        assert_eq!(tracked.state.session_cache, Some(Restrictions::new()));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

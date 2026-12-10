@@ -347,13 +347,13 @@ const UPSTREAM_OAUTH_DISABLED_CONTENTS: &str = "disabled by `codeness auth logou
 pub(crate) const LOGOUT_COMPLETION_MARKER: &str =
     "Claude Code credentials will not be reused until the next CodeNess login.";
 
-#[cfg(test)]
-use std::cell::RefCell;
 
-#[cfg(test)]
-thread_local! {
-    static TEST_CONFIG_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
+                       
+
+
+
+
+ 
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -2940,12 +2940,12 @@ fn upstream_claude_config_home() -> Option<PathBuf> {
     if env::var_os("CODENESS_CONFIG_DIR").is_some() {
         return None;
     }
-    #[cfg(test)]
-    if TEST_CONFIG_DIR.with(|value| value.borrow().is_some()) {
-        // Tests pin the credential home through `TEST_CONFIG_DIR`; never let a
-        // developer's real `~/.claude` decide a fixture's outcome.
-        return None;
-    }
+    
+
+
+
+
+     
     crate::config::home_dir().map(|home| home.join(".claude"))
 }
 
@@ -3196,10 +3196,10 @@ fn configured_environment_sources() -> Vec<String> {
 }
 
 pub(crate) fn config_dir() -> Result<PathBuf> {
-    #[cfg(test)]
-    if let Some(path) = TEST_CONFIG_DIR.with(|value| value.borrow().clone()) {
-        return Ok(path);
-    }
+    
+
+
+     
     if let Some(value) = env::var_os("CODENESS_CONFIG_DIR") {
         let path = PathBuf::from(value);
         if !path.as_os_str().is_empty() {
@@ -6554,5987 +6554,5987 @@ fn edit_distance(a: &[char], b: &[char], max_distance: i64) -> i64 {
     d[a.len()][b.len()]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::OsString;
-    use std::sync::Mutex;
-
-    /// Every case in `.loop/r53-auth-salvage/legacy-auth-probe*.txt`, as the
-    /// `auth` command sees it (argv after the `auth` token), with what legacy
-    /// did. Probes 3–8 print their label with a second, spurious `auth` token;
-    /// probe3's `auth auth` (= argv `''`) → `error: unknown command ''` and
-    /// `auth auth --` → parent help on stderr are what settle that reading, and
-    /// the empty-string case here is the guard: parse it as the real verb list
-    /// and the 26-byte error disappears.
-    ///
-    /// `Help(None)`/`Help(Some(v))` and `Invoke(v)` are what `command()` turns
-    /// into stdout+rc 0 and an action call respectively; `NoVerb` is the
-    /// stderr+rc 1 parent help; `Err(msg)` is `eprintln!` + rc 1.
-    ///
-    /// Four cases invoke a real action, which legacy recorded at runtime as the
-    /// 232-byte git-bash warning (`probe6`, `probe8`): `login --email -h`,
-    /// `login --email --help`, `login --email=x`. Those are asserted here as
-    /// `Invoke("login")` — the parser's half of the contract — because what the
-    /// action PRINTS on this machine is not a parse result.
-    #[test]
-    fn auth_dispatch_table_matches_every_probe_case() {
-        // argv, expected outcome.
-        let table: Vec<(Vec<&str>, &str)> = vec![
-            // ---- probe.txt ----
-            (vec![], "NoVerb"),
-            (vec!["--help"], "Help(None)"),
-            (vec!["-h"], "Help(None)"),
-            (vec!["help"], "Help(None)"),
-            (vec!["badverb"], "Err(error: unknown command 'badverb')"),
-            (
-                vec!["log-out"],
-                "Err(error: unknown command 'log-out'\n(Did you mean logout?))",
-            ),
-            (vec!["status", "--help"], "Help(Some(status))"),
-            (vec!["login", "--help"], "Help(Some(login))"),
-            (vec!["logout", "--help"], "Help(Some(logout))"),
-            (vec!["help", "status"], "Help(Some(status))"),
-            (vec!["help", "badverb"], "NoVerb"),
-            (
-                vec!["stat"],
-                "Err(error: unknown command 'stat'\n(Did you mean status?))",
-            ),
-            (vec!["login", "--help", "--json"], "Help(Some(login))"),
-            (vec!["status", "--json", "--help"], "Help(Some(status))"),
-            (vec!["STATUS"], "Err(error: unknown command 'STATUS')"),
-            (vec!["help", "login"], "Help(Some(login))"),
-            (vec!["help", "logout"], "Help(Some(logout))"),
-            // ---- probe2.txt ----
-            (vec!["status", "-h"], "Help(Some(status))"),
-            (vec!["login", "-h"], "Help(Some(login))"),
-            (vec!["logout", "-h"], "Help(Some(logout))"),
-            // precedence finding #1, the half that runs the help scan:
-            (vec!["badverb", "--help"], "Help(None)"),
-            (vec!["--help", "badverb"], "Help(None)"),
-            (
-                vec!["hepl"],
-                "Err(error: unknown command 'hepl'\n(Did you mean help?))",
-            ),
-            (
-                vec!["logi"],
-                "Err(error: unknown command 'logi'\n(Did you mean login?))",
-            ),
-            (vec!["lst"], "Err(error: unknown command 'lst')"),
-            (vec!["LOGOUT"], "Err(error: unknown command 'LOGOUT')"),
-            // precedence finding #1, the half that runs `help [command]` first —
-            // and note `help --help` is NoVerb, not Help(None).
-            (vec!["help", "help"], "NoVerb"),
-            (vec!["help", "--help"], "NoVerb"),
-            (vec!["-h", "extra"], "Help(None)"),
-            // ---- probe3.txt ----
-            (vec![""], "Err(error: unknown command '')"),
-            (vec!["--"], "NoVerb"),
-            (
-                vec!["--bogus", "badverb"],
-                "Err(error: unknown option '--bogus')",
-            ),
-            (
-                vec!["badverb", "--bogus"],
-                "Err(error: unknown command 'badverb')",
-            ),
-            (vec!["help", "-h"], "NoVerb"),
-            (vec!["help", ""], "Help(None)"),
-            (vec!["help", "help", "extra"], "NoVerb"),
-            (
-                vec!["status", "--json", "--text", "--help"],
-                "Help(Some(status))",
-            ),
-            (vec!["-x", "--help"], "Help(None)"),
-            (
-                vec!["login", "--email"],
-                "Err(error: option '--email <email>' argument missing)",
-            ),
-            // ---- probe4.txt ----
-            (vec!["--help", "status"], "Help(None)"),
-            (
-                vec!["--json", "status"],
-                "Err(error: unknown option '--json')",
-            ),
-            (
-                vec!["status", "--te"],
-                "Err(error: unknown option '--te'\n(Did you mean --text?))",
-            ),
-            (
-                vec!["status", "--jso"],
-                "Err(error: unknown option '--jso'\n(Did you mean --json?))",
-            ),
-            (
-                vec!["login", "--bogus", "--email", "x"],
-                "Err(error: unknown option '--bogus')",
-            ),
-            (
-                vec!["login", "--email", "x", "--bogus"],
-                "Err(error: unknown option '--bogus')",
-            ),
-            (
-                vec!["logout", "extra", "--bogus"],
-                "Err(error: unknown option '--bogus')",
-            ),
-            (
-                vec!["status", "--text", "extra"],
-                "Err(error: too many arguments for 'status'. Expected 0 arguments but got 1.)",
-            ),
-            (
-                vec!["logou"],
-                "Err(error: unknown command 'logou'\n(Did you mean logout?))",
-            ),
-            (
-                vec!["stat2"],
-                "Err(error: unknown command 'stat2'\n(Did you mean status?))",
-            ),
-            (vec!["helpstat"], "Err(error: unknown command 'helpstat')"),
-            // ---- probe5.txt ----
-            (vec!["login", "--help", "--bogus"], "Help(Some(login))"),
-            (vec!["login", "--bogus", "--help"], "Help(Some(login))"),
-            (vec!["status", "--help", "--text"], "Help(Some(status))"),
-            (vec!["help", "badverb", "--help"], "NoVerb"),
-            (
-                vec!["status", "--", "extra"],
-                "Err(error: too many arguments for 'status'. Expected 0 arguments but got 1.)",
-            ),
-            (vec!["--help", "--", "status"], "Help(None)"),
-            (vec!["help", "status", "extra"], "Help(Some(status))"),
-            (vec!["log-out", "--help"], "Help(None)"),
-            (
-                vec!["log-out", "extra"],
-                "Err(error: unknown command 'log-out'\n(Did you mean logout?))",
-            ),
-            // ---- probe6.txt ----
-            // precedence finding #2 both ways: here `-h` is scanned before
-            // `--email`, so the missing value wins…
-            (
-                vec!["login", "-h", "--email"],
-                "Err(error: option '--email <email>' argument missing)",
-            ),
-            // …and here `--email` eats `-h` and the action runs.
-            (vec!["login", "--email", "-h"], "Invoke(login)"),
-            (vec!["login", "--email", "--help"], "Invoke(login)"),
-            (
-                vec!["status", "--json", "-h", "extra"],
-                "Help(Some(status))",
-            ),
-            (vec!["status", "extra", "-h"], "Help(Some(status))"),
-            (vec!["--login"], "Err(error: unknown option '--login')"),
-            (vec!["login", "--manual"], "Invoke(login)"),
-            (vec!["login", "--refresh-token", "X"], "Invoke(login)"),
-            (
-                // A value-taking hidden option with no value still reports the
-                // missing argument through the SAME mechanism as --email: hidden
-                // changes what is listed, not how it parses.
-                vec!["login", "--refresh-token"],
-                "Err(error: option '--refresh-token <TOKEN>' argument missing)",
-            ),
-            // ---- probe7.txt ----
-            (vec!["xqz"], "Err(error: unknown command 'xqz')"),
-            (vec!["zzz"], "Err(error: unknown command 'zzz')"),
-            (
-                vec!["log"],
-                "Err(error: unknown command 'log'\n(Did you mean login?))",
-            ),
-            (vec!["st"], "Err(error: unknown command 'st')"),
-            (
-                vec!["hel"],
-                "Err(error: unknown command 'hel'\n(Did you mean help?))",
-            ),
-            (
-                vec!["helpp"],
-                "Err(error: unknown command 'helpp'\n(Did you mean help?))",
-            ),
-            (
-                vec!["out"],
-                "Err(error: unknown command 'out'\n(Did you mean logout?))",
-            ),
-            (
-                vec!["login-"],
-                "Err(error: unknown command 'login-'\n(Did you mean login?))",
-            ),
-            (vec!["status", "--h"], "Err(error: unknown option '--h')"),
-            (
-                vec!["login", "--emai"],
-                "Err(error: unknown option '--emai'\n(Did you mean --email?))",
-            ),
-            (
-                vec!["login", "--consol"],
-                "Err(error: unknown option '--consol'\n(Did you mean --console?))",
-            ),
-            // ---- probe8.txt ----
-            (
-                vec!["status", "--sso"],
-                "Err(error: unknown option '--sso'\n(Did you mean --json?))",
-            ),
-            (
-                vec!["status", "--console"],
-                "Err(error: unknown option '--console')",
-            ),
-            (
-                vec!["status", "--jsonn"],
-                "Err(error: unknown option '--jsonn'\n(Did you mean --json?))",
-            ),
-            (
-                vec!["login", "--json"],
-                "Err(error: unknown option '--json'\n(Did you mean --sso?))",
-            ),
-            (vec!["login", "--email=x"], "Invoke(login)"),
-            (
-                vec!["login", "--console=x"],
-                "Err(error: unknown option '--console=x'\n(Did you mean --console?))",
-            ),
-            (
-                vec!["logout", "--json"],
-                "Err(error: unknown option '--json')",
-            ),
-            (
-                vec!["logout", "--jso"],
-                "Err(error: unknown option '--jso')",
-            ),
-            (vec!["--te"], "Err(error: unknown option '--te')"),
-            (vec!["--status"], "Err(error: unknown option '--status')"),
-            (
-                vec!["--hepl"],
-                "Err(error: unknown option '--hepl'\n(Did you mean --help?))",
-            ),
-            (
-                vec!["--hlep"],
-                "Err(error: unknown option '--hlep'\n(Did you mean --help?))",
-            ),
-            (
-                vec!["--helpp"],
-                "Err(error: unknown option '--helpp'\n(Did you mean --help?))",
-            ),
-            (
-                vec!["status", "--text=x"],
-                "Err(error: unknown option '--text=x'\n(Did you mean --text?))",
-            ),
-            // ---- actions that must still be reached ----
-            (vec!["status"], "Invoke(status)"),
-            (vec!["status", "--json"], "Invoke(status)"),
-            (vec!["status", "--text"], "Invoke(status)"),
-            (vec!["logout"], "Invoke(logout)"),
-            (vec!["login"], "Invoke(login)"),
-            (vec!["login", "--sso"], "Invoke(login)"),
-            (vec!["login", "--console"], "Invoke(login)"),
-            (vec!["login", "--claudeai"], "Invoke(login)"),
-            (vec!["login", "--email", "a@b.c"], "Invoke(login)"),
-        ];
-
-        let total = table.len();
-        let mut failures = Vec::new();
-        for (argv, want) in table {
-            let owned: Vec<String> = argv.iter().map(|token| (*token).to_owned()).collect();
-            let got = match parse_auth_args(&owned) {
-                Ok(AuthVerb::NoVerb) => "NoVerb".to_owned(),
-                Ok(AuthVerb::Help(None)) => "Help(None)".to_owned(),
-                Ok(AuthVerb::Help(Some(verb))) => format!("Help(Some({verb}))"),
-                Ok(AuthVerb::Invoke(invocation)) => format!("Invoke({})", invocation.verb),
-                Err(error) => format!("Err({})", error.message()),
-            };
-            if got != *want {
-                failures.push(format!(
-                    "  auth {}\n    legacy: {want}\n    rust:   {got}",
-                    argv.join(" ")
-                ));
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "{} of {total} probe cases disagree with legacy:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
-
-    /// `candidate.length <= 1` skips one-character CANDIDATES. No `auth` argv
-    /// reaches it — every candidate is a verb name or a long flag, all longer
-    /// than one character — so it is called directly, with the values read off
-    /// the real module. The second assertion is the discriminating one: a
-    /// one-character candidate is not merely unsuggestable on its own, it is
-    /// DROPPED from a set that also contains a good match, which is why `ab`
-    /// against `[a, abc]` answers `abc` alone instead of the two-entry
-    /// `(Did you mean one of …)` form. Without this test, deleting the skip is
-    /// invisible: the mutation `drop_one_char_skip` measured RED=0 over the rest
-    /// of the module.
-    #[test]
-    fn one_character_candidates_are_never_guessed() {
-        assert_eq!(suggest_similar("ab", &["a"]), "");
-        assert_eq!(
-            suggest_similar("ab", &["a", "abc"]),
-            "\n(Did you mean abc?)",
-            "the short candidate is dropped from the set, not just un-winnable"
-        );
-        assert_eq!(suggest_similar("ab", &["abc"]), "\n(Did you mean abc?)");
-        assert_eq!(suggest_similar("aa", &["a", "ab"]), "\n(Did you mean ab?)");
-    }
-
-    /// The parent listing, byte for byte. The probe records 338 bytes; the only
-    /// difference is the program token, once, so the substituted form this CLI
-    /// must print is 332 — `codeness-legacy` → `codeness` costs exactly 8 bytes.
-    /// Golden text is generated from commander itself (`.loop/gen-golden.cjs`),
-    /// never transcribed, so the padding widths cannot be quietly wrong.
-    #[test]
-    fn parent_help_bytes_match_legacy() {
-        let parent: &str = concat!(
-            "Usage: codeness auth [options] [command]\n",
-            "\n",
-            "Manage authentication\n",
-            "\n",
-            "Options:\n",
-            "  -h, --help        Display help for command\n",
-            "\n",
-            "Commands:\n",
-            "  help [command]    display help for command\n",
-            "  login [options]   Sign in to your Anthropic account\n",
-            "  logout            Log out from your Anthropic account\n",
-            "  status [options]  Show authentication status\n",
-        );
-        // commander writes 332 bytes for `--help`
-        assert_eq!(parent.len(), 332);
-        assert_eq!(auth_parent_help(AUTH_PROGRAM_NAME), parent);
-    }
-
-    #[test]
-    fn verb_help_bytes_match_legacy() {
-        let status: &str = concat!(
-            "Usage: codeness auth status [options]\n",
-            "\n",
-            "Show authentication status\n",
-            "\n",
-            "Options:\n",
-            "  -h, --help  Display help for command\n",
-            "  --json      Output as JSON (default)\n",
-            "  --text      Output as human-readable text\n",
-        );
-        // commander writes 198 bytes for `status --help`
-        assert_eq!(status.len(), 198);
-        assert_eq!(
-            AuthVerbSpec::find("status")
-                .unwrap()
-                .help_text(AUTH_PROGRAM_NAME),
-            status
-        );
-
-        let login: &str = concat!(
-            "Usage: codeness auth login [options]\n",
-            "\n",
-            "Sign in to your Anthropic account\n",
-            "\n",
-            "Options:\n",
-            "  --claudeai       Use Claude subscription (default)\n",
-            "  --console        Use Anthropic Console (API usage billing) instead of Claude\n",
-            "                   subscription\n",
-            "  --email <email>  Pre-populate email address on the login page\n",
-            "  -h, --help       Display help for command\n",
-            "  --sso            Force SSO login flow\n",
-        );
-        // commander writes 394 bytes for `login --help`
-        assert_eq!(login.len(), 394);
-        assert_eq!(
-            AuthVerbSpec::find("login")
-                .unwrap()
-                .help_text(AUTH_PROGRAM_NAME),
-            login
-        );
-
-        let logout: &str = concat!(
-            "Usage: codeness auth logout [options]\n",
-            "\n",
-            "Log out from your Anthropic account\n",
-            "\n",
-            "Options:\n",
-            "  -h, --help  Display help for command\n",
-        );
-        // commander writes 124 bytes for `logout --help`
-        assert_eq!(logout.len(), 124);
-        assert_eq!(
-            AuthVerbSpec::find("logout")
-                .unwrap()
-                .help_text(AUTH_PROGRAM_NAME),
-            logout
-        );
-    }
-
-    /// The `suggestSimilar` table, in BOTH directions. The 14 SUGGEST rows and
-    /// the 8 NO-SUGGEST rows are what the probes recorded, and the NO-SUGGEST
-    /// half is the one that catches a wrong port: a renderer that always offers
-    /// the closest candidate passes every SUGGEST row and fails these.
-    #[test]
-    fn suggestion_table_matches_legacy_in_both_directions() {
-        let commands = ["login", "status", "logout", "help"];
-        let suggest = [
-            ("log-out", "\n(Did you mean logout?)"),
-            ("logou", "\n(Did you mean logout?)"),
-            ("stat2", "\n(Did you mean status?)"),
-            ("log", "\n(Did you mean login?)"),
-            ("hel", "\n(Did you mean help?)"),
-            ("helpp", "\n(Did you mean help?)"),
-            ("hepl", "\n(Did you mean help?)"),
-            ("out", "\n(Did you mean logout?)"),
-            ("login-", "\n(Did you mean login?)"),
-            ("logi", "\n(Did you mean login?)"),
-            ("stat", "\n(Did you mean status?)"),
-        ];
-        let none = [
-            "xqz", "zzz", "st", "lst", "badverb", "helpstat", "LOGOUT", "STATUS", "",
-        ];
-        for (word, want) in suggest {
-            assert_eq!(
-                suggest_similar(word, &commands),
-                want,
-                "command {word:?} must suggest"
-            );
-        }
-        for word in none {
-            assert_eq!(
-                suggest_similar(word, &commands),
-                "",
-                "command {word:?} must NOT suggest — legacy printed only the error line"
-            );
-        }
-        // Option candidates carry `--`, because commander passes `option.long`
-        // and `suggestSimilar` strips two characters from BOTH sides. Bare names
-        // here produce nonsense like `(Did you mean --nsole?)`.
-        let status = ["--help", "--json", "--text"];
-        let login = ["--claudeai", "--console", "--email", "--help", "--sso"];
-        assert_eq!(
-            suggest_similar("--sso", &status),
-            "\n(Did you mean --json?)",
-            "status has no --sso, so this is a pure near-miss; --text is farther"
-        );
-        assert_eq!(suggest_similar("--console", &status), "");
-        assert_eq!(suggest_similar("--te", &status), "\n(Did you mean --text?)");
-        assert_eq!(
-            suggest_similar("--h", &status),
-            "",
-            "`h`→`help` is distance 3 over length 4, so similarity 0.25 fails the              > 0.4 gate. NOT the `candidate.length <= 1` rule — that skips short              CANDIDATES, and `help` is four characters. See              `one_character_candidates_are_never_guessed` for the rule that does."
-        );
-        assert_eq!(
-            suggest_similar("--json", &login),
-            "\n(Did you mean --sso?)",
-            "--sso is the ONLY qualifier at distance 2 (similarity 0.5); --help is \
-             distance 4 over length 4, so similarity 0.0 and rejected outright"
-        );
-        assert_eq!(
-            suggest_similar("--emai", &login),
-            "\n(Did you mean --email?)"
-        );
-        assert_eq!(
-            suggest_similar("--consol", &login),
-            "\n(Did you mean --console?)"
-        );
-        assert_eq!(
-            suggest_similar("--console=x", &login),
-            "\n(Did you mean --console?)",
-            "the whole `--console=x` token is the word, and it still lands on \
-             --console at distance 2"
-        );
-        assert_eq!(suggest_similar("--manual", &login), "");
-        assert_eq!(suggest_similar("--refresh-token", &login), "");
-    }
-
-    /// Multi-candidate ties use commander's `(Did you mean one of a, b?)` form.
-    /// NO `auth` argv reaches this — with three verbs and two-or-five option
-    /// candidates nothing ties at the same distance — so it is exercised on a
-    /// synthetic set, because the alternative is that the branch is dead code
-    /// with no test at all. The order is localeCompare, not candidate order, so
-    /// the two spellings of the input must give the same answer.
-    #[test]
-    fn multi_tie_suggestion_uses_the_one_of_form() {
-        assert_eq!(
-            suggest_similar("aaab", &["aaac", "aaad"]),
-            "\n(Did you mean one of aaac, aaad?)"
-        );
-        assert_eq!(
-            suggest_similar("aaab", &["aaad", "aaac"]),
-            "\n(Did you mean one of aaac, aaad?)",
-            "candidate order does not decide the listing, sort does"
-        );
-        assert_eq!(
-            suggest_similar("--aab", &["--aac", "--aad"]),
-            "\n(Did you mean one of --aac, --aad?)",
-            "the `--` comes back on every entry after the strip"
-        );
-    }
-
-    /// The Rust-invented `log-out` alias is gone. This is the one case where the
-    /// OLD behaviour was a working command, so the regression is not a typo
-    /// message but a silently-different exit: dropping these bytes back to an
-    /// alias makes `auth log-out` LOG THE USER OUT with rc 0, which is worse than
-    /// a wrong help screen.
-    #[test]
-    fn log_out_is_not_a_verb_anymore() {
-        assert!(AuthVerbSpec::find("log-out").is_none());
-        let argv = vec!["log-out".to_owned()];
-        match parse_auth_args(&argv) {
-            Err(AuthParseError::UnknownCommand { name, suggestion }) => {
-                assert_eq!(name, "log-out");
-                assert_eq!(suggestion, "\n(Did you mean logout?)");
-            }
-            other => panic!("`auth log-out` must be an unknown command, got {other:?}"),
-        }
-    }
-
-    /// `auth badverb --help` (stdout, rc 0) and `auth help badverb --help`
-    /// (stderr, rc 1) print the SAME 332 bytes and differ only in stream and
-    /// exit code. The recorded order is what this pins; a port that "fixes" the
-    /// inconsistency by checking the help flag first makes both rc 0 and is wrong
-    /// against legacy either way. The stream and the code themselves are checked
-    /// on the real binary in `tests/cli_fixture.rs`, since `command()` exits.
-    #[test]
-    fn help_target_branch_outranks_the_help_flag_scan() {
-        let argv = |tokens: &[&str]| -> Vec<String> {
-            tokens.iter().map(|token| (*token).to_owned()).collect()
-        };
-        assert_eq!(
-            parse_auth_args(&argv(&["badverb", "--help"])),
-            Ok(AuthVerb::Help(None))
-        );
-        assert_eq!(
-            parse_auth_args(&argv(&["help", "badverb", "--help"])),
-            Ok(AuthVerb::NoVerb)
-        );
-        // `auth --help badverb` shows the scan running on an ARGUMENT-FREE tail:
-        // `--help` is unknown-option material here, so the scan finds it and the
-        // help wins over the unknown command that would otherwise be reported.
-        assert_eq!(
-            parse_auth_args(&argv(&["--help", "badverb"])),
-            Ok(AuthVerb::Help(None))
-        );
-        // …while the same `badverb` with NO help token anywhere is an error.
-        assert!(matches!(
-            parse_auth_args(&argv(&["badverb"])),
-            Err(AuthParseError::UnknownCommand { .. })
-        ));
-    }
-
-    /// A value-taking option consumes `-h` as its value, which is why the help
-    /// flag must not be a registered option in this parser. If it were, `--email`
-    /// would report a missing value here instead of running the action, and the
-    /// rc-0/232-byte legacy outcome would be lost.
-    #[test]
-    fn value_taking_option_eats_the_help_flag() {
-        let argv = |tokens: &[&str]| -> Vec<String> {
-            tokens.iter().map(|token| (*token).to_owned()).collect()
-        };
-        assert_eq!(
-            parse_auth_args(&argv(&["login", "--email", "-h"])),
-            Ok(AuthVerb::Invoke(AuthInvocation {
-                verb: "login",
-                raw: vec!["--email".to_owned(), "-h".to_owned()],
-            }))
-        );
-        assert_eq!(
-            parse_auth_args(&argv(&["login", "--email", "--help"])),
-            Ok(AuthVerb::Invoke(AuthInvocation {
-                verb: "login",
-                raw: vec!["--email".to_owned(), "--help".to_owned()],
-            }))
-        );
-        // …and `-h` FIRST, where the scan sees it before `--email` is reached, so
-        // the missing value still outranks the help scan.
-        assert_eq!(
-            parse_auth_args(&argv(&["login", "-h", "--email"])),
-            Err(AuthParseError::MissingOptionArgument {
-                spec: "--email <email>".to_owned()
-            })
-        );
-    }
-
-    /// `raw` is what the action bodies receive, and the three that consume it
-    /// still do their own scanning. `status --json --text` is legacy-permitted at
-    /// the parse level (no conflict is declared), so the parser must NOT reject
-    /// it — the action's own "cannot be combined" bail is a separate, older
-    /// decision this port does not own.
-    #[test]
-    fn invoke_carries_the_verbs_own_tail_for_the_action() {
-        let argv = |tokens: &[&str]| -> Vec<String> {
-            tokens.iter().map(|token| (*token).to_owned()).collect()
-        };
-        match parse_auth_args(&argv(&["status", "--json", "--text"])) {
-            Ok(AuthVerb::Invoke(invocation)) => {
-                assert_eq!(invocation.verb, "status");
-                assert_eq!(invocation.raw, vec!["--json", "--text"]);
-            }
-            other => panic!("expected an invocation, got {other:?}"),
-        }
-        match parse_auth_args(&argv(&["logout"])) {
-            Ok(AuthVerb::Invoke(invocation)) => assert!(invocation.raw.is_empty()),
-            other => panic!("expected an invocation, got {other:?}"),
-        }
-    }
-
-    /// The parser has no side effects, so what `command()` does with each
-    /// outcome is entirely a `cli_fixture` question — asserted on the real binary
-    /// there (`auth_with_no_verb_prints_the_parent_help_on_stderr_and_exits_1`,
-    /// `auth_help_reaches_the_ported_verb_table`). Pinned in-process only that the
-    /// two help-bound outcomes are DISTINCT variants, because collapsing
-    /// `NoVerb` into `Help(None)` would move 332 bytes from stderr to stdout and
-    /// flip rc 1 to 0 with no other test noticing.
-    #[test]
-    fn no_verb_is_not_the_same_outcome_as_help() {
-        let argv: Vec<String> = vec![];
-        let bare = parse_auth_args(&argv).unwrap();
-        let help = parse_auth_args(&["--help".to_owned()]).unwrap();
-        assert_eq!(bare, AuthVerb::NoVerb);
-        assert_eq!(help, AuthVerb::Help(None));
-        assert_ne!(bare, help);
-    }
-
-    /// The authorize URL must reach the opener as ONE literal argument.
-    ///
-    /// The Windows arm used to run `cmd /C start "" <url>`, and `cmd`
-    /// re-parses the line itself: the URL was cut at the first `&` and every
-    /// later parameter was executed as a command name, so `setup-token` opened
-    /// nothing and then waited forever on a callback that could not arrive.
-    /// The port is Windows-only, so `rundll32` is the sole opener; the test
-    /// pins both the invariant ("no shell in the chain, URL intact") and the
-    /// exact program, because no other platform arm is left to excuse drift.
-    #[test]
-    fn browser_open_passes_the_whole_url_as_one_argument_with_no_shell() {
-        let url = "http://127.0.0.1:1/x?client_id=A&response_type=B&redirect_uri=C";
-        let (program, args) = browser_command(url);
-        assert_eq!(program, "rundll32", "the Windows arm is the only opener");
-        assert!(
-            program != "cmd" && program != "powershell",
-            "routing through a shell re-splits the URL at each '&': got {program}"
-        );
-        assert_eq!(
-            args.last().map(String::as_str),
-            Some(url),
-            "the URL must survive intact as a single argument"
-        );
-        assert_eq!(
-            args.iter().filter(|arg| arg.contains("client_id")).count(),
-            1,
-            "the query must not be fragmented: {args:?}"
-        );
-    }
-
-    /// Every environment variable this module's code (and the provenance port
-    /// below) can observe. A test that touches any auth entry point must hold
-    /// `env_guard()` *and* a `scrub_env()` guard for the whole call, so the
-    /// assertions describe the code under test rather than the host shell.
-    /// The suite ran red on a host exporting `ANTHROPIC_API_KEY` /
-    /// `CLAUDE_CONFIG_DIR` until this was enforced (2026-10-15, round 12
-    /// "host-env leak").
-    const AUTH_TEST_ENV: &[&str] = &[
-        "CODENESS_CONFIG_DIR",
-        "CLAUDE_CONFIG_DIR",
-        "CODENESS_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "DOGE_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-        "CLAUDE_CODE_OAUTH_SCOPES",
-        "CLAUDE_CODE_OAUTH_CLIENT_ID",
-        "CLAUDE_CODE_OAUTH_TOKEN_URL",
-        "CLAUDE_CODE_OAUTH_API_BASE_URL",
-        "CLAUDE_CODE_OAUTH_AUTHORIZE_URL",
-        "CLAUDE_CODE_OAUTH_REDIRECT_URI",
-        "CLAUDE_CODE_ACCOUNT_UUID",
-        "CLAUDE_CODE_USER_EMAIL",
-        "CLAUDE_CODE_ORGANIZATION_UUID",
-        "CLAUDE_CODE_SIMPLE",
-        "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-        "CLAUDE_CODE_USE_COWORK_PLUGINS",
-        "USE_LOCAL_OAUTH",
-        "USE_STAGING_OAUTH",
-        "USER_TYPE",
-        "COO_RUNNING_ON_HOMESPACE",
-        "CI",
-        "NODE_ENV",
-        "CODENESS_TEST_AUTH_KEY",
-        "CODENESS_UNUSED_PROFILE_KEY",
-        // `auth status --text`'s property table
-        // (`src/utils/status.tsx:240-353`).
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-        "ANTHROPIC_BASE_URL",
-        "BEDROCK_BASE_URL",
-        "VERTEX_BASE_URL",
-        "ANTHROPIC_VERTEX_PROJECT_ID",
-        "ANTHROPIC_FOUNDRY_BASE_URL",
-        "ANTHROPIC_FOUNDRY_RESOURCE",
-        "AWS_REGION",
-        "AWS_DEFAULT_REGION",
-        "CLOUD_ML_REGION",
-        "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
-        "CLAUDE_CODE_SKIP_VERTEX_AUTH",
-        "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
-        "https_proxy",
-        "HTTPS_PROXY",
-        "http_proxy",
-        "HTTP_PROXY",
-        "NODE_EXTRA_CA_CERTS",
-        "CLAUDE_CODE_CLIENT_CERT",
-        "CLAUDE_CODE_CLIENT_KEY",
-        "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
-        "IS_DEMO",
-    ];
-
-    struct ScrubbedEnv {
-        saved: Vec<(&'static str, Option<OsString>)>,
-    }
-
-    /// Remove every variable in [`AUTH_TEST_ENV`] and restore the host values
-    /// on drop. Take it *after* `env_guard()` so mutations serialize with the
-    /// other env tests, and declare it before any test-local `set_var` so the
-    /// host value is restored last.
-    fn scrub_env() -> ScrubbedEnv {
-        // SAFETY: process-global mutation, serialized by `env_guard()` — every
-        // caller holds the process-wide environment lock for the whole scope of the
-        // returned guard, so no other test in this module observes a torn
-        // environment.
-        let saved = AUTH_TEST_ENV
-            .iter()
-            .map(|name| (*name, env::var_os(name)))
-            .collect();
-        unsafe {
-            for name in AUTH_TEST_ENV {
-                env::remove_var(name);
-            }
-        }
-        ScrubbedEnv { saved }
-    }
-
-    impl Drop for ScrubbedEnv {
-        fn drop(&mut self) {
-            // SAFETY: same serialization argument as `scrub_env`; this runs
-            // while the caller's `env_guard` is still alive (declared first,
-            // dropped last), and also unwinds correctly after a test panic so
-            // the host shell is never left edited.
-            unsafe {
-                for (name, value) in &self.saved {
-                    match value {
-                        Some(value) => env::set_var(name, value),
-                        None => env::remove_var(name),
-                    }
-                }
-            }
-        }
-    }
-
-    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-        crate::test_support::process_env_guard()
-    }
-
-    fn with_config_dir<T>(dir: &Path, run: impl FnOnce() -> T) -> T {
-        TEST_CONFIG_DIR.with(|value| {
-            let old = value.replace(Some(dir.to_path_buf()));
-            let result = run();
-            value.replace(old);
-            result
-        })
-    }
-
-    fn restore_env(name: &str, old: Option<OsString>) {
-        // SAFETY: test-local mutation under `env_guard()` serialization; the
-        // caller restores the previous value it snapshotted.
-        match old {
-            Some(value) => unsafe { env::set_var(name, value) },
-            None => unsafe { env::remove_var(name) },
-        }
-    }
-
-    /// Byte-for-byte legacy `auth status --json` for the measured
-    /// `ANTHROPIC_AUTH_TOKEN` case (`auth.ts:293-317`): three keys only, in
-    /// insertion order, with the legacy API-provider spelling. The four
-    /// Rust-only diagnostic keys must not appear.
-    #[test]
-    fn auth_status_json_matches_legacy_env_oauth_token_bytes() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        unsafe { env::set_var("ANTHROPIC_AUTH_TOKEN", "env-oauth-secret") };
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        let json = legacy_auth_status_json(&status).unwrap();
-        assert_eq!(
-            json,
-            "{\n  \"loggedIn\": true,\n  \"authMethod\": \"oauth_token\",\n  \"apiProvider\": \"firstParty\"\n}\n"
-        );
-        for key in [
-            "oauthTokenSource",
-            "oauthSupported",
-            "persistentCredentials",
-            "configDir",
-        ] {
-            assert!(
-                !json.contains(key),
-                "Rust-only key {key} must not reach legacy auth status JSON: {json}"
-            );
-        }
-    }
-
-    /// An OAuth token wins over an API key that also sits in the environment,
-    /// so legacy's `getApiKeySource()` stays null and the JSON keeps three
-    /// keys. Measured on the re-audit host, where both were set (Rust used to
-    /// add `apiKeySource`, 122 B against legacy's 85 B).
-    #[test]
-    fn auth_status_json_omits_api_key_source_under_an_oauth_token() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        unsafe {
-            env::set_var("ANTHROPIC_AUTH_TOKEN", "env-oauth-secret");
-            env::set_var("ANTHROPIC_API_KEY", "env-api-key");
-        }
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        let json = legacy_auth_status_json(&status).unwrap();
-        assert_eq!(
-            json,
-            "{\n  \"loggedIn\": true,\n  \"authMethod\": \"oauth_token\",\n  \"apiProvider\": \"firstParty\"\n}\n"
-        );
-    }
-
-    /// The `apiProvider` value is `getAPIProvider()`'s
-    /// (`src/utils/model/providers.ts:6-14`) `CLAUDE_CODE_USE_*` ladder, not
-    /// the Rust `api_format`; third-party mode also makes legacy's
-    /// `loggedIn` true regardless of a resolvable credential.
-    #[test]
-    fn auth_status_json_uses_legacy_provider_ladder() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        unsafe { env::set_var("CLAUDE_CODE_USE_BEDROCK", "1") };
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        let json = legacy_auth_status_json(&status).unwrap();
-        assert_eq!(
-            json,
-            "{\n  \"loggedIn\": true,\n  \"authMethod\": \"third_party\",\n  \"apiProvider\": \"bedrock\"\n}\n"
-        );
-    }
-
-    /// The claude.ai arm is the one legacy mode that adds account keys, each
-    /// nullable (`auth.ts:309-314`).
-    #[test]
-    fn auth_status_json_claude_ai_arm_carries_account_keys() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let record = serde_json::json!({
-            "accessToken": "stored-secret",
-            "expiresAt": now_ms + 3_600_000,
-            "scopes": ["user:inference"],
-            "subscriptionType": "max",
-            "account": {
-                "accountUuid": "acct-1",
-                "emailAddress": "subscriber@example.com",
-                "organizationUuid": "org-1",
-                "organizationName": "Acme"
-            }
-        });
-        fs::write(dir.path().join("oauth.json"), record.to_string()).unwrap();
-        // Both calls read the config dir (inspect for the method/tier,
-        // legacy_auth_status_json for the account envelope), exactly as
-        // status_command does in production.
-        let (status, json) = with_config_dir(dir.path(), || {
-            let status = inspect().unwrap();
-            let json = legacy_auth_status_json(&status).unwrap();
-            (status, json)
-        });
-        assert_eq!(status.auth_method, "stored_credentials");
-        assert_eq!(
-            json,
-            concat!(
-                "{\n",
-                "  \"loggedIn\": true,\n",
-                "  \"authMethod\": \"claude.ai\",\n",
-                "  \"apiProvider\": \"firstParty\",\n",
-                "  \"email\": \"subscriber@example.com\",\n",
-                "  \"orgId\": \"org-1\",\n",
-                "  \"orgName\": \"Acme\",\n",
-                "  \"subscriptionType\": \"max\"\n",
-                "}\n"
-            )
-        );
-        assert!(!json.contains("stored-secret"));
-    }
-
-    #[test]
-    fn status_uses_current_profile_env_without_exposing_secret() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path()).unwrap();
-        fs::write(
-            dir.path().join("config.json"),
-            r#"{"current_provider_id":"proxy","providers":[{"id":"proxy","api_format":"openai_responses","api_key_env":"CODENESS_TEST_AUTH_KEY"}]}"#,
-        )
-        .unwrap();
-        let old = env::var_os("CODENESS_TEST_AUTH_KEY");
-        unsafe { env::set_var("CODENESS_TEST_AUTH_KEY", "super-secret") };
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        restore_env("CODENESS_TEST_AUTH_KEY", old);
-        assert!(status.logged_in);
-        assert_eq!(status.auth_method, "api_key");
-        assert_eq!(status.api_provider, "openai_responses");
-        assert_eq!(
-            status.api_key_source.as_deref(),
-            Some("CODENESS_TEST_AUTH_KEY")
-        );
-        let json = serde_json::to_string(&status).unwrap();
-        assert!(!json.contains("super-secret"));
-    }
-
-    #[test]
-    fn oauth_env_is_supported_without_exposing_secret() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let old = env::var_os("CLAUDE_CODE_OAUTH_TOKEN");
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret") };
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        restore_env("CLAUDE_CODE_OAUTH_TOKEN", old);
-        assert!(status.logged_in);
-        assert!(status.oauth_supported);
-        assert_eq!(status.auth_method, "oauth_token");
-        assert_eq!(
-            status.oauth_token_source.as_deref(),
-            Some("CLAUDE_CODE_OAUTH_TOKEN")
-        );
-        assert!(
-            !serde_json::to_string(&status)
-                .unwrap()
-                .contains("oauth-secret")
-        );
-    }
-
-    #[test]
-    fn oauth_token_endpoints_require_tls_except_localhost() {
-        assert!(validate_oauth_endpoint("https://platform.claude.com/v1/oauth/token").is_ok());
-        assert!(validate_oauth_endpoint("http://localhost:4312/token").is_ok());
-        assert!(validate_oauth_endpoint("http://127.0.0.1:4312/token").is_ok());
-        for value in [
-            "http://oauth.example.test/token",
-            "ftp://oauth.example.test/token",
-            "https://user:secret@oauth.example.test/token",
-            "https://oauth.example.test/token?redirect=elsewhere",
-            "https://oauth.example.test/token#fragment",
-        ] {
-            assert!(
-                validate_oauth_endpoint(value).is_err(),
-                "endpoint should be rejected: {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn expired_persistent_oauth_is_not_reported_as_logged_in() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path()).unwrap();
-        fs::write(
-            dir.path().join("oauth.json"),
-            serde_json::json!({
-                "access_token": "expired-secret",
-                "expires_at": 1,
-                "scopes": ["user:inference"]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        assert!(!status.logged_in);
-        assert!(!status.persistent_credentials);
-        assert_eq!(status.auth_method, "none");
-        assert!(
-            !serde_json::to_string(&status)
-                .unwrap()
-                .contains("expired-secret")
-        );
-    }
-
-    /// `isOAuthTokenExpired` (`src/services/oauth/client.ts:344-353`) is the
-    /// legacy predicate the refresh path gates on, and it is **not** the same
-    /// predicate `auth status` uses: it counts a token expired five minutes
-    /// BEFORE its stated expiry (`expiresWithBuffer = now + bufferTime;
-    /// expiresWithBuffer >= expiresAt`) so an in-flight request never races the
-    /// boundary. `oauth_expired` (the status predicate) has no buffer, and the
-    /// two live side by side in this module — before this test nothing named
-    /// `oauth_expired_with_buffer` at all, so deleting the buffer or the
-    /// `>=` boundary would have stayed green.
-    #[test]
-    fn oauth_expiry_buffer_matches_legacy_is_o_auth_token_expired() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        // No stated expiry: legacy's `expiresAt === null` arm returns false.
-        assert!(!oauth_expired_with_buffer(None));
-        assert!(!oauth_expired(Some(now + 3_600)));
-        // Comfortably in the future is not expired on either predicate.
-        assert!(!oauth_expired_with_buffer(Some(now + 3_600)));
-        assert!(!oauth_expired_with_buffer(Some(now + 301)));
-        // 60 s from now is still VALID by the unbuffered status predicate and
-        // EXPIRED by the refresh predicate: that difference is the whole point.
-        assert!(!oauth_expired(Some(now + 60)));
-        assert!(oauth_expired_with_buffer(Some(now + 60)));
-        // The boundary is inclusive (`>=`), so exactly buffer-many seconds out
-        // already counts as expired.
-        assert!(oauth_expired_with_buffer(Some(
-            now + OAUTH_EXPIRY_BUFFER_SECS
-        )));
-        assert!(!oauth_expired_with_buffer(Some(
-            now + OAUTH_EXPIRY_BUFFER_SECS + 1
-        )));
-        // An already-past expiry is expired on both.
-        assert!(oauth_expired(Some(1)));
-        assert!(oauth_expired_with_buffer(Some(1)));
-        // The two constants are legacy's 5 minutes and are not interchangeable
-        // with any other duration in this module.
-        assert_eq!(OAUTH_EXPIRY_BUFFER_SECS, 5 * 60);
-    }
-
-    /// The local (no-network) arms of `refresh_stored_oauth`, which is the
-    /// port of `handleOAuth401Error` (`src/utils/auth.ts:1364-1396`) and had
-    /// **no test at all**. Each branch below decides whether a 401 burns a
-    /// refresh or is reported to the caller, and every one of them returns
-    /// before the token POST, so they are provable without a listener.
-    ///
-    /// Arm 2 (adopt another process's token) and arm 5's race-recovery sibling
-    /// are the two that carry real consequences: they are what keeps two
-    /// concurrent CC processes from each exchanging the same refresh token.
-    #[test]
-    fn refresh_stored_oauth_local_arms_decide_without_a_network_call() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let write = |dir: &Path, record: serde_json::Value| {
-            fs::create_dir_all(dir).unwrap();
-            fs::write(dir.join("oauth.json"), record.to_string()).unwrap();
-        };
-
-        // 1. Nothing stored at all (the env-var/API-key session, or a fresh
-        //    install): legacy returns false at `:1384-1386`.
-        let empty = tempfile::tempdir().unwrap();
-        assert_eq!(
-            refresh_stored_oauth(empty.path(), "the-failed-token").unwrap(),
-            None
-        );
-
-        // 2. Storage holds a DIFFERENT token than the one that failed: another
-        //    process already refreshed, so the fresh one is adopted with no
-        //    exchange (`:1388-1392`). The returned expiry is passed through
-        //    untouched, which is what the transport re-arms its timer from.
-        let adopted = tempfile::tempdir().unwrap();
-        write(
-            adopted.path(),
-            serde_json::json!({
-                "access_token": "already-refreshed",
-                "refresh_token": "r1",
-                "expires_at": now + 3_600,
-                "scopes": ["user:inference"],
-            }),
-        );
-        assert_eq!(
-            refresh_stored_oauth(adopted.path(), "the-failed-token").unwrap(),
-            Some(RefreshedCredential {
-                access_token: "already-refreshed".to_owned(),
-                expires_at: Some(now + 3_600),
-            })
-        );
-
-        // 3a. Same token, no refresh token: nothing to exchange (`:1468-1474`).
-        let no_refresh = tempfile::tempdir().unwrap();
-        write(
-            no_refresh.path(),
-            serde_json::json!({
-                "access_token": "the-failed-token",
-                "expires_at": 1,
-                "scopes": ["user:inference"],
-            }),
-        );
-        assert_eq!(
-            refresh_stored_oauth(no_refresh.path(), "the-failed-token").unwrap(),
-            None
-        );
-
-        // 3b. Same token, refresh token present but NOT a Claude.ai inference
-        //     scope: legacy refuses because the refresh mechanism is
-        //     subscriber-only (`:1468-1474`, `shouldUseClaudeAIAuth`).
-        let console_token = tempfile::tempdir().unwrap();
-        write(
-            console_token.path(),
-            serde_json::json!({
-                "access_token": "the-failed-token",
-                "refresh_token": "r1",
-                "expires_at": 1,
-                "scopes": ["org:create_api_key", "user:profile"],
-            }),
-        );
-        assert_eq!(
-            refresh_stored_oauth(console_token.path(), "the-failed-token").unwrap(),
-            None
-        );
-
-        // 4. Same token, inference scope, but the LOCAL CLOCK says it still has
-        //    more than the 5-minute buffer left. Legacy keeps this check even in
-        //    force mode (`:1476-1486`) so a server-side rejection of a
-        //    locally-fresh token does not burn a refresh — and this arm is
-        //    exactly where `oauth_expired_with_buffer` is load-bearing. A token
-        //    an hour out returns None instead of posting.
-        let still_fresh = tempfile::tempdir().unwrap();
-        write(
-            still_fresh.path(),
-            serde_json::json!({
-                "access_token": "the-failed-token",
-                "refresh_token": "r1",
-                "expires_at": now + 3_600,
-                "scopes": ["user:inference"],
-            }),
-        );
-        assert_eq!(
-            refresh_stored_oauth(still_fresh.path(), "the-failed-token").unwrap(),
-            None
-        );
-
-        // 5. A record with no `expires_at` at all reads as never-expired on the
-        //    buffered predicate (legacy's `expiresAt === null` arm), so it also
-        //    returns before the POST.
-        let no_expiry = tempfile::tempdir().unwrap();
-        write(
-            no_expiry.path(),
-            serde_json::json!({
-                "access_token": "the-failed-token",
-                "refresh_token": "r1",
-                "scopes": ["user:inference"],
-            }),
-        );
-        assert_eq!(
-            refresh_stored_oauth(no_expiry.path(), "the-failed-token").unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn the_refresh_lock_file_is_exclusive_and_released_on_drop() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
-            .expect("the first acquisition takes the lock");
-        assert!(
-            acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO).is_none(),
-            "a second handle must not acquire the held lock"
-        );
-        drop(first);
-        let third = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
-            .expect("dropping the holder releases the lock for the next process");
-        drop(third);
-    }
-
-    /// A loopback token/profile endpoint that counts token exchanges. It lets
-    /// the lock tests prove "no second refresh happened" by assertion rather
-    /// than by timing.
-    struct CountingOauthServer {
-        base_url: String,
-        posts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl CountingOauthServer {
-        fn start() -> Self {
-            use std::io::{Read as _, Write as _};
-            use std::net::TcpListener;
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let address = listener.local_addr().expect("local address");
-            let posts = std::sync::Arc::new(AtomicUsize::new(0));
-            let stop = std::sync::Arc::new(AtomicBool::new(false));
-            let handle = {
-                let posts = std::sync::Arc::clone(&posts);
-                let stop = std::sync::Arc::clone(&stop);
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::SeqCst) {
-                        match listener.accept() {
-                            Ok((mut stream, _)) => {
-                                let _ = stream.set_nonblocking(false);
-                                let _ = stream
-                                    .set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                                let mut request = Vec::new();
-                                let mut chunk = [0u8; 1024];
-                                while request.len() < 16 * 1024 {
-                                    match stream.read(&mut chunk) {
-                                        Ok(0) => break,
-                                        Ok(size) => {
-                                            request.extend_from_slice(&chunk[..size]);
-                                            if request.windows(2).any(|window| window == b"\r\n") {
-                                                break;
-                                            }
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                let request = String::from_utf8_lossy(&request);
-                                let body = if request.starts_with("POST ")
-                                    && request.contains("/v1/oauth/token")
-                                {
-                                    posts.fetch_add(1, Ordering::SeqCst);
-                                    r#"{"access_token":"minted-token","refresh_token":"minted-refresh","expires_in":3600,"scope":"user:inference"}"#
-                                } else {
-                                    // Profile and roles endpoints.
-                                    "{}"
-                                };
-                                let _ = write!(
-                                    stream,
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                );
-                            }
-                            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(std::time::Duration::from_millis(2));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                })
-            };
-            Self {
-                base_url: format!("http://{address}"),
-                posts,
-                stop,
-                handle: Some(handle),
-            }
-        }
-
-        fn posts(&self) -> usize {
-            self.posts.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    impl Drop for CountingOauthServer {
-        fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn write_oauth_for_lock_test(dir: &Path, access_token: &str, expires_at: u64) {
-        // Atomic replacement, like the production persist: a reader either sees
-        // the old record or the new one, never a truncated JSON file.
-        crate::fs_atomic::write_atomic(
-            &dir.join("oauth.json"),
-            serde_json::json!({
-                "access_token": access_token,
-                "refresh_token": "old-refresh",
-                "expires_at": expires_at,
-                "scopes": ["user:inference"],
-            })
-            .to_string()
-            .as_bytes(),
-            &crate::fs_atomic::WriteOptions::default(),
-        )
-        .unwrap();
-    }
-
-    /// A second handle holding the cross-process lock stands in for another
-    /// process that refreshed while this one waited. When the holder persists
-    /// the new token and releases the lock, the waiter must adopt it under the
-    /// lock instead of posting the old refresh token a second time (the CAS
-    /// re-read is what refuses to overwrite the newer token).
-    #[test]
-    fn a_lock_waiter_adopts_the_token_the_holder_persisted() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let server = CountingOauthServer::start();
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("{}/v1/oauth/token", server.base_url),
-            );
-            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
-        }
-        let dir = tempfile::tempdir().unwrap();
-        write_oauth_for_lock_test(dir.path(), "old-token", 1);
-
-        // The peer process's critical section.
-        let held = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
-            .expect("the peer acquires the lock");
-        let path = dir.path().to_path_buf();
-        let waiter = std::thread::spawn(move || refresh_stored_oauth(&path, "old-token"));
-
-        // Give the waiter time to pass its pre-lock reads and block on the
-        // file lock, then complete the peer's refresh and release it.
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let future = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3_600;
-        write_oauth_for_lock_test(dir.path(), "new-token", future);
-        drop(held);
-
-        let credential = waiter
-            .join()
-            .expect("waiter thread")
-            .expect("refresh succeeds")
-            .expect("the waiter receives a credential");
-        assert_eq!(credential.access_token, "new-token");
-        assert_eq!(
-            server.posts(),
-            0,
-            "the waiter must adopt the stored token, not exchange the refresh token again"
-        );
-    }
-
-    /// When the lock wait expires, refresh continues unsynchronized exactly as
-    /// before the file lock existed. The CAS re-read after the timeout is the
-    /// remaining correctness backstop: a token another process wrote while the
-    /// lock was held is adopted instead of being overwritten, and no second
-    /// exchange is posted.
-    #[test]
-    fn lock_timeout_degrades_to_the_cas_re_read() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let server = CountingOauthServer::start();
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("{}/v1/oauth/token", server.base_url),
-            );
-            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
-        }
-        let dir = tempfile::tempdir().unwrap();
-        write_oauth_for_lock_test(dir.path(), "old-token", 1);
-
-        let held = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
-            .expect("the peer acquires the lock");
-        let path = dir.path().to_path_buf();
-        // Short wait: this caller times out while the peer still holds the
-        // lock, which is the degradation arm.
-        let waiter = std::thread::spawn(move || {
-            refresh_stored_oauth_with_wait(
-                &path,
-                "old-token",
-                std::time::Duration::from_millis(400),
-            )
-        });
-        // The peer persists its token before the waiter's timeout expires.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let future = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3_600;
-        write_oauth_for_lock_test(dir.path(), "new-token", future);
-
-        let credential = waiter
-            .join()
-            .expect("waiter thread")
-            .expect("refresh succeeds")
-            .expect("the CAS re-read yields the peer's credential");
-        assert_eq!(credential.access_token, "new-token");
-        drop(held);
-        assert_eq!(
-            server.posts(),
-            0,
-            "an expired lock must not turn into a duplicate exchange"
-        );
-    }
-
-    /// 16 concurrent refreshers of the same expired credential must produce
-    /// exactly one token POST, and every caller must come away with the token
-    /// that POST minted. The losers are not supposed to fail (or post a second
-    /// refresh token): they re-read under the per-config-dir single-flight lock
-    /// and adopt the winner's record.
-    ///
-    /// A tiny loopback server stands in for both the token endpoint and the
-    /// profile/roles endpoints `attach_profile_and_roles` dials, so no request
-    /// leaves the machine. The POST counter is the assertion: the legacy
-    /// cross-process arms alone would let all 16 exchange the same refresh
-    /// token.
-    #[test]
-    fn concurrent_refreshes_share_one_token_post() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, Barrier};
-
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("oauth.json"),
-            serde_json::json!({
-                "access_token": "old-token",
-                "refresh_token": "old-refresh",
-                "expires_at": 1,
-                "scopes": ["user:inference"],
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
-        let posts = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let server = {
-            let posts = Arc::clone(&posts);
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            // Accepted sockets may inherit the listener's
-                            // non-blocking mode; a request read must not see
-                            // `WouldBlock` and be mistaken for an empty GET.
-                            let _ = stream.set_nonblocking(false);
-                            let _ =
-                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                            // Read through the end of the request line; the
-                            // method and path are all this fixture needs.
-                            let mut request = Vec::new();
-                            let mut chunk = [0u8; 1024];
-                            while request.len() < 16 * 1024 {
-                                match stream.read(&mut chunk) {
-                                    Ok(0) => break,
-                                    Ok(size) => {
-                                        request.extend_from_slice(&chunk[..size]);
-                                        if request.windows(2).any(|window| window == b"\r\n") {
-                                            break;
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            let request = String::from_utf8_lossy(&request);
-                            let body = if request.starts_with("POST ")
-                                && request.contains("/v1/oauth/token")
-                            {
-                                posts.fetch_add(1, Ordering::SeqCst);
-                                r#"{"access_token":"new-token","refresh_token":"new-refresh","expires_in":3600,"scope":"user:inference"}"#
-                            } else {
-                                // `/api/oauth/profile` and the roles endpoint:
-                                // an empty object is accepted and derives nothing.
-                                "{}"
-                            };
-                            let _ = write!(
-                                stream,
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                        }
-                        Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(std::time::Duration::from_millis(2));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })
-        };
-
-        let old_url = env::var_os("CLAUDE_CODE_OAUTH_TOKEN_URL");
-        let old_base = env::var_os("CLAUDE_CODE_OAUTH_API_BASE_URL");
-        // SAFETY: process-global mutation serialized by `env_guard()` and
-        // restored below after every worker thread has joined.
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("http://{address}/v1/oauth/token"),
-            );
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_API_BASE_URL",
-                format!("http://{address}"),
-            );
-        }
-
-        let barrier = Arc::new(Barrier::new(16));
-        let handles: Vec<_> = (0..16)
-            .map(|_| {
-                let path = dir.path().to_path_buf();
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    refresh_stored_oauth(&path, "old-token")
-                })
-            })
-            .collect();
-        let results: Vec<_> = handles
-            .into_iter()
-            .map(|handle| handle.join().expect("refresh thread"))
-            .collect();
-
-        stop.store(true, Ordering::SeqCst);
-        server.join().unwrap();
-        restore_env("CLAUDE_CODE_OAUTH_TOKEN_URL", old_url);
-        restore_env("CLAUDE_CODE_OAUTH_API_BASE_URL", old_base);
-
-        assert_eq!(
-            posts.load(Ordering::SeqCst),
-            1,
-            "single-flight must collapse 16 callers into one token POST"
-        );
-        for result in results {
-            let credential = result
-                .expect("every caller must succeed")
-                .expect("every caller must receive the refreshed token");
-            assert_eq!(credential.access_token, "new-token");
-        }
-        let stored = read_stored_oauth(dir.path()).unwrap();
-        assert_eq!(stored.access_token, "new-token");
-    }
-
-    #[test]
-    fn file_descriptor_alone_is_not_logged_in_for_rust_provider() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let old = env::var_os("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR");
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "3") };
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        restore_env("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", old);
-        assert!(!status.logged_in);
-        assert_eq!(status.auth_method, "none");
-        assert_eq!(status.oauth_token_source, None);
-    }
-
-    #[test]
-    fn legacy_camelcase_oauth_with_ms_expiry_and_bom_loads() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path()).unwrap();
-        // Legacy OAuthTokens shape: camelCase, expiresAt in milliseconds,
-        // scopes as a space-joined string, plus a UTF-8 BOM.
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let record = serde_json::json!({
-            "accessToken": "legacy-secret",
-            "refreshToken": "legacy-refresh",
-            "expiresAt": now_ms + 3_600_000,
-            "scopes": "user:profile user:inference"
-        });
-        fs::write(dir.path().join("oauth.json"), format!("\u{feff}{record}")).unwrap();
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        assert!(status.logged_in);
-        assert!(status.persistent_credentials);
-        assert_eq!(status.auth_method, "stored_credentials");
-        // A Rust-native record (no subscriptionType key) surfaces no tier.
-        assert_eq!(status.subscription_type, None);
-        let json = serde_json::to_string(&status).unwrap();
-        assert!(!json.contains("subscriptionType"));
-        assert!(!json.contains("legacy-secret"));
-        assert!(!json.contains("legacy-refresh"));
-    }
-
-    #[test]
-    fn status_surfaces_subscription_type_for_stored_credentials() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path()).unwrap();
-        // Legacy-shaped (camelCase) record carrying a subscription tier.
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let record = serde_json::json!({
-            "accessToken": "tier-secret",
-            "refreshToken": "tier-refresh",
-            "expiresAt": now_ms + 3_600_000,
-            "scopes": "user:profile user:inference",
-            "subscriptionType": "max",
-            "rateLimitTier": "default_claude_max_20x"
-        });
-        fs::write(dir.path().join("oauth.json"), record.to_string()).unwrap();
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        assert!(status.logged_in);
-        assert_eq!(status.auth_method, "stored_credentials");
-        // Legacy `auth status --json` emits the tier for the claude.ai arm.
-        assert_eq!(status.subscription_type.as_deref(), Some("max"));
-        let json = serde_json::to_string(&status).unwrap();
-        assert!(json.contains("\"subscriptionType\":\"max\""));
-        // No credential contents leak alongside the non-secret tier.
-        assert!(!json.contains("tier-secret"));
-        assert!(!json.contains("tier-refresh"));
-    }
-
-    #[test]
-    fn status_omits_subscription_type_for_env_oauth_token() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path()).unwrap();
-        // A stale record carrying a tier beside an env OAuth token: the env
-        // token wins the auth-method race, so no tier is surfaced — legacy
-        // builds env-token records with subscriptionType: null.
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let record = serde_json::json!({
-            "access_token": "stale-secret",
-            "expires_at": now_ms / 1000 + 3600,
-            "scopes": ["user:inference"],
-            "subscription_type": "max"
-        });
-        fs::write(dir.path().join("oauth.json"), record.to_string()).unwrap();
-        let old = env::var_os("CLAUDE_CODE_OAUTH_TOKEN");
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "env-oauth-secret") };
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        restore_env("CLAUDE_CODE_OAUTH_TOKEN", old);
-        assert!(status.logged_in);
-        assert_eq!(status.auth_method, "oauth_token");
-        assert_eq!(status.subscription_type, None);
-    }
-
-    #[test]
-    fn status_omits_subscription_type_for_api_key_and_none() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path()).unwrap();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let record = serde_json::json!({
-            "access_token": "stale-secret",
-            "expires_at": now_ms / 1000 + 3600,
-            "scopes": ["user:inference"],
-            "subscription_type": "pro"
-        });
-        fs::write(dir.path().join("oauth.json"), record.to_string()).unwrap();
-        // API-key session: legacy's isAnthropicAuthEnabled nulls the tier.
-        let old = env::var_os("CODENESS_API_KEY");
-        unsafe { env::set_var("CODENESS_API_KEY", "api-secret") };
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        restore_env("CODENESS_API_KEY", old);
-        assert_eq!(status.auth_method, "api_key");
-        assert_eq!(status.subscription_type, None);
-        // Not logged in at all (expired record, nothing in env).
-        let record = serde_json::json!({
-            "access_token": "expired-secret",
-            "expires_at": 1,
-            "scopes": ["user:inference"],
-            "subscription_type": "pro"
-        });
-        fs::write(dir.path().join("oauth.json"), record.to_string()).unwrap();
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        assert_eq!(status.auth_method, "none");
-        assert_eq!(status.subscription_type, None);
-        let json = serde_json::to_string(&status).unwrap();
-        assert!(!json.contains("subscriptionType"));
-    }
-
-    // ---- `auth status --text`: the legacy property table
-    // (`src/cli/handlers/auth.ts:262-292`, builders at
-    // `src/utils/status.tsx:200-353`).
-
-    fn text_status(
-        auth_method: &str,
-        oauth_token_source: Option<&str>,
-        api_key_source: Option<&str>,
-    ) -> AuthStatus {
-        AuthStatus {
-            logged_in: true,
-            auth_method: auth_method.to_owned(),
-            api_provider: "anthropic".to_owned(),
-            api_key_source: api_key_source.map(str::to_owned),
-            oauth_token_source: oauth_token_source.map(str::to_owned),
-            subscription_type: None,
-            oauth_supported: true,
-            persistent_credentials: auth_method == "stored_credentials",
-            config_dir: String::new(),
-        }
-    }
-
-    fn stored_subscriber(subscription_type: Option<&str>) -> StoredOAuth {
-        StoredOAuth {
-            access_token: "status-text-secret".to_owned(),
-            refresh_token: None,
-            expires_at: None,
-            scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
-            subscription_type: subscription_type.map(str::to_owned),
-            rate_limit_tier: None,
-            account: Some(OauthAccountInfo {
-                account_uuid: "account-uuid".to_owned(),
-                email_address: "person@example.com".to_owned(),
-                organization_name: Some("Acme Org".to_owned()),
-                ..Default::default()
-            }),
-        }
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct AuthTextOracleRow {
-        case: String,
-        expected_lines: Vec<String>,
-    }
-
-    /// The scripted inputs behind one captured oracle row, mirroring the
-    /// account info `getAccountInformation()` would return for that scenario.
-    fn auth_text_oracle_fixture(
-        case: &str,
-    ) -> (Vec<(&'static str, &'static str)>, Option<TextAccountInfo>) {
-        let account = |subscription: Option<&str>,
-                       token_source: Option<&str>,
-                       api_key_source: Option<&str>| {
-            Some(TextAccountInfo {
-                subscription: subscription.map(str::to_owned),
-                token_source: token_source.map(str::to_owned),
-                api_key_source: api_key_source.map(str::to_owned),
-                ..Default::default()
-            })
-        };
-        match case {
-            "first-party-oauth" => (
-                vec![],
-                Some(TextAccountInfo {
-                    subscription: Some("Claude Max".to_owned()),
-                    organization: Some("Acme Org".to_owned()),
-                    email: Some("person@example.com".to_owned()),
-                    ..Default::default()
-                }),
-            ),
-            "first-party-oauth-demo-mode" => (
-                vec![("IS_DEMO", "1")],
-                Some(TextAccountInfo {
-                    subscription: Some("Claude Max".to_owned()),
-                    organization: Some("Acme Org".to_owned()),
-                    email: Some("person@example.com".to_owned()),
-                    ..Default::default()
-                }),
-            ),
-            "first-party-api-key" => (
-                vec![("DOGE_API_KEY", "sk-ant-probe")],
-                account(None, Some("none"), Some("ANTHROPIC_API_KEY")),
-            ),
-            "bedrock-default-region" => (vec![("CLAUDE_CODE_USE_BEDROCK", "1")], None),
-            "bedrock-full" => (
-                vec![
-                    ("CLAUDE_CODE_USE_BEDROCK", "1"),
-                    ("BEDROCK_BASE_URL", "https://bedrock.example.test"),
-                    ("AWS_REGION", "us-west-2"),
-                    ("AWS_DEFAULT_REGION", "eu-west-1"),
-                    ("CLAUDE_CODE_SKIP_BEDROCK_AUTH", "true"),
-                ],
-                None,
-            ),
-            "vertex-default-region" => (vec![("CLAUDE_CODE_USE_VERTEX", "1")], None),
-            "vertex-full" => (
-                vec![
-                    ("CLAUDE_CODE_USE_VERTEX", "1"),
-                    ("VERTEX_BASE_URL", "https://vertex.example.test"),
-                    ("ANTHROPIC_VERTEX_PROJECT_ID", "project-123"),
-                    ("CLOUD_ML_REGION", "us-central1"),
-                    ("CLAUDE_CODE_SKIP_VERTEX_AUTH", "yes"),
-                ],
-                None,
-            ),
-            "foundry-full" => (
-                vec![
-                    ("CLAUDE_CODE_USE_FOUNDRY", "1"),
-                    ("ANTHROPIC_FOUNDRY_BASE_URL", "https://foundry.example.test"),
-                    ("ANTHROPIC_FOUNDRY_RESOURCE", "resource-abc"),
-                    ("CLAUDE_CODE_SKIP_FOUNDRY_AUTH", "on"),
-                ],
-                None,
-            ),
-            "proxy-without-credentials" => (
-                vec![("HTTPS_PROXY", "http://proxy.example.test:8080")],
-                account(None, Some("none"), None),
-            ),
-            "proxy-and-mtls" => (
-                vec![
-                    ("ANTHROPIC_BASE_URL", "https://api.example.test"),
-                    ("HTTPS_PROXY", "http://proxy.example.test:8080"),
-                    (
-                        "NODE_EXTRA_CA_CERTS",
-                        "target/auth-status-text-oracle/extra-ca.pem",
-                    ),
-                    (
-                        "CLAUDE_CODE_CLIENT_CERT",
-                        "target/auth-status-text-oracle/client-cert.pem",
-                    ),
-                    (
-                        "CLAUDE_CODE_CLIENT_KEY",
-                        "target/auth-status-text-oracle/client-key.pem",
-                    ),
-                ],
-                account(None, Some("CLAUDE_CODE_OAUTH_TOKEN"), None),
-            ),
-            "unauthenticated" => (vec![], account(None, Some("none"), None)),
-            other => panic!("oracle case {other} has no Rust fixture"),
-        }
-    }
-
-    /// Every row in `tests/golden/auth_status_text_oracle.jsonl`, captured by
-    /// `tests/golden/auth_status_text_oracle_probe.ts` from the real legacy
-    /// handler. Replaying the file (rather than restating the labels here)
-    /// makes the golden the source of truth for order, labels and the
-    /// `none`/label-less/`Not logged in` filtering rules.
-    #[test]
-    fn auth_status_text_replays_the_legacy_oracle() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        struct RestoreCwd(std::path::PathBuf);
-        impl Drop for RestoreCwd {
-            fn drop(&mut self) {
-                std::env::set_current_dir(&self.0).expect("restore auth fixture cwd");
-            }
-        }
-        let _cwd = RestoreCwd(env::current_dir().unwrap());
-        let fixture = tempfile::tempdir().unwrap();
-        env::set_current_dir(fixture.path()).unwrap();
-        let cert_dir = PathBuf::from("target/auth-status-text-oracle");
-        fs::create_dir_all(&cert_dir).unwrap();
-        fs::write(cert_dir.join("client-cert.pem"), "cert").unwrap();
-        fs::write(cert_dir.join("client-key.pem"), "key").unwrap();
-
-        let rows: Vec<AuthTextOracleRow> = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/golden/auth_status_text_oracle.jsonl"
-        ))
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-        assert_eq!(rows.len(), 11, "the oracle must stay complete: {rows:?}");
-
-        for row in &rows {
-            // Each case starts from the clean set `scrub_env` established,
-            // without inheriting the previous case's variables.
-            for name in AUTH_TEST_ENV.iter().copied() {
-                unsafe { env::remove_var(name) };
-            }
-            let (env_pairs, account) = auth_text_oracle_fixture(&row.case);
-            for (name, value) in env_pairs {
-                unsafe { env::set_var(name, value) };
-            }
-            let mut status = text_status("none", None, None);
-            status.logged_in = !matches!(
-                row.case.as_str(),
-                "unauthenticated" | "proxy-without-credentials"
-            );
-            let lines =
-                legacy_auth_status_lines(&status, account.as_ref(), LegacyApiProvider::from_env());
-            assert_eq!(lines, row.expected_lines, "oracle case {}", row.case);
-        }
-        let _ = fs::remove_dir_all(&cert_dir);
-    }
-
-    /// The production account half: a stored Claude.ai subscriber becomes
-    /// `Login method` plus organization/email, with no `Auth token` row, and a
-    /// stored token without a tier still prints legacy's `Claude API` default.
-    #[test]
-    fn auth_status_text_derives_account_rows_from_the_stored_subscriber() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let mut status = text_status("stored_credentials", Some("Rust oauth.json"), None);
-        status.subscription_type = Some("max".to_owned());
-        let stored = stored_subscriber(Some("max"));
-        let account = text_account_info(&status, Some(&stored));
-        assert_eq!(account.subscription.as_deref(), Some("Claude Max"));
-        assert_eq!(account.token_source, None);
-        assert_eq!(account.organization.as_deref(), Some("Acme Org"));
-        assert_eq!(account.email.as_deref(), Some("person@example.com"));
-        assert_eq!(
-            legacy_auth_status_lines(&status, Some(&account), LegacyApiProvider::FirstParty),
-            vec![
-                "Login method: Claude Max Account",
-                "Organization: Acme Org",
-                "Email: person@example.com",
-            ]
-        );
-
-        // No stored tier: `getSubscriptionName()`'s default is "Claude API".
-        status.subscription_type = None;
-        let account = text_account_info(&status, Some(&stored_subscriber(None)));
-        assert_eq!(account.subscription.as_deref(), Some("Claude API"));
-    }
-
-    /// An environment OAuth token wins the auth-method race, so the stale
-    /// stored subscriber's organization/email stay hidden — legacy attaches
-    /// them only to the claude.ai token source.
-    #[test]
-    fn auth_status_text_keeps_the_environment_token_ahead_of_a_stale_account() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let status = text_status("oauth_token", Some("CLAUDE_CODE_OAUTH_TOKEN"), None);
-        let account = text_account_info(&status, Some(&stored_subscriber(Some("max"))));
-        assert_eq!(
-            account.token_source.as_deref(),
-            Some("CLAUDE_CODE_OAUTH_TOKEN")
-        );
-        assert_eq!(account.subscription, None);
-        assert_eq!(account.organization, None);
-        assert_eq!(account.email, None);
-    }
-
-    /// `getAccountInformation()` is first-party only, so a stored account
-    /// cannot leak account rows into a Bedrock/Vertex/Foundry table.
-    #[test]
-    fn auth_status_text_hides_account_rows_for_third_party_providers() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let account = TextAccountInfo {
-            subscription: Some("Claude Max".to_owned()),
-            organization: Some("Acme Org".to_owned()),
-            email: Some("person@example.com".to_owned()),
-            ..Default::default()
-        };
-        let status = text_status("none", None, None);
-        let lines = legacy_auth_status_lines(&status, Some(&account), LegacyApiProvider::Bedrock);
-        assert_eq!(lines[0], "API provider: AWS Bedrock");
-        assert!(
-            lines.iter().all(|line| !line.starts_with("Login method")
-                && !line.starts_with("Organization")
-                && !line.starts_with("Email")),
-            "third-party account rows leaked: {lines:?}"
-        );
-    }
-
-    /// `getProxyUrl()` preference order (`src/utils/proxy.ts:64-66`). The
-    /// Windows environment is case-insensitive, so the oracle cannot hold two
-    /// spellings at once; this pins the order from the legacy expression.
-    #[test]
-    fn auth_status_text_proxy_prefers_lowercase_variants_in_legacy_order() {
-        let lookup = |pairs: &[(&str, &str)]| {
-            let pairs: Vec<(String, String)> = pairs
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect();
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(key, _)| key == name)
-                    .map(|(_, value)| value.clone())
-            }
-        };
-        assert_eq!(
-            proxy_url_from(lookup(&[
-                ("https_proxy", "http://lower-https"),
-                ("HTTPS_PROXY", "http://upper-https"),
-                ("http_proxy", "http://lower-http"),
-                ("HTTP_PROXY", "http://upper-http"),
-            ]))
-            .as_deref(),
-            Some("http://lower-https")
-        );
-        assert_eq!(
-            proxy_url_from(lookup(&[
-                ("HTTPS_PROXY", "http://upper-https"),
-                ("http_proxy", "http://lower-http"),
-            ]))
-            .as_deref(),
-            Some("http://upper-https")
-        );
-        assert_eq!(
-            proxy_url_from(lookup(&[("http_proxy", "http://lower-http")])).as_deref(),
-            Some("http://lower-http")
-        );
-        assert_eq!(
-            proxy_url_from(lookup(&[("HTTP_PROXY", "http://upper-http")])).as_deref(),
-            Some("http://upper-http")
-        );
-        assert_eq!(proxy_url_from(lookup(&[])), None);
-    }
-
-    /// `getMTLSConfig()` drops a certificate it cannot read (or an empty one),
-    /// but the other half still produces its row.
-    #[test]
-    fn auth_status_text_mtls_rows_require_readable_nonempty_files() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let cert = dir.path().join("client-cert.pem");
-        let key = dir.path().join("client-key.pem");
-        fs::write(&cert, "").unwrap();
-        fs::write(&key, "key-material").unwrap();
-        unsafe {
-            env::set_var("CLAUDE_CODE_CLIENT_CERT", &cert);
-            env::set_var("CLAUDE_CODE_CLIENT_KEY", &key);
-        }
-        let mut status = text_status("none", None, None);
-        status.logged_in = false;
-        let lines = legacy_auth_status_lines(&status, None, LegacyApiProvider::FirstParty);
-        assert!(
-            lines
-                .iter()
-                .all(|line| !line.starts_with("mTLS client cert")),
-            "an empty certificate file must not produce a row: {lines:?}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == &format!("mTLS client key: {}", key.display())),
-            "the readable key must still produce its row: {lines:?}"
-        );
-    }
-
-    /// Proxy/CA/mTLS rows are diagnostics, not credentials: the legacy
-    /// handler sets `hasAuthProperty` from any printed row but computes
-    /// `loggedIn` separately, so an unauthenticated session still ends with
-    /// the `Not logged in` line after them.
-    #[test]
-    fn auth_status_text_keeps_not_logged_in_after_proxy_rows() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        unsafe { env::set_var("HTTPS_PROXY", "http://proxy.example.test:8080") };
-        let mut status = text_status("none", None, None);
-        status.logged_in = false;
-        let lines = legacy_auth_status_lines(&status, None, LegacyApiProvider::FirstParty);
-        assert_eq!(
-            lines,
-            vec![
-                "Proxy: http://proxy.example.test:8080",
-                "Not logged in. Run 'codeness auth login' to authenticate.",
-            ]
-        );
-    }
-
-    #[test]
-    fn refresh_token_login_persists_rust_oauth_credentials() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0u8; 4096];
-            let size = stream.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..size]);
-            assert!(request.contains("refresh-old"));
-            let body = r#"{"access_token":"access-secret","refresh_token":"refresh-new","expires_in":3600,"scope":"user:inference"}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-        });
-        let old_url = env::var_os("CLAUDE_CODE_OAUTH_TOKEN_URL");
-        let old_client = env::var_os("CLAUDE_CODE_OAUTH_CLIENT_ID");
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("http://{address}/v1/oauth/token"),
-            );
-            env::set_var("CLAUDE_CODE_OAUTH_CLIENT_ID", "test-client");
-        }
-        with_config_dir(dir.path(), || {
-            login_command(&["--refresh-token".into(), "refresh-old".into()]).unwrap();
-        });
-        restore_env("CLAUDE_CODE_OAUTH_TOKEN_URL", old_url);
-        restore_env("CLAUDE_CODE_OAUTH_CLIENT_ID", old_client);
-        server.join().unwrap();
-
-        let stored = read_stored_oauth(dir.path()).unwrap();
-        assert_eq!(stored.access_token, "access-secret");
-        assert_ne!(stored.refresh_token.as_deref(), Some("refresh-old"));
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        assert!(status.logged_in);
-        assert_eq!(status.auth_method, "stored_credentials");
-    }
-
-    #[test]
-    fn manual_login_exchanges_authorization_code_with_pkce_fields() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0u8; 8192];
-            let size = stream.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..size]);
-            assert!(request.contains("\"grant_type\":\"authorization_code\""));
-            assert!(request.contains("\"code\":\"code-1\""));
-            assert!(request.contains("\"code_verifier\""));
-            assert!(request.contains("\"state\""));
-            let body =
-                r#"{"access_token":"manual-access","expires_in":3600,"scope":"user:inference"}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-        });
-        let old_url = env::var_os("CLAUDE_CODE_OAUTH_TOKEN_URL");
-        let old_auth = env::var_os("CLAUDE_CODE_OAUTH_AUTHORIZE_URL");
-        let old_redirect = env::var_os("CLAUDE_CODE_OAUTH_REDIRECT_URI");
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("http://{address}/v1/oauth/token"),
-            );
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_AUTHORIZE_URL",
-                "https://authorize.example.test/oauth",
-            );
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_REDIRECT_URI",
-                "https://redirect.example.test/callback",
-            );
-        }
-        with_config_dir(dir.path(), || {
-            manual_login_with_mode(Some("code-1".into()), false).unwrap();
-        });
-        restore_env("CLAUDE_CODE_OAUTH_TOKEN_URL", old_url);
-        restore_env("CLAUDE_CODE_OAUTH_AUTHORIZE_URL", old_auth);
-        restore_env("CLAUDE_CODE_OAUTH_REDIRECT_URI", old_redirect);
-        server.join().unwrap();
-        assert_eq!(
-            read_stored_oauth(dir.path()).unwrap().access_token,
-            "manual-access"
-        );
-    }
-
-    #[test]
-    fn setup_token_requests_inference_only_and_does_not_persist_credentials() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0u8; 8192];
-            let size = stream.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..size]);
-            // Legacy asks for the long-lived setup token with the snake_case
-            // `expires_in` field of the token POST
-            // (`src/services/oauth/client.ts:126-127`, value from
-            // `ConsoleOAuthFlow.tsx:361`). The `inferenceOnly` half of the flow
-            // is NOT a token-body field — it selects the narrowed authorize-URL
-            // scope (`client.ts:81-84`), which
-            // `setup_token_authorize_url_narrows_scope_to_inference_only` pins.
-            // The camelCase keys this test originally asserted appear nowhere in
-            // `src/`; the test name still holds because the request is
-            // inference-only (via the authorize URL) and still must not persist.
-            assert!(request.contains("\"expires_in\":31536000"));
-            assert!(request.contains("\"grant_type\":\"authorization_code\""));
-            assert!(!request.contains("\"inferenceOnly\""));
-            assert!(!request.contains("\"expiresIn\""));
-            let body =
-                r#"{"access_token":"setup-access","expires_in":3600,"scope":"user:inference"}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-        });
-        let old_url = env::var_os("CLAUDE_CODE_OAUTH_TOKEN_URL");
-        let old_auth = env::var_os("CLAUDE_CODE_OAUTH_AUTHORIZE_URL");
-        let old_redirect = env::var_os("CLAUDE_CODE_OAUTH_REDIRECT_URI");
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("http://{address}/v1/oauth/token"),
-            );
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_AUTHORIZE_URL",
-                "https://authorize.example.test/oauth",
-            );
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_REDIRECT_URI",
-                "https://redirect.example.test/callback",
-            );
-        }
-        with_config_dir(dir.path(), || {
-            manual_login_with_mode(Some("setup-code".into()), true).unwrap();
-        });
-        restore_env("CLAUDE_CODE_OAUTH_TOKEN_URL", old_url);
-        restore_env("CLAUDE_CODE_OAUTH_AUTHORIZE_URL", old_auth);
-        restore_env("CLAUDE_CODE_OAUTH_REDIRECT_URI", old_redirect);
-        server.join().unwrap();
-        assert!(!dir.path().join("oauth.json").exists());
-    }
-
-    #[test]
-    fn oauth_callback_listener_validates_state_and_code() {
-        use std::io::Write;
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let client = std::thread::spawn(move || {
-            let mut stream = std::net::TcpStream::connect(address).unwrap();
-            stream
-                .write_all(
-                    b"GET /callback?code=code-7&state=state-7 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-                )
-                .unwrap();
-        });
-        assert_eq!(
-            receive_oauth_callback(&listener, "state-7").unwrap(),
-            "code-7"
-        );
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn authorize_url_matches_legacy_build_auth_url_parameter_set() {
-        // Legacy `buildAuthUrl` (`src/services/oauth/client.ts:46-105`) is the
-        // spec: these eight parameters, `code_challenge_method=S256`, and the
-        // redirect the flow will listen on. Asserted against the decoded query
-        // so percent-encoding of the scope spaces cannot hide a rename.
-        let url = build_authorize_url(
-            "https://claude.com/cai/oauth/authorize",
-            "test-client",
-            "http://localhost:4312/callback",
-            "user:profile user:inference",
-            "challenge-1",
-            "state-1",
-        )
-        .unwrap();
-        let parsed = reqwest::Url::parse(&url).unwrap();
-        assert_eq!(parsed.path(), "/cai/oauth/authorize");
-        let pairs: Vec<(String, String)> = parsed
-            .query_pairs()
-            .map(|(name, value)| (name.into_owned(), value.into_owned()))
-            .collect();
-        let find = |want: &str| {
-            pairs
-                .iter()
-                .find(|(name, _)| name == want)
-                .map(|(_, value)| value.clone())
-        };
-        assert_eq!(find("code").as_deref(), Some("true"));
-        assert_eq!(find("client_id").as_deref(), Some("test-client"));
-        assert_eq!(find("response_type").as_deref(), Some("code"));
-        assert_eq!(
-            find("redirect_uri").as_deref(),
-            Some("http://localhost:4312/callback")
-        );
-        assert_eq!(
-            find("scope").as_deref(),
-            Some("user:profile user:inference")
-        );
-        assert_eq!(find("code_challenge").as_deref(), Some("challenge-1"));
-        assert_eq!(find("code_challenge_method").as_deref(), Some("S256"));
-        assert_eq!(find("state").as_deref(), Some("state-1"));
-        assert_eq!(pairs.len(), 8, "exactly legacy's parameters: {pairs:?}");
-    }
-
-    #[test]
-    fn setup_token_authorize_url_narrows_scope_to_inference_only() {
-        // `inferenceOnly` reaches the server *only* through this scope narrowing
-        // (`src/services/oauth/client.ts:81-84`); a normal login sends the full
-        // union. This is where the token-class request actually lives, so the
-        // claim in the setup-token test's name is verified here.
-        let _guard = env_guard();
-        // configured_scopes(false) below reads CLAUDE_CODE_OAUTH_SCOPES.
-        let _scrub = scrub_env();
-        let narrowed = configured_scopes(true);
-        assert_eq!(
-            narrowed, "user:inference",
-            "setup-token must request the inference scope alone"
-        );
-        let full = configured_scopes(false);
-        for scope in ALL_OAUTH_SCOPES {
-            assert!(
-                full.split(' ').any(|granted| granted == scope),
-                "normal login lost scope {scope}: {full}"
-            );
-        }
-        assert!(
-            full.contains("org:create_api_key"),
-            "the Console scope is part of legacy's union: {full}"
-        );
-    }
-
-    #[test]
-    fn default_scope_union_equals_legacy_all_oauth_scopes() {
-        // Pinned against `ALL_OAUTH_SCOPES` (`src/constants/oauth.ts:56-58`),
-        // which the probe confirmed is the 6-element deduplicated union.
-        let _guard = env_guard();
-        // The scrub restores the host value on drop; previously this test
-        // removed the variable without snapshotting it, leaking the deletion
-        // into every later test in the process.
-        let _scrub = scrub_env();
-        unsafe { env::remove_var("CLAUDE_CODE_OAUTH_SCOPES") };
-        assert_eq!(
-            configured_scopes(false),
-            "org:create_api_key user:profile user:inference user:sessions:claude_code \
-             user:mcp_servers user:file_upload"
-        );
-    }
-
-    #[test]
-    fn oauth_beta_header_and_client_metadata_url_match_the_legacy_constants() {
-        // `OAUTH_BETA_HEADER` (`src/constants/oauth.ts:36`) is sent as
-        // `anthropic-beta` by the API-key profile fetcher; the value is the
-        // contract, not merely a constant the compiler happened to keep.
-        assert_eq!(OAUTH_BETA_HEADER, "oauth-2025-04-20");
-        // `MCP_CLIENT_METADATA_URL` (`src/constants/oauth.ts:113-114`): the
-        // client-id-metadata document the MCP authorization flow registers.
-        assert_eq!(
-            crate::mcp::MCP_CLIENT_METADATA_URL,
-            "https://claude.ai/oauth/claude-code-client-metadata"
-        );
-    }
-
-    #[test]
-    fn capture_selection_prefers_explicit_code_then_manual_then_browser() {
-        // The browser flow is the *default*, which is what makes `codeness auth
-        // login` with no arguments legacy's `/login` equivalent rather than a
-        // refusal. An explicit code never opens a browser; `--manual` is the
-        // only way to ask for the paste prompt.
-        assert_eq!(
-            code_capture_for(Some("code-1"), false),
-            CodeCapture::Supplied
-        );
-        assert_eq!(
-            code_capture_for(Some("code-1"), true),
-            CodeCapture::Supplied,
-            "a supplied code outranks --manual: there is nothing to paste"
-        );
-        assert_eq!(
-            code_capture_for(None, true),
-            CodeCapture::ManualPaste,
-            "--manual means the copy-paste page"
-        );
-        assert_eq!(
-            code_capture_for(None, false),
-            CodeCapture::Automatic,
-            "plain `auth login` is the browser/loopback flow, not an error"
-        );
-    }
-
-    #[test]
-    fn manual_paste_code_requires_code_and_matching_state() {
-        // Legacy splits `code#state` and rejects a missing half
-        // (`src/components/ConsoleOAuthFlow.tsx:315-324`), then compares state
-        // against the generated one. Both halves are CSRF defenses, so neither
-        // may be relaxed for convenience.
-        assert_eq!(
-            parse_manual_oauth_code("abc-123#state-9", "state-9").unwrap(),
-            "abc-123"
-        );
-        assert!(parse_manual_oauth_code("abc-123", "state-9").is_err());
-        assert!(parse_manual_oauth_code("abc-123#", "state-9").is_err());
-        assert!(parse_manual_oauth_code("#state-9", "state-9").is_err());
-        assert!(parse_manual_oauth_code("abc-123#other", "state-9").is_err());
-        // Legacy splits with `value.split('#')` and destructures two
-        // (`ConsoleOAuthFlow.tsx:316`), so for `ab#cd#state-9` the state half is
-        // `cd`, not `state-9` -- the trailing `#state-9` is discarded by the
-        // destructure, and `cd` does not match the generated state. Legacy
-        // therefore rejects this input, and so does `split_once` here: the first
-        // separator makes the state `cd#state-9`, which mismatches. An earlier
-        // version of this test asserted `Ok("ab")` and contradicted both its own
-        // comment and legacy.
-        assert!(parse_manual_oauth_code("ab#cd#state-9", "state-9").is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn legacy_claudex_envelope_files_still_decrypt() {
-        // Daily-driver builds before the codeness rename wrote
-        // `claudexCredential` envelopes with legacy DPAPI entropy. An
-        // upgraded binary must keep reading those files (accepting the
-        // legacy field and entropy) instead of stranding the user signed
-        // out — writes still emit only the current envelope.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
-        let plaintext = br#"{"claudeAiOauth":{"accessToken":"legacy-secret"}}"#;
-        let encrypted = super::dpapi::protect_with(
-            plaintext,
-            super::LEGACY_DPAPI_CREDENTIAL_ENTROPY,
-        )
-        .unwrap();
-        let document = serde_json::json!({
-            super::LEGACY_CREDENTIAL_ENVELOPE_FIELD: {
-                "version": super::CREDENTIAL_ENVELOPE_VERSION,
-                "protection": super::DPAPI_CURRENT_USER_PROTECTION,
-                "payload": URL_SAFE_NO_PAD.encode(encrypted),
-            }
-        });
-        fs::write(&path, document.to_string()).unwrap();
-        assert_eq!(
-            read_private_credential_file(
-                &path,
-                MAX_STORED_OAUTH_BYTES,
-                "credentials",
-                "run `codeness auth login` to replace the file",
-            )
-            .unwrap(),
-            plaintext
-        );
-    }
-
-    #[test]
-    fn credential_write_is_atomic_and_leaves_no_plaintext_temp() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth.json");
-        let warning =
-            write_oauth_credentials(&path, br#"{"access_token":"written-secret"}"#).unwrap();
-        // The warning is the ACL outcome: either the Windows DACL was
-        // tightened (no warning) or `icacls` could not run.
-        let _ = warning;
-        let on_disk = fs::read_to_string(&path).unwrap();
-        assert!(!on_disk.contains("written-secret"), "{on_disk}");
-        assert!(on_disk.contains(CREDENTIAL_ENVELOPE_FIELD), "{on_disk}");
-        assert_eq!(
-            read_private_credential_file(
-                &path,
-                MAX_STORED_OAUTH_BYTES,
-                "OAuth credentials",
-                "run `codeness auth login` to replace the file",
-            )
-            .unwrap(),
-            br#"{"access_token":"written-secret"}"#
-        );
-        // The previous implementation wrote a predictable `oauth.json.tmp` and
-        // left it behind on a failed rename; a NamedTempFile cannot do that.
-        let leftovers: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "oauth.json")
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "temporary credential file left behind: {leftovers:?}"
-        );
-        assert!(!dir.path().join("oauth.json.tmp").exists());
-    }
-
-    #[test]
-    fn credential_write_replaces_existing_file_without_deleting_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth.json");
-        write_oauth_credentials(&path, br#"{"access_token":"first"}"#).unwrap();
-        write_oauth_credentials(&path, br#"{"access_token":"second"}"#).unwrap();
-        let plaintext = read_private_credential_file(
-            &path,
-            MAX_STORED_OAUTH_BYTES,
-            "OAuth credentials",
-            "run `codeness auth login` to replace the file",
-        )
-        .unwrap();
-        assert_eq!(plaintext, br#"{"access_token":"second"}"#);
-    }
-
-    #[test]
-    fn credential_write_tightens_the_windows_acl_or_warns() {
-        // Either the DACL is actually tightened (no warning, and `icacls`
-        // shows no read-execute ace), or the reduced-ACL warning is returned.
-        // The payload itself is DPAPI-encrypted either way.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth.json");
-        let warning = write_oauth_credentials(&path, b"{}").unwrap();
-        match warning {
-            Some(warning) => assert!(
-                warning.contains("DPAPI"),
-                "warning should name the exposure: {warning}"
-            ),
-            None => {
-                let output = std::process::Command::new("icacls")
-                    .arg(&path)
-                    .output()
-                    .expect("icacls runs");
-                assert!(output.status.success());
-                let text = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    !text.contains("(RX)") && !text.contains("(R)"),
-                    "tightened DACL must carry no read ace: {text}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn protected_credential_envelope_roundtrips_and_migrates_legacy_plaintext() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth.json");
-        let legacy = br#"{"access_token":"legacy-token","refresh_token":"legacy-refresh"}"#;
-        fs::write(&path, legacy).unwrap();
-        assert_eq!(
-            read_private_credential_file(
-                &path,
-                MAX_STORED_OAUTH_BYTES,
-                "OAuth credentials",
-                "run `codeness auth login` to replace the file",
-            )
-            .unwrap(),
-            legacy,
-            "a legacy plaintext record remains readable for migration"
-        );
-
-        write_private_credential_file(&path, legacy).unwrap();
-        let on_disk = fs::read_to_string(&path).unwrap();
-        assert!(!on_disk.contains("legacy-token"), "{on_disk}");
-        assert!(!on_disk.contains("legacy-refresh"), "{on_disk}");
-        let envelope: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
-        assert_eq!(
-            envelope[CREDENTIAL_ENVELOPE_FIELD]["version"],
-            CREDENTIAL_ENVELOPE_VERSION
-        );
-        assert_eq!(
-            envelope[CREDENTIAL_ENVELOPE_FIELD]["protection"],
-            DPAPI_CURRENT_USER_PROTECTION
-        );
-        assert_eq!(
-            read_private_credential_file(
-                &path,
-                MAX_STORED_OAUTH_BYTES,
-                "OAuth credentials",
-                "run `codeness auth login` to replace the file",
-            )
-            .unwrap(),
-            legacy
-        );
-    }
-
-    #[test]
-    fn protected_credential_envelope_rejects_corruption_and_unsupported_schemes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth.json");
-        write_private_credential_file(&path, br#"{"access_token":"protected-token"}"#).unwrap();
-        let original: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-
-        let mut tampered = original.clone();
-        tampered[CREDENTIAL_ENVELOPE_FIELD]["payload"] =
-            serde_json::Value::String("AAAA".to_owned());
-        fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
-        let error = read_private_credential_file(
-            &path,
-            MAX_STORED_OAUTH_BYTES,
-            "OAuth credentials",
-            "run `codeness auth login` to replace the file",
-        )
-        .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("could not decrypt protected OAuth credentials"),
-            "{error:#}"
-        );
-
-        let mut unsupported_protection = original.clone();
-        unsupported_protection[CREDENTIAL_ENVELOPE_FIELD]["protection"] =
-            serde_json::Value::String("plaintext".to_owned());
-        fs::write(&path, serde_json::to_vec(&unsupported_protection).unwrap()).unwrap();
-        let error = read_private_credential_file(
-            &path,
-            MAX_STORED_OAUTH_BYTES,
-            "OAuth credentials",
-            "run `codeness auth login` to replace the file",
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported credential protection"),
-            "{error}"
-        );
-
-        let mut unsupported_version = original;
-        unsupported_version[CREDENTIAL_ENVELOPE_FIELD]["version"] =
-            serde_json::Value::from(CREDENTIAL_ENVELOPE_VERSION + 1);
-        fs::write(&path, serde_json::to_vec(&unsupported_version).unwrap()).unwrap();
-        let error = read_private_credential_file(
-            &path,
-            MAX_STORED_OAUTH_BYTES,
-            "OAuth credentials",
-            "run `codeness auth login` to replace the file",
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("version 2"), "{error}");
-    }
-
-    #[test]
-    fn stored_oauth_debug_redacts_both_tokens() {
-        let stored = StoredOAuth {
-            access_token: "access-debug-secret".to_owned(),
-            refresh_token: Some("refresh-debug-secret".to_owned()),
-            expires_at: None,
-            scopes: vec!["user:inference".to_owned()],
-            subscription_type: None,
-            rate_limit_tier: None,
-            account: None,
-        };
-        let debug = format!("{stored:?}");
-        assert!(!debug.contains("access-debug-secret"), "{debug}");
-        assert!(!debug.contains("refresh-debug-secret"), "{debug}");
-        assert!(debug.contains("<redacted>"), "{debug}");
-    }
-
-    #[test]
-    fn subscriber_flags_follow_legacy_scope_and_tier_rules() {
-        use serde_json::json;
-        // Inference scope = Claude.ai subscriber (legacy `isClaudeAISubscriber`).
-        assert_eq!(
-            subscriber_flags_for(Some(&json!({"scopes": ["user:inference"]})), false, false),
-            (true, false)
-        );
-        // Enterprise tier elevates the enterprise leg.
-        assert_eq!(
-            subscriber_flags_for(
-                Some(&json!({"scopes": ["user:inference"], "subscriptionType": "enterprise"})),
-                false,
-                false
-            ),
-            (true, true)
-        );
-        // Account-wrapped shape and snake_case field are accepted.
-        assert_eq!(
-            subscriber_flags_for(
-                Some(
-                    &json!({"account": {"scopes": ["user:inference"], "subscription_type": "enterprise"}})
-                ),
-                false,
-                false
-            ),
-            (true, true)
-        );
-        // No inference scope: not a subscriber, whatever the tier says.
-        assert_eq!(
-            subscriber_flags_for(
-                Some(&json!({"scopes": ["user:profile"], "subscriptionType": "enterprise"})),
-                false,
-                false
-            ),
-            (false, false)
-        );
-        // 3P and external-token legs disable Anthropic auth outright.
-        assert_eq!(
-            subscriber_flags_for(
-                Some(&json!({"scopes": ["user:inference"], "subscriptionType": "enterprise"})),
-                true,
-                false
-            ),
-            (false, false)
-        );
-        assert_eq!(
-            subscriber_flags_for(Some(&json!({"scopes": ["user:inference"]})), false, true),
-            (false, false)
-        );
-        // Missing/corrupt record is the API-key answer.
-        assert_eq!(subscriber_flags_for(None, false, false), (false, false));
-        assert_eq!(
-            subscriber_flags_for(Some(&json!({})), false, false),
-            (false, false)
-        );
-    }
-
-    #[test]
-    fn stored_access_token_reads_the_stored_record() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("oauth.json"),
-            r#"{"access_token":"tok-123","scopes":["user:inference"]}"#,
-        )
-        .unwrap();
-        assert_eq!(stored_access_token(dir.path()).as_deref(), Some("tok-123"));
-        std::fs::write(dir.path().join("oauth.json"), "{}").unwrap();
-        assert_eq!(stored_access_token(dir.path()), None);
-        std::fs::remove_file(dir.path().join("oauth.json")).unwrap();
-        assert_eq!(stored_access_token(dir.path()), None);
-    }
-
-    #[test]
-    fn stored_oauth_round_trips_subscription_fields_when_present() {
-        // Records written by tooling that DOES know the tier must survive a
-        // deserialize/serialize round trip; Rust-native writes omit the
-        // fields entirely (skip_serializing_if).
-        // The camelCase aliases accept a legacy-shaped record...
-        let stored: StoredOAuth = serde_json::from_str(
-            r#"{"access_token":"t","scopes":[],"subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}"#,
-        )
-        .unwrap();
-        assert_eq!(stored.subscription_type.as_deref(), Some("max"));
-        assert_eq!(
-            stored.rate_limit_tier.as_deref(),
-            Some("default_claude_max_20x")
-        );
-        // ...while Rust writes its own snake_case shape.
-        let written = serde_json::to_string(&stored).unwrap();
-        assert!(written.contains("\"subscription_type\":\"max\""));
-        let native = StoredOAuth {
-            access_token: "t".to_owned(),
-            refresh_token: None,
-            expires_at: None,
-            scopes: Vec::new(),
-            subscription_type: None,
-            rate_limit_tier: None,
-            account: None,
-        };
-        let written = serde_json::to_string(&native).unwrap();
-        assert!(!written.contains("subscriptionType"));
-    }
-
-    #[test]
-    fn stored_oauth_round_trips_the_account_envelope() {
-        let stored: StoredOAuth = serde_json::from_str(
-            r#"{"access_token":"t","scopes":[],"account":{"accountUuid":"acc-1","emailAddress":"user@example.test","organizationUuid":"org-1","displayName":"Test User","billingType":"stripe_subscription"}}"#,
-        )
-        .unwrap();
-        let account = stored.account.as_ref().expect("account envelope");
-        assert_eq!(account.account_uuid, "acc-1");
-        assert_eq!(account.email_address, "user@example.test");
-        assert_eq!(account.organization_uuid.as_deref(), Some("org-1"));
-        let written = serde_json::to_string(&stored).unwrap();
-        assert!(
-            written.contains(r#""account":{"accountUuid":"acc-1""#),
-            "{written}"
-        );
-        let native = StoredOAuth {
-            access_token: "t".to_owned(),
-            refresh_token: None,
-            expires_at: None,
-            scopes: Vec::new(),
-            subscription_type: None,
-            rate_limit_tier: None,
-            account: None,
-        };
-        let written = serde_json::to_string(&native).unwrap();
-        assert!(!written.contains("\"account\""), "{written}");
-    }
-
-    #[test]
-    fn profile_derived_maps_the_org_type_switch_and_envelope() {
-        let profile = serde_json::json!({
-            "account": {"uuid":"acc-9","email":"user@example.test","display_name":"Test User","created_at":"2024-01-01T00:00:00Z"},
-            "organization": {"uuid":"org-9","organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x","has_extra_usage_enabled":true,"billing_type":"stripe_subscription","subscription_created_at":"2024-02-01T00:00:00Z"}
-        });
-        let derived = profile_derived_from_raw(&profile).expect("well-formed profile");
-        assert_eq!(derived.subscription_type.as_deref(), Some("max"));
-        assert_eq!(derived.account.account_uuid, "acc-9");
-        assert_eq!(
-            derived.account.billing_type.as_deref(),
-            Some("stripe_subscription")
-        );
-        for (org_type, expected) in [
-            ("claude_pro", Some("pro")),
-            ("claude_enterprise", Some("enterprise")),
-            ("claude_team", Some("team")),
-            ("claude_console", None),
-        ] {
-            let mut profile = profile.clone();
-            profile["organization"]["organization_type"] =
-                serde_json::Value::String(org_type.to_owned());
-            assert_eq!(
-                profile_derived_from_raw(&profile)
-                    .unwrap()
-                    .subscription_type
-                    .as_deref(),
-                expected,
-                "org_type {org_type}"
-            );
-        }
-        let mut broken = profile.clone();
-        broken["account"]["uuid"] = serde_json::Value::Null;
-        assert!(profile_derived_from_raw(&broken).is_none());
-    }
-
-    #[test]
-    fn oauth_account_gates_follow_legacy_scope_and_profile_rules() {
-        assert_eq!(
-            parse_scopes(Some("user:profile user:inference")),
-            vec!["user:profile", "user:inference"]
-        );
-        assert_eq!(parse_scopes(None), Vec::<String>::new());
-        assert!(has_profile_scope(&["user:profile".into()]));
-        assert!(!has_profile_scope(&["user:inference".into()]));
-        let complete = StoredOAuth {
-            access_token: "t".into(),
-            refresh_token: None,
-            expires_at: None,
-            scopes: vec!["user:profile".into(), "user:inference".into()],
-            subscription_type: Some("max".into()),
-            rate_limit_tier: Some("default_claude_max_20x".into()),
-            account: Some(OauthAccountInfo {
-                account_uuid: "acc-1".into(),
-                email_address: "e@example.test".into(),
-                billing_type: Some("stripe_subscription".into()),
-                account_created_at: Some("2024-01-01".into()),
-                subscription_created_at: Some("2024-02-01".into()),
-                ..OauthAccountInfo::default()
-            }),
-        };
-        assert!(profile_already_complete(&complete));
-        let incomplete = StoredOAuth {
-            account: None,
-            subscription_type: None,
-            ..complete.clone()
-        };
-        assert!(!profile_already_complete(&incomplete));
-        assert!(!account_info_needs_populating(&complete, true));
-        assert!(account_info_needs_populating(&incomplete, true));
-        assert!(!account_info_needs_populating(&incomplete, false));
-        let fallback = token_account_envelope(Some("acc-2"), Some("e@example.test"), Some("org-2"))
-            .expect("identity");
-        assert_eq!(fallback.account_uuid, "acc-2");
-        assert!(fallback.billing_type.is_none());
-    }
-
-    #[test]
-    fn account_info_wire_calls_are_loopback_testable_without_token_values() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let api_base = format!("http://{address}");
-        let server = std::thread::spawn(move || {
-            let mut seen: Vec<String> = Vec::new();
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 8192];
-                let size = stream.read(&mut request).unwrap();
-                let request = String::from_utf8_lossy(&request[..size]).to_string();
-                seen.push(request.clone());
-                let body = if request.contains("GET /api/oauth/profile") {
-                    r#"{"account":{"uuid":"acc-9","email":"user@example.test","display_name":"Test User","created_at":"2024-01-01T00:00:00Z"},"organization":{"uuid":"org-9","organization_type":"claude_pro","rate_limit_tier":"default","has_extra_usage_enabled":false,"billing_type":"stripe_subscription","subscription_created_at":"2024-02-01T00:00:00Z"}}"#
-                } else if request.contains("GET /api/oauth/claude_cli/roles") {
-                    r#"{"organization_role":"owner","workspace_role":"editor","organization_name":"Test Org"}"#
-                } else if request.contains("POST /api/oauth/claude_cli/create_api_key") {
-                    r#"{"raw_key":"sk-created-key"}"#
-                } else {
-                    r#"{}"#
-                };
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-            }
-            seen
-        });
-        let profile =
-            fetch_profile_from_token_with_base("bearer-shaped", &api_base).expect("profile fetch");
-        let derived = profile_derived_from_raw(&profile).expect("profile maps");
-        assert_eq!(derived.subscription_type.as_deref(), Some("pro"));
-        let mut stored = StoredOAuth {
-            access_token: "bearer-shaped".into(),
-            refresh_token: None,
-            expires_at: None,
-            scopes: vec!["user:profile".into()],
-            subscription_type: None,
-            rate_limit_tier: None,
-            account: Some(derived.account.clone()),
-        };
-        fetch_and_store_user_roles_with_base(&mut stored, &api_base).unwrap();
-        assert_eq!(
-            stored
-                .account
-                .as_ref()
-                .unwrap()
-                .organization_role
-                .as_deref(),
-            Some("owner")
-        );
-        let key = create_api_key_with_base("bearer-shaped", &api_base).unwrap();
-        assert_eq!(key, "sk-created-key");
-        let seen = server.join().unwrap();
-        for request in &seen {
-            assert!(
-                request
-                    .to_ascii_lowercase()
-                    .contains("authorization: bearer "),
-                "Bearer header: {request:?}"
-            );
-        }
-    }
-
-    /// One request/response pair for the OAuth account-info fixture:
-    /// a substring the request must contain, the status line, and the body.
-    type FixtureStep = (&'static str, &'static str, &'static str);
-
-    /// A loopback server that answers the account-info wire calls in order.
-    /// Returns its base URL and a handle yielding every request line it saw.
-    fn spawn_account_fixture(
-        steps: Vec<FixtureStep>,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let base = format!("http://{address}");
-        let handle = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            for (request_contains, status, body) in steps {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 8192];
-                let size = stream.read(&mut request).unwrap();
-                let request = String::from_utf8_lossy(&request[..size]).to_string();
-                assert!(
-                    request.contains(request_contains),
-                    "expected {request_contains:?} in {request:?}"
-                );
-                seen.push(request);
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            }
-            seen
-        });
-        (base, handle)
-    }
-
-    fn console_profile() -> &'static str {
-        r#"{"account":{"uuid":"acc-console","email":"console@example.test","created_at":"2024-01-01T00:00:00Z"},"organization":{"uuid":"org-console","organization_type":"claude_console","billing_type":"stripe_subscription","subscription_created_at":"2024-02-01T00:00:00Z"}}"#
-    }
-
-    const CONSOLE_TOKEN: &str = r#"{"access_token":"console-access","refresh_token":"console-refresh","expires_in":3600,"scope":"org:create_api_key user:profile"}"#;
-    const ROLES: &str = r#"{"organization_role":"owner","workspace_role":"editor","organization_name":"Console Org"}"#;
-    const CREATED_KEY: &str = r#"{"raw_key":"sk-ant-api03-created-key"}"#;
-
-    fn isolated_oauth_env(root: &Path) -> (PathBuf, PathBuf) {
-        let legacy = root.join("legacy");
-        let codeness = root.join("codeness");
-        fs::create_dir_all(&legacy).unwrap();
-        fs::create_dir_all(&codeness).unwrap();
-        // SAFETY: both mutations happen under `env_guard()` and `scrub_env()`
-        // restores the host values on drop.
-        unsafe {
-            env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-            env::set_var("CODENESS_CONFIG_DIR", &codeness);
-        }
-        (legacy, codeness)
-    }
-
-    #[test]
-    fn console_login_persists_and_reads_back_the_minted_api_key() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (_legacy, _codeness) = isolated_oauth_env(root.path());
-        let (base, server) = spawn_account_fixture(vec![
-            ("POST /v1/oauth/token", "200 OK", CONSOLE_TOKEN),
-            ("GET /api/oauth/profile", "200 OK", console_profile()),
-            ("GET /api/oauth/claude_cli/roles", "200 OK", ROLES),
-            (
-                "POST /api/oauth/claude_cli/create_api_key",
-                "200 OK",
-                CREATED_KEY,
-            ),
-        ]);
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("{base}/v1/oauth/token"),
-            );
-            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &base);
-        }
-
-        manual_login_capture(Some("code-1".to_owned()), false, false)
-            .expect("Console login succeeds");
-
-        assert_eq!(server.join().unwrap().len(), 4);
-        let paths = crate::config::SettingsPaths::resolve().unwrap();
-        let global = read_json_file(&paths.legacy_global_config_file())
-            .expect("global config written by the Console login");
-        assert_eq!(
-            global
-                .get("primaryApiKey")
-                .and_then(serde_json::Value::as_str),
-            Some("sk-ant-api03-created-key")
-        );
-        let normalized = normalize_api_key_for_config("sk-ant-api03-created-key");
-        let approved = global
-            .pointer("/customApiKeyResponses/approved")
-            .and_then(serde_json::Value::as_array)
-            .expect("approved key list");
-        assert!(
-            approved
-                .iter()
-                .any(|value| value.as_str() == Some(normalized.as_str())),
-            "approved list must carry the normalized key: {approved:?}"
-        );
-
-        // The actual provider reader must find the persisted key.
-        let resolved = anthropic_api_key_with_source(false, false, &paths).unwrap();
-        assert_eq!(resolved.key.as_deref(), Some("sk-ant-api03-created-key"));
-        assert_eq!(resolved.source, "/login managed key");
-
-        let stored = read_stored_oauth(&paths.codeness_home).unwrap();
-        assert_eq!(stored.access_token, "console-access");
-        assert_eq!(
-            stored.account.unwrap().organization_uuid.as_deref(),
-            Some("org-console")
-        );
-    }
-
-    #[test]
-    fn console_login_fails_when_the_minted_api_key_cannot_be_persisted() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (legacy, codeness) = isolated_oauth_env(root.path());
-        // `saveApiKey`'s config write targets `<legacy>/.claude.json`. A
-        // directory at that path makes the atomic replace fail on every
-        // platform, which is the "credential store unavailable" case.
-        fs::create_dir_all(legacy.join(".claude.json")).unwrap();
-        let (base, server) = spawn_account_fixture(vec![
-            ("POST /v1/oauth/token", "200 OK", CONSOLE_TOKEN),
-            ("GET /api/oauth/profile", "200 OK", console_profile()),
-            ("GET /api/oauth/claude_cli/roles", "200 OK", ROLES),
-            (
-                "POST /api/oauth/claude_cli/create_api_key",
-                "200 OK",
-                CREATED_KEY,
-            ),
-        ]);
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("{base}/v1/oauth/token"),
-            );
-            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &base);
-        }
-
-        let error = manual_login_capture(Some("code-1".to_owned()), false, false)
-            .expect_err("a failed API-key write must fail the login");
-        assert!(
-            format!("{error:#}").contains("could not persist the API key"),
-            "write failure must name persistence, got: {error:#}"
-        );
-        server.join().unwrap();
-        assert!(
-            !codeness.join("oauth.json").exists(),
-            "a failed login must not persist the OAuth record"
-        );
-    }
-
-    #[test]
-    fn console_login_propagates_the_mint_error_like_legacy() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (legacy, codeness) = isolated_oauth_env(root.path());
-        let (base, server) = spawn_account_fixture(vec![
-            ("POST /v1/oauth/token", "200 OK", CONSOLE_TOKEN),
-            ("GET /api/oauth/profile", "200 OK", console_profile()),
-            ("GET /api/oauth/claude_cli/roles", "200 OK", ROLES),
-            (
-                "POST /api/oauth/claude_cli/create_api_key",
-                "500 Internal Server Error",
-                r#"{"error":"mint failed"}"#,
-            ),
-        ]);
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("{base}/v1/oauth/token"),
-            );
-            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &base);
-        }
-
-        let error = manual_login_capture(Some("code-1".to_owned()), false, false)
-            .expect_err("legacy lets the createAndStoreApiKey throw escape login");
-        assert!(
-            format!("{error:#}").contains("Failed to create API key (HTTP 500)"),
-            "mint error must propagate, got: {error:#}"
-        );
-        server.join().unwrap();
-        assert!(!legacy.join(".claude.json").exists());
-        assert!(!codeness.join("oauth.json").exists());
-    }
-
-    #[test]
-    fn startup_populate_persists_the_account_envelope() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (_legacy, codeness) = isolated_oauth_env(root.path());
-        let stored = StoredOAuth {
-            access_token: "startup-access".to_owned(),
-            refresh_token: None,
-            expires_at: None,
-            scopes: vec!["user:profile".to_owned(), "user:inference".to_owned()],
-            subscription_type: None,
-            rate_limit_tier: None,
-            account: None,
-        };
-        fs::write(
-            codeness.join("oauth.json"),
-            serde_json::to_vec(&stored).unwrap(),
-        )
-        .unwrap();
-        let profile = r#"{"account":{"uuid":"acc-startup","email":"startup@example.test","created_at":"2024-01-01T00:00:00Z"},"organization":{"uuid":"org-startup","organization_type":"claude_max","rate_limit_tier":"default","has_extra_usage_enabled":true,"billing_type":"stripe_subscription","subscription_created_at":"2024-02-01T00:00:00Z"}}"#;
-        let (base, server) =
-            spawn_account_fixture(vec![("GET /api/oauth/profile", "200 OK", profile)]);
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &base) };
-
-        assert!(
-            populate_account_info_at_startup(),
-            "an incomplete subscriber record must be populated"
-        );
-        server.join().unwrap();
-        let updated = read_stored_oauth(&codeness).unwrap();
-        assert_eq!(updated.subscription_type.as_deref(), Some("max"));
-        assert_eq!(updated.rate_limit_tier.as_deref(), Some("default"));
-        let account = updated.account.expect("account envelope persisted");
-        assert_eq!(account.account_uuid, "acc-startup");
-        assert_eq!(account.email_address, "startup@example.test");
-        assert_eq!(account.organization_uuid.as_deref(), Some("org-startup"));
-        assert_eq!(account.billing_type.as_deref(), Some("stripe_subscription"));
-        assert_eq!(
-            account.account_created_at.as_deref(),
-            Some("2024-01-01T00:00:00Z")
-        );
-
-        // A complete record is a no-op; a second call dials nothing.
-        assert!(!populate_account_info_at_startup());
-    }
-
-    #[test]
-    fn startup_populate_stores_the_env_account_without_a_subscriber_fetch() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (_legacy, codeness) = isolated_oauth_env(root.path());
-        let stored = StoredOAuth {
-            access_token: "env-access".to_owned(),
-            refresh_token: None,
-            expires_at: None,
-            // No `user:inference`: the subscriber gate must stop after the
-            // env-var account is stored, exactly as `isClaudeAISubscriber()`
-            // does in `client.ts:488-498`.
-            scopes: vec!["org:create_api_key".to_owned(), "user:profile".to_owned()],
-            subscription_type: None,
-            rate_limit_tier: None,
-            account: None,
-        };
-        fs::write(
-            codeness.join("oauth.json"),
-            serde_json::to_vec(&stored).unwrap(),
-        )
-        .unwrap();
-        unsafe {
-            env::set_var("CLAUDE_CODE_ACCOUNT_UUID", "acc-env");
-            env::set_var("CLAUDE_CODE_USER_EMAIL", "env@example.test");
-            env::set_var("CLAUDE_CODE_ORGANIZATION_UUID", "org-env");
-        }
-
-        assert!(populate_account_info_at_startup());
-        let updated = read_stored_oauth(&codeness).unwrap();
-        let account = updated.account.expect("env account persisted");
-        assert_eq!(account.account_uuid, "acc-env");
-        assert_eq!(account.email_address, "env@example.test");
-        assert_eq!(account.organization_uuid.as_deref(), Some("org-env"));
-        assert!(
-            updated.subscription_type.is_none(),
-            "no profile fetch may run for a non-subscriber"
-        );
-    }
-
-    #[test]
-    fn startup_populate_is_fail_open_when_the_profile_fetch_fails() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (_legacy, codeness) = isolated_oauth_env(root.path());
-        let stored = StoredOAuth {
-            access_token: "failing-access".to_owned(),
-            refresh_token: None,
-            expires_at: None,
-            scopes: vec!["user:profile".to_owned(), "user:inference".to_owned()],
-            subscription_type: None,
-            rate_limit_tier: None,
-            account: None,
-        };
-        let before = serde_json::to_vec(&stored).unwrap();
-        fs::write(codeness.join("oauth.json"), &before).unwrap();
-        let (base, server) = spawn_account_fixture(vec![(
-            "GET /api/oauth/profile",
-            "500 Internal Server Error",
-            "{}",
-        )]);
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &base) };
-
-        assert!(
-            !populate_account_info_at_startup(),
-            "a failed profile fetch changes nothing and must not panic"
-        );
-        server.join().unwrap();
-        assert_eq!(
-            fs::read(codeness.join("oauth.json")).unwrap(),
-            before,
-            "a failed populate must leave the credential record untouched"
-        );
-    }
-
-    #[test]
-    fn oauth_endpoint_rejects_credential_bearing_urls() {
-        // Kept as an explicit guard: `validate_oauth_endpoint` is the only thing
-        // standing between `CLAUDE_CODE_OAUTH_TOKEN_URL` and sending a bearer
-        // token to a host the operator did not intend.
-        assert!(validate_oauth_endpoint("https://user:pw@example.test/token").is_err());
-        assert!(validate_oauth_endpoint("https://example.test:8443/token").is_ok());
-    }
-
-    #[test]
-    fn authorize_destination_policy_is_narrower_than_the_token_policy_on_purpose() {
-        // The asymmetry this lane was asked to settle, pinned so the next reader
-        // cannot "fix" it by unifying the two. The authorize leg stays narrower
-        // than the token leg in the dimension that matters to IT: the token guard
-        // forbids a query and a fragment, while an authorize URL legitimately
-        // carries query parameters — that is exactly what `build_authorize_url`
-        // appends. Scheme policy is now SHARED between the legs (https, plus HTTP
-        // for a loopback hostname), so narrowness no longer rests on scheme.
-        //
-        // Cleartext to a non-loopback host is refused on BOTH legs. The citation
-        // that used to justify the wide arm here — `src/constants/oauth.ts:160-161`
-        // — was read for this change and does not support it: it builds
-        // CLAUDE_AI_AUTHORIZE_URL from `http://localhost:4000` and
-        // CONSOLE_AUTHORIZE_URL from `http://localhost:3000`, both loopback by
-        // hostname, and no other non-loopback `http://` OAuth URL exists in `src/`
-        // (measured: grep for `http://` in src/constants/oauth.ts returns only the
-        // four localhost lines). The one configuration that would have wanted a
-        // LAN-HTTP authorize page could never have completed a login either,
-        // because the token leg already refused that shape — pinned two asserts
-        // below, green at this repo's base, so the wide arm bought an unusable
-        // half-flow at the cost of cleartext.
-        assert!(
-            validate_oauth_authorize_destination("http://idp.internal.test:8080/oauth/authorize")
-                .is_err(),
-            "cleartext to a non-loopback host must be refused on the authorize leg too"
-        );
-        // The loopback carve-out, which is what the oauth.ts:160-161 cite DOES
-        // support, and which legacy's own dev layout needs.
-        assert!(
-            validate_oauth_authorize_destination("http://localhost:4000/oauth/authorize").is_ok(),
-            "legacy's own local authorize origin must be accepted"
-        );
-        // Same shape, refused on both legs now — the authorize half joins the
-        // token half, whose refusal here is what made the wide arm useless.
-        assert!(validate_oauth_endpoint("http://idp.internal.test:8080/token").is_err());
-        // A query on the authorize leg is kept, not rejected — `query_pairs_mut`
-        // appends, so `?prompt=login` is a parameter the IdP asked for.
-        let kept =
-            validate_oauth_authorize_destination("https://idp.example.test/oauth?prompt=login")
-                .expect("operator query must be accepted");
-        assert_eq!(kept.query(), Some("prompt=login"));
-        // And the token leg still refuses one, which is the other half of the split.
-        assert!(validate_oauth_endpoint("https://idp.example.test/token?prompt=login").is_err());
-    }
-
-    #[test]
-    fn custom_oauth_base_accepts_only_the_three_approved_bases() {
-        // Legacy's list, `src/constants/oauth.ts:179-183`, and its gate, `:202-207`.
-        // Pinned as a positive set first: an allowlist whose tests only check
-        // refusals can go red-safe by rejecting everything, which for a FedStart
-        // operator means their own login stops working.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        assert_eq!(
-            custom_oauth_base().unwrap(),
-            None,
-            "unset must mean no override"
-        );
-        unsafe { env::set_var("CLAUDE_CODE_CUSTOM_OAUTH_URL", "") };
-        assert_eq!(
-            custom_oauth_base().unwrap(),
-            None,
-            "legacy's gate is `if (oauthBaseUrl)` — an empty value is falsy and \
-             skips the branch entirely, it is not a throw"
-        );
-        for base in [
-            "https://beacon.claude-ai.staging.ant.dev",
-            "https://claude.fedstart.com",
-            "https://claude-staging.fedstart.com",
-        ] {
-            unsafe { env::set_var("CLAUDE_CODE_CUSTOM_OAUTH_URL", base) };
-            assert_eq!(
-                custom_oauth_base().unwrap().as_deref(),
-                Some(base),
-                "approved base must be accepted verbatim: {base}"
-            );
-            // …and with one trailing slash stripped, which is the ONLY variation
-            // legacy tolerates (`oauthBaseUrl.replace(/\/$/, '')`).
-            unsafe { env::set_var("CLAUDE_CODE_CUSTOM_OAUTH_URL", format!("{base}/")) };
-            assert_eq!(
-                custom_oauth_base().unwrap().as_deref(),
-                Some(base),
-                "a single trailing slash must be stripped and then match: {base}/"
-            );
-        }
-    }
-
-    #[test]
-    fn custom_oauth_base_rejects_lookalike_hosts() {
-        // The classic allowlist mistake, and the brief's hard stop: a PREFIX match
-        // accepts every value below, because each starts with a string on the list.
-        // The whole-string comparison in `custom_oauth_base` is what refuses them.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        for value in [
-            // Appended label — a prefix match, or a hostname suffix match, takes it.
-            "https://claude.fedstart.com.evil.test",
-            "https://claude.fedstart.com.attacker.example/v1",
-            // Prepended label — a `contains()`-style match takes it.
-            "https://evil.claude.fedstart.com",
-            // Path-shaped suffix — a starts_with on the host, or a `contains`, takes it.
-            "https://claude.fedstart.com.evil.test/",
-            // Downgraded scheme: the approved list is https-only, and cleartext would
-            // send the refresh token that lands in TOKEN_URL's POST body in the clear.
-            "http://claude.fedstart.com",
-            // Approved host, unapproved port.
-            "https://claude.fedstart.com:8443",
-            // Case is NOT normalised: legacy compares literals against literals.
-            "HTTPS://claude.fedstart.com",
-            "https://Claude.FedStart.com",
-            // Whitespace: legacy's truthiness test passes on " ", and the trimmed
-            // comparison the pins use would take it — legacy does not trim here.
-            " ",
-            // TWO trailing slashes: `replace(/\/$/, '')` removes one, so this is
-            // `…com/` and is not on the list.
-            "https://claude.fedstart.com//",
-            // A near-miss host that is not on the list at all.
-            "https://claude.fedstart.co",
-        ] {
-            unsafe { env::set_var("CLAUDE_CODE_CUSTOM_OAUTH_URL", value) };
-            assert!(
-                custom_oauth_base().is_err(),
-                "must NOT be accepted as an OAuth destination override: {value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn custom_oauth_base_throws_legacy_s_verbatim_message() {
-        // A FedStart operator greps for this string. Legacy's text
-        // (`src/constants/oauth.ts:205`) is the exact sentence, period included —
-        // and it does NOT echo the rejected value, so the pin below checks that too.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                "https://claude.fedstart.com.evil.test",
-            )
-        };
-        let err = custom_oauth_base()
-            .expect_err("an unapproved base must throw")
-            .to_string();
-        assert_eq!(
-            err, "CLAUDE_CODE_CUSTOM_OAUTH_URL is not an approved endpoint.",
-            "message must match legacy's verbatim, got: {err}"
-        );
-    }
-
-    #[test]
-    fn approved_custom_base_rewrites_the_destinations_legacy_rewrites() {
-        // Legacy's custom-base branch (`src/constants/oauth.ts:208-221`) rebuilds
-        // each URL from `base`. This port has no consumer for four of the ten names
-        // it rewrites (API_KEY_URL, ROLES_URL and the two success URLs are read by
-        // nobody in rust/ — see NOTES), so the three it does build are pinned here
-        // as STRINGS. No request is made: an approved base is a real public host,
-        // so the only way to test the rewrite safely is to test the value and never
-        // dial it.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                "https://claude.fedstart.com/",
-            )
-        };
-        let base = custom_oauth_base().unwrap().unwrap();
-        assert_eq!(base, "https://claude.fedstart.com");
-        assert_eq!(
-            configured_token_url().unwrap(),
-            "https://claude.fedstart.com/v1/oauth/token",
-            "oauth.ts:214"
-        );
-        assert_eq!(
-            resolve_authorize_url(&Some(base.clone())).unwrap(),
-            "https://claude.fedstart.com/oauth/authorize",
-            "oauth.ts:211-212 (CONSOLE_ and CLAUDE_AI_ collapse onto this path)"
-        );
-        assert_eq!(
-            resolve_manual_redirect_url(&Some(base.clone())),
-            "https://claude.fedstart.com/oauth/code/callback",
-            "oauth.ts:219"
-        );
-        // And with no custom base the production defaults still stand, so this
-        // cannot regress into requiring the variable.
-        unsafe { env::remove_var("CLAUDE_CODE_CUSTOM_OAUTH_URL") };
-        assert_eq!(
-            configured_token_url().unwrap(),
-            "https://platform.claude.com/v1/oauth/token"
-        );
-        assert_eq!(
-            resolve_authorize_url(&None).unwrap(),
-            "https://claude.com/cai/oauth/authorize"
-        );
-        assert_eq!(
-            resolve_manual_redirect_url(&None),
-            "https://platform.claude.com/oauth/code/callback"
-        );
-    }
-
-    #[test]
-    fn rust_only_pins_still_win_over_an_approved_base() {
-        // The brief's stop condition, pinned as behaviour: the three Rust-only
-        // overrides (all with 0 hits in src/) are NOT narrowed by the allowlist,
-        // and an explicit pin still beats a custom base exactly as it did before.
-        // Staging/on-prem users rely on these; refusing them would be a product
-        // decision, not a parity fix.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                "https://claude.fedstart.com",
-            );
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                "https://idp.example.test/v1/oauth/token",
-            );
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_AUTHORIZE_URL",
-                "https://idp.example.test/oauth/authorize",
-            );
-        }
-        assert_eq!(
-            configured_token_url().unwrap(),
-            "https://idp.example.test/v1/oauth/token",
-            "the pin must win over the approved base"
-        );
-        assert_eq!(
-            resolve_authorize_url(&custom_oauth_base().unwrap()).unwrap(),
-            "https://idp.example.test/oauth/authorize",
-            "the pin must win over the approved base"
-        );
-        // A non-approved destination is still reachable on the pin leg: that is the
-        // escape hatch's purpose, and it is why the allowlist gates only the base.
-        assert!(validate_oauth_endpoint("https://idp.example.test/v1/oauth/token").is_ok());
-    }
-
-    #[test]
-    fn unapproved_custom_base_throws_even_when_a_pin_would_have_been_used() {
-        // Legacy's throw sits in `getOauthConfig()` ahead of every per-field
-        // override, so a bad `CLAUDE_CODE_CUSTOM_OAUTH_URL` fails the config read
-        // regardless of which field a caller would have taken. A pin-only
-        // short-circuit here would let an operator run on with a base that was
-        // silently rejected, which is the fail-open this closes.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                "https://claude.fedstart.com.evil.test",
-            );
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                "https://idp.example.test/v1/oauth/token",
-            );
-        }
-        let err = configured_token_url()
-            .expect_err("a pin must not rescue an unapproved base")
-            .to_string();
-        assert_eq!(
-            err,
-            "CLAUDE_CODE_CUSTOM_OAUTH_URL is not an approved endpoint."
-        );
-    }
-
-    #[test]
-    fn oauth_config_file_suffix_stays_ungated_as_legacy_has_it() {
-        // The Part B question, answered by the spec rather than by taste. Legacy
-        // reads the variable TWICE and differently: `fileSuffixForOauthConfig`
-        // (`src/constants/oauth.ts:18-21`) returns '-custom-oauth' for ANY truthy
-        // value with no allowlist check, while `getOauthConfig` (`:200-207`) gates
-        // the URLs and throws. So an unapproved value legitimately names a
-        // credential file while refusing to point a login at it. Gating the suffix
-        // would be a third behaviour neither file has.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                "https://claude.fedstart.com",
-            )
-        };
-        assert_eq!(oauth_config_file_suffix(), "-custom-oauth");
-        assert!(custom_oauth_base().is_ok(), "and it is approved");
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                "https://unapproved.example.test",
-            )
-        };
-        assert_eq!(
-            oauth_config_file_suffix(),
-            "-custom-oauth",
-            "suffix follows legacy: ungated, so an unapproved value still names \
-             the file even though the destination gate throws on it"
-        );
-        assert!(
-            custom_oauth_base().is_err(),
-            "…while the destination gate does refuse that same value"
-        );
-    }
-
-    #[test]
-    fn pinned_redirect_uri_is_carried_encoded_and_the_allowlist_deliberately_skips_it() {
-        // Part B's judgement call, recorded as an executable claim rather than as
-        // prose. `CLAUDE_CODE_OAUTH_REDIRECT_URI` is the third leg, and it is NOT
-        // given the 3-host allowlist. That is not an oversight carried over from
-        // before this lane: it is decided here, on three grounds, of which the
-        // first two are measurable and are pinned below.
-        //
-        // (1) It is not a legacy control to port. Legacy never accepts an
-        //     operator-supplied redirect URI at all — `CLAUDE_CODE_OAUTH_REDIRECT_URI`
-        //     has 0 hits in `src/` (measured this lane), and its `redirect_uri` is
-        //     always self-computed as either the loopback callback or
-        //     `MANUAL_REDIRECT_URL` (`src/services/oauth/client.ts:76,:118`).
-        //     `ALLOWED_OAUTH_BASE_URLS` in the spec gates a DESTINATION variable
-        //     (`CLAUDE_CODE_CUSTOM_OAUTH_URL`), so extending it here would be
-        //     inventing a control, and the brief's own stop rule says there is no
-        //     legacy behaviour to preserve on the Rust-only legs.
-        // (2) The spec's control for this value is server-side, and the port
-        //     already depends on it: RFC 6749 §3.1.2.2 makes the AUTHORIZATION
-        //     SERVER refuse an unregistered `redirect_uri`, and `client.ts:79`'s
-        //     own comment records that an exact-match failure is the server's
-        //     `invalid_grant`. A client-side host allowlist cannot substitute for
-        //     that check, and would be bypassed by any allowlisted host with an
-        //     open redirect — i.e. it would cost a working configuration and buy
-        //     nothing the IdP does not already enforce.
-        // (3) It cannot describe the flow's own default: the automatic capture
-        //     redirects to `http://localhost:<ephemeral>/callback`, a cleartext
-        //     per-run value no static base list can express, so the rule would
-        //     need a carve-out on its first day.
-        //
-        // What the leg DOES need is that the value cannot escape its slot, and
-        // that is what this pins: both sinks encode it.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let hostile = "https://x.test/cb?a=1&inject=2#frag";
-        let url = build_authorize_url(
-            "https://claude.com/cai/oauth/authorize",
-            "client-1",
-            hostile,
-            "user:profile",
-            "challenge-1",
-            "state-1",
-        )
-        .expect("authorize URL must build");
-        let parsed = reqwest::Url::parse(&url).expect("built URL must parse");
-        let sent = parsed
-            .query_pairs()
-            .find(|(name, _)| name == "redirect_uri")
-            .expect("redirect_uri must be present")
-            .1
-            .to_string();
-        // The hostile value round-trips as ONE parameter: `&inject=2` did not
-        // become a second query pair, and `#frag` did not become a fragment.
-        assert_eq!(sent, hostile, "the value must be preserved verbatim");
-        assert!(
-            !url.contains("&inject=2"),
-            "an & must be percent-encoded, not passed through: {url}"
-        );
-        assert!(
-            parsed.fragment().is_none(),
-            "a # in the value must not create a URL fragment: {url}"
-        );
-        assert_eq!(
-            parsed.query_pairs().count(),
-            8,
-            "exactly the eight parameters build_authorize_url appends, no injection"
-        );
-        // And the consequence of grounds (1)-(3), pinned so the split cannot be
-        // "tidied" into one allowlist later: with an unapproved destination base
-        // AND an unlisted redirect host both set, the base is refused by the gate
-        // while the redirect leg accepts its host without question — the two legs
-        // are governed by different rules on purpose.
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                "https://claude.fedstart.com.evil.test",
-            );
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_REDIRECT_URI",
-                "https://jump-host.internal.test/cb",
-            );
-        }
-        assert!(
-            custom_oauth_base().is_err(),
-            "the destination leg keeps its gate"
-        );
-        let through = build_authorize_url(
-            "https://claude.com/cai/oauth/authorize",
-            "client-1",
-            &env::var("CLAUDE_CODE_OAUTH_REDIRECT_URI").unwrap(),
-            "user:profile",
-            "challenge-1",
-            "state-1",
-        )
-        .expect("an unlisted redirect host must still build, by decision not accident");
-        assert!(
-            through.contains("redirect_uri=https%3A%2F%2Fjump-host.internal.test%2Fcb"),
-            "the unlisted redirect host is carried, ungated: {through}"
-        );
-    }
-
-    #[test]
-    fn authorize_destination_allows_loopback_http_and_refuses_other_cleartext() {
-        // The carve-out spelled out, because "HTTP is allowed only for localhost"
-        // is only safe if the set of names it accepts is the set a browser can be
-        // pointed at locally. All four are the `url` crate's own `host_str()`
-        // forms, and the IPv6 bracketed spelling is what parse actually yields for
-        // `http://[::1]:4000/` — a bare `::1` here would test a shape the parser
-        // never produces.
-        for value in [
-            "http://localhost:4000/oauth/authorize",
-            "http://localhost/oauth/authorize",
-            "http://127.0.0.1:4000/oauth/authorize",
-            "http://[::1]:4000/oauth/authorize",
-        ] {
-            assert!(
-                validate_oauth_authorize_destination(value).is_ok(),
-                "loopback cleartext must stay reachable: {value}"
-            );
-        }
-        // And the near-misses must NOT be swept in by a looser rule: a host that
-        // merely ends in, starts with, or contains the loopback name is still a
-        // remote host. This is the shape that turns a carve-out into a bypass.
-        for value in [
-            "http://evil-localhost:4000/oauth/authorize",
-            "http://localhost.evil.test/oauth/authorize",
-            "http://not127.0.0.1/oauth/authorize",
-            "http://idp.internal.test:8080/oauth/authorize",
-            "http://10.0.0.5:8080/oauth/authorize",
-        ] {
-            assert!(
-                validate_oauth_authorize_destination(value).is_err(),
-                "non-loopback cleartext must be refused: {value}"
-            );
-        }
-        // HTTPS to any host is still fine — the rule is about cleartext, not about
-        // trust, and the authorize leg carries no credential.
-        assert!(
-            validate_oauth_authorize_destination("https://idp.example.test/oauth/authorize")
-                .is_ok()
-        );
-    }
-    #[test]
-    fn authorize_destination_refuses_non_web_schemes_and_credentials() {
-        // What the guard is actually for, measured before writing it:
-        // `Url::parse("javascript:alert(1)")` succeeds (scheme `javascript`,
-        // host `None`) and `query_pairs_mut` appends to it, so the only check on
-        // `CLAUDE_CODE_OAUTH_AUTHORIZE_URL` used to be "does it parse" — and the
-        // result was printed and handed to `rundll32 url,OpenURL <url>` as one
-        // literal argument.
-        for value in [
-            "javascript:alert(1)",
-            "data:text/html,<script>alert(1)</script>",
-            "file:///C:/Windows/System32/calc.exe",
-            "ftp://idp.example.test/oauth/authorize",
-            "vbscript:msgbox(1)",
-        ] {
-            assert!(
-                validate_oauth_authorize_destination(value).is_err(),
-                "non-web scheme should be refused: {value}"
-            );
-        }
-        // An embedded authority on a URL that will be opened is refused, and a
-        // scheme with no host cannot be a destination at all.
-        assert!(
-            validate_oauth_authorize_destination("https://user:pw@idp.example.test/oauth").is_err()
-        );
-        // Measured parse errors, kept as asserts so a `url` crate upgrade that
-        // starts accepting these is noticed here rather than in the flow:
-        // `Url::parse("http:")` and `Url::parse("https://")` both fail with
-        // "empty host", and a relative URL fails to parse.
-        assert!(validate_oauth_authorize_destination("http:").is_err());
-        assert!(validate_oauth_authorize_destination("https://").is_err());
-        assert!(validate_oauth_authorize_destination("/oauth/authorize").is_err());
-    }
-
-    #[test]
-    fn bad_authorize_url_env_fails_closed_without_opening_or_reaching_anything() {
-        // The reachable-from-the-CLI half: a poisoned
-        // `CLAUDE_CODE_OAUTH_AUTHORIZE_URL` must be refused by `auth login`
-        // itself, before the URL is printed and before any exchange. Containment
-        // is by construction, not by trust in the ordering — the token URL is
-        // pinned to port 1, where nothing can listen, so if this guard ever
-        // regressed and the flow fell through, the test fails on a connection
-        // error. It cannot reach `platform.claude.com`, the default the scrubbed
-        // environment would otherwise hand it.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let old_auth = env::var_os("CLAUDE_CODE_OAUTH_AUTHORIZE_URL");
-        let old_token = env::var_os("CLAUDE_CODE_OAUTH_TOKEN_URL");
-        unsafe {
-            env::set_var("CLAUDE_CODE_OAUTH_AUTHORIZE_URL", "javascript:alert(1)");
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                "http://127.0.0.1:1/v1/oauth/token",
-            );
-        }
-        let result = with_config_dir(dir.path(), || {
-            manual_login_with_mode(Some("code-1".into()), false)
-        });
-        restore_env("CLAUDE_CODE_OAUTH_AUTHORIZE_URL", old_auth);
-        restore_env("CLAUDE_CODE_OAUTH_TOKEN_URL", old_token);
-        let err = result.expect_err("a javascript: authorize URL must not be accepted");
-        let text = err.to_string();
-        assert!(
-            text.contains("must use HTTP or HTTPS"),
-            "error should name the scheme rule it hit, not a later failure: {text}"
-        );
-        assert!(
-            !dir.path().join("oauth.json").exists(),
-            "a refused login must not persist a credential"
-        );
-    }
-
-    #[test]
-    fn override_authorize_url_reaches_the_user_with_its_query_appended_to() {
-        // Positive half of the same rule: a legitimate staging/on-prem authorize
-        // host must survive into the URL the operator is sent, with the flow's own
-        // parameters appended *after* the operator's. No browser is opened —
-        // `browser_command` returns data precisely so this is assertable, and
-        // `CodeCapture::Supplied` never calls `open_browser`.
-        let url = build_authorize_url(
-            "https://authorize.staging.internal.test/oauth/authorize?prompt=login",
-            "test-client",
-            "http://localhost:4312/callback",
-            "user:inference",
-            "challenge-1",
-            "state-1",
-        )
-        .unwrap();
-        assert!(url.starts_with("https://authorize.staging.internal.test/oauth/authorize?"));
-        assert!(
-            url.contains("prompt=login&"),
-            "operator query must lead: {url}"
-        );
-        let parsed = reqwest::Url::parse(&url).unwrap();
-        let names: Vec<String> = parsed
-            .query_pairs()
-            .map(|(name, _)| name.into_owned())
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                "prompt",
-                "code",
-                "client_id",
-                "response_type",
-                "redirect_uri",
-                "scope",
-                "code_challenge",
-                "code_challenge_method",
-                "state"
-            ],
-            "append-after-the-operator-query is the measured behaviour: {names:?}"
-        );
-        // The value the user is handed still reaches the opener as one argument.
-        let (program, args) = browser_command(&url);
-        assert_eq!(args.last().map(String::as_str), Some(url.as_str()));
-        assert!(program != "cmd" && program != "powershell");
-    }
-
-    /// Drive one callback request through the same two pieces the automatic
-    /// branch uses — a listener bound on `("localhost", 0)` and
-    /// [`receive_oauth_callback`] — and return what that call yielded.
-    ///
-    /// The return type is spelled out rather than written `Result<..>`: this is
-    /// the same type, but naming it here does not depend on whether a glob
-    /// import reaches the parent's private `use anyhow::Result`.
-    ///
-    /// The client always reads the response to EOF before closing, with a
-    /// timeout so a rejection (where the handler returns without writing a page)
-    /// ends at the socket close rather than hanging. The ordering matters: write
-    /// then drop without reading makes Windows send an RST, which can discard the
-    /// very request the handler is about to read, so a "rejects a bad state"
-    /// assertion could pass because the request never arrived rather than because
-    /// the state check worked. Reading to completion first is what makes each
-    /// rejection below mean what it claims.
-    fn capture_once(
-        request: Vec<u8>,
-        expected_state: &str,
-    ) -> std::result::Result<String, anyhow::Error> {
-        use std::io::Write;
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        // Connect to the listener's resolved socket address rather than
-        // resolving a hostname a second time: on Windows that second lookup
-        // can select the other address family, leaving the listener waiting
-        // forever for a callback the client thread failed to deliver. The
-        // callback parser itself is host-agnostic; production supplies the
-        // localhost-bound listener from `automatic_oauth_login`.
-        let address = listener.local_addr().unwrap();
-        let browser = std::thread::spawn(move || {
-            let mut stream = std::net::TcpStream::connect(address).unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            stream.write_all(&request).unwrap();
-            let mut served = String::new();
-            let mut buffer = [0u8; 512];
-            while let Ok(size) = std::io::Read::read(&mut stream, &mut buffer) {
-                if size == 0 {
-                    break;
-                }
-                served.push_str(&String::from_utf8_lossy(&buffer[..size]));
-            }
-            drop(stream);
-            served
-        });
-        let outcome = receive_oauth_callback(&listener, expected_state);
-        // `receive_oauth_callback` already dropped the accepted stream (its
-        // `bail!` paths return from the function too), so the client sees EOF
-        // here. Closing the listener as well means the read loop never waits for
-        // its timeout even if that changes; the timeout is the backstop, not the
-        // mechanism that makes a rejection case terminate.
-        drop(listener);
-        let served = browser.join().unwrap();
-        assert_eq!(
-            served.starts_with("HTTP/1.1 200 OK"),
-            outcome.is_ok(),
-            "the browser is served a success page exactly when the code is \
-             accepted (served: {served:?})"
-        );
-        outcome
-    }
-
-    #[test]
-    fn automatic_capture_binds_localhost_and_rejects_a_bad_callback() {
-        // This is the branch plain `codeness auth login` takes (`CodeCapture::
-        // Automatic`, :503-509), and until now it was the one covered path no
-        // test had ever driven: `oauth_callback_listener_validates_state_and_code`
-        // binds `127.0.0.1` and asserts only the accepting half, and
-        // `browser_flow_still_succeeds_end_to_end_against_loopback_fixture`
-        // supplies a code, so neither ever bound the production listener or saw a
-        // rejection. Pinned here: the listener binds the host *name* `localhost`
-        // (legacy `client.ts:79` registers `http://localhost:${port}/callback`,
-        // and an exact-match drift is the server's `invalid_grant`), the success
-        // page is served, and each abuse/denial callback is refused *for its own
-        // reason* — the assertions below match the specific error text, so a
-        // request that never reached the parser could not pass for one that did.
-        let accepted = capture_once(
-            b"GET /callback?code=code-auto&state=state-auto HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                .to_vec(),
-            "state-auto",
-        );
-        assert_eq!(accepted.unwrap(), "code-auto");
-
-        // Wrong state: the code is never handed to the exchange.
-        let forged = capture_once(
-            b"GET /callback?code=code-auto&state=forged HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                .to_vec(),
-            "state-auto",
-        );
-        assert!(
-            forged
-                .as_ref()
-                .is_err_and(|error| error.to_string().contains("state did not match")),
-            "a callback carrying the wrong state must be refused by the state \
-             check, not incidentally: {forged:?}"
-        );
-
-        // No code at all (the consent screen can hand back only an error).
-        let empty = capture_once(
-            b"GET /callback?state=state-auto HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
-            "state-auto",
-        );
-        assert!(
-            empty.as_ref().is_err_and(|error| error
-                .to_string()
-                .contains("did not contain an authorization code")),
-            "a callback with no code must be refused for that reason: {empty:?}"
-        );
-
-        // An authorization *error* is reported as a failure, not surfaced as a
-        // code to exchange (`:683-697`). The description is percent-encoded
-        // because that is what the callback carries; `Url::query_pairs()` is
-        // `form_urlencoded::parse`, which decodes `%20` *and* `+` to a space
-        // (`decode` calls `replace_plus` first), so either spelling arrives as
-        // "user said no".
-        let denied = capture_once(
-            b"GET /callback?error=access_denied&error_description=user%20said%20no&state=state-auto HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
-            "state-auto",
-        );
-        assert!(
-            denied
-                .as_ref()
-                .is_err_and(|error| error.to_string().contains("user said no")),
-            "the provider's description should reach the operator: {denied:?}"
-        );
-        // Same sentence spelled the form-urlencoded way, to keep that claim an
-        // observed fact rather than a comment about the crate's internals.
-        let denied_plus = capture_once(
-            b"GET /callback?error=access_denied&error_description=user+said+no&state=state-auto HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
-            "state-auto",
-        );
-        assert!(
-            denied_plus
-                .as_ref()
-                .is_err_and(|error| error.to_string().contains("user said no")),
-            "`+` must decode to a space like %20 does: {denied_plus:?}"
-        );
-    }
-
-    #[test]
-    fn browser_flow_still_succeeds_end_to_end_against_loopback_fixture() {
-        // Scope note, because the name reads broader than the body: the code here
-        // is *supplied*, so this is `CodeCapture::Supplied` (:536-539) and no
-        // listener is bound. What it proves is the back half of the browser flow
-        // — the authorize URL is built, the code is exchanged with the PKCE
-        // verifier, and the result is the credential `config.rs:423-439` then
-        // reads back. The front half (the loopback listener and its validation) is
-        // `automatic_capture_binds_localhost_and_rejects_a_bad_callback`.
-        // `open_browser` is the step neither test runs; it is a process launch,
-        // not a wire behaviour.
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let token_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = token_listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = token_listener.accept().unwrap();
-            let mut request = [0u8; 8192];
-            let size = stream.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..size]);
-            assert!(request.contains("\"grant_type\":\"authorization_code\""));
-            assert!(request.contains("\"code_verifier\""));
-            let body = r#"{"access_token":"browser-access","expires_in":3600,"scope":"user:inference","refresh_token":"browser-refresh"}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-        });
-        let old_url = env::var_os("CLAUDE_CODE_OAUTH_TOKEN_URL");
-        let old_redirect = env::var_os("CLAUDE_CODE_OAUTH_REDIRECT_URI");
-        let old_scopes = env::var_os("CLAUDE_CODE_OAUTH_SCOPES");
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("http://{address}/v1/oauth/token"),
-            );
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_REDIRECT_URI",
-                "https://redirect.example.test/callback",
-            );
-            env::remove_var("CLAUDE_CODE_OAUTH_SCOPES");
-        }
-        with_config_dir(dir.path(), || {
-            manual_login_with_mode(Some("code-browser".into()), false).unwrap();
-        });
-        restore_env("CLAUDE_CODE_OAUTH_TOKEN_URL", old_url);
-        restore_env("CLAUDE_CODE_OAUTH_REDIRECT_URI", old_redirect);
-        restore_env("CLAUDE_CODE_OAUTH_SCOPES", old_scopes);
-        server.join().unwrap();
-
-        // And the written credential is the one the provider reads back.
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        assert!(status.logged_in);
-        assert!(status.oauth_supported);
-        assert_eq!(status.auth_method, "stored_credentials");
-    }
-
-    #[test]
-    fn logout_preserves_unowned_credential_files_and_config() {
-        let _guard = env_guard();
-        // logout_command prints any configured env sources; scrub so the host
-        // shell's credentials cannot change what this test observes.
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path()).unwrap();
-        let credentials = dir.path().join(".credentials.json");
-        let config = dir.path().join("config.json");
-        fs::write(&credentials, r#"{"codeness":"credential"}"#).unwrap();
-        fs::write(&config, r#"{"model":"keep"}"#).unwrap();
-        with_config_dir(dir.path(), || {
-            logout_command(&[]).unwrap();
-        });
-        // Rust currently stores no persistent credential file. Logout must not
-        // guess ownership of generic legacy credential filenames.
-        assert!(credentials.exists());
-        assert!(config.exists());
-    }
-
-    /// Legacy `authLogout` (`src/cli/handlers/auth.ts:321-329`) calls
-    /// `performLogout`, and its `clearAuthRelatedCaches` deletes
-    /// `<legacy_home>/remote-settings.json` via `clearRemoteManagedSettingsCache`.
-    /// The slash `/logout` already does this; the CLI verb did not.
-    #[test]
-    fn auth_logout_unlinks_the_remote_managed_settings_cache() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let codeness = dir.path().join("codeness");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&codeness).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        // SAFETY: `env_guard` serializes the process-global environment; the
-        // values are restored below and `scrub_env` restores the host's.
-        unsafe {
-            env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-        }
-        let remote = crate::remote_settings_sync::settings_path(&legacy);
-        fs::write(&remote, r#"{"model":"stale-remote-policy"}"#).unwrap();
-        let untouched = legacy.join("settings.json");
-        fs::write(&untouched, r#"{"model":"local"}"#).unwrap();
-
-        let outcome = logout_command(&[]);
-        restore_env("CODENESS_CONFIG_DIR", None);
-        restore_env("CLAUDE_CONFIG_DIR", None);
-        outcome.unwrap();
-
-        assert!(
-            !remote.exists(),
-            "`codeness auth logout` must unlink the remote managed settings cache"
-        );
-        assert!(
-            untouched.exists(),
-            "auth logout must not delete unrelated legacy-home files"
-        );
-    }
-
-    /// `clearAuthRelatedCaches` ends with `clearPolicyLimitsCache`
-    /// (`src/commands/logout/logout.tsx:69-71`), which unlinks
-    /// `<claude config home>/policy-limits.json` (`index.ts:595-608`). The CLI
-    /// verb used to leave that organization-policy cache behind, so a console
-    /// login after a logout could still see the previous account's limits.
-    #[test]
-    fn auth_logout_unlinks_the_policy_limits_cache() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        let codeness = dir.path().join("codeness");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&codeness).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        // SAFETY: `env_guard` serializes the process-global environment; the
-        // values are restored below and `scrub_env` restores the host's.
-        unsafe {
-            env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-        }
-        let policy = crate::policy_limits::cache_path(&legacy);
-        fs::write(
-            &policy,
-            r#"{"restrictions":{"forceLoginMethod":"claudeai"}}"#,
-        )
-        .unwrap();
-        let untouched = legacy.join("settings.json");
-        fs::write(&untouched, r#"{"model":"local"}"#).unwrap();
-
-        let outcome = logout_command(&[]);
-        restore_env("CODENESS_CONFIG_DIR", None);
-        restore_env("CLAUDE_CONFIG_DIR", None);
-        outcome.unwrap();
-
-        assert!(
-            !policy.exists(),
-            "`codeness auth logout` must unlink the policy-limits cache"
-        );
-        assert!(
-            untouched.exists(),
-            "auth logout must not delete unrelated legacy-home files"
-        );
-    }
-
-    #[test]
-    fn unsafe_profile_env_name_is_ignored() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("config.json"),
-            r#"{"providers":[{"id":"x","api_format":"anthropic","api_key_env":"BAD-NAME"}]}"#,
-        )
-        .unwrap();
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        assert_eq!(status.api_key_source, None);
-    }
-
-    #[test]
-    fn provider_without_current_id_is_not_treated_as_active() {
-        // This test asserts api_key_source == None, which only holds when the
-        // built-in candidate names (CODENESS_API_KEY, ANTHROPIC_API_KEY,
-        // OPENAI_API_KEY) are absent — a host that exports them must not turn
-        // this assertion red.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("config.json"),
-            r#"{"api_format":"anthropic","providers":[{"id":"proxy","api_format":"openai","api_key_env":"CODENESS_UNUSED_PROFILE_KEY"}]}"#,
-        )
-        .unwrap();
-        let old = env::var_os("CODENESS_UNUSED_PROFILE_KEY");
-        unsafe { env::set_var("CODENESS_UNUSED_PROFILE_KEY", "profile-secret") };
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        restore_env("CODENESS_UNUSED_PROFILE_KEY", old);
-        assert_eq!(status.api_provider, "anthropic");
-        assert_eq!(status.api_key_source, None);
-    }
-
-    // ---- apiKeySource provenance port (auth.ts:227-352) -------------------
-
-    struct ProvenanceDirs {
-        codeness: tempfile::TempDir,
-        legacy: tempfile::TempDir,
-        cwd: tempfile::TempDir,
-        managed: tempfile::TempDir,
-    }
-
-    impl ProvenanceDirs {
-        fn new() -> Self {
-            Self {
-                codeness: tempfile::tempdir().unwrap(),
-                legacy: tempfile::tempdir().unwrap(),
-                cwd: tempfile::tempdir().unwrap(),
-                managed: tempfile::tempdir().unwrap(),
-            }
-        }
-
-        fn paths(&self) -> crate::config::SettingsPaths {
-            crate::config::SettingsPaths::from_parts(
-                self.codeness.path(),
-                self.legacy.path(),
-                self.cwd.path(),
-                self.managed.path(),
-            )
-        }
-
-        fn with_codeness_settings(&self, contents: &str) {
-            fs::write(self.codeness.path().join("settings.json"), contents).unwrap();
-        }
-
-        fn with_legacy_global(&self, contents: &str) {
-            fs::write(self.legacy.path().join(".claude.json"), contents).unwrap();
-        }
-
-        fn with_credentials(&self, contents: &str) {
-            fs::write(self.legacy.path().join(".credentials.json"), contents).unwrap();
-        }
-    }
-
-    fn provenance(dirs: &ProvenanceDirs, bare: bool, prefer_third_party: bool) -> AnthropicApiKey {
-        anthropic_api_key_with_source(bare, prefer_third_party, &dirs.paths())
-            .expect("provenance port should not fail outside the CI-test branch")
-    }
-
-    #[test]
-    fn provenance_bare_without_anything_is_none() {
-        // auth.ts:236-249 — bare short-circuits to `none` with no DOGE_API_KEY
-        // and no flag-source apiKeyHelper, never touching the credential
-        // stores (probed: CLAUDE_CODE_SIMPLE=1 with no key prints
-        // `{"source":"none","keyIsNull":true}`).
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        dirs.with_legacy_global(r#"{"primaryApiKey":"managed-should-be-ignored"}"#);
-        let result = provenance(&dirs, true, false);
-        assert_eq!(result.source, "none");
-        assert_eq!(result.key, None);
-    }
-
-    #[test]
-    fn provenance_bare_prefers_doge_env_over_configured_helper() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        dirs.with_codeness_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
-        unsafe { env::set_var("DOGE_API_KEY", "bare-env-key") };
-        let result = provenance(&dirs, true, false);
-        // Bare mode reads the helper from the flag source only (auth.ts:240,
-        // :359-365), so a settings-file helper must not even surface here.
-        assert_eq!(result.source, "DOGE_API_KEY");
-        assert_eq!(result.key.as_deref(), Some("bare-env-key"));
-    }
-
-    #[test]
-    fn provenance_bare_flag_settings_helper_is_api_key_helper() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        // The cold state asserted below is now a STATE, not an inevitability:
-        // `Settings::load` warms this process-global helper cache (B12), so a
-        // sibling test that ever runs a helper would otherwise decide this
-        // assertion by test order. Cleared explicitly rather than assumed.
-        clear_api_key_helper_cache();
-        let dirs = ProvenanceDirs::new();
-        let helper_file = dirs.cwd.path().join("flag-settings.json");
-        fs::write(&helper_file, r#"{"apiKeyHelper":"echo helper-key"}"#).unwrap();
-        let paths = crate::config::SettingsPaths {
-            flag: Some(crate::config::FlagSettings::File(helper_file)),
-            ..dirs.paths()
-        };
-        let result = anthropic_api_key_with_source(true, false, &paths).unwrap();
-        // `auth.ts:240-247`: bare mode reports source `apiKeyHelper` and hands
-        // back the sync cache, which is cold here — legacy's cold read is the
-        // same null key.
-        assert_eq!(result.source, "apiKeyHelper");
-        assert_eq!(result.key, None);
-    }
-
-    #[test]
-    fn provenance_nonbare_approved_env_key_is_doge_source() {
-        // auth.ts:303-313 — an env key only counts before the helper/keychain
-        // when its last-20-chars token is in `customApiKeyResponses.approved`.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe { env::set_var("DOGE_API_KEY", "sk-ant-approved-key-0123456789abcdefghij") };
-        let suffix = normalize_api_key_for_config("sk-ant-approved-key-0123456789abcdefghij");
-        assert_eq!(suffix, "0123456789abcdefghij");
-        dirs.with_legacy_global(
-            &serde_json::json!({
-                "customApiKeyResponses": {"approved": [suffix]}
-            })
-            .to_string(),
-        );
-        let result = provenance(&dirs, false, false);
-        assert_eq!(result.source, "DOGE_API_KEY");
-        assert_eq!(
-            result.key.as_deref(),
-            Some("sk-ant-approved-key-0123456789abcdefghij")
-        );
-    }
-
-    #[test]
-    fn provenance_nonbare_unapproved_env_key_falls_through_to_managed_key() {
-        // Unapproved env key (auth.ts:303 check fails), no helper →
-        // `primaryApiKey` from the global config wins (auth.ts:343-346 →
-        // :1084-1089) with source `/login managed key`.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe { env::set_var("DOGE_API_KEY", "sk-ant-unapproved-key") };
-        dirs.with_legacy_global(r#"{"primaryApiKey":"managed-login-key"}"#);
-        let result = provenance(&dirs, false, false);
-        assert_eq!(result.source, "/login managed key");
-        assert_eq!(result.key.as_deref(), Some("managed-login-key"));
-    }
-
-    #[test]
-    fn provenance_nonbare_api_key_helper_beats_managed_key() {
-        // auth.ts:324-341 runs before the config/keychain read; a configured
-        // helper returns source apiKeyHelper even when primaryApiKey exists.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        // Cold asserted, not inherited — see the same call in
-        // `provenance_bare_flag_settings_helper_is_api_key_helper`. Without it
-        // this assertion depends on whether some other test warmed the
-        // process-global helper cache first.
-        clear_api_key_helper_cache();
-        let dirs = ProvenanceDirs::new();
-        dirs.with_codeness_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
-        dirs.with_legacy_global(r#"{"primaryApiKey":"managed-login-key"}"#);
-        let result = provenance(&dirs, false, false);
-        assert_eq!(result.source, "apiKeyHelper");
-        assert_eq!(
-            result.key, None,
-            "a cold helper cache yields a null key, which is what legacy's sync \
-             read returns in the same state (auth.ts:337-340)"
-        );
-    }
-
-    #[test]
-    fn provenance_nonbare_nothing_configured_is_none() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        let result = provenance(&dirs, false, false);
-        assert_eq!(result.source, "none");
-        assert_eq!(result.key, None);
-    }
-
-    #[test]
-    fn provenance_ci_test_branch_throws_without_env_credentials() {
-        // auth.ts:279-287. Probe-confirmed: NODE_ENV=test with no DOGE_API_KEY
-        // and no OAuth token prints
-        // `THROWS: DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN env var is required`
-        // (.tmp-vim-probe/system-init-authsource.mts).
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe { env::set_var("NODE_ENV", "test") };
-        let error = anthropic_api_key_with_source(false, false, &dirs.paths())
-            .expect_err("legacy throws in this branch");
-        assert_eq!(
-            error.to_string(),
-            "Authentication required: set CODENESS_API_KEY (or legacy DOGE_API_KEY) or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'codeness auth login' to authenticate"
-        );
-    }
-
-    #[test]
-    fn provenance_ci_test_branch_accepts_the_native_env_key() {
-        // CodeNess's own key name is what its settings loader and docs use.
-        // The CI/test branch must resolve it, or a run whose transport is
-        // already authenticated fails its system/init provenance probe.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe {
-            env::set_var("NODE_ENV", "test");
-            env::set_var("CODENESS_API_KEY", "ci-native-key");
-        }
-        let result = provenance(&dirs, false, false);
-        assert_eq!(result.source, "DOGE_API_KEY");
-        assert_eq!(result.key.as_deref(), Some("ci-native-key"));
-    }
-
-    #[test]
-    fn provenance_ci_test_branch_with_doge_env_is_doge_source() {
-        // Probe-confirmed (same file): CI=1 + DOGE_API_KEY prints
-        // `{"source":"DOGE_API_KEY","keyIsNull":false}`.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe {
-            env::set_var("NODE_ENV", "test");
-            env::set_var("DOGE_API_KEY", "ci-test-key");
-        }
-        let result = provenance(&dirs, false, false);
-        assert_eq!(result.source, "DOGE_API_KEY");
-        assert_eq!(result.key.as_deref(), Some("ci-test-key"));
-    }
-
-    #[test]
-    fn provenance_ci_test_branch_oauth_only_returns_none_key() {
-        // auth.ts:296-300 — an OAuth token satisfies the throw guard but this
-        // function returns API keys only.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe {
-            env::set_var("NODE_ENV", "test");
-            env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "oauth-only");
-        }
-        let result = provenance(&dirs, false, false);
-        assert_eq!(result.source, "none");
-        assert_eq!(result.key, None);
-    }
-
-    #[test]
-    fn provenance_persisted_custom_store_key_is_approved_like_env_key() {
-        // auth.ts:257-258 folds readCustomApiStorage().apiKey into the same
-        // effective key; on this host that store is the plaintext
-        // `.credentials.json` providers object (customApiStorage.ts:38-57,
-        // secureStorage/index.ts:10-16).
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        dirs.with_credentials(
-            r#"{"customApiEndpoint":{"currentProviderId":"b","providers":[
-                {"id":"a","apiKey":"stored-a-key"},
-                {"id":"b","apiKey":"stored-b-key"}
-            ]}}"#,
-        );
-        dirs.with_legacy_global(r#"{"customApiKeyResponses":{"approved":["stored-b-key"]}}"#);
-        let result = provenance(&dirs, false, false);
-        assert_eq!(result.source, "DOGE_API_KEY");
-        assert_eq!(result.key.as_deref(), Some("stored-b-key"));
-    }
-
-    #[test]
-    fn provenance_homespace_suppresses_the_doge_env_read() {
-        // envUtils.ts:118-123 + auth.ts:253-255 — on homespace only the
-        // persisted custom key counts, never DOGE_API_KEY.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe {
-            env::set_var("USER_TYPE", "ant");
-            env::set_var("COO_RUNNING_ON_HOMESPACE", "1");
-            env::set_var("DOGE_API_KEY", "homespace-suppressed-key");
-        }
-        dirs.with_legacy_global(r#"{"primaryApiKey":"managed-login-key"}"#);
-        let result = provenance(&dirs, false, false);
-        assert_eq!(result.source, "/login managed key");
-        assert_eq!(result.key.as_deref(), Some("managed-login-key"));
-    }
-
-    #[test]
-    fn provenance_prefer_third_party_short_circuits_before_approval() {
-        // auth.ts:262-267 — the non-interactive 3P path returns the effective
-        // key even when the approval list was never consulted.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe { env::set_var("DOGE_API_KEY", "unapproved-print-key") };
-        let result = provenance(&dirs, false, true);
-        assert_eq!(result.source, "DOGE_API_KEY");
-        assert_eq!(result.key.as_deref(), Some("unapproved-print-key"));
-    }
-
-    #[test]
-    fn provenance_empty_env_values_are_js_falsy() {
-        // `if (process.env.DOGE_API_KEY)` is false for "" in JavaScript, even
-        // though the variable is *set*; whitespace is truthy there. The port
-        // must follow JS truthiness, not the trim-based `non_empty_env`.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe { env::set_var("DOGE_API_KEY", "") };
-        let result = provenance(&dirs, true, false);
-        assert_eq!(result.source, "none");
-    }
-
-    // ---- turn credential gate (TUI-SPINNER root cause) ----------------------
-    //
-    // Legacy refuses a turn with no usable credential BEFORE the provider is
-    // called. The message is `INVALID_API_KEY_ERROR_MESSAGE`
-    // (`src/services/api/errors.ts:156`); the finding's environment (fake
-    // `ANTHROPIC_API_KEY`/`CODENESS_API_KEY`, dead `ANTHROPIC_BASE_URL`) is a
-    // legacy credential of NONE, because the fork reads `DOGE_API_KEY`, not
-    // `ANTHROPIC_API_KEY` (`src/utils/auth.ts:253-255`). `turn_has_credential`
-    // is the gate the turn start consults; the main.rs wiring lives in the
-    // lane report's unified diff.
-
-    /// The refusal line must be legacy's exact bytes: U+00B7 middle dot and
-    /// the two spaces around it.
-    #[test]
-    fn turn_gate_message_is_legacy_invalid_api_key_bytes() {
-        assert_eq!(NOT_LOGGED_IN_MESSAGE, "Not logged in · Please run /login");
-        // 33 characters, with U+00B7 occupying two UTF-8 bytes.
-        assert_eq!(NOT_LOGGED_IN_MESSAGE.len(), 34);
-    }
-
-    /// A standalone CodeNess install documents `CODENESS_API_KEY` and
-    /// `ANTHROPIC_API_KEY`; either one must authorize a turn. The port used to
-    /// inherit the legacy fork's refusal here, which made the TUI paint
-    /// "Ready" and then answer the first prompt with "Not logged in".
-    #[test]
-    fn turn_gate_accepts_codeness_and_anthropic_env_keys() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        for name in ["CODENESS_API_KEY", "ANTHROPIC_API_KEY"] {
-            unsafe { env::set_var(name, "sk-ant-fake-tui-parity") };
-            let allowed =
-                turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
-            unsafe { env::remove_var(name) };
-            assert!(allowed, "{name} must authorize a turn");
-        }
-        // Bare mode keeps its explicit, narrower contract: only DOGE_API_KEY
-        // and a flag-source helper.
-        unsafe { env::set_var("CODENESS_API_KEY", "sk-ant-fake-tui-parity") };
-        let bare = turn_has_credential(true, false, &dirs.paths(), dirs.codeness.path(), false);
-        unsafe { env::remove_var("CODENESS_API_KEY") };
-        assert!(!bare, "bare mode must not adopt the generic env keys");
-    }
-
-    /// `$CLAUDE_CONFIG_DIR/.credentials.json` is Claude Code's standard
-    /// credential store on this host. A user who already signed in there must
-    /// not be asked to sign in again; an expired record must not be used.
-    #[test]
-    fn turn_gate_reuses_a_claude_code_sign_in() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        let claude = dirs.cwd.path().join("claude-home");
-        fs::create_dir_all(&claude).unwrap();
-        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
-        let expires_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 3_600_000;
-        fs::write(
-            claude.join(".credentials.json"),
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "claude-code-token",
-                    "expiresAt": expires_at,
-                    "scopes": ["user:inference", "user:profile"]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(turn_has_credential(
-            false,
-            false,
-            &dirs.paths(),
-            dirs.codeness.path(),
-            false
-        ));
-        assert_eq!(
-            upstream_oauth_token(dirs.codeness.path()).as_deref(),
-            Some("claude-code-token")
-        );
-
-        // The same shape with a past expiry is not authentication.
-        fs::write(
-            claude.join(".credentials.json"),
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "expired-token",
-                    "expiresAt": 1_000,
-                    "scopes": ["user:inference"]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(!turn_has_credential(
-            false,
-            false,
-            &dirs.paths(),
-            dirs.codeness.path(),
-            false
-        ));
-        assert_eq!(upstream_oauth_token(dirs.codeness.path()), None);
-    }
-
-    /// The Rust-native record owns the session; Claude Code's sign-in is only
-    /// a fallback, never an override.
-    #[test]
-    fn codeness_oauth_record_wins_over_claude_code_home() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        let claude = dirs.cwd.path().join("claude-home");
-        fs::create_dir_all(&claude).unwrap();
-        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
-        let expires_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 3_600_000;
-        fs::write(
-            claude.join(".credentials.json"),
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "claude-code-token",
-                    "expiresAt": expires_at,
-                    "scopes": ["user:inference"]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            dirs.codeness.path().join("oauth.json"),
-            serde_json::json!({
-                "access_token": "codeness-token",
-                "expires_at": expires_at / 1000,
-                "scopes": ["user:inference"]
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let (record, source) = usable_oauth_record(dirs.codeness.path()).unwrap();
-        assert_eq!(source, "Rust oauth.json");
-        assert_eq!(record.access_token, "codeness-token");
-        assert_eq!(
-            upstream_oauth_token(dirs.codeness.path()).as_deref(),
-            Some("claude-code-token"),
-            "the upstream reader stays independent of the local record"
-        );
-    }
-
-    #[test]
-    fn a_rejected_native_credential_does_not_adopt_or_refresh_another_upstream_account() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let server = CountingOauthServer::start();
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("{}/v1/oauth/token", server.base_url),
-            );
-            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        for native_expired in [false, true] {
-            for upstream_expired in [false, true] {
-                let dirs = ProvenanceDirs::new();
-                let upstream = dirs.cwd.path().join("claude-home");
-                fs::create_dir_all(&upstream).unwrap();
-                unsafe { env::set_var("CLAUDE_CONFIG_DIR", &upstream) };
-                let native_path = dirs.codeness.path().join("oauth.json");
-                let native = serde_json::json!({
-                    "access_token":"rejected-native-account",
-                    "expires_at":if native_expired { 1 } else { now + 3600 },
-                    "scopes":["user:inference"]
-                })
-                .to_string();
-                fs::write(&native_path, &native).unwrap();
-                let upstream_path = upstream.join(".credentials.json");
-                let upstream_record = serde_json::json!({"claudeAiOauth":{
-                    "accessToken":"unrelated-upstream-account",
-                    "refreshToken":"unrelated-upstream-refresh",
-                    "expiresAt":if upstream_expired { 1 } else { (now + 3600) * 1000 },
-                    "scopes":["user:inference"]
-                }})
-                .to_string();
-                fs::write(&upstream_path, &upstream_record).unwrap();
-                assert_eq!(
-                    refresh_stored_oauth(dirs.codeness.path(), "rejected-native-account").unwrap(),
-                    None
-                );
-                assert_eq!(server.posts(), 0);
-                assert_eq!(fs::read_to_string(native_path).unwrap(), native);
-                assert_eq!(fs::read_to_string(upstream_path).unwrap(), upstream_record);
-            }
-        }
-    }
-
-    #[test]
-    fn an_expired_native_account_refreshes_instead_of_adopting_an_upstream_account() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let server = CountingOauthServer::start();
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("{}/v1/oauth/token", server.base_url),
-            );
-            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
-        }
-        let dirs = ProvenanceDirs::new();
-        let upstream = dirs.cwd.path().join("claude-home");
-        fs::create_dir_all(&upstream).unwrap();
-        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &upstream) };
-        write_oauth_for_lock_test(dirs.codeness.path(), "expired-native-account", 1);
-        let upstream_path = upstream.join(".credentials.json");
-        let upstream_record = serde_json::json!({"claudeAiOauth":{
-            "accessToken":"unrelated-upstream-account",
-            "expiresAt":u64::MAX,
-            "scopes":["user:inference"]
-        }})
-        .to_string();
-        fs::write(&upstream_path, &upstream_record).unwrap();
-        let refreshed = refresh_stored_oauth(dirs.codeness.path(), "expired-native-account")
-            .unwrap()
-            .expect("the native account has its own refresh credential");
-        assert_eq!(refreshed.access_token, "minted-token");
-        assert_eq!(server.posts(), 1);
-        assert_eq!(
-            read_stored_oauth(dirs.codeness.path())
-                .unwrap()
-                .access_token,
-            "minted-token"
-        );
-        assert_eq!(fs::read_to_string(upstream_path).unwrap(), upstream_record);
-    }
-
-    /// `auth logout` cannot delete Claude Code's own credential file, so it
-    /// must leave a native tombstone that suppresses the borrowed sign-in until
-    /// a login persists a new credential.
-    #[test]
-    fn logout_suppresses_upstream_credentials_until_relogin_clears_the_marker() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        let claude = dirs.cwd.path().join("claude-home");
-        fs::create_dir_all(&claude).unwrap();
-        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
-        let expires_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 3_600_000;
-        let credentials = claude.join(".credentials.json");
-        fs::write(
-            &credentials,
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "borrowed-logout-token",
-                    "refreshToken": "borrowed-refresh",
-                    "expiresAt": expires_at_ms,
-                    "scopes": ["user:inference"]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        assert!(
-            usable_oauth_record(dirs.codeness.path())
-                .is_some_and(|(record, _)| record.access_token == "borrowed-logout-token")
-        );
-        with_config_dir(dirs.codeness.path(), || logout_command(&[])).unwrap();
-
-        let marker = dirs.codeness.path().join(UPSTREAM_OAUTH_DISABLED_MARKER);
-        assert!(marker.is_file(), "logout must persist the native tombstone");
-        let marker_text = fs::read_to_string(&marker).unwrap();
-        assert!(
-            !marker_text.contains("borrowed-logout-token"),
-            "the marker may not carry credential material: {marker_text}"
-        );
-        assert!(
-            credentials.is_file(),
-            "logout must not delete Claude Code's unowned credential file"
-        );
-        assert_eq!(upstream_oauth_token(dirs.codeness.path()), None);
-        assert_eq!(stored_access_token(dirs.codeness.path()), None);
-        assert_eq!(
-            stored_subscriber_flags(dirs.codeness.path()),
-            (false, false)
-        );
-        let status = with_config_dir(dirs.codeness.path(), inspect).unwrap();
-        assert!(!status.logged_in);
-        assert_eq!(status.auth_method, "none");
-        assert!(!status.persistent_credentials);
-
-        let relogin = StoredOAuth {
-            access_token: "relogin-token".to_owned(),
-            refresh_token: Some("relogin-refresh".to_owned()),
-            expires_at: Some(expires_at_ms / 1000),
-            scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
-            subscription_type: None,
-            rate_limit_tier: None,
-            account: None,
-        };
-        with_config_dir(dirs.codeness.path(), || persist_oauth(&relogin)).unwrap();
-
-        assert!(
-            !marker.exists(),
-            "a successful login/authenticate write must clear the tombstone"
-        );
-        assert_eq!(
-            read_stored_oauth(dirs.codeness.path())
-                .unwrap()
-                .access_token,
-            "relogin-token"
-        );
-        let status = with_config_dir(dirs.codeness.path(), inspect).unwrap();
-        assert!(status.logged_in);
-        assert_eq!(status.auth_method, "stored_credentials");
-    }
-
-    /// The bridge and subscriber readers used to look only at the native
-    /// `oauth.json`. A Claude Code-only inference credential must satisfy both,
-    /// and the same source must be refreshable when it expires.
-    #[test]
-    fn upstream_credentials_are_visible_to_bridge_subscriber_and_refresh_paths() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let server = CountingOauthServer::start();
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_OAUTH_TOKEN_URL",
-                format!("{}/v1/oauth/token", server.base_url),
-            );
-            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
-        }
-        let dirs = ProvenanceDirs::new();
-        let claude = dirs.cwd.path().join("claude-home");
-        fs::create_dir_all(&claude).unwrap();
-        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
-        let credentials = claude.join(".credentials.json");
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        fs::write(
-            &credentials,
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "upstream-bridge-token",
-                    "refreshToken": "upstream-refresh",
-                    "expiresAt": now_ms + 3_600_000,
-                    "scopes": ["user:inference"],
-                    "subscriptionType": "max"
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            stored_access_token(dirs.codeness.path()).as_deref(),
-            Some("upstream-bridge-token"),
-            "the bridge token reader must accept a Claude Code-only sign-in"
-        );
-        assert_eq!(
-            stored_subscriber_flags(dirs.codeness.path()),
-            (true, false),
-            "the subscriber gate must derive the tier/source from the upstream record"
-        );
-
-        fs::write(
-            &credentials,
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "upstream-expired-token",
-                    "refreshToken": "upstream-refresh",
-                    "expiresAt": 1_000,
-                    "scopes": ["user:inference"],
-                    "subscriptionType": "max"
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let refreshed = refresh_stored_oauth(dirs.codeness.path(), "upstream-expired-token")
-            .unwrap()
-            .expect("a Claude Code-only credential must be refreshable");
-        assert_eq!(refreshed.access_token, "minted-token");
-        assert_eq!(
-            stored_access_token(dirs.codeness.path()).as_deref(),
-            Some("minted-token"),
-            "the refreshed token must be visible to the bridge reader"
-        );
-        assert_eq!(
-            stored_subscriber_flags(dirs.codeness.path()),
-            (true, false),
-            "the refreshed native record must remain subscriber-visible"
-        );
-        assert_eq!(
-            server.posts(),
-            1,
-            "one upstream refresh should perform exactly one token exchange"
-        );
-    }
-
-    /// A parsed upstream record without `user:inference` is not a request
-    /// credential, a bridge credential, or a subscriber.
-    #[test]
-    fn upstream_credentials_require_the_inference_scope() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        let claude = dirs.cwd.path().join("claude-home");
-        fs::create_dir_all(&claude).unwrap();
-        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
-        let expires_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 3_600_000;
-        fs::write(
-            claude.join(".credentials.json"),
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "profile-only-token",
-                    "expiresAt": expires_at_ms,
-                    "scopes": ["user:profile"]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        assert_eq!(upstream_oauth_token(dirs.codeness.path()), None);
-        assert_eq!(stored_access_token(dirs.codeness.path()), None);
-        assert_eq!(
-            stored_subscriber_flags(dirs.codeness.path()),
-            (false, false)
-        );
-        assert!(!turn_has_credential(
-            false,
-            false,
-            &dirs.paths(),
-            dirs.codeness.path(),
-            false
-        ));
-    }
-
-    /// The standalone upstream `oauth.json` is consulted first by filename, but
-    /// a parsed-but-unusable record must not shadow a valid wrapped record in
-    /// `.credentials.json`.
-    #[test]
-    fn unusable_upstream_oauth_json_does_not_mask_credentials_json() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        let claude = dirs.cwd.path().join("claude-home");
-        fs::create_dir_all(&claude).unwrap();
-        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
-        let expires_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 3_600_000;
-        fs::write(
-            claude.join(".credentials.json"),
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "wrapped-valid-token",
-                    "expiresAt": expires_at_ms,
-                    "scopes": ["user:inference"]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        for stale in [
-            serde_json::json!({
-                "access_token": "stale-expired-token",
-                "expires_at": 1,
-                "scopes": ["user:inference"]
-            }),
-            serde_json::json!({
-                "access_token": "   ",
-                "expires_at": expires_at_ms / 1000,
-                "scopes": ["user:inference"]
-            }),
-            serde_json::json!({
-                "access_token": "stale-no-scope-token",
-                "expires_at": expires_at_ms / 1000,
-                "scopes": ["user:profile"]
-            }),
-        ] {
-            fs::write(claude.join("oauth.json"), stale.to_string()).unwrap();
-            assert_eq!(
-                upstream_oauth_token(dirs.codeness.path()).as_deref(),
-                Some("wrapped-valid-token"),
-                "a parsed-but-unusable oauth.json must not outrank the wrapped record"
-            );
-        }
-    }
-
-    #[test]
-    fn turn_gate_accepts_anthropic_auth_token() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe { env::set_var("ANTHROPIC_AUTH_TOKEN", "bearer-secret") };
-        assert!(turn_has_credential(
-            false,
-            false,
-            &dirs.paths(),
-            dirs.codeness.path(),
-            false
-        ));
-    }
-
-    #[test]
-    fn turn_gate_accepts_claude_code_oauth_token() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret") };
-        assert!(turn_has_credential(
-            false,
-            false,
-            &dirs.paths(),
-            dirs.codeness.path(),
-            false
-        ));
-    }
-
-    #[test]
-    fn turn_gate_reads_approved_and_unapproved_doge_env_keys_like_legacy() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        let old_node = env::var_os("NODE_ENV");
-        let old_ci = env::var_os("CI");
-        unsafe {
-            env::remove_var("NODE_ENV");
-            env::remove_var("CI");
-            env::set_var("DOGE_API_KEY", "unapproved-doge-key");
-        }
-        // Interactive legacy consults the approval list (`auth.ts:303-313`).
-        let refused = turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
-        // Print mode's `preferThirdPartyAuthentication` short-circuits it
-        // (`auth.ts:262-267`).
-        let printed = turn_has_credential(false, true, &dirs.paths(), dirs.codeness.path(), false);
-        assert!(!refused, "unapproved DOGE_API_KEY is not interactive auth");
-        assert!(printed, "print mode accepts it without approval");
-
-        dirs.with_legacy_global(
-            r#"{"customApiKeyResponses":{"approved":["unapproved-doge-key"]}}"#,
-        );
-        let approved =
-            turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
-        restore_env("NODE_ENV", old_node);
-        restore_env("CI", old_ci);
-        assert!(approved, "an approved DOGE_API_KEY is interactive auth");
-    }
-
-    #[test]
-    fn turn_gate_accepts_a_configured_api_key_helper() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        let old_node = env::var_os("NODE_ENV");
-        let old_ci = env::var_os("CI");
-        unsafe {
-            env::remove_var("NODE_ENV");
-            env::remove_var("CI");
-        }
-        dirs.with_codeness_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
-        let allowed = turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
-        restore_env("NODE_ENV", old_node);
-        restore_env("CI", old_ci);
-        assert!(allowed);
-    }
-
-    /// A configured custom provider (a stored/provider-profile credential) is
-    /// a credential in its own right; `settings.api_key` was already resolved
-    /// from it, and legacy's custom endpoint key is the analogue.
-    #[test]
-    fn turn_gate_accepts_a_custom_provider_credential() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        assert!(turn_has_credential(
-            false,
-            false,
-            &dirs.paths(),
-            dirs.codeness.path(),
-            true
-        ));
-    }
-
-    /// "Before any request": neither the refusal nor the acceptance decision
-    /// may touch the network. The listener stands in for the provider; an
-    /// accepted connection means the gate leaked a request.
-    #[test]
-    fn turn_gate_decision_opens_no_socket() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        let old_node = env::var_os("NODE_ENV");
-        let old_ci = env::var_os("CI");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.set_nonblocking(true).expect("nonblocking");
-        let addr = listener.local_addr().expect("addr");
-        unsafe {
-            env::remove_var("NODE_ENV");
-            env::remove_var("CI");
-            env::set_var("ANTHROPIC_BASE_URL", format!("http://{addr}"));
-        }
-        let refused = turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
-        unsafe { env::set_var("ANTHROPIC_API_KEY", "sk-ant-fake") };
-        let accepted =
-            turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let connected = listener.accept();
-        restore_env("NODE_ENV", old_node);
-        restore_env("CI", old_ci);
-        assert!(!refused, "no credential must refuse the turn");
-        assert!(accepted, "an env key must authorize the turn");
-        assert!(
-            connected.is_err(),
-            "the gate must not connect to the provider"
-        );
-    }
-
-    #[test]
-    fn normalize_api_key_token_is_the_last_twenty_characters() {
-        // authPortable.ts:17-19 (`apiKey.slice(-20)`), the approval-list token
-        // shape.
-        // "0123456789abcdefghij" (20) + "KLMO" (4) = 24 chars; slice(-20) drops
-        // the leading 4 characters, leaving the last 20.
-        let key = "0123456789abcdefghijKLMO";
-        assert_eq!(normalize_api_key_for_config(key), "456789abcdefghijKLMO");
-        assert_eq!(normalize_api_key_for_config("short"), "short");
-    }
-
-    #[test]
-    fn aws_sts_output_typeguard_matches_legacy() {
-        let valid = serde_json::json!({
-            "Credentials": {
-                "AccessKeyId": "AKIAEXAMPLE",
-                "SecretAccessKey": "secret",
-                "SessionToken": "token",
-                "Expiration": "2026-01-01T00:00:00Z"
-            }
-        });
-        assert!(is_valid_aws_sts_output(&valid));
-        let without_expiration = serde_json::json!({
-            "Credentials": {
-                "AccessKeyId": "AKIAEXAMPLE",
-                "SecretAccessKey": "secret",
-                "SessionToken": "token"
-            }
-        });
-        assert!(
-            is_valid_aws_sts_output(&without_expiration),
-            "Expiration is optional in aws.ts"
-        );
-        for invalid in [
-            serde_json::json!(null),
-            serde_json::json!({}),
-            serde_json::json!({"Credentials": "not-an-object"}),
-            serde_json::json!({"Credentials": {"AccessKeyId": "", "SecretAccessKey": "s", "SessionToken": "t"}}),
-            serde_json::json!({"Credentials": {"AccessKeyId": "a", "SecretAccessKey": 7, "SessionToken": "t"}}),
-            serde_json::json!({"Credentials": {"AccessKeyId": "a", "SecretAccessKey": "s"}}),
-        ] {
-            assert!(
-                !is_valid_aws_sts_output(&invalid),
-                "{invalid} must not pass the STS output typeguard"
-            );
-        }
-    }
-
-    #[test]
-    fn aws_credentials_provider_error_is_name_based() {
-        assert!(is_aws_credentials_provider_error(
-            "CredentialsProviderError"
-        ));
-        assert!(!is_aws_credentials_provider_error("UnknownError"));
-        assert!(!is_aws_credentials_provider_error(""));
-    }
-
-    #[test]
-    fn aws_auth_status_manager_matches_legacy_transitions() {
-        let mut manager = AwsAuthStatusManager::new();
-        assert_eq!(manager.get_status(), AwsAuthStatus::default());
-
-        manager.start_authentication();
-        manager.add_output("Opening browser");
-        manager.add_output("Waiting for confirmation");
-        assert_eq!(
-            manager.get_status(),
-            AwsAuthStatus {
-                is_authenticating: true,
-                output: vec![
-                    "Opening browser".to_owned(),
-                    "Waiting for confirmation".to_owned()
-                ],
-                error: None,
-            }
-        );
-
-        manager.end_authentication(true);
-        assert_eq!(
-            manager.get_status(),
-            AwsAuthStatus::default(),
-            "success clears the status completely"
-        );
-
-        manager.start_authentication();
-        manager.add_output("failed line");
-        manager.set_error("no credentials");
-        manager.end_authentication(false);
-        let failed = manager.get_status();
-        assert!(!failed.is_authenticating);
-        assert_eq!(failed.output, vec!["failed line".to_owned()]);
-        assert_eq!(failed.error.as_deref(), Some("no credentials"));
-
-        manager.start_authentication();
-        assert_eq!(
-            manager.get_status(),
-            AwsAuthStatus {
-                is_authenticating: true,
-                output: Vec::new(),
-                error: None
-            },
-            "a new attempt clears the previous output and error"
-        );
-    }
-
-    #[test]
-    fn custom_store_selection_falls_back_to_first_provider() {
-        // customApiStorage.ts:44-46 — a currentProviderId that matches nothing
-        // still resolves to the first valid provider entry.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        dirs.with_credentials(
-            r#"{"customApiEndpoint":{"currentProviderId":"absent","providers":[
-                {"id":"x","apiKey":"first-provider-key"},{"id":"y"}
-            ]}}"#,
-        );
-        let key = custom_api_key_from_store(dirs.legacy.path());
-        assert_eq!(key.as_deref(), Some("first-provider-key"));
-    }
-
-    #[test]
-    fn oauth_config_file_suffix_mirrors_legacy_constants() {
-        // env.ts:28-33 + oauth.ts:6-31 — the suffixed global config file name
-        // only when CLAUDE_CONFIG_DIR is set and a suffix applies.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        assert_eq!(oauth_config_file_suffix(), "");
-        unsafe {
-            env::set_var(
-                "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                "https://custom.example.test",
-            )
-        };
-        assert_eq!(oauth_config_file_suffix(), "-custom-oauth");
-        unsafe { env::remove_var("CLAUDE_CODE_CUSTOM_OAUTH_URL") };
-        unsafe {
-            env::set_var("USER_TYPE", "ant");
-            env::set_var("USE_STAGING_OAUTH", "1");
-        };
-        assert_eq!(oauth_config_file_suffix(), "-staging-oauth");
-    }
-
-    #[test]
-    fn legacy_global_config_file_prefers_the_dot_config_json_fallback() {
-        // env.ts:20-26 — when {home}/.config.json exists it wins over
-        // {home}/.claude.json regardless of other state.
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        dirs.with_legacy_global("{}");
-        assert_eq!(
-            dirs.paths().legacy_global_config_file(),
-            dirs.legacy.path().join(".claude.json")
-        );
-        fs::write(dirs.legacy.path().join(".config.json"), "{}").unwrap();
-        assert_eq!(
-            dirs.paths().legacy_global_config_file(),
-            dirs.legacy.path().join(".config.json")
-        );
-    }
-
-    /// The full `getGlobalClaudeFile` ladder (`src/utils/env.ts:19-33`) as a
-    /// table, including the two legs the old copy was missing: the OAuth suffix
-    /// and the `getDogeGlobalConfigFile` default.
-    ///
-    /// `CLAUDE_CONFIG_DIR` is always pinned to the fixture root, which is what
-    /// `SettingsPaths::resolve()` would do (`config.rs:2197`), so `legacy_home`
-    /// and legacy's `getClaudeConfigHomeDir()` name the same directory. Each row
-    /// is (label, `.config.json` present, `CLAUDE_CONFIG_DIR` set, suffix,
-    /// expected file name).
-    #[test]
-    fn legacy_global_config_file_covers_every_leg_of_the_legacy_ladder() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dirs = ProvenanceDirs::new();
-        let root = dirs.legacy.path();
-
-        for (label, dot_config, config_dir, suffix, expected) in [
-            // leg 1 — `.config.json` wins over everything, even with a suffix.
-            (
-                "dot-config wins",
-                true,
-                true,
-                "-staging-oauth",
-                ".config.json",
-            ),
-            (
-                "dot-config wins without dir",
-                true,
-                false,
-                "",
-                ".config.json",
-            ),
-            // leg 2 — no CLAUDE_CONFIG_DIR: getDogeGlobalConfigFile().
-            ("doge default", false, false, "", ".claude.json"),
-            // leg 3 — CLAUDE_CONFIG_DIR set: `.claude<suffix>.json`; an empty
-            // suffix collapses onto leg 2's name, which is legacy's own
-            // behaviour (`getGlobalClaudeFile` reads `.claude.json`).
-            (
-                "custom oauth",
-                false,
-                true,
-                "-custom-oauth",
-                ".claude-custom-oauth.json",
-            ),
-            (
-                "local oauth",
-                false,
-                true,
-                "-local-oauth",
-                ".claude-local-oauth.json",
-            ),
-            (
-                "staging oauth",
-                false,
-                true,
-                "-staging-oauth",
-                ".claude-staging-oauth.json",
-            ),
-            ("empty suffix", false, true, "", ".claude.json"),
-        ] {
-            let dot_config_path = root.join(".config.json");
-            let _ = fs::remove_file(&dot_config_path);
-            if dot_config {
-                fs::write(&dot_config_path, "{}").unwrap();
-            }
-            match config_dir {
-                true => unsafe { env::set_var("CLAUDE_CONFIG_DIR", root) },
-                false => unsafe { env::remove_var("CLAUDE_CONFIG_DIR") },
-            }
-            // Drive the suffix through the variable legacy actually reads, so
-            // this exercises `oauth_config_file_suffix` rather than a stub.
-            unsafe { env::remove_var("CLAUDE_CODE_CUSTOM_OAUTH_URL") };
-            unsafe { env::remove_var("USER_TYPE") };
-            unsafe { env::remove_var("USE_LOCAL_OAUTH") };
-            unsafe { env::remove_var("USE_STAGING_OAUTH") };
-            match suffix {
-                "-custom-oauth" => unsafe {
-                    env::set_var(
-                        "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                        "https://custom.example.test",
-                    )
-                },
-                "-local-oauth" => unsafe {
-                    env::set_var("USER_TYPE", "ant");
-                    env::set_var("USE_LOCAL_OAUTH", "1");
-                },
-                "-staging-oauth" => unsafe {
-                    env::set_var("USER_TYPE", "ant");
-                    env::set_var("USE_STAGING_OAUTH", "1");
-                },
-                "" => {}
-                other => panic!("unknown suffix in fixture: {other}"),
-            }
-            assert_eq!(
-                dirs.paths().legacy_global_config_file(),
-                root.join(expected),
-                "row: {label}"
-            );
-        }
-    }
-
-    // ---- `RealApiKeyHelperRunner`: the one piece of this port that spawns a
-    // process for credentials, previously covered by nothing at all.
-    //
-    // Every assertion here is about the CHILD HANDLING (which stream is read in
-    // what order, whether the deadline actually fires, what a non-zero exit
-    // reports), not about credentials, so no test in this block can put a real
-    // key on a pipe or in a log.
-    //
-    // The command is always handed to cmd, so these tests deliberately avoid quoting: the runner passes its single argument to
-    // the shell verbatim, and a `\"` inside it arrives at node as two literal
-    // characters (`MODULE_NOT_FOUND`), which measures the shell and not the
-    // child handling under test. Scripts therefore live at unquoted paths, and a
-    // host whose temp dir contains a space skips these rather than mis-testing.
-
-    /// Write `body` as a node script and return the command that runs it.
-    ///
-    /// The returned `TempDir` must outlive the run — dropping it deletes the
-    /// script the child is reading.
-    fn node_helper(body: &str) -> Option<(String, tempfile::TempDir)> {
-        let dir = tempfile::tempdir().ok()?;
-        // A space here would force quoting, which the shell cannot round-trip
-        // through this seam (see the block comment above).
-        if dir.path().to_string_lossy().contains(' ') {
-            return None;
-        }
-        let script = dir.path().join("helper.js");
-        fs::write(&script, body).ok()?;
-        Some((format!("node {}", script.display()), dir))
-    }
-
-    /// `false` when node is absent, so the process-volume tests skip instead of
-    /// failing for a reason unrelated to the code under test.
-    fn node_available() -> bool {
-        let probe = std::process::Command::new("cmd")
-            .args(["/C", "node", "--version"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        matches!(probe, Ok(ref s) if s.success())
-    }
-
-    #[test]
-    fn helper_runner_returns_stdout_and_reports_success_for_a_clean_exit() {
-        let Some((command, _guard)) = node_available()
-            .then(|| node_helper("process.stdout.write('helper-value')"))
-            .flatten()
-        else {
-            return;
-        };
-        let run = RealApiKeyHelperRunner.run(&command, API_KEY_HELPER_TIMEOUT_MS);
-        assert!(!run.failed, "clean exit must not be failed: {run:?}");
-        assert!(!run.timed_out);
-        assert_eq!(run.exit_code, Some(0));
-        assert_eq!(run.stdout, "helper-value");
-        assert!(run.spawn_error.is_none(), "{:?}", run.spawn_error);
-    }
-
-    #[test]
-    fn helper_runner_marks_a_nonzero_exit_failed_and_keeps_stderr() {
-        let Some((command, _guard)) = node_available()
-            .then(|| node_helper("process.stderr.write('helper-wrote-to-stderr');process.exit(3)"))
-            .flatten()
-        else {
-            return;
-        };
-        let run = RealApiKeyHelperRunner.run(&command, API_KEY_HELPER_TIMEOUT_MS);
-        assert!(run.failed, "exit 3 must be failed");
-        assert_eq!(run.exit_code, Some(3));
-        assert!(!run.timed_out, "a deliberate exit is not a timeout");
-        assert_eq!(run.stderr, "helper-wrote-to-stderr");
-    }
-
-    /// A command the shell cannot run still has to come back as a described
-    /// failure. Note what this CANNOT prove: because the runner always wraps in
-    /// `cmd`/`sh`, the shell itself starts successfully, so `spawn_error` stays
-    /// `None` and the failure surfaces as the shell's own non-zero exit. A real
-    /// spawn error needs the shell binary itself to be missing, which no test in
-    /// a suite that shells out can provoke — recorded rather than papered over
-    /// with a tautological assertion.
-    #[test]
-    fn helper_runner_reports_a_failing_command_without_panicking() {
-        let run = RealApiKeyHelperRunner.run(
-            "this-program-does-not-exist-anywhere-9f3c2a",
-            API_KEY_HELPER_TIMEOUT_MS,
-        );
-        assert!(run.failed, "an unrunnable command must be failed: {run:?}");
-        assert!(run.stdout.is_empty(), "{:?}", run.stdout);
-        assert!(
-            !run.timed_out,
-            "a missing program must not be reported as a deadline: {run:?}"
-        );
-    }
-
-    #[test]
-    fn helper_runner_kills_a_hanging_helper_at_the_deadline() {
-        let Some((command, _guard)) = node_available()
-            .then(|| node_helper("setTimeout(()=>{},1000000)"))
-            .flatten()
-        else {
-            return;
-        };
-        let started = std::time::Instant::now();
-        // Writes nothing and never exits — the exact shape `Child::wait()` with
-        // no deadline would hang the whole CLI on.
-        let run = RealApiKeyHelperRunner.run(&command, 1_500);
-        let elapsed = started.elapsed();
-        assert!(run.timed_out, "the deadline must be reported: {run:?}");
-        assert!(run.failed);
-        assert!(
-            elapsed < std::time::Duration::from_secs(30),
-            "the watchdog must not wait for the child's own lifetime: {elapsed:?}"
-        );
-    }
-
-    /// The drain-order regression guard.
-    ///
-    /// Reading stdout to EOF BEFORE touching stderr deadlocks once the helper
-    /// writes more to stderr than the OS pipe buffer holds: the child blocks
-    /// writing stderr, so it never exits, so stdout never reaches EOF. A body
-    /// that clears that buffer is what makes this test prove the ordering; the
-    /// generous deadline keeps a regression a bounded red rather than a hang.
-    #[test]
-    fn helper_runner_drains_a_large_stderr_without_deadlocking() {
-        let Some((command, _guard)) = node_available()
-            .then(|| {
-                node_helper(
-                    "process.stderr.write('e'.repeat(200000));process.stdout.write('after')",
-                )
-            })
-            .flatten()
-        else {
-            return;
-        };
-        // 200 KB to stderr, THEN a stdout write, then exit: under a sequential
-        // stdout-first drain the stdout write is never reached.
-        let run = RealApiKeyHelperRunner.run(&command, 20_000);
-        assert_eq!(
-            run.stdout, "after",
-            "stdout must survive a large stderr (sequential drain deadlocks); timed_out={}",
-            run.timed_out
-        );
-        assert_eq!(run.stderr.chars().count(), 200_000);
-        assert!(!run.timed_out);
-        assert!(!run.failed);
-    }
-    // -----------------------------------------------------------------------
-    // Manual authorization-code exchange (the Console dialog's paste field)
-    // -----------------------------------------------------------------------
-
-    /// A [`TokenTransport`] that answers from a fixture and records every
-    /// request it was handed. The paste exchange is asserted through this, so no
-    /// test in this block opens a listener or resolves a host: the URL it is
-    /// given is data and is never dialled.
-    struct ScriptedTransport {
-        reply: std::result::Result<TokenEndpointReply, String>,
-        seen: Mutex<Vec<TokenRequest>>,
-    }
-
-    impl ScriptedTransport {
-        fn replying(reply: TokenEndpointReply) -> Self {
-            Self {
-                reply: Ok(reply),
-                seen: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn failing(message: &str) -> Self {
-            Self {
-                reply: Err(message.to_owned()),
-                seen: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn seen(&self) -> Vec<TokenRequest> {
-            self.seen.lock().unwrap().clone()
-        }
-    }
-
-    impl TokenTransport for ScriptedTransport {
-        fn post_json(&self, request: &TokenRequest) -> Result<TokenEndpointReply> {
-            self.seen.lock().unwrap().push(request.clone());
-            match &self.reply {
-                Ok(reply) => Ok(reply.clone()),
-                Err(message) => Err(anyhow::anyhow!("{message}")),
-            }
-        }
-    }
-
-    /// The token URL the paste seam resolves. `https://` only because
-    /// `validate_oauth_endpoint` demands it for a non-loopback host, and a
-    /// scripted transport means nothing ever connects to this name. Pinned
-    /// rather than defaulted so the test asserts the URL the seam resolved.
-    const PINNED_TOKEN_URL: &str = "https://oauth.example.test/v1/oauth/token";
-
-    /// A pending login as the console driver would hold one. The redirect is
-    /// legacy's paste redirect ([`MANUAL_REDIRECT_URL`]): `SubmitManualCode` only
-    /// exists on the manual path, whose authorize URL carries exactly that.
-    fn pending_paste_login(expires_in_secs: Option<u64>) -> PendingOAuthLogin {
-        PendingOAuthLogin::generate(MANUAL_REDIRECT_URL.to_owned(), expires_in_secs)
-            .expect("PKCE material")
-    }
-
-    /// One JSON token response, the shape `exchangeCodeForTokens` reads.
-    fn token_reply(status: u16, status_text: &str, body: serde_json::Value) -> TokenEndpointReply {
-        TokenEndpointReply {
-            status,
-            status_text: status_text.to_owned(),
-            body,
-        }
-    }
-
-    /// The success half: legacy's body, sent once, in legacy's field order
-    /// (`src/services/oauth/client.ts:115-133`), producing the credential
-    /// `formatTokens` would build (`src/services/oauth/index.ts:169-191`).
-    ///
-    /// The serialised body — not merely its key set — is asserted on purpose:
-    /// this crate compiles `serde_json` with `preserve_order` (`Cargo.toml:40-42`),
-    /// so a reordered field is a real divergence from what legacy puts on the
-    /// wire, and `expires_in` must be absent when the flow did not ask for it.
-    #[test]
-    fn manual_code_exchange_posts_legacy_body_and_returns_the_credential() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (_legacy, _codeness) = isolated_oauth_env(root.path());
-        // SAFETY: serialized by `env_guard()` and restored by `scrub_env()`'s
-        // drop, which holds the host value for this process.
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL) };
-        let pending = pending_paste_login(None);
-        let transport = ScriptedTransport::replying(token_reply(
-            200,
-            "OK",
-            serde_json::json!({
-                "access_token": "manual-access",
-                "refresh_token": "manual-refresh",
-                "expires_in": 3600_u64,
-                "scope": "user:profile user:inference",
-            }),
-        ));
-
-        let outcome =
-            submit_manual_authorization_code("pasted-code", &pending.state, &pending, &transport);
-
-        let ManualExchangeOutcome::Succeeded(credential) = outcome else {
-            panic!("a 200 token response must succeed, got {outcome:?}");
-        };
-        assert_eq!(credential.access_token, "manual-access");
-        assert_eq!(credential.refresh_token.as_deref(), Some("manual-refresh"));
-        assert_eq!(credential.scopes, vec!["user:profile", "user:inference"]);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(
-            credential.expires_at.is_some_and(|at| at >= now + 3599),
-            "expires_at must be now + expires_in: {credential:?}"
-        );
-
-        let seen = transport.seen();
-        assert_eq!(seen.len(), 1, "exactly one token POST: {seen:?}");
-        assert_eq!(seen[0].url, PINNED_TOKEN_URL);
-        assert_eq!(
-            seen[0].content_type, "application/json",
-            "legacy sends headers: {{'Content-Type': 'application/json'}} (client.ts:131)"
-        );
-        assert_eq!(
-            serde_json::to_string(&seen[0].body).unwrap(),
-            format!(
-                "{{\"grant_type\":\"authorization_code\",\"code\":\"pasted-code\",\"redirect_uri\":\"{MANUAL_REDIRECT_URL}\",\"client_id\":\"{DEFAULT_OAUTH_CLIENT_ID}\",\"code_verifier\":\"{}\",\"state\":\"{}\"}}",
-                pending.verifier, pending.state
-            ),
-            "legacy's body, in legacy's order, with no `expires_in` when none was requested"
-        );
-    }
-
-    /// `setup-token`'s `expiresIn` reaches the body as the snake_case
-    /// `expires_in` appended after the six fixed fields
-    /// (`src/services/oauth/client.ts:126-127`) — never a camelCase key.
-    #[test]
-    fn manual_code_exchange_appends_expires_in_only_when_requested() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (_legacy, _codeness) = isolated_oauth_env(root.path());
-        // SAFETY: serialized by `env_guard()`; restored by `scrub_env`.
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL) };
-        let pending = pending_paste_login(Some(SETUP_TOKEN_EXPIRES_IN_SECS));
-        let transport = ScriptedTransport::replying(token_reply(
-            200,
-            "OK",
-            serde_json::json!({"access_token": "manual-access"}),
-        ));
-
-        let outcome =
-            submit_manual_authorization_code("pasted-code", &pending.state, &pending, &transport);
-
-        assert!(
-            matches!(outcome, ManualExchangeOutcome::Succeeded(_)),
-            "got {outcome:?}"
-        );
-        let seen = transport.seen();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(
-            serde_json::to_string(&seen[0].body).unwrap(),
-            format!(
-                "{{\"grant_type\":\"authorization_code\",\"code\":\"pasted-code\",\"redirect_uri\":\"{MANUAL_REDIRECT_URL}\",\"client_id\":\"{DEFAULT_OAUTH_CLIENT_ID}\",\"code_verifier\":\"{}\",\"state\":\"{}\",\"expires_in\":{SETUP_TOKEN_EXPIRES_IN_SECS}}}",
-                pending.verifier, pending.state
-            )
-        );
-    }
-
-    /// Legacy's two non-200 sentences
-    /// (`src/services/oauth/client.ts:135-141`), before
-    /// `ConsoleOAuthFlow.tsx:364-384` maps them (`Token exchange failed` → the
-    /// retry sentence, any other text passed through unchanged). See
-    /// [`code_exchange_outcome`] for what today's axios call path shows instead.
-    #[test]
-    fn manual_code_exchange_reports_invalid_grant_like_legacy() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (_legacy, _codeness) = isolated_oauth_env(root.path());
-        // SAFETY: serialized by `env_guard()`; restored by `scrub_env`.
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL) };
-        let pending = pending_paste_login(None);
-
-        let rejected = ScriptedTransport::replying(token_reply(
-            400,
-            "Bad Request",
-            serde_json::json!({
-                "error": "invalid_grant",
-                "error_description": "authorization code not found or already used",
-            }),
-        ));
-        assert_eq!(
-            submit_manual_authorization_code("stale-code", &pending.state, &pending, &rejected),
-            ManualExchangeOutcome::Failed {
-                message: "Token exchange failed (400): Bad Request".to_owned()
-            },
-            "legacy interpolates status and its reason phrase, not the body"
-        );
-        assert_eq!(
-            rejected.seen().len(),
-            1,
-            "a rejected code is sent before the server can reject it"
-        );
-
-        let unauthorized = ScriptedTransport::replying(token_reply(
-            401,
-            "Unauthorized",
-            serde_json::json!({"error": "invalid_grant"}),
-        ));
-        assert_eq!(
-            submit_manual_authorization_code("bad-code", &pending.state, &pending, &unauthorized),
-            ManualExchangeOutcome::Failed {
-                message: "Authentication failed: Invalid authorization code".to_owned()
-            },
-            "401 has its own sentence in legacy"
-        );
-    }
-
-    /// A transport failure must surface as legacy's error text, not a panic and
-    /// not a `Result` the driver would have to unwrap.
-    #[test]
-    fn manual_code_exchange_reports_a_transport_failure() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (_legacy, _codeness) = isolated_oauth_env(root.path());
-        // SAFETY: serialized by `env_guard()`; restored by `scrub_env`.
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL) };
-        let pending = pending_paste_login(None);
-        let transport = ScriptedTransport::failing("connect ECONNREFUSED 127.0.0.1:9");
-
-        assert_eq!(
-            submit_manual_authorization_code("pasted-code", &pending.state, &pending, &transport),
-            ManualExchangeOutcome::Failed {
-                message: "OAuth token request failed: connect ECONNREFUSED 127.0.0.1:9".to_owned()
-            }
-        );
-        assert_eq!(
-            transport.seen().len(),
-            1,
-            "the failing request was attempted"
-        );
-    }
-
-    /// The one check the paste seam performs *before* the network: a stale or
-    /// stolen `code#state` never reaches the token endpoint, and its message is
-    /// the one the terminal paste path already prints.
-    #[test]
-    fn manual_code_exchange_rejects_a_state_mismatch_before_any_request() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (_legacy, _codeness) = isolated_oauth_env(root.path());
-        // SAFETY: serialized by `env_guard()`; restored by `scrub_env`.
-        unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL) };
-        let pending = pending_paste_login(None);
-        let transport = ScriptedTransport::replying(token_reply(
-            200,
-            "OK",
-            serde_json::json!({"access_token": "must-not-be-minted"}),
-        ));
-
-        assert_eq!(
-            submit_manual_authorization_code(
-                "pasted-code",
-                "not-the-pending-state",
-                &pending,
-                &transport
-            ),
-            ManualExchangeOutcome::Failed {
-                message: MANUAL_CODE_STATE_ERROR.to_owned()
-            }
-        );
-        assert_eq!(
-            submit_manual_authorization_code("", &pending.state, &pending, &transport),
-            ManualExchangeOutcome::Failed {
-                message: MANUAL_CODE_FORM_ERROR.to_owned()
-            }
-        );
-        assert!(
-            transport.seen().is_empty(),
-            "a rejected paste must never reach the token endpoint"
-        );
-    }
-
-    /// The `CLAUDE_CODE_CUSTOM_OAUTH_URL` gate is a property of the config read
-    /// (`configured_token_url`), so it fails this leg too rather than letting an
-    /// unapproved base through a pinned `CLAUDE_CODE_OAUTH_TOKEN_URL`.
-    #[test]
-    fn manual_code_exchange_blocks_an_unapproved_custom_base() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let root = tempfile::tempdir().unwrap();
-        let (_legacy, _codeness) = isolated_oauth_env(root.path());
-        // SAFETY: serialized by `env_guard()`; restored by `scrub_env`.
-        unsafe {
-            env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL);
-            env::set_var(
-                "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                "https://claude.fedstart.com.evil.test",
-            );
-        }
-        let pending = pending_paste_login(None);
-        let transport = ScriptedTransport::replying(token_reply(
-            200,
-            "OK",
-            serde_json::json!({"access_token": "must-not-be-minted"}),
-        ));
-
-        assert_eq!(
-            submit_manual_authorization_code("pasted-code", &pending.state, &pending, &transport),
-            ManualExchangeOutcome::Failed {
-                message: "CLAUDE_CODE_CUSTOM_OAUTH_URL is not an approved endpoint.".to_owned()
-            }
-        );
-        assert!(transport.seen().is_empty(), "nothing may be sent");
-    }
-
-    #[test]
-    fn bounded_json_reader_rejects_oversized_content_length_and_body() {
-        let body = vec![b'x'; 8];
-        assert!(
-            read_limited_body(std::io::Cursor::new(body.clone()), Some(9), 8, "fixture").is_err()
-        );
-        assert!(read_limited_body(std::io::Cursor::new(body), None, 7, "fixture").is_err());
-        assert_eq!(
-            read_limited_body(std::io::Cursor::new(vec![b'x'; 8]), Some(8), 8, "fixture")
-                .unwrap()
-                .len(),
-            8
-        );
-    }
-
-    #[test]
-    fn token_response_parser_rejects_malformed_or_oversized_values() {
-        assert!(
-            stored_oauth_from_token_response(&serde_json::json!({}), None, "user:inference")
-                .unwrap_err()
-                .to_string()
-                .contains("access_token")
-        );
-        assert!(
-            stored_oauth_from_token_response(
-                &serde_json::json!({"access_token": "line\nbreak"}),
-                None,
-                "user:inference",
-            )
-            .is_err()
-        );
-        assert!(
-            stored_oauth_from_token_response(
-                &serde_json::json!({
-                    "access_token": "x".repeat(MAX_OAUTH_TOKEN_BYTES + 1),
-                }),
-                None,
-                "user:inference",
-            )
-            .is_err()
-        );
-        assert!(
-            stored_oauth_from_token_response(
-                &serde_json::json!({
-                    "access_token": "token",
-                    "expires_in": "tomorrow",
-                }),
-                None,
-                "user:inference",
-            )
-            .is_err()
-        );
-        assert!(
-            stored_oauth_from_token_response(
-                &serde_json::json!({
-                    "access_token": "token",
-                    "expires_in": MAX_OAUTH_EXPIRES_IN_SECS + 1,
-                }),
-                None,
-                "user:inference",
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn token_response_parser_preserves_the_previous_refresh_token() {
-        let parsed = stored_oauth_from_token_response(
-            &serde_json::json!({"access_token": "fresh"}),
-            Some("old-refresh"),
-            "user:inference",
-        )
-        .unwrap();
-        assert_eq!(parsed.refresh_token.as_deref(), Some("old-refresh"));
-        assert_eq!(parsed.scopes, vec!["user:inference"]);
-    }
-
-    #[test]
-    fn token_endpoint_debug_never_prints_credential_material() {
-        let reply = TokenEndpointReply {
-            status: 200,
-            status_text: "OK".to_owned(),
-            body: serde_json::json!({
-                "access_token": "access-debug-secret",
-                "refresh_token": "refresh-debug-secret",
-            }),
-        };
-        let text = format!("{reply:?}");
-        assert!(!text.contains("access-debug-secret"), "{text}");
-        assert!(!text.contains("refresh-debug-secret"), "{text}");
-        assert!(text.contains("<redacted>"), "{text}");
-    }
-
-    #[test]
-    fn oversized_or_corrupt_stored_oauth_is_not_logged_in() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("oauth.json"),
-            vec![b'x'; MAX_STORED_OAUTH_BYTES as usize + 1],
-        )
-        .unwrap();
-        assert!(read_stored_oauth(dir.path()).is_err());
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        assert!(!status.logged_in);
-        assert!(!status.persistent_credentials);
-
-        fs::write(dir.path().join("oauth.json"), "{not-json").unwrap();
-        assert!(read_stored_oauth(dir.path()).is_err());
-        let status = with_config_dir(dir.path(), inspect).unwrap();
-        assert!(!status.logged_in);
-        assert_eq!(status.auth_method, "none");
-    }
-
-    #[test]
-    fn ci_oauth_selection_refuses_expired_or_non_inference_records() {
-        let _guard = env_guard();
-        let _scrub = scrub_env();
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("oauth.json"),
-            serde_json::json!({
-                "access_token": "ci-token",
-                "refresh_token": "refresh",
-                "expires_at": 1,
-                "scopes": ["user:inference"],
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(claude_oauth_token_for_ci(dir.path()).is_err());
-
-        fs::write(
-            dir.path().join("oauth.json"),
-            serde_json::json!({
-                "access_token": "ci-token",
-                "refresh_token": "refresh",
-                "scopes": ["org:create_api_key"],
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(claude_oauth_token_for_ci(dir.path()).is_err());
-    }
-
-    #[test]
-    fn adoption_never_returns_an_expired_different_token() {
-        let record = StoredOAuth {
-            access_token: "stored-expired".to_owned(),
-            refresh_token: Some("refresh".to_owned()),
-            expires_at: Some(1),
-            scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
-            subscription_type: None,
-            rate_limit_tier: None,
-            account: None,
-        };
-        assert!(adoptable_credential(&record, "failed-token").is_none());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

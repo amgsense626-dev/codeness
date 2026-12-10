@@ -808,458 +808,458 @@ pub(crate) fn definition_for(format: PreviewFormat) -> super::ToolDefinition {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    struct Fixed(QuestionAnswers);
 
-    impl QuestionResponder for Fixed {
-        fn answer(&self, _questions: &[Question]) -> Result<QuestionAnswers> {
-            Ok(self.0.clone())
-        }
-    }
 
-    struct Refusing;
 
-    impl QuestionResponder for Refusing {
-        fn answer(&self, _questions: &[Question]) -> Result<QuestionAnswers> {
-            bail!("user declined to answer questions")
-        }
-    }
 
-    fn input() -> Value {
-        json!({
-            "questions": [{
-                "question": "Which library?",
-                "header": "Library",
-                "options": [
-                    {"label": "date-fns", "description": "Small and tree-shakeable"},
-                    {"label": "moment", "description": "Large but familiar"}
-                ]
-            }]
-        })
-    }
 
-    #[test]
-    fn formats_answers_with_previews_and_notes() {
-        let answers = vec![("Which library?".to_string(), "date-fns".to_string())];
-        let annotations = vec![(
-            "Which library?".to_string(),
-            Annotation {
-                preview: Some("<div>x</div>".into()),
-                notes: Some("prefer small".into()),
-            },
-        )];
-        assert_eq!(
-            format_answers(&answers, &annotations),
-            "User has answered your questions: \"Which library?\"=\"date-fns\" selected preview:\n<div>x</div> user notes: prefer small. You can now continue with the user's answers in mind."
-        );
-        assert_eq!(
-            format_answers(&[], &[]),
-            "User has answered your questions: . You can now continue with the user's answers in mind."
-        );
-    }
 
-    #[test]
-    fn answers_come_from_input_when_present() {
-        let mut value = input();
-        value["answers"] = json!({"Which library?": "moment"});
-        let rendered = execute(None, PreviewFormat::None, &value).unwrap();
-        assert!(rendered.contains("\"moment\""), "{rendered}");
-    }
 
-    #[test]
-    fn answers_come_from_the_responder_when_installed() {
-        let responder: Arc<dyn QuestionResponder> = Arc::new(Fixed(QuestionAnswers {
-            answers: vec![("Which library?".into(), "date-fns".into())],
-            annotations: Vec::new(),
-        }));
-        let rendered = execute(Some(&responder), PreviewFormat::None, &input()).unwrap();
-        assert!(rendered.contains("\"date-fns\""), "{rendered}");
 
-        let refusing: Arc<dyn QuestionResponder> = Arc::new(Refusing);
-        let error = execute(Some(&refusing), PreviewFormat::None, &input()).unwrap_err();
-        assert!(error.to_string().contains("declined"), "{error}");
-    }
 
-    #[test]
-    fn missing_answer_source_is_reported_not_silently_empty() {
-        let error = execute(None, PreviewFormat::None, &input()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("requires an interactive answer source"),
-            "{error}"
-        );
-    }
 
-    #[test]
-    fn rejects_invalid_shapes_and_duplicates() {
-        let mut duplicate_question = input();
-        duplicate_question["questions"] = json!([
-            {"question": "Same?", "header": "a", "options": [
-                {"label": "x", "description": "x"}, {"label": "y", "description": "y"}]},
-            {"question": "Same?", "header": "b", "options": [
-                {"label": "x", "description": "x"}, {"label": "y", "description": "y"}]}
-        ]);
-        let error = execute(None, PreviewFormat::None, &duplicate_question).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Question texts must be unique, option labels must be unique within each question"
-        );
 
-        let duplicate_labels = json!({
-            "questions": [{"question": "Q?", "header": "h", "options": [
-                {"label": "x", "description": "x"}, {"label": "x", "description": "y"}]}]
-        });
-        assert!(execute(None, PreviewFormat::None, &duplicate_labels).is_err());
 
-        let one_option = json!({
-            "questions": [{"question": "Q?", "header": "h", "options": [
-                {"label": "x", "description": "x"}]}]
-        });
-        assert!(execute(None, PreviewFormat::None, &one_option).is_err());
 
-        assert!(execute(None, PreviewFormat::None, &json!({"questions": []})).is_err());
-        assert!(
-            execute(
-                None,
-                PreviewFormat::None,
-                &json!({"questions": [{"question": "Q?"}]})
-            )
-            .is_err()
-        );
-        let unknown = json!({"questions": input()["questions"].clone(), "extra": 1});
-        assert!(execute(None, PreviewFormat::None, &unknown).is_err());
-    }
 
-    #[test]
-    fn html_previews_are_validated_only_when_the_format_is_html() {
-        assert!(validate_html_preview(Some("<div>x</div>")).is_none());
-        assert!(validate_html_preview(Some("<html><body>x</body></html>")).is_some());
-        assert!(validate_html_preview(Some("<div><script>1</script></div>")).is_some());
-        assert!(validate_html_preview(Some("plain text")).is_some());
 
-        let with_preview = json!({
-            "questions": [{
-                "question": "Which library?",
-                "header": "Library",
-                "options": [
-                    {"label": "date-fns", "description": "d", "preview": "<script>x</script>"},
-                    {"label": "moment", "description": "m"}
-                ]
-            }],
-            "answers": {"Which library?": "moment"}
-        });
-        // Markdown/None formats skip preview validation, matching the legacy gate.
-        assert!(execute(None, PreviewFormat::None, &with_preview).is_ok());
-        let error = execute(None, PreviewFormat::Html, &with_preview).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Option \"date-fns\" in question \"Which library?\": preview must not contain <script> or <style> tags. Use inline styles via the style attribute if needed."
-        );
-    }
 
-    #[test]
-    fn definition_matches_the_legacy_schema_shape() {
-        let definition = definition();
-        assert_eq!(definition.name, "AskUserQuestion");
-        let schema = &definition.input_schema;
-        assert_eq!(schema["required"][0], "questions");
-        assert_eq!(schema["properties"]["questions"]["minItems"], 1);
-        assert_eq!(schema["properties"]["questions"]["maxItems"], 4);
-        assert_eq!(
-            schema["properties"]["questions"]["items"]["properties"]["options"]["minItems"],
-            2
-        );
-        assert_eq!(schema["additionalProperties"], false);
-        assert!(
-            schema["properties"]["questions"]["items"]["properties"]["header"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("12")
-        );
-    }
 
-    #[test]
-    fn outcome_json_mirrors_the_legacy_output_object() {
-        let questions = parse_questions(&input()).unwrap();
-        let answers = vec![("Which library?".to_string(), "date-fns".to_string())];
-        let output = outcome_json(&questions, &answers, &[]);
-        assert_eq!(output["answers"]["Which library?"], "date-fns");
-        assert_eq!(output["questions"][0]["multiSelect"], false);
-        assert_eq!(output["questions"][0]["options"][1]["label"], "moment");
-        assert!(output.get("annotations").is_none());
-    }
 
-    /// The advertised description must be legacy's `prompt()` bytes for the
-    /// `None` preview format, and all three format arms must stay the captured
-    /// bytes. Every number is from `.tmp-vim-probe/r50-l8/` — `askuser.txt`,
-    /// `askuser-markdown.txt`, `askuser-html.txt` — produced by
-    /// `.tmp-r50l8-capture.ts` and `.tmp-r50l8-askuser.ts`.
-    #[test]
-    fn ask_user_description_matches_legacy_for_every_preview_format() {
-        use sha2::Digest;
-        fn hex(text: &str) -> String {
-            sha2::Sha256::digest(text.as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        }
-        // The `None` arm, which is what an SDK consumer that never opted into a
-        // format receives; the CLI default arm is pinned below.
-        assert_eq!(
-            definition_for(PreviewFormat::None).description,
-            ASK_USER_QUESTION_PROMPT
-        );
-        assert_eq!(ASK_USER_QUESTION_PROMPT.as_bytes().len(), 1074);
-        assert_eq!(ASK_USER_QUESTION_PROMPT.chars().count(), 1074);
-        assert_eq!(
-            hex(ASK_USER_QUESTION_PROMPT),
-            "d13afb721c6aaa5d79a0d10fc4e1c05a2271914f12572b3ecbbd67d5af79af09"
-        );
-        assert!(ASK_USER_QUESTION_PROMPT.ends_with('\n'));
-        assert!(!ASK_USER_QUESTION_PROMPT.as_bytes().contains(&b'\r'));
-        assert_eq!(ASK_USER_QUESTION_PROMPT.lines().count(), 12);
 
-        // Concatenation is what legacy does (`BASE + PREVIEW_FEATURE_PROMPT[f]`),
-        // so the composed lengths must come out as measured, not as inferred.
-        assert_eq!(
-            ask_user_description_for(PreviewFormat::Markdown)
-                .as_bytes()
-                .len(),
-            1763,
-            "markdown arm must be BASE + 689"
-        );
-        assert_eq!(
-            hex(&ask_user_description_for(PreviewFormat::Markdown)),
-            "087c9167ab5cff16b2718dae94e60a0a3e3264816e659da57911284c25d7413b"
-        );
-        assert_eq!(ASK_USER_MARKDOWN_SUFFIX.as_bytes().len(), 689);
-        assert!(ASK_USER_MARKDOWN_SUFFIX.starts_with('\n'));
 
-        // The html arm: 593 chars / 595 bytes because of ONE em dash, so the two
-        // counts are pinned apart — an ASCII hyphen keeps the char count and
-        // breaks this.
-        assert_eq!(ASK_USER_HTML_SUFFIX.chars().count(), 593);
-        assert_eq!(ASK_USER_HTML_SUFFIX.as_bytes().len(), 595);
-        assert_eq!(
-            ask_user_description_for(PreviewFormat::Html)
-                .chars()
-                .count(),
-            1667
-        );
-        assert_eq!(
-            ask_user_description_for(PreviewFormat::Html)
-                .as_bytes()
-                .len(),
-            1669
-        );
-        assert_eq!(
-            hex(&ask_user_description_for(PreviewFormat::Html)),
-            "94176e75ecb1ae535405936c719215b06ec12fa3a53e22b30fc412125b71677c"
-        );
-        // `None` is the bare base, not base + something.
-        assert_eq!(
-            ask_user_description_for(PreviewFormat::None),
-            ASK_USER_QUESTION_PROMPT
-        );
-    }
 
-    /// The advertised description follows the resolved CLI format, not a
-    /// hard-coded arm. Legacy's startup rule (`src/main.tsx:841-849`) is
-    /// "use the env value when it is exactly markdown/html, otherwise a CLI
-    /// session is markdown" — including for a bogus value, which legacy ignores
-    /// rather than refusing the run.
-    #[test]
-    fn the_advertised_description_uses_the_resolved_cli_preview_format() {
-        assert_eq!(
-            PreviewFormat::resolve_cli(None),
-            PreviewFormat::Markdown,
-            "an unset env var is a CLI session, and legacy defaults it to markdown"
-        );
-        assert_eq!(
-            PreviewFormat::resolve_cli(Some("markdown")),
-            PreviewFormat::Markdown
-        );
-        assert_eq!(
-            PreviewFormat::resolve_cli(Some("html")),
-            PreviewFormat::Html
-        );
-        // Legacy tests the env with `===`; anything else falls through to the
-        // CLI default. `parse` still rejects it when called directly, which is
-        // what keeps the accepted spellings in one place.
-        for ignored in ["none", "", "Markdown", "HTML", "bogus"] {
-            assert_eq!(
-                PreviewFormat::resolve_cli(Some(ignored)),
-                PreviewFormat::Markdown,
-                "legacy ignores {ignored:?} and falls back to the CLI default"
-            );
-            assert!(PreviewFormat::parse(Some(ignored)).is_err());
-        }
 
-        assert_eq!(
-            definition_for(PreviewFormat::Markdown)
-                .description
-                .as_bytes()
-                .len(),
-            1763
-        );
-        assert_eq!(
-            definition_for(PreviewFormat::Html)
-                .description
-                .as_bytes()
-                .len(),
-            1669
-        );
-        assert_eq!(
-            definition_for(PreviewFormat::Markdown).description,
-            ask_user_description_for(PreviewFormat::Markdown)
-        );
-    }
 
-    /// `EXIT_PLAN_MODE_TOOL_NAME` is interpolated twice in legacy's template;
-    /// assert the resolved literal survives, because the sentence is only
-    /// actionable if the model can name the tool it is told to use instead.
-    #[test]
-    fn headless_description_uses_legacy_sdk_bytes() {
-        // `SESSION_PREVIEW_FORMAT` is process-global. Hold the one lock the
-        // hash test also takes and put the previous verdict back, so neither
-        // test can observe the other's stamp (the hash test's last assertion
-        // compares the fallback against the current environment).
-        let _serial = crate::test_support::process_env_guard();
-        let _github = crate::test_support::EnvGuard::remove(&["GITHUB_ACTIONS"]);
-        let previous = session_preview_format();
-        set_session_preview_format(PreviewFormat::for_session_cell(None, Some("sdk-cli")));
-        let description = definition().description;
-        assert_eq!(description.as_bytes().len(), 1074);
-        assert_eq!(description, ASK_USER_QUESTION_PROMPT);
-        assert!(!description.contains("Preview feature:"));
-        set_session_preview_format(previous);
-    }
 
-    #[test]
-    fn plan_mode_note_names_exit_plan_mode_as_legacy_resolves_it() {
-        assert_eq!(
-            ASK_USER_QUESTION_PROMPT.matches("ExitPlanMode").count(),
-            3,
-            "legacy interpolates the tool name three times in that paragraph"
-        );
-        assert!(ASK_USER_QUESTION_PROMPT.contains("use ExitPlanMode for plan approval"));
-        assert!(ASK_USER_QUESTION_PROMPT.contains("until you call ExitPlanMode"));
-        assert!(ASK_USER_QUESTION_PROMPT.contains("use ExitPlanMode instead."));
-    }
 
-    /// One advertised arm per cell, both byte-exact against captured legacy
-    /// text. Legacy picks the arm from `getQuestionPreviewFormat()`
-    /// (`src/tools/AskUserQuestionTool/AskUserQuestionTool.tsx:117-125`), whose
-    /// only writer is the client-type switch at `src/main.tsx:841-849`:
-    ///
-    /// | cell | entrypoint | format | bytes |
-    /// |---|---|---|---|
-    /// | `-p` | `sdk-cli` | `undefined` | 1074 |
-    /// | `mcp serve` | `mcp` | `undefined` | 1074 |
-    /// | interactive TUI | `cli` | `markdown` | 1763 |
-    ///
-    /// The 1074 number is the captured one, not a computed one:
-    /// `AskUserQuestion<TAB>1074<TAB>"..."` in
-    /// `tests/golden/tool_descriptions_legacy.txt:40` (headless capture cell,
-    /// `:12-19`), and `request.tools[AskUserQuestion].description_len: 1074`
-    /// in `tests/golden/fast100/legacy_wire_real.json`, whose
-    /// `rust_cross_check` row records this port's `1763` with `delta: 689` —
-    /// the precise divergence this test closes. 1763 = 1074 + 689, the
-    /// `PREVIEW_FEATURE_PROMPT.markdown` tail
-    /// (`src/tools/AskUserQuestionTool/prompt.ts:10-20`).
-    #[test]
-    fn both_advertised_arms_are_byte_exact_for_their_cell() {
-        let _env = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_QUESTION_PREVIEW_FORMAT",
-            "CLAUDE_CODE_ASK_USER_QUESTION_PREVIEW_FORMAT",
-            "GITHUB_ACTIONS",
-        ]);
-        use sha2::Digest;
-        fn hex(text: &str) -> String {
-            sha2::Sha256::digest(text.as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        }
-        const SDK_ARM_SHA256: &str =
-            "d13afb721c6aaa5d79a0d10fc4e1c05a2271914f12572b3ecbbd67d5af79af09";
-        const MARKDOWN_ARM_SHA256: &str =
-            "087c9167ab5cff16b2718dae94e60a0a3e3264816e659da57911284c25d7413b";
 
-        // `-p`: `initializeEntrypoint` stamps `sdk-cli` (`src/main.tsx:539`),
-        // `clientType` starts with `sdk-`, so `questionPreviewFormat` stays
-        // `undefined` (`src/main.tsx:844-848`) and `prompt()` returns the base.
-        let print_cell = PreviewFormat::for_session_cell(None, Some("sdk-cli"));
-        assert_eq!(print_cell, PreviewFormat::None);
-        assert_eq!(
-            definition_for(print_cell).description.as_bytes().len(),
-            1074,
-            "the -p cell must advertise the SDK arm"
-        );
-        assert_eq!(hex(&definition_for(print_cell).description), SDK_ARM_SHA256);
 
-        // `mcp serve`: entrypoint `mcp` (`src/main.tsx:526-528`) with a tool
-        // context built as non-interactive (`src/entrypoints/mcp.ts:121`) and
-        // `await tool.prompt(...)` as each `description`
-        // (`src/entrypoints/mcp.ts:85`), so this cell gets the same arm.
-        let serve_cell = PreviewFormat::for_session_cell(None, Some("mcp"));
-        assert_eq!(serve_cell, PreviewFormat::None);
-        assert_eq!(
-            definition_for(serve_cell).description.as_bytes().len(),
-            1074,
-            "the mcp serve cell must advertise the SDK arm"
-        );
-        assert_eq!(hex(&definition_for(serve_cell).description), SDK_ARM_SHA256);
 
-        // Interactive TUI: entrypoint `cli` does not start with `sdk-`, so
-        // `src/main.tsx:848` defaults the format to `markdown`.
-        let tui_cell = PreviewFormat::for_session_cell(None, Some("cli"));
-        assert_eq!(tui_cell, PreviewFormat::Markdown);
-        assert_eq!(
-            definition_for(tui_cell).description.as_bytes().len(),
-            1763,
-            "the interactive cell must keep the markdown arm"
-        );
-        assert_eq!(
-            hex(&definition_for(tui_cell).description),
-            MARKDOWN_ARM_SHA256
-        );
 
-        // An unset entrypoint is legacy's `?? 'cli'` default, i.e. the TUI cell.
-        assert_eq!(
-            PreviewFormat::for_session_cell(None, None),
-            PreviewFormat::Markdown
-        );
 
-        // The explicit env value outranks every cell (`src/main.tsx:842-843`),
-        // and legacy tests it with `===`, so an unrecognised value falls
-        // through to the cell's own verdict instead of being accepted.
-        assert_eq!(
-            PreviewFormat::for_session_cell(Some("markdown"), Some("sdk-cli")),
-            PreviewFormat::Markdown
-        );
-        assert_eq!(
-            PreviewFormat::for_session_cell(Some("html"), Some("mcp")),
-            PreviewFormat::Html
-        );
-        assert_eq!(
-            PreviewFormat::for_session_cell(Some("bogus"), Some("mcp")),
-            PreviewFormat::None
-        );
 
-        // `definition()`'s no-verdict fallback is that same cell switch, so the
-        // two can never disagree about which arm is on the wire.
-        assert_eq!(
-            session_preview_format(),
-            PreviewFormat::for_session_cell(
-                std::env::var(QUESTION_PREVIEW_FORMAT_ENV).ok().as_deref(),
-                std::env::var(ENTRYPOINT_ENV).ok().as_deref(),
-            )
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

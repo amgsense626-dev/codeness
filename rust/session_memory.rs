@@ -1538,1152 +1538,1152 @@ pub fn read_session_memory_content(
 // Tests
 // ===========================================================================
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // ---- JS-faithful primitives -------------------------------------------
-
-    #[test]
-    fn rough_token_count_matches_js_math_round() {
-        // len 0..=13 cross-checked against live node v24 (probe rounds table);
-        // the rest follow the identical half-up rule.
-        for (len, want) in [
-            (0usize, 0u64),
-            (1, 0),
-            (2, 1),
-            (3, 1),
-            (4, 1),
-            (5, 1),
-            (6, 2),
-            (7, 2),
-            (8, 2),
-            (9, 2),
-            (10, 3),
-            (11, 3),
-            (13, 3),
-            (14, 4),
-            (15, 4),
-            (17, 4),
-            (18, 5),
-        ] {
-            let s = "x".repeat(len);
-            assert_eq!(rough_token_count(&s), want, "len {len}");
-        }
-        // half-up exactly at boundaries: 2 units -> 0.5 -> 1; 6 -> 1.5 -> 2
-        assert_eq!(rough_token_count("xx"), 1);
-        assert_eq!(rough_token_count("xxxxxx"), 2);
-    }
-
-    #[test]
-    fn rough_token_count_uses_utf16_units_like_js() {
-        // '\u{1F600}'.length == 2, flag pair == 4 (probe-pinned values).
-        assert_eq!(utf16_len("\u{1F600}"), 2);
-        assert_eq!(utf16_len("\u{1F1FA}\u{1F1F8}"), 4);
-        assert_eq!(rough_token_count("\u{1F600}\u{1F600}\u{1F600}\u{1F600}"), 2);
-        // CJK stays 1 unit per char (3 bytes each): 4 chars == 4 units == 1 token
-        assert_eq!(rough_token_count("中中中中"), 1);
-        // explicit bytes-per-token (the json-family 2 from tokenEstimation.ts)
-        assert_eq!(rough_token_count_estimation("xxxxx", 2), 3);
-    }
-
-    #[test]
-    fn js_trim_strips_exactly_the_js_whitespace_set() {
-        let singles = [
-            '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{a0}', '\u{1680}',
-        ];
-        for c in singles {
-            let s = format!("{c}abc{c}");
-            assert_eq!(js_trim(&s), "abc", "U+{:04X}", c as u32);
-        }
-        for cp in 0x2000u32..=0x200a {
-            let c = char::from_u32(cp).unwrap();
-            assert_eq!(js_trim(&format!("{c}abc{c}")), "abc");
-        }
-        for c in [
-            '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}', '\u{feff}',
-        ] {
-            assert_eq!(js_trim(&format!("{c}abc{c}")), "abc", "U+{:04X}", c as u32);
-        }
-        // The two divergences from Rust trim(), pinned by the engine probe:
-        assert_eq!(js_trim("\u{85}abc"), "\u{85}abc", "JS keeps NEL");
-        assert_eq!(js_trim("\u{feff}abc"), "abc", "JS strips BOM");
-        // ZWSP / WJ are in NEITHER set:
-        assert_eq!(js_trim("\u{200b}abc\u{200b}"), "\u{200b}abc\u{200b}");
-        assert_eq!(js_trim("\u{2060}abc"), "\u{2060}abc");
-    }
-
-    #[test]
-    fn fs_inaccessible_matches_legacy_code_set() {
-        for k in [
-            ErrorKind::NotFound,
-            ErrorKind::PermissionDenied,
-            ErrorKind::NotADirectory,
-            ErrorKind::TooManyLinks, // ELOOP arrives as this on Windows; FilesystemLoop is unstable (probe: os 1142 -> TooManyLinks)
-        ] {
-            assert!(is_fs_inaccessible(k), "{k:?}");
-        }
-        // EROFS / ENOSPC etc. are NOT in the legacy set:
-        assert!(!is_fs_inaccessible(ErrorKind::ReadOnlyFilesystem));
-        assert!(!is_fs_inaccessible(ErrorKind::StorageFull));
-        assert!(!is_fs_inaccessible(ErrorKind::Other));
-    }
-
-    // ---- templates ----------------------------------------------------------
-
-    #[test]
-    fn default_template_bytes_match_spec() {
-        let t = default_session_memory_template();
-        // Pinned by node extraction of the LF-normalized spec source.
-        assert_eq!(utf16_len(&t), 1168);
-        assert!(t.starts_with('\n'), "post-backtick newline is part of it");
-        assert!(t.ends_with(
-            "_Step by step, what was attempted, done? Very terse summary for each step_\n"
-        ));
-        assert_eq!(t.bytes().filter(|b| *b == b'\r').count(), 0);
-        let headers: Vec<&str> = t.split('\n').filter(|l| l.starts_with("# ")).collect();
-        assert_eq!(
-            headers,
-            DEFAULT_TEMPLATE_SECTION_HEADERS
-                .iter()
-                .map(|s| *s)
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn default_update_prompt_bytes_match_spec() {
-        let p = default_update_prompt();
-        assert_eq!(utf16_len(&p), 3442);
-        assert!(p.starts_with("IMPORTANT: This message and these instructions are NOT part"));
-        // The ONE interpolation in the TS template resolved to 2000:
-        assert!(p.contains("under ~2000 tokens/words"));
-        assert!(!p.contains("${"));
-        // The variable holes survive for substitute_variables to fill:
-        assert_eq!(p.matches("{{notesPath}}").count(), 2);
-        assert!(p.contains("{{currentNotes}}"));
-        assert_eq!(p.bytes().filter(|b| *b == b'\r').count(), 0);
-    }
-
-    // ---- section analysis -----------------------------------------------------
-
-    #[test]
-    fn analyze_sections_drops_preamble_and_keeps_blank_sections() {
-        let a = analyze_section_sizes("preamble text\n# A\nbody\n");
-        assert_eq!(a, vec![("# A".to_string(), 1u64)]); // 'body' = 4 units
-        // blank-content section: ['   '] is a non-empty array -> kept, 0 tokens
-        let b = analyze_section_sizes("# A\n   \n# B\nx\n");
-        assert_eq!(
-            b,
-            vec![("# A".to_string(), 0u64), ("# B".to_string(), 0u64)]
-        ); // "x" is 1 unit -> round(1/4) = 0
-    }
-
-    #[test]
-    fn analyze_section_boundary_shapes() {
-        assert!(analyze_section_sizes("").is_empty());
-        // header with NO following lines: dropped (currentContent empty)
-        assert!(analyze_section_sizes("# Only").is_empty());
-        // header followed by one empty line: [''] non-empty -> kept at 0
-        assert_eq!(
-            analyze_section_sizes("# H\n"),
-            vec![("# H".to_string(), 0u64)]
-        );
-        // CRLF-ish input: split on \n only, the key carries the \r, and the
-        // trimmed content "body here" = 9 units -> round(9/4) = 2
-        assert_eq!(
-            analyze_section_sizes("# H\r\nbody here\r\n"),
-            vec![("# H\r".to_string(), 2u64)]
-        );
-    }
-
-    #[test]
-    fn analyze_section_content_trim_uses_js_trim() {
-        // NBSP and BOM are JS-whitespace: pure-whitespace section -> 0 tokens
-        assert_eq!(
-            analyze_section_sizes("# H\n\u{a0}\u{feff}\n"),
-            vec![("# H".to_string(), 0u64)]
-        );
-        // NEL is NOT JS whitespace -> 1 unit survives -> round(1/4) = 0
-        assert_eq!(
-            analyze_section_sizes("# H\n\u{85}\n"),
-            vec![("# H".to_string(), 0u64)]
-        );
-    }
-
-    #[test]
-    fn reminders_four_quadrants_exact_strings() {
-        let big = "# Big".to_string();
-        // (1) nothing oversized, under budget -> silent
-        assert_eq!(generate_section_reminders(&[(big.clone(), 2000)], 3000), "");
-        // (2) oversized but within total budget
-        let only = generate_section_reminders(&[(big.clone(), 2001)], 3000);
-        assert!(only.starts_with(
-            "\n\nIMPORTANT: The following sections exceed the per-section limit and MUST be condensed:\n"
-        ));
-        assert!(only.ends_with("- \"# Big\" is ~2001 tokens (limit: 2000)"));
-        // (3) all sections sized fine but over total budget
-        let budget = generate_section_reminders(&[], 12001);
-        assert!(budget.starts_with(
-            "\n\nCRITICAL: The session memory file is currently ~12001 tokens, which exceeds the maximum of 12000 tokens."
-        ));
-        // (4) both: CRITICAL part first, then the 'Oversized sections to condense' label
-        let both = generate_section_reminders(&[(big.clone(), 2500)], 12001);
-        let crit_at = both.find("CRITICAL").unwrap();
-        let over_at = both.find("Oversized sections to condense:\n").unwrap();
-        assert!(crit_at < over_at);
-        assert!(both.ends_with("- \"# Big\" is ~2500 tokens (limit: 2000)"));
-    }
-
-    #[test]
-    fn reminders_sort_descending_stable_like_js() {
-        // Probe-pinned: entries Zebra,Apple,Mango,Banana; after descending
-        // sort the order is Apple, Zebra, Mango, Banana (ties keep insertion).
-        let sizes = vec![
-            ("# Zebra".to_string(), 3000u64),
-            ("# Apple".to_string(), 5000u64),
-            ("# Mango".to_string(), 3000u64),
-            ("# Banana".to_string(), 3000u64),
-        ];
-        let out = generate_section_reminders(&sizes, 100);
-        let positions: Vec<usize> = ["# Apple", "# Zebra", "# Mango", "# Banana"]
-            .iter()
-            .map(|h| out.find(h).unwrap())
-            .collect();
-        let mut ascending = positions.clone();
-        ascending.sort();
-        assert_eq!(positions, ascending, "emitted Apple,Zebra,Mango,Banana");
-    }
-
-    #[test]
-    fn analyze_sections_collapses_duplicate_headers_like_record() {
-        // JS Record semantics (differential-probe pinned): a repeated header
-        // keeps its FIRST insertion position but takes the LAST estimate.
-        // '# A' aaaa(4u -> 1), '# B' bbbbbb(6u -> 2), '# A' again xxxxxxxxxx
-        // (10u -> 3) -> position of first '# A', value 3.
-        let dup = analyze_section_sizes("# A\naaaa\n# B\nbbbbbb\n# A\nxxxxxxxxxx\n");
-        assert_eq!(
-            dup,
-            vec![("# A".to_string(), 3u64), ("# B".to_string(), 2u64)]
-        );
-    }
-
-    // ---- substitute_variables ---------------------------------------------------
-
-    #[test]
-    fn substitute_variables_matches_js_regex_semantics() {
-        // All expected outputs pinned by the live-engine probe (subs table).
-        let cases: Vec<(&str, &[(&str, &str)], &str)> = vec![
-            ("{{{foo}}}", &[("foo", "X")][..], "{X}"),
-            ("{{ключ}}", &[("ключ", "X")][..], "{{ключ}}"), // \w is ASCII-only
-            ("{{a_b1}}", &[("a_b1", "X")][..], "X"),
-            ("{{9a}}", &[("9a", "X")][..], "X"), // leading digit is \w
-            ("{{a}}", &[("a", "$&$'$$")][..], "$&$'$$"), // values are literal
-            ("{{a}}", &[("a", "$<x>")][..], "$<x>"),
-            ("{{a}}", &[("a", "{{b}}"), ("b", "C")][..], "{{b}}"), // single pass
-            ("{{}}", &[("", "X")][..], "{{}}"),                    // \w+ needs >= 1 char
-            ("{{ a }}", &[("a", "X")][..], "{{ a }}"),
-            ("{{zzz}}", &[("a", "X")][..], "{{zzz}}"), // unknown kept
-            ("{{toString}}", &[][..], "{{toString}}"), // own-property only
-        ];
-        for (template, vars, want) in cases {
-            assert_eq!(substitute_variables(template, vars), want, "{template}");
-        }
-    }
-
-    #[test]
-    fn build_update_prompt_end_to_end_shape() {
-        let notes = "# Session Title\nreal title line of text\n";
-        let p =
-            build_session_memory_update_prompt(&default_update_prompt(), notes, "/mem/summary.md");
-        // {{notesPath}} appears twice in the template
-        assert_eq!(p.matches("/mem/summary.md").count(), 2);
-        // the notes text landed inside the <current_notes_content> fence
-        assert!(p.contains("real title line of text"));
-        assert!(!p.contains("{{currentNotes}}"));
-        assert!(!p.contains("{{notesPath}}"));
-        // notes are tiny -> no reminders tail
-        assert!(!p.contains("MUST be condensed"));
-        assert!(!p.contains("CRITICAL: The session memory file"));
-    }
-
-    #[test]
-    fn is_session_memory_empty_js_trim_semantics() {
-        let t = default_session_memory_template();
-        assert!(is_session_memory_empty(&t, &t));
-        assert!(is_session_memory_empty(&format!("{t}\n\n   "), &t));
-        // BOM alone against an empty template part: js trims it away
-        assert!(js_trim("\u{feff}\u{feff}").is_empty());
-        assert!(
-            !is_session_memory_empty("\u{85}", &t),
-            "NEL is content to JS"
-        );
-        assert!(!is_session_memory_empty(&format!("{t}\nfilled"), &t));
-    }
-
-    // ---- truncation -----------------------------------------------------------
-
-    #[test]
-    fn truncate_passes_small_and_drops_nothing() {
-        let s = "# A\nsmall\n# B\nmore\n";
-        let (out, t) = truncate_session_memory_for_compact(s);
-        assert_eq!(out, s);
-        assert!(!t);
-    }
-
-    #[test]
-    fn truncate_boundary_and_marker() {
-        // Line of exactly budget-1 chars passes the first gate: 0+7999+1 == 8000
-        // is NOT > 8000. The next line 8000+6+1 > 8000 breaks.
-        let big_line = "x".repeat(MAX_SECTION_CHARS - 1);
-        let s = format!("# Big\n{big_line}\nsecond\n");
-        let (out, t) = truncate_session_memory_for_compact(&s);
-        assert!(t);
-        assert!(out.contains(&big_line));
-        assert!(!out.contains("second"));
-        // marker is a line starting with \n -> join leaves a blank line before it
-        assert!(out.ends_with("\n\n[... section truncated for length ...]"));
-        // a lone over-budget line keeps header only
-        let over = "x".repeat(MAX_SECTION_CHARS + 1);
-        let (out2, t2) = truncate_session_memory_for_compact(&format!("# Big\n{over}\n"));
-        assert!(t2);
-        assert!(!out2.contains("xxxx"));
-    }
-
-    #[test]
-    fn truncate_counts_utf16_units_not_bytes_or_chars() {
-        // 4001 emoji = 8002 units > 8000, though char count 4001 and bytes
-        // 16004 would both answer differently. First-line gate:
-        // 0 + 8002 + 1 > 8000 -> break -> header-only + marker.
-        let s = format!("# Big\n{}\n", "\u{1F600}".repeat(4001));
-        let (out, t) = truncate_session_memory_for_compact(&s);
-        assert!(t);
-        assert!(!out.contains("\u{1F600}"));
-    }
-
-    #[test]
-    fn truncate_preamble_without_header_passes_through() {
-        let (out, t) = truncate_session_memory_for_compact("just a line\nnext\n");
-        assert_eq!(out, "just a line\nnext\n");
-        assert!(!t);
-    }
-
-    // ---- state machine ----------------------------------------------------------
-
-    #[test]
-    fn config_defaults_and_patch_merge() {
-        let mut st = SessionMemoryState::new();
-        assert_eq!(st.config(), SessionMemoryConfig::default());
-        st.set_config(SessionMemoryConfigPatch {
-            minimum_tokens_between_update: Some(100),
-            ..Default::default()
-        });
-        assert_eq!(st.config().minimum_tokens_between_update, 100);
-        assert_eq!(st.config().minimum_message_tokens_to_init, 10_000);
-        st.reset();
-        assert_eq!(st.config(), SessionMemoryConfig::default());
-    }
-
-    #[test]
-    fn remote_config_positive_only_and_memoized() {
-        let mut st = SessionMemoryState::new();
-        st.init_session_memory_config_if_needed(SessionMemoryConfigPatch {
-            minimum_message_tokens_to_init: Some(0),
-            minimum_tokens_between_update: Some(1234),
-            tool_calls_between_updates: None,
-        });
-        assert_eq!(st.config().minimum_message_tokens_to_init, 10_000);
-        assert_eq!(st.config().minimum_tokens_between_update, 1234);
-        assert_eq!(st.config().tool_calls_between_updates, 3);
-        assert!(st.remote_config_initialized());
-        // memoized: second call is a no-op
-        st.init_session_memory_config_if_needed(SessionMemoryConfigPatch {
-            minimum_tokens_between_update: Some(9999),
-            ..Default::default()
-        });
-        assert_eq!(st.config().minimum_tokens_between_update, 1234);
-    }
-
-    #[test]
-    fn thresholds_boundary_inclusive_and_growth_from_anchor() {
-        let st = SessionMemoryState::new();
-        assert!(!st.has_met_initialization_threshold(9_999));
-        assert!(st.has_met_initialization_threshold(10_000));
-        let mut st2 = SessionMemoryState::new();
-        st2.record_extraction_token_count(20_000);
-        assert!(!st2.has_met_update_threshold(24_999));
-        assert!(st2.has_met_update_threshold(25_000));
-        // context shrank below the anchor: negative growth -> false, no panic
-        assert!(!st2.has_met_update_threshold(0));
-    }
-
-    #[test]
-    fn extraction_wait_decision_matrix() {
-        use ExtractionWaitAction::*;
-        assert_eq!(extraction_wait_action(None, 5000, 4000), DontWait);
-        assert_eq!(extraction_wait_action(Some(4_000), 4_500, 4_000), PollAgain);
-        // stale extraction (> 60s) outranks the timeout ordering: the legacy
-        // loop checks staleness BEFORE the wait timeout, so even a waiter
-        // that has blown its 15s gets DontWait, not TimedOut.
-        assert_eq!(extraction_wait_action(Some(0), 60_001, 0), DontWait);
-        // exactly 60_000 age is NOT stale (`>`), and a fresh waiter polls
-        assert_eq!(extraction_wait_action(Some(0), 60_000, 59_000), PollAgain);
-        // young extraction, waiter past 15s -> TimedOut
-        assert_eq!(
-            extraction_wait_action(Some(50_000), 65_001, 50_000),
-            TimedOut
-        );
-        // exactly 15s of waiting is not yet a timeout (`>`)
-        assert_eq!(
-            extraction_wait_action(Some(50_000), 65_000, 50_000),
-            PollAgain
-        );
-    }
-
-    #[test]
-    fn should_extract_init_gate_and_side_effects() {
-        let msgs = || {
-            vec![SessionMessage::assistant(
-                "m1",
-                Some(vec![AssistantBlock::Other]),
-            )]
-        };
-        let mut st = SessionMemoryState::new();
-        // below init -> false, NOT marked initialized
-        assert!(!st.should_extract_memory(9_999, &msgs()));
-        assert!(!st.is_session_memory_initialized());
-        // crossing init marks the flag; update threshold (growth >= 5000 from
-        // anchor 0) is met at 10_000, and the last turn has no tool calls ->
-        // the natural-break branch fires immediately. (Legacy does exactly
-        // this: initializing and extracting can coincide.)
-        assert!(st.should_extract_memory(10_000, &msgs()));
-        assert!(st.is_session_memory_initialized());
-        assert_eq!(st.last_memory_message_uuid.as_deref(), Some("m1"));
-    }
-
-    #[test]
-    fn should_extract_token_required_tool_or_break() {
-        let mut st = SessionMemoryState::new();
-        st.mark_session_memory_initialized();
-        st.last_memory_message_uuid = Some("anchor".to_string());
-        let msgs = vec![
-            SessionMessage::user("anchor"),
-            SessionMessage::assistant(
-                "a1",
-                Some(vec![AssistantBlock::ToolUse, AssistantBlock::ToolUse]),
-            ),
-            SessionMessage::user("u2"),
-            SessionMessage::assistant("a2", Some(vec![AssistantBlock::ToolUse])),
-            SessionMessage::assistant("a3", Some(vec![AssistantBlock::Other])),
-        ];
-        assert_eq!(count_tool_calls_since(&msgs, Some("anchor")), 3);
-        // token growth 0 (anchor 0, now 0) -> both branches need tokens -> false
-        assert!(!st.should_extract_memory(0, &msgs));
-        // tokens + last turn clean -> true via natural break
-        assert!(st.should_extract_memory(5_000, &msgs));
-        assert_eq!(st.last_memory_message_uuid.as_deref(), Some("a3"));
-        assert_eq!(count_tool_calls_since(&msgs, Some("a3")), 0);
-        // anchor missing from history: foundStart stays false -> 0 counted
-        assert_eq!(count_tool_calls_since(&msgs, Some("nope")), 0);
-        // no anchor -> whole list counts
-        assert_eq!(count_tool_calls_since(&msgs, None), 3);
-        // non-array assistant content contributes 0, walking continues
-        assert_eq!(
-            count_tool_calls_since(&[SessionMessage::assistant("w", None)], None),
-            0
-        );
-    }
-
-    #[test]
-    fn should_extract_uuid_guard_on_last_message() {
-        let mut st = SessionMemoryState::new();
-        st.mark_session_memory_initialized();
-        let mut no_uuid = SessionMessage::user("x");
-        no_uuid.uuid = None;
-        let msgs = vec![no_uuid];
-        // natural break + tokens -> true, but the anchor must NOT advance
-        assert!(st.should_extract_memory(5_000, &msgs));
-        assert_eq!(st.last_memory_message_uuid.as_deref(), None);
-    }
-
-    #[test]
-    fn last_turn_predicate_walks_past_non_array_assistants() {
-        let msgs = vec![
-            SessionMessage::assistant("m1", Some(vec![AssistantBlock::ToolUse])),
-            SessionMessage::user("m2"),
-            SessionMessage::assistant("m3", None),
-        ];
-        assert!(has_tool_calls_in_last_assistant_turn(&msgs));
-        let msgs2 = vec![
-            SessionMessage::assistant("m1", Some(vec![AssistantBlock::Other])),
-            SessionMessage::assistant("m3", None),
-        ];
-        assert!(!has_tool_calls_in_last_assistant_turn(&msgs2));
-        assert!(!has_tool_calls_in_last_assistant_turn(&[]));
-    }
-
-    #[test]
-    fn update_last_summarized_only_at_natural_break() {
-        let with_tools = vec![SessionMessage::assistant(
-            "m",
-            Some(vec![AssistantBlock::ToolUse]),
-        )];
-        let mut st = SessionMemoryState::new();
-        st.update_last_summarized_message_id_if_safe(&with_tools);
-        assert_eq!(st.last_summarized_message_id(), None);
-        let clean = vec![SessionMessage::assistant("m2", Some(vec![]))];
-        st.update_last_summarized_message_id_if_safe(&clean);
-        assert_eq!(st.last_summarized_message_id(), Some("m2"));
-    }
-
-    // ---- canUseTool -------------------------------------------------------------
-
-    #[test]
-    fn memory_file_can_use_tool_allows_only_edit_on_the_path() {
-        let input = serde_json::json!({
-            "file_path": "/mem/summary.md", "old_string": "a", "new_string": "b"
-        });
-        let allow = memory_file_can_use_tool("/mem/summary.md", "Edit", &input);
-        assert!(matches!(&allow, CanUseToolDecision::Allow { updated_input }
-                if updated_input == &input));
-        let deny = memory_file_can_use_tool("/mem/summary.md", "Write", &input);
-        assert!(matches!(&deny, CanUseToolDecision::Deny { message }
-            if message == "only Edit on /mem/summary.md is allowed"));
-        for bad in [
-            serde_json::json!({"path": "/mem/summary.md"}),
-            serde_json::json!({"file_path": 42}),
-            serde_json::json!({"file_path": "/other"}),
-            serde_json::json!(["/mem/summary.md"]),
-            serde_json::json!("string"),
-            serde_json::json!(null),
-        ] {
-            assert!(
-                matches!(
-                    memory_file_can_use_tool("/mem/summary.md", "Edit", &bad),
-                    CanUseToolDecision::Deny { .. }
-                ),
-                "{bad}"
-            );
-        }
-    }
-
-    // ---- paths -------------------------------------------------------------------
-
-    #[test]
-    fn paths_follow_legacy_join_plus_sep_shape() {
-        let root = Path::new("/home/u/.codeness/projects/p1");
-        let dir = session_memory_dir(root, "sess-9");
-        let s = dir.to_string_lossy().into_owned();
-        assert!(s.ends_with(MAIN_SEPARATOR), "{s}");
-        assert!(s.contains("session-memory"), "{s}");
-        assert!(s.contains("sess-9"), "{s}");
-        let p = session_memory_path(root, "sess-9");
-        let ps = p.to_string_lossy().into_owned();
-        assert!(ps.ends_with("summary.md"), "{ps}");
-        assert!(!ps.ends_with(MAIN_SEPARATOR));
-        // no double separators inside (join absorbed the dir's trailing sep)
-        assert!(!ps.contains(&format!("{MAIN_SEPARATOR}{MAIN_SEPARATOR}")));
-    }
-
-    #[test]
-    fn is_session_memory_path_prefix_and_traversal() {
-        let root = Path::new("/home/u/.codeness/projects/p1");
-        let inside = root
-            .join("sess-9")
-            .join("session-memory")
-            .join("summary.md");
-        assert!(is_session_memory_path(&inside, root, "sess-9"));
-        // the directory itself is NOT inside itself (trailing-sep prefix rule)
-        assert!(!is_session_memory_path(
-            &root.join("sess-9").join("session-memory"),
-            root,
-            "sess-9"
-        ));
-        // sibling with the dir as a STRING prefix must not pass
-        assert!(!is_session_memory_path(
-            &root.join("sess-9").join("session-memory-evil/summary.md"),
-            root,
-            "sess-9"
-        ));
-        // '..' traversal must not forge membership (SECURITY case in legacy)
-        let traversal =
-            Path::new("/home/u/.codeness/projects/p1/sess-9/session-memory/../../outside/x.md");
-        assert!(!is_session_memory_path(traversal, root, "sess-9"));
-        // '.' segments normalize fine and DO pass
-        let dotted = Path::new("/home/u/.codeness/projects/p1/sess-9/./session-memory/summary.md");
-        assert!(is_session_memory_path(dotted, root, "sess-9"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn session_memory_path_comparison_is_case_insensitive_on_windows() {
-        let project = Path::new(r"C:\Users\u\.codeness\projects\p1");
-        let spelled_differently =
-            Path::new(r"c:\users\U\.CODENESS\PROJECTS\P1\sess-9\SESSION-MEMORY\SUMMARY.MD");
-        assert!(is_session_memory_path(
-            spelled_differently,
-            project,
-            "sess-9"
-        ));
-    }
-
-    #[test]
-    fn normalized_path_clamps_and_unifies() {
-        let n = |s: &str| normalized_path(Path::new(s)).to_string_lossy().into_owned();
-        assert_eq!(
-            n("/a/b/../c"),
-            format!("{MAIN_SEPARATOR}a{MAIN_SEPARATOR}c")
-        );
-        assert_eq!(
-            n("/a/../../b"),
-            format!("{MAIN_SEPARATOR}b"),
-            "clamps at root"
-        );
-        assert_eq!(
-            n("/a/./b//"),
-            format!("{MAIN_SEPARATOR}a{MAIN_SEPARATOR}b"),
-            "trailing sep dropped"
-        );
-        assert_eq!(n("a/../b"), "b");
-        assert_eq!(
-            n("../a"),
-            format!("..{MAIN_SEPARATOR}a"),
-            "relative keeps leading .."
-        );
-        assert_eq!(n("/"), format!("{MAIN_SEPARATOR}"));
-    }
-
-    // ---- config loading (temp dirs; std only) --------------------------------------
-
-    fn temp_subdir(tag: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static N: AtomicU64 = AtomicU64::new(0);
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "codeness-session_memory-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
-
-    #[test]
-    fn setup_file_creates_with_template_once_and_rereads() {
-        let root = temp_subdir("setup");
-        let dir = root.join("memory");
-        let path = dir.join("summary.md");
-        let first = setup_session_memory_file(&dir, &path, "TEMPLATE\n").unwrap();
-        assert!(!first.existed_before_setup);
-        assert_eq!(first.current_memory, "TEMPLATE\n");
-        assert!(dir.is_dir());
-        // second pass after user content appeared — must not be reseeded
-        std::fs::write(&path, "# Session Title\nkept notes\n").unwrap();
-        let second = setup_session_memory_file(&dir, &path, "TEMPLATE\n").unwrap();
-        assert!(second.existed_before_setup);
-        assert_eq!(second.current_memory, "# Session Title\nkept notes\n");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn load_template_and_prompt_fallbacks_and_custom() {
-        let root = temp_subdir("load");
-        assert_eq!(
-            load_session_memory_template(&root),
-            default_session_memory_template()
-        );
-        assert_eq!(load_session_memory_prompt(&root), default_update_prompt());
-        let cfg = root.join("session-memory").join("config");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(cfg.join("template.md"), "custom tmpl").unwrap();
-        std::fs::write(cfg.join("prompt.md"), "custom {{currentNotes}} prompt").unwrap();
-        assert_eq!(load_session_memory_template(&root), "custom tmpl");
-        assert_eq!(
-            load_session_memory_prompt(&root),
-            "custom {{currentNotes}} prompt"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn manual_extraction_guard_message() {
-        let g = manual_extraction_guard(0).unwrap();
-        assert!(!g.success);
-        assert_eq!(g.error.as_deref(), Some(NO_MESSAGES_TO_SUMMARIZE_ERROR));
-        assert_eq!(g.memory_path, None);
-        assert!(manual_extraction_guard(1).is_none());
-    }
-
-    /// `manual_extraction_guard` above pins the empty-transcript refusal; this
-    /// pins everything AFTER it in the `/summary` path, which no test touched:
-    /// `prepare_manual_extraction` builds the fork request (creating and seeding
-    /// the memory file on the way) and `read_session_memory_content` is the
-    /// reader `/skillify` uses. `main.rs:3149` and `:3181` call both, so this is
-    /// a production contract, not a helper.
-    ///
-    /// `sessionMemory.ts` `manuallyExtractSessionMemory` sets the memory file up
-    /// with the template BEFORE building the prompt, so a first-ever `/summary`
-    /// hands the fork the template text rather than an empty file: that ordering
-    /// is what the `previous_memory` assertion pins.
-    #[test]
-    fn manual_extraction_prepares_the_file_and_reads_it_back() {
-        let root = temp_subdir("manual");
-        let project_dir = root.join("project");
-        let config_home = root.join("config");
-        std::fs::create_dir_all(&config_home).unwrap();
-        let context = ExtractionContext {
-            query_source: "repl_main_thread",
-            gate_enabled: true,
-            remote_config: SessionMemoryConfigPatch::default(),
-            config_home: &config_home,
-            project_dir: &project_dir,
-            session_id: "sess-manual",
-            current_token_count: 0,
-            now_ms: 1_700_000_000_000,
-        };
-
-        // The empty-transcript guard runs FIRST, before any file is created:
-        // legacy returns without touching the memory directory.
-        let refused = prepare_manual_extraction(&context, 0)
-            .expect_err("an empty transcript must be refused");
-        assert!(!refused.success);
-        assert_eq!(
-            refused.error.as_deref(),
-            Some(NO_MESSAGES_TO_SUMMARIZE_ERROR)
-        );
-        assert_eq!(refused.memory_path, None);
-        assert!(
-            !session_memory_path(&project_dir, "sess-manual").exists(),
-            "a refused extraction must not create the memory file"
-        );
-
-        // A real request: the file is created from the template, and the prompt
-        // carries that template text plus the absolute memory path.
-        let request = prepare_manual_extraction(&context, 3).expect("three messages is enough");
-        let expected_path = session_memory_path(&project_dir, "sess-manual");
-        assert_eq!(request.memory_path, expected_path.to_string_lossy());
-        assert_eq!(request.query_source, "session_memory");
-        assert_eq!(request.fork_label, "session_memory_manual");
-        assert!(expected_path.is_file(), "the setup step creates the file");
-        let seeded = std::fs::read_to_string(&expected_path).unwrap();
-        assert_eq!(seeded, default_session_memory_template());
-        assert!(
-            request.prompt.contains(&seeded),
-            "the prompt must carry the current notes it read back"
-        );
-        assert!(request.prompt.contains(&request.memory_path));
-
-        // The reader returns the file, and reflects an edit made after setup —
-        // which is the state the next extraction sees.
-        assert_eq!(
-            read_session_memory_content(&project_dir, "sess-manual").unwrap(),
-            Some(seeded.clone())
-        );
-        std::fs::write(&expected_path, "# Session Title\nedited notes\n").unwrap();
-        assert_eq!(
-            read_session_memory_content(&project_dir, "sess-manual").unwrap(),
-            Some("# Session Title\nedited notes\n".to_owned())
-        );
-
-        // An absent file is `None` (legacy `null`), not an error: the readers
-        // branch on this to mean "no memory yet".
-        assert_eq!(
-            read_session_memory_content(&project_dir, "never-ran").unwrap(),
-            None
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// `extract_session_memory` is the post-sampling hook and its four SKIP
-    /// arms run before any I/O. None was named by a test. Each returns the
-    /// distinct reason the caller needs to tell "not my thread" from "gate off"
-    /// from "not yet", and the ordering matters: the query-source filter is
-    /// checked first so a subagent never even initialises config.
-    #[test]
-    fn extract_session_memory_skip_arms_precede_all_io() {
-        let root = temp_subdir("extract-skips");
-        let project_dir = root.join("project");
-        let config_home = root.join("config");
-        std::fs::create_dir_all(&config_home).unwrap();
-        let context = |query_source, gate_enabled, tokens| ExtractionContext {
-            query_source,
-            gate_enabled,
-            remote_config: SessionMemoryConfigPatch::default(),
-            config_home: &config_home,
-            project_dir: &project_dir,
-            session_id: "sess-extract",
-            current_token_count: tokens,
-            now_ms: 1_700_000_000_000,
-        };
-        let messages = vec![SessionMessage::assistant(
-            "m1",
-            Some(vec![AssistantBlock::Other]),
-        )];
-        let mut never_called = |_: &ForkRequest| -> Result<(), String> {
-            panic!("a skipped extraction must never build a fork")
-        };
-
-        // 1. Any query source other than the REPL main thread (subagents,
-        //    teammates, forks) skips, and does so before config init.
-        let mut state = SessionMemoryState::new();
-        assert_eq!(
-            extract_session_memory(
-                &mut state,
-                &context("session_memory", true, 1_000_000),
-                &messages,
-                &mut never_called,
-            ),
-            ExtractionOutcome::Skipped(ExtractionSkip::NotMainThread)
-        );
-        assert!(
-            !state.is_session_memory_initialized(),
-            "the source filter runs before the config/init side effects"
-        );
-
-        // 2. Gate off (`tengu_session_memory` false).
-        assert_eq!(
-            extract_session_memory(
-                &mut state,
-                &context("repl_main_thread", false, 1_000_000),
-                &messages,
-                &mut never_called,
-            ),
-            ExtractionOutcome::Skipped(ExtractionSkip::GateDisabled)
-        );
-
-        // 3. Gate on but below the init threshold: no file, no fork.
-        assert_eq!(
-            extract_session_memory(
-                &mut state,
-                &context("repl_main_thread", true, 9_999),
-                &messages,
-                &mut never_called,
-            ),
-            ExtractionOutcome::Skipped(ExtractionSkip::Thresholds)
-        );
-        assert!(!session_memory_path(&project_dir, "sess-extract").exists());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The SUCCESS arm of the same hook, end to end: crossing the threshold
-    /// creates the memory file from the template, hands the fork a request
-    /// carrying the previous content, and leaves the state consistent —
-    /// extraction marked complete, the token anchor recorded, and
-    /// `lastSummarizedMessageId` advanced because the last turn had no tool
-    /// calls. A fork that FAILS must leave the extraction marked as started and
-    /// must NOT advance the anchor: that difference is what makes the next tick
-    /// retry instead of silently dropping the window.
-    #[test]
-    fn extract_session_memory_success_and_fork_failure_leave_different_state() {
-        let root = temp_subdir("extract-run");
-        let project_dir = root.join("project");
-        let config_home = root.join("config");
-        std::fs::create_dir_all(&config_home).unwrap();
-        let context = ExtractionContext {
-            query_source: "repl_main_thread",
-            gate_enabled: true,
-            remote_config: SessionMemoryConfigPatch::default(),
-            config_home: &config_home,
-            project_dir: &project_dir,
-            session_id: "sess-run",
-            current_token_count: 12_000,
-            now_ms: 1_700_000_000_123,
-        };
-        // A clean last turn (no tool calls) so `updateLastSummarizedMessageIdIfSafe`
-        // is allowed to advance.
-        let messages = vec![SessionMessage::assistant(
-            "m-final",
-            Some(vec![AssistantBlock::Other]),
-        )];
-
-        // --- failure first, so the success case starts from its residue ------
-        let mut state = SessionMemoryState::new();
-        let mut failing = |request: &ForkRequest| -> Result<(), String> {
-            assert_eq!(request.fork_label, "session_memory");
-            assert_eq!(request.query_source, "session_memory");
-            assert!(request.prompt.contains(&request.memory_path));
-            Err("fork refused".to_owned())
-        };
-        let failed = extract_session_memory(&mut state, &context, &messages, &mut failing);
-        assert_eq!(
-            failed,
-            ExtractionOutcome::Skipped(ExtractionSkip::FileSetup(
-                "session memory extraction fork failed".to_owned()
-            ))
-        );
-        assert_eq!(
-            state.extraction_started_at(),
-            Some(1_700_000_000_123),
-            "a failed fork leaves the extraction marked as running"
-        );
-        assert_eq!(
-            state.last_summarized_message_id(),
-            None,
-            "the anchor must not advance past a fork that produced nothing"
-        );
-
-        // --- success ---------------------------------------------------------
-        let mut state = SessionMemoryState::new();
-        let mut ok = |_: &ForkRequest| -> Result<(), String> { Ok(()) };
-        let outcome = extract_session_memory(&mut state, &context, &messages, &mut ok);
-        let (request, memory_path, previous_memory) = match outcome {
-            ExtractionOutcome::Extracted {
-                request,
-                memory_path,
-                previous_memory,
-            } => (request, memory_path, previous_memory),
-            other => panic!("crossing the threshold must extract, got {other:?}"),
-        };
-        assert_eq!(memory_path, session_memory_path(&project_dir, "sess-run"));
-        assert!(memory_path.is_file());
-        assert_eq!(previous_memory, default_session_memory_template());
-        assert_eq!(
-            request.memory_path,
-            memory_path.to_string_lossy().into_owned()
-        );
-        assert_eq!(state.extraction_started_at(), None, "completion clears it");
-        assert_eq!(state.tokens_at_last_extraction(), 12_000);
-        assert_eq!(state.last_summarized_message_id(), Some("m-final"));
-
-        // The file the fork was told to edit is the one the reader returns.
-        assert_eq!(
-            read_session_memory_content(&project_dir, "sess-run").unwrap(),
-            Some(previous_memory)
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // ---- initSessionMemory / gate / remote config -------------------------
-
-    /// `initSessionMemory()` (`sessionMemory.ts:357-375`) and the two cached
-    /// readers around it. The registration predicate is a plain conjunction of
-    /// the three early returns, so the truth table is exhaustive here; the gate
-    /// reader must accept the cached GrowthBook value OR the explicit opt-in,
-    /// and a `tengu_sm_config` field of `0` must survive as `Some(0)` so the
-    /// `> 0` merge (not this reader) decides it is unusable.
-    #[test]
-    fn registration_gate_and_remote_config_resolution() {
-        assert!(init_session_memory(false, false, true));
-        assert!(!init_session_memory(true, false, true), "bare mode");
-        assert!(!init_session_memory(false, true, true), "remote mode");
-        assert!(
-            !init_session_memory(false, false, false),
-            "auto-compact off"
-        );
-
-        assert!(!gate_enabled(None, None), "legacy's false default");
-        assert!(!gate_enabled(Some(&serde_json::json!({})), None));
-        assert!(!gate_enabled(
-            Some(&serde_json::json!({ SESSION_MEMORY_GATE_NAME: false })),
-            Some("off")
-        ));
-        assert!(gate_enabled(
-            Some(&serde_json::json!({ SESSION_MEMORY_GATE_NAME: true })),
-            None
-        ));
-        assert!(gate_enabled(None, Some("YES")));
-        assert!(
-            !gate_enabled(
-                Some(&serde_json::json!({ SESSION_MEMORY_GATE_NAME: "true" })),
-                None
-            ),
-            "a non-boolean cached value is legacy's `false` fallback"
-        );
-
-        let absent = remote_config(None);
-        assert_eq!(absent, SessionMemoryConfigPatch::default());
-
-        let cached = serde_json::json!({
-            SESSION_MEMORY_CONFIG_KEY: {
-                "minimumMessageTokensToInit": 20_000,
-                "minimumTokensBetweenUpdate": 0,
-                "toolCallsBetweenUpdates": 7,
-                "ignored": "not a field",
-            }
-        });
-        let patch = remote_config(Some(&cached));
-        assert_eq!(
-            patch,
-            SessionMemoryConfigPatch {
-                minimum_message_tokens_to_init: Some(20_000),
-                minimum_tokens_between_update: Some(0),
-                tool_calls_between_updates: Some(7),
-            }
-        );
-        // The reader keeps the zero; `initSessionMemoryConfigIfNeeded` is what
-        // rejects it, leaving the 5_000 default in place.
-        let mut state = SessionMemoryState::new();
-        state.init_session_memory_config_if_needed(patch);
-        assert_eq!(
-            state.config(),
-            SessionMemoryConfig {
-                minimum_message_tokens_to_init: 20_000,
-                minimum_tokens_between_update: 5_000,
-                tool_calls_between_updates: 7,
-            }
-        );
-    }
-
-    /// The registered-hook end-to-end case the lane exists for: a fake session
-    /// whose memory file ALREADY holds prior summaries (a resumed session, or
-    /// the second extraction of one) must hand the fork a request whose
-    /// `<current_notes_content>` block is exactly that file. The fake fork
-    /// deliberately does not Edit the file, which also pins that the hook reads
-    /// — never rewrites — the previous content before the fork runs.
-    #[test]
-    fn post_sampling_hook_feeds_prior_summaries_to_the_fork() {
-        let root = temp_subdir("prior-summaries");
-        let project_dir = root.join("project");
-        let config_home = root.join("config");
-        std::fs::create_dir_all(&config_home).unwrap();
-        let session_id = "sess-prior";
-        let memory_path = session_memory_path(&project_dir, session_id);
-        let prior = "# Session Title\nPrior summary alpha: wired the MCP config.\n\n# Current State\nPrior summary beta: waiting on review.\n";
-        std::fs::create_dir_all(memory_path.parent().unwrap()).unwrap();
-        std::fs::write(&memory_path, prior).unwrap();
-
-        let messages = vec![
-            SessionMessage::user("m1"),
-            SessionMessage::assistant("m2", Some(vec![AssistantBlock::Other])),
-        ];
-        let context = ExtractionContext {
-            query_source: "repl_main_thread",
-            gate_enabled: true,
-            remote_config: SessionMemoryConfigPatch::default(),
-            config_home: &config_home,
-            project_dir: &project_dir,
-            session_id,
-            current_token_count: 12_000,
-            now_ms: 1_700_000_001_000,
-        };
-        let mut runtime = SessionMemoryRuntime::new(
-            init_session_memory(false, false, true),
-            gate_enabled(None, Some("1")),
-            SessionMemoryConfigPatch::default(),
-        );
-
-        let mut prompts: Vec<String> = Vec::new();
-        let mut run_fork = |request: &ForkRequest| -> Result<(), String> {
-            assert_eq!(request.query_source, "session_memory");
-            assert_eq!(request.fork_label, "session_memory");
-            assert_eq!(request.memory_path, memory_path.to_string_lossy());
-            prompts.push(request.prompt.clone());
-            Ok(())
-        };
-        let outcome = runtime.run_post_sampling(&context, &messages, &mut run_fork);
-
-        let (request, reported_path, previous_memory) = match outcome {
-            ExtractionOutcome::Extracted {
-                request,
-                memory_path,
-                previous_memory,
-            } => (request, memory_path, previous_memory),
-            other => panic!("a registered, gated session must extract, got {other:?}"),
-        };
-        assert_eq!(prompts.len(), 1, "exactly one fork per extraction");
-        assert_eq!(request.prompt, prompts[0]);
-        assert_eq!(reported_path, memory_path);
-        assert_eq!(
-            previous_memory, prior,
-            "the existing summaries are read back"
-        );
-        assert!(
-            request.prompt.contains("<current_notes_content>"),
-            "the update prompt's memory-block wrapper"
-        );
-        assert!(
-            request.prompt.contains(prior),
-            "the prior summaries must reach the fork verbatim as the memory block"
-        );
-        assert!(request.prompt.contains(&request.memory_path));
-        assert_eq!(
-            std::fs::read_to_string(&memory_path).unwrap(),
-            prior,
-            "the hook itself never rewrites the file; only the fork does"
-        );
-        assert_eq!(runtime.state().last_summarized_message_id(), Some("m2"));
-        assert_eq!(runtime.state().tokens_at_last_extraction(), 12_000);
-        assert_eq!(runtime.state().extraction_started_at(), None);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The disabled gate is a no-op: no directory, no file, no fork, and the
-    /// threshold state machine is not even initialised. The unregistered arm
-    /// stops earlier still — `setup.ts` never pushed the hook — and reports the
-    /// distinct reason the caller needs to tell the two apart.
-    #[test]
-    fn disabled_gate_and_unregistered_hook_are_no_ops() {
-        let root = temp_subdir("gate-off");
-        let project_dir = root.join("project");
-        let config_home = root.join("config");
-        std::fs::create_dir_all(&config_home).unwrap();
-        let messages = vec![SessionMessage::assistant(
-            "m1",
-            Some(vec![AssistantBlock::Other]),
-        )];
-        let mut never_called =
-            |_: &ForkRequest| -> Result<(), String> { panic!("gate off must not fork") };
-
-        // Registered but gated off (`tengu_session_memory` false).
-        let off_context = ExtractionContext {
-            query_source: "repl_main_thread",
-            gate_enabled: false,
-            remote_config: SessionMemoryConfigPatch::default(),
-            config_home: &config_home,
-            project_dir: &project_dir,
-            session_id: "sess-off",
-            current_token_count: 1_000_000,
-            now_ms: 1_700_000_002_000,
-        };
-        let mut gated_off = SessionMemoryRuntime::new(true, false, Default::default());
-        assert_eq!(
-            gated_off.run_post_sampling(&off_context, &messages, &mut never_called),
-            ExtractionOutcome::Skipped(ExtractionSkip::GateDisabled)
-        );
-        assert!(
-            !session_memory_dir(&project_dir, "sess-off").exists(),
-            "a gated-off hook must not create the memory directory"
-        );
-        assert!(
-            !gated_off.state().is_session_memory_initialized(),
-            "the gate is checked before the threshold side effects"
-        );
-
-        // Never registered, even with the gate value on.
-        let on_context = ExtractionContext {
-            gate_enabled: true,
-            ..off_context
-        };
-        let mut unregistered = SessionMemoryRuntime::disabled();
-        assert_eq!(
-            unregistered.run_post_sampling(&on_context, &messages, &mut never_called),
-            ExtractionOutcome::Skipped(ExtractionSkip::NotRegistered)
-        );
-        assert!(!session_memory_dir(&project_dir, "sess-off").exists());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn token_threshold_growth_and_config_casts_saturate() {
-        let mut state = SessionMemoryState::new();
-        state.record_extraction_token_count(i64::MAX);
-        assert!(
-            !state.has_met_update_threshold(i64::MIN),
-            "negative growth after a shrink must not wrap into a huge positive value"
-        );
-        state.set_config(SessionMemoryConfigPatch {
-            minimum_message_tokens_to_init: Some(u64::MAX),
-            minimum_tokens_between_update: Some(u64::MAX),
-            tool_calls_between_updates: None,
-        });
-        assert!(!state.has_met_initialization_threshold(i64::MAX - 1));
-        state.record_extraction_token_count(0);
-        assert!(!state.has_met_update_threshold(i64::MAX - 1));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

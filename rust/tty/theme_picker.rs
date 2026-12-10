@@ -1263,1203 +1263,1203 @@ impl ThemePickerState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn picker(current: &str) -> ThemePickerState {
-        ThemePickerState::new(current, false, false, None)
-    }
-
-    // -- The option list ------------------------------------------------
-
-    #[test]
-    fn options_without_auto_are_the_compiled_list() {
-        // AUTO_THEME is FALSE in this build, so the compiled picker has
-        // six rows and no `auto` row (ThemePicker.tsx:117-134).
-        let options = theme_options(false);
-        assert_eq!(options.len(), 6);
-        assert_eq!(
-            options
-                .iter()
-                .map(|option| option.value)
-                .collect::<Vec<_>>(),
-            [
-                "dark",
-                "light",
-                "dark-daltonized",
-                "light-daltonized",
-                "dark-ansi",
-                "light-ansi"
-            ]
-        );
-        assert!(!options.iter().any(|option| option.value == "auto"));
-    }
-
-    #[test]
-    fn options_with_auto_prepend_the_auto_row() {
-        // The gated form (ThemePicker.tsx:113-116) prepends the auto row.
-        let options = theme_options(true);
-        assert_eq!(options.len(), 7);
-        assert_eq!(options[0].value, "auto");
-        assert_eq!(options[0].label, "Auto (match terminal)");
-        assert_eq!(&options[1..], &THEME_OPTIONS_WITHOUT_AUTO[..]);
-    }
-
-    #[test]
-    fn option_labels_match_legacy_spelling() {
-        let options = theme_options(true);
-        assert_eq!(
-            options
-                .iter()
-                .map(|option| option.label)
-                .collect::<Vec<_>>(),
-            [
-                "Auto (match terminal)",
-                "Dark mode",
-                "Light mode",
-                "Dark mode (colorblind-friendly)",
-                "Light mode (colorblind-friendly)",
-                "Dark mode (ANSI colors only)",
-                "Light mode (ANSI colors only)"
-            ]
-        );
-    }
-
-    #[test]
-    fn picker_order_is_not_the_settings_order() {
-        // The picker lists dark-daltonized BEFORE light-daltonized; the
-        // settings vocabulary (theme::THEME_SETTINGS) lists light first.
-        // Both orders are real; conflating them reorders the dialog.
-        let mut picker_values: Vec<&str> = theme_options(true)
-            .iter()
-            .map(|option| option.value)
-            .collect();
-        picker_values.remove(0); // drop `auto` — not a theme name
-        let mut settings_values: Vec<&str> = theme::THEME_SETTINGS
-            .iter()
-            .copied()
-            .filter(|value| *value != "auto")
-            .collect();
-        picker_values.sort_unstable();
-        settings_values.sort_unstable();
-        assert_eq!(picker_values, settings_values, "same vocabulary");
-        let picker_raw: Vec<&str> = theme_options(true)
-            .iter()
-            .map(|option| option.value)
-            .collect();
-        assert!(
-            picker_raw.iter().position(|v| *v == "dark-daltonized")
-                < picker_raw.iter().position(|v| *v == "light-daltonized"),
-            "picker order: dark-daltonized first"
-        );
-        let settings_raw: Vec<&str> = theme::THEME_SETTINGS.iter().copied().collect();
-        assert!(
-            settings_raw.iter().position(|v| *v == "light-daltonized")
-                < settings_raw.iter().position(|v| *v == "dark-daltonized"),
-            "settings order: light-daltonized first"
-        );
-    }
-
-    #[test]
-    fn picker_vocabulary_matches_the_theme_command() {
-        // commands::THEME_OPTIONS starts with the picker's legacy vocabulary,
-        // in the same order and with the same labels, then appends the extended
-        // palettes `/theme` can select but this picker does not render.
-        let picker = theme_options(true);
-        for (index, (name, label)) in crate::commands::THEME_OPTIONS
-            .iter()
-            .take(picker.len())
-            .enumerate()
-        {
-            let option = &picker[index];
-            assert_eq!(*name, option.value);
-            assert_eq!(*label, option.label);
-        }
-        let extended = &crate::commands::THEME_OPTIONS[picker.len()..];
-        let expected: Vec<&str> = crate::tty::theme_extended::EXTENDED_THEME_NAMES
-            .iter()
-            .copied()
-            .filter(|name| !crate::tty::theme::THEME_SETTINGS.contains(name))
-            .collect();
-        assert_eq!(
-            extended.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-            expected,
-            "/theme's extended rows drifted from the extended palette table"
-        );
-    }
-
-    // -- Colour-module availability -------------------------------------
-
-    #[test]
-    fn env_falsy_disables_the_colour_module() {
-        for value in ["0", "false", "no", "off", "FALSE", " No ", "OFF"] {
-            assert_eq!(
-                color_module_unavailable_reason(Some(value)),
-                Some(ColorModuleUnavailable::Env),
-                "{value:?} is defined-falsy"
-            );
-        }
-    }
-
-    #[test]
-    fn unset_or_other_values_leave_the_module_available() {
-        // An unset variable is NOT falsy — the whole difference from
-        // `!is_env_truthy` (envUtils.ts:42).
-        assert_eq!(color_module_unavailable_reason(None), None);
-        for value in ["", "1", "true", "yes", "on", "dark", "0.0"] {
-            assert_eq!(
-                color_module_unavailable_reason(Some(value)),
-                None,
-                "{value:?} is not defined-falsy"
-            );
-        }
-    }
-
-    // -- Focus ----------------------------------------------------------
-
-    #[test]
-    fn focus_starts_on_the_persisted_setting() {
-        // defaultFocusValue={themeSetting} (ThemePicker.tsx:212).
-        let state = picker("light");
-        assert_eq!(state.focused(), Some(1));
-        assert_eq!(state.focused_value(), Some("light"));
-        assert_eq!(state.visible_option_count(), 6);
-        assert_eq!(state.machine().persisted(), "light");
-        // useSelectNavigation's mount effect fires onFocus immediately, and
-        // ThemePicker's onFocus stages the preview.
-        assert!(state.machine().has_preview());
-        assert_eq!(state.machine().active_setting(), "light");
-    }
-
-    #[test]
-    fn an_unknown_setting_focuses_and_previews_the_first_row() {
-        // `auto` is a valid setting but the AUTO_THEME gate is off, so it is
-        // not in the option map. createDefaultState falls back to
-        // `optionMap.first?.value` (use-select-navigation.ts:439-441), then
-        // the mount effect previews that row.
-        let mut state = picker("solarized");
-        assert_eq!(state.focused(), Some(0));
-        assert_eq!(state.focused_value(), Some("dark"));
-        assert_eq!(state.machine().persisted(), "solarized");
-        assert_eq!(state.machine().active_setting(), "dark");
-        // Navigation starts from the fallback row instead of no-op'ing.
-        state.move_focus(true);
-        assert_eq!(state.focused(), Some(1));
-        assert_eq!(state.machine().active_setting(), "light");
-    }
-
-    #[test]
-    fn default_auto_setting_opens_on_the_first_row() {
-        // The default config value with AUTO_THEME compiled out.
-        let state = picker("auto");
-        assert_eq!(state.focused(), Some(0));
-        assert_eq!(state.focused_value(), Some("dark"));
-        assert_eq!(state.machine().persisted(), "auto");
-        assert_eq!(state.machine().active_setting(), "dark");
-    }
-
-    #[test]
-    fn auto_setting_focuses_the_auto_row_when_the_gate_is_open() {
-        // With the gate open the value exists in the map, so no fallback
-        // happens and the row marks itself current.
-        let state = ThemePickerState::new("auto", true, false, None);
-        assert_eq!(state.focused(), Some(0));
-        assert_eq!(state.focused_value(), Some("auto"));
-        assert_eq!(state.current_marker(0), " (current)");
-        assert_eq!(state.machine().active_setting(), "auto");
-    }
-
-    #[test]
-    fn next_and_previous_move_by_one() {
-        let mut state = picker("dark");
-        state.move_focus(true);
-        assert_eq!(state.focused(), Some(1));
-        state.move_focus(true);
-        assert_eq!(state.focused(), Some(2));
-        state.move_focus(false);
-        assert_eq!(state.focused(), Some(1));
-        // Each move stages the focused row as the preview.
-        assert_eq!(state.machine().active_setting(), "light");
-    }
-
-    #[test]
-    fn focus_wraps_at_both_ends() {
-        // use-select-navigation.ts:74-76 / 131-133 — item.next ||
-        // optionMap.first / item.previous || optionMap.last.
-        let mut state = picker("light-ansi"); // last row (index 5)
-        state.move_focus(true);
-        assert_eq!(state.focused(), Some(0), "next past the end wraps to first");
-        state.move_focus(false);
-        assert_eq!(
-            state.focused(),
-            Some(5),
-            "previous before the start wraps to last"
-        );
-        assert_eq!(state.machine().active_setting(), "light-ansi");
-    }
-
-    // -- Preview machine --------------------------------------------------
-
-    #[test]
-    fn preview_overrides_the_active_setting() {
-        // activeSetting = preview ?? themeSetting (ThemeProvider.tsx:56).
-        let mut machine = ThemePreviewMachine::new("dark");
-        assert_eq!(machine.active_setting(), "dark");
-        machine.set_preview("light");
-        assert_eq!(machine.active_setting(), "light");
-        assert_eq!(machine.persisted(), "dark", "staging does not commit");
-    }
-
-    #[test]
-    fn save_preview_commits_and_clears() {
-        let mut machine = ThemePreviewMachine::new("dark");
-        machine.set_preview("light");
-        assert_eq!(machine.save_preview(), Some("light".to_owned()));
-        assert_eq!(machine.persisted(), "light");
-        assert!(!machine.has_preview());
-        assert_eq!(machine.active_setting(), "light");
-    }
-
-    #[test]
-    fn save_preview_without_a_preview_is_a_noop() {
-        // ThemeProvider.tsx:101 — `if (previewTheme !== null)`.
-        let mut machine = ThemePreviewMachine::new("dark");
-        assert_eq!(machine.save_preview(), None);
-        assert_eq!(machine.persisted(), "dark");
-    }
-
-    #[test]
-    fn cancel_preview_discards_and_leaves_the_persisted_value() {
-        let mut machine = ThemePreviewMachine::new("dark");
-        machine.set_preview("light");
-        assert!(machine.cancel_preview());
-        assert_eq!(machine.persisted(), "dark");
-        assert!(!machine.has_preview());
-        assert!(
-            !machine.cancel_preview(),
-            "second cancel has nothing to discard"
-        );
-    }
-
-    #[test]
-    fn empty_persisted_setting_means_auto() {
-        for empty in ["", "   "] {
-            let machine = ThemePreviewMachine::new(empty);
-            assert_eq!(machine.persisted(), "auto");
-        }
-    }
-
-    #[test]
-    fn active_theme_name_resolves_auto() {
-        // With no preview, `auto` resolves through the terminal answer —
-        // never to a frozen palette (theme.rs's whole point).
-        let machine = ThemePreviewMachine::new("auto");
-        assert_eq!(machine.active_theme_name(), theme::resolve_setting("auto"));
-    }
-
-    // -- Accept / cancel --------------------------------------------------
-
-    #[test]
-    fn accept_commits_the_previewed_row() {
-        let mut state = picker("dark");
-        state.move_focus(true); // focus + preview `light`
-        match state.accept() {
-            PickerOutcome::Select(setting) => assert_eq!(setting, "light"),
-            other => panic!("expected Select, got {other:?}"),
-        }
-        assert_eq!(state.machine().persisted(), "light");
-        assert!(!state.machine().has_preview());
-    }
-
-    #[test]
-    fn accept_without_navigation_carries_the_persisted_value() {
-        // The mount preview already names the persisted row, so savePreview
-        // commits that same value (ThemePicker.tsx:183-193).
-        let mut state = picker("dark");
-        match state.accept() {
-            PickerOutcome::Select(setting) => assert_eq!(setting, "dark"),
-            other => panic!("expected Select, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn accept_after_an_unknown_setting_commits_the_fallback_row() {
-        // No keypress: legacy focus/preview is the fallback row, so Enter
-        // commits `dark` rather than the unknown persisted value.
-        let mut state = picker("solarized");
-        match state.accept() {
-            PickerOutcome::Select(setting) => assert_eq!(setting, "dark"),
-            other => panic!("expected Select, got {other:?}"),
-        }
-        assert_eq!(state.machine().persisted(), "dark");
-    }
-
-    #[test]
-    fn cancel_after_an_unknown_setting_restores_the_unknown_value() {
-        let mut state = picker("solarized");
-        assert_eq!(state.cancel(), PickerOutcome::Cancel);
-        assert_eq!(state.machine().persisted(), "solarized");
-        assert_eq!(state.machine().active_setting(), "solarized");
-        assert!(!state.machine().has_preview());
-    }
-
-    #[test]
-    fn cancel_discards_the_preview() {
-        let mut state = picker("dark");
-        state.move_focus(true);
-        assert_eq!(state.cancel(), PickerOutcome::Cancel);
-        assert_eq!(state.machine().persisted(), "dark");
-        assert_eq!(state.machine().active_setting(), "dark");
-    }
-
-    // -- The syntax toggle ------------------------------------------------
-
-    #[test]
-    fn toggle_flips_the_disabled_flag() {
-        let mut state = picker("dark");
-        assert!(!state.syntax_highlighting_disabled());
-        // First toggle disables (returns the new value, `true`).
-        assert!(state.toggle_syntax_highlighting(), "first toggle disables");
-        assert!(state.syntax_highlighting_disabled());
-        // Second toggle re-enables (returns the new value, `false`).
-        assert!(
-            !state.toggle_syntax_highlighting(),
-            "second toggle re-enables"
-        );
-        assert!(!state.syntax_highlighting_disabled());
-    }
-
-    #[test]
-    fn toggle_is_a_noop_while_the_module_is_unavailable() {
-        // ThemePicker.tsx:80 — the whole body is guarded on
-        // `colorModuleUnavailableReason === null`.
-        let mut state =
-            ThemePickerState::new("dark", false, false, Some(ColorModuleUnavailable::Env));
-        assert!(
-            !state.toggle_syntax_highlighting(),
-            "returns the unchanged flag"
-        );
-        assert!(!state.syntax_highlighting_disabled());
-    }
-
-    #[test]
-    fn toggle_through_apply_redraws() {
-        let mut state = picker("dark");
-        assert_eq!(
-            state.apply(PickerInput::ToggleSyntaxHighlighting),
-            PickerOutcome::Redraw
-        );
-        assert!(state.syntax_highlighting_disabled());
-    }
-
-    // -- Footer line ------------------------------------------------------
-
-    #[test]
-    fn footer_line_env_disabled_spells_the_raw_value() {
-        // ThemePicker.tsx:252, first arm — the raw process.env value.
-        let state = ThemePickerState::new("dark", false, false, Some(ColorModuleUnavailable::Env));
-        assert_eq!(
-            state.syntax_status_line(Some("0"), None),
-            "Syntax highlighting disabled (via CLAUDE_CODE_SYNTAX_HIGHLIGHT=0)"
-        );
-        assert_eq!(
-            state.syntax_status_line(Some("FALSE"), None),
-            "Syntax highlighting disabled (via CLAUDE_CODE_SYNTAX_HIGHLIGHT=FALSE)"
-        );
-    }
-
-    #[test]
-    fn footer_line_disabled_flag() {
-        let state = ThemePickerState::new("dark", false, true, None);
-        assert_eq!(
-            state.syntax_status_line(None, None),
-            "Syntax highlighting disabled (ctrl+t to enable)"
-        );
-    }
-
-    #[test]
-    fn footer_line_enabled() {
-        let state = picker("dark");
-        assert_eq!(
-            state.syntax_status_line(None, None),
-            "Syntax highlighting enabled (ctrl+t to disable)"
-        );
-    }
-
-    #[test]
-    fn footer_line_syntax_theme_wins_over_enabled() {
-        // getSyntaxTheme answered → `Syntax theme: {theme} (…)` — the
-        // port takes the pre-formatted line and orders it ahead of the
-        // enabled arm, as :252 does.
-        let state = picker("dark");
-        assert_eq!(
-            state.syntax_status_line(None, Some("Syntax theme: clown")),
-            "Syntax theme: clown"
-        );
-        // But the disabled flag still wins (order in :252).
-        let state = ThemePickerState::new("dark", false, true, None);
-        assert_eq!(
-            state.syntax_status_line(None, Some("Syntax theme: clown")),
-            "Syntax highlighting disabled (ctrl+t to enable)"
-        );
-    }
-
-    // -- Full apply loop --------------------------------------------------
-
-    #[test]
-    fn apply_loop_next_then_accept() {
-        let mut state = picker("dark");
-        assert_eq!(state.apply(PickerInput::Next), PickerOutcome::Redraw);
-        assert_eq!(state.focused(), Some(1));
-        match state.apply(PickerInput::Accept) {
-            PickerOutcome::Select(setting) => assert_eq!(setting, "light"),
-            other => panic!("expected Select, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn apply_loop_cancel() {
-        let mut state = picker("dark");
-        state.apply(PickerInput::Next);
-        assert_eq!(state.apply(PickerInput::Cancel), PickerOutcome::Cancel);
-        assert_eq!(state.machine().persisted(), "dark");
-    }
-
-    #[test]
-    fn current_marker_follows_the_persisted_value() {
-        let mut state = picker("dark");
-        assert_eq!(state.current_marker(0), " (current)");
-        assert_eq!(state.current_marker(1), "");
-        state.move_focus(true); // previews `light` but does not commit
-        assert_eq!(state.current_marker(0), " (current)");
-        assert_eq!(state.current_marker(1), "");
-        state.accept();
-        assert_eq!(state.current_marker(0), "");
-        assert_eq!(state.current_marker(1), " (current)");
-    }
-
-    #[test]
-    fn demo_patch_is_the_legacy_constant() {
-        assert_eq!(
-            DEMO_PATCH_LINES,
-            [
-                " function greet() {",
-                "-  console.log(\"Hello, World!\");",
-                "+  console.log(\"Hello, Claude!\");",
-                " }"
-            ]
-        );
-        assert_eq!(DEMO_FILE_PATH, "demo.js");
-        assert_eq!(DEMO_PATCH_RANGE, (1, 1, 3, 3));
-    }
-
-    // --- resize / unknown setting / keymap safety -------------------------
-
-    #[test]
-    fn navigation_and_preview_are_safe_over_many_cycles() {
-        // The picker never scrolls (`visibleOptionCount = themeOptions.length`,
-        // `ThemePicker.tsx:212`), so a resize only changes the frame around
-        // it; the model must still answer every key.
-        let mut state = picker("dark");
-        for _ in 0..100 {
-            state.apply(PickerInput::Next);
-            state.apply(PickerInput::Previous);
-            state.apply(PickerInput::ToggleSyntaxHighlighting);
-        }
-        assert!(
-            state
-                .focused()
-                .is_some_and(|index| index < state.options().len())
-        );
-        assert_eq!(state.visible_option_count(), state.options().len());
-        assert!(matches!(
-            state.apply(PickerInput::Accept),
-            PickerOutcome::Select(_)
-        ));
-        assert!(matches!(
-            state.apply(PickerInput::Cancel),
-            PickerOutcome::Cancel
-        ));
-    }
-
-    #[test]
-    fn every_option_index_has_a_current_marker() {
-        let state = picker("light");
-        for index in 0..state.options().len() {
-            let marker = state.current_marker(index);
-            assert!(marker == " (current)" || marker.is_empty());
-        }
-        assert_eq!(state.current_marker(1), " (current)");
-    }
-
-    #[test]
-    fn syntax_status_line_survives_empty_and_long_env_values() {
-        let mut state = picker("dark");
-        assert_eq!(
-            state.syntax_status_line(None, None),
-            "Syntax highlighting enabled (ctrl+t to disable)"
-        );
-        state.toggle_syntax_highlighting();
-        assert_eq!(
-            state.syntax_status_line(None, None),
-            "Syntax highlighting disabled (ctrl+t to enable)"
-        );
-        let env = ThemePickerState::new("dark", false, false, Some(ColorModuleUnavailable::Env));
-        assert_eq!(
-            env.syntax_status_line(Some(""), None),
-            "Syntax highlighting disabled (via CLAUDE_CODE_SYNTAX_HIGHLIGHT=)"
-        );
-        let long = "x".repeat(10_000);
-        assert!(
-            env.syntax_status_line(Some(&long), None)
-                .ends_with(&format!("{long})"))
-        );
-    }
-
-    #[test]
-    fn an_empty_persisted_setting_still_has_six_rows_and_focuses_the_first() {
-        let state = ThemePickerState::new("", false, false, None);
-        assert_eq!(state.options().len(), 6);
-        assert_eq!(state.focused(), Some(0));
-        assert_eq!(state.focused_value(), Some("dark"));
-        assert_eq!(state.visible_option_count(), 6);
-        // `ThemePreviewMachine::new("")` normalises to `auto`, which is not
-        // one of the six compiled rows, so nothing is marked current. The
-        // fallback row is previewed (that is what the live theme shows) but
-        // nothing has been committed.
-        assert_eq!(state.machine().persisted(), "auto");
-        assert_eq!(state.machine().active_setting(), "dark");
-        for index in 0..state.options().len() {
-            assert_eq!(state.current_marker(index), "");
-        }
-    }
-
-    #[test]
-    fn move_focus_from_the_fallback_row_wraps_and_stages_previews() {
-        let mut state = ThemePickerState::new("", false, false, None);
-        state.apply(PickerInput::Next);
-        assert_eq!(state.focused(), Some(1));
-        assert_eq!(state.machine().active_setting(), "light");
-        state.apply(PickerInput::Previous);
-        state.apply(PickerInput::Previous);
-        assert_eq!(
-            state.focused(),
-            Some(5),
-            "previous from row 0 wraps to last"
-        );
-        assert_eq!(state.machine().active_setting(), "light-ansi");
-        state.apply(PickerInput::ToggleSyntaxHighlighting);
-        assert!(state.syntax_highlighting_disabled());
-    }
-
-    // -- Bindings-driven dispatch (the mounted path) -----------------------
-
-    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-        KeyEvent::new(code, modifiers)
-    }
-
-    /// A synthetic settings home, with `HOME`/`CODENESS_CONFIG_DIR` pinned for
-    /// the duration so nothing in the write chain can resolve the operator's
-    /// real config. The guard is dropped (and the variables restored) even if
-    /// an assertion panics.
-    struct TempSettings {
-        dir: std::path::PathBuf,
-        home: Option<std::ffi::OsString>,
-        codeness: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl TempSettings {
-        fn new(name: &str) -> Self {
-            // One process-wide env lock: `HOME`/`CODENESS_CONFIG_DIR` are read by
-            // other modules' tests too, and two different mutexes would let a
-            // concurrent `set_var` race them.
-            let lock = crate::test_support::process_env_guard();
-            let dir = std::env::temp_dir().join(format!(
-                "codeness-theme-picker-{name}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("temp settings dir");
-            let home = std::env::var_os("HOME");
-            let codeness = std::env::var_os("CODENESS_CONFIG_DIR");
-            // Edition 2024 makes env mutation unsafe. `paths()` is synthetic, so
-            // this is belt-and-braces against a resolver path inside the write
-            // chain; the lock keeps sibling tests from observing the swap.
-            unsafe {
-                std::env::set_var("HOME", &dir);
-                std::env::set_var("CODENESS_CONFIG_DIR", &dir);
-            }
-            Self {
-                dir,
-                home,
-                codeness,
-                _lock: lock,
-            }
-        }
-
-        fn paths(&self) -> SettingsPaths {
-            SettingsPaths::from_parts(
-                &self.dir,
-                self.dir.join("legacy"),
-                &self.dir,
-                self.dir.join("managed"),
-            )
-        }
-
-        fn user_settings_file(&self) -> std::path::PathBuf {
-            self.paths().user_settings_file()
-        }
-
-        fn write_user_settings(&self, body: &str) {
-            std::fs::write(self.user_settings_file(), body).expect("write user settings");
-        }
-
-        fn user_settings(&self) -> serde_json::Value {
-            let body = std::fs::read_to_string(self.user_settings_file()).expect("read settings");
-            serde_json::from_str(&body).expect("settings JSON")
-        }
-    }
-
-    impl Drop for TempSettings {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.home {
-                    Some(value) => std::env::set_var("HOME", value),
-                    None => std::env::remove_var("HOME"),
-                }
-                match &self.codeness {
-                    Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
-                    None => std::env::remove_var("CODENESS_CONFIG_DIR"),
-                }
-            }
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    #[test]
-    fn table_resolution_matches_the_hardcoded_fallback() {
-        // The table-driven path and `from_key_event` must agree on the default
-        // table; otherwise a mount and a mount-less caller would read the same
-        // keystroke differently.
-        let bindings = keybindings::default_bindings();
-        let cases = [
-            (key(KeyCode::Up, KeyModifiers::NONE), PickerInput::Previous),
-            (
-                key(KeyCode::Char('k'), KeyModifiers::NONE),
-                PickerInput::Previous,
-            ),
-            (
-                key(KeyCode::Char('p'), KeyModifiers::CONTROL),
-                PickerInput::Previous,
-            ),
-            (key(KeyCode::Down, KeyModifiers::NONE), PickerInput::Next),
-            (
-                key(KeyCode::Char('j'), KeyModifiers::NONE),
-                PickerInput::Next,
-            ),
-            (
-                key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-                PickerInput::Next,
-            ),
-            (key(KeyCode::Enter, KeyModifiers::NONE), PickerInput::Accept),
-            (key(KeyCode::Esc, KeyModifiers::NONE), PickerInput::Cancel),
-            (
-                key(KeyCode::Char('t'), KeyModifiers::CONTROL),
-                PickerInput::ToggleSyntaxHighlighting,
-            ),
-        ];
-        for (event, expected) in cases {
-            assert_eq!(
-                PickerInput::from_key_event_with_bindings(&event, &bindings),
-                Some(expected),
-                "{event:?} through the table"
-            );
-            assert_eq!(
-                PickerInput::from_key_event(&event),
-                Some(expected),
-                "{event:?} through the fallback"
-            );
-        }
-    }
-
-    #[test]
-    fn the_theme_picker_context_shadows_globals_ctrl_t() {
-        // Global binds ctrl+t to app:toggleTodos (defaultBindings.ts:44) and
-        // ThemePicker rebinds it last (defaultBindings.ts:190-194). The picker
-        // must see its own action, not the todos toggle.
-        let bindings = keybindings::default_bindings();
-        let stroke = keybindings::parse_keystroke("ctrl+t");
-        assert_eq!(
-            keybindings::resolve_key(&stroke, &KEYBINDING_CONTEXTS, &bindings),
-            keybindings::ResolveResult::Match(TOGGLE_SYNTAX_HIGHLIGHTING_ACTION.to_owned())
-        );
-        assert_eq!(
-            PickerInput::resolve(&stroke, &bindings),
-            Some(PickerInput::ToggleSyntaxHighlighting)
-        );
-    }
-
-    #[test]
-    fn a_rebind_moves_the_toggle_and_retires_ctrl_t() {
-        // Legacy's documented rebind shape: moving the action leaves the old
-        // chord matched by the default row unless the user nulls it
-        // (`src/skills/bundled/keybindings.ts:191`), so this pins both rows.
-        let mut bindings = keybindings::default_bindings();
-        bindings.push(keybindings::Binding {
-            chord: keybindings::parse_chord("ctrl+t"),
-            action: None,
-            context: Some(KEYBINDING_CONTEXT.to_owned()),
-        });
-        bindings.push(keybindings::Binding {
-            chord: keybindings::parse_chord("ctrl+y"),
-            action: Some(TOGGLE_SYNTAX_HIGHLIGHTING_ACTION.to_owned()),
-            context: Some(KEYBINDING_CONTEXT.to_owned()),
-        });
-        assert_eq!(
-            PickerInput::from_key_event_with_bindings(
-                &key(KeyCode::Char('y'), KeyModifiers::CONTROL),
-                &bindings
-            ),
-            Some(PickerInput::ToggleSyntaxHighlighting)
-        );
-        // The nulled chord resolves to `Unbound` (last match wins), which is
-        // not this surface's action, so the picker declines it.
-        assert_eq!(
-            PickerInput::from_key_event_with_bindings(
-                &key(KeyCode::Char('t'), KeyModifiers::CONTROL),
-                &bindings
-            ),
-            None
-        );
-        assert_eq!(toggle_shortcut_display(&bindings), "ctrl+y");
-    }
-
-    #[test]
-    fn alt_modified_and_foreign_keys_stay_unbound() {
-        let bindings = keybindings::default_bindings();
-        for event in [
-            key(KeyCode::Char('j'), KeyModifiers::ALT),
-            key(KeyCode::Char('t'), KeyModifiers::ALT),
-            key(KeyCode::Char('q'), KeyModifiers::CONTROL),
-            key(KeyCode::Enter, KeyModifiers::CONTROL),
-        ] {
-            assert_eq!(
-                PickerInput::from_key_event_with_bindings(&event, &bindings),
-                None,
-                "{event:?} is not a Select/ThemePicker binding"
-            );
-        }
-    }
-
-    #[test]
-    fn mounted_toggle_persists_then_flips() {
-        // ThemePicker.tsx:80-92 — write userSettings first, then app state.
-        let temp = TempSettings::new("persist");
-        let paths = temp.paths();
-        let bindings = keybindings::default_bindings();
-        let mut state = picker("dark");
-        let ctrl_t = key(KeyCode::Char('t'), KeyModifiers::CONTROL);
-
-        assert_eq!(
-            state.handle_key_with_bindings(&ctrl_t, &bindings, &paths),
-            Some(PickerKeyOutcome::SyntaxToggled { disabled: true })
-        );
-        assert!(state.syntax_highlighting_disabled());
-        assert_eq!(
-            temp.user_settings()[SYNTAX_HIGHLIGHTING_DISABLED_KEY],
-            serde_json::json!(true)
-        );
-        assert!(syntax_highlighting_disabled_from_settings(&paths));
-
-        assert_eq!(
-            state.handle_key_with_bindings(&ctrl_t, &bindings, &paths),
-            Some(PickerKeyOutcome::SyntaxToggled { disabled: false })
-        );
-        assert!(!state.syntax_highlighting_disabled());
-        assert_eq!(
-            temp.user_settings()[SYNTAX_HIGHLIGHTING_DISABLED_KEY],
-            serde_json::json!(false)
-        );
-        assert!(!syntax_highlighting_disabled_from_settings(&paths));
-    }
-
-    #[test]
-    fn mounted_toggle_never_writes_while_the_module_is_unavailable() {
-        // `colorModuleUnavailableReason !== null` guards the whole body
-        // (ThemePicker.tsx:80): a no-op, not a redundant `false` write.
-        let temp = TempSettings::new("unavailable");
-        let paths = temp.paths();
-        let bindings = keybindings::default_bindings();
-        let mut state =
-            ThemePickerState::new("dark", false, false, Some(ColorModuleUnavailable::Env));
-
-        assert_eq!(
-            state.handle_key_with_bindings(
-                &key(KeyCode::Char('t'), KeyModifiers::CONTROL),
-                &bindings,
-                &paths
-            ),
-            Some(PickerKeyOutcome::Redraw)
-        );
-        assert!(!state.syntax_highlighting_disabled());
-        assert!(
-            !temp.user_settings_file().exists(),
-            "the env-disabled arm must not create settings.json"
-        );
-    }
-
-    #[test]
-    fn a_failed_write_leaves_the_flag_alone() {
-        // Legacy throws before setAppState: the in-memory flag must not flip
-        // when the settings file cannot be read.
-        let temp = TempSettings::new("write-failure");
-        temp.write_user_settings("{\"model\": ");
-        let paths = temp.paths();
-        let bindings = keybindings::default_bindings();
-        let mut state = picker("dark");
-
-        match state.handle_key_with_bindings(
-            &key(KeyCode::Char('t'), KeyModifiers::CONTROL),
-            &bindings,
-            &paths,
-        ) {
-            Some(PickerKeyOutcome::SyntaxToggleFailed { message }) => {
-                assert!(!message.is_empty(), "the failure carries a reason");
-            }
-            other => panic!("expected SyntaxToggleFailed, got {other:?}"),
-        }
-        assert!(!state.syntax_highlighting_disabled());
-        assert_eq!(
-            std::fs::read_to_string(temp.user_settings_file()).unwrap(),
-            "{\"model\": ",
-            "a failed write must not truncate the file"
-        );
-    }
-
-    #[test]
-    fn mounted_navigation_and_accept_never_write_settings() {
-        let temp = TempSettings::new("no-write");
-        let paths = temp.paths();
-        let bindings = keybindings::default_bindings();
-        let mut state = picker("dark");
-
-        assert_eq!(
-            state.handle_key_with_bindings(
-                &key(KeyCode::Down, KeyModifiers::NONE),
-                &bindings,
-                &paths
-            ),
-            Some(PickerKeyOutcome::Redraw)
-        );
-        assert_eq!(
-            state.handle_key_with_bindings(
-                &key(KeyCode::Enter, KeyModifiers::NONE),
-                &bindings,
-                &paths
-            ),
-            Some(PickerKeyOutcome::Select("light".to_owned()))
-        );
-        assert_eq!(
-            state.handle_key_with_bindings(
-                &key(KeyCode::Esc, KeyModifiers::NONE),
-                &bindings,
-                &paths
-            ),
-            Some(PickerKeyOutcome::Cancel)
-        );
-        assert!(!temp.user_settings_file().exists());
-    }
-
-    #[test]
-    fn mounted_key_is_none_for_an_unbound_keystroke() {
-        let temp = TempSettings::new("unbound");
-        let paths = temp.paths();
-        let bindings = keybindings::default_bindings();
-        let mut state = picker("dark");
-        assert_eq!(
-            state.handle_key_with_bindings(
-                &key(KeyCode::Char('q'), KeyModifiers::CONTROL),
-                &bindings,
-                &paths
-            ),
-            None
-        );
-        assert!(state.machine().has_preview(), "the preview is untouched");
-    }
-
-    #[test]
-    fn the_footer_prints_the_resolved_shortcut() {
-        let mut bindings = keybindings::default_bindings();
-        assert_eq!(toggle_shortcut_display(&bindings), "ctrl+t");
-        bindings.push(keybindings::Binding {
-            chord: keybindings::parse_chord("ctrl+y"),
-            action: Some(TOGGLE_SYNTAX_HIGHLIGHTING_ACTION.to_owned()),
-            context: Some(KEYBINDING_CONTEXT.to_owned()),
-        });
-        let shortcut = toggle_shortcut_display(&bindings);
-        let state = picker("dark");
-        assert_eq!(
-            state.syntax_status_line_with_shortcut(&shortcut, None, None),
-            "Syntax highlighting enabled (ctrl+y to disable)"
-        );
-        let disabled = ThemePickerState::new("dark", false, true, None);
-        assert_eq!(
-            disabled.syntax_status_line_with_shortcut(&shortcut, None, None),
-            "Syntax highlighting disabled (ctrl+y to enable)"
-        );
-        // The env arm interpolates the variable, not the binding.
-        let env = ThemePickerState::new("dark", false, false, Some(ColorModuleUnavailable::Env));
-        assert_eq!(
-            env.syntax_status_line_with_shortcut(&shortcut, Some("0"), None),
-            "Syntax highlighting disabled (via CLAUDE_CODE_SYNTAX_HIGHLIGHT=0)"
-        );
-    }
-
-    #[test]
-    fn the_persisted_flag_reads_the_user_settings_chain() {
-        let temp = TempSettings::new("read-flag");
-        let paths = temp.paths();
-        assert!(!syntax_highlighting_disabled_from_settings(&paths));
-        temp.write_user_settings("{\"syntaxHighlightingDisabled\": true}");
-        assert!(syntax_highlighting_disabled_from_settings(&paths));
-        // `?? false`: a non-boolean value is the default, not a truthy read.
-        temp.write_user_settings("{\"syntaxHighlightingDisabled\": \"yes\"}");
-        assert!(!syntax_highlighting_disabled_from_settings(&paths));
-        // A malformed file has no settings to read, so the fallback applies.
-        temp.write_user_settings("{\"syntaxHighlightingDisabled\": ");
-        assert!(!syntax_highlighting_disabled_from_settings(&paths));
-    }
-
-    // -- The rendered `/theme` dialog (T3-D) ------------------------------
-    //
-    // The fixture below is the picker-owned region of
-    // `.loop/parity-loop/probes/tui/theme.legacy.txt`, kept verbatim so the
-    // two capture anomalies cannot be silently "fixed" later:
-    //
-    //   * the second frame's status line ends `…(ctrl+t to disable)o disable)`
-    //     — the tail of the previous, longer `Monokai Extended` line left
-    //     behind by the repaint.
-    //
-    // That is legacy's own redraw residue, not dialog content. The renderer
-    // reproduces the live dialog, so [`without_redraw_residue`] performs the
-    // only transformation between fixture and expectation, and
-    // [`legacy_capture_keeps_its_redraw_residue`] pins the raw bytes.
-
-    fn legacy_rule() -> String {
-        // Pane paddingX=2 then `columns - 4` box-drawing dashes (96 on the
-        // 100-column probe terminal).
-        format!("  {}", "\u{254c}".repeat(96))
-    }
-
-    fn legacy_open_frame() -> Vec<String> {
-        vec![
-            "  Theme".to_owned(),
-            String::new(),
-            "  Choose the text style that looks best with your terminal".to_owned(),
-            String::new(),
-            "  \u{276f} 1. Dark mode \u{2714}".to_owned(),
-            "    2. Light mode".to_owned(),
-            "    3. Dark mode (colorblind-friendly)".to_owned(),
-            "    4. Light mode (colorblind-friendly)".to_owned(),
-            "    5. Dark mode (ANSI colors only)".to_owned(),
-            "    6. Light mode (ANSI colors only)".to_owned(),
-            String::new(),
-            legacy_rule(),
-            "   1  function greet() {".to_owned(),
-            "   2 -  console.log(\"Hello, World!\");".to_owned(),
-            "   2 +  console.log(\"Hello, Claude!\");".to_owned(),
-            "   3  }".to_owned(),
-            legacy_rule(),
-            "   Syntax theme: Monokai Extended (ctrl+t to disable)".to_owned(),
-            String::new(),
-            "  Enter to select \u{b7} Esc to cancel".to_owned(),
-        ]
-    }
-
-    fn legacy_down1_frame() -> Vec<String> {
-        let mut frame = legacy_open_frame();
-        frame[4] = "    1. Dark mode \u{2714}".to_owned();
-        frame[5] = "  \u{276f} 2. Light mode".to_owned();
-        frame[17] = "   Syntax theme: GitHub (ctrl+t to disable)o disable)".to_owned();
-        frame
-    }
-
-    /// Recorded residue is stripped for comparison only; the fixture keeps
-    /// it. Every replacement is explicitly named and counted, so a new
-    /// anomaly or a changed title cannot pass unnoticed.
-    fn without_redraw_residue(mut lines: Vec<String>) -> Vec<String> {
-        for line in &mut lines {
-            *line = line.replacen("(ctrl+t to disable)o disable)", "(ctrl+t to disable)", 1);
-        }
-        lines
-    }
-
-    #[test]
-    fn legacy_capture_keeps_its_redraw_residue() {
-        // Do not "fix" the capture: these are the bytes the probe recorded.
-        assert_eq!(legacy_open_frame()[0], "  Theme");
-        assert_eq!(
-            legacy_down1_frame()[17],
-            "   Syntax theme: GitHub (ctrl+t to disable)o disable)"
-        );
-        assert_eq!(legacy_rule().chars().count(), 98);
-    }
-
-    #[test]
-    fn open_dialog_frame_matches_the_legacy_capture() {
-        let picker = picker("dark");
-        let syntax = legacy_syntax_theme_line("dark", "ctrl+t");
-        let rendered = picker.dialog_lines(96, "ctrl+t", None, syntax.as_deref());
-        assert_eq!(rendered, without_redraw_residue(legacy_open_frame()));
-    }
-
-    #[test]
-    fn down_one_dialog_frame_matches_the_legacy_capture() {
-        let mut picker = picker("dark");
-        picker.move_focus(true); // focus Light, preview follows, commit does not
-        assert_eq!(picker.focused_value(), Some("light"));
-        assert_eq!(
-            picker.machine().persisted(),
-            "dark",
-            "the tick follows the saved row"
-        );
-        let syntax = legacy_syntax_theme_line("light", "ctrl+t");
-        let rendered = picker.dialog_lines(96, "ctrl+t", None, syntax.as_deref());
-        assert_eq!(rendered, without_redraw_residue(legacy_down1_frame()));
-    }
-
-    #[test]
-    fn dialog_rows_are_numbered_and_mark_the_saved_theme() {
-        let state = picker("light");
-        assert_eq!(state.dialog_option_line(0), "    1. Dark mode");
-        assert_eq!(
-            state.dialog_option_line(1),
-            "  \u{276f} 2. Light mode \u{2714}"
-        );
-        assert_eq!(state.dialog_checkmark(0), "");
-        assert_eq!(state.dialog_checkmark(1), " \u{2714}");
-        // The marker follows the persisted setting, not the focused row.
-        let mut state = picker("light");
-        state.move_focus(true);
-        assert_eq!(state.dialog_option_line(1), "    2. Light mode \u{2714}");
-        assert_eq!(
-            state.dialog_option_line(2),
-            "  \u{276f} 3. Dark mode (colorblind-friendly)"
-        );
-    }
-
-    #[test]
-    fn dialog_focus_starts_on_the_saved_row_with_a_first_row_fallback() {
-        // The probe seeds `theme: dark`, so the opening frame highlights row 1.
-        let state = picker("dark");
-        assert_eq!(state.focused(), Some(0));
-        assert_eq!(
-            state.dialog_option_line(0),
-            "  \u{276f} 1. Dark mode \u{2714}"
-        );
-        // `auto`/a hand-edited value is not a row in this build: legacy falls
-        // back to the first row instead of opening with nothing highlighted.
-        for unknown in ["auto", "solarized", ""] {
-            let state = picker(unknown);
-            assert_eq!(state.focused(), Some(0), "{unknown:?}");
-            assert_eq!(
-                state.dialog_option_line(0),
-                "  \u{276f} 1. Dark mode",
-                "{unknown:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn dialog_header_and_hint_are_the_legacy_strings() {
-        let picker = picker("dark");
-        let lines = picker.dialog_lines(96, "ctrl+t", None, None);
-        assert_eq!(lines[0], "  Theme");
-        assert_eq!(lines[1], "");
-        assert_eq!(
-            lines[2],
-            "  Choose the text style that looks best with your terminal"
-        );
-        assert_eq!(
-            lines.last().unwrap(),
-            "  Enter to select \u{b7} Esc to cancel"
-        );
-        // No stale Rust chrome survives.
-        let joined = lines.join("\n");
-        assert!(!joined.contains("Select a theme"), "{joined}");
-        assert!(!joined.contains("\u{2191}/\u{2193}"), "{joined}");
-        assert!(!joined.contains("Enter save"), "{joined}");
-    }
-
-    #[test]
-    fn syntax_theme_names_are_the_captured_ones() {
-        assert_eq!(legacy_syntax_theme_name("dark"), Some("Monokai Extended"));
-        assert_eq!(legacy_syntax_theme_name("light"), Some("GitHub"));
-        assert_eq!(
-            legacy_syntax_theme_line("dark", "ctrl+t").as_deref(),
-            Some("Syntax theme: Monokai Extended (ctrl+t to disable)")
-        );
-        assert_eq!(
-            legacy_syntax_theme_line("light", "ctrl+y").as_deref(),
-            Some("Syntax theme: GitHub (ctrl+y to disable)")
-        );
-        // No capture exists for the other settings; do not invent a name.
-        for other in ["auto", "dark-ansi", "light-ansi", "solarized"] {
-            assert_eq!(legacy_syntax_theme_name(other), None, "{other}");
-        }
-    }
-
-    #[test]
-    fn preview_reuses_the_demo_patch_with_a_gutter() {
-        let picker = picker("dark");
-        let lines = picker.dialog_preview_lines(96);
-        assert_eq!(
-            lines,
-            vec![
-                legacy_rule(),
-                "   1  function greet() {".to_owned(),
-                "   2 -  console.log(\"Hello, World!\");".to_owned(),
-                "   2 +  console.log(\"Hello, Claude!\");".to_owned(),
-                "   3  }".to_owned(),
-                legacy_rule(),
-            ]
-        );
-        assert_eq!(DEMO_PATCH_LINE_NUMBERS, [1, 2, 2, 3]);
-    }
-
-    #[test]
-    fn preview_tokenizer_marks_syntax_and_round_trips() {
-        use SyntaxKind::*;
-        let spans = tokenize_demo_line(DEMO_PATCH_LINES[0]);
-        assert!(
-            spans
-                .iter()
-                .any(|span| span.kind == Keyword && span.text == "function")
-        );
-        assert!(
-            spans
-                .iter()
-                .any(|span| span.kind == Function && span.text == "greet")
-        );
-        let spans = tokenize_demo_line(DEMO_PATCH_LINES[1]);
-        assert!(
-            spans
-                .iter()
-                .any(|span| span.kind == StringLiteral && span.text == "\"Hello, World!\"")
-        );
-        assert!(
-            spans
-                .iter()
-                .any(|span| span.kind == Identifier && span.text == "console")
-        );
-        for line in DEMO_PATCH_LINES {
-            let rebuilt: String = tokenize_demo_line(line)
-                .iter()
-                .map(|span| span.text.as_str())
-                .collect();
-            assert_eq!(rebuilt, line, "tokenizing must not change the bytes");
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -16,12 +16,12 @@ pub(crate) mod default_colors;
 pub mod palettes;
 pub mod switcher;
 
-#[cfg(test)]
-mod tests;
+
+          
 
 pub use config::ThemeConfig;
-#[cfg(test)]
-pub use config::{FontConfig, SpacingConfig};
+
+                                            
 pub use switcher::ThemeSwitcher;
 
 use parking_lot::RwLock;

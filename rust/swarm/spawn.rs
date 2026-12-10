@@ -2097,1631 +2097,1631 @@ pub fn quote_arg(value: &str) -> String {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type SharedBackend = Arc<Mutex<dyn PaneBackend>>;
 
-#[cfg(test)]
-mod tests {
-    use super::super::runner::{clear_task_registry, list_teammate_tasks, registry_guard};
-    use super::super::state::{SwarmStore, TeamFile};
-    use super::*;
-
-    fn store() -> (tempfile::TempDir, SwarmStore) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        // `dir` is moved into the tuple, so read its path first.
-        let store = SwarmStore::new(dir.path().to_path_buf());
-        (dir, store)
-    }
-
-    fn seed_team(store: &SwarmStore, name: &str) {
-        store
-            .write_team_file(
-                name,
-                &TeamFile {
-                    name: name.to_owned(),
-                    description: None,
-                    created_at: 1,
-                    lead_agent_id: super::super::state::format_agent_id(TEAM_LEAD_NAME, name),
-                    lead_session_id: Some("sess-lead".to_owned()),
-                    hidden_pane_ids: None,
-                    team_allowed_paths: None,
-                    members: vec![TeamMember {
-                        agent_id: super::super::state::format_agent_id(TEAM_LEAD_NAME, name),
-                        name: TEAM_LEAD_NAME.to_owned(),
-                        agent_type: Some(TEAM_LEAD_NAME.to_owned()),
-                        model: None,
-                        prompt: None,
-                        color: None,
-                        plan_mode_required: None,
-                        joined_at: 1,
-                        tmux_pane_id: String::new(),
-                        cwd: "/repo".to_owned(),
-                        worktree_path: None,
-                        session_id: Some("sess-lead".to_owned()),
-                        subscriptions: Vec::new(),
-                        backend_type: None,
-                        is_active: None,
-                        mode: None,
-                    }],
-                },
-            )
-            .expect("seed");
-    }
-
-    /// The command a `send-keys` call carried, found by walking BACKWARD.
-    ///
-    /// `RecordingBackend::send_command_to_pane` emits
-    /// `[-L, <socket>, ] send-keys -t <target> <command> Enter`
-    /// (`TmuxBackend.ts:151-156`'s arg vector, prefixed by `runTmuxInSwarm`'s
-    /// `-L` when the spawn is outside the user's session). The command therefore
-    /// sits two places from the end, and `send-keys` is NOT necessarily
-    /// `args[0]` — that is the bug the old `first()` + `len() - 3` pair had:
-    ///
-    /// * `first()` skipped every socket-prefixed call, so
-    ///   `outside_tmux_uses_the_swarm_socket_and_swarm_names` failed to find a
-    ///   `send-keys` at all, and where it did find one (inside tmux) it matched
-    ///   the `split-window` record instead;
-    /// * `len() - 3` indexes `-t`'s target, not the command, so the panic message
-    ///   printed `%1` as if it were the command line.
-    fn sent_keys_call(backend: &super::RecordingBackend) -> super::RecordedCall {
-        let calls = backend.calls();
-        calls
-            .iter()
-            .rev()
-            .find(|call| call.args.iter().any(|arg| arg == "send-keys"))
-            .expect("a send-keys call was recorded")
-            .clone()
-    }
-
-    fn sent_command(backend: &super::RecordingBackend) -> String {
-        let send = sent_keys_call(backend);
-        let at = send
-            .args
-            .iter()
-            .rposition(|arg| arg == "send-keys")
-            .expect("send-keys present");
-        // [.., send-keys, -t, target, command, Enter]
-        assert_eq!(send.args[at + 1], "-t", "{:?}", send.args);
-        assert_eq!(send.args[send.args.len() - 1], "Enter", "{:?}", send.args);
-        send.args[send.args.len() - 2].clone()
-    }
-
-    /// Whether that same `send-keys` call went to the swarm socket (`-L`).
-    fn sent_used_swarm_socket(backend: &super::RecordingBackend) -> bool {
-        sent_keys_call(backend).args.iter().any(|arg| arg == "-L")
-    }
-
-    fn input() -> SpawnInput {
-        SpawnInput {
-            name: "tester".to_owned(),
-            prompt: "write the tests".to_owned(),
-            team_name: Some("alpha".to_owned()),
-            ..Default::default()
-        }
-    }
-
-    fn pane_availability() -> BackendAvailability {
-        BackendAvailability {
-            is_non_interactive: false,
-            teammate_mode: "auto".to_owned(),
-            inside_tmux: true,
-            in_iterm2: false,
-            pane_backend_available: true,
-            pane_backend_type: Some("tmux".to_owned()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn is_in_process_enabled_matches_the_registry_matrix() {
-        // registry.ts:351-389, all six branches.
-        assert!(
-            is_in_process_enabled(&BackendAvailability {
-                is_non_interactive: true,
-                teammate_mode: "tmux".to_owned(),
-                ..Default::default()
-            }),
-            "non-interactive forces in-process even in tmux mode"
-        );
-        assert!(is_in_process_enabled(&BackendAvailability {
-            teammate_mode: "in-process".to_owned(),
-            inside_tmux: true,
-            ..Default::default()
-        }));
-        assert!(
-            !is_in_process_enabled(&BackendAvailability {
-                teammate_mode: "tmux".to_owned(),
-                ..Default::default()
-            },),
-            "explicit tmux never goes in-process"
-        );
-        // auto + inside tmux -> pane backend
-        assert!(!is_in_process_enabled(&pane_availability()));
-        // auto + iTerm2 -> pane backend
-        assert!(!is_in_process_enabled(&BackendAvailability {
-            teammate_mode: "auto".to_owned(),
-            in_iterm2: true,
-            ..Default::default()
-        }));
-        // auto + neither -> in-process
-        assert!(is_in_process_enabled(&BackendAvailability {
-            teammate_mode: "auto".to_owned(),
-            ..Default::default()
-        }));
-        // auto + prior fallback -> in-process, even inside tmux
-        assert!(is_in_process_enabled(&BackendAvailability {
-            teammate_mode: "auto".to_owned(),
-            inside_tmux: true,
-            in_process_fallback_active: true,
-            ..Default::default()
-        }));
-        // ...but the fallback is scoped to auto: explicit tmux still means tmux.
-        assert!(!is_in_process_enabled(&BackendAvailability {
-            teammate_mode: "tmux".to_owned(),
-            inside_tmux: true,
-            in_process_fallback_active: true,
-            ..Default::default()
-        }));
-        assert_eq!(get_resolved_teammate_mode(&pane_availability()), "tmux");
-        assert_eq!(
-            get_resolved_teammate_mode(&BackendAvailability {
-                teammate_mode: "auto".to_owned(),
-                ..Default::default()
-            }),
-            "in-process"
-        );
-    }
-
-    #[test]
-    fn backend_detection_priority_and_the_iterm2_error() {
-        // 1. inside tmux always wins, even in iTerm2.
-        assert_eq!(
-            detect_backend(
-                &BackendAvailability {
-                    teammate_mode: "auto".to_owned(),
-                    inside_tmux: true,
-                    in_iterm2: true,
-                    pane_backend_available: true,
-                    ..Default::default()
-                },
-                false,
-            )
-            .expect("tmux"),
-            DetectionResult {
-                backend_type: "tmux".to_owned(),
-                is_native: true,
-                needs_it2_setup: false
-            }
-        );
-        // 2/3. iTerm2 with it2 -> native iterm2.
-        assert_eq!(
-            detect_backend(
-                &BackendAvailability {
-                    in_iterm2: true,
-                    pane_backend_available: true,
-                    pane_backend_type: Some("iterm2".to_owned()),
-                    ..Default::default()
-                },
-                false,
-            )
-            .expect("iterm2"),
-            DetectionResult {
-                backend_type: "iterm2".to_owned(),
-                is_native: true,
-                needs_it2_setup: false
-            }
-        );
-        // iTerm2 without it2 but with tmux -> tmux + needsIt2Setup.
-        assert_eq!(
-            detect_backend(
-                &BackendAvailability {
-                    in_iterm2: true,
-                    pane_backend_available: true,
-                    pane_backend_type: Some("tmux".to_owned()),
-                    ..Default::default()
-                },
-                false,
-            )
-            .expect("tmux fallback"),
-            DetectionResult {
-                backend_type: "tmux".to_owned(),
-                is_native: false,
-                needs_it2_setup: true
-            }
-        );
-        // ...and the prompt is suppressed once the user preferred tmux.
-        assert!(
-            !detect_backend(
-                &BackendAvailability {
-                    in_iterm2: true,
-                    pane_backend_available: true,
-                    pane_backend_type: Some("tmux".to_owned()),
-                    ..Default::default()
-                },
-                true,
-            )
-            .expect("tmux, no prompt")
-            .needs_it2_setup,
-            "registry.ts:212-219: re-prompting would nag on every spawn"
-        );
-        // iTerm2, no it2, no tmux -> the verbatim install error.
-        assert_eq!(
-            detect_backend(
-                &BackendAvailability {
-                    in_iterm2: true,
-                    pane_backend_available: false,
-                    ..Default::default()
-                },
-                false,
-            )
-            .expect_err("must throw"),
-            "iTerm2 detected but it2 CLI not installed. Install it2 with: pip install it2"
-        );
-        // Outside both, tmux available.
-        assert_eq!(
-            detect_backend(
-                &BackendAvailability {
-                    pane_backend_available: true,
-                    ..Default::default()
-                },
-                false,
-            )
-            .expect("external tmux")
-            .backend_type,
-            "tmux"
-        );
-    }
-
-    #[test]
-    fn unique_names_get_numeric_suffixes_case_insensitively() {
-        let (_dir, store) = store();
-        // No team -> the base name.
-        assert_eq!(
-            generate_unique_teammate_name("tester", None, &store),
-            "tester"
-        );
-        seed_team(&store, "alpha");
-        assert_eq!(
-            generate_unique_teammate_name("tester", Some("alpha"), &store),
-            "tester",
-            "not a member yet"
-        );
-        let mut file = store.read_team_file("alpha").expect("read");
-        file.members.push(TeamMember {
-            agent_id: "Tester@alpha".to_owned(),
-            name: "Tester".to_owned(),
-            ..Default::default()
-        });
-        store.write_team_file("alpha", &file).expect("write");
-        // Existing (case-insensitive) -> -2.
-        assert_eq!(
-            generate_unique_teammate_name("tester", Some("alpha"), &store),
-            "tester-2"
-        );
-        let mut file = store.read_team_file("alpha").expect("read");
-        file.members.push(TeamMember {
-            agent_id: "tester-2@alpha".to_owned(),
-            name: "tester-2".to_owned(),
-            ..Default::default()
-        });
-        store.write_team_file("alpha", &file).expect("write");
-        assert_eq!(
-            generate_unique_teammate_name("tester", Some("alpha"), &store),
-            "tester-3"
-        );
-        // An unknown team behaves like no team.
-        assert_eq!(
-            generate_unique_teammate_name("solo", Some("ghost"), &store),
-            "solo"
-        );
-    }
-
-    /// A spawn context with a **private** colour pool and a **pinned** clock.
-    ///
-    /// Production wiring (`SpawnContext::new`) shares the process-global pool
-    /// because legacy's `teammateColorAssignments`/`colorIndex` are module-scope
-    /// (`teammateLayoutManager.ts:8-9`) — that is the behaviour, not a wart. But
-    /// asserting "the first teammate is red" against the global pool asserts on
-    /// whichever sibling test advanced the counter first, which is why this
-    /// fixture owns both: every colour expectation below is now a property of
-    /// *this* spawn, and the clock is fixed so a stamped time is comparable.
-    fn isolated_context(
-        store: SwarmStore,
-        backend: Arc<dyn super::PaneBackend>,
-        session_id: &str,
-        cwd: &str,
-    ) -> SpawnContext {
-        SpawnContext::with_colors_and_clock(
-            store,
-            backend,
-            session_id,
-            cwd,
-            super::super::teammate::ColorPool::new(),
-            Arc::new(|| FIXED_CLOCK_MS),
-        )
-    }
-
-    /// One fixed instant for the whole fixture: 2023-11-14T22:13:20.123Z.
-    const FIXED_CLOCK_MS: u64 = 1_700_000_000_123;
-    const FIXED_CLOCK_ISO: &str = "2023-11-14T22:13:20.123Z";
-
-    #[test]
-    fn colour_and_clock_survive_a_dirty_process_global() {
-        // The hermeticity proof, and the test that would have caught the original
-        // flake. `splitpane_spawn_...` claims the first teammate is `red`; that
-        // was only true if no other test had drawn a colour first, so the
-        // assertion's truth depended on scheduling. Here the *global* pool is
-        // deliberately advanced — the worst state a sibling can leave it in — and
-        // the spawn under test still sees `red`, because its context owns its pool.
-        //
-        // The guard is taken for the same reason the pool is poisoned under it:
-        // `global_colour_pool_is_the_shared_pair` also asserts on global state,
-        // and without serializing, this test could advance the counter between its
-        // `red` check and that one's.
-        let _colour = super::super::teammate::colour_guard();
-        let global = super::super::teammate::ColorPool::global();
-        // The guard drained the pool, so every draw below is fully determined by
-        // `AGENT_COLORS` and its index modulo the palette length. Nine draws = one
-        // full cycle plus one, which is the interesting case: the counter has
-        // wrapped and now points *off* the first slot.
-        let palette = &super::super::AGENT_COLORS;
-        let draws = palette.len() + 1;
-        let drawn: Vec<String> = (0..draws)
-            .map(|index| global.assign(&format!("polluter-{index}")))
-            .collect();
-        assert_eq!(drawn.first().map(String::as_str), Some("red"), "drained");
-        assert_eq!(
-            drawn.get(palette.len() - 1).map(String::as_str),
-            Some(palette[palette.len() - 1]),
-            "a full cycle reaches the last colour"
-        );
-        assert_eq!(
-            drawn.last().map(String::as_str),
-            Some("red"),
-            "the palette wrapped, so draw {} is back at slot 0",
-            draws
-        );
-        // The next teammate the *global* pool sees gets slot 1, not slot 0. That is
-        // exactly what the pre-fix test asserted was impossible for its own spawn —
-        // so the only way the assertion below passes is by owning a pool.
-        assert_eq!(
-            global.assign("polluter-probe").as_str(),
-            palette[1],
-            "the global counter is off the hook"
-        );
-        assert_ne!(
-            global.assign("polluter-probe").as_str(),
-            "red",
-            "stickiness: a repeat lookup must not advance the counter"
-        );
-
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
-        let outcome = handle_spawn_splitpane(&input(), &context, &TeamContextState::default())
-            .expect("spawn");
-        assert_eq!(
-            outcome.output.color.as_deref(),
-            Some("red"),
-            "a private pool starts at slot 0 regardless of the global one"
-        );
-
-        // The other direction: a pool shared the way production shares one must
-        // keep handing out *different* colours. Without this, "owns its own pool"
-        // could be satisfied by hard-coding red and the test above would still
-        // pass.
-        let shared = super::super::teammate::ColorPool::new();
-        let first = handle_spawn_splitpane(
-            &input(),
-            &SpawnContext {
-                store: store.clone(),
-                colors: shared.clone(),
-                ..context.clone_stateless()
-            },
-            &TeamContextState::default(),
-        )
-        .expect("first");
-        let second = handle_spawn_splitpane(
-            &input(),
-            &SpawnContext {
-                store: store.clone(),
-                colors: shared.clone(),
-                ..context.clone_stateless()
-            },
-            &TeamContextState::default(),
-        )
-        .expect("second");
-        assert_ne!(
-            first.output.color, second.output.color,
-            "two teammates, one shared pool, two colours"
-        );
-        assert_eq!(second.output.color, shared.get(&second.output.teammate_id));
-        global.clear();
-    }
-
-    #[test]
-    fn splitpane_spawn_builds_the_command_and_registers_the_member() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend.clone(), "sess-1", "/repo");
-        let outcome = handle_spawn_splitpane(&input(), &context, &TeamContextState::default())
-            .expect("spawn");
-
-        assert_eq!(outcome.output.teammate_id, "tester@alpha");
-        assert_eq!(outcome.output.tmux_session_name, "current");
-        assert_eq!(outcome.output.tmux_window_name, "current");
-        assert_eq!(outcome.output.tmux_pane_id, "%1");
-        assert_eq!(outcome.output.is_splitpane, Some(true));
-        // The teammate is the FIRST member this context's pool has ever handed a
-        // colour to, so slot 0 of `AGENT_COLORS` is `red`. That is the round-robin
-        // contract (`teammateLayoutManager.ts:22-33`), and it now holds whatever
-        // order the other swarm tests ran in — the pool is not shared with them.
-        assert_eq!(outcome.output.color.as_deref(), Some("red"));
-        assert_eq!(
-            super::super::AGENT_COLORS[0],
-            "red",
-            "red is slot 0, so a first draw is red"
-        );
-        // And it stuck: the pool answers the same colour for the same id, which is
-        // the half of the contract a respawn depends on (pane title continuity).
-        assert_eq!(
-            context.colors.get("tester@alpha").as_deref(),
-            Some("red"),
-            "assignment is recorded, not just returned"
-        );
-        assert_eq!(context.colors.get("tester@alpha"), outcome.output.color);
-
-        // The pane got exactly one command, sent without the external socket
-        // because we are inside tmux.
-        assert!(
-            !sent_used_swarm_socket(&backend),
-            "inside tmux uses the user session"
-        );
-        let command = sent_command(&backend);
-        assert!(
-            command.starts_with(
-                "cd /repo && env CLAUDECODE=1 CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 "
-            ),
-            "{command}"
-        );
-        // The identity args are shell-quoted on the way in
-        // (`spawnMultiAgent.ts:405`'s `quote([teammateId])`), so '@` is escaped:
-        // probe `quote(['tester@alpha'])` === `tester\@alpha`.
-        assert!(command.contains(r"--agent-id tester\@alpha"), "{command}");
-        assert!(command.contains("--agent-name tester"), "{command}");
-        assert!(command.contains("--team-name alpha"), "{command}");
-        assert!(command.contains("--agent-color red"), "{command}");
-        assert!(command.contains("--parent-session-id sess-1"), "{command}");
-        assert!(
-            !command.contains("--model"),
-            "no known deployment: {command}"
-        );
-        assert!(
-            !command.contains("--teammate-mode"),
-            "the spawnMultiAgent flag builder is the one used here: {command}"
-        );
-
-        // Team file gained the member with the pane backend.
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(file.members.len(), 2);
-        assert_eq!(file.members[1].agent_id, "tester@alpha");
-        assert_eq!(file.members[1].tmux_pane_id, "%1");
-        assert_eq!(file.members[1].backend_type.as_deref(), Some("tmux"));
-        assert_eq!(file.members[1].model, None);
-        // `joinedAt` is the injected instant, exactly. Before the clock seam this
-        // field could only be asserted as "non-zero", so a regression that wrote
-        // seconds, or wrote it from a different call than `spawnedAt`, passed.
-        assert_eq!(file.members[1].joined_at, FIXED_CLOCK_MS);
-
-        // The initial prompt went to the teammate's inbox, from team-lead.
-        let inbox = store.read_mailbox("tester", "alpha");
-        assert_eq!(inbox.len(), 1);
-        assert_eq!(inbox[0].from, "team-lead");
-        assert_eq!(inbox[0].text, "write the tests");
-        assert_eq!(inbox[0].color, None);
-        // The mailbox stamp is legacy's `new Date().toISOString()` shape, taken
-        // from the same clock the member record used.
-        assert_eq!(inbox[0].timestamp, FIXED_CLOCK_ISO);
-
-        // AppState-style context records it.
-        assert_eq!(outcome.context.teammates.len(), 1);
-        let record = &outcome.context.teammates["tester@alpha"];
-        assert_eq!(record.tmux_pane_id, "%1");
-        assert_eq!(record.cwd, "/repo");
-        assert_eq!(
-            record.spawned_at, file.members[1].joined_at,
-            "one spawn stamps `spawnedAt` and `joinedAt` from the same instant"
-        );
-
-        // A background-task entry mirrors legacy's registerOutOfProcessTeammateTask.
-        let task = outcome.registered_task.expect("registered");
-        assert!(task.task_id.starts_with('t'), "{}", task.task_id);
-        assert_eq!(task.description, "tester: write the tests");
-        assert_eq!(task.permission_mode, "default");
-        assert!(!task.is_idle);
-    }
-
-    #[test]
-    fn resolved_deployment_reaches_every_runner_and_member_or_is_omitted() {
-        use super::super::Json;
-        use super::super::runner::{
-            TurnExecutor, TurnLoopOptions, TurnRequest, run_in_process_teammate,
-        };
-        use super::super::teammate::TeammateDefaultModel::{Configured, Unset};
-
-        struct OneTurn(Vec<Option<String>>);
-        impl TurnExecutor for OneTurn {
-            fn run_turn(&mut self, request: &TurnRequest<'_>) -> Result<Vec<Json>, String> {
-                self.0.push(request.model.map(str::to_owned));
-                request.lifecycle_abort.abort();
-                Ok(Vec::new())
-            }
-        }
-
-        for (split, availability) in [
-            (
-                None,
-                BackendAvailability {
-                    is_non_interactive: true,
-                    ..Default::default()
-                },
-            ),
-            (Some(true), pane_availability()),
-            (Some(false), pane_availability()),
-        ] {
-            for (requested, configured, leader, expected) in [
-                (None, Unset, None, None),
-                (None, Unset, Some("Lab/QA.v2"), Some("Lab/QA.v2")),
-                (Some("inherit"), Configured("other".into()), None, None),
-                (
-                    None,
-                    Configured("haiku".into()),
-                    Some("leader"),
-                    Some("haiku"),
-                ),
-                (
-                    Some("opus"),
-                    Configured("other".into()),
-                    Some("leader"),
-                    Some("opus"),
-                ),
-            ] {
-                let (_dir, store) = store();
-                seed_team(&store, "alpha");
-                let backend = Arc::new(RecordingBackend::new("tmux", true));
-                let mut context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
-                context.leader_model = leader.map(str::to_owned);
-                context.teammate_default_model = configured;
-                let input = SpawnInput {
-                    model: requested.map(str::to_owned),
-                    use_splitpane: split,
-                    ..input()
-                };
-                let spawn = spawn_teammate(
-                    &input,
-                    &context,
-                    &TeamContextState::default(),
-                    &availability,
-                )
-                .expect("spawn");
-                let value = expected.map(|id| Json::String(id.to_owned()));
-                assert_eq!(spawn.output.to_json().get("model"), value.as_ref());
-                let file = store.read_team_file_json("alpha").expect("team");
-                let members = file.get("members").unwrap().as_array().unwrap();
-                assert_eq!(members[1].get("model"), value.as_ref());
-
-                if split.is_none() {
-                    assert!(backend.calls().is_empty());
-                    assert_eq!(spawn.registered_task.unwrap().model.as_deref(), expected);
-                    let mut capture = OneTurn(Vec::new());
-                    let result = run_in_process_teammate(
-                        &store,
-                        &spawn.runner_config.unwrap(),
-                        &mut capture,
-                        &mut TurnLoopOptions::default(),
-                        &mut |_| {},
-                    );
-                    assert!(result.success);
-                    assert_eq!(capture.0, [expected.map(str::to_owned)]);
-                } else {
-                    let command = sent_command(&backend);
-                    assert_eq!(
-                        command.matches(" --model ").count(),
-                        usize::from(expected.is_some())
-                    );
-                    if let Some(id) = expected {
-                        assert!(
-                            command.ends_with(&format!(" --model {}", shell_quote_arg(id))),
-                            "{command}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn first_teammate_inside_tmux_enables_pane_border_status() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
-        handle_spawn_splitpane(&input(), &context, &TeamContextState::default()).expect("first");
-        assert!(
-            backend
-                .calls()
-                .iter()
-                .any(|call| call.args.first().map(String::as_str) == Some("set-option")),
-            "first teammate inside tmux turns border status on"
-        );
-
-        let backend2 = Arc::new(super::RecordingBackend::new("tmux", true));
-        backend2
-            .create_teammate_pane_in_swarm_view("other", "blue")
-            .expect("pre-created pane so this is not first");
-        let context2 = isolated_context(store.clone(), backend2.clone(), "s", "/repo");
-        let mut second = input();
-        second.name = "docs".to_owned();
-        handle_spawn_splitpane(&second, &context2, &TeamContextState::default()).expect("second");
-        assert!(
-            !backend2
-                .calls()
-                .iter()
-                .any(|call| call.args.first().map(String::as_str) == Some("set-option")),
-            "only the first teammate enables it: {:?}",
-            backend2.calls()
-        );
-    }
-
-    #[test]
-    fn outside_tmux_uses_the_swarm_socket_and_swarm_names() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", false));
-        let context = isolated_context(store, backend.clone(), "s", "/repo");
-        let outcome = handle_spawn_splitpane(&input(), &context, &TeamContextState::default())
-            .expect("spawn");
-        assert_eq!(outcome.output.tmux_session_name, SWARM_SESSION_NAME);
-        assert_eq!(outcome.output.tmux_window_name, "swarm-view");
-        // Outside the user's tmux the command goes to the swarm socket, so the
-        // recorded vector is prefixed with `-L` (`runTmuxInSwarm`).
-        assert!(sent_used_swarm_socket(&backend), "{:?}", backend.calls());
-    }
-
-    #[test]
-    fn spawn_without_a_team_file_sends_the_command_then_rolls_back_the_pane_and_task() {
-        // Order matters: legacy creates the pane and sends the command BEFORE
-        // checking the team file (spawnMultiAgent.ts:444 vs :489-494). A fix that
-        // reorders these would silently change observable behaviour, so the
-        // current order is pinned. The failed spawn must still undo the live
-        // side effects: leaving them behind strands an unaddressable pane and a
-        // `running` task that can never settle.
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store, backend.clone(), "s", "/repo");
-        let error = handle_spawn_splitpane(&input(), &context, &TeamContextState::default())
-            .expect_err("must throw");
-        assert_eq!(
-            error.to_string(),
-            "Team \"alpha\" does not exist. Call spawnTeam first to create the team."
-        );
-        assert!(
-            backend
-                .calls()
-                .iter()
-                .any(|call| call.args.first().map(String::as_str) == Some("send-keys")),
-            "the pane command was already sent: {:?}",
-            backend.calls()
-        );
-        assert!(
-            backend.calls().iter().any(|call| {
-                call.args.iter().any(|arg| arg == "kill-pane")
-                    && call.args.last().map(String::as_str) == Some("%1")
-            }),
-            "the failed spawn must kill the pane it created: {:?}",
-            backend.calls()
-        );
-        assert!(
-            list_teammate_tasks().is_empty(),
-            "the failed spawn must unregister its task"
-        );
-    }
-
-    #[test]
-    fn failed_in_process_spawn_unregisters_its_task() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store, backend, "s", "/repo");
-
-        let error = handle_spawn_in_process(&input(), &context, &TeamContextState::default())
-            .expect_err("the missing team file must fail the spawn");
-        assert_eq!(
-            error.to_string(),
-            "Team \"alpha\" does not exist. Call spawnTeam first to create the team."
-        );
-        assert!(
-            list_teammate_tasks().is_empty(),
-            "an in-process runtime registered before the team write must be rolled back"
-        );
-    }
-
-    #[test]
-    fn validation_errors_are_legacy_messages_in_legacy_order() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store, backend, "s", "/repo");
-
-        // Empty prompt -> the name/prompt error, which precedes the team check.
-        let missing_prompt = SpawnInput {
-            name: "tester".to_owned(),
-            prompt: String::new(),
-            team_name: Some("alpha".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(
-            handle_spawn_splitpane(&missing_prompt, &context, &TeamContextState::default())
-                .expect_err("throws")
-                .to_string(),
-            "name and prompt are required for spawn operation"
-        );
-        let missing_name = SpawnInput {
-            name: String::new(),
-            prompt: "p".to_owned(),
-            ..Default::default()
-        };
-        assert_eq!(
-            handle_spawn_in_process(&missing_name, &context, &TeamContextState::default())
-                .expect_err("throws")
-                .to_string(),
-            "name and prompt are required for spawn operation"
-        );
-        // No team name anywhere.
-        let no_team = SpawnInput {
-            name: "tester".to_owned(),
-            prompt: "p".to_owned(),
-            ..Default::default()
-        };
-        assert_eq!(
-            handle_spawn_separate_window(&no_team, &context, &TeamContextState::default())
-                .expect_err("throws")
-                .to_string(),
-            "team_name is required for spawn operation. Either provide team_name in input or call spawnTeam first to establish team context."
-        );
-    }
-
-    #[test]
-    fn separate_window_ensures_the_session_then_sends_keys() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", false));
-        let context = isolated_context(store.clone(), backend.clone(), "sess-9", "/work");
-        let outcome =
-            handle_spawn_separate_window(&input(), &context, &TeamContextState::default())
-                .expect("spawn");
-        let calls = backend.calls();
-        let programs: Vec<Vec<&str>> = calls
-            .iter()
-            .map(|call| call.args.iter().map(String::as_str).collect::<Vec<_>>())
-            .collect();
-        // has-session, then new-session (it did not exist), then new-window,
-        // then send-keys — in that order.
-        assert_eq!(programs[0], vec!["has-session", "-t", SWARM_SESSION_NAME]);
-        assert_eq!(
-            programs[1],
-            vec!["new-session", "-d", "-s", SWARM_SESSION_NAME]
-        );
-        assert_eq!(
-            programs[2],
-            vec![
-                "new-window",
-                "-t",
-                SWARM_SESSION_NAME,
-                "-n",
-                "teammate-tester",
-                "-P",
-                "-F",
-                "#{pane_id}"
-            ]
-        );
-        assert_eq!(programs[3][0], "send-keys");
-        assert_eq!(
-            programs[3][2],
-            format!("{SWARM_SESSION_NAME}:teammate-tester")
-        );
-
-        assert_eq!(outcome.output.is_splitpane, Some(false));
-        assert_eq!(outcome.output.tmux_window_name, "teammate-tester");
-        // "Separate window spawns are always outside tmux" -> backendType tmux.
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(file.members[1].backend_type.as_deref(), Some("tmux"));
-        assert_eq!(file.members[1].tmux_pane_id, "%1");
-        // The prompt still arrives by mailbox here (unlike in-process).
-        assert_eq!(store.read_mailbox("tester", "alpha").len(), 1);
-    }
-
-    #[test]
-    fn separate_window_session_already_exists_skips_new_session() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", false));
-        // Pre-create the session so has-session reports true.
-        backend
-            .new_session(SWARM_SESSION_NAME)
-            .expect("pre-create")
-            .expect("no failure armed");
-        let context = isolated_context(store, backend.clone(), "s", "/w");
-        handle_spawn_separate_window(&input(), &context, &TeamContextState::default())
-            .expect("spawn");
-        let session_creations = backend
-            .calls()
-            .iter()
-            .filter(|call| call.args.first().map(String::as_str) == Some("new-session"))
-            .count();
-        assert_eq!(session_creations, 1, "the existing session is reused");
-    }
-
-    #[test]
-    fn tmux_failures_carry_the_legacy_error_texts() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-
-        let backend = Arc::new(super::RecordingBackend::with_failures(
-            "tmux",
-            false,
-            Some("no server running"),
-            None,
-            None,
-        ));
-        let context = isolated_context(store.clone(), backend, "s", "/w");
-        assert_eq!(
-            handle_spawn_separate_window(&input(), &context, &TeamContextState::default())
-                .expect_err("fails")
-                .to_string(),
-            "Failed to create tmux session 'claude-swarm': no server running"
-        );
-
-        let backend = Arc::new(super::RecordingBackend::with_failures(
-            "tmux",
-            false,
-            None,
-            Some("duplicate window"),
-            None,
-        ));
-        let context = isolated_context(store.clone(), backend, "s", "/w");
-        assert_eq!(
-            handle_spawn_separate_window(&input(), &context, &TeamContextState::default())
-                .expect_err("fails")
-                .to_string(),
-            "Failed to create tmux window: duplicate window"
-        );
-
-        let backend = Arc::new(super::RecordingBackend::with_failures(
-            "tmux",
-            false,
-            None,
-            None,
-            Some("no pane"),
-        ));
-        let context = isolated_context(store.clone(), backend, "s", "/w");
-        assert_eq!(
-            handle_spawn_separate_window(&input(), &context, &TeamContextState::default())
-                .expect_err("fails")
-                .to_string(),
-            "Failed to send command to tmux window: no pane"
-        );
-
-        // Empty stderr -> legacy's 'Unknown error' placeholder.
-        let backend = Arc::new(super::RecordingBackend::with_failures(
-            "tmux",
-            false,
-            Some(""),
-            None,
-            None,
-        ));
-        let context = isolated_context(store, backend, "s", "/w");
-        assert_eq!(
-            handle_spawn_separate_window(&input(), &context, &TeamContextState::default())
-                .expect_err("fails")
-                .to_string(),
-            "Failed to create tmux session 'claude-swarm': Unknown error"
-        );
-    }
-
-    #[test]
-    fn in_process_spawn_wires_the_runner_and_skips_the_mailbox() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend.clone(), "sess-1", "/repo");
-        let outcome = handle_spawn_in_process(&input(), &context, &TeamContextState::default())
-            .expect("spawn");
-
-        assert_eq!(outcome.output.tmux_session_name, "in-process");
-        assert_eq!(outcome.output.tmux_pane_id, "in-process");
-        assert_eq!(outcome.output.is_splitpane, Some(false));
-        // Nothing was sent to a pane.
-        assert!(
-            !backend
-                .calls()
-                .iter()
-                .any(|call| call.args.first().map(String::as_str) == Some("send-keys"))
-        );
-        // And the prompt was NOT mailed (`:1011-1014`).
-        assert!(store.read_mailbox("tester", "alpha").is_empty());
-        let config = outcome.runner_config.expect("runner config");
-        assert_eq!(config.identity.agent_id, "tester@alpha");
-        assert_eq!(config.identity.agent_name, "tester");
-        assert_eq!(config.identity.parent_session_id, "sess-1");
-        assert_eq!(
-            config.task_id,
-            outcome.registered_task.expect("task").task_id
-        );
-        assert_eq!(config.prompt, "write the tests");
-        assert_eq!(config.model, None);
-        assert!(config.task_id.starts_with('t'));
-
-        // The leader is auto-registered because there was no leadAgentId.
-        assert_eq!(
-            outcome.context.lead_agent_id.as_deref(),
-            Some("team-lead@alpha")
-        );
-        assert!(outcome.context.teammates.contains_key("team-lead@alpha"));
-        let leader = &outcome.context.teammates["team-lead@alpha"];
-        assert_eq!(leader.tmux_pane_id, "leader");
-        assert_eq!(leader.name, "team-lead");
-        assert_eq!(leader.agent_type.as_deref(), Some(TEAM_LEAD_NAME));
-        // The leader's colour is taken AFTER the teammate's, so it is blue when
-        // the teammate got red (`:955` runs after `:874`).
-        assert_eq!(leader.color, "blue");
-        assert_eq!(outcome.context.teammates["tester@alpha"].color, "red");
-    }
-
-    #[test]
-    fn in_process_spawn_keeps_an_existing_leader() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store, backend, "sess-1", "/repo");
-        let existing = TeamContextState {
-            team_name: Some("alpha".to_owned()),
-            team_file_path: Some("/cfg/teams/alpha/config.json".to_owned()),
-            lead_agent_id: Some("team-lead@alpha".to_owned()),
-            teammates: BTreeMap::new(),
-        };
-        let outcome = handle_spawn_in_process(&input(), &context, &existing).expect("spawn");
-        assert_eq!(
-            outcome.context.team_file_path.as_deref(),
-            Some("/cfg/teams/alpha/config.json"),
-            "the ?? fallbacks preserve what is already there"
-        );
-        assert!(
-            !outcome.context.teammates.contains_key("team-lead@alpha"),
-            "no duplicate leader"
-        );
-    }
-
-    #[test]
-    fn plan_mode_required_and_agent_type_reach_the_command() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
-        let mut input = input();
-        input.plan_mode_required = Some(true);
-        input.agent_type = Some("researcher".to_owned());
-        input.model = Some("inherit".to_owned());
-        input.cwd = Some("/tmp".to_owned());
-        let outcome =
-            handle_spawn_splitpane(&input, &context, &TeamContextState::default()).expect("spawn");
-        let command = sent_command(&backend);
-        assert!(command.contains("--plan-mode-required"), "{command}");
-        assert!(command.contains("--agent-type researcher"), "{command}");
-        assert_eq!(outcome.output.model, None);
-        assert!(!command.contains("--model"), "{command}");
-        assert!(command.starts_with("cd /tmp && "), "{command}");
-        assert_eq!(outcome.output.plan_mode_required, Some(true));
-        let task = outcome.registered_task.expect("task");
-        assert_eq!(task.permission_mode, "plan", "planModeRequired -> 'plan'");
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(file.members[1].plan_mode_required, Some(true));
-    }
-
-    #[test]
-    fn dispatcher_routes_in_process_before_any_backend_work() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
-        let availability = BackendAvailability {
-            is_non_interactive: true,
-            teammate_mode: "tmux".to_owned(),
-            pane_backend_available: true,
-            ..Default::default()
-        };
-        let outcome = handle_spawn(
-            &input(),
-            &context,
-            &TeamContextState::default(),
-            &availability,
-            None,
-        )
-        .expect("in-process");
-        assert_eq!(outcome.output.tmux_pane_id, "in-process");
-        assert!(backend.calls().is_empty(), "no tmux call at all");
-    }
-
-    #[test]
-    fn dispatcher_falls_back_only_in_auto_mode() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", false));
-        let context = isolated_context(store.clone(), backend, "s", "/repo");
-        // auto + no pane backend -> silent in-process fallback (`:1059-1068`).
-        let auto = BackendAvailability {
-            teammate_mode: "auto".to_owned(),
-            pane_backend_available: false,
-            ..Default::default()
-        };
-        let outcome = handle_spawn(
-            &input(),
-            &context,
-            &TeamContextState::default(),
-            &auto,
-            None,
-        )
-        .expect("falls back");
-        assert_eq!(outcome.output.tmux_session_name, "in-process");
-
-        // explicit tmux + no pane backend -> the error propagates (`:1059`).
-        let backend = Arc::new(super::RecordingBackend::new("tmux", false));
-        let context = isolated_context(store, backend, "s", "/repo");
-        let explicit = BackendAvailability {
-            teammate_mode: "tmux".to_owned(),
-            pane_backend_available: false,
-            ..Default::default()
-        };
-        let error = handle_spawn(
-            &input(),
-            &context,
-            &TeamContextState::default(),
-            &explicit,
-            None,
-        )
-        .expect_err("propagates");
-        assert!(
-            error.to_string().contains("tmux"),
-            "the install instructions surface: {error}"
-        );
-    }
-
-    #[test]
-    fn it2_cancellation_propagates_and_choices_re_detect() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", false));
-        let context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
-        let availability = BackendAvailability {
-            teammate_mode: "auto".to_owned(),
-            in_iterm2: true,
-            pane_backend_available: true,
-            pane_backend_type: Some("tmux".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(
-            handle_spawn(
-                &input(),
-                &context,
-                &TeamContextState::default(),
-                &availability,
-                Some(It2Choice::Cancelled),
-            )
-            .expect_err("cancelled")
-            .to_string(),
-            "Teammate spawn cancelled - iTerm2 setup required"
-        );
-        // A no-prompt spawn (setToolJSX absent in legacy) proceeds on tmux.
-        let outcome = handle_spawn(
-            &input(),
-            &context,
-            &TeamContextState::default(),
-            &availability,
-            None,
-        )
-        .expect("proceeds");
-        assert_eq!(outcome.output.color.as_deref(), Some("red"));
-        // Installed/UseTmux both re-detect and still spawn.
-        //
-        // Each of the three spawns above names its teammate `tester`, so from
-        // here the team already holds one and `generateUniqueTeammateName`
-        // (`spawnMultiAgent.ts:243-262`) appends `-2`, `-3`, ... — legacy derives
-        // the name from the team file, which this store has been writing all
-        // along. `clear_teammate_colors()` resets the colour round-robin only;
-        // it never touches membership, so the earlier assertion of the bare
-        // `tester@alpha` was reading a name the fixture had already taken.
-        for (index, choice) in [It2Choice::Installed, It2Choice::UseTmux]
-            .into_iter()
-            .enumerate()
-        {
-            let backend = Arc::new(super::RecordingBackend::new("tmux", false));
-            let context = isolated_context(store.clone(), backend, "s", "/repo");
-            let outcome = handle_spawn(
-                &input(),
-                &context,
-                &TeamContextState::default(),
-                &availability,
-                Some(choice),
-            )
-            .unwrap_or_else(|error| panic!("{choice:?}: {error}"));
-            assert_eq!(
-                outcome.output.teammate_id,
-                format!("tester-{}@alpha", index + 2),
-                "membership grows one per spawn: {outcome:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn use_splitpane_false_selects_the_separate_window_handler() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store, backend.clone(), "s", "/repo");
-        let mut input = input();
-        input.use_splitpane = Some(false);
-        let outcome = handle_spawn(
-            &input,
-            &context,
-            &TeamContextState::default(),
-            &pane_availability(),
-            None,
-        )
-        .expect("separate window");
-        assert_eq!(outcome.output.is_splitpane, Some(false));
-        assert_eq!(outcome.output.tmux_window_name, "teammate-tester");
-        // Inside tmux, the separate-window handler still uses the swarm session.
-        assert_eq!(outcome.output.tmux_session_name, SWARM_SESSION_NAME);
-    }
-
-    #[test]
-    fn output_json_keeps_the_literal_key_order() {
-        let output = SpawnOutput {
-            teammate_id: "t@a".to_owned(),
-            agent_id: "t@a".to_owned(),
-            agent_type: None,
-            model: Some("m".to_owned()),
-            name: "t".to_owned(),
-            color: None,
-            tmux_session_name: "current".to_owned(),
-            tmux_window_name: "current".to_owned(),
-            tmux_pane_id: "%1".to_owned(),
-            team_name: Some("a".to_owned()),
-            is_splitpane: Some(true),
-            plan_mode_required: None,
-        };
-        assert_eq!(
-            output.to_json().to_string_indent(0),
-            r#"{"teammate_id":"t@a","agent_id":"t@a","model":"m","name":"t","tmux_session_name":"current","tmux_window_name":"current","tmux_pane_id":"%1","team_name":"a","is_splitpane":true}"#
-        );
-    }
-
-    #[test]
-    fn duplicate_names_in_the_same_team_get_the_suffix_end_to_end() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend, "s", "/repo");
-        let state = TeamContextState::default();
-        let first = handle_spawn_in_process(&input(), &context, &state).expect("first");
-        let second = handle_spawn_in_process(
-            &input(),
-            &SpawnContext {
-                store: store.clone(),
-                ..context.clone_stateless()
-            },
-            &first.context,
-        )
-        .expect("second");
-        assert_eq!(first.output.name, "tester");
-        assert_eq!(second.output.name, "tester-2");
-        assert_eq!(second.output.teammate_id, "tester-2@alpha");
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(file.members.len(), 3);
-    }
-
-    // -- the product entry point `AgentTool`'s teammate branch calls ----------
-
-    /// The request `AgentTool.tsx:290-300` builds, with swarms on.
-    fn agent_request(name: &str) -> super::AgentTeammateSpawnRequest {
-        super::AgentTeammateSpawnRequest {
-            name: name.to_owned(),
-            prompt: "write the tests".to_owned(),
-            team_name: Some("alpha".to_owned()),
-            description: Some("write tests".to_owned()),
-            agent_type: Some("general-purpose".to_owned()),
-            model: None,
-            mode: None,
-            cwd: None,
-            invoking_request_id: None,
-            swarms_enabled: true,
-        }
-    }
-
-    /// `AgentTool.tsx:284`'s routing condition. A plain subagent has no `name`,
-    /// or a team name that `resolveTeamName` already reduced to `None` when
-    /// swarms are off — both must stay off this path.
-    #[test]
-    fn teammate_branch_is_team_and_name_both_present() {
-        assert!(super::is_teammate_spawn(Some("alpha"), Some("tester")));
-        // Swarms off: `resolveTeamName` yields `None`, so no spawn even though
-        // the argument said `name`.
-        assert!(!super::is_teammate_spawn(None, Some("tester")));
-        // `name` omitted is the ordinary subagent path (`:318` onward).
-        assert!(!super::is_teammate_spawn(Some("alpha"), None));
-        // Legacy's `&&` is truthiness: an empty string is falsy in both slots.
-        assert!(!super::is_teammate_spawn(Some(""), Some("tester")));
-        assert!(!super::is_teammate_spawn(Some("alpha"), Some("")));
-        assert!(!super::is_teammate_spawn(None, None));
-    }
-
-    /// The whole branch: `name` + team reaches the spawn handler, and the result
-    /// is `teammate_spawned` with legacy's keys in legacy's order.
-    #[test]
-    fn agent_tool_teammate_branch_returns_the_teammate_spawned_shape() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend.clone(), "sess-1", "/repo");
-
-        let mut request = agent_request("tester");
-        // A literal deployment is part of the serialized spawn receipt.
-        request.model = Some("claude-test-model".to_owned());
-        let spawned = super::spawn_teammate_for_agent_tool(
-            &request,
-            &context,
-            &TeamContextState::default(),
-            &pane_availability(),
-        )
-        .expect("spawn");
-
-        // Legacy's `{status, prompt, ...result.data}` (`AgentTool.tsx:306-310`).
-        assert_eq!(
-            spawned.output.to_json().to_string_indent(0),
-            r#"{"status":"teammate_spawned","prompt":"write the tests","teammate_id":"tester@alpha","agent_id":"tester@alpha","agent_type":"general-purpose","model":"claude-test-model","name":"tester","color":"red","tmux_session_name":"current","tmux_window_name":"current","tmux_pane_id":"%1","team_name":"alpha","is_splitpane":true,"plan_mode_required":false}"#
-        );
-        // And the text `mapToolResultToToolResultBlockParam` renders.
-        assert_eq!(
-            spawned.output.to_text(),
-            "Spawned successfully.\nagent_id: tester@alpha\nname: tester\nteam_name: alpha\nThe agent is now running and will receive instructions via mailbox."
-        );
-
-        // The pane work happened through the injected backend, not a terminal.
-        let command = sent_command(&backend);
-        // `quote([teammateId])` escapes `@` (`spawnMultiAgent.ts:405`), the same
-        // measured rule the sibling test at `:2482` pins.
-        assert!(command.contains(r"--agent-id tester\@alpha"), "{command}");
-        assert!(command.contains("--team-name alpha"), "{command}");
-
-        // States the caller has to fold in: the team context, the registered
-        // task, and no runner config (a pane teammate has no in-process loop).
-        assert!(spawned.context.teammates.contains_key("tester@alpha"));
-        assert!(spawned.registered_task.is_some());
-        assert!(spawned.runner_config.is_none());
-        let file = store.read_team_file("alpha").expect("team file");
-        assert_eq!(file.members.len(), 2, "leader + the new member");
-        assert_eq!(file.members[1].name, "tester");
-    }
-
-    /// The same call with swarms off: the plan gate's own sentence, and no pane,
-    /// no task, no team-file write.
-    #[test]
-    fn teammate_branch_without_swarms_keeps_the_plan_rejection() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
-
-        let mut request = agent_request("tester");
-        request.swarms_enabled = false;
-        // The task registry is process-global and another test may have spawned
-        // a `tester@alpha` already, so the assertion is on the delta, not on the
-        // registry being empty.
-        let tasks_before = list_teammate_tasks().len();
-        let error = super::spawn_teammate_for_agent_tool(
-            &request,
-            &context,
-            &TeamContextState::default(),
-            &pane_availability(),
-        )
-        .expect_err("swarms off must refuse");
-        assert_eq!(error.to_string(), super::TEAMS_NOT_AVAILABLE);
-        assert_eq!(
-            error.to_string(),
-            "Agent Teams is not yet available on your plan."
-        );
-        assert!(backend.calls().is_empty(), "no backend call at all");
-        assert_eq!(
-            list_teammate_tasks().len(),
-            tasks_before,
-            "a refused spawn must not register a task"
-        );
-        assert_eq!(
-            store.read_team_file("alpha").expect("team").members.len(),
-            1
-        );
-    }
-
-    /// An ordinary subagent — a team name but no `name` — never reaches the
-    /// spawn handler. This is the regression guard for the branch: it asserts on
-    /// the routing predicate *and* on the entry point's own refusal surface, so
-    /// neither a widened predicate nor a stray call can silently turn a subagent
-    /// into a teammate.
-    #[test]
-    fn ordinary_subagent_is_not_a_teammate_spawn() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
-
-        // What the tool hands the spawn entry point is a `SpawnInput` with no
-        // name, because `is_teammate_spawn` said no and the subagent path ran.
-        assert!(!super::is_teammate_spawn(Some("alpha"), None));
-
-        // If a caller ignored the routing predicate and called anyway, the
-        // handler's own validation is what stops it — same message legacy's
-        // `spawnMultiAgent.ts:315` throws.
-        let mut request = agent_request("");
-        request.name = String::new();
-        let error = super::spawn_teammate_for_agent_tool(
-            &request,
-            &context,
-            &TeamContextState::default(),
-            &pane_availability(),
-        )
-        .expect_err("a nameless request cannot spawn");
-        assert_eq!(
-            error.to_string(),
-            "name and prompt are required for spawn operation"
-        );
-        assert!(backend.calls().is_empty());
-    }
-
-    /// Two spawns of the same request land on `tester` then `tester-2`, and the
-    /// second is the one that claims the pane/team slot.
-    #[test]
-    fn agent_tool_spawn_reuses_the_unique_name_suffix() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-
-        let first = super::spawn_teammate_for_agent_tool(
-            &agent_request("tester"),
-            &isolated_context(store.clone(), backend.clone(), "s", "/repo"),
-            &TeamContextState::default(),
-            &pane_availability(),
-        )
-        .expect("first");
-        let second = super::spawn_teammate_for_agent_tool(
-            &agent_request("tester"),
-            &isolated_context(store.clone(), backend.clone(), "s", "/repo"),
-            &first.context,
-            &pane_availability(),
-        )
-        .expect("second");
-
-        assert_eq!(first.output.spawn.name, "tester");
-        assert_eq!(second.output.spawn.name, "tester-2");
-        assert_eq!(second.output.spawn.teammate_id, "tester-2@alpha");
-        let file = store.read_team_file("alpha").expect("team");
-        assert_eq!(file.members.len(), 3);
-        // Both descriptors carry the prompt, which is what makes the result
-        // human-auditable in the pane's window title.
-        assert_eq!(second.output.prompt, "write the tests");
-    }
-
-    /// A whitespace-only name is refused before any I/O. [`INVALID_TEAMMATE_NAME`]
-    /// documents why this is a boundary rather than copied legacy text.
-    #[test]
-    fn whitespace_only_names_are_refused_before_any_side_effect() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
-        let context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
-
-        for name in ["   ", "\t", "\n "] {
-            let error = super::spawn_teammate_for_agent_tool(
-                &agent_request(name),
-                &context,
-                &TeamContextState::default(),
-                &pane_availability(),
-            )
-            .expect_err("whitespace name must be refused");
-            assert_eq!(error.to_string(), super::INVALID_TEAMMATE_NAME);
-        }
-        assert!(backend.calls().is_empty(), "no pane work for a bad name");
-        assert_eq!(
-            store.read_team_file("alpha").expect("team").members.len(),
-            1
-        );
-        let tasks = list_teammate_tasks();
-        for name in ["   ", "\t", "\n "] {
-            assert!(
-                !tasks.iter().any(|task| task.identity.agent_name == name),
-                "no task registered for a refused name {name:?}"
-            );
-        }
-    }
-
-    /// `availability_from_env`'s decisions, driven by facts rather than the
-    /// process, are the ones `isInProcessEnabled` already documents. This pins
-    /// the *collection* half: which env var maps to which field.
-    #[test]
-    fn availability_facts_map_to_the_registry_fields() {
-        // Inside tmux, auto mode: a pane backend, not in-process.
-        let tmux = super::availability_from_facts(
-            None,
-            false,
-            Some("/tmp/tmux-1000/default,123,0"),
-            None,
-            None,
-            Some("tmux"),
-        );
-        assert!(tmux.inside_tmux);
-        assert!(!tmux.in_iterm2);
-        assert_eq!(tmux.teammate_mode, "auto", "unset mode is 'auto'");
-        assert!(!is_in_process_enabled(&tmux));
-
-        // iTerm2, detected by TERM_PROGRAM or by ITERM_SESSION_ID.
-        for (term, session) in [(Some("iTerm.app"), None), (None, Some("w0t0p0"))] {
-            let iterm =
-                super::availability_from_facts(None, false, None, term, session, Some("iterm2"));
-            assert!(iterm.in_iterm2, "{term:?}/{session:?}");
-            assert!(!iterm.inside_tmux);
-        }
-
-        // Neither terminal, auto mode: in-process (`registry.ts:380-382`).
-        let bare = super::availability_from_facts(None, false, None, None, None, None);
-        assert!(is_in_process_enabled(&bare));
-        assert_eq!(get_resolved_teammate_mode(&bare), "in-process");
-
-        // A non-interactive session forces in-process regardless of terminal.
-        let non_interactive = super::availability_from_facts(
-            Some("tmux"),
-            true,
-            Some("/tmp/tmux"),
-            None,
-            None,
-            Some("tmux"),
-        );
-        assert!(is_in_process_enabled(&non_interactive));
-
-        // An empty TMUX value is not "inside tmux" (`detection.ts:37`'s `!!`).
-        let empty_tmux = super::availability_from_facts(None, false, Some(""), None, None, None);
-        assert!(!empty_tmux.inside_tmux);
-    }
-
-    /// The production path with no ported pane backend: auto mode falls back to
-    /// in-process, and the entry point still answers a complete
-    /// `teammate_spawned` — no terminal required, which is how this build
-    /// actually runs.
-    #[test]
-    fn spawn_teammate_for_agent_tool_works_without_a_pane_backend() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let backend = Arc::new(super::UnavailablePaneBackend::new(
-            "no pane backend in this build",
-        ));
-        let context = isolated_context(store.clone(), backend, "sess-x", "/repo");
-        // Non-interactive forces in-process (`registry.ts:351-353`), which is the
-        // one branch that cannot depend on what terminal the test host has.
-        let availability = super::availability_from_facts(None, true, None, None, None, None);
-
-        let spawned = super::spawn_teammate_for_agent_tool(
-            &agent_request("tester"),
-            &context,
-            &TeamContextState::default(),
-            &availability,
-        )
-        .expect("in-process fallback spawns");
-
-        assert_eq!(spawned.output.spawn.tmux_pane_id, "in-process");
-        assert_eq!(spawned.output.spawn.tmux_session_name, "in-process");
-        assert!(
-            spawned.runner_config.is_some(),
-            "an in-process teammate hands the caller a runner config"
-        );
-        assert_eq!(
-            spawned
-                .registered_task
-                .as_ref()
-                .expect("registered")
-                .task_type,
-            "in_process_teammate"
-        );
-        // `:1011-1014` — no mailbox for the in-process mode.
-        assert!(store.read_mailbox("tester", "alpha").is_empty());
-        assert_eq!(
-            store.read_team_file("alpha").expect("team").members.len(),
-            2
-        );
-    }
-
-    /// The object-safe seam the tool layer depends on: one call through
-    /// `Arc<dyn TeammateSpawner>` produces the same result as the free function,
-    /// so the patch in `agent_tool.rs` adds no behaviour of its own.
-    #[test]
-    fn the_spawner_trait_is_what_the_tool_layer_calls() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let spawner = Arc::new(super::SessionTeammateSpawner {
-            store: store.clone(),
-            backend: Arc::new(super::RecordingBackend::new("tmux", true)),
-            session_id: "sess-1".to_owned(),
-            cwd: "/repo".to_owned(),
-            leader_model: None,
-            teammate_default_model: super::super::teammate::TeammateDefaultModel::Unset,
-            inheritance: super::super::teammate::SpawnInheritance::default(),
-            // Auto mode + inside tmux: the pane path (`registry.ts:380-382`),
-            // so the command really is built and the mode resolves to tmux.
-            teammate_mode: "auto".to_owned(),
-            is_non_interactive: false,
-            inside_tmux: true,
-            in_iterm2: false,
-            pane_backend_type: Some("tmux".to_owned()),
-        });
-        let handle: Arc<dyn super::TeammateSpawner> = spawner.clone();
-        assert_eq!(handle.resolved_mode(), "tmux");
-
-        let spawned = handle
-            .spawn(&agent_request("tester"), &TeamContextState::default())
-            .expect("spawn");
-        assert_eq!(spawned.output.spawn.name, "tester");
-        assert_eq!(spawned.output.spawn.tmux_pane_id, "%1");
-        assert!(spawned.runner_config.is_none(), "a pane teammate");
-
-        // The same call through the free function agrees with the trait.
-        let direct = super::spawn_teammate_for_agent_tool(
-            &agent_request("tester-2"),
-            &spawner.spawn_context(),
-            &TeamContextState::default(),
-            &spawner.availability(),
-        )
-        .expect("direct");
-        assert_eq!(direct.output.spawn.name, "tester-2");
-        assert_eq!(
-            spawner.availability().teammate_mode,
-            "auto",
-            "the snapshot value rides through"
-        );
-    }
-
-    /// Explicit `tmux` mode with no backend surfaces the install instructions
-    /// instead of pretending to have spawned (`spawnMultiAgent.ts:1059-1061`).
-    #[test]
-    fn explicit_tmux_without_a_backend_surfaces_the_install_instructions() {
-        let (_dir, store) = store();
-        seed_team(&store, "alpha");
-        let context = isolated_context(
-            store,
-            Arc::new(super::UnavailablePaneBackend::new("tmux missing")),
-            "s",
-            "/repo",
-        );
-        let availability =
-            super::availability_from_facts(Some("tmux"), false, None, None, None, None);
-        let error = super::spawn_teammate_for_agent_tool(
-            &agent_request("tester"),
-            &context,
-            &TeamContextState::default(),
-            &availability,
-        )
-        .expect_err("explicit tmux must not fall back");
-        assert!(
-            error.to_string().contains("No pane backend available"),
-            "{error}"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

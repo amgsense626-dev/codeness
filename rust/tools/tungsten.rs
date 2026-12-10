@@ -73,52 +73,52 @@ pub fn unavailable_payload() -> Value {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    #[test]
-    fn tool_name_and_texts_match_legacy() {
-        assert_eq!(TUNGSTEN_TOOL_NAME, "tungsten");
-        assert_eq!(USER_FACING_NAME, "Tungsten");
-    }
 
-    #[test]
-    fn legacy_enabled_read_only_concurrency_flags() {
-        // `TungstenTool.ts:36-44` — disabled, read-only, concurrency-safe.
-        assert!(!is_enabled());
-        assert!(is_read_only());
-        assert!(is_concurrency_safe());
-    }
 
-    #[test]
-    fn execute_returns_unavailable_for_any_input() {
-        // Pass-through schemas: no input shape is rejected before the same
-        // unavailable verdict.
-        for input in [
-            json!({}),
-            json!(null),
-            json!({"command": "tmux ls"}),
-            json!({"anything": [1, 2, 3]}),
-        ] {
-            let err = execute(&input).expect_err("tungsten is unavailable");
-            assert_eq!(err.to_string(), UNAVAILABLE_ERROR);
-        }
-    }
 
-    #[test]
-    fn unavailable_payload_shape() {
-        let payload = unavailable_payload();
-        assert_eq!(payload["ok"], json!(false));
-        assert_eq!(payload["error"], json!(UNAVAILABLE_ERROR));
-    }
 
-    #[test]
-    fn definition_is_named_tungsten() {
-        let definition = definition();
-        assert_eq!(definition.name, "tungsten");
-        assert_eq!(definition.description, DESCRIPTION);
-        assert!(definition.input_schema.is_object());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

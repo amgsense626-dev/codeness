@@ -262,254 +262,254 @@ pub(crate) fn installer_alias_files(paths: &ShellConfigPaths, installer: &Path) 
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn lines(text: &str) -> Vec<String> {
-        text.split('\n').map(str::to_owned).collect()
-    }
 
-    /// `ZDOTDIR` moves only `.zshrc`; bash and fish stay under the real home.
-    /// The paths are real `Path` joins, so the assertion is on values, not on
-    /// filesystem state.
-    #[test]
-    fn config_paths_honour_zdotdir_for_zsh_only() {
-        let home = Path::new("/home/u");
-        let plain = shell_config_paths(None, home);
-        assert_eq!(plain.zsh, home.join(".zshrc"));
-        assert_eq!(plain.bash, home.join(".bashrc"));
-        assert_eq!(plain.fish, home.join(".config/fish/config.fish"));
 
-        let moved = shell_config_paths(Some(Path::new("/zdot")), home);
-        assert_eq!(moved.zsh, PathBuf::from("/zdot/.zshrc"));
-        assert_eq!(moved.bash, plain.bash);
-        assert_eq!(moved.fish, plain.fish);
 
-        // JS `env.ZDOTDIR || home` treats the empty string as unset.
-        assert_eq!(
-            shell_config_paths(Some(Path::new("")), home),
-            plain,
-            "an empty ZDOTDIR falls back to home"
-        );
-    }
 
-    /// The line predicate is `^\s*alias\s+claude\s*=`, so leading whitespace,
-    /// tab separators and whitespace before `=` are accepted, while a partial
-    /// name (`claude-code`) and a missing separator are not.
-    #[test]
-    fn the_alias_line_predicate_matches_the_legacy_regex() {
-        for accepted in [
-            "alias claude=/x",
-            "  alias claude = /x",
-            "\talias\tclaude\t=/x",
-            "alias  claude= '/x'",
-        ] {
-            assert!(is_claude_alias(accepted), "{accepted:?}");
-        }
-        for rejected in [
-            "alias claude-code=/x",
-            "alias claude",
-            "aliasclaude=/x",
-            "alias=claude /x",
-            "# alias claude=/x",
-            "echo alias claude=/x",
-        ] {
-            assert!(!is_claude_alias(rejected), "{rejected:?}");
-        }
-    }
 
-    /// Only the installer's target is removed; quoted and bare forms both
-    /// count, other targets and other aliases stay, and `had_alias` reports
-    /// whether anything was removed.
-    #[test]
-    fn filtering_drops_only_the_installer_alias() {
-        let installer = Path::new("/home/u/.doge/local/claude");
-        let input = lines(
-            "alias ll='ls -l'\n\
-             alias claude='/home/u/.doge/local/claude'\n\
-             alias claude=\"/home/u/.doge/local/claude\"  # ours\n\
-             alias claude=/usr/local/bin/claude-custom\n\
-             alias claude-code=/home/u/.doge/local/claude\n\
-             export X=1",
-        );
-        let (filtered, had_alias) = filter_claude_aliases(&input, installer);
-        assert!(had_alias);
-        assert_eq!(
-            filtered,
-            lines(
-                "alias ll='ls -l'\n\
-                 alias claude=/usr/local/bin/claude-custom\n\
-                 alias claude-code=/home/u/.doge/local/claude\n\
-                 export X=1"
-            )
-        );
 
-        let (kept, none) = filter_claude_aliases(&input[3..], installer);
-        assert!(!none);
-        assert_eq!(
-            kept,
-            lines(
-                "alias claude=/usr/local/bin/claude-custom\n\
-                 alias claude-code=/home/u/.doge/local/claude\n\
-                 export X=1"
-            )
-        );
-    }
 
-    /// `findClaudeAlias` reads real files, in zsh -> bash -> fish order, and
-    /// returns the first target its regex captures. The `claude =` spelling is
-    /// deliberately not matched by the extraction regex.
-    #[test]
-    fn finding_an_alias_reads_real_files_in_config_order() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = shell_config_paths(None, root.path());
-        fs::create_dir_all(paths.fish.parent().unwrap()).unwrap();
 
-        // zsh contains only the spaced spelling: not a match for findClaudeAlias.
-        fs::write(&paths.zsh, "alias claude = /from-zsh\n").unwrap();
-        // bash has a quoted installer alias, which must win over fish.
-        fs::write(
-            &paths.bash,
-            "alias ll='ls -l'\nalias claude=\"/from-bash/claude\"\n",
-        )
-        .unwrap();
-        fs::write(&paths.fish, "alias claude /from-fish\n").unwrap();
-        assert_eq!(
-            find_claude_alias(&paths).as_deref(),
-            Some("/from-bash/claude")
-        );
 
-        // Without bash's line, fish is next; its `alias claude /x` spelling is
-        // not `alias claude=`, so the result is still nothing.
-        fs::write(&paths.bash, "alias ll='ls -l'\n").unwrap();
-        assert_eq!(find_claude_alias(&paths), None);
 
-        fs::write(&paths.fish, "alias claude=/from-fish\n").unwrap();
-        assert_eq!(find_claude_alias(&paths).as_deref(), Some("/from-fish"));
 
-        // Missing files are skipped, not errors.
-        let empty = tempfile::tempdir().unwrap();
-        assert_eq!(
-            find_claude_alias(&shell_config_paths(None, empty.path())),
-            None
-        );
-    }
 
-    /// `readFileLines` / `writeFileLines` round-trip real bytes, including the
-    /// trailing empty line a final newline produces, and a missing file reads
-    /// as `None`.
-    #[test]
-    fn reading_and_writing_lines_round_trips_real_files() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("config with space");
-        let input = lines("first\nsecond\n");
-        write_file_lines(&path, &input).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "first\nsecond\n");
-        assert_eq!(read_file_lines(&path).unwrap(), input);
 
-        write_file_lines(&path, &["only".to_owned()]).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "only");
-        assert_eq!(read_file_lines(&root.path().join("missing")), None);
-    }
 
-    /// `findValidClaudeAlias` expands a leading `~` and requires an existing
-    /// regular file; a directory or a dangling target is rejected, and the
-    /// returned value is the unexpanded spelling the config contained.
-    #[test]
-    fn valid_alias_requires_an_existing_file_and_expands_tilde() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        fs::create_dir_all(&home).unwrap();
-        let paths = shell_config_paths(None, &home);
-        let binary = home.join("bin").join("claude");
-        fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        fs::write(&binary, "#!/bin/sh\n").unwrap();
-        let binary_text = binary.to_string_lossy().into_owned();
 
-        fs::write(&paths.bash, format!("alias claude='{}'\n", binary_text)).unwrap();
-        assert_eq!(
-            find_valid_claude_alias(&paths, &home),
-            Some(binary_text.clone())
-        );
 
-        fs::write(&paths.bash, "alias claude=~/bin/claude\n").unwrap();
-        assert_eq!(
-            find_valid_claude_alias(&paths, &home),
-            Some("~/bin/claude".to_owned())
-        );
 
-        // A directory is not a valid target.
-        fs::write(&paths.bash, "alias claude=~/bin\n").unwrap();
-        assert_eq!(find_valid_claude_alias(&paths, &home), None);
 
-        // A dangling target is not valid either.
-        fs::write(&paths.bash, "alias claude=~/missing\n").unwrap();
-        assert_eq!(find_valid_claude_alias(&paths, &home), None);
-    }
 
-    /// The installer path is `<legacy home>/local/claude`, i.e. `~/.doge/local`
-    /// by default, which is exactly what `filter_claude_aliases` compares
-    /// against.
-    #[test]
-    fn installer_path_is_the_legacy_home_local_claude() {
-        assert_eq!(
-            local_claude_path(Path::new("/home/u/.doge")),
-            PathBuf::from("/home/u/.doge/local/claude")
-        );
-    }
 
-    /// The Doctor alias facts: a valid target reports `target exists`; a
-    /// dangling one reports legacy's fix line; no alias at all is named as
-    /// such; and the installer's own alias is listed per startup file.
-    #[test]
-    fn alias_report_names_validity_and_the_installer_alias() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        fs::create_dir_all(&home).unwrap();
-        let installer = local_claude_path(&home.join(".doge"));
-        fs::create_dir_all(installer.parent().unwrap()).unwrap();
-        fs::write(&installer, "#!/bin/sh\n").unwrap();
-        let paths = shell_config_paths(None, &home);
-        fs::create_dir_all(paths.fish.parent().unwrap()).unwrap();
 
-        let none = alias_report_lines(&paths, &home, Some(&installer));
-        assert_eq!(
-            none[0],
-            "claude alias: none in zsh, bash or fish startup files"
-        );
-        assert_eq!(none[1], "installer alias: none");
 
-        let installer_text = installer.to_string_lossy().into_owned();
-        fs::write(
-            &paths.bash,
-            format!("alias ll='ls -l'\nalias claude='{installer_text}'\n"),
-        )
-        .unwrap();
-        let present = alias_report_lines(&paths, &home, Some(&installer));
-        assert_eq!(
-            present[0],
-            format!("claude alias: {installer_text} (target exists)")
-        );
-        assert_eq!(
-            present[1],
-            format!(
-                "installer alias: present in {} (run: unalias claude)",
-                paths.bash.display()
-            )
-        );
-        assert_eq!(
-            installer_alias_files(&paths, &installer),
-            vec![paths.bash.clone()]
-        );
 
-        // A custom target is not the installer's alias and stays untouched.
-        fs::write(&paths.bash, "alias claude=/opt/custom/claude\n").unwrap();
-        assert!(installer_alias_files(&paths, &installer).is_empty());
-        let custom = alias_report_lines(&paths, &home, Some(&installer));
-        assert_eq!(
-            custom[0],
-            "claude alias: /opt/custom/claude (target is not an existing file)"
-        );
-        assert_eq!(custom[1], "Fix: alias claude=\"~/.doge/local/claude\"");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

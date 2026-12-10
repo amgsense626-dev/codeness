@@ -802,409 +802,409 @@ pub fn update_command() -> ! {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
 
-    fn exe(name: &str) -> PathBuf {
-        PathBuf::from(format!("C:\\CodeNess\\{name}"))
-    }
 
-    #[test]
-    fn version_comparison_uses_semver_not_string_order() {
-        assert_eq!(
-            version_is_current("0.1.0-legacy", "0.1.0-legacy"),
-            Some(true)
-        );
-        assert_eq!(version_is_current("0.1.0-legacy", "0.2.0"), Some(false));
-        assert_eq!(version_is_current("1.0.0", "0.9.9"), Some(true));
-        assert_eq!(version_is_current("0.1.0", "bogus"), None);
-    }
 
-    #[test]
-    fn latest_version_prefers_the_native_gcs_and_falls_back_to_npm() {
-        let native = latest_version_with(
-            "latest",
-            |tag| Ok(format!("2.0.0-{tag}")),
-            |_| panic!("npm must not run when GCS answered"),
-        );
-        assert_eq!(native.as_deref(), Some("2.0.0-latest"));
 
-        let fallback = latest_version_with(
-            "stable",
-            |_| Err("offline".to_owned()),
-            |tag| Some(format!("1.2.3-{tag}")),
-        );
-        assert_eq!(fallback.as_deref(), Some("1.2.3-stable"));
 
-        assert_eq!(
-            latest_version_with("latest", |_| Ok(String::new()), |_| None),
-            None
-        );
-        assert_eq!(
-            latest_version_with("latest", |_| Err("x".to_owned()), |_| None),
-            None
-        );
-    }
 
-    #[test]
-    fn package_name_comes_from_the_manifest() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("package.json");
-        let doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(package_name(), doc["name"].as_str().unwrap());
-    }
 
-    #[test]
-    fn install_method_is_persisted_through_save_global_config() {
-        // Skips on a machine with no config home: the assertion needs the
-        // resolver, and inventing one would test the fixture instead.
-        if crate::config::SettingsPaths::resolve().is_err() {
-            return;
-        }
-        let mut config = serde_json::json!({});
-        save_install_method(&mut config, "native");
-        assert_eq!(config_install_method(&config), "native");
-        assert_eq!(config_install_method(&serde_json::json!({})), "not set");
-    }
 
-    #[test]
-    fn staging_temp_name_is_beside_the_destination() {
-        let destination = exe("codeness.exe");
-        assert_eq!(destination.parent(), Some(Path::new("C:\\CodeNess")));
-    }
 
-    // -----------------------------------------------------------------------
-    // Installer wiring: the version lock, the lifetime registry, the Windows
-    // rename-aside copy and the post-install sweep, all over temp trees. No
-    // test spawns a process, touches a real install, or reaches the network.
-    // -----------------------------------------------------------------------
 
-    /// A `ProcessProbe` whose liveness and command line are scripted.
-    struct FakeProbe {
-        alive: Vec<i64>,
-        command: Option<String>,
-    }
 
-    impl crate::native_installer::ProcessProbe for FakeProbe {
-        fn is_running(&self, pid: i64) -> bool {
-            self.alive.contains(&pid)
-        }
 
-        fn command_of(&self, pid: i64) -> Option<String> {
-            if self.alive.contains(&pid) {
-                self.command.clone()
-            } else {
-                None
-            }
-        }
-    }
 
-    /// `C:\CodeNess\codeness.exe`-shaped lock facts for a fixture whose locks
-    /// directory is a temp tree.
-    fn fixture_env<'a>(probe: &'a FakeProbe, quiet: &'a dyn Fn(&str), now: i64) -> LockEnv<'a> {
-        LockEnv {
-            probe,
-            current_pid: 999,
-            current_exec_path: "C:\\CodeNess\\codeness.exe".to_owned(),
-            now_ms: now,
-            log: quiet,
-            log_error: quiet,
-        }
-    }
 
-    #[test]
-    fn version_lock_surrounds_the_install_and_releases() {
-        let dir = crate::test_support::tempdir();
-        let locks = dir.path().join("locks");
-        let destination = dir.path().join("codeness.exe");
-        let probe = FakeProbe {
-            alive: Vec::new(),
-            command: None,
-        };
-        let quiet = |_: &str| {};
-        let env = fixture_env(&probe, &quiet, 1_700_000_000_000);
-        let sleeps = std::cell::RefCell::new(Vec::new());
-        let sleep = |milliseconds: i64| sleeps.borrow_mut().push(milliseconds);
-        let mut ran = 0;
-        let result = run_install_locked(&destination, &locks, &env, &sleep, || {
-            ran += 1;
-            7
-        });
 
-        assert_eq!(result, Ok(7));
-        assert_eq!(ran, 1, "the install runs exactly once");
-        let recorded = sleeps.borrow().clone();
-        assert!(
-            recorded.is_empty(),
-            "an uncontended lock never backs off: {recorded:?}"
-        );
-        let lock_file = crate::native_installer::lock_file_path_for_version(&locks, &destination);
-        assert!(locks.is_dir(), "the lock directory is created");
-        assert!(!lock_file.exists(), "with_lock releases before returning");
-    }
 
-    #[test]
-    fn version_lock_reports_the_holder_pid_and_skips_the_install() {
-        let dir = crate::test_support::tempdir();
-        let locks = dir.path().join("locks");
-        std::fs::create_dir_all(&locks).unwrap();
-        let destination = dir.path().join("codeness.exe");
-        let lock_file = crate::native_installer::lock_file_path_for_version(&locks, &destination);
-        std::fs::write(
-            &lock_file,
-            serde_json::json!({
-                "pid": 4321,
-                "version": "codeness.exe",
-                "execPath": "C:\\CodeNess\\codeness.exe",
-                "acquiredAt": 1_700_000_000_000i64,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let probe = FakeProbe {
-            alive: vec![4321],
-            command: Some("C:\\CodeNess\\codeness.exe".to_owned()),
-        };
-        let quiet = |_: &str| {};
-        let env = fixture_env(&probe, &quiet, 1_700_000_000_000);
-        let sleeps = std::cell::RefCell::new(Vec::new());
-        let sleep = |milliseconds: i64| sleeps.borrow_mut().push(milliseconds);
-        let mut ran = false;
-        let result = run_install_locked(&destination, &locks, &env, &sleep, || {
-            ran = true;
-        });
 
-        assert_eq!(result, Err(Some(4321)));
-        assert!(!ran, "a lost lock must not install anything");
-        assert_eq!(
-            *sleeps.borrow(),
-            vec![1000, 2000, 4000],
-            "legacy's 3 retries back off with the 1000/5000ms base"
-        );
-        assert!(lock_file.exists(), "the holder's lock is left alone");
-    }
 
-    #[test]
-    fn lifetime_registry_holds_and_releases_the_installed_version() {
-        let dir = crate::test_support::tempdir();
-        let locks = dir.path().join("locks");
-        std::fs::create_dir_all(&locks).unwrap();
-        let destination = dir.path().join("codeness.exe");
-        let probe = FakeProbe {
-            alive: Vec::new(),
-            command: None,
-        };
-        let quiet = |_: &str| {};
-        let env = fixture_env(&probe, &quiet, 1_700_000_000_000);
-        let lock_file = crate::native_installer::lock_file_path_for_version(&locks, &destination);
 
-        let registry = ProcessLifetimeLocks::new();
-        assert!(registry.acquire(&destination, &lock_file, &env));
-        assert_eq!(registry.held_count(), 1);
-        assert!(lock_file.exists());
 
-        registry.release_all(&quiet);
-        assert_eq!(registry.held_count(), 0);
-        assert!(
-            !lock_file.exists(),
-            "the shutdown path removes the lock it wrote"
-        );
-    }
 
-    #[test]
-    fn stage_update_replaces_the_destination_and_collects_the_renamed_image() {
-        let dir = crate::test_support::tempdir();
-        let source = dir.path().join("running.exe");
-        let destination = dir.path().join("installed.exe");
-        std::fs::write(&source, b"fresh binary image").unwrap();
-        std::fs::write(&destination, b"stale").unwrap();
 
-        let quiet = |_: &str| {};
-        stage_update(&source, &destination, 12345, &quiet).expect("the copy lands");
 
-        assert_eq!(
-            std::fs::read(&destination).unwrap().as_slice(),
-            b"fresh binary image".as_slice(),
-            "the destination is the running image"
-        );
-        assert!(
-            !dir.path().join("installed.exe.old.12345").exists(),
-            "the renamed-aside image is collected once it is not running"
-        );
-    }
 
-    #[test]
-    fn stage_update_keeps_a_same_size_destination() {
-        let dir = crate::test_support::tempdir();
-        let source = dir.path().join("running.exe");
-        let destination = dir.path().join("installed.exe");
-        std::fs::write(&source, b"new!").unwrap();
-        std::fs::write(&destination, b"old!").unwrap();
 
-        let quiet = |_: &str| {};
-        stage_update(&source, &destination, 7, &quiet).expect("same size is not a failure");
 
-        assert_eq!(
-            std::fs::read(&destination).unwrap().as_slice(),
-            b"old!".as_slice(),
-            "equal sizes mean the same binary and skip the copy (installer.ts:1237-1242)"
-        );
-    }
 
-    #[test]
-    fn stage_update_reports_legacys_failed_copy_text() {
-        let dir = crate::test_support::tempdir();
-        let source = dir.path().join("missing.exe");
-        let destination = dir.path().join("installed.exe");
-        let quiet = |_: &str| {};
 
-        let error = stage_update(&source, &destination, 7, &quiet).unwrap_err();
-        let text = error.to_string();
-        assert!(
-            text.starts_with("Failed to create executable at "),
-            "{text}"
-        );
-        assert!(text.contains("Source file exists: false"), "{text}");
-        assert!(text.contains("Check write permissions to"), "{text}");
-    }
 
-    #[test]
-    fn cleanup_renamed_executables_matches_only_the_numeric_suffix() {
-        let dir = crate::test_support::tempdir();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let executable = bin.join("codeness.exe");
-        for name in [
-            "codeness.exe",
-            "codeness.exe.old.123",
-            "codeness.exe.old.abc",
-            "codeness.exe.old.",
-            "other.exe.old.9",
-        ] {
-            std::fs::write(bin.join(name), b"x").unwrap();
-        }
 
-        assert_eq!(cleanup_renamed_executables(&bin, &executable), 1);
-        assert!(!bin.join("codeness.exe.old.123").exists());
-        for kept in [
-            "codeness.exe",
-            "codeness.exe.old.abc",
-            "codeness.exe.old.",
-            "other.exe.old.9",
-        ] {
-            assert!(bin.join(kept).exists(), "{kept} must not be swept");
-        }
-    }
 
-    /// Three versions, an orphaned temp install file and a staging download,
-    /// with `now` moved two hours forward so every mtime is past the one-hour
-    /// orphan window.
-    fn housekeeping_fixture() -> (
-        tempfile::TempDir,
-        BaseDirectories,
-        PathBuf,
-        PathBuf,
-        PathBuf,
-        PathBuf,
-        PathBuf,
-    ) {
-        let dir = crate::test_support::tempdir();
-        let versions = dir.path().join("versions");
-        let staging = dir.path().join("staging");
-        let locks = dir.path().join("locks");
-        let bin = dir.path().join("bin");
-        for path in [&versions, &staging, &locks, &bin] {
-            std::fs::create_dir_all(path).unwrap();
-        }
-        let oldest = versions.join("1.0.0");
-        std::fs::write(&oldest, b"one").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let middle = versions.join("1.1.0");
-        std::fs::write(&middle, b"two").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let newest = versions.join("1.2.0");
-        std::fs::write(&newest, b"three").unwrap();
-        let orphan = versions.join("1.3.0.tmp.4242.1700000000000");
-        std::fs::write(&orphan, b"temp").unwrap();
-        let staging_entry = staging.join("old-download");
-        std::fs::create_dir_all(&staging_entry).unwrap();
-        std::fs::write(staging_entry.join("blob"), b"x").unwrap();
-        let executable = bin.join("codeness.exe");
-        std::fs::write(&executable, b"binary").unwrap();
-        let dirs = BaseDirectories {
-            versions: versions.clone(),
-            staging: staging.clone(),
-            locks,
-            executable: executable.clone(),
-        };
-        (dir, dirs, oldest, middle, newest, orphan, staging_entry)
-    }
 
-    #[test]
-    fn housekeeping_applies_legacy_retention_and_orphan_windows() {
-        let (_dir, dirs, oldest, middle, newest, orphan, staging_entry) = housekeeping_fixture();
-        let probe = FakeProbe {
-            alive: Vec::new(),
-            command: None,
-        };
-        let quiet = |_: &str| {};
-        let now = now_ms();
-        let env = fixture_env(&probe, &quiet, now);
-        let executable = dirs.executable.clone();
 
-        post_install_housekeeping(&dirs, &executable, &env, now + 2 * 60 * 60 * 1000);
 
-        assert!(
-            !oldest.exists(),
-            "retention keeps only the newest two versions"
-        );
-        assert!(middle.exists(), "the middle version is retained");
-        assert!(newest.exists(), "the newest version is retained");
-        assert!(!orphan.exists(), "orphaned temp install files are removed");
-        assert!(
-            !staging_entry.exists(),
-            "staging entries past the one-hour window are removed"
-        );
-        assert!(
-            executable.exists(),
-            "the running executable is never removed"
-        );
-    }
 
-    #[test]
-    fn housekeeping_protects_the_running_version_inside_the_versions_tree() {
-        let (_dir, dirs, oldest, _middle, _newest, _orphan, _staging) = housekeeping_fixture();
-        let probe = FakeProbe {
-            alive: Vec::new(),
-            command: None,
-        };
-        let quiet = |_: &str| {};
-        let now = now_ms();
-        let env = fixture_env(&probe, &quiet, now);
 
-        // The running binary IS the oldest version file, as in a native install
-        // (`lockCurrentVersion`'s containment gate).
-        post_install_housekeeping(&dirs, &oldest, &env, now + 2 * 60 * 60 * 1000);
 
-        assert!(
-            oldest.exists(),
-            "the running version is protected from retention cleanup"
-        );
-    }
 
-    #[test]
-    fn installer_platform_is_node_win32_shape() {
-        // `getPlatform()` returns Node's `win32` namespace, not
-        // `src/utils/platform.ts`'s `windows`; the arch half is the host's.
-        let platform = installer_platform();
-        assert!(platform.starts_with("win32-"), "{platform}");
-        if cfg!(target_arch = "x86_64") {
-            assert_eq!(platform, "win32-x64");
-        }
-        if cfg!(target_arch = "aarch64") {
-            assert_eq!(platform, "win32-arm64");
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

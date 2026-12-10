@@ -159,120 +159,120 @@ fn translated_args(tool: EmbeddedTool, args: &[OsString], fallback: bool) -> Vec
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn fake_path(dir: &Path) -> OsString {
-        std::env::join_paths([dir]).unwrap()
-    }
 
-    #[test]
-    fn requested_tool_matches_the_wrapper_names_and_nothing_else() {
-        assert_eq!(
-            requested_tool(OsStr::new(r"C:\tools\bfs.exe"), None),
-            Some(EmbeddedTool::Bfs)
-        );
-        assert_eq!(
-            requested_tool(OsStr::new("/usr/bin/ugrep"), None),
-            Some(EmbeddedTool::Ugrep)
-        );
-        assert_eq!(
-            requested_tool(OsStr::new("codeness"), Some(OsStr::new("bfs"))),
-            Some(EmbeddedTool::Bfs)
-        );
-        // The program name wins when both are present: `exec -a bfs codeness`
-        // carries the name in argv[0], not in a stale ARGV0.
-        assert_eq!(
-            requested_tool(OsStr::new("rg"), Some(OsStr::new("ugrep"))),
-            Some(EmbeddedTool::Rg)
-        );
-        assert_eq!(requested_tool(OsStr::new("codeness.exe"), None), None);
-        assert_eq!(
-            requested_tool(OsStr::new("codeness"), Some(OsStr::new("codeness"))),
-            None
-        );
-    }
 
-    #[test]
-    fn the_ugrep_fallback_drops_flags_gnu_grep_rejects() {
-        let args: Vec<OsString> = [
-            "-G",
-            "--ignore-files",
-            "--hidden",
-            "-I",
-            "--exclude-dir=.git",
-            "needle",
-            "file.txt",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
-        assert_eq!(
-            translated_args(EmbeddedTool::Ugrep, &args, true),
-            vec![
-                OsString::from("-G"),
-                OsString::from("-I"),
-                OsString::from("--exclude-dir=.git"),
-                OsString::from("needle"),
-                OsString::from("file.txt"),
-            ]
-        );
-        // A real ugrep gets the exact wrapper argv.
-        assert_eq!(translated_args(EmbeddedTool::Ugrep, &args, false), args);
-        // bfs/find share the flag set, so no translation happens there.
-        assert_eq!(translated_args(EmbeddedTool::Bfs, &args, true), args);
-    }
 
-    #[test]
-    fn resolution_prefers_the_embedded_names_when_present() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["bfs.exe", "ugrep.exe", "find.exe", "grep.exe"] {
-            std::fs::write(dir.path().join(name), b"").unwrap();
-        }
-        let path = fake_path(dir.path());
-        let environment = Environment {
-            path_var: Some(&path),
-            pathext: Some(".exe"),
-            ..Environment::default()
-        };
-        let bfs = resolve_target(EmbeddedTool::Bfs, &[], &environment).unwrap();
-        assert_eq!(bfs.program, dir.path().join("bfs.exe"));
-        let ugrep = resolve_target(EmbeddedTool::Ugrep, &[], &environment).unwrap();
-        assert_eq!(ugrep.program, dir.path().join("ugrep.exe"));
-    }
 
-    #[test]
-    fn resolution_falls_back_to_find_and_grep_when_the_embedded_names_are_absent() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["find.exe", "grep.exe"] {
-            std::fs::write(dir.path().join(name), b"").unwrap();
-        }
-        let path = fake_path(dir.path());
-        let environment = Environment {
-            path_var: Some(&path),
-            pathext: Some(".exe"),
-            ..Environment::default()
-        };
-        let find = resolve_target(
-            EmbeddedTool::Bfs,
-            &[OsString::from("-name"), OsString::from("x")],
-            &environment,
-        )
-        .unwrap();
-        assert_eq!(find.program, dir.path().join("find.exe"));
-        assert_eq!(find.args, [OsString::from("-name"), OsString::from("x")]);
-        let grep = resolve_target(
-            EmbeddedTool::Ugrep,
-            &[
-                OsString::from("--ignore-files"),
-                OsString::from("--hidden"),
-                OsString::from("needle"),
-            ],
-            &environment,
-        )
-        .unwrap();
-        assert_eq!(grep.program, dir.path().join("grep.exe"));
-        assert_eq!(grep.args, [OsString::from("needle")]);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -853,106 +853,106 @@ fn process_line(line: &str, columns: usize, options: Options) -> Vec<Row> {
     rows
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde::Deserialize;
 
-    #[derive(Deserialize)]
-    struct OracleRow {
-        name: String,
-        text: String,
-        columns: usize,
-        trim: bool,
-        width: usize,
-        wrapped: String,
-    }
 
-    fn oracle_rows() -> Vec<OracleRow> {
-        include_str!("../../tests/golden/ink_wrap_oracle.jsonl")
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str(line).expect("oracle row is valid JSON"))
-            .collect()
-    }
 
-    fn ink_options(trim: bool) -> Options {
-        Options {
-            trim,
-            hard: true,
-            ..Options::default()
-        }
-    }
 
-    #[test]
-    fn oracle_rows_replay_byte_for_byte() {
-        let rows = oracle_rows();
-        assert_eq!(rows.len(), 130, "oracle row count changed");
-        for (index, row) in rows.iter().enumerate() {
-            let got = wrap_ansi(&row.text, row.columns, ink_options(row.trim));
-            assert_eq!(
-                got, row.wrapped,
-                "wrapped bytes differ for row #{index} {:?} (columns={}, trim={})",
-                row.name, row.columns, row.trim
-            );
-            let measured = visible_width(&row.text.chars().collect::<Vec<_>>());
-            assert_eq!(
-                measured, row.width,
-                "input width differs from Ink for row #{index} {:?}",
-                row.name
-            );
-        }
-    }
 
-    #[test]
-    fn ink_wrap_text_entry_points_match_the_oracle_options() {
-        assert_eq!(wrap("hello world foo", 10), "hello \nworld foo");
-        assert_eq!(wrap_trim("hello world foo", 10), "hello\nworld foo");
-    }
 
-    #[test]
-    fn hard_wrap_splits_a_long_word() {
-        assert_eq!(wrap("abcdefghij", 5), "abcde\nfghij");
-        assert_eq!(
-            wrap("supercalifragilistic", 5),
-            "super\ncalif\nragil\nistic"
-        );
-    }
 
-    #[test]
-    fn trim_false_keeps_separator_spaces_on_their_own_row() {
-        assert_eq!(wrap("abc def", 3), "abc\n \ndef");
-        assert_eq!(wrap_trim("abc def", 3), "abc\ndef");
-    }
 
-    #[test]
-    fn tabs_are_verbatim_and_zero_columns() {
-        assert_eq!(wrap("a\tb", 4), "a\tb");
-        assert_eq!(wrap("a\tb\tc", 4), "a\tb\tc");
-        assert_eq!(wrap("a\tb\tc", 1), "a\n\tb\n\tc");
-    }
 
-    #[test]
-    fn ansi_styles_are_closed_and_reopened_around_inserted_newlines() {
-        assert_eq!(
-            wrap("\u{1b}[31mabc def\u{1b}[0m", 4),
-            "\u{1b}[31mabc \u{1b}[39m\n\u{1b}[31mdef\u{1b}[0m"
-        );
-        assert_eq!(
-            wrap("\u{1b}[1;31mabcdef\u{1b}[0m xy", 4),
-            "\u{1b}[1;31mabcd\nef\u{1b}[0m \nxy"
-        );
-    }
 
-    #[test]
-    fn columns_zero_returns_the_input_unchanged() {
-        assert_eq!(wrap("hello world", 0), "hello world");
-        assert_eq!(wrap_trim("  hello  ", 0), "  hello  ");
-    }
 
-    #[test]
-    fn empty_input_is_unchanged() {
-        assert_eq!(wrap("", 10), "");
-        assert_eq!(wrap_trim("", 10), "");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

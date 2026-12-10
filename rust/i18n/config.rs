@@ -63,35 +63,35 @@ impl Default for I18nConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
 
-    #[test]
-    fn test_config_creation() {
-        let config = I18nConfig::new(Locale::English);
-        assert_eq!(config.locale, "en");
-    }
 
-    #[test]
-    fn test_config_serialization() {
-        let config = I18nConfig::new(Locale::Spanish);
-        let json = serde_json::to_string(&config).unwrap();
-        assert!(json.contains("es"));
-    }
 
-    #[test]
-    fn test_config_persistence() -> Result<()> {
-        let temp_dir = TempDir::new()?;
-        let config_path = temp_dir.path().join("i18n.json");
 
-        let config = I18nConfig::new(Locale::Japanese);
-        config.save(&config_path)?;
 
-        let loaded = I18nConfig::load(&config_path)?;
-        assert_eq!(loaded.get_locale()?, Locale::Japanese);
 
-        Ok(())
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

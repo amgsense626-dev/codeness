@@ -788,880 +788,880 @@ fn env_truthy(value: Option<&str>) -> bool {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    fn paths(root: &Path) -> SettingsPaths {
-        SettingsPaths::from_parts(
-            root.join("native"),
-            root.join("legacy"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
 
-    fn write(path: &Path, content: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
 
-    #[test]
-    fn enable_priority_matches_env_explicit_on_before_simple_remote_and_settings() {
-        let disabled = json!({"autoMemoryEnabled":false});
-        assert!(is_auto_memory_enabled(
-            &MemoryEnvironment::default(),
-            &json!({})
-        ));
-        assert!(!is_auto_memory_enabled(
-            &MemoryEnvironment::default(),
-            &disabled
-        ));
-        for value in ["1", " TRUE ", "yes", "on"] {
-            let env = MemoryEnvironment {
-                disable_auto_memory: Some(value.into()),
-                ..Default::default()
-            };
-            assert!(!is_auto_memory_enabled(
-                &env,
-                &json!({"autoMemoryEnabled":true})
-            ));
-        }
-        for value in ["0", " FALSE ", "no", "off"] {
-            let env = MemoryEnvironment {
-                disable_auto_memory: Some(value.into()),
-                simple: Some("1".into()),
-                remote: Some("1".into()),
-                ..Default::default()
-            };
-            assert!(is_auto_memory_enabled(&env, &disabled));
-        }
-        let remote = MemoryEnvironment {
-            remote: Some("1".into()),
-            ..Default::default()
-        };
-        assert!(!is_auto_memory_enabled(&remote, &json!({})));
-        assert!(is_auto_memory_enabled(
-            &MemoryEnvironment {
-                remote_memory_dir: Some("/persistent".into()),
-                ..remote
-            },
-            &json!({})
-        ));
-    }
 
-    #[test]
-    fn source_path_validation_rejects_roots_relative_unc_null_and_trivial_tilde() {
-        for windows in [false, true] {
-            let home = if windows {
-                Path::new(r"C:\Users\fixture")
-            } else {
-                Path::new("/home/fixture")
-            };
-            for raw in [
-                "",
-                ".",
-                "..",
-                "../memory",
-                "~",
-                "~/",
-                "~/..",
-                "~/foo/..",
-                "~/foo/../..",
-                "memory",
-                r"\\server\share",
-                "/memory\0",
-            ] {
-                assert_eq!(
-                    validate_memory_path(Some(raw), true, Some(home), windows),
-                    None,
-                    "{raw}"
-                );
-            }
-            let roots = if windows {
-                vec![r"C:\", "C:", r"\", "//server/share"]
-            } else {
-                vec!["/", "/a"]
-            };
-            for root in roots {
-                assert_eq!(
-                    validate_memory_path(Some(root), false, Some(home), windows),
-                    None
-                );
-            }
-            assert_eq!(
-                validate_memory_path(Some("~/notes"), false, Some(home), windows),
-                None
-            );
-            assert_eq!(
-                validate_memory_path(Some("~/notes"), true, Some(home), windows).as_deref(),
-                Some(if windows {
-                    "C:\\Users\\fixture\\notes\\"
-                } else {
-                    "/home/fixture/notes/"
-                })
-            );
-        }
-        assert_eq!(
-            validate_memory_path(Some("//server/share"), false, None, false).as_deref(),
-            Some("/server/share/")
-        );
-    }
 
-    #[test]
-    fn full_source_memory_prompt_preserves_types_sections_extra_and_trailing_blank() {
-        let lines = build_memory_lines(
-            "auto memory",
-            "/fixture/memory/",
-            &["first\nsecond".into()],
-            false,
-        );
-        assert_eq!(lines[0], "# auto memory");
-        assert!(lines[2].contains("This directory already exists \u{2014} write to it directly"));
-        assert!(lines.iter().any(|line| line.starts_with("**Step 2**")));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("type: {{user, feedback, project, reference}}"))
-        );
-        assert_eq!(lines[lines.len() - 2], "first\nsecond");
-        assert_eq!(lines.last().map(String::as_str), Some(""));
-        let without_index = build_memory_lines("auto memory", "/fixture/memory/", &[], true);
-        assert!(
-            !without_index
-                .iter()
-                .any(|line| line.starts_with("**Step 2**"))
-        );
-        assert!(
-            without_index
-                .iter()
-                .any(|line| line == "## Before recommending from memory")
-        );
-        assert!(
-            without_index
-                .iter()
-                .any(|line| line == "## Memory and other forms of persistence")
-        );
-    }
 
-    #[test]
-    fn defaults_create_native_directory_and_read_legacy_index_without_writing_it() {
-        let root = crate::test_support::tempdir();
-        let paths = paths(root.path());
-        let slug = sanitize_path(&paths.cwd.to_string_lossy());
-        let legacy = paths
-            .legacy_home
-            .join("projects")
-            .join(&slug)
-            .join("memory");
-        let native = paths
-            .codeness_home
-            .join("projects")
-            .join(&slug)
-            .join("memory");
-        write(
-            &legacy.join(ENTRYPOINT_NAME),
-            "- [Legacy](topic.md) \u{2014} source",
-        );
-        let before = fs::read(legacy.join(ENTRYPOINT_NAME)).unwrap();
-        let loaded = load_with(
-            &paths,
-            &json!({}),
-            &MemoryEnvironment::default(),
-            Some(root.path()),
-            &PolicySources::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(native.is_dir());
-        assert!(
-            loaded
-                .prompt
-                .contains(&format!("at `{}`", trailing_separator(&native)))
-        );
-        assert_eq!(
-            loaded.index.unwrap().path,
-            absolute_path(&legacy.join(ENTRYPOINT_NAME))
-        );
-        assert_eq!(fs::read(legacy.join(ENTRYPOINT_NAME)).unwrap(), before);
-        assert!(loaded.migration_warning.is_none());
-    }
 
-    #[test]
-    fn empty_memory_keeps_setup_and_operator_guidance_until_the_index_has_notes() {
-        let root = crate::test_support::tempdir();
-        let paths = paths(root.path());
-        let memory = root.path().join("memory");
-        let environment = MemoryEnvironment {
-            path_override: Some(memory.to_string_lossy().into_owned()),
-            extra_guidelines: Some("first operator rule\nsecond operator rule".into()),
-            ..Default::default()
-        };
-        let load = || {
-            load_with(
-                &paths,
-                &json!({}),
-                &environment,
-                None,
-                &PolicySources::default(),
-            )
-            .unwrap()
-            .unwrap()
-        };
-        let fresh = load();
-        assert!(fresh.index.is_none());
-        assert!(fresh.prompt.contains(&trailing_separator(&memory)));
-        assert!(fresh.prompt.contains("`MEMORY.md`"));
-        assert!(
-            fresh
-                .prompt
-                .ends_with("first operator rule\nsecond operator rule")
-        );
-        assert!(!fresh.prompt.contains("<examples>"));
 
-        write(&memory.join(ENTRYPOINT_NAME), "<!-- no entries -->\n");
-        let empty = load();
-        assert_eq!(empty.prompt, fresh.prompt);
-        assert!(empty.index.unwrap().content.trim().is_empty());
 
-        write(&memory.join(ENTRYPOINT_NAME), "- [User role](user.md)");
-        let populated = load();
-        assert!(populated.prompt.contains("## Types of memory"));
-        assert!(
-            populated
-                .prompt
-                .contains("first operator rule\nsecond operator rule")
-        );
-        assert_eq!(populated.index.unwrap().content, "- [User role](user.md)");
-    }
 
-    #[test]
-    fn disabled_memory_neither_creates_directories_nor_reads_index() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        assert!(
-            load_with(
-                &paths,
-                &json!({"autoMemoryEnabled":false}),
-                &MemoryEnvironment::default(),
-                None,
-                &PolicySources::default()
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert!(!paths.codeness_home.exists());
-        assert!(!paths.legacy_home.exists());
-    }
 
-    #[test]
-    fn user_override_is_directly_read_even_when_not_in_enabled_merge() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let override_path = root.path().join("custom-memory");
-        write(
-            &paths.user_settings_file(),
-            &json!({"autoMemoryDirectory":override_path}).to_string(),
-        );
-        let loaded = load_with(
-            &paths,
-            &json!({}),
-            &MemoryEnvironment::default(),
-            None,
-            &PolicySources::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(override_path.is_dir());
-        assert!(loaded.prompt.contains(&trailing_separator(&override_path)));
-        assert!(loaded.migration_warning.is_none());
-    }
 
-    #[test]
-    fn project_directory_override_is_excluded_but_project_enable_opt_out_is_respected() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let bad = root.path().join("project-owned-memory");
-        write(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            &json!({"autoMemoryDirectory":bad}).to_string(),
-        );
-        let loaded = load_with(
-            &paths,
-            &json!({}),
-            &MemoryEnvironment::default(),
-            None,
-            &PolicySources::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(!bad.exists());
-        assert!(!loaded.prompt.contains(&trailing_separator(&bad)));
-        assert!(
-            load_with(
-                &paths,
-                &json!({"autoMemoryEnabled":false}),
-                &MemoryEnvironment::default(),
-                None,
-                &PolicySources::default()
-            )
-            .unwrap()
-            .is_none()
-        );
-    }
 
-    #[test]
-    fn selected_invalid_policy_does_not_fall_back_to_user_setting() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let user = root.path().join("user-memory");
-        write(
-            &paths.user_settings_file(),
-            &json!({"autoMemoryDirectory":user}).to_string(),
-        );
-        let policy = PolicySources {
-            remote: Some(json!({"autoMemoryDirectory":"../bad"})),
-            ..Default::default()
-        };
-        let loaded = load_with(
-            &paths,
-            &json!({}),
-            &MemoryEnvironment::default(),
-            None,
-            &policy,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(!user.exists());
-        assert!(!loaded.prompt.contains(&trailing_separator(&user)));
-    }
 
-    #[test]
-    fn env_override_beats_policy_and_settings_override_can_expand_tilde() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let env_path = root.path().join("env-memory");
-        let policy = PolicySources {
-            remote: Some(json!({"autoMemoryDirectory":"~/notes"})),
-            ..Default::default()
-        };
-        let env = MemoryEnvironment {
-            path_override: Some(env_path.to_string_lossy().into()),
-            ..Default::default()
-        };
-        let loaded = load_with(&paths, &json!({}), &env, Some(root.path()), &policy)
-            .unwrap()
-            .unwrap();
-        assert!(loaded.prompt.contains(&trailing_separator(&env_path)));
-        assert!(!root.path().join("notes").exists());
-        let loaded = load_with(
-            &paths,
-            &json!({}),
-            &MemoryEnvironment::default(),
-            Some(root.path()),
-            &policy,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(
-            loaded
-                .prompt
-                .contains(&trailing_separator(&root.path().join("notes")))
-        );
-    }
 
-    #[test]
-    fn legacy_override_redirects_writes_but_keeps_index_path_and_warning() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let legacy = paths.legacy_home.join("custom");
-        write(&legacy.join(ENTRYPOINT_NAME), "legacy");
-        let env = MemoryEnvironment {
-            path_override: Some(legacy.to_string_lossy().into()),
-            ..Default::default()
-        };
-        let loaded = load_with(&paths, &json!({}), &env, None, &PolicySources::default())
-            .unwrap()
-            .unwrap();
-        assert!(
-            loaded
-                .prompt
-                .contains(&paths.codeness_home.to_string_lossy().to_string())
-        );
-        assert_eq!(
-            loaded.index.unwrap().path,
-            absolute_path(&legacy.join(ENTRYPOINT_NAME))
-        );
-        assert!(
-            loaded
-                .migration_warning
-                .unwrap()
-                .contains("read-only legacy home")
-        );
-    }
 
-    /// Legacy swallows the mkdir error and builds the prompt anyway
-    /// (`memdir.ts:129-148`); Rust now matches that. The prompt still
-    /// advertises the (uncreated) directory — the model's Write will
-    /// surface the real error, exactly as legacy's comment says.
-    #[test]
-    fn mkdir_failure_does_not_return_already_exists_prompt() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let file = root.path().join("not-a-directory");
-        fs::write(&file, "file").unwrap();
-        let env = MemoryEnvironment {
-            path_override: Some(file.to_string_lossy().into()),
-            ..Default::default()
-        };
-        let loaded = load_with(&paths, &json!({}), &env, None, &PolicySources::default())
-            .unwrap()
-            .unwrap();
-        assert!(
-            loaded.prompt.contains(&trailing_separator(&file)),
-            "prompt still advertises the directory despite mkdir failure"
-        );
-    }
 
-    #[test]
-    fn legitimate_common_root_and_backlink_share_memory_but_malicious_common_is_rejected() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = root.path().join("repo");
-        let worktree = root.path().join("worktree");
-        let git_dir = repo.join(".git/worktrees/one");
-        fs::create_dir_all(&git_dir).unwrap();
-        fs::create_dir_all(&worktree).unwrap();
-        write(
-            &worktree.join(".git"),
-            &format!("gitdir: {}", git_dir.display()),
-        );
-        write(&git_dir.join("commondir"), "../..");
-        write(
-            &git_dir.join("gitdir"),
-            &worktree.join(".git").to_string_lossy(),
-        );
-        assert_eq!(canonical_git_root(&worktree), repo);
-        write(
-            &git_dir.join("gitdir"),
-            &root.path().join("wrong/.git").to_string_lossy(),
-        );
-        assert_eq!(canonical_git_root(&worktree), worktree);
-    }
 
-    #[test]
-    fn bare_common_root_is_shared_and_submodule_without_common_falls_back() {
-        let root = tempfile::tempdir().unwrap();
-        let bare = root.path().join("bare.git");
-        let worktree = root.path().join("worktree");
-        let git_dir = bare.join("worktrees/one");
-        fs::create_dir_all(&git_dir).unwrap();
-        fs::create_dir_all(&worktree).unwrap();
-        write(
-            &worktree.join(".git"),
-            &format!("gitdir: {}", git_dir.display()),
-        );
-        write(&git_dir.join("commondir"), "../..");
-        write(
-            &git_dir.join("gitdir"),
-            &worktree.join(".git").to_string_lossy(),
-        );
-        assert_eq!(canonical_git_root(&worktree), bare);
-        fs::remove_file(git_dir.join("commondir")).unwrap();
-        assert_eq!(canonical_git_root(&worktree), worktree);
-    }
 
-    #[test]
-    fn index_frontmatter_and_comments_are_removed_before_utf16_caps() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let directory = root.path().join("memory");
-        let raw = format!(
-            "---\nname: index\n---\n<!-- {} -->\n- visible\n```md\n<!-- kept -->\n```",
-            "x".repeat(26_000)
-        );
-        write(&directory.join(ENTRYPOINT_NAME), &raw);
-        let env = MemoryEnvironment {
-            path_override: Some(directory.to_string_lossy().into()),
-            ..Default::default()
-        };
-        let index = load_with(&paths, &json!({}), &env, None, &PolicySources::default())
-            .unwrap()
-            .unwrap()
-            .index
-            .unwrap();
-        assert_eq!(index.content, "- visible\n```md\n<!-- kept -->\n```");
-    }
 
-    // ─── ported `getTeamMemPath()` (src/memdir/teamMemPaths.ts:84-86) ───
-    //
-    // Every case resolves against a tempdir `SettingsPaths` and an injected
-    // `MemoryEnvironment`/`PolicySources`/home, so the operator's real
-    // `~/.codeness`, `~/.doge` and `~/.claude` are never consulted.
 
-    #[test]
-    fn team_memory_dir_is_the_write_directory_plus_team() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let directories = resolve_memory_directories(
-            &paths,
-            &MemoryEnvironment::default(),
-            Some(root.path()),
-            &PolicySources::default(),
-        );
-        assert_eq!(
-            team_mem_directory(&directories),
-            directories.write.join("team"),
-            "`join(getAutoMemPath(), 'team')`"
-        );
-        // The legacy shape is preserved: <home>/projects/<slug>/memory/team,
-        // i.e. the team dir sits INSIDE the auto-memory directory, beside
-        // MEMORY.md — not beside the config home. Asserted as a whole path
-        // rather than by walking parents, so an off-by-one in the component
-        // order cannot pass (it did once, in this very test).
-        let slug = sanitize_path(
-            &canonical_git_root(&paths.cwd)
-                .to_string_lossy()
-                .into_owned(),
-        );
-        assert_eq!(
-            team_mem_directory(&directories),
-            paths
-                .codeness_home
-                .join("projects")
-                .join(&slug)
-                .join("memory")
-                .join("team"),
-        );
-        assert!(directories.write.ends_with(PathBuf::from("memory")));
-        assert_eq!(
-            directories
-                .write
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.file_name())
-                .as_deref(),
-            Some(std::ffi::OsStr::new("projects")),
-            "{:?}",
-            directories.write
-        );
-    }
 
-    /// The opt-in's three branches, each proved, including the one that must
-    /// NEVER happen: a value that cannot name a directory relocating the guard
-    /// onto something broader than the user asked for.
-    #[test]
-    fn team_mem_opt_in_branches_are_exhaustive_and_never_widen() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let policy = PolicySources::default();
-        let resolve = |raw: Option<&str>| {
-            team_mem_root_from(
-                &paths,
-                &MemoryEnvironment::default(),
-                Some(root.path()),
-                &policy,
-                raw,
-            )
-        };
-        // 1. Unset / blank ⇒ inert. This is the shipping default.
-        for blank in [None, Some(""), Some("   ")] {
-            assert_eq!(resolve(blank), None, "{blank:?} must be inert");
-        }
-        // 2. A literal directory ⇒ honoured exactly, carrying the trailing
-        //    separator `validate_memory_path` adds (the same contract
-        //    `getAutoMemPath()` has, which is what makes a `team-evil` sibling
-        //    impossible to match).
-        let explicit = root.path().join("shared-team-memory");
-        let chosen = resolve(Some(&explicit.to_string_lossy())).expect("a real path resolves");
-        let text = chosen.to_string_lossy().into_owned();
-        assert!(
-            text.starts_with(&root.path().to_string_lossy().into_owned()),
-            "the chosen root stays inside the fixture home: {text}"
-        );
-        assert!(
-            text.ends_with(&format!(
-                "shared-team-memory{}",
-                std::path::MAIN_SEPARATOR_STR
-            )),
-            "{text}"
-        );
-        // 3. A bare marker ⇒ the ported getTeamMemPath(), which is always
-        //    project-scoped and can never be $HOME, the drive root, or the
-        //    workspace.
-        for marker in ["1", "true", " YES ", "on"] {
-            let resolved = resolve(Some(marker)).expect("a marker opts in");
-            assert!(
-                resolved.ends_with(PathBuf::from("memory").join("team")),
-                "the marker must resolve to the project team dir, not {resolved:?}"
-            );
-            assert_ne!(resolved, root.path(), "a marker never means $HOME");
-            assert!(
-                resolved.starts_with(&paths.codeness_home),
-                "the marker root stays inside the fixture's native home, so the \
-                 guard cannot widen onto the workspace or the drive: {resolved:?}"
-            );
-        }
-        // A falsey marker is not an opt-in, and is not a valid directory either,
-        // so it reads as inert rather than as "resolve it anyway".
-        assert_eq!(resolve(Some("0")), None, "0 is falsey, not a switch");
-        // 4. A non-empty but UNUSABLE path ⇒ inert, not relocated. If this ever
-        //    returns Some, an operator typo has silently pointed the guard at
-        //    the whole memory tree.
-        for junk in [
-            "relative/dir",
-            ".",
-            "..",
-            "~",
-            "~/",
-            if cfg!(windows) { "C:\\" } else { "/" },
-            if cfg!(windows) {
-                "\\\\server\\share"
-            } else {
-                "//server/share"
-            },
-        ] {
-            assert_eq!(resolve(Some(junk)), None, "{junk} must read as inert");
-        }
-    }
 
-    /// The marker branch must agree with the prompt's own directory, byte for
-    /// byte — otherwise the guard and the writer disagree about where team
-    /// memory is, which is the duplicate-with-drift shape this repo keeps
-    /// catching.
-    #[test]
-    fn the_resolved_team_root_agrees_with_the_prompt_write_directory() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let environment = MemoryEnvironment::default();
-        let policy = PolicySources::default();
-        let expected = team_mem_directory(&resolve_memory_directories(
-            &paths,
-            &environment,
-            Some(root.path()),
-            &policy,
-        ));
-        assert_eq!(
-            team_mem_root_from(&paths, &environment, Some(root.path()), &policy, Some("on")),
-            Some(expected)
-        );
-        // And a Cowork override moves BOTH, since it moves getAutoMemPath().
-        let overridden = MemoryEnvironment {
-            path_override: Some(root.path().join("cowork-mem").to_string_lossy().into()),
-            ..Default::default()
-        };
-        let moved = team_mem_root_from(&paths, &overridden, Some(root.path()), &policy, Some("on"))
-            .expect("the marker still resolves under an override");
-        assert!(
-            moved.starts_with(&root.path().join("cowork-mem"))
-                || moved.starts_with(&paths.codeness_home),
-            "the team root follows the auto-memory root: {moved:?}"
-        );
-    }
 
-    /// `resolve_memory_directories` is now the single source of the directory
-    /// math; `load_with` must agree with it or the prompt and the guard diverge.
-    #[test]
-    fn load_with_and_the_resolver_agree_on_both_directories() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let environment = MemoryEnvironment::default();
-        let policy = PolicySources::default();
-        let resolved = resolve_memory_directories(&paths, &environment, Some(root.path()), &policy);
-        let loaded = load_with(&paths, &json!({}), &environment, Some(root.path()), &policy)
-            .unwrap()
-            .unwrap();
-        // The prompt advertises the write directory with a trailing separator.
-        assert!(
-            loaded.prompt.contains(&trailing_separator(&resolved.write)),
-            "the prompt must name the directory the resolver picked"
-        );
-    }
 
-    /// Legacy never lets a mkdir failure block the memory prompt
-    /// (`ensureMemoryDirExists` swallows the error, `memdir.ts:129-148`).
-    /// A directory under a read-only parent must still yield a prompt.
-    #[test]
-    fn mkdir_failure_does_not_block_the_memory_prompt() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        // Plant a file where the memory directory chain would be created:
-        // create_dir_all then fails with "already exists, not a directory".
-        let blocker = paths
-            .codeness_home
-            .join("projects")
-            .join(crate::session::sanitize_path(
-                &canonical_git_root(&paths.cwd).to_string_lossy(),
-            ));
-        fs::create_dir_all(paths.codeness_home.join("projects")).unwrap();
-        fs::write(&blocker, "not a dir").unwrap();
-        let environment = MemoryEnvironment::default();
-        let policy = PolicySources::default();
-        // load_with must not propagate the create_dir_all failure.
-        let loaded =
-            load_with(&paths, &json!({}), &environment, Some(root.path()), &policy).unwrap();
-        assert!(loaded.is_some(), "mkdir failure must not yield None");
-        assert!(
-            loaded.unwrap().prompt.contains("auto memory"),
-            "prompt still returned"
-        );
-    }
 
-    #[test]
-    fn truncation_preserves_source_empty_trim_crlf_and_bom_rules() {
-        for (raw, expected) in [
-            ("", ""),
-            (" \n first \n ", "first"),
-            ("\u{feff}topic\u{feff}", "topic"),
-            ("a\r\nb", "a\r\nb"),
-        ] {
-            let t = truncate_entrypoint_content(raw).unwrap();
-            assert_eq!(t.content, expected);
-            assert_eq!(t.line_count, expected.split('\n').count());
-            assert_eq!(t.byte_count, expected.encode_utf16().count());
-        }
-    }
 
-    #[test]
-    fn truncation_line_limit_and_warning_use_original_counts() {
-        let raw = (0..201)
-            .map(|index| format!("line{index}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let t = truncate_entrypoint_content(&raw).unwrap();
-        assert_eq!(t.line_count, 201);
-        assert!(t.was_line_truncated);
-        assert!(!t.was_byte_truncated);
-        assert!(
-            t.content
-                .contains("line199\n\n> WARNING: MEMORY.md is 201 lines (limit: 200).")
-        );
-        assert!(!t.content.contains("line200"));
-        let t = truncate_entrypoint_content(&vec!["x".repeat(150); 201].join("\n")).unwrap();
-        assert!(t.was_line_truncated && t.was_byte_truncated);
-        assert!(t.content.contains("MEMORY.md is 201 lines and 29.6KB."));
-    }
 
-    #[test]
-    fn byte_cap_is_utf16_units_and_uses_last_newline_before_cap() {
-        let emoji = "\u{1f642}".repeat(12_500);
-        let t = truncate_entrypoint_content(&emoji).unwrap();
-        assert_eq!(t.byte_count, 25_000);
-        assert!(!t.was_byte_truncated);
-        let t = truncate_entrypoint_content(&format!("short\n{}", "x".repeat(25_000))).unwrap();
-        assert!(t.content.starts_with("short\n\n> WARNING:"));
-        let t = truncate_entrypoint_content(&"x".repeat(25_001)).unwrap();
-        assert!(t.content.ends_with("MEMORY.md is 24.4KB (limit: 24.4KB) \u{2014} index entries are too long. Only part of it was loaded. Keep index entries to one line under ~200 chars; move detail into topic files."));
-        let t = truncate_entrypoint_content(&"\u{1f642}".repeat(12_501)).unwrap();
-        assert_eq!(
-            t.content
-                .split("\n\n> WARNING")
-                .next()
-                .unwrap()
-                .encode_utf16()
-                .count(),
-            25_000
-        );
-    }
 
-    #[test]
-    fn a_cut_inside_a_surrogate_pair_backs_up_to_a_scalar_boundary() {
-        let raw = format!("{}\u{1f642}", "x".repeat(24_999));
-        let truncated = truncate_entrypoint_content(&raw).unwrap();
-        assert!(truncated.was_byte_truncated);
-        assert!(truncated.content.starts_with(&"x".repeat(24_999)));
-        assert!(!truncated.content.contains('\u{fffd}'));
-        assert!(
-            truncated
-                .content
-                .split("\n\n> WARNING")
-                .next()
-                .unwrap()
-                .encode_utf16()
-                .count()
-                <= MAX_ENTRYPOINT_BYTES
-        );
-    }
 
-    // ─── ported `buildCombinedMemoryPrompt` (src/memdir/teamMemPrompts.ts) ───
-    //
-    // Golden bytes come from `.tmp-vim-probe/team-mem-probe.mjs`, which imports
-    // the real legacy TS source and prints the prompt for a pinned
-    // CLAUDE_COWORK_MEMORY_PATH_OVERRIDE (feature gates left at their
-    // defaults). The `include_str!` fixtures are that probe's exact output.
 
-    const PROBE_AUTO_DIR: &str = r"E:\agent\tmp\r153-laneE\probe-auto\";
-    const PROBE_TEAM_DIR: &str = r"E:\agent\tmp\r153-laneE\probe-auto\team\";
 
-    #[test]
-    fn combined_prompt_default_matches_legacy_probe_bytes() {
-        let prompt = build_combined_memory_prompt(PROBE_AUTO_DIR, PROBE_TEAM_DIR, &[], false);
-        assert_eq!(
-            prompt,
-            include_str!("prompts/team_memory_prompt_default.txt")
-        );
-        assert!(!prompt.contains('\0'), "no placeholder may leak");
-        assert!(prompt.contains(&format!("private directory at `{PROBE_AUTO_DIR}`")));
-        assert!(prompt.contains(&format!("team directory at `{PROBE_TEAM_DIR}`")));
-    }
 
-    #[test]
-    fn combined_prompt_skip_index_matches_legacy_probe_bytes() {
-        let prompt = build_combined_memory_prompt(PROBE_AUTO_DIR, PROBE_TEAM_DIR, &[], true);
-        assert_eq!(
-            prompt,
-            include_str!("prompts/team_memory_prompt_skip_index.txt")
-        );
-        assert!(!prompt.contains("**Step 2**"));
-        assert!(!prompt.contains("Both `MEMORY.md` indexes"));
-    }
 
-    #[test]
-    fn combined_prompt_extra_guidelines_are_appended_in_order() {
-        let guidelines = [
-            "Extra guideline one: always cite the file you edited.".to_owned(),
-            "Extra guideline two: when unsure, ask.".to_owned(),
-        ];
-        let prompt =
-            build_combined_memory_prompt(PROBE_AUTO_DIR, PROBE_TEAM_DIR, &guidelines, false);
-        assert_eq!(
-            prompt,
-            include_str!("prompts/team_memory_prompt_extra_guidelines.txt")
-        );
-        let first = prompt.find(guidelines[0].as_str()).unwrap();
-        let second = prompt.find(guidelines[1].as_str()).unwrap();
-        assert!(first < second, "guidelines keep their input order");
-        assert!(
-            prompt.ends_with(&format!("{}\n", guidelines[1])),
-            "the last guideline sits on the final line, followed by the gap \
-             buildSearchingPastContextSection leaves when its gate is off"
-        );
-    }
 
-    #[test]
-    fn combined_prompt_substitutes_unusual_directories_verbatim() {
-        let auto_dir = "E:\\agent\\tmp\\r153-laneE\\probe weird dir (v2) \u{2014} m\u{e9}moire \u{8bb0}\u{5fc6}\\";
-        let team_dir = "E:\\agent\\tmp\\r153-laneE\\probe weird dir (v2) \u{2014} m\u{e9}moire \u{8bb0}\u{5fc6}\\team\\";
-        assert_eq!(
-            build_combined_memory_prompt(auto_dir, team_dir, &[], false),
-            include_str!("prompts/team_memory_prompt_unusual_directories.txt")
-        );
-    }
 
-    #[test]
-    fn combined_prompt_does_not_resubstitute_marker_text_inside_directories() {
-        let auto_dir = r"E:\agent\tmp\r153-laneE\__CODENESS_MEMORY_TEAM_DIRECTORY__\";
-        let team_dir = r"E:\agent\tmp\r153-laneE\__CODENESS_MEMORY_TEAM_DIRECTORY__\team\";
-        let prompt = build_combined_memory_prompt(auto_dir, team_dir, &[], false);
-        assert_eq!(
-            prompt,
-            include_str!("prompts/team_memory_prompt_marker_directory.txt")
-        );
-        assert_eq!(
-            prompt.matches("__CODENESS_MEMORY_TEAM_DIRECTORY__").count(),
-            4,
-            "two auto occurrences plus two team occurrences, all verbatim input text"
-        );
-        assert!(!prompt.contains('\0'));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

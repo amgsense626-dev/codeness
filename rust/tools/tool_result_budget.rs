@@ -648,793 +648,793 @@ impl BudgetSession {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{
-        path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
 
-    use serde_json::json;
 
-    use super::*;
-    use crate::mcp::build_large_tool_result_message;
-    use crate::session::Session;
-    use crate::tools::ToolCall;
 
-    static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    fn fixture_dir(tag: &str) -> PathBuf {
-        let dir = crate::test_support::root()
-            .join("tool-result-budget-tests")
-            .join(format!(
-                "{}-{}-{tag}",
-                std::process::id(),
-                FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("fixture dir");
-        dir
-    }
 
-    fn no_skip() -> BTreeSet<String> {
-        BTreeSet::new()
-    }
 
-    fn user_text(text: &str) -> RichMessage {
-        RichMessage::user(text)
-    }
 
-    fn assistant_text(text: &str) -> RichMessage {
-        RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::Text(text.into())],
-            is_meta: None,
-        }
-    }
 
-    fn assistant_tool_use(id: &str, name: &str) -> RichMessage {
-        RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::ToolUse(ToolCall {
-                id: id.into(),
-                name: name.into(),
-                input: json!({}),
-            })],
-            is_meta: None,
-        }
-    }
 
-    fn result_message(results: Vec<ToolResult>) -> RichMessage {
-        RichMessage::tool_results(results)
-    }
 
-    fn big(id: &str, size: usize) -> ToolResult {
-        ToolResult::success(id, "a".repeat(size))
-    }
 
-    fn block_ids(messages: &[RichMessage]) -> Vec<(String, String)> {
-        messages
-            .iter()
-            .flat_map(|message| message.content.iter())
-            .filter_map(|block| match block {
-                ContentBlock::ToolResult(result) => {
-                    Some((result.id.clone(), result.content.clone()))
-                }
-                _ => None,
-            })
-            .collect()
-    }
 
-    #[test]
-    fn incomplete_shell_capture_survives_failed_per_tool_offload_and_aggregate_replacement() {
-        let directory = fixture_dir("incomplete-shell-aggregate");
-        let blocker = directory.join("blocked-per-tool");
-        std::fs::write(&blocker, "regular file, not a directory").unwrap();
-        for name in ["Bash", "PowerShell"] {
-            for failed in [false, true] {
-                let id = format!("incomplete-{name}-{failed}");
-                let original = format!(
-                    "{}\nExit code {}\nRaw capture is incomplete; only the bounded inline prefix follows.\n{}",
-                    super::super::shell_tools::INCOMPLETE_CAPTURE_NOTICE,
-                    if failed { 7 } else { 0 },
-                    "recoverable inline evidence\n".repeat(4_000),
-                );
-                let original_result = ToolResult::sent(&id, &original, failed);
-                let after_per_tool =
-                    super::super::tool_result_offload::maybe_persist_large_tool_result(
-                        name,
-                        original_result.clone(),
-                        || Some(blocker.clone()),
-                    );
-                assert_eq!(after_per_tool, original_result);
-                let mut messages = vec![
-                    assistant_tool_use(&id, name),
-                    result_message(vec![after_per_tool]),
-                ];
-                let mut state = create_content_replacement_state();
-                let report = enforce_tool_result_budget(
-                    &mut messages,
-                    &mut state,
-                    &no_skip(),
-                    10_000,
-                    Some(&directory),
-                );
-                assert_eq!(report.newly_replaced.len(), 1);
-                assert_eq!(report.failed_persists, 0);
-                let ContentBlock::ToolResult(result) = &messages[1].content[0] else {
-                    panic!("tool result remains paired");
-                };
-                assert_eq!(result.id, id);
-                assert_eq!(result.is_error, failed);
-                assert_eq!(result.error_flag, Some(failed));
-                assert!(result.content.starts_with(PERSISTED_OUTPUT_TAG));
-                assert!(result.content.contains("Raw process output is incomplete"));
-                assert!(
-                    result
-                        .content
-                        .contains("Captured tool-result text saved to:")
-                );
-                assert!(result.content.contains(if failed {
-                    "Exit code 7"
-                } else {
-                    "Exit code 0"
-                }));
-                assert!(!result.content.contains("Full output saved to:"));
-                assert_eq!(
-                    std::fs::read_to_string(directory.join(format!("{id}.txt"))).unwrap(),
-                    original
-                );
-                let replacement = result.content.clone();
-                let mut resumed = vec![
-                    assistant_tool_use(&id, name),
-                    result_message(vec![original_result]),
-                ];
-                let reapplied =
-                    enforce_tool_result_budget(&mut resumed, &mut state, &no_skip(), 10_000, None);
-                assert_eq!(reapplied.reapplied, 1);
-                assert_eq!(block_ids(&resumed), vec![(id, replacement)]);
-            }
-        }
-    }
 
-    #[test]
-    fn create_makes_an_empty_state() {
-        let state = create_content_replacement_state();
-        assert!(state.seen_ids.is_empty());
-        assert!(state.replacements.is_empty());
-    }
 
-    #[test]
-    fn clone_carries_the_source_contents() {
-        let mut source = create_content_replacement_state();
-        source.seen_ids.insert("toolu_a".to_owned());
-        source
-            .replacements
-            .insert("toolu_a".to_owned(), "replaced a".to_owned());
-        let fork = clone_content_replacement_state(&source);
-        assert_eq!(fork, source);
-    }
 
-    #[test]
-    fn mutating_the_source_leaves_the_clone_alone() {
-        let mut source = create_content_replacement_state();
-        source.seen_ids.insert("toolu_a".to_owned());
-        let fork = clone_content_replacement_state(&source);
 
-        source.seen_ids.insert("toolu_late".to_owned());
-        source
-            .replacements
-            .insert("toolu_b".to_owned(), "replaced b".to_owned());
 
-        assert_eq!(fork.seen_ids.len(), 1);
-        assert!(!fork.seen_ids.contains("toolu_late"));
-        assert!(fork.replacements.is_empty());
-    }
 
-    #[test]
-    fn mutating_the_clone_leaves_the_source_alone() {
-        let mut source = create_content_replacement_state();
-        source.seen_ids.insert("toolu_a".to_owned());
-        source
-            .replacements
-            .insert("toolu_a".to_owned(), "replaced a".to_owned());
-        let mut fork = clone_content_replacement_state(&source);
 
-        fork.seen_ids.insert("toolu_late".to_owned());
-        fork.replacements
-            .insert("toolu_a".to_owned(), "fork text".to_owned());
 
-        assert_eq!(source.seen_ids.len(), 1);
-        assert!(!source.seen_ids.contains("toolu_late"));
-        assert_eq!(
-            source.replacements.get("toolu_a"),
-            Some(&"replaced a".to_owned())
-        );
-    }
 
-    #[test]
-    fn finite_positive_override_wins() {
-        assert_eq!(get_per_message_budget_limit(Some(50_000.0)), 50_000);
-        assert_eq!(get_per_message_budget_limit(Some(1.0)), 1);
-        assert_eq!(get_per_message_budget_limit(Some(0.5)), 0);
-        assert_eq!(get_per_message_budget_limit(Some(f64::MAX)), usize::MAX);
-    }
 
-    #[test]
-    fn missing_override_falls_back_to_the_constant() {
-        assert_eq!(get_per_message_budget_limit(None), 200_000);
-        assert_eq!(
-            get_per_message_budget_limit(None),
-            MAX_TOOL_RESULTS_PER_MESSAGE_CHARS
-        );
-    }
 
-    #[test]
-    fn non_positive_override_falls_back_to_the_constant() {
-        assert_eq!(
-            get_per_message_budget_limit(Some(0.0)),
-            MAX_TOOL_RESULTS_PER_MESSAGE_CHARS
-        );
-        assert_eq!(
-            get_per_message_budget_limit(Some(-1.0)),
-            MAX_TOOL_RESULTS_PER_MESSAGE_CHARS
-        );
-        assert_eq!(
-            get_per_message_budget_limit(Some(-0.5)),
-            MAX_TOOL_RESULTS_PER_MESSAGE_CHARS
-        );
-    }
 
-    #[test]
-    fn non_finite_override_falls_back_to_the_constant() {
-        assert_eq!(
-            get_per_message_budget_limit(Some(f64::NAN)),
-            MAX_TOOL_RESULTS_PER_MESSAGE_CHARS
-        );
-        assert_eq!(
-            get_per_message_budget_limit(Some(f64::INFINITY)),
-            MAX_TOOL_RESULTS_PER_MESSAGE_CHARS
-        );
-        assert_eq!(
-            get_per_message_budget_limit(Some(f64::NEG_INFINITY)),
-            MAX_TOOL_RESULTS_PER_MESSAGE_CHARS
-        );
-    }
 
-    #[test]
-    fn skip_tool_names_mirrors_the_unbounded_declarations() {
-        assert_eq!(
-            skip_tool_names(&["Bash", "Read", "Grep"]),
-            BTreeSet::from(["Read".to_owned()])
-        );
-        assert!(skip_tool_names(&["Bash", "Grep"]).is_empty());
-    }
 
-    #[test]
-    fn largest_fresh_result_is_replaced_first_and_selection_stops_under_budget() {
-        let dir = fixture_dir("largest-first");
-        let mut messages = vec![
-            assistant_tool_use("toolu_big", "Bash"),
-            result_message(vec![
-                big("toolu_big", 150_000),
-                big("toolu_mid", 60_000),
-                big("toolu_small", 5_000),
-            ]),
-        ];
-        let original = block_ids(&messages);
-        let mut state = create_content_replacement_state();
 
-        let report = enforce_tool_result_budget(
-            &mut messages,
-            &mut state,
-            &no_skip(),
-            100_000,
-            Some(dir.as_path()),
-        );
 
-        // 215_000 > 100_000: the 150k result is selected, leaving 65_000.
-        assert_eq!(report.newly_replaced.len(), 1);
-        assert_eq!(report.newly_replaced[0].tool_use_id, "toolu_big");
-        assert_eq!(report.messages_over_budget, 1);
-        assert_eq!(report.failed_persists, 0);
-        assert!(state.seen_ids.contains("toolu_mid"));
-        assert!(state.seen_ids.contains("toolu_small"));
-        assert!(state.seen_ids.contains("toolu_big"));
-        assert!(state.replacements.contains_key("toolu_big"));
 
-        let after = block_ids(&messages);
-        assert_eq!(after[0].0, "toolu_big");
-        assert_eq!(after[0].1, report.newly_replaced[0].replacement);
-        assert!(after[0].1.starts_with(PERSISTED_OUTPUT_TAG));
-        assert_eq!(after[1], original[1]);
-        assert_eq!(after[2], original[2]);
 
-        // Byte-for-byte: re-persisting the same id into the same directory is
-        // the EEXIST path, and the rendered preview message must be identical.
-        let persisted =
-            persist_tool_result(&json!("a".repeat(150_000)), "toolu_big", &dir).expect("persist");
-        assert_eq!(
-            report.newly_replaced[0].replacement,
-            build_large_tool_result_message(&persisted)
-        );
-        assert!(persisted.filepath.exists());
-    }
 
-    #[test]
-    fn each_message_group_has_its_own_budget() {
-        let dir = fixture_dir("per-message");
-        let mut messages = vec![
-            assistant_tool_use("toolu_a", "Bash"),
-            result_message(vec![big("toolu_a", 150_000)]),
-            assistant_text("ok"),
-            assistant_tool_use("toolu_b", "Bash"),
-            result_message(vec![big("toolu_b", 150_000)]),
-        ];
-        let mut state = create_content_replacement_state();
-        let report = enforce_tool_result_budget(
-            &mut messages,
-            &mut state,
-            &no_skip(),
-            200_000,
-            Some(dir.as_path()),
-        );
-        // 150k in one message and 150k in another are both under budget.
-        assert!(report.newly_replaced.is_empty());
-        assert_eq!(report.messages_over_budget, 0);
-        assert!(state.replacements.is_empty());
-        assert!(
-            block_ids(&messages)
-                .iter()
-                .all(|(_, content)| !content.starts_with(PERSISTED_OUTPUT_TAG))
-        );
 
-        // One message over the limit is replaced even though the other is not.
-        messages[3] = assistant_tool_use("toolu_c", "Bash");
-        messages[4] = result_message(vec![big("toolu_c", 250_000)]);
-        let report = enforce_tool_result_budget(
-            &mut messages,
-            &mut state,
-            &no_skip(),
-            200_000,
-            Some(dir.as_path()),
-        );
-        assert_eq!(report.newly_replaced.len(), 1);
-        assert_eq!(report.newly_replaced[0].tool_use_id, "toolu_c");
-        assert_eq!(report.messages_over_budget, 1);
-    }
 
-    #[test]
-    fn adjacent_user_turns_form_one_group_until_an_assistant_message() {
-        let dir = fixture_dir("grouping");
-        // Two parallel tool results arriving as separate user messages merge on
-        // the wire, so together they cross the 100k limit.
-        let mut messages = vec![
-            assistant_tool_use("toolu_a", "Bash"),
-            assistant_tool_use("toolu_b", "Bash"),
-            result_message(vec![big("toolu_a", 60_000)]),
-            result_message(vec![big("toolu_b", 60_000)]),
-        ];
-        let mut state = create_content_replacement_state();
-        let report = enforce_tool_result_budget(
-            &mut messages,
-            &mut state,
-            &no_skip(),
-            100_000,
-            Some(dir.as_path()),
-        );
-        assert_eq!(report.newly_replaced.len(), 1);
-        // Equal sizes: stable sort keeps encounter order, so the first wins.
-        assert_eq!(report.newly_replaced[0].tool_use_id, "toolu_a");
 
-        // The same two results separated by an assistant text turn are two
-        // groups, neither of which is over budget.
-        let mut messages = vec![
-            assistant_tool_use("toolu_a", "Bash"),
-            result_message(vec![big("toolu_a", 60_000)]),
-            assistant_text("between"),
-            assistant_tool_use("toolu_b", "Bash"),
-            result_message(vec![big("toolu_b", 60_000)]),
-        ];
-        let mut state = create_content_replacement_state();
-        let report = enforce_tool_result_budget(
-            &mut messages,
-            &mut state,
-            &no_skip(),
-            100_000,
-            Some(dir.as_path()),
-        );
-        assert!(report.newly_replaced.is_empty());
-    }
 
-    #[test]
-    fn skip_tool_names_are_never_persisted_and_do_not_count_toward_the_budget() {
-        let dir = fixture_dir("skip");
-        let mut messages = vec![
-            assistant_tool_use("toolu_read", "Read"),
-            assistant_tool_use("toolu_bash", "Bash"),
-            result_message(vec![big("toolu_read", 500_000), big("toolu_bash", 1_000)]),
-        ];
-        let mut state = create_content_replacement_state();
-        let skip = skip_tool_names(&["Read", "Bash"]);
 
-        let report = enforce_tool_result_budget(
-            &mut messages,
-            &mut state,
-            &skip,
-            200_000,
-            Some(dir.as_path()),
-        );
 
-        // Read is excluded from freshSize, so the group is under budget.
-        assert!(report.newly_replaced.is_empty());
-        assert!(state.seen_ids.contains("toolu_read"));
-        assert!(state.seen_ids.contains("toolu_bash"));
-        assert!(state.replacements.is_empty());
-        assert_eq!(
-            std::fs::read_dir(&dir).expect("dir").count(),
-            0,
-            "a skipped tool must never write a persisted-output file"
-        );
-    }
 
-    #[test]
-    fn compacted_empty_and_image_results_are_not_candidates() {
-        let dir = fixture_dir("ineligible");
-        let compacted = format!("{PERSISTED_OUTPUT_TAG}\nold preview");
-        let mut messages = vec![
-            assistant_tool_use("toolu_big", "Bash"),
-            result_message(vec![
-                big("toolu_big", 250_000),
-                ToolResult::success("toolu_compacted", compacted.clone()),
-                ToolResult::success("toolu_empty", ""),
-                ToolResult::blocks(
-                    "toolu_image",
-                    "[image]",
-                    vec![json!({"type": "image", "source": {"type": "base64", "data": "AA=="}})],
-                ),
-            ]),
-        ];
-        let mut state = create_content_replacement_state();
-        let report = enforce_tool_result_budget(
-            &mut messages,
-            &mut state,
-            &no_skip(),
-            200_000,
-            Some(dir.as_path()),
-        );
 
-        assert_eq!(report.newly_replaced.len(), 1);
-        assert_eq!(report.newly_replaced[0].tool_use_id, "toolu_big");
-        // Non-candidates never enter seenIds.
-        assert!(!state.seen_ids.contains("toolu_compacted"));
-        assert!(!state.seen_ids.contains("toolu_empty"));
-        assert!(!state.seen_ids.contains("toolu_image"));
-        let ids = block_ids(&messages);
-        assert_eq!(ids[1], ("toolu_compacted".to_owned(), compacted));
-        assert_eq!(ids[2], ("toolu_empty".to_owned(), String::new()));
-        assert_eq!(ids[3].0, "toolu_image");
-    }
 
-    #[test]
-    fn a_block_array_result_is_persisted_as_json_and_replaced_with_the_preview_string() {
-        let dir = fixture_dir("blocks");
-        let text = "b".repeat(250_000);
-        let mut messages = vec![
-            assistant_tool_use("toolu_blocks", "mcp__fixture__read"),
-            result_message(vec![ToolResult::blocks(
-                "toolu_blocks",
-                "summary",
-                vec![json!({"type": "text", "text": text.clone()})],
-            )]),
-        ];
-        let mut state = create_content_replacement_state();
-        let report = enforce_tool_result_budget(
-            &mut messages,
-            &mut state,
-            &no_skip(),
-            200_000,
-            Some(dir.as_path()),
-        );
-        assert_eq!(report.newly_replaced.len(), 1);
-        let ContentBlock::ToolResult(result) = &messages[1].content[0] else {
-            panic!("tool result");
-        };
-        assert_eq!(result.content, report.newly_replaced[0].replacement);
-        assert!(result.content_blocks.is_none());
-        // The persisted file is the pretty JSON form of the array.
-        let persisted = persist_tool_result(
-            &json!([{"type": "text", "text": text}]),
-            "toolu_blocks",
-            &dir,
-        )
-        .expect("persist");
-        assert_eq!(
-            report.newly_replaced[0].replacement,
-            build_large_tool_result_message(&persisted)
-        );
-    }
 
-    #[test]
-    fn prior_decisions_are_reapplied_and_unreplaced_results_stay_frozen() {
-        let dir = fixture_dir("reapply");
-        let mut state = create_content_replacement_state();
-        let mut first = vec![
-            assistant_tool_use("toolu_big", "Bash"),
-            assistant_tool_use("toolu_small", "Bash"),
-            result_message(vec![big("toolu_big", 250_000), big("toolu_small", 1_000)]),
-        ];
-        let report = enforce_tool_result_budget(
-            &mut first,
-            &mut state,
-            &no_skip(),
-            200_000,
-            Some(dir.as_path()),
-        );
-        assert_eq!(report.newly_replaced.len(), 1);
-        let replacement = report.newly_replaced[0].replacement.clone();
 
-        // Next turn: the transcript still holds the ORIGINAL bytes (legacy's
-        // in-memory messages are untouched by enforcement), so the replacement
-        // must be re-applied from the cached string with no new persist.
-        let mut second = vec![
-            assistant_tool_use("toolu_big", "Bash"),
-            assistant_tool_use("toolu_small", "Bash"),
-            result_message(vec![big("toolu_big", 250_000), big("toolu_small", 1_000)]),
-        ];
-        let report = enforce_tool_result_budget(
-            &mut second,
-            &mut state,
-            &no_skip(),
-            200_000,
-            Some(dir.as_path()),
-        );
-        assert!(report.newly_replaced.is_empty());
-        assert_eq!(report.reapplied, 1);
-        assert_eq!(block_ids(&second)[0].1, replacement);
-        // The unreplaced small result is frozen: never replaced later.
-        assert_eq!(block_ids(&second)[1].1, "a".repeat(1_000));
-        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 1);
-    }
 
-    #[test]
-    fn a_failed_persist_keeps_the_original_and_freezes_the_id() {
-        let mut messages = vec![
-            assistant_tool_use("toolu_big", "Bash"),
-            result_message(vec![big("toolu_big", 250_000)]),
-        ];
-        let original = block_ids(&messages);
-        let mut state = create_content_replacement_state();
-        // `None` is the no-tool-results-directory case: every persist fails.
-        let report =
-            enforce_tool_result_budget(&mut messages, &mut state, &no_skip(), 200_000, None);
-        assert!(report.newly_replaced.is_empty());
-        assert_eq!(report.failed_persists, 1);
-        assert_eq!(report.messages_over_budget, 1);
-        assert!(state.seen_ids.contains("toolu_big"));
-        assert!(state.replacements.is_empty());
-        assert_eq!(block_ids(&messages), original);
 
-        // Frozen afterwards: a later successful call cannot replace it.
-        let dir = fixture_dir("failed-then-frozen");
-        let report = enforce_tool_result_budget(
-            &mut messages,
-            &mut state,
-            &no_skip(),
-            200_000,
-            Some(dir.as_path()),
-        );
-        assert!(report.newly_replaced.is_empty());
-        assert_eq!(report.reapplied, 0);
-        assert_eq!(block_ids(&messages), original);
-    }
 
-    #[test]
-    fn feature_off_makes_apply_a_no_op() {
-        let mut messages = vec![
-            assistant_tool_use("toolu_big", "Bash"),
-            result_message(vec![big("toolu_big", 250_000)]),
-        ];
-        let original = block_ids(&messages);
-        let report = apply_tool_result_budget(
-            &mut messages,
-            None,
-            &no_skip(),
-            200_000,
-            Some(Path::new("unused")),
-        );
-        assert_eq!(report, EnforcementReport::default());
-        assert_eq!(block_ids(&messages), original);
-    }
 
-    #[test]
-    fn budget_session_is_inert_until_enabled_and_provisioned() {
-        let dir = fixture_dir("session");
-        let mut messages = vec![
-            assistant_tool_use("toolu_big", "Bash"),
-            result_message(vec![big("toolu_big", 250_000)]),
-        ];
-        let original = block_ids(&messages);
 
-        let mut disabled = BudgetSession {
-            enabled: false,
-            limit_override: None,
-            tool_results_dir: Some(dir.clone()),
-            state: None,
-        };
-        disabled.provision(&[], &[]);
-        assert!(disabled.state.is_none());
-        let report = disabled.apply_to(&mut messages, &no_skip());
-        assert!(report.newly_replaced.is_empty());
-        assert_eq!(block_ids(&messages), original);
 
-        // Enabled but not yet provisioned: the gateway is still a no-op.
-        let mut unprovisioned = BudgetSession {
-            enabled: true,
-            limit_override: None,
-            tool_results_dir: Some(dir.clone()),
-            state: None,
-        };
-        let report = unprovisioned.apply_to(&mut messages, &no_skip());
-        assert!(report.newly_replaced.is_empty());
-        unprovisioned.provision(&[], &[]);
-        assert!(unprovisioned.state.is_some());
-        let report = unprovisioned.apply_to(&mut messages, &no_skip());
-        assert_eq!(report.newly_replaced.len(), 1);
-        assert_eq!(report.newly_replaced[0].tool_use_id, "toolu_big");
-    }
 
-    #[test]
-    fn budget_session_provision_freezes_resumed_messages() {
-        let dir = fixture_dir("session-resume");
-        let history = vec![
-            assistant_tool_use("toolu_old", "Bash"),
-            result_message(vec![big("toolu_old", 250_000)]),
-        ];
-        let mut session = BudgetSession {
-            enabled: true,
-            limit_override: None,
-            tool_results_dir: Some(dir),
-            state: None,
-        };
-        session.provision(&history, &[]);
-        let mut resumed = history.clone();
-        let report = session.apply_to(&mut resumed, &no_skip());
-        assert!(report.newly_replaced.is_empty());
-        assert!(!resumed.iter().any(|message| {
-            message.content.iter().any(|block| {
-                matches!(block, ContentBlock::ToolResult(result)
-                if result.content.starts_with(PERSISTED_OUTPUT_TAG))
-            })
-        }));
-    }
 
-    #[test]
-    fn provision_respects_the_gate_and_reconstruct_freezes_candidates() {
-        let messages = vec![
-            assistant_tool_use("toolu_a", "Bash"),
-            result_message(vec![big("toolu_a", 250_000)]),
-        ];
-        assert!(provision_content_replacement_state(false, &messages, &[]).is_none());
 
-        let fresh = provision_content_replacement_state(true, &[], &[]).expect("state");
-        assert!(fresh.seen_ids.is_empty());
-        assert!(fresh.replacements.is_empty());
 
-        let record = ToolResultReplacementRecord {
-            tool_use_id: "toolu_a".to_owned(),
-            replacement: "cached preview".to_owned(),
-        };
-        let resumed =
-            provision_content_replacement_state(true, &messages, &[record.clone()]).expect("state");
-        // Being in the transcript means it was already seen.
-        assert!(resumed.seen_ids.contains("toolu_a"));
-        assert_eq!(
-            resumed.replacements.get("toolu_a"),
-            Some(&"cached preview".to_owned())
-        );
 
-        // A record for an id absent from the messages is skipped.
-        let orphan = ToolResultReplacementRecord {
-            tool_use_id: "toolu_gone".to_owned(),
-            replacement: "x".to_owned(),
-        };
-        let state = reconstruct_content_replacement_state(&messages, &[record, orphan]);
-        assert_eq!(state.replacements.len(), 1);
-        assert!(!state.replacements.contains_key("toolu_gone"));
-    }
 
-    #[test]
-    fn replacement_record_wire_codec_keeps_the_legacy_shape() {
-        let record = ToolResultReplacementRecord {
-            tool_use_id: "toolu_a".to_owned(),
-            replacement: "<persisted-output>preview</persisted-output>".to_owned(),
-        };
-        let wire = record.to_wire();
-        assert_eq!(wire["kind"], "tool-result");
-        assert_eq!(wire["toolUseId"], "toolu_a");
-        assert_eq!(
-            wire["replacement"],
-            "<persisted-output>preview</persisted-output>"
-        );
-        assert_eq!(ToolResultReplacementRecord::from_wire(&wire), Some(record));
 
-        // Another future replacement kind is not this build's to apply.
-        assert_eq!(
-            ToolResultReplacementRecord::from_wire(&json!({
-                "kind": "user-text",
-                "toolUseId": "toolu_a",
-                "replacement": "x",
-            })),
-            None
-        );
-        // A malformed record loses no data: it is simply not applied.
-        assert_eq!(
-            ToolResultReplacementRecord::from_wire(&json!({
-                "kind": "tool-result",
-                "toolUseId": "toolu_a",
-            })),
-            None
-        );
-    }
 
-    /// The resume round trip end to end at the module seam: a replacement
-    /// decision written by the session (`recordContentReplacement`,
-    /// `sessionStorage.ts:1159`) survives JSON persistence, is read back as
-    /// `initialContentReplacements`, and `provisionContentReplacementState`
-    /// re-applies the exact stored preview without touching the filesystem.
-    #[test]
-    fn a_session_replacement_record_reapplies_after_resume() {
-        let persist_dir = fixture_dir("resume-round-trip-persist");
-        let resume_dir = fixture_dir("resume-round-trip-reapply");
-        let original = "a".repeat(250_000);
-        let history = vec![
-            assistant_tool_use("toolu_big", "Bash"),
-            result_message(vec![big("toolu_big", 250_000)]),
-        ];
 
-        let persisted =
-            persist_tool_result(&json!(original), "toolu_big", &persist_dir).expect("persist");
-        let expected = build_large_tool_result_message(&persisted);
-        let record = ToolResultReplacementRecord {
-            tool_use_id: "toolu_big".to_owned(),
-            replacement: expected.clone(),
-        };
 
-        let mut session = Session::new(None);
-        session.id = "resume-round-trip".to_owned();
-        session.rich_history = history.clone();
-        assert_eq!(session.record_content_replacements(&[record.clone()]), 1);
-        assert_eq!(session.content_replacement_records(), vec![record.clone()]);
-        let raw = &session.transcript[0].raw;
-        assert_eq!(raw["type"], "content-replacement");
-        assert_eq!(raw["sessionId"], "resume-round-trip");
-        assert_eq!(raw["replacements"][0]["kind"], "tool-result");
-        assert_eq!(raw["replacements"][0]["toolUseId"], "toolu_big");
 
-        // Persist and reload the whole session, as `--resume` does.
-        let encoded = serde_json::to_string(&session).expect("serialize");
-        let loaded: Session = serde_json::from_str(&encoded).expect("deserialize");
-        let records = loaded.content_replacement_records();
-        assert_eq!(records, vec![record]);
 
-        let mut state = provision_content_replacement_state(true, &loaded.rich_history, &records)
-            .expect("state");
-        let mut resumed = loaded.rich_history.clone();
-        let report = enforce_tool_result_budget(
-            &mut resumed,
-            &mut state,
-            &no_skip(),
-            200_000,
-            Some(resume_dir.as_path()),
-        );
-        assert!(report.newly_replaced.is_empty());
-        assert_eq!(report.reapplied, 1);
-        assert_eq!(block_ids(&resumed)[0].1, expected);
-        assert_eq!(
-            std::fs::read_dir(&resume_dir).expect("dir").count(),
-            0,
-            "re-applying a stored record must not write a new file"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

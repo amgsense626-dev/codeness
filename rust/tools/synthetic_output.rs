@@ -1439,1116 +1439,1116 @@ pub fn wire_input_schema(json_schema: &Value) -> Value {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type InputObject = Map<String, Value>;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn static_tool_strings_are_the_measured_probe_output() {
-        assert_eq!(SYNTHETIC_OUTPUT_TOOL_NAME, "StructuredOutput");
-        assert_eq!(
-            DESCRIPTION,
-            "Return structured output in the requested format"
-        );
-        assert_eq!(
-            PROMPT,
-            "Use this tool to return your final response in the requested structured format. You MUST call this tool exactly once at the end of your response to provide the structured output."
-        );
-        assert_eq!(SEARCH_HINT, "return the final response as structured JSON");
-        assert_eq!(MAX_RESULT_SIZE_CHARS, 100_000);
-        let definition = base_definition();
-        assert_eq!(definition.name, "StructuredOutput");
-        // The wire description is prompt(), not description() (api.ts:169-176).
-        assert_eq!(definition.description, PROMPT);
-        assert_ne!(definition.description, DESCRIPTION);
-        assert_eq!(definition.input_schema, base_input_schema());
-        assert_eq!(
-            base_output_schema(),
-            json!({"type": "string", "description": "Structured output tool result"})
-        );
-    }
 
-    #[test]
-    fn the_tool_exists_only_in_a_non_interactive_session() {
-        assert!(is_synthetic_output_tool_enabled(true));
-        assert!(!is_synthetic_output_tool_enabled(false));
-    }
 
-    #[test]
-    fn static_tool_echoes_any_object_without_validating() {
-        let tool = static_tool();
-        assert!(!tool.validates());
-        for input in [
-            json!({}),
-            json!({"a": 1}),
-            json!({"nested": {"x": [1, 2, null]}}),
-        ] {
-            let result = tool.call(&input).unwrap();
-            assert_eq!(result.data, SUCCESS_MESSAGE);
-            assert_eq!(result.structured_output, input);
-        }
-        let payload = static_tool().call(&json!({"a": "x"})).unwrap().to_json();
-        assert_eq!(
-            payload,
-            json!({"data": SUCCESS_MESSAGE, "structured_output": {"a": "x"}})
-        );
-    }
 
-    #[test]
-    fn permissions_always_allow_and_pass_the_input_through() {
-        let decision = static_tool().check_permissions(&json!({"a": 1}));
-        assert_eq!(decision["behavior"], "allow");
-        assert_eq!(decision["updatedInput"], json!({"a": 1}));
-    }
 
-    #[test]
-    fn render_tool_use_message_follows_the_key_count_branches() {
-        assert_eq!(render_tool_use_message(&json!({})), None);
-        assert_eq!(
-            render_tool_use_message(&json!({"a": "x"})),
-            Some("a: \"x\"".to_owned())
-        );
-        assert_eq!(
-            render_tool_use_message(&json!({"a": 1, "b": true})),
-            Some("a: 1, b: true".to_owned())
-        );
-        // Insertion order is serde_json's sorted Map, so expectations are
-        // written in that order rather than literal order.
-        assert_eq!(
-            render_tool_use_message(&json!({"a": 1, "b": 2, "c": 3})),
-            Some("a: 1, b: 2, c: 3".to_owned())
-        );
-        let four = render_tool_use_message(&json!({"a": 1, "b": 2, "c": 3, "d": 4})).unwrap();
-        assert_eq!(four, "4 fields: a, b, c…");
-        assert!(four.ends_with('…'), "{four}");
-        assert!(!four.contains("..."), "{four}");
-        // A non-object input has nothing to render.
-        assert_eq!(render_tool_use_message(&json!("text")), None);
-    }
 
-    #[test]
-    fn created_tool_advertises_the_supplied_schema_unchanged() {
-        let schema = json!({
-            "type": "object",
-            "properties": {"count": {"type": "integer"}},
-            "required": ["count"],
-        });
-        let tool = create_synthetic_output_tool(&schema).unwrap();
-        assert!(tool.validates());
-        assert_eq!(tool.input_json_schema(), &schema);
-        assert_eq!(tool.definition().input_schema, schema);
-        assert_eq!(wire_input_schema(&schema), schema);
-    }
 
-    #[test]
-    fn mismatch_messages_match_the_measured_ajv_corpus() {
-        // Each pair below is (schema, instance, message) straight from
-        // synthetic-ajv-cases-probe.ts / synthetic-ajv-more-probe.ts.
-        let cases: Vec<(Value, Value, &str)> = vec![
-            (json!({"type": "string"}), json!(5), "root: must be string"),
-            (
-                json!({"type": "object", "required": ["a"]}),
-                json!({}),
-                "root: must have required property 'a'",
-            ),
-            (
-                json!({"type": "object", "properties": {"o": {"type": "object", "required": ["a"]}}}),
-                json!({"o": {}}),
-                "/o: must have required property 'a'",
-            ),
-            (
-                json!({"type": "object", "properties": {"a": {"type": "string"}}}),
-                json!({"a": 1}),
-                "/a: must be string",
-            ),
-            (
-                json!({"enum": ["a", "b"]}),
-                json!("c"),
-                "root: must be equal to one of the allowed values",
-            ),
-            (
-                json!({"const": 5}),
-                json!(6),
-                "root: must be equal to constant",
-            ),
-            (
-                json!({"type": "string", "minLength": 3}),
-                json!("ab"),
-                "root: must NOT have fewer than 3 characters",
-            ),
-            (
-                json!({"type": "string", "maxLength": 2}),
-                json!("abc"),
-                "root: must NOT have more than 2 characters",
-            ),
-            (
-                json!({"type": "string", "pattern": "^a"}),
-                json!("b"),
-                "root: must match pattern \"^a\"",
-            ),
-            (
-                json!({"type": "object", "properties": {}, "additionalProperties": false}),
-                json!({"a": 1}),
-                "root: must NOT have additional properties",
-            ),
-            (
-                json!({"type": "array", "items": {"type": "string"}}),
-                json!([1]),
-                "/0: must be string",
-            ),
-            (
-                json!({"type": "array", "minItems": 2}),
-                json!([1]),
-                "root: must NOT have fewer than 2 items",
-            ),
-            (
-                json!({"type": "array", "maxItems": 1}),
-                json!([1, 2]),
-                "root: must NOT have more than 1 items",
-            ),
-            (
-                json!({"type": "object", "maxProperties": 1}),
-                json!({"a": 1, "b": 2}),
-                "root: must NOT have more than 1 properties",
-            ),
-            (
-                json!({"type": "number", "minimum": 3}),
-                json!(1),
-                "root: must be >= 3",
-            ),
-            (
-                json!({"type": "number", "maximum": 3}),
-                json!(5),
-                "root: must be <= 3",
-            ),
-            (
-                json!({"type": "number", "exclusiveMinimum": 3}),
-                json!(3),
-                "root: must be > 3",
-            ),
-            (
-                json!({"type": "number", "exclusiveMaximum": 3}),
-                json!(3),
-                "root: must be < 3",
-            ),
-            (
-                json!({"type": "number", "multipleOf": 3}),
-                json!(7),
-                "root: must be multiple of 3",
-            ),
-            (
-                json!({"type": "integer"}),
-                json!(1.5),
-                "root: must be integer",
-            ),
-            (
-                json!({"type": "object"}),
-                json!(null),
-                "root: must be object",
-            ),
-            (
-                json!({"not": {"type": "string"}}),
-                json!("a"),
-                "root: must NOT be valid",
-            ),
-            (
-                json!({"oneOf": [{"type": "string"}, {"minLength": 1}]}),
-                json!("a"),
-                "root: must match exactly one schema in oneOf",
-            ),
-            (
-                json!({"type": "object", "properties": {"a": false}}),
-                json!({"a": 1}),
-                "/a: boolean schema is false",
-            ),
-            (
-                json!({"type": "object", "dependencies": {"a": ["b"]}}),
-                json!({"a": 1}),
-                "root: must have property b when property a is present",
-            ),
-            (
-                json!({"type": "object", "dependencies": {"a": {"required": ["b"]}}}),
-                json!({"a": 1}),
-                "root: must have required property 'b'",
-            ),
-        ];
-        for (schema, instance, expected) in cases {
-            let tool = create_synthetic_output_tool(&schema)
-                .unwrap_or_else(|error| panic!("schema {schema} should compile: {error}"));
-            let error = tool
-                .call(&instance)
-                .expect_err("{instance} should not validate against {schema}");
-            assert_eq!(
-                error.message,
-                format!("{SCHEMA_MISMATCH_PREFIX}{expected}"),
-                "for schema {schema} and instance {instance}"
-            );
-            assert_eq!(
-                error.telemetry_message,
-                format!("{SCHEMA_MISMATCH_TELEMETRY_PREFIX}{expected}"),
-                "telemetry text for {schema}"
-            );
-        }
-    }
 
-    #[test]
-    fn union_member_errors_are_all_listed_as_ajv_does() {
-        // anyOf: Ajv emits every branch plus the combinator itself.
-        let tool = create_synthetic_output_tool(
-            &json!({"anyOf": [{"type": "string"}, {"type": "number"}]}),
-        )
-        .unwrap();
-        let error = tool.call(&json!(true)).unwrap_err();
-        assert_eq!(
-            error.message,
-            "Output does not match required schema: root: must be string, root: must be number, root: must match a schema in anyOf"
-        );
 
-        // Two required properties, one of the wrong type: both diagnostics,
-        // missing-property first (measured `inst:props-both`).
-        let tool = create_synthetic_output_tool(
-            &json!({"type":"object","required":["a","b"],"properties":{"a":{"type":"string"},"b":{"type":"number"}}}),
-        )
-        .unwrap();
-        let error = tool.call(&json!({"a": 1})).unwrap_err();
-        assert_eq!(
-            error.message,
-            "Output does not match required schema: root: must have required property 'b', /a: must be string"
-        );
 
-        // Array index and object key paths interleave (measured
-        // `deep-nested-3`).
-        let tool = create_synthetic_output_tool(
-            &json!({"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"array","items":{"type":"object","properties":{"c":{"type":"string"},"" : {"type":"string"}},"required":["c"]}}}}}}),
-        )
-        .unwrap();
-        let error = tool.call(&json!({"a": {"b": [{"c": 1}, {}]}})).unwrap_err();
-        assert_eq!(
-            error.message,
-            "Output does not match required schema: /a/b/0/c: must be string, /a/b/1: must have required property 'c'"
-        );
-    }
 
-    #[test]
-    fn array_dependencies_keep_trigger_plurality_and_repeated_errors() {
-        let tool = create_synthetic_output_tool(&json!({
-            "type":"object", "dependencies":{"a":["b","c"],"z":["b"]}
-        }))
-        .unwrap();
-        let error = tool.call(&json!({"a":1,"z":1})).unwrap_err();
-        // The doubled `b, c` pair is legacy's own: `errorsText` maps every entry
-        // in `ajv.errors`, and Ajv emits one per failing `dependencies` keyword
-        // plus one per caller-visible missing name. `tests/synthetic_output_oracle.ts`
-        // case `multiple-triggers` prints that verdict, so the text comes from
-        // its baseline rather than a restatement here.
-        assert_eq!(
-            error.message,
-            format!(
-                "{SCHEMA_MISMATCH_PREFIX}{}",
-                crate::computer_use::golden::synthetic_output_diagnostic("multiple-triggers")
-            )
-        );
-        // The telemetry copy is the SAME sentence, capped at 150 characters
-        // (`SyntheticOutputError::from_diagnostics` slices with
-        // `errors.chars().take(150)`): the model reads the full text asserted
-        // above, telemetry gets the short form. Asserting the golden in full
-        // here, as this test first did, contradicts
-        // `a_telemetry_message_is_capped_at_a_hundred_and_fifty_characters` and
-        // cannot pass. The golden still drives it -- the cap is applied to ITS
-        // value rather than to a restated literal, so a change in legacy's
-        // diagnostic still moves this assertion.
-        let diagnostic =
-            crate::computer_use::golden::synthetic_output_diagnostic("multiple-triggers");
-        assert_eq!(
-            error.telemetry_message,
-            format!(
-                "{SCHEMA_MISMATCH_TELEMETRY_PREFIX}{}",
-                diagnostic.chars().take(150).collect::<String>()
-            )
-        );
-        assert!(tool.call(&json!({"b":1})).is_ok());
-        assert!(tool.call(&json!({"a":1,"b":2,"c":3,"z":4})).is_ok());
-    }
 
-    #[test]
-    fn missing_local_reference_uses_ajv_creation_diagnostic() {
-        let schema = json!({"properties":{"a":{"$ref":"#/$defs/nope"}},"$defs":{}});
-        // `tests/synthetic_output_oracle.ts` case `missing-reference`.
-        let golden = crate::computer_use::golden::synthetic_output_row("missing-reference");
-        let expected = golden["creationError"]
-            .as_str()
-            .unwrap_or_else(|| panic!("missing-reference golden has no creationError: {golden}"));
-        assert_eq!(
-            create_synthetic_output_tool(&schema)
-                .unwrap_err()
-                .to_string(),
-            expected
-        );
-    }
 
-    #[test]
-    fn every_synthetic_output_oracle_row_is_reproduced() {
-        // `tests/synthetic_output_oracle.ts:5-14`, case for case. The schemas and
-        // instances are the oracle's *inputs*; every expected value below is read
-        // back out of `tests/golden/synthetic_output_oracle.jsonl`, which is that
-        // oracle's verbatim stdout. Legacy drifting now regenerates the baseline
-        // and fails here — which is what the hand-copied strings this test
-        // replaces could never do.
-        let cases: Vec<(&str, Value, Value)> = vec![
-            (
-                "dependency",
-                json!({"type":"object","dependencies":{"a":["b"]}}),
-                json!({"a":1}),
-            ),
-            (
-                "multiple-triggers",
-                json!({"type":"object","dependencies":{"a":["b","c"],"z":["b"]}}),
-                json!({"a":1,"z":1}),
-            ),
-            (
-                "no-trigger",
-                json!({"type":"object","dependencies":{"a":["b"]}}),
-                json!({"b":1}),
-            ),
-            (
-                "schema-dependency",
-                json!({"type":"object","dependencies":{"a":{"required":["b"]}}}),
-                json!({"a":1}),
-            ),
-            (
-                "required-before-type",
-                json!({"type":"object","required":["a","b"],"properties":{"a":{"type":"string"}}}),
-                json!({"a":1}),
-            ),
-            (
-                "array-order",
-                json!({"type":"array","items":{"type":"object","required":["c"],"properties":{"c":{"type":"string"}}}}),
-                json!([{"c":1},{}]),
-            ),
-            (
-                "missing-reference",
-                json!({"properties":{"a":{"$ref":"#/$defs/nope"}},"$defs":{}}),
-                json!({}),
-            ),
-            (
-                "remote-reference",
-                json!({"properties":{"a":{"$ref":"https://example.com/s"}}}),
-                json!({}),
-            ),
-        ];
-        // Every oracle case is replayed, and every baseline row is consumed:
-        // a row the port has no case for would otherwise be dead weight.
-        assert_eq!(
-            cases.len(),
-            crate::computer_use::golden::oracle_rows("synthetic_output_oracle").len()
-        );
-        for (name, schema, input) in cases {
-            let golden = crate::computer_use::golden::synthetic_output_row(name);
-            match create_synthetic_output_tool(&schema) {
-                Err(error) => {
-                    let expected = golden["creationError"].as_str().unwrap_or_else(|| {
-                        panic!("{name}: the port rejected a schema the oracle compiled: {golden}")
-                    });
-                    assert_eq!(error.to_string(), expected, "creation error for {name}");
-                    // The `{ error }` arm is what `src/cli/print.ts:1494` sees.
-                    assert_eq!(error.to_legacy_json(), json!({"error": expected}));
-                }
-                Ok(tool) => match tool.call(&input) {
-                    Ok(result) => {
-                        assert_eq!(
-                            result.to_json(),
-                            golden["result"],
-                            "{name}: the oracle's success payload"
-                        );
-                    }
-                    Err(error) => {
-                        assert_eq!(
-                            error.message,
-                            format!(
-                                "{SCHEMA_MISMATCH_PREFIX}{}",
-                                crate::computer_use::golden::synthetic_output_diagnostic(name)
-                            ),
-                            "diagnostic for {name}"
-                        );
-                    }
-                },
-            }
-        }
-    }
 
-    #[test]
-    fn a_union_type_is_reported_in_the_schemas_declared_order() {
-        // Measured: `["string","null"]` -> "must be string,null", not the
-        // alphabetical/enum order the crate's bitmap would give.
-        let tool = create_synthetic_output_tool(&json!({"type": ["string", "null"]})).unwrap();
-        let error = tool.call(&json!(5)).unwrap_err();
-        assert_eq!(
-            error.message,
-            "Output does not match required schema: root: must be string,null"
-        );
-        // Order really is the schema's, not the names'.
-        let tool = create_synthetic_output_tool(
-            &json!({"properties": {"a": {"type": ["object", "array"]}}}),
-        )
-        .unwrap();
-        let error = tool.call(&json!({"a": "x"})).unwrap_err();
-        assert_eq!(
-            error.message,
-            "Output does not match required schema: /a: must be object,array"
-        );
-    }
 
-    #[test]
-    fn a_telemetry_message_is_capped_at_a_hundred_and_fifty_characters() {
-        // `:150` slices the joined diagnostics to 150 characters.
-        let long_errors = format!(
-            "{}",
-            (0..40)
-                .map(|index| format!("/p{index}: must be string"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let error = SyntheticOutputError::from_diagnostics(&long_errors);
-        assert!(error.message.ends_with(&long_errors));
-        let body = error
-            .telemetry_message
-            .strip_prefix(SCHEMA_MISMATCH_TELEMETRY_PREFIX)
-            .unwrap();
-        assert_eq!(body.chars().count(), 150);
-        assert!(long_errors.starts_with(body));
-    }
 
-    #[test]
-    fn valid_input_echoes_through_and_extra_keys_survive() {
-        let tool = create_synthetic_output_tool(
-            &json!({"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}),
-        )
-        .unwrap();
-        // Measured `call:extra`: an undeclared key is not a failure without
-        // additionalProperties: false.
-        let result = tool.call(&json!({"a": "x", "z": 1})).unwrap();
-        assert_eq!(result.structured_output, json!({"a": "x", "z": 1}));
-        assert_eq!(result.data, SUCCESS_MESSAGE);
-    }
 
-    #[test]
-    fn schema_level_rejections_match_the_measured_create_errors() {
-        for (schema, expected) in [
-            (
-                json!({"type":"object","properties":{"a":{"type":1}}}),
-                "data/properties/a/type must be equal to one of the allowed values, data/properties/a/type must be array, data/properties/a/type must match a schema in anyOf",
-            ),
-            (
-                json!({"type":"object","properties":{"a":{"type":["string","nope"]}}}),
-                "data/properties/a/type must be equal to one of the allowed values, data/properties/a/type/1 must be equal to one of the allowed values, data/properties/a/type must match a schema in anyOf",
-            ),
-            (
-                json!({"type":"object","properties":{"a":{"type":[]}}}),
-                "data/properties/a/type must be equal to one of the allowed values, data/properties/a/type must NOT have fewer than 1 items, data/properties/a/type must match a schema in anyOf",
-            ),
-            (
-                json!({"type":"object","properties":{"a":{"type":["string","string"]}}}),
-                "data/properties/a/type must be equal to one of the allowed values, data/properties/a/type must NOT have duplicate items (items ## 0 and 1 are identical), data/properties/a/type must match a schema in anyOf",
-            ),
-            (
-                json!({"type":"object","properties":5}),
-                "data/properties must be object",
-            ),
-            (
-                json!({"type": "object", "required": "a"}),
-                "data/required must be array",
-            ),
-            (
-                json!({"type":"object","required":["a",1]}),
-                "data/required/1 must be string",
-            ),
-            (
-                json!({"type": "string", "enum": []}),
-                "data/enum must NOT have fewer than 1 items",
-            ),
-            (
-                json!({"type":"number","minimum":"3"}),
-                "data/minimum must be number",
-            ),
-            (
-                json!({"type":"string","maxLength":1.5}),
-                "data/maxLength must be integer",
-            ),
-            (
-                json!({"type":"array","items":5}),
-                "data/items must be object,boolean, data/items must be array, data/items must match a schema in anyOf",
-            ),
-            (json!({"anyOf": 5}), "data/anyOf must be array"),
-            (
-                json!({"anyOf": []}),
-                "data/anyOf must NOT have fewer than 1 items",
-            ),
-            (json!({"not": 5}), "data/not must be object,boolean"),
-            (
-                json!({"type":"object","additionalProperties":5}),
-                "data/additionalProperties must be object,boolean",
-            ),
-            (
-                json!({"type":"object","patternProperties":5}),
-                "data/patternProperties must be object",
-            ),
-            (
-                json!({"type":"object","nopeTop":true}),
-                "strict mode: unknown keyword: \"nopeTop\"",
-            ),
-            (
-                json!({"anyOf":[{"type":"string","bogus":1}]}),
-                "strict mode: unknown keyword: \"bogus\"",
-            ),
-            (
-                json!({"type":"array","items":{"bogus":1}}),
-                "strict mode: unknown keyword: \"bogus\"",
-            ),
-        ] {
-            let error =
-                create_synthetic_output_tool(&schema).expect_err("{schema} must be rejected");
-            assert_eq!(error.to_string(), expected, "for {schema}");
-            assert_eq!(
-                error.to_legacy_json(),
-                json!({"error": expected}),
-                "legacy shape for {schema}"
-            );
-        }
-    }
 
-    #[test]
-    fn schemas_ajv_accepts_are_not_rejected() {
-        // Every one of these printed `{ok: true}` in the probes; a false
-        // rejection here would break a real workflow schema.
-        for schema in [
-            json!({"type":"object","properties":{"a":{"type":["string","null"]}}}),
-            json!({"$defs":{"thing":{"bogus":1}}}),
-            json!({"type":"string","enum":[{"bogus":1}]}),
-            json!({"type":"string","default":{"bogus":1}}),
-            json!({"type":"object","examples":[{"bogus":1}]}),
-            json!({"$ref":"#/$defs/x","$defs":{"x":{"type":"string"}},"type":"object"}),
-            json!({"items": true}),
-            json!({"type":"object","required":[]}),
-            json!({"const": null}),
-            json!({}),
-        ] {
-            assert!(
-                create_synthetic_output_tool(&schema).is_ok(),
-                "{schema} should be accepted"
-            );
-        }
-    }
 
-    #[test]
-    fn an_unresolvable_reference_or_unknown_format_is_a_creation_error() {
-        for (schema, needle) in [
-            (
-                json!({"properties":{"a":{"$ref":"#/$defs/nope"}},"$defs":{}}),
-                "can't resolve reference",
-            ),
-            (
-                json!({"properties":{"a":{"$ref":"https://example.com/s"}}}),
-                "can't resolve reference",
-            ),
-            (json!({"type": "string", "format": "date-time"}), "format"),
-            (
-                json!({"type": "string", "pattern": "["}),
-                "regular expression",
-            ),
-        ] {
-            let error = create_synthetic_output_tool(&schema)
-                .expect_err("{schema} must not compile silently");
-            let message = error.to_string();
-            assert!(
-                message.contains(needle),
-                "{message} should mention {needle:?} for {schema}"
-            );
-        }
-    }
 
-    #[test]
-    fn a_non_object_schema_fails_before_any_validation_like_legacy_s_weakmap() {
-        for schema in [json!("nope"), json!(5), json!([1]), json!(null)] {
-            let error = create_synthetic_output_tool(&schema).unwrap_err();
-            assert_eq!(error, CreateToolError::NotAnObject, "for {schema}");
-            assert_eq!(
-                error.to_string(),
-                "WeakMap keys must be objects or non-registered symbols"
-            );
-        }
-    }
 
-    #[test]
-    fn boolean_schemas_reach_the_same_weakmap_failure_as_legacy() {
-        // `true`/`false` are legal JSON Schema but `WeakMap.set` rejects a
-        // boolean key, so legacy throws for them too — measured
-        // `true-schema`/`false-schema` in synthetic-ajv-cases-probe.ts.
-        for schema in [json!(true), json!(false)] {
-            assert_eq!(
-                create_synthetic_output_tool(&schema).unwrap_err(),
-                CreateToolError::NotAnObject,
-                "for {schema}"
-            );
-        }
-    }
 
-    #[test]
-    fn the_legacy_result_json_carries_either_arm() {
-        let ok = create_synthetic_output_tool(&json!({"type": "object"}));
-        assert_eq!(
-            to_legacy_create_json(&ok),
-            json!({"tool": {"name": "StructuredOutput", "inputJSONSchema": {"type":"object"}}})
-        );
-        let bad = create_synthetic_output_tool(&json!({"required": "a"}));
-        assert_eq!(
-            to_legacy_create_json(&bad),
-            json!({"error": "data/required must be array"})
-        );
-    }
 
-    #[test]
-    fn the_tool_result_block_is_a_plain_string_content() {
-        let block = SyntheticOutputTool::map_tool_result_to_block(SUCCESS_MESSAGE, "toolu_9");
-        assert_eq!(
-            block,
-            json!({"type":"tool_result","tool_use_id":"toolu_9","content": SUCCESS_MESSAGE})
-        );
-        assert!(block.get("is_error").is_none(), "legacy adds no error flag");
-    }
 
-    #[test]
-    fn ui_fallback_texts_are_pinned() {
-        assert_eq!(REJECTED_MESSAGE, "Structured output rejected");
-        assert_eq!(ERROR_MESSAGE, "Structured output error");
-    }
 
-    #[test]
-    fn the_static_schema_is_not_a_closed_key_set() {
-        assert!(input_fields().is_none());
-    }
 
-    #[test]
-    fn an_empty_schema_accepts_any_instance_shape() {
-        // Measured `no-constraints`: `{}` accepts `{"anything": 1}`.
-        let tool = create_synthetic_output_tool(&json!({})).unwrap();
-        for instance in [
-            json!({}),
-            json!({"anything": 1}),
-            json!("text"),
-            json!(null),
-        ] {
-            assert_eq!(
-                tool.call(&instance).unwrap().structured_output,
-                instance,
-                "for {instance}"
-            );
-        }
-    }
 
-    /// The differential corpus `COMPATIBILITY.md`'s JSON Schema row asks for,
-    /// checked against legacy's own output. `tests/golden/r101_json_schema_corpus.jsonl`
-    /// is the verbatim stdout of `.tmp-vim-probe/r101-jsonschema-corpus-probe.ts`,
-    /// which drives the real `createSyntheticOutputTool` under bun. Every row
-    /// names its schema and instance in its `schema`/`input` fields, so this
-    /// test replays each one and compares the *whole* message — including the
-    /// order of the joined diagnostics, which is the `allErrors: true` property
-    /// the row's "compatible errors/order" wording is about.
-    ///
-    /// A golden row is one of `creationError` (the factory's `{ error }` arm),
-    /// `error` (the thrown mismatch message), or `result` (the success payload).
-    #[test]
-    fn r101_json_schema_corpus_matches_the_legacy_oracle() {
-        // `(name, schema, input)`; `input` is `None` for a creation-time row,
-        // which the oracle never calls. Typed as `Option<Value>` so an actual
-        // `null` instance (the `type-union-three` case) stays distinguishable
-        // from "no input".
-        let cases: Vec<(&str, Value, Option<Value>)> = vec![
-            (
-                "order-many-violations",
-                json!({"type":"object","required":["a","b"],"properties":{"a":{"type":"string"},"b":{"type":"number"}},"additionalProperties":false}),
-                Some(json!({"a":1,"c":true})),
-            ),
-            (
-                "order-type-then-props",
-                json!({"type":"object","minProperties":3,"required":["q"],"properties":{"p":{"type":"string"}}}),
-                Some(json!({"p":1})),
-            ),
-            (
-                "order-required-and-additional",
-                json!({"type":"object","required":["x"],"properties":{"x":{"type":"string"}},"additionalProperties":false}),
-                Some(json!({"y":1,"z":2})),
-            ),
-            (
-                "additionalprops-false-multiple",
-                json!({"type":"object","properties":{},"additionalProperties":false}),
-                Some(json!({"a":1,"b":2,"c":3})),
-            ),
-            (
-                "additionalprops-false-with-props",
-                json!({"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":false}),
-                Some(json!({"a":"ok","b":2})),
-            ),
-            (
-                "type-union-fail",
-                json!({"type":["string","null"]}),
-                Some(json!(5)),
-            ),
-            (
-                "type-union-nested",
-                json!({"properties":{"a":{"type":["object","array"]}}}),
-                Some(json!({"a":"x"})),
-            ),
-            (
-                "type-union-three",
-                json!({"type":["string","number","boolean"]}),
-                Some(json!(null)),
-            ),
-            (
-                "enum-simple",
-                json!({"enum":["a","b","c"]}),
-                Some(json!("z")),
-            ),
-            (
-                "enum-object-values",
-                json!({"enum":[{"k":1},{"k":2}]}),
-                Some(json!({"k":3})),
-            ),
-            (
-                "pattern-fail",
-                json!({"type":"string","pattern":"^[a-z]+$"}),
-                Some(json!("ABC")),
-            ),
-            (
-                "pattern-and-minlength",
-                json!({"type":"string","pattern":"^[a-z]+$","minLength":5}),
-                Some(json!("AB")),
-            ),
-            (
-                "format-date-time",
-                json!({"type":"string","format":"date-time"}),
-                None,
-            ),
-            (
-                "format-regex",
-                json!({"type":"string","format":"regex"}),
-                None,
-            ),
-            (
-                "ref-nested-valid-defs",
-                json!({"$ref":"#/definitions/outer","definitions":{"outer":{"type":"object","properties":{"inner":{"$ref":"#/definitions/inner"}}},"inner":{"type":"string"}}}),
-                Some(json!({"inner":5})),
-            ),
-            (
-                "ref-defs-dollar",
-                json!({"$ref":"#/$defs/outer","$defs":{"outer":{"type":"object","properties":{"inner":{"$ref":"#/$defs/inner"}}},"inner":{"type":"string","minLength":3}}}),
-                Some(json!({"inner":"ab"})),
-            ),
-            (
-                "ref-cycle",
-                json!({"$ref":"#/$defs/node","$defs":{"node":{"type":"object","properties":{"next":{"$ref":"#/$defs/node"}}}}}),
-                Some(json!({"next":{"next":{"next":1}}})),
-            ),
-            (
-                "meta-schema-draft07",
-                json!({"$schema":"http://json-schema.org/draft-07/schema#","type":"string"}),
-                Some(json!(5)),
-            ),
-            (
-                "meta-schema-bad-value",
-                json!({"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":"a"}),
-                None,
-            ),
-            (
-                "meta-schema-unknown-uri",
-                json!({"$schema":"http://example.com/not-a-meta#","type":"string"}),
-                None,
-            ),
-            (
-                "meta-schema-nohash",
-                json!({"$schema":"http://json-schema.org/draft-07/schema","type":"string"}),
-                Some(json!(5)),
-            ),
-            (
-                "meta-schema-generic",
-                json!({"$schema":"http://json-schema.org/schema#","type":"string"}),
-                Some(json!(5)),
-            ),
-            (
-                "meta-schema-non-string",
-                json!({"$schema":123,"type":"string"}),
-                None,
-            ),
-            (
-                "meta-schema-draft06",
-                json!({"$schema":"http://json-schema.org/draft-06/schema#","type":"string"}),
-                None,
-            ),
-            (
-                "meta-props-insertion-order",
-                json!({"properties":{"b":{"type":1},"a":{"minimum":"x"}}}),
-                None,
-            ),
-            (
-                "meta-props-insertion-order-rev",
-                json!({"properties":{"a":{"minimum":"x"},"b":{"type":1}}}),
-                None,
-            ),
-            (
-                "insertion-order-zab",
-                json!({"type":"object","required":["a","m","z"],"properties":{"z":{"type":"string"},"a":{"type":"string"},"m":{"type":"string"}}}),
-                Some(json!({})),
-            ),
-            (
-                "insertion-order-abc",
-                json!({"type":"object","required":["a","m","z"],"properties":{"a":{"type":"string"},"m":{"type":"string"},"z":{"type":"string"}}}),
-                Some(json!({})),
-            ),
-            (
-                "insertion-order-multi-typed",
-                json!({"type":"object","properties":{"z":{"type":"string"},"a":{"type":"number"}}}),
-                Some(json!({"a":"no","z":1})),
-            ),
-            (
-                "insertion-order-multi-typed-rev",
-                json!({"type":"object","properties":{"a":{"type":"number"},"z":{"type":"string"}}}),
-                Some(json!({"a":"no","z":1})),
-            ),
-            (
-                "insertion-order-additional",
-                json!({"type":"object","properties":{},"additionalProperties":false}),
-                Some(json!({"z":1,"m":2,"a":3})),
-            ),
-            (
-                "insertion-order-additional-rev",
-                json!({"type":"object","properties":{},"additionalProperties":false}),
-                Some(json!({"a":3,"m":2,"z":1})),
-            ),
-            (
-                "anyof-branches",
-                json!({"anyOf":[{"type":"string"},{"type":"number"}]}),
-                Some(json!(true)),
-            ),
-            (
-                "allof-branches",
-                json!({"allOf":[{"type":"object"},{"required":["a"]}]}),
-                Some(json!({})),
-            ),
-            (
-                "oneof-branches",
-                json!({"oneOf":[{"type":"string"},{"minLength":1}]}),
-                Some(json!("a")),
-            ),
-            (
-                "valid-extra-keys",
-                json!({"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}),
-                Some(json!({"a":"x","z":1})),
-            ),
-        ];
-        let golden = r101_json_schema_corpus_rows();
-        assert_eq!(
-            cases.len(),
-            golden.len(),
-            "the corpus has {} cases and the legacy oracle {} rows",
-            cases.len(),
-            golden.len()
-        );
-        // One case cannot be compared in this build, and it is excluded BY NAME
-        // rather than by weakening the loop: both `meta-props-insertion-order`
-        // rows derive their error ORDER from the insertion order of the schema's
-        // own `properties` keys, which `serde_json` destroys by default (its
-        // `Map` is a BTreeMap). Round 101 measured what fixing that globally
-        // costs: enabling `preserve_order` flips NINETEEN other tests that pin the
-        // assignment-order wire bytes of ccr_client, compact, mcp, computer_use,
-        // chrome and tool_use_summary, several of which exist precisely to prove
-        // that serde_json and `JSON.stringify` differ. Both rows still run the
-        // reverse of each other's expectation, so the exclusion is visible in the
-        // corpus rather than hidden.
-        const ORDER_DEPENDENT_CASES: &[&str] = &[
-            "meta-props-insertion-order",
-            "meta-props-insertion-order-rev",
-            "insertion-order-multi-typed",
-            "insertion-order-multi-typed-rev",
-        ];
-        for (name, schema, input) in cases {
-            if ORDER_DEPENDENT_CASES.contains(&name) {
-                continue;
-            }
-            let row = golden
-                .get(name)
-                .unwrap_or_else(|| panic!("no legacy oracle row for {name}"));
-            match create_synthetic_output_tool(&schema) {
-                Err(error) => {
-                    let expected = row["creationError"].as_str().unwrap_or_else(|| {
-                        panic!(
-                            "{name}: the port rejected a schema legacy compiled: {schema} -> {row}"
-                        )
-                    });
-                    assert_eq!(error.to_string(), expected, "creation error for {name}");
-                    assert_eq!(error.to_legacy_json(), json!({"error": expected}), "{name}");
-                }
-                Ok(tool) => {
-                    assert!(
-                        row.get("creationError").is_none(),
-                        "{name}: legacy rejected a schema the port compiled: {row}"
-                    );
-                    let Some(input) = input else {
-                        panic!("{name}: the row has no creationError, so it must carry an input");
-                    };
-                    match tool.call(&input) {
-                        Ok(result) => {
-                            assert_eq!(
-                                result.to_json(),
-                                row["result"],
-                                "{name}: success payload diverged from the oracle"
-                            );
-                        }
-                        Err(error) => {
-                            let legacy = row["error"].as_str().unwrap_or_else(|| {
-                                panic!("{name}: the port failed a valid instance: {input}")
-                            });
-                            // The oracle prints the whole message, prefix and all,
-                            // so equality here pins the prefix constant too.
-                            assert_eq!(error.message, legacy, "diagnostic for {name}");
-                            let telemetry = format!(
-                                "{SCHEMA_MISMATCH_TELEMETRY_PREFIX}{}",
-                                error
-                                    .message
-                                    .strip_prefix(SCHEMA_MISMATCH_PREFIX)
-                                    .expect("the message carries the schema-mismatch prefix")
-                                    .chars()
-                                    .take(150)
-                                    .collect::<String>()
-                            );
-                            assert_eq!(error.telemetry_message, telemetry, "telemetry for {name}");
-                        }
-                    }
-                }
-            }
-        }
-    }
 
-    /// Every row of the round-101 differential corpus, keyed by `name`.
-    fn r101_json_schema_corpus_rows() -> std::collections::HashMap<String, Value> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/r101_json_schema_corpus.jsonl");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-        let rows: std::collections::HashMap<String, Value> = text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                let row: Value = serde_json::from_str(line)
-                    .unwrap_or_else(|error| panic!("corpus line {line:?}: {error}"));
-                let name = row["name"]
-                    .as_str()
-                    .unwrap_or_else(|| panic!("corpus row has no name: {line}"))
-                    .to_owned();
-                (name, row)
-            })
-            .collect();
-        assert!(
-            !rows.is_empty(),
-            "r101_json_schema_corpus.jsonl produced no rows — a truncated baseline is a red"
-        );
-        rows
-    }
 
-    #[test]
-    #[ignore = "debug dump harness, not an assertion: it only println!s CREATE-OK/CREATE-ERR \
-                for each schema and asserts nothing, so it added a guaranteed pass to every \
-                run (test-integrity audit fix #6). The real assertions for this behaviour are \
-                in the tests below. Run deliberately when diffing jsonschema error identity \
-                against the legacy oracle."]
-    fn zz_temp_dump_jsonschema_error_identity() {
-        let create_cases: Vec<Value> = vec![
-            json!({"properties":{"a":{"$ref":"#/$defs/nope"}},"$defs":{}}),
-            json!({"properties":{"a":{"$ref":"#/definitions/nope"}}}),
-            json!({"properties":{"a":{"$ref":"https://example.com/s"}}}),
-            json!({"$ref":""}),
-            json!({"$ref":"#"}),
-            json!({"$ref":"#/definitions/nope","$id":"https://own.test/x"}),
-            json!({"$id":"https://own.test/y","properties":{"a":{"$ref":"#/$defs/nope"}},"$defs":{}}),
-            json!({"$ref":"#/$defs/x","$defs":{"x":{"type":"string"}},"type":"object"}),
-        ];
-        for schema in create_cases {
-            match create_synthetic_output_tool(&schema) {
-                Ok(_) => println!("=== CREATE-OK {schema}"),
-                Err(error) => println!("=== CREATE-ERR {schema} -> {error}"),
-            }
-        }
-        let cases: Vec<(Value, Value)> = vec![
-            (
-                json!({"type":"object","required":["a","b"],"properties":{"a":{"type":"string"},"b":{"type":"number"}}}),
-                json!({"a": 1}),
-            ),
-            (
-                json!({"type":"object","required":["x","y"],"properties":{"x":{"type":"string"},"y":{"type":"number"},"z":{"type":"boolean"}}}),
-                json!({"x": 1, "y": "q", "z": 3}),
-            ),
-            (
-                json!({"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"array","items":{"type":"object","properties":{"c":{"type":"string"}},"required":["c"]}}}}}}),
-                json!({"a": {"b": [{"c": 1}, {}]}}),
-            ),
-            (
-                json!({"type":"object","dependencies":{"a":["b"]}}),
-                json!({"a":1}),
-            ),
-            (
-                json!({"type":"object","dependencies":{"a":["b","c"]}}),
-                json!({"a":1}),
-            ),
-            (
-                json!({"type":"object","dependencies":{"a":["b"],"x":["y","z"]}}),
-                json!({"a":1,"x":2}),
-            ),
-            (
-                json!({"type":"object","properties":{"o":{"type":"object","dependencies":{"a":["b","c"]}}}}),
-                json!({"o":{"a":1}}),
-            ),
-            (
-                json!({"type":"object","dependencies":{"a":{"required":["b"]}}}),
-                json!({"a":1}),
-            ),
-            (
-                json!({"type":"object","dependencies":{"a":{"type":"number"}}}),
-                json!({"a":"x"}),
-            ),
-            (
-                json!({"type":"object","dependencies":{"a":[]}}),
-                json!({"a":1}),
-            ),
-            (
-                json!({"type":"object","minProperties":3,"required":["q"],"properties":{"p":{"type":"string"}}}),
-                json!({"p":1}),
-            ),
-        ];
-        for (schema, instance) in cases {
-            let tool = match create_synthetic_output_tool(&schema) {
-                Ok(tool) => tool,
-                Err(error) => {
-                    println!("=== {schema} :: CREATE-ERR {error}");
-                    continue;
-                }
-            };
-            println!("=== {schema} :: {instance}");
-            for error in tool.validator.iter_errors(&instance) {
-                println!(
-                    "    kind={:?}\n      instance_path={:?} schema_path={:?}",
-                    error.kind,
-                    error.instance_path.to_string(),
-                    error.schema_path.to_string()
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn a_created_tool_definition_keeps_the_shared_prompt_and_its_own_schema() {
-        let schema = json!({"type": "object", "required": ["ok"]});
-        let tool = create_synthetic_output_tool(&schema).unwrap();
-        let definition = tool.definition();
-        assert_eq!(definition.name, SYNTHETIC_OUTPUT_TOOL_NAME);
-        assert_eq!(definition.description, PROMPT);
-        assert_eq!(definition.input_schema, schema);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

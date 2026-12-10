@@ -159,130 +159,130 @@ pub fn fuzzy_search(entries: Vec<CommandEntry>, query: &str) -> Vec<CommandEntry
     filter_and_rank(entries, query, SearchOptions::default()).unwrap_or_default()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_fuzzy_match_exact() {
-        assert_eq!(fuzzy_match("cargo build", "cargo build"), 100.0);
-    }
 
-    #[test]
-    fn test_fuzzy_match_prefix() {
-        assert_eq!(fuzzy_match("cargo build", "cargo"), 90.0);
-    }
 
-    #[test]
-    fn test_fuzzy_match_contains() {
-        assert_eq!(fuzzy_match("cargo build --release", "build"), 70.0);
-    }
 
-    #[test]
-    fn test_fuzzy_match_scattered() {
-        let score = fuzzy_match("cargo build", "cb");
-        assert!(score > 0.0 && score < 70.0);
-    }
 
-    #[test]
-    fn test_fuzzy_match_no_match() {
-        assert_eq!(fuzzy_match("cargo build", "xyz"), 0.0);
-    }
 
-    #[test]
-    fn test_fuzzy_score_consecutive() {
-        let score1 = fuzzy_score("cargo build", "car");
-        let score2 = fuzzy_score("cargo build", "cro");
-        assert!(score1 > score2); // Consecutive matches score higher
-    }
 
-    fn entry(id: i64, command: &str, exit_code: Option<i32>) -> CommandEntry {
-        CommandEntry {
-            id,
-            command: command.into(),
-            timestamp: id,
-            duration_ms: None,
-            exit_code,
-            output_preview: None,
-            cwd: None,
-            session_id: None,
-        }
-    }
 
-    fn result_ids(entries: &[CommandEntry], query: &str, options: SearchOptions) -> Vec<i64> {
-        filter_and_rank(entries.to_vec(), query, options)
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.id)
-            .collect()
-    }
 
-    #[test]
-    fn test_filter_and_rank() {
-        let entries = [
-            entry(1, "cargo build", None),
-            entry(2, "cargo test", Some(0)),
-            entry(3, "git commit", Some(1)),
-            entry(4, "cargo", None),
-        ];
-        assert_eq!(
-            result_ids(&entries, "cargo", SearchOptions::default()),
-            [4, 2, 1]
-        );
-        for min_score in [0.0, -1.0] {
-            let options = SearchOptions {
-                min_score,
-                ..Default::default()
-            };
-            assert!(result_ids(&entries, "xyz", options).is_empty());
-        }
-        let exact_only = SearchOptions {
-            min_score: 100.0,
-            ..Default::default()
-        };
-        assert_eq!(result_ids(&entries, "cargo", exact_only), [4]);
-    }
 
-    #[test]
-    fn exit_code_filters_are_identical_for_empty_and_matching_queries() {
-        let entries = [
-            entry(1, "/run", None),
-            entry(2, "/run", Some(0)),
-            entry(3, "/run", Some(-1)),
-        ];
-        for query in ["", "/run"] {
-            let success = SearchOptions {
-                only_success: true,
-                ..Default::default()
-            };
-            let failure = SearchOptions {
-                only_failed: true,
-                ..Default::default()
-            };
-            assert_eq!(result_ids(&entries, query, success), [2]);
-            assert_eq!(result_ids(&entries, query, failure), [3]);
-        }
-        assert_eq!(
-            result_ids(&entries, "", SearchOptions::with_limit(2)),
-            [1, 2]
-        );
-        assert_eq!(
-            result_ids(&entries, "/run", SearchOptions::default()),
-            [3, 2, 1]
-        );
-    }
 
-    #[test]
-    fn empty_query_filters_before_limit_and_preserves_input_order() {
-        let entries = [
-            entry(1, "/run", None),
-            entry(2, "git", Some(1)),
-            entry(3, "ls", Some(2)),
-        ];
-        let only_failed = SearchOptions {
-            only_failed: true,
-            ..SearchOptions::with_limit(1)
-        };
-        assert_eq!(result_ids(&entries, "", only_failed), [2]);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

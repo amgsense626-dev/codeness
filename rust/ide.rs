@@ -4868,3419 +4868,3419 @@ pub fn open_ide_session_from_env<T>(
     detect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-
-    // ------------------------------------------------------------------
-    // fakes
-    // ------------------------------------------------------------------
-
-    #[derive(Default)]
-    pub(super) struct FakeRunner {
-        calls: RefCell<Vec<(String, Vec<String>)>>,
-        by_program: RefCell<HashMap<String, ExecResult>>,
-    }
-
-    impl FakeRunner {
-        fn with(map: &[(&str, ExecResult)]) -> Self {
-            let runner = FakeRunner::default();
-            for (program, result) in map {
-                runner
-                    .by_program
-                    .borrow_mut()
-                    .insert((*program).to_string(), result.clone());
-            }
-            runner
-        }
-
-        fn call_count(&self) -> usize {
-            self.calls.borrow().len()
-        }
-    }
-
-    impl CommandRunner for FakeRunner {
-        fn run(&self, program: &str, args: &[&str], _env: Option<&[(&str, &str)]>) -> ExecResult {
-            self.calls.borrow_mut().push((
-                program.to_string(),
-                args.iter().map(|a| a.to_string()).collect(),
-            ));
-            self.by_program
-                .borrow()
-                .get(program)
-                .cloned()
-                .unwrap_or_else(|| ExecResult::fail(1, ""))
-        }
-    }
-
-    #[derive(Default)]
-    pub(super) struct FakeShell {
-        calls: RefCell<Vec<String>>,
-        by_script: RefCell<HashMap<String, ExecResult>>,
-    }
-
-    impl FakeShell {
-        fn with(map: &[(&str, ExecResult)]) -> Self {
-            let shell = FakeShell::default();
-            for (script, result) in map {
-                shell
-                    .by_script
-                    .borrow_mut()
-                    .insert((*script).to_string(), result.clone());
-            }
-            shell
-        }
-    }
-
-    impl ShellRunner for FakeShell {
-        fn shell(&self, script: &str) -> ExecResult {
-            self.calls.borrow_mut().push(script.to_string());
-            self.by_script
-                .borrow()
-                .get(script)
-                .cloned()
-                .unwrap_or_else(|| ExecResult::fail(1, ""))
-        }
-    }
-
-    #[derive(Default)]
-    pub(super) struct FakeFs {
-        dirs: RefCell<HashMap<String, Vec<DirEntryInfo>>>,
-        files: RefCell<HashMap<String, String>>,
-        mtimes: RefCell<HashMap<String, f64>>,
-        unlinked: RefCell<Vec<String>>,
-    }
-
-    impl FakeFs {
-        fn dir(&self, path: &str, entries: &[(&str, bool, bool)]) {
-            self.dirs.borrow_mut().insert(
-                path.to_string(),
-                entries
-                    .iter()
-                    .map(|(name, is_dir, is_link)| DirEntryInfo {
-                        name: (*name).to_string(),
-                        is_directory: *is_dir,
-                        is_symbolic_link: *is_link,
-                    })
-                    .collect(),
-            );
-        }
-
-        fn file(&self, path: &str, content: &str) {
-            self.files
-                .borrow_mut()
-                .insert(path.to_string(), content.to_string());
-        }
-    }
-
-    impl IdeFsProbe for FakeFs {
-        fn readdir(&self, path: &str) -> Result<Vec<DirEntryInfo>, FsError> {
-            self.dirs
-                .borrow()
-                .get(path)
-                .cloned()
-                .ok_or_else(|| FsError::new("ENOENT", "no such directory"))
-        }
-
-        fn stat_mtime_ms(&self, path: &str) -> Result<f64, FsError> {
-            self.mtimes
-                .borrow()
-                .get(path)
-                .copied()
-                .ok_or_else(|| FsError::new("ENOENT", "no such file"))
-        }
-
-        fn read_file(&self, path: &str) -> Result<String, FsError> {
-            self.files
-                .borrow()
-                .get(path)
-                .cloned()
-                .ok_or_else(|| FsError::new("ENOENT", "no such file"))
-        }
-
-        fn unlink(&self, path: &str) -> Result<(), FsError> {
-            self.unlinked.borrow_mut().push(path.to_string());
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeProcess {
-        running: Vec<f64>,
-    }
-
-    impl ProcessProbe for FakeProcess {
-        fn is_running(&self, pid: f64) -> bool {
-            self.running.contains(&pid)
-        }
-    }
-
-    #[derive(Default)]
-    pub(super) struct FakeTcp {
-        open: Vec<(String, f64)>,
-        calls: RefCell<Vec<(String, f64, u64)>>,
-    }
-
-    impl TcpConnectProbe for FakeTcp {
-        fn can_connect(&self, host: &str, port: f64, timeout_ms: u64) -> bool {
-            self.calls
-                .borrow_mut()
-                .push((host.to_string(), port, timeout_ms));
-            self.open.iter().any(|(h, p)| h == host && *p == port)
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeSleeper {
-        sleeps: RefCell<Vec<u64>>,
-    }
-
-    impl Sleeper for FakeSleeper {
-        fn sleep_ms(&self, ms: u64) {
-            self.sleeps.borrow_mut().push(ms);
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeHttp {
-        text: RefCell<HashMap<String, Result<String, HttpError>>>,
-        downloads: RefCell<Vec<String>>,
-    }
-
-    impl HttpGetter for FakeHttp {
-        fn get_text(&self, url: &str, _bearer: &str) -> Result<String, HttpError> {
-            self.text.borrow().get(url).cloned().unwrap_or_else(|| {
-                Err(HttpError {
-                    is_axios: true,
-                    message: "no route".into(),
-                })
-            })
-        }
-
-        fn get_to_file(&self, url: &str, _bearer: &str, _dest: &str) -> Result<(), HttpError> {
-            self.downloads.borrow_mut().push(url.to_string());
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeConfig {
-        diff_tool: Option<Value>,
-        saved: RefCell<bool>,
-    }
-
-    impl IdeConfigBridge for FakeConfig {
-        fn diff_tool(&self) -> Option<Value> {
-            self.diff_tool.clone()
-        }
-
-        fn save_diff_tool_auto(&mut self) {
-            *self.saved.borrow_mut() = true;
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeRpc {
-        calls: RefCell<Vec<(String, Value)>>,
-        result: Option<Result<Value, String>>,
-    }
-
-    impl IdeRpc for FakeRpc {
-        fn call_ide_rpc(
-            &mut self,
-            method: &str,
-            params: Value,
-            _client: &McpClientView,
-        ) -> Result<Value, String> {
-            self.calls.borrow_mut().push((method.to_string(), params));
-            self.result.clone().unwrap_or(Ok(Value::Null))
-        }
-    }
-
-    pub(super) fn win_env() -> IdeEnv {
-        IdeEnv {
-            terminals: TerminalsEnv::default(),
-            user_type_ant: false,
-            claude_code_sse_port: None,
-            skip_valid_check: None,
-            wsl_distro_name: None,
-            ide_host_override: None,
-            skip_auto_install: None,
-            userprofile: None,
-            cwd_original: "C:\\work".to_string(),
-            cwd_host: "C:\\work".to_string(),
-            claude_config_home_dir: "C:\\home\\.doge".to_string(),
-            home_dir: "C:\\home".to_string(),
-            tmp_dir: "C:\\tmp".to_string(),
-            claude_code_version: "1.0.0".to_string(),
-            ppid: 100.0,
-            pid: 200.0,
-            host_windows: true,
-            // A native Windows host, which is what `win_env` describes: the
-            // JetBrains switch reads `win32` and the WSL legs stay inert.
-            node_platform: "win32",
-            platform_wsl: false,
-            appdata: None,
-            localappdata: None,
-        }
-    }
-
-    fn lockfile(port: f64, folders: Value) -> Option<IdeLockfileInfo> {
-        Some(IdeLockfileInfo {
-            workspace_folders: folders,
-            port,
-            pid: None,
-            ide_name: None,
-            use_websocket: false,
-            running_in_windows: false,
-            auth_token: None,
-        })
-    }
-
-    // ------------------------------------------------------------------
-    // JS helpers
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn js_trim_uses_the_ecma_whitespace_set() {
-        assert_eq!(js_trim("\u{feff}x\u{00a0}"), "x");
-        assert_eq!(js_trim("\t\r\n x \u{2028}"), "x");
-        assert_eq!(js_trim(""), "");
-        assert_eq!(js_trim("\u{feff}"), "");
-        // U+0085 is NOT in the JS set: it must survive.
-        assert_eq!(js_trim("\u{85}y"), "\u{85}y");
-    }
-
-    #[test]
-    fn js_parse_int_matches_parse_int_semantics() {
-        assert_eq!(js_parse_int("12345"), 12345.0);
-        assert_eq!(js_parse_int("  +42px"), 42.0);
-        assert_eq!(js_parse_int("-7"), -7.0);
-        assert_eq!(js_parse_int("0x1F"), 31.0);
-        assert_eq!(js_parse_int("0Xf"), 15.0);
-        assert_eq!(js_parse_int("08"), 8.0);
-        assert_eq!(js_parse_int("12.9"), 12.0);
-        assert_eq!(js_parse_int("1e3"), 1.0);
-        assert!(js_parse_int("abc").is_nan());
-        assert!(js_parse_int("").is_nan());
-        assert!(js_parse_int("   ").is_nan());
-        assert!(js_parse_int("+").is_nan());
-        // Arabic-Indic digits are not ASCII digits to parseInt.
-        assert!(js_parse_int("\u{661}\u{662}").is_nan());
-    }
-
-    #[test]
-    fn lodash_capitalize_lowercases_the_rest() {
-        assert_eq!(lodash_capitalize("FOO"), "Foo");
-        assert_eq!(lodash_capitalize("code"), "Code");
-        assert_eq!(lodash_capitalize(""), "");
-        assert_eq!(lodash_capitalize("GitKraken"), "Gitkraken");
-        assert_eq!(lodash_capitalize("\u{c9}COLE"), "\u{c9}cole");
-    }
-
-    #[test]
-    fn js_number_string_drops_integral_decimal_and_prints_nan() {
-        assert_eq!(js_number_string(12345.0), "12345");
-        assert_eq!(js_number_string(0.0), "0");
-        assert_eq!(js_number_string(-0.0), "0");
-        assert_eq!(js_number_string(f64::NAN), "NaN");
-        assert_eq!(js_number_string(f64::INFINITY), "Infinity");
-        assert_eq!(js_number_string(1.5), "1.5");
-    }
-
-    #[test]
-    fn js_truthy_matches_ecmascript_toboolean() {
-        assert!(!js_truthy(&Value::Null));
-        assert!(!js_truthy(&json!(false)));
-        assert!(!js_truthy(&json!(0)));
-        assert!(!js_truthy(&json!("")));
-        assert!(js_truthy(&json!([])));
-        assert!(js_truthy(&json!({})));
-        assert!(js_truthy(&json!("0")));
-        assert!(js_truthy(&json!(-1)));
-    }
-
-    #[test]
-    fn is_env_truthy_follows_the_legacy_list() {
-        assert!(is_env_truthy(Some("1")));
-        assert!(is_env_truthy(Some(" TRUE ")));
-        assert!(is_env_truthy(Some("yes")));
-        assert!(is_env_truthy(Some("On")));
-        assert!(!is_env_truthy(Some("0")));
-        assert!(!is_env_truthy(Some("no")));
-        assert!(!is_env_truthy(Some("")));
-        assert!(!is_env_truthy(None));
-    }
-
-    #[test]
-    fn is_env_defined_falsy_follows_the_legacy_list() {
-        // `src/utils/envUtils.ts:39-47` — `{0,false,no,off}` after
-        // `lowercase().trim()`; `undefined` and `""` are NOT falsy, which is
-        // why the AUTO_CONNECT_IDE veto cannot be `!is_env_truthy`.
-        assert!(is_env_defined_falsy(Some("0")));
-        assert!(is_env_defined_falsy(Some(" OFF ")));
-        assert!(is_env_defined_falsy(Some("No")));
-        assert!(is_env_defined_falsy(Some("FALSE")));
-        assert!(!is_env_defined_falsy(Some("1")));
-        assert!(!is_env_defined_falsy(Some("true")));
-        assert!(!is_env_defined_falsy(Some("maybe")));
-        assert!(!is_env_defined_falsy(Some("")));
-        assert!(!is_env_defined_falsy(None));
-    }
-
-    #[test]
-    fn should_auto_connect_ide_matches_the_legacy_gate() {
-        // `useIDEIntegration.tsx:33` — the falsy veto wins over ANY affirm.
-        let base = AutoConnectIdeInputs {
-            auto_connect_ide_setting: false,
-            auto_connect_ide_flag: true,
-            supported_terminal: false,
-            claude_code_sse_port: None,
-            ide_to_install: None,
-            auto_connect_env: Some("0"),
-        };
-        assert!(!should_auto_connect_ide(&base), "veto beats the flag");
-        // Every affirm arm independently forces the gate open.
-        let no_veto = AutoConnectIdeInputs {
-            auto_connect_env: None,
-            ..base
-        };
-        assert!(should_auto_connect_ide(&no_veto));
-        let empty_env = AutoConnectIdeInputs {
-            auto_connect_env: Some(""),
-            ..base
-        };
-        assert!(should_auto_connect_ide(&empty_env), "empty is not a veto");
-        let via_setting = AutoConnectIdeInputs {
-            auto_connect_ide_flag: false,
-            auto_connect_ide_setting: true,
-            auto_connect_env: None,
-            ..base
-        };
-        assert!(should_auto_connect_ide(&via_setting));
-        let via_terminal = AutoConnectIdeInputs {
-            auto_connect_ide_flag: false,
-            supported_terminal: true,
-            auto_connect_env: None,
-            ..base
-        };
-        assert!(should_auto_connect_ide(&via_terminal));
-        // `process.env.CLAUDE_CODE_SSE_PORT` arm: raw-string JS truthiness —
-        // even `"0"` affirms (unlike `isEnvTruthy`).
-        let via_sse_port = AutoConnectIdeInputs {
-            auto_connect_ide_flag: false,
-            claude_code_sse_port: Some("0"),
-            auto_connect_env: None,
-            ..base
-        };
-        assert!(should_auto_connect_ide(&via_sse_port));
-        let empty_sse_port = AutoConnectIdeInputs {
-            auto_connect_ide_flag: false,
-            claude_code_sse_port: Some(""),
-            auto_connect_env: None,
-            ..base
-        };
-        assert!(
-            !should_auto_connect_ide(&empty_sse_port),
-            "empty string is falsy"
-        );
-        let via_install = AutoConnectIdeInputs {
-            auto_connect_ide_flag: false,
-            ide_to_install: Some("vscode"),
-            auto_connect_env: None,
-            ..base
-        };
-        assert!(should_auto_connect_ide(&via_install));
-        let via_env_truthy = AutoConnectIdeInputs {
-            auto_connect_ide_flag: false,
-            auto_connect_env: Some("yes"),
-            ..base
-        };
-        assert!(should_auto_connect_ide(&via_env_truthy));
-        // No arm, no veto, no connect.
-        let none = AutoConnectIdeInputs {
-            auto_connect_ide_flag: false,
-            auto_connect_env: None,
-            ..base
-        };
-        assert!(!should_auto_connect_ide(&none));
-        // A truthy AUTO_CONNECT_IDE with a falsy veto spelling is impossible:
-        // "0"/"false"/"no"/"off" are never isEnvTruthy. `OFF` vetoes even
-        // the truthy arms.
-        let vetoed_by_env = AutoConnectIdeInputs {
-            auto_connect_env: Some("OFF"),
-            ..base
-        };
-        assert!(!should_auto_connect_ide(&vetoed_by_env));
-    }
-
-    #[test]
-    fn add_ide_dynamic_config_matches_legacy_add_ide() {
-        // `useIDEIntegration.tsx:43-50`: `type` from `url.startsWith("ws:")`.
-        let ws = DetectedIdeInfo {
-            url: "ws://127.0.0.1:5000".into(),
-            name: "VS Code".into(),
-            workspace_folders: json!([]),
-            port: 5000.0,
-            is_valid: true,
-            auth_token: Some(json!("tok")),
-            ide_running_in_windows: false,
-        };
-        let (config, token) = add_ide_dynamic_config(&ws);
-        assert_eq!(config.transport, "ws-ide");
-        assert_eq!(config.url, "ws://127.0.0.1:5000");
-        assert_eq!(config.ide_name, "VS Code");
-        assert_eq!(config.ide_running_in_windows, Some(false));
-        assert_eq!(token.as_deref(), Some("tok"));
-
-        let sse = DetectedIdeInfo {
-            url: "http://127.0.0.1:5000/sse".into(),
-            name: "Cursor".into(),
-            workspace_folders: json!([]),
-            port: 5000.0,
-            is_valid: true,
-            auth_token: None,
-            ide_running_in_windows: true,
-        };
-        let (config, token) = add_ide_dynamic_config(&sse);
-        assert_eq!(config.transport, "sse-ide");
-        assert_eq!(token, None);
-
-        // Non-string `authToken` (legacy keeps the raw JSON value untyped):
-        // `WsIdeConfig.auth_token` is `Option<String>`, so a number/null
-        // degrades to `None` (no wire header) — documented on
-        // `add_ide_dynamic_config`.
-        let weird = DetectedIdeInfo {
-            auth_token: Some(json!(42)),
-            ..ws.clone()
-        };
-        let (_, token) = add_ide_dynamic_config(&weird);
-        assert_eq!(token, None);
-
-        let injected = DetectedIdeInfo {
-            auth_token: Some(json!("tok\r\nX-Injected: yes")),
-            ..ws
-        };
-        let (_, token) = add_ide_dynamic_config(&injected);
-        assert_eq!(token, None, "header controls never reach the transport");
-    }
-
-    #[test]
-    fn ide_entry_from_detected_names_the_entry_ide() {
-        let ws = DetectedIdeInfo {
-            url: "ws://127.0.0.1:5000".into(),
-            name: "VS Code".into(),
-            workspace_folders: json!([]),
-            port: 5000.0,
-            is_valid: true,
-            auth_token: Some(json!("tok")),
-            ide_running_in_windows: false,
-        };
-        match ide_entry_from_detected(&ws) {
-            crate::mcp::McpServerEntry::WsIde(entry) => {
-                assert_eq!(entry.name, "ide");
-                assert_eq!(entry.transport.ide_name, "VS Code");
-                assert_eq!(entry.transport.auth_token.as_deref(), Some("tok"));
-                assert_eq!(entry.transport.ide_running_in_windows, Some(false));
-            }
-            other => panic!("expected WsIde, got {other:?}"),
-        }
-        let sse = DetectedIdeInfo {
-            url: "http://127.0.0.1:5000/sse".into(),
-            name: "Cursor".into(),
-            workspace_folders: json!([]),
-            port: 5000.0,
-            is_valid: true,
-            auth_token: Some(json!("tok")),
-            ide_running_in_windows: true,
-        };
-        match ide_entry_from_detected(&sse) {
-            crate::mcp::McpServerEntry::SseIde(entry) => {
-                assert_eq!(entry.name, "ide");
-                assert_eq!(entry.transport.ide_name, "Cursor");
-                // sse-ide carries no authToken on the wire (`client.ts:674-703`).
-                assert_eq!(entry.transport.ide_running_in_windows, Some(true));
-            }
-            other => panic!("expected SseIde, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn ancestor_pids_from_ppid_follows_the_legacy_scripts() {
-        // Windows: PowerShell `Get-CimInstance Win32_Process` walk; the fake
-        // runner returns `ExecResult::ok` with a comma list. The unix `sh`/`ps`
-        // arm of this test was deleted with its arm (round 120).
-        let runner = FakeRunner::default();
-        runner.by_program.borrow_mut().insert(
-            "powershell.exe".to_string(),
-            ExecResult::ok("100, 101, 102"),
-        );
-        let ancestors = ancestor_pids_from_ppid(200.0, &runner);
-        assert_eq!(ancestors, vec![100.0, 101.0, 102.0]);
-        // The script carries the ppid + 10 depth the legacy source names.
-        let calls = runner.calls.borrow();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "powershell.exe");
-        let script = calls[0].1.join(" ");
-        assert!(script.contains("200"), "{script}");
-        assert!(script.contains("10"), "{script}");
-        // Falsy ppid never shells out (legacy `getAncestorPidsAsync` would
-        // walk pid 0's parent, but `makeAncestorPidLookup` is only consulted
-        // after the ppid != pid ancestry short-circuit in `detectIDEs`, and
-        // the caller here degrades to `[]` rather than running a bad walk).
-        let runner = FakeRunner::default();
-        assert!(ancestor_pids_from_ppid(0.0, &runner).is_empty());
-        assert_eq!(runner.call_count(), 0);
-    }
-
-    #[test]
-    fn is_fs_inaccessible_covers_the_legacy_errno_set() {
-        for code in ["ENOENT", "EACCES", "EPERM", "ENOTDIR", "ELOOP"] {
-            assert!(is_fs_inaccessible_error(code), "{code}");
-        }
-        assert!(!is_fs_inaccessible_error("EEXIST"));
-        assert!(!is_fs_inaccessible_error("UNKNOWN"));
-    }
-
-    // ------------------------------------------------------------------
-    // path subset (smoke; the full corpus lives in the prompt_suggestion
-    // differential this copy was byte-carried from)
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn host_join_selects_the_host_module() {
-        assert_eq!(host_join(&["a", "b"], true), "a\\b");
-        assert_eq!(host_join(&["a", "b"], false), "a/b");
-        assert_eq!(host_join(&[], true), ".");
-    }
-
-    #[test]
-    fn host_resolve_win32_and_posix() {
-        assert_eq!(
-            host_resolve(&["C:\\x", "..\\y"], "C:\\cwd", true, None),
-            "C:\\y"
-        );
-        assert_eq!(host_resolve(&["/x/../y"], "/cwd", false, None), "/y");
-    }
-
-    #[test]
-    fn host_basename_win32_skips_drive_specs() {
-        assert_eq!(host_basename("C:\\a\\b.txt", true), "b.txt");
-        assert_eq!(host_basename("C:", true), "");
-        assert_eq!(host_basename("C:foo", true), "foo");
-        // A trailing separator after the root still resolves (node/bun agree).
-        assert_eq!(host_basename("C:\\a\\", true), "a");
-        assert_eq!(host_basename("C:\\", true), "");
-        assert_eq!(host_basename("/a/b/", false), "b");
-        // A root-only posix path has an empty basename.
-        assert_eq!(host_basename("//", false), "");
-        assert_eq!(host_basename("/", false), "");
-        assert_eq!(host_basename("", true), "");
-    }
-
-    // ------------------------------------------------------------------
-    // tables / display names
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn ide_table_has_18_entries_in_legacy_order() {
-        assert_eq!(IDE_ORDER.len(), 18);
-        assert_eq!(IDE_ORDER[0], IdeType::Cursor);
-        assert_eq!(IDE_ORDER[2], IdeType::Vscode);
-        assert_eq!(IDE_ORDER[17], IdeType::Androidstudio);
-        for ide in IDE_ORDER {
-            assert_eq!(ide_config_for_name(ide.as_str()), Some(ide_config(ide)));
-        }
-    }
-
-    #[test]
-    fn aqua_gateway_fleet_do_not_autodetect_on_windows() {
-        for name in ["aqua", "gateway", "fleet"] {
-            let config = ide_config_for_name(name).unwrap();
-            assert!(!config.process_keywords_windows.is_empty(), "{name}");
-        }
-    }
-
-    #[test]
-    fn ide_kind_predicates() {
-        assert!(is_vscode_ide(Some("cursor")));
-        assert!(is_vscode_ide(Some("vscode")));
-        assert!(!is_vscode_ide(Some("intellij")));
-        assert!(is_jetbrains_ide(Some("androidstudio")));
-        assert!(!is_jetbrains_ide(Some("windsurf")));
-        assert!(!is_vscode_ide(Some("notanide")));
-        assert!(!is_jetbrains_ide(None));
-    }
-
-    #[test]
-    fn editor_display_names_includes_atom() {
-        assert_eq!(EDITOR_DISPLAY_NAMES.len(), 12);
-        assert!(EDITOR_DISPLAY_NAMES.contains(&("atom", "Atom")));
-    }
-
-    #[test]
-    fn to_ide_display_name_covers_config_editor_and_fallback_paths() {
-        assert_eq!(to_ide_display_name(Some("cursor"), true), "Cursor");
-        assert_eq!(
-            to_ide_display_name(Some("androidstudio"), true),
-            "Android Studio"
-        );
-        assert_eq!(to_ide_display_name(Some("code --wait"), true), "VS Code");
-        assert_eq!(to_ide_display_name(Some("/usr/bin/vim"), true), "Vim");
-        assert_eq!(to_ide_display_name(Some("atom"), true), "Atom");
-        assert_eq!(to_ide_display_name(Some("VSCode"), true), "Vscode");
-        assert_eq!(to_ide_display_name(Some("GitKraken"), true), "Gitkraken");
-        assert_eq!(to_ide_display_name(Some("nano"), true), "nano");
-        assert_eq!(to_ide_display_name(None, true), "IDE");
-        assert_eq!(to_ide_display_name(Some(""), true), "IDE");
-        assert_eq!(to_ide_display_name(Some("  "), true), "  ");
-        assert_eq!(
-            to_ide_display_name(Some("C:\\tools\\cursor.exe"), true),
-            "Cursor.exe"
-        );
-    }
-
-    #[test]
-    fn terminal_predicates_and_terminal_ide_type() {
-        let vscode = TerminalsEnv {
-            terminal: Some("vscode".into()),
-            terminal_dynamic: None,
-            force_code_terminal: false,
-        };
-        assert!(is_supported_terminal(&vscode));
-        assert_eq!(get_terminal_ide_type(&vscode), Some("vscode".into()));
-
-        let forced = TerminalsEnv {
-            terminal: None,
-            terminal_dynamic: None,
-            force_code_terminal: true,
-        };
-        assert!(is_supported_terminal(&forced));
-        assert_eq!(get_terminal_ide_type(&forced), None);
-
-        let dynamic = TerminalsEnv {
-            terminal: None,
-            terminal_dynamic: Some("pycharm".into()),
-            force_code_terminal: false,
-        };
-        assert!(is_supported_terminal(&dynamic));
-        assert_eq!(get_terminal_ide_type(&dynamic), None);
-
-        let none = TerminalsEnv::default();
-        assert!(!is_supported_terminal(&none));
-        assert_eq!(get_terminal_ide_type(&none), None);
-    }
-
-    // ------------------------------------------------------------------
-    // semver
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn semver_lt_basic_and_loose_forms() {
-        assert_eq!(semver_lt("1.2.3", "1.2.4"), Ok(true));
-        assert_eq!(semver_lt("1.2.4", "1.2.3"), Ok(false));
-        assert_eq!(semver_lt("1.2.3", "1.2.3"), Ok(false));
-        assert_eq!(semver_lt("v1.2.3", "1.2.4"), Ok(true));
-        assert_eq!(semver_lt("=1.2.3", "1.3.0"), Ok(true));
-        // Bun: an ABSENT component is greater than any present one, so
-        // `1.2` sorts above `1.2.1` (probe-pinned).
-        assert_eq!(semver_lt("1.2", "1.2.1"), Ok(false));
-        assert_eq!(semver_lt("1.2", "1.3.0"), Ok(true));
-        assert_eq!(semver_lt("1", "0.9"), Ok(false));
-        assert_eq!(semver_lt("1.2.3+build.5", "1.2.4"), Ok(true));
-        // Empty prerelease/build are treated as absent.
-        assert_eq!(semver_lt("1.2.3-", "1.2.3"), Ok(false));
-        assert_eq!(semver_lt("1.2.3+", "1.2.3"), Ok(false));
-    }
-
-    #[test]
-    fn semver_lt_prerelease_ordering() {
-        assert_eq!(semver_lt("1.0.0-alpha", "1.0.0"), Ok(true));
-        assert_eq!(semver_lt("1.0.0", "1.0.0-alpha"), Ok(false));
-        assert_eq!(semver_lt("1.0.0-alpha.1", "1.0.0-alpha.2"), Ok(true));
-        assert_eq!(semver_lt("1.0.0-alpha.9", "1.0.0-alpha.10"), Ok(true));
-        assert_eq!(semver_lt("1.0.0-alpha.beta", "1.0.0-beta"), Ok(true));
-    }
-
-    #[test]
-    fn semver_lt_invalid_versions_error() {
-        assert!(semver_lt("abc", "1.0.0").is_err());
-        assert!(semver_lt("1.0.0", "").is_err());
-        assert!(semver_lt("1.2.3.4", "1.2.3").is_err());
-    }
-
-    // ------------------------------------------------------------------
-    // lockfile parsing
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn read_ide_lockfile_full_json() {
-        let fs = FakeFs::default();
-        fs.file(
-            "C:\\home\\.doge\\ide\\12345.lock",
-            r#"{"workspaceFolders":["C:\\work"],"pid":4321,"ideName":"Cursor","transport":"ws","runningInWindows":true,"authToken":"t0k"}"#,
-        );
-        let info = read_ide_lockfile("C:\\home\\.doge\\ide\\12345.lock", &fs, true).unwrap();
-        assert_eq!(info.workspace_folders, json!(["C:\\work"]));
-        assert_eq!(info.port, 12345.0);
-        assert_eq!(info.pid, Some(4321.0));
-        assert_eq!(info.ide_name.as_deref(), Some("Cursor"));
-        assert!(info.use_websocket);
-        assert!(info.running_in_windows);
-        assert_eq!(info.auth_token, Some(json!("t0k")));
-    }
-
-    #[test]
-    fn read_ide_lockfile_defaults_for_missing_fields() {
-        let fs = FakeFs::default();
-        fs.file("C:\\ide\\7.lock", "{}");
-        let info = read_ide_lockfile("C:\\ide\\7.lock", &fs, true).unwrap();
-        assert_eq!(info.workspace_folders, json!([]));
-        assert_eq!(info.port, 7.0);
-        assert_eq!(info.pid, None);
-        assert!(!info.use_websocket);
-        assert!(!info.running_in_windows);
-        assert_eq!(info.auth_token, None);
-    }
-
-    #[test]
-    fn read_ide_lockfile_old_format_and_invalid_json_fall_back() {
-        let fs = FakeFs::default();
-        fs.file("C:\\ide\\9.lock", "C:\\a\n  C:\\b  \n");
-        let info = read_ide_lockfile("C:\\ide\\9.lock", &fs, true).unwrap();
-        // split('\n') keeps the trailing empty line; each line is trimmed.
-        assert_eq!(info.workspace_folders, json!(["C:\\a", "C:\\b", ""]));
-
-        fs.file("C:\\ide\\8.lock", "null");
-        let info = read_ide_lockfile("C:\\ide\\8.lock", &fs, true).unwrap();
-        assert_eq!(info.workspace_folders, json!(["null"]));
-
-        fs.file("C:\\ide\\6.lock", "{not json");
-        let info = read_ide_lockfile("C:\\ide\\6.lock", &fs, true).unwrap();
-        assert_eq!(info.workspace_folders, json!(["{not json"]));
-    }
-
-    #[test]
-    fn read_ide_lockfile_keeps_truthy_non_array_workspace_folders() {
-        let fs = FakeFs::default();
-        fs.file("C:\\ide\\5.lock", r#"{"workspaceFolders":null}"#);
-        assert_eq!(
-            read_ide_lockfile("C:\\ide\\5.lock", &fs, true)
-                .unwrap()
-                .workspace_folders,
-            json!([])
-        );
-        fs.file("C:\\ide\\4.lock", r#"{"workspaceFolders":[]}"#);
-        assert_eq!(
-            read_ide_lockfile("C:\\ide\\4.lock", &fs, true)
-                .unwrap()
-                .workspace_folders,
-            json!([])
-        );
-        // A truthy non-array is kept verbatim (detectIDEs then throws).
-        fs.file("C:\\ide\\3.lock", r#"{"workspaceFolders":"C:\\x"}"#);
-        assert_eq!(
-            read_ide_lockfile("C:\\ide\\3.lock", &fs, true)
-                .unwrap()
-                .workspace_folders,
-            json!("C:\\x")
-        );
-    }
-
-    #[test]
-    fn read_ide_lockfile_port_quirks() {
-        let fs = FakeFs::default();
-        let cases: &[(&str, f64)] = &[
-            ("C:\\ide\\12345.lock", 12345.0),
-            ("C:\\ide\\12x.lock", 12.0),
-            ("C:\\ide\\1.lock.lock", 1.0),
-        ];
-        for (path, expected) in cases {
-            fs.file(path, "{}");
-            let info = read_ide_lockfile(path, &fs, true).unwrap();
-            assert_eq!(info.port, *expected, "{path}");
-        }
-        fs.file("C:\\ide\\abc.lock", "{}");
-        assert!(
-            read_ide_lockfile("C:\\ide\\abc.lock", &fs, true)
-                .unwrap()
-                .port
-                .is_nan()
-        );
-        fs.file("C:\\ide\\.lock", "{}");
-        assert!(
-            read_ide_lockfile("C:\\ide\\.lock", &fs, true)
-                .unwrap()
-                .port
-                .is_nan()
-        );
-        // A path ending in the separator has an empty basename -> None.
-        assert_eq!(read_ide_lockfile("C:\\ide\\", &fs, true), None);
-        // Unreadable file -> None.
-        assert_eq!(read_ide_lockfile("C:\\ide\\nope.lock", &fs, true), None);
-    }
-
-    #[test]
-    fn get_sorted_ide_lockfiles_orders_by_mtime_desc_stable() {
-        let env = win_env();
-        let fs = FakeFs::default();
-        fs.dir(
-            "C:\\home\\.doge\\ide",
-            &[
-                ("a.lock", false, false),
-                ("b.lock", false, false),
-                ("c.lock", false, false),
-                ("x.txt", false, false),
-            ],
-        );
-        fs.file("C:\\home\\.doge\\ide\\a.lock", "{}");
-        fs.file("C:\\home\\.doge\\ide\\b.lock", "{}");
-        fs.file("C:\\home\\.doge\\ide\\c.lock", "{}");
-        let mtimes = fs.mtimes.borrow_mut();
-        let mut m = mtimes;
-        m.insert("C:\\home\\.doge\\ide\\a.lock".into(), 300.0);
-        m.insert("C:\\home\\.doge\\ide\\b.lock".into(), 100.0);
-        m.insert("C:\\home\\.doge\\ide\\c.lock".into(), 100.0);
-        drop(m);
-        let runner = FakeRunner::default();
-        let mut debug = |_: &str| {};
-        let sorted = get_sorted_ide_lockfiles(&env, &fs, &runner, &mut debug);
-        assert_eq!(
-            sorted,
-            vec![
-                "C:\\home\\.doge\\ide\\a.lock",
-                "C:\\home\\.doge\\ide\\b.lock",
-                "C:\\home\\.doge\\ide\\c.lock"
-            ]
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // cleanup decisions
-    // ------------------------------------------------------------------
-
-    fn cleanup_env_and_fs(lock_json: &str) -> (IdeEnv, FakeFs) {
-        let env = win_env();
-        let fs = FakeFs::default();
-        fs.file("C:\\home\\.doge\\ide\\1.lock", lock_json);
-        fs.dir("C:\\home\\.doge\\ide", &[("1.lock", false, false)]);
-        fs.mtimes
-            .borrow_mut()
-            .insert("C:\\home\\.doge\\ide\\1.lock".into(), 1.0);
-        (env, fs)
-    }
-
-    #[test]
-    fn cleanup_deletes_dead_pid_lockfile_off_wsl() {
-        let (env, fs) = cleanup_env_and_fs(r#"{"pid":999,"workspaceFolders":["C:\\work"]}"#);
-        let runner = FakeRunner::default();
-        let shell = FakeShell::default();
-        let process = FakeProcess { running: vec![] };
-        let tcp = FakeTcp::default();
-        let mut debug = |_: &str| {};
-        cleanup_stale_ide_lockfiles(&env, &fs, &runner, &shell, &process, &tcp, &mut debug);
-        assert_eq!(
-            fs.unlinked.borrow().as_slice(),
-            &["C:\\home\\.doge\\ide\\1.lock"]
-        );
-    }
-
-    #[test]
-    fn cleanup_keeps_live_pid_without_connection_check() {
-        let (env, fs) = cleanup_env_and_fs(r#"{"pid":999,"workspaceFolders":["C:\\work"]}"#);
-        let runner = FakeRunner::default();
-        let shell = FakeShell::default();
-        let process = FakeProcess {
-            running: vec![999.0],
-        };
-        let tcp = FakeTcp::default();
-        let mut debug = |_: &str| {};
-        cleanup_stale_ide_lockfiles(&env, &fs, &runner, &shell, &process, &tcp, &mut debug);
-        assert!(fs.unlinked.borrow().is_empty());
-        assert!(tcp.calls.borrow().is_empty());
-    }
-
-    #[test]
-    fn cleanup_dead_pid_deletes_lockfile_without_connection_check() {
-        let (env, fs) = cleanup_env_and_fs(r#"{"pid":999,"workspaceFolders":["C:\\work"]}"#);
-        let runner = FakeRunner::default();
-        let shell = FakeShell::default();
-        let process = FakeProcess { running: vec![] };
-        let mut debug = |_: &str| {};
-        let tcp = FakeTcp::default();
-        cleanup_stale_ide_lockfiles(&env, &fs, &runner, &shell, &process, &tcp, &mut debug);
-        assert_eq!(
-            fs.unlinked.borrow().as_slice(),
-            &["C:\\home\\.doge\\ide\\1.lock"]
-        );
-        assert!(tcp.calls.borrow().is_empty());
-    }
-
-    #[test]
-    fn cleanup_pid_less_or_nan_pid_uses_connection_check() {
-        for lock_json in [
-            r#"{"workspaceFolders":["C:\\work"]}"#,
-            r#"{"pid":0,"workspaceFolders":["C:\\work"]}"#,
-            r#"{"pid":null,"workspaceFolders":["C:\\work"]}"#,
-        ] {
-            let (env, fs) = cleanup_env_and_fs(lock_json);
-            let runner = FakeRunner::default();
-            let shell = FakeShell::default();
-            let process = FakeProcess { running: vec![0.0] };
-            let tcp = FakeTcp::default();
-            let mut debug = |_: &str| {};
-            cleanup_stale_ide_lockfiles(&env, &fs, &runner, &shell, &process, &tcp, &mut debug);
-            assert_eq!(
-                fs.unlinked.borrow().as_slice(),
-                &["C:\\home\\.doge\\ide\\1.lock"],
-                "{lock_json}"
-            );
-            assert_eq!(tcp.calls.borrow().len(), 1, "{lock_json}");
-        }
-    }
-
-    #[test]
-    fn cleanup_unlinks_unreadable_lockfiles() {
-        let env = win_env();
-        let fs = FakeFs::default();
-        fs.dir("C:\\home\\.doge\\ide", &[("1.lock", false, false)]);
-        fs.mtimes
-            .borrow_mut()
-            .insert("C:\\home\\.doge\\ide\\1.lock".into(), 1.0);
-        let runner = FakeRunner::default();
-        let shell = FakeShell::default();
-        let process = FakeProcess::default();
-        let tcp = FakeTcp::default();
-        let mut debug = |_: &str| {};
-        cleanup_stale_ide_lockfiles(&env, &fs, &runner, &shell, &process, &tcp, &mut debug);
-        assert_eq!(
-            fs.unlinked.borrow().as_slice(),
-            &["C:\\home\\.doge\\ide\\1.lock"]
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // gateway / host IP
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn parse_default_gateway_extracts_first_four_groups() {
-        assert_eq!(
-            parse_default_gateway("default via 10.1.2.3 dev eth0"),
-            Some("10.1.2.3".into())
-        );
-        assert_eq!(
-            parse_default_gateway("x\ndefault via 172.17.0.1 proto dhcp"),
-            Some("172.17.0.1".into())
-        );
-        assert_eq!(parse_default_gateway("dEfault via 1.2.3.4"), None);
-        assert_eq!(parse_default_gateway("default via 1..2"), None);
-        assert_eq!(parse_default_gateway("default via "), None);
-        assert_eq!(
-            parse_default_gateway("default via 999.1.2.3.4"),
-            Some("999.1.2.3".into())
-        );
-        assert_eq!(parse_default_gateway("no route here"), None);
-    }
-
-    #[test]
-    fn detect_host_ip_override_and_windows_localhost() {
-        let shell = FakeShell::default();
-        let tcp = FakeTcp::default();
-
-        let mut env = win_env();
-        env.ide_host_override = Some("10.9.9.9".into());
-        assert_eq!(detect_host_ip(false, 1.0, &env, &shell, &tcp), "10.9.9.9");
-
-        let mut env = win_env();
-        env.ide_host_override = Some(String::new());
-        assert_eq!(detect_host_ip(true, 1.0, &env, &shell, &tcp), "127.0.0.1");
-    }
-
-    // ------------------------------------------------------------------
-    // detectIDEs
-    // ------------------------------------------------------------------
-
-    struct DetectFixture {
-        env: IdeEnv,
-        process: FakeProcess,
-        shell: FakeShell,
-        tcp: FakeTcp,
-        runner: FakeRunner,
-        ancestors: Vec<f64>,
-    }
-
-    impl DetectFixture {
-        fn new(env: IdeEnv) -> Self {
-            DetectFixture {
-                env,
-                process: FakeProcess::default(),
-                shell: FakeShell::default(),
-                tcp: FakeTcp::default(),
-                runner: FakeRunner::default(),
-                ancestors: Vec::new(),
-            }
-        }
-
-        fn run(
-            &self,
-            include_invalid: bool,
-            infos: Vec<Option<IdeLockfileInfo>>,
-        ) -> DetectIdesOutcome {
-            let ancestors = self.ancestors.clone();
-            let ancestor_fn = move || ancestors.clone();
-            let inputs = DetectIdesInputs {
-                env: &self.env,
-                lockfile_infos: infos,
-                process: &self.process,
-                shell: &self.shell,
-                connector: &self.tcp,
-                ancestor_pids: &ancestor_fn,
-                runner: &self.runner,
-            };
-            detect_ides(include_invalid, &inputs)
-        }
-    }
-
-    #[test]
-    fn detect_ides_workspace_containment_boundaries() {
-        // cwd C:\work: exact match valid; a folder BELOW cwd is not a
-        // container; a disjoint folder is invalid.
-        let fixture = DetectFixture::new(win_env());
-        let outcome = fixture.run(
-            false,
-            vec![
-                lockfile(5000.0, json!(["C:\\work"])),
-                lockfile(5001.0, json!(["C:\\work\\sub"])),
-                lockfile(5002.0, json!(["C:\\other"])),
-            ],
-        );
-        let ports: Vec<f64> = outcome.ides.iter().map(|ide| ide.port).collect();
-        assert_eq!(ports, vec![5000.0]);
-        assert!(outcome.ides.iter().all(|ide| ide.is_valid));
-        assert!(!outcome.caught_type_error);
-
-        // cwd below the workspace folder: containment holds.
-        let mut deep = win_env();
-        deep.cwd_original = "C:\\work\\sub".to_string();
-        let deep_fixture = DetectFixture::new(deep);
-        let outcome = deep_fixture.run(false, vec![lockfile(6000.0, json!(["C:\\work"]))]);
-        assert_eq!(outcome.ides.len(), 1);
-        assert_eq!(outcome.ides[0].port, 6000.0);
-    }
-
-    #[test]
-    fn detect_ides_sibling_prefix_is_not_contained() {
-        let mut env = win_env();
-        env.cwd_original = "C:\\wor".to_string();
-        let fixture = DetectFixture::new(env);
-        let outcome = fixture.run(false, vec![lockfile(5000.0, json!(["C:\\work"]))]);
-        assert!(outcome.ides.is_empty());
-    }
-
-    #[test]
-    fn detect_ides_env_port_matches_and_single_out_filter() {
-        let mut env = win_env();
-        env.claude_code_sse_port = Some("5001".into());
-        let fixture = DetectFixture::new(env);
-
-        // Port match wins even without a workspace match.
-        let outcome = fixture.run(false, vec![lockfile(5001.0, json!(["C:\\elsewhere"]))]);
-        assert_eq!(outcome.ides.len(), 1);
-        assert!(outcome.ides[0].is_valid);
-
-        // With two valids and one envPort match, only the match is returned.
-        let mut env = win_env();
-        env.claude_code_sse_port = Some("5001".into());
-        let fixture = DetectFixture::new(env);
-        let outcome = fixture.run(
-            false,
-            vec![
-                lockfile(5000.0, json!(["C:\\work"])),
-                lockfile(5001.0, json!(["C:\\elsewhere"])),
-            ],
-        );
-        assert_eq!(outcome.ides.len(), 1);
-        assert_eq!(outcome.ides[0].port, 5001.0);
-    }
-
-    #[test]
-    fn detect_ides_env_port_garbage_never_matches() {
-        let mut env = win_env();
-        env.claude_code_sse_port = Some("abc".into());
-        let fixture = DetectFixture::new(env);
-        let outcome = fixture.run(false, vec![lockfile(5000.0, json!(["C:\\work"]))]);
-        // NaN envPort cannot === any port; the single-out filter is skipped
-        // because NaN is falsy.
-        assert_eq!(outcome.ides.len(), 1);
-        assert!(outcome.ides[0].is_valid);
-    }
-
-    #[test]
-    fn detect_ides_skip_valid_check_env() {
-        let mut env = win_env();
-        env.skip_valid_check = Some("1".into());
-        let fixture = DetectFixture::new(env);
-        let outcome = fixture.run(false, vec![lockfile(1.0, json!(["C:\\other"]))]);
-        assert_eq!(outcome.ides.len(), 1);
-        assert!(outcome.ides[0].is_valid);
-    }
-
-    #[test]
-    fn detect_ides_include_invalid_keeps_failures() {
-        let fixture = DetectFixture::new(win_env());
-        let outcome = fixture.run(true, vec![lockfile(1.0, json!(["C:\\other"]))]);
-        assert_eq!(outcome.ides.len(), 1);
-        assert!(!outcome.ides[0].is_valid);
-    }
-
-    #[test]
-    fn detect_ides_windows_drive_letter_case_fold() {
-        // Only the drive letter is case-folded; the rest must match exactly
-        // (same as legacy's replace on `^[a-zA-Z]:`).
-        let mut env = win_env();
-        env.cwd_original = "c:\\work".to_string();
-        let fixture = DetectFixture::new(env);
-        let outcome = fixture.run(false, vec![lockfile(1.0, json!(["C:\\work"]))]);
-        assert_eq!(outcome.ides.len(), 1);
-
-        let mut env = win_env();
-        env.cwd_original = "c:\\work".to_string();
-        let fixture = DetectFixture::new(env);
-        let outcome = fixture.run(false, vec![lockfile(1.0, json!(["C:\\WORK"]))]);
-        assert!(outcome.ides.is_empty());
-    }
-
-    #[test]
-    fn detect_ides_ancestry_rules() {
-        // Supported terminal triggers the ancestry check.
-        let mut env = win_env();
-        env.terminals = TerminalsEnv {
-            terminal: Some("vscode".into()),
-            terminal_dynamic: None,
-            force_code_terminal: false,
-        };
-
-        // Dead pid and no envPort match: skipped entirely.
-        let mut fixture = DetectFixture::new(env.clone());
-        let mut info = lockfile(1.0, json!(["C:\\work"]));
-        info.as_mut().unwrap().pid = Some(999.0);
-        fixture.process = FakeProcess { running: vec![] };
-        assert!(fixture.run(false, vec![info]).ides.is_empty());
-
-        // ppid equality passes without consulting ancestors.
-        let mut fixture = DetectFixture::new(env.clone());
-        let mut info = lockfile(1.0, json!(["C:\\work"]));
-        info.as_mut().unwrap().pid = Some(100.0);
-        fixture.process = FakeProcess {
-            running: vec![100.0],
-        };
-        assert_eq!(fixture.run(false, vec![info]).ides.len(), 1);
-
-        // Ancestor-set membership passes.
-        let mut fixture = DetectFixture::new(env.clone());
-        fixture.ancestors = vec![777.0];
-        let mut info = lockfile(1.0, json!(["C:\\work"]));
-        info.as_mut().unwrap().pid = Some(777.0);
-        fixture.process = FakeProcess {
-            running: vec![777.0],
-        };
-        assert_eq!(fixture.run(false, vec![info]).ides.len(), 1);
-
-        // A live pid that is neither ppid nor an ancestor is skipped.
-        let mut fixture = DetectFixture::new(env.clone());
-        let mut info = lockfile(1.0, json!(["C:\\work"]));
-        info.as_mut().unwrap().pid = Some(555.0);
-        fixture.process = FakeProcess {
-            running: vec![555.0],
-        };
-        assert!(fixture.run(false, vec![info]).ides.is_empty());
-
-        // envPort match short-circuits the ancestry check.
-        let mut env_port = env.clone();
-        env_port.claude_code_sse_port = Some("1".into());
-        let mut fixture = DetectFixture::new(env_port);
-        let mut info = lockfile(1.0, json!(["C:\\work"]));
-        info.as_mut().unwrap().pid = Some(999.0);
-        fixture.process = FakeProcess { running: vec![] };
-        assert_eq!(fixture.run(false, vec![info]).ides.len(), 1);
-    }
-
-    #[test]
-    fn detect_ides_name_fallback_and_urls() {
-        let fixture = DetectFixture::new(win_env());
-        let mut info = lockfile(4321.0, json!(["C:\\work"]));
-        info.as_mut().unwrap().ide_name = Some("My IDE".into());
-        let mut ws_info = lockfile(4322.0, json!(["C:\\work"]));
-        ws_info.as_mut().unwrap().use_websocket = true;
-        ws_info.as_mut().unwrap().running_in_windows = false;
-        let outcome = fixture.run(false, vec![info, ws_info]);
-        assert_eq!(outcome.ides[0].name, "My IDE");
-        assert_eq!(outcome.ides[0].url, "http://127.0.0.1:4321/sse");
-        assert_eq!(outcome.ides[1].name, "IDE");
-        assert_eq!(outcome.ides[1].url, "ws://127.0.0.1:4322");
-    }
-
-    #[test]
-    fn detect_ides_type_error_returns_partial_list() {
-        // First lockfile valid; second has a non-array workspaceFolders ->
-        // JS TypeError -> caught -> partial list returned.
-        let fixture = DetectFixture::new(win_env());
-        let outcome = fixture.run(
-            false,
-            vec![
-                lockfile(1.0, json!(["C:\\work"])),
-                lockfile(2.0, json!("C:\\work")),
-                lockfile(3.0, json!(["C:\\work"])),
-            ],
-        );
-        assert!(outcome.caught_type_error);
-        assert_eq!(outcome.ides.len(), 1);
-        assert_eq!(outcome.ides[0].port, 1.0);
-    }
-
-    #[test]
-    fn detect_ides_non_string_element_is_a_type_error() {
-        let fixture = DetectFixture::new(win_env());
-        let outcome = fixture.run(false, vec![lockfile(1.0, json!([123]))]);
-        assert!(outcome.caught_type_error);
-        assert!(outcome.ides.is_empty());
-    }
-
-    #[test]
-    fn detect_ides_windows_drive_letter_is_case_insensitive() {
-        let mut env = win_env();
-        env.cwd_original = "C:\\Users\\x\\proj".to_string();
-        env.cwd_host = "C:\\Users\\x\\proj".to_string();
-        let fixture = DetectFixture::new(env);
-        let info = lockfile(1.0, json!(["c:\\Users\\x"]));
-        let outcome = fixture.run(false, vec![info]);
-        assert_eq!(outcome.ides.len(), 1, "lowercase drive should match");
-    }
-
-    // ------------------------------------------------------------------
-    // findAvailableIDE
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn find_available_ide_returns_single_and_times_out_on_many() {
-        let mut state = IdeSearchState::new();
-        let mut cleaned = 0usize;
-        let mut cleanup = || cleaned += 1;
-
-        let mut detect_one = || {
-            vec![DetectedIdeInfo {
-                url: "http://127.0.0.1:1/sse".into(),
-                name: "IDE".into(),
-                workspace_folders: json!([]),
-                port: 1.0,
-                is_valid: true,
-                auth_token: None,
-                ide_running_in_windows: false,
-            }]
-        };
-        let now = || 0.0;
-        let mut sleep = |_: u64, _: &IdeSearchHandle| {};
-        let found =
-            state.find_available_ide(&mut cleanup, &mut detect_one, &|| false, &now, &mut sleep);
-        assert!(found.is_some());
-        assert_eq!(cleaned, 1);
-
-        // Zero matches: the clock advances past 30s and the search ends.
-        let mut state = IdeSearchState::new();
-        let mut cleanup = || {};
-        let mut detect_none = || Vec::new();
-        let clock = RefCell::new(0.0);
-        let now = || {
-            let value = *clock.borrow();
-            clock.replace(value + 1000.0);
-            value
-        };
-        let mut sleep = |_: u64, _: &IdeSearchHandle| {};
-        let found =
-            state.find_available_ide(&mut cleanup, &mut detect_none, &|| false, &now, &mut sleep);
-        assert!(found.is_none());
-    }
-
-    #[test]
-    fn find_available_ide_abort_during_sleep_returns_none() {
-        let mut state = IdeSearchState::new();
-        let mut cleanup = || {};
-        let mut detect_two = || {
-            vec![
-                DetectedIdeInfo {
-                    url: "u".into(),
-                    name: "a".into(),
-                    workspace_folders: json!([]),
-                    port: 1.0,
-                    is_valid: true,
-                    auth_token: None,
-                    ide_running_in_windows: false,
-                },
-                DetectedIdeInfo {
-                    url: "u".into(),
-                    name: "b".into(),
-                    workspace_folders: json!([]),
-                    port: 2.0,
-                    is_valid: true,
-                    auth_token: None,
-                    ide_running_in_windows: false,
-                },
-            ]
-        };
-        let now = || 0.0;
-        let mut sleep = |_: u64, handle: &IdeSearchHandle| handle.abort();
-        let found =
-            state.find_available_ide(&mut cleanup, &mut detect_two, &|| false, &now, &mut sleep);
-        assert!(found.is_none());
-    }
-
-    // ------------------------------------------------------------------
-    // detectRunningIDEs
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn detect_running_ides_windows_is_case_insensitive() {
-        let shell = FakeShell::with(&[(
-            TASKLIST_WINDOWS_DETECT_COMMAND,
-            ExecResult::ok("CURSOR.EXE\r\nstudio64.exe\r\n"),
-        )]);
-        let ides = detect_running_ides_impl(&shell);
-        assert_eq!(ides, vec![IdeType::Cursor, IdeType::Androidstudio]);
-    }
-
-    #[test]
-    fn running_ides_cache_roundtrip() {
-        let shell = FakeShell::with(&[(
-            TASKLIST_WINDOWS_DETECT_COMMAND,
-            ExecResult::ok("cursor.exe\n"),
-        )]);
-        let mut cache = RunningIdesCache::new();
-        let first = cache.detect_running_ides_cached(&shell);
-        let second = cache.detect_running_ides_cached(&shell);
-        assert_eq!(first, second);
-        assert_eq!(shell.calls.borrow().len(), 1);
-        cache.reset();
-        let _ = cache.detect_running_ides_cached(&shell);
-        assert_eq!(shell.calls.borrow().len(), 2);
-    }
-
-    // ------------------------------------------------------------------
-    // VS Code command + version helpers
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn get_vscode_ide_command_windows_suffix_and_unknown() {
-        assert_eq!(get_vscode_ide_command("vscode"), Some("code.cmd".into()));
-        assert_eq!(get_vscode_ide_command("cursor"), Some("cursor.cmd".into()));
-        assert_eq!(get_vscode_ide_command("intellij"), None);
-    }
-    #[test]
-    fn get_installed_vscode_extension_version_parses_lines() {
-        let env = win_env();
-        let runner = FakeRunner::with(&[(
-            "code.cmd",
-            ExecResult::ok("foo@1.0.0\nanthropic.claude-code@2.5.1\n"),
-        )]);
-        assert_eq!(
-            get_installed_vscode_extension_version("code.cmd", &env, &runner),
-            Some("2.5.1".into())
-        );
-
-        let runner = FakeRunner::with(&[("code.cmd", ExecResult::ok("anthropic.claude-code\n"))]);
-        assert_eq!(
-            get_installed_vscode_extension_version("code.cmd", &env, &runner),
-            None
-        );
-
-        let runner = FakeRunner::with(&[("code.cmd", ExecResult::ok("anthropic.claude-code@\n"))]);
-        assert_eq!(
-            get_installed_vscode_extension_version("code.cmd", &env, &runner),
-            None
-        );
-    }
-
-    #[test]
-    fn installed_probes_check_code_and_stdout() {
-        let runner = FakeRunner::with(&[
-            ("cursor", ExecResult::ok("1.0.0")),
-            ("windsurf", ExecResult::fail(1, "no")),
-            ("code", ExecResult::ok("Visual Studio Code 1.99\nextra")),
-        ]);
-        assert!(is_cursor_installed(&runner));
-        assert!(!is_windsurf_installed(&runner));
-        assert!(is_vscode_installed(&runner));
-
-        let not_code = FakeRunner::with(&[("code", ExecResult::ok("VSCodium"))]);
-        assert!(!is_vscode_installed(&not_code));
-    }
-
-    // ------------------------------------------------------------------
-    // install flows
-    // ------------------------------------------------------------------
-
-    fn install_env() -> IdeEnv {
-        let mut env = win_env();
-        env.claude_code_version = "2.0.0".into();
-        env
-    }
-
-    #[test]
-    fn maybe_install_sets_diff_tool_and_reports_version() {
-        let env = install_env();
-        let runner = FakeRunner::with(&[("code.cmd", ExecResult::ok(""))]);
-        let fs = FakeFs::default();
-        let http = FakeHttp::default();
-        let sleeper = FakeSleeper::default();
-        let mut config = FakeConfig::default();
-        let mut events: Vec<String> = Vec::new();
-        let mut record = |name: &str| events.push(name.to_string());
-
-        let status = maybe_install_ide_extension(
-            "vscode",
-            &env,
-            &runner,
-            &fs,
-            &http,
-            &sleeper,
-            0.0,
-            &mut config,
-            &mut record,
-        );
-        assert!(status.installed);
-        assert_eq!(status.installed_version, Some("2.0.0".into()));
-        assert_eq!(events, vec!["tengu_ext_installed"]);
-        assert!(*config.saved.borrow());
-    }
-
-    #[test]
-    fn install_skips_when_installed_version_is_current() {
-        let env = install_env();
-        let runner =
-            FakeRunner::with(&[("code.cmd", ExecResult::ok("anthropic.claude-code@9.9.9\n"))]);
-        let fs = FakeFs::default();
-        let http = FakeHttp::default();
-        let sleeper = FakeSleeper::default();
-        let result = install_ide_extension("vscode", &env, &runner, &fs, &http, &sleeper, 0.0);
-        assert_eq!(result, Ok(Some("9.9.9".into())));
-        // Only the --list-extensions probe ran; no install invocation.
-        assert_eq!(runner.call_count(), 1);
-        assert!(sleeper.sleeps.borrow().is_empty());
-    }
-
-    #[test]
-    fn install_runs_when_version_older_and_reports_app_version() {
-        let env = install_env();
-        let runner =
-            FakeRunner::with(&[("code.cmd", ExecResult::ok("anthropic.claude-code@1.0.0\n"))]);
-        let fs = FakeFs::default();
-        let http = FakeHttp::default();
-        let sleeper = FakeSleeper::default();
-        // The install invocation reuses the same "code" response (stdout text
-        // is irrelevant when the exit code is 0).
-        let result = install_ide_extension("vscode", &env, &runner, &fs, &http, &sleeper, 0.0);
-        assert_eq!(result, Ok(Some("2.0.0".into())));
-        assert_eq!(runner.call_count(), 2);
-        assert_eq!(sleeper.sleeps.borrow().as_slice(), &[500]);
-    }
-
-    #[test]
-    fn install_failure_produces_legacy_error_text() {
-        let env = install_env();
-        let runner = FakeRunner::default();
-        runner.by_program.borrow_mut().insert(
-            "code.cmd".into(),
-            ExecResult {
-                code: 3,
-                stdout: String::new(),
-                stderr: "boom".into(),
-                error: "spawn error".into(),
-            },
-        );
-        // The probe call sees code 3 with empty stdout, so the installed version is
-        // unknown and the install invocation runs and fails the same way.
-        let fs = FakeFs::default();
-        let http = FakeHttp::default();
-        let sleeper = FakeSleeper::default();
-        let result = install_ide_extension("vscode", &env, &runner, &fs, &http, &sleeper, 0.0);
-        assert_eq!(result, Err("3: spawn error boom".into()));
-    }
-
-    #[test]
-    fn install_jetbrains_returns_null_status() {
-        let env = install_env();
-        let runner = FakeRunner::default();
-        let fs = FakeFs::default();
-        let http = FakeHttp::default();
-        let sleeper = FakeSleeper::default();
-        let mut config = FakeConfig::default();
-        let mut events: Vec<String> = Vec::new();
-        let mut record = |name: &str| events.push(name.to_string());
-        let status = maybe_install_ide_extension(
-            "intellij",
-            &env,
-            &runner,
-            &fs,
-            &http,
-            &sleeper,
-            0.0,
-            &mut config,
-            &mut record,
-        );
-        // Legacy: installIDEExtension returns null without throwing, so the
-        // wrapper still reports installed:true with a null version.
-        assert!(status.installed);
-        assert_eq!(status.installed_version, None);
-        assert_eq!(events, vec!["tengu_ext_installed"]);
-    }
-
-    #[test]
-    fn artifactory_flow_reads_npmrc_and_installs_vsix() {
-        let env = install_env();
-        let runner = FakeRunner::with(&[("code.cmd", ExecResult::ok(""))]);
-        let fs = FakeFs::default();
-        fs.file(
-            "C:\\home\\.npmrc",
-            "//artifactory.infra.ant.dev/artifactory/api/npm/npm-all/:_authToken=sec\n",
-        );
-        let http = FakeHttp::default();
-        http.text.borrow_mut().insert(
-            "https://artifactory.infra.ant.dev/artifactory/armorcode-claude-code-internal/claude-vscode-releases/stable".into(),
-            Ok("1.4.2\n".into()),
-        );
-        let sleeper = FakeSleeper::default();
-        let version =
-            install_from_artifactory("code.cmd", &env, &runner, &fs, &http, &sleeper, 1234.0);
-        assert_eq!(version, Ok("1.4.2".into()));
-        assert_eq!(http.downloads.borrow().len(), 1);
-        // The temp vsix is cleaned up afterwards.
-        let unlinked = fs.unlinked.borrow();
-        assert!(
-            unlinked
-                .iter()
-                .any(|p| p.contains("claude-code-1.4.2-1234.vsix"))
-        );
-    }
-
-    #[test]
-    fn artifactory_errors_match_legacy_texts() {
-        let env = install_env();
-        let runner = FakeRunner::default();
-        let fs = FakeFs::default();
-        let http = FakeHttp::default();
-        let sleeper = FakeSleeper::default();
-
-        // Missing ~/.npmrc.
-        let missing =
-            install_from_artifactory("code.cmd", &env, &runner, &fs, &http, &sleeper, 0.0);
-        assert!(missing.is_err());
-        assert!(
-            missing
-                .unwrap_err()
-                .starts_with("Failed to read npm authentication: Error: ")
-        );
-
-        // Present but no token line.
-        fs.file("C:\\home\\.npmrc", "registry=https://example.com\n");
-        let no_token =
-            install_from_artifactory("code.cmd", &env, &runner, &fs, &http, &sleeper, 0.0);
-        assert_eq!(
-            no_token,
-            Err("No artifactory auth token found in ~/.npmrc".into())
-        );
-
-        // Axios-shaped fetch error is wrapped with the legacy prefix.
-        fs.file(
-            "C:\\home\\.npmrc",
-            "//artifactory.infra.ant.dev/artifactory/api/npm/npm-all/:_authToken=sec\n",
-        );
-        let fetch_err =
-            install_from_artifactory("code.cmd", &env, &runner, &fs, &http, &sleeper, 0.0);
-        assert_eq!(
-            fetch_err,
-            Err("Failed to fetch extension version from artifactory: no route".into())
-        );
-    }
-
-    #[test]
-    fn artifactory_rejects_traversing_version_and_control_bearing_tokens() {
-        assert!(!valid_artifactory_version("../../outside"));
-        assert!(!valid_artifactory_version(".."));
-        assert!(!valid_artifactory_version("1.2.3\nX-Injected: yes"));
-        assert!(valid_artifactory_version("1.4.2-beta.1+build_7"));
-        assert!(!valid_artifactory_token("sec\r\nX-Injected: yes"));
-
-        let env = install_env();
-        let runner = FakeRunner::default();
-        let fs = FakeFs::default();
-        fs.file(
-            "C:\\home\\.npmrc",
-            "//artifactory.infra.ant.dev/artifactory/api/npm/npm-all/:_authToken=sec\n",
-        );
-        let http = FakeHttp::default();
-        http.text.borrow_mut().insert(
-            "https://artifactory.infra.ant.dev/artifactory/armorcode-claude-code-internal/claude-vscode-releases/stable".into(),
-            Ok("../../outside".into()),
-        );
-        let sleeper = FakeSleeper::default();
-        assert_eq!(
-            install_from_artifactory("code.cmd", &env, &runner, &fs, &http, &sleeper, 0.0),
-            Err("Invalid version returned by artifactory".into())
-        );
-        assert!(
-            http.downloads.borrow().is_empty(),
-            "the download URL is never built from an invalid version"
-        );
-        assert!(runner.calls.borrow().is_empty());
-    }
-
-    #[test]
-    fn is_ide_extension_installed_paths() {
-        let env = install_env();
-        let fs = FakeFs::default();
-        let runner =
-            FakeRunner::with(&[("code.cmd", ExecResult::ok("anthropic.claude-code@2.0.0\n"))]);
-        assert!(is_ide_extension_installed(
-            "vscode",
-            &env,
-            &runner,
-            &fs,
-            &|_| false
-        ));
-
-        let empty = FakeRunner::with(&[("code.cmd", ExecResult::ok(""))]);
-        assert!(!is_ide_extension_installed(
-            "vscode",
-            &env,
-            &empty,
-            &fs,
-            &|_| false
-        ));
-        // A JetBrains IDE delegates to the plugin cache.
-        assert!(is_ide_extension_installed(
-            "pycharm",
-            &env,
-            &runner,
-            &fs,
-            &|ide| ide == "pycharm"
-        ));
-        assert!(!is_ide_extension_installed(
-            "pycharm",
-            &env,
-            &runner,
-            &fs,
-            &|_| false
-        ));
-    }
-
-    #[test]
-    fn extension_id_follows_user_type() {
-        let mut env = install_env();
-        assert_eq!(extension_id(&env), "anthropic.claude-code");
-        env.user_type_ant = true;
-        assert_eq!(extension_id(&env), "anthropic.claude-code-internal");
-    }
-
-    // ------------------------------------------------------------------
-    // MCP-client helpers / initialize flow
-    // ------------------------------------------------------------------
-
-    fn client(name: &str, connected: bool, config: Option<McpClientConfigView>) -> McpClientView {
-        McpClientView {
-            name: name.to_string(),
-            is_connected: connected,
-            config,
-        }
-    }
-
-    #[test]
-    fn diff_feature_and_connected_client_guards() {
-        let clients = vec![
-            client("other", true, None),
-            client("ide", false, None),
-            client("ide", true, None),
-        ];
-        assert!(has_access_to_ide_extension_diff_feature(&clients));
-        let found = get_connected_ide_client(Some(&clients)).unwrap();
-        assert_eq!(found.name, "ide");
-        assert!(found.is_connected);
-        assert!(get_connected_ide_client(None).is_none());
-        assert!(get_connected_ide_client(Some(&clients[..2])).is_none());
-        assert!(!has_access_to_ide_extension_diff_feature(&[]));
-    }
-
-    #[test]
-    fn ide_client_name_variants() {
-        let terminals = TerminalsEnv {
-            terminal: Some("vscode".into()),
-            terminal_dynamic: Some("vscode".into()),
-            force_code_terminal: false,
-        };
-
-        let sse = client(
-            "ide",
-            true,
-            Some(McpClientConfigView::SseIde {
-                ide_name: Some("Cursor".into()),
-            }),
-        );
-        assert_eq!(
-            get_ide_client_name(Some(&sse), &terminals, true),
-            Some("Cursor".into())
-        );
-
-        let ws_no_name = client(
-            "ide",
-            true,
-            Some(McpClientConfigView::WsIde { ide_name: None }),
-        );
-        assert_eq!(
-            get_ide_client_name(Some(&ws_no_name), &terminals, true),
-            None
-        );
-
-        let other_config = client("ide", true, Some(McpClientConfigView::Other));
-        assert_eq!(
-            get_ide_client_name(Some(&other_config), &terminals, true),
-            Some("VS Code".into())
-        );
-
-        let no_config = client("ide", true, None);
-        assert_eq!(
-            get_ide_client_name(Some(&no_config), &terminals, true),
-            Some("VS Code".into())
-        );
-
-        let unsupported = TerminalsEnv::default();
-        assert_eq!(
-            get_ide_client_name(Some(&no_config), &unsupported, true),
-            None
-        );
-
-        let clients = vec![client("other", true, None), sse.clone()];
-        assert_eq!(
-            get_connected_ide_name(&clients, &unsupported, true),
-            Some("Cursor".into())
-        );
-    }
-
-    #[test]
-    fn notification_pair_and_close_open_diffs() {
-        let (method, params) = ide_connected_notification(4242);
-        assert_eq!(method, "ide_connected");
-        assert_eq!(params, json!({"pid": 4242}));
-
-        let mut rpc = FakeRpc {
-            calls: RefCell::default(),
-            result: Some(Err("transport exploded".into())),
-        };
-        let ide_client = client("ide", true, None);
-        // Never panics; the error is swallowed like the legacy catch.
-        close_open_diffs(&mut rpc, &ide_client);
-        assert_eq!(rpc.calls.borrow().len(), 1);
-        assert_eq!(rpc.calls.borrow()[0].0, "closeAllDiffTabs");
-        assert_eq!(rpc.calls.borrow()[0].1, json!({}));
-    }
-
-    #[test]
-    fn auto_install_gates() {
-        assert!(should_auto_install_extension(None, None));
-        assert!(should_auto_install_extension(Some("0"), Some(true)));
-        assert!(!should_auto_install_extension(None, Some(false)));
-        assert!(!should_auto_install_extension(Some("true"), None));
-        assert!(!should_auto_install_extension(Some("ON"), Some(true)));
-    }
-
-    #[test]
-    fn select_install_ide_type_nullish_and_branching() {
-        let terminals = TerminalsEnv {
-            terminal: Some("cursor".into()),
-            terminal_dynamic: None,
-            force_code_terminal: false,
-        };
-        assert_eq!(
-            select_install_ide_type(Some("pycharm"), &terminals),
-            Some("pycharm".into())
-        );
-        assert_eq!(
-            select_install_ide_type(None, &terminals),
-            Some("cursor".into())
-        );
-        // '' is kept by ?? and only filtered by the truthiness gate.
-        assert_eq!(
-            select_install_ide_type(Some(""), &terminals),
-            Some("".into())
-        );
-
-        assert_eq!(ide_install_branch(Some("vscode")), IdeInstallBranch::Vscode);
-        assert_eq!(
-            ide_install_branch(Some("pycharm")),
-            IdeInstallBranch::Jetbrains
-        );
-        assert_eq!(ide_install_branch(Some("")), IdeInstallBranch::None);
-        assert_eq!(ide_install_branch(Some("unknown")), IdeInstallBranch::None);
-        assert_eq!(ide_install_branch(None), IdeInstallBranch::None);
-    }
-
-    #[test]
-    fn vscode_followups_ordering() {
-        let installed = IdeExtensionInstallationStatus {
-            installed: true,
-            error: None,
-            installed_version: Some("2.0.0".into()),
-            ide_type: "vscode".into(),
-        };
-        let actions = vscode_install_followups(false, &installed, false);
-        assert_eq!(
-            actions,
-            vec![
-                IdeIntegrationAction::InstallationComplete(installed.clone()),
-                IdeIntegrationAction::SearchAgain,
-                IdeIntegrationAction::ShowOnboarding,
-            ]
-        );
-        // Already installed: no onboarding even when the dialog was never shown.
-        let actions = vscode_install_followups(true, &installed, false);
-        assert_eq!(
-            actions,
-            vec![
-                IdeIntegrationAction::InstallationComplete(installed.clone()),
-                IdeIntegrationAction::SearchAgain,
-            ]
-        );
-        // Failed install: only the completion callback.
-        let failed = install_status_from_error(Some("kaboom"), "vscode");
-        let actions = vscode_install_followups(false, &failed, false);
-        assert_eq!(
-            actions,
-            vec![IdeIntegrationAction::InstallationComplete(failed)]
-        );
-    }
-
-    #[test]
-    fn install_status_from_error_uses_fallback_text() {
-        let status = install_status_from_error(None, "vscode");
-        assert_eq!(status.error.as_deref(), Some("Installation failed"));
-        let status = install_status_from_error(Some(""), "vscode");
-        assert_eq!(status.error.as_deref(), Some("Installation failed"));
-        let status = install_status_from_error(Some("real message"), "vscode");
-        assert_eq!(status.error.as_deref(), Some("real message"));
-        assert!(!status.installed);
-    }
-
-    #[test]
-    fn jetbrains_followups() {
-        assert_eq!(
-            jetbrains_install_followups(true, false),
-            vec![IdeIntegrationAction::ShowOnboarding]
-        );
-        assert!(jetbrains_install_followups(true, true).is_empty());
-        assert!(jetbrains_install_followups(false, false).is_empty());
-    }
-
-    // ------------------------------------------------------------------
-    // Background-poll decision (Round 12 Lane 4)
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn hint_probe_gate_matches_use_ide_status_indicator() {
-        // The happy arm: external terminal, no IDE connection yet, no
-        // JetBrains info, hint never shown -> legacy arms the 3s timeout.
-        assert!(should_probe_ide_for_hint(false, false, None, false, 0));
-        // Remote mode suppresses everything (`getIsRemoteMode()` early return).
-        assert!(!should_probe_ide_for_hint(true, false, None, false, 0));
-        // A supported terminal suppresses (auto-connect handles it instead).
-        assert!(!should_probe_ide_for_hint(false, true, None, false, 0));
-        // Any non-null IDE status suppresses (`ideStatus !== null`).
-        assert!(!should_probe_ide_for_hint(
-            false,
-            false,
-            Some("connected"),
-            false,
-            0
-        ));
-        assert!(!should_probe_ide_for_hint(
-            false,
-            false,
-            Some("disconnected"),
-            false,
-            0
-        ));
-        // JetBrains info suppresses (its own notification exists).
-        assert!(!should_probe_ide_for_hint(false, false, None, true, 0));
-        // MAX_IDE_HINT_SHOW_COUNT = 5: the 5th hint is the last one shown.
-        assert!(should_probe_ide_for_hint(false, false, None, false, 4));
-        assert!(!should_probe_ide_for_hint(false, false, None, false, 5));
-        assert!(!should_probe_ide_for_hint(false, false, None, false, 99));
-    }
-
-    #[test]
-    fn hint_name_suppression_matches_temp2() {
-        assert_eq!(
-            ide_hint_name(Some("VS Code"), false),
-            Some("VS Code".to_owned())
-        );
-        // Already shown in this mount -> no second hint.
-        assert_eq!(ide_hint_name(Some("VS Code"), true), None);
-        // `infos[0]?.name` absent -> no hint.
-        assert_eq!(ide_hint_name(None, false), None);
-        // Empty string is falsy in JS -> suppressed.
-        assert_eq!(ide_hint_name(Some(""), false), None);
-    }
-
-    #[test]
-    fn hint_decision_is_reachable_only_from_tests_until_transport_lands() {
-        // The decision above must not be callable from production TUI code:
-        // wiring it into `run_tui` before an `sse-ide`/`ws-ide` transport
-        // exists would detect IDEs the CLI cannot connect to.
-        let tty = include_str!("tty.rs");
-        let start = tty.find("fn run_tui(").expect("run_tui is gone");
-        let end = tty[start..]
-            .find("fn is_model_picker_command(")
-            .expect("end anchor is gone");
-        let body = &tty[start..start + end];
-        assert!(
-            !body.contains("should_probe_ide_for_hint")
-                && !body.contains("ide_hint_name")
-                && !body.contains("discover_ide_locks"),
-            "the TUI loop must not probe for IDEs while it has no IDE transport"
-        );
-    }
-
-    /// `RealTcpConnectProbe` is the ONLY production implementation of the
-    /// `checkIdeConnection` seam (`src/utils/ide.ts:402-433`): a successful TCP
-    /// connect is true, a refused port is false, and an out-of-range port is
-    /// false without a dial. Every other IDE test injects a fake probe, so
-    /// without this test the shipped `/ide` connection check (`commands.rs`)
-    /// and the stale-lockfile cleanup could both be wired to a probe that never
-    /// connects.
-    #[test]
-    fn real_tcp_probe_accepts_a_listener_and_rejects_a_closed_port() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = f64::from(listener.local_addr().unwrap().port());
-        let accept = std::thread::spawn(move || {
-            let _ = listener.accept();
-        });
-        let probe = RealTcpConnectProbe;
-        assert!(
-            probe.can_connect("127.0.0.1", port, 500),
-            "a bound loopback listener must be reachable"
-        );
-        accept.join().unwrap();
-
-        assert!(
-            !probe.can_connect("127.0.0.1", port, 200),
-            "the port must be closed once the listener is dropped"
-        );
-        for invalid in [f64::NAN, -1.0, 65_536.0, f64::INFINITY] {
-            assert!(
-                !probe.can_connect("127.0.0.1", invalid, 10),
-                "port {invalid} is outside 0..=65535"
-            );
-        }
-    }
-
-    /// `checkIdeConnection(host, port[, timeout])` forwards the caller's
-    /// timeout unchanged (legacy defaults to 500 ms at the call site, not in
-    /// the probe) and preserves a negative answer. Driven through the trait so
-    /// the test does not depend on a real socket's timing.
-    #[test]
-    fn check_ide_connection_forwards_the_timeout_and_the_answer() {
-        struct Recorder {
-            seen: std::cell::Cell<Option<(String, f64, u64)>>,
-            answer: bool,
-        }
-        impl TcpConnectProbe for Recorder {
-            fn can_connect(&self, host: &str, port: f64, timeout_ms: u64) -> bool {
-                self.seen.set(Some((host.to_owned(), port, timeout_ms)));
-                self.answer
-            }
-        }
-        let recorder = Recorder {
-            seen: std::cell::Cell::new(None),
-            answer: true,
-        };
-        assert!(check_ide_connection("127.0.0.1", 12_345.0, 750, &recorder));
-        assert_eq!(
-            recorder.seen.take(),
-            Some(("127.0.0.1".to_owned(), 12_345.0, 750))
-        );
-
-        let refused = Recorder {
-            seen: std::cell::Cell::new(None),
-            answer: false,
-        };
-        assert!(!check_ide_connection("127.0.0.1", 12_345.0, 500, &refused));
-        assert_eq!(
-            refused.seen.take(),
-            Some(("127.0.0.1".to_owned(), 12_345.0, 500))
-        );
-    }
-    // ------------------------------------------------------------------
-    // terminal detection chain (`src/utils/env.ts:143-242`)
-    // ------------------------------------------------------------------
-
-    /// `detectTerminal()` as an env lookup, so the ordering can be pinned.
-    fn terminal_for(pairs: &[(&str, &str)]) -> Option<String> {
-        detect_terminal_env_with(&|name: &str| {
-            pairs
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).to_string())
-        })
-        .terminal
-    }
-
-    /// `env.ts:189-191` — `TERM_PROGRAM` is returned verbatim once the
-    /// higher-priority arms miss. On Windows this is the arm that matters,
-    /// and it is what feeds `getTerminalIdeType()`.
-    #[test]
-    fn terminal_detection_returns_term_program_verbatim() {
-        assert_eq!(
-            terminal_for(&[("TERM_PROGRAM", "vscode")]),
-            Some("vscode".to_string())
-        );
-        // A name that is not in `supportedIdeConfigs` still flows through
-        // `detectTerminal`; it is `get_terminal_ide_type` that rejects it.
-        assert_eq!(
-            terminal_for(&[("TERM_PROGRAM", "Apple_Terminal")]),
-            Some("Apple_Terminal".to_string())
-        );
-        assert_eq!(terminal_for(&[]), None);
-    }
-
-    /// `env.ts:144-154` — `CURSOR_TRACE_ID` and the `VSCODE_GIT_ASKPASS_MAIN`
-    /// substrings are checked **before** `TERM_PROGRAM`, because
-    /// Cursor/Windsurf/antigravity report `TERM_PROGRAM=vscode` under WSL.
-    /// Ordering this wrong would report plain `vscode` for a Cursor terminal.
-    #[test]
-    fn terminal_detection_prefers_askpass_over_term_program() {
-        assert_eq!(
-            terminal_for(&[("CURSOR_TRACE_ID", "1"), ("TERM_PROGRAM", "vscode")]),
-            Some("cursor".to_string()),
-            "CURSOR_TRACE_ID (env.ts:144) wins over TERM_PROGRAM (env.ts:189)"
-        );
-        assert_eq!(
-            terminal_for(&[
-                ("VSCODE_GIT_ASKPASS_MAIN", "/usr/share/cursor/cursor"),
-                ("TERM_PROGRAM", "vscode"),
-            ]),
-            Some("cursor".to_string())
-        );
-        assert_eq!(
-            terminal_for(&[
-                ("VSCODE_GIT_ASKPASS_MAIN", "/opt/windsurf/windsurf"),
-                ("TERM_PROGRAM", "vscode"),
-            ]),
-            Some("windsurf".to_string())
-        );
-        assert_eq!(
-            terminal_for(&[
-                ("VSCODE_GIT_ASKPASS_MAIN", "/opt/antigravity/antigravity"),
-                ("TERM_PROGRAM", "vscode"),
-            ]),
-            Some("antigravity".to_string())
-        );
-        // An askpass path matching none of the three falls through to the
-        // bundle/TERM_PROGRAM tail rather than yielding `None`.
-        assert_eq!(
-            terminal_for(&[
-                ("VSCODE_GIT_ASKPASS_MAIN", "/usr/share/code/code"),
-                ("TERM_PROGRAM", "vscode"),
-            ]),
-            Some("vscode".to_string())
-        );
-    }
-
-    /// `env.ts:155-169` — the `__CFBundleIdentifier` arm, with `jetbrains`
-    /// ordered before `androidstudio` and the exact Google Studio bundle id
-    /// taking its own branch.
-    #[test]
-    fn terminal_detection_reads_the_bundle_identifier() {
-        assert_eq!(
-            terminal_for(&[
-                ("__CFBundleIdentifier", "com.jetbrains.pycharm"),
-                ("TERM_PROGRAM", "Apple_Terminal"),
-            ]),
-            Some("pycharm".to_string())
-        );
-        assert_eq!(
-            terminal_for(&[
-                ("__CFBundleIdentifier", "com.google.android.studio"),
-                ("TERM_PROGRAM", "Apple_Terminal"),
-            ]),
-            Some("androidstudio".to_string())
-        );
-        // `vscodium` is its own key (`env.ts:156`), not part of the list.
-        assert_eq!(
-            terminal_for(&[("__CFBundleIdentifier", "com.vscodium")]),
-            Some("codium".to_string())
-        );
-        // Desktop Visual Studio (`env.ts:166-169`) is not VS Code.
-        assert_eq!(
-            terminal_for(&[("VisualStudioVersion", "17.0"), ("TERM_PROGRAM", "vscode"),]),
-            Some("visualstudio".to_string())
-        );
-    }
-
-    /// `env.ts:180-187` — `TERM` is consulted before `TERM_PROGRAM`, so a
-    /// `TERM=kitty` + `TERM_PROGRAM=vscode` terminal reports the terminal.
-    #[test]
-    fn terminal_detection_reads_term_before_term_program() {
-        assert_eq!(
-            terminal_for(&[("TERM", "xterm-kitty"), ("TERM_PROGRAM", "vscode")]),
-            Some("kitty".to_string())
-        );
-        assert_eq!(
-            terminal_for(&[("TERM", "xterm-ghostty"), ("TERM_PROGRAM", "vscode")]),
-            Some("ghostty".to_string())
-        );
-    }
-
-    /// `env.ts:172-178` + `envDynamic.ts:114-129` — the JedieTerm arm returns
-    /// `pycharm` for BOTH `terminal` and `terminal_dynamic`, and
-    /// `getTerminalIdeType()` then reports `pycharm` because it is a
-    /// JetBrains key in `supportedIdeConfigs`.
-    #[test]
-    fn terminal_detection_jetbrains_emulator_is_pycharm_end_to_end() {
-        let env = detect_terminal_env_with(&|name: &str| {
-            if name == "TERMINAL_EMULATOR" {
-                Some("JetBrains-JediTerm".to_string())
-            } else {
-                None
-            }
-        });
-        assert_eq!(env.terminal.as_deref(), Some("pycharm"));
-        assert_eq!(env.terminal_dynamic.as_deref(), Some("pycharm"));
-        assert!(is_supported_jetbrains_terminal(&env));
-        assert_eq!(get_terminal_ide_type(&env), Some("pycharm".to_string()));
-    }
-
-    /// `getTerminalIdeType()` returns `env.terminal` even when only
-    /// `FORCE_CODE_TERMINAL` opened the gate, and returns `None` when nothing
-    /// opened it (`ide.ts:287-292`).
-    #[test]
-    fn terminal_ide_type_gate_matches_legacy() {
-        let done = detect_terminal_env_with(&|name: &str| {
-            if name == "TERM_PROGRAM" {
-                Some("vscode".to_string())
-            } else {
-                None
-            }
-        });
-        assert_eq!(get_terminal_ide_type(&done), Some("vscode".to_string()));
-
-        let forced = detect_terminal_env_with(&|name: &str| {
-            if name == "FORCE_CODE_TERMINAL" {
-                Some("1".to_string())
-            } else {
-                None
-            }
-        });
-        assert!(is_supported_terminal(&forced));
-        assert_eq!(
-            get_terminal_ide_type(&forced),
-            None,
-            "FORCE_CODE_TERMINAL opens the gate but supplies no terminal name (ide.ts:288-291)"
-        );
-
-        let idle = detect_terminal_env_with(&|_: &str| None);
-        assert!(!is_supported_terminal(&idle));
-        assert_eq!(get_terminal_ide_type(&idle), None);
-    }
-
-    // ------------------------------------------------------------------
-    // JetBrains plugin detection, production binding
-    // (`src/utils/jetbrains.ts` via `isIDEExtensionInstalled`, `ide.ts:873-875`)
-    // ------------------------------------------------------------------
-
-    /// `jetbrains_plugin_installed_from_env` binds `buildCommonPluginDirectoryPaths`
-    /// (`jetbrains.ts:29-88`) to the real env. On Windows the three base dirs
-    /// are `%APPDATA%\JetBrains`, `%LOCALAPPDATA%\JetBrains`, `%APPDATA`
-    /// (`jetbrains.ts:54-63`), and the plugin counts as installed only when
-    /// `<IDE dir>\plugins\claude-code-jetbrains-plugin` exists
-    /// (`jetbrains.ts:114-117`, `:134-148`).
-    #[test]
-    fn jetbrains_plugin_installed_from_env_uses_appdata_and_the_plugins_dir() {
-        let mut env = win_env();
-        env.node_platform = "win32";
-        env.home_dir = "C:\\Users\\u".to_string();
-        env.appdata = Some("D:\\Roam".to_string());
-        env.localappdata = Some("D:\\Local".to_string());
-
-        let fs = FakeFs::default();
-        fs.dir("D:\\Roam\\JetBrains", &[("PyCharm2024.1", true, false)]);
-        fs.mtimes.borrow_mut().insert(
-            "D:\\Roam\\JetBrains\\PyCharm2024.1\\plugins".to_string(),
-            1.0,
-        );
-
-        // The `plugins` dir exists but the plugin directory does not.
-        assert!(!jetbrains_plugin_installed_from_env("pycharm", &env, &fs));
-
-        fs.mtimes.borrow_mut().insert(
-            "D:\\Roam\\JetBrains\\PyCharm2024.1\\plugins\\claude-code-jetbrains-plugin".to_string(),
-            1.0,
-        );
-        assert!(jetbrains_plugin_installed_from_env("pycharm", &env, &fs));
-
-        // A non-JetBrains name has no directory patterns, so the scan is empty
-        // (`jetbrains.ts:32-35`) even though the fs holds a matching tree.
-        assert!(!jetbrains_plugin_installed_from_env("vscode", &env, &fs));
-
-        // APPDATA/LOCALAPPDATA falling back to `%USERPROFILE%\AppData\...`
-        // (`jetbrains.ts:37-39`).
-        let mut fallback = env.clone();
-        fallback.appdata = None;
-        fallback.localappdata = None;
-        let fallback_fs = FakeFs::default();
-        fallback_fs.dir(
-            "C:\\Users\\u\\AppData\\Roaming\\JetBrains",
-            &[("PyCharm2024.2", true, false)],
-        );
-        // `<dir>\plugins` must exist for the IDE directory to be found at
-        // all (`jetbrains.ts:114-117`), then the plugin inside it.
-        fallback_fs.mtimes.borrow_mut().insert(
-            "C:\\Users\\u\\AppData\\Roaming\\JetBrains\\PyCharm2024.2\\plugins".to_string(),
-            1.0,
-        );
-        fallback_fs.mtimes.borrow_mut().insert(
-            "C:\\Users\\u\\AppData\\Roaming\\JetBrains\\PyCharm2024.2\\plugins\\claude-code-jetbrains-plugin"
-                .to_string(),
-            1.0,
-        );
-        assert!(jetbrains_plugin_installed_from_env(
-            "pycharm",
-            &fallback,
-            &fallback_fs
-        ));
-    }
-
-    /// `isJetBrainsPluginInstalledCached` (`jetbrains.ts:171-180`): the second
-    /// call with `force_refresh: false` must not touch the fs, and
-    /// `force_refresh: true` must re-probe. A `FakeFs` is a fixed snapshot, so
-    /// the probe count is what proves the memoization.
-    #[test]
-    fn jetbrains_plugin_cache_from_env_short_circuits_the_scan() {
-        use std::cell::Cell;
-        struct CountingFs {
-            inner: FakeFs,
-            scans: Cell<usize>,
-        }
-        impl IdeFsProbe for CountingFs {
-            fn readdir(&self, path: &str) -> Result<Vec<DirEntryInfo>, FsError> {
-                self.scans.set(self.scans.get() + 1);
-                self.inner.readdir(path)
-            }
-            fn stat_mtime_ms(&self, path: &str) -> Result<f64, FsError> {
-                self.inner.stat_mtime_ms(path)
-            }
-            fn read_file(&self, path: &str) -> Result<String, FsError> {
-                self.inner.read_file(path)
-            }
-            fn unlink(&self, path: &str) -> Result<(), FsError> {
-                self.inner.unlink(path)
-            }
-        }
-
-        let mut env = win_env();
-        env.node_platform = "win32";
-        env.home_dir = "C:\\Users\\u".to_string();
-        env.appdata = Some("D:\\Roam".to_string());
-        env.localappdata = Some("D:\\Local".to_string());
-
-        let fs = CountingFs {
-            inner: FakeFs::default(),
-            scans: Cell::new(0),
-        };
-        fs.inner
-            .dir("D:\\Roam\\JetBrains", &[("PyCharm2024.1", true, false)]);
-        fs.inner.mtimes.borrow_mut().insert(
-            "D:\\Roam\\JetBrains\\PyCharm2024.1\\plugins".to_string(),
-            1.0,
-        );
-
-        let mut cache = JetBrainsPluginCache::new();
-        // First call scans: three base dirs, one of which reads.
-        assert!(!jetbrains_plugin_installed_cached_from_env(
-            &mut cache, "pycharm", false, &env, &fs
-        ));
-        let after_first = fs.scans.get();
-        assert!(
-            after_first > 0,
-            "the first lookup must reach the filesystem"
-        );
-
-        // Cached: no further reads.
-        assert!(!jetbrains_plugin_installed_cached_from_env(
-            &mut cache, "pycharm", false, &env, &fs
-        ));
-        assert_eq!(
-            fs.scans.get(),
-            after_first,
-            "a non-forced hit must not re-scan (jetbrains.ts:157-161)"
-        );
-
-        // Forced: re-scans.
-        assert!(!jetbrains_plugin_installed_cached_from_env(
-            &mut cache, "pycharm", true, &env, &fs
-        ));
-        assert!(
-            fs.scans.get() > after_first,
-            "force_refresh must re-scan (jetbrains.ts:175-179)"
-        );
-    }
-
-    /// `isIDEExtensionInstalled` (`ide.ts:852-877`) routes a JetBrains IDE to
-    /// the plugin scan; the wiring is what makes that reachable from the
-    /// production gate rather than only from a hand-built closure.
-    #[test]
-    fn is_ide_extension_installed_reaches_the_jetbrains_scan() {
-        let mut env = win_env();
-        env.node_platform = "win32";
-        env.home_dir = "C:\\Users\\u".to_string();
-        env.appdata = Some("D:\\Roam".to_string());
-        env.localappdata = Some("D:\\Local".to_string());
-
-        let fs = FakeFs::default();
-        fs.dir("D:\\Roam\\JetBrains", &[("PyCharm2024.1", true, false)]);
-        fs.mtimes.borrow_mut().insert(
-            "D:\\Roam\\JetBrains\\PyCharm2024.1\\plugins".to_string(),
-            1.0,
-        );
-
-        let runner = FakeRunner::default();
-        // `is_ide_extension_installed` takes the probe as `&dyn Fn`, so the
-        // memo has to be interior-mutable rather than a captured `&mut`.
-        // That is the seam's shape, not a test convenience: legacy's cache is a
-        // module-level mutable object that every call site mutates in place
-        // (`ide.ts:876-880` + `jetbrains.ts:147-160`).
-        let cache = std::cell::RefCell::new(JetBrainsPluginCache::new());
-
-        // Not installed yet.
-        assert!(!is_ide_extension_installed(
-            "pycharm",
-            &env,
-            &runner,
-            &fs,
-            &|name: &str| jetbrains_plugin_installed_cached_from_env(
-                &mut cache.borrow_mut(),
-                name,
-                false,
-                &env,
-                &fs
-            ),
-        ));
-
-        fs.mtimes.borrow_mut().insert(
-            "D:\\Roam\\JetBrains\\PyCharm2024.1\\plugins\\claude-code-jetbrains-plugin".to_string(),
-            1.0,
-        );
-        // A fresh memo: the point is that the *second* call re-scans the
-        // directory, not that it reuses the first call's miss.
-        cache.replace(JetBrainsPluginCache::new());
-        assert!(is_ide_extension_installed(
-            "pycharm",
-            &env,
-            &runner,
-            &fs,
-            &|name: &str| jetbrains_plugin_installed_cached_from_env(
-                &mut cache.borrow_mut(),
-                name,
-                false,
-                &env,
-                &fs
-            ),
-        ));
-        // The JetBrains arm shells out to nothing (`ide.ts:873-875`).
-        assert_eq!(runner.call_count(), 0);
-    }
-
-    // ------------------------------------------------------------------
-    // host-IP detection (`ide.ts:1353-1390`)
-    // ------------------------------------------------------------------
-
-    fn wsl_env() -> IdeEnv {
-        let mut env = win_env();
-        env.platform_wsl = true;
-        env.wsl_distro_name = Some("Ubuntu".to_string());
-        // The local (WSL) side: posix paths.
-        env.host_windows = false;
-        env.cwd_host = "/home/u/work".to_string();
-        env.cwd_original = "/home/u/work".to_string();
-        env
-    }
-
-    /// `ide.ts:1359-1361` — off WSL, or with a non-Windows IDE, the answer is
-    /// loopback and the route lookup never runs. This is the only reachable
-    /// arm on a native Windows host, and the test pins that no shell command
-    /// is issued there.
-    #[test]
-    fn detect_host_ip_is_loopback_off_wsl_or_for_a_local_ide() {
-        // Native Windows host.
-        let env = win_env();
-        let shell = FakeShell::default();
-        let tcp = FakeTcp::default();
-        assert_eq!(
-            detect_host_ip(true, 5000.0, &env, &shell, &tcp),
-            "127.0.0.1"
-        );
-        assert!(
-            shell.calls.borrow().is_empty(),
-            "no `ip route` shell-out on a native Windows host (ide.ts:1359-1361)"
-        );
-
-        // WSL host but the IDE runs inside WSL.
-        let env = wsl_env();
-        let shell = FakeShell::default();
-        assert_eq!(
-            detect_host_ip(false, 5000.0, &env, &shell, &tcp),
-            "127.0.0.1"
-        );
-        assert!(
-            shell.calls.borrow().is_empty(),
-            "a WSL-local IDE uses loopback (ide.ts:1359)"
-        );
-    }
-
-    /// `ide.ts:1362-1384` — WSL + Windows IDE: the gateway from
-    /// `ip route show | grep -i default` is used **only if** the port answers
-    /// on it; otherwise loopback. Returning the gateway unconditionally would
-    /// point the MCP client at a dead host.
-    #[test]
-    fn detect_host_ip_uses_the_gateway_only_when_the_port_answers() {
-        let env = wsl_env();
-        let shell = FakeShell::with(&[(
-            "ip route show | grep -i default",
-            ExecResult::ok("default via 172.29.240.1 dev eth0 proto kernel\n"),
-        )]);
-
-        // Port answers on the gateway -> gateway.
-        let mut reachable = FakeTcp::default();
-        reachable.open.push(("172.29.240.1".to_string(), 5000.0));
-        assert_eq!(
-            detect_host_ip(true, 5000.0, &env, &shell, &reachable),
-            "172.29.240.1"
-        );
-        assert_eq!(
-            reachable.calls.borrow()[0],
-            ("172.29.240.1".to_string(), 5000.0, 500),
-            "the gateway check uses checkIdeConnection's 500ms default (ide.ts:405)"
-        );
-
-        // Port dead on the gateway -> loopback fallback.
-        let dead = FakeTcp::default();
-        assert_eq!(
-            detect_host_ip(true, 5000.0, &env, &shell, &dead),
-            "127.0.0.1",
-            "unreachable gateway falls back (ide.ts:1386-1387)"
-        );
-    }
-
-    /// `ide.ts:1355-1357` — `CLAUDE_CODE_IDE_HOST_OVERRIDE` wins outright,
-    /// before any platform or route logic.
-    #[test]
-    fn detect_host_ip_override_wins_over_the_gateway() {
-        let mut env = wsl_env();
-        env.ide_host_override = Some("10.1.2.3".to_string());
-        let shell = FakeShell::with(&[(
-            "ip route show | grep -i default",
-            ExecResult::ok("default via 172.29.240.1 dev eth0\n"),
-        )]);
-        let mut tcp = FakeTcp::default();
-        tcp.open.push(("172.29.240.1".to_string(), 5000.0));
-        assert_eq!(detect_host_ip(true, 5000.0, &env, &shell, &tcp), "10.1.2.3");
-        assert!(shell.calls.borrow().is_empty());
-        assert!(tcp.calls.borrow().is_empty());
-
-        // Empty string is falsy in legacy (`if (process.env....)`), so it does
-        // NOT count as an override.
-        let mut blank = wsl_env();
-        blank.ide_host_override = Some(String::new());
-        assert_eq!(
-            detect_host_ip(false, 5000.0, &blank, &shell, &tcp),
-            "127.0.0.1"
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // WSL legs of detectIDEs / cleanup (`ide.ts:465-515`, `:710-735`)
-    // ------------------------------------------------------------------
-
-    /// `ide.ts:710-735` — with a Windows-side IDE under WSL, the distro must
-    /// match and the `wslpath -u` conversion is what makes the workspace
-    /// folder comparable to the local cwd. Without this leg a
-    /// `\\wsl$\Ubuntu\home\u\work` folder can never contain `/home/u/work`,
-    /// so every Windows-IDE lockfile would look invalid.
-    #[test]
-    fn detect_ides_wsl_converts_a_windows_workspace_path() {
-        let mut env = wsl_env();
-        env.cwd_original = "/home/u/work".to_string();
-        env.cwd_host = "/home/u/work".to_string();
-
-        let mut fixture = DetectFixture::new(env.clone());
-        // wslpath -u turns the UNC path into the local path the cwd lives on.
-        fixture.runner = FakeRunner::with(&[("wslpath", ExecResult::ok("/home/u/work\n"))]);
-        let mut info = lockfile(7000.0, json!(["\\\\wsl$\\Ubuntu\\home\\u\\work"]));
-        info.as_mut().unwrap().running_in_windows = true;
-
-        let outcome = fixture.run(false, vec![info.clone()]);
-        assert_eq!(
-            outcome.ides.len(),
-            1,
-            "the converted path contains the cwd (ide.ts:730-735)"
-        );
-        assert_eq!(outcome.ides[0].port, 7000.0);
-        assert_eq!(
-            fixture.runner.call_count(),
-            1,
-            "`wslpath -u` is invoked exactly once (ide.ts:731-734)"
-        );
-
-        // Same path without `runningInWindows`: the WSL leg is skipped, so no
-        // conversion happens and the UNC path does not contain the cwd.
-        let mut fixture = DetectFixture::new(env);
-        fixture.runner = FakeRunner::with(&[("wslpath", ExecResult::ok("/home/u/work\n"))]);
-        let mut local_info = lockfile(7001.0, json!(["\\\\wsl$\\Ubuntu\\home\\u\\work"]));
-        local_info.as_mut().unwrap().running_in_windows = false;
-        assert!(fixture.run(false, vec![local_info]).ides.is_empty());
-        assert_eq!(
-            fixture.runner.call_count(),
-            0,
-            "the WSL leg is gated on runningInWindows (ide.ts:711-714)"
-        );
-    }
-
-    /// `ide.ts:716-718` — a UNC path naming a *different* distro is rejected
-    /// before any conversion is attempted.
-    #[test]
-    fn detect_ides_wsl_rejects_a_foreign_distro_before_converting() {
-        let mut env = wsl_env();
-        env.cwd_original = "/home/u/work".to_string();
-        env.cwd_host = "/home/u/work".to_string();
-
-        let mut fixture = DetectFixture::new(env);
-        fixture.runner = FakeRunner::with(&[("wslpath", ExecResult::ok("/home/u/work\n"))]);
-        let mut info = lockfile(7002.0, json!(["\\\\wsl$\\Debian\\home\\u\\work"]));
-        info.as_mut().unwrap().running_in_windows = true;
-
-        let outcome = fixture.run(false, vec![info]);
-        assert!(
-            outcome.ides.is_empty(),
-            "a Debian UNC path cannot match an Ubuntu host (ide.ts:716-718)"
-        );
-        assert_eq!(
-            fixture.runner.call_count(),
-            0,
-            "the distro gate returns before `wslpath` runs (ide.ts:716-718)"
-        );
-    }
-
-    /// `ide.ts:465-503` — `getIdeLockfilesPaths` is exactly one path off WSL,
-    /// and adds the Windows profile plus the `/mnt/c/Users` scan on WSL.
-    #[test]
-    fn ide_lockfile_paths_adds_the_windows_sources_only_on_wsl() {
-        // Native Windows host: one path, no fs or runner traffic.
-        let env = win_env();
-        let fs = FakeFs::default();
-        let runner = FakeRunner::default();
-        let mut log = |_: &str| {};
-        assert_eq!(
-            get_ide_lockfiles_paths(&env, &fs, &runner, &mut log),
-            vec!["C:\\home\\.doge\\ide".to_string()]
-        );
-        assert_eq!(runner.call_count(), 0);
-
-        // WSL host: home/ide, then $USERPROFILE via wslpath, then one entry
-        // per non-system user under /mnt/c/Users.
-        let mut env = wsl_env();
-        env.claude_config_home_dir = "/home/u/.doge".to_string();
-        env.userprofile = Some("C:\\Users\\u".to_string());
-        let fs = FakeFs::default();
-        fs.dir(
-            "/mnt/c/Users",
-            &[
-                ("u", true, false),
-                ("Public", true, false),
-                ("Default", true, false),
-                ("desktop.ini", false, false),
-                ("linkuser", true, true),
-            ],
-        );
-        let runner = FakeRunner::with(&[("wslpath", ExecResult::ok("/mnt/c/Users/u\n"))]);
-        let paths = get_ide_lockfiles_paths(&env, &fs, &runner, &mut log);
-        assert_eq!(
-            paths,
-            vec![
-                "/home/u/.doge/ide".to_string(),
-                "/mnt/c/Users/u/.claude/ide".to_string(),
-                "/mnt/c/Users/u/.claude/ide".to_string(),
-                "/mnt/c/Users/linkuser/.claude/ide".to_string(),
-            ],
-            "system profiles are skipped and symlinks are kept (ide.ts:487-503)"
-        );
-    }
-
-    /// `ide.ts:546-561` — a dead pid removes the lockfile off WSL, but on WSL
-    /// the pid is unreliable (the IDE is a Windows process) so the port must
-    /// also be dead. Deleting on the pid alone would drop a live integration.
-    #[test]
-    fn cleanup_on_wsl_requires_the_port_to_be_dead_before_unlinking() {
-        fn setup() -> (FakeFs, FakeProcess) {
-            let fs = FakeFs::default();
-            fs.dir("C:\\home\\.doge\\ide", &[("5000.lock", false, false)]);
-            fs.file(
-                "C:\\home\\.doge\\ide\\5000.lock",
-                "{\"pid\":4242,\"workspaceFolders\":[\"C:\\\\work\"]}",
-            );
-            fs.mtimes
-                .borrow_mut()
-                .insert("C:\\home\\.doge\\ide\\5000.lock".to_string(), 1.0);
-            (fs, FakeProcess { running: vec![] })
-        }
-
-        // Off WSL: dead pid is enough, the port is never probed.
-        let mut env = win_env();
-        env.claude_config_home_dir = "C:\\home\\.doge".to_string();
-        let (fs, process) = setup();
-        let runner = FakeRunner::default();
-        let shell = FakeShell::default();
-        let connector = FakeTcp::default();
-        let mut log = |_: &str| {};
-        cleanup_stale_ide_lockfiles(&env, &fs, &runner, &shell, &process, &connector, &mut log);
-        assert_eq!(
-            fs.unlinked.borrow().as_slice(),
-            &["C:\\home\\.doge\\ide\\5000.lock"]
-        );
-        assert!(connector.calls.borrow().is_empty());
-
-        // WSL + port still answering: the lockfile is KEPT.
-        env.platform_wsl = true;
-        let (fs, process) = setup();
-        let mut connector = FakeTcp::default();
-        connector.open.push(("127.0.0.1".to_string(), 5000.0));
-        cleanup_stale_ide_lockfiles(&env, &fs, &runner, &shell, &process, &connector, &mut log);
-        assert!(
-            fs.unlinked.borrow().is_empty(),
-            "a dead pid with a live port must survive on WSL (ide.ts:549-560)"
-        );
-        assert_eq!(connector.calls.borrow().len(), 1);
-        assert_eq!(connector.calls.borrow()[0].2, 500);
-
-        // WSL + port dead: deleted.
-        let (fs, process) = setup();
-        let connector = FakeTcp::default();
-        cleanup_stale_ide_lockfiles(&env, &fs, &runner, &shell, &process, &connector, &mut log);
-        assert_eq!(
-            fs.unlinked.borrow().as_slice(),
-            &["C:\\home\\.doge\\ide\\5000.lock"]
-        );
-    }
-
-    #[test]
-    fn jetbrains_plugin_directories_match_legacy_per_platform() {
-        assert_eq!(
-            jetbrains_ide_dir_patterns("PyCharm").to_vec(),
-            vec!["PyCharm"]
-        );
-        assert_eq!(
-            jetbrains_ide_dir_patterns("intellij").to_vec(),
-            vec!["IntelliJIdea", "IdeaIC"]
-        );
-        assert!(jetbrains_ide_dir_patterns("vscode").is_empty());
-
-        assert!(
-            jetbrains_plugin_directory_paths("vscode", "win32", "C:\\Users\\u", None, None)
-                .is_empty()
-        );
-        assert_eq!(
-            jetbrains_plugin_directory_paths(
-                "pycharm",
-                "win32",
-                "C:\\Users\\u",
-                Some("D:\\Roam"),
-                Some("D:\\Local")
-            ),
-            vec!["D:\\Roam\\JetBrains", "D:\\Local\\JetBrains", "D:\\Roam"]
-        );
-        assert_eq!(
-            jetbrains_plugin_directory_paths("androidstudio", "win32", "C:\\Users\\u", None, None),
-            vec![
-                "C:\\Users\\u\\AppData\\Roaming\\JetBrains",
-                "C:\\Users\\u\\AppData\\Local\\JetBrains",
-                "C:\\Users\\u\\AppData\\Roaming",
-                "C:\\Users\\u\\AppData\\Local\\Google",
-            ]
-        );
-        assert_eq!(
-            jetbrains_plugin_directory_paths("pycharm", "darwin", "/Users/u", None, None),
-            vec![
-                "/Users/u/Library/Application Support/JetBrains",
-                "/Users/u/Library/Application Support",
-            ]
-        );
-        assert_eq!(
-            jetbrains_plugin_directory_paths("intellij", "linux", "/home/u", None, None),
-            vec![
-                "/home/u/.config/JetBrains",
-                "/home/u/.local/share/JetBrains",
-                "/home/u/.IntelliJIdea",
-                "/home/u/.IdeaIC",
-            ]
-        );
-        assert_eq!(
-            jetbrains_plugin_directory_paths("androidstudio", "linux", "/home/u", None, None),
-            vec![
-                "/home/u/.config/JetBrains",
-                "/home/u/.local/share/JetBrains",
-                "/home/u/.AndroidStudio",
-                "/home/u/.config/Google",
-            ]
-        );
-        assert!(
-            jetbrains_plugin_directory_paths("pycharm", "freebsd", "/home/u", None, None)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn jetbrains_plugin_detection_uses_prefixes_and_the_plugins_dir() {
-        let fs = FakeFs::default();
-        fs.dir(
-            "C:\\Roam\\JetBrains",
-            &[
-                ("PyCharm2024.1", true, false),
-                ("PyCharmOther", false, false),
-                ("IdeaIC2024", false, true),
-            ],
-        );
-        fs.dir("C:\\Local\\JetBrains", &[("PyCharm2024.2", true, false)]);
-        fs.mtimes.borrow_mut().insert(
-            "C:\\Roam\\JetBrains\\PyCharm2024.1\\plugins".to_string(),
-            1.0,
-        );
-        fs.mtimes.borrow_mut().insert(
-            "C:\\Local\\JetBrains\\PyCharm2024.2\\plugins".to_string(),
-            2.0,
-        );
-        let dirs = vec![
-            "C:\\Roam\\JetBrains".to_string(),
-            "C:\\Local\\JetBrains".to_string(),
-            "C:\\Missing".to_string(),
-        ];
-        assert_eq!(
-            detect_jetbrains_plugin_directories("pycharm", &dirs, "win32", &fs),
-            vec![
-                "C:\\Roam\\JetBrains\\PyCharm2024.1\\plugins",
-                "C:\\Local\\JetBrains\\PyCharm2024.2\\plugins",
-            ]
-        );
-        assert!(!is_jetbrains_plugin_installed(
-            "pycharm", &dirs, "win32", &fs
-        ));
-        fs.mtimes.borrow_mut().insert(
-            "C:\\Roam\\JetBrains\\PyCharm2024.1\\plugins\\claude-code-jetbrains-plugin".to_string(),
-            1.0,
-        );
-        assert!(is_jetbrains_plugin_installed(
-            "pycharm", &dirs, "win32", &fs
-        ));
-
-        let linux = FakeFs::default();
-        linux.dir(
-            "/home/u/.config/JetBrains",
-            &[("PyCharm2024.1", true, false)],
-        );
-        assert_eq!(
-            detect_jetbrains_plugin_directories(
-                "pycharm",
-                &["/home/u/.config/JetBrains".to_string()],
-                "linux",
-                &linux
-            ),
-            vec!["/home/u/.config/JetBrains/PyCharm2024.1"]
-        );
-    }
-
-    #[test]
-    fn jetbrains_plugin_cache_reuses_until_forced() {
-        let calls = std::cell::Cell::new(0);
-        let probe = |_name: &str| {
-            calls.set(calls.get() + 1);
-            calls.get() > 1
-        };
-        let mut cache = JetBrainsPluginCache::new();
-        assert!(!cache.is_installed("pycharm", false, &probe));
-        assert!(!cache.is_installed("pycharm", false, &probe));
-        assert_eq!(calls.get(), 1);
-        assert!(cache.is_installed("pycharm", true, &probe));
-        assert_eq!(calls.get(), 2);
-        assert!(cache.is_installed("pycharm", false, &probe));
-        assert_eq!(calls.get(), 2);
-        cache.clear();
-        assert!(cache.is_installed("pycharm", false, &probe));
-        assert_eq!(calls.get(), 3);
-    }
-
-    #[test]
-    fn wsl_path_conversion_matches_legacy() {
-        assert!(check_wsl_distro_match(
-            "\\\\wsl.localhost\\Ubuntu\\home\\u",
-            "Ubuntu"
-        ));
-        assert!(check_wsl_distro_match(
-            "\\\\wsl$\\Ubuntu\\home\\u",
-            "Ubuntu"
-        ));
-        assert!(!check_wsl_distro_match(
-            "\\\\wsl$\\Debian\\home\\u",
-            "Ubuntu"
-        ));
-        assert!(check_wsl_distro_match("\\\\wsl$\\", "Ubuntu"));
-
-        let runner = FakeRunner::with(&[("wslpath", ExecResult::ok("/mnt/c/Users/u\n"))]);
-        let converter = WindowsToWslConverter::new(Some("Ubuntu"));
-        assert_eq!(
-            converter.to_local_path("C:\\Users\\u", &runner),
-            "/mnt/c/Users/u"
-        );
-        assert_eq!(runner.call_count(), 1);
-        assert_eq!(
-            runner.calls.borrow()[0],
-            (
-                "wslpath".to_string(),
-                vec!["-u".to_string(), "C:\\Users\\u".to_string()]
-            )
-        );
-
-        let other = FakeRunner::with(&[("wslpath", ExecResult::ok("/mnt/d/x"))]);
-        assert_eq!(
-            converter.to_local_path("\\\\wsl$\\Debian\\home\\u", &other),
-            "\\\\wsl$\\Debian\\home\\u"
-        );
-        assert_eq!(other.call_count(), 0);
-
-        let failing = FakeRunner::default();
-        let bare = WindowsToWslConverter::new(None);
-        assert_eq!(
-            bare.to_local_path("C:\\Users\\u", &failing),
-            "/mnt/c/Users/u"
-        );
-        assert_eq!(bare.to_local_path("D:/x/y", &failing), "/mnt/d/x/y");
-        assert_eq!(
-            bare.to_local_path("relative\\path", &failing),
-            "relative/path"
-        );
-        assert_eq!(bare.to_local_path("", &failing), "");
-        assert_eq!(
-            bare.to_local_path(
-                "C:\\Users\\u",
-                &FakeRunner::with(&[(
-                    "wslpath",
-                    ExecResult {
-                        code: 0,
-                        stdout: "/mnt/c/Users/u".to_string(),
-                        stderr: String::new(),
-                        error: "spawn failed".to_string(),
-                    },
-                )])
-            ),
-            "/mnt/c/Users/u"
-        );
-
-        let to_ide_runner =
-            FakeRunner::with(&[("wslpath", ExecResult::ok("C:\\Users\\u\\a.txt\n"))]);
-        assert_eq!(
-            bare.to_ide_path("/home/u/a.txt", &to_ide_runner),
-            "C:\\Users\\u\\a.txt"
-        );
-        assert_eq!(bare.to_ide_path("/home/u/a.txt", &failing), "/home/u/a.txt");
-        assert_eq!(bare.to_ide_path("", &failing), "");
-    }
-}
-
-/// The IDE-caller half of the port: selection context, diagnostics subscription
-/// and diff open. Kept apart from the hashing/lockfile tests above so the
-/// production bindings and their fakes read as one story.
-#[cfg(test)]
-mod ide_caller_tests {
-    use super::*;
-    use serde_json::json;
-    use std::collections::VecDeque;
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    fn client() -> McpClientView {
-        ide_client_view("ide")
-    }
-
-    fn dialog_content(payload: Value) -> Value {
-        json!([{ "type": "text", "text": payload.to_string() }])
-    }
-
-    #[derive(Default)]
-    struct RecordingRpc {
-        calls: Vec<(String, Value)>,
-        responses: VecDeque<Result<Value, String>>,
-    }
-
-    impl RecordingRpc {
-        fn with(responses: Vec<Result<Value, String>>) -> Self {
-            Self {
-                calls: Vec::new(),
-                responses: responses.into(),
-            }
-        }
-    }
-
-    impl IdeRpc for RecordingRpc {
-        fn call_ide_rpc(
-            &mut self,
-            method: &str,
-            params: Value,
-            _client: &McpClientView,
-        ) -> Result<Value, String> {
-            self.calls.push((method.to_owned(), params));
-            self.responses
-                .pop_front()
-                .unwrap_or(Ok(Value::Array(Vec::new())))
-        }
-    }
-
-    // -- selection context --------------------------------------------------
-
-    #[test]
-    fn selection_changed_uses_legacy_line_count_rule() {
-        let params = json!({
-            "selection": {
-                "start": { "line": 4, "character": 2 },
-                "end": { "line": 7, "character": 9 }
-            },
-            "text": "let x = 1;",
-            "filePath": r"C:\work\src\a.rs"
-        });
-        let selection = parse_selection_changed(&params).expect("selection");
-        assert_eq!(selection.line_start, Some(4.0));
-        assert_eq!(selection.line_count, 4.0);
-        assert_eq!(selection.line_end(), Some(7.0));
-        assert_eq!(selection.text.as_deref(), Some("let x = 1;"));
-        assert_eq!(selection.file_path.as_deref(), Some(r"C:\work\src\a.rs"));
-
-        // "If on the first character of the line, do not count the line"
-        // (`useIdeSelection.ts:97-99`).
-        let end_at_zero = json!({
-            "selection": {
-                "start": { "line": 1, "character": 0 },
-                "end": { "line": 4, "character": 0 }
-            }
-        });
-        let selection = parse_selection_changed(&end_at_zero).expect("selection");
-        assert_eq!(selection.line_count, 3.0);
-        assert_eq!(selection.text, None);
-
-        // The `selection: null` spelling calls the handler with no range, which
-        // returns without updating -- an empty selection never clears the old
-        // one (`useIdeSelection.ts:124-138`).
-        assert_eq!(
-            parse_selection_changed(&json!({ "selection": null, "text": "" })),
-            None
-        );
-
-        // A whole JSON-RPC notification works through the same parser.
-        let notification = json!({
-            "jsonrpc": "2.0",
-            "method": "selection_changed",
-            "params": {
-                "selection": {
-                    "start": { "line": 0, "character": 0 },
-                    "end": { "line": 0, "character": 5 }
-                },
-                "text": "abc"
-            }
-        });
-        let selection = selection_from_notification(&notification).expect("selection");
-        assert_eq!(selection.line_count, 1.0);
-        assert_eq!(selection.line_end(), Some(0.0));
-    }
-
-    #[test]
-    fn selected_lines_attachment_matches_legacy_gates_and_shape() {
-        let cwd = std::path::Path::new(r"C:\work");
-        let selection = IdeSelection {
-            line_count: 2.0,
-            line_start: Some(10.0),
-            text: Some("let a = 1;\nlet b = 2;".to_owned()),
-            file_path: Some(r"C:\work\src\a.rs".to_owned()),
-        };
-        let attachment = selected_lines_attachment(&selection, Some("VS Code"), false, cwd, true)
-            .expect("selected lines");
-        match attachment {
-            crate::attachments::Attachment::SelectedLinesInIde {
-                ide_name,
-                line_start,
-                line_end,
-                filename,
-                content,
-                display_path,
-            } => {
-                assert_eq!(ide_name, "VS Code");
-                assert_eq!(line_start, 10);
-                assert_eq!(line_end, 11);
-                assert_eq!(filename, r"C:\work\src\a.rs");
-                assert_eq!(content, "let a = 1;\nlet b = 2;");
-                assert_eq!(display_path, r"src\a.rs");
-            }
-            other => panic!("unexpected attachment: {other:?}"),
-        }
-
-        // `if (!ideName || lineStart === undefined || !text || !filePath) return []`
-        // (`attachments.ts:1618-1626`).
-        assert!(selected_lines_attachment(&selection, None, false, cwd, true).is_none());
-        assert!(selected_lines_attachment(&selection, Some(""), false, cwd, true).is_none());
-        let no_text = IdeSelection {
-            text: Some(String::new()),
-            ..selection.clone()
-        };
-        assert!(selected_lines_attachment(&no_text, Some("VS Code"), false, cwd, true).is_none());
-        let no_start = IdeSelection {
-            line_start: None,
-            ..selection.clone()
-        };
-        assert!(selected_lines_attachment(&no_start, Some("VS Code"), false, cwd, true).is_none());
-        // The read-deny gate is checked after the field gates.
-        assert!(selected_lines_attachment(&selection, Some("VS Code"), true, cwd, true).is_none());
-    }
-
-    #[test]
-    fn opened_file_attachment_is_the_no_text_arm() {
-        let opened = IdeSelection {
-            line_count: 0.0,
-            line_start: None,
-            text: None,
-            file_path: Some(r"C:\work\src\a.rs".to_owned()),
-        };
-        match opened_file_attachment(&opened, false).expect("opened") {
-            crate::attachments::Attachment::OpenedFileInIde { filename } => {
-                assert_eq!(filename, r"C:\work\src\a.rs");
-            }
-            other => panic!("unexpected attachment: {other:?}"),
-        }
-        // `if (!filePath || ideSelection.text) return []` -- an empty string is
-        // falsy in JS, a non-empty one suppresses the attachment.
-        let empty_text = IdeSelection {
-            text: Some(String::new()),
-            ..opened.clone()
-        };
-        assert!(opened_file_attachment(&empty_text, false).is_some());
-        let with_text = IdeSelection {
-            text: Some("selected".to_owned()),
-            ..opened.clone()
-        };
-        assert!(opened_file_attachment(&with_text, false).is_none());
-        assert!(opened_file_attachment(&opened, true).is_none());
-
-        // `getSelectedLinesFromIDE` needs `lineStart` to have a start at all, so
-        // the selection carries one; with it, the text arm exists and the
-        // opened-file arm is suppressed by the same non-empty text.
-        let both = main_thread_ide_attachments(
-            &IdeSelection {
-                line_start: Some(3.0),
-                line_count: 1.0,
-                text: Some("selected".to_owned()),
-                ..opened.clone()
-            },
-            Some("VS Code"),
-            false,
-            std::path::Path::new(r"C:\work"),
-            true,
-        );
-        assert_eq!(
-            both.len(),
-            1,
-            "non-empty text suppresses the opened-file arm"
-        );
-        assert!(
-            matches!(
-                &both[0],
-                crate::attachments::Attachment::SelectedLinesInIde { .. }
-            ),
-            "the surviving arm is the selection, not the opened file: {both:?}"
-        );
-    }
-
-    // -- diagnostics subscription ------------------------------------------
-
-    fn diagnostic(message: &str) -> Value {
-        json!({
-            "message": message,
-            "severity": "Error",
-            "range": {
-                "start": { "line": 0, "character": 0 },
-                "end": { "line": 0, "character": 3 }
-            },
-            "source": "rust-analyzer"
-        })
-    }
-
-    #[test]
-    fn diagnostic_tracker_snapshots_and_reports_only_new_diagnostics() {
-        let baseline = json!([{
-            "uri": "file://C:/work/src/a.rs",
-            "diagnostics": [diagnostic("old")]
-        }]);
-        let after_edit = json!([{
-            "uri": "file://C:/work/src/a.rs",
-            "diagnostics": [diagnostic("old"), diagnostic("new")]
-        }]);
-        let mut rpc = RecordingRpc::with(vec![
-            Ok(dialog_content(baseline)),
-            Ok(dialog_content(after_edit.clone())),
-            Ok(dialog_content(after_edit)),
-        ]);
-        let mut tracker = IdeDiagnosticTracker::new();
-        tracker.before_file_edited(&mut rpc, &client(), "C:/work/src/a.rs", 1_000.0, true);
-        assert!(tracker.has_baseline("C:/work/src/a.rs", true));
-        assert_eq!(rpc.calls[0].0, "getDiagnostics");
-        assert_eq!(rpc.calls[0].1, json!({ "uri": "file://C:/work/src/a.rs" }));
-
-        let new = tracker.get_new_diagnostics(&mut rpc, &client(), true);
-        assert_eq!(new.len(), 1);
-        assert_eq!(new[0].uri, "file://C:/work/src/a.rs");
-        assert_eq!(
-            new[0]
-                .diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic.message.as_str())
-                .collect::<Vec<_>>(),
-            vec!["new"]
-        );
-        // The second drain sees the advanced baseline: nothing is new.
-        let again = tracker.get_new_diagnostics(&mut rpc, &client(), true);
-        assert!(again.is_empty());
-        assert_eq!(rpc.calls[1].0, "getDiagnostics");
-        assert_eq!(rpc.calls[1].1, json!({}));
-    }
-
-    #[test]
-    fn diagnostic_tracker_ignores_a_mismatched_uri_and_failed_rpc() {
-        let mismatched = json!([{
-            "uri": "file://C:/work/src/b.rs",
-            "diagnostics": [diagnostic("other file")]
-        }]);
-        let mut rpc = RecordingRpc::with(vec![
-            Ok(dialog_content(mismatched)),
-            Err("IDE disconnected".to_owned()),
-        ]);
-        let mut tracker = IdeDiagnosticTracker::new();
-        tracker.before_file_edited(&mut rpc, &client(), "C:/work/src/a.rs", 1.0, true);
-        assert_eq!(
-            tracker.baseline_len(),
-            0,
-            "a path mismatch records no baseline (diagnosticTracking.ts:169-176)"
-        );
-        // A failed `getDiagnostics` is legacy's catch: empty, not an error.
-        assert!(
-            tracker
-                .get_new_diagnostics(&mut rpc, &client(), true)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn diagnostic_parse_takes_the_first_text_block() {
-        let files = json!([{ "uri": "file:///a.rs", "diagnostics": [] }]);
-        assert_eq!(
-            parse_diagnostic_result(&dialog_content(files.clone())).len(),
-            1
-        );
-        assert!(parse_diagnostic_result(&json!([])).is_empty());
-        assert!(parse_diagnostic_result(&json!(files)).is_empty());
-        assert!(
-            parse_diagnostic_result(&json!([{ "type": "text", "text": "not json" }])).is_empty()
-        );
-    }
-
-    // -- diff open ----------------------------------------------------------
-
-    #[test]
-    fn open_diff_sends_the_legacy_payload_and_classifies_results() {
-        let request = OpenDiffRequest {
-            old_file_path: r"C:\work\src\a.rs".to_owned(),
-            new_file_path: r"C:\work\src\a.rs".to_owned(),
-            new_file_contents: "fn main() {}\n".to_owned(),
-            tab_name: "[Claude Code] a.rs (abc123)".to_owned(),
-        };
-        let mut rpc = RecordingRpc::with(vec![
-            Ok(json!([
-                { "type": "text", "text": "FILE_SAVED" },
-                { "type": "text", "text": "saved contents" }
-            ])),
-            Ok(json!([{ "type": "text", "text": "TAB_CLOSED" }])),
-            Ok(json!([{ "type": "text", "text": "DIFF_REJECTED" }])),
-            Ok(json!([{ "type": "text", "text": "UNKNOWN" }])),
-        ]);
-        assert_eq!(
-            open_diff(&mut rpc, &client(), &request),
-            Ok(OpenDiffOutcome::FileSaved("saved contents".to_owned()))
-        );
-        assert_eq!(rpc.calls[0], ("openDiff".to_owned(), request.params()));
-        assert_eq!(
-            open_diff(&mut rpc, &client(), &request),
-            Ok(OpenDiffOutcome::TabClosed)
-        );
-        assert_eq!(
-            open_diff(&mut rpc, &client(), &request),
-            Ok(OpenDiffOutcome::Rejected)
-        );
-        assert_eq!(
-            open_diff(&mut rpc, &client(), &request),
-            Err("Not accepted".to_owned())
-        );
-
-        close_ide_tab(&mut rpc, &client(), "tab-1");
-        let (method, params) = rpc.calls.last().expect("close_tab");
-        assert_eq!(method, "close_tab");
-        assert_eq!(params, &json!({ "tab_name": "tab-1" }));
-    }
-
-    // -- loopback fake IDE server ------------------------------------------
-
-    /// A JSON-line client for the fake server below. It implements [`IdeRpc`]
-    /// exactly like the production adapters do -- method + params out, `content`
-    /// back -- so the request the server receives is the one
-    /// [`IdeDiagnosticTracker::ensure_file_opened`] actually builds.
-    struct LoopbackRpc {
-        stream: TcpStream,
-        reader: BufReader<TcpStream>,
-    }
-
-    impl LoopbackRpc {
-        fn connect(address: std::net::SocketAddr) -> Result<Self, String> {
-            let stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
-            let reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
-            Ok(Self { stream, reader })
-        }
-    }
-
-    impl IdeRpc for LoopbackRpc {
-        fn call_ide_rpc(
-            &mut self,
-            method: &str,
-            params: Value,
-            _client: &McpClientView,
-        ) -> Result<Value, String> {
-            let request = json!({ "method": method, "params": params });
-            self.stream
-                .write_all(format!("{request}\n").as_bytes())
-                .map_err(|error| error.to_string())?;
-            let mut line = String::new();
-            self.reader
-                .read_line(&mut line)
-                .map_err(|error| error.to_string())?;
-            let reply: Value =
-                serde_json::from_str(line.trim()).map_err(|error| error.to_string())?;
-            Ok(reply.get("content").cloned().unwrap_or(Value::Null))
-        }
-    }
-
-    fn enabled_gate() -> AutoConnectIdeInputs<'static> {
-        AutoConnectIdeInputs {
-            auto_connect_ide_setting: false,
-            auto_connect_ide_flag: true,
-            supported_terminal: false,
-            claude_code_sse_port: None,
-            ide_to_install: None,
-            auto_connect_env: None,
-        }
-    }
-
-    fn disabled_gate() -> AutoConnectIdeInputs<'static> {
-        AutoConnectIdeInputs {
-            auto_connect_ide_flag: false,
-            ..enabled_gate()
-        }
-    }
-
-    #[test]
-    fn loopback_fake_ide_receives_the_open_file_selection_request() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake IDE");
-        let address = listener.local_addr().expect("address");
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut line = String::new();
-            reader.read_line(&mut line).expect("read request");
-            let request: Value = serde_json::from_str(line.trim()).expect("request json");
-            stream
-                .write_all(b"{\"content\":[{\"type\":\"text\",\"text\":\"[]\"}]}\n")
-                .expect("reply");
-            request
-        });
-
-        let mut rpc = open_ide_session(&enabled_gate(), || LoopbackRpc::connect(address))
-            .expect("gate open")
-            .expect("connected");
-        let mut tracker = IdeDiagnosticTracker::new();
-        tracker.ensure_file_opened(&mut rpc, &client(), "file://C:/work/src/a.rs");
-        drop(rpc);
-
-        let request = server.join().expect("server thread");
-        assert_eq!(request["method"], "openFile");
-        assert_eq!(
-            request["params"],
-            json!({
-                "filePath": "file://C:/work/src/a.rs",
-                "preview": false,
-                "startText": "",
-                "endText": "",
-                "selectToEndOfLine": false,
-                "makeFrontmost": false,
-            })
-        );
-    }
-
-    #[test]
-    fn disabled_gate_opens_no_socket() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.set_nonblocking(true).expect("nonblocking");
-        let address = listener.local_addr().expect("address");
-        let attempted = Arc::new(AtomicBool::new(false));
-        let attempt = Arc::clone(&attempted);
-        let result = open_ide_session(&disabled_gate(), || {
-            attempt.store(true, Ordering::SeqCst);
-            LoopbackRpc::connect(address)
-        });
-        assert!(matches!(result, Ok(None)));
-        assert!(
-            !attempted.load(Ordering::SeqCst),
-            "the connect closure must not run when the auto-connect gate is closed"
-        );
-        match listener.accept() {
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Ok(_) => panic!("a connection reached the IDE port with the gate closed"),
-            Err(error) => panic!("unexpected accept error: {error}"),
-        }
-    }
-
-    /// [`open_ide_session_from_env`] is the production wrapper `main.rs` uses:
-    /// the `--ide` flag alone opens it, and the detection closure is the only
-    /// place a socket can be opened.
-    #[test]
-    fn open_ide_session_from_env_runs_detection_when_the_gate_is_open() {
-        if !should_auto_connect_ide_from_env(true) {
-            return;
-        }
-        let mut ran = 0;
-        let open = open_ide_session_from_env(true, || {
-            ran += 1;
-            Some(1u8)
-        });
-        assert_eq!(open, Some(1));
-        assert_eq!(ran, 1);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

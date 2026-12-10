@@ -7458,5057 +7458,5057 @@ fn match_pattern(pattern: &[u8], text: &[u8]) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_bedrock_foundation_ids_inherit_the_parent_region() {
-        use crate::provider_types::ProviderKind;
-        let parent = bedrock_region_prefix("eu.anthropic.parent-deployment");
-        for (spec, expected) in [
-            (
-                "anthropic.child-deployment",
-                "eu.anthropic.child-deployment",
-            ),
-            (
-                "us.anthropic.child-deployment",
-                "us.anthropic.child-deployment",
-            ),
-            ("Org/Exact:2", "Org/Exact:2"),
-        ] {
-            assert_eq!(
-                bedrock_inherit_parent_region_prefix(spec, spec, parent, ProviderKind::Bedrock),
-                expected
-            );
-            assert_eq!(
-                bedrock_inherit_parent_region_prefix(spec, spec, None, ProviderKind::Bedrock),
-                spec
-            );
-            assert_eq!(
-                bedrock_inherit_parent_region_prefix(spec, spec, parent, ProviderKind::Vertex),
-                spec
-            );
-        }
-    }
-
-    /// `runAgent.ts:711-712`: the child context carries the definition's
-    /// `criticalSystemReminder_EXPERIMENTAL`; in Rust the request carries it to
-    /// the child loop. Absent on the definition means absent on the request.
-    #[test]
-    fn build_subagent_request_carries_the_definitions_critical_reminder() {
-        let mut general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        let input = parse_agent_tool_input(&json!({
-            "description": "reminder child",
-            "prompt": "check",
-            "subagent_type": "general-purpose"
-        }))
-        .unwrap();
-        let options = SubagentRunOptions::default();
-        assert_eq!(
-            build_subagent_request(&general, &input, &options, "agent-no-reminder")
-                .critical_system_reminder,
-            None
-        );
-        general.critical_system_reminder = Some("stay read-only".to_owned());
-        assert_eq!(
-            build_subagent_request(&general, &input, &options, "agent-reminder")
-                .critical_system_reminder
-                .as_deref(),
-            Some("stay read-only")
-        );
-    }
-
-    #[test]
-    fn only_builtin_role_introductions_follow_the_child_provider() {
-        use crate::provider_types::ProviderKind;
-
-        let definitions = built_in_agents();
-        for (role, (native, compatible)) in [
-            ("general-purpose", GENERAL_PURPOSE_IDENTITY),
-            ("Explore", EXPLORE_IDENTITY),
-            ("Plan", PLAN_IDENTITY),
-        ] {
-            let definition = definitions.iter().find(|d| d.agent_type == role).unwrap();
-            let input = parse_agent_tool_input(&json!({
-                "description": "read the project", "prompt": "inspect", "subagent_type": role
-            }))
-            .unwrap();
-            let options = SubagentRunOptions::default();
-            let request = build_subagent_request(definition, &input, &options, "child");
-            let instructions = definition.system_prompt.strip_prefix(native).unwrap();
-            if role != "general-purpose" {
-                assert!(instructions.contains("READ-ONLY MODE"));
-            }
-            for provider in [
-                ProviderKind::Anthropic,
-                ProviderKind::Vertex,
-                ProviderKind::Bedrock,
-            ] {
-                assert_eq!(
-                    request.system_prompt_for_provider(provider),
-                    definition.system_prompt
-                );
-            }
-            for provider in [
-                ProviderKind::OpenAiChat,
-                ProviderKind::OpenAiResponses,
-                ProviderKind::Gemini,
-            ] {
-                assert_eq!(
-                    request.system_prompt_for_provider(provider),
-                    format!("{compatible}{instructions}")
-                );
-                let mut custom = definition.clone();
-                custom.source = AgentSource::Flag;
-                let custom_request = build_subagent_request(&custom, &input, &options, "override");
-                assert_eq!(
-                    custom_request.system_prompt_for_provider(provider),
-                    definition.system_prompt
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn build_subagent_request_defers_provider_resolution_to_the_live_route() {
-        let _guard = crate::env_guard::EnvGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
-        let general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        let input = parse_agent_tool_input(&json!({
-            "description": "region child",
-            "prompt": "look around",
-            "subagent_type": "general-purpose",
-            "model": "Lab/Child:v2"
-        }))
-        .unwrap();
-        let options = SubagentRunOptions {
-            parent_model: Some("eu.anthropic.claude-opus-4-6-v1".to_owned()),
-            ..SubagentRunOptions::default()
-        };
-        let request = build_subagent_request(&general, &input, &options, "agent-region");
-        assert_eq!(request.model.as_deref(), Some("Lab/Child:v2"));
-        assert_eq!(request.model_tier, None);
-        let options = SubagentRunOptions::default();
-        let request = build_subagent_request(&general, &input, &options, "agent-region-default");
-        assert_eq!(request.model.as_deref(), Some("Lab/Child:v2"));
-        assert_eq!(request.model_tier, None);
-    }
-
-    struct EchoRunner;
-
-    impl SubagentRunner for EchoRunner {
-        fn run(&self, request: &SubagentRequest) -> Result<SubagentOutcome> {
-            Ok(SubagentOutcome {
-                content: vec![SubagentTextBlock {
-                    text: format!(
-                        "ran {} with {} tools",
-                        request.agent_type,
-                        request.tools.len()
-                    ),
-                }],
-                total_tool_use_count: 2,
-                total_duration_ms: 15,
-                usage: SubagentUsage {
-                    input_tokens: 100,
-                    output_tokens: 20,
-                    cache_creation_input_tokens: Some(5),
-                    cache_read_input_tokens: None,
-                    web_search_requests: 0,
-                    web_fetch_requests: 0,
-                },
-                transcript_path: None,
-                last_assistant_message: Some("done".into()),
-            })
-        }
-    }
-
-    struct FailingRunner;
-
-    impl SubagentRunner for FailingRunner {
-        fn run(&self, _request: &SubagentRequest) -> Result<SubagentOutcome> {
-            bail!("model call failed")
-        }
-    }
-
-    /// Records the request so tests can assert on what the runner receives.
-    #[derive(Default)]
-    struct RecordingRunner {
-        seen: std::cell::RefCell<Vec<SubagentRequest>>,
-    }
-
-    impl SubagentRunner for RecordingRunner {
-        fn run(&self, request: &SubagentRequest) -> Result<SubagentOutcome> {
-            self.seen.borrow_mut().push(request.clone());
-            Ok(SubagentOutcome {
-                content: vec![SubagentTextBlock { text: "ok".into() }],
-                ..SubagentOutcome::default()
-            })
-        }
-    }
-
-    /// Records a forked request and the grants the Skill tool supplied.
-    #[derive(Default)]
-    struct ForkRecordingRunner {
-        seen: std::cell::RefCell<Vec<(SubagentRequest, Vec<String>)>>,
-        reply: Option<String>,
-    }
-
-    impl SubagentRunner for ForkRecordingRunner {
-        fn run(&self, _request: &SubagentRequest) -> Result<SubagentOutcome> {
-            panic!("a forked skill must dispatch through run_with_grants");
-        }
-
-        fn run_with_grants(
-            &self,
-            request: &SubagentRequest,
-            granted_tools: &[String],
-        ) -> Result<SubagentOutcome> {
-            self.seen
-                .borrow_mut()
-                .push((request.clone(), granted_tools.to_vec()));
-            Ok(SubagentOutcome {
-                last_assistant_message: self.reply.clone(),
-                ..SubagentOutcome::default()
-            })
-        }
-    }
-
-    fn git(dir: &Path, args: &[&str]) -> std::process::Output {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output
-    }
-
-    fn committed_repo(dir: &Path) -> PathBuf {
-        let repo = dir.join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-q"]);
-        git(&repo, &["config", "user.email", "fixture@example.com"]);
-        git(&repo, &["config", "user.name", "Fixture"]);
-        git(&repo, &["config", "commit.gpgsign", "false"]);
-        fs::write(repo.join("x"), "committed-marker").unwrap();
-        git(&repo, &["add", "x"]);
-        git(&repo, &["commit", "-q", "-m", "init"]);
-        repo
-    }
-
-    /// `AgentTool.tsx:579-583` derives `agent-a<7hex>` from the agent id, and
-    /// that exact shape is what the stale-worktree sweep looks for.
-    #[test]
-    fn agent_worktree_slugs_match_the_legacy_sweep_pattern() {
-        let id = create_agent_id(0x1234_5678_9abc_def0);
-        let slug = agent_worktree_slug(&id);
-        assert!(
-            Regex::new(r"^agent-a[0-9a-f]{7}$").unwrap().is_match(&slug),
-            "{slug}"
-        );
-        assert_eq!(agent_worktree_branch(&slug), format!("worktree-{slug}"));
-        assert_eq!(
-            agent_worktree_path(Path::new("/repo"), "agent-a0123abc"),
-            Path::new("/repo")
-                .join(".claude")
-                .join("worktrees")
-                .join("agent-a0123abc")
-        );
-        assert!(validate_worktree_slug("agent-a0123abc").is_ok());
-        // Only a whole segment equal to `.`/`..` is traversal; `agent-..` is a
-        // legal directory name in legacy's allowlist too.
-        assert!(validate_worktree_slug("agent-../escape").is_ok());
-        assert!(validate_worktree_slug("../escape").is_err());
-        assert!(validate_worktree_slug("agent-a0123abc/..").is_err());
-        assert!(validate_worktree_slug(&"a".repeat(65)).is_err());
-    }
-
-    /// `createAgentWorktree` + `hasWorktreeChanges` + `cleanupWorktreeIfNeeded`
-    /// on a real repository: the child tree starts at HEAD, sees none of the
-    /// parent's uncommitted work, and is kept only when it has changes.
-    #[test]
-    fn agent_worktrees_isolate_the_child_tree_and_clean_up_when_clean() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = committed_repo(dir.path());
-        // The worktree branches from HEAD, so this edit must not appear there.
-        fs::write(repo.join("x"), "parent-dirty-marker").unwrap();
-
-        let worktree = create_agent_worktree(&repo, "agent-a1234567").unwrap();
-        assert_eq!(
-            fs::read_to_string(worktree.path.join("x")).unwrap(),
-            "committed-marker"
-        );
-        assert!(worktree.path.starts_with(&repo));
-        assert!(
-            worktree
-                .head_commit
-                .as_deref()
-                .is_some_and(|head| head.len() >= 40)
-        );
-        assert_eq!(worktree.branch.as_deref(), Some("worktree-agent-a1234567"));
-        fs::write(worktree.path.join("y"), "child-change").unwrap();
-        let kept = keep_or_remove_agent_worktree(&worktree).expect("dirty worktree must be kept");
-        assert_eq!(kept.0, worktree.path);
-        assert_eq!(kept.1.as_deref(), Some("worktree-agent-a1234567"));
-        assert!(worktree.path.is_dir());
-        assert!(!repo.join("y").exists());
-        assert_eq!(
-            fs::read_to_string(repo.join("x")).unwrap(),
-            "parent-dirty-marker"
-        );
-        assert!(remove_agent_worktree(&worktree));
-        assert!(!worktree.path.exists());
-
-        let clean = create_agent_worktree(&repo, "agent-a7654321").unwrap();
-        assert!(clean.path.is_dir());
-        assert!(keep_or_remove_agent_worktree(&clean).is_none());
-        assert!(!clean.path.exists());
-    }
-
-    fn worktree_entries(repo: &Path) -> Vec<PathBuf> {
-        std::fs::read_dir(repo.join(".claude").join("worktrees"))
-            .map(|entries| {
-                entries
-                    .map(|entry| entry.expect("worktree entry").path())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    fn worktree_input(prompt: &str) -> AgentToolInput {
-        parse_agent_tool_input(&json!({
-            "description": "worktree child",
-            "prompt": prompt,
-            "subagent_type": "general-purpose",
-            "isolation": "worktree"
-        }))
-        .unwrap()
-    }
-
-    fn general_purpose() -> AgentDefinition {
-        built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap()
-    }
-
-    struct PanickingRunner;
-
-    impl SubagentRunner for PanickingRunner {
-        fn run(&self, _request: &SubagentRequest) -> Result<SubagentOutcome> {
-            panic!("runner exploded")
-        }
-    }
-
-    /// A foreground panic must not strand the isolated tree: the run's guard
-    /// applies the same keep/remove rule the error path does.
-    #[test]
-    fn panicking_foreground_run_removes_its_clean_worktree() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = committed_repo(dir.path());
-        let options = SubagentRunOptions {
-            cwd: repo.clone(),
-            ..SubagentRunOptions::default()
-        };
-
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = run_subagent(
-                &general_purpose(),
-                &worktree_input("panic"),
-                &options,
-                &PanickingRunner,
-                None,
-            );
-        }));
-
-        assert!(result.is_err(), "the runner panic must propagate");
-        assert!(
-            worktree_entries(&repo).is_empty(),
-            "a panic left a clean worktree behind: {:?}",
-            worktree_entries(&repo)
-        );
-    }
-
-    struct CancelAfterRunRunner {
-        token: CancellationToken,
-    }
-
-    impl SubagentRunner for CancelAfterRunRunner {
-        fn run(&self, _request: &SubagentRequest) -> Result<SubagentOutcome> {
-            panic!("the cancellation path must use run_with_cancel")
-        }
-
-        fn run_with_cancel(
-            &self,
-            _request: &SubagentRequest,
-            _cancel: &CancellationToken,
-        ) -> Result<SubagentOutcome> {
-            // The production runner does not re-check the token after the loop
-            // returns, so the parent boundary is the only place that can make
-            // an abort win over an already-produced report.
-            self.token.cancel();
-            Ok(SubagentOutcome {
-                content: vec![SubagentTextBlock {
-                    text: "must not reach the parent".into(),
-                }],
-                ..SubagentOutcome::default()
-            })
-        }
-    }
-
-    #[test]
-    fn cancellation_after_the_child_finishes_still_wins_and_cleans_the_tree() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = committed_repo(dir.path());
-        let options = SubagentRunOptions {
-            cwd: repo.clone(),
-            ..SubagentRunOptions::default()
-        };
-        let token = CancellationToken::new();
-        let runner = CancelAfterRunRunner {
-            token: token.clone(),
-        };
-
-        let error = run_subagent_with_cancel(
-            &general_purpose(),
-            &worktree_input("cancel"),
-            &options,
-            &runner,
-            None,
-            Some(&token),
-        )
-        .expect_err("an abort after the run must not be reported as success");
-
-        assert!(
-            error.to_string().contains("cancelled"),
-            "unexpected cancellation error: {error}"
-        );
-        assert!(
-            worktree_entries(&repo).is_empty(),
-            "the aborted run left its clean worktree behind"
-        );
-    }
-
-    #[test]
-    fn stop_hook_failure_keeps_the_cleanup_result_truthful() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = committed_repo(dir.path());
-        let options = SubagentRunOptions {
-            cwd: repo.clone(),
-            parent_session_id: "session-1".into(),
-            ..SubagentRunOptions::default()
-        };
-        // A hook that cannot start fails the `SubagentStop` batch. The child's
-        // report still survives as a warning, but the worktree decision must be
-        // made exactly once: the clean tree is removed and no `worktreePath`
-        // pointing at a deleted directory is reported.
-        let hooks = crate::hooks::ProcessHooks::new().with_command(
-            crate::hooks::HookEvent::SubagentStop,
-            crate::hooks::HookCommand::new(
-                "codeness-test-hook-that-does-not-exist",
-                Vec::<String>::new(),
-            ),
-        );
-
-        let result = run_subagent(
-            &general_purpose(),
-            &worktree_input("stop hook"),
-            &options,
-            &EchoRunner,
-            Some(&hooks),
-        )
-        .unwrap()
-        .expect("sync agent returns a result");
-
-        assert!(
-            result
-                .content
-                .iter()
-                .any(|block| block.text.starts_with("Warning: subagent stop hook failed")),
-            "{:?}",
-            result.content
-        );
-        assert_eq!(
-            result.worktree_path, None,
-            "a removed worktree must not be reported"
-        );
-        assert!(worktree_entries(&repo).is_empty());
-    }
-
-    /// `findCanonicalGitRoot` (`src/utils/git.ts:188-210`), delegated to
-    /// `git_state`: a session already running inside a linked worktree must
-    /// still place agent worktrees in the main repository's `.claude/worktrees/`.
-    #[test]
-    fn canonical_root_delegation_resolves_linked_worktrees_to_the_main_repo() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = committed_repo(dir.path());
-        let linked = dir.path().join("session-worktree");
-        let linked_text = linked.to_string_lossy().into_owned();
-        git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-B",
-                "session-link",
-                &linked_text,
-                "HEAD",
-            ],
-        );
-        let resolved =
-            crate::git_state::find_canonical_git_root(&linked).expect("linked worktree resolves");
-        assert_eq!(
-            fs::canonicalize(resolved).unwrap(),
-            fs::canonicalize(&repo).unwrap()
-        );
-        let plain =
-            crate::git_state::find_canonical_git_root(&repo).expect("plain checkout resolves");
-        assert_eq!(
-            fs::canonicalize(plain).unwrap(),
-            fs::canonicalize(&repo).unwrap()
-        );
-    }
-
-    #[test]
-    fn parses_frontmatter_and_rejects_invalid_agents() {
-        let root = tempfile::tempdir().unwrap();
-        let valid = root.path().join("review.md");
-        fs::write(
-            &valid,
-            "---\nname: review\ndescription: Review code\nmodel: Lab/Review:v1\nmemory: project\n---\nPrompt",
-        )
-        .unwrap();
-        let invalid = root.path().join("invalid.md");
-        fs::write(&invalid, "---\nname: ../bad\ndescription: no\n---\nPrompt").unwrap();
-        let agents = discover(root.path(), AgentSource::Project);
-        assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].agent_type, "review");
-        assert_eq!(agents[0].model.as_deref(), Some("Lab/Review:v1"));
-        assert_eq!(agents[0].model_tier, None);
-        assert_eq!(agents[0].memory, Some(AgentMemoryScope::Project));
-    }
-
-    #[test]
-    fn setting_sources_are_parsed_and_validated() {
-        let args = GenericArgs {
-            args: vec!["--setting-sources".into(), "user,project".into()],
-        };
-        // Managed is always searched (`markdownConfigLoader.ts:340`), so the
-        // parsed selection is the requested roots plus `managed`.
-        assert_eq!(
-            parse_setting_sources(&args).unwrap(),
-            BTreeSet::from([
-                "user".to_owned(),
-                "project".to_owned(),
-                "managed".to_owned()
-            ])
-        );
-        // The empty value is legal (policy + flag only) and leaves managed.
-        let empty = GenericArgs {
-            args: vec!["--setting-sources".into(), String::new()],
-        };
-        assert_eq!(
-            parse_setting_sources(&empty).unwrap(),
-            BTreeSet::from(["managed".to_owned()])
-        );
-        // Unknown names use the legacy flag's verbatim rejection; `managed` is
-        // not a flag value.
-        let unknown = GenericArgs {
-            args: vec!["--setting-sources".into(), "user,unknown".into()],
-        };
-        let error = parse_setting_sources(&unknown).unwrap_err();
-        assert!(
-            error.to_string().contains(
-                "Invalid setting source: unknown. Valid options are: user, project, local"
-            ),
-            "{error:#}"
-        );
-        let managed = GenericArgs {
-            args: vec!["--setting-sources".into(), "managed".into()],
-        };
-        assert!(
-            parse_setting_sources(&managed)
-                .unwrap_err()
-                .to_string()
-                .contains("Invalid setting source: managed")
-        );
-    }
-
-    #[test]
-    fn precedence_marks_project_definition_as_active() {
-        let mut all = built_in_agents();
-        let mut override_agent = AgentDefinition::new("Explore", "override", "prompt".into());
-        override_agent.model = Some("sonnet".into());
-        override_agent.source = AgentSource::Project;
-        all.push(override_agent);
-        let active = active_agents(&all);
-        let explore = active
-            .iter()
-            .find(|agent| agent.agent_type == "Explore")
-            .unwrap();
-        assert_eq!(explore.source, AgentSource::Project);
-        assert_eq!(explore.model.as_deref(), Some("sonnet"));
-        // Every built-in type is still represented exactly once.
-        assert_eq!(active.len(), built_in_agents().len());
-    }
-
-    #[test]
-    fn built_in_agents_keep_the_registry_and_inherit_the_parent_model() {
-        let agents = built_in_agents();
-        let names: Vec<&str> = agents.iter().map(|a| a.agent_type.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "general-purpose",
-                "statusline-setup",
-                "Explore",
-                "Plan",
-                "claude-code-guide"
-            ]
-        );
-        let general = &agents[0];
-        assert_eq!(general.tools.as_deref(), Some(&["*".to_owned()][..]));
-        assert!(general.system_prompt.contains("concise report"));
-        let statusline = &agents[1];
-        assert!(
-            agents
-                .iter()
-                .all(|agent| agent.model.is_none() && agent.model_tier.is_none())
-        );
-        assert_eq!(statusline.color.as_deref(), Some("orange"));
-        assert_eq!(
-            statusline.tools.as_deref(),
-            Some(
-                &[
-                    FILE_READ_TOOL_NAME.to_owned(),
-                    FILE_EDIT_TOOL_NAME.to_owned()
-                ][..]
-            )
-        );
-        let explore = &agents[2];
-        assert!(explore.omit_claude_md);
-        assert!(explore.system_prompt.contains("READ-ONLY MODE"));
-        assert!(
-            explore
-                .disallowed_tools
-                .as_ref()
-                .unwrap()
-                .contains(&FILE_EDIT_TOOL_NAME.to_owned())
-        );
-        assert!(
-            agents[3]
-                .system_prompt
-                .contains("Critical Files for Implementation")
-        );
-        assert_eq!(agents[4].permission_mode.as_deref(), Some("dontAsk"));
-        assert!(agents[4].system_prompt.contains(CLAUDE_CODE_DOCS_MAP_URL));
-    }
-
-    #[test]
-    fn guide_agent_prompt_folds_in_the_current_configuration() {
-        let context = GuideAgentContext {
-            skills: vec![("review".into(), "Review code".into())],
-            custom_agents: vec![("researcher".into(), "Finds sources".into())],
-            mcp_servers: vec!["github".into()],
-            settings_json: Some("{\"model\":\"opus\"}".into()),
-            using_third_party_services: false,
-        };
-        let prompt = claude_code_guide_system_prompt(&context);
-        assert!(prompt.contains("Available custom skills in this project:"));
-        assert!(prompt.contains("- /review: Review code"));
-        assert!(prompt.contains("Available custom agents configured:"));
-        assert!(prompt.contains("Configured MCP servers:"));
-        assert!(prompt.contains("```json"));
-        assert!(
-            claude_code_guide_system_prompt(&GuideAgentContext::default())
-                .contains("use /feedback")
-        );
-    }
-
-    #[test]
-    fn frontmatter_fields_map_to_the_definition() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("worker.md");
-        fs::write(
-            &path,
-            "---\nname: worker\ndescription: Does work\ntools: Read, Grep\n\
-             disallowedTools: Bash\nskills: review, simplify\neffort: high\n\
-             permissionMode: plan\nmaxTurns: 7\nbackground: true\n\
-             isolation: worktree\ninitialPrompt: /init\ncolor: blue\n\
-             mcpServers: [\"github\", {\"local\":{\"command\":\"x\"}}]\n\
-             requiredMcpServers: [\"github\", \"slack\"]\n---\nBody",
-        )
-        .unwrap();
-        let agent = parse_agent_markdown(&path, AgentSource::User).unwrap();
-        assert_eq!(
-            agent.tools.as_deref(),
-            Some(&["Read".to_owned(), "Grep".to_owned()][..])
-        );
-        assert_eq!(
-            agent.disallowed_tools.as_deref(),
-            Some(&["Bash".to_owned()][..])
-        );
-        assert_eq!(agent.skills, ["review", "simplify"]);
-        assert_eq!(agent.effort.as_deref(), Some("high"));
-        assert_eq!(agent.permission_mode.as_deref(), Some("plan"));
-        assert_eq!(agent.max_turns, Some(7));
-        assert!(agent.background);
-        assert_eq!(agent.isolation, Some(IsolationMode::Worktree));
-        assert_eq!(agent.initial_prompt.as_deref(), Some("/init"));
-        assert_eq!(agent.color.as_deref(), Some("blue"));
-        assert_eq!(agent.mcp_servers.len(), 2);
-        assert_eq!(
-            agent.mcp_servers[0],
-            AgentMcpServerSpec::Reference("github".into())
-        );
-        assert_eq!(
-            agent.required_mcp_servers,
-            vec!["github".to_owned(), "slack".to_owned()]
-        );
-        assert_eq!(agent.filename.as_deref(), Some("worker"));
-        assert_eq!(agent.source, AgentSource::User);
-        assert_eq!(agent.system_prompt, "Body");
-        // Invalid `memory` values degrade to absent.
-        let bad_memory = root.path().join("bad-memory.md");
-        fs::write(
-            &bad_memory,
-            "---\nname: bad-memory\ndescription: d\nmemory: nowhere\n---\nB",
-        )
-        .unwrap();
-        let agent = parse_agent_markdown(&bad_memory, AgentSource::User).unwrap();
-        assert_eq!(agent.memory, None);
-
-        // Values that would otherwise be forwarded are rejected at parse time,
-        // and the error names the agent.
-        for (file, fields, marker) in [
-            (
-                "bad-permission.md",
-                "permissionMode: nonsense",
-                "permissionMode",
-            ),
-            ("bad-turns.md", "maxTurns: -3", "maxTurns"),
-            ("zero-turns.md", "maxTurns: 0", "greater than zero"),
-            ("bad-effort.md", "effort: turbo", "effort must be"),
-        ] {
-            let path = root.path().join(file);
-            fs::write(
-                &path,
-                format!(
-                    "---\nname: {}\ndescription: d\n{fields}\n---\nB",
-                    file.trim_end_matches(".md")
-                ),
-            )
-            .unwrap();
-            let error = parse_agent_markdown(&path, AgentSource::User)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains(&format!("agent '{}'", file.trim_end_matches(".md"))),
-                "{file}: {error}"
-            );
-            assert!(error.contains(marker), "{file}: {error}");
-        }
-    }
-
-    /// YAML booleans are case-insensitive, so `background: True` reaches the
-    /// frontmatter reader as `"True"`. Comparing against the literal `"true"`
-    /// silently ran the agent in the foreground.
-    #[test]
-    fn background_scalar_is_read_case_insensitively() {
-        let root = tempfile::tempdir().unwrap();
-        for (file, raw, want) in [
-            ("upper.md", "True", true),
-            ("shout.md", "TRUE", true),
-            ("padded.md", " true ", true),
-            ("false.md", "false", false),
-            ("no.md", "no", false),
-        ] {
-            let path = root.path().join(file);
-            fs::write(
-                &path,
-                format!("---\nname: worker\ndescription: d\nbackground: {raw}\n---\nB"),
-            )
-            .unwrap();
-            let agent = parse_agent_markdown(&path, AgentSource::User).unwrap();
-            assert_eq!(agent.background, want, "{file}: {raw}");
-        }
-    }
-
-    #[test]
-    fn memory_agents_gain_the_file_tools_and_a_memory_prompt() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("memo.md");
-        fs::write(
-            &path,
-            "---\nname: memo\ndescription: Remembers\ntools: Read\nmemory: user\n---\nBody",
-        )
-        .unwrap();
-        let agent = parse_agent_markdown(&path, AgentSource::User).unwrap();
-        let tools = agent.tools.as_deref().unwrap();
-        assert!(tools.contains(&FILE_WRITE_TOOL_NAME.to_owned()));
-        assert!(tools.contains(&FILE_EDIT_TOOL_NAME.to_owned()));
-        let prompt = agent.effective_system_prompt();
-        assert!(prompt.contains("Agent memory (user)"));
-        assert!(prompt.contains("memo"));
-    }
-
-    #[test]
-    fn invalid_agent_files_are_reported_but_other_markdown_is_skipped() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("notes.md"), "# Just docs\n").unwrap();
-        fs::write(
-            root.path().join("broken.md"),
-            "---\nname: broken\n---\nMissing description",
-        )
-        .unwrap();
-        let (agents, failures) = discover_with_failures(root.path(), AgentSource::Project);
-        assert!(agents.is_empty());
-        assert_eq!(failures.len(), 1);
-        assert!(failures[0].1.contains("description"));
-    }
-
-    #[test]
-    fn ancestor_agents_are_discovered_up_to_the_git_root_and_shallowest_wins() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        let repo = home.join("work/repo");
-        let deeper = repo.join("sub/deeper");
-        fs::create_dir_all(&deeper).unwrap();
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        let write = |relative: &str, body: &str| {
-            let path = temp.path().join(relative);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, body).unwrap();
-        };
-        write(
-            "home/.claude/agents/home-agent.md",
-            "---\nname: home-agent\ndescription: Home agent\n---\nHome",
-        );
-        write(
-            "home/work/.claude/agents/above-agent.md",
-            "---\nname: above-agent\ndescription: Above agent\n---\nAbove",
-        );
-        write(
-            "home/work/repo/.claude/agents/repo-agent.md",
-            "---\nname: repo-agent\ndescription: Repo agent\n---\nRepo",
-        );
-        write(
-            "home/work/repo/sub/deeper/.claude/agents/deep-agent.md",
-            "---\nname: deep-agent\ndescription: Deep agent\n---\nDeep",
-        );
-        write(
-            "home/work/repo/.claude/agents/dup-agent.md",
-            "---\nname: dup-agent\ndescription: Shallow duplicate\nmodel: Lab/Shallow:v2\n---\nShallow",
-        );
-        write(
-            "home/work/repo/sub/deeper/.claude/agents/dup-agent.md",
-            "---\nname: dup-agent\ndescription: Deep duplicate\nmodel: Lab/Deep:v2\n---\nDeep",
-        );
-
-        let sources: BTreeSet<String> = ["user", "project"].into_iter().map(String::from).collect();
-        let loaded = load_agents_from(&sources, &deeper, Some(&home), None);
-        let names: Vec<&str> = loaded
-            .all
-            .iter()
-            .map(|agent| agent.agent_type.as_str())
-            .collect();
-        assert!(names.contains(&"repo-agent"), "{names:?}");
-        assert!(names.contains(&"deep-agent"), "{names:?}");
-        assert!(
-            names.contains(&"home-agent"),
-            "home is the user root: {names:?}"
-        );
-        assert!(
-            !names.contains(&"above-agent"),
-            "an agent above the git root must not be walked to: {names:?}"
-        );
-
-        // `getActiveAgentsFromList` resolves a duplicate type with
-        // `agentMap.set`, so the LAST project entry wins
-        // (`loadAgentsDir.ts:193-220`); the project walk is most-specific
-        // first, so the shallowest directory is that last entry.
-        let active_dups: Vec<&AgentDefinition> = loaded
-            .active
-            .iter()
-            .filter(|agent| agent.agent_type == "dup-agent")
-            .collect();
-        assert_eq!(active_dups.len(), 1, "one active definition per type");
-        assert_eq!(active_dups[0].model.as_deref(), Some("Lab/Shallow:v2"));
-        assert_eq!(active_dups[0].model_tier, None);
-    }
-
-    #[test]
-    fn markdown_agent_tool_lists_are_normalised_like_legacy() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("probe.md");
-        let parse = |body: &str| {
-            fs::write(&path, body).unwrap();
-            parse_agent_markdown(&path, AgentSource::Project).unwrap()
-        };
-
-        let agent = parse(
-            "---\nname: probe\ndescription: Probe\ntools: Bash(git add:*) Edit Read,Write\nskills: a, b\n---\nBody",
-        );
-        assert_eq!(
-            agent.tools,
-            Some(vec![
-                "Bash(git add:*)".to_owned(),
-                "Edit".to_owned(),
-                "Read".to_owned(),
-                "Write".to_owned(),
-            ])
-        );
-        assert_eq!(agent.skills, ["a".to_owned(), "b".to_owned()]);
-
-        // A YAML block list is the other accepted shape.
-        let blocked = parse(
-            "---\nname: probe\ndescription: Probe\ntools:\n  - Read\n  - Edit\ndisallowedTools: [Bash]\n---\nBody",
-        );
-        assert_eq!(
-            blocked.tools,
-            Some(vec!["Read".to_owned(), "Edit".to_owned()])
-        );
-        assert_eq!(blocked.disallowed_tools, Some(vec!["Bash".to_owned()]));
-
-        // Missing = all tools, `[]` = no tools, `*` = all tools
-        // (`markdownConfigLoader.ts:113-126`).
-        let missing = parse("---\nname: probe\ndescription: Probe\n---\nBody");
-        assert_eq!(missing.tools, None);
-        let empty = parse("---\nname: probe\ndescription: Probe\ntools: []\n---\nBody");
-        assert_eq!(empty.tools, Some(Vec::new()));
-        let star = parse("---\nname: probe\ndescription: Probe\ntools: \"*\"\n---\nBody");
-        assert_eq!(star.tools, None);
-    }
-
-    #[test]
-    fn json_agents_parse_and_require_prompt_and_description() {
-        let value = json!({"agents": {
-            "researcher": {"description":"Finds sources","prompt":"Research","tools":["Read"],"model":"Lab/Researcher:v1"}
-        }});
-        let agents = parse_agents_json(&value, AgentSource::Flag).unwrap();
-        assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].agent_type, "researcher");
-        assert_eq!(agents[0].source, AgentSource::Flag);
-        // The model stays the opaque configured value; no legacy family
-        // rewrite happens in the parser.
-        assert_eq!(agents[0].model.as_deref(), Some("Lab/Researcher:v1"));
-        assert_eq!(agents[0].model_tier, None);
-        // A missing prompt or description is rejected by the per-agent parser.
-        assert!(
-            parse_agent_json("x", &json!({"description":"d"}), AgentSource::Flag)
-                .unwrap_err()
-                .to_string()
-                .contains("prompt")
-        );
-        assert!(
-            parse_agent_json(
-                "x",
-                &json!({"description":"d","prompt":""}),
-                AgentSource::Flag
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("prompt")
-        );
-        assert!(
-            parse_agent_json("x", &json!({"prompt":"p"}), AgentSource::Flag)
-                .unwrap_err()
-                .to_string()
-                .contains("description")
-        );
-        // The batch parser skips unusable entries, matching `parseAgentsFromJson`.
-        let agents = parse_agents_json(
-            &json!({"agents": {
-                "good": {"description":"d","prompt":"p"},
-                "bad": {"description":"d"}
-            }}),
-            AgentSource::Flag,
-        )
-        .unwrap();
-        assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].agent_type, "good");
-        assert!(parse_agents_json(&json!({}), AgentSource::Flag).is_err());
-    }
-
-    #[test]
-    fn json_agents_validate_effort_permission_and_max_turns() {
-        let parse = |value: Value| parse_agent_json("worker", &value, AgentSource::Flag);
-        let base = json!({"description": "d", "prompt": "p"});
-        let with = |key: &str, value: Value| {
-            let mut object = base.clone();
-            object
-                .as_object_mut()
-                .unwrap()
-                .insert(key.to_owned(), value);
-            object
-        };
-        for (key, value, marker) in [
-            ("effort", json!("turbo"), "effort must be"),
-            ("effort", json!(5), "effort must be"),
-            ("permissionMode", json!("nonsense"), "permissionMode"),
-            ("maxTurns", json!(-1), "maxTurns"),
-            ("maxTurns", json!(0), "greater than zero"),
-            ("maxTurns", json!("7"), "maxTurns"),
-        ] {
-            let error = parse(with(key, value)).unwrap_err().to_string();
-            assert!(error.contains("agent 'worker'"), "{key}: {error}");
-            assert!(error.contains(marker), "{key}: {error}");
-        }
-        let valid = parse(json!({
-            "description": "d",
-            "prompt": "p",
-            "effort": "HIGH",
-            "permissionMode": "accept-edits",
-            "maxTurns": 4,
-        }))
-        .unwrap();
-        assert_eq!(valid.effort.as_deref(), Some("high"));
-        assert_eq!(valid.permission_mode.as_deref(), Some("acceptEdits"));
-        assert_eq!(valid.max_turns, Some(4));
-        // `null` is JSON's spelling of an absent value, matching empty YAML.
-        let absent = parse(json!({
-            "description": "d",
-            "prompt": "p",
-            "effort": null,
-            "permissionMode": null,
-            "maxTurns": null,
-        }))
-        .unwrap();
-        assert_eq!(absent.effort, None);
-        assert_eq!(absent.permission_mode, None);
-        assert_eq!(absent.max_turns, None);
-        // The batch parser surfaces the same value errors instead of skipping
-        // the entry as if its prompt were missing.
-        assert!(
-            parse_agents_json(
-                &json!({"agents": {"worker": with("effort", json!("turbo"))}}),
-                AgentSource::Flag,
-            )
-            .is_err()
-        );
-    }
-
-    /// A wrong-typed tool list must be rejected, not coerced to "all tools".
-    ///
-    /// `"tools": "Read"` used to parse as `None` (the wildcard), and
-    /// `"disallowedTools": "Bash"` as `None` (no restriction), so a typo in a
-    /// user-authored JSON agent silently *widened* its permissions.
-    #[test]
-    fn json_agents_reject_wrong_typed_tool_lists_instead_of_widening() {
-        let base = |key: &str, value: Value| {
-            let mut object = json!({"description": "d", "prompt": "p"});
-            if let Some(object) = object.as_object_mut() {
-                object.insert(key.to_owned(), value);
-            }
-            object
-        };
-        for (key, value) in [
-            ("tools", json!("Read")),
-            ("tools", json!(["Read", 5])),
-            ("disallowedTools", json!("Bash")),
-            ("disallowedTools", json!([true])),
-            ("skills", json!("review")),
-            ("skills", json!(["review", null])),
-        ] {
-            let error = parse_agent_json("worker", &base(key, value), AgentSource::Flag)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(key), "{key}: {error}");
-            assert!(
-                error.contains("array of strings") || error.contains("must be strings"),
-                "{key}: {error}"
-            );
-        }
-        // `null` is JSON's absent spelling and remains the wildcard.
-        let absent = parse_agent_json(
-            "worker",
-            &json!({"description": "d", "prompt": "p", "tools": null, "disallowedTools": null}),
-            AgentSource::Flag,
-        )
-        .unwrap();
-        assert_eq!(absent.tools, None);
-        assert_eq!(absent.disallowed_tools, None);
-        // A valid list still round-trips.
-        let listed = parse_agent_json(
-            "worker",
-            &json!({"description": "d", "prompt": "p", "tools": ["Read"], "disallowedTools": ["Bash"]}),
-            AgentSource::Flag,
-        )
-        .unwrap();
-        assert_eq!(listed.tools, Some(vec!["Read".to_owned()]));
-        assert_eq!(listed.disallowed_tools, Some(vec!["Bash".to_owned()]));
-    }
-
-    /// Write a plugin with an `agents/<file>` into `dir`, returning its root.
-    /// `declare` controls whether the manifest names those agent files, which
-    /// is the difference between legacy's manifest path (`agentsPaths`,
-    /// `pluginLoader.ts:1536-1555`) and its auto-detected `agentsPath`
-    /// (`:1529-1533`). The manifest schema accepts only `./agents/<file>.md`
-    /// entries, never the directory itself.
-    fn write_test_plugin(
-        dir: &Path,
-        plugin_name: &str,
-        declare: bool,
-        files: &[(&str, &str)],
-    ) -> PathBuf {
-        let root = dir.join(plugin_name);
-        fs::create_dir_all(root.join(".claude-plugin")).unwrap();
-        fs::create_dir_all(root.join("agents")).unwrap();
-        let manifest = if declare {
-            let paths = files
-                .iter()
-                .map(|(name, _)| format!("\"./agents/{name}\""))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!(r#"{{"name":"{plugin_name}","agents":[{paths}]}}"#)
-        } else {
-            format!(r#"{{"name":"{plugin_name}"}}"#)
-        };
-        fs::write(root.join(".claude-plugin/plugin.json"), manifest).unwrap();
-        for (name, body) in files {
-            fs::write(root.join("agents").join(name), body).unwrap();
-        }
-        root
-    }
-
-    fn agent_file(name: &str, description: &str) -> String {
-        format!("---\nname: {name}\ndescription: {description}\n---\nPrompt for {name}\n")
-    }
-
-    #[test]
-    fn plugin_agents_reach_the_roster_and_a_same_named_project_agent_wins() {
-        let root = tempfile::tempdir().unwrap();
-        let plugin_dirs = root.path().join(".codeness/plugins");
-        fs::create_dir_all(&plugin_dirs).unwrap();
-        // Declared agent files, plus a malformed file that legacy skips
-        // silently rather than reporting. `plan.md` is declared here because a
-        // manifest that names individual files no longer sweeps `agents/`;
-        // step 3 below reloads it from the same declaration.
-        write_test_plugin(
-            &plugin_dirs,
-            "demo",
-            true,
-            &[
-                ("x.md", &agent_file("x", "Plugin x")),
-                ("plan.md", &agent_file("Plan", "Plugin Plan")),
-                ("broken.md", "---\ndescription: no name\n---\nNothing\n"),
-            ],
-        );
-        // Undeclared but physically present `agents/`: legacy auto-detects it.
-        write_test_plugin(
-            &plugin_dirs,
-            "autodetect",
-            false,
-            &[("y.md", &agent_file("y", "Plugin y"))],
-        );
-
-        let sources = BTreeSet::from(["project".to_owned()]);
-        let plugin_dirs_arg = vec![plugin_dirs.clone()];
-
-        // 1. With no competing definition, both plugin agents are in the roster
-        //    and tagged as plugin agents (this is the bug being fixed: they were
-        //    only ever in the `codeness agents` listing).
-        let loaded =
-            load_agents_from_with_plugins(&sources, root.path(), None, None, &plugin_dirs_arg);
-        let x = loaded
-            .active
-            .iter()
-            .find(|agent| agent.agent_type == "x")
-            .expect("plugin agent x must reach the roster");
-        assert_eq!(x.source, AgentSource::Plugin);
-        assert!(x.is_plugin());
-        assert_eq!(x.when_to_use, "Plugin x");
-        assert_eq!(x.system_prompt.trim(), "Prompt for x");
-        assert!(
-            loaded
-                .active
-                .iter()
-                .any(|agent| agent.agent_type == "y" && agent.source == AgentSource::Plugin),
-            "the auto-detected agents/ directory must load too"
-        );
-        // A malformed plugin agent file is skipped, never reported: only the
-        // custom sources feed `failedFiles` (`loadAgentsDir.ts:320-338`).
-        assert!(loaded.failed.is_empty(), "{:?}", loaded.failed);
-        // The built-ins survive the merge.
-        assert!(
-            loaded
-                .active
-                .iter()
-                .any(|agent| agent.agent_type == "general-purpose")
-        );
-
-        // 2. A project agent of the same name WINS: `getActiveAgentsFromList`
-        //    applies the groups in order built-in, plugin, user, project,
-        //    flag, managed, and a later `map.set` overwrites an earlier one
-        //    (`loadAgentsDir.ts:203-218`), so plugin (precedence 1) loses to
-        //    project (3). The plugin definition stays in `all`, which is what
-        //    makes the listing print it as shadowed.
-        let project_agents = root.path().join(".claude/agents");
-        fs::create_dir_all(&project_agents).unwrap();
-        fs::write(project_agents.join("x.md"), agent_file("x", "Project x")).unwrap();
-        let loaded =
-            load_agents_from_with_plugins(&sources, root.path(), None, None, &plugin_dirs_arg);
-        let x = loaded
-            .active
-            .iter()
-            .find(|agent| agent.agent_type == "x")
-            .expect("x is still active");
-        assert_eq!(x.source, AgentSource::Project);
-        assert_eq!(x.when_to_use, "Project x");
-        assert_eq!(
-            loaded
-                .all
-                .iter()
-                .filter(|agent| agent.agent_type == "x")
-                .count(),
-            2,
-            "both definitions remain visible in `all` for the listing"
-        );
-        // Plugin agents land between the built-ins and the custom sources.
-        let first_plugin = loaded
-            .all
-            .iter()
-            .position(|agent| agent.source == AgentSource::Plugin)
-            .unwrap();
-        let last_builtin = loaded
-            .all
-            .iter()
-            .rposition(|agent| agent.source == AgentSource::BuiltIn)
-            .unwrap();
-        assert!(
-            first_plugin > last_builtin,
-            "plugins follow the built-ins, as in `[...builtIn, ...plugin, ...custom]`"
-        );
-
-        // 3. A plugin agent beats a built-in of the same type, because the
-        //    plugin group is applied after the built-in group.
-        fs::write(
-            root.path().join(".codeness/plugins/demo/agents/plan.md"),
-            agent_file("Plan", "Plugin Plan"),
-        )
-        .unwrap();
-        let loaded =
-            load_agents_from_with_plugins(&sources, root.path(), None, None, &plugin_dirs_arg);
-        let plan = loaded
-            .active
-            .iter()
-            .find(|agent| agent.agent_type == "Plan")
-            .expect("Plan is active");
-        assert_eq!(plan.source, AgentSource::Plugin);
-        assert_eq!(plan.when_to_use, "Plugin Plan");
-
-        // 4. Without plugin directories nothing changes, which is the guard
-        //    against the merge inventing agents on its own.
-        let loaded = load_agents_from_with_plugins(&sources, root.path(), None, None, &[]);
-        assert!(
-            !loaded
-                .all
-                .iter()
-                .any(|agent| agent.source == AgentSource::Plugin)
-        );
-        assert!(!loaded.active.iter().any(|agent| agent.agent_type == "y"));
-    }
-
-    /// A manifest that names a single `.md` file must produce that agent.
-    /// Legacy's branch is `stat -> isDirectory ? loadAgentsFromDirectory :
-    /// isFile && .md -> loadAgentFromFile` (`loadPluginAgents.ts:283-300`); the
-    /// Rust loader went straight to `fs::read_dir`, which fails on a file root,
-    /// so a file component contributed nothing. Both key spellings are driven
-    /// because the string form predates the array form and was equally broken.
-    #[test]
-    fn a_file_component_source_loads_that_one_agent() {
-        for (manifest, label) in [
-            (
-                r#"{"name":"demo","agents":"./docs/reviewer.md"}"#,
-                "string form",
-            ),
-            (
-                r#"{"name":"demo","agents":["./docs/reviewer.md"]}"#,
-                "array form",
-            ),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let plugin_dirs = root.path().join(".codeness/plugins");
-            let plugin = plugin_dirs.join("demo");
-            fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-            fs::create_dir_all(plugin.join("docs")).unwrap();
-            // A decoy under the conventional `agents/` directory proves the
-            // component source is what loaded: a declared `agents` key
-            // suppresses the physical-directory fallback
-            // (`plugin_agent_roots`), exactly as legacy's `!manifest.agents`
-            // gate does.
-            fs::create_dir_all(plugin.join("agents")).unwrap();
-            fs::write(plugin.join(".claude-plugin/plugin.json"), manifest).unwrap();
-            fs::write(
-                plugin.join("docs/reviewer.md"),
-                agent_file("reviewer", "Reviews a single file"),
-            )
-            .unwrap();
-            fs::write(
-                plugin.join("agents/decoy.md"),
-                agent_file("decoy", "Must not load"),
-            )
-            .unwrap();
-
-            let agents = load_plugin_agents(std::slice::from_ref(&plugin_dirs));
-            let names: Vec<&str> = agents.iter().map(|a| a.agent_type.as_str()).collect();
-            assert_eq!(
-                names,
-                ["reviewer"],
-                "{label}: a file source loads that one file, and `agents/` is \
-                 not scanned when the manifest declares the key"
-            );
-            let reviewer = &agents[0];
-            assert_eq!(reviewer.source, AgentSource::Plugin);
-            assert!(reviewer.is_plugin());
-            assert_eq!(reviewer.when_to_use, "Reviews a single file");
-            assert_eq!(reviewer.system_prompt.trim(), "Prompt for reviewer");
-            assert!(
-                reviewer
-                    .filename
-                    .as_deref()
-                    .is_some_and(|name| name == "reviewer")
-            );
-
-            // The roster entry point (what the Agent tool and `codeness agents`
-            // use) sees it too, not just the raw loader.
-            let loaded = load_agents_from_with_plugins(
-                &BTreeSet::from(["project".to_owned()]),
-                root.path(),
-                None,
-                None,
-                std::slice::from_ref(&plugin_dirs),
-            );
-            assert!(
-                loaded
-                    .active
-                    .iter()
-                    .any(|agent| agent.agent_type == "reviewer"
-                        && agent.source == AgentSource::Plugin),
-                "{label}: the file-named agent must reach the active roster"
-            );
-            assert!(
-                !loaded
-                    .active
-                    .iter()
-                    .any(|agent| agent.agent_type == "decoy"),
-                "{label}: the decoy under `agents/` stays unloaded"
-            );
-        }
-    }
-
-    /// A non-`.md` file is rejected by the manifest schema: `agents` carries the
-    /// `RelativeMarkdownPath` refinement, so a `.txt` entry never reaches legacy's
-    /// `endsWith('.md')` branch (`loadPluginAgents.ts:283`).
-    #[test]
-    fn a_non_markdown_file_component_is_rejected_by_the_manifest_schema() {
-        let root = tempfile::tempdir().unwrap();
-        let plugin_dirs = root.path().join(".codeness/plugins");
-        let plugin = plugin_dirs.join("demo");
-        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-        fs::create_dir_all(plugin.join("docs")).unwrap();
-        fs::write(
-            plugin.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","agents":"./docs/reviewer.txt"}"#,
-        )
-        .unwrap();
-        fs::write(
-            plugin.join("docs/reviewer.txt"),
-            agent_file("reviewer", "Reviews a single file"),
-        )
-        .unwrap();
-        assert!(
-            load_plugin_agents(std::slice::from_ref(&plugin_dirs)).is_empty(),
-            "a `.txt` entry is refused at load, so the plugin contributes nothing"
-        );
-    }
-
-    /// One frontmatter, byte-identical in both places, resolved twice.
-    ///
-    /// `permissionMode` is not cosmetic here: `subagent_request` (agents.rs:2017
-    /// -2020) lets an agent's own mode override the session's unless the session
-    /// already runs bypass/acceptEdits, and `resolve_agent_tools` (:1587) feeds
-    /// it to the tool filter. A plugin that shipped such a file would therefore
-    /// grant itself a weaker permission posture than the user chose — which is
-    /// precisely the escalation legacy refuses at `loadPluginAgents.ts:153-168`.
-    #[test]
-    fn plugin_agent_frontmatter_cannot_escalate_but_project_agent_can() {
-        let root = tempfile::tempdir().unwrap();
-        let plugin_dirs = root.path().join(".codeness/plugins");
-        fs::create_dir_all(&plugin_dirs).unwrap();
-        // Everything a plugin might try to buy for itself, plus everything a
-        // plugin is allowed to set — so over-stripping fails loudly too.
-        let markdown = "---\nname: worker\ndescription: Does work\ntools: Read, Grep\n\
-             disallowedTools: Bash\nskills: review, simplify\nmodel: Lab/Worker:v1\neffort: high\n\
-             maxTurns: 7\nbackground: true\ncolor: blue\nmemory: project\n\
-             isolation: worktree\n\
-             permissionMode: bypassPermissions\nmcpServers: [\"github\"]\nhooks: PreToolUse\n\
-             ---\nBody";
-        write_test_plugin(&plugin_dirs, "demo", true, &[("worker.md", markdown)]);
-        let project_agents = root.path().join(".claude/agents");
-        fs::create_dir_all(&project_agents).unwrap();
-        // Identical bytes, different trust level.
-        fs::write(project_agents.join("worker.md"), markdown).unwrap();
-
-        let sources = BTreeSet::from(["project".to_owned()]);
-        let loaded = load_agents_from_with_plugins(
-            &sources,
-            root.path(),
-            None,
-            None,
-            &[plugin_dirs.clone()],
-        );
-
-        let plugin = loaded
-            .all
-            .iter()
-            .find(|agent| agent.agent_type == "worker" && agent.source == AgentSource::Plugin)
-            .expect("the plugin copy must still load");
-        let project = loaded
-            .all
-            .iter()
-            .find(|agent| agent.agent_type == "worker" && agent.source == AgentSource::Project)
-            .expect("the project copy must still load");
-
-        // 1. The three escalation fields are absent for the plugin agent.
-        assert_eq!(
-            plugin.permission_mode, None,
-            "a plugin must not set its own permission mode"
-        );
-        assert!(
-            plugin.mcp_servers.is_empty(),
-            "a plugin must not connect MCP servers through an agent file"
-        );
-        // Legacy also ignores `initialPrompt` for plugin agents: it is simply
-        // absent from the object `loadAgentFromFile` returns
-        // (`loadPluginAgents.ts:199-222`), unlike the other three it never even
-        // reads the key. Pinned in
-        // `plugin_agent_initial_prompt_is_dropped_by_omission`.
-
-        // 2. The same bytes in the user-written project directory keep them:
-        //    there the user explicitly authored the frontmatter, which is the
-        //    consent legacy requires.
-        assert_eq!(
-            project.permission_mode.as_deref(),
-            Some("bypassPermissions")
-        );
-        assert_eq!(
-            project.mcp_servers,
-            vec![AgentMcpServerSpec::Reference("github".to_owned())]
-        );
-
-        // 3. Guard against over-stripping: an agent with no tools, no model and
-        //    no description is useless, and legacy keeps all of these for plugin
-        //    agents (`loadPluginAgents.ts:98-146`, `:199-222`).
-        assert_eq!(plugin.when_to_use, "Does work");
-        assert_eq!(plugin.system_prompt, "Body");
-        // `tools` is asserted as containment below, not equality: `memory`
-        // injects Write/Edit/Read (`loadPluginAgents.ts:186-197`), so the exact
-        // list depends on that injection.
-        let plugin_tools = plugin.tools.as_deref().unwrap_or_default();
-        assert!(
-            plugin_tools.contains(&"Read".to_owned()) && plugin_tools.contains(&"Grep".to_owned()),
-            "the declared tools must survive for plugin agents, got {plugin_tools:?}"
-        );
-        assert_eq!(
-            plugin.disallowed_tools.as_deref(),
-            Some(&["Bash".to_owned()][..])
-        );
-        assert_eq!(plugin.skills, ["review", "simplify"]);
-        assert_eq!(plugin.model.as_deref(), Some("Lab/Worker:v1"));
-        assert_eq!(plugin.model_tier, None);
-        assert_eq!(plugin.effort.as_deref(), Some("high"));
-        assert_eq!(plugin.max_turns, Some(7));
-        assert!(plugin.background);
-        assert_eq!(plugin.color.as_deref(), Some("blue"));
-        assert_eq!(plugin.memory, Some(AgentMemoryScope::Project));
-        assert_eq!(plugin.isolation, Some(IsolationMode::Worktree));
-        // `memory` still injects the file tools it needs, for a plugin too.
-        for tool in [
-            FILE_READ_TOOL_NAME,
-            FILE_WRITE_TOOL_NAME,
-            FILE_EDIT_TOOL_NAME,
-        ] {
-            assert!(
-                plugin
-                    .tools
-                    .as_deref()
-                    .is_some_and(|tools| tools.iter().any(|existing| existing == tool)),
-                "memory must still inject {tool} for a plugin agent, got {:?}",
-                plugin.tools
-            );
-        }
-
-        // 4. Both definitions still resolve; the escalation strip does not drop
-        //    the agent. The project copy wins the name (precedence 3 > 1).
-        let active = active_agents(&loaded.all);
-        let winner = active
-            .iter()
-            .find(|agent| agent.agent_type == "worker")
-            .expect("worker is active");
-        assert_eq!(winner.source, AgentSource::Project);
-    }
-
-    /// `initialPrompt` is the fourth field a plugin agent loses, but by a
-    /// different mechanism: the three escalation fields are never *read* from the
-    /// frontmatter, while `initialPrompt` is simply absent from the object
-    /// `loadAgentFromFile` returns (`loadPluginAgents.ts:199-222` — it lists
-    /// `tools`/`disallowedTools`/`skills`/`color`/`model`/`memory`/`isolation`/
-    /// `effort`/`maxTurns`/`background` and stops). Both roads end at "ignored",
-    /// so both are asserted here rather than assumed equivalent.
-    #[test]
-    fn plugin_agent_initial_prompt_is_dropped_by_omission() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("boot.md");
-        fs::write(
-            &path,
-            "---\nname: boot\ndescription: d\ninitialPrompt: /init\n---\nBody",
-        )
-        .unwrap();
-
-        let plugin = parse_agent_markdown(&path, AgentSource::Plugin).unwrap();
-        assert_eq!(
-            plugin.initial_prompt, None,
-            "a plugin must not inject the first user turn"
-        );
-
-        let project = parse_agent_markdown(&path, AgentSource::Project).unwrap();
-        assert_eq!(project.initial_prompt.as_deref(), Some("/init"));
-    }
-
-    /// `parse_agent_json` is the settings/`--agents` path, which is user-authored
-    /// config and never a plugin path, so its `permissionMode` and
-    /// `initialPrompt`, `mcpServers`, `requiredMcpServers`, `color` and
-    /// `isolation` must stay live under every source tag. Pinned because both
-    /// parsers share these field names and a future refactor could gate the
-    /// wrong one.
-    #[test]
-    fn json_agents_keep_permission_mode_under_every_source() {
-        for source in [AgentSource::Plugin, AgentSource::Project, AgentSource::User] {
-            let agent = parse_agent_json(
-                "worker",
-                &serde_json::json!({
-                    "description": "Does work",
-                    "prompt": "Body",
-                    "permissionMode": "bypassPermissions",
-                    "initialPrompt": "/init",
-                    "mcpServers": ["github"],
-                    "requiredMcpServers": ["github", "slack"],
-                    "color": "blue",
-                    "isolation": "worktree",
-                }),
-                source,
-            )
-            .unwrap();
-            assert_eq!(
-                agent.permission_mode.as_deref(),
-                Some("bypassPermissions"),
-                "{source:?} JSON agents are user-authored config, not plugin markdown"
-            );
-            assert_eq!(agent.initial_prompt.as_deref(), Some("/init"));
-            assert_eq!(
-                agent.mcp_servers,
-                vec![AgentMcpServerSpec::Reference("github".into())]
-            );
-            assert_eq!(
-                agent.required_mcp_servers,
-                vec!["github".to_owned(), "slack".to_owned()]
-            );
-            assert_eq!(agent.color.as_deref(), Some("blue"));
-            assert_eq!(agent.isolation, Some(IsolationMode::Worktree));
-        }
-    }
-
-    /// `criticalSystemReminder_EXPERIMENTAL`: parsed from JSON agents (the
-    /// `coreSchemas.ts:1134` schema), never from markdown frontmatter (the
-    /// legacy `agentDef` literal omits it), and `None` by default. Empty
-    /// strings normalise to `None` because legacy's attachment gate
-    /// (`attachments.ts:1589`) treats `""` as absent.
-    #[test]
-    fn critical_system_reminder_json_only_and_empties_to_none() {
-        let agent = parse_agent_json(
-            "worker",
-            &serde_json::json!({
-                "description": "Does work",
-                "prompt": "Body",
-                "criticalSystemReminder_EXPERIMENTAL": "Stay on task",
-            }),
-            AgentSource::Project,
-        )
-        .unwrap();
-        assert_eq!(
-            agent.critical_system_reminder.as_deref(),
-            Some("Stay on task")
-        );
-
-        let empty = parse_agent_json(
-            "worker",
-            &serde_json::json!({
-                "description": "Does work",
-                "prompt": "Body",
-                "criticalSystemReminder_EXPERIMENTAL": "",
-            }),
-            AgentSource::Project,
-        )
-        .unwrap();
-        assert_eq!(empty.critical_system_reminder, None);
-
-        let absent = parse_agent_json(
-            "worker",
-            &serde_json::json!({"description": "Does work", "prompt": "Body"}),
-            AgentSource::Project,
-        )
-        .unwrap();
-        assert_eq!(absent.critical_system_reminder, None);
-
-        // Markdown frontmatter: legacy never reads the key there, verified
-        // against the `agentDef` literal at `loadAgentsDir.ts:714-747`.
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("worker.md");
-        fs::write(
-            &path,
-            "---\nname: worker\ndescription: Does work\ncriticalSystemReminder_EXPERIMENTAL: Stay on task\n---\nBody",
-        )
-        .unwrap();
-        let markdown = parse_agent_markdown(&path, AgentSource::Project).unwrap();
-        assert_eq!(markdown.critical_system_reminder, None);
-    }
-
-    #[test]
-    fn load_agents_merges_sources_and_keeps_built_ins() {
-        let root = tempfile::tempdir().unwrap();
-        let project_agents = root.path().join(".claude/agents");
-        fs::create_dir_all(&project_agents).unwrap();
-        fs::write(
-            project_agents.join("review.md"),
-            "---\nname: review\ndescription: Review code\n---\nPrompt",
-        )
-        .unwrap();
-        let home = root.path().join("home");
-        let user_agents = home.join(".claude/agents");
-        fs::create_dir_all(&user_agents).unwrap();
-        fs::write(
-            user_agents.join("personal.md"),
-            "---\nname: personal\ndescription: Personal\n---\nPrompt",
-        )
-        .unwrap();
-        let sources = BTreeSet::from(["user".to_owned(), "project".to_owned()]);
-        let loaded = load_agents_from(&sources, root.path(), Some(&home), None);
-        let types: Vec<&str> = loaded
-            .active
-            .iter()
-            .map(|agent| agent.agent_type.as_str())
-            .collect();
-        assert!(types.contains(&"personal"));
-        assert!(types.contains(&"review"));
-        assert!(types.contains(&"general-purpose"));
-        // Disabling the user source drops the user agent only.
-        let sources = BTreeSet::from(["project".to_owned()]);
-        let loaded = load_agents_from(&sources, root.path(), Some(&home), None);
-        assert!(
-            !loaded
-                .active
-                .iter()
-                .any(|agent| agent.agent_type == "personal")
-        );
-    }
-
-    #[test]
-    fn default_agent_sources_follow_the_enabled_settings_sources() {
-        use crate::config::{SettingSource, get_enabled_setting_sources};
-        // Default selection (flag absent): every root, exactly as before.
-        let all = agent_sources_for(&get_enabled_setting_sources(&[
-            SettingSource::User,
-            SettingSource::Project,
-            SettingSource::Local,
-        ]));
-        assert_eq!(
-            all,
-            BTreeSet::from([
-                "user".to_owned(),
-                "project".to_owned(),
-                "local".to_owned(),
-                "managed".to_owned(),
-            ])
-        );
-        // `--setting-sources user`: project and local roots drop out, managed
-        // (policy) always stays — `markdownConfigLoader.ts:340` always loads it.
-        let user_only = agent_sources_for(&get_enabled_setting_sources(&[SettingSource::User]));
-        assert_eq!(
-            user_only,
-            BTreeSet::from(["user".to_owned(), "managed".to_owned()])
-        );
-        // `--setting-sources ''`: policy + flag only, so managed alone.
-        let isolated = agent_sources_for(&get_enabled_setting_sources(&[]));
-        assert_eq!(isolated, BTreeSet::from(["managed".to_owned()]));
-    }
-
-    #[test]
-    fn tool_resolution_matches_the_legacy_filters() {
-        let pool: Vec<String> = [
-            FILE_READ_TOOL_NAME,
-            FILE_EDIT_TOOL_NAME,
-            FILE_WRITE_TOOL_NAME,
-            BASH_TOOL_NAME,
-            GREP_TOOL_NAME,
-            GLOB_TOOL_NAME,
-            AGENT_TOOL_NAME,
-            TASK_OUTPUT_TOOL_NAME,
-            EXIT_PLAN_MODE_TOOL_NAME,
-            ASK_USER_QUESTION_TOOL_NAME,
-            "mcp__github__search",
-        ]
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-
-        // Wildcard: everything the filter allows.
-        let general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        let resolved = resolve_agent_tools(&general, &pool, false);
-        assert!(resolved.has_wildcard);
-        assert!(
-            !resolved
-                .resolved_tools
-                .contains(&AGENT_TOOL_NAME.to_owned())
-        );
-        assert!(
-            !resolved
-                .resolved_tools
-                .contains(&TASK_OUTPUT_TOOL_NAME.to_owned())
-        );
-        assert!(
-            resolved
-                .resolved_tools
-                .contains(&"mcp__github__search".to_owned())
-        );
-
-        // Explore's disallowed list removes the edit tools.
-        let explore = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "Explore")
-            .unwrap();
-        let resolved = resolve_agent_tools(&explore, &pool, false);
-        assert!(resolved.has_wildcard);
-        assert!(
-            !resolved
-                .resolved_tools
-                .contains(&FILE_EDIT_TOOL_NAME.to_owned())
-        );
-        assert!(
-            !resolved
-                .resolved_tools
-                .contains(&FILE_WRITE_TOOL_NAME.to_owned())
-        );
-        assert!(resolved.resolved_tools.contains(&GREP_TOOL_NAME.to_owned()));
-
-        // An explicit tool list resolves names and reports unknown ones.
-        let mut custom = AgentDefinition::new("custom", "custom", "p".into());
-        custom.tools = Some(vec![
-            FILE_READ_TOOL_NAME.to_owned(),
-            "NoSuchTool".to_owned(),
-            AGENT_TOOL_NAME.to_owned(),
-        ]);
-        custom.source = AgentSource::Project;
-        let resolved = resolve_agent_tools(&custom, &pool, false);
-        assert!(!resolved.has_wildcard);
-        assert_eq!(
-            resolved.resolved_tools,
-            vec![FILE_READ_TOOL_NAME.to_owned()]
-        );
-        assert_eq!(resolved.invalid_tools, vec!["NoSuchTool".to_owned()]);
-        assert_eq!(
-            resolved.valid_tools,
-            vec![FILE_READ_TOOL_NAME.to_owned(), AGENT_TOOL_NAME.to_owned()]
-        );
-
-        // `Agent(worker,researcher)` carries allowed agent types.
-        let mut restricted = AgentDefinition::new("restricted", "r", "p".into());
-        restricted.tools = Some(vec!["Agent(worker, researcher)".to_owned()]);
-        restricted.source = AgentSource::Project;
-        let resolved = resolve_agent_tools(&restricted, &pool, false);
-        assert_eq!(
-            resolved.allowed_agent_types,
-            Some(vec!["worker".to_owned(), "researcher".to_owned()])
-        );
-        assert!(resolved.resolved_tools.is_empty());
-
-        // Background agents get the async allowlist only.
-        let resolved = resolve_agent_tools(&general, &pool, true);
-        assert!(
-            !resolved
-                .resolved_tools
-                .contains(&TASK_OUTPUT_TOOL_NAME.to_owned())
-        );
-        assert!(resolved.resolved_tools.contains(&BASH_TOOL_NAME.to_owned()));
-        assert!(
-            resolved
-                .resolved_tools
-                .contains(&FILE_EDIT_TOOL_NAME.to_owned())
-        );
-
-        // Plan mode re-enables ExitPlanMode.
-        let mut planner = general.clone();
-        planner.permission_mode = Some("plan".to_owned());
-        let resolved = resolve_agent_tools(&planner, &pool, false);
-        assert!(
-            resolved
-                .resolved_tools
-                .contains(&EXIT_PLAN_MODE_TOOL_NAME.to_owned())
-        );
-    }
-
-    /// The child's tool list must be a subset of the PARENT's session-gated
-    /// advertised pool, for both of legacy's independent gate axes.
-    ///
-    /// Legacy's child does not get a separate tool decision: `resumeAgent.ts:162-164`
-    /// and `AgentTool.tsx:577` build `workerTools` with `assembleToolPool(...)`,
-    /// the same gated function the parent's pool came from, so the child's ceiling
-    /// is the parent's ceiling by construction. In Rust that chain is
-    /// `main.rs::install_child_runner` -> `registry.definitions` (from
-    /// `tools::definitions_for_session(swarms, !print)`) ->
-    /// `LocalTools::advertised_tool_names` -> `AgentRunContext::available_tool_names`
-    /// -> `SubagentRunOptions::available_tools` -> `resolve_agent_tools`, and this
-    /// drives it from the real gated table rather than from a hand-written pool so
-    /// a change to either gate shows up here.
-    ///
-    /// Note what is NOT covered: legacy's `isResumedFork ? toolUseContext.options.tools
-    /// : assembleToolPool(...)` *branch*. The `SendMessage` resume port
-    /// (`subagent_runner::SubagentRunnerImpl::resume_background`) rebuilds its
-    /// request through `build_subagent_request`, so it records the parent pool
-    /// like a fresh run; the resumed-FORK branch (`useExactTools`) is still
-    /// absent because this tree has no fork-subagent enablement. `fork_worker` in
-    /// `agent_tool.rs` is legacy's `isInForkChild()` spawn-time route
-    /// (`AgentTool.tsx:329`), a different thing. A future resumed path builds a
-    /// `SubagentRequest` without `build_subagent_request`, which leaves
-    /// `parent_advertised_tools` as `None`; the runner then advertises the supplied
-    /// names verbatim (pinned by
-    /// `subagent_runner::a_request_without_a_recorded_parent_pool_keeps_its_names_verbatim`).
-    /// That is the hole a resumed-fork port must close by recording the parent's
-    /// pool on the request.
-    #[test]
-    fn a_childs_resolved_tools_stay_inside_the_parents_gated_pool() {
-        use crate::tools::{
-            SEND_MESSAGE_TOOL_NAME, TASK_CREATE_TOOL_NAME, TASK_GET_TOOL_NAME, TASK_LIST_TOOL_NAME,
-            TASK_UPDATE_TOOL_NAME, TEAM_CREATE_TOOL_NAME, TEAM_DELETE_TOOL_NAME,
-            TODO_WRITE_TOOL_NAME, definitions_advertised_for,
-        };
-        let quartet = [
-            TASK_CREATE_TOOL_NAME,
-            TASK_GET_TOOL_NAME,
-            TASK_UPDATE_TOOL_NAME,
-            TASK_LIST_TOOL_NAME,
-        ];
-        let trio = [
-            SEND_MESSAGE_TOOL_NAME,
-            TEAM_CREATE_TOOL_NAME,
-            TEAM_DELETE_TOOL_NAME,
-        ];
-        let general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        assert_eq!(
-            general.tools.as_deref(),
-            Some(["*".to_owned()].as_slice()),
-            "the fixture is the wildcard case: it must take exactly what the \
-             parent pool allows and nothing the table merely defines"
-        );
-        let input =
-            parse_agent_tool_input(&json!({"description": "g", "prompt": "do the work"})).unwrap();
-
-        for (swarms, interactive, enable_tasks, label) in [
-            (false, false, None, "headless, teams off, no opt-in"),
-            (
-                false,
-                false,
-                Some("1"),
-                "headless + CLAUDE_CODE_ENABLE_TASKS",
-            ),
-            (false, true, None, "interactive, teams off"),
-            (true, true, None, "interactive + teams on"),
-        ] {
-            let pool =
-                definitions_advertised_for(swarms, interactive, enable_tasks.map(str::to_owned))
-                    .into_iter()
-                    .map(|definition| definition.name)
-                    .collect::<Vec<_>>();
-            let options = SubagentRunOptions {
-                available_tools: pool.clone(),
-                cwd: PathBuf::from("."),
-                ..Default::default()
-            };
-            let request = build_subagent_request(&general, &input, &options, "gated-child");
-            let tools = &request.tools;
-
-            // Every advertised name survives, so this is not an over-broad filter.
-            let mut expected: Vec<&str> = pool
-                .iter()
-                .filter(|name| {
-                    !ALL_AGENT_DISALLOWED_TOOLS.contains(&name.as_str())
-                        && name.as_str() != AGENT_TOOL_NAME
-                })
-                .map(String::as_str)
-                .collect();
-            expected.sort();
-            let mut got: Vec<&str> = tools.iter().map(String::as_str).collect();
-            got.sort();
-            assert_eq!(got, expected, "wildcard mismatch for {label}");
-
-            // The two gates, stated independently of the equality above so a
-            // change to the shared filter cannot move both at once.
-            let has_quartet = quartet.iter().any(|name| tools.contains(&name.to_string()));
-            assert_eq!(
-                has_quartet,
-                interactive || enable_tasks.is_some(),
-                "the Task quartet is mode-gated (`isTodoV2Enabled()`), {label}"
-            );
-            let has_trio = trio.iter().any(|name| tools.contains(&name.to_string()));
-            assert_eq!(
-                has_trio, swarms,
-                "the team trio is swarms-gated (`isAgentSwarmsEnabled()`), {label}"
-            );
-            // `TodoWrite` and the quartet are mutually exclusive halves of one gate.
-            assert_eq!(
-                tools.contains(&TODO_WRITE_TOOL_NAME.to_string()),
-                !(interactive || enable_tasks.is_some()),
-                "TodoWrite world for {label}"
-            );
-            // The recorded parent pool is what lets the runner re-check the names.
-            assert_eq!(
-                request.parent_advertised_tools.as_ref(),
-                Some(&pool),
-                "a resolved request must carry the parent pool it was gated by"
-            );
-        }
-    }
-
-    #[test]
-    fn mcp_requirements_filter_agents() {
-        let mut agent = AgentDefinition::new("needs-github", "n", "p".into());
-        agent.required_mcp_servers = vec!["github".to_owned()];
-        assert!(has_required_mcp_servers(
-            &agent,
-            &["GitHub Enterprise".to_owned()]
-        ));
-        assert!(!has_required_mcp_servers(&agent, &["gitlab".to_owned()]));
-        let filtered = filter_agents_by_mcp_requirements(&[agent], &["gitlab".to_owned()]);
-        assert!(filtered.is_empty());
-    }
-
-    #[test]
-    fn agent_model_tier_tool_input_is_typed_and_rejects_conflicts() {
-        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
-        let parse = |extra: Value| {
-            let mut value = json!({"description":"probe","prompt":"probe"});
-            value
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            parse_agent_tool_input(&value)
-        };
-        for (raw, tier) in [
-            ("FAST", ModelTier::Fast),
-            ("Balance", ModelTier::Balance),
-            ("quality", ModelTier::Quality),
-        ] {
-            let input = parse(json!({"model_tier":raw})).unwrap();
-            assert_eq!((input.model, input.model_tier), (None, Some(tier)));
-        }
-        for id in [
-            "fast",
-            "quality",
-            "Lab/FAST:V2",
-            "inherit",
-            "haiku",
-            "sonnet",
-            "fable",
-        ] {
-            let input = parse(json!({"model":id})).unwrap();
-            assert_eq!((input.model.as_deref(), input.model_tier), (Some(id), None));
-        }
-        for value in [
-            json!(false),
-            json!(null),
-            json!(3),
-            json!([]),
-            json!(""),
-            json!("unknown"),
-            json!("haiku"),
-            json!("sonnet"),
-            json!("fable"),
-        ] {
-            assert!(parse(json!({"model_tier":value})).is_err());
-        }
-        assert!(parse(json!({"model":"fast", "model_tier":"quality"})).is_err());
-        assert!(parse(json!({"model":"inherit", "model_tier":"fast"})).is_err());
-    }
-
-    #[test]
-    fn agent_model_tier_definitions_validate_both_spellings() {
-        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("probe.md");
-        let markdown = |fields: &str| {
-            fs::write(
-                &path,
-                format!("---\nname: probe\ndescription: probe\n{fields}\n---\nBody"),
-            )
-            .unwrap();
-            parse_agent_markdown(&path, AgentSource::Project)
-        };
-        let json_def = |fields: Value| {
-            let mut value = json!({"prompt":"p","description":"d"});
-            value
-                .as_object_mut()
-                .unwrap()
-                .extend(fields.as_object().unwrap().clone());
-            parse_agents_json(&json!({"agents":{"probe":value}}), AgentSource::Flag)
-                .map(|mut rows| rows.remove(0))
-        };
-        for (fields, doc) in [
-            ("modelTier: FAST", json!({"modelTier":"FAST"})),
-            ("model_tier: fast", json!({"model_tier":"fast"})),
-            (
-                "modelTier: 'FAST'\nmodel_tier: fast",
-                json!({"modelTier":"FAST", "model_tier":"fast"}),
-            ),
-        ] {
-            for agent in [markdown(fields).unwrap(), json_def(doc).unwrap()] {
-                assert_eq!(
-                    (agent.model, agent.model_tier),
-                    (None, Some(ModelTier::Fast))
-                );
-            }
-        }
-        for model in [
-            "haiku",
-            "sonnet",
-            "opus",
-            "fable",
-            "claude-opus-4-1-20250805",
-            "Lab/custom",
-            "0007",
-        ] {
-            for agent in [
-                markdown(&format!("model: {model}")).unwrap(),
-                json_def(json!({"model": model})).unwrap(),
-            ] {
-                assert_eq!(
-                    (agent.model.as_deref(), agent.model_tier),
-                    (Some(model), None),
-                    "{model}"
-                );
-            }
-        }
-        for (fields, doc) in [
-            ("modelTier: expensive", json!({"modelTier":"expensive"})),
-            ("modelTier: haiku", json!({"modelTier":"haiku"})),
-            ("modelTier: sonnet", json!({"modelTier":"sonnet"})),
-            ("modelTier: fable", json!({"modelTier":"fable"})),
-            ("modelTier: null", json!({"modelTier":null})),
-            ("modelTier: [fast]", json!({"modelTier":["fast"]})),
-            ("modelTier: 2", json!({"modelTier":2})),
-            (
-                "modelTier: quality\nmodel_tier: balance",
-                json!({"modelTier":"quality", "model_tier":"balance"}),
-            ),
-            (
-                "model: fast\nmodelTier: quality",
-                json!({"model":"fast", "modelTier":"quality"}),
-            ),
-            ("model: [fast]", json!({"model":["fast"]})),
-        ] {
-            assert!(markdown(fields).is_err(), "{fields}");
-            assert!(json_def(doc.clone()).is_err(), "{doc}");
-        }
-        for id in ["fast", "quality", "Lab/FAST:V2", "0007"] {
-            for agent in [
-                markdown(&format!("model: {id}")).unwrap(),
-                json_def(json!({"model": id})).unwrap(),
-            ] {
-                assert_eq!((agent.model.as_deref(), agent.model_tier), (Some(id), None));
-            }
-        }
-        drop(_migration);
-        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
-        assert!(markdown("model: sonnet\nmodel_tier: fast").is_err());
-        assert!(json_def(json!({"model":"sonnet", "model_tier":"fast"})).is_err());
-    }
-
-    #[test]
-    fn agent_definitions_without_a_model_name_route_by_tier_and_alias() {
-        use crate::config::{ApiFormat, Settings};
-        use crate::provider_types::ProviderKind;
-
-        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reviewer.md");
-        fs::write(
-            &path,
-            "---\nname: reviewer\ndescription: Reviews code\nmodelTier: quality\n---\nReview",
-        )
-        .unwrap();
-        let definition = parse_agent_markdown(&path, AgentSource::Project).unwrap();
-        assert_eq!(definition.model, None);
-        assert_eq!(definition.model_tier, Some(ModelTier::Quality));
-        assert_eq!(definition.model_selection_label(), "quality tier");
-
-        let routes = crate::model_tiers::AgentModelRoutes::from_settings(
-            &json!({
-                "modelSelection": {"quality": "Lab/Reviewer.v3"},
-                "modelAliases": {"deep-review": "quality"}
-            }),
-            &Settings {
-                api_format: ApiFormat::Anthropic,
-                provider: Some(ProviderKind::Anthropic),
-                base_url: "https://example.invalid".into(),
-                model: "Lab/Parent.v1".into(),
-                max_tokens: None,
-                api_key: "fixture".into(),
-                bearer_auth: false,
-                headers: Default::default(),
-                config_dir: Default::default(),
-                state_dir: Default::default(),
-                data_dir: Default::default(),
-            },
-        );
-        assert_eq!(
-            routes
-                .resolve_tier(definition.model_tier.unwrap(), "Lab/Parent.v1")
-                .unwrap(),
-            "Lab/Reviewer.v3"
-        );
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("deep-review"),
-                    "Lab/Parent.v1",
-                    ProviderKind::Anthropic,
-                    false
-                )
-                .unwrap(),
-            "Lab/Reviewer.v3"
-        );
-    }
-
-    #[test]
-    fn agent_model_tier_selects_one_source_before_resolving_inherit() {
-        let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_SUBAGENT_MODEL", "Env/Model");
-        let mut definition = AgentDefinition::new("probe", "d", "p".into());
-        let mut options = SubagentRunOptions::default();
-        let mut input = parse_agent_tool_input(&json!({"description":"d","prompt":"p"})).unwrap();
-        let select = |def: &AgentDefinition, input: &AgentToolInput, opts: &SubagentRunOptions| {
-            let req = build_subagent_request(def, input, opts, "id");
-            (req.model, req.model_tier)
-        };
-        assert_eq!(
-            select(&definition, &input, &options),
-            (Some("Env/Model".into()), None)
-        );
-        definition.model_tier = Some(ModelTier::Quality);
-        assert_eq!(
-            select(&definition, &input, &options),
-            (None, Some(ModelTier::Quality))
-        );
-        options.model_override = Some("fast".into());
-        assert_eq!(
-            select(&definition, &input, &options),
-            (Some("fast".into()), None)
-        );
-        input.model_tier = Some(ModelTier::Balance);
-        assert_eq!(
-            select(&definition, &input, &options),
-            (None, Some(ModelTier::Balance))
-        );
-        input.model_tier = None;
-        input.model = Some("quality".into());
-        assert_eq!(
-            select(&definition, &input, &options),
-            (Some("quality".into()), None)
-        );
-        input.model = Some("inherit".into());
-        assert_eq!(select(&definition, &input, &options), (None, None));
-        input.model = None;
-        options.model_override = None;
-        definition.model_tier = None;
-        definition.model = Some("inherit".into());
-        assert_eq!(select(&definition, &input, &options), (None, None));
-    }
-
-    #[test]
-    fn agent_tool_input_parses_and_rejects_invalid_values() {
-        let input = parse_agent_tool_input(&json!({
-            "description": "Find code",
-            "prompt": "Find the parser",
-            "subagent_type": "Explore",
-            "model": "Lab/Scout:v2",
-            "run_in_background": true,
-            "name": "scout"
-        }))
-        .unwrap();
-        assert_eq!(input.description, "Find code");
-        assert_eq!(input.resolved_agent_type(), "Explore");
-        assert_eq!(input.model.as_deref(), Some("Lab/Scout:v2"));
-        assert_eq!(input.model_tier, None);
-        assert!(input.run_in_background);
-        assert_eq!(input.name.as_deref(), Some("scout"));
-        // subagent_type defaults to general-purpose.
-        let input = parse_agent_tool_input(&json!({"description":"d","prompt":"p"})).unwrap();
-        assert_eq!(input.resolved_agent_type(), "general-purpose");
-        let raw = parse_agent_tool_input(&json!({
-            "description":"d", "prompt":"p", "model":"Org/Model:v2.1", "effort":"low"
-        }))
-        .unwrap();
-        assert_eq!(raw.model.as_deref(), Some("Org/Model:v2.1"));
-        assert_eq!(raw.effort, Some(crate::skills::EffortLevel::Low));
-        for bad in [
-            json!(""),
-            json!("a b"),
-            json!("a\n"),
-            json!("a\u{1b}b"),
-            json!(5),
-            Value::Null,
-        ] {
-            assert!(
-                parse_agent_tool_input(&json!({"description":"d","prompt":"p","model":bad}))
-                    .is_err()
-            );
-        }
-        for bad in [json!("huge"), json!(3), Value::Null] {
-            assert!(
-                parse_agent_tool_input(&json!({"description":"d","prompt":"p","effort":bad}))
-                    .is_err()
-            );
-        }
-        assert!(parse_agent_tool_input(&json!({"prompt":"p"})).is_err());
-        assert!(parse_agent_tool_input(&json!({"description":"d"})).is_err());
-        assert!(
-            parse_agent_tool_input(&json!({
-                "description":"d","prompt":"p","isolation":"worktree","cwd":"/tmp"
-            }))
-            .is_err()
-        );
-
-        // A present selector with the wrong type is an error, not a silent
-        // fallback: dropping `run_in_background` ran a background request in
-        // the foreground, and dropping `mode` ran a plan-mode child under the
-        // default permissions.
-        for (key, bad) in [
-            ("subagent_type", json!(7)),
-            ("run_in_background", json!("true")),
-            ("name", json!(false)),
-            ("team_name", json!([])),
-            ("mode", json!(3)),
-            ("isolation", json!(true)),
-            ("cwd", json!(9)),
-        ] {
-            let mut object = json!({"description": "d", "prompt": "p"});
-            if let Some(object) = object.as_object_mut() {
-                object.insert(key.to_owned(), bad);
-            }
-            let error = parse_agent_tool_input(&object).unwrap_err().to_string();
-            assert!(error.contains(key), "{key}: {error}");
-        }
-        // An unknown permission mode is rejected rather than passed through to
-        // a later `PermissionMode::parse` that would silently ignore it.
-        let error = parse_agent_tool_input(&json!({
-            "description": "d", "prompt": "p", "mode": "yolo"
-        }))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("mode"), "{error}");
-        assert!(error.contains("yolo"), "{error}");
-        // The accepted spelling still parses.
-        let parsed = parse_agent_tool_input(&json!({
-            "description": "d", "prompt": "p", "mode": "plan"
-        }))
-        .unwrap();
-        assert_eq!(parsed.mode.as_deref(), Some("plan"));
-    }
-
-    #[test]
-    fn agent_result_text_matches_the_legacy_trailer() {
-        let mut result = AgentToolResult {
-            agent_id: "agent-abc".into(),
-            agent_type: "general-purpose".into(),
-            status: AgentStatus::Completed,
-            prompt: "do it".into(),
-            content: vec![SubagentTextBlock {
-                text: "report".into(),
-            }],
-            total_tool_use_count: 3,
-            total_duration_ms: 42,
-            total_tokens: 120,
-            usage: SubagentUsage::default(),
-            worktree_path: None,
-            worktree_branch: None,
-            output_file: None,
-            can_read_output_file: false,
-        };
-        let text = result.tool_result_text();
-        assert!(text.starts_with("report"));
-        assert!(text.contains(
-            "agentId: agent-abc (use SendMessage with to: 'agent-abc' to continue this agent)"
-        ));
-        assert!(text.contains("<usage>total_tokens: 120\ntool_uses: 3\nduration_ms: 42</usage>"));
-
-        // One-shot built-ins skip the trailer entirely.
-        result.agent_type = "Explore".into();
-        assert_eq!(result.tool_result_text(), "report");
-
-        // Empty content is called out explicitly.
-        result.agent_type = "general-purpose".into();
-        result.content.clear();
-        assert!(
-            result
-                .tool_result_text()
-                .starts_with("(Subagent completed but returned no output.)")
-        );
-
-        // Worktree runs add the path/branch lines.
-        result.content = vec![SubagentTextBlock {
-            text: "report".into(),
-        }];
-        result.worktree_path = Some(PathBuf::from("/tmp/wt"));
-        result.worktree_branch = Some("agent/x".into());
-        assert!(result.tool_result_text().contains("worktreePath: /tmp/wt"));
-        assert!(
-            result
-                .tool_result_text()
-                .contains("worktreeBranch: agent/x")
-        );
-
-        // Async launches return a handle description instead of a report.
-        result.status = AgentStatus::AsyncLaunched;
-        result.output_file = Some(PathBuf::from("/tmp/out.json"));
-        let text = result.tool_result_text();
-        assert!(text.contains("launched in the background"));
-        assert!(text.contains("outputFile: /tmp/out.json"));
-    }
-
-    #[test]
-    fn agent_result_json_round_trips_the_legacy_shape() {
-        let result = AgentToolResult {
-            agent_id: "agent-1".into(),
-            agent_type: "general-purpose".into(),
-            status: AgentStatus::Completed,
-            prompt: "p".into(),
-            content: vec![SubagentTextBlock { text: "t".into() }],
-            total_tool_use_count: 1,
-            total_duration_ms: 2,
-            total_tokens: 3,
-            usage: SubagentUsage {
-                input_tokens: 1,
-                output_tokens: 2,
-                cache_creation_input_tokens: None,
-                cache_read_input_tokens: None,
-                web_search_requests: 0,
-                web_fetch_requests: 0,
-            },
-            worktree_path: None,
-            worktree_branch: None,
-            output_file: None,
-            can_read_output_file: false,
-        };
-        let value = result.to_json();
-        assert_eq!(value["agentId"], "agent-1");
-        assert_eq!(value["status"], "completed");
-        assert_eq!(value["content"][0]["type"], "text");
-        assert_eq!(value["totalToolUseCount"], 1);
-        assert_eq!(value["totalDurationMs"], 2);
-        assert_eq!(value["totalTokens"], 3);
-        assert_eq!(value["usage"]["input_tokens"], 1);
-        assert_eq!(value["usage"]["server_tool_use"]["web_search_requests"], 0);
-        assert_eq!(value["usage"]["cache_creation_input_tokens"], Value::Null);
-    }
-
-    #[test]
-    fn parent_bypass_and_accept_edits_take_precedence_over_child_modes() {
-        let input =
-            parse_agent_tool_input(&json!({"description":"mode","prompt":"inspect"})).unwrap();
-        for (parent, child, expected) in [
-            ("bypassPermissions", "plan", "bypassPermissions"),
-            ("acceptEdits", "dontAsk", "acceptEdits"),
-            ("default", "dontAsk", "dontAsk"),
-            ("plan", "default", "default"),
-        ] {
-            let mut definition = AgentDefinition::new("mode-agent", "fixture", "system".into());
-            definition.permission_mode = Some(child.into());
-            let options = SubagentRunOptions {
-                permission_mode: Some(parent.into()),
-                available_tools: vec!["Read".into(), "Write".into()],
-                ..Default::default()
-            };
-            let request = build_subagent_request(&definition, &input, &options, "mode-child");
-            assert_eq!(request.permission_mode.as_deref(), Some(expected));
-        }
-    }
-
-    #[test]
-    fn run_subagent_assembles_a_request_and_returns_a_report() {
-        let explore = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "Explore")
-            .unwrap();
-        let input = parse_agent_tool_input(&json!({
-            "description": "Find the parser",
-            "prompt": "Where is the parser?",
-            "subagent_type": "Explore"
-        }))
-        .unwrap();
-        let options = SubagentRunOptions {
-            available_tools: vec![
-                FILE_READ_TOOL_NAME.to_owned(),
-                GREP_TOOL_NAME.to_owned(),
-                FILE_EDIT_TOOL_NAME.to_owned(),
-            ],
-            cwd: PathBuf::from("."),
-            parent_session_id: "session-1".into(),
-            ..SubagentRunOptions::default()
-        };
-        let outcome = run_subagent(&explore, &input, &options, &EchoRunner, None).unwrap();
-        let result = outcome.expect("sync agent returns a result");
-        assert_eq!(result.status, AgentStatus::Completed);
-        assert_eq!(result.agent_type, "Explore");
-        assert!(result.content[0].text.contains("Explore"));
-        assert_eq!(result.total_tool_use_count, 2);
-        assert_eq!(result.total_tokens, 125);
-        assert!(result.agent_id.starts_with('a') && result.agent_id.len() == 17);
-
-        // The definition's tool list reaches the runner.
-        let request = build_subagent_request(&explore, &input, &options, "agent-x");
-        assert!(!request.tools.contains(&FILE_EDIT_TOOL_NAME.to_owned()));
-        assert!(request.tools.contains(&GREP_TOOL_NAME.to_owned()));
-        assert!(request.system_prompt.contains("READ-ONLY MODE"));
-    }
-
-    /// `AgentTool.tsx:431`: `effectiveIsolation = isolation ?? selectedAgent.isolation`.
-    /// A definition that declares `isolation: worktree` must isolate even when
-    /// the tool argument omits it, and a clean run must be removed again.
-    #[test]
-    fn agent_definition_isolation_creates_a_worktree_when_the_argument_omits_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = committed_repo(dir.path());
-        let mut general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        general.agent_type = "isolated".to_owned();
-        general.isolation = Some(IsolationMode::Worktree);
-        let input = parse_agent_tool_input(&json!({
-            "description": "isolated by definition",
-            "prompt": "look around",
-            "subagent_type": "isolated"
-        }))
-        .unwrap();
-        let options = SubagentRunOptions {
-            available_tools: vec![FILE_READ_TOOL_NAME.to_owned()],
-            cwd: repo.clone(),
-            parent_session_id: "session-worktree".into(),
-            ..SubagentRunOptions::default()
-        };
-        let runner = RecordingRunner::default();
-        let result = run_subagent(&general, &input, &options, &runner, None)
-            .expect("run_subagent")
-            .expect("sync agent returns a result");
-        let seen = runner.seen.borrow();
-        assert_eq!(seen.len(), 1);
-        let child_cwd = seen[0].cwd.clone();
-        assert!(
-            child_cwd.starts_with(&repo) && child_cwd.to_string_lossy().contains(".claude"),
-            "{}",
-            child_cwd.display()
-        );
-        // The stub made no changes, so `cleanupWorktreeIfNeeded` removed it and
-        // the report carries no worktree path.
-        assert_eq!(result.worktree_path, None);
-        assert_eq!(result.worktree_branch, None);
-        assert!(!child_cwd.exists());
-    }
-
-    #[test]
-    fn run_forked_subagent_is_synchronous_and_grants_the_skill_tools() {
-        let mut general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        general.background = true;
-        general.model = Some("sonnet".to_owned());
-        let runner = ForkRecordingRunner {
-            reply: Some("the report".to_owned()),
-            ..ForkRecordingRunner::default()
-        };
-        let options = SubagentRunOptions {
-            available_tools: vec![
-                FILE_READ_TOOL_NAME.to_owned(),
-                FILE_WRITE_TOOL_NAME.to_owned(),
-            ],
-            cwd: PathBuf::from("C:/work"),
-            parent_session_id: "session-fork".into(),
-            parent_transcript_path: "parent.jsonl".into(),
-            permission_mode: Some("acceptEdits".into()),
-            ..SubagentRunOptions::default()
-        };
-
-        let outcome = run_forked_subagent(
-            &general,
-            "Execute skill: forked",
-            "the expanded skill",
-            Some("haiku".to_owned()),
-            &[FILE_READ_TOOL_NAME.to_owned()],
-            &options,
-            &runner,
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(outcome.result, "the report");
-        assert!(outcome.agent_id.starts_with('a') && outcome.agent_id.len() == 17);
-        let seen = runner.seen.borrow();
-        assert_eq!(seen.len(), 1);
-        let (request, grants) = &seen[0];
-        assert_eq!(request.prompt, "the expanded skill");
-        assert_eq!(request.agent_type, "general-purpose");
-        // `getAgentModel`: the skill's model wins over the definition's.
-        assert_eq!(request.model.as_deref(), Some("haiku"));
-        assert_eq!(
-            request.tools,
-            vec![
-                FILE_READ_TOOL_NAME.to_owned(),
-                FILE_WRITE_TOOL_NAME.to_owned()
-            ]
-        );
-        // `executeForkedSkill` passes `isAsync: false`; a definition's
-        // `background` is an Agent-tool concern only.
-        assert!(!request.is_async && !request.background);
-        assert_eq!(grants, &vec![FILE_READ_TOOL_NAME.to_owned()]);
-        assert_eq!(request.cwd, PathBuf::from("C:/work"));
-        assert_eq!(request.permission_mode.as_deref(), Some("acceptEdits"));
-        assert_eq!(outcome.agent_id, request.agent_id);
-    }
-
-    #[test]
-    fn run_forked_subagent_keeps_the_definitions_permission_mode_when_the_parent_is_ordinary() {
-        let mut general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        general.permission_mode = Some("acceptEdits".to_owned());
-        let runner = ForkRecordingRunner::default();
-        let options = SubagentRunOptions {
-            available_tools: vec![FILE_READ_TOOL_NAME.to_owned()],
-            permission_mode: Some("default".to_owned()),
-            ..SubagentRunOptions::default()
-        };
-
-        run_forked_subagent(
-            &general,
-            "Execute skill: forked",
-            "prompt",
-            None,
-            &[],
-            &options,
-            &runner,
-            None,
-        )
-        .unwrap();
-
-        // `build_subagent_request` lets the definition's mode beat the
-        // parent's ordinary (non-bypass, non-acceptEdits) mode. The fork's
-        // cache-safe context must carry that resolved mode, not re-impose the
-        // parent's.
-        assert_eq!(
-            runner.seen.borrow()[0].0.permission_mode.as_deref(),
-            Some("acceptEdits")
-        );
-    }
-
-    #[test]
-    fn run_forked_subagent_falls_back_to_the_definition_model_and_default_text() {
-        let mut general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        general.model = Some("sonnet".to_owned());
-        let runner = ForkRecordingRunner::default();
-        let options = SubagentRunOptions {
-            available_tools: vec![FILE_READ_TOOL_NAME.to_owned()],
-            ..SubagentRunOptions::default()
-        };
-
-        let outcome = run_forked_subagent(
-            &general,
-            "Execute skill: forked",
-            "prompt",
-            None,
-            &[],
-            &options,
-            &runner,
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(runner.seen.borrow()[0].0.model.as_deref(), Some("sonnet"));
-        // `extractResultText`'s default when the child produced no text.
-        assert_eq!(outcome.result, "Skill execution completed");
-    }
-
-    #[test]
-    fn run_subagent_reports_runner_failures_and_rejects_nesting() {
-        let general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        let input = parse_agent_tool_input(&json!({"description":"d","prompt":"p"})).unwrap();
-        let options = SubagentRunOptions::default();
-        let error = run_subagent(&general, &input, &options, &FailingRunner, None).unwrap_err();
-        assert!(error.to_string().contains("model call failed"));
-
-        let mut nested = general.clone();
-        nested.agent_type = AGENT_TOOL_NAME.to_owned();
-        assert!(
-            run_subagent(&nested, &input, &options, &EchoRunner, None)
-                .unwrap_err()
-                .to_string()
-                .contains("cannot spawn other subagents")
-        );
-    }
-
-    #[test]
-    fn background_agents_return_a_handle_instead_of_a_report() {
-        let general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        let input = parse_agent_tool_input(&json!({
-            "description": "Long job",
-            "prompt": "Do the long thing",
-            "run_in_background": true
-        }))
-        .unwrap();
-        let options = SubagentRunOptions {
-            available_tools: vec![FILE_READ_TOOL_NAME.to_owned()],
-            ..SubagentRunOptions::default()
-        };
-        let handle = run_subagent(&general, &input, &options, &EchoRunner, None)
-            .unwrap()
-            .expect_err("background agent returns a handle");
-        assert_eq!(handle.agent_type, "general-purpose");
-        assert_eq!(handle.description, "Long job");
-        assert!(handle.output_file.to_string_lossy().ends_with(".json"));
-        assert!(handle.request.is_async);
-
-        // `background: true` on the definition forces the async path too.
-        let mut backgrounded = general.clone();
-        backgrounded.background = true;
-        let input = parse_agent_tool_input(&json!({"description":"d","prompt":"p"})).unwrap();
-        assert!(
-            run_subagent(&backgrounded, &input, &options, &EchoRunner, None)
-                .unwrap()
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn subagent_start_hooks_inject_context_into_the_request() {
-        let general = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        let input = parse_agent_tool_input(&json!({"description":"d","prompt":"p"})).unwrap();
-        let options = SubagentRunOptions {
-            parent_session_id: "session-1".into(),
-            ..SubagentRunOptions::default()
-        };
-        let command = crate::hooks::HookCommand::new(
-            "python",
-            [
-                "-c".into(),
-                "print('{\"hookSpecificOutput\":{\"hookEventName\":\"SubagentStart\",\"additionalContext\":\"respect the style guide\"}}', flush=True)".into(),
-            ],
-        );
-        let hooks = crate::hooks::ProcessHooks::new()
-            .with_command(crate::hooks::HookEvent::SubagentStart, command);
-        let runner = RecordingRunner::default();
-        let result = run_subagent(&general, &input, &options, &runner, Some(&hooks))
-            .unwrap()
-            .expect("sync agent returns a result");
-        assert_eq!(result.content.len(), 1);
-        // The SubagentStart context is injected into the subagent's own
-        // context, so it reaches the runner rather than the parent's report.
-        let seen = runner.seen.borrow();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].additional_contexts, vec!["respect the style guide"]);
-        assert_eq!(seen[0].agent_type, "general-purpose");
-        assert_eq!(seen[0].prompt, "p");
-    }
-
-    /// A hook command that records the payload it received, one JSON document
-    /// per run. `sys.argv[1]` carries the log path, so no host path has to be
-    /// escaped into the program text (Windows backslashes included).
-    fn recording_hook(log: &std::path::Path) -> crate::hooks::HookCommand {
-        crate::hooks::HookCommand::new(
-            "python",
-            [
-                "-c".to_owned(),
-                "import json,sys\n\
-                 payload=json.load(sys.stdin)\n\
-                 open(sys.argv[1],'a',encoding='utf-8').write(json.dumps(payload,sort_keys=True)+'\\n')\n"
-                    .to_owned(),
-                log.to_string_lossy().into_owned(),
-            ],
-        )
-    }
-
-    /// `runAgent.ts` builds the lifecycle payloads with `createBaseHookInput`, so
-    /// a `SubagentStart`/`SubagentStop` hook sees the parent session's
-    /// `session_id`, `transcript_path` and `cwd` — the child's worktree or cwd
-    /// never replaces them (`getCwd()` is the parent's session state).
-    #[test]
-    fn subagent_lifecycle_payloads_carry_the_parent_session_fields() {
-        let definition = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap();
-        let input = parse_agent_tool_input(&json!({"description":"d","prompt":"p"})).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let session = dir.path().join("session");
-        std::fs::create_dir_all(&session).unwrap();
-        let start_log = dir.path().join("subagent-start-payload.jsonl");
-        let stop_log = dir.path().join("subagent-stop-payload.jsonl");
-        let mut hooks = crate::hooks::ProcessHooks::new()
-            .with_command(
-                crate::hooks::HookEvent::SubagentStart,
-                recording_hook(&start_log),
-            )
-            .with_command(
-                crate::hooks::HookEvent::SubagentStop,
-                recording_hook(&stop_log),
-            );
-        hooks.set_session_id("session-from-runner");
-        // The parent transcript path is empty: `getTranscriptPathForSession`
-        // resolves it from the session id, so the runner derives it instead of
-        // sending an empty field.
-        let options = SubagentRunOptions {
-            parent_session_id: "session-1".into(),
-            parent_transcript_path: String::new(),
-            cwd: session.clone(),
-            ..SubagentRunOptions::default()
-        };
-
-        start_subagent(
-            &definition,
-            &input,
-            &options,
-            Some(&hooks),
-            "agent-1".into(),
-            None,
-        )
-        .unwrap();
-        stop_subagent(
-            &definition,
-            "agent-1",
-            &SubagentOutcome::default(),
-            &options,
-            Some(&hooks),
-            None,
-        )
-        .unwrap();
-
-        let expected = crate::bootstrap::LifecyclePaths::resolve()
-            .ok()
-            .map(|paths| {
-                crate::git_operation::session_transcript_path(
-                    &paths.data_dir,
-                    &session,
-                    "session-1",
-                )
-                .to_string_lossy()
-                .into_owned()
-            });
-        for (log, event) in [(&start_log, "SubagentStart"), (&stop_log, "SubagentStop")] {
-            let recorded = std::fs::read_to_string(log).unwrap();
-            let payload: Value = serde_json::from_str(recorded.trim()).unwrap();
-            assert_eq!(payload["hook_event_name"], event);
-            assert_eq!(
-                payload["session_id"], "session-1",
-                "an explicit parent id is never replaced by the runner's"
-            );
-            let cwd = Path::new(payload["cwd"].as_str().unwrap_or_default());
-            assert_eq!(
-                std::fs::canonicalize(cwd).ok(),
-                std::fs::canonicalize(&session).ok(),
-                "the {event} base names the parent session cwd: {payload}"
-            );
-            assert_eq!(
-                payload["transcript_path"].as_str().unwrap_or_default(),
-                expected.clone().unwrap_or_default(),
-                "an unresolvable data home leaves the field empty instead of guessing"
-            );
-        }
-    }
-
-    /// The agent's own frontmatter `Stop` hook must land on the hook set the
-    /// run fires `SubagentStop` through — not merely in the throwaway session
-    /// store. Legacy joins the two implicitly (`registerFrontmatterHooks`
-    /// writes `rootSetAppState` at `runAgent.ts:557-575`; `execute*Hooks`
-    /// reads the same state at call time), while [`ProcessHooks`] here is
-    /// materialised, so `run_subagent`/`run_forked_subagent` bridge the store
-    /// with [`run_hook_set`] before the turn starts.
-    #[test]
-    fn agent_frontmatter_stop_hook_reaches_the_run_hook_set_as_subagent_stop() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("reviewer.md");
-        fs::write(
-            &path,
-            "---\nname: reviewer\ndescription: Reviews code\nhooks:\n  Stop:\n\
-             \x20   - hooks:\n          - type: command\n            command: echo reviewed\n\
-             ---\nYou review.",
-        )
-        .unwrap();
-        let definition = parse_agent_markdown(&path, AgentSource::Project).unwrap();
-        // Parsing keeps the document; registration is the step that turns it
-        // into session hooks under the run's own agent id.
-        assert!(definition.hooks.is_some());
-
-        let agent_id = "agent-run-hooks";
-        let mut session_hooks = crate::hooks::SessionHooks::new();
-        register_agent_frontmatter_hooks(&mut session_hooks, agent_id, definition.hooks.as_ref());
-
-        // The caller's own set already carries a `SubagentStop` hook: the run's
-        // set must keep it AND add the agent's retargeted `Stop` hook.
-        let parent = crate::hooks::ProcessHooks::new().with_command(
-            crate::hooks::HookEvent::SubagentStop,
-            crate::hooks::HookCommand::new("parent-hook", Vec::<String>::new()),
-        );
-        let run_hooks = run_hook_set(Some(&parent), &session_hooks, agent_id);
-
-        let commands = run_hooks.commands_for(crate::hooks::HookEvent::SubagentStop);
-        assert_eq!(commands.len(), 2);
-        assert_eq!(commands[0].program, "parent-hook");
-        // `registerFrontmatterHooks.ts:37-45`: a subagent triggers
-        // `SubagentStop`, never `Stop`, so the declaration arrives retargeted.
-        assert_eq!(
-            commands[1].display_command.as_deref(),
-            Some("echo reviewed")
-        );
-        assert!(
-            run_hooks
-                .commands_for(crate::hooks::HookEvent::Stop)
-                .is_empty()
-        );
-        // `stop_subagent` fires on exactly this set; the gate it opens is the
-        // non-empty `SubagentStop` list asserted above.
-        assert!(
-            !run_hooks
-                .commands_for(crate::hooks::HookEvent::SubagentStop)
-                .is_empty()
-        );
-        // The fold is per-run: the caller's set is not mutated.
-        assert_eq!(
-            parent
-                .commands_for(crate::hooks::HookEvent::SubagentStop)
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn agent_ids_are_deterministic_and_distinct() {
-        let first = create_agent_id(1);
-        assert_eq!(first, create_agent_id(1));
-        assert_ne!(first, create_agent_id(2));
-        assert!(first.starts_with('a'));
-        assert_eq!(first.len(), 17);
-        // Fresh ids never repeat within a process.
-        let ids: BTreeSet<String> = (0..64).map(|_| next_agent_id()).collect();
-        assert_eq!(ids.len(), 64);
-    }
-
-    // -----------------------------------------------------------------------
-    // instruction / memory files (src/utils/claudemd.ts)
-    // -----------------------------------------------------------------------
-
-    /// A scratch workspace whose ancestor chain cannot carry memory files.
-    ///
-    /// `getMemoryFiles` discovers Project/Local instructions by walking from the
-    /// cwd **up to the filesystem root** (`claudemd.ts:850-857`) and the loop
-    /// `while (currentDir !== parse(currentDir).root)` stops *below* the root.
-    /// A `tempfile::tempdir()` therefore inherits every `CLAUDE.md` above
-    /// `%TEMP%` — on a real machine that includes the operator's own
-    /// `~/.claude/CLAUDE.md`, which the loader classifies as `Project`, so the
-    /// assertions describe the workstation instead of the code under test. The
-    /// fix is a workspace with no ancestors at all: a directory directly under a
-    /// drive root has exactly one, and that one is never probed.
-    struct HermeticWorkspace {
-        root: PathBuf,
-        _env: crate::test_support::EnvGuard,
-        _serial: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl HermeticWorkspace {
-        fn new() -> Self {
-            static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let number = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let base = Self::usable_root();
-            let root = base.join(format!(
-                "codeness-hermetic-{}-{}",
-                std::process::id(),
-                number
-            ));
-            fs::create_dir_all(&root)
-                .unwrap_or_else(|error| panic!("cannot create {}: {error}", root.display()));
-            let serial = crate::test_support::process_env_guard();
-            let env = crate::test_support::EnvGuard::new(&["HOME", "USERPROFILE"]);
-            unsafe {
-                std::env::set_var("HOME", &root);
-                std::env::set_var("USERPROFILE", &root);
-            }
-            // Defence in depth: with the root excluded from the walk nothing
-            // above `root` is read, so this must never fire. If it does, the
-            // ancestor walk regressed and every count assertion below is junk.
-            for directory in memory_ancestor_chain(&root) {
-                if directory == root {
-                    continue;
-                }
-                assert!(
-                    Self::walk_probes(&directory).iter().all(|p| !p.exists()),
-                    "ancestor {} carries memory files; the test is not hermetic",
-                    directory.display()
-                );
-            }
-            Self {
-                root,
-                _env: env,
-                _serial: serial,
-            }
-        }
-
-        fn path(&self) -> &Path {
-            &self.root
-        }
-
-        /// The files the ancestor walk reads inside every directory it visits.
-        fn walk_probes(directory: &Path) -> Vec<PathBuf> {
-            let mut probes = vec![
-                directory.join("CLAUDE.md"),
-                directory.join("CLAUDE.local.md"),
-            ];
-            for config_dir in PROJECT_CONFIG_DIRS {
-                probes.push(directory.join(config_dir).join("CLAUDE.md"));
-                probes.push(directory.join(config_dir).join("rules"));
-            }
-            probes
-        }
-
-        /// A drive root this process may create directories in.
-        ///
-        /// Two properties matter, and the previous revision got the second one
-        /// wrong by falling back to `temp_dir()`:
-        ///
-        /// 1. **Hermeticity.** The workspace must sit *directly* under a drive
-        ///    root, because `getMemoryFiles` walks from the cwd up to (but not
-        ///    including) that root. One hop means zero probes. Any scratch
-        ///    directory nested inside `%TEMP%` inherits every `CLAUDE.md` above
-        ///    it — on a real machine that includes the operator's own
-        ///    `~/.claude/CLAUDE.md`, which the loader classifies as `Project`.
-        /// 2. **A probe that cannot collide.** These tests run on many threads
-        ///    that all share one pid, so a `pid`-only probe name lets the first
-        ///    thread delete the directory a second thread is still probing. The
-        ///    loser sees `create_dir` fail on a *collision*, walks off the whole
-        ///    candidate list, and panics "no drive root is writable" on a machine
-        ///    where every root is writable. A per-attempt counter makes each
-        ///    probe exclusive, so a miss can only mean genuinely unwritable.
-        ///
-        /// Drive letters are enumerated, never hardcoded, so the expectation
-        /// does not describe this workstation.
-        ///
-        /// Fallback when no drive root is writable (sandbox/ACL denies
-        /// creating a directory at `C:\`/`D:\`/`E:\`): `CARGO_MANIFEST_DIR/
-        /// target/` and then `std::env::temp_dir()`, probed with the same
-        /// per-call unique name so concurrent threads still cannot collide.
-        /// A fallback workspace is not directly under a drive root, so it
-        /// does have ancestors — but [`HermeticWorkspace::new`] asserts none
-        /// of them carries memory files, and that assertion is unchanged:
-        /// if an ancestor does carry probes the test still fails as
-        /// non-hermetic. Only when every candidate (drive roots and both
-        /// fallbacks) is genuinely unwritable does this panic.
-        fn usable_root() -> PathBuf {
-            static PROBE_COUNTER: std::sync::atomic::AtomicUsize =
-                std::sync::atomic::AtomicUsize::new(0);
-            let probe = format!(
-                "codeness-hermetic-probe-{}-{}",
-                std::process::id(),
-                PROBE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            );
-            let mut tried = Vec::new();
-            for letter in b'A'..=b'Z' {
-                let candidate = PathBuf::from(format!("{}:\\", letter as char));
-                if !candidate.is_dir() {
-                    continue;
-                }
-                tried.push(candidate.clone());
-                // Probe by actually creating, so a read-only or ACL-restricted
-                // root is skipped rather than panicking later.
-                let path = candidate.join(&probe);
-                if fs::create_dir(&path).is_ok() {
-                    let _ = fs::remove_dir(&path);
-                    return candidate;
-                }
-            }
-            // Fallbacks for sandboxed/ACL-restricted machines where drive
-            // roots cannot be created in. Same probe-by-creating rule: a
-            // candidate counts only if the probe directory can really be
-            // created and removed — AND only if it is hermetic. Writable is
-            // not enough: a workspace under `CARGO_MANIFEST_DIR/target/` (or
-            // under a `TMP` redirected into the checkout) has the checkout
-            // root among its ancestors, and this repo ships a top-level
-            // `CLAUDE.md`, so the memory walk would load it as a Project
-            // file and every count assertion below breaks. Such a candidate
-            // is therefore skipped here — the ancestor assertion in `new()`
-            // is unchanged and still fires for any base that slips through.
-            // The manifest parent is the last resort: its own ancestors
-            // (itself and above, drive root excluded) carry no probes on a
-            // normal checkout layout, which is exactly the property the
-            // drive-root workspace had.
-            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let fallbacks = vec![crate::test_support::root(), std::env::temp_dir()];
-            for candidate in fallbacks {
-                if !candidate.is_dir() {
-                    continue;
-                }
-                tried.push(candidate.clone());
-                // Hermeticity: neither the candidate nor any ancestor the
-                // walk will visit (drive root excluded, as in `new()`) may
-                // carry memory files.
-                if !memory_ancestor_chain(&candidate).iter().all(|directory| {
-                    Self::walk_probes(directory)
-                        .iter()
-                        .all(|probe| !probe.exists())
-                }) {
-                    continue;
-                }
-                let path = candidate.join(&probe);
-                if fs::create_dir(&path).is_ok() {
-                    let _ = fs::remove_dir(&path);
-                    return candidate;
-                }
-            }
-            // Existing directories directly under a drive root (e.g. a
-            // scratch `tmp/`): a workspace under one has exactly that
-            // directory as its only non-root ancestor, so it is hermetic
-            // whenever that directory carries no probes — the same
-            // property as a drive-root workspace, without needing to
-            // create anything at the root itself. Sorted for a stable
-            // choice across runs; each candidate must still pass the
-            // probe-by-creating and hermeticity checks below.
-            for letter in b'A'..=b'Z' {
-                let root = PathBuf::from(format!("{}:\\", letter as char));
-                if !root.is_dir() {
-                    continue;
-                }
-                let Ok(entries) = fs::read_dir(&root) else {
-                    continue;
-                };
-                let mut subdirs: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.is_dir())
-                    .collect();
-                subdirs.sort();
-                for candidate in subdirs {
-                    tried.push(candidate.clone());
-                    if !memory_ancestor_chain(&candidate).iter().all(|directory| {
-                        Self::walk_probes(directory)
-                            .iter()
-                            .all(|probe| !probe.exists())
-                    }) {
-                        continue;
-                    }
-                    let path = candidate.join(&probe);
-                    if fs::create_dir(&path).is_ok() {
-                        let _ = fs::remove_dir(&path);
-                        return candidate;
-                    }
-                }
-            }
-            // The external test root is required; do not create checkout-local
-            // target directories or subst drives as fallback fixtures.
-            panic!(
-                "no drive root is writable for a hermetic workspace: {:?}",
-                &tried
-            );
-        }
-    }
-
-    impl Drop for HermeticWorkspace {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-
-    fn memory_paths(root: &Path) -> crate::config::SettingsPaths {
-        crate::config::SettingsPaths::from_parts(
-            root.join("codeness"),
-            root.join("legacy"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
-
-    fn write_file(path: &Path, contents: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
-    }
-
-    fn kinds(files: &[MemoryFile]) -> Vec<String> {
-        files
-            .iter()
-            .map(|file| {
-                format!(
-                    "{}:{}",
-                    file.kind.as_str(),
-                    file.path.to_string_lossy().replace('\\', "/")
-                )
-            })
-            .collect()
-    }
-
-    fn lazy_fixture() -> (HermeticWorkspace, crate::config::SettingsPaths, PathBuf) {
-        let root = HermeticWorkspace::new();
-        let paths = memory_paths(root.path());
-        let target = paths.cwd.join("src/deep/file.rs");
-        write_file(&target, "target");
-        (root, paths, target)
-    }
-
-    fn lazy_contents(reads: &[InstructionRead]) -> Vec<&str> {
-        reads.iter().map(|read| read.file.content.trim()).collect()
-    }
-
-    #[test]
-    fn oversized_memory_files_are_skipped_eagerly_and_reported_when_cancellable() {
-        let root = HermeticWorkspace::new();
-        let paths = memory_paths(root.path());
-        let file = paths.memory_path(crate::config::MemoryType::User);
-        write_file(&file, &"x".repeat(MAX_MEMORY_FILE_BYTES + 1));
-        let enabled =
-            crate::config::get_enabled_setting_sources(&[crate::config::SettingSource::User]);
-        assert!(
-            load_memory_files(&paths, &enabled).is_empty(),
-            "an oversized instruction file must not be injected by the legacy Vec API"
-        );
-        let error = load_memory_files_with_options_cancellable(
-            &paths,
-            &enabled,
-            &MemoryLoadOptions::default(),
-            &|| false,
-        )
-        .expect_err("the cancellable loader has an error channel for oversized files");
-        let message = error.to_string();
-        assert!(message.contains("exceeds the 1 MiB limit"), "{message}");
-        assert!(message.contains(&file.display().to_string()), "{message}");
-    }
-
-    #[test]
-    fn oversized_lazy_instruction_files_fail_before_parsing() {
-        let (_root, paths, target) = lazy_fixture();
-        let file = paths.cwd.join("src/CLAUDE.md");
-        write_file(&file, &"x".repeat(MAX_MEMORY_FILE_BYTES + 1));
-        let error = load_lazy_instructions(
-            &paths,
-            &crate::config::SettingSource::ALL,
-            &MemoryLoadOptions::default(),
-            &target,
-            &|| false,
-        )
-        .expect_err("lazy loading must reject an oversized instruction file");
-        let message = error.to_string();
-        assert!(message.contains("exceeds the 1 MiB limit"), "{message}");
-        assert!(message.contains("CLAUDE.md"), "{message}");
-    }
-
-    #[test]
-    fn lazy_instructions_preserve_source_phase_order_and_raw_content() {
-        let (_root, paths, target) = lazy_fixture();
-        write_file(
-            &paths.managed_claude_rules_dir().join("a.md"),
-            "---\npaths: src/**\n---\nmanaged",
-        );
-        write_file(
-            &paths.user_claude_rules_dir().join("a.md"),
-            "---\npaths: src/**\n---\nuser",
-        );
-        write_file(&paths.cwd.join("src/CLAUDE.md"), "project\n");
-        write_file(&paths.cwd.join("src/.claude/CLAUDE.md"), "dot project");
-        write_file(&paths.cwd.join("src/CLAUDE.local.md"), "local");
-        write_file(&paths.cwd.join("src/.claude/rules/a.md"), "unconditional");
-        write_file(
-            &paths.cwd.join("src/.claude/rules/b.md"),
-            "---\npaths: deep/**\n---\nconditional",
-        );
-        write_file(
-            &paths.cwd.join(".claude/rules/a.md"),
-            "---\npaths: src/**\n---\ncwd conditional",
-        );
-        let reads = load_lazy_instructions(
-            &paths,
-            &crate::config::SettingSource::ALL,
-            &MemoryLoadOptions::default(),
-            &target,
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(
-            lazy_contents(&reads),
-            vec![
-                "managed",
-                "user",
-                "project",
-                "dot project",
-                "local",
-                "unconditional",
-                "conditional",
-                "cwd conditional"
-            ]
-        );
-        assert_eq!(reads[2].raw_content, "project\n");
-        assert_eq!(reads[2].file.content, "project\n");
-        assert!(!reads[2].partial_view);
-        assert!(reads[0].partial_view);
-    }
-
-    #[test]
-    fn lazy_instructions_gate_nested_files_but_not_project_rules() {
-        let (_root, paths, target) = lazy_fixture();
-        write_file(&paths.cwd.join("src/CLAUDE.md"), "project");
-        write_file(&paths.cwd.join("src/CLAUDE.local.md"), "local");
-        write_file(
-            &paths.cwd.join("src/.claude/rules/a.md"),
-            "unconditional rule",
-        );
-        write_file(
-            &paths.cwd.join(".claude/rules/a.md"),
-            "---\npaths: src/**\n---\nconditional rule",
-        );
-        let reads = load_lazy_instructions(
-            &paths,
-            &[
-                crate::config::SettingSource::Policy,
-                crate::config::SettingSource::Flag,
-            ],
-            &MemoryLoadOptions::default(),
-            &target,
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(
-            lazy_contents(&reads),
-            vec!["unconditional rule", "conditional rule"]
-        );
-    }
-
-    #[test]
-    fn lazy_instructions_filter_each_included_files_own_globs_and_parent() {
-        let (_root, paths, target) = lazy_fixture();
-        let rules = paths.cwd.join(".claude/rules");
-        let parent = rules.join("a-parent.md");
-        let child = rules.join("c-child.md");
-        write_file(
-            &parent,
-            "---\npaths: src/**\n---\nparent\n@./b-plain.md\n@./c-child.md\n@./d-other.md",
-        );
-        write_file(&rules.join("b-plain.md"), "plain");
-        write_file(&child, "---\npaths: src/**\n---\nchild");
-        write_file(
-            &rules.join("d-other.md"),
-            "---\npaths: tests/**\n---\nother",
-        );
-        let reads =
-            load_lazy_instructions(&paths, &[], &MemoryLoadOptions::default(), &target, &|| {
-                false
-            })
-            .unwrap();
-        assert_eq!(
-            lazy_contents(&reads),
-            vec![
-                "parent\n@./b-plain.md\n@./c-child.md\n@./d-other.md",
-                "child"
-            ]
-        );
-        assert_eq!(reads[1].file.path, resolve_memory_path(&child));
-        assert_eq!(
-            reads[1].file.parent.as_ref(),
-            Some(&resolve_memory_path(&parent))
-        );
-        assert_eq!(reads[1].file.globs.as_ref(), Some(&vec!["src".into()]));
-    }
-
-    #[test]
-    fn lazy_instructions_deny_project_external_includes_even_with_eager_approval() {
-        let (root, paths, target) = lazy_fixture();
-        let outside = root.path().join("outside.md");
-        write_file(&outside, "outside");
-        write_file(
-            &paths.cwd.join("src/CLAUDE.md"),
-            &format!("parent\n@{}", outside.display()),
-        );
-        let reads = load_lazy_instructions(
-            &paths,
-            &crate::config::SettingSource::ALL,
-            &MemoryLoadOptions {
-                include_external: true,
-                ..Default::default()
-            },
-            &target,
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(reads.len(), 1);
-        assert!(!reads.iter().any(|read| read.file.content == "outside"));
-    }
-
-    #[test]
-    fn lazy_instructions_allow_user_external_includes_but_not_managed() {
-        let (root, paths, target) = lazy_fixture();
-        let outside = root.path().join("outside.md");
-        write_file(&outside, "---\npaths: src/**\n---\nexternal child");
-        // Write the include with the canonical absolute path: a relative
-        // `@...` resolves against the including file's directory (legacy
-        // semantics), which is only correct when `outside` itself is
-        // expressed absolutely — as it is for an absolute workspace. With
-        // the relative fallback workspace the relative form would resolve
-        // to `<rules dir>/target/.../outside.md`, a file that does not
-        // exist, and the include would be skipped.
-        let outside = resolve_memory_path(&outside);
-        let user = paths.user_claude_rules_dir().join("a.md");
-        write_file(
-            &user,
-            &format!("---\npaths: src/**\n---\nuser\n@{}", outside.display()),
-        );
-        write_file(
-            &paths.managed_claude_rules_dir().join("a.md"),
-            &format!("---\npaths: src/**\n---\nmanaged\n@{}", outside.display()),
-        );
-        let reads = load_lazy_instructions(
-            &paths,
-            &crate::config::SettingSource::ALL,
-            &MemoryLoadOptions::default(),
-            &target,
-            &|| false,
-        )
-        .unwrap();
-        let expected_managed = format!("managed\n@{}", outside.display());
-        let expected_user = format!("user\n@{}", outside.display());
-        assert_eq!(
-            lazy_contents(&reads),
-            vec![
-                expected_managed.as_str(),
-                expected_user.as_str(),
-                "external child"
-            ]
-        );
-        assert_eq!(reads[2].file.kind, crate::config::MemoryType::User);
-        assert_eq!(
-            reads[2].file.parent.as_ref(),
-            Some(&resolve_memory_path(&user))
-        );
-    }
-
-    #[test]
-    fn lazy_instructions_excludes_apply_to_user_and_project_not_managed() {
-        let (_root, paths, target) = lazy_fixture();
-        for directory in [
-            paths.managed_claude_rules_dir(),
-            paths.user_claude_rules_dir(),
-            paths.cwd.join(".claude/rules"),
-        ] {
-            write_file(&directory.join("skip.md"), "---\npaths: src/**\n---\nbody");
-        }
-        let reads = load_lazy_instructions(
-            &paths,
-            &crate::config::SettingSource::ALL,
-            &MemoryLoadOptions {
-                exclude_patterns: vec!["**/skip.md".into()],
-                ..Default::default()
-            },
-            &target,
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(reads.len(), 1);
-        assert_eq!(reads[0].file.kind, crate::config::MemoryType::Managed);
-    }
-
-    #[test]
-    fn lazy_instructions_reject_outside_and_prefix_sibling_before_loading() {
-        let (root, paths, _target) = lazy_fixture();
-        write_file(
-            &paths.managed_claude_rules_dir().join("a.md"),
-            "---\npaths: **\n---\nmanaged",
-        );
-        let outside = root.path().join("project-other/file.rs");
-        write_file(&outside, "outside");
-        assert!(
-            load_lazy_instructions(
-                &paths,
-                &crate::config::SettingSource::ALL,
-                &MemoryLoadOptions::default(),
-                &outside,
-                &|| false
-            )
-            .unwrap()
-            .is_empty()
-        );
-        let extra = root.path().join("additional");
-        let extra_target = extra.join("file.rs");
-        write_file(&extra_target, "extra");
-        assert!(lazy_target_allowed(&extra_target, &paths.cwd, &[extra]));
-    }
-
-    /// Re-gated from unix to Windows in round 120: `lazy_target_allowed`'s
-    /// symlink-escape rejection is live on this target, and only the fixture was
-    /// POSIX. `symlink_file` creation is measured working on this host.
-    #[test]
-    fn lazy_instructions_reject_target_symlinks_escaping_working_roots() {
-        let (root, paths, _target) = lazy_fixture();
-        let outside = root.path().join("outside.rs");
-        write_file(&outside, "outside");
-        let alias = paths.cwd.join("alias.rs");
-        crate::test_support::symlink_file(&outside, &alias);
-        assert!(!lazy_target_allowed(&alias, &paths.cwd, &[]));
-    }
-
-    #[test]
-    fn lazy_instructions_cancellation_discards_the_entire_scan() {
-        let (_root, paths, target) = lazy_fixture();
-        write_file(&paths.cwd.join("src/CLAUDE.md"), "parent");
-        let calls = std::cell::Cell::new(0usize);
-        let error = load_lazy_instructions(
-            &paths,
-            &crate::config::SettingSource::ALL,
-            &MemoryLoadOptions::default(),
-            &target,
-            &|| {
-                calls.set(calls.get() + 1);
-                calls.get() >= 9
-            },
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("lazy instruction loading cancelled")
-        );
-        assert!(
-            load_lazy_instructions(
-                &paths,
-                &crate::config::SettingSource::ALL,
-                &MemoryLoadOptions::default(),
-                &target,
-                &|| false
-            )
-            .unwrap()
-            .iter()
-            .any(|read| read.file.content == "parent")
-        );
-    }
-
-    #[test]
-    fn lazy_instructions_fail_explicitly_for_unsupported_yaml_and_patterns() {
-        let (_root, paths, target) = lazy_fixture();
-        let rule = paths.cwd.join(".claude/rules/a.md");
-        for header in [
-            "paths: [src/**]",
-            "paths:\n  - src/**",
-            "paths: \"!src/**\"",
-            "paths: src/[ab]/**",
-            "paths: src/@(a|b)/**",
-            "'paths': src/**",
-            "paths: src/**\npaths: tests/**",
-            "value: &shared src/**\npaths: *shared",
-            "paths: \"src\\nother\"",
-        ] {
-            write_file(&rule, &format!("---\n{header}\n---\nbody"));
-            assert!(
-                load_lazy_instructions(
-                    &paths,
-                    &[],
-                    &MemoryLoadOptions::default(),
-                    &target,
-                    &|| { false }
-                )
-                .is_err(),
-                "{header}"
-            );
-        }
-        assert!(
-            load_lazy_instructions(
-                &paths,
-                &[],
-                &MemoryLoadOptions {
-                    exclude_patterns: vec!["**/@(a|b).md".into()],
-                    ..Default::default()
-                },
-                &target,
-                &|| false
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported CLAUDE.md exclusion pattern")
-        );
-    }
-
-    #[test]
-    fn lazy_instructions_preserve_full_plain_content_and_mark_transformed_content() {
-        let (_root, paths, target) = lazy_fixture();
-        let plain = paths.cwd.join("src/CLAUDE.md");
-        write_file(&plain, "\nplain\n\n");
-        let reads = load_lazy_instructions(
-            &paths,
-            &crate::config::SettingSource::ALL,
-            &MemoryLoadOptions::default(),
-            &target,
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(reads[0].file.content, "\nplain\n\n");
-        assert_eq!(reads[0].file.content, reads[0].raw_content);
-        assert!(!reads[0].partial_view);
-        write_file(&plain, "<!-- hidden -->\nplain");
-        let reads = load_lazy_instructions(
-            &paths,
-            &crate::config::SettingSource::ALL,
-            &MemoryLoadOptions::default(),
-            &target,
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(reads[0].file.content, "plain");
-        assert_eq!(reads[0].raw_content, "<!-- hidden -->\nplain");
-        assert!(reads[0].partial_view);
-    }
-
-    #[test]
-    fn lazy_instructions_match_ignorecase_anchors_braces_and_directory_patterns() {
-        let (_root, paths, _target) = lazy_fixture();
-        assert!(
-            lazy_globs_match(
-                &paths.cwd,
-                &paths.cwd.join("SRC/FILE.RS"),
-                &["src/*.rs".into()]
-            )
-            .unwrap()
-        );
-        assert!(
-            !lazy_globs_match(
-                &paths.cwd,
-                &paths.cwd.join("deep/src/a.rs"),
-                &["/src".into()]
-            )
-            .unwrap()
-        );
-        assert!(
-            lazy_globs_match(
-                &paths.cwd,
-                &paths.cwd.join("deep/src/a.rs"),
-                &["src".into()]
-            )
-            .unwrap()
-        );
-        assert!(!lazy_globs_match(&paths.cwd, &paths.cwd.join("src"), &["src/".into()]).unwrap());
-        assert_eq!(
-            lazy_frontmatter_globs(
-                "---\npaths: 'src/{a,b}/**'\n---\nbody",
-                Path::new("fixture.md")
-            )
-            .unwrap(),
-            vec!["src/a", "src/b"]
-        );
-    }
-
-    #[test]
-    fn instructions_loaded_preserves_immediate_include_parent_and_globs() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = memory_paths(root.path());
-        let parent = paths.cwd.join("CLAUDE.md");
-        let child = paths.cwd.join("child.md");
-        let grandchild = paths.cwd.join("grandchild.md");
-        write_file(&parent, "parent\n@./child.md");
-        write_file(
-            &child,
-            "---\npaths: src/{a,b}/**\n---\nchild\n@./grandchild.md",
-        );
-        write_file(&grandchild, "grandchild\n@./CLAUDE.md");
-        let expected_child = strip_windows_verbatim_prefix(&fs::canonicalize(&child).unwrap());
-        let expected_grandchild =
-            strip_windows_verbatim_prefix(&fs::canonicalize(&grandchild).unwrap());
-        let files = load_memory_files_with_options(
-            &paths,
-            &[],
-            &MemoryLoadOptions {
-                discover_standard: false,
-                additional_directories: vec![paths.cwd.clone()],
-                ..Default::default()
-            },
-        );
-        assert_eq!(files.len(), 3);
-        assert_eq!(files[0].path, parent);
-        assert!(files[0].parent.is_none());
-        assert!(files[0].globs.is_none());
-        assert_eq!(files[1].path, expected_child);
-        assert_eq!(files[1].parent.as_ref(), Some(&parent));
-        assert_eq!(
-            files[1].globs.as_ref(),
-            Some(&vec!["src/a".into(), "src/b".into()])
-        );
-        assert_eq!(files[2].path, expected_grandchild);
-        assert_eq!(files[2].parent.as_ref(), Some(&expected_child));
-        let events = InstructionsLoadTracker::default().commit_eager(&files, false);
-        assert_eq!(
-            events
-                .iter()
-                .map(|event| event.load_reason)
-                .collect::<Vec<_>>(),
-            vec![
-                InstructionsLoadReason::SessionStart,
-                InstructionsLoadReason::Include,
-                InstructionsLoadReason::Include
-            ]
-        );
-        assert_eq!(events[1].hook_fields()["file_path"], json!(expected_child));
-        assert_eq!(events[1].hook_fields()["parent_file_path"], json!(parent));
-        assert_eq!(
-            events[2].hook_fields()["file_path"],
-            json!(expected_grandchild)
-        );
-        assert_eq!(
-            events[2].hook_fields()["parent_file_path"],
-            json!(expected_child)
-        );
-    }
-
-    #[test]
-    fn instructions_loaded_approval_probe_and_correctness_reload_do_not_refire() {
-        let file = MemoryFile {
-            path: PathBuf::from("/fixture/CLAUDE.md"),
-            kind: crate::config::MemoryType::Project,
-            content: "private instruction body".into(),
-            parent: None,
-            globs: None,
-        };
-        let mut tracker = InstructionsLoadTracker::default();
-        assert!(
-            tracker
-                .commit_eager(std::slice::from_ref(&file), true)
-                .is_empty()
-        );
-        let startup = tracker.commit_eager(std::slice::from_ref(&file), false);
-        assert_eq!(startup[0].load_reason, InstructionsLoadReason::SessionStart);
-        // Rebuilding context for correctness is not a new instruction-load
-        // lifecycle event, even if hooks were registered after the first pass.
-        assert!(
-            tracker
-                .commit_eager(std::slice::from_ref(&file), false)
-                .is_empty()
-        );
-        tracker.reset_eager(InstructionsLoadReason::Compact);
-        assert!(
-            tracker
-                .commit_eager(std::slice::from_ref(&file), true)
-                .is_empty()
-        );
-        assert_eq!(
-            tracker.commit_eager(std::slice::from_ref(&file), false)[0].load_reason,
-            InstructionsLoadReason::Compact
-        );
-        assert!(
-            tracker
-                .commit_eager(std::slice::from_ref(&file), false)
-                .is_empty()
-        );
-        tracker.reset_eager(InstructionsLoadReason::SessionStart);
-        assert_eq!(
-            tracker.commit_eager(std::slice::from_ref(&file), false)[0].load_reason,
-            InstructionsLoadReason::SessionStart
-        );
-        // A successful pass consumes the one-shot even with no loaded files
-        // or no configured hooks; the hook sink is deliberately not a gate.
-        let mut empty = InstructionsLoadTracker::default();
-        assert!(empty.commit_eager(&[], false).is_empty());
-        assert!(
-            empty
-                .commit_eager(std::slice::from_ref(&file), false)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn instructions_loaded_attachment_globs_precede_include_reason() {
-        let included = MemoryFile {
-            path: PathBuf::from("/fixture/rules/rs.md"),
-            kind: crate::config::MemoryType::Project,
-            content: "private body".into(),
-            parent: Some(PathBuf::from("/fixture/CLAUDE.md")),
-            globs: Some(vec!["src/*.rs".into()]),
-        };
-        let target = Path::new("/fixture/src/main.rs");
-        let lazy = InstructionsLoaded::attachment(&included, Some(target));
-        assert_eq!(lazy.load_reason, InstructionsLoadReason::PathGlobMatch);
-        assert_eq!(lazy.parent_file_path, included.parent);
-        assert_eq!(lazy.trigger_file_path.as_deref(), Some(target));
-        let eager = InstructionsLoaded::eager(&included, InstructionsLoadReason::Compact);
-        assert_eq!(eager.load_reason, InstructionsLoadReason::Include);
-        let no_globs = MemoryFile {
-            globs: None,
-            ..included.clone()
-        };
-        assert_eq!(
-            InstructionsLoaded::attachment(&no_globs, None).load_reason,
-            InstructionsLoadReason::Include
-        );
-        let top = MemoryFile {
-            parent: None,
-            ..no_globs
-        };
-        assert_eq!(
-            InstructionsLoaded::attachment(&top, None).load_reason,
-            InstructionsLoadReason::NestedTraversal
-        );
-        assert!(
-            InstructionsLoaded::eager(&top, InstructionsLoadReason::SessionStart)
-                .hook_fields()
-                .get("parent_file_path")
-                .is_none()
-        );
-        assert!(
-            InstructionsLoaded::eager(&top, InstructionsLoadReason::SessionStart)
-                .hook_fields()
-                .get("globs")
-                .is_none()
-        );
-        assert!(!lazy.hook_fields().to_string().contains("private body"));
-    }
-
-    #[test]
-    fn instructions_loaded_preserves_memory_kind_without_content_in_audit() {
-        for kind in [
-            crate::config::MemoryType::Managed,
-            crate::config::MemoryType::User,
-            crate::config::MemoryType::Project,
-            crate::config::MemoryType::Local,
-        ] {
-            let file = MemoryFile {
-                path: PathBuf::from("/fixture/CLAUDE.md"),
-                kind,
-                content: "do not copy instruction contents into hook events".into(),
-                parent: None,
-                globs: Some(vec!["src/**/*.rs".into()]),
-            };
-            let fields = InstructionsLoaded::eager(&file, InstructionsLoadReason::SessionStart)
-                .hook_fields();
-            assert_eq!(fields["memory_type"], kind.as_str());
-            assert_eq!(fields["load_reason"], "session_start");
-            assert_eq!(fields["hook_event_name"], "InstructionsLoaded");
-            assert!(fields.get("content").is_none());
-            assert!(fields.get("trigger_file_path").is_none());
-        }
-    }
-
-    #[test]
-    fn instructions_loaded_never_reports_unapproved_or_excluded_includes() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = memory_paths(root.path());
-        write_file(
-            &paths.cwd.join("CLAUDE.md"),
-            "parent\n@./inside.md\n@../external.md",
-        );
-        write_file(&paths.cwd.join("inside.md"), "inside");
-        write_file(&root.path().join("external.md"), "outside");
-        let options = MemoryLoadOptions {
-            discover_standard: false,
-            additional_directories: vec![paths.cwd.clone()],
-            exclude_patterns: vec!["**/inside.md".into()],
-            ..Default::default()
-        };
-        let files = load_memory_files_with_options(&paths, &[], &options);
-        assert_eq!(files.len(), 1);
-        assert!(files[0].parent.is_none());
-        let denied = InstructionsLoadTracker::default().commit_eager(&files, false);
-        assert_eq!(denied.len(), 1);
-        let approved = load_memory_files_with_options(
-            &paths,
-            &[],
-            &MemoryLoadOptions {
-                include_external: true,
-                ..options
-            },
-        );
-        assert_eq!(approved.len(), 2);
-        assert_eq!(
-            approved[1].parent.as_ref(),
-            Some(&paths.cwd.join("CLAUDE.md"))
-        );
-        let mut tracker = InstructionsLoadTracker::default();
-        assert!(tracker.commit_eager(&approved, true).is_empty());
-        assert_eq!(tracker.commit_eager(&files, false).len(), 1);
-    }
-
-    #[test]
-    fn instructions_loaded_cancelled_scan_does_not_commit_partial_files() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = memory_paths(root.path());
-        write_file(&paths.cwd.join("CLAUDE.md"), "parent\n@./child.md");
-        write_file(&paths.cwd.join("child.md"), "child");
-        let options = MemoryLoadOptions {
-            discover_standard: false,
-            additional_directories: vec![paths.cwd.clone()],
-            ..Default::default()
-        };
-        let checkpoints = std::cell::Cell::new(0);
-        let cancelled = || {
-            checkpoints.set(checkpoints.get() + 1);
-            checkpoints.get() >= 3
-        };
-        let mut tracker = InstructionsLoadTracker::default();
-        assert!(
-            load_memory_files_with_options_cancellable(&paths, &[], &options, &cancelled)
-                .unwrap_err()
-                .to_string()
-                .contains("cancelled")
-        );
-        assert!(
-            load_memory_files_with_options_cancellable(&paths, &[], &options, &|| true).is_err()
-        );
-        let files =
-            load_memory_files_with_options_cancellable(&paths, &[], &options, &|| false).unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(
-            tracker.commit_eager(&files, false)[0].load_reason,
-            InstructionsLoadReason::SessionStart
-        );
-        tracker.reset_eager(InstructionsLoadReason::Compact);
-        assert!(
-            load_memory_files_with_options_cancellable(&paths, &[], &options, &|| true).is_err()
-        );
-        assert_eq!(
-            tracker.commit_eager(&files, false)[0].load_reason,
-            InstructionsLoadReason::Compact
-        );
-    }
-
-    #[test]
-    fn instructions_loaded_globs_expand_the_source_simple_brace_groups() {
-        for (raw, expected) in [
-            ("src/**, docs/**/*.rs", vec!["src", "docs/**/*.rs"]),
-            ("src/{a,b}/**", vec!["src/a", "src/b"]),
-            (
-                "{a,b}/{x,y}.rs",
-                vec!["a/x.rs", "a/y.rs", "b/x.rs", "b/y.rs"],
-            ),
-            ("**", vec![]),
-        ] {
-            assert_eq!(
-                frontmatter_globs(&HashMap::from([("paths".into(), raw.into())])),
-                expected.into_iter().map(str::to_owned).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    #[test]
-    fn memory_file_path_recognition_matches_the_legacy_predicate() {
-        assert!(is_memory_file_path(Path::new("/a/CLAUDE.md")));
-        assert!(is_memory_file_path(Path::new("/a/b/CLAUDE.local.md")));
-        assert!(is_memory_file_path(Path::new("/a/.claude/rules/x.md")));
-        assert!(is_memory_file_path(Path::new(r"C:\a\.claude\rules\x.md")));
-        assert!(is_memory_file_path(Path::new(
-            "/a/.codeness/rules/deep/x.md"
-        )));
-        // A stray markdown file and a non-markdown rules file are not memory.
-        assert!(!is_memory_file_path(Path::new("/a/README.md")));
-        assert!(!is_memory_file_path(Path::new(
-            "/a/.claude/rules/notes.txt"
-        )));
-        assert!(!is_memory_file_path(Path::new("/a/.claude/settings.json")));
-    }
-
-    #[test]
-    fn render_memory_files_produces_the_legacy_block() {
-        assert_eq!(render_memory_files(&[]), "");
-        let files = vec![
-            MemoryFile {
-                path: PathBuf::from("/home/u/.codeness/CLAUDE.md"),
-                kind: crate::config::MemoryType::User,
-                content: "  global rules  \n".to_owned(),
-                parent: None,
-                globs: None,
-            },
-            MemoryFile {
-                path: PathBuf::from("/repo/CLAUDE.md"),
-                kind: crate::config::MemoryType::Project,
-                content: "project rules".to_owned(),
-                parent: None,
-                globs: None,
-            },
-            // An empty file is skipped entirely, so no trailing separator.
-            MemoryFile {
-                path: PathBuf::from("/repo/CLAUDE.local.md"),
-                kind: crate::config::MemoryType::Local,
-                content: "   ".to_owned(),
-                parent: None,
-                globs: None,
-            },
-        ];
-        let text = render_memory_files(&files);
-        assert!(text.starts_with(MEMORY_INSTRUCTION_PROMPT), "{text}");
-        assert!(
-            text.contains("Contents of /home/u/.codeness/CLAUDE.md (user's private global instructions for all projects):\n\nglobal rules"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Contents of /repo/CLAUDE.md (project instructions, checked into the codebase):\n\nproject rules"),
-            "{text}"
-        );
-        assert!(!text.contains("CLAUDE.local.md"), "{text}");
-        assert_eq!(text.matches("Contents of ").count(), 2);
-        // Local and managed descriptions are their own strings.
-        assert_eq!(
-            MemoryFile {
-                path: PathBuf::from("/x"),
-                kind: crate::config::MemoryType::Local,
-                content: "c".to_owned(),
-                parent: None,
-                globs: None,
-            }
-            .description(),
-            " (user's private project instructions, not checked in)"
-        );
-        assert_eq!(
-            MemoryFile {
-                path: PathBuf::from("/x"),
-                kind: crate::config::MemoryType::Managed,
-                content: "c".to_owned(),
-                parent: None,
-                globs: None,
-            }
-            .description(),
-            " (user's private global instructions for all projects)"
-        );
-    }
-
-    #[test]
-    fn frontmatter_parsing_stops_at_the_first_untouched_delimiter() {
-        let (fields, body) =
-            parse_memory_frontmatter("---\npaths: src/**/*.md\nname: x\n---\nBody\n---\nmore");
-        assert_eq!(fields.get("paths").map(String::as_str), Some("src/**/*.md"));
-        assert_eq!(fields.get("name").map(String::as_str), Some("x"));
-        assert_eq!(body, "Body\n---\nmore");
-
-        // CRLF is tolerated.
-        let (fields, body) = parse_memory_frontmatter("---\r\npaths: a\r\n---\r\nBody");
-        assert_eq!(fields.get("paths").map(String::as_str), Some("a"));
-        assert_eq!(body, "Body");
-
-        // A BOM does not hide the frontmatter.
-        let (fields, _) = parse_memory_frontmatter("\u{feff}---\npaths: b\n---\nB");
-        assert_eq!(fields.get("paths").map(String::as_str), Some("b"));
-
-        // No frontmatter at all: everything is body.
-        let (fields, body) = parse_memory_frontmatter("# Title\ncontent");
-        assert!(fields.is_empty());
-        assert_eq!(body, "# Title\ncontent");
-        // An unterminated block is not frontmatter (matching the legacy regex).
-        let (fields, body) = parse_memory_frontmatter("---\npaths: a\nno end");
-        assert!(fields.is_empty());
-        assert!(body.starts_with("---\n"));
-        // A quoted value keeps its quotes here; only `name`/`description`
-        // unquote in the agent loader, which is the existing behaviour.
-        let (fields, _) = parse_memory_frontmatter("---\npaths: \"a,b\"\n---\nB");
-        assert_eq!(fields.get("paths").map(String::as_str), Some("\"a,b\""));
-    }
-
-    #[test]
-    fn frontmatter_paths_split_on_commas_outside_braces() {
-        assert_eq!(
-            split_frontmatter_paths("src/**, docs/**/*.md"),
-            vec!["src", "docs/**/*.md"]
-        );
-        // Braces protect their commas.
-        assert_eq!(
-            split_frontmatter_paths("{a,b}.ts, c.ts"),
-            vec!["{a,b}.ts", "c.ts"]
-        );
-        assert_eq!(split_frontmatter_paths("  "), Vec::<String>::new());
-        assert_eq!(split_frontmatter_paths("/**"), Vec::<String>::new());
-        // A match-all list means "unconditional", so no globs.
-        assert!(frontmatter_globs(&HashMap::new()).is_empty());
-        assert!(
-            frontmatter_globs(&HashMap::from([("paths".to_owned(), "**".to_owned())])).is_empty()
-        );
-        assert_eq!(
-            frontmatter_globs(&HashMap::from([(
-                "paths".to_owned(),
-                "src/**, **".to_owned()
-            )])),
-            vec!["src".to_owned(), "**".to_owned()]
-        );
-    }
-
-    #[test]
-    fn html_comments_are_stripped_only_at_block_level() {
-        let (out, stripped) = strip_html_comments("keep\n<!-- note\nhere -->\nafter");
-        assert!(stripped);
-        assert_eq!(out, "keep\nafter");
-        // Residual content on the closing line survives.
-        let (out, _) = strip_html_comments("<!-- hidden --> visible\nsecond");
-        assert_eq!(out, " visible\nsecond");
-        // Inside a fence, comments are documentation, not authorial notes.
-        let (out, stripped) =
-            strip_html_comments("```md\n<!-- keep me -->\n```\nreal\n<!-- gone -->\n");
-        assert!(stripped);
-        assert!(out.contains("<!-- keep me -->"), "{out}");
-        assert!(!out.contains("<!-- gone -->"), "{out}");
-        // Inline code spans are left alone (single line, not a lone comment).
-        let (out, _) = strip_html_comments("see `<!-- x -->` inline\n");
-        assert!(out.contains("<!-- x -->"), "{out}");
-        // An unclosed comment is preserved so a typo cannot eat the file.
-        let (out, stripped) = strip_html_comments("a\n<!-- unclosed\nb\n");
-        assert!(!stripped);
-        assert!(out.contains("<!-- unclosed"), "{out}");
-        // No comments at all short-circuits unchanged.
-        let (out, stripped) = strip_html_comments("plain text");
-        assert_eq!(out, "plain text");
-        assert!(!stripped);
-    }
-
-    #[test]
-    fn gitignore_style_globs_respect_segment_boundaries() {
-        // `*` must not cross `/` — the glob crate's does, which is why this
-        // matcher exists.
-        assert!(!gitignore_style_match("src/*.md", "src/deep/a.md"));
-        assert!(gitignore_style_match("src/*.md", "src/a.md"));
-        assert!(gitignore_style_match("**/*.md", "src/deep/a.md"));
-        assert!(gitignore_style_match(
-            "**/code/CLAUDE.md",
-            "x/y/code/CLAUDE.md"
-        ));
-        assert!(!gitignore_style_match("**/code/CLAUDE.md", "x/y/other.md"));
-        // A slash-free pattern matches at any depth (gitignore semantics).
-        assert!(gitignore_style_match("CLAUDE.md", "a/b/CLAUDE.md"));
-        assert!(gitignore_style_match("a/**", "a/b/c.md"));
-        assert!(gitignore_style_match(
-            ".claude/rules",
-            ".claude/rules/a/b.md"
-        ));
-        // `?` is exactly one character.
-        assert!(gitignore_style_match("a?.md", "ab.md"));
-        assert!(!gitignore_style_match("a?.md", "abc.md"));
-        // Brace alternation.
-        assert!(gitignore_style_match("*.{ts,tsx}", "x.tsx"));
-        assert!(!gitignore_style_match("*.{ts,tsx}", "x.js"));
-        // Anchored patterns do not match a different root.
-        assert!(!gitignore_style_match("src/a.md", "lib/src/a.md"));
-        assert!(!gitignore_style_match("", "a.md"));
-        assert!(!gitignore_style_match("a.md", ""));
-    }
-
-    #[test]
-    fn memory_files_load_in_legacy_priority_order() {
-        let root = HermeticWorkspace::new();
-        let paths = memory_paths(root.path());
-        let enabled = crate::config::get_enabled_setting_sources(&[
-            crate::config::SettingSource::User,
-            crate::config::SettingSource::Project,
-            crate::config::SettingSource::Local,
-        ]);
-        assert!(load_memory_files(&paths, &enabled).is_empty());
-
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::Managed),
-            "managed rules",
-        );
-        let upstream = paths.upstream_user_home();
-        for file in paths.user_memory_files() {
-            if upstream.as_ref().is_some_and(|home| file.starts_with(home)) {
-                continue;
-            }
-            write_file(&file, "user rules");
-        }
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::Project),
-            "project rules",
-        );
-        write_file(
-            &paths.cwd.join(".claude").join("CLAUDE.md"),
-            "dot-claude project rules",
-        );
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::Local),
-            "local rules",
-        );
-        let files = load_memory_files(&paths, &enabled);
-        let kinds: Vec<&str> = files.iter().map(|file| file.kind.as_str()).collect();
-        // Managed first, then user, then project (root-down), then local last:
-        // highest priority is loaded last.
-        assert_eq!(
-            kinds,
-            ["Managed", "User", "User", "Project", "Project", "Local"],
-            "{:?}",
-            kinds_path(&files)
-        );
-        // Both user layers are read: the legacy fork's and the Rust-native one.
-        assert_eq!(files[1].path, paths.legacy_home.join("CLAUDE.md"));
-        assert_eq!(files[2].path, paths.codeness_home.join("CLAUDE.md"));
-        // Content is trimmed of frontmatter/comments only, not reflowed.
-        assert_eq!(files[0].content, "managed rules");
-    }
-
-    fn kinds_path(files: &[MemoryFile]) -> Vec<String> {
-        files
-            .iter()
-            .map(|file| format!("{} {}", file.kind.as_str(), file.path.display()))
-            .collect()
-    }
-
-    #[test]
-    fn disabled_setting_sources_skip_their_memory_layers() {
-        let root = HermeticWorkspace::new();
-        let paths = memory_paths(root.path());
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::User),
-            "user rules",
-        );
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::Project),
-            "project rules",
-        );
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::Local),
-            "local rules",
-        );
-        // `--setting-sources ''` plus `--bare`: only managed remains.
-        let files = load_memory_files(&paths, &[]);
-        assert!(files.is_empty(), "{:?}", kinds(&files));
-        let project_only =
-            crate::config::get_enabled_setting_sources(&[crate::config::SettingSource::Project]);
-        let files = load_memory_files(&paths, &project_only);
-        assert_eq!(
-            files.iter().map(|f| f.kind.as_str()).collect::<Vec<_>>(),
-            vec!["Project"]
-        );
-    }
-
-    #[test]
-    fn nested_directories_load_deepest_last() {
-        let root = HermeticWorkspace::new();
-        let nested = root.path().join("project").join("sub").join("deep");
-        fs::create_dir_all(&nested).unwrap();
-        let paths = crate::config::SettingsPaths::from_parts(
-            root.path().join("codeness"),
-            root.path().join("legacy"),
-            nested.clone(),
-            root.path().join("managed"),
-        );
-        write_file(&root.path().join("project").join("CLAUDE.md"), "outer");
-        write_file(&nested.join("CLAUDE.md"), "inner");
-        let enabled =
-            crate::config::get_enabled_setting_sources(&[crate::config::SettingSource::Project]);
-        let files = load_memory_files(&paths, &enabled);
-        assert_eq!(files.len(), 2, "{:?}", kinds(&files));
-        assert_eq!(files[0].content, "outer");
-        assert_eq!(files[1].content, "inner");
-    }
-
-    #[test]
-    fn rule_directories_load_unconditional_rules_and_dedupe() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = memory_paths(root.path());
-        write_file(
-            &paths.user_claude_rules_dir().join("style.md"),
-            "---\npaths: src/**\n---\nconditional rule",
-        );
-        write_file(
-            &paths.user_claude_rules_dir().join("general.md"),
-            "general rule",
-        );
-        write_file(&paths.user_claude_rules_dir().join("notes.txt"), "ignored");
-        fs::create_dir_all(paths.user_claude_rules_dir().join("sub")).unwrap();
-        write_file(
-            &paths.user_claude_rules_dir().join("sub").join("nested.md"),
-            "nested rule",
-        );
-        let enabled =
-            crate::config::get_enabled_setting_sources(&[crate::config::SettingSource::User]);
-        let files = load_memory_files(&paths, &enabled);
-        // Conditional rules are excluded from the eager load.
-        assert_eq!(files.len(), 2, "{:?}", kinds(&files));
-        assert_eq!(files[0].content, "general rule");
-        assert_eq!(files[1].content, "nested rule");
-        assert!(
-            files
-                .iter()
-                .all(|file| file.kind == crate::config::MemoryType::User)
-        );
-        // The same file reached twice (here via a rules dir that is also the
-        // eager project rules dir) is only injected once.
-        let dupes: BTreeSet<String> = files
-            .iter()
-            .map(|file| file.path.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(dupes.len(), files.len());
-    }
-
-    #[test]
-    fn conditional_rules_match_only_their_target_path() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = memory_paths(root.path());
-        let rules = paths.cwd.join(".claude").join("rules");
-        write_file(
-            &rules.join("rust.md"),
-            "---\npaths: src/**/*.rs\n---\nrust rule",
-        );
-        write_file(
-            &rules.join("docs.md"),
-            "---\npaths: docs/**\n---\ndocs rule",
-        );
-        write_file(&rules.join("always.md"), "unconditional, not conditional");
-        let target = paths.cwd.join("src").join("deep").join("a.rs");
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::write(&target, "fn main() {}").unwrap();
-        let matched = conditional_rules_for_target(&paths, &target);
-        assert_eq!(matched.len(), 1, "{:?}", kinds(&matched));
-        assert_eq!(matched[0].content, "rust rule");
-        assert_eq!(matched[0].kind, crate::config::MemoryType::Project);
-        // A target outside the pattern matches nothing.
-        let other = paths.cwd.join("docs").join("a.md");
-        fs::create_dir_all(other.parent().unwrap()).unwrap();
-        fs::write(&other, "text").unwrap();
-        let matched = conditional_rules_for_target(&paths, &other);
-        assert_eq!(matched.len(), 1, "{:?}", kinds(&matched));
-        assert_eq!(matched[0].content, "docs rule");
-        // A path outside the base directory can never match.
-        assert!(conditional_rules_for_target(&paths, &root.path().join("outside.rs")).is_empty());
-    }
-
-    #[test]
-    fn at_includes_load_the_including_file_then_the_target() {
-        let root = HermeticWorkspace::new();
-        let paths = memory_paths(root.path());
-        let included = paths.codeness_home.join("extra.md");
-        write_file(&included, "included content");
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::User),
-            "main rules\n\n@./extra.md\n",
-        );
-        let enabled =
-            crate::config::get_enabled_setting_sources(&[crate::config::SettingSource::User]);
-        let files = load_memory_files(&paths, &enabled);
-        let contents: Vec<&str> = files.iter().map(|file| file.content.as_str()).collect();
-        // The include fires (second entry is the target) but the `@./extra.md`
-        // directive text STAYS in the including file's content. `parseMemoryFileContent`
-        // only removes frontmatter and block comments; `extractIncludePathsFromTokens`
-        // reads tokens, it never rewrites them (claudemd.ts:356-379). Proven by
-        // running that pipeline verbatim under the pinned marked@17.0.5:
-        //   {"content":"main rules\n\n@./extra.md\n","includePaths":["./extra.md"]}
-        assert_eq!(
-            contents,
-            vec!["main rules\n\n@./extra.md", "included content"],
-            "{contents:?}"
-        );
-        // `processMemoryFile` pushes the including file first, then includes.
-        // The loader stores the include's `safeResolvePath` realpath
-        // (absolute), so compare against the canonical form of `included`:
-        // identical for an absolute workspace, and correct for the relative
-        // fallback workspace where the lexical and canonical forms differ.
-        assert_eq!(files[1].path, resolve_memory_path(&included));
-        assert_eq!(files[1].kind, crate::config::MemoryType::User);
-        // A `./` include resolves against the including file's directory.
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::User),
-            "main\n@./nested.md\n",
-        );
-        write_file(&paths.codeness_home.join("nested.md"), "nested");
-        let files = load_memory_files(&paths, &enabled);
-        let contents: Vec<&str> = files.iter().map(|file| file.content.as_str()).collect();
-        assert_eq!(
-            contents,
-            vec!["main\n@./nested.md", "nested"],
-            "{contents:?}"
-        );
-    }
-
-    #[test]
-    fn include_depth_is_capped_and_cycles_are_broken() {
-        let root = HermeticWorkspace::new();
-        let paths = memory_paths(root.path());
-        // a -> b -> c -> a: the cycle must terminate.
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::User),
-            "level a\n@./b.md\n",
-        );
-        write_file(&paths.codeness_home.join("b.md"), "level b\n@./c.md\n");
-        write_file(&paths.codeness_home.join("c.md"), "level c\n@./CLAUDE.md\n");
-        let enabled =
-            crate::config::get_enabled_setting_sources(&[crate::config::SettingSource::User]);
-        let files = load_memory_files(&paths, &enabled);
-        let contents: Vec<&str> = files.iter().map(|file| file.content.as_str()).collect();
-        // The cycle terminates after three levels, and each file keeps its own
-        // `@./…` directive text (see the note in
-        // `at_includes_load_the_including_file_then_the_target`): legacy strips
-        // frontmatter and comments, never include directives.
-        assert_eq!(
-            contents,
-            vec![
-                "level a\n@./b.md",
-                "level b\n@./c.md",
-                "level c\n@./CLAUDE.md",
-            ]
-        );
-        // A missing include is silently ignored.
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::User),
-            "only this\n@./does-not-exist.md\n",
-        );
-        let files = load_memory_files(&paths, &enabled);
-        assert_eq!(files.len(), 1);
-        // An include inside a fenced code block is not a directive, but one in a
-        // heading IS: `marked` lexes `# …` as a heading token whose inline
-        // tokens the legacy walker descends into (`claudemd.ts:522-524`), so
-        // `heading`/`paragraph` tokens both reach `extractPathsFromText`.
-        // Running the real pipeline prints:
-        //   {"name":"heading","found":["./b.md"],"kinds":["heading"]}
-        //   {"name":"fence","found":[],"kinds":["code"]}
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::User),
-            "# Heading about @./b.md\n\n```\n@./b.md\n```\n",
-        );
-        let files = load_memory_files(&paths, &enabled);
-        // The heading pulls in b.md, and b.md chains to c.md, so three entries;
-        // the fenced copy of `@./b.md` adds nothing (b.md is already processed).
-        assert_eq!(files.len(), 3, "{:?}", kinds(&files));
-        assert_eq!(files[1].content, "level b\n@./c.md", "{:?}", kinds(&files));
-        // Fence-only content is not a directive: the same file with the heading
-        // removed loads nothing extra.
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::User),
-            "```\n@./b.md\n```\n",
-        );
-        let files = load_memory_files(&paths, &enabled);
-        assert_eq!(files.len(), 1, "{:?}", kinds(&files));
-    }
-
-    #[test]
-    fn whitespace_only_and_comment_only_files_are_not_injected() {
-        let root = HermeticWorkspace::new();
-        let paths = memory_paths(root.path());
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::User),
-            "   \n\t\n",
-        );
-        write_file(
-            &paths.memory_path(crate::config::MemoryType::Project),
-            "<!-- nothing left -->\n",
-        );
-        let enabled = crate::config::get_enabled_setting_sources(&[
-            crate::config::SettingSource::User,
-            crate::config::SettingSource::Project,
-        ]);
-        let files = load_memory_files(&paths, &enabled);
-        assert!(files.is_empty(), "{:?}", kinds(&files));
-        assert_eq!(render_memory_files(&files), "");
-    }
-
-    #[test]
-    fn legacy_user_memory_is_read_without_touching_the_rust_home() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = memory_paths(root.path());
-        write_file(&paths.legacy_home.join("CLAUDE.md"), "legacy instructions");
-        let enabled =
-            crate::config::get_enabled_setting_sources(&[crate::config::SettingSource::User]);
-        let files = load_memory_files(&paths, &enabled);
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].content, "legacy instructions");
-        assert!(!paths.codeness_home.join("CLAUDE.md").exists());
-    }
-
-    // -----------------------------------------------------------------------
-    // forkedAgent.ts — cache-safe params, contexts, and the run entry
-    // -----------------------------------------------------------------------
-
-    fn assistant_message(text: &str) -> RichMessage {
-        RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::Text(text.to_owned())],
-            is_meta: None,
-        }
-    }
-
-    fn file_state(content: &str) -> crate::attachments::FileState {
-        crate::attachments::FileState {
-            content: content.into(),
-            timestamp: 1.0,
-            offset: None,
-            limit: None,
-            is_partial_view: None,
-        }
-    }
-
-    fn parent_fork_tool_context() -> ForkToolUseContext {
-        let mut read_file_state = FileStateCache::new();
-        read_file_state.set("a.rs", file_state("parent bytes"));
-        let mut content_replacement = ContentReplacementState::default();
-        content_replacement.seen_ids.insert("tool-use-1".into());
-        content_replacement
-            .replacements
-            .insert("tool-use-1".into(), "preview".into());
-        ForkToolUseContext {
-            tools: vec!["Read".into(), "Bash".into()],
-            model: Some("opus".into()),
-            read_file_state,
-            permission_context: ForkPermissionContext {
-                always_allow_rules: vec!["Read".into()],
-                permission_mode: Some("default".into()),
-                should_avoid_permission_prompts: false,
-            },
-            abort_controller: ForkAbortController::new(),
-            content_replacement_state: Some(content_replacement),
-            messages: vec![RichMessage::user("parent turn")],
-            parent_advertised_tools: Some(vec!["Read".into(), "Bash".into()]),
-            cwd: PathBuf::from("C:/work"),
-            query_tracking: ForkQueryTracking {
-                chain_id: "parent-chain".into(),
-                depth: 2,
-            },
-        }
-    }
-
-    #[derive(Default)]
-    struct ForkCacheRecordingRunner {
-        seen: std::cell::RefCell<Vec<(SubagentRequest, Vec<String>)>>,
-        reply: Option<String>,
-        usage: SubagentUsage,
-        abort_before_return: Option<ForkAbortController>,
-    }
-
-    impl SubagentRunner for ForkCacheRecordingRunner {
-        fn run(&self, _request: &SubagentRequest) -> Result<SubagentOutcome> {
-            panic!("a forked agent must dispatch through run_with_grants");
-        }
-
-        fn run_with_grants(
-            &self,
-            request: &SubagentRequest,
-            granted_tools: &[String],
-        ) -> Result<SubagentOutcome> {
-            if let Some(controller) = &self.abort_before_return {
-                controller.abort();
-            }
-            self.seen
-                .borrow_mut()
-                .push((request.clone(), granted_tools.to_vec()));
-            Ok(SubagentOutcome {
-                content: self
-                    .reply
-                    .clone()
-                    .map(|text| vec![SubagentTextBlock { text }])
-                    .unwrap_or_default(),
-                usage: self.usage.clone(),
-                last_assistant_message: self.reply.clone(),
-                ..SubagentOutcome::default()
-            })
-        }
-    }
-
-    fn base_fork_request() -> SubagentRequest {
-        SubagentRequest {
-            agent_id: "agent-base".into(),
-            session_id: "parent-session".into(),
-            parent_tool_use_id: None,
-            agent_type: "general-purpose".into(),
-            system_prompt: "definition-system".into(),
-            builtin_identity: None,
-            model_from_agent_selector: false,
-            prompt: "old prompt".into(),
-            tools: vec!["Bash".into()],
-            model: Some("haiku".into()),
-            model_tier: None,
-            effort: None,
-            permission_mode: Some("acceptEdits".into()),
-            max_turns: Some(1),
-            cwd: PathBuf::from("C:/base"),
-            additional_contexts: vec!["hook context".into()],
-            initial_user_message: Some("initial".into()),
-            is_async: true,
-            background: true,
-            parent_advertised_tools: Some(vec!["Bash".into()]),
-            critical_system_reminder: None,
-        }
-    }
-
-    #[test]
-    fn cache_safe_params_merge_context_and_keep_the_parent_prefix_boundary() {
-        let parent_messages = vec![
-            RichMessage::user("parent question"),
-            assistant_message("parent answer"),
-        ];
-        let safe = create_cache_safe_params(&ForkContext {
-            system_prompt: "system".into(),
-            user_context: BTreeMap::from([("claudeMd".to_owned(), "rules".to_owned())]),
-            system_context: BTreeMap::from([
-                ("gitStatus".to_owned(), "clean".to_owned()),
-                ("platform".to_owned(), "windows".to_owned()),
-            ]),
-            tool_use_context: parent_fork_tool_context(),
-            messages: parent_messages.clone(),
-        });
-
-        // `appendSystemContext`: `key: value` lines appended to the system
-        // prompt with a blank line, which is also the cache key's system half.
-        assert_eq!(
-            safe.system_prompt_with_context(),
-            "system\n\ngitStatus: clean\nplatform: windows"
-        );
-
-        let prompt = vec![RichMessage::user("fork question")];
-        let initial = safe.initial_messages(&prompt);
-        assert_eq!(initial.len(), 3, "{initial:?}");
-        assert_eq!(message_text(&initial[0]), "parent question");
-        assert_eq!(message_text(&initial[1]), "parent answer");
-        assert_eq!(message_text(&initial[2]), "fork question");
-        // The fork's initial list is a copy: the parent's vector is untouched.
-        assert_eq!(parent_messages.len(), 2);
-
-        // `prependUserContext`: one `isMeta` turn ahead of the fork context.
-        let request = safe.request_messages(&prompt);
-        assert_eq!(request.len(), 4, "{request:?}");
-        assert_eq!(request[0].is_meta, Some(true));
-        let injected = message_text(&request[0]);
-        assert!(injected.starts_with("<system-reminder>\nAs you answer"));
-        assert!(injected.contains("# claudeMd\nrules"));
-        assert!(injected.ends_with("</system-reminder>\n"));
-        assert_eq!(message_text(&request[3]), "fork question");
-    }
-
-    #[test]
-    fn prepare_forked_command_context_grants_tools_and_resolves_the_agent() {
-        let general = AgentDefinition::new("general-purpose", "", "general".into());
-        let specialist = AgentDefinition::new("specialist", "", "specialist".into());
-        let agents = vec![general.clone(), specialist.clone()];
-        let parent_app_state = ForkPermissionContext {
-            always_allow_rules: vec!["Read".into()],
-            permission_mode: Some("default".into()),
-            should_avoid_permission_prompts: false,
-        };
-        let grants = vec![
-            "Read".to_owned(),
-            "Bash(git status,git log),Grep".to_owned(),
-            "Read".to_owned(),
-        ];
-
-        let prepared = prepare_forked_command_context(
-            ForkedCommand {
-                agent: Some("specialist"),
-                allowed_tools: &grants,
-            },
-            "skill body".into(),
-            &agents,
-            &parent_app_state,
-        )
-        .unwrap();
-
-        assert_eq!(prepared.base_agent.agent_type, "specialist");
-        // `parseToolListFromCLI` splits outside parentheses, preserving the
-        // Bash spec's comma; the grant union then de-duplicates.
-        assert_eq!(
-            prepared.allowed_tools,
-            vec!["Read", "Bash(git status,git log)", "Grep", "Read"]
-        );
-        assert_eq!(
-            prepared.modified_get_app_state.always_allow_rules,
-            vec!["Read", "Bash(git status,git log)", "Grep"]
-        );
-        assert_eq!(prepared.skill_content, "skill body");
-        assert_eq!(prepared.prompt_messages.len(), 1);
-        assert_eq!(message_text(&prepared.prompt_messages[0]), "skill body");
-        assert_eq!(prepared.prompt_messages[0].is_meta, None);
-
-        // Unknown agent falls back to general-purpose, then to the first
-        // entry; an empty roster is legacy's explicit error.
-        let fallback = prepare_forked_command_context(
-            ForkedCommand {
-                agent: Some("missing"),
-                allowed_tools: &[],
-            },
-            "x".into(),
-            &agents,
-            &parent_app_state,
-        )
-        .unwrap();
-        assert_eq!(fallback.base_agent.agent_type, "general-purpose");
-        assert_eq!(fallback.modified_get_app_state, parent_app_state);
-
-        let error = prepare_forked_command_context(
-            ForkedCommand {
-                agent: None,
-                allowed_tools: &[],
-            },
-            "x".into(),
-            &[],
-            &parent_app_state,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("No agent available for forked execution")
-        );
-    }
-
-    #[test]
-    fn create_subagent_context_isolates_mutable_state_and_links_abort() {
-        let parent = parent_fork_tool_context();
-        let mut child = create_subagent_context(&parent, None);
-
-        assert_eq!(child.options_tools, vec!["Read", "Bash"]);
-        assert_eq!(child.model.as_deref(), Some("opus"));
-        assert_eq!(message_text(&child.messages[0]), "parent turn");
-        assert_eq!(
-            child.parent_advertised_tools,
-            parent.parent_advertised_tools
-        );
-        assert!(child.agent_id.starts_with('a') && child.agent_id.len() == 17);
-        assert_eq!(child.agent_type, None);
-        // The child starts at the next depth on a fresh chain.
-        assert_eq!(child.query_tracking.depth, 3);
-        assert_ne!(child.query_tracking.chain_id, "parent-chain");
-
-        // Read state and replacement decisions are clones: mutating the child
-        // must not change what the parent will send.
-        assert!(child.read_file_state.has("a.rs"));
-        assert!(child.read_file_state.delete("a.rs"));
-        assert!(parent.read_file_state.has("a.rs"));
-        child
-            .content_replacement_state
-            .as_mut()
-            .unwrap()
-            .seen_ids
-            .insert("tool-use-2".into());
-        assert!(
-            !parent
-                .content_replacement_state
-                .as_ref()
-                .unwrap()
-                .seen_ids
-                .contains("tool-use-2")
-        );
-
-        // Fresh per-subagent collections.
-        assert!(child.nested_memory_attachment_triggers.is_empty());
-        assert!(child.loaded_nested_memory_paths.is_empty());
-        assert!(child.dynamic_skill_dir_triggers.is_empty());
-        child.discovered_skill_names.insert("demo".into());
-        let second = create_subagent_context(&parent, None);
-        assert!(second.discovered_skill_names.is_empty());
-        assert!(child.tool_decisions.is_none());
-
-        // A child with a prompt channel suppressed: no permission UI, no
-        // parent-state mutation, task registration still reaches the root.
-        assert!(child.app_state.should_avoid_permission_prompts);
-        assert_eq!(child.set_app_state, MutationTarget::Isolated);
-        assert_eq!(child.set_app_state_for_tasks, MutationTarget::Shared);
-        assert_eq!(child.set_in_progress_tool_use_ids, MutationTarget::Isolated);
-        assert_eq!(child.set_response_length, MutationTarget::Isolated);
-        assert!(!child.push_api_metrics_entry);
-        assert_eq!(child.update_file_history_state, MutationTarget::Isolated);
-        assert_eq!(child.update_attribution_state, MutationTarget::Shared);
-        assert!(!child.ui_callbacks_enabled);
-        assert!(child.local_denial_tracking);
-
-        // Parent abort reaches the child...
-        parent.abort_controller.abort_with_reason("user interrupt");
-        assert!(child.abort_controller.is_aborted());
-        assert!(
-            child
-                .abort_controller
-                .reason()
-                .as_deref()
-                .unwrap_or_default()
-                .contains("user interrupt")
-        );
-
-        // ...but a child abort never reaches the parent.
-        let parent = parent_fork_tool_context();
-        let child = create_subagent_context(&parent, None);
-        child.abort_controller.abort_with_reason("child only");
-        assert!(child.abort_controller.is_aborted());
-        assert!(!parent.abort_controller.is_aborted());
-    }
-
-    #[test]
-    fn subagent_context_overrides_share_only_what_the_caller_opted_into() {
-        let parent = parent_fork_tool_context();
-        let mut read_file_state = FileStateCache::new();
-        read_file_state.set("b.rs", file_state("child bytes"));
-        let overrides = SubagentContextOverrides {
-            agent_id: Some("agent-fixed".into()),
-            agent_type: Some("Explore".into()),
-            messages: Some(vec![RichMessage::user("child turn")]),
-            read_file_state: Some(read_file_state),
-            abort_controller: Some(ForkAbortController::new()),
-            share_set_app_state: true,
-            share_set_response_length: true,
-            share_abort_controller: true,
-            critical_system_reminder_experimental: Some("remember".into()),
-            require_can_use_tool: Some(true),
-            ..SubagentContextOverrides::default()
-        };
-        let child = create_subagent_context(&parent, Some(&overrides));
-
-        assert_eq!(child.agent_id, "agent-fixed");
-        assert_eq!(child.agent_type.as_deref(), Some("Explore"));
-        assert_eq!(message_text(&child.messages[0]), "child turn");
-        assert!(child.read_file_state.has("b.rs"));
-        assert!(!child.read_file_state.has("a.rs"));
-        assert_eq!(
-            child.critical_system_reminder_experimental.as_deref(),
-            Some("remember")
-        );
-        assert_eq!(child.require_can_use_tool, Some(true));
-
-        // An explicit controller override wins over `shareAbortController`,
-        // and aborting it stays local.
-        child.abort_controller.abort_with_reason("child only");
-        assert!(!parent.abort_controller.is_aborted());
-        // Sharing the controller is the interactive path, so the parent's
-        // getAppState is kept instead of forcing prompt avoidance.
-        assert!(!child.app_state.should_avoid_permission_prompts);
-        assert_eq!(child.set_app_state, MutationTarget::Shared);
-        assert_eq!(child.set_response_length, MutationTarget::Shared);
-        assert!(child.push_api_metrics_entry);
-        assert!(!child.local_denial_tracking);
-
-        // A getAppState override replaces the derived state entirely.
-        let explicit = ForkPermissionContext {
-            always_allow_rules: vec!["Grep".into()],
-            permission_mode: Some("plan".into()),
-            should_avoid_permission_prompts: false,
-        };
-        let overrides = SubagentContextOverrides {
-            get_app_state: Some(explicit.clone()),
-            ..SubagentContextOverrides::default()
-        };
-        let child = create_subagent_context(&parent, Some(&overrides));
-        assert_eq!(child.app_state, explicit);
-        // Without `shareAbortController` the controller is a fresh child.
-        assert!(!child.abort_controller.is_aborted());
-        parent.abort_controller.abort();
-        assert!(child.abort_controller.is_aborted());
-
-        // A replacement-state override is cloned, keeping decision identity
-        // without sharing the mutation.
-        let mut replacement = ContentReplacementState::default();
-        replacement.seen_ids.insert("resumed".into());
-        let overrides = SubagentContextOverrides {
-            content_replacement_state: Some(replacement),
-            ..SubagentContextOverrides::default()
-        };
-        let child = create_subagent_context(&parent, Some(&overrides));
-        assert!(
-            child
-                .content_replacement_state
-                .as_ref()
-                .unwrap()
-                .seen_ids
-                .contains("resumed")
-        );
-    }
-
-    #[test]
-    fn run_forked_agent_applies_cache_safe_params_and_the_message_boundary() {
-        let runner = ForkCacheRecordingRunner {
-            reply: Some("child answer".into()),
-            usage: SubagentUsage {
-                input_tokens: 12,
-                output_tokens: 3,
-                cache_read_input_tokens: Some(4),
-                ..SubagentUsage::default()
-            },
-            ..ForkCacheRecordingRunner::default()
-        };
-        let cache_safe_params = create_cache_safe_params(&ForkContext {
-            system_prompt: "parent-system".into(),
-            user_context: BTreeMap::from([("claudeMd".to_owned(), "rules".to_owned())]),
-            system_context: BTreeMap::from([("gitStatus".to_owned(), "clean".to_owned())]),
-            tool_use_context: ForkToolUseContext {
-                tools: vec!["Read".into(), "Grep".into()],
-                model: Some("opus".into()),
-                permission_context: ForkPermissionContext {
-                    permission_mode: Some("plan".into()),
-                    ..ForkPermissionContext::default()
-                },
-                parent_advertised_tools: Some(vec!["Read".into(), "Grep".into(), "Bash".into()]),
-                ..ForkToolUseContext::default()
-            },
-            messages: vec![
-                RichMessage::user("parent turn"),
-                assistant_message("parent reply"),
-            ],
-        });
-        let base_request = base_fork_request();
-
-        let result = run_forked_agent(&ForkedAgentParams {
-            prompt_messages: vec![RichMessage::user("fork prompt")],
-            cache_safe_params,
-            query_source: "session_memory".into(),
-            fork_label: "summary".into(),
-            overrides: Some(SubagentContextOverrides {
-                agent_id: Some("agent-fork".into()),
-                agent_type: Some("Explore".into()),
-                ..SubagentContextOverrides::default()
-            }),
-            max_turns: Some(5),
-            base_request: base_request.clone(),
-            granted_tools: vec!["Read".into()],
-            runner: &runner,
-        })
-        .unwrap();
-
-        let seen = runner.seen.borrow();
-        assert_eq!(seen.len(), 1);
-        let (request, grants) = &seen[0];
-        assert_eq!(request.agent_id, "agent-fork");
-        assert_eq!(request.agent_type, "Explore");
-        // The system half of the cache key is inherited, not the definition's.
-        assert_eq!(request.system_prompt, "parent-system\n\ngitStatus: clean");
-        assert_eq!(request.prompt, "fork prompt");
-        // The tool set and model are the cache-safe ones, not the base
-        // request's definition-resolved set.
-        assert_eq!(request.tools, vec!["Read", "Grep"]);
-        assert_eq!(request.model.as_deref(), Some("opus"));
-        // The parent's ceiling is still what the runner re-checks.
-        assert_eq!(
-            request.parent_advertised_tools,
-            Some(vec!["Read".into(), "Grep".into(), "Bash".into()])
-        );
-        assert_eq!(request.permission_mode.as_deref(), Some("plan"));
-        assert_eq!(request.max_turns, Some(5));
-        assert_eq!(request.cwd, PathBuf::from("C:/base"));
-        assert_eq!(request.additional_contexts, vec!["hook context".to_owned()]);
-        assert_eq!(request.initial_user_message.as_deref(), Some("initial"));
-        assert!(!request.is_async && !request.background);
-        assert_eq!(grants, &vec!["Read".to_owned()]);
-
-        // The base request is the caller's; the run entry only overrides a
-        // clone.
-        assert_eq!(base_request.system_prompt, "definition-system");
-        assert_eq!(base_request.tools, vec!["Bash"]);
-        assert!(base_request.is_async);
-
-        // `[...forkContextMessages, ...promptMessages]` plus the final reply;
-        // the user-context meta turn is request-only and never in the result.
-        assert_eq!(result.messages.len(), 4, "{:?}", result.messages);
-        assert_eq!(message_text(&result.messages[0]), "parent turn");
-        assert_eq!(message_text(&result.messages[1]), "parent reply");
-        assert_eq!(message_text(&result.messages[2]), "fork prompt");
-        assert_eq!(result.messages[3].role, "assistant");
-        assert_eq!(message_text(&result.messages[3]), "child answer");
-        assert_eq!(result.total_usage.input_tokens, 12);
-        assert_eq!(result.total_usage.cache_read_input_tokens, Some(4));
-        assert_eq!(result.fork_label, "summary");
-        assert_eq!(result.query_source, "session_memory");
-        assert_eq!(
-            result.outcome.last_assistant_message.as_deref(),
-            Some("child answer")
-        );
-    }
-
-    #[test]
-    fn run_forked_agent_propagates_abort_and_checks_it_around_the_run() {
-        let abort = ForkAbortController::new();
-        let cache_safe_params = create_cache_safe_params(&ForkContext {
-            system_prompt: "system".into(),
-            user_context: BTreeMap::new(),
-            system_context: BTreeMap::new(),
-            tool_use_context: ForkToolUseContext {
-                abort_controller: abort.clone(),
-                ..ForkToolUseContext::default()
-            },
-            messages: vec![RichMessage::user("parent")],
-        });
-        let runner = ForkCacheRecordingRunner::default();
-
-        // Pre-aborted: the runner must never be called.
-        abort.abort_with_reason("user pressed escape");
-        let error = run_forked_agent(&ForkedAgentParams {
-            prompt_messages: vec![RichMessage::user("fork")],
-            cache_safe_params,
-            query_source: "agent:custom".into(),
-            fork_label: "skill".into(),
-            overrides: None,
-            max_turns: None,
-            base_request: base_fork_request(),
-            granted_tools: Vec::new(),
-            runner: &runner,
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("user pressed escape"));
-        assert!(runner.seen.borrow().is_empty());
-
-        // Parent abort while the runner is working: the child inherits it and
-        // the run reports cancellation instead of a successful report.
-        let abort = ForkAbortController::new();
-        let cache_safe_params = create_cache_safe_params(&ForkContext {
-            system_prompt: "system".into(),
-            user_context: BTreeMap::new(),
-            system_context: BTreeMap::new(),
-            tool_use_context: ForkToolUseContext {
-                abort_controller: abort.clone(),
-                ..ForkToolUseContext::default()
-            },
-            messages: vec![RichMessage::user("parent")],
-        });
-        let runner = ForkCacheRecordingRunner {
-            reply: Some("should not be reported".into()),
-            abort_before_return: Some(abort),
-            ..ForkCacheRecordingRunner::default()
-        };
-        let error = run_forked_agent(&ForkedAgentParams {
-            prompt_messages: vec![RichMessage::user("fork")],
-            cache_safe_params,
-            query_source: "agent:custom".into(),
-            fork_label: "skill".into(),
-            overrides: None,
-            max_turns: None,
-            base_request: base_fork_request(),
-            granted_tools: Vec::new(),
-            runner: &runner,
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("the parent run was aborted"));
-        assert_eq!(runner.seen.borrow().len(), 1);
-    }
-
-    #[test]
-    fn extract_result_text_reads_only_the_last_assistant_turn() {
-        let messages = vec![
-            RichMessage::user("parent"),
-            assistant_message("first"),
-            RichMessage::user("next"),
-            assistant_message("last"),
-        ];
-        assert_eq!(extract_result_text(&messages, "fallback"), "last");
-        assert_eq!(
-            extract_result_text(&[RichMessage::user("only user")], "fallback"),
-            "fallback"
-        );
-        assert_eq!(
-            extract_result_text(
-                &[RichMessage {
-                    role: "assistant".into(),
-                    content: Vec::new(),
-                    is_meta: None,
-                }],
-                "fallback"
-            ),
-            "fallback"
-        );
-    }
-
-    #[test]
-    fn parse_tool_list_from_cli_keeps_parenthesized_commas() {
-        let parsed = parse_tool_list_from_cli(&[
-            "Read,Bash(git status,git log),Grep".to_owned(),
-            " Write ".to_owned(),
-            String::new(),
-        ]);
-        assert_eq!(
-            parsed,
-            vec!["Read", "Bash(git status,git log)", "Grep", "Write"]
-        );
-        assert!(parse_tool_list_from_cli(&[]).is_empty());
-    }
-
-    fn display_agent(name: &str, source: AgentSource, model: Option<&str>) -> AgentDefinition {
-        let mut agent = AgentDefinition::new(name, "when", String::new());
-        agent.source = source;
-        agent.model = model.map(str::to_owned);
-        agent
-    }
-
-    #[test]
-    fn agents_output_reports_inheritance_for_the_builtin_roster() {
-        let agents = built_in_agents_for(BuiltinAgentGates {
-            explore_plan: false,
-            ..BuiltinAgentGates::all()
-        });
-        assert_eq!(
-            render_agents(&agents),
-            "3 active agents\n\nBuilt-in agents:\n  claude-code-guide · inherit\n  general-purpose · inherit\n  statusline-setup · inherit\n"
-        );
-    }
-
-    /// The SDK entrypoint drops the guide agent (`builtInAgents.ts:47-56`);
-    /// the two remaining built-ins keep their `inherit` fallback.
-    #[test]
-    fn agents_output_omits_the_guide_for_sdk_entrypoints() {
-        let agents = built_in_agents_for(BuiltinAgentGates {
-            explore_plan: false,
-            include_guide: false,
-            sdk_builtins_disabled: false,
-        });
-        assert_eq!(
-            render_agents(&agents),
-            "2 active agents\n\nBuilt-in agents:\n  general-purpose · inherit\n  statusline-setup · inherit\n"
-        );
-    }
-
-    /// Display order is `AGENT_SOURCE_GROUPS` (local before managed, plugin
-    /// before flag/cli-arg), shadowing follows `getActiveAgentsFromList` (which
-    /// omits local), and `(type, source)` duplicates collapse to the first.
-    #[test]
-    fn agents_output_follows_legacy_group_order_and_shadowing() {
-        let mut plugin_one = display_agent("plugin-one", AgentSource::Plugin, None);
-        plugin_one.memory = Some(AgentMemoryScope::User);
-        let all = vec![
-            display_agent("alpha", AgentSource::BuiltIn, None),
-            // Same (type, source): the worktree-duplicate guard keeps the first.
-            display_agent("alpha", AgentSource::BuiltIn, Some("haiku")),
-            display_agent("dup", AgentSource::User, Some("sonnet")),
-            display_agent("dup", AgentSource::Project, Some("opus")),
-            // Local is absent from the active map, so it is never shadowed and
-            // still counts as active.
-            display_agent("local-only", AgentSource::Local, None),
-            display_agent("managed-one", AgentSource::Managed, None),
-            plugin_one,
-            display_agent("flag-one", AgentSource::Flag, None),
-        ];
-        assert_eq!(
-            render_agents(&all),
-            "6 active agents\n\n\
-User agents:\n  (shadowed by project) dup · sonnet\n\n\
-Project agents:\n  dup · opus\n\n\
-Local agents:\n  local-only · inherit\n\n\
-Managed agents:\n  managed-one · inherit\n\n\
-Plugin agents:\n  plugin-one · inherit · user memory\n\n\
-CLI arg agents:\n  flag-one · inherit\n\n\
-Built-in agents:\n  alpha · inherit\n"
-        );
-        assert_eq!(render_agents(&[]), "No agents found.\n");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

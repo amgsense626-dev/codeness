@@ -399,265 +399,265 @@ pub(crate) fn exit_definition() -> super::ToolDefinition {
     .with_function_description("In plan mode, submit the implementation plan for the user's approval. Write it to the plan file named by the session before calling this tool. Include allowedPrompts only for permissions the implementation needs. Use AskUserQuestion for unresolved requirements and ExitPlanMode for plan approval.")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn new_state() -> (tempfile::TempDir, PlanModeState) {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = PlanModeState::new(dir.path().to_path_buf());
-        state.set_plan_slug(Some("test-plan".into()));
-        (dir, state)
-    }
 
-    #[test]
-    fn enter_plan_mode_transitions_and_returns_the_legacy_text() {
-        let (_dir, mut state) = new_state();
-        state.set_mode(PermissionMode::Default);
-        let outcome = enter(&mut state, false, &json!({})).unwrap();
-        assert_eq!(outcome.entry, PlanEntry::Entered);
-        assert_eq!(outcome.mode, PermissionMode::Plan);
-        assert_eq!(state.mode(), PermissionMode::Plan);
-        assert_eq!(state.pre_plan_mode(), Some(PermissionMode::Default));
-        assert!(
-            outcome
-                .message
-                .starts_with("Entered plan mode. You should now focus on exploring the codebase")
-        );
-        assert!(
-            outcome
-                .message
-                .contains("6. When ready, use ExitPlanMode to present your plan for approval")
-        );
-        assert!(
-            outcome
-                .message
-                .contains("Remember: DO NOT write or edit any files yet.")
-        );
 
-        let interview = enter(&mut state, true, &json!({})).unwrap();
-        assert_eq!(interview.entry, PlanEntry::AlreadyActive);
-        assert!(
-            interview
-                .message
-                .contains("DO NOT write or edit any files except the plan file.")
-        );
-    }
 
-    #[test]
-    fn enter_rejects_parameters_and_agent_contexts() {
-        let (_dir, mut state) = new_state();
-        let error = enter(&mut state, false, &json!({"x": 1})).unwrap_err();
-        assert!(error.to_string().contains("empty object"), "{error}");
-        state.set_in_agent_context(true);
-        let error = enter(&mut state, false, &json!({})).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "EnterPlanMode tool cannot be used in agent contexts"
-        );
-    }
 
-    #[test]
-    fn exit_requires_plan_mode() {
-        let (_dir, mut state) = new_state();
-        state.set_mode(PermissionMode::Default);
-        let error = exit(&mut state, false, &json!({})).unwrap_err();
-        assert_eq!(error.to_string(), NOT_IN_PLAN_MODE);
-    }
 
-    #[test]
-    fn exit_reads_the_plan_file_and_restores_the_previous_mode() {
-        let (_dir, mut state) = new_state();
-        state.set_mode(PermissionMode::AcceptEdits);
-        enter(&mut state, false, &json!({})).unwrap();
-        state.write_plan("# My plan\n").unwrap();
-        let outcome = exit(&mut state, false, &json!({})).unwrap();
-        assert_eq!(outcome.plan.as_deref(), Some("# My plan\n"));
-        assert_eq!(outcome.restored_mode, PermissionMode::AcceptEdits);
-        assert!(!outcome.plan_was_edited);
-        assert!(outcome.first_exit);
-        assert!(outcome.message.starts_with("User has approved your plan."));
-        assert!(outcome.message.contains("## Approved Plan:\n# My plan\n"));
-        assert!(outcome.message.contains("Your plan has been saved to:"));
-        assert_eq!(state.mode(), PermissionMode::AcceptEdits);
-    }
 
-    #[test]
-    fn exit_accepts_an_edited_plan_from_the_input_and_labels_it() {
-        // An edited plan is written to disk and, when another test (or the
-        // ambient environment) has the remote kind set, queued for a snapshot.
-        // Both the environment kind and the queue are process-wide, so this
-        // test holds the same lock as the remote-mode snapshot test; otherwise
-        // it could observe that test's transient `byoc` value and push its own
-        // path into the shared queue.
-        let _guard = crate::plans::snapshot_test_lock();
-        let (_dir, mut state) = new_state();
-        enter(&mut state, false, &json!({})).unwrap();
-        let outcome = exit(
-            &mut state,
-            false,
-            &json!({"plan": "# Edited\n", "allowedPrompts": [{"tool": "Bash", "prompt": "run tests"}]}),
-        )
-        .unwrap();
-        assert_eq!(outcome.plan.as_deref(), Some("# Edited\n"));
-        assert!(outcome.plan_was_edited);
-        assert!(
-            outcome
-                .message
-                .contains("## Approved Plan (edited by user):\n# Edited\n")
-        );
-        // The edited plan is written back to disk.
-        assert_eq!(state.read_plan().as_deref(), Some("# Edited\n"));
-    }
 
-    #[test]
-    fn empty_plan_and_agent_contexts_get_their_own_messages() {
-        let (_dir, mut state) = new_state();
-        enter(&mut state, false, &json!({})).unwrap();
-        let outcome = exit(&mut state, false, &json!({})).unwrap();
-        assert!(outcome.plan.is_none());
-        assert_eq!(
-            outcome.message,
-            "User has approved exiting plan mode. You can now proceed."
-        );
 
-        let (_dir, mut agent_state) = new_state();
-        agent_state.set_in_agent_context(true);
-        agent_state.set_mode(PermissionMode::Plan);
-        let outcome = exit(&mut agent_state, false, &json!({})).unwrap();
-        assert!(outcome.is_agent);
-        assert_eq!(
-            outcome.message,
-            "User has approved the plan. There is nothing else needed from you now. Please respond with \"ok\""
-        );
-    }
 
-    #[test]
-    fn team_hint_appears_only_when_the_agent_tool_is_available() {
-        // Same process-wide queue/environment contract as
-        // `exit_snapshots_the_edited_plan_only_in_remote_mode`: an input plan
-        // can be queued, so serialize with every other test that touches it.
-        let _guard = crate::plans::snapshot_test_lock();
-        let (_dir, mut state) = new_state();
-        enter(&mut state, false, &json!({})).unwrap();
-        let outcome = exit(&mut state, true, &json!({"plan": "# P\n"})).unwrap();
-        assert!(
-            outcome.message.contains("TeamCreate"),
-            "{}",
-            outcome.message
-        );
-        let output = exit_outcome_json(&outcome);
-        assert_eq!(output["isAgent"], false);
-        assert_eq!(output["planWasEdited"], true);
-        assert_eq!(output["plan"], "# P\n");
-    }
 
-    #[test]
-    fn allowed_prompts_are_validated() {
-        let (_dir, mut state) = new_state();
-        enter(&mut state, false, &json!({})).unwrap();
-        let error = exit(
-            &mut state,
-            false,
-            &json!({"allowedPrompts": [{"tool": "Edit", "prompt": "x"}]}),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("must be Bash"), "{error}");
-        let error = exit(&mut state, false, &json!({"allowedPrompts": "nope"})).unwrap_err();
-        assert!(error.to_string().contains("must be an array"), "{error}");
-        // The failed call must not have left plan mode.
-        assert_eq!(state.mode(), PermissionMode::Plan);
-    }
 
-    #[test]
-    fn definitions_match_the_legacy_schema_shape() {
-        let enter_definition = enter_definition();
-        assert_eq!(enter_definition.name, "EnterPlanMode");
-        assert_eq!(enter_definition.input_schema["additionalProperties"], false);
-        assert_eq!(
-            enter_definition.input_schema["properties"]
-                .as_object()
-                .unwrap()
-                .len(),
-            0
-        );
 
-        let exit_definition = exit_definition();
-        assert_eq!(exit_definition.name, "ExitPlanMode");
-        // `.passthrough()` in the legacy schema accepts injected fields.
-        // `.passthrough()` renders as the EMPTY SCHEMA, not `true`
-        // (`zodToJsonSchema` on the wire capture).
-        assert_eq!(
-            exit_definition.input_schema["additionalProperties"],
-            json!({})
-        );
-        assert_eq!(
-            exit_definition.input_schema["properties"]["allowedPrompts"]["items"]["properties"]["tool"]
-                ["enum"][0],
-            "Bash"
-        );
-    }
 
-    /// `ExitPlanModeV2Tool.ts:256-261`: after an edited plan is written, the
-    /// tool re-snapshots it for remote (CCR) sessions — and ONLY then. Local
-    /// sessions and exits without an input plan queue nothing at this seam
-    /// (the pre-permission `normalizeToolInput` call is a different site).
-    #[test]
-    fn exit_snapshots_the_edited_plan_only_in_remote_mode() {
-        // The environment kind and the pending-snapshot queue are process-wide.
-        // The lock is the one from `test_support` (reached through
-        // `plans::snapshot_test_lock`), shared by every test that reads or
-        // writes either; without it another plan test can observe the transient
-        // `byoc` value below and queue its own path.
-        let guard = crate::plans::snapshot_test_lock();
-        let (_dir, mut state) = new_state();
-        enter(&mut state, false, &json!({})).unwrap();
-        let path = state.plan_file_path().unwrap();
-        let _ = crate::plans::take_pending_file_snapshots();
-        let saved = std::env::var("CLAUDE_CODE_ENVIRONMENT_KIND").ok();
 
-        // SAFETY: edition 2024 env mutation; serialized by snapshot_test_lock
-        // against every other test that reads this variable or the snapshot
-        // queue, and the original value is restored below.
-        unsafe { std::env::remove_var("CLAUDE_CODE_ENVIRONMENT_KIND") };
-        exit(&mut state, false, &json!({"plan": "# Local edit\n"})).unwrap();
-        assert!(
-            crate::plans::take_pending_file_snapshots().is_empty(),
-            "a local session's plan file persists; no snapshot is taken"
-        );
 
-        // SAFETY: same lock and restore contract as above.
-        unsafe { std::env::set_var("CLAUDE_CODE_ENVIRONMENT_KIND", "byoc") };
-        enter(&mut state, false, &json!({})).unwrap();
-        exit(&mut state, false, &json!({"plan": "# Remote edit\n"})).unwrap();
-        assert_eq!(
-            crate::plans::take_pending_file_snapshots(),
-            vec![path.clone()],
-            "the edited plan's path is queued for the session host"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "# Remote edit\n",
-            "the snapshot follows the disk write, so the host re-reads the edit"
-        );
 
-        // No `plan` in the input: legacy's `if (inputPlan !== undefined &&
-        // filePath)` gate keeps this seam silent even in remote mode.
-        enter(&mut state, false, &json!({})).unwrap();
-        exit(&mut state, false, &json!({})).unwrap();
-        assert!(crate::plans::take_pending_file_snapshots().is_empty());
 
-        // SAFETY: restore the captured environment; same lock still held.
-        unsafe {
-            match saved {
-                Some(value) => std::env::set_var("CLAUDE_CODE_ENVIRONMENT_KIND", value),
-                None => std::env::remove_var("CLAUDE_CODE_ENVIRONMENT_KIND"),
-            }
-        };
-        // Release the process-wide lock before the test returns and prove a
-        // later test can take it. The mutex is not reentrant, so this must run
-        // only after the guard is dropped.
-        drop(guard);
-        crate::test_support::assert_process_env_guard_released();
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

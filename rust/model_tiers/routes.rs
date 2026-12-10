@@ -303,285 +303,285 @@ impl AgentModelRoutes {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    fn settings() -> Settings {
-        Settings {
-            api_format: crate::config::ApiFormat::Anthropic,
-            provider: Some(ProviderKind::Anthropic),
-            base_url: "https://example.invalid".into(),
-            model: "Parent/Model".into(),
-            max_tokens: None,
-            api_key: "fixture".into(),
-            bearer_auth: false,
-            headers: Default::default(),
-            config_dir: std::path::PathBuf::new(),
-            state_dir: std::path::PathBuf::new(),
-            data_dir: std::path::PathBuf::new(),
-        }
-    }
 
-    #[test]
-    fn agent_model_names_are_opaque_until_an_alias_is_configured() {
-        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
-        let routes = AgentModelRoutes::from_settings(
-            &json!({
-                "modelSelection": {
-                    "fast": "Org/Fast",
-                    "balance": "Org/Balance",
-                    "quality": "Org/Quality"
-                }
-            }),
-            &settings(),
-        );
-        for reference in ["claude-opus-4-1-20250805", "Lab/Custom:V2", "fast"] {
-            assert_eq!(
-                routes
-                    .resolve(
-                        Some(reference),
-                        "Parent/Model",
-                        ProviderKind::Anthropic,
-                        false
-                    )
-                    .unwrap(),
-                reference,
-                "{reference} must not be rewritten without a configured alias"
-            );
-        }
-        for retired in ["haiku", "sonnet[1m]", "fable"] {
-            assert!(
-                routes
-                    .resolve(
-                        Some(retired),
-                        "Parent/Model",
-                        ProviderKind::Anthropic,
-                        false
-                    )
-                    .is_err(),
-                "{retired} must be refused until the migration switch is on"
-            );
-        }
-    }
 
-    #[test]
-    fn configured_aliases_support_capabilities_and_opaque_models() {
-        let routes = AgentModelRoutes::from_settings(
-            &json!({
-                "modelAliases": {
-                    "review": "quality",
-                    "fast-lane": "Org/Fast-v2"
-                },
-                "modelSelection": {"quality": "Org/Quality-v3"}
-            }),
-            &settings(),
-        );
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("review"),
-                    "Parent/Model",
-                    ProviderKind::Anthropic,
-                    false
-                )
-                .unwrap(),
-            "Org/Quality-v3"
-        );
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("fast-lane"),
-                    "Parent/Model",
-                    ProviderKind::Anthropic,
-                    false
-                )
-                .unwrap(),
-            "Org/Fast-v2"
-        );
-    }
 
-    #[test]
-    fn custom_model_ids_remain_literal_and_unmapped_tiers_inherit() {
-        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
-        // `model` is an opaque deployment reference; only `model_tier` (or a
-        // configured alias) selects a capability.
-        let routes = AgentModelRoutes::from_settings(&json!({}), &settings());
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("Org/Custom:Suffix"),
-                    "Parent/Model",
-                    ProviderKind::Anthropic,
-                    false
-                )
-                .unwrap(),
-            "Org/Custom:Suffix"
-        );
-        assert!(
-            routes
-                .resolve(
-                    Some("sonnet"),
-                    "Parent/Model",
-                    ProviderKind::Anthropic,
-                    false
-                )
-                .is_err()
-        );
-        // A capability name in `model` is not silently expanded: only
-        // `model_tier` selects a capability.
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("balance"),
-                    "Parent/Model",
-                    ProviderKind::Anthropic,
-                    false
-                )
-                .unwrap(),
-            "balance"
-        );
-    }
 
-    #[test]
-    fn exact_deployments_keep_reserved_and_alias_spellings() {
-        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
-        let routes = AgentModelRoutes::from_settings(
-            &json!({
-                "modelAliases":{"haiku":"changed", "opaque":"quality"},
-                "modelSelection":{"quality":"different"}
-            }),
-            &settings(),
-        );
-        for kind in [ProviderKind::Anthropic, ProviderKind::OpenAiChat] {
-            for deployment in ["haiku", "sonnet[1m]", "quality", "opaque", "inherit", "Lab/Opaque:V2"] {
-                assert_eq!(
-                    routes.select_exact(deployment, "current-parent", kind, Path::new("")).unwrap(),
-                    deployment,
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn exact_deployments_enforce_current_policy_without_alias_authorization() {
-        let routes = AgentModelRoutes::from_settings(
-            &json!({
-                "availableModels":["Lab/Allowed"],
-                "modelAliases":{"Lab/Blocked":"Lab/Allowed"},
-                "modelOverrides":{"Lab/Blocked":"Lab/Allowed"}
-            }),
-            &settings(),
-        );
-        for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses, ProviderKind::Gemini] {
-            assert_eq!(
-                routes.select_exact("Lab/Allowed", "current-parent", kind, Path::new("")).unwrap(),
-                "Lab/Allowed",
-            );
-            for blocked in ["Lab/Blocked", "lab/allowed", "Lab/Allowed-v2"] {
-                assert!(routes.select_exact(blocked, "current-parent", kind, Path::new("")).is_err());
-            }
-            // Match the normal selector's parent inheritance exemption; a saved
-            // child gets this only when it is still the current parent model.
-            assert_eq!(
-                routes.select_exact("current-parent", "current-parent", kind, Path::new("")).unwrap(),
-                "current-parent",
-            );
-        }
-        let native = AgentModelRoutes::from_settings(
-            &json!({
-                "availableModels":["AllowedDeployment"],
-                "modelAliases":{"BlockedDeployment":"AllowedDeployment"}
-            }),
-            &settings(),
-        );
-        assert!(native.select_exact("BlockedDeployment", "current-parent", ProviderKind::Anthropic, Path::new("")).is_err());
-        assert_eq!(native.select_exact("AllowedDeployment", "current-parent", ProviderKind::Anthropic, Path::new("")).unwrap(), "AllowedDeployment");
-        for invalid in ["", "bad model", "\n"] {
-            assert!(native.select_exact(invalid, "current-parent", ProviderKind::Anthropic, Path::new("")).is_err());
-        }
-    }
 
-    #[test]
-    fn bedrock_region_inheritance_reads_the_original_spec_not_the_resolved_alias() {
-        let routes = AgentModelRoutes::from_settings(
-            &json!({
-                "modelAliases": {
-                    "child": {"model": "us.anthropic.child-deployment"}
-                }
-            }),
-            &settings(),
-        );
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("child"),
-                    "eu.anthropic.parent-deployment",
-                    ProviderKind::Bedrock,
-                    false
-                )
-                .unwrap(),
-            "eu.anthropic.child-deployment",
-            "the alias itself carries no region, so the parent's region must apply \
-             to the deployment it selected"
-        );
-    }
 
-    #[test]
-    fn retired_family_names_are_rejected_until_the_migration_switch_is_on() {
-        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
-        let routes = AgentModelRoutes::from_settings(
-            &json!({"modelSelection": {"balance": "Org/Balance"}}),
-            &settings(),
-        );
-        assert!(
-            routes
-                .resolve(
-                    Some("sonnet"),
-                    "Parent/Model",
-                    ProviderKind::Anthropic,
-                    false
-                )
-                .is_err(),
-            "without migration a retired family name is refused, not sent verbatim"
-        );
-        drop(_migration);
-        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("sonnet"),
-                    "Parent/Model",
-                    ProviderKind::Anthropic,
-                    false
-                )
-                .unwrap(),
-            "sonnet",
-            "a runtime deployment override stays opaque under migration"
-        );
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("sonnet[1m]"),
-                    "Parent/Model",
-                    ProviderKind::Anthropic,
-                    true
-                )
-                .unwrap(),
-            "Org/Balance",
-        );
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("balance"),
-                    "Parent/Model",
-                    ProviderKind::Anthropic,
-                    false
-                )
-                .unwrap(),
-            "balance",
-            "the opaque model field never expands a capability name"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

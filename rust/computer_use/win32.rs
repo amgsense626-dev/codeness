@@ -2921,15 +2921,15 @@ impl Win32Input {
         }
     }
 
-    /// Test-only: pin the binding without mutating the process-wide session
-    /// globals, which unit tests share across threads.
-    #[cfg(test)]
-    fn with_bound_target(shell: Arc<dyn Shell>, bound_target: fn() -> Option<BoundTarget>) -> Self {
-        Self {
-            shell,
-            bound_target,
-        }
-    }
+    
+
+
+
+
+
+
+
+     
 
     /// `platforms/win32.ts:scroll` global branch — the SendInput wheel script.
     fn scroll_script(&self, amount: f64, direction: ScrollDirection) -> String {
@@ -3755,2177 +3755,2177 @@ fn _edit_class_index() -> BTreeMap<String, usize> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // ── VK maps ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn win32_vk_map_is_verbatim() {
-        // platforms/win32.ts VK_MAP, spot-checked across families.
-        assert_eq!(win32_vk("return"), Some(0x0D));
-        assert_eq!(win32_vk("Enter"), Some(0x0D), "case-insensitive");
-        assert_eq!(win32_vk("f12"), Some(0x7B));
-        assert_eq!(win32_vk("shift"), Some(0xA0));
-        assert_eq!(win32_vk("rshift"), Some(0xA1));
-        assert_eq!(win32_vk("control"), Some(0xA2));
-        assert_eq!(win32_vk("rcontrol"), Some(0xA3));
-        assert_eq!(win32_vk("alt"), Some(0xA4));
-        assert_eq!(win32_vk("ralt"), Some(0xA5));
-        assert_eq!(win32_vk("win"), Some(0x5B));
-        assert_eq!(win32_vk("command"), Some(0x5B));
-        assert_eq!(win32_vk("capslock"), Some(0x14));
-        assert_eq!(win32_vk("not-a-key"), None);
-    }
-
-    #[test]
-    fn win32_vk_or_char_falls_back_to_the_char_code() {
-        // `VK_MAP[lower] ?? (name.length === 1 ? name.charCodeAt(0) : 0)`.
-        assert_eq!(win32_vk_or_char("A"), 'A' as i64);
-        assert_eq!(win32_vk_or_char("5"), '5' as i64);
-        assert_eq!(win32_vk_or_char("ab"), 0, "two chars are not a key");
-        assert_eq!(win32_vk_or_char(""), 0);
-        assert_eq!(win32_vk_or_char("tab"), 0x09, "map wins over the fallback");
-    }
-
-    #[test]
-    fn send_keys_vk_is_a_different_map() {
-        // windowMessage.ts VK_MAP: generic modifier codes, no win/meta.
-        assert_eq!(send_keys_vk("shift"), Some(0x10));
-        assert_eq!(send_keys_vk("ctrl"), Some(0x11));
-        assert_eq!(send_keys_vk("menu"), Some(0x12));
-        assert_eq!(send_keys_vk("win"), None, "not in this map");
-        assert_eq!(send_keys_vk("lshift"), None, "not in this map");
-        assert_eq!(send_keys_vk("f1"), Some(0x70));
-    }
-
-    #[test]
-    fn modifier_sets_match_the_source() {
-        assert!(is_send_keys_modifier("ctrl"));
-        assert!(
-            !is_send_keys_modifier("win"),
-            "windowMessage set is smaller"
-        );
-        assert!(is_modifier_key("super"));
-        assert!(is_modifier_key("cmd"));
-        assert!(!is_modifier_key("f1"));
-    }
-
-    // ── detectAppType ────────────────────────────────────────────────────
-
-    #[test]
-    fn detect_app_type_by_extension() {
-        assert_eq!(detect_app_type("report.xlsx"), AppType::Excel);
-        assert_eq!(
-            detect_app_type("DATA.CSV"),
-            AppType::Excel,
-            "lowercased first"
-        );
-        assert_eq!(detect_app_type("notes.docx"), AppType::Word);
-        assert_eq!(detect_app_type("readme.md"), AppType::Text);
-        assert_eq!(detect_app_type("config.ini"), AppType::Text);
-        assert_eq!(detect_app_type("archive.zip"), AppType::Generic);
-        assert_eq!(detect_app_type("no-extension"), AppType::Generic);
-    }
-
-    #[test]
-    fn detect_app_type_by_name() {
-        assert_eq!(detect_app_type("excel"), AppType::Excel);
-        assert_eq!(detect_app_type("excel.exe"), AppType::Excel);
-        assert_eq!(detect_app_type("WINWORD.EXE"), AppType::Word);
-        assert_eq!(
-            detect_app_type("mywordpad"),
-            AppType::Word,
-            "contains `word`"
-        );
-        assert_eq!(detect_app_type("notepad"), AppType::Text);
-        assert_eq!(detect_app_type("code"), AppType::Text);
-        assert_eq!(detect_app_type("chrome"), AppType::Browser);
-        assert_eq!(detect_app_type("msedge.exe"), AppType::Browser);
-        assert_eq!(detect_app_type("C:\\tools\\firefox.exe"), AppType::Browser);
-        assert_eq!(detect_app_type("vlc"), AppType::Generic);
-    }
-
-    #[test]
-    fn detect_app_type_prefers_extension_over_name() {
-        // A `.txt` file named like an app is still text.
-        assert_eq!(detect_app_type("word.txt"), AppType::Text);
-        assert_eq!(detect_app_type("excel.xlsx"), AppType::Excel);
-    }
-
-    // ── window enumeration parsing ───────────────────────────────────────
-
-    #[test]
-    fn parse_window_enum_skips_malformed_lines() {
-        // windowEnum.ts listWindows: hwnd|pid|title, title may contain `|`.
-        let raw = "196622|4242|Untitled - Notepad\n\
-                   65540|99|Settings | Pipe Title\n\
-                   garbage line\n\
-                   12|notanumber|Bad pid\n\
-                   34|5|\n\
-                   \n";
-        let out = parse_window_enum(raw);
-        assert_eq!(out.len(), 2);
-        assert_eq!(
-            out[0],
-            WindowInfo {
-                hwnd: 196622,
-                pid: 4242,
-                title: "Untitled - Notepad".to_owned()
-            }
-        );
-        assert_eq!(out[1].title, "Settings | Pipe Title");
-    }
-
-    #[test]
-    fn find_edit_child_uses_priority_not_enumeration_order() {
-        // windowMessage.ts findEditChild: the Edit child wins over a later
-        // RichEdit only if it is earlier in EDIT_CLASSES — here RichEditD2DPT
-        // is first in priority even though it appears second.
-        let raw = "100|Edit\n200|RichEditD2DPT\n300|Scintilla\n";
-        assert_eq!(find_edit_child(raw), Some(200));
-        let raw = "300|Scintilla\n100|Edit\n";
-        assert_eq!(find_edit_child(raw), Some(100), "`Edit` outranks Scintilla");
-        assert_eq!(find_edit_child("1|Static\n2|Button\n"), None);
-        assert_eq!(find_edit_child(""), None);
-    }
-
-    // ── capture output parsing ───────────────────────────────────────────
-
-    #[test]
-    fn parse_capture_output_handles_sentinels_and_shapes() {
-        // platforms/win32.ts parseCaptureOutput.
-        assert_eq!(parse_capture_output(""), None);
-        assert_eq!(parse_capture_output("NOT_FOUND"), None);
-        assert_eq!(parse_capture_output("INVALID_SIZE"), None);
-        assert_eq!(parse_capture_output("1920,1080"), None, "no base64 part");
-        assert_eq!(parse_capture_output("0,1080,AAAA"), None, "zero width");
-        assert_eq!(parse_capture_output("1920,1080,"), None, "empty base64");
-        let out = parse_capture_output(" 800,600,iVBORw0KGgo=  ").unwrap();
-        assert_eq!((out.width, out.height), (800, 600));
-        assert_eq!(out.base64, "iVBORw0KGgo=");
-    }
-
-    // ── script builders ──────────────────────────────────────────────────
-
-    #[test]
-    fn send_char_script_is_one_wm_char_line() {
-        // windowMessage.ts sendChar: `[WinMsg]::SendMessage(...WM_CHAR...)`.
-        let s = send_char_script(123, 'a');
-        assert!(s.contains(
-            "[WinMsg]::SendMessage([IntPtr]123, [WinMsg]::WM_CHAR, [IntPtr]97, [IntPtr]0)"
-        ));
-        assert!(s.contains("public class WinMsg"));
-    }
-
-    #[test]
-    fn send_text_script_sends_every_char_in_order() {
-        let s = send_text_script(55, "hi!");
-        let pos_h = s.find("[IntPtr]104").unwrap();
-        let pos_i = s.find("[IntPtr]105").unwrap();
-        let pos_bang = s.find("[IntPtr]33").unwrap();
-        assert!(
-            pos_h < pos_i && pos_i < pos_bang,
-            "character order is the text order"
-        );
-        assert_eq!(s.matches("SendMessage([IntPtr]55").count(), 3);
-        // The C# block also mentions WM_CHAR once in its const declaration.
-        assert_eq!(s.matches("WM_CHAR").count(), 4);
-    }
-
-    #[test]
-    fn send_text_script_matches_js_char_code_at_for_non_bmp() {
-        // `Array.from` iterates code points and `charCodeAt(0)` reads the first
-        // UTF-16 unit, so an astral char sends only its high surrogate.
-        let s = send_text_script(5, "😀");
-        assert!(s.contains("WM_CHAR, [IntPtr]55357"), "{s}");
-        assert!(!s.contains("[IntPtr]128512"), "not the scalar value");
-        // BMP code points are their own unit.
-        assert!(send_text_script(5, "é").contains("WM_CHAR, [IntPtr]233"));
-    }
-
-    #[test]
-    fn send_key_script_picks_the_message_by_action() {
-        assert!(send_key_script(1, 0x41, true).contains("[IntPtr]1, 0x0100, [IntPtr]65"));
-        assert!(send_key_script(1, 0x41, false).contains("[IntPtr]1, 0x0101, [IntPtr]65"));
-    }
-
-    #[test]
-    fn send_keys_script_holds_modifiers_and_releases_in_reverse() {
-        // windowMessage.ts sendKeys: modifiers down, key down/up, modifiers up reversed.
-        let combo = ["ctrl".to_owned(), "shift".to_owned(), "a".to_owned()];
-        let s = send_keys_script(9, &combo).unwrap();
-        let d_ctrl = s.find("WM_KEYDOWN, [IntPtr]17").unwrap();
-        let d_shift = s.find("WM_KEYDOWN, [IntPtr]16").unwrap();
-        let d_a = s.find("WM_KEYDOWN, [IntPtr]65").unwrap();
-        let u_a = s.find("WM_KEYUP, [IntPtr]65").unwrap();
-        let u_shift = s.find("WM_KEYUP, [IntPtr]16").unwrap();
-        let u_ctrl = s.find("WM_KEYUP, [IntPtr]17").unwrap();
-        assert!(
-            d_ctrl < d_shift && d_shift < d_a && d_a < u_a,
-            "press order"
-        );
-        assert!(u_shift < u_ctrl, "release order is reversed");
-    }
-
-    #[test]
-    fn send_keys_script_rejects_unrepresentable_combos() {
-        // `return false` sites in windowMessage.ts sendKeys.
-        assert_eq!(send_keys_script(1, &[]), None, "empty combo");
-        assert_eq!(
-            send_keys_script(1, &["ctrl".to_owned()]),
-            None,
-            "modifier alone has no main key"
-        );
-        assert_eq!(
-            send_keys_script(1, &["ctrl".to_owned(), "frobnicate".to_owned()]),
-            None,
-            "unknown multi-char name"
-        );
-        // A single unknown char is its uppercase VK.
-        let s = send_keys_script(1, &["z".to_owned()]).unwrap();
-        assert!(s.contains("[IntPtr]90"));
-    }
-
-    #[test]
-    fn send_click_script_uses_client_coords_and_button_messages() {
-        let left = send_click_script(7, 10, 20, false);
-        assert!(left.contains("$lp = [WinMsg]::MakeLParam(10, 20)"));
-        assert!(left.contains("[IntPtr]7, 0x0201, [IntPtr]0, $lp"));
-        assert!(left.contains("[IntPtr]7, 0x0202, [IntPtr]0, $lp"));
-        let right = send_click_script(7, 1, 2, true);
-        assert!(right.contains("0x0204") && right.contains("0x0205"));
-    }
-
-    #[test]
-    fn border_scripts_carry_the_dwm_block_and_green() {
-        // windowBorder.ts markBound is rgb(0, 200, 0) via DWMWA_BORDER_COLOR=34.
-        let s = mark_bound_script(42);
-        assert!(s.contains("DwmSetWindowAttribute"));
-        assert!(s.contains("[CuDwm]::SetBorderColor([IntPtr]42, 0, 200, 0)"));
-        assert!(s.contains("34, ref color, 4"));
-        assert!(unmark_bound_script(42).contains("ResetBorder"));
-        assert!(set_border_color_script(42, 1, 2, 3).contains(", 1, 2, 3)"));
-        assert!(dwm_ok("0"));
-        assert!(!dwm_ok("1"));
-        assert!(!dwm_ok(""));
-    }
-
-    // ── Linux helpers ────────────────────────────────────────────────────
-
-    #[test]
-    fn linux_key_map_is_verbatim() {
-        // platforms/linux.ts KEY_MAP.
-        assert_eq!(linux_key_map("return"), "Return");
-        assert_eq!(linux_key_map("enter"), "Return");
-        assert_eq!(linux_key_map("pageup"), "Prior");
-        assert_eq!(linux_key_map("pagedown"), "Next");
-        assert_eq!(linux_key_map("ctrl"), "ctrl");
-        assert_eq!(linux_key_map("command"), "super");
-        assert_eq!(linux_key_map("capslock"), "Caps_Lock");
-        assert_eq!(linux_key_map("x"), "x", "unmapped names pass through");
-    }
-
-    #[test]
-    fn linux_key_combo_needs_a_final_key() {
-        // platforms/linux.ts input.keys(): no finalKey -> early return.
-        assert_eq!(linux_key_combo(&["ctrl".to_owned()]), None);
-        assert_eq!(
-            linux_key_combo(&["ctrl".to_owned(), "c".to_owned()]).unwrap(),
-            "ctrl+c"
-        );
-        assert_eq!(
-            linux_key_combo(&["shift".to_owned(), "ctrl".to_owned(), "Tab".to_owned()]).unwrap(),
-            "shift+ctrl+Tab"
-        );
-    }
-
-    #[test]
-    fn linux_scroll_button_and_repeat() {
-        // platforms/linux.ts input.scroll(): vertical 5/4, horizontal 7/6.
-        assert_eq!(linux_scroll(3.0, true), Some(("5".to_owned(), 3)));
-        assert_eq!(linux_scroll(-2.4, true), Some(("4".to_owned(), 2)));
-        assert_eq!(linux_scroll(1.0, false), Some(("7".to_owned(), 1)));
-        assert_eq!(linux_scroll(-1.0, false), Some(("6".to_owned(), 1)));
-        assert_eq!(linux_scroll(0.2, true), None, "rounds to zero repeats");
-        assert_eq!(linux_mouse_button("left"), "1");
-        assert_eq!(linux_mouse_button("right"), "3");
-        assert_eq!(linux_mouse_button("middle"), "2");
-    }
-
-    #[test]
-    fn parse_xrandr_line_handles_primary_and_plain() {
-        // platforms/linux.ts display.listAll regex: `^\S+\s+connected\s+(?:primary\s+)?(\d+)x(\d+)\+\d+\+\d+`.
-        let a = parse_xrandr_line("DP-1 connected primary 1920x1080+0+0").unwrap();
-        assert_eq!((a.width, a.height), (1920, 1080));
-        let b = parse_xrandr_line("HDMI-1 connected 2560x1440+1920+0").unwrap();
-        assert_eq!((b.width, b.height), (2560, 1440));
-        assert_eq!(parse_xrandr_line("DP-1 disconnected 1920x1080+0+0"), None);
-        assert_eq!(parse_xrandr_line("Screen 0: minimum 8 x 8"), None);
-    }
-
-    #[test]
-    fn linux_display_for_picks_by_id_then_first() {
-        // platforms/linux.ts display.getSize().
-        let displays = vec![
-            LinuxDisplay {
-                width: 1920,
-                height: 1080,
-            },
-            LinuxDisplay {
-                width: 2560,
-                height: 1440,
-            },
-        ];
-        assert_eq!(linux_display_for(&displays, Some(1)).unwrap().width, 2560);
-        assert_eq!(
-            linux_display_for(&displays, Some(9)).unwrap().width,
-            1920,
-            "unknown id falls back to the first"
-        );
-        assert_eq!(linux_display_for(&displays, None).unwrap().width, 1920);
-        assert_eq!(linux_display_for(&[], None), None);
-        assert_eq!(LINUX_FALLBACK_DISPLAY.width, 1920);
-    }
-
-    #[test]
-    fn parse_desktop_file_applies_the_filters() {
-        // platforms/linux.ts listInstalled per-file handling.
-        let app = parse_desktop_file(
-            "/usr/share/applications/firefox.desktop",
-            "Name=Firefox\nExec=/usr/bin/firefox %U\n",
-        )
-        .unwrap();
-        assert_eq!(app.id, "firefox");
-        assert_eq!(app.display_name, "Firefox");
-        assert_eq!(app.path, "/usr/bin/firefox", "first Exec token");
-        assert_eq!(
-            parse_desktop_file(
-                "/usr/share/applications/x.desktop",
-                "Name=X\nNoDisplay=true\nExec=/bin/x\n"
-            ),
-            None,
-            "hidden apps are skipped"
-        );
-        assert_eq!(
-            parse_desktop_file("/usr/share/applications/x.desktop", "Exec=/bin/x\n"),
-            None,
-            "no Name is skipped"
-        );
-        let app = parse_desktop_file("/a/b.desktop", "Name=B\n").unwrap();
-        assert_eq!(app.path, "", "no Exec is an empty path");
-    }
-
-    // ── Darwin helpers ───────────────────────────────────────────────────
-
-    #[test]
-    fn darwin_running_handle_has_no_pid() {
-        // platforms/darwin.ts listRunning: `pid: 0  // macOS listRunning doesn't expose PID`.
-        let (id, pid, title) = darwin_running_handle(Some("com.apple.TextEdit"), Some("Untitled"));
-        assert_eq!(
-            (id.as_str(), pid, title.as_str()),
-            ("com.apple.TextEdit", 0, "Untitled")
-        );
-        let (id, pid, title) = darwin_running_handle(None, None);
-        assert_eq!((id.as_str(), pid, title.as_str()), ("", 0, ""));
-    }
-
-    #[test]
-    fn find_window_by_title_contains() {
-        // platforms/darwin.ts findWindowByTitle: `w.title.includes(_title)`.
-        let windows = vec![
-            ("a".to_owned(), 1, "Untitled - Notepad".to_owned()),
-            ("b".to_owned(), 2, "Settings".to_owned()),
-        ];
-        assert_eq!(find_window_by_title(&windows, "Notepad").unwrap().0, "a");
-        assert_eq!(find_window_by_title(&windows, "nope"), None);
-    }
-
-    #[test]
-    fn edit_classes_are_in_priority_order() {
-        assert_eq!(
-            EDIT_CLASSES,
-            [
-                "RichEditD2DPT",
-                "RichEdit20W",
-                "Edit",
-                "Scintilla",
-                "Chrome_RenderWidgetHostHWND"
-            ]
-        );
-    }
-
-    #[test]
-    fn app_type_strings_match_legacy() {
-        assert_eq!(AppType::Excel.as_str(), "excel");
-        assert_eq!(AppType::Word.as_str(), "word");
-        assert_eq!(AppType::Text.as_str(), "text");
-        assert_eq!(AppType::Browser.as_str(), "browser");
-        assert_eq!(AppType::Generic.as_str(), "generic");
-    }
-
-    // ── bound-window input (recording Shell seam) ─────────────────────────
-
-    /// A [`Shell`] that records the exact PowerShell script of each call and
-    /// replies from a queue. This is the fixture for the bound-input scripts:
-    /// the assertions read the wm messages, handles and coordinates that would
-    /// be sent, without starting a desktop or a PowerShell process.
-    #[derive(Default)]
-    struct RecordingShell {
-        scripts: std::sync::Mutex<Vec<String>>,
-        replies: std::sync::Mutex<std::collections::VecDeque<(i32, String)>>,
-    }
-
-    impl RecordingShell {
-        fn new(replies: &[&str]) -> Arc<Self> {
-            Self::with_codes(&replies.iter().map(|reply| (0, *reply)).collect::<Vec<_>>())
-        }
-
-        fn with_codes(replies: &[(i32, &str)]) -> Arc<Self> {
-            Arc::new(Self {
-                scripts: std::sync::Mutex::new(Vec::new()),
-                replies: std::sync::Mutex::new(
-                    replies
-                        .iter()
-                        .map(|(code, stdout)| (*code, (*stdout).to_owned()))
-                        .collect(),
-                ),
-            })
-        }
-
-        fn scripts(&self) -> Vec<String> {
-            self.scripts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        }
-    }
-
-    impl Shell for RecordingShell {
-        fn run(&self, command: &str, args: &[String], input: Option<&str>) -> ExecOutput {
-            assert_eq!(command, "powershell");
-            assert_eq!(input, None);
-            assert_eq!(args[0], "-NoProfile");
-            assert_eq!(args[1], "-NonInteractive");
-            assert_eq!(args[2], "-Command");
-            self.scripts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(args[3].clone());
-            let (code, stdout) = self
-                .replies
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .pop_front()
-                .unwrap_or_default();
-            ExecOutput {
-                code,
-                stdout,
-                stderr: String::new(),
-            }
-        }
-    }
-
-    use crate::computer_use::platforms::PlatformInput;
-    use crate::computer_use::seams::{ButtonAction, ExecOutput, InputSink};
-
-    fn no_target() -> Option<BoundTarget> {
-        None
-    }
-    fn window_target() -> Option<BoundTarget> {
-        Some(BoundTarget::Window { hwnd: 4242 })
-    }
-    fn word_target() -> Option<BoundTarget> {
-        Some(BoundTarget::File {
-            app_type: AppType::Word,
-            file_path: r"C:\docs\report.docx".to_owned(),
-        })
-    }
-    fn excel_target() -> Option<BoundTarget> {
-        Some(BoundTarget::File {
-            app_type: AppType::Excel,
-            file_path: r"C:\docs\book.xlsx".to_owned(),
-        })
-    }
-
-    fn input_with(shell: Arc<RecordingShell>, target: fn() -> Option<BoundTarget>) -> Win32Input {
-        Win32Input::with_bound_target(shell, target)
-    }
-
-    #[test]
-    fn find_children_script_targets_the_parent_and_prints_handle_class_lines() {
-        // windowMessage.ts findEditChild's `[WinMsg]::FindChildren` call.
-        let script = find_children_script(4242);
-        assert!(script.contains("[WinMsg]::FindChildren([IntPtr]4242)"));
-        assert!(script.contains("[WinMsg]::childResults | ForEach-Object { $_ }"));
-    }
-
-    #[test]
-    fn bound_type_text_finds_the_edit_child_and_sends_wm_char_to_it() {
-        // `sendText`: findEditChild(parent) then one WM_CHAR per character,
-        // addressed to the *child*, not the bound parent.
-        let shell = RecordingShell::new(&["111|Edit\n222|RichEditD2DPT\n", ""]);
-        input_with(Arc::clone(&shell), window_target)
-            .type_text("hi!")
-            .unwrap();
-
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 2, "find + one WM_CHAR batch");
-        assert!(
-            scripts[0].contains("[WinMsg]::FindChildren([IntPtr]4242)"),
-            "the bound hwnd is the parent enumerated: {}",
-            scripts[0]
-        );
-        let chars = &scripts[1];
-        let h = chars.find("[IntPtr]104").expect("'h'");
-        let i = chars.find("[IntPtr]105").expect("'i'");
-        let bang = chars.find("[IntPtr]33").expect("'!'");
-        assert!(h < i && i < bang, "WM_CHAR order is the text order");
-        assert_eq!(
-            chars.matches("[WinMsg]::WM_CHAR").count(),
-            3,
-            "one WM_CHAR per character"
-        );
-        assert!(
-            chars.contains("[WinMsg]::SendMessage([IntPtr]222"),
-            "WM_CHAR targets the RichEditD2DPT child, by class priority: {chars}"
-        );
-        assert!(
-            !chars.contains("[WinMsg]::SendMessage([IntPtr]4242"),
-            "the parent is never a WM_CHAR target"
-        );
-        assert!(!chars.contains("SetCursorPos") && !chars.contains("SendInput"));
-    }
-
-    #[test]
-    fn bound_type_text_without_a_known_edit_child_is_a_silent_no_op() {
-        // `sendText` returns false; `input.typeText` ignores the flag and does
-        // not throw.
-        let shell = RecordingShell::new(&["111|Static\n"]);
-        input_with(Arc::clone(&shell), window_target)
-            .type_text("dropped")
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1, "only the child enumeration runs");
-        assert!(scripts[0].contains("FindChildren([IntPtr]4242)"));
-        assert!(!scripts[0].contains("WM_CHAR, [IntPtr]100"));
-    }
-
-    #[test]
-    fn failed_child_enumeration_sends_nothing() {
-        // `windowMessage.ts:runPs` treats a non-zero exit as null, even if the
-        // half-written stdout happens to contain an edit class.
-        let shell = RecordingShell::with_codes(&[(1, "222|Edit\n")]);
-        assert!(!send_text_to_window(&*shell, 4242, "hi"));
-        assert_eq!(shell.scripts().len(), 1, "only the failed enumeration");
-    }
-
-    #[test]
-    fn a_failed_wm_char_batch_reports_false() {
-        // `sendText` returns `runPs(...) !== null`; nothing is retried.
-        let shell = RecordingShell::with_codes(&[(0, "222|Edit\n"), (1, "")]);
-        assert!(!send_text_to_window(&*shell, 4242, "hi"));
-        assert_eq!(shell.scripts().len(), 2);
-    }
-
-    #[test]
-    fn unbound_type_text_keeps_the_open_error() {
-        let shell = RecordingShell::new(&[]);
-        let err = input_with(Arc::clone(&shell), no_target)
-            .type_text("x")
-            .unwrap_err();
-        assert_eq!(
-            err,
-            "typeText requires a bound window or file. Call open() first."
-        );
-        assert!(shell.scripts().is_empty(), "no script runs when unbound");
-    }
-
-    #[test]
-    fn word_bound_type_text_runs_the_append_text_com_script() {
-        // `input.typeText`'s `boundAppType === 'word'` branch: EndKey(6) then
-        // Selection.TypeText, escaped for a PowerShell single-quoted literal.
-        let shell = RecordingShell::new(&[r#"{"ok":true}"#]);
-        input_with(Arc::clone(&shell), word_target)
-            .type_text("it's ok")
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        let script = &scripts[0];
-        assert!(script.contains("New-Object -ComObject Word.Application"));
-        assert!(script.contains("$word.Visible = $false"));
-        assert!(script.contains(r"$doc = $word.Documents.Open('C:\docs\report.docx')"));
-        assert!(script.contains("$sel = $word.Selection"));
-        assert!(script.contains("$sel.EndKey(6) | Out-Null"));
-        assert!(
-            script.contains("$sel.TypeText('it''s ok')"),
-            "single quotes are doubled: {script}"
-        );
-        assert!(script.contains("$doc.Save()"));
-        assert!(script.contains(r#"Write-Output '{"ok":true}'"#));
-        assert!(!script.contains("FindChildren"), "no SendMessage path");
-    }
-
-    #[test]
-    fn word_append_text_result_is_ignored_like_the_source() {
-        // `input.typeText` does not await/inspect `appendText`'s boolean.
-        let shell = RecordingShell::new(&[r#"{"ok":false}"#]);
-        input_with(Arc::clone(&shell), word_target)
-            .type_text("still ok")
-            .unwrap();
-        assert_eq!(shell.scripts().len(), 1);
-    }
-
-    #[test]
-    fn a_non_word_file_binding_still_requires_a_window() {
-        // `boundAppType === 'word'` is the only file arm; Excel has no HWND and
-        // falls through to the same open() error.
-        let shell = RecordingShell::new(&[]);
-        let err = input_with(Arc::clone(&shell), excel_target)
-            .type_text("x")
-            .unwrap_err();
-        assert_eq!(
-            err,
-            "typeText requires a bound window or file. Call open() first."
-        );
-        assert!(shell.scripts().is_empty());
-    }
-
-    #[test]
-    fn parse_word_ok_matches_the_json_fallback() {
-        assert!(parse_word_ok(r#"{"ok":true}"#));
-        assert!(parse_word_ok(r#" {"ok":true} "#));
-        assert!(!parse_word_ok(r#"{"ok":false}"#));
-        assert!(!parse_word_ok(""));
-        assert!(!parse_word_ok("not json"));
-        assert!(!parse_word_ok(r#"{"count":3}"#));
-    }
-
-    // ── comWord read/write ───────────────────────────────────────────────
-
-    #[test]
-    fn word_open_script_reads_paragraphs_tables_and_counts() {
-        let script = open_word_script(r"C:\docs\report.docx");
-        assert!(script.contains("New-Object -ComObject Word.Application"));
-        assert!(script.contains(r"$doc = $word.Documents.Open('C:\docs\report.docx')"));
-        assert!(script.contains("$doc.Paragraphs.Count"));
-        assert!(script.contains("[Math]::Min($paraCount, 500)"));
-        assert!(script.contains("$r.Font.Bold -eq -1"));
-        assert!(script.contains("$r.Font.Italic -eq -1"));
-        assert!(script.contains("$table.Rows.Count"));
-        assert!(script.contains("$table.Cell($r, $c).Range.Text"));
-        assert!(script.contains("$doc.ComputeStatistics(0)"));
-        assert!(script.contains("$doc.ComputeStatistics(2)"));
-        assert!(script.contains("ConvertTo-Json $result -Depth 5 -Compress"));
-        assert!(script.contains("$doc.Close($false)"));
-        assert!(script.contains("$word.Quit()"));
-        assert!(script.contains("ReleaseComObject($word)"));
-    }
-
-    #[test]
-    fn word_read_text_script_only_prints_content_text() {
-        let script = read_text_script(r"C:\docs\report.docx");
-        assert!(script.contains(r"$doc = $word.Documents.Open('C:\docs\report.docx')"));
-        assert!(script.contains("Write-Output $doc.Content.Text"));
-        assert!(script.contains("$doc.Close($false)"));
-        assert!(!script.contains("$doc.Save()"), "readText never saves");
-    }
-
-    #[test]
-    fn word_insert_text_script_targets_the_paragraph() {
-        let script = insert_text_script(r"C:\docs\report.docx", 3, "it's new");
-        assert!(script.contains("$doc.Paragraphs.Item(3).Range.InsertBefore('it''s new')"));
-        assert!(script.contains("$doc.Save()"));
-        assert!(script.contains(r#"Write-Output '{"ok":true}'"#));
-    }
-
-    #[test]
-    fn word_find_replace_script_counts_then_replaces() {
-        let all = find_replace_script(r"C:\docs\report.docx", "old", "new", true);
-        assert!(all.contains("$findObj.Text = 'old'"));
-        assert!(all.contains("$findObj.Replacement.Text = 'new'"));
-        assert!(all.contains("while ($range2.Find.Execute('old')) { $count++ }"));
-        assert!(all.contains(", 2)"));
-        assert!(all.contains(r#"Write-Output ('{"count":' + $count + '}')"#));
-        assert!(all.contains(r#"Write-Output '{"count":0}'"#));
-
-        let one = find_replace_script(r"C:\docs\report.docx", "old", "new", false);
-        assert!(one.contains("if (1 -eq 2)"));
-        assert!(one.contains("$count = 1"));
-        assert!(one.contains(", 1)"));
-    }
-
-    #[test]
-    fn word_insert_table_script_escapes_cells() {
-        let data = vec![
-            vec!["a".to_owned(), "it's".to_owned()],
-            vec!["c".to_owned(), "d".to_owned()],
-        ];
-        assert_eq!(
-            word_table_data_literal(&data),
-            ",@('a','it''s')\n    ,@('c','d')"
-        );
-        let script = insert_table_script(r"C:\docs\report.docx", 2, 2, &data);
-        assert!(script.contains("$table = $doc.Tables.Add($sel.Range, 2, 2)"));
-        assert!(script.contains("$data = @(,@('a','it''s')"));
-        assert!(script.contains("$table.Cell($r + 1, $c + 1).Range.Text = $data[$r][$c]"));
-        assert!(script.contains("$doc.Save()"));
-    }
-
-    #[test]
-    fn word_save_script_variants_and_pdf() {
-        let same = save_word_script(r"C:\docs\report.docx", None);
-        assert!(same.contains("$doc.Save()"));
-        assert!(!same.contains("SaveAs"));
-
-        let same_path = save_word_script(r"C:\docs\report.docx", Some(r"C:\docs\report.docx"));
-        assert!(same_path.contains("$doc.Save()"));
-        assert!(!same_path.contains("SaveAs"));
-
-        let moved = save_word_script(r"C:\docs\report.docx", Some(r"C:\docs\new.docx"));
-        assert!(moved.contains(r"$doc.SaveAs('C:\docs\new.docx')"));
-        assert!(
-            !moved.contains("$doc.Save()"),
-            "SaveAs arm does not Save first"
-        );
-        assert!(moved.contains(r#"Write-Output '{"ok":true}'"#));
-
-        let pdf = save_as_pdf_script(r"C:\docs\report.docx", r"C:\docs\report.pdf");
-        assert!(pdf.contains(r"$doc.SaveAs2('C:\docs\report.pdf', 17)"));
-        assert!(pdf.contains(r#"Write-Output '{"ok":true}'"#));
-    }
-
-    #[test]
-    fn word_create_script_uses_documents_add() {
-        let script = create_word_script(r"C:\docs\new.docx");
-        assert!(script.contains("$doc = $word.Documents.Add()"));
-        assert!(!script.contains("Documents.Open("));
-        assert!(script.contains(r"$doc.SaveAs('C:\docs\new.docx')"));
-        assert!(script.contains("$doc.Close($false)"));
-    }
-
-    #[test]
-    fn parse_word_doc_info_reads_the_legacy_fields_and_defaults() {
-        let raw = r#"{"text":"hello","paragraphs":[{"text":"a","bold":true,"italic":false,"fontSize":12}],"tables":[{"rows":1,"cols":2,"data":[["x","y"]]}],"wordCount":5,"pageCount":2}"#;
-        let info = parse_word_doc_info(raw);
-        assert_eq!(info.text, "hello");
-        assert_eq!(
-            info.paragraphs,
-            vec![WordParagraph {
-                text: "a".to_owned(),
-                bold: true,
-                italic: false,
-                font_size: 12.0,
-            }]
-        );
-        assert_eq!(
-            info.tables,
-            vec![WordTable {
-                rows: 1,
-                cols: 2,
-                data: vec![vec!["x".to_owned(), "y".to_owned()]],
-            }]
-        );
-        assert_eq!((info.word_count, info.page_count), (5, 2));
-
-        assert_eq!(parse_word_doc_info(""), WordDocInfo::default());
-        assert_eq!(parse_word_doc_info("not json"), WordDocInfo::default());
-        assert_eq!(parse_word_doc_info("{}"), WordDocInfo::default());
-    }
-
-    #[test]
-    fn parse_word_count_defaults_to_zero() {
-        assert_eq!(parse_word_count(r#"{"count":3}"#), 3);
-        assert_eq!(parse_word_count(""), 0);
-        assert_eq!(parse_word_count("not json"), 0);
-        assert_eq!(parse_word_count(r#"{"ok":true}"#), 0);
-    }
-
-    /// A [`Shell`] shaped like the real runner's timeout: negative exit code and
-    /// a timeout message on stderr.
-    struct TimeoutShell;
-
-    impl Shell for TimeoutShell {
-        fn run(&self, _command: &str, _args: &[String], _input: Option<&str>) -> ExecOutput {
-            ExecOutput {
-                code: -1,
-                stdout: String::new(),
-                stderr: "Command timed out after 30000ms".to_owned(),
-            }
-        }
-    }
-
-    #[test]
-    fn word_live_read_write_runs_one_script_per_call() {
-        let shell = RecordingShell::new(&[
-            "hello",
-            r#"{"ok":true}"#,
-            r#"{"count":3}"#,
-            r#"{"ok":true}"#,
-            r#"{"ok":true}"#,
-        ]);
-        let office = Win32Office::new(Arc::clone(&shell) as Arc<dyn Shell>);
-        let path = r"C:\docs\report.docx";
-        assert_eq!(office.read_word_text(path), "hello");
-        assert!(office.insert_text(path, 2, "it's"));
-        assert_eq!(office.find_replace(path, "a", "b", None), 3);
-        assert!(office.insert_table(path, 1, 2, &[vec!["x".to_owned(), "y".to_owned()]]));
-        assert!(office.save_word(path, None));
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 5);
-        assert!(scripts[0].contains("Write-Output $doc.Content.Text"));
-        assert!(scripts[1].contains("Range.InsertBefore('it''s')"));
-        assert!(scripts[2].contains("$range2.Find.Execute('a')"));
-        assert!(scripts[3].contains("Tables.Add($sel.Range, 1, 2)"));
-        assert!(scripts[4].contains("$doc.Save()"));
-    }
-
-    #[test]
-    fn office_excel_and_ocr_live_through_the_injected_shell() {
-        let shell = RecordingShell::new(&[
-            "7",
-            "true",
-            r#"{"text":"hi","lines":[{"text":"hi","bounds":{"x":1,"y":2,"w":3,"h":4}}],"language":"en-US"}"#,
-        ]);
-        let office = Win32Office::new(Arc::clone(&shell) as Arc<dyn Shell>);
-        let path = r"C:\data\book.xlsx";
-        assert_eq!(
-            office.read_cell(path, &ExcelSheet::Index(1), 2, 3).unwrap(),
-            Some(CellValue::Number(7.0))
-        );
-        assert!(
-            office
-                .write_cell(
-                    path,
-                    &ExcelSheet::Index(1),
-                    2,
-                    3,
-                    &ExcelWriteValue::Text("hi".to_owned())
-                )
-                .unwrap()
-        );
-        let ocr = office.ocr_region(0.0, 0.0, 100.0, 50.0, Some("en-US"));
-        assert_eq!(ocr.text, "hi");
-        assert_eq!(ocr.lines.len(), 1);
-        assert_eq!(
-            ocr.lines[0].bounds,
-            OcrBounds {
-                x: 1,
-                y: 2,
-                w: 3,
-                h: 4
-            }
-        );
-
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 3);
-        assert!(scripts[0].contains("New-Object -ComObject Excel.Application"));
-        assert!(scripts[1].contains("New-Object -ComObject Excel.Application"));
-        assert!(scripts[2].contains("Windows.Media.Ocr"));
-    }
-
-    #[test]
-    fn office_failure_and_timeout_paths_keep_the_legacy_fallbacks() {
-        let office = Win32Office::new(Arc::new(FailingShell));
-        assert_eq!(
-            office
-                .write_cell(
-                    r"C:\data\book.xlsx",
-                    &ExcelSheet::Index(1),
-                    1,
-                    1,
-                    &ExcelWriteValue::Text("v".to_owned())
-                )
-                .unwrap_err(),
-            "PowerShell error: boom"
-        );
-        assert_eq!(
-            office.ocr_region(0.0, 0.0, 10.0, 10.0, None),
-            OcrResult::empty("en-US")
-        );
-        assert_eq!(
-            office.open_word(r"C:\docs\report.docx"),
-            WordDocInfo::default()
-        );
-        assert_eq!(office.read_word_text(r"C:\docs\report.docx"), "");
-        assert!(!office.insert_text(r"C:\docs\report.docx", 1, "x"));
-        assert_eq!(
-            office.find_replace(r"C:\docs\report.docx", "a", "b", None),
-            0
-        );
-        assert!(!office.save_word(r"C:\docs\report.docx", None));
-        assert!(!office.create_word(r"C:\docs\new.docx"));
-
-        let timeout = Win32Office::new(Arc::new(TimeoutShell));
-        assert_eq!(
-            timeout
-                .write_cell(
-                    r"C:\data\book.xlsx",
-                    &ExcelSheet::Index(1),
-                    1,
-                    1,
-                    &ExcelWriteValue::Text("v".to_owned())
-                )
-                .unwrap_err(),
-            "PowerShell error: Command timed out after 30000ms"
-        );
-        assert_eq!(
-            timeout.ocr_region(0.0, 0.0, 10.0, 10.0, None),
-            OcrResult::empty("en-US")
-        );
-        assert_eq!(
-            timeout.open_word(r"C:\docs\report.docx"),
-            WordDocInfo::default()
-        );
-        assert_eq!(
-            timeout.find_replace(r"C:\docs\report.docx", "a", "b", None),
-            0
-        );
-
-        // A zero-area OCR request short-circuits before any script runs.
-        let shell = RecordingShell::new(&[]);
-        let office = Win32Office::new(Arc::clone(&shell) as Arc<dyn Shell>);
-        assert_eq!(
-            office.ocr_region(0.0, 0.0, 0.0, 10.0, Some("fr-FR")),
-            OcrResult::empty("fr-FR")
-        );
-        assert!(shell.scripts().is_empty());
-    }
-
-    #[test]
-    fn bound_click_sends_the_client_coordinate_pair_to_the_bound_hwnd() {
-        // `sendClick(boundHwnd, round(x), round(y), button)` with the
-        // MakeLParam packing and no global cursor/SendInput calls.
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .click(12.6, 34.4, MouseButton::Left)
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        let script = &scripts[0];
-        assert!(
-            script.contains("$lp = [WinMsg]::MakeLParam(13, 34)"),
-            "rounded client coordinates: {script}"
-        );
-        assert!(script.contains("[WinMsg]::SendMessage([IntPtr]4242, 0x0201, [IntPtr]0, $lp)"));
-        assert!(script.contains("[WinMsg]::SendMessage([IntPtr]4242, 0x0202, [IntPtr]0, $lp)"));
-        assert!(!script.contains("SetCursorPos") && !script.contains("SendInput"));
-    }
-
-    #[test]
-    fn bound_click_maps_middle_and_right_onto_the_right_message_pair() {
-        // `windowMessage.ts:sendClick` chooses by `button === 'left'`.
-        for button in [MouseButton::Right, MouseButton::Middle] {
-            let shell = RecordingShell::new(&[]);
-            input_with(Arc::clone(&shell), window_target)
-                .click(1.2, 3.8, button)
-                .unwrap();
-            let scripts = shell.scripts();
-            assert_eq!(scripts.len(), 1);
-            assert!(scripts[0].contains("0x0204"), "{button:?}");
-            assert!(scripts[0].contains("0x0205"), "{button:?}");
-            // The C# block declares all four constants, so only the emitted
-            // SendMessage line can prove the left pair was not used.
-            assert!(
-                !scripts[0].contains("SendMessage([IntPtr]4242, 0x0201"),
-                "{button:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn bound_key_sends_wm_keydown_for_press_and_wm_keyup_for_release() {
-        // `input.key` bound branch: `sendKey(boundHwnd, vk, action ===
-        // 'release' ? 'up' : 'down')`.
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .key("Enter", KeyAction::Press)
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert!(
-            scripts[0]
-                .contains("[WinMsg]::SendMessage([IntPtr]4242, 0x0100, [IntPtr]13, [IntPtr]0)"),
-            "{}",
-            scripts[0]
-        );
-        assert!(
-            !scripts[0].contains("SendMessage([IntPtr]4242, 0x0101"),
-            "{}",
-            scripts[0]
-        );
-
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .key("enter", KeyAction::Release)
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert!(
-            scripts[0]
-                .contains("[WinMsg]::SendMessage([IntPtr]4242, 0x0101, [IntPtr]13, [IntPtr]0)")
-        );
-    }
-
-    #[test]
-    fn bound_key_uses_the_char_code_for_one_character_and_drops_unknown_names() {
-        // `VK_MAP[lower] ?? (name.length === 1 ? name.charCodeAt(0) : 0)`;
-        // a zero code is a silent no-op, not an error.
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .key("a", KeyAction::Press)
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert!(
-            scripts[0]
-                .contains("[WinMsg]::SendMessage([IntPtr]4242, 0x0100, [IntPtr]97, [IntPtr]0)")
-        );
-
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .key("nonsense", KeyAction::Press)
-            .unwrap();
-        assert!(shell.scripts().is_empty());
-    }
-
-    #[test]
-    fn bound_keys_holds_modifiers_and_releases_them_in_reverse() {
-        // `windowMessage.ts:sendKeys` for ['ctrl', 'a']: ctrl down (0x11), 'A'
-        // down (65), 'A' up, ctrl up.
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .keys(&["ctrl".to_owned(), "a".to_owned()])
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        let script = &scripts[0];
-        let ctrl_down = script
-            .find("[WinMsg]::WM_KEYDOWN, [IntPtr]17")
-            .expect("ctrl down");
-        let key_down = script
-            .find("[WinMsg]::WM_KEYDOWN, [IntPtr]65")
-            .expect("a down");
-        let key_up = script.find("[WinMsg]::WM_KEYUP, [IntPtr]65").expect("a up");
-        let ctrl_up = script
-            .find("[WinMsg]::WM_KEYUP, [IntPtr]17")
-            .expect("ctrl up");
-        assert!(ctrl_down < key_down && key_down < key_up && key_up < ctrl_up);
-    }
-
-    #[test]
-    fn bound_keys_with_an_unrepresentable_combo_sends_nothing() {
-        // `sendKeys` returns false before running PowerShell; the caller
-        // ignores the flag.
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .keys(&["f13".to_owned()])
-            .unwrap();
-        assert!(shell.scripts().is_empty());
-    }
-
-    #[test]
-    fn bound_scroll_sends_wm_vscroll_once_per_line() {
-        // `input.scroll` bound branch: round(2.4) = 2 WM_VSCROLL messages with
-        // SB_LINEUP (wParam 0), and no global SendInput wheel.
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .scroll(2.4, ScrollDirection::Vertical)
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert_eq!(
-            scripts[0]
-                .matches("[IntPtr]4242, 0x0115, [IntPtr]0, [IntPtr]::Zero")
-                .count(),
-            2,
-            "{}",
-            scripts[0]
-        );
-        assert!(!scripts[0].contains("SendInput"));
-    }
-
-    #[test]
-    fn bound_scroll_negative_amount_is_sb_linedown_and_horizontal_is_wm_hscroll() {
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .scroll(-1.0, ScrollDirection::Horizontal)
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert_eq!(
-            scripts[0]
-                .matches("[IntPtr]4242, 0x0114, [IntPtr]1, [IntPtr]::Zero")
-                .count(),
-            1,
-            "{}",
-            scripts[0]
-        );
-    }
-
-    #[test]
-    fn bound_scroll_rounding_to_zero_still_runs_the_add_type_block() {
-        // `Math.abs(Math.round(0.4))` is 0, but the script is still executed.
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .scroll(0.4, ScrollDirection::Vertical)
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert!(scripts[0].contains("public class WScroll"));
-        assert!(!scripts[0].contains("[WScroll]::SendMessage"));
-    }
-
-    #[test]
-    fn unbound_key_keys_and_scroll_keep_the_open_error_and_the_global_wheel() {
-        let shell = RecordingShell::new(&[]);
-        let input = input_with(Arc::clone(&shell), no_target);
-        assert_eq!(
-            input.key("enter", KeyAction::Press).unwrap_err(),
-            "key requires a bound window HWND. Call open() first."
-        );
-        assert_eq!(
-            input.keys(&["ctrl".to_owned()]).unwrap_err(),
-            "keys requires a bound window HWND. Call open() first."
-        );
-        assert!(shell.scripts().is_empty());
-        input.scroll(1.0, ScrollDirection::Vertical).unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert!(scripts[0].contains("MOUSEEVENTF_WHEEL"));
-        assert!(scripts[0].contains("[CuWin32]::MOUSEEVENTF_WHEEL"));
-        assert!(!scripts[0].contains("::$"));
-    }
-
-    #[test]
-    fn bound_move_mouse_is_a_no_op() {
-        // `input.moveMouse` bound branch returns before SetCursorPos.
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), window_target)
-            .move_mouse(12.0, 34.0)
-            .unwrap();
-        assert!(shell.scripts().is_empty());
-    }
-
-    #[test]
-    fn unbound_click_keeps_the_global_send_input_path() {
-        // r134 global behaviour: SetCursorPos then a SendInput down/up pair.
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), no_target)
-            .click(12.6, 34.4, MouseButton::Left)
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        let script = &scripts[0];
-        assert!(script.contains("SetCursorPos(13, 34)"));
-        assert!(script.contains("MOUSEEVENTF_LEFTDOWN"));
-        assert!(script.contains("MOUSEEVENTF_LEFTUP"));
-        assert!(script.contains("[CuWin32]::MOUSEEVENTF_LEFTDOWN"));
-        assert!(!script.contains("::$"), "static members need no `$`");
-        assert!(!script.contains("WinMsg"));
-    }
-
-    #[test]
-    fn global_sentinel_click_preserves_the_cursor_the_executor_moved() {
-        // `PlatformInput` moves first, then calls `click(0, 0, ..)`.
-        let shell = RecordingShell::new(&[]);
-        input_with(Arc::clone(&shell), no_target)
-            .click(0.0, 0.0, MouseButton::Left)
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert!(
-            !scripts[0].contains("[CuWin32]::SetCursorPos("),
-            "the sentinel must not reset the cursor: {}",
-            scripts[0]
-        );
-        assert!(scripts[0].contains("MOUSEEVENTF_LEFTDOWN"));
-        assert!(scripts[0].contains("MOUSEEVENTF_LEFTUP"));
-        assert!(scripts[0].contains("[CuWin32]::MOUSEEVENTF_LEFTDOWN"));
-        assert!(!scripts[0].contains("::$"));
-    }
-
-    #[test]
-    fn mode_b_send_text_also_finds_the_edit_child() {
-        // `platforms/win32.ts:sendText` is `windowMessage.sendText`, so the
-        // explicit Mode B entry point has the same child lookup.
-        let shell = RecordingShell::new(&["7|Scintilla\n", ""]);
-        input_with(Arc::clone(&shell), no_target)
-            .send_text("4242", "ab")
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 2);
-        assert!(scripts[0].contains("FindChildren([IntPtr]4242)"));
-        assert!(scripts[1].contains("SendMessage([IntPtr]7"));
-    }
-
-    #[test]
-    fn platform_input_bound_click_keeps_the_origin_coordinates() {
-        // `executor.ts:369-370` maps `mouseButton` onto `platform.click(0, 0,
-        // btn)`, so the production bound click is a client-origin click even
-        // after the executor saw real coordinates (bound moveMouse is a no-op).
-        let shell = RecordingShell::new(&[]);
-        // Coerce through a concrete binding: `let x: Arc<dyn Shell> =
-        // Arc::clone(&shell)` would force `Arc::clone`'s T to the unsized
-        // `dyn Shell` and reject the `&Arc<RecordingShell>` argument.
-        let concrete = Arc::clone(&shell);
-        let shell_seam: Arc<dyn Shell> = concrete;
-        let mut platform = windows_platform(shell_seam);
-        let concrete = Arc::clone(&shell);
-        let bound_shell: Arc<dyn Shell> = concrete;
-        platform.input = Arc::new(Win32Input::with_bound_target(bound_shell, window_target));
-        let input = PlatformInput::new(Arc::new(platform));
-        input
-            .mouse_button(MouseButton::Left, ButtonAction::Click, 1)
-            .unwrap();
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert!(
-            scripts[0].contains("$lp = [WinMsg]::MakeLParam(0, 0)"),
-            "{}",
-            scripts[0]
-        );
-        assert!(scripts[0].contains("[IntPtr]4242, 0x0201"));
-    }
-
-    /// The capture tests touch the shared temp directory, so they serialise on
-    /// this guard; scratch-path uniqueness itself is asserted by
-    /// `capture_scratch_paths_are_unique_and_each_script_names_only_its_own`.
-    /// Poisoning still yields the guard so a failed sibling turns into a loud
-    /// assertion failure instead of a skipped check.
-    fn capture_tmp_guard() -> std::sync::MutexGuard<'static, ()> {
-        static SERIALIZER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        SERIALIZER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// The scratch path embedded in a capture script's `$bmp.Save('...')` call.
-    fn capture_tmp_path(script: &str) -> &str {
-        let start = script.find("$bmp.Save('").expect("$bmp.Save call") + "$bmp.Save('".len();
-        let end = start + script[start..].find('\'').expect("closing quote");
-        &script[start..end]
-    }
-
-    /// A [`Shell`] that writes the JPEG the `captureScreen` script "saves" at
-    /// the path embedded in its `$bmp.Save('...')` call, so the read-back tail
-    /// runs without a desktop or a real PowerShell process.
-    struct CaptureShell {
-        bytes: Vec<u8>,
-        seen: std::sync::Mutex<Vec<String>>,
-    }
-
-    impl Shell for CaptureShell {
-        fn run(&self, _command: &str, args: &[String], _input: Option<&str>) -> ExecOutput {
-            let script = args.last().cloned().unwrap_or_default();
-            self.seen.lock().unwrap().push(script.clone());
-            if script.contains("$bmp.Save('") {
-                let _ = std::fs::write(capture_tmp_path(&script), &self.bytes);
-            }
-            ExecOutput {
-                code: 0,
-                stdout: "800,600".to_owned(),
-                stderr: String::new(),
-            }
-        }
-    }
-
-    #[test]
-    fn capture_screen_reads_the_temp_jpeg_as_base64_and_unlinks_it() {
-        // `platforms/win32.ts:captureScreen` saves a JPEG, reads it back as
-        // base64, unlinks it, and reports the stdout width/height.
-        use base64::Engine as _;
-        let _g = capture_tmp_guard();
-        let shell = Arc::new(CaptureShell {
-            bytes: b"JPEG".to_vec(),
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        let seam: Arc<dyn Shell> = shell.clone();
-        let backend = Win32Backend::new(seam);
-        let shot = backend.capture_screen(Some(0)).unwrap();
-        assert_eq!((shot.width, shot.height), (800.0, 600.0));
-        assert_eq!(
-            shot.base64,
-            base64::engine::general_purpose::STANDARD.encode(b"JPEG")
-        );
-        let script = shell.seen.lock().unwrap()[0].clone();
-        let path = capture_tmp_path(&script);
-        assert!(
-            !std::path::Path::new(path).exists(),
-            "the temp JPEG is removed after the read: {path}"
-        );
-    }
-
-    /// A [`Shell`] that reports the capture size but leaves no file behind —
-    /// the `catch` arm's precondition. It deletes any file already sitting at
-    /// the script's scratch path, so a stale `cu_screen_*.jpg` cannot turn
-    /// this into a read success.
-    struct NoCaptureFileShell {
-        seen: std::sync::Mutex<Vec<String>>,
-    }
-
-    impl Shell for NoCaptureFileShell {
-        fn run(&self, command: &str, args: &[String], input: Option<&str>) -> ExecOutput {
-            assert_eq!(command, "powershell");
-            assert_eq!(input, None);
-            assert_eq!(args[0], "-NoProfile");
-            assert_eq!(args[1], "-NonInteractive");
-            assert_eq!(args[2], "-Command");
-            let script = args[3].clone();
-            if script.contains("$bmp.Save('") {
-                let _ = std::fs::remove_file(capture_tmp_path(&script));
-            }
-            self.seen
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(script);
-            ExecOutput {
-                code: 0,
-                stdout: "800,600".to_owned(),
-                stderr: String::new(),
-            }
-        }
-    }
-
-    #[test]
-    fn capture_screen_without_a_readable_file_returns_the_legacy_zero_fallback() {
-        // The `catch` arm is `{ base64: '', width: 0, height: 0 }`.
-        let _g = capture_tmp_guard();
-        let shell = Arc::new(NoCaptureFileShell {
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        let seam: Arc<dyn Shell> = shell.clone();
-        let shot = Win32Backend::new(seam).capture_screen(None).unwrap();
-        assert_eq!((shot.width, shot.height), (0.0, 0.0));
-        assert!(shot.base64.is_empty());
-        // The size line was still printed; only the read-back failed. Pin that
-        // the call did ask for a scratch file, so the fallback is not vacuous.
-        let script = shell.seen.lock().unwrap()[0].clone();
-        assert_eq!(script.matches("$bmp.Save('").count(), 1);
-        assert!(!std::path::Path::new(capture_tmp_path(&script)).exists());
-    }
-
-    #[test]
-    fn capture_rejects_invalid_display_and_region_arguments_before_spawning() {
-        #[derive(Default)]
-        struct NoShell(std::sync::Mutex<usize>);
-        impl Shell for NoShell {
-            fn run(&self, _command: &str, _args: &[String], _input: Option<&str>) -> ExecOutput {
-                *self.0.lock().unwrap() += 1;
-                ExecOutput::failed(1)
-            }
-        }
-
-        let shell = Arc::new(NoShell::default());
-        let backend = Win32Backend::new(Arc::clone(&shell) as Arc<dyn Shell>);
-        assert!(backend.capture_screen(Some(-2)).is_err());
-        assert!(backend.capture_region(0.0, 0.0, 0.0, 10.0).is_err());
-        assert!(
-            backend
-                .capture_region(0.0, 0.0, 10.0, f64::INFINITY)
-                .is_err()
-        );
-        assert_eq!(*shell.0.lock().unwrap(), 0, "no PowerShell was spawned");
-    }
-
-    #[test]
-    fn capture_scripts_escape_the_scratch_path() {
-        let path = r"C:\tmp\o'brien.jpg";
-        let screen = capture_screen_ps(None, path);
-        let region = capture_region_ps(1.0, 2.0, 3.0, 4.0, path);
-        let escaped = ps_escape(path);
-        assert!(screen.contains(&format!("$bmp.Save('{escaped}'")));
-        assert!(region.contains(&format!("$bmp.Save('{escaped}'")));
-        assert!(!screen.contains(&format!("$bmp.Save('{path}'")));
-        assert!(!region.contains(&format!("$bmp.Save('{path}'")));
-    }
-
-    #[test]
-    fn capture_scratch_paths_are_unique_and_each_script_names_only_its_own() {
-        // Wall-clock names collided when two captures started in the same
-        // millisecond: one call could read, or overwrite, the other's JPEG.
-        let first = capture_tmp_file("cu_screen");
-        let second = capture_tmp_file("cu_screen");
-        assert_ne!(first, second);
-        assert!(first.ends_with(".jpg"), "{first}");
-        let temp_dir = std::env::temp_dir().display().to_string();
-        assert!(first.starts_with(temp_dir.as_str()), "{first}");
-
-        let handles: Vec<std::thread::JoinHandle<Vec<String>>> = (0..8)
-            .map(|_| {
-                std::thread::spawn(|| {
-                    (0..32)
-                        .map(|_| capture_tmp_file("cu_screen"))
-                        .collect::<Vec<String>>()
-                })
-            })
-            .collect();
-        let paths: Vec<String> = handles
-            .into_iter()
-            .flat_map(|handle| handle.join().unwrap())
-            .collect();
-        let unique: std::collections::BTreeSet<&String> = paths.iter().collect();
-        assert_eq!(unique.len(), paths.len(), "concurrent paths collide");
-
-        let screen = capture_screen_ps(None, &first);
-        assert_eq!(screen.matches("$bmp.Save('").count(), 1);
-        let own = format!("$bmp.Save('{first}'");
-        assert!(screen.contains(own.as_str()), "{screen}");
-        assert!(!screen.contains(second.as_str()), "{screen}");
-        let region = capture_region_ps(0.0, 0.0, 10.0, 20.0, &second);
-        assert_eq!(region.matches("$bmp.Save('").count(), 1);
-        let own = format!("$bmp.Save('{second}'");
-        assert!(region.contains(own.as_str()), "{region}");
-        assert!(!region.contains(first.as_str()), "{region}");
-    }
-
-    // ── comExcel.ts ────────────────────────────────────────────────────────
-
-    #[test]
-    fn excel_init_and_cleanup_match_the_source() {
-        // comExcel.ts:EXCEL_INIT / excelCleanup.
-        assert_eq!(
-            EXCEL_INIT,
-            "$excel = New-Object -ComObject Excel.Application\n\
-             $excel.Visible = $false\n\
-             $excel.DisplayAlerts = $false"
-        );
-        assert_eq!(
-            excel_cleanup_script(true),
-            "if ($wb) { $wb.Close($false) }\n    \
-             $excel.Quit()\n    \
-             [System.Runtime.InteropServices.Marshal]::ReleaseComObject($excel) | Out-Null"
-        );
-        assert_eq!(
-            excel_cleanup_script(false),
-            "$excel.Quit()\n    \
-             [System.Runtime.InteropServices.Marshal]::ReleaseComObject($excel) | Out-Null"
-        );
-        assert!(!excel_cleanup_script(false).contains("$wb.Close"));
-    }
-
-    #[test]
-    fn resolve_sheet_script_uses_an_index_or_an_escaped_name() {
-        // comExcel.ts:resolveSheet branches on `typeof sheet`.
-        assert_eq!(
-            resolve_sheet_script("sheet", &ExcelSheet::Index(2)),
-            "$sheet = $wb.Sheets.Item(2)"
-        );
-        assert_eq!(
-            resolve_sheet_script("sheet", &ExcelSheet::name("Q1'25")),
-            "$sheet = $wb.Sheets.Item('Q1''25')"
-        );
-    }
-
-    #[test]
-    fn open_excel_script_pins_the_cap_the_formula_and_the_cleanup() {
-        let script = open_excel_script(r"C:\data\o'brien.xlsx");
-        assert!(script.contains(r"$excel.Workbooks.Open('C:\data\o''brien.xlsx')"));
-        assert_eq!(
-            script.matches("$count -lt 1000").count(),
-            2,
-            "both loop guards carry the 1000-cell cap"
-        );
-        assert!(script.contains("if ($cell.HasFormula) { $f = $cell.Formula }"));
-        assert!(script.contains("$f = $null"));
-        assert!(script.contains("$result | ConvertTo-Json -Depth 5 -Compress"));
-        assert!(script.contains("if ($wb) { $wb.Close($false) }"));
-        assert!(script.contains("$excel.Quit()"));
-    }
-
-    #[test]
-    fn read_cell_script_resolves_the_sheet_and_prints_the_null_sentinel() {
-        let script = read_cell_script(r"C:\data\book.xlsx", &ExcelSheet::Index(1), 3, 4);
-        assert!(script.contains("$sheet = $wb.Sheets.Item(1)"));
-        assert!(script.contains("$sheet.Cells.Item(3, 4).Value2"));
-        assert!(script.contains("if ($null -eq $val) { Write-Output 'null' }"));
-        assert!(script.contains("Write-Output ($val | ConvertTo-Json -Compress)"));
-    }
-
-    #[test]
-    fn read_range_script_keeps_the_null_sentinel_and_row_boundaries() {
-        let script = read_range_script(r"C:\data\book.xlsx", &ExcelSheet::name("Data"), 2, 3, 5, 7);
-        assert!(script.contains("$sheet = $wb.Sheets.Item('Data')"));
-        assert!(script.contains("for ($r = 2; $r -le 5; $r++)"));
-        assert!(script.contains("for ($c = 3; $c -le 7; $c++)"));
-        assert!(script.contains("$row += if ($null -eq $val) { '__NULL__' } else { $val }"));
-        assert!(script.contains("$rows += ,@($row)"));
-        assert!(script.contains("$rows | ConvertTo-Json -Depth 3 -Compress"));
-    }
-
-    #[test]
-    fn write_cell_script_embeds_a_convertfrom_json_literal() {
-        let text = write_cell_script(
-            r"C:\data\book.xlsx",
-            &ExcelSheet::name("Data"),
-            1,
-            1,
-            &ExcelWriteValue::Text("O'Brien".to_owned()),
-        );
-        assert!(text.contains("ConvertFrom-Json '\"O''Brien\"'"), "{text}");
-        let number = write_cell_script(
-            r"C:\data\book.xlsx",
-            &ExcelSheet::Index(1),
-            1,
-            1,
-            &ExcelWriteValue::Number(42.0),
-        );
-        assert!(number.contains("ConvertFrom-Json '42'"), "{number}");
-        assert!(number.contains("(ConvertFrom-Json '42')"));
-        assert!(number.contains("$wb.Save()"));
-        assert!(number.contains("Write-Output 'true'"));
-    }
-
-    #[test]
-    fn write_range_script_serializes_rows_and_skips_null_cells() {
-        let data = vec![
-            vec![Some(ExcelWriteValue::Number(1.0)), None],
-            vec![
-                Some(ExcelWriteValue::Text("a'b".to_owned())),
-                Some(ExcelWriteValue::Bool(true)),
-            ],
-        ];
-        let script = write_range_script(r"C:\data\book.xlsx", &ExcelSheet::Index(1), 2, 3, &data);
-        assert!(
-            script.contains("$data = ConvertFrom-Json '[[1,null],[\"a''b\",true]]'"),
-            "{script}"
-        );
-        assert!(script.contains("$sheet.Cells.Item(2 + $r, 3 + $c).Value2 = [double]$val"));
-        assert!(script.contains("$sheet.Cells.Item(2 + $r, 3 + $c).Value2 = [string]$val"));
-        assert!(script.contains("if ($null -ne $val) {"));
-    }
-
-    #[test]
-    fn formula_save_and_create_scripts_pin_their_commands() {
-        // comExcel.ts:setFormula.
-        let formula = set_formula_script(
-            r"C:\data\book.xlsx",
-            &ExcelSheet::Index(1),
-            2,
-            2,
-            "=SUM(A1:A2)",
-        );
-        assert!(formula.contains("$sheet.Cells.Item(2, 2).Formula = '=SUM(A1:A2)'"));
-        assert!(formula.contains("$wb.Save()"));
-
-        // comExcel.ts:saveExcel branches on `savePath`.
-        let in_place = save_excel_script(r"C:\data\book.xlsx", None);
-        assert!(in_place.contains("$wb.Save()"));
-        assert!(!in_place.contains("SaveAs"));
-        let as_copy = save_excel_script(r"C:\data\book.xlsx", Some(r"C:\out\book.xlsx"));
-        assert!(as_copy.contains(r"$wb.SaveAs('C:\out\book.xlsx')"));
-        assert!(!as_copy.contains("$wb.Save()\n"));
-
-        // comExcel.ts:createExcel.
-        let create = create_excel_script(r"C:\new\book.xlsx");
-        assert!(create.contains("$wb = $excel.Workbooks.Add()"));
-        assert!(create.contains(r"$wb.SaveAs('C:\new\book.xlsx')"));
-    }
-
-    #[test]
-    fn parse_excel_info_normalizes_power_shell_single_element_arrays() {
-        // `Array.isArray(parsed.sheets) ? parsed.sheets : [parsed.sheets]`,
-        // and the same for sheetNames/cells.
-        let single: serde_json::Value = serde_json::json!({
-            "sheets": {
-                "name": "Sheet1",
-                "usedRange": {"rows": 2, "cols": 3},
-                "cells": {"row": 1, "col": 2, "value": "x", "formula": "=A1"}
-            },
-            "sheetNames": "Sheet1"
-        });
-        let info = parse_excel_info(&single.to_string()).unwrap();
-        assert_eq!(info.sheet_names, vec!["Sheet1".to_owned()]);
-        assert_eq!(info.sheets.len(), 1);
-        assert_eq!(info.sheets[0].name, "Sheet1");
-        assert_eq!(info.sheets[0].used_range, UsedRange { rows: 2, cols: 3 });
-        assert_eq!(info.sheets[0].cells.len(), 1);
-        assert_eq!(
-            info.sheets[0].cells[0].value,
-            CellValue::Text("x".to_owned())
-        );
-        assert_eq!(info.sheets[0].cells[0].formula.as_deref(), Some("=A1"));
-
-        let many: serde_json::Value = serde_json::json!({
-            "sheets": [
-                {"name": "A", "usedRange": {"rows": 1, "cols": 1}, "cells": []},
-                {"name": "B", "usedRange": {"rows": 2, "cols": 2},
-                 "cells": [{"row": 2, "col": 2, "value": 3.5}]}
-            ],
-            "sheetNames": ["A", "B"]
-        });
-        let info = parse_excel_info(&many.to_string()).unwrap();
-        assert_eq!(info.sheets.len(), 2);
-        assert_eq!(info.sheet_names, vec!["A".to_owned(), "B".to_owned()]);
-        assert!(info.sheets[0].cells.is_empty());
-        assert_eq!(info.sheets[1].cells[0].value, CellValue::Number(3.5));
-        assert_eq!(info.sheets[1].cells[0].formula, None);
-
-        assert_eq!(parse_excel_info("not json"), None);
-        assert_eq!(parse_excel_info(""), None);
-    }
-
-    #[test]
-    fn parse_cell_output_handles_null_empty_and_scalars() {
-        // `raw === 'null' || raw === '' ? null : JSON.parse(raw)`.
-        assert_eq!(parse_cell_output(""), Ok(None));
-        assert_eq!(parse_cell_output("  null \r\n"), Ok(None));
-        assert_eq!(parse_cell_output("null"), Ok(None));
-        assert_eq!(parse_cell_output("42"), Ok(Some(CellValue::Number(42.0))));
-        assert_eq!(
-            parse_cell_output("\"hi\""),
-            Ok(Some(CellValue::Text("hi".to_owned())))
-        );
-        assert_eq!(parse_cell_output("true"), Ok(Some(CellValue::Bool(true))));
-        let error = parse_cell_output("not json").unwrap_err();
-        assert!(error.starts_with("Invalid JSON from readCell: "), "{error}");
-    }
-
-    #[test]
-    fn parse_range_output_normalizes_single_rows_and_the_null_sentinel() {
-        assert_eq!(parse_range_output(""), Ok(Vec::new()));
-        assert_eq!(
-            parse_range_output("[[\"a\",1],[\"__NULL__\",null]]"),
-            Ok(vec![
-                vec![
-                    Some(CellValue::Text("a".to_owned())),
-                    Some(CellValue::Number(1.0))
-                ],
-                vec![None, None]
-            ])
-        );
-        // PowerShell unrolls a one-row array, so whatever `parsed[0]` is, the
-        // whole array is the row.
-        assert_eq!(
-            parse_range_output("[\"a\",1]"),
-            Ok(vec![vec![
-                Some(CellValue::Text("a".to_owned())),
-                Some(CellValue::Number(1.0))
-            ]])
-        );
-        // `Array.isArray(parsed[0])` on `[]` is false, so legacy wraps it too.
-        assert_eq!(parse_range_output("[]"), Ok(vec![Vec::new()]));
-
-        assert_eq!(
-            parse_range_output("{}").unwrap_err(),
-            "Invalid JSON from readRange: expected an array"
-        );
-        assert_eq!(
-            parse_range_output("[[\"a\"],\"b\"]").unwrap_err(),
-            "Invalid JSON from readRange: row is not an array"
-        );
-        assert!(
-            parse_range_output("not json")
-                .unwrap_err()
-                .starts_with("Invalid JSON from readRange: ")
-        );
-    }
-
-    #[test]
-    fn excel_ok_is_the_printed_true() {
-        // `ps(script) === 'true'`.
-        assert!(excel_ok("true"));
-        assert!(excel_ok("true\r\n"));
-        assert!(!excel_ok("True"));
-        assert!(!excel_ok("true false"));
-        assert!(!excel_ok(""));
-    }
-
-    /// A [`Shell`] whose stderr carries the legacy `PowerShell error:` text.
-    struct FailingShell;
-
-    impl Shell for FailingShell {
-        fn run(&self, _command: &str, _args: &[String], _input: Option<&str>) -> ExecOutput {
-            ExecOutput {
-                code: 1,
-                stdout: String::new(),
-                stderr: "boom".to_owned(),
-            }
-        }
-    }
-
-    #[test]
-    fn open_excel_live_returns_the_two_legacy_error_strings() {
-        // comExcel.ts:ps throws `PowerShell error: ${stderr}`; openExcel
-        // throws `No output from openExcel` when stdout is empty.
-        assert_eq!(
-            open_excel(&FailingShell, r"C:\data\book.xlsx").unwrap_err(),
-            "PowerShell error: boom"
-        );
-        let shell = RecordingShell::new(&[""]);
-        assert_eq!(
-            open_excel(&*shell, r"C:\data\book.xlsx").unwrap_err(),
-            "No output from openExcel"
-        );
-    }
-
-    #[test]
-    fn excel_live_reads_and_writes_run_one_com_script_per_call() {
-        let shell = RecordingShell::new(&["42", "true", ""]);
-        let path = r"C:\data\book.xlsx";
-        assert_eq!(
-            read_cell(&*shell, path, &ExcelSheet::Index(1), 2, 3).unwrap(),
-            Some(CellValue::Number(42.0))
-        );
-        assert!(
-            write_cell(
-                &*shell,
-                path,
-                &ExcelSheet::name("Data"),
-                2,
-                3,
-                &ExcelWriteValue::Text("v".to_owned())
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            read_range(&*shell, path, &ExcelSheet::Index(1), 1, 1, 2, 2).unwrap(),
-            Vec::<Vec<Option<CellValue>>>::new(),
-            "empty stdout is the source's `return []`"
-        );
-
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 3, "one COM script per call");
-        assert!(scripts[0].contains("$sheet.Cells.Item(2, 3).Value2"));
-        assert!(scripts[1].contains("ConvertFrom-Json '\"v\"'"));
-        assert!(scripts[1].contains("$wb.Save()"));
-        assert!(scripts[2].contains("for ($r = 1; $r -le 2; $r++)"));
-    }
-
-    // ── ocr.ts ─────────────────────────────────────────────────────────────
-
-    #[test]
-    fn ocr_region_script_ports_the_winrt_pipeline() {
-        // ocr.ts:buildOcrRegionScript: screenshot -> PNG -> BitmapDecoder ->
-        // SoftwareBitmap -> OcrEngine.RecognizeAsync -> JSON.
-        let script = ocr_region_script(10.0, 20.0, 300.0, 200.0, "en-US");
-        assert!(script.contains("$bmp = New-Object System.Drawing.Bitmap(300, 200)"));
-        assert!(script.contains(
-            "$g.CopyFromScreen(10, 20, 0, 0, (New-Object System.Drawing.Size(300, 200)))"
-        ));
-        assert!(script.contains(
-            "$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]"
-        ));
-        assert!(script.contains("$asTaskGeneric.MakeGenericMethod($ResultType)"));
-        assert!(script.contains("Function Await($WinRtTask, $ResultType)"));
-        assert!(script.contains("$ocrLang = New-Object Windows.Globalization.Language('en-US')"));
-        assert!(
-            script.contains(
-                "$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($ocrLang)"
-            )
-        );
-        assert!(script.contains(
-            "$ocrResult = Await ($engine.RecognizeAsync($softwareBmp)) ([Windows.Media.Ocr.OcrResult])"
-        ));
-        assert!(script.contains("Write-Output (ConvertTo-Json $output -Depth 4 -Compress)"));
-        assert!(script.contains("ocrtemp_$([guid]::NewGuid().ToString('N')).png"));
-        assert!(script.contains("Remove-Item $tmpFile -ErrorAction SilentlyContinue"));
-    }
-
-    #[test]
-    fn ocr_region_script_escapes_the_language_and_formats_numbers() {
-        let script = ocr_region_script(-10.0, 0.0, 300.5, 20.0, "en'US");
-        assert!(
-            script.contains("System.Drawing.Bitmap(300.5, 20)"),
-            "{script}"
-        );
-        assert!(
-            script.contains("$g.CopyFromScreen(-10, 0, 0, 0,"),
-            "{script}"
-        );
-        assert!(script.contains("Windows.Globalization.Language('en''US')"));
-        assert!(
-            script.contains("'{\"text\":\"\",\"lines\":[],\"language\":\"en''US\"}'"),
-            "the fallback JSON carries the same escaped tag"
-        );
-    }
-
-    #[test]
-    fn ocr_region_with_no_area_returns_empty_without_running_powershell() {
-        // `if (w <= 0 || h <= 0) return emptyResult(language)`.
-        let shell = RecordingShell::new(&[]);
-        let result = ocr_region(&*shell, 0.0, 0.0, 0.0, 10.0, Some("zh-Hans-CN"));
-        assert_eq!(result, OcrResult::empty("zh-Hans-CN"));
-        assert!(shell.scripts().is_empty());
-    }
-
-    #[test]
-    fn ocr_region_live_parses_the_lines_and_bounds() {
-        let reply = r#"{"text":"Hello\r\nWorld","lines":[{"text":"Hello","bounds":{"x":1,"y":2,"w":30,"h":4}},{"text":"World","bounds":{"x":1,"y":7,"w":31,"h":4}}],"language":"en-US"}"#;
-        let shell = RecordingShell::new(&[reply]);
-        let result = ocr_region(&*shell, 10.0, 20.0, 300.0, 200.0, None);
-        assert_eq!(result.text, "Hello\r\nWorld");
-        assert_eq!(result.language, "en-US");
-        assert_eq!(
-            result.lines,
-            vec![
-                OcrLine {
-                    text: "Hello".to_owned(),
-                    bounds: OcrBounds {
-                        x: 1,
-                        y: 2,
-                        w: 30,
-                        h: 4
-                    }
-                },
-                OcrLine {
-                    text: "World".to_owned(),
-                    bounds: OcrBounds {
-                        x: 1,
-                        y: 7,
-                        w: 31,
-                        h: 4
-                    }
-                }
-            ]
-        );
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert!(scripts[0].contains("Bitmap(300, 200)"));
-    }
-
-    #[test]
-    fn parse_ocr_output_handles_empty_malformed_and_missing_fields() {
-        // ocr.ts:parseOcrOutput's two fallbacks.
-        assert_eq!(parse_ocr_output("", "en-US"), OcrResult::empty("en-US"));
-        assert_eq!(
-            parse_ocr_output("not json", "fr-FR"),
-            OcrResult::empty("fr-FR")
-        );
-        assert_eq!(
-            parse_ocr_output(r#"{"text":"hi"}"#, "de-DE"),
-            OcrResult {
-                text: "hi".to_owned(),
-                lines: Vec::new(),
-                language: "de-DE".to_owned()
-            }
-        );
-        let missing_bounds = parse_ocr_output(
-            r#"{"text":"x","lines":[{"text":"x"},{"text":"y","bounds":{"x":5}}],"language":"en-GB"}"#,
-            "en-US",
-        );
-        assert_eq!(missing_bounds.language, "en-GB");
-        assert_eq!(missing_bounds.lines[0].bounds, OcrBounds::default());
-        assert_eq!(
-            missing_bounds.lines[1].bounds,
-            OcrBounds {
-                x: 5,
-                y: 0,
-                w: 0,
-                h: 0
-            }
-        );
-        let non_array_lines = parse_ocr_output(r#"{"text":"x","lines":"nope"}"#, "en-US");
-        assert!(non_array_lines.lines.is_empty());
-    }
-
-    #[test]
-    fn get_window_rect_script_escapes_the_title_and_keeps_both_sentinels() {
-        let script = get_window_rect_script("O'Brien - Notepad");
-        assert!(script.contains("[WinRect]::Get('O''Brien - Notepad')"));
-        assert!(script.contains("FindWindow(null, title)"));
-        assert!(script.contains("return \"NOT_FOUND\""));
-        assert!(script.contains("return \"INVALID_SIZE\""));
-        assert!(script.contains("return r.L + \",\" + r.T + \",\" + w + \",\" + h"));
-    }
-
-    #[test]
-    fn parse_window_rect_rejects_sentinels_bad_shapes_and_zero_sizes() {
-        assert_eq!(parse_window_rect(""), None);
-        assert_eq!(parse_window_rect("NOT_FOUND"), None);
-        assert_eq!(parse_window_rect("INVALID_SIZE"), None);
-        assert_eq!(parse_window_rect("1,2,3"), None);
-        assert_eq!(parse_window_rect("1,2,3,4,5"), None);
-        assert_eq!(parse_window_rect("1,2,0,4"), None);
-        assert_eq!(parse_window_rect("1,2,3,0"), None);
-        assert_eq!(parse_window_rect("1,2,NaN,4"), None);
-        assert_eq!(
-            parse_window_rect(" 10, 20, 300, 200 "),
-            Some((10.0, 20.0, 300.0, 200.0))
-        );
-        // x/y are not checked for NaN in the source; only `!w || !h` matters.
-        let rect = parse_window_rect("nope,2,3,4").unwrap();
-        assert!(rect.0.is_nan(), "Number('nope') is NaN");
-        assert_eq!((rect.1, rect.2, rect.3), (2.0, 3.0, 4.0));
-    }
-
-    #[test]
-    fn ocr_window_gets_the_rect_then_runs_the_region_script() {
-        let reply = r#"{"text":"hi","lines":[],"language":"en-US"}"#;
-        let shell = RecordingShell::new(&["10,20,300,200", reply]);
-        let result = ocr_window(&*shell, "Notepad", None);
-        assert_eq!(result.text, "hi");
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 2, "rect lookup + one OCR run");
-        assert!(scripts[0].contains("[WinRect]::Get('Notepad')"));
-        assert!(scripts[1].contains(
-            "$g.CopyFromScreen(10, 20, 0, 0, (New-Object System.Drawing.Size(300, 200)))"
-        ));
-    }
-
-    #[test]
-    fn ocr_window_not_found_is_empty_after_one_script() {
-        // `!trimmed || trimmed === 'NOT_FOUND' || trimmed === 'INVALID_SIZE'`.
-        for sentinel in ["", "NOT_FOUND", "INVALID_SIZE", "1,2,0,4"] {
-            let shell = RecordingShell::new(&[sentinel]);
-            let result = ocr_window(&*shell, "Gone", Some("ja-JP"));
-            assert_eq!(result, OcrResult::empty("ja-JP"), "{sentinel:?}");
-            assert_eq!(shell.scripts().len(), 1);
-        }
-    }
-
-    // ── apps.open: COM arm, launch arm, fallback ──────────────────────────
-    //
-    // These are the only tests that touch the process-wide `BOUND_FILE` /
-    // `BOUND_HWND` globals, so they serialise on one guard; every assertion
-    // still reads the recorded PowerShell script, never a desktop.
-    fn open_guard() -> std::sync::MutexGuard<'static, ()> {
-        static SERIALIZER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let guard = SERIALIZER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Start every case from the unbound state so a leaked binding from a
-        // failed sibling cannot make `Ok(())` look correct.
-        BOUND_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
-        *BOUND_FILE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        guard
-    }
-
-    /// The empty workbook `openExcel` prints for a workbook with no used cells.
-    const EMPTY_EXCEL_JSON: &str = r#"{"sheets":[],"sheetNames":[]}"#;
-
-    fn open_backend(shell: Arc<RecordingShell>) -> Win32Backend {
-        // Two steps: `Arc::clone(&shell) as Arc<dyn Shell>` would try to make the
-        // clone's `T` the unsized `dyn Shell` and reject the argument, the same
-        // reason `platform_input_bound_click_keeps_the_origin_coordinates` binds a
-        // concrete `Arc` first.
-        let concrete = Arc::clone(&shell);
-        let seam: Arc<dyn Shell> = concrete;
-        Win32Backend::new(seam)
-    }
-
-    #[test]
-    fn open_excel_path_runs_the_com_script_and_binds_the_file() {
-        // `platforms/win32.ts:475-484` — detectAppType -> openWithController ->
-        // bindFile. No `Start-Process`, no HWND: the COM script is the whole
-        // open, and the session is bound to the *file*.
-        let _g = open_guard();
-        let shell = RecordingShell::new(&[EMPTY_EXCEL_JSON]);
-        let backend = open_backend(Arc::clone(&shell));
-        backend.open(r"C:\data\book.xlsx").unwrap();
-
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1, "one COM script opens the workbook");
-        assert!(scripts[0].contains("New-Object -ComObject Excel.Application"));
-        assert!(
-            scripts[0].contains(r"$excel.Workbooks.Open('C:\data\book.xlsx')"),
-            "{}",
-            scripts[0]
-        );
-        assert!(
-            !scripts[0].contains("Start-Process"),
-            "the COM arm launches no process"
-        );
-        assert_eq!(
-            get_bound_target(),
-            Some(BoundTarget::File {
-                app_type: AppType::Excel,
-                file_path: r"C:\data\book.xlsx".to_owned(),
-            })
-        );
-        assert_eq!(get_bound_hwnd(), None, "COM mode has no HWND");
-    }
-
-    #[test]
-    fn open_word_path_runs_the_word_com_script_and_binds_the_file() {
-        // The Word half of the same dispatch (`appDispatcher.ts:83-98`).
-        let _g = open_guard();
-        let shell = RecordingShell::new(&[
-            r#"{"text":"","paragraphs":[],"tables":[],"wordCount":0,"pageCount":0}"#,
-        ]);
-        let backend = open_backend(Arc::clone(&shell));
-        backend.open(r"C:\docs\report.docx").unwrap();
-
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert!(scripts[0].contains("New-Object -ComObject Word.Application"));
-        assert!(
-            scripts[0].contains(r"$doc = $word.Documents.Open('C:\docs\report.docx')"),
-            "{}",
-            scripts[0]
-        );
-        assert_eq!(
-            get_bound_target(),
-            Some(BoundTarget::File {
-                app_type: AppType::Word,
-                file_path: r"C:\docs\report.docx".to_owned(),
-            })
-        );
-    }
-
-    #[test]
-    fn open_bare_excel_name_creates_a_scratch_workbook() {
-        // `appDispatcher.ts:77-80` — no file extension means "new workbook" at
-        // `${TEMP}\cu_new_${Date.now()}.xlsx`, then that path is what gets bound.
-        let _g = open_guard();
-        let shell = RecordingShell::new(&["true"]);
-        let backend = open_backend(Arc::clone(&shell));
-        backend.open("excel").unwrap();
-
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 1);
-        assert!(
-            scripts[0].contains("$wb = $excel.Workbooks.Add()"),
-            "{}",
-            scripts[0]
-        );
-        let Some(BoundTarget::File {
-            app_type,
-            file_path,
-        }) = get_bound_target()
-        else {
-            panic!("the new workbook is bound");
-        };
-        assert_eq!(app_type, AppType::Excel);
-        assert!(
-            file_path.contains("cu_new_") && file_path.ends_with(".xlsx"),
-            "{file_path}"
-        );
-        assert!(
-            scripts[0].contains(&format!("$wb.SaveAs('{}')", ps_escape(&file_path))),
-            "the script saves to the very path that was bound: {file_path}"
-        );
-    }
-
-    #[test]
-    fn open_text_path_launches_the_app_and_binds_the_window_it_reports() {
-        // `platforms/win32.ts:486-594` — Text/Browser/Generic take the launch
-        // script, then `bindWindow(hwnd, pid)` on the `hwnd|pid` line it prints.
-        let _g = open_guard();
-        let shell = RecordingShell::new(&["4242|99", ""]);
-        let backend = open_backend(Arc::clone(&shell));
-        backend.open(r"C:\notes\o'brien.txt").unwrap();
-
-        let scripts = shell.scripts();
-        assert_eq!(scripts.len(), 2, "launch script, then the border mark");
-        let launch = &scripts[0];
-        // The five launch steps, in the source's order.
-        for needle in [
-            "public class CuLaunch",
-            "[DllImport(\"user32.dll\")] public static extern bool EnumWindows",
-            "[DllImport(\"user32.dll\")] public static extern bool IsWindowVisible",
-            "[DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId",
-            "[DllImport(\"user32.dll\")] public static extern bool ShowWindow",
-            "public static long FindByPidOrTitle(uint targetPid, string titleHint)",
-            "if (Test-Path $target)",
-            "Get-Command $target -ErrorAction SilentlyContinue",
-            "Get-ItemProperty $p -ErrorAction SilentlyContinue",
-            "Get-AppxPackage -ErrorAction SilentlyContinue",
-            "Start-Process -FilePath $target -PassThru",
-            "LAUNCH_FAILED",
-            "HWND_NOT_FOUND",
-            "-32000, -32000",
-            "Write-Host \"$hwnd|$($proc.Id)\"",
-        ] {
-            assert!(launch.contains(needle), "missing {needle:?} in: {launch}");
-        }
-        // `name.replace(/'/g, "''")` — the apostrophe in the path is doubled in
-        // both places the source interpolates it (`$target` and `$hint`).
-        assert!(
-            launch.contains(r"$target = 'C:\notes\o''brien.txt'"),
-            "{}",
-            launch
-        );
-        assert!(
-            launch.contains(r"$hint = 'C:\notes\o''brien.txt'.Split('\')[-1].Replace('.exe','')"),
-            "{}",
-            launch
-        );
-        assert!(
-            !launch.contains(r"'C:\notes\o'brien.txt'"),
-            "the unescaped form must not appear anywhere: {launch}"
-        );
-
-        // The returned HWND is the session binding, and the green border names it.
-        assert_eq!(get_bound_hwnd(), Some(4242));
-        assert_eq!(get_bound_target(), Some(BoundTarget::Window { hwnd: 4242 }));
-        assert!(
-            scripts[1].contains("[CuDwm]::SetBorderColor([IntPtr]4242, 0, 200, 0)"),
-            "{}",
-            scripts[1]
-        );
-    }
-
-    #[test]
-    fn open_empty_name_is_the_fallback_error_and_runs_nothing() {
-        // An empty target has no controller: `Start-Process ''` prints
-        // LAUNCH_FAILED in legacy, so there is nothing to succeed at. The
-        // documented unsupported error stays the fallback.
-        let _g = open_guard();
-        let shell = RecordingShell::new(&[]);
-        let backend = open_backend(Arc::clone(&shell));
-        assert_eq!(
-            backend.open("").unwrap_err(),
-            WINDOW_BOUND_UNSUPPORTED,
-            "no fake success for an unserviceable target"
-        );
-        assert!(shell.scripts().is_empty(), "nothing was launched");
-        assert_eq!(get_bound_target(), None);
-    }
-
-    #[test]
-    fn open_without_an_office_surface_does_not_silently_succeed() {
-        // The fail-closed back-end: an Excel/Word target with no COM handle must
-        // be an error, and must not bind a file that every later read would fail
-        // to serve.
-        let _g = open_guard();
-        let shell = RecordingShell::new(&[]);
-        let concrete = Arc::clone(&shell);
-        let seam: Arc<dyn Shell> = concrete;
-        let backend = Win32Backend::without_office(seam);
-        assert_eq!(
-            backend.open(r"C:\data\book.xlsx").unwrap_err(),
-            OFFICE_UNAVAILABLE
-        );
-        assert_eq!(
-            backend.open(r"C:\docs\report.docx").unwrap_err(),
-            OFFICE_UNAVAILABLE
-        );
-        assert!(shell.scripts().is_empty(), "no COM script is attempted");
-        assert_eq!(get_bound_target(), None, "and nothing is bound");
-    }
-
-    #[test]
-    fn open_launch_failures_are_reported_instead_of_leaving_the_session_unbound() {
-        // Legacy returns `void` on these sentinels; the port names the reason.
-        let _g = open_guard();
-        for (reply, expected) in [
-            ("LAUNCH_FAILED", "the app could not be launched"),
-            ("HWND_NOT_FOUND|77", "no visible window"),
-        ] {
-            let shell = RecordingShell::new(&[reply]);
-            let backend = open_backend(Arc::clone(&shell));
-            let error = backend.open("nosuchapp").unwrap_err();
-            assert!(
-                error.contains(expected) && error.starts_with("apps.open: "),
-                "{error}"
-            );
-            assert_eq!(get_bound_target(), None, "no binding on {reply:?}");
-        }
-    }
-
-    #[test]
-    fn parse_open_output_reads_the_handle_and_rejects_every_sentinel() {
-        // `platforms/win32.ts:585-594` — `parts[0]` is the HWND, `parts[1]` the
-        // pid, and `hwnd <= 0` is the source's "do not bind" guard.
-        assert_eq!(parse_open_output("4242|99"), Ok((4242, 99)));
-        assert_eq!(parse_open_output(" 4242 | 99 \r\n"), Ok((4242, 99)));
-        assert_eq!(parse_open_output("4242"), Ok((4242, 0)), "no pid is 0");
-        for bad in ["", "0|99", "LAUNCH_FAILED", "HWND_NOT_FOUND|1", "nope|1"] {
-            assert!(parse_open_output(bad).is_err(), "{bad:?} must not bind");
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

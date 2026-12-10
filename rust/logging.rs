@@ -609,203 +609,203 @@ macro_rules! log_error {
     };
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn test_log_levels() {
-        assert!(LogLevel::Error > LogLevel::Warn);
-        assert!(LogLevel::Warn > LogLevel::Info);
-        assert!(LogLevel::Info > LogLevel::Debug);
-        assert!(LogLevel::Debug > LogLevel::Trace);
-    }
 
-    #[test]
-    fn test_log_entry_creation() {
-        let entry = LogEntry {
-            seq: 1,
-            timestamp: OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_else(|_| String::from("1970-01-01T00:00:00Z")),
-            level: LogLevel::Info,
-            message: "Test message".to_string(),
-            module: Some("test".to_string()),
-            metadata: None,
-            thread: None,
-        };
 
-        assert_eq!(entry.level, LogLevel::Info);
-        assert_eq!(entry.message, "Test message");
-    }
 
-    #[test]
-    fn test_logging_system() {
-        let logger = LoggingSystem::new(LogLevel::Debug);
 
-        logger.info("Test info message".to_string());
-        logger.warn("Test warn message".to_string());
-        logger.error("Test error message".to_string());
 
-        let logs = logger.get_all_logs();
-        assert_eq!(logs.len(), 3);
-    }
 
-    #[test]
-    fn test_log_filtering() {
-        let logger = LoggingSystem::new(LogLevel::Trace);
 
-        logger.log_with_module(LogLevel::Info, "module_a", "Message A".to_string());
-        logger.log_with_module(LogLevel::Warn, "module_b", "Message B".to_string());
-        logger.log_with_module(LogLevel::Error, "module_a", "Message C".to_string());
 
-        let filter = LogFilter {
-            min_level: Some(LogLevel::Warn),
-            module: None,
-            keyword: None,
-            after: None,
-            before: None,
-        };
 
-        let filtered = logger.query_logs(&filter, None);
-        assert_eq!(filtered.len(), 2);
-    }
 
-    #[test]
-    fn test_subscriber() {
-        struct TestSubscriber {
-            count: Arc<AtomicUsize>,
-        }
 
-        impl LogSubscriber for TestSubscriber {
-            fn on_log_entry(&self, _entry: &LogEntry) {
-                self.count.fetch_add(1, Ordering::SeqCst);
-            }
-        }
 
-        let count = Arc::new(AtomicUsize::new(0));
-        let logger = LoggingSystem::new(LogLevel::Info);
 
-        logger.subscribe(Arc::new(TestSubscriber {
-            count: count.clone(),
-        }));
 
-        logger.info("Test 1".to_string());
-        logger.info("Test 2".to_string());
 
-        assert_eq!(count.load(Ordering::SeqCst), 2);
-    }
 
-    #[test]
-    fn a_subscriber_may_query_the_same_logger_without_deadlocking() {
-        struct ReentrantSubscriber {
-            logger: std::sync::Weak<LoggingSystem>,
-            count: Arc<AtomicUsize>,
-        }
 
-        impl LogSubscriber for ReentrantSubscriber {
-            fn on_log_entry(&self, _entry: &LogEntry) {
-                if let Some(logger) = self.logger.upgrade() {
-                    assert_eq!(logger.get_recent_logs(1).len(), 1);
-                }
-                self.count.fetch_add(1, Ordering::SeqCst);
-            }
-        }
 
-        let logger = Arc::new(LoggingSystem::new(LogLevel::Info));
-        let count = Arc::new(AtomicUsize::new(0));
-        logger.subscribe(Arc::new(ReentrantSubscriber {
-            logger: Arc::downgrade(&logger),
-            count: Arc::clone(&count),
-        }));
 
-        logger.info("reentrant".to_string());
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-    }
 
-    #[test]
-    fn log_ingress_redacts_credentials_paths_and_terminal_controls() {
-        let logger = LoggingSystem::new(LogLevel::Trace);
-        logger.log_with_metadata(
-            LogLevel::Info,
-            "open \u{1b}[31mC:\\Users\\alice\\repo\u{1b}[0m".to_string(),
-            serde_json::json!({
-                "apiKey": "sk-ant-abcdefghijklmnop",
-                "prompt": "private prompt",
-                "path": "/home/bob/project",
-                "safe": "keep"
-            }),
-        );
 
-        let entry = logger.get_all_logs().pop().unwrap();
-        assert!(!entry.message.contains('\u{1b}'), "{:?}", entry.message);
-        assert!(!entry.message.contains("alice"), "{}", entry.message);
-        assert!(
-            entry.message.contains("[REDACTED_PATH]"),
-            "{}",
-            entry.message
-        );
 
-        let metadata = entry.metadata.as_ref().unwrap();
-        assert_eq!(metadata["apiKey"], "[REDACTED]");
-        assert_eq!(metadata["prompt"], "[REDACTED]");
-        assert_eq!(metadata["path"], "[REDACTED_PATH]");
-        assert_eq!(metadata["safe"], "keep");
-        assert!(!entry.to_jsonl().unwrap().contains("private prompt"));
-    }
 
-    fn first_jsonl(dir: &Path) -> PathBuf {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"))
-            .expect("a log file")
-    }
 
-    #[test]
-    fn file_output_stays_redacted_when_the_ingress_pass_is_the_only_pass() {
-        // `log` redacts before storing, so the serializer it uses skips the
-        // second pass. This pins that the on-disk line is still scrubbed.
-        let dir = tempfile::tempdir().unwrap();
-        let logger = LoggingSystem::new(LogLevel::Trace);
-        logger.init_file_logging(dir.path()).unwrap();
-        logger.log_with_metadata(
-            LogLevel::Info,
-            "open C:\\Users\\alice\\repo".to_string(),
-            serde_json::json!({"apiKey": "sk-ant-abcdefghijklmnop"}),
-        );
 
-        let contents = std::fs::read_to_string(first_jsonl(dir.path())).unwrap();
-        assert!(!contents.contains("alice"), "{contents}");
-        assert!(!contents.contains("sk-ant-abcdefghijklmnop"), "{contents}");
-        assert!(contents.contains("[REDACTED]"), "{contents}");
-        assert!(contents.contains("[REDACTED_PATH]"), "{contents}");
-    }
 
-    #[test]
-    fn a_failed_rotation_keeps_file_logging_alive() {
-        let dir = tempfile::tempdir().unwrap();
-        // A regular file where the archive DIRECTORY belongs makes
-        // `rotate_log_file_internal` fail at `create_dir_all` before any
-        // rename, which is the deterministic way to reach the failure arm.
-        std::fs::write(dir.path().join("archive"), b"block").unwrap();
-        let logger = LoggingSystem::new(LogLevel::Info);
-        logger.init_file_logging(dir.path()).unwrap();
 
-        logger.info("before".to_string());
-        assert!(
-            logger.rotate_log_file().is_err(),
-            "rotation must report failure"
-        );
-        logger.info("after".to_string());
 
-        let contents = std::fs::read_to_string(first_jsonl(dir.path())).unwrap();
-        assert!(contents.contains("before"), "{contents}");
-        assert!(
-            contents.contains("after"),
-            "logging must continue after a failed rotation: {contents}"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

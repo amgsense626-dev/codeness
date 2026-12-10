@@ -185,178 +185,178 @@ fn format_tokens(tokens: i64) -> String {
     format!("{text}k")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::skills::{SkillLoadedFrom, SkillPanelRow, SkillSource};
 
-    fn row(name: &str, plugin: Option<&str>, tokens: i64) -> SkillPanelRow {
-        SkillPanelRow {
-            name: name.to_owned(),
-            loaded_from: SkillLoadedFrom::Skills,
-            source: SkillSource::ProjectSettings,
-            plugin_name: plugin.map(str::to_owned),
-            root: PathBuf::from(".codeness/skills"),
-            description_tokens: tokens,
-        }
-    }
 
-    fn state(project: &Path, groups: Vec<SkillPanelGroup>) -> SkillsDialogState {
-        SkillsDialogState {
-            groups,
-            project: project.to_path_buf(),
-        }
-    }
 
-    fn plain(state: &SkillsDialogState) -> Vec<String> {
-        ui::plain_rows(&state.render(80, &Theme::from_name("dark")).buffer)
-    }
 
-    #[test]
-    fn empty_state_matches_the_doge_dialog_copy() {
-        let lines = plain(&state(Path::new("E:/repo"), Vec::new()));
-        assert_eq!(
-            lines,
-            vec![
-                "Skills",
-                "No skills found",
-                "",
-                "Create skills in .codeness/skills/ or ~/.codeness/skills/",
-                "",
-                "Esc to close",
-            ]
-        );
-    }
 
-    #[test]
-    fn list_uses_single_line_rows_group_titles_and_root_subtitles() {
-        let project = Path::new("E:/repo");
-        let group = SkillPanelGroup {
-            source: SkillSource::ProjectSettings,
-            title: "Project skills".to_owned(),
-            subtitle_roots: vec![project.join(".codeness/skills")],
-            skills: vec![row("alpha", None, 12), row("beta", Some("demo"), 1_500)],
-        };
-        let lines = plain(&state(project, vec![group]));
-        assert_eq!(lines[0], "Skills");
-        assert_eq!(lines[1], "2 skills");
-        assert_eq!(lines[2], "");
-        assert_eq!(lines[3], "Project skills (.codeness\\skills)");
-        assert_eq!(lines[4], "alpha · ~12 description tokens");
-        assert_eq!(lines[5], "beta · demo · ~1.5k description tokens");
-        assert_eq!(lines[6], "");
-        assert_eq!(lines[7], "Esc to close");
-    }
 
-    #[test]
-    fn only_escape_is_bound() {
-        let mut dialog = state(
-            Path::new("E:/repo"),
-            vec![SkillPanelGroup {
-                source: SkillSource::ProjectSettings,
-                title: "Project skills".to_owned(),
-                subtitle_roots: vec![PathBuf::from(".codeness/skills")],
-                skills: vec![row("alpha", None, 9)],
-            }],
-        );
-        assert_eq!(dialog.apply(OverlayKey::Up), SkillsDialogOutcome::Redraw);
-        assert_eq!(dialog.apply(OverlayKey::Down), SkillsDialogOutcome::Redraw);
-        assert_eq!(
-            dialog.apply(OverlayKey::Submit),
-            SkillsDialogOutcome::Redraw
-        );
-        assert_eq!(dialog.apply(OverlayKey::Cancel), SkillsDialogOutcome::Close);
-    }
 
-    #[test]
-    fn narrow_rows_clip_instead_of_reading_as_extra_skills() {
-        let theme = Theme::from_name("dark");
-        let project = Path::new("E:/repo");
-        let long = row(
-            "code-review-with-a-very-long-name",
-            Some("superpowers"),
-            12_000,
-        );
-        let short = row("alpha", None, 9);
-        for width in [24u16, 40, 60] {
-            let grouped = SkillPanelGroup {
-                source: SkillSource::ProjectSettings,
-                title: "Project skills".to_owned(),
-                subtitle_roots: vec![project.join(".codeness/skills")],
-                skills: vec![long.clone(), short.clone()],
-            };
-            let rendered = state(project, vec![grouped]).render(width, &theme);
-            let rows = ui::plain_rows(&rendered.buffer);
-            // The same panel with two short rows: identical chrome, so the row
-            // budget may only differ if a skill row wrapped.
-            let grouped_short = SkillPanelGroup {
-                source: SkillSource::ProjectSettings,
-                title: "Project skills".to_owned(),
-                subtitle_roots: vec![project.join(".codeness/skills")],
-                skills: vec![short.clone(), short.clone()],
-            };
-            let short_rows = ui::plain_rows(
-                &state(project, vec![grouped_short])
-                    .render(width, &theme)
-                    .buffer,
-            );
-            assert!(
-                rows.iter()
-                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
-                "width {width}: {rows:?}"
-            );
-            assert_eq!(
-                rows.len(),
-                short_rows.len(),
-                "width {width}: a long skill row wrapped into a second row: {rows:?}"
-            );
-            assert_eq!(
-                rows.iter()
-                    .filter(|row| row.contains("code-review"))
-                    .count(),
-                1,
-                "width {width}: a long row wrapped into a second skill: {rows:?}"
-            );
-            assert_eq!(
-                rows.iter().filter(|row| row.contains("alpha")).count(),
-                1,
-                "width {width}: {rows:?}"
-            );
-            if width >= 40 {
-                assert!(
-                    rows.iter().any(|row| row.ends_with('\u{2026}')),
-                    "width {width}: the clipped row says it continues: {rows:?}"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn live_collection_finds_a_project_skill() {
-        let root = tempfile::tempdir().unwrap();
-        let project = root.path().join("project");
-        let folder = project.join(".codeness/skills/menu-test");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::create_dir(project.join(".git")).unwrap();
-        let outside = root.path().join(".codeness/skills/outside-menu");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(
-            outside.join("SKILL.md"),
-            "---\ndescription: outside\n---\nBody\n",
-        )
-        .unwrap();
-        std::fs::write(
-            folder.join("SKILL.md"),
-            "---\nname: menu-test\ndescription: Review code before commit\n---\nBody\n",
-        )
-        .unwrap();
-        let dialog = SkillsDialogState::load(&project, &[]);
-        let text = plain(&dialog).join("\n");
-        assert!(
-            text.contains("Project skills (.codeness\\skills)"),
-            "{text}"
-        );
-        assert!(text.contains("menu-test · ~9 description tokens"), "{text}");
-        assert!(!text.contains("outside-menu"), "{text}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

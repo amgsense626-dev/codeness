@@ -1851,3670 +1851,3670 @@ pub fn definitions() -> Vec<super::ToolDefinition> {
     ]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::canonical_fixture_dir;
-    use crate::tools::{LocalTools, ToolCall};
-    use serde_json::json;
-    use std::sync::{Arc, Mutex};
-
-    /// An SDK `initialize` that registered a `WorktreeCreate` callback makes
-    /// the configured runner report a hook (`hasWorktreeCreateHook`'s
-    /// `getRegisteredHooks()` leg, `hooks.ts:4913-4919`) and carry the callback.
-    #[test]
-    fn a_registered_sdk_callback_reaches_the_configured_worktree_runner() {
-        let _guard = crate::hooks::lock_session_hooks_store();
-        crate::hooks::clear_registered_worktree_callbacks();
-        let dir = tempfile::tempdir().unwrap();
-        assert!(
-            configured_worktree_hooks_for("s", dir.path())
-                .worktree_create_callback()
-                .is_none()
-        );
-        crate::hooks::register_worktree_hook_callbacks(
-            Some(Arc::new(|_input: &Value| -> Result<Value> {
-                Ok(json!({"hookSpecificOutput": {
-                    "hookEventName": "WorktreeCreate",
-                    "worktreePath": "/w/sdk"
-                }}))
-            })),
-            Some(Arc::new(|_input: &Value| -> Result<()> { Ok(()) })),
-        );
-        let runner = configured_worktree_hooks_for("s", dir.path());
-        crate::hooks::clear_registered_worktree_callbacks();
-        assert!(has_worktree_create_hook(Some(&runner)));
-        assert!(runner.worktree_remove_callback().is_some());
-        let mut failures = Vec::new();
-        assert_eq!(
-            first_worktree_path_from_callback(&runner, &json!({}), &mut failures),
-            Some(PathBuf::from("/w/sdk"))
-        );
-        assert!(failures.is_empty());
-    }
-
-    /// Legacy's captured wire text for one tool, read out of
-    /// `tests/golden/tool_descriptions_legacy.txt` at *test* time.
-    ///
-    /// This exists so the description assertions below can be retargeted to the
-    /// capture instead of to the constants they would otherwise repeat. Asserting
-    /// `definition.description == ENTER_WORKTREE_DESCRIPTION` proves nothing about
-    /// legacy; asserting it equals the golden row keeps the golden as the spec. The
-    /// row format is documented in that file's header:
-    /// `NAME<TAB>utf8_bytes<TAB>JSON-quoted description`.
-    fn legacy_wire_text(name: &str) -> String {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/tool_descriptions_legacy.txt");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("cannot read the golden capture: {error}"));
-        for line in text.lines() {
-            let line = line.trim_end_matches('\r');
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut fields = line.splitn(3, '\t');
-            if fields.next() != Some(name) {
-                continue;
-            }
-            let bytes: usize = fields
-                .next()
-                .unwrap_or_else(|| panic!("golden row {name} has no byte count"))
-                .parse()
-                .expect("golden byte count is not a number");
-            let quoted = fields
-                .next()
-                .unwrap_or_else(|| panic!("golden row {name} has no description"));
-            let description: String = serde_json::from_str(quoted)
-                .unwrap_or_else(|error| panic!("golden row {name}: bad JSON ({error})"));
-            assert_eq!(
-                description.as_bytes().len(),
-                bytes,
-                "golden row {name} is truncated or re-encoded"
-            );
-            return description;
-        }
-        panic!("golden capture has no row for {name}");
-    }
-
-    /// Strip the Windows verbatim prefix for display without resolving filesystem aliases.
-    fn plain(path: &Path) -> PathBuf {
-        display_path(path)
-    }
-
-    /// The workspace's canonical root in display form.
-    fn root_of(workspace: &Workspace) -> PathBuf {
-        plain(workspace.root())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn fixture_directory_identity_distinguishes_siblings_and_invalid_paths() {
-        use std::os::windows::process::CommandExt;
-
-        let scratch = crate::test_support::tempdir();
-        let root = scratch.path();
-        let name = "directory with spaces";
-        let target = root.join(name);
-        let sibling = root.join("other directory");
-        let file = root.join("ordinary-file");
-        fs::create_dir(&target).unwrap();
-        fs::create_dir(&sibling).unwrap();
-        fs::write(&file, b"not a directory").unwrap();
-        let link = Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/J", "junction", name])
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(link.status.success(), "mklink /J: {link:?}");
-        let short = Command::new("cmd.exe")
-            .args(["/d", "/c"])
-            .raw_arg(r#"for %I in ("directory with spaces") do @echo %~snxI"#)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(short.status.success(), "short name: {short:?}");
-        // cmd returns the long leaf unchanged on volumes without 8.3 aliases.
-        let leaf = std::str::from_utf8(&short.stdout).unwrap().trim();
-        let expected = target.canonicalize().unwrap();
-        assert_eq!(canonical_fixture_dir(&root.join(leaf)).unwrap(), expected);
-        assert_eq!(
-            canonical_fixture_dir(&root.join("junction")).unwrap(),
-            expected
-        );
-        assert_ne!(canonical_fixture_dir(&sibling).unwrap(), expected);
-        assert!(canonical_fixture_dir(&root.join("missing")).is_err());
-        assert!(canonical_fixture_dir(&file).is_err());
-    }
-
-    /// `git init` a throwaway repository with one commit.
-    ///
-    /// The path is canonicalized once and stripped, because Windows
-    /// `GetTempPath` hands tempfile an 8.3 short name (`ADMINI~1`) while
-    /// `Path::canonicalize` hands back the long form — comparing the two would
-    /// fail for reasons that have nothing to do with the worktree code. After
-    /// this, `canonicalize` is idempotent and every path in the test agrees.
-    fn repository() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = display_path(&dir.path().canonicalize().unwrap());
-        let run = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(&path)
-                .output()
-                .expect("git must be on PATH (use the portable MinGit)");
-            assert!(
-                output.status.success(),
-                "{args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        run(&["init", "-b", "main"]);
-        run(&["config", "user.email", "t@example.invalid"]);
-        run(&["config", "user.name", "Test"]);
-        fs::write(path.join("tracked.txt"), "base\n").unwrap();
-        run(&["add", "tracked.txt"]);
-        run(&["commit", "-m", "initial"]);
-        assert!(!path.to_string_lossy().starts_with(r"\\?\"), "{path:?}");
-        (dir, path)
-    }
-
-    #[test]
-    fn slug_validation_matches_the_legacy_regex_and_errors() {
-        assert!(validate_worktree_slug("feature").is_ok());
-        assert!(validate_worktree_slug("a.b_c-d").is_ok());
-        assert!(validate_worktree_slug("asm/feature-1").is_ok());
-        assert_eq!(
-            validate_worktree_slug(&"x".repeat(65))
-                .unwrap_err()
-                .to_string(),
-            "Invalid worktree name: must be 64 characters or fewer (got 65)"
-        );
-        assert_eq!(
-            validate_worktree_slug("a/../b").unwrap_err().to_string(),
-            "Invalid worktree name \"a/../b\": must not contain \".\" or \"..\" path segments"
-        );
-        assert_eq!(
-            validate_worktree_slug("bad name").unwrap_err().to_string(),
-            "Invalid worktree name \"bad name\": each \"/\"-separated segment must be non-empty and contain only letters, digits, dots, underscores, and dashes"
-        );
-        assert!(validate_worktree_slug("a//b").is_err(), "empty segment");
-        assert!(validate_worktree_slug("/a").is_err(), "leading slash");
-        assert!(validate_worktree_slug("a:evil").is_err(), "drive separator");
-    }
-
-    #[test]
-    fn flattening_and_paths_follow_legacy() {
-        assert_eq!(flatten_slug("asm/feature"), "asm+feature");
-        assert_eq!(worktree_branch_name("asm/feature"), "worktree-asm+feature");
-        assert_eq!(
-            worktree_path_for(Path::new("/repo"), "a/b"),
-            PathBuf::from("/repo/.claude/worktrees/a+b")
-        );
-    }
-
-    #[test]
-    fn create_worktree_adds_a_branch_at_head_and_resumes() {
-        let (_dir, repo) = repository();
-        let (path, branch, head, existed) = create_worktree(&repo, "feat").unwrap();
-        assert!(!existed);
-        assert_eq!(branch, "worktree-feat");
-        assert_eq!(
-            path,
-            plain(&repo).join(".claude").join("worktrees").join("feat")
-        );
-        assert!(!path.to_string_lossy().starts_with(r"\\?\"), "{path:?}");
-        assert!(path.join("tracked.txt").is_file());
-        assert!(head.is_some(), "HEAD must be recorded for the clean check");
-        let (path2, _, _, existed2) = create_worktree(&repo, "feat").unwrap();
-        assert!(existed2, "a second call resumes the same worktree");
-        assert_eq!(path2, path);
-        assert!(create_worktree(&repo, "bad name").is_err());
-    }
-
-    #[test]
-    fn create_worktree_reclaims_an_empty_leftover_but_never_foreign_content() {
-        let (_dir, repo) = repository();
-        let worktrees = plain(&repo).join(".claude").join("worktrees");
-        let leftover = worktrees.join("leftover");
-        fs::create_dir_all(&leftover).unwrap();
-        let (path, _, head, existed) = create_worktree(&repo, "leftover").unwrap();
-        assert!(!existed);
-        assert!(head.is_some());
-        assert_eq!(path, leftover);
-        assert!(path.join(".git").exists());
-
-        let foreign = worktrees.join("foreign");
-        fs::create_dir_all(&foreign).unwrap();
-        fs::write(foreign.join("keep.txt"), "user data\n").unwrap();
-        let error = create_worktree(&repo, "foreign").unwrap_err().to_string();
-        assert!(
-            error.contains("already exists and is not a git worktree"),
-            "{error}"
-        );
-        assert!(
-            foreign.join("keep.txt").is_file(),
-            "a non-empty directory must never be deleted"
-        );
-    }
-
-    #[test]
-    fn create_worktree_refuses_a_damaged_git_marker() {
-        let (_dir, repo) = repository();
-        let path = plain(&repo)
-            .join(".claude")
-            .join("worktrees")
-            .join("damaged");
-        fs::create_dir_all(&path).unwrap();
-        fs::write(path.join(".git"), "gitdir: C:\\missing\\nowhere\n").unwrap();
-        let error = create_worktree(&repo, "damaged").unwrap_err().to_string();
-        assert!(error.contains("not a usable git worktree"), "{error}");
-        assert!(
-            path.join(".git").is_file(),
-            "the damaged marker is left alone"
-        );
-    }
-
-    #[test]
-    fn a_slug_that_looks_like_an_option_is_still_a_plain_worktree() {
-        let (_dir, repo) = repository();
-        let (path, branch, _, existed) = create_worktree(&repo, "-rf").unwrap();
-        assert!(!existed);
-        assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("-rf"));
-        assert_eq!(branch, "worktree--rf");
-        assert!(path.join(".git").exists());
-        // `--` in add and remove keeps the value out of option parsing.
-        remove_worktree(&plain(&repo), &path, true).unwrap();
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn count_worktree_changes_treats_a_non_sha_baseline_as_unknown() {
-        let (_dir, repo) = repository();
-        let (path, _, _, _) = create_worktree(&repo, "baseline").unwrap();
-        assert_eq!(count_worktree_changes(&path, Some("--all")).unwrap(), None);
-        assert_eq!(count_worktree_changes(&path, Some("abc")).unwrap(), None);
-        let head = rev_parse_head(&path).expect("fresh worktree has HEAD");
-        assert!(
-            count_worktree_changes(&path, Some(&head))
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn lock_contention_is_detected_but_real_failures_are_not_retried() {
-        assert!(is_transient_git_lock(
-            "fatal: Unable to create 'C:/repo/.git/index.lock': File exists."
-        ));
-        assert!(is_transient_git_lock(
-            "fatal: Another git process seems to be running in this repository"
-        ));
-        assert!(is_transient_git_lock("error: could not lock config file"));
-        assert!(!is_transient_git_lock(
-            "fatal: 'C:/repo/x' is not a working tree"
-        ));
-    }
-
-    #[test]
-    fn concurrent_worktree_creation_in_one_repository_both_succeed() {
-        let (_dir, repo) = repository();
-        let first_repo = repo.clone();
-        let second_repo = repo.clone();
-        let first = std::thread::spawn(move || create_worktree(&first_repo, "concurrent-a"));
-        let second = std::thread::spawn(move || create_worktree(&second_repo, "concurrent-b"));
-        let first = first.join().unwrap().unwrap();
-        let second = second.join().unwrap().unwrap();
-        assert!(first.0.join(".git").exists(), "{:?}", first.0);
-        assert!(second.0.join(".git").exists(), "{:?}", second.0);
-        assert_ne!(first.1, second.1);
-        remove_worktree(&plain(&repo), &first.0, true).unwrap();
-        remove_worktree(&plain(&repo), &second.0, true).unwrap();
-    }
-
-    #[test]
-    fn exit_remove_cleans_a_stale_registration_whose_directory_vanished() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter(&mut workspace, &mut session, &json!({"name": "stale"}), "x").unwrap();
-        let worktree_path = PathBuf::from(session.clone().unwrap().worktree_path.clone());
-        fs::remove_dir_all(&worktree_path).unwrap();
-        assert!(!worktree_path.exists());
-
-        let message = exit(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-        )
-        .unwrap();
-        assert!(message.contains("Exited and removed worktree"), "{message}");
-        assert!(session.is_none());
-
-        let listed = Command::new("git")
-            .args(["branch", "--list"])
-            .current_dir(plain(&repo))
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&listed.stdout);
-        assert!(
-            !text.contains("worktree-stale"),
-            "the stale branch registration must be pruned: {text}"
-        );
-    }
-
-    #[test]
-    fn exit_remove_refuses_a_forged_path_outside_the_managed_roots() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let outside = crate::test_support::tempdir();
-        let victim = outside.path().join("victim");
-        fs::create_dir_all(&victim).unwrap();
-        fs::write(victim.join("keep.txt"), "keep\n").unwrap();
-
-        let mut session = Some(WorktreeSession {
-            original_cwd: plain(&repo).to_string_lossy().into_owned(),
-            worktree_path: victim.to_string_lossy().into_owned(),
-            worktree_name: "forged".to_owned(),
-            worktree_branch: Some("worktree-forged".to_owned()),
-            original_branch: None,
-            original_head_commit: None,
-            repository: plain(&repo).to_string_lossy().into_owned(),
-            tmux_session_name: None,
-            hook_based: false,
-            session_id: None,
-        });
-        let error = exit(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("Refusing to remove worktree outside"),
-            "{error}"
-        );
-        assert!(victim.join("keep.txt").is_file());
-        assert!(session.is_some(), "a refused removal keeps the session");
-    }
-
-    #[test]
-    fn exit_remove_never_deletes_a_branch_it_did_not_derive() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter(
-            &mut workspace,
-            &mut session,
-            &json!({"name": "branchguard"}),
-            "x",
-        )
-        .unwrap();
-        session.as_mut().unwrap().worktree_branch = Some("main".to_owned());
-        let worktree_path = PathBuf::from(session.clone().unwrap().worktree_path.clone());
-
-        exit(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-        )
-        .unwrap();
-        assert!(!worktree_path.exists());
-
-        let listed = Command::new("git")
-            .args(["branch", "--list"])
-            .current_dir(plain(&repo))
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&listed.stdout);
-        assert!(
-            text.contains("main"),
-            "a forged record must not delete main: {text}"
-        );
-    }
-
-    #[test]
-    fn enter_switches_root_and_reports_the_legacy_message() {
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        let message = enter(
-            &mut workspace,
-            &mut session,
-            &json!({"name": "mywork"}),
-            "generated-slug",
-        )
-        .unwrap();
-        let record = session.clone().expect("session recorded");
-        assert_eq!(
-            plain(workspace.root()),
-            PathBuf::from(&record.worktree_path)
-        );
-        assert_eq!(
-            message,
-            format!(
-                "Created worktree at {} on branch worktree-mywork. The session is now working in the worktree. Use ExitWorktree to leave mid-session, or exit the session to be prompted.",
-                record.worktree_path
-            )
-        );
-        assert_eq!(record.original_cwd, plain(&repo).to_string_lossy());
-        assert_eq!(record.worktree_name, "mywork");
-        assert!(record.original_head_commit.is_some());
-        assert_eq!(record.repository, plain(&repo).to_string_lossy());
-        let error = enter(&mut workspace, &mut session, &json!({}), "x").unwrap_err();
-        assert_eq!(error.to_string(), "Already in a worktree session");
-    }
-
-    #[test]
-    fn enter_without_a_name_uses_the_fallback_slug() {
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter(
-            &mut workspace,
-            &mut session,
-            &json!({}),
-            "gleaming-brewing-comet",
-        )
-        .unwrap();
-        assert_eq!(session.unwrap().worktree_name, "gleaming-brewing-comet");
-    }
-
-    #[test]
-    fn enter_rejects_an_invalid_name_before_any_side_effect() {
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        let error = enter(
-            &mut workspace,
-            &mut session,
-            &json!({"name": "a/../b"}),
-            "x",
-        )
-        .unwrap_err();
-        assert!(
-            error.to_string().starts_with("Invalid worktree name "),
-            "{error}"
-        );
-        assert!(session.is_none());
-        assert!(
-            !plain(&repo)
-                .join(".claude")
-                .join("worktrees")
-                .join("a+..+b")
-                .exists()
-        );
-        assert_eq!(plain(workspace.root()), plain(&repo));
-    }
-
-    #[test]
-    fn enter_outside_a_repository_reports_the_legacy_error() {
-        let dir = crate::test_support::tempdir();
-        let inside = dir.path().join("not-a-repo");
-        fs::create_dir_all(&inside).unwrap();
-        // The fixture's whole premise is "outside every repository", so the root
-        // must be chosen to guarantee it; a silent skip here would hide the day
-        // the root drifts inside one (`test_support` fails loudly instead).
-        assert!(
-            find_git_root(&inside).is_none(),
-            "the test root {} must be outside every repository for this fixture to mean anything",
-            inside.display()
-        );
-        let mut workspace = Workspace::new(&inside, &[]).unwrap();
-        let mut session = None;
-        // The test-local `enter` passes `None` for the hook runner, i.e.
-        // `hasWorktreeCreateHook() === false`, so this assertion describes the
-        // port's git arm and not whatever this host has in
-        // `~/.codeness/settings.json`.
-        let error = enter(&mut workspace, &mut session, &json!({}), "x").unwrap_err();
-        let text = error.to_string();
-        assert_eq!(
-            text,
-            "Cannot create a worktree: not in a git repository and no WorktreeCreate hooks are configured. Configure WorktreeCreate/WorktreeRemove hooks in settings.json to use worktree isolation with other VCS systems."
-        );
-        assert!(session.is_none());
-    }
-
-    #[test]
-    fn exit_without_a_session_is_a_refused_no_op() {
-        // `ExitWorktree` chdirs on its success paths; hold the process cwd for
-        // this test even when this arm refuses before the chdir.
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        let error = exit(&mut workspace, &mut session, &json!({"action": "keep"})).unwrap_err();
-        let text = error.to_string();
-        assert!(
-            text.starts_with("No-op: there is no active EnterWorktree session to exit."),
-            "{text}"
-        );
-        assert!(text.ends_with("No filesystem changes were made."));
-        assert_eq!(plain(workspace.root()), plain(&repo));
-    }
-
-    #[test]
-    fn exit_keep_leaves_the_worktree_and_restores_the_root() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter(&mut workspace, &mut session, &json!({"name": "kept"}), "x").unwrap();
-        let worktree_path = session.clone().unwrap().worktree_path.clone();
-        let message = exit(&mut workspace, &mut session, &json!({"action": "keep"})).unwrap();
-        assert!(session.is_none(), "exiting clears the session");
-        assert_eq!(root_of(&workspace), repo);
-        assert!(Path::new(&worktree_path).is_dir(), "keep must not delete");
-        assert_eq!(
-            message,
-            format!(
-                "Exited worktree. Your work is preserved at {worktree_path} on branch worktree-kept. Session is now back in {}.",
-                plain(&repo).to_string_lossy()
-            )
-        );
-        // EnterWorktree can run again after an exit (legacy's documented behaviour).
-        enter(&mut workspace, &mut session, &json!({"name": "kept"}), "x").unwrap();
-        assert!(session.is_some());
-    }
-
-    #[test]
-    fn exit_remove_of_a_clean_worktree_deletes_it() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter(&mut workspace, &mut session, &json!({"name": "clean"}), "x").unwrap();
-        let worktree_path = PathBuf::from(session.clone().unwrap().worktree_path.clone());
-        let original_cwd = session.clone().unwrap().original_cwd.clone();
-        let message = exit(&mut workspace, &mut session, &json!({"action": "remove"})).unwrap();
-        assert!(!worktree_path.exists(), "{worktree_path:?} still there");
-        assert_eq!(plain(workspace.root()), plain(&repo));
-        assert!(session.is_none());
-        assert_eq!(
-            message,
-            format!(
-                "Exited and removed worktree at {}. Session is now back in {original_cwd}.",
-                worktree_path.to_string_lossy()
-            )
-        );
-        // The branch it created is gone with the worktree registration.
-        let listed = Command::new("git")
-            .args(["worktree", "list", "--porcelain"])
-            .current_dir(plain(&repo))
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&listed.stdout).into_owned();
-        assert!(
-            !text.contains(&worktree_path.to_string_lossy().into_owned()),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn exit_remove_refuses_dirty_work_without_discard() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter(&mut workspace, &mut session, &json!({"name": "dirty"}), "x").unwrap();
-        let worktree_path = PathBuf::from(session.clone().unwrap().worktree_path.clone());
-        fs::write(worktree_path.join("untracked.txt"), "work\n").unwrap();
-        let error = exit(&mut workspace, &mut session, &json!({"action": "remove"}))
-            .unwrap_err()
-            .to_string();
-        // Legacy appends "on <branch>" only to the commit count; uncommitted
-        // files carry no branch suffix.
-        assert_eq!(
-            error,
-            "Worktree has 1 uncommitted file. Removing will discard this work permanently. Confirm with the user, then re-invoke with discard_changes: true — or use action: \"keep\" to preserve the worktree."
-        );
-        assert!(session.is_some(), "a refusal must keep the session");
-        assert_eq!(plain(workspace.root()), worktree_path.as_path());
-        assert!(worktree_path.exists());
-        let message = exit(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-        )
-        .unwrap();
-        assert!(
-            message.contains("Discarded 1 uncommitted file."),
-            "{message}"
-        );
-        assert!(!worktree_path.exists());
-        assert_eq!(plain(workspace.root()), plain(&repo));
-    }
-
-    #[test]
-    fn unmerged_commits_are_counted_and_pluralised() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter(&mut workspace, &mut session, &json!({"name": "ahead"}), "x").unwrap();
-        let worktree_path = PathBuf::from(session.clone().unwrap().worktree_path.clone());
-        let commit = |path: &Path, name: &str| {
-            fs::write(path.join(name), format!("{name}\n")).unwrap();
-            for args in [vec!["add", "-A"], vec!["commit", "-m", name]] {
-                let output = Command::new("git")
-                    .args(&args)
-                    .current_dir(path)
-                    .output()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "{args:?}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-        };
-        commit(&worktree_path, "one.txt");
-        commit(&worktree_path, "two.txt");
-        let counted = count_worktree_changes(
-            &worktree_path,
-            session.clone().unwrap().original_head_commit.as_deref(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(counted, (0, 2));
-        let error = exit(&mut workspace, &mut session, &json!({"action": "remove"}))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.starts_with("Worktree has 2 commits on worktree-ahead."),
-            "{error}"
-        );
-        assert!(error.contains("Removing will discard this work permanently."));
-        let message = exit(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-        )
-        .unwrap();
-        assert!(message.contains("Discarded 2 commits."), "{message}");
-    }
-
-    #[test]
-    fn unknown_state_fails_closed_but_keep_still_works() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter(
-            &mut workspace,
-            &mut session,
-            &json!({"name": "nobaseline"}),
-            "x",
-        )
-        .unwrap();
-        // The hook-based-VCS case: git is visible but there is no baseline.
-        session.as_mut().unwrap().original_head_commit = None;
-        let error = exit(&mut workspace, &mut session, &json!({"action": "remove"}))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.starts_with("Could not verify worktree state at "),
-            "{error}"
-        );
-        assert!(error.contains("Refusing to remove without explicit confirmation."));
-        let keep = exit(&mut workspace, &mut session, &json!({"action": "keep"})).unwrap();
-        assert!(keep.starts_with("Exited worktree."), "{keep}");
-        assert!(session.is_none());
-    }
-
-    #[test]
-    fn input_validation_is_strict() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        let error = exit(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "keep", "extra": 1}),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("must contain only action, discard_changes"),
-            "{error}"
-        );
-        assert!(
-            exit(&mut workspace, &mut session, &json!({})).is_err(),
-            "action required"
-        );
-        let error = enter(&mut workspace, &mut session, &json!({"nope": 1}), "x").unwrap_err();
-        assert!(
-            error.to_string().contains("must contain only name"),
-            "{error}"
-        );
-        assert!(session.is_none());
-    }
-
-    #[test]
-    fn definitions_keep_the_legacy_schemas() {
-        let definitions = definitions();
-        assert_eq!(definitions.len(), 2);
-        assert_eq!(definitions[0].name, "EnterWorktree");
-        assert_eq!(
-            definitions[0].description,
-            // Was the 91-byte `description()`-getter abbreviation. Retargeted to
-            // legacy's captured `prompt()` text (1337 bytes) — read from the golden,
-            // NOT from ENTER_WORKTREE_DESCRIPTION, so the capture stays the thing
-            // under test instead of the constant restating itself.
-            legacy_wire_text("EnterWorktree"),
-            "EnterWorktree must advertise legacy's wire prompt byte-for-byte"
-        );
-        let enter = &definitions[0].input_schema;
-        assert_eq!(enter["properties"]["name"]["type"], "string");
-        assert_eq!(enter["additionalProperties"], false);
-        assert!(
-            enter.get("required").is_none(),
-            "legacy omits `required` entirely when every property is optional              (`zodToJsonSchema`); writing `[]` changes the contract"
-        );
-        let exit = &definitions[1].input_schema;
-        assert_eq!(definitions[1].name, "ExitWorktree");
-        assert_eq!(
-            definitions[1].description,
-            // Was the 93-byte `description()`-getter abbreviation. Retargeted to
-            // legacy's captured `prompt()` text (1929 bytes), which carries the
-            // `action: keep|remove` semantics and the `discard_changes` refusal rule
-            // the abbreviation omitted. Golden, not constant — same reason as above.
-            legacy_wire_text("ExitWorktree"),
-            "ExitWorktree must advertise legacy's wire prompt byte-for-byte"
-        );
-        assert_eq!(
-            exit["properties"]["action"]["enum"],
-            json!(["keep", "remove"])
-        );
-        assert_eq!(exit["properties"]["discard_changes"]["type"], "boolean");
-        assert_eq!(exit["required"], json!(["action"]));
-        assert_eq!(exit["additionalProperties"], false);
-    }
-
-    #[test]
-    fn git_root_walk_finds_the_repository_from_any_depth() {
-        let (_dir, repo) = repository();
-        let nested = repo.join("a").join("b");
-        fs::create_dir_all(&nested).unwrap();
-        assert_eq!(find_git_root(&nested).unwrap(), repo);
-        assert_eq!(find_git_root(&repo).unwrap(), repo);
-        // Inside a created worktree `.git` is a file, so it still resolves.
-        let (worktree, _, _, _) = create_worktree(&repo, "walk").unwrap();
-        assert!(worktree.join(".git").exists());
-        assert_eq!(find_git_root(&worktree).unwrap(), worktree);
-    }
-
-    #[test]
-    fn session_json_exposes_the_legacy_output_fields() {
-        let session = WorktreeSession {
-            original_cwd: "C:\\repo".into(),
-            worktree_path: "C:\\repo\\.claude\\worktrees\\feat".into(),
-            worktree_name: "feat".into(),
-            worktree_branch: Some("worktree-feat".into()),
-            original_branch: Some("main".into()),
-            original_head_commit: Some("abc".into()),
-            repository: "C:\\repo".into(),
-            tmux_session_name: None,
-            hook_based: false,
-            session_id: None,
-        };
-        let json = session.to_json();
-        assert_eq!(json["worktreePath"], session.worktree_path.as_str());
-        assert_eq!(json["worktreeBranch"], "worktree-feat");
-        assert_eq!(json["tmuxSessionName"], Value::Null);
-        assert!(
-            serde_json::to_string(&json)
-                .unwrap()
-                .contains("worktree-feat")
-        );
-    }
-
-    /// `enter` with the hook arm forced OFF — legacy's
-    /// `hasWorktreeCreateHook() === false`.
-    ///
-    /// The production `enter` resolves the `WorktreeCreate` hooks from the
-    /// process settings chain (`src/utils/worktree.ts:715`), so a test that
-    /// means "take the git arm" must say so instead of inheriting whatever this
-    /// host has in `~/.codeness/settings.json`. Passing `None` is the exact
-    /// no-hook shape `createWorktreeForSession` branches on, so every assertion
-    /// below still describes the production git arm.
-    fn enter(
-        workspace: &mut Workspace,
-        session: &mut Option<WorktreeSession>,
-        input: &Value,
-        name_fallback: &str,
-    ) -> Result<String> {
-        enter_with_hooks(workspace, session, input, name_fallback, None)
-    }
-
-    /// An executor rooted at `root` whose file-backed session state lives under
-    /// `config_home`, so no fixture can read or write the operator's home
-    /// (lane brief rule 6). Every queue test drives a real tool call through
-    /// [`LocalTools`], never `enter`/`exit` directly: the queue is what the host
-    /// applies to the `Session`, so calling the free functions would leave the
-    /// part under test untested.
-    fn executor(root: &Path, config_home: &Path) -> LocalTools {
-        LocalTools::new_with_config_home(root, &[], config_home).unwrap()
-    }
-
-    fn worktree_call(id: &str, name: &str, input: Value) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            name: name.into(),
-            input,
-        }
-    }
-
-    #[test]
-    fn enter_worktree_queues_the_session_record() {
-        let (_dir, repo) = repository();
-        let home = tempfile::tempdir().unwrap();
-        let mut tools = executor(&repo, home.path());
-
-        let result = tools.execute_with_cancel(
-            &worktree_call("t1", ENTER_WORKTREE_TOOL_NAME, json!({"name": "feat"})),
-            || false,
-        );
-        assert!(result.is_success(), "{}", result.content);
-
-        let change = tools
-            .take_worktree_change()
-            .expect("a successful enter is queued for the host");
-        let record = match change {
-            WorktreeStateChange::Entered(record) => record,
-            other => panic!("a successful enter must queue `Entered`: {other:?}"),
-        };
-        assert_eq!(record.worktree_name, "feat");
-        assert_eq!(record.original_cwd, plain(&repo).to_string_lossy());
-        assert_eq!(
-            PathBuf::from(&record.worktree_path),
-            plain(&repo).join(".claude").join("worktrees").join("feat")
-        );
-        assert!(record.original_head_commit.is_some());
-        assert_eq!(record.worktree_branch.as_deref(), Some("worktree-feat"));
-        // The record the host would persist is the one the executor holds.
-        assert_eq!(tools.worktree_session(), Some(&record));
-        // One-call lifetime: the drain empties the slot.
-        assert_eq!(tools.take_worktree_change(), None);
-    }
-
-    #[test]
-    fn exit_worktree_queues_the_exit_with_the_original_cwd() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let home = tempfile::tempdir().unwrap();
-        let mut tools = executor(&repo, home.path());
-        let result = tools.execute_with_cancel(
-            &worktree_call("t1", ENTER_WORKTREE_TOOL_NAME, json!({"name": "gone"})),
-            || false,
-        );
-        assert!(result.is_success(), "{}", result.content);
-        // The host drains after every call; do the same so the exit's own
-        // change cannot be confused with the enter's.
-        let worktree_path = match tools.take_worktree_change() {
-            Some(WorktreeStateChange::Entered(record)) => PathBuf::from(record.worktree_path),
-            other => panic!("the enter must queue `Entered`: {other:?}"),
-        };
-
-        let result = tools.execute_with_cancel(
-            &worktree_call("t2", EXIT_WORKTREE_TOOL_NAME, json!({"action": "keep"})),
-            || false,
-        );
-        assert!(result.is_success(), "{}", result.content);
-
-        // `saveWorktreeState(null)` (`ExitWorktreeTool.ts:142`) needs the
-        // directory to return to, which the host writes to `metadata.cwd`.
-        assert_eq!(
-            tools.take_worktree_change(),
-            Some(WorktreeStateChange::Exited {
-                original_cwd: plain(&repo).to_string_lossy().into_owned(),
-            })
-        );
-        assert!(tools.worktree_session().is_none());
-        // `keep` leaves the directory on disk; only the session record went.
-        assert!(worktree_path.is_dir(), "{worktree_path:?} was deleted");
-    }
-
-    #[test]
-    fn a_failed_worktree_call_queues_nothing() {
-        // The successful exit arm chdirs to `original_cwd`.
-        let _process = crate::test_support::CwdGuard::hold();
-        let home = tempfile::tempdir().unwrap();
-
-        // Outside every repository `enter` bails, so nothing may be queued.
-        let outside = crate::test_support::tempdir();
-        let inside = outside.path().join("not-a-repo");
-        fs::create_dir_all(&inside).unwrap();
-        assert!(
-            find_git_root(&inside).is_none(),
-            "the fixture's premise is that {} is outside every repository",
-            inside.display()
-        );
-        let mut tools = executor(&inside, home.path());
-        let result = tools.execute_with_cancel(
-            &worktree_call("t1", ENTER_WORKTREE_TOOL_NAME, json!({"name": "x"})),
-            || false,
-        );
-        assert!(!result.is_success());
-        assert_eq!(tools.take_worktree_change(), None);
-        assert!(tools.worktree_session().is_none());
-
-        let (_dir, repo) = repository();
-        let mut tools = executor(&repo, home.path());
-
-        // No active session: `exit` refuses the no-op.
-        let result = tools.execute_with_cancel(
-            &worktree_call("t2", EXIT_WORKTREE_TOOL_NAME, json!({"action": "keep"})),
-            || false,
-        );
-        assert!(!result.is_success());
-        assert_eq!(tools.take_worktree_change(), None);
-
-        // A second enter while one is active is refused too, and the refusal
-        // must not leave the *previous* call's change waiting to be applied.
-        let result = tools.execute_with_cancel(
-            &worktree_call("t3", ENTER_WORKTREE_TOOL_NAME, json!({"name": "dirty"})),
-            || false,
-        );
-        assert!(result.is_success(), "{}", result.content);
-        let entered = tools.take_worktree_change();
-        assert!(matches!(entered, Some(WorktreeStateChange::Entered(_))));
-        let result = tools.execute_with_cancel(
-            &worktree_call("t4", ENTER_WORKTREE_TOOL_NAME, json!({"name": "again"})),
-            || false,
-        );
-        assert!(!result.is_success());
-        assert_eq!(
-            tools.take_worktree_change(),
-            None,
-            "a refused call must not queue the earlier call's change"
-        );
-
-        // A refused `remove` (dirty worktree, no `discard_changes`) mutates
-        // nothing, so it cannot claim the session left the worktree.
-        let worktree_path = PathBuf::from(
-            tools
-                .worktree_session()
-                .expect("a refusal must keep the session")
-                .worktree_path
-                .clone(),
-        );
-        fs::write(worktree_path.join("untracked.txt"), "work\n").unwrap();
-        let result = tools.execute_with_cancel(
-            &worktree_call("t5", EXIT_WORKTREE_TOOL_NAME, json!({"action": "remove"})),
-            || false,
-        );
-        assert!(!result.is_success());
-        assert_eq!(tools.take_worktree_change(), None);
-        assert!(tools.worktree_session().is_some());
-        assert!(worktree_path.is_dir());
-    }
-
-    /// The record a `--worktree` launch owns at startup, built the way the
-    /// startup path builds it: `lifecycle::create_git_worktree_with_origin`
-    /// creates the directory and branch *and* captures the launch state, and
-    /// the session record carries the launch directory as `original_cwd`
-    /// (`src/utils/worktree.ts:708-762`).
-    ///
-    /// The capture is taken from `lifecycle` rather than re-probed here on
-    /// purpose: the point of these tests is that the record the startup path
-    /// hands the tool layer carries the same baseline `ExitWorktree` counts
-    /// against (`ExitWorktreeTool.ts:94-108`). A helper that probed git itself
-    /// would keep passing even if the production capture regressed.
-    ///
-    /// `with_baseline: false` blanks the capture to reproduce the shape that
-    /// still arrives from a legacy transcript or a hook-based worktree
-    /// (`worktree.ts:525-532` never sets `originalHeadCommit`), so the
-    /// fail-closed refusal stays covered.
-    fn fresh_worktree_record(
-        repo: &Path,
-        name: &str,
-        with_baseline: bool,
-    ) -> (
-        crate::lifecycle::GitWorktree,
-        crate::session::PersistedWorktreeSession,
-    ) {
-        let (worktree, origin) =
-            crate::lifecycle::create_git_worktree_with_origin(repo, name).unwrap();
-        assert!(worktree.created, "{name} must be created, not resumed");
-        assert!(
-            origin.original_head_commit.is_some(),
-            "the production capture must supply a baseline for a fresh worktree"
-        );
-        let record = crate::session::PersistedWorktreeSession {
-            original_cwd: repo.to_string_lossy().into_owned(),
-            worktree_path: worktree.path.to_string_lossy().into_owned(),
-            worktree_name: name.to_owned(),
-            worktree_branch: Some(worktree.branch.clone()),
-            original_branch: origin.original_branch,
-            original_head_commit: if with_baseline {
-                origin.original_head_commit
-            } else {
-                None
-            },
-            session_id: "fresh-session".to_owned(),
-            tmux_session_name: None,
-            hook_based: false,
-        };
-        (worktree, record)
-    }
-
-    #[test]
-    fn from_persisted_derives_the_repository_and_falls_back_to_the_original_cwd() {
-        let (_dir, repo) = repository();
-        // A repository root and a directory inside it both resolve to the root
-        // git resolves from `cwd` (`src/utils/worktree.ts:845` uses
-        // `originalCwd` unmodified).
-        let nested = repo.join("a").join("b");
-        fs::create_dir_all(&nested).unwrap();
-        for (original, expected) in [(&repo, &repo), (&nested, &repo)] {
-            let record = crate::session::PersistedWorktreeSession {
-                original_cwd: original.to_string_lossy().into_owned(),
-                worktree_path: repo
-                    .join(".claude")
-                    .join("worktrees")
-                    .join("feat")
-                    .to_string_lossy()
-                    .into_owned(),
-                worktree_name: "feat".to_owned(),
-                worktree_branch: Some("worktree-feat".to_owned()),
-                original_head_commit: Some("abc".to_owned()),
-                tmux_session_name: None,
-                ..Default::default()
-            };
-            let session = WorktreeSession::from_persisted(&record);
-            assert_eq!(session.original_cwd, record.original_cwd);
-            assert_eq!(session.worktree_path, record.worktree_path);
-            assert_eq!(session.worktree_name, "feat");
-            assert_eq!(session.worktree_branch.as_deref(), Some("worktree-feat"));
-            assert_eq!(session.original_head_commit.as_deref(), Some("abc"));
-            assert_eq!(session.tmux_session_name, None);
-            assert_eq!(PathBuf::from(&session.repository), plain(expected));
-        }
-
-        // A launch directory outside every repository has nothing to derive
-        // from: the recorded path stays the cwd the eventual `git worktree
-        // remove` will try, so a failure names the directory the session came
-        // from instead of some unrelated root.
-        let outside_root = crate::test_support::tempdir();
-        let gone = outside_root.path().join("launch-dir");
-        fs::create_dir_all(&gone).unwrap();
-        assert!(
-            find_git_root(&gone).is_none(),
-            "the fixture's premise is that {} is outside every repository",
-            gone.display()
-        );
-        let record = crate::session::PersistedWorktreeSession {
-            original_cwd: gone.to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let session = WorktreeSession::from_persisted(&record);
-        assert_eq!(PathBuf::from(&session.repository), gone);
-
-        // `to_persisted` and `from_persisted` are inverses for the git arm: the
-        // only fields one drops (`repository`) is re-derived, and the ones the
-        // session never stored stay unset.
-        let original = WorktreeSession {
-            original_cwd: repo.to_string_lossy().into_owned(),
-            worktree_path: repo
-                .join(".claude")
-                .join("worktrees")
-                .join("round")
-                .to_string_lossy()
-                .into_owned(),
-            worktree_name: "round".to_owned(),
-            worktree_branch: Some("worktree-round".to_owned()),
-            original_branch: Some("round-base".to_owned()),
-            original_head_commit: Some("deadbeef".to_owned()),
-            repository: repo.to_string_lossy().into_owned(),
-            tmux_session_name: Some("repo_worktree-round".to_owned()),
-            hook_based: true,
-            // The creator's id, not the writer's: `to_persisted("session-1")`
-            // below must keep THIS value (`sessionStorage.ts:2949`).
-            session_id: Some("creator".to_owned()),
-        };
-        let persisted = original.to_persisted("session-1");
-        // The flag travels both ways: `saveWorktreeState` copies
-        // `worktreeSession.hookBased` verbatim (`sessionStorage.ts:2946`), so a
-        // round trip through the transcript must not silently reset it to the
-        // git arm.
-        assert!(
-            persisted.hook_based,
-            "to_persisted dropped `hookBased`; a re-written hook-based record would \
-             take the git removal arm"
-        );
-        let restored = WorktreeSession::from_persisted(&persisted);
-        assert!(restored.hook_based, "from_persisted dropped `hook_based`");
-        assert_eq!(restored, original);
-        // The record's own id wins over the writer's: `saveWorktreeState` copies
-        // `worktreeSession.sessionId` (`sessionStorage.ts:2949`), which
-        // `createWorktreeForSession` stamped once (`worktree.ts:725`, `:763`).
-        assert_eq!(
-            persisted.session_id, "creator",
-            "to_persisted restamped the record with the WRITING session's id"
-        );
-    }
-
-    #[test]
-    fn a_record_without_a_session_id_takes_the_writer_as_a_fallback() {
-        // The only case the fallback exists for: a record whose creator id is
-        // unknown (a legacy transcript with no `sessionId`, or a hand-built one).
-        let record = WorktreeSession {
-            original_cwd: "C:\\repo".into(),
-            worktree_path: "C:\\repo\\.claude\\worktrees\\fallback".into(),
-            worktree_name: "fallback".into(),
-            worktree_branch: None,
-            original_branch: None,
-            original_head_commit: None,
-            repository: "C:\\repo".into(),
-            tmux_session_name: None,
-            hook_based: false,
-            session_id: None,
-        };
-        assert_eq!(record.to_persisted("writer").session_id, "writer");
-
-        // An empty `sessionId` in a transcript is legacy's "no id", and it must
-        // stay unknown rather than become an empty-string creator that the next
-        // write would persist verbatim.
-        let parsed =
-            crate::session::PersistedWorktreeSession::from_transcript_value(Some(&json!({
-                "originalCwd": "C:\\repo",
-                "worktreePath": "C:\\repo\\wt",
-                "worktreeName": "wt",
-                "sessionId": ""
-            })))
-            .expect("a transcript row");
-        assert_eq!(
-            WorktreeSession::from_persisted(&parsed).session_id,
-            None,
-            "an empty sessionId must not become a creator id"
-        );
-        assert_eq!(
-            WorktreeSession::from_persisted(&parsed)
-                .to_persisted("writer")
-                .session_id,
-            "writer"
-        );
-    }
-
-    #[test]
-    fn a_fresh_worktree_seed_makes_exit_worktree_keep_work() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let home = tempfile::tempdir().unwrap();
-        let (worktree, record) = fresh_worktree_record(&repo, "seedkeep", true);
-        // The workspace root is the worktree, exactly what startup's
-        // `switch_root(&cwd)` leaves after the launch chdir.
-        let mut tools = executor(&worktree.path, home.path());
-
-        // Premise: the root is inside a real worktree, and without a seed the
-        // tool layer still refuses — the refusal is driven by the record, not
-        // by where the process stands.
-        let refused = tools.execute_with_cancel(
-            &worktree_call("t0", EXIT_WORKTREE_TOOL_NAME, json!({"action": "keep"})),
-            || false,
-        );
-        assert!(!refused.is_success(), "{}", refused.content);
-        assert!(
-            refused.content.starts_with(
-                "<tool_use_error>No-op: there is no active EnterWorktree session to exit."
-            ),
-            "{}",
-            refused.content
-        );
-
-        tools.set_worktree_session(WorktreeSession::from_persisted(&record));
-        // Seeding writes the tool-level record only: the session already holds
-        // the same value, so there is nothing for the host to apply.
-        assert_eq!(
-            tools.take_worktree_change(),
-            None,
-            "seeding must not queue a session write"
-        );
-        let seeded = tools
-            .worktree_session()
-            .expect("the seed is the tool-level record")
-            .clone();
-        assert_eq!(seeded.original_cwd, record.original_cwd);
-        assert_eq!(seeded.worktree_path, record.worktree_path);
-        assert_eq!(seeded.worktree_name, record.worktree_name);
-        assert_eq!(seeded.worktree_branch, record.worktree_branch);
-        assert_eq!(seeded.original_branch, record.original_branch);
-        assert_eq!(seeded.original_head_commit, record.original_head_commit);
-        assert_eq!(PathBuf::from(&seeded.repository), plain(&repo));
-
-        let result = tools.execute_with_cancel(
-            &worktree_call("t1", EXIT_WORKTREE_TOOL_NAME, json!({"action": "keep"})),
-            || false,
-        );
-        assert!(result.is_success(), "{}", result.content);
-        assert!(
-            result
-                .content
-                .starts_with("Exited worktree. Your work is preserved at "),
-            "{}",
-            result.content
-        );
-        assert_eq!(
-            tools.take_worktree_change(),
-            Some(WorktreeStateChange::Exited {
-                original_cwd: record.original_cwd.clone(),
-            })
-        );
-        assert!(tools.worktree_session().is_none());
-        assert_eq!(plain(tools.workspace().root()), repo);
-        assert!(worktree.path.is_dir(), "keep must not delete the worktree");
-    }
-
-    /// DISCRIMINATES: an attached launch `HEAD` is recorded as a branch *name*
-    /// plus the commit it pointed at, and the branch is the launch checkout's,
-    /// not the `worktree-<slug>` branch the same record carries.
-    ///
-    /// Legacy fills both fields at creation: `originalBranch` from `getBranch()`
-    /// read before anything is created (`src/utils/worktree.ts:739`) and
-    /// `originalHeadCommit` from `getOrCreateWorktree`'s `headCommit`
-    /// (`:742`, `:762`).
-    #[test]
-    fn enter_records_the_launch_branch_and_commit_of_an_attached_head() {
-        let (_dir, repo) = repository();
-        let launch_branch = crate::session::current_git_branch(&repo).expect("attached HEAD");
-        let launch_head = rev_parse_head(&repo).expect("one commit exists");
-        assert_eq!(launch_branch, "main", "the fixture inits on `main`");
-
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter(
-            &mut workspace,
-            &mut session,
-            &json!({"name": "attached"}),
-            "x",
-        )
-        .unwrap();
-        let record = session.expect("session recorded");
-
-        assert_eq!(record.original_branch.as_deref(), Some("main"));
-        assert_eq!(
-            record.original_head_commit.as_deref(),
-            Some(launch_head.as_str())
-        );
-        assert_eq!(record.worktree_branch.as_deref(), Some("worktree-attached"));
-        assert_ne!(
-            record.original_branch, record.worktree_branch,
-            "the branch it branched from is not the branch it created"
-        );
-        // The captured commit really is the new worktree's baseline, which is
-        // what `countWorktreeChanges` counts unmerged commits against
-        // (`ExitWorktreeTool.ts:100-110`).
-        assert_eq!(
-            rev_parse_head(Path::new(&record.worktree_path)).as_deref(),
-            Some(launch_head.as_str())
-        );
-        // And it survives the transcript round trip that `--resume` reads back.
-        let persisted = record.to_persisted("session-1");
-        assert_eq!(persisted.original_branch.as_deref(), Some("main"));
-        assert_eq!(
-            persisted.original_head_commit.as_deref(),
-            Some(launch_head.as_str())
-        );
-    }
-
-    /// A detached launch `HEAD` has no branch name.
-    ///
-    /// Legacy answers this with a sentinel, not with an absent field:
-    /// `getBranch()` is `getCachedBranch()` (`src/utils/git.ts:261-263`) ->
-    /// `computeBranch` (`src/utils/git/gitFilesystem.ts:500-510`), which returns
-    /// `'HEAD'` for `head.type === 'detached'` and also for "not a repository"
-    /// and "unreadable HEAD". That sentinel is a placeholder, not a branch this
-    /// repository has, so it is not persisted: the record field is
-    /// `Option<String>` and stays `None`. The commit is still captured, because
-    /// `readGitHead` does resolve the detached SHA (`:179`) and
-    /// `rev-parse HEAD` succeeds either way.
-    #[test]
-    fn a_detached_launch_head_records_no_branch_but_keeps_the_commit() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let detached = Command::new("git")
-            .args(["checkout", "--detach"])
-            .current_dir(&repo)
-            .output()
-            .expect("git must be on PATH (use the portable MinGit)");
-        assert!(
-            detached.status.success(),
-            "{}",
-            String::from_utf8_lossy(&detached.stderr)
-        );
-        // Premise: git itself reports the sentinel legacy would hand back.
-        let symbolic = Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&symbolic.stdout).trim(), "HEAD");
-        let head = rev_parse_head(&repo).expect("a detached HEAD still names a commit");
-
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter(
-            &mut workspace,
-            &mut session,
-            &json!({"name": "detached"}),
-            "x",
-        )
-        .unwrap();
-        let record = session.expect("session recorded");
-
-        assert_eq!(record.original_branch, None);
-        assert_eq!(record.original_head_commit.as_deref(), Some(head.as_str()));
-        // `remove` still works: the baseline, not the branch name, is what the
-        // safety gate needs. The executor is rooted inside the worktree, which
-        // is where `enter` left the workspace.
-        let worktree_path = PathBuf::from(&record.worktree_path);
-        let home = tempfile::tempdir().unwrap();
-        let mut tools = executor(&worktree_path, home.path());
-        tools.set_worktree_session(record.clone());
-        let removed = tools.execute_with_cancel(
-            &worktree_call("t1", EXIT_WORKTREE_TOOL_NAME, json!({"action": "remove"})),
-            || false,
-        );
-        assert!(removed.is_success(), "{}", removed.content);
-    }
-
-    /// A directory outside every repository cannot be probed at all. Legacy's
-    /// `computeBranch` answers the `'HEAD'` sentinel there too
-    /// (`gitFilesystem.ts:501-508`: `resolveGitDir` returns `null` -> `'HEAD'`),
-    /// so the port must answer `None` rather than panic or invent a name; the
-    /// commit probe is equally silent.
-    ///
-    /// This is the documented fallback the record type exists for
-    /// (`WorktreeOrigin`, `rust/lifecycle.rs:1952-1955`): "Both are `None` when
-    /// the probe failed. Nothing is guessed".
-    #[test]
-    fn a_non_repository_directory_yields_no_capture_and_does_not_panic() {
-        let outside = crate::test_support::tempdir();
-        let plain_dir = outside.path().join("not-a-repo");
-        fs::create_dir_all(&plain_dir).unwrap();
-        // The fixture's whole premise, asserted so a drifting temp root cannot
-        // silently make this test meaningless.
-        assert!(
-            find_git_root(&plain_dir).is_none(),
-            "{} must be outside every repository",
-            plain_dir.display()
-        );
-
-        assert_eq!(crate::session::current_git_branch(&plain_dir), None);
-        assert_eq!(rev_parse_head(&plain_dir), None);
-        // A path that does not exist is the same silent answer, not an error.
-        assert_eq!(rev_parse_head(&plain_dir.join("missing")), None);
-        assert_eq!(
-            crate::session::current_git_branch(&plain_dir.join("missing")),
-            None
-        );
-
-        // An empty repository with no commit has no SHA to record. Both probes
-        // are silent there, and the branch probe's answer is measured, not
-        // assumed: `git rev-parse --abbrev-ref HEAD` exits 128 on an unborn
-        // `HEAD` ("ambiguous argument 'HEAD'"), so `current_git_branch` returns
-        // `None`. Legacy's `computeBranch` (`gitFilesystem.ts:500-510`) reads
-        // `.git/HEAD` directly and *would* answer the pending branch name there
-        // — a real divergence, recorded in the lane report rather than papered
-        // over, and not reachable from `createWorktreeForSession` because
-        // `git worktree add ... HEAD` needs a commit to branch from anyway.
-        let unborn = crate::test_support::tempdir();
-        let init = Command::new("git")
-            .arg("init")
-            .current_dir(unborn.path())
-            .output()
-            .unwrap();
-        assert!(init.status.success());
-        assert_eq!(rev_parse_head(unborn.path()), None);
-        assert_eq!(
-            crate::session::current_git_branch(unborn.path()),
-            None,
-            "`rev-parse --abbrev-ref HEAD` fails on an unborn HEAD"
-        );
-
-        // The record built from such a probe round-trips without inventing
-        // anything, and `to_persisted` does not resurrect a sentinel.
-        let record = WorktreeSession {
-            original_cwd: plain_dir.to_string_lossy().into_owned(),
-            worktree_path: plain_dir
-                .join(".claude/worktrees/none")
-                .to_string_lossy()
-                .into_owned(),
-            worktree_name: "none".to_owned(),
-            worktree_branch: None,
-            original_branch: None,
-            original_head_commit: None,
-            repository: plain_dir.to_string_lossy().into_owned(),
-            tmux_session_name: None,
-            hook_based: false,
-            session_id: None,
-        };
-        let persisted = record.to_persisted("session-1");
-        assert_eq!(persisted.original_branch, None);
-        assert_eq!(persisted.original_head_commit, None);
-        // The record had no creator id, so the writer supplies one and the
-        // round trip then carries it (see `WorktreeSession::session_id`).
-        // The equality below is against the *stamped* record, not `record`:
-        // legacy can never persist a record without an id —
-        // `saveWorktreeState` copies `worktreeSession.sessionId` verbatim
-        // (`src/utils/sessionStorage.ts:2949`), and `createWorktreeForSession`
-        // always fills it (`src/utils/worktree.ts:725` on the hook arm, `:763`
-        // on the git arm) — so a record that reaches persistence with `None`
-        // leaves with the writer's id. Every other field must survive the round
-        // trip unchanged; demanding `session_id == None` back would require the
-        // persistence step to invent an emptiness legacy does not have.
-        assert_eq!(persisted.session_id, "session-1");
-        let mut stamped = record.clone();
-        stamped.session_id = Some("session-1".to_owned());
-        assert_eq!(WorktreeSession::from_persisted(&persisted), stamped);
-    }
-
-    #[test]
-    fn a_fresh_worktree_seed_makes_exit_worktree_remove_work() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let home = tempfile::tempdir().unwrap();
-        let (worktree, record) = fresh_worktree_record(&repo, "seeddrop", true);
-        let mut tools = executor(&worktree.path, home.path());
-        tools.set_worktree_session(WorktreeSession::from_persisted(&record));
-
-        // A pristine worktree with a real baseline passes the safety gate, so
-        // `remove` deletes it without `discard_changes`.
-        let result = tools.execute_with_cancel(
-            &worktree_call("t1", EXIT_WORKTREE_TOOL_NAME, json!({"action": "remove"})),
-            || false,
-        );
-        assert!(result.is_success(), "{}", result.content);
-        assert!(
-            result
-                .content
-                .starts_with("Exited and removed worktree at "),
-            "{}",
-            result.content
-        );
-        assert!(!worktree.path.exists(), "remove must delete the directory");
-        assert_eq!(plain(tools.workspace().root()), repo);
-        assert_eq!(
-            tools.take_worktree_change(),
-            Some(WorktreeStateChange::Exited {
-                original_cwd: record.original_cwd.clone(),
-            })
-        );
-    }
-
-    #[test]
-    fn a_seed_without_a_baseline_refuses_remove_and_still_keeps() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let home = tempfile::tempdir().unwrap();
-        let (worktree, record) = fresh_worktree_record(&repo, "seednobase", false);
-        // The blanked baseline is synthetic, not what the startup path writes:
-        // `create_git_worktree_with_origin` captures `originalHeadCommit` for
-        // every fresh worktree (`src/utils/worktree.ts:742-762`), and
-        // `seeddrop` proves `remove` succeeds on that record. This test pins
-        // the *other* half — a record that genuinely has no baseline, which
-        // still arrives from a legacy transcript or a hook-based worktree
-        // (`worktree.ts:525-532`) — so the two cases cannot be conflated.
-        assert_eq!(
-            record.original_head_commit, None,
-            "the fixture blanks the baseline on purpose"
-        );
-        let mut tools = executor(&worktree.path, home.path());
-        tools.set_worktree_session(WorktreeSession::from_persisted(&record));
-
-        // `countWorktreeChanges` answers null without a baseline, and the
-        // safety gate treats null as unsafe (`ExitWorktreeTool.ts:76-77,94-98`):
-        // the record is now reachable, but a removal still cannot be proven
-        // clean, so it refuses and changes nothing.
-        let refused = tools.execute_with_cancel(
-            &worktree_call("t1", EXIT_WORKTREE_TOOL_NAME, json!({"action": "remove"})),
-            || false,
-        );
-        assert!(!refused.is_success());
-        assert!(
-            refused
-                .content
-                .starts_with("Could not verify worktree state at "),
-            "{}",
-            refused.content
-        );
-        assert_eq!(tools.take_worktree_change(), None);
-        assert!(tools.worktree_session().is_some());
-        assert!(worktree.path.is_dir());
-        assert_eq!(plain(tools.workspace().root()), worktree.path);
-
-        // `keep` needs no baseline, so the seeded record still ends the session.
-        let kept = tools.execute_with_cancel(
-            &worktree_call("t2", EXIT_WORKTREE_TOOL_NAME, json!({"action": "keep"})),
-            || false,
-        );
-        assert!(kept.is_success(), "{}", kept.content);
-        assert_eq!(
-            tools.take_worktree_change(),
-            Some(WorktreeStateChange::Exited {
-                original_cwd: record.original_cwd.clone(),
-            })
-        );
-        assert_eq!(plain(tools.workspace().root()), repo);
-    }
-
-    #[test]
-    fn the_seeded_record_agrees_with_the_session_metadata() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let home = tempfile::tempdir().unwrap();
-        let (worktree, record) = fresh_worktree_record(&repo, "agreed", true);
-        // What startup leaves behind: `record_worktree_state` /
-        // `restore_worktree_for_resume`'s `Fresh` arm write the same record the
-        // tool layer is about to be seeded with.
-        let mut session = crate::session::Session::new(Some("agreement".into()));
-        session.record_worktree_state(Some(record.clone()));
-        let persisted = crate::session::PersistedWorktreeSession::from_transcript_value(
-            session.metadata.worktree_state.as_ref(),
-        )
-        .expect("the fresh record is on the session");
-        assert_eq!(persisted, record);
-
-        let mut tools = executor(&worktree.path, home.path());
-        tools.set_worktree_session(WorktreeSession::from_persisted(&persisted));
-        let seeded = tools.worktree_session().expect("seeded").clone();
-        // Same worktree, seen from both sides.
-        assert_eq!(
-            session.metadata.worktree.as_deref(),
-            Some(seeded.worktree_name.as_str())
-        );
-        assert_eq!(seeded.worktree_path, record.worktree_path);
-        assert_eq!(seeded.worktree_branch, record.worktree_branch);
-        assert_eq!(seeded.original_head_commit, record.original_head_commit);
-        assert_eq!(seeded.original_cwd, record.original_cwd);
-
-        let kept = tools.execute_with_cancel(
-            &worktree_call("t1", EXIT_WORKTREE_TOOL_NAME, json!({"action": "keep"})),
-            || false,
-        );
-        assert!(kept.is_success(), "{}", kept.content);
-
-        // Applying the queued exit the way the host does (`apply_worktree_change`,
-        // `ExitWorktreeTool.ts:136-142`) leaves the session and the tool layer
-        // describing the same state: the tool dropped its record, the session
-        // records the exit, and both name the launch directory.
-        match tools.take_worktree_change() {
-            Some(WorktreeStateChange::Exited { original_cwd }) => {
-                assert_eq!(original_cwd, record.original_cwd);
-                session.record_worktree_state(None);
-                session.metadata.cwd = Some(original_cwd);
-            }
-            other => panic!("a successful keep must queue `Exited`: {other:?}"),
-        }
-        assert!(tools.worktree_session().is_none());
-        assert_eq!(session.metadata.worktree, None);
-        assert_eq!(session.metadata.worktree_state, Some(Value::Null));
-        assert_eq!(
-            session.metadata.cwd.as_deref(),
-            Some(record.original_cwd.as_str())
-        );
-    }
-
-    #[test]
-    fn clearing_the_seed_restores_the_no_op_refusal() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let home = tempfile::tempdir().unwrap();
-        let (worktree, record) = fresh_worktree_record(&repo, "seedclear", true);
-        let mut tools = executor(&worktree.path, home.path());
-        tools.set_worktree_session(WorktreeSession::from_persisted(&record));
-        assert!(tools.worktree_session().is_some());
-
-        // `/resume` into a session that is not inside a worktree:
-        // `exitRestoredWorktree` drops the ownership the previous session had
-        // (`sessionRestore.ts:380-400`), and the tool must stop claiming it —
-        // otherwise `ExitWorktree` would act on someone else's worktree.
-        tools.clear_worktree_session();
-        assert!(tools.worktree_session().is_none());
-        assert_eq!(
-            tools.take_worktree_change(),
-            None,
-            "clearing queues nothing"
-        );
-
-        let refused = tools.execute_with_cancel(
-            &worktree_call("t1", EXIT_WORKTREE_TOOL_NAME, json!({"action": "remove"})),
-            || false,
-        );
-        assert!(!refused.is_success());
-        assert!(
-            refused.content.starts_with(
-                "<tool_use_error>No-op: there is no active EnterWorktree session to exit."
-            ),
-            "{}",
-            refused.content
-        );
-        assert!(worktree.path.is_dir(), "a refused call deletes nothing");
-        assert_eq!(tools.take_worktree_change(), None);
-    }
-
-    /// A `WorktreeRemove` runner holding one command hook, the shape
-    /// `executeWorktreeRemoveHook` reads out of the settings snapshot
-    /// (`src/utils/hooks.ts:4970-4976` keys on the event alone — no matcher).
-    fn worktree_remove_runner(command: crate::hooks::HookCommand) -> ProcessHooks {
-        ProcessHooks::new().with_command(HookEvent::WorktreeRemove, command)
-    }
-
-    /// The hook command legacy's `WorktreeRemove` contract is written against: a
-    /// shell line that deletes the tree it is handed. It reads `worktree_path`
-    /// off stdin, which is the documented contract (`:4978-4982` sends
-    /// `{…, worktree_path}`), so a port that passed a different key would fail
-    /// here rather than silently deleting nothing.
-    ///
-    /// The Windows arm leaves the tree before deleting it, because the hook is
-    /// spawned INSIDE the tree: legacy's `execCommandHook` uses `cwd: safeCwd`
-    /// from `getCwd()` (`src/utils/hooks.ts:929-932`), and at cleanup time that
-    /// is still the worktree — `cleanupWorktree`'s `process.chdir(originalCwd)`
-    /// does not move session state (`src/utils/worktree.ts:823`). Windows
-    /// refuses to delete a directory that is a process's cwd, and PowerShell
-    /// 5.1's `Set-Location` alone does not move the process cwd (measured: the
-    /// delete fails with `InvalidOperationException`/`IOException`), so the
-    /// fixture does what a Windows hook author must do — move both the provider
-    /// location and the process cwd off the tree first.
-    fn remove_hook_command() -> crate::hooks::HookCommand {
-        let shell = crate::hooks::HookShell::default_for_platform();
-        let script = if cfg!(windows) {
-            "$j=[Console]::In.ReadToEnd() | ConvertFrom-Json; \
-             $p=$j.worktree_path; \
-             $parent=Split-Path -Parent $p; \
-             Set-Location -LiteralPath $parent; \
-             [System.IO.Directory]::SetCurrentDirectory($parent); \
-             Remove-Item -Recurse -Force -LiteralPath $p"
-        } else {
-            "p=$(cat); rm -rf \"$(printf '%s' \"$p\" | sed -n 's/.*\"worktree_path\":\"\\([^\"]*\\)\".*/\\1/p')\""
-        };
-        crate::hooks::HookCommand::shell_command(script, shell)
-    }
-
-    /// A `WorktreeCreate` runner holding one command hook. Legacy's
-    /// `hasWorktreeCreateHook` keys on the event alone (`src/utils/hooks.ts:4911`),
-    /// so there is no matcher.
-    fn worktree_create_runner(command: crate::hooks::HookCommand) -> ProcessHooks {
-        ProcessHooks::new().with_command(HookEvent::WorktreeCreate, command)
-    }
-
-    /// The `WorktreeCreate` contract legacy documents (`src/utils/hooks.ts:4928-4957`):
-    /// the hook reads `name` off stdin, makes a directory and prints its path on
-    /// stdout. Written as a real shell command, so the stdin field name is
-    /// asserted rather than assumed — a port that sent `worktree_name` would
-    /// create nothing and fail here.
-    fn create_hook_command(target: &Path) -> crate::hooks::HookCommand {
-        let shell = crate::hooks::HookShell::default_for_platform();
-        let literal = |path: &Path| {
-            let text = path.to_string_lossy().into_owned();
-            if cfg!(windows) {
-                format!("'{}'", text.replace('\'', "''"))
-            } else {
-                format!("'{}'", text.replace('\'', "'\\''"))
-            }
-        };
-        let script = if cfg!(windows) {
-            format!(
-                "$j=[Console]::In.ReadToEnd() | ConvertFrom-Json; \
-                 $p=Join-Path {} $j.name; \
-                 New-Item -ItemType Directory -Force -Path $p | Out-Null; \
-                 Write-Output $p",
-                literal(target)
-            )
-        } else {
-            format!(
-                "n=$(cat | sed -n 's/.*\"name\":\"\\([^\"]*\\)\".*/\\1/p'); \
-                 p={}/$n; mkdir -p \"$p\" && printf '%s' \"$p\"",
-                literal(target)
-            )
-        };
-        crate::hooks::HookCommand::shell_command(script, shell)
-    }
-
-    /// The gap this lane closed: `enter` was git-only, so a machine with no
-    /// repository could never create a worktree even with a `WorktreeCreate`
-    /// hook configured — and `createWorktreeForSession` tries the hook FIRST
-    /// (`src/utils/worktree.ts:715-737`).
-    ///
-    /// The launch directory is deliberately OUTSIDE every repository, so the git
-    /// arm cannot accidentally pass this test.
-    #[test]
-    fn a_worktree_create_hook_makes_enter_take_the_hook_arm() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let trees = outside.path().join("trees");
-        fs::create_dir_all(&launch).unwrap();
-        fs::create_dir_all(&trees).unwrap();
-        assert!(
-            find_git_root(&launch).is_none(),
-            "{} must be outside every repository, or the git arm could pass this test",
-            launch.display()
-        );
-
-        let hooks = worktree_create_runner(create_hook_command(&trees));
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        let mut session = None;
-        let message = enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "hooked" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap();
-
-        let record = session.clone().expect("the hook arm records a session");
-        let expected = trees.join("hooked");
-        assert!(
-            expected.is_dir(),
-            "the hook received {{name}} and created it: {}",
-            expected.display()
-        );
-        assert_eq!(PathBuf::from(&record.worktree_path), expected);
-        // The session really moved: `switch_root` is the Rust `process.chdir`.
-        assert_eq!(workspace.root(), canonical_fixture_dir(&expected).unwrap());
-        // The hook arm's record has no branch, no launch branch and no baseline
-        // (`src/utils/worktree.ts:721-728`); the baseline's absence is what makes
-        // a later `remove` fail closed.
-        assert_eq!(record.worktree_branch, None);
-        assert_eq!(record.original_branch, None);
-        assert_eq!(record.original_head_commit, None);
-        assert!(record.hook_based, "the hook arm must set `hookBased`");
-        assert_eq!(record.worktree_name, "hooked");
-        // `branchInfo` is '' with no branch (`EnterWorktreeTool.ts:108-116`).
-        assert_eq!(
-            message,
-            format!(
-                "Created worktree at {}. The session is now working in the worktree. Use ExitWorktree to leave mid-session, or exit the session to be prompted.",
-                expected.display()
-            )
-        );
-    }
-
-    /// The hook outranks a repository: `createWorktreeForSession` checks
-    /// `hasWorktreeCreateHook()` before `findGitRoot`
-    /// (`src/utils/worktree.ts:715-731`), so inside a real repo the configured
-    /// hook still wins and no git worktree is created.
-    #[test]
-    fn a_worktree_create_hook_outranks_git_inside_a_repository() {
-        let (_dir, repo) = repository();
-        let trees = crate::test_support::tempdir();
-        let hooks = worktree_create_runner(create_hook_command(trees.path()));
-
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "wins" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap();
-
-        let record = session.expect("recorded");
-        assert!(record.hook_based);
-        assert_eq!(
-            PathBuf::from(&record.worktree_path),
-            trees.path().join("wins")
-        );
-        assert!(
-            !repo.join(".claude").join("worktrees").join("wins").exists(),
-            "the git arm must not have run"
-        );
-    }
-
-    /// The fallback half of `createWorktreeForSession`: the git arm runs when
-    /// `hasWorktreeCreateHook()` is false (`src/utils/worktree.ts:731-770`).
-    ///
-    /// The runner deliberately holds a `WorktreeRemove` hook and no
-    /// `WorktreeCreate` hook. That is the shape a detection bug would misread —
-    /// keying on "any worktree hook" instead of the create event, or treating
-    /// the presence of a runner as evidence — and it is also the ordinary
-    /// settings file of a user who configured removal only. `enter` must still
-    /// find the repository and create the worktree with git.
-    #[test]
-    fn without_a_create_hook_a_repository_still_takes_the_git_arm() {
-        let (_dir, repo) = repository();
-        let launch_head = rev_parse_head(&repo).expect("one commit exists");
-        let hooks = worktree_remove_runner(remove_hook_command());
-        assert!(
-            hooks.commands_for(HookEvent::WorktreeCreate).is_empty(),
-            "the fixture's premise is that no WorktreeCreate hook is configured"
-        );
-
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        let message = enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "gitfallback" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap();
-
-        let record = session.expect("the git arm records a session");
-        let expected = plain(&repo)
-            .join(".claude")
-            .join("worktrees")
-            .join("gitfallback");
-        assert!(!record.hook_based, "no create hook means the git arm");
-        assert_eq!(PathBuf::from(&record.worktree_path), expected);
-        assert!(
-            expected.join(".git").exists(),
-            "`git worktree add` must have run at {}",
-            expected.display()
-        );
-        assert_eq!(
-            record.worktree_branch.as_deref(),
-            Some("worktree-gitfallback")
-        );
-        // The git arm captures the baseline the hook arm cannot
-        // (`src/utils/worktree.ts:756-768`), so a later `remove` does not have
-        // to fail closed.
-        assert_eq!(
-            record.original_head_commit.as_deref(),
-            Some(launch_head.as_str())
-        );
-        assert_eq!(root_of(&workspace), expected);
-        assert_eq!(
-            message,
-            format!(
-                "Created worktree at {} on branch worktree-gitfallback. The session is now working in the worktree. Use ExitWorktree to leave mid-session, or exit the session to be prompted.",
-                expected.display()
-            )
-        );
-    }
-
-    /// `executeWorktreeCreateHook` throws when no hook produced a usable path:
-    /// `WorktreeCreate hook failed: ${failedOutputs.join('; ') || 'no successful
-    /// output'}` (`src/utils/hooks.ts:4947-4954`). Both arms are asserted because
-    /// they are different sentences and the difference is what tells the user
-    /// whether the hook failed or simply printed nothing.
-    #[test]
-    fn a_worktree_create_hook_that_prints_nothing_fails_with_legacys_message() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        fs::create_dir_all(&launch).unwrap();
-        let shell = crate::hooks::HookShell::default_for_platform();
-
-        // (a) exits 0 with no output.
-        let quiet = worktree_create_runner(crate::hooks::HookCommand::shell_command(
-            if cfg!(windows) { "exit 0" } else { ":" },
-            shell,
-        ));
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        let mut session = None;
-        let error = enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "quiet" }),
-            "fallback",
-            Some(&quiet),
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(error, "WorktreeCreate hook failed: no successful output");
-        assert!(session.is_none(), "a failed create records nothing");
-        assert_eq!(
-            workspace.root(),
-            canonical_fixture_dir(&launch).unwrap(),
-            "the root did not move"
-        );
-
-        // (b) exits non-zero: the failure text is `<command>: <output>`
-        // (`:4950`), and a non-zero exit makes a command hook's output its
-        // stderr (`:3337-3338`).
-        let failing = worktree_create_runner(crate::hooks::HookCommand::shell_command(
-            if cfg!(windows) {
-                "Write-Error 'boom' ; exit 3"
-            } else {
-                "echo boom >&2 ; exit 3"
-            },
-            shell,
-        ));
-        let error = enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "failing" }),
-            "fallback",
-            Some(&failing),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.starts_with("WorktreeCreate hook failed: "), "{error}");
-        assert!(error.contains("boom"), "the hook's own output: {error}");
-        assert!(session.is_none());
-    }
-
-    /// The control for the two tests above: with no `WorktreeCreate` hook
-    /// configured, `enter` is still git-only and still refuses with legacy's
-    /// text outside a repository. This is what makes
-    /// `a_worktree_create_hook_makes_enter_take_the_hook_arm` discriminate
-    /// between "the hook ran" and "every enter works here".
-    #[test]
-    fn without_a_worktree_create_hook_enter_stays_git_only() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        fs::create_dir_all(&launch).unwrap();
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        let mut session = None;
-        // An EMPTY runner is the "nothing configured" shape
-        // (`hasWorktreeCreateHook` false), not a runner with an inert hook.
-        let empty = ProcessHooks::new();
-        let error = enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "nogit" }),
-            "fallback",
-            Some(&empty),
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(
-            error,
-            "Cannot create a worktree: not in a git repository and no WorktreeCreate hooks are configured. Configure WorktreeCreate/WorktreeRemove hooks in settings.json to use worktree isolation with other VCS systems."
-        );
-        assert!(session.is_none());
-    }
-
-    /// The hook arm and the removal arm agree: a worktree created through
-    /// `WorktreeCreate` is `hook_based: true`, so `ExitWorktree` hands it to the
-    /// `WorktreeRemove` hook rather than to git — which is the whole reason the
-    /// flag exists (`cleanupWorktree`'s split, `src/utils/worktree.ts:825-835`).
-    ///
-    /// `discard_changes: true` is required in legacy too: the hook arm has no
-    /// baseline, so `countWorktreeChanges` returns `null` and `validateInput`
-    /// refuses (`ExitWorktreeTool.ts:94-98`).
-    #[test]
-    fn a_hook_created_worktree_exits_through_the_remove_hook() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let trees = outside.path().join("trees");
-        fs::create_dir_all(&launch).unwrap();
-        fs::create_dir_all(&trees).unwrap();
-
-        let create = worktree_create_runner(create_hook_command(&trees));
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        let mut session = None;
-        enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "shared" }),
-            "fallback",
-            Some(&create),
-        )
-        .unwrap();
-        let created = PathBuf::from(session.as_ref().unwrap().worktree_path.clone());
-        assert!(created.is_dir());
-
-        let remove = worktree_remove_runner(remove_hook_command());
-        let message = exit_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "action": "remove", "discard_changes": true }),
-            Some(&remove),
-        )
-        .unwrap();
-
-        assert!(
-            !created.exists(),
-            "the WorktreeRemove hook must have deleted {}",
-            created.display()
-        );
-        assert!(session.is_none());
-        let launch_dir = canonical_fixture_dir(&launch).unwrap();
-        assert_eq!(workspace.root(), launch_dir, "the root came back");
-        // Legacy's message is the ordinary removal text on both arms
-        // (`ExitWorktreeTool.ts:308-319`).
-        assert_eq!(
-            message,
-            format!(
-                "Exited and removed worktree at {}. Session is now back in {}.",
-                created.to_string_lossy(),
-                plain(&launch_dir).to_string_lossy()
-            )
-        );
-    }
-
-    /// A hook-based record as one arrives from a legacy transcript: no branch,
-    /// no baseline, and `hookBased: true` (`src/utils/worktree.ts:721-728`).
-    /// The directory is created by the test; `enter_with_hooks` is the
-    /// production path that creates one from scratch.
-    fn hook_based_record(
-        original: &Path,
-        worktree_path: &Path,
-        name: &str,
-    ) -> crate::session::PersistedWorktreeSession {
-        fs::create_dir_all(worktree_path).unwrap();
-        crate::session::PersistedWorktreeSession {
-            original_cwd: original.to_string_lossy().into_owned(),
-            worktree_path: worktree_path.to_string_lossy().into_owned(),
-            worktree_name: name.to_owned(),
-            worktree_branch: None,
-            original_branch: None,
-            original_head_commit: None,
-            session_id: "hook-session".to_owned(),
-            tmux_session_name: None,
-            hook_based: true,
-        }
-    }
-
-    /// The gap this lane closed: a hook-based record has a cleanup arm of its
-    /// own (`cleanupWorktree`'s `if (hookBased)` branch,
-    /// `src/utils/worktree.ts:825-835`), and `remove` must take it instead of
-    /// handing a tree git never created to `git worktree remove`.
-    ///
-    /// The directory is deliberately OUTSIDE every repository, so the git arm
-    /// cannot accidentally succeed: if the port took the git path this test
-    /// fails on the refusal rather than passing for the wrong reason.
-    #[test]
-    fn a_hook_based_record_removes_through_the_worktree_remove_hook() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let worktree = outside.path().join("hooked");
-        fs::create_dir_all(&launch).unwrap();
-        assert!(
-            find_git_root(&launch).is_none(),
-            "{} must be outside every repository, or the git arm could pass this test",
-            launch.display()
-        );
-        // A file inside proves the hook deleted the tree rather than the tree
-        // merely being empty.
-        let record = hook_based_record(&launch, &worktree, "hooked");
-        fs::write(worktree.join("inside.txt"), "x\n").unwrap();
-
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        // The session is inside the worktree when `ExitWorktree` runs. Legacy's
-        // `cleanupWorktree` chdirs the CLI back to `originalCwd` before it
-        // removes anything (`src/utils/worktree.ts:822-823`) and this port does
-        // the same; the hook's own CHILD is still spawned in the worktree,
-        // because `execCommandHook` uses `getCwd()` (`src/utils/hooks.ts:929-932`),
-        // which that chdir does not move. `remove_hook_command` leaves the tree
-        // for exactly that reason.
-        workspace.switch_root(&worktree).unwrap();
-        let mut session = Some(WorktreeSession::from_persisted(&record));
-        assert!(session.as_ref().unwrap().hook_based, "the flag must arrive");
-
-        let hooks = worktree_remove_runner(remove_hook_command());
-        // `discard_changes: true` is required, and that is legacy's behaviour
-        // too, not a convenience for this test: `validateInput` counts changes
-        // BEFORE `cleanupWorktree` runs (`ExitWorktreeTool.ts:190-221`), and
-        // `countWorktreeChanges` answers `null` for a directory git cannot
-        // read — which a hook-created tree outside a repository is — so the
-        // gate refuses without explicit confirmation. The arm this test is
-        // about is `remove`, and the confirmation is what a user gives.
-        let message = exit_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-            Some(&hooks),
-        )
-        .unwrap();
-
-        assert!(
-            !worktree.exists(),
-            "the WorktreeRemove hook must have deleted {}",
-            worktree.display()
-        );
-        assert!(session.is_none(), "a successful exit clears the session");
-        assert_eq!(workspace.root(), canonical_fixture_dir(&launch).unwrap());
-        // Legacy's message is composed after cleanup and does not name the arm
-        // (`ExitWorktreeTool.ts:308-319`).
-        assert_eq!(
-            message,
-            format!(
-                "Exited and removed worktree at {}. Session is now back in {}.",
-                record.worktree_path, record.original_cwd
-            )
-        );
-    }
-
-    /// The no-hook half of the same legacy branch: with a hook-based record and
-    /// no `WorktreeRemove` hook configured, `cleanupWorktree` logs a warning and
-    /// **leaves the worktree in place** (`src/utils/worktree.ts:830-835`). It
-    /// does not fall back to git — a tree git never created would fail there,
-    /// and legacy never tries.
-    ///
-    /// The tool result is legacy's ordinary removal text, because
-    /// `ExitWorktreeTool.call` composes its message without knowing which arm
-    /// ran (`ExitWorktreeTool.ts:308-319`). The assertion that matters is the
-    /// filesystem one.
-    #[test]
-    fn a_hook_based_record_without_a_hook_leaves_the_worktree_in_place() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let worktree = outside.path().join("unhooked");
-        fs::create_dir_all(&launch).unwrap();
-        let record = hook_based_record(&launch, &worktree, "unhooked");
-
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        workspace.switch_root(&worktree).unwrap();
-        let mut session = Some(WorktreeSession::from_persisted(&record));
-
-        // An EMPTY runner: `commands_for(WorktreeRemove)` is empty, which is
-        // exactly legacy's `hasSnapshotHooks || hasRegisteredHooks` false arm
-        // returning `false` (`src/utils/hooks.ts:4974-4976`).
-        let hooks = ProcessHooks::new();
-        assert!(
-            hooks.commands_for(HookEvent::WorktreeRemove).is_empty(),
-            "the fixture's premise is that no WorktreeRemove hook is configured"
-        );
-        let message = exit_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-            Some(&hooks),
-        )
-        .unwrap();
-
-        assert!(
-            worktree.is_dir(),
-            "legacy leaves a hook-based worktree in place when no hook is configured"
-        );
-        assert_eq!(
-            message,
-            format!(
-                "Exited and removed worktree at {}. Session is now back in {}.",
-                record.worktree_path, record.original_cwd
-            )
-        );
-        // The session still leaves the worktree: `cleanupWorktree` clears it
-        // unconditionally after either arm (`:857-858`).
-        assert!(session.is_none());
-        assert_eq!(workspace.root(), canonical_fixture_dir(&launch).unwrap());
-
-        // `None` — no runner at all — is the same arm, not a panic and not a
-        // silent git fallback.
-        let mut session = Some(WorktreeSession::from_persisted(&record));
-        assert!(
-            exit_with_hooks(
-                &mut workspace,
-                &mut session,
-                &json!({"action": "remove", "discard_changes": true}),
-                None
-            )
-            .is_ok()
-        );
-        assert!(worktree.is_dir());
-    }
-
-    /// Regression guard for the other arm: a git-based record must still run
-    /// `git worktree remove`, even when a `WorktreeRemove` hook IS configured.
-    /// Legacy's split is on `hookBased`, not on whether a hook exists
-    /// (`src/utils/worktree.ts:825-855`), so a configured hook must not hijack
-    /// a git worktree — the hook only ever runs for the hook-based arm.
-    #[test]
-    fn a_git_based_record_takes_the_git_arm_even_with_a_hook_configured() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let (_dir, repo) = repository();
-        let (_worktree, record) = fresh_worktree_record(&repo, "gitarm", true);
-        assert!(!record.hook_based, "the fixture is a git-based record");
-        let worktree_path = PathBuf::from(&record.worktree_path);
-        assert!(worktree_path.join(".git").exists());
-
-        let mut workspace = Workspace::new(&worktree_path, &[]).unwrap();
-        let mut session = Some(WorktreeSession::from_persisted(&record));
-
-        // A hook that would fail loudly if it ever ran: it removes a path that
-        // does not exist and then writes a marker the test can look for.
-        let marker = repo.join("hook-ran.txt");
-        let shell = crate::hooks::HookShell::default_for_platform();
-        let script = if cfg!(windows) {
-            format!(
-                "Set-Content -LiteralPath '{}' -Value 'ran'",
-                marker.display()
-            )
-        } else {
-            format!("echo ran > '{}'", marker.display())
-        };
-        let hooks = worktree_remove_runner(crate::hooks::HookCommand::shell_command(script, shell));
-
-        let message = exit_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-            Some(&hooks),
-        )
-        .unwrap();
-
-        assert!(
-            !worktree_path.exists(),
-            "the git arm must still delete a git worktree"
-        );
-        assert_eq!(
-            message,
-            format!(
-                "Exited and removed worktree at {}. Session is now back in {}.",
-                record.worktree_path, record.original_cwd
-            )
-        );
-        assert!(
-            !marker.exists(),
-            "a configured WorktreeRemove hook must not run for a git-based record"
-        );
-        let listed = Command::new("git")
-            .args(["worktree", "list", "--porcelain"])
-            .current_dir(plain(&repo))
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&listed.stdout).into_owned();
-        assert!(
-            !text.contains(&record.worktree_path),
-            "the worktree registration must be gone: {text}"
-        );
-    }
-
-    /// `from_persisted` must carry `hook_based` in both directions. The
-    /// transcript field exists (`src/utils/sessionStorage.ts:2946`) and
-    /// `PersistedWorktreeSession` already models it (`rust/session.rs:407`);
-    /// dropping it here is what made `remove` take the wrong arm after a
-    /// `--resume`.
-    #[test]
-    fn from_persisted_round_trips_hook_based() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        fs::create_dir_all(&launch).unwrap();
-
-        for hook_based in [true, false] {
-            let record = crate::session::PersistedWorktreeSession {
-                original_cwd: launch.to_string_lossy().into_owned(),
-                worktree_path: launch.join("wt").to_string_lossy().into_owned(),
-                worktree_name: "wt".to_owned(),
-                worktree_branch: None,
-                original_branch: None,
-                original_head_commit: None,
-                session_id: "s".to_owned(),
-                tmux_session_name: None,
-                hook_based,
-            };
-            let session = WorktreeSession::from_persisted(&record);
-            assert_eq!(
-                session.hook_based, hook_based,
-                "from_persisted dropped `hook_based`"
-            );
-            let persisted = session.to_persisted("s");
-            assert_eq!(
-                persisted.hook_based, hook_based,
-                "to_persisted dropped `hook_based`"
-            );
-            assert_eq!(
-                WorktreeSession::from_persisted(&persisted),
-                session,
-                "the record must survive a full transcript round trip"
-            );
-        }
-
-        // The JSON spelling is legacy's, not this port's invention: a transcript
-        // written by legacy says `hookBased`, and `serde` must read it.
-        let json = json!({
-            "originalCwd": launch,
-            "worktreePath": launch.join("wt"),
-            "worktreeName": "wt",
-            "sessionId": "s",
-            "hookBased": true
-        });
-        let parsed = crate::session::PersistedWorktreeSession::from_transcript_value(Some(&json))
-            .expect("a legacy transcript row");
-        assert!(parsed.hook_based, "`hookBased` must deserialize");
-        assert!(WorktreeSession::from_persisted(&parsed).hook_based);
-    }
-
-    // -----------------------------------------------------------------------
-    // Registered (session) hooks + the base hook input. Legacy anchors:
-    // `hasWorktreeCreateHook` (`src/utils/hooks.ts:4910-4920`) and
-    // `createBaseHookInput` (`:300-325`).
-    // -----------------------------------------------------------------------
-
-    /// Holder for the binary-wide process-environment lock plus the two config
-    /// homes it pins. Restores both variables on drop, so a panic inside one of
-    /// the tests below cannot leak `CODENESS_CONFIG_DIR` into another test in
-    /// this binary — the same rule `test_support::process_env_guard` documents.
-    ///
-    /// Pinning both homes is what makes the settings half of
-    /// [`configured_worktree_hooks_for`] hermetic: `codeness_home/settings.json`
-    /// is the user source, `legacy_home/settings.json` (`~/.doge`) is the chain
-    /// every legacy read also sees (`rust/config.rs:3061-3081`).
-    struct PinnedHomes {
-        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-        /// The one binary-wide lock, plus cwd restore-on-drop. Declared last so
-        /// it outlives `Drop`'s environment restore and only then releases the
-        /// lock. The worktree exit paths `process.chdir` internally; without
-        /// this, a hook-order test would leave the process in another test's
-        /// fixture and a parallel relative-path read would follow it.
-        _cwd: crate::test_support::CwdGuard,
-    }
-
-    impl PinnedHomes {
-        fn new(config_home: &Path, legacy_home: &Path) -> Self {
-            let cwd = crate::test_support::CwdGuard::hold();
-            let mut previous = Vec::new();
-            for (key, value) in [
-                ("CODENESS_CONFIG_DIR", config_home),
-                ("CLAUDE_CONFIG_DIR", legacy_home),
-            ] {
-                previous.push((key, std::env::var_os(key)));
-                // SAFETY: `CwdGuard::hold` took the same binary-wide lock as
-                // `process_env_guard`, and `Drop` restores the exact prior
-                // value (or unsets) before that lock is released.
-                unsafe {
-                    std::env::set_var(key, value);
-                }
-            }
-            Self {
-                previous,
-                _cwd: cwd,
-            }
-        }
-    }
-
-    impl Drop for PinnedHomes {
-        fn drop(&mut self) {
-            // SAFETY: still holding the binary-wide lock; `take` empties the
-            // list so this runs once.
-            unsafe {
-                for (key, value) in self.previous.drain(..) {
-                    match value {
-                        Some(value) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
-    }
-
-    /// Register one command hook under `session_id` in the live process store
-    /// ([`crate::hooks::with_session_hooks`]), after clearing that id so a
-    /// repeated run cannot stack two entries. The id is unique per test, which
-    /// is why the store lock's exclusivity is enough.
-    fn register_session_command(
-        session_id: &str,
-        event: HookEvent,
-        command: crate::hooks::HookCommand,
-    ) {
-        crate::hooks::with_session_hooks(|store| {
-            store.clear_session_hooks(session_id);
-            store.add_session_hook(
-                session_id,
-                event,
-                "",
-                crate::hooks::SessionHook::Command(command),
-                None,
-                false,
-            );
-        });
-    }
-
-    /// The `create_hook_command` contract plus a copy of the stdin document, so
-    /// a test can assert what the hook was actually sent rather than what the
-    /// builder intended to send.
-    fn capturing_create_hook_command(target: &Path, capture: &Path) -> crate::hooks::HookCommand {
-        let shell = crate::hooks::HookShell::default_for_platform();
-        let literal = |path: &Path| {
-            let text = path.to_string_lossy().into_owned();
-            if cfg!(windows) {
-                format!("'{}'", text.replace('\'', "''"))
-            } else {
-                format!("'{}'", text.replace('\'', "'\\''"))
-            }
-        };
-        let script = if cfg!(windows) {
-            format!(
-                "$raw=[Console]::In.ReadToEnd(); \
-                 Set-Content -LiteralPath {} -Value $raw -NoNewline; \
-                 $j=$raw | ConvertFrom-Json; \
-                 $p=Join-Path {} $j.name; \
-                 New-Item -ItemType Directory -Force -Path $p | Out-Null; \
-                 Write-Output $p",
-                literal(capture),
-                literal(target)
-            )
-        } else {
-            format!(
-                "raw=$(cat); printf '%s' \"$raw\" > {}; \
-                 n=$(printf '%s' \"$raw\" | sed -n 's/.*\"name\":\"\\([^\"]*\\)\".*/\\1/p'); \
-                 p={}/$n; mkdir -p \"$p\" && printf '%s' \"$p\"",
-                literal(capture),
-                literal(target)
-            )
-        };
-        crate::hooks::HookCommand::shell_command(script, shell)
-    }
-
-    /// A `WorktreeRemove` hook that records its stdin and leaves the tree alone:
-    /// legacy does not verify the directory afterwards (`src/utils/worktree.ts:830-835`),
-    /// so this is a legitimate hook and the fixture stays inspectable.
-    fn capturing_remove_hook_command(capture: &Path) -> crate::hooks::HookCommand {
-        let shell = crate::hooks::HookShell::default_for_platform();
-        let text = capture.to_string_lossy().into_owned();
-        let script = if cfg!(windows) {
-            format!(
-                "$raw=[Console]::In.ReadToEnd(); Set-Content -LiteralPath '{}' -Value $raw -NoNewline",
-                text.replace('\'', "''")
-            )
-        } else {
-            format!("cat > '{}'", text.replace('\'', "'\\''"))
-        };
-        crate::hooks::HookCommand::shell_command(script, shell)
-    }
-
-    fn captured_payload(path: &Path) -> Value {
-        let text = fs::read_to_string(path).unwrap_or_else(|error| {
-            panic!("the hook wrote no capture at {}: {error}", path.display())
-        });
-        serde_json::from_str(&text)
-            .unwrap_or_else(|error| panic!("the hook's stdin was not JSON ({error}): {text}"))
-    }
-
-    /// The directory a hook child was actually spawned in, written by the
-    /// fixtures below with the shell's own `pwd`.
-    ///
-    /// On Windows the PowerShell spelling is
-    /// `[System.IO.Directory]::GetCurrentDirectory()` — the process working
-    /// directory verbatim, where `Get-Location` would reformat it through the
-    /// provider. De-verbatim'd with [`display_path`] so it compares against a
-    /// workspace root.
-    fn captured_dir(path: &Path) -> PathBuf {
-        let text = fs::read_to_string(path)
-            .unwrap_or_else(|error| panic!("the hook wrote no cwd at {}: {error}", path.display()));
-        plain(Path::new(text.trim().trim_matches('"')))
-    }
-
-    /// [`capturing_create_hook_command`] plus the child's own `pwd`: it writes
-    /// its stdin and working directory, then creates and prints the worktree
-    /// path as the create hook must.
-    fn cwd_capturing_create_hook_command(
-        target: &Path,
-        capture: &Path,
-        cwd_capture: &Path,
-    ) -> crate::hooks::HookCommand {
-        let shell = crate::hooks::HookShell::default_for_platform();
-        let literal = |path: &Path| {
-            let text = path.to_string_lossy().into_owned();
-            if cfg!(windows) {
-                format!("'{}'", text.replace('\'', "''"))
-            } else {
-                format!("'{}'", text.replace('\'', "'\\''"))
-            }
-        };
-        let script = if cfg!(windows) {
-            format!(
-                "$raw=[Console]::In.ReadToEnd(); \
-                 Set-Content -LiteralPath {} -Value $raw -NoNewline; \
-                 Set-Content -LiteralPath {} -Value ([System.IO.Directory]::GetCurrentDirectory()) -NoNewline; \
-                 $j=$raw | ConvertFrom-Json; \
-                 $p=Join-Path {} $j.name; \
-                 New-Item -ItemType Directory -Force -Path $p | Out-Null; \
-                 Write-Output $p",
-                literal(capture),
-                literal(cwd_capture),
-                literal(target)
-            )
-        } else {
-            format!(
-                "raw=$(cat); printf '%s' \"$raw\" > {}; \
-                 pwd > {}; \
-                 n=$(printf '%s' \"$raw\" | sed -n 's/.*\"name\":\"\\([^\"]*\\)\".*/\\1/p'); \
-                 p={}/$n; mkdir -p \"$p\" && printf '%s' \"$p\"",
-                literal(capture),
-                literal(cwd_capture),
-                literal(target)
-            )
-        };
-        crate::hooks::HookCommand::shell_command(script, shell)
-    }
-
-    /// [`capturing_remove_hook_command`] plus the child's own `pwd`.
-    fn cwd_capturing_remove_hook_command(
-        capture: &Path,
-        cwd_capture: &Path,
-    ) -> crate::hooks::HookCommand {
-        let shell = crate::hooks::HookShell::default_for_platform();
-        let literal = |path: &Path| {
-            let text = path.to_string_lossy().into_owned();
-            if cfg!(windows) {
-                format!("'{}'", text.replace('\'', "''"))
-            } else {
-                format!("'{}'", text.replace('\'', "'\\''"))
-            }
-        };
-        let script = if cfg!(windows) {
-            format!(
-                "$raw=[Console]::In.ReadToEnd(); \
-                 Set-Content -LiteralPath {} -Value $raw -NoNewline; \
-                 Set-Content -LiteralPath {} -Value ([System.IO.Directory]::GetCurrentDirectory()) -NoNewline",
-                literal(capture),
-                literal(cwd_capture)
-            )
-        } else {
-            format!("cat > {}; pwd > {}", literal(capture), literal(cwd_capture))
-        };
-        crate::hooks::HookCommand::shell_command(script, shell)
-    }
-
-    /// Task 1: a hook registered through the session store — legacy's
-    /// `getRegisteredHooks()` / `AppState.sessionHooks` half of
-    /// `hasWorktreeCreateHook` (`src/utils/hooks.ts:4913`) — must reach the
-    /// runner the gate reads. Before this lane the settings chain was the only
-    /// source, so this assertion failed and `enter` fell back to git.
-    #[test]
-    fn a_session_registered_create_hook_reaches_the_production_runner() {
-        let outside = crate::test_support::tempdir();
-        let trees = outside.path().join("trees");
-        fs::create_dir_all(&trees).unwrap();
-        let config_home = tempfile::tempdir().unwrap();
-        let legacy_home = tempfile::tempdir().unwrap();
-        let _homes = PinnedHomes::new(config_home.path(), legacy_home.path());
-        let _store = crate::hooks::lock_session_hooks_store();
-
-        let session_id = "r3-worktree-hooks-detection";
-        let command = create_hook_command(&trees);
-        register_session_command(session_id, HookEvent::WorktreeCreate, command.clone());
-
-        let hooks = configured_worktree_hooks_for(session_id, outside.path());
-        let registered = hooks.commands_for(HookEvent::WorktreeCreate);
-        assert_eq!(
-            registered
-                .iter()
-                .filter(|hook| hook.command_text() == command.command_text())
-                .count(),
-            1,
-            "the live session store must contribute exactly its one hook: {registered:?}"
-        );
-        assert!(
-            has_worktree_create_hook(Some(&hooks)),
-            "legacy's gate must see a registered hook, not only a settings one"
-        );
-        assert_eq!(hooks.session_id(), Some(session_id), "the base input's id");
-        assert_eq!(
-            hooks.session_cwd(),
-            Some(outside.path()),
-            "the hook child must spawn in the session root, not the process cwd"
-        );
-
-        crate::hooks::with_session_hooks(|store| store.clear_session_hooks(session_id));
-    }
-
-    /// Task 1, precedence half: the registered hook is detected INSIDE a real
-    /// repository, and `createWorktreeForSession` therefore takes the hook arm
-    /// before `findGitRoot` (`src/utils/worktree.ts:715-737`) — no
-    /// `.claude/worktrees/...` directory may appear.
-    #[test]
-    fn a_session_registered_create_hook_outranks_git() {
-        let (_dir, repo) = repository();
-        let trees = crate::test_support::tempdir();
-        let config_home = tempfile::tempdir().unwrap();
-        let legacy_home = tempfile::tempdir().unwrap();
-        let _homes = PinnedHomes::new(config_home.path(), legacy_home.path());
-        let _store = crate::hooks::lock_session_hooks_store();
-
-        let session_id = "r3-worktree-hooks-outranks";
-        register_session_command(
-            session_id,
-            HookEvent::WorktreeCreate,
-            create_hook_command(trees.path()),
-        );
-        let hooks = configured_worktree_hooks_for(session_id, &repo);
-
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "registered" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap();
-
-        let record = session.expect("the hook arm records a session");
-        assert!(
-            record.hook_based,
-            "the registered hook selected the hook arm"
-        );
-        assert_eq!(
-            PathBuf::from(&record.worktree_path),
-            trees.path().join("registered")
-        );
-        assert!(
-            trees.path().join("registered").is_dir(),
-            "the registered hook ran"
-        );
-        assert!(
-            !repo
-                .join(".claude")
-                .join("worktrees")
-                .join("registered")
-                .exists(),
-            "the git arm must not have run"
-        );
-
-        crate::hooks::with_session_hooks(|store| store.clear_session_hooks(session_id));
-    }
-
-    /// Task 1, precedence the other way: a hook in the settings chain still
-    /// outranks a registered one. Both are configured for the same slug, so the
-    /// path that comes back names the winner; legacy's
-    /// `executeWorktreeCreateHook` takes the first succeeded non-empty output
-    /// (`src/utils/hooks.ts:4944-4957`) and `getHooksConfig` pushes the
-    /// settings snapshot first (`:1509-1545`).
-    #[test]
-    fn a_settings_create_hook_still_wins_over_a_registered_one() {
-        let outside = crate::test_support::tempdir();
-        let settings_trees = outside.path().join("settings-trees");
-        let registered_trees = outside.path().join("registered-trees");
-        fs::create_dir_all(&settings_trees).unwrap();
-        fs::create_dir_all(&registered_trees).unwrap();
-        let config_home = tempfile::tempdir().unwrap();
-        let legacy_home = tempfile::tempdir().unwrap();
-        // The settings hook is written into the user source the production
-        // resolver reads, so this test exercises the whole chain rather than a
-        // hand-assembled runner.
-        let settings_command = create_hook_command(&settings_trees);
-        let settings = json!({
-            "hooks": {
-                "WorktreeCreate": [{
-                    "matcher": "",
-                    "hooks": [{
-                        "type": "command",
-                        "command": settings_command.command_text(),
-                    }]
-                }]
-            }
-        });
-        fs::write(
-            config_home.path().join("settings.json"),
-            serde_json::to_string_pretty(&settings).unwrap(),
-        )
-        .unwrap();
-        let _homes = PinnedHomes::new(config_home.path(), legacy_home.path());
-        let _store = crate::hooks::lock_session_hooks_store();
-
-        let session_id = "r3-worktree-hooks-precedence";
-        let registered_command = create_hook_command(&registered_trees);
-        register_session_command(
-            session_id,
-            HookEvent::WorktreeCreate,
-            registered_command.clone(),
-        );
-        // The hook cwd is irrelevant to this precedence question and is
-        // re-stamped by `enter_with_hooks`; the launch directory only exists
-        // further down.
-        let hooks = configured_worktree_hooks_for(session_id, outside.path());
-        let create_hooks = hooks.commands_for(HookEvent::WorktreeCreate);
-        // The settings hook must be present AND come before the registered one.
-        // Both texts are the raw shell scripts (`command_text` unwraps the
-        // shell), so the position is what proves the order; the enter below
-        // proves the order is what decides the winner.
-        let settings_at = create_hooks
-            .iter()
-            .position(|hook| hook.command_text() == settings_command.command_text())
-            .unwrap_or_else(|| panic!("the settings hook must be configured: {create_hooks:?}"));
-        let registered_at = create_hooks
-            .iter()
-            .position(|hook| hook.command_text() == registered_command.command_text())
-            .unwrap_or_else(|| panic!("the registered hook must be configured: {create_hooks:?}"));
-        assert!(
-            settings_at < registered_at,
-            "settings hooks run first (getHooksConfig pushes the snapshot first): {create_hooks:?}"
-        );
-
-        let launch = outside.path().join("launch");
-        fs::create_dir_all(&launch).unwrap();
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        let mut session = None;
-        enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "winner" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap();
-
-        let record = session.expect("the hook arm records a session");
-        assert_eq!(
-            PathBuf::from(&record.worktree_path),
-            settings_trees.join("winner"),
-            "the settings hook's output must win"
-        );
-        assert!(
-            !registered_trees.join("winner").exists(),
-            "the registered hook must not have run once the settings hook succeeded"
-        );
-
-        crate::hooks::with_session_hooks(|store| store.clear_session_hooks(session_id));
-    }
-
-    /// Single-quote `path` for the platform's hook shell.
-    fn shell_literal(path: &Path) -> String {
-        let text = path.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            format!("'{}'", text.replace('\'', "''"))
-        } else {
-            format!("'{}'", text.replace('\'', "'\\''"))
-        }
-    }
-
-    /// A `WorktreeCreate` command hook that appends `label` to `log` and, when
-    /// `target` is given, creates `<target>/<name>` and prints it. With no
-    /// target it is a configured hook that supplies no path, which is what lets
-    /// a test observe a LATER tier running.
-    fn logging_create_hook(
-        log: &Path,
-        label: &str,
-        target: Option<&Path>,
-    ) -> crate::hooks::HookCommand {
-        let shell = crate::hooks::HookShell::default_for_platform();
-        let script = match (cfg!(windows), target) {
-            (true, None) => format!(
-                "Add-Content -LiteralPath {} -Value {label}",
-                shell_literal(log)
-            ),
-            (true, Some(target)) => format!(
-                "Add-Content -LiteralPath {} -Value {label}; \
-                 $j=[Console]::In.ReadToEnd() | ConvertFrom-Json; \
-                 $p=Join-Path {} $j.name; \
-                 New-Item -ItemType Directory -Force -Path $p | Out-Null; \
-                 Write-Output $p",
-                shell_literal(log),
-                shell_literal(target)
-            ),
-            (false, None) => format!("printf '%s\\n' {label} >> {}", shell_literal(log)),
-            (false, Some(target)) => format!(
-                "printf '%s\\n' {label} >> {}; \
-                 n=$(cat | sed -n 's/.*\"name\":\"\\([^\"]*\\)\".*/\\1/p'); \
-                 p={}/$n; mkdir -p \"$p\" && printf '%s' \"$p\"",
-                shell_literal(log),
-                shell_literal(target)
-            ),
-        };
-        crate::hooks::HookCommand::shell_command(script, shell)
-    }
-
-    /// A `WorktreeRemove` command hook that appends `label` to `log` and leaves
-    /// the tree alone: legacy never verifies the directory afterwards
-    /// (`src/utils/worktree.ts:830-835`), so this is a legitimate hook.
-    fn logging_remove_hook(log: &Path, label: &str) -> crate::hooks::HookCommand {
-        let shell = crate::hooks::HookShell::default_for_platform();
-        let script = if cfg!(windows) {
-            format!(
-                "Add-Content -LiteralPath {} -Value {label}",
-                shell_literal(log)
-            )
-        } else {
-            format!("printf '%s\\n' {label} >> {}", shell_literal(log))
-        };
-        crate::hooks::HookCommand::shell_command(script, shell)
-    }
-
-    /// Append one line to a cross-process order log. The shell hooks write with
-    /// `Add-Content` / `>>`, so the callback uses the same file and the same one
-    /// line per tier.
-    fn append_log(log: &Path, line: &str) {
-        use std::io::Write as _;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log)
-            .unwrap();
-        writeln!(file, "{line}").unwrap();
-    }
-
-    /// The tier labels a test run appended, in write order.
-    fn logged_order(log: &Path) -> Vec<String> {
-        fs::read_to_string(log)
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect()
-    }
-
-    /// The R7 residual this lane closes. Legacy's `getHooksConfig` orders each
-    /// event's hooks settings snapshot, then registered, then session
-    /// (`src/utils/hooks.ts:1509-1545`), and `executeWorktreeCreateHook` takes
-    /// the first successful non-empty output (`:4942-4956`). A registered
-    /// callback therefore supplies the path ahead of a later session-store
-    /// command, and only a settings command can outrank it.
-    ///
-    /// One settings hook, one registered callback and one session hook are all
-    /// configured, each appending its own line to one log:
-    ///
-    /// * the settings hook prints nothing, so the callback is reached;
-    /// * the callback supplies the path, so the session command must not run;
-    /// * a second enter whose callback supplies no path runs the session hook
-    ///   after the callback, which records the whole order in one log.
-    #[test]
-    fn a_registered_create_callback_runs_between_the_settings_and_session_hooks() {
-        let outside = crate::test_support::tempdir();
-        let log = outside.path().join("order.log");
-        let settings_trees = outside.path().join("settings-trees");
-        let callback_trees = outside.path().join("callback-trees");
-        let session_trees = outside.path().join("session-trees");
-        for dir in [&settings_trees, &callback_trees, &session_trees] {
-            fs::create_dir_all(dir).unwrap();
-        }
-        let config_home = tempfile::tempdir().unwrap();
-        let legacy_home = tempfile::tempdir().unwrap();
-        let settings_command = logging_create_hook(&log, "settings", None);
-        let settings = json!({
-            "hooks": {
-                "WorktreeCreate": [{
-                    "matcher": "",
-                    "hooks": [{
-                        "type": "command",
-                        "command": settings_command.command_text(),
-                    }]
-                }]
-            }
-        });
-        fs::write(
-            config_home.path().join("settings.json"),
-            serde_json::to_string_pretty(&settings).unwrap(),
-        )
-        .unwrap();
-        let _homes = PinnedHomes::new(config_home.path(), legacy_home.path());
-        let _store = crate::hooks::lock_session_hooks_store();
-
-        let session_id = "r8-worktree-hook-order-create";
-        register_session_command(
-            session_id,
-            HookEvent::WorktreeCreate,
-            logging_create_hook(&log, "session", Some(&session_trees)),
-        );
-
-        // The callback logs into the same file, so the three tiers share one
-        // order record.
-        let callback_log = log.clone();
-        let callback_target = callback_trees.clone();
-        let hooks = configured_worktree_hooks_for(session_id, outside.path())
-            .with_worktree_create_callback(Arc::new(move |input: &Value| -> Result<Value> {
-                append_log(&callback_log, "callback");
-                let name = input["name"].as_str().unwrap_or_default();
-                let path = callback_target.join(name);
-                fs::create_dir_all(&path).unwrap();
-                Ok(json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "WorktreeCreate",
-                        "worktreePath": path.to_string_lossy(),
-                    }
-                }))
-            }));
-
-        // The production runner's split: one settings command precedes the
-        // registered tier, the appended session command follows it.
-        assert_eq!(
-            hooks.commands_before_registered(HookEvent::WorktreeCreate),
-            1,
-            "the settings hook is the tier before the callback; the session store is after it"
-        );
-
-        let launch = outside.path().join("launch");
-        fs::create_dir_all(&launch).unwrap();
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        let mut session = None;
-        enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "tiered" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap();
-
-        let record = session.expect("the hook arm records a session");
-        assert_eq!(
-            PathBuf::from(&record.worktree_path),
-            callback_trees.join("tiered"),
-            "the callback's path must win over the later session command"
-        );
-        assert!(
-            !session_trees.join("tiered").exists(),
-            "the session hook must not run once the callback supplied the path"
-        );
-        assert_eq!(
-            logged_order(&log),
-            ["settings", "callback"],
-            "the settings tier runs, then the callback; the session tier is never reached"
-        );
-
-        // Second enter: a callback with no output lets the session tier run, so
-        // the log shows the callback ahead of it rather than merely beside it.
-        fs::write(&log, "").unwrap();
-        let quiet_log = log.clone();
-        let quiet = configured_worktree_hooks_for(session_id, outside.path())
-            .with_worktree_create_callback(Arc::new(move |_input: &Value| -> Result<Value> {
-                append_log(&quiet_log, "callback");
-                Ok(json!({}))
-            }));
-        let second_launch = outside.path().join("launch-2");
-        fs::create_dir_all(&second_launch).unwrap();
-        let mut workspace = Workspace::new(&second_launch, &[]).unwrap();
-        let mut session = None;
-        enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "after" }),
-            "fallback",
-            Some(&quiet),
-        )
-        .unwrap();
-
-        let record = session.expect("the session hook still supplies a path");
-        assert_eq!(
-            PathBuf::from(&record.worktree_path),
-            session_trees.join("after"),
-            "with no callback path, the session tier supplies it"
-        );
-        assert_eq!(
-            logged_order(&log),
-            ["settings", "callback", "session"],
-            "legacy's tier order: settings, registered callback, session"
-        );
-
-        crate::hooks::with_session_hooks(|store| store.clear_session_hooks(session_id));
-    }
-
-    /// The removal half of the same order. `executeWorktreeRemoveHook` runs
-    /// every configured hook and only reports whether one was configured
-    /// (`src/utils/hooks.ts:4993-5002`), so the order log is the observable:
-    /// settings command, registered callback, session command.
-    #[test]
-    fn a_registered_remove_callback_runs_between_the_settings_and_session_hooks() {
-        let outside = crate::test_support::tempdir();
-        let log = outside.path().join("order.log");
-        let launch = outside.path().join("launch");
-        let worktree = outside.path().join("hooked");
-        fs::create_dir_all(&launch).unwrap();
-        assert!(
-            find_git_root(&launch).is_none(),
-            "{} must be outside every repository, or the git arm could pass this test",
-            launch.display()
-        );
-        let record = hook_based_record(&launch, &worktree, "hooked");
-
-        let config_home = tempfile::tempdir().unwrap();
-        let legacy_home = tempfile::tempdir().unwrap();
-        let settings_command = logging_remove_hook(&log, "settings");
-        let settings = json!({
-            "hooks": {
-                "WorktreeRemove": [{
-                    "matcher": "",
-                    "hooks": [{
-                        "type": "command",
-                        "command": settings_command.command_text(),
-                    }]
-                }]
-            }
-        });
-        fs::write(
-            config_home.path().join("settings.json"),
-            serde_json::to_string_pretty(&settings).unwrap(),
-        )
-        .unwrap();
-        let _homes = PinnedHomes::new(config_home.path(), legacy_home.path());
-        let _store = crate::hooks::lock_session_hooks_store();
-
-        let session_id = "r8-worktree-hook-order-remove";
-        register_session_command(
-            session_id,
-            HookEvent::WorktreeRemove,
-            logging_remove_hook(&log, "session"),
-        );
-
-        let callback_log = log.clone();
-        let hooks = configured_worktree_hooks_for(session_id, &worktree)
-            .with_worktree_remove_callback(Arc::new(move |_input: &Value| -> Result<()> {
-                append_log(&callback_log, "callback");
-                Ok(())
-            }));
-
-        assert_eq!(
-            hooks.commands_before_registered(HookEvent::WorktreeRemove),
-            1,
-            "the settings hook is the tier before the callback; the session store is after it"
-        );
-
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        workspace.switch_root(&worktree).unwrap();
-        let mut session = Some(WorktreeSession::from_persisted(&record));
-        exit_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-            Some(&hooks),
-        )
-        .unwrap();
-
-        assert!(session.is_none(), "a successful exit clears the session");
-        assert_eq!(workspace.root(), canonical_fixture_dir(&launch).unwrap());
-        assert_eq!(
-            logged_order(&log),
-            ["settings", "callback", "session"],
-            "legacy's tier order: settings, registered callback, session"
-        );
-
-        crate::hooks::with_session_hooks(|store| store.clear_session_hooks(session_id));
-    }
-
-    /// The source `r3-worktree-hooks` could not feed: legacy's registered
-    /// callback (`registerHookCallbacks`, `src/bootstrap/state.ts:1419-1434`) is
-    /// what `hasWorktreeCreateHook()` counts besides the settings snapshot
-    /// (`src/utils/hooks.ts:4913-4919`), and `executeHooksOutsideREPL` runs it
-    /// for `hook.type === 'callback'` (`:3086-3150`). A callback-only
-    /// configuration used to fall back to git because the runner had no way to
-    /// carry one.
-    ///
-    /// The launch directory is deliberately OUTSIDE every repository, so the git
-    /// arm cannot accidentally pass this test.
-    #[test]
-    fn a_registered_create_callback_makes_enter_take_the_hook_arm() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let trees = outside.path().join("trees");
-        fs::create_dir_all(&launch).unwrap();
-        fs::create_dir_all(&trees).unwrap();
-        assert!(
-            find_git_root(&launch).is_none(),
-            "{} must be outside every repository, or the git arm could pass this test",
-            launch.display()
-        );
-
-        // The callback receives the same document a command hook reads on stdin
-        // (`executeHooksOutsideREPL` hands it `hookInput`, `:3096`).
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let observed = Arc::clone(&seen);
-        let target = trees.clone();
-        let hooks = ProcessHooks::new().with_worktree_create_callback(Arc::new(
-            move |input: &Value| -> Result<Value> {
-                observed.lock().unwrap().push(input.clone());
-                let name = input["name"].as_str().unwrap_or_default();
-                let path = target.join(name);
-                fs::create_dir_all(&path).unwrap();
-                // `:3117-3122`: the document whose `worktreePath` becomes the
-                // callback's `output`, which `executeWorktreeCreateHook` then
-                // trims into the worktree path (`:4942-4956`).
-                Ok(json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "WorktreeCreate",
-                        "worktreePath": path.to_string_lossy(),
-                    }
-                }))
-            },
-        ));
-
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        let expected_cwd = plain(workspace.root()).to_string_lossy().into_owned();
-        let mut session = None;
-        let message = enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "callback-hooked" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap();
-
-        let record = session.clone().expect("the callback arm records a session");
-        let expected = trees.join("callback-hooked");
-        assert!(
-            expected.is_dir(),
-            "the callback created it: {}",
-            expected.display()
-        );
-        assert_eq!(PathBuf::from(&record.worktree_path), expected);
-        assert!(record.hook_based, "the callback arm sets `hookBased`");
-        assert_eq!(record.worktree_branch, None);
-        assert_eq!(record.original_head_commit, None);
-        assert_eq!(workspace.root(), canonical_fixture_dir(&expected).unwrap());
-        assert_eq!(
-            message,
-            format!(
-                "Created worktree at {}. The session is now working in the worktree. Use ExitWorktree to leave mid-session, or exit the session to be prompted.",
-                expected.display()
-            )
-        );
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1, "the callback ran exactly once: {seen:?}");
-        assert_eq!(seen[0]["hook_event_name"], "WorktreeCreate");
-        assert_eq!(seen[0]["name"], "callback-hooked");
-        assert_eq!(
-            seen[0]["cwd"].as_str(),
-            Some(expected_cwd.as_str()),
-            "the callback gets the same filled base input the command hook does"
-        );
-    }
-
-    /// The removal half of the same source. `executeWorktreeRemoveHook` counts
-    /// `hasSnapshotHooks || hasRegisteredHooks` (`src/utils/hooks.ts:4970-4976`),
-    /// so a callback-only configuration must be "configured" and must run; the
-    /// answer never depends on the callback's output (`:4993-5002`), which is
-    /// why this one deletes the tree — the filesystem is the evidence that it
-    /// ran at all.
-    ///
-    /// The tree is outside every repository, so the git arm cannot accidentally
-    /// succeed.
-    #[test]
-    fn a_registered_remove_callback_removes_a_hook_based_worktree() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let worktree = outside.path().join("callback-tree");
-        fs::create_dir_all(&launch).unwrap();
-        assert!(
-            find_git_root(&launch).is_none(),
-            "{} must be outside every repository, or the git arm could pass this test",
-            launch.display()
-        );
-        let record = hook_based_record(&launch, &worktree, "callback-tree");
-        fs::write(worktree.join("inside.txt"), "x\n").unwrap();
-
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let observed = Arc::clone(&seen);
-        let hooks = ProcessHooks::new().with_worktree_remove_callback(Arc::new(
-            move |input: &Value| -> Result<()> {
-                observed.lock().unwrap().push(input.clone());
-                let path = input["worktree_path"].as_str().unwrap_or_default();
-                fs::remove_dir_all(path)?;
-                Ok(())
-            },
-        ));
-
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        workspace.switch_root(&worktree).unwrap();
-        let mut session = Some(WorktreeSession::from_persisted(&record));
-        let message = exit_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-            Some(&hooks),
-        )
-        .unwrap();
-
-        assert!(
-            !worktree.exists(),
-            "the callback deleted {}",
-            worktree.display()
-        );
-        assert!(session.is_none(), "a successful exit clears the session");
-        assert_eq!(workspace.root(), canonical_fixture_dir(&launch).unwrap());
-        assert_eq!(
-            message,
-            format!(
-                "Exited and removed worktree at {}. Session is now back in {}.",
-                record.worktree_path, record.original_cwd
-            )
-        );
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1, "the callback ran exactly once: {seen:?}");
-        assert_eq!(seen[0]["hook_event_name"], "WorktreeRemove");
-        assert_eq!(
-            seen[0]["worktree_path"].as_str(),
-            Some(worktree.to_string_lossy().as_ref())
-        );
-    }
-
-    /// The callback is event-scoped and sits where legacy puts it:
-    ///
-    /// * a `WorktreeRemove` callback is not a `WorktreeCreate` hook, so inside a
-    ///   repository `enter` still takes the git arm — `hasWorktreeCreateHook`
-    ///   keys on the event (`src/utils/hooks.ts:4911`);
-    /// * with a command hook and a callback both configured, the command's
-    ///   output wins: `getHooksConfig` pushes the settings snapshot before the
-    ///   registered matchers (`:1519-1529`) and `executeWorktreeCreateHook` takes
-    ///   the first successful non-empty output (`:4944-4946`).
-    #[test]
-    fn a_remove_callback_is_not_a_create_hook_and_a_command_hook_still_wins() {
-        let (_dir, repo) = repository();
-        let remove_only = ProcessHooks::new().with_worktree_remove_callback(Arc::new(
-            |_input: &Value| -> Result<()> {
-                panic!("a WorktreeRemove callback must not run for a git-based record")
-            },
-        ));
-        assert!(
-            !has_worktree_create_hook(Some(&remove_only)),
-            "the gate must key on the create source, not on any worktree hook"
-        );
-
-        let mut workspace = Workspace::new(&repo, &[]).unwrap();
-        let mut session = None;
-        enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "gitwins" }),
-            "fallback",
-            Some(&remove_only),
-        )
-        .unwrap();
-        let record = session.expect("the git arm records a session");
-        assert!(
-            !record.hook_based,
-            "a remove callback alone must not select the hook arm"
-        );
-        assert_eq!(
-            PathBuf::from(&record.worktree_path),
-            plain(&repo)
-                .join(".claude")
-                .join("worktrees")
-                .join("gitwins")
-        );
-
-        // Precedence: the command hook's tree is the one that comes back.
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let command_trees = outside.path().join("command-trees");
-        let callback_trees = outside.path().join("callback-trees");
-        fs::create_dir_all(&launch).unwrap();
-        fs::create_dir_all(&command_trees).unwrap();
-        fs::create_dir_all(&callback_trees).unwrap();
-
-        let callback_target = callback_trees.clone();
-        let hooks = ProcessHooks::new()
-            .with_command(
-                HookEvent::WorktreeCreate,
-                create_hook_command(&command_trees),
-            )
-            .with_worktree_create_callback(Arc::new(move |input: &Value| -> Result<Value> {
-                let name = input["name"].as_str().unwrap_or_default();
-                let path = callback_target.join(name);
-                fs::create_dir_all(&path).unwrap();
-                Ok(json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "WorktreeCreate",
-                        "worktreePath": path.to_string_lossy(),
-                    }
-                }))
-            }));
-
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        let mut session = None;
-        enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "ordered" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap();
-        let record = session.expect("the hook arm records a session");
-        assert_eq!(
-            PathBuf::from(&record.worktree_path),
-            command_trees.join("ordered"),
-            "the command hook's output must win, as the settings source runs first"
-        );
-    }
-
-    /// The session store's `FunctionHook` entries are NOT a worktree source,
-    /// and this test keeps it that way instead of half-wiring a registry.
-    ///
-    /// Legacy's `hasWorktreeCreateHook()` never reads `AppState.sessionHooks`
-    /// (`src/utils/hooks.ts:4910-4920`), and `executeHooksOutsideREPL` rejects
-    /// `type: 'function'` outside the REPL (`:3172-3186`), so a function hook
-    /// there can never supply a worktree path in legacy either. This port's
-    /// store keeps only the hook's identity — a callback is not plain data the
-    /// store can hold — so the runner's registered-callback slot is the bridge,
-    /// not the store.
-    #[test]
-    fn a_session_function_hook_does_not_select_the_create_arm() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        fs::create_dir_all(&launch).unwrap();
-        let config_home = tempfile::tempdir().unwrap();
-        let legacy_home = tempfile::tempdir().unwrap();
-        let _homes = PinnedHomes::new(config_home.path(), legacy_home.path());
-        let _store = crate::hooks::lock_session_hooks_store();
-
-        let session_id = "r7-worktree-function-hooks-store";
-        crate::hooks::with_session_hooks(|store| {
-            store.clear_session_hooks(session_id);
-            store.add_function_hook(
-                session_id,
-                HookEvent::WorktreeCreate,
-                "",
-                "function hooks cannot return a worktree path",
-                None,
-                Some("r7-fn-1"),
-            );
-        });
-
-        let hooks = configured_worktree_hooks_for(session_id, outside.path());
-        assert!(
-            !has_worktree_create_hook(Some(&hooks)),
-            "a session function hook must not make legacy's gate true"
-        );
-
-        // The arm it would otherwise take is legacy's git-only refusal, not a
-        // half-run function hook and not a silent git attempt outside a repo.
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        let mut session = None;
-        let error = enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "fn-only" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(
-            error,
-            "Cannot create a worktree: not in a git repository and no WorktreeCreate hooks are configured. Configure WorktreeCreate/WorktreeRemove hooks in settings.json to use worktree isolation with other VCS systems."
-        );
-        assert!(session.is_none());
-
-        crate::hooks::with_session_hooks(|store| store.clear_session_hooks(session_id));
-    }
-
-    /// `executeWorktreeCreateHook`'s two failure sentences (`:4947-4954`) carry
-    /// the callback's own text, with legacy's `callback` label
-    /// (`${r.command}: ${r.output.trim() || 'no output'}`, `:4950`).
-    #[test]
-    fn a_registered_create_callback_failure_uses_legacys_message() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        fs::create_dir_all(&launch).unwrap();
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-
-        // A thrown callback is `succeeded: false` with the thrown message as its
-        // output (`:3134-3148`).
-        let failing = ProcessHooks::new().with_worktree_create_callback(Arc::new(
-            |_input: &Value| -> Result<Value> { Err(anyhow::anyhow!("boom")) },
-        ));
-        let mut session = None;
-        let error = enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "thrown" }),
-            "fallback",
-            Some(&failing),
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(error, "WorktreeCreate hook failed: callback: boom");
-        assert!(session.is_none(), "a failed create records nothing");
-
-        // A document with no path contributes no output, so the batch has none
-        // and legacy says so (`:4951-4953`).
-        let quiet = ProcessHooks::new().with_worktree_create_callback(Arc::new(
-            |_input: &Value| -> Result<Value> { Ok(json!({})) },
-        ));
-        let error = enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "quiet" }),
-            "fallback",
-            Some(&quiet),
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(error, "WorktreeCreate hook failed: no successful output");
-        assert!(session.is_none());
-    }
-
-    /// Task 2: every base field `WorktreeCreate` can know is on the wire.
-    /// Legacy's `createBaseHookInput` fills `session_id`, `transcript_path` and
-    /// `cwd` (`src/utils/hooks.ts:300-325`); before this lane the port sent
-    /// `""`, `""` and the process cwd.
-    #[test]
-    fn a_worktree_create_hook_receives_the_filled_base_input() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let trees = outside.path().join("trees");
-        fs::create_dir_all(&launch).unwrap();
-        fs::create_dir_all(&trees).unwrap();
-        let capture = outside.path().join("create-input.json");
-        let config_home = tempfile::tempdir().unwrap();
-        let legacy_home = tempfile::tempdir().unwrap();
-        let _homes = PinnedHomes::new(config_home.path(), legacy_home.path());
-
-        let session_id = "r3-worktree-hooks-base-input";
-        let mut hooks = ProcessHooks::new().with_command(
-            HookEvent::WorktreeCreate,
-            capturing_create_hook_command(&trees, &capture),
-        );
-        hooks.set_session_id(session_id);
-
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        // The session cwd the hook must be told about: `Workspace::root()` is
-        // canonicalized, which is exactly why the expectation is taken from it
-        // rather than from the raw temp path.
-        let expected_cwd = plain(workspace.root()).to_string_lossy().into_owned();
-        let mut session = None;
-        enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "observed" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap();
-
-        let payload = captured_payload(&capture);
-        assert_eq!(payload["session_id"], session_id);
-        assert_eq!(payload["hook_event_name"], "WorktreeCreate");
-        assert_eq!(payload["name"], "observed");
-        assert_eq!(
-            payload["cwd"].as_str(),
-            Some(expected_cwd.as_str()),
-            "`cwd` is the session cwd, not whatever the process directory happens to be"
-        );
-        let transcript = payload["transcript_path"]
-            .as_str()
-            .unwrap_or_else(|| panic!("transcript_path must be a string: {payload}"));
-        assert!(
-            !transcript.is_empty(),
-            "legacy always has a transcript path"
-        );
-        let data_dir = crate::bootstrap::LifecyclePaths::resolve()
-            .expect("a pinned config home resolves")
-            .data_dir;
-        let expected = crate::git_operation::session_transcript_path(
-            &data_dir,
-            Path::new(&expected_cwd),
-            session_id,
-        );
-        assert_eq!(
-            PathBuf::from(transcript),
-            expected,
-            "the transcript is the session's JSONL under the launch project directory"
-        );
-    }
-
-    /// Task 2 for the removal arm, whose `cwd` is the value legacy's `getCwd()`
-    /// still reports at cleanup time — the worktree — while the transcript is
-    /// keyed on the launch directory (`src/utils/worktree.ts:822-825`,
-    /// `src/utils/sessionStorage.ts:202-225`).
-    #[test]
-    fn a_worktree_remove_hook_receives_the_filled_base_input() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let worktree = outside.path().join("hooked");
-        fs::create_dir_all(&launch).unwrap();
-        let record = hook_based_record(&launch, &worktree, "hooked");
-        let capture = outside.path().join("remove-input.json");
-        let config_home = tempfile::tempdir().unwrap();
-        let legacy_home = tempfile::tempdir().unwrap();
-        let _homes = PinnedHomes::new(config_home.path(), legacy_home.path());
-
-        let session_id = "r3-worktree-hooks-remove-input";
-        let mut hooks = ProcessHooks::new().with_command(
-            HookEvent::WorktreeRemove,
-            capturing_remove_hook_command(&capture),
-        );
-        hooks.set_session_id(session_id);
-
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        workspace.switch_root(&worktree).unwrap();
-        // The session cwd at cleanup time: still the worktree, because legacy's
-        // `getCwd()` is state and `cleanupWorktree` has not moved it yet.
-        let expected_cwd = plain(workspace.root()).to_string_lossy().into_owned();
-        let mut session = Some(WorktreeSession::from_persisted(&record));
-        exit_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-            Some(&hooks),
-        )
-        .unwrap();
-
-        let payload = captured_payload(&capture);
-        assert_eq!(payload["session_id"], session_id);
-        assert_eq!(payload["hook_event_name"], "WorktreeRemove");
-        assert_eq!(
-            PathBuf::from(payload["worktree_path"].as_str().unwrap()),
-            plain(&worktree)
-        );
-        assert_eq!(
-            payload["cwd"].as_str(),
-            Some(expected_cwd.as_str()),
-            "`getCwd()` has not moved back yet when cleanupWorktree runs"
-        );
-        let data_dir = crate::bootstrap::LifecyclePaths::resolve()
-            .expect("a pinned config home resolves")
-            .data_dir;
-        let expected =
-            crate::git_operation::session_transcript_path(&data_dir, &plain(&launch), session_id);
-        assert_eq!(
-            PathBuf::from(payload["transcript_path"].as_str().unwrap()),
-            expected,
-            "the transcript stays under the launch project directory"
-        );
-    }
-
-    /// Task 1 for the create arm: the hook's CHILD PROCESS spawns in the session
-    /// cwd. Legacy's `execCommandHook` passes `cwd: safeCwd` from `getCwd()`
-    /// (`src/utils/hooks.ts:929-932`), which at create time is the launch
-    /// directory — the hook runs before `createWorktreeForSession` chdirs
-    /// (`src/utils/worktree.ts:715-728`). Before this lane the runner carried
-    /// only the session id, so the child inherited whatever directory the
-    /// process happened to be in, which the payload (`cwd`) already disagreed
-    /// with.
-    #[test]
-    fn a_worktree_create_hook_spawns_in_the_launch_root() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let trees = outside.path().join("trees");
-        fs::create_dir_all(&launch).unwrap();
-        fs::create_dir_all(&trees).unwrap();
-        let capture = outside.path().join("create-input.json");
-        let cwd_capture = outside.path().join("create-pwd.txt");
-        let config_home = tempfile::tempdir().unwrap();
-        let legacy_home = tempfile::tempdir().unwrap();
-        let _homes = PinnedHomes::new(config_home.path(), legacy_home.path());
-        let _store = crate::hooks::lock_session_hooks_store();
-
-        let session_id = "r4-worktree-hooks-create-cwd";
-        register_session_command(
-            session_id,
-            HookEvent::WorktreeCreate,
-            cwd_capturing_create_hook_command(&trees, &capture, &cwd_capture),
-        );
-
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        // `Workspace::root()` is canonicalized; the runner is expected to hold
-        // the de-verbatim form of it (see `configured_worktree_hooks_for`).
-        let expected = plain(workspace.root());
-        let hooks = configured_worktree_hooks_for(session_id, workspace.root());
-        assert_eq!(
-            hooks.session_cwd(),
-            Some(expected.as_path()),
-            "the production runner must carry the session root, not the process cwd"
-        );
-
-        let mut session = None;
-        enter_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({ "name": "spawned" }),
-            "fallback",
-            Some(&hooks),
-        )
-        .unwrap();
-
-        assert_eq!(
-            captured_dir(&cwd_capture),
-            expected,
-            "the WorktreeCreate child must run in the launch root"
-        );
-        // The payload half is R3's and does not change: both now name the same
-        // directory, which is the point.
-        let payload = captured_payload(&capture);
-        let expected_text = expected.to_string_lossy().into_owned();
-        assert_eq!(payload["cwd"].as_str(), Some(expected_text.as_str()));
-        let record = session.expect("the hook arm records a session");
-        assert!(record.hook_based);
-        assert_eq!(
-            PathBuf::from(&record.worktree_path),
-            trees.join("spawned"),
-            "the hook still supplies the worktree path"
-        );
-
-        crate::hooks::with_session_hooks(|store| store.clear_session_hooks(session_id));
-    }
-
-    /// Task 1 for the remove arm: the child spawns in the session cwd, which is
-    /// still the worktree when cleanup runs. `cleanupWorktree` chdirs to
-    /// `originalCwd` (`src/utils/worktree.ts:823`), but `getCwd()` is session
-    /// state and does not move (`src/utils/cwd.ts:19-32`), so `execCommandHook`
-    /// resolves `safeCwd` to the worktree (`src/utils/hooks.ts:929-932`) — the
-    /// same directory the payload's `cwd` reports. A deleted worktree falls back
-    /// to the process directory, which that chdir made `original_cwd`.
-    #[test]
-    fn a_worktree_remove_hook_spawns_in_the_session_worktree() {
-        let outside = crate::test_support::tempdir();
-        let launch = outside.path().join("launch");
-        let worktree = outside.path().join("hooked");
-        fs::create_dir_all(&launch).unwrap();
-        let record = hook_based_record(&launch, &worktree, "hooked");
-        let capture = outside.path().join("remove-input.json");
-        let cwd_capture = outside.path().join("remove-pwd.txt");
-        let config_home = tempfile::tempdir().unwrap();
-        let legacy_home = tempfile::tempdir().unwrap();
-        let _homes = PinnedHomes::new(config_home.path(), legacy_home.path());
-        let _store = crate::hooks::lock_session_hooks_store();
-
-        let session_id = "r4-worktree-hooks-remove-cwd";
-        register_session_command(
-            session_id,
-            HookEvent::WorktreeRemove,
-            cwd_capturing_remove_hook_command(&capture, &cwd_capture),
-        );
-
-        let mut workspace = Workspace::new(&launch, &[]).unwrap();
-        workspace.switch_root(&worktree).unwrap();
-        let expected = plain(workspace.root());
-        let hooks = configured_worktree_hooks_for(session_id, workspace.root());
-
-        let mut session = Some(WorktreeSession::from_persisted(&record));
-        exit_with_hooks(
-            &mut workspace,
-            &mut session,
-            &json!({"action": "remove", "discard_changes": true}),
-            Some(&hooks),
-        )
-        .unwrap();
-
-        assert_eq!(
-            captured_dir(&cwd_capture),
-            expected,
-            "the WorktreeRemove child runs in the worktree the session is still in"
-        );
-        let payload = captured_payload(&capture);
-        let expected_text = expected.to_string_lossy().into_owned();
-        assert_eq!(payload["cwd"].as_str(), Some(expected_text.as_str()));
-
-        crate::hooks::with_session_hooks(|store| store.clear_session_hooks(session_id));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

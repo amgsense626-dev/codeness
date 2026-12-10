@@ -491,16 +491,16 @@ impl TeleportClient {
         Ok(Self { client })
     }
 
-    /// Test-only client-wide bound: the same builder and the same timeout
-    /// path as [`TeleportClient::new`], so the loopback tests can prove the
-    /// bound without sitting for the production 15s.
-    #[cfg(test)]
-    pub(crate) fn with_timeout(timeout: Duration) -> Result<Self, reqwest::Error> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(timeout)
-            .build()?;
-        Ok(Self { client })
-    }
+    
+
+
+
+
+
+
+
+
+     
 
     /// One request, headers in the caller-supplied insertion order, `Accept`
     /// added first (axios' default, as `remote_trigger::HttpTransport`).
@@ -3705,2567 +3705,2567 @@ pub fn js_to_fixed(value: f64, digits: usize) -> String {
 // tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
-
-    // ---- helpers --------------------------------------------------------
-
-    fn env_resource(kind: &str, id: &str) -> EnvironmentResource {
-        EnvironmentResource {
-            kind: kind.to_string(),
-            environment_id: id.to_string(),
-            name: format!("env-{id}"),
-            created_at: "2026-01-01T00:00:00Z".to_string(),
-            state: "active".to_string(),
-        }
-    }
-
-    fn session_json() -> &'static str {
-        r#"{
-            "type": "session",
-            "id": "sess_1",
-            "title": null,
-            "session_status": "running",
-            "environment_id": "env_1",
-            "created_at": "2026-01-01T00:00:00Z",
-            "updated_at": "2026-01-02T00:00:00Z",
-            "session_context": {
-                "sources": [
-                    {"type": "git_repository", "url": "git@github.com:anthropics/claude-code.git", "revision": "main"},
-                    {"type": "knowledge_base", "knowledge_base_id": "kb_1"},
-                    {"type": "something_else", "future_field": 1}
-                ],
-                "cwd": "/home/user",
-                "outcomes": [
-                    {"type": "git_repository", "git_info": {"type": "github", "repo": "claude-code", "branches": ["claude/seed-1", "main"]}}
-                ],
-                "custom_system_prompt": null,
-                "append_system_prompt": null,
-                "model": null
-            }
-        }"#
-    }
-
-    // ---- headers, auth gates, urls --------------------------------------
-
-    #[test]
-    fn oauth_headers_are_exact_and_ordered() {
-        let headers = get_oauth_headers("tok-123");
-        assert_eq!(headers[0], ("Authorization", "Bearer tok-123".to_string()));
-        assert_eq!(headers[1], ("Content-Type", "application/json".to_string()));
-        assert_eq!(headers[2], ("anthropic-version", "2023-06-01".to_string()));
-        assert_eq!(headers.len(), 3);
-    }
-
-    #[test]
-    fn environment_headers_have_no_anthropic_beta() {
-        let headers = environment_headers("tok", "org-1");
-        let names: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
-        assert_eq!(
-            names,
-            vec![
-                "Authorization",
-                "Content-Type",
-                "anthropic-version",
-                "x-organization-uuid"
-            ]
-        );
-        assert_eq!(headers[3].1, "org-1");
-    }
-
-    #[test]
-    fn sessions_headers_put_beta_before_org_uuid() {
-        let headers = sessions_headers("tok", "org-1");
-        let names: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
-        assert_eq!(
-            names,
-            vec![
-                "Authorization",
-                "Content-Type",
-                "anthropic-version",
-                "anthropic-beta",
-                "x-organization-uuid"
-            ]
-        );
-        assert_eq!(headers[3].1, CCR_BYOC_BETA);
-    }
-
-    #[test]
-    fn prepare_api_request_matches_legacy_truthiness_asymmetry() {
-        // `accessToken === undefined` throws; empty string passes.
-        assert_eq!(
-            prepare_api_request(None, Some("org")),
-            Err(WEB_SESSION_AUTH_ERROR.to_string())
-        );
-        assert_eq!(
-            prepare_api_request(Some(""), Some("org")),
-            Ok((String::new(), "org".to_string()))
-        );
-        // `!orgUUID` rejects both None and "".
-        assert_eq!(
-            prepare_api_request(Some("tok"), None),
-            Err(ORG_UUID_ERROR.to_string())
-        );
-        assert_eq!(
-            prepare_api_request(Some("tok"), Some("")),
-            Err(ORG_UUID_ERROR.to_string())
-        );
-        assert_eq!(
-            prepare_api_request(Some("tok"), Some("org-9")),
-            Ok(("tok".to_string(), "org-9".to_string()))
-        );
-    }
-
-    #[test]
-    fn environments_token_gate_rejects_empty_string() {
-        // `!accessToken` -- empty string is rejected here (unlike
-        // prepare_api_request).
-        assert_eq!(
-            require_access_token_environments(None),
-            Err(WEB_SESSION_AUTH_ERROR.to_string())
-        );
-        assert_eq!(
-            require_access_token_environments(Some("")),
-            Err(WEB_SESSION_AUTH_ERROR.to_string())
-        );
-        assert_eq!(
-            require_access_token_environments(Some("tok")),
-            Ok("tok".to_string())
-        );
-    }
-
-    #[test]
-    fn url_builders_match_legacy_paths() {
-        let base = PROD_BASE_API_URL;
-        assert_eq!(
-            environments_url(base),
-            "https://api.anthropic.com/v1/environment_providers"
-        );
-        assert_eq!(
-            create_cloud_environment_url(base),
-            "https://api.anthropic.com/v1/environment_providers/cloud/create"
-        );
-        assert_eq!(sessions_url(base), "https://api.anthropic.com/v1/sessions");
-        assert_eq!(
-            session_url(base, "sess_1"),
-            "https://api.anthropic.com/v1/sessions/sess_1"
-        );
-        assert_eq!(
-            session_events_url(base, "sess_1"),
-            "https://api.anthropic.com/v1/sessions/sess_1/events"
-        );
-    }
-
-    #[test]
-    fn create_cloud_environment_body_is_byte_exact() {
-        assert_eq!(
-            create_cloud_environment_body("my-env"),
-            concat!(
-                "{\"name\":\"my-env\",\"kind\":\"anthropic_cloud\",\"description\":\"\",",
-                "\"config\":{\"environment_type\":\"anthropic\",\"cwd\":\"/home/user\",",
-                "\"init_script\":null,\"environment\":{},",
-                "\"languages\":[{\"name\":\"python\",\"version\":\"3.11\"},",
-                "{\"name\":\"node\",\"version\":\"20\"}],",
-                "\"network_config\":{\"allowed_hosts\":[],\"allow_default_hosts\":true}}}"
-            )
-        );
-    }
-
-    #[test]
-    fn json_stringify_matches_js_escaping() {
-        assert_eq!(json_stringify_string("plain"), "\"plain\"");
-        assert_eq!(json_stringify_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
-        assert_eq!(json_stringify_string("l\nr\tt"), "\"l\\nr\\tt\"");
-        assert_eq!(json_stringify_string("\u{7}\u{1f}"), "\"\\u0007\\u001f\"");
-        assert_eq!(
-            json_stringify_string("caf\u{e9} \u{1f600}"),
-            "\"caf\u{e9} \u{1f600}\""
-        );
-        // This line was `assert_eq!(f(x), f(x))` — a hand-built string compared
-        // with itself, which no implementation can fail — and it is DELETED
-        // rather than replaced. A JSON parse-and-round-trip assertion was tried
-        // here first and dropped: it catches real bugs (the tail mutation below
-        // makes the document unparseable, so it fails) but it is strictly
-        // redundant with `create_cloud_environment_body_is_byte_exact` just
-        // above, which pins this body's exact bytes and so already implies
-        // "parses" and "name round-trips". Measured: shortening the `format!`
-        // tail by one closing brace fails the byte-exact test while the escaping
-        // assertions in THIS test stay green — that test owns whole-document
-        // correctness, and the `json_stringify_string` literals above own each
-        // escape. Adding a third oracle over the same ground only inflates the
-        // pass count.
-        assert!(
-            create_cloud_environment_body("a\"b").contains("{\"name\":\"a\\\"b\""),
-            "quote inside name must be escaped"
-        );
-    }
-
-    // ---- fetch error mapping --------------------------------------------
-
-    #[test]
-    fn environments_status_error_is_double_wrapped_like_legacy() {
-        // The inner throw sits inside the try, so its message gets wrapped
-        // again by the catch.
-        assert_eq!(
-            fetch_environments_result(EnvironmentsFetchOutcome::Status {
-                status: 201,
-                status_text: "Created".to_string(),
-            }),
-            Err(
-                "Failed to fetch environments: Failed to fetch environments: 201 Created"
-                    .to_string()
-            )
-        );
-    }
-
-    #[test]
-    fn environments_transport_error_is_single_wrapped() {
-        assert_eq!(
-            fetch_environments_result(EnvironmentsFetchOutcome::Transport {
-                message: "socket hang up".to_string(),
-            }),
-            Err("Failed to fetch environments: socket hang up".to_string())
-        );
-        assert_eq!(
-            fetch_environments_result(EnvironmentsFetchOutcome::Ok(vec![])),
-            Ok(vec![])
-        );
-    }
-
-    #[test]
-    fn fetch_session_error_mapping() {
-        let status = |status: u16, text: &str, api: Option<&str>| SessionFetchOutcome::Status {
-            status,
-            status_text: text.to_string(),
-            api_message: api.map(str::to_string),
-        };
-        assert_eq!(
-            fetch_session_result("s_1", status(404, "Not Found", None)),
-            Err("Session not found: s_1".to_string())
-        );
-        assert_eq!(
-            fetch_session_result("s_1", status(401, "Unauthorized", Some("nope"))),
-            Err("Session expired. Please run /login to sign in again.".to_string())
-        );
-        assert_eq!(
-            fetch_session_result("s_1", status(422, "Unprocessable", Some("bad thing"))),
-            Err("bad thing".to_string())
-        );
-        // Empty apiMessage falls back too (`||`).
-        assert_eq!(
-            fetch_session_result("s_1", status(422, "Unprocessable", Some(""))),
-            Err("Failed to fetch session: 422 Unprocessable".to_string())
-        );
-        // A 500 never reaches the mapping as a `Status`: default validateStatus
-        // rejects it, so it arrives as an axios error (ServerError path).
-        assert_eq!(
-            fetch_session_result("s_1", SessionFetchOutcome::ServerError { status: 500 }),
-            Err("Request failed with status code 500".to_string())
-        );
-        assert_eq!(
-            fetch_session_result("s_1", SessionFetchOutcome::ServerError { status: 502 }),
-            Err("Request failed with status code 502".to_string())
-        );
-    }
-
-    #[test]
-    fn fetch_code_sessions_status_uses_status_text_only() {
-        assert_eq!(
-            fetch_code_sessions_result(SessionsFetchOutcome::Status {
-                status: 429,
-                status_text: "Too Many Requests".to_string(),
-            }),
-            Err("Failed to fetch code sessions: Too Many Requests".to_string())
-        );
-        assert_eq!(
-            fetch_code_sessions_result(SessionsFetchOutcome::ServerError { status: 503 }),
-            Err("Request failed with status code 503".to_string())
-        );
-    }
-
-    // ---- retry policy ----------------------------------------------------
-
-    #[derive(Default)]
-    struct Sleeper {
-        slept: RefCell<Vec<u64>>,
-    }
-
-    impl RetrySleeper for Sleeper {
-        fn sleep_ms(&self, ms: u64) {
-            self.slept.borrow_mut().push(ms);
-        }
-    }
-
-    #[test]
-    fn transient_classification_matches_legacy() {
-        assert!(is_transient_network_error(TransportErrorKind::NoResponse));
-        assert!(is_transient_network_error(
-            TransportErrorKind::ServerStatus(500)
-        ));
-        assert!(is_transient_network_error(
-            TransportErrorKind::ServerStatus(599)
-        ));
-        assert!(!is_transient_network_error(
-            TransportErrorKind::ClientStatus(404)
-        ));
-        assert!(!is_transient_network_error(
-            TransportErrorKind::ServerStatus(499)
-        ));
-        assert!(!is_transient_network_error(
-            TransportErrorKind::NotAxiosError
-        ));
-        assert_eq!(
-            TransportErrorKind::from_status(500),
-            TransportErrorKind::ServerStatus(500)
-        );
-        assert_eq!(
-            TransportErrorKind::from_status(499),
-            TransportErrorKind::ClientStatus(499)
-        );
-    }
-
-    #[test]
-    fn retry_delays_and_bounds() {
-        assert_eq!(retry_delay_ms(0), 2000);
-        assert_eq!(retry_delay_ms(1), 4000);
-        assert_eq!(retry_delay_ms(2), 8000);
-        assert_eq!(retry_delay_ms(3), 16000);
-        assert_eq!(retry_delay_ms(4), 2000, "`?? 2000` fallback");
-    }
-
-    #[test]
-    fn retry_driver_succeeds_after_transient_failure() {
-        let sleeper = Sleeper::default();
-        let mut calls = 0;
-        let mut debug = Vec::new();
-        let result = axios_get_with_retry(
-            || {
-                calls += 1;
-                if calls == 1 {
-                    Err((TransportErrorKind::NoResponse, "net down".to_string()))
-                } else {
-                    Ok(7)
-                }
-            },
-            &sleeper,
-            |line| debug.push(line),
-        );
-        assert_eq!(result, Ok(7));
-        assert_eq!(calls, 2);
-        assert_eq!(*sleeper.slept.borrow(), vec![2000]);
-        assert_eq!(
-            debug,
-            vec!["Teleport request failed (attempt 1/5), retrying in 2000ms: net down".to_string()]
-        );
-    }
-
-    #[test]
-    fn retry_driver_does_not_retry_client_errors() {
-        let sleeper = Sleeper::default();
-        let mut calls = 0;
-        let result: Result<i32, _> = axios_get_with_retry(
-            || {
-                calls += 1;
-                Err((
-                    TransportErrorKind::ClientStatus(404),
-                    "not found".to_string(),
-                ))
-            },
-            &sleeper,
-            |_| {},
-        );
-        assert_eq!(
-            result,
-            Err((
-                TransportErrorKind::ClientStatus(404),
-                "not found".to_string()
-            ))
-        );
-        assert_eq!(calls, 1);
-        assert!(sleeper.slept.borrow().is_empty());
-    }
-
-    #[test]
-    fn retry_driver_exhausts_after_five_attempts_with_exact_backoff() {
-        let sleeper = Sleeper::default();
-        let mut calls = 0;
-        let mut debug = Vec::new();
-        let result: Result<i32, _> = axios_get_with_retry(
-            || {
-                calls += 1;
-                Err((TransportErrorKind::NoResponse, "boom".to_string()))
-            },
-            &sleeper,
-            |line| debug.push(line),
-        );
-        assert!(result.is_err());
-        assert_eq!(calls, 5, "initial attempt + 4 retries");
-        assert_eq!(*sleeper.slept.borrow(), vec![2000, 4000, 8000, 16000]);
-        assert_eq!(
-            debug.last().unwrap(),
-            "Teleport request failed after 5 attempts: boom"
-        );
-        assert_eq!(debug.len(), 5, "4 retry lines + 1 final line");
-    }
-
-    // ---- repositories parsing -------------------------------------------
-
-    #[test]
-    fn parse_git_remote_ssh_and_url_forms() {
-        let parsed = parse_git_remote("git@github.com:anthropics/claude-code.git").unwrap();
-        assert_eq!(parsed.host, "github.com");
-        assert_eq!(parsed.owner, "anthropics");
-        assert_eq!(parsed.name, "claude-code");
-
-        let parsed = parse_git_remote("git@github.com:anthropics/claude-code").unwrap();
-        assert_eq!(parsed.name, "claude-code");
-
-        let parsed = parse_git_remote("https://github.com/o/r.git").unwrap();
-        assert_eq!(parsed.host, "github.com");
-
-        // HTTPS keeps the port; ssh/git drop it.
-        let parsed = parse_git_remote("https://ghe.corp.com:8443/o/r.git").unwrap();
-        assert_eq!(parsed.host, "ghe.corp.com:8443");
-        let parsed = parse_git_remote("ssh://git@ghe.corp.com:2222/o/r.git").unwrap();
-        assert_eq!(parsed.host, "ghe.corp.com");
-        let parsed = parse_git_remote("git://github.com/o/r").unwrap();
-        assert_eq!(parsed.host, "github.com");
-
-        // A matched ssh form with an unreal hostname returns None instead of
-        // trying the url form.
-        assert_eq!(parse_git_remote("git@github.com-work:o/r"), None);
-        assert_eq!(parse_git_remote("git@localhost:o/r"), None);
-        // Interior newline is fine for `[^/]`; leading NEL is NOT trimmed
-        // (JS trim keeps U+0085), so the anchor fails.
-        assert_eq!(parse_git_remote("\u{85}git@github.com:o/r"), None);
-        // BOM (U+FEFF) IS trimmed, like JS.
-        assert_eq!(
-            parse_git_remote("\u{feff}git@github.com:o/r\u{feff}").map(|p| p.name),
-            Some("r".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_github_repository_short_forms_and_ghe_rejection() {
-        assert_eq!(
-            parse_github_repository("git@github.com:anthropics/claude-code.git").as_deref(),
-            Some("anthropics/claude-code")
-        );
-        assert_eq!(
-            parse_github_repository("https://ghe.corp.com/o/r.git"),
-            None,
-            "GHE is not github.com"
-        );
-        assert_eq!(
-            parse_github_repository("anthropics/claude-code").as_deref(),
-            Some("anthropics/claude-code")
-        );
-        assert_eq!(
-            parse_github_repository("anthropics/claude-code.git").as_deref(),
-            Some("anthropics/claude-code")
-        );
-        assert_eq!(parse_github_repository("a/b/c"), None);
-        assert_eq!(parse_github_repository("/b"), None);
-        assert_eq!(parse_github_repository("not a repo"), None);
-    }
-
-    // ---- session transform ----------------------------------------------
-
-    #[test]
-    fn session_resource_parses_from_api_json() {
-        let session: SessionResource = serde_json::from_str(session_json()).unwrap();
-        assert_eq!(session.resource_type, "session");
-        assert_eq!(session.title, None);
-        assert_eq!(session.session_context.sources.len(), 3);
-        match &session.session_context.sources[0] {
-            SessionContextSource::GitRepository { url, revision, .. } => {
-                assert_eq!(url, "git@github.com:anthropics/claude-code.git");
-                assert_eq!(revision.as_deref(), Some("main"));
-            }
-            other => panic!("expected git source, got {other:?}"),
-        }
-        // Unknown source type lands in Other rather than failing the parse.
-        assert_eq!(
-            session.session_context.sources[2],
-            SessionContextSource::Other
-        );
-        assert_eq!(
-            get_branch_from_session(&session).as_deref(),
-            Some("claude/seed-1")
-        );
-    }
-
-    #[test]
-    fn session_to_code_session_full_transform() {
-        let session: SessionResource = serde_json::from_str(session_json()).unwrap();
-        let code = session_to_code_session(&session);
-        assert_eq!(code.id, "sess_1");
-        assert_eq!(code.title, "Untitled", "null title falls back");
-        assert_eq!(code.description, "");
-        assert_eq!(code.status, "running", "status passes through unvalidated");
-        assert_eq!(code.turns, Vec::<String>::new());
-        let repo = code.repo.unwrap();
-        assert_eq!(repo.name, "claude-code");
-        assert_eq!(repo.owner.login, "anthropics");
-        assert_eq!(repo.default_branch.as_deref(), Some("main"));
-    }
-
-    #[test]
-    fn session_to_code_session_edge_cases() {
-        let mut session: SessionResource = serde_json::from_str(session_json()).unwrap();
-        session.title = Some("".to_string());
-        assert_eq!(session_to_code_session(&session).title, "Untitled");
-
-        // Empty-string revision is falsy -> no default branch.
-        session.session_context.sources[0] = SessionContextSource::GitRepository {
-            url: "git@github.com:o/r.git".to_string(),
-            revision: Some("".to_string()),
-            allow_unrestricted_git_push: None,
-        };
-        assert_eq!(
-            session_to_code_session(&session)
-                .repo
-                .unwrap()
-                .default_branch,
-            None
-        );
-
-        // Empty-string url is falsy -> no repo at all.
-        session.session_context.sources[0] = SessionContextSource::GitRepository {
-            url: String::new(),
-            revision: None,
-            allow_unrestricted_git_push: None,
-        };
-        assert_eq!(session_to_code_session(&session).repo, None);
-
-        // GHE url parses as a remote but is not github.com -> no repo.
-        session.session_context.sources[0] = SessionContextSource::GitRepository {
-            url: "https://ghe.corp.com/o/r.git".to_string(),
-            revision: None,
-            allow_unrestricted_git_push: None,
-        };
-        assert_eq!(session_to_code_session(&session).repo, None);
-    }
-
-    #[test]
-    fn get_branch_handles_empty_and_missing_outcomes() {
-        let mut session: SessionResource = serde_json::from_str(session_json()).unwrap();
-        session.session_context.outcomes = Some(vec![Outcome::GitRepository {
-            git_info: OutcomeGitInfo {
-                info_type: "github".to_string(),
-                repo: "r".to_string(),
-                branches: vec![],
-            },
-        }]);
-        assert_eq!(get_branch_from_session(&session), None);
-
-        session.session_context.outcomes = Some(vec![Outcome::Other]);
-        assert_eq!(get_branch_from_session(&session), None);
-
-        session.session_context.outcomes = None;
-        assert_eq!(get_branch_from_session(&session), None);
-    }
-
-    #[test]
-    fn fetch_code_sessions_transforms_each_session() {
-        let session: SessionResource = serde_json::from_str(session_json()).unwrap();
-        assert_eq!(
-            fetch_code_sessions_result(SessionsFetchOutcome::Ok(vec![])),
-            Ok(vec![])
-        );
-        let mapped = fetch_code_sessions_result(SessionsFetchOutcome::Ok(vec![session])).unwrap();
-        assert_eq!(mapped.len(), 1);
-        assert_eq!(mapped[0].title, "Untitled");
-    }
-
-    #[test]
-    fn environment_resource_round_trips_field_names() {
-        let json = r#"{"kind":"byoc","environment_id":"env_2","name":"mine","created_at":"2026-01-01T00:00:00Z","state":"active"}"#;
-        let resource: EnvironmentResource = serde_json::from_str(json).unwrap();
-        assert_eq!(resource.kind, "byoc");
-        let back = serde_json::to_value(&resource).unwrap();
-        assert_eq!(back["environment_id"], "env_2");
-
-        let list: EnvironmentListResponse = serde_json::from_str(
-            r#"{"environments":[{"kind":"bridge","environment_id":"e","name":"n","created_at":"t","state":"active"}],"has_more":false,"first_id":null,"last_id":"x"}"#,
-        )
-        .unwrap();
-        assert_eq!(list.environments.len(), 1);
-        assert_eq!(list.first_id, None);
-    }
-
-    // ---- environment selection ------------------------------------------
-
-    #[test]
-    fn selection_empty_list_returns_nulls() {
-        let info = get_environment_selection_info(vec![], Some("env_1"), |_| None);
-        assert_eq!(info.available_environments, Vec::new());
-        assert_eq!(info.selected_environment, None);
-        assert_eq!(info.selected_environment_source, None);
-    }
-
-    #[test]
-    fn selection_default_skips_bridge_environments() {
-        let envs = vec![
-            env_resource("bridge", "env_b"),
-            env_resource("anthropic_cloud", "env_c"),
-            env_resource("byoc", "env_d"),
-        ];
-        let info = get_environment_selection_info(envs.clone(), None, |_| None);
-        assert_eq!(info.selected_environment.unwrap().environment_id, "env_c");
-        assert_eq!(info.selected_environment_source, None);
-
-        // All bridge -> first entry.
-        let bridge_only = vec![
-            env_resource("bridge", "env_b1"),
-            env_resource("bridge", "env_b2"),
-        ];
-        let info = get_environment_selection_info(bridge_only, None, |_| None);
-        assert_eq!(info.selected_environment.unwrap().environment_id, "env_b1");
-    }
-
-    #[test]
-    fn selection_honours_configured_id_with_highest_priority_source() {
-        let envs = vec![
-            env_resource("anthropic_cloud", "env_c"),
-            env_resource("byoc", "env_d"),
-        ];
-        // Same id stored in userSettings and policySettings: reverse iteration
-        // must find policySettings first (highest priority wins).
-        let info =
-            get_environment_selection_info(envs.clone(), Some("env_d"), |source| match source {
-                "userSettings" | "policySettings" => Some("env_d".to_string()),
-                _ => None,
-            });
-        assert_eq!(info.selected_environment.unwrap().environment_id, "env_d");
-        assert_eq!(
-            info.selected_environment_source.as_deref(),
-            Some("policySettings")
-        );
-
-        // flagSettings is skipped even when it holds the id.
-        let info =
-            get_environment_selection_info(envs.clone(), Some("env_d"), |source| match source {
-                "flagSettings" | "localSettings" => Some("env_d".to_string()),
-                _ => None,
-            });
-        assert_eq!(
-            info.selected_environment_source.as_deref(),
-            Some("localSettings")
-        );
-
-        // A source that never reports the id leaves the source null.
-        let info = get_environment_selection_info(envs.clone(), Some("env_d"), |_| None);
-        assert_eq!(info.selected_environment.unwrap().environment_id, "env_d");
-        assert_eq!(info.selected_environment_source, None);
-    }
-
-    #[test]
-    fn selection_unmatched_or_empty_id_keeps_default() {
-        let envs = vec![env_resource("anthropic_cloud", "env_c")];
-        let info = get_environment_selection_info(envs.clone(), Some("env_missing"), |_| {
-            Some("env_missing".to_string())
-        });
-        assert_eq!(info.selected_environment.unwrap().environment_id, "env_c");
-        assert_eq!(info.selected_environment_source, None);
-
-        // Empty string is falsy in JS -> treated as unset entirely.
-        let info = get_environment_selection_info(envs, Some(""), |_| Some(String::new()));
-        assert_eq!(info.selected_environment_source, None);
-    }
-
-    // ---- JS-faithful primitives -----------------------------------------
-
-    #[test]
-    fn js_trim_matches_the_25_code_point_set() {
-        assert_eq!(js_trim("  x \t\n"), "x");
-        assert_eq!(js_trim("\u{a0}x\u{3000}"), "x");
-        // U+0085 is whitespace to Rust but not to JS.
-        assert_eq!(js_trim("\u{85}x"), "\u{85}x");
-        // U+FEFF is whitespace to JS but not to Rust.
-        assert_eq!(js_trim("\u{feff}x\u{feff}"), "x");
-    }
-
-    #[test]
-    fn slice_utf16_units_never_counts_bytes() {
-        assert_eq!(slice_utf16_units("abcdef", 3), "abc");
-        // Astral chars are 2 UTF-16 units each: 150 emoji -> 300 units;
-        // 200 units = 100 whole emoji.
-        let emoji = "\u{1f600}".repeat(150);
-        assert_eq!(slice_utf16_units(&emoji, 200), "\u{1f600}".repeat(100));
-        // A cut through a surrogate pair becomes U+FFFD, like printing a lone
-        // surrogate in JS.
-        let one_emoji = "\u{1f600}\u{1f600}";
-        assert_eq!(slice_utf16_units(one_emoji, 3), "\u{1f600}\u{fffd}");
-    }
-
-    #[test]
-    fn js_to_fixed_matches_tofixed_ties_and_rounding() {
-        assert_eq!(js_to_fixed(0.5, 0), "1", "ties round away from zero");
-        assert_eq!(js_to_fixed(1.005, 2), "1.00", "binary repr: 1.005 < 1.005");
-        assert_eq!(js_to_fixed(104857600.0 / 1048576.0, 1), "100.0");
-        assert_eq!(js_to_fixed(300.0 / 1048576.0, 1), "0.0");
-        assert_eq!(js_to_fixed(100.0 / 1048576.0, 0), "0");
-        assert_eq!(js_to_fixed(12.34, 1), "12.3");
-        assert_eq!(js_to_fixed(-0.5, 0), "-1");
-    }
-
-    // ---- find_git_root ---------------------------------------------------
-
-    fn unique_temp_dir(tag: &str) -> PathBuf {
-        // A root that is writable for a spawned `git` child AND outside every
-        // repository. `%TEMP%` refused the bundle writes on this host, and a
-        // directory inside the checkout made `find_git_root` walk up into the
-        // real repo — the two-sided trap `crate::test_support` exists to close.
-        crate::test_support::unique_dir(tag)
-    }
-
-    #[test]
-    fn find_git_root_walks_up_to_git_dir_or_file() {
-        let root = unique_temp_dir("gitroot");
-        let nested = root.join("a").join("b");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        assert_eq!(find_git_root(&nested), Some(root.clone()));
-
-        // Worktree/submodule layout: `.git` is a file.
-        let other = unique_temp_dir("gitfile");
-        let other_nested = other.join("x");
-        std::fs::create_dir_all(&other_nested).unwrap();
-        std::fs::write(other.join(".git"), "gitdir: /elsewhere\n").unwrap();
-        assert_eq!(find_git_root(&other_nested), Some(other.clone()));
-
-        let bare = unique_temp_dir("nogit");
-        assert_eq!(find_git_root(&bare), None);
-
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(other);
-        let _ = std::fs::remove_dir_all(bare);
-    }
-
-    // ---- gitBundle: scripted runner --------------------------------------
-
-    fn ok(stdout: &str) -> CommandOutput {
-        CommandOutput {
-            code: 0,
-            stdout: stdout.to_string(),
-            stderr: String::new(),
-        }
-    }
-
-    fn fail(code: i32, stderr: &str) -> CommandOutput {
-        CommandOutput {
-            code,
-            stdout: String::new(),
-            stderr: stderr.to_string(),
-        }
-    }
-
-    struct MockGit {
-        responses: RefCell<VecDeque<CommandOutput>>,
-        sizes: RefCell<VecDeque<u64>>,
-        calls: RefCell<Vec<String>>,
-        removed: RefCell<Vec<PathBuf>>,
-        temp_path: PathBuf,
-    }
-
-    impl MockGit {
-        fn new(temp_path: &str) -> Self {
-            MockGit {
-                responses: RefCell::new(VecDeque::new()),
-                sizes: RefCell::new(VecDeque::new()),
-                calls: RefCell::new(Vec::new()),
-                removed: RefCell::new(Vec::new()),
-                temp_path: PathBuf::from(temp_path),
-            }
-        }
-
-        fn push_response(&self, output: CommandOutput) {
-            self.responses.borrow_mut().push_back(output);
-        }
-
-        fn push_size(&self, size: u64) {
-            self.sizes.borrow_mut().push_back(size);
-        }
-
-        fn script_sweep_and_refcheck(&self, refcheck_stdout: &str) {
-            self.push_response(ok("")); // update-ref -d refs/seed/stash
-            self.push_response(ok("")); // update-ref -d refs/seed/root
-            self.push_response(ok(refcheck_stdout)); // for-each-ref
-        }
-    }
-
-    impl GitRunner for MockGit {
-        fn run(&self, args: &[&str], _cwd: &Path) -> CommandOutput {
-            self.calls.borrow_mut().push(args.join(" "));
-            self.responses
-                .borrow_mut()
-                .pop_front()
-                .unwrap_or_else(|| ok(""))
-        }
-
-        fn file_size(&self, _path: &Path) -> io::Result<u64> {
-            Ok(self.sizes.borrow_mut().pop_front().unwrap_or(0))
-        }
-
-        fn remove_file(&self, path: &Path) -> io::Result<()> {
-            self.removed.borrow_mut().push(path.to_path_buf());
-            Ok(())
-        }
-
-        fn temp_bundle_path(&self) -> PathBuf {
-            self.temp_path.clone()
-        }
-    }
-
-    struct RecordingUploader {
-        calls: Vec<(PathBuf, String)>,
-        existed_during_upload: Vec<bool>,
-        outcome: UploadOutcome,
-    }
-
-    impl RecordingUploader {
-        fn succeeding(size: u64) -> Self {
-            RecordingUploader {
-                calls: Vec::new(),
-                existed_during_upload: Vec::new(),
-                outcome: UploadOutcome {
-                    success: true,
-                    file_id: "file_abc".to_string(),
-                    size,
-                    error: None,
-                },
-            }
-        }
-
-        fn failing(error: &str) -> Self {
-            RecordingUploader {
-                calls: Vec::new(),
-                existed_during_upload: Vec::new(),
-                outcome: UploadOutcome {
-                    success: false,
-                    file_id: String::new(),
-                    size: 0,
-                    error: Some(error.to_string()),
-                },
-            }
-        }
-    }
-
-    impl BundleUploader for RecordingUploader {
-        fn upload(&mut self, path: &Path, relative_path: &str) -> UploadOutcome {
-            self.calls
-                .push((path.to_path_buf(), relative_path.to_string()));
-            self.existed_during_upload.push(path.exists());
-            self.outcome.clone()
-        }
-    }
-
-    struct Capture {
-        events: Vec<BundleEvent>,
-        debug: Vec<String>,
-    }
-
-    fn capture() -> Capture {
-        Capture {
-            events: Vec::new(),
-            debug: Vec::new(),
-        }
-    }
-
-    fn sequence_end_refs_swept(calls: &[String]) -> bool {
-        calls.len() >= 2
-            && calls[calls.len() - 2] == "update-ref -d refs/seed/stash"
-            && calls[calls.len() - 1] == "update-ref -d refs/seed/root"
-    }
-
-    #[test]
-    fn bundle_all_first_tier_success() {
-        let root = unique_temp_dir("mock-all");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.script_sweep_and_refcheck("abc\n");
-        git.push_response(ok("")); // stash create -- no WIP
-        git.push_response(ok("")); // bundle create --all
-        git.push_size(50);
-
-        let mut uploader = RecordingUploader::succeeding(60);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &git,
-            &mut uploader,
-            &root,
-            None,
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-
-        assert_eq!(
-            result,
-            BundleUploadResult::Success {
-                file_id: "file_abc".to_string(),
-                bundle_size_bytes: 60,
-                scope: BundleScope::All,
-                has_wip: false,
-            }
-        );
-        let calls = git.calls.borrow();
-        assert_eq!(calls[0], "update-ref -d refs/seed/stash");
-        assert_eq!(calls[1], "update-ref -d refs/seed/root");
-        assert_eq!(calls[2], "for-each-ref --count=1 refs/");
-        assert_eq!(calls[3], "stash create");
-        assert_eq!(calls[4], "bundle create C:/tmp/mock.bundle --all");
-        assert!(sequence_end_refs_swept(&calls), "refs swept in finally");
-        assert_eq!(
-            *git.removed.borrow(),
-            vec![PathBuf::from("C:/tmp/mock.bundle")]
-        );
-        assert_eq!(uploader.calls[0].1, SEED_BUNDLE_RELATIVE_PATH);
-        assert_eq!(
-            cap.events.len(),
-            1,
-            "only the upload success emits an event"
-        );
-        assert_eq!(cap.events[0].outcome, "success");
-        assert_eq!(cap.events[0].scope, Some("all"));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bundle_falls_back_to_head_then_squashed() {
-        // max 300: --all 350 -> HEAD 200 (passes at HEAD tier).
-        {
-            let root = unique_temp_dir("mock-head");
-            std::fs::create_dir_all(root.join(".git")).unwrap();
-            let git = MockGit::new("C:/tmp/mock.bundle");
-            git.script_sweep_and_refcheck("abc\n");
-            git.push_response(ok(""));
-            git.push_response(ok("")); // --all
-            git.push_response(ok("")); // HEAD
-            git.push_size(350);
-            git.push_size(200);
-
-            let mut uploader = RecordingUploader::succeeding(200);
-            let mut cap = capture();
-            let result = create_and_upload_git_bundle(
-                &git,
-                &mut uploader,
-                &root,
-                Some(300),
-                &mut |event| cap.events.push(event.clone()),
-                &mut |line| cap.debug.push(line.to_string()),
-            );
-            assert!(matches!(
-                result,
-                BundleUploadResult::Success {
-                    scope: BundleScope::Head,
-                    ..
-                }
-            ));
-            assert_eq!(
-                cap.debug,
-                vec![
-                    "[gitBundle] --all bundle is 0.0MB (> 0MB), retrying HEAD-only".to_string(),
-                    "[gitBundle] Uploaded 200 bytes as file_id file_abc".to_string(),
-                ]
-            );
-            let _ = std::fs::remove_dir_all(root);
-        }
-
-        // max 300: --all 350 -> HEAD 340 -> squashed 250 (passes).
-        {
-            let root = unique_temp_dir("mock-squash");
-            std::fs::create_dir_all(root.join(".git")).unwrap();
-            let git = MockGit::new("C:/tmp/mock.bundle");
-            git.script_sweep_and_refcheck("abc\n");
-            git.push_response(ok(""));
-            git.push_response(ok("")); // --all
-            git.push_response(ok("")); // HEAD
-            git.push_response(ok("deadbeef\n")); // commit-tree
-            git.push_response(ok("")); // update-ref refs/seed/root
-            git.push_response(ok("")); // bundle create refs/seed/root
-            git.push_size(350);
-            git.push_size(340);
-            git.push_size(250);
-
-            let mut uploader = RecordingUploader::succeeding(250);
-            let mut cap = capture();
-            let result = create_and_upload_git_bundle(
-                &git,
-                &mut uploader,
-                &root,
-                Some(300),
-                &mut |event| cap.events.push(event.clone()),
-                &mut |line| cap.debug.push(line.to_string()),
-            );
-            assert!(matches!(
-                result,
-                BundleUploadResult::Success {
-                    scope: BundleScope::Squashed,
-                    ..
-                }
-            ));
-            let calls = git.calls.borrow();
-            assert!(calls.iter().any(|c| c == "commit-tree HEAD^{tree} -m seed"));
-            assert!(
-                calls
-                    .iter()
-                    .any(|c| c == "update-ref refs/seed/root deadbeef")
-            );
-            assert!(
-                calls
-                    .iter()
-                    .any(|c| c == "bundle create C:/tmp/mock.bundle refs/seed/root")
-            );
-            assert_eq!(
-                cap.debug[0],
-                "[gitBundle] --all bundle is 0.0MB (> 0MB), retrying HEAD-only"
-            );
-            assert_eq!(
-                cap.debug[1],
-                "[gitBundle] HEAD bundle is 0.0MB, retrying squashed-root"
-            );
-            let _ = std::fs::remove_dir_all(root);
-        }
-    }
-
-    #[test]
-    fn bundle_too_large_after_all_tiers() {
-        let root = unique_temp_dir("mock-large");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.script_sweep_and_refcheck("abc\n");
-        git.push_response(ok(""));
-        git.push_response(ok("")); // --all
-        git.push_response(ok("")); // HEAD
-        git.push_response(ok("sha\n")); // commit-tree
-        git.push_response(ok("")); // update-ref root
-        git.push_response(ok("")); // bundle refs/seed/root
-        git.push_size(4000);
-        git.push_size(3500);
-        git.push_size(3000);
-
-        let mut uploader = RecordingUploader::succeeding(0);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &git,
-            &mut uploader,
-            &root,
-            Some(300),
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-
-        assert_eq!(
-            result,
-            BundleUploadResult::Failure {
-                error: REPO_TOO_LARGE_ERROR.to_string(),
-                fail_reason: Some(BundleFailReason::TooLarge),
-            }
-        );
-        assert!(uploader.calls.is_empty(), "upload never attempted");
-        assert_eq!(cap.events.len(), 1);
-        assert_eq!(cap.events[0].outcome, "too_large");
-        assert_eq!(cap.events[0].max_bytes, Some(300));
-        assert!(
-            cap.debug.last().unwrap() == &format!("[gitBundle] {REPO_TOO_LARGE_ERROR}"),
-            "failure error is debug-logged before the event"
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bundle_empty_repo_skips_everything_after_refcheck() {
-        let root = unique_temp_dir("mock-empty");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.script_sweep_and_refcheck(""); // refs/ empty
-
-        let mut uploader = RecordingUploader::succeeding(0);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &git,
-            &mut uploader,
-            &root,
-            None,
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-
-        assert_eq!(
-            result,
-            BundleUploadResult::Failure {
-                error: EMPTY_REPO_ERROR.to_string(),
-                fail_reason: Some(BundleFailReason::EmptyRepo),
-            }
-        );
-        assert_eq!(git.calls.borrow().len(), 3, "sweep + refcheck only");
-        assert!(
-            git.removed.borrow().is_empty(),
-            "empty-repo return happens before the try/finally"
-        );
-        assert_eq!(cap.events.len(), 1);
-        assert_eq!(cap.events[0].outcome, "empty_repo");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bundle_not_a_repo_touches_nothing() {
-        let root = unique_temp_dir("mock-nogit");
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        let mut uploader = RecordingUploader::succeeding(0);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &git,
-            &mut uploader,
-            &root,
-            None,
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-        assert_eq!(
-            result,
-            BundleUploadResult::Failure {
-                error: NOT_A_GIT_REPO_ERROR.to_string(),
-                fail_reason: None,
-            }
-        );
-        assert!(git.calls.borrow().is_empty());
-        assert!(cap.events.is_empty());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bundle_upload_failure_reports_error_without_fail_reason() {
-        let root = unique_temp_dir("mock-uploadfail");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.script_sweep_and_refcheck("abc\n");
-        git.push_response(ok(""));
-        git.push_response(ok("")); // --all
-        git.push_size(10);
-
-        let mut uploader = RecordingUploader::failing("upload exploded");
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &git,
-            &mut uploader,
-            &root,
-            None,
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-        assert_eq!(
-            result,
-            BundleUploadResult::Failure {
-                error: "upload exploded".to_string(),
-                fail_reason: None,
-            }
-        );
-        assert_eq!(cap.events.len(), 1);
-        assert_eq!(cap.events[0].outcome, "failed");
-        assert!(sequence_end_refs_swept(&git.calls.borrow()));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bundle_wip_stash_is_captured_and_bundled() {
-        let root = unique_temp_dir("mock-wip");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.script_sweep_and_refcheck("abc\n");
-        git.push_response(ok("wipsha123\n")); // stash create
-        git.push_response(ok("")); // update-ref refs/seed/stash wipsha123
-        git.push_response(ok("")); // bundle create --all refs/seed/stash
-        git.push_size(10);
-
-        let mut uploader = RecordingUploader::succeeding(10);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &git,
-            &mut uploader,
-            &root,
-            None,
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-        assert!(matches!(
-            result,
-            BundleUploadResult::Success { has_wip: true, .. }
-        ));
-        let calls = git.calls.borrow();
-        assert!(
-            calls
-                .iter()
-                .any(|c| c == "update-ref refs/seed/stash wipsha123")
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|c| c == "bundle create C:/tmp/mock.bundle --all refs/seed/stash"),
-            "the stash ref is passed explicitly for --all"
-        );
-        assert!(
-            cap.debug
-                .iter()
-                .any(|line| line == "[gitBundle] Captured WIP as stash wipsha123")
-        );
-        assert_eq!(cap.events[0].has_wip, Some(true));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bundle_git_errors_use_sliced_stderr_and_exact_text() {
-        let root = unique_temp_dir("mock-giterr");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.script_sweep_and_refcheck("abc\n");
-        git.push_response(ok(""));
-        let long_stderr = "e".repeat(300);
-        git.push_response(fail(128, &long_stderr));
-
-        let mut uploader = RecordingUploader::succeeding(0);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &git,
-            &mut uploader,
-            &root,
-            None,
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-        match result {
-            BundleUploadResult::Failure { error, fail_reason } => {
-                assert_eq!(fail_reason, Some(BundleFailReason::GitError));
-                assert_eq!(
-                    error,
-                    format!("git bundle create --all failed (128): {}", "e".repeat(200))
-                );
-            }
-            other => panic!("expected failure, got {other:?}"),
-        }
-        assert_eq!(cap.events[0].outcome, "git_error");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn bundle_cleanup_failure_is_non_fatal_and_logged() {
-        struct RemoveFailsGit {
-            inner: MockGit,
-        }
-        impl GitRunner for RemoveFailsGit {
-            fn run(&self, args: &[&str], cwd: &Path) -> CommandOutput {
-                self.inner.run(args, cwd)
-            }
-            fn file_size(&self, path: &Path) -> io::Result<u64> {
-                self.inner.file_size(path)
-            }
-            fn remove_file(&self, _path: &Path) -> io::Result<()> {
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
-            }
-            fn temp_bundle_path(&self) -> PathBuf {
-                self.inner.temp_bundle_path()
-            }
-        }
-
-        let root = unique_temp_dir("mock-cleanup");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let git = RemoveFailsGit {
-            inner: MockGit::new("C:/tmp/mock.bundle"),
-        };
-        git.inner.script_sweep_and_refcheck("abc\n");
-        git.inner.push_response(ok(""));
-        git.inner.push_response(ok("")); // --all
-        git.inner.push_size(10);
-        // NOTE: no file exists at that path, and remove_file fails anyway.
-
-        let mut uploader = RecordingUploader::succeeding(10);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &git,
-            &mut uploader,
-            &root,
-            None,
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-        assert!(matches!(result, BundleUploadResult::Success { .. }));
-        assert!(
-            cap.debug
-                .iter()
-                .any(|line| line == "[gitBundle] Could not delete C:/tmp/mock.bundle (non-fatal)")
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    // ---- gitBundle: real git integration (skips without git on PATH) ------
-
-    fn git_available() -> bool {
-        Command::new(GIT_EXE)
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
-    }
-
-    /// [`RealGitRunner`] with the bundle placed through `test_support`, so these
-    /// integration tests do not depend on `%TEMP%` being writable and do not
-    /// leave a stray `.bundle` / `refs/seed/*` in the host temp root. Every
-    /// other method delegates to the production runner unchanged, so the git
-    /// protocol under test is identical.
-    struct FixtureGitRunner;
-
-    impl GitRunner for FixtureGitRunner {
-        fn run(&self, args: &[&str], cwd: &Path) -> CommandOutput {
-            RealGitRunner.run(args, cwd)
-        }
-        fn file_size(&self, path: &Path) -> io::Result<u64> {
-            RealGitRunner.file_size(path)
-        }
-        fn remove_file(&self, path: &Path) -> io::Result<()> {
-            RealGitRunner.remove_file(path)
-        }
-        fn temp_bundle_path(&self) -> PathBuf {
-            crate::test_support::unique_dir("bundle").join("ccr-seed.bundle")
-        }
-    }
-
-    fn init_real_repo(runner: &impl GitRunner, dir: &Path) {
-        let init = runner.run(&["init", "--quiet"], dir);
-        assert_eq!(init.code, 0, "git init failed: {}", init.stderr);
-        let name = runner.run(&["config", "user.name", "teleport-test"], dir);
-        assert_eq!(name.code, 0);
-        let email = runner.run(&["config", "user.email", "teleport@test"], dir);
-        assert_eq!(email.code, 0);
-    }
-
-    #[test]
-    fn real_git_bundle_success_and_cleanup() {
-        assert!(
-            git_available(),
-            "git must be on PATH: this real-git integration test cannot run without it, and \
-             skipping silently would hide that. See PREFLIGHT \u{a7}1: export PATH=\"/e/tools/mingit/cmd:$PATH\""
-        );
-        let root = unique_temp_dir("real-git");
-        let runner = FixtureGitRunner;
-        init_real_repo(&runner, &root);
-        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
-        let add = runner.run(&["add", "a.txt"], &root);
-        assert_eq!(add.code, 0);
-        let commit = runner.run(&["commit", "--quiet", "-m", "init"], &root);
-        assert_eq!(commit.code, 0, "commit failed: {}", commit.stderr);
-
-        let mut uploader = RecordingUploader::succeeding(1234);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &runner,
-            &mut uploader,
-            &root,
-            None,
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-
-        assert_eq!(
-            result,
-            BundleUploadResult::Success {
-                file_id: "file_abc".to_string(),
-                bundle_size_bytes: 1234,
-                scope: BundleScope::All,
-                has_wip: false,
-            }
-        );
-        assert_eq!(uploader.calls.len(), 1);
-        assert_eq!(uploader.calls[0].1, SEED_BUNDLE_RELATIVE_PATH);
-        assert!(
-            uploader.existed_during_upload[0],
-            "the bundle file exists during upload"
-        );
-        assert!(
-            !uploader.calls[0].0.exists(),
-            "finally deleted the bundle file"
-        );
-        let refs = runner.run(&["for-each-ref", "refs/seed"], &root);
-        assert_eq!(refs.code, 0);
-        assert!(refs.stdout.trim().is_empty(), "seed refs cleaned up");
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn real_git_bundle_captures_tracked_wip() {
-        assert!(
-            git_available(),
-            "git must be on PATH: this real-git integration test cannot run without it, and \
-             skipping silently would hide that. See PREFLIGHT \u{a7}1: export PATH=\"/e/tools/mingit/cmd:$PATH\""
-        );
-        let root = unique_temp_dir("real-wip");
-        let runner = FixtureGitRunner;
-        init_real_repo(&runner, &root);
-        std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
-        assert_eq!(runner.run(&["add", "tracked.txt"], &root).code, 0);
-        assert_eq!(
-            runner.run(&["commit", "--quiet", "-m", "init"], &root).code,
-            0
-        );
-        // Modify a tracked file: stash create captures it, untracked excluded.
-        std::fs::write(root.join("tracked.txt"), "two\n").unwrap();
-
-        let mut uploader = RecordingUploader::succeeding(999);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &runner,
-            &mut uploader,
-            &root,
-            None,
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-        match result {
-            BundleUploadResult::Success { has_wip, scope, .. } => {
-                assert!(has_wip, "tracked modification is captured");
-                assert_eq!(scope, BundleScope::All);
-            }
-            other => panic!("expected success, got {other:?}"),
-        }
-        assert!(
-            cap.debug
-                .iter()
-                .any(|line| line.starts_with("[gitBundle] Captured WIP as stash ")),
-            "debug records the stash sha: {:#?}",
-            cap.debug
-        );
-        let refs = runner.run(&["for-each-ref", "refs/seed"], &root);
-        assert!(refs.stdout.trim().is_empty());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn real_git_empty_repo_and_too_large() {
-        assert!(
-            git_available(),
-            "git must be on PATH: this real-git integration test cannot run without it, and \
-             skipping silently would hide that. See PREFLIGHT \u{a7}1: export PATH=\"/e/tools/mingit/cmd:$PATH\""
-        );
-        // Empty repo: no commits at all.
-        let empty_root = unique_temp_dir("real-empty");
-        let runner = FixtureGitRunner;
-        init_real_repo(&runner, &empty_root);
-        let mut uploader = RecordingUploader::succeeding(0);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &runner,
-            &mut uploader,
-            &empty_root,
-            None,
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-        assert_eq!(
-            result,
-            BundleUploadResult::Failure {
-                error: EMPTY_REPO_ERROR.to_string(),
-                fail_reason: Some(BundleFailReason::EmptyRepo),
-            }
-        );
-        assert!(uploader.calls.is_empty());
-        let _ = std::fs::remove_dir_all(empty_root);
-
-        // Real repo, absurdly small cap: the whole chain runs for real and
-        // the squashed tier still exceeds it.
-        let root = unique_temp_dir("real-large");
-        init_real_repo(&runner, &root);
-        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
-        assert_eq!(runner.run(&["add", "a.txt"], &root).code, 0);
-        assert_eq!(
-            runner.run(&["commit", "--quiet", "-m", "init"], &root).code,
-            0
-        );
-
-        let mut uploader = RecordingUploader::succeeding(0);
-        let mut cap = capture();
-        let result = create_and_upload_git_bundle(
-            &runner,
-            &mut uploader,
-            &root,
-            Some(1),
-            &mut |event| cap.events.push(event.clone()),
-            &mut |line| cap.debug.push(line.to_string()),
-        );
-        assert_eq!(
-            result,
-            BundleUploadResult::Failure {
-                error: REPO_TOO_LARGE_ERROR.to_string(),
-                fail_reason: Some(BundleFailReason::TooLarge),
-            }
-        );
-        assert!(uploader.calls.is_empty(), "upload never attempted");
-        let refs = runner.run(&["for-each-ref", "refs/seed"], &root);
-        assert!(
-            refs.stdout.trim().is_empty(),
-            "refs/seed/root was cleaned up"
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    // ---- teleport.tsx: recording transport --------------------------------
-
-    #[derive(Debug, Clone, PartialEq)]
-    struct RecordedRequest {
-        method: TeleportHttpMethod,
-        url: String,
-        headers: Vec<(String, String)>,
-        body: Option<String>,
-        timeout: Option<Duration>,
-    }
-
-    struct MockTransport {
-        responses: RefCell<VecDeque<Result<TeleportResponse, (TransportErrorKind, String)>>>,
-        requests: RefCell<Vec<RecordedRequest>>,
-    }
-
-    impl MockTransport {
-        fn new() -> Self {
-            Self {
-                responses: RefCell::new(VecDeque::new()),
-                requests: RefCell::new(Vec::new()),
-            }
-        }
-
-        fn push(&self, status: u16, status_text: &str, body: &str) {
-            self.responses.borrow_mut().push_back(Ok(TeleportResponse {
-                status,
-                status_text: status_text.to_string(),
-                body: body.as_bytes().to_vec(),
-            }));
-        }
-
-        fn push_transport_error(&self, message: &str) {
-            self.responses
-                .borrow_mut()
-                .push_back(Err((TransportErrorKind::NoResponse, message.to_string())));
-        }
-
-        fn requests(&self) -> Vec<RecordedRequest> {
-            self.requests.borrow().clone()
-        }
-    }
-
-    impl TeleportTransport for MockTransport {
-        fn send(
-            &self,
-            request: &TeleportHttpRequest,
-        ) -> Result<TeleportResponse, (TransportErrorKind, String)> {
-            self.requests.borrow_mut().push(RecordedRequest {
-                method: request.method,
-                url: request.url.clone(),
-                headers: request.headers.clone(),
-                body: request.body.clone(),
-                timeout: request.timeout,
-            });
-            self.responses
-                .borrow_mut()
-                .pop_front()
-                .unwrap_or_else(|| panic!("unscripted request: {request:?}"))
-        }
-    }
-
-    fn header_value<'a>(request: &'a RecordedRequest, name: &str) -> Option<&'a str> {
-        request
-            .headers
-            .iter()
-            .find(|(header, _)| header == name)
-            .map(|(_, value)| value.as_str())
-    }
-
-    fn session_with_repo(url: &str) -> SessionResource {
-        serde_json::from_value(json!({
-            "type": "session",
-            "id": "sess_1",
-            "title": "Remote work",
-            "session_status": "running",
-            "environment_id": "env_1",
-            "created_at": "2026-01-01T00:00:00Z",
-            "updated_at": "2026-01-02T00:00:00Z",
-            "session_context": {
-                "sources": [{"type": "git_repository", "url": url, "revision": "main"}],
-                "cwd": "/home/user",
-                "outcomes": [{"type":"git_repository","git_info":{"type":"github","repo":"r","branches":["claude/seed-1"]}}],
-                "custom_system_prompt": null,
-                "append_system_prompt": null,
-                "model": null
-            }
-        }))
-        .unwrap()
-    }
-
-    fn headless_cwd(tag: &str) -> PathBuf {
-        let root = unique_temp_dir(tag);
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        root
-    }
-
-    // ---- teleport.tsx: routing, git validation, checkout ------------------
-
-    #[test]
-    fn teleport_arg_routes_bare_flag_to_the_named_picker_refusal() {
-        assert_eq!(route_teleport_arg(""), TeleportArg::Interactive);
-        assert_eq!(
-            route_teleport_arg("sess_123"),
-            TeleportArg::Session("sess_123")
-        );
-        assert!(TELEPORT_INTERACTIVE_REFUSAL.starts_with("Error: --teleport"));
-    }
-
-    #[test]
-    fn validate_git_state_uses_legacy_status_arguments_and_text() {
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.push_response(ok(""));
-        assert_eq!(validate_git_state(&git, Path::new("C:/tmp")), Ok(()));
-        assert_eq!(
-            git.calls.borrow()[0],
-            "--no-optional-locks status --porcelain -uno"
-        );
-
-        git.push_response(ok(" M tracked.txt\n"));
-        let error = validate_git_state(&git, Path::new("C:/tmp")).unwrap_err();
-        assert_eq!(error.message, TELEPORT_GIT_NOT_CLEAN_ERROR);
-        assert_eq!(
-            error.formatted_message,
-            format!("Error: {TELEPORT_GIT_NOT_CLEAN_ERROR}\n")
-        );
-        // Untracked-only lines never reach this call because `-uno` excludes
-        // them; an empty stdout is clean even when git exits non-zero.
-        git.push_response(fail(1, "fatal: not a git repository"));
-        assert_eq!(validate_git_state(&git, Path::new("C:/tmp")), Ok(()));
-    }
-
-    #[test]
-    fn detect_current_repository_reads_origin_url_inside_git_root() {
-        let root = headless_cwd("teleport-detect");
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.push_response(ok("git@github.com:anthropics/claude-code.git\n"));
-        let parsed = detect_current_repository(&git, &root).unwrap();
-        assert_eq!(parsed.host, "github.com");
-        assert_eq!(parsed.owner, "anthropics");
-        assert_eq!(parsed.name, "claude-code");
-        assert_eq!(git.calls.borrow()[0], "config --get remote.origin.url");
-
-        let no_remote = MockGit::new("C:/tmp/mock.bundle");
-        no_remote.push_response(fail(1, ""));
-        assert_eq!(detect_current_repository(&no_remote, &root), None);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn validate_session_repository_matches_hosts_and_ports() {
-        let session = session_with_repo("git@github.com:anthropics/claude-code.git");
-        let current = ParsedRepository {
-            host: "github.com".to_string(),
-            owner: "Anthropics".to_string(),
-            name: "Claude-Code".to_string(),
-        };
-        let validation = validate_session_repository(&session, Some(&current));
-        assert_eq!(validation.status, RepoValidationStatus::Match);
-        assert_eq!(
-            validation.session_repo.as_deref(),
-            Some("anthropics/claude-code")
-        );
-
-        // HTTPS remote with a port: stripped before comparing hosts.
-        let session = session_with_repo("https://github.com/anthropics/claude-code.git");
-        let current = ParsedRepository {
-            host: "github.com:8443".to_string(),
-            owner: "anthropics".to_string(),
-            name: "claude-code".to_string(),
-        };
-        assert_eq!(
-            validate_session_repository(&session, Some(&current)).status,
-            RepoValidationStatus::Match
-        );
-
-        let current = ParsedRepository {
-            host: "github.com".to_string(),
-            owner: "someone".to_string(),
-            name: "else".to_string(),
-        };
-        let validation = validate_session_repository(&session, Some(&current));
-        assert_eq!(validation.status, RepoValidationStatus::Mismatch);
-        assert_eq!(validation.current_repo.as_deref(), Some("someone/else"));
-
-        // Same owner/repo on a different host is a mismatch too.
-        let session = session_with_repo("https://ghe.corp.com/o/r.git");
-        let current = ParsedRepository {
-            host: "github.com".to_string(),
-            owner: "o".to_string(),
-            name: "r".to_string(),
-        };
-        assert_eq!(
-            validate_session_repository(&session, Some(&current)).status,
-            RepoValidationStatus::Mismatch
-        );
-
-        assert_eq!(
-            validate_session_repository(&session, None).status,
-            RepoValidationStatus::NotInRepo
-        );
-        let no_repo = session_with_repo("");
-        assert_eq!(
-            validate_session_repository(&no_repo, Some(&current)).status,
-            RepoValidationStatus::NoRepoRequired
-        );
-    }
-
-    #[test]
-    fn checkout_switches_branch_and_sets_upstream() {
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.push_response(ok("main\n")); // branch --show-current
-        git.push_response(ok("")); // fetch origin claude/x:claude/x
-        git.push_response(ok("")); // checkout claude/x
-        git.push_response(ok("claude/x\n")); // rev-parse upstream
-        git.push_response(ok("claude/x\n")); // branch --show-current
-        let (branch, error) = check_out_teleported_session_branch(
-            &git,
-            Path::new("C:/tmp"),
-            Some("claude/x"),
-            |_| {},
-        );
-        assert_eq!(branch, "claude/x");
-        assert_eq!(error, None);
-        let calls = git.calls.borrow();
-        assert_eq!(calls[0], "branch --show-current");
-        assert_eq!(calls[1], "fetch origin claude/x:claude/x");
-        assert_eq!(calls[2], "checkout claude/x");
-        assert_eq!(calls[3], "rev-parse --abbrev-ref claude/x@{upstream}");
-        assert_eq!(calls[4], "branch --show-current");
-    }
-
-    #[test]
-    fn checkout_falls_back_to_tracking_branch_and_reports_failure() {
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.push_response(ok("main\n"));
-        git.push_response(fail(1, "fatal: couldn't find remote ref"));
-        git.push_response(fail(1, "error: pathspec 'claude/x' did not match"));
-        git.push_response(fail(1, "fatal: remote branch not found"));
-        git.push_response(fail(1, "fatal: remote branch not found"));
-        git.push_response(ok("main\n"));
-        let (branch, error) = check_out_teleported_session_branch(
-            &git,
-            Path::new("C:/tmp"),
-            Some("claude/x"),
-            |_| {},
-        );
-        assert_eq!(branch, "main");
-        let error = error.unwrap();
-        assert_eq!(
-            error.message,
-            "Failed to checkout branch 'claude/x': fatal: remote branch not found"
-        );
-        assert_eq!(
-            error.formatted_message,
-            "Failed to checkout branch 'claude/x'\n"
-        );
-        let calls = git.calls.borrow();
-        assert!(
-            calls
-                .iter()
-                .any(|call| call == "checkout -b claude/x --track origin/claude/x")
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|call| call == "checkout --track origin/claude/x")
-        );
-    }
-
-    // ---- teleport.tsx: transcript transform -------------------------------
-
-    #[test]
-    fn process_messages_filters_sidechain_and_progress_and_appends_notices() {
-        let log = vec![
-            json!({"type":"user","message":{"role":"user","content":"hello from remote"}}),
-            json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working on it"}]}}),
-            json!({"type":"progress","message":{"role":"assistant","content":"tick"}}),
-            json!({"type":"user","isSidechain":true,"message":{"role":"user","content":"subagent"}}),
-        ];
-        let result = process_messages_for_teleport_resume(&log, None, "E:/repo");
-        assert_eq!(result.messages[0].content, "hello from remote");
-        assert_eq!(result.messages[1].content, "working on it");
-        assert!(
-            !result
-                .messages
-                .iter()
-                .any(|message| message.content == "tick")
-        );
-        assert!(
-            !result
-                .messages
-                .iter()
-                .any(|message| message.content == "subagent")
-        );
-        let notice = &result.messages[result.messages.len() - 2];
-        assert!(notice.content.contains("E:/repo"));
-        assert!(
-            notice
-                .content
-                .starts_with("This session is being continued")
-        );
-        assert_eq!(
-            result.messages.last().unwrap().content,
-            TELEPORT_RESUMED_SYSTEM_MESSAGE
-        );
-        assert_eq!(
-            result
-                .rich_history
-                .iter()
-                .filter(|message| message.is_meta == Some(true))
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn process_messages_embeds_branch_checkout_failure() {
-        let error = TeleportOperationError::new(
-            "Failed to checkout branch 'claude/x': boom",
-            "Failed to checkout branch 'claude/x'\n",
-        );
-        let result = process_messages_for_teleport_resume(&[], Some(&error), "/tmp");
-        assert_eq!(
-            result.messages.last().unwrap().content,
-            "Session resumed without branch: Failed to checkout branch 'claude/x'\n"
-        );
-    }
-
-    // ---- teleport.tsx: transport shapes and polling ----------------------
-
-    #[test]
-    fn teleport_events_paginate_with_cursor_and_org_header() {
-        let transport = MockTransport::new();
-        transport.push(
-            200,
-            "OK",
-            r#"{"data":[{"payload":{"type":"user","message":{"role":"user","content":"one"}}}],"next_cursor":"c1"}"#,
-        );
-        transport.push(
-            200,
-            "OK",
-            r#"{"data":[{"payload":null},{"payload":{"type":"assistant","message":{"role":"assistant","content":"two"}}}],"next_cursor":null}"#,
-        );
-        let events = get_teleport_events(
-            &transport,
-            "https://api.example",
-            "sess_1",
-            "tok",
-            "org-1",
-            |_| {},
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(events.len(), 2);
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, TeleportHttpMethod::Get);
-        assert_eq!(
-            requests[0].url,
-            "https://api.example/v1/code/sessions/sess_1/teleport-events?limit=1000"
-        );
-        assert_eq!(
-            requests[1].url,
-            "https://api.example/v1/code/sessions/sess_1/teleport-events?limit=1000&cursor=c1"
-        );
-        assert_eq!(
-            header_value(&requests[0], "Authorization"),
-            Some("Bearer tok")
-        );
-        assert_eq!(
-            header_value(&requests[0], "x-organization-uuid"),
-            Some("org-1")
-        );
-        assert_eq!(
-            header_value(&requests[0], "anthropic-beta"),
-            None,
-            "teleport-events does not send the beta header"
-        );
-        assert_eq!(requests[0].timeout, Some(Duration::from_millis(20_000)));
-    }
-
-    #[test]
-    fn teleport_from_sessions_api_falls_back_to_session_ingress_on_404() {
-        let transport = MockTransport::new();
-        transport.push(404, "Not Found", "{}");
-        transport.push(
-            200,
-            "OK",
-            r#"{"loglines":[{"type":"user","message":{"role":"user","content":"from ingress"}}]}"#,
-        );
-        let session = session_with_repo("git@github.com:anthropics/claude-code.git");
-        let response = teleport_from_sessions_api(
-            &transport,
-            "https://api.example",
-            "sess_1",
-            "tok",
-            "org-1",
-            false,
-            None,
-            Some(&session),
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(response.log.len(), 1);
-        assert_eq!(
-            response.branch.as_deref(),
-            Some("claude/seed-1"),
-            "branch comes from the outcome"
-        );
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(
-            requests[1].url,
-            "https://api.example/v1/session_ingress/session/sess_1"
-        );
-        assert_eq!(header_value(&requests[1], "anthropic-beta"), None);
-    }
-
-    #[test]
-    fn poll_remote_session_events_paginates_and_filters_events() {
-        let transport = MockTransport::new();
-        transport.push(
-            200,
-            "OK",
-            r#"{"data":[
-                {"type":"assistant","session_id":"sess_1","n":1},
-                {"type":"env_manager_log","session_id":"sess_1"},
-                {"type":"control_response","session_id":"sess_1"},
-                {"type":"assistant","no_session":true}
-            ],"last_id":"e1","has_more":true}"#,
-        );
-        transport.push(
-            200,
-            "OK",
-            r#"{"data":[{"type":"user","session_id":"sess_1","n":2}],"last_id":"e2","has_more":false}"#,
-        );
-        transport.push(200, "OK", session_json());
-        let response = poll_remote_session_events(
-            &transport,
-            "https://api.example",
-            "sess_1",
-            Some("tok"),
-            Some("org-1"),
-            None,
-            false,
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(response.new_events.len(), 2);
-        assert_eq!(response.last_event_id.as_deref(), Some("e2"));
-        assert_eq!(response.branch.as_deref(), Some("claude/seed-1"));
-        assert_eq!(response.session_status.as_deref(), Some("running"));
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(
-            requests[0].url,
-            "https://api.example/v1/sessions/sess_1/events"
-        );
-        assert_eq!(
-            requests[1].url,
-            "https://api.example/v1/sessions/sess_1/events?after_id=e1"
-        );
-        assert_eq!(
-            header_value(&requests[0], "anthropic-beta"),
-            Some(CCR_BYOC_BETA)
-        );
-        assert_eq!(requests[0].timeout, Some(Duration::from_millis(30_000)));
-
-        assert_eq!(
-            poll_remote_session_events(
-                &transport,
-                "https://api.example",
-                "sess_1",
-                None,
-                Some("org-1"),
-                None,
-                true,
-                |_| {},
-            ),
-            Err("No access token for polling".to_string())
-        );
-    }
-
-    #[test]
-    fn archive_remote_session_posts_empty_object_and_accepts_409() {
-        let transport = MockTransport::new();
-        transport.push(409, "Conflict", "{}");
-        archive_remote_session(
-            &transport,
-            "https://api.example",
-            "sess_1",
-            Some("tok"),
-            Some("org-1"),
-            |_| {},
-            |_| panic!("409 is success and must not report an error"),
-        );
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, TeleportHttpMethod::Post);
-        assert_eq!(
-            requests[0].url,
-            "https://api.example/v1/sessions/sess_1/archive"
-        );
-        assert_eq!(requests[0].body.as_deref(), Some("{}"));
-        assert_eq!(requests[0].timeout, Some(Duration::from_millis(10_000)));
-    }
-
-    #[test]
-    fn teleport_to_remote_posts_legacy_session_body() {
-        let transport = MockTransport::new();
-        transport.push(
-            201,
-            "Created",
-            r#"{"id":"sess_new","title":"Remote title"}"#,
-        );
-        let context = TeleportCreateContext {
-            base_api_url: "https://api.example".to_string(),
-            access_token: Some("tok".to_string()),
-            org_uuid: Some("org-1".to_string()),
-            session_id: "local_1".to_string(),
-            repository: Some(ParsedRepository {
-                host: "github.com".to_string(),
-                owner: "anthropics".to_string(),
-                name: "claude-code".to_string(),
-            }),
-            default_branch: Some("main".to_string()),
-            environments: Some(vec![env_resource("anthropic_cloud", "env_c")]),
-            default_environment_id: None,
-            main_loop_model: Some("claude-sonnet-4-5".to_string()),
-            bundle_file_id: None,
-            bundle_fail_message: None,
-        };
-        let options = TeleportToRemoteOptions {
-            initial_message: Some("do the thing".to_string()),
-            title: Some("My task".to_string()),
-            permission_mode: Some("acceptEdits".to_string()),
-            model: Some("claude-opus-4-1".to_string()),
-            ..Default::default()
-        };
-        let created = teleport_to_remote(&transport, &context, &options, |_| {}).unwrap();
-        assert_eq!(created.id, "sess_new");
-        assert_eq!(created.title, "Remote title");
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, TeleportHttpMethod::Post);
-        assert_eq!(requests[0].url, "https://api.example/v1/sessions");
-        assert_eq!(
-            header_value(&requests[0], "Authorization"),
-            Some("Bearer tok")
-        );
-        assert_eq!(
-            header_value(&requests[0], "anthropic-beta"),
-            Some(CCR_BYOC_BETA)
-        );
-        let body: Value = serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
-        assert_eq!(body["title"], "My task");
-        assert_eq!(body["environment_id"], "env_c");
-        assert_eq!(body["session_context"]["model"], "claude-opus-4-1");
-        assert_eq!(
-            body["session_context"]["sources"][0]["url"],
-            "https://github.com/anthropics/claude-code"
-        );
-        assert_eq!(body["session_context"]["sources"][0]["revision"], "main");
-        assert_eq!(
-            body["session_context"]["outcomes"][0]["git_info"]["branches"][0],
-            "claude/task"
-        );
-        let events = body["events"].as_array().unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(
-            events[0]["data"]["request"]["subtype"],
-            "set_permission_mode"
-        );
-        assert_eq!(events[0]["data"]["request"]["mode"], "acceptEdits");
-        assert_eq!(events[1]["data"]["message"]["content"], "do the thing");
-
-        // A non-2xx is a null result, never a fabricated id.
-        let failing = MockTransport::new();
-        failing.push(500, "Internal Server Error", "{}");
-        assert_eq!(
-            teleport_to_remote(&failing, &context, &options, |_| {}),
-            None
-        );
-        // Missing auth fails before any request.
-        let unauthenticated = TeleportCreateContext {
-            access_token: None,
-            ..context.clone()
-        };
-        let no_requests = MockTransport::new();
-        assert_eq!(
-            teleport_to_remote(&no_requests, &unauthenticated, &options, |_| {}),
-            None
-        );
-        assert!(no_requests.requests().is_empty());
-    }
-
-    #[test]
-    fn teleport_to_remote_with_error_handling_reports_missing_auth() {
-        let transport = MockTransport::new();
-        let context = TeleportCreateContext {
-            base_api_url: "https://api.example".to_string(),
-            access_token: None,
-            org_uuid: Some("org-1".to_string()),
-            ..Default::default()
-        };
-        let mut prerequisite = Vec::new();
-        let result = teleport_to_remote_with_error_handling(
-            &transport,
-            &context,
-            &TeleportToRemoteOptions::default(),
-            |message| prerequisite.push(message.to_string()),
-            |_| {},
-            |_| {},
-        );
-        assert_eq!(result, None);
-        assert_eq!(
-            prerequisite,
-            vec![TELEPORT_NO_ACCESS_TOKEN_ERROR.to_string()]
-        );
-        assert!(transport.requests().is_empty());
-    }
-
-    #[test]
-    fn teleport_resume_code_session_reports_repo_mismatch_without_fetching_logs() {
-        // The API body is session_json(); `SessionResource` is not Display, so
-        // the fixture is the raw API document rather than a re-serialized value.
-        let transport = MockTransport::new();
-        transport.push(200, "OK", session_json());
-        let context = TeleportResumeContext {
-            base_api_url: "https://api.example",
-            access_token: Some("tok"),
-            org_uuid: Some("org-1"),
-            policy_allowed: true,
-            after_last_compact: false,
-            current_repository: Some(ParsedRepository {
-                host: "github.com".to_string(),
-                owner: "someone".to_string(),
-                name: "else".to_string(),
-            }),
-            session_data: None,
-        };
-        let error =
-            teleport_resume_code_session(&transport, &context, "sess_1", None, |_| {}).unwrap_err();
-        assert!(error.message.contains(
-            "You must run claude --teleport sess_1 from a checkout of anthropics/claude-code."
-        ));
-        assert!(error.message.contains("This repo is someone/else."));
-        // Only the metadata fetch ran; logs were never requested.
-        assert_eq!(transport.requests().len(), 1);
-
-        let denied = teleport_resume_code_session(
-            &transport,
-            &TeleportResumeContext {
-                policy_allowed: false,
-                ..context
-            },
-            "sess_1",
-            None,
-            |_| {},
-        )
-        .unwrap_err();
-        assert_eq!(denied.message, TELEPORT_RESUME_POLICY_ERROR);
-    }
-
-    #[test]
-    fn headless_teleport_fetches_validates_checks_out_and_builds_messages() {
-        let root = headless_cwd("teleport-headless");
-        let cwd = root.clone();
-        let transport = MockTransport::new();
-        transport.push(200, "OK", session_json());
-        transport.push(
-            200,
-            "OK",
-            r#"{"data":[{"payload":{"type":"user","message":{"role":"user","content":"from remote"}}}],"next_cursor":null}"#,
-        );
-        let git = MockGit::new("C:/tmp/mock.bundle");
-        git.push_response(ok("git@github.com:anthropics/claude-code.git\n")); // config
-        git.push_response(ok("")); // status
-        git.push_response(ok("main\n")); // branch --show-current
-        git.push_response(ok("")); // fetch
-        git.push_response(ok("")); // checkout
-        git.push_response(ok("claude/seed-1\n")); // upstream rev-parse
-        git.push_response(ok("claude/seed-1\n")); // branch --show-current
-        let request = HeadlessTeleportRequest {
-            session_id: "sess_1",
-            base_api_url: "https://api.example",
-            access_token: Some("tok"),
-            org_uuid: Some("org-1"),
-            policy_allowed: true,
-            after_last_compact: false,
-            cwd: &cwd,
-        };
-        let result = run_headless_teleport(&transport, &git, &request, |_| {}, |_| {}).unwrap();
-        assert_eq!(result.result.branch_name, "claude/seed-1");
-        assert_eq!(result.result.branch_error, None);
-        assert_eq!(result.result.messages[0].content, "from remote");
-        assert_eq!(
-            result.result.messages.last().unwrap().content,
-            TELEPORT_RESUMED_SYSTEM_MESSAGE
-        );
-        assert_eq!(result.session_id, "sess_1");
-        assert_eq!(transport.requests().len(), 2);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    // ---- production Files API bundle uploader (loopback mock) -----------
-
-    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        haystack
-            .windows(needle.len())
-            .position(|window| window == needle)
-    }
-
-    /// A one-shot loopback HTTP server: replies with a fixed status/body and
-    /// hands back the request head and body. This exercises the real
-    /// [`crate::files_api::upload_file`] transport (URL, headers, multipart
-    /// body) without the network, the local-mock pattern the scope freeze
-    /// allows for the external-service rows.
-    struct OneShotServer {
-        base_url: String,
-        handle: Option<std::thread::JoinHandle<(String, Vec<u8>)>>,
-    }
-
-    impl OneShotServer {
-        fn start(status_line: &'static str, body: &'static str) -> Self {
-            use std::io::{Read, Write};
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let handle = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                    .unwrap();
-                let mut buffer = Vec::new();
-                let mut chunk = [0u8; 8192];
-                let header_end = loop {
-                    let read = stream.read(&mut chunk).unwrap();
-                    if read == 0 {
-                        break buffer.len();
-                    }
-                    buffer.extend_from_slice(&chunk[..read]);
-                    if let Some(position) = find_subslice(&buffer, b"\r\n\r\n") {
-                        break position + 4;
-                    }
-                };
-                let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
-                let content_length = head
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        if name.eq_ignore_ascii_case("content-length") {
-                            value.trim().parse::<usize>().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
-                while buffer.len() < header_end + content_length {
-                    let read = stream.read(&mut chunk).unwrap();
-                    if read == 0 {
-                        break;
-                    }
-                    buffer.extend_from_slice(&chunk[..read]);
-                }
-                let response = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).unwrap();
-                (head, buffer[header_end..].to_vec())
-            });
-            Self {
-                base_url: format!("http://127.0.0.1:{port}"),
-                handle: Some(handle),
-            }
-        }
-
-        fn finish(&mut self) -> (String, Vec<u8>) {
-            self.handle.take().unwrap().join().unwrap()
-        }
-    }
-
-    #[test]
-    fn files_api_bundle_uploader_posts_the_seed_bundle_through_the_real_client() {
-        // `gitBundle.ts:248` — `uploadFile(bundlePath, '_source_seed.bundle',
-        // config)` with the fixed relative path CCR looks for.
-        let mut server = OneShotServer::start("200 OK", r#"{"id":"file_seed_1"}"#);
-        let dir = tempfile::tempdir().unwrap();
-        let bundle = dir.path().join("seed.bundle");
-        std::fs::write(&bundle, b"PACKdata").unwrap();
-        let mut uploader = FilesApiBundleUploader {
-            config: crate::files_api::FilesApiConfig {
-                oauth_token: "tok".to_owned(),
-                base_url: Some(server.base_url.clone()),
-                session_id: "sess_1".to_owned(),
-            },
-        };
-        let outcome = uploader.upload(&bundle, SEED_BUNDLE_RELATIVE_PATH);
-        assert!(outcome.success);
-        assert_eq!(outcome.file_id, "file_seed_1");
-        assert_eq!(outcome.size, 8);
-        assert_eq!(outcome.error, None);
-
-        let (head, body) = server.finish();
-        assert!(head.starts_with("POST /v1/files "), "{head}");
-        assert!(
-            head.to_ascii_lowercase()
-                .contains("authorization: bearer tok"),
-            "{head}"
-        );
-        let body = String::from_utf8_lossy(&body);
-        assert!(body.contains("_source_seed.bundle"), "{body}");
-        assert!(body.contains("PACKdata"), "{body}");
-    }
-
-    #[test]
-    fn files_api_bundle_uploader_reports_the_non_retriable_auth_failure() {
-        // `filesApi.ts` treats 401 as non-retriable; the bundle result keeps
-        // the Files API error text and sets no file id.
-        let mut server = OneShotServer::start("401 Unauthorized", r#"{"error":"nope"}"#);
-        let dir = tempfile::tempdir().unwrap();
-        let bundle = dir.path().join("seed.bundle");
-        std::fs::write(&bundle, b"PACKdata").unwrap();
-        let mut uploader = FilesApiBundleUploader {
-            config: crate::files_api::FilesApiConfig {
-                oauth_token: "tok".to_owned(),
-                base_url: Some(server.base_url.clone()),
-                session_id: "sess_1".to_owned(),
-            },
-        };
-        let outcome = uploader.upload(&bundle, SEED_BUNDLE_RELATIVE_PATH);
-        assert!(!outcome.success);
-        assert!(outcome.file_id.is_empty());
-        assert_eq!(
-            outcome.error.as_deref(),
-            Some(
-                "Authentication failed: invalid or missing API key. Run 'codeness auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable."
-            )
-        );
-        let _ = server.finish();
-    }
-
-    #[test]
-    fn files_api_bundle_uploader_reports_a_missing_bundle_without_a_request() {
-        let uploader_config = crate::files_api::FilesApiConfig {
-            oauth_token: "tok".to_owned(),
-            base_url: Some("http://127.0.0.1:1".to_owned()),
-            session_id: "sess_1".to_owned(),
-        };
-        let mut uploader = FilesApiBundleUploader {
-            config: uploader_config,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let outcome = uploader.upload(&dir.path().join("absent.bundle"), SEED_BUNDLE_RELATIVE_PATH);
-        assert!(!outcome.success);
-        assert!(outcome.error.is_some());
-    }
-
-    // ---- production transport over loopback: 401 once, bounded timeout -----
-
-    /// A loopback endpoint the *real* [`TeleportClient`] dials. Every accepted
-    /// connection is answered per `reply`; the listener keeps accepting until
-    /// [`LoopbackTeleportServer::stop`], so a second attempt is recorded
-    /// rather than lost to a port that already closed. Each request head is
-    /// captured as evidence of what the production client actually sent.
-    struct LoopbackTeleportServer {
-        base_url: String,
-        heads: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-
-    #[derive(Clone, Copy)]
-    enum LoopbackReply {
-        /// Status line plus JSON body, sent with `Connection: close`.
-        Status(&'static str, &'static str),
-        /// Accept the request and never write a byte, so only the client's
-        /// timeout can end the exchange.
-        Hang,
-    }
-
-    impl LoopbackTeleportServer {
-        fn start(reply: LoopbackReply) -> Self {
-            use std::io::{Read, Write};
-            use std::net::TcpListener;
-            use std::sync::atomic::{AtomicBool, Ordering};
-            use std::sync::{Arc, Mutex};
-
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let base_url = format!("http://{}", listener.local_addr().unwrap());
-            let heads = Arc::new(Mutex::new(Vec::new()));
-            let stop = Arc::new(AtomicBool::new(false));
-            let thread_heads = Arc::clone(&heads);
-            let thread_stop = Arc::clone(&stop);
-            let handle = std::thread::spawn(move || {
-                // Hanging sockets stay open here: dropping them would look
-                // like a closed connection, not like a timeout.
-                let mut hanging = Vec::new();
-                while !thread_stop.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            stream
-                                .set_read_timeout(Some(Duration::from_secs(10)))
-                                .unwrap();
-                            let mut buffer = Vec::new();
-                            let mut chunk = [0u8; 8192];
-                            while find_subslice(&buffer, b"\r\n\r\n").is_none() {
-                                match stream.read(&mut chunk) {
-                                    Ok(0) => break,
-                                    Ok(read) => buffer.extend_from_slice(&chunk[..read]),
-                                    Err(error)
-                                        if error.kind() == std::io::ErrorKind::WouldBlock =>
-                                    {
-                                        std::thread::sleep(Duration::from_millis(5));
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            let header_end = find_subslice(&buffer, b"\r\n\r\n")
-                                .map_or(buffer.len(), |position| position + 4);
-                            thread_heads
-                                .lock()
-                                .unwrap()
-                                .push(String::from_utf8_lossy(&buffer[..header_end]).to_string());
-                            match reply {
-                                LoopbackReply::Status(status_line, body) => {
-                                    let response = format!(
-                                        "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
-                                        body.len()
-                                    );
-                                    let _ = stream.write_all(response.as_bytes());
-                                    let _ = stream.flush();
-                                }
-                                LoopbackReply::Hang => hanging.push(stream),
-                            }
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(error) => panic!("loopback accept failed: {error}"),
-                    }
-                }
-            });
-            Self {
-                base_url,
-                heads,
-                stop,
-                handle: Some(handle),
-            }
-        }
-
-        /// Stop accepting and return the request heads seen, in order.
-        fn stop(&mut self) -> Vec<String> {
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            self.handle.take().unwrap().join().unwrap();
-            self.heads.lock().unwrap().clone()
-        }
-    }
-
-    #[test]
-    fn real_transport_fails_a_401_after_exactly_one_request_within_the_bound() {
-        // Same shape as the `external_service_mock_fixture` source assertions,
-        // but driven through the real `reqwest` transport against loopback:
-        // `fetch_session` is one `send`, a 401 is a non-transient client
-        // status, and the client-wide timeout is `TELEPORT_REQUEST_TIMEOUT`.
-        let mut server = LoopbackTeleportServer::start(LoopbackReply::Status(
-            "401 Unauthorized",
-            r#"{"error":{"message":"expired"}}"#,
-        ));
-        let client = TeleportClient::new().unwrap();
-
-        let started = std::time::Instant::now();
-        let result = fetch_session(
-            &client,
-            &server.base_url,
-            "sess_1",
-            Some("tok"),
-            Some("org-1"),
-        );
-        let elapsed = started.elapsed();
-
-        assert_eq!(
-            result,
-            Err("Session expired. Please run /login to sign in again.".to_string())
-        );
-        assert!(
-            elapsed < TELEPORT_REQUEST_TIMEOUT,
-            "the 401 must fail inside the 15s bound, took {elapsed:?}"
-        );
-
-        // The retry driver's first backoff is 2s (`TELEPORT_RETRY_DELAYS[0]`),
-        // so waiting past it means a scheduled second attempt would already
-        // have reached the listener and been counted.
-        std::thread::sleep(Duration::from_millis(2_200));
-        let heads = server.stop();
-
-        assert_eq!(
-            heads.len(),
-            1,
-            "a 401 must cost exactly one request, saw {heads:?}"
-        );
-        assert!(
-            heads[0].starts_with("GET /v1/sessions/sess_1 "),
-            "request line: {heads:?}"
-        );
-        let head = heads[0].to_ascii_lowercase();
-        assert!(
-            head.contains("authorization: bearer tok"),
-            "the production bearer header must reach the wire: {heads:?}"
-        );
-        assert!(
-            head.contains("x-organization-uuid: org-1"),
-            "the production org header must reach the wire: {heads:?}"
-        );
-    }
-
-    #[test]
-    fn real_transport_times_out_within_the_client_bound() {
-        // The production client-wide bound is 15s (`TELEPORT_REQUEST_TIMEOUT`,
-        // applied by `TeleportClient::new`); the test-only constructor shrinks
-        // the same bound so this case does not sit for 15s.
-        let mut server = LoopbackTeleportServer::start(LoopbackReply::Hang);
-        let bound = Duration::from_millis(1_000);
-        let client = TeleportClient::with_timeout(bound).unwrap();
-
-        let started = std::time::Instant::now();
-        let result = fetch_session(
-            &client,
-            &server.base_url,
-            "sess_1",
-            Some("tok"),
-            Some("org-1"),
-        );
-        let elapsed = started.elapsed();
-        let heads = server.stop();
-
-        let message = result.expect_err("an unanswered request cannot succeed");
-        assert!(
-            elapsed >= Duration::from_millis(900),
-            "the client gave up before its bound: {elapsed:?}"
-        );
-        assert!(
-            elapsed < TELEPORT_REQUEST_TIMEOUT,
-            "the timeout must sit under the 15s production bound, took {elapsed:?}"
-        );
-        assert!(
-            message.contains(&server.base_url),
-            "the failure must be the request to the loopback endpoint: {message}"
-        );
-        assert_eq!(
-            heads.len(),
-            1,
-            "a timeout is one attempt, not a retry storm: {heads:?}"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

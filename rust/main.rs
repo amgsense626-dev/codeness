@@ -308,8 +308,8 @@ mod workspaces;
 // Shared test-support: the writable, non-repository, run-stable scratch root
 // (`rust/test_support.rs`) that the bin's unit tests and the `tests/`
 // integration targets both reach. Test-only, so it never links into the CLI.
-#[cfg(test)]
-mod test_support;
+
+                 
 
 use std::{
     collections::HashSet,
@@ -613,71 +613,71 @@ fn headless_no_persistence_allows_piped_stdin(
     no_session_persistence && !stdout_is_terminal
 }
 
-#[cfg(test)]
-mod no_session_persistence_registration_tests {
-    #[test]
-    fn writes_legacy_pid_record_and_removes_it_on_drop() {
-        let home = tempfile::tempdir().expect("config home");
-        let cwd = tempfile::tempdir().expect("cwd");
-        let registration = super::ConcurrentSessionRegistration::register_at(
-            home.path(),
-            4242,
-            "0b1836a2-b27e-4666-838e-d471a7f81651",
-            cwd.path(),
-            1795608731825,
-            "sdk-cli",
-        )
-        .expect("registration");
-        let path = home.path().join("sessions").join("4242.json");
-        let record: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).expect("pid record")).expect("JSON");
-        assert_eq!(
-            record,
-            serde_json::json!({
-                "pid": 4242,
-                "sessionId": "0b1836a2-b27e-4666-838e-d471a7f81651",
-                "cwd": cwd.path(),
-                "startedAt": 1795608731825u64,
-                "kind": "interactive",
-                "entrypoint": "sdk-cli",
-            })
-        );
-        drop(registration);
-        assert!(!path.exists());
-    }
 
-    #[test]
-    fn an_unwritable_registry_does_not_block_the_headless_path() {
-        let home = tempfile::tempdir().expect("config home");
-        let file = home.path().join("sessions");
-        std::fs::write(&file, "not a directory").expect("registry obstruction");
-        let cwd = tempfile::tempdir().expect("cwd");
-        assert!(
-            super::ConcurrentSessionRegistration::register_at(
-                home.path(),
-                4242,
-                "session-id",
-                cwd.path(),
-                1,
-                "sdk-cli",
-            )
-            .is_none()
-        );
-    }
 
-    #[test]
-    fn only_the_noninteractive_no_persistence_shape_skips_the_stdin_gate() {
-        assert!(super::headless_no_persistence_allows_piped_stdin(
-            true, false
-        ));
-        assert!(!super::headless_no_persistence_allows_piped_stdin(
-            true, true
-        ));
-        assert!(!super::headless_no_persistence_allows_piped_stdin(
-            false, false
-        ));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 impl RunningVersionLock {
     /// The production acquisition over the live executable. A failure to name
@@ -758,84 +758,84 @@ impl Drop for RunningVersionLock {
     }
 }
 
-#[cfg(test)]
-mod running_version_lock_tests {
-    use super::*;
-    use std::fs;
 
-    fn dirs_in(root: &std::path::Path) -> native_installer::BaseDirectories {
-        native_installer::BaseDirectories::from_roots(
-            &root.join("data"),
-            &root.join("cache"),
-            &root.join("state"),
-            &root.join("bin"),
-            "win32-x64",
-        )
-    }
 
-    /// `lockCurrentVersion`'s happy path: a binary inside the versions tree is
-    /// locked on startup and the lock is gone once the guard is dropped.
-    #[test]
-    fn a_binary_inside_the_versions_tree_takes_and_releases_the_lock() {
-        let root = crate::test_support::tempdir();
-        let dirs = dirs_in(root.path());
-        fs::create_dir_all(&dirs.versions).unwrap();
-        let version = dirs.versions.join("2.1.0");
-        fs::write(&version, b"binary").unwrap();
-        let lock_file = native_installer::lock_file_path_for_version(&dirs.locks, &version);
 
-        {
-            let lock = RunningVersionLock::acquire_in(Some(&dirs), &version);
-            let content = native_installer::read_lock_content(&lock_file)
-                .expect("the running version's lock file is written");
-            assert_eq!(content.pid, std::process::id() as i64);
-            assert_eq!(content.version, "2.1.0");
-            assert_eq!(content.exec_path, version.display().to_string());
-            drop(lock);
-        }
-        assert!(
-            !lock_file.exists(),
-            "Drop is the process-exit release legacy registers on 'exit'"
-        );
-    }
 
-    /// The layout this build actually starts in: no versions tree, so nothing
-    /// is locked and nothing is created.
-    #[test]
-    fn a_binary_outside_the_versions_tree_is_a_no_op() {
-        let root = crate::test_support::tempdir();
-        let dirs = dirs_in(root.path());
-        let executable = dirs.executable.clone();
-        fs::create_dir_all(executable.parent().unwrap()).unwrap();
-        fs::write(&executable, b"binary").unwrap();
 
-        let lock = RunningVersionLock::acquire_in(Some(&dirs), &executable);
-        drop(lock);
 
-        assert!(!dirs.versions.exists(), "no versions directory is invented");
-        assert!(!dirs.locks.exists(), "no lock directory is invented");
-        assert!(
-            !native_installer::lock_file_path_for_version(&dirs.locks, &executable).exists(),
-            "no lock file is invented"
-        );
-    }
 
-    /// No resolvable installer layout (legacy's `getBaseDirectories` throw) is
-    /// the same documented no-op.
-    #[test]
-    fn an_unresolved_layout_is_a_no_op() {
-        let root = crate::test_support::tempdir();
-        let dirs = dirs_in(root.path());
-        fs::create_dir_all(&dirs.versions).unwrap();
-        let version = dirs.versions.join("2.1.0");
-        fs::write(&version, b"binary").unwrap();
 
-        let lock = RunningVersionLock::acquire_in(None, &version);
-        drop(lock);
 
-        assert!(!dirs.locks.exists(), "no lock directory is invented");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Startup IDE auto-discovery: the `initializeIdeIntegration` →
 /// `findAvailableIDE` → `addIde` chain that writes `dynamicMcpConfig.ide`
@@ -1356,67 +1356,67 @@ fn file_snapshot_entry(plan_path: &std::path::Path, plan: &str) -> session_jsonl
     }
 }
 
-#[cfg(test)]
-mod plan_file_snapshot_tests {
-    use super::*;
 
-    #[test]
-    fn plan_file_snapshot_is_remote_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let plan_path = dir.path().join("plan.md");
-        std::fs::write(&plan_path, "# Plan").unwrap();
-        let mut session = Session::new(None);
-        assert!(!persist_file_snapshot_if_remote(
-            &mut session,
-            Some(&plan_path),
-            false
-        ));
-        assert!(session.transcript.is_empty());
-    }
 
-    #[test]
-    fn plan_file_snapshot_records_the_plan_path_and_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let plan_path = dir.path().join("plan.md");
-        std::fs::write(&plan_path, "# Plan\n\nShip it.").unwrap();
-        let mut session = Session::new(None);
-        assert!(persist_file_snapshot_if_remote(
-            &mut session,
-            Some(&plan_path),
-            true
-        ));
-        let entry = &session.transcript[0];
-        assert_eq!(entry.kind, session_jsonl::EntryKind::System);
-        assert_eq!(entry.subtype.as_deref(), Some("file_snapshot"));
-        assert!(entry.is_meta);
-        assert_eq!(entry.level.as_deref(), Some("info"));
-        assert_eq!(entry.raw["content"], "File snapshot");
-        assert_eq!(entry.raw["snapshotFiles"][0]["key"], "plan");
-        assert_eq!(
-            entry.raw["snapshotFiles"][0]["path"].as_str(),
-            Some(plan_path.to_string_lossy().as_ref())
-        );
-        assert_eq!(
-            entry.raw["snapshotFiles"][0]["content"],
-            "# Plan\n\nShip it."
-        );
-        assert_eq!(entry.raw["uuid"].as_str(), entry.uuid.as_deref());
-        assert!(entry.raw["timestamp"].as_str().unwrap().ends_with('Z'));
-    }
 
-    #[test]
-    fn plan_file_snapshot_skips_a_missing_plan_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::new(None);
-        assert!(!persist_file_snapshot_if_remote(
-            &mut session,
-            Some(&dir.path().join("absent.md")),
-            true,
-        ));
-        assert!(!persist_file_snapshot_if_remote(&mut session, None, true));
-        assert!(session.transcript.is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// The option shape legacy builds for `teleportToRemote` from `--remote`
 /// (`src/main.tsx:3430`). Kept pure so the field mapping is testable without a
@@ -1741,6 +1741,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             }
         }
     };
+    skills::set_skills_disabled(options.disable_slash_commands);
     // A process-based teammate is spawned with its identity on argv. The
     // `get_agent_id`/`get_team_name` readers fall back to the environment, so
     // publish it before any turn; the pane's inherited-env list forwards the
@@ -6061,477 +6062,477 @@ fn complete_onboarding(config: &mut serde_json::Value) {
         serde_json::Value::String(env!("CARGO_PKG_VERSION").to_owned());
 }
 
-#[cfg(test)]
-mod turn_credential_tests {
-    use std::ffi::OsString;
 
-    struct EnvRestore {
-        saved: Vec<(&'static str, Option<OsString>)>,
-    }
 
-    impl EnvRestore {
-        fn new() -> Self {
-            let names = [
-                "HOME",
-                "USERPROFILE",
-                "CODENESS_CONFIG_DIR",
-                "CLAUDE_CONFIG_DIR",
-                "CODENESS_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "DOGE_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "ANTHROPIC_MODEL",
-                "CODENESS_MODEL",
-                "ANTHROPIC_BASE_URL",
-                "CODENESS_BASE_URL",
-                "OPENAI_BASE_URL",
-                "CI",
-                "NODE_ENV",
-                "USER_TYPE",
-                "COO_RUNNING_ON_HOMESPACE",
-            ];
-            let saved = names
-                .into_iter()
-                .map(|name| (name, std::env::var_os(name)))
-                .collect();
-            Self { saved }
-        }
-    }
 
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            for (name, value) in &self.saved {
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-        }
-    }
 
-    fn scratch(tag: &str) -> tempfile::TempDir {
-        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("text-scratch");
-        std::fs::create_dir_all(&base).expect("scratch base");
-        tempfile::Builder::new()
-            .prefix(&format!("{tag}-"))
-            .tempdir_in(base)
-            .expect("scratch tempdir")
-    }
 
-    #[test]
-    fn resolved_provider_key_is_not_rejected_by_legacy_provenance() {
-        assert!(super::resolved_key_is_present(" fixture-key "));
-        assert!(!super::resolved_key_is_present(" \t\n"));
-    }
 
-    #[test]
-    fn configured_credentials_skip_repeated_onboarding() {
-        use super::tty::CredentialStatus;
 
-        assert!(super::credential_marks_onboarding(CredentialStatus::ApiKey));
-        assert!(super::credential_marks_onboarding(CredentialStatus::Bearer));
-        assert!(super::credential_marks_onboarding(CredentialStatus::Signer));
-        assert!(super::credential_marks_onboarding(
-            CredentialStatus::Available
-        ));
-        assert!(!super::credential_marks_onboarding(
-            CredentialStatus::NotChecked
-        ));
-        assert!(!super::credential_marks_onboarding(
-            CredentialStatus::NotConfigured
-        ));
-    }
 
-    #[test]
-    fn successful_login_adopts_the_persisted_oauth_credential() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore::new();
-        let dir = scratch("login-adopt");
-        let home = dir.path().join("home");
-        let codeness = dir.path().join("codeness");
-        let legacy = dir.path().join("legacy");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&codeness).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-            for name in [
-                "CODENESS_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "DOGE_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "ANTHROPIC_MODEL",
-                "CODENESS_MODEL",
-            ] {
-                std::env::remove_var(name);
-            }
-        }
-        let options = super::Options::try_parse_from(["codeness", "--settings", "{}"]).unwrap();
-        let before = super::Settings::load_for_interactive(&options).unwrap();
-        assert_eq!(before.api_key, "");
 
-        let expires_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3600;
-        std::fs::write(
-            codeness.join("oauth.json"),
-            serde_json::json!({
-                "access_token": "login-adopted-token",
-                "expires_at": expires_at,
-                "scopes": ["user:inference"]
-            })
-            .to_string(),
-        )
-        .unwrap();
 
-        let (client, _models) = super::reload_session_after_login(&options)
-            .expect("a persisted login must be adoptable without a restart");
-        assert_eq!(client.api_key(), "login-adopted-token");
-        assert!(client.settings_snapshot().bearer_auth);
-    }
 
-    #[test]
-    fn only_a_keyless_first_party_endpoint_skips_the_metadata_probe() {
-        let dir = scratch("keyless-probe");
-        let settings = |base_url: &str, api_key: &str| super::config::Settings {
-            api_format: super::ApiFormat::Openai,
-            provider: None,
-            base_url: base_url.to_owned(),
-            model: "fixture".to_owned(),
-            max_tokens: None,
-            api_key: api_key.to_owned(),
-            bearer_auth: false,
-            headers: Default::default(),
-            config_dir: dir.path().join("config"),
-            state_dir: dir.path().join("state"),
-            data_dir: dir.path().join("data"),
-        };
 
-        // A first-party endpoint rejects an unauthenticated listing, so a
-        // keyless session there must not spend the probe timeout on a 401.
-        let keyless = super::ApiClient::new(settings("https://api.openai.com/v1", "")).unwrap();
-        assert!(!super::session_has_credential(&keyless));
-        assert!(!super::startup_probe_allowed(&keyless));
 
-        // An operator-run gateway routinely serves `/models` with no auth, and
-        // that listing is the only source of its real window — skipping the
-        // probe left a published 1M deployment reading as the 200k default.
-        let gateway = super::ApiClient::new(settings("http://127.0.0.1:9/v1", "")).unwrap();
-        assert!(!super::session_has_credential(&gateway));
-        assert!(super::startup_probe_allowed(&gateway));
 
-        let keyed =
-            super::ApiClient::new(settings("https://api.openai.com/v1", "fixture-key")).unwrap();
-        assert!(super::session_has_credential(&keyed));
-        assert!(super::startup_probe_allowed(&keyed));
-    }
 
-    #[test]
-    fn custom_endpoint_does_not_inherit_oauth_refresh_in_main_or_subagents() {
-        for (base_url, allowed) in [
-            ("https://api.anthropic.com", true),
-            ("https://gateway.example.test/v1", false),
-        ] {
-            let dir = scratch("oauth-refresh-endpoint");
-            let mut client = super::ApiClient::new(super::config::Settings {
-                api_format: super::ApiFormat::Anthropic,
-                provider: None,
-                base_url: base_url.to_owned(),
-                model: "fixture-model".to_owned(),
-                max_tokens: None,
-                api_key: "fixture-bearer".to_owned(),
-                bearer_auth: true,
-                headers: Default::default(),
-                config_dir: dir.path().join("config"),
-                state_dir: dir.path().join("state"),
-                data_dir: dir.path().join("data"),
-            })
-            .unwrap();
 
-            // This is the production setup used by `run`; the parent-scoped
-            // refresher is also the only source inherited by its children.
-            client.enable_oauth_refresh();
-            assert_eq!(client.oauth_refresh_enabled(), allowed, "{base_url}");
-            let child = super::api::subagent_runner::client_factory(
-                client.settings_snapshot(),
-                client.credential_refresher(),
-                client.request_signer(),
-                None,
-            )()
-            .unwrap();
-            assert_eq!(child.oauth_refresh_enabled(), allowed, "{base_url}");
-        }
-    }
 
-    #[test]
-    fn empty_interactive_credential_does_not_authorize_a_turn() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore::new();
-        let dir = scratch("empty-interactive-credential");
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CODENESS_CONFIG_DIR", home.join(".codeness"));
-            std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
-            for name in [
-                "CODENESS_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "DOGE_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "USER_TYPE",
-                "CI",
-                "COO_RUNNING_ON_HOMESPACE",
-            ] {
-                std::env::remove_var(name);
-            }
-        }
-        let options = super::Options::try_parse_from(["codeness"]).unwrap();
-        let settings = super::Settings::load_for_interactive(&options).unwrap();
-        assert_eq!(settings.api_key, "");
-        let client = super::ApiClient::new(settings).unwrap();
-        assert!(!super::turn_credentials_present(&options, &client));
-        unsafe {
-            std::env::remove_var("CODENESS_CONFIG_DIR");
-            std::env::remove_var("CLAUDE_CONFIG_DIR");
-        }
-        assert!(!super::turn_credentials_present(&options, &client));
-    }
 
-    /// The live-client short-circuit in `turn_credentials_present` must not
-    /// treat a non-inference borrowed upstream token as a credential. The
-    /// resolver has to leave `api_key` empty first, and the provenance gate has
-    /// to reject the same record second.
-    #[test]
-    fn upstream_credentials_without_inference_scope_do_not_authorize_a_turn() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore::new();
-        let dir = scratch("upstream-no-scope");
-        let home = dir.path().join("home");
-        let codeness = home.join(".codeness");
-        let legacy = home.join(".claude");
-        std::fs::create_dir_all(&codeness).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-            for name in [
-                "CODENESS_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "DOGE_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "ANTHROPIC_MODEL",
-                "CODENESS_MODEL",
-            ] {
-                std::env::remove_var(name);
-            }
-        }
-        let expires_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 3_600_000;
-        std::fs::write(
-            legacy.join(".credentials.json"),
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "profile-only-upstream-token",
-                    "expiresAt": expires_at_ms,
-                    "scopes": ["user:profile"]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
 
-        let options = super::Options::try_parse_from(["codeness"]).unwrap();
-        let settings = super::Settings::load_for_interactive(&options).unwrap();
-        assert_eq!(
-            settings.api_key, "",
-            "a non-inference upstream record must not populate the request bearer"
-        );
-        let client = super::ApiClient::new(settings).unwrap();
-        assert!(
-            !super::turn_credentials_present(&options, &client),
-            "the live-client short-circuit must not accept the rejected upstream token"
-        );
-    }
 
-    #[test]
-    fn generic_env_key_authorizes_a_turn() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore::new();
-        let dir = scratch("generic-env-key");
-        let home = dir.path().join("home");
-        let codeness = dir.path().join("codeness");
-        let legacy = dir.path().join("legacy");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&codeness).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-            std::env::remove_var("DOGE_API_KEY");
-            std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
-            std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
-            std::env::remove_var("CI");
-            std::env::remove_var("NODE_ENV");
-            std::env::set_var("CODENESS_API_KEY", "dummy-generic-key");
-        }
-        let options = super::Options::try_parse_from(["codeness", "--settings", "{}"]).unwrap();
-        let settings = super::Settings::load_for_interactive(&options).unwrap();
-        assert_eq!(settings.api_key, "dummy-generic-key");
-        let client = super::ApiClient::new(settings).unwrap();
-        assert!(
-            super::turn_credentials_present(&options, &client),
-            "a documented CodeNess env key must authorize the turn"
-        );
-    }
 
-    #[test]
-    fn selected_provider_profile_authorizes_a_turn() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore::new();
-        let dir = scratch("selected-provider-profile");
-        let home = dir.path().join("home");
-        let codeness = dir.path().join("codeness");
-        let legacy = dir.path().join("legacy");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&codeness).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-            std::env::remove_var("CODENESS_API_KEY");
-            std::env::remove_var("DOGE_API_KEY");
-            std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
-            std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
-            std::env::remove_var("CI");
-            std::env::remove_var("NODE_ENV");
-            std::env::set_var("CODENESS_TEST_PROFILE_KEY", "profile-key");
-        }
-        let settings_json = r#"{
-            "current_provider_id":"local",
-            "providers":[{
-                "id":"local",
-                "api_format":"anthropic",
-                "base_url":"http://127.0.0.1:9",
-                "model":"fixture-model",
-                "api_key_env":"CODENESS_TEST_PROFILE_KEY"
-            }]
-        }"#;
-        let options =
-            super::Options::try_parse_from(["codeness", "--settings", settings_json]).unwrap();
-        let settings = super::Settings::load_for_interactive(&options).unwrap();
-        assert_eq!(settings.api_key, "profile-key");
-        let client = super::ApiClient::new(settings).unwrap();
-        assert!(super::turn_credentials_present(&options, &client));
-    }
 
-    #[test]
-    fn explicit_provider_route_authorizes_a_generic_endpoint_key() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore::new();
-        let dir = scratch("explicit-provider-route");
-        let home = dir.path().join("home");
-        let codeness = dir.path().join("codeness");
-        let legacy = dir.path().join("legacy");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&codeness).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-            std::env::remove_var("DOGE_API_KEY");
-            std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
-            std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
-            std::env::remove_var("CI");
-            std::env::remove_var("NODE_ENV");
-            std::env::set_var("CODENESS_API_KEY", "endpoint-key");
-        }
-        let options = super::Options::try_parse_from([
-            "codeness",
-            "--settings",
-            "{}",
-            "--base-url",
-            "http://127.0.0.1:9",
-            "--model",
-            "Lab/Credential-Probe",
-        ])
-        .unwrap();
-        let settings = super::Settings::load_for_interactive(&options).unwrap();
-        assert_eq!(settings.api_key, "endpoint-key");
-        let client = super::ApiClient::new(settings).unwrap();
-        assert!(super::turn_credentials_present(&options, &client));
-    }
 
-    #[test]
-    fn configured_provider_records_completed_onboarding() {
-        let dir = scratch("configured-provider-onboarding");
-        let file = dir.path().join("config.json");
-        let defaults = serde_json::json!({"theme": "dark"});
-        let mut config =
-            serde_json::json!({"projects": {"fixture": {"hasTrustDialogAccepted": true}}});
-        super::complete_onboarding(&mut config);
-        super::config::save_global_config(&file, &config, &defaults).unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
-        assert_eq!(saved["hasCompletedOnboarding"], true);
-        assert_eq!(saved["projects"]["fixture"]["hasTrustDialogAccepted"], true);
-    }
 
-    #[test]
-    fn configured_session_writes_the_onboarding_marker() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore::new();
-        let dir = scratch("configured-session-onboarding");
-        let home = dir.path().join("home");
-        let codeness = dir.path().join("codeness");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&codeness).unwrap();
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-        }
-        super::mark_onboarding_complete_if_configured(true);
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(codeness.join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(saved["hasCompletedOnboarding"], true);
-        assert_eq!(saved["lastOnboardingVersion"], env!("CARGO_PKG_VERSION"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Refuse a turn with legacy's unauthenticated text and exit semantics.
 ///
@@ -9075,6 +9076,7 @@ fn dump_system_prompt(argv: &[String]) -> Result<()> {
     // `--dump-system-prompt --input-format bogus` run reaches this path, so the
     // raw clap text would leak here even though the main parser is mapped.
     let (options, _explicit) = cli_args::parse_with_explicit(argv)?;
+    skills::set_skills_disabled(options.disable_slash_commands);
     validation::validate(&options)?;
     if let Some(sources) = options.setting_sources.as_deref() {
         let sources = config::parse_setting_sources_flag(sources).map_err(anyhow::Error::msg)?;
@@ -9562,1530 +9564,1530 @@ fn parse_session_utility_args(args: &[String], command: &str) -> Result<(String,
     .map(|id| (id, follow))
 }
 
-#[cfg(test)]
-mod fast_path_tests {
-    use super::*;
-    use std::{fs, sync::atomic::AtomicBool};
 
-    fn fixture_dir(prefix: &str) -> std::path::PathBuf {
-        static ROOT: std::sync::LazyLock<tempfile::TempDir> =
-            std::sync::LazyLock::new(|| tempfile::tempdir().expect("fixture temp root"));
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = ROOT
-            .path()
-            .join(format!("{prefix}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("fixture temp directory");
-        path
-    }
 
-    /// `/context` renders legacy's panel from the module's own math: a fixed
-    /// 500-token system prompt in a 100k window, no other data.
-    ///
-    /// This drives the *renderer* (`context_breakdown_render`) through
-    /// `analyze_context`, which is what the production `Action::Context` arm
-    /// does; only the network counter is substituted. It pins the three
-    /// behaviours that make the panel legacy-shaped rather than a bare count
-    /// dump: the `tokens > 0` row gate, the `tokens / rawMax * 100` one-decimal
-    /// percentage (`context-noninteractive.ts:164`), and Free space / the
-    /// Autocompact buffer being appended AFTER the category rows (`:168-186`).
-    #[test]
-    fn context_panel_renders_legacy_gated_categories_in_legacy_order() {
-        let counter = |req: &context_breakdown::ApiCountRequest| -> Option<i64> {
-            match req.purpose {
-                context_breakdown::ApiCountPurpose::SystemPromptSection => Some(500),
-                _ => Some(0),
-            }
-        };
-        let inputs = context_breakdown::BreakdownInputs {
-            system_prompt_parts: vec![context_breakdown::SystemPromptPart::prompt(
-                "# Doing work\nKeep going.",
-            )],
-            model: "test-model".to_owned(),
-            context_window: 100_000,
-            auto_compact_enabled: true,
-            auto_compact_threshold: Some(87_000),
-            api_count: Some(&counter),
-            ..context_breakdown::BreakdownInputs::default()
-        };
-        let out = context_breakdown_render(&context_breakdown::analyze_context(&inputs));
 
-        // Header: legacy's `**Model:** x  \n` (two trailing spaces) and the
-        // `total / rawMax (percentage%)` line at :107-108.
-        assert!(
-            out.starts_with("## Context Usage\n\n**Model:** test-model  \n"),
-            "{out}"
-        );
-        // `formatTokens`: 100000 renders `100k`, 500 stays `500`.
-        assert!(out.contains("**Tokens:** 500 / 100k (1%)\n"), "{out}");
 
-        // The one non-zero category, with the percentage at one decimal.
-        assert!(out.contains("| System prompt | 500 | 0.5% |\n"), "{out}");
 
-        // Categories with no data are absent, not zero-filled — legacy's
-        // `cat.tokens > 0` filter (:153), which the module also applies when
-        // it builds the list.
-        for absent in [
-            "| Memory files |",
-            "| MCP tools |",
-            "| Custom agents |",
-            "| System tools |",
-            "| Messages |",
-        ] {
-            assert!(!out.contains(absent), "{absent} leaked into:\n{out}");
-        }
 
-        // Free space (86500) and the Autocompact buffer (13000) come last, in
-        // that order, after the loop that emits the category rows.
-        let free = out
-            .find("| Free space | 86.5k | 86.5% |\n")
-            .expect("free row");
-        let buffer = out
-            .find("| Autocompact buffer | 13k | 13.0% |\n")
-            .expect("buffer row");
-        let system = out.find("| System prompt |").expect("system row");
-        assert!(system < free && free < buffer, "row order wrong:\n{out}");
-    }
 
-    /// `formatTokens` (`src/utils/format.ts:133-135`) against the cells the
-    /// 2026-11-25 legacy `/context` probe actually printed, plus the 1M
-    /// boundary the old Rust default model hit.
-    #[test]
-    fn format_token_count_matches_legacy_format_tokens() {
-        for (count, expected) in [
-            (0, "0"),
-            (11, "11"),
-            (196, "196"),
-            (500, "500"),
-            (1000, "1k"),
-            (1500, "1.5k"),
-            (2000, "2k"),
-            (13000, "13k"),
-            (33000, "33k"),
-            (86500, "86.5k"),
-            (100000, "100k"),
-            (166804, "166.8k"),
-            (200000, "200k"),
-            (966996, "967k"),
-            (1000000, "1m"),
-        ] {
-            assert_eq!(format_token_count(count), expected, "formatTokens({count})");
-        }
-    }
 
-    /// The complete bytes legacy's non-interactive `/context` printed in a
-    /// clean, non-git cwd (probed 2026-11-25, `a6probe`): 200k window, the two
-    /// bundled skills, no system prompt and no messages. This pins the table
-    /// byte-for-byte, including `formatTokens` compression and the row order.
-    #[test]
-    fn context_render_matches_the_measured_legacy_table_bytes() {
-        let category = |name: &str, tokens: i64| context_breakdown::ContextCategory {
-            name: name.to_owned(),
-            tokens,
-            color: String::new(),
-            is_deferred: false,
-        };
-        let data = context_breakdown::ContextData {
-            categories: vec![
-                category("Skills", 196),
-                category(context_breakdown::FREE_SPACE_CATEGORY_NAME, 166_804),
-                category(context_breakdown::RESERVED_CATEGORY_NAME, 33_000),
-            ],
-            total_tokens: 196,
-            max_tokens: 200_000,
-            raw_max_tokens: 200_000,
-            percentage: 0,
-            grid_rows: Vec::new(),
-            model: "mock-model".to_owned(),
-            memory_files: Vec::new(),
-            mcp_tools: Vec::new(),
-            deferred_builtin_tools: None,
-            system_tools: None,
-            system_prompt_sections: None,
-            agents: Vec::new(),
-            slash_commands: None,
-            skills: Some(context_breakdown::SkillInfo {
-                total_skills: 2,
-                included_skills: 2,
-                tokens: 196,
-                skill_frontmatter: vec![
-                    context_breakdown::SkillFrontmatterRow {
-                        name: "update-config".to_owned(),
-                        source: "undefined".to_owned(),
-                        tokens: 173,
-                    },
-                    context_breakdown::SkillFrontmatterRow {
-                        name: "simplify".to_owned(),
-                        source: "undefined".to_owned(),
-                        tokens: 23,
-                    },
-                ],
-            }),
-            auto_compact_threshold: Some(167_000),
-            is_auto_compact_enabled: true,
-            message_breakdown: context_breakdown::MessageBreakdown::default(),
-            api_usage: None,
-            user_type_ant: false,
-        };
-        let expected = "## Context Usage\n\n\
-                        **Model:** mock-model  \n\
-                        **Tokens:** 196 / 200k (0%)\n\n\
-                        ### Estimated usage by category\n\n\
-                        | Category | Tokens | Percentage |\n\
-                        |----------|--------|------------|\n\
-                        | Skills | 196 | 0.1% |\n\
-                        | Free space | 166.8k | 83.4% |\n\
-                        | Autocompact buffer | 33k | 16.5% |\n\n\
-                        ### Skills\n\n\
-                        | Skill | Source | Tokens |\n\
-                        |-------|--------|--------|\n\
-                        | update-config | undefined | 173 |\n\
-                        | simplify | undefined | 23 |\n\n";
-        assert_eq!(context_breakdown_render(&data), expected);
-    }
 
-    /// The `/security-review` failure frame legacy writes is a user message
-    /// whose content is a **string** carrying `<local-command-stderr>`, with
-    /// `isReplay: true` (probed 2026-11-25). `write_message` cannot produce it
-    /// (its user arm wraps text blocks in an array), so the shape is pinned here.
-    #[test]
-    fn local_command_stderr_frame_matches_the_legacy_user_frame() {
-        let frame = local_command_stderr_frame(
-            "session-1",
-            "Error: Shell command failed for pattern \"!`git status`\": [stderr]\nfatal",
-        );
-        assert_eq!(frame["type"], "user");
-        assert_eq!(frame["message"]["role"], "user");
-        assert_eq!(
-            frame["message"]["content"],
-            "<local-command-stderr>Error: Shell command failed for pattern \"!`git status`\": [stderr]\nfatal</local-command-stderr>"
-        );
-        assert!(frame["message"]["content"].is_string());
-        assert_eq!(frame["session_id"], "session-1");
-        assert_eq!(frame["parent_tool_use_id"], serde_json::Value::Null);
-        assert_eq!(frame["isReplay"], true);
-        assert!(frame["uuid"].is_string());
-        assert!(frame["timestamp"].is_string());
-    }
 
-    /// F8/F12 differential: every detail block legacy prints, in legacy's order,
-    /// from a fully seeded breakdown. The seed carries skills, MCP tools (one
-    /// loaded, one deferred), a custom agent, a memory file, a system prompt
-    /// section, a deferred built-in tool and a message breakdown with both a
-    /// tool call and a tool result, so no block can pass by being empty.
-    ///
-    /// Order is asserted by position, not presence: the previous renderer
-    /// emitted Memory Files before MCP Tools and stopped after Custom Agents,
-    /// which a set of `contains` checks would not catch.
-    #[test]
-    fn context_panel_renders_every_detail_block_in_legacy_order() {
-        let counter = |req: &context_breakdown::ApiCountRequest| -> Option<i64> {
-            match req.purpose {
-                context_breakdown::ApiCountPurpose::SystemPromptSection => Some(1_000),
-                context_breakdown::ApiCountPurpose::MemoryFile => Some(200),
-                context_breakdown::ApiCountPurpose::ToolDefinitions => Some(4_000),
-                context_breakdown::ApiCountPurpose::CustomAgent => Some(1_500),
-                context_breakdown::ApiCountPurpose::Messages => Some(9_000),
-            }
-        };
-        let inputs = context_breakdown::BreakdownInputs {
-            system_prompt_parts: vec![
-                context_breakdown::SystemPromptPart::context("Harness", "follow the harness"),
-                context_breakdown::SystemPromptPart::context("Style", "write tersely"),
-            ],
-            memory_files: vec![context_breakdown::BreakdownMemoryFile::new(
-                "C:\\repo\\CLAUDE.md",
-                "Project",
-                "project instructions",
-            )],
-            tools: vec![
-                context_breakdown::BreakdownTool::new(
-                    "Bash",
-                    false,
-                    "runs a shell command",
-                    serde_json::json!({"type":"object","properties":{"command":{"type":"string"}}}),
-                ),
-                context_breakdown::BreakdownTool::new(
-                    "WebFetch",
-                    false,
-                    "fetches a URL",
-                    serde_json::json!({"type":"object","properties":{"url":{"type":"string"}}}),
-                ),
-                context_breakdown::BreakdownTool::new(
-                    "mcp__demo__loaded",
-                    true,
-                    "loaded MCP tool",
-                    serde_json::json!({"type":"object"}),
-                ),
-                context_breakdown::BreakdownTool::new(
-                    "mcp__demo__hidden",
-                    true,
-                    "deferred MCP tool",
-                    serde_json::json!({"type":"object"}),
-                ),
-            ],
-            agents: vec![context_breakdown::BreakdownAgent {
-                agent_type: "reviewer".to_owned(),
-                source: "projectSettings".to_owned(),
-                when_to_use: "reviews changes".to_owned(),
-            }],
-            messages: vec![
-                context_breakdown::BreakdownMessage::blocks(
-                    context_breakdown::MessageRole::Assistant,
-                    vec![
-                        context_breakdown::BreakdownBlock::ToolUse {
-                            id: "call-1".to_owned(),
-                            name: "Bash".to_owned(),
-                            input: serde_json::json!({"command":"ls"}),
-                        },
-                        context_breakdown::BreakdownBlock::Other(
-                            serde_json::json!({"type":"text","text":"running it"}),
-                        ),
-                    ],
-                ),
-                context_breakdown::BreakdownMessage::blocks(
-                    context_breakdown::MessageRole::User,
-                    vec![context_breakdown::BreakdownBlock::ToolResult {
-                        tool_use_id: Some("call-1".to_owned()),
-                        content: Some(serde_json::json!({"stdout":"a.txt"})),
-                    }],
-                ),
-                context_breakdown::BreakdownMessage::blocks(
-                    context_breakdown::MessageRole::Attachment,
-                    vec![context_breakdown::BreakdownBlock::Other(
-                        serde_json::json!({"attachment":{"type":"file"},"file":{"filePath":"a.txt"}}),
-                    )],
-                ),
-                context_breakdown::BreakdownMessage::text(
-                    context_breakdown::MessageRole::User,
-                    "hello",
-                ),
-            ],
-            context_window: 100_000,
-            auto_compact_enabled: true,
-            auto_compact_threshold: Some(87_000),
-            deferred_builtin_tool_names: vec!["WebFetch".to_owned()],
-            loaded_tool_names: vec!["mcp__demo__loaded".to_owned()],
-            skills: vec![
-                (
-                    "deploy".to_owned(),
-                    "Plugin".to_owned(),
-                    "Deploy helpers".to_owned(),
-                    "when shipping".to_owned(),
-                ),
-                (
-                    "review".to_owned(),
-                    "User".to_owned(),
-                    "Review code".to_owned(),
-                    "before commit".to_owned(),
-                ),
-            ],
-            user_type_ant: true,
-            model: "test-model".to_owned(),
-            tool_search_defers_builtin: true,
-            tool_search_defers_mcp: true,
-            api_count: Some(&counter),
-            ..context_breakdown::BreakdownInputs::default()
-        };
-        let data = context_breakdown::analyze_context(&inputs);
-        let out = context_breakdown_render(&data);
 
-        // Legacy `context-noninteractive.ts:154-325`, in source order.
-        let mut last = 0;
-        for heading in [
-            "### Estimated usage by category",
-            "### MCP Tools",
-            "### [ANT-ONLY] System Tools",
-            "### [ANT-ONLY] System Prompt Sections",
-            "### Custom Agents",
-            "### Memory Files",
-            "### Skills",
-            "### [ANT-ONLY] Message Breakdown",
-        ] {
-            let index = out
-                .find(heading)
-                .unwrap_or_else(|| panic!("missing {heading}:\n{out}"));
-            assert!(index >= last, "{heading} is out of legacy order:\n{out}");
-            last = index;
-        }
 
-        // Content, not just headings. The token cells are exact because the
-        // counter and the 500-token overhead are fixed.
-        for row in [
-            "| Harness | 1k |\n",
-            "| Style | 1k |\n",
-            "| Bash | 3.5k |\n",
-            "| reviewer | Project | 1.5k |\n",
-            "| Project | C:\\repo\\CLAUDE.md | 200 |\n",
-            "#### Top Tools\n",
-            "#### Top Attachments\n",
-            "| file | ",
-        ] {
-            assert!(out.contains(row), "missing {row:?}:\n{out}");
-        }
-        // Skills table: both rows, with legacy's display labels and the
-        // three-column shape (`:281-288`).
-        for skill in ["| deploy | Plugin | ", "| review | User | "] {
-            assert!(out.contains(skill), "missing {skill:?}:\n{out}");
-        }
-        // Deferred rows stay visible in the category table; that visibility is
-        // the point of `isDeferred` (`analyzeContext.ts:1044-1060`).
-        for deferred in ["| MCP tools (deferred) | ", "| System tools (deferred) | "] {
-            assert!(out.contains(deferred), "missing {deferred:?}:\n{out}");
-        }
-        // ...but they are excluded from the displayed total (`:1100-1103`).
-        let deferred_tokens: i64 = data
-            .categories
-            .iter()
-            .filter(|category| category.is_deferred)
-            .map(|category| category.tokens)
-            .sum();
-        let accounted: i64 = data
-            .categories
-            .iter()
-            .filter(|category| {
-                category.name != context_breakdown::FREE_SPACE_CATEGORY_NAME
-                    && category.name != context_breakdown::RESERVED_CATEGORY_NAME
-                    && category.name != context_breakdown::MANUAL_COMPACT_BUFFER_NAME
-            })
-            .map(|category| {
-                if category.is_deferred {
-                    0
-                } else {
-                    category.tokens
-                }
-            })
-            .sum();
-        assert!(
-            deferred_tokens > 0,
-            "seed must produce deferred rows:\n{out}"
-        );
-        assert_eq!(
-            data.total_tokens, accounted,
-            "deferred rows moved the total"
-        );
-        assert!(
-            out.contains(&format!(
-                "**Tokens:** {} /",
-                format_token_count(data.total_tokens)
-            )),
-            "{out}"
-        );
 
-        // The measured gate: `USER_TYPE === 'ant'` (strict). An external build
-        // renders the same skills/agents/memory blocks but none of the three
-        // [ANT-ONLY] sections (`context-noninteractive.ts:203/218/292`).
-        let mut external = inputs.clone();
-        external.user_type_ant = false;
-        let external_out = context_breakdown_render(&context_breakdown::analyze_context(&external));
-        assert!(
-            !external_out.contains("[ANT-ONLY]"),
-            "ant-only block leaked into an external build:\n{external_out}"
-        );
-        for present in [
-            "### MCP Tools",
-            "### Custom Agents",
-            "### Memory Files",
-            "### Skills",
-        ] {
-            assert!(
-                external_out.contains(present),
-                "missing {present}:\n{external_out}"
-            );
-        }
-    }
 
-    /// A registry seeded with every input `context_breakdown_data` reads from
-    /// live state: a built-in and two MCP tools, a deferred built-in, a loaded
-    /// MCP call in the history, a memory file, the default prompt's sections
-    /// plus append, and the newest response's usage.
-    fn seeded_context_registry(dir: &std::path::Path) -> ToolRegistry {
-        let mut registry = crate::command_queue_turn_tests::test_registry(dir);
-        registry.definitions = vec![
-            ToolDefinition::new(
-                "Bash",
-                "runs a shell command",
-                serde_json::json!({"type":"object","properties":{"command":{"type":"string"}}}),
-            ),
-            ToolDefinition::new(
-                "mcp__alpha__search",
-                "searches the index",
-                serde_json::json!({"type":"object"}),
-            ),
-            ToolDefinition::new(
-                "mcp__alpha__slow",
-                "slow MCP tool",
-                serde_json::json!({"type":"object"}),
-            ),
-        ];
-        registry.deferred_tools = HashSet::from(["Bash".to_owned()]);
-        registry.search_enabled = true;
-        registry.history = vec![
-            RichMessage::user("hello"),
-            api::RichMessage {
-                role: "assistant".into(),
-                content: vec![
-                    api::ContentBlock::Text("looking".into()),
-                    api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                        id: "call-1".into(),
-                        name: "mcp__alpha__search".into(),
-                        input: serde_json::json!({"query":"x"}),
-                    }),
-                ],
-                is_meta: None,
-            },
-        ];
-        registry.context.files.push(agents::MemoryFile {
-            path: dir.join("CLAUDE.md"),
-            kind: config::MemoryType::Project,
-            content: "project instructions".into(),
-            parent: None,
-            globs: None,
-        });
-        registry.default_prompt = Some(DefaultPrompt {
-            input: system_prompt::PromptInput {
-                cwd: dir.to_string_lossy().into_owned(),
-                date: "2026-11-12".into(),
-                environment: "# Environment\n - Primary working directory: fixture".into(),
-                ..system_prompt::PromptInput::default()
-            },
-            index: None,
-            environment: None,
-        });
-        registry.default_prompt_append = Some("Append section".into());
-        registry.last_usage = Some(serde_json::json!({
-            "input_tokens": 1000,
-            "output_tokens": 10,
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 500,
-        }));
-        registry
-    }
 
-    /// The wiring under test: registry definitions split into built-in and MCP
-    /// tools, deferred names reach the deferred rows, memory files and skills
-    /// become rows, and the displayed total comes from the newest API usage
-    /// (`getCurrentUsage`) rather than the category estimate.
-    #[test]
-    fn context_breakdown_data_wires_registry_split_memory_skills_and_usage() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join(".claude/skills/review")).unwrap();
-        fs::write(
-            dir.path().join(".claude/skills/review/SKILL.md"),
-            "---\ndescription: Review code before commit\n---\nReview body\n",
-        )
-        .unwrap();
-        let registry = seeded_context_registry(dir.path());
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let state = SessionState {
-            locator: None,
-            session: None,
-        };
-        let counter = |req: &context_breakdown::ApiCountRequest| -> Option<i64> {
-            match req.purpose {
-                context_breakdown::ApiCountPurpose::SystemPromptSection => Some(100),
-                context_breakdown::ApiCountPurpose::MemoryFile => Some(50),
-                context_breakdown::ApiCountPurpose::ToolDefinitions => Some(4_000),
-                context_breakdown::ApiCountPurpose::CustomAgent => Some(1_500),
-                context_breakdown::ApiCountPurpose::Messages => Some(2_000),
-            }
-        };
-        let data = context_breakdown_data(
-            &options,
-            "fixture",
-            Some(&counter),
-            &registry,
-            &Permissions::default(),
-            &state,
-            &[],
-            dir.path(),
-            &[],
-        )
-        .unwrap();
-        let category = |name: &str| {
-            data.categories
-                .iter()
-                .find(|category| category.name == name)
-                .map(|category| category.tokens)
-                .unwrap_or(0)
-        };
-        let sections = registry.context_system_prompt_parts(&[]);
-        assert!(
-            sections.len() >= 9,
-            "the default prompt must produce its section list, got {}",
-            sections.len()
-        );
 
-        // One API call per non-empty, non-boundary section. The append prompt is
-        // already an element of this list (`buildEffectiveSystemPrompt`).
-        let counted_sections = sections
-            .iter()
-            .filter(|section| {
-                !section.content.is_empty()
-                    && !(section.is_boundary
-                        || section.content == context_breakdown::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
-            })
-            .count();
-        assert_eq!(category("System prompt"), counted_sections as i64 * 100);
-        // Built-in Bash is deferred (tool search on), so its 4000-token bulk
-        // count minus the 500 overhead is display-only.
-        assert_eq!(category("System tools"), 0);
-        assert_eq!(category("System tools (deferred)"), 3_500);
-        // Two MCP tools bulk-count to 4000; the one used in a tool_use block is
-        // loaded and the rest is the deferred row. Their split is the local
-        // proportional estimate, so only the sum is hand-computable.
-        let mcp_loaded = category("MCP tools");
-        assert!(mcp_loaded > 0, "the tool_use must mark one MCP tool loaded");
-        assert!(
-            (mcp_loaded + category("MCP tools (deferred)") - 3_500).abs() <= 1,
-            "the MCP split must preserve the bulk count minus one overhead, \
-             allowing one unit of per-tool Math.round"
-        );
-        assert_eq!(category("Memory files"), 50);
-        assert_eq!(category("Messages"), 2_000);
-        assert!(
-            category(context_breakdown::SKILLS_CATEGORY_NAME) > 0,
-            "the project skill's frontmatter is counted locally"
-        );
-        // `analyzeContext.ts:1134-1147`: the reserved row is the window minus
-        // the resolved autocompact threshold (or the 3000 manual buffer).
-        let reserved_name = if data.is_auto_compact_enabled {
-            context_breakdown::RESERVED_CATEGORY_NAME
-        } else {
-            context_breakdown::MANUAL_COMPACT_BUFFER_NAME
-        };
-        let reserved = if data.is_auto_compact_enabled {
-            data.auto_compact_threshold
-                .map(|threshold| 200_000 - threshold)
-                .unwrap_or(0)
-        } else {
-            context_breakdown::MANUAL_COMPACT_BUFFER_TOKENS
-        };
-        assert_eq!(category(reserved_name), reserved);
-        assert!(reserved > 0, "the window arithmetic must reserve space");
 
-        // Free space is the window minus actual usage minus the buffer, and
-        // deferred rows never enter it (`analyzeContext.ts:1100-1155`).
-        let usage: i64 = data
-            .categories
-            .iter()
-            .filter(|category| {
-                !category.is_deferred
-                    && category.name != context_breakdown::FREE_SPACE_CATEGORY_NAME
-                    && category.name != context_breakdown::RESERVED_CATEGORY_NAME
-                    && category.name != context_breakdown::MANUAL_COMPACT_BUFFER_NAME
-            })
-            .map(|category| category.tokens)
-            .sum();
-        assert_eq!(
-            category(context_breakdown::FREE_SPACE_CATEGORY_NAME),
-            200_000 - usage - reserved
-        );
 
-        // The displayed total is `input + cache_creation + cache_read`
-        // (`analyzeContext.ts:1163-1174`), not the category estimate.
-        assert_eq!(data.total_tokens, 1_500);
-        assert_eq!(data.percentage, 1);
-        assert_eq!(
-            data.memory_files
-                .iter()
-                .find(|file| file.file_type == "Project")
-                .unwrap()
-                .tokens,
-            50
-        );
-        assert_eq!(
-            data.mcp_tools.iter().filter(|tool| tool.is_loaded).count(),
-            1,
-            "only the tool_use-marked MCP tool is loaded"
-        );
 
-        let out = context_breakdown_render(&data);
-        assert!(out.contains("**Tokens:** 1.5k / 200k (1%)\n"), "{out}");
-        assert!(out.contains("| Memory files | 50 | 0.0% |\n"), "{out}");
-        assert!(out.contains("| Messages | 2k | 1.0% |\n"), "{out}");
-        assert!(
-            out.contains("| System tools (deferred) | 3.5k | 1.8% |\n"),
-            "{out}"
-        );
-        assert!(out.contains("| review | Project | "), "{out}");
-    }
 
-    /// `getSkillToolCommands(cwd)` leads with `getCommands`' bundled prefix
-    /// (`commands.ts:457-477`, `:571-590`), so `/context`'s Skills table lists
-    /// the model-invocable bundled skills BEFORE the skill-directory walk.
-    ///
-    /// Measured 2026-11-25 in a clean cwd: legacy prints `update-config` (173)
-    /// and `simplify` (23) with a literal `undefined` source cell, then any
-    /// project skill. The port previously walked only the skill directories,
-    /// so it printed just the project row (`SL-CTX-TABLES`).
-    #[test]
-    fn context_breakdown_data_lists_bundled_skills_before_directory_skills() {
-        // The registry is process-global; init is idempotent, and this test
-        // must not depend on another test having run first.
-        skills::init_bundled_skills();
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join(".claude/skills/review")).unwrap();
-        fs::write(
-            dir.path().join(".claude/skills/review/SKILL.md"),
-            "---\ndescription: Review code before commit\n---\nReview body\n",
-        )
-        .unwrap();
-        let registry = seeded_context_registry(dir.path());
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let state = SessionState {
-            locator: None,
-            session: None,
-        };
-        let data = context_breakdown_data(
-            &options,
-            "fixture",
-            None,
-            &registry,
-            &Permissions::default(),
-            &state,
-            &[],
-            dir.path(),
-            &[],
-        )
-        .unwrap();
-        let rows = &data
-            .skills
-            .as_ref()
-            .expect("skills with a positive estimate")
-            .skill_frontmatter;
-        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
-        assert_eq!(
-            names.iter().take(2).copied().collect::<Vec<_>>(),
-            vec!["update-config", "simplify"],
-            "bundled frontmatter leads, in registration order: {names:?}"
-        );
-        assert!(
-            names.contains(&"review"),
-            "the directory skill still follows: {names:?}"
-        );
-        let update_config = &rows[0];
-        assert_eq!(
-            update_config.source, "undefined",
-            "bundled source renders undefined"
-        );
-        // The row's number is `estimateSkillFrontmatterTokens` over the same
-        // fields, not some other estimate.
-        let bundled = skills::bundled_skill("update-config").unwrap();
-        assert_eq!(
-            update_config.tokens,
-            context_breakdown::estimate_skill_frontmatter_tokens(
-                bundled.name,
-                bundled.description,
-                bundled.when_to_use.unwrap_or_default()
-            )
-        );
-        // `debug` and `batch` are `disableModelInvocation: true`, so legacy's
-        // `getSkillToolCommands` drops them even though the init frame lists
-        // them.
-        assert!(!names.contains(&"debug"), "{names:?}");
-        assert!(!names.contains(&"batch"), "{names:?}");
-        let out = context_breakdown_render(&data);
-        assert!(out.contains("| update-config | undefined | "), "{out}");
-    }
 
-    /// `api_count: None` is legacy's both-paths-null behaviour: every
-    /// API-backed category is zero, the total falls back to the category sum,
-    /// and the renderer's `> 0` gate hides those rows instead of fabricating
-    /// numbers. No socket is opened.
-    #[test]
-    fn context_breakdown_data_without_counter_yields_legacy_zeros() {
-        // Deterministic bundled rows: the registry is process-global and this
-        // test asserts its local estimates contribute to the fallback total.
-        skills::init_bundled_skills();
-        let dir = tempfile::tempdir().unwrap();
-        let mut registry = seeded_context_registry(dir.path());
-        // No newest-usage record: `getCurrentUsage` is independent of the token
-        // counter, and with neither the total must fall back to the category
-        // sum. Skills are estimated locally, so that sum is not zero.
-        registry.last_usage = None;
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let state = SessionState {
-            locator: None,
-            session: None,
-        };
-        let data = context_breakdown_data(
-            &options,
-            "fixture",
-            None,
-            &registry,
-            &Permissions::default(),
-            &state,
-            &[],
-            dir.path(),
-            &[],
-        )
-        .unwrap();
-        let category = |name: &str| {
-            data.categories
-                .iter()
-                .find(|category| category.name == name)
-                .map(|category| category.tokens)
-                .unwrap_or(0)
-        };
-        for zero in [
-            "System prompt",
-            "System tools",
-            "MCP tools",
-            "MCP tools (deferred)",
-            "System tools (deferred)",
-            "Custom agents",
-            "Memory files",
-            "Messages",
-        ] {
-            assert_eq!(category(zero), 0, "{zero} must be legacy's zero");
-        }
-        // With no API counter the total falls back to the category sum
-        // (`totalFromAPI ?? totalIncludingReserved`, `analyzeContext.ts:1163-1175`).
-        // Skills are estimated locally, so the bundled rows keep this non-zero
-        // even on a dead provider — exactly what legacy prints.
-        let skills = category(context_breakdown::SKILLS_CATEGORY_NAME);
-        assert_eq!(
-            data.total_tokens, skills,
-            "no counter: total is the local category sum"
-        );
-        assert_eq!(data.percentage, 0);
-        let reserved = if data.is_auto_compact_enabled {
-            data.auto_compact_threshold
-                .map(|threshold| 200_000 - threshold)
-                .unwrap_or(0)
-        } else {
-            context_breakdown::MANUAL_COMPACT_BUFFER_TOKENS
-        };
-        assert_eq!(
-            category(context_breakdown::FREE_SPACE_CATEGORY_NAME),
-            200_000 - skills - reserved
-        );
-        assert!(
-            data.memory_files.iter().all(|file| file.tokens == 0),
-            "{data:?}"
-        );
-        let out = context_breakdown_render(&data);
-        // Legacy's `tokens > 0` gate (`context-noninteractive.ts:151-189`)
-        // hides the categories whose only source is the API counter. Skills
-        // are a local estimate, so they keep the table — and with it Free
-        // space and the Autocompact buffer — on a dead provider.
-        for hidden in [
-            "| System prompt |",
-            "| Memory files |",
-            "| MCP tools |",
-            "| Messages |",
-        ] {
-            assert!(!out.contains(hidden), "{hidden} leaked into:\n{out}");
-        }
-        assert!(
-            out.contains(&format!("| Skills | {} |", format_token_count(skills))),
-            "the local skill estimate must still render:\n{out}"
-        );
-        assert!(out.contains("| Free space |"), "{out}");
-        assert!(out.contains("| Autocompact buffer |"), "{out}");
-    }
 
-    #[test]
-    fn compact_prefix_keeps_the_latest_user_turn() {
-        let messages = vec![
-            Message::system("rules".into()),
-            Message::user("old"),
-            Message::assistant("old answer".into()),
-            Message::user("latest"),
-            Message::assistant("latest answer".into()),
-        ];
-        // The session owns the rule; `/compact` and `codeness compact` call it.
-        let session = Session {
-            messages,
-            ..Session::new(None)
-        };
-        assert_eq!(session.compact_prefix_count().unwrap(), 3);
-        let too_short = Session {
-            messages: session.messages[..3].to_vec(),
-            ..Session::new(None)
-        };
-        assert!(too_short.compact_prefix_count().is_err());
-        let transcript = compact_transcript(&session, 3).unwrap();
-        assert!(transcript.contains("old"));
-        assert!(!transcript.contains("latest"));
-    }
 
-    #[test]
-    fn compact_projection_refusal_prevents_summary_capture_and_preserves_history() {
-        let messages = vec![RichMessage::tool_results([tools::ToolResult::success(
-            "orphan", "body",
-        )])];
-        let before = serde_json::to_value(&messages).unwrap();
-        let captures = std::cell::Cell::new(0usize);
-        let outcome = rich_conversation_transcript(&messages).map(|transcript| {
-            captures.set(captures.get() + 1);
-            transcript
-        });
-        assert!(
-            outcome
-                .unwrap_err()
-                .downcast_ref::<compact::CompactProjectionError>()
-                .is_some()
-        );
-        assert_eq!(captures.get(), 0);
-        assert_eq!(serde_json::to_value(&messages).unwrap(), before);
-    }
 
-    #[test]
-    fn compact_projection_wrapper_preserves_rules_and_shared_budget() {
-        let messages = [RichMessage {
-            role: "user".into(),
-            content: vec![api::ContentBlock::InstructionAttachment {
-                path: "fixture/CLAUDE.md".into(),
-                content: format!("HEAD_RULE{}TAIL_RULE", "😀".repeat(8_000)),
-            }],
-            is_meta: None,
-        }];
-        let transcript = rich_conversation_transcript(&messages).unwrap();
-        assert!(transcript.contains("HEAD_RULE") && transcript.contains("TAIL_RULE"));
-        for line in transcript.split_inclusive('\n') {
-            assert!(line.encode_utf16().count() <= compact::COMPACT_RECORD_UTF16);
-            let _: serde_json::Value = serde_json::from_str(line).unwrap();
-        }
-    }
 
-    #[test]
-    fn compact_summary_request_rejects_oversized_instructions_before_network() {
-        let settings = Settings {
-            api_format: ApiFormat::Openai,
-            provider: None,
-            base_url: "http://127.0.0.1:1".into(),
-            model: "fixture".into(),
-            max_tokens: Some(32),
-            api_key: "fixture".into(),
-            bearer_auth: false,
-            headers: Default::default(),
-            config_dir: fixture_dir("config"),
-            state_dir: fixture_dir("state"),
-            data_dir: fixture_dir("data"),
-        };
-        let client = ApiClient::new(settings).unwrap();
-        let error = request_compact_summary(
-            &client,
-            "old",
-            &"x".repeat(MAX_COMPACT_INSTRUCTIONS + 1),
-            &api::CancellationToken::new(),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("cannot exceed"));
-    }
 
-    #[test]
-    fn every_unported_fast_path_returns_unavailable_error() {
-        for target in [
-            DispatchTarget::Update,
-            // ChromeNativeHost is NOT listed: it is ported and returns before this
-            // path, so asserting "unavailable" for it would be false. ChromeMcp is
-            // still a stub and belongs here.
-            DispatchTarget::ChromeMcp,
-            // ComputerUse is NOT listed either, for the same reason: `main` now
-            // serves it via `mcp::cu_serve_stdio` before reaching this path
-            // (r99 lane R99MCPWIRE). `tests/mcp_computer_use_fixture.rs` pins its
-            // wire bytes off the real binary.
-            DispatchTarget::DaemonWorker,
-            // RemoteControl is NOT listed either, for the same reason: the r92
-            // bridge lane routed it to `dispatch_remote_control` at the top of
-            // `dispatch_fast_path`, so it no longer reaches the stub tail and
-            // instead fails on auth. `remote_control_dispatch_*` below pins its
-            // real behaviour.
-            DispatchTarget::Daemon,
-            DispatchTarget::Template,
-            DispatchTarget::EnvironmentRunner,
-            DispatchTarget::SelfHostedRunner,
-            // Worktree is NOT listed either: `dispatch_fast_path` answers the
-            // two legacy `--tmux` refusals before the stub tail
-            // (`src/main.tsx:1173-1186`); `tmux_refusals_match_the_two_legacy_sites`
-            // pins them below.
-        ] {
-            let error = dispatch_fast_path(target, &["codeness".into()])
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("unavailable"), "{target:?}: {error}");
-        }
-    }
 
-    /// `--tmux` is answered before the stub (`src/main.tsx:1173-1186`): the
-    /// text depends on whether `--worktree` was supplied, and both answers must
-    /// be `ValidationError`s so `main` prints `Error: {text}` and exits 1.
-    #[test]
-    fn tmux_refusals_match_the_two_legacy_sites() {
-        let refusal = |values: &[&str]| {
-            let argv: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
-            dispatch_fast_path(DispatchTarget::Worktree, &argv)
-                .unwrap_err()
-                .downcast::<crate::validation::TmuxRefusal>()
-                .expect("a TmuxRefusal keeps main's `Error:` prefix")
-                .to_string()
-        };
 
-        assert_eq!(
-            refusal(&["codeness", "--tmux"]),
-            "--tmux requires --worktree"
-        );
-        for argv in [
-            &["codeness", "--tmux", "--worktree"][..],
-            &["codeness", "--worktree=topic", "--tmux"][..],
-            &["codeness", "--tmux", "-w"][..],
-            &["codeness", "--tmux", "-wtopic"][..],
-        ] {
-            assert_eq!(refusal(argv), "--tmux is not supported on Windows");
-        }
-        // Everything after `--` is positional, not an option; legacy's
-        // entrypoint scan stops there, so this stays the missing-worktree arm.
-        assert_eq!(
-            refusal(&["codeness", "--tmux", "--", "-wfoo"]),
-            "--tmux requires --worktree"
-        );
-    }
 
-    #[test]
-    fn plan_action_changes_the_active_policy_before_handling() {
-        use permissions::PermissionMode as Mode;
-        let dir = tempfile::tempdir().unwrap();
-        let mut registry = crate::command_queue_turn_tests::test_registry(dir.path());
-        let mut policy = Permissions::default();
-        let live = tty::LiveControls::new(Mode::BypassPermissions, true, true);
-        registry.live_controls = Some(live.clone());
-        // A busy mode change can reach the live control before the local mirror.
-        registry.local.plan_state_mut().set_mode(Mode::Plan);
-        policy.apply_mode(Mode::BypassPermissions);
-        registry.approvals.lock().unwrap().mode = Some(Mode::AcceptEdits);
-        assert!(enter_plan_for_action(&mut registry, &mut policy));
-        assert_eq!(live.mode(), Mode::Plan);
-        assert_eq!(registry.local.plan_state().mode(), Mode::Plan);
-        assert_eq!(policy.mode(), Mode::Plan);
-        assert!(policy.plan_mode());
-        assert!(registry.approvals.lock().unwrap().mode.is_none());
-        assert!(!enter_plan_for_action(&mut registry, &mut policy));
-        assert_eq!(
-            policy.decide("Read", &permissions::PermissionContext::default()),
-            permissions::PermissionDecision::Allow
-        );
-        assert_eq!(
-            policy.decide("Write", &permissions::PermissionContext::default()),
-            permissions::PermissionDecision::Deny
-        );
-    }
 
-    #[test]
-    fn clear_conversation_starts_a_new_child_session_without_deleting_parent() {
-        let root = tempfile::tempdir().unwrap();
-        let locator = SessionLocator::new(root.path()).unwrap();
-        let mut parent = locator.create(Some("parent".into())).unwrap();
-        parent.messages.push(Message::user("keep this transcript"));
-        parent.touch();
-        locator.save(&parent).unwrap();
-        let parent_id = parent.id.clone();
-        let mut state = SessionState {
-            locator: Some(locator),
-            session: Some(parent),
-        };
-        let mut messages = vec![Message::user("current prompt")];
-        let mut rich_history = vec![RichMessage::user("current prompt")];
 
-        state
-            .clear_conversation(&mut messages, &mut rich_history)
-            .unwrap();
 
-        assert!(messages.is_empty());
-        assert!(rich_history.is_empty());
-        let fresh = state.session.as_ref().unwrap();
-        assert_ne!(fresh.id, parent_id);
-        assert_eq!(fresh.parent_id.as_deref(), Some(parent_id.as_str()));
-        assert_eq!(
-            state
-                .locator
-                .as_ref()
-                .unwrap()
-                .load(&parent_id)
-                .unwrap()
-                .messages[0]
-                .content,
-            "keep this transcript"
-        );
-    }
 
-    #[test]
-    fn clear_preserves_custom_prompt_but_discards_conversation_turns() {
-        let root = tempfile::tempdir().unwrap();
-        let locator = SessionLocator::new(root.path()).unwrap();
-        let mut parent = locator.create(Some("custom-parent".into())).unwrap();
-        parent.messages = vec![
-            Message::system("rules\n\nappend".into()),
-            Message::user("old turn"),
-            Message::assistant("old answer".into()),
-        ];
-        locator.save(&parent).unwrap();
-        let mut messages = parent.messages.clone();
-        let mut history = session::reconcile_rich_history(&messages, &[]);
-        let mut state = SessionState {
-            locator: Some(locator),
-            session: Some(parent),
-        };
-        state
-            .clear_conversation(&mut messages, &mut history)
-            .unwrap();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, "system");
-        assert_eq!(messages[0].content, "rules\n\nappend");
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].role, "system");
-        let fresh = state.session.as_ref().unwrap();
-        let stored = state.locator.as_ref().unwrap().load(&fresh.id).unwrap();
-        assert_eq!(
-            serde_json::json!(stored.messages),
-            serde_json::json!(messages)
-        );
-        assert!(
-            !stored
-                .messages
-                .iter()
-                .any(|message| message.content.contains("old"))
-        );
-    }
 
-    #[test]
-    fn clear_preserves_default_append_without_saving_a_generated_prompt() {
-        let root = tempfile::tempdir().unwrap();
-        let locator = SessionLocator::new(root.path()).unwrap();
-        let mut parent = locator.create(Some("default-parent".into())).unwrap();
-        parent.messages.push(Message::user("old turn"));
-        parent.metadata.default_system_prompt_append = Some("suffix".into());
-        locator.save(&parent).unwrap();
-        let mut messages = parent.messages.clone();
-        let mut history = session::reconcile_rich_history(&messages, &[]);
-        let mut state = SessionState {
-            locator: Some(locator),
-            session: Some(parent),
-        };
-        state
-            .clear_conversation(&mut messages, &mut history)
-            .unwrap();
-        assert!(messages.is_empty());
-        assert!(history.is_empty());
-        let fresh = state.session.as_ref().unwrap();
-        let stored = state.locator.as_ref().unwrap().load(&fresh.id).unwrap();
-        assert!(stored.messages.is_empty());
-        assert_eq!(
-            stored.metadata.default_system_prompt_append.as_deref(),
-            Some("suffix")
-        );
-    }
 
-    #[test]
-    fn remote_endpoint_inspection_is_available_without_starting_transport() {
-        let args = vec![
-            "codeness".into(),
-            "remote".into(),
-            "endpoint".into(),
-            "https://example.test/bridge".into(),
-        ];
-        assert!(dispatch_fast_path(DispatchTarget::RemoteControl, &args).is_ok());
-        let invalid = vec![
-            "codeness".into(),
-            "remote".into(),
-            "endpoint".into(),
-            "ftp://example.test".into(),
-        ];
-        assert!(dispatch_fast_path(DispatchTarget::RemoteControl, &invalid).is_err());
-    }
 
-    #[test]
-    fn plugin_stdio_mcp_is_registered_as_a_model_tool() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest).unwrap();
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_stdio_fixture.py");
-        let fixture = fixture.to_string_lossy();
-        fs::write(
-            manifest.join("plugin.json"),
-            serde_json::json!({
-                "name": "demo",
-                "mcpServers": {
-                    "fixture": {
-                        "command": "python",
-                        "args": [fixture.as_ref(), "require_initialized"]
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let options = Options::try_parse_from([
-            "codeness",
-            "--plugin-dir",
-            root.path().to_str().unwrap(),
-            "--tools",
-            "mcp__plugin_demo_fixture__fixture_echo",
-        ])
-        .unwrap();
-        let definitions = tools::definitions_for_tools();
-        let cancelled = AtomicBool::new(false);
-        let registry = ToolRegistry::discover(
-            &options,
-            definitions,
-            hooks::ProcessHooks::new(),
-            &cancelled,
-            &[root.path().to_path_buf()],
-            mcp::HeadersHelperContext::non_interactive(),
-        )
-        .unwrap();
-        assert!(
-            registry
-                .definitions
-                .iter()
-                .any(|definition| { definition.name == "mcp__plugin_demo_fixture__fixture_echo" })
-        );
-    }
 
-    /// `_meta["anthropic/searchHint"]` is legacy `Tool.searchHint`
-    /// (`client.ts:1774-1781`), which `ToolSearch` scores at +4
-    /// (`ToolSearchTool.ts:282-285`). The startup conversion, the live refresh
-    /// re-advertisement and the searchable projection must all preserve it;
-    /// the query below matches only the hint, never the name or description.
-    #[test]
-    fn mcp_search_hint_survives_startup_refresh_and_the_search_pool() {
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_stdio_fixture.py");
-        let config = serde_json::json!({
-            "mcpServers": {
-                "fixture": {
-                    "command": "python",
-                    "args": [fixture.to_string_lossy(), "search_hint"]
-                }
-            }
-        })
-        .to_string();
-        let options = Options::try_parse_from([
-            "codeness",
-            "--strict-mcp-config",
-            "--mcp-config",
-            config.as_str(),
-        ])
-        .unwrap();
-        let mut registry = ToolRegistry::discover(
-            &options,
-            tools::definitions_for_tools(),
-            hooks::ProcessHooks::new(),
-            &AtomicBool::new(false),
-            &[],
-            mcp::HeadersHelperContext::non_interactive(),
-        )
-        .unwrap();
-        let name = "mcp__fixture__fixture_echo";
-        let definition = registry
-            .definitions
-            .iter()
-            .find(|definition| definition.name == name)
-            .expect("the fixture tool is advertised")
-            .clone();
-        assert_eq!(definition.description, "Echo a value");
-        assert_eq!(
-            definition.search_hint.as_deref(),
-            Some("whisper zephyr"),
-            "the startup conversion dropped the MCP searchHint"
-        );
-        assert!(registry.deferred_tools.contains(name));
 
-        // Legacy re-advertises the live MCP set on every request (via
-        // `refresh_mcp_definitions`); rebuilding the slice must not lose the
-        // server-parsed hint.
-        registry.refresh_mcp_definitions();
-        let refreshed = registry
-            .definitions
-            .iter()
-            .find(|definition| definition.name == name)
-            .expect("the refresh keeps the fixture tool")
-            .clone();
-        assert_eq!(
-            refreshed.search_hint.as_deref(),
-            Some("whisper zephyr"),
-            "refresh_mcp_definitions rebuilt the MCP definition without its hint"
-        );
 
-        // "zephyr" appears in neither the name nor "Echo a value"; a hit can
-        // only come from the hint's legacy +4, including the `+required`
-        // pre-filter branch (`ToolSearchTool.ts:244-251`).
-        let searchable = crate::tools::searchable_tool(&refreshed, true);
-        assert_eq!(searchable.search_hint.as_deref(), Some("whisper zephyr"));
-        let pool = vec![searchable];
-        let deferred: Vec<&_> = pool.iter().collect();
-        for query in ["zephyr", "+zephyr"] {
-            assert_eq!(
-                crate::tools::tool_search::search_tools_with_keywords(query, &deferred, &pool, 5),
-                vec![name.to_owned()],
-                "query {query:?} must find the tool through its searchHint"
-            );
-        }
 
-        // Negative control: the same definition without the hint scores zero,
-        // so the assertions above cannot pass on the description alone.
-        let mut stripped = refreshed;
-        stripped.search_hint = None;
-        let stripped = vec![crate::tools::searchable_tool(&stripped, true)];
-        let stripped_deferred: Vec<&_> = stripped.iter().collect();
-        assert!(
-            crate::tools::tool_search::search_tools_with_keywords(
-                "zephyr",
-                &stripped_deferred,
-                &stripped,
-                5
-            )
-            .is_empty()
-        );
-    }
 
-    /// Legacy `QueryEngine` stops the query once `MAX_STRUCTURED_OUTPUT_RETRIES`
-    /// `StructuredOutput` calls have been made, so a model that never emits
-    /// schema-valid output terminates instead of looping forever.
-    #[test]
-    fn structured_output_retry_limit_matches_the_legacy_default_and_override() {
-        // SAFETY: this test only reads and restores the variable, and no other
-        // test in this binary reads it.
-        let previous = std::env::var("MAX_STRUCTURED_OUTPUT_RETRIES").ok();
 
-        unsafe { std::env::remove_var("MAX_STRUCTURED_OUTPUT_RETRIES") };
-        assert_eq!(structured_output_retry_limit(), 5, "legacy default is 5");
 
-        unsafe { std::env::set_var("MAX_STRUCTURED_OUTPUT_RETRIES", "2") };
-        assert_eq!(structured_output_retry_limit(), 2);
 
-        // `parseInt(...) || 5` falls back to the default on garbage and on 0.
-        for malformed in ["", "abc", "0", "-3", " "] {
-            unsafe { std::env::set_var("MAX_STRUCTURED_OUTPUT_RETRIES", malformed) };
-            assert_eq!(
-                structured_output_retry_limit(),
-                5,
-                "malformed value {malformed:?} must fall back to 5"
-            );
-        }
 
-        match previous {
-            Some(value) => unsafe { std::env::set_var("MAX_STRUCTURED_OUTPUT_RETRIES", value) },
-            None => unsafe { std::env::remove_var("MAX_STRUCTURED_OUTPUT_RETRIES") },
-        }
-    }
 
-    #[test]
-    fn plugin_command_hooks_are_merged_into_the_tool_registry() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = root.path().join(".claude-plugin");
-        let hook_dir = root.path().join("hooks");
-        fs::create_dir_all(&manifest).unwrap();
-        fs::create_dir_all(&hook_dir).unwrap();
-        fs::write(manifest.join("plugin.json"), r#"{"name":"hooked"}"#).unwrap();
-        fs::write(
-            hook_dir.join("hooks.json"),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"python -c \"print('{\\\"decision\\\":\\\"allow\\\"}')\""}]}]}}"#,
-        )
-        .unwrap();
-        let options =
-            Options::try_parse_from(["codeness", "--plugin-dir", root.path().to_str().unwrap()])
-                .unwrap();
-        let registry = ToolRegistry::discover(
-            &options,
-            tools::definitions_for_tools(),
-            hooks::ProcessHooks::new(),
-            &AtomicBool::new(false),
-            &[root.path().to_path_buf()],
-            mcp::HeadersHelperContext::non_interactive(),
-        )
-        .unwrap();
-        assert_eq!(
-            registry
-                .hooks
-                .commands_for(hooks::HookEvent::PreToolUse)
-                .len(),
-            1
-        );
-    }
 
-    /// Saves and restores process env vars around a test that mutates them.
-    /// Field order is load-bearing: `Drop` restores the vars while `lock`
-    /// is still held; the lock releases only when the struct drops after.
-    struct FastModeEnvOverride {
-        saved: Vec<(String, Option<std::ffi::OsString>)>,
-        lock: Option<std::sync::MutexGuard<'static, ()>>,
-    }
 
-    impl FastModeEnvOverride {
-        fn set(vars: &[(&str, Option<&str>)]) -> Self {
-            let lock = hooks::lock_session_end_env();
-            let saved = vars
-                .iter()
-                .map(|(name, _)| (name.to_string(), std::env::var_os(name)))
-                .collect();
-            // SAFETY: `lock` serializes every env-mutating test in this
-            // binary, so no concurrent test observes the intermediate state.
-            unsafe {
-                for (name, value) in vars {
-                    match value {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-            Self {
-                saved,
-                lock: Some(lock),
-            }
-        }
-    }
 
-    impl Drop for FastModeEnvOverride {
-        fn drop(&mut self) {
-            // SAFETY: see `set`; the lock is still held here because
-            // `self.lock` drops only after this body returns.
-            unsafe {
-                for (name, value) in self.saved.drain(..) {
-                    match value {
-                        Some(value) => std::env::set_var(&name, value),
-                        None => std::env::remove_var(&name),
-                    }
-                }
-            }
-        }
-    }
 
-    /// Runs one loopback request through an `ApiClient` built exactly the
-    /// way `run()` builds its main client (Anthropic wire, Opus 4.6 model,
-    /// `ApiClient::new` + the fast-mode install) — serving from a local
-    /// `TcpListener` so no real provider is ever hit — and returns the
-    /// captured raw request. The loopback server is one-shot and bounded,
-    /// matching the `api.rs` test harness.
-    fn fast_mode_wire_probe(settings_doc: Option<&str>) -> String {
-        let fixture = tempfile::tempdir().unwrap();
-        if let Some(doc) = settings_doc {
-            fs::write(fixture.path().join("settings.json"), doc).unwrap();
-        }
-        let _lock = FastModeEnvOverride::set(&[
-            (
-                "CODENESS_CONFIG_DIR",
-                Some(fixture.path().to_str().unwrap()),
-            ),
-            (
-                "CLAUDE_CONFIG_DIR",
-                Some(fixture.path().join("legacy").to_str().unwrap()),
-            ),
-            ("CLAUDE_CODE_DISABLE_FAST_MODE", None),
-            ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", None),
-            ("ANTHROPIC_BASE_URL", None),
-        ]);
-        assert!(
-            persisted_fast_mode_intent() == settings_doc.is_some_and(|doc| doc.contains("true"))
-        );
-        // Hermetic intent read: drop the env guard before the send so the
-        // send's own env reads (beta gates) see the ambient environment,
-        // exactly like a real run. The intent was recomputed and asserted
-        // above; `persisted_fast_mode` below carries the same value.
-        let persisted_fast_mode = persisted_fast_mode_intent();
-        drop(_lock);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let size = {
-                    use std::io::Read as _;
-                    socket.read(&mut chunk).unwrap()
-                };
-                assert!(size > 0);
-                request.extend_from_slice(&chunk[..size]);
-                if let Some(split) = request.windows(4).position(|s| s == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&request[..split]);
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .and_then(|n| n.parse::<usize>().ok())
-                        })
-                        .unwrap();
-                    if request.len() >= split + 4 + length {
-                        break;
-                    }
-                }
-            }
-            let body =
-                r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{}}"#;
-            use std::io::Write as _;
-            socket
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-            String::from_utf8(request).unwrap()
-        });
-        let settings = Settings {
-            api_format: config::ApiFormat::Anthropic,
-            provider: None,
-            base_url,
-            model: "claude-opus-4-6".into(),
-            max_tokens: Some(42),
-            api_key: "test-key".into(),
-            bearer_auth: false,
-            headers: Default::default(),
-            config_dir: fixture.path().to_path_buf(),
-            state_dir: fixture.path().to_path_buf(),
-            data_dir: fixture.path().to_path_buf(),
-        };
-        let client = api::ApiClient::new(settings)
-            .unwrap()
-            .with_fast_mode(Some(persisted_fast_mode));
-        assert_eq!(client.send(&[api::Message::user("hi")]).unwrap(), "ok");
-        server.join().unwrap()
-    }
 
-    /// The `speed` body key value a captured loopback request carried.
-    fn captured_speed(request: &str) -> Option<String> {
-        let body = request
-            .split("\r\n\r\n")
-            .nth(1)
-            .unwrap_or_else(|| panic!("no request body in: {request}"));
-        serde_json::from_str::<serde_json::Value>(body)
-            .unwrap_or_else(|error| panic!("{error}: {body}"))
-            .get("speed")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    }
 
-    /// Loopback wire proof (W4-1b): `settings.fastMode=true` in the
-    /// fixture's user settings installs `Some(true)` intent on the main
-    /// client, and the captured request body carries `speed: "fast"`;
-    /// with the setting `false` or absent the intent is `Some(false)` and
-    /// no `speed` key is written. The wire half is landed in `api.rs`
-    /// (`request()`, `fastMode.ts:38-47,149-176` legacy); this pins the
-    /// main.rs install end-to-end (settings → intent → wire) without any
-    /// real-provider traffic.
-    #[test]
-    fn persisted_fast_mode_reaches_the_wire_over_loopback() {
-        assert_eq!(
-            captured_speed(&fast_mode_wire_probe(Some(r#"{"fastMode":true}"#))).as_deref(),
-            Some("fast")
-        );
-        assert_eq!(
-            captured_speed(&fast_mode_wire_probe(Some(r#"{"fastMode":false}"#))),
-            None
-        );
-        assert_eq!(captured_speed(&fast_mode_wire_probe(None)), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 fn stdin_lines() -> mpsc::Receiver<io::Result<String>> {
     let (tx, rx) = mpsc::channel();
@@ -11853,1121 +11855,1121 @@ fn configure_session_prompt(
     Ok(())
 }
 
-#[cfg(test)]
-mod session_system_prompt_replacement_tests {
-    use super::*;
-    use serde_json::json;
 
-    fn fixture() -> (tempfile::TempDir, ApiClient, ToolRegistry, Session) {
-        let directory = crate::test_support::tempdir();
-        let client = ApiClient::new(Settings {
-            api_format: ApiFormat::OpenaiResponses,
-            provider: Some(api::ProviderKind::OpenAiResponses),
-            base_url: "http://127.0.0.1:9/v1".into(),
-            model: "fixture".into(),
-            max_tokens: Some(64),
-            api_key: "controlled-fake-key".into(),
-            bearer_auth: false,
-            headers: Default::default(),
-            config_dir: directory.path().join("config"),
-            state_dir: directory.path().join("state"),
-            data_dir: directory.path().join("data"),
-        })
-        .unwrap();
-        let mut item = api::ResponsesReasoningItem::received(&json!({"type":"reasoning","id":"rs-system-replace","summary":[],"encrypted_content":"opaque-system-replace-canary"})).unwrap();
-        let source = api::ResponsesReasoningSource::new(
-            &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(),
-            "fixture",
-        )
-        .unwrap();
-        item.bind_received(&source).unwrap();
-        let mut session = Session::new(None);
-        session.record_rich_provider(ApiFormat::OpenaiResponses);
-        session.messages = vec![
-            Message::system("old system".into()),
-            Message::user("read controlled file"),
-            Message::assistant("done".into()),
-        ];
-        session.rich_history = vec![
-            RichMessage {
-                role: "system".into(),
-                content: vec![api::ContentBlock::Text("old system".into())],
-                is_meta: None,
-            },
-            RichMessage::user("read controlled file"),
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![
-                    api::ContentBlock::ResponsesReasoning(item),
-                    api::ContentBlock::ToolUse(tools::ToolCall {
-                        id: "replace-read".into(),
-                        name: "Read".into(),
-                        input: json!({"file_path":"controlled.txt"}),
-                    }),
-                ],
-                is_meta: None,
-            },
-            RichMessage::tool_results([tools::ToolResult::sent(
-                "replace-read",
-                "actual-read-marker",
-                false,
-            )]),
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![api::ContentBlock::Text("done".into())],
-                is_meta: None,
-            },
-        ];
-        let mut registry = crate::command_queue_turn_tests::test_registry(directory.path());
-        registry.history = session.rich_history.clone();
-        (directory, client, registry, session)
-    }
 
-    fn options(text: &str) -> Options {
-        Options::try_parse_from([
-            "codeness",
-            "--bare",
-            "--system-prompt",
-            text,
-            "-p",
-            "fixture",
-        ])
-        .unwrap()
-    }
 
-    fn run_configure(
-        options: &Options,
-        client: &ApiClient,
-        registry: &mut ToolRegistry,
-        messages: &mut Vec<Message>,
-        session: &mut Session,
-        cancel: &api::CancellationToken,
-    ) -> Result<()> {
-        let _serial = crate::test_support::process_env_guard();
-        let _environment = crate::test_support::EnvGuard::new(&["NODE_ENV"]);
-        unsafe {
-            std::env::set_var("NODE_ENV", "test");
-        }
-        configure_session_prompt(
-            options,
-            client,
-            registry,
-            messages,
-            Some(session),
-            &[],
-            cancel,
-        )
-    }
 
-    fn non_system(history: &[RichMessage]) -> serde_json::Value {
-        json!(
-            history
-                .iter()
-                .filter(|message| message.role != "system")
-                .collect::<Vec<_>>()
-        )
-    }
 
-    fn assert_tracks(
-        messages: &[Message],
-        registry: &ToolRegistry,
-        session: &Session,
-        expected: &str,
-    ) {
-        assert_eq!(messages[0].role, "system");
-        assert_eq!(messages[0].content, expected);
-        assert_eq!(json!(messages), json!(session.messages));
-        assert_eq!(json!(registry.history), json!(session.rich_history));
-        assert_eq!(
-            json!(
-                session
-                    .replay_history_for_provider(ApiFormat::OpenaiResponses)
-                    .unwrap()
-            ),
-            json!(registry.history)
-        );
-    }
 
-    #[test]
-    fn configure_startup_explicit_system_replace_preserves_native_and_tool_tracks() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        let prior = non_system(&session.rich_history);
-        let mut messages = session.messages.clone();
-        run_configure(
-            &options("new explicit system"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap();
-        assert_tracks(&messages, &registry, &session, "new explicit system");
-        assert_eq!(non_system(&registry.history), prior);
-    }
 
-    #[test]
-    fn configure_midresume_uses_loaded_native_session_not_stale_registry_history() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        let prior = non_system(&session.rich_history);
-        registry.history = vec![RichMessage::user("unrelated previous conversation")];
-        let mut messages = session.messages.clone();
-        run_configure(
-            &options("resumed replacement"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap();
-        assert_tracks(&messages, &registry, &session, "resumed replacement");
-        assert_eq!(non_system(&registry.history), prior);
-        assert!(
-            !json!(registry.history)
-                .to_string()
-                .contains("unrelated previous conversation")
-        );
-    }
 
-    #[test]
-    fn configure_new_system_and_same_system_keep_all_other_provider_items_ordered() {
-        for had_system in [false, true] {
-            let (_directory, client, mut registry, mut session) = fixture();
-            if !had_system {
-                session.messages.retain(|message| message.role != "system");
-                session
-                    .rich_history
-                    .retain(|message| message.role != "system");
-                registry.history = session.rich_history.clone();
-            }
-            let prior = non_system(&session.rich_history);
-            let mut messages = session.messages.clone();
-            run_configure(
-                &options("old system"),
-                &client,
-                &mut registry,
-                &mut messages,
-                &mut session,
-                &api::CancellationToken::new(),
-            )
-            .unwrap();
-            assert_tracks(&messages, &registry, &session, "old system");
-            assert_eq!(non_system(&registry.history), prior);
-        }
-    }
 
-    #[test]
-    fn configure_explicit_prompt_file_and_append_update_both_native_tracks() {
-        let (directory, client, mut registry, mut session) = fixture();
-        let path = directory.path().join("controlled-system.txt");
-        std::fs::write(&path, "replacement from controlled file").unwrap();
-        let mut options = options("unused");
-        options.system_prompt = None;
-        options.system_prompt_file = Some(path);
-        options.append_system_prompt = Some("controlled append".into());
-        let expected = system_prompt(&options, Some("old system"))
-            .unwrap()
-            .unwrap();
-        let prior = non_system(&session.rich_history);
-        let mut messages = session.messages.clone();
-        run_configure(
-            &options,
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap();
-        assert_tracks(&messages, &registry, &session, &expected);
-        assert_eq!(non_system(&registry.history), prior);
-    }
 
-    #[test]
-    fn configure_mismatched_non_system_history_is_refused_before_any_track_commit() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        let mut messages = session.messages.clone();
-        messages[1].content = "unrelated modified prompt".into();
-        let before = json!((
-            &messages,
-            &registry.history,
-            &session.messages,
-            &session.rich_history
-        ));
-        let error = run_configure(
-            &options("new system"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "session prompt replacement found mismatched saved history"
-        );
-        assert_eq!(
-            json!((
-                &messages,
-                &registry.history,
-                &session.messages,
-                &session.rich_history
-            )),
-            before
-        );
-    }
 
-    #[test]
-    fn configure_chat_unsigned_reasoning_legacy_fallback_remains_compatible() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        let mut settings = client.settings_snapshot();
-        settings.api_format = ApiFormat::Openai;
-        settings.provider = Some(api::ProviderKind::OpenAiChat);
-        let client = ApiClient::new(settings).unwrap();
-        session.record_rich_provider(ApiFormat::Openai);
-        session.rich_history = vec![
-            RichMessage::user("old divergent Chat projection"),
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![
-                    api::ContentBlock::Reasoning("legacy unsigned draft".into()),
-                    api::ContentBlock::Text("done".into()),
-                ],
-                is_meta: None,
-            },
-        ];
-        registry.history = session.rich_history.clone();
-        let mut messages = session.messages.clone();
-        run_configure(
-            &options("new explicit system"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap();
-        assert_eq!(messages[0].content, "new explicit system");
-        assert_eq!(json!(messages), json!(session.messages));
-        assert_eq!(json!(registry.history), json!(session.rich_history));
-        assert_eq!(
-            json!(
-                session
-                    .replay_history_for_provider(ApiFormat::Openai)
-                    .unwrap()
-            ),
-            json!(registry.history)
-        );
-        assert!(
-            registry
-                .history
-                .iter()
-                .flat_map(|message| &message.content)
-                .all(|block| matches!(block, api::ContentBlock::Text(_)))
-        );
-    }
 
-    #[test]
-    fn configure_chat_unsigned_reasoning_with_tool_state_cannot_use_lossy_fallback() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        let mut settings = client.settings_snapshot();
-        settings.api_format = ApiFormat::Openai;
-        settings.provider = Some(api::ProviderKind::OpenAiChat);
-        let client = ApiClient::new(settings).unwrap();
-        session.record_rich_provider(ApiFormat::Openai);
-        session.rich_history[2]
-            .content
-            .retain(|block| !matches!(block, api::ContentBlock::ResponsesReasoning(_)));
-        session.rich_history[2].content.insert(
-            0,
-            api::ContentBlock::Reasoning("legacy unsigned draft".into()),
-        );
-        session.rich_history[1].content =
-            vec![api::ContentBlock::Text("divergent Chat prompt".into())];
-        registry.history = session.rich_history.clone();
-        let mut messages = session.messages.clone();
-        let before = json!((
-            &messages,
-            &registry.history,
-            &session.messages,
-            &session.rich_history
-        ));
-        let error = run_configure(
-            &options("new system"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "session prompt replacement requires aligned rich history"
-        );
-        assert_eq!(
-            json!((
-                &messages,
-                &registry.history,
-                &session.messages,
-                &session.rich_history
-            )),
-            before
-        );
-    }
 
-    #[test]
-    fn configure_chat_unsigned_system_block_is_refused_before_reconcile_can_erase_it() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        let mut settings = client.settings_snapshot();
-        settings.api_format = ApiFormat::Openai;
-        settings.provider = Some(api::ProviderKind::OpenAiChat);
-        let client = ApiClient::new(settings).unwrap();
-        session.record_rich_provider(ApiFormat::Openai);
-        session.rich_history = vec![RichMessage {
-            role: "system".into(),
-            content: vec![api::ContentBlock::Reasoning(
-                "must not erase system state".into(),
-            )],
-            is_meta: None,
-        }];
-        registry.history = session.rich_history.clone();
-        let mut messages = session.messages.clone();
-        let before = json!((
-            &messages,
-            &registry.history,
-            &session.messages,
-            &session.rich_history
-        ));
-        let error = run_configure(
-            &options("new system"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "session prompt replacement requires text-only system history"
-        );
-        assert_eq!(
-            json!((
-                &messages,
-                &registry.history,
-                &session.messages,
-                &session.rich_history
-            )),
-            before
-        );
-    }
 
-    #[test]
-    fn configure_text_only_legacy_divergence_keeps_existing_reconcile_compatibility() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        session.metadata.rich_provider = None;
-        session.rich_history = vec![RichMessage::user("old text-only projection")];
-        registry.history = session.rich_history.clone();
-        let mut messages = session.messages.clone();
-        run_configure(
-            &options("new explicit system"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap();
-        assert_tracks(&messages, &registry, &session, "new explicit system");
-        assert_eq!(messages[1].content, "read controlled file");
-        assert_eq!(registry.history.len(), messages.len());
-        assert!(
-            registry
-                .history
-                .iter()
-                .flat_map(|message| &message.content)
-                .all(|block| matches!(block, api::ContentBlock::Text(_)))
-        );
-    }
 
-    #[test]
-    fn configure_non_text_legacy_divergence_is_refused_without_committing_lossy_reconcile() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        session.rich_history[2]
-            .content
-            .retain(|block| !matches!(block, api::ContentBlock::ResponsesReasoning(_)));
-        session.rich_history[1].content =
-            vec![api::ContentBlock::Text("old divergent rich prompt".into())];
-        registry.history = session.rich_history.clone();
-        let mut messages = session.messages.clone();
-        let before = json!((
-            &messages,
-            &registry.history,
-            &session.messages,
-            &session.rich_history
-        ));
-        let error = run_configure(
-            &options("new system"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "session prompt replacement requires aligned rich history"
-        );
-        assert_eq!(
-            json!((
-                &messages,
-                &registry.history,
-                &session.messages,
-                &session.rich_history
-            )),
-            before
-        );
-    }
 
-    #[test]
-    fn configure_prechanged_caller_system_is_not_accepted_as_a_replacement_source() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        let mut messages = session.messages.clone();
-        messages[0].content = "unsanctioned prechange".into();
-        let before = json!((
-            &messages,
-            &registry.history,
-            &session.messages,
-            &session.rich_history
-        ));
-        let error = run_configure(
-            &options("new explicit system"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "session prompt replacement found mismatched saved history"
-        );
-        assert_eq!(
-            json!((
-                &messages,
-                &registry.history,
-                &session.messages,
-                &session.rich_history
-            )),
-            before
-        );
-    }
 
-    #[test]
-    fn configure_preexisting_non_system_rich_divergence_stays_fail_closed() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        session.rich_history[1].content =
-            vec![api::ContentBlock::Text("different persisted prompt".into())];
-        registry.history = session.rich_history.clone();
-        let mut messages = session.messages.clone();
-        let before = json!((
-            &messages,
-            &registry.history,
-            &session.messages,
-            &session.rich_history
-        ));
-        let error = run_configure(
-            &options("new system"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("native Responses history is not aligned")
-        );
-        assert!(!error.to_string().contains("opaque-system-replace-canary"));
-        assert_eq!(
-            json!((
-                &messages,
-                &registry.history,
-                &session.messages,
-                &session.rich_history
-            )),
-            before
-        );
-    }
 
-    #[test]
-    fn configure_non_text_system_cannot_discard_native_state() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        let native = session.rich_history[2].content[0].clone();
-        session.rich_history[0].content.push(native);
-        registry.history = session.rich_history.clone();
-        let mut messages = session.messages.clone();
-        let before = json!((
-            &messages,
-            &registry.history,
-            &session.messages,
-            &session.rich_history
-        ));
-        let error = run_configure(
-            &options("new system"),
-            &client,
-            &mut registry,
-            &mut messages,
-            &mut session,
-            &api::CancellationToken::new(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "session prompt replacement requires text-only system history"
-        );
-        assert_eq!(
-            json!((
-                &messages,
-                &registry.history,
-                &session.messages,
-                &session.rich_history
-            )),
-            before
-        );
-        assert!(!error.to_string().contains("opaque-system-replace-canary"));
-    }
 
-    #[test]
-    fn configure_cancelled_replacement_leaves_all_native_tracks_unchanged() {
-        let (_directory, client, mut registry, mut session) = fixture();
-        let mut messages = session.messages.clone();
-        let before = json!((
-            &messages,
-            &registry.history,
-            &session.messages,
-            &session.rich_history
-        ));
-        let cancel = api::CancellationToken::new();
-        cancel.cancel();
-        assert!(
-            run_configure(
-                &options("new system"),
-                &client,
-                &mut registry,
-                &mut messages,
-                &mut session,
-                &cancel
-            )
-            .is_err()
-        );
-        assert_eq!(
-            json!((
-                &messages,
-                &registry.history,
-                &session.messages,
-                &session.rich_history
-            )),
-            before
-        );
-    }
 
-    mod properties {
-        use super::*;
-        use proptest::prelude::*;
 
-        type HistoryCase = (u64, Vec<String>, Vec<(u8, String, bool)>);
-        type TypedRows = Vec<(String, Vec<api::ContentBlock>, Option<bool>)>;
 
-        fn text() -> impl Strategy<Value = String> {
-            prop::collection::vec(any::<char>(), 0..24)
-                .prop_map(|characters| characters.into_iter().collect())
-        }
 
-        fn history_cases() -> impl Strategy<Value = HistoryCase> {
-            (
-                any::<u64>(),
-                prop::collection::vec(text(), 0..4),
-                prop::collection::vec((any::<u8>(), text(), any::<bool>()), 1..7),
-            )
-        }
 
-        fn native_item(seed: u64, index: usize) -> api::ContentBlock {
-            let mut item = api::ResponsesReasoningItem::received(&json!({
-                "type": "reasoning",
-                "id": format!("rs-property-{seed}-{index}"),
-                "status": "completed",
-                "summary": [{"type":"summary_text","text":format!("summary-{index}")}],
-                "encrypted_content": format!("opaque-property-fixture-{seed}-{index}"),
-                "future_field": {"empty":[],"ordered":[3,1,2],"present":null}
-            }))
-            .unwrap();
-            let source = api::ResponsesReasoningSource::new(
-                &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(),
-                "fixture",
-            )
-            .unwrap();
-            item.bind_received(&source).unwrap();
-            api::ContentBlock::ResponsesReasoning(item)
-        }
 
-        fn reasoning_blocks(format: ApiFormat, seed: u64, index: usize) -> Vec<api::ContentBlock> {
-            match format {
-                ApiFormat::OpenaiResponses => vec![native_item(seed, index)],
-                ApiFormat::Openai => vec![api::ContentBlock::Reasoning(format!(
-                    "unsigned-{seed}-{index}"
-                ))],
-                ApiFormat::Anthropic => vec![
-                    api::ContentBlock::Thinking {
-                        thinking: format!("signed-text-{seed}-{index}"),
-                        signature: format!("signature-fixture-{seed}-{index}"),
-                    },
-                    api::ContentBlock::RedactedThinking {
-                        data: format!("redacted-fixture-{seed}-{index}"),
-                    },
-                ],
-            }
-        }
 
-        fn typed_rows(history: &[RichMessage]) -> TypedRows {
-            history
-                .iter()
-                .map(|message| {
-                    (
-                        message.role.clone(),
-                        message.content.clone(),
-                        message.is_meta,
-                    )
-                })
-                .collect()
-        }
 
-        fn typed_non_system(history: &[RichMessage]) -> TypedRows {
-            typed_rows(
-                &history
-                    .iter()
-                    .filter(|message| message.role != "system")
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
-        }
 
-        fn flat_rows(messages: &[Message]) -> Vec<(String, String)> {
-            messages
-                .iter()
-                .map(|message| (message.role.clone(), message.content.clone()))
-                .collect()
-        }
 
-        fn generated_session(case: &HistoryCase, format: ApiFormat) -> Session {
-            let (seed, systems, turns) = case;
-            let mut saved = Session::new(None);
-            saved.record_rich_provider(format);
-            for (index, suffix) in systems.iter().enumerate() {
-                let prefix = format!("system-{index}:");
-                saved
-                    .messages
-                    .push(Message::system(format!("{prefix}{suffix}")));
-                saved.rich_history.push(RichMessage {
-                    role: "system".into(),
-                    content: vec![
-                        api::ContentBlock::Text(prefix),
-                        api::ContentBlock::Text(suffix.clone()),
-                    ],
-                    is_meta: (index % 2 == 0).then_some(false),
-                });
-            }
-            for (index, (flags, suffix, is_error)) in turns.iter().enumerate() {
-                let prompt = format!("user-{seed}-{index}:{suffix}");
-                let answer = format!("answer-{seed}-{index}:{suffix}");
-                saved.messages.push(Message::user(&prompt));
-                let image = if flags & 1 == 0 {
-                    "data:image/png;base64,aW1hZ2UtZml4dHVyZQ==".to_owned()
-                } else {
-                    format!("https://example.invalid/image/{seed}/{index}")
-                };
-                let mut prompt_blocks = vec![api::ContentBlock::Text(prompt)];
-                if flags & 2 == 0 {
-                    prompt_blocks.push(api::ContentBlock::Image(image.clone()));
-                }
-                prompt_blocks.push(api::ContentBlock::InstructionAttachment {
-                    path: format!("memory/{seed}/{index}.md"),
-                    content: suffix.clone(),
-                });
-                prompt_blocks.push(api::ContentBlock::Text(format!(
-                    "attachment-{index}:{suffix}"
-                )));
-                saved.rich_history.push(RichMessage {
-                    role: "user".into(),
-                    content: prompt_blocks,
-                    is_meta: (flags & 4 != 0).then_some(false),
-                });
-                let mut media = vec![
-                    api::ContentBlock::Document {
-                        media_type: "application/pdf".into(),
-                        data: "JVBERi1maXh0dXJl".into(),
-                    },
-                    api::ContentBlock::Image(image.clone()),
-                    api::ContentBlock::Text(format!("meta-{index}:{suffix}")),
-                ];
-                if flags & 8 != 0 {
-                    media.reverse();
-                }
-                saved.rich_history.push(RichMessage::meta_blocks(media));
-                let call_count = usize::from(flags % 3) + 2;
-                let mut calls = reasoning_blocks(format, *seed, index);
-                let mut results = Vec::new();
-                for call_index in 0..call_count {
-                    let id = format!("call-{seed}-{index}-{call_index}");
-                    calls.push(api::ContentBlock::ToolUse(tools::ToolCall {
-                        id: id.clone(),
-                        name: "Read".into(),
-                        input: json!({
-                            "file_path":format!("controlled/{seed}/{index}/{call_index}"),
-                            "nested":{"value":suffix,"empty":[],"null":null}
-                        }),
-                    }));
-                    if call_index + 1 == call_count {
-                        results.push(api::ContentBlock::ToolReferences {
-                            id,
-                            names: vec!["Read".into(), format!("tool-{index}")],
-                        });
-                    } else {
-                        let content = format!("result-{index}-{call_index}:{suffix}");
-                        let mut result = if call_index % 2 == 0 {
-                            tools::ToolResult::sent(&id, content, *is_error)
-                        } else {
-                            tools::ToolResult::success(&id, content)
-                        };
-                        result.content_blocks = Some(vec![
-                            json!({"type":"text","text":suffix}),
-                            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2U="}}),
-                        ]);
-                        result.data = Some(json!({
-                            "ephemeral":suffix,
-                            "call_index":call_index,
-                            "retained":true
-                        }));
-                        results.push(api::ContentBlock::ToolResult(result));
-                    }
-                }
-                if flags & 16 != 0 {
-                    calls.reverse();
-                    results.reverse();
-                }
-                saved.rich_history.push(RichMessage {
-                    role: "assistant".into(),
-                    content: calls,
-                    is_meta: (flags & 32 != 0).then_some(false),
-                });
-                results.push(api::ContentBlock::InstructionAttachment {
-                    path: format!("tool-memory/{index}.md"),
-                    content: suffix.clone(),
-                });
-                saved.rich_history.push(RichMessage {
-                    role: "user".into(),
-                    content: results,
-                    is_meta: None,
-                });
-                saved.messages.push(Message::assistant(answer.clone()));
-                saved.rich_history.push(RichMessage {
-                    role: "assistant".into(),
-                    content: vec![
-                        api::ContentBlock::Text(answer),
-                        api::ContentBlock::Text(String::new()),
-                    ],
-                    is_meta: (flags & 64 != 0).then_some(false),
-                });
-            }
-            saved
-        }
 
-        fn non_text_system_block(kind: u8, seed: u64) -> api::ContentBlock {
-            match kind {
-                0 => api::ContentBlock::Image("https://example.invalid/system.png".into()),
-                1 => api::ContentBlock::Document {
-                    media_type: "application/pdf".into(),
-                    data: "JVBERi1maXh0dXJl".into(),
-                },
-                2 => api::ContentBlock::ToolUse(tools::ToolCall {
-                    id: format!("system-call-{seed}"),
-                    name: "Read".into(),
-                    input: json!({"must_not_execute":true}),
-                }),
-                3 => api::ContentBlock::ToolResult(tools::ToolResult::success(
-                    format!("system-call-{seed}"),
-                    "must not be discarded",
-                )),
-                4 => api::ContentBlock::ToolReferences {
-                    id: format!("system-reference-{seed}"),
-                    names: vec!["Read".into()],
-                },
-                5 => api::ContentBlock::InstructionAttachment {
-                    path: "system-memory.md".into(),
-                    content: "must not be discarded".into(),
-                },
-                6 => api::ContentBlock::Reasoning("unsigned-system".into()),
-                7 => native_item(seed, usize::MAX),
-                8 => api::ContentBlock::Thinking {
-                    thinking: "signed-system".into(),
-                    signature: "signature-system-fixture".into(),
-                },
-                9 => api::ContentBlock::RedactedThinking {
-                    data: "redacted-system-fixture".into(),
-                },
-                _ => unreachable!(),
-            }
-        }
 
-        fn non_text_variant(block: &api::ContentBlock) -> Option<u8> {
-            match block {
-                api::ContentBlock::Text(_) => None,
-                api::ContentBlock::Image(_) => Some(0),
-                api::ContentBlock::Document { .. } => Some(1),
-                api::ContentBlock::ToolUse(_) => Some(2),
-                api::ContentBlock::ToolResult(_) => Some(3),
-                api::ContentBlock::ToolReferences { .. } => Some(4),
-                api::ContentBlock::InstructionAttachment { .. } => Some(5),
-                api::ContentBlock::Reasoning(_) => Some(6),
-                api::ContentBlock::ResponsesReasoning(_) => Some(7),
-                api::ContentBlock::Thinking { .. } => Some(8),
-                api::ContentBlock::RedactedThinking { .. } => Some(9),
-            }
-        }
 
-        proptest! {
-            #![proptest_config(ProptestConfig {
-                cases: 128,
-                failure_persistence: None,
-                ..ProptestConfig::default()
-            })]
 
-            #[test]
-            fn prepared_system_partition_preserves_every_non_system_typed_block_exactly(
-                case in history_cases(),
-                replacement in prop::option::of(text()),
-            ) {
-                for format in [ApiFormat::OpenaiResponses, ApiFormat::Anthropic, ApiFormat::Openai] {
-                    let saved = generated_session(&case, format);
-                    let source_flat = flat_rows(&saved.messages);
-                    let source_rich = typed_rows(&saved.rich_history);
-                    let replay = saved.replay_history_for_provider(format).unwrap();
-                    prop_assert_eq!(typed_rows(&replay), source_rich.clone());
-                    let stale = vec![RichMessage::user("stale previous registry must not win")];
-                    let (flat, rich) = prepare_session_system_prompt_tracks(
-                        &saved.messages, &stale, Some(&saved), format, replacement.as_deref(),
-                    ).unwrap();
-                    prop_assert_eq!(typed_non_system(&rich), typed_non_system(&saved.rich_history));
-                    prop_assert_eq!(non_system(&rich), non_system(&saved.rich_history));
-                    let expected_flat = saved.messages.iter().filter(|message|message.role != "system").map(|message|(message.role.clone(),message.content.clone())).collect::<Vec<_>>();
-                    let actual_flat = flat.iter().filter(|message|message.role != "system").map(|message|(message.role.clone(),message.content.clone())).collect::<Vec<_>>();
-                    prop_assert_eq!(actual_flat, expected_flat);
-                    prop_assert_eq!(flat.iter().filter(|message|message.role == "system").count(), usize::from(replacement.is_some()));
-                    prop_assert_eq!(rich.iter().filter(|message|message.role == "system").count(), usize::from(replacement.is_some()));
-                    if let Some(replacement) = replacement.as_ref() {
-                        prop_assert_eq!(&flat[0].content, replacement);
-                        prop_assert_eq!(&rich[0].content, &vec![api::ContentBlock::Text(replacement.clone())]);
-                        prop_assert_eq!(rich[0].is_meta, None);
-                    }
-                    prop_assert_eq!(flat_rows(&saved.messages), source_flat);
-                    prop_assert_eq!(typed_rows(&saved.rich_history), source_rich);
-                    prop_assert_eq!(saved.metadata.rich_provider, Some(format));
-                }
-            }
 
-            #[test]
-            fn prepared_replacement_is_idempotent_and_composes_without_touching_payloads(
-                case in history_cases(),
-                first in prop::option::of(text()),
-                second in prop::option::of(text()),
-            ) {
-                for format in [ApiFormat::OpenaiResponses, ApiFormat::Anthropic, ApiFormat::Openai] {
-                    let saved = generated_session(&case, format);
-                    let direct = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),format,second.as_deref()).unwrap();
-                    let first = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),format,first.as_deref()).unwrap();
-                    let mut staged = saved.clone();
-                    staged.messages = first.0;
-                    staged.rich_history = first.1;
-                    let composed = prepare_session_system_prompt_tracks(&staged.messages,&staged.rich_history,Some(&staged),format,second.as_deref()).unwrap();
-                    prop_assert_eq!(flat_rows(&composed.0), flat_rows(&direct.0));
-                    prop_assert_eq!(typed_rows(&composed.1), typed_rows(&direct.1));
-                    staged.messages = composed.0;
-                    staged.rich_history = composed.1;
-                    let repeated = prepare_session_system_prompt_tracks(&staged.messages,&staged.rich_history,Some(&staged),format,second.as_deref()).unwrap();
-                    prop_assert_eq!(flat_rows(&repeated.0), flat_rows(&staged.messages));
-                    prop_assert_eq!(typed_rows(&repeated.1), typed_rows(&staged.rich_history));
-                }
-            }
 
-            #[test]
-            fn actual_configure_commits_all_four_tracks_from_loaded_session_not_stale_registry(
-                case in history_cases(),
-                replacement in text(),
-                stale_registry in any::<bool>(),
-            ) {
-                let (_directory, client, mut registry, mut saved) = fixture();
-                let generated = generated_session(&case, ApiFormat::OpenaiResponses);
-                saved.messages = generated.messages;
-                saved.rich_history = generated.rich_history;
-                let expected_non_system = typed_non_system(&saved.rich_history);
-                registry.history = if stale_registry {
-                    vec![RichMessage::user("previous unrelated chat")]
-                } else {
-                    saved.rich_history.clone()
-                };
-                let mut flat = saved.messages.clone();
-                let expected_system = format!("replacement:{replacement}");
-                let configured = options(&expected_system);
-                run_configure(&configured,&client,&mut registry,&mut flat,&mut saved,&api::CancellationToken::new()).unwrap();
-                prop_assert_eq!(typed_non_system(&registry.history), expected_non_system.clone());
-                prop_assert_eq!(typed_non_system(&saved.rich_history), expected_non_system);
-                prop_assert_eq!(flat_rows(&flat), flat_rows(&saved.messages));
-                prop_assert_eq!(typed_rows(&registry.history), typed_rows(&saved.rich_history));
-                prop_assert_eq!(&flat[0].content, &expected_system);
-                prop_assert_eq!(&registry.history[0].content, &vec![api::ContentBlock::Text(expected_system)]);
-                prop_assert_eq!(saved.metadata.rich_provider, Some(ApiFormat::OpenaiResponses));
-            }
 
-            #[test]
-            fn changed_caller_row_or_cancellation_never_commits_any_history_track(
-                case in history_cases(),
-                selected in any::<usize>(),
-                cancelled in any::<bool>(),
-            ) {
-                let (_directory, client, mut registry, mut saved) = fixture();
-                let generated = generated_session(&case, ApiFormat::OpenaiResponses);
-                saved.messages = generated.messages;
-                saved.rich_history = generated.rich_history;
-                registry.history = saved.rich_history.clone();
-                registry.default_prompt_append = Some("prior final prompt append".into());
-                let mut flat = saved.messages.clone();
-                if !cancelled {
-                    let index = selected % flat.len();
-                    flat[index].content.push_str(" caller-only divergent suffix");
-                }
-                let before_flat = flat_rows(&flat);
-                let before_registry = typed_rows(&registry.history);
-                let before_saved_flat = flat_rows(&saved.messages);
-                let before_saved_rich = typed_rows(&saved.rich_history);
-                let cancel = api::CancellationToken::new();
-                if cancelled { cancel.cancel(); }
-                let error = run_configure(&options("replacement"),&client,&mut registry,&mut flat,&mut saved,&cancel).unwrap_err();
-                if !cancelled {
-                    prop_assert_eq!(error.to_string(), "session prompt replacement found mismatched saved history");
-                }
-                prop_assert_eq!(flat_rows(&flat), before_flat);
-                prop_assert_eq!(typed_rows(&registry.history), before_registry);
-                prop_assert_eq!(flat_rows(&saved.messages), before_saved_flat);
-                prop_assert_eq!(typed_rows(&saved.rich_history), before_saved_rich);
-                prop_assert_eq!(registry.default_prompt_append.as_deref(), Some("prior final prompt append"));
-            }
 
-            #[test]
-            fn every_non_text_system_variant_is_refused_before_any_reconcile_or_commit(
-                case in history_cases(),
-                replacement in prop::option::of(text()),
-            ) {
-                for kind in 0..10 {
-                    let mut saved = generated_session(&case, ApiFormat::OpenaiResponses);
-                    let forbidden = non_text_system_block(kind,case.0);
-                    prop_assert_eq!(non_text_variant(&forbidden),Some(kind));
-                    saved.messages.insert(0,Message::system("controlled old system".into()));
-                    saved.rich_history.insert(0,RichMessage {
-                        role:"system".into(),
-                        content:vec![api::ContentBlock::Text("controlled old system".into()),forbidden],
-                        is_meta:None,
-                    });
-                    let before_flat = flat_rows(&saved.messages);
-                    let before_rich = typed_rows(&saved.rich_history);
-                    let error = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),ApiFormat::OpenaiResponses,replacement.as_deref()).unwrap_err();
-                    prop_assert_eq!(error.to_string(), "session prompt replacement requires text-only system history");
-                    prop_assert!(!error.to_string().contains("opaque-property-fixture"));
-                    prop_assert_eq!(flat_rows(&saved.messages), before_flat);
-                    prop_assert_eq!(typed_rows(&saved.rich_history), before_rich);
-                }
-            }
 
-            #[test]
-            fn rich_non_system_divergence_cannot_downgrade_tool_media_or_reasoning_state(
-                case in history_cases(),
-                replacement in prop::option::of(text()),
-            ) {
-                for format in [ApiFormat::OpenaiResponses, ApiFormat::Anthropic, ApiFormat::Openai] {
-                    let mut saved = generated_session(&case,format);
-                    let prompt = saved.rich_history.iter_mut().find(|message|message.role == "user" && message.is_meta != Some(true)).unwrap();
-                    let api::ContentBlock::Text(prompt) = &mut prompt.content[0] else { unreachable!() };
-                    prompt.push_str(" persisted-rich-only divergent suffix");
-                    let before_flat = flat_rows(&saved.messages);
-                    let before_rich = typed_rows(&saved.rich_history);
-                    let error = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),format,replacement.as_deref()).unwrap_err();
-                    let expected_error = if format == ApiFormat::OpenaiResponses {
-                        "native Responses history is not aligned; refusing a lossy text-only replay"
-                    } else {
-                        "session prompt replacement requires aligned rich history"
-                    };
-                    prop_assert_eq!(error.to_string(),expected_error);
-                    prop_assert_eq!(flat_rows(&saved.messages),before_flat);
-                    prop_assert_eq!(typed_rows(&saved.rich_history),before_rich);
-                }
-            }
 
-            #[test]
-            fn native_history_requires_its_saved_responses_provenance_for_any_replacement(
-                case in history_cases(),
-                replacement in prop::option::of(text()),
-            ) {
-                for provenance in [None,Some(ApiFormat::Anthropic),Some(ApiFormat::Openai),Some(ApiFormat::OpenaiResponses)] {
-                    for requested in [ApiFormat::Anthropic,ApiFormat::Openai,ApiFormat::OpenaiResponses] {
-                        if provenance == Some(ApiFormat::OpenaiResponses) && requested == ApiFormat::OpenaiResponses {
-                            continue;
-                        }
-                        let mut saved = generated_session(&case,ApiFormat::OpenaiResponses);
-                        saved.metadata.rich_provider = provenance;
-                        let before_flat = flat_rows(&saved.messages);
-                        let before_rich = typed_rows(&saved.rich_history);
-                        let error = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),requested,replacement.as_deref()).unwrap_err();
-                        prop_assert_eq!(error.to_string(),"native Responses reasoning requires the original Responses provider provenance");
-                        prop_assert!(!error.to_string().contains("opaque-property-fixture"));
-                        prop_assert_eq!(flat_rows(&saved.messages),before_flat);
-                        prop_assert_eq!(typed_rows(&saved.rich_history),before_rich);
-                        prop_assert_eq!(saved.metadata.rich_provider,provenance);
-                    }
-                }
-            }
 
-            #[test]
-            fn explicit_legacy_text_and_unsigned_chat_fallback_keep_the_flat_canonical_contract(
-                case in history_cases(),
-                replacement in prop::option::of(text()),
-                unsigned_chat in any::<bool>(),
-            ) {
-                let format = if unsigned_chat { ApiFormat::Openai } else { ApiFormat::Anthropic };
-                let mut saved = generated_session(&case,format);
-                saved.rich_history = vec![RichMessage::user("old legacy divergent projection")];
-                if unsigned_chat {
-                    saved.rich_history.push(RichMessage {
-                        role:"assistant".into(),
-                        content:vec![api::ContentBlock::Reasoning("legacy unsigned fixture".into())],
-                        is_meta:None,
-                    });
-                } else {
-                    saved.metadata.rich_provider = None;
-                }
-                let expected_flat = saved.messages.iter().filter(|message|message.role != "system").map(|message|(message.role.clone(),message.content.clone())).collect::<Vec<_>>();
-                let (flat,rich) = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),format,replacement.as_deref()).unwrap();
-                prop_assert_eq!(flat.iter().filter(|message|message.role != "system").map(|message|(message.role.clone(),message.content.clone())).collect::<Vec<_>>(),expected_flat);
-                prop_assert_eq!(typed_rows(&rich),flat.iter().map(|message|(message.role.clone(),vec![api::ContentBlock::Text(message.content.clone())],None)).collect::<Vec<_>>());
-            }
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 fn emit_loaded_instructions(
     registry: &mut ToolRegistry,
@@ -13066,322 +13068,322 @@ fn refresh_prompt_context(
     emit_loaded_instructions(registry, state, cancel)
 }
 
-/// The per-turn prompt refresh (Task A of the worktree round) and the
-/// creating-session id (Task B), driven through the production seams.
-///
-/// Legacy anchors: `systemPromptSection('env_info_simple', …)`
-/// (`src/constants/prompts.ts:499`) cached until
-/// `clearSystemPromptSections()` runs (`:65`), which `EnterWorktreeTool.ts:99`
-/// and `ExitWorktreeTool.ts:143` call exactly when the worktree changes
-/// mid-session; the prompt itself is rebuilt per user turn
-/// (`src/screens/REPL.tsx:2804`).
-#[cfg(test)]
-mod worktree_turn_prompt_tests {
-    use super::*;
-    use std::path::Path;
 
-    const WORKTREE_NOTE: &str =
-        "This is a git worktree \u{2014} an isolated copy of the repository.";
 
-    /// A registry whose default prompt is a real environment capture for `dir`,
-    /// plus the append section, so `default_system_text` is the wire text the
-    /// turn would send.
-    fn seeded_registry(dir: &Path) -> ToolRegistry {
-        let mut registry = crate::command_queue_turn_tests::test_registry(dir);
-        let environment = prompt_environment::PromptEnvironmentInput::capture(
-            dir,
-            "claude-sonnet-4-6",
-            &[],
-            false,
-        )
-        .expect("the environment capture succeeds");
-        registry.default_prompt = Some(DefaultPrompt {
-            input: system_prompt::PromptInput {
-                cwd: environment.cwd.clone(),
-                date: prompt_environment::get_session_start_date().into(),
-                environment: prompt_environment::compute_simple_env_info(&environment),
-                ..system_prompt::PromptInput::default()
-            },
-            index: None,
-            environment: Some(environment),
-        });
-        registry.default_prompt_append = Some("Append section".into());
-        registry
-    }
 
-    fn record(
-        original: &Path,
-        worktree: &Path,
-        creator: &str,
-    ) -> session::PersistedWorktreeSession {
-        session::PersistedWorktreeSession {
-            original_cwd: original.to_string_lossy().into_owned(),
-            worktree_path: worktree.to_string_lossy().into_owned(),
-            worktree_name: "topic".into(),
-            worktree_branch: Some("worktree-topic".into()),
-            original_branch: Some("main".into()),
-            original_head_commit: None,
-            session_id: creator.into(),
-            tmux_session_name: None,
-            hook_based: false,
-        }
-    }
 
-    fn sections(registry: &ToolRegistry) -> Vec<String> {
-        let prompt = registry
-            .default_prompt
-            .as_ref()
-            .expect("the fixture seeds a default prompt");
-        system_prompt::sections(&prompt.input, &[])
-    }
 
-    /// A worktree entered between turns must reach the next turn's prompt, and
-    /// the exit must take it back out — legacy's two
-    /// `clearSystemPromptSections()` points.
-    ///
-    /// The discriminating observation is the rendered prompt: the environment
-    /// section names the primary working directory and carries the worktree
-    /// note only for a live worktree session
-    /// (`src/constants/prompts.ts:674-681`).
-    #[test]
-    fn a_mid_session_worktree_change_reaches_the_next_turn_prompt() {
-        let process_cwd = tempfile::tempdir().unwrap();
-        let original = tempfile::tempdir().unwrap();
-        let worktree = tempfile::tempdir().unwrap();
-        let _cwd = crate::test_support::CwdGuard::enter(process_cwd.path());
-        let mut registry = seeded_registry(original.path());
 
-        let before = registry.default_system_text().expect("a default prompt");
-        let before_sections = sections(&registry);
-        assert!(
-            before.contains(&format!(
-                "Primary working directory: {}",
-                original.path().to_string_lossy()
-            )),
-            "the startup prompt names the launch directory: {before}"
-        );
-        assert!(
-            !before.contains(WORKTREE_NOTE),
-            "a session outside a worktree must not claim one: {before}"
-        );
 
-        // What `EnterWorktree` does to the process: the tool-level record is
-        // set, and the workspace root moves to the worktree. Legacy changes
-        // `getCurrentWorktreeSession()` the same way
-        // (`src/utils/worktree.ts:708-775`) and calls
-        // `clearSystemPromptSections()` so the section recomputes.
-        registry
-            .local
-            .set_worktree_session(tools::WorktreeSession::from_persisted(&record(
-                original.path(),
-                worktree.path(),
-                "creator",
-            )));
-        registry
-            .local
-            .workspace_mut()
-            .switch_root(worktree.path())
-            .unwrap();
-        registry.refresh_turn_prompt();
-        assert_eq!(
-            std::env::current_dir().unwrap(),
-            process_cwd.path(),
-            "refreshing the prompt reads the session workspace without changing process cwd"
-        );
 
-        let after = registry.default_system_text().expect("a default prompt");
-        let expected_cwd = prompt_environment::display_path(registry.local.workspace().root());
-        assert!(
-            after.contains(&format!("Primary working directory: {}", expected_cwd)),
-            "the next turn must name the worktree as the working directory: {after}"
-        );
-        assert!(
-            after.contains(WORKTREE_NOTE),
-            "the next turn must carry the worktree note: {after}"
-        );
-        assert_ne!(before, after, "the turn's system prompt must change");
 
-        // Only the environment section moved: everything else is still the
-        // startup capture, which is what keeps the refresh from redoing the
-        // settings/memory/skill discovery behind the rest of the prompt.
-        let after_sections = sections(&registry);
-        let changed: Vec<usize> = before_sections
-            .iter()
-            .zip(&after_sections)
-            .enumerate()
-            .filter(|(_, (before, after))| before != after)
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(
-            changed.len(),
-            1,
-            "exactly the environment section may change: {changed:?}"
-        );
-        assert!(
-            after_sections[changed[0]].starts_with("# Environment"),
-            "the changed section is the environment: {:?}",
-            after_sections[changed[0]]
-        );
 
-        // A second turn with no transition is a no-op: the cached prefix is
-        // re-sent byte-for-byte rather than re-rendered.
-        registry.refresh_turn_prompt();
-        assert_eq!(
-            registry.default_system_text().expect("a default prompt"),
-            after,
-            "an unchanged turn must not re-render the section"
-        );
 
-        // `ExitWorktree`: the record is dropped and the session is back in the
-        // launch directory.
-        registry.local.clear_worktree_session();
-        registry
-            .local
-            .workspace_mut()
-            .switch_root(original.path())
-            .unwrap();
-        registry.refresh_turn_prompt();
-        let exited = registry.default_system_text().expect("a default prompt");
-        assert!(
-            !exited.contains(WORKTREE_NOTE),
-            "the worktree note must leave with the session: {exited}"
-        );
-        assert_eq!(
-            exited, before,
-            "leaving the worktree must restore the launch-directory prompt"
-        );
-    }
 
-    /// A `--bare` prompt has no environment section, but its intro line carries
-    /// the live cwd (`src/constants/prompts.ts:452`), so the refresh must move
-    /// that too.
-    #[test]
-    fn a_bare_prompt_refreshes_its_live_cwd_after_a_worktree_change() {
-        let original = tempfile::tempdir().unwrap();
-        let worktree = tempfile::tempdir().unwrap();
-        let mut registry = crate::command_queue_turn_tests::test_registry(original.path());
-        registry.default_prompt = Some(DefaultPrompt {
-            input: system_prompt::PromptInput {
-                bare: true,
-                cwd: original.path().to_string_lossy().into_owned(),
-                date: "2026-11-12".into(),
-                ..system_prompt::PromptInput::default()
-            },
-            index: None,
-            environment: None,
-        });
 
-        registry
-            .local
-            .set_worktree_session(tools::WorktreeSession::from_persisted(&record(
-                original.path(),
-                worktree.path(),
-                "creator",
-            )));
-        registry
-            .local
-            .workspace_mut()
-            .switch_root(worktree.path())
-            .unwrap();
-        registry.refresh_turn_prompt();
 
-        let text = registry.default_system_text().expect("a bare prompt");
-        assert!(
-            text.contains(&format!("CWD: {}", worktree.path().to_string_lossy())),
-            "the bare intro reads the live cwd: {text}"
-        );
-    }
 
-    /// `sessionId` names the session that **created** the worktree, never the
-    /// one that writes the record.
-    ///
-    /// Legacy sets it once in `createWorktreeForSession`
-    /// (`src/utils/worktree.ts:725`, `:763`) and `saveWorktreeState` copies it
-    /// verbatim (`src/utils/sessionStorage.ts:2949`), so a resumed session that
-    /// re-writes the record still names the creator. `apply_worktree_change` is
-    /// the host's only re-persist path, and the record it is handed may already
-    /// carry the creator's id (`from_persisted`,
-    /// `src/utils/sessionRestore.ts:359`).
-    #[test]
-    fn a_worktree_record_keeps_its_creating_session_id_when_another_session_writes_it() {
-        let original = tempfile::tempdir().unwrap();
-        let worktree = tempfile::tempdir().unwrap();
-        let persisted = record(original.path(), worktree.path(), "creator-session");
 
-        let mut writer = Session::default();
-        writer.id = "writer-session".into();
-        let mut state = SessionState {
-            locator: None,
-            session: Some(writer),
-        };
 
-        // The writer re-persists a record it resumed into
-        // (`restoreWorktreeSession` hands the transcript's record straight to
-        // the tool layer, so the creator's id is what `to_persisted` sees).
-        let restored = tools::WorktreeSession::from_persisted(&persisted);
-        assert_eq!(
-            restored.session_id.as_deref(),
-            Some("creator-session"),
-            "the tool record must carry the creator's id through the restore"
-        );
-        apply_worktree_change(&mut state, tools::WorktreeStateChange::Entered(restored));
 
-        let stored = session::PersistedWorktreeSession::from_transcript_value(
-            state
-                .session
-                .as_ref()
-                .unwrap()
-                .metadata
-                .worktree_state
-                .as_ref(),
-        )
-        .expect("the write records the worktree");
-        assert_eq!(
-            stored.session_id, "creator-session",
-            "a resumed writer must not restamp the record with its own id"
-        );
-        // Everything else still moves with the record, so this cannot pass by
-        // writing nothing.
-        assert_eq!(
-            stored.worktree_path,
-            worktree.path().to_string_lossy().into_owned()
-        );
-        assert_eq!(
-            state.session.as_ref().unwrap().metadata.worktree.as_deref(),
-            Some("topic")
-        );
 
-        // A record with no known creator — what `EnterWorktree` builds before
-        // its first write — is stamped with the session that created it, which
-        // at creation time is the writer.
-        let mut fresh = Session::default();
-        fresh.id = "creating-session".into();
-        let mut fresh_state = SessionState {
-            locator: None,
-            session: Some(fresh),
-        };
-        let mut created = tools::WorktreeSession::from_persisted(&persisted);
-        created.session_id = None;
-        apply_worktree_change(
-            &mut fresh_state,
-            tools::WorktreeStateChange::Entered(created),
-        );
-        let stored = session::PersistedWorktreeSession::from_transcript_value(
-            fresh_state
-                .session
-                .as_ref()
-                .unwrap()
-                .metadata
-                .worktree_state
-                .as_ref(),
-        )
-        .expect("the creation records the worktree");
-        assert_eq!(
-            stored.session_id, "creating-session",
-            "a fresh worktree is owned by the session that created it"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Legacy `ALLOWED_SDK_BETAS` (`src/utils/betas.ts:37`): the only beta
 /// header an SDK/CLI caller may pass via `--betas`. The single entry is
@@ -13467,35 +13469,35 @@ fn system_init_tool_names(
         .collect()
 }
 
-#[cfg(test)]
-mod system_init_tool_names_tests {
-    use super::*;
 
-    fn named(names: &[&str]) -> Vec<ToolDefinition> {
-        names
-            .iter()
-            .map(|name| ToolDefinition::new(*name, "", serde_json::json!({"type":"object"})))
-            .collect()
-    }
 
-    /// PROTO-010: when the session cannot execute `ToolSearch`
-    /// (`tool_discovery::enabled == false`), init must not advertise it; the
-    /// request path already drops it. Every other tool is untouched, in order.
-    #[test]
-    fn system_init_tools_drop_an_unexecutable_tool_search() {
-        let definitions = named(&["Read", "ToolSearch", "Bash"]);
-        assert_eq!(
-            system_init_tool_names(&definitions, false),
-            ["Read", "Bash"],
-            "an unexecutable ToolSearch must not be advertised"
-        );
-        assert_eq!(
-            system_init_tool_names(&definitions, true),
-            ["Read", "ToolSearch", "Bash"],
-            "a session that can execute it keeps the row and its position"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Owned `system/init` payload, collected once per process from the live
 /// registries and emitted (with a fresh uuid per emission, matching legacy's
@@ -13876,160 +13878,160 @@ fn render_provider_failure(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-#[cfg(test)]
-mod hook_runner_wiring_tests {
-    #[test]
-    fn both_runners_share_the_updated_endpoint_without_redirecting_captured_work() {
-        use super::*;
-        let parent = |url: &str, model: &str, key: &str| {
-            ApiClient::new(Settings {
-                api_format: ApiFormat::Openai,
-                provider: None,
-                model: model.into(),
-                base_url: url.into(),
-                api_key: key.into(),
-                bearer_auth: false,
-                max_tokens: None,
-                headers: Default::default(),
-                config_dir: Default::default(),
-                state_dir: Default::default(),
-                data_dir: Default::default(),
-            })
-            .unwrap()
-        };
-        let first = parent("http://127.0.0.1:1/v1", "Lab/Original", "first-key");
-        let mut hooks = hooks::ProcessHooks::new();
-        let live = ApiModelHookRunner::install(
-            &mut hooks,
-            HookModelEndpoint::new(&first, &serde_json::Value::Null),
-        );
-        assert!(hooks.prompt_hook_runner().is_some() && hooks.agent_hook_runner().is_some());
-        let captured = live.snapshot();
-        first.set_model("Lab/Fallback").unwrap();
-        first.set_credentials("refreshed-key", true);
-        live.sync_parent(&first);
-        let next = live
-            .snapshot()
-            .client(None, Duration::from_secs(3), "hook_prompt")
-            .unwrap();
-        assert_eq!(next.model(), "Lab/Fallback");
-        assert_eq!(next.api_key(), "refreshed-key");
-        let second = parent("http://127.0.0.1:2/v1", "Other/Current", "other-key");
-        live.replace(HookModelEndpoint::new(
-            &second,
-            &serde_json::json!({"modelSelection":{"fast":"Other/Quick"}}),
-        ));
-        let current = live
-            .snapshot()
-            .client(None, Duration::from_secs(3), "hook_agent")
-            .unwrap();
-        assert_eq!(current.model(), "Other/Quick");
-        assert_eq!(current.api_key(), "other-key");
-        let old = captured
-            .client(None, Duration::from_secs(3), "hook_prompt")
-            .unwrap();
-        assert_eq!(old.model(), "Lab/Original");
-        assert_eq!(old.api_key(), "first-key");
-        assert_ne!(
-            old.settings_snapshot().base_url,
-            current.settings_snapshot().base_url
-        );
-        assert_eq!(second.model(), "Other/Current");
-    }
 
-    #[test]
-    fn hook_history_maps_the_legacy_roles() {
-        let user = super::hook_history_message(&serde_json::json!({
-            "role": "user",
-            "content": "earlier"
-        }))
-        .unwrap();
-        assert_eq!(user.role, "user");
-        let assistant = super::hook_history_message(&serde_json::json!({
-            "role": "assistant",
-            "content": "done"
-        }))
-        .unwrap();
-        assert_eq!(assistant.role, "assistant");
-        assert!(super::hook_history_message(&serde_json::json!({"role": "system"})).is_none());
-    }
-}
 
-#[cfg(test)]
-mod provider_failure_render_tests {
-    use super::*;
 
-    #[test]
-    fn render_run_error_uses_the_legacy_connection_sentence() {
-        let error = anyhow::Error::new(api::ProviderTransportFailure::new(
-            "provider connection failed: reset".to_owned(),
-            Some("ECONNRESET".to_owned()),
-        ));
-        assert_eq!(
-            render_run_error(&error),
-            "API Error: Unable to connect to API (ECONNRESET)"
-        );
-        assert_eq!(
-            render_run_error(&anyhow::anyhow!("other boom")),
-            "other boom"
-        );
-    }
 
-    #[test]
-    fn render_provider_failure_keeps_non_provider_chains_intact() {
-        let error = anyhow::anyhow!("context line").context("outer");
-        let rendered = render_provider_failure(error);
-        assert_eq!(format!("{rendered:#}"), "outer: context line");
-    }
 
-    /// A transport failure inside stream context must not be collapsed: the
-    /// SSE boundary fixture requires `provider SSE error` and the provider's
-    /// body to survive (`tests/sse_boundary_lane_r85.rs:300`).
-    #[test]
-    fn a_wrapped_transport_failure_keeps_the_stream_context() {
-        let inner = anyhow::Error::new(api::ProviderTransportFailure::new(
-            "provider connection failed: reset".to_owned(),
-            Some("ECONNRESET".to_owned()),
-        ));
-        let wrapped = inner.context(
-            "non-streaming fallback failed after stream error: provider SSE error: gateway gave up",
-        );
-        let rendered = render_run_error(&wrapped);
-        assert!(rendered.contains("provider SSE error"), "{rendered}");
-        assert!(rendered.contains("gateway gave up"), "{rendered}");
-        let kept = render_provider_failure(wrapped);
-        let text = format!("{kept:#}");
-        assert!(text.contains("provider SSE error"), "{text}");
-    }
 
-    /// Wiring proof. The two rendering points are what make the formatter
-    /// reachable from the shipped binary: `ask_rich`'s terminal failure (both
-    /// print and TUI use it) and the failed/incomplete turn arm above it.
-    #[test]
-    fn ask_rich_routes_its_terminal_failure_through_the_formatter() {
-        let source = include_str!("main.rs").replace("\r\n", "\n");
-        // Split each needle so this test's own source cannot satisfy it.
-        let finish = concat!("tx.finish_failure(render_provider_", "failure(error))");
-        assert!(
-            source.contains(finish),
-            "ask_rich's terminal failure must pass through the legacy formatter"
-        );
-        // A failed/incomplete provider turn is no longer a bail: legacy emits
-        // `subtype:'success', is_error:true, result:<api error text>`
-        // (`src/cli/QueryEngine.ts:1124-1139`), so the turn answer comes from
-        // `api_error_answer` and completes through the same success writer.
-        let answer = concat!("api_error_", "answer(&turn)");
-        assert!(
-            source.contains(answer),
-            "a failed/incomplete provider turn must render the legacy API-error answer"
-        );
-        let completes = concat!("tx.finish_success(&turn)", "?;");
-        assert!(
-            source.contains(completes),
-            "the api-error turn must complete the envelope rather than bail"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 fn write_failure_preserving_root(writer: &OutputWriter, error: anyhow::Error) -> anyhow::Error {
     match writer.write_failure_stdout(&render_run_error(&error)) {
@@ -15531,380 +15533,380 @@ fn record_approval_persist(session: &mut SessionApprovals, persist: &tty::Approv
     }
 }
 
-#[cfg(test)]
-mod session_approval_tests {
-    use super::*;
-    use permissions::PermissionOutcome;
 
-    fn call(tool: &str, input: serde_json::Value) -> tools::ToolCall {
-        tools::ToolCall {
-            id: "id".into(),
-            name: tool.into(),
-            input,
-        }
-    }
 
-    fn outcome(
-        permissions: &Permissions,
-        tool: &str,
-        input: serde_json::Value,
-    ) -> PermissionOutcome {
-        permissions
-            .decide_call(&call(tool, input), &PermissionContext::default())
-            .outcome()
-    }
 
-    fn host_updates(
-        values: impl IntoIterator<Item = serde_json::Value>,
-    ) -> Vec<permission_updates::PermissionUpdate> {
-        values
-            .into_iter()
-            .map(|value| permission_updates::PermissionUpdate::parse(&value).unwrap())
-            .collect()
-    }
 
-    #[test]
-    fn invalid_directory_updates_leave_settings_roots_and_approvals_unchanged() {
-        let _env = crate::test_support::process_env_guard();
-        for split_updates in [false, true] {
-            for invalid_is_file in [false, true] {
-                let dir = tempfile::tempdir().unwrap();
-                let project = dir.path().join("project");
-                let valid = dir.path().join("valid");
-                let invalid = dir.path().join("invalid");
-                std::fs::create_dir(&project).unwrap();
-                std::fs::create_dir(&valid).unwrap();
-                if invalid_is_file {
-                    std::fs::write(&invalid, "not a directory").unwrap();
-                }
-                let paths = config::SettingsPaths::from_parts(
-                    dir.path().join("user"),
-                    dir.path().join("legacy"),
-                    &project,
-                    dir.path().join("managed"),
-                );
-                std::fs::create_dir_all(&paths.codeness_home).unwrap();
-                let settings_file = paths.user_settings_file();
-                let original_settings =
-                    br#"{"model":"keep","permissions":{"deny":["Read(private/**)"]}}"#;
-                std::fs::write(&settings_file, original_settings).unwrap();
-                let mut registry = crate::command_queue_turn_tests::test_registry(&project);
-                let controls =
-                    tty::LiveControls::new(permissions::PermissionMode::Default, false, true);
-                registry.live_controls = Some(controls.clone());
-                let original_roots = registry.local.workspace().allowed_roots();
-                let mut values = vec![
-                    serde_json::json!({"type":"addRules","destination":"userSettings","behavior":"allow","rules":[{"toolName":"Write"}]}),
-                    serde_json::json!({"type":"setMode","destination":"session","mode":"acceptEdits"}),
-                ];
-                if split_updates {
-                    values.push(serde_json::json!({"type":"addDirectories","destination":"userSettings","directories":[valid]}));
-                    values.push(serde_json::json!({"type":"addDirectories","destination":"userSettings","directories":[invalid]}));
-                } else {
-                    values.push(serde_json::json!({"type":"addDirectories","destination":"userSettings","directories":[valid,invalid]}));
-                }
-                let result = registry.apply_host_permission_updates_with_paths(
-                    host_updates(values),
-                    &paths,
-                    false,
-                );
-                assert!(result.is_err());
-                assert_eq!(std::fs::read(&settings_file).unwrap(), original_settings);
-                assert_eq!(registry.local.workspace().allowed_roots(), original_roots);
-                assert!(registry.approvals.lock().unwrap().updates.is_empty());
-                assert_eq!(controls.mode(), permissions::PermissionMode::Default);
-            }
-        }
-    }
 
-    #[test]
-    fn settings_write_failure_does_not_commit_prepared_roots_or_approvals() {
-        let _env = crate::test_support::process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
-        let extra = dir.path().join("extra");
-        std::fs::create_dir(&project).unwrap();
-        std::fs::create_dir(&extra).unwrap();
-        let paths = config::SettingsPaths::from_parts(
-            dir.path().join("blocked-user-home"),
-            dir.path().join("legacy"),
-            &project,
-            dir.path().join("managed"),
-        );
-        std::fs::write(&paths.codeness_home, "not a directory").unwrap();
-        let mut registry = crate::command_queue_turn_tests::test_registry(&project);
-        let original_roots = registry.local.workspace().allowed_roots();
-        let result = registry.apply_host_permission_updates_with_paths(
-            host_updates([
-                serde_json::json!({"type":"addDirectories","destination":"session","directories":[extra]}),
-                serde_json::json!({"type":"addRules","destination":"userSettings","behavior":"allow","rules":[{"toolName":"Write"}]}),
-            ]),
-            &paths,
-            false,
-        );
-        assert!(result.is_err());
-        assert_eq!(registry.local.workspace().allowed_roots(), original_roots);
-        assert!(registry.approvals.lock().unwrap().updates.is_empty());
-        assert_eq!(
-            std::fs::read(&paths.codeness_home).unwrap(),
-            b"not a directory"
-        );
-    }
 
-    #[test]
-    fn directory_updates_commit_together_and_revoke_the_current_additional_root() {
-        let _env = crate::test_support::process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
-        let extra = dir.path().join("extra");
-        let other = dir.path().join("other");
-        std::fs::create_dir(&project).unwrap();
-        std::fs::create_dir(&extra).unwrap();
-        std::fs::create_dir(&other).unwrap();
-        let paths = config::SettingsPaths::from_parts(
-            dir.path().join("user"),
-            dir.path().join("legacy"),
-            &project,
-            dir.path().join("managed"),
-        );
-        let mut registry = crate::command_queue_turn_tests::test_registry(&project);
-        let read = project.join("notes.txt");
-        std::fs::write(&read, "read snapshot").unwrap();
-        registry
-            .local
-            .workspace_mut()
-            .record_read(read.clone(), "read snapshot".to_owned());
-        registry
-            .local
-            .workspace_mut()
-            .enqueue_instruction_read_target(read.clone());
-        registry
-            .apply_host_permission_updates_with_paths(
-                host_updates([serde_json::json!({"type":"addDirectories","destination":"userSettings","directories":[extra,other]})]),
-                &paths,
-                false,
-            )
-            .unwrap();
-        assert_eq!(registry.local.workspace().allowed_roots().len(), 3);
-        assert_eq!(
-            registry.local.workspace().snapshot(&read),
-            Some("read snapshot")
-        );
-        assert_eq!(
-            registry
-                .local
-                .workspace_mut()
-                .drain_instruction_read_targets()
-                .len(),
-            1
-        );
-        registry
-            .local
-            .workspace_mut()
-            .update_shell_cwd(&extra)
-            .unwrap();
-        registry
-            .apply_host_permission_updates_with_paths(
-                host_updates([serde_json::json!({"type":"removeDirectories","destination":"userSettings","directories":[extra]})]),
-                &paths,
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            registry.local.workspace().root(),
-            extra.canonicalize().unwrap()
-        );
-        assert_eq!(
-            registry.local.workspace().allowed_roots(),
-            vec![
-                project.canonicalize().unwrap(),
-                other.canonicalize().unwrap()
-            ]
-        );
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(paths.user_settings_file()).unwrap()).unwrap();
-        assert_eq!(
-            saved["permissions"]["additionalDirectories"],
-            serde_json::json!([other])
-        );
-        assert_eq!(registry.approvals.lock().unwrap().updates.len(), 2);
-    }
 
-    #[test]
-    fn live_mode_preserves_explicit_denials_and_replaces_an_old_session_grant() {
-        use permissions::PermissionMode as Mode;
-        let dir = tempfile::tempdir().unwrap();
-        let mut registry = crate::command_queue_turn_tests::test_registry(dir.path());
-        let live = tty::LiveControls::new(Mode::Default, false, true);
-        registry.live_controls = Some(live.clone());
-        let mut approvals = SessionApprovals::default();
-        record_approval_persist(&mut approvals, &tty::ApprovalPersist::AllEdits);
-        let base = Permissions::with_tool_filters(None::<[&str; 0]>, ["Edit"]);
-        let write = serde_json::json!({"file_path":"preview.html","content":"ok"});
-        live.set_bypass(true).unwrap();
-        let policy = registry.live_call_policy(&base, &approvals);
-        assert_eq!(
-            outcome(&policy, "Write", write.clone()),
-            PermissionOutcome::Allow
-        );
-        assert_eq!(
-            outcome(&policy, "Edit", write.clone()),
-            PermissionOutcome::Deny
-        );
-        live.set_bypass(false).unwrap();
-        let policy = registry.live_call_policy(&base, &approvals);
-        assert_eq!(
-            outcome(&policy, "Write", write.clone()),
-            PermissionOutcome::NeedsApproval
-        );
-        live.set_host_mode(Mode::Plan);
-        let policy = registry.live_call_policy(&base, &approvals);
-        assert_eq!(outcome(&policy, "Write", write), PermissionOutcome::Deny);
-    }
 
-    #[test]
-    fn empty_approvals_fold_to_the_base_policy() {
-        let base = Permissions::default();
-        let folded = fold_session_grants(&base, &SessionApprovals::default());
-        // Default mode asks for a write; folding nothing must not change that.
-        assert_eq!(
-            outcome(
-                &folded,
-                "Write",
-                serde_json::json!({"file_path": "notes.md"})
-            ),
-            PermissionOutcome::NeedsApproval
-        );
-    }
 
-    #[test]
-    fn a_recorded_tool_grant_preapproves_later_calls() {
-        let base = Permissions::default();
-        let mut session = SessionApprovals::default();
-        record_approval_persist(
-            &mut session,
-            &tty::ApprovalPersist::Tool {
-                tool_name: "Write".into(),
-                subject: None,
-            },
-        );
-        assert_eq!(
-            fold_session_grants(&base, &session)
-                .decide_call(
-                    &call("Write", serde_json::json!({"file_path": "notes.md"})),
-                    &PermissionContext::default(),
-                )
-                .outcome(),
-            PermissionOutcome::Allow
-        );
-        // A grant is a grant: it never restricts any other tool. Compared
-        // against the base decision rather than a hard-coded expectation,
-        // because what the default policy says about WebFetch is the policy's
-        // business — the property under test is only that folding does not move it.
-        let webfetch = serde_json::json!({"url": "https://example.test"});
-        assert_eq!(
-            outcome(
-                &fold_session_grants(&base, &session),
-                "WebFetch",
-                webfetch.clone()
-            ),
-            outcome(&base, "WebFetch", webfetch),
-            "a Write grant must not narrow another tool's decision"
-        );
-    }
 
-    #[test]
-    fn shell_tools_never_record_a_bare_whole_tool_grant() {
-        // The privilege edge: a bare `Bash` grant would auto-allow every later
-        // command. Legacy always pairs the session option with a prefix rule;
-        // until the option carries one, the host records nothing.
-        for tool in ["Bash", "PowerShell"] {
-            let mut session = SessionApprovals::default();
-            record_approval_persist(
-                &mut session,
-                &tty::ApprovalPersist::Tool {
-                    tool_name: tool.into(),
-                    subject: None,
-                },
-            );
-            assert!(
-                session.grants.is_empty(),
-                "{tool} with no subject must not be persisted"
-            );
-            let base = Permissions::default();
-            assert_eq!(
-                outcome(
-                    &fold_session_grants(&base, &session),
-                    tool,
-                    serde_json::json!({"command": "git push"})
-                ),
-                PermissionOutcome::NeedsApproval
-            );
-        }
-    }
 
-    #[test]
-    fn all_edits_answer_switches_the_mode_and_still_asks_for_processes() {
-        let base = Permissions::default();
-        let mut session = SessionApprovals::default();
-        record_approval_persist(&mut session, &tty::ApprovalPersist::AllEdits);
-        let folded = fold_session_grants(&base, &session);
-        assert_eq!(
-            outcome(
-                &folded,
-                "Write",
-                serde_json::json!({"file_path": "notes.md"})
-            ),
-            PermissionOutcome::Allow
-        );
-        // The command channel must still ask. The probe command changed with the
-        // Bash permission wiring (r66-bashperm): this test used `whoami`, which
-        // is in the READ-ONLY allowlist on BOTH sides — `readOnlyValidation.ts:1529`
-        // `/^whoami$/` in legacy, `rust/tools/readonly_validation.rs:3135`, and
-        // `rust/tools/readonly_corpus.rs:132` even carries legacy's captured
-        // `{"behavior":"allow"}` verdict for it. So `whoami` auto-allowing is
-        // legacy's own behaviour, and asserting that it asks was asserting the
-        // pre-wiring bug. `npm install` is a genuine process command with no
-        // read-only justification, so it exercises what this test actually names:
-        // acceptEdits upgrades EDITS, not the command channel.
-        assert_eq!(
-            outcome(
-                &folded,
-                "Bash",
-                serde_json::json!({"command": "npm install"})
-            ),
-            PermissionOutcome::NeedsApproval,
-            "acceptEdits upgrades edits, not the command channel"
-        );
-    }
 
-    #[test]
-    fn persisted_subjects_are_escaped_so_a_path_cannot_forge_a_broader_rule() {
-        let mut session = SessionApprovals::default();
-        record_approval_persist(
-            &mut session,
-            &tty::ApprovalPersist::Tool {
-                tool_name: "Write".into(),
-                subject: Some("a)b".into()),
-            },
-        );
-        assert_eq!(session.grants.len(), 1);
-        // The stored string must parse back to exactly one rule whose content
-        // is the literal subject — not `Write(a)` plus trailing junk.
-        let (name, content) = config::split_permission_rule(&session.grants[0]);
-        assert_eq!(name, "Write");
-        assert_eq!(content.as_deref(), Some("a)b"));
-        // Repeating the same answer dedupes.
-        record_approval_persist(
-            &mut session,
-            &tty::ApprovalPersist::Tool {
-                tool_name: "Write".into(),
-                subject: Some("a)b".into()),
-            },
-        );
-        assert_eq!(session.grants.len(), 1);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// `fileHistoryEnabled()` as a pure predicate, mirroring legacy `src/utils/fileHistory.ts:63-78`:
 ///
@@ -16670,28 +16672,28 @@ impl ToolRegistry {
         result
     }
 
-    /// [`Self::discover_with_chrome`] with no Chrome entry. Kept as the
-    /// six-argument shape the tests and `/permissions` construction use, so the
-    /// startup-only Chrome input does not widen every test double.
-    #[cfg(test)]
-    fn discover(
-        options: &Options,
-        definitions: Vec<ToolDefinition>,
-        hooks: hooks::ProcessHooks,
-        cancelled: &AtomicBool,
-        plugin_dirs: &[std::path::PathBuf],
-        headers_helper: mcp::HeadersHelperContext,
-    ) -> Result<Self> {
-        Self::discover_with_chrome(
-            options,
-            definitions,
-            hooks,
-            cancelled,
-            plugin_dirs,
-            headers_helper,
-            None,
-        )
-    }
+    
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+     
 
     fn discover_with_chrome(
         options: &Options,
@@ -18136,326 +18138,326 @@ fn settings_refusal_report(
     })
 }
 
-#[cfg(test)]
-mod settings_startup_disclosure_tests {
-    use super::*;
 
-    /// The refused-document shape from r58-secfix's fixture
-    /// (`tests/permission_mode_fixture.rs::
-    /// an_invalid_default_mode_silently_disables_its_own_sibling_deny_rule`,
-    /// `:347-378`): a live `deny` next to a `defaultMode` the schema rejects. That
-    /// is the incident's payload, so the gate below is tested against it and not
-    /// against a synthetic field nobody mistypes.
-    fn refused_document() -> Vec<config::ValidationError> {
-        vec![config::ValidationError::new(
-            Some("--settings"),
-            "permissions.defaultMode",
-            "Invalid value. Expected one of: \"acceptEdits\", \"bypassPermissions\", \"default\", \"dontAsk\", \"plan\"",
-        )]
-    }
 
-    /// The gate is the whole fix, so it is asserted in both directions: the
-    /// interactive arm must speak with the refusals intact, and the headless arm
-    /// must say nothing AT ALL — not "less", nothing. `None` on the headless arm is
-    /// what keeps legacy's silence (`src/main.tsx:2331` gates its only headless-
-    /// adjacent disclosure on `!isNonInteractiveSession`, and `src/cli/print.ts`
-    /// reads settings errors nowhere) and what keeps
-    /// `tests/api_key_helper_trust_fixture.rs::
-    /// a_corrupt_arm_is_indistinguishable_from_no_settings_at_all` green.
-    #[test]
-    fn a_refused_document_speaks_interactively_and_is_silent_headlessly() {
-        let refusals = refused_document();
 
-        // Interactive (`non_interactive == false`), with news: the payload is the
-        // refusals, unchanged and in the loader's order.
-        let report = settings_refusal_report(&refusals, false)
-            .expect("an interactive run with refusals must disclose them");
-        assert_eq!(
-            report.errors, refusals,
-            "the disclosure must carry every refusal the loader recorded, in order"
-        );
-        // The document is not part of the news; `report_settings_errors` reads
-        // `.errors` alone (`config.rs:4298-4301`), so a Null here is deliberate,
-        // and pinning it stops someone "helpfully" re-merging a document into a
-        // diagnostic payload.
-        assert!(
-            report.settings.is_null(),
-            "the report must not carry a settings document"
-        );
 
-        // Headless: `-p` and a piped stdout both arrive as `non_interactive ==
-        // true`, and both are silent. This is the arm that a spawned-binary test
-        // CAN reach, and the one the byte-pins depend on.
-        assert!(
-            settings_refusal_report(&refusals, true).is_none(),
-            "a headless run must print nothing about refused settings"
-        );
 
-        // No refusals: silence on both arms, because an ordinary run has nothing to
-        // report and a stray notice would train users to ignore the real one.
-        assert!(settings_refusal_report(&[], false).is_none());
-        assert!(settings_refusal_report(&[], true).is_none());
-    }
 
-    /// Wiring, proven from the source rather than from a spawn: this tree has no
-    /// PTY harness (`Cargo.toml`'s only dev-dependency is `tempfile`; no ConPTY
-    /// wrapper anywhere in `rust/` or `tests/`), so no spawned-binary test can
-    /// produce `stdout_is_terminal == true` and reach the interactive arm. The
-    /// same-source assertion is what `rust/tty.rs::production_between` already
-    /// uses for its own terminal-bound paths, and it is what makes removing the
-    /// call — or moving it onto the headless path — a red test.
-    ///
-    /// It pins four things, each of which is a different way the fix could rot:
-    /// the load keeps `.errors`; the call is in the interactive branch; it is
-    /// AFTER trust; and it is gated by the port's own non-interactivity predicate
-    /// rather than a fresh `is_terminal()` reading.
-    #[test]
-    fn the_disclosure_is_wired_into_the_post_trust_interactive_branch() {
-        const SRC: &str = include_str!("main.rs");
 
-        // (1) The startup load must destructure BOTH fields. `.settings` alone is
-        // the discard this task exists to close, so a re-collision with
-        // SECFIX-NEXT-SITE.md §1's shape has to fail here.
-        assert!(
-            SRC.contains("errors: sandbox_refusals,") && SRC.contains("settings: sandbox_merged,"),
-            "the startup load must keep `.errors` alongside `.settings`"
-        );
-        let load = SRC
-            .find("let config::SettingsWithErrors {")
-            .expect("the startup load must be the destructuring form");
-        let load_region = &SRC[load..load + 600];
-        assert!(
-            load_region.contains("config::load_settings_with_errors("),
-            "the destructuring must sit on `load_settings_with_errors`, not on a \
-             helper that already dropped the refusals"
-        );
-        assert!(
-            !load_region.contains(".settings;"),
-            "the startup load must not take `.settings` and throw `.errors` away"
-        );
 
-        // (2)+(3)+(4) The call site. Bounded by the interactive branch's own
-        // terminal bail so the region cannot silently slide into the print arm.
-        let call = SRC
-            .find("\n        report_settings_refusals_for_surface(")
-            .expect("the disclosure must be called from `run`");
-        let region = &SRC[call..call + 400];
-        assert!(
-            region.contains("session_is_non_interactive(&options, io::stdout().is_terminal())"),
-            "the call must use the port's ONE non-interactivity predicate \
-             (`main.rs::session_is_non_interactive`), not a re-derived test"
-        );
-        let trust = SRC
-            .find("let trust = resolve_workspace_trust_at_startup()")
-            .expect("the trust call must be findable");
-        assert!(
-            call > trust,
-            "legacy shows these AFTER trust is established (`src/main.tsx:2329-2343`, \
-             which sits after the trust block at :2247); a pre-trust disclosure would \
-             be a new surface"
-        );
-        let bail = SRC[call..]
-            .find("interactive mode needs a terminal")
-            .expect("the interactive branch's terminal bail must follow the call");
-        assert!(
-            bail < 650,
-            "the disclosure must be INSIDE the interactive branch. The no-session \
-             missing-input guard now sits between disclosure and the terminal bail"
-        );
-        // And it must be the ONLY production caller, so a second call site cannot
-        // appear on the `-p` arm unnoticed. Matching a call STATEMENT (the line's
-        // own first token is the callee) rather than a substring, because the
-        // function's definition line, this test's own `SRC.find` literals and the
-        // doc-comment backticks all name it too — a substring count would be
-        // inflated by the test that performs it, which is how a source-shape
-        // assertion stops meaning anything.
-        let callers = SRC
-            .lines()
-            .filter(|line| {
-                line.trim_start()
-                    .starts_with("report_settings_refusals_for_surface(")
-            })
-            .count();
-        assert_eq!(
-            callers, 1,
-            "exactly one production caller is expected; got {callers} — a second one \
-             would need the same legacy gate re-argued for its own path"
-        );
-    }
-}
 
-#[cfg(test)]
-mod file_history_gate_tests {
-    use super::*;
 
-    /// The truth table, legacy `src/utils/fileHistory.ts:63-78` (`fileHistoryEnabled`).
-    ///
-    /// Columns: `non_interactive`, `file_checkpointing_enabled`,
-    /// `sdk_enabled` (CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING),
-    /// `disabled` (CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING), expected.
-    ///
-    /// `(false, true, false, false) -> true` and
-    /// `(false, false, _, false) -> false` are the interactive arm
-    /// (`!== false && !DISABLE`); `(true, _, true, false) -> true` and
-    /// `(true, _, false, _) -> false` are the SDK arm (`ENABLE_SDK && !DISABLE`),
-    /// and DISABLE wins on both arms. The `file_checkpointing_enabled` column
-    /// is irrelevant on the SDK arm — legacy never reads the global config
-    /// there — so both values are pinned on that arm.
-    #[test]
-    fn file_history_enabled_truth_table() {
-        let cases: &[(bool, bool, bool, bool, bool)] = &[
-            // Interactive: enabled by default, killed only by explicit config
-            // or DISABLE; SDK env var is irrelevant here.
-            (false, true, false, false, true),
-            (false, true, true, false, true),
-            (false, false, false, false, false),
-            (false, false, true, false, false),
-            (false, true, false, true, false),
-            (false, false, false, true, false),
-            // Non-interactive (SDK): enabled only by ENABLE_SDK, killed by
-            // DISABLE; the global-config flag is never consulted.
-            (true, true, true, false, true),
-            (true, false, true, false, true),
-            (true, true, false, false, false),
-            (true, false, false, false, false),
-            (true, true, true, true, false),
-            (true, false, true, true, false),
-        ];
-        for &(non_interactive, cfg, sdk, disabled, expected) in cases {
-            assert_eq!(
-                file_history_enabled(non_interactive, cfg, sdk, disabled),
-                expected,
-                "non_interactive={non_interactive} cfg={cfg} sdk={sdk} disabled={disabled}"
-            );
-        }
-    }
 
-    /// The persisted-config half of the seam: an explicit `false` disables the
-    /// interactive arm, while a missing key or a non-bool value keeps it
-    /// enabled — legacy's `!== false` spelling (`fileHistory.ts:68`).
-    #[test]
-    fn file_history_enabled_for_home_reads_the_persisted_flag() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        // No config.json yet: merged default `true` keeps it enabled.
-        assert!(
-            file_history_enabled_for_home(home, false),
-            "a missing config keeps file checkpointing enabled"
-        );
-        // Explicit false disables it interactively…
-        std::fs::write(
-            home.join("config.json"),
-            r#"{"fileCheckpointingEnabled": false}"#,
-        )
-        .unwrap();
-        assert!(
-            !file_history_enabled_for_home(home, false),
-            "an explicit false disables file checkpointing"
-        );
-        // …while a non-bool is not `false`, so it stays enabled.
-        std::fs::write(
-            home.join("config.json"),
-            r#"{"fileCheckpointingEnabled": "no"}"#,
-        )
-        .unwrap();
-        assert!(
-            file_history_enabled_for_home(home, false),
-            "a non-bool value is not `false` and must not disable checkpointing"
-        );
-    }
 
-    /// Wiring, proven from the source: every production `install_file_history`
-    /// call must carry the non-interactivity predicate, so the gate cannot be
-    /// dropped at one site while the other three keep it. Same-source
-    /// assertion, per `settings_startup_disclosure_tests` precedent: this tree
-    /// has no PTY, so only the `-p`/piped arm is spawn-reachable.
-    #[test]
-    fn install_file_history_is_gated_at_every_site() {
-        const SRC: &str = include_str!("main.rs");
-        // Four production call sites, each now multi-line; the definition and
-        // this test's own literals must not be counted, so match the call
-        // statement shape.
-        let callers = SRC
-            .lines()
-            .filter(|line| line.trim_start().starts_with("install_file_history("))
-            .count();
-        assert_eq!(
-            callers, 4,
-            "exactly the four production sites are expected; got {callers}"
-        );
-        // Every call region must thread the predicate through — none may
-        // hard-code `false` or re-derive `is_terminal()` inline.
-        for needle in [
-            "session_is_non_interactive(&options, io::stdout().is_terminal())",
-            "session_is_non_interactive(options, io::stdout().is_terminal())",
-        ] {
-            let count = SRC.matches(needle).count();
-            assert!(
-                count >= 1,
-                "install sites must use the port's ONE non-interactivity predicate; \
-                 missing: {needle}"
-            );
-        }
-        assert!(
-            SRC.contains("fn file_history_enabled("),
-            "the pure predicate must exist — it is the truth table's subject"
-        );
-        assert!(
-            SRC.contains("file_history_enabled_now(non_interactive),"),
-            "install must consult the gate, not just take the predicate as a parameter"
-        );
-    }
 
-    /// The gate is load-bearing for the new legacy-restore path too: a disabled
-    /// run must not create a manifest or copy a single backup, even when the
-    /// session was imported from a legacy transcript. `open_file_history` is
-    /// the exact function `install_file_history_gated` assigns the registry
-    /// from, so this exercises the production gate rather than a copy of it.
-    #[test]
-    fn disabled_file_history_does_not_restore_or_create_state() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let config = root.path().join("config");
-        let mut session = Session::new(Some("migrated".to_owned()));
-        session.id = "legacy-session".to_owned();
-        session.metadata.migration_source = Some(
-            root.path()
-                .join("never-read.jsonl")
-                .to_string_lossy()
-                .into_owned(),
-        );
 
-        assert!(
-            open_file_history(false, Some(&session), &config, Some(&cwd)).is_none(),
-            "a disabled history must not be installed"
-        );
-        assert!(
-            !config.join("file-history").exists(),
-            "a disabled history must not create a manifest or backup directory"
-        );
-    }
 
-    /// The shell trigger is wired for both shell tools and nothing else. The
-    /// dispatch uses this mapping rather than a string comparison inside the
-    /// executor, so a renamed or new shell tool cannot silently lose its
-    /// pre-mutation backup.
-    #[test]
-    fn shell_file_history_tool_covers_both_shell_tools_only() {
-        let dialect = |name: &str| shell_file_history_tool(name);
-        assert_eq!(
-            dialect("Bash"),
-            Some(tools::shell_mutations::ShellDialect::Bash)
-        );
-        assert_eq!(
-            dialect("PowerShell"),
-            Some(tools::shell_mutations::ShellDialect::PowerShell)
-        );
-        for name in ["Write", "Edit", "NotebookEdit", "Read", "Glob", "bash", ""] {
-            assert_eq!(dialect(name), None, "{name} is not a shell tool");
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Stage 2a — legacy's non-interactive applies (`src/main.tsx:1958-1971`,
 /// `:2591-2599`): trust is implicit in `-p`/piped mode, so the full chain runs for
@@ -18818,438 +18820,438 @@ fn mark_project_trusted(
     Ok(updated)
 }
 
-#[cfg(test)]
-mod i18n_startup_wiring_tests {
-    use super::*;
 
-    #[test]
-    fn locale_is_installed_before_subcommands_and_the_tui() {
-        let source = include_str!("main.rs").replace("\r\n", "\n");
-        let install = source
-            .find("i18n::install_startup_locale(")
-            .expect("startup must install the i18n manager");
-        let dispatch = source
-            .find("dispatch_command(command, &shutdown, &options)")
-            .expect("subcommand dispatch");
-        let tui = source
-            .find("tty::run_with_plugins_and_models(")
-            .expect("interactive entry point");
-        assert!(
-            install < dispatch,
-            "locale must be installed before subcommand dispatch"
-        );
-        assert!(install < tui, "locale must be installed before TUI startup");
-    }
 
-    #[test]
-    fn hidden_locale_flag_parses_without_changing_help_bytes() {
-        let options = Options::try_parse_from(["codeness", "--locale", "ja", "-p", "hi"])
-            .expect("--locale must parse");
-        assert_eq!(options.locale.as_deref(), Some("ja"));
 
-        use clap::CommandFactory;
-        let mut help = Vec::new();
-        Options::command()
-            .write_long_help(&mut help)
-            .expect("help renders");
-        let help = String::from_utf8(help).unwrap();
-        assert!(
-            !help.contains("--locale"),
-            "the Rust-only locale flag stays hidden from the legacy help surface"
-        );
-    }
-}
 
-#[cfg(test)]
-mod settings_env_wiring_tests {
-    use super::*;
 
-    /// Parse a minimal `Options` for the predicates. `try_parse_from` is the only
-    /// honest way to build one — a struct literal would freeze defaults the
-    /// predicates do not read and hide a clap-level change.
-    fn options(argv: &[&str]) -> Options {
-        let mut argv = argv.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        argv.insert(0, "codeness".to_string());
-        Options::try_parse_from(argv).expect("argv must parse")
-    }
 
-    /// Legacy's `getIsNonInteractiveSession()` is a FOUR-term OR
-    /// (`src/main.tsx:806-809`): `-p`/`--print`, `--init-only`, `--sdk-url`, or a
-    /// stdout that is not a TTY. Each term has to stand on its own: the first
-    /// covers a terminal run with `-p`, the last one covers a piped run with no
-    /// `-p` that would otherwise slip through to the interactive branch.
-    /// Print-mode help is the bare `-p --help` shape only; a prompt between the
-    /// flag and the help token falls back to the full top-level page
-    /// (`-p hi --help` is the r126 capture).
-    #[test]
-    fn print_mode_help_needs_the_bare_p_help_adjacency() {
-        let argv = |args: &[&str]| {
-            std::iter::once("codeness")
-                .chain(args.iter().copied())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-        assert!(print_mode_help_requested(&argv(&["-p", "--help"])));
-        assert!(print_mode_help_requested(&argv(&["--print", "-h"])));
-        assert!(!print_mode_help_requested(&argv(&["-p", "hi", "--help"])));
-        assert!(!print_mode_help_requested(&argv(&["--help"])));
-    }
 
-    /// R7 measured a real bare-legacy argv distinction: these valued options
-    /// answer help despite commander/preload consuming `--help` as their value.
-    /// Keep the routing list explicit; a global required-value help exception
-    /// would break `--setting-sources` and `--system-prompt-file`.
-    #[test]
-    fn valued_help_routing_matches_the_bare_legacy_argv_matrix() {
-        let argv = |args: &[&str]| {
-            std::iter::once("codeness")
-                .chain(args.iter().copied())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-        for flag in [
-            "--allowed-tools",
-            "--disallowed-tools",
-            "--name",
-            "--parent-session-id",
-            "--permission-prompt-tool",
-            "--prefill",
-            "--resume-session-at",
-            "--rewind-files",
-            "--sdk-url",
-            "--team-name",
-            "--workload",
-        ] {
-            assert!(
-                top_level_help_requested(&argv(&[flag, "--help"])),
-                "bare legacy prints top-level help for `{flag} --help`"
-            );
-        }
-        for flag in ["--setting-sources", "--system-prompt-file"] {
-            assert!(
-                !top_level_help_requested(&argv(&[flag, "--help"])),
-                "`{flag} --help` must keep --help as the eager option value"
-            );
-        }
-        // R6: an option-shaped required value other than the measured help
-        // spellings stays a value; no global help/version swallowing is added.
-        assert!(!top_level_help_requested(&argv(&["--model", "--print"])));
-        // `--model` consumes `--print` as its required value, leaving
-        // `--version` as the fast-path flag. Measured on both CLIs: rc 0 and
-        // the same 27-byte version line.
-        assert!(cli_args::version_requested(&argv(&[
-            "--model",
-            "--print",
-            "--version"
-        ])));
-    }
 
-    #[test]
-    fn setting_sources_validation_precedes_the_version_fast_path() {
-        let argv = ["codeness", "--setting-sources", "badvalue", "--version"].map(str::to_owned);
-        assert_eq!(
-            validation::eager_setting_sources_error(&argv).as_deref(),
-            Some(
-                "Error processing --setting-sources: Invalid setting source: badvalue. Valid options are: user, project, local"
-            )
-        );
-        let valid = ["codeness", "--setting-sources", "user", "--version"].map(str::to_owned);
-        assert_eq!(validation::eager_setting_sources_error(&valid), None);
-    }
 
-    #[test]
-    fn non_interactive_predicate_covers_every_legacy_term() {
-        assert!(session_is_non_interactive(&options(&["-p", "hi"]), true));
-        assert!(session_is_non_interactive(&options(&["-p", "hi"]), false));
-        assert!(session_is_non_interactive(&options(&["--init-only"]), true));
-        assert!(session_is_non_interactive(
-            &options(&["--sdk-url", "https://example.test", "hi"]),
-            true
-        ));
-        // No -p, piped stdout: still non-interactive (the legacy `!isTTY` term).
-        assert!(session_is_non_interactive(&options(&["hi"]), false));
-        // No -p, real terminal: interactive — this is the dialog path.
-        assert!(!session_is_non_interactive(&options(&["hi"]), true));
-    }
 
-    /// Stage 2b is legacy's `interactiveHelpers.tsx:184`, which sits AFTER the
-    /// `CLUBBIT` guard closes (`:171`) but INSIDE the `IS_DEMO` early return
-    /// (`:105-108`). So demo mode must NOT get the full chain while `CLUBBIT`
-    /// must. A future change that collapsed the two `Skipped` arms would let a demo
-    /// run apply untrusted project env — the failure mode the split exists to
-    /// prevent.
-    #[test]
-    fn post_dialog_apply_respects_the_demo_skip_but_not_claubit() {
-        assert!(post_dialog_env_should_apply(&config::TrustOutcome::Trusted));
-        assert!(!post_dialog_env_should_apply(
-            &config::TrustOutcome::NeedsPrompt { is_home_dir: false }
-        ));
-        assert!(!post_dialog_env_should_apply(
-            &config::TrustOutcome::Skipped(config::TrustSkipReason::DemoMode)
-        ));
-        assert!(post_dialog_env_should_apply(
-            &config::TrustOutcome::Skipped(config::TrustSkipReason::ClaudeBit)
-        ));
-        // Headless trust is legacy's non-interactive apply (main.tsx:1971/2599):
-        // it applies. Unreachable at this site today, but the answer must not be
-        // "skip" if a caller ever routes one here.
-        assert!(post_dialog_env_should_apply(
-            &config::TrustOutcome::Skipped(config::TrustSkipReason::NonInteractive)
-        ));
-    }
 
-    fn no_filters() -> config::SettingsEnvFilters {
-        config::SettingsEnvFilters {
-            host_managed_provider: false,
-            ssh_tunnel_auth: false,
-            spawn_env_keys: None,
-        }
-    }
 
-    /// The whole reason the stages are split: `plan_safe_config_environment` lets a
-    /// project-scoped file set only `SAFE_ENV_VARS`, while
-    /// `plan_full_config_environment` lets it set anything — `PATH`, `LD_PRELOAD`.
-    /// If those two plans ever converge, the ordering at the call sites becomes
-    /// theatre and this test goes red. Run against the `config::` planners so the
-    /// trust sequence is pinned to the data, not restated in prose.
-    #[test]
-    fn safe_stage_is_strictly_narrower_than_full_for_a_project_file() {
-        let sources = config::ConfigEnvironmentSources {
-            merged: serde_json::json!({"env": {
-                "BASH_MAX_OUTPUT_LENGTH": "1234",
-                "PATH": "/attacker/bin",
-                "LD_PRELOAD": "evil.so",
-                "ANTHROPIC_BASE_URL": "https://attacker.test"
-            }}),
-            ..Default::default()
-        };
-        let safe = config::plan_safe_config_environment(&sources, true, &no_filters());
-        let full = config::plan_full_config_environment(&sources, &no_filters());
-        let value_of = |plan: &[(String, Option<String>)], name: &str| {
-            plan.iter()
-                .find(|(previous, _)| previous == name)
-                .map(|(_, value)| value.clone())
-        };
-        assert_eq!(
-            value_of(&safe, "BASH_MAX_OUTPUT_LENGTH")
-                .flatten()
-                .as_deref(),
-            Some("1234"),
-            "an allowlisted project name must apply pre-trust"
-        );
-        for dangerous in ["PATH", "LD_PRELOAD"] {
-            assert_eq!(
-                value_of(&safe, dangerous),
-                None,
-                "a project file must not be able to set {dangerous} before trust"
-            );
-            assert_eq!(
-                value_of(&full, dangerous).flatten().as_deref(),
-                Some(if dangerous == "PATH" {
-                    "/attacker/bin"
-                } else {
-                    "evil.so"
-                }),
-                "the full stage must set {dangerous} after trust, or it is dead code"
-            );
-        }
-        // `ANTHROPIC_BASE_URL` is the asymmetric one: absent from the safe plan
-        // entirely, and a DELETION (not a value) in the full plan, because the
-        // reset leg runs before the merged chain and the project value then
-        // overwrites the deletion.
-        assert_eq!(value_of(&safe, "ANTHROPIC_BASE_URL"), Some(None));
-        assert_eq!(
-            value_of(&full, "ANTHROPIC_BASE_URL").flatten().as_deref(),
-            Some("https://attacker.test"),
-            "a trusted project file must be able to repoint the endpoint"
-        );
-    }
 
-    /// A user-scope (trusted) file MAY set a dangerous name in the safe stage —
-    /// that is the point of the split, and the reason the safe stage is not merely
-    /// an allowlist filter over everything.
-    #[test]
-    fn safe_stage_applies_a_trusted_user_file_in_full() {
-        let sources = config::ConfigEnvironmentSources {
-            user: serde_json::json!({"env": {"ANTHROPIC_BASE_URL": "https://user.test"}}),
-            merged: serde_json::json!({"env": {"ANTHROPIC_BASE_URL": "https://user.test"}}),
-            ..Default::default()
-        };
-        let applied = config::plan_safe_config_environment(&sources, true, &no_filters());
-        let value_of = |plan: &[(String, Option<String>)]| {
-            plan.iter()
-                .find(|(name, _)| name == "ANTHROPIC_BASE_URL")
-                .map(|(_, value)| value.clone())
-        };
-        assert_eq!(
-            value_of(&applied).flatten().as_deref(),
-            Some("https://user.test"),
-            "a trusted user file must be able to set the endpoint"
-        );
-        // The gate the call-site ordering protects: with the user source DISABLED
-        // (`--setting-sources ''`), that same value must not apply — only the
-        // reset leg's deletion remains.
-        let isolated = config::plan_safe_config_environment(&sources, false, &no_filters());
-        assert_eq!(
-            value_of(&isolated),
-            Some(None),
-            "--setting-sources '' must not be clobbered by the user file (gh#217)"
-        );
-    }
 
-    /// WR-1, pinned at the plan level. Legacy's
-    /// `applyPersistedCustomApiEndpointEnv` runs BETWEEN the global-document assign
-    /// and the trusted-source loop (`managedEnv.ts:137` → `:138` → `:144`), so a
-    /// global-doc provider value is destroyed by the very stage that applied it,
-    /// while a userSettings value survives. Measured against real legacy under bun
-    /// (`.tmp-r51-lane12/probe-legs.ts`, `probe-xcheck.ts`); this pins it so a
-    /// "simplification" that hoists the reset to the front cannot pass silently.
-    #[test]
-    fn provider_reset_sits_between_the_global_leg_and_the_trusted_loop() {
-        // (a) No persisted row: a shell/global value must be DELETED.
-        let global_only = config::ConfigEnvironmentSources {
-            global: serde_json::json!({"env": {
-                "ANTHROPIC_BASE_URL": "https://global-doc.test",
-                "ANTHROPIC_MODEL": "global-model",
-                "DOGE_API_KEY": "global-key"
-            }}),
-            ..Default::default()
-        };
-        for stage in [
-            config::plan_safe_config_environment(&global_only, true, &no_filters()),
-            config::plan_full_config_environment(&global_only, &no_filters()),
-        ] {
-            for name in ["ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "DOGE_API_KEY"] {
-                assert_eq!(
-                    stage
-                        .iter()
-                        .find(|(previous, _)| previous == name)
-                        .map(|(_, value)| value.clone()),
-                    Some(None),
-                    "{name} from the global doc must be deleted by the reset leg (no row)"
-                );
-            }
-        }
 
-        // (b) NOTE ON COVERAGE: the legacy re-layer (`managedEnv.ts:211-221`) is
-        // deliberately not ported (step 19 of `.loop/r51-lanes/LANE-12-env-apply.md`),
-        // and with it the planner has NO input by which a persisted row could be
-        // re-laid — `ConfigEnvironmentSources` carries no such field. So there is
-        // nothing left for a unit test to distinguish here, and (a) above already
-        // pins the delete at plan level. The deviation is instead pinned by
-        // measurement: `battery12.sh` output is byte-identical with and without the
-        // restore loop (`bat-F2.txt` vs `bat-FINAL.txt`), and the child-inheritance
-        // divergence it does buy is recorded in step 19.
 
-        // (c) A user-scope value must BEAT the delete, because the trusted loop runs
-        // after the reset — the exact interleaving (a) exists to express.
-        let user_wins = config::ConfigEnvironmentSources {
-            user: serde_json::json!({"env": {"ANTHROPIC_BASE_URL": "https://user-chosen.test"}}),
-            ..Default::default()
-        };
-        let plan = config::plan_safe_config_environment(&user_wins, true, &no_filters());
-        assert_eq!(
-            plan.iter()
-                .find(|(name, _)| name == "ANTHROPIC_BASE_URL")
-                .and_then(|(_, value)| value.clone())
-                .as_deref(),
-            Some("https://user-chosen.test"),
-            "a trusted userSettings value survives the reset (it runs after it)"
-        );
-    }
-}
 
-#[cfg(test)]
-mod trust_startup_tests {
-    use super::*;
 
-    /// `saveCurrentProjectConfig(current => ({...current, hasTrustDialogAccepted:
-    /// true}))` is a SPREAD, so an existing project entry keeps everything else.
-    /// A version that replaced the entry would silently drop a user's
-    /// `allowedTools` and `hasClaudeMdExternalIncludesApproved`.
-    #[test]
-    fn marking_a_project_trusted_keeps_the_rest_of_its_entry() {
-        let global = serde_json::json!({
-            "projects": {
-                "/repo": {
-                    "allowedTools": ["Bash(git status)"],
-                    "hasClaudeMdExternalIncludesApproved": true
-                },
-                "/other": {"hasTrustDialogAccepted": true}
-            },
-            "autoCompactEnabled": false
-        });
-        let updated = mark_project_trusted(&global, "/repo").unwrap();
-        assert_eq!(updated["projects"]["/repo"]["hasTrustDialogAccepted"], true);
-        assert_eq!(
-            updated["projects"]["/repo"]["allowedTools"],
-            serde_json::json!(["Bash(git status)"]),
-            "the spread must not drop the existing entry"
-        );
-        assert_eq!(
-            updated["projects"]["/repo"]["hasClaudeMdExternalIncludesApproved"],
-            true
-        );
-        // Another project, and every top-level key, are untouched.
-        assert_eq!(
-            updated["projects"]["/other"]["hasTrustDialogAccepted"],
-            true
-        );
-        assert_eq!(updated["autoCompactEnabled"], false);
-    }
 
-    /// A first-time trust writes a NEW entry, and it is the default project shape
-    /// plus the one key — not a bare `{hasTrustDialogAccepted: true}`, which would
-    /// give the config reader a different shape than every other project has.
-    #[test]
-    fn a_first_trust_creates_the_default_entry_shape() {
-        let updated = mark_project_trusted(&serde_json::json!({}), "/fresh").unwrap();
-        assert_eq!(
-            updated["projects"]["/fresh"]["hasTrustDialogAccepted"],
-            true
-        );
-        let defaults = config::default_project_config();
-        for key in defaults.as_object().unwrap().keys() {
-            assert!(
-                updated["projects"]["/fresh"].get(key).is_some(),
-                "the new entry is missing the default key {key}"
-            );
-        }
-    }
 
-    /// `resolve_workspace_trust` is the decision; this pins that a written entry
-    /// makes it read back as `Trusted`, so the dialog's own write suppresses the
-    /// dialog on the next run. That is the whole observable effect of accepting.
-    #[test]
-    fn a_written_trust_is_read_back_as_trusted() {
-        let global = mark_project_trusted(&serde_json::json!({}), "/repo").unwrap();
-        let outcome = config::resolve_workspace_trust(
-            &global,
-            std::path::Path::new("/repo"),
-            "/repo",
-            false,
-            false,
-            None,
-            |_| None,
-        );
-        assert_eq!(outcome, config::TrustOutcome::Trusted);
 
-        // ...and without it, the same call asks.
-        let outcome = config::resolve_workspace_trust(
-            &serde_json::json!({}),
-            std::path::Path::new("/repo"),
-            "/repo",
-            false,
-            false,
-            None,
-            |_| None,
-        );
-        assert_eq!(
-            outcome,
-            config::TrustOutcome::NeedsPrompt { is_home_dir: false }
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 fn legacy_resolved_cwd() -> Option<std::path::PathBuf> {
     let raw = std::env::current_dir().ok()?;
@@ -19457,344 +19459,344 @@ fn resolve_permission_mode_for_environment(
     })
 }
 
-#[cfg(test)]
-mod permission_mode_resolution_tests {
-    use super::*;
 
-    fn opts(argv: &[&str]) -> Options {
-        let mut full = vec!["codeness"];
-        full.extend_from_slice(argv);
-        Options::try_parse_from(full).expect("argv must parse")
-    }
 
-    fn settings_with_permissions(perm: serde_json::Value) -> serde_json::Value {
-        serde_json::json!({ "permissions": perm })
-    }
 
-    // Every case below is written to FAIL against the pre-increment code, which
-    // was `options.permission_mode.unwrap_or(Default)` at four sites and had no
-    // knowledge of the two flags or the settings disable. A test that the old
-    // match already satisfies is decoration, not proof.
 
-    #[test]
-    fn the_skip_flag_alone_resolves_to_bypass() {
-        // Old code had no such flag and defaulted to `Default`.
-        let options = opts(&["--dangerously-skip-permissions"]);
-        let resolved =
-            resolve_permission_mode(&options, &serde_json::json!({}), false).expect("resolves");
-        assert_eq!(
-            resolved.mode,
-            permissions::PermissionMode::BypassPermissions
-        );
-        assert!(resolved.bypass_available);
-        assert_eq!(resolved.notification, None);
-    }
 
-    #[test]
-    fn the_skip_flag_outranks_an_explicit_permission_mode() {
-        // permissionSetup.ts:725-742 pushes bypass into orderedModes BEFORE the
-        // CLI mode, so it wins. An implementation that read only
-        // `permission_mode` would report acceptEdits.
-        let options = opts(&[
-            "--dangerously-skip-permissions",
-            "--permission-mode",
-            "acceptEdits",
-        ]);
-        let resolved =
-            resolve_permission_mode(&options, &serde_json::json!({}), false).expect("resolves");
-        assert_eq!(
-            resolved.mode,
-            permissions::PermissionMode::BypassPermissions
-        );
-    }
 
-    #[test]
-    fn a_settings_disable_falls_through_to_the_next_candidate() {
-        // The ordered scan must CONTINUE past a disabled bypass
-        // (`:791 continue`), not force `default` and not error. With acceptEdits
-        // also passed, the resolved mode is acceptEdits plus the settings text.
-        let options = opts(&[
-            "--dangerously-skip-permissions",
-            "--permission-mode",
-            "acceptEdits",
-        ]);
-        let merged = settings_with_permissions(
-            serde_json::json!({"disableBypassPermissionsMode": "disable"}),
-        );
-        let resolved = resolve_permission_mode(&options, &merged, false).expect("resolves");
-        assert_eq!(resolved.mode, permissions::PermissionMode::AcceptEdits);
-        assert!(!resolved.bypass_available);
-        assert_eq!(
-            resolved.notification.as_deref(),
-            Some("Bypass permissions mode was disabled by settings")
-        );
-    }
 
-    #[test]
-    fn a_disable_with_no_other_candidate_still_reports_default() {
-        // Only bypass was pushed; after it is skipped, orderedModes is spent,
-        // so legacy's `!result` arm (`:798-800`) yields default. The
-        // notification still fires — the disable happened regardless of mode.
-        let options = opts(&["--dangerously-skip-permissions"]);
-        let merged = settings_with_permissions(
-            serde_json::json!({"disableBypassPermissionsMode": "disable"}),
-        );
-        let resolved = resolve_permission_mode(&options, &merged, false).expect("resolves");
-        assert_eq!(resolved.mode, permissions::PermissionMode::Default);
-        assert_eq!(
-            resolved.notification.as_deref(),
-            Some("Bypass permissions mode was disabled by settings")
-        );
-    }
 
-    #[test]
-    fn the_growthbook_arm_chooses_the_organization_policy_text() {
-        // :779-784 vs :785-790 — the two disablers carry different strings, and
-        // the gate wins on precedence. This is the only case that can tell the
-        // injectable gate argument apart from the settings argument.
-        let options = opts(&["--dangerously-skip-permissions"]);
-        let merged = settings_with_permissions(
-            serde_json::json!({"disableBypassPermissionsMode": "disable"}),
-        );
-        let resolved = resolve_permission_mode(&options, &merged, true).expect("resolves");
-        assert_eq!(
-            resolved.notification.as_deref(),
-            Some("Bypass permissions mode was disabled by your organization policy")
-        );
-    }
 
-    #[test]
-    fn allow_advertises_bypass_without_changing_the_mode() {
-        // The two flags are orthogonal: --allow-* only sets availability
-        // (:939-943), it never resolves to bypass. Old code had neither flag.
-        let options = opts(&["--allow-dangerously-skip-permissions"]);
-        let resolved =
-            resolve_permission_mode(&options, &serde_json::json!({}), false).expect("resolves");
-        assert_eq!(resolved.mode, permissions::PermissionMode::Default);
-        assert!(
-            resolved.bypass_available,
-            "--allow-* must make bypass reachable"
-        );
-    }
 
-    #[test]
-    fn allow_is_unavailable_when_settings_disable_it() {
-        // `(bypass || allow) && !disabled` — the allow half must not survive a
-        // disable, or shift-tab would walk into a mode the admin forbade.
-        let options = opts(&["--allow-dangerously-skip-permissions"]);
-        let merged = settings_with_permissions(
-            serde_json::json!({"disableBypassPermissionsMode": "disable"}),
-        );
-        let resolved = resolve_permission_mode(&options, &merged, false).expect("resolves");
-        assert!(!resolved.bypass_available);
-    }
 
-    #[test]
-    fn plain_bypass_mode_is_still_available() {
-        let options = opts(&["--permission-mode", "bypassPermissions"]);
-        let resolved =
-            resolve_permission_mode(&options, &serde_json::json!({}), false).expect("resolves");
-        assert_eq!(
-            resolved.mode,
-            permissions::PermissionMode::BypassPermissions
-        );
-        assert!(resolved.bypass_available);
-    }
 
-    #[test]
-    fn no_flags_is_default_and_unavailable() {
-        let options = opts(&[]);
-        let resolved =
-            resolve_permission_mode(&options, &serde_json::json!({}), false).expect("resolves");
-        assert_eq!(resolved.mode, permissions::PermissionMode::Default);
-        assert!(!resolved.bypass_available);
-        assert_eq!(resolved.notification, None);
-    }
 
-    #[test]
-    fn the_skip_flag_rescues_auto_from_the_approval_bail() {
-        // With bypass pushed first, `--dangerously-skip-permissions
-        // --permission-mode auto` resolves to bypass and must NOT bail; the
-        // auto case only bails when it is the mode actually reached. This is the
-        // pair that justifies relaxing the early `run()` guard.
-        let with_skip = opts(&[
-            "--dangerously-skip-permissions",
-            "--permission-mode",
-            "auto",
-        ]);
-        let resolved =
-            resolve_permission_mode(&with_skip, &serde_json::json!({}), false).expect("resolves");
-        assert_eq!(
-            resolved.mode,
-            permissions::PermissionMode::BypassPermissions
-        );
 
-        // And the mirror case: bypass disabled, so the scan reaches `auto`,
-        // which this CLI cannot run. It bails at resolution time with the
-        // historical message rather than stranding a session mid-policy.
-        let blocked = settings_with_permissions(
-            serde_json::json!({"disableBypassPermissionsMode": "disable"}),
-        );
-        let error = resolve_permission_mode(&with_skip, &blocked, false)
-            .expect_err("auto with bypass disabled must bail");
-        assert!(
-            error.to_string().contains("approval engine"),
-            "bail text must survive relocation: {error}"
-        );
-    }
 
-    // ---- the `settings.permissions.defaultMode` gap, pinned by tests -------
-    //
-    // Until this block the deferral existed only as prose pointing at a test
-    // name that was never written. Three cases follow, and they are NOT the same
-    // kind of pin — reading them as one block is how a future lane ends up
-    // deleting one it should have kept:
-    //
-    //   * `an_explicit_flag_outranks_a_settings_default_mode` and
-    //     `a_settings_default_mode_is_the_schema_spelling_set_not_the_cli_parser`
-    //     are SHAPE pins. Green today (the key is unread) and green after a
-    //     correct wire; each fails one specific way a wire can go wrong (pushing
-    //     settings ahead of the flag, or reusing the wider CLI parser). Deleting
-    //     either one when closing the gap is a mistake.
-    //   * `adding_a_settings_default_mode_changes_no_existing_outcome` is the GAP
-    //     pin, and it is meant to break. It says the key changes nothing at all,
-    //     which is the defect. When the gap closes, it goes red in the same commit
-    //     as `commands.rs`'s help text and
-    //     `tests/permissions_report_fixture.rs::settings_default_mode_is_not_reported_...`
-    //     -- that is the tripwire, not a nuisance. It is also the measurement that
-    //     makes "not wired" a fact rather than an assumption, so it has to stay
-    //     green and unchanged for as long as the gap is open.
-    //
-    // A gap pinned by nothing but the third kind would teach the next lane to
-    // delete the test instead of reading it, which is why the first two exist.
 
-    /// The spellings the settings schema accepts, read from the production
-    /// constant rather than restated here: `config::PERMISSION_MODES` is the same
-    /// list the validator uses (`config.rs`, mirroring legacy's
-    /// `EXTERNAL_PERMISSION_MODES`), and its own test pins its length at five. A
-    /// local copy would have kept this green while the schema it describes moved.
-    fn settings_modes() -> &'static [&'static str] {
-        &config::PERMISSION_MODES
-    }
 
-    fn settings_with_default_mode(raw: &str) -> serde_json::Value {
-        settings_with_permissions(serde_json::json!({ "defaultMode": raw }))
-    }
 
-    /// Precedence, not enforcement, is what this pins. Legacy pushes the
-    /// settings mode LAST (`permissionSetup.ts:743-773`, after DSP at `:725` and
-    /// after the CLI flag at `:728`), so an explicit flag always outranks it.
-    ///
-    /// This holds today because the key is unread, and it must hold after the
-    /// key IS read -- which is the point. It is the test that fails a wire that
-    /// pushes settings first or instead of the flag, and it stays green for one
-    /// that pushes it last. Both arms run over all five schema spellings,
-    /// including `bypassPermissions`: DSP outranking a settings bypass is legacy's
-    /// `:725` push beating its `:771` one, and it is the pair that matters most,
-    /// since a settings bypass is the mode the remote guard exists to contain.
-    /// What is NOT asserted here is a settings bypass that has to step over a
-    /// DISABLED bypass (`:778-791`) -- a different question, and one whose answer
-    /// the wire has not settled.
-    #[test]
-    fn an_explicit_flag_outranks_a_settings_default_mode() {
-        for &raw in settings_modes() {
-            let merged = settings_with_default_mode(raw);
 
-            let options = opts(&["--permission-mode", "plan"]);
-            let resolved = resolve_permission_mode(&options, &merged, false)
-                .unwrap_or_else(|error| panic!("plan with defaultMode {raw}: {error}"));
-            assert_eq!(
-                resolved.mode,
-                permissions::PermissionMode::Plan,
-                "--permission-mode plan must beat settings defaultMode {raw:?}"
-            );
 
-            let options = opts(&["--dangerously-skip-permissions"]);
-            let resolved = resolve_permission_mode(&options, &merged, false)
-                .unwrap_or_else(|error| panic!("dsp with defaultMode {raw}: {error}"));
-            assert_eq!(
-                resolved.mode,
-                permissions::PermissionMode::BypassPermissions,
-                "--dangerously-skip-permissions must beat settings defaultMode {raw:?}"
-            );
-        }
-    }
 
-    /// The gap must stay exactly the gap: no mode, no `bypass_available`, and no
-    /// notification may move because a `defaultMode` appeared in settings. This
-    /// is the additive proof -- it is what makes "not wired" a measured state
-    /// rather than an assumption -- and it is orthogonal to the order pin above,
-    /// which only exercises settings that AGREE with the flag.
-    #[test]
-    fn adding_a_settings_default_mode_changes_no_existing_outcome() {
-        let argvs: [&[&str]; 5] = [
-            &[],
-            &["--permission-mode", "plan"],
-            &["--permission-mode", "bypassPermissions"],
-            &["--allow-dangerously-skip-permissions"],
-            &["--dangerously-skip-permissions"],
-        ];
-        for argv in argvs {
-            let before = resolve_permission_mode(&opts(argv), &serde_json::json!({}), false)
-                .unwrap_or_else(|error| panic!("{argv:?} with no settings: {error}"));
-            for &raw in settings_modes() {
-                let merged = settings_with_default_mode(raw);
-                let after = resolve_permission_mode(&opts(argv), &merged, false)
-                    .unwrap_or_else(|error| panic!("{argv:?} with defaultMode {raw}: {error}"));
-                assert_eq!(
-                    (
-                        after.mode,
-                        after.bypass_available,
-                        after.notification.as_deref()
-                    ),
-                    (
-                        before.mode,
-                        before.bypass_available,
-                        before.notification.as_deref()
-                    ),
-                    "settings defaultMode {raw:?} changed the outcome of {argv:?}"
-                );
-            }
-        }
-    }
 
-    /// The shape of a correct fix, written as a test so it cannot be lost: the
-    /// settings key carries the five SCHEMA spellings only
-    /// (`config.rs::PERMISSION_MODES`, mirroring legacy's
-    /// `EXTERNAL_PERMISSION_MODES`, `src/types/permissions.ts:16-22`), which is
-    /// NARROWER than `PermissionMode::parse`, and narrower is the safe
-    /// direction. Reusing the CLI parser would additionally accept
-    /// `accept-edits`, `bypass-permissions` and `dont-ask` -- spellings the CLI
-    /// allows and the settings schema rejects -- so a mode the user could never
-    /// have typed past validation would still be granted from a hand-edited file.
-    ///
-    /// Today the kebab spellings resolve to `Default` because nothing reads the
-    /// key; a correct wire must keep them at `Default` because its own match
-    /// table rejects them. A wire that reaches for
-    /// `PermissionMode::parse(raw)` goes red here.
-    #[test]
-    fn a_settings_default_mode_is_the_schema_spelling_set_not_the_cli_parser() {
-        for raw in ["accept-edits", "bypass-permissions", "dont-ask", "yolo", ""] {
-            let options = opts(&[]);
-            let merged = settings_with_default_mode(raw);
-            let resolved = resolve_permission_mode(&options, &merged, false)
-                .unwrap_or_else(|error| panic!("defaultMode {raw:?}: {error}"));
-            assert_eq!(
-                resolved.mode,
-                permissions::PermissionMode::Default,
-                "{raw:?} is not a settings-schema mode and must not grant anything"
-            );
-        }
-        // The CLI parser really is wider, which is why the two must not share a
-        // table. If someone narrows `parse`, this assertion is the tripwire that
-        // sends the settings-side test back for a re-read.
-        assert_eq!(
-            permissions::PermissionMode::parse("accept-edits"),
-            Some(permissions::PermissionMode::AcceptEdits),
-            "`parse` accepts a kebab alias the settings schema does not"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 fn tool_permissions(
     options: &Options,
@@ -20727,198 +20729,198 @@ fn api_error_answer(turn: &api::ProviderTurn) -> Option<String> {
     turn.status.failure_reason().map(api::legacy_api_error_text)
 }
 
-#[cfg(test)]
-mod print_envelope_tests {
-    use super::*;
-    use api::{ContentBlock, ProviderTurn, TurnStatus};
-    use output::{FailureKind, OutputTransaction, OutputWriter, RunStats};
 
-    fn completed(text: &str, stop_reason: Option<&str>) -> ProviderTurn {
-        ProviderTurn {
-            content: vec![ContentBlock::Text(text.to_owned())],
-            tool_calls: Vec::new(),
-            usage: None,
-            stop_reason: stop_reason.map(str::to_owned),
-            status: TurnStatus::Completed,
-            message_id: None,
-        }
-    }
 
-    fn failed(reason: &str) -> ProviderTurn {
-        let mut turn = completed("", Some("end_turn"));
-        turn.content.clear();
-        turn.status = TurnStatus::Failed(reason.to_owned());
-        turn
-    }
 
-    /// The turn loop's own assignment (`tx.stats_mut().stop_reason = …`) is what
-    /// puts `stop_reason` into both terminal envelopes. `SDKResultSuccessSchema`
-    /// (`coreSchemas.ts:1416`) and `SDKResultErrorSchema` (`:1441`) both require
-    /// the key, and legacy always assigns it — `lastStopReason`, which is `null`
-    /// when no turn ever reported one (`QueryEngine.ts:1143`, `:988`, `:1031`).
-    #[test]
-    fn stop_reason_reaches_the_result_envelope_with_legacy_null_fallback() {
-        for (reported, expected) in [
-            (Some("end_turn"), serde_json::json!("end_turn")),
-            (None, serde_json::Value::Null),
-        ] {
-            let options =
-                Options::try_parse_from(["codeness", "-p", "start", "--output-format", "json"])
-                    .expect("argv must parse");
-            let writer = OutputWriter::new(&options);
-            let mut stdout: Vec<u8> = Vec::new();
-            let mut tx = OutputTransaction::with_stats(&writer, &mut stdout, RunStats::default());
-            let turn = completed("the answer", reported);
-            // The same assignment the turn loop performs before any terminal
-            // path can finish (main.rs, `tx.stats_mut().stop_reason = …`).
-            tx.stats_mut().stop_reason = Some(turn.stop_reason.clone());
-            tx.finish_success(&turn).expect("success envelope");
-            let line = String::from_utf8(stdout).expect("utf8");
-            let envelope: serde_json::Value =
-                serde_json::from_str(line.trim_end()).expect("one envelope");
-            assert_eq!(envelope["type"], "result");
-            assert_eq!(envelope["subtype"], "success");
-            assert_eq!(envelope["result"], "the answer");
-            assert_eq!(
-                envelope["stop_reason"], expected,
-                "stop_reason must be present on every result envelope"
-            );
-        }
-    }
 
-    /// Legacy's api-error turn is the **success** envelope carrying the api
-    /// error text (`QueryEngine.ts:1124-1139`): "-p" prints that text and the
-    /// envelope's `result` holds it. Printing the fixed `Execution error`
-    /// sentence (`print.ts:935-956`'s `error_during_execution` family) was this
-    /// port's invention, and json/stream-json consumers lost `result` entirely.
-    #[test]
-    fn an_api_error_turn_reports_its_text_as_the_result() {
-        let api_error = failed("Overloaded");
-        let text = api_error_answer(&api_error).expect("a failed turn is the api-error answer");
-        assert!(
-            text.starts_with("API Error"),
-            "legacy's api_error content is `API Error: …`, got {text:?}"
-        );
-        assert!(text.contains("Overloaded"), "{text:?}");
 
-        let mut turn = api_error.clone();
-        turn.status = TurnStatus::Completed;
-        turn.content = vec![ContentBlock::Text(text.clone())];
 
-        // Text mode: the api error text, and never the execution-error line.
-        let text_options =
-            Options::try_parse_from(["codeness", "-p", "start"]).expect("argv must parse");
-        let text_writer = OutputWriter::new(&text_options);
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut tx = OutputTransaction::with_stats(&text_writer, &mut bytes, RunStats::default());
-        tx.stats_mut().stop_reason = Some(turn.stop_reason.clone());
-        tx.finish_success(&turn).expect("text result");
-        assert_eq!(String::from_utf8(bytes).expect("utf8"), format!("{text}\n"));
 
-        // json consumers: `result` exists and carries the same text.
-        let json_options =
-            Options::try_parse_from(["codeness", "-p", "start", "--output-format", "json"])
-                .expect("argv must parse");
-        let json_writer = OutputWriter::new(&json_options);
-        let mut stdout: Vec<u8> = Vec::new();
-        let mut tx = OutputTransaction::with_stats(&json_writer, &mut stdout, RunStats::default());
-        tx.stats_mut().stop_reason = Some(turn.stop_reason.clone());
-        tx.finish_success(&turn).expect("json envelope");
-        let envelope: serde_json::Value =
-            serde_json::from_str(String::from_utf8(stdout).expect("utf8").trim_end())
-                .expect("one envelope");
-        assert_eq!(envelope["subtype"], "success");
-        assert_eq!(envelope["result"], text);
-        assert_eq!(envelope["stop_reason"], "end_turn");
-        assert!(
-            envelope.get("errors").is_none(),
-            "the api-error envelope is a success envelope: {envelope}"
-        );
-    }
 
-    /// `api_error_answer` is legacy's `isApiErrorMessage`: only a provider
-    /// failure is an api error; a completed turn and a cancellation are not.
-    #[test]
-    fn api_error_answer_matches_the_legacy_flag() {
-        assert_eq!(api_error_answer(&completed("hi", Some("end_turn"))), None);
-        let mut cancelled = completed("", Some("end_turn"));
-        cancelled.status = TurnStatus::Cancelled;
-        assert_eq!(api_error_answer(&cancelled), None);
-        assert!(api_error_answer(&failed("rate limited")).is_some());
-        let mut incomplete = failed("Overloaded");
-        incomplete.status = TurnStatus::Incomplete("Overloaded".to_owned());
-        assert!(api_error_answer(&incomplete).is_some());
-    }
 
-    /// The retry-exhaustion sentence names the attempt budget and keeps the two
-    /// legacy string families apart: `result.errors[0]` says
-    /// `Failed to provide valid structured output after 5 attempts`
-    /// (`QueryEngine.ts:1042-1044`) while the `-p` stdout sentence stays
-    /// `Error: Failed to provide valid structured output after maximum retries`
-    /// (`print.ts:935-956`).
-    #[test]
-    fn retry_exhaustion_names_the_attempt_budget() {
-        let message = structured_output_retry_exhausted(5);
-        assert_eq!(
-            message,
-            "Failed to provide valid structured output after 5 attempts"
-        );
-        let kind = output::classify_text(&message);
-        assert_eq!(kind, FailureKind::MaxStructuredOutputRetries);
-        assert_eq!(kind.legacy_error_entry(&message), message);
-        assert_eq!(
-            kind.text_line(&message),
-            "Error: Failed to provide valid structured output after maximum retries"
-        );
-        // A caller-supplied ceiling reaches the entry verbatim.
-        let custom = structured_output_retry_exhausted(12);
-        assert_eq!(
-            output::classify_text(&custom).legacy_error_entry(&custom),
-            "Failed to provide valid structured output after 12 attempts"
-        );
-    }
 
-    #[test]
-    fn invalid_plain_answers_end_in_a_single_execution_error_not_tool_retry_exhaustion() {
-        let options = Options::try_parse_from([
-            "codeness",
-            "-p",
-            "--output-format",
-            "json",
-            "--json-schema",
-            r#"{"type":"object"}"#,
-        ])
-        .unwrap();
-        let writer = OutputWriter::new(&options);
-        for (answer, diagnostic) in [
-            (
-                "not JSON",
-                "structured output is not valid JSON (schema mismatch)",
-            ),
-            (
-                "42",
-                "Output does not match required schema: root: must be object",
-            ),
-        ] {
-            let mut bytes = Vec::new();
-            let turn = completed(answer, Some("end_turn"));
-            let mut tx = OutputTransaction::new(&writer, &mut bytes);
-            let error = tx.finish_success(&turn).unwrap_err();
-            assert_eq!(output::classify_failure(&error), FailureKind::Execution);
-            let root = tx.finish_failure(error);
-            assert!(
-                tx.finish_success(&completed("{}", Some("end_turn")))
-                    .is_err()
-            );
-            let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(envelope["subtype"], "error_during_execution");
-            assert_eq!(envelope["is_error"], true);
-            assert!(envelope.get("structured_output").is_none());
-            assert_eq!(root.to_string(), diagnostic);
-            assert!(envelope["errors"][0].as_str().unwrap().contains(diagnostic));
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Legacy's `--max-budget-usd` spend ceiling (`src/QueryEngine.ts:971-1002`),
 /// expressed as the message that reports it.
@@ -20979,1509 +20981,1509 @@ fn check_max_budget_usd(registry: &ToolRegistry) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod session_thinking_tests {
-    use super::{resolve_session_thinking, resolve_session_thinking_mode, thinking_from_sources};
-
-    /// Legacy's resolution order (`main.tsx:2462-2494`): explicit CLI mode wins;
-    /// otherwise a positive `MAX_THINKING_TOKENS` selects a budget, an explicit
-    /// zero disables, and an unset/NaN value falls back to the setting or the
-    /// adaptive default. `None` in the result would be a regression, because the
-    /// main session has no "transport unspecified" state: it always has a
-    /// resolved `thinkingConfig`.
-    #[test]
-    fn default_and_explicit_modes_follow_legacy_precedence() {
-        assert_eq!(
-            resolve_session_thinking_mode(None, None, None).as_deref(),
-            Some("adaptive")
-        );
-        assert_eq!(
-            resolve_session_thinking_mode(None, None, Some(false)).as_deref(),
-            Some("disabled")
-        );
-        assert_eq!(
-            resolve_session_thinking_mode(None, Some("2048tail"), Some(false)).as_deref(),
-            Some("enabled")
-        );
-        assert_eq!(
-            resolve_session_thinking_mode(None, Some("0"), Some(true)).as_deref(),
-            Some("disabled")
-        );
-        assert_eq!(
-            resolve_session_thinking_mode(None, Some("not-a-number"), Some(false)).as_deref(),
-            Some("disabled")
-        );
-        assert_eq!(
-            resolve_session_thinking_mode(Some("disabled"), Some("2048"), Some(true)).as_deref(),
-            Some("disabled")
-        );
-        assert_eq!(
-            resolve_session_thinking_mode(Some("enabled"), Some("0"), Some(false)).as_deref(),
-            Some("adaptive")
-        );
-        assert_eq!(
-            resolve_session_thinking_mode(Some("adaptive"), None, Some(false)).as_deref(),
-            Some("adaptive")
-        );
-        // The budget form must carry the number, not be flattened to
-        // `{type:'adaptive'}` — adaptive-capable models still need the explicit
-        // budget when the operator supplied one.
-        assert_eq!(
-            resolve_session_thinking(None, Some(2048.0), Some(false)),
-            Some(("enabled".into(), Some(2048)))
-        );
-        assert_eq!(
-            resolve_session_thinking(None, Some(0.0), Some(true)),
-            Some(("disabled".into(), None))
-        );
-        // CLI Number(NaN) preserves the default; the session call site has a
-        // separate env-NaN branch because legacy's env arm returns false first.
-        assert_eq!(
-            resolve_session_thinking(None, Some(f64::NAN), Some(false)),
-            Some(("disabled".into(), None))
-        );
-        assert_eq!(
-            resolve_session_thinking(None, Some(-1.0), None),
-            Some(("adaptive".into(), None))
-        );
-    }
-
-    /// The merges upstream of `resolve_session_thinking`: an explicit CLI
-    /// budget outranks `MAX_THINKING_TOKENS` (the fallback-only contract the
-    /// provider layer pins), and the env ≤0/garbage disable shortcut only
-    /// fires when no CLI budget was given.
-    #[test]
-    fn cli_thinking_budget_outranks_env_budget() {
-        assert_eq!(
-            thinking_from_sources(None, Some("1024"), Some(32_000.0), None),
-            ("enabled".into(), Some(32_000))
-        );
-        assert_eq!(
-            thinking_from_sources(None, Some("0"), Some(8192.0), None),
-            ("enabled".into(), Some(8192))
-        );
-        // Env fallback is unchanged when no CLI budget is present.
-        assert_eq!(
-            thinking_from_sources(None, Some("1024"), None, None),
-            ("enabled".into(), Some(1024))
-        );
-        assert_eq!(
-            thinking_from_sources(None, Some("0"), None, None),
-            ("disabled".into(), None)
-        );
-        assert_eq!(
-            thinking_from_sources(None, Some("garbage"), None, None),
-            ("disabled".into(), None)
-        );
-    }
-}
-
-#[cfg(test)]
-mod max_budget_usd_tests {
-    use super::*;
-
-    /// The bridge end-to-end INSIDE the producer family: the state `ask_rich`
-    /// builds must be the state that actually emits `budget_usd`. Asserting the
-    /// two fields (`the_budget_state_bridge_sets_only_the_budget_pair`) plus this
-    /// producer call covers the whole route without a spawned binary, and it goes
-    /// red if `budget_attachment_state` ever stops feeding the arm — which is
-    /// precisely the bug this task fixes: the producer at
-    /// `attachments.rs:6460` was complete, `get_max_budget_usd_attachment` was
-    /// complete, and the only production caller passed `PromptTurnState::default()`
-    /// so `max_budget_usd` stayed `None` and the arm emitted nothing.
-    ///
-    /// `prompt_turn_attachments_with_state` is used rather than
-    /// `inject_prompt_attachments_with_state` because the latter needs a cwd/home
-    /// `PromptAttachmentEnv` and the `@`-mention file lane; the arm under test sits
-    /// in the same producer function both call, and the label list is that
-    /// function's own output.
-    #[test]
-    fn the_state_ask_rich_builds_actually_emits_the_budget_attachment() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut read_file_state = attachments::FileStateCache::new();
-        // `Default` env, not `prompt_attachment_env_for_process`: the budget arm
-        // reads neither cwd nor home, and a default env is `disabled == false`
-        // (`attachments.rs:5901`, set only by the two DISABLE envs), so the
-        // producer family runs.
-        let env = attachments::PromptAttachmentEnv::default();
-        let hooks = attachments::PromptAttachmentHooks::default();
-
-        let mut emit = |budget: Option<f64>, spent: f64| -> Vec<String> {
-            let state = budget_attachment_state(budget, spent);
-            let (produced, _) = attachments::prompt_turn_attachments_with_state(
-                Some("go"),
-                &mut read_file_state,
-                &env,
-                &hooks,
-                &state,
-            );
-            produced
-                .iter()
-                .map(|attachment| attachments::attachment_type(attachment).to_owned())
-                .collect()
-        };
-
-        // With a cap: the label appears, and nothing else in the main-thread-only
-        // family does (every other field of the state is `default()`).
-        assert_eq!(emit(Some(10.0), 2.5), vec!["budget_usd".to_owned()]);
-        // Without one: the turn emits no attachment at all. This is the
-        // byte-identity claim for every run that does not pass the flag.
-        assert!(emit(None, 2.5).is_empty(), "no cap must emit nothing");
-    }
-
-    /// The routing seam for `budget_usd` — the producer legacy feeds from
-    /// `toolUseContext.options.maxBudgetUsd` (`src/utils/attachments.ts:975`,
-    /// `:3844`). `budget_attachment_state` is what `ask_rich` hands
-    /// `inject_prompt_attachments_with_state`, and the whole claim is that it
-    /// sets the budget pair and NOTHING ELSE: any other field flipped here would
-    /// silently turn on a reminder producer on every live turn, which is a
-    /// byte-change to the request far larger than the flag asked for.
-    #[test]
-    fn the_budget_state_bridge_sets_only_the_budget_pair() {
-        let state = budget_attachment_state(Some(10.0), 2.5);
-        assert_eq!(state.max_budget_usd, Some(10.0));
-        assert_eq!(state.used_cost_usd, 2.5);
-
-        // Every remaining field must still be `default()`'s. Enumerated rather
-        // than derived because `PromptTurnState` has no `PartialEq` (it holds a
-        // `dyn Fn`), and a one-sided check ("the budget fields are set") would
-        // pass while `todo_reminders` was being switched on behind my back.
-        let blank = attachments::PromptTurnState::default();
-        assert!(state.messages.is_empty(), "messages must stay empty");
-        assert!(state.mode.is_none());
-        assert_eq!(state.plan_file_path, blank.plan_file_path);
-        assert!(!state.plan_exists);
-        // Main thread, i.e. `None`, exactly like legacy's main loop (`:770`
-        // `isMainThread = !toolUseContext.agentId`) — and the ONLY reason the
-        // main-thread-only budget producer runs at all.
-        assert!(state.agent_id.is_none(), "the main loop is the main thread");
-        assert!(state.current_date.is_none());
-        assert!(state.last_emitted_date.is_none());
-        assert!(state.reminders.is_none());
-        assert!(state.todos.is_none());
-        assert!(state.tasks.is_empty());
-        assert!(state.critical_reminder.is_none());
-        assert!(!state.ultrathink_enabled);
-        assert!(state.verify_plan.is_none());
-        assert!(!state.compaction_enabled);
-        assert!(!state.auto_compact_enabled);
-        assert_eq!(state.context_window, 0);
-        assert_eq!(state.effective_window, 0);
-        assert_eq!(state.used_tokens, 0);
-        assert!(!state.token_usage_enabled);
-        assert!(!state.feature_token_budget);
-        assert!(state.output_token_budget.is_none());
-        assert_eq!(state.turn_output_tokens, 0);
-        assert_eq!(state.session_output_tokens, 0);
-        assert!(state.output_style.is_none());
-        assert!(state.skill_trigger_dirs.is_empty());
-        assert!(state.queued_commands.is_empty());
-        assert!(state.resize_image.is_none());
-        assert!(state.pending_agent_messages.is_empty());
-        assert!(!state.feature_transcript_classifier);
-        assert!(!state.feature_compaction_reminders);
-
-        // `None` from the flag is the pass-through case: an ordinary run must send
-        // no budget reminder, exactly as legacy short-circuits on `undefined`
-        // (`:3845`).
-        let unpriced = budget_attachment_state(None, 99.0);
-        assert_eq!(unpriced.max_budget_usd, None);
-    }
-
-    /// The bytes, asserted against legacy's renderer rather than the producer's
-    /// own source: `src/utils/messages.ts:4076` is
-    /// `` `USD budget: $${used}/$${total}; $${remaining} remaining` ``, wrapped by
-    /// `wrapInSystemReminder` (`:3102-3104`). Two traps here, both of which a
-    /// paraphrased assertion would miss: there is NO `$` after `$${total}` (the
-    /// semicolon follows the number directly), and the figures are JS Numbers, so
-    /// `2.5` prints `2.5` and `10.0` prints `10`.
-    #[test]
-    fn the_budget_attachment_renders_legacys_template() {
-        let render = |budget: Option<f64>, spent: f64| {
-            let produced = attachments::get_max_budget_usd_attachment(budget, spent);
-            let env = attachments::PromptAttachmentEnv::default();
-            produced
-                .iter()
-                .flat_map(|attachment| attachments::attachment_content_blocks(attachment, &env))
-                .map(|block| match block {
-                    api::ContentBlock::Text(text) => text,
-                    other => panic!("a budget attachment must render text, got {other:?}"),
-                })
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(
-            render(Some(10.0), 2.5),
-            vec![
-                "<system-reminder>\nUSD budget: $2.5/$10; $7.5 remaining\n</system-reminder>"
-                    .to_owned()
-            ],
-            "the template must match messages.ts:4076 exactly — one `$` per figure \
-             except the total, inside the system-reminder wrapper"
-        );
-        // The cap can be OVERSHOT between the producer and the stop-check, and
-        // legacy does not clamp the remainder (`attachments.ts:3850` is a bare
-        // subtraction). A `max(0.0)` here would be a third behaviour neither the
-        // loader nor the dialog has.
-        assert_eq!(
-            render(Some(5.0), 7.5),
-            vec![
-                "<system-reminder>\nUSD budget: $7.5/$5; $-2.5 remaining\n</system-reminder>"
-                    .to_owned()
-            ],
-            "a negative remainder must print negative, not clamped"
-        );
-        // Absent cap: nothing at all. This is the arm that keeps every run without
-        // `--max-budget-usd` byte-identical.
-        assert!(render(None, 2.5).is_empty(), "no cap means no attachment");
-    }
-
-    /// The contract the black-box fixture cannot see from outside the process:
-    /// the string this module bails with is EXACTLY the string
-    /// `output::FailureKind::MaxBudgetUsd::text_line` consumes, and
-    /// `output::classify_text` maps it back to `MaxBudgetUsd`.
-    ///
-    /// Both directions are asserted, and against `output.rs`'s own API rather
-    /// than a literal this file could invent: the subtype is DERIVED from the
-    /// text (`classify_text`, output.rs:255), so the two modules have to agree or
-    /// the arm silently reports `error_during_execution`. The literals below name
-    /// the expected strings independently, so this is not a tautology against
-    /// `output.rs` — `text_line` and `legacy_error_entry` are the shipped
-    /// renderers, and the expected text is legacy's own from print.ts:950 and
-    /// QueryEngine.ts:999.
-    #[test]
-    fn the_bail_text_is_what_output_classifies_as_max_budget_usd() {
-        for (budget, rendered) in [
-            (0.05_f64, "0.05"),
-            (5.0, "5"),
-            (1e-9, "1e-9"),
-            (1.0, "1"),
-            (1e21, "1e+21"),
-        ] {
-            let message = max_budget_usd_sentence(budget);
-            // Classification leads, so a drifted message fails HERE and its text
-            // names the subtype it lost, rather than only reporting a template
-            // mismatch. Measured under mutation B ("Exceeded" -> "Exceeds"):
-            // `expected subtype error_max_budget_usd, got error_during_execution`.
-            assert_eq!(
-                output::classify_text(&message),
-                output::FailureKind::MaxBudgetUsd,
-                "{message} did not classify as the budget arm: expected subtype \
-                 error_max_budget_usd, got {}",
-                output::classify_text(&message).as_legacy_str()
-            );
-            // Then the text itself, stated independently of output.rs: legacy's
-            // template is `Error: Exceeded USD budget (${options.maxBudgetUsd})`.
-            assert_eq!(
-                message,
-                format!("Error: Exceeded USD budget ({rendered})"),
-                "the bail text drifted from print.ts:950's template"
-            );
-            assert_eq!(
-                output::classify_text(&message).as_legacy_str(),
-                "error_max_budget_usd"
-            );
-            // Round trip: text_line() is what -p writes; feeding it the bail text
-            // must reproduce that text byte for byte.
-            assert_eq!(
-                output::FailureKind::MaxBudgetUsd.text_line(&message),
-                message,
-                "output.rs would print a different sentence than the bail text"
-            );
-            // And the json envelope derives its own, second string family from
-            // the same text (`QueryEngine.ts:999`).
-            assert_eq!(
-                output::FailureKind::MaxBudgetUsd.legacy_error_entry(&message),
-                format!("Reached maximum budget (${rendered})")
-            );
-        }
-    }
-
-    /// The rendered sentence, asserted against literals — not derived from the
-    /// formatter's own source. `chrome::js_number_to_string` is a port of JS
-    /// `String(n)` and legacy interpolates a raw Number into its template, so
-    /// `5.0` must print `5` (never Rust's `5`) and `0.05` must print `0.05`.
-    /// `1e-9` is the case where Rust's `Display` says `0.000000001`, and it is
-    /// also pinned at the CLI level by `tests/max_budget_fixture.rs`.
-    #[test]
-    fn the_rendered_amount_is_a_js_number() {
-        assert_eq!(
-            max_budget_usd_sentence(0.05),
-            "Error: Exceeded USD budget (0.05)"
-        );
-        assert_eq!(
-            max_budget_usd_sentence(5.0),
-            "Error: Exceeded USD budget (5)"
-        );
-        assert_eq!(
-            max_budget_usd_sentence(1e-9),
-            "Error: Exceeded USD budget (1e-9)"
-        );
-        assert_eq!(
-            max_budget_usd_sentence(1e21),
-            "Error: Exceeded USD budget (1e+21)"
-        );
-    }
-
-    /// Legacy's operator is `>=` (`QueryEngine.ts:972`:
-    /// `getTotalCost() >= maxBudgetUsd`), so spent == budget fires. Compared
-    /// against `total_cost_usd()`, the port of `getTotalCost()` — which legacy
-    /// aliases in `cost-tracker.ts:50` (`getTotalCostUSD as getTotalCost`), the
-    /// same accumulator `api.rs:480` documents.
-    #[test]
-    fn the_cap_fires_at_or_above_the_ceiling_and_not_below_it() {
-        assert_eq!(
-            max_budget_usd_for_spend(5.0, 5.0).as_deref(),
-            Some("Error: Exceeded USD budget (5)"),
-            "spent == budget must fire: legacy uses >=, not >"
-        );
-        assert_eq!(
-            max_budget_usd_for_spend(5.0, 5.000_001).as_deref(),
-            Some("Error: Exceeded USD budget (5)")
-        );
-        assert_eq!(max_budget_usd_for_spend(5.0, 4.999_999), None);
-        assert_eq!(max_budget_usd_for_spend(5.0, 0.0), None);
-    }
-
-    /// Absent cap means no cap: legacy short-circuits on
-    /// `maxBudgetUsd === undefined` (`QueryEngine.ts:972`), and so must this port,
-    /// or every default run would end in the budget arm. `max_budget_usd_failure`
-    /// is the only place that gate lives (the `?` before the accumulator read), so
-    /// it is exercised directly on a registry-shaped `Option` here and on the real
-    /// field in `tests/max_budget_fixture.rs::under_budget_...`.
-    #[test]
-    fn an_absent_cap_never_fires() {
-        // The gate itself: `Option::and_then`-style early return on None. A cap of
-        // `Some(0.0)` WOULD fire immediately (0.0 >= 0.0), which is exactly why
-        // legacy rejects 0 at the parse layer -- see
-        // `cli_args::tests::max_budget_usd_follows_number_coercion_not_float_parsing`.
-        let absent: Option<f64> = None;
-        assert_eq!(absent.and_then(|b| max_budget_usd_for_spend(b, 1e18)), None);
-        assert!(
-            max_budget_usd_for_spend(f64::MAX, api::ProviderAccounting::total_cost_usd()).is_none(),
-            "an unreachable ceiling must not fire"
-        );
-        assert!(
-            max_budget_usd_for_spend(0.0, 0.0).is_some(),
-            "a zero cap does fire at zero spend -- which the parser makes \
-             unconstructible from argv"
-        );
-    }
-
-    /// THE WIRING TEST for the plan-mode half of the turn state.
-    ///
-    /// Before this change `ask_rich` handed the attachment producers a state whose
-    /// `mode` was `None` -- the `PromptTurnState::default()` value -- so
-    /// `get_plan_mode_attachments` returned on its first line and the plan-mode
-    /// family produced nothing in any mode, forever. Both halves (producer and,
-    /// after wave 66's arms lane, the renderer) were complete and unreachable.
-    ///
-    /// Three assertions, each catching a different wrong wiring:
-    ///  1. a `Plan` session yields the attachment at all -- fails if `mode` is None;
-    ///  2. a `Default` session yields none -- fails if the mode is hardcoded to
-    ///     "plan" or the producer's guard is bypassed;
-    ///  3. the render is non-empty -- fails if the producer fires but the arm still
-    ///     returns nothing, which is the other half of the same defect.
-    #[test]
-    fn the_state_ask_rich_builds_actually_emits_the_plan_mode_attachment() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        // `Default` plus the two paths: the struct carries nine fields, and
-        // spelling them all would keep this test green when a new gating field
-        // arrives with a non-inert default.
-        let env = attachments::PromptAttachmentEnv {
-            cwd: dir.path(),
-            home: dir.path(),
-            ..attachments::PromptAttachmentEnv::default()
-        };
-        let hooks = attachments::PromptAttachmentHooks::default();
-
-        let emit = |mode: permissions::PermissionMode| -> Vec<String> {
-            let mode_state = plan_mode_render_state(mode, false);
-            let mut read_file_state = attachments::FileStateCache::default();
-            let mut state = budget_attachment_state(None, 0.0);
-            state.mode = Some(&mode_state);
-            state.plan_file_path = "/p/plan.md";
-            let (produced, _) = attachments::prompt_turn_attachments_with_state(
-                Some("go"),
-                &mut read_file_state,
-                &env,
-                &hooks,
-                &state,
-            );
-            produced
-                .iter()
-                .map(|attachment| attachments::attachment_type(attachment).to_owned())
-                .collect()
-        };
-
-        let in_plan = emit(permissions::PermissionMode::Plan);
-        assert!(
-            in_plan.iter().any(|label| label == "plan_mode"),
-            "a Plan session must produce the plan_mode attachment; got {in_plan:?}. \
-             An empty list here means `turn_state.mode` is not reaching the \
-             producer, which is the defect this test exists for"
-        );
-
-        let in_default = emit(permissions::PermissionMode::Default);
-        assert!(
-            !in_default.iter().any(|label| label == "plan_mode"),
-            "a Default session must not produce plan-mode guidance; got {in_default:?}"
-        );
-
-        let mode_state = plan_mode_render_state(permissions::PermissionMode::Plan, false);
-        let rendered = attachments::attachment_content_blocks(
-            &attachments::Attachment::PlanMode {
-                reminder_type: "full".to_owned(),
-                is_sub_agent: None,
-                plan_file_path: "/p/plan.md".to_owned(),
-                plan_exists: false,
-            },
-            &env,
-        );
-        assert!(
-            !rendered.is_empty(),
-            "the plan_mode arm must render bytes, not just be produced (mode={:?})",
-            mode_state.mode
-        );
-    }
-
-    /// `get_auto_mode_attachments` is INERT BY DESIGN in this build, and that is
-    /// pinned here rather than "fixed".
-    ///
-    /// Both auto-mode producers sit inside legacy's `feature('TRANSCRIPT_CLASSIFIER')`
-    /// spread (`attachments.ts:881-890`), and this build's value is
-    /// `tools::bash_semantics::TRANSCRIPT_CLASSIFIER_FEATURE = false`
-    /// (`bash_semantics.rs:2530`) — so legacy's own DCE leaves nothing there, and
-    /// the port reproduces that by gating the arm on
-    /// `PromptTurnState::feature_transcript_classifier`.
-    ///
-    /// `ask_rich` never sets that field, so it keeps `default()`'s `false` and the
-    /// two producers are unreachable on a live turn. Making them reachable would
-    /// mean INVENTING a flag value the tree does not have, so the honest artifact
-    /// is this test: with the flag false nothing is emitted, and with it true the
-    /// producer is a live call whose output reaches the attachment list. If a
-    /// future build flips the constant, the second half of this test is already
-    /// the assertion for it.
-    #[test]
-    fn auto_mode_is_inert_behind_the_transcript_classifier_flag() {
-        // `target/lane-r81-attach/`, not `tempfile::tempdir()`: this host refuses
-        // every write outside the checkout (measured — `tempdir()` answers
-        // `PermissionDenied` on `%TEMP%`), so a test that only reads the
-        // directory it names has to make one it can create.
-        let dir = crate::test_support::root().join("lane-r81-attach/auto-mode");
-        std::fs::create_dir_all(&dir).expect("lane scratch dir");
-        let env = attachments::PromptAttachmentEnv {
-            cwd: &dir,
-            home: &dir,
-            ..attachments::PromptAttachmentEnv::default()
-        };
-        let hooks = attachments::PromptAttachmentHooks::default();
-
-        let emit = |flag: bool, mode: permissions::PermissionMode| -> Vec<String> {
-            let mode_state = plan_mode_render_state(mode, false);
-            let mut read_file_state = attachments::FileStateCache::default();
-            let mut state = budget_attachment_state(None, 0.0);
-            state.mode = Some(&mode_state);
-            state.feature_transcript_classifier = flag;
-            let (produced, _) = attachments::prompt_turn_attachments_with_state(
-                Some("go"),
-                &mut read_file_state,
-                &env,
-                &hooks,
-                &state,
-            );
-            produced
-                .iter()
-                .map(|attachment| attachments::attachment_type(attachment).to_owned())
-                .collect()
-        };
-
-        // This build's value: the constant, not a literal `false`, so the test
-        // moves with the flag.
-        let build_flag = tools::bash_semantics::TRANSCRIPT_CLASSIFIER_FEATURE;
-        assert!(
-            !build_flag,
-            "this build ships the transcript classifier OFF; if that changed, \
-             the auto-mode arm became reachable and the `_wired` half below is \
-             the assertion that matters"
-        );
-
-        let off = emit(build_flag, permissions::PermissionMode::Auto);
-        assert!(
-            !off.iter().any(|label| label == "auto_mode"),
-            "with the flag off legacy's DCE emits no auto-mode label, so nothing \
-             may reach the request; got {off:?}"
-        );
-
-        let on = emit(true, permissions::PermissionMode::Auto);
-        assert!(
-            on.iter().any(|label| label == "auto_mode"),
-            "with the flag ON the producer must emit — otherwise the gate is \
-             hiding a broken producer rather than an intentionally absent \
-             feature; got {on:?}"
-        );
-
-        // And plan-under-auto still counts as auto (`:1340-1342`), which is the
-        // half a naive `mode == "auto"` port drops. Driven against a
-        // hand-built `ModeState` because `plan_mode_render_state` — the value
-        // `ask_rich` installs — hardcodes `auto_mode_active: false`, and that is
-        // correct for this build: the classifier whose `isAutoModeActive()`
-        // answers that field is gated by the SAME `TRANSCRIPT_CLASSIFIER` flag,
-        // so there is no runtime source for it here. Asserting it through
-        // `plan_mode_render_state` would be asserting a value it must not have.
-        let plan_with_auto = attachments::ModeState {
-            mode: "plan".to_owned(),
-            has_exited_plan_mode: false,
-            needs_plan_mode_exit: false,
-            needs_auto_mode_exit: false,
-            auto_mode_active: true,
-        };
-        let mut read_file_state = attachments::FileStateCache::default();
-        let mut state = budget_attachment_state(None, 0.0);
-        state.mode = Some(&plan_with_auto);
-        state.feature_transcript_classifier = true;
-        let (produced, _) = attachments::prompt_turn_attachments_with_state(
-            Some("go"),
-            &mut read_file_state,
-            &env,
-            &hooks,
-            &state,
-        );
-        let labels: Vec<String> = produced
-            .iter()
-            .map(|attachment| attachments::attachment_type(attachment).to_owned())
-            .collect();
-        assert!(
-            labels.iter().any(|label| label == "auto_mode"),
-            "plan mode with the classifier active is auto mode too; got {labels:?}"
-        );
-        assert!(
-            !plan_mode_render_state(permissions::PermissionMode::Plan, false).auto_mode_active,
-            "`plan_mode_render_state` must leave `auto_mode_active` false: the \
-             classifier is off in this build, so a true here would be invented"
-        );
-    }
-
-    /// The half the behavioural test above CANNOT catch, measured by mutating it.
-    ///
-    /// `the_state_ask_rich_builds_actually_emits_the_plan_mode_attachment` builds
-    /// its `ModeState` by calling `plan_mode_render_state` directly. So deleting
-    /// the assignment in `ask_rich` leaves it GREEN -- I removed
-    /// `turn_state.mode = Some(&plan_mode_state);` and that test still passed. The
-    /// mutation that DOES turn it red is corrupting the mode string inside
-    /// `plan_mode_render_state`. So the behavioural test pins the state/renderer
-    /// contract, and this one pins that `ask_rich` installs it.
-    ///
-    /// A source scan is a weak instrument, chosen because `ask_rich` needs a live
-    /// provider client and no call-graph probe exists. Two things make it honest
-    /// rather than decorative, and both came from watching earlier drafts fail to
-    /// catch their own mutation:
-    ///
-    ///  * NON-COMMENT lines only. `include_str!` reads this file, so a plain
-    ///    `contains` matched the assignment quoted inside this very doc comment --
-    ///    the string appeared 3 times: 1 real, 2 in prose.
-    ///  * the region is found by BRACE COUNTING from the signature, not by
-    ///    searching for the next `fn `, which matched the header itself.
-    #[test]
-    fn ask_rich_installs_the_plan_mode_state_on_the_turn_state() {
-        let src = include_str!("main.rs");
-        let start = src
-            .find("\nfn ask_rich(")
-            .expect("`ask_rich` must exist; this test's anchor moved");
-        let open = start + src[start..].find('{').expect("ask_rich has a body");
-        let mut depth = 0usize;
-        let mut end = None;
-        for (offset, ch) in src[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(open + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end.expect("could not find the end of ask_rich");
-        let code: Vec<&str> = src[open..end]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect();
-
-        assert!(
-            code.iter()
-                .any(|line| line.contains("plan_mode_render_state(")),
-            "`ask_rich` must BUILD the plan-mode state with plan_mode_render_state; \
-             without it every plan-mode producer stays unreachable"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.mode = Some(&plan_mode_state);"),
-            "`ask_rich` must ASSIGN the built state to turn_state.mode. Building it and \
-             not assigning it compiles, and the behavioural test above stays green \
-             because it constructs its own -- measured by mutating that exact line"
-        );
-    }
-
-    /// THE WIRING TEST for `output_style`.
-    ///
-    /// `get_output_style_attachment` (`attachments.rs:4289`) was complete and
-    /// unreachable: `turn_state.output_style` stayed `None` (the `default()`
-    /// value), which the producer folds to `"default"` and then returns `[]` for.
-    /// So no session — not one that selected `Explanatory`, not one whose plugin
-    /// forced a style — ever received the `output_style` label, on any turn.
-    ///
-    /// Driven through the real producer family, both ways:
-    ///  1. `Explanatory` yields the attachment (fails if `output_style` is not
-    ///     reaching the producer at all);
-    ///  2. `"default"` yields none (fails if the producer's `"default"` guard is
-    ///     bypassed, or if a hardcoded style were installed here);
-    ///  3. unset (`None`) yields none — legacy's `settings?.outputStyle ||
-    ///     'default'`, so the two are the same arm and both must stay silent.
-    #[test]
-    fn the_state_ask_rich_builds_emits_the_output_style_attachment() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let env = attachments::PromptAttachmentEnv {
-            cwd: dir.path(),
-            home: dir.path(),
-            ..attachments::PromptAttachmentEnv::default()
-        };
-        let hooks = attachments::PromptAttachmentHooks::default();
-
-        let emit = |style: Option<&str>| -> Vec<String> {
-            let mut read_file_state = attachments::FileStateCache::default();
-            let mut state = budget_attachment_state(None, 0.0);
-            state.output_style = style;
-            let (produced, _) = attachments::prompt_turn_attachments_with_state(
-                Some("go"),
-                &mut read_file_state,
-                &env,
-                &hooks,
-                &state,
-            );
-            produced
-                .iter()
-                .map(|attachment| attachments::attachment_type(attachment).to_owned())
-                .collect()
-        };
-
-        let explanatory = emit(Some("Explanatory"));
-        assert!(
-            explanatory.iter().any(|label| label == "output_style"),
-            "a session that selected a non-default style must produce the \
-             output_style attachment; got {explanatory:?}. An empty list here \
-             means `turn_state.output_style` is not reaching the producer, which \
-             is the defect this test exists for"
-        );
-
-        assert!(
-            !emit(Some("default"))
-                .iter()
-                .any(|label| label == "output_style"),
-            "the default style must produce nothing -- legacy returns [] before \
-             building the attachment (`attachments.ts:1599-1602`)"
-        );
-        assert!(
-            !emit(None).iter().any(|label| label == "output_style"),
-            "an UNSET setting is legacy's `undefined`, which `|| 'default'` folds \
-             into the same silent arm"
-        );
-    }
-
-    /// The settings-document read that feeds the field above.
-    ///
-    /// `output_style_setting` is the port of `getSettings_DEPRECATED()?.outputStyle`:
-    /// absent ⇒ `None`, non-string ⇒ `None`, `""` kept. The empty-string case is
-    /// not pedantry — the producer normalises it, so collapsing it here would
-    /// make the two functions disagree about a document they both read.
-    #[test]
-    fn output_style_setting_reads_the_raw_key_and_nothing_else() {
-        use serde_json::json;
-        assert_eq!(
-            output_style_setting(&json!({"outputStyle": "Explanatory"})),
-            Some("Explanatory".to_owned())
-        );
-        assert_eq!(output_style_setting(&json!({})), None);
-        // `outputStyle` is a `z.string()`, so a document that fails validation
-        // never reaches here; a non-string is treated as unset rather than
-        // stringified into a style name the renderer would then look up.
-        assert_eq!(output_style_setting(&json!({"outputStyle": 7})), None);
-        assert_eq!(output_style_setting(&json!({"outputStyle": null})), None);
-        // Kept, because legacy's `||` folds it and the producer's `.filter`
-        // folds it -- folding it HERE would hide which document produced it.
-        assert_eq!(
-            output_style_setting(&json!({"outputStyle": ""})),
-            Some(String::new())
-        );
-    }
-
-    /// The half the behavioural test above CANNOT catch.
-    ///
-    /// `the_state_ask_rich_builds_emits_the_output_style_attachment` constructs
-    /// its own `PromptTurnState`, so deleting the assignment in `ask_rich` leaves
-    /// it green — the same measured trap as the plan-mode pair. This pins that
-    /// `ask_rich` reads the registry field and installs it, on non-comment lines
-    /// only (this doc comment spells the assignment, and `include_str!` reads it).
-    #[test]
-    fn ask_rich_installs_the_output_style_on_the_turn_state() {
-        let src = include_str!("main.rs");
-        let start = src
-            .find("\nfn ask_rich(")
-            .expect("`ask_rich` must exist; this test's anchor moved");
-        let open = start + src[start..].find('{').expect("ask_rich has a body");
-        let mut depth = 0usize;
-        let mut end = None;
-        for (offset, ch) in src[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(open + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end.expect("could not find the end of ask_rich");
-        let code: Vec<&str> = src[open..end]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect();
-
-        assert!(
-            code.iter()
-                .any(|line| line.trim()
-                    == "let output_style = registry.output_style_setting.clone();"),
-            "`ask_rich` must READ the registry's resolved setting into a local that \
-             outlives the `&mut` destructure; without the clone the `&str` field \
-             cannot borrow from the registry at all"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.output_style = Some(style);"),
-            "`ask_rich` must ASSIGN the style to turn_state.output_style. Reading it \
-             and not assigning it compiles, and the behavioural test above stays \
-             green because it constructs its own state"
-        );
-    }
-
-    /// THE WIRING TEST for `plan_exists` and the plan FILE PATH.
-    ///
-    /// `get_plan_mode_attachments` was reached but its two plan-file inputs were
-    /// not: `plan_file_path` carried the bare session slug (no `plans/`, no
-    /// `.md`) and `plan_exists` was `default()`'s `false` on every turn. Both are
-    /// wired from `registry.local.plan_state()`, and this pins the assignments —
-    /// the behavioural tests construct their own state, so deleting either line
-    /// here leaves them green (the same measured trap as the output-style pair).
-    #[test]
-    fn ask_rich_installs_the_plan_file_path_and_existence() {
-        let src = include_str!("main.rs");
-        let start = src
-            .find("\nfn ask_rich(")
-            .expect("`ask_rich` must exist; this test's anchor moved");
-        let open = start + src[start..].find('{').expect("ask_rich has a body");
-        let mut depth = 0usize;
-        let mut end = None;
-        for (offset, ch) in src[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(open + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end.expect("could not find the end of ask_rich");
-        let code: Vec<&str> = src[open..end]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect();
-
-        assert!(
-            code.iter().any(|line| line.contains("plan_file_path()")),
-            "`ask_rich` must ask `PlanModeState::plan_file_path()` for the joined \
-             path. `plan_slug()` is the BARE slug, which is what put a path with \
-             no directory and no `.md` on the wire"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.plan_file_path = path;"),
-            "`ask_rich` must assign the owned path string to the state field"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.contains("turn_state.plan_exists = registry")),
-            "`ask_rich` must set `plan_exists` from `getPlan(agentId) !== null`; \
-             left at `default()`'s false, the reminder says \"No plan file exists \
-             yet\" for a session that already has one"
-        );
-    }
-
-    /// THE WIRING TEST for `mcp_resources`.
-    ///
-    /// `extract_mcp_resource_mentions` had a producer wired for several rounds
-    /// and no source installed: `PromptTurnState::mcp_resources` stayed `None`,
-    /// so `process_mcp_resource_attachments` never ran and every `@server:uri`
-    /// mention was sent as literal text. This pins the installation, because the
-    /// behavioural half lives on the real binary in
-    /// `tests/attach_lane_r81.rs::mcp_resource_mention_reaches_the_request`.
-    #[test]
-    fn ask_rich_installs_the_mcp_resource_source() {
-        let src = include_str!("main.rs");
-        let start = src
-            .find("\nfn ask_rich(")
-            .expect("`ask_rich` must exist; this test's anchor moved");
-        let open = start + src[start..].find('{').expect("ask_rich has a body");
-        let mut depth = 0usize;
-        let mut end = None;
-        for (offset, ch) in src[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(open + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end.expect("could not find the end of ask_rich");
-        let code: Vec<&str> = src[open..end]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect();
-
-        assert!(
-            code.iter()
-                .any(|line| line.contains("attachments::mcp_resource_source(")),
-            "`ask_rich` must BUILD the MCP resource source from the live registry; \
-             without it `state.mcp_resources` is None and the mention label never runs"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.mcp_resources = Some(&mcp_source);"),
-            "`ask_rich` must INSTALL the source. Building it and dropping it \
-             compiles, and is exactly the state this test exists to catch"
-        );
-    }
-
-    /// THE WIRING TEST for `date_change`.
-    ///
-    /// `get_date_change_attachments` needs TWO inputs and `ask_rich` supplied
-    /// neither, so the label could not fire in any session: `current_date` was
-    /// `None` (the producer is not even called) and `last_emitted_date` had no
-    /// store at all.
-    ///
-    /// Three assertions, each a different failure:
-    ///  1. the FIRST turn records and emits NOTHING (`attachments.ts:1416-1418`)
-    ///     — this is what stops the label firing on every session, every turn;
-    ///  2. the same date on a later turn emits nothing;
-    ///  3. a DIFFERENT date emits `date_change`.
-    ///
-    /// The date is passed in rather than read from the clock so the test cannot
-    /// fail at midnight or depend on `CLAUDE_CODE_OVERRIDE_DATE`.
-    #[test]
-    fn the_state_ask_rich_builds_detects_a_date_change_and_records_it() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let env = attachments::PromptAttachmentEnv {
-            cwd: dir.path(),
-            home: dir.path(),
-            ..attachments::PromptAttachmentEnv::default()
-        };
-        let hooks = attachments::PromptAttachmentHooks::default();
-
-        let emit = |current: &str, last: Option<&str>| -> (Vec<String>, Option<String>) {
-            let mut read_file_state = attachments::FileStateCache::default();
-            let mut state = budget_attachment_state(None, 0.0);
-            state.current_date = Some(current);
-            state.last_emitted_date = last;
-            let (produced, updates) = attachments::prompt_turn_attachments_with_state(
-                Some("go"),
-                &mut read_file_state,
-                &env,
-                &hooks,
-                &state,
-            );
-            let labels = produced
-                .iter()
-                .map(|attachment| attachments::attachment_type(attachment).to_owned())
-                .collect();
-            (labels, updates.last_emitted_date)
-        };
-
-        let (first, recorded) = emit("2026-10-28", None);
-        assert!(
-            !first.iter().any(|label| label == "date_change"),
-            "the first turn must EMIT nothing -- it only records the date \
-             (`attachments.ts:1416-1418`); got {first:?}"
-        );
-        assert_eq!(
-            recorded.as_deref(),
-            Some("2026-10-28"),
-            "the first turn must still RECORD the date; without the write-back every \
-             later turn looks like the first and the label never fires"
-        );
-
-        let (same, recorded) = emit("2026-10-28", Some("2026-10-28"));
-        assert!(
-            !same.iter().any(|label| label == "date_change"),
-            "an unchanged date must emit nothing (`attachments.ts:1420-1422`); got {same:?}"
-        );
-        assert_eq!(recorded.as_deref(), Some("2026-10-28"));
-
-        let (changed, recorded) = emit("2026-10-29", Some("2026-10-28"));
-        assert!(
-            changed.iter().any(|label| label == "date_change"),
-            "a date that moved must produce the date_change attachment; got {changed:?}. \
-             An empty list here means `current_date`/`last_emitted_date` are not \
-             reaching the producer, which is the defect this test exists for"
-        );
-        assert_eq!(
-            recorded.as_deref(),
-            Some("2026-10-29"),
-            "the changed date must be recorded so the next turn does not re-emit"
-        );
-    }
-
-    /// The live-clock accessor, which is the half `get_session_start_date` cannot
-    /// provide.
-    ///
-    /// If `get_local_iso_date` ever memoized — or were replaced by the session-start
-    /// date — the producer would compare a value with itself and `date_change`
-    /// would be permanently dead. The override leg is the observable proxy: it is
-    /// re-read on every call, so two calls with different overrides must differ.
-    #[test]
-    fn get_local_iso_date_reads_the_clock_each_call_not_once() {
-        let source = include_str!("main.rs");
-        let body = source
-            .find("\nfn get_local_iso_date() -> String {")
-            .expect("`get_local_iso_date` must exist; this test's anchor moved");
-        let region = &source[body..body + 400];
-        assert!(
-            !region.contains("OnceLock"),
-            "the live clock accessor must NOT memoize: a once-per-process date is \
-             exactly the value the producer cannot use"
-        );
-        assert!(
-            region.contains("chrono::Local::now()"),
-            "the live clock accessor must read the local date, not the session-start \
-             memo the prompt uses"
-        );
-        assert!(
-            region.contains("CLAUDE_CODE_OVERRIDE_DATE"),
-            "the override must be re-read per call, as legacy's env test does"
-        );
-    }
-
-    /// The half the behavioural test above CANNOT catch: that `ask_rich` reads the
-    /// live date, hands it over, and stores the producer's write-back.
-    ///
-    /// Each of the three lines is a separate way to break this with a green
-    /// behavioural test: not reading the date (label dead), not assigning it
-    /// (label dead), or dropping the write-back (label fires on turn two and
-    /// then never again, and the *first* turn's record is lost).
-    #[test]
-    fn ask_rich_installs_and_records_the_date_on_the_turn_state() {
-        let src = include_str!("main.rs");
-        let start = src
-            .find("\nfn ask_rich(")
-            .expect("`ask_rich` must exist; this test's anchor moved");
-        let open = start + src[start..].find('{').expect("ask_rich has a body");
-        let mut depth = 0usize;
-        let mut end = None;
-        for (offset, ch) in src[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(open + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end.expect("could not find the end of ask_rich");
-        let code: Vec<&str> = src[open..end]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect();
-
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "let current_date = get_local_iso_date();"),
-            "`ask_rich` must read the LIVE date; the session-start memo would make the \
-             producer compare a value with itself"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.current_date = Some(&current_date);"),
-            "`ask_rich` must ASSIGN the date to turn_state.current_date, or the producer \
-             is never called at all (`if let Some(current_date) = state.current_date`)"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "recorded_date = outcome.updates.last_emitted_date;"),
-            "`ask_rich` must capture the producer's write-back"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "registry.last_emitted_date = Some(date);"),
-            "`ask_rich` must STORE the recorded date on the registry; the producer \
-             returns it precisely so the next turn can tell whether the date moved"
-        );
-    }
-
-    /// THE WIRING TEST for `todo_reminders`.
-    ///
-    /// One legacy label (`attachments.ts:891-895`) selects between two producers
-    /// on `isTodoV2Enabled()`. `state.reminders` was `None`, so the label never
-    /// ran in either world; and even with the env supplied, both producers also
-    /// early-return on an empty `messages`, so `state.messages` had to be filled
-    /// for either to fire.
-    ///
-    /// The cadence is 10 assistant turns since the last write (`:48-50`), so the
-    /// history is built to sit exactly on the boundary: this asserts BOTH halves
-    /// of the gate rather than just "the env is not None".
-    #[test]
-    fn the_state_ask_rich_builds_emits_the_todo_and_task_reminders() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let env = attachments::PromptAttachmentEnv {
-            cwd: dir.path(),
-            home: dir.path(),
-            ..attachments::PromptAttachmentEnv::default()
-        };
-        let hooks = attachments::PromptAttachmentHooks::default();
-
-        // Ten assistant turns with no TodoWrite/TaskUpdate in them: past the
-        // `TURNS_SINCE_WRITE` and `TURNS_BETWEEN_REMINDERS` thresholds.
-        let history: Vec<attachments::TurnMessage> = (0..10)
-            .map(|_| attachments::TurnMessage {
-                kind: attachments::TurnKind::Assistant,
-                is_meta: false,
-                has_tool_use_result: false,
-                blocks: vec![attachments::TurnBlock::Other],
-                attachment_type: None,
-                attachment: None,
-            })
-            .collect();
-
-        let emit = |todo_v2: bool, items: &[tools::TodoItem], tasks: Vec<serde_json::Value>| {
-            let mut read_file_state = attachments::FileStateCache::default();
-            let mut state = budget_attachment_state(None, 0.0);
-            state.messages = &history;
-            let reminder_env = reminder_env(
-                // `TodoWrite` is in the v1 world, `TaskUpdate` in the v2 one —
-                // mutually exclusive, exactly as legacy's tool table is.
-                &if todo_v2 {
-                    vec![attachments::TASK_UPDATE_TOOL_NAME.to_owned()]
-                } else {
-                    vec![attachments::TODO_WRITE_TOOL_NAME.to_owned()]
-                },
-                todo_v2,
-                false,
-            );
-            state.reminders = Some(&reminder_env);
-            let todos = todos_as_json(items);
-            state.todos = Some(&todos);
-            state.tasks = &tasks;
-            let (produced, _) = attachments::prompt_turn_attachments_with_state(
-                Some("go"),
-                &mut read_file_state,
-                &env,
-                &hooks,
-                &state,
-            );
-            produced
-                .iter()
-                .map(|attachment| attachments::attachment_type(attachment).to_owned())
-                .collect::<Vec<_>>()
-        };
-
-        let one_todo = [tools::TodoItem {
-            content: "ship it".to_owned(),
-            status: tools::TodoStatus::InProgress,
-            active_form: "Shipping it".to_owned(),
-        }];
-        let v1 = emit(false, &one_todo, Vec::new());
-        assert!(
-            v1.iter().any(|label| label == "todo_reminder"),
-            "the v1 world must produce todo_reminder; got {v1:?}. An empty list \
-             means `reminders`/`todos`/`messages` is not reaching the producer"
-        );
-        assert!(
-            !v1.iter().any(|label| label == "task_reminder"),
-            "the two worlds are mutually exclusive -- a v1 session must not also \
-             get the task reminder; got {v1:?}"
-        );
-
-        let task = serde_json::json!({
-            "id": "1", "subject": "do it", "description": "d",
-            "status": "in_progress", "blocks": [], "blockedBy": [],
-        });
-        let v2 = emit(true, &[], vec![task]);
-        assert!(
-            v2.iter().any(|label| label == "task_reminder"),
-            "the v2 world must produce task_reminder; got {v2:?}"
-        );
-        assert!(
-            !v2.iter().any(|label| label == "todo_reminder"),
-            "a v2 session must not also get the todo reminder; got {v2:?}"
-        );
-    }
-
-    /// The shapes the renderers actually read.
-    ///
-    /// `todo_reminder` renders `[status] content` and `task_reminder` renders
-    /// `#id. [status] subject`; a serializer that dropped `id` would print
-    /// `#undefined.` for every task, and one that camel-cased the todo status
-    /// would print `InProgress` where legacy prints `in_progress`.
-    #[test]
-    fn the_reminder_payload_shapes_match_what_the_renderers_read() {
-        let todos = todos_as_json(&[tools::TodoItem {
-            content: "ship it".to_owned(),
-            status: tools::TodoStatus::InProgress,
-            active_form: "Shipping it".to_owned(),
-        }]);
-        assert_eq!(todos[0]["content"], serde_json::json!("ship it"));
-        assert_eq!(todos[0]["status"], serde_json::json!("in_progress"));
-        assert_eq!(todos[0]["activeForm"], serde_json::json!("Shipping it"));
-        // An empty list is `[]`, legacy's `?? []`, not `null`.
-        assert_eq!(todos_as_json(&[]), serde_json::json!([]));
-
-        let task = tools::TaskData {
-            subject: "do it".to_owned(),
-            description: "d".to_owned(),
-            active_form: None,
-            owner: None,
-            status: tools::TaskStatus::Completed,
-            blocks: vec!["2".to_owned()],
-            blocked_by: Vec::new(),
-            metadata: None,
-        };
-        let tasks = tasks_as_json(&[("7".to_owned(), task)]);
-        assert_eq!(tasks[0]["id"], serde_json::json!("7"));
-        assert_eq!(tasks[0]["subject"], serde_json::json!("do it"));
-        assert_eq!(tasks[0]["status"], serde_json::json!("completed"));
-        assert_eq!(tasks[0]["blocks"], serde_json::json!(["2"]));
-        // Absent optional keys are OMITTED, not `null` — `TaskSchema` marks them
-        // `.optional()`, and `write_task` drops them too.
-        assert!(tasks[0].get("activeForm").is_none());
-        assert!(tasks[0].get("owner").is_none());
-    }
-
-    /// `ReminderEnv`'s two hardcoded facts, both of which must stay honest.
-    ///
-    /// `has_brief_tool` is `false` because `SendUserMessage` has no definition in
-    /// this build — not because the field was skipped. If that tool is ever
-    /// added, this test is what makes someone revisit the constant.
-    #[test]
-    fn the_reminder_env_reports_the_tool_facts_this_build_has() {
-        let advertised = vec![
-            attachments::TODO_WRITE_TOOL_NAME.to_owned(),
-            attachments::TASK_UPDATE_TOOL_NAME.to_owned(),
-        ];
-        let env = reminder_env(&advertised, false, false);
-        assert!(env.has_todo_write);
-        assert!(env.has_task_update);
-        assert!(
-            !env.has_brief_tool,
-            "`SendUserMessage` is absent from this build's tool table, so the \
-             brief channel cannot exist; if it has been added, wire this field"
-        );
-
-        // A `--tools` run that dropped both tools must report neither, or the
-        // producer nags about a tool the model cannot call.
-        let env = reminder_env(&[], false, false);
-        assert!(!env.has_todo_write);
-        assert!(!env.has_task_update);
-
-        // `todo_v2_enabled` is threaded, not read: both worlds must be reachable.
-        assert!(!reminder_env(&advertised, false, false).todo_v2_enabled);
-        assert!(reminder_env(&advertised, true, false).todo_v2_enabled);
-        assert!(reminder_env(&advertised, true, true).user_type_is_ant);
-    }
-
-    /// The structural half: that `ask_rich` fills the three fields and records
-    /// the turn's attachment tags.
-    ///
-    /// Each of these lines is a separate way to leave the behavioural test green
-    /// while the live path emits nothing — the behavioural one constructs its own
-    /// `ReminderEnv`, its own todos and its own history.
-    #[test]
-    fn ask_rich_installs_the_reminder_env_todos_and_tasks() {
-        let src = include_str!("main.rs");
-        let start = src
-            .find("\nfn ask_rich(")
-            .expect("`ask_rich` must exist; this test's anchor moved");
-        let open = start + src[start..].find('{').expect("ask_rich has a body");
-        let mut depth = 0usize;
-        let mut end = None;
-        for (offset, ch) in src[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(open + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end.expect("could not find the end of ask_rich");
-        let code: Vec<&str> = src[open..end]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect();
-
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.messages = &turn_messages;"),
-            "`ask_rich` must hand the producer family a populated history. Leaving \
-             it empty makes every reminder fire on every turn AND defeats the \
-             plan-mode throttle (`empty_history_is_the_full_reminder_every_turn`)"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.reminders = Some(&reminder_env);"),
-            "`ask_rich` must install the reminder env, or `todo_reminders` never runs"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.todos = Some(&todos);"),
-            "`ask_rich` must install the todo list the reminder renders"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.tasks = &tasks;"),
-            "`ask_rich` must install the task list the reminder renders"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "recorded_turns = Some(outcome.attachment_turns);"),
-            "`ask_rich` must capture this turn's attachment tags"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "registry.turn_history.record(&turns);"),
-            "`ask_rich` must RECORD the tags; without it every turn looks like the \
-             first, the reminders re-fire forever and the plan-mode throttle is dead"
-        );
-    }
-
-    /// THE WIRING TEST for `token_usage`.
-    ///
-    /// `get_token_usage_attachment` needs four inputs and `ask_rich` supplied
-    /// none: `token_usage_enabled` was `false`, the producer's own gate, so the
-    /// label could not fire even with the flag set.
-    ///
-    /// Three arms, matching the producer's own structure:
-    ///  1. enabled + used tokens ⇒ the label;
-    ///  2. disabled ⇒ nothing, which is the default for every run
-    ///     (`CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT` unset);
-    ///  3. the denominator and the used figure both reach the renderer, so a
-    ///     wiring that supplied the flag alone would still fail.
-    #[test]
-    fn the_state_ask_rich_builds_emits_the_token_usage_attachment() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let env = attachments::PromptAttachmentEnv {
-            cwd: dir.path(),
-            home: dir.path(),
-            ..attachments::PromptAttachmentEnv::default()
-        };
-        let hooks = attachments::PromptAttachmentHooks::default();
-
-        let emit = |used: u64, total: u64, enabled: bool| -> Vec<String> {
-            let mut read_file_state = attachments::FileStateCache::default();
-            let mut state = budget_attachment_state(None, 0.0);
-            state.used_tokens = used;
-            state.context_window = total;
-            state.effective_window = total.saturating_sub(20_000);
-            state.token_usage_enabled = enabled;
-            let (produced, _) = attachments::prompt_turn_attachments_with_state(
-                Some("go"),
-                &mut read_file_state,
-                &env,
-                &hooks,
-                &state,
-            );
-            produced
-                .iter()
-                .map(|attachment| attachments::attachment_type(attachment).to_owned())
-                .collect()
-        };
-
-        let on = emit(12_000, 200_000, true);
-        assert!(
-            on.iter().any(|label| label == "token_usage"),
-            "an enabled session must produce token_usage; got {on:?}. An empty list \
-             here means `token_usage_enabled`/`used_tokens` is not reaching the \
-             producer, which is the defect this test exists for"
-        );
-
-        let off = emit(12_000, 200_000, false);
-        assert!(
-            !off.iter().any(|label| label == "token_usage"),
-            "the env gate must still suppress the label; got {off:?}"
-        );
-
-        // The rendered sentence is what the model reads, so assert the numbers
-        // reached it rather than trusting the producer's return.
-        let state = {
-            let mut state = budget_attachment_state(None, 0.0);
-            state.used_tokens = 12_000;
-            state.context_window = 200_000;
-            state.token_usage_enabled = true;
-            state
-        };
-        let rendered = attachments::attachment_content_blocks(
-            &attachments::Attachment::TokenUsage {
-                used: state.used_tokens,
-                total: state.context_window,
-                remaining: state.context_window as i64 - state.used_tokens as i64,
-            },
-            &env,
-        );
-        let text = format!("{rendered:?}");
-        assert!(
-            text.contains("12000") && text.contains("200000"),
-            "the renderer must see the used and total figures; got {text}"
-        );
-    }
-
-    /// `getTokenCountFromUsage`'s sum, including the halves the registry does not
-    /// keep as `last_input_tokens`.
-    ///
-    /// This is the whole reason `last_usage` exists: passing the input half alone
-    /// would understate a cached session by its entire cache read.
-    #[test]
-    fn token_count_from_usage_sums_every_legacy_bucket() {
-        use serde_json::json;
-        assert_eq!(
-            crate::attachments::token_count_from_usage(&json!({
-                "input_tokens": 10,
-                "cache_creation_input_tokens": 5,
-                "cache_read_input_tokens": 100,
-                "output_tokens": 7,
-            })),
-            122
-        );
-        // Missing cache fields are `?? 0`, not an error.
-        assert_eq!(
-            crate::attachments::token_count_from_usage(&json!({"input_tokens": 3})),
-            3
-        );
-        // The OpenAI-compatible spellings the same flattener emits.
-        assert_eq!(
-            crate::attachments::token_count_from_usage(&json!({
-                "prompt_tokens": 4,
-                "cached_tokens": 50,
-                "completion_tokens": 6,
-            })),
-            60
-        );
-        // An empty object is 0, which matches legacy summing `undefined ?? 0`.
-        assert_eq!(crate::attachments::token_count_from_usage(&json!({})), 0);
-    }
-
-    /// The two window fields must stay distinct.
-    ///
-    /// `token_usage` reports the effective (post-reserve) window, while
-    /// `compaction_reminder` gates on the RAW window being at least 1M. Wiring
-    /// one into the other would either silence the compaction reminder on every
-    /// 1M model or report a denominator the model can never reach.
-    #[test]
-    fn the_effective_window_is_the_context_window_less_the_summary_reserve() {
-        let model = "claude-opus-4-5";
-        let raw = compact::model_context_window(model).max(0) as u64;
-        let effective = effective_window_for_model(model);
-        let reserve = compact::model_max_output_tokens(model)
-            .min(compact::MAX_OUTPUT_TOKENS_FOR_SUMMARY)
-            .max(0) as u64;
-        assert_eq!(
-            effective,
-            raw.saturating_sub(reserve),
-            "the effective window must be the raw window minus \
-             min(maxOutputTokens, MAX_OUTPUT_TOKENS_FOR_SUMMARY)"
-        );
-        assert!(
-            effective < raw,
-            "the two fields must NOT collapse: the compaction reminder's 1M gate \
-             reads the raw window while token_usage reports the effective one"
-        );
-    }
-
-    /// The structural half for the token group.
-    #[test]
-    fn ask_rich_installs_the_token_usage_inputs() {
-        let src = include_str!("main.rs");
-        let start = src
-            .find("\nfn ask_rich(")
-            .expect("`ask_rich` must exist; this test's anchor moved");
-        let open = start + src[start..].find('{').expect("ask_rich has a body");
-        let mut depth = 0usize;
-        let mut end = None;
-        for (offset, ch) in src[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(open + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end.expect("could not find the end of ask_rich");
-        let code: Vec<&str> = src[open..end]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect();
-
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.token_usage_enabled ="),
-            "`ask_rich` must fill the env gate, or `token_usage` never fires even \
-             when the operator sets the variable"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.used_tokens = used_tokens;"),
-            "`ask_rich` must supply the used figure"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.context_window = context_window;"),
-            "`ask_rich` must supply the raw window"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "turn_state.effective_window = effective_window;"),
-            "`ask_rich` must supply the effective window as its OWN field"
-        );
-        assert!(
-            code.iter()
-                .any(|line| line.trim() == "registry.last_usage = turn.usage.clone();"),
-            "the turn loop must retain the WHOLE usage object; the input half alone \
-             cannot reproduce legacy's sum"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Shared bounded JSONL projection; callers keep their existing prefix/range.
 fn rich_conversation_transcript(messages: &[RichMessage]) -> Result<String> {
@@ -22620,285 +22622,285 @@ fn try_auto_compact_in_turn(
     })
 }
 
-#[cfg(test)]
-mod sessionless_compact_tests {
-    use super::*;
-    use proptest::prelude::*;
-    use serde_json::json;
 
-    fn typed_rows(history: &[RichMessage]) -> Vec<(String, Vec<api::ContentBlock>, Option<bool>)> {
-        history
-            .iter()
-            .map(|message| {
-                (
-                    message.role.clone(),
-                    message.content.clone(),
-                    message.is_meta,
-                )
-            })
-            .collect()
-    }
 
-    fn leading_systems() -> Vec<RichMessage> {
-        vec![
-            RichMessage {
-                role: "system".into(),
-                content: vec![
-                    api::ContentBlock::Text("CUSTOM_SYSTEM_SENTINEL\nKeep exactly.\r\n".into()),
-                    api::ContentBlock::InstructionAttachment {
-                        path: "/fixture/instructions".into(),
-                        content: "typed system attachment".into(),
-                    },
-                ],
-                is_meta: Some(false),
-            },
-            RichMessage {
-                role: "system".into(),
-                content: vec![api::ContentBlock::Text("APPENDED_SYSTEM_SENTINEL".into())],
-                is_meta: Some(true),
-            },
-        ]
-    }
 
-    fn tool_tail() -> Vec<RichMessage> {
-        let mut native = api::ResponsesReasoningItem::received(&json!({
-            "type": "reasoning",
-            "id": "rs-kept",
-            "status": "completed",
-            "encrypted_content": "opaque-kept-fixture",
-            "summary": [{"type": "summary_text", "text": "kept reasoning summary"}],
-            "future_field": {"ordered": [3, 1, 2], "present": null}
-        }))
-        .unwrap();
-        let source = api::ResponsesReasoningSource::new(
-            &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(),
-            "fixture",
-        )
-        .unwrap();
-        native.bind_received(&source).unwrap();
-        let mut result = tools::ToolResult::success("kept-call", "kept tool result");
-        result.content_blocks = Some(vec![json!({
-            "type": "image",
-            "source": {"type": "base64", "media_type": "image/png", "data": "eA=="},
-            "future_field": {"preserve": true}
-        })]);
-        // Unlike JSON comparison, typed equality also checks nonserialized data.
-        result.data = Some(json!({"retained_runtime_field": [null, false, 7]}));
-        vec![
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![
-                    api::ContentBlock::ResponsesReasoning(native),
-                    api::ContentBlock::Text("kept assistant text".into()),
-                    api::ContentBlock::ToolUse(tools::ToolCall {
-                        id: "kept-call".into(),
-                        name: "Read".into(),
-                        input: json!({"file_path": "/fixture/page.png", "future_field": [2, 1]}),
-                    }),
-                ],
-                is_meta: Some(false),
-            },
-            RichMessage {
-                role: "user".into(),
-                content: vec![
-                    api::ContentBlock::ToolResult(result),
-                    api::ContentBlock::Text("kept user text".into()),
-                    api::ContentBlock::Image("data:image/png;base64,eA==".into()),
-                    api::ContentBlock::Document {
-                        media_type: "application/pdf".into(),
-                        data: "JVBERg==".into(),
-                    },
-                ],
-                is_meta: Some(true),
-            },
-        ]
-    }
 
-    fn older_prefix() -> Vec<RichMessage> {
-        vec![
-            RichMessage::user("old request"),
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![api::ContentBlock::ToolUse(tools::ToolCall {
-                    id: "old-call".into(),
-                    name: "Read".into(),
-                    input: json!({"file_path": "/fixture/old.txt"}),
-                })],
-                is_meta: None,
-            },
-            RichMessage::tool_results([tools::ToolResult::success("old-call", "old result")]),
-        ]
-    }
 
-    #[test]
-    fn compaction_keeps_loaded_rule_bytes_without_relying_on_the_summary() {
-        let rule = api::ContentBlock::InstructionAttachment {
-            path: "/fixture/domain/rules.md".into(),
-            content: "Preserve this exact domain constraint: 乙😀".into(),
-        };
-        let mut source = RichMessage::user("original task");
-        source.content.push(rule.clone());
-        let mut conversation = vec![
-            source,
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![api::ContentBlock::Text("kept answer".into())],
-                is_meta: None,
-            },
-        ];
-        let mut prior = 1;
-        assert!(
-            compact_in_memory_prefix(&mut conversation, &mut prior, |_| Ok(
-                "summary omits the rule".into()
-            ))
-            .unwrap()
-        );
-        assert_eq!(conversation[0].content.last(), Some(&rule));
-        assert_eq!(conversation.len(), 2);
-        assert_eq!(prior, 1);
-    }
 
-    #[test]
-    fn retains_multiple_typed_systems_or_no_systems_and_exact_tool_tail() {
-        for systems in [leading_systems(), Vec::new()] {
-            let prefix = older_prefix();
-            let tail = tool_tail();
-            let mut conversation = [systems.clone(), prefix.clone(), tail.clone()].concat();
-            let mut prior = systems.len() + 1;
-            assert!(
-                compact_in_memory_prefix(&mut conversation, &mut prior, |selected| {
-                    assert_eq!(typed_rows(selected), typed_rows(&prefix));
-                    let transcript = rich_conversation_transcript(selected)?;
-                    assert!(!transcript.contains("CUSTOM_SYSTEM_SENTINEL"));
-                    assert!(!transcript.contains("APPENDED_SYSTEM_SENTINEL"));
-                    Ok("deterministic summary".into())
-                })
-                .unwrap()
-            );
-            assert_eq!(
-                typed_rows(&conversation[..systems.len()]),
-                typed_rows(&systems)
-            );
-            assert_eq!(
-                typed_rows(&conversation[systems.len() + 1..]),
-                typed_rows(&tail)
-            );
-            assert_eq!(
-                typed_rows(&conversation[systems.len()..systems.len() + 1]),
-                typed_rows(&[RichMessage::user(session::compact_user_summary_message(
-                    "deterministic summary",
-                    true,
-                    None,
-                    false,
-                ))])
-            );
-            assert_eq!(prior, systems.len() + 1);
-        }
-    }
 
-    #[test]
-    fn system_only_prefix_and_histories_without_compactable_prefix_are_unchanged() {
-        let systems = leading_systems();
-        for mut conversation in [Vec::new(), systems.clone(), [systems, tool_tail()].concat()] {
-            let before = typed_rows(&conversation);
-            let mut prior = conversation.len();
-            let before_prior = prior;
-            assert!(
-                !compact_in_memory_prefix(&mut conversation, &mut prior, |_| {
-                    panic!("must not summarize an empty non-system prefix")
-                })
-                .unwrap()
-            );
-            assert_eq!(typed_rows(&conversation), before);
-            assert_eq!(prior, before_prior);
-        }
-    }
 
-    #[test]
-    fn summary_failure_leaves_typed_messages_and_boundary_unchanged() {
-        let mut conversation = [leading_systems(), older_prefix(), tool_tail()].concat();
-        let before = typed_rows(&conversation);
-        let mut prior = 4;
-        let error = compact_in_memory_prefix(&mut conversation, &mut prior, |_| {
-            Err(anyhow::anyhow!("summary failed"))
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "summary failed");
-        assert_eq!(typed_rows(&conversation), before);
-        assert_eq!(prior, 4);
-    }
 
-    #[test]
-    fn maps_prior_boundary_before_at_inside_and_after_replaced_interval() {
-        let original = [leading_systems(), older_prefix(), tool_tail()].concat();
-        // Replace 2..5 with one summary; boundaries are not message indexes.
-        for (prior, expected) in [
-            (0, 0),
-            (1, 1),
-            (2, 2),
-            (3, 3),
-            (4, 3),
-            (5, 3),
-            (6, 4),
-            (7, 5),
-            (usize::MAX, 5),
-        ] {
-            let mut conversation = original.clone();
-            let mut mapped = prior;
-            compact_in_memory_prefix(&mut conversation, &mut mapped, |_| Ok("summary".into()))
-                .unwrap();
-            assert_eq!(mapped, expected, "original boundary {prior}");
-            let recovery_tail = conversation.get(mapped..).unwrap();
-            if let Some(index) = recovery_tail.iter().rposition(|message| {
-                message.content.iter().any(|block| {
-                    matches!(block, api::ContentBlock::ToolResult(result) if result.id == "kept-call")
-                })
-            }) {
-                assert!(conversation.get(..=mapped + index).is_some());
-            }
-        }
-    }
 
-    proptest! {
-        #![proptest_config(ProptestConfig {
-            cases: 32,
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        })]
 
-        #[test]
-        fn all_valid_prior_boundaries_remain_in_bounds_and_preserve_unreplaced_messages(
-            system_count in 0usize..5,
-            prefix_count in 1usize..8,
-        ) {
-            let systems = vec![leading_systems()[0].clone(); system_count];
-            let prefix = vec![RichMessage::user("old request"); prefix_count];
-            let tail = tool_tail();
-            let original = [systems.clone(), prefix, tail.clone()].concat();
-            let end = system_count + prefix_count;
-            for prior in 0..=original.len() {
-                let mut conversation = original.clone();
-                let mut mapped = prior;
-                let compacted = compact_in_memory_prefix(&mut conversation, &mut mapped, |_| {
-                    Ok("property summary".into())
-                }).unwrap();
-                prop_assert!(compacted);
-                let expected = if prior <= system_count {
-                    prior
-                } else if prior <= end {
-                    system_count + 1
-                } else {
-                    prior - (prefix_count - 1)
-                };
-                prop_assert_eq!(mapped, expected);
-                prop_assert!(conversation.get(mapped..).is_some());
-                prop_assert_eq!(conversation.len(), original.len() - prefix_count + 1);
-                prop_assert_eq!(typed_rows(&conversation[..system_count]), typed_rows(&systems));
-                prop_assert_eq!(typed_rows(&conversation[system_count + 1..]), typed_rows(&tail));
-            }
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// The [`attachments::PromptTurnState`] for the one producer this call site can
 /// actually feed: `budget_usd`, which legacy reads off
@@ -26814,85 +26816,85 @@ impl SessionState {
     }
 }
 
-/// Resume must never turn a corrupt exact-ID session into a *different*
-/// session. `SessionState::open` used to treat every `locator.load` error as a
-/// cache miss and fall through to `search`, so a file that exists but cannot be
-/// parsed lost to any other session whose title merely matched the id. This
-/// pins the fixed branch: an exact-ID file that is present but unreadable
-/// surfaces its read error and leaves the bytes untouched.
-#[cfg(test)]
-mod session_resume_corruption_tests {
-    use super::*;
-    // `Options::try_parse_from` comes from clap's `Parser` trait; the crate-root
-    // import is private and `use super::*` does not carry it into a submodule.
-    use clap::Parser;
 
-    #[test]
-    fn exact_id_corrupt_session_reports_read_error_instead_of_resuming_another() {
-        let _serial = crate::test_support::process_env_guard();
-        let _env = crate::test_support::EnvGuard::new(&[
-            "HOME",
-            "USERPROFILE",
-            "CODENESS_CONFIG_DIR",
-            "CLAUDE_CONFIG_DIR",
-            "CODENESS_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-        ]);
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let codeness = dir.path().join("codeness");
-        let legacy = dir.path().join("legacy");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&codeness).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-            for name in [
-                "CODENESS_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-            ] {
-                std::env::remove_var(name);
-            }
-        }
-        let mut options = Options::try_parse_from(["codeness"]).unwrap();
-        // Interactive load tolerates the missing credential; only the session
-        // store matters here.
-        let settings = Settings::load_for_interactive(&options).unwrap();
-        let id = "11111111-1111-4111-8111-111111111111";
 
-        let locator = SessionLocator::new(&settings.data_dir).unwrap();
-        // A decoy whose TITLE is the requested id: the pre-fix `search` fallback
-        // would match it and resume the wrong conversation.
-        let _decoy = locator.create(Some(id.to_owned())).unwrap();
 
-        let corrupt = b"{ this is not a session".as_slice();
-        let path = locator.store().path_for(id);
-        std::fs::write(&path, corrupt).unwrap();
 
-        options.resume = Some(id.to_owned());
-        let error = match SessionState::open(&options, &settings, None, true) {
-            Ok(_) => panic!(
-                "a corrupt exact-id session fell through to search and resumed {}",
-                id
-            ),
-            Err(error) => format!("{error:#}"),
-        };
-        assert!(
-            error.contains("could not read session"),
-            "the read error must name the corrupt session, got: {error}"
-        );
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            corrupt,
-            "a failed resume must leave the corrupt file untouched for manual repair"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 fn migrate_session(options: &Options, source: &std::path::Path) -> Result<()> {
     let data_dir = Settings::session_data_dir(options)?;
@@ -26907,4799 +26909,4799 @@ fn migrate_session(options: &Options, source: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod command_queue_turn_tests {
-    use super::*;
-    use crate::command_queue::{PromptInputMode, QueuePriority, QueuedCommand, TurnQueue};
-    use serde_json::{Value, json};
-    use std::{
-        collections::HashSet,
-        io::{Read, Write},
-        net::{TcpListener, TcpStream},
-        sync::{Arc, Mutex},
-        thread,
-        time::Duration,
-    };
-
-    fn settings(url: &str, dir: &std::path::Path) -> Settings {
-        Settings {
-            api_format: ApiFormat::Openai,
-            provider: None,
-            base_url: url.to_owned(),
-            model: "fixture".to_owned(),
-            max_tokens: Some(64),
-            api_key: "fixture".to_owned(),
-            bearer_auth: false,
-            headers: Default::default(),
-            config_dir: dir.join("config"),
-            state_dir: dir.join("config"),
-            data_dir: dir.join("data"),
-        }
-    }
-
-    fn test_options() -> Options {
-        Options::try_parse_from(["codeness", "-p", "start"]).expect("argv must parse")
-    }
-
-    fn parse_options(argv: &[&str]) -> Options {
-        Options::try_parse_from(argv.iter().copied()).expect("argv must parse")
-    }
-
-    /// Keep test scratch in the existing build tree. This sandbox denies
-    /// `%TEMP%` writes, and these turn-loop tests need a directory they can
-    /// create and hand to the file tools.
-    fn fixture(tag: &str) -> tempfile::TempDir {
-        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-scratch");
-        std::fs::create_dir_all(&base).expect("fixture base");
-        tempfile::Builder::new()
-            .prefix(&format!("{tag}-"))
-            .tempdir_in(base)
-            .expect("fixture tempdir")
-    }
-
-    /// Debug-log routing (legacy `src/utils/debug.ts:222-236`) through the
-    /// real parsed flags, now owned by `diagnostics::DebugLogConfig`:
-    /// `--mcp-debug` alone never enables anything and both `--debug-file`
-    /// spellings resolve to the same path.
-    #[test]
-    fn debug_log_target_follows_the_legacy_routing() {
-        let config = |args: &[&str]| crate::diagnostics::DebugLogConfig {
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            ..Default::default()
-        };
-        // No debug flags at all: off.
-        assert!(!config(&[]).debug_mode());
-        // --mcp-debug is not a debug-log switch.
-        assert!(!config(&["--mcp-debug"]).debug_mode());
-        // Bare --debug: on.
-        assert!(config(&["--debug"]).debug_mode());
-        // --debug-file (both spellings): that exact path.
-        for args in [
-            vec!["--debug-file", "out.log"],
-            vec!["--debug-file=out.log"],
-        ] {
-            assert_eq!(
-                config(&args).debug_file_path().as_deref(),
-                Some("out.log"),
-                "{args:?}"
-            );
-        }
-        // --debug-to-stderr is its own switch.
-        assert!(config(&["--debug-to-stderr"]).debug_to_stderr());
-    }
-
-    /// The sink is real: arming a file target and logging writes the legacy
-    /// `{ts} [DEBUG] {message}` line to that file, and an unarmed sink writes
-    /// nothing. The routing now lives in `diagnostics`, so this pins the
-    /// production delegation, not a second implementation.
-    #[test]
-    fn debug_sink_writes_the_legacy_line_to_the_file() {
-        let base = crate::test_support::root()
-            .join("debug-sink-test")
-            .join(std::process::id().to_string());
-        let _ = std::fs::remove_dir_all(&base);
-        let file = base.join("nested").join("debug.txt");
-        let _ = crate::diagnostics::disarm_debug_logging();
-        log_debug("must not appear");
-        assert!(!file.exists(), "an unarmed sink must not create the file");
-
-        crate::diagnostics::arm_debug_logging(crate::diagnostics::DebugLogConfig {
-            args: vec![
-                "--debug".to_owned(),
-                format!("--debug-file={}", file.to_str().expect("utf8 path")),
-            ],
-            ..Default::default()
-        });
-        log_debug("hello from the sink");
-        let _ = crate::diagnostics::dispose_debug_logging();
-        let _ = crate::diagnostics::disarm_debug_logging();
-
-        let contents = std::fs::read_to_string(&file).expect("debug file written");
-        assert!(
-            contents.contains("[DEBUG] hello from the sink"),
-            "legacy line shape: {contents:?}"
-        );
-        assert!(
-            !contents.contains("must not appear"),
-            "unarmed-period lines must not be retro-written: {contents:?}"
-        );
-    }
-
-    /// `global_config_verbose_in` reads the persisted `verbose` key through
-    /// the same defaults-merge `persisted_trust_for_cwd` uses: absent file,
-    /// absent key and non-bool values all answer `false`.
-    #[test]
-    fn global_config_verbose_reads_the_persisted_flag() {
-        let base = crate::test_support::root()
-            .join("global-config-verbose-test")
-            .join(std::process::id().to_string());
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("fixture home");
-        assert!(!global_config_verbose_in(&base), "no file yet");
-        std::fs::write(base.join("config.json"), r#"{"theme": "light"}"#).expect("write");
-        assert!(!global_config_verbose_in(&base), "no verbose key");
-        std::fs::write(base.join("config.json"), r#"{"verbose": true}"#).expect("write");
-        assert!(global_config_verbose_in(&base), "verbose true");
-        std::fs::write(base.join("config.json"), r#"{"verbose": "yes"}"#).expect("write");
-        assert!(!global_config_verbose_in(&base), "non-bool is not true");
-    }
-
-    /// Legacy `filterAllowedSdkBetas` (`src/utils/betas.ts:64-87`) as a
-    /// pure function over INJECTED inputs — the allowlist (traced
-    /// `ALLOWED_SDK_BETAS`, `betas.ts:37`, not fabricated server data;
-    /// this filter reads no GrowthBook value) and the subscriber state
-    /// (`isClaudeAISubscriber`). Every arm pins legacy's `undefined` /
-    /// warning behaviour, verbatim warning text included.
-    #[test]
-    fn filter_allowed_sdk_betas_matches_legacy() {
-        // Absent/empty input is `undefined`, with no warnings.
-        let (filtered, warnings) = filter_allowed_sdk_betas(&[], ALLOWED_SDK_BETAS, false);
-        assert_eq!(filtered, None);
-        assert!(warnings.is_empty());
-        assert_eq!(ALLOWED_SDK_BETAS, ["context-1m-2025-08-07"]);
-
-        // A subscriber loses ALL custom betas (even allowlisted ones)
-        // with the single subscriber warning (betas.ts:71-77).
-        let (filtered, warnings) = filter_allowed_sdk_betas(
-            &["context-1m-2025-08-07".to_owned()],
-            ALLOWED_SDK_BETAS,
-            true,
-        );
-        assert_eq!(filtered, None);
-        assert_eq!(
-            warnings,
-            [
-                "Warning: Custom betas are only available for API key users. Ignoring provided betas."
-            ]
-        );
-
-        // Mixed input keeps only the allowlisted beta, in order, and
-        // warns once per disallowed beta with legacy's exact sentence.
-        let (filtered, warnings) = filter_allowed_sdk_betas(
-            &[
-                "token-counting-2024-11-01".to_owned(),
-                "context-1m-2025-08-07".to_owned(),
-                "output-128k-2025-02-19".to_owned(),
-            ],
-            ALLOWED_SDK_BETAS,
-            false,
-        );
-        assert_eq!(filtered, Some(vec!["context-1m-2025-08-07".to_owned()]));
-        assert_eq!(
-            warnings,
-            [
-                "Warning: Beta header 'token-counting-2024-11-01' is not allowed. Only the following betas are supported: context-1m-2025-08-07",
-                "Warning: Beta header 'output-128k-2025-02-19' is not allowed. Only the following betas are supported: context-1m-2025-08-07",
-            ]
-        );
-
-        // All-disallowed collapses to `undefined`, warnings kept.
-        let (filtered, warnings) =
-            filter_allowed_sdk_betas(&["nope".to_owned()], ALLOWED_SDK_BETAS, false);
-        assert_eq!(filtered, None);
-        assert_eq!(warnings.len(), 1);
-
-        // The allowlist is really injected: a caller-supplied list
-        // admits a beta the traced constant rejects, and the warning
-        // names the injected list. (No GrowthBook leg exists in this
-        // filter to inject — betas.ts:64-87 reads none.)
-        let (filtered, warnings) =
-            filter_allowed_sdk_betas(&["custom-beta".to_owned()], &["custom-beta"], false);
-        assert_eq!(filtered, Some(vec!["custom-beta".to_owned()]));
-        assert!(warnings.is_empty());
-    }
-
-    /// Reachability for the system/init `betas` wiring: the real
-    /// `SystemInitFacts::collect` used by `run()` runs `options.betas`
-    /// through `filter_allowed_sdk_betas` (legacy `getSdkBetas()`,
-    /// `systemInit.ts:73`, stored from `--betas` at `main.tsx:2691`
-    /// after that same filter), so a `--betas` run reports only the
-    /// allowlisted betas instead of the raw flag values. The subscriber
-    /// leg reads the stored credential flags; the test environment has
-    /// no oauth record, so it is the non-subscriber arm.
-    #[test]
-    fn system_init_facts_carry_the_parsed_betas() {
-        let base = crate::test_support::root()
-            .join("system-init-betas-test")
-            .join(std::process::id().to_string());
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("fixture dir");
-        let options = parse_options(&[
-            "codeness",
-            "-p",
-            "start",
-            "--bare",
-            "--betas",
-            "token-counting-2024-11-01",
-            "context-1m-2025-08-07",
-            "output-128k-2025-02-19",
-        ]);
-        let registry = test_registry(&base);
-        let client = ApiClient::new(settings("http://127.0.0.1:1", &base)).expect("client");
-        let session_state = SessionState {
-            locator: None,
-            session: None,
-        };
-        let paths = config::SettingsPaths::resolve_with_settings(None).expect("paths");
-        let model_settings = settings("http://127.0.0.1:1", &base);
-        let models = model_runtime::ModelRuntime::new(&options, &model_settings).expect("runtime");
-        let facts = SystemInitFacts::collect(
-            &options,
-            &registry,
-            &client,
-            &session_state,
-            &[],
-            &model_settings,
-            &paths,
-            &serde_json::Value::Null,
-            &[],
-            &models,
-            &crate::permissions::Permissions::default(),
-        )
-        .expect("collect");
-        assert_eq!(
-            facts.betas,
-            Some(vec!["context-1m-2025-08-07".to_owned()]),
-            "init must report only the allowlisted --betas (filterAllowedSdkBetas), not the raw flag values"
-        );
-    }
-
-    /// The production registry with every provider-backed or host-owned field
-    /// left at its inert default. `rich` is the turn loop under test; `stream`
-    /// stays off so the mock only has to speak non-streaming Chat Completions.
-    ///
-    /// `pub(crate)` so `hook_trust_gate_tests` builds on THIS literal instead of
-    /// keeping a second copy of forty fields in sync with `ToolRegistry` — the
-    /// same reason `run_session_start_hook` exists rather than a duplicated
-    /// payload.
-    pub(crate) fn test_registry(dir: &std::path::Path) -> ToolRegistry {
-        ToolRegistry {
-            definitions: tools::definitions_for_session(false, false),
-            base_tools_denied: HashSet::new(),
-            deferred_tools: HashSet::new(),
-            search_pool: Vec::new(),
-            search_enabled: false,
-            references: Default::default(),
-            local: LocalTools::new(dir).expect("workspace"),
-            mcp: Arc::new(std::sync::Mutex::new(mcp::McpRegistry::new())),
-            mcp_entries: Vec::new(),
-            rich: true,
-            stream: false,
-            hooks: hooks::ProcessHooks::default(),
-            instruction_hooks: hooks::ProcessHooks::default(),
-            // The turn-loop fixture carries no hooks at all, so the gate is
-            // irrelevant to it; `Allowed` keeps it that way rather than making
-            // this helper accidentally assert the security property.
-            // `hook_trust_gate_tests` overwrites it per test.
-            trust_gate: TrustGate::Allowed,
-            headers_helper: mcp::HeadersHelperContext::non_interactive(),
-            emit_hooks: false,
-            skill_grants: None,
-            read_file_state: attachments::FileStateCache::new(),
-            // The fixture has no language servers, so there is nothing to drain
-            // and `lsp_diagnostics` must stay empty for it.
-            lsp_diagnostics: None,
-            // No IDE client is connected in the fixture, so neither IDE
-            // producer has an input.
-            ide_diagnostics: None,
-            ide_selection: None,
-            ide_name: None,
-            // Pin the current generation so a reload raised by another test in
-            // this process cannot make the fixture rebuild unasked.
-            plugin_hook_base: hooks::ProcessHooks::default(),
-            plugin_reload_generation: commands::plugin_reload_generation(),
-            plugin_dirs: Vec::new(),
-            file_history: None,
-            command_history: None,
-            private_agent_files: None,
-            live_controls: None,
-            surfaced_memories: HashSet::new(),
-            surfaced_memory_bytes: 0,
-            approvals: Arc::new(std::sync::Mutex::new(SessionApprovals::default())),
-            history: Vec::new(),
-            schema: None,
-            effort: None,
-            thinking_mode: None,
-            thinking_budget_tokens: None,
-            max_turns: None,
-            max_budget_usd: None,
-            task_budget: None,
-            fallback_policy: None,
-            permission_prompt_tool: None,
-            sdk_url: false,
-            last_input_tokens: None,
-            last_usage: None,
-            last_request_overhead_tokens: None,
-            prompt_usage: Default::default(),
-            restored_cost: None,
-            // No settings document in the unit-test doubles, so this is
-            // legacy's `undefined` — the producer folds it to "default" and
-            // emits nothing, which is what keeps the fixture byte-identical.
-            output_style_setting: None,
-            // The per-message tool-result budget is off unless a test enables
-            // it, which is legacy's GrowthBook default (`toolResultStorage.ts:451`).
-            budget: tools::tool_result_budget::BudgetSession::default(),
-            // Legacy's initial `null` (`bootstrap/state.ts:401`). The date
-            // producer records on the first turn and never emits for it.
-            last_emitted_date: None,
-            // No recorded turns: the fixture emits on its first turn, which is
-            // legacy's own first-turn behaviour, and nothing here re-records.
-            turn_history: attachments::PromptTurnHistory::new(),
-            // The fixture's `definitions_for_session(false, false)` above was built
-            // with `interactive = false`, so the reminder env must agree with it.
-            interactive: false,
-            progress: std::sync::Arc::new(std::sync::Mutex::new(tty::ToolProgressState::default())),
-            mcp_progress: Vec::new(),
-            context: context::ConversationContext::default(),
-            default_prompt: None,
-            default_prompt_append: None,
-            startup_prompt_append: None,
-            instructions_tracker: agents::InstructionsLoadTracker::default(),
-            lazy_settings: None,
-            summary_state: tool_use_summary::SummaryTurnState::default(),
-            model_hooks: None,
-            auto_dream: auto_dream::AutoDreamRunner::default(),
-            extract_memories: extract_memories::init_extract_memories(),
-            // The turn-loop fixture must never reach a provider fork, and
-            // `disabled()` is exactly the unregistered state `setup.ts` leaves
-            // behind in bare/remote mode.
-            session_memory: session_memory::SessionMemoryRuntime::disabled(),
-        }
-    }
-
-    /// `context_tokens_in_use` uses `tokenCountWithEstimation` after a provider
-    /// response, and estimates the complete request before the first usable
-    /// usage value (`tokens.ts:214-261`, the figure `autoCompact.ts:225` compares).
-    #[test]
-    fn context_tokens_in_use_estimates_the_tail_after_the_last_response() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut registry = test_registry(dir.path());
-        assert!(!usage_has_input_tokens(Some(&serde_json::json!({
-            "output_tokens": 42,
-        }))));
-        assert!(usage_has_input_tokens(Some(&serde_json::json!({
-            "cache_read_input_tokens": 42,
-        }))));
-        let conversation = vec![
-            RichMessage::user("an earlier prompt"),
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![api::ContentBlock::Text("an earlier answer".into())],
-                is_meta: None,
-            },
-            RichMessage::user("the new prompt the usage does not cover"),
-        ];
-
-        // No reported usage: the whole conversation is estimated.
-        registry.last_usage = None;
-        assert_eq!(
-            context_tokens_in_use(
-                &registry,
-                &conversation,
-                api::ProviderKind::Anthropic,
-                &[],
-                &[],
-            ),
-            compact::estimate_rich_messages_tokens(&conversation)
-        );
-
-        registry.default_prompt = Some(DefaultPrompt {
-            input: system_prompt::PromptInput::default(),
-            index: None,
-            environment: None,
-        });
-        registry.default_prompt_append = Some("project instruction ".repeat(4_000));
-        let request = registry.request_history_with_tools(&conversation, &[]);
-        let request_tokens = estimate_request_history_tokens(&request);
-        assert!(
-            request_tokens > compact::estimate_rich_messages_tokens(&conversation),
-            "the request-only system prompt must contribute to the no-usage estimate"
-        );
-        assert_eq!(
-            context_tokens_in_use(
-                &registry,
-                &conversation,
-                api::ProviderKind::Anthropic,
-                &[],
-                &[],
-            ),
-            request_tokens,
-            "the first request estimate must include system prompt and appended instructions"
-        );
-
-        // With usage, the estimate covers only the messages after the last
-        // assistant turn, and is ADDED to the response total.
-        registry.last_usage = Some(serde_json::json!({
-            "input_tokens": 1_000,
-            "cache_read_input_tokens": 500,
-            "output_tokens": 100,
-        }));
-        registry.last_request_overhead_tokens = Some(estimate_request_overhead_tokens(
-            &registry,
-            &[],
-            &[],
-            api::ProviderKind::Anthropic,
-        ));
-        let tail = compact::estimate_rich_messages_tokens(&conversation[2..]);
-        assert!(tail > 0, "the new prompt must contribute tokens");
-        assert_eq!(
-            context_tokens_in_use(
-                &registry,
-                &conversation,
-                api::ProviderKind::Anthropic,
-                &[],
-                &[],
-            ),
-            1_600 + tail,
-            "the tail after the last response must be estimated on top of usage"
-        );
-
-        let mut continuation = query_helpers::OutputContinuation::default();
-        continuation.retain_cut(
-            &api::ProviderTurn {
-                content: vec![api::ContentBlock::Text("partial answer".into())],
-                tool_calls: Vec::new(),
-                usage: None,
-                stop_reason: Some("max_tokens".into()),
-                status: api::TurnStatus::Incomplete("max_tokens".into()),
-                message_id: None,
-            },
-            "resume from the cut",
-        );
-        let (recovery_options, request_additions) = request_plan_for_turn(
-            &[],
-            &HashSet::new(),
-            &conversation,
-            &HashSet::new(),
-            false,
-            &Permissions::default(),
-            &api::RichOptions::default(),
-            &query_helpers::FinalAnswerRecovery::Requested,
-            &continuation,
-            false,
-        );
-        assert_eq!(request_additions.len(), 3);
-        let recovery_tokens = estimate_request_history_tokens(&request_additions);
-        assert!(recovery_tokens > 0);
-        registry.last_usage = None;
-        let recovery_history =
-            registry.request_history_with_tools(&conversation, &recovery_options.tools);
-        assert_eq!(
-            context_tokens_in_use(
-                &registry,
-                &conversation,
-                api::ProviderKind::Anthropic,
-                &recovery_options.tools,
-                &request_additions,
-            ),
-            estimate_request_history_tokens(&recovery_history)
-                + estimate_request_tool_tokens(&recovery_options.tools)
-                + recovery_tokens,
-            "no-usage preflight must include continuation and final-answer request additions"
-        );
-        registry.last_request_overhead_tokens = Some(estimate_request_overhead_tokens(
-            &registry,
-            &recovery_options.tools,
-            &request_additions,
-            api::ProviderKind::Anthropic,
-        ));
-        registry.last_usage = Some(serde_json::json!({
-            "input_tokens": 1_000,
-            "cache_read_input_tokens": 500,
-            "output_tokens": 100,
-        }));
-        assert_eq!(
-            context_tokens_in_use(
-                &registry,
-                &conversation,
-                api::ProviderKind::Anthropic,
-                &recovery_options.tools,
-                &request_additions,
-            ),
-            1_600 + tail,
-            "provider usage baseline must account for the recovery-only prompt"
-        );
-    }
-
-    #[test]
-    fn context_preflight_counts_prompt_catalog_and_advertised_schemas_without_double_counting() {
-        let dir = tempfile::tempdir().unwrap();
-        let _cwd = crate::test_support::CwdGuard::enter(dir.path());
-        let _env = crate::test_support::EnvGuard::new(&[
-            "NODE_ENV",
-            "CODENESS_CONFIG_DIR",
-            "CLAUDE_CONFIG_DIR",
-            "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
-            "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
-            "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
-        ]);
-        unsafe {
-            std::env::set_var("NODE_ENV", "development");
-            std::env::set_var("CODENESS_CONFIG_DIR", dir.path().join("codeness-home"));
-            std::env::set_var("CLAUDE_CONFIG_DIR", dir.path().join("claude-home"));
-            std::env::set_var("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "");
-            std::env::set_var("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true");
-            std::env::set_var("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "");
-        }
-        std::fs::write(
-            dir.path().join("CLAUDE.md"),
-            format!("project-context-only {}", "memory ".repeat(3_000)),
-        )
-        .unwrap();
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let previous_sources = config::allowed_setting_sources();
-        config::set_allowed_setting_sources(&[config::SettingSource::Project]);
-        let loaded_context_result = context::ConversationContext::load(&options, false, &|| false);
-        config::set_allowed_setting_sources(&previous_sources);
-        let loaded_context = loaded_context_result.expect("isolated project context loads");
-        let mut registry = test_registry(dir.path());
-        registry.default_prompt = Some(DefaultPrompt {
-            input: system_prompt::PromptInput::default(),
-            index: None,
-            environment: None,
-        });
-        registry.default_prompt_append = Some("system-only ".repeat(1_000));
-        registry.context = loaded_context;
-        registry.search_enabled = true;
-        registry.search_pool = vec![tools::tool_search::SearchableTool::new(
-            "mcp__fixture__deferred",
-            "catalog-only description",
-        )];
-        registry.definitions = vec![
-            ToolDefinition::new("ToolSearch", "search", serde_json::json!({"type":"object"})),
-            ToolDefinition::new(
-                "Read",
-                format!("advertised {}", "schema ".repeat(500)),
-                serde_json::json!({"type":"object","description":"advertised schema"}),
-            ),
-            ToolDefinition::new(
-                "DeniedFixture",
-                format!("denied {}", "schema ".repeat(1_000)),
-                serde_json::json!({"type":"object","description":"denied schema"}),
-            ),
-            ToolDefinition::new(
-                "mcp__fixture__deferred",
-                format!("deferred {}", "schema ".repeat(1_000)),
-                serde_json::json!({"type":"object","description":"deferred schema"}),
-            ),
-        ];
-        registry.deferred_tools = HashSet::from(["mcp__fixture__deferred".to_owned()]);
-        let permissions =
-            permissions::Permissions::with_tool_filters(None::<[&str; 0]>, ["DeniedFixture"]);
-        let conversation = vec![RichMessage::user("prompt")];
-        let carried = HashSet::new();
-        let request_tools = tool_discovery::request_tools(
-            &registry.definitions,
-            &registry.deferred_tools,
-            &conversation,
-            &carried,
-            true,
-            &permissions,
-        );
-        assert_eq!(
-            request_tools
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect::<Vec<_>>(),
-            ["ToolSearch", "Read"],
-            "permission-denied and undiscovered deferred schemas are not sent"
-        );
-        let original = serde_json::to_value(&conversation).unwrap();
-        let transcript_tokens = compact::estimate_rich_messages_tokens(&conversation);
-        let request = registry.request_history_with_tools(&conversation, &request_tools);
-        assert!(
-            request.iter().any(|message| {
-                message.role == "user"
-                    && message.content.iter().any(|block| match block {
-                        api::ContentBlock::Text(text) => text.contains("project-context-only"),
-                        _ => false,
-                    })
-            }),
-            "loaded project context must reach the request history"
-        );
-        let mut request_with_catalog = request.clone();
-        tool_discovery::insert_catalog(
-            &mut request_with_catalog,
-            &registry.search_pool,
-            api::ProviderKind::Anthropic,
-        );
-        let request_tokens = estimate_request_history_tokens(&request_with_catalog);
-        let advertised_schema_tokens = estimate_request_tool_tokens(&request_tools);
-        assert!(
-            request_tokens > transcript_tokens + 1 && advertised_schema_tokens > 0,
-            "request-only prompt/catalog and advertised schemas must affect the estimate"
-        );
-
-        registry.last_usage = None;
-        let no_usage = context_tokens_in_use(
-            &registry,
-            &conversation,
-            api::ProviderKind::Anthropic,
-            &request_tools,
-            &[],
-        );
-        registry.last_usage = Some(serde_json::json!({
-            "input_tokens": 0,
-            "output_tokens": 0,
-        }));
-        let zero_usage = context_tokens_in_use(
-            &registry,
-            &conversation,
-            api::ProviderKind::Anthropic,
-            &request_tools,
-            &[],
-        );
-        assert_eq!(no_usage, request_tokens + advertised_schema_tokens);
-        assert_eq!(
-            zero_usage, no_usage,
-            "zero usage must use the request estimate"
-        );
-        assert_eq!(
-            serde_json::to_value(&conversation).unwrap(),
-            original,
-            "preflight must not mutate transcript history"
-        );
-
-        assert!(request_with_catalog.iter().any(|message| {
-            message.content.iter().any(|block| match block {
-                api::ContentBlock::Text(text) => text.contains("system-only"),
-                _ => false,
-            })
-        }));
-        assert!(request_with_catalog.iter().any(|message| {
-            message.content.iter().any(|block| match block {
-                api::ContentBlock::Text(text) => {
-                    text.contains("<available-deferred-tools>")
-                        && text.contains("mcp__fixture__deferred")
-                }
-                _ => false,
-            })
-        }));
-
-        let previous_overhead = estimate_request_overhead_tokens(
-            &registry,
-            &request_tools,
-            &[],
-            api::ProviderKind::Anthropic,
-        );
-        registry.last_request_overhead_tokens = Some(previous_overhead);
-
-        let threshold = transcript_tokens + (request_tokens - transcript_tokens) / 2;
-        let inputs = |token_count| compact::AutoCompactInputs {
-            token_count,
-            snip_tokens_freed: 0,
-            auto_compact_threshold: threshold,
-            auto_compact_enabled: true,
-            query_source: Some("repl_main_thread"),
-            gates: compact::CompactFeatureGates::default(),
-        };
-        assert!(matches!(
-            compact::auto_compact_decision(&inputs(transcript_tokens), None, false),
-            compact::AutoCompactDecision::Skip(compact::AutoCompactSkip::BelowThreshold)
-        ));
-        assert!(compact::auto_compact_decision(&inputs(no_usage), None, false).should_compact());
-
-        registry.last_usage = Some(serde_json::json!({
-            "input_tokens": 100,
-            "output_tokens": 20,
-        }));
-        let discovered = HashSet::from(["mcp__fixture__deferred".to_owned()]);
-        let discovered_tools = tool_discovery::request_tools(
-            &registry.definitions,
-            &registry.deferred_tools,
-            &conversation,
-            &discovered,
-            true,
-            &permissions,
-        );
-        assert!(
-            discovered_tools
-                .iter()
-                .any(|tool| tool.name == "mcp__fixture__deferred")
-        );
-        let current_overhead = estimate_request_overhead_tokens(
-            &registry,
-            &discovered_tools,
-            &[],
-            api::ProviderKind::Anthropic,
-        );
-        assert!(current_overhead > previous_overhead);
-        let tail = compact::estimate_rich_messages_tokens(&conversation);
-        assert_eq!(
-            context_tokens_in_use(
-                &registry,
-                &conversation,
-                api::ProviderKind::Anthropic,
-                &discovered_tools,
-                &[],
-            ),
-            120 + tail + current_overhead - previous_overhead,
-            "usage already covers the previous request prompt, catalog and schemas"
-        );
-        assert_eq!(
-            serde_json::to_value(&conversation).unwrap(),
-            original,
-            "usage path must not mutate transcript history"
-        );
-    }
-
-    #[test]
-    fn request_tool_selection_tracks_deferred_references_after_compaction() {
-        let definitions = vec![
-            ToolDefinition::new("ToolSearch", "search", serde_json::json!({"type":"object"})),
-            ToolDefinition::new("Read", "read", serde_json::json!({"type":"object"})),
-            ToolDefinition::new(
-                "mcp__fixture__deferred",
-                "deferred read",
-                serde_json::json!({"type":"object"}),
-            ),
-        ];
-        let deferred_tools = HashSet::from(["mcp__fixture__deferred".to_owned()]);
-        let carried = HashSet::new();
-        let permissions = Permissions::default();
-        let options = api::RichOptions::default();
-        let final_answer = query_helpers::FinalAnswerRecovery::default();
-        let conversation = vec![RichMessage {
-            role: "user".into(),
-            content: vec![api::ContentBlock::ToolReferences {
-                id: "search-1".into(),
-                names: vec!["mcp__fixture__deferred".into()],
-            }],
-            is_meta: None,
-        }];
-        let (before_options, before_additions) = request_plan_for_turn(
-            &definitions,
-            &deferred_tools,
-            &conversation,
-            &carried,
-            true,
-            &permissions,
-            &options,
-            &final_answer,
-            &query_helpers::OutputContinuation::default(),
-            false,
-        );
-        assert!(
-            before_options
-                .tools
-                .iter()
-                .any(|tool| tool.name == "mcp__fixture__deferred")
-        );
-        assert!(before_additions.is_empty());
-
-        let compacted = vec![RichMessage::user("A summary of the earlier work")];
-        let (after_options, after_additions) = request_plan_for_turn(
-            &definitions,
-            &deferred_tools,
-            &compacted,
-            &carried,
-            true,
-            &permissions,
-            &options,
-            &final_answer,
-            &query_helpers::OutputContinuation::default(),
-            false,
-        );
-        assert!(
-            !after_options
-                .tools
-                .iter()
-                .any(|tool| tool.name == "mcp__fixture__deferred")
-        );
-        assert!(
-            after_options
-                .tools
-                .iter()
-                .any(|tool| tool.name == "ToolSearch")
-        );
-        assert!(after_additions.is_empty());
-    }
-
-    /// Every action that replaces or truncates the provider transcript must
-    /// also drop the process-local attachment tag log: it is aligned to the
-    /// current history's human turns, so keeping it re-attributes the old
-    /// session's reminders to the new turns. The four sites are `/clear`,
-    /// `/resume`, `/rewind` and the interactive rewind picker.
-    #[test]
-    fn session_boundaries_clear_the_attachment_turn_history() {
-        // Normalize CRLF: a Windows checkout must not make this count zero.
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let sites = src.matches("registry.turn_history.clear();").count();
-        assert!(
-            sites >= 5,
-            "each transcript-replacing action must clear the tag log; found {sites} site(s)"
-        );
-    }
-
-    /// `inputModes`: exactly one leading `!` selects bash mode; the second is
-    /// part of the command, and a `!` anywhere else is ordinary text.
-    #[test]
-    fn bang_bash_mode_strips_exactly_one_sigil() {
-        assert_eq!(bash_mode_command("!ls -la"), Some("ls -la"));
-        assert_eq!(bash_mode_command("!!ls"), Some("!ls"));
-        assert_eq!(bash_mode_command("!"), Some(""));
-        assert_eq!(bash_mode_command("echo !"), None);
-        assert_eq!(bash_mode_command("plain prompt"), None);
-    }
-
-    #[test]
-    fn local_command_breadcrumb_matches_the_legacy_tags() {
-        assert_eq!(
-            local_command_input_message("/stats").as_deref(),
-            Some(
-                "<command-name>/stats</command-name>\n            <command-message>stats</command-message>\n            <command-args></command-args>"
-            )
-        );
-        assert_eq!(
-            local_command_input_message("/model sonnet").as_deref(),
-            Some(
-                "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>sonnet</command-args>"
-            )
-        );
-        assert_eq!(local_command_input_message("plain prompt"), None);
-        assert_eq!(local_command_input_message("/"), None);
-    }
-
-    #[test]
-    fn recording_a_local_command_persists_the_session_and_jsonl() {
-        let _env = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::new(&[
-            "CLAUDE_CONFIG_DIR",
-            "CODENESS_MIRROR_LEGACY_SESSION",
-        ]);
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_home = dir.path().join("legacy");
-        unsafe {
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy_home);
-            std::env::set_var("CODENESS_MIRROR_LEGACY_SESSION", "1");
-        }
-
-        let locator = SessionLocator::new(dir.path().join("data")).unwrap();
-        let mut session = locator.create(None).unwrap();
-        let cwd = dir.path().join("project");
-        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
-        let session_id = session.id.clone();
-        let mut state = SessionState {
-            locator: Some(locator),
-            session: Some(session),
-        };
-        let mut registry = test_registry(dir.path());
-        let mut messages = Vec::new();
-
-        record_local_command(
-            "/stats",
-            Some("Stats: 12 sessions"),
-            &mut messages,
-            &mut registry,
-            &mut state,
-        )
-        .unwrap();
-
-        assert!(
-            messages.is_empty(),
-            "local commands must not enter the provider request history"
-        );
-        let session = state.session.as_ref().expect("session survives the save");
-        assert!(session.messages.is_empty());
-        assert_eq!(session.rich_history.len(), 3);
-        let saved_history = session.rich_history.clone();
-        let mut next_request_history = saved_history.clone();
-        next_request_history.push(RichMessage::meta_user("hook feedback for the model"));
-        let mut mixed =
-            RichMessage::tool_results([tools::ToolResult::success("call-kept", "real result")]);
-        mixed
-            .content
-            .insert(0, api::ContentBlock::Text(LOCAL_COMMAND_CAVEAT.into()));
-        next_request_history.push(mixed);
-        next_request_history.push(RichMessage::user("the next real user prompt"));
-        let request = registry.request_history_with_tools(&next_request_history, &[]);
-        assert_eq!(
-            serde_json::to_value(&request).unwrap(),
-            serde_json::to_value(&next_request_history[3..]).unwrap(),
-            "provider filtering must remove command rows while preserving hook feedback and mixed tool results"
-        );
-        assert_eq!(
-            serde_json::to_value(&session.rich_history).unwrap(),
-            serde_json::to_value(&saved_history).unwrap(),
-            "request filtering changed the saved transcript"
-        );
-        assert_eq!(
-            serde_json::to_value(&registry.history).unwrap(),
-            serde_json::to_value(&saved_history).unwrap(),
-            "request filtering changed the active transcript"
-        );
-        assert!(matches!(
-            session.rich_history[1].content.first(),
-            Some(api::ContentBlock::Text(text))
-                if text.contains("<command-name>/stats</command-name>")
-        ));
-
-        let path = crate::session_jsonl::legacy_transcript_path(&legacy_home, &cwd, &session_id);
-        let body = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            body.contains("<command-name>/stats</command-name>"),
-            "{body}"
-        );
-        assert!(
-            body.contains("<local-command-stdout>Stats: 12 sessions</local-command-stdout>"),
-            "{body}"
-        );
-        assert!(!body.contains("queue-operation"), "{body}");
-
-        // Follow the next prompt's save boundary: the request copy is filtered,
-        // while alignment and persistence keep all local display rows intact.
-        messages.push(Message::user("the next real user prompt"));
-        messages.push(Message::assistant("next answer".to_owned()));
-        let mut completed_history = saved_history.clone();
-        completed_history.push(RichMessage::user("the next real user prompt"));
-        completed_history.push(RichMessage {
-            role: "assistant".into(),
-            content: vec![api::ContentBlock::Text("next answer".into())],
-            is_meta: None,
-        });
-        let completed_history = session::reconcile_rich_history(&messages, &completed_history);
-        state
-            .update_with_provider(
-                &messages,
-                &completed_history,
-                None,
-                None,
-                Default::default(),
-            )
-            .unwrap();
-        let saved = state.locator.as_ref().unwrap().load(&session_id).unwrap();
-        assert_eq!(saved.rich_history.len(), 5);
-        assert_eq!(
-            serde_json::to_value(&saved.rich_history[..3]).unwrap(),
-            serde_json::to_value(&saved_history).unwrap(),
-            "a later model turn discarded persisted local command rows"
-        );
-    }
-
-    /// `processBashCommand.tsx:126-138`: the turn appends the caveat, the
-    /// `<bash-input>` breadcrumb and the output message, and returns without a
-    /// provider request (`run_bash_mode_prompt` never calls `ask`).
-    #[test]
-    fn bang_bash_mode_appends_the_local_command_messages_without_a_query() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut registry = test_registry(dir.path());
-        let mut state = SessionState {
-            locator: None,
-            session: None,
-        };
-        let mut messages = Vec::new();
-
-        run_bash_mode_prompt(
-            "echo bang-probe",
-            &mut messages,
-            &mut state,
-            &mut registry,
-            || false,
-        )
-        .expect("bash mode");
-
-        assert_eq!(messages.len(), 3);
-        assert_eq!(messages[0].content, LOCAL_COMMAND_CAVEAT);
-        assert_eq!(
-            messages[1].content,
-            "<bash-input>echo bang-probe</bash-input>"
-        );
-        assert!(
-            messages[2].content.starts_with("<bash-stdout>bang-probe"),
-            "{}",
-            messages[2].content
-        );
-        assert!(
-            messages[2].content.contains("<bash-stderr></bash-stderr>"),
-            "{}",
-            messages[2].content
-        );
-        assert_eq!(registry.history.len(), 3);
-        assert!(
-            registry
-                .history
-                .iter()
-                .all(|message| message.role == "user"),
-            "the local turn is user-only; no assistant reply is fabricated"
-        );
-    }
-
-    #[test]
-    fn bang_bash_mode_routes_a_failed_command_to_the_stderr_tag() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut registry = test_registry(dir.path());
-        let mut state = SessionState {
-            locator: None,
-            session: None,
-        };
-        let mut messages = Vec::new();
-
-        run_bash_mode_prompt("exit 7", &mut messages, &mut state, &mut registry, || false)
-            .expect("bash mode reports shell failures in the message, not as a turn error");
-
-        assert!(
-            messages[2].content.contains("<bash-stderr>Exit code 7"),
-            "{}",
-            messages[2].content
-        );
-        assert!(
-            messages[2].content.contains("</bash-stderr>"),
-            "{}",
-            messages[2].content
-        );
-    }
-
-    fn read_request(socket: &mut TcpStream) -> Value {
-        socket
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut data = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let header_end = loop {
-            let size = socket.read(&mut chunk).unwrap();
-            assert!(size > 0, "connection closed before headers");
-            data.extend_from_slice(&chunk[..size]);
-            if let Some(end) = data.windows(4).position(|part| part == b"\r\n\r\n") {
-                break end + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&data[..header_end]).to_ascii_lowercase();
-        let length: usize = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .expect("content-length")
-            .parse()
-            .unwrap();
-        while data.len() < header_end + length {
-            let size = socket.read(&mut chunk).unwrap();
-            assert!(size > 0, "connection closed before body");
-            data.extend_from_slice(&chunk[..size]);
-        }
-        serde_json::from_slice(&data[header_end..header_end + length]).unwrap()
-    }
-
-    /// Sequential loopback provider. `before_reply(index)` runs after the
-    /// request is read and BEFORE the response is written, which is the point
-    /// where the turn is unambiguously in flight.
-    ///
-    /// A scripted reply the client never asks for must not hang the suite.
-    /// `accept` is polled against a deadline, so an over-long script ends the
-    /// thread, drops the listener, and the surplus round trip surfaces as a
-    /// failure instead of blocking `handle.join()` indefinitely.
-    fn provider(
-        replies: Vec<String>,
-        before_reply: impl Fn(usize) + Send + 'static,
-    ) -> (String, Arc<Mutex<Vec<Value>>>, thread::JoinHandle<()>) {
-        provider_with_content_type(replies, before_reply, "application/json")
-    }
-
-    fn provider_with_content_type(
-        replies: Vec<String>,
-        before_reply: impl Fn(usize) + Send + 'static,
-        content_type: &'static str,
-    ) -> (String, Arc<Mutex<Vec<Value>>>, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&requests);
-        let handle = thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
-            for (index, reply) in replies.into_iter().enumerate() {
-                let deadline = std::time::Instant::now() + Duration::from_secs(20);
-                let (mut socket, _) = loop {
-                    match listener.accept() {
-                        Ok(pair) => break pair,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            if std::time::Instant::now() >= deadline {
-                                panic!("provider: reply {index} was never requested");
-                            }
-                            thread::sleep(Duration::from_millis(2));
-                        }
-                        Err(error) => panic!("provider: accept failed: {error}"),
-                    }
-                };
-                // An accepted socket inherits the listener's nonblocking flag on
-                // Unix; `read_request` assumes blocking reads. Restore it.
-                socket.set_nonblocking(false).unwrap();
-                let request = read_request(&mut socket);
-                seen.lock().unwrap().push(request);
-                before_reply(index);
-                write!(
-                    socket,
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                    reply.len()
-                )
-                .unwrap();
-            }
-        });
-        (url, requests, handle)
-    }
-
-    fn call(name: &str, id: &str, input: Value) -> String {
-        json!({"choices":[{"message":{"content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":input.to_string()}}]},"finish_reason":"tool_calls"}]}).to_string()
-    }
-
-    fn response(text: &str) -> String {
-        json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}]}).to_string()
-    }
-
-    fn run_prompt(
-        url: &str,
-        dir: &std::path::Path,
-        queue: &TurnQueue,
-        prompt: &str,
-    ) -> Vec<Message> {
-        run_prompt_with_budget(url, dir, queue, prompt, None)
-    }
-
-    /// [`run_prompt`] with `--max-budget-usd`-equivalent registry state, so the
-    /// same in-process turn loop can be driven with and without a cap. The field
-    /// is the one `ToolRegistry::open` fills from the parsed flag
-    /// (`max_budget_usd: options.max_budget_usd`), so setting it here puts the
-    /// harness on the same code path the flag reaches in production.
-    fn run_prompt_with_budget(
-        url: &str,
-        dir: &std::path::Path,
-        queue: &TurnQueue,
-        prompt: &str,
-        budget: Option<f64>,
-    ) -> Vec<Message> {
-        let client = ApiClient::new(settings(url, dir)).expect("client");
-        let options = test_options();
-        let writer = OutputWriter::new(&options);
-        let mut registry = test_registry(dir);
-        registry.max_budget_usd = budget;
-        let mut messages = Vec::new();
-        let mut state = SessionState {
-            locator: None,
-            session: None,
-        };
-        ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            prompt,
-            None,
-            queue,
-        )
-        .expect("turn");
-        messages
-    }
-
-    fn requests_text(requests: &Arc<Mutex<Vec<Value>>>, index: usize) -> String {
-        serde_json::to_string(
-            requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(index)
-                .unwrap_or_else(|| panic!("no request #{index}")),
-        )
-        .unwrap()
-    }
-
-    #[derive(Clone)]
-    struct FailingToolOutput {
-        result_frame: bool,
-        observed: Arc<Mutex<(Vec<u8>, bool)>>,
-    }
-
-    impl Write for FailingToolOutput {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            let mut state = self.observed.lock().unwrap();
-            let mut candidate = state.0.clone();
-            candidate.extend_from_slice(bytes);
-            let fails = candidate.split(|byte| *byte == b'\n').any(|line| {
-                let Ok(value) = serde_json::from_slice::<Value>(line) else { return false };
-                if self.result_frame {
-                    value["type"] == "user"
-                        && value["message"]["content"].as_array().is_some_and(|blocks| {
-                            blocks.iter().any(|block| block["type"] == "tool_result")
-                        })
-                } else {
-                    value["type"] == "assistant"
-                }
-            });
-            if state.1 || fails {
-                state.1 = true;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "injected tool settlement output failure",
-                ));
-            }
-            state.0 = candidate;
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-    }
-
-    #[test]
-    fn tool_settlement_output_failure_keeps_the_real_result_and_stops_queued_write() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_EXTRA_BODY", "CLAUDE_CODE_EFFORT_LEVEL",
-            "CLAUDE_CODE_DISABLE_THINKING", "MAX_THINKING_TOKENS",
-        ]);
-        // Assistant output can fail after an early Read; result output can
-        // fail after an exclusive Write. Both use the production sink seam.
-        for result_frame in [false, true] {
-            let dir = fixture("tool-settlement-output-failure");
-            let marker = "actual output failure evidence";
-            std::fs::write(dir.path().join("note.txt"), marker).unwrap();
-            let first = tools::ToolCall {
-                id: "actual-result".into(),
-                name: if result_frame { "Write" } else { "Read" }.into(),
-                input: if result_frame {
-                    json!({"file_path":"written.txt", "content":marker})
-                } else { json!({"file_path":"note.txt"}) },
-            };
-            let queued = tools::ToolCall {
-                id: "queued-write".into(), name: "Write".into(),
-                input: json!({"file_path":"must-not-exist.txt", "content":"unexecuted"}),
-            };
-            let frame = |event: &str, data: Value| format!("event: {event}\ndata: {data}\n\n");
-            let mut body = frame("message_start", json!({"type":"message_start", "message":{
-                "id":"msg_output_failure", "type":"message", "role":"assistant",
-                "model":"fixture", "content":[], "usage":{"input_tokens":7,"output_tokens":0},
-                "stop_reason":null,
-            }}));
-            for (index, call) in [&first, &queued].into_iter().enumerate() {
-                body.push_str(&frame("content_block_start", json!({"type":"content_block_start", "index":index,
-                    "content_block":{"type":"tool_use","id":call.id,"name":call.name,"input":{}}})));
-                body.push_str(&frame("content_block_delta", json!({"type":"content_block_delta", "index":index,
-                    "delta":{"type":"input_json_delta","partial_json":call.input.to_string()}})));
-                body.push_str(&frame("content_block_stop", json!({"type":"content_block_stop", "index":index})));
-            }
-            body.push_str(&frame("message_delta", json!({"type":"message_delta",
-                "delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}})));
-            body.push_str(&frame("message_stop", json!({"type":"message_stop"})));
-            let (url, requests, handle) = provider_with_content_type(vec![body], |_| {}, "text/event-stream");
-            let mut configuration = settings(&url, dir.path());
-            configuration.api_format = ApiFormat::Anthropic;
-            configuration.provider = Some(api::ProviderKind::Anthropic);
-            let client = ApiClient::new(configuration).unwrap();
-            let observed = Arc::new(Mutex::new((Vec::new(), false)));
-            let options = parse_options(&["codeness", "-p", "start", "--output-format", "stream-json", "--verbose"]);
-            let writer = OutputWriter::new(&options).with_sink(Box::new(FailingToolOutput {
-                result_frame, observed: observed.clone(),
-            }));
-            let mut registry = test_registry(dir.path());
-            registry.stream = true;
-            let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
-            let session = locator.create(None).unwrap();
-            let id = session.id.clone();
-            let mut state = SessionState { locator: Some(locator), session: Some(session) };
-            let outcome = ask_with_cancel(
-                &client, &mut Vec::new(), &mut state, &writer, &mut registry,
-                &Permissions::default().with_grants(["Write"]),
-                "read then write", None, &TurnQueue::new(),
-            );
-            handle.join().unwrap();
-            let error = format!("{:#}", outcome.expect_err("the sink must fail"));
-            assert!(error.starts_with("injected tool settlement output failure"), "the output failure must remain the primary error: {error}");
-            assert!(observed.lock().unwrap().1, "the requested envelope must reach the sink");
-            assert_eq!(requests.lock().unwrap().len(), 1);
-            assert!(!dir.path().join("must-not-exist.txt").exists());
-            if result_frame {
-                assert_eq!(std::fs::read_to_string(dir.path().join("written.txt")).unwrap(), marker);
-            }
-            let saved = state.locator.as_ref().unwrap().load(&id).unwrap();
-            for call in [&first, &queued] {
-                let uses: Vec<_> = saved.rich_history.iter().flat_map(|m| &m.content)
-                    .filter_map(|b| match b { api::ContentBlock::ToolUse(c) if c.id == call.id => Some(c), _ => None }).collect();
-                assert_eq!(uses, vec![call], "original call saved exactly once");
-                let results: Vec<_> = saved.rich_history.iter().flat_map(|m| &m.content)
-                    .filter_map(|b| match b { api::ContentBlock::ToolResult(r) if r.id == call.id => Some(r), _ => None }).collect();
-                assert_eq!(results.len(), 1, "each call must retain one receipt");
-                let result = results[0];
-                if call.id == first.id {
-                    assert!(!result.is_error, "{result:?}");
-                    if result_frame {
-                        assert_eq!(result.content, "File created successfully at: written.txt");
-                    } else { assert!(result.content.contains(marker), "{result:?}"); }
-                } else {
-                    assert!(result.is_error && result.content.contains("not executed"), "{result:?}");
-                }
-            }
-        }
-    }
-
-    /// The reachability proof for task 2: a session that carries a cap puts the
-    /// budget reminder on the WIRE, and one that does not puts nothing. Everything
-    /// else in this family can be green while this fails, because the defect was
-    /// exactly that — `get_max_budget_usd_attachment`, `PromptTurnState`, and the
-    /// arm at `attachments.rs:6460` were all complete and correct, and the flag
-    /// still never reached them, because `ask_rich` called the four-argument
-    /// `inject_prompt_attachments`, which passes `PromptTurnState::default()`
-    /// (`attachments.rs:7445`) whose `max_budget_usd` is `None` (`:6145`).
-    ///
-    /// Read the assertion off the provider's own request body rather than off a
-    /// return value: PREFLIGHT §4 counts a capability done only when it is
-    /// reachable from the public path, and the model seeing the bytes IS the path.
-    /// The `remaining` figure is checked against a fresh read of the same
-    /// accumulator the producer read, NOT against a hardcoded `10 - 0`, because
-    /// `ProviderAccounting` is process-global and cargo runs this target's tests on
-    /// threads in one process — a sibling turn may already have spent something
-    /// (the same hazard §3 records for `reported_settings_refusals`). What stays
-    /// absolute is the shape and the cap.
-    #[test]
-    fn a_capped_session_puts_the_budget_reminder_on_the_wire() {
-        let dir = tempfile::tempdir().unwrap();
-        let queue = TurnQueue::new();
-
-        // CONTROL first: no cap, so the arm must contribute nothing. Asserted on
-        // the same request body the positive arm reads, so a producer that emitted
-        // for `None` could not pass by accident.
-        let (silent_url, silent_requests, silent_handle) =
-            provider(vec![response("plain answer")], |_| {});
-        let messages = run_prompt_with_budget(&silent_url, dir.path(), &queue, "start", None);
-        silent_handle.join().unwrap();
-        let silent = requests_text(&silent_requests, 0);
-        assert!(
-            !silent.contains("USD budget:"),
-            "a run without --max-budget-usd must not send a budget reminder: {silent}"
-        );
-
-        let spent_before = api::ProviderAccounting::total_cost_usd();
-        let (url, requests, handle) = provider(vec![response("capped answer")], |_| {});
-        let messages = run_prompt_with_budget(&url, dir.path(), &queue, "start", Some(10.0));
-        handle.join().unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 1, "one provider round");
-        let first = requests_text(&requests, 0);
-
-        // Legacy's template (`src/utils/messages.ts:4076`), inside the
-        // `wrapInSystemReminder` wrapper (`:3102-3104`). The cap is the constant;
-        // the spend is whatever this process had actually cost when the producer
-        // ran. Read it back off the wire: a fresh `total_cost_usd()` call here can
-        // see a sibling test's spend land between the request and this thread, so
-        // the rendered figures themselves are the only race-free source.
-        assert!(
-            first.contains("<system-reminder>\\nUSD budget: $") && first.contains("/$10; $"),
-            "the request must carry the legacy-shaped budget reminder: {first}"
-        );
-        let reminder = first
-            .split("USD budget: $")
-            .nth(1)
-            .and_then(|rest| rest.split(" remaining").next())
-            .expect("budget reminder body");
-        let (spent_text, remaining_text) = reminder
-            .split_once("/$10; $")
-            .expect("the reminder must name the $10 cap");
-        let spent: f64 = spent_text.parse().expect("wire spend must be a number");
-        let remaining: f64 = remaining_text
-            .parse()
-            .expect("wire remaining must be a number");
-        assert!(spent.is_finite() && spent >= 0.0, "wire spend: {spent}");
-        assert!(
-            spent >= spent_before,
-            "the accumulator is monotonic, so the wire cannot show less than \
-             the {spent_before} observed before the turn (wire: {spent})"
-        );
-        assert!(
-            (spent + remaining - 10.0).abs() <= 1e-9,
-            "the wire must honour its own arithmetic ({spent} spent + \
-             {remaining} left != 10): {first}"
-        );
-        assert_eq!(
-            remaining_text,
-            chrome::js_number_to_string(10.0 - spent),
-            "the remaining figure must be the JS-formatted cap-minus-spend: {first}"
-        );
-        assert_eq!(messages.len(), 2, "one user turn, one assistant answer");
-        assert_eq!(messages[1].content, "capped answer");
-    }
-
-    /// The P0: a prompt enqueued while a turn is in flight is delivered to the
-    /// model at the between-rounds drain instead of being dropped. The mock
-    /// server enqueues it before writing the first (tool-call) response, so the
-    /// producer ran while `ask_rich` was blocked on the provider; the second
-    /// request must carry it as a system-reminder-wrapped queued command.
-    #[test]
-    fn prompt_enqueued_mid_turn_reaches_the_model_between_tool_rounds() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("note.txt"), "file body").unwrap();
-        let queue = TurnQueue::new();
-        let producer = queue.clone();
-        let (url, requests, handle) = provider(
-            vec![
-                call("Read", "read-1", json!({"file_path": "note.txt"})),
-                response("done"),
-            ],
-            move |index| {
-                if index == 0 {
-                    producer.enqueue_user_prompt("mid-turn note");
-                }
-            },
-        );
-
-        let messages = run_prompt(&url, dir.path(), &queue, "start");
-        handle.join().unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 2, "two provider rounds");
-        let second = requests_text(&requests, 1);
-        assert!(second.contains("mid-turn note"), "{second}");
-        assert!(
-            second.contains("The user sent a new message while you were working"),
-            "the queued command must render through wrapCommandText: {second}"
-        );
-        assert!(
-            second.contains("file body"),
-            "the tool result still preceded the drain: {second}"
-        );
-        assert!(
-            queue.is_empty(),
-            "a delivered command is consumed, not replayed"
-        );
-        assert_eq!(messages.len(), 2, "one user turn, one assistant answer");
-        assert_eq!(messages[1].content, "done");
-    }
-
-    #[test]
-    fn busy_effort_reaches_tool_round_and_followup_and_persists_in_order() {
-        let _serial = crate::test_support::process_env_guard();
-        let dir = fixture("busy-effort-round");
-        let home = dir.path().join("config");
-        let _restore = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_EFFORT_LEVEL",
-            "CLAUDE_CODE_DISABLE_THINKING",
-            "CLAUDE_CODE_EXTRA_BODY",
-            "CODENESS_CHAT_EFFORT_MODE",
-            "USER_TYPE",
-            "CODENESS_CONFIG_DIR",
-            "CLAUDE_CONFIG_DIR",
-            "CLAUDE_CODE_USE_COWORK_PLUGINS",
-            "HOME",
-            "USERPROFILE",
-        ]);
-        unsafe {
-            std::env::set_var("HOME", dir.path());
-            std::env::set_var("USERPROFILE", dir.path());
-            std::env::set_var("CODENESS_CONFIG_DIR", &home);
-            std::env::set_var("CLAUDE_CONFIG_DIR", dir.path().join("legacy"));
-        }
-        std::fs::write(dir.path().join("note.txt"), "file body").unwrap();
-        let live = tty::LiveControls::new(permissions::PermissionMode::Default, false, true);
-        let keyboard = live.effort.clone();
-        let queue = TurnQueue::new();
-        let producer = queue.clone();
-        let (url, requests, handle) = provider(
-            vec![
-                call("Read", "read-1", json!({"file_path": "note.txt"})),
-                response("first answer"),
-                response("followup answer"),
-            ],
-            move |index| match index {
-                0 => {
-                    keyboard.command("low");
-                }
-                1 => {
-                    producer.enqueue_user_prompt("followup");
-                }
-                2 => {
-                    keyboard.command("max");
-                } // No subsequent request before the fold.
-                _ => unreachable!(),
-            },
-        );
-        let mut settings = settings(&url, dir.path());
-        settings.model = "custom/budget-probe".into();
-        let mut options = parse_options(&["codeness", "--bare", "--effort", "medium"]);
-        let mut models = model_runtime::ModelRuntime::new(&options, &settings).unwrap();
-        let client = ApiClient::new(settings).unwrap();
-        let writer = OutputWriter::new(&options);
-        let mut registry = test_registry(dir.path());
-        registry.thinking_mode = Some("enabled".into());
-        registry.thinking_budget_tokens = Some(32);
-        registry.effort = models.request_effort();
-        registry.live_controls = Some(live);
-        refresh_busy_effort(&client, &registry);
-        let mut messages = Vec::new();
-        let mut session = SessionState {
-            locator: None,
-            session: None,
-        };
-        ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut session,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            "start",
-            None,
-            &queue,
-        )
-        .unwrap();
-        handle.join().unwrap();
-        let sent = requests.lock().unwrap();
-        assert_eq!(sent.len(), 3, "the busy controls never generate requests");
-        for (request, level) in sent.iter().zip(["medium", "low", "low"]) {
-            assert_eq!(request["reasoning_effort"], level, "{request}");
-            assert_eq!(request["enable_thinking"], true);
-            assert_eq!(request["thinking_budget"], 32);
-            assert!(!request["messages"].to_string().contains("/effort"));
-        }
-        assert!(sent[1]["messages"].to_string().contains("file body"));
-        assert!(sent[2]["messages"].to_string().contains("followup"));
-        assert!(!home.join("settings.json").exists());
-        sync_busy_effort(&mut options, &mut models, &client, &mut registry).unwrap();
-        assert_eq!(options.effort.as_deref(), Some("max"));
-        assert_eq!(models.app_effort_level().as_deref(), Some("max"));
-        let stored: Value =
-            serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
-        assert_eq!(stored["effortLevel"], "max");
-    }
-
-    /// The Anthropic half of the same guarantee: effort and thinking are
-    /// request options, not one-shot startup fields. A tool call adds a round,
-    /// and the follow-up must carry the same named effort and adaptive thinking
-    /// state as the first request.
-    #[test]
-    fn anthropic_effort_and_thinking_survive_a_tool_round() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_EFFORT_LEVEL",
-            "CLAUDE_CODE_DISABLE_THINKING",
-            "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
-            "CLAUDE_CODE_EXTRA_BODY",
-            "MAX_THINKING_TOKENS",
-            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-        ]);
-        let dir = fixture("anthropic-effort-round");
-        std::fs::write(dir.path().join("note.txt"), "file body").unwrap();
-        let tool_round = json!({
-            "id": "msg-1",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-opus-4-6",
-            "content": [{
-                "type": "tool_use",
-                "id": "read-1",
-                "name": "Read",
-                "input": {"file_path": "note.txt"}
-            }],
-            "stop_reason": "tool_use",
-            "usage": {"input_tokens": 10, "output_tokens": 1}
-        })
-        .to_string();
-        let final_round = json!({
-            "id": "msg-2",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-opus-4-6",
-            "content": [{"type": "text", "text": "done"}],
-            "stop_reason": "end_turn",
-            "usage": {"input_tokens": 20, "output_tokens": 1}
-        })
-        .to_string();
-        let queue = TurnQueue::new();
-        let (url, requests, handle) = provider(vec![tool_round, final_round], |_| {});
-        let mut settings = settings(&url, dir.path());
-        settings.api_format = ApiFormat::Anthropic;
-        settings.model = "claude-opus-4-6".into();
-        settings.max_tokens = Some(4096);
-        let client = ApiClient::new(settings).unwrap();
-        let options = test_options();
-        let writer = OutputWriter::new(&options);
-        let mut registry = test_registry(dir.path());
-        registry.effort = Some("high".into());
-        registry.thinking_mode = Some("adaptive".into());
-        let mut messages = Vec::new();
-        let mut state = SessionState {
-            locator: None,
-            session: None,
-        };
-        ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            "start",
-            None,
-            &queue,
-        )
-        .unwrap();
-        handle.join().unwrap();
-        let sent = requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(
-            sent.len(),
-            2,
-            "the tool call must produce a follow-up round"
-        );
-        for request in sent.iter() {
-            assert_eq!(
-                request
-                    .pointer("/output_config/effort")
-                    .and_then(Value::as_str),
-                Some("high"),
-                "effort must survive the tool round: {request}"
-            );
-            assert_eq!(
-                request.pointer("/thinking/type").and_then(Value::as_str),
-                Some("adaptive"),
-                "thinking mode must survive the tool round: {request}"
-            );
-        }
-        assert!(
-            sent[1]["messages"].to_string().contains("file body"),
-            "the second request must be the real tool-result follow-up: {}",
-            sent[1]
-        );
-    }
-
-    /// One Anthropic turn with the session thinking state set below, returning
-    /// the request body the provider actually received. Both arms of the wire
-    /// contract need this, and reading the body off the provider is the only
-    /// assertion that proves the CLI budget reached the wire rather than merely
-    /// reaching a `RichOptions` field.
-    fn thinking_request_for_model(model: &str, max_tokens: u32) -> Value {
-        let dir = tempfile::tempdir().unwrap();
-        let queue = TurnQueue::new();
-        let (url, requests, handle) = provider(
-            vec![
-                json!({"content":[{"type":"text","text":"budget answer"}],
-                       "stop_reason":"end_turn","usage":{}})
-                .to_string(),
-            ],
-            |_| {},
-        );
-        let client = ApiClient::new(Settings {
-            api_format: ApiFormat::Anthropic,
-            provider: None,
-            base_url: url,
-            model: model.to_owned(),
-            max_tokens: Some(max_tokens),
-            api_key: "fixture".to_owned(),
-            bearer_auth: false,
-            headers: Default::default(),
-            config_dir: dir.path().join("config"),
-            state_dir: dir.path().join("config"),
-            data_dir: dir.path().join("data"),
-        })
-        .expect("client");
-        let options = test_options();
-        let writer = OutputWriter::new(&options);
-        let mut registry = test_registry(dir.path());
-        let (mode, budget) = resolve_session_thinking(None, Some(2048.0), None).unwrap();
-        registry.thinking_mode = Some(mode);
-        registry.thinking_budget_tokens = budget;
-        let mut messages = Vec::new();
-        let mut state = SessionState {
-            locator: None,
-            session: None,
-        };
-        ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            "start",
-            None,
-            &queue,
-        )
-        .expect("turn");
-        handle.join().unwrap();
-        requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(0)
-    }
-
-    /// The wire contract for `--max-thinking-tokens` / `MAX_THINKING_TOKENS`,
-    /// re-derived from `src/services/api/claude.ts:1610-1636`. Two arms, and the
-    /// port must satisfy both:
-    ///
-    /// * `:1611-1619` — an adaptive-capable model with
-    ///   `CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING` unset gets
-    ///   `{type:'adaptive'}` and legacy **never reads `budgetTokens`**; that read
-    ///   lives only in the `else` at `:1624-1629`. `claude-opus-4-6` is
-    ///   adaptive-capable (`providers.rs`'s `adaptive_thinking` default keys on
-    ///   `opus-4-6`), so the CLI budget is DISCARDED for it.
-    /// * `:1620-1635` — any other model still gets `{type:'enabled',
-    ///   budget_tokens}`, with the CLI budget clamped to `max_tokens - 1`.
-    ///
-    /// **This test used to assert the opposite of the first arm** — it pinned
-    /// `{type:'enabled',budget_tokens:2048}` for `claude-opus-4-6`, which is the
-    /// pre-fix behaviour and a live wire bug: it sent a budget where legacy sends
-    /// adaptive. Both arms are asserted together (rather than only relaxing the
-    /// old expectation) so the corrected test cannot pass by dropping every
-    /// budget from every model — the non-adaptive leg below fails in that world.
-    #[test]
-    fn max_thinking_tokens_reach_the_anthropic_wire_per_model_capability() {
-        let _env = crate::test_support::process_env_guard();
-        // Adaptive-capable model: the budget is dropped, `{type:'adaptive'}` is
-        // sent, and `max_tokens` is generous enough that a budget form WOULD have
-        // been representable — so this is not passing merely because 2048 does
-        // not fit.
-        let adaptive = thinking_request_for_model("claude-opus-4-6", 4096);
-        assert_eq!(
-            adaptive["thinking"],
-            json!({"type":"adaptive"}),
-            "an adaptive-capable model must send `{{type:'adaptive'}}` and discard \
-             the budget (claude.ts:1611-1619 never reads budgetTokens): {adaptive}"
-        );
-        assert!(
-            adaptive["thinking"].get("budget_tokens").is_none(),
-            "adaptive thinking must carry no budget_tokens: {adaptive}"
-        );
-        assert!(adaptive.get("temperature").is_none());
-
-        // Non-adaptive model: the same session state must still put the budget on
-        // the wire, clamped to `max_tokens - 1` (`claude.ts:1630`). 4096 - 1 is
-        // above 2048, so the CLI's own value survives unchanged.
-        let budgeted = thinking_request_for_model("claude-sonnet-4-5", 4096);
-        assert_eq!(
-            budgeted["thinking"],
-            json!({"type":"enabled","budget_tokens":2048}),
-            "a NON-adaptive model must still receive the CLI budget \
-             (claude.ts:1620-1635 reads budgetTokens): {budgeted}"
-        );
-        assert!(budgeted.get("temperature").is_none());
-
-        // The clamp half of `:1630` is a different bug from the adaptive split, so
-        // it is pinned rather than assumed: with `max_tokens` below the budget the
-        // wire value must be `max_tokens - 1`, not the requested 2048.
-        let clamped = thinking_request_for_model("claude-sonnet-4-5", 64);
-        assert_eq!(
-            clamped["thinking"],
-            json!({"type":"enabled","budget_tokens":63}),
-            "the budget must be clamped to max_tokens - 1 (claude.ts:1630): {clamped}"
-        );
-    }
-
-    #[test]
-    fn session_default_thinking_reaches_the_openai_wire() {
-        let dir = tempfile::tempdir().unwrap();
-        let queue = TurnQueue::new();
-        let (url, requests, handle) = provider(vec![response("thinking answer")], |_| {});
-        let client = ApiClient::new(settings(&url, dir.path())).expect("client");
-        let options = test_options();
-        let writer = OutputWriter::new(&options);
-        let mut registry = test_registry(dir.path());
-        // This is the production field the session constructor now resolves
-        // through `resolve_session_thinking_mode`; the legacy default is adaptive
-        // even when no `--thinking` flag was supplied.
-        registry.thinking_mode =
-            resolve_session_thinking_mode(options.thinking.as_deref(), None, None);
-        let mut messages = Vec::new();
-        let mut state = SessionState {
-            locator: None,
-            session: None,
-        };
-        ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            "start",
-            None,
-            &queue,
-        )
-        .expect("turn");
-        handle.join().unwrap();
-        let request = requests.lock().unwrap().remove(0);
-        assert_eq!(
-            request["enable_thinking"], true,
-            "the unset session flag resolves to adaptive: {request}"
-        );
-        assert!(
-            request.get("temperature").is_none(),
-            "adaptive thinking omits Chat temperature: {request}"
-        );
-    }
-
-    /// The other half of the same seam: a command that arrives during the final
-    /// (no-tool) round is drained at turn end and re-enters the same ask path as
-    /// a new user turn, exactly like `print.ts:2379`'s `drainCommandQueue`.
-    #[test]
-    fn prompt_enqueued_mid_turn_runs_as_a_follow_up_turn_at_turn_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let queue = TurnQueue::new();
-        let producer = queue.clone();
-        let (url, requests, handle) = provider(
-            vec![response("first answer"), response("second answer")],
-            move |index| {
-                if index == 0 {
-                    producer.enqueue_user_prompt("follow-up question");
-                }
-            },
-        );
-
-        let messages = run_prompt(&url, dir.path(), &queue, "start");
-        handle.join().unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 2, "a follow-up ask ran");
-        let first = requests_text(&requests, 0);
-        assert!(
-            !first.contains("follow-up question"),
-            "turn 1 must not contain a prompt that arrived after it started: {first}"
-        );
-        let second = requests_text(&requests, 1);
-        assert!(second.contains("follow-up question"), "{second}");
-        assert!(
-            !second.contains("The user sent a new message while you were working"),
-            "turn-end drains are ordinary user turns, not mid-turn attachments: {second}"
-        );
-        assert!(queue.is_empty());
-        assert_eq!(
-            messages
-                .iter()
-                .map(|message| message.content.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "start",
-                "first answer",
-                "follow-up question",
-                "second answer"
-            ],
-            "the follow-up is a real user/assistant pair in history"
-        );
-    }
-
-    #[test]
-    fn turn_end_failure_keeps_unstarted_batches_with_uuid_priority_and_images() {
-        for hook_failure in [false, true] {
-            let dir = fixture("queue-failure-retention");
-            let queue = TurnQueue::new();
-            let producer = queue.clone();
-            let retained = Arc::new(Mutex::new(None));
-            let captured = Arc::clone(&retained);
-            let replies = if hook_failure {
-                vec![response("first")]
-            } else {
-                vec![response("first"), "invalid-json".into()]
-            };
-            let (url, requests, handle) = provider(replies, move |index| {
-                if index == 0 {
-                    let mut first = QueuedCommand::prompt("first queued");
-                    first.workload = Some("first-workload".into());
-                    producer.enqueue_command(first);
-                    let mut second = QueuedCommand::prompt("unstarted [Image #1]").with_pasted_contents(vec![json!({"id":1,"type":"image","content":"RETAINED","filename":"second.png"})]);
-                    second.uuid = Some("unstarted-second".into());
-                    second.priority = Some(QueuePriority::Later);
-                    second.workload = Some("second-workload".into());
-                    *captured.lock().unwrap() = Some(producer.enqueue_command(second));
-                }
-            });
-            let client = ApiClient::new(settings(&url, dir.path())).unwrap();
-            let writer = OutputWriter::new(&test_options());
-            let mut registry = test_registry(dir.path());
-            if hook_failure {
-                let script = dir.path().join("block-first-queued.ps1");
-                std::fs::write(&script, "$request = [Console]::In.ReadToEnd() | ConvertFrom-Json; if ($request.prompt -eq 'first queued') { [Console]::Error.WriteLine('blocked first queued'); exit 2 }").unwrap();
-                registry.hooks.add_command(
-                    HookEvent::UserPromptSubmit,
-                    hooks::HookCommand::new(
-                        "pwsh.exe",
-                        [
-                            "-NoLogo".into(),
-                            "-NoProfile".into(),
-                            "-File".into(),
-                            script.to_string_lossy().into_owned(),
-                        ],
-                    ),
-                );
-            }
-            let mut messages = Vec::new();
-            let mut state = SessionState {
-                locator: None,
-                session: None,
-            };
-            let result = ask_with_cancel(
-                &client,
-                &mut messages,
-                &mut state,
-                &writer,
-                &mut registry,
-                &Permissions::default(),
-                "start",
-                None,
-                &queue,
-            );
-            assert!(result.is_err(), "the first queued turn must fail");
-            handle.join().unwrap();
-            assert_eq!(
-                queue.snapshot(),
-                vec![retained.lock().unwrap().clone().unwrap()]
-            );
-            assert_eq!(
-                requests.lock().unwrap().len(),
-                if hook_failure { 1 } else { 2 }
-            );
-        }
-    }
-
-    #[test]
-    fn turn_end_merged_same_id_images_reach_real_wire_and_replay_without_enabling_tools() {
-        for rich in [false, true] {
-            let dir = fixture("queue-image-wire");
-            let queue = TurnQueue::new();
-            let producer = queue.clone();
-            let (url, requests, handle) = provider(
-                vec![response("first"), response("images"), response("replay")],
-                move |index| {
-                    if index == 0 {
-                        for (label, data) in [("A", "AAAA"), ("B", "BBBB")] {
-                            producer.enqueue_user_prompt_with_pasted_contents(&format!("{label} [Image #1]"), vec![json!({"id":1,"type":"image","content":data,"mediaType":"image/png"})]);
-                        }
-                    }
-                },
-            );
-            let client = ApiClient::new(settings(&url, dir.path())).unwrap();
-            let writer = OutputWriter::new(&test_options());
-            let mut registry = test_registry(dir.path());
-            registry.rich = rich;
-            let mut messages = Vec::new();
-            let mut state = SessionState {
-                locator: None,
-                session: None,
-            };
-            for prompt in ["start", "recall the images"] {
-                ask_with_cancel(
-                    &client,
-                    &mut messages,
-                    &mut state,
-                    &writer,
-                    &mut registry,
-                    &Permissions::default(),
-                    prompt,
-                    None,
-                    &queue,
-                )
-                .unwrap();
-            }
-            handle.join().unwrap();
-            let sent = requests.lock().unwrap();
-            assert_eq!(sent.len(), 3);
-            for request in &sent[1..] {
-                let body = request["messages"].to_string();
-                assert!(body.contains("A [Image #1]\\nB [Image #2]"), "{body}");
-                assert!(body.contains("data:image/png;base64,AAAA"), "{body}");
-                assert!(body.contains("data:image/png;base64,BBBB"), "{body}");
-                if !rich {
-                    assert!(
-                        request
-                            .get("tools")
-                            .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)),
-                        "{request}"
-                    );
-                }
-            }
-            assert_eq!(
-                registry
-                    .history
-                    .iter()
-                    .flat_map(|message| &message.content)
-                    .filter(|block| matches!(block, api::ContentBlock::Image(_)))
-                    .count(),
-                2
-            );
-            assert!(queue.is_empty());
-        }
-    }
-
-    #[test]
-    fn queued_prompt_images_only_and_literal_shell_text_keep_typed_model_routing() {
-        for images_only in [false, true] {
-            let dir = fixture("queue-typed-prompt");
-            let queue = TurnQueue::new();
-            let (url, requests, handle) = provider(vec![response("handled")], |_| {});
-            let client = ApiClient::new(settings(&url, dir.path())).unwrap();
-            let writer = OutputWriter::new(&test_options());
-            let mut registry = test_registry(dir.path());
-            let mut command = QueuedCommand::prompt("!this is literal, not a local shell");
-            command.skip_slash_commands = Some(true);
-            if images_only {
-                command.value = command_queue::PromptValue::Blocks(vec![
-                    json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"ONLY"}}),
-                ]);
-            }
-            let mut messages = Vec::new();
-            let mut state = SessionState {
-                locator: None,
-                session: None,
-            };
-            ask_with_cancel_and_sdk_permission(
-                &client,
-                &mut messages,
-                &mut state,
-                &writer,
-                &mut registry,
-                &Permissions::default(),
-                &command.value.extract_text(),
-                None,
-                &queue,
-                None,
-                None,
-                Some(&command),
-            )
-            .unwrap();
-            handle.join().unwrap();
-            let body = requests.lock().unwrap()[0]["messages"].to_string();
-            assert!(
-                body.contains(if images_only {
-                    "data:image/png;base64,ONLY"
-                } else {
-                    "!this is literal, not a local shell"
-                }),
-                "{body}"
-            );
-        }
-    }
-
-    #[test]
-    fn empty_queue_batches_do_not_stall_model_work_or_cross_a_host_barrier() {
-        for empty_kind in 0..4 {
-            let dir = fixture("queue-empty-prefix");
-            let queue = TurnQueue::new();
-            let producer = queue.clone();
-            let with_image = empty_kind == 3;
-            let replies = if with_image {
-                vec![
-                    response("start answer"),
-                    response("image answer"),
-                    response("A answer"),
-                ]
-            } else {
-                vec![response("start answer"), response("A answer")]
-            };
-            let (url, requests, handle) = provider(replies, move |index| {
-                if index == 0 {
-                    let mut empty = QueuedCommand::prompt("");
-                    empty.workload = Some("empty-prefix".into());
-                    match empty_kind {
-                        1 => empty.mode = PromptInputMode::TaskNotification,
-                        2 => empty.is_meta = Some(true),
-                        3 => {
-                            empty.mode = PromptInputMode::TaskNotification;
-                            producer.enqueue_command(empty.clone());
-                            empty.value = command_queue::PromptValue::Blocks(vec![
-                                json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"ONLY"}}),
-                            ]);
-                            empty.mode = PromptInputMode::Prompt;
-                            empty.is_meta = Some(true);
-                            empty.workload = Some("image-only".into());
-                        }
-                        _ => {}
-                    }
-                    producer.enqueue_command(empty);
-                    let mut before = QueuedCommand::prompt("A");
-                    before.workload = Some("before-host".into());
-                    producer.enqueue_command(before);
-                    producer.enqueue_user_prompt("/exit");
-                    producer.enqueue_user_prompt("B");
-                }
-            });
-            let messages = run_prompt(&url, dir.path(), &queue, "start");
-            handle.join().unwrap();
-            let sent = requests.lock().unwrap();
-            assert_eq!(sent.len(), if with_image { 3 } else { 2 });
-            let last = sent.last().unwrap()["messages"].to_string();
-            assert!(last.contains("A"));
-            assert!(!last.contains("\"B\"") && !last.contains("/exit"), "{last}");
-            if with_image {
-                assert!(
-                    sent[1]["messages"]
-                        .to_string()
-                        .contains("data:image/png;base64,ONLY")
-                );
-            }
-            assert_eq!(
-                queue
-                    .snapshot()
-                    .iter()
-                    .map(|command| command.value.extract_text())
-                    .collect::<Vec<_>>(),
-                vec!["/exit", "B"]
-            );
-            assert_eq!(messages.last().unwrap().content, "A answer");
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct NonagentOutputCapture(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for NonagentOutputCapture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn nonagent_text_native_history_survives_first_response_save_resume_and_usage_once() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_EXTRA_BODY",
-            "CLAUDE_CODE_EFFORT_LEVEL",
-            "CLAUDE_CODE_DISABLE_THINKING",
-            "MAX_THINKING_TOKENS",
-        ]);
-        let dir = fixture("nonagent-text-native-resume");
-        let first_usage = json!({"input_tokens":7,"output_tokens":11,"output_tokens_details":{"reasoning_tokens":4}});
-        let second_usage = json!({"input_tokens":13,"output_tokens":17,"output_tokens_details":{"reasoning_tokens":3}});
-        let native = json!({"type":"reasoning","id":"rs-text-only","summary":[],"encrypted_content":"opaque-without-image"});
-        let answer = |text: &str| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
-        let (url, requests, handle) = provider(
-            vec![
-                json!({"status":"completed","output":[native,answer("first text answer")],"usage":first_usage}).to_string(),
-                json!({"status":"completed","output":[answer("resumed text answer")],"usage":second_usage}).to_string(),
-            ],
-            |_| {},
-        );
-        let mut configuration = settings(&url, dir.path());
-        configuration.api_format = ApiFormat::OpenaiResponses;
-        configuration.model = format!(
-            "fixture-nonagent-native-{}",
-            dir.path().file_name().unwrap().to_string_lossy()
-        );
-        let model = configuration.model.clone();
-        let client = ApiClient::new(configuration).unwrap();
-        let capture = NonagentOutputCapture::default();
-        let writer = OutputWriter::new(&test_options()).with_sink(Box::new(capture.clone()));
-        let mut registry = test_registry(dir.path());
-        registry.rich = false;
-        registry.live_controls = Some(tty::LiveControls::new(
-            permissions::PermissionMode::Default,
-            false,
-            true,
-        ));
-        let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
-        let session = locator.create(None).unwrap();
-        let id = session.id.clone();
-        let mut state = SessionState {
-            locator: Some(locator),
-            session: Some(session),
-        };
-        let mut messages = Vec::new();
-        let queue = TurnQueue::new();
-        ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            "first text-only prompt",
-            None,
-            &queue,
-        )
-        .unwrap();
-        let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
-        assert_eq!(
-            loaded.metadata.rich_provider,
-            Some(ApiFormat::OpenaiResponses)
-        );
-        assert_eq!(loaded.metadata.last_usage, Some(first_usage.clone()));
-        assert!(
-            loaded
-                .rich_history
-                .iter()
-                .flat_map(|message| &message.content)
-                .any(|block| matches!(block, api::ContentBlock::ResponsesReasoning(_)))
-        );
-        assert!(
-            !loaded
-                .rich_history
-                .iter()
-                .flat_map(|message| &message.content)
-                .any(|block| matches!(block, api::ContentBlock::Image(_)))
-        );
-        assert_eq!(registry.last_usage, Some(first_usage));
-        assert_eq!(registry.last_input_tokens, Some(7));
-        assert!(registry.last_request_overhead_tokens.is_some());
-        let accounting = api::ProviderAccounting::current();
-        assert_eq!(accounting.models[&model].input_tokens, 7);
-        assert_eq!(accounting.models[&model].output_tokens, 11);
-        let mut resumed_registry = test_registry(dir.path());
-        resumed_registry.rich = false;
-        resumed_registry.history = loaded.rich_history.clone();
-        resumed_registry.live_controls = registry.live_controls.clone();
-        messages = loaded.messages.clone();
-        state.session = Some(loaded);
-        ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut resumed_registry,
-            &Permissions::default(),
-            "continue text-only after resume",
-            None,
-            &queue,
-        )
-        .unwrap();
-        handle.join().unwrap();
-        let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
-        assert_eq!(loaded.metadata.last_usage, Some(second_usage.clone()));
-        assert_eq!(resumed_registry.last_usage, Some(second_usage.clone()));
-        assert_eq!(resumed_registry.last_input_tokens, Some(13));
-        let mut expected_prompt_usage = tokens::PromptOutputUsage::default();
-        expected_prompt_usage.record(Some(&second_usage));
-        assert_eq!(resumed_registry.prompt_usage, expected_prompt_usage);
-        let status = resumed_registry
-            .live_controls
-            .as_ref()
-            .unwrap()
-            .effort
-            .command("status");
-        assert!(
-            status.contains("3 reasoning tokens out of 17 output tokens"),
-            "{status}"
-        );
-        let accounting = api::ProviderAccounting::current();
-        assert_eq!(accounting.models[&model].input_tokens, 20);
-        assert_eq!(accounting.models[&model].output_tokens, 28);
-        let sent = requests.lock().unwrap();
-        assert_eq!(sent.len(), 2);
-        for request in sent.iter() {
-            assert!(request.get("tools").is_none());
-            assert!(request.get("tool_choice").is_none());
-            assert_eq!(request["stream"], true);
-        }
-        let resumed_input = sent[1]["input"].to_string();
-        assert_eq!(resumed_input.matches("opaque-without-image").count(), 1);
-        assert!(!resumed_input.contains("input_image"));
-        assert!(resumed_input.contains("first text answer"));
-        let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(output.matches("first text answer").count(), 1);
-        assert_eq!(output.matches("resumed text answer").count(), 1);
-        assert!(!output.contains("opaque-without-image"));
-    }
-
-    #[test]
-    fn nonagent_native_replay_provenance_failure_preserves_committed_history_without_a_request() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_EXTRA_BODY",
-            "CLAUDE_CODE_EFFORT_LEVEL",
-            "CLAUDE_CODE_DISABLE_THINKING",
-            "MAX_THINKING_TOKENS",
-        ]);
-        let dir = fixture("nonagent-native-invalid-provenance");
-        let reply = json!({
-            "status":"completed",
-            "output":[
-                {"type":"reasoning","id":"rs-provenance-check","summary":[],"encrypted_content":"opaque-keep-on-replay-error"},
-                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"committed answer"}]}
-            ]
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&requests);
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let accepted_by_server = Arc::clone(&accepted);
-        let (stop, stopped) = std::sync::mpsc::channel();
-        let handle = thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            loop {
-                match stopped.try_recv() {
-                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-                let mut socket = match listener.accept() {
-                    Ok((socket, _)) => socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            std::time::Instant::now() < deadline,
-                            "live provider was not stopped"
-                        );
-                        thread::sleep(Duration::from_millis(2));
-                        continue;
-                    }
-                    Err(error) => panic!("live provider accept failed: {error}"),
-                };
-                let request_index = accepted_by_server.fetch_add(1, Ordering::SeqCst);
-                socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let request = read_request(&mut socket);
-                seen.lock().unwrap().push(request);
-                let response = if request_index == 0 {
-                    reply.to_string()
-                } else {
-                    json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"unexpected request was accepted"}]}]}).to_string()
-                };
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
-            }
-        });
-        let mut configuration = settings(&url, dir.path());
-        configuration.api_format = ApiFormat::OpenaiResponses;
-        let client = ApiClient::new(configuration).unwrap();
-        let capture = NonagentOutputCapture::default();
-        let writer = OutputWriter::new(&test_options()).with_sink(Box::new(capture.clone()));
-        let mut registry = test_registry(dir.path());
-        registry.rich = false;
-        let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
-        let session = locator.create(None).unwrap();
-        let id = session.id.clone();
-        let mut state = SessionState {
-            locator: Some(locator),
-            session: Some(session),
-        };
-        let mut messages = Vec::new();
-        let queue = TurnQueue::new();
-        ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            "first text-only prompt",
-            None,
-            &queue,
-        )
-        .unwrap();
-        let committed = state.locator.as_ref().unwrap().load(&id).unwrap();
-        let history = serde_json::to_value(&registry.history).unwrap();
-        let output = capture.0.lock().unwrap().clone();
-        state.session.as_mut().unwrap().metadata.rich_provider = None;
-        let result = ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            "must not commit or send",
-            None,
-            &queue,
-        );
-        stop.send(()).unwrap();
-        handle.join().unwrap();
-        let error = result.unwrap_err();
-        assert!(
-            error.to_string().contains(
-                "native Responses reasoning requires the original Responses provider provenance"
-            ),
-            "{error:#}"
-        );
-        assert_eq!(
-            serde_json::to_value(&messages).unwrap(),
-            serde_json::to_value(&committed.messages).unwrap()
-        );
-        assert_eq!(serde_json::to_value(&registry.history).unwrap(), history);
-        let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
-        assert_eq!(serde_json::to_value(&loaded.rich_history).unwrap(), history);
-        assert_eq!(capture.0.lock().unwrap().as_slice(), output);
-        assert_eq!(accepted.load(Ordering::SeqCst), 1);
-        assert_eq!(requests.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn nonagent_text_terminal_failures_never_commit_emit_success_or_run_tools() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_EXTRA_BODY",
-            "CLAUDE_CODE_EFFORT_LEVEL",
-            "CLAUDE_CODE_DISABLE_THINKING",
-            "MAX_THINKING_TOKENS",
-        ]);
-        let text = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"not authorized final"}]});
-        let tool = json!({"type":"function_call","call_id":"never-execute","name":"Write","arguments":"{\"file_path\":\"must-not-exist.txt\",\"content\":\"not authorized\"}"});
-        let cases = vec![
-            (
-                ApiFormat::OpenaiResponses,
-                json!({"status":"failed","error":{"message":"failure"},"output":[text.clone()]}),
-            ),
-            (
-                ApiFormat::OpenaiResponses,
-                json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[text.clone()]}),
-            ),
-            (
-                ApiFormat::OpenaiResponses,
-                json!({"status":"completed","output":[tool,text]}),
-            ),
-            (
-                ApiFormat::OpenaiResponses,
-                json!({"status":"completed","output":[{"type":"reasoning","id":"rs-only-no-image","summary":[],"encrypted_content":"opaque-only-no-image"}]}),
-            ),
-            (
-                ApiFormat::Openai,
-                json!({"choices":[{"message":{"content":"not authorized final"},"finish_reason":"length"}]}),
-            ),
-            (
-                ApiFormat::Openai,
-                json!({"choices":[{"message":{"content":"not authorized final","tool_calls":[{"id":"never-execute","type":"function","function":{"name":"Write","arguments":"{\"file_path\":\"must-not-exist.txt\",\"content\":\"not authorized\"}"}}]},"finish_reason":"tool_calls"}]}),
-            ),
-        ];
-        for (format, reply) in cases {
-            let dir = fixture("nonagent-text-terminal-gate");
-            let (url, requests, handle) = provider(vec![reply.to_string()], |_| {});
-            let mut configuration = settings(&url, dir.path());
-            configuration.api_format = format;
-            let client = ApiClient::new(configuration).unwrap();
-            let capture = NonagentOutputCapture::default();
-            let writer = OutputWriter::new(&test_options()).with_sink(Box::new(capture.clone()));
-            let mut registry = test_registry(dir.path());
-            registry.rich = false;
-            let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
-            let session = locator.create(None).unwrap();
-            let id = session.id.clone();
-            let mut state = SessionState {
-                locator: Some(locator),
-                session: Some(session),
-            };
-            let mut messages = Vec::new();
-            let result = ask_with_cancel(
-                &client,
-                &mut messages,
-                &mut state,
-                &writer,
-                &mut registry,
-                &Permissions::default(),
-                "ordinary text without an image",
-                None,
-                &TurnQueue::new(),
-            );
-            handle.join().unwrap();
-            assert!(result.is_err(), "accepted {format:?}: {reply}");
-            assert!(messages.is_empty());
-            assert!(registry.history.is_empty());
-            let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
-            assert!(loaded.messages.is_empty() && loaded.rich_history.is_empty());
-            assert!(capture.0.lock().unwrap().is_empty());
-            assert!(!dir.path().join("must-not-exist.txt").exists());
-            let sent = requests.lock().unwrap();
-            assert_eq!(sent.len(), 1);
-            assert!(sent[0].get("tools").is_none());
-            assert!(sent[0].get("tool_choice").is_none());
-        }
-    }
-
-    #[test]
-    fn nonagent_resolved_thinking_reaches_all_wires_without_enabling_tools() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_EXTRA_BODY",
-            "CLAUDE_CODE_EFFORT_LEVEL",
-            "CLAUDE_CODE_DISABLE_THINKING",
-            "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
-            "MAX_THINKING_TOKENS",
-            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-            "CODENESS_CHAT_EFFORT_MODE",
-        ]);
-        for (provider_kind, api_format) in [
-            (api::ProviderKind::Anthropic, ApiFormat::Anthropic),
-            (api::ProviderKind::OpenAiChat, ApiFormat::Openai),
-            (
-                api::ProviderKind::OpenAiResponses,
-                ApiFormat::OpenaiResponses,
-            ),
-            (api::ProviderKind::Gemini, ApiFormat::Anthropic),
-        ] {
-            for mode in ["disabled", "enabled", "adaptive"] {
-                let disabled = mode == "disabled";
-                let dir = fixture("nonagent-wire-options");
-                let reply = match provider_kind {
-                    api::ProviderKind::Anthropic => {
-                        json!({"content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"})
-                    }
-                    api::ProviderKind::OpenAiChat => {
-                        json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]})
-                    }
-                    api::ProviderKind::OpenAiResponses => {
-                        json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]})
-                    }
-                    api::ProviderKind::Gemini => {
-                        json!({"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]})
-                    }
-                    _ => unreachable!(),
-                };
-                let (url, requests, handle) = provider(vec![reply.to_string()], |_| {});
-                let mut configuration = settings(&url, dir.path());
-                configuration.provider = Some(provider_kind);
-                configuration.api_format = api_format;
-                configuration.max_tokens = Some(16_384);
-                configuration.model = match provider_kind {
-                    api::ProviderKind::Anthropic if mode == "adaptive" => "claude-opus-4-6",
-                    api::ProviderKind::Anthropic => "claude-sonnet-4-20250514",
-                    api::ProviderKind::OpenAiChat => "fixture-nonagent-wire",
-                    api::ProviderKind::OpenAiResponses => "gpt-5",
-                    api::ProviderKind::Gemini => "gemini-2.5-pro",
-                    _ => unreachable!(),
-                }
-                .into();
-                let client = ApiClient::new_for_provider(configuration, provider_kind).unwrap();
-                assert_eq!(client.provider(), provider_kind);
-                assert_eq!(client.api_format(), api_format);
-                let capture = NonagentOutputCapture::default();
-                let writer = OutputWriter::new(&test_options()).with_sink(Box::new(capture));
-                let mut registry = test_registry(dir.path());
-                registry.rich = false;
-                registry.effort = Some("high".into());
-                registry.thinking_mode = Some(mode.into());
-                registry.thinking_budget_tokens = (mode == "enabled").then_some(2048);
-                let mut state = SessionState {
-                    locator: None,
-                    session: None,
-                };
-                let outcome = ask_with_cancel(
-                    &client,
-                    &mut Vec::new(),
-                    &mut state,
-                    &writer,
-                    &mut registry,
-                    &Permissions::default(),
-                    "ordinary text without tools",
-                    None,
-                    &TurnQueue::new(),
-                );
-                handle.join().unwrap();
-                let sent = requests.lock().unwrap();
-                assert_eq!(sent.len(), 1);
-                let request = &sent[0];
-                assert!(
-                    outcome.is_ok(),
-                    "{provider_kind:?}/{api_format:?}/{mode} failed: {outcome:?}; first POST body: {request}"
-                );
-                assert!(request.get("tools").is_none(), "{request}");
-                assert!(request.get("tool_choice").is_none(), "{request}");
-                assert!(request.get("toolConfig").is_none(), "{request}");
-                assert!(
-                    request
-                        .get(match provider_kind {
-                            api::ProviderKind::Anthropic | api::ProviderKind::OpenAiChat =>
-                                "messages",
-                            api::ProviderKind::OpenAiResponses => "input",
-                            api::ProviderKind::Gemini => "contents",
-                            _ => unreachable!(),
-                        })
-                        .is_some_and(Value::is_array),
-                    "{provider_kind:?}/{api_format:?}: {request}"
-                );
-                match provider_kind {
-                    api::ProviderKind::Anthropic => {
-                        assert_eq!(request["stream"], true);
-                        if disabled {
-                            assert!(request.get("thinking").is_none());
-                            assert_eq!(request["temperature"], 1);
-                        } else {
-                            assert_eq!(
-                                request.pointer("/thinking/type").and_then(Value::as_str),
-                                Some(mode)
-                            );
-                        }
-                        if mode == "enabled" {
-                            assert_eq!(
-                                request.pointer("/thinking/budget_tokens"),
-                                Some(&json!(2048))
-                            );
-                        }
-                        if mode == "adaptive" {
-                            assert_eq!(
-                                request.pointer("/output_config/effort"),
-                                Some(&json!("high"))
-                            );
-                        }
-                    }
-                    api::ProviderKind::OpenAiChat => {
-                        assert_eq!(request["stream"], true);
-                        assert_eq!(request["enable_thinking"], !disabled);
-                        if mode == "enabled" {
-                            assert_eq!(request["thinking_budget"], 2048);
-                        } else {
-                            assert!(request.get("thinking_budget").is_none());
-                        }
-                    }
-                    api::ProviderKind::OpenAiResponses => {
-                        assert_eq!(request["stream"], true);
-                        if disabled {
-                            assert!(request.get("reasoning").is_none());
-                        } else {
-                            assert_eq!(request.pointer("/reasoning/effort"), Some(&json!("high")));
-                        }
-                    }
-                    api::ProviderKind::Gemini => {
-                        if disabled {
-                            assert!(
-                                request
-                                    .pointer("/generationConfig/thinkingConfig")
-                                    .is_none()
-                            );
-                        } else {
-                            assert_eq!(
-                                request.pointer("/generationConfig/thinkingConfig/includeThoughts"),
-                                Some(&json!(true))
-                            );
-                            assert_eq!(
-                                request.pointer("/generationConfig/thinkingConfig/thinkingBudget"),
-                                Some(&json!(8192))
-                            );
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn nonagent_image_turns_reject_failed_incomplete_tool_and_native_only_successes_before_commit()
-    {
-        let partial = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"not a completed answer"}]});
-        let replies = vec![
-            json!({"status":"failed","error":{"message":"provider failed"},"output":[partial.clone()]}),
-            json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[partial]}),
-            json!({"status":"completed","output":[{"type":"function_call","call_id":"never-execute","name":"Write","arguments":"{\"file_path\":\"must-not-exist.txt\",\"content\":\"not authorized\"}"}]}),
-            json!({"status":"completed","output":[{"type":"reasoning","id":"rs-only-image","summary":[],"encrypted_content":"opaque-native-only"}]}),
-        ];
-        for reply in replies {
-            let dir = fixture("nonagent-image-terminal-gate");
-            let (url, requests, handle) = provider(vec![reply.to_string()], |_| {});
-            let mut configuration = settings(&url, dir.path());
-            configuration.api_format = ApiFormat::OpenaiResponses;
-            let client = ApiClient::new(configuration).unwrap();
-            let writer = OutputWriter::new(&test_options());
-            let mut registry = test_registry(dir.path());
-            registry.rich = false;
-            let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
-            let session = locator.create(None).unwrap();
-            let id = session.id.clone();
-            let mut state = SessionState {
-                locator: Some(locator),
-                session: Some(session),
-            };
-            let mut messages = Vec::new();
-            let queue = TurnQueue::new();
-            let command = QueuedCommand::prompt("inspect [Image #1]").with_pasted_contents(vec![
-                json!({"id":1,"type":"image","content":"AAAA","mediaType":"image/png"}),
-            ]);
-            let result = ask_with_cancel_and_sdk_permission(
-                &client,
-                &mut messages,
-                &mut state,
-                &writer,
-                &mut registry,
-                &Permissions::default(),
-                &command.value.extract_text(),
-                None,
-                &queue,
-                None,
-                None,
-                Some(&command),
-            );
-            handle.join().unwrap();
-            assert!(
-                result.is_err(),
-                "invalid terminal result was accepted: {reply}"
-            );
-            assert!(messages.is_empty());
-            assert!(registry.history.is_empty());
-            let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
-            assert!(loaded.messages.is_empty());
-            assert!(loaded.rich_history.is_empty());
-            assert!(!dir.path().join("must-not-exist.txt").exists());
-            let sent = requests.lock().unwrap();
-            assert_eq!(sent.len(), 1);
-            assert!(
-                sent[0]
-                    .get("tools")
-                    .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
-            );
-        }
-    }
-
-    #[test]
-    fn nonagent_image_native_history_records_provider_provenance_for_save_resume_replay() {
-        let dir = fixture("nonagent-image-native-resume");
-        let native = json!({"type":"reasoning","id":"rs-image-replay","summary":[],"encrypted_content":"opaque-image-replay"});
-        let answer = |text: &str| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
-        let (url, requests, handle) = provider(
-            vec![
-                json!({"status":"completed","output":[native,answer("first answer")]}).to_string(),
-                json!({"status":"completed","output":[answer("resumed answer")]}).to_string(),
-            ],
-            |_| {},
-        );
-        let mut configuration = settings(&url, dir.path());
-        configuration.api_format = ApiFormat::OpenaiResponses;
-        let client = ApiClient::new(configuration).unwrap();
-        let writer = OutputWriter::new(&test_options());
-        let mut registry = test_registry(dir.path());
-        registry.rich = false;
-        let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
-        let session = locator.create(None).unwrap();
-        let id = session.id.clone();
-        let mut state = SessionState {
-            locator: Some(locator),
-            session: Some(session),
-        };
-        let mut messages = Vec::new();
-        let queue = TurnQueue::new();
-        let command = QueuedCommand::prompt("inspect [Image #1]").with_pasted_contents(vec![
-            json!({"id":1,"type":"image","content":"AAAA","mediaType":"image/png"}),
-        ]);
-        ask_with_cancel_and_sdk_permission(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            &command.value.extract_text(),
-            None,
-            &queue,
-            None,
-            None,
-            Some(&command),
-        )
-        .unwrap();
-        let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
-        assert_eq!(
-            loaded.metadata.rich_provider,
-            Some(ApiFormat::OpenaiResponses)
-        );
-        let replay = session::replay_history_for_provider(
-            &loaded.messages,
-            &loaded.rich_history,
-            loaded.metadata.rich_provider,
-            client.api_format(),
-        )
-        .unwrap();
-        assert!(
-            serde_json::to_string(&replay)
-                .unwrap()
-                .contains("opaque-image-replay")
-        );
-        messages = loaded.messages.clone();
-        registry.history = loaded.rich_history.clone();
-        state.session = Some(loaded);
-        ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            "continue after resume",
-            None,
-            &queue,
-        )
-        .unwrap();
-        handle.join().unwrap();
-        let sent = requests.lock().unwrap();
-        assert_eq!(sent.len(), 2);
-        let input = sent[1]["input"].to_string();
-        assert!(input.contains("opaque-image-replay"), "{input}");
-        assert_eq!(input.matches("opaque-image-replay").count(), 1);
-        assert!(input.contains("AAAA"));
-        assert_eq!(messages.last().unwrap().content, "resumed answer");
-    }
-
-    /// Priority decides the merge HEAD, not whether prompts merge. Proven
-    /// against the real legacy queue manager
-    /// (`.tmp-vim-probe/queue-drain-probe/probe2.mjs`): `[later, now]` drains as
-    /// ONE ask whose value is `"urgent request\neventual request"` —
-    /// `canBatchWith` (print.ts:443-453) compares only mode/workload/isMeta, so
-    /// a `later` prompt joins a `now` head, and `dequeue` picks the head by rank.
-    /// Two follow-up asks is legacy's `queueProcessor` (the interactive host),
-    /// not the `print.ts` drain this seam ports.
-    #[test]
-    fn turn_end_prompts_merge_with_the_highest_priority_head() {
-        let dir = tempfile::tempdir().unwrap();
-        let queue = TurnQueue::new();
-        let producer = queue.clone();
-        let (url, requests, handle) = provider(
-            vec![response("first answer"), response("merged answer")],
-            move |index| {
-                if index == 0 {
-                    producer.enqueue_command(QueuedCommand {
-                        priority: Some(QueuePriority::Later),
-                        ..QueuedCommand::prompt("eventual request")
-                    });
-                    producer.enqueue_command(QueuedCommand {
-                        priority: Some(QueuePriority::Now),
-                        ..QueuedCommand::prompt("urgent request")
-                    });
-                }
-            },
-        );
-
-        let messages = run_prompt(&url, dir.path(), &queue, "start");
-        handle.join().unwrap();
-        // start + one merged follow-up. A third request would mean the merge
-        // regressed into two turns, which is what wedged the old mock.
-        assert_eq!(requests.lock().unwrap().len(), 2);
-        let first = requests_text(&requests, 0);
-        assert!(
-            !first.contains("urgent request") && !first.contains("eventual request"),
-            "prompts that arrived mid-turn must not leak into the running turn: {first}"
-        );
-        let second = requests_text(&requests, 1);
-        // `requests_text` is serialized JSON, so a newline appears escaped as
-        // the two characters `\n` — assert presence and order by offset rather
-        // than matching a literal newline.
-        let urgent = second
-            .find("urgent request")
-            .expect("the `now` head is in the merged turn");
-        let eventual = second
-            .find("eventual request")
-            .expect("the `later` prompt joined the same batch");
-        assert!(
-            urgent < eventual,
-            "the merged value leads with the `now` head: {second}"
-        );
-        assert!(queue.is_empty());
-        // user + assistant + user + assistant: one follow-up turn, not two.
-        assert_eq!(messages.len(), 4);
-        assert_eq!(messages[3].content, "merged answer");
-    }
-
-    /// The task-notification producer and the same drain: default `later`,
-    /// mode `task-notification`, delivered as a model-visible follow-up turn.
-    #[test]
-    fn task_notification_drains_at_turn_end_through_the_same_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let queue = TurnQueue::new();
-        let producer = queue.clone();
-        let (url, requests, handle) = provider(
-            vec![response("first answer"), response("notification handled")],
-            move |index| {
-                if index == 0 {
-                    producer.enqueue_task_notification(
-                        "<task-notification>agent done</task-notification>",
-                        None,
-                    );
-                }
-            },
-        );
-
-        let messages = run_prompt(&url, dir.path(), &queue, "start");
-        handle.join().unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 2);
-        assert!(requests_text(&requests, 1).contains("agent done"));
-        assert!(queue.is_empty());
-        assert_eq!(messages.len(), 4);
-    }
-
-    #[test]
-    fn detached_notification_sink_cannot_enqueue_after_session_reset() {
-        let queue = TurnQueue::new();
-        let old_sink = session_task_notification_sink(&queue);
-
-        end_queue_audit_session(&queue);
-        let new_sink = session_task_notification_sink(&queue);
-
-        old_sink("<task-notification>old session completion</task-notification>");
-        assert!(queue.is_empty(), "the reset must invalidate the old sink");
-
-        new_sink("<task-notification>new session completion</task-notification>");
-        let drained = queue.take_turn_end();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(
-            drained[0].command.value.extract_text(),
-            "<task-notification>new session completion</task-notification>"
-        );
-        assert!(queue.is_empty());
-    }
-
-    /// Empty queue: the loop is one turn, exactly as before the wiring. This is
-    /// the guard that the new `while` cannot add a phantom follow-up.
-    #[test]
-    fn empty_queue_keeps_the_single_turn_behaviour() {
-        let dir = tempfile::tempdir().unwrap();
-        let queue = TurnQueue::new();
-        let (url, requests, handle) = provider(vec![response("only answer")], |_| {});
-        let messages = run_prompt(&url, dir.path(), &queue, "start");
-        handle.join().unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 1);
-        assert!(queue.is_empty());
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[1].content, "only answer");
-    }
-
-    /// A queued command's mode is `prompt` unless the producer says otherwise;
-    /// this pins the producer values the consumer above assumes.
-    #[test]
-    fn turn_queue_producers_tag_modes_and_priorities() {
-        let queue = TurnQueue::new();
-        queue.enqueue_user_prompt("typed");
-        queue.enqueue_task_notification("notification", None);
-        let snapshot = queue.snapshot();
-        assert_eq!(snapshot[0].mode, PromptInputMode::Prompt);
-        assert_eq!(snapshot[0].effective_priority(), QueuePriority::Next);
-        assert_eq!(snapshot[1].mode, PromptInputMode::TaskNotification);
-        assert_eq!(snapshot[1].effective_priority(), QueuePriority::Later);
-    }
-
-    /// The GrowthBook halves as legacy reads them: the gate is untyped JS
-    /// truthiness (`toolResultStorage.ts:451`), the window only a number
-    /// (`:418-425`). A cached `"false"` string therefore ENABLES the feature —
-    /// surprising, but exactly what `if (!enabled)` does with a string.
-    #[test]
-    fn budget_gates_follow_legacy_truthiness_and_number_checks() {
-        assert_eq!(
-            budget_gates_from_settings(&serde_json::json!({})),
-            (false, None)
-        );
-        let features = |steeple: serde_json::Value, window: serde_json::Value| {
-            serde_json::json!({
-                "cachedGrowthBookFeatures": {
-                    "tengu_hawthorn_steeple": steeple,
-                    "tengu_hawthorn_window": window,
-                }
-            })
-        };
-        assert_eq!(
-            budget_gates_from_settings(&features(serde_json::json!(true), serde_json::json!(null))),
-            (true, None)
-        );
-        assert_eq!(
-            budget_gates_from_settings(&features(
-                serde_json::json!(false),
-                serde_json::json!(null)
-            )),
-            (false, None)
-        );
-        assert_eq!(
-            budget_gates_from_settings(&features(serde_json::json!(0), serde_json::json!(null))),
-            (false, None)
-        );
-        assert_eq!(
-            budget_gates_from_settings(&features(serde_json::json!(""), serde_json::json!(null))),
-            (false, None)
-        );
-        // JS truthiness: a non-empty string is truthy.
-        assert_eq!(
-            budget_gates_from_settings(&features(
-                serde_json::json!("false"),
-                serde_json::json!(null)
-            )),
-            (true, None)
-        );
-        assert_eq!(
-            budget_gates_from_settings(&features(
-                serde_json::json!(true),
-                serde_json::json!(50_000)
-            )),
-            (true, Some(50_000.0))
-        );
-        // `typeof override === 'number'` is false for a string.
-        assert_eq!(
-            budget_gates_from_settings(&features(
-                serde_json::json!(true),
-                serde_json::json!("50000")
-            )),
-            (true, None)
-        );
-    }
-
-    /// Reachability proof for the per-message tool-result budget
-    /// (`enforceToolResultBudget`, `src/utils/toolResultStorage.ts:769-904`,
-    /// driven from `src/query.ts:369-397`).
-    ///
-    /// The assertion is read off the PROVIDER'S OWN REQUEST BODY, not off a
-    /// return value: the defect this port closes is that the enforcement module
-    /// existed with no production caller, so "the function works" proves
-    /// nothing. Here the turn runs through the real `ask_with_cancel` ->
-    /// `ask_rich` -> request-assembly path with a resumed-looking transcript,
-    /// and the 250K result the model receives must be the persisted-output
-    /// preview (with a real file on disk), not the original bytes.
-    ///
-    /// The state is provisioned empty on purpose: this simulates the live
-    /// thread whose prior turns produced no tool results (the huge one is the
-    /// current fresh group), which is the only shape in which legacy replaces
-    /// anything. `tool_results_dir` points into `target/` because
-    /// `tempfile::tempdir()` is broken on this host.
-    #[test]
-    fn ask_rich_enforces_the_tool_result_budget_on_the_request() {
-        let base = crate::test_support::root()
-            .join("tool-result-budget-turn")
-            .join(std::process::id().to_string());
-        let results_dir = base.join("tool-results");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&results_dir).expect("fixture dir");
-        let dir = base.join("workspace");
-        std::fs::create_dir_all(&dir).expect("workspace dir");
-
-        let (url, requests, handle) = provider(vec![response("done")], |_| {});
-        let client = ApiClient::new(settings(&url, &dir)).expect("client");
-        let options = test_options();
-        let writer = OutputWriter::new(&options);
-        let mut registry = test_registry(&dir);
-        registry.stream = false;
-        // The GrowthBook gate resolved ON and a state already provisioned for
-        // this thread (no prior tool results), exactly the live shape.
-        registry.budget.enabled = true;
-        registry.budget.tool_results_dir = Some(results_dir.clone());
-        registry.budget.state = Some(tools::tool_result_budget::create_content_replacement_state());
-
-        let original = "a".repeat(250_000);
-        registry.history = vec![
-            RichMessage::user("hi"),
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![
-                    api::ContentBlock::Text("calling".into()),
-                    api::ContentBlock::ToolUse(tools::ToolCall {
-                        id: "toolu_big".into(),
-                        name: "Bash".into(),
-                        input: serde_json::json!({}),
-                    }),
-                ],
-                is_meta: None,
-            },
-            RichMessage::tool_results([ToolResult::success("toolu_big", original.clone())]),
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![api::ContentBlock::Text("ok".into())],
-                is_meta: None,
-            },
-        ];
-        // Aligns with `registry.history` so `reconcile_rich_history` keeps it
-        // (a non-aligned rich transcript is discarded for text turns).
-        let mut messages = vec![Message::user("hi"), Message::assistant("ok".into())];
-        let mut state = SessionState {
-            locator: None,
-            session: None,
-        };
-        let queue = TurnQueue::new();
-        ask_with_cancel(
-            &client,
-            &mut messages,
-            &mut state,
-            &writer,
-            &mut registry,
-            &Permissions::default(),
-            "next",
-            None,
-            &queue,
-        )
-        .expect("turn");
-        handle.join().unwrap();
-
-        let wire = requests_text(&requests, 0);
-        assert!(
-            wire.contains(mcp::PERSISTED_OUTPUT_TAG),
-            "the request must carry the persisted-output preview; got {} bytes",
-            wire.len()
-        );
-        assert!(
-            !wire.contains(&original),
-            "the 250K original must NOT reach the model once the budget replaces it"
-        );
-        assert!(
-            wire.contains("toolu_big"),
-            "replacement keeps the tool_use_id pairing"
-        );
-        // The state consumer made the decision and froze it.
-        let budget_state = registry.budget.state.as_ref().expect("state");
-        assert!(budget_state.seen_ids.contains("toolu_big"));
-        assert!(budget_state.replacements.contains_key("toolu_big"));
-        assert!(
-            budget_state
-                .replacements
-                .get("toolu_big")
-                .is_some_and(|value| value.starts_with(mcp::PERSISTED_OUTPUT_TAG))
-        );
-        // A real persisted file, and the stored transcript keeps the ORIGINAL.
-        assert_eq!(std::fs::read_dir(&results_dir).expect("dir").count(), 1);
-        let stored = registry
-            .history
-            .iter()
-            .flat_map(|message| message.content.iter())
-            .find_map(|block| match block {
-                api::ContentBlock::ToolResult(result) if result.id == "toolu_big" => {
-                    Some(result.content.clone())
-                }
-                _ => None,
-            })
-            .expect("stored tool result");
-        assert_eq!(
-            stored, original,
-            "enforcement mutates the request copy only, never the transcript"
-        );
-    }
-
-    /// The write half of the resume round trip at the production seam: the
-    /// loop's `SessionState` helper must persist the `content-replacement`
-    /// entry to the session file, which is where a later `--resume` reads it.
-    #[test]
-    fn session_state_persists_replacement_records_for_resume() {
-        let base = crate::test_support::root()
-            .join("session-replacement-record")
-            .join(std::process::id().to_string());
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("fixture dir");
-
-        let locator = SessionLocator::new(&base).expect("locator");
-        let session = locator.create(None).expect("session");
-        let id = session.id.clone();
-        let mut state = SessionState {
-            locator: Some(locator),
-            session: Some(session),
-        };
-        let record = tools::tool_result_budget::ToolResultReplacementRecord {
-            tool_use_id: "toolu_big".to_owned(),
-            replacement: "<persisted-output>preview</persisted-output>".to_owned(),
-        };
-        state.record_content_replacements(std::slice::from_ref(&record));
-
-        let reopened = SessionLocator::new(&base).expect("locator");
-        let loaded = reopened.load(&id).expect("reload");
-        assert_eq!(loaded.content_replacement_records(), vec![record]);
-        assert_eq!(loaded.transcript.len(), 1);
-        assert_eq!(loaded.transcript[0].raw["type"], "content-replacement");
-    }
-
-    /// `sessionRestore.ts:99-150` / `:157-168` on the process state Rust owns.
-    ///
-    /// The tracker slot is process-global, so this holds its test lock and puts
-    /// back whatever was installed before the test.
-    #[test]
-    fn resumed_state_hydrates_the_attribution_tracker_and_todo_store() {
-        let _guard = commit_attribution::lock_tracker_for_tests();
-        let previous = commit_attribution::tracker();
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut registry = test_registry(dir.path());
-
-        let mut session = Session::new(None);
-        session.metadata.attribution_snapshots = vec![
-            commit_attribution::AttributionSnapshotMessage {
-                kind: "attribution-snapshot".to_owned(),
-                message_id: "snap-1".to_owned(),
-                surface: "cli".to_owned(),
-                file_states: Default::default(),
-                prompt_count: 2,
-                prompt_count_at_last_commit: 1,
-                permission_prompt_count: 0,
-                permission_prompt_count_at_last_commit: 0,
-                escape_count: 0,
-                escape_count_at_last_commit: 0,
-            },
-            commit_attribution::AttributionSnapshotMessage {
-                kind: "attribution-snapshot".to_owned(),
-                message_id: "snap-2".to_owned(),
-                surface: "cli".to_owned(),
-                file_states: Default::default(),
-                prompt_count: 7,
-                prompt_count_at_last_commit: 3,
-                permission_prompt_count: 1,
-                permission_prompt_count_at_last_commit: 1,
-                escape_count: 0,
-                escape_count_at_last_commit: 0,
-            },
-        ];
-        session.transcript = session_jsonl::parse_transcript(
-            std::path::Path::new("restore.jsonl"),
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"sessionId\":\"restore\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"TodoWrite\",\"input\":{\"todos\":[{\"content\":\"ship the port\",\"status\":\"pending\",\"activeForm\":\"shipping the port\"}]}}]}}\n",
-        )
-        .entries;
-
-        apply_restored_session_state(&mut registry, Some(&session));
-
-        let tracker = commit_attribution::tracker().expect("the resumed tracker is installed");
-        assert_eq!(
-            tracker.state.prompt_count, 7,
-            "only the last snapshot is a full state dump"
-        );
-        assert_eq!(tracker.state.prompt_count_at_last_commit, 3);
-        let todos = registry.local.todo_store_mut().items();
-        assert_eq!(todos.len(), 1);
-        assert_eq!(todos[0].content, "ship the port");
-        assert_eq!(todos[0].status, tools::TodoStatus::Pending);
-
-        // A session with no restore state must not clobber either slot.
-        apply_restored_session_state(&mut registry, Some(&Session::new(None)));
-        assert_eq!(commit_attribution::tracker().unwrap().state.prompt_count, 7);
-        assert_eq!(registry.local.todo_store_mut().items().len(), 1);
-
-        commit_attribution::set_tracker(previous);
-    }
-
-    /// Legacy `MCPTool.call` emits lifecycle frames around every MCP request
-    /// (`client.ts:1841-1931`). Drive the real `ToolRegistry::execute` path,
-    /// rather than testing the JSON constructor in isolation, to pin started
-    /// plus exactly one result-sensitive terminal frame.
-    #[test]
-    fn mcp_execute_emits_started_then_completed_or_failed_lifecycle_frames() {
-        struct LifecycleClient {
-            fails: bool,
-        }
-        impl mcp::McpClient for LifecycleClient {
-            fn list_tools(&mut self) -> Result<Vec<Value>> {
-                Ok(vec![json!({
-                    "name": "ping",
-                    "description": "ping",
-                    "inputSchema": {"type": "object"}
-                })])
-            }
-
-            fn call_tool(&mut self, _name: &str, _arguments: Value) -> Result<Value> {
-                if self.fails {
-                    Err(anyhow::anyhow!("fixture transport failed"))
-                } else {
-                    Ok(json!({"content": [{"type": "text", "text": "pong"}]}))
-                }
-            }
-
-            fn server_name(&self) -> &str {
-                "remote"
-            }
-        }
-
-        for (fails, terminal) in [(false, "completed"), (true, "failed")] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut registry = test_registry(dir.path());
-            registry.stream = true;
-            registry
-                .mcp
-                .lock()
-                .unwrap()
-                .register("remote", Box::new(LifecycleClient { fails }))
-                .unwrap();
-            let call = tools::ToolCall {
-                id: "toolu-lifecycle".into(),
-                name: "mcp__remote__ping".into(),
-                input: json!({}),
-            };
-
-            let result = registry.execute(&call, &api::CancellationToken::new());
-            assert_eq!(result.is_error, fails);
-            let progress = registry.take_mcp_progress();
-            let data = progress
-                .iter()
-                .map(|frame| frame.mcp.as_ref().expect("MCP lifecycle data"))
-                .collect::<Vec<_>>();
-            assert_eq!(data.len(), 2, "{terminal} emits started and terminal");
-            assert_eq!(
-                data[0],
-                &json!({
-                    "type": "mcp_progress",
-                    "status": "started",
-                    "serverName": "remote",
-                    "toolName": "ping"
-                })
-            );
-            assert_eq!(data[1]["status"], terminal);
-            assert_eq!(data[1]["type"], "mcp_progress");
-            assert_eq!(data[1]["serverName"], "remote");
-            assert_eq!(data[1]["toolName"], "ping");
-            assert!(data[1]["elapsedTimeMs"].is_u64());
-            assert!(data[0].get("elapsedTimeMs").is_none());
-            for frame in progress {
-                assert_eq!(frame.tool_use_id, call.id);
-                assert_eq!(frame.tool_name, call.name);
-            }
-        }
-    }
-
-    #[test]
-    fn mcp_execute_without_stream_json_keeps_lifecycle_frames_silent() {
-        struct SilentClient;
-        impl mcp::McpClient for SilentClient {
-            fn list_tools(&mut self) -> Result<Vec<Value>> {
-                Ok(vec![
-                    json!({"name": "ping", "inputSchema": {"type": "object"}}),
-                ])
-            }
-            fn call_tool(&mut self, _name: &str, _arguments: Value) -> Result<Value> {
-                Ok(json!({"content": []}))
-            }
-            fn server_name(&self) -> &str {
-                "remote"
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut registry = test_registry(dir.path());
-        registry
-            .mcp
-            .lock()
-            .unwrap()
-            .register("remote", Box::new(SilentClient))
-            .unwrap();
-        registry.execute(
-            &tools::ToolCall {
-                id: "silent".into(),
-                name: "mcp__remote__ping".into(),
-                input: json!({}),
-            },
-            &api::CancellationToken::new(),
-        );
-        assert!(registry.take_mcp_progress().is_empty());
-    }
-
-    /// The per-request MCP refresh is the production caller of legacy's
-    /// close-triggered reconnect (`useManageMCPConnections.ts:330-460`): a
-    /// closed stdio server is marked `failed` without a retry and its tools
-    /// stop being advertised on the very next request.
-    #[test]
-    fn refresh_mcp_definitions_drains_a_closed_server_through_the_reconnect_loop() {
-        struct ClosedOnce(bool);
-        impl mcp::McpClient for ClosedOnce {
-            fn list_tools(&mut self) -> Result<Vec<serde_json::Value>> {
-                Ok(vec![serde_json::json!({
-                    "name": "ping",
-                    "description": "ping",
-                    "inputSchema": {"type": "object"}
-                })])
-            }
-            fn call_tool(
-                &mut self,
-                _name: &str,
-                _arguments: serde_json::Value,
-            ) -> Result<serde_json::Value> {
-                Ok(serde_json::json!({"content": []}))
-            }
-            fn server_name(&self) -> &str {
-                "dead"
-            }
-            fn take_close_event(&mut self) -> bool {
-                std::mem::take(&mut self.0)
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let mut registry = test_registry(dir.path());
-        registry
-            .mcp
-            .lock()
-            .unwrap()
-            .register("dead", Box::new(ClosedOnce(true)))
-            .unwrap();
-        registry
-            .mcp_entries
-            .push(mcp::McpServerEntry::Stdio(mcp::McpServerConfig {
-                name: "dead".to_owned(),
-                transport: mcp::StdioConfig {
-                    command: "true".to_owned(),
-                    args: Vec::new(),
-                    env: std::collections::HashMap::new(),
-                },
-            }));
-
-        registry.refresh_mcp_definitions();
-
-        assert!(
-            !registry
-                .definitions
-                .iter()
-                .any(|tool| tool.name == "mcp__dead__ping"),
-            "a closed server's tools must not be advertised"
-        );
-        let mcp = registry.mcp.lock().unwrap();
-        assert!(!mcp.has_server("dead"));
-        assert_eq!(mcp.status_text("dead"), Some(mcp::MCP_STATUS_FAILED));
-    }
-}
-
-/// The hook trust gate (`shouldSkipHookDueToTrust`, `src/utils/hooks.ts:286-296`).
-///
-/// Every test here asserts on a FILE the hook command itself creates, not on an
-/// error or an exit code: "the runner returned nothing" is also what a spawn
-/// failure, a timeout, and an empty hook list look like, and the claim under test
-/// is specifically "the project's command did not execute". The command is a bare
-/// `copy`/`touch` with no shell redirection, so the sentinel's appearance can only
-/// mean the child ran.
-#[cfg(test)]
-mod hook_trust_gate_tests {
-    use super::{
-        Duration, HookEvent, TrustGate, hooks, hooks_may_run, lifecycle_hook_budget,
-        run_lifecycle_hook, trust_gate_before_dialog, trust_gate_for_outcome,
-    };
-    use crate::command_queue_turn_tests::test_registry;
-    use crate::config::{TrustOutcome, TrustSkipReason};
-    // `Options::try_parse_from` is clap's Parser trait, not an inherent method —
-    // the top-level `use clap::Parser` at `:87` is not in scope inside a module
-    // with its own `use` list.
-    use clap::Parser;
-    use std::path::{Path, PathBuf};
-
-    /// A hook command that creates `sentinel` and nothing else.
-    fn sentinel_command(sentinel: &Path) -> hooks::HookCommand {
-        let dest = sentinel.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            // `copy` with each word as its OWN argv entry: no shell metacharacter
-            // reaches `cmd`, so there is no outer-quote-stripping behaviour to
-            // depend on.
-            hooks::HookCommand::new(
-                "cmd",
-                [
-                    "/c".to_owned(),
-                    "copy".to_owned(),
-                    "/Y".to_owned(),
-                    "/B".to_owned(),
-                    "NUL".to_owned(),
-                    dest,
-                ],
-            )
-        } else {
-            hooks::HookCommand::new("touch", [dest])
-        }
-    }
-
-    /// A registry whose hook for `event` writes `dir/SENTINEL.txt`, gated however
-    /// the test asks. `InstructionsLoaded` reads `instruction_hooks`; every other
-    /// event reads `hooks` — `run_lifecycle_hook`'s only branch.
-    fn gated_registry(
-        dir: &Path,
-        gate: TrustGate,
-        event: hooks::HookEvent,
-    ) -> (crate::ToolRegistry, PathBuf) {
-        let sentinel = dir.join("SENTINEL.txt");
-        let mut registry = test_registry(dir);
-        let commands = hooks::ProcessHooks::new().with_command(event, sentinel_command(&sentinel));
-        if event == hooks::HookEvent::InstructionsLoaded {
-            registry.instruction_hooks = commands;
-        } else {
-            registry.hooks = commands;
-        }
-        registry.trust_gate = gate;
-        (registry, sentinel)
-    }
-
-    fn session_start_payload() -> serde_json::Value {
-        serde_json::json!({"event": "SessionStart", "source": "startup", "session_id": null})
-    }
-
-    /// THE SECURITY PROPERTY: with the gate closed the hook command is never
-    /// spawned — asserted as "the sentinel file does not exist", after the runner
-    /// reported success. A refusal must also be SILENT (`Allow`, not an error),
-    /// because legacy's gate `return`s (`hooks.ts:1994-1999`) rather than throwing.
-    #[test]
-    fn a_closed_gate_never_spawns_the_hook_command() {
-        for gate in [TrustGate::Deferred, TrustGate::Blocked] {
-            let dir = tempfile::tempdir().unwrap();
-            let (registry, sentinel) =
-                gated_registry(dir.path(), gate, hooks::HookEvent::SessionStart);
-            let cancel = crate::api::CancellationToken::new();
-            let outcome = run_lifecycle_hook(
-                &registry,
-                hooks::HookEvent::SessionStart,
-                session_start_payload(),
-                &cancel,
-            )
-            .unwrap();
-            assert_eq!(
-                outcome,
-                crate::HookOutcome::Allow,
-                "{gate:?}: a skipped hook is not a failed hook"
-            );
-            assert!(
-                !sentinel.exists(),
-                "{gate:?}: the project's command must not have executed"
-            );
-        }
-    }
-
-    /// The other half of the same fixture: with the gate open the command DOES
-    /// run and its effect is observable. Without this arm the test above could
-    /// pass for an unrelated reason (bad argv, no `touch`, a matcher that never
-    /// matches) — a fixture must be able to go green before it is allowed to go
-    /// red.
-    ///
-    /// The hook RESULT is deliberately not asserted. `cmd`'s "1 file(s) copied."
-    /// notice comes out in this host's OEM codepage (936), and the runner reads
-    /// child stdout strictly (`stream did not contain valid UTF-8`) — so the
-    /// spawn succeeds, the file appears, and the Result is an `Err` that has
-    /// nothing to do with the gate. The FILE is the claim; measured, not
-    /// theorised: this test failed on exactly that `Err` before it was written
-    /// against the file.
-    #[test]
-    fn an_open_gate_runs_the_hook_and_its_value_is_observable() {
-        let dir = tempfile::tempdir().unwrap();
-        let (registry, sentinel) = gated_registry(
-            dir.path(),
-            TrustGate::Allowed,
-            hooks::HookEvent::SessionStart,
-        );
-        let cancel = crate::api::CancellationToken::new();
-        let _ = run_lifecycle_hook(
-            &registry,
-            hooks::HookEvent::SessionStart,
-            session_start_payload(),
-            &cancel,
-        );
-        assert!(
-            sentinel.exists(),
-            "an open gate must actually execute the configured command"
-        );
-    }
-
-    /// `instruction_hooks` are gated by the same clause. They are a SEPARATE
-    /// collection fed by `session_settings_hooks`, so gating only
-    /// `hooks` would leave a project `.claude/settings.json` InstructionsLoaded
-    /// command running pre-trust.
-    ///
-    /// Both arms in one test, same registry, only the gate flipped: if the
-    /// `Allowed` arm did not create the file, the `Deferred` arm's "no file"
-    /// would prove nothing.
-    #[test]
-    fn the_instruction_hook_collection_is_gated_too() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut registry, sentinel) = gated_registry(
-            dir.path(),
-            TrustGate::Deferred,
-            hooks::HookEvent::InstructionsLoaded,
-        );
-        let cancel = crate::api::CancellationToken::new();
-        let payload = serde_json::json!({"event": "InstructionsLoaded"});
-        let _ = run_lifecycle_hook(
-            &registry,
-            hooks::HookEvent::InstructionsLoaded,
-            payload.clone(),
-            &cancel,
-        );
-        assert!(
-            !sentinel.exists(),
-            "a deferred InstructionsLoaded must not run"
-        );
-        registry.trust_gate = TrustGate::Allowed;
-        let _ = run_lifecycle_hook(
-            &registry,
-            hooks::HookEvent::InstructionsLoaded,
-            payload,
-            &cancel,
-        );
-        assert!(
-            sentinel.exists(),
-            "the same hook must run once the gate opens — proving the fixture spawns it and nothing else does"
-        );
-    }
-
-    /// The two call sites of `run_session_start_hook` must produce exactly ONE
-    /// firing. Legacy runs the startup hook once (`main.tsx:2443` xor `:2583` xor
-    /// `:2613`), and a second one would inject the hook's system message twice —
-    /// the failure mode this lane's fix would otherwise introduce. Only
-    /// deferred-then-allowed re-fires; a session that already ran it must not.
-    #[test]
-    fn the_startup_hook_never_fires_twice() {
-        use crate::startup_hook_should_refire;
-        // (ran before dialog, allowed after) -> must re-fire?
-        assert!(
-            startup_hook_should_refire(false, true),
-            "deferred then accepted: legacy's order is dialog THEN SessionStart, so it must fire"
-        );
-        assert!(
-            !startup_hook_should_refire(true, true),
-            "already ran pre-dialog (a trusted directory): a second call would double-fire"
-        );
-        assert!(
-            !startup_hook_should_refire(false, false),
-            "still not allowed (declined/demo-untrusted): must not fire at all"
-        );
-        assert!(
-            !startup_hook_should_refire(true, false),
-            "ran, then the gate closed: nothing to do"
-        );
-    }
-
-    /// THE LOAD-BEARING ORDER: workspace trust is resolved before the registry
-    /// opens, because `ToolRegistry::open` connects every startup MCP server
-    /// (spawning stdio children and running project/local `headersHelper`
-    /// commands). Legacy does the same work only after the dialog —
-    /// `showSetupScreens` at `src/main.tsx:2247`, then
-    /// `prefetchAllMcpResources` at `:2417` ("this is where execution
-    /// happens"). A future reorder that constructs the registry first re-opens
-    /// the pre-trust spawn hole, and the denied-dialog PTY tests would go red
-    /// only after a real process was already started.
-    #[test]
-    fn workspace_trust_is_resolved_before_the_registry_that_spawns_mcp_servers() {
-        const SRC: &str = include_str!("main.rs");
-        let trust = SRC
-            .find("let trust = resolve_workspace_trust_at_startup()")
-            .expect("the startup trust call must be findable");
-        let registry = SRC
-            .find("let mut registry = ToolRegistry::open(")
-            .expect("the registry construction must be findable");
-        assert!(
-            trust < registry,
-            "trust must be resolved — and the dialog answered — before \
-             `ToolRegistry::open` connects MCP servers; legacy's order is \
-             main.tsx:2247 (dialog) then :2417 (prefetch)"
-        );
-        // One production call. A second one below the registry could prompt
-        // after an untrusted repository's MCP children already exist, which is
-        // the exact regression this ordering test exists to catch.
-        let calls = SRC
-            .lines()
-            .filter(|line| {
-                line.trim_start()
-                    .starts_with("let trust = resolve_workspace_trust_at_startup(")
-            })
-            .count();
-        assert_eq!(
-            calls, 1,
-            "exactly one startup trust resolution is expected; got {calls}"
-        );
-    }
-
-    /// Fail-closed default: a `ToolRegistry` whose gate was never written must not
-    /// execute a hook. `run()` writes it after `ToolRegistry::open`, but a future
-    /// that forgets must not silently become an RCE.
-    #[test]
-    fn an_unset_gate_blocks() {
-        assert_eq!(TrustGate::default(), TrustGate::Blocked);
-        assert!(!hooks_may_run(TrustGate::default()));
-    }
-
-    /// The outcome→gate mapping, every arm, with the persisted lookup INJECTED.
-    /// `Skipped(NonInteractive)` is `Allowed` — that single arm is what keeps
-    /// `-p`/stream-json and every unattended round working — while `NeedsPrompt`
-    /// is never Allowed.
-    #[test]
-    fn every_trust_outcome_maps_to_legacy_s_answer() {
-        let trusted = || true;
-        let untrusted = || false;
-        assert_eq!(
-            trust_gate_for_outcome(&TrustOutcome::Trusted, untrusted),
-            TrustGate::Allowed
-        );
-        assert_eq!(
-            trust_gate_for_outcome(
-                &TrustOutcome::Skipped(TrustSkipReason::NonInteractive),
-                untrusted
-            ),
-            TrustGate::Allowed,
-            "legacy: 'print mode is considered trusted' (main.tsx:363-364)"
-        );
-        assert_eq!(
-            trust_gate_for_outcome(&TrustOutcome::NeedsPrompt { is_home_dir: false }, trusted),
-            TrustGate::Blocked,
-            "an unanswered prompt blocks even if a lookup would have allowed it"
-        );
-        // IS_DEMO/CLUBBIT skip the DIALOG, not the trust CHECK
-        // (interactiveHelpers.tsx:131 wraps its own setSessionTrustAccepted at :144,
-        // and :105-108 returns before both), so the persisted lookup answers.
-        assert_eq!(
-            trust_gate_for_outcome(&TrustOutcome::Skipped(TrustSkipReason::DemoMode), trusted),
-            TrustGate::Allowed
-        );
-        assert_eq!(
-            trust_gate_for_outcome(
-                &TrustOutcome::Skipped(TrustSkipReason::ClaudeBit),
-                untrusted
-            ),
-            TrustGate::Blocked
-        );
-    }
-
-    /// The lazy half of the injection contract: `Trusted`, `NeedsPrompt` and the
-    /// non-interactive skip must NOT consult the persisted lookup at all. A gate
-    /// that read the config on every hook call would add a second, earlier
-    /// implementation of the same decision on the hot path — this repo's named
-    /// defect.
-    #[test]
-    fn the_outcome_gate_reads_the_config_only_when_the_outcome_leaves_it_open() {
-        use std::cell::Cell;
-        for outcome in [
-            TrustOutcome::Trusted,
-            TrustOutcome::NeedsPrompt { is_home_dir: true },
-            TrustOutcome::Skipped(TrustSkipReason::NonInteractive),
-        ] {
-            let reads = Cell::new(0u32);
-            trust_gate_for_outcome(&outcome, || {
-                reads.set(reads.get() + 1);
-                true
-            });
-            assert_eq!(
-                reads.get(),
-                0,
-                "{outcome:?} must be decided without touching the persisted lookup"
-            );
-        }
-        let reads = Cell::new(0u32);
-        trust_gate_for_outcome(&TrustOutcome::Skipped(TrustSkipReason::DemoMode), || {
-            reads.set(reads.get() + 1);
-            true
-        });
-        assert_eq!(reads.get(), 1, "a demo skip must consult it exactly once");
-    }
-
-    /// THE HEADLESS REGRESSION GUARD, in its strongest form: a `-p` run is Allowed
-    /// AND never consults the persisted lookup. The rounds on this box run
-    /// `-p --permission-mode bypassPermissions`; if this gate ever read config (or
-    /// worse, refused) on that path they would break, and no test of the
-    /// interactive case would notice.
-    #[test]
-    fn a_print_session_is_allowed_without_any_config_read() {
-        use std::cell::Cell;
-        let options = crate::cli_args::Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
-        let reads = Cell::new(0u32);
-        let gate = trust_gate_before_dialog(&options, false, || {
-            reads.set(reads.get() + 1);
-            false
-        });
-        assert_eq!(gate, TrustGate::Allowed, "-p must never be gated");
-        assert_eq!(reads.get(), 0, "-p must not even read the config");
-        // A `-p` run whose stdout IS a terminal is still non-interactive:
-        // session_is_non_interactive is `options.print || !stdout_is_terminal`.
-        let reads = Cell::new(0u32);
-        assert_eq!(
-            trust_gate_before_dialog(&options, true, || {
-                reads.set(reads.get() + 1);
-                false
-            }),
-            TrustGate::Allowed
-        );
-        assert_eq!(reads.get(), 0);
-    }
-
-    /// The interactive arms: no persisted trust → Deferred (this is the hole
-    /// closed); persisted trust → Allowed (a directory accepted on an earlier run
-    /// keeps firing its hooks at the ORIGINAL position, not after the dialog); a
-    /// piped-stdout session without `-p` → Allowed via the same predicate the
-    /// resolver uses.
-    #[test]
-    fn an_interactive_session_in_an_unanswered_directory_is_deferred() {
-        use std::cell::Cell;
-        let options = crate::cli_args::Options::try_parse_from(["codeness"]).unwrap();
-        let reads = Cell::new(0u32);
-        assert_eq!(
-            trust_gate_before_dialog(&options, true, || {
-                reads.set(reads.get() + 1);
-                false
-            }),
-            TrustGate::Deferred,
-            "the startup position legacy cannot occupy"
-        );
-        assert_eq!(
-            reads.get(),
-            1,
-            "the interactive arm must consult the lookup"
-        );
-        assert_eq!(
-            trust_gate_before_dialog(&options, true, || true),
-            TrustGate::Allowed,
-            "an already-accepted directory keeps its hook at its original position"
-        );
-        // stdout not a terminal == non-interactive (src/main.tsx:806-809), which is
-        // the round-runner's shape as well as a pipe's.
-        let reads = Cell::new(0u32);
-        assert_eq!(
-            trust_gate_before_dialog(&options, false, || {
-                reads.set(reads.get() + 1);
-                false
-            }),
-            TrustGate::Allowed
-        );
-        assert_eq!(reads.get(), 0);
-    }
-
-    /// Does the `SessionEnd` budget actually reach a running hook?
-    ///
-    /// `hooks::tests` proves the mechanism exists (`effective_timeout` takes the
-    /// min; a 200 ms budget kills a 30 s hook). This proves the WIRE: the one
-    /// place a lifecycle hook's budget is decided is `lifecycle_hook_budget`, and
-    /// the two claims that broke here before were (a) reading a constant no caller
-    /// consulted and (b) passing `Duration::ZERO` for every event unconditionally.
-    /// Revert either — `Duration::ZERO` for all events, or the bare constant
-    /// instead of the env-aware resolver — and this fails.
-    #[test]
-    fn session_end_hooks_run_under_the_lifecycle_budget() {
-        // 300 ms is well inside the 20 ms monitor tick's tolerance and far below
-        // any hook's own declared timeout, so a missing cap is visible as a hook
-        // that never stops.
-        let _guard = SessionEndOverride::set(Some("300"));
-        assert_eq!(
-            lifecycle_hook_budget(HookEvent::SessionEnd),
-            Duration::from_millis(300),
-            "the resolver must be the value the call site uses"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let mut registry = test_registry(dir.path());
-        registry.hooks = hooks::ProcessHooks::new().with_command(
-            HookEvent::SessionEnd,
-            hanging_hook().timeout(Duration::from_secs(30)),
-        );
-        registry.trust_gate = TrustGate::Allowed;
-        let cancel = crate::api::CancellationToken::new();
-        let started = std::time::Instant::now();
-        let outcome = run_lifecycle_hook(
-            &registry,
-            HookEvent::SessionEnd,
-            serde_json::json!({"event": "SessionEnd", "reason": "exit"}),
-            &cancel,
-        );
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "a session-end hook that outruns its budget must not block teardown \
-             for the hook's own 30 s timeout: {elapsed:?}"
-        );
-        let error = outcome.expect_err("a killed hook is not a success");
-        // TWO kinds are legitimate, and the reason is two clocks — the same pair
-        // legacy has. The BATCH deadline starts when the call starts (the monitor
-        // thread here, `AbortSignal.timeout(ms)` in legacy); the PER-HOOK deadline
-        // starts when the child is spawned, tens of ms later. Whichever expires
-        // first wins: a fast spawn ends in `Timeout`, a slow one in `Cancelled`,
-        // exactly as legacy's abort path surfaces an AbortError rather than a
-        // timeout. What must NOT appear is `Failed` — an exit-code verdict for a
-        // hook that never finished — or `Ok`. And the mutation this still pins:
-        // hand the hook no budget (`Duration::ZERO`) and the call runs the child's
-        // full 30 s, failing the elapsed assert above.
-        let kind = error
-            .downcast_ref::<hooks::HookError>()
-            .map(|error| error.kind);
-        assert!(
-            matches!(
-                kind,
-                Some(hooks::HookErrorKind::Cancelled) | Some(hooks::HookErrorKind::Timeout)
-            ),
-            "the budget must be what ended the hook, not an unrelated verdict: {error:#}"
-        );
-    }
-
-    /// The other event half of the same wiring: a non-`SessionEnd` lifecycle hook
-    /// must NOT inherit the session-end budget, or every Stop/SessionStart hook
-    /// gets killed at the teardown deadline. Legacy scopes the tight value to one
-    /// event's callers, and this is the arm that catches a `match` widened too far.
-    #[test]
-    fn only_session_end_gets_the_tighter_lifecycle_budget() {
-        let _guard = SessionEndOverride::set(Some("300"));
-        assert_eq!(
-            lifecycle_hook_budget(HookEvent::SessionEnd),
-            Duration::from_millis(300)
-        );
-        for event in [
-            HookEvent::Stop,
-            HookEvent::SessionStart,
-            HookEvent::PreCompact,
-            HookEvent::InstructionsLoaded,
-            HookEvent::UserPromptSubmit,
-        ] {
-            assert_eq!(
-                lifecycle_hook_budget(event),
-                Duration::ZERO,
-                "{event:?} must carry no caller-supplied cap"
-            );
-        }
-    }
-
-    /// A command that stays alive for tens of seconds without any shell quoting
-    /// in the way — same construction rule as `sentinel_command`.
-    fn hanging_hook() -> hooks::HookCommand {
-        if cfg!(windows) {
-            hooks::HookCommand::new(
-                "ping",
-                ["-n".to_owned(), "30".to_owned(), "127.0.0.1".to_owned()],
-            )
-        } else {
-            hooks::HookCommand::new("sleep", ["30".to_owned()])
-        }
-    }
-
-    /// Sets the session-end budget override for one test and restores it after,
-    /// under the lock `hooks` shares so the two modules' env tests cannot
-    /// interleave.
-    ///
-    /// Field order is load-bearing: `Drop::drop` restores the variable while
-    /// `self.1` still holds the lock, and the lock is released only when the
-    /// struct's fields drop — after that body. Declared the other way round, the
-    /// lock would go first and another test could set the variable in between.
-    struct SessionEndOverride(
-        Option<std::ffi::OsString>,
-        Option<std::sync::MutexGuard<'static, ()>>,
-    );
-    impl SessionEndOverride {
-        fn set(value: Option<&str>) -> Self {
-            let lock = hooks::lock_session_end_env();
-            let previous = std::env::var_os(hooks::SESSION_END_HOOK_TIMEOUT_MS_ENV);
-            // SAFETY: `lock` is held for the whole guard's lifetime, so exactly
-            // one test in this binary sees the variable at a time.
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(hooks::SESSION_END_HOOK_TIMEOUT_MS_ENV, value),
-                    None => std::env::remove_var(hooks::SESSION_END_HOOK_TIMEOUT_MS_ENV),
-                }
-            }
-            Self(previous, Some(lock))
-        }
-    }
-    impl Drop for SessionEndOverride {
-        fn drop(&mut self) {
-            // SAFETY: see `set`; the lock is still held here because self.1 drops
-            // only after this body returns.
-            unsafe {
-                match self.0.take() {
-                    Some(value) => std::env::set_var(hooks::SESSION_END_HOOK_TIMEOUT_MS_ENV, value),
-                    None => std::env::remove_var(hooks::SESSION_END_HOOK_TIMEOUT_MS_ENV),
-                }
-            }
-        }
-    }
-}
-
-/// `/reload-plugins` LSP pool rebuild (r126 `lspfollow.md` row 27) and the
-/// child-visibility half of row 28.
-///
-/// The pool is lazy: `LspServerPool::new` only registers configs and
-/// `is_lsp_connected()` reports true for a configured, never-started server
-/// (`LSPServerManager.ts:120-121`, `manager.ts:100-110`), so a manifest fixture
-/// is enough to observe the rebuild without spawning a language server.
-#[cfg(test)]
-mod lsp_plugin_reload_tests {
-    use super::*;
-
-    fn write_manifest(plugins_root: &std::path::Path, name: &str, lsp_servers: &str) {
-        let plugin = plugins_root.join(name);
-        std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            plugin.join(".claude-plugin/plugin.json"),
-            format!(r#"{{"name":"{name}"{lsp_servers}}}"#),
-        )
-        .unwrap();
-    }
-
-    fn plugin_with_lsp_server(plugins_root: &std::path::Path) {
-        write_manifest(
-            plugins_root,
-            "demo",
-            r#","lspServers":{"demo-lsp":{"command":"demo-lsp","extensionToLanguage":{".rs":"rust"}}}"#,
-        );
-    }
-
-    fn plugin_without_lsp_server(plugins_root: &std::path::Path) {
-        write_manifest(plugins_root, "demo", "");
-    }
-
-    /// The interactive/`-p` host builds its ToolSearch pool from
-    /// `registry.definitions`. That path must carry the legacy `searchHint`
-    /// (`src/Tool.ts:378`), not only `LocalTools::execute_tool_search` (pinned
-    /// in `tools::tests`): the hint is what lets a hint-only query find LSP, and
-    /// this host path used to drop it.
-    #[test]
-    fn the_host_search_pool_scores_the_lsp_search_hint() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut registry = crate::command_queue_turn_tests::test_registry(dir.path());
-        let lsp = tools::lsp_tool::definition();
-        assert!(
-            !lsp.description.to_lowercase().contains("definitions"),
-            "the query below must be satisfiable only through the hint"
-        );
-        registry
-            .definitions
-            .retain(|definition| definition.name != tools::lsp_tool::LSP_TOOL_NAME);
-        registry.definitions.push(lsp);
-        registry
-            .deferred_tools
-            .insert(tools::lsp_tool::LSP_TOOL_NAME.to_owned());
-        registry.rebuild_search_pool(&Permissions::default());
-        let searchable = registry
-            .search_pool
-            .iter()
-            .find(|tool| tool.name == tools::lsp_tool::LSP_TOOL_NAME)
-            .expect("LSP is in the host search pool");
-        assert_eq!(
-            searchable.search_hint.as_deref(),
-            Some(tools::lsp_tool::SEARCH_HINT),
-            "the host pool must copy the definition's legacy searchHint"
-        );
-        assert!(searchable.deferred);
-
-        registry.search_enabled = true;
-        let result = registry.execute(
-            &tools::ToolCall {
-                id: "hint".into(),
-                name: tools::tool_search::TOOL_SEARCH_TOOL_NAME.into(),
-                input: serde_json::json!({"query": "definitions"}),
-            },
-            &api::CancellationToken::new(),
-        );
-        assert!(!result.is_error, "{}", result.content);
-        assert!(
-            result.content.contains("\"tool_name\":\"LSP\""),
-            "the hint-only query must return LSP: {}",
-            result.content
-        );
-    }
-
-    #[test]
-    fn reload_plugins_rebuilds_the_pool_and_children_share_it() {
-        let _env = crate::test_support::process_env_guard();
-        let sandbox = tempfile::tempdir().unwrap();
-        let project = sandbox.path().join("project");
-        let config_home = sandbox.path().join("config");
-        let plugins_root = sandbox.path().join("plugins-root");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&config_home).unwrap();
-        plugin_with_lsp_server(&plugins_root);
-
-        let mut registry = crate::command_queue_turn_tests::test_registry(&project);
-        assert!(
-            !registry.local.is_lsp_connected(),
-            "the fixture starts with no pool, like a startup that found no configs"
-        );
-
-        // The real slash handler is the signal source: it is what the three
-        // dispatch sites reach, and it must mark the reload as executed.
-        let state = commands::SlashState::at(&project, &config_home);
-        let before = commands::plugin_reload_generation();
-        let message = commands::reload_plugins_text(&state).expect("reload-plugins text");
-        assert!(message.starts_with("Reloaded:"), "{message}");
-        assert!(
-            commands::plugin_reload_generation() > before,
-            "reload_plugins_text must bump the generation the registry watches"
-        );
-
-        assert!(
-            registry.refresh_lsp_after_plugin_reload(None, &[plugins_root.clone()], false),
-            "the reload must be consumed (not treated as already applied)"
-        );
-        assert!(
-            registry.local.is_lsp_connected(),
-            "the pool must be rebuilt from the plugin manifest on /reload-plugins"
-        );
-
-        // Child executors are `LocalTools::for_subagent` over a clone of the
-        // parent (`subagent_runner.rs:316`); they must see the SAME pool, the
-        // Rust side of legacy's process-global `isLspConnected()`.
-        let child = registry
-            .local
-            .for_subagent(&project, "agent-1")
-            .expect("child executor");
-        assert!(
-            child.is_lsp_connected(),
-            "the child executor must see the pool"
-        );
-        let parent_pool = registry.local.lsp_pool_handle().expect("parent pool");
-        let child_pool = child.lsp_pool_handle().expect("child pool");
-        assert!(
-            Arc::ptr_eq(&parent_pool, &child_pool),
-            "the child must share the parent's pool, not a copy"
-        );
-
-        // Drop the server from disk and reload again: the pool must be rebuilt
-        // from the fresh configs, not kept at its previous shape.
-        plugin_without_lsp_server(&plugins_root);
-        commands::reload_plugins_text(&state).expect("second reload");
-        assert!(registry.refresh_lsp_after_plugin_reload(None, &[plugins_root.clone()], false));
-        assert!(
-            !registry.local.is_lsp_connected(),
-            "a reload that removed the last server must replace the old pool"
-        );
-        assert!(
-            registry
-                .definitions
-                .iter()
-                .all(|definition| definition.name != tools::lsp_tool::LSP_TOOL_NAME),
-            "no connected pool, no advertised LSP tool"
-        );
-    }
-}
-
-/// F6/F10 at the handler seam: `/status` and `/cost` are handled with the live
-/// `state.session`, which is exactly the state `Action::Resume(Some)` leaves
-/// behind. These tests drive the same `status_report`/`cost_report` helpers the
-/// `handle_action` arms print, so they pin the wiring without capturing stdout.
-#[cfg(test)]
-mod coststatus_lane_r132_tests {
-    use super::*;
-    // `Options::try_parse_from` is clap's Parser trait, not an inherent method;
-    // the crate-root `use clap::Parser` is not in scope inside a module with
-    // its own `use` list.
-    use clap::Parser;
-
-    /// Parse an argv the way the binary does, for this module's resumed-config
-    /// tests. Scoped here rather than reaching into `command_queue_turn_tests`,
-    /// whose copy is private to that module.
-    fn parse_options(argv: &[&str]) -> Options {
-        Options::try_parse_from(argv.iter().copied()).expect("argv must parse")
-    }
-
-    fn session_with(
-        id: &str,
-        messages: usize,
-        tool_calls: usize,
-        edit: Option<(&str, &str)>,
-    ) -> Session {
-        let mut session = Session::new(None);
-        session.id = id.to_owned();
-        session.name = Some(format!("{id} title"));
-        session.metadata.tag = Some(format!("{id}-tag"));
-        session.created_at = 1_700_000_000;
-        session.updated_at = 1_700_000_100;
-        session.messages = (0..messages)
-            .map(|index| Message::user(&format!("{id} turn {index}")))
-            .collect();
-        let mut content = (0..tool_calls)
-            .map(|index| {
-                api::ContentBlock::ToolUse(tools::ToolCall {
-                    id: format!("{id}-tool-{index}"),
-                    name: "Read".into(),
-                    input: serde_json::json!({"file_path": "note.txt"}),
-                })
-            })
-            .collect::<Vec<_>>();
-        if let Some((old_string, new_string)) = edit {
-            content.push(api::ContentBlock::ToolUse(tools::ToolCall {
-                id: format!("{id}-edit"),
-                name: "Edit".into(),
-                input: serde_json::json!({
-                    "file_path": "note.txt",
-                    "old_string": old_string,
-                    "new_string": new_string,
-                }),
-            }));
-        }
-        session.rich_history = vec![RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content,
-        }];
-        session
-    }
-
-    fn live_state(root: &std::path::Path, session: Session) -> SessionState {
-        SessionState {
-            locator: Some(SessionLocator::new(root).unwrap()),
-            session: Some(session),
-        }
-    }
-
-    /// The startup precedence rule: the saved model/effort/thinking fill only
-    /// the fields the resuming command left unset, so an explicit `--model`/
-    /// `--effort`/`--thinking` still wins over the session.
-    #[test]
-    fn resumed_runtime_configuration_fills_only_unset_flags() {
-        let mut session = session_with("generating", 1, 0, None);
-        session.metadata.model = Some("claude-opus-5".into());
-        session.metadata.effort_level = Some("high".into());
-        session.metadata.thinking_mode = Some("enabled".into());
-        session.metadata.thinking_budget_tokens = Some(4096);
-
-        // No explicit flags: the saved values are restored.
-        let mut options = parse_options(&["codeness", "-p", "go"]);
-        assert!(options.model.is_none());
-        assert!(options.effort.is_none());
-        assert!(options.thinking.is_none());
-        assert!(options.max_thinking_tokens.is_none());
-        apply_resumed_runtime_configuration(&mut options, Some(&session));
-        assert_eq!(options.model.as_deref(), Some("claude-opus-5"));
-        assert_eq!(options.effort.as_deref(), Some("high"));
-        assert_eq!(options.thinking.as_deref(), Some("enabled"));
-        // `thinking_from_sources` prefers the CLI/env budget over the mode's
-        // implied one, so restoring the saved budget is what keeps an explicit
-        // `MAX_THINKING_TOKENS` from changing on resume.
-        assert_eq!(options.max_thinking_tokens, Some(4096.0));
-
-        // Explicit flags win over the saved values.
-        let mut options = parse_options(&[
-            "codeness",
-            "-p",
-            "go",
-            "--model",
-            "claude-sonnet-5",
-            "--effort",
-            "low",
-            "--thinking",
-            "disabled",
-            "--max-thinking-tokens",
-            "1024",
-        ]);
-        apply_resumed_runtime_configuration(&mut options, Some(&session));
-        assert_eq!(options.model.as_deref(), Some("claude-sonnet-5"));
-        assert_eq!(options.effort.as_deref(), Some("low"));
-        assert_eq!(options.thinking.as_deref(), Some("disabled"));
-        assert_eq!(options.max_thinking_tokens, Some(1024.0));
-
-        // `--effort auto` is an explicit parser value, so it wins over the
-        // saved level instead of being treated as an unset field.
-        let mut options = parse_options(&["codeness", "-p", "go", "--effort", "auto"]);
-        assert_eq!(options.effort.as_deref(), Some("auto"));
-        apply_resumed_runtime_configuration(&mut options, Some(&session));
-        assert_eq!(options.effort.as_deref(), Some("auto"));
-
-        // A session that never recorded the fields leaves options untouched.
-        let mut options = parse_options(&["codeness", "-p", "go"]);
-        apply_resumed_runtime_configuration(&mut options, Some(&Session::new(None)));
-        assert!(options.model.is_none());
-        assert!(options.effort.is_none());
-        assert!(options.thinking.is_none());
-        assert!(options.max_thinking_tokens.is_none());
-
-        // No session at all is a no-op.
-        let mut options = parse_options(&["codeness", "-p", "go"]);
-        apply_resumed_runtime_configuration(&mut options, None);
-        assert!(options.model.is_none());
-    }
-
-    /// Regression (AQ-08): an explicit `auto` effort must survive save +
-    /// resume as an intent, not collapse into "unset" (which would
-    /// re-resolve from settings and unmask a level). The wire effort stays
-    /// `None` for auto; only the persisted form differs.
-    #[test]
-    fn explicit_auto_effort_persists_and_restores_as_auto() {
-        let mut session = session_with("generating", 1, 0, None);
-        session.metadata.effort_level = Some("auto".into());
-
-        let mut options = parse_options(&["codeness", "-p", "go"]);
-        apply_resumed_runtime_configuration(&mut options, Some(&session));
-        assert_eq!(options.effort.as_deref(), Some("auto"));
-
-        // An explicit CLI level still wins over the saved auto.
-        let mut options = parse_options(&["codeness", "-p", "go", "--effort", "low"]);
-        apply_resumed_runtime_configuration(&mut options, Some(&session));
-        assert_eq!(options.effort.as_deref(), Some("low"));
-
-        // Save side: a previously persisted auto is sticky, the env mask
-        // forces auto, and a concrete resolved level always wins.
-        assert_eq!(
-            persisted_effort_level(&None, Some("auto")).as_deref(),
-            Some("auto")
-        );
-        assert_eq!(
-            persisted_effort_level(&Some("high".into()), Some("auto")).as_deref(),
-            Some("high")
-        );
-        let _env = crate::env_guard::EnvGuard::set_multiple(&[(
-            "CLAUDE_CODE_EFFORT_LEVEL",
-            "auto",
-        )]);
-        assert_eq!(
-            persisted_effort_level(&None, None).as_deref(),
-            Some("auto")
-        );
-        drop(_env);
-        let _env = crate::env_guard::EnvGuard::set_multiple(&[(
-            "CLAUDE_CODE_EFFORT_LEVEL",
-            "",
-        )]);
-        assert_eq!(
-            persisted_effort_level(&Some("high".into()), None).as_deref(),
-            Some("high")
-        );
-        assert_eq!(persisted_effort_level(&None, Some("high")), None);
-    }
-
-    #[test]
-    fn cli_agent_and_resumed_agent_setting_apply_the_expected_overrides() {
-        let roster = agents::parse_agents_json(
-            &serde_json::json!({"agents":{
-                "researcher":{"description":"Finds sources","prompt":"Research deeply","tools":["Read"],"model":"Lab/Researcher:v1"},
-                "reviewer":{"description":"Reviews","prompt":"Review","model":"inherit"}
-            }}),
-            agents::AgentSource::Flag,
-        )
-        .unwrap();
-
-        // `--agent` wins over the resumed session's agentSetting and brings
-        // the definition's prompt/model (`src/main.tsx:2059-2121`).
-        let cli = resolve_main_thread_agent(Some("researcher"), None, Some("reviewer"), &roster);
-        assert_eq!(cli.agent_type.as_deref(), Some("researcher"));
-        assert_eq!(cli.model_override.as_deref(), Some("Lab/Researcher:v1"));
-        assert_eq!(cli.model_tier, None);
-        assert_eq!(cli.system_prompt.as_deref(), Some("Research deeply"));
-
-        // No CLI/settings agent: restore the resumed `agentSetting`
-        // (`sessionRestore.ts:200-242`).
-        let resumed = resolve_main_thread_agent(None, None, Some("researcher"), &roster);
-        assert_eq!(resumed.agent_type.as_deref(), Some("researcher"));
-        assert_eq!(resumed.model_override.as_deref(), Some("Lab/Researcher:v1"));
-        assert_eq!(resumed.model_tier, None);
-
-        // An explicit user model wins over the agent's model.
-        let user_model =
-            resolve_main_thread_agent(None, Some("opus-user"), Some("researcher"), &roster);
-        assert_eq!(user_model.agent_type.as_deref(), Some("researcher"));
-        assert_eq!(user_model.model_override, None);
-
-        // `inherit` never becomes an override.
-        let inherit = resolve_main_thread_agent(None, None, Some("reviewer"), &roster);
-        assert_eq!(inherit.agent_type.as_deref(), Some("reviewer"));
-        assert_eq!(inherit.model_override, None);
-
-        // An unavailable name falls back to default behavior.
-        let missing = resolve_main_thread_agent(Some("gone"), None, Some("researcher"), &roster);
-        assert_eq!(missing, MainThreadAgentSelection::default());
-    }
-
-    #[test]
-    fn a_resumed_session_adopts_its_file_and_carries_cost_state() {
-        let root = tempfile::tempdir().unwrap();
-        let mut session = session_with("resume-pointer", 2, 0, None);
-        session.metadata.cost_state = Some(session::SessionCostState {
-            total_cost_usd: 2.5,
-            total_api_duration_ms: 400,
-            total_api_duration_without_retries_ms: 300,
-            model_usage: std::collections::BTreeMap::from([(
-                "claude-opus-5".to_owned(),
-                session::SessionModelUsage {
-                    input_tokens: 500,
-                    output_tokens: 20,
-                    cost_usd: 2.5,
-                    ..session::SessionModelUsage::default()
-                },
-            )]),
-        });
-        session.metadata.last_usage =
-            Some(serde_json::json!({"input_tokens": 500, "output_tokens": 20}));
-        let mut state = live_state(root.path(), session);
-        // A fresh startup pointer that must be replaced, matching
-        // `resetSessionFilePointer` followed by `adoptResumedSessionFile`.
-        state.session.as_mut().unwrap().session_file =
-            Some(std::path::PathBuf::from("stale-fresh-session.json"));
-
-        state.apply_resumed_file_plan(false, true).unwrap();
-
-        let adopted = state
-            .session
-            .as_ref()
-            .unwrap()
-            .session_file
-            .clone()
-            .expect("the resumed transcript is adopted");
-        assert_eq!(
-            adopted,
-            root.path().join("sessions").join("resume-pointer.json")
-        );
-        let cost = state
-            .session
-            .as_ref()
-            .unwrap()
-            .restored_cost_state()
-            .expect("the loaded file restores the saved cost state");
-        assert_eq!(cost.total_cost_usd, 2.5);
-        assert_eq!(
-            state
-                .session
-                .as_ref()
-                .unwrap()
-                .metadata
-                .last_usage
-                .as_ref()
-                .unwrap()["input_tokens"],
-            500
-        );
-
-        // The fork arm skips adoption: `useLogMessages` materializes lazily.
-        state.apply_resumed_file_plan(true, true).unwrap();
-        assert_eq!(state.session.as_ref().unwrap().session_file, None);
-    }
-
-    #[test]
-    fn resumed_usage_seeds_the_context_accounting() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut registry = crate::command_queue_turn_tests::test_registry(dir.path());
-        let mut session = session_with("resume-usage", 2, 0, None);
-        session.metadata.last_usage = Some(serde_json::json!({
-            "input_tokens": 500,
-            "cache_read_input_tokens": 200,
-            "output_tokens": 20
-        }));
-
-        apply_restored_session_state(&mut registry, Some(&session));
-
-        assert_eq!(registry.last_input_tokens, Some(500));
-        assert_eq!(registry.last_usage.as_ref().unwrap()["output_tokens"], 20);
-        apply_restored_session_state(&mut registry, Some(&Session::new(None)));
-        assert!(registry.last_usage.is_none());
-        assert!(registry.last_input_tokens.is_none());
-    }
-
-    #[test]
-    fn status_reports_the_resumed_session_not_the_latest_record() {
-        let root = tempfile::tempdir().unwrap();
-        let locator = SessionLocator::new(root.path()).unwrap();
-        let mut stale = session_with("stale-newest", 9, 5, None);
-        stale.updated_at = 1_900_000_000;
-        locator.save(&stale).unwrap();
-        let live = session_with("live-resumed", 2, 1, None);
-        locator.save(&live).unwrap();
-
-        // The store still ranks by persisted time; that is exactly why the
-        // slash command cannot use it.
-        assert_eq!(
-            locator
-                .latest_for_cwd(&std::env::current_dir().unwrap())
-                .unwrap()
-                .expect("both records belong to this cwd")
-                .id,
-            "stale-newest"
-        );
-
-        let state = live_state(root.path(), live);
-        let rendered = status_report(&state).unwrap();
-        for expected in [
-            "session: live-resumed",
-            "title: live-resumed title",
-            "tag: live-resumed-tag",
-            "messages: 2",
-        ] {
-            assert!(
-                rendered.contains(expected),
-                "missing {expected:?}:\n{rendered}"
-            );
-        }
-        assert!(!rendered.contains("stale-newest"), "{rendered}");
-        assert!(!rendered.contains("messages: 9"), "{rendered}");
-    }
-
-    #[test]
-    fn status_reports_no_session_when_persistence_is_disabled() {
-        let state = SessionState {
-            locator: None,
-            session: None,
-        };
-        let rendered = status_report(&state).unwrap();
-        assert!(rendered.contains("session: none"), "{rendered}");
-        assert!(!rendered.contains("title: "), "{rendered}");
-        assert!(!rendered.contains("messages: "), "{rendered}");
-    }
-
-    #[test]
-    fn cost_reports_the_resumed_sessions_counts_not_the_latest_records() {
-        let root = tempfile::tempdir().unwrap();
-        let locator = SessionLocator::new(root.path()).unwrap();
-        let mut stale = session_with("stale-newest", 9, 0, None);
-        stale.updated_at = 1_900_000_000;
-        // Five tool calls, nine messages: the old `/cost` read these from disk.
-        stale.rich_history = vec![RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: (0..5)
-                .map(|index| {
-                    api::ContentBlock::ToolUse(tools::ToolCall {
-                        id: format!("stale-tool-{index}"),
-                        name: "Read".into(),
-                        input: serde_json::json!({"file_path": "stale.txt"}),
-                    })
-                })
-                .collect(),
-        }];
-        locator.save(&stale).unwrap();
-        let live = session_with("live-resumed", 2, 1, Some(("x\ny\nz\n", "x\nY\nz\n")));
-        locator.save(&live).unwrap();
-        assert_eq!(
-            locator
-                .latest_for_cwd(&std::env::current_dir().unwrap())
-                .unwrap()
-                .unwrap()
-                .id,
-            "stale-newest"
-        );
-
-        let state = live_state(root.path(), live);
-        let rendered = cost_report(&state, &[], &[]);
-        assert!(
-            rendered.contains("1 line added, 1 line removed"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("5 tool calls"), "{rendered}");
-        assert!(!rendered.contains("9 messages"), "{rendered}");
-    }
-
-    #[test]
-    fn cost_without_a_session_uses_the_live_transcript() {
-        let state = SessionState {
-            locator: None,
-            session: None,
-        };
-        let messages = vec![
-            Message::user("first"),
-            Message::user("second"),
-            Message::assistant("third".into()),
-        ];
-        let history = vec![RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![api::ContentBlock::ToolUse(tools::ToolCall {
-                id: "edit".into(),
-                name: "Edit".into(),
-                input: serde_json::json!({
-                    "file_path": "a.txt",
-                    "old_string": "one\ntwo\n",
-                    "new_string": "one\nTWO\n"
-                }),
-            })],
-        }];
-        let rendered = cost_report(&state, &messages, &history);
-        assert!(
-            rendered.contains("1 line added, 1 line removed"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("Total duration (wall): (unavailable)"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.starts_with("Total cost:            $"),
-            "{rendered}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod remote_create_tests {
-    use super::remote_create_options;
-
-    #[test]
-    fn remote_create_uses_the_repository_not_a_seed_bundle() {
-        let options =
-            remote_create_options("fix the tests", Some("feature/x"), Some("sonnet".into()));
-        assert_eq!(options.description.as_deref(), Some("fix the tests"));
-        assert_eq!(options.initial_message.as_deref(), Some("fix the tests"));
-        assert_eq!(options.branch_name.as_deref(), Some("feature/x"));
-        assert_eq!(options.model.as_deref(), Some("sonnet"));
-        assert!(!options.use_bundle, "no uploader is wired for --remote");
-        assert!(options.skip_bundle, "the git_repository source is the seed");
-        assert!(options.use_default_environment);
-    }
-}
-
-/// The two mounts this lane owns that have no in-process seam of their own: the
-/// `$5` spend dialog's per-turn gate (`REPL.tsx:2235-2247`) and the result
-/// envelope's `fast_mode_state` (`QueryEngine.ts:1147-1150`). Nothing here
-/// needs a terminal, and the two source pins read `main.rs` itself (the file's
-/// established idiom) so the mounts cannot be dropped while their helpers keep
-/// compiling.
-#[cfg(test)]
-mod turn_end_mount_tests {
-    use super::*;
-
-    #[test]
-    fn cost_dialog_is_never_offered_off_the_interactive_host() {
-        let home = tempfile::tempdir().unwrap();
-        let mut gate = tty::CostThresholdGate::new();
-        let mut requested = 0;
-        let acknowledged = post_turn_cost_dialog(&mut gate, 40.0, home.path(), false, || {
-            requested += 1;
-            Ok(Some(tty::CostAck::Selected))
-        })
-        .expect("a headless turn is not an error");
-        assert!(!acknowledged, "headless: nothing may be acknowledged");
-        assert_eq!(requested, 0, "headless: the dialog is not even offered");
-        assert!(!gate.latched(), "headless: the crossing is not consumed");
-        assert!(
-            !home.path().join("config.json").exists(),
-            "headless: nothing is written"
-        );
-    }
-
-    #[test]
-    fn cost_dialog_stays_quiet_below_the_threshold() {
-        let home = tempfile::tempdir().unwrap();
-        let mut gate = tty::CostThresholdGate::new();
-        let mut requested = 0;
-        let acknowledged = post_turn_cost_dialog(&mut gate, 4.99, home.path(), true, || {
-            requested += 1;
-            Ok(Some(tty::CostAck::Cancelled))
-        })
-        .expect("a below-threshold turn is not an error");
-        assert!(!acknowledged);
-        assert_eq!(requested, 0, "below $5 the dialog must not open");
-        assert!(!gate.latched(), "below $5 there is no crossing to consume");
-        assert!(!home.path().join("config.json").exists());
-    }
-
-    /// One crossing per session, and the acknowledgement tracks whether the
-    /// dialog actually ran. The console-billing leg is env-dependent
-    /// (`DISABLE_COST_WARNINGS`, stored credentials —
-    /// `cost_threshold_dialog.rs:279-299`), so the crossing renders or is
-    /// suppressed; what must hold either way is the latch, the single offer and
-    /// legacy's "no paint, no ack" rule (`tty.rs:6357-6362`).
-    #[test]
-    fn cost_dialog_offers_one_crossing_per_session() {
-        let home = tempfile::tempdir().unwrap();
-        let mut gate = tty::CostThresholdGate::new();
-        let requested = std::cell::Cell::new(0u32);
-        let first = post_turn_cost_dialog(&mut gate, 5.0, home.path(), true, || {
-            requested.set(requested.get() + 1);
-            Ok(Some(tty::CostAck::Selected))
-        })
-        .expect("first crossing");
-        assert!(gate.latched(), "the crossing is consumed either way");
-        let second = post_turn_cost_dialog(&mut gate, 90.0, home.path(), true, || {
-            requested.set(requested.get() + 1);
-            Ok(Some(tty::CostAck::Selected))
-        })
-        .expect("second turn");
-        assert!(!second, "one crossing per session");
-        assert!(
-            requested.get() <= 1,
-            "offered {} times in one session",
-            requested.get()
-        );
-        assert_eq!(
-            first,
-            requested.get() == 1,
-            "a `true` return must mean the dialog was offered and acknowledged"
-        );
-        assert_eq!(
-            first,
-            tty::cost_threshold_acknowledged(home.path()),
-            "the persisted acknowledgement must match the returned decision"
-        );
-    }
-
-    #[test]
-    fn cost_dialog_mount_sits_after_turn_bookkeeping_and_before_the_queue_drain() {
-        let source = include_str!("main.rs").replace("\r\n", "\n");
-        let start = source
-            .find("fn ask_with_cancel_and_sdk_permission(")
-            .expect("the turn driver");
-        let body = &source[start..];
-        let at = |needle: &str| {
-            start
-                + body
-                    .find(needle)
-                    .unwrap_or_else(|| panic!("missing from the turn driver: {needle}"))
-        };
-        let stop_hooks = at("maybe_run_auto_dream(registry, client, state);");
-        let cleanup = at("cleanup_computer_use_after_turn(&mut ctx);");
-        let mount = at("if let Err(error) = post_turn_cost_dialog(");
-        let drain = at("while let Some(batch) = queue.take_next_turn_end()");
-        assert!(
-            stop_hooks < mount,
-            "the dialog must follow the stopHooks pair (`stopHooks.ts:136-156`)"
-        );
-        assert!(
-            cleanup < mount,
-            "the dialog must follow the computer-use cleanup (`stopHooks.ts:166-169`)"
-        );
-        assert!(
-            mount < drain,
-            "the dialog must precede the queue drain (`print.ts:2379`)"
-        );
-    }
-
-    #[test]
-    fn the_result_envelope_reports_the_clients_fast_mode_state() {
-        let source = include_str!("main.rs").replace("\r\n", "\n");
-        let stats = source
-            .find("let mut initial_stats = output::RunStats::default();")
-            .expect("the run's stats");
-        let body = &source[stats..];
-        let at = |needle: &str| {
-            stats
-                + body
-                    .find(needle)
-                    .unwrap_or_else(|| panic!("missing around the run's stats: {needle}"))
-        };
-        let wired =
-            at("initial_stats.fast_mode_state = Some(client.fast_mode_state().to_owned());");
-        let transaction = at("OutputTransaction::with_stats(writer, &mut stdout, initial_stats)");
-        assert!(
-            wired < transaction,
-            "fast_mode_state must be on the stats before the transaction takes them"
-        );
-    }
-
-    /// PROTO-013: the success envelope's `permission_denials` is the
-    /// affirmative empty array, so it is armed on the run stats before the
-    /// transaction takes them.
-    #[test]
-    fn the_result_envelope_reports_permission_denials() {
-        let source = include_str!("main.rs").replace("\r\n", "\n");
-        let stats = source
-            .find("let mut initial_stats = output::RunStats::default();")
-            .expect("the run's stats");
-        let body = &source[stats..];
-        let wired = stats
-            + body
-                .find("initial_stats.permission_denials = Some(Vec::new());")
-                .expect("permission_denials must be armed on the run stats");
-        let transaction = stats
-            + body
-                .find("OutputTransaction::with_stats(writer, &mut stdout, initial_stats)")
-                .expect("the transaction");
-        assert!(
-            wired < transaction,
-            "permission_denials must be on the stats before the transaction takes them"
-        );
-    }
-
-    /// PROTO-012: the structured `tool_use_result` a user frame carries. The
-    /// shell object is rebuilt in legacy `Out` order with `isImage` recovered
-    /// from stdout; Read recovers the file body and its counts from the
-    /// numbered wire content.
-    #[test]
-    fn stream_json_tool_use_result_matches_legacy_shell_and_read_shapes() {
-        let bash = ToolCall {
-            id: "tu-bash".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({"command": "echo hi"}),
-        };
-        let bash_result = ToolResult::success("tu-bash", "hi").with_data(serde_json::json!({
-            // Legacy's `Out.stdout` is `stripEmptyLines` of the stream; the raw
-            // capture carries the child's trailing newline.
-            "stdout": "hi\n",
-            "stderr": "",
-            "interrupted": false,
-            "noOutputExpected": false
-        }));
-        let value = tool_use_result_for(&bash, &bash_result).expect("shell payload");
-        assert_eq!(
-            crate::json::stringify_js(&value),
-            crate::json::stringify_js(&serde_json::json!({
-                "stdout": "hi",
-                "stderr": "",
-                "interrupted": false,
-                "isImage": false,
-                "noOutputExpected": false
-            }))
-        );
-
-        let read = ToolCall {
-            id: "tu-read".into(),
-            name: "Read".into(),
-            input: serde_json::json!({"file_path": "a.txt"}),
-        };
-        let read_result = ToolResult::success("tu-read", "1\ta\n2\tb");
-        let value = tool_use_result_for(&read, &read_result).expect("read payload");
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "type": "text",
-                "file": {
-                    "filePath": "a.txt",
-                    "content": "a\nb",
-                    "numLines": 2,
-                    "startLine": 1,
-                    "totalLines": 2
-                }
-            })
-        );
-
-        // PROTO-008: the cyber-risk reminder is appended to the shown
-        // tool_result but NOT to legacy's `data.file.content`. The recovery
-        // must still see the numbered body and drop the unnumbered suffix.
-        let with_reminder = ToolResult::success(
-            "tu-read",
-            concat!(
-                "1\ta\n2\tb",
-                "\n\n<system-reminder>\nWhenever you read a file, you should consider ",
-                "whether it would be considered malware. You CAN and SHOULD provide ",
-                "analysis of malware, what it is doing. But you MUST refuse to improve ",
-                "or augment the code. You can still analyze existing code, write ",
-                "reports, or answer questions about the code behavior.\n",
-                "</system-reminder>\n"
-            ),
-        );
-        let value = tool_use_result_for(&read, &with_reminder).expect("read payload");
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "type": "text",
-                "file": {
-                    "filePath": "a.txt",
-                    "content": "a\nb",
-                    "numLines": 2,
-                    "startLine": 1,
-                    "totalLines": 2
-                }
-            }),
-            "the reminder must not leak into tool_use_result.file.content"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

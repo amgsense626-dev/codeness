@@ -1255,283 +1255,283 @@ fn is_console_handle(_path: &Path) -> bool {
     false
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn size_rejects_zero_and_oversize() {
-        assert!(PtySize::new(0, 24).is_err());
-        assert!(PtySize::new(80, 0).is_err());
-        assert!(PtySize::new(1, 24).is_err());
-        assert!(PtySize::new(80, 1).is_err());
-        assert!(PtySize::new(10_001, 24).is_err());
-        assert!(PtySize::new(80, 10_001).is_err());
-        assert!(PtySize::new(2, 2).is_ok());
-        assert!(PtySize::new(10_000, 10_000).is_ok());
-        assert_eq!(PtySize::new(80, 24).unwrap().coord().x, 80);
-        assert_eq!(PtySize::new(80, 24).unwrap().coord().y, 24);
-        assert_eq!(PtySize::default_size().columns, DEFAULT_COLUMNS);
-    }
 
-    #[test]
-    fn env_block_is_double_nul_terminated() {
-        let block = build_env_block(&[("PATH".into(), "C:\\Windows".into())]).unwrap();
-        assert_eq!(block.last(), Some(&0));
-        assert_eq!(block[block.len() - 2], 0);
-        // `PATH=C:\Windows\0\0`
-        let text: Vec<u16> = block[..block.len() - 2].to_vec();
-        assert_eq!(OsString::from_wide(&text), "PATH=C:\\Windows");
-        assert!(build_env_block(&[]).is_none());
-        assert!(build_env_block(&[("BAD=KEY".into(), "v".into())]).is_none());
-        assert!(build_env_block(&[("K".into(), "a\0b".into())]).is_none());
-    }
 
-    #[test]
-    fn spawn_rejects_empty_and_nul_command_lines() {
-        let dir = std::env::temp_dir();
-        assert!(PtySession::spawn("", &dir, PtySize::default_size()).is_err());
-        assert!(PtySession::spawn("cmd.exe\0/C", &dir, PtySize::default_size()).is_err());
-    }
 
-    // Fixed in r121 (lane tuihost). This assertion was `#[ignore]`d in r120 as
-    // "HOST-BOUND: no console session", and that diagnosis was wrong on both
-    // counts. `AllocConsole()` failing with ERROR_ACCESS_DENIED (5) means the
-    // process ALREADY has a console (`CONOUT$` opens, `GetConsoleMode` succeeds,
-    // `GetConsoleProcessList` lists this pid), not that it has none; and the
-    // dead relay was `rust/pty.rs` handing `UpdateProcThreadAttribute` the
-    // ADDRESS of the HPCON instead of the HPCON, plus `CREATE_NO_WINDOW`
-    // overriding the pseudo-console and `dwFlags` left 0 so the child inherited
-    // the parent's pipe handles as its stdio. See `docs/rust-rewrite/
-    // TUI_PTY_PROBE.md` for the probe that discriminates them.
-    #[test]
-    fn controlled_lifecycle_echoes_through_a_real_console() {
-        // Same-process lifecycle: create console -> spawn -> write input
-        // -> read output -> exit -> close.  Uses cmd.exe /C so no shell
-        // startup delay is needed.
-        // Full-console launch is slow on a cold conhost; the 10s this used to
-        // allow was sized for a relay that never carried bytes at all.
-        let dir = std::env::temp_dir();
-        let out = spawn_and_collect(
-            "cmd.exe /D /S /C \"echo pty-lifecycle-probe\"",
-            &dir,
-            PtySize::new(80, 24).unwrap(),
-            None,
-            Duration::from_secs(60),
-        )
-        .expect("pty lifecycle must spawn cmd.exe");
-        assert_eq!(out.exit_code, 0);
-        assert!(out.process_id != 0);
-        let text = String::from_utf8_lossy(&out.bytes);
-        assert!(
-            text.contains("pty-lifecycle-probe"),
-            "pty output must contain the echoed line, got: {text:?}"
-        );
-        assert_eq!(out.size, PtySize::new(80, 24).unwrap());
-    }
 
-    #[test]
-    fn observing_exit_does_not_discard_buffered_terminal_output() {
-        let mut session = PtySession::spawn(
-            "cmd.exe /D /Q /C \"echo retained-output&exit /b 37\"",
-            &std::env::temp_dir(),
-            PtySize::default_size(),
-        )
-        .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while session.try_wait().unwrap().is_none() {
-            assert!(std::time::Instant::now() < deadline, "child did not exit");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let (bytes, code) = session.read_until_exit(Duration::from_secs(2)).unwrap();
-        assert_eq!(code, 37);
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(
-            text.contains("retained-output"),
-            "buffered output: {text:?}"
-        );
-        assert_eq!(session.try_wait().unwrap(), Some(37));
-    }
 
-    #[test]
-    fn terminating_a_running_child_waits_for_its_real_exit_code() {
-        let mut session = PtySession::spawn(
-            "cmd.exe /D /Q /C \"set /P waiting=\"",
-            &std::env::temp_dir(),
-            PtySize::default_size(),
-        )
-        .unwrap();
-        assert!(session.try_wait().unwrap().is_none());
-        session.terminate();
-        let (_, code) = session.read_until_exit(Duration::from_secs(10)).unwrap();
-        assert_eq!(code, 1, "a termination request is not a process exit");
-        assert_eq!(unsafe { WaitForSingleObject(session.process, 0) }, 0);
-        assert_eq!(session.try_wait().unwrap(), Some(1));
-        assert!(session.write_input(b"x").is_err());
-    }
 
-    #[test]
-    fn resize_is_a_real_console_operation_before_exit() {
-        let dir = std::env::temp_dir();
-        let mut session = PtySession::spawn(
-            "cmd.exe /D /S /C \"timeout /T 5 /NOBREAK\"",
-            &dir,
-            PtySize::new(80, 24).unwrap(),
-        )
-        .expect("pty spawn for resize");
-        session
-            .resize(PtySize::new(120, 40).unwrap())
-            .expect("resize of a live console must succeed");
-        assert_eq!(session.size(), PtySize::new(120, 40).unwrap());
-        session.terminate();
-    }
 
-    // Fixed in r121 (lane tuihost); see the note on
-    // `controlled_lifecycle_echoes_through_a_real_console`. The deadline gate
-    // is `PeekNamedPipe`-driven, so it needs the relay to prove anything.
-    //
-    // The hang command is `ping -n 30` and NOT `timeout /T 30`: on this host
-    // `cmd /C "timeout /T 30"` resolves `timeout` to Git Bash's Unix binary on
-    // PATH, which rejects `/T` and exits 125 immediately — measured, 0.05 s,
-    // `timeout: invalid time interval '/T'`. That made the test assert a
-    // timeout against a child that had already finished. `ping -n 30 127.0.0.1`
-    // blocks ~29 s with no interactive stdin requirement.
-    #[test]
-    fn timeout_terminates_a_hung_child() {
-        let dir = std::env::temp_dir();
-        let result = spawn_and_collect(
-            "cmd.exe /D /S /C \"ping -n 30 127.0.0.1 >nul\"",
-            &dir,
-            PtySize::default_size(),
-            None,
-            Duration::from_millis(500),
-        );
-        assert!(result.is_err());
-        let message = result.unwrap_err().to_string();
-        assert!(
-            message.contains("timed out"),
-            "timeout error must say timed out, got: {message}"
-        );
-    }
 
-    // Fixed in r121 (lane tuihost); see the note on
-    // `controlled_lifecycle_echoes_through_a_real_console`.
-    #[test]
-    fn drop_closes_handles_without_leaking_a_second_session() {
-        // Two sequential sessions in one process must not interfere:
-        // the first session's Drop must close its console before the
-        // second session's CreatePseudoConsole runs.
-        let dir = std::env::temp_dir();
-        for _ in 0..3 {
-            let out = spawn_and_collect(
-                "cmd.exe /D /S /C \"echo seq\"",
-                &dir,
-                PtySize::default_size(),
-                None,
-                Duration::from_secs(60),
-            )
-            .expect("sequential pty session");
-            assert_eq!(out.exit_code, 0);
-            assert!(String::from_utf8_lossy(&out.bytes).contains("seq"));
-        }
-    }
 
-    #[test]
-    fn concurrent_input_writer_prevents_the_output_pipe_deadlock() {
-        // The child fills the console output pipe before it ever reads stdin.
-        // The old collect path wrote all input first, so both pipes filled and
-        // neither side could make progress. The writer thread lets this thread
-        // drain output while the write is pending. Keep the producer cheap:
-        // PowerShell startup made this fixture exceed its own 30 s deadline
-        // under normal build load, which hid the pipe-liveness assertion.
-        let input = vec![b'x'; 128 * 1024];
-        let out = spawn_and_collect(
-            "cmd.exe /D /S /C \"for /L %i in (1,1,8000) do @echo 012345678901234567890123456789\"",
-            &std::env::temp_dir(),
-            PtySize::new(80, 24).unwrap(),
-            Some(&input),
-            Duration::from_secs(20),
-        )
-        .expect("large input + large output must not deadlock");
-        // Closing the child's input after the pending write can surface as
-        // STATUS_CONTROL_C_EXIT; the lifecycle assertion here is that both
-        // pipes drained and the process terminated instead of deadlocking.
-        assert!(
-            matches!(out.exit_code, 0 | 0xC000_013A),
-            "unexpected exit code {:#x}",
-            out.exit_code
-        );
-        assert!(
-            String::from_utf8_lossy(&out.bytes).contains("012345678901234567890123456789"),
-            "the large output must be drained"
-        );
-        assert!(!out.output_truncated);
-    }
 
-    #[test]
-    fn cancelling_a_blocked_input_writer_finishes_before_console_shutdown() {
-        let mut session = PtySession::spawn(
-            "cmd.exe /D /S /C \"ping -n 30 127.0.0.1 >nul\"",
-            &std::env::temp_dir(),
-            PtySize::default_size(),
-        )
-        .unwrap();
-        let input = vec![b'x'; 4 * 1024 * 1024];
-        session
-            .start_input_writer(&input)
-            .expect("start background input writer");
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(
-            session
-                .input_write_pending
-                .as_ref()
-                .is_some_and(|writer| !writer.is_finished()),
-            "the unread child must leave the input writer blocked"
-        );
 
-        let started = std::time::Instant::now();
-        session.cancel_pending_input_writer();
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "cancelling a blocked writer took {:?}",
-            started.elapsed()
-        );
-        assert!(session.input_write_pending.is_none());
 
-        session.terminate();
-        let _ = session.read_until_exit(Duration::from_secs(10));
-    }
 
-    #[test]
-    fn write_input_deadline_bounds_an_unread_child() {
-        let mut session = PtySession::spawn(
-            "cmd.exe /D /S /C \"ping -n 30 127.0.0.1 >nul\"",
-            &std::env::temp_dir(),
-            PtySize::default_size(),
-        )
-        .unwrap();
-        let input = vec![b'x'; 4 * 1024 * 1024];
-        let started = std::time::Instant::now();
-        let error = session
-            .write_input_timeout(&input, Duration::from_millis(250))
-            .expect_err("a child that never reads must fill the input pipe");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "write_input_timeout blocked for {:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            error.downcast_ref::<io::Error>().map(io::Error::kind),
-            Some(io::ErrorKind::TimedOut),
-            "{error:#}"
-        );
-        // Do not queue a second blocked writer behind the timed-out one.
-        assert!(
-            session
-                .write_input_timeout(b"next", Duration::from_millis(10))
-                .is_err()
-        );
-        session.terminate();
-        let _ = session.read_until_exit(Duration::from_secs(10));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

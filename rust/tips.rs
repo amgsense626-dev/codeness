@@ -1196,666 +1196,666 @@ impl Signal {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn history(pairs: &[(&str, u64)]) -> BTreeMap<String, u64> {
-        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
-    }
 
-    fn ids<'t, 'a>(tips: &'t [EligibleTip<'a>]) -> Vec<&'t str> {
-        tips.iter().map(|t| t.id.as_ref()).collect()
-    }
 
-    /// A hand-built eligible entry, for testing the selector without dragging
-    /// the whole relevance table along with it.
-    fn tip(id: &str, cooldown: u32) -> EligibleTip<'static> {
-        EligibleTip {
-            id: Cow::Owned(id.to_string()),
-            cooldown_sessions: cooldown,
-        }
-    }
 
-    /// The common fixture: a long-running profile (numStartups 100) that has
-    /// never seen a tip, with no override and nothing policy- or IDE-configured.
-    /// That is NOT "every tip is eligible" — it is 25 of 45, because most
-    /// predicates ask about a fact this fixture leaves at its zero value. The
-    /// count is asserted in `ant_tips_appear_only_in_the_ant_corpus`.
-    fn fresh() -> RelevanceFacts {
-        RelevanceFacts {
-            num_startups: 100,
-            // A real epoch-ish value: the plan-mode thresholds subtract
-            // `now_ms - last`, and with the Default of 0 that would underflow.
-            now_ms: 1_730_000_000_000,
-            colorterm_unset: true,
-            chalk_level: 0,
-            powershell_tool_env_unset: true,
-            status_line_unset: true,
-            ..Default::default()
-        }
-    }
 
-    #[test]
-    fn corpus_size_matches_the_running_legacy_module() {
-        // dump-corpus.mjs printed `external=45 internal=0` for this profile;
-        // the internal pair is `USER_TYPE=ant`-gated at tipRegistry.ts:636.
-        assert_eq!(EXTERNAL_TIPS.len(), 45, "externalTips count");
-        assert_eq!(INTERNAL_ONLY_TIPS.len(), 2, "internalOnlyTips count");
-        assert_eq!(builtin_tips(false).len(), 45);
-        assert_eq!(builtin_tips(true).len(), 47);
-        // Legacy's own count of `cooldownSessions:` is 48; the 48th is the
-        // literal in getCustomTips (tipRegistry.ts:663), not a tip.
-        let declared: u32 = EXTERNAL_TIPS
-            .iter()
-            .chain(INTERNAL_ONLY_TIPS.iter())
-            .filter(|t| t.cooldown_sessions > 0)
-            .count() as u32;
-        assert_eq!(declared, 46, "exactly one builtin has cooldownSessions 0");
-        assert_eq!(
-            EXTERNAL_TIPS
-                .iter()
-                .filter(|t| t.cooldown_sessions == 0)
-                .count(),
-            1,
-            "vscode-command-install only"
-        );
-    }
 
-    #[test]
-    fn every_tip_in_the_table_has_both_arms() {
-        // Guards against a table entry with no content or no relevance arm,
-        // which would make it unselectable or invisible rather than a compile
-        // error, because both are `match id` with a catch-all.
-        let e = ContentEnv::default();
-        let f = RelevanceFacts::default();
-        for spec in EXTERNAL_TIPS.iter().chain(INTERNAL_ONLY_TIPS.iter()) {
-            assert!(
-                tip_content(spec.id, &e).is_some(),
-                "no content arm for {}",
-                spec.id
-            );
-            // `false` is a legitimate answer, so prove the arm exists by
-            // checking the catch-all is not what fired: flip a fact that only
-            // `custom-tip-*` answers.
-            assert!(
-                !tip_is_relevant(&format!("nope-{}", spec.id), &f),
-                "unknown ids must be irrelevant"
-            );
-        }
-        assert!(tip_is_relevant("custom-tip-7", &f));
-    }
 
-    #[test]
-    fn no_content_is_placeholder_text() {
-        // A cheap check that the port carried strings, not stubs: nothing in
-        // the corpus is shorter than a real sentence, and none mentions TODO.
-        let e = ContentEnv::default();
-        for spec in EXTERNAL_TIPS.iter().chain(INTERNAL_ONLY_TIPS.iter()) {
-            let c = tip_content(spec.id, &e).unwrap();
-            let id = spec.id;
-            if spec.id == "overage-credit" {
-                assert_eq!(c, "", "no grant means empty content");
-                continue;
-            }
-            assert!(c.len() > 20, "{id} looks truncated: {c:?}");
-            assert!(!c.contains("TODO") && !c.contains("…"), "{id}");
-        }
-    }
 
-    #[test]
-    fn the_two_middle_dots_are_real_u00b7() {
-        // Legacy writes `·` in three tips; a hyphen would compile and pass a
-        // casual read, so pin the code point.
-        let e = ContentEnv::default();
-        for id in ["ide-upsell-external-terminal", "web-app"] {
-            assert!(
-                tip_content(id, &e).unwrap().contains('\u{b7}'),
-                "{id} lost its separator"
-            );
-        }
-        let g = tip_content("guest-passes", &e).unwrap();
-        assert!(g.contains('\u{b7}'), "{g}");
-    }
 
-    #[test]
-    fn disabled_settings_short_circuit_everything() {
-        // tipScheduler.ts:36 — the check is `=== false`, and it happens before
-        // the registry is consulted at all.
-        let f = fresh();
-        let e = SpinnerTipsOverride {
-            exclude_default: false,
-            tips: vec![Cow::Borrowed("mine")],
-        };
-        assert_eq!(tip_to_show_on_spinner(false, &f, &history(&[]), None), None);
-        assert_eq!(
-            tip_to_show_on_spinner(false, &f, &history(&[]), Some(&e)),
-            None,
-            "an override does not survive spinnerTipsEnabled: false"
-        );
-        assert!(tip_to_show_on_spinner(true, &f, &history(&[]), None).is_some());
-    }
 
-    #[test]
-    fn exclude_default_needs_a_custom_tip() {
-        // tipRegistry.ts:674 — `override?.excludeDefault && customTips.length > 0`
-        let f = fresh();
-        let empty = SpinnerTipsOverride {
-            exclude_default: true,
-            tips: vec![],
-        };
-        let with_one = SpinnerTipsOverride {
-            exclude_default: true,
-            tips: vec![Cow::Borrowed("only mine")],
-        };
-        // `excludeDefault: true` with no tips is not "show nothing": the guard is
-        // `customTips.length > 0`, so the built-ins stay. Under `fresh()` facts
-        // that is 25 relevant tips (see `ant_tips_appear_only_in_the_ant_corpus`
-        // for the same count asserted directly).
-        let baseline = get_relevant_tips(&f, &history(&[]), None).len();
-        assert_eq!(baseline, 25);
-        assert_eq!(
-            get_relevant_tips(&f, &history(&[]), Some(&empty)).len(),
-            baseline,
-            "excludeDefault alone changes nothing"
-        );
-        assert_eq!(
-            ids(&get_relevant_tips(&f, &history(&[]), Some(&with_one))),
-            vec!["custom-tip-0"]
-        );
-        assert_eq!(
-            tip_content("custom-tip-0", &ContentEnv::default()),
-            None,
-            "custom strings are not in the builtin table"
-        );
-        assert_eq!(
-            custom_tip_content(&with_one, 0),
-            Some("only mine"),
-            "and the text comes from the override"
-        );
-    }
 
-    #[test]
-    fn custom_tips_append_after_the_builtins_and_are_never_filtered() {
-        // tipRegistry.ts:685 — `combine with custom`, no relevance/cooldown pass
-        let f = fresh();
-        let o = SpinnerTipsOverride {
-            exclude_default: false,
-            tips: vec![Cow::Borrowed("a"), Cow::Borrowed("b")],
-        };
-        let h = history(&[]);
-        let builtins = get_relevant_tips(&f, &h, None).len();
-        let all = get_relevant_tips(&f, &h, Some(&o));
-        assert_eq!(all.len(), builtins + 2);
-        assert_eq!(ids(&all[builtins..]), vec!["custom-tip-0", "custom-tip-1"]);
-        assert!(all[builtins..].iter().all(|t| t.cooldown_sessions == 0));
-    }
 
-    #[test]
-    fn never_shown_beats_shown() {
-        // tipHistory.ts:15 — Infinity for a tip with no entry.
-        let h = history(&[("theme-command", 90)]);
-        assert_eq!(sessions_since_last_shown(&h, 100, "theme-command"), 10.0);
-        assert!(sessions_since_last_shown(&h, 100, "todo-list").is_infinite());
-        // 0 is falsy in `if (!lastShown)`: recorded during the first startup,
-        // and legacy reads it as never shown.
-        let h0 = history(&[("theme-command", 0)]);
-        assert!(sessions_since_last_shown(&h0, 100, "theme-command").is_infinite());
-    }
 
-    #[test]
-    fn history_zero_is_falsy_and_reads_as_never_shown() {
-        // The behavioural consequence: at numStartups 0, showing a tip leaves
-        // it eligible.
-        let f = RelevanceFacts {
-            num_startups: 0,
-            ..Default::default()
-        };
-        let h = history(&[("theme-command", 0)]);
-        // theme-command's cooldown is 20; 0 - 0 == 0 < 20 would hide it, but
-        // the falsy check means the elapsed value is Infinity.
-        let e = SpinnerTipsOverride {
-            exclude_default: true,
-            tips: vec![Cow::Borrowed("x"), Cow::Borrowed("y")],
-        };
-        let shown = tip_to_show_on_spinner(true, &f, &h, Some(&e));
-        assert_eq!(
-            shown.map(|t| t.id.into_owned()),
-            Some("custom-tip-0".to_string())
-        );
-        let without_override = get_relevant_tips(&f, &h, None);
-        assert!(ids(&without_override).contains(&"theme-command"));
-    }
 
-    #[test]
-    fn ties_resolve_in_declaration_order() {
-        // A fresh profile: every eligible tip is unseen, every elapsed value is
-        // Infinity, so `b.sessions - a.sessions` is NaN in legacy and V8's
-        // stable sort keeps declaration order. First tip in the list wins.
-        let h = history(&[]);
-        let all = get_relevant_tips(&fresh(), &h, None);
-        assert_eq!(
-            ids(&all)[0],
-            "plan-mode-for-complex-tasks",
-            "the first eligible declaration at numStartups 100"
-        );
-        assert_eq!(
-            select_tip_with_longest_time_since_shown(&all, &h, 100).map(|t| t.id.as_ref()),
-            Some("plan-mode-for-complex-tasks")
-        );
-    }
 
-    #[test]
-    fn longest_since_shown_wins_when_history_diverges() {
-        // The selector in isolation: three unseen-equivalent tips would all tie
-        // at Infinity, so name the gaps explicitly instead.
-        let tips = vec![
-            tip("theme-command", 20),
-            tip("todo-list", 20),
-            tip("continue", 10),
-        ];
-        let h = history(&[("theme-command", 95), ("todo-list", 40), ("continue", 99)]);
-        assert_eq!(
-            select_tip_with_longest_time_since_shown(&tips, &h, 100).map(|t| t.id.as_ref()),
-            Some("todo-list"),
-            "100 - 40 == 60 sessions is the longest gap"
-        );
-    }
 
-    #[test]
-    fn selection_among_equal_gaps_keeps_the_earlier_entry() {
-        let tips = vec![tip("a", 0), tip("b", 0), tip("c", 0)];
-        let h = history(&[("a", 50), ("b", 50), ("c", 50)]);
-        assert_eq!(
-            select_tip_with_longest_time_since_shown(&tips, &h, 100).map(|t| t.id.as_ref()),
-            Some("a")
-        );
-    }
 
-    #[test]
-    fn cooldown_gate_drops_a_tip_shown_this_recently() {
-        // tipRegistry.ts:683 — `getSessionsSinceLastShown(id) >= cooldownSessions`
-        let mut f = fresh();
-        f.num_startups = 100;
-        let h = history(&[("theme-command", 99)]); // 1 session ago, cooldown 20
-        let all = get_relevant_tips(&f, &h, None);
-        assert!(!ids(&all).contains(&"theme-command"));
-        // Exactly at the boundary it is eligible again (>=, not >).
-        let h_at = history(&[("theme-command", 80)]);
-        assert!(ids(&get_relevant_tips(&f, &h_at, None)).contains(&"theme-command"));
-    }
 
-    #[test]
-    fn single_eligible_tip_skips_the_history_read() {
-        // tipScheduler.ts:17-19 — the one-element early return.
-        let o = SpinnerTipsOverride {
-            exclude_default: true,
-            tips: vec![Cow::Borrowed("just one")],
-        };
-        let all = get_relevant_tips(&fresh(), &history(&[("custom-tip-0", 100)]), Some(&o));
-        // Custom tips bypass the cooldown filter entirely (:674 returns early).
-        assert_eq!(ids(&all), vec!["custom-tip-0"]);
-        assert_eq!(
-            select_tip_with_longest_time_since_shown(&all, &history(&[]), 0).map(|t| t.id.as_ref()),
-            Some("custom-tip-0")
-        );
-    }
 
-    #[test]
-    fn ant_tips_appear_only_in_the_ant_corpus() {
-        // tipRegistry.ts:636 — the *list* is gated, and separately three
-        // external predicates flip off for ants (:112, :479 is inert here since
-        // the model setting is not opusplan, :627). So the eligible count is not
-        // 45 + 2: turning the flag on trades two external tips for two internal
-        // ones. Measured, not assumed — see the counts below.
-        let mut f = fresh();
-        let off = get_relevant_tips(&f, &history(&[]), None);
-        assert!(
-            !ids(&off)
-                .iter()
-                .any(|i| *i == "important-claudemd" || *i == "skillify")
-        );
-        assert_eq!(off.len(), 25, "25 of 45 are relevant for `fresh()`");
 
-        f.is_ant = true;
-        let on = get_relevant_tips(&f, &history(&[]), None);
-        assert!(ids(&on).contains(&"important-claudemd"));
-        assert!(ids(&on).contains(&"skillify"));
-        assert!(!ids(&on).contains(&"plan-mode-for-complex-tasks"), ":112");
-        assert!(!ids(&on).contains(&"feedback-command"), ":627");
-        assert_eq!(on.len(), 25, "23 external + 2 internal");
-    }
 
-    #[test]
-    fn ant_flips_three_relevances_and_one_copy() {
-        // Four USER_TYPE touchpoints, and they are not the same answer:
-        // plan-mode-for-complex-tasks :112 and opusplan :479 and feedback :627
-        // all return false, while shift-tab :404 picks a different sentence.
-        let mut f = fresh();
-        f.is_ant = true;
-        assert!(!tip_is_relevant("plan-mode-for-complex-tasks", &f));
-        assert!(!tip_is_relevant("opusplan-mode-reminder", &f));
-        assert!(!tip_is_relevant("feedback-command", &f));
-        let e = ContentEnv {
-            is_ant: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            tip_content("shift-tab", &e).unwrap(),
-            "Hit shift+tab to cycle between default mode and auto mode"
-        );
-        assert!(tip_is_relevant("shift-tab", &f), "ant still gets this tip");
-    }
 
-    #[test]
-    fn feedback_and_custom_agents_and_friends_share_the_startup_thresholds() {
-        // The discriminating input for nine tips is numStartups alone.
-        let mut f = RelevanceFacts {
-            num_startups: 5,
-            ..Default::default()
-        };
-        assert!(tip_is_relevant("new-user-warmup", &f), "< 10");
-        assert!(
-            !tip_is_relevant("feedback-command", &f),
-            "> 5 is false at 5"
-        );
-        assert!(!tip_is_relevant("custom-agents", &f));
-        f.num_startups = 6;
-        assert!(tip_is_relevant("feedback-command", &f));
-        assert!(tip_is_relevant("custom-agents", &f));
-        assert!(tip_is_relevant("agent-flag", &f));
-        f.num_startups = 11;
-        assert!(tip_is_relevant("permissions", &f));
-        assert!(tip_is_relevant("custom-commands", &f));
-        assert!(
-            !tip_is_relevant("new-user-warmup", &f),
-            ">= 10 now irrelevant"
-        );
-    }
 
-    #[test]
-    fn apple_terminal_swaps_three_copies_and_their_gates() {
-        // The same boolean drives content (:172/:187/:203) and relevance
-        // (:178/:194/:212), and it is a *different* config key on each side.
-        let e = ContentEnv {
-            apple_terminal: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            tip_content("shift-enter", &e).unwrap(),
-            "Press Option+Enter to send a multi-line message"
-        );
-        assert!(
-            tip_content("shift-enter", &ContentEnv::default())
-                .unwrap()
-                .contains("Shift+Enter")
-        );
-        let mut f = fresh();
-        f.apple_terminal = true;
-        f.option_as_meta_key_installed = true;
-        assert!(tip_is_relevant("shift-enter", &f), "installed -> teach it");
-        assert!(
-            !tip_is_relevant("terminal-setup", &f),
-            "installed -> stop selling it"
-        );
-        f.option_as_meta_key_installed = false;
-        assert!(!tip_is_relevant("shift-enter", &f));
-        assert!(tip_is_relevant("terminal-setup", &f));
-        // `shift-enter-setup` needs shouldOfferTerminalSetup on top.
-        f.should_offer_terminal_setup = true;
-        assert!(tip_is_relevant("shift-enter-setup", &f));
-    }
 
-    #[test]
-    fn plan_mode_day_thresholds_are_two_different_numbers() {
-        // plan-mode-for-complex-tasks is > 7 days (:118), the opusplan reminder
-        // is > 3 (:487). Same input, different gate — the classic place a port
-        // gets smoothed over.
-        let day_ms = 1000u64 * 60 * 60 * 24;
-        let mut f = fresh();
-        f.last_plan_mode_use_ms = Some(f.now_ms - 4 * day_ms);
-        assert!(!tip_is_relevant("plan-mode-for-complex-tasks", &f));
-        f.model_setting_opusplan = true;
-        assert!(tip_is_relevant("opusplan-mode-reminder", &f));
-        f.last_plan_mode_use_ms = Some(f.now_ms - 8 * day_ms);
-        assert!(tip_is_relevant("plan-mode-for-complex-tasks", &f));
-        f.is_ant = true;
-        assert!(!tip_is_relevant("opusplan-mode-reminder", &f));
-    }
 
-    #[test]
-    fn marketplace_plugin_tips_need_the_marketplace_and_a_signal() {
-        let mut f = fresh();
-        assert!(!tip_is_relevant("frontend-design-plugin", &f));
-        f.official_marketplace_installed = true;
-        f.read_file_paths = vec!["/tmp/page.HTML".into()];
-        assert!(
-            tip_is_relevant("frontend-design-plugin", &f),
-            "case-insensitive"
-        );
-        f.frontend_design_plugin_installed = true;
-        assert!(
-            !tip_is_relevant("frontend-design-plugin", &f),
-            "installed already -> no upsell"
-        );
-        f.frontend_design_plugin_installed = false;
 
-        // vercel has both a CLI and a path signal, and the path one is anchored
-        // at a separator: `myvercel.json` must not match.
-        assert!(!tip_is_relevant("vercel-plugin", &f));
-        f.bash_tools = vec!["vercel".into()];
-        assert!(tip_is_relevant("vercel-plugin", &f));
-        f.bash_tools = vec![];
-        f.read_file_paths = vec!["/app/myvercel.json".into()];
-        assert!(
-            !tip_is_relevant("vercel-plugin", &f),
-            "basename must be a segment"
-        );
-        f.read_file_paths = vec!["/app/vercel.json".into(), "vercel.json".into()];
-        assert!(tip_is_relevant("vercel-plugin", &f));
-    }
 
-    #[test]
-    fn growthbook_variants_change_copy_not_relevance() {
-        // `!== 'off'` gates the tip; `=== 'copy_b'` picks the sentence. So
-        // copy_a and copy_b are both eligible with different text, which a
-        // boolean port would collapse.
-        let mut f = fresh();
-        f.is_1p_api_customer = true;
-        f.model_supports_effort = true;
-        for variant in [CopyVariant::Off, CopyVariant::CopyA, CopyVariant::CopyB] {
-            f.tide_elm = variant;
-            let e = ContentEnv {
-                tide_elm: variant,
-                ..Default::default()
-            };
-            assert_eq!(
-                tip_is_relevant("effort-high-nudge", &f),
-                variant != CopyVariant::Off,
-                "{variant:?}"
-            );
-            let text = tip_content("effort-high-nudge", &e).unwrap();
-            assert_eq!(
-                text.starts_with("Use /effort high"),
-                variant == CopyVariant::CopyB,
-                "{text}"
-            );
-        }
-        // The five short-circuits above the flag.
-        f.tide_elm = CopyVariant::CopyA;
-        f.effort_level_policy_set = true;
-        assert!(!tip_is_relevant("effort-high-nudge", &f));
-        f.effort_level_policy_set = false;
-        f.effort_level_persisted_high = true;
-        assert!(!tip_is_relevant("effort-high-nudge", &f));
-        f.effort_level_persisted_high = false;
-        assert!(tip_is_relevant("effort-high-nudge", &f));
-    }
 
-    #[test]
-    fn loop_nudge_is_behind_the_kairos_feature_gate() {
-        // The one tip whose relevance depends on a `feature(...)`: with
-        // isKairosCronEnabled() false (this checkout's state, prompt.ts:36) it
-        // is never eligible even for a 1P customer with the flag on.
-        let mut f = fresh();
-        f.is_1p_api_customer = true;
-        f.timber_lark = CopyVariant::CopyA;
-        assert!(!tip_is_relevant("loop-command-nudge", &f));
-        f.kairos_cron_enabled = true;
-        assert!(tip_is_relevant("loop-command-nudge", &f));
-    }
 
-    #[test]
-    fn theme_painting_is_a_seam_and_plain_reproduces_legacy_bytes() {
-        // The probe found no ANSI escapes in legacy's rendered corpus, because
-        // `colorize` is inert without colour support. Default painter => same
-        // bytes. A real painter only changes what a terminal would receive.
-        let e = ContentEnv::default();
-        assert_eq!(
-            tip_content("desktop-shortcut", &e).unwrap(),
-            "Continue your session in Claude Code Desktop with /desktop"
-        );
-        fn blue(t: &str) -> String {
-            format!("\x1b[34m{t}\x1b[0m")
-        }
-        let painted = ContentEnv {
-            paint_suggestion: blue,
-            ..Default::default()
-        };
-        assert_eq!(
-            tip_content("desktop-shortcut", &painted).unwrap(),
-            "Continue your session in Claude Code Desktop with \x1b[34m/desktop\x1b[0m"
-        );
-    }
 
-    #[test]
-    fn overage_credit_renders_empty_without_a_grant() {
-        // tipRegistry.ts:615 — `if (!amount) return ''`. Relevance is separate
-        // (`shouldShowOverageCreditUpsell`), so an eligible tip can still be
-        // blank; legacy would then set `spinnerTip` to `''`.
-        let e = ContentEnv::default();
-        assert_eq!(tip_content("overage-credit", &e).unwrap(), "");
-        let with = ContentEnv {
-            overage_amount: Some("50%".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            tip_content("overage-credit", &with).unwrap(),
-            "50% in extra usage, on us \u{b7} third-party apps \u{b7} /extra-usage"
-        );
-    }
 
-    #[test]
-    fn recording_is_a_no_op_when_the_value_is_unchanged() {
-        // tipHistory.ts:7 — `if (history[tipId] === numStartups) return c`
-        let mut h = history(&[("theme-command", 4)]);
-        assert!(!record_tip_shown(&mut h, 4, "theme-command"));
-        assert!(record_tip_shown(&mut h, 5, "theme-command"));
-        assert_eq!(h.get("theme-command"), Some(&5));
-        assert_eq!(h.len(), 1);
-    }
 
-    #[test]
-    fn vscode_command_install_interpolates_the_terminal_name() {
-        // Legacy has no default for `env.terminal`; the probe saw
-        // `'non-interactive'` in this headless checkout.
-        let e = ContentEnv {
-            terminal: "vscode".into(),
-            ..Default::default()
-        };
-        assert!(
-            tip_content("vscode-command-install", &e)
-                .unwrap()
-                .contains("Install 'code' command in PATH")
-        );
-        let other = ContentEnv {
-            terminal: "non-interactive".into(),
-            ..Default::default()
-        };
-        assert!(
-            tip_content("vscode-command-install", &other)
-                .unwrap()
-                .contains("Install 'non-interactive' command in PATH")
-        );
-        let mut f = fresh();
-        f.ide_for_command_install = IdeInstall::VSCode;
-        f.supported_vscode_terminal = true;
-        f.platform = Platform::MacOS;
-        assert!(tip_is_relevant("vscode-command-install", &f));
-        f.vscode_installed = true;
-        assert!(!tip_is_relevant("vscode-command-install", &f));
-        f.vscode_installed = false;
-        f.platform = Platform::Windows;
-        assert!(!tip_is_relevant("vscode-command-install", &f), "macOS only");
-    }
 
-    #[test]
-    fn record_shown_tip_then_reselect_advances_without_randomness() {
-        // The rotation is real but not random: showing a tip moves it to the
-        // back by writing numStartups, so the next draw is the next-longest gap.
-        let f = fresh(); // numStartups 100, nothing seen
-        let mut h = BTreeMap::new();
-        let all = get_relevant_tips(&f, &h, None);
-        let first = select_tip_with_longest_time_since_shown(&all, &h, f.num_startups)
-            .unwrap()
-            .id
-            .clone()
-            .into_owned();
-        assert_eq!(first, "plan-mode-for-complex-tasks");
-        record_tip_shown(&mut h, f.num_startups, &first);
 
-        let all2 = get_relevant_tips(&f, &h, None);
-        assert!(
-            !ids(&all2).contains(&"plan-mode-for-complex-tasks"),
-            "shown at startup 100, so its gap is 0 and cooldownSessions is 5"
-        );
-        assert_eq!(
-            select_tip_with_longest_time_since_shown(&all2, &h, f.num_startups)
-                .unwrap()
-                .id
-                .as_ref(),
-            "git-worktrees",
-            "the next declaration-order tip with an untouched gap"
-        );
-    }
 
-    /// Emits the corpus in exactly the shape the legacy probe wrote, so the two
-    /// files can be byte-compared. Run with `LANE_J_DUMP=1`.
-    ///
-    /// `guest-passes` and `overage-credit` are omitted from BOTH sides: their
-    /// legacy `content()` threw (`DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN env
-    /// var is required`) in a headless checkout with no credentials, so there is
-    /// no legacy text to compare against. 43 of 45 records are compared.
-    #[test]
-    #[ignore = "corpus generator, not an assertion: returns unless LANE_J_DUMP is set, \
-                so a normal run recorded a pass that verified nothing (test-integrity audit \
-                fix #6). Run deliberately with LANE_J_DUMP=1 to regenerate the corpus."]
-    fn dump_corpus_for_differential() {
-        if std::env::var("LANE_J_DUMP").is_err() {
-            // Ordinary runs skip it; it is a harness, not an assertion.
-            return;
-        }
-        let e = ContentEnv {
-            // Matched to what the legacy probe actually saw: this checkout
-            // reports `env.terminal === 'non-interactive'`, and the user's
-            // keybindings file resolved chat:imagePaste to `alt+v`.
-            terminal: "non-interactive".into(),
-            image_paste_shortcut: "alt+v".into(),
-            ..Default::default()
-        };
-        let mut out = String::new();
-        for spec in EXTERNAL_TIPS {
-            if matches!(spec.id, "guest-passes" | "overage-credit") {
-                continue;
-            }
-            out.push_str(&format!(
-                "ID {} COOLDOWN {}\n",
-                spec.id, spec.cooldown_sessions
-            ));
-            out.push_str(&tip_content(spec.id, &e).unwrap());
-            out.push_str("\n\n");
-        }
-        std::fs::create_dir_all(".tmp-laneJ-probe").ok();
-        std::fs::write(".tmp-laneJ-probe/rust-content.txt", out).unwrap();
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

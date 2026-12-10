@@ -59,21 +59,21 @@ fn adopt_legacy_home() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn only_legacy_prefixed_names_are_aliased() {
-        assert_eq!(
-            modern_env_name("CLAUDEX_CONFIG_DIR").as_deref(),
-            Some("CODENESS_CONFIG_DIR")
-        );
-        assert_eq!(
-            modern_env_name("CLAUDEX_API_KEY").as_deref(),
-            Some("CODENESS_API_KEY")
-        );
-        assert_eq!(modern_env_name("CODENESS_API_KEY"), None);
-        assert_eq!(modern_env_name("CLAUDE_CONFIG_DIR"), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

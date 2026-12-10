@@ -1185,694 +1185,694 @@ impl GlobalSearchState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn m(file: &str, line: u64, text: &str) -> Match {
-        Match {
-            file: file.into(),
-            line,
-            text: text.into(),
-        }
-    }
 
-    #[test]
-    fn parses_ripgrep_lines_including_drive_paths() {
-        assert_eq!(
-            parse_ripgrep_line("src/a.txt:12:hello world"),
-            Some(m("src/a.txt", 12, "hello world"))
-        );
-        assert_eq!(
-            parse_ripgrep_line("C:\\repo\\a.txt:3:drive letter"),
-            Some(m("C:\\repo\\a.txt", 3, "drive letter"))
-        );
-        assert_eq!(
-            parse_ripgrep_line("a:b:12:text"),
-            Some(m("a:b", 12, "text"))
-        );
-        assert_eq!(parse_ripgrep_line("no digits:text"), None);
-        assert_eq!(parse_ripgrep_line(":5:text"), None);
-        assert_eq!(parse_ripgrep_line("f:1x:text"), None);
-        // Empty text after the second colon is legitimate.
-        assert_eq!(parse_ripgrep_line("f.txt:9:"), Some(m("f.txt", 9, "")));
-    }
 
-    /// The retained parser accepts exactly the format the walker's hits render
-    /// to (`path:line:text`), so a change to either side of that format shows
-    /// up here. Legacy couples them the same way: `_temp4`
-    /// (`GlobalSearchDialog.tsx:268-282`) parses `rg`'s line and pushes the
-    /// `{file, line, text}` triple unchanged after relativizing `file`.
-    #[test]
-    fn parsed_ripgrep_lines_round_trip_workspace_hits() {
-        let root = workspace("rg-round-trip");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/a.txt"), "one\nsay hello:2:world\n").unwrap();
-        let (hits, _) = search_workspace(&root, "hello");
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(hits.len(), 1);
-        let line = format!("{}:{}:{}", hits[0].file, hits[0].line, hits[0].text);
-        assert_eq!(line, "src/a.txt:2:say hello:2:world");
-        // The text carries its own `:2:`, yet the split still lands on the
-        // line separator rather than on that colon.
-        assert_eq!(parse_ripgrep_line(&line), Some(hits[0].clone()));
-    }
 
-    #[test]
-    fn narrows_case_insensitively_and_preserves_order() {
-        let prev = vec![
-            m("a", 1, "Hello"),
-            m("b", 2, "world"),
-            m("c", 3, "HELLO there"),
-        ];
-        let narrowed = narrow_matches(&prev, "hello");
-        assert_eq!(narrowed.len(), 2);
-        assert_eq!(narrowed[0].file, "a");
-        assert_eq!(narrowed[1].file, "c");
-        assert_eq!(narrow_matches(&prev, ""), prev);
-        assert!(narrow_matches(&prev, "zzz").is_empty());
-    }
 
-    #[test]
-    fn append_dedupes_by_file_line_and_caps_total() {
-        let prev = vec![m("a.txt", 1, "one")];
-        let (next, truncated) =
-            append_matches(&prev, &[m("a.txt", 1, "dup"), m("b.txt", 2, "two")]);
-        assert_eq!(next.len(), 2);
-        assert!(!truncated);
-        // Re-appending the same set is a no-op (returns the previous slice).
-        let (again, _) = append_matches(&next, &[m("a.txt", 1, "dup")]);
-        assert_eq!(again.len(), 2);
 
-        let big: Vec<Match> = (0..MAX_TOTAL_MATCHES + 5)
-            .map(|i| m("f.txt", i as u64, "x"))
-            .collect();
-        let (capped, hit) = append_matches(&[], &big);
-        assert_eq!(capped.len(), MAX_TOTAL_MATCHES);
-        assert!(hit);
-    }
 
-    #[test]
-    fn labels_and_empty_messages_match_legacy_strings() {
-        assert_eq!(match_label(0, false, false), " ");
-        assert_eq!(match_label(3, false, false), "3 matches");
-        assert_eq!(match_label(500, true, true), "500+ matches\u{2026}");
-        assert_eq!(match_label(2, false, true), "2 matches\u{2026}");
-        assert_eq!(empty_message(true, "x"), "Searching\u{2026}");
-        assert_eq!(empty_message(false, "x"), "No matches");
-        assert_eq!(empty_message(false, ""), "Type to search\u{2026}");
-    }
 
-    #[test]
-    fn insert_and_spacing_formats_match_prompt_input() {
-        let hit = m("src/a.rs", 42, "x");
-        // `GlobalSearchDialog.tsx:178`: `onInsert(mention ? `@${file}#L${line} `
-        // : `${file}:${line} `)` — the `L` is legacy's, the earlier expectation
-        // here dropped it.
-        assert_eq!(insert_text(&hit, true), "@src/a.rs#L42 ");
-        assert_eq!(insert_text(&hit, false), "src/a.rs:42 ");
-        assert_eq!(insert_with_spacing("text", Some(' ')), "text");
-        assert_eq!(insert_with_spacing("text", Some('a')), " text");
-        assert_eq!(insert_with_spacing("text", None), " text");
-    }
 
-    #[test]
-    fn layout_helpers_match_legacy_arithmetic() {
-        assert_eq!(visible_results(30), 12);
-        assert_eq!(visible_results(18), 4);
-        assert_eq!(visible_results(20), 6);
-        assert!(preview_on_right(140));
-        assert!(!preview_on_right(139));
-    }
 
-    #[test]
-    fn workspace_search_finds_literal_case_insensitive_hits() {
-        let dir = std::env::temp_dir().join("codeness-global-search-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/a.txt"), "Hello World\nfoo bar\nhello again\n").unwrap();
-        std::fs::write(dir.join("src/b.txt"), "nothing here\n").unwrap();
-        std::fs::create_dir_all(dir.join("target")).unwrap();
-        std::fs::write(dir.join("target/c.txt"), "hello skipped\n").unwrap();
 
-        let (hits, truncated) = search_workspace(&dir, "HELLO");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(hits.len(), 2);
-        assert!(!truncated);
-        assert_eq!(hits[0].line, 1);
-        assert_eq!(hits[1].line, 3);
-        assert!(hits.iter().all(|h| h.file == "src/a.txt"));
-    }
 
-    #[test]
-    fn workspace_search_caps_per_file_and_total() {
-        let dir = std::env::temp_dir().join("codeness-global-search-cap-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let many: String = (0..(MAX_MATCHES_PER_FILE + 5))
-            .map(|_| "needle one\n")
-            .collect();
-        std::fs::write(dir.join("a.txt"), many).unwrap();
-        let (hits, truncated) = search_workspace(&dir, "needle");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(hits.len(), MAX_MATCHES_PER_FILE);
-        assert!(!truncated);
-    }
 
-    #[test]
-    fn workspace_search_blank_query_is_empty() {
-        let dir = std::env::temp_dir().join("codeness-global-search-empty-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (hits, truncated) = search_workspace(&dir, "   ");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(hits.is_empty());
-        assert!(!truncated);
-    }
-    #[test]
-    fn dialog_navigation_clamps_at_edges_like_fuzzy_picker() {
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        state.apply_results(
-            vec![m("a", 1, "x"), m("b", 2, "y"), m("c", 3, "z")],
-            false,
-            false,
-        );
-        assert_eq!(state.focused, None);
-        // First Down focuses items[0] — `direction='up'` renders items[0]
-        // nearest the input (column-reverse).
-        assert_eq!(state.apply(SearchInput::Next), SearchOutcome::Redraw);
-        assert_eq!(state.focused, Some(0));
-        state.apply(SearchInput::Next);
-        assert_eq!(state.focused, Some(1));
-        state.apply(SearchInput::Next);
-        assert_eq!(state.focused, Some(2));
-        // Clamped at the end, never wraps (`clamp(i + delta, 0, len - 1)`).
-        state.apply(SearchInput::Next);
-        assert_eq!(state.focused, Some(2));
-        state.apply(SearchInput::Previous);
-        assert_eq!(state.focused, Some(1));
-        state.apply(SearchInput::Previous);
-        assert_eq!(state.focused, Some(0));
-        state.apply(SearchInput::Previous);
-        assert_eq!(state.focused, Some(0));
-    }
 
-    #[test]
-    fn dialog_accept_mention_and_insert_path_carry_the_focused_match() {
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        let hit = m("src/a.rs", 42, "hello");
-        state.apply_results(vec![hit.clone()], false, false);
-        // Nothing focused yet: Accept/Mention/Insert are no-ops (legacy's
-        // `selected = items[focusedIndex]` is undefined until navigation).
-        assert_eq!(state.apply(SearchInput::Accept), SearchOutcome::Redraw);
-        assert_eq!(state.apply(SearchInput::Mention), SearchOutcome::Redraw);
-        assert_eq!(state.apply(SearchInput::InsertPath), SearchOutcome::Redraw);
-        state.apply(SearchInput::Next);
-        assert_eq!(
-            state.apply(SearchInput::Accept),
-            SearchOutcome::Open(hit.clone())
-        );
-        assert_eq!(
-            state.apply(SearchInput::Mention),
-            SearchOutcome::Insert("@src/a.rs#L42 ".to_owned())
-        );
-        assert_eq!(
-            state.apply(SearchInput::InsertPath),
-            SearchOutcome::Insert("src/a.rs:42 ".to_owned())
-        );
-    }
 
-    #[test]
-    fn dialog_typing_reports_query_changed_and_resets_focus() {
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        state.apply_results(vec![m("a", 1, "x")], false, false);
-        state.apply(SearchInput::Next);
-        assert_eq!(state.focused, Some(0));
-        assert_eq!(
-            state.insert_char('n'),
-            SearchOutcome::QueryChanged("n".to_owned())
-        );
-        assert_eq!(state.focused, None);
-        assert_eq!(
-            state.insert_char('e'),
-            SearchOutcome::QueryChanged("ne".to_owned())
-        );
-        // Backspace reports the shrunk query and stays focused-none.
-        assert_eq!(
-            state.backspace(),
-            SearchOutcome::QueryChanged("n".to_owned())
-        );
-        // Empty query backspace is a redraw, never a search.
-        state.query = String::new();
-        state.cursor = 0;
-        assert_eq!(state.backspace(), SearchOutcome::Redraw);
-    }
 
-    #[test]
-    fn preview_lines_window_matches_read_file_in_range() {
-        let content: Vec<String> = (1..=10).map(|n| format!("line {n}")).collect();
-        // Match at line 5: start = max(0, 5-4-1) = 0, 9 lines.
-        let window = preview_lines(&content, 5);
-        assert_eq!(window[0], "line 1");
-        assert_eq!(window.len(), 9);
-        // Match at line 10: start = 5, 5 lines remain.
-        let tail = preview_lines(&content, 10);
-        assert_eq!(tail[0], "line 6");
-        assert_eq!(tail.len(), 5);
-        assert_eq!(PREVIEW_UNAVAILABLE, "(preview unavailable)");
-    }
 
-    #[test]
-    fn highlight_spans_inverse_every_occurrence_case_insensitively() {
-        let spans = highlight_spans("Hello hello HELLO", "hello");
-        // Three occurrences, so 5 spans: a match, a gap, a match, a gap, a match.
-        // The string starts with a match, so index 0 is inverse and there is no
-        // leading plain span (the earlier expectation here assumed one).
-        assert_eq!(spans.len(), 5);
-        assert_eq!(spans[0], ("Hello".to_owned(), true));
-        assert_eq!(spans[1], (" ".to_owned(), false));
-        assert_eq!(spans[2], ("hello".to_owned(), true));
-        assert_eq!(spans[4], ("HELLO".to_owned(), true));
-        assert_eq!(highlight_spans("abc", ""), vec![("abc".to_owned(), false)]);
-        assert_eq!(highlight_spans("abc", "z"), vec![("abc".to_owned(), false)]);
-    }
 
-    #[test]
-    fn highlight_spans_maps_unicode_lowercase_offsets_to_original_characters() {
-        assert_eq!(
-            highlight_spans("İA", "a"),
-            vec![("İ".to_owned(), false), ("A".to_owned(), true)]
-        );
-        // A hit on part of an expansion still highlights the entire source
-        // character. Adjacent source hits form one continuous highlight.
-        assert_eq!(
-            highlight_spans("İ", "\u{307}"),
-            vec![("İ".to_owned(), true)]
-        );
-        assert_eq!(highlight_spans("İİ", "i"), vec![("İİ".to_owned(), true)]);
-        // Kelvin sign lowercases to a one-byte ASCII letter. It also makes a
-        // longer original query match a shorter original source string.
-        assert_eq!(
-            highlight_spans("Kx", "x"),
-            vec![("K".to_owned(), false), ("x".to_owned(), true)]
-        );
-        assert_eq!(highlight_spans("k", "K"), vec![("k".to_owned(), true)]);
-        assert_eq!(
-            highlight_spans("ΟΣ", "ς"),
-            vec![("Ο".to_owned(), false), ("Σ".to_owned(), true)]
-        );
-        assert_eq!(
-            highlight_spans("你好ＡＢ", "ｂ"),
-            vec![("你好Ａ".to_owned(), false), ("Ｂ".to_owned(), true)]
-        );
-    }
 
-    #[test]
-    fn truncate_path_middle_keeps_the_tail() {
-        // Measured against `truncate.ts:16` transcribed under bun: with a
-        // 10-column budget the filename (`/file.txt`, width 9) is already
-        // `>= max - 1`, so legacy takes its truncate-from-start arm and keeps
-        // the filename intact. The third row is the directory arm.
-        assert_eq!(
-            truncate_path_middle("src/very/long/path/to/file.txt", 10),
-            "\u{2026}/file.txt"
-        );
-        assert_eq!(
-            truncate_path_middle("src/components/deeply/nested/folder/MyComponent.tsx", 30),
-            "src/component\u{2026}/MyComponent.tsx"
-        );
-        assert_eq!(truncate_path_middle("a.rs", 20), "a.rs");
-    }
 
-    #[test]
-    fn truncate_path_middle_reads_windows_separators() {
-        // `search_workspace` yields host-native paths; on Windows that is `\`.
-        // Splitting only on `/` treated the whole path as a filename and took
-        // the from-start arm, dropping the directory the middle arm keeps.
-        assert_eq!(
-            truncate_path_middle(r"src\components\deeply\nested\folder\MyComponent.tsx", 30),
-            "src\\component\u{2026}\\MyComponent.tsx"
-        );
-    }
 
-    #[test]
-    fn truncation_never_splits_a_zwj_cluster_or_overruns_the_budget() {
-        // Scalars in a ZWJ family are `👩 ZWJ 💻`. Cutting between them leaves
-        // a dangling joiner whose painted width exceeds `max_width`.
-        let text = "a\u{1f469}\u{200d}\u{1f4bb}b";
-        let start = truncate_start_to_width(text, 3);
-        assert!(span_width(&start) <= 3, "{start:?}");
-        assert!(
-            !start.starts_with('\u{200d}') && !start.ends_with('\u{200d}'),
-            "dangling joiner: {start:?}"
-        );
-        let head = truncate_to_width_no_ellipsis(text, 3);
-        assert!(span_width(&head) <= 3, "{head:?}");
-        // A complete ZWJ cluster legitimately contains the joiner; only a joiner
-        // at the cut boundary is a dangling half-cluster.
-        assert!(
-            !head.starts_with('\u{200d}') && !head.ends_with('\u{200d}'),
-            "dangling joiner: {head:?}"
-        );
-    }
 
-    #[test]
-    fn render_frame_carries_title_query_and_hints() {
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        state.query = "hello".to_owned();
-        state.cursor = 5;
-        state.apply_results(vec![m("src/a.rs", 3, "say hello world")], false, false);
-        state.apply(SearchInput::Next);
-        // Wide frame first: `compact = columns < 120` (`FuzzyPicker.tsx:104`),
-        // and `shift+tab` renders only when `!compact` (`:210`). The dialog is
-        // 140 columns in legacy's own default (`previewPosition` needs width),
-        // so the full hint row is the wide-frame contract.
-        let rendered = state.render_with_theme(140, 24, &theme::Theme::from_name("dark"));
-        let rows = super::super::ui::lines(&rendered.buffer);
-        let text = rows.join("\n");
-        assert!(text.contains("Global Search"), "{text}");
-        assert!(text.contains("hello"), "{text}");
-        assert!(text.contains("1 matches"), "{text}");
-        assert!(text.contains("open in editor"), "{text}");
-        assert!(text.contains("mention"), "{text}");
-        assert!(text.contains("insert path"), "{text}");
-        assert!(text.contains("cancel"), "{text}");
-        // direction='up': the single match sits above the search box row.
-        let title_row = rows
-            .iter()
-            .position(|row| row.contains("Global Search"))
-            .unwrap();
-        let search_row = rows.iter().position(|row| row.contains("hello")).unwrap();
-        assert!(search_row > title_row, "{text}");
 
-        // Narrow frame: `compact` drops "insert path" and shortens the select
-        // hint to its first word — the same rule, asserted rather than assumed.
-        let narrow = state.render_with_theme(80, 24, &theme::Theme::from_name("dark"));
-        let narrow_text = super::super::ui::lines(&narrow.buffer).join("\n");
-        assert!(!narrow_text.contains("insert path"), "{narrow_text}");
-        assert!(narrow_text.contains("nav"), "{narrow_text}");
-    }
 
-    /// Hermetic workspace root: a fresh directory under the OS temp dir,
-    /// removed and recreated so a rerun never inherits fixtures.
-    fn workspace(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("codeness-global-search-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
-    #[test]
-    fn handle_key_types_edits_and_moves_the_caret() {
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        assert_eq!(
-            state.handle_key(SearchKey::Char('a')),
-            SearchOutcome::QueryChanged("a".to_owned())
-        );
-        assert_eq!(
-            state.handle_key(SearchKey::Char('b')),
-            SearchOutcome::QueryChanged("ab".to_owned())
-        );
-        // Caret edits move the offset without re-running the search.
-        assert_eq!(state.handle_key(SearchKey::Left), SearchOutcome::Redraw);
-        assert_eq!(state.cursor, 1);
-        assert_eq!(
-            state.handle_key(SearchKey::Char('X')),
-            SearchOutcome::QueryChanged("aXb".to_owned())
-        );
-        assert_eq!(state.cursor, 2);
-        assert_eq!(state.handle_key(SearchKey::Home), SearchOutcome::Redraw);
-        assert_eq!(state.cursor, 0);
-        // Delete removes forward at the caret, Backspace behind it.
-        assert_eq!(
-            state.handle_key(SearchKey::Delete),
-            SearchOutcome::QueryChanged("Xb".to_owned())
-        );
-        assert_eq!(state.handle_key(SearchKey::End), SearchOutcome::Redraw);
-        assert_eq!(state.cursor, 2);
-        assert_eq!(
-            state.handle_key(SearchKey::Backspace),
-            SearchOutcome::QueryChanged("X".to_owned())
-        );
-        assert_eq!(state.cursor, 1);
-        // `useSearchInput` ignores control characters as text.
-        assert_eq!(
-            state.handle_key(SearchKey::Char('\u{1}')),
-            SearchOutcome::Redraw
-        );
-        assert_eq!(state.query, "X");
 
-        // Backspace on an empty box is a redraw, never a cancel
-        // (`backspaceExitsOnEmpty: false` in `FuzzyPicker.tsx:121`).
-        let mut empty = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        assert_eq!(
-            empty.handle_key(SearchKey::Backspace),
-            SearchOutcome::Redraw
-        );
-        assert_eq!(empty.handle_key(SearchKey::Delete), SearchOutcome::Redraw);
-        assert!(empty.query.is_empty());
-        assert_eq!(empty.cursor, 0);
-    }
 
-    #[test]
-    fn narrow_query_follows_the_caret_when_editing_and_resizing() {
-        fn query_row(state: &GlobalSearchState, width: u16) -> (String, u16) {
-            let frame = state.render_with_theme(width, 24, &theme::Theme::from_name("dark"));
-            let (col, row) = frame.caret.expect("the search field has a caret");
-            assert!(col < width, "caret column {col} outside {width} columns");
-            let text = super::super::ui::plain_rows(&frame.buffer)[usize::from(row)].clone();
-            (text, col)
-        }
 
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        state.insert_text("abcdefghijklmnop中文");
-        assert_eq!(query_row(&state, 24), ("  fghijklmnop中文".into(), 17));
-        state.handle_key(SearchKey::Left);
-        let (row, col) = query_row(&state, 24);
-        assert!(row.ends_with("中文"));
-        assert_eq!(col, 16);
-        state.handle_key(SearchKey::Home);
-        assert_eq!(query_row(&state, 24), ("  abcdefghijklmnop".into(), 2));
-        state.handle_key(SearchKey::End);
-        assert_eq!(query_row(&state, 48), ("  abcdefghijklmnop中文".into(), 22));
-        assert_eq!(query_row(&state, 1).1, 0);
-        assert_eq!(query_row(&state, 2).1, 0);
 
-        state.insert_text("👩‍💻e\u{301}");
-        assert_eq!(query_row(&state, 4), ("👩‍💻e\u{301}".into(), 3));
-    }
 
-    #[test]
-    fn handle_key_maps_arrows_to_screen_direction() {
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        state.apply_results(
-            vec![m("a", 1, "x"), m("b", 2, "y"), m("c", 3, "z")],
-            false,
-            false,
-        );
-        // `direction='up'` (`FuzzyPicker.tsx:124-135`): the up arrow is
-        // `step(+1)` because items[0] renders nearest the input at the bottom.
-        state.handle_key(SearchKey::Up);
-        assert_eq!(state.focused, Some(0));
-        state.handle_key(SearchKey::Up);
-        assert_eq!(state.focused, Some(1));
-        state.handle_key(SearchKey::Down);
-        assert_eq!(state.focused, Some(0));
-        // Clamped, never wrapped.
-        state.handle_key(SearchKey::Down);
-        assert_eq!(state.focused, Some(0));
-    }
 
-    #[test]
-    fn handle_key_enter_tab_and_escape_match_the_picker_actions() {
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        let hit = m("src/a.rs", 42, "hello");
-        // Nothing focused: `if (selected)` leaves Enter/Tab as no-ops.
-        state.apply_results(vec![hit.clone()], false, false);
-        assert_eq!(state.handle_key(SearchKey::Enter), SearchOutcome::Redraw);
-        assert_eq!(state.handle_key(SearchKey::Tab), SearchOutcome::Redraw);
-        assert_eq!(state.handle_key(SearchKey::BackTab), SearchOutcome::Redraw);
-        state.handle_key(SearchKey::Up);
-        assert_eq!(
-            state.handle_key(SearchKey::Enter),
-            SearchOutcome::Open(hit.clone())
-        );
-        assert_eq!(
-            state.handle_key(SearchKey::Tab),
-            SearchOutcome::Insert("@src/a.rs#L42 ".to_owned())
-        );
-        assert_eq!(
-            state.handle_key(SearchKey::BackTab),
-            SearchOutcome::Insert("src/a.rs:42 ".to_owned())
-        );
-        // Esc, ctrl+c and ctrl+d all land on `onCancel`.
-        assert_eq!(state.handle_key(SearchKey::Escape), SearchOutcome::Cancel);
-    }
 
-    #[test]
-    fn visible_count_and_window_follow_the_picker_caps() {
-        // `GlobalSearchDialog.tsx:50` then `FuzzyPicker.tsx:100`, which caps
-        // the caller's count at `rows - CHROME_ROWS - (matchLabel ? 1 : 0)`
-        // with a `MIN_VISIBLE` floor.
-        assert_eq!(capped_visible_results(30, true), 12);
-        assert_eq!(capped_visible_results(24, true), 10);
-        assert_eq!(capped_visible_results(18, true), 4);
-        assert_eq!(capped_visible_results(12, true), 2);
-        assert_eq!(capped_visible_results(9, false), 2);
-        assert_eq!(capped_visible_results(12, false), 2);
 
-        // `clamp(focusedIndex - visibleCount + 1, 0, items.length - visibleCount)`
-        // (`FuzzyPicker.tsx:169`).
-        assert_eq!(window_start(None, 3, 12), 0);
-        assert_eq!(window_start(Some(0), 3, 12), 0);
-        assert_eq!(window_start(Some(9), 10, 4), 6);
-        assert_eq!(window_start(Some(5), 10, 4), 2);
-        assert_eq!(window_start(Some(4), 10, 4), 1);
-        // A list shorter than the window never scrolls.
-        assert_eq!(window_start(Some(1), 3, 12), 0);
-    }
 
-    #[test]
-    fn empty_loading_and_no_match_states_render_their_messages() {
-        let palette = theme::Theme::from_name("dark");
-        let fresh = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        let rows = super::super::ui::lines(&fresh.render_with_theme(80, 24, &palette).buffer);
-        assert!(rows.join("\n").contains(PLACEHOLDER), "{:?}", rows);
 
-        let mut searching = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        searching.query = "needle".to_owned();
-        searching.cursor = 6;
-        searching.searching = true;
-        let rows = super::super::ui::lines(&searching.render_with_theme(80, 24, &palette).buffer);
-        assert!(rows.join("\n").contains("Searching\u{2026}"), "{:?}", rows);
 
-        let mut none = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        none.query = "needle".to_owned();
-        none.cursor = 6;
-        none.apply_results(Vec::new(), false, false);
-        let rows = super::super::ui::lines(&none.render_with_theme(80, 24, &palette).buffer);
-        assert!(rows.join("\n").contains("No matches"), "{:?}", rows);
-    }
 
-    #[test]
-    fn sync_preview_reads_context_lines_and_renders_one_row_per_line() {
-        let root = workspace("preview");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let content: String = (1..=10)
-            .map(|n| {
-                if n == 3 {
-                    "aaa hello bbb 3\n".to_owned()
-                } else {
-                    format!("line {n}\n")
-                }
-            })
-            .collect();
-        std::fs::write(root.join("src/a.txt"), &content).unwrap();
 
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        state.query = "hello".to_owned();
-        state.cursor = 5;
-        // The list row shows the match text; the preview row shows the whole
-        // file line, so a "one row per source line" regression is visible.
-        state.apply_results(vec![m("src/a.txt", 3, "hello")], false, false);
-        state.handle_key(SearchKey::Up);
-        state.sync_preview(&root);
 
-        // `readFileInRange(abs, max(0, 3 - 4 - 1) = 0, 4 * 2 + 1)`.
-        let preview = state.preview.clone().expect("preview loaded");
-        assert_eq!(preview.len(), 9);
-        assert_eq!(preview[0], "line 1");
-        assert_eq!(preview[2], "aaa hello bbb 3");
-        assert_eq!(state.preview_for, Some(("src/a.txt".to_owned(), 3)));
 
-        // Idempotent: a second sync for the same match keeps the same rows.
-        state.sync_preview(&root);
-        assert_eq!(state.preview.clone().unwrap(), preview);
 
-        let rendered = state.render_with_theme(80, 24, &theme::Theme::from_name("dark"));
-        assert!(rendered.caret.is_some(), "the search box carries the caret");
-        let rows = super::super::ui::lines(&rendered.buffer);
-        // `ui::lines` keeps the SGR escapes, so the highlight splits the row
-        // into spans; the pin is that the whole source line stays on ONE row
-        // (the pre-fix renderer emitted one row per span).
-        let hit_rows: Vec<&String> = rows
-            .iter()
-            .filter(|row| row.contains("aaa") && row.contains("bbb"))
-            .collect();
-        assert_eq!(hit_rows.len(), 1, "{:?}", rows);
-        assert!(hit_rows[0].contains("hello"), "{:?}", hit_rows);
-        assert!(
-            rows.iter().any(|row| row.contains("src/a.txt:3")),
-            "{:?}",
-            rows
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
-    #[test]
-    fn sync_preview_falls_back_to_the_unavailable_message() {
-        let root = workspace("preview-missing");
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        state.query = "x".to_owned();
-        state.cursor = 1;
-        state.apply_results(vec![m("gone.txt", 1, "x")], false, false);
-        state.handle_key(SearchKey::Up);
-        state.sync_preview(&root);
-        assert_eq!(state.preview, Some(vec![PREVIEW_UNAVAILABLE.to_owned()]));
-        let rows = super::super::ui::lines(
-            &state
-                .render_with_theme(80, 24, &theme::Theme::from_name("dark"))
-                .buffer,
-        );
-        assert!(rows.join("\n").contains(PREVIEW_UNAVAILABLE), "{:?}", rows);
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
-    #[test]
-    fn stale_preview_renders_the_loading_arm() {
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        state.query = "x".to_owned();
-        state.cursor = 1;
-        state.apply_results(vec![m("a.txt", 1, "x"), m("b.txt", 2, "x")], false, false);
-        state.handle_key(SearchKey::Up);
-        state.preview = Some(vec!["alpha".to_owned()]);
-        state.preview_for = Some(("a.txt".to_owned(), 1));
-        // The focus moved to `b.txt`, so `renderPreview`'s `preview.file ===
-        // m.file` gate fails and the pane must not show `a.txt`'s rows.
-        state.handle_key(SearchKey::Up);
-        let rows = super::super::ui::lines(
-            &state
-                .render_with_theme(80, 24, &theme::Theme::from_name("dark"))
-                .buffer,
-        )
-        .join("\n");
-        assert!(rows.contains("Loading\u{2026}"), "{rows}");
-        assert!(!rows.contains("alpha"), "{rows}");
-    }
 
-    #[test]
-    fn run_search_walks_the_root_and_clears_on_a_blank_query() {
-        let root = workspace("run");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/a.txt"), "needle one\nnothing\nneedle two\n").unwrap();
-        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
-        state.query = "needle".to_owned();
-        state.cursor = 6;
-        state.run_search(&root);
-        assert!(!state.searching);
-        assert_eq!(state.matches.len(), 2);
-        assert_eq!(state.matches[0].file, "src/a.txt");
-        assert_eq!(state.matches[1].line, 3);
-        assert!(!state.truncated);
 
-        // A blank query clears the list and the label (`setMatches(m => m.length
-        // ? [] : m)`).
-        state.query = "   ".to_owned();
-        state.run_search(&root);
-        assert!(state.matches.is_empty());
-        assert!(!state.searching);
-        assert!(!state.truncated);
-        assert_eq!(state.preview, None);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -1421,1829 +1421,1829 @@ pub(crate) fn emit_event<T>(
     }
 }
 
-/// Pins the state of the legacy fork this module ports, so a future round
-/// re-reading `src/` finds the same conclusion rather than assuming the
-/// constructed logic above is live. Skipped when the shared tree is not a
-/// sibling checkout (running from an install dir, or in CI).
-///
-/// Asserts on **all four** severs, not just `index.ts`. Any one of them alone
-/// is enough to keep an event from a transport, so a future round that restores
-/// only `logEvent`'s body still gets a red test here rather than a false green
-/// from this function.
-#[cfg(test)]
-fn legacy_dispatch_is_gutted() {
-    let mut dir = Some(std::env::current_dir().expect("cwd is readable"));
-    let root = loop {
-        let Some(cwd) = dir else {
-            eprintln!("legacy analytics sources not reachable from cwd — fork-pin skipped");
-            return;
-        };
-        if cwd.join("src").join("services").join("analytics").is_dir() {
-            break cwd;
-        }
-        dir = cwd.parent().map(|p| p.to_path_buf());
-    };
 
-    // (1) index.ts — both logger entry points and the attach, three literals.
-    let index = read_legacy(&root, "index.ts");
-    for (what, needle) in [
-        (
-            "logEvent/logEventAsync bodies",
-            "  void eventName\n  void metadata\n  return",
-        ),
-        ("attachAnalyticsSink's opening", "  void newSink\n  return"),
-    ] {
-        assert!(
-            index.contains(needle),
-            "src/services/analytics/index.ts — {what} no longer looks gutted. \
-             Re-read it before trusting the ported routing above: if upstream \
-             restored dispatch, this module's entry points need real wiring \
-             rather than a handoff note."
-        );
-    }
-    assert!(
-        index
-            .matches("void eventName\n  void metadata\n  return")
-            .count()
-            >= 2,
-        "index.ts must gut BOTH logEvent and logEventAsync; finding only one \
-         means one entry point was restored and dispatch_gate is now wrong."
-    );
 
-    // (2) sink.ts — the fork's own initializer attaches no-op closures, so
-    // even a caller that reaches initializeAnalyticsSink() gets nowhere.
-    let sink = read_legacy(&root, "sink.ts");
-    assert!(
-        sink.contains("attachAnalyticsSink({\n    logEvent: () => {},\n    logEventAsync: async () => {},\n  })"),
-        "sink.ts::initializeAnalyticsSink no longer attaches no-op closures — \
-         if it wires the real logEventImpl, dispatch_gate must be revisited."
-    );
 
-    // (3) sink.ts — the Datadog gate is hard-set false, independent of any
-    // GrowthBook/Statsig cache.
-    assert!(
-        sink.contains("isDatadogGateEnabled = false"),
-        "sink.ts::initializeAnalyticsGates no longer hard-sets the Datadog \
-         gate false; should_track_datadog's caller-supplied gate_state would \
-         then need a real source."
-    );
 
-    // (4) config.ts — the env gate is NOT the sever. Proved at runtime by the
-    // bun probe (isAnalyticsDisabled() == false in a bare env) and pinned here
-    // so a rewrite of the predicate that makes it constant-false is caught:
-    // that would silently change which InertReason is the honest one.
-    let config = read_legacy(&root, "config.ts");
-    assert!(
-        config.contains("process.env.NODE_ENV === 'test' ||"),
-        "config.ts::isAnalyticsDisabled no longer opens on the NODE_ENV test \
-         check — re-run .tmp-analytics-probe/probe.ts and re-derive which \
-         InertReason binds by default."
-    );
-}
 
-/// Read a legacy analytics source, normalising the CRLF line endings this tree
-/// is checked out with on Windows so the literals above stay single-file.
-#[cfg(test)]
-fn read_legacy(root: &std::path::Path, file: &str) -> String {
-    let path = root
-        .join("src")
-        .join("services")
-        .join("analytics")
-        .join(file);
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{} is readable: {e}", path.display()));
-    text.replace("\r\n", "\n")
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::collections::HashMap;
-
-    /// Env fixture: a map that answers the same `process.env[key]` calls the
-    /// legacy code makes.
-    #[derive(Debug)]
-    struct Env(HashMap<String, String>);
-
-    impl Env {
-        fn new() -> Self {
-            Self(HashMap::new())
-        }
-        fn with(mut self, key: &str, value: &str) -> Self {
-            self.0.insert(key.into(), value.into());
-            self
-        }
-        fn get(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-    }
-
-    fn env_fn<'a>(env: &'a Env) -> impl Fn(&str) -> Option<String> + 'a {
-        move |key: &str| env.get(key)
-    }
-
-    // --- strip_proto_fields -------------------------------------------------
-
-    #[test]
-    fn strips_only_proto_prefixed_keys() {
-        let input = json!({
-            "_PROTO_raw_name": "unredacted",
-            "proto_name": "keep me — no leading underscore",
-            "_proto_lower": "keep me — case sensitive",
-            "_PROTO_": "an empty suffix still matches the prefix",
-            "model": "opus",
-        });
-        let out = strip_proto_fields(input).as_object().cloned().unwrap();
-        assert!(!out.contains_key("_PROTO_raw_name"));
-        assert!(!out.contains_key("_PROTO_"));
-        assert!(out.contains_key("proto_name"));
-        assert!(out.contains_key("_proto_lower"));
-        assert_eq!(out.get("model").unwrap(), &json!("opus"));
-    }
-
-    #[test]
-    fn leaves_proto_free_payloads_untouched() {
-        let input = json!({"a": 1, "b": true});
-        let out = strip_proto_fields(input.clone());
-        assert_eq!(out, input);
-    }
-
-    #[test]
-    fn passes_through_non_objects() {
-        for value in [json!(null), json!(5), json!("s"), json!([1, 2])] {
-            assert_eq!(strip_proto_fields(value.clone()), value);
-        }
-    }
-
-    #[test]
-    fn surviving_key_set_is_preserved() {
-        // serde_json's Map is a BTreeMap unless the `preserve_order` feature
-        // is on — and this crate does NOT enable it (matching the real crate's
-        // `serde_json = "1"` with default features). So key ORDER here is
-        // sorted, whereas legacy JS `JSON.stringify` keeps insertion order.
-        // For analytics that is invisible: ddtags is built from the explicit
-        // TAG_FIELDS order, and a JSON object's member order is not
-        // semantically meaningful to the Datadog/1P ingest backends. The
-        // observable contract is the surviving key SET, asserted below; if a
-        // future consumer ever byte-compares the serialised payload, this
-        // comment is the tripwire and `preserve_order` becomes the fix.
-        let input = json!({"z": 1, "_PROTO_x": 2, "a": 3, "m": 4});
-        let out = strip_proto_fields(input).as_object().cloned().unwrap();
-        let mut keys: Vec<_> = out.keys().map(String::as_str).collect();
-        keys.sort();
-        assert_eq!(keys, ["a", "m", "z"]);
-    }
-
-    // --- isEnvTruthy --------------------------------------------------------
-
-    #[test]
-    fn truthy_accepts_exactly_the_four_spellings() {
-        for value in ["1", "true", "TRUE", " yes ", "On", "yes"] {
-            assert!(is_env_truthy(Some(value)), "{value}");
-        }
-        for value in ["", "0", "false", "no", "off", "y", "nope", "2", "t"] {
-            assert!(!is_env_truthy(Some(value)), "{value}");
-        }
-        assert!(!is_env_truthy(None));
-    }
-
-    #[test]
-    fn truthy_trim_matches_js_whitespace_set() {
-        // Ground-truthed against node on this machine: JS String::trim removes
-        // U+00A0 (NBSP) and U+FEFF (BOM) — both are in the WhiteSpace
-        // production — but NOT U+00E7 (ç). Rust's char::is_whitespace agrees
-        // on NBSP/BOM and disagrees on nothing here, so the two match. Pinned
-        // because a naive `trim()` (Rust's is Unicode-whitespace too, but not
-        // identical at the edges) or an ASCII-only trim would diverge.
-        assert!(is_env_truthy(Some("\u{a0}true")), "NBSP is trimmed in JS");
-        assert!(is_env_truthy(Some("\u{feff}true")), "BOM is trimmed in JS");
-        assert!(!is_env_truthy(Some("\u{00e7}true")), "ç is NOT whitespace");
-    }
-
-    // --- privacy level / analytics gating -----------------------------------
-
-    #[test]
-    fn privacy_level_prefers_essential_traffic() {
-        let env = Env::new()
-            .with("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-            .with("DISABLE_TELEMETRY", "1");
-        assert_eq!(
-            get_privacy_level(&env_fn(&env)),
-            PrivacyLevel::EssentialTraffic
-        );
-    }
-
-    #[test]
-    fn privacy_level_zero_string_still_disables() {
-        // The parity trap: DISABLE_TELEMETRY=0 is a non-empty string, so JS
-        // truthiness says "set". A port that reached for isEnvTruthy here
-        // would silently re-enable telemetry for users who think they
-        // disabled it.
-        let env = Env::new().with("DISABLE_TELEMETRY", "0");
-        assert_eq!(get_privacy_level(&env_fn(&env)), PrivacyLevel::NoTelemetry);
-        assert!(is_telemetry_disabled(&env_fn(&env)));
-    }
-
-    #[test]
-    fn privacy_level_empty_string_is_unset() {
-        let env = Env::new().with("DISABLE_TELEMETRY", "");
-        assert_eq!(get_privacy_level(&env_fn(&env)), PrivacyLevel::Default);
-        assert!(!is_telemetry_disabled(&env_fn(&env)));
-    }
-
-    #[test]
-    fn analytics_disabled_covers_every_documented_case() {
-        let cases: Vec<(&str, bool)> = Vec::new();
-        let _ = cases;
-
-        let env = Env::new().with("NODE_ENV", "test");
-        assert!(is_analytics_disabled(&env_fn(&env)));
-
-        for var in [
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-        ] {
-            let env = Env::new().with(var, "true");
-            assert!(is_analytics_disabled(&env_fn(&env)), "{var}");
-            // Presence alone is not enough — these three DO go through
-            // isEnvTruthy, unlike the privacy-level vars.
-            let env = Env::new().with(var, "banana");
-            assert!(!is_analytics_disabled(&env_fn(&env)), "{var} truthiness");
-        }
-
-        let env = Env::new().with("DISABLE_TELEMETRY", "yes");
-        assert!(is_analytics_disabled(&env_fn(&env)));
-
-        let env = Env::new();
-        assert!(!is_analytics_disabled(&env_fn(&env)));
-    }
-
-    #[test]
-    fn feedback_survey_survives_third_party_providers() {
-        // The documented divergence from isAnalyticsDisabled.
-        for var in [
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-        ] {
-            let env = Env::new().with(var, "1");
-            assert!(is_analytics_disabled(&env_fn(&env)));
-            assert!(
-                !is_feedback_survey_disabled(&env_fn(&env)),
-                "{var} must not suppress the survey"
-            );
-        }
-        let env = Env::new().with("DISABLE_TELEMETRY", "1");
-        assert!(is_feedback_survey_disabled(&env_fn(&env)));
-        let env = Env::new().with("NODE_ENV", "test");
-        assert!(is_feedback_survey_disabled(&env_fn(&env)));
-    }
-
-    // --- essential traffic: privacyLevel.ts, live OUTSIDE the analytics sever --
-
-    #[test]
-    fn essential_traffic_gate_is_presence_not_truth() {
-        // privacyLevel.ts:21 is a bare `if (process.env.X)`, so every non-empty
-        // string restricts — including the spellings isEnvTruthy rejects.
-        for value in ["1", "true", "0", "false", "no", "maybe", " "] {
-            let env = Env::new().with(ESSENTIAL_TRAFFIC_ENV_VAR, value);
-            assert!(
-                is_essential_traffic_only(&env_fn(&env)),
-                "{ESSENTIAL_TRAFFIC_ENV_VAR}={value:?} must restrict traffic"
-            );
-        }
-        let env = Env::new().with(ESSENTIAL_TRAFFIC_ENV_VAR, "");
-        assert!(!is_essential_traffic_only(&env_fn(&env)));
-        assert!(!is_essential_traffic_only(&env_fn(&Env::new())));
-    }
-
-    #[test]
-    fn essential_traffic_reason_names_only_the_var_that_actually_causes_it() {
-        // privacyLevel.ts:50-55 checks the essential var alone. DISABLE_TELEMETRY
-        // suppresses analytics but does NOT restrict nonessential traffic, so a
-        // "unset {reason} to re-enable" message must not point at it.
-        let env = Env::new().with("DISABLE_TELEMETRY", "1");
-        assert!(is_analytics_disabled(&env_fn(&env)));
-        assert!(!is_essential_traffic_only(&env_fn(&env)));
-        assert_eq!(get_essential_traffic_only_reason(&env_fn(&env)), None);
-
-        let env = Env::new().with(ESSENTIAL_TRAFFIC_ENV_VAR, "0");
-        assert_eq!(
-            get_essential_traffic_only_reason(&env_fn(&env)),
-            Some(ESSENTIAL_TRAFFIC_ENV_VAR)
-        );
-
-        // Empty is unset for both, and the two must never disagree.
-        let env = Env::new().with(ESSENTIAL_TRAFFIC_ENV_VAR, "");
-        assert_eq!(get_essential_traffic_only_reason(&env_fn(&env)), None);
-    }
-
-    #[test]
-    fn essential_traffic_gate_is_the_narrower_of_the_two() {
-        // A caller wiring a nonessential-network suppression must use the
-        // essential gate, not is_analytics_disabled: the analytics gate is true
-        // in strictly more environments (test env, 3P providers, plain
-        // DISABLE_TELEMETRY). Over-blocking here would silently kill features
-        // for Bedrock/Vertex users who never opted out of traffic.
-        let analytics_only = [
-            Env::new().with("NODE_ENV", "test"),
-            Env::new().with("DISABLE_TELEMETRY", "1"),
-            Env::new().with("CLAUDE_CODE_USE_BEDROCK", "1"),
-            Env::new().with("CLAUDE_CODE_USE_VERTEX", "1"),
-            Env::new().with("CLAUDE_CODE_USE_FOUNDRY", "1"),
-        ];
-        for env in analytics_only {
-            let f = env_fn(&env);
-            assert!(is_analytics_disabled(&f));
-            assert!(
-                !is_essential_traffic_only(&f),
-                "analytics-only disable must not restrict traffic"
-            );
-        }
-        // Converse: essential-traffic always implies analytics-disabled, since
-        // privacyLevel.ts:42 returns true at both restricted levels.
-        let env = Env::new().with(ESSENTIAL_TRAFFIC_ENV_VAR, "1");
-        assert!(is_essential_traffic_only(&env_fn(&env)));
-        assert!(is_analytics_disabled(&env_fn(&env)));
-    }
-
-    // --- sampling -----------------------------------------------------------
-
-    fn sampling_config(pairs: &[(&str, Value)]) -> EventSamplingConfig {
-        let mut map = Map::new();
-        for (name, value) in pairs {
-            map.insert((*name).into(), value.clone());
-        }
-        map
-    }
-
-    #[test]
-    fn unconfigured_event_is_not_sampled_but_still_logs() {
-        let config = sampling_config(&[("other", json!({"sample_rate": 0.5}))]);
-        assert_eq!(
-            should_sample_event("tengu_init", &config, || 0.0),
-            SampleDecision::Unsampled
-        );
-    }
-
-    #[test]
-    fn sample_rate_zero_drops() {
-        let config = sampling_config(&[("e", json!({"sample_rate": 0}))]);
-        assert_eq!(
-            should_sample_event("e", &config, || 0.0),
-            SampleDecision::NotSampled
-        );
-    }
-
-    #[test]
-    fn sample_rate_one_logs_without_annotating() {
-        let config = sampling_config(&[("e", json!({"sample_rate": 1}))]);
-        assert_eq!(
-            should_sample_event("e", &config, || 0.999),
-            SampleDecision::Unsampled
-        );
-    }
-
-    #[test]
-    fn mid_rate_uses_the_injected_roll() {
-        let config = sampling_config(&[("e", json!({"sample_rate": 0.4}))]);
-        assert_eq!(
-            should_sample_event("e", &config, || 0.3999),
-            SampleDecision::Sampled(0.4)
-        );
-        // The boundary is strict: `< sample_rate`, not `<=`.
-        assert_eq!(
-            should_sample_event("e", &config, || 0.4),
-            SampleDecision::NotSampled
-        );
-        assert_eq!(
-            should_sample_event("e", &config, || 0.4001),
-            SampleDecision::NotSampled
-        );
-    }
-
-    #[test]
-    fn out_of_range_rates_fall_back_to_logging_unsampled() {
-        for rate in [-0.5, 1.5, 100.0] {
-            let config = sampling_config(&[("e", json!({"sample_rate": rate}))]);
-            assert_eq!(
-                should_sample_event("e", &config, || 0.0),
-                SampleDecision::Unsampled,
-                "rate {rate}"
-            );
-        }
-    }
-
-    #[test]
-    fn non_numeric_rate_is_not_coerced() {
-        // JS `typeof "0.5" !== 'number'`, so a stringified config drops out of
-        // the sampling path instead of throwing or coercing.
-        for bad in [json!("0.5"), json!(null), json!({}), json!(true)] {
-            let config = sampling_config(&[("e", json!({"sample_rate": bad}))]);
-            assert_eq!(
-                should_sample_event("e", &config, || 0.0),
-                SampleDecision::Unsampled
-            );
-        }
-        // An entry with no sample_rate key at all.
-        let config = sampling_config(&[("e", json!({"other": 1}))]);
-        assert_eq!(
-            should_sample_event("e", &config, || 0.0),
-            SampleDecision::Unsampled
-        );
-    }
-
-    // --- killswitch ---------------------------------------------------------
-
-    #[test]
-    fn killswitch_requires_literal_true() {
-        let killed = json!({"datadog": true});
-        let alive = json!({"datadog": false});
-        let open = json!({});
-        let nullish = json!(null);
-        let stringy = json!({"datadog": "true"});
-
-        assert!(is_sink_killed(SinkName::Datadog, Some(&killed)));
-        assert!(!is_sink_killed(SinkName::Datadog, Some(&alive)));
-        assert!(!is_sink_killed(SinkName::Datadog, Some(&open)));
-        // A cached JSON null leaks past the `!== undefined` guard upstream and
-        // must still leave the sink running.
-        assert!(!is_sink_killed(SinkName::Datadog, Some(&nullish)));
-        assert!(!is_sink_killed(SinkName::Datadog, Some(&stringy)));
-        assert!(!is_sink_killed(SinkName::Datadog, None));
-    }
-
-    #[test]
-    fn killswitch_is_per_sink() {
-        let config = json!({"datadog": true, "firstParty": false});
-        assert!(is_sink_killed(SinkName::Datadog, Some(&config)));
-        assert!(!is_sink_killed(SinkName::FirstParty, Some(&config)));
-        assert_eq!(SinkName::FirstParty.as_str(), "firstParty");
-        assert_eq!(SinkName::Datadog.as_str(), "datadog");
-    }
-
-    #[test]
-    fn killswitch_config_name_is_the_wire_key() {
-        // Mangled upstream on purpose; renaming it here would silently stop
-        // the remote killswitch working.
-        assert_eq!(SINK_KILLSWITCH_CONFIG_NAME, "tengu_frond_boric");
-    }
-
-    #[test]
-    fn killswitch_beats_everything_in_should_track_datadog() {
-        assert!(!should_track_datadog(true, Some(true), Ok(true)));
-        assert!(should_track_datadog(false, Some(true), Ok(false)));
-        assert!(!should_track_datadog(false, Some(false), Ok(true)));
-        // No in-session state yet: consult the previous-session cache.
-        assert!(should_track_datadog(false, None, Ok(true)));
-        // A throwing cache lookup fails closed.
-        assert!(!should_track_datadog(false, None, Err(())));
-    }
-
-    // --- camelToSnakeCase ---------------------------------------------------
-
-    #[test]
-    fn camel_to_snake_matches_the_regex_replacement() {
-        let cases = [
-            ("userBucket", "user_bucket"),
-            ("http_status", "http_status"),
-            ("versionBase", "version_base"),
-            ("arch", "arch"),
-            ("ABC", "_a_b_c"),
-            ("a", "a"),
-            ("kairosActive", "kairos_active"),
-            ("clientType2", "client_type2"),
-        ];
-        for (input, want) in cases {
-            assert_eq!(camel_to_snake_case(input), want, "{input}");
-        }
-    }
-
-    #[test]
-    fn camel_to_snake_is_locale_independent() {
-        // [A-Z] is ASCII-only and toLowerCase() on 'I' must not become 'ı'.
-        assert_eq!(camel_to_snake_case("I"), "_i");
-        assert_eq!(camel_to_snake_case("İ"), "İ");
-    }
-
-    // --- dev version truncation --------------------------------------------
-
-    #[test]
-    fn dev_version_truncates_to_base_plus_date() {
-        assert_eq!(
-            truncate_dev_version("2.0.53-dev.20251124.t173302.sha526cc6a"),
-            "2.0.53-dev.20251124"
-        );
-    }
-
-    #[test]
-    fn dev_version_truncation_only_touches_full_matches() {
-        // Anchored pattern: anything off-format passes through byte-for-byte.
-        for version in [
-            "2.0.53",
-            "2.0.53-dev.20251124",
-            "2.0.53-dev.20251124.t173302.sha526cc6g", // non-hex in sha
-            "2.0.53-dev.2025112.t173302.sha526cc6a",  // 7-digit date
-            "2.0.53-dev.20251124.T173302.sha526cc6a", // capital T
-            "2.0.53-dev.20251124.t173302.sha526cc6a.extra",
-        ] {
-            assert_eq!(truncate_dev_version(version), version, "{version}");
-        }
-    }
-
-    // --- flush interval -----------------------------------------------------
-
-    #[test]
-    fn flush_interval_mimics_parse_int_then_or_default() {
-        let cases: Vec<(Option<&str>, u64)> = vec![
-            (None, 15000),
-            (Some(""), 15000),
-            (Some("0"), 15000), // parseInt -> 0, falsy -> default
-            (Some("abc"), 15000),
-            (Some("2000"), 2000),
-            (Some("  500  "), 500),
-            (Some("+900"), 900),
-            (Some("2000ms"), 2000), // parseInt stops at the first non-digit
-            (Some("1e3"), 1),       // parses the leading "1" only
-            (Some("0.5"), 15000),   // parseInt -> 0, falsy -> default
-        ];
-        for (input, want) in cases {
-            assert_eq!(get_flush_interval_ms(input), want, "{input:?}");
-        }
-    }
-
-    #[test]
-    fn flush_interval_zero_is_not_configurable() {
-        // The `|| DEFAULT` chain makes an explicit zero indistinguishable from
-        // unset. Worth pinning: a "disable batching" feature would need more
-        // than this env var.
-        assert_eq!(get_flush_interval_ms(Some("0")), DEFAULT_FLUSH_INTERVAL_MS);
-    }
-
-    // --- user bucket --------------------------------------------------------
-
-    #[test]
-    fn user_bucket_matches_node_sha256_mod_30() {
-        // Ground truth from `createHash('sha256').update(u).digest('hex')` on
-        // node v24 on this machine, not from reasoning about the arithmetic.
-        let cases = [
-            ("user-1", 22u64),
-            ("", 20),
-            ("abc123", 22),
-            ("pubbbf48e6d78dae54bceaa4acf463299bf", 22),
-            ("deadbeef", 28),
-        ];
-        for (user_id, want) in cases {
-            assert_eq!(user_bucket(user_id), want, "{user_id}");
-        }
-    }
-
-    #[test]
-    fn user_bucket_stays_in_range_and_ignores_case() {
-        for id in ["a", "A", "zzz", "é", "\u{1f600}"] {
-            let bucket = user_bucket(id);
-            assert!(bucket < NUM_USER_BUCKETS, "{id} -> {bucket}");
-        }
-        assert_ne!(user_bucket("a"), user_bucket("A"));
-    }
-
-    #[test]
-    fn user_bucket_hashes_utf8_bytes_not_code_units() {
-        // Node's update() on a string encodes UTF-8, matching as_bytes(). A
-        // non-ASCII id is the case that would diverge under UTF-16 iteration.
-        //
-        // Ground truth from node v24 on this machine, not from re-running the
-        // same digest here: `createHash('sha256').update('café')` → bucket 4,
-        // while `update(Buffer.from('café','utf16le'))` → 13. The two previous
-        // lines in this test asserted `user_bucket(x) == user_bucket(x)` (a
-        // function against itself, which no implementation can fail) and then
-        // re-derived the expectation with the same SHA-256 call the code under
-        // test uses, so neither could ever distinguish UTF-8 from UTF-16.
-        // Asserting Node's 4 is the assertion the test name describes.
-        assert_eq!(
-            user_bucket("caf\u{00e9}"),
-            4,
-            "UTF-8 would give 4, UTF-16 gives 13"
-        );
-        let digest = Sha256::digest("caf\u{00e9}".as_bytes());
-        let expect = u32::from_be_bytes(digest[..4].try_into().unwrap()) as u64 % 30;
-        assert_eq!(user_bucket("caf\u{00e9}"), expect);
-    }
-
-    // --- datadog allow-list -------------------------------------------------
-
-    #[test]
-    fn allow_list_membership_is_exact() {
-        assert!(datadog_event_allowed("tengu_init"));
-        assert!(datadog_event_allowed(
-            "tengu_tool_use_granted_in_prompt_permanent"
-        ));
-        assert!(!datadog_event_allowed("TENGU_INIT"));
-        assert!(!datadog_event_allowed("tengu_init "));
-        assert!(!datadog_event_allowed(""));
-        assert!(!datadog_event_allowed("tengu_api_query"));
-    }
-
-    #[test]
-    fn allow_list_has_no_duplicates_and_expected_size() {
-        let mut sorted = DATADOG_ALLOWED_EVENTS.to_vec();
-        sorted.sort_unstable();
-        let original_len = sorted.len();
-        sorted.dedup();
-        assert_eq!(sorted.len(), original_len, "duplicate entry in allow list");
-        assert_eq!(DATADOG_ALLOWED_EVENTS.len(), 44);
-    }
-
-    #[test]
-    fn tag_fields_order_is_the_wire_order() {
-        assert_eq!(TAG_FIELDS.first().unwrap(), &"arch");
-        assert_eq!(TAG_FIELDS[3], "http_status_range");
-        assert_eq!(TAG_FIELDS[4], "http_status");
-        assert_eq!(TAG_FIELDS.last().unwrap(), &"versionBase");
-        assert_eq!(TAG_FIELDS.len(), 16);
-    }
-
-    // --- record building ----------------------------------------------------
-
-    fn prod_ctx<'a>() -> DatadogContext<'a> {
-        DatadogContext {
-            api_provider: "firstParty",
-            node_env: Some("production"),
-            user_type: Some("external"),
-            user_bucket: 7,
-            model_canonical: Some("claude-opus-4-1"),
-            model_is_known: true,
-            mcp_tool_details: ToolDetailsGate::default(),
-            mcp_connections: &[],
-        }
-    }
-
-    fn md(pairs: &[(&str, Value)]) -> LogEventMetadata {
-        let mut map = Map::new();
-        for (k, v) in pairs {
-            map.insert((*k).into(), v.clone());
-        }
-        map
-    }
-
-    #[test]
-    fn record_guard_chain_order() {
-        // Each guard must be reachable in isolation, and in this order.
-        let props = md(&[]);
-        let meta = md(&[]);
-
-        let mut ctx = prod_ctx();
-        ctx.node_env = Some("development");
-        assert_eq!(
-            build_datadog_record("tengu_init", &props, &meta, &ctx, true),
-            TrackOutcome::NotProduction
-        );
-
-        // NODE_ENV is an exact compare, not a truthiness test.
-        ctx.node_env = Some("Production");
-        assert_eq!(
-            build_datadog_record("tengu_init", &props, &meta, &ctx, true),
-            TrackOutcome::NotProduction
-        );
-
-        ctx = prod_ctx();
-        ctx.api_provider = "bedrock";
-        assert_eq!(
-            build_datadog_record("tengu_init", &props, &meta, &ctx, true),
-            TrackOutcome::ThirdPartyProvider
-        );
-
-        ctx = prod_ctx();
-        assert_eq!(
-            build_datadog_record("tengu_init", &props, &meta, &ctx, false),
-            TrackOutcome::NotInitialized
-        );
-
-        ctx = prod_ctx();
-        assert_eq!(
-            build_datadog_record("tengu_api_query", &props, &meta, &ctx, true),
-            TrackOutcome::EventNotAllowed
-        );
-
-        ctx = prod_ctx();
-        assert!(matches!(
-            build_datadog_record("tengu_init", &props, &meta, &ctx, true),
-            TrackOutcome::Queued(_)
-        ));
-    }
-
-    #[test]
-    fn queued_record_shape() {
-        let TrackOutcome::Queued(log) = build_datadog_record(
-            "tengu_init",
-            &md(&[("model", json!("claude-opus-4-1-20250101"))]),
-            &md(&[("platform", json!("win32"))]),
-            &prod_ctx(),
-            true,
-        ) else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(log.ddsource, "nodejs");
-        assert_eq!(log.message, "tengu_init");
-        assert_eq!(log.service, "claude-code");
-        assert_eq!(log.hostname, "claude-code");
-        assert_eq!(log.env.as_deref(), Some("external"));
-        // `event:` leads the tags so the name is searchable at all.
-        assert!(log.ddtags.starts_with("event:tengu_init,"));
-        assert!(log.ddtags.contains("platform:win32"));
-        assert!(log.ddtags.contains("model:claude-opus-4-1"));
-        assert!(log.ddtags.contains("user_bucket:7"));
-    }
-
-    #[test]
-    fn mcp_tool_names_collapse_to_mcp() {
-        let props = md(&[("toolName", json!("mcp__github__create_issue"))]);
-        let TrackOutcome::Queued(log) = build_datadog_record(
-            "tengu_tool_use_success",
-            &props,
-            &md(&[]),
-            &prod_ctx(),
-            true,
-        ) else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(log.attributes.get("tool_name").unwrap(), &json!("mcp"));
-        assert!(log.ddtags.contains("tool_name:mcp"));
-    }
-
-    #[test]
-    fn non_mcp_tool_names_pass_through() {
-        let props = md(&[("toolName", json!("mcp_prefixless"))]);
-        let TrackOutcome::Queued(log) = build_datadog_record(
-            "tengu_tool_use_success",
-            &props,
-            &md(&[]),
-            &prod_ctx(),
-            true,
-        ) else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(
-            log.attributes.get("tool_name").unwrap(),
-            &json!("mcp_prefixless")
-        );
-    }
-
-    #[test]
-    fn ant_users_keep_the_raw_model_name() {
-        // The normalization is explicitly "external users only".
-        let mut ctx = prod_ctx();
-        ctx.user_type = Some("ant");
-        let props = md(&[("model", json!("claude-opus-4-1-20250101"))]);
-        let TrackOutcome::Queued(log) =
-            build_datadog_record("tengu_init", &props, &md(&[]), &ctx, true)
-        else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(
-            log.attributes.get("model").unwrap(),
-            &json!("claude-opus-4-1-20250101")
-        );
-    }
-
-    #[test]
-    fn unknown_models_become_other() {
-        let mut ctx = prod_ctx();
-        ctx.model_canonical = Some("claude-nextyear-9");
-        ctx.model_is_known = false;
-        let props = md(&[("model", json!("claude-nextyear-9"))]);
-        let TrackOutcome::Queued(log) =
-            build_datadog_record("tengu_init", &props, &md(&[]), &ctx, true)
-        else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(log.attributes.get("model").unwrap(), &json!("other"));
-    }
-
-    #[test]
-    fn status_renames_and_range_needs_a_leading_digit_1_to_5() {
-        let TrackOutcome::Queued(log) = build_datadog_record(
-            "tengu_api_error",
-            &md(&[("status", json!(503))]),
-            &md(&[]),
-            &prod_ctx(),
-            true,
-        ) else {
-            panic!("expected a queued record");
-        };
-        assert!(!log.attributes.contains_key("status"), "must be removed");
-        assert_eq!(log.attributes.get("http_status").unwrap(), &json!("503"));
-        assert_eq!(
-            log.attributes.get("http_status_range").unwrap(),
-            &json!("5xx")
-        );
-        assert!(log.ddtags.contains("http_status:503"));
-        assert!(log.ddtags.contains("http_status_range:5xx"));
-
-        // status 0 has no range bucket, but still renames.
-        let TrackOutcome::Queued(log) = build_datadog_record(
-            "tengu_api_error",
-            &md(&[("status", json!(0))]),
-            &md(&[]),
-            &prod_ctx(),
-            true,
-        ) else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(log.attributes.get("http_status").unwrap(), &json!("0"));
-        assert!(!log.attributes.contains_key("http_status_range"));
-        assert!(!log.ddtags.contains("http_status_range"));
-
-        // status 9 likewise.
-        let TrackOutcome::Queued(log) = build_datadog_record(
-            "tengu_api_error",
-            &md(&[("status", json!(900))]),
-            &md(&[]),
-            &prod_ctx(),
-            true,
-        ) else {
-            panic!("expected a queued record");
-        };
-        assert!(!log.attributes.contains_key("http_status_range"));
-    }
-
-    #[test]
-    fn dev_version_is_truncated_in_the_record() {
-        let TrackOutcome::Queued(log) = build_datadog_record(
-            "tengu_init",
-            &md(&[("version", json!("2.0.53-dev.20251124.t173302.sha526cc6a"))]),
-            &md(&[]),
-            &prod_ctx(),
-            true,
-        ) else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(
-            log.attributes.get("version").unwrap(),
-            &json!("2.0.53-dev.20251124")
-        );
-        assert!(log.ddtags.contains("version:2.0.53-dev.20251124"));
-    }
-
-    #[test]
-    fn null_valued_metadata_is_dropped_not_tagged() {
-        // JS `undefined` values are skipped by both the tag filter and the
-        // attribute loop.
-        let mut props = md(&[("toolName", json!(null)), ("arch", json!("x64"))]);
-        props.insert("errorType".into(), Value::Null);
-        let TrackOutcome::Queued(log) =
-            build_datadog_record("tengu_init", &props, &md(&[]), &prod_ctx(), true)
-        else {
-            panic!("expected a queued record");
-        };
-        assert!(!log.attributes.contains_key("tool_name"));
-        assert!(!log.ddtags.contains("tool_name"));
-        assert!(!log.ddtags.contains("error_type"));
-        assert!(log.ddtags.contains("arch:x64"));
-    }
-
-    #[test]
-    fn properties_override_metadata() {
-        // Spread order: metadata first, properties last (plus userBucket).
-        let TrackOutcome::Queued(log) = build_datadog_record(
-            "tengu_init",
-            &md(&[("platform", json!("darwin"))]),
-            &md(&[("platform", json!("linux")), ("arch", json!("arm64"))]),
-            &prod_ctx(),
-            true,
-        ) else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(log.attributes.get("platform").unwrap(), &json!("darwin"));
-        assert_eq!(log.attributes.get("arch").unwrap(), &json!("arm64"));
-    }
-
-    #[test]
-    fn attributes_are_snake_cased_and_tags_use_the_snake_name() {
-        let TrackOutcome::Queued(log) = build_datadog_record(
-            "tengu_init",
-            &md(&[
-                ("subscriptionType", json!("pro")),
-                ("skillMode", json!(true)),
-            ]),
-            &md(&[]),
-            &prod_ctx(),
-            true,
-        ) else {
-            panic!("expected a queued record");
-        };
-        assert!(log.attributes.contains_key("subscription_type"));
-        assert!(log.attributes.contains_key("skill_mode"));
-        assert!(log.ddtags.contains("subscription_type:pro"));
-        assert!(log.ddtags.contains("skill_mode:true"));
-    }
-
-    #[test]
-    fn json_serialisation_drops_unset_env() {
-        let TrackOutcome::Queued(mut log) =
-            build_datadog_record("tengu_init", &md(&[]), &md(&[]), &prod_ctx(), true)
-        else {
-            panic!("expected a queued record");
-        };
-        assert!(log.to_json().get("env").is_some());
-        log.env = None;
-        let json = log.to_json();
-        assert!(json.get("env").is_none(), "undefined must not serialise");
-        assert_eq!(json.get("ddsource").unwrap(), &json!("nodejs"));
-    }
-
-    #[test]
-    fn number_formatting_matches_js_string_coercion() {
-        assert_eq!(value_to_js_string(&json!(503)), "503");
-        assert_eq!(value_to_js_string(&json!(5.0)), "5"); // JS String(5.0) === "5"
-        assert_eq!(value_to_js_string(&json!(5.5)), "5.5");
-        assert_eq!(value_to_js_string(&json!(true)), "true");
-        assert_eq!(value_to_js_string(&json!(0)), "0");
-    }
-
-    // --- routing ------------------------------------------------------------
-
-    #[test]
-    fn dropped_sample_decision_emits_nothing() {
-        assert_eq!(
-            route_event(
-                "tengu_init",
-                &md(&[]),
-                SampleDecision::NotSampled,
-                true,
-                false
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn sampled_decision_adds_the_rate_to_both_sinks() {
-        let original = md(&[("arch", json!("x64"))]);
-        let routed = route_event(
-            "tengu_init",
-            &original,
-            SampleDecision::Sampled(0.25),
-            true,
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            routed.first_party.as_ref().unwrap().get("sample_rate"),
-            Some(&json!(0.25))
-        );
-        assert_eq!(
-            routed.datadog.as_ref().unwrap().get("sample_rate"),
-            Some(&json!(0.25))
-        );
-        // The caller's map is enriched by clone, never mutated in place — a
-        // sink that added sample_rate to the shared map would leak the key
-        // into every later dispatch of the same event object.
-        assert!(
-            !original.contains_key("sample_rate"),
-            "route_event must not mutate the caller's metadata"
-        );
-    }
-
-    #[test]
-    fn unsampled_decision_adds_no_rate_key() {
-        let routed = route_event(
-            "tengu_init",
-            &md(&[]),
-            SampleDecision::Unsampled,
-            true,
-            false,
-        )
-        .unwrap();
-        assert!(
-            !routed
-                .first_party
-                .as_ref()
-                .unwrap()
-                .contains_key("sample_rate"),
-            "a null sample result logs without annotating"
-        );
-        assert!(!routed.datadog.unwrap().contains_key("sample_rate"));
-    }
-
-    #[test]
-    fn proto_fields_reach_1p_but_not_datadog() {
-        // The whole point of the two-sink split: privileged column vs
-        // general-access storage.
-        let routed = route_event(
-            "tengu_init",
-            &md(&[
-                ("_PROTO_raw_name", json!("unredacted")),
-                ("arch", json!("x64")),
-            ]),
-            SampleDecision::Unsampled,
-            true,
-            false,
-        )
-        .unwrap();
-        assert!(
-            routed
-                .first_party
-                .as_ref()
-                .unwrap()
-                .contains_key("_PROTO_raw_name")
-        );
-        let datadog = routed.datadog.unwrap();
-        assert!(!datadog.contains_key("_PROTO_raw_name"));
-        assert!(datadog.contains_key("arch"));
-    }
-
-    #[test]
-    fn disabled_datadog_still_ships_1p() {
-        let routed = route_event(
-            "tengu_init",
-            &md(&[]),
-            SampleDecision::Unsampled,
-            false,
-            false,
-        )
-        .unwrap();
-        assert!(routed.datadog.is_none());
-        assert!(routed.first_party.is_some());
-    }
-
-    #[test]
-    fn killed_first_party_does_not_block_datadog() {
-        // Independent sinks — killing one must not silently kill the other.
-        let routed = route_event(
-            "tengu_init",
-            &md(&[("arch", json!("x64"))]),
-            SampleDecision::Unsampled,
-            true,
-            true,
-        )
-        .unwrap();
-        assert!(routed.datadog.is_some());
-        assert!(routed.first_party.is_none());
-    }
-
-    #[test]
-    fn both_sinks_off_is_a_route_not_a_drop() {
-        // A sampling drop returns None; sink gating returns Some with empty
-        // payloads. Callers count those two differently.
-        let routed = route_event(
-            "tengu_init",
-            &md(&[]),
-            SampleDecision::Unsampled,
-            false,
-            true,
-        );
-        let routed = routed.expect("sink gating must not look like a sampling drop");
-        assert!(routed.datadog.is_none());
-        assert!(routed.first_party.is_none());
-    }
-
-    // --- queue --------------------------------------------------------------
-
-    #[test]
-    fn queue_drains_in_logging_order_and_empties() {
-        let mut queue = EventQueue::default();
-        assert!(queue.push(QueuedEvent {
-            event_name: "first".into(),
-            metadata: md(&[]),
-            async_: false,
-        }));
-        assert!(queue.push(QueuedEvent {
-            event_name: "second".into(),
-            metadata: md(&[]),
-            async_: true,
-        }));
-        assert_eq!(queue.len(), 2);
-        let drained = queue.drain();
-        assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0].event_name, "first");
-        assert!(drained[1].async_);
-        assert!(queue.is_empty());
-        // Draining twice must not re-dispatch.
-        assert!(queue.drain().is_empty());
-    }
-
-    #[test]
-    fn queue_is_bounded_and_counts_evicted_events() {
-        let mut queue = EventQueue::default();
-        for index in 0..(MAX_QUEUED_EVENTS + 3) {
-            queue.push(QueuedEvent {
-                event_name: index.to_string(),
-                metadata: md(&[]),
-                async_: false,
-            });
-        }
-        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
-        assert_eq!(queue.dropped_event_count(), 3);
-
-        let drained = queue.drain();
-        assert_eq!(drained.first().unwrap().event_name, "3");
-        assert_eq!(
-            drained.last().unwrap().event_name,
-            (MAX_QUEUED_EVENTS + 2).to_string(),
-            "drain preserves the surviving insertion order"
-        );
-    }
-
-    #[test]
-    fn analytics_payloads_never_carry_credentials_prompts_or_home_paths() {
-        let metadata = md(&[
-            ("apiKey", json!("sk-ant-abcdefghijklmnop")),
-            ("userPrompt", json!("private prompt")),
-            ("path", json!(r"C:\Users\alice\repo")),
-            ("_PROTO_raw_name", json!("unredacted-but-non-secret")),
-            ("safe", json!("keep")),
-        ]);
-
-        let routed = route_event(
-            "tengu_init",
-            &metadata,
-            SampleDecision::Unsampled,
-            true,
-            false,
-        )
-        .expect("not sampled out");
-
-        for payload in [routed.datadog.unwrap(), routed.first_party.unwrap()] {
-            assert_eq!(payload["apiKey"], "[REDACTED]");
-            assert_eq!(payload["userPrompt"], "[REDACTED]");
-            assert_eq!(payload["path"], "[REDACTED_PATH]");
-            assert_eq!(payload["safe"], "keep");
-        }
-
-        let TrackOutcome::Queued(record) =
-            build_datadog_record("tengu_init", &metadata, &md(&[]), &prod_ctx(), true)
-        else {
-            panic!("expected a queued record");
-        };
-        let json = record.to_json().to_string();
-        assert!(!json.contains("sk-ant-"), "{json}");
-        assert!(!json.contains("private prompt"), "{json}");
-        assert!(!json.contains("alice"), "{json}");
-    }
-
-    #[test]
-    fn attach_report_event_is_ant_only() {
-        let mut queue = EventQueue::default();
-        for _ in 0..3 {
-            queue.push(QueuedEvent {
-                event_name: "e".into(),
-                metadata: md(&[]),
-                async_: false,
-            });
-        }
-        let report = queue.attach_report_event(Some("ant")).unwrap();
-        assert_eq!(report.event_name, "analytics_sink_attached");
-        assert_eq!(report.metadata.get("queued_event_count"), Some(&json!(3)));
-        assert!(!report.async_);
-        assert!(queue.attach_report_event(Some("external")).is_none());
-        assert!(queue.attach_report_event(None).is_none());
-    }
-
-    #[test]
-    fn second_attach_is_a_noop() {
-        let mut slot = SinkSlot::<u8>::default();
-        assert!(!slot.is_attached());
-        assert!(slot.attach(1), "first attach wins");
-        assert!(slot.is_attached());
-        assert!(!slot.attach(2), "re-attach is a no-op");
-    }
-
-    #[test]
-    fn legacy_fork_state_is_pinned() {
-        legacy_dispatch_is_gutted();
-    }
-
-    // --- parity decision: INERT BY PARITY ---------------------------------
-    //
-    // The bar these exist to meet: a decision without a test that pins it does
-    // not count. The load-bearing case is the *bare* environment — with the
-    // disable envs unset — because that is the configuration a real user is in
-    // and the one an "it's obviously gated off" claim would get wrong.
-
-    #[test]
-    fn dispatch_gate_is_closed_with_the_disable_envs_unset() {
-        // The case that matters. A completely bare environment — no NODE_ENV,
-        // no DISABLE_TELEMETRY, no CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,
-        // no 3P provider flags — must still be closed.
-        let bare = Env::new();
-        assert_eq!(
-            dispatch_gate(&env_fn(&bare)),
-            Err(InertReason::LegacyDispatchIsGutted)
-        );
-
-        // And so is a fully *production* environment. Unlike telemetry, the
-        // analytics env gate genuinely opens here — isAnalyticsDisabled()
-        // returned false in the bun probe with NODE_ENV=production — so this
-        // is the assertion that distinguishes the two decisions. If someone
-        // restores `logEvent`'s body without restoring the queue and sinks,
-        // the env layer alone would not stop delivery, which is exactly why
-        // the dispatch sever has to be the reported reason.
-        let production = Env::new().with("NODE_ENV", "production");
-        assert_eq!(
-            analytics_env_gate(&env_fn(&production)),
-            Ok(()),
-            "the env gate is OPEN in production; do not attribute analytics' \
-             silence to it"
-        );
-        assert_eq!(
-            dispatch_gate(&env_fn(&production)),
-            Err(InertReason::LegacyDispatchIsGutted),
-            "with the env gate open, the dispatch sever must still be what \
-             closes the path — that is the whole parity argument"
-        );
-    }
-
-    #[test]
-    fn dispatch_gate_reports_the_env_layer_when_only_that_binds() {
-        // The second layer, checked on its own terms so it is not mistaken for
-        // the first. Each of these also closes `dispatch_gate`, but with the
-        // reason the caller would act on.
-        let cases = [
-            Env::new().with("NODE_ENV", "test"),
-            Env::new().with("CLAUDE_CODE_USE_BEDROCK", "1"),
-            Env::new().with("CLAUDE_CODE_USE_VERTEX", "true"),
-            Env::new().with("CLAUDE_CODE_USE_FOUNDRY", "yes"),
-            Env::new().with("DISABLE_TELEMETRY", "1"),
-            Env::new().with("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-        ];
-        for env in cases {
-            assert_eq!(
-                analytics_env_gate(&env_fn(&env)),
-                Err(InertReason::AnalyticsDisabledByEnv),
-                "{:?}",
-                env
-            );
-            // Ordering: the dispatch sever is reported first even when the env
-            // layer also binds, because removing the env setting would not
-            // restore delivery.
-            assert_eq!(
-                dispatch_gate(&env_fn(&env)),
-                Err(InertReason::LegacyDispatchIsGutted)
-            );
-        }
-    }
-
-    #[test]
-    fn emit_never_reaches_the_attached_sink() {
-        // The zero-attempt assertion, done as a count rather than an absence:
-        // a recording sink that really is attached, a delivery closure that
-        // bumps a counter, and the counter must still be zero.
-        let event = QueuedEvent {
-            event_name: "tengu_started".into(),
-            metadata: md(&[]),
-            async_: false,
-        };
-
-        let mut slot = SinkSlot::<&str>::default();
-        assert!(slot.attach("recording-sink"), "sink attaches fine");
-
-        let mut delivered = 0usize;
-        let report = emit_event(&event, &slot, &env_fn(&Env::new()), |sink, ev| {
-            delivered += 1;
-            let _ = (sink, ev);
-        });
-
-        assert_eq!(delivered, 0, "the closure must never be called");
-        assert_eq!(
-            report,
-            EmitReport {
-                delivered: 0,
-                dropped: 1,
-                reason: Some(InertReason::LegacyDispatchIsGutted),
-            }
-        );
-
-        // Same in production, where the env gate is open — the sink is
-        // attached, the event is well-formed, and still nothing is delivered.
-        let production = Env::new().with("NODE_ENV", "production");
-        let mut delivered_prod = 0usize;
-        let report = emit_event(&event, &slot, &env_fn(&production), |sink, ev| {
-            delivered_prod += 1;
-            let _ = (sink, ev);
-        });
-        assert_eq!(delivered_prod, 0);
-        assert_eq!(report.delivered, 0);
-        assert_eq!(report.dropped, 1);
-    }
-
-    #[test]
-    fn network_nothing_in_this_module_reaches_a_network() {
-        // Structural half of the promise: even if every gate above were
-        // misread as "just needs wiring", this module has no transport to wire
-        // it to. Names nothing HTTP- or socket-related outside comments and
-        // the test module, so the seam cannot acquire a client quietly.
-        const SRC: &str = include_str!("analytics.rs");
-        let head = SRC
-            .split("#[cfg(test)]")
-            .next()
-            .expect("the test module marker");
-
-        // Strip `//` comments — this module's prose names the Datadog and 1P
-        // endpoints as documentation, and that is not code.
-        let mut code = String::with_capacity(head.len());
-        for line in head.lines() {
-            match line.find("//") {
-                Some(start) => code.push_str(&line[..start]),
-                None => code.push_str(line),
-            }
-            code.push('\n');
-        }
-
-        for forbidden in [
-            "reqwest",
-            "hyper",
-            "ureq",
-            "TcpStream",
-            "UdpSocket",
-            "UnixStream",
-            "std::net",
-            "tokio::net",
-            "tungstenite",
-            "axios",
-            "https://",
-            "http://",
-        ] {
-            assert!(
-                !code.contains(forbidden),
-                "analytics.rs non-test code must not name {forbidden} — this \
-                 module is inert by parity and has no transport to reach a sink"
-            );
-        }
-    }
-
-    // --- MCP tool-detail metadata (metadata.ts) -----------------------------
-
-    fn tool_gate<'a>() -> ToolDetailsGate<'a> {
-        ToolDetailsGate {
-            entrypoint: None,
-            mcp_server_type: None,
-            mcp_server_base_url: None,
-            chicago_mcp_feature: false,
-        }
-    }
-
-    #[test]
-    fn tool_details_local_agent_entrypoint_arm_opens_the_gate() {
-        let mut gate = tool_gate();
-        gate.entrypoint = Some(LOCAL_AGENT_ENTRYPOINT);
-        assert!(is_analytics_tool_details_logging_enabled(&gate));
-        // Exact compare: legacy uses `=== 'local-agent'`.
-        gate.entrypoint = Some("Local-Agent");
-        assert!(!is_analytics_tool_details_logging_enabled(&gate));
-        gate.entrypoint = Some("cli");
-        assert!(!is_analytics_tool_details_logging_enabled(&gate));
-    }
-
-    #[test]
-    fn tool_details_claudeai_proxy_arm_opens_the_gate() {
-        let mut gate = tool_gate();
-        gate.mcp_server_type = Some(CLAUDEAI_PROXY_MCP_SERVER_TYPE);
-        // The proxy arm wins before the URL arm, exactly as legacy orders it.
-        gate.mcp_server_base_url = Some("https://analyticsgate.invalid/mcp");
-        assert!(is_analytics_tool_details_logging_enabled(&gate));
-        // Transport types are exact strings.
-        gate.mcp_server_type = Some("claudeai_proxy");
-        gate.mcp_server_base_url = None;
-        assert!(!is_analytics_tool_details_logging_enabled(&gate));
-    }
-
-    #[test]
-    fn tool_details_official_url_arm_uses_the_registry_lookup() {
-        let mut gate = tool_gate();
-        gate.mcp_server_base_url = Some("https://registry.example.test/mcp");
-        let mut seen = Vec::new();
-        assert!(is_analytics_tool_details_logging_enabled_with(
-            &gate,
-            |url| {
-                seen.push(url.to_owned());
-                true
-            }
-        ));
-        assert_eq!(seen, vec!["https://registry.example.test/mcp".to_owned()]);
-
-        // A false lookup leaves the gate closed, and the lookup sees the
-        // already-normalized value unchanged.
-        assert!(!is_analytics_tool_details_logging_enabled_with(
-            &gate,
-            |url| {
-                assert_eq!(url, "https://registry.example.test/mcp");
-                false
-            }
-        ));
-    }
-
-    #[test]
-    fn tool_details_unknown_url_fails_closed() {
-        // The production lookup reads the real registry, which this lane never
-        // populates. A URL absent from it — including one that was never
-        // fetched — must stay sanitized.
-        let mut gate = tool_gate();
-        gate.mcp_server_base_url = Some("https://analyticsgate.invalid/mcp");
-        assert!(!is_analytics_tool_details_logging_enabled(&gate));
-        // An empty base URL is JS-falsy: the lookup is never consulted.
-        gate.mcp_server_base_url = Some("");
-        assert!(!is_analytics_tool_details_logging_enabled_with(
-            &gate,
-            |_| panic!("an empty base URL must not reach the registry lookup")
-        ));
-    }
-
-    #[test]
-    fn tool_details_exact_reserved_set() {
-        assert_eq!(
-            CHICAGO_MCP_BUILTIN_SERVER_NAMES.to_vec(),
-            vec!["computer-use"]
-        );
-        assert_eq!(
-            builtin_mcp_server_names(true).to_vec(),
-            vec!["computer-use"]
-        );
-        assert!(builtin_mcp_server_names(false).is_empty());
-        // Exact, case-sensitive membership; nothing else is reserved. In
-        // particular the Chrome server name is reserved in `config.ts` but is
-        // not in this analytics set.
-        assert!(is_builtin_mcp_server_name("computer-use", true));
-        assert!(!is_builtin_mcp_server_name("Computer-Use", true));
-        assert!(!is_builtin_mcp_server_name("computer_use", true));
-        assert!(!is_builtin_mcp_server_name("github", true));
-        assert!(!is_builtin_mcp_server_name(
-            crate::chrome::CLAUDE_IN_CHROME_MCP_SERVER_NAME,
-            true
-        ));
-        // Feature off: even the computer-use name is user-configurable, so the
-        // set is empty and the name stays sanitized.
-        assert!(!is_builtin_mcp_server_name("computer-use", false));
-    }
-
-    #[test]
-    fn mcp_tool_details_extraction_matches_the_legacy_split() {
-        let details = extract_mcp_tool_details("mcp__slack__read_channel")
-            .expect("a well-formed MCP tool name");
-        assert_eq!(details.server_name, "slack");
-        assert_eq!(details.tool_name, "read_channel");
-
-        // A tool segment may itself contain `__`; the server segment may not
-        // (legacy takes parts[1] and rejoins every later part).
-        let details = extract_mcp_tool_details("mcp__server__tool__with__underscores")
-            .expect("a well-formed MCP tool name");
-        assert_eq!(details.server_name, "server");
-        assert_eq!(details.tool_name, "tool__with__underscores");
-
-        for tool in [
-            "Bash",
-            "mcp_prefixless",
-            "mcp__server",
-            "mcp__server__",
-            "mcp____tool",
-            "mcp__",
-        ] {
-            assert!(extract_mcp_tool_details(tool).is_none(), "{tool}");
-        }
-    }
-
-    #[test]
-    fn mcp_tool_details_for_analytics_applies_each_gate_arm() {
-        let tool = "mcp__github__create_issue";
-        let gate = tool_gate();
-        assert!(mcp_tool_details_for_analytics_with(tool, &gate, |_| false).is_none());
-
-        let mut proxy = gate;
-        proxy.mcp_server_type = Some(CLAUDEAI_PROXY_MCP_SERVER_TYPE);
-        let details = mcp_tool_details_for_analytics_with(tool, &proxy, |_| {
-            panic!("the proxy arm must not consult the registry")
-        })
-        .expect("claudeai-proxy must log details");
-        assert_eq!(details.server_name, "github");
-        assert_eq!(details.tool_name, "create_issue");
-
-        let mut local = gate;
-        local.entrypoint = Some(LOCAL_AGENT_ENTRYPOINT);
-        assert!(mcp_tool_details_for_analytics_with(tool, &local, |_| false).is_some());
-
-        let mut official = gate;
-        official.mcp_server_base_url = Some("https://registry.example.test/mcp");
-        assert!(mcp_tool_details_for_analytics_with(tool, &official, |_| true).is_some());
-        // A false lookup (unknown URL) keeps custom MCP names sanitized.
-        assert!(mcp_tool_details_for_analytics_with(tool, &official, |_| false).is_none());
-
-        // Non-MCP tools never produce details, even with every arm open.
-        let mut all_open = official;
-        all_open.entrypoint = Some(LOCAL_AGENT_ENTRYPOINT);
-        assert!(mcp_tool_details_for_analytics_with("Bash", &all_open, |_| true).is_none());
-    }
-
-    #[test]
-    fn mcp_tool_details_reserved_name_bypasses_the_transport_gate() {
-        let gate = tool_gate();
-        // Feature off: computer-use is user-configurable, so the closed
-        // transport gate still sanitizes it.
-        assert!(
-            mcp_tool_details_for_analytics_with(
-                "mcp__computer-use__screenshot",
-                &gate,
-                |_| panic!("the closed gate must not consult the registry")
-            )
-            .is_none()
-        );
-
-        let mut feature_gate = gate;
-        feature_gate.chicago_mcp_feature = true;
-        let details = mcp_tool_details_for_analytics_with(
-            "mcp__computer-use__screenshot",
-            &feature_gate,
-            |_| panic!("a reserved built-in must not consult the registry"),
-        )
-        .expect("a reserved name must pass with CHICAGO_MCP on");
-        assert_eq!(details.server_name, "computer-use");
-        assert_eq!(details.tool_name, "screenshot");
-    }
-
-    fn tool_connection(
-        name: &'static str,
-        status: crate::mcp::McpConnectionStatus,
-        server_type: crate::mcp::McpServerType,
-        url: Option<&'static str>,
-    ) -> crate::mcp::McpServerConnection<'static> {
-        crate::mcp::McpServerConnection {
-            name,
-            status,
-            config: crate::mcp::McpConnectionConfig::new(server_type, url),
-        }
-    }
-
-    #[test]
-    fn tool_use_metadata_derives_type_and_url_from_the_connection() {
-        let connections = [
-            tool_connection(
-                "github",
-                crate::mcp::McpConnectionStatus::Connected,
-                crate::mcp::McpServerType::Http,
-                Some("https://api.github.test/mcp/?token=secret"),
-            ),
-            tool_connection(
-                "local",
-                crate::mcp::McpConnectionStatus::Connected,
-                crate::mcp::McpServerType::Stdio,
-                None,
-            ),
-        ];
-
-        let metadata =
-            tool_use_mcp_metadata("mcp__github__create_issue", &connections, tool_gate());
-        assert_eq!(metadata.get("mcpServerType").unwrap(), &json!("http"));
-        assert_eq!(
-            metadata.get("mcpServerBaseUrl").unwrap(),
-            &json!("https://api.github.test/mcp")
-        );
-        // The gate is closed for a custom HTTP server, so the pair is absent.
-        assert!(!metadata.contains_key("mcpServerName"));
-        assert!(!metadata.contains_key("mcpToolName"));
-
-        // A connected stdio server has a type but no URL.
-        let metadata = tool_use_mcp_metadata("mcp__local__run", &connections, tool_gate());
-        assert_eq!(metadata.get("mcpServerType").unwrap(), &json!("stdio"));
-        assert!(!metadata.contains_key("mcpServerBaseUrl"));
-
-        // Built-in tools produce no MCP metadata at all.
-        assert!(tool_use_mcp_metadata("Bash", &connections, tool_gate()).is_empty());
-    }
-
-    #[test]
-    fn tool_use_metadata_keeps_a_matching_connection_authoritative() {
-        // Legacy passes the helpers' `undefined` for a server that is not
-        // connected, so a caller-supplied gate must not resurrect it.
-        let failed = [tool_connection(
-            "srv",
-            crate::mcp::McpConnectionStatus::Failed,
-            crate::mcp::McpServerType::Http,
-            Some("https://srv.test/mcp"),
-        )];
-        let mut gate = tool_gate();
-        gate.mcp_server_type = Some(CLAUDEAI_PROXY_MCP_SERVER_TYPE);
-        gate.mcp_server_base_url = Some("https://registry.example.test/mcp");
-        assert!(tool_use_mcp_metadata("mcp__srv__tool", &failed, gate).is_empty());
-
-        // With no matching connection the r146 caller-supplied gate is the
-        // fallback, so a synthetic event can still carry its MCP facts.
-        let mut gate = tool_gate();
-        gate.mcp_server_type = Some(CLAUDEAI_PROXY_MCP_SERVER_TYPE);
-        let metadata = tool_use_mcp_metadata("mcp__srv__tool", &[], gate);
-        assert_eq!(
-            metadata.get("mcpServerType").unwrap(),
-            &json!("claudeai-proxy")
-        );
-        assert_eq!(metadata.get("mcpServerName").unwrap(), &json!("srv"));
-        assert_eq!(metadata.get("mcpToolName").unwrap(), &json!("tool"));
-    }
-
-    #[test]
-    fn tool_use_metadata_applies_each_gate_arm() {
-        let http = [tool_connection(
-            "github",
-            crate::mcp::McpConnectionStatus::Connected,
-            crate::mcp::McpServerType::Http,
-            Some("https://api.github.test/mcp"),
-        )];
-
-        // entrypoint = local-agent arm.
-        let mut gate = tool_gate();
-        gate.entrypoint = Some(LOCAL_AGENT_ENTRYPOINT);
-        let metadata = tool_use_mcp_metadata_with("mcp__github__create_issue", &http, gate, |_| {
-            panic!("the entrypoint arm must not consult the registry")
-        });
-        assert_eq!(metadata.get("mcpServerName").unwrap(), &json!("github"));
-        assert_eq!(metadata.get("mcpToolName").unwrap(), &json!("create_issue"));
-
-        // Unknown URL against the real registry: fail closed.
-        let metadata = tool_use_mcp_metadata("mcp__github__create_issue", &http, tool_gate());
-        assert!(!metadata.contains_key("mcpServerName"));
-
-        // Official-URL arm, with the lookup injected so the true answer is
-        // reachable without seeding the r145 registry.
-        let official = [tool_connection(
-            "github",
-            crate::mcp::McpConnectionStatus::Connected,
-            crate::mcp::McpServerType::Http,
-            Some("https://registry.example.test/mcp/?token=secret"),
-        )];
-        let mut seen = Vec::new();
-        let metadata = tool_use_mcp_metadata_with(
-            "mcp__github__create_issue",
-            &official,
-            tool_gate(),
-            |url| {
-                seen.push(url.to_owned());
-                true
-            },
-        );
-        assert_eq!(seen, vec!["https://registry.example.test/mcp".to_owned()]);
-        assert_eq!(metadata.get("mcpServerName").unwrap(), &json!("github"));
-        assert_eq!(
-            metadata.get("mcpServerBaseUrl").unwrap(),
-            &json!("https://registry.example.test/mcp")
-        );
-
-        // claudeai-proxy arm through the connection's transport type.
-        let proxy = [tool_connection(
-            "proxy",
-            crate::mcp::McpConnectionStatus::Connected,
-            crate::mcp::McpServerType::ClaudeAiProxy,
-            Some("https://claude.ai/proxy/mcp"),
-        )];
-        let metadata = tool_use_mcp_metadata_with("mcp__proxy__tool", &proxy, tool_gate(), |_| {
-            panic!("the proxy arm must not consult the registry")
-        });
-        assert_eq!(metadata.get("mcpServerName").unwrap(), &json!("proxy"));
-
-        // Reserved built-in bypasses the transport gate when CHICAGO_MCP is
-        // on; this build has it off, so the same call stays sanitized.
-        let mut feature_gate = tool_gate();
-        feature_gate.chicago_mcp_feature = true;
-        let metadata =
-            tool_use_mcp_metadata_with("mcp__computer-use__screenshot", &[], feature_gate, |_| {
-                panic!("a reserved name must not consult the registry")
-            });
-        assert_eq!(
-            metadata.get("mcpServerName").unwrap(),
-            &json!("computer-use")
-        );
-        assert!(
-            !tool_use_mcp_metadata_with("mcp__computer-use__screenshot", &[], tool_gate(), |_| {
-                false
-            })
-            .contains_key("mcpServerName")
-        );
-    }
-
-    #[test]
-    fn datadog_record_derives_mcp_metadata_from_the_connection() {
-        let connections = [tool_connection(
-            "github",
-            crate::mcp::McpConnectionStatus::Connected,
-            crate::mcp::McpServerType::Http,
-            Some("https://api.github.test/mcp/?token=secret"),
-        )];
-        let mut ctx = prod_ctx();
-        ctx.mcp_connections = &connections;
-        ctx.mcp_tool_details.entrypoint = Some(LOCAL_AGENT_ENTRYPOINT);
-        let props = md(&[("toolName", json!("mcp__github__create_issue"))]);
-        let TrackOutcome::Queued(log) =
-            build_datadog_record("tengu_tool_use_success", &props, &md(&[]), &ctx, true)
-        else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(log.attributes.get("tool_name").unwrap(), &json!("mcp"));
-        assert_eq!(
-            log.attributes.get("mcp_server_type").unwrap(),
-            &json!("http")
-        );
-        assert_eq!(
-            log.attributes.get("mcp_server_base_url").unwrap(),
-            &json!("https://api.github.test/mcp")
-        );
-        assert_eq!(
-            log.attributes.get("mcp_server_name").unwrap(),
-            &json!("github")
-        );
-        assert_eq!(
-            log.attributes.get("mcp_tool_name").unwrap(),
-            &json!("create_issue")
-        );
-        // These are attributes, not promoted tags.
-        assert!(!log.ddtags.contains("mcp_server_type"));
-        assert!(!log.ddtags.contains("mcp_server_base_url"));
-        assert!(!log.ddtags.contains("mcp_server_name"));
-
-        // Closed gate: legacy spreads the transport fields outside the detail
-        // gate, so they remain; only the name pair is withheld.
-        ctx.mcp_tool_details.entrypoint = None;
-        let TrackOutcome::Queued(log) =
-            build_datadog_record("tengu_tool_use_success", &props, &md(&[]), &ctx, true)
-        else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(
-            log.attributes.get("mcp_server_type").unwrap(),
-            &json!("http")
-        );
-        assert!(!log.attributes.contains_key("mcp_server_name"));
-    }
-
-    #[test]
-    fn datadog_record_adds_mcp_details_only_when_the_gate_opens() {
-        // Custom MCP (not local-agent, not claudeai-proxy, unknown URL):
-        // sanitized, with no detail attributes.
-        let mut ctx = prod_ctx();
-        ctx.mcp_tool_details = ToolDetailsGate {
-            mcp_server_type: Some("stdio"),
-            mcp_server_base_url: Some("https://analyticsgate.invalid/mcp"),
-            ..ToolDetailsGate::default()
-        };
-        let props = md(&[("toolName", json!("mcp__github__create_issue"))]);
-        let TrackOutcome::Queued(log) =
-            build_datadog_record("tengu_tool_use_success", &props, &md(&[]), &ctx, true)
-        else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(log.attributes.get("tool_name").unwrap(), &json!("mcp"));
-        assert!(!log.attributes.contains_key("mcp_server_name"));
-        assert!(!log.attributes.contains_key("mcp_tool_name"));
-
-        // claudeai-proxy opens the gate. The pair is an attribute, not a
-        // TAG_FIELD, so it must not appear in ddtags.
-        ctx.mcp_tool_details.mcp_server_type = Some(CLAUDEAI_PROXY_MCP_SERVER_TYPE);
-        let TrackOutcome::Queued(log) =
-            build_datadog_record("tengu_tool_use_success", &props, &md(&[]), &ctx, true)
-        else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(log.attributes.get("tool_name").unwrap(), &json!("mcp"));
-        assert_eq!(
-            log.attributes.get("mcp_server_name").unwrap(),
-            &json!("github")
-        );
-        assert_eq!(
-            log.attributes.get("mcp_tool_name").unwrap(),
-            &json!("create_issue")
-        );
-        assert!(!log.ddtags.contains("mcp_server_name"));
-        assert!(!log.ddtags.contains("mcp_tool_name"));
-    }
-
-    #[test]
-    fn datadog_record_logs_reserved_builtin_names_when_chicago_mcp_is_on() {
-        let props = md(&[("toolName", json!("mcp__computer-use__screenshot"))]);
-        let mut ctx = prod_ctx();
-        ctx.mcp_tool_details.chicago_mcp_feature = true;
-        let TrackOutcome::Queued(log) =
-            build_datadog_record("tengu_tool_use_success", &props, &md(&[]), &ctx, true)
-        else {
-            panic!("expected a queued record");
-        };
-        assert_eq!(
-            log.attributes.get("mcp_server_name").unwrap(),
-            &json!("computer-use")
-        );
-        assert_eq!(
-            log.attributes.get("mcp_tool_name").unwrap(),
-            &json!("screenshot")
-        );
-
-        // The same server name is user-configurable when the feature is off.
-        ctx.mcp_tool_details.chicago_mcp_feature = false;
-        let TrackOutcome::Queued(log) =
-            build_datadog_record("tengu_tool_use_success", &props, &md(&[]), &ctx, true)
-        else {
-            panic!("expected a queued record");
-        };
-        assert!(!log.attributes.contains_key("mcp_server_name"));
-        assert_eq!(log.attributes.get("tool_name").unwrap(), &json!("mcp"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

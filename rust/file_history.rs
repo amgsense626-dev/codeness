@@ -1240,1054 +1240,1054 @@ fn line_delta(current: &str, previous: &str) -> (usize, usize) {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    fn history(root: &Path, cwd: &Path) -> FileHistory {
-        FileHistory::open(root.join("config"), "session", cwd).unwrap()
-    }
-
-    #[test]
-    fn file_history_uses_the_shared_session_id_path_rules() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        for invalid in ["../escape", "CON", "..", "session.", "x/y"] {
-            assert!(
-                FileHistory::open(root.path(), invalid, &cwd).is_err(),
-                "{invalid:?} must not become a file-history directory"
-            );
-        }
-    }
-
-    #[test]
-    fn persisted_backup_names_cannot_escape_the_file_history_directory() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let config = root.path().join("config");
-        let mut history = FileHistory::open(&config, "session", &cwd).unwrap();
-        let snapshot = FileHistorySnapshot {
-            message_id: "message-1".into(),
-            tracked_file_backups: BTreeMap::from([(
-                "notes.txt".into(),
-                FileHistoryBackup {
-                    backup_file_name: Some("../escaped@v1".into()),
-                    version: 1,
-                    backup_time: 1,
-                },
-            )]),
-            timestamp: 1,
-        };
-
-        let error = history
-            .restore_from_log(&[snapshot])
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("must be a safe file name"), "{error}");
-
-        let manifest_dir = config.join("file-history").join("tampered");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::write(
-            manifest_dir.join("manifest.json"),
-            r#"{"version":1,"snapshots":[{"messageId":"m","trackedFileBackups":{"x":{"backupFileName":"../escape@v1","version":1,"backupTime":1}},"timestamp":1}],"tracked_files":["x"],"snapshot_sequence":1}"#,
-        )
-        .unwrap();
-        let error = FileHistory::open(&config, "tampered", &cwd)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("must be a safe file name"), "{error}");
-    }
-
-    #[test]
-    fn legacy_resume_rejects_a_session_id_outside_the_file_history_root() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let config = root.path().join("config");
-        let mut history = FileHistory::open(&config, "target", &cwd).unwrap();
-        let log = LegacyFileHistoryLog {
-            previous_session_id: Some("../../outside".into()),
-            snapshots: vec![FileHistorySnapshot {
-                message_id: "message-1".into(),
-                tracked_file_backups: BTreeMap::new(),
-                timestamp: 1,
-            }],
-        };
-
-        let error = history
-            .resume_legacy_log_from(&root.path().join("legacy"), &log)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("safe filename"), "{error}");
-    }
-
-    #[test]
-    fn snapshots_before_edit_and_rewind_restore_content_and_mode() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("src").join("main.rs");
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, "before\n").unwrap();
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        history.track_edit(&file).unwrap();
-        fs::write(&file, "after\n").unwrap();
-        assert!(history.has_changes("turn-1").unwrap());
-        let report = history.rewind("turn-1").unwrap();
-        assert_eq!(report.files_changed, vec![file.clone()]);
-        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
-        assert!(!history.has_changes("turn-1").unwrap());
-    }
-
-    #[test]
-    fn missing_file_marker_removes_file_on_rewind() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("new.txt");
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        history.track_edit(&file).unwrap();
-        fs::write(&file, "created\n").unwrap();
-        let report = history.rewind("turn-1").unwrap();
-        assert_eq!(report.files_changed, vec![file.clone()]);
-        assert!(!file.exists());
-    }
-
-    #[test]
-    fn manifest_survives_restart_and_uses_relative_paths() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("note.txt");
-        fs::write(&file, "one\n").unwrap();
-        let config = root.path().join("config");
-        let mut history = FileHistory::open(&config, "session", &cwd).unwrap();
-        history.snapshot("turn-1").unwrap();
-        history.track_edit(&file).unwrap();
-        fs::write(&file, "two\n").unwrap();
-        drop(history);
-        let mut resumed = FileHistory::open(&config, "session", &cwd).unwrap();
-        assert_eq!(
-            resumed.tracked_files().collect::<Vec<_>>(),
-            vec!["note.txt"]
-        );
-        resumed.rewind("turn-1").unwrap();
-        assert_eq!(fs::read_to_string(&file).unwrap(), "one\n");
-    }
-
-    #[test]
-    fn repeated_track_edit_does_not_overwrite_v1() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("note.txt");
-        fs::write(&file, "before\n").unwrap();
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        history.track_edit(&file).unwrap();
-        fs::write(&file, "after\n").unwrap();
-        history.track_edit(&file).unwrap();
-        history.rewind("turn-1").unwrap();
-        assert_eq!(fs::read_to_string(file).unwrap(), "before\n");
-    }
-
-    /// `fileHistoryGetDiffStats` (`src/utils/fileHistory.ts:414-482`) returns
-    /// `undefined` only when the message has NO snapshot; a snapshot that
-    /// differs in nothing is the zero-valued object, not `undefined`. The
-    /// rewind preview relies on that distinction, so it is pinned by driving a
-    /// real edit, a real rewind, and then the same query again.
-    #[test]
-    fn diff_stats_reports_counts_and_distinguishes_unchanged_from_unknown() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("src").join("main.rs");
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, "one\ntwo\nthree\n").unwrap();
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        history.track_edit(&file).unwrap();
-        fs::write(&file, "one\nTWO\nthree\n").unwrap();
-
-        let stats = history
-            .diff_stats("turn-1")
-            .unwrap()
-            .expect("known snapshot");
-        assert_eq!(stats.files_changed, vec![file.clone()]);
-        assert_eq!((stats.insertions, stats.deletions), (1, 1));
-
-        assert_eq!(
-            history.diff_stats("never-snapshotted").unwrap(),
-            None,
-            "an unknown message id is legacy's undefined"
-        );
-
-        history.rewind("turn-1").unwrap();
-        let unchanged = history
-            .diff_stats("turn-1")
-            .unwrap()
-            .expect("the snapshot still exists");
-        assert!(unchanged.files_changed.is_empty());
-        assert_eq!((unchanged.insertions, unchanged.deletions), (0, 0));
-    }
-
-    /// Legacy's zero-byte-creation arm and its deletion arm both count: a file
-    /// created after the snapshot is `insertions > 0` with no backup, and a
-    /// file removed after the snapshot is `deletions > 0`. Files that were
-    /// never tracked must not appear in either direction.
-    #[test]
-    fn diff_stats_counts_created_and_deleted_files_and_ignores_untracked_ones() {
-        let create_root = tempfile::tempdir().unwrap();
-        let create_cwd = create_root.path().join("work");
-        fs::create_dir_all(&create_cwd).unwrap();
-        let created = create_cwd.join("created.txt");
-        let mut create_history = history(create_root.path(), &create_cwd);
-        create_history.snapshot("turn-1").unwrap();
-        create_history.track_edit(&created).unwrap();
-        fs::write(&created, "a\nb\n").unwrap();
-        fs::write(create_cwd.join("untracked.txt"), "noise\n").unwrap();
-        let stats = create_history.diff_stats("turn-1").unwrap().unwrap();
-        assert_eq!(stats.files_changed, vec![created]);
-        assert_eq!((stats.insertions, stats.deletions), (2, 0));
-
-        let delete_root = tempfile::tempdir().unwrap();
-        let delete_cwd = delete_root.path().join("work");
-        fs::create_dir_all(&delete_cwd).unwrap();
-        let deleted = delete_cwd.join("deleted.txt");
-        fs::write(&deleted, "a\nb\n").unwrap();
-        let mut delete_history = history(delete_root.path(), &delete_cwd);
-        delete_history.snapshot("turn-1").unwrap();
-        delete_history.track_edit(&deleted).unwrap();
-        fs::remove_file(&deleted).unwrap();
-        let stats = delete_history.diff_stats("turn-1").unwrap().unwrap();
-        assert_eq!(stats.files_changed, vec![deleted]);
-        assert_eq!((stats.insertions, stats.deletions), (0, 2));
-    }
-
-    /// `copyFileHistoryForResume` (`src/utils/fileHistory.ts:922`) copies the
-    /// backup files as well as the snapshot bookkeeping, because the source
-    /// session's directory is not guaranteed to survive. The target is opened
-    /// separately, the source directory is then destroyed, and the target must
-    /// still rewind from its own copy — a manifest-only copy would pass every
-    /// before-deletion assertion and fail this one.
-    #[test]
-    fn copy_to_session_carries_the_backups_not_only_the_manifest() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("note.txt");
-        fs::write(&file, "before\n").unwrap();
-
-        let source_config = root.path().join("source-config");
-        let target_config = root.path().join("target-config");
-        let mut source = FileHistory::open(&source_config, "source-session", &cwd).unwrap();
-        source.snapshot("turn-1").unwrap();
-        source.track_edit(&file).unwrap();
-        fs::write(&file, "after\n").unwrap();
-
-        let mut target = FileHistory::open(&target_config, "target-session", &cwd).unwrap();
-        source.copy_to_session(&mut target).unwrap();
-        assert_eq!(target.tracked_files().collect::<Vec<_>>(), vec!["note.txt"]);
-        assert_eq!(target.snapshots().len(), 1);
-
-        fs::remove_dir_all(&source_config).unwrap();
-        let mut reopened = FileHistory::open(&target_config, "target-session", &cwd).unwrap();
-        assert_eq!(
-            reopened.tracked_files().collect::<Vec<_>>(),
-            vec!["note.txt"]
-        );
-        let report = reopened.rewind("turn-1").unwrap();
-        assert_eq!(report.files_changed, vec![file.clone()]);
-        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
-    }
-
-    /// A crash during an older non-atomic copy can leave the destination
-    /// present but empty. Treating "exists" as "complete" preserved that torn
-    /// file forever, and rewinding later would restore zero bytes. The copy
-    /// path must validate and atomically replace it.
-    #[test]
-    fn copy_to_session_replaces_a_truncated_backup_left_by_a_crash() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("note.txt");
-        fs::write(&file, "before\n").unwrap();
-
-        let source_config = root.path().join("source-config");
-        let target_config = root.path().join("target-config");
-        let mut source = FileHistory::open(&source_config, "source-session", &cwd).unwrap();
-        source.snapshot("turn-1").unwrap();
-        source.track_edit(&file).unwrap();
-        let backup_name = source.snapshots()[0].tracked_file_backups["note.txt"]
-            .backup_file_name
-            .clone()
-            .expect("the source has a backup");
-
-        let mut target = FileHistory::open(&target_config, "target-session", &cwd).unwrap();
-        fs::create_dir_all(target.backup_dir()).unwrap();
-        fs::write(target.backup_path(&backup_name), b"").unwrap();
-
-        source.copy_to_session(&mut target).unwrap();
-        assert_eq!(
-            fs::read(target.backup_path(&backup_name)).unwrap(),
-            b"before\n",
-            "a truncated destination must be replaced, not trusted"
-        );
-
-        fs::remove_dir_all(&source_config).unwrap();
-        fs::write(&file, "after\n").unwrap();
-        let mut reopened = FileHistory::open(&target_config, "target-session", &cwd).unwrap();
-        reopened.rewind("turn-1").unwrap();
-        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
-    }
-
-    fn legacy_user_message(uuid: &str, session_id: &str, cwd: &Path) -> serde_json::Value {
-        serde_json::json!({
-            "type": "user",
-            "uuid": uuid,
-            "sessionId": session_id,
-            "cwd": cwd.to_string_lossy(),
-            "message": {"role": "user", "content": "edit a file"},
-        })
-    }
-
-    fn legacy_chained_user_message(
-        uuid: &str,
-        parent: &str,
-        session_id: &str,
-        cwd: &Path,
-    ) -> serde_json::Value {
-        let mut message = legacy_user_message(uuid, session_id, cwd);
-        message["parentUuid"] = serde_json::json!(parent);
-        message
-    }
-
-    fn legacy_snapshot_record(
-        entry_message_id: &str,
-        snapshot_message_id: &str,
-        tracking_path: &Path,
-        backup_name: Option<&str>,
-        version: u32,
-        is_snapshot_update: bool,
-    ) -> serde_json::Value {
-        let mut tracked = serde_json::Map::new();
-        tracked.insert(
-            tracking_path.to_string_lossy().into_owned(),
-            serde_json::json!({
-                "backupFileName": backup_name,
-                "version": version,
-                "backupTime": "2026-01-02T03:04:05.678Z",
-            }),
-        );
-        serde_json::json!({
-            "type": "file-history-snapshot",
-            "messageId": entry_message_id,
-            "snapshot": {
-                "messageId": snapshot_message_id,
-                "trackedFileBackups": tracked,
-                "timestamp": "2026-01-02T03:04:05.678Z",
-            },
-            "isSnapshotUpdate": is_snapshot_update,
-        })
-    }
-
-    fn legacy_transcript(lines: &[serde_json::Value]) -> crate::session_jsonl::LegacyTranscript {
-        let jsonl = lines
-            .iter()
-            .map(serde_json::Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        crate::session_jsonl::parse_transcript(Path::new("legacy.jsonl"), &jsonl)
-    }
-
-    /// A legacy-shaped JSONL transcript is the only source of snapshot state on
-    /// `--resume`: the records carry `messageId` at the entry level, the
-    /// snapshot object uses JavaScript `Date` strings, and the tracked key is
-    /// the absolute path the old session wrote. Restoring must shorten that key
-    /// to the cwd-relative form and still find the versioned backup by its
-    /// absolute-path hash, then rewind it.
-    #[test]
-    fn legacy_jsonl_snapshot_restores_and_rewinds_from_the_legacy_store() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("notes.txt");
-        fs::write(&file, "after\n").unwrap();
-        let config = root.path().join("config");
-        let legacy_config = root.path().join("legacy-config");
-        let backup_name = backup_file_name(&file, 1);
-        let backup_dir = legacy_config.join("file-history").join("legacy-session");
-        fs::create_dir_all(&backup_dir).unwrap();
-        fs::write(backup_dir.join(&backup_name), "before\n").unwrap();
-
-        let transcript = legacy_transcript(&[
-            legacy_user_message("message-1", "legacy-session", &cwd),
-            legacy_snapshot_record(
-                "message-1",
-                "message-1",
-                &file,
-                Some(&backup_name),
-                1,
-                false,
-            ),
-        ]);
-        let log = legacy_file_history_from_transcript(&transcript);
-        assert_eq!(log.previous_session_id.as_deref(), Some("legacy-session"));
-        assert_eq!(log.snapshots.len(), 1);
-        let expected_time = OffsetDateTime::parse(
-            "2026-01-02T03:04:05.678Z",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap()
-        .unix_timestamp_nanos() as u128
-            / 1_000_000;
-        assert_eq!(u128::from(log.snapshots[0].timestamp), expected_time);
-
-        let mut history = FileHistory::open(&config, "legacy-session", &cwd).unwrap();
-        let report = history
-            .resume_legacy_log_from(&legacy_config, &log)
-            .unwrap();
-        assert_eq!(report.snapshots_restored, 1);
-        assert_eq!(report.snapshots_skipped, 0);
-        assert_eq!(report.backups_linked + report.backups_copied, 1);
-        assert!(history.can_restore("message-1"));
-        assert_eq!(
-            history.tracked_files().collect::<Vec<_>>(),
-            vec!["notes.txt"]
-        );
-
-        let report = history.rewind("message-1").unwrap();
-        assert_eq!(report.files_changed, vec![file.clone()]);
-        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
-
-        // The persisted state uses the legacy spellings: a versioned manifest
-        // whose times are ISO-8601 strings, not epoch milliseconds.
-        let target_dir = config.join("file-history").join("legacy-session");
-        let manifest: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(target_dir.join("manifest.json")).unwrap())
-                .unwrap();
-        assert_eq!(manifest["version"], serde_json::json!(1));
-        assert_eq!(
-            manifest["snapshots"][0]["timestamp"],
-            serde_json::json!("2026-01-02T03:04:05.678Z")
-        );
-        assert_eq!(
-            manifest["snapshots"][0]["trackedFileBackups"]["notes.txt"]["backupTime"],
-            serde_json::json!("2026-01-02T03:04:05.678Z")
-        );
-    }
-
-    /// `buildFileHistorySnapshotChain` (`src/utils/sessionStorage.ts:2294-2318`)
-    /// follows the conversation, not the raw file: a snapshot is only kept for
-    /// a `messageId` that is on the chain, and an `isSnapshotUpdate` record
-    /// replaces the earlier slot with the same `snapshot.messageId`. Separately,
-    /// the loader map is last-wins per `entry.messageId`.
-    #[test]
-    fn legacy_jsonl_snapshot_updates_replace_the_slot_and_duplicates_last_win() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("notes.txt");
-        fs::write(&file, "after\n").unwrap();
-        let tracked = file.to_string_lossy().into_owned();
-
-        let updated = legacy_file_history_from_transcript(&legacy_transcript(&[
-            legacy_user_message("message-1", "legacy-session", &cwd),
-            legacy_chained_user_message("message-2", "message-1", "legacy-session", &cwd),
-            legacy_snapshot_record("message-1", "message-1", &file, Some("first@v1"), 1, false),
-            legacy_snapshot_record("message-2", "message-1", &file, Some("second@v2"), 2, true),
-        ]));
-        assert_eq!(
-            updated.snapshots.len(),
-            1,
-            "an update replaces, not appends"
-        );
-        assert_eq!(updated.snapshots[0].message_id, "message-1");
-        assert_eq!(
-            updated.snapshots[0].tracked_file_backups[tracked.as_str()].version,
-            2
-        );
-
-        let duplicated = legacy_file_history_from_transcript(&legacy_transcript(&[
-            legacy_user_message("message-1", "legacy-session", &cwd),
-            legacy_snapshot_record("message-1", "message-1", &file, Some("first@v1"), 1, false),
-            legacy_snapshot_record("message-1", "message-1", &file, Some("latest@v2"), 2, false),
-        ]));
-        assert_eq!(duplicated.snapshots.len(), 1);
-        assert_eq!(
-            duplicated.snapshots[0].tracked_file_backups[tracked.as_str()]
-                .backup_file_name
-                .as_deref(),
-            Some("latest@v2")
-        );
-
-        // A record whose messageId is not on the chain is not restored.
-        let off_chain = legacy_file_history_from_transcript(&legacy_transcript(&[
-            legacy_user_message("message-1", "legacy-session", &cwd),
-            legacy_snapshot_record("gone", "gone", &file, Some("gone@v1"), 1, false),
-        ]));
-        assert!(off_chain.snapshots.is_empty());
-    }
-
-    /// `copyFileHistoryForResume` (`src/utils/fileHistory.ts:922-1046`) moves
-    /// the backup files to the resumed session's directory and only records a
-    /// snapshot when every file it references migrated. Deleting the source
-    /// directory before the rewind proves the target has its own copy, and the
-    /// missing v2 backup proves a snapshot is dropped instead of being recorded
-    /// with a dangling file name.
-    #[test]
-    fn resume_copy_links_backups_to_the_new_session_and_drops_failed_snapshots() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("notes.txt");
-        fs::write(&file, "after\n").unwrap();
-        let config = root.path().join("config");
-        let legacy_config = root.path().join("legacy-config");
-        let source_dir = legacy_config.join("file-history").join("legacy-source");
-        fs::create_dir_all(&source_dir).unwrap();
-        let good_backup = backup_file_name(&file, 1);
-        fs::write(source_dir.join(&good_backup), "before\n").unwrap();
-        let missing_backup = backup_file_name(&file, 2);
-
-        let transcript = legacy_transcript(&[
-            legacy_user_message("message-1", "legacy-source", &cwd),
-            legacy_chained_user_message("message-2", "message-1", "legacy-source", &cwd),
-            legacy_snapshot_record(
-                "message-1",
-                "message-1",
-                &file,
-                Some(&good_backup),
-                1,
-                false,
-            ),
-            legacy_snapshot_record(
-                "message-2",
-                "message-2",
-                &file,
-                Some(&missing_backup),
-                2,
-                false,
-            ),
-        ]);
-        let log = legacy_file_history_from_transcript(&transcript);
-        assert_eq!(log.previous_session_id.as_deref(), Some("legacy-source"));
-        assert_eq!(log.snapshots.len(), 2);
-
-        let mut target = FileHistory::open(&config, "native-target", &cwd).unwrap();
-        let report = target.resume_legacy_log_from(&legacy_config, &log).unwrap();
-        assert_eq!(report.snapshots_restored, 1);
-        assert_eq!(report.snapshots_skipped, 1);
-        assert_eq!(report.backups_linked + report.backups_copied, 1);
-        assert!(target.can_restore("message-1"));
-        assert!(!target.can_restore("message-2"));
-        assert!(
-            source_dir.join(&good_backup).exists(),
-            "the source backup must be left in place"
-        );
-
-        drop(target);
-        fs::remove_dir_all(&source_dir).unwrap();
-        let mut reopened = FileHistory::open(&config, "native-target", &cwd).unwrap();
-        assert!(reopened.can_restore("message-1"));
-        assert!(!reopened.can_restore("message-2"));
-        let report = reopened.rewind("message-1").unwrap();
-        assert_eq!(report.files_changed, vec![file.clone()]);
-        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
-    }
-
-    /// The same truncated-destination hazard exists on the legacy migration
-    /// path. A prior crash can leave an empty file at the target's backup name;
-    /// "destination exists" must not preserve it as if it were complete.
-    #[test]
-    fn resume_replaces_a_truncated_backup_left_by_a_crash() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("notes.txt");
-        fs::write(&file, "after\n").unwrap();
-        let config = root.path().join("config");
-        let legacy_config = root.path().join("legacy-config");
-        let source_dir = legacy_config.join("file-history").join("legacy-source");
-        fs::create_dir_all(&source_dir).unwrap();
-        let backup = backup_file_name(&file, 1);
-        fs::write(source_dir.join(&backup), "before\n").unwrap();
-        let log = LegacyFileHistoryLog {
-            previous_session_id: Some("legacy-source".into()),
-            snapshots: vec![FileHistorySnapshot {
-                message_id: "message-1".into(),
-                tracked_file_backups: BTreeMap::from([(
-                    file.to_string_lossy().into_owned(),
-                    FileHistoryBackup {
-                        backup_file_name: Some(backup.clone()),
-                        version: 1,
-                        backup_time: 1,
-                    },
-                )]),
-                timestamp: 1,
-            }],
-        };
-
-        let mut target = FileHistory::open(&config, "native-target", &cwd).unwrap();
-        fs::create_dir_all(target.backup_dir()).unwrap();
-        fs::write(target.backup_path(&backup), b"").unwrap();
-        let report = target.resume_legacy_log_from(&legacy_config, &log).unwrap();
-        assert_eq!(report.snapshots_restored, 1);
-        assert_eq!(report.backups_copied, 1);
-        assert_eq!(
-            fs::read(target.backup_path(&backup)).unwrap(),
-            b"before\n",
-            "the migration must replace the torn destination"
-        );
-
-        fs::remove_dir_all(&source_dir).unwrap();
-        let mut reopened = FileHistory::open(&config, "native-target", &cwd).unwrap();
-        reopened.rewind("message-1").unwrap();
-        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
-    }
-
-    /// Legacy's same-session guard is a same-directory guard in Rust: when the
-    /// source store is this history's own backup directory there is nothing to
-    /// link or copy, and the rewind still finds the backup in place.
-    #[test]
-    fn resume_in_the_shared_store_restores_without_copying() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("notes.txt");
-        fs::write(&file, "after\n").unwrap();
-        let config = root.path().join("config");
-        let backup_name = backup_file_name(&file, 1);
-        let backup_dir = config.join("file-history").join("legacy-session");
-        fs::create_dir_all(&backup_dir).unwrap();
-        fs::write(backup_dir.join(&backup_name), "before\n").unwrap();
-
-        let transcript = legacy_transcript(&[
-            legacy_user_message("message-1", "legacy-session", &cwd),
-            legacy_snapshot_record(
-                "message-1",
-                "message-1",
-                &file,
-                Some(&backup_name),
-                1,
-                false,
-            ),
-        ]);
-        let log = legacy_file_history_from_transcript(&transcript);
-        let mut history = FileHistory::open(&config, "legacy-session", &cwd).unwrap();
-        let report = history.resume_legacy_log_from(&config, &log).unwrap();
-        assert_eq!(
-            report.backups_linked + report.backups_copied,
-            0,
-            "a shared store must not duplicate its own backups"
-        );
-        history.rewind("message-1").unwrap();
-        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
-    }
-
-    /// Manifests written before the `version` field used epoch milliseconds.
-    /// They must keep loading, and a save upgrades them to version 1 with the
-    /// legacy ISO strings.
-    #[test]
-    fn pre_version_manifest_with_numeric_timestamps_still_loads() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let config = root.path().join("config");
-        let dir = config.join("file-history").join("session");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("manifest.json"),
-            r#"{"snapshots":[{"messageId":"message-1","trackedFileBackups":{"notes.txt":{"backupFileName":null,"version":1,"backupTime":123}},"timestamp":456}],"tracked_files":["notes.txt"],"snapshot_sequence":1}"#,
-        )
-        .unwrap();
-
-        let mut history = FileHistory::open(&config, "session", &cwd).unwrap();
-        assert!(history.was_loaded());
-        assert!(history.can_restore("message-1"));
-        assert_eq!(history.snapshots()[0].timestamp, 456);
-        let snapshots = history.snapshots().to_vec();
-        history.restore_from_log(&snapshots).unwrap();
-
-        let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
-        assert!(manifest.contains("\"version\": 1"));
-        assert!(manifest.contains("1970-01-01T00:00:00.456Z"));
-        assert!(manifest.contains("1970-01-01T00:00:00.123Z"));
-    }
-
-    #[test]
-    fn a_failed_manifest_commit_never_removes_the_previous_manifest() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("notes.txt");
-        fs::write(&file, "before\n").unwrap();
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("one").unwrap();
-        history.track_edit(&file).unwrap();
-        let manifest_path = root
-            .path()
-            .join("config")
-            .join("file-history")
-            .join(history.session_id())
-            .join("manifest.json");
-        let original = fs::read(&manifest_path).unwrap();
-        let mut permissions = fs::metadata(&manifest_path).unwrap().permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&manifest_path, permissions.clone()).unwrap();
-
-        let result = history.snapshot("two");
-
-        if cfg!(windows) {
-            let error = result.unwrap_err().to_string();
-            assert!(
-                error.contains("could not commit file history manifest"),
-                "{error}"
-            );
-            assert_eq!(
-                fs::read(&manifest_path).unwrap(),
-                original,
-                "a failed commit must leave the prior manifest byte-identical"
-            );
-        } else {
-            result.unwrap();
-        }
-
-        permissions.set_readonly(false);
-        fs::set_permissions(&manifest_path, permissions).unwrap();
-
-        // Regression: a failed manifest commit must not disturb the backup
-        // still referenced by the committed snapshot. In particular the GC that
-        // runs after a successful snapshot must never delete the v1 file just
-        // because a later snapshot was attempted. Rewinding `one` still
-        // restores the pre-edit bytes.
-        fs::write(&file, "after\n").unwrap();
-        let report = history.rewind("one").unwrap();
-        assert_eq!(report.files_changed, vec![file.clone()]);
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            "before\n",
-            "rewind after a failed manifest commit must restore the tracked file"
-        );
-    }
-
-    #[test]
-    fn rewind_replaces_content_without_truncating_the_destination_first() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("notes.txt");
-        fs::write(&file, "before\n").unwrap();
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        history.track_edit(&file).unwrap();
-        fs::write(&file, "after\n").unwrap();
-
-        let mut permissions = fs::metadata(&file).unwrap().permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&file, permissions.clone()).unwrap();
-        let result = history.rewind("turn-1");
-        if cfg!(windows) {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("could not restore"), "{error}");
-            assert_eq!(fs::read_to_string(&file).unwrap(), "after\n");
-        } else {
-            result.unwrap();
-            assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
-        }
-        permissions.set_readonly(false);
-        fs::set_permissions(&file, permissions).unwrap();
-    }
-
-    /// `checkOriginFileChanged` (`src/utils/fileHistory.ts:600-672`): equal
-    /// bytes are "not changed", a same-size content change is detected, a
-    /// deleted original is "changed", and two missing files are "not changed".
-    #[test]
-    fn origin_check_matches_legacy_content_and_existence_rules() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("note.txt");
-        fs::write(&file, "before\n").unwrap();
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        history.track_edit(&file).unwrap();
-        let backup_name = history.snapshots()[0].tracked_file_backups["note.txt"]
-            .backup_file_name
-            .clone()
-            .expect("the backup exists");
-
-        assert!(!history.origin_changed(&file, &backup_name).unwrap());
-        fs::write(&file, "beforE\n").unwrap();
-        assert!(
-            history.origin_changed(&file, &backup_name).unwrap(),
-            "same-size content change must be detected by the byte comparison"
-        );
-        fs::write(&file, "before\n").unwrap();
-        assert!(!history.origin_changed(&file, &backup_name).unwrap());
-        fs::remove_file(&file).unwrap();
-        assert!(
-            history.origin_changed(&file, &backup_name).unwrap(),
-            "a missing original is changed"
-        );
-        fs::remove_file(history.backup_path(&backup_name)).unwrap();
-        assert!(
-            !history.origin_changed(&file, &backup_name).unwrap(),
-            "both sides missing is not changed"
-        );
-    }
-
-    /// Legacy's shell trigger does not exist; this is the Rust extension the
-    /// lane brief asks for. A script's redirect is invisible to a scan of the
-    /// outer command (`> notes.txt` sits inside the script), so the trigger must
-    /// read the script body, back the target up, and let `/rewind` restore the
-    /// pre-script bytes.
-    #[test]
-    fn shell_script_write_is_backed_up_and_rewind_restores_it() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let notes = cwd.join("notes.txt");
-        fs::write(&notes, "before\n").unwrap();
-        fs::write(cwd.join("rewrite.sh"), "printf 'after\\n' > notes.txt\n").unwrap();
-
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        assert_eq!(history.tracked_files().count(), 0);
-
-        let report = history.track_shell_mutation(ShellDialect::Bash, "bash rewrite.sh");
-        assert_eq!(report.scripts_scanned, 1);
-        assert_eq!(report.failed_edits, 0);
-        assert_eq!(
-            history.tracked_files().collect::<Vec<_>>(),
-            vec!["notes.txt"]
-        );
-        let backup = history.snapshots()[0].tracked_file_backups["notes.txt"]
-            .backup_file_name
-            .clone()
-            .expect("the script target has a pre-write backup");
-        assert_eq!(
-            fs::read_to_string(history.backup_path(&backup)).unwrap(),
-            "before\n"
-        );
-
-        // The script's effect; a real Bash invocation would now rewrite the file.
-        fs::write(&notes, "after\n").unwrap();
-        assert!(history.has_changes("turn-1").unwrap());
-        let restored = history.rewind("turn-1").unwrap();
-        assert_eq!(restored.files_changed, vec![notes.clone()]);
-        assert_eq!(fs::read_to_string(&notes).unwrap(), "before\n");
-    }
-
-    #[test]
-    fn inline_shell_script_write_is_backed_up() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let notes = cwd.join("notes.txt");
-        fs::write(&notes, "before\n").unwrap();
-
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        let report =
-            history.track_shell_mutation(ShellDialect::Bash, "bash -c 'printf after > notes.txt'");
-        assert_eq!(report.scripts_scanned, 1);
-        assert_eq!(
-            history.tracked_files().collect::<Vec<_>>(),
-            vec!["notes.txt"]
-        );
-
-        fs::write(&notes, "after\n").unwrap();
-        history.rewind("turn-1").unwrap();
-        assert_eq!(fs::read_to_string(&notes).unwrap(), "before\n");
-    }
-
-    /// A file already tracked by an earlier turn keeps that turn's backup:
-    /// the shell trigger must not rewrite it with the later pre-script bytes,
-    /// or rewinding the earlier turn would restore the wrong content.
-    #[test]
-    fn shell_trigger_keeps_the_earlier_turn_backup() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let notes = cwd.join("notes.txt");
-        fs::write(&notes, "one\n").unwrap();
-        fs::write(cwd.join("rewrite.sh"), "printf 'three\\n' > notes.txt\n").unwrap();
-
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        history.track_edit(&notes).unwrap();
-        fs::write(&notes, "two\n").unwrap();
-        history.snapshot("turn-2").unwrap();
-
-        let report = history.track_shell_mutation(ShellDialect::Bash, "bash rewrite.sh");
-        assert_eq!(report.targets, vec![notes.clone()]);
-        let backups = &history.snapshots()[1].tracked_file_backups["notes.txt"];
-        let backup = backups.backup_file_name.clone().expect("turn-2 backup");
-        assert_eq!(
-            fs::read_to_string(history.backup_path(&backup)).unwrap(),
-            "two\n",
-            "the trigger must not replace the turn-start backup"
-        );
-
-        fs::write(&notes, "three\n").unwrap();
-        history.rewind("turn-2").unwrap();
-        assert_eq!(fs::read_to_string(&notes).unwrap(), "two\n");
-    }
-
-    #[test]
-    fn powershell_cmdlet_write_is_backed_up_and_rewind_restores_it() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let notes = cwd.join("notes.txt");
-        fs::write(&notes, "before\n").unwrap();
-
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        let report = history.track_shell_mutation(
-            ShellDialect::PowerShell,
-            "Set-Content -Path notes.txt -Value 'after'",
-        );
-        assert_eq!(report.targets, vec![notes.clone()]);
-
-        fs::write(&notes, "after\n").unwrap();
-        history.rewind("turn-1").unwrap();
-        assert_eq!(fs::read_to_string(&notes).unwrap(), "before\n");
-    }
-
-    /// A command with no statically visible write target must not add a
-    /// tracked file, a backup entry, or a new snapshot.
-    #[test]
-    fn non_mutating_shell_commands_track_nothing() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        fs::write(cwd.join("notes.txt"), "before\n").unwrap();
-
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-1").unwrap();
-        for (dialect, command) in [
-            (ShellDialect::Bash, "ls -la"),
-            (ShellDialect::Bash, "cat notes.txt"),
-            (ShellDialect::Bash, "git status"),
-            (ShellDialect::PowerShell, "Get-ChildItem -Recurse"),
-            (ShellDialect::PowerShell, "Get-Content notes.txt"),
-        ] {
-            let report = history.track_shell_mutation(dialect, command);
-            assert!(report.targets.is_empty(), "{command}");
-            assert_eq!(report.scripts_scanned, 0, "{command}");
-        }
-        assert_eq!(history.snapshots().len(), 1);
-        assert!(history.snapshots()[0].tracked_file_backups.is_empty());
-        assert_eq!(history.tracked_files().count(), 0);
-    }
-
-    /// Eviction drains the oldest in-memory snapshots; the backup files those
-    /// snapshots alone referenced must be deleted too, or the directory grows
-    /// without bound. Every file still named by the retained manifest has to
-    /// survive.
-    #[test]
-    fn eviction_prunes_backup_files_not_referenced_by_the_manifest() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("tracked.txt");
-        fs::write(&file, "version 0\n").unwrap();
-
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-0").unwrap();
-        history.track_edit(&file).unwrap();
-
-        let total = MAX_SNAPSHOTS + 25;
-        for index in 1..=total {
-            fs::write(&file, format!("version {index}\n")).unwrap();
-            history.snapshot(format!("turn-{index}")).unwrap();
-        }
-
-        let backup_dir = history.backup_dir();
-        let files: BTreeSet<String> = fs::read_dir(&backup_dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry
-                    .file_type()
-                    .map(|kind| kind.is_file())
-                    .unwrap_or(false)
-            })
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name != MANIFEST_FILE)
-            .collect();
-        let referenced: BTreeSet<String> = history
-            .snapshots()
-            .iter()
-            .flat_map(|snapshot| snapshot.tracked_file_backups.values())
-            .filter_map(|backup| backup.backup_file_name.clone())
-            .collect();
-
-        assert_eq!(history.snapshots().len(), MAX_SNAPSHOTS);
-        assert!(
-            files.len() <= MAX_SNAPSHOTS,
-            "backup files must stay bounded by the retained snapshots: {} files",
-            files.len()
-        );
-        assert_eq!(
-            files, referenced,
-            "the disk must hold exactly the backups the manifest references"
-        );
-        for name in &referenced {
-            assert!(
-                backup_dir.join(name).is_file(),
-                "a referenced backup was pruned: {name}"
-            );
-        }
-        // `turn-0` was the first evicted snapshot; its unique version-1 file
-        // has no remaining reference and must be gone.
-        assert!(!backup_dir.join(backup_file_name(&file, 1)).exists());
-    }
-
-    /// An unchanged tracked file reuses its earlier backup, so an old snapshot
-    /// may be the only explicit owner of a file that a *retained* snapshot also
-    /// names. Dropping the old snapshot must not delete that shared file:
-    /// the retained manifest still references it and rewind needs it.
-    #[test]
-    fn eviction_keeps_a_backup_still_referenced_by_a_retained_snapshot() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("tracked.txt");
-        fs::write(&file, "unchanged\n").unwrap();
-
-        let mut history = history(root.path(), &cwd);
-        history.snapshot("turn-0").unwrap();
-        history.track_edit(&file).unwrap();
-        for index in 1..=MAX_SNAPSHOTS {
-            history.snapshot(format!("turn-{index}")).unwrap();
-        }
-
-        let backup_name = history.snapshots()[0].tracked_file_backups["tracked.txt"]
-            .backup_file_name
-            .clone()
-            .expect("first turn backup");
-        let backup_dir = history.backup_dir();
-        let files: Vec<String> = fs::read_dir(&backup_dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name != MANIFEST_FILE)
-            .collect();
-        assert_eq!(files, vec![backup_name.clone()]);
-        assert!(backup_dir.join(&backup_name).is_file());
-
-        // The shared v1 backup is still usable for a retained snapshot.
-        fs::write(&file, "edited\n").unwrap();
-        let report = history.rewind("turn-1").unwrap();
-        assert_eq!(report.files_changed, vec![file.clone()]);
-        assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged\n");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

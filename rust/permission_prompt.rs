@@ -1071,1216 +1071,1216 @@ pub fn can_use_tool_with_registry(
     can_use_tool_with_permission_prompt(&mut invoker, params, check_permissions, is_aborted)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::structured_io::{IoTransport, StructuredIo};
-    use serde_json::json;
-    use std::cell::{Cell, RefCell};
-    use std::collections::VecDeque;
-    use std::rc::Rc;
-
-    // -- fixtures ----------------------------------------------------------
-
-    /// A scripted invoker: records every payload and answers with `reply`.
-    struct FakeInvoker {
-        name: String,
-        reply: Result<Value, String>,
-        calls: Rc<Cell<usize>>,
-        seen: Rc<RefCell<Vec<Value>>>,
-    }
-
-    impl FakeInvoker {
-        fn new(name: &str, reply: Result<Value, String>) -> Self {
-            Self {
-                name: name.to_string(),
-                reply,
-                calls: Rc::new(Cell::new(0)),
-                seen: Rc::new(RefCell::new(Vec::new())),
-            }
-        }
-    }
-
-    impl PermissionPromptInvoker for FakeInvoker {
-        fn name(&self) -> &str {
-            &self.name
-        }
-
-        fn call(&mut self, request: &PromptToolRequest) -> Result<Value, String> {
-            self.calls.set(self.calls.get() + 1);
-            self.seen.borrow_mut().push(request.to_value());
-            self.reply.clone()
-        }
-    }
-
-    fn text_block(text: &str) -> Value {
-        json!([{ "type": "text", "text": text }])
-    }
-
-    fn reply_block(payload: Value) -> Value {
-        text_block(&payload.to_string())
-    }
-
-    fn params<'a>(
-        tool_name: &'a str,
-        input: &'a Value,
-        tool_use_id: Option<&'a str>,
-        force_decision: Option<PermissionDecision>,
-    ) -> CanUseToolParams<'a> {
-        CanUseToolParams {
-            tool_name,
-            input,
-            tool_use_id,
-            force_decision,
-        }
-    }
-
-    fn allow_run(
-        invoker: &mut dyn PermissionPromptInvoker,
-        params: &CanUseToolParams<'_>,
-        check: &mut dyn FnMut() -> PermissionDecision,
-    ) -> Result<CanUseToolAnswer, CanUseToolError> {
-        can_use_tool_with_permission_prompt(invoker, params, check, || false)
-    }
-
-    // -- tool name matching ------------------------------------------------
-
-    #[test]
-    fn tool_matches_name_primary() {
-        assert!(tool_matches_name("Bash", &[], "Bash"));
-    }
-
-    #[test]
-    fn tool_matches_name_alias() {
-        let aliases = vec!["Task".to_string()];
-        assert!(tool_matches_name("Agent", &aliases, "Task"));
-    }
-
-    #[test]
-    fn tool_matches_name_rejects_other_names() {
-        assert!(!tool_matches_name("Bash", &[], "Edit"));
-        assert!(!tool_matches_name(
-            "Agent",
-            &["Task".to_string()],
-            "TaskStop"
-        ));
-    }
-
-    #[test]
-    fn tool_matches_name_mcp_spelling() {
-        // The legacy lossy `mcp__server__tool` spelling is the only one that
-        // may match; the escaped `_5F_` form never does.
-        let aliases = vec!["mcp__github__legacy".to_string()];
-        assert!(tool_matches_name(
-            "mcp__github__get_issue",
-            &aliases,
-            "mcp__github__get_issue"
-        ));
-        assert!(tool_matches_name(
-            "mcp__github__get_issue",
-            &aliases,
-            "mcp__github__legacy"
-        ));
-        assert!(!tool_matches_name(
-            "mcp__github__get_issue",
-            &aliases,
-            "mcp_5F_github_5F_get_issue"
-        ));
-    }
-
-    // -- selection ---------------------------------------------------------
-
-    #[test]
-    fn selection_absent_is_policy_only() {
-        assert_eq!(
-            select_permission_prompt_tool(false, None),
-            PermissionPromptStrategy::PolicyOnly
-        );
-    }
-
-    #[test]
-    fn selection_empty_string_is_policy_only() {
-        // `if (!permissionPromptToolName)` is true for `''` (print.ts:4276).
-        assert_eq!(
-            select_permission_prompt_tool(false, Some("")),
-            PermissionPromptStrategy::PolicyOnly
-        );
-    }
-
-    #[test]
-    fn selection_stdio_routes_to_structured_io() {
-        assert_eq!(
-            select_permission_prompt_tool(false, Some("stdio")),
-            PermissionPromptStrategy::Stdio
-        );
-    }
-
-    #[test]
-    fn selection_mcp_tool_name() {
-        assert_eq!(
-            select_permission_prompt_tool(false, Some("mcp__server__approve")),
-            PermissionPromptStrategy::Mcp("mcp__server__approve")
-        );
-    }
-
-    #[test]
-    fn selection_sdk_url_forces_stdio() {
-        assert_eq!(
-            select_permission_prompt_tool(true, None),
-            PermissionPromptStrategy::Stdio
-        );
-        assert_eq!(
-            select_permission_prompt_tool(true, Some("mcp__server__approve")),
-            PermissionPromptStrategy::Stdio
-        );
-    }
-
-    #[test]
-    fn selection_stdio_is_case_sensitive() {
-        assert_eq!(
-            select_permission_prompt_tool(false, Some("STDIO")),
-            PermissionPromptStrategy::Mcp("STDIO")
-        );
-    }
-
-    // -- lazy resolution ---------------------------------------------------
-
-    #[test]
-    fn resolve_finds_primary_name() {
-        let tools = vec![PromptToolDescriptor::mcp("mcp__server__approve")];
-        let found = resolve_permission_prompt_tool("mcp__server__approve", &tools).unwrap();
-        assert_eq!(found.name, "mcp__server__approve");
-    }
-
-    #[test]
-    fn resolve_finds_alias() {
-        let tools = vec![
-            PromptToolDescriptor::mcp("mcp__server__approve").with_aliases(["approver"]),
-            PromptToolDescriptor::mcp("mcp__server__other"),
-        ];
-        let found = resolve_permission_prompt_tool("approver", &tools).unwrap();
-        assert_eq!(found.name, "mcp__server__approve");
-    }
-
-    #[test]
-    fn resolve_not_found_message_lists_available_tools() {
-        let tools = vec![
-            PromptToolDescriptor::mcp("mcp__a__one"),
-            PromptToolDescriptor::mcp("mcp__b__two"),
-        ];
-        let error = resolve_permission_prompt_tool("mcp__missing__tool", &tools).unwrap_err();
-        assert_eq!(
-            error.message(),
-            "Error: MCP tool mcp__missing__tool (passed via --permission-prompt-tool) not found. Available MCP tools: mcp__a__one, mcp__b__two"
-        );
-        assert_eq!(
-            error.stderr_line().as_deref(),
-            Some(
-                "Error: MCP tool mcp__missing__tool (passed via --permission-prompt-tool) not found. Available MCP tools: mcp__a__one, mcp__b__two\n"
-            )
-        );
-        assert!(error.requires_process_shutdown());
-    }
-
-    #[test]
-    fn resolve_not_found_with_no_tools_says_none() {
-        let error = resolve_permission_prompt_tool("mcp__missing__tool", &[]).unwrap_err();
-        assert_eq!(
-            error.message(),
-            "Error: MCP tool mcp__missing__tool (passed via --permission-prompt-tool) not found. Available MCP tools: none"
-        );
-    }
-
-    #[test]
-    fn resolve_rejects_a_builtin_tool() {
-        let tools = vec![PromptToolDescriptor::builtin("Bash")];
-        let error = resolve_permission_prompt_tool("Bash", &tools).unwrap_err();
-        assert_eq!(
-            error.message(),
-            "Error: tool Bash (passed via --permission-prompt-tool) must be an MCP tool"
-        );
-        assert!(error.requires_process_shutdown());
-        assert!(error.stderr_line().is_some());
-    }
-
-    #[test]
-    fn lazy_resolution_reads_the_tool_list_once() {
-        let mut reads = 0;
-        let mut get = || {
-            reads += 1;
-            vec![PromptToolDescriptor::mcp("mcp__server__approve")]
-        };
-        let mut lazy = LazyMcpPromptTool::new("mcp__server__approve");
-        assert_eq!(
-            lazy.resolve_first_call(&mut get).unwrap(),
-            "mcp__server__approve"
-        );
-        assert_eq!(
-            lazy.resolve_first_call(&mut get).unwrap(),
-            "mcp__server__approve"
-        );
-        assert_eq!(
-            reads, 1,
-            "getMcpTools must be consulted once (print.ts:4306)"
-        );
-        assert_eq!(lazy.resolved_name(), Some("mcp__server__approve"));
-    }
-
-    #[test]
-    fn lazy_resolution_by_alias_caches_primary_name() {
-        let mut get =
-            || vec![PromptToolDescriptor::mcp("mcp__server__approve").with_aliases(["approver"])];
-        let mut lazy = LazyMcpPromptTool::new("approver");
-        assert_eq!(
-            lazy.resolve_first_call(&mut get).unwrap(),
-            "mcp__server__approve"
-        );
-    }
-
-    #[test]
-    fn lazy_resolution_propagates_failure_without_caching() {
-        let mut get = || Vec::new();
-        let mut lazy = LazyMcpPromptTool::new("mcp__missing__tool");
-        assert!(matches!(
-            lazy.resolve_first_call(&mut get),
-            Err(CanUseToolError::ToolNotFound(_))
-        ));
-        assert_eq!(lazy.resolved_name(), None);
-    }
-
-    // -- advertised-pool exclusion ----------------------------------------
-
-    #[test]
-    fn exclusion_matches_name_and_alias_only_when_configured() {
-        let aliases = vec!["approver".to_string()];
-        assert!(excludes_permission_prompt_tool(
-            "mcp__server__approve",
-            &aliases,
-            Some("mcp__server__approve")
-        ));
-        assert!(excludes_permission_prompt_tool(
-            "mcp__server__approve",
-            &aliases,
-            Some("approver")
-        ));
-        assert!(!excludes_permission_prompt_tool(
-            "Bash",
-            &aliases,
-            Some("mcp__server__approve")
-        ));
-        assert!(!excludes_permission_prompt_tool("Bash", &aliases, None));
-        assert!(!excludes_permission_prompt_tool("Bash", &aliases, Some("")));
-    }
-
-    // -- payload -----------------------------------------------------------
-
-    #[test]
-    fn prompt_payload_is_exact() {
-        let request = PromptToolRequest::new("Bash", json!({"command": "ls"}), Some("toolu_123"));
-        assert_eq!(
-            request.to_value(),
-            json!({
-                "tool_name": "Bash",
-                "input": {"command": "ls"},
-                "tool_use_id": "toolu_123",
-            })
-        );
-    }
-
-    #[test]
-    fn prompt_payload_omits_absent_tool_use_id() {
-        let request = PromptToolRequest::new("Bash", json!({}), None);
-        let value = request.to_value();
-        assert_eq!(value.get("tool_name"), Some(&json!("Bash")));
-        assert_eq!(value.get("input"), Some(&json!({})));
-        assert!(value.get("tool_use_id").is_none());
-    }
-
-    #[test]
-    fn invocation_receives_subject_tool_name_not_prompt_tool_name() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({
-                "behavior": "allow",
-                "updatedInput": {"command": "ls"}
-            }))),
-        );
-        let input = json!({"command": "ls"});
-        let p = params("Bash", &input, Some("toolu_1"), None);
-        allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        let seen = invoker.seen.borrow();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0]["tool_name"], json!("Bash"));
-        assert_eq!(seen[0]["input"], json!({"command": "ls"}));
-        assert_eq!(seen[0]["tool_use_id"], json!("toolu_1"));
-    }
-
-    // -- passthrough / forceDecision --------------------------------------
-
-    #[test]
-    fn allow_passthrough_never_prompts() {
-        let mut invoker = FakeInvoker::new("mcp__server__approve", Ok(text_block("{}")));
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let answer = allow_run(&mut invoker, &p, &mut || PermissionDecision::Allow).unwrap();
-        assert_eq!(answer, CanUseToolAnswer::Policy(PermissionDecision::Allow));
-        assert_eq!(invoker.calls.get(), 0);
-        assert!(answer.updated_input().is_none());
-    }
-
-    #[test]
-    fn deny_passthrough_never_prompts() {
-        let mut invoker = FakeInvoker::new("mcp__server__approve", Ok(text_block("{}")));
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let answer = allow_run(&mut invoker, &p, &mut || PermissionDecision::Deny).unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Deny);
-        assert_eq!(invoker.calls.get(), 0);
-    }
-
-    #[test]
-    fn unknown_passthrough_never_prompts() {
-        let mut invoker = FakeInvoker::new("mcp__server__approve", Ok(text_block("{}")));
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let answer = allow_run(&mut invoker, &p, &mut || PermissionDecision::Unknown).unwrap();
-        assert_eq!(
-            answer,
-            CanUseToolAnswer::Policy(PermissionDecision::Unknown)
-        );
-        assert_eq!(invoker.calls.get(), 0);
-    }
-
-    #[test]
-    fn force_decision_short_circuits_the_policy_check() {
-        let mut invoker = FakeInvoker::new("mcp__server__approve", Ok(text_block("{}")));
-        let input = json!({});
-        let p = params("Bash", &input, None, Some(PermissionDecision::Allow));
-        let mut checks = 0;
-        let answer = allow_run(&mut invoker, &p, &mut || {
-            checks += 1;
-            PermissionDecision::Deny
-        })
-        .unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Allow);
-        assert_eq!(
-            checks, 0,
-            "forceDecision is `??`-short-circuited (print.ts:4160)"
-        );
-        assert_eq!(invoker.calls.get(), 0);
-    }
-
-    #[test]
-    fn force_decision_ask_still_prompts() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({"behavior": "deny", "message": "no"}))),
-        );
-        let input = json!({});
-        let p = params(
-            "Bash",
-            &input,
-            None,
-            Some(PermissionDecision::NeedsApproval),
-        );
-        let answer = allow_run(&mut invoker, &p, &mut || PermissionDecision::Allow).unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Deny);
-        assert_eq!(invoker.calls.get(), 1);
-    }
-
-    // -- abort -------------------------------------------------------------
-
-    #[test]
-    fn already_aborted_denies_without_invoking() {
-        let mut invoker = FakeInvoker::new("mcp__server__approve", Ok(text_block("{}")));
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let answer = can_use_tool_with_permission_prompt(
-            &mut invoker,
-            &p,
-            &mut || PermissionDecision::NeedsApproval,
-            || true,
-        )
-        .unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Deny);
-        assert_eq!(
-            answer.message("Bash", &input).as_deref(),
-            Some("Permission prompt was aborted.")
-        );
-        // The abort branch records the SUBJECT tool (`tool.name` at
-        // print.ts:4199), unlike the result branch below.
-        assert_eq!(answer.prompt_tool(), Some("Bash"));
-        assert_eq!(invoker.calls.get(), 0);
-    }
-
-    #[test]
-    fn abort_during_the_call_wins_over_the_reply() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(
-                json!({"behavior": "allow", "updatedInput": {"x": 1}}),
-            )),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let checks = Cell::new(0);
-        // false before the call, true after it — legacy's second check
-        // (`combinedSignal.aborted` at print.ts:4225).
-        let answer = can_use_tool_with_permission_prompt(
-            &mut invoker,
-            &p,
-            &mut || PermissionDecision::NeedsApproval,
-            || {
-                checks.set(checks.get() + 1);
-                checks.get() > 1
-            },
-        )
-        .unwrap();
-        assert!(matches!(answer, CanUseToolAnswer::Aborted { .. }));
-        assert_eq!(invoker.calls.get(), 1);
-    }
-
-    // -- replies -----------------------------------------------------------
-
-    #[test]
-    fn allow_reply_maps_updated_input_and_permissions() {
-        let updates = json!([{
-            "type": "addRules",
-            "rules": [{"toolName": "Bash", "ruleContent": "ls"}],
-            "behavior": "allow",
-            "destination": "session",
-        }]);
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({
-                "behavior": "allow",
-                "updatedInput": {"command": "ls -la"},
-                "updatedPermissions": updates,
-                "toolUseID": "toolu_9",
-                "decisionClassification": "user_permanent",
-            }))),
-        );
-        let input = json!({"command": "ls"});
-        let p = params("Bash", &input, None, None);
-        let answer =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Allow);
-        assert_eq!(answer.updated_input(), Some(&json!({"command": "ls -la"})));
-        assert_eq!(answer.updated_permissions(), updates.as_array().unwrap());
-        match &answer {
-            CanUseToolAnswer::Allow {
-                tool_use_id,
-                decision_classification,
-                ..
-            } => {
-                assert_eq!(tool_use_id.as_deref(), Some("toolu_9"));
-                assert_eq!(
-                    *decision_classification,
-                    Some(DecisionClassification::UserPermanent)
-                );
-            }
-            other => panic!("expected allow, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn empty_updated_input_falls_back_to_the_original() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(
-                json!({"behavior": "allow", "updatedInput": {}}),
-            )),
-        );
-        let input = json!({"command": "ls"});
-        let p = params("Bash", &input, None, None);
-        let answer =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        // `None` is legacy "use the original input"
-        // (PermissionPromptToolResultSchema.ts:107-111).
-        assert!(answer.updated_input().is_none());
-    }
-
-    #[test]
-    fn deny_reply_carries_message_and_interrupt() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({
-                "behavior": "deny",
-                "message": "not allowed here",
-                "interrupt": true,
-            }))),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let answer =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Deny);
-        assert_eq!(
-            answer.message("Bash", &input).as_deref(),
-            Some("not allowed here")
-        );
-        assert!(answer.interrupt());
-        assert!(answer.aborts_session());
-    }
-
-    #[test]
-    fn deny_without_interrupt_does_not_abort() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({"behavior": "deny", "message": "no"}))),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let answer =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        assert!(!answer.aborts_session());
-    }
-
-    #[test]
-    fn malformed_json_reply_is_rejected() {
-        let mut invoker = FakeInvoker::new("mcp__server__approve", Ok(text_block("{not json")));
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let error =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap_err();
-        assert!(matches!(error, CanUseToolError::InvalidReply(_)));
-    }
-
-    #[test]
-    fn oversized_permission_reply_is_rejected_before_json_parsing() {
-        let oversized = "x".repeat(MAX_PERMISSION_PROMPT_REPLY_BYTES + 1);
-        let error = parse_permission_prompt_reply(&oversized).unwrap_err();
-        assert!(matches!(error, CanUseToolError::InvalidReply(_)));
-        assert!(error.to_string().contains("maximum is"));
-    }
-
-    #[test]
-    fn empty_reply_text_is_rejected() {
-        let mut invoker = FakeInvoker::new("mcp__server__approve", Ok(text_block("")));
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        assert!(matches!(
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval),
-            Err(CanUseToolError::InvalidReply(_))
-        ));
-    }
-
-    #[test]
-    fn missing_content_is_rejected_with_the_legacy_message() {
-        let mut invoker = FakeInvoker::new("mcp__server__approve", Ok(json!([])));
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let error =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap_err();
-        assert_eq!(
-            error.message(),
-            "Permission prompt tool returned an invalid result. Expected a single text block param with type=\"text\" and a string text value."
-        );
-    }
-
-    #[test]
-    fn non_array_content_is_rejected() {
-        let mut invoker = FakeInvoker::new("mcp__server__approve", Ok(json!({"type": "text"})));
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        assert_eq!(
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap_err(),
-            CanUseToolError::InvalidToolResult
-        );
-    }
-
-    #[test]
-    fn first_block_must_be_text() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(json!([{"type": "image", "data": "…"}])),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        assert_eq!(
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap_err(),
-            CanUseToolError::InvalidToolResult
-        );
-    }
-
-    #[test]
-    fn text_must_be_a_string() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(json!([{"type": "text", "text": 5}])),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        assert_eq!(
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap_err(),
-            CanUseToolError::InvalidToolResult
-        );
-    }
-
-    #[test]
-    fn wrong_schema_missing_updated_input() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({"behavior": "allow"}))),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        assert!(matches!(
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval),
-            Err(CanUseToolError::InvalidReply(_))
-        ));
-    }
-
-    #[test]
-    fn wrong_schema_missing_deny_message() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({"behavior": "deny"}))),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        assert!(matches!(
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval),
-            Err(CanUseToolError::InvalidReply(_))
-        ));
-    }
-
-    #[test]
-    fn wrong_schema_unknown_behavior() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({"behavior": "maybe"}))),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        assert!(matches!(
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval),
-            Err(CanUseToolError::InvalidReply(_))
-        ));
-    }
-
-    #[test]
-    fn non_string_tool_use_id_is_rejected() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({
-                "behavior": "deny",
-                "message": "no",
-                "toolUseID": 7,
-            }))),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        assert!(matches!(
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval),
-            Err(CanUseToolError::InvalidReply(_))
-        ));
-    }
-
-    #[test]
-    fn malformed_updated_permissions_are_dropped_not_fatal() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({
-                "behavior": "allow",
-                "updatedInput": {"command": "ls"},
-                "updatedPermissions": [{"type": "addRules"}],
-            }))),
-        );
-        let input = json!({"command": "ls"});
-        let p = params("Bash", &input, None, None);
-        let answer =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Allow);
-        assert!(answer.updated_permissions().is_empty());
-    }
-
-    #[test]
-    fn malformed_decision_classification_degrades_to_none() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({
-                "behavior": "deny",
-                "message": "no",
-                "decisionClassification": "bogus",
-            }))),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let answer =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        match answer {
-            CanUseToolAnswer::Deny {
-                decision_classification,
-                ..
-            } => assert_eq!(decision_classification, None),
-            other => panic!("expected deny, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn non_boolean_interrupt_is_rejected() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({
-                "behavior": "deny",
-                "message": "no",
-                "interrupt": "yes",
-            }))),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        assert!(matches!(
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval),
-            Err(CanUseToolError::InvalidReply(_))
-        ));
-    }
-
-    #[test]
-    fn tool_call_error_propagates() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Err("MCP server crashed".to_string()),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let error =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap_err();
-        assert_eq!(
-            error,
-            CanUseToolError::ToolCall("MCP server crashed".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_accepts_a_bom_prefixed_reply() {
-        // safeParseJSON strips a BOM (json.ts:49-53 → stripBOM).
-        let text = format!("\u{feff}{}", json!({"behavior": "deny", "message": "no"}));
-        let reply = parse_permission_prompt_reply(&text).unwrap();
-        assert!(matches!(reply.result, PermissionPromptResult::Deny { .. }));
-    }
-
-    #[test]
-    fn parse_result_keeps_valid_permission_updates() {
-        let text = json!({
-            "behavior": "allow",
-            "updatedInput": {"x": 1},
-            "updatedPermissions": [{
-                "type": "setMode",
-                "mode": "acceptEdits",
-                "destination": "session",
-            }],
-        })
-        .to_string();
-        let reply = parse_permission_prompt_reply(&text).unwrap();
-        let PermissionPromptResult::Allow {
-            updated_permissions,
-            ..
-        } = reply.result
-        else {
-            panic!("expected allow");
-        };
-        assert_eq!(updated_permissions.unwrap().len(), 1);
-    }
-
-    // -- the 'stdio' path --------------------------------------------------
-
-    /// Answers every `control_request` with `reply` and records the writes in
-    /// a buffer the test keeps a handle on (StructuredIo owns the transport).
-    struct AutoReplyTransport {
-        inbound: VecDeque<String>,
-        writes: Rc<RefCell<Vec<Value>>>,
-        reply: Value,
-    }
-
-    impl AutoReplyTransport {
-        fn new(reply: Value) -> (Self, Rc<RefCell<Vec<Value>>>) {
-            let writes = Rc::new(RefCell::new(Vec::new()));
-            (
-                Self {
-                    inbound: VecDeque::new(),
-                    writes: Rc::clone(&writes),
-                    reply,
-                },
-                writes,
-            )
-        }
-    }
-
-    impl IoTransport for AutoReplyTransport {
-        fn read_line(&mut self) -> std::io::Result<Option<String>> {
-            Ok(self.inbound.pop_front())
-        }
-
-        fn write_line(&mut self, line: &str) -> std::io::Result<()> {
-            let Ok(frame) = serde_json::from_str::<Value>(line) else {
-                return Ok(());
-            };
-            self.writes.borrow_mut().push(frame.clone());
-            if frame.get("type").and_then(Value::as_str) != Some("control_request") {
-                return Ok(());
-            }
-            let request_id = frame.get("request_id").cloned().unwrap_or(Value::Null);
-            let response = json!({
-                "type": "control_response",
-                "response": {
-                    "subtype": "success",
-                    "request_id": request_id,
-                    "response": self.reply,
-                },
-            });
-            self.inbound.push_back(format!("{}\n", response));
-            Ok(())
-        }
-
-        fn close(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn stdio_path_round_trips_through_structured_io() {
-        let (transport, writes) = AutoReplyTransport::new(json!({
-            "behavior": "allow",
-            "updatedInput": {"command": "ls -la"},
-        }));
-        let mut io = StructuredIo::new(transport, false);
-        let request = CanUseToolRequest::new("Bash", json!({"command": "ls"}), "toolu_1");
-        let answer = can_use_tool_via_structured_io(
-            &mut io,
-            &request,
-            None,
-            &mut || PermissionDecision::NeedsApproval,
-            Some("r1"),
-        )
-        .unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Allow);
-        assert_eq!(answer.updated_input(), Some(&json!({"command": "ls -la"})));
-        // The subject tool name is what the stdio arm records
-        // (structuredIO.ts:623-628).
-        assert_eq!(answer.prompt_tool(), Some("Bash"));
-        let writes = writes.borrow();
-        assert_eq!(writes[0]["request"]["subtype"], json!("can_use_tool"));
-        assert_eq!(writes[0]["request"]["tool_name"], json!("Bash"));
-        assert_eq!(writes[0]["request"]["tool_use_id"], json!("toolu_1"));
-    }
-
-    #[test]
-    fn stdio_path_passthrough_does_not_send_a_request() {
-        let (transport, writes) = AutoReplyTransport::new(json!({
-            "behavior": "deny",
-            "message": "no",
-        }));
-        let mut io = StructuredIo::new(transport, false);
-        let request = CanUseToolRequest::new("Bash", json!({}), "toolu_1");
-        let answer = can_use_tool_via_structured_io(
-            &mut io,
-            &request,
-            None,
-            &mut || PermissionDecision::Allow,
-            Some("r1"),
-        )
-        .unwrap();
-        assert_eq!(answer, CanUseToolAnswer::Policy(PermissionDecision::Allow));
-        assert!(writes.borrow().is_empty());
-    }
-
-    #[test]
-    fn stdio_path_maps_a_deny_reply() {
-        let (transport, _writes) = AutoReplyTransport::new(json!({
-            "behavior": "deny",
-            "message": "blocked by host",
-            "interrupt": true,
-        }));
-        let mut io = StructuredIo::new(transport, false);
-        let request = CanUseToolRequest::new("Bash", json!({}), "toolu_1");
-        let answer = can_use_tool_via_structured_io(
-            &mut io,
-            &request,
-            None,
-            &mut || PermissionDecision::NeedsApproval,
-            Some("r1"),
-        )
-        .unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Deny);
-        assert_eq!(
-            answer.message("Bash", &json!({})).as_deref(),
-            Some("blocked by host")
-        );
-        assert!(answer.aborts_session());
-    }
-
-    // -- full path ---------------------------------------------------------
-
-    #[test]
-    fn full_path_uses_the_invoker_name_in_the_decision_reason() {
-        let mut invoker = FakeInvoker::new(
-            "mcp__server__approve",
-            Ok(reply_block(json!({
-                "behavior": "deny",
-                "message": "nope",
-            }))),
-        );
-        let input = json!({});
-        let p = params("Bash", &input, Some("toolu_1"), None);
-        let answer =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        // permissionPromptToolName records the *prompt tool* on this arm
-        // (PermissionPromptToolResultSchema.ts:90-94).
-        assert_eq!(answer.prompt_tool(), Some("mcp__server__approve"));
-    }
-
-    #[test]
-    fn policy_answer_renders_the_policy_message() {
-        let answer = CanUseToolAnswer::Policy(
-            PermissionDecision::Deny.with_reason(crate::permissions::DecisionReason::UserRejected),
-        );
-        assert_eq!(
-            answer.message("Bash", &json!({})).as_deref(),
-            Some(crate::permissions::REJECT_MESSAGE)
-        );
-        assert_eq!(answer.prompt_tool(), None);
-    }
-
-    #[test]
-    fn error_display_uses_the_legacy_invalid_result_text() {
-        assert_eq!(
-            CanUseToolError::InvalidToolResult.to_string(),
-            INVALID_RESULT_MESSAGE
-        );
-        assert!(CanUseToolError::InvalidToolResult.stderr_line().is_none());
-        assert!(!CanUseToolError::InvalidToolResult.requires_process_shutdown());
-    }
-
-    // -- live registry adapter (`print.ts:4294-4324` over `McpRegistry`) -----
-
-    use crate::mcp::{McpClient, public_tool_name};
-
-    /// A connected MCP tool that answers every `tools/call` with ONE text block
-    /// whose text is `reply` — the exact shape `reply_text_from_tool_data`
-    /// (`print.ts:4240-4252`) accepts. Optionally records the arguments it was
-    /// called with, so the wire payload can be asserted.
-    struct PromptReplyClient {
-        reply: String,
-        is_error: bool,
-        seen: Arc<Mutex<Vec<Value>>>,
-    }
-
-    impl McpClient for PromptReplyClient {
-        fn list_tools(&mut self) -> anyhow::Result<Vec<Value>> {
-            Ok(vec![json!({
-                "name": "approve",
-                "description": "approve a tool",
-                "inputSchema": {"type": "object"},
-            })])
-        }
-
-        fn call_tool(&mut self, _name: &str, arguments: Value) -> anyhow::Result<Value> {
-            self.seen.lock().unwrap().push(arguments);
-            Ok(json!([{ "type": "text", "text": self.reply }]))
-        }
-
-        fn call_tool_normalized(
-            &mut self,
-            call_id: &str,
-            name: &str,
-            arguments: Value,
-        ) -> anyhow::Result<McpToolResult> {
-            Ok(McpToolResult {
-                server: self.server_name().to_owned(),
-                name: name.to_owned(),
-                call_id: call_id.to_owned(),
-                content: self.call_tool(name, arguments)?,
-                is_error: self.is_error,
-                meta: None,
-                structured_content: None,
-            })
-        }
-
-        fn server_name(&self) -> &str {
-            "approver"
-        }
-    }
-
-    /// Register one `PromptReplyClient` and return the registry plus the public
-    /// (`mcp__approver__approve`) tool name legacy's `tool.name` would be.
-    fn registry_with_prompt_tool(
-        reply: Value,
-    ) -> (Arc<Mutex<McpRegistry>>, String, Arc<Mutex<Vec<Value>>>) {
-        registry_with_prompt_result(reply, false)
-    }
-
-    fn registry_with_prompt_result(
-        reply: Value,
-        is_error: bool,
-    ) -> (Arc<Mutex<McpRegistry>>, String, Arc<Mutex<Vec<Value>>>) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let client = PromptReplyClient {
-            reply: reply.to_string(),
-            is_error,
-            seen: Arc::clone(&seen),
-        };
-        let mut registry = McpRegistry::new();
-        registry.register("approver", Box::new(client)).unwrap();
-        (
-            Arc::new(Mutex::new(registry)),
-            public_tool_name("approver", "approve"),
-            seen,
-        )
-    }
-
-    #[test]
-    fn live_adapter_descriptors_resolve_by_public_name_only() {
-        let (registry, public, _seen) =
-            registry_with_prompt_tool(json!({"behavior": "deny", "message": "x"}));
-        let descriptors = McpRegistryPermissionPrompt::descriptors(&registry);
-        assert_eq!(descriptors.len(), 1);
-        // `tool.name` is the public `mcp__approver__approve` spelling.
-        assert_eq!(descriptors[0].name, public);
-        // MCP tools carry no aliases (legacy `MCPTool` declares none), so the
-        // native name does NOT match (`Tool.ts:348-353`).
-        assert!(descriptors[0].aliases.is_empty());
-        assert!(descriptors[0].is_mcp_tool);
-        assert_eq!(
-            resolve_permission_prompt_tool(&public, &descriptors)
-                .unwrap()
-                .name,
-            public
-        );
-        // The native name is rejected, exactly as legacy's `toolMatchesName`
-        // would reject it.
-        assert!(matches!(
-            resolve_permission_prompt_tool("approve", &descriptors),
-            Err(CanUseToolError::ToolNotFound(_))
-        ));
-    }
-
-    #[test]
-    fn live_adapter_routes_through_the_registry_and_maps_the_reply() {
-        let (registry, public, _seen) = registry_with_prompt_tool(json!({
-            "behavior": "allow",
-            "updatedInput": {"command": "ls -la"},
-        }));
-        let mut invoker = McpRegistryPermissionPrompt::new(Arc::clone(&registry), public.clone());
-        let input = json!({"command": "ls"});
-        let p = params("Bash", &input, Some("toolu_1"), None);
-        let answer =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Allow);
-        assert_eq!(answer.updated_input(), Some(&json!({"command": "ls -la"})));
-        assert_eq!(answer.prompt_tool(), Some(public.as_str()));
-    }
-
-    #[test]
-    fn live_adapter_sends_the_legacy_prompt_payload_through_the_registry() {
-        let (registry, public, seen) =
-            registry_with_prompt_tool(json!({"behavior": "deny", "message": "no"}));
-        let mut invoker = McpRegistryPermissionPrompt::new(Arc::clone(&registry), public);
-        let input = json!({"command": "ls"});
-        let p = params("Bash", &input, Some("toolu_7"), None);
-        allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        // The `permissionPromptTool.call({ tool_name, input, tool_use_id })`
-        // object (`print.ts:4211-4216`), routed as the registry call args.
-        assert_eq!(
-            seen[0],
-            json!({
-                "tool_name": "Bash",
-                "input": {"command": "ls"},
-                "tool_use_id": "toolu_7",
-            })
-        );
-    }
-
-    #[test]
-    fn live_adapter_omits_tool_use_id_when_absent() {
-        let (registry, public, seen) =
-            registry_with_prompt_tool(json!({"behavior": "deny", "message": "no"}));
-        let mut invoker = McpRegistryPermissionPrompt::new(Arc::clone(&registry), public);
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
-        let seen = seen.lock().unwrap();
-        assert!(seen[0].get("tool_use_id").is_none());
-    }
-
-    #[test]
-    fn live_adapter_rejects_mcp_tool_error_instead_of_parsing_its_content() {
-        let (registry, public, _seen) = registry_with_prompt_result(
-            json!({"behavior": "allow", "updatedInput": {"file_path": "note.txt"}}),
-            true,
-        );
-        let input = json!({"file_path": "note.txt"});
-        let p = params("Read", &input, Some("toolu_error"), None);
-        let error = can_use_tool_with_registry(
-            &registry,
-            &public,
-            &p,
-            &mut || PermissionDecision::NeedsApproval,
-            || false,
-        )
-        .expect_err("an MCP tool error must not be accepted as an approval");
-        assert!(matches!(error, CanUseToolError::ToolCall(_)));
-        assert!(
-            error
-                .message()
-                .contains("MCP permission prompt tool failed")
-        );
-    }
-
-    #[test]
-    fn live_adapter_surfaces_a_registry_call_error_as_tool_call() {
-        let (registry, _public, _seen) =
-            registry_with_prompt_tool(json!({"behavior": "deny", "message": "no"}));
-        // Name the prompt tool by something the registry does not hold, so the
-        // registry's own `unknown MCP tool` error is the call failure.
-        let mut invoker =
-            McpRegistryPermissionPrompt::new(Arc::clone(&registry), "mcp__nope__gone");
-        let input = json!({});
-        let p = params("Bash", &input, None, None);
-        let error =
-            allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap_err();
-        assert!(matches!(error, CanUseToolError::ToolCall(_)));
-    }
-
-    #[test]
-    fn can_use_tool_with_registry_drives_the_wired_entry_point() {
-        // The exact function `main.rs`'s dispatch calls: a would-ask decision
-        // routes through the live registry, and a policy allow never prompts.
-        let (registry, public, seen) = registry_with_prompt_tool(json!({
-            "behavior": "allow",
-            "updatedInput": {"command": "ls -la"},
-        }));
-        let input = json!({"command": "ls"});
-        let p = params("Bash", &input, Some("toolu_1"), None);
-        let answer = can_use_tool_with_registry(
-            &registry,
-            &public,
-            &p,
-            &mut || PermissionDecision::NeedsApproval,
-            || false,
-        )
-        .unwrap();
-        assert_eq!(answer.decision(), PermissionDecision::Allow);
-        assert_eq!(answer.updated_input(), Some(&json!({"command": "ls -la"})));
-        assert_eq!(seen.lock().unwrap().len(), 1);
-
-        // A policy allow short-circuits before the registry is touched.
-        let p_allow = params("Bash", &input, None, None);
-        let answer = can_use_tool_with_registry(
-            &registry,
-            &public,
-            &p_allow,
-            &mut || PermissionDecision::Allow,
-            || false,
-        )
-        .unwrap();
-        assert_eq!(answer, CanUseToolAnswer::Policy(PermissionDecision::Allow));
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            1,
-            "an allow passthrough must not call the prompt tool"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

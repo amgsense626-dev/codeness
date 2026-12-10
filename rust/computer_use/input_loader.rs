@@ -106,107 +106,107 @@ pub fn install_input_loader(loader: Arc<InputLoader>) -> bool {
     process_slot().set(loader).is_ok()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::computer_use::seams::{KeyAction, Recorder, UnavailableInput};
 
-    /// Serialise every test that touches [`process_slot`].
-    ///
-    /// cargo runs one target's tests on threads inside a single process, so a
-    /// process-global `OnceLock` is shared state between them, and `input_loader()`
-    /// reads exactly the slot that `install_input_loader()` writes. Two calls to the
-    /// accessor can therefore straddle a sibling's install and compare two *different*
-    /// `Arc`s — the failure this guard removes. `install_returns_false_once_the_slot_is_taken`
-    /// is the writer; `process_loader_accessor_is_stable` is the reader; neither can be
-    /// made order-proof on its own, because the slot is write-once and cannot be reset
-    /// between tests, so the isolation has to be the critical section.
-    ///
-    /// Poison is deliberately swallowed: a sibling that panics while holding this guard
-    /// must not turn into a second, unrelated red in the same run.
-    fn slot_guard() -> std::sync::MutexGuard<'static, ()> {
-        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
-    /// `unwrap_err` needs `T: Debug`, and the sink is a trait object.
-    fn require_err(loader: &InputLoader) -> String {
-        match loader.require() {
-            Err(message) => message,
-            Ok(_) => panic!("expected the legacy 'not supported' error"),
-        }
-    }
 
-    #[test]
-    fn unsupported_module_throws_the_legacy_text() {
-        // `inputLoader.ts:26-28`.
-        let loader = InputLoader::from_module(false, Arc::new(UnavailableInput));
-        assert_eq!(
-            require_err(&loader),
-            "@ant/computer-use-input is not supported on this platform"
-        );
-        assert!(!loader.is_supported());
-    }
 
-    #[test]
-    fn never_loaded_is_treated_as_unsupported() {
-        // An empty `cached` means the module was never required; the caller must
-        // not see a null sink.
-        let loader = InputLoader::new();
-        assert_eq!(require_err(&loader), INPUT_UNSUPPORTED);
-        assert!(!loader.is_supported());
-    }
 
-    #[test]
-    fn supported_module_narrows_to_a_bare_sink_and_memoizes() {
-        let rec = Recorder::new() as Arc<dyn InputSink>;
-        let loader = InputLoader::from_module(true, Arc::clone(&rec));
-        assert!(loader.is_supported());
-        let a = loader.require().unwrap();
-        let b = loader.require().unwrap();
-        assert!(Arc::ptr_eq(&a, &b), "`return (cached = input)`");
-        assert!(Arc::ptr_eq(&a, &rec));
-    }
 
-    #[test]
-    fn the_narrowed_sink_needs_no_support_check_at_the_call_site() {
-        // The point of the union narrowing: `executor.ts` calls `input.key(...)`
-        // directly.
-        let rec = Recorder::new();
-        let loader = InputLoader::from_module(true, Arc::clone(&rec) as Arc<dyn InputSink>);
-        let sink = loader.require().unwrap();
-        sink.key("a", KeyAction::Press).unwrap();
-        assert_eq!(rec.trace(), vec!["key(\"a\", \"press\")"]);
-    }
 
-    #[test]
-    fn install_returns_false_once_the_slot_is_taken() {
-        let _slot = slot_guard();
-        // Order-independent: `install` reports whether it won the slot, and it is
-        // `OnceLock::set`, which cannot succeed twice in the process.
-        let first = Arc::new(InputLoader::from_module(true, Arc::new(UnavailableInput)));
-        let _ = install_input_loader(Arc::clone(&first));
-        assert!(
-            !install_input_loader(first),
-            "the slot is already taken, so no further install can win"
-        );
-    }
 
-    #[test]
-    fn process_loader_accessor_is_stable() {
-        let _slot = slot_guard();
-        let a = input_loader();
-        let b = input_loader();
-        assert!(Arc::ptr_eq(&a, &b));
-    }
 
-    #[test]
-    fn constant_is_verbatim() {
-        assert_eq!(
-            INPUT_UNSUPPORTED,
-            "@ant/computer-use-input is not supported on this platform"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

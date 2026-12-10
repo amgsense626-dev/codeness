@@ -545,163 +545,163 @@ pub fn create_shared_manager() -> SharedLifecycleManager {
     Arc::new(Mutex::new(AgentLifecycleManager::new()))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_lifecycle_creation() {
-        let lifecycle = AgentLifecycle::new("test-agent".to_string());
-        assert_eq!(lifecycle.state(), AgentLifecycleState::Created);
-        assert_eq!(lifecycle.agent_id(), "test-agent");
-    }
 
-    #[test]
-    fn test_valid_transitions() {
-        let mut lifecycle = AgentLifecycle::new("test".to_string());
 
-        // Created -> Starting
-        assert!(lifecycle.transition(AgentLifecycleState::Starting).is_ok());
-        assert_eq!(lifecycle.state(), AgentLifecycleState::Starting);
 
-        // Starting -> Running
-        assert!(lifecycle.transition(AgentLifecycleState::Running).is_ok());
-        assert_eq!(lifecycle.state(), AgentLifecycleState::Running);
 
-        // Running -> Paused
-        assert!(lifecycle.transition(AgentLifecycleState::Paused).is_ok());
-        assert_eq!(lifecycle.state(), AgentLifecycleState::Paused);
 
-        // Paused -> Running
-        assert!(lifecycle.transition(AgentLifecycleState::Running).is_ok());
-        assert_eq!(lifecycle.state(), AgentLifecycleState::Running);
 
-        // Running -> Stopped
-        assert!(lifecycle.transition(AgentLifecycleState::Stopping).is_ok());
-        assert!(lifecycle.transition(AgentLifecycleState::Stopped).is_ok());
-        assert_eq!(lifecycle.state(), AgentLifecycleState::Stopped);
-    }
 
-    #[test]
-    fn test_invalid_transitions() {
-        let mut lifecycle = AgentLifecycle::new("test".to_string());
 
-        // Can't go Created -> Running
-        assert!(lifecycle.transition(AgentLifecycleState::Running).is_err());
 
-        // Transition to terminal state
-        lifecycle.transition(AgentLifecycleState::Starting).unwrap();
-        lifecycle.transition(AgentLifecycleState::Running).unwrap();
-        lifecycle.transition(AgentLifecycleState::Stopping).unwrap();
-        lifecycle.transition(AgentLifecycleState::Stopped).unwrap();
 
-        // Can't transition from terminal state
-        assert!(lifecycle.transition(AgentLifecycleState::Running).is_err());
-    }
 
-    #[test]
-    fn test_pause_resume() {
-        let mut lifecycle = AgentLifecycle::new("test".to_string());
-        lifecycle.transition(AgentLifecycleState::Starting).unwrap();
-        lifecycle.transition(AgentLifecycleState::Running).unwrap();
 
-        // Pause
-        let token = lifecycle.pause().unwrap();
-        assert_eq!(lifecycle.state(), AgentLifecycleState::Paused);
 
-        // Resume with correct token
-        assert!(lifecycle.resume(&token).is_ok());
-        assert_eq!(lifecycle.state(), AgentLifecycleState::Running);
 
-        // Try to resume again (should fail)
-        assert!(lifecycle.resume(&token).is_err());
-    }
 
-    #[test]
-    fn test_manager_basic_operations() {
-        let mut manager = AgentLifecycleManager::new();
 
-        manager.create_agent("agent1".to_string()).unwrap();
-        assert_eq!(
-            manager.get_state("agent1"),
-            Some(AgentLifecycleState::Created)
-        );
 
-        manager
-            .transition("agent1", AgentLifecycleState::Starting)
-            .unwrap();
-        manager
-            .transition("agent1", AgentLifecycleState::Running)
-            .unwrap();
 
-        assert_eq!(manager.active_count(), 1);
 
-        let running = manager.agents_in_state(AgentLifecycleState::Running);
-        assert_eq!(running.len(), 1);
-        assert_eq!(running[0], "agent1");
-    }
 
-    #[test]
-    fn test_manager_pause_resume() {
-        let mut manager = AgentLifecycleManager::new();
 
-        manager.create_agent("agent1".to_string()).unwrap();
-        manager
-            .transition("agent1", AgentLifecycleState::Starting)
-            .unwrap();
-        manager
-            .transition("agent1", AgentLifecycleState::Running)
-            .unwrap();
 
-        let token = manager.pause_agent("agent1").unwrap();
-        assert_eq!(
-            manager.get_state("agent1"),
-            Some(AgentLifecycleState::Paused)
-        );
 
-        manager.resume_agent("agent1", token).unwrap();
-        assert_eq!(
-            manager.get_state("agent1"),
-            Some(AgentLifecycleState::Running)
-        );
-    }
 
-    #[test]
-    fn the_event_log_is_a_bounded_ring_that_keeps_the_newest_events() {
-        let mut manager = AgentLifecycleManager::new();
-        manager.max_event_log_size = 4;
-        for index in 0..10 {
-            manager.log_event(LifecycleEvent {
-                agent_id: format!("agent-{index}"),
-                timestamp: Instant::now(),
-                from_state: None,
-                to_state: AgentLifecycleState::Created,
-                metadata: BTreeMap::new(),
-            });
-        }
-        assert_eq!(manager.event_log.len(), 4);
-        // Newest first through the public accessors, and only the last four ids
-        // survive — the same contract the `Vec` implementation had.
-        let all: Vec<&str> = manager
-            .get_all_events(10)
-            .into_iter()
-            .map(|event| event.agent_id.as_str())
-            .collect();
-        assert_eq!(all, vec!["agent-9", "agent-8", "agent-7", "agent-6"]);
-        assert_eq!(manager.get_events("agent-9", 10).len(), 1);
-        assert!(manager.get_events("agent-0", 10).is_empty());
-    }
 
-    #[test]
-    fn test_state_queries() {
-        assert!(AgentLifecycleState::Stopped.is_terminal());
-        assert!(AgentLifecycleState::Failed.is_terminal());
-        assert!(!AgentLifecycleState::Running.is_terminal());
 
-        assert!(AgentLifecycleState::Running.is_active());
-        assert!(!AgentLifecycleState::Paused.is_active());
 
-        assert!(AgentLifecycleState::Paused.is_resumable());
-        assert!(!AgentLifecycleState::Stopped.is_resumable());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

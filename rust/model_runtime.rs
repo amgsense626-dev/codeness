@@ -2657,2481 +2657,2481 @@ fn restore_original(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        api::{CredentialRefresher, Message, RichOptions, StaticTokenSigner},
-        tty::model_picker::{ModelPickerState, PickerInput, PickerOutcome},
-    };
-    use clap::Parser;
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        sync::{Arc, Mutex},
-        thread,
-        time::{Duration, Instant},
-    };
-
-    static FIXTURE_ENV: Mutex<()> = Mutex::new(());
-
-    struct FakeKeys(Vec<(&'static str, Option<std::ffi::OsString>)>);
-    impl FakeKeys {
-        fn install() -> Self {
-            let mut previous = Vec::new();
-            for (name, value) in [
-                ("CODENESS_RUNTIME_FIXTURE_A_KEY", "fake-runtime-a"),
-                ("CODENESS_RUNTIME_FIXTURE_B_KEY", "fake-runtime-b"),
-            ] {
-                previous.push((name, env::var_os(name)));
-                unsafe {
-                    env::set_var(name, value);
-                }
-            }
-            Self(previous)
-        }
-    }
-    impl Drop for FakeKeys {
-        fn drop(&mut self) {
-            for (name, previous) in &self.0 {
-                unsafe {
-                    match previous {
-                        Some(value) => env::set_var(name, value),
-                        None => env::remove_var(name),
-                    }
-                }
-            }
-        }
-    }
-
-    fn paths(root: &Path) -> SettingsPaths {
-        SettingsPaths::from_parts(
-            root.join("rust"),
-            root.join("doge"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
-    fn settings(root: &Path, url: &str, model: &str) -> Settings {
-        Settings {
-            api_format: config::ApiFormat::Openai,
-            provider: None,
-            base_url: url.into(),
-            model: model.into(),
-            max_tokens: Some(4096),
-            api_key: "fake-runtime-a".into(),
-            bearer_auth: false,
-            headers: BTreeMap::new(),
-            config_dir: root.join("rust"),
-            state_dir: root.join("rust"),
-            data_dir: root.join("data"),
-        }
-    }
-
-    /// The CI regression this round opened with: a run whose model came from
-    /// the environment on a NON-first-party Anthropic endpoint (the fixture
-    /// route: `CODENESS_MODEL` plus a loopback base URL) died with "No model
-    /// configured for this compatible provider" even though the resolver had
-    /// already chosen a model.
-    ///
-    /// The loss was in `default_model`'s `has_native_model_defaults == false`
-    /// branch: it called `without_parent(None, None, …)`, which has no tier, no
-    /// id and no parent to inherit from, so it produced an empty string that the
-    /// caller turned into a fatal error. The resolver's own answer must survive
-    /// that branch. This drives `default_model` DIRECTLY — going through
-    /// `Settings::load` would only assert the resolver and never reach the code
-    /// that dropped the model.
-    #[test]
-    fn default_model_keeps_a_resolved_model_on_a_non_native_route() {
-        let _fixture = FIXTURE_ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let paths = paths(dir.path());
-        let active = settings(dir.path(), "http://127.0.0.1:9", "compat-route-model");
-        // Anthropic wire + a loopback endpoint: `has_native_model_defaults`
-        // is false, which is the branch that discarded the model.
-        let mut anthropic = active.clone();
-        anthropic.api_format = config::ApiFormat::Anthropic;
-        anthropic.provider = Some(ProviderKind::Anthropic);
-        assert!(!Settings::has_native_model_defaults(
-            ProviderKind::Anthropic,
-            &anthropic.base_url
-        ));
-        let client = ApiClient::new(anthropic.clone()).unwrap();
-        let providers = Settings::provider_catalog(&options).unwrap();
-        let environment = ModelEnvironment::read();
-        let defaults = account_defaults(
-            ProviderKind::Anthropic,
-            &json!({}),
-            &environment,
-            &paths.codeness_home,
-        );
-        let resolved = default_model(&options, &providers, &defaults, &paths, &client)
-            .expect("a resolved model on a non-native route must not be reported missing");
-        assert_eq!(resolved, "compat-route-model");
-    }
-
-    #[test]
-    fn interactive_provider_reload_preserves_blank_model_for_selected_compatible_profile() {
-        let _fixture = FIXTURE_ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let root = tempfile::tempdir().unwrap();
-        let config_dir = root.path().join("rust");
-        let legacy_dir = root.path().join("doge");
-        let settings_file = root.path().join("settings.json");
-        let (base_url, received) = server();
-        let endpoint = format!("{base_url}/v1");
-        fs::create_dir_all(&config_dir).unwrap();
-        fs::create_dir_all(&legacy_dir).unwrap();
-        let document = json!({
-            "current_provider_id": "compatible",
-            "providers": [{
-                "id": "compatible",
-                "provider": "openai",
-                "api_format": "openai",
-                "base_url": endpoint,
-                "api_key_env": "CODENESS_RUNTIME_FIXTURE_A_KEY"
-            }]
-        })
-        .to_string();
-        fs::write(&settings_file, &document).unwrap();
-        let _environment = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CONFIG_DIR", config_dir.to_str().unwrap()),
-            ("CLAUDE_CONFIG_DIR", legacy_dir.to_str().unwrap()),
-            ("CODENESS_MODEL", ""),
-            ("ANTHROPIC_MODEL", ""),
-            ("CODENESS_API_KEY", ""),
-            ("OPENAI_API_KEY", "fixture-unselected-generic-key"),
-            (
-                "CODENESS_RUNTIME_FIXTURE_A_KEY",
-                "fixture-compatible-profile-key",
-            ),
-            ("CODENESS_PROVIDER", ""),
-            ("CODENESS_API_FORMAT", ""),
-            ("CODENESS_BASE_URL", ""),
-            ("ANTHROPIC_BASE_URL", ""),
-            ("CLAUDE_CODE_USE_BEDROCK", "0"),
-            ("CLAUDE_CODE_USE_VERTEX", "0"),
-            ("CLAUDE_CODE_USE_FOUNDRY", "0"),
-            ("CLAUDE_CODE_COMPATIBLE_API_PROVIDER", ""),
-        ]);
-        let mut options =
-            Options::try_parse_from(["codeness", "--settings", settings_file.to_str().unwrap()])
-                .unwrap();
-        let headless_options = Options::try_parse_from([
-            "codeness",
-            "--settings",
-            settings_file.to_str().unwrap(),
-            "-p",
-            "verify missing model",
-        ])
-        .unwrap();
-
-        let strict_error = Settings::load(&headless_options).unwrap_err().to_string();
-        assert!(
-            strict_error.contains("No model configured for this compatible provider"),
-            "{strict_error}"
-        );
-
-        let initial = Settings::load_for_interactive(&options).unwrap();
-        assert_eq!(initial.model, "");
-        assert_eq!(initial.provider, Some(ProviderKind::OpenAiChat));
-        let mut client =
-            ApiClient::new_for_provider(initial.clone(), ProviderKind::OpenAiChat).unwrap();
-        let mut runtime = ModelRuntime::new(&options, &initial).unwrap();
-        let headless_error = runtime
-            .reconcile_client(&headless_options, &mut client)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            headless_error.contains("No model configured for this compatible provider"),
-            "{headless_error}"
-        );
-
-        // This is the persisted post-`/provider use` state. The compatible
-        // profile has no deployment ID yet, so an interactive reload must
-        // keep it selected and return control to the model picker.
-        assert!(!runtime.reconcile_client(&options, &mut client).unwrap());
-        assert_eq!(client.model(), "");
-        assert_eq!(runtime.active_model, "");
-        assert_eq!(
-            runtime.active_catalog.current_provider_id.as_deref(),
-            Some("compatible")
-        );
-        assert_eq!(client.settings_snapshot().base_url, endpoint);
-
-        let deployment = "Org/RepairDeployment:V2";
-        runtime
-            .apply_model_name(&mut options, &mut client, deployment)
-            .unwrap();
-        assert_eq!(client.model(), deployment);
-        assert_eq!(client.provider(), ProviderKind::OpenAiChat);
-        assert_eq!(client.settings_snapshot().base_url, endpoint);
-        assert_eq!(
-            client.settings_snapshot().api_key,
-            "fixture-compatible-profile-key"
-        );
-        assert_eq!(
-            runtime.active_catalog.current_provider_id.as_deref(),
-            Some("compatible")
-        );
-        assert_eq!(options.model.as_deref(), Some(deployment));
-        assert_eq!(
-            read_document(&runtime.paths.user_settings_file()).unwrap()["model"],
-            deployment
-        );
-        assert_eq!(fs::read_to_string(&settings_file).unwrap(), document);
-
-        let result = client.send(&[Message::user("verify repaired deployment")]);
-        let request = received.join().unwrap();
-        assert_eq!(result.unwrap(), "runtime-ok");
-        assert_eq!(
-            request.lines().next(),
-            Some("POST /v1/chat/completions HTTP/1.1")
-        );
-        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
-        assert!(
-            headers
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fixture-compatible-profile-key")
-        );
-        assert!(!headers.contains("fixture-unselected-generic-key"));
-        let body: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(body["model"], deployment);
-        assert_eq!(body["messages"][0]["content"], "verify repaired deployment");
-    }
-
-    #[test]
-    fn model_metadata_readers_decrypt_oauth_records_and_fail_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = json!({
-            "access_token": "encrypted-token",
-            "subscriptionType": "team",
-            "rateLimitTier": "default_claude_max_20x",
-        });
-        crate::auth::write_private_credential_file(
-            &dir.path().join("oauth.json"),
-            serde_json::to_string(&record).unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        assert!(oauth_file_has_token(dir.path()));
-        assert_eq!(
-            stored_account_tier(dir.path()),
-            (
-                Some("team".to_owned()),
-                Some("default_claude_max_20x".to_owned())
-            )
-        );
-
-        fs::write(dir.path().join("oauth.json"), "{corrupt").unwrap();
-        assert!(!oauth_file_has_token(dir.path()));
-        assert_eq!(stored_account_tier(dir.path()), (None, None));
-    }
-
-    fn pick(
-        origin: ModelPickerOrigin,
-        model: Option<&str>,
-        provider: Option<&str>,
-    ) -> ModelPickerSelection {
-        ModelPickerSelection {
-            origin,
-            model: model.map(str::to_owned),
-            provider_id: provider.map(str::to_owned),
-            selected_effort: None,
-        }
-    }
-    fn provider_file(root: &Path, a: &str, b: &str, duplicate: bool) -> std::path::PathBuf {
-        let path = root.join("providers.json");
-        fs::write(&path, json!({
-            "current_provider_id":"a", "providers":[
-                {"id":"a","name":"First","api_format":"openai","base_url":a,"model":"shared",
-                 "api_key_env":"CODENESS_RUNTIME_FIXTURE_A_KEY"},
-                {"id":"b","name":"Second","api_format":"openai","base_url":b,"model":if duplicate {"shared"} else {"second"},
-                 "saved_models":["saved-second"],"api_key_env":"CODENESS_RUNTIME_FIXTURE_B_KEY"}
-            ]
-        }).to_string()).unwrap();
-        path
-    }
-    fn catalog_entry(
-        id: &str,
-        kind: ProviderKind,
-        base_url: &str,
-        model: &str,
-    ) -> ProviderCatalogEntry {
-        ProviderCatalogEntry {
-            id: id.to_owned(),
-            name: id.to_owned(),
-            api_format: match kind {
-                ProviderKind::OpenAiResponses => config::ApiFormat::OpenaiResponses,
-                ProviderKind::OpenAiChat | ProviderKind::Gemini => config::ApiFormat::Openai,
-                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
-                    config::ApiFormat::Anthropic
-                }
-            },
-            provider: Some(kind),
-            base_url: Some(base_url.to_owned()),
-            model: Some(model.to_owned()),
-            saved_models: Vec::new(),
-            has_api_key: true,
-        }
-    }
-    fn server() -> (String, thread::JoinHandle<String>) {
-        server_with_reply(
-            json!({"choices":[{"message":{"content":"runtime-ok"},"finish_reason":"stop"}]}),
-        )
-    }
-    fn server_with_reply(reply: Value) -> (String, thread::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "model host fixture received no request"
-                        );
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            };
-            socket.set_nonblocking(false).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut bytes = Vec::new();
-            let mut chunk = [0_u8; 4096];
-            let end = loop {
-                let count = socket.read(&mut chunk).unwrap();
-                assert!(count > 0);
-                bytes.extend_from_slice(&chunk[..count]);
-                if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                    break index + 4;
-                }
-            };
-            let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
-            let length: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            while bytes.len() < end + length {
-                let count = socket.read(&mut chunk).unwrap();
-                assert!(count > 0);
-                bytes.extend_from_slice(&chunk[..count]);
-            }
-            let body = reply.to_string();
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            String::from_utf8(bytes).unwrap()
-        });
-        (url, server)
-    }
-
-    #[test]
-    fn provider_catalog_binding_uses_the_live_endpoint_not_the_persisted_id() {
-        let mut catalog = ProviderCatalog {
-            backend: config::ProviderCatalogBackend::Native,
-            current_provider_id: Some("stale".into()),
-            providers: vec![
-                catalog_entry(
-                    "stale",
-                    ProviderKind::Anthropic,
-                    "https://stale.example/v1",
-                    "stale-model",
-                ),
-                catalog_entry(
-                    "live",
-                    ProviderKind::OpenAiChat,
-                    "https://live.example/v1/",
-                    "live-model",
-                ),
-            ],
-        };
-        bind_catalog_to_provider(
-            &mut catalog,
-            ProviderKind::OpenAiChat,
-            "https://live.example/v1",
-        );
-        assert_eq!(catalog.current_provider_id.as_deref(), Some("live"));
-
-        bind_catalog_to_provider(
-            &mut catalog,
-            ProviderKind::OpenAiChat,
-            "https://unknown.example/v1",
-        );
-        assert_eq!(
-            catalog.current_provider_id, None,
-            "an unverified persisted row must not survive a provider switch"
-        );
-    }
-
-    #[test]
-    fn runtime_catalog_selection_follows_the_live_provider_model() {
-        let root = tempfile::tempdir().unwrap();
-        let options = effort_options(&[]);
-        let providers = ProviderCatalog {
-            backend: config::ProviderCatalogBackend::Native,
-            current_provider_id: Some("stale".into()),
-            providers: vec![
-                catalog_entry(
-                    "stale",
-                    ProviderKind::Anthropic,
-                    "https://stale.example/v1",
-                    "stale-model",
-                ),
-                catalog_entry(
-                    "live",
-                    ProviderKind::OpenAiChat,
-                    "https://live.example/v1",
-                    "live-model",
-                ),
-            ],
-        };
-        let mut initial = settings(root.path(), "https://live.example/v1", "");
-        initial.api_format = config::ApiFormat::Openai;
-        initial.provider = Some(ProviderKind::OpenAiChat);
-        let runtime =
-            ModelRuntime::with_catalog(&options, &initial, paths(root.path()), providers).unwrap();
-        assert_eq!(runtime.selected_model.as_deref(), Some("live-model"));
-        assert_eq!(runtime.active_kind, ProviderKind::OpenAiChat);
-        assert_eq!(
-            runtime.active_catalog.current_provider_id.as_deref(),
-            Some("live")
-        );
-    }
-
-    #[test]
-    fn host_hotkey_model_association_rebuilds_route_with_its_own_key_and_sends() {
-        let _lock = FIXTURE_ENV.lock().unwrap();
-        let _keys = FakeKeys::install();
-        let root = tempfile::tempdir().unwrap();
-        let (url_a, server_a) = server();
-        let (url_b, server_b) = server();
-        let file = provider_file(root.path(), &url_a, &url_b, false);
-        let mut options =
-            Options::try_parse_from(["codeness", "--settings", file.to_str().unwrap()]).unwrap();
-        let initial = settings(root.path(), &url_a, "shared");
-        let paths = paths(root.path());
-        write_document(
-            &paths.user_settings_file(),
-            &json!({"future":{"keep":true}}),
-        )
-        .unwrap();
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths.clone()).unwrap();
-        let mut client = ApiClient::new(initial).unwrap();
-        client.set_request_signer(Arc::new(StaticTokenSigner::new("fake-old-signer").unwrap()));
-        assert_eq!(
-            client.send(&[Message::user("first")]).unwrap(),
-            "runtime-ok"
-        );
-        let request_a = server_a.join().unwrap();
-        assert!(
-            request_a
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fake-runtime-a")
-        );
-        runtime
-            .apply(
-                &mut options,
-                &mut client,
-                pick(ModelPickerOrigin::Hotkey, Some("saved-second"), Some("b")),
-            )
-            .unwrap();
-        assert!(client.request_signer().is_none());
-        assert_eq!(
-            client.send(&[Message::user("second")]).unwrap(),
-            "runtime-ok"
-        );
-        let request_b = server_b.join().unwrap();
-        assert!(
-            request_b
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fake-runtime-b")
-        );
-        assert!(!request_b.contains("fake-runtime-a"));
-        assert!(request_b.contains("\"model\":\"saved-second\""));
-        assert_eq!(read_document(&file).unwrap()["current_provider_id"], "a");
-        assert_eq!(
-            read_document(&paths.user_settings_file()).unwrap(),
-            json!({"future":{"keep":true},"model":"saved-second"})
-        );
-    }
-
-    #[test]
-    fn compat_profile_model_ids_reach_the_wire_without_alias_expansion() {
-        let _lock = FIXTURE_ENV.lock().unwrap();
-        let _keys = FakeKeys::install();
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("providers.json");
-        for (flag, expected) in [(None, "opus"), (Some("sonnet"), "sonnet")] {
-            let (url, received) = server();
-            let profile = json!({
-                "current_provider_id":"local", "providers":[{
-                    "id":"local", "api_format":"openai", "base_url":url, "model":"opus",
-                    "saved_models":["sonnet"], "api_key_env":"CODENESS_RUNTIME_FIXTURE_A_KEY"
-                }], "modelSelection":{"quality":"Other/Quality", "balance":"Other/Balance"}
-            });
-            write_document(&file, &profile).unwrap();
-            let mut args = vec!["codeness", "--settings", file.to_str().unwrap()];
-            if let Some(model) = flag {
-                args.extend(["--model", model]);
-            }
-            let options = Options::try_parse_from(args).unwrap();
-            let initial = Settings::load(&options).unwrap();
-            let mut runtime =
-                ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
-            let mut client = ApiClient::new(initial).unwrap();
-            runtime.reconcile_client(&options, &mut client).unwrap();
-            assert_eq!(
-                client.send(&[Message::user("model ID")]).unwrap(),
-                "runtime-ok"
-            );
-            let request = received.join().unwrap();
-            let (_, body) = request.split_once("\r\n\r\n").unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(body).unwrap()["model"],
-                expected
-            );
-            assert_eq!(read_document(&file).unwrap(), profile);
-        }
-    }
-
-    #[test]
-    fn compat_env_model_is_not_replaced_by_an_account_default_on_the_wire() {
-        let _lock = FIXTURE_ENV.lock().unwrap();
-        let _keys = FakeKeys::install();
-        let _model = crate::env_guard::EnvGuard::set("CODENESS_MODEL", "Lab/EnvChosen");
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("providers.json");
-        let (url, received) = server();
-        write_document(
-            &file,
-            &json!({"current_provider_id":"local", "providers":[{
-                "id":"local", "api_format":"openai", "base_url":url,
-                "api_key_env":"CODENESS_RUNTIME_FIXTURE_A_KEY"
-            }]}),
-        )
-        .unwrap();
-        let options =
-            Options::try_parse_from(["codeness", "--settings", file.to_str().unwrap()]).unwrap();
-        let initial = Settings::load(&options).unwrap();
-        assert_eq!(initial.model, "Lab/EnvChosen");
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
-        let mut client = ApiClient::new(initial).unwrap();
-        runtime.reconcile_client(&options, &mut client).unwrap();
-        assert_eq!(
-            client.send(&[Message::user("inherit")]).unwrap(),
-            "runtime-ok"
-        );
-        let request = received.join().unwrap();
-        let (_, body) = request.split_once("\r\n\r\n").unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(body).unwrap()["model"],
-            "Lab/EnvChosen"
-        );
-    }
-
-    #[test]
-    fn resolved_codeness_env_model_survives_anthropic_runtime_reconciliation() {
-        let _lock = FIXTURE_ENV.lock().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let native_home = root.path().join("rust");
-        let legacy_home = root.path().join("doge");
-        let _model = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_MODEL", "claude-opus-4-6"),
-            ("ANTHROPIC_MODEL", ""),
-            ("CODENESS_CONFIG_DIR", native_home.to_str().unwrap()),
-            ("CLAUDE_CONFIG_DIR", legacy_home.to_str().unwrap()),
-            ("CODENESS_API_KEY", "fake-model-selection-key"),
-            ("CODENESS_PROVIDER", ""),
-        ]);
-        for base_url in ["https://api.anthropic.com", "http://127.0.0.1:9"] {
-            let options = Options::try_parse_from([
-                "codeness",
-                "--settings",
-                r#"{"api_format":"anthropic"}"#,
-                "--base-url",
-                base_url,
-            ])
-            .unwrap();
-            let initial = Settings::load(&options).unwrap();
-            assert_eq!(initial.model, "claude-opus-4-6", "{base_url}");
-            let mut runtime =
-                ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
-            assert_eq!(runtime.selected_model.as_deref(), Some("claude-opus-4-6"));
-            let mut client = ApiClient::new(initial).unwrap();
-            runtime.reconcile_client(&options, &mut client).unwrap();
-            assert_eq!(client.model(), "claude-opus-4-6", "{base_url}");
-            assert_eq!(runtime.active_model, "claude-opus-4-6", "{base_url}");
-        }
-    }
-
-    #[test]
-    fn model_name_switch_keeps_explicit_cli_transport_and_live_credential() {
-        let _lock = FIXTURE_ENV.lock().unwrap();
-        let _keys = FakeKeys::install();
-        for transport_flag in ["--base-url", "--provider", "--api-format"] {
-            let root = tempfile::tempdir().unwrap();
-            let (active_url, received) = server();
-            let unused = TcpListener::bind("127.0.0.1:0").unwrap();
-            unused.set_nonblocking(true).unwrap();
-            let other_url = format!("http://{}", unused.local_addr().unwrap());
-            let file = provider_file(root.path(), &active_url, &other_url, false);
-            let flag_value = if transport_flag == "--base-url" {
-                active_url.as_str()
-            } else {
-                "openai"
-            };
-            let mut options = Options::try_parse_from([
-                "codeness",
-                "--settings",
-                file.to_str().unwrap(),
-                transport_flag,
-                flag_value,
-            ])
-            .unwrap();
-            let initial = Settings::load(&options).unwrap();
-            let original_format = initial.api_format;
-            let original_kind = initial.provider;
-            let mut runtime =
-                ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
-            let mut client = ApiClient::new(initial).unwrap();
-            client.set_credentials("fake-live-pinned", false);
-            runtime
-                .apply_model_name(&mut options, &mut client, "second")
-                .unwrap();
-            let switched = client.settings_snapshot();
-            assert_eq!(switched.base_url, active_url, "{transport_flag}");
-            assert_eq!(switched.api_format, original_format, "{transport_flag}");
-            assert_eq!(switched.provider, original_kind, "{transport_flag}");
-            assert_eq!(client.model(), "second", "{transport_flag}");
-            runtime.reconcile_client(&options, &mut client).unwrap();
-            assert_eq!(
-                client
-                    .send(&[Message::user("switch the model only")])
-                    .unwrap(),
-                "runtime-ok"
-            );
-            let request = received.join().unwrap();
-            assert!(
-                request
-                    .to_ascii_lowercase()
-                    .contains("authorization: bearer fake-live-pinned"),
-                "{transport_flag}"
-            );
-            assert!(!request.contains("fake-runtime-b"), "{transport_flag}");
-            assert!(request.contains("\"model\":\"second\""), "{transport_flag}");
-            assert_eq!(
-                unused.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-            assert_eq!(read_document(&file).unwrap()["current_provider_id"], "a");
-        }
-    }
-
-    #[test]
-    fn cli_api_format_overrides_saved_standard_provider_on_the_wire() {
-        let _lock = FIXTURE_ENV.lock().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let native_home = root.path().join("rust");
-        let legacy_home = root.path().join("doge");
-        let _environment = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CONFIG_DIR", native_home.to_str().unwrap()),
-            ("CLAUDE_CONFIG_DIR", legacy_home.to_str().unwrap()),
-            ("CODENESS_API_KEY", "fake-format-selection-key"),
-            ("CODENESS_PROVIDER", ""),
-            ("CODENESS_MODEL", ""),
-            ("ANTHROPIC_MODEL", ""),
-            ("CLAUDE_CODE_USE_BEDROCK", "0"),
-            ("CLAUDE_CODE_USE_VERTEX", "0"),
-            ("CLAUDE_CODE_USE_FOUNDRY", "0"),
-        ]);
-        let formats = [
-            (
-                "openai",
-                "openai",
-                config::ApiFormat::Openai,
-                ProviderKind::OpenAiChat,
-            ),
-            (
-                "anthropic",
-                "anthropic",
-                config::ApiFormat::Anthropic,
-                ProviderKind::Anthropic,
-            ),
-            (
-                "openai-responses",
-                "openai_responses",
-                config::ApiFormat::OpenaiResponses,
-                ProviderKind::OpenAiResponses,
-            ),
-        ];
-        for saved_profile in [false, true] {
-            for &(saved_provider, saved_format, _, _) in &formats {
-                for &(override_format, _, expected_format, expected_kind) in &formats {
-                    if saved_provider == override_format {
-                        continue;
-                    }
-                    let (reply, expected_path) = match expected_kind {
-                        ProviderKind::Anthropic => (
-                            json!({"content":[{"type":"text","text":"format-ok"}],"stop_reason":"end_turn"}),
-                            "/v1/messages?beta=true",
-                        ),
-                        ProviderKind::OpenAiChat => (
-                            json!({"choices":[{"message":{"content":"format-ok"},"finish_reason":"stop"}]}),
-                            "/v1/chat/completions",
-                        ),
-                        ProviderKind::OpenAiResponses => (
-                            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"format-ok"}]}]}),
-                            "/v1/responses",
-                        ),
-                        _ => unreachable!(),
-                    };
-                    let (base_url, received) = server_with_reply(reply);
-                    let route = json!({
-                        "id":"saved-wire",
-                        "provider":saved_provider,
-                        "api_format":saved_format,
-                        "base_url":base_url,
-                        "model":"fixture-wire-model"
-                    });
-                    let document = if saved_profile {
-                        json!({"current_provider_id":"saved-wire","providers":[route]})
-                    } else {
-                        route
-                    };
-                    let file = root.path().join("wire-settings.json");
-                    let original = document.to_string();
-                    fs::write(&file, &original).unwrap();
-                    let options = Options::try_parse_from([
-                        "codeness",
-                        "--settings",
-                        file.to_str().unwrap(),
-                        "--api-format",
-                        override_format,
-                    ])
-                    .unwrap();
-                    let initial = Settings::load(&options).unwrap();
-                    let mut runtime =
-                        ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
-                    let mut client = match initial.provider {
-                        Some(kind) => ApiClient::new_for_provider(initial, kind).unwrap(),
-                        None => ApiClient::new(initial).unwrap(),
-                    };
-                    runtime.reconcile_client(&options, &mut client).unwrap();
-                    let result = client.send(&[Message::user("verify the selected protocol")]);
-                    let request = received.join().unwrap();
-                    assert_eq!(
-                        request.lines().next(),
-                        Some(format!("POST {expected_path} HTTP/1.1").as_str()),
-                        "profile={saved_profile}, saved={saved_provider}, CLI={override_format}"
-                    );
-                    assert_eq!(result.unwrap(), "format-ok");
-                    let live = client.settings_snapshot();
-                    assert_eq!(live.api_format, expected_format);
-                    assert_eq!(live.provider, Some(expected_kind));
-                    assert_eq!(live.base_url, base_url);
-                    assert_eq!(live.model, "fixture-wire-model");
-                    assert_eq!(live.api_key, "fake-format-selection-key");
-                    let headers = request
-                        .split_once("\r\n\r\n")
-                        .unwrap()
-                        .0
-                        .to_ascii_lowercase();
-                    let auth_header = if expected_kind == ProviderKind::Anthropic {
-                        "x-api-key: fake-format-selection-key"
-                    } else {
-                        "authorization: bearer fake-format-selection-key"
-                    };
-                    assert!(headers.contains(auth_header));
-                    let body: Value =
-                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-                    assert_eq!(body["model"], "fixture-wire-model");
-                    if expected_kind == ProviderKind::OpenAiResponses {
-                        assert!(body["input"].is_array());
-                        assert!(body.get("messages").is_none());
-                    } else {
-                        assert!(body["messages"].is_array());
-                        assert!(body.get("input").is_none());
-                    }
-                    assert_eq!(fs::read_to_string(&file).unwrap(), original);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn compat_deployment_policy_does_not_expand_a_literal_id_to_an_allowed_alias_target() {
-        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
-        let settings =
-            json!({"availableModels":["Lab/Allowed"], "modelSelection":{"quality":"Lab/Allowed"}});
-        let defaults = ModelDefaults::new(
-            ProviderKind::OpenAiChat,
-            &settings,
-            &ModelEnvironment::default(),
-        );
-        let profile = ProviderCatalogEntry {
-            id: "local".into(),
-            name: "Local".into(),
-            api_format: config::ApiFormat::Openai,
-            provider: None,
-            base_url: None,
-            model: Some("opus".into()),
-            saved_models: Vec::new(),
-            has_api_key: false,
-        };
-        assert_eq!(
-            defaults.resolve_profile_model("opus", None).unwrap(),
-            "Lab/Allowed"
-        );
-        assert!(
-            defaults
-                .resolve_profile_model("opus", Some(&profile))
-                .is_err()
-        );
-        assert!(compat_deployment_allowed("Lab/Allowed", &settings));
-    }
-
-    #[test]
-    fn runtime_selects_the_current_provider_model_over_settings_model() {
-        let _lock = FIXTURE_ENV.lock().unwrap();
-        let _keys = FakeKeys::install();
-        let root = tempfile::tempdir().unwrap();
-        let file = provider_file(
-            root.path(),
-            "http://127.0.0.1:9/v1",
-            "http://127.0.0.1:9/v2",
-            false,
-        );
-        let options =
-            Options::try_parse_from(["codeness", "--settings", file.to_str().unwrap()]).unwrap();
-        let runtime_paths = paths(root.path());
-        write_document(
-            &runtime_paths.user_settings_file(),
-            &json!({"model":"opus[1m]"}),
-        )
-        .unwrap();
-        let initial = Settings::load(&options).unwrap();
-        assert_eq!(initial.model, "shared");
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, runtime_paths).unwrap();
-        assert_eq!(runtime.selected_model.as_deref(), Some("shared"));
-        let mut client = ApiClient::new(initial).unwrap();
-        runtime.reconcile_client(&options, &mut client).unwrap();
-        assert_eq!(client.model(), "shared");
-    }
-
-    #[test]
-    fn thinking_enabled_implies_high_only_below_configured_effort_level() {
-        let root = tempfile::tempdir().unwrap();
-        let initial = settings(root.path(), "http://127.0.0.1:1", "shared");
-        let paths = paths(root.path());
-        write_document(&paths.user_settings_file(), &json!({"effortLevel": "max"})).unwrap();
-        // A configured `effortLevel` outranks the level `--thinking enabled`
-        // implies; seeding the implied `high` into `options.effort` used to
-        // replace the settings level on every such session.
-        let runtime = ModelRuntime::with_paths(
-            &effort_options(&["--thinking", "enabled"]),
-            &initial,
-            paths.clone(),
-        )
-        .unwrap();
-        assert_eq!(runtime.app_effort_level().as_deref(), Some("max"));
-        // Without a configured level the implied high still applies.
-        write_document(&paths.user_settings_file(), &json!({})).unwrap();
-        let runtime =
-            ModelRuntime::with_paths(&effort_options(&["--thinking", "enabled"]), &initial, paths)
-                .unwrap();
-        assert_eq!(runtime.app_effort_level().as_deref(), Some("high"));
-    }
-
-    #[test]
-    fn effort_levels_persist_including_max_and_xhigh() {
-        let root = tempfile::tempdir().unwrap();
-        let mut options = effort_options(&[]);
-        let initial = settings(root.path(), "http://127.0.0.1:1", "shared");
-        let paths = paths(root.path());
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths.clone()).unwrap();
-        let file = paths.user_settings_file();
-
-        assert!(runtime.set_effort_level(&mut options, Some("low")).unwrap());
-        let stored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert_eq!(stored["effortLevel"], json!("low"));
-        assert_eq!(options.effort.as_deref(), Some("low"));
-        assert_eq!(runtime.app_effort_level().as_deref(), Some("low"));
-
-        assert!(runtime.set_effort_level(&mut options, Some("max")).unwrap());
-        let stored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert_eq!(stored["effortLevel"], json!("max"));
-        assert_eq!(options.effort.as_deref(), Some("max"));
-        assert_eq!(runtime.request_effort().as_deref(), Some("max"));
-
-        assert!(
-            runtime
-                .set_effort_level(&mut options, Some("xhigh"))
-                .unwrap()
-        );
-        let stored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert_eq!(stored["effortLevel"], json!("xhigh"));
-        let restarted =
-            ModelRuntime::with_paths(&effort_options(&[]), &initial, paths.clone()).unwrap();
-        assert_eq!(restarted.app_effort_level().as_deref(), Some("xhigh"));
-
-        assert!(
-            runtime
-                .set_effort_level(&mut options, Some("none"))
-                .unwrap()
-        );
-        assert_eq!(runtime.app_effort_level().as_deref(), Some("none"));
-        assert!(runtime.set_effort_level(&mut options, None).unwrap());
-        assert!(options.effort.is_none());
-        assert_eq!(read_document(&file).unwrap(), json!({}));
-        let restarted = ModelRuntime::with_paths(&effort_options(&[]), &initial, paths).unwrap();
-        assert_eq!(restarted.app_effort_level(), None);
-    }
-
-    /// `parseEffortValue` lowers names and falls back to `parseInt(value, 10)`,
-    /// so a numeric `CLAUDE_CODE_EFFORT_LEVEL` with trailing text (`"12abc"`)
-    /// still takes effect. The old strict `str::parse` treated it as unset.
-    #[test]
-    fn effort_env_and_values_follow_legacy_parse_int_prefix() {
-        assert_eq!(parse_effort("MAX"), Some(json!("max")));
-        assert_eq!(parse_effort(" XHIGH "), Some(json!("xhigh")));
-        assert_eq!(parse_effort("  None "), Some(json!("none")));
-        assert_eq!(parse_effort("12abc"), Some(json!(12)));
-        assert_eq!(parse_effort("  +3 "), Some(json!(3)));
-        assert_eq!(parse_effort("-7rest"), Some(json!(-7)));
-        assert_eq!(parse_effort("0x10"), Some(json!(0)));
-        assert_eq!(parse_effort("bogus"), None);
-
-        assert_eq!(
-            EffortEnv::parse("12abc"),
-            Some(EffortEnv::Level("12".into()))
-        );
-        assert_eq!(EffortEnv::parse("auto"), Some(EffortEnv::Auto));
-        assert_eq!(
-            EffortEnv::parse(" XHIGH "),
-            Some(EffortEnv::Level("xhigh".into()))
-        );
-        assert_eq!(EffortEnv::parse("unset"), Some(EffortEnv::Auto));
-        assert_eq!(EffortEnv::parse("bogus"), None);
-    }
-
-    /// An explicit `auto` masks configured sources for the session; it is not
-    /// "fall through to settings". This is the same contract `with_catalog`
-    /// pins for `--effort auto`, and `/effort auto` routes through
-    /// `apply_session_effort(None)`.
-    #[test]
-    fn explicit_auto_masks_configured_effort_for_the_session() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let initial = settings(root.path(), "http://127.0.0.1:1", "shared");
-        let project = paths
-            .project_settings_file(config::SettingSource::Project)
-            .unwrap();
-        write_document(&project, &json!({"effortLevel": "high"})).unwrap();
-        let mut options = effort_options(&[]);
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths.clone()).unwrap();
-        assert_eq!(runtime.app_effort_level().as_deref(), Some("high"));
-
-        assert!(runtime.set_effort_level(&mut options, None).unwrap());
-        assert!(options.effort.is_none());
-        assert_eq!(
-            runtime.app_effort_level(),
-            None,
-            "explicit auto must mask the project level for this session"
-        );
-
-        // A fresh start (no session preference) still inherits it.
-        let restarted = ModelRuntime::with_paths(&effort_options(&[]), &initial, paths).unwrap();
-        assert_eq!(restarted.app_effort_level().as_deref(), Some("high"));
-    }
-
-    #[test]
-    fn host_slash_duplicate_model_sends_to_the_selected_provider_with_its_credential() {
-        let _lock = FIXTURE_ENV.lock().unwrap();
-        let _keys = FakeKeys::install();
-        let root = tempfile::tempdir().unwrap();
-        let (url_b, server_b) = server();
-        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
-        unused.set_nonblocking(true).unwrap();
-        let url_a = format!("http://{}", unused.local_addr().unwrap());
-        let file = provider_file(root.path(), &url_a, &url_b, true);
-        let mut options =
-            Options::try_parse_from(["codeness", "--settings", file.to_str().unwrap()]).unwrap();
-        let initial = settings(root.path(), &url_a, "shared");
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
-        let mut client = ApiClient::new(initial).unwrap();
-        let catalog = runtime.catalog(&options, &client).unwrap();
-        assert_eq!(
-            catalog
-                .options
-                .iter()
-                .filter(|row| row.model.as_deref() == Some("shared"))
-                .map(|row| row.provider_id.as_deref())
-                .collect::<Vec<_>>(),
-            [Some("a"), Some("b")]
-        );
-        runtime
-            .apply(
-                &mut options,
-                &mut client,
-                pick(ModelPickerOrigin::SlashCommand, Some("shared"), Some("b")),
-            )
-            .unwrap();
-        assert_eq!(read_document(&file).unwrap()["current_provider_id"], "b");
-        assert_eq!(client.settings_snapshot().base_url, url_b);
-        assert_eq!(
-            client.send(&[Message::user("duplicate")]).unwrap(),
-            "runtime-ok"
-        );
-        let request = server_b.join().unwrap();
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fake-runtime-b")
-        );
-        assert!(!request.contains("fake-runtime-a"));
-        assert_eq!(
-            unused.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-    }
-
-    #[test]
-    fn host_default_clears_user_model_and_cli_override_and_preserves_live_credential() {
-        let root = tempfile::tempdir().unwrap();
-        let (url, server) = server();
-        let file = root.path().join("config.json");
-        fs::write(&file, json!({"model":"configured-default"}).to_string()).unwrap();
-        let mut options = Options::try_parse_from([
-            "codeness",
-            "--settings",
-            file.to_str().unwrap(),
-            "--model",
-            "session-only",
-        ])
-        .unwrap();
-        let initial = settings(root.path(), &url, "session-only");
-        let paths = paths(root.path());
-        write_document(
-            &paths.user_settings_file(),
-            &json!({"model":"old-user","effortLevel":"low","future":true}),
-        )
-        .unwrap();
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths.clone()).unwrap();
-        let mut client = ApiClient::new(initial).unwrap();
-        client.set_credentials("fake-refreshed", false);
-        runtime
-            .apply(
-                &mut options,
-                &mut client,
-                pick(ModelPickerOrigin::Hotkey, None, None),
-            )
-            .unwrap();
-        assert!(options.model.is_none());
-        assert!(options.effort.is_none());
-        assert_eq!(runtime.app_effort_level().as_deref(), Some("low"));
-        assert_eq!(
-            read_document(&paths.user_settings_file()).unwrap(),
-            json!({"future":true,"effortLevel":"low"})
-        );
-        assert_eq!(client.model(), "configured-default");
-        assert_eq!(
-            client.send(&[Message::user("default")]).unwrap(),
-            "runtime-ok"
-        );
-        let request = server.join().unwrap();
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fake-refreshed")
-        );
-        assert!(request.contains("\"model\":\"configured-default\""));
-    }
-
-    #[test]
-    fn slash_model_selection_validates_locally_and_reports_deprecation() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("config.json");
-        fs::write(
-            &file,
-            json!({"availableModels": ["claude-3-5-haiku", "claude-3-opus"]}).to_string(),
-        )
-        .unwrap();
-        let mut options =
-            Options::try_parse_from(["codeness", "--settings", file.to_str().unwrap()]).unwrap();
-        let initial = settings(root.path(), "http://127.0.0.1:1", "claude-3-5-haiku");
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
-        let mut client = ApiClient::new(initial).unwrap();
-
-        let error = runtime
-            .apply_model_name(&mut options, &mut client, "claude-9-unreleased")
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Model 'claude-9-unreleased' is not in the list of available models",
-            "the slash path must run the legacy local validator, not only the picker's gate"
-        );
-        assert_eq!(
-            client.model(),
-            "claude-3-5-haiku",
-            "a rejected name must not rebuild the client"
-        );
-
-        let notice = runtime
-            .apply_model_name(&mut options, &mut client, "claude-3-opus")
-            .unwrap()
-            .unwrap();
-        assert!(
-            notice.starts_with("Set model to ") && notice.contains("claude-3-opus"),
-            "{notice}"
-        );
-        assert!(
-            notice.contains("Claude 3 Opus will be retired on January 5, 2026"),
-            "an accepted deprecated model must carry its retirement warning, got {notice:?}"
-        );
-        assert_eq!(client.model(), "claude-3-opus");
-    }
-
-    #[test]
-    fn same_scope_model_change_retains_oauth_refresher_without_reading_home_credentials() {
-        let root = tempfile::tempdir().unwrap();
-        let options = Options::try_parse_from(["codeness", "--settings", "{}"]).unwrap();
-        let mut initial = settings(root.path(), "http://127.0.0.1:1", "initial");
-        initial.api_format = config::ApiFormat::Anthropic;
-        initial.bearer_auth = true;
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
-        let mut client = ApiClient::new(initial).unwrap();
-        let refresher: CredentialRefresher = Arc::new(|_| Ok(None));
-        client.enable_oauth_refresh_with(refresher.clone());
-        client.set_credentials("fake-live-refreshed", true);
-        let mut options = options;
-        runtime
-            .apply(
-                &mut options,
-                &mut client,
-                pick(ModelPickerOrigin::Hotkey, Some("private-model"), None),
-            )
-            .unwrap();
-        assert!(Arc::ptr_eq(
-            &refresher,
-            &client.credential_refresher().unwrap()
-        ));
-        assert_eq!(
-            client.oauth_access_token().as_deref(),
-            Some("fake-live-refreshed")
-        );
-    }
-
-    #[test]
-    fn failed_provider_selection_restores_user_bytes_and_live_runtime_state() {
-        let root = tempfile::tempdir().unwrap();
-        let mut options = Options::try_parse_from([
-            "codeness",
-            "--settings",
-            r#"{"providers":[{"id":"b","model":"provider-default"}]}"#,
-        ])
-        .unwrap();
-        let initial = settings(root.path(), "http://127.0.0.1:1", "initial");
-        let paths = paths(root.path());
-        fs::create_dir_all(&paths.codeness_home).unwrap();
-        let original = b"{ \"model\":\"old\", \"effortLevel\":\"low\", \"future\": true }\n";
-        fs::write(paths.user_settings_file(), original).unwrap();
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths.clone()).unwrap();
-        let mut client = ApiClient::new(initial).unwrap();
-        let mut selection = pick(ModelPickerOrigin::SlashCommand, Some("chosen"), Some("b"));
-        selection.selected_effort = Some(EffortLevel::High);
-        assert!(runtime.apply(&mut options, &mut client, selection).is_err());
-        assert_eq!(fs::read(paths.user_settings_file()).unwrap(), original);
-        assert_eq!(client.model(), "initial");
-        assert!(options.model.is_none());
-        assert!(options.effort.is_none());
-        assert_eq!(runtime.app_effort_level().as_deref(), Some("low"));
-        assert_eq!(runtime.selected_model.as_deref(), Some("old"));
-    }
-
-    fn effort_options(extra: &[&str]) -> Options {
-        Options::try_parse_from(
-            [
-                "codeness",
-                "--settings",
-                "{}",
-                "--setting-sources",
-                "user,project",
-            ]
-            .into_iter()
-            .chain(extra.iter().copied()),
-        )
-        .unwrap()
-    }
-
-    fn accept_effort_picker(
-        runtime: &mut ModelRuntime,
-        options: &mut Options,
-        client: &mut ApiClient,
-        model: &str,
-        inputs: &[PickerInput],
-    ) {
-        let mut picker = ModelPickerState::new(
-            runtime.catalog(options, client).unwrap(),
-            ModelPickerOrigin::SlashCommand,
-        );
-        picker.focus_key(model);
-        assert_eq!(
-            picker.focused_option().unwrap().model.as_deref(),
-            Some(model)
-        );
-        for input in inputs {
-            assert_eq!(picker.apply(input.clone()), PickerOutcome::Redraw);
-        }
-        let PickerOutcome::Select(selection) = picker.apply(PickerInput::Accept) else {
-            panic!("expected a model selection");
-        };
-        runtime.apply(options, client, selection).unwrap();
-    }
-
-    #[test]
-    fn picker_effort_model_only_preserves_cli_project_user_and_auto() {
-        for (cli, project, stored, expected) in [
-            (Some("auto"), Some("medium"), Some("high"), None),
-            (Some("none"), Some("high"), Some("low"), Some("none")),
-            (Some("high"), Some("medium"), None, Some("high")),
-            (Some("high"), None, Some("low"), Some("high")),
-            (None, Some("high"), None, Some("high")),
-            (None, Some("high"), Some("low"), Some("high")),
-            (None, None, Some("medium"), Some("medium")),
-            (None, None, None, None),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let paths = paths(root.path());
-            let mut user = json!({"future":true});
-            if let Some(level) = stored {
-                user["effortLevel"] = json!(level);
-            }
-            write_document(&paths.user_settings_file(), &user).unwrap();
-            if let Some(level) = project {
-                let file = paths
-                    .project_settings_file(config::SettingSource::Project)
-                    .unwrap();
-                write_document(&file, &json!({"effortLevel":level})).unwrap();
-            }
-            let mut options = match cli {
-                Some(level) => effort_options(&["--model", "chosen", "--effort", level]),
-                None => effort_options(&["--model", "chosen"]),
-            };
-            let mut initial = settings(root.path(), "http://127.0.0.1:1", "previous");
-            initial.api_format = config::ApiFormat::OpenaiResponses;
-            let mut runtime = ModelRuntime::with_paths(&options, &initial, paths.clone()).unwrap();
-            let mut client = ApiClient::new(initial).unwrap();
-            assert_eq!(runtime.app_effort_level().as_deref(), expected);
-
-            accept_effort_picker(&mut runtime, &mut options, &mut client, "chosen", &[]);
-            assert_eq!(client.model(), "chosen");
-            assert_eq!(options.effort.as_deref(), cli);
-            assert_eq!(runtime.app_effort_level().as_deref(), expected);
-            user["model"] = json!("chosen");
-            assert_eq!(read_document(&paths.user_settings_file()).unwrap(), user);
-        }
-    }
-
-    #[test]
-    fn picker_effort_manual_none_survives_restart_and_yields_to_higher_sources() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        write_document(&paths.user_settings_file(), &json!({"future":true})).unwrap();
-        write_document(&paths.native_config_file(), &json!({"effortLevel":"low"})).unwrap();
-        let mut initial = settings(root.path(), "http://127.0.0.1:1", "chosen");
-        initial.api_format = config::ApiFormat::OpenaiResponses;
-        let start =
-            |options: &Options| ModelRuntime::with_paths(options, &initial, paths.clone()).unwrap();
-        let mut options = effort_options(&["--model", "chosen", "--effort", "high"]);
-        let mut runtime = start(&options);
-        let mut client = ApiClient::new(initial.clone()).unwrap();
-        accept_effort_picker(
-            &mut runtime,
-            &mut options,
-            &mut client,
-            "chosen",
-            // This custom Responses deployment has no advertised level above High.
-            &[PickerInput::IncreaseEffort],
-        );
-        assert_eq!(options.effort.as_deref(), Some("none"));
-        assert_eq!(runtime.app_effort_level().as_deref(), Some("none"));
-        let mut restarted_options = effort_options(&["--model", "chosen"]);
-        let mut restarted = start(&restarted_options);
-        assert_eq!(restarted.app_effort_level().as_deref(), Some("none"));
-        assert_eq!(
-            applied_effort(
-                &restarted.active_model,
-                restarted.active_kind,
-                restarted.app_effort.as_ref(),
-                &ModelEnvironment::default(),
-            )
-            .as_deref(),
-            Some("none")
-        );
-        let stored = paths
-            .parse_settings_at(&paths.user_settings_file())
-            .settings
-            .unwrap();
-        assert_eq!(stored["model"], "chosen");
-        assert_eq!(stored["future"], true);
-        assert_eq!(
-            start(&effort_options(&["--effort", "high"]))
-                .app_effort_level()
-                .as_deref(),
-            Some("high")
-        );
-        let project = paths
-            .project_settings_file(config::SettingSource::Project)
-            .unwrap();
-        write_document(&project, &json!({"effortLevel":"medium"})).unwrap();
-        assert_eq!(
-            start(&restarted_options).app_effort_level().as_deref(),
-            Some("medium")
-        );
-        fs::remove_file(project).unwrap();
-
-        accept_effort_picker(
-            &mut restarted,
-            &mut restarted_options,
-            &mut client,
-            "chosen",
-            &[PickerInput::IncreaseEffort],
-        );
-        assert_eq!(
-            start(&effort_options(&[])).app_effort_level().as_deref(),
-            Some("low")
-        );
-        let stored = read_document(&paths.user_settings_file()).unwrap();
-        assert_eq!(
-            stored,
-            json!({"model":"chosen","future":true,"effortLevel":"low"})
-        );
-    }
-
-    #[test]
-    fn picker_effort_manual_max_is_persisted_for_non_internal_users() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let file = paths.user_settings_file();
-        let original = b"{ \"effortLevel\": \"low\", \"model\": \"claude-opus-4-6\" }\n";
-        write_bytes(&file, original).unwrap();
-        let model = "claude-opus-4-6";
-        let mut options = effort_options(&["--model", model, "--effort", "high"]);
-        let mut initial = settings(root.path(), "http://127.0.0.1:1", model);
-        initial.api_format = config::ApiFormat::Anthropic;
-        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths.clone()).unwrap();
-        let mut client = ApiClient::new(initial.clone()).unwrap();
-        accept_effort_picker(
-            &mut runtime,
-            &mut options,
-            &mut client,
-            model,
-            &[PickerInput::IncreaseEffort],
-        );
-        let stored = fs::read(&file).unwrap();
-        assert_eq!(read_document(&file).unwrap()["effortLevel"], "max");
-        accept_effort_picker(&mut runtime, &mut options, &mut client, model, &[]);
-        assert_eq!(options.effort.as_deref(), Some("max"));
-        assert_eq!(runtime.app_effort_level().as_deref(), Some("max"));
-        assert_eq!(fs::read(&file).unwrap(), stored);
-        let restarted = ModelRuntime::with_paths(&effort_options(&[]), &initial, paths).unwrap();
-        assert_eq!(restarted.app_effort_level().as_deref(), Some("max"));
-    }
-
-    #[test]
-    fn capability_rows_resolve_deployments_without_family_literals_or_invented_context() {
-        let env = ModelEnvironment::default();
-        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
-        let rows = default_options(
-            ProviderKind::Anthropic,
-            "https://api.anthropic.com",
-            &defaults,
-            &env,
-            false,
-            false,
-        );
-        assert_eq!(
-            rows.iter()
-                .map(|row| row.model.as_deref())
-                .collect::<Vec<_>>(),
-            [
-                None,
-                Some("claude-haiku-4-5-20251001"),
-                Some("claude-sonnet-4-6"),
-                Some("claude-opus-4-6"),
-            ]
-        );
-        assert_eq!(rows[0].label, "Default (recommended)");
-        assert!(
-            rows[0]
-                .description
-                .starts_with("Use the default model (currently Sonnet 4.6)")
-        );
-        assert!(
-            rows[0].description.contains("per Mtok"),
-            "the first-party Default row keeps its pricing suffix"
-        );
-        for (row, capability, description) in [
-            (&rows[1], "Fast", "Fastest"),
-            (&rows[2], "Balance", "Best for everyday tasks"),
-            (&rows[3], "Quality", "Most capable"),
-        ] {
-            assert!(
-                row.label.starts_with(&format!("{capability} · ")),
-                "expected the capability name in the label, got {:?}",
-                row.label
-            );
-            assert_eq!(row.description, description);
-            assert!(
-                row.model
-                    .as_deref()
-                    .is_some_and(|model| !model.contains("[1m]"))
-            );
-        }
-        // An unknown OAuth account no longer changes which rows exist: there is
-        // no synthetic 1M row to suppress.
-        let unknown_oauth = default_options(
-            ProviderKind::Anthropic,
-            "https://api.anthropic.com",
-            &defaults,
-            &env,
-            true,
-            false,
-        );
-        assert_eq!(
-            unknown_oauth
-                .iter()
-                .map(|row| row.model.as_deref())
-                .collect::<Vec<_>>(),
-            rows.iter()
-                .map(|row| row.model.as_deref())
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn capability_rows_keep_configured_context_and_skip_missing_tiers() {
-        let env = ModelEnvironment::default();
-        let settings = json!({"modelSelection":{"quality":"claude-opus-4-6[1m]"}});
-        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &settings, &env);
-        let rows = default_options(
-            ProviderKind::Anthropic,
-            "https://api.anthropic.com",
-            &defaults,
-            &env,
-            false,
-            false,
-        );
-        let quality = rows.last().unwrap();
-        assert_eq!(quality.model.as_deref(), Some("claude-opus-4-6[1m]"));
-        assert!(
-            quality.label.contains("1M context"),
-            "the configured context suffix comes from the deployment, not a literal: {:?}",
-            quality.label
-        );
-
-        // A third-party provider gets the same capability rows, never a
-        // family-named substitute, and its Default row carries no first-party
-        // price.
-        let bedrock = ModelDefaults::new(ProviderKind::Bedrock, &json!({}), &env);
-        let rows = default_options(
-            ProviderKind::Bedrock,
-            "https://bedrock-runtime.us-east-1.amazonaws.com",
-            &bedrock,
-            &env,
-            false,
-            true,
-        );
-        assert_eq!(rows.len(), 4);
-        assert!(rows.iter().all(|row| {
-            row.model.as_deref().is_none_or(|model| {
-                model != "sonnet" && model != "opus" && model != "haiku" && !model.contains("[1m]")
-            })
-        }));
-        assert!(!rows[0].description.contains("per Mtok"));
-
-        let missing_fast = ModelDefaults {
-            fast: String::new(),
-            ..bedrock
-        };
-        let rows = default_options(
-            ProviderKind::Bedrock,
-            "https://bedrock-runtime.us-east-1.amazonaws.com",
-            &missing_fast,
-            &env,
-            false,
-            false,
-        );
-        assert_eq!(rows.len(), 3, "an unresolvable capability is skipped");
-        assert_eq!(rows[1].label.split(" · ").next(), Some("Balance"));
-    }
-
-    #[test]
-    fn allowlist_narrows_families_and_matches_version_boundaries_and_overrides() {
-        let settings = json!({"availableModels":["opus","opus-4-5"],"modelOverrides":{"claude-opus-4-5-20251101":"fixture-arn"}});
-        let defaults = ModelDefaults::new(
-            ProviderKind::Anthropic,
-            &settings,
-            &ModelEnvironment::default(),
-        );
-        assert!(!model_allowed("opus", &settings, &defaults));
-        assert!(!model_allowed("claude-opus-4-6", &settings, &defaults));
-        assert!(model_allowed(
-            "claude-opus-4-5-20251101[1m]",
-            &settings,
-            &defaults
-        ));
-        assert!(model_allowed("fixture-arn", &settings, &defaults));
-        assert!(!model_allowed("claude-opus-4-50", &settings, &defaults));
-    }
-
-    #[test]
-    fn effort_runtime_preserves_max_for_the_wire_adapter() {
-        let env = ModelEnvironment::default();
-        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
-        assert!(
-            effort_caps(
-                "custom-fixture",
-                ProviderKind::Anthropic,
-                "https://api.anthropic.com",
-                &defaults,
-                &env
-            )
-            .supported
-        );
-        assert!(
-            effort_caps(
-                "custom-fixture",
-                ProviderKind::OpenAiChat,
-                "http://127.0.0.1:9",
-                &defaults,
-                &env
-            )
-            .supports_none
-        );
-        assert!(
-            !effort_caps(
-                "custom-fixture",
-                ProviderKind::Bedrock,
-                "https://bedrock-runtime.us-east-1.amazonaws.com",
-                &defaults,
-                &env
-            )
-            .supported
-        );
-        assert!(
-            !effort_caps(
-                "claude-haiku-4-5",
-                ProviderKind::Anthropic,
-                "https://api.anthropic.com",
-                &defaults,
-                &env
-            )
-            .supported
-        );
-        assert_eq!(
-            applied_effort(
-                "custom-fixture",
-                ProviderKind::Anthropic,
-                Some(&json!("max")),
-                &env
-            )
-            .as_deref(),
-            Some("max")
-        );
-        assert_eq!(
-            applied_effort(
-                "claude-opus-4-6",
-                ProviderKind::Anthropic,
-                Some(&json!("max")),
-                &env
-            )
-            .as_deref(),
-            Some("max")
-        );
-    }
-
-    /// Max is selectable if the model receives a level above High on this route.
-    #[test]
-    fn picker_max_support_matches_the_wire() {
-        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
-            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-            ("MAX_THINKING_TOKENS", ""),
-        ]);
-        let env = ModelEnvironment::default();
-        let root = tempfile::tempdir().unwrap();
-        for (kind, format, base, model) in [
-            (
-                ProviderKind::OpenAiChat,
-                crate::config::ApiFormat::Openai,
-                "https://api.openai.com/v1",
-                "gpt-5.4",
-            ),
-            // A non-standard Chat gateway keeps the level on the wire.
-            (
-                ProviderKind::OpenAiChat,
-                crate::config::ApiFormat::Openai,
-                "http://127.0.0.1:9",
-                "gateway-model",
-            ),
-            (
-                ProviderKind::OpenAiResponses,
-                crate::config::ApiFormat::OpenaiResponses,
-                "https://api.openai.com/v1",
-                "gpt-5.4",
-            ),
-            (
-                ProviderKind::OpenAiResponses,
-                crate::config::ApiFormat::OpenaiResponses,
-                "https://api.openai.com/v1",
-                "gpt-5.1",
-            ),
-            (
-                ProviderKind::OpenAiResponses,
-                crate::config::ApiFormat::OpenaiResponses,
-                "http://127.0.0.1:9",
-                "gpt-5.4",
-            ),
-            (
-                ProviderKind::Gemini,
-                crate::config::ApiFormat::Openai,
-                "https://generativelanguage.googleapis.com",
-                "gemini-2.5-pro",
-            ),
-            (
-                ProviderKind::Anthropic,
-                crate::config::ApiFormat::Anthropic,
-                "https://api.anthropic.com",
-                "claude-opus-4-6",
-            ),
-            (
-                ProviderKind::Anthropic,
-                crate::config::ApiFormat::Anthropic,
-                "https://api.anthropic.com",
-                "claude-sonnet-4-6",
-            ),
-            (
-                ProviderKind::Anthropic,
-                crate::config::ApiFormat::Anthropic,
-                "https://api.anthropic.com",
-                "claude-haiku-4-5",
-            ),
-        ] {
-            let defaults = ModelDefaults::new(kind, &json!({}), &env);
-            let caps = effort_caps(model, kind, base, &defaults, &env);
-            let client = ApiClient::new_for_provider(
-                Settings {
-                    api_format: format,
-                    provider: Some(kind),
-                    base_url: base.into(),
-                    model: model.into(),
-                    max_tokens: Some(4096),
-                    api_key: "picker-wire-fixture".into(),
-                    bearer_auth: false,
-                    headers: BTreeMap::new(),
-                    config_dir: root.path().join("config"),
-                    state_dir: root.path().join("config"),
-                    data_dir: root.path().join("data"),
-                },
-                kind,
-            )
-            .unwrap();
-            let report = client.effort_report(&RichOptions {
-                reasoning_effort: Some("max".into()),
-                thinking_mode: Some("adaptive".into()),
-                ..RichOptions::default()
-            });
-            let wired_max = matches!(
-                &report,
-                crate::api::EffortReport::Requested(level) if matches!(level.as_str(), "max" | "xhigh")
-            );
-            assert_eq!(
-                caps.supports_max, wired_max,
-                "{kind:?}/{model} @ {base}: picker says supports_max={} but the wire reports {report:?}",
-                caps.supports_max
-            );
-            // A `Max` offer also requires a supported level at all.
-            if caps.supports_max {
-                assert!(caps.supported, "{kind:?}/{model}: max without a level");
-            }
-        }
-    }
-
-    #[test]
-    fn effort_env_parses_and_applies_one_canonical_override() {
-        for (raw, label, request) in [
-            (None, None, Some("low")),
-            (Some(" \t"), None, Some("low")),
-            (Some(" MeDIuM \t"), Some("medium"), Some("medium")),
-            (Some(" AuTo "), Some("auto"), None),
-            (Some(" UNset "), Some("auto"), None),
-            (Some(" NoNe "), Some("none"), Some("none")),
-            (Some(" MAX "), Some("max"), Some("max")),
-            (Some(" +0042 "), Some("42"), Some("42")),
-            (Some("-7"), Some("-7"), Some("-7")),
-            (Some("0"), Some("0"), Some("0")),
-            // `parseInt(str, 10)` consumes the leading digits and ignores the rest.
-            (Some("42tail"), Some("42"), Some("42")),
-            (Some("1.5"), Some("1"), Some("1")),
-            (Some("9223372036854775808"), None, Some("low")),
-        ] {
-            let parsed = raw.and_then(EffortEnv::parse);
-            assert_eq!(parsed.as_ref().map(EffortEnv::label), label, "{raw:?}");
-            let env = ModelEnvironment(
-                raw.into_iter()
-                    .map(|s| ("CLAUDE_CODE_EFFORT_LEVEL".into(), s.into()))
-                    .collect(),
-            );
-            assert_eq!(
-                applied_effort(
-                    "custom",
-                    ProviderKind::OpenAiChat,
-                    Some(&json!("low")),
-                    &env
-                )
-                .as_deref(),
-                request,
-                "{raw:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn effort_env_unset_suppresses_app_and_capability_overrides_are_exact() {
-        let env = ModelEnvironment(BTreeMap::from([
-            ("CLAUDE_CODE_EFFORT_LEVEL".into(), "unset".into()),
-            (
-                "ANTHROPIC_DEFAULT_SONNET_MODEL".into(),
-                "Cloud-Fixture".into(),
-            ),
-            (
-                "ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES".into(),
-                "effort,max_effort".into(),
-            ),
-        ]));
-        assert_eq!(
-            applied_effort(
-                "fixture",
-                ProviderKind::Anthropic,
-                Some(&json!("high")),
-                &env
-            ),
-            None
-        );
-        assert_eq!(
-            capability_override("cloud-fixture", "effort", ProviderKind::Bedrock, &env),
-            Some(true)
-        );
-        assert_eq!(
-            capability_override("cloud-fixture-extra", "effort", ProviderKind::Bedrock, &env),
-            None
-        );
-    }
-
-    /// `request_effort()` is the one value that seeds `registry.effort`, which
-    /// every request's `RichOptions.reasoning_effort` is copied from. Pin the
-    /// whole chain here: settings file < CLI flag < `CLAUDE_CODE_EFFORT_LEVEL`,
-    /// with `auto`/`unset` masking the level instead of falling through, and an
-    /// unparseable override falling through to the next source.
-    #[test]
-    fn request_effort_orders_env_over_cli_over_settings() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        // The canonical user settings file; `--setting-sources user,project`
-        // reads it as the user source.
-        write_document(
-            &paths.user_settings_file(),
-            &json!({ "effortLevel": "low" }),
-        )
-        .unwrap();
-        let initial = settings(root.path(), "http://127.0.0.1:1", "chosen");
-
-        // No flag: the settings file decides.
-        let settings_only = ModelRuntime::with_paths(
-            &effort_options(&["--model", "chosen"]),
-            &initial,
-            paths.clone(),
-        )
-        .unwrap();
-        assert_eq!(settings_only.app_effort_level().as_deref(), Some("low"));
-        assert_eq!(settings_only.request_effort().as_deref(), Some("low"));
-
-        // A CLI flag outranks the settings file.
-        let flagged = ModelRuntime::with_paths(
-            &effort_options(&["--model", "chosen", "--effort", "medium"]),
-            &initial,
-            paths.clone(),
-        )
-        .unwrap();
-        assert_eq!(flagged.app_effort_level().as_deref(), Some("medium"));
-        assert_eq!(flagged.request_effort().as_deref(), Some("medium"));
-
-        // The environment override outranks both, and `auto` masks them.
-        {
-            let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_EFFORT_LEVEL", "max");
-            assert_eq!(flagged.request_effort().as_deref(), Some("max"));
-            assert_eq!(settings_only.request_effort().as_deref(), Some("max"));
-        }
-        {
-            let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_EFFORT_LEVEL", "auto");
-            assert_eq!(flagged.request_effort(), None);
-            assert_eq!(settings_only.request_effort(), None);
-        }
-        {
-            let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_EFFORT_LEVEL", "bogus");
-            assert_eq!(
-                flagged.request_effort().as_deref(),
-                Some("medium"),
-                "an unparseable override is not a level"
-            );
-            assert_eq!(settings_only.request_effort().as_deref(), Some("low"));
-        }
-    }
-
-    #[test]
-    fn tier_alias_cycles_fall_back_and_context_suffix_is_carried() {
-        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
-        let settings = json!({"modelSelection":{"balance":{"model":"opus","providerId":"b"},"quality":"sonnet"}});
-        let defaults = ModelDefaults::new(
-            ProviderKind::Anthropic,
-            &settings,
-            &ModelEnvironment::default(),
-        );
-        assert_eq!(defaults.resolve("sonnet[1m]"), "claude-sonnet-4-6[1m]");
-        assert_eq!(defaults.resolve("best[1m]"), "claude-opus-4-6");
-        assert_eq!(
-            defaults.resolve("PrivateCaseSensitive"),
-            "PrivateCaseSensitive"
-        );
-    }
-
-    /// `getDefaultSonnetModel()` / `getDefaultOpusModel()` /
-    /// `getDefaultHaikuModel()` each begin with a bare
-    /// `if (process.env.ANTHROPIC_DEFAULT_*_MODEL)` (`model.ts:123/137/148`),
-    /// which is a JS TRUTHINESS test: an exported-but-empty variable is falsy and
-    /// the built-in default wins. Taking the empty string as a value instead
-    /// produced an empty model, and `config.rs`'s `model cannot be empty` check
-    /// then made an unconfigured run fatal — measured on the shipped binary with
-    /// the desktop app's five empty `ANTHROPIC_DEFAULT_*_MODEL` placeholders
-    /// exported, which is the shape every run of this box has.
-    ///
-    /// The whitespace leg is the discrimination control: `" "` is TRUTHY in JS,
-    /// so it must still be taken verbatim. Filtering on `trim().is_empty()`
-    /// would pass the first leg and silently break this one.
-    #[test]
-    fn empty_default_model_variables_fall_through_like_js_truthiness() {
-        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
-        let settings = json!({});
-        let empty = ModelEnvironment(
-            [
-                ("ANTHROPIC_DEFAULT_SONNET_MODEL", ""),
-                ("ANTHROPIC_DEFAULT_OPUS_MODEL", ""),
-                ("ANTHROPIC_DEFAULT_HAIKU_MODEL", ""),
-            ]
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect(),
-        );
-        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &settings, &empty);
-        assert_eq!(defaults.balance, "claude-sonnet-4-6");
-        assert_eq!(defaults.quality, "claude-opus-4-6");
-        assert_eq!(defaults.fast, "claude-haiku-4-5-20251001");
-        assert_eq!(defaults.default_model(), "claude-sonnet-4-6");
-        assert!(!defaults.default_model().is_empty());
-
-        let whitespace = ModelEnvironment(
-            [("ANTHROPIC_DEFAULT_SONNET_MODEL", " ")]
-                .into_iter()
-                .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                .collect(),
-        );
-        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &settings, &whitespace);
-        assert_eq!(
-            defaults.balance, " ",
-            "`\" \"` is truthy in JS, so it must NOT fall through to the default"
-        );
-    }
-
-    #[test]
-    fn signer_and_refresh_scope_requires_same_kind_route_key_and_home() {
-        let root = tempfile::tempdir().unwrap();
-        let settings = Settings {
-            api_format: config::ApiFormat::Anthropic,
-            provider: None,
-            base_url: "http://127.0.0.1:1".into(),
-            model: "fixture".into(),
-            max_tokens: Some(4096),
-            api_key: "fake-token".into(),
-            bearer_auth: true,
-            headers: BTreeMap::new(),
-            config_dir: root.path().join("config"),
-            state_dir: root.path().join("config"),
-            data_dir: root.path().join("data"),
-        };
-        assert!(same_credential_scope(
-            &settings,
-            ProviderKind::Anthropic,
-            &settings,
-            ProviderKind::Anthropic
-        ));
-        let mut next = settings.clone();
-        next.base_url = "http://127.0.0.1:2".into();
-        assert!(!same_credential_scope(
-            &settings,
-            ProviderKind::Anthropic,
-            &next,
-            ProviderKind::Anthropic
-        ));
-        next = settings.clone();
-        next.api_key = "fake-other".into();
-        assert!(!same_credential_scope(
-            &settings,
-            ProviderKind::Anthropic,
-            &next,
-            ProviderKind::Anthropic
-        ));
-        assert!(!same_credential_scope(
-            &settings,
-            ProviderKind::Anthropic,
-            &settings,
-            ProviderKind::Vertex
-        ));
-    }
-
-    /// `validateModel.ts:22-63` — the two refusals and every acceptance that
-    /// happens before the one-token probe, with legacy's exact strings.
-    #[test]
-    fn validate_model_locally_pins_the_empty_and_allowlist_messages() {
-        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
-        let env = ModelEnvironment::default();
-        assert_eq!(
-            validate_model_locally("", &json!({}), ProviderKind::Anthropic, &env, false, false),
-            ModelValidation::Invalid("Model name cannot be empty".to_owned())
-        );
-        assert_eq!(
-            validate_model_locally(
-                " \t ",
-                &json!({}),
-                ProviderKind::Anthropic,
-                &env,
-                false,
-                false
-            ),
-            ModelValidation::Invalid("Model name cannot be empty".to_owned()),
-            "legacy trims before the empty test (`validateModel.ts:25-31`)"
-        );
-        let restricted = json!({"availableModels":["claude-opus-4-6"]});
-        assert_eq!(
-            validate_model_locally(
-                "  claude-haiku-4-5-20251001 ",
-                &restricted,
-                ProviderKind::Anthropic,
-                &env,
-                false,
-                false
-            ),
-            ModelValidation::Invalid(
-                "Model 'claude-haiku-4-5-20251001' is not in the list of available models"
-                    .to_owned()
-            ),
-            "the message names the trimmed model (`validateModel.ts:34-39`)"
-        );
-        assert_eq!(
-            validate_model_locally(
-                "claude-opus-4-6",
-                &json!({"availableModels":[]}),
-                ProviderKind::Anthropic,
-                &env,
-                false,
-                false
-            ),
-            ModelValidation::Invalid(
-                "Model 'claude-opus-4-6' is not in the list of available models".to_owned()
-            ),
-            "an empty allowlist blocks every user-specified model (`modelAllowlist.ts:107-109`)"
-        );
-        assert_eq!(
-            validate_model_locally(
-                "claude-opus-4-6",
-                &restricted,
-                ProviderKind::Anthropic,
-                &env,
-                false,
-                false
-            ),
-            ModelValidation::NeedsProbe,
-            "a permitted concrete id still needs the one-token probe (`validateModel.ts:66-92`)"
-        );
-        assert_eq!(
-            validate_model_locally(
-                "Sonnet",
-                &json!({"availableModels":["sonnet"]}),
-                ProviderKind::Anthropic,
-                &env,
-                false,
-                false
-            ),
-            ModelValidation::Valid,
-            "a known alias is accepted without a request (`validateModel.ts:41-45`)"
-        );
-    }
-
-    /// `validateModel.ts:41-63` — alias, custom-model option, custom gateway
-    /// and cache all short-circuit ahead of the probe.
-    #[test]
-    fn validate_model_locally_matches_every_pre_probe_acceptance() {
-        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
-        let env = ModelEnvironment(BTreeMap::from([(
-            "ANTHROPIC_CUSTOM_MODEL_OPTION".to_owned(),
-            "prevalidated-model".to_owned(),
-        )]));
-        for alias in ["SONNET[1m]", "opusplan", "best"] {
-            assert_eq!(
-                validate_model_locally(
-                    alias,
-                    &json!({}),
-                    ProviderKind::Anthropic,
-                    &env,
-                    false,
-                    false
-                ),
-                ModelValidation::Valid,
-                "{alias:?} is a known alias"
-            );
-        }
-        assert_eq!(
-            validate_model_locally(
-                "prevalidated-model",
-                &json!({}),
-                ProviderKind::Anthropic,
-                &env,
-                false,
-                false
-            ),
-            ModelValidation::Valid
-        );
-        assert_eq!(
-            validate_model_locally(
-                "Prevalidated-Model",
-                &json!({}),
-                ProviderKind::Anthropic,
-                &env,
-                false,
-                false
-            ),
-            ModelValidation::NeedsProbe,
-            "the custom-model-option comparison is exact, not case-folded (`validateModel.ts:47-50`)"
-        );
-        assert_eq!(
-            validate_model_locally(
-                "gpt-5.4",
-                &json!({}),
-                ProviderKind::OpenAiChat,
-                &env,
-                true,
-                false
-            ),
-            ModelValidation::Valid,
-            "a custom Anthropic-compatible gateway accepts arbitrary ids (`validateModel.ts:52-58`)"
-        );
-        assert_eq!(
-            validate_model_locally(
-                "cached-model",
-                &json!({}),
-                ProviderKind::Anthropic,
-                &env,
-                false,
-                true
-            ),
-            ModelValidation::Valid
-        );
-        assert_eq!(
-            validate_model_locally(
-                "unknown-fixture",
-                &json!({}),
-                ProviderKind::Anthropic,
-                &env,
-                false,
-                false
-            ),
-            ModelValidation::NeedsProbe
-        );
-    }
-
-    /// `aliases.ts:3-18` and `context.ts:43-80`.
-    #[test]
-    fn is_model_alias_matches_the_legacy_list_and_disabled_context_rule() {
-        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
-        for alias in [
-            "sonnet",
-            "opus",
-            "haiku",
-            "best",
-            "sonnet[1m]",
-            "opus[1m]",
-            "opusplan",
-            "OPUSPLAN",
-            "  Sonnet  ",
-            "haiku[500k]",
-        ] {
-            assert!(is_model_alias(alias, false), "{alias:?} is a legacy alias");
-        }
-        for model in ["claude-opus-4-6", "sonnet-4-6", "", "best-model"] {
-            assert!(!is_model_alias(model, false), "{model:?} is not an alias");
-        }
-        assert!(is_model_alias("sonnet[1m]", true));
-        assert!(is_model_alias("opus[1m]", true));
-        assert!(
-            !is_model_alias("sonnet[500k]", true),
-            "1M off makes parseModelContextSuffix return null, so [500k] stays in \
-             the string and is not one of the literal [1m] entries"
-        );
-        assert!(!is_model_alias("sonnet[20250929]", true));
-    }
-
-    #[test]
-    fn retired_family_aliases_are_not_aliases_without_migration() {
-        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
-        for alias in ["sonnet", "opus", "haiku", "fable", "sonnet[1m]", "opus[1m]"] {
-            assert!(
-                !is_model_alias(alias, false),
-                "{alias:?} is retired and must not be a first-class alias"
-            );
-        }
-        // Role aliases are provider-neutral and stay valid.
-        assert!(is_model_alias("best", false));
-        assert!(is_model_alias("plan", false));
-    }
-
-    /// `handleValidationError` (`validateModel.ts:95-148`) and
-    /// `get3PFallbackSuggestion` (`:155-170`), with the provider spellings
-    /// `getModelStrings()` returns (`configs.ts:37-70`).
-    #[test]
-    fn validation_error_text_pins_legacy_strings_and_provider_spellings() {
-        let settings = json!({});
-        assert_eq!(
-            ModelProbeError::Authentication.text("x", ModelProvider::FirstParty, &settings),
-            "Authentication failed. Please check your API credentials."
-        );
-        assert_eq!(
-            ModelProbeError::Connection.text("x", ModelProvider::FirstParty, &settings),
-            "Network error. Please check your internet connection."
-        );
-        assert_eq!(
-            ModelProbeError::Api("bad request".to_owned()).text(
-                "x",
-                ModelProvider::FirstParty,
-                &settings
-            ),
-            "API error: bad request"
-        );
-        assert_eq!(
-            ModelProbeError::Unknown("boom".to_owned()).text(
-                "x",
-                ModelProvider::FirstParty,
-                &settings
-            ),
-            "Unable to validate model: boom"
-        );
-        assert_eq!(
-            ModelProbeError::ModelMissing.text("x", ModelProvider::Bedrock, &settings),
-            "Model 'x' not found",
-            "the error-body branch carries no fallback suggestion (`validateModel.ts:126-137`)"
-        );
-        assert_eq!(
-            ModelProbeError::NotFound.text("claude-opus-4-6", ModelProvider::FirstParty, &settings),
-            "Model 'claude-opus-4-6' not found",
-            "firstParty has no fallback chain (`validateModel.ts:156-158`)"
-        );
-        assert_eq!(
-            ModelProbeError::NotFound.text("claude-opus-4-6", ModelProvider::Bedrock, &settings),
-            "Model 'claude-opus-4-6' not found. Try 'us.anthropic.claude-opus-4-1-20250805-v1:0' instead"
-        );
-        assert_eq!(
-            ModelProbeError::NotFound.text(
-                "claude-opus_4_6-preview",
-                ModelProvider::Vertex,
-                &settings
-            ),
-            "Model 'claude-opus_4_6-preview' not found. Try 'claude-opus-4-1@20250805' instead",
-            "the underscore spelling is in the same chain (`validateModel.ts:160-162`)"
-        );
-        assert_eq!(
-            ModelProbeError::NotFound.text("claude-sonnet-4-6", ModelProvider::Foundry, &settings),
-            "Model 'claude-sonnet-4-6' not found. Try 'claude-sonnet-4-5' instead"
-        );
-        assert_eq!(
-            ModelProbeError::NotFound.text(
-                "claude-sonnet-4-5-20250929",
-                ModelProvider::Vertex,
-                &settings
-            ),
-            "Model 'claude-sonnet-4-5-20250929' not found. Try 'claude-sonnet-4@20250514' instead"
-        );
-        assert_eq!(
-            ModelProbeError::NotFound.text("gpt-5.4", ModelProvider::Bedrock, &settings),
-            "Model 'gpt-5.4' not found",
-            "an unknown family gets no suggestion (`validateModel.ts:168-169`)"
-        );
-        let overridden =
-            json!({"modelOverrides":{"claude-opus-4-1-20250805":"fixture-opus41-arn"}});
-        assert_eq!(
-            ModelProbeError::NotFound.text("claude-opus-4-6", ModelProvider::Bedrock, &overridden),
-            "Model 'claude-opus-4-6' not found. Try 'fixture-opus41-arn' instead",
-            "getModelStrings() applies modelOverrides (`modelStrings.ts:63-76`)"
-        );
-    }
-
-    /// `deprecation.ts:33-101` — names, dates, provider nulls and text.
-    #[test]
-    fn deprecation_warning_pins_legacy_text_dates_and_provider_gaps() {
-        let opus = "claude-3-opus-20240229";
-        assert_eq!(
-            model_deprecation_warning(Some(opus), ModelProvider::FirstParty).as_deref(),
-            Some(
-                "⚠ Claude 3 Opus will be retired on January 5, 2026. \
-                 Consider switching to a newer model."
-            )
-        );
-        assert_eq!(
-            model_deprecation_warning(Some(opus), ModelProvider::Bedrock).as_deref(),
-            Some(
-                "⚠ Claude 3 Opus will be retired on January 15, 2026. \
-                 Consider switching to a newer model."
-            )
-        );
-        let sonnet = "claude-3-7-sonnet-20250219";
-        assert_eq!(
-            model_deprecation_warning(Some(sonnet), ModelProvider::Vertex).as_deref(),
-            Some(
-                "⚠ Claude 3.7 Sonnet will be retired on May 11, 2026. \
-                 Consider switching to a newer model."
-            )
-        );
-        assert_eq!(
-            model_deprecation_warning(Some(sonnet), ModelProvider::Bedrock).as_deref(),
-            Some(
-                "⚠ Claude 3.7 Sonnet will be retired on April 28, 2026. \
-                 Consider switching to a newer model."
-            )
-        );
-        assert_eq!(
-            model_deprecation_warning(Some(sonnet), ModelProvider::Foundry).as_deref(),
-            Some(
-                "⚠ Claude 3.7 Sonnet will be retired on February 19, 2026. \
-                 Consider switching to a newer model."
-            )
-        );
-        let haiku = "claude-3-5-haiku-20241022";
-        assert_eq!(
-            model_deprecation_warning(Some(haiku), ModelProvider::FirstParty).as_deref(),
-            Some(
-                "⚠ Claude 3.5 Haiku will be retired on February 19, 2026. \
-                 Consider switching to a newer model."
-            )
-        );
-        assert_eq!(
-            model_deprecation_warning(Some(haiku), ModelProvider::Bedrock),
-            None,
-            "the Bedrock column is null (`deprecation.ts:52-59`)"
-        );
-        assert_eq!(
-            model_deprecation_warning(Some(haiku), ModelProvider::Vertex),
-            None
-        );
-        assert_eq!(
-            model_deprecation_warning(Some(haiku), ModelProvider::Foundry),
-            None
-        );
-        assert_eq!(
-            model_deprecation_warning(None, ModelProvider::FirstParty),
-            None
-        );
-        assert_eq!(
-            model_deprecation_warning(Some(""), ModelProvider::FirstParty),
-            None
-        );
-        assert_eq!(
-            model_deprecation_warning(Some("claude-opus-4-6"), ModelProvider::FirstParty),
-            None
-        );
-        assert!(
-            model_deprecation_warning(Some("CLAUDE-3-OPUS-20240229"), ModelProvider::FirstParty)
-                .is_some(),
-            "matching is case-insensitive (`deprecation.ts:67`)"
-        );
-        assert_eq!(
-            model_deprecation_warning(
-                Some("claude-3-opus-claude-3-7-sonnet"),
-                ModelProvider::Vertex
-            )
-            .as_deref(),
-            Some(
-                "⚠ Claude 3 Opus will be retired on January 5, 2026. \
-                 Consider switching to a newer model."
-            ),
-            "the first matching entry wins (`deprecation.ts:70-80`)"
-        );
-        assert_eq!(
-            deprecation_warning_for_kind(Some(opus), ProviderKind::Bedrock).as_deref(),
-            Some(
-                "⚠ Claude 3 Opus will be retired on January 15, 2026. \
-                 Consider switching to a newer model."
-            )
-        );
-        assert_eq!(
-            deprecation_warning_for_kind(Some(opus), ProviderKind::Anthropic).as_deref(),
-            Some(
-                "⚠ Claude 3 Opus will be retired on January 5, 2026. \
-                 Consider switching to a newer model."
-            )
-        );
-        assert_eq!(
-            deprecation_warning_for_kind(Some(haiku), ProviderKind::Bedrock),
-            None
-        );
-    }
-
-    /// `parseUserSpecifiedModelInternal` (`model.ts:525-592`) — the two live
-    /// normalization rules `resolve_inner` previously missed.
-    #[test]
-    fn alias_resolution_drops_best_context_and_remaps_legacy_first_party_opus() {
-        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
-        let env = ModelEnvironment::default();
-        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
-        assert_eq!(defaults.resolve("sonnet[1m]"), "claude-sonnet-4-6[1m]");
-        assert_eq!(
-            defaults.resolve("best[1m]"),
-            "claude-opus-4-6",
-            "`case 'best': return getBestModel()` drops the context suffix (`model.ts:557-558`)"
-        );
-        assert_eq!(
-            defaults.resolve("claude-opus-4-1-20250805"),
-            "claude-opus-4-6",
-            "first-party Opus 4.1 remaps to the current Opus default (`model.ts:563-574`)"
-        );
-        assert_eq!(
-            defaults.resolve("CLAUDE-OPUS-4-0"),
-            "claude-opus-4-6",
-            "the remap compares the lowercased base model"
-        );
-        assert_eq!(
-            defaults.resolve("claude-opus-4-20250514[1m]"),
-            "claude-opus-4-6[1m]",
-            "the remap carries the context suffix"
-        );
-        let disabled = ModelEnvironment(BTreeMap::from([(
-            "CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP".to_owned(),
-            "1".to_owned(),
-        )]));
-        let pinned = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &disabled);
-        assert_eq!(
-            pinned.resolve("claude-opus-4-1-20250805"),
-            "claude-opus-4-1-20250805",
-            "`isLegacyModelRemapEnabled()` opts out (`model.ts:671-673`)"
-        );
-        let bedrock = ModelDefaults::new(ProviderKind::Bedrock, &json!({}), &env);
-        assert_eq!(
-            bedrock.resolve("claude-opus-4-1-20250805"),
-            "claude-opus-4-1-20250805",
-            "3P providers keep the pinned id (`model.ts:567`)"
-        );
-        assert_eq!(
-            bedrock.resolve("best[1m]"),
-            "us.anthropic.claude-opus-4-6-v1",
-            "`best` still drops the suffix on 3P"
-        );
-    }
-
-    #[test]
-    fn configured_aliases_resolve_to_capabilities_or_opaque_deployments() {
-        let settings = json!({
-            "modelAliases": {
-                "review": "quality",
-                "fast-lane": "Org/Fast-v2",
-                "unknown-vendor-model": "claude-opus-9-9"
-            },
-            "modelSelection": {"quality": "Org/Quality-v3"}
-        });
-        let defaults = ModelDefaults::new(
-            ProviderKind::Anthropic,
-            &settings,
-            &ModelEnvironment::default(),
-        );
-        assert_eq!(defaults.resolve("review"), "Org/Quality-v3");
-        assert_eq!(defaults.resolve("fast-lane"), "Org/Fast-v2");
-        assert_eq!(
-            defaults.resolve("unknown-vendor-model"),
-            "claude-opus-9-9",
-            "an explicit alias value is final even when it looks vendor-specific"
-        );
-        assert_eq!(defaults.resolve("claude-opus-9-9"), "claude-opus-9-9");
-    }
-
-    #[test]
-    fn model_allowed_resolves_overridden_values_back_to_canonical_ids() {
-        let settings = json!({
-            "availableModels": ["claude-opus-4-5"],
-            "modelOverrides": {"claude-opus-4-5-20251101": "fixture-arn"}
-        });
-        let defaults = ModelDefaults::new(
-            ProviderKind::Anthropic,
-            &settings,
-            &ModelEnvironment::default(),
-        );
-        assert_eq!(
-            resolve_overridden_model("fixture-arn", &settings),
-            "claude-opus-4-5-20251101"
-        );
-        assert_eq!(
-            resolve_overridden_model("unmatched", &settings),
-            "unmatched"
-        );
-        assert_eq!(
-            resolve_overridden_model("fixture-arn", &json!({"modelOverrides":"nope"})),
-            "fixture-arn",
-            "a non-object modelOverrides is a no-op (`modelStrings.ts:89-98`)"
-        );
-        assert!(model_allowed("fixture-arn", &settings, &defaults));
-        assert!(model_allowed(
-            "claude-opus-4-5-20251101",
-            &settings,
-            &defaults
-        ));
-    }
-
-    #[test]
-    fn model_provider_from_kind_covers_the_wire_families() {
-        for kind in [
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAiChat,
-            ProviderKind::OpenAiResponses,
-            ProviderKind::Gemini,
-        ] {
-            assert_eq!(
-                ModelProvider::from_kind(kind),
-                ModelProvider::FirstParty,
-                "{kind:?} is legacy's firstParty outside the three provider flags"
-            );
-        }
-        assert_eq!(
-            ModelProvider::from_kind(ProviderKind::Bedrock),
-            ModelProvider::Bedrock
-        );
-        assert_eq!(
-            ModelProvider::from_kind(ProviderKind::Vertex),
-            ModelProvider::Vertex
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -1668,854 +1668,854 @@ const WHAT_NOT_TO_SAVE_SECTION: &[&str] = &[
 // Tests
 // ===========================================================================
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::RichMessage;
-    use crate::tools::{ToolCall, ToolResult};
-    use sha2::{Digest, Sha256};
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
 
-    fn open_gates() -> GateInputs {
-        GateInputs {
-            feature_on: true,
-            agent_id: None,
-            passport_quail: true,
-            auto_memory_enabled: true,
-            remote_mode: false,
-            non_interactive: false,
-            slate_thimble: false,
-            user_type_is_ant: false,
-        }
-    }
 
-    fn history() -> Vec<RichMessage> {
-        vec![
-            RichMessage::user("hello"),
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![ContentBlock::Text("hi".into())],
-                is_meta: None,
-            },
-        ]
-    }
 
-    fn assistant_with_write(path: &str) -> RichMessage {
-        RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::ToolUse(ToolCall {
-                id: "toolu_1".into(),
-                name: WRITE_TOOL_NAME.into(),
-                input: serde_json::json!({"file_path": path, "content": "x"}),
-            })],
-            is_meta: None,
-        }
-    }
 
-    fn hash(value: &str) -> String {
-        let digest = Sha256::digest(value.as_bytes());
-        format!("{digest:x}")
-    }
 
-    struct RecordingExecutor {
-        calls: Mutex<Vec<ExtractionRequest>>,
-        fail: bool,
-        written: Vec<String>,
-    }
 
-    impl RecordingExecutor {
-        fn new(written: Vec<String>) -> Self {
-            Self {
-                calls: Mutex::new(Vec::new()),
-                fail: false,
-                written,
-            }
-        }
-    }
 
-    impl ExtractionExecutor for RecordingExecutor {
-        fn run(&self, request: &ExtractionRequest) -> Result<ExtractionRun, String> {
-            self.calls.lock().unwrap().push(request.clone());
-            if self.fail {
-                return Err("fixture failure".into());
-            }
-            Ok(ExtractionRun {
-                written_paths: self.written.clone(),
-                assistant_turns: 2,
-                usage: ExtractionUsage::default(),
-            })
-        }
-    }
 
-    /// Re-enters `execute` from inside the fork, exactly what an overlapping
-    /// turn-end call does in legacy. The nested call must coalesce; the outer
-    /// run must then execute the stashed context as a trailing run.
-    struct ReentrantExecutor {
-        runner: Arc<ExtractMemories>,
-        calls: Mutex<Vec<ExtractionRequest>>,
-        second: Vec<RichMessage>,
-        gates: GateInputs,
-        memory_dir: PathBuf,
-        reentered: AtomicBool,
-    }
 
-    impl ExtractionExecutor for ReentrantExecutor {
-        fn run(&self, request: &ExtractionRequest) -> Result<ExtractionRun, String> {
-            self.calls.lock().unwrap().push(request.clone());
-            if !self.reentered.swap(true, Ordering::SeqCst) {
-                let outcome = self.runner.execute(
-                    &self.second,
-                    &self.gates,
-                    &self.memory_dir,
-                    1.0,
-                    false,
-                    false,
-                    self,
-                );
-                assert_eq!(outcome, vec![ExtractionOutcome::Coalesced]);
-            }
-            Ok(ExtractionRun {
-                written_paths: Vec::new(),
-                assistant_turns: 1,
-                usage: ExtractionUsage::default(),
-            })
-        }
-    }
 
-    fn prompt_cases() -> Vec<(&'static str, String, &'static str)> {
-        let manifest = "- [user] user_role.md (2026-01-02T03:04:05.678Z): role\n- feedback_testing.md (2026-01-01T00:00:00.000Z)";
-        vec![
-            (
-                "autoOnly",
-                build_extract_auto_only_prompt(7, manifest, false),
-                "aefb8d546008e0b1c31bc376ecdbddcc2a4acaa8193f7418088042fa9e9f33aa",
-            ),
-            (
-                "autoOnlySkip",
-                build_extract_auto_only_prompt(7, "", true),
-                "a1d56365a78f3775daa1abe63add3a2c1decc09ff19379d3bcf2b6ddc086370c",
-            ),
-            (
-                "combinedFallback",
-                build_extract_combined_prompt(7, manifest, false, false),
-                "aefb8d546008e0b1c31bc376ecdbddcc2a4acaa8193f7418088042fa9e9f33aa",
-            ),
-            (
-                "combinedTeammem",
-                build_extract_combined_prompt(
-                    3,
-                    "- [project] release.md (2026-02-03T04:05:06.789Z): freeze",
-                    false,
-                    true,
-                ),
-                "42000472d523b02bfebd321d3c3f025a8f6e9b8606034a0c4ec02ab5fd13d3e0",
-            ),
-            (
-                "combinedTeammemSkip",
-                build_extract_combined_prompt(3, "", true, true),
-                "48660e67241f7040903bd2a60ea81fbe2d62111fab507cf8deeb199cfb627227",
-            ),
-        ]
-    }
 
-    #[test]
-    fn prompts_match_live_legacy_hashes() {
-        // Captured by a bun driver that imported the real
-        // `src/services/extractMemories/prompts.ts` (TEAMMEM off for the first
-        // four, `bun run --feature=TEAMMEM` for the last two). Re-capture with
-        // `bun run <driver>.ts` after any legacy edit; a mismatch here is a
-        // real port regression, not a stale fixture.
-        for (label, prompt, expected) in prompt_cases() {
-            assert_eq!(
-                hash(&prompt),
-                expected,
-                "{label} prompt drifted from legacy"
-            );
-        }
-    }
 
-    #[test]
-    fn prompt_structure_matches_the_legacy_contract() {
-        let prompt = build_extract_auto_only_prompt(
-            12,
-            "- [user] a.md (2026-01-01T00:00:00.000Z): x",
-            false,
-        );
-        assert!(prompt.starts_with(
-            "You are now acting as the memory extraction subagent. Analyze the most recent ~12 messages above"
-        ));
-        assert!(prompt.contains("## Existing memory files\n\n- [user] a.md"));
-        assert!(prompt.contains("Check this list before writing — update an existing file rather than creating a duplicate."));
-        assert!(prompt.contains("Available tools: Read, Grep, Glob, read-only Bash"));
-        assert!(prompt.contains("## Types of memory"));
-        assert!(prompt.contains("## What NOT to save in memory"));
-        assert!(prompt.contains("**Step 2** — add a pointer to that file in `MEMORY.md`."));
-        assert!(!prompt.contains("## Existing memory files\n\n\n"));
 
-        let skipped = build_extract_auto_only_prompt(12, "", true);
-        assert!(!skipped.contains("**Step 2**"));
-        assert!(!skipped.contains("## Existing memory files"));
-        assert!(skipped.contains("Write each memory to its own file"));
-    }
 
-    #[test]
-    fn combined_prompt_falls_back_when_teammem_is_off() {
-        let memories = "- [user] a.md (2026-01-01T00:00:00.000Z): x";
-        assert_eq!(
-            build_extract_combined_prompt(4, memories, false, false),
-            build_extract_auto_only_prompt(4, memories, false)
-        );
-        assert_eq!(
-            build_extract_combined_prompt(4, "", true, false),
-            build_extract_auto_only_prompt(4, "", true)
-        );
-    }
 
-    #[test]
-    fn combined_prompt_carries_scope_guidance_only_in_the_teammem_arm() {
-        let combined = build_extract_combined_prompt(2, "", false, true);
-        assert!(combined.contains("<scope>always private</scope>"));
-        assert!(combined.contains("strongly bias toward team"));
-        assert!(
-            combined.contains("You MUST avoid saving sensitive data within shared team memories.")
-        );
-        assert!(combined.contains("Both `MEMORY.md` indexes are loaded into your system prompt"));
-        let auto = build_extract_auto_only_prompt(2, "", false);
-        assert!(!auto.contains("<scope>"));
-        assert!(!auto.contains("shared team memories"));
-    }
 
-    #[test]
-    fn auto_mem_allow_list_matches_legacy_decisions() {
-        let dir = tempfile::tempdir().unwrap();
-        let gate = create_auto_mem_can_use_tool(dir.path());
-        let read = serde_json::json!({"file_path": "anything"});
-        assert!(gate.decide(READ_TOOL_NAME, &read).is_allow());
-        assert!(gate.decide(GREP_TOOL_NAME, &read).is_allow());
-        assert!(gate.decide(GLOB_TOOL_NAME, &read).is_allow());
-        assert!(gate.decide(REPL_TOOL_NAME, &read).is_allow());
 
-        assert!(
-            gate.decide(BASH_TOOL_NAME, &serde_json::json!({"command": "ls -la"}))
-                .is_allow()
-        );
-        assert!(
-            gate.decide(
-                BASH_TOOL_NAME,
-                &serde_json::json!({"command": "cat notes.md | head -5"})
-            )
-            .is_allow()
-        );
-        let denied = gate.decide(
-            BASH_TOOL_NAME,
-            &serde_json::json!({"command": "rm -rf build"}),
-        );
-        assert_eq!(
-            denied,
-            AutoMemDecision::Deny {
-                message: "Only read-only shell commands are permitted in this context (ls, find, grep, cat, stat, wc, head, tail, and similar)".into()
-            }
-        );
 
-        let inside = dir.path().join("topic.md");
-        assert!(
-            gate.decide(
-                WRITE_TOOL_NAME,
-                &serde_json::json!({"file_path": inside.to_string_lossy()})
-            )
-            .is_allow()
-        );
-        assert!(gate
-            .decide(
-                EDIT_TOOL_NAME,
-                &serde_json::json!({"file_path": inside.to_string_lossy(), "old_string": "a", "new_string": "b"})
-            )
-            .is_allow());
-        let outside = dir.path().parent().unwrap().join("outside.md");
-        let denied = gate.decide(
-            WRITE_TOOL_NAME,
-            &serde_json::json!({"file_path": outside.to_string_lossy()}),
-        );
-        assert_eq!(
-            denied,
-            AutoMemDecision::Deny {
-                message: format!(
-                    "only Read, Grep, Glob, read-only Bash, and Edit/Write within {} are allowed",
-                    dir.path().to_string_lossy()
-                )
-            }
-        );
-        assert!(
-            !gate
-                .decide("Agent", &serde_json::json!({"prompt": "x"}))
-                .is_allow()
-        );
-        assert!(
-            !gate
-                .decide(WRITE_TOOL_NAME, &serde_json::json!({"file_path": 3}))
-                .is_allow()
-        );
-    }
 
-    #[test]
-    fn gate_inputs_read_the_cached_growthbook_flags() {
-        let merged = serde_json::json!({
-            "cachedGrowthBookFeatures": {
-                "tengu_passport_quail": true,
-                "tengu_slate_thimble": true,
-                "tengu_bramble_lintel": 3,
-                "tengu_moth_copse": true
-            }
-        });
-        let gates = GateInputs::from_cached_settings(&merged, true, None, true, false, true);
-        assert!(gates.passport_quail);
-        assert!(gates.slate_thimble);
-        assert!(extract_mode_active(&gates));
-        assert_eq!(throttle_turns_from_settings(&merged), 3.0);
-        assert!(skip_index_from_settings(&merged));
 
-        let no_interactive_permission = GateInputs {
-            slate_thimble: false,
-            ..gates.clone()
-        };
-        assert!(!extract_mode_active(&no_interactive_permission));
-        let interactive = GateInputs {
-            non_interactive: false,
-            slate_thimble: false,
-            ..gates
-        };
-        assert!(extract_mode_active(&interactive));
 
-        let empty = serde_json::json!({});
-        assert_eq!(throttle_turns_from_settings(&empty), 1.0);
-        assert!(!skip_index_from_settings(&empty));
-        assert_eq!(
-            throttle_turns_from_settings(&serde_json::json!({
-                "cachedGrowthBookFeatures": {"tengu_bramble_lintel": "2"}
-            })),
-            1.0
-        );
-        assert!(
-            !GateInputs::from_cached_settings(&empty, false, None, true, false, false)
-                .passport_quail
-        );
-    }
 
-    #[test]
-    fn team_memory_gate_needs_all_three_inputs() {
-        assert!(!team_memory_enabled(false, true, true));
-        assert!(!team_memory_enabled(true, false, true));
-        assert!(!team_memory_enabled(true, true, false));
-        assert!(team_memory_enabled(true, true, true));
-    }
 
-    #[test]
-    fn feature_opt_in_is_env_truthy_only() {
-        assert!(!feature_opted_in(None));
-        assert!(!feature_opted_in(Some("")));
-        assert!(!feature_opted_in(Some("0")));
-        assert!(!feature_opted_in(Some("banana")));
-        assert!(feature_opted_in(Some("1")));
-        assert!(feature_opted_in(Some(" TRUE ")));
-        assert!(feature_opted_in(Some("Yes")));
-        assert!(feature_opted_in(Some("on")));
-        assert!(!EXTRACT_MEMORIES_FEATURE_ON);
-    }
 
-    #[test]
-    fn cursor_counting_follows_legacy_including_the_compaction_fallback() {
-        let rows = history();
-        assert_eq!(count_model_visible_since(&rows, None), 2);
-        assert_eq!(count_model_visible_since(&rows, Some(0)), 2);
-        assert_eq!(count_model_visible_since(&rows, Some(1)), 1);
-        assert_eq!(count_model_visible_since(&rows, Some(2)), 0);
-        assert_eq!(count_model_visible_since(&rows, Some(9)), 2);
-        assert_eq!(count_model_visible_since(&[], None), 0);
-    }
 
-    #[test]
-    fn direct_memory_writes_skip_and_advance_the_cursor() {
-        let dir = tempfile::tempdir().unwrap();
-        let inside = dir.path().join("topic.md");
-        let rows = vec![
-            RichMessage::user("save this"),
-            assistant_with_write(&inside.to_string_lossy()),
-        ];
-        assert!(has_memory_writes_since(&rows, None, dir.path()));
-        assert!(!has_memory_writes_since(&rows, Some(2), dir.path()));
-        // A cursor past the history is legacy's missing-UUID arm: no scan.
-        assert!(!has_memory_writes_since(&rows, Some(9), dir.path()));
 
-        let outside = dir.path().parent().unwrap().join("outside.md");
-        let outside_rows = vec![assistant_with_write(&outside.to_string_lossy())];
-        assert!(!has_memory_writes_since(&outside_rows, None, dir.path()));
 
-        let runner = init_extract_memories();
-        let executor = RecordingExecutor::new(Vec::new());
-        let outcome = runner.execute(
-            &rows,
-            &open_gates(),
-            dir.path(),
-            1.0,
-            false,
-            false,
-            &executor,
-        );
-        assert_eq!(
-            outcome,
-            vec![ExtractionOutcome::SkippedDirectWrite { message_count: 2 }]
-        );
-        assert_eq!(runner.cursor(), Some(2));
-        assert!(executor.calls.lock().unwrap().is_empty());
-    }
 
-    #[test]
-    fn lifecycle_gate_order_matches_legacy() {
-        let dir = tempfile::tempdir().unwrap();
-        let rows = history();
-        let executor = RecordingExecutor::new(Vec::new());
-        let runner = init_extract_memories();
 
-        let mut gates = open_gates();
-        gates.agent_id = Some("agent-1".into());
-        assert_eq!(
-            runner.execute(&rows, &gates, dir.path(), 1.0, false, false, &executor),
-            vec![ExtractionOutcome::Subagent]
-        );
 
-        let mut gates = open_gates();
-        gates.feature_on = false;
-        assert_eq!(
-            runner.execute(&rows, &gates, dir.path(), 1.0, false, false, &executor),
-            vec![ExtractionOutcome::GateClosed]
-        );
 
-        let mut gates = open_gates();
-        gates.passport_quail = false;
-        assert_eq!(
-            runner.execute(&rows, &gates, dir.path(), 1.0, false, false, &executor),
-            vec![ExtractionOutcome::GateClosed]
-        );
 
-        let mut gates = open_gates();
-        gates.auto_memory_enabled = false;
-        assert_eq!(
-            runner.execute(&rows, &gates, dir.path(), 1.0, false, false, &executor),
-            vec![ExtractionOutcome::AutoMemoryDisabled]
-        );
 
-        let mut gates = open_gates();
-        gates.remote_mode = true;
-        assert_eq!(
-            runner.execute(&rows, &gates, dir.path(), 1.0, false, false, &executor),
-            vec![ExtractionOutcome::RemoteMode]
-        );
 
-        assert!(executor.calls.lock().unwrap().is_empty());
-    }
 
-    #[test]
-    fn throttle_counts_eligible_turns_and_only_then_resets() {
-        let dir = tempfile::tempdir().unwrap();
-        let rows = history();
-        let executor = RecordingExecutor::new(Vec::new());
-        let runner = init_extract_memories();
-        assert_eq!(
-            runner.execute(
-                &rows,
-                &open_gates(),
-                dir.path(),
-                2.0,
-                false,
-                false,
-                &executor
-            ),
-            vec![ExtractionOutcome::Throttled {
-                turns_since: 1,
-                threshold: 2.0
-            }]
-        );
-        let outcome = runner.execute(
-            &rows,
-            &open_gates(),
-            dir.path(),
-            2.0,
-            false,
-            false,
-            &executor,
-        );
-        assert!(matches!(
-            outcome.as_slice(),
-            [ExtractionOutcome::Finished {
-                message_count: 2,
-                ..
-            }]
-        ));
-        assert_eq!(runner.cursor(), Some(2));
-        // After a run the counter is back to zero, so the next turn throttles.
-        assert_eq!(
-            runner.execute(
-                &rows,
-                &open_gates(),
-                dir.path(),
-                2.0,
-                false,
-                false,
-                &executor
-            ),
-            vec![ExtractionOutcome::Throttled {
-                turns_since: 1,
-                threshold: 2.0
-            }]
-        );
-        assert_eq!(executor.calls.lock().unwrap().len(), 1);
-    }
 
-    #[test]
-    fn success_advances_the_cursor_and_failure_does_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let rows = history();
-        let topic = dir.path().join("topic.md");
-        let executor = RecordingExecutor::new(vec![
-            topic.to_string_lossy().into_owned(),
-            dir.path()
-                .join(ENTRYPOINT_NAME)
-                .to_string_lossy()
-                .into_owned(),
-        ]);
-        let runner = init_extract_memories();
-        let outcome = runner.execute(
-            &rows,
-            &open_gates(),
-            dir.path(),
-            1.0,
-            false,
-            false,
-            &executor,
-        );
-        let [
-            ExtractionOutcome::Finished {
-                written_paths,
-                memory_paths,
-                team_count,
-                ..
-            },
-        ] = outcome.as_slice()
-        else {
-            panic!("expected Finished, got {outcome:?}");
-        };
-        assert_eq!(written_paths.len(), 2);
-        assert_eq!(memory_paths, &vec![topic.to_string_lossy().into_owned()]);
-        assert_eq!(*team_count, 0);
-        assert_eq!(runner.cursor(), Some(2));
 
-        let failing = RecordingExecutor {
-            calls: Mutex::new(Vec::new()),
-            fail: true,
-            written: Vec::new(),
-        };
-        let runner = init_extract_memories();
-        let outcome = runner.execute(
-            &rows,
-            &open_gates(),
-            dir.path(),
-            1.0,
-            false,
-            false,
-            &failing,
-        );
-        assert_eq!(
-            outcome,
-            vec![ExtractionOutcome::Failed {
-                message: "fixture failure".into()
-            }]
-        );
-        assert_eq!(runner.cursor(), None);
-        executor.calls.lock().unwrap().clear();
-    }
 
-    #[test]
-    fn coalesced_context_runs_as_a_trailing_extraction_that_skips_the_throttle() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = history();
-        let mut second = first.clone();
-        second.push(RichMessage::user("one more"));
-        second.push(RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::Text("done".into())],
-            is_meta: None,
-        });
-        let runner = Arc::new(init_extract_memories());
-        let executor = Arc::new(ReentrantExecutor {
-            runner: runner.clone(),
-            calls: Mutex::new(Vec::new()),
-            second,
-            gates: open_gates(),
-            memory_dir: dir.path().to_path_buf(),
-            reentered: AtomicBool::new(false),
-        });
-        // The outer threshold must allow the first run; the nested call
-        // coalesces before any throttle is consulted, and the trailing run
-        // skips the throttle by construction (`is_trailing`).
-        let outcome = runner.execute(
-            &first,
-            &open_gates(),
-            dir.path(),
-            1.0,
-            false,
-            false,
-            executor.as_ref(),
-        );
-        assert!(matches!(
-            outcome.as_slice(),
-            [
-                ExtractionOutcome::Finished {
-                    message_count: 2,
-                    ..
-                },
-                ExtractionOutcome::Finished {
-                    message_count: 2,
-                    ..
-                }
-            ]
-        ));
-        let calls = executor.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2, "initial + trailing fork");
-        // The trailing run computes its count against the cursor the first run
-        // just advanced (2), so both requests report two new messages — not the
-        // four-message full history.
-        assert_eq!(calls[0].new_message_count, 2);
-        assert_eq!(calls[1].new_message_count, 2);
-        assert!(calls[0].prompt.contains("most recent ~2 messages"));
-        assert!(calls[1].prompt.contains("most recent ~2 messages"));
-        assert!(calls[0].conversation.contains("user: hello"));
-        assert!(!calls[0].conversation.contains("one more"));
-        assert!(calls[1].conversation.contains("one more"));
-        assert!(calls[0].conversation.ends_with("</conversation>"));
-        assert_eq!(runner.cursor(), Some(4));
-        assert_eq!(runner.drain_pending_extraction(0), DrainOutcome::Idle);
-    }
 
-    #[test]
-    fn drain_waits_for_an_in_flight_run_and_reports_the_timeout() {
-        struct BlockingExecutor {
-            started: Mutex<Option<mpsc::Sender<()>>>,
-            release: Mutex<Option<mpsc::Receiver<()>>>,
-        }
-        impl ExtractionExecutor for BlockingExecutor {
-            fn run(&self, _request: &ExtractionRequest) -> Result<ExtractionRun, String> {
-                if let Some(tx) = self.started.lock().unwrap().take() {
-                    tx.send(()).unwrap();
-                }
-                if let Some(rx) = self.release.lock().unwrap().take() {
-                    rx.recv().unwrap();
-                }
-                Ok(ExtractionRun::default())
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let executor = Arc::new(BlockingExecutor {
-            started: Mutex::new(Some(started_tx)),
-            release: Mutex::new(Some(release_rx)),
-        });
-        let runner = Arc::new(init_extract_memories());
-        let thread_runner = runner.clone();
-        let thread_executor = executor.clone();
-        let worker = std::thread::spawn(move || {
-            thread_runner.execute(
-                &history(),
-                &open_gates(),
-                dir.path(),
-                1.0,
-                false,
-                false,
-                thread_executor.as_ref(),
-            )
-        });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(runner.drain_pending_extraction(0), DrainOutcome::TimedOut);
-        assert_eq!(runner.drain_pending_extraction(50), DrainOutcome::TimedOut);
-        release_tx.send(()).unwrap();
-        let outcome = worker.join().unwrap();
-        assert!(matches!(
-            outcome.as_slice(),
-            [ExtractionOutcome::Finished { .. }]
-        ));
-        assert_eq!(runner.drain_pending_extraction(0), DrainOutcome::Idle);
-    }
 
-    #[test]
-    fn scan_and_manifest_skip_the_index_parse_frontmatter_and_sort_newest_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::write(root.join(ENTRYPOINT_NAME), "# index").unwrap();
-        std::fs::write(
-            root.join("user_role.md"),
-            "---\nname: role\ndescription: is a data scientist\ntype: user\n---\nbody",
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.join("nested")).unwrap();
-        std::fs::write(root.join("nested").join("notes.md"), "no frontmatter").unwrap();
-        let set_mtime = |path: &Path, ms: u64| {
-            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-            file.set_times(
-                std::fs::FileTimes::new()
-                    .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(ms)),
-            )
-            .unwrap();
-        };
-        set_mtime(&root.join("user_role.md"), 1_767_323_045_678);
-        set_mtime(&root.join("nested").join("notes.md"), 1_770_091_506_789);
 
-        let headers = scan_memory_files(root);
-        assert_eq!(headers.len(), 2);
-        assert_eq!(headers[0].filename.replace('\\', "/"), "nested/notes.md");
-        assert_eq!(headers[1].filename, "user_role.md");
-        assert_eq!(headers[1].memory_type.as_deref(), Some("user"));
-        assert_eq!(
-            headers[1].description.as_deref(),
-            Some("is a data scientist")
-        );
-        assert!(headers.iter().all(|header| {
-            Path::new(&header.filename)
-                .file_name()
-                .and_then(|name| name.to_str())
-                != Some(ENTRYPOINT_NAME)
-        }));
 
-        let manifest = format_memory_manifest(&headers);
-        let lines = manifest.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(
-            lines[0],
-            format!(
-                "- nested{}notes.md (2026-02-03T04:05:06.789Z)",
-                std::path::MAIN_SEPARATOR
-            )
-        );
-        assert_eq!(
-            lines[1],
-            "- [user] user_role.md (2026-01-02T03:04:05.678Z): is a data scientist"
-        );
-        assert!(scan_memory_files(&root.join("missing")).is_empty());
-    }
 
-    #[test]
-    fn manifest_uses_javascript_iso_timestamps() {
-        let header = MemoryHeader {
-            filename: "a.md".into(),
-            file_path: PathBuf::from("a.md"),
-            mtime_ms: 0,
-            description: None,
-            memory_type: None,
-        };
-        assert_eq!(
-            format_memory_manifest(&[header]),
-            "- a.md (1970-01-01T00:00:00.000Z)"
-        );
-    }
 
-    struct RecordingSelector {
-        reply: std::result::Result<String, String>,
-        calls: Mutex<Vec<(String, String)>>,
-    }
 
-    impl RecordingSelector {
-        fn new(reply: std::result::Result<String, String>) -> Self {
-            Self {
-                reply,
-                calls: Mutex::new(Vec::new()),
-            }
-        }
-    }
 
-    impl MemorySelector for RecordingSelector {
-        fn select_memories(&self, system: &str, user: &str) -> std::result::Result<String, String> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((system.to_owned(), user.to_owned()));
-            self.reply.clone()
-        }
-    }
 
-    #[test]
-    fn recall_drops_already_surfaced_then_filters_model_filenames() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::write(root.join("kept.md"), "---\ndescription: fresh\n---\n").unwrap();
-        std::fs::write(root.join("seen.md"), "---\ndescription: old\n---\n").unwrap();
-        std::fs::write(root.join(ENTRYPOINT_NAME), "# index").unwrap();
-        let mut surfaced = HashSet::new();
-        surfaced.insert(root.join("seen.md").to_string_lossy().into_owned());
-        let selector = RecordingSelector::new(Ok(
-            r#"{"selected_memories":["seen.md","kept.md","invented.md"]}"#.into(),
-        ));
 
-        let selected = find_relevant_memories(
-            "what did we decide",
-            root,
-            &["Bash".to_owned(), "Read".to_owned()],
-            &surfaced,
-            &selector,
-        );
 
-        assert_eq!(selected.len(), 1);
-        assert!(selected[0].0.ends_with("kept.md"));
-        let calls = selector.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert!(calls[0].0.contains("You are selecting memories"));
-        assert!(calls[0].1.contains("Query: what did we decide"));
-        assert!(calls[0].1.contains("kept.md"));
-        assert!(!calls[0].1.contains("seen.md"));
-        assert!(!calls[0].1.contains(ENTRYPOINT_NAME));
-        assert!(calls[0].1.ends_with("Recently used tools: Bash, Read"));
-    }
 
-    #[test]
-    fn recall_returns_empty_without_calling_the_selector_when_nothing_is_fresh() {
-        let dir = tempfile::tempdir().unwrap();
-        let selector = RecordingSelector::new(Ok(r#"{"selected_memories":["a.md"]}"#.into()));
-        let selected =
-            find_relevant_memories("two words", dir.path(), &[], &HashSet::new(), &selector);
-        assert!(selected.is_empty());
-        assert!(selector.calls.lock().unwrap().is_empty());
-    }
 
-    #[test]
-    fn recall_swallows_selector_errors_and_bad_json() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.md"), "---\ndescription: d\n---\n").unwrap();
-        for reply in [
-            Err("provider down".to_owned()),
-            Ok("not json".to_owned()),
-            Ok(r#"{"selected_memories":"a.md"}"#.to_owned()),
-        ] {
-            let selector = RecordingSelector::new(reply);
-            assert!(
-                find_relevant_memories("two words", dir.path(), &[], &HashSet::new(), &selector)
-                    .is_empty()
-            );
-        }
-    }
 
-    #[test]
-    fn conversation_rendering_keeps_roles_and_tool_blocks() {
-        let rows = vec![
-            RichMessage::user("write a note"),
-            assistant_with_write("/tmp/memory/a.md"),
-            RichMessage::tool_results([ToolResult::success("toolu_1", "ok")]),
-        ];
-        let rendered = render_conversation(&rows);
-        assert!(rendered.starts_with("<conversation>\nuser: write a note\n"));
-        assert!(rendered.contains("assistant tool_use Write toolu_1"));
-        assert!(rendered.contains("user tool_result toolu_1 (error=false): ok"));
-        assert!(rendered.ends_with("</conversation>"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

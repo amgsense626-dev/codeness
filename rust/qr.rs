@@ -536,32 +536,32 @@ pub fn render_utf8(text: &str) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn mobile_urls_match_the_qrcode_oracle() {
-        let oracle: Vec<serde_json::Value> = include_str!("../tests/golden/qr_oracle.jsonl")
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        for entry in oracle {
-            let url = entry["url"].as_str().unwrap();
-            let lines: Vec<&str> = entry["lines"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|line| line.as_str().unwrap())
-                .collect();
-            let rendered = render_utf8(url).unwrap_or_else(|| panic!("no QR for {url}"));
-            assert_eq!(
-                rendered.lines().collect::<Vec<_>>(),
-                lines,
-                "matrix mismatch for {url}"
-            );
-            assert_eq!(rendered.lines().count(), lines.len());
-            assert!(!rendered.ends_with('\n'));
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

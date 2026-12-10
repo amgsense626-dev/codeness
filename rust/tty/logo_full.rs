@@ -206,125 +206,125 @@ pub(super) fn rows(
     lines
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn data() -> FullLogoData {
-        let mut data = FullLogoData::new("2.7.1", r"E:\work");
-        data.model = "Sonnet 4.6".into();
-        data.agent = Some("writer".into());
-        data.tips.push(INIT_TIP.into());
-        data
-    }
 
-    fn plain(line: &Line<'_>) -> String {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
-    }
 
-    #[test]
-    fn horizontal_welcome_uses_real_identity_and_only_nonempty_feeds() {
-        let mut data = data();
-        data.billing = "Claude Max".into();
-        let theme = Theme::from_name("dark");
-        let lines = rows(&data, 100, 4, &theme);
-        let body: Vec<_> = lines.iter().map(plain).collect();
-        assert_eq!(body.len(), 4);
-        assert_eq!(body[0], "CodeNess v2.7.1 · Welcome back!");
-        let column = body[1].find("Project").unwrap();
-        assert!(body[1].starts_with("Model "));
-        assert!(body[2].starts_with("Sonnet 4.6 · Claude Max"));
-        let (before, _) = body[2].split_once(r"@writer · E:\work").unwrap();
-        assert_eq!(Span::raw(before).width(), column);
-        assert_eq!(body[3], format!("Getting started · {INIT_TIP}"));
-        assert!(body.iter().all(|s| !s.contains("Recent")));
-        assert!(lines.iter().all(|line| line.width() < 100));
 
-        data.tips.clear();
-        data.recent = vec![String::new(), "Review parser".into()];
-        assert_eq!(
-            plain(&rows(&data, 100, 4, &theme)[3]),
-            "Recent activity · Review parser"
-        );
-        data.recent.clear();
-        assert_eq!(
-            plain(&rows(&data, 100, 4, &theme)[3]),
-            "Start · Type a question"
-        );
-    }
 
-    #[test]
-    fn compact_and_tiny_welcome_prioritize_model_and_project_before_the_hint() {
-        let data = data();
-        let theme = Theme::from_name("dark");
-        let compact = rows(&data, 60, 4, &theme);
-        assert_eq!(compact.len(), 4);
-        assert!(plain(&compact[0]).contains("CodeNess v2.7.1"));
-        assert!(plain(&compact[1]).contains("Model   Sonnet 4.6"));
-        assert!(plain(&compact[2]).contains(r"Project @writer · E:\work"));
-        assert!(plain(&compact[3]).contains(INIT_TIP));
-        let narrow = rows(&data, 28, 4, &theme);
-        assert_eq!(narrow.len(), 4);
-        assert_eq!(plain(&narrow[1]), "Sonnet 4.6");
-        assert_eq!(plain(&narrow[2]), r"@writer · E:\work");
-        assert!(plain(&narrow[3]).starts_with("/init · Add project"));
-        let tiny = rows(&data, 10, 4, &theme);
-        assert_eq!(tiny.len(), 3);
-        assert_eq!(plain(&tiny[1]), "Sonnet 4.6");
-        assert_eq!(plain(&tiny[2]), r"E:\work");
-    }
 
-    #[test]
-    fn unicode_session_data_stays_within_every_layout_boundary() {
-        let mut data = data();
-        data.version = "version".repeat(25);
-        data.model = "模型👩‍💻".repeat(20);
-        data.billing = "source".repeat(10);
-        data.cwd = format!(r"E:\{}\项目", "路径".repeat(20));
-        data.agent = Some("write".repeat(30));
-        data.tips = vec!["起步🚀".repeat(30)];
-        data.recent = vec!["最近活动".repeat(30)];
-        let theme = Theme::from_name("dark");
-        for width in 0..=140 {
-            let lines = rows(&data, width, 4, &theme);
-            assert!(
-                lines.iter().all(|line| line.width() <= usize::from(width)),
-                "{width}: {lines:?}"
-            );
-            if width >= 12 {
-                assert!(plain(&lines[2]).contains("项目"), "{width}: {lines:?}");
-            }
-        }
-    }
 
-    #[test]
-    fn full_logo_triggers_on_fresh_or_pending_onboarding() {
-        assert!(should_show_full_logo(false, false, 0));
-        assert!(should_show_full_logo(false, false, 3));
-        assert!(!should_show_full_logo(false, false, 4));
-        assert!(!should_show_full_logo(false, true, 0));
-        assert!(should_show_full_logo(true, true, 50));
-    }
 
-    #[test]
-    fn onboarding_tips_only_offer_pending_actions_for_this_directory() {
-        let root = tempfile::tempdir().unwrap();
-        assert_eq!(
-            onboarding_tips(root.path()),
-            ["Create a project or clone a repository"]
-        );
-        assert!(!project_onboarding_complete(root.path()));
-        std::fs::write(root.path().join("README.md"), "x").unwrap();
-        assert_eq!(
-            onboarding_tips(root.path()),
-            ["/init · Add project instructions to CLAUDE.md"]
-        );
-        assert!(!project_onboarding_complete(root.path()));
-        std::fs::write(root.path().join("CLAUDE.md"), "# x").unwrap();
-        assert!(project_onboarding_complete(root.path()));
-        assert!(onboarding_tips(root.path()).is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

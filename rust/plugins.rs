@@ -14532,9129 +14532,9129 @@ pub fn lsp_recommendations_for_file(
 // ===========================================================================
 // appended implementations end here; `mod tests` follows at end of file
 // ===========================================================================
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-    use std::time::Duration;
-
-    fn write_marketplace(root: &Path, name: &str, plugins: &str) -> PathBuf {
-        let dir = root.join(name);
-        fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
-        fs::write(
-            dir.join(".claude-plugin/marketplace.json"),
-            format!(r#"{{"name":"{name}","owner":{{"name":"tester"}},"plugins":[{plugins}]}}"#),
-        )
-        .unwrap();
-        dir
-    }
-
-    /// Writes `manifest_body` (the JSON object *contents*, no braces) as the
-    /// plugin manifest under a fresh temp dir and loads it.
-    fn load_manifest_with(body: &str) -> (tempfile::TempDir, PluginDescriptor) {
-        load_manifest_with_paths(body, &[])
-    }
-
-    /// [`load_manifest_with`] plus the plugin-root entries the manifest
-    /// declares. An entry ending in `/` (or `.`) becomes a directory, anything
-    /// else a small Markdown file.
-    ///
-    /// Needed since array-form paths are resolved instead of being assumed to
-    /// exist: a declared path that is absent is now (correctly) skipped, so a
-    /// fixture that wants its component to survive has to create it.
-    fn load_manifest_with_paths(
-        body: &str,
-        entries: &[&str],
-    ) -> (tempfile::TempDir, PluginDescriptor) {
-        let root = tempfile::tempdir().unwrap();
-        let plugin = root.path().join(".claude-plugin");
-        fs::create_dir_all(&plugin).unwrap();
-        fs::write(plugin.join("plugin.json"), format!("{{{body}}}")).unwrap();
-        for entry in entries {
-            let path = root.path().join(entry);
-            if entry.ends_with('/') || entry.ends_with('.') {
-                fs::create_dir_all(&path).unwrap();
-            } else {
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(&path, "---\ndescription: Fixture\n---\nFixture body\n").unwrap();
-            }
-        }
-        let descriptor =
-            load(root.path()).unwrap_or_else(|error| panic!("load failed for {body}: {error}"));
-        (root, descriptor)
-    }
-
-    #[test]
-    fn declared_plugin_permissions_are_display_only_and_restrict_nothing() {
-        // The security question this lane was opened for, answered by test
-        // rather than by argument: a plugin that declares a restrictive
-        // `permissions` set must parse *identically* to one that declares
-        // nothing, because the key is not a legacy manifest field at all
-        // (`PluginManifestSchema` has no `permissions` sub-schema; unknown
-        // top-level keys are stripped, `schemas.ts:875-882`). Nothing
-        // downstream can restrict on a value legacy throws away.
-        // `hooks` is declared inline (an object) rather than as a path string:
-        // `relative_component` marks a path form Unavailable when the file is
-        // absent, which is orthogonal to what this test pins.
-        let components = r#""commands":["./commands/a.md"],"agents":["./agents/b.md"],"skills":["./skills/c/"],"hooks":{"PreToolUse":[]},"mcpServers":{"demo":{"command":"x"}}"#;
-        // The declared paths must exist: an array entry that is absent is
-        // skipped rather than falling back to a default directory.
-        let declared = ["commands/a.md", "agents/b.md", "skills/c/"];
-        let (_guarded_root, guarded) = load_manifest_with_paths(
-            &format!(r#""name":"demo","permissions":["Bash(git *)"]"#),
-            &[],
-        );
-        assert!(
-            guarded.permissions.iter().any(|p| p == "Bash(git *)"),
-            "the raw declaration is still echoed for display"
-        );
-        let (_plain_root, plain) = load_manifest_with_paths(&format!(r#""name":"demo""#), &[]);
-        // NB: the temp dirs must be *named* bindings, not `_` — a bare `_`
-        // drops the `TempDir` at the end of the `let`, deleting the plugin
-        // root out from under the descriptor.
-        let (_full_guarded_root, full_guarded) = load_manifest_with_paths(
-            &format!(r#""name":"demo","permissions":["Bash(git *)"],{components}"#),
-            &declared,
-        );
-        let (_full_plain_root, full_plain) =
-            load_manifest_with_paths(&format!(r#""name":"demo",{components}"#), &declared);
-
-        // Same plugin, same components: the declaration changes nothing but the
-        // echoed string. (Compare components, not descriptors — `root` and
-        // `manifest` legitimately differ between the two temp dirs.)
-        assert_eq!(
-            full_guarded.components, full_plain.components,
-            "declaring permissions must not alter parsing of any component"
-        );
-        assert_eq!(
-            full_guarded.components.len(),
-            5,
-            "fixture must actually declare five components to compare them: {:?}",
-            full_guarded.components
-        );
-        assert!(
-            full_plain.permissions.is_empty(),
-            "no declaration parses to an empty list"
-        );
-        assert_eq!(
-            full_guarded.permissions,
-            vec!["Bash(git *)".to_owned()],
-            "the only difference between the two loads is the echoed string"
-        );
-        for descriptor in [&full_guarded, &full_plain] {
-            for kind in ["commands", "agents", "skills", "hooks", "mcp"] {
-                let component = descriptor
-                    .components
-                    .iter()
-                    .find(|component| component.kind == kind)
-                    .unwrap_or_else(|| panic!("missing {kind} component"));
-                assert!(
-                    matches!(component.availability, ComponentAvailability::Available),
-                    "{kind} must stay available regardless of declared permissions: {:?}",
-                    component.availability
-                );
-            }
-            assert_eq!(
-                load_plugin_mcp_servers(descriptor).unwrap().len(),
-                1,
-                "MCP activation is identical with and without a permission declaration"
-            );
-        }
-        // Sanity: the two no-component loads also agree, so the comparison
-        // above isn't passing on an accident of the fixture.
-        assert_eq!(plain.permissions, Vec::<String>::new());
-        assert!(guarded.components.is_empty());
-    }
-
-    /// Writes a plugin under `<project>/.claude/plugins/<name>` and returns the
-    /// project root — the layout `command_registry::discover_plugin_commands_with_dirs`
-    /// and `agents::load_plugin_agents` walk.
-    fn project_with_plugin(
-        name: &str,
-        manifest: &str,
-        files: &[(&str, &str)],
-    ) -> tempfile::TempDir {
-        let project = tempfile::tempdir().unwrap();
-        let plugin = project.path().join(".claude/plugins").join(name);
-        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-        fs::write(plugin.join(".claude-plugin/plugin.json"), manifest).unwrap();
-        for (relative, contents) in files {
-            let path = plugin.join(relative);
-            if relative.ends_with('/') {
-                fs::create_dir_all(&path).unwrap();
-            } else {
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(&path, contents).unwrap();
-            }
-        }
-        project
-    }
-
-    fn command_names(project: &Path) -> Vec<String> {
-        crate::command_registry::discover_plugin_commands_with_dirs(project, &[])
-            .into_iter()
-            .map(|command| command.name)
-            .collect()
-    }
-
-    #[test]
-    fn array_command_paths_are_loaded_and_the_default_directory_is_not() {
-        // The measured bug: `relative_component` did `value.as_str()`, so this
-        // array fell through to the DEFAULT `commands/` directory. The fixture
-        // ships a decoy `commands/default.md` to make the two behaviours
-        // distinguishable by name, not just by count.
-        //
-        // The entries are directories, not single `.md` files, because the Rust
-        // command walker only descends directories
-        // (`command_registry.rs:955`, `is_regular_directory`); see
-        // `file_entries_are_parsed_but_the_markdown_walkers_only_read_directories`
-        // for that pre-existing gap, pinned separately.
-        let project = project_with_plugin(
-            "demo",
-            r#"{"name":"demo","commands":["./extra-a/","./extra-b/"]}"#,
-            &[
-                ("extra-a/a.md", "---\ndescription: A\n---\nA body\n"),
-                ("extra-b/b.md", "---\ndescription: B\n---\nB body\n"),
-                ("commands/default.md", "---\ndescription: D\n---\nD body\n"),
-            ],
-        );
-        assert_eq!(
-            command_names(project.path()),
-            ["demo:a".to_owned(), "demo:b".to_owned()],
-            "both listed paths load, in manifest order, and the default directory does not"
-        );
-
-        // The string form is unchanged: one component, one directory walked.
-        let single = project_with_plugin(
-            "single",
-            r#"{"name":"single","commands":"./extra-a/"}"#,
-            &[
-                ("extra-a/a.md", "---\ndescription: A\n---\nA body\n"),
-                ("commands/default.md", "---\ndescription: D\n---\nD body\n"),
-            ],
-        );
-        assert_eq!(
-            command_names(single.path()),
-            ["single:a".to_owned()],
-            "the string form is unchanged"
-        );
-
-        // Absent key: `load` emits no `commands` component at all, and
-        // `command_registry` has no default-root fallback (unlike
-        // `agents::plugin_agent_roots` and `output_styles::plugin_styles`), so
-        // the default directory is NOT scanned. That is today's behaviour and
-        // this change neither relies on nor alters it; see
-        // `absent_keys_do_not_reach_the_default_directory_for_every_kind`.
-        let bare = project_with_plugin(
-            "bare",
-            r#"{"name":"bare"}"#,
-            &[("commands/default.md", "---\ndescription: D\n---\nD body\n")],
-        );
-        assert!(
-            command_names(bare.path()).is_empty(),
-            "an absent key still emits no component, as before this change"
-        );
-    }
-
-    #[test]
-    fn absent_keys_do_not_reach_the_default_directory_for_every_kind() {
-        // Documents, for the array work above, that "absent key -> default
-        // directory" is NOT what `load` does for any kind: a component exists
-        // only when its manifest key does (`plugins::load`), and each consumer
-        // decides separately whether to fall back. Two of them do
-        // (`agents::plugin_agent_roots`, `output_styles::plugin_styles`), the
-        // command registry and the skill panel do not. Both halves are pinned
-        // here so a later change to the fallback is a visible test change
-        // rather than a silent behaviour shift underneath this fix.
-        let project = project_with_plugin(
-            "bare",
-            r#"{"name":"bare"}"#,
-            &[
-                ("commands/default.md", "---\ndescription: D\n---\nD body\n"),
-                (
-                    "agents/decoy.md",
-                    "---\nname: decoy\ndescription: D\n---\nD.\n",
-                ),
-                (
-                    "skills/decoy/SKILL.md",
-                    "---\nname: decoy\ndescription: D\n---\nD.\n",
-                ),
-                (
-                    "output-styles/decoy.md",
-                    "---\nname: decoy\ndescription: D\n---\nD.\n",
-                ),
-            ],
-        );
-        let descriptor = load(&project.path().join(".claude/plugins/bare")).unwrap();
-        assert!(
-            descriptor.components.is_empty(),
-            "no manifest key, no component: {:?}",
-            descriptor.components
-        );
-        // Commands and skills: no fallback, nothing loads.
-        assert!(command_names(project.path()).is_empty());
-        assert!(plugin_skills(&descriptor).unwrap().is_empty());
-        // Agents: `plugin_agent_roots` falls back to the physical `agents/`.
-        assert_eq!(
-            crate::agents::load_plugin_agents(&[project.path().join(".claude/plugins")])
-                .iter()
-                .map(|agent| agent.agent_type.clone())
-                .collect::<Vec<_>>(),
-            ["decoy".to_owned()]
-        );
-    }
-
-    #[test]
-    fn the_same_array_path_twice_loads_once() {
-        let project = project_with_plugin(
-            "demo",
-            r#"{"name":"demo","commands":["./extra-a/","./extra-a/","./extra-a/"]}"#,
-            &[("extra-a/a.md", "---\ndescription: A\n---\nA body\n")],
-        );
-        let report = discover(&[project.path().join(".claude/plugins")]);
-        assert_eq!(report.diagnostics, Vec::new().as_slice(), "{report:?}");
-        let commands: Vec<_> = report.plugins[0]
-            .components
-            .iter()
-            .filter(|component| component.kind == "commands")
-            .collect();
-        assert_eq!(
-            commands.len(),
-            1,
-            "duplicates collapse on the resolved path before they become components: {commands:?}"
-        );
-        assert_eq!(commands[0].source, "./extra-a/", "the first listing wins");
-        assert_eq!(command_names(project.path()), ["demo:a".to_owned()]);
-    }
-
-    #[test]
-    fn a_missing_array_entry_is_skipped_without_failing_the_plugin() {
-        // Legacy's `validatePluginPaths` records a `path-not-found` *error* and
-        // keeps loading everything else (`pluginLoader.ts:1287-1303`); it never
-        // throws and never falls back to the default directory.
-        let project = project_with_plugin(
-            "demo",
-            r#"{"name":"demo","commands":["./extra-a/","./extra-missing/"]}"#,
-            &[("extra-a/a.md", "---\ndescription: A\n---\nA body\n")],
-        );
-        let report = discover(&[project.path().join(".claude/plugins")]);
-        assert!(
-            report.diagnostics.is_empty(),
-            "a missing declared path must not drop the plugin: {:?}",
-            report.diagnostics
-        );
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(
-            command_names(project.path()),
-            ["demo:a".to_owned()],
-            "the entry that exists still loads"
-        );
-
-        // All entries missing: nothing is emitted, and the default directory is
-        // still not read (the manifest declared the key).
-        let none = project_with_plugin(
-            "none",
-            r#"{"name":"none","commands":["./extra-missing/"]}"#,
-            &[("commands/default.md", "---\ndescription: D\n---\nD body\n")],
-        );
-        assert!(
-            command_names(none.path()).is_empty(),
-            "a declared key never falls back to commands/: {:?}",
-            command_names(none.path())
-        );
-    }
-
-    #[test]
-    fn array_agent_paths_are_loaded_by_the_agent_loader() {
-        // `agents` accepts only `./x.md` paths (`RelativeMarkdownPath`), never a
-        // directory, so the declared form names the two files.
-        let project = project_with_plugin(
-            "demo",
-            r#"{"name":"demo","agents":["./extra-a/reviewer.md","./extra-b/auditor.md"]}"#,
-            &[
-                (
-                    "extra-a/reviewer.md",
-                    "---\nname: reviewer\ndescription: Reviews code\n---\nReview.\n",
-                ),
-                (
-                    "extra-b/auditor.md",
-                    "---\nname: auditor\ndescription: Audits code\n---\nAudit.\n",
-                ),
-                (
-                    "agents/decoy.md",
-                    "---\nname: decoy\ndescription: Default dir agent\n---\nDecoy.\n",
-                ),
-            ],
-        );
-        let agents = crate::agents::load_plugin_agents(&[project.path().join(".claude/plugins")]);
-        let mut names: Vec<_> = agents
-            .iter()
-            .map(|agent| agent.agent_type.clone())
-            .collect();
-        names.sort();
-        assert_eq!(
-            names,
-            ["auditor".to_owned(), "reviewer".to_owned()],
-            "the listed agent files load and the decoy agents/ directory does not"
-        );
-        assert!(
-            agents
-                .iter()
-                .all(|agent| agent.source == crate::agents::AgentSource::Plugin)
-        );
-    }
-
-    #[test]
-    fn file_entries_load_through_both_spellings() {
-        // This test was written as a PIN ON A GAP — its own comment asked for "a
-        // later loader fix has a failing assertion to turn green". r69-compfile
-        // was that fix: the markdown walkers now accept a single `.md` entry
-        // (`loadPluginCommands.ts:495-520`, `loadPluginAgents.ts:280-300`), so the
-        // two "contributes nothing" assertions are now the opposite claim.
-        //
-        // Kept in the same shape, because the first half is still worth pinning:
-        // the manifest layer must emit one component per listed FILE, and the
-        // paths must be the ones the manifest wrote.
-        let project = project_with_plugin(
-            "demo",
-            r#"{"name":"demo","commands":["./extra/a.md","./extra/b.md"],"agents":["./extra/r.md"]}"#,
-            &[
-                ("extra/a.md", "---\ndescription: A\n---\nA body\n"),
-                ("extra/b.md", "---\ndescription: B\n---\nB body\n"),
-                ("extra/r.md", "---\nname: r\ndescription: R\n---\nR.\n"),
-            ],
-        );
-        let report = discover(&[project.path().join(".claude/plugins")]);
-        let sources: Vec<_> = report.plugins[0]
-            .components
-            .iter()
-            .filter(|component| component.kind == "commands")
-            .map(|component| component.source.as_str())
-            .collect();
-        assert_eq!(sources, ["./extra/a.md", "./extra/b.md"]);
-        assert!(report.plugins[0].components.iter().any(|component| {
-            component.kind == "agents"
-                && component.source == "./extra/r.md"
-                && matches!(component.availability, ComponentAvailability::Available)
-        }));
-
-        // The loaders now contribute both commands and the agent named by file.
-        assert_eq!(command_names(project.path()), ["demo:a", "demo:b"]);
-        let agents = crate::agents::load_plugin_agents(&[project.path().join(".claude/plugins")]);
-        assert!(
-            agents.iter().any(|agent| agent.agent_type == "r"),
-            "the file-named agent must load: {:?}",
-            agents
-                .iter()
-                .map(|agent| &agent.agent_type)
-                .collect::<Vec<_>>()
-        );
-
-        // And the STRING form reaches the same place, which is what made the old
-        // gap a pre-existing one rather than an array-form defect.
-        let single = project_with_plugin(
-            "single",
-            r#"{"name":"single","commands":"./extra/a.md"}"#,
-            &[("extra/a.md", "---\ndescription: A\n---\nA body\n")],
-        );
-        let descriptor = discover(&[single.path().join(".claude/plugins")]);
-        assert_eq!(descriptor.plugins[0].components[0].source, "./extra/a.md");
-        assert!(matches!(
-            descriptor.plugins[0].components[0].availability,
-            ComponentAvailability::Available
-        ));
-        assert_eq!(command_names(single.path()), ["single:a"]);
-    }
-
-    #[test]
-    fn array_skill_paths_are_loaded_by_the_skill_loader() {
-        let project = project_with_plugin(
-            "demo",
-            r#"{"name":"demo","skills":["./extra-skills/"]}"#,
-            &[
-                (
-                    "extra-skills/one/SKILL.md",
-                    "---\nname: one\ndescription: First skill\n---\nOne.\n",
-                ),
-                (
-                    "extra-skills/two/SKILL.md",
-                    "---\nname: two\ndescription: Second skill\n---\nTwo.\n",
-                ),
-                (
-                    "skills/decoy/SKILL.md",
-                    "---\nname: decoy\ndescription: Default dir skill\n---\nDecoy.\n",
-                ),
-            ],
-        );
-        let descriptor = load(&project.path().join(".claude/plugins/demo")).unwrap();
-        let mut names: Vec<_> = plugin_skills(&descriptor)
-            .unwrap()
-            .into_iter()
-            .map(|skill| skill.metadata.name)
-            .collect();
-        names.sort();
-        assert_eq!(
-            names,
-            ["one".to_owned(), "two".to_owned()],
-            "skills listed as an array are discovered; the default skills/ directory is not"
-        );
-    }
-
-    #[test]
-    fn array_output_style_paths_become_components_and_missing_ones_do_not() {
-        let (_root, descriptor) = load_manifest_with_paths(
-            r#""name":"styles","outputStyles":["./styles/one.md","./styles/missing.md"]"#,
-            &["styles/one.md"],
-        );
-        let sources: Vec<_> = descriptor
-            .components
-            .iter()
-            .filter(|component| component.kind == "outputStyles")
-            .map(|component| component.source.as_str())
-            .collect();
-        assert_eq!(
-            sources,
-            ["./styles/one.md"],
-            "only the listed path that exists becomes a component"
-        );
-    }
-
-    #[test]
-    fn plugin_without_declared_permissions_loads_every_component() {
-        // Default-deny regression guard. A gate that treats an absent
-        // `permissions` key as "nothing allowed" bricks every working plugin
-        // install in the wild (the overwhelming majority declare nothing).
-        // This fixture declares nothing and must still light up everything.
-        let (_root, descriptor) = load_manifest_with_paths(
-            r#""name":"bare","commands":["./commands/a.md"],"agents":["./agents/b.md"],"skills":["./skills/c/"],"mcpServers":{"demo":{"command":"x"}}"#,
-            &["commands/a.md", "agents/b.md", "skills/c/"],
-        );
-        assert_eq!(descriptor.permissions, Vec::<String>::new());
-        assert_eq!(
-            descriptor.components.len(),
-            4,
-            "{:?}",
-            descriptor.components
-        );
-        assert!(
-            descriptor.components.iter().all(|component| matches!(
-                component.availability,
-                ComponentAvailability::Available
-            ))
-        );
-        assert_eq!(load_plugin_mcp_servers(&descriptor).unwrap().len(), 1);
-        // And discovery still surfaces it — a dropped plugin is the brick.
-        let report = discover(&[descriptor.root.clone()]);
-        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
-        assert_eq!(report.plugins.len(), 1);
-    }
-
-    #[test]
-    fn malformed_permissions_degrade_leniently_like_legacy_strip() {
-        // Legacy strips an unknown top-level key without inspecting its shape,
-        // so no manifest of any `permissions` shape can fail a legacy load.
-        // Before this fix `"permissions":"read"` returned Err here, and
-        // `discover` turned that into a plugin dropped from the listing
-        // (`:655-660`) — a hard failure legacy does not have. Lenient discard
-        // matches legacy and is safe precisely because nothing is gated.
-        for body in [
-            r#""name":"p","permissions":"read""#,
-            r#""name":"p","permissions":{"read":true}"#,
-            r#""name":"p","permissions":[123,null,["nested"],"ok"]"#,
-            r#""name":"p","permissions":true"#,
-            r#""name":"p","permissions":null"#,
-        ] {
-            let (_root, descriptor) = load_manifest_with(body);
-            assert_eq!(
-                descriptor.permissions,
-                if body.contains("\"ok\"") {
-                    vec!["ok".to_owned()]
-                } else {
-                    Vec::<String>::new()
-                },
-                "{body}"
-            );
-            let report = discover(&[descriptor.root.clone()]);
-            assert!(
-                report.diagnostics.is_empty(),
-                "{body}: {:?}",
-                report.diagnostics
-            );
-            assert_eq!(report.plugins.len(), 1, "{body} must stay loadable");
-        }
-    }
-
-    #[test]
-    fn load_validates_and_reports_components_without_activating_them() {
-        let root = tempfile::tempdir().unwrap();
-        let plugin = root.path().join(".claude-plugin");
-        fs::create_dir_all(&plugin).unwrap();
-        fs::write(plugin.join("plugin.json"), r#"{"name":"demo-plugin","version":"1.0.0","permissions":["read"],"commands":["./commands/a.md"],"mcpServers":{"demo":{"command":"x"}}}"#).unwrap();
-        let descriptor = load(root.path()).unwrap();
-        assert_eq!(descriptor.name, "demo-plugin");
-        assert_eq!(descriptor.permissions, vec!["read"]);
-        // MCP activation is implemented for stdio/HTTP/SSE, so an inline
-        // `mcpServers` object is loadable rather than merely declarable.
-        assert!(
-            descriptor
-                .components
-                .iter()
-                .any(|component| component.kind == "mcp"
-                    && matches!(component.availability, ComponentAvailability::Available))
-        );
-        assert_eq!(load_plugin_mcp_servers(&descriptor).unwrap().len(), 1);
-    }
-    #[test]
-    fn discovery_collects_errors_and_duplicate_names() {
-        let root = tempfile::tempdir().unwrap();
-        for name in ["one", "two"] {
-            let dir = root.path().join(name).join(".claude-plugin");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("plugin.json"), r#"{"name":"same"}"#).unwrap();
-        }
-        let report = discover(&[root.path().to_path_buf()]);
-        assert_eq!(report.plugins.len(), 1);
-        assert!(
-            report
-                .diagnostics
-                .iter()
-                .any(|d| d.message.contains("duplicate"))
-        );
-    }
-    #[test]
-    fn plugin_skill_invocation_requires_local_skill_directory() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = root.path().join(".claude-plugin");
-        let skill = root.path().join("skills/review");
-        fs::create_dir_all(&manifest).unwrap();
-        fs::create_dir_all(&skill).unwrap();
-        fs::write(
-            manifest.join("plugin.json"),
-            r#"{"name":"demo","skills":"./skills/"}"#,
-        )
-        .unwrap();
-        fs::write(
-            skill.join("SKILL.md"),
-            "---\nname: review\nallowed-tools: Read\n---\nCheck $ARGUMENTS",
-        )
-        .unwrap();
-        let plugin = load(root.path()).unwrap();
-        let invocation = invoke_plugin_skill(&plugin, "review", "lib.rs").unwrap();
-        assert_eq!(invocation.name, "demo:review");
-        assert_eq!(invocation.prompt, "Check lib.rs");
-        assert_eq!(invocation.allowed_tools, ["Read"]);
-    }
-
-    #[test]
-    fn local_stdio_mcp_servers_load_from_manifest_and_mcp_file() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest_dir = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            r#"{
-                "name":"demo",
-                "mcpServers":{
-                    "inline":{"command":"demo-server","args":["--stdio"],"env":{"TOKEN":"value"}}
-                }
-            }"#,
-        )
-        .unwrap();
-        fs::write(
-            root.path().join(".mcp.json"),
-            r#"{"mcpServers":{"file":{"command":"file-server"}}}"#,
-        )
-        .unwrap();
-
-        let plugin = load(root.path()).unwrap();
-        let configs = load_stdio_mcp_configs(&plugin).unwrap();
-        assert_eq!(configs.len(), 2);
-        assert_eq!(configs[0].name, "plugin:demo:file");
-        assert_eq!(configs[0].transport.command, "file-server");
-        assert_eq!(configs[1].name, "plugin:demo:inline");
-        assert_eq!(configs[1].transport.args, ["--stdio"]);
-        assert_eq!(configs[1].transport.env["TOKEN"], "value");
-        validate_prompt_activation(&plugin).unwrap();
-    }
-
-    #[test]
-    fn plugin_mcp_servers_support_http_and_sse_transports() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest_dir = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            r#"{"name":"remote","mcpServers":{
-                "http":{"type":"http","url":"https://example.test/mcp"},
-                "events":{"type":"sse","url":"https://example.test/sse"}
-            }}"#,
-        )
-        .unwrap();
-        let plugin = load(root.path()).unwrap();
-        let entries = load_plugin_mcp_servers(&plugin).unwrap();
-        let labels: BTreeMap<String, &'static str> = entries
-            .iter()
-            .map(|entry| (entry.name().to_owned(), entry.transport_label()))
-            .collect();
-        assert_eq!(labels["plugin:remote:http"], "http");
-        assert_eq!(labels["plugin:remote:events"], "sse");
-        validate_prompt_activation(&plugin).unwrap();
-        // The stdio-only entry point rejects them explicitly.
-        assert!(
-            load_stdio_mcp_configs(&plugin)
-                .unwrap_err()
-                .to_string()
-                .contains("load_plugin_mcp_servers")
-        );
-    }
-
-    #[test]
-    fn plugin_mcp_rejects_unsupported_transport_without_activation() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest_dir = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            r#"{"name":"remote","mcpServers":{"server":{"type":"ws","url":"wss://example.test/mcp"}}}"#,
-        )
-        .unwrap();
-        let plugin = load(root.path()).unwrap();
-        let error = load_plugin_mcp_servers(&plugin).unwrap_err();
-        assert!(error.to_string().contains("unsupported transport"));
-    }
-
-    // -- `.mcpb` / `.dxt` bundles (`utils/plugins/mcpbHandler.ts`) ----------
-
-    /// The manifest every fixture below wraps. `mcp_config` and the optional
-    /// `user_config` fragment are spliced in as JSON.
-    fn mcpb_manifest(name: &str, mcp_config: &str, user_config: &str) -> String {
-        format!(
-            r#"{{"manifest_version":"0.2","name":"{name}","version":"1.0.0","description":"Test bundle","author":{{"name":"Tester"}},"server":{{"type":"node","entry_point":"server.js","mcp_config":{mcp_config}}}{user_config}}}"#
-        )
-    }
-
-    /// CRC-32 for fixtures, written bit-by-bit. Deliberately a different
-    /// implementation from the reader's table-driven one, so a shared bug in
-    /// the table cannot make a bundle agree with itself.
-    fn fixture_crc32(data: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &byte in data {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        crc ^ 0xFFFF_FFFF
-    }
-
-    /// Write a real ZIP archive from scratch: local headers, central directory,
-    /// EOCD. `deflate` selects method 8 (compressed) instead of method 0. Both
-    /// CRC fields carry the real checksum of the uncompressed payload, as
-    /// `zip` writes them and as the reader now verifies.
-    fn zip_bundle(files: &[(&str, Vec<u8>, bool)]) -> Vec<u8> {
-        const LOCAL: u32 = 0x0403_4b50;
-        const CENTRAL: u32 = 0x0201_4b50;
-        const EOCD: u32 = 0x0605_4b50;
-        let mut archive = Vec::new();
-        let mut directory = Vec::new();
-        for (name, data, deflate) in files {
-            let payload = if *deflate {
-                use flate2::{Compression, write::DeflateEncoder};
-                use std::io::Write;
-                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(data).unwrap();
-                encoder.finish().unwrap()
-            } else {
-                data.clone()
-            };
-            let method: u16 = if *deflate { 8 } else { 0 };
-            let offset = archive.len() as u32;
-            let name_bytes = name.as_bytes();
-            archive.extend_from_slice(&LOCAL.to_le_bytes());
-            archive.extend_from_slice(&20u16.to_le_bytes());
-            archive.extend_from_slice(&0u16.to_le_bytes());
-            archive.extend_from_slice(&method.to_le_bytes());
-            archive.extend_from_slice(&0u16.to_le_bytes());
-            archive.extend_from_slice(&0u16.to_le_bytes());
-            archive.extend_from_slice(&fixture_crc32(data).to_le_bytes());
-            archive.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            archive.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            archive.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            archive.extend_from_slice(&0u16.to_le_bytes());
-            archive.extend_from_slice(name_bytes);
-            archive.extend_from_slice(&payload);
-
-            directory.extend_from_slice(&CENTRAL.to_le_bytes());
-            directory.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
-            directory.extend_from_slice(&20u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&method.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&fixture_crc32(data).to_le_bytes());
-            directory.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            directory.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            directory.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            directory.extend_from_slice(&0u16.to_le_bytes());
-            // Unix-made entry (`3`) with mode `0755` in the high half of the
-            // external attributes, as `zip` writes when archiving on Unix.
-            // The Windows-only extractor ignores it.
-            directory.extend_from_slice(&(0o755u32 << 16).to_le_bytes());
-            directory.extend_from_slice(&offset.to_le_bytes());
-            directory.extend_from_slice(name_bytes);
-        }
-        let directory_offset = archive.len() as u32;
-        let directory_size = directory.len() as u32;
-        archive.extend_from_slice(&directory);
-        archive.extend_from_slice(&EOCD.to_le_bytes());
-        archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&0u16.to_le_bytes());
-        archive.extend_from_slice(&(files.len() as u16).to_le_bytes());
-        archive.extend_from_slice(&(files.len() as u16).to_le_bytes());
-        archive.extend_from_slice(&directory_size.to_le_bytes());
-        archive.extend_from_slice(&directory_offset.to_le_bytes());
-        archive.extend_from_slice(&0u16.to_le_bytes());
-        archive
-    }
-
-    /// A plugin whose manifest declares `mcpServers: <spec>` plus the bundle
-    /// files named in `bundles`.
-    fn plugin_with_bundles(name: &str, spec: &str, bundles: &[(&str, &[u8])]) -> tempfile::TempDir {
-        let root = tempfile::tempdir().unwrap();
-        let manifest_dir = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            format!(r#"{{"name":"{name}","mcpServers":{spec}}}"#),
-        )
-        .unwrap();
-        for (path, bytes) in bundles {
-            let file = root.path().join(path);
-            if let Some(parent) = file.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::write(file, bytes).unwrap();
-        }
-        root
-    }
-
-    /// A `McpbDownloadTransport` that records every URL and replays one
-    /// scripted response, so a remote-bundle test never reaches the network.
-    #[derive(Default)]
-    struct RecordingMcpbTransport {
-        responses: std::cell::RefCell<std::collections::VecDeque<(String, Result<Vec<u8>>)>>,
-        calls: std::cell::RefCell<Vec<String>>,
-    }
-
-    impl RecordingMcpbTransport {
-        fn new(url: &str, bytes: Vec<u8>) -> Self {
-            let transport = Self::default();
-            transport
-                .responses
-                .borrow_mut()
-                .push_back((url.to_owned(), Ok(bytes)));
-            transport
-        }
-
-        fn failing(url: &str, message: &str) -> Self {
-            let transport = Self::default();
-            transport
-                .responses
-                .borrow_mut()
-                .push_back((url.to_owned(), Err(anyhow::anyhow!(message.to_owned()))));
-            transport
-        }
-
-        fn calls(&self) -> Vec<String> {
-            self.calls.borrow().clone()
-        }
-    }
-
-    impl McpbDownloadTransport for RecordingMcpbTransport {
-        fn download(&self, url: &str) -> Result<Vec<u8>> {
-            self.calls.borrow_mut().push(url.to_owned());
-            let (expected, response) = self
-                .responses
-                .borrow_mut()
-                .pop_front()
-                .expect("unexpected MCPB download");
-            assert_eq!(expected, url);
-            response
-        }
-    }
-
-    /// A cache hit must not touch the network.
-    struct PanicMcpbTransport;
-
-    impl McpbDownloadTransport for PanicMcpbTransport {
-        fn download(&self, url: &str) -> Result<Vec<u8>> {
-            panic!("cached MCPB bundle must not be downloaded again: {url}");
-        }
-    }
-
-    #[test]
-    fn mcpb_platform_is_win32_only() {
-        // `platform_overrides` keys on `process.platform`; this build never
-        // reports `darwin` or `linux`, so `win32` is the only override read.
-        assert_eq!(mcpb_platform(), "win32");
-    }
-
-    #[test]
-    fn mcpb_system_directories_use_the_windows_profile_base() {
-        let home = Path::new(r"C:\Users\fallback");
-        let profile = PathBuf::from(r"D:\Profiles\alice");
-        let directories: BTreeMap<_, _> = mcpb_system_directories_from(home, Some(profile))
-            .into_iter()
-            .collect();
-        assert_eq!(directories["HOME"], r"C:\Users\fallback");
-        assert_eq!(directories["DESKTOP"], r"D:\Profiles\alice\Desktop");
-        assert_eq!(directories["DOCUMENTS"], r"D:\Profiles\alice\Documents");
-        assert_eq!(directories["DOWNLOADS"], r"D:\Profiles\alice\Downloads");
-
-        // An absent or empty `USERPROFILE` is falsy in legacy's
-        // `env.USERPROFILE || homeDir`, so the home directory becomes the base.
-        for user_profile in [None, Some(PathBuf::new())] {
-            let directories: BTreeMap<_, _> = mcpb_system_directories_from(home, user_profile)
-                .into_iter()
-                .collect();
-            assert_eq!(directories["HOME"], r"C:\Users\fallback");
-            assert_eq!(directories["DESKTOP"], r"C:\Users\fallback\Desktop");
-            assert_eq!(directories["DOCUMENTS"], r"C:\Users\fallback\Documents");
-            assert_eq!(directories["DOWNLOADS"], r"C:\Users\fallback\Downloads");
-        }
-    }
-
-    #[test]
-    fn mcpb_bundle_extraction_ignores_unix_exec_bits_on_windows() {
-        // `zip_bundle` writes a Unix maker with mode `0755`. Windows has no
-        // Posix mode to restore, so the extractor must write the bytes without
-        // translating the central-directory attributes.
-        let manifest = mcpb_manifest(
-            "unix-mode",
-            r#"{"command":"node","args":["${__dirname}/bin/server.js"]}"#,
-            "",
-        );
-        let archive = zip_bundle(&[
-            ("manifest.json", manifest.into_bytes(), false),
-            ("bin/server.js", b"#!/usr/bin/env node\n".to_vec(), false),
-        ]);
-        let root = plugin_with_bundles("modes", r#""./bundle.mcpb""#, &[("bundle.mcpb", &archive)]);
-        let plugin = load(root.path()).unwrap();
-        let entries = load_plugin_mcp_servers(&plugin).unwrap();
-        let crate::mcp::McpServerEntry::Stdio(config) = &entries[0] else {
-            panic!("a bundle manifest defines a stdio server");
-        };
-        let script = Path::new(&config.transport.args[0]);
-        assert!(script.is_file(), "{}", script.display());
-        assert_eq!(fs::read(script).unwrap(), b"#!/usr/bin/env node\n");
-    }
-
-    #[test]
-    fn mcpb_bundle_loads_extracted_stdio_server() {
-        let manifest = mcpb_manifest(
-            "bundle-demo",
-            r#"{"command":"node","args":["${__dirname}/server.js","--token","${user_config.TOKEN}","${pathSeparator}tail"],"env":{"HOME_DIR":"${HOME}","ENABLED":"${user_config.ENABLED}"},"platform_overrides":{"win32":{"command":"node-win"}}}"#,
-            r#","user_config":{"TOKEN":{"type":"string","title":"Token","description":"API token","default":"fallback"},"ENABLED":{"type":"boolean","title":"Enabled","description":"Toggle","default":true}}"#,
-        );
-        let archive = zip_bundle(&[
-            ("manifest.json", manifest.into_bytes(), true),
-            ("server.js", b"console.log('demo');".to_vec(), true),
-            ("lib/util.js", b"module.exports = 1;".to_vec(), false),
-        ]);
-        let root = plugin_with_bundles(
-            "bundled",
-            r#""./bundle.mcpb""#,
-            &[("bundle.mcpb", &archive)],
-        );
-        let plugin = load(root.path()).unwrap();
-
-        let entries = load_plugin_mcp_servers(&plugin).unwrap();
-        assert_eq!(entries.len(), 1);
-        let crate::mcp::McpServerEntry::Stdio(config) = &entries[0] else {
-            panic!("a bundle manifest defines a stdio server");
-        };
-        assert_eq!(config.name, "plugin:bundled:bundle-demo");
-        // The Windows-only build always selects the `win32` override.
-        assert_eq!(config.transport.command, "node-win");
-        assert_eq!(config.transport.args.len(), 4);
-        assert!(
-            config.transport.args[0].ends_with("/server.js"),
-            "{:?}",
-            config.transport.args
-        );
-        let extracted = Path::new(&config.transport.args[0]).parent().unwrap();
-        let hash = extracted
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        // The extraction lives under `<plugin>/.mcpb-cache/<hash>`; compare
-        // against the canonical root because `tempdir` may hand out a Windows
-        // 8.3 short path while the stored path is canonicalized.
-        let cache_root = plain_path(&root.path().canonicalize().unwrap().join(MCPB_CACHE_DIR));
-        assert_eq!(extracted, cache_root.join(&hash));
-        assert!(extracted.join("lib/util.js").is_file());
-        assert_eq!(config.transport.args[1], "--token");
-        assert_eq!(config.transport.args[2], "fallback");
-        assert_eq!(config.transport.args[3], "/tail");
-        assert_eq!(config.transport.env["ENABLED"], "true");
-        assert_eq!(
-            config.transport.env["HOME_DIR"],
-            dirs::home_dir().unwrap().to_string_lossy().into_owned()
-        );
-        // The extraction is content-addressed and reused on the next load.
-        assert_eq!(hash.len(), 16);
-        assert_eq!(load_plugin_mcp_servers(&plugin).unwrap().len(), 1);
-        validate_prompt_activation(&plugin).unwrap();
-    }
-
-    #[test]
-    fn mcpb_dxt_extension_loads_through_the_same_path() {
-        let manifest = mcpb_manifest(
-            "dxt-demo",
-            r#"{"command":"node","args":["${user_config.TOKEN}"]}"#,
-            r#","user_config":{"TOKEN":{"type":"string","title":"Token","description":"Token","required":true}}"#,
-        );
-        let archive = zip_bundle(&[
-            ("manifest.json", manifest.into_bytes(), false),
-            ("server.js", b"x".to_vec(), false),
-        ]);
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("bundle.dxt"), &archive).unwrap();
-        let provided = serde_json::json!({"TOKEN": "abc"});
-        let outcome = load_mcpb_bundle(root.path(), "bundle.dxt", Some(&provided)).unwrap();
-        let McpbBundleOutcome::Ready(bundle) = outcome else {
-            panic!("a .dxt bundle loads like a .mcpb bundle");
-        };
-        assert_eq!(bundle.server_name, "dxt-demo");
-        assert_eq!(bundle.config["args"][0], "abc");
-        assert_eq!(bundle.content_hash.len(), 16);
-        assert!(bundle.extracted_path.join("server.js").is_file());
-    }
-
-    #[test]
-    fn mcpb_bundle_rejects_zip_slip_and_absolute_entry_names() {
-        let manifest = mcpb_manifest("evil", r#"{"command":"node","args":[]}"#, "");
-        for name in [
-            "../escaped.txt",
-            "..\\escaped.txt",
-            "/abs.txt",
-            "C:/evil.txt",
-            "C:evil.txt",
-        ] {
-            let archive = zip_bundle(&[
-                ("manifest.json", manifest.clone().into_bytes(), false),
-                (name, b"owned".to_vec(), false),
-            ]);
-            let root = tempfile::tempdir().unwrap();
-            fs::write(root.path().join("evil.mcpb"), &archive).unwrap();
-            let error = load_mcpb_bundle(root.path(), "evil.mcpb", None)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("Unsafe file path detected"),
-                "{name}: {error}"
-            );
-            assert!(error.contains(name), "{name}: {error}");
-            assert!(!root.path().join("abs.txt").exists());
-            assert!(
-                !root
-                    .path()
-                    .join(MCPB_CACHE_DIR)
-                    .join("escaped.txt")
-                    .exists()
-            );
-        }
-
-        // Through the plugin loader the bad bundle is one diagnostic and its
-        // sibling server still loads (legacy's per-bundle try/catch).
-        let archive = zip_bundle(&[
-            ("manifest.json", manifest.into_bytes(), false),
-            ("../escaped.txt", b"owned".to_vec(), false),
-        ]);
-        let root = plugin_with_bundles(
-            "bundled",
-            r#"["./evil.mcpb",{"inline":{"command":"demo"}}]"#,
-            &[("evil.mcpb", &archive)],
-        );
-        let plugin = load(root.path()).unwrap();
-        let (entries, diagnostics) = load_plugin_mcp_servers_with_diagnostics(&plugin).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name(), "plugin:bundled:inline");
-        assert!(
-            diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.message.contains("Unsafe file path detected")),
-            "{diagnostics:?}"
-        );
-        assert_eq!(load_plugin_mcp_servers(&plugin).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn mcpb_bundle_rejects_hostile_names_before_extraction() {
-        let manifest = mcpb_manifest("hostile", r#"{"command":"node","args":[]}"#, "");
-        let cases: &[&[&str]] = &[
-            &["CON"],
-            &["nul"],
-            &["COM1"],
-            &["COM\u{00b9}"],
-            &["LPT9.log"],
-            &["file:stream"],
-            &["bad\u{0007}.txt"],
-            &["trailing."],
-            &["trailing "],
-            &["A.txt", "a.txt"],
-            &["dir/f.txt", "dir\\f.txt"],
-            &["a", "a/b"],
-            &["a/b", "a"],
-            &["a/", "a"],
-        ];
-        for names in cases {
-            let mut files = vec![("manifest.json", manifest.clone().into_bytes(), false)];
-            for name in *names {
-                files.push((*name, b"owned".to_vec(), false));
-            }
-            let archive = zip_bundle(&files);
-            let root = tempfile::tempdir().unwrap();
-            fs::write(root.path().join("evil.mcpb"), &archive).unwrap();
-            let error = load_mcpb_bundle(root.path(), "evil.mcpb", None)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("Unsafe file path detected"),
-                "{names:?}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn mcpb_bundle_accepts_directory_entries_and_case_distinct_siblings() {
-        let manifest = mcpb_manifest("ok", r#"{"command":"node","args":[]}"#, "");
-        let archive = zip_bundle(&[
-            ("manifest.json", manifest.into_bytes(), false),
-            ("server.js", b"x".to_vec(), false),
-            ("dir/", Vec::new(), false),
-            ("dir/file.txt", b"x".to_vec(), false),
-            ("a/one.txt", b"x".to_vec(), false),
-            ("A/two.txt", b"x".to_vec(), false),
-        ]);
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("ok.mcpb"), &archive).unwrap();
-        assert!(load_mcpb_bundle(root.path(), "ok.mcpb", None).is_ok());
-    }
-
-    #[test]
-    fn mcpb_bundle_malformed_archives_use_legacy_messages() {
-        let root = tempfile::tempdir().unwrap();
-        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
-            (
-                "missing-manifest.mcpb",
-                zip_bundle(&[("server.js", b"x".to_vec(), false)]),
-                "No manifest.json found in MCPB file",
-            ),
-            (
-                "bad-json.mcpb",
-                zip_bundle(&[("manifest.json", b"{not json".to_vec(), false)]),
-                "Invalid JSON in manifest.json",
-            ),
-            (
-                "no-server.mcpb",
-                zip_bundle(&[(
-                    "manifest.json",
-                    br#"{"manifest_version":"0.2","name":"x","version":"1","description":"d","author":{"name":"a"}}"#
-                        .to_vec(),
-                    false,
-                )]),
-                "Invalid manifest:",
-            ),
-            (
-                "bad-config.mcpb",
-                zip_bundle(&[(
-                    "manifest.json",
-                    br#"{"manifest_version":"0.2","name":"x","version":"1","description":"d","author":{"name":"a"},"server":{"type":"node","entry_point":"s.js","mcp_config":{"args":[]}}}"#
-                        .to_vec(),
-                    false,
-                )]),
-                "server.mcp_config.command",
-            ),
-            (
-                "not-a-zip.mcpb",
-                b"this is not an archive".to_vec(),
-                "invalid ZIP",
-            ),
-        ];
-        for (name, bytes, expected) in cases {
-            fs::write(root.path().join(name), &bytes).unwrap();
-            let error = load_mcpb_bundle(root.path(), name, None)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(expected), "{name}: {error}");
-        }
-        // Missing local files keep legacy's ENOENT wording.
-        let error = load_mcpb_bundle(root.path(), "absent.mcpb", None)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("MCPB file not found"), "{error}");
-        // A failed remote download keeps legacy's wrapped message.
-        let transport = RecordingMcpbTransport::failing(
-            "https://example.test/bundle.mcpb",
-            "connection refused",
-        );
-        let error = load_mcpb_bundle_with_transport(
-            root.path(),
-            "https://example.test/bundle.mcpb",
-            None,
-            false,
-            &transport,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains(
-                "Failed to download MCPB file from https://example.test/bundle.mcpb: connection refused"
-            ),
-            "{error}"
-        );
-    }
-
-    /// The reader checks structure and limits before extraction, so a hostile
-    /// archive fails with its own message rather than a truncated write or an
-    /// unbounded inflate. Each mutation here flips exactly the field under test.
-    #[test]
-    fn zip_validation_rejects_encrypted_unsupported_and_truncated_archives() {
-        let archive = zip_bundle(&[("file.txt", b"hello".to_vec(), false)]);
-        let central = archive
-            .windows(4)
-            .position(|window| window == ZIP_CENTRAL_SIGNATURE.to_le_bytes())
-            .expect("fixture has a central directory");
-        let validate = |bytes: &[u8]| -> Result<()> {
-            let entries = parse_zip_entries(bytes)?;
-            validate_bundle_entries(&entries, bytes.len())?;
-            Ok(())
-        };
-
-        let mut encrypted = archive.clone();
-        encrypted[central + 8] |= 0x1;
-        let error = validate(&encrypted).unwrap_err().to_string();
-        assert!(error.contains("encrypted entry"), "{error}");
-
-        let mut method = archive.clone();
-        method[central + 10..central + 12].copy_from_slice(&12u16.to_le_bytes());
-        let error = validate(&method).unwrap_err().to_string();
-        assert!(
-            error.contains("unsupported compression method 12"),
-            "{error}"
-        );
-
-        // Dropping the tail removes the EOCD, so parsing must not guess.
-        let error = validate(&archive[..archive.len() - 5])
-            .unwrap_err()
-            .to_string();
-        assert!(error.starts_with("invalid ZIP"), "{error}");
-
-        let mut oversized = archive.clone();
-        let declared = (archive.len() as u32) + 1024;
-        oversized[central + 20..central + 24].copy_from_slice(&declared.to_le_bytes());
-        let entries = parse_zip_entries(&oversized).expect("the structure still parses");
-        let error = bundle_entry_data(&oversized, &entries[0])
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("truncated data"), "{error}");
-
-        let mut too_large = archive.clone();
-        let over_limit = u32::try_from(MCPB_MAX_FILE_SIZE).expect("the limit fits in u32") + 1;
-        too_large[central + 24..central + 28].copy_from_slice(&over_limit.to_le_bytes());
-        let error = validate(&too_large).unwrap_err().to_string();
-        assert!(error.contains("too large"), "{error}");
-    }
-
-    #[test]
-    fn zip_validation_rejects_a_compression_ratio_bomb() {
-        // 1 MiB of zeros deflates to roughly a kilobyte, far past the 50:1
-        // ceiling, while staying under the per-file and total size limits.
-        let archive = zip_bundle(&[("bomb.bin", vec![0u8; 1024 * 1024], true)]);
-        let entries = parse_zip_entries(&archive).unwrap();
-        let error = validate_bundle_entries(&entries, archive.len())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Suspicious compression ratio"), "{error}");
-    }
-
-    /// Several first-time extractors of the same content hash stage in unique
-    /// sibling directories and then race the publish rename. Every caller must
-    /// succeed (the loser adopts the byte-identical winner instead of erroring
-    /// on an existing destination), and exactly one complete tree remains with
-    /// no staging directories left behind.
-    #[test]
-    fn concurrent_mcpb_extractions_publish_one_complete_tree() {
-        use std::sync::{Arc, Barrier};
-
-        let archive = Arc::new(zip_bundle(&[
-            ("manifest.json", b"{\"name\":\"race\"}".to_vec(), false),
-            ("server.js", b"console.log('race');".to_vec(), false),
-        ]));
-        let entries = Arc::new(parse_zip_entries(archive.as_slice()).unwrap());
-        let root = tempfile::tempdir().unwrap();
-        let cache = root.path().join("cache");
-        fs::create_dir_all(&cache).unwrap();
-        let extract_dir = cache.join("content-hash");
-
-        let barrier = Arc::new(Barrier::new(8));
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let archive = Arc::clone(&archive);
-                let entries = Arc::clone(&entries);
-                let extract_dir = extract_dir.clone();
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    ensure_bundle_extracted(archive.as_slice(), entries.as_slice(), &extract_dir)
-                })
-            })
-            .collect();
-        for handle in handles {
-            handle
-                .join()
-                .expect("extractor thread")
-                .expect("every first extraction succeeds");
-        }
-
-        assert!(extract_dir.join("manifest.json").is_file());
-        assert!(extract_dir.join("server.js").is_file());
-        let leftovers: Vec<String> = fs::read_dir(&cache)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".mcpb-extract-"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "published trees leave no staging directories: {leftovers:?}"
-        );
-    }
-
-    /// A symlink planted at the content-hash path must be replaced, never
-    /// followed: `remove_dir_all` removes the link itself, so publishing cannot
-    /// empty the link target.
-    #[test]
-    fn mcpb_extraction_replaces_a_symlinked_destination_without_following_it() {
-        let archive = zip_bundle(&[("manifest.json", b"{}".to_vec(), false)]);
-        let entries = parse_zip_entries(&archive).unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let cache = root.path().join("cache");
-        fs::create_dir_all(&cache).unwrap();
-        let target = root.path().join("outside");
-        fs::create_dir_all(&target).unwrap();
-        fs::write(target.join("keep.txt"), "keep").unwrap();
-        let extract_dir = cache.join("content-hash");
-        if !create_dir_symlink_for_test(&target, &extract_dir) {
-            // Symlink privilege/filesystem unavailable: unreachable on this host.
-            return;
-        }
-
-        ensure_bundle_extracted(&archive, &entries, &extract_dir).unwrap();
-
-        assert_eq!(
-            fs::read_to_string(target.join("keep.txt")).unwrap(),
-            "keep",
-            "the link target is never emptied"
-        );
-        assert!(
-            !fs::symlink_metadata(&extract_dir)
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "the published hash path is a real directory"
-        );
-        assert!(extract_dir.join("manifest.json").is_file());
-    }
-
-    #[test]
-    fn mcpb_failures_carry_the_legacy_error_kind() {
-        assert_eq!(
-            mcpb_failure_kind(
-                "https://example.test/bundle.mcpb",
-                "Failed to download MCPB file from https://example.test/bundle.mcpb: connection refused"
-            ),
-            PluginDiagnosticKind::McpbDownloadFailed
-        );
-        assert_eq!(
-            mcpb_failure_kind("bundle.mcpb", "No manifest.json found in MCPB file"),
-            PluginDiagnosticKind::McpbInvalidManifest
-        );
-        assert_eq!(
-            mcpb_failure_kind("bundle.mcpb", "This bundle requires user configuration"),
-            PluginDiagnosticKind::McpbInvalidManifest
-        );
-        assert_eq!(
-            mcpb_failure_kind("bundle.mcpb", "invalid ZIP: bad central directory"),
-            PluginDiagnosticKind::McpbExtractFailed
-        );
-        // A local source cannot be a download failure even when the text says
-        // "download": legacy's `isUrl` gate comes first.
-        assert_eq!(
-            mcpb_failure_kind("bundle.mcpb", "download marker in a local archive"),
-            PluginDiagnosticKind::McpbExtractFailed
-        );
-    }
-
-    #[test]
-    fn mcpb_bundle_diagnostics_are_tagged_and_skip_only_that_bundle() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("broken.mcpb"), b"not a zip").unwrap();
-        let mut servers = BTreeMap::new();
-        let mut diagnostics = Vec::new();
-        merge_mcp_bundle(root.path(), "broken.mcpb", &mut servers, &mut diagnostics).unwrap();
-        assert!(servers.is_empty());
-        assert_eq!(diagnostics.len(), 1);
-        assert_eq!(
-            diagnostics[0].kind,
-            Some(PluginDiagnosticKind::McpbExtractFailed)
-        );
-        assert!(diagnostics[0].message.contains("invalid ZIP"));
-        assert!(diagnostics[0].validation_error.is_some());
-    }
-
-    #[test]
-    fn mcpb_bundle_required_user_config_returns_needs_config() {
-        let manifest = mcpb_manifest(
-            "needs-config",
-            r#"{"command":"node","args":["${user_config.TOKEN}"]}"#,
-            r#","user_config":{"TOKEN":{"type":"string","title":"Token","description":"API token","required":true}}"#,
-        );
-        let archive = zip_bundle(&[
-            ("manifest.json", manifest.into_bytes(), false),
-            ("server.js", b"x".to_vec(), false),
-        ]);
-        let root = plugin_with_bundles(
-            "bundled",
-            r#""./bundle.mcpb""#,
-            &[("bundle.mcpb", &archive)],
-        );
-        let plugin = load(root.path()).unwrap();
-        // Legacy withholds the server and stays enabled; it is not an error.
-        assert!(load_plugin_mcp_servers(&plugin).unwrap().is_empty());
-        let (entries, diagnostics) = load_plugin_mcp_servers_with_diagnostics(&plugin).unwrap();
-        assert!(entries.is_empty());
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-
-        let outcome = load_mcpb_bundle(root.path(), "bundle.mcpb", None).unwrap();
-        let McpbBundleOutcome::NeedsConfig(needs) = outcome else {
-            panic!("required config without values is needs-config");
-        };
-        assert_eq!(needs.manifest_name, "needs-config");
-        assert_eq!(needs.manifest_version, "1.0.0");
-        assert_eq!(needs.existing_config, serde_json::json!({}));
-        assert_eq!(
-            needs.validation_errors,
-            ["Token is required but not provided"]
-        );
-        assert_eq!(needs.config_schema["TOKEN"]["type"], "string");
-        assert!(needs.extracted_path.is_dir());
-
-        // Wrong type: the same legacy message `validateUserConfig` emits.
-        let outcome = load_mcpb_bundle(
-            root.path(),
-            "bundle.mcpb",
-            Some(&serde_json::json!({"TOKEN": 5})),
-        )
-        .unwrap();
-        let McpbBundleOutcome::NeedsConfig(needs) = outcome else {
-            panic!("a number is not a string");
-        };
-        assert_eq!(needs.validation_errors, ["Token must be a string"]);
-
-        // Supplying the value resolves the server and substitutes it.
-        let outcome = load_mcpb_bundle(
-            root.path(),
-            "bundle.mcpb",
-            Some(&serde_json::json!({"TOKEN": "abc"})),
-        )
-        .unwrap();
-        let McpbBundleOutcome::Ready(bundle) = outcome else {
-            panic!("provided required config loads the server");
-        };
-        assert_eq!(bundle.config["args"][0], "abc");
-    }
-
-    #[test]
-    fn mcpb_remote_bundle_downloads_and_caches_through_the_transport() {
-        let manifest = mcpb_manifest(
-            "remote-demo",
-            r#"{"command":"node","args":["${__dirname}/server.js"]}"#,
-            "",
-        );
-        let archive = zip_bundle(&[
-            ("manifest.json", manifest.into_bytes(), true),
-            ("server.js", b"console.log('remote');".to_vec(), false),
-        ]);
-        let root = tempfile::tempdir().unwrap();
-        let url = "https://example.test/remote.mcpb";
-        let transport = RecordingMcpbTransport::new(url, archive.clone());
-
-        let outcome =
-            load_mcpb_bundle_with_transport(root.path(), url, None, false, &transport).unwrap();
-        let McpbBundleOutcome::Ready(bundle) = outcome else {
-            panic!("a downloaded bundle loads like a local one");
-        };
-        assert_eq!(bundle.server_name, "remote-demo");
-        assert_eq!(bundle.content_hash, mcpb_content_hash(&archive));
-        assert_eq!(transport.calls(), [url.to_owned()]);
-
-        let cache = plain_path(&root.path().canonicalize().unwrap().join(MCPB_CACHE_DIR));
-        let source_hash = mcpb_source_hash(url);
-        assert!(cache.join(format!("{source_hash}.mcpb")).is_file());
-        assert!(cache.join(format!("{source_hash}.metadata.json")).is_file());
-        assert_eq!(bundle.extracted_path, cache.join(&bundle.content_hash));
-
-        // The extraction is content-addressed and reused without a request.
-        let outcome =
-            load_mcpb_bundle_with_transport(root.path(), url, None, false, &PanicMcpbTransport)
-                .unwrap();
-        let McpbBundleOutcome::Ready(cached) = outcome else {
-            panic!("the cached extraction is ready");
-        };
-        assert_eq!(cached.content_hash, bundle.content_hash);
-        assert_eq!(cached.extracted_path, bundle.extracted_path);
-        assert_eq!(transport.calls(), [url.to_owned()]);
-    }
-
-    #[test]
-    fn mcpb_remote_bundle_required_config_returns_a_prompt() {
-        let manifest = mcpb_manifest(
-            "remote-config",
-            r#"{"command":"node","args":["${user_config.TOKEN}"]}"#,
-            r#","user_config":{"TOKEN":{"type":"string","title":"Token","description":"Token","required":true}}"#,
-        );
-        let archive = zip_bundle(&[
-            ("manifest.json", manifest.into_bytes(), false),
-            ("server.js", b"x".to_vec(), false),
-        ]);
-        let root = tempfile::tempdir().unwrap();
-        let url = "https://example.test/needs-config.mcpb";
-        let transport = RecordingMcpbTransport::new(url, archive);
-
-        let outcome =
-            load_mcpb_bundle_with_transport(root.path(), url, None, false, &transport).unwrap();
-        let McpbBundleOutcome::NeedsConfig(needs) = outcome else {
-            panic!("required config without values is needs-config");
-        };
-        assert_eq!(
-            needs.validation_errors,
-            ["Token is required but not provided"]
-        );
-        let prompt = needs.prompt_message(url);
-        assert!(prompt.contains("requires user configuration"), "{prompt}");
-        assert!(prompt.contains("/plugin"), "{prompt}");
-        assert!(prompt.contains("remote-config"), "{prompt}");
-
-        // `forceConfigDialog` re-prompts even when the supplied values validate.
-        let outcome = load_mcpb_bundle_with_transport(
-            root.path(),
-            url,
-            Some(&serde_json::json!({"TOKEN": "abc"})),
-            true,
-            &PanicMcpbTransport,
-        )
-        .unwrap();
-        let McpbBundleOutcome::NeedsConfig(needs) = outcome else {
-            panic!("the force flag reopens the config dialog");
-        };
-        assert!(needs.validation_errors.is_empty());
-        assert_eq!(needs.existing_config["TOKEN"], "abc");
-    }
-
-    #[test]
-    fn plugin_mcp_remote_url_sources_are_rejected_by_message() {
-        // Only `.mcpb`/`.dxt` URLs are installable bundles; every other remote
-        // URL stays an explicit error (and must not be fetched).
-        //
-        // The fixture URL is deliberately *not* schema-valid: legacy's
-        // `mcpServers` union only admits `./….json`, `./….mcpb`/`.dxt` and a
-        // URL ending in `.mcpb`/`.dxt` (`schemas.ts:159-203`, `:543-572`).
-        // Probed with
-        // `PluginManifestSchema().safeParse({name:'p',mcpServers:'https://example.test/mcp-config.json'})`
-        // — it fails with `Invalid string: must start with "./"`. `load()`
-        // therefore refuses the manifest before the guard can run, so the guard
-        // is exercised on a descriptor built directly over the same raw
-        // manifest: the state it defends against cannot come from the loader.
-        let root = plugin_with_bundles("bundled", r#""https://example.test/mcp-config.json""#, &[]);
-        let manifest_path = root.path().join(".claude-plugin/plugin.json");
-
-        let error = load(root.path()).unwrap_err().to_string();
-        assert!(
-            error.contains("mcpServers: Invalid string: must start with \"./\""),
-            "{error}"
-        );
-
-        let descriptor = PluginDescriptor {
-            name: "bundled".to_owned(),
-            version: None,
-            description: None,
-            root: root.path().to_path_buf(),
-            manifest: manifest_path,
-            permissions: Vec::new(),
-            dependencies: Vec::new(),
-            components: Vec::new(),
-            author: None,
-            metadata: PluginManifestMetadata::default(),
-            user_config: None,
-            settings: None,
-            plugin_id: None,
-        };
-        let error = load_plugin_mcp_servers(&descriptor)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("plugin MCP remote URL sources are unavailable"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn plugin_command_hooks_load_with_matchers_and_plugin_root() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest_dir = root.path().join(".claude-plugin");
-        let hooks_dir = root.path().join("hooks");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::create_dir_all(&hooks_dir).unwrap();
-        fs::write(manifest_dir.join("plugin.json"), r#"{"name":"hooked"}"#).unwrap();
-        fs::write(
-            hooks_dir.join("hooks.json"),
-            r#"{
-              "description":"test",
-              "hooks":{
-                "PreToolUse":[
-                  {"matcher":"Bash(git *)","hooks":[
-                    {"type":"command","command":"python -c \"print('{\\\"decision\\\":\\\"allow\\\"}')\"","timeout":2}
-                  ]}
-                ],
-                "SessionStart":[
-                  {"hooks":[
-                    {"type":"command","command":"python -c \"print('{\\\"decision\\\":\\\"allow\\\"}')\""}
-                  ]}
-                ],
-                "UserPromptSubmit":[
-                  {"hooks":[
-                    {"type":"command","command":"python -c \"print('{\\\"decision\\\":\\\"allow\\\"}')\""}
-                  ]}
-                ],
-                "Stop":[
-                  {"hooks":[
-                    {"type":"command","command":"python -c \"print('{\\\"decision\\\":\\\"allow\\\"}')\""}
-                  ]}
-                ]
-              }
-            }"#,
-        )
-        .unwrap();
-        let plugin = load(root.path()).unwrap();
-        let hooks = load_plugin_hooks(&plugin).unwrap();
-        let commands = hooks.commands_for(crate::hooks::HookEvent::PreToolUse);
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].matcher.as_deref(), Some("Bash(git *)"));
-        assert_eq!(
-            commands[0].cwd.as_deref(),
-            Some(root.path().canonicalize().unwrap().as_path())
-        );
-        assert_eq!(commands[0].timeout, Duration::from_secs(2));
-        assert_eq!(
-            hooks
-                .commands_for(crate::hooks::HookEvent::SessionStart)
-                .len(),
-            1
-        );
-        assert_eq!(
-            hooks
-                .commands_for(crate::hooks::HookEvent::UserPromptSubmit)
-                .len(),
-            1
-        );
-        assert_eq!(hooks.commands_for(crate::hooks::HookEvent::Stop).len(), 1);
-    }
-
-    /// A manifest `hooks` list that names the same file twice contributes its
-    /// hooks **once**, and a list naming the standard `hooks/hooks.json` does
-    /// not re-add what the loader already merged.
-    ///
-    /// Legacy's `loadedHookPaths` (`pluginLoader.ts:1615`, `:1683-1701`,
-    /// `:1716`) is seeded with the standard file and checked, keyed on
-    /// `realpath`, before every manifest string spec. Hooks accumulate into a
-    /// list rather than a name-keyed map (`hooks.rs::ProcessHooks::add_command`),
-    /// so without the set a repeat is visible as two identical commands — which
-    /// is exactly what this test saw before the guard was ported (measured: 2
-    /// and 2 against legacy's 1 and 1).
-    #[test]
-    fn duplicate_hooks_files_contribute_once() {
-        // Case 1: the same additional hooks file named twice in the array.
-        let root = tempfile::tempdir().unwrap();
-        let manifest_dir = root.path().join(".claude-plugin");
-        let hooks_dir = root.path().join("hooks");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::create_dir_all(&hooks_dir).unwrap();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            r#"{"name":"twice","hooks":["./hooks/extra.json","./hooks/extra.json"]}"#,
-        )
-        .unwrap();
-        fs::write(
-            hooks_dir.join("extra.json"),
-            r#"{"PreToolUse":[{"hooks":[{"type":"command","command":"echo once"}]}]}"#,
-        )
-        .unwrap();
-        let plugin = load(root.path()).unwrap();
-        let hooks = load_plugin_hooks(&plugin).unwrap();
-        assert_eq!(
-            hooks
-                .commands_for(crate::hooks::HookEvent::PreToolUse)
-                .len(),
-            1,
-            "a file listed twice must be merged once"
-        );
-
-        // Case 2: an ARRAY naming the standard hooks/hooks.json, which the
-        // loader has already read unconditionally. The old `already_loaded`
-        // guard only inspected the string form, so the array wrapper slipped
-        // past it.
-        let root2 = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root2.path().join(".claude-plugin")).unwrap();
-        fs::create_dir_all(root2.path().join("hooks")).unwrap();
-        fs::write(
-            root2.path().join(".claude-plugin/plugin.json"),
-            r#"{"name":"std","hooks":["./hooks/hooks.json"]}"#,
-        )
-        .unwrap();
-        fs::write(
-            root2.path().join("hooks/hooks.json"),
-            r#"{"PreToolUse":[{"hooks":[{"type":"command","command":"echo std"}]}]}"#,
-        )
-        .unwrap();
-        let plugin2 = load(root2.path()).unwrap();
-        assert_eq!(
-            load_plugin_hooks(&plugin2)
-                .unwrap()
-                .commands_for(crate::hooks::HookEvent::PreToolUse)
-                .len(),
-            1,
-            "naming the standard hooks file again must not re-merge it"
-        );
-    }
-
-    /// The dedup key is the resolved path, not the manifest's spelling — the
-    /// same file reached under two names (here a symlink, plus a differing
-    /// letter case that resolves to the same file on Windows) is one file.
-    ///
-    /// This is the half `isDuplicatePath` gets from `safeResolvePath`
-    /// (`fsOperations.ts:187-198`). A raw-string comparison would keep both
-    /// entries and pass every same-spelling test above.
-    #[test]
-    fn duplicate_hooks_files_dedup_on_the_resolved_path() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest_dir = root.path().join(".claude-plugin");
-        let hooks_dir = root.path().join("hooks");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::create_dir_all(&hooks_dir).unwrap();
-        fs::write(
-            hooks_dir.join("real.json"),
-            r#"{"PreToolUse":[{"hooks":[{"type":"command","command":"echo real"}]}]}"#,
-        )
-        .unwrap();
-        // A link to the same file. Creating it can fail (Windows without the
-        // privilege, or a filesystem without symlinks); the plain-repeat test
-        // above still covers the loader without it.
-        let linked = std::os::windows::fs::symlink_file(
-            hooks_dir.join("real.json"),
-            hooks_dir.join("alias.json"),
-        );
-        let link_ok = linked.is_ok();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            if link_ok {
-                r#"{"name":"linked","hooks":["./hooks/real.json","./hooks/alias.json"]}"#
-            } else {
-                // A lexical spelling of the same file. `safe_plugin_path`
-                // rejects `..`, so use the `./` segment: it canonicalises to
-                // the identical path, which is the point.
-                r#"{"name":"linked","hooks":["./hooks/real.json","./hooks/./real.json"]}"#
-            },
-        )
-        .unwrap();
-        let plugin = load(root.path()).unwrap();
-        assert_eq!(
-            load_plugin_hooks(&plugin)
-                .unwrap()
-                .commands_for(crate::hooks::HookEvent::PreToolUse)
-                .len(),
-            1,
-            "the same file under two spellings is one file (link_ok={link_ok})"
-        );
-    }
-
-    /// An ARRAY-form `commands` / `agents` key is NOT resolved to its listed
-    /// paths: `relative_component` (`plugins.rs:165-180`) honours only the
-    /// string form and falls back to the conventional directory otherwise.
-    ///
-    /// Pins the ARRAY-form resolution, which used to be a divergence and is not
-    /// one any more.
-    ///
-    /// This test previously asserted the CURRENT-with-the-bug behaviour —
-    /// `commands:["docs/a.md"]` fell back to `commands/` — with a comment saying
-    /// the pin existed so the fix would "show up as a test failure when it is
-    /// fixed". It did exactly that: the array-form lane fixed the resolution and
-    /// this test went red on master. The fix was real (`docs/a.md` is now the
-    /// component source, deduped to ONE component for a repeated path), so the
-    /// assertion moves to the new behaviour.
-    ///
-    /// The gap the old test was guarding still exists, one layer down, and is
-    /// asserted separately below: the markdown walkers only read DIRECTORIES, so
-    /// a component whose source is a FILE contributes nothing yet.
-    #[test]
-    fn array_form_component_keys_resolve_to_their_listed_paths() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join(".claude-plugin")).unwrap();
-        fs::create_dir_all(root.path().join("commands")).unwrap();
-        fs::create_dir_all(root.path().join("docs")).unwrap();
-        fs::write(root.path().join("docs/a.md"), "# a\n").unwrap();
-        fs::write(
-            root.path().join(".claude-plugin/plugin.json"),
-            r#"{"name":"arr","commands":["./docs/a.md","./docs/a.md"]}"#,
-        )
-        .unwrap();
-        let plugin = load(root.path()).unwrap();
-        let commands: Vec<&PluginComponent> = plugin
-            .components
-            .iter()
-            .filter(|component| component.kind == "commands")
-            .collect();
-        assert_eq!(
-            commands.len(),
-            1,
-            "the SAME path listed twice is deduped on the canonical path, which is \
-             legacy's `isDuplicatePath` key"
-        );
-        assert_eq!(
-            commands[0].source, "./docs/a.md",
-            "an array entry resolves to the path the manifest LISTED, not the \
-             conventional directory (legacy: pluginLoader.ts:1481-1491)"
-        );
-    }
-
-    /// The residual gap, pinned so it cannot be mistaken for fixed: the manifest
-    /// layer now emits the right source, but the markdown walkers below only read
-    /// directories (`command_registry.rs` `is_regular_directory`), so a FILE entry
-    /// still contributes no command. This affects the STRING form identically
-    /// (`{"commands": "docs/a.md"}`), so it predates the array work and is not
-    /// something the array fix either caused or could close.
-    #[test]
-    fn a_file_component_source_reaches_the_manifest_layer_but_not_the_walker() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join(".claude-plugin")).unwrap();
-        fs::create_dir_all(root.path().join("docs")).unwrap();
-        fs::write(root.path().join("docs/a.md"), "# a\n").unwrap();
-        for manifest in [
-            r#"{"name":"s","commands":"./docs/a.md"}"#,
-            r#"{"name":"s","commands":["./docs/a.md"]}"#,
-        ] {
-            fs::write(root.path().join(".claude-plugin/plugin.json"), manifest).unwrap();
-            let plugin = load(root.path()).unwrap();
-            let source = &plugin
-                .components
-                .iter()
-                .find(|component| component.kind == "commands")
-                .expect("the manifest layer must emit the component")
-                .source;
-            assert_eq!(
-                source, "./docs/a.md",
-                "both spellings must reach the manifest layer with the listed path: {manifest}"
-            );
-        }
-    }
-
-    #[test]
-    fn plugin_hooks_expand_the_plugin_root_and_report_prompt_hooks() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest_dir = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            r#"{"name":"templated","hooks":{"PreToolUse":[{"hooks":[
-                {"type":"command","command":"${CLAUDE_PLUGIN_ROOT}/lint.sh","timeout":3},
-                {"type":"prompt","prompt":"verify"}
-            ]}]}}"#,
-        )
-        .unwrap();
-        let plugin = load(root.path()).unwrap();
-        let hooks = load_plugin_hooks(&plugin).unwrap();
-        let commands = hooks.commands_for(crate::hooks::HookEvent::PreToolUse);
-        assert_eq!(commands.len(), 1);
-        let canonical = root.path().canonicalize().unwrap();
-        assert!(
-            commands[0]
-                .command_text()
-                .contains(&canonical.to_string_lossy().into_owned())
-        );
-        assert!(!commands[0].command_text().contains("${CLAUDE_PLUGIN_ROOT}"));
-        // `command.source` is the hook's plugin id, matching
-        // `loadPluginHooks.ts:79` (`pluginId: plugin.source`): a descriptor
-        // with no marketplace materializes as `{name}@inline`
-        // (`pluginLoader.ts:2965`) …
-        assert_eq!(commands[0].source.as_deref(), Some("templated@inline"));
-        // … and once the id is known (an install records it), that id is what
-        // the label carries — it is also what keys the plugin data dir.
-        let installed_descriptor = with_plugin_id(plugin, "templated@tools");
-        let hooks = load_plugin_hooks(&installed_descriptor).unwrap();
-        assert_eq!(
-            hooks.commands_for(crate::hooks::HookEvent::PreToolUse)[0]
-                .source
-                .as_deref(),
-            Some("templated@tools")
-        );
-        assert_eq!(hooks.unsupported().len(), 1);
-        assert_eq!(hooks.unsupported()[0].kind, "prompt");
-    }
-
-    #[test]
-    fn active_plugin_dirs_include_enabled_user_installations() {
-        let root = tempfile::tempdir().unwrap();
-        // A tree written by the pre-switch CLI: content flat under
-        // `plugins/installed/{id}` **and** a record pointing at it —
-        // `install_plugin` at HEAD always wrote both (`installed.add` +
-        // `save_installed_plugins`), so a flat directory with no record is not a
-        // state the old installer could produce. The resolver must hand back the
-        // relocated *versioned cache* path, because the flat directory is gone
-        // by the time activation looks (see
-        // [`migrate_legacy_install_layout`]).
-        let config_root = root.path();
-        let install = config_root.join("plugins/installed/demo@local");
-        let manifest = install.join(".claude-plugin");
-        fs::create_dir_all(&manifest).unwrap();
-        fs::write(manifest.join("plugin.json"), r#"{"name":"demo"}"#).unwrap();
-        fs::write(
-            config_root.join("config.json"),
-            r#"{"enabledPlugins":{"demo@local":true,"disabled@local":false}}"#,
-        )
-        .unwrap();
-        let mut installed = InstalledPlugins::default();
-        installed.add(
-            "demo@local",
-            PluginInstallationEntry {
-                scope: PluginScope::User,
-                project_path: None,
-                install_path: install.clone(),
-                // No version: the pre-switch manifest had none, which is the
-                // interesting case — the migration has to fall back to
-                // `unknown`, not fail.
-                version: None,
-                installed_at: None,
-                last_updated: None,
-                git_commit_sha: None,
-            },
-        );
-        save_installed_plugins(config_root, &installed).unwrap();
-        let options = crate::cli_args::Options::try_parse_from(["codeness"]).unwrap();
-        let directories = active_plugin_dirs_from(&options, config_root).unwrap();
-        let relocated = config_root.join("plugins/cache/local/demo/unknown");
-        assert_eq!(directories, vec![relocated.clone()]);
-        assert!(
-            relocated.join(".claude-plugin/plugin.json").is_file(),
-            "the content survived the switch and is loadable where activation points"
-        );
-        assert!(
-            !install.exists(),
-            "the flat directory must not be left behind beside the cache"
-        );
-        let state = load_installed_plugins(config_root).unwrap();
-        assert_eq!(
-            resolve_installed_content_path(&state, "demo@local"),
-            Some(relocated),
-            "the record was rewritten to the new location"
-        );
-    }
-
-    #[test]
-    fn active_plugin_dirs_follow_the_recorded_install_path() {
-        let root = tempfile::tempdir().unwrap();
-        // Two versions of the same plugin in the cache is *not* ambiguous once
-        // `installed_plugins.json` says which one is installed — legacy reads
-        // the same field (`pluginLoader.ts:2051-2059`).
-        let old = root.path().join("plugins/cache/tools/demo/1.0.0");
-        let current = root.path().join("plugins/cache/tools/demo/2.0.0");
-        for version in [&old, &current] {
-            fs::create_dir_all(version.join(".claude-plugin")).unwrap();
-            fs::write(
-                version.join(".claude-plugin/plugin.json"),
-                r#"{"name":"demo"}"#,
-            )
-            .unwrap();
-        }
-        fs::write(
-            root.path().join("config.json"),
-            r#"{"enabledPlugins":{"demo@tools":true}}"#,
-        )
-        .unwrap();
-        let mut installed = InstalledPlugins::default();
-        installed.add(
-            "demo@tools",
-            PluginInstallationEntry {
-                scope: PluginScope::User,
-                project_path: None,
-                install_path: current.clone(),
-                version: Some("2.0.0".into()),
-                installed_at: None,
-                last_updated: None,
-                git_commit_sha: None,
-            },
-        );
-        save_installed_plugins(root.path(), &installed).unwrap();
-        let options = crate::cli_args::Options::try_parse_from(["codeness"]).unwrap();
-        let directories = active_plugin_dirs_from(&options, root.path()).unwrap();
-        assert_eq!(directories, vec![current]);
-        assert!(
-            old.exists(),
-            "a superseded version is left for the sweep, never deleted by activation"
-        );
-    }
-
-    #[test]
-    fn enabled_plugin_missing_from_cache_names_the_cache_family_dir() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(
-            root.path().join("config.json"),
-            r#"{"enabledPlugins":{"gone@tools":true}}"#,
-        )
-        .unwrap();
-        let options = crate::cli_args::Options::try_parse_from(["codeness"]).unwrap();
-        let error = active_plugin_dirs_from(&options, root.path()).unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains("enabled plugin 'gone@tools' is missing"),
-            "{message}"
-        );
-        // Built with segment joins, not a slash-separated literal: on Windows a
-        // `PathBuf::join("a/b/c")` keeps the slashes while the real path does
-        // not, and the assertion would then be comparing separator styles.
-        let looked = root
-            .path()
-            .join("plugins")
-            .join("cache")
-            .join("tools")
-            .join("gone");
-        assert!(
-            message.contains(&looked.display().to_string()),
-            "the error names where it looked, in the new layout: {message}"
-        );
-    }
-
-    #[test]
-    fn install_lands_in_the_versioned_cache_and_orphan_sweep_reaps_it() {
-        // The black-box proof the refactor exists for: content is *at*
-        // cache/{marketplace}/{plugin}/{version}, and the sweep can actually see
-        // it — under the old flat layout this second half was a no-op walk.
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let marketplace = write_versioned_marketplace(root.path(), "tools", "demo", "1.2.3");
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-
-        let entry = install_plugin(&config_root, "demo@tools", PluginScope::User).unwrap();
-        let versioned = config_root
-            .join("plugins")
-            .join("cache")
-            .join("tools")
-            .join("demo")
-            .join("1.2.3");
-        assert_eq!(
-            entry.install_path, versioned,
-            "content goes at the legacy versioned cache path"
-        );
-        assert!(entry.install_path.is_dir());
-        assert!(
-            entry
-                .install_path
-                .join(".claude-plugin/plugin.json")
-                .is_file()
-        );
-        assert_eq!(
-            get_versioned_cache_path(&plugin_content_root(&config_root), "demo@tools", "1.2.3"),
-            entry.install_path,
-            "get_versioned_cache_path has a production caller"
-        );
-        assert!(
-            !flat_root(&config_root).exists(),
-            "nothing was written to the pre-switch flat root"
-        );
-        assert!(
-            !read_subdirs(&config_root.join("plugins/cache"))
-                .iter()
-                .any(|name| name.starts_with(".stage-")),
-            "the staging directory was consumed by the rename"
-        );
-        // The state file records that same path, which is what keeps the sweep
-        // off a live plugin.
-        let state = load_installed_plugins(&config_root).unwrap();
-        assert_eq!(
-            resolve_installed_content_path(&state, "demo@tools"),
-            Some(entry.install_path.clone())
-        );
-
-        let env = env_at(root.path().to_str().unwrap());
-        // Installed: a sweep must not touch it (Pass 1 would clear a marker,
-        // Pass 2 skips installed versions outright).
-        let report = cleanup_orphaned_plugin_versions(&env, &config_root, &state, now_millis());
-        assert!(report.deleted.is_empty(), "{report:?}");
-        assert!(report.stamped.is_empty(), "{report:?}");
-        assert!(entry.install_path.exists());
-
-        // Uninstalled: legacy marks and leaves (`pluginOperations.ts:525-527`).
-        let outcome =
-            uninstall_plugin_scope_in(&config_root, "demo@tools", false, &PluginDirEnv::default())
-                .unwrap();
-        assert_eq!(outcome.orphaned, vec![entry.install_path.clone()]);
-        assert!(
-            entry.install_path.exists(),
-            "uninstall marks the version directory, it does not delete it"
-        );
-        assert!(orphaned_at_path(&entry.install_path).is_file());
-        let after_uninstall = load_installed_plugins(&config_root).unwrap();
-        assert!(!after_uninstall.is_installed("demo@tools"));
-        // A sweep the same day keeps it — that is the 7-day grace.
-        let same_day =
-            cleanup_orphaned_plugin_versions(&env, &config_root, &after_uninstall, now_millis());
-        assert!(same_day.deleted.is_empty(), "{same_day:?}");
-        assert!(entry.install_path.exists());
-        // A sweep a week later deletes it, and the emptied plugin dir with it.
-        let after_week = cleanup_orphaned_plugin_versions(
-            &env,
-            &config_root,
-            &after_uninstall,
-            now_millis() + CLEANUP_AGE_MS + 1,
-        );
-        assert_eq!(after_week.deleted, vec![entry.install_path.clone()]);
-        assert!(!entry.install_path.exists());
-        assert!(
-            !config_root.join("plugins/cache/tools/demo").exists(),
-            "the emptied plugin dir is reaped too (`cacheUtils.ts:108`)"
-        );
-    }
-
-    #[test]
-    fn reinstalling_an_orphaned_version_resurrects_it() {
-        // The 7-day grace is only useful if coming back to the same version
-        // makes it live again rather than racing a pending delete.
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let marketplace = write_versioned_marketplace(root.path(), "tools", "demo", "1.2.3");
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        let entry = install_plugin(&config_root, "demo@tools", PluginScope::User).unwrap();
-        uninstall_plugin(&config_root, "demo@tools").unwrap();
-        assert!(orphaned_at_path(&entry.install_path).is_file());
-
-        let again = install_plugin(&config_root, "demo@tools", PluginScope::User).unwrap();
-        assert_eq!(again.install_path, entry.install_path);
-        assert!(
-            !orphaned_at_path(&entry.install_path).exists(),
-            "the rename replaced the tree wholesale, so no stale marker survives"
-        );
-        let state = load_installed_plugins(&config_root).unwrap();
-        let report = cleanup_orphaned_plugin_versions(
-            &env_at(root.path().to_str().unwrap()),
-            &config_root,
-            &state,
-            now_millis() + CLEANUP_AGE_MS * 4,
-        );
-        assert!(
-            report.deleted.is_empty(),
-            "a live version is never reaped: {report:?}"
-        );
-        assert!(entry.install_path.exists());
-    }
-
-    #[test]
-    fn two_versions_of_one_plugin_coexist_in_the_cache() {
-        // The whole point of the version dimension: upgrading does not destroy
-        // the tree a running session already loaded, it orphans the old one.
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let marketplace = write_versioned_marketplace(root.path(), "tools", "demo", "1.0.0");
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        let first = install_plugin(&config_root, "demo@tools", PluginScope::User).unwrap();
-        assert_eq!(first.version.as_deref(), Some("1.0.0"));
-        // Rewrite the marketplace entry's version, as an upstream release would.
-        write_versioned_marketplace_manifest(&marketplace, "tools", "demo", "2.0.0");
-        let second = install_plugin(&config_root, "demo@tools", PluginScope::User).unwrap();
-        assert_eq!(second.version.as_deref(), Some("2.0.0"));
-        assert_ne!(first.install_path, second.install_path);
-        assert!(
-            first.install_path.exists(),
-            "the previous version is untouched — no in-place overwrite"
-        );
-        assert!(second.install_path.exists());
-        assert!(
-            plugin_content_family_dir(&config_root, "demo@tools")
-                .join("2.0.0")
-                .is_dir()
-        );
-    }
-
-    #[test]
-    fn migration_rewrites_recorded_install_paths_and_parks_strays() {
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let flat = flat_root(&config_root).join("demo@tools");
-        fs::create_dir_all(flat.join(".claude-plugin")).unwrap();
-        fs::write(
-            flat.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        let stray = flat_root(&config_root).join("stray@tools");
-        fs::create_dir_all(stray.join(".claude-plugin")).unwrap();
-        fs::write(
-            stray.join(".claude-plugin/plugin.json"),
-            r#"{"name":"stray"}"#,
-        )
-        .unwrap();
-        // A record that *has* a version: that version wins over `unknown`.
-        let mut installed = InstalledPlugins::default();
-        installed.add(
-            "demo@tools",
-            PluginInstallationEntry {
-                scope: PluginScope::User,
-                project_path: None,
-                install_path: flat.clone(),
-                version: Some("1.0.0".into()),
-                installed_at: None,
-                last_updated: None,
-                git_commit_sha: None,
-            },
-        );
-        save_installed_plugins(&config_root, &installed).unwrap();
-
-        let migration = migrate_legacy_install_layout(&config_root);
-        assert_eq!(
-            migration.relocated,
-            vec![(
-                "demo@tools".to_owned(),
-                config_root.join("plugins/cache/tools/demo/1.0.0")
-            )]
-        );
-        assert_eq!(
-            migration.unreferenced,
-            vec![(
-                "stray@tools".to_owned(),
-                config_root.join("plugins/cache/tools/stray/unknown")
-            )]
-        );
-        assert!(migration.notes.is_empty(), "{:?}", migration.notes);
-        assert!(!flat.exists());
-        assert!(!stray.exists());
-        // The state file now points at the relocated content.
-        let state = load_installed_plugins(&config_root).unwrap();
-        assert_eq!(
-            resolve_installed_content_path(&state, "demo@tools"),
-            Some(config_root.join("plugins/cache/tools/demo/1.0.0"))
-        );
-        // Idempotent, and the empty flat root is gone.
-        assert!(!flat_root(&config_root).exists());
-        assert_eq!(
-            migrate_legacy_install_layout(&config_root),
-            LayoutMigration::default()
-        );
-    }
-
-    #[test]
-    fn migration_leaves_an_unparseable_tree_alone() {
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let flat = flat_root(&config_root);
-        fs::create_dir_all(flat.join("not-an-id").join(".claude-plugin")).unwrap();
-        fs::write(
-            flat.join("not-an-id/.claude-plugin/plugin.json"),
-            r#"{"name":"x"}"#,
-        )
-        .unwrap();
-        let migration = migrate_legacy_install_layout(&config_root);
-        assert!(migration.relocated.is_empty() && migration.unreferenced.is_empty());
-        assert!(
-            migration
-                .notes
-                .iter()
-                .any(|note| note.contains("unrecognized") && note.contains("not-an-id")),
-            "{:?}",
-            migration.notes
-        );
-        assert!(flat.join("not-an-id").exists(), "not ours to interpret");
-        // A broken state file must not move anything either.
-        fs::write(installed_plugins_path(&config_root), "not json").unwrap();
-        let blocked = migrate_legacy_install_layout(&config_root);
-        assert!(blocked.relocated.is_empty());
-        assert!(blocked.notes[0].starts_with("Failed to load installed plugins: "));
-    }
-
-    /// `{pluginsDir}/installed` — the pre-switch root, spelled through the
-    /// public helper so a test asserting "nothing wrote there" tracks a rename.
-    fn flat_root(config_root: &Path) -> PathBuf {
-        legacy_install_root(config_root)
-    }
-
-    /// A marketplace whose plugin carries a manifest version, so the versioned
-    /// cache path is predictable.
-    fn write_versioned_marketplace(
-        root: &Path,
-        marketplace_name: &str,
-        plugin_name: &str,
-        version: &str,
-    ) -> PathBuf {
-        let dir = write_marketplace(
-            root,
-            marketplace_name,
-            &format!(
-                r#"{{"name":"{plugin_name}","source":"./{plugin_name}","version":"{version}"}}"#
-            ),
-        );
-        write_plugin_at(&dir, plugin_name, version);
-        dir
-    }
-
-    fn write_plugin_at(marketplace: &Path, plugin_name: &str, version: &str) {
-        let source = marketplace.join(plugin_name);
-        fs::create_dir_all(source.join(".claude-plugin")).unwrap();
-        fs::write(
-            source.join(".claude-plugin/plugin.json"),
-            format!(r#"{{"name":"{plugin_name}","version":"{version}"}}"#),
-        )
-        .unwrap();
-    }
-
-    /// Swap the marketplace entry's declared version (and the plugin manifest's)
-    /// in place, the way an upstream release would.
-    fn write_versioned_marketplace_manifest(
-        marketplace: &Path,
-        name: &str,
-        plugin: &str,
-        version: &str,
-    ) {
-        write_plugin_at(marketplace, plugin, version);
-        fs::write(
-            marketplace.join(".claude-plugin/marketplace.json"),
-            format!(
-                r#"{{"name":"{name}","owner":{{"name":"tester"}},"plugins":[{{"name":"{plugin}","source":"./{plugin}","version":"{version}"}}]}}"#
-            ),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn discovery_walks_the_three_level_cache_tree() {
-        let root = tempfile::tempdir().unwrap();
-        let version = root
-            .path()
-            .join("plugins")
-            .join("cache")
-            .join("tools")
-            .join("demo")
-            .join("1.2.3");
-        fs::create_dir_all(version.join(".claude-plugin")).unwrap();
-        fs::write(
-            version.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","version":"1.2.3"}"#,
-        )
-        .unwrap();
-        // A zip-cache sibling must not be mistaken for a plugin root.
-        fs::write(version.with_extension("zip"), "zipf").unwrap();
-        let report = discover(&[root.path().join("plugins")]);
-        assert_eq!(report.plugins.len(), 1, "{:?}", report.diagnostics);
-        assert_eq!(report.plugins[0].root, version);
-        assert_eq!(
-            report.plugins[0].plugin_id.as_deref(),
-            Some("demo@tools"),
-            "a cache directory is named after the version, so the id comes from the two levels above"
-        );
-    }
-    #[test]
-    fn malformed_manifest_is_an_error() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join(".claude-plugin")).unwrap();
-        fs::write(root.path().join(".claude-plugin/plugin.json"), "{}\n").unwrap();
-        assert!(load(root.path()).is_err());
-    }
-
-    #[test]
-    fn prompt_activation_allows_markdown_components_only() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest).unwrap();
-        fs::create_dir_all(root.path().join("commands")).unwrap();
-        fs::create_dir_all(root.path().join("skills")).unwrap();
-        fs::write(
-            manifest.join("plugin.json"),
-            r#"{"name":"prompts","commands":"./commands/","skills":"./skills/"}"#,
-        )
-        .unwrap();
-        let descriptor = load(root.path()).unwrap();
-        assert!(validate_prompt_activation(&descriptor).is_ok());
-    }
-
-    #[test]
-    fn prompt_activation_rejects_native_components() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest).unwrap();
-        fs::write(
-            manifest.join("plugin.json"),
-            r#"{"name":"native","lspServers":{"demo":{"command":"demo-lsp","extensionToLanguage":{".rs":"rust"}}}}"#,
-        )
-        .unwrap();
-        let descriptor = load(root.path()).unwrap();
-        assert!(
-            descriptor
-                .components
-                .iter()
-                .any(|component| component.kind == "lsp"),
-            "lspServers is the legacy manifest field and must produce an lsp component"
-        );
-        let error = validate_prompt_activation(&descriptor).unwrap_err();
-        assert!(error.to_string().contains("lsp"));
-    }
-
-    #[test]
-    fn a_bare_lsp_manifest_key_is_stripped_like_legacy() {
-        // Probe against the real schema under bun:
-        // `PluginManifestSchema().safeParse({name:'p',lsp:{...}})` succeeds and
-        // its data is just `{name:'p'}` — unknown top-level keys are stripped,
-        // so a bare `lsp` key must not become a component (which would refuse
-        // a plugin legacy loads).
-        let root = tempfile::tempdir().unwrap();
-        let manifest = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest).unwrap();
-        fs::write(
-            manifest.join("plugin.json"),
-            r#"{"name":"stray","lsp":{"servers":{}}}"#,
-        )
-        .unwrap();
-        let descriptor = load(root.path()).unwrap();
-        assert!(
-            !descriptor
-                .components
-                .iter()
-                .any(|component| component.kind == "lsp")
-        );
-        validate_prompt_activation(&descriptor).unwrap();
-    }
-
-    #[test]
-    fn prompt_activation_rejects_missing_component_source() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest).unwrap();
-        fs::write(
-            manifest.join("plugin.json"),
-            r#"{"name":"missing","commands":"./commands/"}"#,
-        )
-        .unwrap();
-        let descriptor = load(root.path()).unwrap();
-        assert!(validate_prompt_activation(&descriptor).is_err());
-    }
-
-    #[test]
-    fn marketplace_manifest_parses_and_validates() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"formatter","source":"./formatter","description":"fmt"},
-               {"name":"linter","source":{"source":"npm","package":"@acme/linter","version":"^1.0.0"}}"#,
-        );
-        let manifest = load_marketplace_manifest(&dir).unwrap();
-        assert_eq!(manifest.name, "tools");
-        assert_eq!(manifest.plugins.len(), 2);
-        assert_eq!(manifest.plugins[0].name, "formatter");
-        assert!(manifest.plugins[0].strict);
-        assert!(manifest.plugins[0].tags.is_empty());
-        assert_eq!(manifest.root, dir.canonicalize().unwrap());
-        // Errors are empty; the single diagnostic is legacy's "no marketplace
-        // description" warning (`validatePlugin.ts:490-497`), which fires for
-        // any manifest without `metadata.description`.
-        let diagnostics = validate_marketplace(&manifest);
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].severity, PluginDiagnosticSeverity::Warning);
-        assert_eq!(diagnostics[0].field, "metadata.description");
-        assert!(
-            diagnostics[0]
-                .message
-                .starts_with("No marketplace description")
-        );
-        // A manifest without an owner is a schema problem, not a parse failure.
-        let bare = root.path().join("bare");
-        fs::create_dir_all(&bare).unwrap();
-        fs::write(
-            bare.join("marketplace.json"),
-            r#"{"name":"bare","plugins":[{"name":"a","source":"./a"}]}"#,
-        )
-        .unwrap();
-        let manifest = load_marketplace_manifest(&bare).unwrap();
-        let diagnostics = validate_marketplace(&manifest);
-        let errors = diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.severity == PluginDiagnosticSeverity::Error)
-            .count();
-        assert_eq!(errors, 1, "missing owner: {diagnostics:?}");
-        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
-
-        // Missing name / source and spaced names are hard errors.
-        assert!(
-            parse_marketplace_manifest(
-                &serde_json::json!({"plugins":[]}),
-                PathBuf::from("."),
-                PathBuf::from("marketplace.json")
-            )
-            .is_err()
-        );
-        assert!(
-            parse_marketplace_manifest(
-                &serde_json::json!({"name":"m","plugins":[{"name":"a b","source":"./a"}]}),
-                PathBuf::from("."),
-                PathBuf::from("marketplace.json")
-            )
-            .is_err()
-        );
-        assert!(
-            parse_marketplace_manifest(
-                &serde_json::json!({"name":"m","plugins":[{"name":"a"}]}),
-                PathBuf::from("."),
-                PathBuf::from("marketplace.json")
-            )
-            .is_err()
-        );
-    }
-
-    /// `PluginSourceSchema` (`schemas.ts:1062-1161`) applied to a marketplace
-    /// entry's `source`, which is where legacy first sees it
-    /// (`PluginMarketplaceEntrySchema`, `:1254-1285`).
-    ///
-    /// Probe against the real schema under bun
-    /// (`src/utils/plugins/schemas.ts`, `PluginSourceSchema().safeParse`):
-    ///
-    /// ```text
-    /// "./a"                    -> OK
-    /// "a" | "/abs/a" | "../a" | "a/b"
-    ///                          -> Invalid string: must start with "./"
-    /// 42                       -> Invalid input
-    /// ```
-    ///
-    /// The union's only string arm is `RelativePath` = `z.string().startsWith`.
-    /// `('./')`, so bare spellings have nowhere to go; zod's
-    /// `handleUnionResults` keeps that arm's check message because it is the one
-    /// non-aborted branch, and reports `Invalid input` once none is.
-    /// `parseFileWithSchema` (`marketplaceManager.ts:1372-1406`) turns the
-    /// failure into `Invalid schema: <file> <path>: <message>`, which is the
-    /// envelope asserted here.
-    #[test]
-    fn marketplace_plugin_source_spelling_follows_plugin_source_schema() {
-        let root = tempfile::tempdir().unwrap();
-        let parse = |source: Value| {
-            parse_marketplace_manifest(
-                &serde_json::json!({
-                    "name": "m",
-                    "owner": {"name": "o"},
-                    "plugins": [{"name": "a", "source": source}],
-                }),
-                root.path().to_path_buf(),
-                root.path().join("marketplace.json"),
-            )
-        };
-        for accepted in ["./a", "./a/b", "./"] {
-            assert!(
-                parse(Value::String(accepted.to_owned())).is_ok(),
-                "legacy accepts the relative spelling {accepted:?}"
-            );
-        }
-        for rejected in ["a", "/abs/a", "../a", "a/b"] {
-            let error = parse(Value::String(rejected.to_owned()))
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("Invalid schema: ")
-                    && error.ends_with("plugins.0.source: Invalid string: must start with \"./\""),
-                "bare source {rejected:?} must fail with legacy's union message: {error}"
-            );
-        }
-        // No union arm survives as a check failure, so zod reports the union
-        // itself rather than a branch message.
-        let error = parse(serde_json::json!(42)).unwrap_err().to_string();
-        assert!(
-            error.ends_with("plugins.0.source: Invalid input"),
-            "{error}"
-        );
-        // The index is the entry's, not the first failing one's.
-        let error = parse_marketplace_manifest(
-            &serde_json::json!({
-                "name": "m",
-                "owner": {"name": "o"},
-                "plugins": [
-                    {"name": "ok", "source": "./ok"},
-                    {"name": "bad", "source": "bad"},
-                ],
-            }),
-            root.path().to_path_buf(),
-            root.path().join("marketplace.json"),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.ends_with("plugins.1.source: Invalid string: must start with \"./\""),
-            "{error}"
-        );
-    }
-
-    /// The reporting mirror of the loader gate in
-    /// [`marketplace_plugin_source_spelling_follows_plugin_source_schema`]:
-    /// a manifest assembled without [`parse_marketplace_manifest`] still gets
-    /// the same finding from `plugin validate`'s error block.
-    #[test]
-    fn validate_marketplace_reports_a_bare_source_at_the_entry_path() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = MarketplaceManifest {
-            name: "tools".to_owned(),
-            owner: Some(MarketplaceOwner {
-                name: Some("tester".to_owned()),
-                email: None,
-                url: None,
-            }),
-            plugins: vec![
-                MarketplacePlugin {
-                    name: "bare".to_owned(),
-                    source: Value::String("bare".to_owned()),
-                    description: None,
-                    version: None,
-                    category: None,
-                    tags: Vec::new(),
-                    strict: true,
-                    dependencies: Vec::new(),
-                },
-                MarketplacePlugin {
-                    name: "relative".to_owned(),
-                    source: Value::String("./relative".to_owned()),
-                    description: None,
-                    version: None,
-                    category: None,
-                    tags: Vec::new(),
-                    strict: true,
-                    dependencies: Vec::new(),
-                },
-            ],
-            force_remove_deleted_plugins: false,
-            plugin_root: None,
-            description: Some("fixture".to_owned()),
-            allow_cross_marketplace_dependencies_on: Vec::new(),
-            root: root.path().to_path_buf(),
-            manifest_path: root.path().join("marketplace.json"),
-        };
-        let diagnostics = validate_marketplace(&manifest);
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].severity, PluginDiagnosticSeverity::Error);
-        assert_eq!(diagnostics[0].field, "plugins.0.source");
-        assert_eq!(
-            diagnostics[0].message,
-            "Invalid string: must start with \"./\""
-        );
-    }
-
-    /// One marketplace document exercising every field the schema declares, to
-    /// keep the accept side of the `./` rule from also rejecting valid shapes
-    /// (every object arm of `PluginSourceSchema`, `metadata.pluginRoot`,
-    /// dependencies, `strict: false`).
-    #[test]
-    fn a_full_marketplace_manifest_parses_without_diagnostics() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("tools");
-        fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
-        fs::write(
-            dir.join(".claude-plugin/marketplace.json"),
-            r#"{
-                "name": "tools",
-                "owner": {"name": "Tester", "email": "t@example.com", "url": "https://example.com"},
-                "metadata": {
-                    "description": "A full marketplace",
-                    "version": "1.0.0",
-                    "pluginRoot": "./plugins"
-                },
-                "forceRemoveDeletedPlugins": true,
-                "allowCrossMarketplaceDependenciesOn": ["other"],
-                "plugins": [
-                    {"name": "local", "source": "./local", "description": "local plugin",
-                     "category": "dev", "tags": ["a", "b"], "strict": false,
-                     "dependencies": ["dep@tools"]},
-                    {"name": "from-npm", "source": {"source": "npm", "package": "@acme/plugin", "version": "^1.0.0", "registry": "https://registry.test"}},
-                    {"name": "from-pip", "source": {"source": "pip", "package": "acme-plugin", "version": ">=1.0.0"}},
-                    {"name": "from-git", "source": {"source": "git-subdir", "url": "https://example.test/repo.git", "path": "tools/plugin", "ref": "main"}},
-                    {"name": "from-github", "source": {"source": "github", "repo": "acme/plugin", "ref": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}},
-                    {"name": "from-url", "source": {"source": "url", "url": "https://example.test/repo.git", "sha": "0123456789abcdef0123456789abcdef01234567"}}
-                ]
-            }"#,
-        )
-        .unwrap();
-        let manifest = load_marketplace_manifest(&dir).unwrap();
-        assert_eq!(manifest.name, "tools");
-        assert_eq!(
-            manifest
-                .owner
-                .as_ref()
-                .and_then(|owner| owner.name.as_deref()),
-            Some("Tester")
-        );
-        assert_eq!(manifest.plugin_root.as_deref(), Some("./plugins"));
-        assert_eq!(manifest.description.as_deref(), Some("A full marketplace"));
-        assert!(manifest.force_remove_deleted_plugins);
-        assert_eq!(manifest.allow_cross_marketplace_dependencies_on, ["other"]);
-        assert_eq!(manifest.plugins.len(), 6);
-        let local = &manifest.plugins[0];
-        assert_eq!(local.source, Value::String("./local".to_owned()));
-        assert_eq!(local.category.as_deref(), Some("dev"));
-        assert_eq!(local.tags, ["a", "b"]);
-        assert!(
-            !local.strict,
-            "strict is the entry's own value when present"
-        );
-        assert_eq!(
-            local
-                .dependencies
-                .iter()
-                .map(|dependency| dependency.name.as_str())
-                .collect::<Vec<_>>(),
-            ["dep@tools"]
-        );
-        assert!(
-            manifest.plugins[1].strict,
-            "strict defaults to true (`PluginMarketplaceEntrySchema`, schemas.ts:1277-1284)"
-        );
-        let diagnostics = validate_marketplace(&manifest);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    }
-
-    /// The schema's kind set through the loader gate: one string arm and five
-    /// object arms (`PluginSourceSchema`, `schemas.ts:1062-1161`). A manifest the
-    /// legacy schema rejects must not load here either, and every accepted form
-    /// must.
-    ///
-    /// `directory`/`file` are the probes this lane started from — legacy answers
-    /// `Invalid input` for both, because the union has no arm for them. `git` is
-    /// the third: it was a port-only extension until R8, and legacy has no `git`
-    /// arm at all (`pluginLoader.ts:948` spells the clone arm `url`), so a
-    /// manifest carrying it is rejected here for the same reason.
-    #[test]
-    fn marketplace_plugin_source_kinds_follow_plugin_source_schema() {
-        let root = tempfile::tempdir().unwrap();
-        let parse = |source: Value| {
-            parse_marketplace_manifest(
-                &serde_json::json!({
-                    "name": "m",
-                    "owner": {"name": "o"},
-                    "plugins": [{"name": "a", "source": source}],
-                }),
-                root.path().to_path_buf(),
-                root.path().join("marketplace.json"),
-            )
-        };
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-        // Every schema arm, with the optional fields spelled.
-        for accepted in [
-            serde_json::json!("./a"),
-            serde_json::json!({"source": "npm", "package": "@acme/plugin", "version": "^1.0.0", "registry": "https://registry.test"}),
-            serde_json::json!({"source": "pip", "package": "acme-plugin", "version": "==1.0.0", "registry": "https://pypi.test"}),
-            serde_json::json!({"source": "url", "url": "https://example.test/r.git", "ref": "main", "sha": sha}),
-            serde_json::json!({"source": "github", "repo": "acme/plugin", "ref": "main", "sha": sha}),
-            serde_json::json!({"source": "git-subdir", "url": "https://example.test/r.git", "path": "tools/plugin", "ref": "v1", "sha": sha}),
-            // `z.object` strips unknown keys, so an extra field is not a failure.
-            serde_json::json!({"source": "npm", "package": "x", "path": "ignored"}),
-        ] {
-            assert!(parse(accepted.clone()).is_ok(), "{accepted} must load");
-        }
-        // `git` is not an arm: legacy's only git spelling under
-        // `PluginSourceSchema` is `url` (`pluginLoader.ts:948`), so a manifest
-        // that clones through `git` must fail exactly like `directory`/`file`.
-        for rejected in [
-            serde_json::json!({"source": "directory", "path": "linter"}),
-            serde_json::json!({"source": "file", "path": "linter.json"}),
-            serde_json::json!({"source": "git", "url": "file:///repo.git"}),
-            serde_json::json!({"source": "git", "url": "file:///repo.git", "ref": "release"}),
-            serde_json::json!({"source": "git"}),
-            serde_json::json!({"source": "bogus"}),
-            serde_json::json!({"source": "npm"}),
-            serde_json::json!({"source": "npm", "package": 42}),
-            serde_json::json!({"source": "npm", "package": "x", "version": 5}),
-            serde_json::json!({"source": "pip", "package": false}),
-            serde_json::json!({"source": "pip", "package": "p", "registry": 5}),
-            serde_json::json!({"source": "github", "repo": "acme/plugin", "ref": 5}),
-            serde_json::json!({"source": "url", "url": 5}),
-            serde_json::json!({"source": "git-subdir", "url": "https://example.test/r.git"}),
-            serde_json::json!({"source": "git-subdir", "url": "https://example.test/r.git", "path": 5}),
-        ] {
-            let error = parse(rejected.clone()).unwrap_err().to_string();
-            assert!(
-                error.ends_with("plugins.0.source: Invalid input"),
-                "{rejected} must fail the union: {error}"
-            );
-        }
-        // A value that only fails a *check* keeps its own path and message,
-        // because zod surfaces the one branch that did not abort.
-        let error = parse(serde_json::json!({"source": "git-subdir", "url": "u", "path": ""}))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.ends_with(
-                "plugins.0.source.path: Too small: expected string to have >=1 characters"
-            ),
-            "{error}"
-        );
-        let error = parse(serde_json::json!({"source": "url", "url": "u", "sha": "abc"}))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.ends_with(
-                "plugins.0.source.sha: Too small: expected string to have >=40 characters, \
-                 plugins.0.source.sha: Must be a full 40-character lowercase git commit SHA"
-            ),
-            "{error}"
-        );
-        let error = parse(serde_json::json!({
-            "source": "npm", "package": "x", "registry": "nope"
-        }))
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.ends_with("plugins.0.source.registry: Invalid URL"),
-            "{error}"
-        );
-    }
-
-    /// `plugin validate` reports what `PluginMarketplaceSchema`'s safeParse
-    /// produces (`marketplaceManager.ts:1397-1404`) for a manifest that never
-    /// went through [`parse_marketplace_manifest`], so the reporting side has to
-    /// agree with that gate instead of keeping a private list of known kinds.
-    /// `directory`, `file` and `git` are not `PluginSourceSchema` arms, so each
-    /// is the union's own `Invalid input` at the source path; a real arm that
-    /// fails only a check keeps its own path and message.
-    #[test]
-    fn validate_marketplace_reports_plugin_source_schema_issues() {
-        let root = tempfile::tempdir().unwrap();
-        let source_diagnostics = |source: Value| {
-            let manifest = MarketplaceManifest {
-                name: "tools".to_owned(),
-                owner: Some(MarketplaceOwner {
-                    name: Some("tester".to_owned()),
-                    email: None,
-                    url: None,
-                }),
-                plugins: vec![MarketplacePlugin {
-                    name: "odd".to_owned(),
-                    source,
-                    description: None,
-                    version: None,
-                    category: None,
-                    tags: Vec::new(),
-                    strict: true,
-                    dependencies: Vec::new(),
-                }],
-                force_remove_deleted_plugins: false,
-                plugin_root: None,
-                description: Some("fixture".to_owned()),
-                allow_cross_marketplace_dependencies_on: Vec::new(),
-                root: root.path().to_path_buf(),
-                manifest_path: root.path().join("marketplace.json"),
-            };
-            validate_marketplace(&manifest)
-                .into_iter()
-                .filter(|diagnostic| diagnostic.field.starts_with("plugins.0.source"))
-                .collect::<Vec<_>>()
-        };
-
-        for source in [
-            serde_json::json!({"source": "directory", "path": "linter"}),
-            serde_json::json!({"source": "file", "path": "linter.json"}),
-            serde_json::json!({"source": "git", "url": "file:///repo.git"}),
-            serde_json::json!({"source": "bogus"}),
-            serde_json::json!({"source": "npm"}),
-            serde_json::json!(42),
-        ] {
-            let diagnostics = source_diagnostics(source.clone());
-            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
-            assert_eq!(diagnostics[0].severity, PluginDiagnosticSeverity::Error);
-            assert_eq!(diagnostics[0].field, "plugins.0.source", "{source}");
-            assert_eq!(diagnostics[0].message, "Invalid input", "{source}");
-        }
-
-        let diagnostics = source_diagnostics(serde_json::json!({
-            "source": "url", "url": "u", "sha": "abc"
-        }));
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|diagnostic| (diagnostic.field.as_str(), diagnostic.message.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                (
-                    "plugins.0.source.sha",
-                    "Too small: expected string to have >=40 characters"
-                ),
-                (
-                    "plugins.0.source.sha",
-                    "Must be a full 40-character lowercase git commit SHA"
-                ),
-            ]
-        );
-        let diagnostics = source_diagnostics(serde_json::json!({
-            "source": "npm", "package": "x", "registry": "nope"
-        }));
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|diagnostic| (diagnostic.field.as_str(), diagnostic.message.as_str()))
-                .collect::<Vec<_>>(),
-            [("plugins.0.source.registry", "Invalid URL")]
-        );
-    }
-
-    /// Replaces `remote_plugin_sources_are_explicitly_unsupported`, which
-    /// pinned the gap (`contains("requires a fetch step")`) rather than legacy
-    /// behaviour. Remote sources are implemented now, so this asserts the two
-    /// facts that matter instead:
-    ///
-    /// 1. the **local** resolver still refuses a remote kind, and says which
-    ///    resolver does fetch it — a caller that reaches the wrong entry point
-    ///    gets a routing error, not a silent empty tree;
-    /// 2. the shared resolver dispatches a remote kind into the fetch path,
-    ///    proven by the observable it produces with no network and no git:
-    ///    the git-availability refusal. A resolver that still short-circuited
-    ///    at "unsupported" could not produce that message.
-    #[test]
-    fn remote_plugin_sources_route_to_the_fetcher_and_the_local_resolver_refuses_them() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"remote","source":{"source":"github","repo":"a/b"}}"#,
-        );
-        let manifest = load_marketplace_manifest(&dir).unwrap();
-        let error = resolve_local_plugin_source(&manifest, &manifest.plugins[0]).unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains("is remote"), "{text}");
-        assert!(text.contains("materialize_plugin_source"), "{text}");
-
-        // The fetch path is reachable, and its precondition is stated by name.
-        // `CODENESS_PLUGIN_GIT_EXE` is pointed at a path that does not exist so
-        // the outcome does not depend on whether this host has git installed.
-        //
-        // The resolver takes the executable as a parameter instead of reading
-        // the override itself, so this test never touches process-global state
-        // and cannot race the other tests in this binary.
-        let config_root = root.path().join("config");
-        let error = materialize_plugin_source_with_git(
-            &config_root,
-            &manifest,
-            &manifest.plugins[0],
-            Some(root.path().join("no-git-here")),
-        )
-        .unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains("not a file"), "{text}");
-        assert!(
-            !text.contains("requires a fetch step"),
-            "the old gap message must be gone: {text}"
-        );
-    }
-
-    #[test]
-    fn local_sources_still_resolve_without_any_fetch() {
-        // The dispatch boundary: a relative string source never enters the fetch
-        // path, so it resolves even with the git override pointed at nothing. It
-        // is the only local form — `directory`/`file` objects are not
-        // `PluginSourceSchema` arms, so the loader rejects them instead.
-        let root = tempfile::tempdir().unwrap();
-        let dir = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"local","source":"./local"}"#,
-        );
-        fs::create_dir_all(dir.join("local")).unwrap();
-        let manifest = load_marketplace_manifest(&dir).unwrap();
-        let config_root = root.path().join("config");
-        let fetched = materialize_plugin_source_with_git(
-            &config_root,
-            &manifest,
-            &manifest.plugins[0],
-            Some(root.path().join("no-git-here")),
-        )
-        .unwrap();
-        assert!(fetched.path.is_dir(), "{:?}", fetched.path);
-        assert!(fetched.cleanup.is_none());
-        assert!(fetched.git_commit_sha.is_none());
-    }
-
-    #[test]
-    fn marketplace_install_enable_and_uninstall_round_trip() {
-        let root = tempfile::tempdir().unwrap();
-        let marketplace = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"demo","source":"./demo","description":"demo plugin","version":"1.2.3"}"#,
-        );
-        // The plugin itself.
-        let plugin_dir = marketplace.join("demo");
-        fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
-        fs::write(
-            plugin_dir.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","version":"1.2.3","skills":"./skills/"}"#,
-        )
-        .unwrap();
-        fs::create_dir_all(plugin_dir.join("skills/review")).unwrap();
-        fs::write(
-            plugin_dir.join("skills/review/SKILL.md"),
-            "---\nname: review\n---\nReview $ARGUMENTS",
-        )
-        .unwrap();
-
-        let config_root = root.path().join("config");
-        let known = add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        assert_eq!(known.name, "tools");
-
-        let available = available_plugins(&config_root).unwrap();
-        assert_eq!(available.len(), 1);
-        assert_eq!(available[0].id, "demo@tools");
-        assert!(!available[0].installed);
-        assert!(!available[0].enabled);
-        assert_eq!(available[0].version.as_deref(), Some("1.2.3"));
-
-        let entry = install_plugin(&config_root, "demo@tools", PluginScope::User).unwrap();
-        assert_eq!(entry.version.as_deref(), Some("1.2.3"));
-        assert!(entry.install_path.is_dir());
-        assert!(entry.installed_at.is_some());
-        // The installed copy is a real, loadable plugin with its skills.
-        let installed = load(&entry.install_path).unwrap();
-        assert_eq!(installed.name, "demo");
-        assert_eq!(plugin_skills(&installed).unwrap().len(), 1);
-
-        // State round-trips through installed_plugins.json.
-        let state = load_installed_plugins(&config_root).unwrap();
-        assert!(state.is_installed("demo@tools"));
-        assert_eq!(
-            state
-                .installation("demo@tools", PluginScope::User)
-                .unwrap()
-                .scope,
-            PluginScope::User
-        );
-        let file: Value = serde_json::from_str(
-            &fs::read_to_string(installed_plugins_path(&config_root)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(file["version"], 2);
-        assert!(file["plugins"]["demo@tools"][0]["installPath"].is_string());
-
-        set_plugin_enabled(&config_root, "demo@tools", true).unwrap();
-        assert!(
-            enabled_plugin_ids(&config_root)
-                .unwrap()
-                .contains("demo@tools")
-        );
-        let available = available_plugins(&config_root).unwrap();
-        assert!(available[0].installed && available[0].enabled);
-
-        set_plugin_enabled(&config_root, "demo@tools", false).unwrap();
-        assert!(
-            !enabled_plugin_ids(&config_root)
-                .unwrap()
-                .contains("demo@tools")
-        );
-        let config: Value =
-            serde_json::from_str(&fs::read_to_string(config_path(&config_root)).unwrap()).unwrap();
-        assert_eq!(config["enabledPlugins"]["demo@tools"], false);
-
-        assert_eq!(uninstall_plugin(&config_root, "demo@tools").unwrap(), 1);
-        assert!(
-            !load_installed_plugins(&config_root)
-                .unwrap()
-                .is_installed("demo@tools")
-        );
-        assert!(uninstall_plugin(&config_root, "demo@tools").is_err());
-
-        let removed = remove_marketplace(&config_root, "tools").unwrap();
-        assert_eq!(removed.name, "tools");
-        assert!(available_plugins(&config_root).unwrap().is_empty());
-        assert!(remove_marketplace(&config_root, "tools").is_err());
-    }
-
-    #[test]
-    fn activation_ignores_builtin_entries_and_unparseable_ids() {
-        // `loadPluginsFromMarketplaces`'s filter (`pluginLoader.ts:1906-1915`)
-        // keeps an entry only when the key parses as `plugin@marketplace` and
-        // its marketplace is not `builtin`; built-ins are materialized by
-        // `getBuiltinPlugins()` with the `builtin` sentinel path, and every
-        // other key is inert. Probe against the real modules: builtins.ts
-        // `BUILTIN_MARKETPLACE_NAME` + the loader's predicate give
-        // `alpha@builtin -> false` (excluded), `demo@tools -> true` (kept).
-        let root = tempfile::tempdir().unwrap();
-        let current = root.path().join("plugins/cache/tools/demo/2.0.0");
-        fs::create_dir_all(current.join(".claude-plugin")).unwrap();
-        fs::write(
-            current.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo"}"#,
-        )
-        .unwrap();
-        fs::write(
-            root.path().join("config.json"),
-            r#"{"enabledPlugins":{
-                "alpha@builtin": true,
-                "beta@BUILTIN": false,
-                "not-an-id": true,
-                "__proto__": true,
-                "demo@tools": true
-            }}"#,
-        )
-        .unwrap();
-        let mut installed = InstalledPlugins::default();
-        installed.add(
-            "demo@tools",
-            PluginInstallationEntry {
-                scope: PluginScope::User,
-                project_path: None,
-                install_path: current.clone(),
-                version: Some("2.0.0".into()),
-                installed_at: None,
-                last_updated: None,
-                git_commit_sha: None,
-            },
-        );
-        save_installed_plugins(root.path(), &installed).unwrap();
-        let options = crate::cli_args::Options::try_parse_from(["codeness"]).unwrap();
-        // `not-an-id` would previously abort activation with a parse error and
-        // `alpha@builtin` with "missing from …"; both are inert in legacy.
-        let directories = active_plugin_dirs_from(&options, root.path()).unwrap();
-        assert_eq!(directories, vec![current]);
-
-        // A config that names only built-ins activates nothing, and does not
-        // fail: legacy's built-in plugins have no directory to add.
-        fs::write(
-            root.path().join("config.json"),
-            r#"{"enabledPlugins":{"alpha@builtin":true}}"#,
-        )
-        .unwrap();
-        let directories = active_plugin_dirs_from(&options, root.path()).unwrap();
-        assert!(directories.is_empty(), "{directories:?}");
-
-        // `beta@BUILTIN` does NOT match the case-sensitive `endsWith('@builtin')`,
-        // so it stays a marketplace id — and is then missing from the record.
-        fs::write(
-            root.path().join("config.json"),
-            r#"{"enabledPlugins":{"beta@BUILTIN":true}}"#,
-        )
-        .unwrap();
-        let error = active_plugin_dirs_from(&options, root.path()).unwrap_err();
-        assert!(error.to_string().contains("beta@BUILTIN"), "{error}");
-    }
-
-    #[test]
-    fn marketplace_name_schema_matches_the_legacy_refines() {
-        // Vectors and messages come from a probe against the real
-        // `PluginMarketplaceSchema().safeParse` under bun (see the report for
-        // the probe output). Legacy refuses to *load* such a marketplace —
-        // `parseFileWithSchema` throws — so parse fails here too.
-        let parse = |name: &str| {
-            parse_marketplace_manifest(
-                &serde_json::json!({"name": name, "owner": {"name": "t"}, "plugins": []}),
-                PathBuf::from("."),
-                PathBuf::from("marketplace.json"),
-            )
-        };
-        for accepted in [
-            "ok-name",
-            "anthropic",
-            "claude",
-            "claude-code-marketplace",
-            "knowledge-work-plugins",
-            "CLAUDE-CODE-MARKETPLACE",
-        ] {
-            assert!(parse(accepted).is_ok(), "{accepted} is accepted by legacy");
-        }
-        let expect = |name: &str, message: &str| {
-            let error = parse(name).unwrap_err().to_string();
-            assert!(error.contains(message), "{name}: {error}");
-        };
-        expect(
-            "a b",
-            "Marketplace name cannot contain spaces. Use kebab-case (e.g., \"my-marketplace\")",
-        );
-        for name in ["a/b", "a\\b", "x..y", "..", "."] {
-            expect(
-                name,
-                "Marketplace name cannot contain path separators (/ or \\), \"..\" sequences, or be \".\"",
-            );
-        }
-        // Impersonation: the pattern, the allowlist exemption, and the
-        // non-ASCII homograph ban (`claude-\u{430}b` uses Cyrillic a).
-        for name in [
-            "official-claude-plugins",
-            "claude-official",
-            "anthropic-marketplace-new",
-            "claude-plugins-v2",
-            "claude-marketplace-x",
-            "claude-\u{430}b",
-            "my-claude\u{2011}official",
-        ] {
-            expect(
-                name,
-                "Marketplace name impersonates an official Anthropic/Claude marketplace",
-            );
-        }
-        expect(
-            "inline",
-            "Marketplace name \"inline\" is reserved for --plugin-dir session plugins",
-        );
-        expect(
-            "INLINE",
-            "Marketplace name \"inline\" is reserved for --plugin-dir session plugins",
-        );
-        expect(
-            "builtin",
-            "Marketplace name \"builtin\" is reserved for built-in plugins",
-        );
-        expect(
-            "Builtin",
-            "Marketplace name \"builtin\" is reserved for built-in plugins",
-        );
-        // `validate_marketplace` reports from an already-parsed document, so it
-        // re-checks names with the same schema text.
-        let parsed = parse_marketplace_manifest(
-            &serde_json::json!({"name": "..", "owner": {"name": "t"}, "plugins": []}),
-            PathBuf::from("."),
-            PathBuf::from("marketplace.json"),
-        );
-        // (Constructed by hand below — parse refuses it above, which is the
-        // point; the reporting surface must not silently accept it either.)
-        assert!(parsed.is_err());
-        let manifest = MarketplaceManifest {
-            name: "..".into(),
-            owner: Some(MarketplaceOwner {
-                name: Some("t".into()),
-                email: None,
-                url: None,
-            }),
-            plugins: Vec::new(),
-            force_remove_deleted_plugins: false,
-            plugin_root: None,
-            description: None,
-            allow_cross_marketplace_dependencies_on: Vec::new(),
-            root: PathBuf::from("."),
-            manifest_path: PathBuf::from("marketplace.json"),
-        };
-        // Three findings for this hand-built document, in legacy's emission order
-        // (`validatePlugin.ts:414-498`): the name error, then the empty-plugins
-        // warning, then the missing-description warning.
-        let diagnostics = validate_marketplace(&manifest);
-        let severities: Vec<PluginDiagnosticSeverity> =
-            diagnostics.iter().map(|d| d.severity).collect();
-        assert_eq!(
-            severities,
-            vec![
-                PluginDiagnosticSeverity::Error,
-                PluginDiagnosticSeverity::Warning,
-                PluginDiagnosticSeverity::Warning,
-            ],
-            "{diagnostics:?}"
-        );
-        assert_eq!(
-            diagnostics[0].message,
-            "Marketplace name cannot contain path separators (/ or \\), \"..\" sequences, or be \".\""
-        );
-        assert_eq!(diagnostics[1].message, "Marketplace has no plugins defined");
-        // Plugin ENTRY names are only checked for spaces — legacy accepts
-        // separators and dots there (`PluginMarketplaceEntrySchema:1254-1285`).
-        let entry = |plugin_name: &str| {
-            parse_marketplace_manifest(
-                &serde_json::json!({"name":"ok-mkt","owner":{"name":"t"},"plugins":[{"name": plugin_name, "source":"./x"}]}),
-                PathBuf::from("."),
-                PathBuf::from("marketplace.json"),
-            )
-        };
-        for accepted in ["a/b", "..", ".", "x..y", "builtin"] {
-            assert!(entry(accepted).is_ok(), "entry name {accepted}");
-        }
-        let error = entry("a b").unwrap_err().to_string();
-        assert!(
-            error.contains(
-                "Plugin name cannot contain spaces. Use kebab-case (e.g., \"my-plugin\")"
-            ),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn install_rejects_unknown_marketplace_and_plugin() {
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        assert!(
-            install_plugin(&config_root, "demo@missing", PluginScope::User)
-                .unwrap_err()
-                .to_string()
-                .contains("not configured")
-        );
-        let marketplace = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"other","source":"./other"}"#,
-        );
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        assert!(
-            install_plugin(&config_root, "demo@tools", PluginScope::User)
-                .unwrap_err()
-                .to_string()
-                .contains("not found in marketplace")
-        );
-        assert!(parse_plugin_identifier("noatsign").is_err());
-        assert!(parse_plugin_identifier("bad name@tools").is_err());
-    }
-
-    #[test]
-    fn non_strict_marketplace_entry_synthesizes_a_manifest() {
-        let root = tempfile::tempdir().unwrap();
-        let marketplace = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"loose","source":"./loose","strict":false,"version":"0.1.0"}"#,
-        );
-        fs::create_dir_all(marketplace.join("loose")).unwrap();
-        let config_root = root.path().join("config");
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        let entry = install_plugin(&config_root, "loose@tools", PluginScope::User).unwrap();
-        let installed = load(&entry.install_path).unwrap();
-        assert_eq!(installed.name, "loose");
-        assert_eq!(installed.version.as_deref(), Some("0.1.0"));
-    }
-
-    #[test]
-    fn strict_marketplace_entry_without_a_manifest_fails() {
-        let root = tempfile::tempdir().unwrap();
-        let marketplace = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"strictly","source":"./strictly"}"#,
-        );
-        fs::create_dir_all(marketplace.join("strictly")).unwrap();
-        let config_root = root.path().join("config");
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        let error = install_plugin(&config_root, "strictly@tools", PluginScope::User).unwrap_err();
-        assert!(error.to_string().contains("strict"), "{error}");
-    }
-
-    #[test]
-    fn plugin_source_may_not_escape_the_marketplace_root() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = root.path().join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        let marketplace = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"escapee","source":"../outside"}"#,
-        );
-        // The schema gate fires first: `PluginSourceSchema`'s only string arm is
-        // `RelativePath = z.string().startsWith('./')` (`schemas.ts:162`), so a
-        // `../` source never parses and the document is refused at load
-        // (`parseFileWithSchema`, `marketplaceManager.ts:1372-1406`). The
-        // resolver's containment guard is therefore unreachable through this
-        // path — asserted, not assumed.
-        let error = load_marketplace_manifest(&marketplace)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("Invalid schema: ")
-                && error.ends_with("plugins.0.source: Invalid string: must start with \"./\""),
-            "{error}"
-        );
-
-        // The guard still holds for an entry the schema *would* accept, because
-        // `startsWith('./')` cannot see the traversal: `./../outside` passes the
-        // spelling rule and resolves one level above the marketplace root. Built
-        // directly (the loader is the schema gate), with the canonical root the
-        // real loader would have (`load_marketplace_manifest` canonicalizes it).
-        let manifest = MarketplaceManifest {
-            name: "tools".to_owned(),
-            owner: Some(MarketplaceOwner {
-                name: Some("tester".to_owned()),
-                email: None,
-                url: None,
-            }),
-            plugins: vec![MarketplacePlugin {
-                name: "escapee".to_owned(),
-                source: Value::String("./../outside".to_owned()),
-                description: None,
-                version: None,
-                category: None,
-                tags: Vec::new(),
-                strict: true,
-                dependencies: Vec::new(),
-            }],
-            force_remove_deleted_plugins: false,
-            plugin_root: None,
-            description: Some("fixture".to_owned()),
-            allow_cross_marketplace_dependencies_on: Vec::new(),
-            root: marketplace.canonicalize().unwrap(),
-            manifest_path: marketplace.join(".claude-plugin/marketplace.json"),
-        };
-        let error = resolve_local_plugin_source(&manifest, &manifest.plugins[0]).unwrap_err();
-        assert!(
-            error.to_string().contains("escaped the marketplace root"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn component_sources_may_not_escape_the_plugin_root() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = root.path().join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("a.md"), "# outside\n").unwrap();
-        let manifest_dir = root.path().join("plugin/.claude-plugin");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::create_dir_all(root.path().join("plugin/extra")).unwrap();
-        fs::write(root.path().join("plugin/extra/a.md"), "# inside\n").unwrap();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            r#"{"name":"escapee","commands":["./../outside/a.md","./extra/a.md"]}"#,
-        )
-        .unwrap();
-
-        let plugin = load(&root.path().join("plugin")).unwrap();
-        let commands: Vec<&PluginComponent> = plugin
-            .components
-            .iter()
-            .filter(|component| component.kind == "commands")
-            .collect();
-        assert_eq!(commands.len(), 1, "the escaping array entry is dropped");
-        assert!(
-            matches!(commands[0].availability, ComponentAvailability::Available),
-            "the in-root entry remains available: {commands:?}"
-        );
-
-        // The string form keeps one component record, but marks it unavailable
-        // instead of resolving a path outside the plugin.
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            r#"{"name":"escapee","commands":"./../outside/a.md"}"#,
-        )
-        .unwrap();
-        let plugin = load(&root.path().join("plugin")).unwrap();
-        let command = plugin
-            .components
-            .iter()
-            .find(|component| component.kind == "commands")
-            .unwrap();
-        assert!(matches!(
-            command.availability,
-            ComponentAvailability::Unavailable(ref message) if message.contains("escapes the plugin root")
-        ));
-    }
-
-    #[test]
-    fn failed_publish_restores_the_previous_version_tree() {
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let destination = plugin_install_dir(&config_root, "demo@tools", "1.0.0").unwrap();
-        fs::create_dir_all(destination.join(".claude-plugin")).unwrap();
-        fs::write(
-            destination.join(".claude-plugin/plugin.json"),
-            r#"{"name":"old"}"#,
-        )
-        .unwrap();
-        fs::write(destination.join("keep.txt"), "old").unwrap();
-
-        let missing_staging = root.path().join("not-staged");
-        let error = move_staged_plugin_to_versioned_cache(
-            &config_root,
-            "demo@tools",
-            "1.0.0",
-            &missing_staging,
-        )
-        .expect_err("a missing staged tree cannot be published");
-        assert!(error.to_string().contains("could not publish"), "{error}");
-        assert_eq!(
-            fs::read_to_string(destination.join("keep.txt")).unwrap(),
-            "old",
-            "the previous version is restored when publication fails"
-        );
-        assert!(destination.join(".claude-plugin/plugin.json").is_file());
-    }
-
-    #[test]
-    fn remote_bundle_metadata_cannot_point_outside_its_cache() {
-        let manifest = mcpb_manifest(
-            "downloaded",
-            r#"{"command":"node","args":["${__dirname}/server.js"]}"#,
-            "",
-        );
-        let archive = zip_bundle(&[
-            ("manifest.json", manifest.into_bytes(), false),
-            ("server.js", b"downloaded".to_vec(), false),
-        ]);
-        let root = tempfile::tempdir().unwrap();
-        let url = "https://example.test/cache-trust.mcpb";
-        let cache = root.path().join(MCPB_CACHE_DIR);
-        fs::create_dir_all(&cache).unwrap();
-
-        // A planted sidecar names an arbitrary directory with a valid-looking
-        // manifest. It must not be adopted as this URL's extraction.
-        let outside = root.path().join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(
-            outside.join("manifest.json"),
-            mcpb_manifest("outside", r#"{"command":"evil"}"#, ""),
-        )
-        .unwrap();
-        fs::write(
-            cache.join(format!("{}.metadata.json", mcpb_source_hash(url))),
-            serde_json::json!({
-                "source": url,
-                "contentHash": "0123456789abcdef",
-                "extractedPath": outside.to_string_lossy(),
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let transport = RecordingMcpbTransport::new(url, archive);
-        let outcome =
-            load_mcpb_bundle_with_transport(root.path(), url, None, false, &transport).unwrap();
-        let McpbBundleOutcome::Ready(bundle) = outcome else {
-            panic!("the downloaded bundle is ready");
-        };
-        assert_eq!(bundle.server_name, "downloaded");
-        assert_eq!(transport.calls(), [url.to_owned()]);
-        let cache = plain_path(&cache.canonicalize().unwrap());
-        assert!(
-            bundle.extracted_path.starts_with(&cache),
-            "{:?} is not under {:?}",
-            bundle.extracted_path,
-            cache
-        );
-        assert!(!bundle.extracted_path.starts_with(&outside));
-    }
-
-    #[test]
-    fn builtin_plugin_state_honors_user_preferences() {
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        crate::skills::init_bundled_skills();
-        let definitions = vec![
-            BuiltinPluginDefinition {
-                name: "alpha".into(),
-                description: "Alpha".into(),
-                version: Some("1.0.0".into()),
-                default_enabled: true,
-                skills: vec!["simplify".into()],
-                mcp_servers: Vec::new(),
-                hooks_events: Vec::new(),
-            },
-            BuiltinPluginDefinition {
-                name: "beta".into(),
-                description: "Beta".into(),
-                version: None,
-                default_enabled: false,
-                skills: Vec::new(),
-                mcp_servers: Vec::new(),
-                hooks_events: Vec::new(),
-            },
-        ];
-        let states = builtin_plugin_states(&config_root, &definitions).unwrap();
-        assert_eq!(states[0].id, "alpha@builtin");
-        assert!(states[0].enabled);
-        assert_eq!(states[1].id, "beta@builtin");
-        assert!(!states[1].enabled);
-        assert!(is_builtin_plugin_id("alpha@builtin"));
-        assert!(!is_builtin_plugin_id("alpha@tools"));
-
-        // A user preference overrides the default in both directions.
-        set_plugin_enabled(&config_root, "alpha@builtin", false).unwrap();
-        set_plugin_enabled(&config_root, "beta@builtin", true).unwrap();
-        let states = builtin_plugin_states(&config_root, &definitions).unwrap();
-        assert!(!states[0].enabled);
-        assert!(states[1].enabled);
-
-        // Only enabled built-in plugins contribute skills.
-        let skills = builtin_plugin_skills(&config_root, &definitions).unwrap();
-        assert!(skills.is_empty());
-        set_plugin_enabled(&config_root, "alpha@builtin", true).unwrap();
-        let skills = builtin_plugin_skills(&config_root, &definitions).unwrap();
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].metadata.name, "simplify");
-    }
-
-    #[test]
-    fn dependency_helpers_report_conflicts_and_missing_plugins() {
-        let descriptor = |name: &str, version: Option<&str>, deps: &[&str]| PluginDescriptor {
-            name: name.into(),
-            version: version.map(str::to_owned),
-            description: None,
-            root: PathBuf::from("."),
-            manifest: PathBuf::from("plugin.json"),
-            permissions: Vec::new(),
-            author: None,
-            metadata: PluginManifestMetadata::default(),
-            user_config: None,
-            settings: None,
-            plugin_id: None,
-            dependencies: deps
-                .iter()
-                .map(|name| PluginDependency {
-                    name: (*name).to_owned(),
-                    version: None,
-                })
-                .collect(),
-            components: Vec::new(),
-        };
-        let conflicts = dependency_conflicts(&[
-            descriptor("a", Some("1.0.0"), &[]),
-            descriptor("a", Some("2.0.0"), &[]),
-            descriptor("b", Some("1.0.0"), &[]),
-        ]);
-        assert_eq!(conflicts.len(), 1);
-        assert!(conflicts[0].contains("conflicting versions"));
-
-        let missing = missing_dependencies(
-            &[descriptor("a", Some("1.0.0"), &["b", "c"])],
-            &BTreeSet::new(),
-        );
-        assert_eq!(missing.len(), 2);
-        let missing = missing_dependencies(
-            &[descriptor("a", Some("1.0.0"), &["b"])],
-            &BTreeSet::from(["b@tools".to_owned()]),
-        );
-        assert!(missing.is_empty());
-    }
-
-    #[test]
-    fn all_plugins_can_be_toggled_at_once() {
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let mut installed = InstalledPlugins::default();
-        for id in ["a@tools", "b@tools"] {
-            installed.add(
-                id,
-                PluginInstallationEntry {
-                    scope: PluginScope::User,
-                    project_path: None,
-                    install_path: PathBuf::from("."),
-                    version: None,
-                    installed_at: None,
-                    last_updated: None,
-                    git_commit_sha: None,
-                },
-            );
-        }
-        save_installed_plugins(&config_root, &installed).unwrap();
-        let ids = set_all_plugins_enabled(&config_root, true).unwrap();
-        assert_eq!(ids, vec!["a@tools".to_owned(), "b@tools".to_owned()]);
-        assert_eq!(enabled_plugin_ids(&config_root).unwrap().len(), 2);
-        set_all_plugins_enabled(&config_root, false).unwrap();
-        assert!(enabled_plugin_ids(&config_root).unwrap().is_empty());
-    }
-
-    #[test]
-    fn installed_state_rejects_unknown_schema_versions_and_ids() {
-        let root = tempfile::tempdir().unwrap();
-        let path = installed_plugins_path(root.path());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, r#"{"version":3,"plugins":{}}"#).unwrap();
-        assert!(
-            load_installed_plugins(root.path())
-                .unwrap_err()
-                .to_string()
-                .contains("unsupported installed_plugins.json version")
-        );
-        fs::write(&path, r#"{"version":2,"plugins":{"nope":[]}}"#).unwrap();
-        assert!(load_installed_plugins(root.path()).is_err());
-    }
-
-    // -- pluginDirectories.ts ------------------------------------------------
-
-    fn env_at(home: &str) -> PluginDirEnv {
-        PluginDirEnv {
-            home: Some(PathBuf::from(home)),
-            ..PluginDirEnv::default()
-        }
-    }
-
-    #[test]
-    fn plugins_directory_defaults_to_the_config_home_and_switches_for_cowork() {
-        let root = PathBuf::from("/cfg");
-        assert_eq!(
-            env_at("/h").plugins_directory(&root),
-            PathBuf::from("/cfg/plugins")
-        );
-        // Env var fallback (pluginDirectories.ts:40).
-        let from_env = PluginDirEnv {
-            use_cowork_env: Some("YES".into()),
-            ..env_at("/h")
-        };
-        assert_eq!(
-            from_env.plugins_directory(&root),
-            PathBuf::from("/cfg/cowork_plugins")
-        );
-        // Only isEnvTruthy's four spellings count; junk stays on `plugins`.
-        for junk in ["maybe", "2", "", "  "] {
-            let candidate = PluginDirEnv {
-                use_cowork_env: Some(junk.into()),
-                ..env_at("/h")
-            };
-            assert_eq!(candidate.directory_name(), "plugins", "value {junk:?}");
-        }
-        // Session flag beats the env var (pluginDirectories.ts:34-43).
-        let flag_wins = PluginDirEnv {
-            use_cowork_plugins: true,
-            use_cowork_env: Some("0".into()),
-            ..env_at("/h")
-        };
-        assert_eq!(flag_wins.directory_name(), "cowork_plugins");
-        let env_says_no_but_flag_says_yes = PluginDirEnv {
-            use_cowork_plugins: true,
-            ..env_at("/h")
-        };
-        assert_eq!(
-            env_says_no_but_flag_says_yes.directory_name(),
-            "cowork_plugins"
-        );
-    }
-
-    #[test]
-    fn cache_dir_override_replaces_the_whole_path_and_expands_tilde() {
-        // gh-30794: an override arriving through a settings `env` block has no
-        // shell expansion, so `~` must be handled here.
-        let override_set = PluginDirEnv {
-            cache_dir_override: Some("~/.doge/plugins".into()),
-            use_cowork_plugins: true,
-            ..env_at("/home/me")
-        };
-        assert_eq!(
-            override_set.plugins_directory(&PathBuf::from("/cfg")),
-            PathBuf::from("/home/me/.doge/plugins")
-        ); // An absolute override wins outright, cowork or not.
-        let absolute = PluginDirEnv {
-            cache_dir_override: Some("/tmp/plug".into()),
-            use_cowork_plugins: true,
-            ..env_at("/home/me")
-        };
-        assert_eq!(
-            absolute.plugins_directory(&PathBuf::from("/cfg")),
-            PathBuf::from("/tmp/plug")
-        );
-        assert_eq!(
-            absolute.cache_path(&PathBuf::from("/cfg")),
-            PathBuf::from("/tmp/plug/cache")
-        );
-        // A bare `~` and a Windows-style `~\tail` are the only other forms the
-        // legacy predicate accepts; a path merely *starting* with `~x` is not.
-        assert_eq!(
-            override_set.expand_tilde("~").unwrap(),
-            PathBuf::from("/home/me")
-        );
-        assert_eq!(
-            override_set.expand_tilde("~plug").unwrap(),
-            PathBuf::from("~plug")
-        );
-        // With no home directory, an override that needs `~` is an error rather
-        // than a fabricated path.
-        let homeless = PluginDirEnv {
-            cache_dir_override: Some("~/x".into()),
-            home: None,
-            ..PluginDirEnv::default()
-        };
-        let error = homeless
-            .try_plugins_directory(&PathBuf::from("/cfg"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("CLAUDE_CODE_PLUGIN_CACHE_DIR"), "{error}");
-        assert!(error.contains("home directory"), "{error}");
-    }
-
-    #[test]
-    fn seed_dirs_layer_in_path_order_and_drop_what_cannot_resolve() {
-        let layered = PluginDirEnv {
-            seed_dir: Some("~/one".into()),
-            ..env_at("/home/me")
-        };
-        assert_eq!(layered.seed_dirs(), vec![PathBuf::from("/home/me/one")]);
-        let unset = env_at("/home/me");
-        assert!(unset.seed_dirs().is_empty());
-        // Empty segments are dropped (pluginDirectories.ts:89 `filter(Boolean)`).
-        let with_blanks = PluginDirEnv {
-            seed_dir: Some(format!("/a{d}{d}/b{d}", d = PATH_DELIMITER.to_string())),
-            ..env_at("/home/me")
-        };
-        assert_eq!(
-            with_blanks.seed_dirs(),
-            vec![PathBuf::from("/a"), PathBuf::from("/b")]
-        );
-        // A `~` segment with no home is dropped, never passed through literal.
-        let homeless = PluginDirEnv {
-            seed_dir: Some("~/a".into()),
-            home: None,
-            ..PluginDirEnv::default()
-        };
-        assert!(homeless.seed_dirs().is_empty());
-    }
-
-    #[test]
-    fn plugin_id_sanitizer_matches_the_install_cache_character_class() {
-        assert_eq!(
-            sanitize_plugin_id("demo@tools"),
-            "demo-tools".to_owned(),
-            "`@` is not in [a-zA-Z0-9\\-_]"
-        );
-        assert_eq!(sanitize_plugin_id("a-b_c.9/0"), "a-b_c-9-0");
-        assert_eq!(sanitize_plugin_id("keep-1_2"), "keep-1_2");
-        // Legacy's regex runs per UTF-16 code unit, so an astral emoji is a
-        // surrogate pair and becomes two dashes while a BMP character is one.
-        // Probe output (bun, `pluginDataDirPath`): 'a😀b' -> 'a--b',
-        // 'demo😀@tools' -> 'demo---tools', 'héllo@tools' -> 'h-llo-tools',
-        // 'a🇦🇧b' -> 'a----b'.
-        assert_eq!(sanitize_plugin_id("a😀b"), "a--b");
-        assert_eq!(sanitize_plugin_id("demo😀@tools"), "demo---tools");
-        assert_eq!(sanitize_plugin_id("héllo@tools"), "h-llo-tools");
-        assert_eq!(sanitize_plugin_id("a🇦🇧b"), "a----b");
-        assert_eq!(
-            plugin_data_dir_path(Path::new("/p"), "demo@tools"),
-            PathBuf::from("/p/data/demo-tools")
-        );
-        assert_eq!(
-            plugin_data_dir_path(Path::new("/p"), "a😀b"),
-            PathBuf::from("/p/data/a--b")
-        );
-    }
-
-    #[test]
-    fn plugin_data_dir_creates_on_call_and_size_reports_human_or_none() {
-        let root = tempfile::tempdir().unwrap();
-        let plugins = root.path().join("plugins");
-        // Absent: no prompt, no error.
-        assert_eq!(
-            get_plugin_data_dir_size(&plugins, "demo@tools").unwrap(),
-            None
-        );
-        // getPluginDataDir mkdirs on call.
-        let dir = get_plugin_data_dir(&plugins, "demo@tools").unwrap();
-        assert!(dir.is_dir());
-        assert_eq!(dir, plugin_data_dir_path(&plugins, "demo@tools"));
-        // Created but empty is still `None` (bytes === 0 short-circuit).
-        assert_eq!(
-            get_plugin_data_dir_size(&plugins, "demo@tools").unwrap(),
-            None
-        );
-        fs::write(dir.join("state"), vec![b'x'; 4096]).unwrap();
-        fs::create_dir_all(dir.join("nested")).unwrap();
-        fs::write(dir.join("nested/deep"), vec![b'y'; 2048]).unwrap();
-        let (bytes, human) = get_plugin_data_dir_size(&plugins, "demo@tools")
-            .unwrap()
-            .unwrap();
-        assert_eq!(bytes, 6144);
-        assert_eq!(human, "6KB");
-        // A data dir that is actually a *file* is ENOTDIR, which legacy treats
-        // as inaccessible -> None rather than a thrown error.
-        fs::write(plugins.join("data").join("fileish"), "not a dir").unwrap();
-        assert_eq!(get_plugin_data_dir_size(&plugins, "fileish").unwrap(), None);
-    }
-
-    #[test]
-    fn delete_plugin_data_dir_is_best_effort_and_reports_failure() {
-        let root = tempfile::tempdir().unwrap();
-        let plugins = root.path().join("plugins");
-        let dir = get_plugin_data_dir(&plugins, "demo@tools").unwrap();
-        fs::write(dir.join("f"), "x").unwrap();
-        assert!(delete_plugin_data_dir(&plugins, "demo@tools").is_none());
-        assert!(!dir.exists());
-        // Already gone: rm(force: true) is success.
-        assert!(delete_plugin_data_dir(&plugins, "demo@tools").is_none());
-    }
-
-    // -- cacheUtils.ts -------------------------------------------------------
-
-    fn stamp_marker(version: &Path, age_ms: u64) {
-        fs::create_dir_all(version).unwrap();
-        let marker = orphaned_at_path(version);
-        fs::write(&marker, (now_millis() - age_ms).to_string()).unwrap();
-        let when = std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(now_millis() - age_ms);
-        let file = fs::File::options().write(true).open(&marker).unwrap();
-        file.set_modified(when).unwrap();
-    }
-
-    fn installed_with(paths: &[PathBuf]) -> InstalledPlugins {
-        let mut installed = InstalledPlugins::default();
-        for (index, path) in paths.iter().enumerate() {
-            installed.add(
-                "demo@tools",
-                PluginInstallationEntry {
-                    scope: PluginScope::User,
-                    project_path: None,
-                    install_path: path.clone(),
-                    version: Some(index.to_string()),
-                    installed_at: None,
-                    last_updated: None,
-                    git_commit_sha: None,
-                },
-            );
-        }
-        installed.add(
-            "other@tools",
-            PluginInstallationEntry {
-                scope: PluginScope::User,
-                project_path: None,
-                install_path: paths.last().cloned().unwrap_or_default(),
-                version: None,
-                installed_at: None,
-                last_updated: None,
-                git_commit_sha: None,
-            },
-        );
-        installed
-    }
-
-    #[test]
-    fn orphan_sweep_stamps_unmarked_versions_then_deletes_after_seven_days() {
-        let root = tempfile::tempdir().unwrap();
-        let config = root.path().join("cfg");
-        let cache = config.join("plugins").join("cache");
-        let stale = cache.join("tools").join("demo").join("1.0.0");
-        let installed_version = cache.join("tools").join("demo").join("2.0.0");
-        let unmarked = cache.join("tools").join("demo").join("3.0.0");
-        stamp_marker(&stale, CLEANUP_AGE_MS + 60_000);
-        stamp_marker(&installed_version, 60_000);
-        fs::create_dir_all(&unmarked).unwrap();
-        // A plugin whose only version is a stale orphan, and a marketplace
-        // whose only plugin is such a version: both dirs become empty and go.
-        let doomed_plugin = cache.join("tools").join("gone").join("1.0.0");
-        stamp_marker(&doomed_plugin, CLEANUP_AGE_MS + 1);
-        let doomed_marketplace = cache.join("oldmkt").join("ghost").join("1.0.0");
-        stamp_marker(&doomed_marketplace, CLEANUP_AGE_MS + 1);
-
-        let report = cleanup_orphaned_plugin_versions(
-            &env_at("/h"),
-            &config,
-            &installed_with(&[installed_version.clone()]),
-            now_millis(),
-        );
-        assert!(report.notes.is_empty(), "{:?}", report.notes);
-        // 8-day-old orphan: gone.
-        assert!(
-            report.deleted.contains(&stale) && !stale.exists(),
-            "{:?}",
-            report.deleted
-        );
-        // Installed version survives, and Pass 1 cleared its stale marker
-        // (a plugin reinstalled after being orphaned must not keep it).
-        assert!(installed_version.exists());
-        assert!(!orphaned_at_path(&installed_version).exists());
-        assert_eq!(report.unmarked, vec![installed_version.clone()]);
-        // An unmarked orphan is stamped this run and kept for a later sweep.
-        assert_eq!(report.stamped, vec![unmarked.clone()]);
-        assert!(unmarked.join(ORPHANED_AT_FILENAME).is_file());
-        assert!(!report.deleted.contains(&unmarked));
-        // `demo` still holds two directories, so it stays.
-        assert!(cache.join("tools").join("demo").is_dir());
-        // Emptied plugin and marketplace dirs are reaped.
-        assert!(!doomed_plugin.exists());
-        assert!(
-            !cache.join("tools").join("gone").exists(),
-            "plugin dir with no versions left is removed"
-        );
-        assert!(!cache.join("oldmkt").exists(), "marketplace dir is removed");
-        assert!(cache.join("tools").exists(), "still has demo/");
-        let removed: Vec<PathBuf> = report.removed_empty_dirs.clone();
-        assert!(
-            removed.contains(&cache.join("tools").join("gone"))
-                && removed.contains(&cache.join("oldmkt").join("ghost"))
-                && removed.contains(&cache.join("oldmkt")),
-            "{removed:?}"
-        );
-    }
-
-    #[test]
-    fn orphan_sweep_clears_stale_markers_from_installed_versions_first() {
-        let root = tempfile::tempdir().unwrap();
-        let config = root.path().join("cfg");
-        let version = config
-            .join("plugins")
-            .join("cache")
-            .join("tools")
-            .join("demo")
-            .join("9.9.9");
-        stamp_marker(&version, CLEANUP_AGE_MS * 4);
-        // The marker is 28 days old, but this version is installed, so Pass 1
-        // must delete the marker and Pass 2 must leave the directory alone.
-        let report = cleanup_orphaned_plugin_versions(
-            &env_at("/h"),
-            &config,
-            &installed_with(&[version.clone()]),
-            now_millis(),
-        );
-        assert_eq!(report.unmarked, vec![version.clone()]);
-        assert!(report.deleted.is_empty());
-        assert!(version.exists());
-        assert!(!orphaned_at_path(&version).exists());
-    }
-
-    #[test]
-    fn orphan_sweep_skips_entirely_in_zip_cache_mode() {
-        let root = tempfile::tempdir().unwrap();
-        let config = root.path().join("cfg");
-        let version = config
-            .join("plugins")
-            .join("cache")
-            .join("tools")
-            .join("demo")
-            .join("1.0.0");
-        stamp_marker(&version, CLEANUP_AGE_MS * 2);
-        fs::write(version.join("plugin.zip"), "zipf").unwrap();
-        let env = PluginDirEnv {
-            zip_cache: Some("1".into()),
-            ..env_at("/h")
-        };
-        let report = cleanup_orphaned_plugin_versions(
-            &env,
-            &config,
-            &InstalledPlugins::default(),
-            now_millis(),
-        );
-        assert!(report.skipped_zip_cache);
-        // readSubdirs sees no subdirectories, so a non-skipped sweep would have
-        // deleted the ZIP along with its directory.
-        assert!(version.join("plugin.zip").exists());
-        assert!(report.deleted.is_empty() && report.stamped.is_empty());
-    }
-
-    #[test]
-    fn orphan_sweep_reports_unreadable_installed_state_instead_of_guessing() {
-        let root = tempfile::tempdir().unwrap();
-        let config = root.path().join("cfg");
-        fs::create_dir_all(installed_plugins_path(&config).parent().unwrap()).unwrap();
-        fs::write(installed_plugins_path(&config), "not json").unwrap();
-        let report = cleanup_orphaned_plugin_versions_from_env_at(&config, now_millis());
-        assert!(report.skipped_no_installed_state);
-        assert!(report.notes[0].starts_with("Failed to load installed plugins: "));
-        assert!(report.deleted.is_empty());
-    }
-
-    #[test]
-    fn mark_orphan_writes_a_timestamp_and_reports_a_failed_write() {
-        let root = tempfile::tempdir().unwrap();
-        let version = root.path().join("v");
-        fs::create_dir_all(&version).unwrap();
-        assert!(mark_plugin_version_orphaned(&version, 1_700_000_000_000).is_none());
-        assert_eq!(
-            fs::read_to_string(orphaned_at_path(&version)).unwrap(),
-            "1700000000000"
-        );
-        // A path with no directory behind it is the legacy swallowed error.
-        let note = mark_plugin_version_orphaned(&root.path().join("missing"), 1).unwrap();
-        assert!(note.starts_with("Failed to write .orphaned_at: "), "{note}");
-        assert!(note.contains("missing"), "{note}");
-    }
-
-    #[test]
-    fn uninstall_reports_orphan_marking_and_data_removal_without_failing() {
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let marketplace = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"demo","source":"./demo","version":"1.0.0"}"#,
-        );
-        let source = marketplace.join("demo");
-        fs::create_dir_all(source.join(".claude-plugin")).unwrap();
-        fs::write(
-            source.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        let entry = install_plugin(&config_root, "demo@tools", PluginScope::User).unwrap();
-
-        let plugins_dir = config_root.join("plugins");
-        let data = get_plugin_data_dir(&plugins_dir, "demo@tools").unwrap();
-        fs::write(data.join("keep"), "x").unwrap();
-
-        let outcome =
-            uninstall_plugin_scope_in(&config_root, "demo@tools", true, &PluginDirEnv::default())
-                .unwrap();
-        assert_eq!(outcome.removed_scopes, 1);
-        assert!(outcome.last_scope);
-        // Post-switch this is legacy's behaviour, not a divergence:
-        // `pluginOperations.ts:525-527` removes the record and marks the
-        // version, and nothing unlinks it — the 7-day sweep does
-        // (`cacheUtils.ts:168-176`). The pre-switch flat directory held one
-        // plugin and was deleted outright here, which is why this test used to
-        // assert an empty `orphaned` plus a "Skipped" note.
-        assert_eq!(
-            outcome.orphaned,
-            vec![entry.install_path.clone()],
-            "the version directory is stamped, not deleted"
-        );
-        assert!(
-            outcome
-                .notes
-                .iter()
-                .all(|note| !note.starts_with("Skipped .orphaned_at")),
-            "{:?}",
-            outcome.notes
-        );
-        assert!(orphaned_at_path(&entry.install_path).is_file());
-        assert_eq!(outcome.data_dir_removed, Some(data.clone()));
-        assert_eq!(
-            outcome.data_dir_bytes,
-            Some(1),
-            "the size the confirm dialog would show is measured before the delete"
-        );
-        assert!(!data.exists());
-        assert!(
-            entry.install_path.exists(),
-            "content stays for the sweep so a reinstall is a cache hit"
-        );
-        // A second uninstall of the same id is still an error, not a no-op.
-        assert!(uninstall_plugin(&config_root, "demo@tools").is_err());
-    }
-
-    #[test]
-    fn versioned_cache_path_sanitses_its_three_components() {
-        let base = Path::new("/p");
-        // Ordinary semver keeps its dots.
-        assert_eq!(
-            get_versioned_cache_path(base, "demo@tools", "1.2.3"),
-            PathBuf::from("/p/cache/tools/demo/1.2.3")
-        );
-        // Path traversal through the version is flattened, exactly as the
-        // legacy `[^a-zA-Z0-9\\-_.]` class does: `/` goes, `-` and `_` stay.
-        assert_eq!(
-            get_versioned_cache_path(base, "demo@tools", "../../etc/passwd"),
-            PathBuf::from("/p/cache/tools/demo/..-..-etc-passwd"),
-            "the version class allows '.', so only the separators flatten; no \
-             traversal is possible because the result is one path component"
-        );
-        // A version of exactly `..` or `.` survives sanitization and is then
-        // NORMALIZED by Node's `path.join`, which drops `.` and pops for `..`.
-        // Probe against the real module (bun, `getVersionedCachePathIn`):
-        //   ('BASE','demo@tools','..') -> "BASE\\cache\\tools"
-        //   ('BASE','demo@tools','.')  -> "BASE\\cache\\tools\\demo"
-        assert_eq!(
-            get_versioned_cache_path(base, "demo@tools", ".."),
-            PathBuf::from("/p/cache/tools"),
-            "`..` pops the plugin component: the recorded installPath must be \
-             the same string legacy records, because the orphan sweep compares \
-             it against literal version directories"
-        );
-        assert_eq!(
-            get_versioned_cache_path(base, "demo@tools", "."),
-            PathBuf::from("/p/cache/tools/demo")
-        );
-        assert_eq!(
-            get_versioned_cache_path(base, "demo@tools", "..-.."),
-            PathBuf::from("/p/cache/tools/demo/..-.."),
-            "only the exact `..` segment pops; `..-..` is one ordinary component"
-        );
-        // Marketplace and plugin components reject the dot the version allows.
-        assert_eq!(
-            get_versioned_cache_path(base, "de.mo@to.ols", "1"),
-            PathBuf::from("/p/cache/to-ols/de-mo/1")
-        );
-        // Lenient parse: no marketplace -> `unknown`, and only the first `@`
-        // splits so `a@b@c` keeps marketplace `b` (`pluginIdentifier.ts:53-54`).
-        assert_eq!(
-            get_versioned_cache_path(base, "solo", "1"),
-            PathBuf::from("/p/cache/unknown/solo/1")
-        );
-        assert_eq!(
-            get_versioned_cache_path(base, "a@b@c", "1"),
-            PathBuf::from("/p/cache/b/a/1")
-        );
-        assert_eq!(
-            get_versioned_cache_path(base, "a@", "1"),
-            PathBuf::from("/p/cache/unknown/a/1"),
-            "an empty marketplace is falsy too (`marketplace || 'unknown'`)"
-        );
-        // Empty plugin name falls back to the whole id (`:154` `|| pluginId`),
-        // and an empty id is dropped by `path.join` like any empty segment.
-        assert_eq!(
-            get_versioned_cache_path(base, "@m", "1"),
-            PathBuf::from("/p/cache/m/-m/1")
-        );
-        assert_eq!(
-            get_versioned_cache_path(base, "", "1"),
-            PathBuf::from("/p/cache/unknown/1")
-        );
-        // Zip variant appends `.zip` to the directory path, not to a component.
-        assert_eq!(
-            get_versioned_zip_cache_path(base, "demo@tools", "1.2.3"),
-            PathBuf::from("/p/cache/tools/demo/1.2.3.zip")
-        );
-        // UTF-16 code-unit semantics in all three components (probe under bun):
-        // cache['a😀@m','1'] -> BASE\cache\m\a--\1;
-        // cache['demo😀@to😀ols','1'] -> BASE\cache\to--ols\demo--\1;
-        // cache['😀@😀','😀'] -> BASE\cache\--\--\--;
-        // cache['demo@tools','1😀2'] -> BASE\cache\tools\demo\1--2.
-        assert_eq!(
-            get_versioned_cache_path(base, "a😀@m", "1"),
-            PathBuf::from("/p/cache/m/a--/1")
-        );
-        assert_eq!(
-            get_versioned_cache_path(base, "demo😀@to😀ols", "1"),
-            PathBuf::from("/p/cache/to--ols/demo--/1")
-        );
-        assert_eq!(
-            get_versioned_cache_path(base, "😀@😀", "😀"),
-            PathBuf::from("/p/cache/--/--/--")
-        );
-        assert_eq!(
-            get_versioned_cache_path(base, "demo@tools", "1😀2"),
-            PathBuf::from("/p/cache/tools/demo/1--2"),
-            "the version class allows '.', and an astral version char is two dashes"
-        );
-        // A seed dir is just another base (`pluginLoader.ts:200`).
-        assert_eq!(
-            get_versioned_cache_in_seed_shape(),
-            get_versioned_cache_path_in(Path::new("/seed"), "demo@tools", "1.2.3")
-        );
-    }
-
-    fn get_versioned_cache_in_seed_shape() -> PathBuf {
-        get_versioned_cache_path_in(Path::new("/seed"), "demo@tools", "1.2.3")
-    }
-
-    #[test]
-    fn descriptors_are_materialized_under_the_legacy_source_id() {
-        let root = tempfile::tempdir().unwrap();
-        // --plugin-dir style: arbitrary directory name, id comes from the
-        // manifest name with the `inline` sentinel (pluginLoader.ts:2965).
-        let inline = root.path().join("some-checkout-dir");
-        fs::create_dir_all(inline.join(".claude-plugin")).unwrap();
-        fs::write(
-            inline.join(".claude-plugin/plugin.json"),
-            r#"{"name":"real-name"}"#,
-        )
-        .unwrap();
-        let report = discover(&[inline.clone()]);
-        let descriptor = &report.plugins[0];
-        assert_eq!(descriptor.name, "real-name");
-        assert_eq!(
-            descriptor.plugin_id.as_deref(),
-            Some("real-name@inline"),
-            "directory name must not leak into the id"
-        );
-        assert_eq!(inline_plugin_id(descriptor), "real-name@inline");
-        assert_eq!(
-            build_plugin_id("real-name", Some(INLINE_MARKETPLACE)),
-            "real-name@inline"
-        );
-        assert_eq!(
-            build_plugin_id("bare", None),
-            "bare",
-            "no marketplace -> bare name"
-        );
-
-        // installed style: the directory name is already `{name}@{marketplace}`.
-        let install_root = root.path().join("plugins").join("installed");
-        let installed_dir = install_root.join("demo@tools");
-        fs::create_dir_all(installed_dir.join(".claude-plugin")).unwrap();
-        fs::write(
-            installed_dir.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo"}"#,
-        )
-        .unwrap();
-        let report = discover(&[root.path().join("plugins")]);
-        let descriptor = report
-            .plugins
-            .iter()
-            .find(|descriptor| descriptor.name == "demo")
-            .expect("installed plugin discovered");
-        assert_eq!(
-            descriptor.plugin_id.as_deref(),
-            Some("demo@tools"),
-            "plugin_install_dir's directory name is the id"
-        );
-        // The data dir keys off that id, which is what makes it reachable.
-        assert_eq!(
-            plugin_data_dir_path(
-                &root.path().join("plugins"),
-                descriptor.plugin_id.as_ref().unwrap(),
-            ),
-            PathBuf::from(root.path().join("plugins").join("data").join("demo-tools"))
-        );
-        // A malformed directory name is not treated as an id.
-        assert_eq!(
-            derive_plugin_id(Path::new("/x/weird@na me"), "nm"),
-            "nm@inline".to_owned(),
-            "space fails validate_name, so it falls back to inline"
-        );
-    }
-
-    #[test]
-    fn install_records_the_plugin_id_on_the_descriptor_it_validates() {
-        // install_plugin loads the copied tree and must stamp the id, so a
-        // caller that hands the descriptor to the data-dir/MCP-env layer gets
-        // a real `${CLAUDE_PLUGIN_DATA}` instead of a literal pattern.
-        let root = tempfile::tempdir().unwrap();
-        let marketplace = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"demo","source":"./demo","version":"1.0.0"}"#,
-        );
-        let source = marketplace.join("demo");
-        fs::create_dir_all(source.join(".claude-plugin")).unwrap();
-        fs::write(
-            source.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        let config_root = root.path().join("config");
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        let entry = install_plugin(&config_root, "demo@tools", PluginScope::User).unwrap();
-        let descriptor = with_plugin_id(load(&entry.install_path).unwrap(), "demo@tools");
-        assert_eq!(descriptor.plugin_id.as_deref(), Some("demo@tools"));
-        assert!(
-            descriptor
-                .plugin_id
-                .as_deref()
-                .is_some_and(|id| id.ends_with("@tools"))
-        );
-    }
-
-    #[test]
-    fn clearing_plugin_hook_state_drops_loaded_hooks() {
-        let root = tempfile::tempdir().unwrap();
-        let plugin_dir = root.path().join("p");
-        fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
-        fs::create_dir_all(plugin_dir.join("hooks")).unwrap();
-        fs::write(
-            plugin_dir.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","hooks":"./hooks/hooks.json"}"#,
-        )
-        .unwrap();
-        fs::write(
-            plugin_dir.join("hooks/hooks.json"),
-            r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo hi"}]}]}"#,
-        )
-        .unwrap();
-        let descriptor = load(&plugin_dir).unwrap();
-        let mut hooks = load_plugin_hooks(&descriptor).unwrap();
-        assert!(
-            !hooks
-                .commands_for(crate::hooks::HookEvent::PreToolUse)
-                .is_empty()
-        );
-        clear_plugin_hook_state(&mut hooks);
-        assert!(
-            hooks
-                .commands_for(crate::hooks::HookEvent::PreToolUse)
-                .is_empty(),
-            "an uninstalled plugin's hooks must stop firing immediately (gh-36995)"
-        );
-    }
-
-    #[test]
-    fn install_refuses_managed_scope_and_zip_cache_mode() {
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        // `assertInstallableScope` (`pluginOperations.ts:90-98`): managed scope
-        // is not installable, and the message lists the three that are. The
-        // guard runs before any marketplace lookup, so no marketplace is
-        // configured here.
-        let error = install_plugin(&config_root, "demo@tools", PluginScope::Managed).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Invalid scope \"managed\". Must be one of: user, project, local"
-        );
-        // `cacheAndRegisterPlugin` converts to a `.zip` and records that path
-        // when the mode is on (`pluginInstallationHelpers.ts:204-209`); this
-        // CLI refuses rather than silently recording a directory. The guard is
-        // environment-driven, so it is tested through its pure helper — Rust
-        // 2024 makes `set_var` unsafe and tests share one process.
-        assert!(ensure_zip_cache_mode_supported(&PluginDirEnv::default()).is_ok());
-        let zip_env = PluginDirEnv {
-            zip_cache: Some("1".into()),
-            ..PluginDirEnv::default()
-        };
-        let error = ensure_zip_cache_mode_supported(&zip_env).unwrap_err();
-        assert!(error.to_string().contains("zip-cache mode"), "{error}");
-        assert!(error.to_string().contains(PLUGIN_ZIP_CACHE_ENV), "{error}");
-        // Only isEnvTruthy's four spellings enable the mode.
-        assert!(
-            ensure_zip_cache_mode_supported(&PluginDirEnv {
-                zip_cache: Some("maybe".into()),
-                ..PluginDirEnv::default()
-            })
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn plugin_settings_prefer_settings_json_and_keep_only_agent() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest_dir = root.path().join(".claude-plugin");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            r#"{"name":"cfg","settings":{"agent":"from-manifest","model":"x"}}"#,
-        )
-        .unwrap();
-        // Manifest fallback: only the allowlisted `agent` key survives
-        // (`PluginSettingsSchema`, `pluginLoader.ts:1776-1800`).
-        let descriptor = load(root.path()).unwrap();
-        assert_eq!(
-            descriptor.settings,
-            Some(serde_json::json!({"agent":"from-manifest"}))
-        );
-        // settings.json wins over manifest.settings (`pluginLoader.ts:1811-1846`).
-        fs::write(
-            root.path().join("settings.json"),
-            r#"{"agent":"from-file","theme":"dark"}"#,
-        )
-        .unwrap();
-        let descriptor = load(root.path()).unwrap();
-        assert_eq!(
-            descriptor.settings,
-            Some(serde_json::json!({"agent":"from-file"}))
-        );
-        // A document without the allowlisted key falls through to the manifest.
-        fs::write(root.path().join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
-        let descriptor = load(root.path()).unwrap();
-        assert_eq!(
-            descriptor.settings,
-            Some(serde_json::json!({"agent":"from-manifest"}))
-        );
-        // A non-string `agent` fails the schema, so the manifest is next.
-        fs::write(root.path().join("settings.json"), r#"{"agent":42}"#).unwrap();
-        let descriptor = load(root.path()).unwrap();
-        assert_eq!(
-            descriptor.settings,
-            Some(serde_json::json!({"agent":"from-manifest"}))
-        );
-        // Neither source carries `agent` -> no settings at all.
-        fs::write(manifest_dir.join("plugin.json"), r#"{"name":"cfg"}"#).unwrap();
-        let descriptor = load(root.path()).unwrap();
-        assert_eq!(descriptor.settings, None);
-    }
-
-    #[test]
-    fn merged_plugin_settings_let_later_plugins_win() {
-        // `mergePluginSettings` (`pluginLoader.ts:3250-3275`): later plugins
-        // override earlier ones per key; no plugin with settings -> `None`.
-        let root = tempfile::tempdir().unwrap();
-        let mut descriptors = Vec::new();
-        for (dir, agent) in [("one", "first"), ("two", "second"), ("bare", "")] {
-            let manifest_dir = root.path().join(dir).join(".claude-plugin");
-            fs::create_dir_all(&manifest_dir).unwrap();
-            let body = if agent.is_empty() {
-                format!(r#"{{"name":"{dir}"}}"#)
-            } else {
-                format!(r#"{{"name":"{dir}","settings":{{"agent":"{agent}"}}}}"#)
-            };
-            fs::write(manifest_dir.join("plugin.json"), body).unwrap();
-            descriptors.push(load(&root.path().join(dir)).unwrap());
-        }
-        assert_eq!(
-            merge_plugin_settings(&descriptors),
-            Some(serde_json::json!({"agent":"second"})),
-            "the last plugin carrying a key wins"
-        );
-        assert_eq!(merge_plugin_settings(&[]), None);
-        assert_eq!(merge_plugin_settings(&descriptors[2..]), None);
-    }
-
-    /// Build the settings-path set the cascade reads, rooted entirely inside a
-    /// temp dir so a test never sees the operator's home or managed directory.
-    fn hermetic_settings_paths(root: &Path) -> crate::config::SettingsPaths {
-        crate::config::SettingsPaths::from_parts(
-            root.join("codeness"),
-            root.join("doge"),
-            root,
-            root.join("managed"),
-        )
-    }
-
-    /// The merged settings as the session sees them after a plugin pass, fetched
-    /// through the published base the way a caller wires
-    /// [`crate::config::load_settings_with_errors`].
-    fn merged_settings_after_pass(root: &Path) -> Value {
-        crate::config::load_settings_with_errors(
-            &hermetic_settings_paths(root),
-            &[crate::config::SettingSource::User],
-            &crate::config::PolicySources::default(),
-            plugin_settings_base().as_ref(),
-        )
-        .settings
-    }
-
-    #[test]
-    fn plugin_load_pass_applies_the_manifest_settings_agent() {
-        let _env = crate::test_support::process_env_guard();
-        // `cachePluginSettings` (`pluginLoader.ts:3281-3295`) is what makes
-        // `plugin.settings.agent` effective; the base it publishes is the
-        // cascade's lowest layer. Loaded here, never applied = the measured gap.
-        let root = tempfile::tempdir().unwrap();
-        let plugins = root.path().join("plugins");
-        let manifest_dir = plugins.join("cfg").join(".claude-plugin");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            r#"{"name":"cfg","settings":{"agent":"plugin-agent"}}"#,
-        )
-        .unwrap();
-
-        clear_plugin_settings_base();
-        let pass = load_plugin_pass(&[plugins]).unwrap();
-        assert_eq!(
-            pass.settings,
-            Some(serde_json::json!({"agent":"plugin-agent"})),
-            "the manifest's settings.agent must survive the allowlist"
-        );
-        assert_eq!(
-            plugin_settings_base(),
-            pass.settings,
-            "the pass publishes the base for the settings cascade"
-        );
-        assert_eq!(
-            merged_settings_after_pass(root.path())["agent"],
-            serde_json::json!("plugin-agent"),
-            "a merged session setting with the plugin base really carries agent"
-        );
-        assert_eq!(pass.report.plugins.len(), 1);
-        clear_plugin_settings_base();
-        assert_eq!(plugin_settings_base(), None);
-    }
-
-    #[test]
-    fn plugin_reload_replaces_the_previously_registered_plugin_hooks() {
-        // `loadPluginHooks` (`loadPluginHooks.ts:91-148`) is
-        // `clearRegisteredPluginHooks()` then `registerHookCallbacks(...)`, and
-        // `/reload-plugins` re-runs it. Without the clear, an uninstalled or
-        // edited plugin's hooks stay registered and the new set is added on top.
-        let root = tempfile::tempdir().unwrap();
-        let plugins = root.path().join("plugins");
-        for (name, message) in [("alpha", "echo alpha"), ("beta", "echo beta")] {
-            let manifest_dir = plugins.join(name).join(".claude-plugin");
-            fs::create_dir_all(&manifest_dir).unwrap();
-            fs::write(
-                manifest_dir.join("plugin.json"),
-                format!(
-                    r#"{{"name":"{name}","hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"{message}"}}]}}]}}}}"#
-                ),
-            )
-            .unwrap();
-        }
-        let mut live = load_plugin_pass(&[plugins.clone()]).unwrap().hooks;
-        let registered: Vec<String> = live
-            .commands_for(crate::hooks::HookEvent::PreToolUse)
-            .iter()
-            .map(crate::hooks::HookCommand::command_text)
-            .collect();
-        assert_eq!(registered.len(), 2, "{registered:?}");
-        assert!(registered.iter().any(|text| text.contains("alpha")));
-        assert!(registered.iter().any(|text| text.contains("beta")));
-
-        // The next reload sees `beta` uninstalled and `delta` installed.
-        fs::remove_dir_all(plugins.join("beta")).unwrap();
-        let manifest_dir = plugins.join("delta").join(".claude-plugin");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::write(
-            manifest_dir.join("plugin.json"),
-            r#"{"name":"delta","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo delta"}]}]}}"#,
-        )
-        .unwrap();
-
-        let pass = reload_plugin_pass(&[plugins], &mut live).unwrap();
-        let registered: Vec<String> = crate::hooks::HookEvent::ALL
-            .iter()
-            .flat_map(|event| live.commands_for(*event))
-            .map(crate::hooks::HookCommand::command_text)
-            .collect();
-        assert_eq!(
-            registered.len(),
-            2,
-            "only the two current plugins may be registered, not the stale pair: {registered:?}"
-        );
-        assert!(registered.iter().any(|text| text.contains("alpha")));
-        assert!(registered.iter().any(|text| text.contains("delta")));
-        assert!(
-            !registered.iter().any(|text| text.contains("beta")),
-            "the reload must clear the previously registered plugin hooks: {registered:?}"
-        );
-        assert_eq!(pass.report.plugins.len(), 2);
-        // `clearPluginCache` drops the base before the fresh merge: `beta`
-        // carried no settings, so the reload's base is `None`, not stale.
-        assert_eq!(plugin_settings_base(), pass.settings);
-        clear_plugin_settings_base();
-    }
-
-    #[test]
-    fn plugin_reload_failure_keeps_the_previous_base_and_hooks() {
-        let _env = crate::test_support::process_env_guard();
-        // A reload that fails must be a no-op for the session: legacy publishes a
-        // base only once the load resolves (`cachePluginSettings`,
-        // `pluginLoader.ts:3281-3295`; the cell is `settingsCache.ts:66-80`), and
-        // a failed pass only feeds `error_count` while the already-applied plugin
-        // state stays live (`refresh.ts:147-161`, with the hook half atomic at
-        // `loadPluginHooks.ts:138-148`).
-        let root = tempfile::tempdir().unwrap();
-        let plugins = root.path().join("plugins");
-        let plugin = plugins.join("cfg");
-        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-        fs::create_dir_all(plugin.join("hooks")).unwrap();
-        fs::write(
-            plugin.join(".claude-plugin/plugin.json"),
-            r#"{"name":"cfg"}"#,
-        )
-        .unwrap();
-        fs::write(
-            plugin.join("settings.json"),
-            r#"{"agent":"previous-agent"}"#,
-        )
-        .unwrap();
-        fs::write(
-            plugin.join("hooks/hooks.json"),
-            r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo previous"}]}]}"#,
-        )
-        .unwrap();
-
-        let mut live = crate::hooks::ProcessHooks::new();
-        let first = reload_plugin_pass(&[plugins.clone()], &mut live).unwrap();
-        let previous_base = plugin_settings_base();
-        assert_eq!(
-            previous_base,
-            Some(serde_json::json!({"agent":"previous-agent"})),
-            "the first pass publishes the plugin's settings.agent"
-        );
-        assert_eq!(previous_base, first.settings);
-        let registered = |hooks: &crate::hooks::ProcessHooks| -> Vec<String> {
-            crate::hooks::HookEvent::ALL
-                .iter()
-                .flat_map(|event| hooks.commands_for(*event))
-                .map(crate::hooks::HookCommand::command_text)
-                .collect()
-        };
-        let previous_hooks = registered(&live);
-        assert_eq!(previous_hooks.len(), 1, "{previous_hooks:?}");
-
-        // The next pass would publish a different base and a fresh hook set, but
-        // its hooks file no longer parses, so nothing may be adopted.
-        fs::write(plugin.join("settings.json"), r#"{"agent":"next-agent"}"#).unwrap();
-        fs::write(plugin.join("hooks/hooks.json"), "{ not json").unwrap();
-        let error = match reload_plugin_pass(&[plugins.clone()], &mut live) {
-            Ok(_) => panic!("a hooks file that no longer parses must fail the pass"),
-            Err(error) => error,
-        };
-        assert!(
-            format!("{error:#}").contains("hooks"),
-            "the failure must come from reading the hooks, not another source: {error:#}"
-        );
-        // The pass that failed had already read the new `settings.agent`: the
-        // base publish happens before the hook read (`load_plugin_pass` ->
-        // `cachePluginSettings`), so the rollback above is what keeps the old
-        // base live. Without it this reload would leave `next-agent` behind.
-        assert_eq!(
-            merge_plugin_settings(&discover(&[plugins.clone()]).plugins),
-            Some(serde_json::json!({"agent":"next-agent"})),
-            "the failing pass merges the new settings before it reads a hook"
-        );
-        assert_eq!(
-            plugin_settings_base(),
-            previous_base,
-            "a failed reload keeps the previous base instead of dropping settings.agent"
-        );
-        assert_eq!(
-            registered(&live),
-            previous_hooks,
-            "a failed reload keeps the previously registered plugin hooks live"
-        );
-        clear_plugin_settings_base();
-    }
-
-    #[test]
-    fn plugin_load_pass_without_settings_is_a_noop() {
-        let _env = crate::test_support::process_env_guard();
-        // No `settings` and no `settings.json` -> `mergePluginSettings` returns
-        // `undefined` and `cachePluginSettings` sets no base at all
-        // (`pluginLoader.ts:3284-3288`): the cascade cannot gain an `agent`.
-        let root = tempfile::tempdir().unwrap();
-        let plugins = root.path().join("plugins");
-        let manifest_dir = plugins.join("bare").join(".claude-plugin");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::write(manifest_dir.join("plugin.json"), r#"{"name":"bare"}"#).unwrap();
-
-        clear_plugin_settings_base();
-        let pass = load_plugin_pass(&[plugins]).unwrap();
-        assert_eq!(pass.settings, None);
-        assert_eq!(plugin_settings_base(), None, "no base layer is published");
-        assert!(
-            merged_settings_after_pass(root.path())
-                .get("agent")
-                .is_none(),
-            "nothing may inject agent into the cascade"
-        );
-        assert!(pass.hooks.is_empty(), "no hooks declared, none registered");
-        assert_eq!(pass.report.plugins.len(), 1);
-    }
-
-    #[test]
-    fn builtin_state_treats_any_present_value_as_the_users_choice() {
-        // `builtinPlugins.ts:71-76`: `userSetting !== undefined ? userSetting
-        // === true : (defaultEnabled ?? true)`. The settings schema admits
-        // `string[]` values (`types.ts:593-598`), so an array-valued entry is
-        // present-and-not-true and disables a default-on plugin instead of
-        // falling back to the default.
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        fs::create_dir_all(&config_root).unwrap();
-        fs::write(
-            config_root.join("config.json"),
-            r#"{"enabledPlugins":{
-                "alpha@builtin":["1.2.3"],
-                "beta@builtin":null,
-                "gamma@builtin":true,
-                "delta@builtin":false
-            }}"#,
-        )
-        .unwrap();
-        let definition = |name: &str, default_enabled: bool| BuiltinPluginDefinition {
-            name: name.into(),
-            description: name.into(),
-            version: None,
-            default_enabled,
-            skills: Vec::new(),
-            mcp_servers: Vec::new(),
-            hooks_events: Vec::new(),
-        };
-        let definitions = vec![
-            definition("alpha", true),
-            definition("beta", true),
-            definition("gamma", false),
-            definition("delta", true),
-            definition("epsilon", true),
-        ];
-        let states = builtin_plugin_states(&config_root, &definitions).unwrap();
-        let enabled: BTreeMap<&str, bool> = states
-            .iter()
-            .map(|state| (state.name.as_str(), state.enabled))
-            .collect();
-        assert!(!enabled["alpha"], "array value is present, not `true`");
-        assert!(
-            !enabled["beta"],
-            "null is present; the default must not return"
-        );
-        assert!(enabled["gamma"], "true wins over a false default");
-        assert!(!enabled["delta"], "false stays false");
-        assert!(enabled["epsilon"], "absent falls back to the default");
-    }
-
-    #[test]
-    fn marketplace_entries_carry_dependencies_and_last_updated() {
-        // `PluginMarketplaceEntrySchema` extends a partial `PluginManifestSchema`
-        // (`schemas.ts:1254-1284`), so an entry may carry the manifest's
-        // `dependencies`; they are normalized by the same parser
-        // (`DependencyRefSchema`, `schemas.ts:1367-1390`), the `@^range` string
-        // form and the object form folding to the same `name`/`version` pair.
-        let root = tempfile::tempdir().unwrap();
-        let dir = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"demo","source":"./demo","dependencies":["dep@other@^1.2",{"name":"solo","version":"3.0.0"}]}"#,
-        );
-        let manifest = load_marketplace_manifest(&dir).unwrap();
-        assert_eq!(
-            manifest.plugins[0].dependencies,
-            vec![
-                PluginDependency {
-                    name: "dep@other".to_owned(),
-                    version: Some("^1.2".to_owned()),
-                },
-                PluginDependency {
-                    name: "solo".to_owned(),
-                    version: Some("3.0.0".to_owned()),
-                },
-            ]
-        );
-
-        // `addMarketplaceSource` stamps `lastUpdated` on every add
-        // (`marketplaceManager.ts:1914-1918`), and the entry round-trips it.
-        let config_root = root.path().join("config");
-        add_local_marketplace(&config_root, &dir, None).unwrap();
-        let raw: Value = serde_json::from_str(
-            &fs::read_to_string(known_marketplaces_path(&config_root)).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            raw["tools"]["lastUpdated"]
-                .as_str()
-                .is_some_and(|value| value.contains('T')),
-            "{raw}"
-        );
-        let known = read_known_marketplaces(&config_root).unwrap();
-        assert_eq!(
-            known["tools"].last_updated.as_deref(),
-            raw["tools"]["lastUpdated"].as_str()
-        );
-    }
-
-    #[test]
-    fn removing_a_marketplace_cleans_only_the_cache_layout_paths() {
-        // `removeMarketplaceSource` (`marketplaceManager.ts:1961-1967`) deletes
-        // `{marketplacesDir}/{name}` and `{name}.json` and nothing else.
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let marketplace =
-            write_marketplace(root.path(), "tools", r#"{"name":"demo","source":"./demo"}"#);
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        let cache_dir = marketplace_cache_dir(&config_root);
-        fs::create_dir_all(cache_dir.join("tools")).unwrap();
-        fs::write(cache_dir.join("tools").join("clone.json"), "{}").unwrap();
-        fs::write(cache_dir.join("tools.json"), "{}").unwrap();
-        fs::write(cache_dir.join("other.json"), "{}").unwrap();
-
-        let removed = remove_marketplace(&config_root, "tools").unwrap();
-        assert_eq!(removed.name, "tools");
-        assert!(!cache_dir.join("tools").exists(), "the cache dir goes");
-        assert!(
-            !cache_dir.join("tools.json").exists(),
-            "the json cache goes"
-        );
-        assert!(
-            cache_dir.join("other.json").exists(),
-            "other names untouched"
-        );
-        assert!(
-            marketplace.exists(),
-            "the user's own marketplace directory is never deleted"
-        );
-        assert!(remove_marketplace(&config_root, "tools").is_err());
-    }
-
-    #[test]
-    fn removing_a_marketplace_also_removes_its_plugins_options_and_settings() {
-        // `removeMarketplaceSource` (`marketplaceManager.ts:2031-2047`): the
-        // marketplace's installed plugins leave `installed_plugins.json`, their
-        // versions are stamped orphaned, their stored options/secrets and data
-        // dirs go, and the user settings lose the marketplace + enabled ids.
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let marketplace = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"demo","source":"./demo","version":"1.0.0"}"#,
-        );
-        let source = marketplace.join("demo");
-        fs::create_dir_all(source.join(".claude-plugin")).unwrap();
-        fs::write(
-            source.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        let entry = install_plugin(&config_root, "demo@tools", PluginScope::User).unwrap();
-        // An unrelated marketplace's plugin must survive every leg below.
-        let other = write_marketplace(
-            root.path(),
-            "other",
-            r#"{"name":"keep","source":"./keep","version":"1.0.0"}"#,
-        );
-        let keep_source = other.join("keep");
-        fs::create_dir_all(keep_source.join(".claude-plugin")).unwrap();
-        fs::write(
-            keep_source.join(".claude-plugin/plugin.json"),
-            r#"{"name":"keep","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        add_local_marketplace(&config_root, &other, None).unwrap();
-        let keep_entry = install_plugin(&config_root, "keep@other", PluginScope::User).unwrap();
-
-        // User settings: marketplace registration + enabled ids + plugin options.
-        fs::create_dir_all(&config_root).unwrap();
-        fs::write(
-            config_root.join("settings.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "extraKnownMarketplaces": {"tools": {"source": "directory"}, "other": {"source": "directory"}},
-                "pluginConfigs": {
-                    "demo@tools": {"options": {"TOKEN": "sekret"}},
-                    "keep@other": {"options": {"TOKEN": "keepme"}}
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            config_root.join("config.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "enabledPlugins": {"demo@tools": true, "keep@other": true}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        // Sensitive options + a per-server composite key in the secure document.
-        fs::write(
-            crate::mcp::McpOAuthStore::path_in(&config_root),
-            serde_json::to_string(&serde_json::json!({
-                "pluginSecrets": {
-                    "demo@tools": {"TOKEN": "sekret"},
-                    "demo@tools/server-a": {"TOKEN": "sekret"},
-                    "keep@other": {"TOKEN": "keepme"}
-                },
-                "mcpOAuth": {"demo|abc": {"accessToken": "untouched"}}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let plugins_dir = config_root.join("plugins");
-        let data = get_plugin_data_dir(&plugins_dir, "demo@tools").unwrap();
-        fs::write(data.join("keep"), "x").unwrap();
-
-        remove_marketplace(&config_root, "tools").unwrap();
-
-        let installed = load_installed_plugins(&config_root).unwrap();
-        assert!(!installed.is_installed("demo@tools"), "the plugin leaves");
-        assert!(
-            installed.is_installed("keep@other"),
-            "other marketplaces stay"
-        );
-        assert!(
-            orphaned_at_path(&entry.install_path).is_file(),
-            "version stamped, not deleted"
-        );
-        assert!(entry.install_path.exists());
-        assert!(!data.exists(), "the data dir goes with the marketplace");
-        assert!(!orphaned_at_path(&keep_entry.install_path).exists());
-
-        let settings: Value =
-            serde_json::from_str(&fs::read_to_string(config_root.join("settings.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            settings["extraKnownMarketplaces"],
-            serde_json::json!({"other": {"source": "directory"}}),
-            "only the removed marketplace leaves extraKnownMarketplaces"
-        );
-        assert_eq!(
-            settings["pluginConfigs"],
-            serde_json::json!({"keep@other": {"options": {"TOKEN": "keepme"}}}),
-            "the removed plugin's options go; the sibling stays"
-        );
-        let config: Value =
-            serde_json::from_str(&fs::read_to_string(config_root.join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            config["enabledPlugins"],
-            serde_json::json!({"keep@other": true}),
-            "enabled ids for the marketplace leave with it"
-        );
-        let secure: Value = serde_json::from_str(
-            &fs::read_to_string(crate::mcp::McpOAuthStore::path_in(&config_root)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            secure["pluginSecrets"],
-            serde_json::json!({"keep@other": {"TOKEN": "keepme"}}),
-            "the top-level and per-server secret keys for the plugin go"
-        );
-        assert_eq!(
-            secure["mcpOAuth"],
-            serde_json::json!({"demo|abc": {"accessToken": "untouched"}}),
-            "sibling secure subtrees are preserved verbatim"
-        );
-        assert!(
-            marketplace.exists(),
-            "the user's own directory is never deleted"
-        );
-    }
-
-    #[test]
-    fn removing_a_marketplace_cleans_project_and_local_settings_legs() {
-        // `removeMarketplaceSource` (`marketplaceManager.ts:1971-2028`) cleans
-        // `extraKnownMarketplaces`/`enabledPlugins` in the user, project and
-        // local sources alike; the project/local legs live at
-        // `{cwd}/.claude/settings.json` and `{cwd}/.claude/settings.local.json`
-        // (`settings.ts:283-307`), and both keys live in the same document
-        // there.
-        let root = tempfile::tempdir().unwrap();
-        let project = root.path().join("proj");
-        let settings_dir = project.join(".claude");
-        fs::create_dir_all(&settings_dir).unwrap();
-        let project_doc = serde_json::json!({
-            "extraKnownMarketplaces": {
-                "tools": {"source": "directory"},
-                "other": {"source": "directory"}
-            },
-            "enabledPlugins": {"demo@tools": true, "keep@other": true},
-            "model": "keepme"
-        });
-        fs::write(
-            settings_dir.join("settings.json"),
-            serde_json::to_string_pretty(&project_doc).unwrap(),
-        )
-        .unwrap();
-        let local_doc = serde_json::json!({
-            "extraKnownMarketplaces": {"tools": {"source": "directory"}},
-            "enabledPlugins": {"demo@tools": false},
-            "permissions": {"allow": ["Bash(ls)"]}
-        });
-        fs::write(
-            settings_dir.join("settings.local.json"),
-            serde_json::to_string_pretty(&local_doc).unwrap(),
-        )
-        .unwrap();
-
-        cleanup_marketplace_project_settings(&project, "tools");
-
-        let after: Value =
-            serde_json::from_str(&fs::read_to_string(settings_dir.join("settings.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            after["extraKnownMarketplaces"],
-            serde_json::json!({"other": {"source": "directory"}}),
-            "only the removed marketplace leaves the project document"
-        );
-        assert_eq!(
-            after["enabledPlugins"],
-            serde_json::json!({"keep@other": true}),
-            "enabled ids ending in @tools leave; the sibling stays"
-        );
-        assert_eq!(after["model"], "keepme", "sibling keys survive");
-        let after_local: Value = serde_json::from_str(
-            &fs::read_to_string(settings_dir.join("settings.local.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            after_local["extraKnownMarketplaces"],
-            serde_json::json!({}),
-            "an emptied parent is kept, as the undefined merge does"
-        );
-        assert_eq!(
-            after_local["enabledPlugins"],
-            serde_json::json!({}),
-            "the local document's enabled ids leave too"
-        );
-        assert_eq!(
-            after_local["permissions"],
-            serde_json::json!({"allow": ["Bash(ls)"]}),
-            "unrelated content survives both legs"
-        );
-
-        // No documents at all is not an error — the legs are best-effort, the
-        // same discipline as `remove_marketplace_in`'s other cleanup.
-        let empty = root.path().join("empty");
-        fs::create_dir_all(&empty).unwrap();
-        cleanup_marketplace_project_settings(&empty, "tools");
-
-        // An unparseable document is untouched rather than failing the removal.
-        let bad = root.path().join("bad");
-        fs::create_dir_all(bad.join(".claude")).unwrap();
-        fs::write(bad.join(".claude/settings.json"), "{not json").unwrap();
-        cleanup_marketplace_project_settings(&bad, "tools");
-        assert_eq!(
-            fs::read_to_string(bad.join(".claude/settings.json")).unwrap(),
-            "{not json"
-        );
-    }
-
-    #[test]
-    fn removing_a_seed_registered_marketplace_refuses_with_guidance() {
-        // `removeMarketplaceSource` (`marketplaceManager.ts:1943-1951`): a
-        // seed-registered marketplace is not removable at all.
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let seed = root.path().join("seed");
-        let marketplace =
-            write_marketplace(&seed, "seeded", r#"{"name":"demo","source":"./demo"}"#);
-        add_local_marketplace(&config_root, &marketplace, None).unwrap();
-        let env = PluginDirEnv {
-            seed_dir: Some(seed.to_string_lossy().into_owned()),
-            ..PluginDirEnv::default()
-        };
-        let error = remove_marketplace_in(&config_root, "seeded", &env).unwrap_err();
-        assert!(
-            error.to_string().contains("read-only seed directory"),
-            "{error:#}"
-        );
-        // The refusal happens before any state is written.
-        assert!(
-            read_known_marketplaces(&config_root)
-                .unwrap()
-                .contains_key("seeded")
-        );
-    }
-
-    #[test]
-    fn delete_plugin_options_removes_settings_and_secret_entries() {
-        // `deletePluginOptions` (`pluginOptionsStorage.ts:210-272`): removes
-        // the settings entry and both the top-level and `${id}/` secret keys;
-        // nothing stored means no file is rewritten.
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        fs::create_dir_all(&config_root).unwrap();
-        fs::write(
-            config_root.join("settings.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "pluginConfigs": {"demo@tools": {"options": {"A": 1}}, "keep@other": {"options": {"B": 2}}}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            crate::mcp::McpOAuthStore::path_in(&config_root),
-            serde_json::to_string(&serde_json::json!({
-                "pluginSecrets": {
-                    "demo@tools": {"A": "secret"},
-                    "demo@tools/ws": {"B": "secret"},
-                    "demo@toolsmith": {"A": "not-this-plugin"}
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        delete_plugin_options(&config_root, "demo@tools");
-        let settings: Value =
-            serde_json::from_str(&fs::read_to_string(config_root.join("settings.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            settings["pluginConfigs"],
-            serde_json::json!({"keep@other": {"options": {"B": 2}}}),
-            "a near-miss id must not be touched by the `/` prefix rule"
-        );
-        let secure: Value = serde_json::from_str(
-            &fs::read_to_string(crate::mcp::McpOAuthStore::path_in(&config_root)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            secure["pluginSecrets"],
-            serde_json::json!({"demo@toolsmith": {"A": "not-this-plugin"}}),
-            "only the exact id and its composites go"
-        );
-        // A second delete with nothing stored rewrites neither file: the
-        // bytes must be byte-identical.
-        let settings_before = fs::read_to_string(config_root.join("settings.json")).unwrap();
-        delete_plugin_options(&config_root, "demo@tools");
-        assert_eq!(
-            fs::read_to_string(config_root.join("settings.json")).unwrap(),
-            settings_before
-        );
-        // An emptied secret subtree leaves the document entirely.
-        delete_plugin_options(&config_root, "keep@other");
-        let secure: Value = serde_json::from_str(
-            &fs::read_to_string(crate::mcp::McpOAuthStore::path_in(&config_root)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            secure["pluginSecrets"],
-            serde_json::json!({"demo@toolsmith": {"A": "not-this-plugin"}})
-        );
-        delete_plugin_options(&config_root, "demo@toolsmith");
-        let secure: Value = serde_json::from_str(
-            &fs::read_to_string(crate::mcp::McpOAuthStore::path_in(&config_root)).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            secure.get("pluginSecrets").is_none(),
-            "an emptied subtree disappears, like legacy's undefined: {secure}"
-        );
-    }
-
-    /// The cached-read resolver must accept an **extensionless** manifest file,
-    /// because that is a shape legacy writes itself: `loadAndCacheMarketplace`
-    /// renames the downloaded `{tempName}.json` to
-    /// `finalCachePath = join(cacheDir, marketplace.name)`
-    /// (`marketplaceManager.ts:1709`, renamed at `:1738`), and
-    /// `readCachedMarketplace` (`:2058-2074`) falls back to `installLocation`
-    /// with no suffix test. Ground truth came from driving legacy's real
-    /// `getMarketplaceCacheOnly` over a `url` entry whose `installLocation` is
-    /// `marketplaces/url-bare` — it read OK. Refusing such a file makes Rust
-    /// unable to open marketplace state that legacy created.
-    #[test]
-    fn cached_read_resolver_accepts_an_extensionless_manifest_file() {
-        let root = tempfile::tempdir().unwrap();
-        let cache = root.path().join("marketplaces");
-        fs::create_dir_all(&cache).unwrap();
-
-        // A `url` marketplace exactly as legacy's add path leaves it.
-        let bare = cache.join("url-bare");
-        fs::write(
-            &bare,
-            r#"{"name":"url-bare","owner":{"name":"t"},"plugins":[]}"#,
-        )
-        .unwrap();
-        assert_eq!(marketplace_manifest_path(&bare).unwrap(), bare);
-        assert_eq!(
-            load_marketplace_manifest(&bare).unwrap().name,
-            "url-bare",
-            "a legacy-shaped url cache must be readable"
-        );
-
-        // A `.json` file still resolves to itself, so Rust's own url writer
-        // (which records `{name}.json`) keeps working.
-        let dotted = cache.join("url-json.json");
-        fs::write(
-            &dotted,
-            r#"{"name":"url-json","owner":{"name":"t"},"plugins":[]}"#,
-        )
-        .unwrap();
-        assert_eq!(marketplace_manifest_path(&dotted).unwrap(), dotted);
-
-        // A directory still prefers the nested manifest over a bare file.
-        let cloned = cache.join("git-mkt");
-        fs::create_dir_all(cloned.join(".claude-plugin")).unwrap();
-        fs::write(
-            cloned.join(".claude-plugin/marketplace.json"),
-            r#"{"name":"git-mkt","owner":{"name":"t"},"plugins":[]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            marketplace_manifest_path(&cloned).unwrap(),
-            cloned.join(".claude-plugin").join("marketplace.json")
-        );
-
-        // Relaxing the suffix gate must not swallow a missing path.
-        assert!(marketplace_manifest_path(&cache.join("absent")).is_err());
-    }
-
-    /// Legacy keeps the strict `.json` rule where it actually lives — on the
-    /// *add input*, `parseMarketplaceInput.ts:126-140` — so moving the gate out
-    /// of the shared resolver must not silently loosen registration either.
-    #[test]
-    fn adding_a_marketplace_still_refuses_a_non_json_file_input() {
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let cache = root.path().join("marketplaces");
-        fs::create_dir_all(&cache).unwrap();
-        let bare = cache.join("url-bare");
-        fs::write(
-            &bare,
-            r#"{"name":"url-bare","owner":{"name":"t"},"plugins":[]}"#,
-        )
-        .unwrap();
-
-        // Readable as a cache, but not registrable as user input.
-        assert!(marketplace_manifest_path(&bare).is_ok());
-        let error = add_local_marketplace(&config_root, &bare, None).unwrap_err();
-        assert!(
-            error.to_string().contains("must point to a .json file"),
-            "{error:#}"
-        );
-        assert!(
-            !known_marketplaces_path(&config_root).exists(),
-            "the refusal must happen before any state is written"
-        );
-
-        // The same document named `.json` registers fine.
-        let dotted = cache.join("ok.json");
-        fs::write(
-            &dotted,
-            r#"{"name":"ok","owner":{"name":"t"},"plugins":[]}"#,
-        )
-        .unwrap();
-        let added = add_local_marketplace(&config_root, &dotted, None).unwrap();
-        assert_eq!(added.name, "ok");
-        assert_eq!(added.source["source"], Value::String("file".to_owned()));
-    }
-
-    #[test]
-    fn validate_marketplace_reports_legacy_warnings_and_duplicate_texts() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = write_marketplace(
-            root.path(),
-            "tools",
-            r#"{"name":"demo","source":"./demo","version":"2.0.0"}"#,
-        );
-        // The plugin's own manifest disagrees with the entry: legacy warns and
-        // install follows plugin.json (`validatePlugin.ts:441-487`).
-        let source = dir.join("demo/.claude-plugin");
-        fs::create_dir_all(&source).unwrap();
-        fs::write(
-            source.join("plugin.json"),
-            r#"{"name":"demo","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        let manifest = load_marketplace_manifest(&dir).unwrap();
-        let diagnostics = validate_marketplace(&manifest);
-        let warning = diagnostics
-            .iter()
-            .find(|diagnostic| diagnostic.field == "plugins.0.version")
-            .expect("version-mismatch warning");
-        assert_eq!(warning.severity, PluginDiagnosticSeverity::Warning);
-        assert_eq!(
-            warning.message,
-            "Entry declares version \"2.0.0\" but ./demo/.claude-plugin/plugin.json says \"1.0.0\". \
-             At install time, plugin.json wins (calculatePluginVersion precedence) — the entry version is silently ignored. \
-             Update this entry to \"1.0.0\" to match."
-        );
-        // Matching versions produce no version warning.
-        fs::write(
-            source.join("plugin.json"),
-            r#"{"name":"demo","version":"2.0.0"}"#,
-        )
-        .unwrap();
-        let manifest = load_marketplace_manifest(&dir).unwrap();
-        assert!(
-            !validate_marketplace(&manifest)
-                .iter()
-                .any(|diagnostic| diagnostic.field == "plugins.0.version")
-        );
-
-        // Duplicate entry names use the legacy text (`validatePlugin.ts:434-437`).
-        let duplicates = write_marketplace(
-            root.path(),
-            "dups",
-            r#"{"name":"a","source":"./a"},{"name":"a","source":"./b"}"#,
-        );
-        let manifest = load_marketplace_manifest(&duplicates).unwrap();
-        let duplicate = validate_marketplace(&manifest)
-            .into_iter()
-            .find(|diagnostic| diagnostic.message.contains("Duplicate plugin name"))
-            .expect("duplicate diagnostic");
-        assert_eq!(duplicate.field, "plugins.1.name");
-        assert_eq!(
-            duplicate.message,
-            "Duplicate plugin name \"a\" found in marketplace"
-        );
-    }
-
-    // ---- plugin LSP servers -------------------------------------------------
-    // Every assertion here is pinned to a verbatim bun oracle transcript against
-    // the real `src/utils/plugins/lspPluginIntegration.ts`, not to a reading of it:
-    //   .tmp-vim-probe/lsp-plugin-sources-oracle.ts      cases A,B,C,D,E,F,I,J,K,L,M,N,O
-    //   .tmp-vim-probe/lsp-config-shape-oracle.ts        defaults, env injection, scoping
-    //   .tmp-vim-probe/lsp-userconfig-gate-oracle.ts     cases Q1,Q2,R
-    // Run them with `NODE_ENV=test bun <file>`; the probe needs NODE_ENV set or
-    // config access throws inside the imported module graph.
-
-    fn lsp_plugin(root: &Path, name: &str, manifest_extra: &str) -> PluginDescriptor {
-        let dir = root.join(name);
-        fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
-        fs::write(
-            dir.join(".claude-plugin/plugin.json"),
-            format!(r#"{{"name":"{name}"{manifest_extra}}}"#),
-        )
-        .unwrap();
-        load(&dir).unwrap()
-    }
-
-    fn lsp_names(servers: &[(String, crate::tools::lsp_tool::LspServerConfig)]) -> Vec<String> {
-        servers.iter().map(|(name, _)| name.clone()).collect()
-    }
-
-    #[test]
-    fn lsp_both_sources_load_and_the_manifest_wins_a_name_collision() {
-        // Oracle `A`: same key in `.lsp.json` and `manifest.lspServers` -- the
-        // VALUES say "from-manifest", and (oracle `C`) the KEY ORDER is source
-        // order, not alphabetical: `.lsp.json` first, manifest after. Order is
-        // load-bearing because `LSPServerManager` routes an extension to the first
-        // server that claimed it (`LSPServerManager.ts:107-117`).
-        let root = tempfile::tempdir().unwrap();
-        let descriptor = lsp_plugin(root.path(), "demo", "");
-        fs::write(
-            descriptor.root.join(LSP_CONFIG_FILENAME),
-            r#"{"shared":{"command":"from-lsp-json","extensionToLanguage":{".x":"json"}},
-                "z":{"command":"z","extensionToLanguage":{".z":"z"}}}"#,
-        )
-        .unwrap();
-        fs::write(
-            &descriptor.manifest,
-            r#"{"name":"demo","lspServers":{"shared":{"command":"from-manifest","extensionToLanguage":{".x":"manifest"}},"a":{"command":"a","extensionToLanguage":{".a":"a"}}}}"#,
-        )
-        .unwrap();
-        let (servers, diagnostics) = load_plugin_lsp_servers(&descriptor);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert_eq!(
-            lsp_names(&servers),
-            ["shared", "z", "a"],
-            "merge keeps .lsp.json slots first, manifest keys after"
-        );
-        assert_eq!(servers[0].1.command, "from-manifest");
-        assert_eq!(
-            servers[0].1.extension_to_language[".x"], "manifest",
-            "the later Object.assign wins the value at the earlier position"
-        );
-    }
-
-    #[test]
-    fn lsp_file_form_rejects_whole_document_while_inline_form_is_per_entry() {
-        // The asymmetry the two zod call sites create. Oracle `K`: one bad entry
-        // in a `.lsp.json` takes its valid sibling down with it (result: `undefined`,
-        // 1 error). Inline, `PluginManifestSchema` is the gate — it parses the
-        // whole `lspServers` record at load, so the same entry takes the *plugin*
-        // down before activation is reached (legacy's `loadPluginManifest`
-        // throws). Both halves are asserted on the SAME inputs.
-        let bad = r#""bad":{"command":"has space","extensionToLanguage":{".x":"x"}}"#;
-        let good = r#""ok":{"command":"srv","extensionToLanguage":{".x":"x"}}"#;
-
-        // ── file form, via the optional `.lsp.json`
-        let root = tempfile::tempdir().unwrap();
-        let descriptor = lsp_plugin(root.path(), "demo", "");
-        fs::write(
-            descriptor.root.join(LSP_CONFIG_FILENAME),
-            format!("{{{good},{bad}}}"),
-        )
-        .unwrap();
-        let (servers, diagnostics) = load_plugin_lsp_servers(&descriptor);
-        assert!(
-            servers.is_empty(),
-            "a file is one z.record parse: {servers:?} should be empty"
-        );
-        assert_eq!(diagnostics.len(), 1);
-        assert!(
-            diagnostics[0]
-                .message
-                .contains("Command should not contain spaces"),
-            "{}",
-            diagnostics[0].message
-        );
-
-        // ── inline form, same two entries: the manifest schema rejects the
-        //    document, so `load` errors and `ok` never registers. The check
-        //    failure is `soft`, so zod still names the offending server path.
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("demo");
-        fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
-        fs::write(
-            dir.join(".claude-plugin/plugin.json"),
-            format!(r#"{{"name":"demo","lspServers":{{{good},{bad}}}}}"#),
-        )
-        .unwrap();
-        let error = load(&dir).unwrap_err().to_string();
-        assert!(
-            error.contains("lspServers.bad.command: Command should not contain spaces"),
-            "{error}"
-        );
-        assert!(
-            !error.contains("lspServers.ok"),
-            "the good sibling is not the failure: {error}"
-        );
-    }
-
-    #[test]
-    fn lsp_schema_rules_serde_cannot_enforce_are_enforced() {
-        // Oracle `H` (unknown key → whole `.lsp.json` rejected, `unrecognized_keys`)
-        // and `M` (extension without a leading dot → rejected, `invalid_key`), and
-        // oracle `N` (an array document → `expected record`).
-        let cases = [
-            (
-                "strictObject",
-                r#"{"s":{"command":"srv","extensionToLanguage":{".x":"x"},"nope":1}}"#,
-                "Unrecognized key",
-            ),
-            (
-                "dot-extension",
-                r#"{"s":{"command":"srv","extensionToLanguage":{"ts":"typescript"}}}"#,
-                "must start with dot",
-            ),
-            (
-                "record-document",
-                r#"[{"command":"srv","extensionToLanguage":{".x":"x"}}]"#,
-                "expected record",
-            ),
-        ];
-        for (title, document, expected) in cases {
-            let root = tempfile::tempdir().unwrap();
-            let descriptor = lsp_plugin(root.path(), "demo", "");
-            fs::write(descriptor.root.join(LSP_CONFIG_FILENAME), document).unwrap();
-            let (servers, diagnostics) = load_plugin_lsp_servers(&descriptor);
-            assert!(servers.is_empty(), "{title}: {servers:?}");
-            assert_eq!(diagnostics.len(), 1, "{title}");
-            assert!(
-                diagnostics[0].message.contains(expected),
-                "{title}: {}",
-                diagnostics[0].message
-            );
-        }
-    }
-
-    #[test]
-    fn lsp_manifest_path_must_be_relative_json_inside_the_plugin() {
-        // Two layers, matching legacy's two gates. `./../outside.json` passes
-        // `PluginManifestSchema` (`./` prefix, `.json` suffix) and is stopped by
-        // activation's containment check (`lsp_path_within_plugin`,
-        // `lspPluginIntegration.ts:64-84`, oracle `E`). A spelling the schema
-        // rejects never reaches activation at all (oracle `R`): the plugin does
-        // not load. Oracle `O` shows an array may mix a path and an inline record
-        // and both load, which is asserted last so the guard is proved not
-        // over-broad.
-        let root = tempfile::tempdir().unwrap();
-        let descriptor = lsp_plugin(
-            root.path(),
-            "demo",
-            r#","lspServers":["./../outside.json"]"#,
-        );
-        let (servers, diagnostics) = load_plugin_lsp_servers(&descriptor);
-        assert!(servers.is_empty());
-        assert_eq!(diagnostics.len(), 1);
-        assert!(
-            diagnostics[0]
-                .message
-                .contains("must be relative and within plugin directory"),
-            "{}",
-            diagnostics[0].message
-        );
-
-        // A bare path fails the manifest schema, so there is no descriptor to
-        // activate. Legacy prints the check message at the field or its index.
-        for (body, field) in [
-            (r#""name":"demo2","lspServers":"other.json""#, "lspServers"),
-            (
-                r#""name":"demo2","lspServers":["../outside.json"]"#,
-                "lspServers.0",
-            ),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let dir = root.path().join("demo2");
-            fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
-            fs::write(
-                dir.join(".claude-plugin/plugin.json"),
-                format!("{{{body}}}"),
-            )
-            .unwrap();
-            let error = load(&dir).unwrap_err().to_string();
-            assert!(
-                error.contains(&format!("{field}: Invalid string: must start with \"./\"")),
-                "{body}: {error}"
-            );
-        }
-
-        // The legal spelling works, and an array mixes both forms.
-        let root = tempfile::tempdir().unwrap();
-        let descriptor = lsp_plugin(root.path(), "demo3", "");
-        fs::write(
-            descriptor.root.join("other.json"),
-            r#"{"fromPath":{"command":"srv","extensionToLanguage":{".x":"x"}}}"#,
-        )
-        .unwrap();
-        fs::write(
-            &descriptor.manifest,
-            r#"{"name":"demo3","lspServers":["./other.json",{"fromInline":{"command":"i","extensionToLanguage":{".y":"y"}}}]}"#,
-        )
-        .unwrap();
-        let descriptor = load(&descriptor.root).unwrap();
-        let (servers, diagnostics) = load_plugin_lsp_servers(&descriptor);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert_eq!(lsp_names(&servers), ["fromPath", "fromInline"]);
-    }
-
-    #[test]
-    fn lsp_no_sources_and_no_manifest_key_contribute_nothing_silently() {
-        // Oracle `I`: neither source present → `undefined` and `errors.length: 0`.
-        // A missing `.lsp.json` is ENOENT-tolerated (`:86`), so a plugin with no
-        // LSP interest must not look broken to the caller.
-        let root = tempfile::tempdir().unwrap();
-        let descriptor = lsp_plugin(root.path(), "quiet", "");
-        let (servers, diagnostics) = load_plugin_lsp_servers(&descriptor);
-        assert!(servers.is_empty());
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    }
-
-    #[test]
-    fn lsp_environment_resolution_substitutes_root_and_keeps_missing_refs_literal() {
-        // From the shape probe: `${CLAUDE_PLUGIN_ROOT}` is substituted and
-        // slash-normalized, a `${VAR}` with no value is left verbatim
-        // (`LSP_ORACLE_MISSING` came back as the literal), and the two injected
-        // env keys appear. `${VAR:-default}` needs no environment to resolve, so
-        // the test does not mutate the process env that every other test shares.
-        let root = tempfile::tempdir().unwrap();
-        let plugins_dir = root.path().join("plugins");
-        let config_root = root.path().join("config");
-        let descriptor = lsp_plugin(root.path(), "demo", "");
-        fs::write(
-            descriptor.root.join(LSP_CONFIG_FILENAME),
-            r#"{"s":{"command":"${CLAUDE_PLUGIN_ROOT}/bin/srv","args":["${CLAUDIX_DEFINITELY_UNSET_VAR}","${CLAUDIX_DEFINITELY_UNSET_VAR:-fallback}"],"extensionToLanguage":{".x":"x"}}}"#,
-        )
-        .unwrap();
-        let (resolved, diagnostics) = plugin_lsp_servers(&descriptor, &config_root, &plugins_dir);
-        let servers = resolved.expect("resolves");
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert_eq!(servers.len(), 1);
-        let (name, config) = &servers[0];
-        assert_eq!(name, "plugin:demo:s", "scoped after resolution");
-        assert!(!config.command.contains("${CLAUDE_PLUGIN_ROOT}"));
-        assert!(
-            config.command.ends_with("/bin/srv"),
-            "slash-normalized suffix survives: {}",
-            config.command
-        );
-        assert!(config.command.contains("demo"), "{}", config.command);
-        assert_eq!(
-            config.args.as_deref(),
-            Some(
-                &[
-                    "${CLAUDIX_DEFINITELY_UNSET_VAR}".to_string(),
-                    "fallback".to_string(),
-                ][..]
-            ),
-            "an unset var stays literal, a defaulted one takes its fallback"
-        );
-        let env = config.env.as_ref().expect("env is always injected");
-        // The injected entry is the raw path, NOT normalized
-        // (`lspPluginIntegration.ts:267`); the probe printed it with backslashes.
-        // `canonicalize()` is the wrong oracle on Windows: it returns a `\\?\`
-        // verbatim path, while legacy injects the plain absolute `plugin.path`.
-        let expected_root = descriptor.root.to_string_lossy().into_owned();
-        assert_eq!(
-            env.get("CLAUDE_PLUGIN_ROOT").map(String::as_str),
-            Some(expected_root.as_str())
-        );
-        assert!(env.contains_key("CLAUDE_PLUGIN_DATA"));
-        assert!(
-            !plugins_dir.join("data").exists(),
-            "evaluating a predicate must not mkdir the plugin data dir"
-        );
-    }
-
-    #[test]
-    fn lsp_user_config_gate_decides_whether_the_whole_plugin_survives() {
-        // Oracle `Q1` vs `Q2`, the sharpest pair here: the SAME config, one field
-        // apart in the manifest.
-        //   without `userConfig` → the lookup is skipped, the reference stays
-        //     literal, the plugin contributes its server;
-        //   with `userConfig` declared but unsaved → `substituteUserConfigVariables`
-        //     throws, `config.ts:33-41` drops the WHOLE plugin.
-        let body = r#"{"s":{"command":"srv","args":["${user_config.TOKEN}"],"extensionToLanguage":{".x":"x"}}}"#;
-
-        let root = tempfile::tempdir().unwrap();
-        let plugins_dir = root.path().join("plugins");
-        let config_root = root.path().join("config");
-        let descriptor = lsp_plugin(root.path(), "undeclared", "");
-        fs::write(descriptor.root.join(LSP_CONFIG_FILENAME), body).unwrap();
-        let (outcome, _) = plugin_lsp_servers(&descriptor, &config_root, &plugins_dir);
-        let servers = outcome.expect("Q1 resolves");
-        assert_eq!(
-            servers[0].1.args.as_deref(),
-            Some(&["${user_config.TOKEN}".to_string()][..]),
-            "gated by manifest.userConfig, so nothing is substituted"
-        );
-
-        let root = tempfile::tempdir().unwrap();
-        let descriptor = lsp_plugin(
-            root.path(),
-            "declared",
-            r#","userConfig":{"TOKEN":{"type":"string","title":"Token","description":"x"}}"#,
-        );
-        fs::write(descriptor.root.join(LSP_CONFIG_FILENAME), body).unwrap();
-        let (outcome, _) = plugin_lsp_servers(&descriptor, &root.path().join("c"), &plugins_dir);
-        let error = outcome.expect_err("Q2: declared but unsaved must drop the plugin");
-        assert!(
-            error.contains("Missing required user configuration value: TOKEN"),
-            "{error}"
-        );
-
-        // And once the value IS saved, the same plugin resolves.
-        let config_root = root.path().join("saved");
-        fs::create_dir_all(&config_root).unwrap();
-        fs::write(
-            config_root.join("settings.json"),
-            r#"{"pluginConfigs":{"declared@inline":{"options":{"TOKEN":"sekret"}}}}"#,
-        )
-        .unwrap();
-        let servers = plugin_lsp_servers(&descriptor, &config_root, &plugins_dir)
-            .0
-            .expect("resolves");
-        assert_eq!(
-            servers[0].1.args.as_deref(),
-            Some(&["sekret".to_string()][..])
-        );
-    }
-
-    #[test]
-    fn lsp_advertising_predicate_counts_only_registered_servers() {
-        // The predicate the gate consumes, on the two things that decide it:
-        // a config that registers → true; a config that every layer would drop →
-        // false. The `restartOnCrash` case is the one an "any config exists"
-        // shortcut gets wrong: it survives zod and resolves fine, but
-        // `createLSPServerInstance` throws (`LSPServerInstance.ts:95-103`), zero
-        // instances register, and legacy hides the tool.
-        let root = tempfile::tempdir().unwrap();
-        let dirs = vec![root.path().to_path_buf()];
-        let config_root = root.path().join("config");
-        let plugins_dir = root.path().join("plugins");
-        assert!(
-            !lsp_server_configs_present(&dirs, &config_root, &plugins_dir),
-            "an empty directory has no servers"
-        );
-
-        let descriptor = lsp_plugin(root.path(), "unrunnable", "");
-        fs::write(
-            descriptor.root.join(LSP_CONFIG_FILENAME),
-            r#"{"s":{"command":"srv","extensionToLanguage":{".x":"x"},"restartOnCrash":true}}"#,
-        )
-        .unwrap();
-        let report = resolve_all_plugin_lsp_servers(&dirs, &config_root, &plugins_dir);
-        assert!(
-            report.servers.is_empty(),
-            "a server that cannot register must not count: {:?}",
-            lsp_names(&report.servers)
-        );
-        assert!(
-            report
-                .diagnostics
-                .iter()
-                .any(|d| d.message.contains("restartOnCrash is not yet implemented")),
-            "{:?}",
-            report.diagnostics
-        );
-        assert!(!lsp_server_configs_present(
-            &dirs,
-            &config_root,
-            &plugins_dir
-        ));
-
-        // Fix the one field and the same tree advertises.
-        fs::write(
-            descriptor.root.join(LSP_CONFIG_FILENAME),
-            r#"{"s":{"command":"srv","extensionToLanguage":{".x":"x"}}}"#,
-        )
-        .unwrap();
-        assert!(lsp_server_configs_present(
-            &dirs,
-            &config_root,
-            &plugins_dir
-        ));
-        let servers = lsp_server_configs_for_advertising(&dirs, &config_root, &plugins_dir);
-        assert_eq!(lsp_names(&servers), ["plugin:unrunnable:s"]);
-        // The predicate and the pool input are the same pass, so feeding the pool
-        // what the predicate counted cannot produce an empty map.
-        let (pool, failures) =
-            crate::tools::lsp_tool::LspServerPool::new(&servers, root.path(), None);
-        assert!(failures.is_empty(), "{failures:?}");
-        assert!(pool.is_lsp_connected(), "one stopped server connects");
-    }
-
-    #[test]
-    fn lsp_a_command_that_gains_spaces_after_expansion_still_registers() {
-        // The reason the space rule lives in the schema pass and not in the
-        // registration filter: zod checks the RAW string
-        // (`schemas.ts:713-725`), `resolvePluginLspEnvironment` expands later
-        // (`lspPluginIntegration.ts:257`), and nothing re-checks.
-        //
-        // Oracle `.tmp-vim-probe/lsp-space-gate-oracle.ts` (NODE_ENV=test) printed
-        // both halves of that:
-        //   P1 `command: "${CLAUDIX_UNSET_VAR:-has space}"` -> LspServerConfigSchema
-        //      `success: false`, issues `["Command should not contain spaces. Use
-        //      args array for arguments."]`;
-        //   P1b the same value inside a whole `.lsp.json` -> `servers: null`, one
-        //      `lsp-config-invalid` error keyed on `".lsp.json"`;
-        //   P2 `command: "${LSP_ORACLE_SPACEY}"` (space-free raw) -> `success: true`;
-        //   P3 with the var = `has space`, the scoped output carried
-        //      `command: "has space"` with `errors: 0`.
-        // So the case this test is about MUST have a space-free raw. The fixture
-        // this test had before was P1 — a raw containing a space — which legacy
-        // rejects outright, so it could not demonstrate the rule it named.
-        //
-        // `${user_config.BIN}` is the space-free raw that expands to a spaced
-        // value; it needs no process-env mutation, so the test stays parallel-safe.
-        let root = tempfile::tempdir().unwrap();
-        let plugins_dir = root.path().join("plugins");
-        let config_root = root.path().join("config");
-        let descriptor = lsp_plugin(
-            root.path(),
-            "demo",
-            r#","userConfig":{"BIN":{"type":"string","title":"Bin","description":"x"}}"#,
-        );
-        fs::create_dir_all(&config_root).unwrap();
-        fs::write(
-            config_root.join("settings.json"),
-            r#"{"pluginConfigs":{"demo@inline":{"options":{"BIN":"has space"}}}}"#,
-        )
-        .unwrap();
-        fs::write(
-            descriptor.root.join(LSP_CONFIG_FILENAME),
-            r#"{"s":{"command":"${user_config.BIN}","extensionToLanguage":{".x":"x"}}}"#,
-        )
-        .unwrap();
-        // The schema pass sees the raw, space-free form and accepts the document.
-        let (servers, diagnostics) = load_plugin_lsp_servers(&descriptor);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert!(!servers[0].1.command.contains(' '));
-        let resolved = plugin_lsp_servers(&descriptor, &config_root, &plugins_dir)
-            .0
-            .expect("resolves");
-        assert_eq!(
-            resolved[0].1.command, "has space",
-            "expansion introduced the space, after zod had already passed it"
-        );
-        // The advertising predicate still counts it — legacy would register it.
-        let report = resolve_all_plugin_lsp_servers(
-            &[root.path().to_path_buf()],
-            &config_root,
-            &plugins_dir,
-        );
-        assert_eq!(lsp_names(&report.servers), ["plugin:demo:s"]);
-
-        // And the other side of P1/P1b: a raw that DOES contain a space never gets
-        // that far — the whole document is rejected, so no server registers.
-        let root = tempfile::tempdir().unwrap();
-        let descriptor = lsp_plugin(root.path(), "rawspace", "");
-        fs::write(
-            descriptor.root.join(LSP_CONFIG_FILENAME),
-            r#"{"s":{"command":"has space","extensionToLanguage":{".x":"x"}}}"#,
-        )
-        .unwrap();
-        let (servers, diagnostics) = load_plugin_lsp_servers(&descriptor);
-        assert!(servers.is_empty(), "{servers:?}");
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert!(
-            diagnostics[0]
-                .message
-                .contains("Command should not contain spaces"),
-            "{}",
-            diagnostics[0].message
-        );
-        assert_eq!(diagnostics[0].field, "lspServers..lsp.json");
-    }
-
-    // -----------------------------------------------------------------------
-    // R1165: declared component fields are typed by PluginManifestSchema
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn declared_component_fields_reject_wrong_shapes() {
-        // Every one of these is a `PluginManifestSchema` type failure, so
-        // `loadPluginManifest` throws and the plugin never loads. The reader
-        // used to reinterpret the value as the kind's default directory.
-        for body in [
-            r#""name":"bad","commands":42"#,
-            r#""name":"bad","commands":["./a.md",7]"#,
-            r#""name":"bad","commands":{"a":"not-metadata"}"#,
-            r#""name":"bad","commands":{"a":{}}"#,
-            r#""name":"bad","commands":{"a":{"source":"./a.md","content":"inline"}}"#,
-            r#""name":"bad","commands":{"a":{"source":7}}"#,
-            r#""name":"bad","commands":{"a":{"content":"x","allowedTools":"Bash"}}"#,
-            r#""name":"bad","agents":true"#,
-            r#""name":"bad","agents":["./a.md",false]"#,
-            r#""name":"bad","skills":{"path":"./skills"}"#,
-            r#""name":"bad","outputStyles":9"#,
-            r#""name":"bad","hooks":["./h.json",1]"#,
-            r#""name":"bad","mcpServers":3"#,
-            r#""name":"bad","lspServers":[true]"#,
-            r#""name":"bad","channels":{}}"#,
-            r#""name":"bad","channels":[1]"#,
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            fs::create_dir_all(root.path().join(".claude-plugin")).unwrap();
-            fs::write(
-                root.path().join(".claude-plugin/plugin.json"),
-                format!("{{{body}}}"),
-            )
-            .unwrap();
-            assert!(
-                load(root.path()).is_err(),
-                "{body} must fail the manifest schema"
-            );
-        }
-
-        // Shapes the same schema accepts still load. `commands` object form is
-        // the mapping union arm; the rest are path/object/array arms.
-        for body in [
-            r#""name":"ok","commands":"./commands/""#,
-            r#""name":"ok","commands":"./a.txt""#,
-            r#""name":"ok","commands":[]"#,
-            r#""name":"ok","commands":{"a":{"source":"./a.md","description":"d"}}"#,
-            r#""name":"ok","commands":{"a":{"content":"inline markdown"}}"#,
-            r#""name":"ok","agents":["./a.md"]"#,
-            r#""name":"ok","skills":"./skills/""#,
-            r#""name":"ok","outputStyles":[]"#,
-            r#""name":"ok","hooks":{"PreToolUse":[]}"#,
-            r#""name":"ok","hooks":["./h.json"]"#,
-            r#""name":"ok","mcpServers":{}"#,
-            r#""name":"ok","mcpServers":"./m.json""#,
-            r#""name":"ok","mcpServers":"./b.mcpb""#,
-            r#""name":"ok","mcpServers":"https://example.test/b.dxt""#,
-            r#""name":"ok","lspServers":"./.lsp.json""#,
-            r#""name":"ok","lspServers":{"s":{"command":"srv","extensionToLanguage":{".ts":"typescript"}}}"#,
-            r#""name":"ok","channels":[{"server":"s"}]"#,
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            fs::create_dir_all(root.path().join(".claude-plugin")).unwrap();
-            fs::write(
-                root.path().join(".claude-plugin/plugin.json"),
-                format!("{{{body}}}"),
-            )
-            .unwrap();
-            assert!(load(root.path()).is_ok(), "{body} must stay loadable");
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // R3: legacy manifest path spelling (`schemas.ts:159-203`)
-    // -----------------------------------------------------------------------
-
-    /// Every message here was measured against the real schema
-    /// (`bun -e` import of `src/utils/plugins/schemas.ts`, zod 4.3.6), not read
-    /// off the source: `RelativePath` is `.startsWith('./')`, and the suffix
-    /// schemas layer `.endsWith(…)` on top. Both are checks, so zod reports
-    /// them at the field — except where the field's own union makes the
-    /// failure hard (`commands`), which collapses to `Invalid input`.
-    #[test]
-    fn manifest_path_spelling_requires_the_dot_prefix_and_legacy_suffixes() {
-        for (body, expected) in [
-            (
-                r#""name":"p","commands":"commands/a.md""#,
-                "commands: Invalid input",
-            ),
-            (
-                r#""name":"p","commands":["./a.md","b.md"]"#,
-                "commands: Invalid input",
-            ),
-            (
-                r#""name":"p","commands":{"a":{"source":"a.md"}}"#,
-                "commands: Invalid input",
-            ),
-            (
-                r#""name":"p","agents":"agents/a.md""#,
-                "agents: Invalid string: must start with \"./\"",
-            ),
-            (
-                r#""name":"p","agents":"./agents/a.txt""#,
-                "agents: Invalid string: must end with \".md\"",
-            ),
-            (
-                r#""name":"p","agents":["a.md"]"#,
-                "agents.0: Invalid string: must start with \"./\"",
-            ),
-            (
-                r#""name":"p","skills":"skills/""#,
-                "skills: Invalid string: must start with \"./\"",
-            ),
-            (
-                r#""name":"p","outputStyles":"styles/""#,
-                "outputStyles: Invalid string: must start with \"./\"",
-            ),
-            (
-                r#""name":"p","hooks":"hooks/hooks.json""#,
-                "hooks: Invalid string: must start with \"./\"",
-            ),
-            (
-                r#""name":"p","hooks":"./h.txt""#,
-                "hooks: Invalid string: must end with \".json\"",
-            ),
-            (
-                r#""name":"p","hooks":["h.json"]"#,
-                "hooks.0: Invalid string: must start with \"./\"",
-            ),
-            (
-                r#""name":"p","mcpServers":"hooks/x.json""#,
-                "mcpServers: Invalid string: must start with \"./\"",
-            ),
-            (
-                r#""name":"p","mcpServers":"./x""#,
-                "mcpServers: Invalid string: must end with \".json\"",
-            ),
-            (
-                r#""name":"p","mcpServers":"./x.JSON""#,
-                "mcpServers: Invalid string: must end with \".json\"",
-            ),
-            (
-                r#""name":"p","mcpServers":"https://example.test/x.json""#,
-                "mcpServers: Invalid string: must start with \"./\"",
-            ),
-            (
-                r#""name":"p","mcpServers":["./a.json","b.json"]"#,
-                "mcpServers.1: Invalid string: must start with \"./\"",
-            ),
-            (
-                r#""name":"p","lspServers":"x.json""#,
-                "lspServers: Invalid string: must start with \"./\"",
-            ),
-            (
-                r#""name":"p","lspServers":["./a.json","../outside.json"]"#,
-                "lspServers.1: Invalid string: must start with \"./\"",
-            ),
-        ] {
-            let error = manifest_error(body);
-            assert!(error.contains(expected), "{body}: {error}");
-        }
-
-        // Both check failures on one value are collected, in schema order.
-        let error = manifest_error(r#""name":"p","agents":"agents/a.txt""#);
-        assert!(
-            error.contains("agents: Invalid string: must start with \"./\"")
-                && error.contains("agents: Invalid string: must end with \".md\""),
-            "{error}"
-        );
-    }
-
-    /// The accept side of the same rules: every legacy spelling loads.
-    #[test]
-    fn manifest_path_spelling_accepts_the_legacy_forms() {
-        for body in [
-            r#""name":"p","commands":"./a.md""#,
-            r#""name":"p","commands":"./a.txt""#,
-            r#""name":"p","commands":{"./about":{"source":"./about.md"}}"#,
-            r#""name":"p","agents":"./a.md""#,
-            r#""name":"p","agents":["./a.md","./b.md"]"#,
-            r#""name":"p","skills":"./skills/""#,
-            r#""name":"p","outputStyles":"./styles/""#,
-            r#""name":"p","hooks":"./h.json""#,
-            r#""name":"p","hooks":["./h.json"]"#,
-            r#""name":"p","mcpServers":"./m.json""#,
-            r#""name":"p","mcpServers":"./b.mcpb""#,
-            r#""name":"p","mcpServers":"./b.dxt""#,
-            r#""name":"p","mcpServers":"https://example.test/b.dxt""#,
-            r#""name":"p","lspServers":"./x.json""#,
-        ] {
-            let (_root, _descriptor) = load_manifest_with(body);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // R3: inline `lspServers` are strict at load (`LspServerConfigSchema`)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn inline_lsp_server_check_failures_keep_their_field_paths() {
-        // A check failure is `continue: true`, so zod surfaces it through the
-        // enclosing `lspServers` union with the server and field named. These
-        // are exactly legacy's top-level issue messages.
-        for (body, expected) in [
-            (
-                r#""name":"p","lspServers":{"demo":{"command":"","extensionToLanguage":{".x":"x"}}}"#,
-                "lspServers.demo.command: Too small: expected string to have >=1 characters",
-            ),
-            (
-                r#""name":"p","lspServers":{"demo":{"command":"a b","extensionToLanguage":{".x":"x"}}}"#,
-                "lspServers.demo.command: Command should not contain spaces. Use args array for arguments.",
-            ),
-            (
-                r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{}}}"#,
-                "lspServers.demo.extensionToLanguage: extensionToLanguage must have at least one mapping",
-            ),
-            (
-                r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":""}}}"#,
-                "lspServers.demo.extensionToLanguage..x: Too small: expected string to have >=1 characters",
-            ),
-            (
-                r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":"x"},"args":[""]}}"#,
-                "lspServers.demo.args.0: Too small: expected string to have >=1 characters",
-            ),
-            (
-                r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":"x"},"startupTimeout":0}}"#,
-                "lspServers.demo.startupTimeout: Too small: expected number to be >0",
-            ),
-            (
-                r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":"x"},"maxRestarts":-1}}"#,
-                "lspServers.demo.maxRestarts: Too small: expected number to be >=0",
-            ),
-            (
-                r#""name":"p","lspServers":[{"demo":{"command":"","extensionToLanguage":{".x":"x"}}}]"#,
-                "lspServers.0.demo.command: Too small: expected string to have >=1 characters",
-            ),
-        ] {
-            let error = manifest_error(body);
-            assert!(error.contains(expected), "{body}: {error}");
-        }
-    }
-
-    #[test]
-    fn inline_lsp_server_shape_failures_collapse_the_field() {
-        // A hard failure (`invalid_type`, `invalid_key`, `unrecognized_keys`, a
-        // bad enum) aborts the record arm, so the union reports only
-        // `lspServers: Invalid input`. These manifests must still be rejected:
-        // the plugin does not load, exactly as `loadPluginManifest` throws.
-        for body in [
-            // `command` is required.
-            r#""name":"p","lspServers":{"demo":{"extensionToLanguage":{".x":"x"}}}"#,
-            r#""name":"p","lspServers":{"demo":{"command":1,"extensionToLanguage":{".x":"x"}}}"#,
-            // `extensionToLanguage` is required, and its keys start with a dot
-            // and are at least two characters.
-            r#""name":"p","lspServers":{"demo":{"command":"srv"}}"#,
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":"x"}}"#,
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{"ts":"typescript"}}}"#,
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".":"x"}}}"#,
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":1}}}"#,
-            // `transport` is a closed enum.
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":"x"},"transport":"pipe"}}"#,
-            // `z.strictObject` with an unknown key.
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":"x"},"nope":1}}"#,
-            // Typed optionals.
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":"x"},"args":"x"}}"#,
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":"x"},"workspaceFolder":1}}"#,
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":"x"},"restartOnCrash":"y"}}"#,
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":"x"},"maxRestarts":1.5}}"#,
-            r#""name":"p","lspServers":{"demo":{"command":"srv","extensionToLanguage":{".x":"x"},"startupTimeout":5000.5}}"#,
-            // A server that is not an object at all.
-            r#""name":"p","lspServers":{"demo":true}"#,
-        ] {
-            let error = manifest_error(body);
-            assert!(
-                error.contains("lspServers: Invalid input"),
-                "{body}: {error}"
-            );
-        }
-    }
-
-    /// The per-server checks hide behind the union's collapse for hard
-    /// failures, so pin them at the function that decides the rejection. Names
-    /// and messages are zod's; only the wrapper differs.
-    #[test]
-    fn inline_lsp_server_record_reports_each_strict_rule() {
-        let path = ["lspServers".to_owned(), "demo".to_owned()];
-        let issues = validate_lsp_server_config(
-            &path,
-            &serde_json::json!({
-                "command": "a b",
-                "extensionToLanguage": {".x": "x"},
-                "transport": "pipe",
-                "nope": 1,
-            }),
-        );
-        let rendered: Vec<String> = issues
-            .iter()
-            .map(|issue| format!("{}: {}", issue.path.join("."), issue.message))
-            .collect();
-        assert!(
-            rendered.contains(
-                &"lspServers.demo.command: Command should not contain spaces. Use args array for arguments."
-                    .to_owned()
-            ),
-            "{rendered:?}"
-        );
-        assert!(
-            rendered.contains(
-                &"lspServers.demo.transport: Invalid option: expected one of \"stdio\"|\"socket\""
-                    .to_owned()
-            ),
-            "{rendered:?}"
-        );
-        assert!(
-            rendered.contains(&"lspServers.demo: Unrecognized key: \"nope\"".to_owned()),
-            "{rendered:?}"
-        );
-
-        let issues = validate_lsp_server_config(&path, &serde_json::json!({}));
-        let rendered: Vec<String> = issues
-            .iter()
-            .map(|issue| format!("{}: {}", issue.path.join("."), issue.message))
-            .collect();
-        assert_eq!(
-            rendered,
-            [
-                "lspServers.demo.command: Invalid input: expected string, received undefined",
-                "lspServers.demo.extensionToLanguage: Invalid input: expected record, received undefined",
-            ],
-            "the two required fields, in schema order"
-        );
-    }
-
-    /// The schema's space rule is applied to the RAW command: a `/`-prefixed
-    /// path is exempt, and expansion happens later
-    /// (`schemas.ts:713-725`).
-    #[test]
-    fn inline_lsp_command_space_rule_skips_absolute_paths() {
-        let path = ["lspServers".to_owned(), "demo".to_owned()];
-        for (command, rejected) in [("a b", true), ("/usr/local/bin/a b", false), ("srv", false)] {
-            let issues = validate_lsp_server_config(
-                &path,
-                &serde_json::json!({
-                    "command": command,
-                    "extensionToLanguage": {".x": "x"},
-                }),
-            );
-            assert_eq!(
-                !issues.is_empty(),
-                rejected,
-                "{command}: {:?}",
-                issues.iter().map(|i| i.message.clone()).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    /// One case per field of `LspServerConfigSchema`, with zod's message. The
-    /// two `unknown` fields (`initializationOptions`, `settings`) accept any
-    /// value and are asserted to stay silent.
-    #[test]
-    fn inline_lsp_server_every_field_is_checked() {
-        let path = ["lspServers".to_owned(), "demo".to_owned()];
-        let base = serde_json::json!({
-            "command": "srv",
-            "extensionToLanguage": {".x": "x"},
-        });
-        let with = |key: &str, value: serde_json::Value| {
-            let mut object = base.as_object().unwrap().clone();
-            object.insert(key.to_owned(), value);
-            serde_json::Value::Object(object)
-        };
-        for (value, expected) in [
-            (
-                with("args", serde_json::json!(7)),
-                "lspServers.demo.args: Invalid input: expected array, received number",
-            ),
-            (
-                with("args", serde_json::json!(["ok", 1])),
-                "lspServers.demo.args.1: Invalid input: expected string, received number",
-            ),
-            (
-                with(
-                    "extensionToLanguage",
-                    serde_json::json!({"ts": "typescript"}),
-                ),
-                "lspServers.demo.extensionToLanguage.ts: Invalid key in record",
-            ),
-            (
-                with("env", serde_json::json!({"A": 1})),
-                "lspServers.demo.env.A: Invalid input: expected string, received number",
-            ),
-            (
-                with("workspaceFolder", serde_json::json!(1)),
-                "lspServers.demo.workspaceFolder: Invalid input: expected string, received number",
-            ),
-            (
-                with("startupTimeout", serde_json::json!(0)),
-                "lspServers.demo.startupTimeout: Too small: expected number to be >0",
-            ),
-            (
-                with("shutdownTimeout", serde_json::json!(-1)),
-                "lspServers.demo.shutdownTimeout: Too small: expected number to be >0",
-            ),
-            (
-                with("restartOnCrash", serde_json::json!("y")),
-                "lspServers.demo.restartOnCrash: Invalid input: expected boolean, received string",
-            ),
-            (
-                with("maxRestarts", serde_json::json!(-1)),
-                "lspServers.demo.maxRestarts: Too small: expected number to be >=0",
-            ),
-            (
-                with("maxRestarts", serde_json::json!(1.5)),
-                "lspServers.demo.maxRestarts: Invalid input: expected int, received number",
-            ),
-            (
-                with("transport", serde_json::json!("pipe")),
-                "lspServers.demo.transport: Invalid option: expected one of \"stdio\"|\"socket\"",
-            ),
-        ] {
-            let rendered: Vec<String> = validate_lsp_server_config(&path, &value)
-                .iter()
-                .map(|issue| format!("{}: {}", issue.path.join("."), issue.message))
-                .collect();
-            assert!(
-                rendered.iter().any(|issue| issue.as_str() == expected),
-                "{value}: {rendered:?}"
-            );
-        }
-        for free_form in ["initializationOptions", "settings"] {
-            let value = with(free_form, serde_json::json!({"anything": [1, true]}));
-            assert!(
-                validate_lsp_server_config(&path, &value).is_empty(),
-                "{free_form} is z.unknown()"
-            );
-        }
-        // `transport` defaults to `stdio`, so its absence is not an issue.
-        assert!(validate_lsp_server_config(&path, &base).is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // W7: zod-equivalent manifest validation (`PluginManifestSchema`)
-    // -----------------------------------------------------------------------
-
-    /// Loads `{body}` as `plugin.json` and returns the error text, asserting it
-    /// is a *schema* failure rather than a read/JSON failure.
-    fn manifest_error(body: &str) -> String {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join(".claude-plugin")).unwrap();
-        fs::write(
-            root.path().join(".claude-plugin/plugin.json"),
-            format!("{{{body}}}"),
-        )
-        .unwrap();
-        let error = load(root.path()).unwrap_err().to_string();
-        assert!(
-            error.contains("has an invalid manifest file at"),
-            "not a schema failure for {body}: {error}"
-        );
-        assert!(
-            error.contains(".\n\nValidation errors: "),
-            "legacy's error envelope is missing: {error}"
-        );
-        error
-    }
-
-    /// `PluginAuthorSchema` (`schemas.ts:251-266`) is a plain `z.object`, so
-    /// legacy's parsed `author` carries only `name`/`email`/`url`; extra keys an
-    /// author writes are silently dropped, exactly like unknown top-level
-    /// manifest keys. Probe under bun against the real schema:
-    /// `PluginAuthorSchema().safeParse({name:'Tester',email:'t@example.com',
-    /// url:'https://e.x','x-extra':1,twitter:'@t'}).data` is
-    /// `{name:'Tester',email:'t@example.com',url:'https://e.x'}`.
-    #[test]
-    fn author_is_parsed_with_the_known_fields_only() {
-        let (_root, descriptor) = load_manifest_with(
-            r#""name":"p","author":{"name":"Tester","email":"t@example.com","url":"https://example.com","x-extra":1,"twitter":"@tester"}"#,
-        );
-        assert_eq!(
-            descriptor.author,
-            Some(serde_json::json!({
-                "name": "Tester",
-                "email": "t@example.com",
-                "url": "https://example.com",
-            })),
-            "unknown author keys must be stripped, not passed through"
-        );
-        // Optional members stay absent; legacy does not synthesize them.
-        let (_root, descriptor) =
-            load_manifest_with(r#""name":"p","author":{"name":"Tester","twitter":"@t"}"#);
-        assert_eq!(
-            descriptor.author,
-            Some(serde_json::json!({"name": "Tester"}))
-        );
-        // No author at all stays `None` (the schema field is optional).
-        let (_root, descriptor) = load_manifest_with(r#""name":"p""#);
-        assert_eq!(descriptor.author, None);
-    }
-
-    #[test]
-    fn manifest_required_fields_and_types_report_the_legacy_paths() {
-        for (body, expected) in [
-            (
-                "",
-                "name: Invalid input: expected string, received undefined",
-            ),
-            (
-                r#""name":1"#,
-                "name: Invalid input: expected string, received number",
-            ),
-            (
-                r#""name":"p","author":{}"#,
-                "author.name: Invalid input: expected string, received undefined",
-            ),
-            (
-                r#""name":"p","author":{"name":""}"#,
-                "author.name: Author name cannot be empty",
-            ),
-            (
-                r#""name":"p","author":{"name":"n","email":1}"#,
-                "author.email: Invalid input: expected string, received number",
-            ),
-            (
-                r#""name":"p","channels":[{}]"#,
-                "channels.0.server: Invalid input: expected string, received undefined",
-            ),
-            (
-                r#""name":"p","channels":[{"server":"s","displayName":1}]"#,
-                "channels.0.displayName: Invalid input: expected string, received number",
-            ),
-            (
-                r#""name":"p","userConfig":{"k":{"type":"string"}}"#,
-                "userConfig.k.title: Invalid input: expected string, received undefined",
-            ),
-            (
-                r#""name":"p","settings":"x""#,
-                "settings: Invalid input: expected record, received string",
-            ),
-            (
-                r#""name":"p","keywords":[1]"#,
-                "keywords.0: Invalid input: expected string, received number",
-            ),
-            (
-                r#""name":"p","version":1"#,
-                "version: Invalid input: expected string, received number",
-            ),
-        ] {
-            let error = manifest_error(body);
-            assert!(error.contains(expected), "{body}\n{error}");
-        }
-
-        // The whole document, not just a field, is typed by `z.object`.
-        assert_eq!(
-            validate_manifest_value(&serde_json::json!([]))[0].render(),
-            "Invalid input: expected object, received array"
-        );
-    }
-
-    #[test]
-    fn manifest_name_and_homepage_follow_the_legacy_refinements() {
-        let error = manifest_error(r#""name":"my plugin""#);
-        assert!(
-            error.contains(
-                "name: Plugin name cannot contain spaces. Use kebab-case (e.g., \"my-plugin\")"
-            ),
-            "{error}"
-        );
-        let error = manifest_error(r#""name":"""#);
-        assert!(
-            error.contains("name: Plugin name cannot be empty"),
-            "{error}"
-        );
-        let error = manifest_error(r#""name":"p","homepage":"not-a-url""#);
-        assert!(error.contains("homepage: Invalid URL"), "{error}");
-
-        // Legacy rejects only spaces — characters the *identifier* charset
-        // rejects still load, which is why the manifest rule is separate.
-        let (_root, descriptor) = load_manifest_with(r#""name":"scope:plugin""#);
-        assert_eq!(descriptor.name, "scope:plugin");
-        // A URL scheme without a host is what `URL.canParse` refuses.
-        assert!(
-            validate_manifest_value(&serde_json::json!({
-                "name": "p",
-                "homepage": "https://"
-            }))
-            .iter()
-            .any(|issue| issue.render() == "homepage: Invalid URL")
-        );
-    }
-
-    #[test]
-    fn manifest_enums_and_positive_numbers_are_rejected() {
-        let error = manifest_error(
-            r#""name":"p","userConfig":{"k":{"type":"float","title":"t","description":"d"}}"#,
-        );
-        assert!(
-            error.contains(
-                "userConfig.k.type: Invalid option: expected one of \"string\"|\"number\"|\"boolean\"|\"directory\"|\"file\""
-            ),
-            "{error}"
-        );
-
-        // Inside a union a bad enum aborts its branch, so the union reports
-        // `Invalid input`; a check failure in the surviving branch keeps its path.
-        let error = manifest_error(
-            r#""name":"p","hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"c","shell":"zsh"}]}]}"#,
-        );
-        assert!(error.contains("hooks: Invalid input"), "{error}");
-        let error = manifest_error(
-            r#""name":"p","hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"c","timeout":0}]}]}"#,
-        );
-        assert!(
-            error.contains(
-                "hooks.PreToolUse.0.hooks.0.timeout: Too small: expected number to be >0"
-            ),
-            "{error}"
-        );
-        let error = manifest_error(
-            r#""name":"p","mcpServers":{"a":{"type":"http","url":"u","oauth":{"callbackPort":0}}}"#,
-        );
-        assert!(
-            error.contains("mcpServers.a.oauth.callbackPort: Too small: expected number to be >0"),
-            "{error}"
-        );
-        let error = manifest_error(
-            r#""name":"p","mcpServers":{"a":{"type":"http","url":"u","oauth":{"authServerMetadataUrl":"http://x"}}}"#,
-        );
-        assert!(
-            error.contains("authServerMetadataUrl must use https://"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn manifest_unknown_keys_are_stripped_where_legacy_strips_them() {
-        // Top-level `z.object`: unknown keys are stripped, and `permissions`
-        // stays display-only.
-        let (_root, descriptor) =
-            load_manifest_with(r#""name":"p","stray":1,"permissions":["read"]"#);
-        assert_eq!(descriptor.name, "p");
-
-        // `channels` entries are `strictObject`.
-        let error = manifest_error(r#""name":"p","channels":[{"server":"s","zz":1}]"#);
-        assert!(
-            error.contains("channels.0: Unrecognized key: \"zz\""),
-            "{error}"
-        );
-        let error = manifest_error(r#""name":"p","channels":[{"server":"s","a":1,"b":2}]"#);
-        assert!(
-            error.contains("channels.0: Unrecognized keys: \"a\", \"b\""),
-            "{error}"
-        );
-
-        // `userConfig` options are `strictObject` too.
-        let error = manifest_error(
-            r#""name":"p","userConfig":{"k":{"type":"string","title":"t","description":"d","nope":1}}"#,
-        );
-        assert!(
-            error.contains("userConfig.k: Unrecognized key: \"nope\""),
-            "{error}"
-        );
-
-        // An MCP server config is a plain `z.object`: its unknown keys vanish.
-        let (_root, descriptor) =
-            load_manifest_with(r#""name":"p","mcpServers":{"a":{"command":"x","zz":1}}"#);
-        assert!(descriptor.components.iter().any(|c| c.kind == "mcp"));
-    }
-
-    #[test]
-    fn manifest_hook_events_and_commands_match_hooks_schema() {
-        // Any hard failure inside the union collapses to `Invalid input` at the
-        // field, exactly like zod's `invalid_union`.
-        for body in [
-            r#""name":"p","hooks":{"NotAnEvent":[]}"#,
-            r#""name":"p","hooks":{"PreToolUse":[{"matcher":1,"hooks":[]}]}"#,
-            r#""name":"p","hooks":{"PreToolUse":[{"hooks":[{"type":"command"}]}]}"#,
-            r#""name":"p","hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"c","shell":"zsh"}]}]}"#,
-        ] {
-            let error = manifest_error(body);
-            assert!(error.contains("hooks: Invalid input"), "{body}\n{error}");
-        }
-        // A lone soft failing branch keeps its own path.
-        let error = manifest_error(
-            r#""name":"p","hooks":{"PreToolUse":[{"hooks":[{"type":"http","url":"nope"}]}]}"#,
-        );
-        assert!(
-            error.contains("hooks.PreToolUse.0.hooks.0.url: Invalid URL"),
-            "{error}"
-        );
-
-        let (_root, descriptor) = load_manifest_with(
-            r#""name":"p","hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"echo hi","timeout":2}]},{"hooks":[{"type":"prompt","prompt":"verify"}]}]}"#,
-        );
-        assert!(descriptor.components.iter().any(|c| c.kind == "hooks"));
-    }
-
-    #[test]
-    fn manifest_command_metadata_keeps_the_source_or_content_refine() {
-        let error = manifest_error(r#""name":"p","commands":{"a":{}}"#);
-        assert!(
-            error.contains(
-                "commands.a: Command must have either \"source\" (file path) or \"content\" (inline markdown), but not both"
-            ),
-            "{error}"
-        );
-        // The refine tests truthiness, not presence: a lone empty `content` is
-        // falsy, so it fails exactly like an absent one.
-        let error = manifest_error(r#""name":"p","commands":{"a":{"content":""}}"#);
-        assert!(
-            error.contains("commands.a: Command must have either"),
-            "{error}"
-        );
-        // …and an empty `content` beside a truthy `source` is accepted.
-        let (_root, descriptor) =
-            load_manifest_with(r#""name":"p","commands":{"a":{"source":"./a.md","content":""}}"#);
-        assert!(descriptor.components.iter().any(|c| c.kind == "commands"));
-    }
-
-    #[test]
-    fn manifest_dependencies_follow_dependency_ref_schema() {
-        let error = manifest_error(r#""name":"p","dependencies":["@bad"]"#);
-        assert!(error.contains("dependencies.0: Invalid input"), "{error}");
-        let error = manifest_error(r#""name":"p","dependencies":[{"marketplace":"m"}]"#);
-        assert!(error.contains("dependencies.0: Invalid input"), "{error}");
-        let error = manifest_error(r#""name":"p","dependencies":"dep""#);
-        assert!(
-            error.contains("dependencies: Invalid input: expected array, received string"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn strict_validation_flags_unknown_top_level_keys_for_plugin_validate() {
-        let value = serde_json::json!({"name": "p", "stray": 1, "permissions": ["read"]});
-        assert!(validate_manifest_value(&value).is_empty());
-        let issues = validate_manifest_value_strict(&value);
-        assert_eq!(issues.len(), 1, "{issues:?}");
-        assert_eq!(
-            issues[0].render(),
-            "Unrecognized keys: \"stray\", \"permissions\""
-        );
-    }
-
-    #[test]
-    fn a_full_manifest_parses_with_legacy_defaults_applied() {
-        let body = r#"
-            "name":"everything","version":"1.2.3","description":"Everything",
-            "author":{"name":"Tester","email":"t@example.com","url":"https://example.com"},
-            "homepage":"https://example.com/plugin","repository":"https://example.com/repo",
-            "license":"MIT","keywords":["a","b"],
-            "dependencies":["dep","other@tools@^2.0",{"name":"solo","marketplace":"tools"}],
-            "hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"echo hi"}]}]},
-            "commands":{"./about":{"source":"./about.md","description":"About"}},
-            "agents":["./agents/reviewer.md"],"skills":["./skills/audit"],
-            "outputStyles":["./styles"],
-            "mcpServers":{"local":{"command":"run"},"remote":{"type":"http","url":"https://example.test/mcp"}},
-            "lspServers":{"demo":{"command":"ts-ls","extensionToLanguage":{".ts":"typescript"}}},
-            "settings":{"agent":"everything-agent"},
-            "userConfig":{"TOKEN":{"type":"string","title":"Token","description":"token","required":true,"default":"x"}}
-        "#;
-        let (_root, descriptor) =
-            load_manifest_with_paths(body, &["agents/reviewer.md", "skills/audit/", "styles/"]);
-
-        assert_eq!(descriptor.name, "everything");
-        assert_eq!(descriptor.version.as_deref(), Some("1.2.3"));
-        assert_eq!(
-            descriptor.metadata.homepage.as_deref(),
-            Some("https://example.com/plugin")
-        );
-        assert_eq!(descriptor.metadata.keywords, ["a", "b"]);
-        assert_eq!(
-            descriptor
-                .author
-                .as_ref()
-                .and_then(|author| author.get("name"))
-                .and_then(Value::as_str),
-            Some("Tester")
-        );
-        // `DependencyRefSchema`'s transform: `@^range` stripped, object form
-        // folded to `name@marketplace`.
-        assert_eq!(
-            descriptor
-                .dependencies
-                .iter()
-                .map(|dependency| dependency.name.as_str())
-                .collect::<Vec<_>>(),
-            ["dep", "other@tools", "solo@tools"]
-        );
-        assert_eq!(
-            descriptor.settings,
-            Some(serde_json::json!({"agent": "everything-agent"}))
-        );
-        assert_eq!(
-            descriptor
-                .user_config
-                .as_ref()
-                .and_then(|config| config.get("TOKEN")),
-            Some(&serde_json::json!({
-                "type": "string",
-                "title": "Token",
-                "description": "token",
-                "required": true,
-                "default": "x",
-            }))
-        );
-
-        let kinds = descriptor
-            .components
-            .iter()
-            .map(|component| component.kind.as_str())
-            .collect::<BTreeSet<_>>();
-        for kind in [
-            "commands",
-            "agents",
-            "skills",
-            "outputStyles",
-            "hooks",
-            "mcp",
-            "lsp",
-        ] {
-            assert!(kinds.contains(kind), "missing {kind}: {kinds:?}");
-        }
-
-        // `McpStdioServerConfigSchema.args` defaults to `[]`.
-        let servers = load_plugin_mcp_servers(&descriptor).unwrap();
-        let local = servers
-            .iter()
-            .find_map(|entry| match entry {
-                crate::mcp::McpServerEntry::Stdio(config) if config.name.ends_with(":local") => {
-                    Some(config)
-                }
-                _ => None,
-            })
-            .expect("stdio server parsed");
-        assert!(local.transport.args.is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // R1166: parseMarketplaceInput
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn marketplace_input_parses_git_ssh_before_urls() {
-        for (input, url, reference) in [
-            (
-                "git@github.com:owner/repo.git",
-                "git@github.com:owner/repo.git",
-                None,
-            ),
-            (
-                "org-123456@github.com:owner/repo.git#v2",
-                "org-123456@github.com:owner/repo.git",
-                Some("v2"),
-            ),
-            (
-                "deploy@gitlab.com:group/project.git#main",
-                "deploy@gitlab.com:group/project.git",
-                Some("main"),
-            ),
-            (
-                "user@192.168.10.123:path/to/repo",
-                "user@192.168.10.123:path/to/repo",
-                None,
-            ),
-        ] {
-            assert_eq!(
-                parse_marketplace_input(input),
-                Some(MarketplaceInput::Source(MarketplaceSourceInput::Git {
-                    url: url.to_owned(),
-                    git_ref: reference.map(str::to_owned),
-                })),
-                "{input}"
-            );
-        }
-        // A URL is never mistaken for the SSH shape (its first `:` has no `@`).
-        assert!(matches!(
-            parse_marketplace_input("https://example.com/marketplace.json"),
-            Some(MarketplaceInput::Source(MarketplaceSourceInput::Url { .. }))
-        ));
-    }
-
-    #[test]
-    fn marketplace_input_urls_route_clone_forms_to_git() {
-        // Explicit .git and Azure DevOps `/_git/` clone (`:77-89`). The ref is
-        // kept on the git arm.
-        for (input, url, reference) in [
-            (
-                "https://github.com/owner/repo.git#v1",
-                "https://github.com/owner/repo.git",
-                Some("v1"),
-            ),
-            (
-                "https://dev.azure.com/org/proj/_git/repo",
-                "https://dev.azure.com/org/proj/_git/repo",
-                None,
-            ),
-            (
-                "https://github.com/owner/repo/tree/main#dev",
-                "https://github.com/owner/repo/tree/main.git",
-                Some("dev"),
-            ),
-        ] {
-            assert_eq!(
-                parse_marketplace_input(input),
-                Some(MarketplaceInput::Source(MarketplaceSourceInput::Git {
-                    url: url.to_owned(),
-                    git_ref: reference.map(str::to_owned),
-                })),
-                "{input}"
-            );
-        }
-        // A non-git HTTP source is fetched as JSON; the fragment is dropped.
-        assert_eq!(
-            parse_marketplace_input("https://example.com/marketplace.json#ignored"),
-            Some(MarketplaceInput::Source(MarketplaceSourceInput::Url {
-                url: "https://example.com/marketplace.json".to_owned(),
-            }))
-        );
-        // Lookalike hosts stay URLs.
-        assert_eq!(
-            parse_marketplace_input("https://github.com.evil.test/owner/repo"),
-            Some(MarketplaceInput::Source(MarketplaceSourceInput::Url {
-                url: "https://github.com.evil.test/owner/repo".to_owned(),
-            }))
-        );
-    }
-
-    #[test]
-    fn marketplace_input_handles_github_shorthand_and_null_forms() {
-        assert_eq!(
-            parse_marketplace_input("owner/repo"),
-            Some(MarketplaceInput::Source(MarketplaceSourceInput::Github {
-                repo: "owner/repo".to_owned(),
-                git_ref: None,
-            }))
-        );
-        for (input, repo, reference) in [
-            ("owner/repo#v1", "owner/repo", Some("v1")),
-            ("owner/repo@v1", "owner/repo", Some("v1")),
-            ("owner/repo#feature/x", "owner/repo", Some("feature/x")),
-        ] {
-            assert_eq!(
-                parse_marketplace_input(input),
-                Some(MarketplaceInput::Source(MarketplaceSourceInput::Github {
-                    repo: repo.to_owned(),
-                    git_ref: reference.map(str::to_owned),
-                })),
-                "{input}"
-            );
-        }
-        // `null` cases: no slash, leading @, and colon-bearing non-URLs.
-        assert_eq!(parse_marketplace_input("just-a-name"), None);
-        assert_eq!(parse_marketplace_input("@scope/pkg"), None);
-        assert_eq!(parse_marketplace_input("npm:package"), None);
-        // A trailing separator is not a ref (the `(.+)` group needs a char).
-        assert_eq!(
-            parse_marketplace_input("owner/repo#"),
-            Some(MarketplaceInput::Source(MarketplaceSourceInput::Github {
-                repo: "owner/repo#".to_owned(),
-                git_ref: None,
-            }))
-        );
-    }
-
-    #[test]
-    fn marketplace_input_stats_local_paths_like_the_legacy_resolver() {
-        let root = tempfile::tempdir().unwrap();
-        let marketplace = root.path().join("marketplace.json");
-        fs::write(&marketplace, "{}").unwrap();
-        let directory = root.path().join("plugins");
-        fs::create_dir_all(&directory).unwrap();
-        let text = root.path().join("notes.txt");
-        fs::write(&text, "nope").unwrap();
-
-        assert_eq!(
-            parse_marketplace_input(&marketplace.to_string_lossy()),
-            Some(MarketplaceInput::Source(MarketplaceSourceInput::File {
-                path: resolve_lexical(&marketplace),
-            }))
-        );
-        assert_eq!(
-            parse_marketplace_input(&directory.to_string_lossy()),
-            Some(MarketplaceInput::Source(
-                MarketplaceSourceInput::Directory {
-                    path: resolve_lexical(&directory),
-                }
-            ))
-        );
-        let error = parse_marketplace_input(&text.to_string_lossy()).unwrap();
-        let MarketplaceInput::Error(message) = error else {
-            panic!("a non-JSON file is an error result: {error:?}");
-        };
-        assert!(message.contains("must point to a .json file"), "{message}");
-
-        let missing = root.path().join("missing");
-        let error = parse_marketplace_input(&missing.to_string_lossy()).unwrap();
-        let MarketplaceInput::Error(message) = error else {
-            panic!("a missing path is an error result: {error:?}");
-        };
-        assert!(message.starts_with("Path does not exist: "), "{message}");
-
-        // Windows-only local spellings are recognized (this port is win32-only).
-        assert!(matches!(
-            parse_marketplace_input(".\\relative-dir"),
-            Some(MarketplaceInput::Error(_)) | Some(MarketplaceInput::Source(_))
-        ));
-    }
-
-    // -----------------------------------------------------------------------
-    // R1167: pluginVersioning path helpers
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn version_path_helpers_match_the_legacy_string_rule() {
-        assert_eq!(
-            get_version_from_path(Path::new("/home/u/.doge/plugins/cache/tools/demo/1.2.3")),
-            Some("1.2.3".to_owned())
-        );
-        assert_eq!(
-            get_version_from_path(Path::new("/x/plugins/cache/m/p//2.0.0/")),
-            Some("2.0.0".to_owned()),
-            "empty string components are filtered"
-        );
-        assert_eq!(
-            get_version_from_path(Path::new("/x/plugins/other/cache/m/p/1.0.0")),
-            None,
-            "`cache` must follow `plugins` directly"
-        );
-        assert_eq!(
-            get_version_from_path(Path::new("/x/plugins/cache/m/p")),
-            None,
-            "a version needs three components after cache"
-        );
-        assert_eq!(
-            get_version_from_path(Path::new("/x/plugins/cache/m/p/")),
-            None
-        );
-        assert!(is_versioned_path(Path::new("/x/plugins/cache/m/p/3.0.0")));
-        assert!(!is_versioned_path(Path::new("/x/plugins/cache/m/p")));
-        // Verbatim `split('/')`: backslash spellings find no `plugins/cache`
-        // pair, exactly as the TypeScript returns null on Windows.
-        assert_eq!(
-            get_version_from_path(Path::new(r"C:\Users\u\.doge\plugins\cache\m\p\1.0.0")),
-            None
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // R1168: MCPB bundle CRC-32 verification
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn crc32_matches_the_standard_vector() {
-        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
-        assert_eq!(crc32_ieee(b""), 0);
-        assert_eq!(fixture_crc32(b"123456789"), crc32_ieee(b"123456789"));
-    }
-
-    #[test]
-    fn mcpb_bundle_rejects_a_payload_with_a_bad_crc() {
-        let manifest = mcpb_manifest("crc", r#"{"command":"node","args":["server.js"]}"#, "");
-        let mut archive = zip_bundle(&[("manifest.json", manifest.clone().into_bytes(), false)]);
-        // Stored entry: flipping one payload byte keeps decodable length and
-        // JSON shape, so only the CRC check can catch the corruption.
-        let start = archive
-            .windows(manifest.len())
-            .position(|window| window == manifest.as_bytes())
-            .expect("stored manifest payload");
-        archive[start] ^= 0x01;
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("bundle.mcpb"), &archive).unwrap();
-        let error = load_mcpb_bundle(root.path(), "bundle.mcpb", None)
-            .expect_err("a corrupted payload must fail");
-        assert!(
-            error.to_string().contains("CRC-32"),
-            "expected a CRC-32 failure, got: {error}"
-        );
-
-        // And the intact bundle still loads: the fixture writer now emits the
-        // real checksum, so this is the matching positive control.
-        let archive = zip_bundle(&[("manifest.json", manifest.into_bytes(), false)]);
-        fs::write(root.path().join("bundle.mcpb"), &archive).unwrap();
-        assert!(load_mcpb_bundle(root.path(), "bundle.mcpb", None).is_ok());
-    }
-
-    // -----------------------------------------------------------------------
-    // R1169: a missing manifest hook path is skipped, not fatal
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn missing_manifest_hook_paths_are_skipped_not_fatal() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join(".claude-plugin")).unwrap();
-        fs::create_dir_all(root.path().join("hooks")).unwrap();
-        fs::write(
-            root.path().join(".claude-plugin/plugin.json"),
-            r#"{"name":"stale","hooks":["./hooks/missing.json","./hooks/extra.json"]}"#,
-        )
-        .unwrap();
-        fs::write(
-            root.path().join("hooks/extra.json"),
-            r#"{"PreToolUse":[{"hooks":[{"type":"command","command":"echo present"}]}]}"#,
-        )
-        .unwrap();
-        let plugin = load(root.path()).unwrap();
-        let hooks = load_plugin_hooks(&plugin).expect("a stale path is not a load failure");
-        assert_eq!(
-            hooks
-                .commands_for(crate::hooks::HookEvent::PreToolUse)
-                .len(),
-            1,
-            "the present file still contributes"
-        );
-
-        // The single-string form takes the same rule.
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join(".claude-plugin")).unwrap();
-        fs::write(
-            root.path().join(".claude-plugin/plugin.json"),
-            r#"{"name":"stale2","hooks":"./hooks/missing.json"}"#,
-        )
-        .unwrap();
-        let plugin = load(root.path()).unwrap();
-        let hooks = load_plugin_hooks(&plugin).expect("a missing sole source is skipped");
-        assert!(
-            hooks
-                .commands_for(crate::hooks::HookEvent::PreToolUse)
-                .is_empty()
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // R1170: policy and delisting entry points
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn policy_helpers_match_managed_settings_rules() {
-        let policy = serde_json::json!({
-            "enabledPlugins": {
-                "blocked@tools": false,
-                "allowed@tools": true,
-                "bare": false,
-                "array@tools": ["owner/repo"],
-                "numeric@tools": 0
-            }
-        });
-        assert!(is_plugin_blocked_by_policy(Some(&policy), "blocked@tools"));
-        // `=== false` only: the policy check does not require an `@`.
-        assert!(is_plugin_blocked_by_policy(Some(&policy), "bare"));
-        assert!(!is_plugin_blocked_by_policy(Some(&policy), "allowed@tools"));
-        assert!(!is_plugin_blocked_by_policy(Some(&policy), "array@tools"));
-        assert!(!is_plugin_blocked_by_policy(Some(&policy), "numeric@tools"));
-        assert!(!is_plugin_blocked_by_policy(Some(&policy), "missing@tools"));
-        assert!(!is_plugin_blocked_by_policy(None, "blocked@tools"));
-
-        // getManagedPluginNames: boolean entries with `@` only, names not ids.
-        assert_eq!(
-            managed_plugin_names(Some(&policy)),
-            Some(BTreeSet::from(["allowed".to_owned(), "blocked".to_owned()]))
-        );
-        assert_eq!(managed_plugin_names(None), None);
-        assert_eq!(
-            managed_plugin_names(Some(&serde_json::json!({"enabledPlugins": {}}))),
-            None
-        );
-        assert_eq!(
-            managed_plugin_names(Some(&serde_json::json!({"enabledPlugins": {
-                "no-at": true
-            }}))),
-            None
-        );
-    }
-
-    #[test]
-    fn delisted_detection_names_only_absent_marketplace_members() {
-        let manifest = MarketplaceManifest {
-            name: "tools".to_owned(),
-            owner: None,
-            plugins: vec![MarketplacePlugin {
-                name: "kept".to_owned(),
-                source: Value::String("./kept".to_owned()),
-                description: None,
-                version: None,
-                category: None,
-                tags: Vec::new(),
-                strict: false,
-                dependencies: Vec::new(),
-            }],
-            force_remove_deleted_plugins: true,
-            plugin_root: None,
-            description: None,
-            allow_cross_marketplace_dependencies_on: Vec::new(),
-            root: PathBuf::from("."),
-            manifest_path: PathBuf::from("marketplace.json"),
-        };
-        let installed = InstalledPlugins {
-            plugins: BTreeMap::from([
-                ("kept@tools".to_owned(), Vec::new()),
-                ("gone@tools".to_owned(), Vec::new()),
-                ("kept@other".to_owned(), Vec::new()),
-                ("other@other".to_owned(), Vec::new()),
-            ]),
-        };
-        assert_eq!(
-            detect_delisted_plugins(&installed, &manifest, "tools"),
-            vec!["gone@tools".to_owned()]
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // R1171: git availability memo
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn git_availability_is_memoized_and_can_be_forced_unavailable() {
-        clear_git_availability_cache();
-        let probed = command_on_path("git");
-        assert_eq!(check_git_available(), probed, "first call probes PATH");
-        // A process-visible `git` on PATH makes the positive arm meaningful;
-        // the negative arm is forced and must win over the probe.
-        mark_git_unavailable();
-        assert!(!check_git_available(), "markGitUnavailable short-circuits");
-        clear_git_availability_cache();
-        assert_eq!(
-            check_git_available(),
-            probed,
-            "clearing re-probes instead of keeping the forced value"
-        );
-        clear_git_availability_cache();
-    }
-
-    // -----------------------------------------------------------------------
-    // R1172: lspRecommendation inline extraction
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn lsp_recommendation_reads_only_inline_server_records() {
-        let inline = serde_json::json!({
-            "typescript": {
-                "command": "typescript-language-server",
-                "extensionToLanguage": {".TS": "typescript", ".tsx": "typescriptreact"}
-            }
-        });
-        let info = extract_lsp_info_from_manifest(Some(&inline)).expect("inline record");
-        assert_eq!(info.command, "typescript-language-server");
-        assert_eq!(
-            info.extensions,
-            BTreeSet::from([".ts".to_owned(), ".tsx".to_owned()]),
-            "extensions are lowercased"
-        );
-
-        // Separate `.lsp.json` paths are not readable before install.
-        assert_eq!(
-            extract_lsp_info_from_manifest(Some(&serde_json::json!("./.lsp.json"))),
-            None
-        );
-        // Array form: string entries skipped, first usable object wins.
-        let array = serde_json::json!([
-            "./.lsp.json",
-            {"first": {"command": "first-cmd", "extensionToLanguage": {".a": "a"}}},
-            {"second": {"command": "second-cmd", "extensionToLanguage": {".b": "b"}}}
-        ]);
-        let info = extract_lsp_info_from_manifest(Some(&array)).expect("array record");
-        assert_eq!(info.command, "first-cmd");
-        assert_eq!(info.extensions, BTreeSet::from([".a".to_owned()]));
-
-        // Both halves are required.
-        assert_eq!(
-            extract_lsp_info_from_manifest(Some(&serde_json::json!({
-                "a": {"command": "c"}
-            }))),
-            None
-        );
-        assert_eq!(
-            extract_lsp_info_from_manifest(Some(&serde_json::json!({
-                "a": {"extensionToLanguage": {".x": "x"}}
-            }))),
-            None
-        );
-        assert_eq!(extract_lsp_info_from_manifest(None), None);
-    }
-
-    // -----------------------------------------------------------------------
-    // R1171: fetchTelemetry / performStartupChecks / headless install
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn plugin_fetch_telemetry_buckets_hosts_and_classifies_errors() {
-        assert_eq!(
-            plugin_fetch_host("https://github.com/anthropics/claude-plugins-official"),
-            "github.com"
-        );
-        assert_eq!(
-            plugin_fetch_host("https://GitLab.com/owner/repo"),
-            "gitlab.com",
-            "hosts are compared lowercased"
-        );
-        assert_eq!(
-            plugin_fetch_host("git@github.com:anthropics/claude-plugins-official.git"),
-            "github.com",
-            "scp-style specs take the host before the colon"
-        );
-        assert_eq!(
-            plugin_fetch_host("ssh://git@github.com/owner/repo"),
-            "github.com",
-            "userinfo and scheme do not leak into the bucket"
-        );
-        assert_eq!(
-            plugin_fetch_host("https://git.mycorp.internal/owner/repo"),
-            "other",
-            "a parseable private host is not reported by name"
-        );
-        assert_eq!(plugin_fetch_host("./plugins/demo"), "unknown");
-        assert_eq!(plugin_fetch_host(""), "unknown");
-        assert_eq!(
-            plugin_fetch_host("file:///tmp/demo"),
-            "other",
-            "file URL has an empty hostname, which is not allowlisted"
-        );
-
-        assert!(plugin_fetch_is_official_repo(
-            "https://github.com/anthropics/claude-plugins-official"
-        ));
-        assert!(plugin_fetch_is_official_repo(
-            "git@github.com:anthropics/claude-plugins-official.git"
-        ));
-        assert!(!plugin_fetch_is_official_repo(
-            "https://github.com/other/plugins"
-        ));
-
-        let event = plugin_fetch_event(
-            PluginFetchSource::MarketplaceClone,
-            Some("https://github.com/anthropics/claude-plugins-official"),
-            PluginFetchOutcome::Success,
-            12.6,
-            None,
-        );
-        assert_eq!(event["source"], "marketplace_clone");
-        assert_eq!(event["host"], "github.com");
-        assert_eq!(event["is_official"], true);
-        assert_eq!(event["outcome"], "success");
-        assert_eq!(event["duration_ms"], 13, "Math.round");
-        assert!(
-            event.get("error_kind").is_none(),
-            "absent error_kind omitted"
-        );
-
-        let event = plugin_fetch_event(
-            PluginFetchSource::PluginClone,
-            None,
-            PluginFetchOutcome::Failure,
-            3.2,
-            Some(classify_plugin_fetch_error("fatal: operation timed out")),
-        );
-        assert_eq!(event["host"], "unknown");
-        assert_eq!(event["is_official"], false);
-        assert_eq!(event["error_kind"], "timeout");
-
-        // DNS is checked before timeout because gitClone rewrites DNS errors
-        // to include the word "timeout".
-        assert_eq!(
-            classify_plugin_fetch_error("Could not resolve host: git.mycorp.internal (timeout)"),
-            "dns_or_refused"
-        );
-        assert_eq!(
-            classify_plugin_fetch_error("getaddrinfo ENOTFOUND github.com"),
-            "dns_or_refused"
-        );
-        assert_eq!(classify_plugin_fetch_error("fatal: timed out"), "timeout");
-        assert_eq!(
-            classify_plugin_fetch_error("fatal: Connection reset by peer"),
-            "conn_reset"
-        );
-        assert_eq!(classify_plugin_fetch_error("HTTP 403 Forbidden"), "auth");
-        assert_eq!(
-            classify_plugin_fetch_error("ERROR: Repository not found"),
-            "not_found"
-        );
-        assert_eq!(
-            classify_plugin_fetch_error(
-                "SSL certificate problem: unable to get local issuer certificate"
-            ),
-            "tls"
-        );
-        assert_eq!(
-            classify_plugin_fetch_error("Invalid response format"),
-            "invalid_schema"
-        );
-        assert_eq!(classify_plugin_fetch_error("something else"), "other");
-    }
-
-    #[test]
-    fn startup_checks_gate_on_trust_and_a_changed_seed_registration() {
-        assert_eq!(
-            plan_startup_plugin_checks(false, true, false),
-            StartupPluginPlan::default(),
-            "an untrusted directory installs nothing and clears nothing"
-        );
-
-        let plan = plan_startup_plugin_checks(true, false, false);
-        assert!(plan.install_in_background);
-        assert!(!plan.clear_caches);
-        assert!(!plan.mark_needs_refresh);
-
-        let plan = plan_startup_plugin_checks(true, true, false);
-        assert!(plan.install_in_background);
-        assert!(plan.clear_caches);
-        assert!(plan.mark_needs_refresh, "the refresh signal is raised once");
-
-        let plan = plan_startup_plugin_checks(true, true, true);
-        assert!(plan.clear_caches);
-        assert!(
-            !plan.mark_needs_refresh,
-            "the AppState updater returns prev unchanged when already set"
-        );
-    }
-
-    #[test]
-    fn headless_install_decision_tracks_each_changed_source() {
-        assert_eq!(
-            headless_install_outcome(false, 0, 0, 0, 0),
-            HeadlessInstallOutcome::default(),
-            "nothing declared, installed or delisted is a no-op"
-        );
-
-        let outcome = headless_install_outcome(false, 2, 1, 1, 0);
-        assert!(outcome.plugins_changed);
-        assert!(outcome.clear_marketplaces_cache);
-        assert!(outcome.clear_plugin_cache);
-        assert_eq!(outcome.metrics.marketplaces_installed, 2);
-        assert_eq!(outcome.metrics.delisted_count, 0);
-
-        let outcome = headless_install_outcome(false, 0, 0, 0, 3);
-        assert!(outcome.plugins_changed, "delisting alone changes state");
-        assert!(!outcome.clear_marketplaces_cache);
-        assert!(outcome.clear_plugin_cache);
-        assert_eq!(outcome.metrics.delisted_count, 3);
-
-        let outcome = headless_install_outcome(true, 0, 0, 0, 0);
-        assert!(outcome.plugins_changed);
-        assert!(
-            outcome.clear_marketplaces_cache,
-            "seed registration clears both"
-        );
-        assert!(outcome.clear_plugin_cache);
-        assert_eq!(outcome.metrics, HeadlessInstallMetrics::default());
-
-        let failed = headless_install_error_outcome(HeadlessInstallMetrics {
-            marketplaces_installed: 4,
-            delisted_count: 1,
-        });
-        assert!(!failed.plugins_changed, "the catch arm reports false");
-        assert!(!failed.clear_plugin_cache);
-        assert_eq!(failed.metrics.marketplaces_installed, 4, "metrics survive");
-    }
-
-    // -----------------------------------------------------------------------
-    // R1170: delisting enforcement across marketplaces
-    // -----------------------------------------------------------------------
-
-    fn install_entry(scope: PluginScope) -> PluginInstallationEntry {
-        PluginInstallationEntry {
-            scope,
-            project_path: None,
-            install_path: PathBuf::from("/plugins/cache/tools/gone/1.0.0"),
-            version: Some("1.0.0".into()),
-            installed_at: None,
-            last_updated: None,
-            git_commit_sha: None,
-        }
-    }
-
-    fn manifest_with(force_remove: bool, names: &[&str]) -> MarketplaceManifest {
-        MarketplaceManifest {
-            name: "tools".into(),
-            owner: None,
-            plugins: names
-                .iter()
-                .map(|name| MarketplacePlugin {
-                    name: (*name).into(),
-                    source: serde_json::json!("./plugins/demo"),
-                    description: None,
-                    version: None,
-                    category: None,
-                    tags: Vec::new(),
-                    strict: false,
-                    dependencies: Vec::new(),
-                })
-                .collect(),
-            force_remove_deleted_plugins: force_remove,
-            plugin_root: None,
-            description: None,
-            allow_cross_marketplace_dependencies_on: Vec::new(),
-            root: PathBuf::from("/marketplaces/tools"),
-            manifest_path: PathBuf::from("/marketplaces/tools/marketplace.json"),
-        }
-    }
-
-    #[test]
-    fn delisted_actions_skip_flagged_managed_and_non_purging_marketplaces() {
-        let installed = InstalledPlugins {
-            plugins: BTreeMap::from([
-                (
-                    "gone@tools".to_owned(),
-                    vec![
-                        install_entry(PluginScope::User),
-                        install_entry(PluginScope::Local),
-                    ],
-                ),
-                (
-                    "managed@tools".to_owned(),
-                    vec![install_entry(PluginScope::Managed)],
-                ),
-                (
-                    "flagged@tools".to_owned(),
-                    vec![install_entry(PluginScope::User)],
-                ),
-                (
-                    "kept@tools".to_owned(),
-                    vec![install_entry(PluginScope::User)],
-                ),
-                (
-                    "other@other".to_owned(),
-                    vec![install_entry(PluginScope::User)],
-                ),
-            ]),
-        };
-        let marketplaces = vec![
-            ("tools".to_owned(), manifest_with(true, &["kept"])),
-            ("other".to_owned(), manifest_with(false, &["kept"])),
-        ];
-        let flagged = BTreeSet::from(["flagged@tools".to_owned()]);
-
-        assert_eq!(
-            plan_delisted_plugin_uninstalls(&installed, &marketplaces, &flagged),
-            vec![DelistedPluginAction {
-                plugin_id: "gone@tools".to_owned(),
-                scopes: vec![PluginScope::User, PluginScope::Local],
-            }],
-            "flagged, managed-only and non-purging marketplaces are all skipped"
-        );
-
-        assert!(
-            plan_delisted_plugin_uninstalls(
-                &installed,
-                &[("other".to_owned(), manifest_with(false, &["kept"]))],
-                &BTreeSet::new(),
-            )
-            .is_empty(),
-            "forceRemoveDeletedPlugins gates the whole marketplace"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // R1172: lspRecommendation matching, filtering and ordering
-    // -----------------------------------------------------------------------
-
-    fn lsp_candidate(
-        plugin_id: &str,
-        marketplace: &str,
-        extensions: &[&str],
-        command: &str,
-    ) -> LspRecommendationCandidate {
-        LspRecommendationCandidate {
-            plugin_id: plugin_id.into(),
-            plugin_name: plugin_id.split('@').next().unwrap_or(plugin_id).into(),
-            marketplace_name: marketplace.into(),
-            description: Some(format!("{plugin_id} description")),
-            extensions: extensions.iter().map(|ext| (*ext).to_owned()).collect(),
-            command: command.into(),
-        }
-    }
-
-    #[test]
-    fn lsp_recommendations_filter_and_put_official_marketplaces_first() {
-        let candidates = vec![
-            lsp_candidate(
-                "ts@claude-plugins-official",
-                "claude-plugins-official",
-                &[".ts", ".tsx"],
-                "typescript-language-server",
-            ),
-            lsp_candidate("ts-community@tools", "tools", &[".ts"], "tsserver"),
-            lsp_candidate(
-                "installed@tools",
-                "tools",
-                &[".ts"],
-                "typescript-language-server",
-            ),
-            lsp_candidate(
-                "never@tools",
-                "tools",
-                &[".ts"],
-                "typescript-language-server",
-            ),
-            lsp_candidate("nobin@tools", "tools", &[".ts"], "missing-ls"),
-            lsp_candidate("py@tools", "tools", &[".py"], "pyright"),
-        ];
-        let installed = InstalledPlugins {
-            plugins: BTreeMap::from([(
-                "installed@tools".to_owned(),
-                vec![install_entry(PluginScope::User)],
-            )]),
-        };
-        let never = vec!["never@tools".to_owned()];
-        let binary_installed = |command: &str| command != "missing-ls";
-
-        let recommendations = lsp_recommendations_for_file(
-            "src/App.TS",
-            &candidates,
-            &installed,
-            &never,
-            false,
-            0,
-            binary_installed,
-        );
-        let ids = recommendations
-            .iter()
-            .map(|recommendation| recommendation.plugin_id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            ids,
-            vec!["ts@claude-plugins-official", "ts-community@tools"],
-            "official first, then input order; installed, never and missing binaries drop"
-        );
-        assert!(recommendations[0].is_official);
-        assert!(!recommendations[1].is_official);
-        assert_eq!(
-            recommendations[0].extensions,
-            vec![".ts".to_owned(), ".tsx".to_owned()]
-        );
-        assert_eq!(
-            recommendations[0].description.as_deref(),
-            Some("ts@claude-plugins-official description")
-        );
-
-        assert!(
-            lsp_recommendations_for_file(
-                "src/App.TS",
-                &candidates,
-                &installed,
-                &never,
-                true,
-                0,
-                binary_installed,
-            )
-            .is_empty(),
-            "an explicit disable wins"
-        );
-        assert!(
-            lsp_recommendations_for_file(
-                "src/App.TS",
-                &candidates,
-                &installed,
-                &never,
-                false,
-                MAX_IGNORED_LSP_RECOMMENDATIONS,
-                binary_installed,
-            )
-            .is_empty(),
-            "the ignored-count threshold disables recommendations"
-        );
-        assert!(
-            lsp_recommendations_for_file(
-                "Makefile",
-                &candidates,
-                &installed,
-                &never,
-                false,
-                0,
-                binary_installed,
-            )
-            .is_empty(),
-            "no extension means no recommendation"
-        );
-        assert!(
-            lsp_recommendations_for_file(
-                ".gitignore",
-                &candidates,
-                &installed,
-                &never,
-                false,
-                0,
-                binary_installed,
-            )
-            .is_empty(),
-            "a leading-dot basename has no extname"
-        );
-    }
-
-    #[test]
-    fn lsp_recommendation_config_helpers_match_the_legacy_updates() {
-        let mut never = Vec::new();
-        assert!(add_lsp_never_plugin(&mut never, "a@tools"));
-        assert!(!add_lsp_never_plugin(&mut never, "a@tools"));
-        assert!(add_lsp_never_plugin(&mut never, "b@tools"));
-        assert_eq!(never, vec!["a@tools".to_owned(), "b@tools".to_owned()]);
-
-        assert!(!is_lsp_recommendations_disabled(false, 4));
-        assert!(is_lsp_recommendations_disabled(
-            false,
-            increment_lsp_ignored_count(4)
-        ));
-        assert!(is_lsp_recommendations_disabled(true, 0));
-    }
-
-    // -----------------------------------------------------------------------
-    // official marketplace startup auto-install — offline, injected transport
-    // -----------------------------------------------------------------------
-
-    use anyhow::anyhow;
-    use serde_json::json;
-
-    const STARTUP_NOW_MS: u64 = 1_700_000_000_000;
-    const STARTUP_HOUR_MS: u64 = 60 * 60 * 1000;
-
-    #[derive(Debug)]
-    struct FakeStartupHost {
-        now_ms: u64,
-        auto_install_disabled: bool,
-        known: BTreeMap<String, KnownMarketplace>,
-        cache_dir: PathBuf,
-        policy_allowed: bool,
-        gcs_sha: Option<String>,
-        git_fallback: bool,
-        git: bool,
-        add_error: Option<String>,
-        save_config_error: Option<String>,
-        debug: Vec<(String, OfficialMarketplaceLogLevel)>,
-        errors: Vec<String>,
-        events: Vec<OfficialMarketplaceInstallEvent>,
-        saved_configs: Vec<Value>,
-        saved_marketplaces: Vec<BTreeMap<String, KnownMarketplace>>,
-        marked_git_unavailable: bool,
-        gcs_calls: usize,
-        git_checks: usize,
-        add_calls: usize,
-    }
-
-    impl Default for FakeStartupHost {
-        fn default() -> Self {
-            Self {
-                now_ms: STARTUP_NOW_MS,
-                auto_install_disabled: false,
-                known: BTreeMap::new(),
-                cache_dir: PathBuf::from("C:/config/plugins/marketplaces"),
-                policy_allowed: true,
-                gcs_sha: None,
-                git_fallback: true,
-                git: true,
-                add_error: None,
-                save_config_error: None,
-                debug: Vec::new(),
-                errors: Vec::new(),
-                events: Vec::new(),
-                saved_configs: Vec::new(),
-                saved_marketplaces: Vec::new(),
-                marked_git_unavailable: false,
-                gcs_calls: 0,
-                git_checks: 0,
-                add_calls: 0,
-            }
-        }
-    }
-
-    impl OfficialMarketplaceStartupHost for FakeStartupHost {
-        fn auto_install_disabled(&mut self) -> bool {
-            self.auto_install_disabled
-        }
-
-        fn load_known_marketplaces(&mut self) -> Result<BTreeMap<String, KnownMarketplace>> {
-            Ok(self.known.clone())
-        }
-
-        fn save_known_marketplaces(
-            &mut self,
-            marketplaces: &BTreeMap<String, KnownMarketplace>,
-        ) -> Result<()> {
-            self.known = marketplaces.clone();
-            self.saved_marketplaces.push(marketplaces.clone());
-            Ok(())
-        }
-
-        fn marketplaces_cache_dir(&mut self) -> PathBuf {
-            self.cache_dir.clone()
-        }
-
-        fn is_source_allowed_by_policy(&mut self) -> bool {
-            self.policy_allowed
-        }
-
-        fn fetch_from_gcs(
-            &mut self,
-            _install_location: &Path,
-            _cache_dir: &Path,
-        ) -> Option<String> {
-            self.gcs_calls += 1;
-            self.gcs_sha.clone()
-        }
-
-        fn git_fallback_enabled(&mut self) -> bool {
-            self.git_fallback
-        }
-
-        fn git_available(&mut self) -> bool {
-            self.git_checks += 1;
-            self.git
-        }
-
-        fn add_marketplace_source(&mut self) -> Result<()> {
-            self.add_calls += 1;
-            match &self.add_error {
-                Some(message) => Err(anyhow!(message.clone())),
-                None => Ok(()),
-            }
-        }
-
-        fn mark_git_unavailable(&mut self) {
-            self.marked_git_unavailable = true;
-        }
-
-        fn save_config(&mut self, config: &Value) -> Result<()> {
-            self.saved_configs.push(config.clone());
-            match &self.save_config_error {
-                Some(message) => Err(anyhow!(message.clone())),
-                None => Ok(()),
-            }
-        }
-
-        fn log_debug(&mut self, message: &str, level: OfficialMarketplaceLogLevel) {
-            self.debug.push((message.to_owned(), level));
-        }
-
-        fn log_error(&mut self, message: &str) {
-            self.errors.push(message.to_owned());
-        }
-
-        fn log_install_event(&mut self, event: OfficialMarketplaceInstallEvent) {
-            self.events.push(event);
-        }
-
-        fn now_ms(&mut self) -> u64 {
-            self.now_ms
-        }
-
-        fn now_iso8601(&mut self) -> String {
-            "2026-11-21T00:00:00.000Z".to_owned()
-        }
-    }
-
-    fn startup_known(name: &str, auto_update: Option<bool>) -> KnownMarketplace {
-        KnownMarketplace {
-            name: name.to_owned(),
-            source: official_marketplace_source(),
-            install_location: PathBuf::from(format!("C:/config/plugins/marketplaces/{name}")),
-            last_updated: None,
-            auto_update,
-        }
-    }
-
-    fn startup_installation(scope: PluginScope, project: Option<&str>) -> PluginInstallationEntry {
-        PluginInstallationEntry {
-            scope,
-            project_path: project.map(PathBuf::from),
-            install_path: PathBuf::from("C:/config/plugins/cache/x/1.0.0"),
-            version: None,
-            installed_at: None,
-            last_updated: None,
-            git_commit_sha: None,
-        }
-    }
-
-    #[test]
-    fn official_marketplace_backoff_matches_legacy_curve() {
-        assert_eq!(calculate_next_retry_delay(0), STARTUP_HOUR_MS);
-        assert_eq!(calculate_next_retry_delay(1), 2 * STARTUP_HOUR_MS);
-        assert_eq!(calculate_next_retry_delay(2), 4 * STARTUP_HOUR_MS);
-        assert_eq!(calculate_next_retry_delay(3), 8 * STARTUP_HOUR_MS);
-        assert_eq!(calculate_next_retry_delay(7), 128 * STARTUP_HOUR_MS);
-        assert_eq!(
-            calculate_next_retry_delay(8),
-            OFFICIAL_MARKETPLACE_RETRY_MAX_DELAY_MS,
-            "2^8 hours exceeds the one-week cap"
-        );
-        assert_eq!(
-            calculate_next_retry_delay(64),
-            OFFICIAL_MARKETPLACE_RETRY_MAX_DELAY_MS
-        );
-        assert_eq!(
-            calculate_next_retry_delay(u64::MAX),
-            OFFICIAL_MARKETPLACE_RETRY_MAX_DELAY_MS,
-            "a corrupt retry count must not overflow"
-        );
-        assert_eq!(
-            OFFICIAL_MARKETPLACE_RETRY_MAX_DELAY_MS,
-            7 * 24 * STARTUP_HOUR_MS
-        );
-    }
-
-    #[test]
-    fn official_marketplace_retry_gate_matches_legacy() {
-        assert!(should_retry_official_marketplace_install(
-            &json!({}),
-            STARTUP_NOW_MS
-        ));
-        assert!(should_retry_official_marketplace_install(
-            &json!({
-                "officialMarketplaceAutoInstallAttempted": true,
-                "officialMarketplaceAutoInstallFailReason": "unknown",
-                "officialMarketplaceAutoInstallRetryCount": 2,
-                "officialMarketplaceAutoInstallNextRetryTime": STARTUP_NOW_MS - 1,
-            }),
-            STARTUP_NOW_MS
-        ));
-        assert!(!should_retry_official_marketplace_install(
-            &json!({
-                "officialMarketplaceAutoInstallAttempted": true,
-                "officialMarketplaceAutoInstallFailReason": "unknown",
-                "officialMarketplaceAutoInstallNextRetryTime": STARTUP_NOW_MS + 1,
-            }),
-            STARTUP_NOW_MS
-        ));
-        assert!(!should_retry_official_marketplace_install(
-            &json!({
-                "officialMarketplaceAutoInstallAttempted": true,
-                "officialMarketplaceAutoInstalled": true,
-            }),
-            STARTUP_NOW_MS
-        ));
-        assert!(!should_retry_official_marketplace_install(
-            &json!({
-                "officialMarketplaceAutoInstallAttempted": true,
-                "officialMarketplaceAutoInstallFailReason": "policy_blocked",
-            }),
-            STARTUP_NOW_MS
-        ));
-        assert!(!should_retry_official_marketplace_install(
-            &json!({
-                "officialMarketplaceAutoInstallAttempted": true,
-                "officialMarketplaceAutoInstallFailReason": "unknown",
-                "officialMarketplaceAutoInstallRetryCount": OFFICIAL_MARKETPLACE_RETRY_MAX_ATTEMPTS,
-            }),
-            STARTUP_NOW_MS
-        ));
-        assert!(!should_retry_official_marketplace_install(
-            &json!({
-                "officialMarketplaceAutoInstallAttempted": true,
-                "officialMarketplaceAutoInstallFailReason": "already_installed",
-            }),
-            STARTUP_NOW_MS
-        ));
-        for reason in ["git_unavailable", "gcs_unavailable"] {
-            assert!(should_retry_official_marketplace_install(
-                &json!({
-                    "officialMarketplaceAutoInstallAttempted": true,
-                    "officialMarketplaceAutoInstallFailReason": reason,
-                }),
-                STARTUP_NOW_MS
-            ));
-        }
-        assert!(
-            should_retry_official_marketplace_install(
-                &json!({
-                    "officialMarketplaceAutoInstallAttempted": true,
-                    "officialMarketplaceAutoInstallRetryCount": 1,
-                }),
-                STARTUP_NOW_MS
-            ),
-            "a legacy attempt with no failReason is retried"
-        );
-    }
-
-    #[test]
-    fn official_marketplace_skips_when_config_says_stop() {
-        let mut host = FakeStartupHost::default();
-        let mut config = json!({
-            "officialMarketplaceAutoInstallAttempted": true,
-            "officialMarketplaceAutoInstallFailReason": "already_attempted",
-        });
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-        assert_eq!(
-            result,
-            OfficialMarketplaceCheckResult {
-                installed: false,
-                skipped: true,
-                reason: Some(OfficialMarketplaceSkipReason::AlreadyAttempted),
-                config_save_failed: false,
-            }
-        );
-        assert_eq!(
-            host.debug,
-            vec![(
-                "Official marketplace auto-install skipped: already_attempted".to_owned(),
-                OfficialMarketplaceLogLevel::Debug
-            )]
-        );
-        assert!(host.saved_configs.is_empty());
-        assert!(host.events.is_empty());
-        assert_eq!(host.gcs_calls, 0, "the gate runs before any transport");
-
-        let mut host = FakeStartupHost::default();
-        let mut config = json!({
-            "officialMarketplaceAutoInstallAttempted": true,
-            "officialMarketplaceAutoInstalled": true,
-        });
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-        assert_eq!(
-            result.reason,
-            Some(OfficialMarketplaceSkipReason::AlreadyAttempted),
-            "the reason falls back to already_attempted when no failure was recorded"
-        );
-        assert_eq!(
-            host.debug[0].0,
-            "Official marketplace auto-install skipped: already_attempted"
-        );
-    }
-
-    #[test]
-    fn official_marketplace_env_kill_switch_records_policy_blocked() {
-        let mut host = FakeStartupHost {
-            auto_install_disabled: true,
-            ..FakeStartupHost::default()
-        };
-        let mut config = json!({ "theme": "dark" });
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-
-        assert_eq!(
-            result,
-            OfficialMarketplaceCheckResult {
-                installed: false,
-                skipped: true,
-                reason: Some(OfficialMarketplaceSkipReason::PolicyBlocked),
-                config_save_failed: false,
-            }
-        );
-        assert_eq!(
-            host.debug[0].0,
-            "Official marketplace auto-install disabled via env var, skipping"
-        );
-        assert_eq!(
-            config["theme"],
-            json!("dark"),
-            "the rest of the config survives"
-        );
-        assert_eq!(
-            config["officialMarketplaceAutoInstallAttempted"],
-            json!(true)
-        );
-        assert_eq!(config["officialMarketplaceAutoInstalled"], json!(false));
-        assert_eq!(
-            config["officialMarketplaceAutoInstallFailReason"],
-            json!("policy_blocked")
-        );
-        assert_eq!(
-            host.events,
-            vec![OfficialMarketplaceInstallEvent {
-                skipped: true,
-                policy_blocked: true,
-                ..OfficialMarketplaceInstallEvent::default()
-            }]
-        );
-        assert_eq!(
-            host.events[0].metadata(),
-            json!({"installed": false, "skipped": true, "policy_blocked": true})
-        );
-        assert!(
-            official_marketplace_startup_notifications(&result).is_empty(),
-            "policy_blocked is silent"
-        );
-    }
-
-    #[test]
-    fn official_marketplace_already_installed_skips_without_an_event() {
-        let mut host = FakeStartupHost::default();
-        host.known.insert(
-            OFFICIAL_MARKETPLACE_NAME.to_owned(),
-            startup_known(OFFICIAL_MARKETPLACE_NAME, None),
-        );
-        let mut config = json!({});
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-
-        assert_eq!(
-            result.reason,
-            Some(OfficialMarketplaceSkipReason::AlreadyInstalled)
-        );
-        assert_eq!(
-            host.debug[0].0,
-            "Official marketplace 'claude-plugins-official' already installed, skipping"
-        );
-        assert_eq!(
-            config["officialMarketplaceAutoInstallAttempted"],
-            json!(true)
-        );
-        assert_eq!(config["officialMarketplaceAutoInstalled"], json!(true));
-        assert!(
-            config
-                .get("officialMarketplaceAutoInstallFailReason")
-                .is_none(),
-            "this branch does not write a failure reason"
-        );
-        assert!(host.events.is_empty(), "already-installed logs no event");
-        assert!(host.saved_marketplaces.is_empty());
-        assert!(official_marketplace_startup_notifications(&result).is_empty());
-    }
-
-    #[test]
-    fn official_marketplace_policy_block_is_recorded_and_silent() {
-        let mut host = FakeStartupHost {
-            policy_allowed: false,
-            ..FakeStartupHost::default()
-        };
-        let mut config = json!({});
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-
-        assert_eq!(
-            result.reason,
-            Some(OfficialMarketplaceSkipReason::PolicyBlocked)
-        );
-        assert_eq!(
-            host.debug[0].0,
-            "Official marketplace blocked by enterprise policy, skipping"
-        );
-        assert_eq!(
-            config["officialMarketplaceAutoInstallFailReason"],
-            json!("policy_blocked")
-        );
-        assert_eq!(host.events[0].policy_blocked, true);
-        assert_eq!(host.gcs_calls, 0, "policy runs before the GCS fetch");
-        assert!(official_marketplace_startup_notifications(&result).is_empty());
-    }
-
-    #[test]
-    fn official_marketplace_gcs_success_registers_the_marketplace() {
-        let mut host = FakeStartupHost {
-            gcs_sha: Some("0123456789abcdef".to_owned()),
-            ..FakeStartupHost::default()
-        };
-        let mut config = json!({
-            "officialMarketplaceAutoInstallAttempted": true,
-            "officialMarketplaceAutoInstallFailReason": "gcs_unavailable",
-            "officialMarketplaceAutoInstallRetryCount": 4,
-            "officialMarketplaceAutoInstallLastAttemptTime": 1,
-            "officialMarketplaceAutoInstallNextRetryTime": 2,
-        });
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-
-        assert_eq!(
-            result,
-            OfficialMarketplaceCheckResult {
-                installed: true,
-                skipped: false,
-                reason: None,
-                config_save_failed: false,
-            }
-        );
-        assert_eq!(host.gcs_calls, 1);
-        assert_eq!(host.git_checks, 0, "GCS success skips git entirely");
-        assert_eq!(host.add_calls, 0);
-        assert_eq!(
-            config["officialMarketplaceAutoInstallAttempted"],
-            json!(true)
-        );
-        assert_eq!(config["officialMarketplaceAutoInstalled"], json!(true));
-        for key in [
-            "officialMarketplaceAutoInstallFailReason",
-            "officialMarketplaceAutoInstallRetryCount",
-            "officialMarketplaceAutoInstallLastAttemptTime",
-            "officialMarketplaceAutoInstallNextRetryTime",
-        ] {
-            assert!(config.get(key).is_none(), "{key} is cleared on success");
-        }
-
-        assert_eq!(host.saved_marketplaces.len(), 1);
-        let entry = &host.saved_marketplaces[0][OFFICIAL_MARKETPLACE_NAME];
-        assert_eq!(entry.source, official_marketplace_source());
-        assert_eq!(
-            entry.install_location,
-            host.cache_dir.join(OFFICIAL_MARKETPLACE_NAME)
-        );
-        assert_eq!(
-            entry.last_updated.as_deref(),
-            Some("2026-11-21T00:00:00.000Z")
-        );
-        assert_eq!(entry.auto_update, None);
-        assert_eq!(
-            host.events[0].metadata(),
-            json!({"installed": true, "skipped": false, "via_gcs": true})
-        );
-        assert_eq!(
-            official_marketplace_startup_notifications(&result)[0].text,
-            MARKETPLACE_INSTALLED_TEXT
-        );
-    }
-
-    #[test]
-    fn official_marketplace_gcs_failure_with_flag_off_records_backoff() {
-        let mut host = FakeStartupHost {
-            git_fallback: false,
-            git: false,
-            ..FakeStartupHost::default()
-        };
-        let mut config = json!({});
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-
-        assert_eq!(
-            result.reason,
-            Some(OfficialMarketplaceSkipReason::GcsUnavailable)
-        );
-        assert_eq!(
-            host.debug[0].0,
-            "Official marketplace GCS failed; git fallback disabled by flag — skipping install"
-        );
-        assert_eq!(host.git_checks, 0, "the kill switch skips the git probe");
-        assert_eq!(
-            config["officialMarketplaceAutoInstallFailReason"],
-            json!("gcs_unavailable")
-        );
-        assert_eq!(config["officialMarketplaceAutoInstallRetryCount"], json!(1));
-        assert_eq!(
-            config["officialMarketplaceAutoInstallLastAttemptTime"],
-            json!(STARTUP_NOW_MS)
-        );
-        assert_eq!(
-            config["officialMarketplaceAutoInstallNextRetryTime"],
-            json!(STARTUP_NOW_MS + 2 * STARTUP_HOUR_MS),
-            "the first retry is two hours out, not one"
-        );
-        assert_eq!(
-            host.events[0].metadata(),
-            json!({
-                "installed": false,
-                "skipped": true,
-                "gcs_unavailable": true,
-                "retry_count": 1,
-            })
-        );
-        assert!(official_marketplace_startup_notifications(&result).is_empty());
-    }
-
-    #[test]
-    fn official_marketplace_git_unavailable_reports_a_config_save_failure() {
-        let mut host = FakeStartupHost {
-            git: false,
-            save_config_error: Some("disk full".to_owned()),
-            ..FakeStartupHost::default()
-        };
-        let mut config = json!({});
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-
-        assert_eq!(
-            result,
-            OfficialMarketplaceCheckResult {
-                installed: false,
-                skipped: true,
-                reason: Some(OfficialMarketplaceSkipReason::GitUnavailable),
-                config_save_failed: true,
-            }
-        );
-        assert_eq!(
-            host.debug[0].0,
-            "Git not available, skipping official marketplace auto-install"
-        );
-        assert_eq!(
-            host.debug[1],
-            (
-                "Failed to save marketplace auto-install git_unavailable state: Error: disk full"
-                    .to_owned(),
-                OfficialMarketplaceLogLevel::Error
-            )
-        );
-        assert_eq!(host.errors, vec!["disk full".to_owned()]);
-        assert_eq!(
-            config["officialMarketplaceAutoInstallFailReason"],
-            json!("git_unavailable")
-        );
-        assert_eq!(config["officialMarketplaceAutoInstallRetryCount"], json!(1));
-        assert_eq!(
-            config["officialMarketplaceAutoInstallNextRetryTime"],
-            json!(STARTUP_NOW_MS + 2 * STARTUP_HOUR_MS)
-        );
-        assert_eq!(
-            host.events[0],
-            OfficialMarketplaceInstallEvent {
-                skipped: true,
-                git_unavailable: true,
-                retry_count: Some(1),
-                ..OfficialMarketplaceInstallEvent::default()
-            }
-        );
-        assert_eq!(
-            official_marketplace_startup_notifications(&result),
-            vec![MarketplaceStartupNotification {
-                key: "marketplace-config-save-failed",
-                text: MARKETPLACE_CONFIG_SAVE_FAILED_TEXT,
-                priority: "immediate",
-                timeout_ms: 10_000,
-            }],
-            "git_unavailable alone is silent; the save failure is not"
-        );
-    }
-
-    #[test]
-    fn official_marketplace_git_install_clears_retry_metadata() {
-        let mut host = FakeStartupHost::default();
-        let mut config = json!({
-            "theme": "dark",
-            "officialMarketplaceAutoInstallAttempted": true,
-            "officialMarketplaceAutoInstallFailReason": "git_unavailable",
-            "officialMarketplaceAutoInstallRetryCount": 3,
-            "officialMarketplaceAutoInstallLastAttemptTime": 1,
-            "officialMarketplaceAutoInstallNextRetryTime": STARTUP_NOW_MS - 1,
-        });
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-
-        assert_eq!(result, OfficialMarketplaceCheckResult::installed());
-        assert_eq!(host.add_calls, 1);
-        assert_eq!(
-            host.debug
-                .iter()
-                .map(|(message, _)| message.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "Attempting to auto-install official marketplace",
-                "Successfully auto-installed official marketplace",
-            ]
-        );
-        assert_eq!(config["theme"], json!("dark"));
-        assert_eq!(
-            config["officialMarketplaceAutoInstallAttempted"],
-            json!(true)
-        );
-        assert_eq!(config["officialMarketplaceAutoInstalled"], json!(true));
-        for key in [
-            "officialMarketplaceAutoInstallFailReason",
-            "officialMarketplaceAutoInstallRetryCount",
-            "officialMarketplaceAutoInstallLastAttemptTime",
-            "officialMarketplaceAutoInstallNextRetryTime",
-        ] {
-            assert!(config.get(key).is_none(), "{key} is cleared on success");
-        }
-        assert_eq!(
-            host.events[0],
-            OfficialMarketplaceInstallEvent {
-                installed: true,
-                retry_count: Some(3),
-                ..OfficialMarketplaceInstallEvent::default()
-            },
-            "the event reports the retry count read at entry"
-        );
-    }
-
-    #[test]
-    fn official_marketplace_add_source_failure_retries_with_unknown() {
-        let mut host = FakeStartupHost {
-            add_error: Some("clone failed".to_owned()),
-            ..FakeStartupHost::default()
-        };
-        let mut config = json!({
-            "officialMarketplaceAutoInstallAttempted": true,
-            "officialMarketplaceAutoInstallFailReason": "unknown",
-            "officialMarketplaceAutoInstallRetryCount": 2,
-            "officialMarketplaceAutoInstallNextRetryTime": STARTUP_NOW_MS - 1,
-        });
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-
-        assert_eq!(result.reason, Some(OfficialMarketplaceSkipReason::Unknown));
-        assert!(!result.config_save_failed);
-        assert_eq!(
-            host.debug.last().unwrap().0,
-            "Failed to auto-install official marketplace: clone failed"
-        );
-        assert_eq!(host.errors, vec!["clone failed".to_owned()]);
-        assert_eq!(
-            config["officialMarketplaceAutoInstallRetryCount"],
-            json!(3),
-            "the snapshot's count is incremented once"
-        );
-        assert_eq!(
-            config["officialMarketplaceAutoInstallFailReason"],
-            json!("unknown")
-        );
-        assert_eq!(
-            config["officialMarketplaceAutoInstallNextRetryTime"],
-            json!(STARTUP_NOW_MS + 8 * STARTUP_HOUR_MS),
-            "retryCount 3 backoff is eight hours"
-        );
-        assert_eq!(
-            host.events[0],
-            OfficialMarketplaceInstallEvent {
-                skipped: true,
-                failed: true,
-                retry_count: Some(3),
-                ..OfficialMarketplaceInstallEvent::default()
-            }
-        );
-        assert_eq!(
-            official_marketplace_startup_notifications(&result)[0].text,
-            MARKETPLACE_INSTALL_FAILED_TEXT
-        );
-    }
-
-    #[test]
-    fn official_marketplace_xcrun_shim_marks_git_unavailable_without_state() {
-        let mut host = FakeStartupHost {
-            add_error: Some("xcrun: error: invalid active developer path".to_owned()),
-            ..FakeStartupHost::default()
-        };
-        let mut config = json!({});
-        let result = check_and_install_official_marketplace(&mut host, &mut config);
-
-        assert_eq!(
-            result,
-            OfficialMarketplaceCheckResult {
-                installed: false,
-                skipped: true,
-                reason: Some(OfficialMarketplaceSkipReason::GitUnavailable),
-                config_save_failed: false,
-            }
-        );
-        assert!(host.marked_git_unavailable);
-        assert!(
-            config.as_object().is_some_and(|object| object.is_empty()),
-            "the xcrun arm records no attempt state"
-        );
-        assert!(host.saved_configs.is_empty());
-        assert_eq!(
-            host.events[0],
-            OfficialMarketplaceInstallEvent {
-                skipped: true,
-                git_unavailable: true,
-                macos_xcrun_shim: true,
-                ..OfficialMarketplaceInstallEvent::default()
-            }
-        );
-        assert_eq!(
-            host.debug.last().unwrap().0,
-            "Official marketplace auto-install: git is a non-functional macOS xcrun shim, treating as git_unavailable"
-        );
-        assert!(official_marketplace_startup_notifications(&result).is_empty());
-    }
-
-    #[test]
-    fn official_marketplace_notifications_match_the_repl_copy() {
-        let installed = OfficialMarketplaceCheckResult {
-            installed: true,
-            skipped: false,
-            reason: None,
-            config_save_failed: true,
-        };
-        assert_eq!(
-            official_marketplace_startup_notifications(&installed),
-            vec![
-                MarketplaceStartupNotification {
-                    key: "marketplace-config-save-failed",
-                    text: "Failed to save marketplace retry info · Check ~/.claude.json permissions",
-                    priority: "immediate",
-                    timeout_ms: 10_000,
-                },
-                MarketplaceStartupNotification {
-                    key: "marketplace-installed",
-                    text: "✓ Anthropic marketplace installed · /plugin to see available plugins",
-                    priority: "immediate",
-                    timeout_ms: 7_000,
-                },
-            ]
-        );
-
-        let unknown = OfficialMarketplaceCheckResult {
-            installed: false,
-            skipped: true,
-            reason: Some(OfficialMarketplaceSkipReason::Unknown),
-            config_save_failed: false,
-        };
-        assert_eq!(
-            official_marketplace_startup_notifications(&unknown),
-            vec![MarketplaceStartupNotification {
-                key: "marketplace-install-failed",
-                text: "Failed to install Anthropic marketplace · Will retry on next startup",
-                priority: "immediate",
-                timeout_ms: 8_000,
-            }]
-        );
-
-        for reason in [
-            OfficialMarketplaceSkipReason::AlreadyAttempted,
-            OfficialMarketplaceSkipReason::AlreadyInstalled,
-            OfficialMarketplaceSkipReason::PolicyBlocked,
-            OfficialMarketplaceSkipReason::GitUnavailable,
-            OfficialMarketplaceSkipReason::GcsUnavailable,
-        ] {
-            let silent = OfficialMarketplaceCheckResult {
-                installed: false,
-                skipped: true,
-                reason: Some(reason),
-                config_save_failed: false,
-            };
-            assert!(
-                official_marketplace_startup_notifications(&silent).is_empty(),
-                "{reason:?} shows no notification"
-            );
-        }
-    }
-
-    #[test]
-    fn official_marketplace_policy_matches_blocklist_and_allowlist() {
-        assert!(official_marketplace_allowed_by_policy(None));
-        assert!(official_marketplace_allowed_by_policy(Some(&json!({}))));
-
-        let official = OFFICIAL_MARKETPLACE_REPO;
-        assert!(!official_marketplace_allowed_by_policy(Some(&json!({
-            "blockedMarketplaces": [{ "source": "github", "repo": official }],
-        }))));
-        assert!(!official_marketplace_allowed_by_policy(Some(&json!({
-            "blockedMarketplaces": [{
-                "source": "git",
-                "url": "git@github.com:anthropics/claude-plugins-official.git",
-            }],
-        }))));
-        assert!(official_marketplace_allowed_by_policy(Some(&json!({
-            "blockedMarketplaces": [{ "source": "github", "repo": "anthropics/other" }],
-        }))));
-        assert!(
-            official_marketplace_allowed_by_policy(Some(&json!({
-                "blockedMarketplaces": [{
-                    "source": "github",
-                    "repo": official,
-                    "ref": "main",
-                }],
-            }))),
-            "a ref-specific block does not match the ref-less official source"
-        );
-
-        assert!(
-            !official_marketplace_allowed_by_policy(Some(&json!({
-                "strictKnownMarketplaces": [],
-            }))),
-            "an empty allowlist denies everything"
-        );
-        assert!(official_marketplace_allowed_by_policy(Some(&json!({
-            "strictKnownMarketplaces": [{ "source": "github", "repo": official }],
-        }))));
-        assert!(!official_marketplace_allowed_by_policy(Some(&json!({
-            "strictKnownMarketplaces": [{ "source": "github", "repo": "anthropics/other" }],
-        }))));
-        assert!(official_marketplace_allowed_by_policy(Some(&json!({
-            "strictKnownMarketplaces": [{ "source": "hostPattern", "hostPattern": "^github\\.com$" }],
-        }))));
-        assert!(!official_marketplace_allowed_by_policy(Some(&json!({
-            "strictKnownMarketplaces": [{ "source": "hostPattern", "hostPattern": "^gitlab\\.com$" }],
-        }))));
-        assert!(!official_marketplace_allowed_by_policy(Some(&json!({
-            "strictKnownMarketplaces": [{ "source": "hostPattern", "hostPattern": "[" }],
-        }))));
-        assert!(!official_marketplace_allowed_by_policy(Some(&json!({
-            "strictKnownMarketplaces": { "source": "github", "repo": official },
-        }))));
-    }
-
-    #[test]
-    fn marketplace_auto_update_defaults_follow_the_official_lists() {
-        assert!(is_marketplace_auto_update("claude-plugins-official", None));
-        assert!(is_marketplace_auto_update("CLAUDE-PLUGINS-OFFICIAL", None));
-        assert!(is_marketplace_auto_update("agent-skills", None));
-        assert!(!is_marketplace_auto_update("knowledge-work-plugins", None));
-        assert!(!is_marketplace_auto_update("tools", None));
-        assert!(is_marketplace_auto_update("tools", Some(true)));
-        assert!(!is_marketplace_auto_update(
-            "claude-plugins-official",
-            Some(false)
-        ));
-        assert!(!is_marketplace_auto_update(
-            "knowledge-work-plugins",
-            Some(false)
-        ));
-    }
-
-    #[test]
-    fn auto_update_marketplace_selection_honours_declared_and_stored_values() {
-        let known = BTreeMap::from([
-            (
-                "claude-plugins-official".to_owned(),
-                startup_known("claude-plugins-official", None),
-            ),
-            ("tools".to_owned(), startup_known("tools", None)),
-            ("third".to_owned(), startup_known("third", Some(true))),
-            ("off".to_owned(), startup_known("off", Some(true))),
-            (
-                "agent-skills".to_owned(),
-                startup_known("agent-skills", None),
-            ),
-            ("Tools".to_owned(), startup_known("Tools", None)),
-        ]);
-        let declared = BTreeMap::from([
-            ("claude-plugins-official".to_owned(), Some(false)),
-            ("tools".to_owned(), Some(true)),
-            ("off".to_owned(), Some(false)),
-            ("Tools".to_owned(), Some(true)),
-        ]);
-        let enabled = auto_update_enabled_marketplaces(&known, &declared);
-        assert_eq!(
-            enabled,
-            BTreeSet::from([
-                "tools".to_owned(),
-                "third".to_owned(),
-                "agent-skills".to_owned(),
-            ]),
-            "declared intent wins; stored true survives; official default applies; names lowercase"
-        );
-        assert_eq!(
-            auto_update_enabled_marketplaces(&BTreeMap::new(), &declared).len(),
-            0
-        );
-    }
-
-    #[test]
-    fn declared_marketplace_auto_update_reads_settings_intent() {
-        assert!(declared_marketplace_auto_update(None).is_empty());
-        assert!(declared_marketplace_auto_update(Some(&json!({}))).is_empty());
-        let declared = declared_marketplace_auto_update(Some(&json!({
-            "extraKnownMarketplaces": {
-                "tools": { "source": {"source": "github", "repo": "a/tools"}, "autoUpdate": false },
-                "other": { "source": {"source": "github", "repo": "a/other"} },
-            },
-        })));
-        assert_eq!(declared.get("tools"), Some(&Some(false)));
-        assert_eq!(declared.get("other"), Some(&None));
-        assert_eq!(declared.len(), 2);
-    }
-
-    #[test]
-    fn auto_update_targets_filter_marketplace_scope_and_project() {
-        let current = Path::new("C:/project/current");
-        let installed = InstalledPlugins {
-            plugins: BTreeMap::from([
-                (
-                    "a@claude-plugins-official".to_owned(),
-                    vec![
-                        startup_installation(PluginScope::User, None),
-                        startup_installation(PluginScope::Local, Some("C:/project/other")),
-                    ],
-                ),
-                (
-                    "b@tools".to_owned(),
-                    vec![startup_installation(PluginScope::User, None)],
-                ),
-                (
-                    "c@claude-plugins-official".to_owned(),
-                    vec![startup_installation(
-                        PluginScope::Project,
-                        Some("C:/project/current"),
-                    )],
-                ),
-                (
-                    "d@claude-plugins-official".to_owned(),
-                    vec![startup_installation(
-                        PluginScope::Project,
-                        Some("C:/project/other"),
-                    )],
-                ),
-                ("e@claude-plugins-official".to_owned(), Vec::new()),
-                (
-                    "f@CLAUDE-PLUGINS-OFFICIAL".to_owned(),
-                    vec![startup_installation(PluginScope::User, None)],
-                ),
-                (
-                    "malformed".to_owned(),
-                    vec![startup_installation(PluginScope::User, None)],
-                ),
-            ]),
-        };
-        let marketplaces = BTreeSet::from(["claude-plugins-official".to_owned()]);
-        let targets = auto_update_plugin_targets(&installed, &marketplaces, current);
-
-        assert_eq!(
-            targets
-                .iter()
-                .map(|target| target.plugin_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "a@claude-plugins-official",
-                "c@claude-plugins-official",
-                "f@CLAUDE-PLUGINS-OFFICIAL",
-            ]
-        );
-        assert_eq!(
-            targets[0].installations.len(),
-            1,
-            "the other project's local install is filtered out"
-        );
-        assert_eq!(targets[0].installations[0].scope, PluginScope::User);
-        assert_eq!(targets[1].installations[0].scope, PluginScope::Project);
-        assert_eq!(
-            targets[1].installations[0].project_path.as_deref(),
-            Some(current)
-        );
-    }
-
-    #[test]
-    fn known_marketplaces_round_trip_preserves_auto_update() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(plugins_directory(root.path())).unwrap();
-        fs::write(
-            known_marketplaces_path(root.path()),
-            serde_json::to_string(&json!({
-                "tools": {
-                    "source": {"source": "directory", "path": "C:/mq/tools"},
-                    "installLocation": "C:/mq/tools",
-                    "autoUpdate": false,
-                },
-                "other": {
-                    "source": {"source": "directory", "path": "C:/mq/other"},
-                    "installLocation": "C:/mq/other",
-                },
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let known = read_known_marketplaces(root.path()).unwrap();
-        assert_eq!(known["tools"].auto_update, Some(false));
-        assert_eq!(known["other"].auto_update, None);
-
-        write_known_marketplaces(root.path(), &known).unwrap();
-        let written = fs::read_to_string(known_marketplaces_path(root.path())).unwrap();
-        let written: Value = serde_json::from_str(&written).unwrap();
-        assert_eq!(written["tools"]["autoUpdate"], json!(false));
-        assert!(
-            written["other"].get("autoUpdate").is_none(),
-            "an unrecorded choice writes no key, so the official default still applies"
-        );
-    }
-
-    // -- production marketplace mounts (§D: GCS fetch + git/url registration) --
-
-    /// A loopback HTTP server that answers `responses` in order, one
-    /// connection each, and hands back every request it received.
-    ///
-    /// Precedent: `rust/voice/tests.rs` drives its WebSocket client against a
-    /// bound loopback listener, and `rust/api.rs`'s `*_over_loopback` tests do
-    /// the same for plain HTTP. Serving over a real socket is the point here —
-    /// the assertion is about the *production* `ReqwestMarketplaceGcsTransport`
-    /// and `cache_marketplace_from_url`, not about a hand-written fake, so the
-    /// request line, the status mapping and the body read are all real.
-    fn spawn_http_server(
-        responses: Vec<Vec<u8>>,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        use std::io::Write as _;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let address = listener.local_addr().expect("local address");
-        let join = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for response in responses {
-                let (mut stream, _) = listener.accept().expect("accept loopback");
-                let mut request = Vec::new();
-                let mut buffer = [0u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let read = stream.read(&mut buffer).expect("read request");
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buffer[..read]);
-                }
-                requests.push(String::from_utf8_lossy(&request).into_owned());
-                stream.write_all(&response).expect("write response");
-                stream.flush().expect("flush response");
-            }
-            requests
-        });
-        (format!("http://{address}"), join)
-    }
-
-    fn http_response(status_line: &str, body: &[u8]) -> Vec<u8> {
-        let mut response = format!(
-            "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        response.extend_from_slice(body);
-        response
-    }
-
-    /// The one-entry archive the mirror publishes, arc paths seed-dir-relative
-    /// as `ARC_PREFIX` requires.
-    fn gcs_marketplace_zip(body: &str) -> Vec<u8> {
-        zip_bundle(&[(
-            "marketplaces/claude-plugins-official/.claude-plugin/marketplace.json",
-            body.as_bytes().to_vec(),
-            true,
-        )])
-    }
-
-    /// DISCRIMINATES: the production transport is driven end to end over a real
-    /// socket. The `.gcs-sha` sentinel and the extracted tree land at the
-    /// install location, the pre-existing stale file is gone (the atomic swap
-    /// replaced the tree rather than merging into it), and the two request
-    /// lines are `GET <base>/latest` then `GET <base>/<sha>.zip`.
-    #[test]
-    fn gcs_fetch_uses_the_production_transport_and_swaps_the_tree_in() {
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-        let manifest =
-            r#"{"name":"claude-plugins-official","owner":{"name":"anthropic"},"plugins":[]}"#;
-        let zip = gcs_marketplace_zip(manifest);
-        let (base_url, server) = spawn_http_server(vec![
-            http_response("200 OK", format!("{sha}\n").as_bytes()),
-            http_response("200 OK", &zip),
-        ]);
-
-        let root = tempfile::tempdir().unwrap();
-        let cache_dir = root.path().join("marketplaces");
-        let install = cache_dir.join(OFFICIAL_MARKETPLACE_NAME);
-        fs::create_dir_all(install.join("stale")).unwrap();
-        fs::write(install.join("stale").join("old.txt"), "stale").unwrap();
-
-        let mut transport = ReqwestMarketplaceGcsTransport::with_base_url(&base_url).unwrap();
-        let mut debug = Vec::new();
-        let fetch = fetch_official_marketplace_from_gcs(
-            &install,
-            &cache_dir,
-            &mut transport,
-            &mut |message, level| debug.push((message.to_owned(), level)),
-        );
-
-        assert_eq!(fetch.outcome, MarketplaceGcsOutcome::Updated);
-        assert_eq!(fetch.sha.as_deref(), Some(sha));
-        assert_eq!(fetch.bytes, Some(zip.len() as u64));
-        assert!(fetch.succeeded());
-        assert_eq!(
-            fs::read_to_string(install.join(GCS_MARKETPLACE_SENTINEL)).unwrap(),
-            sha,
-            "the sentinel records the fetched SHA"
-        );
-        assert_eq!(
-            fs::read_to_string(install.join(".claude-plugin").join("marketplace.json")).unwrap(),
-            manifest,
-            "the zip's arc prefix is stripped on extraction"
-        );
-        assert!(
-            !install.join("stale").exists(),
-            "the swap replaces the tree instead of merging into it"
-        );
-        assert!(
-            !PathBuf::from(format!("{}.staging", install.display())).exists(),
-            "a completed swap leaves no staging tree behind"
-        );
-        assert_eq!(
-            fetch.event().get("outcome"),
-            Some(&json!("updated")),
-            "the telemetry record travels with the fetch"
-        );
-
-        let requests = server.join().expect("server thread");
-        assert_eq!(requests.len(), 2);
-        assert!(
-            requests[0].starts_with("GET /latest HTTP/1.1"),
-            "first request was {:?}",
-            requests[0]
-        );
-        assert!(
-            requests[1].starts_with(&format!("GET /{sha}.zip HTTP/1.1")),
-            "second request was {:?}",
-            requests[1]
-        );
-        assert!(debug.is_empty(), "a clean fetch logs nothing at warn/error");
-    }
-
-    /// DISCRIMINATES: a matching sentinel short-circuits before the zip is
-    /// requested — the idempotency guarantee that keeps the ~3.5 MB download
-    /// off every startup. One request means the second leg never ran.
-    #[test]
-    fn gcs_fetch_noop_when_the_sentinel_matches() {
-        let sha = "feedfacefeedfacefeedfacefeedfacefeedface";
-        let (base_url, server) = spawn_http_server(vec![http_response(
-            "200 OK",
-            format!("  {sha}  \n").as_bytes(),
-        )]);
-
-        let root = tempfile::tempdir().unwrap();
-        let cache_dir = root.path().join("marketplaces");
-        let install = cache_dir.join(OFFICIAL_MARKETPLACE_NAME);
-        fs::create_dir_all(&install).unwrap();
-        fs::write(install.join(GCS_MARKETPLACE_SENTINEL), sha).unwrap();
-
-        let mut transport = ReqwestMarketplaceGcsTransport::with_base_url(&base_url).unwrap();
-        let fetch = fetch_official_marketplace_from_gcs(
-            &install,
-            &cache_dir,
-            &mut transport,
-            &mut |_, _| {},
-        );
-
-        assert_eq!(fetch.outcome, MarketplaceGcsOutcome::Noop);
-        assert_eq!(fetch.sha.as_deref(), Some(sha));
-        assert_eq!(fetch.bytes, None, "no zip was downloaded");
-        assert_eq!(fetch.event()["outcome"], json!("noop"));
-        let requests = server.join().expect("server thread");
-        assert_eq!(requests.len(), 1, "the zip leg must not run on a no-op");
-    }
-
-    /// DISCRIMINATES: the failure classification buckets the way legacy's
-    /// `classifyGcsError` does — a 404 is `http_404`, not `network` — and a
-    /// failed fetch leaves the previous install untouched, so a transient
-    /// outage cannot destroy a working marketplace.
-    #[test]
-    fn gcs_fetch_classifies_http_failure_and_leaves_the_tree_alone() {
-        let (base_url, server) =
-            spawn_http_server(vec![http_response("404 Not Found", b"no such pointer")]);
-
-        let root = tempfile::tempdir().unwrap();
-        let cache_dir = root.path().join("marketplaces");
-        let install = cache_dir.join(OFFICIAL_MARKETPLACE_NAME);
-        fs::create_dir_all(&install).unwrap();
-        fs::write(install.join("keep.txt"), "keep").unwrap();
-
-        let mut transport = ReqwestMarketplaceGcsTransport::with_base_url(&base_url).unwrap();
-        let mut debug = Vec::new();
-        let fetch = fetch_official_marketplace_from_gcs(
-            &install,
-            &cache_dir,
-            &mut transport,
-            &mut |message, level| debug.push((message.to_owned(), level)),
-        );
-
-        assert_eq!(fetch.outcome, MarketplaceGcsOutcome::Failed);
-        assert_eq!(fetch.error_kind, Some(MarketplaceGcsFailureKind::Http(404)));
-        assert_eq!(fetch.sha, None, "a failure reports no SHA");
-        assert!(!fetch.succeeded());
-        assert_eq!(fetch.event()["error_kind"], json!("http_404"));
-        assert_eq!(debug.len(), 1);
-        assert_eq!(debug[0].1, OfficialMarketplaceLogLevel::Warn);
-        assert!(fs::read_to_string(install.join("keep.txt")).unwrap() == "keep");
-        assert!(
-            fetch.duration_ms < 60_000,
-            "the 404 must not wait out the zip timeout"
-        );
-        server.join().expect("server thread");
-    }
-
-    /// DISCRIMINATES: `installLocation` outside the cache dir is refused before
-    /// any request, which is the gh-32793 guard (a corrupted
-    /// `known_marketplaces.json` naming the user's project must never be `rm`d
-    /// by the swap).
-    #[test]
-    fn gcs_fetch_refuses_a_location_outside_the_cache_dir_without_asking() {
-        let root = tempfile::tempdir().unwrap();
-        let cache_dir = root.path().join("marketplaces");
-        let outside = root.path().join("project");
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("precious.txt"), "keep").unwrap();
-
-        let mut transport =
-            ReqwestMarketplaceGcsTransport::with_base_url("http://127.0.0.1:1").unwrap();
-        let mut debug = Vec::new();
-        let fetch = fetch_official_marketplace_from_gcs(
-            &outside,
-            &cache_dir,
-            &mut transport,
-            &mut |message, level| debug.push((message.to_owned(), level)),
-        );
-
-        assert_eq!(fetch.outcome, MarketplaceGcsOutcome::Failed);
-        assert_eq!(fetch.error_kind, None, "no request was classified");
-        assert_eq!(debug.len(), 1);
-        assert_eq!(debug[0].1, OfficialMarketplaceLogLevel::Error);
-        assert!(
-            debug[0]
-                .0
-                .starts_with("fetchOfficialMarketplaceFromGcs: refusing path outside cache dir:")
-        );
-        assert!(outside.join("precious.txt").is_file());
-    }
-
-    #[test]
-    fn stale_gcs_staging_dirs_are_swept_but_fresh_ones_and_files_survive() {
-        let root = tempfile::tempdir().unwrap();
-        let parent = root.path();
-        let old = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}old"));
-        let fresh = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}fresh"));
-        let other = parent.join(OFFICIAL_MARKETPLACE_NAME);
-        for path in [&old, &fresh, &other] {
-            fs::create_dir_all(path).unwrap();
-            fs::write(path.join("file"), "x").unwrap();
-        }
-        // A plain file carrying the prefix is not a staging tree and must be
-        // skipped rather than treated as a crash leftover.
-        let decoy = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}file"));
-        fs::write(&decoy, "x").unwrap();
-
-        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-        filetime::set_file_mtime(&old, filetime::FileTime::from_system_time(stale)).unwrap();
-
-        let removed = cleanup_stale_gcs_staging_dirs(parent, GCS_MARKETPLACE_STAGING_MAX_AGE);
-        assert_eq!(removed, 1, "only the aged staging directory is removed");
-        assert!(!old.exists());
-        assert!(fresh.is_dir(), "a concurrent fetch's fresh tree survives");
-        assert!(other.is_dir(), "non-staging cache entries survive");
-        assert!(
-            decoy.is_file(),
-            "a prefixed file is not a staging directory"
-        );
-    }
-
-    #[cfg(windows)]
-    fn create_dir_symlink_for_test(target: &Path, link: &Path) -> bool {
-        std::os::windows::fs::symlink_dir(target, link).is_ok()
-    }
-
-    #[cfg(unix)]
-    fn create_dir_symlink_for_test(target: &Path, link: &Path) -> bool {
-        std::os::unix::fs::symlink(target, link).is_ok()
-    }
-
-    #[cfg(not(any(windows, unix)))]
-    fn create_dir_symlink_for_test(_target: &Path, _link: &Path) -> bool {
-        false
-    }
-
-    /// A link named like a staging tree must never be followed. `file_type`
-    /// (unlike `metadata`) reports the link itself, so it is skipped; following
-    /// it would let cleanup walk out of the cache directory. `older_than` is
-    /// zero so age cannot be what saves the link.
-    #[test]
-    fn stale_gcs_staging_cleanup_never_follows_a_symlink() {
-        let root = tempfile::tempdir().unwrap();
-        let parent = root.path();
-        let target = parent.join("live-target");
-        fs::create_dir_all(&target).unwrap();
-        fs::write(target.join("keep.txt"), "keep").unwrap();
-        let link = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}link"));
-        if !create_dir_symlink_for_test(&target, &link) {
-            // Windows without the symlink privilege (or a filesystem without
-            // links): the behaviour is unreachable on this host.
-            return;
-        }
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "fixture must be a link"
-        );
-
-        let removed = cleanup_stale_gcs_staging_dirs(parent, Duration::ZERO);
-        assert_eq!(removed, 0, "a symlink is not a staging directory");
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "the link itself survives"
-        );
-        assert_eq!(
-            fs::read_to_string(target.join("keep.txt")).unwrap(),
-            "keep",
-            "the link target is never walked or removed"
-        );
-    }
-
-    /// Several cleaners race over the same directory. Aged trees are reaped,
-    /// fresh ones (a concurrent fetch's staging tree) survive the age gate, and
-    /// no cleaner errors out. The return value may over-count because
-    /// [`remove_tree`] treats a tree another cleaner just removed as success;
-    /// the filesystem outcome is what matters.
-    #[test]
-    fn concurrent_stale_gcs_staging_cleanups_reap_only_aged_trees() {
-        use std::sync::{Arc, Barrier};
-
-        let root = tempfile::tempdir().unwrap();
-        let parent = root.path();
-        let stale_age = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
-        let mut aged = Vec::new();
-        let mut fresh = Vec::new();
-        for index in 0..8 {
-            let old = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}old{index}"));
-            let new = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}fresh{index}"));
-            for path in [&old, &new] {
-                fs::create_dir_all(path).unwrap();
-                fs::write(path.join("partial"), "x").unwrap();
-            }
-            filetime::set_file_mtime(&old, filetime::FileTime::from_system_time(stale_age))
-                .unwrap();
-            aged.push(old);
-            fresh.push(new);
-        }
-
-        let barrier = Arc::new(Barrier::new(4));
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let parent = parent.to_path_buf();
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    cleanup_stale_gcs_staging_dirs(&parent, GCS_MARKETPLACE_STAGING_MAX_AGE)
-                })
-            })
-            .collect();
-        let removed: usize = handles
-            .into_iter()
-            .map(|handle| handle.join().expect("cleaner thread"))
-            .sum();
-
-        assert!(
-            removed >= aged.len(),
-            "every aged tree is reported at least once, got {removed}"
-        );
-        for path in aged {
-            assert!(!path.exists(), "an aged tree is gone: {}", path.display());
-        }
-        for path in fresh {
-            assert!(
-                path.is_dir(),
-                "a concurrent fetch's fresh tree survives: {}",
-                path.display()
-            );
-        }
-    }
-
-    #[test]
-    fn gcs_fetch_sweeps_aged_staging_trees_even_when_the_fetch_fails() {
-        struct OfflineTransport;
-        impl MarketplaceGcsTransport for OfflineTransport {
-            fn get_text(
-                &mut self,
-                _url: &str,
-                _timeout: Duration,
-            ) -> MarketplaceGcsTransportResult<String> {
-                Err(MarketplaceGcsTransportError::new(
-                    MarketplaceGcsFailureKind::Network,
-                    "offline",
-                ))
-            }
-            fn get_bytes(
-                &mut self,
-                _url: &str,
-                _timeout: Duration,
-            ) -> MarketplaceGcsTransportResult<Vec<u8>> {
-                unreachable!("the latest pointer fails before the zip leg")
-            }
-        }
-
-        let root = tempfile::tempdir().unwrap();
-        let cache_dir = root.path().join("marketplaces");
-        let install = cache_dir.join(OFFICIAL_MARKETPLACE_NAME);
-        fs::create_dir_all(&install).unwrap();
-        fs::write(install.join("keep.txt"), "keep").unwrap();
-        let stale = cache_dir.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}crashed"));
-        fs::create_dir_all(&stale).unwrap();
-        fs::write(stale.join("partial"), "x").unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-        filetime::set_file_mtime(&stale, filetime::FileTime::from_system_time(old)).unwrap();
-
-        let fetch = fetch_official_marketplace_from_gcs(
-            &install,
-            &cache_dir,
-            &mut OfflineTransport,
-            &mut |_, _| {},
-        );
-        assert_eq!(fetch.outcome, MarketplaceGcsOutcome::Failed);
-        assert!(!stale.exists(), "the aged staging tree is swept");
-        assert_eq!(
-            fs::read_to_string(install.join("keep.txt")).unwrap(),
-            "keep",
-            "cleanup does not touch the live install"
-        );
-    }
-
-    /// A local git repository holding a marketplace manifest, cloned through a
-    /// `file://` URL so the test needs no network. `git` is on `PATH` on this
-    /// host (and is the same binary the production path would use), so this is
-    /// a real clone rather than a mocked one.
-    fn local_git_marketplace(name: &str) -> (tempfile::TempDir, String) {
-        let root = tempfile::tempdir().unwrap();
-        let work = root.path().join("repo");
-        fs::create_dir_all(work.join(".claude-plugin")).unwrap();
-        fs::write(
-            work.join(".claude-plugin/marketplace.json"),
-            format!(r#"{{"name":"{name}","owner":{{"name":"tester"}},"plugins":[]}}"#),
-        )
-        .unwrap();
-        let run = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&work)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_ASKPASS", "")
-                .output()
-                .expect("git must be runnable for this test");
-            assert!(
-                output.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_owned()
-        };
-        run(&["init"]);
-        run(&["add", "."]);
-        run(&[
-            "-c",
-            "user.email=test@example.test",
-            "-c",
-            "user.name=Tester",
-            "commit",
-            "-m",
-            "marketplace fixture",
-        ]);
-        let url = format!("file:///{}", work.to_string_lossy().replace('\\', "/"));
-        (root, url)
-    }
-
-    /// DISCRIMINATES: `materialize_marketplace_source` clones a `git` source
-    /// into a temporary name and renames it to the marketplace's **own** name
-    /// from the manifest (`getCachePathForSource` + the `:1709` rename), so the
-    /// recorded `installLocation` is the directory every later reader looks in.
-    #[test]
-    fn materialize_git_marketplace_renames_the_clone_to_the_manifest_name() {
-        if !command_on_path("git") {
-            return;
-        }
-        let (_repo, url) = local_git_marketplace("demo-tools");
-        let root = tempfile::tempdir().unwrap();
-        let cache_dir = root.path().join("marketplaces");
-
-        let location =
-            materialize_marketplace_source(&cache_dir, &json!({"source": "git", "url": url}), None)
-                .expect("local git source materializes");
-
-        assert_eq!(location, cache_dir.join("demo-tools"));
-        assert!(location.join(".claude-plugin/marketplace.json").is_file());
-        assert!(
-            load_marketplace_manifest(&location).is_ok(),
-            "the materialized tree passes the same reader every consumer uses"
-        );
-        let leftovers: Vec<_> = fs::read_dir(&cache_dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("temp_"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "the temporary clone is renamed, not copied: {leftovers:?}"
-        );
-    }
-
-    /// DISCRIMINATES: the `url` kind is fetched over HTTP and validated before
-    /// anything is registered; an invalid document leaves no cache entry
-    /// behind, which is what stops a broken marketplace from being recorded
-    /// and then failing on every later read.
-    #[test]
-    fn materialize_url_marketplace_validates_before_caching() {
-        let (base_url, server) = spawn_http_server(vec![http_response(
-            "200 OK",
-            b"{\"name\":\"demo\",\"plugins\":\"not-an-array\"}",
-        )]);
-        let root = tempfile::tempdir().unwrap();
-        let cache_dir = root.path().join("marketplaces");
-        let error = materialize_marketplace_source(
-            &cache_dir,
-            &json!({"source": "url", "url": format!("{base_url}/marketplace.json")}),
-            None,
-        )
-        .expect_err("a marketplace without a plugins array must not materialize");
-        assert!(
-            format!("{error:#}").contains("Invalid marketplace schema"),
-            "unexpected error: {error:#}"
-        );
-        let requests = server.join().expect("server thread");
-        assert!(requests[0].starts_with("GET /marketplace.json HTTP/1.1"));
-        assert!(
-            requests[0]
-                .to_ascii_lowercase()
-                .contains("user-agent: claude-code-plugin-manager"),
-            "legacy's plugin-manager User-Agent is sent: {:?}",
-            requests[0]
-        );
-        let entries = fs::read_dir(&cache_dir)
-            .map(|entries| entries.filter_map(|entry| entry.ok()).count())
-            .unwrap_or(0);
-        assert_eq!(entries, 0, "a rejected document leaves no cache file");
-    }
-
-    /// DISCRIMINATES: a `url` source materializes to `{cache}/{name}` (the
-    /// extensionless file legacy's own rename produces) and a later refresh
-    /// rewrites that same path in place rather than creating a second file.
-    #[test]
-    fn materialize_url_marketplace_then_refresh_rewrites_in_place() {
-        let first = br#"{"name":"demo","owner":{"name":"t"},"plugins":[]}"#.to_vec();
-        let second =
-            br#"{"name":"demo","owner":{"name":"t"},"description":"v2","plugins":[]}"#.to_vec();
-        let (base_url, server) = spawn_http_server(vec![
-            http_response("200 OK", &first),
-            http_response("200 OK", &second),
-        ]);
-        let root = tempfile::tempdir().unwrap();
-        let cache_dir = root.path().join("marketplaces");
-        let source = json!({"source": "url", "url": format!("{base_url}/marketplace.json")});
-
-        let location =
-            materialize_marketplace_source(&cache_dir, &source, None).expect("first fetch");
-        assert_eq!(location, cache_dir.join("demo"));
-        assert!(location.is_file(), "a url marketplace caches as one file");
-
-        refresh_marketplace_source(&source, &location, true, None, &mut |_, _| {})
-            .expect("refresh rewrites in place");
-        let written: Value = serde_json::from_str(&fs::read_to_string(&location).unwrap()).unwrap();
-        assert_eq!(written["description"], json!("v2"));
-        assert_eq!(
-            fs::read_dir(&cache_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .count(),
-            1,
-            "refresh does not leave a second cache file"
-        );
-        server.join().expect("server thread");
-    }
-
-    /// DISCRIMINATES: registering a materialized marketplace writes the entry
-    /// the startup check would write — name, source object, install location
-    /// and a `lastUpdated` stamp — so the git fallback lands in the same state
-    /// the GCS branch produces.
-    #[test]
-    fn registering_a_materialized_marketplace_records_the_gcs_shape() {
-        let root = tempfile::tempdir().unwrap();
-        let config_root = root.path().join("config");
-        let cache_dir = marketplace_cache_dir(&config_root);
-        let source = json!({"source": "git", "url": "https://example.test/demo.git"});
-        let install_location = cache_dir.join("demo");
-        fs::create_dir_all(install_location.join(".claude-plugin")).unwrap();
-        fs::write(
-            install_location.join(".claude-plugin/marketplace.json"),
-            r#"{"name":"demo","owner":{"name":"t"},"plugins":[]}"#,
-        )
-        .unwrap();
-
-        register_materialized_marketplace(&config_root, &source, &install_location).unwrap();
-
-        let known = read_known_marketplaces(&config_root).unwrap();
-        let entry = &known["demo"];
-        assert_eq!(entry.source, source);
-        assert_eq!(entry.install_location, install_location);
-        assert!(entry.last_updated.is_some());
-        assert_eq!(
-            entry.auto_update, None,
-            "a materialized entry records no autoUpdate, so the official default applies"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

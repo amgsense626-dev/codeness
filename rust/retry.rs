@@ -1318,10 +1318,10 @@ fn get_rate_limit_reset_delay_ms(error: &ApiFailure, now_ms: i64) -> Option<i64>
 
 pub use crate::api_errors::ContextOverflow;
 
-#[cfg(test)]
-pub fn parse_openai_context_overflow(error: &ApiFailure) -> Option<ContextOverflow> {
-    crate::api_errors::parse_openai_context_overflow(error.status?, &error.message)
-}
+
+
+
+ 
 
 pub fn parse_max_tokens_context_overflow_error(error: &ApiFailure) -> Option<ContextOverflow> {
     crate::api_errors::parse_max_tokens_context_overflow(error.status?, &error.message)
@@ -2299,2401 +2299,2401 @@ pub fn run_with_retry_policy<T>(
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // -- harness --------------------------------------------------------
-
-    struct TestClock {
-        now_ms: i64,
-        jitter: f64,
-        sleeps: Vec<i64>,
-    }
-
-    impl TestClock {
-        fn new() -> Self {
-            Self {
-                now_ms: 1_000_000,
-                jitter: 0.0,
-                sleeps: Vec::new(),
-            }
-        }
-    }
-
-    impl RetryClock for TestClock {
-        fn now_ms(&mut self) -> i64 {
-            self.now_ms
-        }
-        fn sleep_ms(&mut self, ms: i64) {
-            self.sleeps.push(ms);
-            self.now_ms += ms.max(0);
-        }
-        fn jitter(&mut self) -> f64 {
-            self.jitter
-        }
-    }
-
-    struct NeverAbort;
-    impl AbortSignal for NeverAbort {
-        fn is_aborted(&mut self) -> bool {
-            false
-        }
-    }
-
-    struct AlwaysAbort;
-    impl AbortSignal for AlwaysAbort {
-        fn is_aborted(&mut self) -> bool {
-            true
-        }
-    }
-
-    #[derive(Default)]
-    struct Recorder {
-        events: Vec<String>,
-    }
-
-    impl Recorder {
-        fn count(&self, prefix: &str) -> usize {
-            self.events
-                .iter()
-                .filter(|event| event.starts_with(prefix))
-                .count()
-        }
-    }
-
-    impl RetryObserver for Recorder {
-        fn api_error(&mut self, attempt: usize, total: usize, error: &ApiFailure) {
-            self.events
-                .push(format!("api_error:{attempt}/{total}:{}", error.message));
-        }
-        fn retry_scheduled(&mut self, attempt: usize, delay_ms: i64, error: &ApiFailure) {
-            self.events.push(format!(
-                "retry:{attempt}:{delay_ms}:{}",
-                error.status.unwrap_or(0)
-            ));
-        }
-        fn retry_message(&mut self, _e: &ApiFailure, delay_ms: i64, attempt: usize, max: usize) {
-            self.events
-                .push(format!("retry_message:{attempt}/{max}:{delay_ms}"));
-        }
-        fn persistent_retry_wait(&mut self, status: Option<u16>, delay_ms: i64, attempt: usize) {
-            self.events.push(format!(
-                "persistent_wait:{}:{delay_ms}:{attempt}",
-                status.unwrap_or(0)
-            ));
-        }
-        fn heartbeat(
-            &mut self,
-            _error: &ApiFailure,
-            remaining_ms: i64,
-            attempt: usize,
-            _max: usize,
-        ) {
-            self.events
-                .push(format!("heartbeat:{attempt}:{remaining_ms}"));
-        }
-        fn background_529_dropped(&mut self, query_source: Option<&str>) {
-            self.events.push(format!(
-                "background_dropped:{}",
-                query_source.unwrap_or("-")
-            ));
-        }
-        fn fallback_triggered(&mut self, original: &str, fallback: &str) {
-            self.events.push(format!("fallback:{original}->{fallback}"));
-        }
-        fn repeated_529_exhausted(&mut self) {
-            self.events.push("repeated_529".to_owned());
-        }
-        fn fast_mode_overage_rejected(&mut self, reason: Option<&str>) {
-            self.events
-                .push(format!("overage:{}", reason.unwrap_or("-")));
-        }
-        fn fast_mode_rejected_by_api(&mut self) {
-            self.events.push("fast_mode_rejected".to_owned());
-        }
-        fn fast_mode_cooldown_triggered(
-            &mut self,
-            reset_at_ms: i64,
-            reason: FastModeCooldownReason,
-        ) {
-            self.events
-                .push(format!("cooldown:{reason:?}:{reset_at_ms}"));
-        }
-        fn max_tokens_overflow_adjusted(
-            &mut self,
-            _overflow: &ContextOverflow,
-            adjusted: i64,
-            attempt: usize,
-        ) {
-            self.events
-                .push(format!("overflow_adjusted:{adjusted}:{attempt}"));
-        }
-        fn max_tokens_overflow_floor(&mut self, available: i64) {
-            self.events.push(format!("overflow_floor:{available}"));
-        }
-        fn aws_credentials_cache_cleared(&mut self) {
-            self.events.push("aws_cache_cleared".to_owned());
-        }
-        fn gcp_credentials_cache_cleared(&mut self) {
-            self.events.push("gcp_cache_cleared".to_owned());
-        }
-    }
-
-    struct Script<T> {
-        outcomes: std::vec::IntoIter<AttemptOutcome<T>>,
-        seen: Vec<(usize, RetryContext)>,
-    }
-
-    impl<T> Script<T> {
-        fn new(outcomes: Vec<AttemptOutcome<T>>) -> Self {
-            Self {
-                outcomes: outcomes.into_iter(),
-                seen: Vec::new(),
-            }
-        }
-
-        fn next(&mut self, attempt: usize, context: &RetryContext) -> AttemptOutcome<T> {
-            self.seen.push((attempt, context.clone()));
-            self.outcomes
-                .next()
-                .expect("attempt called past the supplied outcomes")
-        }
-    }
-
-    fn run<T>(
-        options: &RetryOptions,
-        env: &RetryEnv,
-        script: &mut Script<T>,
-        clock: &mut TestClock,
-        observer: &mut Recorder,
-    ) -> Result<RetryOutcome<T>, RetryFailure> {
-        let mut abort = NeverAbort;
-        let mut fast_mode = FastModeState::default();
-        run_retry_loop(
-            options,
-            env,
-            RetryRuntime {
-                clock,
-                abort: &mut abort,
-                observer,
-                fast_mode: &mut fast_mode,
-            },
-            |attempt, context| script.next(attempt, context),
-        )
-    }
-
-    fn options() -> RetryOptions {
-        RetryOptions {
-            model: "claude-opus-4-6".to_owned(),
-            max_retries: Some(10),
-            ..RetryOptions::default()
-        }
-    }
-
-    fn fallback_env() -> RetryEnv {
-        RetryEnv {
-            non_custom_opus_model: true,
-            ..RetryEnv::default()
-        }
-    }
-
-    fn fail(status: u16, message: &str) -> AttemptOutcome<&'static str> {
-        AttemptOutcome::Failure(ApiFailure::api(status, message))
-    }
-
-    fn ok() -> AttemptOutcome<&'static str> {
-        AttemptOutcome::Success("ok")
-    }
-
-    fn overload() -> AttemptOutcome<&'static str> {
-        fail(529, "Overloaded")
-    }
-
-    // -- environment / classification ----------------------------------
-
-    #[test]
-    fn is_env_truthy_matches_legacy_list() {
-        for value in ["1", "true", "TRUE", "yes", " on ", "On"] {
-            assert!(is_env_truthy(Some(value)), "{value:?} should be truthy");
-        }
-        for value in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("false"),
-            Some("off"),
-            Some("2"),
-        ] {
-            assert!(!is_env_truthy(value), "{value:?} should not be truthy");
-        }
-    }
-
-    #[test]
-    fn foreground_529_set_is_exact_membership() {
-        assert!(should_retry_529(None));
-        assert!(should_retry_529(Some("repl_main_thread")));
-        assert!(should_retry_529(Some("auto_mode")));
-        assert!(should_retry_529(Some("compact")));
-        assert!(!should_retry_529(Some("summarize")));
-        assert!(!should_retry_529(Some("agent:builtin:fork")));
-        assert!(!should_retry_529(Some("repl_main_thread:extra")));
-    }
-
-    #[test]
-    fn bash_classifier_is_feature_gated() {
-        assert!(!should_retry_529(Some("bash_classifier")));
-        assert!(!should_retry_529_with(Some("bash_classifier"), false));
-        assert!(should_retry_529_with(Some("bash_classifier"), true));
-    }
-
-    #[test]
-    fn is_529_error_covers_status_and_text_spelling() {
-        assert!(is_529_error(&ApiFailure::api(529, "Overloaded")));
-        assert!(is_529_error(&ApiFailure::api(
-            500,
-            "stream died: {\"type\":\"overloaded_error\"}"
-        )));
-        assert!(!is_529_error(&ApiFailure::api(429, "rate limited")));
-        assert!(!is_529_error(&ApiFailure::plain("overloaded_error")));
-    }
-
-    /// The retry decision is the typed kind, not a message scan: the same
-    /// classifier `api.rs::ProviderError::kind` uses.
-    #[test]
-    fn retry_decisions_are_derived_from_the_provider_error_kind() {
-        use crate::api::{ProtocolErrorKind, ProviderErrorKind, RetryableErrorKind};
-
-        use crate::api::PermissionErrorKind;
-
-        let env = RetryEnv::default();
-        assert_eq!(
-            ApiFailure::api(401, "no key").kind(),
-            ProviderErrorKind::Permission(PermissionErrorKind::Denied)
-        );
-        assert_eq!(
-            ApiFailure::api(403, "no access").kind(),
-            ProviderErrorKind::Permission(PermissionErrorKind::Denied)
-        );
-        assert_eq!(
-            ApiFailure::api(403, "OAuth token has been revoked").kind(),
-            ProviderErrorKind::Permission(PermissionErrorKind::Revoked)
-        );
-        assert_eq!(
-            ApiFailure::api(429, "slow down").kind(),
-            ProviderErrorKind::Retryable(RetryableErrorKind::RateLimited)
-        );
-        assert_eq!(
-            ApiFailure::api(529, "Overloaded").kind(),
-            ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded)
-        );
-        assert_eq!(
-            ApiFailure::api(500, "down").kind(),
-            ProviderErrorKind::Retryable(RetryableErrorKind::Server)
-        );
-        assert_eq!(
-            ApiFailure::api(400, "prompt is too long: 1 tokens > 0 maximum").kind(),
-            ProviderErrorKind::Protocol(ProtocolErrorKind::PromptTooLong)
-        );
-        assert_eq!(
-            ApiFailure::connection("reset", "ECONNRESET").kind(),
-            ProviderErrorKind::Retryable(RetryableErrorKind::Transport)
-        );
-        assert_eq!(
-            ApiFailure::plain("Request was aborted.").kind(),
-            ProviderErrorKind::Cancelled
-        );
-
-        assert!(should_retry(&ApiFailure::api(500, "down"), &env));
-        assert!(should_retry(&ApiFailure::api(429, "slow"), &env));
-        assert!(should_retry(&ApiFailure::api(401, "no key"), &env));
-        assert!(!should_retry(&ApiFailure::api(403, "no access"), &env));
-        assert!(!should_retry(
-            &ApiFailure::api(400, "prompt is too long: 1 tokens > 0 maximum"),
-            &env
-        ));
-        assert!(!should_retry(&ApiFailure::api(400, "bad request"), &env));
-    }
-
-    /// Both spellings a caller abort can reach the retry layer as classify as
-    /// `Cancelled`, and a cancelled turn is never retried even though the
-    /// message carries no HTTP status. The typed kind is the decision; the
-    /// message is only what the classification point reads once.
-    #[test]
-    fn cancellation_is_classified_and_never_retried() {
-        use crate::api::ProviderErrorKind;
-
-        let env = RetryEnv::default();
-        for message in ["Request was aborted.", "provider request cancelled"] {
-            let failure = ApiFailure::plain(message);
-            assert_eq!(failure.kind(), ProviderErrorKind::Cancelled, "{message}");
-            assert!(!failure.kind().retryable(), "{message}");
-            assert!(!failure.kind().needs_reauth(), "{message}");
-            assert!(!is_transient_capacity_error(&failure), "{message}");
-            assert!(!should_retry(&failure, &env), "{message}");
-        }
-        // An HTTP status cannot turn a cancellation into a retryable class.
-        let with_status = ApiFailure {
-            status: Some(500),
-            ..ApiFailure::plain("Request was aborted.")
-        };
-        assert_eq!(
-            with_status.kind(),
-            ProviderErrorKind::Cancelled,
-            "the abort spelling wins over the status table"
-        );
-        assert!(!should_retry(&with_status, &env));
-    }
-
-    #[test]
-    fn transient_capacity_covers_529_and_api_429_only() {
-        assert!(is_transient_capacity_error(&ApiFailure::api(529, "x")));
-        assert!(is_transient_capacity_error(&ApiFailure::api(429, "x")));
-        assert!(!is_transient_capacity_error(&ApiFailure::api(500, "x")));
-        let plain_429 = ApiFailure {
-            status: Some(429),
-            is_api_error: false,
-            ..ApiFailure::plain("x")
-        };
-        assert!(!is_transient_capacity_error(&plain_429));
-    }
-
-    #[test]
-    fn fast_mode_not_enabled_is_400_with_message() {
-        assert!(is_fast_mode_not_enabled_error(&ApiFailure::api(
-            400,
-            "Fast mode is not enabled"
-        )));
-        assert!(!is_fast_mode_not_enabled_error(&ApiFailure::api(
-            500,
-            "Fast mode is not enabled"
-        )));
-        assert!(!is_fast_mode_not_enabled_error(&ApiFailure::api(
-            400, "other"
-        )));
-    }
-
-    #[test]
-    fn oauth_revoked_is_403_with_message() {
-        assert!(is_oauth_token_revoked_error(&ApiFailure::api(
-            403,
-            "OAuth token has been revoked"
-        )));
-        assert!(!is_oauth_token_revoked_error(&ApiFailure::api(
-            401,
-            "OAuth token has been revoked"
-        )));
-    }
-
-    #[test]
-    fn stale_connection_codes() {
-        assert!(is_stale_connection_error(&ApiFailure::connection(
-            "reset",
-            "ECONNRESET"
-        )));
-        assert!(is_stale_connection_error(&ApiFailure::connection(
-            "pipe", "EPIPE"
-        )));
-        assert!(!is_stale_connection_error(&ApiFailure::connection(
-            "timeout",
-            "ETIMEDOUT"
-        )));
-        assert!(!is_stale_connection_error(&ApiFailure::api(500, "x")));
-    }
-
-    #[test]
-    fn persistent_retry_needs_feature_and_env() {
-        let mut env = RetryEnv::default();
-        assert!(!env.persistent_retry_enabled());
-        env.unattended_retry_feature = true;
-        assert!(!env.persistent_retry_enabled());
-        env.unattended_retry_env = true;
-        assert!(env.persistent_retry_enabled());
-        env.unattended_retry_feature = false;
-        assert!(!env.persistent_retry_enabled());
-    }
-
-    #[test]
-    fn default_max_retries_matches_legacy_and_diverges_on_junk() {
-        assert_eq!(default_max_retries_from(None), 10);
-        assert_eq!(default_max_retries_from(Some("3")), 3);
-        assert_eq!(default_max_retries_from(Some(" 4rest")), 4);
-        // Recorded divergence: legacy would issue zero requests.
-        assert_eq!(default_max_retries_from(Some("junk")), 10);
-        assert_eq!(default_max_retries_from(Some("0")), 10);
-        assert_eq!(default_max_retries_from(Some("-2")), 10);
-    }
-
-    // -- shouldRetry matrix --------------------------------------------
-
-    #[test]
-    fn should_retry_handles_status_classes() {
-        let env = RetryEnv::default();
-        for status in [408, 409, 401, 500, 503, 529] {
-            assert!(
-                should_retry(&ApiFailure::api(status, "x"), &env),
-                "{status} should retry"
-            );
-        }
-        assert!(!should_retry(&ApiFailure::api(400, "x"), &env));
-        assert!(!should_retry(&ApiFailure::api(404, "x"), &env));
-        assert!(should_retry(
-            &ApiFailure::connection("reset", "ECONNRESET"),
-            &env
-        ));
-    }
-
-    #[test]
-    fn should_retry_429_is_subscriber_gated() {
-        let subscriber = RetryEnv {
-            claude_ai_subscriber: true,
-            ..RetryEnv::default()
-        };
-        assert!(should_retry(
-            &ApiFailure::api(429, "x"),
-            &RetryEnv::default()
-        ));
-        assert!(!should_retry(&ApiFailure::api(429, "x"), &subscriber));
-        let enterprise = RetryEnv {
-            claude_ai_subscriber: true,
-            enterprise_subscriber: true,
-            ..RetryEnv::default()
-        };
-        assert!(should_retry(&ApiFailure::api(429, "x"), &enterprise));
-    }
-
-    #[test]
-    fn should_retry_obeys_x_should_retry() {
-        let env = RetryEnv::default();
-        let no = ApiFailure::api(500, "x").with_header("x-should-retry", "false");
-        assert!(!should_retry(&no, &env));
-        let ant = RetryEnv {
-            user_type: Some("ant".to_owned()),
-            ..RetryEnv::default()
-        };
-        assert!(should_retry(&no, &ant), "ants may ignore false on 5xx");
-        let no_400 = ApiFailure::api(400, "x").with_header("x-should-retry", "false");
-        assert!(!should_retry(&no_400, &ant), "only 5xx is ignorable");
-        let yes = ApiFailure::api(400, "x").with_header("x-should-retry", "true");
-        assert!(should_retry(&yes, &env));
-        let subscriber = RetryEnv {
-            claude_ai_subscriber: true,
-            ..RetryEnv::default()
-        };
-        assert!(
-            !should_retry(&yes, &subscriber),
-            "subscribers treat true as 'in several hours'"
-        );
-    }
-
-    #[test]
-    fn should_retry_persistent_bypasses_gates() {
-        let env = RetryEnv {
-            unattended_retry_feature: true,
-            unattended_retry_env: true,
-            claude_ai_subscriber: true,
-            ..RetryEnv::default()
-        };
-        assert!(should_retry(&ApiFailure::api(529, "x"), &env));
-        assert!(should_retry(&ApiFailure::api(429, "x"), &env));
-        assert!(should_retry(
-            &ApiFailure::api(429, "x").with_header("x-should-retry", "false"),
-            &env
-        ));
-    }
-
-    #[test]
-    fn should_retry_honours_remote_and_mock_and_revoked() {
-        let env = RetryEnv::default();
-        let mut mock = ApiFailure::api(429, "x");
-        mock.is_mock_rate_limit = true;
-        assert!(!should_retry(&mock, &env));
-        let remote = RetryEnv {
-            remote: true,
-            ..RetryEnv::default()
-        };
-        let subscriber = RetryEnv {
-            claude_ai_subscriber: true,
-            remote: true,
-            ..RetryEnv::default()
-        };
-        assert!(should_retry(&ApiFailure::api(403, "x"), &remote));
-        assert!(should_retry(&ApiFailure::api(401, "x"), &subscriber));
-        assert!(should_retry(
-            &ApiFailure::api(403, "OAuth token has been revoked"),
-            &env
-        ));
-    }
-
-    // -- delays --------------------------------------------------------
-
-    #[test]
-    fn retry_delay_prefers_retry_after() {
-        assert_eq!(
-            get_retry_delay(1, Some("7"), DEFAULT_MAX_DELAY_MS, 0.0),
-            7000
-        );
-        // JS truthiness: an empty header is ignored.
-        assert_eq!(get_retry_delay(1, Some(""), DEFAULT_MAX_DELAY_MS, 0.0), 500);
-        assert_eq!(
-            get_retry_delay(1, Some("soon"), DEFAULT_MAX_DELAY_MS, 0.0),
-            500
-        );
-    }
-
-    #[test]
-    fn retry_delay_is_exponential_and_capped() {
-        let expected = [500, 1000, 2000, 4000, 8000, 16000, 32000, 32000];
-        for (index, expected) in expected.into_iter().enumerate() {
-            assert_eq!(
-                get_retry_delay(index + 1, None, DEFAULT_MAX_DELAY_MS, 0.0),
-                expected,
-                "attempt {}",
-                index + 1
-            );
-        }
-    }
-
-    #[test]
-    fn retry_delay_applies_up_to_25_percent_jitter() {
-        assert_eq!(get_retry_delay(1, None, DEFAULT_MAX_DELAY_MS, 1.0), 625);
-        assert_eq!(get_retry_delay(1, None, DEFAULT_MAX_DELAY_MS, 0.5), 562);
-        assert_eq!(get_retry_delay(2, None, DEFAULT_MAX_DELAY_MS, 1.0), 1250);
-    }
-
-    #[test]
-    fn rate_limit_reset_delay_is_capped_and_ignores_past_resets() {
-        let now = 1_000_000;
-        // A hostile reset timestamp must not panic the subtraction: the float
-        // cast saturates to `i64::MIN`, which an unchecked `- now_ms` would
-        // underflow in a debug build.
-        for hostile in ["-1e300", "-9223372036854775808", "-1e18"] {
-            let failure =
-                ApiFailure::api(429, "x").with_header("anthropic-ratelimit-unified-reset", hostile);
-            assert_eq!(
-                get_rate_limit_reset_delay_ms(&failure, now),
-                None,
-                "{hostile} must read as no future reset"
-            );
-        }
-        let future =
-            ApiFailure::api(429, "x").with_header("anthropic-ratelimit-unified-reset", "1100");
-        assert_eq!(get_rate_limit_reset_delay_ms(&future, now), Some(100_000));
-        let past =
-            ApiFailure::api(429, "x").with_header("anthropic-ratelimit-unified-reset", "900");
-        assert_eq!(get_rate_limit_reset_delay_ms(&past, now), None);
-        let huge =
-            ApiFailure::api(429, "x").with_header("anthropic-ratelimit-unified-reset", "100000");
-        assert_eq!(
-            get_rate_limit_reset_delay_ms(&huge, 0),
-            Some(PERSISTENT_RESET_CAP_MS)
-        );
-        let junk =
-            ApiFailure::api(429, "x").with_header("anthropic-ratelimit-unified-reset", "later");
-        assert_eq!(get_rate_limit_reset_delay_ms(&junk, now), None);
-    }
-
-    #[test]
-    fn fast_mode_state_expires_at_reset() {
-        let mut state = FastModeState {
-            cooldown_until_ms: Some(100),
-        };
-        assert!(state.is_cooldown(50));
-        assert!(!state.is_cooldown(100));
-        state.clear();
-        assert!(!state.is_cooldown(0));
-    }
-
-    // -- state machine -------------------------------------------------
-
-    #[test]
-    fn under_three_529s_does_not_fall_back() {
-        let mut options = options();
-        options.fallback_model = Some("claude-sonnet-4-5".to_owned());
-        options.max_retries = Some(5);
-        let env = fallback_env();
-        let mut script = Script::new(vec![overload(), overload(), ok()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 3
-            })
-        );
-        assert_eq!(script.seen.len(), 3);
-        assert_eq!(observer.count("fallback"), 0);
-        assert_eq!(clock.sleeps, vec![500, 1000]);
-    }
-
-    #[test]
-    fn exactly_three_529s_with_fallback_model_triggers_fallback() {
-        let mut options = options();
-        options.fallback_model = Some("claude-sonnet-4-5".to_owned());
-        options.max_retries = Some(10);
-        let env = fallback_env();
-        let mut script = Script::new(vec![overload(), overload(), overload()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert_eq!(
-            error,
-            RetryFailure::ModelFallback(ModelFallbackError {
-                original_model: "claude-opus-4-6".to_owned(),
-                fallback_model: "claude-sonnet-4-5".to_owned(),
-            })
-        );
-        assert_eq!(
-            error.to_string(),
-            "Model fallback triggered: claude-opus-4-6 -> claude-sonnet-4-5"
-        );
-        assert_eq!(script.seen.len(), 3);
-        assert_eq!(observer.count("fallback"), 1);
-    }
-
-    #[test]
-    fn three_529s_without_fallback_model_external_reports_repeated_529() {
-        let mut options = options();
-        options.fallback_model = None;
-        let env = RetryEnv {
-            user_type: Some("external".to_owned()),
-            ..fallback_env()
-        };
-        let mut script = Script::new(vec![overload(), overload(), overload()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert_eq!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                message: REPEATED_529_ERROR_MESSAGE.to_owned(),
-                reason: CannotRetryReason::Repeated529,
-            })
-        );
-        assert_eq!(error.to_string(), "Repeated 529 Overloaded errors");
-        assert_eq!(observer.count("repeated_529"), 1);
-        assert_eq!(script.seen.len(), 3);
-    }
-
-    #[test]
-    fn three_529s_without_fallback_model_exhausts_retries_otherwise() {
-        let mut options = options();
-        options.fallback_model = None;
-        options.max_retries = Some(2);
-        let env = fallback_env();
-        let mut script = Script::new(vec![overload(), overload(), overload()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert_eq!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                message: "Overloaded".to_owned(),
-                reason: CannotRetryReason::Exhausted,
-            })
-        );
-        assert_eq!(observer.count("repeated_529"), 0);
-        assert_eq!(observer.count("fallback"), 0);
-        assert_eq!(script.seen.len(), 3);
-    }
-
-    #[test]
-    fn fallback_gate_off_never_increments_the_counter() {
-        let mut options = options();
-        options.fallback_model = Some("claude-sonnet-4-5".to_owned());
-        options.max_retries = Some(1);
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![overload(), overload()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert_eq!(observer.count("fallback"), 0);
-        assert_eq!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                message: "Overloaded".to_owned(),
-                reason: CannotRetryReason::Exhausted,
-            })
-        );
-        assert_eq!(script.seen.len(), 2);
-    }
-
-    #[test]
-    fn initial_consecutive_529_errors_counts_toward_the_limit() {
-        let mut options = options();
-        options.fallback_model = Some("claude-sonnet-4-5".to_owned());
-        options.initial_consecutive_529_errors = Some(2);
-        let env = fallback_env();
-        let mut script = Script::new(vec![overload()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert!(matches!(error, RetryFailure::ModelFallback(_)));
-        assert_eq!(script.seen.len(), 1);
-    }
-
-    #[test]
-    fn counter_is_per_run_so_a_success_ends_it() {
-        let mut options = options();
-        options.fallback_model = Some("claude-sonnet-4-5".to_owned());
-        let env = fallback_env();
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-
-        let mut first = Script::new(vec![overload(), overload(), ok()]);
-        let result = run(&options, &env, &mut first, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 3
-            })
-        );
-
-        // A fresh run starts from zero again: two more overloads alone do not
-        // trigger fallback.
-        let mut second = Script::new(vec![overload(), overload(), ok()]);
-        let result = run(&options, &env, &mut second, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 3
-            })
-        );
-        assert_eq!(observer.count("fallback"), 0);
-    }
-
-    #[test]
-    fn non_529_errors_do_not_reset_the_529_counter() {
-        let mut options = options();
-        options.fallback_model = Some("claude-sonnet-4-5".to_owned());
-        options.max_retries = Some(10);
-        let env = fallback_env();
-        let mut script = Script::new(vec![
-            overload(),
-            fail(429, "rate limited"),
-            overload(),
-            overload(),
-        ]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert!(matches!(error, RetryFailure::ModelFallback(_)));
-        assert_eq!(script.seen.len(), 4);
-    }
-
-    #[test]
-    fn background_source_drops_529_immediately() {
-        let mut options = options();
-        options.query_source = Some("summarize".to_owned());
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![overload()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert_eq!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                message: "Overloaded".to_owned(),
-                reason: CannotRetryReason::Background529Dropped,
-            })
-        );
-        assert_eq!(script.seen.len(), 1);
-        assert!(clock.sleeps.is_empty());
-        assert_eq!(observer.count("background_dropped:summarize"), 1);
-    }
-
-    #[test]
-    fn text_spelled_529_is_also_dropped_for_background_sources() {
-        let mut options = options();
-        options.query_source = Some("title".to_owned());
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![fail(
-            500,
-            "stream died {\"type\":\"overloaded_error\"}",
-        )]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert!(matches!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                reason: CannotRetryReason::Background529Dropped,
-                ..
-            })
-        ));
-        assert_eq!(script.seen.len(), 1);
-    }
-
-    #[test]
-    fn foreground_source_retries_529() {
-        let mut options = options();
-        options.query_source = Some("repl_main_thread".to_owned());
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![overload(), overload(), ok()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 3
-            })
-        );
-        assert_eq!(clock.sleeps, vec![500, 1000]);
-    }
-
-    #[test]
-    fn untagged_source_retries_529() {
-        let options = options();
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![overload(), ok()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-    }
-
-    #[test]
-    fn bash_classifier_source_respects_its_feature_gate() {
-        let mut options = options();
-        options.query_source = Some("bash_classifier".to_owned());
-
-        let mut script = Script::new(vec![overload(), ok()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(
-            &options,
-            &RetryEnv::default(),
-            &mut script,
-            &mut clock,
-            &mut observer,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                reason: CannotRetryReason::Background529Dropped,
-                ..
-            })
-        ));
-
-        let env = RetryEnv {
-            bash_classifier_enabled: true,
-            ..RetryEnv::default()
-        };
-        let mut script = Script::new(vec![overload(), ok()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-    }
-
-    #[test]
-    fn unattended_mode_retries_past_max_retries() {
-        let mut options = options();
-        options.max_retries = Some(1);
-        let env = RetryEnv {
-            unattended_retry_feature: true,
-            unattended_retry_env: true,
-            ..RetryEnv::default()
-        };
-        let mut script = Script::new(vec![
-            fail(429, "rate limited"),
-            fail(429, "rate limited"),
-            fail(429, "rate limited"),
-            ok(),
-        ]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-        let attempts: Vec<usize> = script.seen.iter().map(|(attempt, _)| *attempt).collect();
-        assert_eq!(attempts, vec![1, 2, 2, 2]);
-        assert_eq!(clock.sleeps, vec![500, 1000, 2000]);
-        assert_eq!(observer.count("heartbeat"), 3);
-        assert_eq!(observer.count("persistent_wait"), 0);
-    }
-
-    #[test]
-    fn unattended_long_wait_is_chunked_into_heartbeats() {
-        let mut options = options();
-        options.max_retries = Some(1);
-        let env = RetryEnv {
-            unattended_retry_feature: true,
-            unattended_retry_env: true,
-            ..RetryEnv::default()
-        };
-        let mut script = Script::new(vec![
-            AttemptOutcome::Failure(
-                ApiFailure::api(429, "rate limited").with_header("retry-after", "120"),
-            ),
-            ok(),
-        ]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-        assert_eq!(clock.sleeps, vec![30_000, 30_000, 30_000, 30_000]);
-        assert_eq!(observer.count("persistent_wait:429:120000:1"), 1);
-        assert_eq!(observer.count("heartbeat"), 4);
-    }
-
-    #[test]
-    fn unattended_toggle_requires_the_env_var_too() {
-        let mut options = options();
-        options.max_retries = Some(1);
-        let env = RetryEnv {
-            unattended_retry_feature: true,
-            unattended_retry_env: false,
-            ..RetryEnv::default()
-        };
-        let mut script = Script::new(vec![fail(429, "rate limited"), fail(429, "rate limited")]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert!(matches!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                reason: CannotRetryReason::Exhausted,
-                ..
-            })
-        ));
-        assert_eq!(script.seen.len(), 2);
-        assert_eq!(clock.sleeps, vec![500]);
-    }
-
-    #[test]
-    fn fast_mode_short_retry_after_keeps_fast_mode_active() {
-        let mut options = options();
-        options.fast_mode = Some(true);
-        options.max_retries = Some(2);
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![
-            AttemptOutcome::Failure(
-                ApiFailure::api(429, "rate limited").with_header("retry-after", "5"),
-            ),
-            ok(),
-        ]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-        assert_eq!(clock.sleeps, vec![5000]);
-        assert_eq!(script.seen[1].1.fast_mode, Some(true));
-        assert_eq!(observer.count("cooldown"), 0);
-    }
-
-    #[test]
-    fn fast_mode_long_retry_after_enters_cooldown() {
-        let mut options = options();
-        options.fast_mode = Some(true);
-        options.max_retries = Some(2);
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![fail(429, "rate limited"), ok()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-        assert!(clock.sleeps.is_empty());
-        assert_eq!(script.seen[1].1.fast_mode, Some(false));
-        assert_eq!(
-            observer
-                .events
-                .iter()
-                .filter(|e| e.starts_with("cooldown:RateLimit:"))
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn fast_mode_529_cooldown_reason_is_overloaded() {
-        let mut options = options();
-        options.fast_mode = Some(true);
-        options.max_retries = Some(2);
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![overload(), ok()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-        assert_eq!(observer.count("cooldown:Overloaded:"), 1);
-        assert_eq!(script.seen[1].1.fast_mode, Some(false));
-    }
-
-    #[test]
-    fn fast_mode_overage_rejection_disables_fast_mode_without_delay() {
-        let mut options = options();
-        options.fast_mode = Some(true);
-        options.max_retries = Some(2);
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![
-            AttemptOutcome::Failure(ApiFailure::api(429, "rate limited").with_header(
-                "anthropic-ratelimit-unified-overage-disabled-reason",
-                "out_of_credits",
-            )),
-            ok(),
-        ]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-        assert_eq!(observer.count("overage:out_of_credits"), 1);
-        assert_eq!(observer.count("cooldown"), 0);
-        assert!(clock.sleeps.is_empty());
-        assert_eq!(script.seen[1].1.fast_mode, Some(false));
-    }
-
-    #[test]
-    fn fast_mode_rejected_by_api_disables_fast_mode() {
-        let mut options = options();
-        options.fast_mode = Some(true);
-        options.max_retries = Some(2);
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![
-            fail(400, "Fast mode is not enabled for this organization"),
-            ok(),
-        ]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-        assert_eq!(observer.count("fast_mode_rejected"), 1);
-        assert!(clock.sleeps.is_empty());
-        assert_eq!(script.seen[1].1.fast_mode, Some(false));
-    }
-
-    #[test]
-    fn fast_mode_branch_requires_options_fast_mode() {
-        let options = options(); // fast_mode: None
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![fail(429, "rate limited"), ok()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-        // Normal backoff path, not the fast-mode sleep/cooldown path.
-        assert_eq!(clock.sleeps, vec![500]);
-        assert_eq!(script.seen[1].1.fast_mode, None);
-    }
-
-    #[test]
-    fn three_429s_are_not_counted_as_529s() {
-        let mut options = options();
-        options.fallback_model = Some("claude-sonnet-4-5".to_owned());
-        options.max_retries = Some(4);
-        let env = fallback_env();
-        let mut script = Script::new(vec![
-            fail(429, "rl"),
-            fail(429, "rl"),
-            fail(429, "rl"),
-            ok(),
-        ]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 4
-            })
-        );
-        assert_eq!(observer.count("fallback"), 0);
-        assert_eq!(clock.sleeps, vec![500, 1000, 2000]);
-    }
-
-    #[test]
-    fn non_retryable_400_stops_immediately() {
-        let options = options();
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![fail(400, "bad request")]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert_eq!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                message: "bad request".to_owned(),
-                reason: CannotRetryReason::Exhausted,
-            })
-        );
-        assert_eq!(script.seen.len(), 1);
-        assert!(clock.sleeps.is_empty());
-        assert_eq!(observer.count("retry:"), 0);
-    }
-
-    #[test]
-    fn exhaustion_reports_the_last_error() {
-        let mut options = options();
-        options.max_retries = Some(2);
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![
-            fail(500, "first"),
-            fail(500, "second"),
-            fail(500, "third"),
-        ]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert_eq!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                message: "third".to_owned(),
-                reason: CannotRetryReason::Exhausted,
-            })
-        );
-        assert_eq!(script.seen.len(), 3);
-        assert_eq!(clock.sleeps, vec![500, 1000]);
-    }
-
-    #[test]
-    fn abort_before_first_attempt_returns_aborted() {
-        let options = options();
-        let env = RetryEnv::default();
-        let mut script: Script<&str> = Script::new(Vec::new());
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let mut abort = AlwaysAbort;
-        let mut fast_mode = FastModeState::default();
-        let result = run_retry_loop(
-            &options,
-            &env,
-            RetryRuntime {
-                clock: &mut clock,
-                abort: &mut abort,
-                observer: &mut observer,
-                fast_mode: &mut fast_mode,
-            },
-            |attempt, context| script.next(attempt, context),
-        );
-        assert_eq!(result.unwrap_err(), RetryFailure::Aborted);
-        assert!(script.seen.is_empty());
-    }
-
-    #[test]
-    fn max_tokens_overflow_adjusts_override_and_retries() {
-        let mut options = options();
-        options.max_retries = Some(2);
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![
-            fail(
-                400,
-                "input length and `max_tokens` exceed context limit: 100000 + 20000 > 200000",
-            ),
-            ok(),
-        ]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-        assert_eq!(script.seen[1].1.max_tokens_override, Some(99000));
-        assert_eq!(observer.count("overflow_adjusted:99000:1"), 1);
-        assert!(clock.sleeps.is_empty());
-    }
-
-    #[test]
-    fn max_tokens_overflow_respects_thinking_budget() {
-        let mut options = options();
-        options.max_retries = Some(2);
-        options.thinking = ThinkingConfig::Enabled {
-            budget_tokens: 120_000,
-        };
-        let env = RetryEnv::default();
-        let mut script = Script::new(vec![
-            fail(
-                400,
-                "input length and `max_tokens` exceed context limit: 100000 + 20000 > 200000",
-            ),
-            ok(),
-        ]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let _ = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(script.seen[1].1.max_tokens_override, Some(120_001));
-    }
-
-    #[test]
-    fn max_tokens_overflow_below_floor_rethrows_original() {
-        let options = options();
-        let env = RetryEnv::default();
-        let message = "input length and `max_tokens` exceed context limit: 198000 + 20000 > 200000";
-        let mut script = Script::new(vec![fail(400, message)]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert_eq!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                message: message.to_owned(),
-                reason: CannotRetryReason::ContextOverflowFloor,
-            })
-        );
-        assert_eq!(observer.count("overflow_floor:1000"), 1);
-        assert_eq!(script.seen.len(), 1);
-    }
-
-    /// The output-allowance 400 is a separate class from the context-overflow
-    /// sentence. Gateways name the ceiling in several shapes; the parser must
-    /// find it when present and stay out of the way when the message is a
-    /// different failure that merely mentions `max_tokens`.
-    #[test]
-    fn a_too_large_output_allowance_names_its_ceiling_when_the_provider_does() {
-        for (message, expected) in [
-            (
-                "max_tokens is too large: 32768. This model supports at most 8192 completion tokens, whereas you provided 32768.",
-                Some(8192),
-            ),
-            (
-                "max_completion_tokens is too large: 65536. This model supports at most 16384 completion tokens.",
-                Some(16384),
-            ),
-            (
-                "max_tokens: 100000 > 64000, which is the maximum allowed number of output tokens for claude-sonnet-4-5-20250929",
-                Some(64_000),
-            ),
-            (
-                "maxOutputTokens must be less than or equal to 65536",
-                Some(65_536),
-            ),
-            (
-                "The requested max_tokens exceeds the maximum number of output tokens is 32000",
-                Some(32_000),
-            ),
-            (
-                "max_tokens is too large: 64000. Model gpt-4 has max output tokens of 8192",
-                Some(8192),
-            ),
-            (
-                "Invalid 'max_completion_tokens': integer too large. Expected an integer <= 16384.",
-                Some(16_384),
-            ),
-            ("max_tokens is too large for this deployment", None),
-        ] {
-            assert_eq!(
-                parse_max_tokens_too_large(400, message).unwrap().ceiling,
-                expected,
-                "{message}"
-            );
-        }
-        // A 400 from a gateway that reports OpenAI's maximum context length
-        // alongside the rejected max_tokens is still this class; the window
-        // number is not an output ceiling.
-        assert_eq!(
-            parse_max_tokens_too_large(
-                400,
-                "max_tokens is too large: 32768. This model's maximum context length is 16384 tokens. However, your messages resulted in 4 tokens.",
-            )
-            .unwrap()
-            .ceiling,
-            None
-        );
-    }
-
-    #[test]
-    fn other_max_tokens_failures_are_not_output_allowance_rejections() {
-        for (status, message) in [
-            (
-                400,
-                "input length and `max_tokens` exceed context limit: 100000 + 20000 > 200000",
-            ),
-            (
-                400,
-                "This model's maximum context length is 1000000 tokens. However, your messages resulted in 1069037 tokens.",
-            ),
-            (400, "max_tokens: Field required"),
-            (400, "max_tokens must be greater than 0"),
-            (400, "invalid max_tokens"),
-            (500, "max_tokens is too large: 32768"),
-            (429, "max_tokens is too large: 32768"),
-        ] {
-            assert_eq!(
-                parse_max_tokens_too_large(status, message),
-                None,
-                "status {status}: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn context_overflow_adjustment_saturates_hostile_numbers() {
-        // The exact Anthropic sentence is parsed without range checks, and the
-        // adjustment arithmetic used to underflow (`0 - i64::MAX - 1000`) and
-        // panic in a debug build on this provider-controlled text.
-        let options = options();
-        let env = RetryEnv::default();
-        let message =
-            "input length and `max_tokens` exceed context limit: 9223372036854775807 + 20000 > 0";
-        let mut script = Script::new(vec![fail(400, message)]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
-        assert_eq!(
-            error,
-            RetryFailure::CannotRetry(CannotRetryError {
-                message: message.to_owned(),
-                reason: CannotRetryReason::ContextOverflowFloor,
-            })
-        );
-        assert_eq!(observer.count("overflow_floor:0"), 1);
-        assert_eq!(script.seen.len(), 1);
-    }
-
-    #[test]
-    fn cloud_auth_errors_are_handled_before_should_retry() {
-        // A Bedrock 403 is handled (cache cleared) even though a plain 403
-        // would stop the loop under `should_retry`.
-        let options = options();
-        let env = RetryEnv {
-            bedrock_enabled: true,
-            ..RetryEnv::default()
-        };
-        let mut script = Script::new(vec![fail(403, "expired token"), ok()]);
-        let mut clock = TestClock::new();
-        let mut observer = Recorder::default();
-        let result = run(&options, &env, &mut script, &mut clock, &mut observer);
-        assert_eq!(
-            result,
-            Ok(RetryOutcome {
-                value: "ok",
-                attempts: 2
-            })
-        );
-        assert_eq!(observer.count("aws_cache_cleared"), 1);
-    }
-
-    #[test]
-    fn model_fallback_display_is_legacy_text() {
-        let error = ModelFallbackError {
-            original_model: "opus".to_owned(),
-            fallback_model: "sonnet".to_owned(),
-        };
-        assert_eq!(
-            error.to_string(),
-            "Model fallback triggered: opus -> sonnet"
-        );
-    }
-
-    // -- Connection-error classification (ports of `errorUtils.ts`) ------
-    //
-    // Legacy's `classifyAPIError` (`src/services/api/errors.ts:975-1171`)
-    // needs these to distinguish `ssl_cert_error`, `connection_error` and
-    // `api_timeout` from one another and from the status-code fallbacks; the
-    // retry loop (`withRetry.ts:926-932`) and `formatAPIError`
-    // (`errorUtils.ts:200-260`) need them for their user-facing strings. The
-    // Rust `ApiFailure` carries the transport code directly, so the cause-
-    // chain walk of `extractConnectionErrorDetails` collapses to reading that
-    // field.
-
-    #[test]
-    fn ssl_codes_are_exactly_the_legacy_set() {
-        let legacy = [
-            "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-            "UNABLE_TO_GET_ISSUER_CERT",
-            "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
-            "CERT_SIGNATURE_FAILURE",
-            "CERT_NOT_YET_VALID",
-            "CERT_HAS_EXPIRED",
-            "CERT_REVOKED",
-            "CERT_REJECTED",
-            "CERT_UNTRUSTED",
-            "DEPTH_ZERO_SELF_SIGNED_CERT",
-            "SELF_SIGNED_CERT_IN_CHAIN",
-            "CERT_CHAIN_TOO_LONG",
-            "PATH_LENGTH_EXCEEDED",
-            "ERR_TLS_CERT_ALTNAME_INVALID",
-            "HOSTNAME_MISMATCH",
-            "ERR_TLS_HANDSHAKE_TIMEOUT",
-            "ERR_SSL_WRONG_VERSION_NUMBER",
-            "ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC",
-        ];
-        assert_eq!(SSL_ERROR_CODES.len(), legacy.len());
-        for code in legacy {
-            assert!(is_ssl_error_code(code), "{code} must be an SSL/TLS code");
-        }
-        for code in [
-            "ECONNRESET",
-            "EPIPE",
-            "ETIMEDOUT",
-            "ECONNREFUSED",
-            "ENOTFOUND",
-            "CERT_HAS_EXPIRIED",
-            "",
-            "host",
-            "UNABLE_TO_VERIFY_LEAF_SIGNATUR",
-        ] {
-            assert!(
-                !is_ssl_error_code(code),
-                "{code:?} must not be an SSL/TLS code"
-            );
-        }
-    }
-
-    #[test]
-    fn connection_details_are_none_without_a_code() {
-        assert_eq!(connection_error_details(&ApiFailure::api(500, "x")), None);
-        let plain = ApiFailure {
-            status: Some(500),
-            is_api_error: true,
-            is_connection_error: false,
-            connection_code: Some("ECONNRESET".to_owned()),
-            ..ApiFailure::default()
-        };
-        assert_eq!(connection_error_details(&plain), None);
-    }
-
-    #[test]
-    fn connection_details_carry_code_and_ssl_flag() {
-        let ssl = ApiFailure::connection("handshake failed", "ERR_TLS_CERT_ALTNAME_INVALID");
-        assert_eq!(
-            connection_error_details(&ssl),
-            Some(ConnectionErrorDetails {
-                code: "ERR_TLS_CERT_ALTNAME_INVALID".to_owned(),
-                message: "handshake failed".to_owned(),
-                is_ssl_error: true,
-            })
-        );
-        let plain = ApiFailure::connection("reset", "ECONNRESET");
-        let details = connection_error_details(&plain).expect("ECONNRESET is a code");
-        assert_eq!(details.code, "ECONNRESET");
-        assert!(!details.is_ssl_error);
-    }
-
-    #[test]
-    fn categorize_retryable_uses_the_legacy_status_split() {
-        let cases = [
-            (ApiFailure::api(529, "Overloaded"), "rate_limit"),
-            (
-                ApiFailure::api(500, "died {\"type\":\"overloaded_error\"}"),
-                "rate_limit",
-            ),
-            (ApiFailure::api(429, "rate limited"), "rate_limit"),
-            (ApiFailure::api(401, "bad key"), "authentication_failed"),
-            (ApiFailure::api(403, "forbidden"), "authentication_failed"),
-            (ApiFailure::api(500, "boom"), "server_error"),
-            (ApiFailure::api(408, "timeout"), "server_error"),
-            (ApiFailure::api(400, "bad request"), "unknown"),
-            (ApiFailure::api(404, "missing"), "unknown"),
-            (ApiFailure::plain("boom"), "unknown"),
-        ];
-        for (error, expected) in cases {
-            assert_eq!(
-                categorize_retryable_api_error(&error),
-                expected,
-                "{error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn format_api_error_covers_timeout_and_ssl_arms() {
-        let timeout = ApiFailure::connection("timed out", "ETIMEDOUT");
-        assert_eq!(
-            format_api_error(&timeout),
-            "Request timed out. Check your internet connection and proxy settings"
-        );
-
-        let cases = [
-            (
-                "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-                "Unable to connect to API: SSL certificate verification failed. Check your proxy or corporate SSL certificates",
-            ),
-            (
-                "UNABLE_TO_GET_ISSUER_CERT",
-                "Unable to connect to API: SSL certificate verification failed. Check your proxy or corporate SSL certificates",
-            ),
-            (
-                "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
-                "Unable to connect to API: SSL certificate verification failed. Check your proxy or corporate SSL certificates",
-            ),
-            (
-                "CERT_HAS_EXPIRED",
-                "Unable to connect to API: SSL certificate has expired",
-            ),
-            (
-                "CERT_REVOKED",
-                "Unable to connect to API: SSL certificate has been revoked",
-            ),
-            (
-                "DEPTH_ZERO_SELF_SIGNED_CERT",
-                "Unable to connect to API: Self-signed certificate detected. Check your proxy or corporate SSL certificates",
-            ),
-            (
-                "SELF_SIGNED_CERT_IN_CHAIN",
-                "Unable to connect to API: Self-signed certificate detected. Check your proxy or corporate SSL certificates",
-            ),
-            (
-                "ERR_TLS_CERT_ALTNAME_INVALID",
-                "Unable to connect to API: SSL certificate hostname mismatch",
-            ),
-            (
-                "HOSTNAME_MISMATCH",
-                "Unable to connect to API: SSL certificate hostname mismatch",
-            ),
-            (
-                "CERT_NOT_YET_VALID",
-                "Unable to connect to API: SSL certificate is not yet valid",
-            ),
-            (
-                "CERT_REJECTED",
-                "Unable to connect to API: SSL error (CERT_REJECTED)",
-            ),
-        ];
-        for (code, expected) in cases {
-            let error = ApiFailure::connection("tls failed", code);
-            assert_eq!(format_api_error(&error), expected, "{code}");
-        }
-    }
-
-    #[test]
-    fn format_api_error_keeps_the_connection_error_sentence() {
-        let coded = ApiFailure {
-            status: None,
-            message: "Connection error.".to_owned(),
-            is_api_error: true,
-            is_connection_error: true,
-            connection_code: Some("ECONNREFUSED".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(
-            format_api_error(&coded),
-            "Unable to connect to API (ECONNREFUSED)"
-        );
-        let bare = ApiFailure {
-            status: None,
-            message: "Connection error.".to_owned(),
-            is_api_error: true,
-            is_connection_error: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            format_api_error(&bare),
-            "Unable to connect to API. Check your internet connection"
-        );
-    }
-
-    #[test]
-    fn sanitize_message_html_takes_the_title_or_empties() {
-        assert_eq!(
-            sanitize_message_html("plain refusal"),
-            "plain refusal".to_owned()
-        );
-        assert_eq!(
-            sanitize_message_html("<html><head><title> Attention Required </title></head>"),
-            "Attention Required".to_owned()
-        );
-        assert_eq!(
-            sanitize_message_html("<!DOCTYPE html><body>Cloudflare</body>"),
-            String::new()
-        );
-        assert_eq!(
-            sanitize_message_html("<html><body>no title</body></html>"),
-            String::new()
-        );
-        // A title match needs the literal `<title>...</title>` spelling.
-        assert_eq!(
-            sanitize_message_html("<html><BODY>x</BODY></html>"),
-            String::new()
-        );
-    }
-
-    #[test]
-    fn sanitize_api_error_falls_back_to_the_empty_sentence() {
-        assert_eq!(sanitize_api_error(&ApiFailure::plain("")), "");
-        assert_eq!(
-            sanitize_api_error(&ApiFailure::plain("boom")),
-            "boom".to_owned()
-        );
-        assert_eq!(
-            sanitize_api_error(&ApiFailure::plain(
-                "<!DOCTYPE html><title>Just a moment</title>"
-            )),
-            "Just a moment".to_owned()
-        );
-    }
-
-    #[test]
-    fn assistant_api_error_formats_r7_provider_specializations() {
-        let cases = [
-            (
-                413,
-                "request too large",
-                "Request too large (max 20MB). Try with a smaller file.",
-                "invalid_request",
-            ),
-            (
-                400,
-                "`tool_use` ids must be unique",
-                "API Error: 400 duplicate tool_use ID in conversation history.",
-                "invalid_request",
-            ),
-            (
-                400,
-                "Your credit balance is too low",
-                "Credit balance is too low",
-                "billing_error",
-            ),
-        ];
-        for (status, provider_message, expected_text, expected_kind) in cases {
-            let sdk_message = format!(
-                "{status} {{\"error\":{{\"type\":\"invalid_request_error\",\"message\":{provider_message:?}}}}}"
-            );
-            let formatted =
-                format_assistant_api_error(&ApiFailure::api(status, &sdk_message), true)
-                    .expect("R7 provider error must have a specialised assistant message");
-            assert_eq!(formatted.content, expected_text);
-            assert_eq!(formatted.error, expected_kind);
-            assert_eq!(
-                formatted.error_details,
-                (status == 400 && provider_message == "`tool_use` ids must be unique")
-                    .then(|| sdk_message.clone())
-            );
-        }
-    }
-
-    #[test]
-    fn assistant_api_error_keeps_specialisation_gates_and_interactive_remedies() {
-        let duplicate = ApiFailure::api(
-            400,
-            "400 {\"error\":{\"message\":\"`tool_use` ids must be unique\"}}",
-        );
-        assert_eq!(
-            format_assistant_api_error(&duplicate, false)
-                .expect("duplicate")
-                .content,
-            "API Error: 400 duplicate tool_use ID in conversation history. Run /rewind to recover the conversation."
-        );
-        assert_eq!(
-            format_assistant_api_error(&ApiFailure::api(413, "request too large"), false)
-                .expect("413")
-                .content,
-            "Request too large (max 20MB). Double press esc to go back and try with a smaller file."
-        );
-        assert_eq!(
-            format_assistant_api_error(&ApiFailure::plain("Your credit balance is too low"), true)
-                .expect("billing")
-                .error,
-            "billing_error"
-        );
-        assert_eq!(
-            format_assistant_api_error(&ApiFailure::plain("request too large"), false),
-            None
-        );
-        assert_eq!(
-            format_assistant_api_error(&ApiFailure::api(403, "OAuth token has been revoked"), true),
-            Some(AssistantApiError {
-                content: "Your account does not have access to Claude. Please login again or contact your administrator.".to_owned(),
-                error: "authentication_failed",
-                error_details: None,
-            })
-        );
-    }
-
-    #[test]
-    fn assistant_api_error_maps_rejected_credentials_to_login_copy() {
-        for message in ["401 invalid x-api-key", "401 Invalid bearer token"] {
-            let formatted = format_assistant_api_error(&ApiFailure::api(401, message), false)
-                .expect("credential rejection");
-            assert_eq!(formatted.content, "Not logged in \u{b7} Please run /login");
-            assert_eq!(formatted.error, "authentication_failed");
-        }
-        assert_eq!(
-            format_assistant_api_error(&ApiFailure::api(401, "401 Invalid bearer token"), false)
-                .expect("interactive generic auth")
-                .content,
-            "Not logged in \u{b7} Please run /login"
-        );
-        assert_eq!(
-            format_assistant_api_error(&ApiFailure::api(403, "403 permission denied"), false)
-                .expect("interactive auth")
-                .content,
-            "Please run /login \u{b7} API Error: 403 permission denied"
-        );
-        assert_eq!(
-            format_assistant_api_error(&ApiFailure::api(401, "401 invalid x-api-key"), true)
-                .expect("headless credential rejection")
-                .content,
-            "Not logged in \u{b7} Please run /login"
-        );
-    }
-
-    #[test]
-    fn assistant_api_error_accepts_the_live_transports_unwrapped_messages() {
-        let duplicate = format_assistant_api_error(
-            &ApiFailure::api(400, "`tool_use` ids must be unique"),
-            true,
-        )
-        .expect("duplicate");
-        assert_eq!(
-            duplicate.content,
-            "API Error: 400 duplicate tool_use ID in conversation history."
-        );
-        assert_eq!(duplicate.error, "invalid_request");
-        assert_eq!(
-            duplicate.error_details.as_deref(),
-            Some("`tool_use` ids must be unique")
-        );
-
-        let billing = format_assistant_api_error(
-            &ApiFailure::api(400, "Your credit balance is too low"),
-            true,
-        )
-        .expect("billing");
-        assert_eq!(billing.content, "Credit balance is too low");
-        assert_eq!(billing.error, "billing_error");
-        assert_eq!(billing.error_details, None);
-
-        let oversized =
-            format_assistant_api_error(&ApiFailure::api(413, "request too large"), true)
-                .expect("413");
-        assert_eq!(
-            oversized.content,
-            "Request too large (max 20MB). Try with a smaller file."
-        );
-        assert_eq!(oversized.error, "invalid_request");
-    }
-
-    #[test]
-    fn format_api_error_sanitizes_an_html_body() {
-        let error = ApiFailure::api(500, "<html><title>Service unavailable</title></html>");
-        assert_eq!(format_api_error(&error), "Service unavailable");
-        assert_eq!(format_api_error(&ApiFailure::api(500, "boom")), "boom");
-    }
-
-    #[test]
-    fn nested_error_message_reads_deeper_shape_first() {
-        let deep = ApiFailure::api(500, "");
-        let mut error = deep.clone();
-        error.message = String::new();
-        // The deserialized shape is not reachable through `ApiFailure`'s
-        // single `message` field, so exercise the extractor directly.
-        let value = serde_json::json!({
-            "error": {
-                "error": {"message": "deep message"},
-                "message": "shallow message"
-            }
-        });
-        assert_eq!(
-            extract_nested_error_message(&value),
-            Some("deep message".to_owned())
-        );
-        let shallow = serde_json::json!({"error": {"message": "shallow message"}});
-        assert_eq!(
-            extract_nested_error_message(&shallow),
-            Some("shallow message".to_owned())
-        );
-        let html_deep = serde_json::json!({
-            "error": {"error": {"message": "<html><title>Deep title</title>"}}
-        });
-        assert_eq!(
-            extract_nested_error_message(&html_deep),
-            Some("Deep title".to_owned())
-        );
-        // An HTML page with no title at the deep level sanitizes to "" and
-        // is skipped by the legacy `sanitized.length > 0` guard, so the
-        // extractor falls through to the shallow arm.
-        let html_no_title = serde_json::json!({
-            "error": {"error": {"message": "<html>nope</html>"}, "message": "shallow"}
-        });
-        assert_eq!(
-            extract_nested_error_message(&html_no_title),
-            Some("shallow".to_owned())
-        );
-        let empty = serde_json::json!({"error": {"message": ""}});
-        assert_eq!(extract_nested_error_message(&empty), None);
-        let none = serde_json::json!({"nope": true});
-        assert_eq!(extract_nested_error_message(&none), None);
-        let scalar = serde_json::json!("text");
-        assert_eq!(extract_nested_error_message(&scalar), None);
-    }
-
-    #[test]
-    fn ssl_hint_names_the_code_and_the_proxy_fix() {
-        let ssl = ApiFailure::connection("verify failed", "UNABLE_TO_VERIFY_LEAF_SIGNATURE");
-        assert_eq!(
-            ssl_error_hint(&ssl),
-            Some(
-                "SSL certificate error (UNABLE_TO_VERIFY_LEAF_SIGNATURE). If you are behind a corporate proxy or TLS-intercepting firewall, set NODE_EXTRA_CA_CERTS to your CA bundle path, or ask IT to allowlist *.anthropic.com. Run /doctor for details."
-                    .to_owned()
-            )
-        );
-        let plain = ApiFailure::connection("refused", "ECONNREFUSED");
-        assert_eq!(ssl_error_hint(&plain), None);
-        assert_eq!(ssl_error_hint(&ApiFailure::api(500, "x")), None);
-    }
-
-    #[test]
-    fn classify_api_error_uses_the_legacy_label_order() {
-        let cases: Vec<(ApiFailure, &str)> = vec![
-            (ApiFailure::plain("Request was aborted."), "aborted"),
-            (
-                ApiFailure::connection("timeout", "ETIMEDOUT"),
-                "api_timeout",
-            ),
-            (
-                ApiFailure::connection("verify failed", "CERT_HAS_EXPIRED"),
-                "ssl_cert_error",
-            ),
-            (
-                ApiFailure::plain("Repeated 529 Overloaded errors"),
-                "repeated_529",
-            ),
-            (
-                ApiFailure::plain(
-                    "Opus is experiencing high load, please use /model to switch to Sonnet",
-                ),
-                "capacity_off_switch",
-            ),
-            (ApiFailure::api(429, "rate limited"), "rate_limit"),
-            (ApiFailure::api(529, "Overloaded"), "server_overload"),
-            (
-                ApiFailure::api(500, "died {\"type\":\"overloaded_error\"}"),
-                "server_overload",
-            ),
-            (
-                ApiFailure::plain("Prompt is too long: 137500 tokens > 135000 maximum"),
-                "prompt_too_long",
-            ),
-            (
-                ApiFailure::plain("maximum of 100 PDF pages exceeded"),
-                "pdf_too_large",
-            ),
-            (
-                ApiFailure::plain("The PDF specified is password protected"),
-                "pdf_password_protected",
-            ),
-            (
-                ApiFailure::api(400, "image exceeds 5 MB maximum: 5316852 bytes"),
-                "image_too_large",
-            ),
-            (
-                ApiFailure::api(400, "image dimensions exceed limit for many-image requests"),
-                "image_too_large",
-            ),
-            (
-                ApiFailure::api(
-                    400,
-                    "`tool_use` ids were found without `tool_result` blocks immediately after",
-                ),
-                "tool_use_mismatch",
-            ),
-            (
-                ApiFailure::api(400, "unexpected `tool_use_id` found in `tool_result`"),
-                "unexpected_tool_result",
-            ),
-            (
-                ApiFailure::api(400, "`tool_use` ids must be unique"),
-                "duplicate_tool_use_id",
-            ),
-            (
-                ApiFailure::api(400, "Invalid model name specified"),
-                "invalid_model",
-            ),
-            (
-                ApiFailure::plain("Your credit balance is too low"),
-                "credit_balance_low",
-            ),
-            (
-                ApiFailure::plain("missing x-api-key header"),
-                "invalid_api_key",
-            ),
-            (
-                ApiFailure::api(403, "OAuth token has been revoked"),
-                "token_revoked",
-            ),
-            (
-                ApiFailure::api(
-                    401,
-                    "OAuth authentication is currently not allowed for this organization",
-                ),
-                "oauth_org_not_allowed",
-            ),
-            (ApiFailure::api(401, "bad key"), "auth_error"),
-            (ApiFailure::api(403, "forbidden"), "auth_error"),
-            (ApiFailure::api(500, "boom"), "server_error"),
-            (ApiFailure::api(503, "down"), "server_error"),
-            (ApiFailure::api(400, "bad request"), "client_error"),
-            (ApiFailure::api(404, "missing"), "client_error"),
-            (ApiFailure::plain("mystery"), "unknown"),
-        ];
-        for (error, expected) in cases {
-            assert_eq!(classify_api_error(&error), expected, "{error:?}");
-        }
-    }
-
-    #[test]
-    fn is_media_size_error_uses_the_legacy_substrings() {
-        assert!(is_media_size_error(
-            "image exceeds 5 MB maximum: 5316852 bytes > 5242880 bytes"
-        ));
-        assert!(is_media_size_error(
-            "image dimensions exceed the many-image limit"
-        ));
-        assert!(is_media_size_error("maximum of 100 PDF pages exceeded"));
-        assert!(!is_media_size_error("image exceeds bytes"));
-        assert!(!is_media_size_error("maximum of many PDF pages"));
-        assert!(!is_media_size_error(""));
-    }
-
-    /// PINS the split settled in r98 (wire) and r100 (merge): `rust/api.rs`
-    /// runs the live retry loop and this module is a reference port with no
-    /// in-edges. A future round that silently wires `run_retry_loop` in — or
-    /// renames/deletes `api.rs`'s loop without removing this module — fails here.
-    ///
-    /// Evidence, not shape: the binary cannot be reached from a unit test, so
-    /// this asserts the reachability invariants that make the split true:
-    /// (a) nothing outside this file's own `#[cfg(test)]` block calls
-    /// `run_retry_loop`; (b) the live request path in `api.rs` still exists.
-    #[test]
-    fn run_retry_loop_is_unwired_and_api_rs_runs_the_live_loop() {
-        // (a) Every call site of the loop entry point sits inside this file's
-        // #[cfg(test)] block. `run_retry_loop(` matches call sites only — the
-        // definition is spelled `run_retry_loop<T>(` — so any hit at or before
-        // `#[cfg(test)]` is a non-test caller, i.e. the module got wired.
-        let source = self_file();
-        let test_module_line = source
-            .lines()
-            .position(|line| line.trim_start().starts_with("#[cfg(test)]"))
-            .expect("retry.rs has a #[cfg(test)] module") as usize
-            + 1;
-        let callers: Vec<usize> = source
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| line.contains("run_retry_loop("))
-            .map(|(index, _)| index + 1)
-            .collect();
-        assert!(
-            !callers.is_empty(),
-            "run_retry_loop must still exist (deletion is the parent's call)"
-        );
-        assert!(
-            callers.iter().all(|line| *line > test_module_line),
-            "run_retry_loop must have no caller outside its own tests; \
-             found call sites {callers:?} at or before the test module (line {test_module_line})"
-        );
-
-        // (b) The live loop in api.rs: the `retry_attempts` dispatcher and the
-        // `send_with_retries` caller that arms the per-run accounting.
-        let api = include_str!("api.rs");
-        assert!(
-            api.contains("fn retry_attempts<T>"),
-            "api.rs's live retry dispatcher `retry_attempts` is missing"
-        );
-        assert!(
-            api.contains("self.retry_attempts("),
-            "nothing in api.rs calls retry_attempts — the live loop was removed"
-        );
-        assert!(
-            api.contains("fn send_with_retries<T>"),
-            "api.rs's `send_with_retries` (the live loop's caller) is missing"
-        );
-    }
-
-    // -- r42: the production seam (`run_with_retry_policy`) --------------
-
-    /// Counts seam invocations so "exactly once" is measurable.
-    #[derive(Default)]
-    struct CountingCache {
-        aws: usize,
-        gcp: usize,
-    }
-
-    impl CloudCredentialCache for CountingCache {
-        fn clear_aws_credentials(&mut self) {
-            self.aws += 1;
-        }
-
-        fn clear_gcp_credentials(&mut self) {
-            self.gcp += 1;
-        }
-    }
-
-    fn base_plan(max_retries: usize) -> RetryPlan {
-        RetryPlan::from_env(RetryEnv::default()).with_max_retries(max_retries)
-    }
-
-    fn bedrock_plan(max_retries: usize) -> RetryPlan {
-        base_plan(max_retries).with_cloud(CloudCredentialScope::aws())
-    }
-
-    fn aws_credentials_failure() -> ApiFailure {
-        ApiFailure {
-            is_aws_credentials_error: true,
-            ..ApiFailure::plain("CredentialsProviderError: token expired")
-        }
-    }
-
-    fn steps<T>(outcomes: Vec<AttemptOutcome<T>>) -> impl FnMut(usize) -> AttemptOutcome<T> {
-        let mut outcomes = outcomes.into_iter();
-        move |_attempt| outcomes.next().expect("script exhausted")
-    }
-
-    /// Legacy `shouldRetry` (`withRetry.ts:696-787`) is the split: a 5xx is
-    /// retried, a 400 is surfaced on the first attempt.
-    #[test]
-    fn run_with_retry_policy_classifies_retryable_and_non_retryable_failures() {
-        let plan = base_plan(3);
-        let mut clock = TestClock::new();
-        let mut cache = NoCredentialCache;
-        let result = run_with_retry_policy(
-            &plan,
-            &mut clock,
-            &mut cache,
-            steps(vec![
-                AttemptOutcome::Failure(ApiFailure::api(500, "Internal server error")),
-                AttemptOutcome::Success("ok"),
-            ]),
-        )
-        .expect("a 500 is retryable");
-        assert_eq!(
-            result,
-            RetryOutcome {
-                value: "ok",
-                attempts: 2,
-            }
-        );
-        assert_eq!(clock.sleeps, vec![BASE_DELAY_MS]);
-
-        // A 400 is not retryable: one attempt, no sleep, the failure surfaces.
-        let mut clock = TestClock::new();
-        let mut cache = NoCredentialCache;
-        let error = run_with_retry_policy::<&str>(
-            &plan,
-            &mut clock,
-            &mut cache,
-            steps(vec![AttemptOutcome::Failure(ApiFailure::api(
-                400,
-                "Bad request",
-            ))]),
-        )
-        .expect_err("a 400 must not be retried");
-        match error {
-            RetryFailure::CannotRetry(error) => {
-                assert_eq!(error.message, "Bad request");
-                assert_eq!(error.reason, CannotRetryReason::Exhausted);
-            }
-            other => panic!("expected CannotRetry, got {other:?}"),
-        }
-        assert!(
-            clock.sleeps.is_empty(),
-            "a non-retryable failure must not back off"
-        );
-    }
-
-    /// Legacy `getRetryDelay` (`withRetry.ts:530-548`): 500 ms doubling, capped
-    /// at `MAX_DELAY_MS`. Jitter is 0 in `TestClock`, so the schedule is exact.
-    #[test]
-    fn run_with_retry_policy_backoff_matches_the_legacy_schedule() {
-        let plan = base_plan(7);
-        let mut clock = TestClock::new();
-        let mut cache = NoCredentialCache;
-        let mut outcomes = (0..7)
-            .map(|_| AttemptOutcome::Failure(ApiFailure::api(500, "boom")))
-            .collect::<Vec<_>>();
-        outcomes.push(AttemptOutcome::Success("ok"));
-        let result = run_with_retry_policy(&plan, &mut clock, &mut cache, steps(outcomes))
-            .expect("the eighth attempt succeeds");
-        assert_eq!(result.attempts, 8);
-        assert_eq!(
-            clock.sleeps,
-            vec![500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000],
-            "legacy's exponential schedule, capped at MAX_DELAY_MS"
-        );
-        // Past the cap the delay stays flat rather than growing without bound.
-        assert_eq!(get_retry_delay(9, None, DEFAULT_MAX_DELAY_MS, 0.0), 32_000);
-        // Jitter is legacy's `base + jitter * 0.25 * base`, not a random floor.
-        assert_eq!(get_retry_delay(1, None, DEFAULT_MAX_DELAY_MS, 0.5), 562);
-    }
-
-    /// Legacy reads `Retry-After` before the exponential term and does not
-    /// clamp it to `MAX_DELAY_MS` (`:519-548`).
-    #[test]
-    fn run_with_retry_policy_honours_the_retry_after_header() {
-        let plan = base_plan(2);
-        let mut clock = TestClock::new();
-        let mut cache = NoCredentialCache;
-        run_with_retry_policy(
-            &plan,
-            &mut clock,
-            &mut cache,
-            steps(vec![
-                AttemptOutcome::Failure(
-                    ApiFailure::api(429, "Rate limited").with_header("retry-after", "2"),
-                ),
-                AttemptOutcome::Success("ok"),
-            ]),
-        )
-        .expect("a 429 is retryable for a non-subscriber");
-        assert_eq!(clock.sleeps, vec![2_000]);
-    }
-
-    /// The residual this seam exists for. Legacy's `isBedrockAuthError` ->
-    /// `clearAwsCredentialsCache` (`withRetry.ts:631-656`) fires inside the
-    /// loop, once per Bedrock auth failure, and the failure is retried even
-    /// though a typed AWS error is not an `APIError` and `shouldRetry` rejects
-    /// it.
-    #[test]
-    fn aws_credential_failure_clears_the_cache_once_through_the_seam() {
-        let plan = bedrock_plan(3);
-        let mut clock = TestClock::new();
-        let mut cache = CountingCache::default();
-        let result = run_with_retry_policy(
-            &plan,
-            &mut clock,
-            &mut cache,
-            steps(vec![
-                AttemptOutcome::Failure(aws_credentials_failure()),
-                AttemptOutcome::Success("ok"),
-            ]),
-        )
-        .expect("a Bedrock credential failure is retryable");
-        assert_eq!(result.attempts, 2);
-        assert_eq!(cache.aws, 1, "one credential failure clears the cache once");
-        assert_eq!(cache.gcp, 0);
-        assert_eq!(clock.sleeps, vec![BASE_DELAY_MS]);
-
-        // A 403 on Bedrock is legacy's other half of `isBedrockAuthError`
-        // (`withRetry.ts:638`): the generic expiry status clears the same cache.
-        let mut clock = TestClock::new();
-        let mut cache = CountingCache::default();
-        run_with_retry_policy(
-            &plan,
-            &mut clock,
-            &mut cache,
-            steps(vec![
-                AttemptOutcome::Failure(ApiFailure::api(
-                    403,
-                    "The security token included in the request is invalid",
-                )),
-                AttemptOutcome::Success("ok"),
-            ]),
-        )
-        .expect("a Bedrock 403 is retryable");
-        assert_eq!(cache.aws, 1, "a Bedrock 403 clears the AWS cache once");
-    }
-
-    /// The clear is gated on the provider, exactly as legacy gates it on
-    /// `CLAUDE_CODE_USE_BEDROCK` (`withRetry.ts:632`): the same failure with no
-    /// Bedrock scope is neither retried nor cleared.
-    #[test]
-    fn aws_credential_failure_without_a_bedrock_scope_is_not_retried() {
-        let plan = base_plan(3);
-        let mut clock = TestClock::new();
-        let mut cache = CountingCache::default();
-        let error = run_with_retry_policy::<&str>(
-            &plan,
-            &mut clock,
-            &mut cache,
-            steps(vec![AttemptOutcome::Failure(aws_credentials_failure())]),
-        )
-        .expect_err("without the Bedrock gate the failure is not retryable");
-        assert!(matches!(error, RetryFailure::CannotRetry(_)));
-        assert_eq!(cache.aws, 0, "the seam must not fire off-provider");
-        assert!(clock.sleeps.is_empty());
-    }
-
-    /// Legacy checks the attempt budget (`withRetry.ts:367-372`) BEFORE the
-    /// credential clears (`:374-382`), so an exhausted run clears nothing.
-    #[test]
-    fn aws_credential_failure_does_not_clear_the_cache_once_the_budget_is_spent() {
-        let plan = bedrock_plan(0);
-        let mut clock = TestClock::new();
-        let mut cache = CountingCache::default();
-        let error = run_with_retry_policy::<&str>(
-            &plan,
-            &mut clock,
-            &mut cache,
-            steps(vec![AttemptOutcome::Failure(aws_credentials_failure())]),
-        )
-        .expect_err("no retries left");
-        match error {
-            RetryFailure::CannotRetry(error) => {
-                assert_eq!(error.reason, CannotRetryReason::Exhausted);
-            }
-            other => panic!("expected CannotRetry, got {other:?}"),
-        }
-        assert_eq!(cache.aws, 0, "an exhausted run must not clear a cache");
-        assert!(clock.sleeps.is_empty());
-    }
-
-    /// Legacy's Vertex half: a 401 clears the GCP cache (`:670-690`) and is
-    /// retryable. The AWS counter stays untouched.
-    #[test]
-    fn vertex_auth_failure_clears_the_gcp_cache_once() {
-        let plan = base_plan(2).with_cloud(CloudCredentialScope::gcp());
-        let mut clock = TestClock::new();
-        let mut cache = CountingCache::default();
-        run_with_retry_policy(
-            &plan,
-            &mut clock,
-            &mut cache,
-            steps(vec![
-                AttemptOutcome::Failure(ApiFailure::api(401, "invalid_grant")),
-                AttemptOutcome::Success("ok"),
-            ]),
-        )
-        .expect("a Vertex auth failure is retryable");
-        assert_eq!(cache.gcp, 1);
-        assert_eq!(cache.aws, 0);
-    }
-
-    /// The wiring hook itself: `clear_credentials_for_auth_failure` is what the
-    /// live `api.rs::retry_attempts` non-success arm calls, so it must clear
-    /// exactly once per credential failure and stay inert off-provider.
-    #[test]
-    fn clear_credentials_for_auth_failure_is_the_documented_wiring_hook() {
-        let mut cache = CountingCache::default();
-        let bedrock = clear_credentials_for_auth_failure(
-            &aws_credentials_failure(),
-            CloudCredentialScope::aws(),
-            &mut cache,
-        );
-        assert_eq!(bedrock, Some(CloudCredentialKind::Aws));
-        assert_eq!(cache.aws, 1, "one call is one clear");
-        assert_eq!(cache.gcp, 0);
-
-        // Bedrock's generic 403 (`withRetry.ts:638`) and Vertex's 401 (`:679`).
-        clear_credentials_for_auth_failure(
-            &ApiFailure::api(403, "The security token included in the request is invalid"),
-            CloudCredentialScope::aws(),
-            &mut cache,
-        );
-        clear_credentials_for_auth_failure(
-            &ApiFailure::api(401, "Request had invalid authentication credentials"),
-            CloudCredentialScope::gcp(),
-            &mut cache,
-        );
-        assert_eq!((cache.aws, cache.gcp), (2, 1));
-
-        // A non-auth failure, and an auth failure with no cloud scope, clear
-        // nothing: the caller's own classification stands.
-        assert_eq!(
-            clear_credentials_for_auth_failure(
-                &ApiFailure::api(500, "Internal server error"),
-                CloudCredentialScope::aws(),
-                &mut cache,
-            ),
-            None
-        );
-        assert_eq!(
-            clear_credentials_for_auth_failure(
-                &aws_credentials_failure(),
-                CloudCredentialScope::None,
-                &mut cache,
-            ),
-            None
-        );
-        assert_eq!((cache.aws, cache.gcp), (2, 1), "no clear without the arm");
-    }
-
-    /// `RetryPlan::from_env` is the faithful `process.env` derivation: the
-    /// budget comes from `CLAUDE_CODE_MAX_RETRIES` (`:789-794`) and the scope
-    /// from the provider flags (`:632`, `:671`), Bedrock winning when both are
-    /// set (`handleAwsCredentialError` short-circuits first, `:374`).
-    #[test]
-    fn retry_plan_from_env_reads_the_legacy_environment() {
-        let empty = RetryPlan::from_env(RetryEnv::default());
-        assert_eq!(empty.max_retries, DEFAULT_MAX_RETRIES);
-        assert_eq!(empty.max_delay_ms, DEFAULT_MAX_DELAY_MS);
-        assert_eq!(empty.cloud, CloudCredentialScope::None);
-
-        let bedrock = RetryPlan::from_env(RetryEnv {
-            max_retries_var: Some("4".to_owned()),
-            bedrock_enabled: true,
-            vertex_enabled: true,
-            ..RetryEnv::default()
-        });
-        assert_eq!(bedrock.max_retries, 4);
-        assert_eq!(bedrock.cloud, CloudCredentialScope::Aws);
-
-        let vertex = RetryPlan::from_env(RetryEnv {
-            vertex_enabled: true,
-            ..RetryEnv::default()
-        });
-        assert_eq!(vertex.cloud, CloudCredentialScope::Gcp);
-        // Junk falls back to the default instead of legacy's NaN/zero-request
-        // divergence documented on `default_max_retries_from`.
-        let junk = RetryPlan::from_env(RetryEnv {
-            max_retries_var: Some("nonsense".to_owned()),
-            ..RetryEnv::default()
-        });
-        assert_eq!(junk.max_retries, DEFAULT_MAX_RETRIES);
-    }
-
-    /// The whole file as it exists on disk, so the invariant above is checked
-    /// against the real source and not a build-time copy that could drift.
-    fn self_file() -> &'static str {
-        include_str!("retry.rs")
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

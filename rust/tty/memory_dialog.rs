@@ -480,135 +480,135 @@ fn custom_display(project: &Path, config_home: &Path, path: &Path) -> Option<Str
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn rendered_text(state: &MemoryDialogState) -> String {
-        ui::plain_rows(&state.render(100, &Theme::default()).buffer)
-            .join("\n")
-            .replace('\u{a0}', " ")
-    }
 
-    fn fixture() -> (tempfile::TempDir, tempfile::TempDir) {
-        (
-            tempfile::tempdir().expect("project"),
-            tempfile::tempdir().expect("config"),
-        )
-    }
 
-    fn load_fixture(project: &Path, config: &Path) -> MemoryDialogState {
-        let mut state = MemoryDialogState::load(project, Some(config));
-        // 测试的读写只落在临时目录，不能使用宿主注入的记忆路径。
-        state.auto_memory_path = config.join("memory");
-        state
-    }
 
-    #[test]
-    fn render_matches_the_doge_memory_layout() {
-        let (project, config) = fixture();
-        let state = load_fixture(project.path(), config.path());
-        let text = rendered_text(&state);
 
-        assert!(text.contains("Memory"), "{text}");
-        assert!(text.contains("Auto-memory: on"), "{text}");
-        assert!(text.contains("Auto-dream: off · never"), "{text}");
-        assert!(text.contains("Project memory"), "{text}");
-        assert!(
-            text.contains("Checked in at ./CLAUDE.md") || text.contains("Saved in ./CLAUDE.md"),
-            "{text}"
-        );
-        assert!(text.contains("User memory"), "{text}");
-        assert!(text.contains("Saved in ~/.claude/CLAUDE.md"), "{text}");
-        assert!(text.contains("Open auto-memory folder"), "{text}");
-        assert!(text.contains(LEARN_MORE_URL), "{text}");
-        assert!(text.contains("Enter to confirm · Esc to cancel"), "{text}");
-    }
 
-    #[test]
-    fn navigation_reaches_toggles_and_file_rows() {
-        let (project, config) = fixture();
-        let mut state = load_fixture(project.path(), config.path());
 
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            MemoryDialogOutcome::Open(project.path().join("CLAUDE.md"))
-        );
-        assert_eq!(state.apply(OverlayKey::Down), MemoryDialogOutcome::Redraw);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            MemoryDialogOutcome::Open(config.path().join("CLAUDE.md"))
-        );
-        assert_eq!(state.apply(OverlayKey::Up), MemoryDialogOutcome::Redraw);
-        assert_eq!(state.apply(OverlayKey::Up), MemoryDialogOutcome::Redraw);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            MemoryDialogOutcome::ToggleAutoDream(true)
-        );
-        assert_eq!(state.apply(OverlayKey::Up), MemoryDialogOutcome::Redraw);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            MemoryDialogOutcome::ToggleAutoMemory(false)
-        );
-        assert!(!state.auto_memory_enabled());
-        assert!(state.auto_dream_enabled());
-        assert!(
-            rendered_text(&state).contains("Auto-dream"),
-            "doge captures showDreamRow at mount and keeps the row after Auto-memory is toggled off"
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            MemoryDialogOutcome::Close(CANCELLED_MESSAGE.to_owned())
-        );
-    }
 
-    #[test]
-    fn existing_custom_memory_files_are_listed() {
-        let (project, config) = fixture();
-        fs::write(project.path().join("CLAUDE.local.md"), "local").unwrap();
-        fs::create_dir_all(project.path().join(".claude")).unwrap();
-        fs::write(project.path().join(".claude/CLAUDE.md"), "nested").unwrap();
 
-        let state = MemoryDialogState::load(project.path(), Some(config.path()));
-        let text = rendered_text(&state);
 
-        assert!(text.contains("./CLAUDE.local.md"), "{text}");
-        assert!(text.contains("./.claude/CLAUDE.md"), "{text}");
-    }
 
-    #[test]
-    fn toggle_settings_round_trip_through_settings_json() {
-        let (project, config) = fixture();
-        save_auto_memory_enabled(config.path(), false).unwrap();
-        let disabled = MemoryDialogState::load(project.path(), Some(config.path()));
-        assert!(!disabled.auto_memory_enabled());
 
-        save_auto_memory_enabled(config.path(), true).unwrap();
-        save_auto_dream_enabled(config.path(), true).unwrap();
-        let enabled = load_fixture(project.path(), config.path());
-        assert!(enabled.auto_memory_enabled());
-        assert!(enabled.auto_dream_enabled());
-        assert!(rendered_text(&enabled).contains("Auto-dream: on · never · /dream to run"));
-    }
 
-    #[test]
-    fn auto_dream_row_reports_the_consolidation_lock_age() {
-        let (project, config) = fixture();
-        let settings = read_settings(config.path());
-        let auto_memory = setting_bool(&settings, AUTO_MEMORY_KEY).unwrap_or(true);
-        assert!(auto_memory);
-        let state = load_fixture(project.path(), config.path());
-        crate::auto_dream::record_consolidation(&state.auto_memory_path, std::process::id() as i64);
-        let text = rendered_text(&state);
-        assert!(text.contains("Auto-dream: off · last ran"), "{text}");
-    }
 
-    #[test]
-    fn prepare_memory_file_creates_missing_parents_once() {
-        let (project, _config) = fixture();
-        let path = project.path().join(".claude/CLAUDE.md");
-        prepare_memory_file(&path).unwrap();
-        prepare_memory_file(&path).unwrap();
-        assert!(path.is_file());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

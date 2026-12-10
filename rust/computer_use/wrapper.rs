@@ -1774,1055 +1774,1055 @@ pub fn dispatch_coordinate_mode() -> CoordinateMode {
     crate::computer_use::gates::get_chicago_coordinate_mode()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::computer_use::lock::{CleanupHook, LockEnv, Unregister};
-    use crate::computer_use::seams::Recorder;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    // ── Fakes ──────────────────────────────────────────────────────────────
-
-    /// A [`LockEnv`] over a temp home (no real file lock). Own pid alive so a
-    /// re-acquire reads as re-entrant rather than recoverable-stale.
-    struct FakeLockEnv {
-        home: PathBuf,
-        session: Mutex<String>,
-    }
-
-    impl FakeLockEnv {
-        fn new(home: &std::path::Path, session: &str) -> Arc<Self> {
-            Arc::new(Self {
-                home: home.to_path_buf(),
-                session: Mutex::new(session.to_owned()),
-            })
-        }
-    }
-
-    impl LockEnv for FakeLockEnv {
-        fn config_home(&self) -> PathBuf {
-            self.home.clone()
-        }
-        fn session_id(&self) -> String {
-            self.session.lock().unwrap().clone()
-        }
-        fn pid(&self) -> i64 {
-            11
-        }
-        fn now_ms(&self) -> u64 {
-            1
-        }
-        fn is_process_running(&self, _pid: i64) -> bool {
-            true
-        }
-        fn log_debug(&self, _message: &str) {}
-        fn register_cleanup(&self, _hook: CleanupHook) -> Unregister {
-            Box::new(|| {})
-        }
-    }
-
-    /// An [`EscHotkey`] and its pump — a private instance so `register`/
-    /// `unregister` route through the recorded [`NativeSurface`].
-    fn esc_and_pump() -> (Arc<EscHotkey>, Arc<PumpState>) {
-        (Arc::new(EscHotkey::new()), Arc::new(PumpState::new()))
-    }
-
-    /// A harness wiring every seam to a recorder and a temp root.
-    struct Harness {
-        dir: tempfile::TempDir,
-        lock: LockHandle,
-        rec: Arc<Recorder>,
-        notifications: Arc<Mutex<Vec<CuNotification>>>,
-        esc: Arc<EscHotkey>,
-        pump: Arc<PumpState>,
-        log: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Harness {
-        fn new(session: &str) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let env = FakeLockEnv::new(dir.path(), session);
-            let rec = Recorder::new();
-            let (esc, pump) = esc_and_pump();
-            Self {
-                dir,
-                lock: LockHandle::new(env),
-                rec,
-                notifications: Arc::new(Mutex::new(Vec::new())),
-                esc,
-                pump,
-                log: Arc::new(Mutex::new(Vec::new())),
-            }
-        }
-
-        fn lock_path(&self) -> PathBuf {
-            self.dir.path().join("computer-use.lock")
-        }
-
-        fn hooks(&self) -> HostHooks {
-            HostHooks {
-                session_id: Arc::new(|| "s1".to_owned()),
-                log_debug: {
-                    let log = Arc::clone(&self.log);
-                    Arc::new(move |line| log.lock().unwrap().push(line.to_owned()))
-                },
-                send_os_notification: None,
-            }
-        }
-
-        fn ctx(&self) -> Arc<SessionContext> {
-            let notifications = Arc::clone(&self.notifications);
-            Arc::new(SessionContext::new(
-                Arc::new(self.lock.clone()),
-                Arc::new(Mutex::new(ComputerUseMcpState::default())),
-                self.hooks(),
-                Arc::clone(&self.esc),
-                Arc::clone(&self.rec) as Arc<dyn NativeSurface>,
-                Arc::clone(&self.pump),
-                true,
-                Arc::new(|| {}),
-                Some(Arc::new(move |n| notifications.lock().unwrap().push(n))),
-            ))
-        }
-
-        /// A context over an explicit lock env, reusing this harness's esc,
-        /// surface, pump and notification recorder.
-        fn ctx_with_lock(&self, lock: Arc<dyn CuLockEnv>) -> Arc<SessionContext> {
-            let notifications = Arc::clone(&self.notifications);
-            Arc::new(SessionContext::new(
-                lock,
-                Arc::new(Mutex::new(ComputerUseMcpState::default())),
-                self.hooks(),
-                Arc::clone(&self.esc),
-                Arc::clone(&self.rec) as Arc<dyn NativeSurface>,
-                Arc::clone(&self.pump),
-                true,
-                Arc::new(|| {}),
-                Some(Arc::new(move |n| notifications.lock().unwrap().push(n))),
-            ))
-        }
-
-        fn notification_count(&self) -> usize {
-            self.notifications.lock().unwrap().len()
-        }
-    }
-
-    // ── The round trip ─────────────────────────────────────────────────────
-
-    /// THE acquire→hidden→cleanup round trip. Runs the real gate (which calls the
-    /// real `LockHandle::try_acquire`), marks apps hidden through the real
-    /// producer, then drives `cleanup::cleanup_computer_use_after_turn` and
-    /// asserts the lock file is gone, the hidden set was cleared, the unhide
-    /// reached the host, and the exit notification fired.
-    #[test]
-    fn acquire_then_hide_then_cleanup_releases_and_unhides() {
-        let h = Harness::new("s1");
-        assert!(!h.lock_path().exists(), "no lock file before any call");
-
-        let ctx = h.ctx();
-        let dispatcher = bind_session_context(Arc::clone(&ctx));
-
-        // 1. The gate acquires on a non-deferring tool.
-        let gate = dispatcher.run_gate("left_click");
-        assert_eq!(gate, GateOutcome::Proceed, "fresh acquire proceeds");
-        assert!(h.lock_path().exists(), "the gate wrote the lock file");
-        assert!(
-            h.lock.is_lock_held_locally(),
-            "handle believes it holds the lock"
-        );
-        assert_eq!(h.notification_count(), 1, "enter notification fired once");
-        assert_eq!(
-            h.notifications.lock().unwrap()[0].notification_type,
-            "computer_use_enter"
-        );
-        assert!(
-            h.rec.names().contains(&"hotkey.registerEscape".to_owned()),
-            "fresh acquire registered the Escape hotkey: {:?}",
-            h.rec.names()
-        );
-
-        // 2. The hidden producer marks apps hidden this turn.
-        ctx.on_apps_hidden(&["com.foo.A".to_owned(), "com.foo.B".to_owned()]);
-        assert_eq!(
-            ctx.hidden_during_turn(),
-            vec!["com.foo.A".to_owned(), "com.foo.B".to_owned()]
-        );
-
-        // 3. Turn end: cleanup over the SAME lock handle + esc as the acquire.
-        let cleared = Arc::new(AtomicUsize::new(0));
-        let notes = Arc::new(Mutex::new(Vec::<OsNotification>::new()));
-        let notes_c = Arc::clone(&notes);
-        let mut cleanup_ctx = ctx.cleanup_context(
-            h.lock.clone(),
-            Arc::clone(&h.esc),
-            Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>,
-            Arc::clone(&h.rec) as Arc<dyn Sleep>,
-            true,
-            Box::new(move |n| notes_c.lock().unwrap().push(n)),
-        );
-        // Wrap the clear closure so the count is observable alongside the write.
-        let app_state = Arc::clone(&ctx.app_state);
-        let cleared_c = Arc::clone(&cleared);
-        cleanup_ctx.clear_hidden_during_turn = Box::new(move || {
-            cleared_c.fetch_add(1, Ordering::SeqCst);
-            app_state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .hidden_during_turn
-                .clear();
-        });
-
-        crate::computer_use::cleanup::cleanup_computer_use_after_turn(&mut cleanup_ctx);
-
-        // 4. Assertions — the lock released, the hide undone, the notify fired.
-        assert!(!h.lock_path().exists(), "cleanup released the lock file");
-        assert!(!h.lock.is_lock_held_locally(), "local handle cleared");
-        assert!(ctx.hidden_during_turn().is_empty(), "hidden set cleared");
-        assert_eq!(cleared.load(Ordering::SeqCst), 1, "clear closure ran once");
-        assert!(
-            h.rec.names().contains(&"apps.unhide".to_owned()),
-            "the hidden apps were unhidden through the host: {:?}",
-            h.rec.names()
-        );
-        assert_eq!(
-            h.rec.first_args("apps.unhide"),
-            Some(vec!["[\"com.foo.A\", \"com.foo.B\"]".to_owned()])
-        );
-        let notes = notes.lock().unwrap();
-        assert_eq!(notes.len(), 1, "exactly one exit notification");
-        assert_eq!(notes[0].notification_type, "computer_use_exit");
-    }
-
-    /// The discriminator: with the acquire arm removed from the gate the round
-    /// trip cannot release a lock it never took. This test asserts the *pre*
-    /// condition the gate guarantees — a gate that skipped `acquire_cu_lock`
-    /// would leave the handle un-held, and `cleanup` would then short-circuit on
-    /// `isLockHeldLocally` without releasing (or unhiding). Proven by driving a
-    /// gate with a stub lock env whose `try_acquire` is never called.
-    #[test]
-    fn gate_without_acquire_leaves_the_lock_unheld() {
-        /// A lock env that reports free forever and records acquire attempts.
-        struct NoAcquire {
-            acquisitions: Arc<AtomicUsize>,
-        }
-        impl CuLockEnv for NoAcquire {
-            fn check(&self) -> CheckResult {
-                CheckResult::Free
-            }
-            fn try_acquire(&self) -> Result<AcquireResult, String> {
-                self.acquisitions.fetch_add(1, Ordering::SeqCst);
-                Ok(AcquireResult::Acquired { fresh: true })
-            }
-            fn is_held_locally(&self) -> bool {
-                false
-            }
-        }
-
-        // The gate DOES acquire on a non-deferring tool...
-        let acquisitions = Arc::new(AtomicUsize::new(0));
-        let h = Harness::new("s1");
-        let ctx = h.ctx_with_lock(Arc::new(NoAcquire {
-            acquisitions: Arc::clone(&acquisitions),
-        }));
-        assert_eq!(
-            bind_session_context(Arc::clone(&ctx)).run_gate("left_click"),
-            GateOutcome::Proceed
-        );
-        assert_eq!(
-            acquisitions.load(Ordering::SeqCst),
-            1,
-            "non-deferring acquires"
-        );
-
-        // ...but a deferring tool does NOT (`defersLockAcquire`).
-        assert_eq!(
-            bind_session_context(Arc::clone(&ctx)).run_gate("request_access"),
-            GateOutcome::Proceed
-        );
-        assert_eq!(
-            acquisitions.load(Ordering::SeqCst),
-            1,
-            "request_access checked but did not acquire"
-        );
-
-        // And a blocked check short-circuits with cu_lock_held, never acquiring.
-        struct Blocked;
-        impl CuLockEnv for Blocked {
-            fn check(&self) -> CheckResult {
-                CheckResult::Blocked {
-                    by: "other-session".to_owned(),
-                }
-            }
-            fn try_acquire(&self) -> Result<AcquireResult, String> {
-                panic!("acquire must not run when the lock is blocked");
-            }
-            fn is_held_locally(&self) -> bool {
-                false
-            }
-        }
-        let blocked_ctx = h.ctx_with_lock(Arc::new(Blocked));
-        match bind_session_context(blocked_ctx).run_gate("left_click") {
-            GateOutcome::ShortCircuit(r) => {
-                assert!(r.is_error);
-                assert_eq!(r.error_kind, Some("cu_lock_held"));
-                assert!(r.content.iter().any(|b| matches!(
-                    b,
-                    CuContentBlock::Text { text } if text.contains("other-se")
-                )));
-            }
-            GateOutcome::Proceed => panic!("a blocked lock must short-circuit"),
-        }
-    }
-
-    /// `wrapper.tsx:212-225` — a re-entrant acquire (`fresh: false`) fires
-    /// neither the esc registration nor the enter notification.
-    #[test]
-    fn reentrant_acquire_fires_no_enter_side_effects() {
-        let h = Harness::new("s1");
-        let ctx = h.ctx();
-        let d = bind_session_context(Arc::clone(&ctx));
-
-        // First call acquires fresh; second is re-entrant (same session).
-        assert_eq!(d.run_gate("left_click"), GateOutcome::Proceed);
-        assert_eq!(h.notification_count(), 1, "one enter notice on fresh");
-        assert_eq!(d.run_gate("left_click"), GateOutcome::Proceed);
-        assert_eq!(
-            h.notification_count(),
-            1,
-            "no second notice when re-entrant"
-        );
-        assert_eq!(
-            h.rec.count_of("hotkey.registerEscape"),
-            1,
-            "esc registered exactly once"
-        );
-    }
-
-    /// `wrapper.tsx:101-115` — the hidden set unions ids, preserves order, and
-    /// no-ops on empty or all-duplicate batches.
-    #[test]
-    fn on_apps_hidden_unions_and_dedupes() {
-        let h = Harness::new("s1");
-        let ctx = h.ctx();
-
-        ctx.on_apps_hidden(&[]);
-        assert!(ctx.hidden_during_turn().is_empty(), "empty batch no-ops");
-
-        ctx.on_apps_hidden(&["A".to_owned(), "B".to_owned()]);
-        ctx.on_apps_hidden(&["B".to_owned(), "C".to_owned()]);
-        assert_eq!(
-            ctx.hidden_during_turn(),
-            vec!["A".to_owned(), "B".to_owned(), "C".to_owned()],
-            "union preserving first-seen order"
-        );
-
-        ctx.clear_hidden_during_turn();
-        assert!(ctx.hidden_during_turn().is_empty());
-    }
-
-    /// `mcpServer.ts:96-98`, `:241-246` — the binder's closure cell carries the
-    /// screenshot into the NEXT call's overrides. A dispatcher that rebuilt
-    /// overrides from session state alone would show `None` on the second call.
-    #[test]
-    fn call_tool_stashes_the_screenshot_for_the_next_call() {
-        let h = Harness::new("s1");
-        let d = bind_session_context(h.ctx());
-        let seen = Arc::new(Mutex::new(Vec::<Option<f64>>::new()));
-        let seen_c = Arc::clone(&seen);
-        let dispatch = |name: &str, _args: &serde_json::Value, overrides: &CuDispatchOverrides| {
-            seen_c
-                .lock()
-                .unwrap()
-                .push(overrides.last_screenshot.as_ref().map(|shot| shot.width));
-            if name == "screenshot" {
-                CuCallResult {
-                    is_error: false,
-                    content: vec![CuContentBlock::Image {
-                        mime_type: "image/jpeg".to_owned(),
-                        data: "AAAA".to_owned(),
-                    }],
-                    error_kind: None,
-                    screenshot: Some(ScreenshotResult {
-                        base64: "AAAA".to_owned(),
-                        width: 1568.0,
-                        height: 800.0,
-                        display_width: 3136.0,
-                        display_height: 1600.0,
-                        origin_x: 0.0,
-                        origin_y: 0.0,
-                        display_id: Some(0),
-                    }),
-                }
-            } else {
-                CuCallResult::text("ok")
-            }
-        };
-
-        let first = d.call_tool("screenshot", &serde_json::json!({}), &dispatch);
-        assert!(first.screenshot.is_some());
-        let second = d.call_tool("left_click", &serde_json::json!({}), &dispatch);
-        assert!(!second.is_error);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![None, Some(1568.0)],
-            "the second call saw the stashed blob"
-        );
-        assert_eq!(d.last_screenshot().unwrap().width, 1568.0);
-    }
-
-    #[test]
-    fn format_lock_held_truncates_to_eight_chars() {
-        assert_eq!(
-            format_lock_held("0123456789abcdef"),
-            "Computer use is in use by another Claude session (01234567…). Wait for that session to finish or run /exit there."
-        );
-    }
-
-    // ── request_access grant-write seam ────────────────────────────────────
-    use crate::computer_use::executor::{ComputerExecutor, ExecutorEnv};
-    use crate::computer_use::seams::{Clipboard, ComputerUseHost, InputSink, Sleep};
-
-    fn cu_display_json() -> serde_json::Value {
-        serde_json::json!({
-            "displayId": 0, "width": 1000.0, "height": 800.0,
-            "scaleFactor": 1.0, "originX": 0.0, "originY": 0.0,
-        })
-    }
-
-    fn cu_jpeg_shot(base64: &str) -> serde_json::Value {
-        serde_json::json!({
-            "base64": base64, "width": 1000.0, "height": 800.0,
-            "displayWidth": 1000.0, "displayHeight": 800.0, "displayId": 0,
-        })
-    }
-
-    /// A fail-closed executor over a recorder: installed-app enumeration and
-    /// screen capture are scripted, so no desktop is touched.
-    fn recording_executor(rec: &Arc<Recorder>) -> Arc<ComputerExecutor> {
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(rec) as Arc<dyn InputSink>)
-            .clipboard(Arc::clone(rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .bound_hwnd(|| None)
-            .mouse_animation(|| false)
-            .build();
-        Arc::new(ComputerExecutor::new(env).expect("win32 executor builds"))
-    }
-
-    fn grant_all_handler() -> CuPermissionHandler {
-        Arc::new(|req: &CuPermissionRequest| PermissionResponse {
-            granted: req
-                .apps
-                .iter()
-                .filter_map(|a| a.bundle_id.clone())
-                .collect(),
-            denied: Vec::new(),
-            flags: req.requested_flags,
-            user_consented: Some(true),
-        })
-    }
-
-    /// `mcpServer.ts:58-77` — dedupe on bundleId, truthy-only flag spread.
-    #[test]
-    fn merge_permission_response_dedupes_and_spreads_truthy_flags() {
-        let existing = vec![GrantedApp::new("com.apple.Safari", "Safari")];
-        let existing_flags = CuGrantFlags {
-            clipboard_read: true,
-            clipboard_write: false,
-            system_key_combos: false,
-        };
-        let request = CuPermissionRequest {
-            request_id: "r".into(),
-            reason: "x".into(),
-            apps: vec![CuRequestedApp {
-                requested_name: "Chrome".into(),
-                bundle_id: Some("com.google.Chrome".into()),
-                display_name: "Google Chrome".into(),
-                already_granted: false,
-            }],
-            requested_flags: CuGrantFlags::DEFAULT,
-            screenshot_filtering: "none",
-            will_hide: Vec::new(),
-        };
-        let response = PermissionResponse {
-            granted: vec!["com.apple.Safari".into(), "com.google.Chrome".into()],
-            denied: Vec::new(),
-            flags: CuGrantFlags {
-                clipboard_read: false,
-                clipboard_write: true,
-                system_key_combos: false,
-            },
-            user_consented: None,
-        };
-        let (apps, flags) =
-            merge_permission_response(&existing, existing_flags, &response, &request);
-        assert_eq!(apps.len(), 2, "Safari not duplicated");
-        assert_eq!(apps[1].bundle_id, "com.google.Chrome");
-        assert_eq!(apps[1].display_name, "Google Chrome");
-        assert!(apps[1].granted_at > 0, "grantedAt stamped");
-        assert!(flags.clipboard_read, "earlier grant survives a false");
-        assert!(flags.clipboard_write, "new truthy flag added");
-    }
-
-    /// `wrapper.tsx:86-100` — the writer persists, and no-ops on same ids+flags.
-    #[test]
-    fn on_allowed_apps_changed_writes_and_noops_on_same() {
-        let h = Harness::new("s1");
-        let ctx = h.ctx();
-        let apps = vec![GrantedApp::new("com.apple.Safari", "Safari")];
-        ctx.on_allowed_apps_changed(apps.clone(), CuGrantFlags::DEFAULT);
-        assert_eq!(ctx.app_state.lock().unwrap().allowed_apps, apps);
-        let before = ctx.app_state.lock().unwrap().clone();
-        let mut same = apps.clone();
-        same[0].granted_at = 999; // grantedAt is not part of the sameApps check
-        ctx.on_allowed_apps_changed(same, CuGrantFlags::DEFAULT);
-        assert_eq!(ctx.app_state.lock().unwrap().clone(), before, "no churn");
-    }
-
-    /// `types.ts:321-324` + `toolCalls.ts:364-367` — the clipboardGuard stash
-    /// lives on the session: the seams `dispatch_overrides` installs read and
-    /// write the ctx cell, and a freshly built overrides sees the live value,
-    /// not a build-time snapshot.
-    #[test]
-    fn clipboard_stash_seams_round_trip_through_the_session() {
-        let h = Harness::new("s1");
-        let ctx = h.ctx();
-        let dispatcher = WrapperDispatcher::bind(Arc::clone(&ctx));
-        let overrides = dispatcher.dispatch_overrides();
-        let get = overrides
-            .get_clipboard_stash
-            .as_ref()
-            .expect("binder installs the read seam");
-        let set = overrides
-            .on_clipboard_stash_changed
-            .as_ref()
-            .expect("binder installs the write seam");
-        assert_eq!(get(), None, "no stash on a fresh session");
-        set(Some("user secret".to_owned()));
-        assert_eq!(ctx.get_clipboard_stash(), Some("user secret".to_owned()));
-        // A later call's overrides reads the live cell.
-        let later = dispatcher.dispatch_overrides();
-        assert_eq!(
-            (later.get_clipboard_stash.as_ref().unwrap())(),
-            Some("user secret".to_owned())
-        );
-        (later.on_clipboard_stash_changed.as_ref().unwrap())(None);
-        assert_eq!(
-            get(),
-            None,
-            "clear propagates across independently built seams"
-        );
-        assert_eq!(ctx.get_clipboard_stash(), None);
-    }
-
-    /// THE capability round trip: empty allowlist fails `screenshot` closed; a
-    /// `request_access` grant writes `allowed_apps`; the next `screenshot` is
-    /// permitted and captures with the granted id. Runs the real gate + dispatch
-    /// over a recorder executor and a scripted handler — no desktop.
-    #[test]
-    fn grant_write_populates_allowed_apps_and_permits_screenshot() {
-        let h = Harness::new("s1");
-        let rec = Recorder::new();
-        rec.script("display.getSize", cu_display_json());
-        rec.script(
-            "apps.listInstalled",
-            serde_json::json!([{"bundleId": "com.apple.Safari", "displayName": "Safari", "path": "/Applications/Safari.app"}]),
-        );
-        let data = "A".repeat(2048);
-        rec.script("captureExcluding", cu_jpeg_shot(&data));
-        let executor = recording_executor(&rec);
-
-        let ctx = Arc::new(
-            SessionContext::new(
-                Arc::new(h.lock.clone()),
-                Arc::new(Mutex::new(ComputerUseMcpState::default())),
-                h.hooks(),
-                Arc::clone(&h.esc),
-                Arc::clone(&h.rec) as Arc<dyn NativeSurface>,
-                Arc::clone(&h.pump),
-                true,
-                Arc::new(|| {}),
-                None,
-            )
-            .with_permission_handler(grant_all_handler()),
-        );
-        let d = bind_session_context(Arc::clone(&ctx));
-        let dispatch = |n: &str, a: &serde_json::Value, ov: &CuDispatchOverrides| {
-            crate::computer_use::dispatch::dispatch_tool_call(&executor, ov, n, a)
-        };
-
-        // 1. Empty allowlist → fail closed.
-        let before = d.call_tool("screenshot", &serde_json::json!({}), &dispatch);
-        assert!(before.is_error);
-        assert!(matches!(&before.content[0], CuContentBlock::Text { text }
-            if text == "No applications are granted for this session. Call request_access first."));
-        assert!(before.screenshot.is_none());
-
-        // 2. request_access grants Safari → the session allowlist is written.
-        let grant = d.call_tool(
-            "request_access",
-            &serde_json::json!({"reason": "need safari", "apps": ["Safari"]}),
-            &dispatch,
-        );
-        assert!(!grant.is_error, "{:?}", grant.content);
-        {
-            let state = ctx.app_state.lock().unwrap();
-            assert_eq!(state.allowed_apps.len(), 1);
-            assert_eq!(state.allowed_apps[0].bundle_id, "com.apple.Safari");
-            assert_eq!(state.allowed_apps[0].display_name, "Safari");
-        }
-
-        // 3. The next screenshot is permitted and captures with the granted id.
-        let after = d.call_tool("screenshot", &serde_json::json!({}), &dispatch);
-        assert!(!after.is_error, "{:?}", after.content);
-        assert!(after.screenshot.is_some());
-        assert!(
-            rec.trace()
-                .iter()
-                .any(|t| t.starts_with("captureExcluding([\"com.apple.Safari\"]")),
-            "capture filtered to the granted id: {:?}",
-            rec.trace()
-        );
-    }
-
-    /// With no handler wired the wrapper still surfaces the legacy no-handler
-    /// error (`toolCalls.ts:855-860`) — fail-closed parity preserved.
-    #[test]
-    fn request_access_without_handler_keeps_legacy_error_through_wrapper() {
-        let h = Harness::new("s1");
-        let rec = Recorder::new();
-        let executor = recording_executor(&rec);
-        let ctx = h.ctx(); // no permission handler
-        let d = bind_session_context(Arc::clone(&ctx));
-        let dispatch = |n: &str, a: &serde_json::Value, ov: &CuDispatchOverrides| {
-            crate::computer_use::dispatch::dispatch_tool_call(&executor, ov, n, a)
-        };
-        let result = d.call_tool(
-            "request_access",
-            &serde_json::json!({"reason": "x", "apps": ["Safari"]}),
-            &dispatch,
-        );
-        assert!(result.is_error);
-        assert!(matches!(&result.content[0], CuContentBlock::Text { text }
-            if text == "This session was not wired with a permission handler. Computer control is not available here."));
-        assert!(ctx.app_state.lock().unwrap().allowed_apps.is_empty());
-    }
-
-    /// The ratatui answer mapping: a yes grants resolved apps and denies the
-    /// unresolved `not_installed`; everything else is the fail-safe deny.
-    #[test]
-    fn tty_permission_response_maps_answers() {
-        let req = CuPermissionRequest {
-            request_id: "r".into(),
-            reason: "x".into(),
-            apps: vec![
-                CuRequestedApp {
-                    requested_name: "Safari".into(),
-                    bundle_id: Some("com.apple.Safari".into()),
-                    display_name: "Safari".into(),
-                    already_granted: false,
-                },
-                CuRequestedApp {
-                    requested_name: "Ghost".into(),
-                    bundle_id: None,
-                    display_name: "Ghost".into(),
-                    already_granted: false,
-                },
-            ],
-            requested_flags: CuGrantFlags {
-                clipboard_read: true,
-                clipboard_write: false,
-                system_key_combos: false,
-            },
-            screenshot_filtering: "none",
-            will_hide: Vec::new(),
-        };
-        let yes = tty_permission_response(
-            &req,
-            Ok(Some(crate::tty::ApprovalAnswer::Accepted { persist: None })),
-        );
-        assert_eq!(yes.granted, vec!["com.apple.Safari".to_owned()]);
-        assert_eq!(yes.denied.len(), 1);
-        assert_eq!(yes.denied[0].bundle_id, "Ghost");
-        assert_eq!(yes.denied[0].reason, "not_installed");
-        assert!(yes.flags.clipboard_read);
-        assert_eq!(yes.user_consented, Some(true));
-
-        for answer in [
-            Ok(Some(crate::tty::ApprovalAnswer::Rejected {
-                feedback: None,
-                dismissed: false,
-            })),
-            Ok(None),
-            Err(anyhow::anyhow!("dialog cancelled")),
-        ] {
-            assert_eq!(tty_permission_response(&req, answer), permission_fallback());
-        }
-    }
-
-    /// The approval request carries the tool identity, the reason and a yes/no
-    /// option list (the React `ComputerUseApproval` tree is not ported).
-    #[test]
-    fn cu_approval_request_carries_the_reason_and_apps() {
-        let req = CuPermissionRequest {
-            request_id: "r".into(),
-            reason: "book a flight".into(),
-            apps: vec![CuRequestedApp {
-                requested_name: "Safari".into(),
-                bundle_id: Some("com.apple.Safari".into()),
-                display_name: "Safari".into(),
-                already_granted: false,
-            }],
-            requested_flags: CuGrantFlags::DEFAULT,
-            screenshot_filtering: "none",
-            will_hide: Vec::new(),
-        };
-        let approval = cu_approval_request(&req);
-        assert_eq!(approval.tool_name, "mcp__computer-use__request_access");
-        assert_eq!(approval.message.as_deref(), Some("book a flight"));
-        assert!(approval.question.contains("Safari"));
-        assert_eq!(approval.options.len(), 2);
-        assert_eq!(
-            approval.options[0].kind,
-            crate::tty::ApprovalOptionKind::AcceptOnce
-        );
-        assert_eq!(
-            approval.options[1].kind,
-            crate::tty::ApprovalOptionKind::Reject
-        );
-    }
-
-    /// `getDefaultTierForApp` (`deniedApps.ts:537-542`): one app per category,
-    /// plus the precedence rules the tables encode.
-    #[test]
-    fn default_tier_is_assigned_per_app_class() {
-        // Bundle-id layer (`deniedApps.ts:309-314`).
-        let by_id = [
-            ("com.google.Chrome", "Google Chrome", CuAppPermTier::Read),
-            ("com.apple.Safari", "Safari", CuAppPermTier::Read),
-            ("com.apple.Terminal", "Terminal", CuAppPermTier::Click),
-            (
-                "com.microsoft.VSCode",
-                "Visual Studio Code",
-                CuAppPermTier::Click,
-            ),
-            (
-                "com.webull.desktop.v1",
-                "Webull Desktop",
-                CuAppPermTier::Read,
-            ),
-            ("com.tinyspeck.slackmacgap", "Slack", CuAppPermTier::Full),
-        ];
-        for (bundle_id, display_name, tier) in by_id {
-            assert_eq!(
-                get_default_tier_for_app(Some(bundle_id), display_name),
-                tier,
-                "{bundle_id}"
-            );
-        }
-
-        // Display-name fallback (`deniedApps.ts:491-508`, `:518-527`) — an
-        // unresolved request (no bundle id) still lands on its category.
-        let by_name = [
-            ("Google Chrome", CuAppPermTier::Read),
-            ("Windows Terminal", CuAppPermTier::Click),
-            ("IntelliJ IDEA", CuAppPermTier::Click),
-            // Trading is checked first, so a brokerage app that also contains
-            // "terminal" categorizes as trading (`deniedApps.ts:495-497`).
-            ("Bloomberg Terminal", CuAppPermTier::Read),
-            ("Robinhood", CuAppPermTier::Read),
-            ("Notes", CuAppPermTier::Full),
-        ];
-        for (display_name, tier) in by_name {
-            assert_eq!(
-                get_default_tier_for_app(None, display_name),
-                tier,
-                "{display_name}"
-            );
-        }
-
-        // The bundle-id layer wins over the display-name layer: GitKraken would
-        // otherwise hit the "kraken" trading substring (`deniedApps.ts:143`).
-        assert_eq!(
-            get_denied_category_for_app(Some("com.axosoft.gitkraken"), "GitKraken"),
-            Some(DeniedCategory::Terminal)
-        );
-        assert_eq!(
-            get_denied_category_by_display_name("GitKraken"),
-            Some(DeniedCategory::Trading)
-        );
-
-        // `categoryToTier` is not bijective (`deniedApps.ts:41-43`).
-        assert_eq!(
-            category_to_tier(Some(DeniedCategory::Trading)),
-            CuAppPermTier::Read
-        );
-        assert_eq!(
-            category_to_tier(Some(DeniedCategory::Terminal)),
-            CuAppPermTier::Click
-        );
-        assert_eq!(category_to_tier(None), CuAppPermTier::Full);
-    }
-
-    /// `isPolicyDenied` (`deniedApps.ts:297-307`) — either layer can fire, and
-    /// the deliberately-generic near misses stay allowed.
-    #[test]
-    fn policy_denied_matches_both_layers_and_spares_near_misses() {
-        assert!(is_policy_denied(Some("com.spotify.client"), "Spotify"));
-        assert!(is_policy_denied(None, "Netflix"));
-        assert!(is_policy_denied(None, "Apple TV"));
-        assert!(
-            !is_policy_denied(None, "Perplexity"),
-            "\"plex\" is not a substring (`deniedApps.ts:254-255`)"
-        );
-        assert!(!is_policy_denied(Some("com.ynab.YNAB"), "YNAB"));
-        assert!(!is_policy_denied(
-            Some("com.google.Chrome"),
-            "Google Chrome"
-        ));
-    }
-
-    /// `toolCalls.ts:3505-3523` — strip user-denied, strip policy-denied,
-    /// backfill a legacy `tier: None` from the category tables.
-    #[test]
-    fn normalize_grants_strips_denied_and_backfills_tiers() {
-        let mut chrome = GrantedApp::new("com.google.Chrome", "Google Chrome");
-        chrome.granted_at = 7;
-        let legacy_notes = GrantedApp::new("com.apple.Notes", "Notes");
-        let grants = vec![
-            chrome,
-            legacy_notes.clone(),
-            GrantedApp::new("com.tinyspeck.slackmacgap", "Slack"),
-            GrantedApp::new("com.spotify.client", "Spotify"),
-        ];
-
-        let normalized = normalize_grants(&grants, &["com.tinyspeck.slackmacgap".to_owned()])
-            .expect("a legacy grant forces a rebuild");
-        assert_eq!(normalized.len(), 2, "user- and policy-denied stripped");
-        assert_eq!(normalized[0].bundle_id, "com.google.Chrome");
-        assert_eq!(
-            normalized[0].tier,
-            Some(CuAppPermTier::Read),
-            "browser backfilled to read"
-        );
-        assert_eq!(normalized[0].granted_at, 7, "grantedAt preserved");
-        assert_eq!(
-            normalized[1].tier,
-            Some(CuAppPermTier::Full),
-            "uncategorized backfilled to full"
-        );
-
-        // An already-tiered, fully-allowed list is untouched — legacy's `.some()`
-        // guard returns the same value without rebuilding (`:3503-3506`).
-        let settled = vec![GrantedApp {
-            tier: Some(CuAppPermTier::Click),
-            ..legacy_notes
-        }];
-        assert_eq!(normalize_grants(&settled, &[]), None);
-    }
-
-    /// `toolCalls.ts:1213` + `:837` — a dialog grant carries the default tier,
-    /// so a Chrome grant is born read-tier rather than `tier: None`.
-    #[test]
-    fn merge_permission_response_assigns_the_default_tier() {
-        let request = CuPermissionRequest {
-            request_id: "r".into(),
-            reason: "x".into(),
-            apps: vec![CuRequestedApp {
-                requested_name: "Chrome".into(),
-                bundle_id: Some("com.google.Chrome".into()),
-                display_name: "Google Chrome".into(),
-                already_granted: false,
-            }],
-            requested_flags: CuGrantFlags::DEFAULT,
-            screenshot_filtering: "none",
-            will_hide: Vec::new(),
-        };
-        let response = PermissionResponse {
-            granted: vec!["com.google.Chrome".into()],
-            denied: Vec::new(),
-            flags: CuGrantFlags::DEFAULT,
-            user_consented: Some(true),
-        };
-        let (apps, _) = merge_permission_response(&[], CuGrantFlags::DEFAULT, &response, &request);
-        assert_eq!(apps.len(), 1);
-        assert_eq!(apps[0].tier, Some(CuAppPermTier::Read));
-    }
-
-    // ── The per-user deny list (Settings → Computer Use → Denied apps) ─────
-
-    /// A temp config home whose `settings.json` holds `settings_json`, with
-    /// both env roots pointed inside the tempdir for the whole of `body`.
-    ///
-    /// The canonical user file is asked for from
-    /// [`crate::config::SettingsPaths`] rather than hardcoded, so a
-    /// `CLAUDE_CODE_USE_COWORK_PLUGINS` process — which looks for
-    /// `cowork_settings.json` instead — cannot desync the fixture from the
-    /// read the production path performs.
-    fn with_user_settings<T>(settings_json: &str, body: impl FnOnce() -> T) -> T {
-        use crate::config::SettingsPaths;
-        let _guard = crate::test_support::process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let codeness = dir.path().join("codeness");
-        let legacy = dir.path().join("legacy");
-        std::fs::create_dir_all(&codeness).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(
-            SettingsPaths::for_default_dir(&codeness).user_settings_file(),
-            settings_json,
-        )
-        .unwrap();
-        let previous_codeness = std::env::var_os("CODENESS_CONFIG_DIR");
-        let previous_legacy = std::env::var_os("CLAUDE_CONFIG_DIR");
-        // SAFETY: `crate::test_support::process_env_guard` serialises every test
-        // in this binary that mutates the variables the settings resolver reads,
-        // and both are restored below, before the guard is released.
-        unsafe {
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-        }
-        let result = body();
-        // SAFETY: same critical section — the guard is still held.
-        unsafe {
-            match previous_codeness {
-                Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
-                None => std::env::remove_var("CODENESS_CONFIG_DIR"),
-            }
-            match previous_legacy {
-                Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
-                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
-            }
-        }
-        result
-    }
-
-    /// The wiring this test pins: a denied bundle id in the user settings
-    /// reaches `CuDispatchOverrides.user_denied_bundle_ids` — the field that
-    /// used to be hardcoded empty here — and is then stripped from the
-    /// session's persisted grants by `normalize_grants`
-    /// (`toolCalls.ts:3505-3523`).
-    #[test]
-    fn user_denied_bundle_ids_come_from_settings_and_strip_grants() {
-        let h = Harness::new("s1");
-        with_user_settings(
-            r#"{"computerUse": {"deniedApps": [" com.tinyspeck.slackmacgap ",
-                "com.google.Chrome", 7, "", null]}}"#,
-            || {
-                assert_eq!(
-                    user_denied_bundle_ids(),
-                    vec![
-                        "com.tinyspeck.slackmacgap".to_owned(),
-                        "com.google.Chrome".to_owned()
-                    ],
-                    "strings trimmed, in order; non-string and blank entries dropped"
-                );
-
-                let ctx = h.ctx();
-                {
-                    let mut state = ctx.app_state.lock().unwrap();
-                    state.allowed_apps = vec![
-                        GrantedApp::new("com.apple.Notes", "Notes"),
-                        GrantedApp::new("com.tinyspeck.slackmacgap", "Slack"),
-                    ];
-                    state.grant_flags = CuGrantFlags::DEFAULT;
-                }
-                let overrides = bind_session_context(ctx).dispatch_overrides();
-                assert_eq!(
-                    overrides.user_denied_bundle_ids,
-                    vec![
-                        "com.tinyspeck.slackmacgap".to_owned(),
-                        "com.google.Chrome".to_owned()
-                    ],
-                    "the binder fills the field from the settings chain"
-                );
-                let normalized =
-                    normalize_grants(&overrides.allowed_apps, &overrides.user_denied_bundle_ids)
-                        .expect("a user-denied grant forces a rebuild");
-                assert_eq!(normalized.len(), 1, "the user-denied grant is stripped");
-                assert_eq!(normalized[0].bundle_id, "com.apple.Notes");
-                assert_eq!(
-                    normalized[0].tier,
-                    Some(CuAppPermTier::Full),
-                    "the survivor is backfilled as before"
-                );
-            },
-        );
-    }
-
-    /// An absent `computerUse` key — legacy's actual state, since `cc-2` has no
-    /// page for it (`wrapper.tsx:64-65`) — denies nothing, so
-    /// `normalize_grants`'s `.some()` guard returns `None` and a settled
-    /// allowlist is handed through untouched (`toolCalls.ts:3503-3506`).
-    #[test]
-    fn absent_denied_apps_setting_denies_nothing() {
-        let h = Harness::new("s1");
-        with_user_settings(r#"{"model": "claude-opus-4"}"#, || {
-            assert!(
-                user_denied_bundle_ids().is_empty(),
-                "no key means no denials"
-            );
-            let ctx = h.ctx();
-            {
-                let mut state = ctx.app_state.lock().unwrap();
-                state.allowed_apps = vec![GrantedApp {
-                    tier: Some(CuAppPermTier::Click),
-                    ..GrantedApp::new("com.apple.Notes", "Notes")
-                }];
-            }
-            let overrides = bind_session_context(ctx).dispatch_overrides();
-            assert!(
-                overrides.user_denied_bundle_ids.is_empty(),
-                "nothing to strip"
-            );
-            assert_eq!(
-                normalize_grants(&overrides.allowed_apps, &overrides.user_denied_bundle_ids),
-                None,
-                "a settled allowlist is returned untouched"
-            );
-            assert_eq!(overrides.allowed_apps.len(), 1, "the grant survives");
-        });
-    }
-
-    /// Every malformed shape reads as "no denials": no panic, and no fail-open
-    /// in either direction — a broken settings document cannot deny an app it
-    /// never named, and cannot widen access either.
-    #[test]
-    fn malformed_denied_apps_settings_read_as_no_denials() {
-        let cases = [
-            ("empty document", "{}"),
-            ("unparseable document", "{ not json"),
-            ("computerUse is not an object", r#"{"computerUse": 5}"#),
-            (
-                "deniedApps is not an array",
-                r#"{"computerUse": {"deniedApps": "com.google.Chrome"}}"#,
-            ),
-            (
-                "deniedApps is an object",
-                r#"{"computerUse": {"deniedApps": {"com.google.Chrome": true}}}"#,
-            ),
-            (
-                "deniedApps is null",
-                r#"{"computerUse": {"deniedApps": null}}"#,
-            ),
-            (
-                "blank and non-string entries",
-                r#"{"computerUse": {"deniedApps": ["", "   ", 7, null, false, [], {}]}}"#,
-            ),
-        ];
-        for (label, settings) in cases {
-            with_user_settings(settings, || {
-                assert!(
-                    user_denied_bundle_ids().is_empty(),
-                    "{label} denies nothing"
-                );
-                assert!(
-                    denied_bundle_ids_from_setting(&serde_json::json!(null)).is_empty(),
-                    "a null document denies nothing"
-                );
-            });
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

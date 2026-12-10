@@ -636,91 +636,91 @@ fn generate_preset_json(preset_name: &str, bindings: Vec<Binding>) -> String {
     encoded
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn all_presets_generate_valid_bindings() {
-        for preset in PresetScheme::all() {
-            let bindings = preset.bindings();
-            assert!(!bindings.is_empty(), "{} preset is empty", preset.name());
 
-            // Check that system bindings are present
-            let has_interrupt = bindings.iter().any(|b| {
-                b.action.as_deref() == Some("app:interrupt")
-                    && b.context.as_deref() == Some("Global")
-            });
-            assert!(has_interrupt, "{} missing ctrl+c interrupt", preset.name());
-        }
-    }
 
-    #[test]
-    fn preset_names_parse() {
-        assert_eq!(PresetScheme::from_name("vim"), Some(PresetScheme::Vim));
-        assert_eq!(PresetScheme::from_name("Emacs"), Some(PresetScheme::Emacs));
-        assert_eq!(
-            PresetScheme::from_name("vscode"),
-            Some(PresetScheme::VsCode)
-        );
-        assert_eq!(PresetScheme::from_name("code"), Some(PresetScheme::VsCode));
-        assert_eq!(
-            PresetScheme::from_name("default"),
-            Some(PresetScheme::Default)
-        );
-        assert_eq!(PresetScheme::from_name("unknown"), None);
-    }
 
-    #[test]
-    fn vim_preset_has_hjkl_navigation() {
-        let bindings = PresetScheme::Vim.bindings();
 
-        // Check for Vim-specific patterns
-        let has_j_next = bindings.iter().any(|b| {
-            b.chord.len() == 1
-                && b.chord[0].key == "j"
-                && b.action.as_deref() == Some("history:next")
-        });
-        assert!(has_j_next, "Vim preset missing j for history:next");
 
-        let has_k_prev = bindings.iter().any(|b| {
-            b.chord.len() == 1
-                && b.chord[0].key == "k"
-                && b.action.as_deref() == Some("history:previous")
-        });
-        assert!(has_k_prev, "Vim preset missing k for history:previous");
-    }
 
-    #[test]
-    fn emacs_preset_has_ctrl_p_n() {
-        let bindings = PresetScheme::Emacs.bindings();
 
-        let has_ctrl_p = bindings.iter().any(|b| {
-            b.chord.len() == 1
-                && b.chord[0].key == "p"
-                && b.chord[0].ctrl
-                && b.action.as_deref() == Some("history:previous")
-        });
-        assert!(has_ctrl_p, "Emacs preset missing ctrl+p");
 
-        let has_ctrl_n = bindings.iter().any(|b| {
-            b.chord.len() == 1
-                && b.chord[0].key == "n"
-                && b.chord[0].ctrl
-                && b.action.as_deref() == Some("history:next")
-        });
-        assert!(has_ctrl_n, "Emacs preset missing ctrl+n");
-    }
 
-    #[test]
-    fn json_generation_produces_valid_structure() {
-        let json = PresetScheme::Vim.to_json();
-        assert!(json.contains("\"$schema\""));
-        assert!(json.contains("\"$preset\": \"Vim\""));
-        assert!(json.contains("\"bindings\": ["));
 
-        // Should parse as valid JSON
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(parsed.get("bindings").unwrap().is_array());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

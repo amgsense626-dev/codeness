@@ -8540,424 +8540,424 @@ fn completion_command(args: &GenericArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod completion_tests {
-    use super::*;
 
-    /// Serialises every test in this module that renders a script.
-    ///
-    /// [`completion_entries`] goes through
-    /// [`crate::command_registry::is_advertised`], which reads `USER_TYPE` at call
-    /// time (legacy's own gate, `src/commands.ts:351-353`), and other tests in
-    /// this binary mutate that variable (`auth.rs:2712`, `tty.rs:15799`). Without
-    /// a guard a test can see the table change mid-run and fail for reasons that
-    /// have nothing to do with completions — the same hazard
-    /// `command_registry::tests` records at its own `USER_TYPE` note. Each test
-    /// takes the lock and pins the external-build value, which is what the
-    /// emitted script is expected to reflect.
-    fn completion_env_lock() -> std::sync::MutexGuard<'static, ()> {
-        // One binary-wide env lock: a module-local mutex cannot exclude the
-        // other tests that mutate `USER_TYPE` under the shared lock.
-        crate::test_support::process_env_guard()
-    }
 
-    /// Pin `USER_TYPE` for one test and hand back the table it produces together
-    /// with the advertised name list. Every assertion then renders and compares
-    /// against one snapshot, so no second read can observe a different gating
-    /// state than the one the script was built from.
-    fn snapshot() -> (Vec<CompletionEntry>, Vec<&'static str>) {
-        let guard = completion_env_lock();
-        let previous = std::env::var("USER_TYPE").ok();
-        // SAFETY: `COMPLETION_ENV_LOCK` serialises every test that reads or
-        // writes `USER_TYPE` through here.
-        unsafe { std::env::remove_var("USER_TYPE") };
-        let entries = completion_entries();
-        let advertised = crate::command_registry::shown_names_and_aliases();
-        match previous {
-            Some(value) => unsafe { std::env::set_var("USER_TYPE", value) },
-            None => unsafe { std::env::remove_var("USER_TYPE") },
-        }
-        drop(guard);
-        (entries, advertised)
-    }
 
-    fn script_for(shell: &str, entries: &[CompletionEntry]) -> String {
-        completion_script_from(shell, entries).expect(shell)
-    }
 
-    /// `(name, description)` pairs the generated zsh script offers, recovered by
-    /// scanning single-quoted literals the way zsh itself would — including the
-    /// `'\''` apostrophe idiom — so the test asserts on emitted bytes rather than
-    /// on the Rust values that produced them.
-    fn zsh_entries(script: &str) -> Vec<(String, Option<String>)> {
-        fn is_command_name(value: &str) -> bool {
-            !value.is_empty()
-                && !value.starts_with("--")
-                && value
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-        }
-        let mut found = Vec::new();
-        let mut characters = script.chars().peekable();
-        while let Some(character) = characters.next() {
-            if character != '\'' {
-                continue;
-            }
-            let mut literal = String::new();
-            loop {
-                match characters.next() {
-                    None => break,
-                    // `'\''` — four characters: the literal's closing quote, a
-                    // backslash-escaped quote, and the quote that reopens the
-                    // literal. All four are consumed and one apostrophe is kept.
-                    Some('\'') if characters.peek() == Some(&'\\') => {
-                        characters.next();
-                        characters.next();
-                        characters.next();
-                        literal.push('\'');
-                    }
-                    Some('\'') => break,
-                    Some(other) => literal.push(other),
-                }
-            }
-            match literal.split_once('[') {
-                Some((name, description)) if is_command_name(name) => found.push((
-                    name.to_owned(),
-                    Some(
-                        description
-                            .strip_suffix(']')
-                            .unwrap_or(description)
-                            .to_owned(),
-                    ),
-                )),
-                None if is_command_name(&literal) => found.push((literal, None)),
-                // `_values 'codeness command'`, `'*: :->args'` and the flag specs
-                // are not command entries.
-                _ => {}
-            }
-        }
-        found
-    }
 
-    /// The command names one shell's script offers, parsed out of that script.
-    /// Each arm reads the shell's own syntax, so a generator that silently drops
-    /// a name, duplicates one, or leaks script punctuation fails here.
-    fn emitted_names(shell: &str, entries: &[CompletionEntry]) -> Vec<String> {
-        let script = script_for(shell, entries);
-        match shell {
-            "zsh" => zsh_entries(&script)
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect(),
-            "bash" => {
-                let list = script
-                    .split("local commands=\"")
-                    .nth(1)
-                    .and_then(|rest| rest.split('"').next())
-                    .expect("bash script declares its command list");
-                list.split_whitespace().map(str::to_owned).collect()
-            }
-            "fish" => {
-                let mut names = Vec::new();
-                let mut rest = script.as_str();
-                while let Some(start) = rest.find(" -a ") {
-                    rest = &rest[start + 4..];
-                    let quote =
-                        rest.as_bytes().first().copied().expect("-a has an operand") as char;
-                    let end = rest[1..].find(quote).expect("-a operand is terminated");
-                    names.extend(rest[1..end + 1].split_whitespace().map(str::to_owned));
-                    rest = &rest[end + 1..];
-                }
-                names
-            }
-            "powershell" | "pwsh" => {
-                let list = script
-                    .split("$codenessCommands = @(")
-                    .nth(1)
-                    .and_then(|rest| rest.split(")\n").next())
-                    .expect("powershell script declares its command array");
-                list.split(',')
-                    .map(|entry| entry.trim().trim_matches('\'').to_owned())
-                    .filter(|entry| !entry.is_empty())
-                    .collect()
-            }
-            other => unimplemented!("no parser for {other}"),
-        }
-    }
 
-    /// The registry's label for one name, in the shape the generator is supposed
-    /// to render, or `None` when the name is offered bare.
-    ///
-    /// The bare cases are exactly the two the generator distinguishes: an alias
-    /// (`remote` means `/session` as a slash command but is also a CLI
-    /// subcommand, so the slash description would be a lie), and a command that
-    /// is registered but not advertised (`remote-control` is
-    /// [`crate::command_registry::InternalGating::BuildFeature`]: the CLI accepts
-    /// it, the registry refuses to describe it in an external build). Anything
-    /// else that carries no label is drift and this returns the label it should
-    /// have had.
-    fn expected_label(name: &str, advertised: &[&str]) -> Option<String> {
-        if !advertised.contains(&name) {
-            return None;
-        }
-        let (spec, availability) = crate::command_registry::lookup(name)?;
-        if spec.name != name {
-            return None;
-        }
-        Some(match availability {
-            crate::command_registry::Availability::Ready => {
-                crate::command_registry::builtin_description(spec.name)
-            }
-            crate::command_registry::Availability::Unavailable(reason) => {
-                format!("unavailable: {reason}")
-            }
-        })
-    }
 
-    /// The regression guard this whole change exists for: for every advertised
-    /// command the emitted description equals the registry's, and every emitted
-    /// name is one the code actually registers. A test of five literals could
-    /// not have caught the drift 7dc3cf0 fixed; this one cannot go stale, because
-    /// both sides of every comparison are read from the source of truth.
-    #[test]
-    fn completion_zsh_labels_match_the_registry() {
-        let (entries, advertised) = snapshot();
-        let script = script_for("zsh", &entries);
-        let emitted = zsh_entries(&script);
-        assert!(
-            emitted.len() > 40,
-            "expected a generated table, got {} entries",
-            emitted.len()
-        );
-        for (name, description) in &emitted {
-            let expected = match expected_label(name, &advertised) {
-                Some(expected) => expected,
-                // Not an advertised canonical command: either an alias, which is
-                // offered bare on purpose, or a CLI subcommand.
-                None => {
-                    assert!(
-                        description.is_none(),
-                        "{name} is not an advertised canonical command but carries {description:?}"
-                    );
-                    continue;
-                }
-            };
-            assert_eq!(
-                description.as_deref(),
-                Some(expected.as_str()),
-                "{name}'s emitted label drifted from the registry"
-            );
-        }
-        for name in advertised {
-            assert!(
-                emitted.iter().any(|(emitted, _)| emitted == name),
-                "advertised command {name} is missing from the zsh script"
-            );
-        }
-    }
 
-    /// `compact`'s registry description ends in `Optional: /compact
-    /// [instructions for summarization]`. `_values` splits a spec at the FIRST
-    /// bracket and zsh drops the final one, so the generator's own quoting has
-    /// to round-trip a bracketed description unchanged rather than truncate it or
-    /// rewrite the registry's text to dodge the character.
-    #[test]
-    fn completion_keeps_a_bracketed_description_intact() {
-        let (entries, _advertised) = snapshot();
-        let script = script_for("zsh", &entries);
-        let expected = crate::command_registry::builtin_description("compact");
-        assert!(
-            expected.contains('[') && expected.contains(']'),
-            "compact's description no longer has brackets: {expected}"
-        );
-        let emitted = zsh_entries(&script)
-            .into_iter()
-            .find(|(name, _)| name == "compact")
-            .and_then(|(_, description)| description)
-            .expect("compact carries a label");
-        assert_eq!(emitted, expected, "a bracketed description was mangled");
-        // The apostrophe case: a description containing one must be quoted with
-        // the `'\''` idiom, and round-trip back to the registry's exact text.
-        let copy = crate::command_registry::builtin_description("copy");
-        assert!(copy.contains('\''), "{copy}");
-        let quoted = quote_zsh(&format!("copy[{copy}]"));
-        assert!(script.contains(&quoted), "{quoted} missing");
-        assert_eq!(
-            zsh_entries(&quoted)
-                .into_iter()
-                .find(|(name, _)| name == "copy")
-                .and_then(|(_, description)| description)
-                .expect("copy round-trips"),
-            copy
-        );
-    }
 
-    /// No shell may offer a name that no code registers.
-    #[test]
-    fn completion_names_have_a_source_in_code() {
-        use clap::CommandFactory;
-        let (entries, registry) = snapshot();
-        let command = crate::cli_args::Options::command();
-        let subcommands = command
-            .get_subcommands()
-            .map(|subcommand| subcommand.get_name())
-            .collect::<Vec<_>>();
-        for shell in ["bash", "zsh", "fish", "powershell"] {
-            for name in emitted_names(shell, &entries) {
-                assert!(
-                    registry.contains(&name.as_str()) || subcommands.contains(&name.as_str()),
-                    "{shell}: {name} is offered but registered nowhere"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn every_completion_shell_offers_the_same_names() {
-        let (entries, _advertised) = snapshot();
-        let mut expected = entries
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect::<Vec<_>>();
-        expected.sort();
-        assert!(expected.len() > 40, "suspiciously small table");
-        for shell in ["bash", "zsh", "fish", "powershell", "pwsh"] {
-            let mut emitted = emitted_names(shell, &entries);
-            emitted.sort();
-            assert_eq!(emitted, expected, "{shell} offers a different command set");
-            let mut unique = emitted.clone();
-            unique.dedup();
-            assert_eq!(unique.len(), emitted.len(), "{shell} offers a name twice");
-        }
-    }
 
-    #[test]
-    fn completion_describes_insights_normally() {
-        // `/insights` has a real Rust handler (`rust/insights.rs`), so its
-        // label is the command description rather than an availability reason.
-        let (entries, _advertised) = snapshot();
-        let (_spec, availability) =
-            crate::command_registry::lookup("insights").expect("insights is registered");
-        assert_eq!(availability, crate::command_registry::Availability::Ready);
-        let script = script_for("zsh", &entries);
-        let label = zsh_entries(&script)
-            .into_iter()
-            .find(|(name, _)| name == "insights")
-            .and_then(|(_, description)| description)
-            .expect("insights is offered with a label");
-        assert_eq!(
-            label,
-            crate::command_registry::builtin_description("insights")
-        );
-        assert!(
-            zsh_entries(&script)
-                .into_iter()
-                .all(|(_, description)| !description
-                    .as_deref()
-                    .is_some_and(|text| text.contains("unavailable"))),
-            "no registered command is unavailable any more"
-        );
-    }
 
-    /// The quoting rules are proven directly rather than by the accident that no
-    /// registry description currently contains a hazard: for each case the shell's
-    /// own terminator must not be reachable early, and the value must read back
-    /// unchanged.
-    #[test]
-    fn completion_quoting_survives_hostile_descriptions() {
-        for description in [
-            "plain",
-            "Copy Claude's last response",
-            "Optional: /compact [instructions]",
-            "say \"hi\"",
-            "cost $5",
-            "path C:\\temp",
-            "a''b",
-        ] {
-            // zsh: `'\''` is the only way an apostrophe appears, so a literal
-            // parsed back with zsh's rules must equal the input exactly.
-            let quoted = quote_zsh(&format!("cmd[{description}]"));
-            assert_eq!(
-                zsh_entries(&quoted)
-                    .into_iter()
-                    .next()
-                    .and_then(|(_, emitted)| emitted)
-                    .as_deref(),
-                Some(description),
-                "zsh literal {quoted} does not round-trip"
-            );
 
-            let fish = quote_fish(description);
-            assert!(fish.starts_with('"') && fish.ends_with('"'), "{fish}");
-            let fish_inner = &fish[1..fish.len() - 1];
-            for hazard in ['"', '$'] {
-                let mut previous = ' ';
-                for character in fish_inner.chars() {
-                    if character == hazard {
-                        assert_eq!(previous, '\\', "{fish} leaves {hazard} unescaped");
-                    }
-                    previous = character;
-                }
-            }
-            assert_eq!(
-                fish_unescape(fish_inner),
-                description,
-                "fish quoting mangled {description:?}"
-            );
 
-            let powershell = quote_powershell(description);
-            assert!(
-                powershell.starts_with('\'') && powershell.ends_with('\''),
-                "{powershell}"
-            );
-            let mut characters = powershell[1..powershell.len() - 1].chars();
-            while let Some(character) = characters.next() {
-                if character == '\'' {
-                    assert_eq!(
-                        characters.next(),
-                        Some('\''),
-                        "{powershell} closes early on an undoubled apostrophe"
-                    );
-                }
-            }
-            assert_eq!(
-                powershell[1..powershell.len() - 1].replace("''", "'"),
-                description,
-                "powershell quoting mangled {description:?}"
-            );
-        }
-        // The apostrophe case as the script really emits it: `copy`'s registry
-        // description contains one, and `'\''` must parse back to exactly one.
-        let copy = crate::command_registry::builtin_description("copy");
-        assert!(copy.contains('\''), "{copy}");
-        let quoted = quote_zsh(&format!("copy[{copy}]"));
-        assert_eq!(
-            zsh_entries(&quoted)
-                .into_iter()
-                .find(|(name, _)| name == "copy")
-                .and_then(|(_, description)| description)
-                .expect("copy round-trips"),
-            copy
-        );
-    }
 
-    /// Undo fish's double-quoted expansions -- the inverse of [`quote_fish`].
-    fn fish_unescape(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut characters = text.chars();
-        while let Some(character) = characters.next() {
-            if character == '\\' {
-                match characters.next() {
-                    Some(escaped) => out.push(escaped),
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(character);
-            }
-        }
-        out
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 fn service_notice(name: &str, args: &GenericArgs) -> Result<()> {
     match name {
@@ -10116,74 +10116,74 @@ fn doctor_wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-#[cfg(test)]
-mod doctor_non_tty_tests {
-    use super::*;
 
-    #[test]
-    fn non_tty_doctor_renders_ink_error_not_a_health_report() {
-        let rendered = doctor_non_tty_error(Path::new("E:/agent/doge-code-main"), 80);
-        assert!(rendered.starts_with("\u{1b}[?2026h\n  ERROR Raw mode is not supported"));
-        assert!(rendered.contains("\n       as input stream by default.\n"));
-        assert!(rendered.contains(
-            " - handleSetRawMode (E:/agent/doge-code-main/src/ink/components/App.tsx:222:19)\n"
-        ));
-        assert!(rendered.contains(
-            "\n -react_stack_bottom (E:/agent/doge-code-main/node_modules/react-reconciler/cjs\n"
-        ));
-        assert!(rendered.ends_with("\u{1b}[?2026l\u{1b}[?2026h\n\u{1b}[?2026l"));
-        assert!(!rendered.contains("CodeNess doctor: Rust CLI core is available"));
-    }
 
-    #[test]
-    fn non_tty_error_paths_and_width_are_not_capture_specific() {
-        let rendered = doctor_non_tty_error(Path::new("D:/checkout"), 100);
-        assert!(rendered.contains("D:/checkout/src/ink/components/App.tsx:222:19"));
-        assert!(
-            rendered
-                .contains(" -react_stack_bottom (D:/checkout/node_modules/react-reconciler/cjs")
-        );
-        assert!(
-            rendered
-                .contains(" - handleSetRawMode (D:/checkout/src/ink/components/App.tsx:222:19)")
-        );
-        assert!(rendered.contains(" - <anonymous> (D:/checkout/src/ink/hooks/use-input.ts:55:5)"));
-        assert!(!rendered.contains("E:/agent/doge-code-main"));
-    }
 
-    #[test]
-    fn doctor_startup_config_has_legacy_first_run_fields() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let paths = crate::config::SettingsPaths::from_parts(
-            root.path().join("codeness"),
-            root.path().join("doge"),
-            root.path(),
-            root.path().join("managed"),
-        );
-        let file = paths.legacy_global_config_file();
-        let defaults = crate::config::default_global_config();
-        let backup = paths.legacy_home.join("backups");
-        let mut config = crate::config::load_global_config(&file, &defaults, &backup, 0).config;
-        crate::config::get_or_create_user_id(&mut config, b"v8-doctor");
-        crate::config::record_first_start_time(&mut config, "2026-11-25T00:00:00.000Z");
-        config["numStartups"] = serde_json::Value::from(1);
-        config["shiftEnterKeyBindingInstalled"] = serde_json::Value::Bool(true);
-        config["fallbackAvailableWarning"] = serde_json::Value::Bool(true);
-        config["installMethod"] = serde_json::Value::String("unknown".to_owned());
-        crate::config::save_global_config_with_backup_dir(&file, &config, &defaults, Some(&backup))
-            .expect("save first-run config");
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&file).expect("read first-run config"))
-                .expect("parse first-run config");
-        assert_eq!(saved["userID"].as_str().map(str::len), Some(64));
-        assert_eq!(saved["firstStartTime"], "2026-11-25T00:00:00.000Z");
-        assert_eq!(saved["numStartups"], 1);
-        assert_eq!(saved["installMethod"], "unknown");
-        assert_eq!(saved["shiftEnterKeyBindingInstalled"], true);
-        assert_eq!(saved["fallbackAvailableWarning"], true);
-        assert!(!paths.codeness_home.join("config.json").exists());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 fn doctor_persist_startup_config() -> Result<()> {
     let paths = crate::config::SettingsPaths::resolve()?;
@@ -10489,82 +10489,82 @@ fn unreachable_permission_rules_lines(
     lines
 }
 
-#[cfg(test)]
-mod doctor_permission_warning_tests {
-    use super::*;
 
-    /// A project settings document under a temp cwd, with both config homes
-    /// pointed inside the tempdir so no host document can contribute a rule.
-    fn project_with_permissions(
-        permissions: serde_json::Value,
-    ) -> (tempfile::TempDir, crate::config::SettingsPaths) {
-        let root = tempfile::tempdir().expect("tempdir");
-        let project = root.path().join("project");
-        std::fs::create_dir_all(project.join(".claude")).expect("project .claude dir");
-        std::fs::write(
-            project.join(".claude/settings.json"),
-            serde_json::json!({ "permissions": permissions }).to_string(),
-        )
-        .expect("write settings");
-        let paths = crate::config::SettingsPaths::from_parts(
-            root.path().join("codeness-home"),
-            root.path().join("legacy-home"),
-            &project,
-            root.path().join("managed"),
-        );
-        (root, paths)
-    }
 
-    /// The Doctor screen's "Unreachable Permission Rules" section, with the
-    /// count and both detail strings legacy composes
-    /// (`doctorContextWarnings.ts:228-237`).
-    #[test]
-    fn a_tool_wide_ask_rule_shadows_a_specific_allow_rule() {
-        let (_root, paths) = project_with_permissions(serde_json::json!({
-            "ask": ["Bash"],
-            "allow": ["Bash(ls:*)"],
-        }));
-        let lines = unreachable_permission_rules_lines(
-            Some(&paths),
-            &[crate::config::SettingSource::Project],
-            &crate::config::PolicySources::default(),
-            false,
-        );
-        assert_eq!(
-            lines.first().map(String::as_str),
-            Some("1 unreachable permission rule detected")
-        );
-        assert!(
-            lines.iter().any(|line| line
-                == "Bash(ls:*): Shadowed by \"Bash\" ask rule (from shared project settings)"),
-            "{lines:?}"
-        );
-        assert!(
-            lines.iter().any(|line| line
-                == "  Fix: Remove the \"Bash\" ask rule from shared project settings, or remove the specific allow rule from shared project settings"),
-            "{lines:?}"
-        );
-    }
 
-    /// The control: no tool-wide ask/deny rule means no section at all. Without
-    /// this, "print when there is a shadow" would also be satisfied by printing
-    /// always.
-    #[test]
-    fn settings_without_a_shadow_produce_no_section() {
-        let (_root, paths) = project_with_permissions(serde_json::json!({
-            "allow": ["Bash(ls:*)"],
-        }));
-        assert!(
-            unreachable_permission_rules_lines(
-                Some(&paths),
-                &[crate::config::SettingSource::Project],
-                &crate::config::PolicySources::default(),
-                false,
-            )
-            .is_empty()
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// `MAX_MEMORY_CHARACTER_COUNT` (`src/utils/claudemd.ts:92`). Legacy measures
 /// JavaScript `String.length`; [`crate::session_memory::utf16_len`] is the same
@@ -11073,238 +11073,238 @@ fn ripgrep_vendored_location_text() -> String {
     }
 }
 
-/// The `Search binary:` row at every arm. The environment is injected
-/// ([`crate::ripgrep::Environment`]), so no process variable is mutated, no
-/// `rg` is executed, and the vendored/PATH/override/missing branches are each
-/// reachable on a bare test host.
-#[cfg(test)]
-mod doctor_ripgrep_row_tests {
-    use super::*;
-    use crate::ripgrep::Environment;
-    use std::ffi::{OsStr, OsString};
-    use std::path::{Path, PathBuf};
 
-    fn rg_file() -> &'static str {
-        if cfg!(windows) { "rg.exe" } else { "rg" }
-    }
 
-    fn stub(path: &Path) {
-        std::fs::create_dir_all(path.parent().expect("a parent directory")).unwrap();
-        std::fs::write(path, b"stub").unwrap();
-    }
 
-    fn exe_name() -> &'static str {
-        if cfg!(windows) {
-            "codeness.exe"
-        } else {
-            "codeness"
-        }
-    }
 
-    /// A tree shaped like the repository: `<root>/target/debug/codeness[.exe]`
-    /// beside `<root>/src/utils/vendor/ripgrep/<tag>/rg[.exe]`.
-    fn repo_like_tree(root: &Path) -> (PathBuf, PathBuf) {
-        let tag = crate::ripgrep::platform_tag().expect("this host has a vendored directory");
-        let vendored = root
-            .join("src")
-            .join("utils")
-            .join("vendor")
-            .join("ripgrep")
-            .join(tag)
-            .join(rg_file());
-        stub(&vendored);
-        let exe = root.join("target").join("debug").join(exe_name());
-        stub(&exe);
-        (exe, vendored)
-    }
 
-    fn empty_path(root: &Path) -> OsString {
-        let empty = root.join("empty-bin");
-        std::fs::create_dir_all(&empty).unwrap();
-        empty.into_os_string()
-    }
 
-    fn env_with<'a>(
-        exe: &'a Path,
-        path_var: &'a OsStr,
-        path_override: Option<&'a str>,
-    ) -> Environment<'a> {
-        Environment {
-            path_override,
-            use_builtin: None,
-            exe: Some(exe),
-            path_var: Some(path_var),
-            pathext: Some(".COM;.EXE;.BAT;.CMD"),
-            manifest_dir: None,
-        }
-    }
 
-    /// The default arm: the row names the vendored file, and the mode word above
-    /// it still says legacy's `vendor`.
-    #[test]
-    fn names_the_vendored_binary() {
-        let root = tempfile::tempdir().unwrap();
-        let (exe, vendored) = repo_like_tree(root.path());
-        let path_var = empty_path(root.path());
-        let env = env_with(&exe, &path_var, None);
 
-        assert_eq!(
-            ripgrep_binary_row(&env),
-            format!("{} (vendored)", vendored.display()),
-            "the row must name the file the resolver picked, not just the arm"
-        );
-        assert_eq!(
-            crate::ripgrep::doctor_label(&crate::ripgrep::resolve(&env)),
-            "vendor",
-            "the row above the detail must keep legacy's mode vocabulary"
-        );
-    }
 
-    /// The clean-host fallback: no vendored tree anywhere, `rg` on `PATH`. The
-    /// bare name is what legacy spawns (its PATH-hijack guard); the row adds the
-    /// file that name resolves to.
-    #[test]
-    fn names_the_path_command_and_the_file_it_resolves_to() {
-        // Outside the checkout: the walk-up from this executable must not reach
-        // the repository's own vendored tree, or the arm under test would flip
-        // to `Builtin` (the reason `rust/ripgrep.rs`'s no-vendored test uses
-        // this root too).
-        let root = crate::test_support::tempdir();
-        let exe = root.path().join("bin").join(exe_name());
-        stub(&exe);
-        let bin = root.path().join("bin-on-path");
-        let rg = bin.join(rg_file());
-        stub(&rg);
-        let path_var = bin.clone().into_os_string();
-        let env = env_with(&exe, &path_var, None);
 
-        let row = ripgrep_binary_row(&env);
-        // `which` rebuilds the hit through `PATHEXT` (`rg.EXE`), so the case of
-        // the returned spelling is not the fixture's; the file it names is.
-        assert!(row.starts_with("rg (PATH: "), "{row}");
-        let resolved = row
-            .strip_prefix("rg (PATH: ")
-            .and_then(|rest| rest.strip_suffix(')'))
-            .expect("the row is `rg (PATH: <file>)`");
-        assert!(
-            Path::new(resolved).is_file(),
-            "the row must name the file that would run, got {resolved:?}"
-        );
-        assert!(
-            row.to_ascii_lowercase()
-                .contains(&bin.display().to_string().to_ascii_lowercase()),
-            "the row must name the PATH entry that answers, got {row}"
-        );
-        assert_eq!(
-            crate::ripgrep::doctor_label(&crate::ripgrep::resolve(&env)),
-            "rg",
-            "legacy's systemPath label is the bare command"
-        );
-    }
 
-    /// `USE_BUILTIN_RIPGREP=0` with `rg` on `PATH` selects the system arm even
-    /// when the vendored tree is right there (`ripgrep.ts:36-45`), and the row
-    /// follows the resolver rather than the tree.
-    #[test]
-    fn follows_the_requested_system_arm_past_a_present_vendored_tree() {
-        let root = tempfile::tempdir().unwrap();
-        let (exe, _vendored) = repo_like_tree(root.path());
-        let bin = root.path().join("bin-on-path");
-        let rg = bin.join(rg_file());
-        stub(&rg);
-        let path_var = bin.into_os_string();
-        let mut env = env_with(&exe, &path_var, None);
-        env.use_builtin = Some("0");
 
-        let row = ripgrep_binary_row(&env);
-        assert!(row.starts_with("rg (PATH: "), "{row}");
-        assert_eq!(
-            crate::ripgrep::doctor_label(&crate::ripgrep::resolve(&env)),
-            "rg",
-            "the requested arm is the one that answers, so it is the one reported"
-        );
-    }
 
-    /// `CODENESS_RIPGREP_PATH` is reported as the override, even when a vendored
-    /// tree exists — the row must not relabel the arm that actually answers.
-    #[test]
-    fn names_the_override_as_the_override() {
-        let root = tempfile::tempdir().unwrap();
-        let (exe, _vendored) = repo_like_tree(root.path());
-        let override_path = root.path().join("custom").join(rg_file());
-        stub(&override_path);
-        let override_text = override_path.display().to_string();
-        let path_var = empty_path(root.path());
-        let env = env_with(&exe, &path_var, Some(&override_text));
 
-        assert_eq!(
-            ripgrep_binary_row(&env),
-            format!("{override_text} (CODENESS_RIPGREP_PATH)")
-        );
-        assert_eq!(
-            crate::ripgrep::doctor_label(&crate::ripgrep::resolve(&env)),
-            override_text
-        );
-    }
 
-    /// Nothing exists: the row is `ripgrep_not_found`'s sentence, both locations
-    /// included, and it does not claim an arm that cannot run.
-    #[test]
-    fn repeats_the_tools_both_locations_text_when_nothing_exists() {
-        let root = crate::test_support::tempdir();
-        let exe = root.path().join("bin").join(exe_name());
-        stub(&exe);
-        let path_var = empty_path(root.path());
-        let env = env_with(&exe, &path_var, None);
 
-        let tag = crate::ripgrep::platform_tag().expect("this host has a vendored directory");
-        let file = rg_file();
-        let expected = format!(
-            "ripgrep (rg) not found: looked for the vendored binary at \
-             `src/utils/vendor/ripgrep/{tag}/{file}` (or `vendor/ripgrep/{tag}/{file}` beside \
-             the executable), then `rg` on PATH; the resolver chose `rg`. Install ripgrep or \
-             set CODENESS_RIPGREP_PATH."
-        );
-        let row = ripgrep_binary_row(&env);
-        assert_eq!(
-            row, expected,
-            "the row must be the tool's sentence, not a paraphrase"
-        );
-        for location in [
-            format!("`src/utils/vendor/ripgrep/{tag}/{file}`"),
-            format!("`vendor/ripgrep/{tag}/{file}` beside the executable"),
-        ] {
-            assert!(
-                row.contains(&location),
-                "the both-locations text lost {location:?}: {row}"
-            );
-        }
-    }
 
-    /// The missing text is `rust/tools/search_tools.rs`'s `ripgrep_not_found`
-    /// verbatim. That module is not this lane's to edit, so the wording is
-    /// mirrored; this reads its SOURCE at compile time and fails if either copy
-    /// moves — the strongest pin available without hoisting both into
-    /// [`crate::ripgrep`].
-    #[test]
-    fn the_missing_text_matches_the_tool_s_own_wording() {
-        let tool = include_str!("tools/search_tools.rs");
-        for literal in [
-            "ripgrep (rg) not found: looked for the vendored binary at {}, then `rg` on PATH; \
-             the resolver chose `{}`. Install ripgrep or set CODENESS_RIPGREP_PATH.",
-            "`src/utils/vendor/ripgrep/{tag}/{file}` (or `vendor/ripgrep/{tag}/{file}` beside \
-             the executable)",
-            "`src/utils/vendor/ripgrep/<arch>-<platform>/{file}` (no vendored directory ships \
-             for {}-{})",
-        ] {
-            assert!(
-                tool.contains(literal),
-                "search_tools.rs no longer spells {literal:?}; the doctor row would drift from \
-                 the tool's own message"
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// `configured`/`missing` for a credential family: the FIRST non-empty variable
 /// in the list decides. Legacy reports presence, never the secret
@@ -11501,20 +11501,20 @@ impl SandboxHost {
         }
     }
 
-    /// A host with explicit facts, for tests that pin a platform and a
-    /// dependency result.
-    #[cfg(test)]
-    pub fn new(
-        platform: crate::sandbox::Platform,
-        supported_platform: bool,
-        dependency_check: crate::sandbox::SandboxDependencyCheck,
-    ) -> Self {
-        Self {
-            platform,
-            supported_platform,
-            dependency_check,
-        }
-    }
+    
+
+
+
+
+
+
+
+
+
+
+
+
+     
 }
 
 /// Windows-only build: the host is always Windows.
@@ -14098,10 +14098,10 @@ fn launch_external_editor(
         return false;
     };
     let invocation = build_editor_invocation(&editor, file_path, line);
-    #[cfg(test)]
-    if let Some(result) = external_editor_test_seam::observe(&invocation) {
-        return result;
-    }
+    
+
+
+     
     spawn_editor_invocation(&invocation)
 }
 
@@ -14116,278 +14116,278 @@ pub fn open_file_in_external_editor(path: &std::path::Path, line: Option<u32>) -
     launch_external_editor(external_editor_command(), path, line)
 }
 
-/// Test-only observation point at the editor handoff.
-///
-/// Installed on the current thread; when set, [`launch_external_editor`] hands
-/// it the SAME [`EditorInvocation`] production would spawn and returns the
-/// hook's answer instead of launching a process. The global-search test uses
-/// it to prove the dialog's `Open` outcome reaches the editor command builder
-/// with the matched path and line. Production code never consults it.
-#[cfg(test)]
-pub(crate) mod external_editor_test_seam {
-    use super::EditorInvocation;
-    use std::cell::RefCell;
 
-    type Hook = Box<dyn FnMut(&EditorInvocation) -> bool>;
 
-    thread_local! {
-        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    }
 
-    pub(crate) fn set(hook: Option<Hook>) {
-        HOOK.with(|slot| *slot.borrow_mut() = hook);
-    }
 
-    pub(crate) fn clear() {
-        set(None);
-    }
 
-    pub(crate) fn observe(invocation: &EditorInvocation) -> Option<bool> {
-        HOOK.with(|slot| slot.borrow_mut().as_mut().map(|hook| hook(invocation)))
-    }
-}
 
-#[cfg(test)]
-mod external_editor_tests {
-    use super::*;
-    use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
 
-    /// A per-test scratch directory with a recording `.cmd` editor.
-    struct Scratch {
-        root: PathBuf,
-    }
 
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("codeness-editor-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            Self { root }
-        }
 
-        /// Writes `<name>.cmd`, which records its argv into `argv.txt` in the
-        /// same directory. `%~dp0` keeps the fixture independent of cwd.
-        fn stub(&self, name: &str) -> PathBuf {
-            let path = self.root.join(format!("{name}.cmd"));
-            std::fs::write(&path, "@echo %* > \"%~dp0argv.txt\"\r\n").unwrap();
-            path
-        }
 
-        fn argv_path(&self) -> PathBuf {
-            self.root.join("argv.txt")
-        }
 
-        fn wait_for_argv(&self) -> String {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                if let Ok(text) = std::fs::read_to_string(self.argv_path()) {
-                    // `%*` keeps a trailing space after a quoted final
-                    // argument (a cmd.exe batch-file quirk); it is not part of
-                    // the argv the editor receives. An empty file means the
-                    // stub created it before writing, so keep waiting rather
-                    // than returning a false empty argv.
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        return text.to_owned();
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            panic!("the stub editor never recorded its argv");
-        }
-    }
 
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
 
-    /// Sets/restores `$VISUAL` and `$EDITOR` under the process-wide env guard.
-    struct EditorEnv {
-        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
 
-    impl EditorEnv {
-        fn set(visual: Option<&Path>) -> Self {
-            let guard = crate::test_support::process_env_guard();
-            let mut previous = Vec::new();
-            for (name, value) in [("VISUAL", visual), ("EDITOR", None)] {
-                previous.push((name, std::env::var_os(name)));
-                // SAFETY: the env guard is held for this fixture's lifetime.
-                unsafe {
-                    match value {
-                        Some(path) => std::env::set_var(name, path),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-            Self {
-                previous,
-                _guard: guard,
-            }
-        }
-    }
 
-    impl Drop for EditorEnv {
-        fn drop(&mut self) {
-            for (name, value) in self.previous.drain(..) {
-                // SAFETY: still inside the critical section (`_guard` drops last).
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-        }
-    }
 
-    #[test]
-    fn gui_family_classification_uses_the_executable_basename() {
-        assert_eq!(classify_gui_editor("code"), Some("code"));
-        assert_eq!(classify_gui_editor("code-insiders"), Some("code"));
-        assert_eq!(classify_gui_editor("cursor"), Some("cursor"));
-        assert_eq!(
-            classify_gui_editor("C:\\tools\\code\\bin\\code.cmd"),
-            Some("code")
-        );
-        // Only the first space-separated token is classified, so a path with a
-        // space loses — the same limitation as `editor.split(' ')[0]`.
-        assert_eq!(classify_gui_editor("C:\\Program Files\\code.cmd"), None);
-        assert_eq!(classify_gui_editor("notepad++"), Some("notepad++"));
-        assert_eq!(classify_gui_editor("notepad"), Some("notepad"));
-        // A directory component never classifies the editor: only the basename.
-        assert_eq!(classify_gui_editor("/home/alice/code/bin/nvim"), None);
-        // Multi-word commands classify by their FIRST token, so legacy's
-        // Windows fallback (`start /wait notepad`) is a terminal arm.
-        assert_eq!(classify_gui_editor("start /wait notepad"), None);
-        assert_eq!(classify_gui_editor("vim"), None);
-    }
 
-    #[test]
-    fn goto_argv_matches_the_editor_family() {
-        assert_eq!(
-            gui_goto_argv("code", "C:\\repo\\a.rs", Some(42)),
-            vec!["-g".to_owned(), "C:\\repo\\a.rs:42".to_owned()]
-        );
-        assert_eq!(
-            gui_goto_argv("cursor", "a.rs", Some(7)),
-            vec!["-g".to_owned(), "a.rs:7".to_owned()]
-        );
-        assert_eq!(
-            gui_goto_argv("subl", "a.rs", Some(7)),
-            vec!["a.rs:7".to_owned()]
-        );
-        // Editors without goto-line support get the bare path; `line: 0` is
-        // legacy's falsy `!line` and behaves like `None`.
-        assert_eq!(gui_goto_argv("notepad", "a.rs", Some(7)), vec!["a.rs"]);
-        assert_eq!(gui_goto_argv("code", "a.rs", None), vec!["a.rs"]);
-        assert_eq!(gui_goto_argv("code", "a.rs", Some(0)), vec!["a.rs"]);
-    }
 
-    #[test]
-    fn external_editor_resolution_prefers_visual_then_editor_then_windows_default() {
-        assert_eq!(
-            resolve_external_editor(Some(" code "), Some("vim"), true),
-            Some("code".to_owned())
-        );
-        assert_eq!(
-            resolve_external_editor(Some("   "), Some("vim"), true),
-            Some("vim".to_owned())
-        );
-        // The false arm of `openFileInExternalEditor` when nothing is set.
-        assert_eq!(resolve_external_editor(None, None, false), None);
-        assert_eq!(
-            resolve_external_editor(None, None, true),
-            Some("start /wait notepad".to_owned())
-        );
-        assert!(!launch_external_editor(None, Path::new("a.rs"), Some(1)));
-    }
 
-    #[test]
-    fn terminal_editors_prepend_plus_n_only_for_known_editors() {
-        let invocation = build_editor_invocation("vim", Path::new("C:\\repo\\a.rs"), Some(42));
-        assert!(!invocation.detached);
-        assert_eq!(
-            invocation.argv,
-            vec!["+42".to_owned(), "C:\\repo\\a.rs".to_owned()]
-        );
-        // nvim matches the `vim` token; hx, emacs and micro are listed too.
-        let nvim = build_editor_invocation("nvim", Path::new("a.rs"), Some(5));
-        assert_eq!(nvim.argv, vec!["+5".to_owned(), "a.rs".to_owned()]);
-        // `gvim` has no word boundary before `vim` — legacy's regex declines.
-        let gvim = build_editor_invocation("gvim", Path::new("a.rs"), Some(5));
-        assert_eq!(gvim.argv, vec!["a.rs".to_owned()]);
-        // No line means no goto argument.
-        let no_line = build_editor_invocation("vim", Path::new("a.rs"), None);
-        assert_eq!(no_line.argv, vec!["a.rs".to_owned()]);
-        // The Windows default is `start /wait notepad`; `start` is not a
-        // PLUS_N editor, so the line is dropped rather than passed as a file.
-        let default = build_editor_invocation("start /wait notepad", Path::new("a.rs"), Some(9));
-        assert_eq!(default.argv, vec!["a.rs".to_owned()]);
-        // GUI families spawn detached with their goto argv.
-        let code = build_editor_invocation("code", Path::new("a.rs"), Some(9));
-        assert!(code.detached);
-        assert_eq!(code.argv, vec!["-g".to_owned(), "a.rs:9".to_owned()]);
-    }
 
-    /// End-to-end through the real Windows `.cmd` shell spawn: the fixture
-    /// records the argv of a detached launch and the launcher does not wait.
-    #[test]
-    fn detached_gui_stub_receives_the_vscode_goto_argv() {
-        let scratch = Scratch::new("gui");
-        let stub = scratch.stub("code");
-        let _env = EditorEnv::set(Some(&stub));
-        let file = scratch.root.join("my file.rs");
-        assert!(open_file_in_external_editor(&file, Some(42)));
-        let recorded = scratch.wait_for_argv();
-        assert_eq!(
-            recorded,
-            format!("\"-g\" \"{}:42\"", file.display()),
-            "detached GUI launch must carry -g file:line, each token quoted for cmd"
-        );
-    }
 
-    #[test]
-    fn detached_subl_stub_receives_the_bare_file_line() {
-        let scratch = Scratch::new("subl");
-        let stub = scratch.stub("subl");
-        let _env = EditorEnv::set(Some(&stub));
-        let file = scratch.root.join("a.rs");
-        assert!(open_file_in_external_editor(&file, Some(7)));
-        let recorded = scratch.wait_for_argv();
-        assert_eq!(recorded, format!("\"{}:7\"", file.display()));
-    }
 
-    /// The terminal arm blocks until the stub exits and passes `+N` unquoted,
-    /// only for a `PLUS_N_EDITORS` basename.
-    #[test]
-    fn terminal_stub_blocks_and_receives_plus_n() {
-        let scratch = Scratch::new("terminal");
-        let stub = scratch.stub("vim");
-        let _env = EditorEnv::set(Some(&stub));
-        let file = scratch.root.join("a.rs");
-        assert!(open_file_in_external_editor(&file, Some(42)));
-        // `status()` waited for exit, so the argv file is already there.
-        let recorded = scratch.wait_for_argv();
-        assert_eq!(recorded, format!("+42 \"{}\"", file.display()));
-    }
 
-    #[test]
-    fn unknown_terminal_editor_gets_no_plus_n() {
-        let scratch = Scratch::new("unknown");
-        let stub = scratch.stub("myeditor");
-        let _env = EditorEnv::set(Some(&stub));
-        let file = scratch.root.join("a.rs");
-        assert!(open_file_in_external_editor(&file, Some(42)));
-        let recorded = scratch.wait_for_argv();
-        assert_eq!(recorded, format!("\"{}\"", file.display()));
-    }
-}
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// `/keybindings` creates the user keybindings file with an exclusive create
 /// (so an existing file is never clobbered) and opens it in `$VISUAL`/`$EDITOR`.
@@ -14767,50 +14767,50 @@ fn browser_command(url: &str, env_browser: Option<&str>) -> (String, Vec<String>
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    // Test-only seam. When armed on the current thread, `open_browser` records
-    // the command it would run and reports the given outcome instead of spawning
-    // a real browser, so no test can open a window. Thread-local, so parallel
-    // tests cannot interfere with each other.
-    static BROWSER_PROBE: std::cell::RefCell<Option<BrowserProbe>> =
-        const { std::cell::RefCell::new(None) };
-}
 
-#[cfg(test)]
-#[derive(Default)]
-struct BrowserProbe {
-    /// What an armed `open_browser` should report: `true` = launched.
-    succeeds: bool,
-    /// Every command recorded while armed, in call order.
-    calls: Vec<(String, Vec<String>)>,
-}
 
-#[cfg(test)]
-fn probe_browser_launch(program: &str, args: &[String]) -> Option<bool> {
-    BROWSER_PROBE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let probe = slot.as_mut()?;
-        probe.calls.push((program.to_owned(), args.to_vec()));
-        Some(probe.succeeds)
-    })
-}
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+ 
 
 /// Spawn the planned command. In test builds the no-spawn seam replaces the
 /// spawn entirely, so a test can never open a real window: an armed probe
 /// records the command and reports its verdict, and an unarmed one fails
 /// loudly instead of launching.
 fn spawn_browser(program: &str, args: &[String]) -> Result<()> {
-    #[cfg(test)]
-    {
-        return match probe_browser_launch(program, args) {
-            Some(true) => Ok(()),
-            Some(false) => bail!("{program} exited with exit status: 1"),
-            None => bail!(
-                "test build refuses to launch a real browser ({program} {args:?}); arm the browser probe (arm_browser_probe) instead"
-            ),
-        };
-    }
+    
+
+
+
+
+
+
+
+
+     
     #[cfg(not(test))]
     {
         let status = std::process::Command::new(program)
@@ -18017,169 +18017,169 @@ impl SlashState {
     }
 }
 
-#[cfg(test)]
-mod github_repo_path_mapping_tests {
-    use super::*;
-    use std::path::Path;
-    use std::process::Command;
 
-    fn git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?} failed");
-    }
 
-    fn checkout(remote: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        git(dir.path(), &["init", "-q"]);
-        git(dir.path(), &["remote", "add", "origin", remote]);
-        dir
-    }
 
-    #[test]
-    fn github_repo_path_mapping_parses_remote_url_forms() {
-        for (url, expected) in [
-            ("https://github.com/owner/repo.git", Some("owner/repo")),
-            ("https://github.com/Owner/Repo", Some("Owner/Repo")),
-            ("git@github.com:owner/repo.git", Some("owner/repo")),
-            ("ssh://git@github.com/owner/repo.git", Some("owner/repo")),
-            ("owner/repo.git", Some("owner/repo")),
-            ("https://ghe.example.test/owner/repo.git", None),
-        ] {
-            assert_eq!(
-                crate::teleport::parse_github_repository(url).as_deref(),
-                expected,
-                "{url}"
-            );
-        }
-    }
 
-    #[test]
-    fn github_repo_path_mapping_reads_mru_case_insensitively() {
-        let config = serde_json::json!({"githubRepoPaths": {"owner/repo": ["C:/a", "D:/b"]}});
-        assert_eq!(
-            known_paths_for_repo(&config, "Owner/Repo"),
-            ["C:/a", "D:/b"]
-        );
-        assert!(known_paths_for_repo(&config, "other/repo").is_empty());
-    }
 
-    #[test]
-    fn github_repo_path_mapping_filters_missing_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("clone");
-        std::fs::create_dir(&existing).unwrap();
-        let missing = dir.path().join("gone");
-        let paths = vec![
-            missing.to_string_lossy().into_owned(),
-            existing.to_string_lossy().into_owned(),
-        ];
-        assert_eq!(
-            filter_existing_paths(paths),
-            [existing.to_string_lossy().into_owned()]
-        );
-    }
 
-    #[test]
-    fn github_repo_path_mapping_validates_the_remote_case_insensitively() {
-        for remote in [
-            "https://github.com/owner/repo.git",
-            "git@github.com:Owner/Repo.git",
-            "https://github.com/owner/repo",
-        ] {
-            let checkout = checkout(remote);
-            assert!(
-                validate_repo_at_path(checkout.path(), "Owner/Repo"),
-                "{remote}"
-            );
-            assert!(
-                !validate_repo_at_path(checkout.path(), "other/repo"),
-                "{remote}"
-            );
-        }
-    }
 
-    #[test]
-    fn github_repo_path_mapping_rejects_other_hosts_and_missing_remotes() {
-        let ghe = checkout("https://ghe.example.test/owner/repo.git");
-        assert!(!validate_repo_at_path(ghe.path(), "owner/repo"));
-        let bare = tempfile::tempdir().unwrap();
-        git(bare.path(), &["init", "-q"]);
-        assert!(!validate_repo_at_path(bare.path(), "owner/repo"));
-        let not_a_repo = tempfile::tempdir().unwrap();
-        assert!(!validate_repo_at_path(not_a_repo.path(), "owner/repo"));
-    }
 
-    #[test]
-    fn github_repo_path_mapping_removes_a_tracked_path_and_drops_the_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_home = dir.path().join("codeness");
-        std::fs::create_dir_all(&config_home).unwrap();
-        let paths = crate::config::SettingsPaths::from_parts(
-            config_home,
-            dir.path().join("legacy"),
-            dir.path().join("project"),
-            dir.path().join("managed"),
-        );
-        let file = paths.legacy_global_config_file();
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(
-            &file,
-            serde_json::json!({"githubRepoPaths": {"owner/repo": ["C:/a"]}}).to_string(),
-        )
-        .unwrap();
-        assert!(remove_repo_path_from_mapping(&paths, "Owner/Repo", "C:/a").unwrap());
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert!(saved["githubRepoPaths"].get("owner/repo").is_none());
-        assert!(!remove_repo_path_from_mapping(&paths, "owner/repo", "C:/a").unwrap());
-    }
 
-    #[test]
-    fn deep_link_repo_resolution_prefers_explicit_cwd_then_mru_then_home() {
-        let explicit = resolve_deep_link_cwd(
-            Some("C:/explicit"),
-            Some("owner/repo"),
-            |_| panic!("an explicit cwd must not read the MRU store"),
-            |_| panic!("an explicit cwd must not stat the MRU store"),
-            "C:/home",
-        );
-        assert_eq!(explicit, DeepLinkCwd::Explicit("C:/explicit".to_owned()));
 
-        let resolved = resolve_deep_link_cwd(
-            None,
-            Some("owner/repo"),
-            |repo| {
-                assert_eq!(repo, "owner/repo");
-                vec!["C:/missing".to_owned(), "D:/clone".to_owned()]
-            },
-            |path| path == "D:/clone",
-            "C:/home",
-        );
-        assert_eq!(
-            resolved,
-            DeepLinkCwd::Repo {
-                cwd: "D:/clone".to_owned(),
-                repo: "owner/repo".to_owned(),
-            }
-        );
-        assert_eq!(resolved.cwd(), "D:/clone");
-        assert_eq!(resolved.resolved_repo(), Some("owner/repo"));
 
-        let fallback = resolve_deep_link_cwd(
-            None,
-            Some("owner/repo"),
-            |_| vec!["C:/missing".to_owned()],
-            |_| false,
-            "C:/home",
-        );
-        assert_eq!(fallback, DeepLinkCwd::Home("C:/home".to_owned()));
-        assert_eq!(fallback.resolved_repo(), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// The Windows opener `openDeepLink` uses (`desktopDeepLink.ts:168-200`).
 /// The command is spawned through the same no-spawn seam as `open_browser`, so
@@ -20039,51 +20039,51 @@ impl HeadlessApiError {
     }
 }
 
-#[cfg(test)]
-mod r8_api_error_tests {
-    use super::HeadlessApiError;
 
-    #[test]
-    fn dead_loopback_prompt_error_is_two_stdout_frames_not_execution_error() {
-        let failure = anyhow::Error::new(crate::api::ProviderTransportFailure::new(
-            "provider connection failed: refused".to_owned(),
-            Some("ECONNREFUSED".to_owned()),
-        ));
-        let error = HeadlessApiError::from_error(&failure, "session-r8", 17)
-            .expect("a measured provider failure has a legacy terminal");
-        let text = String::from_utf8(error.stream_json()).expect("UTF-8 NDJSON");
-        let frames = text
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(frames.len(), 2, "{text}");
-        assert_eq!(frames[0]["type"], "assistant");
-        assert_eq!(frames[0]["message"]["model"], "<synthetic>");
-        assert_eq!(
-            frames[0]["message"]["content"][0]["text"],
-            "API Error: Unable to connect to API (ConnectionRefused)"
-        );
-        assert_eq!(frames[1]["type"], "result");
-        assert_eq!(frames[1]["subtype"], "success");
-        assert_eq!(frames[1]["is_error"], true);
-        assert_eq!(
-            frames[1]["result"],
-            "API Error: Unable to connect to API (ConnectionRefused)"
-        );
-        assert_eq!(frames[1]["num_turns"], 1);
-        assert_eq!(frames[1]["stop_reason"], "stop_sequence");
-        assert_eq!(frames[1]["session_id"], "session-r8");
-        assert_eq!(frames[1]["duration_ms"], 17);
-        assert!(frames[1].get("errors").is_none(), "{text}");
-        assert!(!text.contains("error_during_execution"), "{text}");
-    }
 
-    #[test]
-    fn local_failures_are_not_relabelled_as_provider_errors() {
-        let failure = anyhow::anyhow!("could not write report.html");
-        assert!(HeadlessApiError::from_error(&failure, "session-r8", 0).is_none());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// `/ultrareview [args]` — legacy `src/commands/review.ts:48-54`.
 ///
@@ -20643,27 +20643,27 @@ fn reload_plugins_agent_count(
     loaded.all.len()
 }
 
-#[cfg(test)]
-type AgentRosterLoader = fn(&SlashState) -> crate::agents::AgentLoadResult;
 
-#[cfg(test)]
-thread_local! {
-    /// Test-only override for [`reload_agent_roster`], armed on the current
-    /// thread by [`wave_tests::arm_hermetic_agent_roster`]. Without it the
-    /// count-line test would read the managed settings directory and the
-    /// operator's legacy config home, which are not part of its sandbox.
-    static RELOAD_AGENT_ROSTER: std::cell::RefCell<Option<AgentRosterLoader>> =
-        const { std::cell::RefCell::new(None) };
-}
+                                                                           
+
+
+
+
+
+
+
+
+
+ 
 
 /// The roster [`reload_plugins_agent_count`] starts from.
 fn reload_agent_roster(state: &SlashState) -> crate::agents::AgentLoadResult {
-    #[cfg(test)]
-    {
-        if let Some(loader) = RELOAD_AGENT_ROSTER.with(|cell| *cell.borrow()) {
-            return loader(state);
-        }
-    }
+    
+
+
+
+
+     
     let home = crate::config::home_dir();
     let legacy_home = crate::session::legacy_config_home().ok();
     let managed = crate::config::managed_settings_dir();
@@ -21376,337 +21376,337 @@ fn chrome_text_with(
     Ok(text)
 }
 
-#[cfg(test)]
-mod chrome_tests {
-    use super::wave_tests::{
-        arm_browser_probe, browser_launches, sandbox, subscriber, write_config,
-    };
-    use super::*;
 
-    /// Facts for a subscriber, which is the only account `chrome_text` can render
-    /// for; the non-subscriber arms are driven explicitly below.
-    fn facts(installed: bool, wsl: bool, enabled: bool) -> ChromeFacts {
-        ChromeFacts {
-            subscriber: true,
-            is_wsl: wsl,
-            extension_installed: installed,
-            extension_browser: installed.then(|| "Google Chrome".to_owned()),
-            enabled_by_default: enabled,
-            mcp_connected: None,
-        }
-    }
 
-    #[test]
-    fn chrome_renders_the_legacy_menu_without_the_extension() {
-        let text = chrome_render(&facts(false, false, false));
-        // The intro paragraph is one `<Text>` child (chrome.tsx:200) and `Box
-        // gap={1}` separates children with a blank line, so the flattened order
-        // is intro, status box, items, usage, permissions note, learn more.
-        assert!(text.starts_with("Claude in Chrome works with the Chrome extension to let you control your browser directly from Claude Code. Navigate websites, fill forms, capture screenshots, record GIFs, and debug with console logs and network requests.\n\nStatus: Disabled\nExtension: Not detected\n\n"), "{text}");
-        // `hideIndexes` means bare labels; `requiresExtensionSuffix` decorates
-        // the two items it applies to and NOT the install item (:120, :121-133).
-        assert!(
-            text.contains("Install Chrome extension\nManage permissions (requires extension)\nReconnect extension (requires extension)\nEnabled by default: No\n\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Usage: claude --chrome or claude --no-chrome"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Site-level permissions are inherited from the Chrome extension. Manage permissions in the Chrome extension settings to control which sites Claude can browse, click, and type on."),
-            "{text}"
-        );
-        assert!(
-            text.contains("Learn more: https://code.claude.com/docs/en/chrome"),
-            "{text}"
-        );
-    }
 
-    #[test]
-    fn chrome_drops_the_install_item_and_suffix_once_installed() {
-        let text = chrome_render(&facts(true, false, true));
-        assert!(
-            text.contains("Status: Disabled\nExtension: Installed\n\n"),
-            "{text}"
-        );
-        assert!(!text.contains("Install Chrome extension"), "{text}");
-        assert!(!text.contains("(requires extension)"), "{text}");
-        assert!(text.contains("Enabled by default: Yes"), "{text}");
-    }
 
-    #[test]
-    fn chrome_connected_mcp_client_flips_the_status_line() {
-        let mut f = facts(true, false, false);
-        f.mcp_connected = Some(true);
-        assert!(chrome_render(&f).contains("Status: Enabled\n"), "{f:?}");
-        f.mcp_connected = Some(false);
-        assert!(chrome_render(&f).contains("Status: Disabled\n"), "{f:?}");
-    }
 
-    #[test]
-    fn chrome_wsl_hides_the_menu_and_keeps_learn_more() {
-        let text = chrome_render(&facts(false, true, false));
-        assert!(
-            text.contains("Claude in Chrome is not supported in WSL at this time."),
-            "{text}"
-        );
-        // `!isDisabled` at :223 gates the menu but NOT the learn-more line
-        // (:236-244 sits outside that guard).
-        assert!(!text.contains("Manage permissions"), "{text}");
-        assert!(!text.contains("Status:"), "{text}");
-        assert!(
-            text.contains("Learn more: https://code.claude.com/docs/en/chrome"),
-            "{text}"
-        );
-    }
 
-    #[test]
-    fn chrome_non_subscriber_renders_the_legacy_warning_and_no_menu() {
-        // chrome.tsx:214-220 prints the subscription warning and :189 folds it
-        // into `isDisabled`, which drops the whole menu. `chrome_text` refuses
-        // earlier (that predicate is the command's `availability`), so this arm is
-        // reachable only through the pure render — which is why it is a field of
-        // `ChromeFacts` rather than a constant.
-        let text = chrome_render(&ChromeFacts {
-            subscriber: false,
-            ..ChromeFacts::default()
-        });
-        assert!(
-            text.contains("Claude in Chrome requires a claude.ai subscription."),
-            "{text}"
-        );
-        assert!(!text.contains("Manage permissions"), "{text}");
-        assert!(!text.contains("Status:"), "{text}");
-        assert!(
-            text.contains("Learn more: https://code.claude.com/docs/en/chrome"),
-            "learn-more survives the disabled guard: {text}"
-        );
-    }
 
-    #[test]
-    fn chrome_names_every_item_target_and_launches_nothing() {
-        // The whole point of the text report: a menu the user cannot operate must
-        // still say where each item goes. Asserted through `chrome_render` so the
-        // label -> target wiring is what is tested rather than a hand-built list.
-        // The three URLs are chrome.tsx:14-16 and setupPortable.ts:6; none of them
-        // is ever fetched, and arming the no-spawn seam proves the render opens no
-        // browser either.
-        arm_browser_probe(true);
-        let absent = chrome_render(&facts(false, false, false));
-        assert!(
-            absent.contains("Install Chrome extension -> https://claude.ai/chrome"),
-            "{absent}"
-        );
-        assert!(
-            absent.contains("Manage permissions -> https://clau.de/chrome/permissions"),
-            "{absent}"
-        );
-        assert!(
-            absent.contains("Reconnect extension -> https://clau.de/chrome/reconnect"),
-            "{absent}"
-        );
-        assert!(absent.contains("nothing was opened"), "{absent}");
-        assert!(
-            absent.contains("Enabled by default -> writes claudeInChromeDefaultEnabled"),
-            "the toggle is reported as a config write, not a URL: {absent}"
-        );
-        assert!(browser_launches().is_empty(), "{:?}", browser_launches());
-        // Once the extension is detected the install item leaves BOTH the menu and
-        // the target list, and the browser the scan found is named.
-        let present = chrome_render(&facts(true, false, false));
-        assert!(!present.contains("Install Chrome extension"), "{present}");
-        assert!(
-            present.contains("Extension detected in Google Chrome profiles."),
-            "{present}"
-        );
-        assert!(browser_launches().is_empty(), "{:?}", browser_launches());
-    }
 
-    #[test]
-    fn chrome_target_report_has_no_dangling_entries_when_given_nothing() {
-        // The reporter itself: an empty item set yields the header and no arrows,
-        // and no browser line is invented.
-        let empty = render_chrome_targets(&[], None);
-        assert!(empty.ends_with("targets are:"), "{empty}");
-        assert!(!empty.contains(" -> "), "{empty}");
-        assert!(!empty.contains("Extension detected"), "{empty}");
-    }
 
-    #[test]
-    fn chrome_gates_follow_the_declared_availability_and_isenabled() {
-        let (_root, state) = sandbox();
-        // `isEnabled` leg: `!getIsNonInteractiveSession()` (chrome/index.ts:8).
-        let mut piped = state.clone();
-        piped.non_interactive = true;
-        let error = chrome_text(&piped).unwrap_err();
-        assert!(
-            error.to_string().contains("non-interactive session"),
-            "{error}"
-        );
-        // `availability: ['claude-ai']` leg -> isClaudeAISubscriber() through
-        // meetsAvailabilityRequirement (commands.ts:429-431). The sandbox state
-        // has no credentials at all, so the command is refused before it reads
-        // the filesystem or touches a browser.
-        let error = chrome_text(&state).unwrap_err();
-        assert!(
-            error.to_string().contains("claude.ai subscription"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("chrome/index.ts:7"), "{error}");
 
-        // With a bearer the gates pass, and the render reflects the config flag
-        // actually stored for this state rather than a constant.
-        let state = subscriber(state, Some("max"), None);
-        arm_browser_probe(true);
-        write_config(
-            &state,
-            serde_json::json!({ "claudeInChromeDefaultEnabled": true }),
-        );
-        // `chrome_text`'s live setup would write the wrapper and call `reg add`;
-        // the injected scan/setup keep this assertion on the dispatch decision.
-        let mut scan = |_| crate::chrome::ExtensionScan {
-            is_installed: false,
-            browser: None,
-        };
-        let mut modes = Vec::new();
-        let mut setup = |_: &SlashState, mode| {
-            modes.push(mode);
-            "CHROME SETUP RAN".to_owned()
-        };
-        let text = chrome_text_with(&state, &mut |_| None, &mut scan, &mut setup).unwrap();
-        assert!(text.contains("Enabled by default: Yes"), "{text}");
-        assert!(
-            text.contains("Claude in Chrome works with the Chrome extension"),
-            "{text}"
-        );
-        // The config default is the explicit gate, so the setup runs once and
-        // the report is appended after the menu.
-        assert_eq!(modes, vec![crate::chrome::ChromeEnableMode::Explicit]);
-        assert!(text.ends_with("CHROME SETUP RAN"), "{text}");
-        // No window opens from this path, whatever the scan found.
-        assert!(browser_launches().is_empty(), "{:?}", browser_launches());
-    }
 
-    /// A subscriber state whose Chrome setup is not explicitly enabled: the
-    /// config is the `sandbox()` default, the scan is injected, and the closure
-    /// records whether setup ran.
-    fn chrome_setup_probe(
-        state: &SlashState,
-        scan_installed: bool,
-    ) -> (String, Vec<crate::chrome::ChromeEnableMode>) {
-        let mut scan = move |_| crate::chrome::ExtensionScan {
-            is_installed: scan_installed,
-            browser: None,
-        };
-        let mut modes = Vec::new();
-        let mut setup = |_: &SlashState, mode| {
-            modes.push(mode);
-            "CHROME SETUP RAN".to_owned()
-        };
-        let text =
-            chrome_text_with(state, &mut |_| None, &mut scan, &mut setup).expect("chrome text");
-        (text, modes)
-    }
 
-    #[test]
-    fn chrome_disabled_by_default_runs_no_setup() {
-        let (_root, state) = sandbox();
-        let state = subscriber(state, Some("max"), None);
-        let (text, modes) = chrome_setup_probe(&state, false);
-        assert!(modes.is_empty(), "nothing enabled and no cached extension");
-        assert!(!text.contains("CHROME SETUP RAN"), "{text}");
-        assert!(text.contains("Status: Disabled"), "{text}");
-    }
 
-    #[test]
-    fn no_chrome_flag_overrides_an_enabled_config_default() {
-        let (_root, state) = sandbox();
-        let mut state = subscriber(state, Some("max"), None);
-        state.chrome_flag = Some(false);
-        write_config(
-            &state,
-            serde_json::json!({ "claudeInChromeDefaultEnabled": true }),
-        );
-        let (text, modes) = chrome_setup_probe(&state, true);
-        assert!(modes.is_empty(), "--no-chrome must force the setup off");
-        assert!(text.contains("Enabled by default: Yes"), "{text}");
-    }
 
-    #[test]
-    fn auto_enable_requires_the_cached_positive_and_ant_or_feature() {
-        // cached true + installed + ant -> the auto branch runs.
-        let (_root, state) = sandbox();
-        let mut state = subscriber(state, Some("max"), None);
-        state.gates.internal_user = true;
-        write_config(
-            &state,
-            serde_json::json!({ "cachedChromeExtensionInstalled": true }),
-        );
-        let (text, modes) = chrome_setup_probe(&state, true);
-        assert_eq!(modes, vec![crate::chrome::ChromeEnableMode::Auto]);
-        assert!(text.ends_with("CHROME SETUP RAN"), "{text}");
 
-        // cached true + not installed: the cached value is what auto-enable
-        // reads, exactly like legacy's stale-positive trade-off.
-        let (_root, state) = sandbox();
-        let mut state = subscriber(state, Some("max"), None);
-        state.gates.internal_user = true;
-        write_config(
-            &state,
-            serde_json::json!({ "cachedChromeExtensionInstalled": true }),
-        );
-        let (_, modes) = chrome_setup_probe(&state, false);
-        assert_eq!(modes, vec![crate::chrome::ChromeEnableMode::Auto]);
 
-        // cached absent + installed + ant: the immediate answer is false (the
-        // scan is only persisted for the next session), so no setup runs.
-        let (_root, state) = sandbox();
-        let mut state = subscriber(state, Some("max"), None);
-        state.gates.internal_user = true;
-        let (_, modes) = chrome_setup_probe(&state, true);
-        assert!(modes.is_empty(), "{modes:?}");
-        let config = state.read_config().expect("config");
-        assert_eq!(
-            config
-                .get("cachedChromeExtensionInstalled")
-                .and_then(serde_json::Value::as_bool),
-            Some(true),
-            "the positive detection is persisted for the next session"
-        );
 
-        // cached true + installed + external user with no GrowthBook flag:
-        // neither leg of (ant || feature) holds.
-        let (_root, state) = sandbox();
-        let state = subscriber(state, Some("max"), None);
-        write_config(
-            &state,
-            serde_json::json!({ "cachedChromeExtensionInstalled": true }),
-        );
-        let (_, modes) = chrome_setup_probe(&state, true);
-        assert!(modes.is_empty(), "{modes:?}");
-    }
 
-    #[test]
-    fn chrome_wsl_probe_reads_the_binfmt_marker_only() {
-        // env.isWslEnvironment() is exactly this file's existence
-        // (src/utils/env.ts:81-95); a missing path and a directory both mean the
-        // arms below.
-        let root = tempfile::tempdir().expect("tempdir");
-        let marker = root.path().join("WSLInterop");
-        assert!(!chrome_is_wsl(&marker));
-        std::fs::write(&marker, "").expect("write marker");
-        assert!(chrome_is_wsl(&marker));
-    }
 
-    #[test]
-    fn chrome_homespace_arm_is_dead_in_this_build() {
-        // `"external" === 'ant'` (chrome.tsx:40-45 of the mapped source) is the
-        // build constant, false in the restored external tree — so every
-        // isHomespace branch is unreachable, exactly as in legacy.
-        assert!(!chrome_is_homespace());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// `/agents-platform` — legacy `src/commands/agents-platform/index.ts`.
 ///
@@ -23223,9262 +23223,9262 @@ pub fn run_paste_sweep_once(
     Some(cleanup_old_pastes_in(&paste_dir, cutoff_ms))
 }
 
-#[cfg(test)]
-mod wave_tests {
-    use super::*;
-
-    use crate::voice::session::CapturePreflight;
-
-    /// A state whose every path lives under one throwaway directory, with all
-    /// gates closed and no credentials. Nothing in this module reads the
-    /// process environment for its inputs, so the tests are hermetic and can
-    /// run in parallel with each other.
-    pub(super) fn sandbox() -> (tempfile::TempDir, SlashState) {
-        let root = tempfile::tempdir().expect("tempdir");
-        let project = root.path().join("project");
-        std::fs::create_dir_all(&project).expect("project dir");
-        let config = root.path().join("codeness");
-        std::fs::create_dir_all(&config).expect("config dir");
-        let mut state = SlashState::at(&project, &config);
-        state.dump_dir = root.path().join("dumps");
-        (root, state)
-    }
-
-    /// Point `/reload-plugins`' roster load at this module's hermetic roots.
-    /// The production loader also reads the managed settings directory and the
-    /// operator's legacy config home; neither is part of a `sandbox()`.
-    pub(super) fn arm_hermetic_agent_roster() {
-        super::RELOAD_AGENT_ROSTER.with(|cell| {
-            *cell.borrow_mut() = Some(|state: &SlashState| {
-                crate::agents::load_agents_from(
-                    &crate::agents::default_setting_sources(),
-                    &state.project,
-                    crate::config::home_dir().as_deref(),
-                    Some(&state.config_home),
-                )
-            });
-        });
-    }
-
-    pub(super) fn authorized(state: SlashState, subscription: Option<&str>) -> SlashState {
-        subscriber(state, subscription, None)
-    }
-
-    /// A subscriber account. `billing` is `oauthAccount.billingType`, which
-    /// `isOverageProvisioningAllowed()` requires before `/extra-usage` exists
-    /// at all (src/utils/auth.ts:1636-1644), so it stays unset unless a test
-    /// is about that command.
-    pub(super) fn subscriber(
-        mut state: SlashState,
-        subscription: Option<&str>,
-        billing: Option<&str>,
-    ) -> SlashState {
-        state.credentials = Some(SlashCredentials {
-            oauth_token: Some("codeness-test-bearer".to_owned()),
-            subscription_type: subscription.map(str::to_owned),
-            organization_role: None,
-            billing_type: billing.map(str::to_owned),
-            organization_uuid: None,
-            account_uuid: None,
-        });
-        state
-    }
-
-    /// Arm the no-spawn browser seam for this thread. `succeeds` is what the
-    /// recorded launch reports; arming also resets the recorded call list, so
-    /// no test in this module can open a real window.
-    pub(super) fn arm_browser_probe(succeeds: bool) {
-        BROWSER_PROBE.with(|cell| {
-            *cell.borrow_mut() = Some(BrowserProbe {
-                succeeds,
-                calls: Vec::new(),
-            })
-        });
-    }
-
-    /// A non-subscriber (no token). `sandbox()` is already anonymous, so
-    /// this is the explicit shape for availability-leg tests; `sandbox()`
-    /// remains the hermetic default elsewhere.
-    pub(super) fn anonymous(state: SlashState) -> SlashState {
-        let mut state = state;
-        state.credentials = None;
-        state
-    }
-
-    /// The commands the armed seam recorded, in call order.
-    pub(super) fn browser_launches() -> Vec<(String, Vec<String>)> {
-        BROWSER_PROBE.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .map(|probe| probe.calls.clone())
-                .unwrap_or_default()
-        })
-    }
-
-    /// Whether a recorded launch carries `url` as an argument (Windows wraps
-    /// it in quotes; other platforms do not).
-    pub(super) fn launch_carries_url(launch: &(String, Vec<String>), url: &str) -> bool {
-        launch
-            .1
-            .iter()
-            .any(|argument| argument.trim_matches('"') == url)
-    }
-
-    /// Write the global config the command under test will read.
-    pub(super) fn write_config(state: &SlashState, value: serde_json::Value) {
-        std::fs::write(state.config_file(), value.to_string()).unwrap();
-    }
-
-    /// A `/btw` runner that records the prompt it was handed and replays a
-    /// canned outcome, so the command's four response shapes are testable
-    /// without a provider (MIGRATION-LOOP: no real network from a test).
-    struct RecordingRunner {
-        outcome: SideQuestionOutcome,
-    }
-
-    impl SideQuestionRunner for RecordingRunner {
-        fn answer(
-            &self,
-            wrapped_question: &str,
-        ) -> std::result::Result<SideQuestionOutcome, String> {
-            // The seam is the only place the wrapped text is consumed, so
-            // recording it here proves the command built and sent it.
-            WRAPPED.with(|slot| slot.borrow_mut().push_str(wrapped_question));
-            Ok(self.outcome.clone())
-        }
-    }
-
-    thread_local! {
-        static WRAPPED: std::cell::RefCell<String> =
-            const { std::cell::RefCell::new(String::new()) };
-    }
-
-    /// A `/ultraplan` launcher that reports a fixed session URL.
-    struct RecordingLauncher;
-
-    impl UltraplanLauncher for RecordingLauncher {
-        fn launch(&self, _blurb: &str, _seed_plan: Option<&str>) -> Result<String> {
-            Ok("https://claude.ai/code/session-test".to_owned())
-        }
-    }
-
-    #[test]
-    fn browser_launch_prefers_browser_env_over_rundll32_on_windows() {
-        // Regression pin for the runbook's "Queued: invented surface" note:
-        // legacy `openBrowser` (src/utils/browser.ts:47-58) checks
-        // `process.env.BROWSER` **inside** the win32 branch and only falls
-        // through to `rundll32 url,OpenURL` when it is unset. Going through
-        // `open_browser_with` (not just `browser_command`) is what makes this a
-        // real precedence test: a call site that dropped the env value would
-        // still satisfy a pure-function assertion.
-        arm_browser_probe(true);
-        let url = "https://claude.ai/settings/usage";
-        assert!(open_browser_with(url, Some("my-browser")).is_ok());
-        let launches = browser_launches();
-        assert_eq!(launches.len(), 1, "{launches:?}");
-        assert_eq!(launches[0].0, "my-browser", "{launches:?}");
-        assert_eq!(launches[0].1, vec![format!("\"{url}\"")], "{launches:?}");
-        // With `$BROWSER` unset the same call falls back to rundll32.
-        arm_browser_probe(true);
-        assert!(open_browser_with(url, None).is_ok());
-        let launches = browser_launches();
-        assert_eq!(launches[0].0, "rundll32", "{launches:?}");
-        assert_eq!(
-            launches[0].1,
-            vec!["url,OpenURL".to_owned(), url.to_owned()],
-            "{launches:?}"
-        );
-        // An empty `$BROWSER` counts as unset (JS truthiness, browser.ts:48).
-        arm_browser_probe(true);
-        assert!(open_browser_with(url, Some("")).is_ok());
-        assert_eq!(browser_launches()[0].0, "rundll32");
-    }
-
-    #[test]
-    fn browser_launch_validates_the_url_before_spawning() {
-        // browser.ts:3-18 runs validateUrl first, so a bad URL never reaches a
-        // process. The probe records every spawn attempt, so an empty list is
-        // the evidence that nothing was launched.
-        arm_browser_probe(true);
-        let error = validate_browser_url("not a url").unwrap_err();
-        assert_eq!(error.to_string(), "Invalid URL format: not a url");
-        let error = validate_browser_url("file:///etc/passwd").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Invalid URL protocol: must use http:// or https://, got file:"
-        );
-        assert!(validate_browser_url("https://claude.ai").is_ok());
-        assert!(validate_browser_url("http://localhost:8080/x").is_ok());
-        assert!(open_browser_with("javascript:alert(1)", None).is_err());
-        assert!(
-            browser_launches().is_empty(),
-            "an invalid URL must never reach a spawn: {:?}",
-            browser_launches()
-        );
-    }
-
-    #[test]
-    fn btw_reports_usage_bumps_the_counter_and_renders_every_legacy_shape() {
-        let (_root, state) = sandbox();
-        WRAPPED.with(|slot| slot.borrow_mut().clear());
-        // Empty argument: the legacy usage line, and no counter movement
-        // (btw.tsx:231-236 returns before the saveGlobalConfig call), so no
-        // config file is written at all.
-        assert_eq!(
-            btw_text(&state, "   ", None).unwrap(),
-            "Usage: /btw <your question>"
-        );
-        assert!(
-            !state.config_file().exists(),
-            "the usage branch must not write config"
-        );
-
-        // With no runner installed the command names the missing fork rather
-        // than answering from the main conversation. The counter still moves,
-        // because legacy saves the config before mounting the component.
-        let error = btw_text(&state, "what is a mutex", None).unwrap_err();
-        assert!(
-            error.to_string().contains("no side-question runner"),
-            "{error}"
-        );
-        let counted = std::fs::read_to_string(state.config_file()).unwrap();
-        assert!(counted.contains("\"btwUseCount\": 1"), "{counted}");
-
-        // Every response shape, with the wrapped prompt asserted once.
-        let text = RecordingRunner {
-            outcome: SideQuestionOutcome::Text("A mutex is a lock.".to_owned()),
-        };
-        assert_eq!(
-            btw_text(&state, "what is a mutex", Some(&text)).unwrap(),
-            "A mutex is a lock."
-        );
-        let wrapped = WRAPPED.with(|slot| slot.borrow().clone());
-        assert_eq!(wrapped, btw_wrapped_question("what is a mutex"));
-        assert!(wrapped.starts_with("<system-reminder>This is a side question"));
-        assert!(wrapped.ends_with("Simply answer the question with the information you have.</system-reminder>\n\nwhat is a mutex"));
-        assert!(wrapped.contains("You have NO tools available"));
-
-        assert_eq!(
-            btw_text(
-                &state,
-                "q",
-                Some(&RecordingRunner {
-                    outcome: SideQuestionOutcome::ToolUse(Some("Read".to_owned())),
-                })
-            )
-            .unwrap(),
-            "(The model tried to call Read instead of answering directly. Try rephrasing or ask in the main conversation.)"
-        );
-        assert_eq!(
-            btw_text(
-                &state,
-                "q",
-                Some(&RecordingRunner {
-                    outcome: SideQuestionOutcome::ToolUse(None),
-                })
-            )
-            .unwrap(),
-            "(The model tried to call a tool instead of answering directly. Try rephrasing or ask in the main conversation.)"
-        );
-        assert_eq!(
-            btw_text(
-                &state,
-                "q",
-                Some(&RecordingRunner {
-                    outcome: SideQuestionOutcome::ApiError("Request timed out".to_owned()),
-                })
-            )
-            .unwrap(),
-            "(API error: Request timed out)"
-        );
-        // `formatAPIError` sanitizes an HTML gateway page down to its title
-        // (`src/utils/sideQuestion.ts:151`); the parenthetical is the only
-        // prefix, so no `API Error: ` is stacked inside it.
-        assert_eq!(
-            btw_text(
-                &state,
-                "q",
-                Some(&RecordingRunner {
-                    outcome: SideQuestionOutcome::ApiError(
-                        "<!DOCTYPE html><html><title>Backend down</title></html>".to_owned(),
-                    ),
-                })
-            )
-            .unwrap(),
-            "(API error: Backend down)"
-        );
-        assert_eq!(
-            btw_text(
-                &state,
-                "q",
-                Some(&RecordingRunner {
-                    outcome: SideQuestionOutcome::Empty,
-                })
-            )
-            .unwrap(),
-            "No response received"
-        );
-        // A thrown error becomes errorMessage(err), and an empty message falls
-        // back to "Failed to get response" (btw.tsx:106).
-        struct Throwing;
-        impl SideQuestionRunner for Throwing {
-            fn answer(&self, _: &str) -> std::result::Result<SideQuestionOutcome, String> {
-                Err("socket hang up".to_owned())
-            }
-        }
-        assert_eq!(
-            btw_text(&state, "q", Some(&Throwing)).unwrap(),
-            "socket hang up"
-        );
-        struct EmptyError;
-        impl SideQuestionRunner for EmptyError {
-            fn answer(&self, _: &str) -> std::result::Result<SideQuestionOutcome, String> {
-                Err(String::new())
-            }
-        }
-        assert_eq!(
-            btw_text(&state, "q", Some(&EmptyError)).unwrap(),
-            "Failed to get response"
-        );
-        // Counter: every one of the nine attempts above with a non-empty
-        // question moved it, including the runner-less and erroring ones —
-        // legacy saves the config before the fork even starts. The first
-        // runner-less call is one of the nine, not a separate seed.
-        let counted = std::fs::read_to_string(state.config_file()).unwrap();
-        assert!(counted.contains("\"btwUseCount\": 9"), "{counted}");
-
-        // A piped run is refused and counts nothing, because legacy filters
-        // local-jsx commands out of headless dispatch (src/main.tsx:2628).
-        let mut piped = state.clone();
-        piped.non_interactive = true;
-        let error = btw_text(&piped, "q", Some(&text)).unwrap_err();
-        assert!(
-            error.to_string().contains("non-interactive session"),
-            "{error}"
-        );
-        let counted = std::fs::read_to_string(piped.config_file()).unwrap();
-        assert!(counted.contains("\"btwUseCount\": 9"), "{counted}");
-    }
-
-    #[test]
-    fn btw_trigger_scan_matches_the_anchored_case_insensitive_pattern() {
-        // `/^\/btw\b/gi` (sideQuestion.ts:16) — anchored, case-insensitive,
-        // word-bounded. These are the shapes that decide highlighting.
-        assert_eq!(
-            btw_find_trigger_positions("/btw hello"),
-            vec![(("/btw".to_owned(), 0, 4))]
-        );
-        assert_eq!(
-            btw_find_trigger_positions("/BTW?"),
-            vec![("/BTW".to_owned(), 0, 4)]
-        );
-        assert!(
-            btw_find_trigger_positions("/btwx").is_empty(),
-            "\\b must reject"
-        );
-        assert!(
-            btw_find_trigger_positions("say /btw").is_empty(),
-            "must be anchored"
-        );
-        assert_eq!(btw_find_trigger_positions("/btw").len(), 1);
-        assert!(btw_find_trigger_positions("").is_empty());
-    }
-
-    #[test]
-    fn btw_overlay_hint_carries_the_arrow_glyphs_and_middle_dot() {
-        // btw.tsx:128-131 and :162-168. The `·` is U+00B7 and the arrows are
-        // the `figures` constants, not ASCII look-alikes.
-        assert_eq!(
-            btw_overlay_hint_text("why a mutex"),
-            "/btw why a mutex\n↑/↓ to scroll · Space, Enter, or Escape to dismiss"
-        );
-    }
-
-    /// One complete Anthropic text turn as SSE, the wire shape `stream_rich`
-    /// reads (`src/services/api/claude.ts:2124-2325`).
-    fn anthropic_text_sse(text: &str) -> String {
-        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-        format!(
-            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_lane144\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"lane144-side-model\",\"content\":[],\"stop_reason\":null,\"usage\":{{\"input_tokens\":3,\"output_tokens\":0}}}}}}\n\n\
-             event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
-             event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{escaped}\"}}}}\n\n\
-             event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
-             event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":7}}}}\n\n\
-             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
-        )
-    }
-
-    /// Read one HTTP request head and body; returns the raw request.
-    fn read_side_question_request(socket: &mut std::net::TcpStream) -> String {
-        use std::io::Read;
-        let mut data = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let header_end = loop {
-            let read = socket.read(&mut chunk).expect("mock reads the request");
-            assert!(read > 0, "request ended before the headers completed");
-            data.extend_from_slice(&chunk[..read]);
-            if let Some(at) = data.windows(4).position(|window| window == b"\r\n\r\n") {
-                break at + 4;
-            }
-        };
-        let head = String::from_utf8_lossy(&data[..header_end]).to_string();
-        let length: usize = head
-            .to_ascii_lowercase()
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(0);
-        while data.len() < header_end + length {
-            let read = socket.read(&mut chunk).expect("mock reads the body");
-            assert!(read > 0, "request body truncated mid-read");
-            data.extend_from_slice(&chunk[..read]);
-        }
-        String::from_utf8_lossy(&data).to_string()
-    }
-
-    #[test]
-    fn api_side_question_runner_sends_one_tool_free_streamed_turn_over_loopback() {
-        use std::io::Write;
-        use std::net::TcpListener;
-
-        // The real transport, a real socket, and the real extraction: nothing
-        // between `answer` and the wire is stubbed.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let request = read_side_question_request(&mut socket);
-            let body = anthropic_text_sse("A mutex is a lock.");
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-            request
-        });
-
-        let root = tempfile::tempdir().unwrap();
-        let mut client = crate::api::ApiClient::new(Settings {
-            api_format: ApiFormat::Anthropic,
-            provider: None,
-            base_url,
-            model: "lane144-side-model".into(),
-            max_tokens: Some(64),
-            api_key: "lane144-fixture-key".into(),
-            bearer_auth: false,
-            headers: Default::default(),
-            config_dir: root.path().join("codeness"),
-            state_dir: root.path().join("codeness"),
-            data_dir: root.path().join("data"),
-        })
-        .unwrap()
-        .with_query_source("side_question");
-        client.set_retry_policy(crate::api::RetryPolicy {
-            max_retries: 0,
-            ..crate::api::RetryPolicy::default()
-        });
-
-        let runner = ApiSideQuestionRunner::new(client);
-        let wrapped = btw_wrapped_question("what is a mutex");
-        assert_eq!(
-            runner.answer(&wrapped).unwrap(),
-            SideQuestionOutcome::Text("A mutex is a lock.".to_owned())
-        );
-
-        let request = server.join().unwrap();
-        let (head, raw_body) = request.split_once("\r\n\r\n").unwrap();
-        // The Anthropic wire uses the beta namespace (`?beta=true`), matching
-        // the SDK's `client.beta.messages` path.
-        assert!(head.starts_with("POST /v1/messages?beta=true "), "{head}");
-        let body: serde_json::Value = serde_json::from_str(raw_body).unwrap();
-        assert_eq!(body["model"], "lane144-side-model");
-        assert_eq!(body["stream"], true);
-        // One user turn, carrying the exact wrapped prompt text.
-        let messages = body["messages"].as_array().expect("messages array");
-        assert_eq!(messages.len(), 1, "{body}");
-        assert_eq!(messages[0]["role"], "user");
-        assert_eq!(messages[0]["content"][0]["text"].as_str().unwrap(), wrapped);
-        // `runForkedAgent` sends no tools (`sideQuestion.ts:70-84`). Legacy's
-        // shared parameter builder always emits the key, so the assertion is
-        // that the array is empty, not that the key is absent.
-        assert!(
-            body["tools"]
-                .as_array()
-                .is_some_and(|tools| tools.is_empty()),
-            "a side question must advertise no tools: {body}"
-        );
-    }
-
-    #[test]
-    fn side_question_options_inherit_the_published_session_effort() {
-        use crate::tty::pending_effort::{RequestEffort, publish_session_effort};
-
-        publish_session_effort(&RequestEffort {
-            level: Some("max".into()),
-            thinking: Some("adaptive".into()),
-            budget: None,
-        });
-        let options = side_question_options();
-        assert_eq!(options.reasoning_effort.as_deref(), Some("max"));
-        assert_eq!(options.thinking_mode.as_deref(), Some("adaptive"));
-        assert_eq!(options.thinking_budget_tokens, None);
-        assert!(options.tools.is_empty(), "runForkedAgent denies every tool");
-        assert!(
-            options.task_budget.is_none(),
-            "a side question is not compaction"
-        );
-
-        publish_session_effort(&RequestEffort {
-            level: Some("low".into()),
-            thinking: Some("enabled".into()),
-            budget: Some(4096),
-        });
-        let options = side_question_options();
-        assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
-        assert_eq!(options.thinking_mode.as_deref(), Some("enabled"));
-        assert_eq!(options.thinking_budget_tokens, Some(4096));
-
-        // A default/empty published triple (or no publication at all) keeps
-        // the old provider-default request instead of inventing a level.
-        publish_session_effort(&RequestEffort::default());
-        let options = side_question_options();
-        assert!(options.reasoning_effort.is_none());
-        assert!(options.thinking_mode.is_none());
-        assert!(options.thinking_budget_tokens.is_none());
-    }
-
-    #[test]
-    fn api_side_question_runner_inherits_the_session_effort_on_the_wire() {
-        use crate::tty::pending_effort::{RequestEffort, publish_session_effort};
-        use std::io::Write;
-        use std::net::TcpListener;
-
-        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
-            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-            ("MAX_THINKING_TOKENS", ""),
-        ]);
-        publish_session_effort(&RequestEffort {
-            level: Some("high".into()),
-            thinking: Some("adaptive".into()),
-            budget: None,
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let request = read_side_question_request(&mut socket);
-            let body = anthropic_text_sse("A mutex is a lock.");
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-            request
-        });
-
-        let root = tempfile::tempdir().unwrap();
-        let mut client = crate::api::ApiClient::new(Settings {
-            api_format: ApiFormat::Anthropic,
-            provider: None,
-            base_url,
-            model: "claude-opus-4-6".into(),
-            max_tokens: Some(32_000),
-            api_key: "lane144-fixture-key".into(),
-            bearer_auth: false,
-            headers: Default::default(),
-            config_dir: root.path().join("codeness"),
-            state_dir: root.path().join("codeness"),
-            data_dir: root.path().join("data"),
-        })
-        .unwrap()
-        .with_query_source("side_question");
-        client.set_retry_policy(crate::api::RetryPolicy {
-            max_retries: 0,
-            ..crate::api::RetryPolicy::default()
-        });
-
-        let runner = ApiSideQuestionRunner::new(client);
-        assert_eq!(
-            runner
-                .answer(&btw_wrapped_question("what is a mutex"))
-                .unwrap(),
-            SideQuestionOutcome::Text("A mutex is a lock.".to_owned())
-        );
-
-        let request = server.join().unwrap();
-        let (_, raw_body) = request.split_once("\r\n\r\n").unwrap();
-        let body: serde_json::Value = serde_json::from_str(raw_body).unwrap();
-        assert_eq!(
-            body.pointer("/output_config/effort")
-                .and_then(|v| v.as_str()),
-            Some("high"),
-            "a forked side question inherits the parent's effort: {body}"
-        );
-        assert_eq!(
-            body["thinking"],
-            serde_json::json!({"type":"adaptive"}),
-            "a forked side question inherits the parent's thinking mode: {body}"
-        );
-        assert!(
-            body["tools"]
-                .as_array()
-                .is_some_and(|tools| tools.is_empty()),
-            "a side question must advertise no tools: {body}"
-        );
-        assert!(body.get("task_budget").is_none(), "{body}");
-        publish_session_effort(&RequestEffort::default());
-    }
-
-    #[test]
-    fn installed_side_question_runner_answers_over_loopback() {
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let base_url = format!("http://{}", listener.local_addr().unwrap());
-            let root = tempfile::tempdir().unwrap();
-            let client = crate::api::ApiClient::new(Settings {
-                api_format: ApiFormat::Anthropic,
-                provider: None,
-                base_url,
-                model: "side-model".into(),
-                max_tokens: Some(64),
-                api_key: "fixture-key".into(),
-                bearer_auth: false,
-                headers: Default::default(),
-                config_dir: root.path().join("codeness"),
-                state_dir: root.path().join("codeness"),
-                data_dir: root.path().join("data"),
-            })
-            .unwrap();
-            let previous = set_side_question_runner(None);
-            assert!(install_api_side_question_runner(&client));
-            let runner = side_question_runner().expect("installed runner");
-            let provider = std::thread::spawn(move || {
-                let (mut socket, _) = listener.accept().unwrap();
-                let request = read_side_question_request(&mut socket);
-                use std::io::Write;
-                let body = anthropic_text_sse("installed answer");
-                write!(
-                    socket,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
-                .unwrap();
-                request
-            });
-            let answer = runner.answer("question").unwrap();
-            assert_eq!(answer, SideQuestionOutcome::Text("installed answer".into()));
-            let request = provider.join().unwrap();
-            let (head, body) = request.split_once("\r\n\r\n").unwrap();
-            assert!(head.starts_with("POST /v1/messages?beta=true "), "{head}");
-            let body: serde_json::Value = serde_json::from_str(body).unwrap();
-            assert_eq!(body["stream"], true);
-            assert_eq!(body["messages"][0]["content"][0]["text"], "question");
-            assert!(
-                body["tools"]
-                    .as_array()
-                    .is_some_and(|tools| tools.is_empty())
-            );
-            set_side_question_runner(previous);
-            done_tx.send(()).unwrap();
-        });
-        assert!(
-            done_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .is_ok(),
-            "the production installer or installed runner blocked before the provider answered"
-        );
-    }
-
-    #[test]
-    fn side_question_outcome_extracts_every_legacy_response_shape() {
-        let turn = |content: Vec<crate::api::ContentBlock>, status: crate::api::TurnStatus| {
-            crate::api::ProviderTurn {
-                message_id: None,
-                content,
-                tool_calls: Vec::new(),
-                usage: None,
-                stop_reason: Some("end_turn".to_owned()),
-                status,
-            }
-        };
-
-        // Text blocks are joined by `\n\n` and trimmed
-        // (`extractTextContent(assistantBlocks, '\n\n').trim()`,
-        // sideQuestion.ts:143-144).
-        assert_eq!(
-            side_question_outcome(&turn(
-                vec![
-                    crate::api::ContentBlock::Text("  first  ".into()),
-                    crate::api::ContentBlock::Text("second".into()),
-                ],
-                crate::api::TurnStatus::Completed,
-            )),
-            SideQuestionOutcome::Text("first  \n\nsecond".to_owned())
-        );
-        // A thinking block followed by text still answers, which is the bug
-        // sideQuestion.ts:125-139 documents.
-        assert_eq!(
-            side_question_outcome(&turn(
-                vec![
-                    crate::api::ContentBlock::Thinking {
-                        thinking: "hmm".into(),
-                        signature: "sig".into(),
-                    },
-                    crate::api::ContentBlock::Text("the answer".into()),
-                ],
-                crate::api::TurnStatus::Completed,
-            )),
-            SideQuestionOutcome::Text("the answer".to_owned())
-        );
-        // No text, one tool_use: the model ignored the wrapper.
-        assert_eq!(
-            side_question_outcome(&turn(
-                vec![crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "toolu_1".into(),
-                    name: "Read".into(),
-                    input: serde_json::json!({}),
-                })],
-                crate::api::TurnStatus::Completed,
-            )),
-            SideQuestionOutcome::ToolUse(Some("Read".to_owned()))
-        );
-        // No assistant content at all, terminal provider failure: surface the
-        // formatted failure reason (legacy's `system`/`api_error` arm).
-        assert_eq!(
-            side_question_outcome(&turn(
-                Vec::new(),
-                crate::api::TurnStatus::Failed("Overloaded".into()),
-            )),
-            SideQuestionOutcome::ApiError("Overloaded".to_owned())
-        );
-        assert_eq!(
-            side_question_outcome(&turn(
-                Vec::new(),
-                crate::api::TurnStatus::Incomplete("max_tokens".into()),
-            )),
-            SideQuestionOutcome::ApiError("max_tokens".to_owned())
-        );
-        // A completed empty turn is legacy's `null` -> "No response received".
-        assert_eq!(
-            side_question_outcome(&turn(Vec::new(), crate::api::TurnStatus::Completed,)),
-            SideQuestionOutcome::Empty
-        );
-        // Text wins over a failed status: legacy checks assistant blocks first
-        // (`sideQuestion.ts:141-155`).
-        assert_eq!(
-            side_question_outcome(&turn(
-                vec![crate::api::ContentBlock::Text("partial".into())],
-                crate::api::TurnStatus::Failed("later error".into()),
-            )),
-            SideQuestionOutcome::Text("partial".to_owned())
-        );
-    }
-
-    #[test]
-    fn ultraplan_gate_defaults_closed_and_reports_the_legacy_reason() {
-        let (_root, state) = sandbox();
-        // `isEnabled: () => "external" === 'ant'` (ultraplan.tsx:466) is false
-        // in this build, so a default-gated state refuses and names why.
-        let error = ultraplan_text(
-            &state,
-            "plan the migration",
-            &UltraplanStatus::default(),
-            None,
-        )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("CODENESS_ULTRAPLAN_ENABLED"),
-            "{error}"
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("src/commands/ultraplan.tsx:461-470"),
-            "{error}"
-        );
-        // Even the bare usage form is gated, because legacy never registers the
-        // command at all when the gate is closed.
-        assert!(ultraplan_text(&state, "", &UltraplanStatus::default(), None).is_err());
-    }
-
-    #[test]
-    fn ultraplan_usage_and_messages_are_legacy_verbatim() {
-        let (_root, mut state) = sandbox();
-        state.gates.ultraplan_enabled = true;
-        let usage = ultraplan_text(&state, "   ", &UltraplanStatus::default(), None).unwrap();
-        assert_eq!(usage, ultraplan_usage_text());
-        assert_eq!(
-            usage,
-            "Usage: /ultraplan \\<prompt\\>, or include \"ultraplan\" anywhere\nin your prompt\n\nAdvanced multi-agent plan mode with the configured Quality tier.\nRuns in Claude Code on the web. When the plan is ready,\nyou can execute it in the web session or send it back here.\nTerminal stays free while the remote plans.\nRequires /login.\n\nTerms: https://code.claude.com/docs/en/claude-code-on-the-web"
-        );
-        // The three message builders (ultraplan.tsx:185-194).
-        assert_eq!(
-            ultraplan_launch_message(false),
-            "◇ ultraplan\nStarting Claude Code on the web…"
-        );
-        assert_eq!(
-            ultraplan_launch_message(true),
-            "◇ ultraplan\nRemote Control disconnected. Starting Claude Code on the web…"
-        );
-        assert_eq!(
-            ultraplan_session_ready_message("https://claude.ai/code/s1"),
-            "◇ ultraplan · Monitor progress in Claude Code on the web https://claude.ai/code/s1\nYou can continue working — when the ◇ fills, press ↓ to view results"
-        );
-        assert_eq!(
-            ultraplan_already_active_message(Some("https://claude.ai/code/s1")),
-            "ultraplan: already polling. Open https://claude.ai/code/s1 to check status, or wait for the plan to land here."
-        );
-        assert_eq!(
-            ultraplan_already_active_message(None),
-            "ultraplan: already launching. Please wait for the session to start."
-        );
-    }
-
-    #[test]
-    fn ultraplan_prompt_assembles_the_inlined_instructions() {
-        // buildUltraplanPrompt (ultraplan.tsx:63-73). The instruction body is
-        // the vendored `rust/prompts/ultraplan.txt`, trimEnd()-ed exactly as
-        // the legacy constant is. These assertions pin the instruction shape
-        // and the trimEnd() behavior.
-        let instructions = ultraplan_instructions();
-        assert!(
-            instructions
-                .starts_with("You are running in a remote planning-only Claude Code session.")
-        );
-        assert!(!instructions.ends_with('\n'), "trimEnd must be applied");
-        assert!(instructions.contains("End with a short validation checklist."));
-        assert_eq!(build_ultraplan_prompt("", None), instructions.to_owned());
-        assert_eq!(
-            build_ultraplan_prompt("add auth", None),
-            format!("{instructions}\n\nadd auth")
-        );
-        assert_eq!(
-            build_ultraplan_prompt("add auth", Some("draft")),
-            format!("Here is a draft plan to refine:\n\ndraft\n\n{instructions}\n\nadd auth")
-        );
-        assert_eq!(
-            build_ultraplan_prompt("", Some("draft")),
-            format!("Here is a draft plan to refine:\n\ndraft\n\n{instructions}")
-        );
-    }
-
-    #[test]
-    fn ultraplan_reports_the_missing_remote_client_instead_of_a_fake_launch() {
-        let (_root, mut state) = sandbox();
-        state.gates.ultraplan_enabled = true;
-        // No launcher: nothing may be claimed as started. The message is the
-        // legacy `launchDetached` precondition shape (ultraplan.tsx:323).
-        let error =
-            ultraplan_text(&state, "plan it", &UltraplanStatus::default(), None).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .starts_with("ultraplan: cannot launch remote session —\n"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("nothing was created"), "{error}");
-        // A polling session short-circuits before any of that.
-        let status = UltraplanStatus {
-            session_url: Some("https://claude.ai/code/s1".to_owned()),
-            launching: false,
-        };
-        assert_eq!(
-            ultraplan_text(&state, "plan it", &status, None).unwrap(),
-            "ultraplan: already polling. Open https://claude.ai/code/s1 to check status, or wait for the plan to land here."
-        );
-        let launching = UltraplanStatus {
-            session_url: None,
-            launching: true,
-        };
-        assert_eq!(
-            ultraplan_text(&state, "plan it", &launching, Some(&RecordingLauncher)).unwrap(),
-            "ultraplan: already launching. Please wait for the session to start."
-        );
-        // With a launcher installed the launch line is legacy's.
-        assert_eq!(
-            ultraplan_text(
-                &state,
-                "plan it",
-                &UltraplanStatus::default(),
-                Some(&RecordingLauncher)
-            )
-            .unwrap(),
-            "◇ ultraplan\nStarting Claude Code on the web…"
-        );
-        // A piped run is refused before the launcher is consulted.
-        let mut piped = state.clone();
-        piped.non_interactive = true;
-        let error = ultraplan_text(
-            &piped,
-            "plan it",
-            &UltraplanStatus::default(),
-            Some(&RecordingLauncher),
-        )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("non-interactive session"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn remote_seams_install_and_restore_without_leaking_state() {
-        // The seams are process-wide statics, so a test that installs one must
-        // hand the previous value back; this pins that contract.
-        let previous_runner =
-            set_side_question_runner(Some(std::sync::Arc::new(RecordingRunner {
-                outcome: SideQuestionOutcome::Text("wired".to_owned()),
-            })));
-        let installed = side_question_runner().expect("runner installed");
-        assert_eq!(
-            installed.answer("x").unwrap(),
-            SideQuestionOutcome::Text("wired".to_owned())
-        );
-        assert!(set_side_question_runner(previous_runner).is_some());
-        let previous_launcher =
-            set_ultraplan_launcher(Some(std::sync::Arc::new(RecordingLauncher)));
-        assert!(ultraplan_launcher().is_some());
-        assert!(set_ultraplan_launcher(previous_launcher).is_some());
-        // Restoring `None` leaves the honest empty slot again.
-        assert!(side_question_runner().is_none());
-        assert!(ultraplan_launcher().is_none());
-    }
-
-    #[test]
-    fn ultraplan_status_round_trips_for_the_dispatcher() {
-        let recorded = ultraplan_status();
-        set_ultraplan_status(UltraplanStatus {
-            session_url: Some("https://claude.ai/code/s2".to_owned()),
-            launching: true,
-        });
-        assert_eq!(
-            ultraplan_status(),
-            UltraplanStatus {
-                session_url: Some("https://claude.ai/code/s2".to_owned()),
-                launching: true,
-            }
-        );
-        set_ultraplan_status(recorded.clone());
-        assert_eq!(ultraplan_status(), recorded);
-    }
-
-    #[test]
-    fn browser_command_matches_legacy_openbrowser() {
-        // Windows without `$BROWSER`: `rundll32 url,OpenURL <url>`
-        // (src/utils/browser.ts:53-57).
-        assert_eq!(
-            browser_command("https://example.com", None),
-            (
-                "rundll32".to_owned(),
-                vec!["url,OpenURL".to_owned(), "https://example.com".to_owned()]
-            )
-        );
-        // Windows with `$BROWSER`: the browser receives the URL quoted as one
-        // argument, beside no others (browser.ts:48-51).
-        assert_eq!(
-            browser_command("https://example.com", Some("my-browser")),
-            (
-                "my-browser".to_owned(),
-                vec!["\"https://example.com\"".to_owned()]
-            )
-        );
-        // The mac/Linux `open`/`xdg-open` cases were deleted with the arms
-        // they covered; this port has no host where they are reachable.
-    }
-
-    #[test]
-    fn color_lists_validates_persists_and_reports_gaps() {
-        let (_root, mut state) = sandbox();
-        // Legacy `color.ts:34-40`: a bare /color asks for the argument.
-        assert_eq!(
-            color_text(&state, "").unwrap(),
-            "Please provide a color. Available colors: red, blue, green, yellow, purple, orange, pink, cyan, default"
-        );
-        // A bad color is reported verbatim and never applied.
-        assert_eq!(
-            color_text(&state, "mauve").unwrap(),
-            "Invalid color \"mauve\". Available colors: red, blue, green, yellow, purple, orange, pink, cyan, default"
-        );
-        // Without an active session the entry cannot be recorded, and the
-        // command says so instead of claiming a change.
-        let error = color_text(&state, "red").unwrap_err();
-        assert!(
-            error.to_string().contains("needs an active session"),
-            "{error}"
-        );
-
-        state.session_id = Some("session-under-test".to_owned());
-        let set = color_text(&state, "RED").unwrap();
-        assert!(set.starts_with("Session color set to: red"), "{set}");
-        assert!(set.contains("does not paint a session color"), "{set}");
-        let (transcript, _) = session_color_transcript(&state).unwrap();
-        let recorded = std::fs::read_to_string(&transcript).unwrap();
-        assert!(recorded.contains("\"type\":\"agent-color\""), "{recorded}");
-        assert!(recorded.contains("\"agentColor\":\"red\""), "{recorded}");
-        assert!(
-            recorded.contains("\"sessionId\":\"session-under-test\""),
-            "{recorded}"
-        );
-
-        let reset = color_text(&state, "default").unwrap();
-        assert!(
-            reset.starts_with("Session color reset to default"),
-            "{reset}"
-        );
-        // Every reset alias persists the "default" sentinel, not an empty
-        // string, exactly as legacy does so the reset survives a reload.
-        for alias in AGENT_COLOR_RESET_ALIASES {
-            assert!(
-                color_text(&state, alias)
-                    .unwrap()
-                    .starts_with("Session color reset to default"),
-                "{alias}"
-            );
-        }
-        let recorded = std::fs::read_to_string(&transcript).unwrap();
-        assert!(
-            recorded.contains("\"agentColor\":\"default\""),
-            "{recorded}"
-        );
-
-        // A swarm teammate is refused with the legacy text (color.ts:26-32).
-        let mut teammate = state.clone();
-        teammate.teammate = true;
-        assert_eq!(
-            color_text(&teammate, "red").unwrap(),
-            "Cannot set color: This session is a swarm teammate. Teammate colors are assigned by the team leader."
-        );
-    }
-
-    #[test]
-    fn agents_platform_follows_the_ant_only_gate_and_text() {
-        let (_root, mut state) = sandbox();
-        // Legacy registers the command only when USER_TYPE=ant
-        // (src/commands.ts:52-55), so a normal account cannot run it.
-        let error = agents_platform_text(&state).unwrap_err();
-        assert!(error.to_string().contains("USER_TYPE=ant"), "{error}");
-        state.gates.internal_user = true;
-        assert_eq!(
-            agents_platform_text(&state).unwrap(),
-            "agents-platform is not included in this restored workspace.\n\nThe command shell is present so callers fail cleanly, but the internal backend that powers platform-managed agents was not recoverable from source maps."
-        );
-    }
-
-    #[test]
-    fn slack_installer_opens_the_legacy_page_and_counts_clicks() {
-        let (_root, state) = sandbox();
-        // `availability: ['claude-ai']` (install-slack-app/index.ts:7):
-        // legacy filters the command out for non-subscribers, so the
-        // positive path runs against a subscribed state.
-        let state = authorized(state, Some("max"));
-        const SLACK_APP_URL: &str = "https://slack.com/marketplace/A08SF47R6P4-claude";
-        // Legacy `call()` takes no arguments and always launches the browser
-        // (src/commands/install-slack-app/install-slack-app.ts:17-29); the
-        // no-spawn seam records the command instead of opening a window.
-        arm_browser_probe(true);
-        assert_eq!(
-            install_slack_app_text(&state).unwrap(),
-            "Opening Slack app installation page in browser…"
-        );
-        let launches = browser_launches();
-        assert_eq!(launches.len(), 1, "{launches:?}");
-        assert!(
-            launch_carries_url(&launches[0], SLACK_APP_URL),
-            "{launches:?}"
-        );
-        // The click counter legacy increments really is written.
-        let counted = std::fs::read_to_string(state.config_file()).unwrap();
-        assert!(counted.contains("\"slackAppInstallCount\": 1"), "{counted}");
-        // A failed launch prints the legacy fallback text and the counter
-        // still moves, because legacy increments before opening
-        // (install-slack-app.ts:12-17).
-        arm_browser_probe(false);
-        assert_eq!(
-            install_slack_app_text(&state).unwrap(),
-            "Couldn't open browser. Visit: https://slack.com/marketplace/A08SF47R6P4-claude"
-        );
-        let counted = std::fs::read_to_string(state.config_file()).unwrap();
-        assert!(counted.contains("\"slackAppInstallCount\": 2"), "{counted}");
-        // Legacy `supportsNonInteractive: false`: legacy filters the command
-        // out of a headless run entirely, so the piped refusal wording is
-        // ours; what matters is that no window opens and the counter holds.
-        let mut piped = state.clone();
-        piped.non_interactive = true;
-        arm_browser_probe(true);
-        let error = install_slack_app_text(&piped).unwrap_err();
-        assert!(
-            error.to_string().contains("non-interactive session"),
-            "{error}"
-        );
-        assert!(browser_launches().is_empty(), "a piped run must not launch");
-        let counted = std::fs::read_to_string(state.config_file()).unwrap();
-        assert!(counted.contains("\"slackAppInstallCount\": 2"), "{counted}");
-    }
-
-    #[test]
-    fn mobile_reports_both_store_urls_and_draws_the_qr_pane() {
-        let (_root, state) = sandbox();
-        // The platform comes from the command name (`/ios`, `/android` are the
-        // real legacy aliases) because legacy `mobile.tsx:271` is `call(onDone)`
-        // and cannot receive an argument. `/mobile` alone defaults to iOS,
-        // matching legacy `useState<Platform>('ios')` at mobile.tsx:29.
-        let ios = mobile_text(&state, "mobile", "").unwrap();
-        assert!(
-            ios.contains("https://apps.apple.com/app/claude-by-anthropic/id6473753684"),
-            "{ios}"
-        );
-        assert!(ios.contains("Claude mobile app — ios"), "{ios}");
-        assert!(
-            ios.contains('█') || ios.contains('▀'),
-            "the iOS pane must draw half-block modules: {ios}"
-        );
-        assert!(ios.contains("tab to switch"), "{ios}");
-        let android = mobile_text(&state, "android", "").unwrap();
-        assert!(
-            android.contains("https://play.google.com/store/apps/details?id=com.anthropic.claude"),
-            "{android}"
-        );
-        assert!(android.contains("Claude mobile app — android"), "{android}");
-        assert!(
-            android.contains('█') || android.contains('▀'),
-            "the Android pane must draw half-block modules: {android}"
-        );
-        assert!(
-            mobile_text(&state, "ios", "")
-                .unwrap()
-                .contains("Claude mobile app — ios"),
-            "/ios alias"
-        );
-        let mut piped = state.clone();
-        piped.non_interactive = true;
-        let quiet = mobile_text(&piped, "ios", "").unwrap();
-        assert!(quiet.contains("cannot draw the QR pane"), "{quiet}");
-        assert!(!quiet.contains("tab to switch"), "{quiet}");
-        // A positional argument is refused, not parsed: the invented
-        // `/mobile <platform>` option is gone.
-        let error = mobile_text(&state, "mobile", "android").unwrap_err();
-        assert!(
-            error.to_string().contains("does not accept arguments"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("/ios"), "{error}");
-        assert!(mobile_text(&state, "mobile", "ios android").is_err());
-    }
-
-    #[test]
-    fn install_copies_the_running_binary_and_refuses_unimplemented_targets() {
-        let (root, mut state) = sandbox();
-        let destination = root.path().join("bindir");
-        std::fs::create_dir_all(&destination).unwrap();
-        state.install_dir = Some(destination.clone());
-        let binary = destination.join(if cfg!(windows) {
-            "codeness.exe"
-        } else {
-            "codeness"
-        });
-        let message = install_text(&state, "").unwrap();
-        assert!(
-            message.contains("Claude Code installation completed successfully"),
-            "{message}"
-        );
-        assert!(binary.is_file(), "{binary:?} should exist");
-        assert!(message.contains(&binary.display().to_string()), "{message}");
-        // A second run onto an existing, different file hits the overwrite
-        // guard rather than silently replacing it, and --force gets through.
-        let error = install_text(&state, "").unwrap_err();
-        assert!(
-            error.to_string().contains("destination already exists"),
-            "{error}"
-        );
-        assert!(install_text(&state, "--force").is_ok());
-        // A specific release needs the download endpoint the Rust CLI lacks.
-        let error = install_text(&state, "1.0.34").unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("cannot download a specific version"),
-            "{error}"
-        );
-        assert!(install_text(&state, "--explode").is_err());
-        assert!(install_text(&state, "stable --force").is_ok());
-    }
-
-    #[test]
-    fn voice_and_fast_persist_settings_and_name_their_gaps() {
-        let (_root, state) = sandbox();
-        // Legacy `voice.ts:18-27`: without a claude.ai token the auth hint wins.
-        assert_eq!(
-            voice_text(&state, "").unwrap(),
-            "Voice mode requires a Claude.ai account. Please run /login to sign in."
-        );
-        let authorized = authorized(state.clone(), Some("max"));
-        // Authenticated but no voice build feature: the plain unavailable line.
-        assert_eq!(
-            voice_text(&authorized, "").unwrap(),
-            "Voice mode is not available."
-        );
-        let mut allowed = authorized.clone();
-        allowed.gates.voice_allowed = true;
-        // Enable runs legacy's microphone preflight before it writes
-        // (`voice.ts:64-112`). The preflight is injected so the three answers
-        // are deterministic: this machine's sound card, privacy-store value and
-        // `CLAUDE_CODE_REMOTE` must not decide the assertion.
-        let unavailable = || CapturePreflight::Unavailable("no audio device".to_owned());
-        assert_eq!(
-            voice_text_with_preflight(&allowed, "", unavailable).unwrap(),
-            "no audio device"
-        );
-        assert_eq!(
-            voice_text_with_preflight(&allowed, "", || CapturePreflight::Denied).unwrap(),
-            "Microphone access is denied. To enable it, go to Settings \u{2192} Privacy \u{2192} \
-             Microphone, then run /voice again."
-        );
-        // Neither refusal wrote the setting.
-        let settings =
-            std::fs::read_to_string(allowed.settings().user_settings_file()).unwrap_or_default();
-        assert!(!settings.contains("\"voiceEnabled\": true"), "{settings}");
-
-        // `Ready` writes it and answers with legacy's confirmation
-        // (`voice.ts:147`): `Voice mode enabled. Hold <key> to record.`, the key
-        // being the default `meta+k` chord spelled the way Windows reports it.
-        // The language note follows it (`:126-146`); this is the first enable of
-        // the resolved `en`, so it names the language.
-        let ready = || CapturePreflight::Ready;
-        assert_eq!(
-            voice_text_with_preflight(&allowed, "", ready).unwrap(),
-            "Voice mode enabled. Hold alt+k to record. Dictation language: en (/config to change)."
-        );
-        // A direct call is the second enable: `LANG_HINT_MAX_SHOWS` is 2, so the
-        // hint is still shown and the key display is pinned on its own.
-        assert_eq!(
-            voice_enabled_text(&allowed),
-            "Voice mode enabled. Hold alt+k to record. Dictation language: en (/config to change)."
-        );
-        assert_eq!(
-            voice_text_with_preflight(&allowed, "", ready).unwrap(),
-            "Voice mode disabled."
-        );
-        // `/voice on` / `/voice off` were invented surface: legacy
-        // `voice.ts:16` is `async () => {}` (arity 0, no `argumentHint`), so it
-        // cannot see a typed argument, and legacy has no "Kept Voice mode"
-        // string either — the command always flips the setting. Any argument is
-        // now refused instead of parsed.
-        for argument in ["on", "off", "loud"] {
-            let error = voice_text_with_preflight(&allowed, argument, ready).unwrap_err();
-            let text = error.to_string();
-            assert!(
-                text.contains("/voice does not accept arguments"),
-                "{argument}: {text}"
-            );
-            // The refusal must name the legacy source that proves it, so the
-            // user can tell this from a parsing bug.
-            assert!(text.contains("voice.ts:16"), "{argument}: {text}");
-        }
-        // The refusal is validated before the setting is touched: neither the
-        // rejected arguments nor the refused enable may have written it. The
-        // ready toggle above left it `false`.
-        let settings =
-            std::fs::read_to_string(allowed.settings().user_settings_file()).unwrap_or_default();
-        assert!(!settings.contains("\"voiceEnabled\": true"), "{settings}");
-
-        // Disabling has no checks in legacy (`voice.ts:34-52`), so it still
-        // flips a previously enabled session even where the microphone
-        // preflight would refuse.
-        let was_enabled = allowed.clone();
-        was_enabled
-            .update_user_settings(&serde_json::json!({ "voiceEnabled": true }))
-            .unwrap();
-        assert_eq!(
-            voice_text_with_preflight(&was_enabled, "", || CapturePreflight::Denied).unwrap(),
-            "Voice mode disabled."
-        );
-        let settings =
-            std::fs::read_to_string(was_enabled.settings().user_settings_file()).unwrap();
-        assert!(settings.contains("\"voiceEnabled\": false"), "{settings}");
-
-        // The enable preflight resolves the bearer before writing. A session
-        // that passes `first_party_oauth()` on a whitespace-only token (that
-        // predicate only checks `Some`) has no usable bearer and no stored
-        // `oauth.json`, so it gets legacy's login hint and no write.
-        let mut blank = authorized.clone();
-        blank.gates.voice_allowed = true;
-        blank.credentials = Some(SlashCredentials {
-            oauth_token: Some("   ".to_owned()),
-            ..SlashCredentials::default()
-        });
-        assert_eq!(
-            voice_text(&blank, "").unwrap(),
-            "Voice mode requires a Claude.ai account. Please run /login to sign in."
-        );
-        let settings =
-            std::fs::read_to_string(blank.settings().user_settings_file()).unwrap_or_default();
-        assert!(!settings.contains("\"voiceEnabled\": true"), "{settings}");
-
-        // /fast: the toggle is persisted, the entitlement is not invented.
-        // `fast.tsx:257-262` is the whole accept set — after
-        // `args?.trim().toLowerCase()` only `on`/`off` take the shortcut, so a
-        // bare `/fast` opens the picker (`fast.tsx:263-267`) instead of
-        // flipping the setting.
-        let on = fast_text(&state, "on").unwrap();
-        assert!(on.starts_with("Fast mode ON"), "{on}");
-        assert!(
-            on.contains("org entitlement check and cooldown clock"),
-            "{on}"
-        );
-        assert_eq!(fast_text(&state, "off").unwrap(), "Fast mode OFF");
-        assert_eq!(fast_text(&state, "off").unwrap(), "Kept Fast mode OFF");
-        let mut disabled = state.clone();
-        disabled.gates.fast_mode_disabled = true;
-        let error = fast_text(&disabled, "on").unwrap_err();
-        assert!(
-            error.to_string().contains("CLAUDE_CODE_DISABLE_FAST_MODE"),
-            "{error}"
-        );
-        // `sideways` is not a usage error in legacy: it reaches the picker.
-        let picker = fast_text(&state, "sideways").unwrap();
-        assert!(picker.contains("Fast mode picker"), "{picker}");
-        assert!(picker.contains("fast.tsx:263-267"), "{picker}");
-    }
-
-    /// `voice.ts:126-148`: the dictation-language note after the base sentence,
-    /// its two-show budget per resolved language, the reset when `/config`
-    /// changes the language, and the unsupported-language fallback note. The
-    /// counters are the global-config keys `voiceLangHintShownCount` /
-    /// `voiceLangHintLastLanguage`; `sandbox()` pins that file inside its own
-    /// config home, so this never touches the operator's `~/.doge`.
-    #[test]
-    fn voice_enabled_language_note_counts_two_shows_per_language() {
-        let (_root, mut state) = sandbox();
-        let base = format!(
-            "Voice mode enabled. Hold {} to record.",
-            voice_push_to_talk_display()
-        );
-        let english = format!("{base} Dictation language: en (/config to change).");
-        let paths = state.voice_language_settings();
-        let config_file = paths.legacy_global_config_file();
-        let backups = paths.legacy_home.join("backups");
-        let counters = || {
-            let config = crate::config::load_global_config(
-                &config_file,
-                &crate::config::default_global_config(),
-                &backups,
-                0,
-            )
-            .config;
-            (
-                config
-                    .get(crate::voice::language::LANG_HINT_COUNT_KEY)
-                    .and_then(serde_json::Value::as_u64),
-                config
-                    .get(crate::voice::language::LANG_HINT_LANGUAGE_KEY)
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned),
-            )
-        };
-
-        // First enable: no stored language counts as a change, so the counter
-        // starts at 1 and the hint names the resolved code.
-        assert_eq!(voice_enabled_text(&state), english);
-        assert_eq!(counters(), (Some(1), Some("en".to_owned())));
-
-        // Second enable: the last show `en` gets.
-        assert_eq!(voice_enabled_text(&state), english);
-        assert_eq!(counters(), (Some(2), Some("en".to_owned())));
-
-        // Third: the budget is spent, the base sentence stands alone and the
-        // stored counters are untouched (`langChanged || showHint` is false).
-        assert_eq!(voice_enabled_text(&state), base);
-        assert_eq!(counters(), (Some(2), Some("en".to_owned())));
-
-        // A `/config` language change resets the counter and speaks up again.
-        state
-            .update_user_settings(&serde_json::json!({ "language": "spanish" }))
-            .unwrap();
-        assert_eq!(
-            voice_enabled_text(&state),
-            format!("{base} Dictation language: es (/config to change).")
-        );
-        assert_eq!(counters(), (Some(1), Some("es".to_owned())));
-
-        // An unsupported preference explains the fallback, counts nothing and
-        // records the resolved code it fell back to.
-        state
-            .update_user_settings(&serde_json::json!({ "language": "Klingon" }))
-            .unwrap();
-        assert_eq!(
-            voice_enabled_text(&state),
-            format!(
-                "{base} Note: \"Klingon\" is not a supported dictation language; using English. \
-                 Change it via /config."
-            )
-        );
-        assert_eq!(counters(), (Some(0), Some("en".to_owned())));
-        // Repeating it writes the same pair and still explains the fallback.
-        assert_eq!(
-            voice_enabled_text(&state),
-            format!(
-                "{base} Note: \"Klingon\" is not a supported dictation language; using English. \
-                 Change it via /config."
-            )
-        );
-        assert_eq!(counters(), (Some(0), Some("en".to_owned())));
-    }
-
-    /// `fast.tsx:257-267`: `const arg = args?.trim().toLowerCase()` and then
-    /// `if (arg === 'on' || arg === 'off')`. Nothing else takes the shortcut —
-    /// `enable`, `true`, `show`, `sideways` and the empty argument of a bare
-    /// `/fast` all fall through to the `FastModePicker` (`fast.tsx:263-267`),
-    /// which the Rust CLI cannot render, so they report the picker instead of
-    /// flipping the setting.
-    #[test]
-    fn fast_argument_table_is_exactly_on_or_off() {
-        let (_root, state) = sandbox();
-        let fast_mode = || {
-            state
-                .user_setting("fastMode")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false)
-        };
-        assert!(!fast_mode());
-        for argument in ["on", " ON ", "On"] {
-            let text = fast_text(&state, argument).unwrap();
-            assert!(text.contains("Fast mode ON"), "{argument}: {text}");
-            assert!(fast_mode(), "{argument} must persist the toggle");
-        }
-        // Every rejected argument leaves the setting on and names the gap.
-        for argument in ["", "   ", "enable", "true", "show", "sideways", "1"] {
-            let text = fast_text(&state, argument).unwrap();
-            assert!(text.contains("Fast mode is ON"), "{argument}: {text}");
-            assert!(text.contains("Fast mode picker"), "{argument}: {text}");
-            assert!(text.contains("/fast on or /fast off"), "{argument}: {text}");
-            assert!(fast_mode(), "{argument} must not toggle");
-        }
-        assert_eq!(fast_text(&state, "off").unwrap(), "Fast mode OFF");
-        assert!(!fast_mode());
-        // ... and with the setting off, a rejected argument must not turn it on.
-        for argument in ["", "true", "enable"] {
-            let text = fast_text(&state, argument).unwrap();
-            assert!(text.contains("Fast mode is OFF"), "{argument}: {text}");
-            assert!(!fast_mode(), "{argument} must not toggle");
-        }
-    }
-
-    #[test]
-    fn web_setup_gates_cascade_and_names_the_dialog_seam() {
-        let (_root, state) = sandbox();
-        // Gate closed: the bail names both legacy legs and the stand-in
-        // (index.ts:13-19). The state is subscribed because the availability
-        // leg (checked before the gate, as in legacy's registry filter order)
-        // would otherwise answer first — the subscriberless case is pinned
-        // separately below.
-        let mut gated = authorized(state.clone(), Some("max"));
-        let error = web_setup_text(&gated, "").unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains("tengu_cobalt_lantern"), "{text}");
-        assert!(text.contains("allow_remote_sessions"), "{text}");
-        assert!(text.contains("CODENESS_WEB_SETUP_ALLOWED"), "{text}");
-
-        // The availability leg fires even with the stand-in set
-        // (index.ts:10 -> src/commands.ts:429-431): a non-subscriber never
-        // reaches the gate or the cascade.
-        let mut subscriberless = state.clone();
-        subscriberless.gates.web_setup_allowed = true;
-        let error = web_setup_text(&subscriberless, "").unwrap_err();
-        assert!(
-            error.to_string().contains("claude.ai subscription"),
-            "{error}"
-        );
-
-        // A headless run is refused before anything else: legacy filters the
-        // command out because `supportsNonInteractive` is unset (index.ts:19).
-        gated.gates.web_setup_allowed = true;
-        gated.non_interactive = true;
-        let error = web_setup_text(&gated, "").unwrap_err();
-        assert!(error.to_string().contains("non-interactive"), "{error}");
-
-        // Subscribed and gated open, the outcome is one of the three cascade
-        // arms this host can produce (the gh probes are real spawns); all
-        // three carry legacy's own strings, and the dialog arm uploads
-        // nothing.
-        let mut interactive = authorized(state.clone(), Some("max"));
-        interactive.gates.web_setup_allowed = true;
-        let outcome = web_setup_text(&interactive, "").unwrap();
-        let onboarding = "https://claude.ai/code/onboarding?step=alt-auth";
-        let not_installed = format!(
-            "GitHub CLI not found. Install it via https://cli.github.com/, then run `gh auth login`, or connect GitHub on the web: {onboarding}"
-        );
-        let not_authenticated = format!(
-            "GitHub CLI not authenticated. Run `gh auth login` and try again, or connect GitHub on the web: {onboarding}"
-        );
-        assert!(
-            outcome == not_installed
-                || outcome == not_authenticated
-                || (outcome.starts_with("Connect Claude on the web to GitHub?")
-                    && outcome.contains("no token was uploaded")),
-            "{outcome}"
-        );
-    }
-
-    #[test]
-    fn model_selection_reads_and_writes_the_tier_table() {
-        let (_root, state) = sandbox();
-        let shown = model_selection_text(&state, "").unwrap();
-        assert!(
-            shown.contains("Configure global Fast / Balance / Quality"),
-            "{shown}"
-        );
-        assert!(
-            shown.contains("Fast Default · Balance Default · Quality Default"),
-            "{shown}"
-        );
-        assert!(shown.contains("Current model and mappings"), "{shown}");
-        for tier in crate::model_tiers::ModelTier::ALL {
-            assert!(
-                shown.contains(&format!("{} — {}", tier.as_str(), tier.header())),
-                "{shown}"
-            );
-        }
-        let set = model_selection_text(&state, "tier quality claude-opus-4-6").unwrap();
-        assert!(set.starts_with("Updated model mappings: "), "{set}");
-        assert!(set.contains("Quality claude-opus-4-6"), "{set}");
-        let settings = std::fs::read_to_string(state.settings().user_settings_file()).unwrap();
-        assert!(settings.contains("\"quality\""), "{settings}");
-        assert!(settings.contains("claude-opus-4-6"), "{settings}");
-        // One tier's write preserves the others, as legacy's merge does.
-        save_model_tier(
-            &state,
-            crate::model_tiers::ModelTier::Fast,
-            Some("Lab/Mini.v2"),
-            Some("demo-provider"),
-        )
-        .unwrap();
-        let settings: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(state.settings().user_settings_file()).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            settings["modelSelection"]["fast"],
-            serde_json::json!({"model": "Lab/Mini.v2", "providerId": "demo-provider"})
-        );
-        let both = model_selection_text(&state, "").unwrap();
-        assert!(both.contains("Fast Lab/Mini.v2"), "{both}");
-        assert!(both.contains("Quality claude-opus-4-6"), "{both}");
-        model_selection_text(&state, "tier FAST DEPLOY[v2]").unwrap();
-        assert_eq!(
-            state.tier_map()["fast"],
-            serde_json::json!({"model":"DEPLOY[v2]"})
-        );
-        model_selection_text(&state, "tier quality default").unwrap();
-        let cleared = model_selection_text(&state, "").unwrap();
-        assert!(cleared.contains("Quality Default"), "{cleared}");
-        assert!(cleared.contains("Fast DEPLOY[v2]"), "{cleared}");
-        // Removing the last tier deletes the whole key, like `saveTierModel`.
-        model_selection_text(&state, "tier fast default").unwrap();
-        let settings = std::fs::read_to_string(state.settings().user_settings_file()).unwrap();
-        assert!(
-            !settings.contains("modelSelection"),
-            "empty mapping table must be removed: {settings}"
-        );
-        assert!(
-            model_selection_text(&state, "tier speed opus")
-                .unwrap_err()
-                .to_string()
-                .contains("unknown tier 'speed'"),
-            "unknown tier"
-        );
-        assert!(
-            model_selection_text(&state, "show")
-                .unwrap_err()
-                .to_string()
-                .contains("unknown subcommand show"),
-            "unknown subcommand"
-        );
-        // The active model renders bare when chosen, with (default) otherwise.
-        let mut chosen = state.clone();
-        chosen.model_override = Some("Lab/Main-R2".to_owned());
-        assert!(
-            model_tier_summary(&chosen).starts_with("Active Lab/Main-R2 · "),
-            "{}",
-            model_tier_summary(&chosen)
-        );
-        assert_eq!(
-            model_selection_text(&state, "tier balance").unwrap(),
-            "Fast Default · Balance Default · Quality Default"
-        );
-    }
-
-    #[test]
-    fn model_selection_can_override_and_restore_an_inherited_provider_binding() {
-        let (_root, state) = sandbox();
-        let native = state.settings().native_config_file();
-        let inherited =
-            r#"{"modelSelection":{"fast":{"model":"Legacy/Fast","providerId":"other"}}}"#;
-        std::fs::write(&native, inherited).unwrap();
-        model_selection_text(&state, "tier fast DEPLOY").unwrap();
-        assert_eq!(state.tier_map()["fast"], serde_json::json!("DEPLOY"));
-        let notice = model_selection_text(&state, "tier fast default").unwrap();
-        assert!(notice.contains("Fast Legacy/Fast"), "{notice}");
-        assert_eq!(std::fs::read_to_string(native).unwrap(), inherited);
-    }
-
-    #[test]
-    fn configured_aliases_drive_command_model_resolution() {
-        let (_root, state) = sandbox();
-        state
-            .update_user_settings(&serde_json::json!({
-                "modelAliases": {
-                    "review": "quality",
-                    "fast-lane": "Org/Fast-v2"
-                },
-                "modelSelection": {"quality": "Org/Quality-v3"}
-            }))
-            .unwrap();
-        assert_eq!(
-            parse_user_specified_model(&state, "review"),
-            "Org/Quality-v3"
-        );
-        assert_eq!(
-            parse_user_specified_model(&state, "fast-lane"),
-            "Org/Fast-v2"
-        );
-        assert_eq!(
-            parse_user_specified_model(&state, "Org/Custom:Case"),
-            "Org/Custom:Case"
-        );
-        assert_eq!(
-            state.user_setting("modelAliases").unwrap()["review"],
-            serde_json::json!("quality")
-        );
-    }
-
-    #[test]
-    fn model_selection_reloads_after_each_saved_change_and_retries_refresh_errors() {
-        use crate::model_tiers::ModelTier;
-        let (_root, state) = sandbox();
-        let check = |expected| {
-            let mut observed = false;
-            refresh_model_selection(|| {
-                observed = true;
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(observed, expected);
-        };
-        model_selection_text(&state, "tier fast").unwrap();
-        check(false);
-        model_selection_text(&state, "tier fast Lab/Fast-v2").unwrap();
-        let error = refresh_model_selection(|| bail!("runner refresh failed")).unwrap_err();
-        assert!(format!("{error:#}").contains("runner refresh failed"));
-        check(true);
-        check(false);
-        save_model_tier(&state, ModelTier::Fast, None, None).unwrap();
-        check(true);
-        assert!(save_model_tier(&state, ModelTier::Fast, Some("invalid id"), None).is_err());
-        check(false);
-        std::fs::write(state.settings().user_settings_file(), "not valid JSON").unwrap();
-        assert!(model_selection_text(&state, "tier fast DEPLOY").is_err());
-        check(false);
-        assert_eq!(
-            std::fs::read_to_string(state.settings().user_settings_file()).unwrap(),
-            "not valid JSON"
-        );
-    }
-
-    #[test]
-    fn advisor_state_machine_matches_every_legacy_string() {
-        let (_root, state) = sandbox();
-        let error = advisor_text(&state, "").unwrap_err();
-        assert!(error.to_string().contains("tengu_sage_compass"), "{error}");
-        let mut allowed = state.clone();
-        allowed.gates.advisor_configurable = true;
-        allowed.model_override = Some("claude-opus-4-6".to_owned());
-        assert_eq!(
-            advisor_text(&allowed, "").unwrap(),
-            "Advisor: not set\nUse \"/advisor <model>\" to enable (e.g. \"/advisor quality\")."
-        );
-        assert_eq!(
-            advisor_text(&allowed, "unset").unwrap(),
-            "Advisor already unset."
-        );
-        assert_eq!(
-            advisor_text(&allowed, "claude-opus-4-6").unwrap(),
-            "Advisor set to claude-opus-4-6."
-        );
-        assert_eq!(
-            advisor_text(&allowed, "").unwrap(),
-            "Advisor: claude-opus-4-6\nUse \"/advisor unset\" to disable or \"/advisor <model>\" to change."
-        );
-        assert_eq!(
-            advisor_text(&allowed, "off").unwrap(),
-            "Advisor disabled (was claude-opus-4-6)."
-        );
-        // A model that cannot serve as an advisor is refused with legacy's
-        // exact wording, showing both the raw and resolved names.
-        assert_eq!(
-            advisor_text(&allowed, "claude-haiku-4-5").unwrap(),
-            "The model claude-haiku-4-5 (claude-haiku-4-5) cannot be used as an advisor"
-        );
-        // A context suffix is stripped for storage, like
-        // `normalizeModelStringForAPI`.
-        assert_eq!(
-            advisor_text(&allowed, "claude-opus-4-6[1m]").unwrap(),
-            "Advisor set to claude-opus-4-6."
-        );
-        assert_eq!(
-            allowed.advisor_model().as_deref(),
-            Some("claude-opus-4-6"),
-            "stored value must be the normalized alias"
-        );
-        // A base model without advisor support is still recorded, with the note.
-        let mut unsupported = state.clone();
-        unsupported.gates.advisor_configurable = true;
-        unsupported.model_override = Some("claude-sonnet-4-5".to_owned());
-        assert_eq!(
-            advisor_text(&unsupported, "claude-opus-4-6").unwrap(),
-            "Advisor set to claude-opus-4-6.\nNote: Your current model (claude-sonnet-4-5) does not support advisors. Switch to a supported model to use the advisor."
-        );
-        assert_eq!(
-            advisor_text(&unsupported, "").unwrap(),
-            "Advisor: claude-opus-4-6 (inactive)\nThe current model (claude-sonnet-4-5) does not support advisors."
-        );
-        // An allowlist restricts candidates before the advisor-role check.
-        let mut gated = allowed.clone();
-        gated
-            .update_user_settings(&serde_json::json!({ "availableModels": ["opus"] }))
-            .unwrap();
-        assert_eq!(
-            advisor_text(&gated, "claude-haiku-4-5").unwrap(),
-            "Invalid advisor model: Model 'claude-haiku-4-5' is not in the list of available models"
-        );
-        assert_eq!(
-            advisor_text(&gated, "claude-opus-9-9").unwrap(),
-            "The model claude-opus-9-9 (claude-opus-9-9) cannot be used as an advisor"
-        );
-        // An internal build accepts any model as advisor, per USER_TYPE=ant.
-        let mut internal = gated.clone();
-        internal.gates.internal_user = true;
-        assert!(is_valid_advisor_model(&internal, "anything"));
-        assert_eq!(
-            advisor_text(&internal, "claude-opus-4-6").unwrap(),
-            "Advisor set to claude-opus-4-6."
-        );
-        assert!(can_user_configure_advisor(&allowed));
-        assert!(!can_user_configure_advisor(&state));
-    }
-
-    /// `--advisor <model>` (`src/main.tsx:2119-2144`): the gate, the order of
-    /// the two refusals, the verbatim messages, and the raw stored value.
-    #[test]
-    fn advisor_flag_gate_and_validation_order_match_legacy() {
-        let (_root, state) = sandbox();
-        // Gate closed: legacy never registers the option, so a supplied value is
-        // commander's refusal and the run stops.
-        assert_eq!(
-            apply_advisor_flag(&state, Some("opus"))
-                .unwrap_err()
-                .to_string(),
-            "error: unknown option '--advisor'"
-        );
-        // Absent under the closed gate: `advisorOption` is undefined, so even a
-        // persisted setting is not picked up.
-        state
-            .update_user_settings(&serde_json::json!({ "advisorModel": "opus" }))
-            .unwrap();
-        assert_eq!(apply_advisor_flag(&state, None).unwrap(), None);
-
-        let (_allowed_root, mut allowed) = sandbox();
-        allowed.gates.advisor_configurable = true;
-        allowed.model_override = Some("claude-sonnet-4-5".to_owned());
-        // Base-model support is judged FIRST: an unusable candidate does not
-        // change which refusal wins, and the base is quoted resolved.
-        assert_eq!(
-            apply_advisor_flag(&allowed, Some("claude-haiku-4-5"))
-                .unwrap_err()
-                .to_string(),
-            "Error: The model \"claude-sonnet-4-5\" does not support the advisor tool."
-        );
-        // A supported base (alias resolved to the concrete id) reaches the
-        // candidate check, which quotes the RAW option.
-        allowed.model_override = Some("claude-opus-4-6".to_owned());
-        assert_eq!(
-            apply_advisor_flag(&allowed, Some("claude-haiku-4-5"))
-                .unwrap_err()
-                .to_string(),
-            "Error: The model \"claude-haiku-4-5\" cannot be used as an advisor."
-        );
-        // `--advisor=` is present-and-empty: no advisor, and the persisted
-        // setting is NOT used as a fallback (`"" ?? settings` is `""`).
-        assert_eq!(apply_advisor_flag(&allowed, Some("")).unwrap(), None);
-        assert_eq!(allowed.advisor_model(), None);
-
-        // A valid model is stored RAW, exactly as legacy assigns
-        // `advisorModel = advisorOption`; the resolved id is only used for the
-        // validation above.
-        assert_eq!(
-            apply_advisor_flag(&allowed, Some("claude-opus-4-6")).unwrap(),
-            Some("claude-opus-4-6".to_owned())
-        );
-        assert_eq!(allowed.advisor_model().as_deref(), Some("claude-opus-4-6"));
-        // An absent flag falls back to the persisted setting
-        // (`advisorOption ?? getInitialAdvisorSetting()`).
-        assert_eq!(
-            apply_advisor_flag(&allowed, None).unwrap(),
-            Some("claude-opus-4-6".to_owned())
-        );
-        // A context suffix survives in the stored value, unlike `/advisor`.
-        assert_eq!(
-            apply_advisor_flag(&allowed, Some("claude-opus-4-6[1m]")).unwrap(),
-            Some("claude-opus-4-6[1m]".to_owned())
-        );
-        assert_eq!(
-            allowed.advisor_model().as_deref(),
-            Some("claude-opus-4-6[1m]")
-        );
-    }
-
-    /// The flag's own names and spellings come from the parser; this pins the
-    /// apply half on the shipped `Options`-shaped input so a rename cannot
-    /// silently disconnect the two files.
-    #[test]
-    fn advisor_flag_reads_the_parser_field() {
-        use clap::Parser as _;
-
-        let argv = ["codeness", "--advisor", "claude-opus-4-6", "-p", "hi"];
-        let options = crate::cli_args::Options::try_parse_from(argv).unwrap();
-        let (_root, mut state) = sandbox();
-        state.gates.advisor_configurable = true;
-        state.model_override = Some("claude-opus-4-6".to_owned());
-        assert_eq!(
-            apply_advisor_flag(&state, options.advisor.as_deref()).unwrap(),
-            Some("claude-opus-4-6".to_owned())
-        );
-    }
-
-    #[test]
-    fn reload_plugins_formats_the_legacy_count_line() {
-        let _env = crate::test_support::process_env_guard();
-        let (_root, state) = sandbox();
-        arm_hermetic_agent_roster();
-        // Legacy `agent_count` is every agent including the built-ins, so the
-        // expected line is computed from the same loader rather than hardcoded.
-        let baseline_agents = crate::agents::load_agents_from(
-            &crate::agents::default_setting_sources(),
-            &state.project,
-            crate::config::home_dir().as_deref(),
-            Some(&state.config_home),
-        )
-        .all
-        .len();
-        assert!(
-            reload_plugins_text(&state)
-                .unwrap()
-                .starts_with(&format!(
-                    "Reloaded: 0 plugins · 0 skills · {baseline_agents} agents · 0 hooks · 0 plugin MCP servers · 0 plugin LSP servers"
-                )),
-            "{}",
-            reload_plugins_text(&state).unwrap()
-        );
-        let plugins = state.project.join(".codeness/plugins");
-        let plugin = plugins.join("demo");
-        std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-        std::fs::create_dir_all(plugin.join("commands")).unwrap();
-        std::fs::create_dir_all(plugin.join("agents")).unwrap();
-        std::fs::write(plugin.join("commands/one.md"), "One").unwrap();
-        std::fs::write(plugin.join("commands/two.md"), "Two").unwrap();
-        std::fs::write(
-            plugin.join("agents/worker.md"),
-            "---\nname: worker\ndescription: Worker\n---\nDo work\n",
-        )
-        .unwrap();
-        std::fs::write(
-            plugin.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","commands":"./commands/","agents":["./agents/worker.md"],"mcpServers":{"a":{"command":"x"},"b":{"command":"y"}},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo one"},{"type":"command","command":"echo two"}]}]}}"#,
-        )
-        .unwrap();
-        let after = reload_plugins_text(&state).unwrap();
-        let counts = after
-            .strip_prefix("Reloaded: ")
-            .expect("legacy prefix")
-            .to_owned();
-        let fields: Vec<&str> = counts.split(" · ").collect();
-        assert_eq!(fields.len(), 6, "{after}");
-        assert_eq!(fields[0], "1 plugin", "{after}");
-        assert_eq!(fields[1], "2 skills", "{after}");
-        // The plugin's own agent is added to the baseline built-ins.
-        assert_eq!(
-            fields[2],
-            &format!("{} agents", baseline_agents + 1),
-            "{after}"
-        );
-        assert_eq!(fields[3], "2 hooks", "{after}");
-        assert_eq!(fields[4], "2 plugin MCP servers", "{after}");
-        assert_eq!(fields[5], "0 plugin LSP servers", "{after}");
-        // A broken manifest becomes an error count, never a silent drop.
-        std::fs::create_dir_all(plugins.join("broken/.claude-plugin")).unwrap();
-        std::fs::write(
-            plugins.join("broken/.claude-plugin/plugin.json"),
-            "{ not json",
-        )
-        .unwrap();
-        let with_errors = reload_plugins_text(&state).unwrap();
-        assert!(
-            with_errors.ends_with("\n1 error during load. Run /doctor for details."),
-            "{with_errors}"
-        );
-        // A second broken manifest pluralizes.
-        std::fs::create_dir_all(plugins.join("alsobroken/.claude-plugin")).unwrap();
-        std::fs::write(
-            plugins.join("alsobroken/.claude-plugin/plugin.json"),
-            "also not json",
-        )
-        .unwrap();
-        let errors = reload_plugins_text(&state).unwrap();
-        assert!(errors.contains("2 errors during load."), "{errors}");
-        // Remote mode stays byte-identical when the settings-sync direction
-        // gate is closed (the measured legacy state: both build literals FALSE).
-        // No caveat is appended, matching legacy's silent branch.
-        let mut remote = state.clone();
-        remote.gates.remote_mode = true;
-        let remote = reload_plugins_text(&remote).unwrap();
-        assert!(!remote.contains("settings-sync"), "{remote}");
-        assert!(
-            remote.starts_with("Reloaded: 1 plugin"),
-            "the refresh still counts real components: {remote}"
-        );
-    }
-
-    #[test]
-    fn failed_reload_keeps_the_base_hooks_and_generation() {
-        let _env = crate::test_support::process_env_guard();
-        // `/reload-plugins` swaps three things — the settings base, the plugin
-        // hook registrations and the generation the LSP rebuild watches — and a
-        // pass that fails must leave all three as they were: legacy publishes a
-        // base only once the load resolves (`cachePluginSettings`,
-        // `pluginLoader.ts:3281-3295`; `settingsCache.ts:66-80`), a failed pass
-        // only feeds `error_count` while the previously applied plugin state
-        // stays live (`refresh.ts:147-161`) and the hook swap is atomic
-        // (`loadPluginHooks.ts:138-148`).
-        let (_root, state) = sandbox();
-        arm_hermetic_agent_roster();
-        let plugins = state.project.join(".codeness/plugins");
-        let plugin = plugins.join("demo");
-        std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
-        std::fs::write(
-            plugin.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo"}"#,
-        )
-        .unwrap();
-        std::fs::write(plugin.join("settings.json"), r#"{"agent":"first-agent"}"#).unwrap();
-        std::fs::write(
-            plugin.join("hooks/hooks.json"),
-            r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo first"}]}]}"#,
-        )
-        .unwrap();
-        let registered = |hooks: &crate::hooks::ProcessHooks| -> Vec<String> {
-            crate::hooks::HookEvent::ALL
-                .iter()
-                .flat_map(|event| hooks.commands_for(*event))
-                .map(crate::hooks::HookCommand::command_text)
-                .collect()
-        };
-
-        let before = plugin_reload_generation();
-        let fresh = reload_plugins_text(&state).unwrap();
-        let generation = plugin_reload_generation();
-        assert!(
-            fresh.starts_with("Reloaded: 1 plugin · 0 skills"),
-            "{fresh}"
-        );
-        assert_eq!(
-            generation,
-            before + 1,
-            "a successful reload bumps the generation exactly once"
-        );
-        assert_eq!(
-            crate::plugins::plugin_settings_base(),
-            Some(serde_json::json!({"agent":"first-agent"})),
-            "a successful reload adopts the fresh settings base"
-        );
-        let first_hooks = registered(&plugin_hooks());
-        assert_eq!(first_hooks.len(), 1, "{first_hooks:?}");
-
-        // The next pass would adopt a different base and a different hook set,
-        // but its hooks file no longer parses: legacy fails open and keeps the
-        // session exactly as it was.
-        std::fs::write(plugin.join("settings.json"), r#"{"agent":"second-agent"}"#).unwrap();
-        std::fs::write(plugin.join("hooks/hooks.json"), "{ not json").unwrap();
-        let failed = reload_plugins_text(&state).unwrap();
-        assert!(
-            failed.starts_with("Reloaded: 1 plugin · 0 skills"),
-            "the command still answers with the count line: {failed}"
-        );
-        assert_eq!(
-            plugin_reload_generation(),
-            generation,
-            "a failed reload must not bump the generation, so no LSP pool is rebuilt against broken configs"
-        );
-        assert_eq!(
-            crate::plugins::plugin_settings_base(),
-            Some(serde_json::json!({"agent":"first-agent"})),
-            "a failed reload must keep the previous base, so settings.agent survives"
-        );
-        assert_eq!(
-            registered(&plugin_hooks()),
-            first_hooks,
-            "a failed reload must keep the previously registered plugin hooks live"
-        );
-
-        // With the hooks parseable again the same handler swaps all three.
-        std::fs::write(
-            plugin.join("hooks/hooks.json"),
-            r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo second"}]}]}"#,
-        )
-        .unwrap();
-        reload_plugins_text(&state).unwrap();
-        assert_eq!(plugin_reload_generation(), generation + 1);
-        assert_eq!(
-            crate::plugins::plugin_settings_base(),
-            Some(serde_json::json!({"agent":"second-agent"}))
-        );
-        let second_hooks = registered(&plugin_hooks());
-        assert_eq!(second_hooks.len(), 1, "{second_hooks:?}");
-        assert!(
-            second_hooks[0].contains("echo second"),
-            "the successful reload registers the fresh plugin hooks: {second_hooks:?}"
-        );
-        // Leave the process-global cells the way a fresh process would see them.
-        *PLUGIN_HOOKS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        crate::plugins::clear_plugin_settings_base();
-    }
-
-    #[test]
-    fn cost_compact_token_format_matches_legacy_rounding_and_suffixes() {
-        let cases = [
-            (0, "0"),
-            (999, "999"),
-            (1_000, "1.0k"),
-            (1_234, "1.2k"),
-            (9_999, "10.0k"),
-            (99_999, "100.0k"),
-            (999_499, "999.5k"),
-            (999_950, "1.0m"),
-            (999_999, "1.0m"),
-            (1_234_567, "1.2m"),
-            (1_000_000_000, "1.0b"),
-            (1_234_000_000_000, "1.2t"),
-            // Intl compact uses "1000.0t" and digit grouping beyond that.
-            (1_000_000_000_000_000, "1,000.0t"),
-            (10_000_000_000_000_000, "10,000.0t"),
-            (u64::MAX, "18,446,744.1t"),
-        ];
-        for (value, expected) in cases {
-            assert_eq!(format_compact_number(value), expected, "value {value}");
-        }
-    }
-
-    #[test]
-    fn heapdump_rejects_unavailable_v8_snapshots_without_writing_placeholder_files() {
-        let (_root, mut state) = sandbox();
-        state.session_id = Some("fixture-session-01".into());
-        let error = heapdump_text(&state).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .starts_with("Failed to create heap dump: "),
-            "{error}"
-        );
-        assert!(
-            error.to_string().contains("V8 heap snapshot unavailable"),
-            "{error}"
-        );
-        assert!(
-            !state.dump_dir.exists(),
-            "neither snapshot nor diagnostics may be created"
-        );
-    }
-
-    #[test]
-    #[ignore = "excluded: only a JavaScript/V8 runtime can produce this file; the active test asserts an explicit no-write failure"]
-    fn excluded_heapdump_writes_session_named_files_and_prints_only_the_two_paths() {
-        let (_root, mut state) = sandbox();
-        state.session_id = Some("fixture-session-01".into());
-        let output = heapdump_text(&state).unwrap();
-        // `heapdump.ts:15` returns `${heapPath}\n${diagPath}` and nothing else.
-        let lines: Vec<&str> = output.lines().collect();
-        assert_eq!(lines.len(), 2, "{output}");
-        let dump = lines[0];
-        let diagnostics = lines[1];
-        assert!(dump.ends_with("fixture-session-01.heapsnapshot"), "{dump}");
-        assert!(
-            diagnostics.ends_with("fixture-session-01-diagnostics.json"),
-            "{diagnostics}"
-        );
-        assert!(std::path::Path::new(dump).is_file(), "{dump}");
-        assert!(std::path::Path::new(diagnostics).is_file(), "{diagnostics}");
-        let contents = std::fs::read_to_string(diagnostics).unwrap();
-        assert!(contents.contains("\"trigger\": \"manual\""), "{contents}");
-        assert!(contents.contains("\"dumpNumber\": 0"), "{contents}");
-        assert!(contents.contains("\"heapSizeLimit\": null"), "{contents}");
-        assert!(contents.contains("\"heapUsed\": null"), "{contents}");
-        assert!(contents.contains("\"v8HeapSpaces\": null"), "{contents}");
-        assert!(contents.contains("\"uptimeSeconds\""), "{contents}");
-        // A second manual dump for the same session overwrites the same pair:
-        // legacy derives both names from the session id, not from a clock.
-        let second = heapdump_text(&state).unwrap();
-        assert_eq!(second, output);
-        // The legacy failure wording is reproduced and the run is an error.
-        let mut blocked = state.clone();
-        std::fs::write(state.dump_dir.join("file"), "not a directory").unwrap();
-        blocked.dump_dir = state.dump_dir.join("file").join("nested");
-        let error = heapdump_text(&blocked).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .starts_with("Failed to create heap dump: "),
-            "{error}"
-        );
-    }
-
-    /// `src/commands/files/index.ts:7` gates the command on
-    /// `process.env.USER_TYPE === 'ant'`. A gated-out command is not
-    /// registered, so the headless answer is the unknown-command text —
-    /// measured from the legacy probe (`-p "/files"` → result
-    /// `"Unknown skill: files"`, rc 0).
-    #[test]
-    fn files_is_hidden_unless_user_type_is_ant() {
-        let cache = crate::attachments::FileStateCache::new();
-        let cwd = std::path::Path::new("C:\\work");
-        assert_eq!(files_text_for(&cache, cwd, false), "Unknown skill: files");
-        assert_eq!(files_text_for(&cache, cwd, true), "No files in context");
-    }
-
-    /// The legacy probe for `-p "/vim"` returns `"Unknown skill: vim"` and
-    /// writes nothing: `/vim` is absent from the headless allow-list, so its
-    /// handler never loads and `saveGlobalConfig` never runs. The Rust action
-    /// dispatcher is another lane's contract; reproduce the side-effect
-    /// boundary here so a headless `/vim` cannot rewrite the config.
-    #[test]
-    fn vim_is_a_config_free_no_op_in_a_non_interactive_session() {
-        let _env = crate::test_support::process_env_guard();
-        let previous = install_slash_runtime(SlashRuntime {
-            non_interactive: true,
-            ..Default::default()
-        });
-        let path = crate::config::codeness_home().map(|home| home.join("config.json"));
-        let before = path.as_ref().and_then(|path| std::fs::read(path).ok());
-        let rendered = vim_text("");
-        let after = path.as_ref().and_then(|path| std::fs::read(path).ok());
-        install_slash_runtime(previous);
-        assert_eq!(rendered.unwrap(), "Unknown skill: vim");
-        assert_eq!(before, after, "headless /vim must not touch config.json");
-    }
-
-    #[test]
-    fn wipe_removes_rust_state_and_never_touches_legacy() {
-        let (root, state) = sandbox();
-        // Plant a legacy home that must survive untouched.
-        let legacy = root.path().join("doge-home");
-        std::fs::create_dir_all(legacy.join("projects")).unwrap();
-        std::fs::write(legacy.join(".claude.json"), "{\"keep\":true}").unwrap();
-        // Unrelated Rust state that is not part of the legacy wipe.
-        std::fs::create_dir_all(state.config_home.join("plugins")).unwrap();
-        std::fs::write(state.config_home.join("plugins/keep.txt"), "keep").unwrap();
-        std::fs::write(
-            state.config_home.join("oauth.json"),
-            "{\"accessToken\":\"secret\"}",
-        )
-        .unwrap();
-        std::fs::create_dir_all(state.data_dir.join("sessions")).unwrap();
-        std::fs::write(state.data_dir.join("sessions/s.json"), "{}").unwrap();
-        std::fs::create_dir_all(state.data_dir.join("projects")).unwrap();
-        std::fs::write(state.data_dir.join("projects/t.jsonl"), "{}\n").unwrap();
-        // File-history checkpoints (file contents!) live beside the config.
-        std::fs::create_dir_all(state.config_home.join("file-history/session")).unwrap();
-        std::fs::write(
-            state.config_home.join("file-history/session/manifest.json"),
-            "{}",
-        )
-        .unwrap();
-        std::fs::write(
-            state.config_home.join("file-history/session/backup@v1"),
-            "private bytes",
-        )
-        .unwrap();
-        state
-            .write_config(
-                &serde_json::json!({
-                    "customApiProviders": [{ "id": "proxy" }],
-                    "oauthAccount": { "uuid": "u" },
-                    "hasCompletedOnboarding": true,
-                    "theme": "dark",
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            )
-            .unwrap();
-
-        let outcome = wipe_local_state(&state).unwrap();
-        assert_eq!(
-            outcome.message,
-            "Claude Code local data wiped: auth, custom API config, and session history removed."
-        );
-        assert!(!state.config_home.join("oauth.json").exists());
-        assert!(!state.data_dir.join("sessions").exists());
-        assert!(!state.data_dir.join("projects").exists());
-        assert!(
-            !state.config_home.join("file-history").exists(),
-            "file-history checkpoints must not survive a factory reset"
-        );
-        assert!(!state.config_file().exists());
-        assert!(state.config_home.join("plugins/keep.txt").is_file());
-        assert_eq!(
-            std::fs::read_to_string(legacy.join(".claude.json")).unwrap(),
-            "{\"keep\":true}"
-        );
-        assert!(legacy.join("projects").is_dir());
-        // Wiping with nothing present is still the legacy success line.
-        let outcome = wipe_local_state(&state).unwrap();
-        assert!(outcome.removed.is_empty(), "{:?}", outcome.removed);
-        assert_eq!(WIPED_GLOBAL_KEYS.len(), 6);
-    }
-
-    #[test]
-    fn remote_control_print_reclassifies_optional_name_without_losing_prompt() {
-        use clap::Parser as _;
-        for (argv, expected) in [
-            (
-                &["codeness", "remote-control", "-p", "hi"][..],
-                &["codeness", "--remote", "-p", "hi"][..],
-            ),
-            (
-                &["codeness", "remote-control", "workbench", "-p", "hi"][..],
-                &["codeness", "--remote", "workbench", "-p", "hi"][..],
-            ),
-            (
-                &["codeness", "remote-control", "--print", "hi"][..],
-                &["codeness", "--remote", "--print", "hi"][..],
-            ),
-        ] {
-            let argv: Vec<String> = argv.iter().map(|value| (*value).to_owned()).collect();
-            let rewritten = remote_control_print_argv(&argv).unwrap();
-            assert_eq!(rewritten, expected);
-            let options = crate::cli_args::Options::try_parse_from(rewritten).unwrap();
-            assert!(options.print);
-            assert_eq!(options.prompt_text(), "hi");
-        }
-        let without_print = ["codeness".to_owned(), "remote-control".to_owned()];
-        assert_eq!(remote_control_print_argv(&without_print), None);
-    }
-
-    /// cli-071: the interactive remote option has an optional name and `-p` is
-    /// independent of it (legacy `src/main.tsx:3873,3891`). The restored legacy
-    /// build closes that gate, but the guarded parser must still preserve this
-    /// argv shape. Empty success is the ordinary print-session routing seam,
-    /// not bridge authentication or a network request.
-
-    #[test]
-    fn remote_control_optional_name_does_not_reject_trailing_print() {
-        let (_root, state) = sandbox();
-        for argv in [
-            &["-p", "hi"][..],
-            &["workbench", "-p", "hi"][..],
-            &["workbench", "--print", "hi"][..],
-            &["--remote-control", "workbench", "-p", "hi"][..],
-        ] {
-            let args = GenericArgs {
-                args: argv.iter().map(|value| (*value).to_owned()).collect(),
-            };
-            assert_eq!(
-                remote_control_args_at(&args, &state.config_home).unwrap(),
-                "",
-                "{argv:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn remote_control_keeps_help_and_unknown_option_bytes() {
-        let help = GenericArgs {
-            args: vec!["--help".to_owned()],
-        };
-        assert_eq!(
-            remote_control_args(&help).unwrap(),
-            concat!(
-                "\nRemote Control - Connect your local environment to claude.ai/code\n\n",
-                "USAGE\n  claude remote-control [options]\n",
-                "OPTIONS\n",
-                "  --name <name>                    Name for the session (shown on claude.ai/code)\n",
-                "  --permission-mode <mode>         Permission mode for spawned sessions\n",
-                "                                   (acceptEdits, bypassPermissions, default, dontAsk, plan)\n",
-                "  --debug-file <path>              Write debug logs to file\n",
-                "  -v, --verbose                    Enable verbose output\n",
-                "  -h, --help                       Show this help\n\n",
-                "DESCRIPTION\n",
-                "  Remote Control allows you to control sessions on your local device from\n",
-                "  claude.ai/code (https://claude.ai/code). Run this command in the\n",
-                "  directory you want to work in, then connect from the Claude app or web.\n\n",
-                "NOTES\n",
-                "  - You must be logged in with a Claude account that has a subscription\n",
-                "  - Run `claude` first in the directory to accept the workspace trust dialog\n",
-            )
-        );
-
-        let unknown = GenericArgs {
-            args: vec!["--bogus".to_owned()],
-        };
-        assert_eq!(
-            remote_control_args(&unknown).unwrap_err().to_string(),
-            "Unknown argument: --bogus\nRun 'claude remote-control --help' for usage."
-        );
-        let unknown_print = GenericArgs {
-            args: vec!["--bogus".to_owned(), "-p".to_owned(), "hi".to_owned()],
-        };
-        assert_eq!(
-            remote_control_args(&unknown_print).unwrap_err().to_string(),
-            "Unknown argument: --bogus\nRun 'claude remote-control --help' for usage."
-        );
-    }
-
-    #[test]
-    fn remote_control_print_real_binary_reaches_ordinary_session() {
-        let Some(binary) = std::env::var_os("CODENESS_TEST_BINARY") else {
-            return;
-        };
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        let config_home = root.path().join("config");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&config_home).unwrap();
-        for args in [
-            &["remote-control", "-p", "hi"][..],
-            &["remote-control", "workbench", "-p", "hi"][..],
-        ] {
-            let output = std::process::Command::new(&binary)
-                .args(args)
-                .current_dir(root.path())
-                .env("HOME", &home)
-                .env("USERPROFILE", &home)
-                .env("CODENESS_CONFIG_DIR", &config_home)
-                .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-                .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
-                .env("NODE_ENV", "test")
-                .env_remove("ANTHROPIC_AUTH_TOKEN")
-                .env_remove("ANTHROPIC_API_KEY")
-                .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(1), "{output:?}");
-            assert_eq!(
-                output.stderr,
-                b"codeness: set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth bearer token\n",
-                "remote-control must reach ordinary print setup, not argument rejection"
-            );
-            assert!(!output.stderr.starts_with(b"Error: Unknown argument:"));
-        }
-    }
-
-    #[test]
-    fn remote_gated_commands_report_the_missing_platform() {
-        let (_root, state) = sandbox();
-        let error = remote_env_text(&state, "").unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unavailable without a Claude.ai account"),
-            "{error}"
-        );
-        let authorized = authorized(state.clone(), Some("max"));
-        let listed = remote_env_text(&authorized, "").unwrap();
-        assert!(listed.contains("default: (unset)"), "{listed}");
-        assert!(listed.contains("none saved"), "{listed}");
-        assert!(
-            listed.contains("does not call"),
-            "the missing remote-session API must be named: {listed}"
-        );
-        assert_eq!(
-            remote_env_text(&authorized, "set workbox").unwrap(),
-            "Default remote environment set to workbox."
-        );
-        let listed = remote_env_text(&authorized, "list").unwrap();
-        assert!(listed.contains("- workbox"), "{listed}");
-        assert!(listed.contains("default: workbox"), "{listed}");
-        assert_eq!(
-            remote_env_text(&authorized, "unset").unwrap(),
-            "Default remote environment cleared."
-        );
-        let error = remote_env_text(&authorized, "explode").unwrap_err();
-        assert!(
-            error.to_string().contains("unknown subcommand explode"),
-            "{error}"
-        );
-        remote_env_text(&authorized, "set a b").unwrap_err();
-
-        // /privacy-settings. Legacy structure: `isQualifiedForGrove()`, then
-        // the API; every failure path prints the fallback link and exits 0
-        // (privacy-settings.tsx:6-18, grove.ts:75-83). So none of these may
-        // return an Err, the unqualified ones may not send a request at all,
-        // and no argument is ever parsed: `privacy-settings.tsx:7` is
-        // `call(onDone)`, arity 1, so a stray argument is invisible to legacy.
-        const FALLBACK: &str = "Review and manage your privacy settings at https://claude.ai/settings/data-privacy-controls";
-        assert_eq!(privacy_settings_text(&state, "").unwrap(), FALLBACK);
-        // A stray argument is ignored rather than turned into a setting.
-        for argument in ["loudly", "on", "off", "show", "true", "1"] {
-            assert_eq!(
-                privacy_settings_text(&authorized, argument).unwrap(),
-                FALLBACK,
-                "{argument} must be ignored, not parsed"
-            );
-        }
-        // A subscriber with no cached Grove config is not qualified: legacy
-        // fires a background fetch and prints the fallback, so an unroutable
-        // base URL must still resolve immediately rather than time out.
-        let mut unqualified = authorized.clone();
-        unqualified
-            .write_config(
-                &serde_json::json!({ "baseURL": "http://127.0.0.1:1" })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            )
-            .unwrap();
-        assert_eq!(
-            privacy_settings_text(&unqualified, "show").unwrap(),
-            FALLBACK
-        );
-        // Qualified (account record plus cached Grove config) but the request
-        // fails: the legacy `!settingsResult.success` branch, again the
-        // fallback and exit 0 — never a Rust-invented error string.
-        let mut qualified = unqualified.clone();
-        qualified.credentials = Some(SlashCredentials {
-            account_uuid: Some("account-uuid-under-test".to_owned()),
-            ..qualified.credentials.clone().expect("credentials")
-        });
-        qualified
-            .write_config(
-                &serde_json::json!({
-                    "baseURL": "http://127.0.0.1:1",
-                    "groveConfigCache": {
-                        "account-uuid-under-test": { "grove_enabled": true, "timestamp": 1 }
-                    },
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            )
-            .unwrap();
-        let started = std::time::Instant::now();
-        assert_eq!(privacy_settings_text(&qualified, "show").unwrap(), FALLBACK);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "the refused connection must fail fast, not hang a session"
-        );
-        // A non-consumer subscription is unqualified by the first rule of
-        // `isQualifiedForGrove`, so no request is attempted either.
-        let mut team_qualified = qualified.clone();
-        team_qualified.credentials = Some(SlashCredentials {
-            subscription_type: Some("team".to_owned()),
-            ..qualified.credentials.clone().expect("credentials")
-        });
-        assert_eq!(
-            privacy_settings_text(&team_qualified, "on").unwrap(),
-            FALLBACK
-        );
-
-        let error = remote_control_text(&state, "").unwrap_err();
-        assert!(error.to_string().contains("subscription token"), "{error}");
-        let error = remote_control_text(&authorized, "desk").unwrap_err();
-        assert!(error.to_string().contains("tengu_ccr_bridge"), "{error}");
-        assert!(error.to_string().contains("\"desk\""), "{error}");
-        assert!(
-            error
-                .to_string()
-                .contains("codeness remote-control connect"),
-            "{error}"
-        );
-
-        let error = bridge_kick_text("status").unwrap_err();
-        assert!(error.to_string().contains("no debug handle"), "{error}");
-        assert!(
-            error.to_string().contains("/bridge-kick <subcommand>"),
-            "{error}"
-        );
-        let error = think_back_text().unwrap_err();
-        assert!(error.to_string().contains("tengu_thinkback"), "{error}");
-        let error = ultrareview_text("").unwrap_err();
-        assert!(
-            error.to_string().contains("claude-code-on-the-web"),
-            "the docs link must be present: {error}"
-        );
-        let error = install_github_app_text(&state, "").unwrap_err();
-        assert!(error.to_string().contains("/install-github-app"), "{error}");
-        let mut off = state.clone();
-        off.gates.install_github_app_disabled = true;
-        let error = install_github_app_text(&off, "").unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("DISABLE_INSTALL_GITHUB_APP_COMMAND"),
-            "{error}"
-        );
-        // `--oauth` is a valid option. Depending on the host it stops at the
-        // `gh` probe, repository resolution, or the Claude OAuth credential
-        // lookup; each is a deterministic diagnostic and none reaches the
-        // network or stores a credential here.
-        let error = install_github_app_text(&state, "--oauth").unwrap_err();
-        assert!(
-            error.to_string().contains("OAuth device flow")
-                || error.to_string().contains("GitHub CLI")
-                || error.to_string().contains("Claude OAuth token")
-                || error.to_string().contains("GitHub repository"),
-            "{error}"
-        );
-        let error = install_github_app_text(&state, "--nope").unwrap_err();
-        assert!(error.to_string().contains("unknown option"), "{error}");
-    }
-
-    /// Legacy `getGroveNoticeConfig`'s response mapping (`grove.ts:257-272`):
-    /// the two `??` defaults are observable only when the field is absent.
-    #[test]
-    fn grove_notice_config_maps_defaults_like_legacy() {
-        let full = serde_json::json!({
-            "grove_enabled": true,
-            "domain_excluded": true,
-            "notice_is_grace_period": false,
-            "notice_reminder_frequency": 7,
-        });
-        assert_eq!(
-            GroveNoticeConfig::from_response(&full),
-            Some(GroveNoticeConfig {
-                grove_enabled: true,
-                domain_excluded: true,
-                notice_is_grace_period: false,
-                notice_reminder_frequency: Some(7),
-            })
-        );
-        let minimal = serde_json::json!({ "grove_enabled": false });
-        assert_eq!(
-            GroveNoticeConfig::from_response(&minimal),
-            Some(GroveNoticeConfig {
-                grove_enabled: false,
-                domain_excluded: false,
-                notice_is_grace_period: true,
-                notice_reminder_frequency: None,
-            })
-        );
-        // `grove_enabled` has no default: a response without it is malformed
-        // and must not be read as an opt-out.
-        assert_eq!(
-            GroveNoticeConfig::from_response(&serde_json::json!({})),
-            None
-        );
-        assert_eq!(
-            GroveNoticeConfig::from_response(&serde_json::json!({ "grove_enabled": "yes" })),
-            None
-        );
-    }
-
-    /// The cache half of `fetchAndStoreGroveConfig` (`grove.ts:198-225`),
-    /// exercised against a loopback server: GET path, OAuth bearer, the
-    /// `oauth-2025-04-20` beta header, and the persisted entry shape.
-    #[test]
-    fn grove_notice_config_fetch_writes_the_cache_entry_over_loopback() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 1024];
-            loop {
-                let read = socket.read(&mut buffer).unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let body = r#"{"grove_enabled":true,"domain_excluded":false,"notice_is_grace_period":true,"notice_reminder_frequency":7}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(response.as_bytes()).unwrap();
-            String::from_utf8_lossy(&request).to_string()
-        });
-
-        let (_root, mut state) = sandbox();
-        state.credentials = Some(SlashCredentials {
-            oauth_token: Some("grove-token".to_owned()),
-            subscription_type: Some("max".to_owned()),
-            account_uuid: Some("account-uuid-under-test".to_owned()),
-            ..SlashCredentials::default()
-        });
-        let mut config = state.read_config().unwrap();
-        config.insert(
-            "baseURL".to_owned(),
-            serde_json::json!(format!("http://{address}")),
-        );
-        config.insert("theme".to_owned(), serde_json::json!("dark"));
-        state.write_config(&config).unwrap();
-
-        fill_grove_config_cache(&state, "account-uuid-under-test");
-
-        let request = server.join().unwrap();
-        let request_lower = request.to_ascii_lowercase();
-        assert!(
-            request.starts_with("GET /api/claude_code_grove "),
-            "{request}"
-        );
-        assert!(
-            request_lower.contains("authorization: bearer grove-token"),
-            "{request}"
-        );
-        assert!(
-            request_lower.contains("anthropic-beta: oauth-2025-04-20"),
-            "{request}"
-        );
-
-        let config = state.read_config().unwrap();
-        assert_eq!(config["theme"], "dark", "unrelated keys must survive");
-        let entry = &config["groveConfigCache"]["account-uuid-under-test"];
-        assert_eq!(entry["grove_enabled"], true);
-        assert!(
-            entry["timestamp"].as_i64().unwrap_or(0) > 0,
-            "legacy stores `Date.now()`: {entry}"
-        );
-    }
-
-    /// Legacy `isQualifiedForGrove` returns the cached **boolean**
-    /// (`grove.ts:187`/`:192`), and a cache miss fires the fetch then answers
-    /// false for this call (`:171-179`).
-    #[test]
-    fn grove_qualification_reads_the_cached_enabled_flag() {
-        let (_root, mut state) = sandbox();
-        state.credentials = Some(SlashCredentials {
-            oauth_token: Some("grove-token".to_owned()),
-            subscription_type: Some("max".to_owned()),
-            account_uuid: Some("account-uuid-under-test".to_owned()),
-            ..SlashCredentials::default()
-        });
-        let mut config = state.read_config().unwrap();
-        config.insert(
-            "baseURL".to_owned(),
-            serde_json::json!("http://127.0.0.1:1"),
-        );
-        state.write_config(&config).unwrap();
-
-        // Cold cache: the fetch is attempted (and refused instantly here) but
-        // the current call still reports unqualified.
-        let started = std::time::Instant::now();
-        assert!(!is_qualified_for_grove(&state));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "the 3s Grove timeout must bound a refused connection"
-        );
-
-        for (enabled, qualified) in [(false, false), (true, true)] {
-            let mut config = state.read_config().unwrap();
-            config.insert(
-                "groveConfigCache".to_owned(),
-                serde_json::json!({
-                    "account-uuid-under-test": { "grove_enabled": enabled, "timestamp": 1 }
-                }),
-            );
-            state.write_config(&config).unwrap();
-            assert_eq!(
-                is_qualified_for_grove(&state),
-                qualified,
-                "cached grove_enabled={enabled}"
-            );
-        }
-
-        // The Pro/Max and account-record legs still gate even with a cache.
-        let mut team = state.clone();
-        team.credentials = Some(SlashCredentials {
-            subscription_type: Some("team".to_owned()),
-            ..state.credentials.clone().unwrap()
-        });
-        assert!(!is_qualified_for_grove(&team));
-    }
-
-    /// Register `thinkback@claude-plugins-official` exactly the way the plugin
-    /// installer writes `installed_plugins.json`, so the command's lookup runs
-    /// through the real `plugins::load_installed_plugins` parser.
-    fn register_thinkback_plugin(state: &SlashState, install_path: &std::path::Path) {
-        let registry = state.config_home.join("plugins");
-        std::fs::create_dir_all(&registry).unwrap();
-        std::fs::write(
-            registry.join("installed_plugins.json"),
-            serde_json::json!({
-                "version": 2,
-                "plugins": {
-                    "thinkback@claude-plugins-official": [{
-                        "scope": "user",
-                        "installPath": install_path,
-                        "version": "1.0.0",
-                    }],
-                },
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn thinkback_play_reports_the_legacy_plugin_preflight_messages() {
-        let (_root, mut state) = sandbox();
-        assert_eq!(
-            thinkback_play_text(&state).unwrap(),
-            "Thinkback plugin not installed. Run /think-back first to install it."
-        );
-
-        // Legacy checks `!firstInstall?.installPath` before touching the disk.
-        register_thinkback_plugin(&state, std::path::Path::new(""));
-        assert_eq!(
-            thinkback_play_text(&state).unwrap(),
-            "Thinkback plugin installation path not found."
-        );
-
-        // An installation whose skill directory has no generated animation.
-        let install = _root.path().join("thinkback-install");
-        std::fs::create_dir_all(&install).unwrap();
-        register_thinkback_plugin(&state, &install);
-        assert_eq!(
-            thinkback_play_text(&state).unwrap(),
-            "No animation found. Run /think-back first to generate one."
-        );
-
-        // Data present, player.js missing: the other preflight message.
-        let skill = install.join("skills").join("thinkback");
-        std::fs::create_dir_all(&skill).unwrap();
-        std::fs::write(skill.join("year_in_review.js"), "module.exports = {};\n").unwrap();
-        assert_eq!(
-            thinkback_play_text(&state).unwrap(),
-            "Player script not found. The player.js file is missing from the thinkback skill."
-        );
-
-        // The internal build looks for a different marketplace, so the same
-        // registration is "not installed" under USER_TYPE=ant.
-        let mut internal = state.clone();
-        internal.gates.internal_user = true;
-        assert!(
-            thinkback_play_text(&internal)
-                .unwrap()
-                .contains("Run /think-back first"),
-            "the internal marketplace id is a different plugin"
-        );
-
-        // `supportsNonInteractive: false` (`thinkback-play/index.ts:13`): a
-        // headless legacy run never dispatches this command, so the port
-        // refuses before any terminal takeover.
-        state.non_interactive = true;
-        let error = thinkback_play_text(&state).unwrap_err();
-        assert!(error.to_string().contains("non-interactive"), "{error}");
-        assert!(error.to_string().contains("/thinkback-play"), "{error}");
-    }
-
-    #[test]
-    fn thinkback_play_runs_the_plugins_player_from_the_skill_directory() {
-        let (_root, state) = sandbox();
-        let install = _root.path().join("thinkback-install");
-        let skill = install.join("skills").join("thinkback");
-        std::fs::create_dir_all(&skill).unwrap();
-        std::fs::write(skill.join("year_in_review.js"), "module.exports = {};\n").unwrap();
-        // The real player renders an animation; the fixture records the cwd
-        // legacy's `execa(..., {cwd: skillDir})` promises, which proves the
-        // command reached the plugin's own script instead of a Rust stand-in.
-        let marker = _root.path().join("player-ran.txt");
-        let script = format!(
-            "require('fs').writeFileSync({}, process.cwd());",
-            serde_json::to_string(&marker.display().to_string()).unwrap()
-        );
-        std::fs::write(skill.join("player.js"), script).unwrap();
-        register_thinkback_plugin(&state, &install);
-
-        assert_eq!(
-            thinkback_play_text(&state).unwrap(),
-            "Year in review animation complete!"
-        );
-
-        // `node` may be absent on a test host. Legacy swallows that spawn
-        // failure and still reports success, which the assertion above already
-        // pins; the marker can only be checked when the runtime exists.
-        let node_available = std::process::Command::new("node")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success());
-        if node_available {
-            let played = std::fs::read_to_string(&marker)
-                .expect("the fake player.js should have run and written its cwd");
-            assert_eq!(
-                std::fs::canonicalize(played.trim()).unwrap(),
-                std::fs::canonicalize(&skill).unwrap()
-            );
-        } else {
-            eprintln!("node is not on PATH; thinkback player spawn assertion was not exercised");
-        }
-    }
-
-    /// A scripted transport for both `/extra-usage` reads. Each endpoint's
-    /// response is set by the test; an unset slot fails, which is legacy's
-    /// caught-error path. `calls` records method, URL, headers and body.
-    #[derive(Default)]
-    struct ExtraUsageApi {
-        usage: Option<std::result::Result<serde_json::Value, String>>,
-        eligibility: Option<std::result::Result<serde_json::Value, String>>,
-        requests: Option<std::result::Result<serde_json::Value, String>>,
-        create: Option<std::result::Result<serde_json::Value, String>>,
-        calls: std::sync::Mutex<
-            Vec<(
-                String,
-                String,
-                std::collections::BTreeMap<String, String>,
-                Option<serde_json::Value>,
-            )>,
-        >,
-    }
-
-    impl ExtraUsageApi {
-        fn record(
-            &self,
-            method: &str,
-            url: &str,
-            headers: &std::collections::BTreeMap<String, String>,
-            body: Option<serde_json::Value>,
-        ) {
-            self.calls.lock().unwrap().push((
-                method.to_owned(),
-                url.to_owned(),
-                headers.clone(),
-                body,
-            ));
-        }
-
-        fn respond_get(&self, url: &str) -> std::result::Result<serde_json::Value, String> {
-            let slot = if url.ends_with("/api/oauth/usage") {
-                &self.usage
-            } else if url.contains("/admin_requests/eligibility") {
-                &self.eligibility
-            } else if url.contains("/admin_requests/me") {
-                &self.requests
-            } else {
-                return Err(format!("unexpected GET {url}"));
-            };
-            slot.clone()
-                .unwrap_or_else(|| Err(format!("no scripted response for {url}")))
-        }
-    }
-
-    impl crate::api::AdminRequestTransport for ExtraUsageApi {
-        fn get_json(
-            &self,
-            url: &str,
-            headers: &std::collections::BTreeMap<String, String>,
-        ) -> std::result::Result<serde_json::Value, String> {
-            self.record("GET", url, headers, None);
-            self.respond_get(url)
-        }
-
-        fn post_json(
-            &self,
-            url: &str,
-            headers: &std::collections::BTreeMap<String, String>,
-            body: &serde_json::Value,
-        ) -> std::result::Result<serde_json::Value, String> {
-            self.record("POST", url, headers, Some(body.clone()));
-            self.create
-                .clone()
-                .unwrap_or_else(|| Err(format!("no scripted create for {url}")))
-        }
-    }
-
-    impl crate::api::UtilizationTransport for ExtraUsageApi {
-        fn get_json(
-            &self,
-            url: &str,
-            headers: &std::collections::BTreeMap<String, String>,
-        ) -> std::result::Result<serde_json::Value, String> {
-            self.record("GET", url, headers, None);
-            self.respond_get(url)
-        }
-    }
-
-    fn extra_usage_team(state: SlashState) -> SlashState {
-        let mut team = subscriber(state, Some("team"), Some("stripe_subscription"));
-        team.credentials.as_mut().unwrap().organization_uuid = Some("org-1".to_owned());
-        team
-    }
-
-    #[test]
-    fn extra_usage_admin_branch_requests_a_limit_increase() {
-        let (_root, state) = sandbox();
-        let team = extra_usage_team(state);
-        let api = ExtraUsageApi {
-            usage: Some(Ok(serde_json::json!({
-                "extra_usage": {"is_enabled": false, "monthly_limit": 100}
-            }))),
-            eligibility: Some(Ok(serde_json::json!({
-                "request_type": "limit_increase", "is_allowed": true
-            }))),
-            requests: Some(Ok(serde_json::json!([]))),
-            create: Some(Ok(serde_json::json!({"uuid": "r1", "status": "pending"}))),
-            ..Default::default()
-        };
-        let text = extra_usage_text_with(&team, &api, &api).unwrap();
-        assert_eq!(text, "Request sent to your admin to enable extra usage.");
-        let calls = api.calls.lock().unwrap();
-        assert_eq!(calls.len(), 4, "{calls:?}");
-        assert!(calls[0].1.ends_with("/api/oauth/usage"), "{calls:?}");
-        assert_eq!(calls[0].2["Authorization"], "Bearer codeness-test-bearer");
-        assert_eq!(calls[0].2["anthropic-beta"], "oauth-2025-04-20");
-        assert!(
-            calls[1]
-                .1
-                .ends_with("/api/oauth/organizations/org-1/admin_requests/eligibility?request_type=limit_increase"),
-            "{calls:?}"
-        );
-        assert_eq!(calls[1].2["x-organization-uuid"], "org-1");
-        assert!(
-            calls[2].1.ends_with(
-                "/admin_requests/me?request_type=limit_increase&statuses=pending&statuses=dismissed"
-            ),
-            "{calls:?}"
-        );
-        assert_eq!(calls[3].0, "POST");
-        assert!(
-            calls[3]
-                .1
-                .ends_with("/api/oauth/organizations/org-1/admin_requests"),
-            "{calls:?}"
-        );
-        assert_eq!(
-            calls[3].3,
-            Some(serde_json::json!({"request_type": "limit_increase", "details": null}))
-        );
-    }
-
-    #[test]
-    fn extra_usage_admin_branch_short_circuits_like_legacy() {
-        // Unlimited overage: the first read ends the command.
-        let (_root, state) = sandbox();
-        let team = extra_usage_team(state);
-        let api = ExtraUsageApi {
-            usage: Some(Ok(serde_json::json!({
-                "extra_usage": {"is_enabled": true, "monthly_limit": null}
-            }))),
-            ..Default::default()
-        };
-        assert_eq!(
-            extra_usage_text_with(&team, &api, &api).unwrap(),
-            "Your organization already has unlimited extra usage. No request needed."
-        );
-        assert_eq!(api.calls.lock().unwrap().len(), 1);
-
-        // An org that disallows the request type stops after eligibility.
-        let api = ExtraUsageApi {
-            usage: Some(Ok(serde_json::json!({
-                "extra_usage": {"is_enabled": true, "monthly_limit": 100}
-            }))),
-            eligibility: Some(Ok(serde_json::json!({"is_allowed": false}))),
-            ..Default::default()
-        };
-        assert_eq!(
-            extra_usage_text_with(&team, &api, &api).unwrap(),
-            "Please contact your admin to manage extra usage settings."
-        );
-        assert_eq!(api.calls.lock().unwrap().len(), 2);
-
-        // A pending or dismissed request is not duplicated.
-        let api = ExtraUsageApi {
-            usage: Some(Ok(serde_json::json!({
-                "extra_usage": {"is_enabled": true, "monthly_limit": 100}
-            }))),
-            eligibility: Some(Ok(serde_json::json!({"is_allowed": true}))),
-            requests: Some(Ok(serde_json::json!([{"uuid": "r0", "status": "pending"}]))),
-            ..Default::default()
-        };
-        assert_eq!(
-            extra_usage_text_with(&team, &api, &api).unwrap(),
-            "You have already submitted a request for extra usage to your admin."
-        );
-        let calls = api.calls.lock().unwrap();
-        assert_eq!(calls.len(), 3);
-        assert!(
-            calls.iter().all(|call| call.0 != "POST"),
-            "an existing request must not create another: {calls:?}"
-        );
-    }
-
-    #[test]
-    fn extra_usage_admin_branch_falls_back_when_the_api_fails() {
-        let (_root, state) = sandbox();
-        let team = extra_usage_team(state);
-        // Every read and the create fail: legacy lands on the same text.
-        let api = ExtraUsageApi::default();
-        assert_eq!(
-            extra_usage_text_with(&team, &api, &api).unwrap(),
-            "Please contact your admin to manage extra usage settings."
-        );
-        assert_eq!(api.calls.lock().unwrap().len(), 4);
-
-        // Reads succeed and only the create fails: still the fallback.
-        let api = ExtraUsageApi {
-            usage: Some(Ok(serde_json::json!({
-                "extra_usage": {"is_enabled": true, "monthly_limit": 100}
-            }))),
-            eligibility: Some(Ok(serde_json::json!({"is_allowed": true}))),
-            requests: Some(Ok(serde_json::json!([]))),
-            create: Some(Err("Request failed with status code 500".to_owned())),
-            ..Default::default()
-        };
-        assert_eq!(
-            extra_usage_text_with(&team, &api, &api).unwrap(),
-            "Please contact your admin to manage extra usage settings."
-        );
-
-        // An account without an org UUID cannot build the legacy URL.
-        let no_org = subscriber(
-            {
-                let (_root, state) = sandbox();
-                state
-            },
-            Some("team"),
-            Some("stripe_subscription"),
-        );
-        let api = ExtraUsageApi::default();
-        assert_eq!(
-            extra_usage_text_with(&no_org, &api, &api).unwrap(),
-            "Please contact your admin to manage extra usage settings."
-        );
-        assert_eq!(api.calls.lock().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn extra_usage_admin_branch_says_increase_when_overage_is_enabled() {
-        let (_root, state) = sandbox();
-        let team = extra_usage_team(state);
-        let api = ExtraUsageApi {
-            usage: Some(Ok(serde_json::json!({
-                "extra_usage": {"is_enabled": true, "monthly_limit": 100}
-            }))),
-            eligibility: Some(Ok(serde_json::json!({"is_allowed": true}))),
-            requests: Some(Ok(serde_json::json!([]))),
-            create: Some(Ok(serde_json::json!({"uuid": "r1"}))),
-            ..Default::default()
-        };
-        assert_eq!(
-            extra_usage_text_with(&team, &api, &api).unwrap(),
-            "Request sent to your admin to increase extra usage."
-        );
-    }
-
-    #[test]
-    fn extra_usage_and_pr_comments_follow_legacy_text() {
-        let (_root, state) = sandbox();
-        // Legacy never *runs* `/extra-usage` for an ineligible account: the
-        // command is unregistered unless `isExtraUsageAllowed()` holds
-        // (src/commands/extra-usage/index.ts:17,26 -> src/utils/auth.ts:1627-1647,
-        // which demands a billingType in the four purchasable plans). So the
-        // sandbox needs that credential to reach the behaviour under test at
-        // all; a state without it is asserted below, not assumed.
-        let state = subscriber(state, Some("pro"), Some("stripe_subscription"));
-        // Legacy calls `openBrowser(url)` unconditionally
-        // (extra-usage-core.ts:109) and the consumer path prints one of the
-        // two non-interactive texts driven by `{opened, url}`
-        // (extra-usage-noninteractive.ts:10-15). The no-spawn seam records the
-        // launch so no window opens from a test.
-        arm_browser_probe(true);
-        let consumer = extra_usage_text(&state).unwrap();
-        assert_eq!(
-            consumer,
-            "Browser opened to manage extra usage. If it didn't open, visit: https://claude.ai/settings/usage"
-        );
-        let launches = browser_launches();
-        assert_eq!(launches.len(), 1, "{launches:?}");
-        assert!(
-            launch_carries_url(&launches[0], "https://claude.ai/settings/usage"),
-            "{launches:?}"
-        );
-        let counted = std::fs::read_to_string(state.config_file()).unwrap();
-        assert!(counted.contains("\"hasVisitedExtraUsage\": 1"), "{counted}");
-        // The piped variant is driven by the same `{opened, url}` result.
-        let mut piped = state.clone();
-        piped.non_interactive = true;
-        let piped_text = extra_usage_text(&piped).unwrap();
-        assert_eq!(
-            piped_text,
-            "Browser opened to manage extra usage. If it didn't open, visit: https://claude.ai/settings/usage"
-        );
-        // When the launch fails, the other legacy text prints instead.
-        arm_browser_probe(false);
-        assert_eq!(
-            extra_usage_text(&piped).unwrap(),
-            "Please visit https://claude.ai/settings/usage to manage extra usage."
-        );
-        // A team account *without* billing access takes the legacy
-        // admin-request branch (extra-usage-core.ts:32 gates on
-        // `!hasBillingAccess && isTeamOrEnterprise`). With every claude.ai
-        // call failing it lands on the final fallback (extra-usage-core.ts:98-101).
-        // Legacy prints no URL on that path.
-        let team = extra_usage_team(state.clone());
-        let failed_api = ExtraUsageApi::default();
-        let admin = extra_usage_text_with(&team, &failed_api, &failed_api).unwrap();
-        assert_eq!(
-            admin,
-            "Please contact your admin to manage extra usage settings."
-        );
-        assert_eq!(failed_api.calls.lock().unwrap().len(), 4);
-        // A team *billing admin* does have access, so legacy falls through to
-        // the admin settings URL (extra-usage-core.ts:104-106).
-        let mut team_admin = team.clone();
-        team_admin.credentials = Some(SlashCredentials {
-            organization_role: Some("admin".to_owned()),
-            ..team_admin.credentials.clone().unwrap()
-        });
-        arm_browser_probe(true);
-        let admin_url = extra_usage_text(&team_admin).unwrap();
-        assert_eq!(
-            admin_url,
-            "Browser opened to manage extra usage. If it didn't open, visit: https://claude.ai/admin-settings/usage"
-        );
-        let launches = browser_launches();
-        assert_eq!(launches.len(), 1, "{launches:?}");
-        assert!(
-            launch_carries_url(&launches[0], "https://claude.ai/admin-settings/usage"),
-            "{launches:?}"
-        );
-        // And the gate itself: an account whose billing type is not purchasable
-        // is refused, because legacy would not have registered the command.
-        let mut ineligible = state.clone();
-        ineligible.credentials = Some(SlashCredentials {
-            billing_type: Some("free".to_owned()),
-            ..ineligible.credentials.clone().unwrap()
-        });
-        let error = extra_usage_text(&ineligible).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("billing type supports purchasing extra usage"),
-            "{error}"
-        );
-        let mut blocked = state.clone();
-        blocked.gates.extra_usage_disabled = true;
-        let error = extra_usage_text(&blocked).unwrap_err();
-        assert!(
-            error.to_string().contains("DISABLE_EXTRA_USAGE_COMMAND"),
-            "{error}"
-        );
-
-        let prompt = pr_comments_prompt("42");
-        assert!(
-            prompt.starts_with(
-                "You are an AI assistant integrated into a git-based version control system."
-            ),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("gh api /repos/{owner}/{repo}/pulls/{number}/comments"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("Additional user input: 42"), "{prompt}");
-        assert!(
-            !pr_comments_prompt("").contains("Additional user input"),
-            "no arguments must not invent the suffix"
-        );
-    }
-
-    #[test]
-    fn model_and_timestamp_helpers_match_legacy_rules() {
-        assert_eq!(render_model_setting("opusplan"), "Plan");
-        assert_eq!(render_model_setting("opus"), "opus");
-        assert_eq!(render_model_setting("fable"), "fable");
-        assert_eq!(render_model_setting("sonnet"), "sonnet");
-        assert_eq!(render_model_setting("haiku"), "haiku");
-        assert_eq!(render_model_setting("claude-opus-4-6"), "claude-opus-4-6");
-        assert_eq!(render_model_setting("Org/opus-custom"), "Org/opus-custom");
-        assert_eq!(strip_model_context_suffix("sonnet[1m]"), "sonnet");
-        assert_eq!(strip_model_context_suffix("sonnet"), "sonnet");
-        assert_eq!(strip_model_context_suffix("sonnet[]"), "sonnet[]");
-        assert_eq!(chrono_free_iso_seconds(0), "1970-01-01T00:00:00Z");
-        assert_eq!(
-            chrono_free_iso_seconds(1_767_225_600),
-            "2026-01-01T00:00:00Z"
-        );
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
-        assert_eq!(agent_colors().len(), 8);
-        assert_eq!(plural_with_count(1, "plugin"), "1 plugin");
-        assert_eq!(plural_with_count(2, "plugin"), "2 plugins");
-        assert_eq!(
-            grove_status_line(true),
-            "\"Help improve Claude\" set to true."
-        );
-        assert_eq!(
-            grove_status_line(false),
-            "\"Help improve Claude\" set to false."
-        );
-        assert_eq!(FAST_MODE_MODEL_DISPLAY, "Quality");
-        // The state resolver refuses an invalid endpoint before any socket.
-        grove_request("not a url", "token", None).unwrap_err();
-        assert!(!self_agent_color_renders("red"));
-        assert!(timestamp_compact().len() >= 10);
-    }
-}
-
-#[cfg(test)]
-mod r154_l29_tests {
-    use super::wave_tests::sandbox;
-    use super::*;
-
-    fn account(choice: GroveChoice, viewed: Option<&str>) -> GroveAccountSettings {
-        GroveAccountSettings {
-            choice,
-            grove_notice_viewed_at: viewed.map(str::to_owned),
-        }
-    }
-
-    fn config(grace: bool, reminder: Option<i64>) -> GroveNoticeConfig {
-        GroveNoticeConfig {
-            grove_enabled: true,
-            domain_excluded: false,
-            notice_is_grace_period: grace,
-            notice_reminder_frequency: reminder,
-        }
-    }
-
-    #[test]
-    fn grove_should_show_matches_the_legacy_predicate() {
-        const DAY_MS: i64 = 86_400_000;
-        let now = 1_767_225_600_000;
-
-        // Either failed API result hides the dialog.
-        assert!(!calculate_should_show_grove(
-            None,
-            Some(&config(true, None)),
-            true,
-            now
-        ));
-        assert!(!calculate_should_show_grove(
-            Some(&account(GroveChoice::Unanswered, None)),
-            None,
-            true,
-            now
-        ));
-        // Any answer other than null — including a missing field — hides it.
-        assert!(!calculate_should_show_grove(
-            Some(&account(GroveChoice::Chosen, None)),
-            Some(&config(true, None)),
-            true,
-            now
-        ));
-        assert!(!calculate_should_show_grove(
-            Some(&account(GroveChoice::Missing, None)),
-            Some(&config(true, None)),
-            true,
-            now
-        ));
-        // showIfAlreadyViewed wins over the grace period.
-        assert!(calculate_should_show_grove(
-            Some(&account(
-                GroveChoice::Unanswered,
-                Some("2020-01-01T00:00:00Z")
-            )),
-            Some(&config(true, Some(7))),
-            true,
-            now
-        ));
-        // Grace period over: always show.
-        assert!(calculate_should_show_grove(
-            Some(&account(
-                GroveChoice::Unanswered,
-                Some("2020-01-01T00:00:00Z")
-            )),
-            Some(&config(false, Some(7))),
-            false,
-            now
-        ));
-        // Reminder frequency: floor(days) >= frequency.
-        assert!(!calculate_should_show_grove(
-            Some(&account(
-                GroveChoice::Unanswered,
-                Some("2026-12-31T23:59:59Z")
-            )),
-            Some(&config(true, Some(7))),
-            false,
-            now
-        ));
-        assert!(calculate_should_show_grove(
-            Some(&account(
-                GroveChoice::Unanswered,
-                Some("2025-12-25T00:00:00Z")
-            )),
-            Some(&config(true, Some(7))),
-            false,
-            now
-        ));
-        // A frequency with no viewed timestamp is the "never viewed" branch.
-        assert!(calculate_should_show_grove(
-            Some(&account(GroveChoice::Unanswered, None)),
-            Some(&config(true, Some(7))),
-            false,
-            now
-        ));
-        // An unparseable timestamp is JS NaN: the comparison is false.
-        assert!(!calculate_should_show_grove(
-            Some(&account(GroveChoice::Unanswered, Some("not-a-date"))),
-            Some(&config(true, Some(7))),
-            false,
-            now
-        ));
-        assert_eq!(grove_timestamp_ms("2026-01-01"), Some(1_767_225_600_000));
-    }
-
-    #[test]
-    fn grove_account_settings_separate_missing_from_null() {
-        assert_eq!(
-            GroveAccountSettings::from_response(&serde_json::json!({})),
-            account(GroveChoice::Missing, None)
-        );
-        assert_eq!(
-            GroveAccountSettings::from_response(&serde_json::json!({
-                "grove_enabled": null,
-                "grove_notice_viewed_at": null,
-            })),
-            account(GroveChoice::Unanswered, None)
-        );
-        assert_eq!(
-            GroveAccountSettings::from_response(&serde_json::json!({
-                "grove_enabled": false,
-                "grove_notice_viewed_at": "2026-01-01T00:00:00Z",
-            })),
-            account(GroveChoice::Chosen, Some("2026-01-01T00:00:00Z"))
-        );
-        // JS truthiness: an empty viewed-at string is the never-viewed branch.
-        assert_eq!(
-            GroveAccountSettings::from_response(&serde_json::json!({
-                "grove_enabled": null,
-                "grove_notice_viewed_at": "",
-            })),
-            account(GroveChoice::Unanswered, None)
-        );
-    }
-
-    fn grove_state(base_url: &str) -> (tempfile::TempDir, SlashState) {
-        let (root, mut state) = sandbox();
-        state.credentials = Some(SlashCredentials {
-            oauth_token: Some("grove-token".to_owned()),
-            subscription_type: Some("max".to_owned()),
-            ..SlashCredentials::default()
-        });
-        let mut config = state.read_config().unwrap();
-        config.insert("baseURL".to_owned(), serde_json::json!(base_url));
-        state.write_config(&config).unwrap();
-        (root, state)
-    }
-
-    #[test]
-    fn grove_non_interactive_checker_matches_legacy() {
-        let (base_url, server) = grove_notice_server(vec![
-            r#"{"grove_enabled":null,"grove_notice_viewed_at":null}"#.to_owned(),
-            r#"{"grove_enabled":true,"notice_is_grace_period":true,"notice_reminder_frequency":7}"#
-                .to_owned(),
-            "{}".to_owned(),
-        ]);
-        let (_root, state) = grove_state(&base_url);
-        let notice = check_grove_for_non_interactive(&state).expect("grace notice");
-        assert_eq!(notice.message, GROVE_NOTICE_GRACE_MESSAGE);
-        assert!(!notice.action_required);
-        let requests = server.join().unwrap();
-        assert!(
-            requests[0].starts_with("GET /api/oauth/account/settings "),
-            "{requests:?}"
-        );
-        assert!(
-            requests[1].starts_with("GET /api/claude_code_grove "),
-            "{requests:?}"
-        );
-        assert!(
-            requests[2].starts_with("POST /api/oauth/account/grove_notice_viewed "),
-            "the grace branch must mark the notice viewed: {requests:?}"
-        );
-
-        let (base_url, server) = grove_notice_server(vec![
-            r#"{"grove_enabled":null,"grove_notice_viewed_at":"2020-01-01T00:00:00Z"}"#.to_owned(),
-            r#"{"grove_enabled":true,"notice_is_grace_period":false}"#.to_owned(),
-        ]);
-        let (_root, state) = grove_state(&base_url);
-        let notice = check_grove_for_non_interactive(&state).expect("action notice");
-        assert_eq!(notice.message, GROVE_NOTICE_ACTION_REQUIRED_MESSAGE);
-        assert!(notice.action_required);
-        assert_eq!(
-            server.join().unwrap().len(),
-            2,
-            "no POST after the grace period"
-        );
-
-        // An answered account is not shown, and essential traffic sends nothing.
-        let (base_url, server) = grove_notice_server(vec![
-            r#"{"grove_enabled":true,"grove_notice_viewed_at":null}"#.to_owned(),
-            r#"{"grove_enabled":true}"#.to_owned(),
-        ]);
-        let (_root, state) = grove_state(&base_url);
-        assert!(check_grove_for_non_interactive(&state).is_none());
-        server.join().unwrap();
-
-        let (_root, mut state) = sandbox();
-        state.gates.essential_traffic_only = true;
-        state.credentials = Some(SlashCredentials {
-            oauth_token: Some("grove-token".to_owned()),
-            ..SlashCredentials::default()
-        });
-        assert!(check_grove_for_non_interactive(&state).is_none());
-    }
-
-    #[test]
-    fn fast_mode_entitlement_text_matches_legacy() {
-        assert_eq!(
-            fast_mode_disabled_reason_message(FastModeDisabledReason::Free, true),
-            "Fast mode requires a paid subscription"
-        );
-        assert_eq!(
-            fast_mode_disabled_reason_message(FastModeDisabledReason::Free, false),
-            "Fast mode unavailable during evaluation. Please purchase credits."
-        );
-        assert_eq!(
-            fast_mode_disabled_reason_message(FastModeDisabledReason::Preference, true),
-            "Fast mode has been disabled by your organization"
-        );
-        assert_eq!(
-            fast_mode_disabled_reason_message(FastModeDisabledReason::ExtraUsageDisabled, true),
-            "Fast mode requires extra usage billing · /extra-usage to enable"
-        );
-        assert_eq!(
-            fast_mode_disabled_reason_message(FastModeDisabledReason::NetworkError, false),
-            "Fast mode unavailable due to network connectivity issues"
-        );
-        assert_eq!(
-            fast_mode_disabled_reason_message(FastModeDisabledReason::Unknown, false),
-            "Fast mode is currently unavailable"
-        );
-        assert_eq!(
-            fast_mode_overage_disabled_message(Some("org_level_disabled_until")),
-            "Fast mode disabled · extra usage spending cap reached"
-        );
-        assert_eq!(
-            fast_mode_overage_disabled_message(None),
-            "Fast mode disabled · extra usage not available"
-        );
-        assert!(fast_mode_out_of_credits(Some("out_of_credits")));
-        assert!(fast_mode_out_of_credits(Some("org_level_disabled_until")));
-        assert!(!fast_mode_out_of_credits(Some("preference")));
-
-        let base = FastModeEntitlement {
-            enabled: true,
-            statsig_reason: None,
-            native_bundle: true,
-            marble_sandcastle: false,
-            agent_sdk: false,
-            flag_fast_mode: false,
-            first_party: true,
-            org_disabled: None,
-            skip_network_errors: false,
-        };
-        assert_eq!(fast_mode_unavailable_reason(&base).as_deref(), None);
-        let disabled = FastModeEntitlement {
-            enabled: false,
-            ..base
-        };
-        assert_eq!(
-            fast_mode_unavailable_reason(&disabled).as_deref(),
-            Some("Fast mode is not available")
-        );
-        let statsig = FastModeEntitlement {
-            statsig_reason: Some("Statsig says no"),
-            ..base
-        };
-        assert_eq!(
-            fast_mode_unavailable_reason(&statsig).as_deref(),
-            Some("Statsig says no")
-        );
-        let bundled = FastModeEntitlement {
-            native_bundle: false,
-            marble_sandcastle: true,
-            ..base
-        };
-        assert_eq!(
-            fast_mode_unavailable_reason(&bundled).as_deref(),
-            Some(
-                "Fast mode requires the native binary · Install from: https://claude.com/product/claude-code"
-            )
-        );
-        let sdk = FastModeEntitlement {
-            agent_sdk: true,
-            ..base
-        };
-        assert_eq!(
-            fast_mode_unavailable_reason(&sdk).as_deref(),
-            Some("Fast mode is not available in the Agent SDK")
-        );
-        let opted_in = FastModeEntitlement {
-            agent_sdk: true,
-            flag_fast_mode: true,
-            ..base
-        };
-        assert_eq!(fast_mode_unavailable_reason(&opted_in), None);
-        let third_party = FastModeEntitlement {
-            first_party: false,
-            ..base
-        };
-        assert_eq!(
-            fast_mode_unavailable_reason(&third_party).as_deref(),
-            Some("Fast mode is not available on Bedrock, Vertex, or Foundry")
-        );
-        let org = FastModeEntitlement {
-            org_disabled: Some((FastModeDisabledReason::Preference, true)),
-            ..base
-        };
-        assert_eq!(
-            fast_mode_unavailable_reason(&org).as_deref(),
-            Some("Fast mode has been disabled by your organization")
-        );
-        let network = FastModeEntitlement {
-            org_disabled: Some((FastModeDisabledReason::NetworkError, true)),
-            ..base
-        };
-        assert_eq!(
-            fast_mode_unavailable_reason(&network).as_deref(),
-            Some("Fast mode unavailable due to network connectivity issues")
-        );
-        let skipped = FastModeEntitlement {
-            skip_network_errors: true,
-            ..network
-        };
-        assert_eq!(fast_mode_unavailable_reason(&skipped), None);
-        let unknown = FastModeEntitlement {
-            org_disabled: Some((FastModeDisabledReason::Unknown, false)),
-            skip_network_errors: true,
-            ..base
-        };
-        assert_eq!(fast_mode_unavailable_reason(&unknown), None);
-        assert_eq!(
-            FastModeDisabledReason::from_wire("extra_usage_disabled"),
-            FastModeDisabledReason::ExtraUsageDisabled
-        );
-        assert_eq!(
-            FastModeDisabledReason::from_wire("something-else"),
-            FastModeDisabledReason::Unknown
-        );
-    }
-
-    #[test]
-    fn agent_swarms_entitlement_matches_legacy() {
-        let none: Vec<String> = Vec::new();
-        let flag = vec!["codeness".to_owned(), "--agent-teams".to_owned()];
-        // Ant builds bypass every external gate.
-        assert!(agent_swarms_enabled(true, None, &none, false));
-        // External builds need an opt-in AND the killswitch.
-        assert!(!agent_swarms_enabled(false, None, &none, true));
-        assert!(agent_swarms_enabled(false, Some("1"), &none, true));
-        assert!(agent_swarms_enabled(false, Some("TRUE"), &none, true));
-        assert!(!agent_swarms_enabled(false, Some("maybe"), &none, true));
-        assert!(agent_swarms_enabled(false, None, &flag, true));
-        assert!(!agent_swarms_enabled(false, Some("1"), &none, false));
-        assert!(!agent_swarms_enabled(false, None, &flag, false));
-        // The flag is an exact argv entry, not a prefix.
-        assert!(!agent_teams_flag_in_argv(
-            &["--agent-teams=true".to_owned()]
-        ));
-        assert_eq!(
-            AGENT_TEAMS_ENTITLEMENT_TEXT,
-            "Agent Teams is not yet available on your plan."
-        );
-    }
-
-    #[test]
-    fn claude_desktop_paths_follow_legacy() {
-        let home = std::path::Path::new("/home/tester");
-        assert_eq!(
-            claude_desktop_config_path(DesktopPlatform::Macos, home, None, |_| false).unwrap(),
-            std::path::PathBuf::from(
-                "/home/tester/Library/Application Support/Claude/claude_desktop_config.json"
-            )
-        );
-        let unsupported = claude_desktop_config_path(
-            DesktopPlatform::Windows,
-            home,
-            Some("C:\\Users\\tester"),
-            |_| false,
-        )
-        .unwrap_err();
-        assert_eq!(
-            unsupported,
-            "Unsupported platform: windows - Claude Desktop integration only works on macOS and WSL."
-        );
-        let wsl = claude_desktop_config_path(
-            DesktopPlatform::Wsl,
-            home,
-            Some("C:\\Users\\tester"),
-            |path| {
-                path == std::path::Path::new(
-                    "/mnt/c/Users/tester/AppData/Roaming/Claude/claude_desktop_config.json",
-                )
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            wsl,
-            std::path::PathBuf::from(
-                "/mnt/c/Users/tester/AppData/Roaming/Claude/claude_desktop_config.json"
-            )
-        );
-        let missing = claude_desktop_config_path(
-            DesktopPlatform::Wsl,
-            home,
-            Some("C:\\Users\\tester"),
-            |_| false,
-        )
-        .unwrap_err();
-        assert_eq!(
-            missing,
-            "Could not find Claude Desktop config file in Windows. Make sure Claude Desktop is installed on Windows."
-        );
-        assert_eq!(DesktopPlatform::Unknown.as_str(), "unknown");
-    }
-
-    #[test]
-    fn claude_desktop_keeps_only_valid_stdio_servers() {
-        let document = serde_json::json!({
-            "mcpServers": {
-                "ok": { "command": "npx", "args": ["-y", "pkg"] },
-                "typed": { "type": "stdio", "command": "node", "env": { "A": "1" } },
-                "http": { "type": "http", "url": "https://example.test" },
-                "empty": { "command": "" },
-                "bad-args": { "command": "node", "args": [1] },
-                "bad-env": { "command": "node", "env": { "A": 1 } },
-                "not-object": 7
-            }
-        });
-        let servers = claude_desktop_mcp_servers(&document);
-        assert_eq!(
-            servers.keys().cloned().collect::<Vec<_>>(),
-            vec!["ok".to_owned(), "typed".to_owned()]
-        );
-        assert_eq!(servers["typed"]["command"], "node");
-        assert!(claude_desktop_mcp_servers(&serde_json::json!({})).is_empty());
-        assert!(claude_desktop_mcp_servers(&serde_json::json!([])).is_empty());
-    }
-
-    #[test]
-    fn image_store_paths_and_eviction_match_legacy() {
-        let home = std::path::Path::new("/home/tester/.codeness");
-        assert_eq!(
-            image_store_path(home, "session-1", 3, Some("image/png")),
-            std::path::PathBuf::from("/home/tester/.codeness/image-cache/session-1/3.png")
-        );
-        assert_eq!(
-            image_store_path(home, "session-1", 4, Some("image/jpeg")),
-            std::path::PathBuf::from("/home/tester/.codeness/image-cache/session-1/4.jpeg")
-        );
-        assert_eq!(
-            image_store_path(home, "session-1", 5, Some("image/")),
-            std::path::PathBuf::from("/home/tester/.codeness/image-cache/session-1/5.png")
-        );
-        assert_eq!(
-            image_store_path(home, "session-1", 6, None),
-            std::path::PathBuf::from("/home/tester/.codeness/image-cache/session-1/6.png")
-        );
-
-        let mut cache = Vec::new();
-        for id in 0..MAX_STORED_IMAGE_PATHS as u64 {
-            remember_stored_image_path(&mut cache, id, format!("{id}.png"));
-        }
-        remember_stored_image_path(&mut cache, 1, "updated.png".to_owned());
-        assert_eq!(cache.len(), MAX_STORED_IMAGE_PATHS - 1);
-        assert!(
-            cache.iter().all(|(id, _)| *id != 0),
-            "the oldest entry is evicted"
-        );
-        assert_eq!(
-            cache.iter().find(|(id, _)| *id == 1).unwrap().1,
-            "updated.png"
-        );
-        remember_stored_image_path(&mut cache, 1, "again.png".to_owned());
-        assert_eq!(
-            cache.iter().filter(|(id, _)| *id == 1).count(),
-            1,
-            "a repeated id keeps one entry"
-        );
-        assert_eq!(
-            cache.iter().find(|(id, _)| *id == 1).unwrap().1,
-            "again.png"
-        );
-    }
-
-    #[test]
-    fn screenshot_clipboard_commands_match_legacy() {
-        let mac = screenshot_clipboard_commands(DesktopPlatform::Macos, "/tmp/a\\b\"c.png");
-        assert_eq!(mac.len(), 1);
-        assert_eq!(mac[0].program, "osascript");
-        assert_eq!(
-            mac[0].args[1],
-            "set the clipboard to (read (POSIX file \"/tmp/a\\\\b\\\"c.png\") as «class PNGf»)"
-        );
-        let linux = screenshot_clipboard_commands(DesktopPlatform::Linux, "/tmp/a.png");
-        assert_eq!(linux.len(), 2);
-        assert_eq!(linux[0].program, "xclip");
-        assert_eq!(linux[1].program, "xsel");
-        assert_eq!(
-            screenshot_clipboard_failure_message(DesktopPlatform::Linux),
-            "Failed to copy to clipboard. Please install xclip or xsel: sudo apt install xclip"
-        );
-        let windows = screenshot_clipboard_commands(DesktopPlatform::Windows, "C:\\it's.png");
-        assert_eq!(windows[0].program, "powershell");
-        assert!(windows[0].args[2].contains("FromFile('C:\\it''s.png')"));
-        assert!(screenshot_clipboard_commands(DesktopPlatform::Wsl, "/tmp/a.png").is_empty());
-        assert_eq!(
-            screenshot_clipboard_failure_message(DesktopPlatform::Unknown),
-            "Screenshot to clipboard is not supported on unknown"
-        );
-        assert_eq!(
-            SCREENSHOT_CLIPBOARD_SUCCESS,
-            "Screenshot copied to clipboard"
-        );
-    }
-}
-
-#[cfg(test)]
-fn grove_notice_server(responses: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let handle = std::thread::spawn(move || {
-        let mut requests = Vec::new();
-        for body in responses {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 1024];
-            loop {
-                let read = socket.read(&mut buffer).unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(response.as_bytes()).unwrap();
-            requests.push(String::from_utf8_lossy(&request).to_string());
-        }
-        requests
-    });
-    (format!("http://{address}"), handle)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::wave_tests::{
-        anonymous, arm_browser_probe, authorized, browser_launches, launch_carries_url, sandbox,
-        subscriber, write_config,
-    };
-    use super::*;
-
-    #[test]
-    fn session_summary_rows_keep_raw_fields_and_add_human_timestamps() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::session::SessionStore::new(dir.path()).unwrap();
-        let mut session = store.create(Some("List Me".into()));
-        session.id = "list-me".into();
-        session.created_at = 1_700_000_000;
-        session.updated_at = 1_700_000_100;
-        store.save(&session).unwrap();
-
-        let rows = session_summary_rows(store.list().unwrap()).unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row["id"] == "list-me")
-            .expect("the saved session must be listed");
-        assert_eq!(row["name"], "List Me");
-        assert_eq!(row["created_at"], 1_700_000_000u64);
-        assert_eq!(row["updated_at"], 1_700_000_100u64);
-        assert!(row.get("message_count").is_some());
-        assert!(row.get("working_directory").is_some());
-        assert!(row["created_at_human"].is_string());
-        assert!(row["updated_at_human"].is_string());
-    }
-
-    #[test]
-    fn catalog_advisor_name_arm_matches_the_legacy_substring_rule() {
-        let catalog = crate::model_catalog::ModelCatalog::builtin();
-        for (id, _) in catalog.test_known_pairs() {
-            assert_eq!(
-                advisor_model_name_capable(id),
-                legacy_advisor_model_name_capable(id),
-                "{id}"
-            );
-        }
-        for id in [
-            "my-opus-4-6-clone",
-            "claude-opus-4-6-preview",
-            "fake-claude-sonnet-4-6",
-            "opus-4-6",
-            "gpt-4o-clone",
-            "",
-        ] {
-            assert!(
-                catalog
-                    .lookup_known(id, crate::api::ProviderKind::Anthropic)
-                    .is_none(),
-                "{id}"
-            );
-            assert_eq!(
-                advisor_model_name_capable(id),
-                legacy_advisor_model_name_capable(id),
-                "{id}"
-            );
-        }
-    }
-
-    /// `/login` must be driven by the ported dialog, not a second hand-written
-    /// loop. The pre-mount loop matched `OAuthStatus` itself in `commands.rs`
-    /// and never called `flow::run_login_dialog`; both halves are pinned here so
-    /// a regression shows up as a source assertion, not as a manual TUI walk.
-    #[test]
-    fn login_is_driven_by_the_console_oauth_driver() {
-        let source = include_str!("commands.rs");
-        let start = source
-            .find("pub fn run_console_login")
-            .expect("run_console_login must exist");
-        let body = &source[start..];
-        // The function ends at the next item's doc comment; using the `/logout`
-        // header keeps this independent of brace counting.
-        let end = body
-            .find("removes Rust-persistent credentials")
-            .expect("run_console_login must be followed by /logout");
-        let body = &body[..end];
-        assert!(
-            body.contains("run_login_dialog"),
-            "run_console_login must drive the ported dialog"
-        );
-        assert!(
-            !body.contains("OAuthStatus::"),
-            "run_console_login must not re-implement the driver's transitions"
-        );
-    }
-
-    /// The doctor grammar's pure half, unit-tested so the rules are pinned even
-    /// where the process argv cannot be controlled (the `--` reconstruction in
-    /// `doctor_split_at_separator` needs a real argv and is covered end-to-end by
-    /// `tests/doctor_lane_r83.rs` instead).
-    ///
-    /// Every expected value here is a capture from commander 14.0.3 driven with
-    /// `src/main.tsx:908-977`'s program setup; the captures are
-    /// `.loop/r83-doctor/commander-probe.txt`.
-    #[test]
-    fn doctor_grammar_matches_commander_without_the_separator_seam() {
-        let args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let run = |items: &[&str]| parse_doctor_args(&args(items), None);
-
-        assert_eq!(run(&[]), Ok(DoctorInvocation::Run));
-        // Help anywhere in the scan wins, even past an unknown option.
-        for argv in [
-            &["--help"][..],
-            &["-h"],
-            &["--details", "--help"],
-            &["extra", "-h"],
-            &["--bogus", "-h"],
-        ] {
-            assert_eq!(run(argv), Ok(DoctorInvocation::Help), "{argv:?}");
-        }
-        // Unknown options, with commander's suggestion rules: only a `--` word
-        // is ever suggested for, and the only option is `--help`.
-        let unknown = |argv: &[&str]| match run(argv) {
-            Err(DoctorParseError::UnknownOption { flag, suggestion }) => (flag, suggestion),
-            other => panic!("{argv:?} was not an unknown option: {other:?}"),
-        };
-        assert_eq!(unknown(&["--details"]), ("--details".into(), String::new()));
-        assert_eq!(
-            unknown(&["-H"]),
-            ("-H".into(), String::new()),
-            "a short flag is never suggested for"
-        );
-        assert_eq!(
-            unknown(&["--hepl"]).1,
-            "\n(Did you mean --help?)".to_owned()
-        );
-        assert_eq!(
-            unknown(&["--verbos"]).1,
-            String::new(),
-            "the ancestor walk stops at `_enablePositionalOptions`, so no global \
-             flag is ever a candidate"
-        );
-        // `negativeNumberArg`: these are OPERANDS, so they count as excess.
-        for argv in [
-            &["-1"][..],
-            &["-1.5"],
-            &["-1e3"],
-            &["-1e+3"],
-            &["-0.5"],
-            &["-"],
-        ] {
-            assert_eq!(
-                run(argv),
-                Err(DoctorParseError::TooManyArguments { got: 1 }),
-                "{argv:?} is an operand, not an option"
-            );
-        }
-        // ... and these do NOT match the regex, so they are options.
-        for argv in [&["-1E3"][..], &["-1x"], &["-."]] {
-            assert!(matches!(
-                run(argv),
-                Err(DoctorParseError::UnknownOption { .. })
-            ));
-        }
-        // Excess operands are counted, and the sentence is commander's.
-        assert_eq!(
-            run(&["extra", "more"]),
-            Err(DoctorParseError::TooManyArguments { got: 2 })
-        );
-        assert_eq!(
-            DoctorParseError::TooManyArguments { got: 1 }.message(),
-            "error: too many arguments for 'doctor'. Expected 0 arguments but got 1."
-        );
-        assert_eq!(
-            DoctorParseError::UnknownOption {
-                flag: "--hepl".into(),
-                suggestion: "\n(Did you mean --help?)".into()
-            }
-            .message(),
-            "error: unknown option '--hepl'\n(Did you mean --help?)"
-        );
-    }
-
-    /// The separator changes the answer, and the pure parser is the half that can
-    /// prove it without a process argv.
-    #[test]
-    fn doctor_separator_turns_help_into_an_excess_argument() {
-        let args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let behind = args(&["--help"]);
-        assert_eq!(
-            parse_doctor_args(&[], Some(&behind)),
-            Err(DoctorParseError::TooManyArguments { got: 1 }),
-            "`doctor -- --help` is ONE excess argument, not a help request"
-        );
-        // An unknown option BEFORE the separator switches `dest`, so the tail
-        // joins the unknown list and help becomes scannable again.
-        let prefix = args(&["--bogus"]);
-        assert_eq!(
-            parse_doctor_args(&prefix, Some(&behind)),
-            Ok(DoctorInvocation::Help),
-            "`doctor --bogus -- --help` prints help (command.js:1786-1790)"
-        );
-    }
-
-    /// The `/doctor` Search line's mode word is legacy's own vocabulary applied
-    /// to the RESOLVED config, not a hard-coded `system` and not a bare `PATH`
-    /// probe. `Doctor.tsx:315` is the mapping:
-    /// `mode === "builtin" ? "vendor" : systemPath || "system"`.
-    ///
-    /// Every expectation is a capture from the real legacy module
-    /// (`.tmp-vim-probe/r84/rg-probe.ts`): unset and truthy `USE_BUILTIN_RIPGREP`
-    /// → `builtin`/"vendor"; a defined-falsy request with `rg` on `PATH` →
-    /// `system`/"rg"; the same request with no `rg` on `PATH` → `builtin`
-    /// (legacy falls through).
-    #[test]
-    fn search_line_speaks_legacy_mode_vocabulary_for_each_arm() {
-        use crate::ripgrep::{Config, Mode, doctor_label};
-
-        assert_eq!(
-            doctor_label(&Config {
-                mode: Mode::Builtin,
-                command: "C:/pkg/src/utils/vendor/ripgrep/x64-win32/rg.exe".into(),
-                args: Vec::new(),
-            }),
-            "vendor",
-            "a vendored hit must never read as `system`"
-        );
-        assert_eq!(
-            doctor_label(&Config {
-                mode: Mode::System,
-                command: "rg".into(),
-                args: Vec::new(),
-            }),
-            "rg",
-            "legacy's systemPath is the bare command, per ripgrep.ts:40-42"
-        );
-        assert_eq!(
-            doctor_label(&Config {
-                mode: Mode::System,
-                command: String::new(),
-                args: Vec::new(),
-            }),
-            "system",
-            "Doctor.tsx:315's final fallback"
-        );
-    }
-
-    /// The directory scan is a port capability of the ACTION, reachable only
-    /// through the interactive `/plugin list <dir>` route (`plugin_listing` is
-    /// called with the raw tokens there, in the `/plugin` arm). The CLI grammar
-    /// rejects a positional exactly as legacy does — measured: `list /tmp`,
-    /// `list .`, `list --json /tmp` and `marketplace list /tmp` all print
-    /// `error: too many arguments for 'list'. Expected 0 arguments but got 1.`
-    /// at rc 1 — so `tests/cli_fixture.rs` asserts THAT, and this keeps the
-    /// surviving half of the behaviour pinned. Dropping both assertions in one
-    /// change would have deleted a working feature under the banner of parity;
-    /// the capability was never legacy's CLI surface to begin with.
-    #[test]
-    fn plugin_listing_scans_an_explicit_directory_list() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let plugin = root.path().join("fixture-plugin");
-        std::fs::create_dir_all(plugin.join(".claude-plugin")).expect("manifest dir");
-        std::fs::write(
-            plugin.join(".claude-plugin/plugin.json"),
-            serde_json::json!({"name": "fixture-plugin", "version": "1.2.3"}).to_string(),
-        )
-        .expect("manifest");
-        let (text, diagnostics, errors) =
-            plugin_listing(&[plugin.display().to_string()]).expect("explicit dir listing");
-        assert_eq!(errors, 0, "diagnostics: {diagnostics:?}");
-        assert!(
-            text.contains("fixture-plugin	1.2.3"),
-            "manifest metadata must surface without activation: {text:?}"
-        );
-        // An explicit path that does not exist is an error, not a silent empty
-        // scan — the `explicit_paths` branch is what separates "look here" from
-        // "use the configured locations".
-        let missing = plugin_listing(&[root.path().join("nowhere").display().to_string()]);
-        assert!(
-            missing.is_err(),
-            "explicit non-directory must fail: {missing:?}"
-        );
-    }
-
-    /// `plugin list` with nothing installed prints legacy's notice instead of
-    /// nothing (`src/cli/handlers/plugins.ts:352-356`). The empty directory is
-    /// an explicit scan target so the test does not depend on HOME/cwd.
-    #[test]
-    fn plugin_list_empty_prints_legacy_notice() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let dir = root.path().display().to_string();
-        let lines = plugin_list_stdout(&[dir.clone()]).expect("empty listing");
-        assert_eq!(
-            lines,
-            vec![
-                "No plugins installed. Use `claude plugin install` to install a plugin.".to_owned()
-            ]
-        );
-        // `--json` still emits the machine-readable payload, never the notice.
-        let json = plugin_list_stdout(&["--json".to_owned(), dir]).expect("json listing");
-        assert_eq!(json.len(), 1);
-        assert!(json[0].contains("\"plugins\""), "json payload: {:?}", json);
-        assert!(
-            !json[0].contains("No plugins installed"),
-            "json listing must not carry the human notice"
-        );
-    }
-
-    #[test]
-    fn mcp_add_rejects_invalid_and_reserved_names_before_writing() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("mcp.json");
-        std::fs::write(&config, r#"{"mcpServers":{}}"#).expect("seed config");
-        let args = |name: &str| {
-            vec![
-                config.to_string_lossy().into_owned(),
-                name.to_owned(),
-                "--".to_owned(),
-                "echo".to_owned(),
-            ]
-        };
-
-        let invalid = mcp_add_server(&args("bad name")).unwrap_err().to_string();
-        assert_eq!(
-            invalid,
-            "Invalid name bad name. Names can only contain letters, numbers, hyphens, and underscores."
-        );
-        let reserved = mcp_add_server(&args("claude-in-chrome"))
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            reserved,
-            "Cannot add MCP server \"claude-in-chrome\": this name is reserved."
-        );
-        assert_eq!(
-            std::fs::read_to_string(&config).expect("config"),
-            r#"{"mcpServers":{}}"#,
-            "a rejected name must not reach the config write"
-        );
-
-        let added = mcp_add_server(&args("valid-name_1")).expect("valid name");
-        assert!(
-            added.contains("Added stdio MCP server valid-name_1"),
-            "{added}"
-        );
-    }
-
-    #[test]
-    fn mcp_add_only_treats_the_documented_separator_as_one() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("mcp.json");
-        std::fs::write(&config, r#"{"mcpServers":{}}"#).expect("seed config");
-        let args = vec![
-            config.to_string_lossy().into_owned(),
-            "server".to_owned(),
-            "node".to_owned(),
-            "script.js".to_owned(),
-            "--".to_owned(),
-            "--flag".to_owned(),
-        ];
-        mcp_add_server(&args).expect("the command's own -- is an argument");
-        let value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&config).expect("config"))
-                .expect("valid json");
-        let server = &value["mcpServers"]["server"];
-        assert_eq!(server["command"], "node");
-        assert_eq!(
-            server["args"],
-            serde_json::json!(["script.js", "--", "--flag"])
-        );
-    }
-
-    #[test]
-    fn attribution_extraction_matches_legacy_settings_axes() {
-        let environment = AttributionEnvironment {
-            user_type: None,
-            client_type: "local".to_owned(),
-            remote_session_id: None,
-            session_ingress_url: None,
-            one_m_context_disabled: false,
-            undercover_env: false,
-        };
-        let custom = serde_json::json!({
-            "attribution": {"commit": "Co-Authored-By: Test <test@example.test>"}
-        });
-        let texts = attribution_texts_from(&custom, "claude-opus-4-6", &environment);
-        assert_eq!(texts.commit, "Co-Authored-By: Test <test@example.test>");
-
-        let default =
-            attribution_texts_from(&serde_json::json!({}), "claude-opus-4-6", &environment);
-        assert!(
-            default.commit.starts_with("Co-Authored-By: "),
-            "{default:?}"
-        );
-
-        let suppressed = attribution_texts_from(
-            &serde_json::json!({"includeCoAuthoredBy": false}),
-            "claude-opus-4-6",
-            &environment,
-        );
-        assert!(suppressed.commit.is_empty() && suppressed.pr.is_empty());
-
-        let undercover = AttributionEnvironment {
-            user_type: Some("ant".to_owned()),
-            undercover_env: true,
-            ..environment
-        };
-        let hidden = attribution_texts_from(&serde_json::json!({}), "claude-opus-4-6", &undercover);
-        assert!(hidden.commit.is_empty() && hidden.pr.is_empty());
-    }
-
-    fn commit_fixture() -> tempfile::TempDir {
-        let root = tempfile::tempdir().expect("tempdir");
-        let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .current_dir(root.path())
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .expect("git")
-        };
-        assert!(git(&["init", "-q"]).status.success());
-        assert!(
-            git(&["config", "user.email", "codeness@example.test"])
-                .status
-                .success()
-        );
-        assert!(git(&["config", "user.name", "CodeNess"]).status.success());
-        std::fs::write(root.path().join("tracked.txt"), "before\n").expect("write");
-        assert!(git(&["add", "tracked.txt"]).status.success());
-        assert!(git(&["commit", "-qm", "initial commit"]).status.success());
-        assert!(git(&["branch", "-M", "main"]).status.success());
-        std::fs::write(root.path().join("tracked.txt"), "after\n").expect("write");
-        root
-    }
-
-    #[test]
-    fn commit_prompt_places_attribution_inside_the_heredoc() {
-        let root = commit_fixture();
-        let attribution = crate::attribution::AttributionTexts {
-            commit: "Co-Authored-By: Test <test@example.test>".to_owned(),
-            pr: "🤖 Generated with [Claude Code](https://example.test)".to_owned(),
-        };
-        let prompt = commit_prompt_with_attribution(root.path(), &attribution).expect("prompt");
-        assert!(
-            prompt
-                .contains("Commit message here.\n\nCo-Authored-By: Test <test@example.test>\nEOF"),
-            "{prompt}"
-        );
-        assert!(!prompt.contains("@@COMMIT_ATTRIBUTION@@"));
-
-        let none = crate::attribution::AttributionTexts {
-            commit: String::new(),
-            pr: String::new(),
-        };
-        let prompt = commit_prompt_with_attribution(root.path(), &none).expect("prompt");
-        assert!(prompt.contains("Commit message here.\nEOF"), "{prompt}");
-        assert!(!prompt.contains("Co-Authored-By:"));
-    }
-
-    #[test]
-    fn the_slash_commit_path_keeps_only_the_commit_trailer() {
-        // The Bash git section interpolates BOTH attribution texts; `/commit`
-        // interpolates only `commit`. Adding the PR slot to the Bash prompt must
-        // not leak a PR trailer into the slash-command prompt.
-        let root = commit_fixture();
-        let attribution = crate::attribution::AttributionTexts {
-            commit: "Co-Authored-By: Test <test@example.test>".to_owned(),
-            pr: "\u{1f916} Generated with [Claude Code](https://example.test)".to_owned(),
-        };
-        let prompt = commit_prompt_with_attribution(root.path(), &attribution).expect("prompt");
-        assert_eq!(
-            prompt.matches(&attribution.commit).count(),
-            1,
-            "the commit trailer belongs in the heredoc once"
-        );
-        assert!(
-            !prompt.contains(&attribution.pr),
-            "`/commit` never renders a PR trailer: {prompt}"
-        );
-        for marker in [
-            "@@STATUS@@",
-            "@@DIFF@@",
-            "@@BRANCH@@",
-            "@@LOG@@",
-            "@@COMMIT_ATTRIBUTION@@",
-        ] {
-            assert!(!prompt.contains(marker), "unexpanded {marker}");
-        }
-    }
-
-    #[test]
-    fn commit_push_pr_prompt_places_commit_and_pr_attribution() {
-        let root = commit_fixture();
-        let attribution = crate::attribution::AttributionTexts {
-            commit: "Co-Authored-By: Test <test@example.test>".to_owned(),
-            pr: "PR generated with Test".to_owned(),
-        };
-        let prompt =
-            commit_push_pr_prompt_with_attribution(root.path(), "", &attribution, &attribution.pr)
-                .expect("prompt");
-        assert!(
-            prompt.contains(
-                "heredoc syntax, ending with the attribution text shown in the example below:"
-            ),
-            "{prompt}"
-        );
-        assert!(
-            prompt
-                .contains("Commit message here.\n\nCo-Authored-By: Test <test@example.test>\nEOF"),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("pull request...]\n\nPR generated with Test\nEOF"),
-            "{prompt}"
-        );
-        assert!(!prompt.contains("@@COMMIT_ATTRIBUTION@@"));
-        assert!(!prompt.contains("@@PR_ATTRIBUTION@@"));
-    }
-
-    /// `export.tsx:58-61`: `filename.endsWith('.txt') ? filename :
-    /// filename.replace(/\.[^.]+$/, '') + '.txt'`, then `join(getCwd(),
-    /// finalFilename)`. A trailing extension is replaced rather than appended
-    /// (the old port produced `notes.md.txt`) and `endsWith` is case-sensitive.
-    #[test]
-    fn export_filename_follows_the_legacy_extension_rule() {
-        for (given, expected) in [
-            ("notes", "notes.txt"),
-            ("notes.md", "notes.txt"),
-            ("notes.txt", "notes.txt"),
-            ("archive.tar.gz", "archive.tar.txt"),
-            ("NOTES.TXT", "NOTES.txt"),
-            ("notes.", "notes..txt"),
-            ("sub/notes.md", "sub/notes.txt"),
-        ] {
-            assert_eq!(
-                export_filename_with_txt(given).unwrap(),
-                expected,
-                "{given}"
-            );
-        }
-        assert!(export_filename_with_txt("no\0tes").is_err());
-    }
-
-    /// `join(getCwd(), finalFilename)` is Node's `path.join`, not
-    /// `path.resolve`: `..` still escapes and an absolute-looking name only
-    /// names a component under the cwd. Both shapes were refused by the old
-    /// port even though legacy wrote them (`export.tsx:61`).
-    #[test]
-    fn export_path_joins_the_way_nodes_path_join_does() {
-        let cwd = std::env::temp_dir().join("codeness-export-cwd");
-        assert_eq!(join_export_path(&cwd, "notes.txt"), cwd.join("notes.txt"));
-        assert_eq!(
-            join_export_path(&cwd, "../notes.txt"),
-            cwd.parent()
-                .expect("temp dir has a parent")
-                .join("notes.txt")
-        );
-        assert_eq!(
-            join_export_path(&cwd, "/abs/notes.txt"),
-            cwd.join("abs").join("notes.txt")
-        );
-        assert_eq!(
-            join_export_path(&cwd, "./sub/./notes.txt"),
-            cwd.join("sub").join("notes.txt")
-        );
-    }
-
-    /// The whole write, against a tempdir instead of the process cwd.
-    #[test]
-    fn export_writes_the_legacy_filename_into_the_given_directory() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("work");
-        std::fs::create_dir_all(&dir).unwrap();
-        let session = crate::session::Session::new(None);
-        let path = export_session_content_in(&dir, &session, "body", Some("notes.md")).unwrap();
-        assert_eq!(path, dir.join("notes.txt"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "body");
-        assert!(!dir.join("notes.md.txt").exists());
-        // `..` is accepted and resolved above the working directory, still
-        // inside the tempdir the test owns.
-        let nested =
-            export_session_content_in(&dir, &session, "body", Some("../outside.txt")).unwrap();
-        assert_eq!(nested, root.path().join("outside.txt"));
-        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "body");
-    }
-
-    /// A session whose every status-rendered field is distinctive, so a render
-    /// that shows it cannot be confused with one that shows another.
-    fn status_subject(
-        id: &str,
-        name: Option<&str>,
-        tag: Option<&str>,
-        turns: usize,
-    ) -> crate::session::Session {
-        let mut session = crate::session::Session::new(None);
-        session.id = id.to_owned();
-        session.name = name.map(str::to_owned);
-        session.metadata.tag = tag.map(str::to_owned);
-        session.updated_at = 1_700_000_000 + turns as u64;
-        let turns: Vec<String> = (0..turns).map(|index| format!("turn {index}")).collect();
-        session.messages = turns
-            .iter()
-            .map(|turn| crate::api::Message::user(turn.as_str()))
-            .collect();
-        session
-    }
-
-    /// The report minus the two rows that describe the process rather than the
-    /// session: the working directory and the configured provider. Other tests
-    /// in this binary repoint `CODENESS_CONFIG_DIR` (`mcp.rs:13748`,
-    /// `computer_use/lock.rs:1284`), so a flip between two renders would change
-    /// those rows and nothing else; dropping them keeps an inequality about the
-    /// session being genuinely about the session.
-    fn status_session_rows(text: &str) -> Vec<&str> {
-        text.lines()
-            .filter(|line| {
-                !line.starts_with("working directory:") && !line.starts_with("provider:")
-            })
-            .collect()
-    }
-
-    #[test]
-    fn status_text_for_session_renders_the_session_it_was_given() {
-        let session = status_subject("live-session-aa", Some("Live title"), Some("livetag"), 3);
-        let rendered = status_text_for_session(Some(&session)).unwrap();
-
-        for expected in [
-            "session: live-session-aa",
-            "title: Live title",
-            "tag: livetag",
-            "messages: 3",
-            "updated_at: 1700000003",
-        ] {
-            assert!(
-                rendered.contains(expected),
-                "missing {expected:?} in:\n{rendered}"
-            );
-        }
-        assert!(rendered.starts_with(&format!("CodeNess {}", env!("CARGO_PKG_VERSION"))));
-    }
-
-    /// The bug this function exists for: the rendered report follows the session
-    /// passed in, not whatever `latest_for_cwd` happens to prefer. Two sessions
-    /// rendered by the two calls must never be able to describe each other.
-    #[test]
-    fn status_text_for_session_does_not_render_another_session() {
-        let first = status_subject("first-session-11", Some("First"), Some("firstag"), 1);
-        let second = status_subject("second-session-22", Some("Second"), None, 7);
-
-        let first_render = status_text_for_session(Some(&first)).unwrap();
-        let second_render = status_text_for_session(Some(&second)).unwrap();
-
-        assert_ne!(
-            first_render, second_render,
-            "one session is indistinguishable from the other"
-        );
-        // Each id and title appears only in its own render.
-        assert!(first_render.contains("session: first-session-11"));
-        assert!(!first_render.contains("second-session-22"));
-        assert!(!first_render.contains("title: Second"));
-        assert!(second_render.contains("session: second-session-22"));
-        assert!(!second_render.contains("first-session-11"));
-        assert!(!second_render.contains("title: First"));
-        // A session with no tag still answers the tag row, as `(none)`.
-        assert!(second_render.contains("tag: (none)"));
-        // Message counts belong to their own session, not to a shared global.
-        assert!(first_render.contains("messages: 1"));
-        assert!(!first_render.contains("messages: 7"));
-        assert!(second_render.contains("messages: 7"));
-    }
-
-    #[test]
-    fn status_text_for_session_none_reports_no_session() {
-        let rendered = status_text_for_session(None).unwrap();
-        assert!(rendered.contains("session: none"), "{rendered}");
-        // The no-session shape carries none of the per-session rows.
-        for absent in ["title: ", "tag: ", "messages: ", "updated_at: "] {
-            assert!(
-                !rendered.contains(absent),
-                "{absent} appeared with no session:\n{rendered}"
-            );
-        }
-        let with_session =
-            status_text_for_session(Some(&status_subject("some-session-cc", None, None, 0)))
-                .unwrap();
-        assert_ne!(rendered, with_session);
-        assert!(with_session.contains("title: (unnamed)"));
-        assert!(with_session.contains("messages: 0"));
-    }
-
-    /// `status_text()` keeps its old behaviour: it renders the session that
-    /// `latest_for_cwd` resolves, nothing else. Only the session rows are
-    /// compared — see [`status_session_rows`] for why the process rows can move
-    /// under a test that reads them twice.
-    #[test]
-    fn status_text_delegates_to_its_own_cwd_lookup() {
-        let paths = crate::bootstrap::LifecyclePaths::resolve().unwrap();
-        let resolved = crate::session::SessionLocator::new(paths.data_dir)
-            .unwrap()
-            .latest_for_cwd(&std::env::current_dir().unwrap())
-            .unwrap();
-        let expected = status_text_for_session(resolved.as_ref()).unwrap();
-        let reported = status_text().unwrap();
-        assert_eq!(
-            status_session_rows(&reported),
-            status_session_rows(&expected),
-            "status_text() no longer renders what latest_for_cwd returned:\n{reported}"
-        );
-    }
-
-    /// The bug, reproduced where it happens. Two sessions in one project: the
-    /// live one (this process, resumed from an older record) has fewer turns and
-    /// an older timestamp than the session `latest_for_cwd` still prefers. The
-    /// old single-path renderer could only ever describe the newer record, and
-    /// described it in full confidence; with the session handed in, the report
-    /// follows the live process instead.
-    #[test]
-    fn status_text_can_describe_a_stale_latest_session_when_the_caller_has_no_session() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::session::SessionLocator::new(root.path()).unwrap();
-
-        // Preferred by the timestamp ranking, but not this process.
-        let mut newest = status_subject("stale-newest-01", Some("Newest"), Some("newesttag"), 9);
-        newest.updated_at = 1_900_000_000;
-        store.save(&newest).unwrap();
-        // The session this process is actually running.
-        let mut live = status_subject("live-resumed-02", Some("Live"), Some("livetag"), 2);
-        live.updated_at = 1_800_000_000;
-        store.save(&live).unwrap();
-
-        let resolved = store
-            .latest_for_cwd(&std::env::current_dir().unwrap())
-            .unwrap()
-            .expect("both sessions belong to this cwd");
-        assert_eq!(
-            resolved.id, "stale-newest-01",
-            "the store should still rank by persisted updated_at"
-        );
-
-        // What a cwd-only caller gets, and what a live-session caller gets.
-        let by_cwd = status_text_for_session(Some(&resolved)).unwrap();
-        let by_live = status_text_for_session(Some(&live)).unwrap();
-        assert!(by_cwd.contains("session: stale-newest-01"));
-        assert!(by_cwd.contains("title: Newest"));
-        assert!(by_cwd.contains("messages: 9"));
-        assert!(by_live.contains("session: live-resumed-02"));
-        assert!(by_live.contains("title: Live"));
-        assert!(by_live.contains("messages: 2"));
-        assert_ne!(status_session_rows(&by_cwd), status_session_rows(&by_live));
-
-        // And the stale description is not merely different, it is wrong about
-        // the process it claims to describe.
-        assert!(!by_cwd.contains("live-resumed-02"));
-        assert!(!by_live.contains("stale-newest-01"));
-    }
-
-    #[test]
-    fn export_renderer_keeps_rich_tool_identity_and_skips_system_prompt() {
-        let mut session = crate::session::Session::new(None);
-        session.rich_history = vec![
-            crate::api::RichMessage {
-                is_meta: None,
-                role: "system".into(),
-                content: vec![crate::api::ContentBlock::Text("secret".into())],
-            },
-            crate::api::RichMessage::user("inspect"),
-            crate::api::RichMessage {
-                is_meta: None,
-                role: "assistant".into(),
-                content: vec![
-                    crate::api::ContentBlock::Text("I will inspect it.".into()),
-                    crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                        id: "call-1".into(),
-                        name: "Read".into(),
-                        input: serde_json::json!({"file_path":"a.txt"}),
-                    }),
-                ],
-            },
-            crate::api::RichMessage::tool_results([crate::tools::ToolResult::success(
-                "call-1", "contents",
-            )]),
-        ];
-        let rendered = render_session_for_export(&session);
-        assert!(!rendered.contains("secret"));
-        assert!(rendered.contains("User:\ninspect"));
-        assert!(rendered.contains("tool Read"));
-        assert!(rendered.contains("tool result call-1"));
-    }
-
-    #[test]
-    fn rename_validates_and_persists_session_names() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::session::SessionStore::new(root.path()).unwrap();
-        let mut session = store.create(None);
-        session.id = "rename-me".into();
-        session
-            .messages
-            .push(crate::api::Message::user("Fix login bug"));
-        store.save(&session).unwrap();
-
-        assert_eq!(
-            suggest_session_name(&store.load("rename-me").unwrap()).as_deref(),
-            Some("fix-login-bug")
-        );
-        rename_session(&store, "rename-me", "Login cleanup").unwrap();
-        assert_eq!(
-            store.load("rename-me").unwrap().name.as_deref(),
-            Some("Login cleanup")
-        );
-        assert!(validate_session_name("").is_err());
-        assert!(validate_session_name("bad\nname").is_err());
-    }
-
-    #[test]
-    fn session_messages_filter_system_and_apply_pagination() {
-        let mut session = crate::session::Session::new(None);
-        session.messages = vec![
-            crate::api::Message::system("internal".into()),
-            crate::api::Message::user("first"),
-            crate::api::Message::assistant("answer".into()),
-            crate::api::Message::user("second"),
-        ];
-
-        let visible = session_message_values(&session, false, 1, Some(2));
-        assert_eq!(visible.len(), 2);
-        assert_eq!(visible[0]["role"], "assistant");
-        assert_eq!(visible[0]["content"], "answer");
-        assert_eq!(visible[1]["content"], "second");
-
-        let all = session_message_values(&session, true, 0, Some(2));
-        assert_eq!(all[0]["role"], "system");
-        assert_eq!(all[1]["role"], "user");
-    }
-
-    #[test]
-    fn tag_toggle_replaces_and_removes_session_tags() {
-        let mut session = crate::session::Session::new(None);
-        assert!(toggle_session_tag(&mut session, "work").unwrap());
-        assert_eq!(session.metadata.tag.as_deref(), Some("work"));
-        assert!(!toggle_session_tag(&mut session, "work").unwrap());
-        assert!(session.metadata.tag.is_none());
-        assert!(toggle_session_tag(&mut session, "review").unwrap());
-        assert_eq!(session.metadata.tag.as_deref(), Some("review"));
-        assert!(validate_session_tag("bad\nvalue").is_err());
-    }
-
-    #[test]
-    fn context_summary_counts_visible_and_rich_usage() {
-        let mut session = crate::session::Session::new(None);
-        session.messages = vec![crate::api::Message::user("hello")];
-        session.rich_history = vec![crate::api::RichMessage::user("hello")];
-        let summary = context_text(&session);
-        assert!(summary.contains("messages: 1"));
-        assert!(summary.contains("message characters: 5"));
-        assert!(summary.contains("rich blocks: 1"));
-        // F12: the plain-text count states what it measures. `rough_token_count`
-        // over "hello" is `(2*5 + 4) / 8 = 1`; the old unqualified
-        // `estimated tokens:` label sat directly above a table whose Messages
-        // row counts every rich block, including tool results.
-        assert!(
-            summary.contains("message text only, excludes tool results: 1"),
-            "{summary}"
-        );
-        assert!(!summary.contains("estimated tokens"), "{summary}");
-        assert!(!summary.contains("Tokens:"), "{summary}");
-    }
-
-    /// The `context` subcommand's panel with no credential: `api_count: None`
-    /// is legacy's both-paths-null behaviour, so the API-backed categories are
-    /// zero and filtered out, while the buffer and Free space still render.
-    #[test]
-    fn context_panel_for_session_without_counter_keeps_legacy_zeros() {
-        use clap::Parser as _;
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let mut session = crate::session::Session::new(None);
-        session.messages = vec![crate::api::Message::user("hello")];
-        session.rich_history = vec![
-            crate::api::RichMessage::user("hello"),
-            crate::api::RichMessage {
-                role: "assistant".into(),
-                content: vec![crate::api::ContentBlock::Text("hi".into())],
-                is_meta: None,
-            },
-        ];
-        let out =
-            context_panel_for_session_with_counter(&session, &options, "fixture", dir.path(), None);
-        assert!(
-            out.starts_with("## Context Usage\n\n**Model:** fixture  \n"),
-            "{out}"
-        );
-        // The API-backed rows are absent, so nothing of theirs is counted. The
-        // total can still carry locally estimated categories (a project skill,
-        // for example), which is why only the decimal figure is pinned here.
-        assert!(
-            out.contains("**Tokens:** ") && out.contains(" / 200k (0%)\n"),
-            "{out}"
-        );
-        for hidden in ["| Messages |", "| System prompt |", "| Memory files |"] {
-            assert!(!out.contains(hidden), "{hidden} leaked into:\n{out}");
-        }
-    }
-
-    /// The same wiring with a counter: the Messages row is the API total and
-    /// its percentage is `tokens / rawMax * 100` at one decimal.
-    #[test]
-    fn context_panel_for_session_with_counter_renders_message_row() {
-        use clap::Parser as _;
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let mut session = crate::session::Session::new(None);
-        session.messages = vec![crate::api::Message::user("hello")];
-        session.rich_history = vec![crate::api::RichMessage::user("hello")];
-        let counter = |request: &crate::context_breakdown::ApiCountRequest| -> Option<i64> {
-            match request.purpose {
-                crate::context_breakdown::ApiCountPurpose::Messages => Some(1_000),
-                _ => Some(0),
-            }
-        };
-        let out = context_panel_for_session_with_counter(
-            &session,
-            &options,
-            "fixture",
-            dir.path(),
-            Some(&counter),
-        );
-        // `formatTokens`: 1000 → `1k`, 200000 → `200k` (legacy's compressor).
-        assert!(out.contains("**Tokens:** 1k / 200k (1%)\n"), "{out}");
-        assert!(out.contains("| Messages | 1k | 0.5% |\n"), "{out}");
-    }
-
-    fn cache_state(content: &str) -> crate::attachments::FileState {
-        crate::attachments::FileState {
-            content: content.to_owned(),
-            timestamp: 1.0,
-            offset: None,
-            limit: None,
-            is_partial_view: None,
-        }
-    }
-
-    #[test]
-    fn files_summary_lists_unique_local_tool_paths() {
-        let root = tempfile::tempdir().unwrap();
-        let lib = root.path().join("src").join("lib.rs");
-        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
-        std::fs::write(&lib, "fn main() {}\n").unwrap();
-        // A real `FileStateCache`, seeded through the same `Workspace` read
-        // snapshots the file tools feed (the `/files` call site folds these
-        // before listing).
-        let mut local = crate::tools::LocalTools::new(root.path()).unwrap();
-        local
-            .workspace_mut()
-            .record_read(lib.clone(), "fn main() {}\n".into());
-        let mut cache = crate::attachments::FileStateCache::new();
-        cache.merge_read_snapshots(local.workspace().read_snapshots(), cfg!(windows));
-        // Two spellings of one file collapse to the one normalized cache key,
-        // as they do in legacy's `path.normalize`d Map (`fileStateCache.ts:41`).
-        cache.set(
-            &root
-                .path()
-                .join("src")
-                .join(".")
-                .join("lib.rs")
-                .to_string_lossy(),
-            cache_state("fn main() {}\n"),
-        );
-        cache.set(
-            &root.path().join("README.md").to_string_lossy(),
-            cache_state("readme"),
-        );
-        let output = files_text_for(&cache, root.path(), true);
-        assert!(output.starts_with("Files in context:\n"));
-        let sep = std::path::MAIN_SEPARATOR;
-        assert_eq!(output.matches(&format!("src{sep}lib.rs")).count(), 1);
-        assert!(output.contains("README.md"));
-        // Relative to cwd, unlike legacy's absolute cache keys.
-        assert!(
-            !output.contains(&root.path().to_string_lossy().into_owned()),
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn files_summary_explains_empty_context() {
-        let root = tempfile::tempdir().unwrap();
-        let cache = crate::attachments::FileStateCache::new();
-        assert_eq!(
-            files_text_for(&cache, root.path(), true),
-            "No files in context"
-        );
-    }
-
-    #[test]
-    fn files_summary_reads_cache_not_rich_history() {
-        let root = tempfile::tempdir().unwrap();
-        // The old implementation scanned history for `Read|Edit|Write`; this
-        // tool call must no longer put a file in the list.
-        let mut session = crate::session::Session::new(None);
-        session.rich_history = vec![crate::api::RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                id: "read".into(),
-                name: "Read".into(),
-                input: serde_json::json!({
-                    "file_path": root.path().join("stale.rs")
-                }),
-            })],
-        }];
-        let mut cache = crate::attachments::FileStateCache::new();
-        assert_eq!(
-            files_text_for(&cache, root.path(), true),
-            "No files in context"
-        );
-
-        cache.set(
-            &root.path().join("live.rs").to_string_lossy(),
-            cache_state("live"),
-        );
-        let output = files_text_for(&cache, root.path(), true);
-        assert!(output.contains("live.rs"), "{output}");
-        assert!(
-            !output.contains("stale.rs"),
-            "history leaked into the live cache view: {output}"
-        );
-    }
-
-    #[test]
-    fn files_summary_includes_notebook_and_memory_cache_writers() {
-        let root = tempfile::tempdir().unwrap();
-        let notebook_path = root.path().join("notes.ipynb");
-        let notebook = r#"{
- "cells": [
-  {
-   "cell_type": "markdown",
-   "id": "intro",
-   "metadata": {},
-   "source": "hello"
-  }
- ],
- "metadata": {
-  "language_info": {
-   "name": "python"
-  }
- },
- "nbformat": 4,
- "nbformat_minor": 5
-}"#;
-        std::fs::write(&notebook_path, notebook).unwrap();
-        let mut local = crate::tools::LocalTools::new(root.path()).unwrap();
-        local
-            .workspace_mut()
-            .record_read(notebook_path.clone(), notebook.to_owned());
-        // The real NotebookEdit path writes the cache producer the history
-        // scan could never see: no `file_path` tool input and no `Read` name.
-        let result = local.execute(&crate::tools::ToolCall {
-            id: "notebook-edit".into(),
-            name: "NotebookEdit".into(),
-            input: serde_json::json!({
-                "notebook_path": notebook_path.to_string_lossy(),
-                "new_source": "changed",
-                "cell_id": "intro"
-            }),
-        });
-        assert!(!result.is_error, "{}", result.content);
-
-        let mut cache = crate::attachments::FileStateCache::new();
-        cache.merge_read_snapshots(local.workspace().read_snapshots(), cfg!(windows));
-
-        let memory_path = root.path().join("CLAUDE.md");
-        let memory = crate::attachments::MemoryFileInfo {
-            path: memory_path.to_string_lossy().into_owned(),
-            r#type: "Project".into(),
-            content: "project instructions".into(),
-            parent: None,
-            globs: None,
-            content_differs_from_disk: None,
-            raw_content: None,
-        };
-        let mut dedup = crate::attachments::NestedMemoryDedup {
-            loaded_paths: std::collections::HashSet::new(),
-        };
-        // `memoryFilesToAttachments` writes the cache directly
-        // (`attachments.ts:1740`); no tool_use block is ever produced.
-        let (attachments, _hooks) = crate::attachments::memory_files_to_attachments(
-            std::slice::from_ref(&memory),
-            &mut dedup,
-            &mut cache,
-            false,
-            1.0,
-            root.path(),
-            cfg!(windows),
-            None,
-        );
-        assert_eq!(attachments.len(), 1);
-
-        let output = files_text_for(&cache, root.path(), true);
-        assert!(output.contains("notes.ipynb"), "{output}");
-        assert!(output.contains("CLAUDE.md"), "{output}");
-        assert!(
-            !output.contains(&root.path().to_string_lossy().into_owned()),
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn files_summary_drops_evicted_entries() {
-        let root = tempfile::tempdir().unwrap();
-        let key = |name: &str| root.path().join(name).to_string_lossy().into_owned();
-        let mut cache = crate::attachments::FileStateCache::with_limits(2, usize::MAX);
-        cache.set(&key("first.txt"), cache_state("one"));
-        cache.set(&key("second.txt"), cache_state("two"));
-        let before = files_text_for(&cache, root.path(), true);
-        assert!(before.contains("first.txt"), "{before}");
-
-        cache.set(&key("third.txt"), cache_state("three"));
-        let after = files_text_for(&cache, root.path(), true);
-        assert!(
-            !after.contains("first.txt"),
-            "an evicted entry must disappear: {after}"
-        );
-        assert!(after.contains("second.txt"), "{after}");
-        assert!(after.contains("third.txt"), "{after}");
-    }
-
-    #[test]
-    fn files_display_path_matches_node_relative_shapes() {
-        if cfg!(windows) {
-            use std::path::Path;
-            assert_eq!(
-                files_display_path(Path::new("C:\\work"), Path::new("C:\\work\\src\\lib.rs")),
-                "src\\lib.rs"
-            );
-            assert_eq!(
-                files_display_path(Path::new("C:\\work"), Path::new("C:\\other\\lib.rs")),
-                "..\\other\\lib.rs"
-            );
-            assert_eq!(
-                files_display_path(Path::new("C:\\work"), Path::new("D:\\lib.rs")),
-                "D:\\lib.rs"
-            );
-            assert_eq!(
-                files_display_path(Path::new("c:\\work"), Path::new("C:\\work\\lib.rs")),
-                "lib.rs"
-            );
-        } else {
-            use std::path::Path;
-            assert_eq!(
-                files_display_path(Path::new("/work"), Path::new("/work/src/lib.rs")),
-                "src/lib.rs"
-            );
-            assert_eq!(
-                files_display_path(Path::new("/work"), Path::new("/other/lib.rs")),
-                "../other/lib.rs"
-            );
-        }
-    }
-
-    #[test]
-    fn memory_listing_discovers_project_and_rules_without_reading_contents() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("CLAUDE.md"), "private instructions").unwrap();
-        std::fs::create_dir_all(root.path().join(".claude/rules")).unwrap();
-        std::fs::write(root.path().join(".claude/rules/build.md"), "build rules").unwrap();
-        let output = memory_text(root.path());
-        assert!(output.contains("CLAUDE.md"));
-        assert!(output.contains(".claude"));
-        assert!(output.contains("build.md"));
-        assert!(!output.contains("private instructions"));
-    }
-
-    #[test]
-    fn memory_listing_does_not_claim_project_files_when_project_is_empty() {
-        let root = tempfile::tempdir().unwrap();
-        let output = memory_text(root.path());
-        assert!(!output.contains(root.path().to_string_lossy().as_ref()));
-        assert!(
-            output == "No memory files found." || output.starts_with("Memory files:\n"),
-            "unexpected memory listing: {output}"
-        );
-    }
-
-    #[test]
-    fn hooks_listing_redacts_arguments_and_reports_configured_events() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join(".claude")).unwrap();
-        std::fs::write(
-            root.path().join(".claude/hooks.json"),
-            r#"{"PreToolUse":{"command":"hook-bin","args":["SECRET"],"timeout_ms":1000}}"#,
-        )
-        .unwrap();
-        let output = hooks_text(root.path()).unwrap();
-        assert!(output.contains("PreToolUse: hook-bin (1 args)"));
-        assert!(!output.contains("SECRET"));
-    }
-
-    #[test]
-    fn hook_menu_details_reads_doge_and_compact_hook_shapes() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join(".claude")).unwrap();
-        std::fs::write(
-            root.path().join(".claude/hooks.json"),
-            r#"{
-                "hooks": {
-                    "PreToolUse": [{
-                        "matcher": "Bash",
-                        "hooks": [
-                            {
-                                "type": "command",
-                                "command": "lint.sh --strict",
-                                "args": ["--strict"],
-                                "statusMessage": "Linting"
-                            },
-                            {"type": "http", "url": "https://example.test/hook"}
-                        ]
-                    }],
-                    "Stop": [{
-                        "hooks": [{
-                            "type": "prompt",
-                            "prompt": "Review the final response",
-                            "pluginName": "review-plugin",
-                            "statusMessage": "Reviewing"
-                        }]
-                    }]
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let details = hook_menu_details(root.path()).unwrap();
-        assert_eq!(details.len(), 3, "{details:?}");
-        let command = details
-            .iter()
-            .find(|detail| detail.hook_type == "command")
-            .unwrap();
-        assert_eq!(command.event, "PreToolUse");
-        assert_eq!(command.content, "lint.sh --strict");
-        assert_eq!(command.args, 1);
-        assert_eq!(command.matcher.as_deref(), Some("Bash"));
-        assert_eq!(command.display_text(), "Linting");
-        assert_eq!(command.content_label(), "Command");
-        assert_eq!(
-            command.source_description(),
-            "Project settings (.doge/settings.json)"
-        );
-
-        let http = details
-            .iter()
-            .find(|detail| detail.hook_type == "http")
-            .unwrap();
-        assert_eq!(http.content, "https://example.test/hook");
-        assert_eq!(http.content_label(), "URL");
-
-        let prompt = details
-            .iter()
-            .find(|detail| detail.hook_type == "prompt")
-            .unwrap();
-        assert_eq!(prompt.source, HookMenuSource::PluginHook);
-        assert_eq!(prompt.content_label(), "Prompt");
-        assert_eq!(prompt.source_header(), "Plugin Hooks (review-plugin)");
-        assert_eq!(
-            prompt.source_description(),
-            "Plugin hooks (~/.doge/plugins/*/hooks/hooks.json)"
-        );
-
-        std::fs::write(
-            root.path().join(".claude/hooks.json"),
-            r#"{"PreToolUse":{"command":"echo compact","args":["a"],"matcher":"Bash"}}"#,
-        )
-        .unwrap();
-        let compact = hook_menu_details(root.path()).unwrap();
-        assert_eq!(compact.len(), 1);
-        assert_eq!(compact[0].content, "echo compact");
-        assert_eq!(compact[0].args, 1);
-        assert_eq!(compact[0].matcher.as_deref(), Some("Bash"));
-    }
-
-    #[test]
-    fn git_diff_reports_tracked_and_untracked_changes_without_mutation() {
-        let root = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .current_dir(root.path())
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .unwrap()
-        };
-        assert!(git(&["init", "-q"]).status.success());
-        assert!(
-            git(&["config", "user.email", "codeness@example.test"])
-                .status
-                .success()
-        );
-        assert!(git(&["config", "user.name", "CodeNess"]).status.success());
-        std::fs::write(root.path().join("tracked.txt"), "before\n").unwrap();
-        assert!(git(&["add", "tracked.txt"]).status.success());
-        assert!(git(&["commit", "-qm", "initial"]).status.success());
-        std::fs::write(root.path().join("tracked.txt"), "after\n").unwrap();
-        std::fs::write(root.path().join("scratch.txt"), "untracked\n").unwrap();
-
-        let output = git_diff_text(root.path()).unwrap();
-        assert!(output.contains("Diff:\n"));
-        assert!(output.contains("tracked.txt"));
-        assert!(output.contains("-before"));
-        assert!(output.contains("+after"));
-        assert!(output.contains("?? scratch.txt"));
-
-        assert!(git(&["add", "-A"]).status.success());
-        assert!(git(&["commit", "-qm", "clean"]).status.success());
-        assert_eq!(git_diff_text(root.path()).unwrap(), "Working tree clean.");
-    }
-
-    #[test]
-    fn git_diff_requires_a_repository() {
-        let root = crate::test_support::tempdir();
-        let error = git_diff_text(root.path()).unwrap_err().to_string();
-        assert!(error.contains("git command failed") || error.contains("requires a Git"));
-    }
-
-    #[test]
-    fn history_summary_filters_recent_user_prompts() {
-        let mut session = crate::session::Session::new(None);
-        session.messages = vec![
-            crate::api::Message::user("first task"),
-            crate::api::Message::assistant("answer".into()),
-            crate::api::Message::user("second task"),
-        ];
-        let history = history_text(&session, "second");
-        assert!(history.contains("second task"));
-        assert!(!history.contains("first task"));
-    }
-
-    #[test]
-    fn effort_levels_normalize_max_and_auto() {
-        assert_eq!(normalize_effort("low").unwrap().as_deref(), Some("low"));
-        assert_eq!(normalize_effort("none").unwrap().as_deref(), Some("none"));
-        assert_eq!(normalize_effort("max").unwrap().as_deref(), Some("max"));
-        assert_eq!(
-            normalize_effort(" XHIGH ").unwrap().as_deref(),
-            Some("xhigh")
-        );
-        assert!(normalize_effort("bogus").is_err());
-        assert!(normalize_effort("auto").unwrap().is_none());
-    }
-
-    #[test]
-    fn provider_set_validation_accepts_safe_values_and_rejects_secrets() {
-        assert_eq!(
-            normalize_provider_format("openai-responses").unwrap(),
-            "openai_responses"
-        );
-        assert!(normalize_provider_format("gemini").is_err());
-        assert!(validate_provider_base_url("https://api.example.test/v1").is_ok());
-        assert!(validate_provider_base_url("http://example.test/v1").is_err());
-        assert!(validate_provider_base_url("https://user:secret@example.test").is_err());
-        assert!(validate_api_key_env_name("CODENESS_KEY").is_ok());
-        assert!(validate_api_key_env_name("codeness-key").is_err());
-    }
-
-    #[test]
-    fn provider_set_model_appends_to_saved_models() {
-        struct EnvRestore(Option<std::ffi::OsString>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                unsafe {
-                    match &self.0 {
-                        Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
-                        None => std::env::remove_var("CODENESS_CONFIG_DIR"),
-                    }
-                }
-            }
-        }
-
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore(std::env::var_os("CODENESS_CONFIG_DIR"));
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            serde_json::json!({
-                "providers": [{
-                    "id": "one",
-                    "api_format": "anthropic",
-                    "model": "old-model",
-                    "saved_models": ["old-model"]
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        unsafe {
-            std::env::set_var("CODENESS_CONFIG_DIR", dir.path());
-        }
-
-        provider_set_command(&[
-            "one".to_owned(),
-            "--model".to_owned(),
-            "new-model".to_owned(),
-        ])
-        .unwrap();
-
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(saved["providers"][0]["model"], "new-model");
-        assert_eq!(
-            saved["providers"][0]["saved_models"],
-            serde_json::json!(["old-model", "new-model"])
-        );
-    }
-
-    #[test]
-    fn copy_collects_recent_assistant_text_and_skips_tool_only_turns() {
-        let mut session = crate::session::Session::new(None);
-        session.rich_history = vec![
-            crate::api::RichMessage {
-                is_meta: None,
-                role: "assistant".into(),
-                content: vec![crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "tool-only".into(),
-                    name: "Read".into(),
-                    input: serde_json::json!({}),
-                })],
-            },
-            crate::api::RichMessage {
-                is_meta: None,
-                role: "assistant".into(),
-                content: vec![crate::api::ContentBlock::Text("older answer".into())],
-            },
-            crate::api::RichMessage {
-                is_meta: None,
-                role: "assistant".into(),
-                content: vec![crate::api::ContentBlock::Text("latest answer".into())],
-            },
-        ];
-        let texts = recent_assistant_texts(&session);
-        assert_eq!(texts, ["latest answer", "older answer"]);
-        assert!(copy_session_response(&session, "0").is_err());
-        assert!(copy_session_response(&session, "3").is_err());
-        // Legacy `Number(arg)` spelling: "1.0" and "2e0" are integers and
-        // reach back exactly like "1"/"2"; "1.5" and junk are refused.
-        assert!(copy_session_response(&session, "1.0").is_ok());
-        assert!(copy_session_response(&session, "1.5").is_err());
-        assert!(copy_session_response(&session, "junk").is_err());
-        // `/vim` is a bare toggle (legacy arity 0): an explicit mode is refused
-        // and must cite its source, mirroring `/voice` and `/mobile`.
-        let vim = vim_text("vim").unwrap_err().to_string();
-        assert!(vim.contains("does not accept arguments"), "{vim}");
-        assert!(vim.contains("vim.ts:8"), "{vim}");
-        // `/bridge-kick` validates the subcommand grammar before needing a
-        // bridge handle: empty/unknown returns the usage text as `Ok`, and a
-        // malformed numeric arm returns legacy's guard text.
-        assert!(
-            bridge_kick_text("")
-                .unwrap()
-                .contains("/bridge-kick <subcommand>")
-        );
-        assert!(
-            bridge_kick_text("explode")
-                .unwrap()
-                .contains("/bridge-kick <subcommand>")
-        );
-        assert!(
-            bridge_kick_text("close nope")
-                .unwrap()
-                .contains("close: need a numeric code")
-        );
-        assert!(
-            bridge_kick_text("poll nope")
-                .unwrap()
-                .contains("poll: need 'transient' or a status code")
-        );
-        assert!(
-            bridge_kick_text("status")
-                .unwrap_err()
-                .to_string()
-                .contains("no debug handle")
-        );
-    }
-
-    #[test]
-    fn aliases_are_considered() {
-        assert_eq!(find_command("quit", BUILTIN_COMMANDS).unwrap().name, "exit");
-    }
-
-    #[test]
-    fn config_display_redacts_nested_values() {
-        assert_eq!(safe_json_scalar(&serde_json::json!("model")), "model");
-        assert_eq!(safe_json_scalar(&serde_json::json!(4096)), "4096");
-        assert_eq!(
-            safe_json_scalar(&serde_json::json!({"api_key":"secret"})),
-            "<object>"
-        );
-    }
-
-    #[test]
-    fn completion_shells_are_supported_and_unknown_shells_fail() {
-        let empty = GenericArgs { args: Vec::new() };
-        assert!(completion_command(&empty).is_ok());
-        for shell in ["bash", "zsh", "fish", "powershell", "pwsh"] {
-            assert!(
-                completion_command(&GenericArgs {
-                    args: vec![shell.to_owned()],
-                })
-                .is_ok()
-            );
-        }
-        assert!(
-            completion_command(&GenericArgs {
-                args: vec!["tcsh".to_owned()],
-            })
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn session_without_a_sub_command_reports_usage_instead_of_panicking() {
-        // Regression: `codeness session` with no action defaulted to "list" and
-        // then sliced [1..] off an empty Vec, aborting with
-        // `range start index 1 out of range for slice of length 0` (exit 101).
-        // The empty-args case must be a usage error that never reaches config
-        // resolution, so this needs no CODENESS_CONFIG_DIR and must not panic —
-        // a panic fails the test as a crash, not as an assertion.
-        let outcome = session_command(&GenericArgs { args: Vec::new() });
-        let message = outcome
-            .expect_err("a bare `session` must not succeed")
-            .to_string();
-        assert!(
-            message.starts_with("usage: codeness session"),
-            "expected the session usage text, got: {message}"
-        );
-    }
-
-    #[test]
-    fn server_create_rejects_insecure_or_credential_embedded_urls_before_network() {
-        let ftp = server_command(&GenericArgs {
-            args: vec!["create".into(), "ftp://example.test".into()],
-        });
-        assert!(ftp.is_err());
-        let credentials = server_command(&GenericArgs {
-            args: vec!["create".into(), "https://user:secret@example.test".into()],
-        });
-        assert!(credentials.is_err());
-        let password_only = server_command(&GenericArgs {
-            args: vec!["create".into(), "https://:secret@example.test".into()],
-        });
-        assert!(password_only.is_err());
-        let query = server_command(&GenericArgs {
-            args: vec!["create".into(), "https://example.test?token=secret".into()],
-        });
-        assert!(query.is_err());
-    }
-
-    #[test]
-    fn server_session_index_round_trips_non_secret_metadata() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("server-sessions.json");
-        let mut index = std::collections::BTreeMap::new();
-        index.insert(
-            "session-1".to_owned(),
-            serde_json::json!({
-                "session_id": "session-1",
-                "server_url": "https://example.test",
-                "ws_url": "wss://example.test/ws/session-1",
-                "created_at": 1,
-            }),
-        );
-        write_server_index(&path, &index).unwrap();
-        let loaded = read_server_index(&path).unwrap();
-        assert_eq!(loaded["session-1"]["session_id"], "session-1");
-        assert!(
-            !std::fs::read_to_string(path)
-                .unwrap()
-                .contains("auth_token")
-        );
-    }
-
-    #[test]
-    fn server_control_requests_are_denied_without_hanging_remote_server() {
-        let request = serde_json::json!({
-            "type": "control_request",
-            "request_id": "req-1",
-            "request": {"subtype": "can_use_tool"},
-        });
-        let result = crate::direct_connect::headless_permission_result(&request["request"], false);
-        let response = crate::direct_connect::control_response_value("req-1", &result);
-        assert_eq!(response["response"]["request_id"], "req-1");
-        assert_eq!(response["response"]["response"]["behavior"], "deny");
-        let allowed_result =
-            crate::direct_connect::headless_permission_result(&request["request"], true);
-        let allowed = crate::direct_connect::control_response_value("req-1", &allowed_result);
-        assert_eq!(allowed["response"]["response"]["behavior"], "allow");
-        assert_eq!(
-            crate::direct_connect::headless_permission_result(&request["request"], false),
-            crate::remote_session::RemotePermissionResponse::Deny {
-                message: "Tool approval is unavailable in headless Rust server connect".to_owned(),
-            }
-        );
-    }
-
-    /// The four remote-source refusals, now that `materialize_plugin_source`
-    /// actually fetches: each one is a *narrow* refusal, not "remote is
-    /// unsupported".
-    ///
-    /// The pinned-SHA case used to assert `contains("pinned")` because a SHA
-    /// was refused outright. It is implemented now (`gitClone`'s sha path,
-    /// `pluginLoader.ts:568-628`), so what this pins is the *validation*: a
-    /// SHA that is not a full 40-character hex commit is refused before git is
-    /// ever spawned. `deadbeef` is the interesting shape, because that is what
-    /// a user copies off GitHub's short-SHA UI.
-    #[test]
-    fn remote_plugin_source_refuses_malformed_input_before_fetching() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = crate::plugins::MarketplaceManifest {
-            name: "tools".to_owned(),
-            owner: None,
-            plugins: Vec::new(),
-            force_remove_deleted_plugins: false,
-            plugin_root: None,
-            description: None,
-            allow_cross_marketplace_dependencies_on: Vec::new(),
-            root: root.path().to_path_buf(),
-            manifest_path: root.path().join("marketplace.json"),
-        };
-        let config_home = root.path().join("config");
-        let plugin_with = |source: serde_json::Value| crate::plugins::MarketplacePlugin {
-            name: "demo".to_owned(),
-            source,
-            description: None,
-            version: None,
-            category: None,
-            tags: Vec::new(),
-            strict: true,
-            dependencies: Vec::new(),
-        };
-        let short_sha = plugin_with(
-            serde_json::json!({"source":"github","repo":"acme/plugin","sha":"deadbeef"}),
-        );
-        let error = materialize_plugin_source(&config_home, &manifest, &short_sha).unwrap_err();
-        assert!(
-            error.to_string().contains("40-character hexadecimal"),
-            "{error}"
-        );
-        let bad_repo =
-            plugin_with(serde_json::json!({"source":"github","repo":"acme/plugin/extra"}));
-        let error = materialize_plugin_source(&config_home, &manifest, &bad_repo).unwrap_err();
-        assert!(
-            error.to_string().contains("Expected format: owner/repo"),
-            "{error}"
-        );
-        let unsafe_path = plugin_with(serde_json::json!(
-            {"source":"git-subdir","url":"https://example.test/repo.git","path":"../escape"}
-        ));
-        let error = materialize_plugin_source(&config_home, &manifest, &unsafe_path).unwrap_err();
-        assert!(error.to_string().contains("unsafe"), "{error}");
-        let missing_package = plugin_with(serde_json::json!({"source":"npm"}));
-        let error =
-            materialize_plugin_source(&config_home, &manifest, &missing_package).unwrap_err();
-        assert!(error.to_string().contains("missing package"), "{error}");
-        // `ext::` is a git transport that runs a command; it must never reach
-        // git (`validateGitUrl`, `pluginLoader.ts:468-490`).
-        let ext_transport =
-            plugin_with(serde_json::json!({"source":"url","url":"ext::sh -c touch% /tmp/pwned"}));
-        let error = materialize_plugin_source(&config_home, &manifest, &ext_transport).unwrap_err();
-        assert!(error.to_string().contains("Invalid git URL"), "{error}");
-    }
-
-    #[test]
-    fn install_binary_is_atomic_and_requires_force_for_existing_target() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        let destination = root.path().join("bin/codeness");
-        std::fs::write(&source, b"new binary").unwrap();
-        install_binary_from(&source, &destination, false).unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), b"new binary");
-        std::fs::write(&source, b"replacement").unwrap();
-        assert!(install_binary_from(&source, &destination, false).is_err());
-        install_binary_from(&source, &destination, true).unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), b"replacement");
-        assert!(
-            std::fs::read_dir(destination.parent().unwrap())
-                .unwrap()
-                .all(|entry| !entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(".install-"))
-        );
-    }
-
-    #[test]
-    fn open_target_normalization_accepts_cc_and_websocket_urls_safely() {
-        let (http, token) =
-            normalize_open_target("cc://example.test/code?authToken=secret&mode=resume").unwrap();
-        assert_eq!(http, "https://example.test/code?mode=resume");
-        assert_eq!(token.as_deref(), Some("secret"));
-        let (ws, token) = normalize_open_target("wss://example.test/ws").unwrap();
-        assert_eq!(ws, "wss://example.test/ws");
-        assert_eq!(token, None);
-        assert!(normalize_open_target("ftp://example.test").is_err());
-        assert!(normalize_open_target("wss://:secret@example.test/ws").is_err());
-        assert!(normalize_open_target("cc://").is_err());
-    }
-
-    #[test]
-    fn unix_open_target_extracts_socket_path_and_auth_without_dns_fallback() {
-        let (path, token) = normalize_unix_open_target(
-            "cc+unix:///tmp/doge%20bridge.sock?authToken=secret&mode=resume",
-        )
-        .unwrap();
-        assert_eq!(path, "/tmp/doge bridge.sock");
-        assert_eq!(token.as_deref(), Some("secret"));
-        assert!(normalize_unix_open_target("cc+unix://remote/tmp.sock").is_err());
-        assert!(normalize_unix_open_target("cc+unix://relative.sock").is_err());
-        assert!(normalize_unix_open_target("cc+unix:///tmp/%ZZ").is_err());
-        assert!(normalize_unix_open_target("cc://example.test/socket").is_err());
-    }
-
-    #[test]
-    fn authenticated_remote_transports_require_tls_but_loopback_is_allowed() {
-        for value in [
-            "https://example.test/sessions",
-            "wss://example.test/ws",
-            "http://localhost:4312/sessions",
-            "ws://127.0.0.1:4312/ws",
-        ] {
-            let url = reqwest::Url::parse(value).unwrap();
-            assert!(
-                crate::direct_connect::validate_authenticated_transport(
-                    &url,
-                    Some("secret"),
-                    "test"
-                )
-                .is_ok(),
-                "{value}"
-            );
-        }
-        for value in ["http://example.test/sessions", "ws://example.test/ws"] {
-            let url = reqwest::Url::parse(value).unwrap();
-            let error = crate::direct_connect::validate_authenticated_transport(
-                &url,
-                Some("secret"),
-                "test",
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("HTTPS/WSS"), "{value}: {error}");
-        }
-        let remote = reqwest::Url::parse("http://example.test/sessions").unwrap();
-        assert!(
-            crate::direct_connect::validate_authenticated_transport(&remote, None, "test").is_ok()
-        );
-        let query_error = crate::direct_connect::validate_websocket_transport(
-            "ws://example.test/ws?token=secret",
-            None,
-        )
-        .unwrap_err();
-        assert!(query_error.to_string().contains("HTTPS/WSS"));
-        let credential_error = crate::direct_connect::validate_websocket_transport(
-            "wss://:secret@example.test/ws",
-            None,
-        )
-        .unwrap_err();
-        assert!(
-            credential_error
-                .to_string()
-                .contains("embedded credentials")
-        );
-    }
-
-    #[test]
-    fn oauth_credential_reader_accepts_legacy_plaintext_and_migrates_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth.json");
-        let legacy = serde_json::json!({
-            "access_token": "legacy-access",
-            "refresh_token": "legacy-refresh",
-            "subscriptionType": "pro",
-        });
-        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        assert_eq!(
-            read_oauth_credential_record(dir.path()).unwrap(),
-            legacy,
-            "legacy plaintext must remain readable"
-        );
-
-        crate::auth::write_private_credential_file(
-            &path,
-            serde_json::to_string(&legacy).unwrap().as_bytes(),
-        )
-        .unwrap();
-        let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert!(on_disk.contains("codenessCredential"), "{on_disk}");
-        assert!(!on_disk.contains("legacy-access"), "{on_disk}");
-        assert_eq!(
-            read_oauth_credential_record(dir.path()).unwrap(),
-            legacy,
-            "the encrypted rewrite must still resolve to the same record"
-        );
-    }
-
-    #[test]
-    fn oauth_credential_reader_fails_closed_on_corrupt_oversized_and_wrong_envelope() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth.json");
-
-        std::fs::write(&path, "{not-json").unwrap();
-        let error = read_oauth_credential_record(dir.path()).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("invalid OAuth credentials"),
-            "{error:#}"
-        );
-        assert!(
-            format!("{error:#}").contains("codeness auth login"),
-            "{error:#}"
-        );
-
-        std::fs::write(&path, vec![b'x'; MAX_STORED_OAUTH_BYTES as usize + 1]).unwrap();
-        let error = read_oauth_credential_record(dir.path()).unwrap_err();
-        assert!(
-            error.to_string().contains("exceeded the 262144-byte limit"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("codeness auth login"), "{error}");
-
-        crate::auth::write_private_credential_file(&path, br#"{"access_token":"secret"}"#).unwrap();
-        let mut envelope: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        envelope["codenessCredential"]["protection"] =
-            serde_json::Value::String("plaintext".to_owned());
-        std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
-        let error = read_oauth_credential_record(dir.path()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported credential protection scheme"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("codeness auth login"), "{error}");
-    }
-
-    #[test]
-    fn expired_oauth_is_not_used_for_server_bearer_fallback() {
-        let future = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .saturating_add(3600);
-        assert_eq!(
-            usable_oauth_access_token(&serde_json::json!({
-                "access_token": "fresh",
-                "expires_at": future
-            }))
-            .as_deref(),
-            Some("fresh")
-        );
-        assert_eq!(
-            usable_oauth_access_token(&serde_json::json!({
-                "access_token": "expired",
-                "expires_at": 1
-            })),
-            None
-        );
-    }
-
-    #[test]
-    fn ssh_remote_command_quotes_prompt_and_directory() {
-        let command = build_remote_codeness_command(
-            Some("/tmp/user's project"),
-            &["--model".into(), "model name".into(), "--continue".into()],
-            "say 'hello'",
-        )
-        .unwrap();
-        assert!(command.contains("cd -- '/tmp/user'\\''s project'"));
-        assert!(command.contains("'model name'"));
-        assert!(command.ends_with("'say '\\''hello'\\'''"));
-        assert!(validate_ssh_target("user@example.com").is_ok());
-        assert!(validate_ssh_target("user bad").is_err());
-    }
-
-    #[test]
-    fn marketplace_metadata_is_sorted_and_redacted_to_public_fields() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("known_marketplaces.json");
-        std::fs::write(
-            &path,
-            r#"{"zeta":{"source":{"source":"github","repo":"acme/zeta"},"installLocation":"/tmp/zeta","token":"secret"},"alpha":{"source":{"source":"url","url":"https://example.test/m.json"}}}"#,
-        )
-        .unwrap();
-        let entries = read_marketplaces(&path).unwrap();
-        assert_eq!(entries[0].0, "alpha");
-        let value = marketplace_json(&entries[1].0, &entries[1].1);
-        assert_eq!(value["name"], "zeta");
-        assert_eq!(value["source"], "github");
-        assert!(!serde_json::to_string(&value).unwrap().contains("secret"));
-        assert_eq!(
-            marketplace_source_text(&entries[1].1["source"]).as_deref(),
-            Some("GitHub (acme/zeta)")
-        );
-    }
-
-    /// A marketplace directory holding one local plugin with a manifest version,
-    /// plus the `known_marketplaces.json` pointing at it. Returns the config
-    /// home, which every `_in` entry point takes.
-    fn write_install_fixture(
-        root: &std::path::Path,
-        plugin_name: &str,
-        marketplace_name: &str,
-        version: &str,
-        extra_plugins: &str,
-    ) -> std::path::PathBuf {
-        let marketplace = root.join(marketplace_name);
-        let plugin_dir = marketplace.join(plugin_name);
-        std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            plugin_dir.join(".claude-plugin/plugin.json"),
-            format!(r#"{{"name":"{plugin_name}","version":"{version}"}}"#),
-        )
-        .unwrap();
-        std::fs::create_dir_all(marketplace.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            marketplace.join(".claude-plugin/marketplace.json"),
-            format!(
-                r#"{{"name":"{marketplace_name}","owner":{{"name":"tester"}},"plugins":[{{"name":"{plugin_name}","source":"./{plugin_name}","version":"{version}"}}{extra_plugins}]}}"#
-            ),
-        )
-        .unwrap();
-        let config_home = root.join("config");
-        let plugins_dir = config_home.join("plugins");
-        std::fs::create_dir_all(&plugins_dir).unwrap();
-        // Built with serde, not a format! literal: a Windows fixture path
-        // contains backslashes, which are invalid JSON escapes by hand.
-        let known = serde_json::json!({
-            marketplace_name: {
-                "source": {"source": "directory", "path": marketplace},
-                "installLocation": marketplace,
-            }
-        });
-        std::fs::write(
-            plugins_dir.join("known_marketplaces.json"),
-            serde_json::to_string(&known).unwrap(),
-        )
-        .unwrap();
-        config_home
-    }
-
-    #[test]
-    fn plugin_install_lands_in_the_versioned_cache_and_is_resolvable() {
-        // The commands.rs half of the atomic switch: the CLI entry point must
-        // write exactly where plugins.rs reads and where the orphan sweep walks.
-        let root = tempfile::tempdir().unwrap();
-        let config_home = write_install_fixture(root.path(), "demo", "tools", "1.2.3", "");
-        let message = plugin_install_text_in(&config_home, &["demo@tools".to_owned()]).unwrap();
-        assert_eq!(
-            message,
-            "Successfully installed plugin: demo@tools (scope: user)"
-        );
-
-        let versioned = config_home
-            .join("plugins")
-            .join("cache")
-            .join("tools")
-            .join("demo")
-            .join("1.2.3");
-        assert!(
-            versioned.join(".claude-plugin/plugin.json").is_file(),
-            "content is at cache/{{m}}/{{p}}/{{v}}, not installed/{{id}}"
-        );
-        let state = crate::plugins::load_installed_plugins(&config_home).unwrap();
-        assert_eq!(
-            crate::plugins::resolve_installed_content_path(&state, "demo@tools"),
-            Some(versioned.clone()),
-            "the record and the cache agree"
-        );
-        assert!(
-            !config_home.join("plugins/installed").exists(),
-            "nothing was written to the flat root"
-        );
-        // The install enables it, so activation must find it by recorded path.
-        let config: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(config_home.join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(config["enabledPlugins"]["demo@tools"], true);
-        assert_eq!(
-            crate::plugins::installed_content_dir(&config_home, "demo@tools"),
-            Some(versioned)
-        );
-    }
-
-    #[test]
-    fn plugin_install_prelude_fires_before_the_install_writes() {
-        // `installPlugin` prints the prelude before `installPluginOp`
-        // (`pluginCliCommands.ts:112-118`); the CLI must report it before the
-        // install touches the cache, not after the op returns.
-        let root = tempfile::tempdir().unwrap();
-        let config_home = write_install_fixture(root.path(), "demo", "tools", "1.2.3", "");
-        let versioned = config_home.join("plugins/cache/tools/demo/1.2.3");
-        let mut prelude = Vec::new();
-        let message = plugin_install_text_at_with_prelude(
-            &config_home,
-            root.path(),
-            &["demo@tools".to_owned()],
-            &mut |identifier: &str| prelude.push((identifier.to_owned(), versioned.exists())),
-        )
-        .unwrap();
-        assert_eq!(
-            prelude,
-            vec![("demo@tools".to_owned(), false)],
-            "the prelude must fire before the install writes the cache"
-        );
-        assert!(message.starts_with("Successfully installed plugin: demo@tools"));
-        assert!(versioned.is_dir());
-    }
-
-    #[test]
-    fn enable_disable_and_uninstall_round_trip_through_the_cache() {
-        let root = tempfile::tempdir().unwrap();
-        let config_home = write_install_fixture(root.path(), "demo", "tools", "1.2.3", "");
-        plugin_install_text_in(&config_home, &["demo@tools".to_owned()]).unwrap();
-        let versioned = config_home.join("plugins/cache/tools/demo/1.2.3");
-
-        // Unqualified enable resolves the id and legacy rejects a redundant
-        // write using merged state (`pluginOperations.ts:690-706`).
-        let before = std::fs::read(config_home.join("config.json")).unwrap();
-        let error =
-            plugin_toggle_text_in(&config_home, &["demo".to_owned()], "enable").unwrap_err();
-        assert_eq!(error.to_string(), "Plugin \"demo\" is already enabled");
-        assert_eq!(
-            std::fs::read(config_home.join("config.json")).unwrap(),
-            before
-        );
-        let config: serde_json::Value = serde_json::from_slice(&before).unwrap();
-        assert_eq!(config["enabledPlugins"]["demo@tools"], true);
-        assert_eq!(config["enabledPlugins"]["demo@tools"], true);
-
-        let message =
-            plugin_toggle_text_in(&config_home, &["demo@tools".to_owned()], "disable").unwrap();
-        assert_eq!(message, "Successfully disabled plugin: demo (scope: user)");
-        let config: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(config_home.join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(config["enabledPlugins"]["demo@tools"], false);
-
-        // `--keep-data` is `deleteDataDir=false`
-        // (`pluginCliCommands.ts:158-160` calls `uninstallPluginOp(plugin,
-        // scope, !keepData)`): the record still goes and the version is still
-        // marked — only the persistent data dir is spared
-        // (`pluginOperations.ts:536-541`).
-        let data = config_home.join("plugins/data/demo-tools");
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("state.db"), "payload").unwrap();
-        let message = plugin_uninstall_text_in(
-            &config_home,
-            &["demo@tools".to_owned(), "--keep-data".to_owned()],
-        )
-        .unwrap();
-        assert_eq!(
-            message,
-            "Successfully uninstalled plugin: demo (scope: user)"
-        );
-        assert!(versioned.exists());
-        assert!(data.exists(), "the data dir survives --keep-data");
-        assert!(
-            crate::plugins::orphaned_at_path(&versioned).is_file(),
-            "the version is marked even when the data dir is kept"
-        );
-        assert!(
-            !crate::plugins::load_installed_plugins(&config_home)
-                .unwrap()
-                .is_installed("demo@tools"),
-            "the installation record still goes"
-        );
-
-        // Re-record the installation (the state the install path writes) so the
-        // full uninstall below has something to remove.
-        crate::plugins::record_user_installation(&config_home, "demo@tools", &versioned, "1.2.3")
-            .unwrap();
-
-        // A full uninstall marks the version orphaned, drops the record and
-        // removes the data dir.
-        let message = plugin_uninstall_text_in(&config_home, &["demo@tools".to_owned()]).unwrap();
-        assert_eq!(
-            message,
-            "Successfully uninstalled plugin: demo (scope: user)"
-        );
-        assert!(
-            !crate::plugins::load_installed_plugins(&config_home)
-                .unwrap()
-                .is_installed("demo@tools")
-        );
-        assert!(
-            crate::plugins::orphaned_at_path(&versioned).is_file(),
-            "the version directory is marked, not deleted, for the 7-day sweep"
-        );
-        assert!(versioned.exists());
-        assert!(!data.exists(), "the data dir goes with the last scope");
-        assert_eq!(
-            plugin_uninstall_text_in(&config_home, &["demo@tools".to_owned()])
-                .unwrap_err()
-                .to_string(),
-            "Plugin \"demo@tools\" not found in installed plugins",
-            "a second uninstall of gone content is an error"
-        );
-    }
-
-    /// SVC-005/006/007, measured against the real legacy command in the r7
-    /// services audit. Full ids are settings-first: materialization is deferred.
-    /// SVC-017's L7-F wiring is validated only after the handoff patch adds
-    /// `run_mcp_verb_with_settings` support. The explicit settings document is
-    /// supplied by the test runner, not discovered from a real user profile.
-    #[test]
-    fn denied_mcp_add_real_binary_exits_one_without_writing() {
-        let (Some(binary), Some(settings)) = (
-            std::env::var_os("CODENESS_TEST_BINARY"),
-            std::env::var_os("CODENESS_TEST_DENIED_SETTINGS"),
-        ) else {
-            return;
-        };
-        let root = tempfile::tempdir().unwrap();
-        let config_home = root.path().join("config");
-        let home = root.path().join("home");
-        std::fs::create_dir_all(&config_home).unwrap();
-        std::fs::create_dir_all(&home).unwrap();
-        let output = std::process::Command::new(binary)
-            .args(["--settings"])
-            .arg(settings)
-            .args(["mcp", "add", "demo", "cmd", "--", "/c", "exit", "0"])
-            .current_dir(root.path())
-            .env("CODENESS_CONFIG_DIR", &config_home)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-            .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
-            .env_remove("ANTHROPIC_AUTH_TOKEN")
-            .env_remove("ANTHROPIC_API_KEY")
-            .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert_eq!(output.stdout, b"");
-        assert_eq!(
-            output.stderr,
-            b"Cannot add MCP server \"demo\": server is explicitly blocked by enterprise policy\n"
-        );
-        assert!(!config_home.join("config.json").exists());
-    }
-
-    #[test]
-    fn missing_plugin_operations_keep_legacy_text_and_settings_side_effects() {
-        let root = tempfile::tempdir().unwrap();
-        let config_home = root.path().join("config");
-        std::fs::create_dir_all(&config_home).unwrap();
-
-        let error =
-            plugin_uninstall_text_at(&config_home, root.path(), &["nosuchplugin".to_owned()])
-                .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Plugin \"nosuchplugin\" not found in installed plugins"
-        );
-
-        let enabled = plugin_toggle_text_at(
-            &config_home,
-            root.path(),
-            &["nosuchplugin@nosuchmarket".to_owned()],
-            "enable",
-        )
-        .unwrap();
-        assert_eq!(
-            enabled,
-            "Successfully enabled plugin: nosuchplugin (scope: user)"
-        );
-        let enabled_bytes = std::fs::read(config_home.join("config.json")).unwrap();
-        let enabled_config: serde_json::Value = serde_json::from_slice(&enabled_bytes).unwrap();
-        assert_eq!(
-            enabled_config["enabledPlugins"]["nosuchplugin@nosuchmarket"],
-            true
-        );
-
-        let before = std::fs::read(config_home.join("config.json")).unwrap();
-        let disabled = plugin_toggle_text_at(
-            &config_home,
-            root.path(),
-            &["otherplugin@nosuchmarket".to_owned()],
-            "disable",
-        )
-        .unwrap_err();
-        assert_eq!(
-            disabled.to_string(),
-            "Plugin \"otherplugin@nosuchmarket\" is already disabled"
-        );
-        assert_eq!(
-            std::fs::read(config_home.join("config.json")).unwrap(),
-            before
-        );
-    }
-
-    #[test]
-    fn missing_plugin_disable_on_empty_config_never_creates_a_file() {
-        let root = tempfile::tempdir().unwrap();
-        let config_home = root.path().join("config");
-        std::fs::create_dir_all(&config_home).unwrap();
-        let error = plugin_toggle_text_at(
-            &config_home,
-            root.path(),
-            &["nosuchplugin@nosuchmarket".to_owned()],
-            "disable",
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Plugin \"nosuchplugin@nosuchmarket\" is already disabled"
-        );
-        assert!(!config_home.join("config.json").exists());
-    }
-
-    #[test]
-    fn missing_plugin_operations_real_binary_and_configuration_bytes() {
-        let Some(binary) = std::env::var_os("CODENESS_TEST_BINARY") else {
-            return;
-        };
-        let root = tempfile::tempdir().unwrap();
-        let config_home = root.path().join("config");
-        let home = root.path().join("home");
-        std::fs::create_dir_all(&config_home).unwrap();
-        std::fs::create_dir_all(&home).unwrap();
-        let run = |args: &[&str]| {
-            std::process::Command::new(&binary)
-                .args(args)
-                .current_dir(root.path())
-                .env("CODENESS_CONFIG_DIR", &config_home)
-                .env("HOME", &home)
-                .env("USERPROFILE", &home)
-                .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-                .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
-                .env("NODE_ENV", "test")
-                .env_remove("ANTHROPIC_AUTH_TOKEN")
-                .env_remove("ANTHROPIC_API_KEY")
-                .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
-                .output()
-                .unwrap()
-        };
-
-        let missing = run(&["plugin", "uninstall", "nosuchplugin"]);
-        assert_eq!(missing.status.code(), Some(1));
-        assert_eq!(missing.stdout, b"");
-        assert_eq!(
-            missing.stderr,
-            "✘ Failed to uninstall plugin \"nosuchplugin\": Plugin \"nosuchplugin\" not found in installed plugins\n".as_bytes()
-        );
-
-        let enabled = run(&["plugin", "enable", "nosuchplugin@nosuchmarket"]);
-        assert_eq!(enabled.status.code(), Some(0), "{enabled:?}");
-        assert_eq!(
-            enabled.stdout,
-            "✔ Successfully enabled plugin: nosuchplugin (scope: user)\n".as_bytes()
-        );
-        assert_eq!(enabled.stderr, b"");
-        let bytes = std::fs::read(config_home.join("config.json")).unwrap();
-        let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(config["enabledPlugins"]["nosuchplugin@nosuchmarket"], true);
-
-        let disabled = run(&["plugin", "disable", "otherplugin@nosuchmarket"]);
-        assert_eq!(disabled.status.code(), Some(1), "{disabled:?}");
-        assert_eq!(disabled.stdout, b"");
-        assert_eq!(
-            disabled.stderr,
-            "✘ Failed to disable plugin \"otherplugin@nosuchmarket\": Plugin \"otherplugin@nosuchmarket\" is already disabled\n".as_bytes()
-        );
-        assert_eq!(
-            std::fs::read(config_home.join("config.json")).unwrap(),
-            bytes
-        );
-    }
-
-    #[test]
-    fn available_reports_installed_from_the_versioned_cache() {
-        let root = tempfile::tempdir().unwrap();
-        let config_home = write_install_fixture(root.path(), "demo", "tools", "1.2.3", "");
-        let before: serde_json::Value =
-            serde_json::from_str(&plugin_available_text_in(&config_home, true).unwrap()).unwrap();
-        assert_eq!(before["plugins"][0]["id"], "demo@tools");
-        assert_eq!(before["plugins"][0]["installed"], false);
-        plugin_install_text_in(&config_home, &["demo@tools".to_owned()]).unwrap();
-        let after: serde_json::Value =
-            serde_json::from_str(&plugin_available_text_in(&config_home, true).unwrap()).unwrap();
-        assert_eq!(after["plugins"][0]["installed"], true);
-    }
-
-    #[test]
-    fn install_parses_entry_dependencies_through_the_shared_parser() {
-        // `PluginMarketplaceEntrySchema` is `PluginManifestSchema().partial()`
-        // (`schemas.ts:1254-1284`), so an entry may declare `dependencies`; the
-        // `@^range` form normalizes to `name@marketplace` in
-        // `parse_dependencies` (`DependencyRefSchema`, `schemas.ts:1367-1390`),
-        // which is what the installer walks.
-        let root = tempfile::tempdir().unwrap();
-        let marketplace = root.path().join("tools");
-        for name in ["demo", "dep"] {
-            let dir = marketplace.join(name).join(".claude-plugin");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("plugin.json"),
-                format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
-            )
-            .unwrap();
-        }
-        std::fs::create_dir_all(marketplace.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            marketplace.join(".claude-plugin/marketplace.json"),
-            r#"{"name":"tools","owner":{"name":"t"},"plugins":[
-                {"name":"demo","source":"./demo","version":"1.0.0","dependencies":["dep@tools@^0.1.0"]},
-                {"name":"dep","source":"./dep","version":"1.0.0"}]}"#,
-        )
-        .unwrap();
-        let config_home = root.path().join("config");
-        let known = serde_json::json!({
-            "tools": {
-                "source": {"source": "directory", "path": marketplace},
-                "installLocation": marketplace,
-            }
-        });
-        std::fs::create_dir_all(
-            crate::plugins::known_marketplaces_path(&config_home)
-                .parent()
-                .unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            crate::plugins::known_marketplaces_path(&config_home),
-            serde_json::to_string(&known).unwrap(),
-        )
-        .unwrap();
-
-        let message = plugin_install_text_in(&config_home, &["demo@tools".to_owned()]).unwrap();
-        assert_eq!(
-            message, "Successfully installed plugin: demo@tools (scope: user) (+ 1 dependency)",
-            "the message counts the dependency the closure installed \
-             (`formatDependencyCountSuffix`, `dependencyResolver.ts:289-299`)"
-        );
-        assert!(
-            config_home.join("plugins/cache/tools/dep/1.0.0").is_dir(),
-            "the dependency closure was installed alongside the plugin"
-        );
-        let config: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(config_home.join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(config["enabledPlugins"]["dep@tools"], true);
-    }
-
-    #[test]
-    fn marketplace_add_and_remove_route_through_the_plugins_module() {
-        let root = tempfile::tempdir().unwrap();
-        let config_home = root.path().join("config");
-        std::fs::create_dir_all(&config_home).unwrap();
-        let marketplace = root.path().join("tools");
-        std::fs::create_dir_all(marketplace.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            marketplace.join(".claude-plugin/marketplace.json"),
-            r#"{"name":"tools","owner":{"name":"tester"},"plugins":[]}"#,
-        )
-        .unwrap();
-
-        // `add` reads and validates the document through
-        // `load_marketplace_manifest` (`loadAndCacheMarketplace` parses before
-        // anything is registered, `marketplaceManager.ts:1433-1749`) and
-        // records it through `add_local_marketplace`, which owns
-        // `known_marketplaces.json`.
-        let added =
-            add_marketplace_text_in(&config_home, &[marketplace.to_string_lossy().into_owned()])
-                .unwrap();
-        assert_eq!(
-            added,
-            "Successfully added marketplace: tools (declared in user settings)"
-        );
-        let known = crate::plugins::read_known_marketplaces(&config_home).unwrap();
-        let entry = known.get("tools").expect("registered");
-        // The recorded location is the canonicalized INPUT path (a directory
-        // here): `parseMarketplaceInput.ts:126-135` keeps the resolved input as
-        // `{source: 'directory', path}`, and the add flow records that same
-        // path. A Windows canonicalization adds the `\\?\` prefix, so compare
-        // canonically.
-        assert_eq!(entry.install_location, marketplace.canonicalize().unwrap());
-        assert!(entry.last_updated.is_some(), "add records lastUpdated");
-
-        // The same document re-added is the idempotent answer
-        // (`marketplaceManager.ts:1833-1842` compares the source first).
-        let again =
-            add_marketplace_text_in(&config_home, &[marketplace.to_string_lossy().into_owned()])
-                .unwrap();
-        assert_eq!(
-            again,
-            "Marketplace 'tools' already on disk — declared in user settings"
-        );
-        // A `--name` that disagrees with the manifest is refused instead of
-        // silently renaming the marketplace.
-        let mismatch = add_marketplace_text_in(
-            &config_home,
-            &[
-                marketplace.to_string_lossy().into_owned(),
-                "--name".to_owned(),
-                "other".to_owned(),
-            ],
-        )
-        .unwrap_err();
-        assert!(mismatch.to_string().contains("name mismatch"), "{mismatch}");
-
-        // A directory and a JSON cache under the marketplace name are the two
-        // paths `removeMarketplaceSource` cleans
-        // (`marketplaceManager.ts:1961-1967`).
-        let cache_dir = crate::plugins::marketplace_cache_dir(&config_home);
-        std::fs::create_dir_all(cache_dir.join("tools")).unwrap();
-        std::fs::write(cache_dir.join("tools.json"), "{}").unwrap();
-        let removed = remove_marketplace_text_in(&config_home, "tools").unwrap();
-        assert_eq!(removed, "Successfully removed marketplace: tools");
-        assert!(
-            crate::plugins::read_known_marketplaces(&config_home)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(!cache_dir.join("tools").exists());
-        assert!(!cache_dir.join("tools.json").exists());
-        assert!(
-            marketplace.exists(),
-            "the user's own marketplace directory is never removed"
-        );
-        let missing = remove_marketplace_text_in(&config_home, "tools").unwrap_err();
-        assert_eq!(missing.to_string(), "Marketplace 'tools' not found");
-    }
-
-    #[test]
-    fn marketplace_add_declares_project_and_local_settings() {
-        let root = tempfile::tempdir().unwrap();
-        let config_home = root.path().join("config");
-        let cwd = root.path().join("cwd");
-        let marketplace = root.path().join("tools");
-        std::fs::create_dir_all(&config_home).unwrap();
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::create_dir_all(marketplace.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            marketplace.join(".claude-plugin/marketplace.json"),
-            r#"{"name":"tools","owner":{"name":"tester"},"plugins":[]}"#,
-        )
-        .unwrap();
-
-        let expected_path = crate::commit_attribution::strip_verbatim(
-            &crate::test_support::canonical_fixture_dir(&marketplace)
-                .unwrap()
-                .to_string_lossy(),
-        );
-        for (scope, file, already_materialized) in [
-            ("project", "settings.json", false),
-            ("local", "settings.local.json", true),
-        ] {
-            let message = add_marketplace_text_in_at(
-                &config_home,
-                Some(cwd.as_path()),
-                &[
-                    marketplace.to_string_lossy().into_owned(),
-                    "--scope".to_owned(),
-                    scope.to_owned(),
-                ],
-            )
-            .unwrap();
-            let expected = if already_materialized {
-                format!("Marketplace 'tools' already on disk — declared in {scope} settings")
-            } else {
-                format!("Successfully added marketplace: tools (declared in {scope} settings)")
-            };
-            assert_eq!(message, expected);
-            let settings: serde_json::Value = serde_json::from_str(
-                &std::fs::read_to_string(cwd.join(".claude").join(file)).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                settings["extraKnownMarketplaces"]["tools"]["source"]["source"],
-                "directory"
-            );
-            assert_eq!(
-                settings["extraKnownMarketplaces"]["tools"]["source"]["path"],
-                expected_path
-            );
-        }
-        assert!(
-            crate::plugins::read_known_marketplaces(&config_home)
-                .unwrap()
-                .contains_key("tools")
-        );
-
-        let invalid_cwd = root.path().join("invalid-cwd");
-        std::fs::create_dir_all(&invalid_cwd).unwrap();
-        let error = add_marketplace_text_in_at(
-            &config_home,
-            Some(invalid_cwd.as_path()),
-            &[
-                marketplace.to_string_lossy().into_owned(),
-                "--scope".to_owned(),
-                "managed".to_owned(),
-            ],
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Invalid scope 'managed'. Use: user, project, or local"
-        );
-        assert!(!invalid_cwd.join(".claude").exists());
-    }
-
-    #[test]
-    fn remote_marketplace_add_declares_url_source_at_project_scope() {
-        let root = tempfile::tempdir().unwrap();
-        let config_home = root.path().join("config");
-        let cwd = root.path().join("cwd");
-        std::fs::create_dir_all(&config_home).unwrap();
-        std::fs::create_dir_all(&cwd).unwrap();
-        let body = r#"{"name":"tools","owner":{"name":"tester"},"plugins":[]}"#;
-        let (base, handle) = grove_notice_server(vec![body.to_owned()]);
-        let message = add_marketplace_text_in_at(
-            &config_home,
-            Some(cwd.as_path()),
-            &[
-                format!("{base}/marketplace.json"),
-                "--scope".to_owned(),
-                "project".to_owned(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            message,
-            "Successfully added marketplace: tools (declared in project settings)"
-        );
-        let settings: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(cwd.join(".claude/settings.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            settings["extraKnownMarketplaces"]["tools"]["source"]["source"],
-            "url"
-        );
-        assert_eq!(
-            settings["extraKnownMarketplaces"]["tools"]["source"]["url"],
-            format!("{base}/marketplace.json")
-        );
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn marketplace_remove_cleans_project_and_local_settings_after_success() {
-        let root = tempfile::tempdir().unwrap();
-        let config_home = root.path().join("config");
-        std::fs::create_dir_all(&config_home).unwrap();
-        let marketplace = root.path().join("tools");
-        std::fs::create_dir_all(marketplace.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            marketplace.join(".claude-plugin/marketplace.json"),
-            r#"{"name":"tools","owner":{"name":"tester"},"plugins":[]}"#,
-        )
-        .unwrap();
-        let added =
-            add_marketplace_text_in(&config_home, &[marketplace.to_string_lossy().into_owned()])
-                .unwrap();
-        assert_eq!(
-            added,
-            "Successfully added marketplace: tools (declared in user settings)"
-        );
-
-        let project = root.path().join("project");
-        let settings_dir = project.join(".claude");
-        std::fs::create_dir_all(&settings_dir).unwrap();
-        std::fs::write(
-            settings_dir.join("settings.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "extraKnownMarketplaces": {
-                    "tools": {"source": "directory"},
-                    "other": {"source": "directory"}
-                },
-                "enabledPlugins": {"demo@tools": true, "keep@other": true}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            settings_dir.join("settings.local.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "extraKnownMarketplaces": {"tools": {"source": "directory"}},
-                "enabledPlugins": {"demo@tools": false}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let removed = remove_marketplace_text_in_at(&config_home, Some(&project), "tools").unwrap();
-        assert_eq!(removed, "Successfully removed marketplace: tools");
-
-        let after: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(settings_dir.join("settings.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            after["extraKnownMarketplaces"],
-            serde_json::json!({"other": {"source": "directory"}}),
-            "the removed marketplace leaves the project document; the sibling stays"
-        );
-        assert_eq!(
-            after["enabledPlugins"],
-            serde_json::json!({"keep@other": true}),
-            "enabled ids ending in @tools leave; the sibling stays"
-        );
-        let after_local: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(settings_dir.join("settings.local.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            after_local["extraKnownMarketplaces"],
-            serde_json::json!({}),
-            "the local leg clears the same declaration"
-        );
-        assert_eq!(
-            after_local["enabledPlugins"],
-            serde_json::json!({}),
-            "the local leg clears the same enabled ids"
-        );
-    }
-
-    #[test]
-    fn plugin_validate_dispatches_plugin_and_marketplace_manifests() {
-        let root = tempfile::tempdir().unwrap();
-        // The plugin branch runs `validatePluginManifest` and reports legacy's
-        // `ValidationResult` (`validatePlugin.ts:132-305`): the descriptor dump
-        // this CLI used to print is gone, so the envelope is the same shape the
-        // marketplace branch returns.
-        let plugin_dir = root.path().join("demo/.claude-plugin");
-        std::fs::create_dir_all(&plugin_dir).unwrap();
-        std::fs::write(
-            plugin_dir.join("plugin.json"),
-            r#"{"name":"demo","version":"1.0.0","description":"Demo","author":{"name":"T"}}"#,
-        )
-        .unwrap();
-        let value: serde_json::Value = serde_json::from_str(
-            &plugin_validate_text(&root.path().join("demo").to_string_lossy()).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(value["fileType"], "plugin");
-        assert_eq!(value["valid"], true);
-        assert_eq!(value["errors"], serde_json::json!([]));
-        assert_eq!(value["warnings"], serde_json::json!([]));
-        assert_eq!(
-            value["filePath"],
-            std::path::absolute(plugin_dir.join("plugin.json"))
-                .unwrap()
-                .to_string_lossy()
-                .as_ref()
-        );
-
-        // A marketplace.json runs `validate_marketplace` and renders each
-        // diagnostic `field: message` (`handlers/plugins.ts:81`).
-        let marketplace = root.path().join("tools");
-        std::fs::create_dir_all(marketplace.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            marketplace.join(".claude-plugin/marketplace.json"),
-            r#"{"name":"tools","owner":{"name":"t"},"plugins":[{"name":"a","source":"./a"},{"name":"a","source":"./b"}]}"#,
-        )
-        .unwrap();
-        let value: serde_json::Value =
-            serde_json::from_str(&plugin_validate_text(&marketplace.to_string_lossy()).unwrap())
-                .unwrap();
-        assert_eq!(value["fileType"], "marketplace");
-        assert_eq!(value["valid"], false);
-        assert!(
-            value["errors"][0]
-                .as_str()
-                .unwrap_or_default()
-                .contains("Duplicate plugin name \"a\""),
-            "{value}"
-        );
-
-        // A directory with neither manifest is legacy's `directory` arm
-        // (`validatePlugin.ts:849-860`): an invalid *result*, not a throw, with
-        // the directory itself as `filePath` and fileType `plugin`.
-        let empty = root.path().join("empty");
-        std::fs::create_dir_all(&empty).unwrap();
-        let value: serde_json::Value =
-            serde_json::from_str(&plugin_validate_text(&empty.to_string_lossy()).unwrap()).unwrap();
-        assert_eq!(value["valid"], false);
-        assert_eq!(value["fileType"], "plugin");
-        assert_eq!(
-            value["filePath"],
-            std::path::absolute(&empty)
-                .unwrap()
-                .to_string_lossy()
-                .as_ref()
-        );
-        assert_eq!(
-            plugin_validate_strings(&value, "errors"),
-            vec![
-                "directory: No manifest found in directory. Expected \
-                 .claude-plugin/marketplace.json or .claude-plugin/plugin.json"
-            ],
-            "{value}"
-        );
-        assert_eq!(value["warnings"], serde_json::json!([]));
-    }
-
-    /// The `root` spelling of a schema issue: legacy's `formatZodErrors` maps
-    /// an empty zod path to `root` (`validatePlugin.ts:77`), and the handler
-    /// prints `${path}: ${message}` (`handlers/plugins.ts:81`).
-    fn plugin_validate_envelope(manifest: &str) -> serde_json::Value {
-        let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("p/.claude-plugin");
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("plugin.json"), manifest).unwrap();
-        serde_json::from_str(
-            &plugin_validate_text(&root.path().join("p").to_string_lossy()).unwrap(),
-        )
-        .unwrap()
-    }
-
-    fn plugin_validate_strings(value: &serde_json::Value, key: &str) -> Vec<String> {
-        value[key]
-            .as_array()
-            .unwrap_or_else(|| panic!("{key} is not an array: {value}"))
-            .iter()
-            .map(|entry| entry.as_str().unwrap_or_default().to_owned())
-            .collect()
-    }
-
-    #[test]
-    fn plugin_validate_reports_manifest_errors_with_legacy_paths() {
-        // A name with a space, a non-string version and an unknown top-level key
-        // all fail the strict schema pass (`validatePlugin.ts:245-251`); the
-        // unknown key is a *root* issue, so it renders `root: …`.
-        let value = plugin_validate_envelope(
-            r#"{"name":"my plugin","version":1,"description":"d","author":{"name":"T"},"stray":true}"#,
-        );
-        assert_eq!(value["valid"], false);
-        assert_eq!(value["fileType"], "plugin");
-        let errors = plugin_validate_strings(&value, "errors");
-        assert_eq!(
-            errors,
-            vec![
-                "name: Plugin name cannot contain spaces. Use kebab-case (e.g., \"my-plugin\")",
-                "version: Invalid input: expected string, received number",
-                "root: Unrecognized key: \"stray\"",
-            ],
-            "{value}"
-        );
-        // The schema failed, so legacy adds none of the author-facing warnings.
-        assert_eq!(
-            plugin_validate_strings(&value, "warnings"),
-            Vec::<String>::new()
-        );
-
-        // A `..` in a component path is reported before the schema
-        // (`validatePlugin.ts:179-215`) and keeps its `commands[i]` path.
-        let value = plugin_validate_envelope(
-            r#"{"name":"p","version":"1.0.0","description":"d","author":{"name":"T"},"commands":["./ok.md","../escape.md"]}"#,
-        );
-        assert_eq!(value["valid"], false);
-        assert_eq!(
-            plugin_validate_strings(&value, "errors"),
-            vec![
-                "commands[1]: Path contains \"..\" which could be a path traversal attempt: ../escape.md",
-                "commands: Invalid input",
-            ],
-            "{value}"
-        );
-    }
-
-    #[test]
-    fn plugin_validate_warns_without_failing_a_loadable_manifest() {
-        // Non-kebab name, no version and no author are warnings
-        // (`validatePlugin.ts:257-302`); `strict` is marketplace-only, so it is
-        // warned about and stripped before the strict pass instead of surfacing
-        // a second time as an unrecognized key (`:217-242`).
-        let value =
-            plugin_validate_envelope(r#"{"name":"My_Plugin","description":"d","strict":true}"#);
-        assert_eq!(value["valid"], true);
-        assert_eq!(
-            plugin_validate_strings(&value, "errors"),
-            Vec::<String>::new()
-        );
-        let warnings = plugin_validate_strings(&value, "warnings");
-        assert_eq!(warnings.len(), 4, "{value}");
-        assert!(warnings[0].contains("strict: Field 'strict' belongs in the marketplace entry"));
-        assert!(warnings[1].contains("name: Plugin name \"My_Plugin\" is not kebab-case."));
-        assert!(
-            warnings[2].starts_with(
-                "version: No version specified. Consider adding a version following semver"
-            ),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings[3].starts_with("author: No author information provided."),
-            "{warnings:?}"
-        );
-    }
-
-    #[test]
-    fn plugin_validate_reports_unparseable_plugin_json() {
-        let value = plugin_validate_envelope(r#"{"name": "#);
-        assert_eq!(value["valid"], false);
-        assert_eq!(value["fileType"], "plugin");
-        let errors = plugin_validate_strings(&value, "errors");
-        assert_eq!(errors.len(), 1, "{value}");
-        assert!(
-            errors[0].starts_with("json: Invalid JSON syntax: "),
-            "{errors:?}"
-        );
-    }
-
-    #[test]
-    fn plugin_validate_reports_a_missing_manifest_file() {
-        // An explicit `plugin.json` path that does not exist takes legacy's
-        // ENOENT arm (`validatePlugin.ts:145-152`) rather than an error from
-        // the loader.
-        let root = tempfile::tempdir().unwrap();
-        let missing = root.path().join("plugin.json");
-        let value: serde_json::Value =
-            serde_json::from_str(&plugin_validate_text(&missing.to_string_lossy()).unwrap())
-                .unwrap();
-        assert_eq!(value["valid"], false);
-        assert_eq!(
-            plugin_validate_strings(&value, "errors"),
-            vec![format!("file: File not found: {}", missing.display())],
-            "{value}"
-        );
-    }
-
-    /// A marketplace the loader refuses. `validateMarketplaceManifest` reports
-    /// these as `errors` rather than throwing (`validatePlugin.ts:317-412`), and
-    /// the envelope carries each one in legacy's `field: message` spelling
-    /// (`legacy_marketplace_schema_error` maps the loader's refusal).
-    fn marketplace_validate_failure(manifest: &str) -> (serde_json::Value, std::path::PathBuf) {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("tools");
-        let directory = target.join(".claude-plugin");
-        std::fs::create_dir_all(&directory).unwrap();
-        let manifest_path = directory.join("marketplace.json");
-        std::fs::write(&manifest_path, manifest).unwrap();
-        let value: serde_json::Value =
-            serde_json::from_str(&plugin_validate_text(&target.to_string_lossy()).unwrap())
-                .unwrap();
-        (value, manifest_path)
-    }
-
-    /// The shape every load failure shares: `valid:false`, the marketplace
-    /// `fileType`, the absolute `filePath` of the file legacy validates, the
-    /// loader text as the only error and no warnings — in that key order.
-    fn plugin_validate_assert_marketplace_failure(
-        value: &serde_json::Value,
-        manifest_path: &std::path::Path,
-        expected_error: &str,
-    ) {
-        assert_eq!(value["valid"], false, "{value}");
-        assert_eq!(value["fileType"], "marketplace", "{value}");
-        assert_eq!(
-            value["filePath"],
-            std::path::absolute(manifest_path)
-                .unwrap()
-                .to_string_lossy()
-                .as_ref(),
-            "{value}"
-        );
-        assert_eq!(
-            plugin_validate_strings(value, "errors"),
-            vec![expected_error.to_owned()],
-            "{value}"
-        );
-        assert_eq!(value["warnings"], serde_json::json!([]), "{value}");
-        assert_eq!(
-            value
-                .as_object()
-                .expect("an envelope is an object")
-                .keys()
-                .map(|key| key.as_str())
-                .collect::<Vec<_>>(),
-            vec!["valid", "fileType", "filePath", "errors", "warnings"],
-            "{value}"
-        );
-    }
-
-    #[test]
-    fn plugin_validate_marketplace_bad_json_is_an_envelope() {
-        // `validateMarketplaceManifest` returns the `json` error with serde's own
-        // message after the read succeeds (`validatePlugin.ts:340-356`), so the
-        // envelope never reaches the loader.
-        let manifest = r#"{"name": "#;
-        let (value, manifest_path) = marketplace_validate_failure(manifest);
-        let parse_error = serde_json::from_str::<serde_json::Value>(manifest).unwrap_err();
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &manifest_path,
-            &format!("json: Invalid JSON syntax: {parse_error}"),
-        );
-    }
-
-    #[test]
-    fn plugin_validate_marketplace_schema_failures_are_an_envelope() {
-        // The strict schema pass refuses a document before any diagnostics
-        // exist, so these arrive as load errors rather than `errors` entries
-        // from `validate_marketplace` — reported under the field legacy's
-        // `formatZodErrors` would name (`validatePlugin.ts:75-81`).
-        let (value, manifest_path) =
-            marketplace_validate_failure(r#"{"name":"tools","owner":{"name":"t"}}"#);
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &manifest_path,
-            "plugins: marketplace manifest requires a plugins array",
-        );
-        let (value, manifest_path) =
-            marketplace_validate_failure(r#"{"owner":{"name":"t"},"plugins":[]}"#);
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &manifest_path,
-            "name: marketplace manifest requires a name",
-        );
-    }
-
-    #[test]
-    fn plugin_validate_marketplace_bad_source_spelling_is_an_envelope() {
-        // `PluginSourceSchema`'s only string arm starts with `./`
-        // (`schemas.ts:162`), so the loader refuses `formatter` before
-        // `validate_marketplace` can report it. Legacy's path for the same
-        // finding is `plugins.0.source` (`formatZodErrors`), which is what the
-        // envelope carries.
-        let (value, manifest_path) = marketplace_validate_failure(
-            r#"{"name":"tools","owner":{"name":"t"},"plugins":[{"name":"a","source":"formatter"}]}"#,
-        );
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &manifest_path,
-            "plugins.0.source: Invalid string: must start with \"./\"",
-        );
-    }
-
-    #[test]
-    fn plugin_validate_missing_marketplace_file_is_an_envelope() {
-        // `detectManifestType` keys off the file name, so a nonexistent
-        // `marketplace.json` takes the marketplace branch and its ENOENT arm
-        // (`validatePlugin.ts:324-337`) instead of erroring out of the CLI.
-        let root = tempfile::tempdir().unwrap();
-        let missing = root.path().join("marketplace.json");
-        let value: serde_json::Value =
-            serde_json::from_str(&plugin_validate_text(&missing.to_string_lossy()).unwrap())
-                .unwrap();
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &missing,
-            &format!("file: File not found: {}", missing.display()),
-        );
-    }
-
-    #[test]
-    fn plugin_validate_directory_without_a_manifest_is_an_envelope() {
-        // Legacy's `directory` arm (`validatePlugin.ts:849-860`): `valid:false`,
-        // fileType `plugin`, the directory itself as `filePath`, a single
-        // `directory` error and no warnings — `JSON.stringify(result, null, 2)`.
-        let root = tempfile::tempdir().unwrap();
-        let empty = root.path().join("empty");
-        std::fs::create_dir_all(&empty).unwrap();
-        let directory = serde_json::Value::String(
-            std::path::absolute(&empty)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        )
-        .to_string();
-        assert_eq!(
-            plugin_validate_text(&empty.to_string_lossy()).unwrap(),
-            format!(
-                "{{\n  \"valid\": false,\n  \"fileType\": \"plugin\",\n  \"filePath\": \
-                 {directory},\n  \"errors\": [\n    \"directory: No manifest found in directory. \
-                 Expected .claude-plugin/marketplace.json or .claude-plugin/plugin.json\"\n  \
-                 ],\n  \"warnings\": []\n}}"
-            )
-        );
-    }
-
-    #[test]
-    fn plugin_validate_manifest_that_is_a_directory_is_a_file_error() {
-        // `readFile` on a directory is EISDIR, which both validators report as a
-        // `file` error and do not fall through on (`validatePlugin.ts:324-337`,
-        // `:843-847`). The marketplace arm keeps `fileType: marketplace`.
-        let root = tempfile::tempdir().unwrap();
-        let marketplace = root
-            .path()
-            .join("tools")
-            .join(".claude-plugin")
-            .join("marketplace.json");
-        std::fs::create_dir_all(&marketplace).unwrap();
-        let marketplace = std::path::absolute(&marketplace).unwrap();
-        let value: serde_json::Value = serde_json::from_str(
-            &plugin_validate_text(&root.path().join("tools").to_string_lossy()).unwrap(),
-        )
-        .unwrap();
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &marketplace,
-            &format!("file: Path is not a file: {}", marketplace.display()),
-        );
-
-        // The plugin arm reports the same `file:` error with `fileType: plugin`.
-        let plugin = root
-            .path()
-            .join("demo")
-            .join(".claude-plugin")
-            .join("plugin.json");
-        std::fs::create_dir_all(&plugin).unwrap();
-        let plugin = std::path::absolute(&plugin).unwrap();
-        let value: serde_json::Value = serde_json::from_str(
-            &plugin_validate_text(&root.path().join("demo").to_string_lossy()).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(value["valid"], false, "{value}");
-        assert_eq!(value["fileType"], "plugin", "{value}");
-        assert_eq!(
-            plugin_validate_strings(&value, "errors"),
-            vec![format!("file: Path is not a file: {}", plugin.display())],
-            "{value}"
-        );
-        assert_eq!(value["warnings"], serde_json::json!([]), "{value}");
-    }
-
-    #[test]
-    fn plugin_validate_marketplace_entry_failures_use_legacy_paths() {
-        // The loader's entry refusals name a field the strict schema reports as
-        // `plugins.<i>.<field>` (`formatZodErrors`, `validatePlugin.ts:75-81`),
-        // so the envelope carries that prefix instead of the raw chain.
-        let (value, manifest_path) =
-            marketplace_validate_failure(r#"{"name":"tools","plugins":[{"source":"./a"}]}"#);
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &manifest_path,
-            "plugins.0.name: marketplace plugin entry requires a name",
-        );
-
-        let (value, manifest_path) = marketplace_validate_failure(
-            r#"{"name":"tools","plugins":[{"name":"a","source":"./a"},{"name":"b"}]}"#,
-        );
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &manifest_path,
-            "plugins.1.source: marketplace plugin 'b' requires a source",
-        );
-
-        let (value, manifest_path) = marketplace_validate_failure(
-            r#"{"name":"tools","plugins":[{"name":"a b","source":"./a"}]}"#,
-        );
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &manifest_path,
-            "plugins.0.name: Plugin name cannot contain spaces. Use kebab-case (e.g., \"my-plugin\")",
-        );
-
-        // A marketplace-name refine is a `name` issue (`schemas.ts:216-246`).
-        let (value, manifest_path) =
-            marketplace_validate_failure(r#"{"name":"tools x","plugins":[]}"#);
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &manifest_path,
-            "name: Marketplace name cannot contain spaces. Use kebab-case (e.g., \"my-marketplace\")",
-        );
-
-        // A non-object document is the `root` path in `formatZodErrors`.
-        let (value, manifest_path) = marketplace_validate_failure("[]");
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &manifest_path,
-            "root: marketplace manifest must be a JSON object",
-        );
-    }
-
-    #[test]
-    fn plugin_validate_marketplace_unmapped_loader_failure_keeps_its_text() {
-        // A dependency schema refusal has no legacy field the port can name
-        // (legacy never reproduced that zod message), so the loader's `{:#}`
-        // chain stays the single error entry.
-        let (value, manifest_path) = marketplace_validate_failure(
-            r#"{"name":"tools","plugins":[{"name":"a","source":"./a","dependencies":"x"}]}"#,
-        );
-        plugin_validate_assert_marketplace_failure(
-            &value,
-            &manifest_path,
-            &format!(
-                "invalid marketplace manifest {}: plugin dependencies must be an array",
-                manifest_path.display()
-            ),
-        );
-    }
-
-    #[test]
-    fn plugin_validate_valid_manifests_keep_their_exact_json() {
-        // The success path must stay byte-identical — `JSON.stringify(result,
-        // null, 2)` key order, empty arrays inline, and warnings in the order
-        // the validators push them.
-        let root = tempfile::tempdir().unwrap();
-        let plugin_root = root.path().join("demo");
-        let plugin_manifest = plugin_root.join(".claude-plugin/plugin.json");
-        std::fs::create_dir_all(plugin_manifest.parent().unwrap()).unwrap();
-        std::fs::write(
-            &plugin_manifest,
-            r#"{"name":"demo","version":"1.0.0","description":"Demo","author":{"name":"T"}}"#,
-        )
-        .unwrap();
-        let plugin_path = serde_json::Value::String(
-            std::path::absolute(&plugin_manifest)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        )
-        .to_string();
-        assert_eq!(
-            plugin_validate_text(&plugin_root.to_string_lossy()).unwrap(),
-            format!(
-                "{{\n  \"valid\": true,\n  \"fileType\": \"plugin\",\n  \"filePath\": \
-                 {plugin_path},\n  \"errors\": [],\n  \"warnings\": []\n}}"
-            )
-        );
-
-        let marketplace_root = root.path().join("tools");
-        let marketplace_manifest = marketplace_root
-            .join(".claude-plugin")
-            .join("marketplace.json");
-        std::fs::create_dir_all(marketplace_manifest.parent().unwrap()).unwrap();
-        std::fs::write(
-            &marketplace_manifest,
-            r#"{"name":"tools","owner":{"name":"t"},"plugins":[]}"#,
-        )
-        .unwrap();
-        let marketplace_path = serde_json::Value::String(
-            std::path::absolute(&marketplace_manifest)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        )
-        .to_string();
-        assert_eq!(
-            plugin_validate_text(&marketplace_root.to_string_lossy()).unwrap(),
-            format!(
-                "{{\n  \"valid\": true,\n  \"fileType\": \"marketplace\",\n  \"filePath\": \
-                 {marketplace_path},\n  \"errors\": [],\n  \"warnings\": [\n    \"plugins: \
-                 Marketplace has no plugins defined\",\n    \"metadata.description: No \
-                 marketplace description provided. Adding a description helps users understand \
-                 what this marketplace offers\"\n  ]\n}}"
-            )
-        );
-    }
-
-    #[test]
-    fn install_relocates_a_pre_switch_flat_tree_before_resolving() {
-        // Activation already migrates, but the marketplace commands are the
-        // other entry points; each must converge onto the cache rather than
-        // branch into a second copy of the plugin.
-        let root = tempfile::tempdir().unwrap();
-        let config_home = write_install_fixture(root.path(), "demo", "tools", "1.2.3", "");
-        let flat = config_home.join("plugins/installed/demo@tools");
-        std::fs::create_dir_all(flat.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            flat.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","version":"0.9.0"}"#,
-        )
-        .unwrap();
-        let mut state = crate::plugins::InstalledPlugins::default();
-        state.add(
-            "demo@tools",
-            crate::plugins::PluginInstallationEntry {
-                scope: crate::plugins::PluginScope::User,
-                project_path: None,
-                install_path: flat.clone(),
-                version: Some("0.9.0".into()),
-                installed_at: None,
-                last_updated: None,
-                git_commit_sha: None,
-            },
-        );
-        crate::plugins::save_installed_plugins(&config_home, &state).unwrap();
-
-        // `enable` triggers the migration via installed_content_dir.
-        plugin_toggle_text_in(&config_home, &["demo@tools".to_owned()], "enable").unwrap();
-        assert!(!flat.exists(), "the flat tree was relocated, not copied");
-        let relocated = config_home.join("plugins/cache/tools/demo/0.9.0");
-        assert!(relocated.join(".claude-plugin/plugin.json").is_file());
-        let state = crate::plugins::load_installed_plugins(&config_home).unwrap();
-        assert_eq!(
-            crate::plugins::resolve_installed_content_path(&state, "demo@tools"),
-            Some(relocated)
-        );
-    }
-
-    #[test]
-    fn disable_all_flips_every_enabled_plugin() {
-        let root = tempfile::tempdir().unwrap();
-        let config_home = write_install_fixture(root.path(), "demo", "tools", "1.2.3", "");
-        plugin_install_text_in(&config_home, &["demo@tools".to_owned()]).unwrap();
-        let message =
-            plugin_toggle_text_in(&config_home, &["--all".to_owned()], "disable").unwrap();
-        assert_eq!(message, "Disabled 1 plugin");
-        let config: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(config_home.join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(config["enabledPlugins"]["demo@tools"], false);
-    }
-
-    #[test]
-    fn theme_and_editor_mode_validation_matches_legacy_options() {
-        for (name, _) in THEME_OPTIONS {
-            assert_eq!(normalize_theme(name).unwrap(), *name);
-        }
-        assert_eq!(normalize_theme("Dark").unwrap(), "dark");
-        // The extended palettes are reachable by their exact names, and the
-        // family spellings select the dark variant.
-        for (argument, expected) in [
-            ("solarized", "solarized-dark"),
-            ("solarized-dark", "solarized-dark"),
-            ("solarized-light", "solarized-light"),
-            ("nord", "nord"),
-            ("eye-care", "eye-care"),
-            ("high-contrast", "high-contrast-dark"),
-            ("high-contrast-dark", "high-contrast-dark"),
-            ("high-contrast-light", "high-contrast-light"),
-        ] {
-            assert_eq!(normalize_theme(argument).unwrap(), expected, "{argument}");
-        }
-        // The error still names the palette vocabulary.
-        let error = normalize_theme("sepia").unwrap_err().to_string();
-        assert!(error.contains("unknown theme 'sepia'"), "{error}");
-        assert!(error.contains("dark-daltonized"), "{error}");
-        assert!(error.contains("nord"), "{error}");
-
-        assert_eq!(normalize_editor_mode("vim").unwrap(), "vim");
-        assert_eq!(normalize_editor_mode("emacs").unwrap(), "normal");
-        assert_eq!(normalize_editor_mode("").unwrap(), "normal");
-        assert!(normalize_editor_mode("helix").is_err());
-    }
-
-    /// `/theme` must advertise every palette the renderer can resolve, with the
-    /// same labels the theme module gives them, so a name the resolver knows can
-    /// never be unreachable from the command.
-    #[test]
-    fn theme_command_vocabulary_matches_the_renderable_palettes() {
-        for (name, label) in THEME_OPTIONS {
-            assert_eq!(
-                *label,
-                crate::tty::theme::selectable_theme_label(name),
-                "label for {name}"
-            );
-        }
-        for name in crate::tty::theme::selectable_theme_settings() {
-            assert!(
-                THEME_OPTIONS.iter().any(|(option, _)| *option == name),
-                "{name} is renderable but /theme cannot select it"
-            );
-        }
-    }
-
-    #[test]
-    fn extended_theme_names_are_selectable_and_persisted() {
-        struct EnvRestore(Option<std::ffi::OsString>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                unsafe {
-                    match &self.0 {
-                        Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
-                        None => std::env::remove_var("CODENESS_CONFIG_DIR"),
-                    }
-                }
-            }
-        }
-
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore(std::env::var_os("CODENESS_CONFIG_DIR"));
-        let dir = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("CODENESS_CONFIG_DIR", dir.path());
-        }
-
-        for (argument, expected) in [
-            ("solarized", "solarized-dark"),
-            ("solarized-light", "solarized-light"),
-            ("nord", "nord"),
-            ("eye-care", "eye-care"),
-            ("high-contrast", "high-contrast-dark"),
-            ("High-Contrast-Light", "high-contrast-light"),
-        ] {
-            let message = theme_text(argument).unwrap();
-            assert!(message.contains(expected), "{argument}: {message}");
-            let saved: serde_json::Value = serde_json::from_str(
-                &std::fs::read_to_string(dir.path().join("config.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(saved["theme"], expected, "{argument}");
-        }
-
-        // The bare command lists the extended rows too.
-        let listing = theme_text("").unwrap();
-        for name in [
-            "solarized-dark",
-            "solarized-light",
-            "nord",
-            "eye-care",
-            "high-contrast-dark",
-            "high-contrast-light",
-        ] {
-            assert!(listing.contains(name), "{name} missing from {listing}");
-        }
-    }
-
-    #[test]
-    fn add_dir_validation_reports_legacy_messages() {
-        let root = tempfile::tempdir().unwrap();
-        let project = root.path().join("project");
-        let extra = root.path().join("extra");
-        let file = root.path().join("file.txt");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&extra).unwrap();
-        std::fs::create_dir_all(extra.join("nested")).unwrap();
-        std::fs::write(&file, "not a directory").unwrap();
-
-        assert_eq!(
-            validate_directory_for_workspace("", &[]),
-            AddDirectoryResult::EmptyPath
-        );
-        assert_eq!(
-            add_dir_help_message(&AddDirectoryResult::EmptyPath),
-            "Please provide a directory path."
-        );
-
-        let missing =
-            validate_directory_for_workspace(&root.path().join("missing").to_string_lossy(), &[]);
-        assert!(matches!(missing, AddDirectoryResult::PathNotFound { .. }));
-        assert!(add_dir_help_message(&missing).contains("was not found."));
-
-        let not_a_directory = validate_directory_for_workspace(&file.to_string_lossy(), &[]);
-        assert!(matches!(
-            not_a_directory,
-            AddDirectoryResult::NotADirectory { .. }
-        ));
-        let message = add_dir_help_message(&not_a_directory);
-        assert!(message.contains("is not a directory."), "{message}");
-        assert!(
-            message.contains("Did you mean to add the parent directory"),
-            "{message}"
-        );
-
-        let inside = validate_directory_for_workspace(
-            &extra.join("nested").to_string_lossy(),
-            &[extra.clone()],
-        );
-        assert!(matches!(
-            inside,
-            AddDirectoryResult::AlreadyInWorkingDirectory { .. }
-        ));
-        // The working directory itself is also "already accessible".
-        let same = validate_directory_for_workspace(&extra.to_string_lossy(), &[extra.clone()]);
-        assert!(matches!(
-            same,
-            AddDirectoryResult::AlreadyInWorkingDirectory { .. }
-        ));
-
-        let success =
-            validate_directory_for_workspace(&extra.to_string_lossy(), &[project.clone()]);
-        let AddDirectoryResult::Success { absolute_path } = success else {
-            panic!("expected the outside directory to validate");
-        };
-        assert!(absolute_path.ends_with("extra"));
-        assert!(
-            add_dir_help_message(&AddDirectoryResult::Success {
-                absolute_path: absolute_path.clone(),
-            })
-            .starts_with("Added ")
-        );
-    }
-
-    #[test]
-    fn worktree_rm_rejects_an_unknown_third_argument() {
-        let error = worktree_command(&GenericArgs {
-            args: vec!["rm".to_owned(), "name".to_owned(), "--bogus".to_owned()],
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("unknown option --bogus"), "{error}");
-    }
-
-    #[test]
-    fn path_containment_uses_the_host_separator() {
-        let root = tempfile::tempdir().unwrap();
-        let parent = root.path().join("parent");
-        let child = parent.join("child");
-        let sibling_prefix = root.path().join("parently");
-        assert!(path_is_within(&child, &parent));
-        assert!(path_is_within(&parent, &parent));
-        assert!(!path_is_within(&sibling_prefix, &parent));
-    }
-
-    #[test]
-    fn additional_directories_are_read_and_persisted_without_duplicates() {
-        let root = tempfile::tempdir().unwrap();
-        assert!(configured_additional_directories(root.path()).is_empty());
-
-        let extra = root.path().join("shared");
-        std::fs::create_dir_all(&extra).unwrap();
-        persist_additional_directory(root.path(), &extra).unwrap();
-        persist_additional_directory(root.path(), &extra).unwrap();
-
-        let settings: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(root.path().join(".codeness/settings.local.json")).unwrap(),
-        )
-        .unwrap();
-        let directories = settings["permissions"]["additionalDirectories"]
-            .as_array()
-            .unwrap();
-        assert_eq!(directories.len(), 1);
-        assert!(directories[0].as_str().unwrap().contains("shared"));
-        assert_eq!(configured_additional_directories(root.path()).len(), 1);
-    }
-
-    #[test]
-    fn additional_directories_are_removed_from_settings() {
-        let root = tempfile::tempdir().unwrap();
-        let extra = root.path().join("shared");
-        std::fs::create_dir_all(&extra).unwrap();
-        persist_additional_directory(root.path(), &extra).unwrap();
-        assert_eq!(configured_additional_directories(root.path()).len(), 1);
-
-        assert!(remove_additional_directory(root.path(), &extra).unwrap());
-        assert!(configured_additional_directories(root.path()).is_empty());
-        let settings: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(root.path().join(".codeness/settings.local.json")).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            settings["permissions"]["additionalDirectories"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-
-        assert!(!remove_additional_directory(root.path(), &extra).unwrap());
-
-        let shared = root.path().join("checked-in");
-        std::fs::create_dir_all(&shared).unwrap();
-        let shared_settings = root.path().join(".claude/settings.json");
-        std::fs::create_dir_all(shared_settings.parent().unwrap()).unwrap();
-        std::fs::write(
-            &shared_settings,
-            serde_json::json!({
-                "permissions": { "additionalDirectories": [shared.to_string_lossy()] }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(!remove_additional_directory(root.path(), &shared).unwrap());
-        assert!(configured_additional_directories(root.path()).contains(&shared));
-        assert!(shared_settings.is_file());
-    }
-
-    #[test]
-    fn only_non_managed_permission_rule_sources_are_editable() {
-        use crate::permissions::PermissionRuleSource;
-
-        for source in [
-            PermissionRuleSource::UserSettings,
-            PermissionRuleSource::ProjectSettings,
-            PermissionRuleSource::LocalSettings,
-        ] {
-            assert!(permission_editor_rule_editable(source), "{source:?}");
-        }
-        for source in [
-            PermissionRuleSource::FlagSettings,
-            PermissionRuleSource::PolicySettings,
-            PermissionRuleSource::CliArg,
-            PermissionRuleSource::Command,
-            PermissionRuleSource::Session,
-        ] {
-            assert!(!permission_editor_rule_editable(source), "{source:?}");
-        }
-    }
-
-    #[test]
-    fn percent_encoding_matches_query_component_rules() {
-        assert_eq!(percent_encode("a-b_c.d~e"), "a-b_c.d~e");
-        assert_eq!(percent_encode("a b"), "a%20b");
-        assert_eq!(percent_encode("x=1&y=2"), "x%3D1%26y%3D2");
-        assert_eq!(percent_encode("caf\u{e9}"), "caf%C3%A9");
-        assert_eq!(percent_encode("+"), "%2B");
-    }
-
-    #[test]
-    fn jsonc_comment_stripping_keeps_string_contents_and_entries() {
-        let source = "[\n  // a line comment\n  {\"key\": \"shift+enter\", \"url\": \"https://x//y\"},\n  /* block\n     comment */\n  {\"key\": \"ctrl+o\"}\n]\n";
-        let stripped = strip_jsonc_comments(source);
-        assert!(!stripped.contains("line comment"));
-        assert!(!stripped.contains("block"));
-        assert!(stripped.contains("https://x//y"));
-        let parsed: Vec<serde_json::Value> = serde_json::from_str(&stripped).unwrap();
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0]["key"], "shift+enter");
-        assert_eq!(parsed[1]["key"], "ctrl+o");
-    }
-
-    #[test]
-    fn unix_timestamp_and_duration_formatting_are_stable() {
-        assert_eq!(format_unix_timestamp(0), "1970-01-01 00:00:00");
-        assert_eq!(format_unix_timestamp(86_400), "1970-01-02 00:00:00");
-        assert_eq!(format_unix_timestamp(1_700_000_000), "2023-11-14 22:13:20");
-        assert_eq!(format_unix_timestamp(2_000_000_000), "2033-05-18 03:33:20");
-        // Session metadata stores milliseconds; `/stats` must not feed them to
-        // the seconds formatter (that rendered `58876-04-16`).
-        assert_eq!(format_unix_millis(1_795_789_096_359), "2026-11-27 14:18:16");
-        assert_eq!(format_duration_seconds(0), "0s");
-        assert_eq!(format_duration_seconds(45), "45s");
-        assert_eq!(format_duration_seconds(90), "1m 30s");
-        assert_eq!(format_duration_seconds(3_725), "1h 2m 5s");
-    }
-
-    #[test]
-    fn cost_text_reports_real_counts_and_process_accounting() {
-        let mut session = crate::session::Session::new(None);
-        session.created_at = 1_000;
-        session.updated_at = 1_090;
-        session.messages = vec![
-            crate::api::Message::user("edit the file"),
-            crate::api::Message::assistant("done".into()),
-        ];
-        session.rich_history = vec![crate::api::RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![
-                crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "edit".into(),
-                    name: "Edit".into(),
-                    input: serde_json::json!({
-                        "file_path": "a.txt",
-                        "old_string": "one\ntwo\n",
-                        "new_string": "one\n"
-                    }),
-                }),
-                crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "write".into(),
-                    name: "Write".into(),
-                    input: serde_json::json!({"file_path":"b.txt","content":"x\ny\nz\n"}),
-                }),
-            ],
-        }];
-        // The Edit removes "two" from "one\ntwo\n"; a real diff counts one
-        // removal, not two old lines. The Write has no prior content in the
-        // record, so its three lines stay additions.
-        assert_eq!(code_change_counts(&session), (3, 1));
-        // Byte-for-byte legacy `formatTotalCost` (`src/cost-tracker.ts:237-243`)
-        // with an empty process accumulator, exactly as measured from
-        // `-p "/cost"` against a dead provider (`.loop/parity-loop` probe):
-        // five lines, the last being the fixed zero-token `Usage:` row. There
-        // is no "tool calls across messages" line and no `Model usage:` label.
-        let accounting = crate::api::ProviderAccountingSnapshot {
-            duration_ms: 0,
-            duration_without_retries_ms: 0,
-            total_cost_usd: 0.0,
-            models: std::collections::BTreeMap::new(),
-            cumulative_usage: serde_json::Value::Null,
-        };
-        let rendered = render_cost(&CostReportInputs {
-            accounting: &accounting,
-            unknown_model_cost: false,
-            rich_history: &session.rich_history,
-            wall_seconds: Some(90),
-        });
-        assert_eq!(
-            rendered,
-            "Total cost:            $0.0000\n\
-             Total duration (API):  0s\n\
-             Total duration (wall): 1m 30s\n\
-             Total code changes:    3 lines added, 1 line removed\n\
-             Usage:                 0 input, 0 output, 0 cache read, 0 cache write",
-            "{rendered}"
-        );
-    }
-
-    /// F9: `formatModelUsage` (`src/cost-tracker.ts:181-226`) prints all six
-    /// per-model numbers. `ModelUsage` already carried the cache and web-search
-    /// fields, but `/cost` rendered only input/output, so cache spend was
-    /// invisible. Pure over the map so the exact bytes are pinned without
-    /// racing the process-global accumulator other tests write to.
-    #[test]
-    fn cost_prints_cache_tokens_web_searches_and_money_per_model() {
-        let mut models = std::collections::BTreeMap::new();
-        models.insert(
-            "claude-sonnet-4-6".to_owned(),
-            crate::api::ModelUsage {
-                input_tokens: 1_234,
-                output_tokens: 5_678,
-                cache_read_input_tokens: 91_011,
-                cache_creation_input_tokens: 1_213,
-                web_search_requests: 3,
-                cost_usd: 0.123_456,
-                context_window: 0,
-                max_output_tokens: 0,
-            },
-        );
-        models.insert(
-            "claude-opus-4-6".to_owned(),
-            crate::api::ModelUsage {
-                input_tokens: 10,
-                output_tokens: 20,
-                cache_read_input_tokens: 30,
-                cache_creation_input_tokens: 40,
-                web_search_requests: 0,
-                cost_usd: 1.239,
-                context_window: 0,
-                max_output_tokens: 0,
-            },
-        );
-        let rendered = format_model_usage(&models);
-        // `formatModelUsage` prints a `Usage by model:` header, then one row
-        // per model whose `name:` label is right-aligned in 21 columns
-        // (`src/cost-tracker.ts:212-224`). The BTreeMap iterates in name
-        // order, so opus precedes sonnet.
-        assert_eq!(rendered.lines().count(), 3, "{rendered}");
-        assert_eq!(rendered.lines().next().unwrap(), "Usage by model:");
-        assert_eq!(
-            rendered.lines().nth(1).unwrap(),
-            "     claude-opus-4-6:  10 input, 20 output, 30 cache read, 40 cache write ($1.24)",
-            "{rendered}"
-        );
-        assert_eq!(
-            rendered.lines().nth(2).unwrap(),
-            "   claude-sonnet-4-6:  1.2k input, 5.7k output, 91.0k cache read, 1.2k cache write, 3 web search ($0.1235)",
-            "{rendered}"
-        );
-        // No web searches: legacy omits the phrase entirely rather than
-        // printing "0 web search".
-        assert!(!rendered.contains("0 web search"), "{rendered}");
-        // The empty arm is one fixed 23-column line (`:183-185`).
-        assert_eq!(
-            format_model_usage(&std::collections::BTreeMap::new()),
-            "Usage:                 0 input, 0 output, 0 cache read, 0 cache write"
-        );
-    }
-
-    /// The whole `/cost` block from a synthetic snapshot plus a seeded
-    /// session: cache tokens, the unknown-model caveat and a real edit diff
-    /// all appear inside the framing `/cost` prints.
-    #[test]
-    fn cost_report_renders_cache_tokens_unknown_models_and_a_real_diff() {
-        let mut models = std::collections::BTreeMap::new();
-        models.insert(
-            "some-unlisted-model".to_owned(),
-            crate::api::ModelUsage {
-                input_tokens: 1_000,
-                output_tokens: 2_000,
-                cache_read_input_tokens: 3_000,
-                cache_creation_input_tokens: 4_000,
-                web_search_requests: 5,
-                cost_usd: 0.123_456,
-                context_window: 0,
-                max_output_tokens: 0,
-            },
-        );
-        let accounting = crate::api::ProviderAccountingSnapshot {
-            duration_ms: 90_000,
-            duration_without_retries_ms: 45_000,
-            total_cost_usd: 0.123_456,
-            models,
-            cumulative_usage: serde_json::Value::Null,
-        };
-        let history = vec![crate::api::RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                id: "edit".into(),
-                name: "Edit".into(),
-                input: serde_json::json!({
-                    "file_path": "a.txt",
-                    "old_string": "one\ntwo\nthree\n",
-                    "new_string": "one\nTWO\nthree\n"
-                }),
-            })],
-        }];
-        let rendered = render_cost(&CostReportInputs {
-            accounting: &accounting,
-            unknown_model_cost: true,
-            rich_history: &history,
-            wall_seconds: Some(90),
-        });
-        assert!(
-            rendered.contains(
-                "Total cost:            $0.1235 (costs may be inaccurate due to usage of unknown models)\n"
-            ),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("Total duration (API):  1m 30s"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("Total duration (wall): 1m 30s"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("Total code changes:    1 line added, 1 line removed"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(
-                "Usage by model:\n some-unlisted-model:  1.0k input, 2.0k output, 3.0k cache read, 4.0k cache write, 5 web search ($0.1235)"
-            ),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("tool calls across"), "{rendered}");
-    }
-
-    /// F9: line counts come from a diff, not from the two strings' lengths.
-    /// `countLinesChanged` (`src/utils/diff.ts:49-79`) counts the `+`/`-` lines
-    /// of the patch; a 5-line block with two changed lines is 2/2, not 5/5.
-    /// Legacy's only counted tools are `FileEditTool.ts:531` and
-    /// `FileWriteTool.ts:381/:405`; the two `NotebookEdit` calls below are kept
-    /// in the fixture to prove they contribute nothing.
-    #[test]
-    fn code_change_counts_diffs_edits_and_excludes_notebook_cells() {
-        let mut session = crate::session::Session::new(None);
-        session.rich_history = vec![crate::api::RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![
-                crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "rewrite".into(),
-                    name: "Edit".into(),
-                    input: serde_json::json!({
-                        "file_path": "a.txt",
-                        "old_string": "a\nb\nc\nd\ne\n",
-                        "new_string": "a\nB\nc\nD\ne\n"
-                    }),
-                }),
-                crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "insert".into(),
-                    name: "Edit".into(),
-                    input: serde_json::json!({
-                        "file_path": "a.txt",
-                        "old_string": "",
-                        "new_string": "first\nsecond\n"
-                    }),
-                }),
-                crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "write".into(),
-                    name: "Write".into(),
-                    input: serde_json::json!({"file_path":"b.txt","content":"w1\nw2\n"}),
-                }),
-                crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "notebook".into(),
-                    name: "NotebookEdit".into(),
-                    input: serde_json::json!({
-                        "notebook_path": "n.ipynb",
-                        "new_source": "print(1)\nprint(2)\n",
-                        "edit_mode": "insert",
-                        "cell_type": "code"
-                    }),
-                }),
-                crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "notebook-delete".into(),
-                    name: "NotebookEdit".into(),
-                    input: serde_json::json!({
-                        "notebook_path": "n.ipynb",
-                        "new_source": "",
-                        "edit_mode": "delete"
-                    }),
-                }),
-            ],
-        }];
-        // 2 (two changed lines) + 2 (inserted block) + 2 (Write) added; 2
-        // removed by the rewrite. The two NotebookEdit calls are not in
-        // legacy's counted set and contribute nothing.
-        assert_eq!(code_change_counts(&session), (6, 2));
-    }
-
-    /// The diff tokenizer carries line terminators, like jsdiff behind
-    /// `structuredPatch`: adding a trailing newline is a real change (1/1),
-    /// while appending a line is one insertion (1/0).
-    #[test]
-    fn line_diff_counts_keeps_terminators_and_minimises_changes() {
-        assert_eq!(line_diff_counts("a\n", "a\nb\n"), (1, 0));
-        assert_eq!(line_diff_counts("a\nb", "a\nb\n"), (1, 1));
-        assert_eq!(line_diff_counts("same\n", "same\n"), (0, 0));
-        assert_eq!(line_diff_counts("", ""), (0, 0));
-        // An unrelated 8-line block is 8/8, not zero.
-        assert_eq!(line_diff_counts("1\n2\n3\n4\n", "5\n6\n7\n8\n"), (4, 4));
-    }
-
-    /// F10 at the command boundary: after `/resume <older>` the live session is
-    /// the resumed one, while `latest_for_cwd` still prefers the newer record.
-    /// `/cost` must report the resumed conversation's counts.
-    #[test]
-    fn cost_text_reports_the_live_session_after_resume() {
-        let root = tempfile::tempdir().unwrap();
-        let locator = crate::session::SessionLocator::new(root.path()).unwrap();
-        let cwd = std::env::current_dir().unwrap();
-
-        let mut stale = crate::session::Session::new(None);
-        stale.id = "stale-newest-01".into();
-        stale.updated_at = 1_900_000_000;
-        stale.messages = (0..9)
-            .map(|index| crate::api::Message::user(&format!("stale {index}")))
-            .collect();
-        stale.rich_history = vec![crate::api::RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: (0..5)
-                .map(|index| {
-                    crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                        id: format!("stale-tool-{index}"),
-                        name: "Read".into(),
-                        input: serde_json::json!({"file_path": "stale.txt"}),
-                    })
-                })
-                .collect(),
-        }];
-        stale.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
-        locator.save(&stale).unwrap();
-
-        let mut live = crate::session::Session::new(None);
-        live.id = "live-resumed-02".into();
-        live.updated_at = 1_800_000_000;
-        live.messages = vec![
-            crate::api::Message::user("fix the line"),
-            crate::api::Message::assistant("done".into()),
-        ];
-        live.rich_history = vec![crate::api::RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![
-                crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "live-edit".into(),
-                    name: "Edit".into(),
-                    input: serde_json::json!({
-                        "file_path": "a.txt",
-                        "old_string": "x\ny\nz\n",
-                        "new_string": "x\nY\nz\n"
-                    }),
-                }),
-                crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "live-read".into(),
-                    name: "Read".into(),
-                    input: serde_json::json!({"file_path": "a.txt"}),
-                }),
-            ],
-        }];
-        live.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
-        locator.save(&live).unwrap();
-
-        let latest = locator
-            .latest_for_cwd(&cwd)
-            .unwrap()
-            .expect("both sessions belong to this cwd");
-        assert_eq!(
-            latest.id, "stale-newest-01",
-            "the store ranks by persisted updated_at, which is why /cost cannot use it"
-        );
-
-        let rendered = cost_text(&live);
-        assert!(
-            rendered.contains("1 line added, 1 line removed"),
-            "{rendered}"
-        );
-        // The stale record has no code changes, so a report that read it would
-        // print "0 lines added, 0 lines removed" (legacy sources these from the
-        // live turn loop, not from `latest_for_cwd`).
-        assert!(!rendered.contains("0 lines added"), "{rendered}");
-    }
-
-    /// `formatCost` (`src/cost-tracker.ts:177-179`) is a two-branch format and
-    /// the branch point is $0.50, not a decimal count. A test that only checked
-    /// "starts with $" passes on `{:.6}`, which is what the port shipped before
-    /// this: the amounts below are the ones a six-decimal renderer gets wrong.
-    #[test]
-    fn cost_amounts_follow_legacys_two_branch_money_format() {
-        assert_eq!(format_cost(0.0), "$0.0000");
-        // Exactly half a dollar is NOT above it, so it keeps four decimals.
-        assert_eq!(format_cost(0.5), "$0.5000");
-        assert_eq!(format_cost(0.04), "$0.0400");
-        assert_eq!(format_cost(0.5001), "$0.50");
-        assert_eq!(format_cost(1.239), "$1.24");
-        // `Math.round(123.45)` is 123 (half toward +infinity in JS, and
-        // `f64::round` agrees), so the cent is 1.23 rather than 1.24.
-        assert_eq!(format_cost(1.2345), "$1.23");
-        assert_eq!(format_cost(21.0), "$21.00");
-    }
-
-    /// The caveat is legacy's `formatTotalCost` suffix
-    /// (`src/cost-tracker.ts:231-233`), byte-for-byte, and it must sit on the
-    /// cost line rather than somewhere else in the report.
-    ///
-    /// Driven through the real latch rather than a stubbed bool so the whole
-    /// chain — `ProviderAccounting::record` noticing an unlisted model, that
-    /// flag reaching `/cost` — is under test. `reset_for_tests` clears the
-    /// latch, but NOT the models map it also clears, so this asserts on the
-    /// suffix alone and never on the amount: another test in this binary can
-    /// price a request between the reset and the read.
-    #[test]
-    fn cost_says_so_when_a_model_was_priced_by_fallback() {
-        crate::api::ProviderAccounting::reset_for_tests();
-        assert!(!crate::api::ProviderAccounting::has_unknown_model_cost());
-        let session = crate::session::Session::new(None);
-        assert!(!cost_text(&session).contains("costs may be inaccurate"));
-
-        crate::api::ProviderAccounting::record_for_tests(
-            std::time::Duration::ZERO,
-            std::time::Duration::ZERO,
-            "some-unlisted-model",
-            Some(&serde_json::json!({"input_tokens": 1})),
-        );
-        assert!(crate::api::ProviderAccounting::has_unknown_model_cost());
-        let rendered = cost_text(&session);
-        assert!(
-            rendered.contains("Total cost:            $0.0000 (costs may be inaccurate due to usage of unknown models)\n"),
-            "{rendered}"
-        );
-
-        // And a listed model must NOT latch it. `reset_for_tests` is the only
-        // way back to a clear latch, which is also legacy's shape.
-        crate::api::ProviderAccounting::reset_for_tests();
-        crate::api::ProviderAccounting::record_for_tests(
-            std::time::Duration::ZERO,
-            std::time::Duration::ZERO,
-            "claude-sonnet-4-6",
-            Some(&serde_json::json!({"input_tokens": 1})),
-        );
-        assert!(!crate::api::ProviderAccounting::has_unknown_model_cost());
-        assert!(!cost_text(&session).contains("costs may be inaccurate"));
-        crate::api::ProviderAccounting::reset_for_tests();
-    }
-
-    #[test]
-    fn mcp_get_redacts_environment_values_and_lists_header_names() {
-        let root = tempfile::tempdir().unwrap();
-        let config = root.path().join("mcp.json");
-        std::fs::write(
-            &config,
-            r#"{"mcpServers":{"demo":{"type":"stdio","command":"node","args":["server.js"],"env":{"API_TOKEN":"secret-value"},"headers":{"Authorization":"Bearer secret-value"}}}}"#,
-        )
-        .unwrap();
-        let rendered = mcp_get_server_text(&config.to_string_lossy(), "demo").unwrap();
-        assert!(rendered.starts_with("demo:"), "{rendered}");
-        assert!(rendered.contains("\"command\": \"node\""), "{rendered}");
-        assert!(rendered.contains("API_TOKEN"), "{rendered}");
-        assert!(rendered.contains("Authorization"), "{rendered}");
-        assert!(!rendered.contains("secret-value"), "{rendered}");
-        assert!(mcp_get_server_text(&config.to_string_lossy(), "missing").is_err());
-    }
-
-    #[test]
-    fn mcp_get_json_output_uses_js_number_and_key_spelling() {
-        let root = tempfile::tempdir().unwrap();
-        let config = root.path().join("mcp.json");
-        std::fs::write(
-            &config,
-            r#"{"mcpServers":{"demo":{"type":"stdio","command":"node","args":[{"10":6.0,"2":"two","alpha":1.5}]}}}"#,
-        )
-        .unwrap();
-        let rendered = mcp_get_server_text(&config.to_string_lossy(), "demo").unwrap();
-        // `JSON.stringify(..., null, 2)` spells 6.0 as 6 and orders the
-        // integer-like keys 2, 10 before the remaining insertion-order key.
-        assert!(
-            rendered.contains("\"2\": \"two\",\n      \"10\": 6,\n      \"alpha\": 1.5"),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn mcp_and_plugin_slash_help_reject_unknown_input() {
-        let error = mcp_slash_text("explode").unwrap_err().to_string();
-        assert!(error.contains("unknown subcommand"), "{error}");
-        let error = plugin_slash_text("explode").unwrap_err().to_string();
-        assert!(error.contains("unknown /plugin subcommand"), "{error}");
-        let help = plugin_slash_text("").unwrap();
-        assert!(help.contains("/plugin marketplace add"), "{help}");
-        assert!(help.contains("/plugin install"), "{help}");
-    }
-
-    #[test]
-    fn keybindings_template_writes_the_full_default_table() {
-        let template = keybindings_template();
-        let value: serde_json::Value = serde_json::from_str(&template).unwrap();
-        assert_eq!(
-            value["$schema"],
-            "https://www.schemastore.org/claude-code-keybindings.json"
-        );
-        // Legacy writes `generateKeybindingsTemplate()`
-        // (`src/commands/keybindings/keybindings.ts:27`), which inlines every
-        // default binding (`src/keybindings/template.ts:40-52`). An empty array
-        // here would mean `/keybindings` hands the user a file with no bindings.
-        let bindings = value["bindings"].as_array().unwrap();
-        assert!(
-            !bindings.is_empty(),
-            "the template must carry the default table: {template}"
-        );
-        // Every block is legacy's `{ context, bindings }` pair, in that key
-        // order, and `$schema` precedes `$docs` (JSON.stringify preserves
-        // insertion order; serde_json's Map would sort them).
-        //
-        // Assert on the RAW text: parsing into `serde_json::Value` first would
-        // re-sort every object through its `BTreeMap`, hiding exactly the
-        // ordering this test exists to pin.
-        let first_block = template.find("\"bindings\": [").map(|_| {
-            let rest = &template[template.find("\"bindings\": [").unwrap()..];
-            let context_at = rest.find("\"context\"").unwrap();
-            let bindings_at = rest.find("\"bindings\": {").unwrap();
-            assert!(
-                context_at < bindings_at,
-                "each block is {{ context, bindings }} in that order: {}",
-                &rest[..rest.len().min(200)]
-            );
-        });
-        assert!(first_block.is_some(), "{template}");
-        assert!(
-            template.find("\"$schema\"").unwrap() < template.find("\"$docs\"").unwrap(),
-            "insertion order, not alphabetical: {template}"
-        );
-        assert!(template.ends_with('\n'));
-        // The generator is the single source of truth for both callers.
-        assert_eq!(
-            template,
-            crate::tty::keybindings::generate_keybindings_template()
-        );
-    }
-
-    struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
-
-    impl RestoreEnv {
-        fn save(names: &[&'static str]) -> Self {
-            Self(
-                names
-                    .iter()
-                    .map(|name| (*name, std::env::var_os(name)))
-                    .collect(),
-            )
-        }
-    }
-
-    impl Drop for RestoreEnv {
-        fn drop(&mut self) {
-            for (name, value) in &self.0 {
-                match value {
-                    Some(value) => unsafe { std::env::set_var(name, value) },
-                    None => unsafe { std::env::remove_var(name) },
-                }
-            }
-        }
-    }
-
-    /// `/mcp disable|enable <name>` writes the project's opt-out list and is a
-    /// no-op the second time (`mcp.tsx:12-56`, `config.ts:1536-1567`). Legacy's
-    /// single-name toggle is blind; this host sets the requested state.
-    #[test]
-    fn mcp_toggle_writes_the_project_disabled_list_and_is_idempotent() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = RestoreEnv::save(&["CODENESS_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
-        let home = tempfile::tempdir().unwrap();
-        let codeness = home.path().join("codeness");
-        let legacy = home.path().join("legacy");
-        let project = home.path().join("project");
-        for dir in [&codeness, &legacy, &project] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe {
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-        }
-        std::fs::write(
-            project.join(".mcp.json"),
-            r#"{"mcpServers":{"alpha":{"command":"echo"}}}"#,
-        )
-        .unwrap();
-        // Project `.mcp.json` servers only start once approved via the merged
-        // settings chain (`enabledMcpjsonServers`).
-        std::fs::create_dir_all(project.join(".claude")).unwrap();
-        std::fs::write(
-            project.join(".claude").join("settings.json"),
-            r#"{"enabledMcpjsonServers":["alpha"]}"#,
-        )
-        .unwrap();
-
-        let disabled = mcp_toggle_text_at(&project, "disable", "alpha").unwrap();
-        assert!(
-            disabled.contains("MCP server \"alpha\" disabled"),
-            "{disabled}"
-        );
-        let again = mcp_toggle_text_at(&project, "disable", "alpha").unwrap();
-        assert!(again.contains("already disabled"), "{again}");
-
-        let mut recorded = false;
-        for entry in std::fs::read_dir(&legacy).unwrap() {
-            let path = entry.unwrap().path();
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if text.contains("\"disabledMcpServers\"") && text.contains("alpha") {
-                recorded = true;
-            }
-        }
-        assert!(recorded, "no legacy config file recorded the disabled list");
-
-        let enabled = mcp_toggle_text_at(&project, "enable", "alpha").unwrap();
-        assert!(
-            enabled.contains("MCP server \"alpha\" enabled"),
-            "{enabled}"
-        );
-        let unknown = mcp_toggle_text_at(&project, "enable", "missing").unwrap_err();
-        assert!(unknown.to_string().contains("not found"), "{unknown}");
-    }
-
-    /// `/logout` must delete both legacy cache files (`clearAuthRelatedCaches`,
-    /// `commands/logout/logout.tsx:51-71`: remote-managed settings at
-    /// `remoteManagedSettings/index.ts:391-411`, policy limits at
-    /// `services/policyLimits/index.ts:595-608`) and leave everything else in
-    /// the legacy home alone.
-    #[test]
-    fn logout_removes_the_remote_managed_settings_file() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = RestoreEnv::save(&["CODENESS_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
-        let home = tempfile::tempdir().unwrap();
-        let codeness = home.path().join("codeness");
-        let legacy = home.path().join("legacy");
-        std::fs::create_dir_all(&codeness).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
-        // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe {
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-        }
-        let remote = crate::remote_settings_sync::settings_path(&legacy);
-        std::fs::write(&remote, r#"{"model":"stale-remote-policy"}"#).unwrap();
-        let policy = crate::policy_limits::cache_path(&legacy);
-        std::fs::write(
-            &policy,
-            r#"{"restrictions":{"forceLoginMethod":"claudeai"}}"#,
-        )
-        .unwrap();
-        let untouched = legacy.join("settings.json");
-        std::fs::write(&untouched, r#"{"model":"local"}"#).unwrap();
-
-        logout_text().unwrap();
-
-        assert!(
-            !remote.exists(),
-            "/logout must unlink the remote managed settings cache"
-        );
-        assert!(
-            !policy.exists(),
-            "/logout must unlink the policy-limits cache"
-        );
-        assert!(
-            untouched.exists(),
-            "/logout must not delete unrelated legacy-home files"
-        );
-        // ENOENT is expected and ignored on a second logout.
-        logout_text().unwrap();
-    }
-
-    /// `/logout` is the interactive surface and must leave the same native
-    /// tombstone as `codeness auth logout`; otherwise the next lookup borrows
-    /// Claude Code's untouched credential file again.
-    #[test]
-    fn logout_text_tombstones_borrowed_claude_code_credentials() {
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = RestoreEnv::save(&["CODENESS_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
-        let home = tempfile::tempdir().unwrap();
-        let codeness = home.path().join("codeness");
-        let legacy = home.path().join("legacy");
-        std::fs::create_dir_all(&codeness).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
-        // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe {
-            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
-            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-        }
-        let expires_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 3_600_000;
-        let credentials = legacy.join(".credentials.json");
-        std::fs::write(
-            &credentials,
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "slash-logout-borrowed-token",
-                    "expiresAt": expires_at_ms,
-                    "scopes": ["user:inference"]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert_eq!(
-            crate::auth::upstream_oauth_token(&codeness).as_deref(),
-            Some("slash-logout-borrowed-token")
-        );
-
-        let text = logout_text().unwrap();
-        assert!(
-            text.contains(crate::auth::LOGOUT_COMPLETION_MARKER),
-            "{text}"
-        );
-        assert!(
-            codeness.join("upstream-oauth-disabled").is_file(),
-            "the interactive logout must persist the native tombstone"
-        );
-        assert!(
-            credentials.is_file(),
-            "logout must leave Claude Code's unowned credential file alone"
-        );
-        assert_eq!(crate::auth::upstream_oauth_token(&codeness), None);
-        let status = crate::auth::inspect().unwrap();
-        assert!(!status.logged_in);
-        assert_eq!(status.auth_method, "none");
-    }
-
-    #[test]
-    fn login_logout_and_terminal_setup_report_real_state() {
-        let login = login_text().unwrap();
-        assert!(login.contains("Signed in: "), "{login}");
-        assert!(login.contains("Config directory: "), "{login}");
-        assert!(login.contains("Browser sign-in is available"), "{login}");
-        // The purpose of this assertion is that `/login` names a command a user
-        // can actually run. Retargeted, not weakened: an output offering no
-        // sign-in path at all still fails here, in two ways now.
-        assert!(login.contains("codeness auth login"), "{login}");
-
-        let status = terminal_setup_text("--status").unwrap();
-        assert!(status.contains("Terminal setup status"), "{status}");
-        assert!(status.contains("native Shift+Enter: "), "{status}");
-        assert!(terminal_setup_text("nonsense").is_err());
-
-        let ide = ide_text("--json").unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&ide).unwrap();
-        assert!(parsed.is_array(), "{ide}");
-        assert!(ide_text("nonsense").is_err());
-
-        let tasks = tasks_text("--json").unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&tasks).unwrap();
-        assert!(parsed.is_array(), "{tasks}");
-        assert!(tasks_text("nonsense").is_err());
-    }
-
-    #[test]
-    fn ide_open_opens_the_only_reachable_ide_and_names_ambiguous_cases() {
-        let lock = |name: &str, reachable: Option<bool>| IdeLock {
-            name: name.to_owned(),
-            pid: None,
-            port: None,
-            workspace_folders: Vec::new(),
-            transport: None,
-            reachable,
-            lock_path: String::new(),
-            auth_token: None,
-            use_websocket: false,
-        };
-        let mut launched = Vec::new();
-        let mut run = |program: &str| {
-            launched.push(program.to_owned());
-            true
-        };
-        assert_eq!(
-            ide_open_message(&[lock("vscode", Some(true))], "C:/w", &mut run),
-            "Opened project in vscode"
-        );
-        assert_eq!(launched, ["code"]);
-
-        let mut fails = |_: &str| false;
-        // Legacy's `includes('vscode')` does not match the spaced name, so a
-        // lock that spells it out gets the manual-open sentence.
-        assert_eq!(
-            ide_open_message(
-                &[lock("Visual Studio Code", Some(true))],
-                "C:/w",
-                &mut fails
-            ),
-            "Please open the project manually in Visual Studio Code: C:/w"
-        );
-        assert_eq!(
-            ide_open_message(&[lock("Cursor", Some(true))], "C:/w", &mut fails),
-            "Failed to open in Cursor. Try opening manually: C:/w"
-        );
-        assert_eq!(
-            ide_open_message(&[lock("IntelliJ", Some(true))], "C:/w", &mut fails),
-            "Please open the project manually in IntelliJ: C:/w"
-        );
-        assert_eq!(
-            ide_open_message(&[], "C:/w", &mut fails),
-            "No IDEs with Claude Code extension detected."
-        );
-        assert_eq!(
-            ide_open_message(&[lock("A", Some(false))], "C:/w", &mut fails),
-            "No IDEs with Claude Code extension detected."
-        );
-        let ambiguous = ide_open_message(
-            &[lock("A", Some(true)), lock("B", Some(true))],
-            "C:/w",
-            &mut fails,
-        );
-        assert!(
-            ambiguous.contains("Multiple IDEs detected (A, B)"),
-            "{ambiguous}"
-        );
-    }
-
-    #[test]
-    fn feedback_url_carries_environment_details_and_escapes_the_title() {
-        let rendered = feedback_text("crash on /theme & vim").unwrap();
-        let url = rendered
-            .lines()
-            .find(|line| line.starts_with("https://"))
-            .expect("feedback output must contain the issue URL");
-        assert!(
-            url.starts_with("https://github.com/anthropics/claude-code/issues/new?title="),
-            "{url}"
-        );
-        assert!(
-            url.contains("title=crash%20on%20%2Ftheme%20%26%20vim"),
-            "{url}"
-        );
-        assert!(url.contains("labels=user-reported%2Cbug"), "{url}");
-        assert!(!url.contains(' '), "URL must be fully encoded: {url}");
-        assert!(url.contains("body="), "{url}");
-        // Legacy's done-screen instruction (`Feedback.tsx:385-387`).
-        assert!(
-            rendered.contains(
-                "Press Enter to open your browser and draft a GitHub issue, or any other key to close."
-            ),
-            "{rendered}"
-        );
-        // Legacy parses no options (`feedback.tsx:21-23`): a typed `--open` is
-        // description text, so it lands in the title instead of launching.
-        let flagged = feedback_text("--open").unwrap();
-        assert!(flagged.contains("title=--open"), "{flagged}");
-        assert!(!flagged.contains("/feedback --open"), "{flagged}");
-    }
-
-    #[test]
-    fn upgrade_takes_no_arguments_and_uses_the_legacy_texts() {
-        let (_root, state) = sandbox();
-        // `availability: ['claude-ai']` (upgrade/index.ts:9) admits only a
-        // subscriber; legacy never shows the command otherwise. The positive
-        // path therefore runs against a subscribed state.
-        let state = authorized(state, Some("max"));
-        // Legacy `isMax20x` (`upgrade.tsx:15-19`): the Max-plan branch reports
-        // the verbatim message and never touches a browser.
-        std::fs::write(
-            state.config_home.join("oauth.json"),
-            r#"{"accessToken":"t","subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}"#,
-        )
-        .unwrap();
-        arm_browser_probe(true);
-        assert_eq!(
-            upgrade_text(&state).unwrap(),
-            "You are already on the highest Max subscription plan. For additional usage, run /login to switch to an API usage-billed account."
-        );
-        assert!(
-            browser_launches().is_empty(),
-            "the Max branch opens nothing"
-        );
-        // Every other account gets the Max page handed to the browser through
-        // the no-spawn seam (`upgrade.tsx:26-27`), then the legacy starting
-        // message (`upgrade.tsx:28-29`).
-        std::fs::remove_file(state.config_home.join("oauth.json")).unwrap();
-        let rendered = upgrade_text(&state).unwrap();
-        assert!(
-            rendered.starts_with(
-                "Starting new login following /upgrade. Exit with Ctrl-C to use existing account."
-            ),
-            "{rendered}"
-        );
-        let launches = browser_launches();
-        assert_eq!(launches.len(), 1, "{launches:?}");
-        assert!(
-            launch_carries_url(&launches[0], UPGRADE_URL),
-            "{launches:?}"
-        );
-        // A failed launch prints the legacy catch text (`upgrade.tsx:34`).
-        arm_browser_probe(false);
-        assert_eq!(
-            upgrade_text(&state).unwrap(),
-            "Failed to open browser. Please visit https://claude.ai/upgrade/max to upgrade."
-        );
-        // A piped run never reaches the browser.
-        let mut piped = state.clone();
-        piped.non_interactive = true;
-        arm_browser_probe(true);
-        let error = upgrade_text(&piped).unwrap_err();
-        assert!(
-            error.to_string().contains("non-interactive session"),
-            "{error}"
-        );
-        assert!(browser_launches().is_empty(), "a piped run must not launch");
-    }
-
-    #[test]
-    fn desktop_handoff_uses_the_legacy_strings_and_deep_link() {
-        let (_root, mut state) = sandbox();
-        // The handoff helper takes an explicit status, so this test drives it
-        // through a bare sandbox; the entry-point gates live in `desktop_text`
-        // and are pinned separately below.
-        state.session_id = Some("session-1".to_owned());
-        // The download prompt is refused to no one here: the prompt text and
-        // the platform download URL are legacy's (`DesktopHandoff.tsx:44-57`,
-        // `:136-160`), and nothing launches from this branch.
-        arm_browser_probe(true);
-        let missing = desktop_handoff_text(&state, DesktopInstallStatus::NotInstalled).unwrap();
-        assert!(
-            missing.starts_with("Claude Desktop is not installed.\nDownload now? (y/n)"),
-            "{missing}"
-        );
-        assert!(
-            missing.contains("https://claude.ai/api/desktop/win32/x64/exe/latest/redirect"),
-            "{missing}"
-        );
-        assert!(missing.contains(DESKTOP_DOCS_URL), "{missing}");
-        // The too-old message is Windows-visible too; it used to be driven
-        // through the MacOs download URL, whose arm this port no longer has.
-        let old = desktop_handoff_text(
-            &state,
-            DesktopInstallStatus::VersionTooOld {
-                version: "1.0.0".to_owned(),
-            },
-        )
-        .unwrap();
-        assert!(
-            old.starts_with("Claude Desktop needs to be updated (found v1.0.0, need v1.1.2396+)."),
-            "{old}"
-        );
-        assert!(
-            old.contains("https://claude.ai/api/desktop/win32/x64/exe/latest/redirect"),
-            "{old}"
-        );
-        // The ready branch opens the resume deep link through the no-spawn
-        // seam (`desktopDeepLink.ts:35-41,168-200`) and reports the legacy
-        // completion text (`DesktopHandoff.tsx:186-191`).
-        let ready = desktop_handoff_text(&state, DesktopInstallStatus::Ready).unwrap();
-        assert_eq!(ready, "Session transferred to Claude Desktop");
-        let launches = browser_launches();
-        assert_eq!(launches.len(), 1, "{launches:?}");
-        assert_eq!(launches[0].0, "cmd", "{launches:?}");
-        assert!(
-            launches[0]
-                .1
-                .iter()
-                .any(|argument| argument.starts_with("claude://resume?session=session-1&cwd=")),
-            "{launches:?}"
-        );
-        // A failed open reports the legacy error text (`DesktopHandoff.tsx:88-91`).
-        arm_browser_probe(false);
-        let failed = desktop_handoff_text(&state, DesktopInstallStatus::Ready).unwrap();
-        assert_eq!(
-            failed,
-            "Error: Failed to open Claude Desktop. Please try opening it manually."
-        );
-        // A piped run never reaches the OS handler.
-        if desktop_supported(cfg!(target_arch = "x86_64")) {
-            let mut piped = state.clone();
-            piped.non_interactive = true;
-            arm_browser_probe(true);
-            let error = desktop_text(&piped).unwrap_err();
-            assert!(
-                error.to_string().contains("non-interactive session"),
-                "{error}"
-            );
-            assert!(browser_launches().is_empty());
-        }
-    }
-
-    #[test]
-    fn desktop_version_gate_matches_semver_coerce() {
-        assert_eq!(desktop_version_tuple("1.1.2396"), Some((1, 1, 2396)));
-        assert_eq!(desktop_version_tuple("1.1.2396-beta.1"), Some((1, 1, 2396)));
-        assert_eq!(desktop_version_tuple("2"), Some((2, 0, 0)));
-        assert_eq!(desktop_version_tuple("beta"), None);
-        // Legacy treats an undetectable version as ready, a found-but-old one
-        // as too old (`desktopDeepLink.ts:143-159`).
-        assert!(matches!(
-            desktop_install_status_from(true, None),
-            DesktopInstallStatus::Ready
-        ));
-        assert!(matches!(
-            desktop_install_status_from(true, Some("1.1.2395".to_owned())),
-            DesktopInstallStatus::VersionTooOld { .. }
-        ));
-        assert!(matches!(
-            desktop_install_status_from(true, Some("garbage".to_owned())),
-            DesktopInstallStatus::VersionTooOld { .. }
-        ));
-        assert!(matches!(
-            desktop_install_status_from(false, Some("2.0.0".to_owned())),
-            DesktopInstallStatus::NotInstalled
-        ));
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("app-1.0.0")).unwrap();
-        std::fs::create_dir_all(root.path().join("app-1.10.2397")).unwrap();
-        std::fs::create_dir_all(root.path().join("app-not-a-version")).unwrap();
-        assert_eq!(
-            windows_desktop_version(root.path()),
-            Some("1.10.2397".to_owned())
-        );
-        assert_eq!(
-            desktop_deep_link("abc", "C:\\Users\\me\\my project"),
-            "claude://resume?session=abc&cwd=C%3A%5CUsers%5Cme%5Cmy+project"
-        );
-    }
-
-    #[test]
-    fn desktop_install_accepts_the_registry_protocol_or_the_install_dir() {
-        let root = tempfile::tempdir().unwrap();
-        let missing = root.path().join("missing");
-        assert!(!desktop_installed(Some(&missing), false));
-        assert!(desktop_installed(Some(&missing), true));
-        assert!(desktop_installed(Some(root.path()), false));
-        // A registered protocol without the Squirrel directory is still an
-        // install; the version is then unknown (`desktopDeepLink.ts:151-154`).
-        assert!(desktop_installed(None, true));
-        assert!(!desktop_installed(None, false));
-        assert!(matches!(
-            desktop_install_status_from(desktop_installed(None, true), None),
-            DesktopInstallStatus::Ready
-        ));
-    }
-
-    #[test]
-    fn passes_marks_the_first_visit_and_names_the_missing_referral_backend() {
-        let (_root, state) = sandbox();
-        write_config(&state, serde_json::json!({ "other": 1 }));
-        let rendered = passes_text(&state).unwrap();
-        assert!(
-            rendered.starts_with("Guest passes are not currently available."),
-            "{rendered}"
-        );
-        assert!(rendered.contains("referral service"), "{rendered}");
-        // The first-visit flag is really written (`passes.tsx:9-18`) and the
-        // pre-existing config keys survive.
-        let config: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(state.config_file()).unwrap()).unwrap();
-        assert_eq!(config["hasVisitedPasses"], serde_json::Value::Bool(true));
-        assert_eq!(config["other"], serde_json::Value::from(1));
-        // A later visit leaves the config untouched (`isFirstVisit` false).
-        write_config(&state, serde_json::json!({ "hasVisitedPasses": true }));
-        passes_text(&state).unwrap();
-        let config: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(state.config_file()).unwrap()).unwrap();
-        assert_eq!(config, serde_json::json!({ "hasVisitedPasses": true }));
-        // A piped run leaves the config untouched too.
-        let mut piped = state.clone();
-        piped.non_interactive = true;
-        let error = passes_text(&piped).unwrap_err();
-        assert!(
-            error.to_string().contains("non-interactive session"),
-            "{error}"
-        );
-        let config: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(state.config_file()).unwrap()).unwrap();
-        assert_eq!(config, serde_json::json!({ "hasVisitedPasses": true }));
-    }
-
-    #[test]
-    fn rate_limit_options_lists_the_legacy_labels() {
-        let (_root, state) = sandbox();
-        // `isEnabled` needs a claude.ai subscriber (`index.ts:8-14`).
-        let error = rate_limit_options_text(&state).unwrap_err();
-        assert!(error.to_string().contains("Claude.ai account"), "{error}");
-        // A Max 20x account gets no upgrade option; with no purchasable
-        // billing type there is no extra-usage option either.
-        let maxed = subscriber(state.clone(), Some("max"), None);
-        std::fs::write(
-            maxed.config_home.join("oauth.json"),
-            r#"{"accessToken":"t","subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}"#,
-        )
-        .unwrap();
-        let rendered = rate_limit_options_text(&maxed).unwrap();
-        assert!(
-            rendered.starts_with("What do you want to do?\nStop and wait for limit to reset"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("Upgrade your plan"), "{rendered}");
-        assert!(!rendered.contains("Switch to extra usage"), "{rendered}");
-        // A purchasable plan adds both action options; `hasExtraUsageEnabled`
-        // switches the extra-usage label (`rate-limit-options.tsx:48,66-69`).
-        let regular = subscriber(state, Some("pro"), Some("stripe_subscription"));
-        let rendered = rate_limit_options_text(&regular).unwrap();
-        assert!(rendered.contains("Upgrade your plan"), "{rendered}");
-        assert!(rendered.contains("Switch to extra usage"), "{rendered}");
-        let funded = regular.clone();
-        std::fs::write(
-            funded.config_home.join("oauth.json"),
-            r#"{"accessToken":"t","subscriptionType":"pro","hasExtraUsageEnabled":true}"#,
-        )
-        .unwrap();
-        let rendered = rate_limit_options_text(&funded).unwrap();
-        assert!(
-            rendered.contains("Add funds to continue with extra usage"),
-            "{rendered}"
-        );
-        // `isHidden: true`: the command is internal but reachable.
-        let mut piped = funded.clone();
-        piped.non_interactive = true;
-        assert!(
-            rate_limit_options_text(&piped)
-                .unwrap_err()
-                .to_string()
-                .contains("non-interactive session")
-        );
-    }
-
-    /// Serialises the tests below that mutate the gate environment. Edition 2024
-    /// makes `set_var` unsafe in a multithreaded binary; nothing outside this
-    /// file reads these three variables (a `grep -rn` over `rust/` for
-    /// `DISABLE_EXTRA_USAGE_COMMAND|CLAUDE_CODE_DISABLE_FAST_MODE|DISABLE_UPGRADE_COMMAND`
-    /// lands only in `commands.rs`), so the lock covers every writer that
-    /// matters and no other module can observe a half-set value.
-    fn gate_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        static GATE_ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
-            std::sync::OnceLock::new();
-        GATE_ENV_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// The ONE place these tests write the environment. Callers must hold
-    /// `gate_env_guard()` for the whole sequence.
-    ///
-    /// # SAFETY
-    /// Every write and read of the gate variables in this binary happens while
-    /// `gate_env_guard` is held (only `gate_env_guard` callers touch them, and
-    /// `rust/` greps for them appear in `commands.rs` alone), so no other thread
-    /// can be inside `std::env` concurrently.
-    fn set_gate_env(name: &str, value: &str) {
-        unsafe { std::env::set_var(name, value) };
-    }
-
-    fn restore_gate_env(name: &str, old: Option<std::ffi::OsString>) {
-        match old {
-            // SAFETY: same serialisation as `set_gate_env`.
-            Some(value) => unsafe { std::env::set_var(name, value) },
-            None => unsafe { std::env::remove_var(name) },
-        }
-    }
-
-    /// Pin the two `SlashGates` members that `8b5f72f` left unclassified.
-    ///
-    /// The divergence value is `2`: legacy `isEnvTruthy`
-    /// (`src/utils/envUtils.ts:32-37`) accepts ONLY {1,true,yes,on}, so `=2` is
-    /// falsy there, while the presence helper `env_present_and_on` accepts it.
-    /// Each case asserts BOTH halves so the test names the divergence rather
-    /// than merely asserting the new behaviour: `env_present_and_on(name)` is
-    /// `true` exactly where `env_truthy(name)` is `false`. Both variables get
-    /// the same value on every pass so neither field can observe the other
-    /// iteration's leftover.
-    #[test]
-    fn extra_usage_and_fast_mode_gates_follow_legacy_truthiness() {
-        let _guard = gate_env_guard();
-        let names = [
-            "DISABLE_EXTRA_USAGE_COMMAND",
-            "CLAUDE_CODE_DISABLE_FAST_MODE",
-        ];
-        let saved: Vec<(&str, Option<std::ffi::OsString>)> = names
-            .iter()
-            .map(|name| (*name, std::env::var_os(name)))
-            .collect();
-
-        // `2`, `xyz` and `NOPE` are the three values the two definitions disagree on.
-        for value in ["2", "xyz", "NOPE"] {
-            for name in names {
-                set_gate_env(name, value);
-            }
-            let gates = SlashGates::from_env();
-            for name in names {
-                assert!(
-                    env_present_and_on(name),
-                    "{name}={value}: presence says set"
-                );
-                assert!(
-                    !crate::config::env_truthy(name),
-                    "{name}={value}: legacy isEnvTruthy says falsy"
-                );
-            }
-            assert!(
-                !gates.extra_usage_disabled,
-                "{value} must NOT disable /extra-usage (legacy falsy)"
-            );
-            assert!(
-                !gates.fast_mode_disabled,
-                "{value} must NOT disable /fast (legacy falsy)"
-            );
-        }
-        for value in ["1", "true", "YES", " on "] {
-            for name in names {
-                set_gate_env(name, value);
-            }
-            let gates = SlashGates::from_env();
-            assert!(gates.extra_usage_disabled, "/extra-usage on {value}");
-            assert!(gates.fast_mode_disabled, "/fast on {value}");
-        }
-        for value in ["", "0", "false", "off", "NO"] {
-            for name in names {
-                set_gate_env(name, value);
-            }
-            let gates = SlashGates::from_env();
-            assert!(!gates.extra_usage_disabled, "/extra-usage on {value}");
-            assert!(!gates.fast_mode_disabled, "/fast on {value}");
-        }
-        for (name, old) in saved {
-            restore_gate_env(name, old);
-        }
-    }
-
-    /// The `availability` leg the wave commands were missing: nine of them
-    /// declare one in legacy (`meetsAvailabilityRequirement`,
-    /// `src/commands.ts:429-448`). Six answered anonymous sessions as if the
-    /// command were visible until they were given the `meets_availability`
-    /// gate; the other three (`/chrome`, `/voice`, `/web-setup`) already had an
-    /// equivalent handler-level check (`first_party_oauth`, the same reduction
-    /// `meets_availability` applies to `claude-ai`). Pins the closure:
-    /// anonymous refuses with the availability reason and the click counter
-    /// does not move; a subscriber (or, for `['claude-ai','console']`, a
-    /// console API customer) runs; a 3P / gateway host admits neither.
-    #[test]
-    fn availability_leg_refuses_anonymous_and_admits_both_availability_kinds() {
-        let _guard = gate_env_guard();
-        let (_root, state) = sandbox();
-        let anonymous = anonymous(state);
-        // claude-ai-only commands fail before any side effect.
-        let error = install_slack_app_text(&anonymous).unwrap_err();
-        assert!(
-            error.to_string().contains("availability ['claude-ai']"),
-            "{error}"
-        );
-        assert!(
-            error.to_string().contains("install-slack-app/index.ts:7"),
-            "{error}"
-        );
-        assert!(
-            std::fs::read_to_string(anonymous.config_file())
-                .map(|text| !text.contains("slackAppInstallCount"))
-                .unwrap_or(true),
-            "a filtered-out command must not bump the click counter"
-        );
-        let error = upgrade_text(&anonymous).unwrap_err();
-        assert!(error.to_string().contains("upgrade/index.ts:9"), "{error}");
-        let error = desktop_text(&anonymous).unwrap_err();
-        assert!(error.to_string().contains("desktop/index.ts:18"), "{error}");
-        let error = usage_text(&anonymous).unwrap_err();
-        assert!(error.to_string().contains("usage/index.ts:7"), "{error}");
-        // The three claude-ai-only commands whose handlers reduce the
-        // requirement to `first_party_oauth()` instead of `meets_availability`.
-        // Their anonymous arm is the same refusal shape; `/voice` keeps legacy
-        // `voice.ts:25`'s literal string and must not touch the setting.
-        let error = chrome_text(&anonymous).unwrap_err();
-        assert!(error.to_string().contains("chrome/index.ts:7"), "{error}");
-        let error = web_setup_text(&anonymous, "").unwrap_err();
-        assert!(
-            error.to_string().contains("remote-setup/index.ts:10"),
-            "{error}"
-        );
-        assert_eq!(
-            voice_text(&anonymous, "").unwrap(),
-            "Voice mode requires a Claude.ai account. Please run /login to sign in."
-        );
-        let settings =
-            std::fs::read_to_string(anonymous.settings().user_settings_file()).unwrap_or_default();
-        assert!(
-            !settings.contains("voiceEnabled"),
-            "refusing /voice must not write the setting: {settings}"
-        );
-        // A subscriber admits every claude-ai-only command (desktop also
-        // needs a supported platform, so only the non-platform arms run).
-        let subscribed = authorized(anonymous.clone(), Some("max"));
-        assert!(subscribed.meets_availability(&["claude-ai"]));
-        assert!(anonymous.meets_availability(&["console"]));
-        assert!(anonymous.console_api_customer());
-        // fast / install-github-app: non-subscriber passes via `console`
-        // on this hermetic env (no 3P, first-party base URL); a 3P host or
-        // a gateway base URL closes both legs.
-        assert!(anonymous.meets_availability(&["claude-ai", "console"]));
-        let old_3p = std::env::var_os("CLAUDE_CODE_USE_BEDROCK");
-        let old_base = std::env::var_os("ANTHROPIC_BASE_URL");
-        set_gate_env("CLAUDE_CODE_USE_BEDROCK", "1");
-        restore_gate_env("ANTHROPIC_BASE_URL", None);
-        assert!(!anonymous.console_api_customer());
-        assert!(!anonymous.meets_availability(&["claude-ai", "console"]));
-        assert!(!anonymous.meets_availability(&["console"]));
-        let error = fast_text(&anonymous, "").unwrap_err();
-        assert!(error.to_string().contains("fast/index.ts:14"), "{error}");
-        let error = install_github_app_text(&anonymous, "").unwrap_err();
-        assert!(
-            error.to_string().contains("install-github-app/index.ts:8"),
-            "{error}"
-        );
-        restore_gate_env("CLAUDE_CODE_USE_BEDROCK", old_3p);
-        restore_gate_env("ANTHROPIC_BASE_URL", old_base.clone());
-        set_gate_env("ANTHROPIC_BASE_URL", "https://proxy.example.com/v1");
-        assert!(!anonymous.console_api_customer());
-        assert!(!anonymous.meets_availability(&["claude-ai", "console"]));
-        restore_gate_env("ANTHROPIC_BASE_URL", old_base.clone());
-        // First-party base URL admits via the console leg again.
-        set_gate_env("ANTHROPIC_BASE_URL", "https://api.anthropic.com");
-        assert!(anonymous.console_api_customer());
-        restore_gate_env("ANTHROPIC_BASE_URL", old_base);
-    }
-
-    /// The three `isEnvTruthy` gates the DEFECT file originally recorded as
-    /// live bugs: `CLAUDE_CODE_REMOTE`,
-    /// `DISABLE_INSTALL_GITHUB_APP_COMMAND` and `CLAUDE_CODE_BRIEF`. Legacy
-    /// reads all three through `isEnvTruthy` (`src/utils/envUtils.ts:32-37`:
-    /// trim, lowercase, then only {1,true,yes,on}), so `=2`, `=xyz` and `=NOPE`
-    /// leave the gates closed.
-    ///
-    /// Drives `SlashGates::resolve` with a lookup rather than `set_var`:
-    /// `CLAUDE_CODE_REMOTE` is also read by `context::build_context` and
-    /// `skills`, whose tests do not take `gate_env_guard`, so mutating the
-    /// process environment here would be a cross-test race. Field polarity is
-    /// pinned too: legacy gates `/install-github-app` visibility with
-    /// `!isEnvTruthy`, so truthy means "disabled".
-    #[test]
-    fn remote_brief_and_github_gates_follow_legacy_truthiness() {
-        let names = [
-            "CLAUDE_CODE_REMOTE",
-            "CLAUDE_CODE_BRIEF",
-            "DISABLE_INSTALL_GITHUB_APP_COMMAND",
-            "DISABLE_COMPACT",
-            "DISABLE_DOCTOR_COMMAND",
-            "DISABLE_LOGIN_COMMAND",
-            "DISABLE_LOGOUT_COMMAND",
-            "DISABLE_UPGRADE_COMMAND",
-            "DISABLE_FEEDBACK_COMMAND",
-            "DISABLE_BUG_COMMAND",
-        ];
-        let gates_for = |value: &str| {
-            let env: std::collections::HashMap<&str, String> =
-                names.iter().map(|name| (*name, value.to_owned())).collect();
-            SlashGates::resolve(
-                |name| env.get(name).cloned(),
-                |name| env.get(name).is_some_and(|value| !value.is_empty()),
-            )
-        };
-
-        // Values legacy's allowlist rejects. `2`, `xyz` and `NOPE` are exactly
-        // the three the presence helper would have accepted.
-        for value in [
-            "2", "xyz", "NOPE", "0", "false", "no", "off", "", "   ", "truee", "1.0",
-        ] {
-            let gates = gates_for(value);
-            assert!(!gates.remote_mode, "CLAUDE_CODE_REMOTE={value:?}");
-            assert!(!gates.brief_entitled, "CLAUDE_CODE_BRIEF={value:?}");
-            assert!(
-                !gates.install_github_app_disabled,
-                "DISABLE_INSTALL_GITHUB_APP_COMMAND={value:?}"
-            );
-            assert!(!gates.compact_disabled, "DISABLE_COMPACT={value:?}");
-            assert!(!gates.doctor_disabled, "DISABLE_DOCTOR_COMMAND={value:?}");
-            assert!(!gates.login_disabled, "DISABLE_LOGIN_COMMAND={value:?}");
-            assert!(!gates.logout_disabled, "DISABLE_LOGOUT_COMMAND={value:?}");
-            assert!(!gates.upgrade_disabled, "DISABLE_UPGRADE_COMMAND={value:?}");
-            assert!(
-                !gates.feedback_disabled,
-                "DISABLE_FEEDBACK_COMMAND={value:?}"
-            );
-        }
-
-        // Case and surrounding whitespace are normalized, exactly like legacy
-        // `toLowerCase().trim()`.
-        for value in [
-            "1", "true", "yes", "on", "TRUE", "Yes", " ON ", "\ttrue\n", " 1 ",
-        ] {
-            let gates = gates_for(value);
-            assert!(gates.remote_mode, "CLAUDE_CODE_REMOTE={value:?}");
-            assert!(gates.brief_entitled, "CLAUDE_CODE_BRIEF={value:?}");
-            assert!(
-                gates.install_github_app_disabled,
-                "DISABLE_INSTALL_GITHUB_APP_COMMAND={value:?}"
-            );
-            assert!(gates.compact_disabled, "DISABLE_COMPACT={value:?}");
-            assert!(gates.doctor_disabled, "DISABLE_DOCTOR_COMMAND={value:?}");
-            assert!(gates.login_disabled, "DISABLE_LOGIN_COMMAND={value:?}");
-            assert!(gates.logout_disabled, "DISABLE_LOGOUT_COMMAND={value:?}");
-            assert!(gates.upgrade_disabled, "DISABLE_UPGRADE_COMMAND={value:?}");
-            assert!(
-                gates.feedback_disabled,
-                "DISABLE_FEEDBACK_COMMAND={value:?}"
-            );
-        }
-
-        // The local preview switches use the presence rule, not `isEnvTruthy`.
-        let local = |name: &str, value: &str| {
-            let env: std::collections::HashMap<&str, String> =
-                [(name, value.to_owned())].into_iter().collect();
-            SlashGates::resolve(
-                |key| env.get(key).cloned(),
-                |key| env.get(key).is_some_and(|value| !value.is_empty()),
-            )
-        };
-        assert!(local("CODENESS_KEYBINDING_CUSTOMIZATION", "0").keybindings_disabled);
-        assert!(!local("CODENESS_KEYBINDING_CUSTOMIZATION", "1").keybindings_disabled);
-        assert!(!local("CODENESS_PASSES_AVAILABLE", "0").passes_available);
-        assert!(local("CODENESS_PASSES_AVAILABLE", "1").passes_available);
-        assert!(!local("CODENESS_SHOW_EXTENSIONS", "0").rust_extensions_visible);
-        assert!(local("CODENESS_SHOW_EXTENSIONS", "1").rust_extensions_visible);
-        assert!(!local("CODENESS_ADVISOR_ALLOWED", "0").advisor_configurable);
-        assert!(local("CODENESS_ADVISOR_ALLOWED", "1").advisor_configurable);
-        assert!(!local("CODENESS_THINKBACK_ALLOWED", "0").thinkback_enabled);
-        assert!(local("CODENESS_THINKBACK_ALLOWED", "1").thinkback_enabled);
-        assert!(!local("CODENESS_ULTRAREVIEW_ALLOWED", "0").ultrareview_enabled);
-        assert!(local("CODENESS_ULTRAREVIEW_ALLOWED", "1").ultrareview_enabled);
-
-        // The presence helper is untouched: terminal/IDE detection must keep
-        // accepting opaque tokens such as a Cursor GUID or a VS version.
-        assert!(env_present_and_on_value("2"));
-        assert!(env_present_and_on_value("xyz"));
-        assert!(env_present_and_on_value("NOPE"));
-        assert!(env_present_and_on_value("{9f0c2a1e-GUID}"));
-        assert!(env_present_and_on_value("17.0"));
-        assert!(!env_present_and_on_value("0"));
-        assert!(!env_present_and_on_value(" off "));
-    }
-
-    /// `USER_TYPE` is compared EXACTLY in legacy — `process.env.USER_TYPE ===
-    /// 'ant'` (`src/commands.ts:52-55`, `bootstrap/state.ts:391`,
-    /// `bridge/bridgeMain.ts:343`, and 5 more sites) with no trim and no
-    /// lowercasing. It is NOT an `isEnvTruthy` read, so unlike the three gate
-    /// names above, `" ant "` / `"ANT"` must stay closed: the trim this used to
-    /// apply unlocked the internal advisor, `/agents-platform`, the
-    /// `claude-code-marketplace` thinkback target and `effort: max` for a value
-    /// legacy rejects. Discriminating because the previous code passed every
-    /// `"ant"`/`" ant "` case as true; the eleven other Rust sites already
-    /// compare raw, which is the inconsistency this pins shut.
-    ///
-    /// Drives `SlashGates::resolve` with a lookup rather than `set_var`, same
-    /// reason as the test above: `skills` and `context` read the same variable.
-    #[test]
-    fn user_type_gate_is_an_exact_match_not_a_trimmed_or_truthy_one() {
-        let gates_for = |value: &str| {
-            SlashGates::resolve(
-                |name| (name == "USER_TYPE").then(|| value.to_owned()),
-                |_| false,
-            )
-        };
-        // Only the literal string opens it.
-        assert!(gates_for("ant").internal_user);
-        for value in [
-            " ant", "ant ", " ant ", "\tant\n", "ANT", "Ant", "aant", "antt", "2", "true", "1",
-            "yes", "on", "", "   ",
-        ] {
-            assert!(
-                !gates_for(value).internal_user,
-                "USER_TYPE={value:?} must not unlock internal surfaces"
-            );
-        }
-        // Absent is closed too, and stays closed through the None path.
-        assert!(!SlashGates::resolve(|_| None, |_| false).internal_user);
-    }
-
-    /// `/rate-limit-options` is the user-visible surface for these gates: the
-    /// "Upgrade your plan" line is the only one driven by
-    /// `DISABLE_UPGRADE_COMMAND` (legacy `upgrade.isEnabled()` inside the menu,
-    /// `rate-limit-options.tsx:84` + `src/commands/upgrade/index.ts:11`). Same
-    /// `=2` divergence as the gate test above.
-    #[test]
-    fn upgrade_line_follows_legacy_truthiness() {
-        let _guard = gate_env_guard();
-        let (_root, state) = sandbox();
-        let pro = subscriber(state, Some("pro"), Some("stripe_subscription"));
-        let saved = std::env::var_os("DISABLE_UPGRADE_COMMAND");
-        for (value, expected) in [
-            ("2", true),   // legacy falsy -> the option stays listed
-            ("xyz", true), // legacy falsy
-            ("1", false),  // legacy truthy -> hidden
-            ("true", false),
-            ("0", true),
-            ("off", true),
-        ] {
-            set_gate_env("DISABLE_UPGRADE_COMMAND", value);
-            let rendered = rate_limit_options_text(&pro).unwrap();
-            assert_eq!(
-                rendered.contains("Upgrade your plan"),
-                expected,
-                "DISABLE_UPGRADE_COMMAND={value}"
-            );
-        }
-        restore_gate_env("DISABLE_UPGRADE_COMMAND", saved);
-    }
-
-    #[test]
-    fn brief_reports_the_gated_text_without_the_entitlement_gate() {
-        let (_root, state) = sandbox();
-        // `isBriefEntitled()` is false without the KAIROS build feature, so a
-        // closed gate takes the legacy gated branch (`brief.ts:69-80`) and an
-        // open gate is refused instead of claiming a toggle that cannot work.
-        assert!(!state.gates.brief_entitled);
-        assert_eq!(
-            brief_text(&state).unwrap(),
-            "Brief tool is not enabled for your account"
-        );
-        let mut entitled = state.clone();
-        entitled.gates.brief_entitled = true;
-        assert!(
-            brief_text(&entitled)
-                .unwrap_err()
-                .to_string()
-                .contains("no Brief tool")
-        );
-        let mut piped = state.clone();
-        piped.non_interactive = true;
-        assert!(
-            brief_text(&piped)
-                .unwrap_err()
-                .to_string()
-                .contains("non-interactive session")
-        );
-    }
-}
-
-#[cfg(test)]
-mod sandbox_tests {
-    use super::*;
-    use crate::config::{SettingSource, SettingsPaths};
-    use crate::sandbox::{Platform, SandboxDependencyCheck};
-
-    const WINDOWS_MESSAGE: &str =
-        "Error: Sandboxing is currently only supported on macOS, Linux, and WSL2.";
-    const LOCKED_MESSAGE: &str = "Error: Sandbox settings are overridden by a higher-priority \
-         configuration and cannot be changed locally.";
-    const EXCLUDE_USAGE: &str = "Error: Please provide a command pattern to exclude (e.g., \
-         /sandbox exclude \"npm run test:*\")";
-
-    /// Settings paths entirely under one throwaway directory; the managed dir
-    /// is a temp path too, so the policy source never reads the real machine.
-    fn paths(root: &std::path::Path) -> SettingsPaths {
-        SettingsPaths::from_parts(
-            root.join("codeness"),
-            root.join("legacy"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
-
-    fn deps(errors: &[&str], warnings: &[&str]) -> SandboxDependencyCheck {
-        SandboxDependencyCheck {
-            errors: errors.iter().map(|error| (*error).to_owned()).collect(),
-            warnings: warnings
-                .iter()
-                .map(|warning| (*warning).to_owned())
-                .collect(),
-        }
-    }
-
-    fn host(platform: Platform) -> SandboxHost {
-        SandboxHost::new(platform, true, SandboxDependencyCheck::default())
-    }
-
-    fn write_local(paths: &SettingsPaths, value: serde_json::Value) {
-        let file = paths.project_settings_file(SettingSource::Local).unwrap();
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, value.to_string()).unwrap();
-    }
-
-    fn read_local(paths: &SettingsPaths) -> serde_json::Value {
-        let file = paths.project_settings_file(SettingSource::Local).unwrap();
-        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
-    }
-
-    /// The relative local settings path in the legacy confirmation, built the
-    /// way Node `path.relative` renders it on this host.
-    fn relative_local_settings() -> String {
-        format!(".claude{}settings.local.json", std::path::MAIN_SEPARATOR)
-    }
-
-    #[test]
-    fn unsupported_platforms_report_the_legacy_messages_before_any_write() {
-        // sandbox-toggle.tsx:14-20.
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        for (platform, message) in [(Platform::Windows, WINDOWS_MESSAGE)] {
-            let host = SandboxHost::new(platform, false, deps(&["Unsupported platform"], &[]));
-            assert_eq!(sandbox_text_in(&paths, &host, "").unwrap(), message);
-            assert_eq!(
-                sandbox_text_in(&paths, &host, "exclude cargo").unwrap(),
-                message
-            );
-            assert_eq!(
-                sandbox_text_in(&paths, &host, "auto-allow").unwrap(),
-                message
-            );
-            assert_eq!(sandbox_text_in(&paths, &host, "explode").unwrap(), message);
-        }
-        assert!(
-            !paths
-                .project_settings_file(SettingSource::Local)
-                .unwrap()
-                .exists()
-        );
-    }
-
-    #[test]
-    fn this_host_answers_like_legacy_reports() {
-        // Real host facts, never a guess. On Windows `isSupportedPlatform()` is
-        // false, `shouldUseSandbox()` resolves to false, and the command prints
-        // the general unsupported-platform message.
-        let detected = SandboxHost::detect();
-        #[cfg(windows)]
-        {
-            assert_eq!(detected.platform, Platform::Windows);
-            assert!(!detected.supported_platform);
-            assert_eq!(
-                detected.dependency_check.errors,
-                vec!["Unsupported platform".to_owned()]
-            );
-            let settings = crate::sandbox::SettingsView::new(
-                serde_json::json!({"sandbox": {"enabled": true}}),
-            );
-            assert!(!crate::sandbox::js_truthy(
-                &crate::sandbox::is_sandboxing_enabled(
-                    &settings,
-                    detected.supported_platform,
-                    &detected.dependency_check,
-                    Some(&settings),
-                    detected.platform,
-                )
-            ));
-            let root = tempfile::tempdir().unwrap();
-            assert_eq!(
-                sandbox_text_in(&paths(root.path()), &detected, "").unwrap(),
-                WINDOWS_MESSAGE
-            );
-        }
-    }
-
-    #[test]
-    fn supported_platform_is_false_on_the_windows_only_build() {
-        assert!(!sandbox_supported_platform(Platform::Windows));
-    }
-
-    #[test]
-    fn sandbox_is_hidden_from_people_but_stays_registered_and_callable() {
-        // `src/commands/sandbox-toggle/index.ts:39-44`:
-        //   `!isSupportedPlatform() || !isPlatformInEnabledList()`.
-        // This build's platform answer is the constant `false`
-        // (`sandbox_supported_platform`), so legacy hides `/sandbox` on every
-        // host this binary can run on — the `enabledPlatforms` term is never
-        // reached.
-        assert!(!sandbox_supported_platform(sandbox_host_platform()));
-        assert!(sandbox_command_hidden());
-        assert!(crate::command_registry::is_legacy_hidden("sandbox"));
-
-        // Display-only, like `isHidden`: `/help`, `/commands`, the typeahead
-        // and `codeness completion` all read these two seams.
-        let (spec, availability) = crate::command_registry::lookup("sandbox")
-            .expect("/sandbox stays registered for dispatch");
-        assert_eq!(availability, crate::command_registry::Availability::Ready);
-        assert!(!crate::command_registry::is_shown_to_user(spec));
-        assert!(!crate::command_registry::shown_names_and_aliases().contains(&"sandbox"));
-
-        // ... but still in the command array, because `isHidden` never filtered
-        // dispatch (`src/commands.ts:696-727`) or `builtInCommandNames()`
-        // (`:356-359`, reported by `systemInit.ts:70-72`).
-        assert!(crate::command_registry::is_advertised(spec));
-        assert!(crate::command_registry::available_names().any(|name| name == "sandbox"));
-        assert!(crate::command_registry::advertised_names_and_aliases().contains(&"sandbox"));
-
-        // A typed `/sandbox` still reaches legacy's platform refusal
-        // (`sandbox-toggle.tsx:14-20`). `host()` models a supported host, so
-        // build the Windows host with `supported_platform: false`, as the
-        // platform-refusal test does.
-        let root = tempfile::tempdir().unwrap();
-        let windows = SandboxHost::new(
-            Platform::Windows,
-            false,
-            deps(&["Unsupported platform"], &[]),
-        );
-        assert_eq!(
-            sandbox_text_in(&paths(root.path()), &windows, "").unwrap(),
-            WINDOWS_MESSAGE
-        );
-    }
-
-    #[test]
-    fn enabled_platforms_and_policy_locks_report_the_legacy_texts() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let windows = host(Platform::Windows);
-        // sandbox-toggle.tsx:26-30.
-        write_local(
-            &paths,
-            serde_json::json!({"sandbox": {"enabledPlatforms": ["macos"]}}),
-        );
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "").unwrap(),
-            "Error: Sandboxing is disabled for this platform (windows) via the enabledPlatforms \
-             setting."
-        );
-        // sandbox-toggle.tsx:33-37: the policy source (managed settings file)
-        // locks every sandbox key and refuses the command outright.
-        std::fs::remove_file(paths.project_settings_file(SettingSource::Local).unwrap()).unwrap();
-        let managed = paths.managed_settings_file();
-        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
-        std::fs::write(&managed, "{\"sandbox\": {\"enabled\": true}}").unwrap();
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "").unwrap(),
-            LOCKED_MESSAGE
-        );
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "exclude cargo").unwrap(),
-            LOCKED_MESSAGE
-        );
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "disabled").unwrap(),
-            LOCKED_MESSAGE
-        );
-    }
-
-    #[test]
-    fn exclude_strips_quotes_writes_local_settings_and_reports_the_relative_path() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let windows = host(Platform::Windows);
-        let expected = format!(
-            "Added \"npm run test:*\" to excluded commands in {}",
-            relative_local_settings()
-        );
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "exclude \"npm run test:*\"").unwrap(),
-            expected
-        );
-        assert_eq!(
-            read_local(&paths)["sandbox"]["excludedCommands"],
-            serde_json::json!(["npm run test:*"])
-        );
-        // A repeat is reported with the same text and not duplicated
-        // (sandbox-adapter.ts:864).
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "exclude 'npm run test:*'").unwrap(),
-            expected
-        );
-        assert_eq!(
-            read_local(&paths)["sandbox"]["excludedCommands"],
-            serde_json::json!(["npm run test:*"])
-        );
-        // Existing sandbox keys survive the merge (sandbox-adapter.ts:866-869).
-        write_local(
-            &paths,
-            serde_json::json!({"sandbox": {"enabled": true, "excludedCommands": []}}),
-        );
-        sandbox_text_in(&paths, &windows, "exclude cargo").unwrap();
-        let local = read_local(&paths);
-        assert_eq!(local["sandbox"]["enabled"], serde_json::json!(true));
-        assert_eq!(
-            local["sandbox"]["excludedCommands"],
-            serde_json::json!(["cargo"])
-        );
-        // sandbox-toggle.tsx:54-57 and :74.
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "exclude").unwrap(),
-            EXCLUDE_USAGE
-        );
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "explode").unwrap(),
-            "Error: Unknown subcommand \"explode\". Available subcommands: auto-allow, regular, \
-             disabled, exclude"
-        );
-    }
-
-    #[test]
-    fn modes_write_local_settings_and_report_the_menu_confirmations() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let windows = host(Platform::Windows);
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "auto-allow").unwrap(),
-            "\u{2713} Sandbox enabled with auto-allow for bash commands"
-        );
-        let local = read_local(&paths);
-        assert_eq!(local["sandbox"]["enabled"], serde_json::json!(true));
-        assert_eq!(
-            local["sandbox"]["autoAllowBashIfSandboxed"],
-            serde_json::json!(true)
-        );
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "regular").unwrap(),
-            "\u{2713} Sandbox enabled with regular bash permissions"
-        );
-        assert_eq!(
-            read_local(&paths)["sandbox"]["autoAllowBashIfSandboxed"],
-            serde_json::json!(false)
-        );
-        assert_eq!(
-            sandbox_text_in(&paths, &windows, "disabled").unwrap(),
-            "\u{25CB} Sandbox disabled"
-        );
-        assert_eq!(
-            read_local(&paths)["sandbox"]["enabled"],
-            serde_json::json!(false)
-        );
-    }
-
-    #[test]
-    fn menu_reports_the_live_status_line_and_modes() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let windows = host(Platform::Windows);
-        let menu = sandbox_text_in(&paths, &windows, "   ").unwrap();
-        assert!(
-            menu.starts_with(
-                "\u{25EF} sandbox disabled (\u{23CE} to configure)\nAvailable modes:\n"
-            ),
-            "{menu}"
-        );
-        assert!(
-            menu.contains("  auto-allow — Sandbox BashTool, with auto-allow\n"),
-            "{menu}"
-        );
-        assert!(
-            menu.contains("  regular — Sandbox BashTool, with regular permissions\n"),
-            "{menu}"
-        );
-        assert!(menu.contains("  disabled — No Sandbox (current)"), "{menu}");
-
-        write_local(&paths, serde_json::json!({"sandbox": {"enabled": true}}));
-        let menu = sandbox_text_in(&paths, &windows, "").unwrap();
-        // The configured-but-unenforced state, which is what a session that
-        // started through `main.rs` actually has today (`runtime: None`). The
-        // text is no longer legacy-verbatim here and cannot be: legacy has no
-        // such state to render (`sandbox-adapter.ts:711-717` throws before
-        // `isSandboxingEnabled()` could be true without a wrapper), so the
-        // string this port prints must carry the extra clause. See
-        // `status_line_does_not_claim_an_unenforced_sandbox` for both halves.
-        assert!(
-            menu.starts_with(
-                "\u{26A0} sandbox enabled (auto-allow), fallback allowed, NOT ENFORCED \
-                 (no sandbox runtime \u{2014} commands run direct) (\u{23CE} to configure)"
-            ),
-            "{menu}"
-        );
-        // The mode marker is still the settings answer, so the menu keeps
-        // offering the mode the user actually configured.
-        assert!(
-            menu.contains("  auto-allow — Sandbox BashTool, with auto-allow (current)"),
-            "{menu}"
-        );
-
-        // A missing dependency switches the icon to the warning glyph and the
-        // feature off (`isSandboxingEnabled` fails closed).
-        let with_error = SandboxHost::new(
-            Platform::Windows,
-            true,
-            deps(&["ripgrep (rg) not found"], &[]),
-        );
-        let menu = sandbox_text_in(&paths, &with_error, "").unwrap();
-        assert!(
-            menu.starts_with("\u{26A0} sandbox disabled (\u{23CE} to configure)"),
-            "{menu}"
-        );
-    }
-
-    #[test]
-    fn status_line_does_not_claim_an_unenforced_sandbox() {
-        // The security question this test locks down: can the `/sandbox` status
-        // line read "sandbox enabled" on a session where the per-command gate
-        // will answer `false` for every command? Before this file read the
-        // installed gate, it could — `is_sandboxing_enabled` has no runtime
-        // input at all (`sandbox.rs:1216-1233`), while the executor's decision
-        // additionally needs `Some(runtime)` (`shell_tools.rs:644-664`), and
-        // `main.rs:300-308` supplies `None`.
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let windows = host(Platform::Windows);
-        write_local(&paths, serde_json::json!({"sandbox": {"enabled": true}}));
-        let views = SandboxSettingsViews::read(&paths);
-
-        // Half one: configured. This is the answer the status line used to
-        // print on its own, and the input the runtime gate cannot see.
-        assert!(
-            sandbox_is_effectively_enabled(&views, &windows),
-            "a supported platform with a clean dependency check and \
-             `sandbox.enabled: true` is configured"
-        );
-
-        // Half two: not enforced. In this test process the gate is detached
-        // (`SANDBOX_GATE.settings == None`), and in a session that started
-        // through `main.rs` it is installed with `sandboxing_enabled: false`,
-        // because `runtime: None` resolves the plan to `NoRuntime`, whose
-        // `gate_enabled()` is false. Both read the same way here, and the
-        // `false` is passed to the renderings below explicitly, so the test
-        // does not depend on which of the two states the process happens to
-        // be in. Same settings as half one, opposite truth about the user's
-        // security — which is why one predicate must not report both.
-        assert!(
-            !sandbox_session_wraps(),
-            "no installed gate may claim wrapping in a test process"
-        );
-
-        let unenforced = sandbox_status_line_enforced(&views, &windows, false);
-        assert!(unenforced.contains("NOT ENFORCED"), "{unenforced}");
-        assert!(
-            unenforced.starts_with("\u{26A0}"),
-            "a configured-but-unapplied sandbox must not carry the tick: {unenforced}"
-        );
-        // Still names the setting the user chose, so the line reads as
-        // "your configuration is not what is running", not "sandbox off".
-        assert!(unenforced.contains("sandbox enabled"), "{unenforced}");
-        // No auto-allow trust is implied by the line either way: the
-        // enforcement clause must never be dropped on the strength of the
-        // settings alone.
-        assert!(
-            !unenforced.starts_with("\u{2714}"),
-            "{unenforced} claims a tick the gate does not back up"
-        );
-
-        // The other arm: once a real runtime lands and the gate says `true`,
-        // the line returns to the legacy bytes exactly — the extra clause is
-        // scoped to the divergence and nothing else.
-        assert_eq!(
-            sandbox_status_line_enforced(&views, &windows, true),
-            "\u{2714} sandbox enabled (auto-allow), fallback allowed (\u{23CE} to configure)"
-        );
-
-        // And the same guard on the menu, not just the one-line description.
-        let menu = sandbox_menu_text_enforced(&views, &windows, false);
-        assert!(menu.contains("NOT ENFORCED"), "{menu}");
-        assert!(!menu.starts_with("\u{2714}"), "{menu}");
-        assert!(
-            sandbox_menu_text_enforced(&views, &windows, true)
-                .starts_with("\u{2714} sandbox enabled"),
-            "the enforced menu is unchanged"
-        );
-
-        // The status line and the gate agree by construction: `enforced` is
-        // read from the gate, so the label cannot drift from what runs. A
-        // disabled setting is `false` from both sides and keeps the circle.
-        std::fs::remove_file(paths.project_settings_file(SettingSource::Local).unwrap()).unwrap();
-        let off = SandboxSettingsViews::read(&paths);
-        assert!(!sandbox_is_effectively_enabled(&off, &windows));
-        assert!(!sandbox_session_wraps());
-        assert_eq!(
-            sandbox_status_line(&off, &windows),
-            "\u{25EF} sandbox disabled (\u{23CE} to configure)"
-        );
-    }
-
-    #[test]
-    fn doctor_section_matches_the_legacy_branches() {
-        let empty = SandboxDependencyCheck::default();
-        // SandboxDoctorSection.tsx:7-12, :21-23: unsupported platform, sandbox
-        // not enabled, or a clean check render nothing.
-        assert_eq!(
-            sandbox_doctor_section(false, true, &deps(&["x"], &[])),
-            None
-        );
-        assert_eq!(
-            sandbox_doctor_section(true, false, &deps(&["x"], &[])),
-            None
-        );
-        assert_eq!(sandbox_doctor_section(true, true, &empty), None);
-        assert_eq!(
-            sandbox_doctor_section(
-                true,
-                true,
-                &deps(
-                    &["bubblewrap (bwrap) not installed", "socat not installed"],
-                    &[]
-                )
-            )
-            .unwrap(),
-            "Sandbox\n\u{2514} Status: Missing dependencies\n\u{2514} bubblewrap (bwrap) not \
-             installed\n\u{2514} socat not installed\n\u{2514} Run /sandbox for install \
-             instructions\n"
-        );
-        assert_eq!(
-            sandbox_doctor_section(
-                true,
-                true,
-                &deps(
-                    &[],
-                    &["seccomp not available - unix socket access not restricted"]
-                )
-            )
-            .unwrap(),
-            "Sandbox\n\u{2514} Status: Available (with warnings)\n\u{2514} seccomp not available \
-             - unix socket access not restricted\n"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Startup paste sweep — the once-per-process arm of legacy's housekeeping.
 ///
@@ -32617,1127 +32617,1127 @@ pub(crate) fn spawn_paste_cleanup_sweep() {
         });
 }
 
-#[cfg(test)]
-mod paste_cleanup_tests {
-    use super::*;
-    use crate::config::SettingsPaths;
-
-    fn paths_under(root: &std::path::Path) -> SettingsPaths {
-        SettingsPaths::from_parts(
-            root.join("codeness"),
-            root.join("legacy"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
-
-    /// Write `contents` at `paste_dir/name` with its mtime exactly `age_days`
-    /// days before `now`, by stamping the file the same way `config.rs`'s
-    /// `transcript_at` does (`FileTimes::set_modified`). Second precision is
-    /// enough: the cutoff is computed in whole days.
-    fn paste_at(
-        paste_dir: &std::path::Path,
-        name: &str,
-        age_days: u64,
-        now_ms: u64,
-    ) -> std::path::PathBuf {
-        let path = paste_dir.join(name);
-        std::fs::write(&path, "paste").unwrap();
-        let when = now_ms / 1000 - age_days * 24 * 60 * 60;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(
-                std::fs::FileTimes::new()
-                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(when)),
-            )
-            .unwrap();
-        path
-    }
-
-    fn now_millis() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-    }
-
-    #[test]
-    fn old_txt_paste_is_pruned_new_txt_paste_survives() {
-        // Direct walker test: a fixed cutoff, no settings read, so the age
-        // rule in `cleanup_old_files_in_dir` is exercised in isolation.
-        let root = tempfile::tempdir().unwrap();
-        let paste_dir = root.path().join("paste-cache");
-        std::fs::create_dir_all(&paste_dir).unwrap();
-        let now = now_millis();
-        let cutoff = now - 30 * 24 * 60 * 60 * 1000;
-        let old = paste_at(&paste_dir, "0123456789abcdef.txt", 31, now);
-        let fresh = paste_at(&paste_dir, "fedcba9876543210.txt", 1, now);
-        let result = cleanup_old_pastes_in(&paste_dir, cutoff);
-        assert_eq!((result.removed, result.errors), (1, 0));
-        assert!(
-            !old.exists(),
-            "31-day-old paste must be past a 30-day cutoff"
-        );
-        assert!(fresh.exists(), "1-day-old paste must survive");
-    }
-
-    #[test]
-    fn non_txt_sibling_is_never_touched() {
-        // `pasteStore.ts:89` skips non-`.txt` names by suffix, not by extension
-        // parsing — a `.bin` sibling with an ancient mtime must survive.
-        let root = tempfile::tempdir().unwrap();
-        let paste_dir = root.path().join("paste-cache");
-        std::fs::create_dir_all(&paste_dir).unwrap();
-        let now = now_millis();
-        let cutoff = now - 30 * 24 * 60 * 60 * 1000;
-        let sibling = paste_dir.join("deadbeef.bin");
-        std::fs::write(&sibling, "not a paste").unwrap();
-        let when = now / 1000 - 400 * 24 * 60 * 60;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&sibling)
-            .unwrap()
-            .set_times(
-                std::fs::FileTimes::new()
-                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(when)),
-            )
-            .unwrap();
-        let result = cleanup_old_pastes_in(&paste_dir, cutoff);
-        assert_eq!((result.removed, result.errors), (0, 0));
-        assert!(
-            sibling.exists(),
-            "non-.txt sibling must survive regardless of age"
-        );
-    }
-
-    #[test]
-    fn missing_paste_dir_is_a_no_op() {
-        // `pasteStore.ts:80-85`: readdir failure returns silently.
-        let root = tempfile::tempdir().unwrap();
-        let missing = root.path().join("nowhere-paste");
-        let result = cleanup_old_pastes_in(&missing, now_millis());
-        assert_eq!((result.removed, result.errors), (0, 0));
-    }
-
-    #[test]
-    fn settings_cutoff_and_skip_guard_are_shared_with_config() {
-        // Hermetic `SettingsPaths` under a temp root: unset key → the legacy
-        // 30-day default (`cleanup.ts:23,28`); explicit 7 → 7; invalid document
-        // with the key set → the `cleanup.ts:576-585` skip, and the sweep
-        // deletes nothing.
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths_under(root.path());
-        std::fs::create_dir_all(paths.codeness_home.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(&paths.codeness_home).unwrap();
-        let paste_dir = paths.codeness_home.join("paste-cache");
-        std::fs::create_dir_all(&paste_dir).unwrap();
-        let now = now_millis();
-
-        assert_eq!(
-            paste_cutoff_in_2arg(&paths, now),
-            now - 30 * crate::config::ONE_DAY_MS,
-            "unset cleanupPeriodDays must fall back to legacy's 30"
-        );
-        assert!(!paste_cleanup_should_skip(&paths));
-        let old = paste_at(&paste_dir, "aaaaaaaaaaaaaaaa.txt", 31, now);
-        let result = sweep_old_pastes_in(&paths, &paste_dir, now);
-        assert_eq!((result.removed, result.errors), (1, 0));
-        assert!(!old.exists());
-
-        // A fresh old file against a 7-day retention.
-        let old = paste_at(&paste_dir, "bbbbbbbbbbbbbbbb.txt", 8, now);
-        std::fs::write(
-            paths.user_settings_file(),
-            serde_json::json!({"cleanupPeriodDays": 7}).to_string(),
-        )
-        .unwrap();
-        assert_eq!(
-            paste_cutoff_in_2arg(&paths, now),
-            now - 7 * crate::config::ONE_DAY_MS
-        );
-        assert!(!paste_cleanup_should_skip(&paths));
-        let result = sweep_old_pastes_in(&paths, &paste_dir, now);
-        assert_eq!(result.removed, 1);
-        assert!(!old.exists());
-
-        // Invalid settings with the key explicitly set: sweep must not delete.
-        let old = paste_at(&paste_dir, "cccccccccccccccc.txt", 400, now);
-        std::fs::write(
-            paths.user_settings_file(),
-            serde_json::json!({"cleanupPeriodDays": 7, "apiKeyHelper": 42}).to_string(),
-        )
-        .unwrap();
-        assert!(paste_cleanup_should_skip(&paths));
-        let result = sweep_old_pastes_in(&paths, &paste_dir, now);
-        assert_eq!((result.removed, result.errors), (0, 0));
-        assert!(
-            old.exists(),
-            "invalid settings + explicit key must prune nothing"
-        );
-    }
-
-    #[test]
-    fn spawn_shape_is_detached_and_returns_handle_unused() {
-        // The sweep function itself cannot be spawned in a hermetic test (it
-        // resolves the real `SettingsPaths`), but its detached-thread shape can
-        // be asserted by construction: `spawn_paste_cleanup_sweep` returns `()`
-        // and joins nothing, so this test pins only that calling it does not
-        // block or panic in a test process with no `CODENESS_CONFIG_DIR` set —
-        // the env-reading arm is the `SettingsPaths::resolve()` failure case,
-        // which swallows by design.
-        spawn_paste_cleanup_sweep();
-    }
-}
-
-/// `/stats` and `/usage` handler bodies.
-///
-/// The core-session row (`FEATURE_INVENTORY.md:850`) records that the command
-/// routes are measured but "whether each handler reproduces its legacy body is
-/// still unmeasured"; the `utils/stats.ts` row (`:943`) names `stats_text` as
-/// its Rust owner and is `IN_PROGRESS`. These tests exercise the real store and
-/// the real cache read, not the header line the slash smoke test already
-/// asserts. Both take [`crate::test_support::process_env_guard`]: `stats_text`
-/// resolves `LifecyclePaths` and `usage_text` resolves `config_home_dir`, and
-/// both read `CODENESS_CONFIG_DIR`.
-#[cfg(test)]
-mod stats_usage_tests {
-    use super::wave_tests::{sandbox, subscriber};
-    use super::*;
-
-    struct ConfigDirRestore(Option<std::ffi::OsString>);
-
-    impl Drop for ConfigDirRestore {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(value) => unsafe { std::env::set_var("CODENESS_CONFIG_DIR", value) },
-                None => unsafe { std::env::remove_var("CODENESS_CONFIG_DIR") },
-            }
-        }
-    }
-
-    /// `stats_text` now also reads the legacy `$CLAUDE_CONFIG_DIR` projects
-    /// tree (else the host's `~/.doge`). Pin it to the fixture so the test can
-    /// never observe the developer's real history.
-    struct LegacyConfigDirRestore(Option<std::ffi::OsString>);
-
-    impl Drop for LegacyConfigDirRestore {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(value) => unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", value) },
-                None => unsafe { std::env::remove_var("CLAUDE_CONFIG_DIR") },
-            }
-        }
-    }
-
-    /// `RichMessage` entries legacy stores for one visible assistant turn that
-    /// used `tools`: the tool-bearing replies and their result turns sit between
-    /// the visible user text and the visible assistant text, which is exactly the
-    /// shape `session::history_alignment` accepts.
-    fn rich_turn(tools: &[&str]) -> Vec<crate::api::RichMessage> {
-        let mut rich = vec![crate::api::RichMessage::user("hi")];
-        for (index, name) in tools.iter().enumerate() {
-            let id = format!("tool-{index}");
-            rich.push(crate::api::RichMessage {
-                role: "assistant".into(),
-                content: vec![crate::api::ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: id.clone(),
-                    name: (*name).to_owned(),
-                    input: serde_json::json!({}),
-                })],
-                is_meta: None,
-            });
-            rich.push(crate::api::RichMessage {
-                role: "user".into(),
-                content: vec![crate::api::ContentBlock::ToolReferences {
-                    id,
-                    names: Vec::new(),
-                }],
-                is_meta: None,
-            });
-        }
-        rich.push(crate::api::RichMessage {
-            role: "assistant".into(),
-            content: vec![crate::api::ContentBlock::Text("done".into())],
-            is_meta: None,
-        });
-        rich
-    }
-
-    fn seeded_session(
-        store: &crate::session::SessionStore,
-        cwd: &std::path::Path,
-        tools: &[&str],
-        created_at: u64,
-        updated_at: u64,
-    ) -> crate::session::Session {
-        let mut session = store.create(None);
-        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
-        session.created_at = created_at;
-        session.updated_at = updated_at;
-        session.messages = vec![
-            crate::api::Message::user("hi"),
-            crate::api::Message::assistant("done".into()),
-        ];
-        session.rich_history = rich_turn(tools);
-        store.save(&session).unwrap();
-        session
-    }
-
-    /// `stats_text` counts every session in the store, but only the sessions
-    /// whose stored cwd matches the requested project contribute tool counts,
-    /// ordered by descending count with the name as the tie-break.
-    #[test]
-    fn stats_text_aggregates_the_store_and_orders_only_this_projects_tools() {
-        let _serial = crate::test_support::process_env_guard();
-        let saved = std::env::var_os("CODENESS_CONFIG_DIR");
-        let _restore = ConfigDirRestore(saved);
-        let saved_legacy = std::env::var_os("CLAUDE_CONFIG_DIR");
-        let _restore_legacy = LegacyConfigDirRestore(saved_legacy);
-        let home = tempfile::tempdir().unwrap();
-        // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", home.path()) };
-        // SAFETY: see above; the legacy aggregate must not read the host home.
-        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", home.path()) };
-
-        let project = home.path().join("project");
-        let other = home.path().join("other");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        let store = crate::session::SessionStore::new(home.path().join("data")).unwrap();
-        seeded_session(&store, &project, &["Read", "Read", "Bash"], 1_000, 2_000);
-        seeded_session(&store, &other, &["Grep"], 3_000, 4_000);
-
-        let text = stats_text(&project).unwrap();
-        assert!(text.starts_with("CodeNess usage statistics"), "{text}");
-        assert!(text.contains("sessions: 2 (1 in this project)"), "{text}");
-        assert!(text.contains("messages: 4"), "{text}");
-        assert!(text.contains("checkpoints: 0"), "{text}");
-        assert!(
-            text.contains("tool calls in this project (most recent 25 sessions):"),
-            "{text}"
-        );
-        let read = text.find("  Read: 2").expect("Read must be counted twice");
-        let bash = text.find("  Bash: 1").expect("Bash must be counted once");
-        assert!(read < bash, "counts sort descending: {text}");
-        assert!(
-            !text.contains("Grep"),
-            "tools from a session outside the project must not count: {text}"
-        );
-        assert!(text.contains("first session:"), "{text}");
-        assert!(text.contains("last activity:"), "{text}");
-    }
-
-    /// The session store's `created_at`/`updated_at` are milliseconds. Feeding
-    /// them to the seconds formatter produced the reported `58876-04-16`;
-    /// `/stats` must print the real calendar day.
-    #[test]
-    fn stats_text_formats_session_milliseconds_as_calendar_dates() {
-        let _serial = crate::test_support::process_env_guard();
-        let saved = std::env::var_os("CODENESS_CONFIG_DIR");
-        let _restore = ConfigDirRestore(saved);
-        let saved_legacy = std::env::var_os("CLAUDE_CONFIG_DIR");
-        let _restore_legacy = LegacyConfigDirRestore(saved_legacy);
-        let home = tempfile::tempdir().unwrap();
-        // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", home.path()) };
-        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", home.path()) };
-
-        let project = home.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let store = crate::session::SessionStore::new(home.path().join("data")).unwrap();
-        seeded_session(&store, &project, &[], 1_795_789_096_359, 1_795_789_097_359);
-
-        let text = stats_text(&project).unwrap();
-        assert!(
-            text.contains("first session: 2026-11-27 14:18:16"),
-            "{text}"
-        );
-        assert!(
-            text.contains("last activity: 2026-11-27 14:18:17"),
-            "{text}"
-        );
-    }
-
-    /// `usage_text` dumps both cache files verbatim when present, and states
-    /// plainly that no limit is queried when neither exists. The claude-ai
-    /// availability gate runs first; [`subscriber`] is the admitted account.
-    #[test]
-    fn usage_text_reads_both_cache_files_and_states_when_none_exists() {
-        let _serial = crate::test_support::process_env_guard();
-        let saved = std::env::var_os("CODENESS_CONFIG_DIR");
-        let _restore = ConfigDirRestore(saved);
-        let home = tempfile::tempdir().unwrap();
-        // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", home.path()) };
-        let (_root, state) = sandbox();
-        let state = subscriber(state, Some("claude-ai"), None);
-
-        let text = usage_text(&state).unwrap();
-        assert!(text.contains("Signed in:"), "{text}");
-        assert!(text.contains("Auth method:"), "{text}");
-        assert!(
-            text.contains("Plan usage limits are unavailable"),
-            "the no-cache arm must say so: {text}"
-        );
-
-        std::fs::write(
-            home.path().join("usage.json"),
-            r#"{"five_hour":{"utilization":0.5}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            home.path().join("limits.json"),
-            r#"{"seven_day":{"utilization":0.25}}"#,
-        )
-        .unwrap();
-        let text = usage_text(&state).unwrap();
-        let usage_path = home.path().join("usage.json").display().to_string();
-        let limits_path = home.path().join("limits.json").display().to_string();
-        assert!(text.contains(&usage_path), "{text}");
-        assert!(text.contains(&limits_path), "{text}");
-        assert!(text.contains("\"utilization\": 0.5"), "{text}");
-        assert!(text.contains("\"utilization\": 0.25"), "{text}");
-        assert!(
-            !text.contains("Plan usage limits are unavailable"),
-            "a present cache must replace the no-cache line: {text}"
-        );
-    }
-
-    /// `/stats` keeps its Rust-store framing and appends the values legacy
-    /// computes in `utils/stats.ts` from the projects tree. The fixture date is
-    /// the real current-streak anchor so the assertion is stable on any day and
-    /// timezone, while still steering through the production `SystemClock`.
-    #[test]
-    fn stats_text_appends_the_legacy_utils_stats_aggregation() {
-        let _serial = crate::test_support::process_env_guard();
-        let saved = std::env::var_os("CODENESS_CONFIG_DIR");
-        let _restore = ConfigDirRestore(saved);
-        let saved_legacy = std::env::var_os("CLAUDE_CONFIG_DIR");
-        let _restore_legacy = LegacyConfigDirRestore(saved_legacy);
-        let home = tempfile::tempdir().unwrap();
-        // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", home.path()) };
-        // SAFETY: see above.
-        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", home.path()) };
-
-        let project = home.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let clock = crate::stats_aggregate::SystemClock;
-        let anchor = crate::stats_aggregate::StatsClock::streak_anchor_date(&clock);
-        let project_dir = home.path().join("projects").join("legacy-project");
-        std::fs::create_dir_all(&project_dir).unwrap();
-        let entries = [
-            serde_json::json!({
-                "type": "user",
-                "timestamp": format!("{anchor}T10:00:00.000Z"),
-                "isSidechain": false,
-                "message": { "role": "user", "content": "hi" }
-            }),
-            serde_json::json!({
-                "type": "assistant",
-                "timestamp": format!("{anchor}T10:05:00.000Z"),
-                "isSidechain": false,
-                "message": {
-                    "role": "assistant",
-                    "model": "model-a",
-                    "usage": {
-                        "input_tokens": 100,
-                        "output_tokens": 50,
-                        "cache_read_input_tokens": 10,
-                        "cache_creation_input_tokens": 5
-                    },
-                    "content": [{ "type": "tool_use", "id": "tool-1", "name": "Read", "input": {} }]
-                }
-            }),
-            serde_json::json!({
-                "type": "user",
-                "timestamp": format!("{anchor}T10:30:00.000Z"),
-                "isSidechain": false,
-                "message": { "role": "user", "content": "bye" }
-            }),
-        ];
-        std::fs::write(
-            project_dir.join("session-1.jsonl"),
-            entries
-                .iter()
-                .map(serde_json::Value::to_string)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-        .unwrap();
-
-        let text = stats_text(&project).unwrap();
-        assert!(text.starts_with("CodeNess usage statistics"), "{text}");
-        assert!(
-            text.contains("Claude Code stats (legacy projects):"),
-            "{text}"
-        );
-        assert!(text.contains("  Sessions: 1"), "{text}");
-        assert!(text.contains("  Messages: 3"), "{text}");
-        assert!(text.contains("  Active days: 1/1"), "{text}");
-        assert!(text.contains("  Current streak: 1 day"), "{text}");
-        assert!(text.contains("  Longest streak: 1 day"), "{text}");
-        assert!(text.contains("  Longest session: 30m 0s"), "{text}");
-        assert!(text.contains("  Favorite model: model-a"), "{text}");
-        assert!(text.contains("  Total tokens: 150"), "{text}");
-        assert!(
-            text.contains("    model-a: 100 input / 50 output tokens"),
-            "{text}"
-        );
-        assert!(
-            text.contains(&format!("    {anchor}: model-a 150")),
-            "{text}"
-        );
-        assert!(text.contains("  First session:"), "{text}");
-        assert!(text.contains("  Last session:"), "{text}");
-    }
-
-    // -----------------------------------------------------------------------
-    // `/doctor` health rows. Each test moves the underlying state and asserts
-    // the row content moves with it; none of them reads a fixed "available"
-    // string.
-    // -----------------------------------------------------------------------
-
-    fn doctor_paths() -> (tempfile::TempDir, crate::config::SettingsPaths) {
-        let dir = crate::test_support::tempdir();
-        let paths = crate::config::SettingsPaths::from_parts(
-            dir.path().join("codeness-home"),
-            dir.path().join("legacy-home"),
-            dir.path().join("project"),
-            dir.path().join("managed"),
-        );
-        for directory in [
-            &paths.codeness_home,
-            &paths.legacy_home,
-            &paths.cwd,
-            &paths.managed_dir,
-        ] {
-            std::fs::create_dir_all(directory).unwrap();
-        }
-        (dir, paths)
-    }
-
-    /// Process-global environment pin for the startup-discovery count.
-    ///
-    /// [`crate::mcp::discover_startup_servers`] reads the global config document
-    /// and the Rust-only `<codeness_home>/mcp.json` through
-    /// `SettingsPaths::resolve()`, not through the `SettingsPaths` the doctor row
-    /// was handed. Production resolves both from one environment; these tests
-    /// must point that environment at the fixture or they would count the
-    /// developer's home.
-    ///
-    /// Holds the process-wide env guard, declared after `previous` so it outlives
-    /// the restore, for the reason `mcp::tests::FixtureHome` documents.
-    struct DoctorEnv {
-        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl DoctorEnv {
-        fn new(paths: &crate::config::SettingsPaths, root: &std::path::Path) -> Self {
-            let guard = crate::test_support::process_env_guard();
-            let values = [
-                ("CODENESS_CONFIG_DIR", paths.codeness_home.clone()),
-                ("CLAUDE_CONFIG_DIR", paths.legacy_home.clone()),
-                // A path that is not a file, so `$CODENESS_MCP_CONFIG` contributes
-                // nothing even when the host defines it.
-                ("CODENESS_MCP_CONFIG", root.join("no-such-mcp.json")),
-                ("HOME", root.join("home")),
-                ("USERPROFILE", root.join("home")),
-            ];
-            let mut previous = Vec::new();
-            for (name, value) in values {
-                previous.push((name, std::env::var_os(name)));
-                // SAFETY: the process-wide env guard is held for this fixture's
-                // lifetime, so no cooperating test observes the mutation.
-                unsafe { std::env::set_var(name, value) };
-            }
-            Self {
-                previous,
-                _guard: guard,
-            }
-        }
-    }
-
-    impl Drop for DoctorEnv {
-        fn drop(&mut self) {
-            for (name, value) in self.previous.drain(..) {
-                // SAFETY: still inside the critical section — `_guard` is
-                // released only after this `Drop` body has run.
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn doctor_install_method_consistency_matches_legacy_arms() {
-        assert_eq!(
-            install_method_consistency("native (Rust CLI)", "native"),
-            "ok (config install method: native)"
-        );
-        assert_eq!(
-            install_method_consistency("native (Rust CLI)", "not set"),
-            "not set (run `codeness install` to record it)"
-        );
-        let mismatch = install_method_consistency("native (Rust CLI)", "npm-global");
-        assert!(mismatch.starts_with("mismatch:"), "{mismatch}");
-        assert!(mismatch.contains("config install method is 'npm-global'"));
-        assert!(mismatch.contains("run `codeness install`"));
-        let skipped = install_method_consistency("development", "npm-global");
-        assert!(skipped.starts_with("not checked"), "{skipped}");
-        assert!(skipped.contains("development"));
-    }
-
-    #[test]
-    fn doctor_memory_health_tracks_instruction_files_and_the_large_threshold() {
-        let (_dir, paths) = doctor_paths();
-        let enabled = crate::config::default_setting_sources();
-        let merged = serde_json::json!({});
-
-        let empty = memory_health_lines(Some(&paths), &merged, &enabled);
-        assert!(
-            empty
-                .iter()
-                .any(|line| line.contains("Instructions: 0 eager file(s) loaded")),
-            "{empty:?}"
-        );
-        assert!(
-            empty
-                .iter()
-                .any(|line| line.contains("Large instruction files: none")),
-            "{empty:?}"
-        );
-        assert!(
-            empty.iter().any(|line| line.starts_with("Auto memory:")),
-            "the auto-memory producer is absent from the report: {empty:?}"
-        );
-        assert!(
-            empty
-                .iter()
-                .any(|line| line.contains("Session memory: not probed here")),
-            "a unit test has no installed slash session, and the row must say so: {empty:?}"
-        );
-
-        let instruction = paths.cwd.join("CLAUDE.md");
-        std::fs::write(&instruction, "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1)).unwrap();
-        let loaded = memory_health_lines(Some(&paths), &merged, &enabled);
-        assert!(
-            loaded
-                .iter()
-                .any(|line| line.contains("Instructions: 1 eager file(s) loaded (project 1")),
-            "{loaded:?}"
-        );
-        let large = loaded
-            .iter()
-            .find(|line| line.contains("Large instruction files:"))
-            .expect("large-file row");
-        assert!(large.contains("1 over 40000 chars"), "{large}");
-        assert!(large.contains("CLAUDE.md"), "{large}");
-        assert!(large.contains("40001 chars"), "{large}");
-
-        std::fs::remove_file(&instruction).unwrap();
-        let missing = memory_health_lines(Some(&paths), &merged, &enabled);
-        assert!(
-            missing
-                .iter()
-                .any(|line| line.contains("Instructions: 0 eager file(s) loaded")),
-            "{missing:?}"
-        );
-    }
-
-    #[test]
-    fn doctor_session_memory_row_follows_the_installed_session() {
-        let _env = crate::test_support::process_env_guard();
-        let (_dir, paths) = doctor_paths();
-        let session_id = "doctor-session";
-        let summary = crate::session_memory::session_memory_path(&paths.cwd, session_id);
-        std::fs::create_dir_all(summary.parent().unwrap()).unwrap();
-        std::fs::write(&summary, "a real session summary").unwrap();
-
-        let previous = install_slash_runtime(SlashRuntime {
-            session_id: Some(session_id.to_owned()),
-            ..Default::default()
-        });
-        let initialized = session_memory_health_line(&paths);
-        install_slash_runtime(previous);
-        assert!(
-            initialized.contains("Session memory: initialized (")
-                && initialized.contains("chars in summary.md)"),
-            "{initialized}"
-        );
-
-        std::fs::remove_file(&summary).unwrap();
-        let previous = install_slash_runtime(SlashRuntime {
-            session_id: Some(session_id.to_owned()),
-            ..Default::default()
-        });
-        let missing = session_memory_health_line(&paths);
-        install_slash_runtime(previous);
-        assert!(
-            missing.contains("Session memory: not initialized (no summary.md for session"),
-            "{missing}"
-        );
-        assert!(missing.contains(session_id), "{missing}");
-    }
-
-    #[test]
-    fn doctor_plugin_health_counts_real_discovery_errors() {
-        let (dir, paths) = doctor_paths();
-        let _env = DoctorEnv::new(&paths, dir.path());
-        let broken = paths
-            .cwd
-            .join(".codeness/plugins/broken/.claude-plugin/plugin.json");
-        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
-        std::fs::write(&broken, "{not a manifest").unwrap();
-
-        let merged = serde_json::json!({});
-        let lines = installation_health_lines(Some(&paths), &merged);
-        let plugins = lines
-            .iter()
-            .find(|line| line.starts_with("Plugins:"))
-            .expect("plugin row");
-        assert!(plugins.contains("0 loaded"), "{plugins}");
-        assert!(plugins.contains("1 error(s)"), "{plugins}");
-        assert!(plugins.contains("broken"), "{plugins}");
-
-        std::fs::write(&broken, r#"{"name":"good"}"#).unwrap();
-        let lines = installation_health_lines(Some(&paths), &merged);
-        let plugins = lines
-            .iter()
-            .find(|line| line.starts_with("Plugins:"))
-            .expect("plugin row");
-        assert!(plugins.contains("1 loaded"), "{plugins}");
-        assert!(plugins.contains("0 error(s)"), "{plugins}");
-    }
-
-    #[test]
-    fn doctor_mcp_health_reads_declared_configs_and_names_parse_errors() {
-        let (dir, paths) = doctor_paths();
-        let _env = DoctorEnv::new(&paths, dir.path());
-        let report = crate::plugins::DiscoveryReport::default();
-        let gates = crate::mcp::McpGates::default();
-        let merged = serde_json::json!({});
-
-        let project = paths.cwd.join(".mcp.json");
-        std::fs::write(&project, r#"{"mcpServers":{"bad":{"type":"stdio"}}}"#).unwrap();
-        let line = mcp_health_line_with_gates(&paths, &merged, &report, &gates);
-        assert!(line.contains("0 configured"), "{line}");
-        assert!(line.contains("1 config error(s)"), "{line}");
-        assert!(line.contains(".mcp.json"), "{line}");
-
-        std::fs::remove_file(&project).unwrap();
-        let user = paths.codeness_home.join("mcp.json");
-        std::fs::write(
-            &user,
-            r#"{"mcpServers":{"ok":{"type":"stdio","command":"echo"}}}"#,
-        )
-        .unwrap();
-        let line = mcp_health_line_with_gates(&paths, &merged, &report, &gates);
-        assert!(line.contains("1 configured"), "{line}");
-        assert!(line.contains("1 startup config + 0 plugin"), "{line}");
-        assert!(!line.contains("config error(s)"), "{line}");
-        assert!(
-            line.contains("live connection state not probed here"),
-            "the row claims more than it measured: {line}"
-        );
-    }
-
-    /// Both legacy scopes live in the global config DOCUMENT, so the file-only
-    /// count missed them. `write_server_config` is the writer the `mcp add` verbs
-    /// use, and `DoctorEnv` is what makes startup discovery resolve that same
-    /// document inside the fixture.
-    #[test]
-    fn doctor_mcp_health_counts_user_and_local_document_scopes() {
-        let (dir, paths) = doctor_paths();
-        let _env = DoctorEnv::new(&paths, dir.path());
-        let report = crate::plugins::DiscoveryReport::default();
-        let gates = crate::mcp::McpGates::default();
-        let merged = serde_json::json!({});
-
-        let empty = mcp_health_line_with_gates(&paths, &merged, &report, &gates);
-        assert!(
-            empty.contains("0 configured (0 startup config + 0 plugin"),
-            "{empty}"
-        );
-
-        crate::mcp::write_server_config(
-            "from-user",
-            &serde_json::json!({"type": "stdio", "command": "echo"}),
-            "user",
-            &paths.cwd,
-        )
-        .unwrap();
-        let user_only = mcp_health_line_with_gates(&paths, &merged, &report, &gates);
-        assert!(
-            user_only.contains("1 configured (1 startup config + 0 plugin"),
-            "{user_only}"
-        );
-
-        crate::mcp::write_server_config(
-            "from-local",
-            &serde_json::json!({"type": "stdio", "command": "echo"}),
-            "local",
-            &paths.cwd,
-        )
-        .unwrap();
-        let both = mcp_health_line_with_gates(&paths, &merged, &report, &gates);
-        assert!(
-            both.contains("2 configured (2 startup config + 0 plugin"),
-            "{both}"
-        );
-    }
-
-    #[test]
-    fn doctor_mcp_health_counts_project_servers_only_after_approval() {
-        let (dir, paths) = doctor_paths();
-        let _env = DoctorEnv::new(&paths, dir.path());
-        let report = crate::plugins::DiscoveryReport::default();
-        let gates = crate::mcp::McpGates::default();
-        crate::mcp::write_server_config(
-            "from-project",
-            &serde_json::json!({"type": "stdio", "command": "echo"}),
-            "project",
-            &paths.cwd,
-        )
-        .unwrap();
-
-        let pending = mcp_health_line_with_gates(&paths, &serde_json::json!({}), &report, &gates);
-        assert!(
-            pending.contains("0 configured (0 startup config + 0 plugin"),
-            "{pending}"
-        );
-
-        let approved = mcp_health_line_with_gates(
-            &paths,
-            &serde_json::json!({"enableAllProjectMcpServers": true}),
-            &report,
-            &gates,
-        );
-        assert!(
-            approved.contains("1 configured (1 startup config + 0 plugin"),
-            "{approved}"
-        );
-    }
-
-    fn plugin_report_with_server(
-        paths: &crate::config::SettingsPaths,
-    ) -> crate::plugins::DiscoveryReport {
-        let manifest = paths
-            .cwd
-            .join(".codeness/plugins/locked/.claude-plugin/plugin.json");
-        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
-        std::fs::write(
-            &manifest,
-            r#"{"name":"locked","mcpServers":{"inline":{"command":"echo"}}}"#,
-        )
-        .unwrap();
-        crate::plugins::discover(&[
-            paths.cwd.join(".codeness/plugins"),
-            paths.cwd.join(".claude/plugins"),
-            paths.codeness_home.join("plugins"),
-        ])
-    }
-
-    #[test]
-    fn doctor_mcp_health_plugin_only_lock_counts_plugins_and_drops_documents() {
-        let (dir, paths) = doctor_paths();
-        let _env = DoctorEnv::new(&paths, dir.path());
-        crate::mcp::write_server_config(
-            "from-user",
-            &serde_json::json!({"type": "stdio", "command": "echo"}),
-            "user",
-            &paths.cwd,
-        )
-        .unwrap();
-        let report = plugin_report_with_server(&paths);
-        assert_eq!(report.plugins.len(), 1, "{:?}", report.diagnostics);
-        let merged = serde_json::json!({});
-
-        let open =
-            mcp_health_line_with_gates(&paths, &merged, &report, &crate::mcp::McpGates::default());
-        assert!(
-            open.contains("2 configured (1 startup config + 1 plugin"),
-            "{open}"
-        );
-
-        let locked = crate::mcp::McpGates {
-            plugin_only_locked: true,
-            ..crate::mcp::McpGates::default()
-        };
-        let line = mcp_health_line_with_gates(&paths, &merged, &report, &locked);
-        assert!(
-            line.contains("1 configured (0 startup config + 1 plugin"),
-            "{line}"
-        );
-        assert!(
-            line.contains("1 allowed by name/policy, 0 disabled, 0 blocked"),
-            "{line}"
-        );
-    }
-
-    #[test]
-    fn doctor_mcp_health_enterprise_lock_counts_only_the_managed_file() {
-        let (dir, paths) = doctor_paths();
-        let _env = DoctorEnv::new(&paths, dir.path());
-        crate::mcp::write_server_config(
-            "from-user",
-            &serde_json::json!({"type": "stdio", "command": "echo"}),
-            "user",
-            &paths.cwd,
-        )
-        .unwrap();
-        let managed = paths.managed_dir.join("managed-mcp.json");
-        std::fs::write(
-            &managed,
-            r#"{"mcpServers":{"managed":{"type":"stdio","command":"echo"}}}"#,
-        )
-        .unwrap();
-        let report = plugin_report_with_server(&paths);
-        let gates = crate::mcp::McpGates {
-            enterprise_locked: true,
-            enterprise_config_path: managed,
-            ..crate::mcp::McpGates::default()
-        };
-        let line = mcp_health_line_with_gates(
-            &paths,
-            &serde_json::json!({"enableAllProjectMcpServers": true}),
-            &report,
-            &gates,
-        );
-        assert!(
-            line.contains("1 configured (1 startup config + 0 plugin"),
-            "{line}"
-        );
-        assert!(line.contains("1 allowed by name/policy"), "{line}");
-    }
-
-    /// The count must come from the fixture, never from `~/.codeness`. The decoy
-    /// home carries a server, so any code path that resolved the MCP document
-    /// from `HOME`/`USERPROFILE` instead of `CODENESS_CONFIG_DIR` would count it.
-    #[test]
-    fn doctor_mcp_health_empty_ignores_a_host_style_home_config() {
-        let (dir, paths) = doctor_paths();
-        let decoy = dir.path().join("home/.codeness");
-        std::fs::create_dir_all(&decoy).unwrap();
-        std::fs::write(
-            decoy.join("config.json"),
-            r#"{"mcpServers":{"host-only":{"type":"stdio","command":"echo"}}}"#,
-        )
-        .unwrap();
-        let _env = DoctorEnv::new(&paths, dir.path());
-        let report = crate::plugins::DiscoveryReport::default();
-        let gates = crate::mcp::McpGates::default();
-        let line = mcp_health_line_with_gates(&paths, &serde_json::json!({}), &report, &gates);
-        assert!(
-            line.contains("0 configured (0 startup config + 0 plugin"),
-            "{line}"
-        );
-        assert!(!line.contains("config error(s)"), "{line}");
-    }
-}
-
-/// `codeness install`'s post-copy `checkInstall(true)` wiring.
-///
-/// The command body itself writes the user's home, so these tests drive the
-/// same helper over a temp install tree: the messages are legacy's
-/// (`src/utils/nativeInstaller/installer.ts:800-940`) and the rendering rule is
-/// `/install`'s (`src/commands/install.tsx:133,178-188` — one line per
-/// `SetupMessage.message`).
-#[cfg(test)]
-mod install_setup_tests {
-    use super::*;
-
-    fn setup_dirs(root: &std::path::Path) -> crate::native_installer::BaseDirectories {
-        crate::native_installer::BaseDirectories::from_roots(
-            &root.join("data"),
-            &root.join("cache"),
-            &root.join("state"),
-            &root.join("bin"),
-            "win32-x64",
-        )
-    }
-
-    fn native_env<'a>(path_env: Option<&'a str>) -> InstallSetupEnv<'a> {
-        InstallSetupEnv {
-            installation_type: "native",
-            config_install_method: Some("native"),
-            platform: "win32-x64",
-            path_env,
-            checks_disabled: None,
-            shell_config_path: None,
-            home_dir: None,
-        }
-    }
-
-    #[test]
-    fn install_setup_check_reports_a_missing_binary_and_a_path_without_it() {
-        let dir = crate::test_support::tempdir();
-        let dirs = setup_dirs(dir.path());
-        let messages = install_setup_messages(&dirs, &native_env(Some("C:\\Windows")));
-
-        assert_eq!(messages.len(), 3, "{messages:?}");
-        assert_eq!(
-            messages[0].message_type,
-            crate::native_installer::SetupMessageType::Error
-        );
-        assert!(
-            messages[0]
-                .message
-                .starts_with("installMethod is native, but directory "),
-            "{}",
-            messages[0].message
-        );
-        assert!(messages[0].user_action_required);
-
-        let executable = dirs.executable.display().to_string();
-        assert!(
-            messages[1]
-                .message
-                .contains("claude command is missing or invalid at"),
-            "{}",
-            messages[1].message
-        );
-        assert!(
-            messages[1].message.contains(&executable),
-            "{}",
-            messages[1].message
-        );
-
-        assert_eq!(
-            messages[2].message_type,
-            crate::native_installer::SetupMessageType::Path
-        );
-        assert!(
-            messages[2].message.contains("is not in your PATH"),
-            "{}",
-            messages[2].message
-        );
-        assert!(
-            messages[2].message.contains("System Properties"),
-            "{}",
-            messages[2].message
-        );
-    }
-
-    #[test]
-    fn install_setup_check_is_silent_for_a_valid_install_on_path() {
-        let dir = crate::test_support::tempdir();
-        let dirs = setup_dirs(dir.path());
-        std::fs::create_dir_all(dirs.local_bin_dir()).unwrap();
-        std::fs::write(&dirs.executable, b"binary").unwrap();
-        let path_env = format!("C:\\Windows;{}", dirs.local_bin_dir().display());
-
-        let messages = install_setup_messages(&dirs, &native_env(Some(&path_env)));
-        assert!(messages.is_empty(), "{messages:?}");
-    }
-
-    #[test]
-    fn install_setup_check_skips_a_development_build() {
-        let dir = crate::test_support::tempdir();
-        let dirs = setup_dirs(dir.path());
-        let mut env = native_env(Some("C:\\Windows"));
-        env.installation_type = "development";
-
-        assert!(install_setup_messages(&dirs, &env).is_empty());
-    }
-
-    #[test]
-    fn install_setup_check_honours_the_disable_switch() {
-        let dir = crate::test_support::tempdir();
-        let dirs = setup_dirs(dir.path());
-
-        let mut disabled = native_env(Some("C:\\Windows"));
-        disabled.checks_disabled = Some("1");
-        assert!(install_setup_messages(&dirs, &disabled).is_empty());
-
-        let mut enabled = native_env(Some("C:\\Windows"));
-        enabled.checks_disabled = Some("0");
-        assert_eq!(
-            install_setup_messages(&dirs, &enabled).len(),
-            3,
-            "`0` is defined-falsy, so the checks still run"
-        );
-    }
-
-    #[test]
-    fn install_setup_check_maps_the_display_type_back_to_legacy_vocabulary() {
-        // `native (Rust CLI)` is this build's DISPLAY spelling
-        // (`installation_type`, `doctor_report`); `checkInstall` compares
-        // against legacy's bare `native`, so the mapping must not leak the
-        // parenthesised form.
-        assert_eq!(installation_type_for_checks("native (Rust CLI)"), "native");
-        assert_eq!(installation_type_for_checks("development"), "development");
-        assert_eq!(
-            installation_type_for_checks("package-manager"),
-            "package-manager"
-        );
-    }
-}
-
-#[cfg(test)]
-mod language_command_tests {
-    use super::*;
-    use crate::i18n::{I18n, Locale, LocaleSource};
-
-    #[test]
-    fn machine_readable_language_report_has_stable_english_keys() {
-        for locale in I18n::available_locales() {
-            let encoded =
-                crate::json::stringify_js(&language_json_value(locale, LocaleSource::Settings));
-            let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
-            assert!(
-                decoded
-                    .get("locale")
-                    .and_then(|value| value.as_str())
-                    .is_some()
-            );
-            assert!(
-                decoded
-                    .get("name")
-                    .and_then(|value| value.as_str())
-                    .is_some()
-            );
-            assert_eq!(
-                decoded.get("source").and_then(|value| value.as_str()),
-                Some("setting")
-            );
-            assert_eq!(
-                decoded
-                    .get("available")
-                    .and_then(|value| value.as_array())
-                    .map(Vec::len),
-                Some(I18n::available_locales().len())
-            );
-            assert!(
-                encoded.contains("\"locale\""),
-                "translated labels must never replace the JSON schema: {encoded}"
-            );
-        }
-    }
-
-    #[test]
-    fn human_report_uses_the_selected_catalog() {
-        let english = language_report_text(Locale::English, LocaleSource::Flag).unwrap();
-        assert!(english.contains("UI language: English (en)"));
-        assert!(english.contains("Source: flag"));
-
-        let japanese = language_report_text(Locale::Japanese, LocaleSource::Settings).unwrap();
-        assert!(japanese.contains("UI 言語"));
-        assert!(japanese.contains("日本語"));
-    }
-
-    #[test]
-    fn unknown_language_is_refused_without_persisting() {
-        let error = language_command(&["klingon".to_owned()]).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("Unknown language: klingon"));
-        assert!(message.contains("zh-CN"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

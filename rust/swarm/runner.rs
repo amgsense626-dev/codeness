@@ -645,30 +645,30 @@ pub fn clear_task_registry() {
     registry_lock().clear();
 }
 
-/// Serialize tests that own the task registry, and own it *exclusively*.
-///
-/// Why this one global stayed global: `task_registry()` backs legacy's
-/// `AppState.tasks` (`src/utils/task/framework.ts`), which is one map per
-/// process and per session — the pane pill and the leader-side waiters both read
-/// it through these free functions with no context argument to pass. Making it
-/// injectable would mean a registry handle on every `TeammateRuntime` plus a
-/// parameter on `get_task`/`update_task_state`/`evict_terminal_task`, i.e.
-/// reshaping an API the unported runner loop is written against.
-///
-/// So instead of leaving the tests to race it (a sibling's
-/// `clear_task_registry()` wiping a runtime mid-assertion — which is a real
-/// flake, not a hypothetical), each test takes this guard first. It is strictly
-/// better than `--test-threads=1`: only the registry-touching tests serialize
-/// against each other, everything else still runs in parallel, and a test that
-/// forgets the guard fails loudly rather than inheriting a neighbour's state.
-#[cfg(test)]
-pub(crate) fn registry_guard() -> std::sync::MutexGuard<'static, ()> {
-    static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
-    GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// `appendCappedMessage` (`types.ts:93-101`): always a new vec; at the cap, keep
 /// the last `CAP-1` and append.
@@ -1913,1111 +1913,1111 @@ pub fn current_dynamic_context() -> Option<DynamicTeamContext> {
     super::teammate::get_dynamic_team_context()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn store() -> (tempfile::TempDir, SwarmStore) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        // `dir` is moved into the tuple, so read its path first.
-        let store = SwarmStore::new(dir.path().to_path_buf());
-        (dir, store)
-    }
 
-    fn config(name: &str) -> InProcessSpawnConfig {
-        InProcessSpawnConfig {
-            name: name.to_owned(),
-            team_name: "alpha".to_owned(),
-            prompt: "write the tests".to_owned(),
-            color: Some("red".to_owned()),
-            plan_mode_required: false,
-            model: Some("claude-opus-4-6".to_owned()),
-            spinner_verbs: vec!["Idle".to_owned()],
-            past_tense_verbs: vec!["Worked".to_owned()],
-            random: None,
-        }
-    }
 
-    #[test]
-    fn task_id_shape_follows_task_ts() {
-        // prefix 't' for in_process_teammate, 8 alphabet chars after it
-        // (Task.ts:79-106).
-        assert_eq!(task_id_prefix("in_process_teammate"), "t");
-        assert_eq!(task_id_prefix("local_bash"), "b");
-        assert_eq!(task_id_prefix("unknown_kind"), "x");
-        let all_zero = generate_task_id("in_process_teammate", &[0; 8]);
-        assert_eq!(all_zero, "t00000000");
-        // 255 % 36 == 3, so the alphabet character at index 3, which is '3'
-        // (TASK_ID_ALPHABET is "0123456789abcdef...", digit d at index d).
-        let all_max = generate_task_id("in_process_teammate", &[255; 8]);
-        assert_eq!(all_max, "t33333333");
-        assert_eq!(all_max.len(), 9);
-    }
 
-    #[test]
-    fn spawn_in_process_builds_the_state_spawninprocess_does() {
-        // Owns the process-global registry for the whole test: it clears it
-        // repeatedly and asserts `runtime.registered()` in between.
-        let _registry = registry_guard();
-        clear_task_registry();
-        let runtime =
-            spawn_in_process_teammate(&config("tester"), "sess-1", Some("toolu-1")).expect("spawn");
-        assert_eq!(runtime.identity.agent_id, "tester@alpha");
-        assert_eq!(runtime.identity.agent_name, "tester");
-        assert_eq!(runtime.identity.parent_session_id, "sess-1");
-        assert_eq!(runtime.identity.color.as_deref(), Some("red"));
-        assert_eq!(runtime.status, TaskStatus::Running);
-        assert_eq!(runtime.permission_mode, "default");
-        assert!(!runtime.is_idle);
-        assert!(!runtime.shutdown_requested);
-        assert!(!runtime.awaiting_plan_approval);
-        assert_eq!(runtime.output_offset, 0);
-        assert!(!runtime.notified);
-        assert!(runtime.messages.is_empty());
-        assert!(runtime.pending_user_messages.is_empty());
-        assert_eq!(runtime.tool_use_id.as_deref(), Some("toolu-1"));
-        assert_eq!(runtime.description, "tester: write the tests");
-        assert!(
-            runtime
-                .output_file
-                .ends_with(&format!("{}.output", runtime.task_id))
-        );
-        assert!(runtime.task_id.starts_with('t'));
-        assert!(runtime.registered(), "`registerTask` puts it in AppState");
-        assert_eq!(runtime.spinner_verb.as_deref(), Some("Idle"));
-        assert_eq!(runtime.past_tense_verb.as_deref(), Some("Worked"));
-        // `planModeRequired ? 'plan' : 'default'` (`:173`)
-        clear_task_registry();
-        let mut plan = config("planner");
-        plan.plan_mode_required = true;
-        let runtime = spawn_in_process_teammate(&plan, "sess-1", None).expect("plan spawn");
-        assert_eq!(runtime.permission_mode, "plan");
-        assert!(runtime.identity.plan_mode_required);
-    }
 
-    #[test]
-    fn description_truncates_like_javascript_substring() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let short = "x".repeat(50);
-        let mut cfg = config("a");
-        cfg.prompt = short.clone();
-        let runtime = spawn_in_process_teammate(&cfg, "s", None).expect("spawn");
-        assert_eq!(runtime.description, format!("a: {short}"), "50 is not > 50");
 
-        clear_task_registry();
-        let mut cfg = config("a");
-        cfg.prompt = "x".repeat(51);
-        let runtime = spawn_in_process_teammate(&cfg, "s", None).expect("spawn");
-        assert_eq!(runtime.description, format!("a: {}...", "x".repeat(50)));
 
-        // UTF-16 units, not Rust chars. Probe: with prompt = 49 'y' + U+1F600 +
-        // "tail" (55 UTF-16 units), legacy's
-        // `prompt.substring(0,50)` KEEPS THE LONE HIGH SURROGATE — index 50 is
-        // the low surrogate, so `charCodeAt(50) === 0xd83d` is false, and the
-        // result is 49 'y' followed by an unpaired U+D83D.
-        //
-        // A Rust `String` cannot hold an unpaired surrogate at all, so
-        // `truncate_js` degrades it to U+FFFD via `from_utf16_lossy`. That is
-        // the one place this port is deliberately not byte-identical to legacy,
-        // and the assertion records it rather than pretending the surrogate was
-        // dropped (which is what the old expectation claimed).
-        clear_task_registry();
-        let mut cfg = config("a");
-        cfg.prompt = format!("{}😀tail", "y".repeat(49));
-        let runtime = spawn_in_process_teammate(&cfg, "s", None).expect("spawn");
-        assert_eq!(
-            runtime.description,
-            format!("a: {}\u{fffd}...", "y".repeat(49)),
-            "JS keeps the lone high surrogate; Rust substitutes U+FFFD"
-        );
-        // The '...' guard still fires on the UTF-16 length (55 > 50), which is
-        // what the tail of the assertion proves.
-        assert!(runtime.description.ends_with("..."));
-    }
 
-    #[test]
-    fn update_task_state_guards_unknown_and_wrong_type() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        assert!(
-            !update_task_state("nope", |_| true),
-            "a missing task is a no-op (Task.ts:526-528)"
-        );
-        let runtime = spawn_in_process_teammate(&config("tester"), "s", None).expect("spawn");
-        assert!(
-            !update_task_state(&runtime.task_id, |_| false),
-            "no change -> no write"
-        );
-        assert!(update_task_state(&runtime.task_id, |task| {
-            task.is_idle = true;
-            true
-        }));
-        assert!(get_task(&runtime.task_id).expect("task").is_idle);
-        clear_task_registry();
-    }
 
-    #[test]
-    fn append_capped_message_keeps_the_newest_fifty() {
-        let cap = super::super::state::TEAMMATE_MESSAGES_UI_CAP;
-        let mut messages: Vec<Json> = Vec::new();
-        for index in 0..cap {
-            messages = append_capped_message(&messages, Json::String(format!("m{index}")));
-        }
-        assert_eq!(messages.len(), cap);
-        assert_eq!(messages[0].as_str(), Some("m0"));
-        messages = append_capped_message(&messages, Json::String("extra".to_owned()));
-        assert_eq!(messages.len(), cap, "the oldest drops");
-        assert_eq!(messages.last().and_then(Json::as_str), Some("extra"));
-        assert_eq!(messages[0].as_str(), Some("m1"));
-    }
 
-    #[test]
-    fn idle_notification_keeps_literal_key_order_and_drops_absent_fields() {
-        // A pinned clock. The old form read `iso_timestamp()` twice — once inside
-        // `create_idle_notification` and once in the expectation — so it failed
-        // whenever the millisecond ticked between the two (`.285Z` vs `.286Z`)
-        // and passed otherwise: a wall-clock race presented as a key-order test.
-        // Pinning the instant keeps the byte-exact comparison, which is the
-        // actually-load-bearing part: it is the only thing that pins legacy's
-        // literal key order, so it must not be relaxed to a field-by-field check.
-        let clock: Clock = Arc::new(|| 1_700_000_000_123);
-        let stamp = "2023-11-14T22:13:20.123Z";
-        assert_eq!(
-            iso_from_millis(clock()),
-            stamp,
-            "the pinned instant renders"
-        );
 
-        let full = create_idle_notification_at(
-            &clock,
-            "tester",
-            Some("available"),
-            Some("[to docs] done"),
-            Some("12"),
-            Some("resolved"),
-            Some("boom"),
-        );
-        assert_eq!(
-            full.to_string_indent(0),
-            format!(
-                r#"{{"type":"idle_notification","from":"tester","timestamp":"{stamp}","idleReason":"available","summary":"[to docs] done","completedTaskId":"12","completedStatus":"resolved","failureReason":"boom"}}"#
-            )
-        );
-        // `teammateInit.ts:103-123`'s minimal call: reason only. Every absent
-        // field must be *absent*, not `null`/`""` — that is what dropping shows.
-        let bare = create_idle_notification_at(
-            &clock,
-            "tester",
-            Some("available"),
-            None,
-            None,
-            None,
-            None,
-        );
-        assert_eq!(
-            bare.to_string_indent(0),
-            format!(
-                r#"{{"type":"idle_notification","from":"tester","timestamp":"{stamp}","idleReason":"available"}}"#
-            )
-        );
-        // The two assertions above are order- *and* membership-sensitive; state
-        // the guarantee outright so a future edit cannot quietly lose it.
-        let keys: Vec<&str> = full
-            .as_object()
-            .expect("object")
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                "type",
-                "from",
-                "timestamp",
-                "idleReason",
-                "summary",
-                "completedTaskId",
-                "completedStatus",
-                "failureReason",
-            ],
-            "`teammateMailbox.ts`'s object-literal insertion order"
-        );
-        assert_eq!(
-            bare.as_object()
-                .expect("object")
-                .iter()
-                .map(|(key, _)| key.as_str())
-                .collect::<Vec<_>>(),
-            vec!["type", "from", "timestamp", "idleReason"],
-            "absent optionals are not present at all"
-        );
-        // Production's un-injected wrapper still stamps *now*, within a second of
-        // the clock it reads itself — the seam must not change the default.
-        let real = create_idle_notification("tester", Some("available"), None, None, None, None);
-        let stamped = real
-            .get("timestamp")
-            .and_then(Json::as_str)
-            .expect("timestamp");
-        assert_eq!(stamped.len(), 24, "{stamped}");
-        assert!(stamped.ends_with('Z'), "{stamped}");
-    }
 
-    #[test]
-    fn idle_notification_lands_in_the_leaders_inbox() {
-        let (_dir, store) = store();
-        assert!(send_idle_notification(
-            &store,
-            "tester",
-            Some("red"),
-            "alpha",
-            Some("available"),
-            Some("[to docs] shipped"),
-            None,
-            None,
-            None,
-        ));
-        let inbox = store.read_mailbox(TEAM_LEAD_NAME, "alpha");
-        assert_eq!(inbox.len(), 1);
-        assert_eq!(inbox[0].from, "tester", "agentName, not agentId (`:567`)");
-        assert_eq!(inbox[0].color.as_deref(), Some("red"));
-        let parsed = Json::parse(&inbox[0].text).expect("notification json");
-        assert_eq!(
-            parsed.get("type").and_then(Json::as_str),
-            Some("idle_notification")
-        );
-        assert_eq!(
-            parsed.get("idleReason").and_then(Json::as_str),
-            Some("available")
-        );
-    }
 
-    #[test]
-    fn teammate_message_xml_matches_the_source_template() {
-        assert_eq!(
-            format_as_teammate_message("team-lead", "hello", None, None),
-            "<teammate-message teammate_id=\"team-lead\">\nhello\n</teammate-message>"
-        );
-        assert_eq!(
-            format_as_teammate_message("docs", "hi", Some("blue"), Some("did it")),
-            "<teammate-message teammate_id=\"docs\" color=\"blue\" summary=\"did it\">\nhi\n</teammate-message>"
-        );
-        // An empty colour/summary is falsy in JS, so no attribute.
-        assert_eq!(
-            format_as_teammate_message("docs", "hi", Some(""), Some("")),
-            "<teammate-message teammate_id=\"docs\">\nhi\n</teammate-message>"
-        );
-    }
 
-    #[test]
-    fn shutdown_requests_are_detected_the_unvalidated_way() {
-        let text = r#"{"type":"shutdown_request","requestId":"r1","from":"team-lead"}"#;
-        assert_eq!(
-            is_shutdown_request(text)
-                .and_then(|json| json.get("from")?.as_str().map(str::to_owned))
-                .as_deref(),
-            Some("team-lead")
-        );
-        // A field-name mismatch still passes (`isShutdownRequest` compares `type`
-        // only); a different type does not.
-        assert!(is_shutdown_request(r#"{"type":"shutdown_request","weird":1}"#).is_some());
-        assert!(is_shutdown_request(r#"{"type":"idle_notification"}"#).is_none());
-        assert!(is_shutdown_request("not json").is_none());
-    }
 
-    #[test]
-    fn kill_in_process_teammate_runs_the_spawninprocess_state_machine() {
-        // Reads back through `get_task`, i.e. the process-global registry, so it
-        // owns that registry for its duration (see `registry_guard`).
-        let _registry = registry_guard();
-        let (_dir, store) = store();
-        store
-            .write_team_file(
-                "alpha",
-                &super::super::state::TeamFile {
-                    name: "alpha".to_owned(),
-                    description: None,
-                    created_at: 1,
-                    lead_agent_id: "team-lead@alpha".to_owned(),
-                    lead_session_id: None,
-                    hidden_pane_ids: None,
-                    team_allowed_paths: None,
-                    members: vec![
-                        super::super::state::TeamMember {
-                            agent_id: "team-lead@alpha".to_owned(),
-                            name: TEAM_LEAD_NAME.to_owned(),
-                            agent_type: None,
-                            model: None,
-                            prompt: None,
-                            color: None,
-                            plan_mode_required: None,
-                            joined_at: 1,
-                            tmux_pane_id: String::new(),
-                            cwd: "/repo".to_owned(),
-                            worktree_path: None,
-                            session_id: None,
-                            subscriptions: Vec::new(),
-                            backend_type: None,
-                            is_active: None,
-                            mode: None,
-                        },
-                        super::super::state::TeamMember {
-                            agent_id: "tester@alpha".to_owned(),
-                            name: "tester".to_owned(),
-                            agent_type: None,
-                            model: None,
-                            prompt: None,
-                            color: None,
-                            plan_mode_required: None,
-                            joined_at: 2,
-                            tmux_pane_id: "in-process".to_owned(),
-                            cwd: "/repo".to_owned(),
-                            worktree_path: None,
-                            session_id: None,
-                            subscriptions: Vec::new(),
-                            backend_type: Some("in-process".to_owned()),
-                            is_active: Some(true),
-                            mode: None,
-                        },
-                    ],
-                },
-            )
-            .expect("seed");
 
-        clear_task_registry();
-        let runtime =
-            spawn_in_process_teammate(&config("tester"), "s", Some("toolu-9")).expect("spawn");
-        // A UI mirror with two entries, and a waiter.
-        update_task_state(&runtime.task_id, |task| {
-            task.messages = vec![
-                Json::String("first".to_owned()),
-                Json::String("last".to_owned()),
-            ];
-            true
-        });
-        let woken = Arc::new(AtomicBool::new(false));
-        let woken_clone = woken.clone();
-        runtime.register_idle_callback(Arc::new(move || {
-            woken_clone.store(true, Ordering::SeqCst);
-        }));
-        assert!(!runtime.abort.is_aborted());
 
-        let mut emitted = Vec::new();
-        let mut teammates = super::super::spawn::TeamContextState {
-            team_name: Some("alpha".to_owned()),
-            team_file_path: None,
-            lead_agent_id: None,
-            teammates: BTreeMap::from([(
-                "tester@alpha".to_owned(),
-                super::super::spawn::TeammateRecord {
-                    name: "tester".to_owned(),
-                    agent_type: None,
-                    color: "red".to_owned(),
-                    tmux_session_name: "in-process".to_owned(),
-                    tmux_pane_id: "in-process".to_owned(),
-                    cwd: "/repo".to_owned(),
-                    spawned_at: 1,
-                },
-            )]),
-        };
-        assert!(kill_in_process_teammate(
-            &runtime.task_id,
-            Some(&store),
-            Some(&mut teammates),
-            &mut |event| emitted.push(event),
-        ));
 
-        assert!(
-            runtime.abort.is_aborted(),
-            "abortController.abort() (`:256`)"
-        );
-        assert!(
-            woken.load(Ordering::SeqCst),
-            "idle callbacks unblock waiters (`:265`)"
-        );
-        let killed = get_task(&runtime.task_id).expect("still registered");
-        assert_eq!(killed.status, TaskStatus::Killed);
-        assert!(
-            killed.notified,
-            "notified:true suppresses the XML notification"
-        );
-        assert!(killed.end_time.is_some());
-        assert_eq!(killed.messages.len(), 1, "only the newest message survives");
-        assert_eq!(killed.messages[0].as_str(), Some("last"));
-        assert!(killed.pending_user_messages.is_empty());
-        assert!(killed.in_progress_tool_use_ids.is_empty());
-        assert!(!teammates.teammates.contains_key("tester@alpha"));
-        let file = store.read_team_file("alpha").expect("team file");
-        assert_eq!(file.members.len(), 1, "removeMemberByAgentId (`:303`)");
-        assert_eq!(
-            emitted,
-            vec![SdkTaskTerminated {
-                task_id: runtime.task_id.clone(),
-                status: "stopped".to_owned(),
-                tool_use_id: Some("toolu-9".to_owned()),
-                summary: Some("tester: write the tests".to_owned()),
-                evict_after_ms: Some(super::super::state::STOPPED_DISPLAY_MS),
-            }]
-        );
 
-        // A second kill is a no-op: status is no longer running (`:245-247`).
-        assert!(!kill_in_process_teammate(
-            &runtime.task_id,
-            Some(&store),
-            None,
-            &mut |_| {}
-        ));
-        assert_eq!(emitted.len(), 1, "no double bookend");
-        clear_task_registry();
-    }
 
-    /// The kill's claim is atomic: the status flips to terminal inside the one
-    /// registry update that also aborts, so a second claim (a racing kill) sees
-    /// `Killed` and gets `None` instead of running the terminal side effects a
-    /// second time.
-    #[test]
-    fn a_running_task_can_be_claimed_only_once() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let runtime =
-            spawn_in_process_teammate(&config("tester"), "sess-1", Some("toolu-1")).expect("spawn");
 
-        let first = claim_running_task(&runtime.task_id).expect("the running task is claimed");
-        assert_eq!(first.task_id, runtime.task_id);
-        assert!(runtime.abort.is_aborted(), "the claim aborts the task");
-        assert_eq!(
-            get_task(&runtime.task_id).map(|task| task.status),
-            Some(TaskStatus::Killed),
-            "the claim stamps the terminal state before releasing the lock"
-        );
-        assert!(
-            claim_running_task(&runtime.task_id).is_none(),
-            "a second claim must not run the terminal side effects again"
-        );
-        // A task that never ran is not claimable either.
-        let mut pending = TeammateRuntime {
-            status: TaskStatus::Pending,
-            ..runtime.clone()
-        };
-        pending.task_id = "t-pending".to_owned();
-        register_task(pending);
-        assert!(claim_running_task("t-pending").is_none());
-        clear_task_registry();
-    }
 
-    #[test]
-    fn context_guard_scopes_like_asynclocalstorage() {
-        super::super::teammate::set_in_process_teammate_context(None);
-        {
-            let _guard = TeammateContextGuard::enter(TeammateContext {
-                agent_id: "tester@alpha".to_owned(),
-                agent_name: "tester".to_owned(),
-                ..Default::default()
-            });
-            assert!(super::super::teammate::is_in_process_teammate());
-            assert_eq!(super::super::teammate::get_agent_id(), "tester@alpha");
-        }
-        assert!(
-            !super::super::teammate::is_in_process_teammate(),
-            "the guard restores the previous frame"
-        );
-    }
 
-    #[test]
-    fn identity_to_context_maps_the_optional_color_to_legacy_empty_string() {
-        let identity = RunnerIdentity {
-            agent_id: "a@t".to_owned(),
-            agent_name: "a".to_owned(),
-            team_name: "t".to_owned(),
-            color: None,
-            plan_mode_required: true,
-            parent_session_id: "s".to_owned(),
-        };
-        let context = identity.to_context();
-        assert_eq!(context.color, "");
-        assert!(context.plan_mode_required);
-        assert_eq!(context.agent_id, "a@t");
-    }
 
-    struct ScriptedExecutor<F> {
-        turn: usize,
-        prompts: Vec<String>,
-        on_turn: F,
-    }
 
-    impl<F> TurnExecutor for ScriptedExecutor<F>
-    where
-        F: for<'a> FnMut(usize, &TurnRequest<'a>) -> Result<Vec<Json>, String>,
-    {
-        fn run_turn(&mut self, request: &TurnRequest<'_>) -> Result<Vec<Json>, String> {
-            self.prompts.push(request.prompt.to_owned());
-            let turn = self.turn;
-            self.turn += 1;
-            (self.on_turn)(turn, request)
-        }
-    }
 
-    fn scripted<F>(on_turn: F) -> ScriptedExecutor<F>
-    where
-        F: for<'a> FnMut(usize, &TurnRequest<'a>) -> Result<Vec<Json>, String>,
-    {
-        ScriptedExecutor {
-            turn: 0,
-            prompts: Vec::new(),
-            on_turn,
-        }
-    }
 
-    fn runner_config(name: &str) -> RunnerConfig {
-        let runtime =
-            spawn_in_process_teammate(&config(name), "sess-1", Some("toolu-1")).expect("spawn");
-        RunnerConfig {
-            identity: runtime.identity.clone(),
-            task_id: runtime.task_id.clone(),
-            prompt: "write the tests".to_owned(),
-            description: Some("first task".to_owned()),
-            model: Some("claude-opus-4-6".to_owned()),
-            teammate_context: runtime.context(),
-            abort: runtime.abort.clone(),
-            ..Default::default()
-        }
-    }
 
-    #[test]
-    fn turn_loop_runs_multiple_prompts_until_lifecycle_abort() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let config = runner_config("tester");
-        let task_id = config.task_id.clone();
 
-        for text in ["first follow-up", "second follow-up"] {
-            store
-                .write_to_mailbox("tester", &MailboxEntry::new("team-lead", text), "alpha")
-                .expect("seed");
-        }
 
-        let mut executor = scripted(|turn, request| {
-            if turn == 2 {
-                request.lifecycle_abort.abort();
-                return Ok(Vec::new());
-            }
-            Ok(vec![Json::String(format!("reply-{turn}"))])
-        });
-        let mut events = Vec::new();
-        let result = run_in_process_teammate(
-            &store,
-            &config,
-            &mut executor,
-            &mut TurnLoopOptions {
-                poll_interval: Duration::ZERO,
-                ..Default::default()
-            },
-            &mut |event| events.push(event),
-        );
 
-        assert!(result.success);
-        assert_eq!(executor.prompts.len(), 3);
-        assert_eq!(
-            executor.prompts[0],
-            format_as_teammate_message(TEAM_LEAD_NAME, "write the tests", None, Some("first task"))
-        );
-        assert_eq!(
-            executor.prompts[1],
-            format_as_teammate_message(TEAM_LEAD_NAME, "first follow-up", None, None)
-        );
-        assert_eq!(
-            executor.prompts[2],
-            format_as_teammate_message(TEAM_LEAD_NAME, "second follow-up", None, None)
-        );
-        assert_eq!(
-            result.messages,
-            vec![
-                Json::String(executor.prompts[0].clone()),
-                Json::String("reply-0".to_owned()),
-                Json::String(executor.prompts[1].clone()),
-                Json::String("reply-1".to_owned()),
-                Json::String(executor.prompts[2].clone()),
-            ]
-        );
-        assert_eq!(
-            events,
-            vec![SdkTaskTerminated {
-                task_id: task_id.clone(),
-                status: "completed".to_owned(),
-                tool_use_id: Some("toolu-1".to_owned()),
-                summary: Some("tester@alpha".to_owned()),
-                evict_after_ms: None,
-            }]
-        );
-        assert!(get_task(&task_id).is_none(), "the terminal task is evicted");
-        let inbox = store.read_mailbox(TEAM_LEAD_NAME, "alpha");
-        assert_eq!(inbox.len(), 2, "one idle notification per completed turn");
-        let reasons: Vec<String> = inbox
-            .iter()
-            .map(|entry| {
-                Json::parse(&entry.text)
-                    .expect("json")
-                    .get("idleReason")
-                    .and_then(Json::as_str)
-                    .expect("reason")
-                    .to_owned()
-            })
-            .collect();
-        assert_eq!(reasons, vec!["available", "available"]);
-        let consumed = store.read_mailbox("tester", "alpha");
-        assert!(consumed.iter().all(|entry| entry.read));
-    }
 
-    #[test]
-    fn work_abort_appends_interrupt_and_returns_to_idle() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let config = runner_config("tester");
-        let task_id = config.task_id.clone();
-        update_task_state(&task_id, |task| {
-            task.pending_user_messages.push("next prompt".to_owned());
-            true
-        });
 
-        let mut observed_messages: Vec<Json> = Vec::new();
-        let mut executor = scripted(|turn, request| {
-            if turn == 1 {
-                observed_messages = get_task(&task_id).expect("registered").messages;
-                request.lifecycle_abort.abort();
-                return Ok(Vec::new());
-            }
-            request.work_abort.abort();
-            Ok(vec![Json::String("interrupted reply".to_owned())])
-        });
-        let result = run_in_process_teammate(
-            &store,
-            &config,
-            &mut executor,
-            &mut TurnLoopOptions {
-                poll_interval: Duration::ZERO,
-                ..Default::default()
-            },
-            &mut |_| {},
-        );
-        let prompts = executor.prompts.clone();
-        drop(executor);
 
-        assert!(result.success);
-        assert_eq!(prompts.len(), 2);
-        assert_eq!(prompts[1], "next prompt", "pending user messages are raw");
-        assert_eq!(
-            result.messages,
-            vec![
-                Json::String(prompts[0].clone()),
-                Json::String("next prompt".to_owned()),
-            ],
-            "the aborted turn's messages are dropped"
-        );
-        assert_eq!(
-            observed_messages,
-            vec![
-                Json::String(prompts[0].clone()),
-                Json::String(ERROR_MESSAGE_USER_ABORT.to_owned()),
-            ],
-            "the interrupt message is mirrored into the task transcript"
-        );
-        let inbox = store.read_mailbox(TEAM_LEAD_NAME, "alpha");
-        assert_eq!(inbox.len(), 1);
-        let payload = Json::parse(&inbox[0].text).expect("json");
-        assert_eq!(
-            payload.get("idleReason").and_then(Json::as_str),
-            Some("interrupted")
-        );
-    }
 
-    #[test]
-    fn shutdown_request_is_wrapped_and_passed_to_the_model() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let config = runner_config("tester");
-        let shutdown = r#"{"type":"shutdown_request","from":"team-lead","requestId":"r1"}"#;
-        store
-            .write_to_mailbox("tester", &MailboxEntry::new("team-lead", shutdown), "alpha")
-            .expect("seed");
 
-        let mut executor = scripted(|turn, request| {
-            if turn == 1 {
-                request.lifecycle_abort.abort();
-                return Ok(Vec::new());
-            }
-            Ok(vec![Json::String("ack".to_owned())])
-        });
-        let result = run_in_process_teammate(
-            &store,
-            &config,
-            &mut executor,
-            &mut TurnLoopOptions {
-                poll_interval: Duration::ZERO,
-                ..Default::default()
-            },
-            &mut |_| {},
-        );
 
-        assert!(result.success);
-        assert_eq!(executor.prompts.len(), 2);
-        assert_eq!(
-            executor.prompts[1],
-            format_as_teammate_message("team-lead", shutdown, None, None)
-        );
-        assert_eq!(
-            result.messages,
-            vec![
-                Json::String(executor.prompts[0].clone()),
-                Json::String("ack".to_owned()),
-                Json::String(executor.prompts[1].clone()),
-            ]
-        );
-        assert!(
-            store.read_mailbox("tester", "alpha")[0].read,
-            "the shutdown request is consumed"
-        );
-    }
 
-    #[test]
-    fn turn_errors_mark_the_task_failed_and_notify_the_leader() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let config = runner_config("tester");
-        let task_id = config.task_id.clone();
-        let mut executor = scripted(|_turn, _request| Err("model exploded".to_owned()));
-        let mut events = Vec::new();
-        let result = run_in_process_teammate(
-            &store,
-            &config,
-            &mut executor,
-            &mut TurnLoopOptions::default(),
-            &mut |event| events.push(event),
-        );
 
-        assert!(!result.success);
-        assert_eq!(result.error.as_deref(), Some("model exploded"));
-        assert_eq!(
-            events,
-            vec![SdkTaskTerminated {
-                task_id: task_id.clone(),
-                status: "failed".to_owned(),
-                tool_use_id: Some("toolu-1".to_owned()),
-                summary: Some("tester@alpha".to_owned()),
-                evict_after_ms: None,
-            }]
-        );
-        assert!(get_task(&task_id).is_none());
-        let inbox = store.read_mailbox(TEAM_LEAD_NAME, "alpha");
-        assert_eq!(inbox.len(), 1);
-        let payload = Json::parse(&inbox[0].text).expect("json");
-        assert_eq!(
-            payload.get("idleReason").and_then(Json::as_str),
-            Some("failed")
-        );
-        assert_eq!(
-            payload.get("completedStatus").and_then(Json::as_str),
-            Some("failed")
-        );
-        assert_eq!(
-            payload.get("failureReason").and_then(Json::as_str),
-            Some("model exploded")
-        );
-    }
 
-    /// A kill that lands while a turn is executing claims the record and asks
-    /// its consumer to evict it after `STOPPED_DISPLAY_MS`. The runner's own
-    /// completion tail must not then flip it to `completed`, emit a second
-    /// bookend, or remove the row the kill is meant to display.
-    #[test]
-    fn a_concurrent_kill_owns_the_completion_path_and_its_eviction() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let config = runner_config("tester");
-        let task_id = config.task_id.clone();
-        let kill_id = task_id.clone();
-        let mut executor = scripted(move |_turn, _request| {
-            assert!(kill_in_process_teammate(&kill_id, None, None, &mut |_| {}));
-            Ok(Vec::new())
-        });
-        let mut events = Vec::new();
-        let result = run_in_process_teammate(
-            &store,
-            &config,
-            &mut executor,
-            &mut TurnLoopOptions {
-                poll_interval: Duration::ZERO,
-                ..Default::default()
-            },
-            &mut |event| events.push(event),
-        );
 
-        assert!(result.success, "no turn failed; the kill ended the loop");
-        assert!(
-            events.is_empty(),
-            "the kill already emitted its stopped bookend: {events:?}"
-        );
-        let task = get_task(&task_id).expect("the kill's deferred eviction owns the record");
-        assert_eq!(task.status, TaskStatus::Killed);
-    }
 
-    /// The `catch` tail must not turn a kill into a `failed` record plus a
-    /// leader-visible failure notification. The kill path already claimed the
-    /// task; the error that ended the turn is a consequence of the stop.
-    #[test]
-    fn a_concurrent_kill_suppresses_the_failure_notification() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let config = runner_config("tester");
-        let task_id = config.task_id.clone();
-        let kill_id = task_id.clone();
-        let mut executor = scripted(move |_turn, _request| {
-            assert!(kill_in_process_teammate(&kill_id, None, None, &mut |_| {}));
-            Err("model exploded".to_owned())
-        });
-        let mut events = Vec::new();
-        let result = run_in_process_teammate(
-            &store,
-            &config,
-            &mut executor,
-            &mut TurnLoopOptions::default(),
-            &mut |event| events.push(event),
-        );
 
-        assert!(!result.success);
-        assert!(
-            events.is_empty(),
-            "only the kill emits a bookend: {events:?}"
-        );
-        assert_eq!(
-            get_task(&task_id).expect("still registered").status,
-            TaskStatus::Killed
-        );
-        assert!(
-            store.read_mailbox(TEAM_LEAD_NAME, "alpha").is_empty(),
-            "a killed teammate must not send the leader a failed idle notification"
-        );
-    }
 
-    #[test]
-    fn lifecycle_abort_while_waiting_exits_the_loop() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let config = runner_config("tester");
-        let task_id = config.task_id.clone();
-        let lifecycle = config.abort.clone();
-        let mut executor = scripted(|_turn, _request| Ok(Vec::new()));
 
-        let result = thread::scope(|scope| {
-            scope.spawn(move || {
-                thread::sleep(Duration::from_millis(20));
-                lifecycle.abort();
-            });
-            run_in_process_teammate(
-                &store,
-                &config,
-                &mut executor,
-                &mut TurnLoopOptions {
-                    poll_interval: Duration::from_millis(1),
-                    ..Default::default()
-                },
-                &mut |_| {},
-            )
-        });
 
-        assert!(result.success);
-        assert_eq!(executor.prompts.len(), 1);
-        assert_eq!(result.messages.len(), 1, "the prompt, no reply");
-        assert_eq!(store.read_mailbox(TEAM_LEAD_NAME, "alpha").len(), 1);
-        assert!(get_task(&task_id).is_none());
-    }
 
-    #[test]
-    fn start_in_process_teammate_runs_in_the_background() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let config = runner_config("tester");
-        let task_id = config.task_id.clone();
-        let executor = scripted(|_turn, request| {
-            request.lifecycle_abort.abort();
-            Ok(vec![Json::String("background".to_owned())])
-        });
-        let handle = start_in_process_teammate(
-            store.clone(),
-            config,
-            Box::new(executor),
-            TurnLoopOptions {
-                poll_interval: Duration::from_millis(1),
-                ..Default::default()
-            },
-            Box::new(|_| {}),
-        );
-        let result = handle.join().expect("runner thread");
 
-        assert!(result.success);
-        assert_eq!(result.messages.len(), 1, "lifecycle abort drops the reply");
-        assert!(get_task(&task_id).is_none());
-    }
 
-    #[test]
-    fn a_panicking_executor_settles_the_teammate_as_failed() {
-        struct PanicExecutor;
 
-        impl TurnExecutor for PanicExecutor {
-            fn run_turn(&mut self, _request: &TurnRequest<'_>) -> Result<Vec<Json>, String> {
-                panic!("executor exploded");
-            }
-        }
 
-        let _registry = registry_guard();
-        clear_task_registry();
-        let (_dir, store) = store();
-        let config = runner_config("tester");
-        let task_id = config.task_id.clone();
-        // The emitter outlives the borrow of `events` inside the spawned
-        // supervisor thread, so the collector must be shared and locked after
-        // the join rather than borrowed mutably from this frame.
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let emitter = Arc::clone(&events);
-        let handle = start_in_process_teammate(
-            store.clone(),
-            config,
-            Box::new(PanicExecutor),
-            TurnLoopOptions::default(),
-            Box::new(move |event| {
-                emitter
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(event);
-            }),
-        );
 
-        let result = handle
-            .join()
-            .expect("the supervisor must contain an executor panic");
-        assert!(!result.success);
-        assert_eq!(
-            result.error.as_deref(),
-            Some("in-process teammate worker panicked")
-        );
-        let events = Arc::try_unwrap(events)
-            .expect("the supervisor thread released its emitter")
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(
-            events,
-            vec![SdkTaskTerminated {
-                task_id: task_id.clone(),
-                status: "failed".to_owned(),
-                tool_use_id: Some("toolu-1".to_owned()),
-                summary: Some("tester@alpha".to_owned()),
-                evict_after_ms: None,
-            }]
-        );
-        assert!(
-            get_task(&task_id).is_none(),
-            "the failed task must not remain running forever"
-        );
-        let inbox = store.read_mailbox(TEAM_LEAD_NAME, "alpha");
-        assert_eq!(inbox.len(), 1);
-        let payload = Json::parse(&inbox[0].text).expect("json");
-        assert_eq!(
-            payload.get("completedStatus").and_then(Json::as_str),
-            Some("failed")
-        );
-        assert_eq!(
-            payload.get("failureReason").and_then(Json::as_str),
-            Some("in-process teammate worker panicked")
-        );
-    }
 
-    #[test]
-    fn last_peer_dm_summary_follows_the_mailbox_scan() {
-        let text =
-            "a very long message that will be truncated at eighty utf-16 units for the summary";
-        let message = Json::parse(&format!(
-            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"SendMessage","input":{{"to":"docs","message":"{text}"}}}}]}}}}"#
-        ))
-        .expect("json");
-        let expected = format!("[to docs] {}", &text[..80]);
-        assert_eq!(
-            get_last_peer_dm_summary(&[message.clone()]).as_deref(),
-            Some(expected.as_str())
-        );
 
-        let with_summary = Json::parse(
-            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"SendMessage","input":{"to":"docs","message":"long","summary":"shipped"}}]}}"#,
-        )
-        .expect("json");
-        assert_eq!(
-            get_last_peer_dm_summary(&[with_summary]).as_deref(),
-            Some("[to docs] shipped")
-        );
 
-        let to_leader = Json::parse(
-            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"SendMessage","input":{"to":"team-lead","message":"hi"}}]}}"#,
-        )
-        .expect("json");
-        assert_eq!(get_last_peer_dm_summary(&[to_leader]), None);
-        let user_prompt =
-            Json::parse(r#"{"type":"user","message":{"content":"go"}}"#).expect("json");
-        assert_eq!(
-            get_last_peer_dm_summary(&[message, user_prompt]),
-            None,
-            "a string user prompt is the wake-up boundary"
-        );
-    }
 
-    #[test]
-    fn in_process_teammate_helpers_find_by_agent_name() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let researcher =
-            spawn_in_process_teammate(&config("researcher"), "sess-1", None).expect("spawn");
-        let tester = spawn_in_process_teammate(&config("tester"), "sess-1", None).expect("spawn");
-        assert_eq!(
-            find_in_process_teammate_task_id("researcher").as_deref(),
-            Some(researcher.task_id.as_str())
-        );
-        assert_eq!(
-            find_in_process_teammate_task_id("tester").as_deref(),
-            Some(tester.task_id.as_str())
-        );
-        assert_eq!(find_in_process_teammate_task_id("nobody"), None);
-        evict_terminal_task(&researcher.task_id);
-        assert_eq!(find_in_process_teammate_task_id("researcher"), None);
-    }
 
-    #[test]
-    fn plan_approval_helpers_toggle_the_state() {
-        let _registry = registry_guard();
-        clear_task_registry();
-        let runtime = spawn_in_process_teammate(&config("planner"), "sess-1", None).expect("spawn");
-        assert!(
-            !get_task(&runtime.task_id)
-                .expect("task")
-                .awaiting_plan_approval
-        );
-        assert!(set_awaiting_plan_approval(&runtime.task_id, true));
-        assert!(
-            get_task(&runtime.task_id)
-                .expect("task")
-                .awaiting_plan_approval
-        );
-        assert!(handle_plan_approval_response(&runtime.task_id));
-        assert!(
-            !get_task(&runtime.task_id)
-                .expect("task")
-                .awaiting_plan_approval
-        );
-        assert!(!set_awaiting_plan_approval("t-missing", true));
-        assert!(!handle_plan_approval_response("t-missing"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

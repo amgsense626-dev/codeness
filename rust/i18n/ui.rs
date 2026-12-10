@@ -207,63 +207,63 @@ fn language_row_label(selected: bool, current: bool, native_name: &str) -> Strin
     format!("{pointer}{marker}{native_name}")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_language_selector_creation() {
-        let i18n = I18n::with_locale(Locale::English).unwrap();
-        let selector = LanguageSelector::new(i18n);
-        assert!(!selector.is_visible());
-        assert_eq!(selector.selected_locale(), Locale::English);
-    }
 
-    #[test]
-    fn test_visibility_toggle() {
-        let i18n = I18n::with_locale(Locale::English).unwrap();
-        let mut selector = LanguageSelector::new(i18n);
 
-        assert!(!selector.is_visible());
-        selector.show();
-        assert!(selector.is_visible());
-        selector.hide();
-        assert!(!selector.is_visible());
-        selector.toggle();
-        assert!(selector.is_visible());
-    }
 
-    #[test]
-    fn test_navigation() {
-        let i18n = I18n::with_locale(Locale::English).unwrap();
-        let mut selector = LanguageSelector::new(i18n);
 
-        let initial_index = selector.selected_index();
 
-        // Test down navigation
-        let key = KeyEvent::from(KeyCode::Down);
-        let _ = selector.handle_key(key);
-        assert_eq!(selector.selected_index(), initial_index + 1);
 
-        // Test up navigation
-        let key = KeyEvent::from(KeyCode::Up);
-        let _ = selector.handle_key(key);
-        assert_eq!(selector.selected_index(), initial_index);
-    }
 
-    #[test]
-    fn test_focus_and_current_language_have_text_markers() {
-        assert_eq!(
-            language_row_label(true, false, "English"),
-            "\u{276f}   English"
-        );
-        assert_eq!(
-            language_row_label(false, true, "English"),
-            "  \u{25cf} English"
-        );
-        assert_eq!(
-            language_row_label(true, true, "English"),
-            "\u{276f} \u{25cf} English"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

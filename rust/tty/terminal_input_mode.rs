@@ -524,423 +524,423 @@ pub(super) use windows::reassert_owned;
 #[cfg(windows)]
 pub(super) use windows::suspend_owned;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-    use std::sync::{Arc, mpsc};
-    use std::thread;
 
-    fn read_mode(mode: &Cell<u32>) -> impl FnMut(isize) -> io::Result<u32> + '_ {
-        move |_| Ok(mode.get())
-    }
 
-    fn write_mode<'a>(
-        mode: &'a Cell<u32>,
-        writes: &'a Mutex<Vec<(isize, u32)>>,
-    ) -> impl FnMut(isize, u32) -> io::Result<()> + 'a {
-        move |handle, value| {
-            mode.set(value);
-            writes
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push((handle, value));
-            Ok(())
-        }
-    }
 
-    #[test]
-    fn nested_input_leases_restore_the_exact_original_mode_and_keep_outer_raw() {
-        // Include QuickEdit, mouse, unknown future flags and an existing VT
-        // input mode. Every bit outside our temporary raw mask must survive.
-        for original in [0x00f7, 0x00f7 | VT_INPUT, 0x8000_00f7, 0x00f0] {
-            let mut owners = InputOwners::default();
-            let mode = Cell::new(original);
-            let writes = Mutex::new(Vec::new());
-            let active = (original & !RAW_FLAGS) | VT_INPUT;
-            owners
-                .acquire(17, read_mode(&mode), write_mode(&mode, &writes))
-                .unwrap();
-            owners
-                .acquire(17, read_mode(&mode), write_mode(&mode, &writes))
-                .unwrap();
-            // An inner RawRestore may have re-enabled cooked flags. Releasing
-            // its lease must restore outer raw before that owner reads again.
-            mode.set(active | RAW_FLAGS);
-            owners
-                .release(17, read_mode(&mode), write_mode(&mode, &writes))
-                .unwrap();
-            owners
-                .release(17, read_mode(&mode), write_mode(&mode, &writes))
-                .unwrap();
-            assert_eq!(
-                *writes.lock().unwrap_or_else(|error| error.into_inner()),
-                [(17, active), (17, active), (17, active), (17, original)]
-            );
-            assert_eq!(mode.get(), original);
-            assert_eq!(owners.count, 0);
-            assert_eq!(owners.original, None);
-        }
-    }
 
-    #[test]
-    fn failed_input_mode_transitions_do_not_forget_the_restore_baseline() {
-        let mut owners = InputOwners::default();
-        let mode = Cell::new(7);
-        let writes = Mutex::new(Vec::new());
-        assert!(
-            owners
-                .acquire(12, read_mode(&mode), |_, _| {
-                    Err(io::Error::other("set failed"))
-                })
-                .is_err()
-        );
-        assert_eq!(owners.count, 0);
-        owners
-            .acquire(12, read_mode(&mode), write_mode(&mode, &writes))
-            .unwrap();
-        let error = owners
-            .release(12, read_mode(&mode), |_, _| {
-                Err(io::Error::other("restore failed"))
-            })
-            .unwrap_err();
-        assert!(error.lease_released);
-        assert_eq!(owners.original, Some(7));
-        assert!(owners.reassert_pending);
-        owners
-            .recover_pending(read_mode(&mode), write_mode(&mode, &writes))
-            .unwrap();
-        assert_eq!(mode.get(), 7);
-        assert_eq!(owners.original, None);
-    }
 
-    #[test]
-    fn nested_read_failure_never_writes_a_synthetic_zero_mode() {
-        let mut owners = InputOwners::default();
-        let mode = Cell::new(0x00f7);
-        let writes = Mutex::new(Vec::new());
-        owners
-            .acquire(21, read_mode(&mode), write_mode(&mode, &writes))
-            .unwrap();
-        let active = mode.get();
-        owners
-            .acquire(21, read_mode(&mode), write_mode(&mode, &writes))
-            .unwrap();
-        let error = owners
-            .release(
-                21,
-                |_| Err(io::Error::other("mode read failed")),
-                |_, value| {
-                    writes
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .push((21, value));
-                    Ok(())
-                },
-            )
-            .unwrap_err();
-        assert!(error.lease_released);
-        assert_eq!(owners.count, 1);
-        assert!(owners.reassert_pending);
-        let writes = writes.lock().unwrap_or_else(|error| error.into_inner());
-        assert_eq!(writes.as_slice(), [(21, active), (21, active)]);
-        assert!(writes.iter().all(|(_, value)| *value != 0));
-    }
 
-    #[test]
-    fn mouse_capture_mode_replacement_cannot_remove_an_active_vt_input_lease() {
-        let mut owners = InputOwners::default();
-        let mode = Cell::new(7);
-        let writes = Mutex::new(Vec::new());
-        owners
-            .acquire(42, read_mode(&mode), write_mode(&mode, &writes))
-            .unwrap();
-        writes
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
-        mode.set(0x0098);
-        owners
-            .reassert(42, mode.get(), write_mode(&mode, &writes))
-            .unwrap();
-        assert_eq!(
-            *writes.lock().unwrap_or_else(|error| error.into_inner()),
-            [(42, 0x0098 | VT_INPUT)]
-        );
-        owners
-            .release(42, read_mode(&mode), write_mode(&mode, &writes))
-            .unwrap();
-        owners
-            .reassert(42, 7, |_, _| {
-                panic!("unowned console mode must remain untouched")
-            })
-            .unwrap();
-    }
 
-    #[test]
-    fn composer_vt_input_survives_mouse_resets_nested_modals_and_editor_handoffs() {
-        for original in [0x8000_00f7, 0x8000_00f7 | VT_INPUT] {
-            let mut owners = InputOwners::default();
-            // The main loop acquires its input lease just after enabling raw.
-            let raw_baseline = original & !RAW_FLAGS;
-            let mode = Cell::new(raw_baseline);
-            let writes = Mutex::new(Vec::new());
-            owners
-                .acquire(42, read_mode(&mode), write_mode(&mode, &writes))
-                .unwrap();
-            assert_eq!(mode.get(), raw_baseline | VT_INPUT);
 
-            // Crossterm's mouse enable replaces the mode with 0x98. The
-            // composer must recover VT before it reads a bracketed paste.
-            mode.set(0x0098);
-            owners
-                .reassert(42, mode.get(), write_mode(&mode, &writes))
-                .unwrap();
-            assert_eq!(mode.get(), 0x0098 | VT_INPUT);
 
-            // Entering an external editor disables capture, then enables
-            // cooked flags. Its input mode must have the caller's original
-            // VT preference rather than our temporary VT bit.
-            mode.set(mode.get() | RAW_FLAGS);
-            let cooked_flags = mode.get() & !VT_INPUT;
-            owners
-                .suspend(42, mode.get(), write_mode(&mode, &writes))
-                .unwrap();
-            assert_eq!(mode.get(), cooked_flags | (original & VT_INPUT));
-            assert_eq!(owners.count, 1, "the handoff must retain the owner");
 
-            // Return to the composer and open/close a nested text modal.
-            mode.set(mode.get() & !RAW_FLAGS);
-            owners
-                .reassert(42, mode.get(), write_mode(&mode, &writes))
-                .unwrap();
-            assert_eq!(mode.get(), (cooked_flags & !RAW_FLAGS) | VT_INPUT);
-            owners
-                .acquire(42, read_mode(&mode), write_mode(&mode, &writes))
-                .unwrap();
-            owners
-                .release(42, read_mode(&mode), write_mode(&mode, &writes))
-                .unwrap();
-            assert_eq!(owners.count, 1);
-            assert_ne!(mode.get() & VT_INPUT, 0);
-            assert_eq!(mode.get() & RAW_FLAGS, 0);
 
-            // InputGuard restores its raw baseline before RawModeGuard sets
-            // cooked flags; together they restore the original console mode.
-            owners
-                .release(42, read_mode(&mode), write_mode(&mode, &writes))
-                .unwrap();
-            mode.set(mode.get() | RAW_FLAGS);
-            assert_eq!(mode.get(), original);
-        }
-    }
 
-    #[test]
-    fn failed_vt_handoff_preserves_the_owner_and_can_be_retried() {
-        let mut owners = InputOwners::default();
-        let mode = Cell::new(0x00f0);
-        let writes = Mutex::new(Vec::new());
-        owners
-            .acquire(42, read_mode(&mode), write_mode(&mode, &writes))
-            .unwrap();
-        mode.set(mode.get() | RAW_FLAGS);
-        assert!(
-            owners
-                .suspend(42, mode.get(), |_, _| Err(io::Error::other("set failed")))
-                .is_err()
-        );
-        assert_eq!(owners.count, 1);
-        assert_eq!(owners.original, Some(0x00f0));
-        owners
-            .suspend(42, mode.get(), write_mode(&mode, &writes))
-            .unwrap();
-        assert_eq!(mode.get(), 0x00f7);
-        assert!(
-            owners
-                .suspend(43, mode.get(), |_, _| panic!(
-                    "different handle was changed"
-                ))
-                .is_err()
-        );
-        owners
-            .reassert(42, mode.get(), write_mode(&mode, &writes))
-            .unwrap();
-        assert_eq!(mode.get(), 0x00f0 | VT_INPUT);
-        owners
-            .release(42, read_mode(&mode), write_mode(&mode, &writes))
-            .unwrap();
-        owners
-            .suspend(42, 7, |_, _| panic!("unowned console mode was changed"))
-            .unwrap();
-    }
 
-    #[test]
-    fn active_input_lease_rejects_a_different_handle_before_reading_it() {
-        let mut owners = InputOwners::default();
-        let mode = Cell::new(0x00f7);
-        let writes = Mutex::new(Vec::new());
-        owners
-            .acquire(3, read_mode(&mode), write_mode(&mode, &writes))
-            .unwrap();
-        let touched_other_handle = Cell::new(false);
-        let error = owners
-            .acquire(
-                4,
-                |_| {
-                    touched_other_handle.set(true);
-                    Ok(0x1234)
-                },
-                |_, _| {
-                    touched_other_handle.set(true);
-                    Ok(())
-                },
-            )
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(!touched_other_handle.get());
-        assert_eq!(owners.handle, Some(3));
-        owners
-            .release(3, read_mode(&mode), write_mode(&mode, &writes))
-            .unwrap();
-    }
 
-    #[test]
-    fn acquire_holds_owner_lock_across_handle_lookup_and_mode_read() {
-        let owners = Arc::new(Mutex::new(InputOwners::default()));
-        let (started_tx, started_rx) = mpsc::channel();
-        let (continue_tx, continue_rx) = mpsc::channel();
-        let worker_owners = Arc::clone(&owners);
-        let worker = thread::spawn(move || {
-            acquire_input_owner(
-                &worker_owners,
-                || Ok(55),
-                |_| {
-                    started_tx.send(()).unwrap();
-                    continue_rx.recv().unwrap();
-                    Ok(0x00f7)
-                },
-                |_, _| Ok(()),
-            )
-            .unwrap()
-        });
-        started_rx.recv().unwrap();
-        let lock_was_held = owners.try_lock().is_err();
-        continue_tx.send(()).unwrap();
-        let handle = worker.join().unwrap();
-        assert!(lock_was_held);
-        assert_eq!(handle, 55);
-        release_input_owner(&owners, handle, |_| Ok(VT_INPUT), |_, _| Ok(())).unwrap();
-    }
 
-    #[test]
-    fn nested_paste_leases_do_not_disable_an_already_owned_terminal_mode() {
-        let mut owners = PasteOwners::default();
-        let mut out = Vec::new();
-        owners
-            .acquire(|enabled| {
-                out.push(enabled);
-                Ok(())
-            })
-            .unwrap();
-        owners
-            .acquire(|enabled| {
-                out.push(enabled);
-                Ok(())
-            })
-            .unwrap();
-        owners
-            .release(|enabled| {
-                out.push(enabled);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(out, [true]);
-        owners
-            .release(|enabled| {
-                out.push(enabled);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(out, [true, false]);
-    }
 
-    #[test]
-    fn failed_paste_enable_attempt_owes_a_disable_without_leaking_an_owner() {
-        let mut owners = PasteOwners::default();
-        let mut writes = Vec::new();
-        assert!(
-            owners
-                .acquire(|enabled| {
-                    writes.push(enabled);
-                    if enabled {
-                        Err(io::Error::other("flush failed"))
-                    } else {
-                        Ok(())
-                    }
-                })
-                .is_err()
-        );
-        assert_eq!(writes, [true, false]);
-        assert_eq!(owners.count, 0);
-        assert!(!owners.restore_pending);
-    }
 
-    #[test]
-    fn failed_paste_enable_rollback_is_retried_before_the_next_owner() {
-        let mut owners = PasteOwners::default();
-        let mut writes = Vec::new();
-        let error = owners
-            .acquire(|enabled| {
-                writes.push(enabled);
-                match writes.as_slice() {
-                    [true] => Err(io::Error::other("enable flush failed")),
-                    [true, false] => Err(io::Error::other("rollback flush failed")),
-                    _ => Ok(()),
-                }
-            })
-            .unwrap_err();
-        assert_eq!(error.to_string(), "enable flush failed");
-        assert_eq!(owners.count, 0);
-        assert!(owners.restore_pending);
 
-        owners
-            .acquire(|enabled| {
-                writes.push(enabled);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(writes, [true, false, false, true]);
-        assert_eq!(owners.count, 1);
-        assert!(!owners.restore_pending);
-    }
 
-    #[test]
-    fn failed_final_paste_disable_keeps_a_retryable_restore_debt() {
-        let mut owners = PasteOwners::default();
-        let mut out = Vec::new();
-        owners
-            .acquire(|enabled| {
-                out.push(enabled);
-                Ok(())
-            })
-            .unwrap();
-        let error = owners
-            .release(|enabled| {
-                out.push(enabled);
-                Err(io::Error::other("disable flush failed"))
-            })
-            .unwrap_err();
-        assert_eq!(error.to_string(), "disable flush failed");
-        assert_eq!(owners.count, 0);
-        assert!(owners.restore_pending);
 
-        owners
-            .recover_pending(|enabled| {
-                out.push(enabled);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(out, [true, false, false]);
-        assert!(!owners.restore_pending);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

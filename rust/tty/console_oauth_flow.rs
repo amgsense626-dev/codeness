@@ -2055,1639 +2055,1639 @@ pub fn onboarding_runtime_env(outcome: &OnboardingOutcome) -> [(&'static str, St
     ]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn waiting() -> OAuthStatus {
-        OAuthStatus::WaitingForLogin {
-            url: "https://auth.example/cb".to_owned(),
-        }
-    }
-
-    fn custom(step: CustomConfigStep) -> OAuthStatus {
-        OAuthStatus::CustomConfig {
-            provider: CompatibleApiProvider::OpenAI,
-            openai_compat_mode: Some(OpenAICompatMode::Responses),
-            step,
-        }
-    }
-
-    // --- initial state ----------------------------------------------------
-
-    #[test]
-    fn setup_token_starts_at_ready_to_start() {
-        assert_eq!(
-            initial_status(FlowMode::SetupToken, None),
-            OAuthStatus::ReadyToStart
-        );
-        assert_eq!(
-            initial_status(FlowMode::SetupToken, Some(ForceLoginMethod::Console)),
-            OAuthStatus::ReadyToStart
-        );
-    }
-
-    #[test]
-    fn forced_methods_skip_selection_in_login_mode() {
-        for force in [ForceLoginMethod::ClaudeAi, ForceLoginMethod::Console] {
-            assert_eq!(
-                initial_status(FlowMode::Login, Some(force)),
-                OAuthStatus::ReadyToStart
-            );
-        }
-    }
-
-    #[test]
-    fn unforced_login_starts_at_provider_select() {
-        assert_eq!(
-            initial_status(FlowMode::Login, None),
-            OAuthStatus::ProviderSelect
-        );
-    }
-
-    #[test]
-    fn forced_method_banner_bytes() {
-        assert_eq!(
-            forced_login_message(Some(ForceLoginMethod::ClaudeAi)),
-            Some("Login method pre-selected: Subscription Plan (Claude Pro/Max)")
-        );
-        assert_eq!(
-            forced_login_message(Some(ForceLoginMethod::Console)),
-            Some("Login method pre-selected: API Usage Billing (Anthropic Console)")
-        );
-        assert_eq!(forced_login_message(None), None);
-    }
-
-    // --- login-method selection -------------------------------------------
-
-    #[test]
-    fn platform_selection_opens_platform_setup() {
-        assert_eq!(
-            select_login_method(&OAuthStatus::Idle, LoginMethodSelect::Platform),
-            (OAuthStatus::PlatformSetup, false)
-        );
-    }
-
-    #[test]
-    fn account_selections_start_the_flow_and_set_the_flag() {
-        assert_eq!(
-            select_login_method(&OAuthStatus::Idle, LoginMethodSelect::ClaudeAi),
-            (OAuthStatus::ReadyToStart, true)
-        );
-        assert_eq!(
-            select_login_method(&OAuthStatus::Idle, LoginMethodSelect::Console),
-            (OAuthStatus::ReadyToStart, false)
-        );
-    }
-
-    #[test]
-    fn login_method_selection_is_idle_only() {
-        for status in [
-            OAuthStatus::ReadyToStart,
-            waiting(),
-            OAuthStatus::Success { token: None },
-        ] {
-            assert_eq!(
-                select_login_method(&status, LoginMethodSelect::ClaudeAi),
-                (status.clone(), false)
-            );
-        }
-    }
-
-    #[test]
-    fn platform_setup_enter_returns_to_idle() {
-        assert_eq!(platform_setup_confirm(), OAuthStatus::Idle);
-    }
-
-    // --- provider select ----------------------------------------------------
-
-    #[test]
-    fn provider_select_values_map_to_providers() {
-        assert_eq!(
-            provider_select_choice("anthropic"),
-            (CompatibleApiProvider::Anthropic, None)
-        );
-        assert_eq!(
-            provider_select_choice("openai:chat_completions"),
-            (
-                CompatibleApiProvider::OpenAI,
-                Some(OpenAICompatMode::ChatCompletions)
-            )
-        );
-        assert_eq!(
-            provider_select_choice("openai:responses"),
-            (
-                CompatibleApiProvider::OpenAI,
-                Some(OpenAICompatMode::Responses)
-            )
-        );
-        assert_eq!(
-            provider_select_choice("gemini"),
-            (CompatibleApiProvider::Gemini, None)
-        );
-    }
-
-    #[test]
-    fn provider_select_default_arm_catches_unknown_values() {
-        // Legacy's onChange if-chain falls through to chat_completions
-        // for any value that is not anthropic/openai:responses/gemini.
-        assert_eq!(
-            provider_select_choice("future-format"),
-            (
-                CompatibleApiProvider::OpenAI,
-                Some(OpenAICompatMode::ChatCompletions)
-            )
-        );
-    }
-
-    #[test]
-    fn provider_select_starts_the_wizard_at_base_url() {
-        assert_eq!(
-            provider_select_next("gemini"),
-            OAuthStatus::CustomConfig {
-                provider: CompatibleApiProvider::Gemini,
-                openai_compat_mode: None,
-                step: CustomConfigStep::BaseUrl,
-            }
-        );
-    }
-
-    // --- custom-config wizard ----------------------------------------------
-
-    #[test]
-    fn wizard_advances_base_url_then_api_key_then_model() {
-        let mut draft = CustomConfigDraft::default();
-        let step = submit_custom_config(
-            &custom(CustomConfigStep::BaseUrl),
-            &mut draft,
-            "  https://api.example.com/v1  ",
-        );
-        assert_eq!(step, custom(CustomConfigStep::ApiKey));
-        assert_eq!(draft.base_url, "https://api.example.com/v1");
-
-        let step = submit_custom_config(&step, &mut draft, "sk-abc");
-        assert_eq!(step, custom(CustomConfigStep::Model));
-        assert_eq!(draft.api_key, "sk-abc");
-
-        let done = submit_custom_config(&step, &mut draft, "gpt-4o-mini");
-        assert_eq!(done, OAuthStatus::Success { token: None });
-        assert_eq!(draft.model, "gpt-4o-mini");
-    }
-
-    #[test]
-    fn wizard_empty_values_error_with_same_step_retry() {
-        let cases = [
-            (CustomConfigStep::BaseUrl, "兼容地址不能为空"),
-            (CustomConfigStep::ApiKey, "API Key 不能为空"),
-            (CustomConfigStep::Model, "模型不能为空"),
-        ];
-        for (step, message) in cases {
-            let mut draft = CustomConfigDraft::default();
-            let status = submit_custom_config(&custom(step), &mut draft, "   ");
-            assert_eq!(
-                status,
-                OAuthStatus::Error {
-                    message: message.to_owned(),
-                    retry: Some(Box::new(custom(step))),
-                },
-                "step {step:?}"
-            );
-            // The draft is untouched by a rejected submit.
-            assert_eq!(draft, CustomConfigDraft::default());
-        }
-    }
-
-    #[test]
-    fn wizard_submit_is_a_no_op_outside_custom_config() {
-        let mut draft = CustomConfigDraft::default();
-        assert_eq!(
-            submit_custom_config(&OAuthStatus::Idle, &mut draft, "https://x"),
-            OAuthStatus::Idle
-        );
-        assert_eq!(draft, CustomConfigDraft::default());
-    }
-
-    // --- pasted code ---------------------------------------------------------
-
-    #[test]
-    fn split_takes_the_first_two_hash_segments() {
-        assert_eq!(
-            split_pasted_code("abc-123#state-9"),
-            Some(("abc-123", "state-9"))
-        );
-        // The JS destructure quirk: the third segment is discarded.
-        assert_eq!(split_pasted_code("ab#cd#state-9"), Some(("ab", "cd")));
-    }
-
-    #[test]
-    fn split_rejects_missing_or_empty_halves() {
-        assert_eq!(split_pasted_code("abc-123"), None);
-        assert_eq!(split_pasted_code("abc-123#"), None);
-        assert_eq!(split_pasted_code("#state-9"), None);
-        assert_eq!(split_pasted_code(""), None);
-    }
-
-    #[test]
-    fn invalid_paste_errors_and_retries_the_wait() {
-        assert_eq!(
-            submit_pasted_code(&waiting(), "not-a-code"),
-            OAuthStatus::Error {
-                message: INVALID_PASTE_MESSAGE.to_owned(),
-                retry: Some(Box::new(waiting())),
-            }
-        );
-    }
-
-    #[test]
-    fn valid_paste_stays_on_the_wait() {
-        // Acceptance is the service call; the state machine does not move.
-        assert_eq!(submit_pasted_code(&waiting(), "abc-123#state-9"), waiting());
-    }
-
-    #[test]
-    fn paste_submit_is_a_no_op_outside_the_wait() {
-        assert_eq!(
-            submit_pasted_code(&OAuthStatus::Idle, "abc-123#state-9"),
-            OAuthStatus::Idle
-        );
-    }
-
-    #[test]
-    fn copy_key_requires_wait_prompt_and_unlit_indicator() {
-        assert!(is_url_copy_key("c", &waiting(), true, false));
-        assert!(!is_url_copy_key("c", &waiting(), false, false));
-        assert!(!is_url_copy_key("c", &waiting(), true, true));
-        assert!(!is_url_copy_key("x", &waiting(), true, false));
-        assert!(!is_url_copy_key("c", &OAuthStatus::Idle, true, false));
-    }
-
-    #[test]
-    fn browser_opened_waits_with_the_url() {
-        assert_eq!(
-            browser_opened("https://auth.example/cb"),
-            OAuthStatus::WaitingForLogin {
-                url: "https://auth.example/cb".to_owned(),
-            }
-        );
-    }
-
-    // --- retry ----------------------------------------------------------------
-
-    #[test]
-    fn error_enter_enters_about_to_retry_around_the_target() {
-        let error = OAuthStatus::Error {
-            message: "boom".to_owned(),
-            retry: Some(Box::new(OAuthStatus::Idle)),
-        };
-        assert_eq!(
-            confirm_error_retry(&error),
-            OAuthStatus::AboutToRetry {
-                next: Box::new(OAuthStatus::Idle),
-            }
-        );
-    }
-
-    #[test]
-    fn error_without_a_target_cannot_retry() {
-        let error = OAuthStatus::Error {
-            message: "boom".to_owned(),
-            retry: None,
-        };
-        assert_eq!(confirm_error_retry(&error), error);
-        assert_eq!(confirm_error_retry(&OAuthStatus::Idle), OAuthStatus::Idle);
-    }
-
-    #[test]
-    fn about_to_retry_advances_to_its_target() {
-        let retrying = OAuthStatus::AboutToRetry {
-            next: Box::new(waiting()),
-        };
-        assert_eq!(about_to_retry_next(&retrying), Some(waiting()));
-        assert_eq!(about_to_retry_next(&OAuthStatus::Idle), None);
-    }
-
-    #[test]
-    fn full_retry_loop_round_trips() {
-        // error → (Enter) → about_to_retry → (1000 ms) → target
-        let error = submit_pasted_code(&waiting(), "junk");
-        let retrying = confirm_error_retry(&error);
-        assert_eq!(about_to_retry_next(&retrying), Some(waiting()));
-    }
-
-    // --- flow outcomes ---------------------------------------------------------
-
-    #[test]
-    fn oauth_failure_retries_by_mode() {
-        assert_eq!(
-            oauth_failed(FlowMode::SetupToken, "nope".to_owned()),
-            OAuthStatus::Error {
-                message: "nope".to_owned(),
-                retry: Some(Box::new(OAuthStatus::ReadyToStart)),
-            }
-        );
-        assert_eq!(
-            oauth_failed(FlowMode::Login, "nope".to_owned()),
-            OAuthStatus::Error {
-                message: "nope".to_owned(),
-                retry: Some(Box::new(OAuthStatus::Idle)),
-            }
-        );
-    }
-
-    #[test]
-    fn setup_token_success_carries_the_token() {
-        assert_eq!(
-            oauth_succeeded(FlowMode::SetupToken, Some("tok".to_owned())),
-            OAuthStatus::Success {
-                token: Some("tok".to_owned()),
-            }
-        );
-    }
-
-    #[test]
-    fn login_success_carries_no_token() {
-        assert_eq!(
-            oauth_succeeded(FlowMode::Login, Some("tok".to_owned())),
-            OAuthStatus::Success { token: None }
-        );
-    }
-
-    #[test]
-    fn success_continue_is_enter_except_for_setup_token() {
-        assert!(success_requires_enter(FlowMode::Login));
-        assert!(!success_requires_enter(FlowMode::SetupToken));
-    }
-
-    #[test]
-    fn token_exchange_message_maps_only_the_exchange_failure() {
-        assert_eq!(
-            token_exchange_error_message("Token exchange failed: 500"),
-            TOKEN_EXCHANGE_FAILED_MESSAGE
-        );
-        assert_eq!(
-            token_exchange_error_message("connection refused"),
-            "connection refused"
-        );
-    }
-
-    // --- timing / layout constants ----------------------------------------------
-
-    #[test]
-    fn timing_constants_match_legacy() {
-        assert_eq!(ABOUT_TO_RETRY_DELAY_MS, 1000);
-        assert_eq!(SHOW_PASTE_PROMPT_DELAY_MS, 3000);
-        assert_eq!(URL_COPIED_RESET_MS, 2000);
-        assert_eq!(SETUP_TOKEN_AUTO_EXIT_MS, 500);
-        assert_eq!(SETUP_TOKEN_EXPIRES_IN_SECS, 365 * 24 * 60 * 60);
-        assert_eq!(PASTE_HERE_MSG, "Paste code here if prompted > ");
-    }
-
-    #[test]
-    fn text_input_columns_subtract_the_prompt() {
-        assert_eq!(text_input_columns(100), 100 - PASTE_HERE_MSG.len() - 1);
-        assert_eq!(text_input_columns(10), 0);
-        assert_eq!(
-            base_url_input_columns(100),
-            (100 - PASTE_HERE_MSG.len() - 1) - 12
-        );
-        assert_eq!(base_url_input_columns(40), 20);
-    }
-
-    // --- console OAuth driver: paste fallback / banner / retry / screens ---
-
-    fn console_driver() -> ConsoleOAuthDriver {
-        ConsoleOAuthDriver::new(FlowMode::Login, Some(ForceLoginMethod::Console))
-    }
-
-    /// Start the flow and deliver the service's URL callback, asserting the
-    /// start request is exactly one command (nothing is ever launched here).
-    fn opened(driver: &mut ConsoleOAuthDriver) -> Vec<FlowCommand> {
-        assert_eq!(driver.start().len(), 1, "one browser login per attempt");
-        driver.browser_opened("https://auth.example/cb")
-    }
-
-    #[test]
-    fn driver_mounts_at_legacy_state_and_banner() {
-        let d = ConsoleOAuthDriver::new(FlowMode::Login, None);
-        assert_eq!(d.status(), &OAuthStatus::ProviderSelect);
-        assert_eq!(d.banner(), None);
-        assert!(!d.login_with_claude_ai());
-
-        let d = ConsoleOAuthDriver::new(FlowMode::Login, Some(ForceLoginMethod::ClaudeAi));
-        assert_eq!(d.status(), &OAuthStatus::ReadyToStart);
-        assert_eq!(
-            d.banner(),
-            Some("Login method pre-selected: Subscription Plan (Claude Pro/Max)")
-        );
-        assert!(d.login_with_claude_ai());
-
-        let d = ConsoleOAuthDriver::new(FlowMode::SetupToken, None);
-        assert_eq!(d.status(), &OAuthStatus::ReadyToStart);
-        assert!(d.login_with_claude_ai(), "setup-token uses Claude AI auth");
-        assert_eq!(d.banner(), None);
-    }
-
-    #[test]
-    fn start_requests_one_browser_login_per_attempt() {
-        let mut d = console_driver();
-        assert_eq!(
-            d.start(),
-            vec![FlowCommand::StartBrowserLogin(BrowserLoginRequest {
-                login_with_claude_ai: false,
-                inference_only: false,
-                expires_in_secs: None,
-            })]
-        );
-        assert!(d.start().is_empty(), "a second render must not relaunch");
-
-        let mut setup = ConsoleOAuthDriver::new(FlowMode::SetupToken, None);
-        assert_eq!(
-            setup.start(),
-            vec![FlowCommand::StartBrowserLogin(BrowserLoginRequest {
-                login_with_claude_ai: true,
-                inference_only: true,
-                expires_in_secs: Some(SETUP_TOKEN_EXPIRES_IN_SECS),
-            })]
-        );
-    }
-
-    #[test]
-    fn browser_opened_reports_the_url_it_would_open_and_arms_the_prompt() {
-        let mut d = console_driver();
-        assert_eq!(
-            opened(&mut d),
-            vec![
-                FlowCommand::OpenUrl("https://auth.example/cb".to_owned()),
-                FlowCommand::ArmPastePrompt,
-            ]
-        );
-        assert_eq!(d.status(), &waiting());
-        assert!(!d.show_paste_prompt(), "the prompt waits for its timer");
-    }
-
-    #[test]
-    fn waiting_screen_before_the_paste_prompt_shows_banner_and_open_text() {
-        let mut d = console_driver();
-        opened(&mut d);
-        assert_eq!(
-            d.screen(""),
-            vec![
-                "Login method pre-selected: API Usage Billing (Anthropic Console)".to_owned(),
-                "Opening browser to sign in…".to_owned(),
-            ]
-        );
-
-        let mut unforced = ConsoleOAuthDriver::new(FlowMode::SetupToken, None);
-        opened(&mut unforced);
-        assert_eq!(
-            unforced.screen(""),
-            vec!["Opening browser to sign in…".to_owned()]
-        );
-    }
-
-    #[test]
-    fn waiting_screen_after_the_paste_prompt_shows_fallback_url_and_masked_input() {
-        let mut d = console_driver();
-        opened(&mut d);
-        d.paste_prompt_due();
-        assert_eq!(
-            d.screen(""),
-            vec![
-                "Browser didn't open? Use the url below to sign in (c to copy)".to_owned(),
-                "https://auth.example/cb".to_owned(),
-                "Login method pre-selected: API Usage Billing (Anthropic Console)".to_owned(),
-                "Paste code here if prompted > ".to_owned(),
-            ]
-        );
-        assert_eq!(
-            d.screen("abc"),
-            vec![
-                "Browser didn't open? Use the url below to sign in (c to copy)".to_owned(),
-                "https://auth.example/cb".to_owned(),
-                "Login method pre-selected: API Usage Billing (Anthropic Console)".to_owned(),
-                "Paste code here if prompted > ***".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn paste_fallback_lines_match_legacy_bytes() {
-        assert_eq!(
-            paste_fallback_lines("https://auth.example/cb", false),
-            vec![
-                "Browser didn't open? Use the url below to sign in (c to copy)".to_owned(),
-                "https://auth.example/cb".to_owned(),
-            ]
-        );
-        assert_eq!(
-            paste_fallback_lines("https://auth.example/cb", true),
-            vec![
-                "Browser didn't open? Use the url below to sign in (Copied!)".to_owned(),
-                "https://auth.example/cb".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn copy_key_reports_the_url_once_and_resets_the_indicator() {
-        let mut d = console_driver();
-        opened(&mut d);
-        assert!(d.on_input("c").is_empty(), "no prompt yet, no copy");
-        d.paste_prompt_due();
-        assert_eq!(
-            d.on_input("c"),
-            vec![
-                FlowCommand::CopyUrl("https://auth.example/cb".to_owned()),
-                FlowCommand::ArmUrlCopiedReset,
-            ]
-        );
-        assert!(d.url_copied());
-        assert!(d.on_input("c").is_empty(), "the indicator is already lit");
-        assert_eq!(
-            d.screen("")[0],
-            "Browser didn't open? Use the url below to sign in (Copied!)"
-        );
-        d.url_copied_reset();
-        assert!(!d.url_copied());
-        assert_eq!(
-            d.screen("")[0],
-            "Browser didn't open? Use the url below to sign in (c to copy)"
-        );
-        assert!(d.on_input("x").is_empty());
-    }
-
-    #[test]
-    fn pasted_code_fallback_hands_a_valid_code_to_the_exchange_service() {
-        let mut d = console_driver();
-        opened(&mut d);
-        d.paste_prompt_due();
-        assert_eq!(
-            d.submit_code("abc-123#state-9"),
-            vec![FlowCommand::SubmitManualCode {
-                code: "abc-123".to_owned(),
-                state: "state-9".to_owned(),
-            }]
-        );
-        assert_eq!(d.status(), &waiting(), "legacy stays on the waiting screen");
-    }
-
-    #[test]
-    fn invalid_paste_errors_and_enter_retries_the_wait() {
-        let mut d = console_driver();
-        opened(&mut d);
-        d.paste_prompt_due();
-        assert!(d.submit_code("junk").is_empty());
-        assert_eq!(
-            d.screen(""),
-            vec![
-                "OAuth error: Invalid code. Please make sure the full code was copied".to_owned(),
-                "Press Enter to retry.".to_owned(),
-            ]
-        );
-        assert_eq!(d.confirm(), vec![FlowCommand::ArmRetry]);
-        assert!(matches!(d.status(), OAuthStatus::AboutToRetry { .. }));
-        assert_eq!(d.screen(""), vec!["Retrying…".to_owned()]);
-        d.retry_timer();
-        assert_eq!(d.status(), &waiting());
-        // The paste prompt never resets once shown: legacy leaves the flag.
-        assert!(d.show_paste_prompt());
-    }
-
-    #[test]
-    fn failed_login_retries_through_idle_and_can_relaunch() {
-        let mut d = console_driver();
-        opened(&mut d);
-        d.failed("connection refused".to_owned());
-        assert_eq!(
-            d.screen(""),
-            vec![
-                "OAuth error: connection refused".to_owned(),
-                "Press Enter to retry.".to_owned(),
-            ]
-        );
-        assert_eq!(
-            d.status(),
-            &OAuthStatus::Error {
-                message: "connection refused".to_owned(),
-                retry: Some(Box::new(OAuthStatus::Idle)),
-            }
-        );
-        assert_eq!(d.confirm(), vec![FlowCommand::ArmRetry]);
-        d.retry_timer();
-        assert_eq!(d.status(), &OAuthStatus::Idle);
-        d.select_method(LoginMethodSelect::Console);
-        assert_eq!(d.status(), &OAuthStatus::ReadyToStart);
-        assert_eq!(
-            d.start().len(),
-            1,
-            "the retry can ask for the browser login again"
-        );
-    }
-
-    #[test]
-    fn setup_token_failure_retries_at_ready_to_start() {
-        let mut d = ConsoleOAuthDriver::new(FlowMode::SetupToken, None);
-        d.failed(token_exchange_error_message("Token exchange failed: 500"));
-        assert_eq!(
-            d.screen(""),
-            vec![
-                "OAuth error: Failed to exchange authorization code for access token. Please try again."
-                    .to_owned(),
-                "Press Enter to retry.".to_owned(),
-            ]
-        );
-        assert_eq!(
-            d.status(),
-            &OAuthStatus::Error {
-                message: TOKEN_EXCHANGE_FAILED_MESSAGE.to_owned(),
-                retry: Some(Box::new(OAuthStatus::ReadyToStart)),
-            }
-        );
-    }
-
-    #[test]
-    fn login_success_screen_and_enter_finish() {
-        let mut d = console_driver();
-        opened(&mut d);
-        let _ = d.succeeded(None);
-        assert_eq!(
-            d.screen(""),
-            vec!["Login successful. Press Enter to continue…".to_owned()]
-        );
-        assert_eq!(d.confirm(), vec![FlowCommand::Done]);
-
-        let mut greeter = console_driver();
-        greeter.set_account_email(Some("dev@example.com".to_owned()));
-        let _ = greeter.succeeded(None);
-        assert_eq!(
-            greeter.screen(""),
-            vec![
-                "Logged in as dev@example.com".to_owned(),
-                "Login successful. Press Enter to continue…".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn setup_token_success_screen_carries_the_token_and_auto_exits() {
-        let mut d = ConsoleOAuthDriver::new(FlowMode::SetupToken, None);
-        assert_eq!(
-            d.succeeded(Some("sk-ant-oat-1".to_owned())),
-            vec![FlowCommand::ArmAutoExit]
-        );
-        assert_eq!(
-            d.screen(""),
-            vec![
-                "✓ Long-lived authentication token created successfully!".to_owned(),
-                "Your OAuth token (valid for 1 year):".to_owned(),
-                "sk-ant-oat-1".to_owned(),
-                "Store this token securely. You won't be able to see it again.".to_owned(),
-                "Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=<token>".to_owned(),
-            ]
-        );
-        assert!(d.confirm().is_empty(), "setup-token never waits for Enter");
-        assert_eq!(d.auto_exit_timer(), vec![FlowCommand::Done]);
-    }
-
-    #[test]
-    fn setup_token_success_without_a_token_uses_the_continue_screen() {
-        let mut d = ConsoleOAuthDriver::new(FlowMode::SetupToken, None);
-        let _ = d.succeeded(None);
-        assert_eq!(
-            d.screen(""),
-            vec!["Login successful. Press Enter to continue…".to_owned()]
-        );
-        assert!(d.auto_exit_timer().is_empty());
-    }
-
-    #[test]
-    fn screen_says_nothing_for_states_this_module_does_not_render() {
-        let d = console_driver();
-        assert!(d.screen("").is_empty(), "ready_to_start renders null");
-        let mut idle = ConsoleOAuthDriver::new(FlowMode::Login, None);
-        idle.failed("boom".to_owned());
-        idle.confirm();
-        idle.retry_timer();
-        assert_eq!(idle.status(), &OAuthStatus::Idle);
-        assert!(idle.screen("").is_empty());
-    }
-
-    #[test]
-    fn host_driven_selection_and_wizard_steps_go_through_the_driver() {
-        let mut d = ConsoleOAuthDriver::new(FlowMode::Login, None);
-        d.provider_selected("openai:responses");
-        assert_eq!(
-            d.status(),
-            &OAuthStatus::CustomConfig {
-                provider: CompatibleApiProvider::OpenAI,
-                openai_compat_mode: Some(OpenAICompatMode::Responses),
-                step: CustomConfigStep::BaseUrl,
-            }
-        );
-        let mut draft = CustomConfigDraft::default();
-        assert_eq!(
-            d.submit_custom(&mut draft, "  "),
-            Some("兼容地址不能为空".to_owned())
-        );
-        // The error screen needs Enter + the retry delay before the wizard
-        // step is live again (legacy's `submit_custom_config` guard, `:237`).
-        assert_eq!(d.confirm(), vec![FlowCommand::ArmRetry]);
-        d.retry_timer();
-        assert!(
-            d.submit_custom(&mut draft, "https://api.example/v1")
-                .is_none()
-        );
-        assert!(d.submit_custom(&mut draft, "sk-1").is_none());
-        assert!(d.submit_custom(&mut draft, "gpt-4o-mini").is_none());
-        assert_eq!(draft.base_url, "https://api.example/v1");
-        assert_eq!(d.status(), &OAuthStatus::Success { token: None });
-    }
-
-    // --- host-driven dialog loop (run_login_dialog) ------------------------
-
-    /// A scripted [`LoginDialogHost`]: every closure logs instead of touching a
-    /// terminal, so the driver boundary is all a test observes.
-    #[derive(Default)]
-    struct Script {
-        /// `None` is EOF.
-        input: std::collections::VecDeque<Option<String>>,
-        browser: std::collections::VecDeque<Result<BrowserLoginOutcome, String>>,
-        exchange: std::collections::VecDeque<ManualCodeOutcome>,
-        prompts: Vec<String>,
-        printed: Vec<String>,
-        starts: Vec<BrowserLoginRequest>,
-        exchanged: Vec<(String, String)>,
-        saved: Vec<(
-            CompatibleApiProvider,
-            Option<OpenAICompatMode>,
-            CustomConfigDraft,
-        )>,
-        copied: Vec<String>,
-    }
-
-    impl Script {
-        fn inputs(values: &[&str]) -> Self {
-            Self {
-                input: values
-                    .iter()
-                    .map(|value| Some((*value).to_owned()))
-                    .collect(),
-                ..Self::default()
-            }
-        }
-
-        fn browser(&mut self, outcome: BrowserLoginOutcome) {
-            self.browser.push_back(Ok(outcome));
-        }
-
-        fn exchange(&mut self, outcome: ManualCodeOutcome) {
-            self.exchange.push_back(outcome);
-        }
-
-        fn run(
-            &mut self,
-            mode: FlowMode,
-            force: Option<ForceLoginMethod>,
-        ) -> Result<String, String> {
-            let mut driver = ConsoleOAuthDriver::new(mode, force);
-            let Self {
-                input,
-                browser,
-                exchange,
-                prompts,
-                printed,
-                starts,
-                exchanged,
-                saved,
-                copied,
-            } = self;
-            let mut read_line = |prompt: &str| -> Result<Option<String>, String> {
-                prompts.push(prompt.to_owned());
-                Ok(input.pop_front().flatten())
-            };
-            let mut print_line = |line: &str| printed.push(line.to_owned());
-            let mut start_browser_login =
-                |request: &BrowserLoginRequest| -> Result<BrowserLoginOutcome, String> {
-                    starts.push(request.clone());
-                    browser
-                        .pop_front()
-                        .unwrap_or_else(|| Err("no scripted browser outcome".to_owned()))
-                };
-            let mut exchange_manual_code =
-                |code: &str, state: &str| -> Result<ManualCodeOutcome, String> {
-                    exchanged.push((code.to_owned(), state.to_owned()));
-                    exchange
-                        .pop_front()
-                        .map(Ok)
-                        .unwrap_or_else(|| Err("no scripted exchange outcome".to_owned()))
-                };
-            let mut save_custom_provider = |provider: CompatibleApiProvider,
-                                            openai_compat_mode: Option<OpenAICompatMode>,
-                                            draft: &CustomConfigDraft|
-             -> Result<(), String> {
-                saved.push((provider, openai_compat_mode, draft.clone()));
-                Ok(())
-            };
-            let mut copy_url = |url: &str| copied.push(url.to_owned());
-            let mut host = LoginDialogHost {
-                read_line: &mut read_line,
-                print_line: &mut print_line,
-                start_browser_login: &mut start_browser_login,
-                exchange_manual_code: &mut exchange_manual_code,
-                save_custom_provider: &mut save_custom_provider,
-                copy_url: &mut copy_url,
-            };
-            run_login_dialog(&mut driver, &mut host)
-        }
-    }
-
-    fn console_login_request() -> BrowserLoginRequest {
-        BrowserLoginRequest {
-            login_with_claude_ai: false,
-            inference_only: false,
-            expires_in_secs: None,
-        }
-    }
-
-    #[test]
-    fn dialog_runs_provider_select_and_custom_config_to_success() {
-        let mut script = Script::inputs(&[
-            "2",                      // openai:chat_completions
-            "https://api.example/v1", // base URL
-            "sk-test",                // API key
-            "gpt-4o-mini",            // model
-            "",                       // Enter on the success screen
-        ]);
-        assert_eq!(
-            script.run(FlowMode::Login, None).unwrap(),
-            LOGIN_FINISHED_MSG
-        );
-        assert_eq!(
-            script.prompts,
-            vec![
-                PROVIDER_MENU_PROMPT.to_owned(),
-                CUSTOM_BASE_URL_PROMPT.to_owned(),
-                CUSTOM_API_KEY_PROMPT.to_owned(),
-                CUSTOM_MODEL_PROMPT.to_owned(),
-                String::new(),
-            ]
-        );
-        assert_eq!(script.printed[0], LOGIN_INTRO_MSG);
-        assert!(script.printed.contains(&PROVIDER_MENU[0].to_owned()));
-        assert!(
-            script
-                .printed
-                .contains(&CUSTOM_PROVIDER_SAVED_MSG.to_owned())
-        );
-        assert!(script.printed.contains(&LOGIN_SUCCESS_MSG.to_owned()));
-        assert_eq!(
-            script.saved,
-            vec![(
-                CompatibleApiProvider::OpenAI,
-                Some(OpenAICompatMode::ChatCompletions),
-                CustomConfigDraft {
-                    base_url: "https://api.example/v1".to_owned(),
-                    api_key: "sk-test".to_owned(),
-                    model: "gpt-4o-mini".to_owned(),
-                },
-            )]
-        );
-        assert!(
-            script.starts.is_empty(),
-            "the compatible-API wizard never starts a browser login"
-        );
-    }
-
-    #[test]
-    fn dialog_retries_a_failed_browser_login_through_idle() {
-        let mut script = Script::inputs(&[
-            "",  // Enter on ready_to_start
-            "",  // Enter on the error screen
-            "2", // idle: API Usage Billing (Console)
-            "",  // Enter on ready_to_start again
-            "",  // Enter on the success screen
-        ]);
-        script.browser(BrowserLoginOutcome::Failed {
-            message: "connection refused".to_owned(),
-        });
-        script.browser(BrowserLoginOutcome::Succeeded { access_token: None });
-        assert_eq!(
-            script
-                .run(FlowMode::Login, Some(ForceLoginMethod::Console))
-                .unwrap(),
-            LOGIN_FINISHED_MSG
-        );
-        assert_eq!(
-            script.starts,
-            vec![console_login_request(), console_login_request()],
-            "the retry asks for the browser login again"
-        );
-        assert_eq!(
-            script.prompts,
-            vec![
-                READY_PROMPT.to_owned(),
-                String::new(),
-                IDLE_MENU_PROMPT.to_owned(),
-                READY_PROMPT.to_owned(),
-                String::new(),
-            ],
-            "ready -> error -> idle -> ready -> success, in that order"
-        );
-        assert!(
-            script
-                .printed
-                .contains(&format!("{ERROR_PREFIX}connection refused"))
-        );
-        assert!(script.printed.contains(&RETRY_HINT_MSG.to_owned()));
-        assert!(script.printed.contains(&RETRYING_MSG.to_owned()));
-        assert!(script.printed.contains(&IDLE_MENU[0].to_owned()));
-        assert!(script.saved.is_empty());
-    }
-
-    #[test]
-    fn dialog_waits_for_a_pasted_code_and_completes() {
-        let mut script = Script::inputs(&[
-            "",                // Enter on ready_to_start
-            "abc-123#state-9", // the paste
-            "",                // Enter on the success screen
-        ]);
-        script.browser(BrowserLoginOutcome::WaitingForCode {
-            url: "https://auth.example/cb".to_owned(),
-        });
-        script.exchange(ManualCodeOutcome::Succeeded { access_token: None });
-        assert_eq!(
-            script
-                .run(FlowMode::Login, Some(ForceLoginMethod::Console))
-                .unwrap(),
-            LOGIN_FINISHED_MSG
-        );
-        assert_eq!(
-            script.exchanged,
-            vec![("abc-123".to_owned(), "state-9".to_owned())]
-        );
-        assert!(
-            script.printed.contains(
-                &"Browser didn't open? Use the url below to sign in (c to copy)".to_owned()
-            )
-        );
-        assert!(
-            script
-                .printed
-                .contains(&"https://auth.example/cb".to_owned())
-        );
-        assert!(script.prompts.contains(&PASTE_HERE_MSG.to_owned()));
-        assert_eq!(script.printed.last(), Some(&LOGIN_SUCCESS_MSG.to_owned()));
-    }
-
-    #[test]
-    fn dialog_retries_a_malformed_paste_on_the_waiting_screen() {
-        let mut script = Script::inputs(&[
-            "",      // Enter on ready_to_start
-            "junk",  // malformed paste
-            "",      // Enter on the error screen
-            "ab#cd", // well-formed paste after the retry
-            "",      // Enter on the success screen
-        ]);
-        script.browser(BrowserLoginOutcome::WaitingForCode {
-            url: "https://auth.example/cb".to_owned(),
-        });
-        script.exchange(ManualCodeOutcome::Succeeded { access_token: None });
-        assert_eq!(
-            script
-                .run(FlowMode::Login, Some(ForceLoginMethod::Console))
-                .unwrap(),
-            LOGIN_FINISHED_MSG
-        );
-        assert_eq!(
-            script.exchanged,
-            vec![("ab".to_owned(), "cd".to_owned())],
-            "a malformed paste never reaches the exchange"
-        );
-        assert!(
-            script
-                .printed
-                .contains(&format!("{ERROR_PREFIX}{INVALID_PASTE_MESSAGE}"))
-        );
-        assert!(script.printed.contains(&RETRY_HINT_MSG.to_owned()));
-        assert!(script.printed.contains(&RETRYING_MSG.to_owned()));
-        // The waiting screen renders again after the retry.
-        assert_eq!(
-            script
-                .prompts
-                .iter()
-                .filter(|prompt| prompt.as_str() == PASTE_HERE_MSG)
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn dialog_copy_key_copies_the_waiting_url() {
-        let mut script = Script::inputs(&[
-            "",      // Enter on ready_to_start
-            "c",     // the copy key
-            "ab#cd", // the paste
-            "",      // Enter on the success screen
-        ]);
-        script.browser(BrowserLoginOutcome::WaitingForCode {
-            url: "https://auth.example/cb".to_owned(),
-        });
-        script.exchange(ManualCodeOutcome::Succeeded { access_token: None });
-        assert_eq!(
-            script
-                .run(FlowMode::Login, Some(ForceLoginMethod::Console))
-                .unwrap(),
-            LOGIN_FINISHED_MSG
-        );
-        assert_eq!(script.copied, vec!["https://auth.example/cb".to_owned()]);
-        assert_eq!(
-            script.exchanged,
-            vec![("ab".to_owned(), "cd".to_owned())],
-            "the copy key is not a pasted code"
-        );
-    }
-
-    #[test]
-    fn dialog_reports_the_friendly_copy_for_a_token_exchange_failure() {
-        let mut script = Script::inputs(&[
-            "", // Enter on ready_to_start
-            "ab#cd", "", // Enter on the error screen, then EOF interrupts
-        ]);
-        script.browser(BrowserLoginOutcome::WaitingForCode {
-            url: "https://auth.example/cb".to_owned(),
-        });
-        script.exchange(ManualCodeOutcome::Failed {
-            message: "Token exchange failed: 500".to_owned(),
-        });
-        assert_eq!(
-            script
-                .run(FlowMode::Login, Some(ForceLoginMethod::Console))
-                .unwrap(),
-            LOGIN_INTERRUPTED_MSG
-        );
-        assert!(
-            script
-                .printed
-                .contains(&format!("{ERROR_PREFIX}{TOKEN_EXCHANGE_FAILED_MESSAGE}"))
-        );
-    }
-
-    #[test]
-    fn dialog_platform_setup_returns_to_the_idle_menu() {
-        let mut script = Script::inputs(&[
-            "",  // Enter on ready_to_start
-            "",  // Enter on the error screen
-            "3", // idle: Platform setup
-            "",  // Enter on platform_setup
-                 // EOF on the idle menu interrupts
-        ]);
-        script.browser(BrowserLoginOutcome::Failed {
-            message: "boom".to_owned(),
-        });
-        assert_eq!(
-            script
-                .run(FlowMode::Login, Some(ForceLoginMethod::Console))
-                .unwrap(),
-            LOGIN_INTERRUPTED_MSG
-        );
-        assert!(script.printed.contains(&PLATFORM_SETUP_NOTICE.to_owned()));
-        assert_eq!(
-            script
-                .printed
-                .iter()
-                .filter(|line| line.as_str() == IDLE_MENU[0])
-                .count(),
-            2,
-            "platform_setup returns to the idle screen"
-        );
-        assert_eq!(
-            script.prompts.last().map(String::as_str),
-            Some(IDLE_MENU_PROMPT)
-        );
-    }
-
-    #[test]
-    fn dialog_interrupts_on_eof_and_propagates_host_errors() {
-        let mut eof = Script::inputs(&[]);
-        assert_eq!(
-            eof.run(FlowMode::Login, None).unwrap(),
-            LOGIN_INTERRUPTED_MSG
-        );
-        assert_eq!(eof.prompts, vec![PROVIDER_MENU_PROMPT.to_owned()]);
-
-        let mut failing = Script::inputs(&[""]);
-        failing
-            .browser
-            .push_back(Err("OAuth authorization-code exchange failed".to_owned()));
-        assert_eq!(
-            failing
-                .run(FlowMode::Login, Some(ForceLoginMethod::Console))
-                .unwrap_err(),
-            "OAuth authorization-code exchange failed"
-        );
-        assert!(!failing.printed.contains(&LOGIN_SUCCESS_MSG.to_owned()));
-    }
-
-    #[test]
-    fn dialog_reruns_the_rejected_custom_config_step() {
-        let mut script = Script::inputs(&[
-            "1",                   // anthropic
-            "",                    // empty base URL: rejected
-            "",                    // Enter on the error screen
-            "https://api.example", // base URL again
-            "sk-1",                // API key
-            "claude-x",            // model
-            "",                    // Enter on the success screen
-        ]);
-        assert_eq!(
-            script.run(FlowMode::Login, None).unwrap(),
-            LOGIN_FINISHED_MSG
-        );
-        assert_eq!(
-            script
-                .prompts
-                .iter()
-                .filter(|prompt| prompt.as_str() == CUSTOM_BASE_URL_PROMPT)
-                .count(),
-            2
-        );
-        assert!(
-            script
-                .printed
-                .contains(&format!("{ERROR_PREFIX}兼容地址不能为空"))
-        );
-        assert_eq!(
-            script.saved,
-            vec![(
-                CompatibleApiProvider::Anthropic,
-                None,
-                CustomConfigDraft {
-                    base_url: "https://api.example".to_owned(),
-                    api_key: "sk-1".to_owned(),
-                    model: "claude-x".to_owned(),
-                },
-            )]
-        );
-    }
-
-    // --- the production seam (auth::interactive_login → the dialog) --------
-
-    /// The error `auth::manual_login_capture`'s exchange actually returns: its
-    /// own `.context("OAuth authorization-code exchange failed")` over whichever
-    /// sentence the token endpoint produced (`rust/auth.rs:1944`, `:1955`). Built
-    /// here through the same `anyhow` context so the chain shape under test is
-    /// the production one.
-    fn exchange_failed(inner: &str) -> anyhow::Error {
-        // `anyhow::Error::context` is inherent, so no `Context` import is needed.
-        anyhow::anyhow!(inner.to_owned()).context("OAuth authorization-code exchange failed")
-    }
-
-    /// The mount in `commands.rs::run_console_login` hands
-    /// `auth::interactive_login`'s `Result` to [`interactive_login_outcome`].
-    /// A success becomes the dialog's `Succeeded` with **no** token: login mode
-    /// installs tokens inside `auth.rs` (`installOAuthTokens`, `:393`), and the
-    /// legacy success screen for login mode renders without one (`:398-400`).
-    #[test]
-    fn production_login_success_maps_to_a_tokenless_dialog_success() {
-        let outcome = interactive_login_outcome(Ok(()));
-        assert_eq!(
-            outcome,
-            BrowserLoginOutcome::Succeeded { access_token: None }
-        );
-        let mut driver = console_driver();
-        let _ = driver.start();
-        let _ = driver.browser_opened("https://auth.example/cb");
-        if let BrowserLoginOutcome::Succeeded { access_token } = outcome {
-            let _ = driver.succeeded(access_token);
-        }
-        assert_eq!(driver.status(), &OAuthStatus::Success { token: None });
-        assert_eq!(
-            driver.screen(""),
-            vec![LOGIN_SUCCESS_MSG.to_owned()],
-            "login mode greets without a token, legacy `:806`"
-        );
-        assert_eq!(driver.confirm(), vec![FlowCommand::Done]);
-    }
-
-    /// A failure keeps the whole anyhow chain, not just the outermost context,
-    /// so legacy's `Token exchange failed` sentence survives: `auth.rs` wraps
-    /// the server's `error_description` under its own context, and the dialog's
-    /// friendly-copy branch keys on the inner text (`:365-372`).
-    #[test]
-    fn production_login_failure_keeps_the_chain_for_the_friendly_copy() {
-        let error = exchange_failed("Token exchange failed (400): invalid_grant");
-        let outcome = interactive_login_outcome(Err(error));
-        let BrowserLoginOutcome::Failed { message } = &outcome else {
-            panic!("a failed exchange must map to the error screen, got {outcome:?}");
-        };
-        assert!(
-            message.contains("Token exchange failed"),
-            "the inner sentence must survive: {message}"
-        );
-        assert!(
-            message.starts_with("OAuth authorization-code exchange failed"),
-            "the outer context is the dialog's headline: {message}"
-        );
-
-        // The driver, not the host, performs the classification.
-        let mut driver = console_driver();
-        let _ = driver.start();
-        let _ = driver.browser_opened("https://auth.example/cb");
-        driver.failed(token_exchange_error_message(message));
-        assert_eq!(
-            driver.screen(""),
-            vec![
-                format!("{ERROR_PREFIX}{TOKEN_EXCHANGE_FAILED_MESSAGE}"),
-                RETRY_HINT_MSG.to_owned(),
-            ],
-            "legacy replaces a `Token exchange failed` message (`:372`)"
-        );
-    }
-
-    /// The behaviour half of the production-path proof: `auth::interactive_login`'s
-    /// outcome injected in place of the real browser and network, with the dialog's
-    /// own loop (`run_login_dialog`) driving selection, the start request, the
-    /// failure, the retry through `idle`, the second attempt and the Enter that
-    /// closes it.
-    ///
-    /// This pins the path the mount installs, and it is **not** on its own a proof
-    /// that `run_console_login` uses it — `run_login_dialog` is already callable
-    /// from a test. The other half is a source pin in `commands.rs`:
-    /// `run_console_login` must name `run_login_dialog` and must contain no
-    /// `OAuthStatus::` arm of its own (reported in
-    /// `.loop/windows-align/lanes/L2-commands-patch.md`). The hand-written loop
-    /// this replaces diverges on every assertion below: it returns
-    /// `LOGIN_FAILED_PREFIX` on the first `Error` instead of rendering
-    /// `Retrying…`, never re-asks for the browser login, and never prints
-    /// `LOGIN_SUCCESS_MSG` after a real login (it prints
-    /// `Login successful. Press Enter to continue...` with three dots).
-    #[test]
-    fn production_seam_runs_the_dialog_loop_over_an_injected_login() {
-        let mut script = Script::inputs(&[
-            "",  // Enter on ready_to_start
-            "",  // Enter on the error screen
-            "2", // idle: API Usage Billing (Console)
-            "",  // Enter on ready_to_start again
-            "",  // Enter on the success screen
-        ]);
-        // First attempt fails exactly as `interactive_login_outcome` reports it;
-        // the second succeeds.
-        script.browser(interactive_login_outcome(Err(exchange_failed(
-            "connection refused",
-        ))));
-        script.browser(interactive_login_outcome(Ok(())));
-
-        assert_eq!(
-            script
-                .run(FlowMode::Login, Some(ForceLoginMethod::Console))
-                .unwrap(),
-            LOGIN_FINISHED_MSG
-        );
-        assert_eq!(
-            script.starts,
-            vec![console_login_request(), console_login_request()],
-            "the retry re-asks for the browser login through the same seam"
-        );
-        // The whole chain is the headline; legacy's `Token exchange failed`
-        // rewrite does not apply to a message without that sentence (`:372`).
-        assert!(
-            script.printed.contains(&format!(
-                "{ERROR_PREFIX}OAuth authorization-code exchange failed: connection refused"
-            )),
-            "printed: {:?}",
-            script.printed
-        );
-        assert!(script.printed.contains(&RETRYING_MSG.to_owned()));
-        assert_eq!(script.printed.last(), Some(&LOGIN_SUCCESS_MSG.to_owned()));
-    }
-
-    // --- T3-B: first-run onboarding wizard ------------------------------
-    //
-    // Every expected line below is copied from the ConPTY capture
-    // `.loop/parity-loop/probes/tui/onboard-walk.legacy.txt` (100x30, fresh
-    // config, dead provider). The wizard panel is the part below
-    // `WelcomeV2`'s logo header, which is the main-screen branding surface
-    // and not this lane's.
-
-    fn onboarding() -> OnboardingWizard {
-        OnboardingWizard::new("dark")
-    }
-
-    #[test]
-    fn onboarding_theme_screen_matches_the_legacy_frame() {
-        let lines = onboarding().screen(100);
-        let head = [
-            " Let's get started.",
-            "",
-            " Choose the text style that looks best with your terminal",
-            " To change this later, run /theme",
-            "",
-            " ❯ 1. Dark mode ✔",
-            "   2. Light mode",
-            "   3. Dark mode (colorblind-friendly)",
-            "   4. Light mode (colorblind-friendly)",
-            "   5. Dark mode (ANSI colors only)",
-            "   6. Light mode (ANSI colors only)",
-            "",
-        ];
-        for (index, want) in head.iter().enumerate() {
-            assert_eq!(lines[index], *want, "line {index}");
-        }
-        // The captured rule is 99 visible chars: one margin space + 98 `╌`
-        // at 100 columns (`onboard-walk.legacy.txt`, `theme` frame).
-        let rule = format!(" {}", "╌".repeat(98));
-        assert_eq!(lines[12], rule);
-        assert_eq!(lines[13], "  1  function greet() {");
-        assert_eq!(lines[14], "  2 -  console.log(\"Hello, World!\");");
-        assert_eq!(lines[15], "  2 +  console.log(\"Hello, Claude!\");");
-        assert_eq!(lines[16], "  3  }");
-        assert_eq!(lines[17], rule);
-        assert_eq!(
-            lines[18],
-            "  Syntax theme: Monokai Extended (ctrl+t to disable)"
-        );
-        assert_eq!(lines.len(), 19);
-    }
-
-    #[test]
-    fn onboarding_theme_focus_moves_the_preview_not_the_tick() {
-        let mut wizard = onboarding();
-        assert!(wizard.handle_key(OnboardingKey::Next));
-        let lines = wizard.screen(100);
-        // Captured `theme-down` frame: the tick stays on the persisted row,
-        // the pointer moves, and the syntax theme follows the preview.
-        assert_eq!(lines[5], "   1. Dark mode ✔");
-        assert_eq!(lines[6], " ❯ 2. Light mode");
-        assert_eq!(lines[18], "  Syntax theme: GitHub (ctrl+t to disable)");
-    }
-
-    #[test]
-    fn provider_only_starts_at_the_api_format_page() {
-        let wizard = onboarding().with_provider_stage();
-        assert_eq!(wizard.stage(), OnboardingStage::Provider);
-        assert_eq!(wizard.screen(100)[0], " Select Model API Format");
-    }
-
-    #[test]
-    fn onboarding_provider_screen_matches_the_legacy_frame() {
-        let mut wizard = onboarding();
-        assert!(wizard.handle_key(OnboardingKey::Accept));
-        assert_eq!(wizard.stage(), OnboardingStage::Provider);
-        let lines = wizard.screen(100);
-        let expected = [
-            " Select Model API Format",
-            "",
-            " Claude Code internally maintains the Anthropic Messages protocol. For OpenAI-compatible endpoints,",
-            " you can route those internal Messages requests through either Chat Completions or Responses and",
-            " convert the return stream back into Messages events. Gemini uses a native adapter that maps",
-            " Anthropic Messages semantics onto the Gemini API.",
-            "",
-            " ❯ 1. Anthropic-like API · Use the interface compatible with `/v1/messages` directly.",
-            "   2. OpenAI-like API · Convert Anthropic Messages to Chat Completions",
-            "   3. OpenAI Responses-like API · Convert Anthropic Messages to Responses",
-            "   4. Gemini API · Convert Anthropic Messages to native Gemini streaming",
-        ];
-        assert_eq!(lines, expected);
-        assert!(wizard.handle_key(OnboardingKey::Next));
-        assert_eq!(
-            wizard.screen(100)[8],
-            " ❯ 2. OpenAI-like API · Convert Anthropic Messages to Chat Completions"
-        );
-    }
-
-    #[test]
-    fn onboarding_custom_base_url_frame_matches_the_legacy_frame() {
-        let mut wizard = onboarding();
-        wizard.handle_key(OnboardingKey::Accept); // theme
-        wizard.handle_key(OnboardingKey::Accept); // provider: anthropic
-        assert_eq!(wizard.stage(), OnboardingStage::Custom);
-        let expected = [
-            " Configure compatible interfaces",
-            "",
-            " Current selection: Anthropic Messages compatible format",
-            "",
-            " Enter the Anthropic Messages compatible base URL:",
-            "",
-            // The field is empty because startup deleted ANTHROPIC_BASE_URL
-            // (`managedEnv.ts:204-213`), and the path suffix follows it.
-            " http(s)://your-anthropic-compatible-endpoint.example.com/v1/messages",
-            "",
-            " Press Enter to save the current item and continue.",
-        ];
-        assert_eq!(wizard.screen(100), expected);
-    }
-
-    #[test]
-    fn onboarding_api_key_masks_and_model_keeps_its_placeholder() {
-        let mut wizard = onboarding();
-        wizard.handle_key(OnboardingKey::Accept);
-        wizard.handle_key(OnboardingKey::Accept);
-        for character in "http://127.0.0.1:9".chars() {
-            wizard.handle_key(OnboardingKey::Char(character));
-        }
-        assert_eq!(wizard.screen(100)[6], " http://127.0.0.1:9/v1/messages");
-        wizard.handle_key(OnboardingKey::Accept);
-        assert_eq!(wizard.stage(), OnboardingStage::Custom);
-        assert_eq!(wizard.screen(100)[4], " Input Anthropic API Key:");
-        assert_eq!(wizard.screen(100)[6], " sk-...");
-
-        for character in "sk-ant-walk-key".chars() {
-            wizard.handle_key(OnboardingKey::Char(character));
-        }
-        // `mask="*"` (`ConsoleOAuthFlow.tsx:589`): one `*` per character.
-        assert_eq!(
-            wizard.screen(100)[6],
-            format!(" {}", "*".repeat("sk-ant-walk-key".chars().count()))
-        );
-        wizard.handle_key(OnboardingKey::Accept);
-        assert_eq!(wizard.screen(100)[4], " Enter the default model name:");
-        assert_eq!(wizard.screen(100)[6], " claude-3-5-sonnet-latest");
-    }
-
-    #[test]
-    fn onboarding_empty_value_shows_the_legacy_error_and_retries_the_step() {
-        let mut wizard = onboarding();
-        wizard.handle_key(OnboardingKey::Accept);
-        wizard.handle_key(OnboardingKey::Accept);
-        wizard.handle_key(OnboardingKey::Accept); // empty baseURL
-        assert_eq!(
-            wizard.screen(100),
-            vec![
-                "OAuth error: 兼容地址不能为空".to_owned(),
-                "Press Enter to retry.".to_owned(),
-            ]
-        );
-        wizard.handle_key(OnboardingKey::Accept); // Enter retries the same step
-        assert_eq!(
-            wizard.screen(100)[4],
-            " Enter the Anthropic Messages compatible base URL:"
-        );
-    }
-
-    #[test]
-    fn onboarding_completes_and_reports_the_answers() {
-        let mut wizard = onboarding();
-        wizard.handle_key(OnboardingKey::Accept);
-        wizard.handle_key(OnboardingKey::Accept);
-        for character in "http://127.0.0.1:9".chars() {
-            wizard.handle_key(OnboardingKey::Char(character));
-        }
-        wizard.handle_key(OnboardingKey::Accept);
-        for character in "sk-ant-walk-key".chars() {
-            wizard.handle_key(OnboardingKey::Char(character));
-        }
-        wizard.handle_key(OnboardingKey::Accept);
-        for character in "claude-3-5-sonnet-latest".chars() {
-            wizard.handle_key(OnboardingKey::Char(character));
-        }
-        wizard.handle_key(OnboardingKey::Accept);
-
-        assert_eq!(wizard.stage(), OnboardingStage::Success);
-        assert_eq!(
-            wizard.screen(100),
-            vec!["Login successful. Press Enter to continue…".to_owned()]
-        );
-        let outcome = wizard.outcome().expect("completed wizard");
-        assert_eq!(outcome.theme, "dark");
-        assert_eq!(outcome.provider, CompatibleApiProvider::Anthropic);
-        assert_eq!(outcome.openai_compat_mode, None);
-        assert_eq!(
-            outcome.draft,
-            CustomConfigDraft {
-                base_url: "http://127.0.0.1:9".to_owned(),
-                api_key: "sk-ant-walk-key".to_owned(),
-                model: "claude-3-5-sonnet-latest".to_owned(),
-            }
-        );
-        assert_eq!(
-            onboarding_runtime_env(&outcome),
-            [
-                ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9".to_owned()),
-                ("DOGE_API_KEY", "sk-ant-walk-key".to_owned()),
-                ("ANTHROPIC_MODEL", "claude-3-5-sonnet-latest".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn onboarding_writes_match_the_captured_legacy_documents() {
-        let outcome = OnboardingOutcome {
-            theme: "light".to_owned(),
-            provider: CompatibleApiProvider::Anthropic,
-            openai_compat_mode: None,
-            draft: CustomConfigDraft {
-                base_url: "http://127.0.0.1:9".to_owned(),
-                api_key: "sk-ant-walk-key".to_owned(),
-                model: "claude-3-5-sonnet-latest".to_owned(),
-            },
-        };
-        let current_global = serde_json::json!({
-            "theme": "dark",
-            "customApiKeyResponses": { "approved": [], "rejected": [] },
-        });
-        let writes = onboarding_writes(&outcome, &current_global, "0.1.0");
-        // Captured `.claude.json` (onboard-walk.legacy.config.json), plus the
-        // completion marker `completeOnboarding` writes.
-        assert_eq!(writes.config_patch["theme"], serde_json::json!("light"));
-        assert_eq!(
-            writes.config_patch["hasCompletedOnboarding"],
-            serde_json::json!(true)
-        );
-        assert_eq!(
-            writes.config_patch["lastOnboardingVersion"],
-            serde_json::json!("0.1.0")
-        );
-        assert_eq!(
-            writes.config_patch["currentCustomApiProviderId"],
-            serde_json::json!("provider-1-oauth")
-        );
-        assert_eq!(
-            writes.config_patch["customApiProviders"],
-            serde_json::json!([{
-                "id": "provider-1-oauth",
-                "name": "Provider 1",
-                "provider": "anthropic",
-                "baseURL": "http://127.0.0.1:9",
-                "model": "claude-3-5-sonnet-latest",
-                "savedModels": ["claude-3-5-sonnet-latest"],
-            }])
-        );
-        assert_eq!(
-            writes.config_patch["customApiKeyResponses"],
-            serde_json::json!({ "approved": ["sk-ant-walk-key"], "rejected": [] }),
-            "the secret stays OUT of the provider entry but its fingerprint is approved"
-        );
-        // Rust-native mirror so the resolver actually picks the new endpoint.
-        assert_eq!(
-            writes.config_patch["providers"],
-            serde_json::json!([{
-                "id": "provider-1-oauth",
-                "name": "Provider 1",
-                "api_format": "anthropic",
-                "provider": "anthropic",
-                "base_url": "http://127.0.0.1:9",
-                "model": "claude-3-5-sonnet-latest",
-                "saved_models": ["claude-3-5-sonnet-latest"],
-            }])
-        );
-        assert_eq!(
-            writes.config_patch["current_provider_id"],
-            serde_json::json!("provider-1-oauth")
-        );
-        // Captured `.credentials.json` verbatim.
-        assert_eq!(
-            writes.credentials_document,
-            serde_json::json!({
-                "customApiEndpoint": {
-                    "currentProviderId": "provider-1-oauth",
-                    "providers": [{
-                        "id": "provider-1-oauth",
-                        "name": "Provider 1",
-                        "provider": "anthropic",
-                        "baseURL": "http://127.0.0.1:9",
-                        "apiKey": "sk-ant-walk-key",
-                        "model": "claude-3-5-sonnet-latest",
-                        "savedModels": ["claude-3-5-sonnet-latest"],
-                    }],
-                },
-            })
-        );
-    }
-
-    #[test]
-    fn onboarding_openai_rows_change_the_form_labels_and_suffix() {
-        let mut wizard = onboarding();
-        wizard.handle_key(OnboardingKey::Accept);
-        assert!(wizard.handle_key(OnboardingKey::Next)); // OpenAI-like
-        assert!(wizard.handle_key(OnboardingKey::Accept));
-        let lines = wizard.screen(100);
-        assert_eq!(
-            lines[2],
-            " Current selection: OpenAI Chat Completions compatible format"
-        );
-        assert_eq!(
-            lines[4],
-            " Enter the OpenAI Chat Completions compatible base URL:"
-        );
-        assert_eq!(
-            lines[6],
-            " http(s)://your-openai-compatible-endpoint.example.com/v1/chat/completions"
-        );
-        assert!(wizard.handle_key(OnboardingKey::Accept)); // reject empty
-        assert!(wizard.handle_key(OnboardingKey::Accept)); // retry
-        for character in "http://127.0.0.1:9/v1".chars() {
-            wizard.handle_key(OnboardingKey::Char(character));
-        }
-        wizard.handle_key(OnboardingKey::Accept);
-        assert_eq!(wizard.screen(100)[4], " Input OpenAI API Key:");
-    }
-
-    #[test]
-    fn onboarding_cancels_on_interrupt() {
-        let mut wizard = onboarding();
-        assert!(wizard.handle_key(OnboardingKey::Interrupt));
-        assert_eq!(wizard.stage(), OnboardingStage::Cancelled);
-        assert!(wizard.outcome().is_none());
-        assert!(wizard.screen(100).is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

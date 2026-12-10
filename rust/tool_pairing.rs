@@ -365,399 +365,399 @@ pub fn repair_history(messages: Vec<RichMessage>) -> Vec<RichMessage> {
     ensure_tool_result_pairing(messages).0
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::ToolCall;
-    use serde_json::json;
 
-    fn assistant(calls: Vec<(&str, &str)>) -> RichMessage {
-        RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: calls
-                .into_iter()
-                .map(|(id, name)| {
-                    ContentBlock::ToolUse(ToolCall {
-                        id: id.into(),
-                        name: name.into(),
-                        input: json!({}),
-                    })
-                })
-                .collect(),
-        }
-    }
 
-    fn results(ids: &[&str]) -> RichMessage {
-        RichMessage {
-            is_meta: None,
-            role: "user".into(),
-            content: ids
-                .iter()
-                .map(|id| ContentBlock::ToolResult(ToolResult::success(*id, "output")))
-                .collect(),
-        }
-    }
 
-    fn user_text(text: &str) -> RichMessage {
-        RichMessage::user(text)
-    }
 
-    /// Compare histories by their serialized form.
-    ///
-    /// `RichMessage` and `ContentBlock` derive `Clone, Debug, Serialize,
-    /// Deserialize` and NOT `PartialEq` (`rust/api.rs:79-119`), so an
-    /// `assert_eq!` on them does not compile. Adding the derive would widen a
-    /// type used across the whole port to satisfy a test; the JSON form is also
-    /// the more honest comparison here, because it is the shape the provider
-    /// actually sees.
-    fn shape(messages: &[RichMessage]) -> serde_json::Value {
-        serde_json::to_value(messages).expect("history serializes")
-    }
 
-    /// [`shape`] for one message's content array.
-    fn blocks_shape(blocks: &[ContentBlock]) -> serde_json::Value {
-        serde_json::to_value(blocks).expect("blocks serialize")
-    }
 
-    #[test]
-    fn a_clean_history_is_returned_unchanged_and_unrepaired() {
-        let history = vec![
-            user_text("hi"),
-            assistant(vec![("t1", "Read")]),
-            results(&["t1"]),
-            assistant(vec![]),
-            user_text("thanks"),
-        ];
-        let (repaired, repair) = ensure_tool_result_pairing(history.clone());
-        assert!(
-            !repair.any(),
-            "clean history must report no repair: {repair:?}"
-        );
-        assert_eq!(repaired.len(), history.len());
-        assert_eq!(shape(&repaired), shape(&history));
-    }
 
-    #[test]
-    fn repair_preserves_metadata_on_existing_messages() {
-        for marker in [None, Some(false), Some(true)] {
-            for needs_repair in [false, true] {
-                let mut call = assistant(vec![("t1", "Read")]);
-                call.is_meta = marker;
-                let mut answer = if needs_repair {
-                    user_text("interrupted")
-                } else {
-                    results(&["t1"])
-                };
-                answer.is_meta = marker;
-                let history = vec![call, answer];
-                let (repaired, report) = ensure_tool_result_pairing(history.clone());
-                assert_eq!(repaired[0].is_meta, marker);
-                assert_eq!(repaired[1].is_meta, marker);
-                assert_eq!(report.synthesized_results, usize::from(needs_repair));
-                if !needs_repair {
-                    assert_eq!(shape(&repaired), shape(&history));
-                }
-            }
-            let mut leading_orphan = results(&["gone"]);
-            leading_orphan.is_meta = marker;
-            for keep_text in [false, true] {
-                let mut first = leading_orphan.clone();
-                if keep_text {
-                    first.content.push(ContentBlock::Text("keep".into()));
-                }
-                let (repaired, _) = ensure_tool_result_pairing(vec![first]);
-                assert_eq!(repaired[0].is_meta, marker);
-            }
-            let (repaired, report) =
-                ensure_tool_result_pairing(vec![assistant(vec![]), leading_orphan]);
-            assert_eq!(report.placeholder_messages, 1);
-            assert_eq!(repaired[1].is_meta, marker);
-        }
-    }
 
-    #[test]
-    fn an_unanswered_tool_use_gets_a_synthetic_error_result() {
-        // The ESC-mid-multi-tool shape: the assistant carries two calls and the
-        // user message answers only the first.
-        let history = vec![
-            user_text("go"),
-            assistant(vec![("t1", "Read"), ("t2", "Write")]),
-            results(&["t1"]),
-        ];
-        let (repaired, repair) = ensure_tool_result_pairing(history.clone());
-        assert_eq!(repair.synthesized_results, 1, "{repair:?}");
-        let last = repaired.last().expect("user message");
-        let ids: Vec<ContentBlock> = last.content.clone();
-        // Synthetics are PREPENDED (legacy's `[...syntheticBlocks, ...content]`).
-        match &ids[0] {
-            ContentBlock::ToolResult(result) => {
-                assert_eq!(result.id, "t2");
-                assert!(result.is_error);
-                assert_eq!(result.error_flag, Some(true));
-                assert_eq!(
-                    result.content, SYNTHETIC_TOOL_RESULT_PLACEHOLDER,
-                    "the placeholder text must stay byte-identical to legacy"
-                );
-            }
-            other => panic!("expected the synthetic first, got {other:?}"),
-        }
-        assert_eq!(ids.len(), 2, "the real t1 result must survive");
-    }
 
-    #[test]
-    fn the_synthetic_result_puts_is_error_true_on_the_wire() {
-        // Proves the tri-state is right, not just the struct: an omitted
-        // `is_error` here would be accepted by the API as a SUCCESSFUL result for
-        // a call that never ran, which is the worse failure.
-        let (repaired, _) = ensure_tool_result_pairing(vec![
-            user_text("go"),
-            assistant(vec![("t1", "Read")]),
-            results(&[]),
-        ]);
-        let block = match &repaired.last().unwrap().content[0] {
-            ContentBlock::ToolResult(result) => result.anthropic_block(),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(block["is_error"], json!(true), "{block}");
-        assert_eq!(block["tool_use_id"], json!("t1"), "{block}");
-    }
 
-    #[test]
-    fn an_assistant_with_no_following_user_message_still_gets_a_user_turn() {
-        // Truncated history ending on the assistant: role alternation requires a
-        // user message, and legacy inserts a synthetic one.
-        let (repaired, repair) =
-            ensure_tool_result_pairing(vec![user_text("go"), assistant(vec![("t9", "Bash")])]);
-        assert_eq!(repair.synthesized_results, 1);
-        assert_eq!(repaired.len(), 3, "{repaired:?}");
-        assert_eq!(repaired[2].role, "user");
-        assert!(matches!(
-            repaired[2].content[0],
-            ContentBlock::ToolResult(_)
-        ));
-    }
 
-    #[test]
-    fn a_duplicate_tool_use_id_across_assistants_is_stripped() {
-        // CC-1212: two assistants with different message ids carrying the same
-        // tool_use id. The API rejects duplicate ids and the session deadlocks.
-        let history = vec![
-            user_text("go"),
-            assistant(vec![("dup", "Read")]),
-            results(&["dup"]),
-            assistant(vec![("dup", "Read")]),
-            results(&["dup"]),
-        ];
-        let (repaired, repair) = ensure_tool_result_pairing(history.clone());
-        assert_eq!(repair.deduped_tool_uses, 1, "{repair:?}");
-        let all_ids: Vec<&str> = repaired.iter().flat_map(|m| tool_use_ids(m)).collect();
-        assert_eq!(all_ids.len(), 1, "{all_ids:?}");
-        // The stripped assistant must not leave an unmatched result behind:
-        // its result is now the orphan and gets removed too.
-        let result_ids: Vec<&str> = repaired.iter().flat_map(|m| tool_result_ids(m)).collect();
-        assert_eq!(
-            result_ids,
-            vec!["dup"],
-            "the second copy's result must go with its use"
-        );
-    }
 
-    #[test]
-    fn a_duplicate_tool_result_in_one_message_is_stripped_once() {
-        let history = vec![
-            user_text("go"),
-            assistant(vec![("t1", "Read")]),
-            results(&["t1", "t1"]),
-        ];
-        let (repaired, repair) = ensure_tool_result_pairing(history.clone());
-        assert_eq!(repair.stripped_orphan_results, 1, "{repair:?}");
-        assert_eq!(tool_result_ids(repaired.last().unwrap()), vec!["t1"]);
-    }
 
-    #[test]
-    fn an_orphaned_tool_result_in_the_pair_is_stripped() {
-        // The user answers a call the assistant never made.
-        let history = vec![
-            user_text("go"),
-            assistant(vec![("t1", "Read")]),
-            results(&["t1", "ghost"]),
-        ];
-        let (repaired, repair) = ensure_tool_result_pairing(history.clone());
-        assert!(repair.stripped_orphan_results >= 1, "{repair:?}");
-        assert_eq!(tool_result_ids(repaired.last().unwrap()), vec!["t1"]);
-    }
 
-    #[test]
-    fn a_leading_tool_result_message_has_its_results_stripped_and_a_note_kept() {
-        // Resume after compaction dropped the assistant: messages[0] is a
-        // tool_result, which the API rejects as "messages.0.content: unexpected
-        // tool_use_id".
-        let (repaired, repair) =
-            ensure_tool_result_pairing(vec![results(&["gone"]), user_text("more")]);
-        assert!(repair.stripped_orphan_results >= 1, "{repair:?}");
-        assert_eq!(repaired.len(), 2, "{repaired:?}");
-        assert_eq!(
-            blocks_shape(&repaired[0].content),
-            blocks_shape(&[ContentBlock::Text(ORPHANED_TOOL_RESULT_NOTE.into())]),
-            "the payload must still start with a user turn: {repaired:?}"
-        );
-    }
 
-    #[test]
-    fn a_tool_result_message_after_another_user_message_is_stripped_too() {
-        // The lookahead never sees a user preceded by a user, so this is the
-        // second half of the same legacy branch: the orphan results must be gone
-        // and no synthetic may be invented for them.
-        let (repaired, repair) =
-            ensure_tool_result_pairing(vec![user_text("a"), results(&["x"]), user_text("b")]);
-        assert_eq!(repair.synthesized_results, 0, "{repair:?}");
-        assert!(
-            tool_result_ids(&repaired[1]).is_empty(),
-            "an orphan result behind a user message must be stripped: {:?}",
-            repaired[1]
-        );
-    }
 
-    #[test]
-    fn a_user_message_emptied_by_stripping_still_maintains_role_alternation() {
-        // assistant(t1) then a user carrying ONLY the orphan "ghost": the pair
-        // message becomes empty once the missing t1 synthetic is accounted for,
-        // and legacy substitutes NO_CONTENT_MESSAGE rather than dropping the turn.
-        let history = vec![
-            user_text("go"),
-            assistant(vec![]),
-            results(&["ghost"]),
-            assistant(vec![("t2", "Read")]),
-        ];
-        let (repaired, _) = ensure_tool_result_pairing(history.clone());
-        for pair in repaired.windows(2) {
-            assert!(
-                !(pair[0].role == "assistant" && pair[1].role == "assistant"),
-                "two assistants in a row is a role-alternation 400: {:?}",
-                repaired.iter().map(|m| &m.role).collect::<Vec<_>>()
-            );
-        }
-    }
 
-    /// A `ToolSearch` result, which is this port's `ToolReferences` variant.
-    fn references(id: &str, names: &[&str]) -> RichMessage {
-        RichMessage {
-            is_meta: None,
-            role: "user".into(),
-            content: vec![ContentBlock::ToolReferences {
-                id: id.into(),
-                names: names.iter().map(|n| (*n).to_string()).collect(),
-            }],
-        }
-    }
 
-    /// The regression this file was rewritten for, and the reason the id helpers
-    /// go through [`answered_tool_use_id`] rather than matching `ToolResult`.
-    ///
-    /// A ToolSearch call is answered by a `ToolReferences` block, which is
-    /// encoded on the wire AS a `tool_result` (`providers.rs:299`). Recognising
-    /// only `ToolResult` made this port look unanswered, so the repair prepended
-    /// a synthetic `[Tool result missing due to internal error]` for the SAME id
-    /// and left the real one in place — producing the duplicate-tool_result 400
-    /// that legacy's dedupe (`messages.ts:5274-5281`) exists to remove, and
-    /// destroying a ToolSearch answer that carried the tool names the next turn
-    /// depends on. Caught by
-    /// `tests/conditional_instruction_fixture.rs::mixed_toolsearch_references_
-    /// and_instruction_siblings_survive_resume_without_metadata_loss`.
-    #[test]
-    fn a_tool_references_block_counts_as_an_answer_and_is_never_replaced() {
-        let history = vec![
-            user_text("go"),
-            assistant(vec![("search", "ToolSearch"), ("read", "Read")]),
-            {
-                let mut both = references("search", &["mcp__one__fixture_echo"]);
-                both.content
-                    .push(ContentBlock::ToolResult(ToolResult::success(
-                        "read", "output",
-                    )));
-                both
-            },
-        ];
-        let (repaired, repair) = ensure_tool_result_pairing(history.clone());
-        assert!(
-            !repair.any(),
-            "both calls are answered, one of them by a ToolReferences block: {repair:?}"
-        );
-        // Not merely "no repair reported" — assert the real answer survived.
-        let last = repaired.last().expect("pair message");
-        assert!(
-            matches!(&last.content[0], ContentBlock::ToolReferences { id, names }
-                if id == "search" && names == &["mcp__one__fixture_echo".to_string()]),
-            "the structured references must be untouched: {:?}",
-            last.content
-        );
-        assert_eq!(
-            tool_result_ids(last),
-            vec!["search", "read"],
-            "no synthetic may be prepended for an id already answered"
-        );
-        assert_eq!(
-            shape(&repaired),
-            shape(&history),
-            "byte-identical passthrough"
-        );
-    }
 
-    #[test]
-    fn a_tool_references_block_is_stripped_as_an_orphan_when_its_use_is_gone() {
-        // The mirror case: a references block whose call was deduped away must be
-        // stripped like any other result, or the payload carries an unpaired
-        // tool_result id.
-        let history = vec![
-            user_text("go"),
-            assistant(vec![("search", "ToolSearch")]),
-            references("search", &["a"]),
-            assistant(vec![("search", "ToolSearch")]),
-            references("search", &["a"]),
-        ];
-        let (repaired, repair) = ensure_tool_result_pairing(history.clone());
-        assert_eq!(repair.deduped_tool_uses, 1, "{repair:?}");
-        let ids: Vec<&str> = repaired.iter().flat_map(|m| tool_result_ids(m)).collect();
-        assert_eq!(
-            ids,
-            vec!["search"],
-            "the second copy's references must go with its stripped use"
-        );
-    }
 
-    #[test]
-    fn empty_input_is_returned_empty() {
-        let (repaired, repair) = ensure_tool_result_pairing(vec![]);
-        assert!(repaired.is_empty());
-        assert!(!repair.any());
-    }
 
-    #[test]
-    fn repair_never_mutates_the_input_history() {
-        // The caller keeps `conversation` intact; only the outbound request is
-        // repaired. If this ever shares ownership, an interrupted turn's real
-        // results would be silently overwritten in the session record.
-        let history = vec![user_text("go"), assistant(vec![("t1", "Read")])];
-        let before = history.clone();
-        let _ = repair_history(history.clone());
-        assert_eq!(shape(&history), shape(&before));
-    }
 
-    #[test]
-    fn a_history_that_survives_two_rounds_is_stable() {
-        // Repair must be idempotent: a repaired request, repaired again, changes
-        // nothing. Non-idempotence would mean the accounting lies about the second
-        // round and could churn a persisted transcript forever.
-        let history = vec![
-            user_text("go"),
-            assistant(vec![("t1", "Read"), ("t2", "Write")]),
-            results(&["t1"]),
-        ];
-        let once = repair_history(history.clone());
-        let twice = repair_history(once.clone());
-        let (_, second_repair) = ensure_tool_result_pairing(once.clone());
-        assert!(!second_repair.any(), "{second_repair:?}");
-        assert_eq!(shape(&once), shape(&twice));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

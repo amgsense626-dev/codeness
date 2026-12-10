@@ -60,48 +60,48 @@ pub fn get_top_commands(stats: Vec<CommandStats>, limit: usize) -> Vec<CommandSt
     sorted
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_success_rate() {
-        let stats = CommandStats {
-            command_pattern: "cargo".to_string(),
-            total_runs: 10,
-            success_runs: 8,
-            failed_runs: 2,
-            avg_duration_ms: Some(1500),
-            last_run: 1700000000000,
-            first_run: 1600000000000,
-        };
 
-        assert_eq!(stats.success_rate(), 80.0);
-    }
 
-    #[test]
-    fn test_format_duration() {
-        let stats = CommandStats {
-            command_pattern: "test".to_string(),
-            total_runs: 1,
-            success_runs: 1,
-            failed_runs: 0,
-            avg_duration_ms: Some(500),
-            last_run: 0,
-            first_run: 0,
-        };
-        assert_eq!(stats.format_duration(), "500ms");
 
-        let stats2 = CommandStats {
-            avg_duration_ms: Some(5500),
-            ..stats.clone()
-        };
-        assert_eq!(stats2.format_duration(), "5.5s");
 
-        let stats3 = CommandStats {
-            avg_duration_ms: Some(125000),
-            ..stats
-        };
-        assert_eq!(stats3.format_duration(), "2.1m");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

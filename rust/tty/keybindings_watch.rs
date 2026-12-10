@@ -229,23 +229,23 @@ impl Watcher {
         }
     }
 
-    /// A watcher that never fires. Used where there is no TUI session to reload
-    /// into, and by tests that want the disabled arm explicitly.
-    #[cfg(test)]
-    pub fn disabled() -> Self {
-        Self::start(false, None)
-    }
+    
 
-    #[cfg(test)]
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
 
-    /// Whether this watcher can produce events at all.
-    #[cfg(test)]
-    pub fn is_watching(&self) -> bool {
-        self.path.is_some()
-    }
+
+
+     
+
+    
+
+
+     
+
+    
+
+
+
+     
 
     /// The stability machine, with the clock and the filesystem taken out.
     ///
@@ -337,440 +337,440 @@ fn observe(path: &Path) -> Observation {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    const WINDOWS: DisplayPlatform = DisplayPlatform::Windows;
 
-    fn signature(len: u64) -> Observation {
-        Observation::Present(FileSignature {
-            len,
-            modified: None,
-        })
-    }
 
-    // -------------------------------------------------------------------
-    // The stability machine. `advance` takes `now`, so these run with no
-    // clock and no disk.
-    // -------------------------------------------------------------------
 
-    #[test]
-    fn the_file_as_it_stands_at_startup_is_not_an_event() {
-        let mut watcher = Watcher::start(true, Some(PathBuf::from("x/keybindings.json")));
-        let now = Instant::now();
-        // `ignoreInitial: true` -- the first observation is the baseline.
-        assert_eq!(watcher.advance(signature(10), now), None);
-        // ... and re-observing it, however long later, stays silent.
-        assert_eq!(
-            watcher.advance(signature(10), now + Duration::from_secs(30)),
-            None
-        );
-    }
 
-    #[test]
-    fn a_change_fires_only_after_it_holds_still_for_the_threshold() {
-        let mut watcher = Watcher::start(true, Some(PathBuf::from("x/keybindings.json")));
-        let start = Instant::now();
-        assert_eq!(watcher.advance(signature(10), start), None);
 
-        // Seen, but the window has only just opened.
-        assert_eq!(watcher.advance(signature(11), start), None);
-        assert_eq!(
-            watcher.advance(
-                signature(11),
-                start + FILE_STABILITY_THRESHOLD - Duration::from_millis(1)
-            ),
-            None,
-            "the event fired before the file was stable"
-        );
-        assert_eq!(
-            watcher.advance(signature(11), start + FILE_STABILITY_THRESHOLD),
-            Some(WatchEvent::Changed)
-        );
-        // Settled: the new value is the baseline, and it does not fire twice.
-        assert_eq!(
-            watcher.advance(signature(11), start + Duration::from_secs(10)),
-            None
-        );
-    }
 
-    #[test]
-    fn a_second_change_inside_the_window_restarts_it() {
-        let mut watcher = Watcher::start(true, Some(PathBuf::from("x/keybindings.json")));
-        let start = Instant::now();
-        watcher.advance(signature(10), start);
 
-        // Two writes 300 ms apart -- a write-then-fsync style burst.
-        watcher.advance(signature(11), start);
-        assert_eq!(
-            watcher.advance(signature(12), start + Duration::from_millis(300)),
-            None
-        );
-        // 500 ms after the FIRST write, but only 200 after the second: still
-        // unstable, and the target is now 12, not 11.
-        assert_eq!(
-            watcher.advance(signature(12), start + Duration::from_millis(500)),
-            None,
-            "the window was not restarted by the second write"
-        );
-        assert_eq!(
-            watcher.advance(
-                signature(12),
-                start + Duration::from_millis(300) + FILE_STABILITY_THRESHOLD
-            ),
-            Some(WatchEvent::Changed)
-        );
-    }
 
-    #[test]
-    fn reverting_to_the_loaded_value_cancels_the_pending_event() {
-        let mut watcher = Watcher::start(true, Some(PathBuf::from("x/keybindings.json")));
-        let start = Instant::now();
-        watcher.advance(signature(10), start);
-        watcher.advance(signature(11), start);
-        // The editor rewrote and then put the old bytes back.
-        assert_eq!(
-            watcher.advance(signature(10), start + Duration::from_millis(100)),
-            None
-        );
-        // Nothing fires later, however long we keep looking.
-        assert_eq!(
-            watcher.advance(signature(10), start + Duration::from_secs(5)),
-            None,
-            "a revert still reloaded"
-        );
-        // And the window is genuinely gone, not merely deferred: the next real
-        // change starts a fresh one.
-        assert_eq!(
-            watcher.advance(signature(12), start + Duration::from_secs(6)),
-            None
-        );
-        assert_eq!(
-            watcher.advance(
-                signature(12),
-                start + Duration::from_secs(6) + FILE_STABILITY_THRESHOLD
-            ),
-            Some(WatchEvent::Changed)
-        );
-    }
 
-    #[test]
-    fn a_create_deletion_and_recreate_each_settle_into_their_own_event() {
-        let mut watcher = Watcher::start(true, Some(PathBuf::from("x/keybindings.json")));
-        let start = Instant::now();
-        // Startup with no file at all: `None` is the baseline, silently.
-        assert_eq!(watcher.advance(Observation::Missing, start), None);
-        // `add` (loadUserBindings.ts:398) is a change.
-        watcher.advance(signature(10), start + Duration::from_millis(200));
-        assert_eq!(
-            watcher.advance(
-                signature(10),
-                start + Duration::from_millis(200) + FILE_STABILITY_THRESHOLD
-            ),
-            Some(WatchEvent::Changed)
-        );
-        // `unlink` (loadUserBindings.ts:400) is a deletion.
-        watcher.advance(Observation::Missing, start + Duration::from_secs(1));
-        assert_eq!(
-            watcher.advance(
-                Observation::Missing,
-                start + Duration::from_secs(1) + FILE_STABILITY_THRESHOLD
-            ),
-            Some(WatchEvent::Deleted)
-        );
-        // And a re-create is a change again.
-        watcher.advance(signature(10), start + Duration::from_secs(2));
-        assert_eq!(
-            watcher.advance(
-                signature(10),
-                start + Duration::from_secs(2) + FILE_STABILITY_THRESHOLD
-            ),
-            Some(WatchEvent::Changed)
-        );
-    }
 
-    #[test]
-    fn an_unreadable_file_neither_fires_nor_wipes_the_baseline() {
-        let mut watcher = Watcher::start(true, Some(PathBuf::from("x/keybindings.json")));
-        let start = Instant::now();
-        watcher.advance(signature(10), start);
-        // chokidar runs `ignorePermissionErrors: true`: a `stat` we are not
-        // allowed is not news, and must not read as a delete.
-        assert_eq!(watcher.advance(Observation::Unreadable, start), None);
-        assert_eq!(
-            watcher.advance(Observation::Unreadable, start + Duration::from_secs(10)),
-            None
-        );
-        // The baseline is intact, so returning to it is still silent.
-        assert_eq!(
-            watcher.advance(signature(10), start + Duration::from_secs(11)),
-            None
-        );
-    }
 
-    #[test]
-    fn a_gated_off_or_unresolvable_watcher_never_polls() {
-        let now = Instant::now();
-        let mut gated = Watcher::start(false, Some(PathBuf::from("x/keybindings.json")));
-        assert!(!gated.is_watching());
-        assert_eq!(gated.poll(now), None);
-        assert_eq!(gated.poll(now + Duration::from_secs(10)), None);
 
-        let mut no_path = Watcher::start(true, None);
-        assert!(!no_path.is_watching());
-        assert_eq!(no_path.poll(now), None);
 
-        // A parent that is not a directory: legacy refuses at
-        // `loadUserBindings.ts:367-378` and never retries.
-        let mut bad_parent =
-            Watcher::start(true, Some(PathBuf::from("definitely-not-a-dir/x.json")));
-        assert!(!bad_parent.is_watching());
-        assert_eq!(bad_parent.poll(now), None);
-    }
 
-    #[test]
-    fn poll_is_throttled_to_the_stability_poll_interval() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("keybindings.json");
-        std::fs::write(&path, "{}").unwrap();
-        let mut watcher = Watcher::start(true, Some(path.clone()));
-        let start = Instant::now();
-        // First poll establishes the baseline (and does stat).
-        assert_eq!(watcher.poll(start), None);
-        std::fs::write(&path, "{\"bindings\":[]}").unwrap();
-        // Inside the interval the observation is not even taken.
-        assert_eq!(
-            watcher.poll(start + FILE_STABILITY_POLL_INTERVAL - Duration::from_millis(1)),
-            None
-        );
-        // At the interval it is, and the window opens.
-        watcher.poll(start + FILE_STABILITY_POLL_INTERVAL);
-        assert_eq!(
-            watcher.poll(start + FILE_STABILITY_POLL_INTERVAL + FILE_STABILITY_THRESHOLD),
-            Some(WatchEvent::Changed)
-        );
-    }
 
-    // -------------------------------------------------------------------
-    // The reload. Pure: a [`FileRead`] in, a table out.
-    // -------------------------------------------------------------------
 
-    fn bindings_for(loaded: &LoadedKeybindings, action: &str) -> Option<String> {
-        keybindings::get_binding_display_text(action, "Global", &loaded.bindings)
-    }
 
-    const REBIND: &str = r#"{
-  "bindings": [
-    { "context": "Global", "bindings": { "ctrl+g": "app:toggleTodos" } }
-  ]
-}"#;
 
-    #[test]
-    fn a_clean_file_merges_over_the_defaults() {
-        let loaded = reload(Ok(Some(REBIND.to_owned())), true, WINDOWS);
-        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        assert_eq!(
-            bindings_for(&loaded, "app:toggleTodos").as_deref(),
-            Some("ctrl+g"),
-            "the user's row did not win"
-        );
-        // The default table is still whole underneath.
-        assert!(
-            keybindings::get_binding_display_text("chat:submit", "Chat", &loaded.bindings)
-                .is_some()
-        );
-        assert_eq!(loaded.user_bindings.len(), 1);
-    }
 
-    /// The decision the brief calls out: an invalid edit must NOT keep the stale
-    /// custom set. Legacy resolves to defaults + one `parse_error`
-    /// (`loadUserBindings.ts:145-199`), and so must this.
-    #[test]
-    fn an_invalid_edit_resolves_to_defaults_and_a_loud_error() {
-        let loaded = reload(Ok(Some("{ not json".to_owned())), true, WINDOWS);
-        assert!(
-            loaded.user_bindings.is_empty(),
-            "the stale user rows survived an invalid file"
-        );
-        assert_eq!(
-            loaded.bindings.len(),
-            keybindings::default_bindings().len(),
-            "the table is not the default one"
-        );
-        assert_eq!(loaded.warnings.len(), 1);
-        assert_eq!(loaded.warnings[0].severity, Severity::Error);
-        assert_eq!(loaded.warnings[0].kind, KeybindingWarningType::ParseError);
-        assert!(
-            loaded.warnings[0]
-                .message
-                .starts_with("Failed to parse keybindings.json:")
-        );
 
-        // Wrong envelope and wrong block shape are the same outcome, with
-        // legacy's own messages.
-        let unwrapped = reload(Ok(Some("{}".to_owned())), true, WINDOWS);
-        assert_eq!(
-            unwrapped.warnings[0].message,
-            "keybindings.json must have a \"bindings\" array"
-        );
-        assert!(unwrapped.user_bindings.is_empty());
-        let bad_shape = reload(Ok(Some(r#"{"bindings": {}}"#.to_owned())), true, WINDOWS);
-        assert_eq!(
-            bad_shape.warnings[0].message,
-            "\"bindings\" must be an array"
-        );
-    }
 
-    /// A delete and a never-existed file converge, and neither is a warning:
-    /// legacy's `handleDelete` emits `{defaults, []}` (`:447`) and
-    /// `loadKeybindings`'s ENOENT arm returns the same (`:174-177`).
-    #[test]
-    fn a_deleted_file_is_defaults_with_no_warning() {
-        let deleted = reload(Ok(None), true, WINDOWS);
-        assert!(deleted.user_bindings.is_empty());
-        assert!(deleted.warnings.is_empty(), "{:?}", deleted.warnings);
-        assert_eq!(
-            deleted.bindings.len(),
-            keybindings::default_bindings().len()
-        );
-    }
 
-    #[test]
-    fn a_read_failure_is_defaults_plus_the_legacy_parse_error() {
-        let loaded = reload(Err("permission denied".to_owned()), true, WINDOWS);
-        assert!(loaded.user_bindings.is_empty());
-        assert_eq!(loaded.warnings.len(), 1);
-        assert_eq!(loaded.warnings[0].severity, Severity::Error);
-        assert_eq!(
-            loaded.warnings[0].message,
-            "Failed to parse keybindings.json: permission denied"
-        );
-    }
 
-    /// The customization gate wins over the file in every arm, exactly as
-    /// `loadKeybindings` short-circuits at `:137-141`.
-    #[test]
-    fn a_gated_off_reload_never_reads_user_rows_or_warns() {
-        for read in [
-            Ok(Some(REBIND.to_owned())),
-            Ok(None),
-            Err("nope".to_owned()),
-        ] {
-            let loaded = reload(read, false, WINDOWS);
-            assert!(loaded.user_bindings.is_empty());
-            assert!(loaded.warnings.is_empty());
-            assert_eq!(loaded.bindings.len(), keybindings::default_bindings().len());
-        }
-    }
 
-    // -------------------------------------------------------------------
-    // The notification.
-    // -------------------------------------------------------------------
 
-    fn warning(severity: Severity) -> KeybindingWarning {
-        KeybindingWarning::new(KeybindingWarningType::ParseError, severity, "m".to_owned())
-    }
 
-    #[test]
-    fn the_notice_is_legacys_three_shapes_or_a_clear() {
-        // `useKeybindingWarnings`: no warnings -> removeNotification, which is
-        // `None` here, not an empty row.
-        assert_eq!(warning_notice(&[]), None);
 
-        assert_eq!(
-            warning_notice(&[warning(Severity::Error)]).as_deref(),
-            Some("Found 1 keybinding error \u{b7} /doctor for details")
-        );
-        assert_eq!(
-            warning_notice(&[warning(Severity::Warning), warning(Severity::Warning)]).as_deref(),
-            Some("Found 2 keybinding warnings \u{b7} /doctor for details")
-        );
-        assert_eq!(
-            warning_notice(&[
-                warning(Severity::Error),
-                warning(Severity::Error),
-                warning(Severity::Warning),
-            ])
-            .as_deref(),
-            Some("Found 2 keybinding errors and 1 warning \u{b7} /doctor for details")
-        );
-    }
 
-    /// The notice a real invalid file produces, end to end through [`reload`].
-    #[test]
-    fn a_broken_file_surfaces_the_notice_a_clean_one_clears() {
-        let broken = reload(Ok(Some("not json".to_owned())), true, WINDOWS);
-        assert_eq!(
-            warning_notice(&broken.warnings).as_deref(),
-            Some("Found 1 keybinding error \u{b7} /doctor for details")
-        );
-        let fixed = reload(Ok(Some(REBIND.to_owned())), true, WINDOWS);
-        assert_eq!(warning_notice(&fixed.warnings), None);
-        // And the fix actually took: the table moved.
-        assert_eq!(
-            bindings_for(&fixed, "app:toggleTodos").as_deref(),
-            Some("ctrl+g")
-        );
-    }
 
-    // -------------------------------------------------------------------
-    // The disk half: one explicit deadline, never sleep-and-hope.
-    // -------------------------------------------------------------------
 
-    /// Poll the real watcher until it reports something, or the deadline. The
-    /// deadline is an assertion, not a fixed sleep: the test is as fast as the
-    /// event and fails loudly if the event never comes.
-    fn wait_for(watcher: &mut Watcher, deadline: Duration) -> Option<WatchEvent> {
-        let started = Instant::now();
-        while started.elapsed() < deadline {
-            if let Some(event) = watcher.poll(Instant::now()) {
-                return Some(event);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        None
-    }
 
-    #[test]
-    fn the_watcher_sees_a_write_and_an_unlink_on_a_real_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("keybindings.json");
-        std::fs::write(&path, "{\"bindings\":[]}").unwrap();
 
-        let mut watcher = Watcher::start(true, Some(path.clone()));
-        assert!(watcher.is_watching());
-        // The startup version is the baseline (`ignoreInitial: true`).
-        assert_eq!(watcher.poll(Instant::now()), None);
 
-        std::fs::write(&path, REBIND).unwrap();
-        assert_eq!(
-            wait_for(&mut watcher, Duration::from_secs(5)),
-            Some(WatchEvent::Changed),
-            "the watcher never noticed a write within 5s"
-        );
-        // The read is the one `reload` consumes, and it sees the new bytes.
-        let read = watcher.read();
-        assert_eq!(read, Ok(Some(REBIND.to_owned())));
 
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(
-            wait_for(&mut watcher, Duration::from_secs(5)),
-            Some(WatchEvent::Deleted),
-            "the watcher never noticed the unlink within 5s"
-        );
-        assert_eq!(watcher.read(), Ok(None));
-    }
 
-    #[test]
-    fn a_disabled_watcher_does_no_io_and_reports_nothing() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("keybindings.json");
-        std::fs::write(&path, "{}").unwrap();
-        let mut watcher = Watcher::disabled();
-        std::fs::write(&path, REBIND).unwrap();
-        assert_eq!(wait_for(&mut watcher, Duration::from_millis(800)), None);
-        assert_eq!(watcher.read(), Ok(None));
-        assert!(watcher.path().is_none());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

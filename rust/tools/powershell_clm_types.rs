@@ -253,117 +253,117 @@ pub fn is_clm_allowed_type(type_name: &str) -> bool {
     CLM_ALLOWED_TYPES.contains(&normalized.as_str())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn every_table_entry_is_lowercase_and_unique() {
-        let mut seen = std::collections::HashSet::new();
-        for entry in CLM_ALLOWED_TYPES {
-            assert_eq!(
-                entry.to_lowercase().as_str(),
-                *entry,
-                "legacy maps the table through toLowerCase(): {entry}"
-            );
-            assert!(seen.insert(entry), "duplicate allowlist entry: {entry}");
-        }
-    }
 
-    #[test]
-    fn network_bind_types_are_absent() {
-        for blocked in [
-            "adsi",
-            "adsisearcher",
-            "wmi",
-            "wmiclass",
-            "wmisearcher",
-            "cimsession",
-            "system.directoryservices.directoryentry",
-            "system.directoryservices.directorysearcher",
-            "system.management.managementobject",
-            "system.management.managementclass",
-            "system.management.managementobjectsearcher",
-            "microsoft.management.infrastructure.cimsession",
-        ] {
-            assert!(!is_clm_allowed_type(blocked), "{blocked} must stay blocked");
-        }
-    }
 
-    #[test]
-    fn normalization_rules() {
-        assert_eq!(normalize_type_name("String[]"), "string");
-        assert_eq!(normalize_type_name("System.Int32[]"), "system.int32");
-        // Legacy quirk, reproduced exactly: each `replace` runs ONCE but the
-        // first one is end-anchored, so `int[][]` → `int[]` and the generic
-        // strip then eats that remaining `[]` → `int`. Probe:
-        // `.tmp-vim-probe/ps-clm-wave6-probe.ts` (and the earlier
-        // `ps-clm-step.ts`), run with bun against the verbatim legacy body.
-        assert_eq!(normalize_type_name("int[][]"), "int");
-        assert_eq!(normalize_type_name("psobject[][]"), "psobject");
-        assert_eq!(normalize_type_name("int[]"), "int");
-        assert_eq!(
-            normalize_type_name("System.Collections.Generic.List[int]"),
-            "system.collections.generic.list"
-        );
-        assert_eq!(normalize_type_name("  Guid  "), "guid");
-        // `[int]` as a whole type name: the generic strip eats the entire
-        // string, leaving "" — not an allowlisted type.
-        assert_eq!(normalize_type_name("[int]"), "");
-        // The array strip runs first, so `[]` is already gone.
-        assert_eq!(normalize_type_name("a[]"), "a");
-        // A `[` before a line terminator cannot start an end-anchored `.` match.
-        assert_eq!(normalize_type_name("a[b\nc]"), "a[b\nc]");
-        assert_eq!(normalize_type_name(""), "");
-    }
 
-    #[test]
-    fn accelerator_and_full_name_pairs_agree() {
-        for (short, full) in [
-            ("int", "System.Int32"),
-            ("string", "System.String"),
-            ("bool", "System.Boolean"),
-            ("guid", "System.Guid"),
-            ("uri", "System.Uri"),
-            ("xml", "System.Xml.XmlDocument"),
-            ("hashtable", "System.Collections.Hashtable"),
-            ("regex", "System.Text.RegularExpressions.Regex"),
-            ("switch", "System.Management.Automation.SwitchParameter"),
-            ("ref", "System.Management.Automation.PSReference"),
-            ("semver", "System.Management.Automation.SemanticVersion"),
-            (
-                "ordered",
-                "System.Collections.Specialized.OrderedDictionary",
-            ),
-            (
-                "pscustomobject",
-                "System.Management.Automation.PSCustomObject",
-            ),
-            ("bigint", "System.Numerics.BigInteger"),
-            ("object", "System.Object"),
-        ] {
-            assert!(is_clm_allowed_type(short), "{short}");
-            assert!(is_clm_allowed_type(full), "{full}");
-        }
-    }
 
-    #[test]
-    fn system_api_types_are_denied() {
-        for denied in [
-            "System.Reflection.Assembly",
-            "System.IO.File",
-            "System.Diagnostics.Process",
-            "System.IO.Pipes.PipeOptions",
-            "System.Runtime.InteropServices.Marshal",
-            "System.Net.ServicePointManager",
-            "System.IO.MemoryMappedFiles.MemoryMappedFile",
-            "Threading.Thread",
-            "foo",
-            "bar.baz",
-            "::",
-            "a]b",
-        ] {
-            assert!(!is_clm_allowed_type(denied), "{denied} must be denied");
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

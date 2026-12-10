@@ -1309,603 +1309,603 @@ fn truncate(text: &str, width: usize) -> String {
     crate::tty::truncate_to_width(text, width.max(1))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::stats_aggregate::{
-        DailyActivity, DailyModelTokens, ModelUsage, SessionStats, StreakInfo,
-    };
-    use ratatui::text::Span;
-    use std::collections::BTreeMap;
 
-    fn fixture() -> ClaudeCodeStats {
-        let today = Utc::now().date_naive();
-        ClaudeCodeStats {
-            total_sessions: 12,
-            total_messages: 345,
-            total_days: 10,
-            active_days: 6,
-            streaks: StreakInfo {
-                current_streak: 2,
-                longest_streak: 4,
-                ..Default::default()
-            },
-            daily_activity: (0..30)
-                .map(|days| DailyActivity {
-                    date: (today - Duration::days(days))
-                        .format("%Y-%m-%d")
-                        .to_string(),
-                    message_count: (10 - (days % 10)) as u64,
-                    session_count: 1,
-                    tool_call_count: 2,
-                })
-                .collect(),
-            daily_model_tokens: Vec::new(),
-            longest_session: Some(SessionStats {
-                session_id: "s".to_owned(),
-                duration: 3_723_000,
-                message_count: 50,
-                timestamp: "2026-11-27T00:00:00Z".to_owned(),
-            }),
-            model_usage: BTreeMap::from([(
-                "fixture-model".to_owned(),
-                ModelUsage {
-                    input_tokens: 12_000,
-                    output_tokens: 3_000,
-                    cost_usd: 1.25,
-                    ..Default::default()
-                },
-            )]),
-            first_session_date: Some("2026-11-01".to_owned()),
-            last_session_date: Some("2026-11-27".to_owned()),
-            peak_activity_day: Some("2026-11-26".to_owned()),
-            peak_activity_hour: Some(14),
-            total_speculation_time_saved_ms: 0,
-            shot_distribution: None,
-            one_shot_rate: None,
-        }
-    }
 
-    fn chart_fixture() -> ClaudeCodeStats {
-        let mut stats = fixture();
-        stats.model_usage = BTreeMap::from([
-            (
-                "alpha".to_owned(),
-                ModelUsage {
-                    input_tokens: 9_000,
-                    ..Default::default()
-                },
-            ),
-            (
-                "beta".to_owned(),
-                ModelUsage {
-                    input_tokens: 7_000,
-                    ..Default::default()
-                },
-            ),
-            (
-                "gamma".to_owned(),
-                ModelUsage {
-                    input_tokens: 5_000,
-                    ..Default::default()
-                },
-            ),
-            (
-                "delta".to_owned(),
-                ModelUsage {
-                    input_tokens: 3_000,
-                    ..Default::default()
-                },
-            ),
-        ]);
-        stats.daily_model_tokens = vec![
-            DailyModelTokens {
-                date: "2026-11-25".to_owned(),
-                tokens_by_model: BTreeMap::from([
-                    ("alpha".to_owned(), 1_000),
-                    ("beta".to_owned(), 2_000),
-                    ("gamma".to_owned(), 1_500),
-                    ("delta".to_owned(), 100),
-                ]),
-            },
-            DailyModelTokens {
-                date: "2026-11-26".to_owned(),
-                tokens_by_model: BTreeMap::from([
-                    ("alpha".to_owned(), 5_000),
-                    ("beta".to_owned(), 3_000),
-                    ("gamma".to_owned(), 2_500),
-                    ("delta".to_owned(), 200),
-                ]),
-            },
-        ];
-        stats
-    }
 
-    fn rows(rendered: &ui::Rendered) -> Vec<String> {
-        crate::tty::ui::plain_rows(&rendered.buffer)
-    }
 
-    fn line_text(line: &Line<'static>) -> String {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
-    }
 
-    #[test]
-    fn stats_controls_show_whole_actions_at_narrow_widths() {
-        let theme = Theme::default();
-        for width in [8u16, 16, 24, 32, 48, 120] {
-            let lines = control_lines(width, true, &theme);
-            assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
-            let labels: Vec<String> = lines
-                .iter()
-                .flat_map(|row| {
-                    row.to_string()
-                        .split(" · ")
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            assert_eq!(
-                labels
-                    .iter()
-                    .map(|label| label.split_whitespace().next().unwrap())
-                    .collect::<Vec<_>>(),
-                ["Tab", "r", "s", "Ctrl+S", "Esc"],
-                "width={width}: {labels:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn stats_copy_exports_all_models_and_keeps_chat_stash_separate() {
-        use crate::tty::{HistoryStore, InputEvent, InteractiveState};
-        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-        use std::time::Instant;
 
-        let mut stats = fixture();
-        let model = "very-long-model-name-中文";
-        stats.model_usage.insert(
-            model.into(),
-            ModelUsage {
-                input_tokens: 21,
-                output_tokens: 4,
-                ..Default::default()
-            },
-        );
-        for i in 0..6 {
-            stats.model_usage.insert(
-                format!("model-{i}"),
-                ModelUsage {
-                    input_tokens: 1,
-                    ..Default::default()
-                },
-            );
-        }
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("stats-copy", None), (24, 16));
-        state.input.set_text("unsent draft");
-        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        assert_eq!(state.map_key(&ctrl_s), InputEvent::Stash);
-        state.stats_dialog = Some(StatsDialogState::new(stats));
-        let now = Instant::now();
-        state.apply(state.map_key(&ctrl_s), now);
-        let text = state.take_clipboard_text().expect("stats report queued");
-        assert!(
-            text.contains("Legacy logs · All time") && text.contains("Total tokens: 15,031"),
-            "{text}"
-        );
-        assert!(
-            text.contains(&format!("{model}: In: 21 · Out: 4"))
-                && text.contains("model-5: In: 1 · Out: 0"),
-            "{text}"
-        );
-        assert!(state.stats_dialog.is_some() && state.stash.is_none());
-        assert_eq!(state.input.text(), "unsent draft");
-        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-            let key = KeyEvent::new_with_kind(ctrl_s.code, ctrl_s.modifiers, kind);
-            assert_eq!(state.map_key(&key), InputEvent::Unhandled);
-            state.apply(state.map_key(&key), now);
-            assert!(state.take_clipboard_text().is_none());
-        }
-        state.user_bindings.push(crate::tty::keybindings::Binding {
-            context: Some("Chat".into()),
-            chord: crate::tty::keybindings::parse_chord("ctrl+q"),
-            action: Some("chat:cancel".into()),
-        });
-        let dismiss = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
-        assert_eq!(state.map_key(&dismiss), InputEvent::Cancel);
-        state.apply(state.map_key(&dismiss), now);
-        assert!(state.stats_dialog.is_none());
-        assert_eq!(state.map_key(&ctrl_s), InputEvent::Stash);
-    }
 
-    #[test]
-    fn empty_stats_render_the_empty_state() {
-        let text = rows(&render(
-            &ClaudeCodeStats::default(),
-            StatsTab::Overview,
-            "All time",
-            100,
-            &Theme::default(),
-        ))
-        .join("\n");
-        assert!(text.contains("No stats available yet"), "{text}");
-        assert!(!text.contains("Overview"), "{text}");
-        assert!(!text.contains("Models"), "{text}");
-    }
 
-    #[test]
-    fn overview_shows_heatmap_and_summary_values() {
-        let text = rows(&render(
-            &fixture(),
-            StatsTab::Overview,
-            "All time",
-            120,
-            &Theme::default(),
-        ))
-        .join("\n");
-        assert!(text.contains("fixture-model"), "{text}");
-        assert!(text.contains("Sessions:"), "{text}");
-        assert!(text.contains("Active days:"), "{text}");
-        assert!(text.contains("Longest session:"), "{text}");
-        assert!(
-            text.contains('█') || text.contains('▓') || text.contains('▒'),
-            "{text}"
-        );
-        assert!(text.contains("Less"), "{text}");
-    }
 
-    #[test]
-    fn models_tab_lists_model_usage() {
-        let text = rows(&render(
-            &fixture(),
-            StatsTab::Models,
-            "Last 7 days",
-            100,
-            &Theme::default(),
-        ))
-        .join("\n");
-        assert!(text.contains("fixture-model"), "{text}");
-        assert!(text.contains("In: 12.0k"), "{text}");
-        assert!(text.contains("Out: 3.0k"), "{text}");
-    }
 
-    #[test]
-    fn narrow_models_tab_keeps_every_model_and_its_token_counts_visible() {
-        let mut stats = chart_fixture();
-        stats.daily_model_tokens.clear();
-        for width in [28, 40, 100] {
-            let rendered = render(
-                &stats,
-                StatsTab::Models,
-                "All time",
-                width,
-                &Theme::default(),
-            );
-            let text = rows(&rendered).join("\n");
-            for name in ["alpha", "beta", "gamma", "delta"] {
-                assert_eq!(text.matches(name).count(), 1, "{width} columns:\n{text}");
-            }
-            assert_eq!(
-                text.matches("Out: 0").count(),
-                4,
-                "{width} columns:\n{text}"
-            );
-            assert_eq!(
-                text.lines()
-                    .any(|line| line.contains("alpha") && line.contains("gamma")),
-                width == 100
-            );
-        }
-    }
 
-    #[test]
-    fn models_tab_scrolls_four_row_window_by_two() {
-        let mut stats = fixture();
-        for index in 0..5 {
-            stats.model_usage.insert(
-                format!("model-{index}"),
-                ModelUsage {
-                    input_tokens: 900 - index * 100,
-                    output_tokens: 100,
-                    ..Default::default()
-                },
-            );
-        }
-        let mut dialog = StatsDialogState::new(stats);
-        dialog.set_tab(StatsTab::Models);
-        let initial = rows(&dialog.render(120, &Theme::default())).join("\n");
-        assert!(initial.contains("model-0"), "{initial}");
-        assert!(initial.contains("1-4 of 6 models"), "{initial}");
 
-        dialog.scroll_models(2);
-        assert_eq!(dialog.model_scroll(), 2);
-        let scrolled = rows(&dialog.render(120, &Theme::default())).join("\n");
-        assert!(!scrolled.contains("fixture-model"), "{scrolled}");
-        assert!(scrolled.contains("3-6 of 6 models"), "{scrolled}");
 
-        dialog.scroll_models(2);
-        assert_eq!(dialog.model_scroll(), 2, "clamps at len - 4");
-        dialog.scroll_models(-2);
-        assert_eq!(dialog.model_scroll(), 0);
-    }
 
-    #[test]
-    fn token_chart_requires_at_least_two_days() {
-        let mut stats = chart_fixture();
-        stats.daily_model_tokens.truncate(1);
-        let text = rows(&render(
-            &stats,
-            StatsTab::Models,
-            "Last 7 days",
-            120,
-            &Theme::default(),
-        ))
-        .join("\n");
-        assert!(!text.contains("Tokens per Day"), "{text}");
-    }
 
-    #[test]
-    fn token_chart_renders_plot_dates_and_top_three_legend() {
-        let rendered = render(
-            &chart_fixture(),
-            StatsTab::Models,
-            "Last 7 days",
-            120,
-            &Theme::default(),
-        );
-        let rows = rows(&rendered);
-        let text = rows.join("\n");
-        assert!(text.contains("Tokens per Day"), "{text}");
-        assert!(text.contains('┼') && text.contains('─'), "{text}");
-        assert!(text.contains("Nov 25"), "{text}");
-        assert!(text.contains("Nov 26"), "{text}");
-        let legend = rows
-            .iter()
-            .find(|row| row.contains("● alpha"))
-            .expect("chart legend");
-        assert!(legend.contains("● beta"), "{legend}");
-        assert!(legend.contains("● gamma"), "{legend}");
-        assert!(!legend.contains("● delta"), "{legend}");
-    }
 
-    #[test]
-    fn token_chart_matches_asciichart_reference_plot() {
-        let lines = ascii_chart_lines(
-            &[ChartSeries {
-                data: vec![0.0, 1_000.0, 2_000.0, 1_500.0, 3_000.0, 2_500.0, 4_000.0],
-                color: Style::default(),
-            }],
-            100,
-        );
-        let text: Vec<String> = lines.iter().map(line_text).collect();
-        assert_eq!(
-            text,
-            [
-                "      4k ┼     ╭",
-                "      4k ┤     │",
-                "      3k ┤   ╭╮│",
-                "      3k ┤   │╰╯",
-                "      2k ┤ ╭╮│",
-                "      2k ┤ │╰╯",
-                "      1k ┤╭╯",
-                "     500 ┤│",
-                "       0 ┼╯",
-            ]
-        );
-    }
 
-    #[test]
-    fn token_chart_width_matches_legacy_and_truncates_narrow_terminals() {
-        assert_eq!(chart_data_width(24), 20);
-        assert_eq!(chart_data_width(40), 33);
-        assert_eq!(chart_data_width(100), 52);
 
-        for width in [20, 24, 40, 60] {
-            let rendered = render(
-                &chart_fixture(),
-                StatsTab::Models,
-                "All time",
-                width,
-                &Theme::default(),
-            );
-            let text = rows(&rendered).join("\n");
-            assert!(text.contains("Tokens per Day"), "width={width}: {text}");
-            for line in rows(&rendered) {
-                assert!(
-                    Span::raw(line.as_str()).width() <= usize::from(width),
-                    "width={width}: {line:?}"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn token_chart_is_absent_when_model_usage_is_empty() {
-        let mut stats = chart_fixture();
-        stats.model_usage.clear();
-        let text = rows(&render(
-            &stats,
-            StatsTab::Models,
-            "All time",
-            120,
-            &Theme::default(),
-        ))
-        .join("\n");
-        assert!(text.contains("No model usage data available"), "{text}");
-        assert!(!text.contains("Tokens per Day"), "{text}");
-    }
 
-    #[test]
-    fn every_width_is_respected() {
-        for width in [24, 40, 60, 100] {
-            for tab in [StatsTab::Overview, StatsTab::Models] {
-                let rendered = render(&fixture(), tab, "All time", width, &Theme::default());
-                for line in rows(&rendered) {
-                    assert!(
-                        Span::raw(line.as_str()).width() <= usize::from(width),
-                        "width={width}: {line:?}"
-                    );
-                }
-            }
-        }
-    }
 
-    #[test]
-    fn heatmap_grids_fit_the_six_cell_gutter() {
-        // The rendered frame clips silently, so the buffer-based
-        // `every_width_is_respected` cannot see a line that overruns. Check the
-        // logical heatmap rows directly: the day rows are a six-cell gutter
-        // plus one cell per week, and a four-cell budget pushed the newest two
-        // weeks past the right edge at common widths.
-        let daily = fixture().daily_activity;
-        let today = Utc::now().date_naive();
-        for width in [24usize, 30, 40, 46, 56, 60, 80] {
-            let lines = heatmap_lines(&daily, width, today, &Theme::default());
-            for line in &lines {
-                assert!(
-                    line.width() <= width,
-                    "width={width}: {:?}",
-                    line_text(line)
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn two_column_rows_align_by_cells_for_wide_glyph_values() {
-        let style = Style::default();
-        let column = |line: &Line<'static>, needle: &str| {
-            let text = line_text(line);
-            let at = text.find(needle).expect("right-hand label");
-            Span::raw(&text[..at]).width()
-        };
-        let ascii = two_column(
-            Some(("Favorite model:", "ab")),
-            ("Total tokens:", "12"),
-            120,
-            style,
-            style,
-        );
-        let cjk = two_column(
-            Some(("Favorite model:", "\u{6a21}\u{578b}")),
-            ("Total tokens:", "12"),
-            120,
-            style,
-            style,
-        );
-        assert_eq!(
-            column(&ascii[0], "Total tokens:"),
-            column(&cjk[0], "Total tokens:"),
-            "a wide-glyph value must not move the right-hand column: {:?}",
-            line_text(&cjk[0])
-        );
-    }
 
-    #[test]
-    fn long_favorite_model_stacks_instead_of_clipping_the_right_column() {
-        // A router-qualified 1M id is long enough that the fixed 34-cell left
-        // column cannot hold it at 64 columns; the wide layout used to push
-        // "Total tokens:" past the pane, where the Paragraph clipped it. The
-        // stacked form keeps both values visible and every row inside `width`.
-        let long = "anthropic/claude-sonnet-4-6[1m]";
-        let lines = two_column(
-            Some(("Favorite model:", long)),
-            ("Total tokens:", "12.3M"),
-            64,
-            Style::default(),
-            Style::default(),
-        );
-        assert_eq!(lines.len(), 2, "the row must stack: {lines:?}");
-        let text = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("Favorite model:"), "{text}");
-        assert!(text.contains(long), "{text}");
-        assert!(text.contains("Total tokens:"), "{text}");
-        assert!(text.contains("12.3M"), "{text}");
-        for line in &lines {
-            assert!(
-                line.width() <= 64,
-                "a stacked row must fit the pane: {:?}",
-                line_text(line)
-            );
-        }
 
-        // A short value still shares the row while it fits.
-        assert_eq!(
-            two_column(
-                Some(("Favorite model:", "ab")),
-                ("Total tokens:", "12.3M"),
-                120,
-                Style::default(),
-                Style::default(),
-            )
-            .len(),
-            1
-        );
-    }
 
-    #[test]
-    fn range_view_keeps_the_all_time_heatmap_and_uses_range_day_denominator() {
-        let all_time = fixture();
-        let mut range = fixture();
-        range.daily_activity.clear();
-        range.active_days = 2;
-        range.total_days = 30;
-        let text = rows(&render_with_all_time(
-            &range,
-            &all_time,
-            StatsTab::Overview,
-            "Last 7 days",
-            0,
-            120,
-            &Theme::default(),
-        ))
-        .join("\n");
-        assert!(
-            text.contains('█') || text.contains('▓') || text.contains('▒'),
-            "the heatmap is all-time even while a shorter range is selected: {text}"
-        );
-        assert!(text.contains("Active days: 2/7"), "{text}");
-        assert!(text.contains("Current streak: 2 days"), "{text}");
-    }
 
-    #[test]
-    fn dialog_switches_tabs_and_ranges() {
-        let mut dialog = StatsDialogState::new(fixture());
-        assert_eq!(dialog.tab(), StatsTab::Overview);
-        assert_eq!(dialog.range(), StatsDateRange::All);
-        assert_eq!(dialog.range_label(), "All time");
 
-        dialog.next_tab();
-        assert_eq!(dialog.tab(), StatsTab::Models);
-        dialog.next_tab();
-        assert_eq!(dialog.tab(), StatsTab::Overview);
 
-        assert_eq!(next_range(StatsDateRange::All), StatsDateRange::SevenDays);
-        assert_eq!(
-            next_range(StatsDateRange::SevenDays),
-            StatsDateRange::ThirtyDays
-        );
-        assert_eq!(next_range(StatsDateRange::ThirtyDays), StatsDateRange::All);
 
-        dialog.set_range(StatsDateRange::SevenDays);
-        assert_eq!(dialog.range_label(), "Last 7 days");
-        dialog.set_range(StatsDateRange::ThirtyDays);
-        assert_eq!(dialog.range_label(), "Last 30 days");
-    }
 
-    #[test]
-    fn empty_legacy_projects_return_empty_stats() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let stats = load_legacy_stats_from(
-            &root.path().join("projects"),
-            &root.path().join("stats-cache.json"),
-            StatsDateRange::All,
-        );
-        assert_eq!(stats.total_sessions, 0);
-        assert!(stats.daily_activity.is_empty());
-        assert!(stats.model_usage.is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

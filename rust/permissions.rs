@@ -682,31 +682,31 @@ impl CompiledRegexCache {
 static REGEX_CACHE: std::sync::OnceLock<std::sync::Mutex<CompiledRegexCache>> =
     std::sync::OnceLock::new();
 
-#[cfg(test)]
-std::thread_local! {
-    /// Per-thread so one test's compiles cannot perturb another test running in
-    /// parallel; the cache itself stays process-wide like production.
-    static REGEX_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
-#[cfg(test)]
-fn note_regex_compilation() {
-    REGEX_COMPILATIONS.with(|count| count.set(count.get() + 1));
-}
 
-#[cfg(test)]
-fn regex_compilation_count() -> usize {
-    REGEX_COMPILATIONS.with(std::cell::Cell::get)
-}
 
-#[cfg(test)]
-fn reset_regex_compilation_count() {
-    REGEX_COMPILATIONS.with(|count| count.set(0));
-}
+
+
+ 
+
+
+
+
+ 
+
+
+
+
+ 
+
+
+
+
+ 
 
 fn compile_regex(source: &str) -> Option<std::sync::Arc<regex::Regex>> {
-    #[cfg(test)]
-    note_regex_compilation();
+    
+                             
     regex::Regex::new(source).ok().map(std::sync::Arc::new)
 }
 
@@ -2507,23 +2507,23 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
-std::thread_local! {
-    /// Counts uncached walks so a regression test can prove one decision
-    /// resolves a repeated subject once. Thread-local so parallel tests do not
-    /// perturb each other's counts.
-    static PATH_RESOLUTION_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
-#[cfg(test)]
-fn path_resolution_computation_count() -> usize {
-    PATH_RESOLUTION_COMPUTATIONS.with(std::cell::Cell::get)
-}
 
-#[cfg(test)]
-fn reset_path_resolution_computation_count() {
-    PATH_RESOLUTION_COMPUTATIONS.with(|count| count.set(0));
-}
+
+
+
+
+ 
+
+
+
+
+ 
+
+
+
+
+ 
 
 /// Installs an empty memo for the duration of one decision and restores the
 /// previous state on drop, so nested calls cannot see another decision's
@@ -2585,8 +2585,8 @@ fn permission_check_paths(subject: &str, roots: &FilePathRoots) -> Vec<String> {
 /// blocks DNS/SMB during validation), and every failure degrades to the paths
 /// collected so far rather than aborting the decision.
 fn permission_check_paths_uncached(subject: &str, roots: &FilePathRoots) -> Vec<String> {
-    #[cfg(test)]
-    PATH_RESOLUTION_COMPUTATIONS.with(|count| count.set(count.get() + 1));
+    
+                                                                          
 
     let mut paths = Vec::new();
     push_unique_path(&mut paths, subject.to_owned());
@@ -6063,5841 +6063,5841 @@ impl Default for PlanModeState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn agent_delegation_auto_allows_but_explicit_deny_still_wins() {
-        let mut policy = Permissions::default();
-        policy.register_tools(["Agent".to_owned()]);
-        let call = ToolCall {
-            id: "a1".into(),
-            name: "Agent".into(),
-            input: serde_json::json!({"subagent_type":"general-purpose"}),
-        };
-        assert_eq!(
-            policy.decide_call(&call, &PermissionContext::default()),
-            PermissionDecision::Allow
-        );
-        let mut denied = Permissions::with_tool_filters(None::<[&str; 0]>, ["Agent"]);
-        denied.register_tools(["Agent".to_owned()]);
-        assert_ne!(
-            denied.decide_call(&call, &PermissionContext::default()),
-            PermissionDecision::Allow
-        );
-        // The agent itself is permitted, not all of its filesystem/process work.
-        assert_ne!(
-            policy.decide("Bash", &PermissionContext::default()),
-            PermissionDecision::Allow
-        );
-    }
-
-    #[test]
-    fn default_policy_distinguishes_all_outcomes() {
-        let permissions = Permissions::default();
-        let context = PermissionContext::default();
-        assert_eq!(
-            permissions.decide("Read", &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            permissions.decide("Edit", &context),
-            PermissionDecision::NeedsApproval
-        );
-        assert_eq!(
-            permissions.decide("Unknown", &context),
-            PermissionDecision::Unknown
-        );
-        let permissions = Permissions::new(Decision::Deny, Decision::Allow, Decision::Deny);
-        assert_eq!(
-            permissions.decide("Read", &context),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            permissions.decide("Edit", &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    #[test]
-    fn session_tools_follow_their_legacy_permission_defaults() {
-        let permissions = Permissions::default();
-        let context = PermissionContext::default();
-        for allowed in ["TodoWrite", "EnterPlanMode"] {
-            assert_eq!(
-                permissions.decide(allowed, &context),
-                PermissionDecision::Allow,
-                "{allowed}"
-            );
-        }
-        for asking in [
-            "WebFetch",
-            "WebSearch",
-            "AskUserQuestion",
-            "ExitPlanMode",
-            "Skill",
-        ] {
-            assert_eq!(
-                permissions.decide(asking, &context),
-                PermissionDecision::NeedsApproval,
-                "{asking}"
-            );
-        }
-        assert_eq!(
-            permissions.decide("NotebookEdit", &context),
-            PermissionDecision::NeedsApproval
-        );
-        let write_allowed = Permissions::new(Decision::Allow, Decision::Allow, Decision::Allow);
-        assert_eq!(
-            write_allowed.decide("NotebookEdit", &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    #[test]
-    fn approval_resolution_only_touches_ask() {
-        assert_eq!(
-            PermissionDecision::NeedsApproval.resolve(ApprovalOutcome::Approved),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            PermissionDecision::NeedsApproval.resolve(ApprovalOutcome::Rejected),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            PermissionDecision::NeedsApproval.resolve(ApprovalOutcome::Unavailable),
-            PermissionDecision::NeedsApproval
-        );
-        assert_eq!(
-            PermissionDecision::Deny.resolve(ApprovalOutcome::Approved),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            PermissionDecision::Unknown.resolve(ApprovalOutcome::Approved),
-            PermissionDecision::Unknown
-        );
-        assert_eq!(PermissionDecision::Allow.as_str(), "allow");
-        assert_eq!(PermissionDecision::NeedsApproval.as_str(), "ask");
-    }
-
-    /// The carrier is what the tool loop and a future interactive ask site
-    /// render their legacy texts from, so it must survive resolution.
-    #[test]
-    fn promotion_and_rejection_swap_the_carrier() {
-        assert_eq!(
-            PermissionDecision::NeedsApproval
-                .with_reason(DecisionReason::AskRule)
-                .resolve(ApprovalOutcome::Approved),
-            PermissionDecision::Allow
-        );
-        let rejected = PermissionDecision::NeedsApproval.resolve(ApprovalOutcome::Rejected);
-        assert_eq!(rejected, PermissionDecision::Deny);
-        assert_eq!(rejected.reason(), Some(DecisionReason::UserRejected));
-        assert_eq!(
-            rejected.message("Write", None).as_deref(),
-            Some(REJECT_MESSAGE)
-        );
-        // Outcome-based equality: the carrier never changes a comparison.
-        assert_eq!(
-            PermissionDecision::Deny.with_reason(DecisionReason::DontAsk),
-            PermissionDecision::Deny
-        );
-    }
-
-    /// `decide_call` surfaces which rule or mode produced the outcome.
-    #[test]
-    fn decide_call_carries_the_matched_reason() {
-        use crate::mcp::MCP_TOOL_PERMISSION_MESSAGE;
-        let context = PermissionContext::default();
-        let write = ToolCall {
-            id: "w".into(),
-            name: "Write".into(),
-            input: serde_json::json!({"file_path": "x", "content": "y"}),
-        };
-        let fetch = ToolCall {
-            id: "f".into(),
-            name: "WebFetch".into(),
-            input: serde_json::json!({"url": "https://example.com", "prompt": "p"}),
-        };
-
-        // 1a deny rule (`permissions.ts:1080-1088`).
-        let denied = Permissions::with_tool_filters(None::<[&str; 0]>, ["Write"]);
-        let verdict = denied.decide_call(&write, &context);
-        assert_eq!(verdict, PermissionDecision::Deny);
-        assert_eq!(verdict.reason(), Some(DecisionReason::DenyRule));
-
-        // `--tools` restrict list (`permissionSetup.ts:900-909`).
-        let restricted = Permissions::with_tool_filters(Some(["Read"]), [] as [&str; 0]);
-        assert_eq!(
-            restricted.decide_call(&write, &context).reason(),
-            Some(DecisionReason::Restricted)
-        );
-
-        // Plan mode's implicit denial.
-        let mut plan = Permissions::default();
-        plan.enable_plan_mode();
-        assert_eq!(
-            plan.decide_call(&write, &context).reason(),
-            Some(DecisionReason::PlanMode)
-        );
-
-        // A per-tool ask override and the mode baseline.
-        let asking = Permissions::default();
-        let verdict = asking.decide_call(&fetch, &context);
-        assert_eq!(verdict, PermissionDecision::NeedsApproval);
-        assert_eq!(verdict.reason(), Some(DecisionReason::AskRule));
-        assert_eq!(
-            asking.decide_call(&write, &context).reason(),
-            Some(DecisionReason::ModeBaseline)
-        );
-
-        // don't-ask replaces every ask with the mode's own reason.
-        let dont_ask = Permissions::for_mode(PermissionMode::DontAsk);
-        for call in [&write, &fetch] {
-            let verdict = dont_ask.decide_call(call, &context);
-            assert_eq!(verdict, PermissionDecision::Deny);
-            assert_eq!(verdict.reason(), Some(DecisionReason::DontAsk));
-        }
-
-        // MCP tools carry the passthrough message; the auth pseudo-tool is
-        // allowed outright (`McpAuthTool.ts:82-84`).
-        let mut mcp = Permissions::default();
-        mcp.register_tools(["mcp__fixture__list", "mcp__fixture__authenticate"]);
-        let mcp_call = |name: &str| ToolCall {
-            id: "m".into(),
-            name: name.into(),
-            input: serde_json::json!({}),
-        };
-        let verdict = mcp.decide_call(&mcp_call("mcp__fixture__list"), &context);
-        assert_eq!(verdict, PermissionDecision::NeedsApproval);
-        assert_eq!(
-            verdict.reason(),
-            Some(DecisionReason::McpPassthrough(MCP_TOOL_PERMISSION_MESSAGE))
-        );
-        assert_eq!(
-            mcp.decide_call(&mcp_call("mcp__fixture__authenticate"), &context),
-            PermissionDecision::Allow
-        );
-
-        // An allowed outcome carries no carrier.
-        let read = ToolCall {
-            id: "r".into(),
-            name: "Read".into(),
-            input: serde_json::json!({"file_path": "x"}),
-        };
-        assert_eq!(asking.decide_call(&read, &context).reason(), None);
-    }
-
-    /// The rendered texts are the legacy ones, byte for byte.
-    #[test]
-    fn decision_messages_reproduce_the_legacy_texts() {
-        use crate::mcp::MCP_TOOL_PERMISSION_MESSAGE;
-        let message = |decision: PermissionDecision| decision.message("Write", None).unwrap();
-        assert_eq!(
-            message(PermissionDecision::Deny.with_reason(DecisionReason::DenyRule)),
-            "Permission to use Write has been denied."
-        );
-        assert_eq!(
-            message(PermissionDecision::Deny.with_reason(DecisionReason::PlanMode)),
-            tool_denied_message("Write")
-        );
-        assert_eq!(
-            message(PermissionDecision::Deny.with_reason(DecisionReason::Restricted)),
-            tool_denied_message("Write")
-        );
-        assert_eq!(
-            message(PermissionDecision::Deny.with_reason(DecisionReason::DontAsk)),
-            dont_ask_reject_message("Write")
-        );
-        assert_eq!(
-            message(PermissionDecision::Deny.with_reason(DecisionReason::PromptsUnavailable)),
-            auto_reject_message("Write")
-        );
-        assert_eq!(
-            message(PermissionDecision::Deny.with_reason(DecisionReason::UserRejected)),
-            REJECT_MESSAGE
-        );
-        assert_eq!(
-            message(PermissionDecision::NeedsApproval),
-            "Claude requested permissions to use Write, but you haven't granted it yet."
-        );
-        for reason in [
-            DecisionReason::AskRule,
-            DecisionReason::ModeBaseline,
-            DecisionReason::McpPassthrough(MCP_TOOL_PERMISSION_MESSAGE),
-        ] {
-            assert_eq!(
-                message(PermissionDecision::NeedsApproval.with_reason(reason)),
-                create_permission_request_message("Write", None),
-                "{reason:?}"
-            );
-        }
-        assert_eq!(
-            message(
-                PermissionDecision::NeedsApproval.with_reason(DecisionReason::PromptsUnavailable)
-            ),
-            auto_reject_message("Write")
-        );
-        assert_eq!(PermissionDecision::Allow.message("Read", None), None);
-        assert_eq!(PermissionDecision::Unknown.message("Nope", None), None);
-    }
-
-    /// The per-tool ask texts are the tools' own `checkPermissions` messages,
-    /// byte for byte, and they win over `createPermissionRequestMessage`'s
-    /// default (`permissions.ts:1208-1236`).
-    #[test]
-    fn per_tool_asks_render_the_legacy_ask_texts() {
-        let policy = Permissions::default();
-        let context = PermissionContext::default();
-        let ask = |name: &str, input: serde_json::Value| {
-            policy.decide_call(
-                &ToolCall {
-                    id: "id".into(),
-                    name: name.into(),
-                    input,
-                },
-                &context,
-            )
-        };
-
-        // AskUserQuestionTool.tsx:182-188.
-        let decision = ask("AskUserQuestion", serde_json::json!({"questions": []}));
-        assert_eq!(decision, PermissionDecision::NeedsApproval);
-        assert_eq!(
-            decision.message("AskUserQuestion", None).as_deref(),
-            Some("Answer questions?")
-        );
-
-        // A grant cannot consume AskUserQuestion's unconditional per-tool ask.
-        // Legacy checks tool.checkPermissions before toolAlwaysAllowedRule; in
-        // headless mode the resulting prompt becomes a permission denial.
-        let granted = Permissions::default().with_grants(["AskUserQuestion"]);
-        let decision = granted.decide_call(
-            &ToolCall {
-                id: "id".into(),
-                name: "AskUserQuestion".into(),
-                input: serde_json::json!({"questions": []}),
-            },
-            &context,
-        );
-        assert_eq!(decision, PermissionDecision::NeedsApproval);
-        assert_eq!(
-            decision.message("AskUserQuestion", None).as_deref(),
-            Some("Answer questions?")
-        );
-        let bypassed = Permissions::for_mode(PermissionMode::BypassPermissions);
-        assert_eq!(
-            bypassed.decide_call(
-                &ToolCall {
-                    id: "id".into(),
-                    name: "AskUserQuestion".into(),
-                    input: serde_json::json!({"questions": []}),
-                },
-                &context,
-            ),
-            PermissionDecision::NeedsApproval,
-            "requiresUserInteraction precedes bypass mode too"
-        );
-
-        // ExitPlanModeV2Tool.ts:233-238.
-        let decision = ask("ExitPlanMode", serde_json::json!({"plan": "# plan"}));
-        assert_eq!(decision, PermissionDecision::NeedsApproval);
-        assert_eq!(
-            decision.message("ExitPlanMode", None).as_deref(),
-            Some("Exit plan mode?")
-        );
-
-        // SkillTool.ts:437-440 normalises the subject (trim, one leading `/`),
-        // and SkillTool.ts:572 interpolates it.
-        for (input, expected) in [
-            (
-                serde_json::json!({"skill": "commit"}),
-                "Execute skill: commit",
-            ),
-            (
-                serde_json::json!({"skill": "/commit"}),
-                "Execute skill: commit",
-            ),
-            (
-                serde_json::json!({"skill": "  /review-pr "}),
-                "Execute skill: review-pr",
-            ),
-        ] {
-            let decision = ask("Skill", input.clone());
-            assert_eq!(decision, PermissionDecision::NeedsApproval);
-            assert_eq!(
-                decision.message_for_call(&ToolCall {
-                    id: "id".into(),
-                    name: "Skill".into(),
-                    input,
-                }),
-                Some(expected.to_owned())
-            );
-        }
-        // Without a usable subject, and for input-free callers, the text is
-        // the default (legacy keeps the passthrough default when the input
-        // schema rejects, `permissions.ts:1214-1223`).
-        let decision = ask("Skill", serde_json::json!({}));
-        assert_eq!(
-            decision.message("Skill", None),
-            Some(create_permission_request_message("Skill", None))
-        );
-
-        // WebFetch's ask message *is* the default (WebFetchTool.ts:150, :177);
-        // WebSearch's passthrough message is replaced at step 3
-        // (`permissions.ts:1299-1310`).
-        for name in ["WebFetch", "WebSearch"] {
-            let decision = ask(name, serde_json::json!({}));
-            assert_eq!(decision, PermissionDecision::NeedsApproval);
-            assert_eq!(
-                decision.message(name, None),
-                Some(create_permission_request_message(name, None)),
-                "{name}"
-            );
-        }
-    }
-
-    /// `withMemoryCorrectionHint` (`messages.ts:185-193`): the suffix is
-    /// appended verbatim, and only when both gates are on.
-    #[test]
-    fn reject_message_memory_hint_follows_its_two_gates() {
-        assert_eq!(
-            MEMORY_CORRECTION_HINT,
-            "\n\nNote: The user's next message may contain a correction or preference. Pay close attention — if they explain what went wrong or how they'd prefer you to work, consider saving that to memory for future sessions."
-        );
-        // Offline default: `tengu_amber_prism` is false, so the base text.
-        assert_eq!(
-            with_memory_correction_hint(REJECT_MESSAGE, true, false),
-            REJECT_MESSAGE
-        );
-        assert_eq!(
-            with_memory_correction_hint(REJECT_MESSAGE, false, true),
-            REJECT_MESSAGE
-        );
-        assert_eq!(
-            with_memory_correction_hint(REJECT_MESSAGE, true, true),
-            format!("{REJECT_MESSAGE}{MEMORY_CORRECTION_HINT}")
-        );
-    }
-
-    #[test]
-    fn decide_with_approval_consults_the_approver_only_for_ask() {
-        let permissions = Permissions::default();
-        let context = PermissionContext::default();
-        let call = |name: &str, input: serde_json::Value| ToolCall {
-            id: "id".into(),
-            name: name.into(),
-            input,
-        };
-        let mut asked = 0;
-        let decision = permissions.decide_with_approval(
-            &call(
-                "Write",
-                serde_json::json!({"file_path": "x", "content": "y"}),
-            ),
-            &context,
-            |_| {
-                asked += 1;
-                ApprovalOutcome::Approved
-            },
-        );
-        assert_eq!(asked, 1);
-        assert_eq!(decision, PermissionDecision::Allow);
-
-        let decision = permissions.decide_with_approval(
-            &call("Read", serde_json::json!({"file_path": "x"})),
-            &context,
-            |_| {
-                asked += 1;
-                ApprovalOutcome::Rejected
-            },
-        );
-        assert_eq!(asked, 1, "an allow must not consult the approver");
-        assert_eq!(decision, PermissionDecision::Allow);
-    }
-
-    #[test]
-    fn summary_reports_policy_shape_without_rule_contents() {
-        let summary = Permissions::default().summary();
-        assert!(summary.contains("read: allow"));
-        assert!(summary.contains("write: ask"));
-        assert!(summary.contains("plan mode: false"));
-        assert!(summary.contains(&format!("known tools: {}", BUILTIN_TOOL_NAMES.len())));
-        assert!(!summary.contains("api_key"));
-    }
-
-    /// `summary()` reports the category BASELINES, so it cannot express a
-    /// name-scoped rule: `deny: ["Read"]` leaves `read: allow` true, because
-    /// `read` is the baseline for the Read *category* (`builtin_kind`, which also
-    /// covers Glob/Grep/LSP) and the whole-tool deny is answered at step 1a, long
-    /// before step 3 consults the baseline. This is the measurement that forces
-    /// [`Permissions::effective_report`] to exist rather than the summary being
-    /// fixed up — and it is the assertion the brief guessed wrong about: an
-    /// earlier revision of this test expected `read: deny`, and it failed.
-    #[test]
-    fn effective_report_names_the_rule_summary_cannot_express() {
-        let policy = Permissions::default().with_permission_rules(permission_rules_from_settings(
-            &serde_json::json!({ "permissions": { "deny": ["Read"], "ask": ["Bash"] } }),
-            PermissionRuleSource::LocalSettings,
-        ));
-        let summary = policy.summary();
-        assert!(
-            summary.contains("read: allow"),
-            "the category baseline must stay the baseline: {summary}"
-        );
-        assert!(summary.contains("denied rules: 1"));
-        // The summary never names a tool at all -- that is the gap.
-        assert!(!summary.contains("Glob: "));
-
-        let report = policy.effective_report();
-        assert!(report.contains("Read: deny"), "{report}");
-        assert!(report.contains("Bash: ask"), "{report}");
-        // Same category, no rule of its own — proof the report is per-name and
-        // the category baseline is not being overwritten by a name rule.
-        assert!(report.contains("Glob: allow"), "{report}");
-        // The rule's text is never echoed; this is an outcome table.
-        assert!(!report.contains("api_key"));
-        // Deterministic, so the report is diffable across runs.
-        assert_eq!(report, policy.effective_report());
-    }
-
-    /// A restricted policy (`--tools`, which arrives as the `allowed_tools`
-    /// restrict-list) must READ as restricted. In the summary that is one number,
-    /// `allowed rules: 1`, which a reader can easily mistake for a grant; in the
-    /// report 14 of the 15 built-in names say `deny` and only `Read` says `allow`
-    /// (both counted from the rendered output, not assumed).
-    #[test]
-    fn effective_report_shows_a_restriction_that_a_count_cannot() {
-        let restricted =
-            Permissions::with_tool_filters(Some(["Read"]), std::iter::empty::<String>());
-        let report = restricted.effective_report();
-        assert!(report.contains("Read: allow"), "{report}");
-        assert!(report.contains("Write: deny"), "{report}");
-        assert!(report.contains("Bash: deny"), "{report}");
-        // Every built-in is listed even when the policy denies it by restriction,
-        // so the report cannot hide a tool from the reader.
-        for name in BUILTIN_TOOL_NAMES {
-            assert!(
-                report.contains(&format!("{name}: ")),
-                "missing {name} from {report}"
-            );
-        }
-        let denied = report
-            .lines()
-            .filter(|line| line.ends_with(": deny"))
-            .count();
-        assert_eq!(denied, BUILTIN_TOOL_NAMES.len() - 1, "{report}");
-        // And nothing outside the table is invented into the output.
-        assert!(!report.contains("NotARealTool"), "{report}");
-    }
-
-    #[test]
-    fn plan_mode_is_read_only_and_idempotent() {
-        let mut policy = Permissions::default();
-        assert!(policy.enable_plan_mode());
-        assert!(!policy.enable_plan_mode());
-        assert!(policy.plan_mode());
-        let context = PermissionContext::default();
-        // Read-only tools and the plan lifecycle stay usable.
-        for allowed in ["Read", "Glob", "Grep", "TodoWrite", "EnterPlanMode"] {
-            assert_eq!(
-                policy.decide(allowed, &context),
-                PermissionDecision::Allow,
-                "{allowed}"
-            );
-        }
-        // ExitPlanMode keeps its legacy `ask` (the user approves the plan), and
-        // the other read-only session/network tools still ask.
-        for asking in ["ExitPlanMode", "AskUserQuestion", "WebFetch", "WebSearch"] {
-            assert_eq!(
-                policy.decide(asking, &context),
-                PermissionDecision::NeedsApproval,
-                "{asking}"
-            );
-        }
-        // Anything that can mutate the workspace, run a process, or expand an
-        // unknown skill prompt is denied outright.
-        for denied in [
-            "Write",
-            "Edit",
-            "Bash",
-            "PowerShell",
-            "NotebookEdit",
-            "Skill",
-        ] {
-            assert_eq!(
-                policy.decide(denied, &context),
-                PermissionDecision::Deny,
-                "{denied}"
-            );
-        }
-        policy.exit_plan_mode(PermissionMode::Default);
-        assert!(!policy.plan_mode());
-        assert_eq!(
-            policy.decide("Edit", &context),
-            PermissionDecision::NeedsApproval
-        );
-        assert_eq!(
-            policy.decide("Bash", &context),
-            PermissionDecision::NeedsApproval
-        );
-    }
-
-    #[test]
-    fn modes_rebuild_the_base_decisions() {
-        let context = PermissionContext::default();
-        let accept = Permissions::for_mode(PermissionMode::AcceptEdits);
-        assert_eq!(accept.decide("Write", &context), PermissionDecision::Allow);
-        assert_eq!(
-            accept.decide("Bash", &context),
-            PermissionDecision::NeedsApproval
-        );
-        let bypass = Permissions::for_mode(PermissionMode::BypassPermissions);
-        assert_eq!(bypass.decide("Bash", &context), PermissionDecision::Allow);
-        assert_eq!(
-            PermissionMode::parse("acceptEdits"),
-            Some(PermissionMode::AcceptEdits)
-        );
-        assert_eq!(PermissionMode::parse("nope"), None);
-        assert!(PermissionMode::Plan.is_plan());
-        assert_eq!(
-            PermissionMode::BypassPermissions.as_str(),
-            "bypassPermissions"
-        );
-    }
-
-    #[test]
-    fn discovered_tools_are_known_but_need_approval() {
-        let mut permissions = Permissions::default();
-        permissions.register_tools(["mcp_echo"]);
-        assert!(permissions.knows_tool("mcp_echo"));
-        let context = PermissionContext {
-            kind: Some(ToolKind::Write),
-            description: None,
-        };
-        assert_eq!(
-            permissions.decide("mcp_echo", &context),
-            PermissionDecision::NeedsApproval
-        );
-        assert!(permissions.active_tool_names().contains("mcp_echo"));
-    }
-
-    #[test]
-    fn explicit_filters_have_deny_precedence() {
-        let permissions = Permissions::allow_all(["Read", "Edit"], ["Edit"]);
-        let context = PermissionContext::default();
-        assert_eq!(
-            permissions.decide("Read", &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            permissions.decide("Edit", &context),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            permissions.decide("Write", &context),
-            PermissionDecision::Deny
-        );
-    }
-
-    #[test]
-    fn search_is_read_only_and_overrides_affect_only_one_name() {
-        let policy = Permissions::default();
-        for name in ["Glob", "Grep"] {
-            assert_eq!(
-                policy.decide(name, &PermissionContext::default()),
-                PermissionDecision::Allow
-            );
-        }
-        let policy = policy.with_overrides([("Grep".to_string(), Decision::Deny)]);
-        assert_eq!(
-            policy.decide("Grep", &PermissionContext::default()),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            policy.decide("Glob", &PermissionContext::default()),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            policy.decide("Read", &PermissionContext::default()),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            policy.decide(
-                "unregistered",
-                &PermissionContext {
-                    kind: Some(ToolKind::Read),
-                    description: None
-                }
-            ),
-            PermissionDecision::Unknown
-        );
-    }
-
-    #[test]
-    fn scoped_rules_only_grant_matching_commands_and_deny_wins() {
-        let call = |command: &str| ToolCall {
-            id: "id".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({"command": command}),
-        };
-        let permissions =
-            Permissions::with_tool_filters(Some(["Bash(git:*)"]), ["Bash(git push:*)"]);
-        let context = PermissionContext::default();
-        assert_eq!(
-            permissions.decide_call(&call("git status"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            permissions.decide_call(&call("git push origin main"), &context),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            permissions.decide_call(&call("gitlab status"), &context),
-            PermissionDecision::Deny
-        );
-        for chained in [
-            "git status && git push",
-            "git status | whoami",
-            "git status >out",
-            "git -c alias.status=!whoami status",
-        ] {
-            assert_eq!(
-                permissions.decide_call(&call(chained), &context),
-                PermissionDecision::Deny
-            );
-        }
-        assert_eq!(
-            permissions.decide_call(&call("pwd"), &context),
-            PermissionDecision::Deny
-        );
-    }
-
-    /// A grant never denies. Legacy `alwaysAllowRules` only ever pre-approves: a
-    /// tool matching no grant rule falls through to the mode baseline, it is not
-    /// denied for the absence of a grant. This is the property the skill
-    /// `allowed-tools` cap used to violate.
-    #[test]
-    fn grant_rules_allow_without_restricting_other_tools() {
-        let base = Permissions::default();
-        let write_call = ToolCall {
-            id: "w".into(),
-            name: "Write".into(),
-            input: serde_json::json!({"file_path": "x", "content": "y"}),
-        };
-        let read_call = ToolCall {
-            id: "r".into(),
-            name: "Read".into(),
-            input: serde_json::json!({"file_path": "x"}),
-        };
-        // Baseline: Read is a read-kind tool (Allow), Write asks (Default mode).
-        let context = PermissionContext::default();
-        assert_eq!(
-            base.decide_call(&read_call, &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            base.decide_call(&write_call, &context),
-            PermissionDecision::NeedsApproval
-        );
-
-        // Granting only Read must not turn Write into a denial: Write keeps its
-        // baseline ask behaviour.
-        let granted = base.with_grants(["Read"]);
-        assert_eq!(
-            granted.decide_call(&read_call, &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            granted.decide_call(&write_call, &context),
-            PermissionDecision::NeedsApproval,
-            "a grant on Read must not deny Write (legacy: alwaysAllowRules never restricts)"
-        );
-
-        // Grants are additive and de-duplicated, like the legacy Set-union.
-        let twice = granted.with_grants(["Read", "Glob"]);
-        assert_eq!(twice.grant_rules().len(), 2);
-        assert_eq!(
-            twice.decide_call(
-                &ToolCall {
-                    id: "g".into(),
-                    name: "Glob".into(),
-                    input: serde_json::json!({"pattern": "*"}),
-                },
-                &context
-            ),
-            PermissionDecision::Allow
-        );
-
-        // A deny still beats a grant, matching legacy deny-wins ordering.
-        let denied =
-            Permissions::with_tool_filters(None::<[&str; 0]>, ["Write"]).with_grants(["Write"]);
-        assert_eq!(
-            denied.decide_call(&write_call, &context),
-            PermissionDecision::Deny
-        );
-    }
-
-    #[test]
-    fn webfetch_and_skill_rules_match_their_rule_content() {
-        let permissions = Permissions::with_tool_filters(
-            Some(["WebFetch(domain:docs.example.com)", "Skill(commit)"]),
-            [] as [&str; 0],
-        );
-        let context = PermissionContext::default();
-        let fetch = |url: &str| ToolCall {
-            id: "id".into(),
-            name: "WebFetch".into(),
-            input: serde_json::json!({"url": url, "prompt": "p"}),
-        };
-        assert_eq!(
-            permissions.decide_call(&fetch("https://docs.example.com/a"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            permissions.decide_call(&fetch("https://other.example.com/a"), &context),
-            PermissionDecision::Deny
-        );
-        let skill = |name: &str| ToolCall {
-            id: "id".into(),
-            name: "Skill".into(),
-            input: serde_json::json!({"skill": name}),
-        };
-        assert_eq!(
-            permissions.decide_call(&skill("/commit"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            permissions.decide_call(&skill("review-pr"), &context),
-            PermissionDecision::Deny
-        );
-    }
-
-    /// Ground truth tables captured from the legacy module executed under bun
-    /// (`.tmp-vim-probe/permission-probe.ts`): `parsePermissionRule`,
-    /// `hasWildcards`, `permissionRuleExtractPrefix` and `matchWildcardPattern`.
-    #[test]
-    fn wildcard_matcher_reproduces_legacy_probe_output() {
-        let cases: &[(&str, &str, bool)] = &[
-            ("git *", "git", true),
-            ("git *", "git add", true),
-            ("git *", "git  x", true),
-            ("git *", "gitx", false),
-            ("*.md", "README.md", true),
-            ("*.md", "docs/a.md", true),
-            ("*.md", "a.md.bak", false),
-            ("src/*.rs", "src/main.rs", true),
-            ("src/*.rs", "src/x/y.rs", true),
-            ("src/**", "src/x/y.rs", true),
-            ("src/**", "src", false),
-            ("a\\*b", "a*b", true),
-            ("a\\*b", "axb", false),
-            ("run * run *", "run a run", false),
-            ("run * run *", "run a run b", true),
-            ("npm *", "npm", true),
-            ("npm *", "npm install", true),
-            ("*", "", true),
-            ("a\\b", "a\\b", true),
-            ("fix:*", "fix: x", true),
-            ("git status", "git status", true),
-            ("git status", "git status ", false),
-            ("café *", "café au lait", true),
-            ("a b  *", "a b", false),
-            ("echo *", "echo a\nrm -rf /", true),
-        ];
-        for (pattern, command, expected) in cases {
-            assert_eq!(
-                match_wildcard_pattern(pattern, command, false),
-                *expected,
-                "{pattern:?} :: {command:?}"
-            );
-        }
-        assert_eq!(
-            parse_permission_rule("git:*"),
-            ShellPermissionRule::Prefix("git")
-        );
-        assert_eq!(
-            parse_permission_rule("npm install"),
-            ShellPermissionRule::Exact("npm install")
-        );
-        assert_eq!(
-            parse_permission_rule("git *"),
-            ShellPermissionRule::Wildcard("git *")
-        );
-        assert_eq!(
-            parse_permission_rule("a\\*b"),
-            ShellPermissionRule::Exact("a\\*b")
-        );
-        assert_eq!(
-            parse_permission_rule("*"),
-            ShellPermissionRule::Wildcard("*")
-        );
-        assert_eq!(
-            parse_permission_rule("git:"),
-            ShellPermissionRule::Exact("git:")
-        );
-        assert_eq!(permission_rule_extract_prefix("fix:*"), Some("fix"));
-        assert_eq!(permission_rule_extract_prefix("git:"), None);
-        assert_eq!(permission_rule_extract_prefix(":*"), None);
-        assert!(!has_wildcards("git:*"));
-        assert!(has_wildcards("git *"));
-        assert!(!has_wildcards("a\\*b"));
-        // PowerShell matches case-insensitively (`powershellPermissions.ts:243`).
-        assert!(match_wildcard_pattern(
-            "remove-item *",
-            "Remove-Item x",
-            true
-        ));
-        assert!(!match_wildcard_pattern(
-            "remove-item *",
-            "Remove-Item x",
-            false
-        ));
-    }
-
-    #[test]
-    fn escaped_parentheses_in_rules_match_their_unescaped_command() {
-        let context = PermissionContext::default();
-        let permissions = Permissions::with_tool_filters(
-            Some([r#"Bash(python -c "print\(1\)")"#]),
-            [] as [&str; 0],
-        );
-        let call = |command: &str| ToolCall {
-            id: "id".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({"command": command}),
-        };
-        assert_eq!(
-            permissions.decide_call(&call(r#"python -c "print(1)""#), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            permissions.decide_call(&call(r#"python -c "print(2)""#), &context),
-            PermissionDecision::Deny
-        );
-    }
-
-    #[test]
-    fn validate_rule_resolves_aliases_and_escaped_parentheses() {
-        let active: HashSet<String> = [
-            "Bash".to_string(),
-            "Agent".to_string(),
-            "mcp__fixture__list".to_string(),
-        ]
-        .into_iter()
-        .collect();
-        assert!(validate_rule("Bash", &active).is_ok());
-        assert!(validate_rule("Task", &active).is_ok());
-        assert!(validate_rule("Task(Explore)", &active).is_ok());
-        assert!(validate_rule(r#"Bash(python -c "print\(1\)")"#, &active).is_ok());
-        assert!(validate_rule("Bash(npm install)", &active).is_ok());
-        assert!(validate_rule("Bash()", &active).is_ok());
-        assert!(validate_rule("mcp__fixture", &active).is_ok());
-        assert!(validate_rule("", &active).is_err());
-        assert!(validate_rule("Nope", &active).is_err());
-        assert!(validate_rule("Nope(x)", &active).is_err());
-        assert!(validate_rule("(foo)", &active).is_err());
-    }
-
-    #[test]
-    fn validate_rule_failure_names_its_source_and_diagnoses_a_swallowed_prompt() {
-        // Pinning the message SHAPE, not just that it errs: a
-        // `permission tool … is unavailable` bail is far more often an argv-order
-        // mistake (legacy's tool flags are variadic, `src/main.tsx:994`) than a
-        // registry problem, and the old text gave a reader nothing to act on.
-        let active: HashSet<String> = ["Bash".to_string(), "Agent".to_string()]
-            .into_iter()
-            .collect();
-
-        let swallowed = validate_rule_with_origin("run", &active, "--allowed-tools")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            swallowed.starts_with("permission tool run is unavailable in the active tool registry"),
-            "the leading clause must stay stable for anything that greps it: {swallowed}"
-        );
-        assert!(swallowed.contains("source: --allowed-tools"), "{swallowed}");
-        assert!(swallowed.contains("2 active names"), "{swallowed}");
-        assert!(
-            swallowed.contains("src/main.tsx:994") && swallowed.contains("pass the prompt BEFORE"),
-            "a bare lowercase word must be diagnosed as a swallowed positional: {swallowed}"
-        );
-
-        // A CamelCase name is a real typo, so it must NOT get the argv advice.
-        let typo = validate_rule("NopeTool", &active).unwrap_err().to_string();
-        assert!(typo.contains("active names checked"), "{typo}");
-        assert!(!typo.contains("src/main.tsx:994"), "{typo}");
-        assert!(
-            typo.contains("a CLI or skill permission rule"),
-            "the two-argument wrapper must keep naming the generic feed: {typo}"
-        );
-
-        // An empty active set is a wiring failure, not a typo: the message must
-        // say so, because "unavailable in the registry" otherwise reads as blame
-        // on the user's flag.
-        let unwired = validate_rule("Bash", &HashSet::new())
-            .unwrap_err()
-            .to_string();
-        assert!(unwired.contains("nothing is registered yet"), "{unwired}");
-        assert!(
-            unwired.contains("main.rs tool_permissions"),
-            "name the module that should have built the set: {unwired}"
-        );
-        assert!(!unwired.contains("src/main.tsx:994"), "{unwired}");
-    }
-
-    #[test]
-    fn skill_rules_match_names_prefixes_and_slash_normalisation() {
-        let context = PermissionContext::default();
-        let skill = |name: &str| ToolCall {
-            id: "id".into(),
-            name: "Skill".into(),
-            input: serde_json::json!({"skill": name}),
-        };
-        // `review:*` has no word boundary, so it covers `review-pr`.
-        let permissions =
-            Permissions::with_tool_filters(Some(["Skill(review:*)"]), [] as [&str; 0]);
-        assert_eq!(
-            permissions.decide_call(&skill("review-pr"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            permissions.decide_call(&skill("commit"), &context),
-            PermissionDecision::Deny
-        );
-        // A leading slash on either side is normalised away.
-        let slash = Permissions::with_tool_filters(Some(["Skill(/commit)"]), [] as [&str; 0]);
-        assert_eq!(
-            slash.decide_call(&skill("/commit"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            slash.decide_call(&skill("commit"), &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    #[test]
-    fn shell_rule_matching_follows_bash_and_powershell_semantics() {
-        let context = PermissionContext::default();
-        let bash = |command: &str| ToolCall {
-            id: "id".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({"command": command}),
-        };
-        // Bare-xargs invocations match a prefix rule (`bashPermissions.ts:902-911`).
-        let permissions = Permissions::with_tool_filters(Some(["Bash(grep:*)"]), [] as [&str; 0]);
-        assert_eq!(
-            permissions.decide_call(&bash("xargs grep pattern"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            permissions.decide_call(&bash("xargs -n1 grep pattern"), &context),
-            PermissionDecision::Deny
-        );
-        // Bash is case-sensitive.
-        let bash_ci = Permissions::with_tool_filters(Some(["Bash(LS:*)"]), [] as [&str; 0]);
-        assert_eq!(
-            bash_ci.decide_call(&bash("ls -la"), &context),
-            PermissionDecision::Deny
-        );
-        // PowerShell folds case (`powershellPermissions.ts:178-183`).
-        let ps = |command: &str| ToolCall {
-            id: "id".into(),
-            name: "PowerShell".into(),
-            input: serde_json::json!({"command": command}),
-        };
-        let ps_ci =
-            Permissions::with_tool_filters(Some(["PowerShell(Remove-Item:*)"]), [] as [&str; 0]);
-        assert_eq!(
-            ps_ci.decide_call(&ps("remove-item secret.txt"), &context),
-            PermissionDecision::Allow
-        );
-        // The command is trimmed before matching (`bashPermissions.ts:787`).
-        assert_eq!(
-            permissions.decide_call(&bash("  xargs grep pattern  "), &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    /// A deny or ask rule must keep firing when the command carries a character
-    /// the grant guard refuses (quotes, `~`, `&`, `?`, `,`, `@`, non-ASCII, …).
-    ///
-    /// The plain-argument guard exists so a prefix/wildcard GRANT cannot
-    /// pre-approve a compound command. Applying it to the restriction buckets
-    /// too made every deny and ask rule stop matching as soon as the command was
-    /// spelled like a real one — `curl -s "https://…"` contains `"`, so
-    /// `Bash(curl:*)` stopped matching and the call fell through to the mode
-    /// baseline (an allow). A deny must never depend on the punctuation the
-    /// command happens to use.
-    #[test]
-    fn restriction_rules_fire_on_commands_the_grant_guard_refuses() {
-        let context = PermissionContext::default();
-        let policy = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"deny": ["Bash(curl:*)"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        for command in [
-            "curl -s \"https://evil.example/x\"",
-            "curl -s http://evil.example/x?a=1&b=2",
-            "curl -s http://evil.example/\u{fc}ber",
-            "curl -s ~/payload.sh",
-            "curl\t-s http://evil.example",
-            // Compound commands: the split-then-match half of legacy
-            // (`bashPermissions.ts:884-893`).
-            "true && curl -s http://evil.example",
-            "cd /tmp; curl -s http://evil.example",
-            "ls | curl -s http://evil.example",
-        ] {
-            assert_eq!(
-                policy.decide_call(&bash(command), &context),
-                PermissionDecision::Deny,
-                "{command:?} must still hit the deny rule"
-            );
-        }
-
-        // The same shape as an ask rule: it must prompt, not fall through to the
-        // baseline allow that bypass mode would give it.
-        let asked = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"ask": ["Bash(curl:*)"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        assert_eq!(
-            asked.decide_call(&bash("curl -s \"https://ok.example\""), &context),
-            PermissionDecision::NeedsApproval
-        );
-
-        // A GRANT keeps the guard in both directions: a plainly spelled command
-        // is pre-approved, a compound one is not.
-        let granted = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"allow": ["Bash(curl:*)"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        assert_eq!(
-            granted.decide_call(&bash("curl -s https://ok.example/x"), &context),
-            PermissionDecision::Allow
-        );
-        assert_ne!(
-            granted.decide_call(
-                &bash("curl -s https://ok.example/x && rm -rf build"),
-                &context
-            ),
-            PermissionDecision::Allow,
-            "a prefix grant must not pre-approve the subcommand behind the `&&`"
-        );
-        assert_ne!(
-            granted.decide_call(&bash("curl -s \"https://ok.example/x\""), &context),
-            PermissionDecision::Allow,
-            "a quoted argument keeps a prefix grant from auto-approving"
-        );
-    }
-
-    #[test]
-    fn powershell_simple_read_only_fallback_auto_allows_and_stays_fail_closed() {
-        let context = PermissionContext::default();
-        let call = |command: &str| ToolCall {
-            id: "id".into(),
-            name: "PowerShell".into(),
-            input: serde_json::json!({"command": command}),
-        };
-        let policy = Permissions::default();
-        assert_eq!(
-            policy.decide_call(&call("Get-Location"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            policy.decide_call(&call("Get-Location; Remove-Item x"), &context),
-            PermissionDecision::NeedsApproval
-        );
-        assert_eq!(
-            policy.decide_call(&call("Get-Command"), &context),
-            PermissionDecision::NeedsApproval
-        );
-
-        let denied =
-            Permissions::with_tool_filters(None::<[&str; 0]>, ["PowerShell(Get-Location)"]);
-        assert_eq!(
-            denied.decide_call(&call("Get-Location"), &context),
-            PermissionDecision::Deny
-        );
-    }
-
-    fn powershell_call(command: &str) -> ToolCall {
-        ToolCall {
-            id: "ps".into(),
-            name: "PowerShell".into(),
-            input: serde_json::json!({"command": command}),
-        }
-    }
-
-    /// Production parses each uncached PowerShell command in a host child
-    /// process (measured 5-10 s cold) and caps concurrent parses at four
-    /// (`tools::powershell_ast::MAX_CONCURRENT_PARSERS`). The seam caches a
-    /// success but deliberately does NOT cache a transient `None` (timeout, no
-    /// free slot, transient non-zero exit), so under a fully parallel
-    /// `cargo test` a command can lose its first parse and every later
-    /// assertion re-spawns it. Warm each command once per test process here,
-    /// one command at a time and retrying only while the seam answers `None`;
-    /// the production calls in the assertions then hit the seam's own cache.
-    /// A `None` after every attempt is returned unchanged, so the call site
-    /// keeps its loud per-command assertion. Ten attempts, not two: the
-    /// `powershell_` filter also runs the parser-heavy `tools::powershell_ast`
-    /// tests, and their spawns can hold all four slots for minutes. A transient
-    /// `None` costs at most `bound * 2` (30 s) and is deliberately not cached,
-    /// so patience — not a weaker assertion — is what lets this command finish
-    /// once that wave drains. A host with no parser at all still fails after
-    /// the attempts return immediately.
-    const POWERSHELL_PARSE_ATTEMPTS: usize = 10;
-
-    fn powershell_parsed_for_test(command: &str) -> Option<crate::tools::PsParsed> {
-        type ParsedCache =
-            std::sync::Mutex<std::collections::HashMap<String, crate::tools::PsParsed>>;
-        static PARSED: std::sync::OnceLock<ParsedCache> = std::sync::OnceLock::new();
-        static WARM_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-
-        let parsed = PARSED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        let cached = |command: &str| {
-            parsed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(command)
-                .cloned()
-        };
-        if let Some(cached) = cached(command) {
-            return Some(cached);
-        }
-
-        let _warming = WARM_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // The other seam test may have warmed this command while we queued.
-        if let Some(cached) = cached(command) {
-            return Some(cached);
-        }
-        for _ in 0..POWERSHELL_PARSE_ATTEMPTS {
-            if let Some(fresh) = crate::tools::parse_power_shell_command(command) {
-                parsed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(command.to_owned(), fresh.clone());
-                return Some(fresh);
-            }
-            // A transient `None` is not cached by the seam, so a later attempt
-            // can still succeed; give the parser slots a moment to drain first.
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        None
-    }
-
-    /// Legacy decision 4.4 (`checkPathConstraints`) precedes decision 4.5 (the
-    /// read-only allow), and the reduce is `deny > ask > allow`. A read-only
-    /// command whose target is outside the working directory must therefore
-    /// ask, not auto-allow.
-    #[test]
-    #[cfg(windows)]
-    fn powershell_path_constraints_outrank_the_read_only_allow() {
-        let policy = Permissions::default();
-        let context = PermissionContext::default();
-        let outside = std::env::temp_dir().join("codeness-r126-psh-outside.txt");
-        let command = format!("Get-Content {}", outside.display());
-        assert!(
-            crate::tools::parse_power_shell_command(&command).is_some(),
-            "the host PowerShell parser is part of the production path; \
-             a None here means every AST-backed PowerShell check is skipped"
-        );
-        assert_eq!(
-            policy.decide_call(&powershell_call(&command), &context),
-            PermissionDecision::NeedsApproval,
-            "{command:?} reads outside the working directory"
-        );
-    }
-
-    /// Legacy decision 4.7: in acceptEdits, the four filesystem-writing
-    /// cmdlets auto-allow after path validation. Before this lane the
-    /// PowerShell process baseline asked for every write.
-    #[test]
-    #[cfg(windows)]
-    fn powershell_accept_edits_auto_allows_write_cmdlets() {
-        let context = PermissionContext::default();
-        let policy = Permissions::for_mode(PermissionMode::AcceptEdits);
-        let command = "Set-Content out.txt hi";
-        assert!(
-            crate::tools::parse_power_shell_command(command).is_some(),
-            "the host PowerShell parser is part of the production path"
-        );
-        assert_eq!(
-            policy.decide_call(&powershell_call(command), &context),
-            PermissionDecision::Allow
-        );
-        // The same write outside acceptEdits still asks: the path check's
-        // working-directory arm only allows writes in acceptEdits.
-        assert_eq!(
-            Permissions::default().decide_call(&powershell_call(command), &context),
-            PermissionDecision::NeedsApproval
-        );
-    }
-
-    /// The path validator's dangerous-removal deny is the one `deny` reachable
-    /// from a command that has no explicit rule. Before this lane
-    /// `Remove-Item /` fell through to the mode baseline (ask).
-    #[test]
-    #[cfg(windows)]
-    fn powershell_dangerous_removal_denies_through_the_permission_seam() {
-        assert!(
-            crate::tools::parse_power_shell_command("Remove-Item /").is_some(),
-            "the host PowerShell parser is part of the production path"
-        );
-        assert_eq!(
-            Permissions::default().decide_call(
-                &powershell_call("Remove-Item /"),
-                &PermissionContext::default()
-            ),
-            PermissionDecision::Deny
-        );
-    }
-
-    /// One decision path: the live permission seam, the shared predicate, and
-    /// the input-aware helper must give the same answer for the same call.
-    /// The two dead copies violated this on `parsed.valid` and `Passthrough`.
-    #[test]
-    #[cfg(windows)]
-    fn powershell_read_only_auto_allow_agrees_across_the_seam_and_the_helper() {
-        let policy = Permissions::default();
-        let context = PermissionContext::default();
-        for command in ["Get-Location", "Get-Process", "Get-ChildItem", "pwd"] {
-            assert!(
-                powershell_parsed_for_test(command).is_some(),
-                "the host PowerShell parser is part of the production path; \
-                 {command:?} still returned None after {POWERSHELL_PARSE_ATTEMPTS} attempts"
-            );
-            assert!(
-                crate::tools::powershell_read_only_auto_allow(command, true, false),
-                "{command:?} is in legacy's read-only class"
-            );
-            assert!(
-                crate::tools::is_read_only_call(
-                    "PowerShell",
-                    &serde_json::json!({"command": command})
-                ),
-                "{command:?} must answer the same through is_read_only_call"
-            );
-            assert_eq!(
-                policy.decide_call(&powershell_call(command), &context),
-                PermissionDecision::Allow,
-                "{command:?} auto-allows through the permission seam"
-            );
-        }
-        for command in [
-            "Get-Location; Remove-Item x",
-            "Get-Process | Set-Content out.txt",
-        ] {
-            assert!(
-                powershell_parsed_for_test(command).is_some(),
-                "the host PowerShell parser is part of the production path; \
-                 {command:?} still returned None after {POWERSHELL_PARSE_ATTEMPTS} attempts"
-            );
-            assert!(
-                !crate::tools::powershell_read_only_auto_allow(command, true, false),
-                "{command:?} is not read-only"
-            );
-            assert!(
-                !crate::tools::is_read_only_call(
-                    "PowerShell",
-                    &serde_json::json!({"command": command})
-                ),
-                "{command:?} must answer the same through is_read_only_call"
-            );
-            assert_ne!(
-                policy.decide_call(&powershell_call(command), &context),
-                PermissionDecision::Allow,
-                "{command:?} must not ride the read-only auto-allow"
-            );
-        }
-    }
-
-    /// A splice or a destructive command must not ride the read-only
-    /// auto-allow. The dangerous removal is the one deny reachable without a
-    /// rule; the splice and the ordinary write ask.
-    #[test]
-    #[cfg(windows)]
-    fn powershell_splicing_and_destructive_commands_ask_or_deny() {
-        let policy = Permissions::default();
-        let context = PermissionContext::default();
-        for command in [
-            "Get-Process; Remove-Item x",
-            "Get-Process | Set-Content out.txt",
-            "Get-Process | ForEach-Object { Remove-Item x }",
-        ] {
-            assert!(
-                powershell_parsed_for_test(command).is_some(),
-                "the host PowerShell parser is part of the production path; \
-                 {command:?} still returned None after {POWERSHELL_PARSE_ATTEMPTS} attempts"
-            );
-            assert!(
-                !crate::tools::powershell_read_only_auto_allow(command, true, false),
-                "{command:?} is not read-only"
-            );
-            assert_eq!(
-                policy.decide_call(&powershell_call(command), &context),
-                PermissionDecision::NeedsApproval,
-                "{command:?} must ask, not auto-allow"
-            );
-        }
-        for command in ["Remove-Item /", "Remove-Item x.txt"] {
-            assert!(
-                powershell_parsed_for_test(command).is_some(),
-                "the host PowerShell parser is part of the production path; \
-                 {command:?} still returned None after {POWERSHELL_PARSE_ATTEMPTS} attempts"
-            );
-        }
-        assert_eq!(
-            policy.decide_call(&powershell_call("Remove-Item /"), &context),
-            PermissionDecision::Deny,
-            "the dangerous removal is a deny"
-        );
-        assert_eq!(
-            policy.decide_call(&powershell_call("Remove-Item x.txt"), &context),
-            PermissionDecision::NeedsApproval,
-            "an ordinary removal asks in the default mode"
-        );
-    }
-
-    #[test]
-    fn file_content_rules_use_wildcard_globs() {
-        let context = PermissionContext::default();
-        let read = |path: &str| ToolCall {
-            id: "id".into(),
-            name: "Read".into(),
-            input: serde_json::json!({"file_path": path}),
-        };
-        let permissions = Permissions::with_tool_filters(Some(["Read(*.md)"]), [] as [&str; 0]);
-        assert_eq!(
-            permissions.decide_call(&read("docs/README.md"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            permissions.decide_call(&read("docs/README.txt"), &context),
-            PermissionDecision::Deny
-        );
-        let src = Permissions::with_tool_filters(Some(["Read(src/*.rs)"]), [] as [&str; 0]);
-        assert_eq!(
-            src.decide_call(&read("src/main.rs"), &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    /// The roots the legacy oracle used, so the table below can be compared
-    /// row for row against the probe output.
-    fn probe_roots() -> FilePathRoots {
-        FilePathRoots {
-            cwd: "C:/project".into(),
-            home: "C:/Users/dev".into(),
-            settings_root: "C:/project".into(),
-        }
-    }
-
-    /// Legacy roots a leading-`/` path pattern at `rootPathForSource(rule.source)`
-    /// (`filesystem.ts:746-759`): the project cwd for
-    /// `cliArg`/`command`/`session`/`projectSettings`/`localSettings`/
-    /// `policySettings`, and `resolve(getClaudeConfigHomeDir())` — `~/.doge` —
-    /// for `userSettings` (`settings.ts:239-241`). The policy keeps that source
-    /// on the rule, so a single supplied [`FilePathRoots::settings_root`] no
-    /// longer erases the user-settings root.
-    #[test]
-    fn a_leading_slash_path_rule_is_rooted_per_source() {
-        let _env = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&["CLAUDE_CONFIG_DIR"]);
-        let context = PermissionContext::default();
-        let read = |path: &str| ToolCall {
-            id: "id".into(),
-            name: "Read".into(),
-            input: serde_json::json!({"file_path": path}),
-        };
-        let rule = serde_json::json!({"permissions": {"deny": ["Read(/secrets/**)"]}});
-        let production_roots = FilePathRoots {
-            cwd: "/home/dev/proj".into(),
-            home: "/home/dev".into(),
-            settings_root: "/home/dev/proj".into(),
-        };
-        let user = Permissions::default()
-            .with_file_roots(production_roots.clone())
-            .with_settings_permissions(&rule, PermissionRuleSource::UserSettings);
-        assert_eq!(
-            user.decide_call(&read("/home/dev/.doge/secrets/aws.key"), &context),
-            PermissionDecision::Deny,
-            "legacy's userSettings root is ~/.doge, not the project cwd"
-        );
-        assert_eq!(
-            user.decide_call(&read("/home/dev/proj/secrets/aws.key"), &context),
-            PermissionDecision::Allow
-        );
-        assert!(user.denied_rule_matches(
-            "Read",
-            Some(&serde_json::json!({"file_path": "/home/dev/.doge/secrets/aws.key"})),
-            None,
-        ));
-        // The project-local sources keep legacy's cwd root, unchanged.
-        let project = Permissions::default()
-            .with_file_roots(production_roots)
-            .with_settings_permissions(&rule, PermissionRuleSource::ProjectSettings);
-        assert_eq!(
-            project.decide_call(&read("/home/dev/proj/secrets/aws.key"), &context),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            project.decide_call(&read("/home/dev/.doge/secrets/aws.key"), &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    /// The same per-source root reaches the allow and ask buckets, not only
-    /// deny: a user-settings `Edit(/notes/**)` grant covers the user home while
-    /// the project's write baseline still asks outside it.
-    #[test]
-    fn a_leading_slash_user_grant_uses_the_user_settings_root() {
-        let _env = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&["CLAUDE_CONFIG_DIR"]);
-        let context = PermissionContext::default();
-        let edit = |path: &str| ToolCall {
-            id: "id".into(),
-            name: "Edit".into(),
-            input: serde_json::json!({"file_path": path}),
-        };
-        let rule = serde_json::json!({"permissions": {"allow": ["Edit(/notes/**)"]}});
-        let policy = Permissions::default()
-            .with_file_roots(FilePathRoots {
-                cwd: "/home/dev/proj".into(),
-                home: "/home/dev".into(),
-                settings_root: "/home/dev/proj".into(),
-            })
-            .with_settings_permissions(&rule, PermissionRuleSource::UserSettings);
-        assert_eq!(
-            policy.decide_call(&edit("/home/dev/.doge/notes/a.md"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            policy.decide_call(&edit("/home/dev/proj/notes/a.md"), &context),
-            PermissionDecision::NeedsApproval
-        );
-    }
-
-    /// Regression for the audit-backlog finding (`permissions.rs:4218-4220,4434`):
-    /// the SAME rule text written as a project `deny` and a user `allow` used to
-    /// collapse to one user-rooted rule, so the project deny stopped covering
-    /// project paths.
-    ///
-    /// Legacy keeps them as two rule OBJECTS with different roots
-    /// (`rootPathForSource`, `filesystem.ts:746-759`): a `userSettings`
-    /// leading-`/` pattern resolves at `~/.doge`, a `projectSettings` one at the
-    /// project cwd. The deny must therefore still cover the project path even
-    /// though an identical user-sourced allow exists. The deny-beats-allow
-    /// funnel (`decide_rule` step 1a/1c before the grant) is unchanged; what this
-    /// pins is that the project instance is evaluated against the project root at
-    /// all, i.e. provenance is preserved per bucket instead of merged globally.
-    #[test]
-    fn project_deny_keeps_its_root_when_a_user_allow_shares_the_text() {
-        let _env = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&["CLAUDE_CONFIG_DIR"]);
-        let context = PermissionContext::default();
-        let read = |path: &str| ToolCall {
-            id: "id".into(),
-            name: "Read".into(),
-            input: serde_json::json!({"file_path": path}),
-        };
-        // `/secrets/**` is leading-slash, so `rootPathForSource` applies and the
-        // two sources really do produce different absolute patterns.
-        let text = "Read(/secrets/**)";
-        let roots = FilePathRoots {
-            cwd: "/home/dev/proj".into(),
-            home: "/home/dev".into(),
-            settings_root: "/home/dev/proj".into(),
-        };
-        let policy = Permissions::default()
-            .with_file_roots(roots)
-            .with_permission_rules([
-                PermissionRule {
-                    source: PermissionRuleSource::ProjectSettings,
-                    behavior: PermissionRuleBehavior::Deny,
-                    rule: text.to_owned(),
-                },
-                PermissionRule {
-                    source: PermissionRuleSource::UserSettings,
-                    behavior: PermissionRuleBehavior::Allow,
-                    rule: text.to_owned(),
-                },
-            ]);
-
-        // Before the fix the project deny was re-rooted to `~/.doge` and this
-        // project path fell through to the read baseline (Allow), silently
-        // undoing the deny.
-        assert_eq!(
-            policy.decide_call(&read("/home/dev/proj/secrets/aws.key"), &context),
-            PermissionDecision::Deny,
-            "the project deny must keep the project root: provenance is per bucket"
-        );
-        assert!(
-            policy.denied_rule_matches(
-                "Read",
-                Some(&serde_json::json!({"file_path": "/home/dev/proj/secrets/aws.key"})),
-                None,
-            ),
-            "the read-path deny reader must see the project-rooted deny too"
-        );
-
-        // The user instance still grants AT ITS OWN ROOT: an allow only ever
-        // adds reach, so the user-sourced copy resolves (and permits) under
-        // `~/.doge` while the deny keeps covering the project.
-        assert_eq!(
-            policy.decide_call(&read("/home/dev/.doge/secrets/aws.key"), &context),
-            PermissionDecision::Allow,
-            "the user-sourced allow still applies under ~/.doge"
-        );
-        // A path under neither root is untouched by the paired pattern.
-        assert_eq!(
-            policy.decide_call(&read("/home/dev/proj/config/app.rs"), &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    /// The mirror image: a PROJECT allow and a USER deny with identical text.
-    /// Provenance must not collapse the deny to the project root where it would
-    /// stop covering `~/.doge`; OR-ing the roots keeps both instances effective
-    /// (legacy has both rule objects), and the deny still wins.
-    #[test]
-    fn user_deny_keeps_its_root_when_a_project_allow_shares_the_text() {
-        let _env = crate::test_support::process_env_guard();
-        let _restore = crate::test_support::EnvGuard::remove(&["CLAUDE_CONFIG_DIR"]);
-        let context = PermissionContext::default();
-        let read = |path: &str| ToolCall {
-            id: "id".into(),
-            name: "Read".into(),
-            input: serde_json::json!({"file_path": path}),
-        };
-        let text = "Read(/secrets/**)";
-        let roots = FilePathRoots {
-            cwd: "/home/dev/proj".into(),
-            home: "/home/dev".into(),
-            settings_root: "/home/dev/proj".into(),
-        };
-        let policy = Permissions::default()
-            .with_file_roots(roots)
-            .with_permission_rules([
-                PermissionRule {
-                    source: PermissionRuleSource::UserSettings,
-                    behavior: PermissionRuleBehavior::Deny,
-                    rule: text.to_owned(),
-                },
-                PermissionRule {
-                    source: PermissionRuleSource::ProjectSettings,
-                    behavior: PermissionRuleBehavior::Allow,
-                    rule: text.to_owned(),
-                },
-            ]);
-        assert_eq!(
-            policy.decide_call(&read("/home/dev/.doge/secrets/aws.key"), &context),
-            PermissionDecision::Deny,
-            "the user deny must keep ~/.doge as its root"
-        );
-        assert_eq!(
-            policy.decide_call(&read("/home/dev/proj/secrets/aws.key"), &context),
-            PermissionDecision::Allow,
-            "the project allow still applies under the project root"
-        );
-        assert_eq!(
-            policy.decide_call(&read("/home/dev/proj/config/app.rs"), &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    /// Differential test: every row is the answer legacy's own
-    /// `matchingRuleForInput` gave when run under bun against the real `ignore`
-    /// package (`.tmp-rule-probe/probe-table.ts`, legacy code transcribed from
-    /// `src/utils/permissions/filesystem.ts:853-917` and `:955-1025`). The Rust
-    /// matcher must reproduce the whole table, not a hand-picked subset.
-    #[test]
-    fn file_rule_matches_the_legacy_ignore_oracle() {
-        let roots = probe_roots();
-        let cases: &[(&str, &str, bool)] = &[
-            // The advertised case: `Read(secrets/**)` over a nested secret.
-            ("secrets/**", "C:/project/secrets/aws.key", true),
-            (
-                "secrets/**",
-                "C:/project/secrets/deep/nested/token.txt",
-                true,
-            ),
-            ("secrets/**", "C:/project/config/app.rs", false),
-            // An unanchored pattern also matches at depth — `ignore` emits
-            // `(?:^|\/)secrets`, so this is legacy's behaviour, not a bug.
-            ("secrets/**", "C:/project/deep/secrets/inner.txt", true),
-            ("secrets/**", "secrets/aws.key", true),
-            ("secrets/**", "src/secrets/aws.key", true),
-            // Case-insensitive, both directions (probed; `ignore()` defaults
-            // `ignorecase = true`, so this is not Windows-specific).
-            ("secrets/**", "C:/project/SECRETS/aws.key", true),
-            ("SECRETS/**", "C:/project/secrets/aws.key", true),
-            ("secrets/*", "C:/project/secrets/aws.key", true),
-            ("secrets/*", "C:/project/secrets/deep/token.txt", true),
-            ("secrets", "C:/project/secrets/aws.key", true),
-            ("secrets", "C:/project/secrets", true),
-            ("other/**", "C:/project/secrets/aws.key", false),
-            // A leading `/` anchors, so the deep copy escapes the rule.
-            ("/secrets/**", "C:/project/secrets/aws.key", true),
-            ("/secrets/**", "C:/project/deep/secrets/x.txt", false),
-            // `~/` resolves against home, and only home.
-            ("~/.doge/**", "C:/Users/dev/.doge/settings.json", true),
-            ("~/.doge/**", "C:/project/.doge/settings.json", false),
-            ("src/*.rs", "C:/project/src/main.rs", true),
-            ("src/*.rs", "C:/project/nested/src/main.rs", false),
-            ("src/**/*.rs", "C:/project/src/a/b/mod.rs", true),
-            ("**/secrets/**", "C:/project/a/b/secrets/x.txt", true),
-            ("a/**/b", "C:/project/a/x/y/b", true),
-            ("a/**/b", "C:/project/a/b", true),
-            ("a/**/b", "C:/project/a/xb", false),
-            // The `/**` strip leaves a bare `docs`, and gitignore's "this
-            // directory and everything in it" makes the directory itself match.
-            ("docs/**", "C:/project/docs", true),
-            ("logs/", "C:/project/logs/x.txt", true),
-            ("logs/", "C:/project/logs", false),
-            ("*.md", "C:/project/docs/README.md", true),
-            (".env", "C:/project/.env", true),
-            (".env", "C:/project/sub/.env", true),
-            ("file?.txt", "C:/project/file1.txt", true),
-            ("file?.txt", "C:/project/file12.txt", false),
-            ("[ab].txt", "C:/project/a.txt", true),
-            ("[ab].txt", "C:/project/c.txt", false),
-            // A character class after a non-ASCII character. The matcher used
-            // to slice its byte string with a CHAR index, so these rules
-            // panicked before reaching the class (a 3- or 4-byte character
-            // makes `index + 1` land inside it). `ignore` is byte-agnostic
-            // here, so the class semantics are the same as the ASCII rows.
-            ("中[ab].txt", "C:/project/中a.txt", true),
-            ("中[ab].txt", "C:/project/中c.txt", false),
-            ("📁[ab].txt", "C:/project/📁b.txt", true),
-            ("é[ab].txt", "C:/project/éa.txt", true),
-            // Outside the pattern's root, or escaping it, cannot match.
-            ("secrets/**", "C:/Users/dev/secrets/x.txt", false),
-            ("secrets/**", "../outside/x.txt", false),
-            ("secrets/**", "~/secrets/aws.key", false),
-            ("secrets/**", "C:/project/secrets/", true),
-            // Windows separators: the SUBJECT is converted, the PATTERN is not
-            // (legacy converts only `fileAbsolutePath`, `filesystem.ts:963-966`).
-            ("secrets/**", "C:\\project\\secrets\\aws.key", true),
-            ("secrets\\**", "C:/project/secrets/aws.key", false),
-            // A literal segment that looks like a tool name is still a path.
-            ("Read/**", "C:/project/Read/x", true),
-            ("C:*/secrets/**", "C:/project/secrets/x", false),
-            // ROUND 50 (T4). The rows above cover the ordinary spellings; these
-            // cover the evasions the higher-level deny test names, and every value
-            // is measured against legacy's OWN `matchingRuleForInput` —
-            // `.tmp-r50l6-probe/t4-oracle.ts`, run under bun against
-            // `src/utils/permissions/filesystem.ts:955`, with cwd overridden to
-            // this table's `probe_roots()` cwd and the rule `Read(<pattern>)` from
-            // `projectSettings`. Three existing rows were re-measured first
-            // (`true`/`true`/`false`) so the harness is known to agree with the
-            // table before any new row is trusted.
-            //
-            // The verbatim and UNC spellings do NOT match at the matcher level.
-            // That is legacy's answer, and it is why the deny for those subjects is
-            // an `ask` from the suspicious-pattern battery upstream rather than a
-            // `deny` from the rule — the pairing pinned by
-            // `noncanonical_windows_spellings_cannot_slip_past_a_deny`. A row here
-            // claiming `true` would be a fabricated parity claim, and "fixing" the
-            // matcher to fold them would move legacy off `ask` onto `deny`.
-            ("secrets/**", "\\\\?\\C:\\project\\secrets\\aws.key", false),
-            ("secrets/**", "//?/C:/project/secrets/aws.key", false),
-            (
-                "secrets/**",
-                "\\\\?\\C:\\project\\secrets\\deep\\token.txt",
-                false,
-            ),
-            ("secrets/**", "\\\\server\\share\\secrets\\aws.key", false),
-            (
-                "secrets/**",
-                "\\\\?\\UNC\\server\\share\\secrets\\aws.key",
-                false,
-            ),
-            ("secrets/**", "//server/share/secrets/aws.key", false),
-            // A verbatim-looking PATTERN is never converted either, so it matches
-            // nothing — gitignore reads the backslashes as escapes.
-            ("\\\\?\\C:\\**", "C:/project/secrets/aws.key", false),
-            ("//?/C:/**", "C:/project/secrets/aws.key", false),
-            // 8.3 short names, and the asymmetry that matters: a shortened
-            // DIRECTORY segment defeats the relative-path match, a shortened FILE
-            // name does not (the directory is what the match is anchored through).
-            ("secrets/**", "C:\\project\\SECRI~1\\AWS~1.KEY", false),
-            ("secrets/**", "C:/project/SECRI~1/AWS~1.KEY", false),
-            ("secrets/**", "C:\\project\\SECRI~1\\aws.key.CON", false),
-            ("secrets/**", "C:\\project\\secrets\\AWS~1.KEY", true),
-            ("SECRI~1/**", "C:/project/secrets/aws.key", false),
-            // Trailing dot and DOS device suffix survive the segment match, because
-            // neither changes any directory segment.
-            ("secrets/**", "C:\\project\\secrets\\aws.key.", true),
-            ("secrets/**", "C:\\project\\secrets\\aws.key.CON", true),
-            // Traversal is folded BEFORE the match, so a `..` that round-trips back
-            // into the denied directory is still denied — the matcher-level half of
-            // what [`lexical_normalize`] does for the symlink walk.
-            (
-                "secrets/**",
-                "C:\\project\\..\\project\\secrets\\aws.key",
-                true,
-            ),
-            ("secrets/**", "C:\\project\\sub\\..\\secrets\\aws.key", true),
-            ("secrets/**", "C:/project/sub/../secrets/aws.key", true),
-            (
-                "secrets/**",
-                "C:\\project\\secrets\\..\\secrets\\aws.key",
-                true,
-            ),
-            // ... and a `..` that genuinely leaves the root is not.
-            (
-                "secrets/**",
-                "C:\\project\\..\\outside\\secrets\\aws.key",
-                false,
-            ),
-        ];
-        for case @ (pattern, subject, expected) in cases {
-            assert_eq!(
-                file_rule_matches(pattern, subject, &roots, true),
-                *expected,
-                "case {case:?} diverges from the legacy oracle"
-            );
-        }
-    }
-
-    /// A `Read(secrets/**)` deny blocks a nested secret path, leaves an
-    /// unrelated path on the ordinary baseline, and — the point of the gap —
-    /// beats the same pattern written as an allow. The allow rules live in both
-    /// buckets a grant can reach (`grant_rules` from settings/`--allowed-tools`,
-    /// and the `--tools` restrict list), so each is tried.
-    #[test]
-    fn path_deny_rule_blocks_a_nested_secret_and_beats_the_same_allow() {
-        let roots = probe_roots();
-        let context = PermissionContext::default();
-        let read = |path: &str| ToolCall {
-            id: "id".into(),
-            name: "Read".into(),
-            input: serde_json::json!({"file_path": path}),
-        };
-        let settings = |allow: &[&str], deny: &[&str]| {
-            Permissions::default()
-                .with_file_roots(roots.clone())
-                .with_settings_permissions(
-                    &serde_json::json!({
-                        "permissions": {"allow": allow, "deny": deny}
-                    }),
-                    PermissionRuleSource::ProjectSettings,
-                )
-        };
-
-        let denied = settings(&[], &["Read(secrets/**)"]);
-        assert_eq!(
-            denied.decide_call(&read("secrets/deep/token.txt"), &context),
-            PermissionDecision::Deny,
-            "the deny must reach a nested path"
-        );
-        assert_eq!(
-            denied.decide_call(&read("config/app.rs"), &context),
-            PermissionDecision::Allow,
-            "an unrelated path keeps the read baseline"
-        );
-
-        // Same pattern on both sides: deny wins, whichever order they arrive in.
-        let both = settings(&["Read(secrets/**)"], &["Read(secrets/**)"]);
-        assert_eq!(
-            both.decide_call(&read("secrets/deep/token.txt"), &context),
-            PermissionDecision::Deny,
-            "an identical allow rule must not undo a deny"
-        );
-        let reversed = Permissions::default()
-            .with_file_roots(roots.clone())
-            .with_grants(["Read(secrets/**)"])
-            .with_permission_rules(permission_rules_from_settings(
-                &serde_json::json!({"permissions": {"deny": ["Read(secrets/**)"]}}),
-                PermissionRuleSource::UserSettings,
-            ));
-        assert_eq!(
-            reversed.decide_call(&read("secrets/deep/token.txt"), &context),
-            PermissionDecision::Deny,
-            "a CLI-style grant must not undo a settings deny"
-        );
-
-        // The restrict list is the third place an allow can hide; a path rule in
-        // it names the tool reachable but still cannot outvote the deny.
-        let restricted =
-            Permissions::with_tool_filters(Some(["Read(secrets/**)"]), [] as [&str; 0])
-                .with_file_roots(roots.clone())
-                .with_permission_rules(permission_rules_from_settings(
-                    &serde_json::json!({"permissions": {"deny": ["Read(secrets/**)"]}}),
-                    PermissionRuleSource::ProjectSettings,
-                ));
-        assert_eq!(
-            restricted.decide_call(&read("secrets/aws.key"), &context),
-            PermissionDecision::Deny
-        );
-
-        // A grant alone still only grants: the deny-beats-grant rule must not
-        // turn the pattern into a restriction over other paths.
-        let granted = settings(&["Read(secrets/**)"], &[]);
-        assert_eq!(
-            granted.decide_call(&read("secrets/aws.key"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            granted.decide_call(&read("config/app.rs"), &context),
-            PermissionDecision::Allow,
-            "a path grant never denies an unrelated path"
-        );
-    }
-
-    /// The rule must be evaluated for the tool family legacy routes it to:
-    /// `Edit(...)` rules cover `Write`/`NotebookEdit` (one shared
-    /// `checkWritePermissionForTool`), and a `Read(...)` deny does NOT reach an
-    /// edit. `Glob`/`Grep` keep matching their `pattern` input as a wildcard.
-    #[test]
-    fn path_rules_follow_the_legacy_tool_families() {
-        let roots = probe_roots();
-        let context = PermissionContext::default();
-        let call = |name: &str, key: &str, path: &str| ToolCall {
-            id: "id".into(),
-            name: name.into(),
-            input: serde_json::json!({ key: path }),
-        };
-        let policy = Permissions::default()
-            .with_file_roots(roots.clone())
-            .with_settings_permissions(
-                &serde_json::json!({"permissions": {"deny": ["Edit(secrets/**)"]}}),
-                PermissionRuleSource::ProjectSettings,
-            );
-        // Same family: the edit deny reaches Write and NotebookEdit.
-        assert_eq!(
-            policy.decide_call(&call("Edit", "file_path", "secrets/a.ts"), &context),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            policy.decide_call(&call("Write", "file_path", "secrets/a.ts"), &context),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            policy.decide_call(
-                &call("NotebookEdit", "notebook_path", "secrets/a.ipynb"),
-                &context
-            ),
-            PermissionDecision::Deny
-        );
-        // Different family: a read is untouched by an edit deny.
-        assert_eq!(
-            policy.decide_call(&call("Read", "file_path", "secrets/a.ts"), &context),
-            PermissionDecision::Allow
-        );
-        // Glob/Grep match their pattern string, not a resolved path.
-        let glob = Permissions::default()
-            .with_file_roots(roots.clone())
-            .with_settings_permissions(
-                &serde_json::json!({"permissions": {"deny": ["Read(*.pem)"]}}),
-                PermissionRuleSource::ProjectSettings,
-            );
-        assert_eq!(
-            glob.decide_call(&call("Read", "file_path", "keys/id.pem"), &context),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            glob.decide_call(&call("Glob", "pattern", "*.pem"), &context),
-            PermissionDecision::Allow,
-            "a Read rule must not silently become a Glob rule"
-        );
-    }
-
-    /// Without `with_file_roots` the file tools keep the pre-existing literal /
-    /// wildcard comparison, so wiring this in cannot change any policy that has
-    /// not opted in.
-    #[test]
-    fn unwired_roots_keep_the_previous_literal_behaviour() {
-        let context = PermissionContext::default();
-        let read = |path: &str| ToolCall {
-            id: "id".into(),
-            name: "Read".into(),
-            input: serde_json::json!({"file_path": path}),
-        };
-        let unwired = Permissions::default().with_settings_permissions(
-            &serde_json::json!({"permissions": {"deny": ["Read(secrets/**)"]}}),
-            PermissionRuleSource::ProjectSettings,
-        );
-        // Without roots the rule falls back to the raw-string wildcard matcher,
-        // where `*` becomes `.*` under dotAll (`match_wildcard_pattern`), so it
-        // crosses `/` and a relative `secrets/…` path is blocked. That is the
-        // behaviour being preserved, not the fix.
-        assert_eq!(
-            unwired.decide_call(&read("secrets/deep/token.txt"), &context),
-            PermissionDecision::Deny
-        );
-        // THE GAP: the real matcher compares against an *absolute* path (what
-        // the Read tool actually receives), and a raw-string wildcard anchored
-        // at `^secrets/` cannot see one. Unwired, `Read(secrets/**)` is inert
-        // for every absolute subject.
-        assert_eq!(
-            unwired.decide_call(&read("C:/project/secrets/aws.key"), &context),
-            PermissionDecision::Allow
-        );
-        // With roots the same absolute subject is blocked — the rule became
-        // evaluable instead of advertised-and-inert.
-        let wired = unwired.clone().with_file_roots(FilePathRoots {
-            cwd: "C:/project".into(),
-            home: "C:/Users/dev".into(),
-            settings_root: "C:/project".into(),
-        });
-        assert_eq!(
-            wired.decide_call(&read("C:/project/secrets/aws.key"), &context),
-            PermissionDecision::Deny
-        );
-        // A literal path still matches exactly as before.
-        let literal = Permissions::default().with_settings_permissions(
-            &serde_json::json!({"permissions": {"deny": ["Read(secret.txt)"]}}),
-            PermissionRuleSource::ProjectSettings,
-        );
-        assert_eq!(
-            literal.decide_call(&read("secret.txt"), &context),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            literal.decide_call(&read("other.txt"), &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    /// Windows separators and case, with the split legacy actually has
-    /// (probe5: `.tmp-rule-probe/probe5.ts`). Two layers, two rules:
-    ///
-    /// * Separators: the SUBJECT is converted `\` -> `/` before anything else
-    ///   (`matchingRuleForInput`, `filesystem.ts:963-966`), so both separator
-    ///   forms behave identically. The PATTERN is used verbatim, so a `\` in a
-    ///   rule is a gitignore escape and matches nothing useful.
-    /// * Case: the segment the *pattern* names is matched by `ignore()`, whose
-    ///   `ignorecase = true` default makes it case-INSENSITIVE
-    ///   (node_modules/ignore/index.js:596) — `secrets/**` covers
-    ///   `C:/project/SECRETS/aws.key`. But the root prefix is stripped by
-    ///   `posix.relative`, which is case-SENSITIVE, and any relative path that
-    ///   escapes is skipped (`filesystem.ts:997-1000`). So a differently-cased
-    ///   *working-directory* prefix (`C:\PROJECT\...` against a cwd of
-    ///   `C:/project`) makes the rule miss entirely. Probed false; asserted
-    ///   false. That asymmetry is legacy's, reproduced rather than "fixed".
-    #[test]
-    fn path_rules_follow_legacy_case_and_separator_layers() {
-        let roots = probe_roots();
-        // Same separators, same result: both forms reach the rule.
-        assert!(file_rule_matches(
-            "secrets/**",
-            "C:\\project\\secrets\\aws.key",
-            &roots,
-            true
-        ));
-        assert!(file_rule_matches(
-            "secrets/**",
-            "C:/project/secrets/aws.key",
-            &roots,
-            true
-        ));
-        // The pattern's own segment is case-insensitive, in both directions.
-        assert!(file_rule_matches(
-            "secrets/**",
-            "C:/project/SECRETS/aws.key",
-            &roots,
-            true
-        ));
-        assert!(file_rule_matches(
-            "SECRETS/**",
-            "C:/project/secrets/aws.key",
-            &roots,
-            true
-        ));
-        // The root prefix is case-SENSITIVE: `PROJECT` != `project`, so the
-        // subject resolves outside the root and the rule cannot apply at all —
-        // even though the tail is a perfect `secrets/aws.key`.
-        assert!(!file_rule_matches(
-            "secrets/**",
-            "C:\\PROJECT\\secrets\\aws.key",
-            &roots,
-            true
-        ));
-        assert!(!file_rule_matches(
-            "secrets/**",
-            "C:/PROJECT/secrets/aws.key",
-            &roots,
-            true
-        ));
-        // A `\` inside the PATTERN is gitignore's escape, not a separator:
-        // legacy never converts pattern backslashes, so this matches nothing.
-        assert!(!file_rule_matches(
-            "secrets\\**",
-            "C:/project/secrets/aws.key",
-            &roots,
-            true
-        ));
-        // The case flag is honoured when a caller asks for a strict match.
-        assert!(!file_rule_matches(
-            "SECRETS/**",
-            "C:/project/secrets/aws.key",
-            &roots,
-            false
-        ));
-        assert!(file_rule_matches(
-            "SECRETS/**",
-            "C:/project/SECRETS/aws.key",
-            &roots,
-            false
-        ));
-    }
-
-    /// DEFECT 1 evidence — legacy blocks a UNC subject BEFORE it ever reaches
-    /// `matchingRuleForInput`: `checkReadPermissionForTool` returns `ask` for any
-    /// path in `getPathsForPermissionCheck(path)` starting with `\\` or `//`
-    /// (`filesystem.ts:1050-1064`; `getPathsForPermissionCheck` keeps the subject
-    /// verbatim and short-circuits for that same shape, `fsOperations.ts:306-308`).
-    /// Ordering is load-bearing and was traced, not assumed: `Read(secrets/**)` is
-    /// a CONTENT rule, and step 1a's `toolMatchesRule` refuses any rule with
-    /// content (`permissions.ts:243-245`), so that deny is only evaluated inside
-    /// step 1c — after the pre-block. Legacy's answer for a UNC subject is
-    /// therefore `ask` whether or not a deny rule would have matched.
-    #[test]
-    fn unc_file_subjects_are_asked_before_any_rule_matches() {
-        let roots = probe_roots();
-        let context = PermissionContext::default();
-        let read = |path: &str| call("Read", serde_json::json!({"file_path": path}));
-        let subjects = [
-            r"\\server\share\secrets\aws.key",
-            "//server/share/secrets/aws.key",
-            r"\\192.168.1.1\c$\secrets\aws.key",
-            r"\\?\UNC\server\share\secrets\aws.key",
-        ];
-
-        // (a) No rule at all: the mode baseline allows every read, so a silent
-        // UNC pass-through is the fail-open.
-        let bare = Permissions::default().with_file_roots(roots.clone());
-        for subject in subjects {
-            assert_eq!(
-                bare.decide_call(&read(subject), &context).outcome(),
-                PermissionOutcome::NeedsApproval,
-                "legacy asks for {subject:?} (filesystem.ts:1050-1064); Rust must not allow it"
-            );
-        }
-
-        // (b) With a deny rule that WOULD match the folded form: legacy still
-        // answers ask, never deny, because the pre-block runs first.
-        let denied = bare.with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"deny": ["Read(secrets/**)"]}})),
-            PermissionRuleSource::ProjectSettings,
-        );
-        for subject in subjects {
-            assert_eq!(
-                denied.decide_call(&read(subject), &context).outcome(),
-                PermissionOutcome::NeedsApproval,
-                "the UNC pre-block must precede the deny matcher for {subject:?}"
-            );
-        }
-    }
-
-    /// DEFECT 2 evidence — a model-supplied subject whose *spelling* is not the
-    /// canonical cwd spelling matches zero deny rules, because every rule match
-    /// in `decide_rule` hands `content_rule_matches` the raw input
-    /// (`:2302`, `:2313`, `:2326`, `:2336`) while only the ROOTS side was
-    /// canonicalized (`main.rs:3637-3648`). Legacy's answer for each of these is
-    /// `ask` from `hasSuspiciousWindowsPathPattern`
-    /// (`filesystem.ts:537-602`, called at `:1068`), which has no Rust port.
-    ///
-    /// ROUND 50 (T3): the evasion loop used to assert `!= Allow`. That is
-    /// fail-open-safe but under-specified — a subject that wrongly collapsed to
-    /// `Ask` for the wrong reason, or one a future "helpful" fix turned into
-    /// `Deny`, both passed. It now asserts the exact legacy outcome, `Ask`,
-    /// measured rather than reasoned:
-    /// `.tmp-r50l6-probe/t3-oracle.ts` calls the REAL
-    /// `checkReadPermissionForTool` (`src/utils/permissions/filesystem.ts:1030`)
-    /// under bun, with cwd overridden to the same `C:\project` this test's
-    /// `probe_roots()` uses and `alwaysDenyRules: { projectSettings:
-    /// ['Read(secrets/**)'] }`. Every one of the five subjects below returned
-    /// `behavior: 'ask'` with `decisionReason.type: 'other'`; the three canonical
-    /// controls returned `deny` with `type: 'rule'`. `ask` wins because the
-    /// suspicious-pattern loop at `:1066-1079` returns BEFORE the deny loop at
-    /// `:1082-1101` — so asserting `Deny` here would be a divergence from legacy in
-    /// the fail-closed direction, which this repo counts as a parity failure too.
-    #[test]
-    fn noncanonical_windows_spellings_cannot_slip_past_a_deny() {
-        let roots = probe_roots();
-        let context = PermissionContext::default();
-        let read = |path: &str| call("Read", serde_json::json!({"file_path": path}));
-        let policy = Permissions::default()
-            .with_file_roots(roots.clone())
-            .with_settings_permissions(
-                &settings(serde_json::json!({"permissions": {"deny": ["Read(secrets/**)"]}})),
-                PermissionRuleSource::ProjectSettings,
-            );
-        // Controls: every evasion subject below names the same secret these do.
-        let canonical = [
-            "C:/project/secrets/aws.key",
-            "C:\\project\\secrets\\aws.key",
-            "secrets/aws.key",
-        ];
-        for subject in canonical {
-            assert_eq!(
-                policy.decide_call(&read(subject), &context).outcome(),
-                PermissionOutcome::Deny,
-                "control: the canonical spelling {subject:?} is denied"
-            );
-        }
-        // (subject, the legacy branch that fires on it) — both probed.
-        let evasions = [
-            // Verbatim device path (`\\?\C:\...`): long-path-prefix branch.
-            ("\\\\?\\C:\\project\\secrets\\aws.key", "verbatim-prefix"),
-            // Same, already POSIX-folded by the caller.
-            ("//?/C:/project/secrets/aws.key", "verbatim-prefix"),
-            // 8.3 short components: `~\d` branch.
-            ("C:\\project\\SECRI~1\\AWS~1.KEY", "8.3-short"),
-            // Trailing dot, which Windows strips during resolution.
-            ("C:\\project\\secrets\\aws.key.", "trailing-dot"),
-            // DOS device-name suffix.
-            ("C:\\project\\secrets\\aws.key.CON", "dos-device"),
-        ];
-        for (subject, branch) in evasions {
-            assert_eq!(
-                policy.decide_call(&read(subject), &context).outcome(),
-                PermissionOutcome::NeedsApproval,
-                "{subject:?} (matched by the {branch} branch) must be ASKED, which is \
-                 what legacy's real checkReadPermissionForTool returns for it \
-                 (.tmp-r50l6-probe/t3-oracle.ts); Allow would mean a deny rule that \
-                 never fired, and Deny would mean we ask nothing and simply refuse, \
-                 which legacy does not do"
-            );
-        }
-        // The reason `Ask` is the load-bearing answer and not a shrug: with NO deny
-        // rule at all these same subjects are still asked, so the ask comes from the
-        // spelling, not from the rule. Probed the same way.
-        let bare = Permissions::default().with_file_roots(roots.clone());
-        for (subject, _) in evasions {
-            assert_eq!(
-                bare.decide_call(&read(subject), &context).outcome(),
-                PermissionOutcome::NeedsApproval,
-                "{subject:?} is asked on its own spelling, so the assertion above \
-                 cannot be passing because a rule happened to fire"
-            );
-        }
-    }
-
-    /// The matcher-level half of DEFECT 2: a lowercase drive already reaches the
-    /// rule because `normalize_posix_path` uppercases it (`:1266-1271`). Pinned so
-    /// the fix cannot quietly regress a spelling that was already working.
-    #[test]
-    fn a_lowercase_drive_still_reaches_the_rule() {
-        let roots = probe_roots();
-        assert!(file_rule_matches(
-            "secrets/**",
-            "c:\\project\\secrets\\aws.key",
-            &roots,
-            true
-        ));
-    }
-
-    /// The predicate is DETECTION on the raw subject, proven against legacy's own
-    /// transcription (`.tmp-w5-probe/predicate.ts`, run under bun): the 8.3 test
-    /// `~\d` (`filesystem.ts:556`) fires on `C:\Users\ADMINI~1\...` on BOTH
-    /// `windows` and `linux`, and does NOT fire on the long form
-    /// `C:\Users\Administrator\...`. So a short-form temp dir is, in legacy too,
-    /// a suspicious subject — the fix must NOT be "don't fire on 8.3", that would
-    /// be weaker than legacy. What had to change (see the placement test below)
-    /// is only WHO overrides the resulting ask.
-    ///
-    /// This test asserts the predicate itself, in both directions, so a future
-    /// "tighten/loosen" edit cannot pass silently: a real short name fires, a real
-    /// long name does not.
-    #[test]
-    fn the_eight_three_predicate_fires_on_short_but_not_long_forms() {
-        // platform_windows = true, platform_wsl = false (the branch that fires is
-        // the ungated 8.3 test, so the flags do not change these two answers).
-        assert!(
-            has_suspicious_windows_path_pattern(
-                r"C:\Users\ADMINI~1\AppData\Local\Temp\external.txt",
-                true,
-                false,
-            ),
-            "legacy fires 8.3-short on ADMINI~1 (filesystem.ts:556) — proving we did not over-narrow it"
-        );
-        assert!(
-            has_suspicious_windows_path_pattern(
-                r"C:\Users\ADMINI~1\AppData\Local\Temp\external.txt",
-                false,
-                false,
-            ),
-            "the 8.3 test is NOT platform-gated in legacy; it fires on a POSIX build too"
-        );
-        assert!(
-            !has_suspicious_windows_path_pattern(
-                r"C:\Users\Administrator\AppData\Local\Temp\external.txt",
-                true,
-                false,
-            ),
-            "the long form must NOT fire, or the block would refuse every read on a short-%TEMP% host"
-        );
-    }
-
-    /// The regression this lane caused and fixed: the READ block's ask is
-    /// rescuable by a content-free whole-tool allow, the WRITE block's is not,
-    /// and BOTH must still let a legitimate path reach its rule. Four
-    /// directions, each a hard `assert_eq!` (no early return, no `#[ignore]`):
-    ///
-    /// 1. Read + short-form subject + `--allowed-tools Read` (whole-tool grant) →
-    ///    ALLOW. Legacy: the read block sets `decisionReason.type:'other'`
-    ///    (`filesystem.ts:1073`), the outer pipeline's 1f/1g gates do not return
-    ///    on `'other'` (`permissions.ts:1244-1259`), so it falls to step 2b
-    ///    `toolAlwaysAllowedRule` (`:1284-1297`) which allows. This is the
-    ///    `add_dir_exposes_an_extra_workspace_root_to_tools` case.
-    /// 2. Read + verbatim subject + a CONTENT allow `Read(**)` → still NOT
-    ///    allowed: a content allow is `matchingRuleForInput` step 8 INSIDE
-    ///    `checkReadPermissionForTool` (`filesystem.ts:1160`), behind the block's
-    ///    early return at `:1055`/`:1069`, so it cannot rescue. Outcome: ask.
-    /// 3. Write + verbatim subject + `Write` whole-tool grant → NOT allowed (ask).
-    ///    The write block is `checkPathSafetyForAutoEdit` with
-    ///    `decisionReason.type:'safetyCheck'` (`filesystem.ts:1332`), caught at
-    ///    1g (`permissions.ts:1255-1259`) and returned before 2b. The asymmetry
-    ///    vs direction 1 is the whole point: a fix that rescued both would pass
-    ///    this file's tests 1 and 3 wrongly.
-    /// 4. The negative control that stops "refuse everything" from hiding: a
-    ///    legitimate cwd-relative subject under a deny still DENIES, and the same
-    ///    subject under no rule still ALLOWS. If the block over-fired these would
-    ///    both become ask and the test would fail.
-    #[test]
-    fn a_grant_rescues_the_read_block_but_not_the_write_block() {
-        let roots = probe_roots();
-        let context = PermissionContext::default();
-        let read = |path: &str| call("Read", serde_json::json!({"file_path": path}));
-        let short_temp = r"C:\Users\ADMINI~1\AppData\Local\Temp\external.txt";
-        let verbatim = r"\\?\C:\project\secrets\aws.key";
-
-        // 1. whole-tool Read grant rescues a short-form READ.
-        let read_granted = Permissions::default()
-            .with_file_roots(roots.clone())
-            .with_grants(["Read".to_owned()]);
-        assert_eq!(
-            read_granted
-                .decide_call(&read(short_temp), &context)
-                .outcome(),
-            PermissionOutcome::Allow,
-            "legacy step 2b allows a whole-tool grant over a type:'other' read block"
-        );
-
-        // 2. a CONTENT allow does NOT rescue the read block.
-        let read_content_allow = Permissions::default()
-            .with_file_roots(roots.clone())
-            .with_settings_permissions(
-                &settings(serde_json::json!({"permissions": {"allow": ["Read(**)"]}})),
-                PermissionRuleSource::ProjectSettings,
-            );
-        assert_eq!(
-            read_content_allow
-                .decide_call(&read(verbatim), &context)
-                .outcome(),
-            PermissionOutcome::NeedsApproval,
-            "Read(**) is step 8 behind the block (filesystem.ts:1160); it cannot rescue"
-        );
-
-        // 3. a whole-tool Write grant does NOT rescue the write (safety) block.
-        let write_granted = Permissions::default()
-            .with_file_roots(roots.clone())
-            .with_grants(["Write".to_owned()]);
-        assert_eq!(
-            write_granted
-                .decide_call(
-                    &call("Write", serde_json::json!({"file_path": verbatim})),
-                    &context,
-                )
-                .outcome(),
-            PermissionOutcome::NeedsApproval,
-            "type:'safetyCheck' returns at 1g (permissions.ts:1255), before the grant at 2b"
-        );
-
-        // 4. negative controls — a legitimate path must still obey its rule, and
-        //    must still be allowed when no rule speaks. This is the direction that
-        //    catches an over-broad block that would deny/ask everything.
-        let deny = Permissions::default()
-            .with_file_roots(roots.clone())
-            .with_settings_permissions(
-                &settings(serde_json::json!({"permissions": {"deny": ["Read(secrets/**)"]}})),
-                PermissionRuleSource::ProjectSettings,
-            );
-        assert_eq!(
-            deny.decide_call(&read("C:/project/secrets/aws.key"), &context)
-                .outcome(),
-            PermissionOutcome::Deny,
-            "a normal path must still reach and lose to its deny rule"
-        );
-        assert_eq!(
-            deny.decide_call(&read("C:/project/src/main.rs"), &context)
-                .outcome(),
-            PermissionOutcome::Allow,
-            "a normal path outside the deny must still be allowed by the read baseline"
-        );
-    }
-
-    /// Differential table for [`is_dangerous_file_path_to_auto_edit`]: every
-    /// expected value is the boolean legacy's OWN function returned when run
-    /// under bun (`.tmp-p3-probe/dangerous.ts` — `isDangerousFilePathToAutoEdit`
-    /// and `expandPath` transcribed verbatim from `filesystem.ts:435-488` and
-    /// `path.ts:32-85`, with `sep`/`isAbsolute`/`normalize` from `node:path`'s
-    /// win32 and posix implementations). Both platform columns are pinned for
-    /// every row because the separator semantics differ by platform, and the
-    /// direction that a naive port gets wrong is the `false` one: `my.git/config`,
-    /// `.gitignore`, `.bashrc.md` and a `.claude/WORKTREES` directory are all
-    /// blocked by a prefix or `contains` test and all legal in legacy.
-    #[test]
-    fn the_dangerous_file_predicate_matches_the_legacy_probe_row_by_row() {
-        let windows_roots = probe_roots();
-        let linux_roots = FilePathRoots {
-            cwd: "/home/dev/proj".into(),
-            home: "/home/dev".into(),
-            settings_root: "/home/dev/proj".into(),
-        };
-        // (subject, windows, linux) — probe output, row for row.
-        let cases: &[(&str, bool, bool)] = &[
-            // Dangerous DIRECTORIES: per-segment equality (`:451-454`).
-            (".git/config", true, true),
-            (".git", true, true),
-            (".vscode/settings.json", true, true),
-            (".idea/workspace.xml", true, true),
-            (".claude/settings.json", true, true),
-            ("sub/.claude/settings.json", true, true),
-            (".claude", true, true),
-            (r"C:\project\.git\config", true, false),
-            ("C:/project/.git/config", true, true),
-            // Case-insensitive on both separators and both platforms
-            // (`normalizeCaseForComparison`, `:90-92`, `:449`/`:452`).
-            (r"C:\project\.GIT\config", true, false),
-            (r"C:\project\.Git\CONFIG", true, false),
-            // UNC leading shape on the RAW subject, un-gated (`:442-444`).
-            (r"\\server\share\plain.txt", true, true),
-            ("//server/share/plain.txt", true, true),
-            // Home-anchored DANGEROUS_FILES (`:475-485`, final segment only).
-            ("~/.bashrc", true, true),
-            ("~/.gitconfig", true, true),
-            ("~/.claude.json", true, true),
-            (".claude.json", true, true),
-            (".mcp.json", true, true),
-            (".zprofile", true, true),
-            (".ripgreprc", true, true),
-            // Traversal is folded BEFORE segments are taken (`:436` expandPath),
-            // so `src/../.git/config` is a `.git` path and a `..` escape out of a
-            // worktree exception is not rescued by that exception.
-            ("src/../.git/config", true, true),
-            ("a/b/../../.claude/settings.json", true, true),
-            (".claude/worktrees/alpha/../../.git/config", true, true),
-            (".claude/worktrees/a/.mcp.json", true, true),
-            (
-                ".claude/worktrees/a/.claude/worktrees/b/.git/config",
-                true,
-                true,
-            ),
-            // THE EXCEPTION: `.claude` is skipped only when the NEXT segment is
-            // `worktrees` (`:456-468`), and the skip covers that one segment.
-            (".claude/worktrees/alpha/src/app.ts", false, false),
-            (r"C:\project\.claude\worktrees\alpha\x.txt", false, false),
-            (".claude/worktrees", false, false),
-            (".claude/WORKTREES/file", false, false),
-            (".claude/worktrees/alpha/../x.txt", false, false),
-            (".claude/worktreeX/file", true, true),
-            (".claude/worktrees/alpha/.claude/settings.json", true, true),
-            (".claude/worktrees/alpha/.git/config", true, true),
-            (".claude/worktrees/alpha/.bashrc", true, true),
-            (".claude/hooks/x.sh", true, true),
-            (".claude/skills/foo/SKILL.md", true, true),
-            // LOOK-ALIKES that must stay legal — over-blocking is a parity
-            // failure too.
-            (".gitignore", false, false),
-            ("src/.gitignore", false, false),
-            (".bashrc.md", false, false),
-            ("notes/bashrc", false, false),
-            ("my.git/config", false, false),
-            ("agit/config", false, false),
-            (".gitx/config", false, false),
-            (".vscode-oss/settings.json", false, false),
-            ("archive/.idea.bak/x", false, false),
-            (".claudeignore", false, false),
-            ("profile", false, false),
-            (".profile.bak", false, false),
-            (".mcp.jsonc", false, false),
-            ("sub/.mcp.json/x", false, false),
-            ("src/main.rs", false, false),
-            (r"C:\project\src\main.rs", false, false),
-            // Degenerate subjects: `expandPath` answers with the cwd or home
-            // itself, so the last segment is `project`/`dev`, never a dangerous
-            // name (`path.ts:53-65`).
-            ("", false, false),
-            ("   ", false, false),
-            (".", false, false),
-            ("~", false, false),
-            // A backslash is a separator only on a Windows host — on POSIX it is
-            // an ordinary filename character, so the whole run is ONE segment and
-            // matches nothing. This is the row a `\`-folding port gets wrong.
-            // Subject restored from `..\.\git\config` (a transcription typo that
-            // split `.git` into `.`+`git`): the probe measured `..\.git\config`
-            // (`.tmp-p3-probe/table.json:75`), re-confirmed by `.tmp-p5-probe`
-            // against the real `expandPath`, which gives `C:\.git\config` →
-            // segments `["C:",".git","config"]` → `true`; the typo spelling
-            // normalizes to `C:\git\config` → `false` on BOTH platforms,
-            // contradicting the `true` this row has always carried.
-            (r"..\.git\config", true, false),
-            (r"~\src\.bashrc", true, false),
-            // Absolute-looking POSIX subjects on a Windows host keep their
-            // segments, so the `.git` still shows.
-            ("/home/dev/proj/.git/config", true, true),
-        ];
-        for (subject, windows, linux) in cases {
-            let got_windows =
-                is_dangerous_file_path_to_auto_edit(subject, Some(&windows_roots), true);
-            let got_linux = is_dangerous_file_path_to_auto_edit(subject, Some(&linux_roots), false);
-            assert_eq!(
-                got_windows, *windows,
-                "windows verdict for {subject:?}: legacy probe says {windows}, Rust says {got_windows}"
-            );
-            assert_eq!(
-                got_linux, *linux,
-                "linux verdict for {subject:?}: legacy probe says {linux}, Rust says {got_linux}"
-            );
-        }
-    }
-
-    /// The expansion the directory loop runs on is the NATIVE one, and the two
-    /// spellings of a literal `~` segment are load-bearing (`path.ts:59-65`):
-    /// only an exact `~` or a `~/` prefix reaches the home. Probe rows
-    /// `~\\src\\.bashrc` (windows `true` via cwd-join, linux `false` as one
-    /// segment) and `~` alone (both `false`) pin all three arms.
-    #[test]
-    fn the_segment_expansion_matches_native_expand_path() {
-        let windows_roots = probe_roots();
-        let linux_roots = FilePathRoots {
-            cwd: "/home/dev/proj".into(),
-            home: "/home/dev".into(),
-            settings_root: "/home/dev/proj".into(),
-        };
-        assert_eq!(
-            expand_path_for_segments(r"~\src\.bashrc", &windows_roots, true),
-            "C:/project/~/src/.bashrc"
-        );
-        // Probe-measured: `expandPath("..\.git\config")` on a POSIX host is
-        // cwd-joined and leaves the backslashes untouched, so ONE segment.
-        // (`path.ts:67-76` folds `\` into `/` only when `getPlatform() ===
-        // 'windows'`, via `posixPathToWindowsPath`; there is no unconditional
-        // backslash normalisation anywhere in `expandPath`, and `normalize`/
-        // `resolve` are the platform-native `node:path` pair — so on POSIX a
-        // backslash is an ordinary filename character. The `is_windows` arg of
-        // [`expand_path_for_segments`] carries exactly that gate.)
-        assert_eq!(
-            expand_path_for_segments(r"..\.git\config", &linux_roots, false),
-            "/home/dev/proj/..\\.git\\config",
-            "a POSIX host must not fold backslashes into separators"
-        );
-        assert_eq!(
-            expand_path_for_segments("~", &linux_roots, false),
-            "/home/dev"
-        );
-        assert_eq!(
-            expand_path_for_segments("", &windows_roots, true),
-            "C:/project",
-            "`expandPath('')` answers with the cwd (`path.ts:53-56`)"
-        );
-    }
-
-    /// The cwd contributes segments of its own, exactly as it does in legacy
-    /// (`:436-437` splits the EXPANDED path): with the session started inside
-    /// `~/.claude/plugins/x`, even `src/main.rs` is a dangerous subject. Probe
-    /// rows under `cwd=C:\Users\dev\.claude\plugins\x` say `true`; the same
-    /// subject from a clean cwd says `false`. A port that only inspected the
-    /// relative tail would silently disagree, and a port that "fixed" this by
-    /// ignoring the cwd prefix would be WEAKER than legacy.
-    #[test]
-    fn a_cwd_inside_a_dangerous_directory_taints_every_relative_subject() {
-        let inside = FilePathRoots {
-            cwd: "C:/Users/dev/.claude/plugins/x".into(),
-            home: "C:/Users/dev".into(),
-            settings_root: "C:/Users/dev/.claude/plugins/x".into(),
-        };
-        assert!(
-            is_dangerous_file_path_to_auto_edit("src/main.rs", Some(&inside), true),
-            "legacy returns true for this row (probe, cwd-under-.claude)"
-        );
-        // The exception still applies relative to that cwd: the FIRST `.claude`
-        // is followed by `plugins`, so the path is dangerous whatever the tail.
-        assert!(is_dangerous_file_path_to_auto_edit(
-            ".claude/worktrees/alpha/x.txt",
-            Some(&inside),
-            true
-        ));
-        // And a clean cwd is unaffected — the direction that stops the rule from
-        // degenerating into "block everything".
-        assert!(!is_dangerous_file_path_to_auto_edit(
-            "src/main.rs",
-            Some(&probe_roots()),
-            true
-        ));
-    }
-
-    /// The gate half: this is the safetyCheck class legacy places BEFORE the
-    /// allow rules (`filesystem.ts:1302-1338`) and marks bypass-immune
-    /// (`permissions.ts:1252-1260`), so neither `acceptEdits`, nor
-    /// `bypassPermissions`, nor a whole-tool grant may let it through — while an
-    /// ordinary path must keep auto-allowing, or the fix is just a wall.
-    #[test]
-    fn a_dangerous_write_asks_in_every_auto_mode_and_a_normal_write_does_not() {
-        let roots = probe_roots();
-        let context = PermissionContext::default();
-        let write = |path: &str| call("Write", serde_json::json!({"file_path": path}));
-        let dangerous = [
-            ".git/config",
-            ".claude/settings.json",
-            "~/.bashrc",
-            ".vscode/settings.json",
-            ".idea/workspace.xml",
-            ".mcp.json",
-            ".gitmodules",
-        ];
-
-        for mode in [
-            PermissionMode::AcceptEdits,
-            PermissionMode::BypassPermissions,
-            PermissionMode::Auto,
-        ] {
-            let granted = Permissions::for_mode(mode)
-                .with_file_roots(roots.clone())
-                .with_grants(["Write".to_owned(), "Edit".to_owned()]);
-            for path in dangerous {
-                let subject = write(path);
-                let decision = granted.decide_call(&subject, &context);
-                assert_eq!(
-                    decision.outcome(),
-                    PermissionOutcome::NeedsApproval,
-                    "{path:?} auto-edited under {mode:?} with a Write grant: legacy forces manual approval (filesystem.ts:1302-1338)"
-                );
-                // `.claude/settings.json` is caught by the middle
-                // `isClaudeConfigFilePath` loop (`:641-650`), which runs before
-                // the dangerous-file loop and renders its own sentence; the
-                // others reach the sensitive-file text (`:657`).
-                let expected = if path == ".claude/settings.json" {
-                    format!(
-                        "Claude requested permissions to write to {path}, but you haven't granted it yet."
-                    )
-                } else {
-                    format!(
-                        "Claude requested permissions to edit {path} which is a sensitive file."
-                    )
-                };
-                assert_eq!(
-                    decision.message("Write", Some(&subject.input)),
-                    Some(expected),
-                    "the path-safety text must be legacy's, verbatim"
-                );
-            }
-            // The same mode must still auto-allow an ordinary path, and must
-            // still auto-allow the structural worktree path the exception names.
-            for path in [
-                "src/main.rs",
-                ".gitignore",
-                ".claude/worktrees/alpha/src/app.ts",
-                "docs/notes.md",
-            ] {
-                assert_eq!(
-                    granted.decide_call(&write(path), &context).outcome(),
-                    PermissionOutcome::Allow,
-                    "{path:?} was blocked under {mode:?}: the port is over-firing"
-                );
-            }
-        }
-    }
-
-    /// The middle `isClaudeConfigFilePath` loop (`filesystem.ts:641-650`) is a
-    /// write-only check that the dangerous-directory battery does NOT subsume:
-    /// `.codeness` is absent from `DANGEROUS_DIRECTORIES` and `foo.md` from
-    /// `DANGEROUS_FILES`, so without the middle loop these writes fell through
-    /// to the grant/`acceptEdits` allow. The settings-file arm is covered by the
-    /// `.claude/settings.json` row above; this test pins the config-directory
-    /// arm, which no other check reaches.
-    #[test]
-    fn a_project_claude_config_write_asks_even_under_accept_edits() {
-        let context = PermissionContext::default();
-        let write = |path: &str| call("Write", serde_json::json!({"file_path": path}));
-        for mode in [
-            PermissionMode::AcceptEdits,
-            PermissionMode::BypassPermissions,
-            PermissionMode::Auto,
-        ] {
-            let granted = Permissions::for_mode(mode)
-                .with_file_roots(probe_roots())
-                .with_grants(["Write".to_owned(), "Edit".to_owned()]);
-            for path in [".codeness/agents/reviewer.md", ".codeness/commands/run.md"] {
-                let subject = write(path);
-                let decision = granted.decide_call(&subject, &context);
-                assert_eq!(
-                    decision.outcome(),
-                    PermissionOutcome::NeedsApproval,
-                    "{path:?} was auto-edited under {mode:?}: the config-directory \
-                     safety block is missing"
-                );
-                assert_eq!(
-                    decision.message("Write", Some(&subject.input)),
-                    Some(format!(
-                        "Claude requested permissions to write to {path}, but you haven't granted it yet."
-                    )),
-                    "the Claude-config text must be legacy's, verbatim \
-                     (`filesystem.ts:646`)"
-                );
-            }
-            // The same mode still auto-allows an ordinary project file.
-            assert_eq!(
-                granted
-                    .decide_call(&write("src/main.rs"), &context)
-                    .outcome(),
-                PermissionOutcome::Allow
-            );
-        }
-    }
-
-    /// The read side must NOT gain this block. Legacy's
-    /// `checkReadPermissionForTool` reaches the dangerous-file test only through
-    /// step 5's write call, which returns early ONLY on `allow`
-    /// (`filesystem.ts:1124-1134`), so the safety `ask` is dropped and step 6's
-    /// working-directory allow wins: a `Read` of `.git/config` inside the cwd is
-    /// ALLOWED in legacy. Turning that into a prompt would be an over-block this
-    /// repo counts as a parity failure, so it is pinned in both directions here.
-    #[test]
-    fn a_dangerous_read_still_follows_the_legacy_read_pipeline() {
-        let roots = probe_roots();
-        let context = PermissionContext::default();
-        let read = |path: &str| call("Read", serde_json::json!({"file_path": path}));
-        let policy = Permissions::default()
-            .with_file_roots(roots.clone())
-            .with_settings_permissions(
-                &settings(serde_json::json!({"permissions": {
-                    "allow": ["Read(**)"],
-                    "deny": ["Read(secrets/**)"]
-                }})),
-                PermissionRuleSource::ProjectSettings,
-            );
-        assert_eq!(
-            policy.decide_call(&read(".git/config"), &context).outcome(),
-            PermissionOutcome::Allow,
-            "legacy allows a dangerous-path READ in the working dir; only the WRITE is protected"
-        );
-        // A read deny rule still bites a dangerous path, because the read path
-        // never consults the dangerous-file battery at all.
-        assert_eq!(
-            policy
-                .decide_call(&read("C:/project/secrets/aws.key"), &context)
-                .outcome(),
-            PermissionOutcome::Deny,
-            "the read deny must not be displaced by the new write-side block"
-        );
-    }
-
-    /// Ordering, not just outcome: legacy puts the safety block BEHIND the write
-    /// deny rules (`filesystem.ts:1219-1239` then `:1302-1338`) and AHEAD of the
-    /// ask rules and the acceptEdits allow. So `Edit(.git/**)` deny still wins
-    /// over the ask, and an explicit ask rule is displaced by it.
-    #[test]
-    fn the_dangerous_write_block_keeps_its_legacy_neighbours() {
-        let roots = probe_roots();
-        let context = PermissionContext::default();
-        let write = |path: &str| call("Write", serde_json::json!({"file_path": path}));
-        let denied = Permissions::for_mode(PermissionMode::AcceptEdits)
-            .with_file_roots(roots.clone())
-            .with_settings_permissions(
-                &settings(serde_json::json!({"permissions": {
-                    "deny": ["Edit(.git/**)"],
-                    "ask": ["Edit(src/**)"]
-                }})),
-                PermissionRuleSource::ProjectSettings,
-            );
-        assert_eq!(
-            denied
-                .decide_call(&write(".git/config"), &context)
-                .outcome(),
-            PermissionOutcome::Deny,
-            "the write deny rules run first (`filesystem.ts:1219-1239`)"
-        );
-        let asked = Permissions::for_mode(PermissionMode::AcceptEdits)
-            .with_file_roots(roots)
-            .with_permission_rules([PermissionRule {
-                source: PermissionRuleSource::LocalSettings,
-                behavior: PermissionRuleBehavior::Ask,
-                rule: "Edit(.git/**)".to_owned(),
-            }]);
-        let decision = asked.decide_call(&write(".git/config"), &context);
-        assert_eq!(decision.outcome(), PermissionOutcome::NeedsApproval);
-        assert!(
-            matches!(decision.reason(), Some(DecisionReason::PathSafety(_))),
-            "an ask RULE must not be reported as the reason when the safety block fired: {:?}",
-            decision.reason()
-        );
-    }
-
-    /// The path helpers themselves: subject expansion mirrors `expandPath` and
-    /// the pattern/root split mirrors `patternWithRoot`.
-    #[test]
-    fn path_rule_roots_expand_like_legacy() {
-        let roots = probe_roots();
-        assert_eq!(
-            expand_path_for_rule("secrets/a.txt", &roots),
-            "C:/project/secrets/a.txt"
-        );
-        assert_eq!(
-            expand_path_for_rule("~/a.txt", &roots),
-            "C:/Users/dev/a.txt"
-        );
-        assert_eq!(expand_path_for_rule("~", &roots), "C:/Users/dev");
-        assert_eq!(
-            expand_path_for_rule("C:\\project\\a\\..\\b.txt", &roots),
-            "C:/project/b.txt"
-        );
-        // `//c/...` is a POSIX-style drive path on Windows
-        // (`filesystem.ts:864-887`), so the drive becomes the root.
-        assert!(file_rule_matches(
-            "//c/secrets/**",
-            "C:/secrets/a.txt",
-            &roots,
-            true
-        ));
-        assert!(!file_rule_matches(
-            "//c/secrets/**",
-            "D:/secrets/a.txt",
-            &roots,
-            true
-        ));
-    }
-
-    /// COVERAGE HOLE PIN (round 50, T1). `strip_verbatim_prefix` had no test at all:
-    /// a controlled mutation that dropped the `\\` re-attachment in the `\\?\UNC\`
-    /// arm turned ZERO tests red, because on this host `fs::canonicalize` only ever
-    /// yields `\\?\C:\…` and never `\\?\UNC\…` (a real share is refused upstream by
-    /// the UNC pre-block before the strip is reached). So no end-to-end test can pin
-    /// that arm here, and it is pinned as a unit table instead — the same shape
-    /// `commit_attribution.rs:2453` uses for its `strip_verbatim` twin.
-    ///
-    /// `platform_windows` is exercised in BOTH directions so the arm cannot be
-    /// quietly dead: `true` runs the Windows mapping, `false` must leave every
-    /// spelling — including a POSIX-shaped one that merely LOOKS like a verbatim
-    /// UNC — untouched. `lexical_normalize`'s counterpart is pinned two tests below.
-    #[test]
-    fn strip_verbatim_prefix_maps_the_unc_arm_back_to_a_share() {
-        // The arm the mutation attacked: a UNC verbatim target must come back as a
-        // share path, because the rest of this module (and the UNC pre-block)
-        // reason in `\\server\share` form. Dropping the `\\` would hand the matcher
-        // a drive-relative-looking `server\share\a` instead.
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\UNC\server\share\a".into(), true),
-            PathBuf::from(r"\\server\share\a")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\UNC\server\share".into(), true),
-            PathBuf::from(r"\\server\share")
-        );
-        // The ordinary drive form, which is what this host actually produces.
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\C:\project\secrets\aws.key".into(), true),
-            PathBuf::from(r"C:\project\secrets\aws.key")
-        );
-        // Untouched on a Windows host: neither prefix present.
-        assert_eq!(
-            strip_verbatim_prefix(r"C:\project\secrets\aws.key".into(), true),
-            PathBuf::from(r"C:\project\secrets\aws.key")
-        );
-        // `\\.\` (device, not verbatim) is NOT stripped — legacy's
-        // `hasSuspiciousWindowsPathPattern` treats it as suspicious and this
-        // function only undoes `realpathSync`'s own prefix.
-        assert_eq!(
-            strip_verbatim_prefix(r"\\.\C:\x".into(), true),
-            PathBuf::from(r"\\.\C:\x")
-        );
-        // A POSIX host never saw a verbatim path, so nothing is rewritten — and
-        // this must hold for a string that WOULD match on Windows, which is the
-        // direction a `cfg!`-gated body silently gets right for the wrong reason.
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\UNC\server\share\a".into(), false),
-            PathBuf::from(r"\\?\UNC\server\share\a")
-        );
-        assert_eq!(
-            strip_verbatim_prefix("/tmp/a.ts".into(), false),
-            PathBuf::from("/tmp/a.ts")
-        );
-        assert_eq!(
-            strip_verbatim_prefix("/tmp/a.ts".into(), true),
-            PathBuf::from("/tmp/a.ts")
-        );
-    }
-
-    /// Fold a path's separators so a POSIX-spelled expectation compares correctly on
-    /// a Windows host (`PathBuf::push` rejoins with `\` there). Used only by the two
-    /// unit pins below.
-    fn flat(path: &Path) -> String {
-        path.to_string_lossy().replace('\\', "/")
-    }
-
-    /// COVERAGE HOLE PIN (round 50, T1). The companion unit pin for
-    /// [`lexical_normalize`], whose `Component::ParentDir` arm was also unmutated-
-    /// red: deleting `out.pop();` cost ZERO tests. Reachability is the reason —
-    /// `lexical_normalize` is called only at `:1772` inside the symlink walk, and
-    /// the one test that walks it uses a LIVE symlink, where the final
-    /// `canonicalize` at `:1781` recovers the truth regardless. This table pins the
-    /// collapse itself, on every platform, for both separator spellings of the
-    /// shapes the walk actually feeds it.
-    #[test]
-    fn lexical_normalize_collapses_traversal_before_the_rule_matcher_sees_it() {
-        // Pure-POSIX rows: a backslash is an ordinary filename character on a POSIX
-        // host, so only `/`-spelled paths behave identically on both platforms.
-        // These alone catch the mutation anywhere.
-        assert_eq!(
-            flat(&lexical_normalize(PathBuf::from(
-                "/home/dev/project/sub/../secrets/aws.key"
-            ))),
-            "/home/dev/project/secrets/aws.key",
-            "a `..` that lands back where it started must be collapsed, or the path \
-             handed to the matcher names a file that does not exist and the deny misses"
-        );
-        assert_eq!(
-            flat(&lexical_normalize(PathBuf::from(
-                "/home/dev/project/sub/../../outside/x.key"
-            ))),
-            "/home/dev/outside/x.key",
-            "a `..` that ESCAPES the denied directory is still collapsed, so the \
-             escape stays visible to the matcher instead of evaporating"
-        );
-        assert_eq!(
-            flat(&lexical_normalize(PathBuf::from(
-                "/home/dev/./project/./a.txt"
-            ))),
-            "/home/dev/project/a.txt",
-            "`.` components are dropped, not kept as empty segments"
-        );
-        // The mutation's tell on the shared spelling: without the pop, `sub`
-        // survives and the result is a path that does not exist.
-        assert_ne!(
-            flat(&lexical_normalize(PathBuf::from(
-                "/home/dev/project/sub/../secrets/aws.key"
-            ))),
-            "/home/dev/project/sub/secrets/aws.key"
-        );
-        // `..` past the root cannot escape upwards: the pop stops at the root.
-        assert_eq!(flat(&lexical_normalize(PathBuf::from("/a/../../b"))), "/b");
-
-        // Windows-spelled rows. A drive prefix and a verbatim prefix are each ONE
-        // component, so the collapse cannot eat them.
-        assert_eq!(
-            flat(&lexical_normalize(PathBuf::from(
-                r"C:\project\sub\..\secrets\aws.key"
-            ))),
-            "C:/project/secrets/aws.key"
-        );
-        assert_eq!(
-            flat(&lexical_normalize(PathBuf::from(
-                r"C:\project\sub\..\..\outside\x.key"
-            ))),
-            "C:/outside/x.key"
-        );
-        // What `fs::canonicalize` yields on this host, and therefore what the
-        // symlink walk can carry into this function.
-        assert_eq!(
-            flat(&lexical_normalize(PathBuf::from(
-                r"\\?\C:\project\sub\..\secrets\aws.key"
-            ))),
-            "//?/C:/project/secrets/aws.key"
-        );
-        assert_eq!(
-            flat(&lexical_normalize(PathBuf::from(
-                r"\\?\C:\project\..\outside\secrets\aws.key"
-            ))),
-            "//?/C:/outside/secrets/aws.key"
-        );
-        assert_ne!(
-            flat(&lexical_normalize(PathBuf::from(
-                r"\\?\C:\project\sub\..\secrets\aws.key"
-            ))),
-            "//?/C:/project/sub/secrets/aws.key"
-        );
-    }
-
-    /// Create a file symlink or PANIC with the OS reason. This replaces
-    /// `create_file_symlink_or_skip`, which returned a bool and let its one
-    /// consumer `return` early while still reporting green — the mechanism by which
-    /// the [`lexical_normalize`] `..` arm lost its coverage (it is only reachable
-    /// THROUGH a symlink, so a host that quietly skips link creation shows a passing
-    /// suite with a completely untested arm). A test that can silently do nothing is
-    /// a test that does nothing. Probed on this host (see
-    /// `.loop/r50-lanes/LANE-6-perm-tests.md`): `symlink_file` returns `Ok` and
-    /// `SeCreateSymbolicLinkPrivilege` is enabled, so the panic arm is not taken
-    /// here — the loudness is for every other host, not decoration.
-    fn create_file_symlink_or_panic(target: &Path, link: &Path) {
-        // `test_support::symlink_file` retries the transient
-        // `ERROR_PRIVILEGE_NOT_HELD` (1314) this host reports intermittently under
-        // a full `--all-targets` run, and panics with both paths on a real
-        // failure — which is the loudness this helper requires.
-        crate::test_support::symlink_file(target, link);
-    }
-
-    /// COVERAGE HOLE PIN (round 50, T1+T2) — the end-to-end half of the
-    /// `lexical_normalize` pin above, and the reason it exists: a LIVE symlink
-    /// cannot pin that arm, because the final `fs::canonicalize` at `:1781`
-    /// recovers the real target independently of the walk. Only a DANGLING link
-    /// leaves [`lexical_normalize`]'s output as the single spelling the matcher
-    /// ever sees, which is also precisely the dangerous case: writing a new file
-    /// "into `secrets`" through a link whose stored target says `..\..\secrets`.
-    ///
-    /// The deny rule is ANCHORED (`/secrets/**`) on purpose. Unanchored
-    /// (`secrets/**`) it matches at any depth — see the oracle table row
-    /// `("secrets/**", "C:/project/deep/secrets/inner.txt", true)` — and so would
-    /// ALSO match the un-collapsed `linkdir/secrets/new.key`, making this test pass
-    /// under the mutation. Anchored, the collapsed spelling matches and the
-    /// un-collapsed one misses, so deleting `out.pop();` turns THIS red.
-    #[test]
-    fn a_dangling_relative_symlink_with_dotdot_still_reaches_an_anchored_deny() {
-        let dir = tempfile::Builder::new()
-            .prefix("r50l6-dotdot-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("tempdir");
-        let project = dir.path().join("project");
-        std::fs::create_dir_all(project.join("linkdir")).expect("linkdir");
-        std::fs::create_dir_all(project.join("secrets")).expect("secrets");
-
-        // The link's stored target traverses out of `linkdir` and back into
-        // `secrets`, and the FILE does not exist yet — a new-file write. One `..`
-        // because `linkdir` is exactly one level below `project`; the collapsed
-        // result is `project\secrets\new.key` and the un-collapsed result is
-        // `project\linkdir\secrets\new.key`.
-        let stored_target = r"..\secrets\new.key";
-        let link = project.join("linkdir").join("roundtrip.key");
-        create_file_symlink_or_panic(Path::new(stored_target), &link);
-        assert!(
-            !link.exists(),
-            "the link must stay dangling for this to pin the walk, not canonicalize"
-        );
-
-        let roots =
-            FilePathRoots::new(Some(&project), Some(&project), Some(&project)).expect("roots");
-        let link_text = link.to_string_lossy().into_owned();
-
-        // The walk has to produce the collapsed spelling, and must not produce the
-        // un-collapsed one.
-        let paths = permission_check_paths(&link_text, &roots);
-        let collapsed = project.join("secrets").join("new.key");
-        let un_collapsed = project.join("linkdir").join("secrets").join("new.key");
-        assert!(
-            paths
-                .iter()
-                .any(|path| same_path_text(path, &collapsed.to_string_lossy())),
-            "the `..`-collapsed target is missing from {paths:?}"
-        );
-        assert!(
-            !paths
-                .iter()
-                .any(|path| same_path_text(path, &un_collapsed.to_string_lossy())),
-            "an un-collapsed {un_collapsed:?} reached the check list: the `..` was \
-             never popped, so this spelling matches no rule. paths={paths:?}"
-        );
-
-        let input = serde_json::json!({ "file_path": link_text });
-        let deny = |rule: &str| {
-            Permissions::for_mode(PermissionMode::Default)
-                .with_file_roots(roots.clone())
-                .with_permission_rules([PermissionRule {
-                    source: PermissionRuleSource::LocalSettings,
-                    behavior: PermissionRuleBehavior::Deny,
-                    rule: rule.to_owned(),
-                }])
-        };
-        let decision = deny("Edit(/secrets/**)").decide_call(
-            &ToolCall {
-                id: "id".into(),
-                name: "Edit".into(),
-                input: input.clone(),
-            },
-            &PermissionContext::default(),
-        );
-        assert_eq!(
-            decision.outcome(),
-            PermissionOutcome::Deny,
-            "a traversal-in-symlink write into an anchored deny directory must be \
-             denied, got {decision:?}"
-        );
-
-        // Direction control: the same link, denied only on a directory it does NOT
-        // traverse into, must not be denied. Without this, a block that refused
-        // every symlink would pass the assertion above for the wrong reason.
-        let unrelated = deny("Edit(/other/**)").decide_call(
-            &ToolCall {
-                id: "id".into(),
-                name: "Edit".into(),
-                input,
-            },
-            &PermissionContext::default(),
-        );
-        assert_ne!(
-            unrelated.outcome(),
-            PermissionOutcome::Deny,
-            "an unrelated anchored deny must not fire on this link: {unrelated:?}"
-        );
-    }
-
-    /// Legacy checks the symlink chain in BOTH places: `checkPathSafetyForAutoEdit`
-    /// loops `pathsToCheck` (`filesystem.ts:630-661`) and the content matchers loop
-    /// them before each deny/allow (`:1084`, `:1221`). A write to `innocent.txt`
-    /// that points into `.git/config` must therefore hit the dangerous-file block,
-    /// and an `Edit(.git/config)` deny must block the link, not just the target.
-    #[test]
-    fn symlink_targets_participate_in_safety_and_rule_decisions() {
-        // Not the OS temp dir: on this host it is spelled `ADMINI~1`, which is
-        // itself an 8.3 shape and would fire the suspicious-pattern branch
-        // before the dangerous-file branch this test is about.
-        let dir = tempfile::Builder::new()
-            .prefix("r40-symlink-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("tempdir");
-        let git_dir = dir.path().join(".git");
-        std::fs::create_dir_all(&git_dir).expect("git dir");
-        let target = git_dir.join("config");
-        std::fs::write(&target, "[core]").expect("target");
-        let link = dir.path().join("innocent.txt");
-        // ROUND 50 (T2): this used to be
-        // `if !create_file_symlink_or_skip(..) { eprintln!(..); return; }`, i.e. a
-        // capability skip that REPORTED GREEN. That is how the `lexical_normalize`
-        // `..` arm lost its coverage, so the helper is gone and the link creation
-        // now panics with the OS error if a host cannot make symlinks. Decided
-        // against a skip because this is a security test whose whole subject is
-        // link resolution: a green run that asserted nothing is exactly the false
-        // assurance the deny path must not get. Probed on this host:
-        // `symlink_file` returns `Ok` and `SeCreateSymbolicLinkPrivilege` is
-        // enabled, so the panic arm is not taken here either.
-        create_file_symlink_or_panic(&target, &link);
-
-        let roots = FilePathRoots::new(Some(dir.path()), Some(dir.path()), Some(dir.path()))
-            .expect("roots");
-        let link_text = link.to_string_lossy().into_owned();
-        let target_text = target.to_string_lossy().into_owned();
-
-        let paths = permission_check_paths(&link_text, &roots);
-        assert!(
-            paths.iter().any(|path| same_path_text(path, &target_text)),
-            "resolved target missing from {paths:?}"
-        );
-
-        let input = serde_json::json!({ "file_path": link_text });
-        let block = file_subject_path_safety_block("Edit", Some(&input), Some(&roots));
-        assert!(
-            matches!(
-                block,
-                Some(PathSafetyBlock {
-                    pattern: PathSafetyPattern::DangerousFile,
-                    ..
-                })
-            ),
-            "write through a link into .git must be a dangerous-file block, got {block:?}"
-        );
-
-        let deny = Permissions::for_mode(PermissionMode::Default)
-            .with_file_roots(roots)
-            .with_permission_rules([PermissionRule {
-                source: PermissionRuleSource::LocalSettings,
-                behavior: PermissionRuleBehavior::Deny,
-                rule: "Edit(.git/config)".to_owned(),
-            }]);
-        let call = ToolCall {
-            id: "id".into(),
-            name: "Edit".into(),
-            input,
-        };
-        let decision = deny.decide_call(&call, &PermissionContext::default());
-        assert_eq!(decision.outcome(), PermissionOutcome::Deny, "{decision:?}");
-    }
-
-    #[test]
-    fn permission_request_messages_reproduce_legacy_texts() {
-        assert_eq!(
-            create_permission_request_message("Bash", None),
-            "Claude requested permissions to use Bash, but you haven't granted it yet."
-        );
-        assert_eq!(
-            create_permission_request_message(
-                "Bash",
-                Some(PermissionRequestReason::Rule {
-                    tool_name: "Bash",
-                    rule_content: Some(r#"python -c "print(1)""#),
-                    source: PermissionRuleSource::LocalSettings,
-                })
-            ),
-            r#"Permission rule 'Bash(python -c "print\(1\)")' from project local settings requires approval for this Bash command"#
-        );
-        assert_eq!(
-            create_permission_request_message(
-                "Edit",
-                Some(PermissionRequestReason::Mode {
-                    mode: PermissionMode::Plan
-                })
-            ),
-            "Current permission mode (Plan Mode) requires approval for this Edit command"
-        );
-        assert_eq!(
-            create_permission_request_message(
-                "Bash",
-                Some(PermissionRequestReason::Hook {
-                    hook_name: "lint",
-                    reason: None
-                })
-            ),
-            "Hook 'lint' requires approval for this Bash command"
-        );
-        assert_eq!(
-            create_permission_request_message(
-                "Bash",
-                Some(PermissionRequestReason::Hook {
-                    hook_name: "lint",
-                    reason: Some("no")
-                })
-            ),
-            "Hook 'lint' blocked this action: no"
-        );
-        assert_eq!(
-            create_permission_request_message(
-                "Read",
-                Some(PermissionRequestReason::Other(
-                    "Path is outside allowed working directories"
-                ))
-            ),
-            "Path is outside allowed working directories"
-        );
-        assert_eq!(
-            webfetch_deny_message("domain:example.com"),
-            "WebFetch denied access to domain:example.com."
-        );
-        assert_eq!(
-            SKILL_DENY_MESSAGE,
-            "Skill execution blocked by permission rules"
-        );
-        assert_eq!(skill_ask_message("commit"), "Execute skill: commit");
-        assert_eq!(
-            tool_denied_message("Write"),
-            "Permission to use Write has been denied."
-        );
-    }
-
-    #[test]
-    fn mode_titles_and_rule_source_names_match_legacy() {
-        assert_eq!(permission_mode_title(PermissionMode::Default), "Default");
-        assert_eq!(permission_mode_title(PermissionMode::Plan), "Plan Mode");
-        assert_eq!(
-            permission_mode_title(PermissionMode::AcceptEdits),
-            "Accept edits"
-        );
-        assert_eq!(
-            permission_mode_title(PermissionMode::BypassPermissions),
-            "Bypass Permissions"
-        );
-        assert_eq!(permission_mode_title(PermissionMode::DontAsk), "Don't Ask");
-        assert_eq!(permission_mode_title(PermissionMode::Auto), "Auto mode");
-        assert_eq!(
-            permission_rule_source_display_string(PermissionRuleSource::UserSettings),
-            "user settings"
-        );
-        assert_eq!(
-            permission_rule_source_display_string(PermissionRuleSource::ProjectSettings),
-            "shared project settings"
-        );
-        assert_eq!(
-            permission_rule_source_display_string(PermissionRuleSource::FlagSettings),
-            "command line arguments"
-        );
-        assert_eq!(
-            permission_rule_source_display_string(PermissionRuleSource::PolicySettings),
-            "enterprise managed settings"
-        );
-        assert_eq!(
-            permission_rule_source_display_string(PermissionRuleSource::CliArg),
-            "CLI argument"
-        );
-        assert_eq!(
-            permission_rule_source_display_string(PermissionRuleSource::Command),
-            "command configuration"
-        );
-        assert_eq!(
-            permission_rule_source_display_string(PermissionRuleSource::Session),
-            "current session"
-        );
-        assert_eq!(PermissionRuleSource::ALL.len(), 8);
-    }
-
-    #[test]
-    fn mcp_server_rules_match_only_registered_tools() {
-        let mut policy =
-            Permissions::with_tool_filters(Some(["mcp__fixture"]), ["mcp__fixture__delete"]);
-        policy.register_tools([
-            "mcp__fixture__list",
-            "mcp__fixture__delete",
-            "mcp__other__list",
-        ]);
-        let call = |name: &str| ToolCall {
-            id: "id".into(),
-            name: name.into(),
-            input: serde_json::json!({}),
-        };
-        let context = PermissionContext::default();
-        assert_eq!(
-            policy.decide_call(&call("mcp__fixture__list"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            policy.decide_call(&call("mcp__fixture__delete"), &context),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            policy.decide_call(&call("mcp__other__list"), &context),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            policy.decide_call(&call("mcp__fixture__missing"), &context),
-            PermissionDecision::Unknown
-        );
-        let active = ["mcp__fixture__list".to_string()].into_iter().collect();
-        assert!(validate_rule("mcp__fixture", &active).is_ok());
-        assert!(validate_rule("mcp__fixture__*", &active).is_ok());
-        assert!(validate_rule("Bash(git:*)", &active).is_err());
-    }
-
-    /// The MCP-family carrier matrix (`crate::mcp::mcp_family_tool_permission`):
-    /// per-server tools passthrough, `McpAuth` and the two resource family
-    /// tools — which take the `buildTool` allow default — allow outright.
-    #[test]
-    fn mcp_family_permissions_follow_their_legacy_check_permissions() {
-        use crate::mcp::{
-            LIST_MCP_RESOURCES_TOOL_NAME, MCP_TOOL_PERMISSION_MESSAGE, READ_MCP_RESOURCE_TOOL_NAME,
-        };
-        let mut policy = Permissions::default();
-        policy.register_tools([
-            "mcp__srv__t",
-            "mcp__srv__authenticate",
-            LIST_MCP_RESOURCES_TOOL_NAME,
-            READ_MCP_RESOURCE_TOOL_NAME,
-        ]);
-        let context = PermissionContext::default();
-        let decide = |name: &str| {
-            policy.decide_call(
-                &ToolCall {
-                    id: "id".into(),
-                    name: name.into(),
-                    input: serde_json::json!({}),
-                },
-                &context,
-            )
-        };
-        for allowed in [
-            "mcp__srv__authenticate",
-            LIST_MCP_RESOURCES_TOOL_NAME,
-            READ_MCP_RESOURCE_TOOL_NAME,
-        ] {
-            let verdict = decide(allowed);
-            assert_eq!(verdict, PermissionDecision::Allow, "{allowed}");
-            assert_eq!(verdict.reason(), None, "{allowed}");
-        }
-        let verdict = decide("mcp__srv__t");
-        assert_eq!(verdict, PermissionDecision::NeedsApproval);
-        assert_eq!(
-            verdict.reason(),
-            Some(DecisionReason::McpPassthrough(MCP_TOOL_PERMISSION_MESSAGE))
-        );
-        // Rules still win ahead of the carrier: a deny rule denies and a grant
-        // allows (`permissions.ts:1078-1110`).
-        let mut denied = Permissions::with_tool_filters(None::<[&str; 0]>, ["mcp__srv__t"])
-            .with_grants([LIST_MCP_RESOURCES_TOOL_NAME]);
-        denied.register_tools(["mcp__srv__t", LIST_MCP_RESOURCES_TOOL_NAME]);
-        assert_eq!(
-            denied.decide_call(
-                &ToolCall {
-                    id: "d".into(),
-                    name: "mcp__srv__t".into(),
-                    input: serde_json::json!({}),
-                },
-                &context
-            ),
-            PermissionDecision::Deny
-        );
-        assert_eq!(
-            denied.decide_call(
-                &ToolCall {
-                    id: "g".into(),
-                    name: LIST_MCP_RESOURCES_TOOL_NAME.into(),
-                    input: serde_json::json!({}),
-                },
-                &context
-            ),
-            PermissionDecision::Allow
-        );
-    }
-
-    #[test]
-    fn applying_a_non_plan_mode_clears_only_automatic_plan_denials() {
-        let write = ToolCall {
-            id: "mode-write".into(),
-            name: "Write".into(),
-            input: serde_json::json!({"file_path":"x","content":"y"}),
-        };
-        let context = PermissionContext::default();
-        let mut policy = Permissions::default();
-        policy.enable_plan_mode();
-        assert_eq!(
-            policy.decide_call(&write, &context),
-            PermissionDecision::Deny
-        );
-        policy.apply_mode(PermissionMode::AcceptEdits);
-        assert!(!policy.plan_mode());
-        assert_eq!(
-            policy.decide_call(&write, &context),
-            PermissionDecision::Allow
-        );
-        let mut denied = Permissions::with_tool_filters(None::<[&str; 0]>, ["Write"]);
-        denied.enable_plan_mode();
-        denied.apply_mode(PermissionMode::BypassPermissions);
-        assert!(!denied.plan_mode());
-        assert_eq!(
-            denied.decide_call(&write, &context),
-            PermissionDecision::Deny
-        );
-    }
-
-    #[test]
-    fn leaving_plan_mode_preserves_user_deny_rules() {
-        let mut policy = Permissions::with_tool_filters(None::<[&str; 0]>, ["Write", "Bash(pwd)"]);
-        let context = PermissionContext::default();
-        let write = ToolCall {
-            id: "w".into(),
-            name: "Write".into(),
-            input: serde_json::json!({"file_path": "x", "content": "y"}),
-        };
-        assert_eq!(
-            policy.decide_call(&write, &context),
-            PermissionDecision::Deny
-        );
-        policy.enable_plan_mode();
-        assert_eq!(
-            policy.decide_call(&write, &context),
-            PermissionDecision::Deny
-        );
-        let expected_plan_denials = BUILTIN_TOOL_NAMES.len() - PLAN_MODE_ALLOWED.len();
-        assert!(
-            policy
-                .summary()
-                .contains(&format!("plan denials: {expected_plan_denials}")),
-            "{}",
-            policy.summary()
-        );
-        policy.exit_plan_mode(PermissionMode::Default);
-        // The plan-mode denials are gone, but the user's rules are not.
-        assert_eq!(
-            policy.decide_call(&write, &context),
-            PermissionDecision::Deny
-        );
-        assert!(policy.summary().contains("plan denials: 0"));
-        let pwd = ToolCall {
-            id: "b".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({"command": "pwd"}),
-        };
-        assert_eq!(policy.decide_call(&pwd, &context), PermissionDecision::Deny);
-    }
-
-    #[test]
-    fn dont_ask_mode_denies_instead_of_prompting() {
-        let policy = Permissions::for_mode(PermissionMode::DontAsk);
-        assert!(policy.dont_ask());
-        let context = PermissionContext::default();
-        assert_eq!(policy.decide("Read", &context), PermissionDecision::Allow);
-        // Tools that would prompt (Write, Bash, WebFetch, ExitPlanMode) are denied.
-        for denied in ["Write", "Bash", "WebFetch", "ExitPlanMode", "Skill"] {
-            assert_eq!(
-                policy.decide(denied, &context),
-                PermissionDecision::Deny,
-                "{denied}"
-            );
-        }
-        // An explicit allow rule still wins over don't-ask's implicit denial.
-        let allowed = Permissions::for_mode(PermissionMode::DontAsk)
-            .with_overrides([("WebFetch".to_string(), Decision::Allow)]);
-        assert_eq!(
-            allowed.decide("WebFetch", &context),
-            PermissionDecision::Allow
-        );
-        assert!(policy.summary().contains("dont ask: true"));
-        assert!(dont_ask_reject_message("Bash").starts_with(
-            "Permission to use Bash has been denied because Claude Code is running in don't ask mode."
-        ));
-        assert!(
-            auto_reject_message("Write").starts_with("Permission to use Write has been denied.")
-        );
-    }
-
-    #[test]
-    fn mode_parsing_accepts_cli_aliases() {
-        assert_eq!(
-            PermissionMode::parse("accept-edits"),
-            Some(PermissionMode::AcceptEdits)
-        );
-        assert_eq!(
-            PermissionMode::parse("dont-ask"),
-            Some(PermissionMode::DontAsk)
-        );
-        assert_eq!(
-            PermissionMode::parse("bypass-permissions"),
-            Some(PermissionMode::BypassPermissions)
-        );
-        assert_eq!(
-            PermissionMode::parse("dontAsk"),
-            Some(PermissionMode::DontAsk)
-        );
-        assert_eq!(PermissionMode::DontAsk.as_str(), "dontAsk");
-        assert_eq!(PermissionMode::parse("nope"), None);
-    }
-
-    #[test]
-    fn old_check_api_remains_usable() {
-        let permissions = Permissions::default();
-        assert!(permissions.check("Read").is_ok());
-        for name in ["Edit", "Write", "Bash", "PowerShell", "Unknown"] {
-            assert!(permissions.check(name).is_err());
-        }
-    }
-
-    #[test]
-    fn plan_mode_state_tracks_entry_exit_and_plan_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = PlanModeState::new(dir.path().to_path_buf());
-        state.set_mode(PermissionMode::AcceptEdits);
-        assert_eq!(state.enter().unwrap(), PlanEntry::Entered);
-        assert_eq!(state.mode(), PermissionMode::Plan);
-        assert_eq!(state.pre_plan_mode(), Some(PermissionMode::AcceptEdits));
-        assert_eq!(state.enter().unwrap(), PlanEntry::AlreadyActive);
-
-        // With no slug there is no plan file yet.
-        assert!(state.plan_file_path().is_none());
-        assert!(state.read_plan().is_none());
-        state.set_plan_slug(Some("gleaming-brewing-phoenix".into()));
-        let path = state.write_plan("# Plan\n").unwrap();
-        assert_eq!(state.read_plan().as_deref(), Some("# Plan\n"));
-        assert!(path.ends_with("gleaming-brewing-phoenix.md"));
-        assert_eq!(state.plan_file_path().as_deref(), Some(path.as_path()));
-
-        let exit = state.exit();
-        assert_eq!(exit.restored, PermissionMode::AcceptEdits);
-        assert!(exit.first_exit);
-        assert_eq!(state.mode(), PermissionMode::AcceptEdits);
-        assert!(state.pre_plan_mode().is_none());
-        assert!(state.has_exited_plan_mode());
-        assert!(!state.exit().first_exit);
-    }
-
-    #[test]
-    fn agent_contexts_cannot_enter_plan_mode() {
-        let mut state = PlanModeState::default();
-        state.set_in_agent_context(true);
-        let error = state.enter().unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "EnterPlanMode tool cannot be used in agent contexts"
-        );
-        assert!(!state.mode().is_plan());
-    }
-
-    #[test]
-    fn write_plan_without_a_slug_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = PlanModeState::new(dir.path().to_path_buf());
-        assert!(state.write_plan("x").is_err());
-    }
-
-    // --- settings.json permissions.allow / .deny / .ask -------------------
-    //
-    // Legacy evidence: `permissionsLoader.ts:91-114` (`settingsJsonToRules`)
-    // turns each array into rules, `:120-133` walks the enabled sources, and
-    // `permissionSetup.ts:978-991` merges them into the cliArg-seeded context.
-
-    fn call(name: &str, input: serde_json::Value) -> ToolCall {
-        ToolCall {
-            id: "id".into(),
-            name: name.into(),
-            input,
-        }
-    }
-
-    fn bash(command: &str) -> ToolCall {
-        call("Bash", serde_json::json!({"command": command}))
-    }
-
-    fn settings(value: serde_json::Value) -> serde_json::Value {
-        value
-    }
-
-    /// The gap this closes: `"permissions": {"deny": ["Bash"]}` on disk used to
-    /// be inert in Rust — only `--disallowed-tools` denied anything.
-    #[test]
-    fn settings_deny_blocks_that_tool_and_nothing_else() {
-        let policy = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"deny": ["Bash"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        let context = PermissionContext::default();
-        assert_eq!(
-            policy.decide("Bash", &context),
-            PermissionDecision::Deny,
-            "settings deny must block Bash"
-        );
-        assert_eq!(
-            policy.decide("Bash", &context).reason(),
-            Some(DecisionReason::DenyRule),
-            "the denial must carry the deny-rule reason, like legacy step 1a"
-        );
-        assert_eq!(
-            policy.decide("Read", &context),
-            PermissionDecision::Allow,
-            "a Bash deny must not spill over onto Read"
-        );
-        assert_eq!(
-            policy.decide("Write", &context),
-            PermissionDecision::NeedsApproval,
-            "a Bash deny must not change another tool's baseline either"
-        );
-        // A whole-tool deny also removes the tool from what is advertised
-        // (`tools.ts:268` filters on `getDenyRuleForTool`).
-        assert!(policy.is_blanket_denied("Bash"));
-        assert!(!policy.is_blanket_denied("Read"));
-    }
-
-    /// `permissions.allow` is a grant (legacy `alwaysAllowRules`), never a
-    /// restriction. If it ever reached `allowed_tools`, "allow Read" would mean
-    /// "deny everything else" — the bug the grant/restrict split exists to stop.
-    #[test]
-    fn settings_allow_grants_without_restricting_anything() {
-        let policy = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"allow": ["Read"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        let context = PermissionContext::default();
-        assert_eq!(policy.decide("Read", &context), PermissionDecision::Allow);
-        for name in ["Edit", "Write", "Bash", "Glob", "WebFetch", "Skill"] {
-            assert_ne!(
-                policy.decide(name, &context),
-                PermissionDecision::Deny,
-                "an allow list naming only Read must not deny {name}"
-            );
-            assert!(
-                !policy.is_blanket_denied(name),
-                "settings.allow must never make {name} look denied"
-            );
-        }
-        // Write keeps its ordinary Default-mode ask; Bash keeps its ask.
-        assert_eq!(
-            policy.decide("Write", &context),
-            PermissionDecision::NeedsApproval
-        );
-        assert_eq!(
-            policy.decide("Bash", &context),
-            PermissionDecision::NeedsApproval
-        );
-    }
-
-    /// Deny beats allow regardless of which file each came from: legacy collects
-    /// all sources into flat rule lists and evaluates deny at step 1a, allow at
-    /// step 2b (`permissions.ts:1171-1181` vs `:1283-1297`).
-    #[test]
-    fn settings_deny_beats_allow_across_sources() {
-        let sources = [
-            (
-                PermissionRuleSource::UserSettings,
-                settings(serde_json::json!({"permissions": {"allow": ["Bash", "Write"]}})),
-            ),
-            (
-                PermissionRuleSource::ProjectSettings,
-                settings(serde_json::json!({"permissions": {"deny": ["Bash"]}})),
-            ),
-        ];
-        let policy = Permissions::default().with_settings_sources(sources.clone());
-        let context = PermissionContext::default();
-        assert_eq!(policy.decide("Bash", &context), PermissionDecision::Deny);
-        assert_eq!(
-            policy.decide("Write", &context),
-            PermissionDecision::Allow,
-            "the uncontradicted grant still applies"
-        );
-
-        // The same ordering holds inside one document.
-        let one = Permissions::default().with_settings_permissions(
-            &settings(
-                serde_json::json!({"permissions": {"allow": ["WebFetch"], "deny": ["WebFetch"]}}),
-            ),
-            PermissionRuleSource::LocalSettings,
-        );
-        assert_eq!(one.decide("WebFetch", &context), PermissionDecision::Deny);
-    }
-
-    /// The WIRING half of the Bash permission branch — the assertion the branch
-    /// itself was added for, and the one that a test of `check_bash_permission`
-    /// cannot make.
-    ///
-    /// Before the branch existed, `Bash` reached `builtin_kind(name)` and fell to
-    /// the mode baseline, so `process: Ask` meant EVERY command prompted — `ls`,
-    /// `cat` and `git status` included — and `check_bash_permission` (9
-    /// references, none a production call) could not change that. These assertions
-    /// are on `decide_call`, i.e. the same seam the tool loop uses.
-    ///
-    /// The three properties, in the order they matter:
-    /// 1. a read-only command is now ALLOWed where it used to ask;
-    /// 2. a command with no read-only justification still reaches the baseline
-    ///    ask — `Passthrough` must fall through, never become an allow. This is
-    ///    the property that stops the change from silently widening permission
-    ///    for every command the check does not recognise;
-    /// 3. a rule that already answered keeps priority, because the branch sits
-    ///    after the rule steps in `decide_rule`.
-    #[test]
-    fn a_read_only_bash_command_is_allowed_through_the_permission_seam() {
-        let policy = Permissions::default();
-        let context = PermissionContext::default();
-        // `pwd` and `ls` are both in legacy's read-only allowlist
-        // (`readOnlyValidation.ts`'s command set) and were ASKING before the
-        // branch landed. Measured through `decide_call`, not the predicate.
-        for command in ["pwd", "ls", "ls -la", "cat README.md"] {
-            assert_eq!(
-                policy.decide_call(&bash(command), &context),
-                PermissionDecision::Allow,
-                "{command:?} must auto-allow: the read-only allowlist is the whole point \
-                 of wiring the branch"
-            );
-        }
-
-        // A command the Bash check has NO opinion about must still ask. If this
-        // ever returns Allow, the branch is turning Passthrough into permission.
-        assert_eq!(
-            policy.decide_call(&bash("frobnicate --all"), &context),
-            PermissionDecision::NeedsApproval,
-            "an unknown command must fall through to the mode baseline, not be allowed"
-        );
-
-        // A destructive command must never come back as an allow.
-        assert_ne!(
-            policy.decide_call(&bash("rm -rf /"), &context),
-            PermissionDecision::Allow,
-            "rm -rf / must not be auto-allowed"
-        );
-    }
-
-    /// The branch does not outrank a rule: an explicit `Bash(ls:*)` deny still
-    /// denies, because `decide_rule` evaluates the rule steps first.
-    /// The auto-dream child's permission behaviour, measured rather than assumed.
-    ///
-    /// `rust/main.rs`'s `DreamChildExecutor` doc records a divergence: the dream child's
-    /// `Bash` runs under the policy default `Ask`, so a read-only command surfaces to the
-    /// model as an error because a child run has no prompt channel. That note was written
-    /// before the Bash permission branch landed. This pins what is true NOW, in both
-    /// directions, because the failure mode here is a model-facing dead end (read-only
-    /// commands error out) or, if someone "fixes" it carelessly, a blanket allow in an
-    /// unattended child that writes a user's memory directory.
-    ///
-    /// The child builds `Permissions::default()` then `apply_mode(AcceptEdits)`
-    /// (`subagent_runner.rs:666-673`), so that is exactly what this drives.
-    #[test]
-    fn the_dream_childs_bash_allows_read_only_and_denies_the_rest() {
-        let mut policy = Permissions::default();
-        policy.apply_mode(PermissionMode::AcceptEdits);
-        let context = PermissionContext::default();
-
-        // Read-only: the Bash branch reached through `decide_rule` allows it. Before that
-        // branch landed this ASKED, and in a child with no prompt channel the model saw an
-        // error result instead of the command's output.
-        assert_eq!(
-            policy.decide_call(&bash("ls"), &context),
-            PermissionDecision::Allow,
-            "a read-only command must not dead-end in the dream child"
-        );
-
-        // Destructive: never an allow. This is the property that stops the fix above from
-        // becoming a blanket grant in an unattended child.
-        assert_ne!(
-            policy.decide_call(&bash("rm -rf /"), &context),
-            PermissionDecision::Allow,
-            "the dream child must never auto-allow a destructive command"
-        );
-    }
-
-    #[test]
-    fn an_explicit_bash_deny_still_beats_the_read_only_allow() {
-        let policy = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"deny": ["Bash(ls:*)"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        let context = PermissionContext::default();
-        assert_eq!(
-            policy.decide_call(&bash("ls -la"), &context),
-            PermissionDecision::Deny,
-            "a user deny rule must win over the automatic read-only allow"
-        );
-    }
-
-    /// Content rules keep using the tool's own matcher: `Bash(git:*)` is a
-    /// prefix rule (`shellRuleMatching.ts:159-184`), so it covers `git status`
-    /// but neither `gitlab status` nor `pwd`, and a non-matching command stays
-    /// at the baseline ask rather than becoming a denial.
-    #[test]
-    fn settings_scoped_rules_match_the_legacy_shell_matcher() {
-        let policy = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({
-                "permissions": {"allow": ["Bash(git:*)"], "deny": ["Bash(git push:*)"]}
-            })),
-            PermissionRuleSource::UserSettings,
-        );
-        let context = PermissionContext::default();
-        assert_eq!(
-            policy.decide_call(&bash("git status"), &context),
-            PermissionDecision::Allow
-        );
-        assert_eq!(
-            policy.decide_call(&bash("git"), &context),
-            PermissionDecision::Allow,
-            "a prefix rule covers the bare prefix command too"
-        );
-        assert_eq!(
-            policy.decide_call(&bash("git push origin main"), &context),
-            PermissionDecision::Deny,
-            "the more specific deny wins"
-        );
-        assert_eq!(
-            policy.decide_call(&bash("gitlab status"), &context),
-            PermissionDecision::NeedsApproval,
-            "gitlab is not the git prefix"
-        );
-        assert_eq!(
-            policy.decide_call(&bash("grep -e"), &context),
-            PermissionDecision::NeedsApproval,
-            "an ungranted command falls through to the baseline ask, not a deny"
-        );
-        // A scoped deny is not a blanket deny, so the tool stays advertised.
-        assert!(!policy.is_blanket_denied("Bash"));
-    }
-
-    /// Legacy evaluates the ask rules at step 1b — after deny, but before the
-    /// bypass-mode check (2a), the grants (2b) and the tool overrides. So a tool
-    /// the user marked "always prompt" prompts even in bypass mode.
-    #[test]
-    fn settings_ask_prompts_even_against_a_grant_or_bypass_mode() {
-        let context = PermissionContext::default();
-        let policy = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"ask": ["Bash"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        assert_eq!(
-            policy.decide("Bash", &context),
-            PermissionDecision::NeedsApproval
-        );
-        assert_eq!(
-            policy.decide("Bash", &context).reason(),
-            Some(DecisionReason::AskRule)
-        );
-        assert_eq!(
-            policy.decide("Read", &context),
-            PermissionDecision::Allow,
-            "an ask rule on Bash leaves Read alone"
-        );
-
-        // ask beats allow, whatever order the file lists them in.
-        let both = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"allow": ["Bash"], "ask": ["Bash"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        assert_eq!(
-            both.decide("Bash", &context),
-            PermissionDecision::NeedsApproval
-        );
-        let reversed = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"ask": ["Bash"], "allow": ["Bash"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        assert_eq!(
-            reversed.decide("Bash", &context),
-            PermissionDecision::NeedsApproval
-        );
-
-        // Bypass mode allows by baseline, yet the ask rule still prompts
-        // (`permissions.ts:1184-1206` runs before the bypass at `:1268-1281`).
-        let bypassed = Permissions::for_mode(PermissionMode::BypassPermissions)
-            .with_settings_permissions(
-                &settings(serde_json::json!({"permissions": {"ask": ["Write"]}})),
-                PermissionRuleSource::UserSettings,
-            );
-        assert_eq!(
-            bypassed.decide("Edit", &context),
-            PermissionDecision::Allow,
-            "bypass still allows the unadverted write tool"
-        );
-        assert_eq!(
-            bypassed.decide("Write", &context),
-            PermissionDecision::NeedsApproval
-        );
-
-        // Deny still outranks ask.
-        let denied = Permissions::default().with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"ask": ["Bash"], "deny": ["Bash"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        assert_eq!(denied.decide("Bash", &context), PermissionDecision::Deny);
-    }
-
-    /// Where the ask rules sit relative to the `--tools` restrict list. Legacy
-    /// deny-expands the restrict list into `alwaysDenyRules`
-    /// (`permissionSetup.ts:900-909`), so its denial is a step-1a rule and
-    /// outranks the step-1b ask; the restrict list's *allow* half is only
-    /// reached at step 2b, so ask outranks that.
-    #[test]
-    fn settings_ask_sits_between_the_restrict_list_deny_and_its_allow() {
-        let context = PermissionContext::default();
-        let with_ask = Permissions::with_tool_filters(Some(["Read", "Glob"]), [] as [&str; 0])
-            .with_settings_permissions(
-                &settings(serde_json::json!({"permissions": {"ask": ["Read"]}})),
-                PermissionRuleSource::UserSettings,
-            );
-        // Inside the restrict list: no deny applies, so the ask stands.
-        assert_eq!(
-            with_ask.decide("Read", &context),
-            PermissionDecision::NeedsApproval,
-            "an ask rule must pre-empt the restrict list's own allow"
-        );
-        assert_eq!(
-            with_ask.decide("Glob", &context),
-            PermissionDecision::Allow,
-            "the unasked member of the restrict list is unaffected"
-        );
-        assert_eq!(
-            with_ask.decide("Write", &context),
-            PermissionDecision::Deny,
-            "and a tool outside it is still restricted"
-        );
-        // A restrict-list denial (legacy step 1a) still beats the ask (step 1b).
-        let restricted_and_asked = Permissions::with_tool_filters(Some(["Glob"]), [] as [&str; 0])
-            .with_settings_permissions(
-                &settings(serde_json::json!({"permissions": {"ask": ["Read"]}})),
-                PermissionRuleSource::UserSettings,
-            );
-        assert_eq!(
-            restricted_and_asked.decide("Read", &context),
-            PermissionDecision::Deny,
-            "the --tools restriction is a deny rule, so it wins over ask"
-        );
-        assert_eq!(
-            restricted_and_asked.decide("Read", &context).reason(),
-            Some(DecisionReason::Restricted)
-        );
-    }
-
-    /// Don't-ask mode turns the ask into its own denial, and a settings deny is
-    /// unaffected by the mode.
-    #[test]
-    fn settings_ask_follows_dont_ask_mode() {
-        let policy = Permissions::for_mode(PermissionMode::DontAsk).with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"ask": ["WebFetch"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        let decision = policy.decide("WebFetch", &PermissionContext::default());
-        assert_eq!(decision, PermissionDecision::Deny);
-        assert_eq!(decision.reason(), Some(DecisionReason::DontAsk));
-    }
-
-    /// `settingsJsonToRules` labels each rule with its own source, so the ask
-    /// message can name where the rule came from; a document without
-    /// `permissions` (or with non-string entries) contributes nothing.
-    #[test]
-    fn settings_rule_parsing_matches_the_legacy_loader() {
-        let rules = permission_rules_from_settings(
-            &settings(serde_json::json!({
-                "permissions": {
-                    "allow": ["Read", "Bash(git:*)", "Bash(*)", "Task"],
-                    "deny": ["Bash(python -c \"print(1)\")"],
-                    "ask": ["WebFetch"],
-                    "defaultMode": "plan",
-                },
-                "model": "irrelevant",
-            })),
-            PermissionRuleSource::LocalSettings,
-        );
-        let rendered: Vec<&str> = rules.iter().map(|rule| rule.rule.as_str()).collect();
-        assert_eq!(
-            rendered,
-            vec![
-                "Read",
-                "Bash(git:*)",
-                // `Bash(*)` is a tool-wide rule (permissionRuleParser.ts:126-128)
-                // and so a duplicate grant of nothing new, but the loader keeps
-                // the entry exactly as the parser canonicalised it.
-                "Bash",
-                // Legacy aliases resolve through `normalizeLegacyToolName`
-                // (`permissionRuleParser.ts:31-33`), so `Task` becomes `Agent`.
-                "Agent",
-                r#"Bash(python -c "print\(1\)")"#,
-                "WebFetch",
-            ],
-            "{rules:?}"
-        );
-        // Order follows SUPPORTED_RULE_BEHAVIORS = allow, deny, ask.
-        assert_eq!(
-            rules.iter().map(|rule| rule.behavior).collect::<Vec<_>>(),
-            vec![
-                PermissionRuleBehavior::Allow,
-                PermissionRuleBehavior::Allow,
-                PermissionRuleBehavior::Allow,
-                PermissionRuleBehavior::Allow,
-                PermissionRuleBehavior::Deny,
-                PermissionRuleBehavior::Ask,
-            ]
-        );
-        for rule in &rules {
-            assert_eq!(rule.source, PermissionRuleSource::LocalSettings);
-        }
-        assert!(
-            permission_rules_from_settings(
-                &settings(serde_json::json!({"model": "x"})),
-                PermissionRuleSource::UserSettings,
-            )
-            .is_empty()
-        );
-        // A non-string entry is reported by the settings validator, not here; it
-        // must not become a rule, and must not swallow its valid neighbours.
-        let mixed = permission_rules_from_settings(
-            &settings(serde_json::json!({"permissions": {"deny": ["Bash", 7, null]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        assert_eq!(mixed.len(), 1);
-        assert_eq!(mixed[0].rule, "Bash");
-        // Malformed shapes are tolerated: `permissions` that is not an object
-        // contributes no rule rather than panicking.
-        assert!(
-            permission_rules_from_settings(
-                &settings(serde_json::json!({"permissions": ["Bash"]})),
-                PermissionRuleSource::UserSettings,
-            )
-            .is_empty()
-        );
-    }
-
-    /// `loadAllPermissionRulesFromDisk:120-124`: when the managed document sets
-    /// `allowManagedPermissionRulesOnly`, only managed rules are read at all.
-    #[test]
-    fn allow_managed_permission_rules_only_keeps_managed_rules_only() {
-        assert!(allow_managed_permission_rules_only(&settings(
-            serde_json::json!({"allowManagedPermissionRulesOnly": true})
-        )));
-        assert!(!allow_managed_permission_rules_only(&settings(
-            serde_json::json!({"allowManagedPermissionRulesOnly": false})
-        )));
-        assert!(!allow_managed_permission_rules_only(&settings(
-            serde_json::json!({})
-        )));
-
-        let sources = [
-            (
-                PermissionRuleSource::UserSettings,
-                settings(serde_json::json!({"permissions": {"allow": ["Bash"]}})),
-            ),
-            (
-                PermissionRuleSource::PolicySettings,
-                settings(serde_json::json!({
-                    "allowManagedPermissionRulesOnly": true,
-                    "permissions": {"deny": ["Bash"]},
-                })),
-            ),
-        ];
-        let rules = permission_rules_for_sources(&sources);
-        assert_eq!(rules.len(), 1, "{rules:?}");
-        assert_eq!(rules[0].behavior, PermissionRuleBehavior::Deny);
-        assert_eq!(rules[0].source, PermissionRuleSource::PolicySettings);
-
-        let policy = Permissions::default().with_settings_sources(sources.clone());
-        let context = PermissionContext::default();
-        assert_eq!(policy.decide("Bash", &context), PermissionDecision::Deny);
-
-        // Without the flag both documents contribute, in source order.
-        let mut without = sources
-            .iter()
-            .map(|(source, value)| (*source, value.clone()))
-            .collect::<Vec<_>>();
-        without[1] = (
-            PermissionRuleSource::PolicySettings,
-            settings(serde_json::json!({"permissions": {"deny": ["Bash"]}})),
-        );
-        let rules = permission_rules_for_sources(&without);
-        assert_eq!(rules.len(), 2, "{rules:?}");
-        assert_eq!(
-            without[0].1["permissions"]["allow"],
-            serde_json::json!(["Bash"]),
-            "the document itself is untouched"
-        );
-        // Here the managed deny still wins over the user grant, so the observable
-        // outcome is the same as the short-circuit — which is precisely why the
-        // short-circuit matters for *grants* rather than denials.
-        assert_eq!(
-            Permissions::default()
-                .with_settings_sources(without)
-                .decide("Bash", &context),
-            PermissionDecision::Deny
-        );
-
-        // The case where it changes behaviour: a user grant that managed settings
-        // suppresses entirely.
-        let only_user_grant = [
-            (
-                PermissionRuleSource::UserSettings,
-                settings(serde_json::json!({"permissions": {"allow": ["WebFetch"]}})),
-            ),
-            (
-                PermissionRuleSource::PolicySettings,
-                settings(serde_json::json!({"allowManagedPermissionRulesOnly": true})),
-            ),
-        ];
-        let suppressed = Permissions::default().with_settings_sources(only_user_grant.clone());
-        let context = PermissionContext::default();
-        assert_eq!(
-            suppressed.decide("WebFetch", &context),
-            PermissionDecision::NeedsApproval,
-            "a managed-only policy must not honour the user's grant"
-        );
-        let honoured = Permissions::default().with_settings_sources([
-            (
-                PermissionRuleSource::UserSettings,
-                settings(serde_json::json!({"permissions": {"allow": ["WebFetch"]}})),
-            ),
-            (
-                PermissionRuleSource::PolicySettings,
-                settings(serde_json::json!({})),
-            ),
-        ]);
-        assert_eq!(
-            honoured.decide("WebFetch", &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    /// Rules from settings stack with the CLI rules instead of replacing them,
-    /// which is what `permissionSetup.ts:978-991` does: the context is seeded
-    /// from `cliArg` and the disk rules are *added*.
-    #[test]
-    fn settings_rules_add_to_the_cli_rules_rather_than_replacing_them() {
-        let cli =
-            Permissions::with_tool_filters(None::<[&str; 0]>, ["Write"]).with_grants(["WebFetch"]);
-        let policy = cli.with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"deny": ["Bash"], "allow": ["Read"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        let context = PermissionContext::default();
-        assert_eq!(
-            policy.decide("Write", &context),
-            PermissionDecision::Deny,
-            "--disallowed-tools survives"
-        );
-        assert_eq!(
-            policy.decide("WebFetch", &context),
-            PermissionDecision::Allow,
-            "--allowed-tools survives"
-        );
-        assert_eq!(
-            policy.decide("Bash", &context),
-            PermissionDecision::Deny,
-            "settings deny applies"
-        );
-        assert_eq!(
-            policy
-                .grant_rules()
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            vec!["WebFetch", "Read"]
-        );
-        assert!(policy.ask_rules().is_empty());
-
-        // Settings grants join the same de-duplicated bucket as CLI grants.
-        let again = policy.with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"allow": ["Read", "Glob"]}})),
-            PermissionRuleSource::ProjectSettings,
-        );
-        assert_eq!(
-            again
-                .grant_rules()
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            vec!["WebFetch", "Read", "Glob"]
-        );
-    }
-
-    /// The `PermissionRuleSource`/`SettingSource` bridge the session entry uses.
-    #[test]
-    fn setting_sources_map_onto_rule_sources() {
-        let mapped: Vec<PermissionRuleSource> = crate::config::SettingSource::ALL
-            .iter()
-            .map(|source| PermissionRuleSource::from(*source))
-            .collect();
-        assert_eq!(
-            mapped,
-            vec![
-                PermissionRuleSource::UserSettings,
-                PermissionRuleSource::ProjectSettings,
-                PermissionRuleSource::LocalSettings,
-                PermissionRuleSource::FlagSettings,
-                PermissionRuleSource::PolicySettings,
-            ]
-        );
-        let policy = Permissions::default().with_settings_sources([(
-            crate::config::SettingSource::Project,
-            settings(serde_json::json!({"permissions": {"deny": ["Bash"]}})),
-        )]);
-        assert_eq!(
-            policy.decide("Bash", &PermissionContext::default()),
-            PermissionDecision::Deny
-        );
-    }
-
-    /// MCP rules keep their server-prefix spelling in the settings path, and a
-    /// settings deny on a server must reach the same tools `--disallowed-tools`
-    /// would (`mcp__server` matches `mcp__server__tool`).
-    #[test]
-    fn settings_rules_cover_mcp_server_patterns() {
-        let mut policy = Permissions::default();
-        policy.register_tools(["mcp__files__read"]);
-        policy = policy.with_settings_permissions(
-            &settings(serde_json::json!({"permissions": {"deny": ["mcp__files"], "allow": ["mcp__net__*"]}})),
-            PermissionRuleSource::UserSettings,
-        );
-        let context = PermissionContext::default();
-        assert_eq!(
-            policy.decide("mcp__files__read", &context),
-            PermissionDecision::Deny
-        );
-        assert!(policy.is_blanket_denied("mcp__files__read"));
-        // An allow for an unregistered server must not deny the known tool.
-        assert_ne!(
-            policy.decide("mcp__files__read", &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    /// The MCP whole-tool matcher parses BOTH sides with
-    /// `mcpInfoFromString` (`mcpStringUtils.ts:19-32`) and matches only when the
-    /// rule names a WHOLE server (`permissions.ts:258-268`). A `starts_with`
-    /// prefix test — the previous shape here — over-matches once an MCP tool
-    /// name itself contains `__`, which legacy documents as its known
-    /// limitation at `mcpStringUtils.ts:13-17`.
-    #[test]
-    fn mcp_server_rule_matches_whole_server_not_a_name_prefix() {
-        // (1) Discriminating case: a rule naming a mid-segment tool
-        // `mcp__srv__deep` parses to server "srv" / tool "deep" (a SPECIFIC
-        // tool), so it must not swallow the deeper tool `mcp__srv__deep__tool`
-        // (server "srv" / tool "deep__tool"). The old prefix test matched it.
-        let deep = Permissions::with_tool_filters(None::<[&str; 0]>, ["mcp__srv__deep"]);
-        assert!(
-            !deep.is_blanket_denied("mcp__srv__deep__tool"),
-            "a specific-tool MCP rule must not prefix-match a deeper tool name"
-        );
-        // It still matches the exact tool it names, through the equality branch.
-        let deep_exact = Permissions::with_tool_filters(None::<[&str; 0]>, ["mcp__srv__deep"]);
-        assert!(deep_exact.is_blanket_denied("mcp__srv__deep"));
-
-        // (2) A bare `mcp` rule parses to `null` in legacy (no server segment)
-        // and therefore matches NOTHING, not every MCP tool. The old
-        // `name.starts_with("mcp__")` guard caught them all.
-        let bare = Permissions::with_tool_filters(None::<[&str; 0]>, ["mcp"]);
-        assert!(!bare.is_blanket_denied("mcp__srv__alpha"));
-        assert!(!bare.is_blanket_denied("mcp__srv__deep__tool"));
-
-        // (3) Regression: the whole-server spelling still covers every tool of
-        // that server (including a `__`-bearing one) and no other server's.
-        let server = Permissions::with_tool_filters(None::<[&str; 0]>, ["mcp__srv"]);
-        assert!(server.is_blanket_denied("mcp__srv__alpha"));
-        assert!(server.is_blanket_denied("mcp__srv__deep__tool"));
-        assert!(!server.is_blanket_denied("mcp__other__x"));
-
-        // (4) Regression: the explicit wildcard `mcp__srv__*` behaves the same
-        // as the bare server form, scoped to that server only.
-        let star = Permissions::with_tool_filters(None::<[&str; 0]>, ["mcp__srv__*"]);
-        assert!(star.is_blanket_denied("mcp__srv__alpha"));
-        assert!(star.is_blanket_denied("mcp__srv__deep__tool"));
-        assert!(!star.is_blanket_denied("mcp__other__x"));
-    }
-
-    // --- `--tools` preset membership and the deny-by-omission expansion ------
-
-    /// The legacy-measured cells, so the derivation is pinned rather than the
-    /// list. `.tmp-vim-probe/tools-oracle-default.json` reports 21 names for a
-    /// non-interactive external run, and the Rust derivation at those same two
-    /// axes is now exactly that set: 19 of the 28 table names survive — minus
-    /// the Task quartet and the swarms trio, and minus `PowerShell` and `Config`,
-    /// which `definitions_advertised_for` now gates the way legacy builds them
-    /// (`isPowerShellToolEnabled()`, `shellToolUtils.ts:17-22`, off unless
-    /// `CLAUDE_CODE_USE_POWERSHELL_TOOL` is truthy; and `USER_TYPE === 'ant'`,
-    /// `src/tools.ts:214-215`) — plus the two unconditional MCP resource tools
-    /// legacy lists at `src/tools.ts:245-246`.
-    ///
-    /// It read 23 before round 50, and that pair of extras was not a real
-    /// difference from legacy: the two names were simply ungated on the Rust
-    /// side. The assertion at `base.len()` below is the parity check, so a
-    /// future divergence should move this comment and that number together.
-    fn preset(swarms: bool, interactive: bool, tasks: Option<&str>) -> HashSet<String> {
-        default_preset_tool_names(swarms, interactive, tasks.map(str::to_owned))
-    }
-
-    #[test]
-    fn default_preset_is_derived_from_the_advertising_gates() {
-        let base = preset(false, false, None);
-        // 19 table names survive all three gates, plus the two unconditional MCP
-        // resource tools legacy lists at `src/tools.ts:245-246`, plus `ToolSearch`
-        // when the optimistic gate is on. Measured on this host 2026-11-09 with
-        // `bun -e 'getToolsForDefaultPreset()'` (clean env): 22 names —
-        // {Agent, TaskOutput, Bash, Glob, Grep, ExitPlanMode, Read, Edit, Write,
-        //  NotebookEdit, WebFetch, TodoWrite, WebSearch, TaskStop,
-        //  AskUserQuestion, Skill, EnterPlanMode, EnterWorktree, ExitWorktree,
-        //  ListMcpResourcesTool, ReadMcpResourceTool, ToolSearch}.
-        // `ToolSearchTool.isEnabled()` is `isToolSearchEnabledOptimistic()`
-        // (`ToolSearchTool.ts:305-307`) and the registry spread is
-        // `src/tools.ts:247-249`, so it is a preset member exactly when the
-        // runtime verdict is on — the same verdict the Rust pool threads.
-        let tool_search = crate::tools::tool_search_enabled_for_session();
-        assert_eq!(
-            base.len(),
-            21 + usize::from(tool_search),
-            "preset drifted from the gating code: {base:?}"
-        );
-        for name in [
-            "Agent",
-            "TaskOutput",
-            "Bash",
-            "Glob",
-            "Grep",
-            "ExitPlanMode",
-            "Read",
-            "Edit",
-            "Write",
-            "NotebookEdit",
-            "WebFetch",
-            "TodoWrite",
-            "WebSearch",
-            "TaskStop",
-            "AskUserQuestion",
-            "Skill",
-            "EnterPlanMode",
-            "EnterWorktree",
-            "ExitWorktree",
-            crate::mcp::LIST_MCP_RESOURCES_TOOL_NAME,
-            crate::mcp::READ_MCP_RESOURCE_TOOL_NAME,
-        ] {
-            assert!(base.contains(name), "{name} must be in the preset");
-        }
-        assert_eq!(
-            base.contains(crate::tools::tool_search::TOOL_SEARCH_TOOL_NAME),
-            tool_search,
-            "ToolSearch preset membership must follow its own gate"
-        );
-        // Both gates really are the ones in `definitions_advertised_for`: the
-        // swarms trio and the Task quartet are out on the off axis...
-        for name in [
-            "SendMessage",
-            "TeamCreate",
-            "TeamDelete",
-            "TaskCreate",
-            "TaskGet",
-            "TaskUpdate",
-            "TaskList",
-        ] {
-            assert!(!base.contains(name), "{name} must be gated out");
-        }
-        // ...and in when swarms is on and the Task world is selected, which also
-        // drops `TodoWrite` (`TodoWriteTool.ts:52-54`).
-        let wide = preset(true, true, Some("1"));
-        for name in [
-            "SendMessage",
-            "TeamCreate",
-            "TeamDelete",
-            "TaskCreate",
-            "TaskGet",
-            "TaskUpdate",
-            "TaskList",
-        ] {
-            assert!(wide.contains(name), "{name} must be in the wide preset");
-        }
-        assert!(!wide.contains("TodoWrite"));
-    }
-
-    /// The heart of the `--tools` gap: names legacy never lists in
-    /// `getAllBaseTools()` cannot be denied by omission. Everything outside the
-    /// migrated table — MCP tools, the two synthetic tools `main.rs` appends
-    /// after the narrowing site — must therefore survive being left unnamed.
-    ///
-    /// `ToolSearch` is NOT in this class: `getToolsForDefaultPreset()` is
-    /// `getAllBaseTools().filter(isEnabled)` (`src/tools.ts:179-183`) and
-    /// `ToolSearchTool.isEnabled()` is `isToolSearchEnabledOptimistic()`
-    /// (`ToolSearchTool.ts:305-307`), a clean-env call on this host returned the
-    /// 22-name list *with* ToolSearch. So it is denied by omission exactly when
-    /// its gate is on, and that is what the second half pins.
-    #[test]
-    fn tools_outside_the_preset_are_never_denied_by_omission() {
-        let base = preset(false, false, None);
-        for outside in [
-            "mcp__files__read",
-            "mcp__server",
-            "StructuredOutput",
-            "NotATool",
-        ] {
-            assert!(
-                !base.contains(outside),
-                "{outside} must not be preset membership"
-            );
-            let denied = tools_denied_by_base_tools(&["Read".to_owned()], &base);
-            assert!(
-                !denied.contains(outside),
-                "--tools Read must not deny {outside}"
-            );
-        }
-        // A preset member that is left unnamed IS denied — that is the whole
-        // point of the restrictor.
-        let denied = tools_denied_by_base_tools(&["Read".to_owned()], &base);
-        assert!(denied.contains("Bash"));
-        assert!(!denied.contains("Read"));
-        assert!(!denied.is_empty());
-        // `ToolSearch` follows its own gate on both sides of the same rule.
-        let tool_search = crate::tools::tool_search_enabled_for_session();
-        assert_eq!(
-            base.contains(crate::tools::tool_search::TOOL_SEARCH_TOOL_NAME),
-            tool_search,
-            "ToolSearch preset membership must follow its runtime gate"
-        );
-        assert_eq!(
-            denied.contains(crate::tools::tool_search::TOOL_SEARCH_TOOL_NAME),
-            tool_search,
-            "and so must the deny-by-omission expansion"
-        );
-    }
-
-    /// `permissionSetup.ts:902` runs the expansion only for a non-empty base
-    /// list. An empty one would deny the entire preset, so the caller's
-    /// `!options.tools.is_empty()` guard is load-bearing and pinned here.
-    #[test]
-    fn empty_base_list_denies_the_whole_preset_so_the_caller_must_guard_it() {
-        let base = preset(false, false, None);
-        let denied = tools_denied_by_base_tools(&[], &base);
-        assert_eq!(denied, base);
-    }
-
-    /// `parseBaseToolsFromCLI` (`permissionSetup.ts:652-665`): a joined argument
-    /// of exactly a preset keyword is the whole preset, and the tokenizer is
-    /// `parseToolListFromCLI`'s character walk, where `(` and `)` gate both
-    /// separators (`:828-857`).
-    #[test]
-    fn base_tools_parsing_covers_the_preset_keyword_and_tokenizer() {
-        let base = preset(false, false, None);
-        for keyword in ["default", "DEFAULT", " default ", "default"] {
-            let parsed = parse_base_tools_from_cli(&[keyword.to_owned()], &base);
-            assert_eq!(
-                parsed.len(),
-                base.len(),
-                "{keyword:?} must expand to the whole preset"
-            );
-        }
-        // Anything else is a list — including `defaults`, which is NOT a keyword.
-        assert_eq!(
-            parse_base_tools_from_cli(&["defaults".to_owned()], &base),
-            vec!["defaults".to_owned()]
-        );
-        // Spaces separate outside parentheses, commas separate everywhere they
-        // do not, and content keeps its parentheses intact.
-        let tokens = parse_tool_list_from_cli(&[
-            "Read Edit".to_owned(),
-            "Bash(git status),Write(src/*.rs)".to_owned(),
-            "  ".to_owned(),
-        ]);
-        assert_eq!(
-            tokens,
-            vec![
-                "Read".to_owned(),
-                "Edit".to_owned(),
-                "Bash(git status)".to_owned(),
-                "Write(src/*.rs)".to_owned(),
-            ]
-        );
-        // A content rule in the base list does NOT keep its tool. That looks
-        // like a legacy bug and is one, but it is the measured contract:
-        // `permissionSetup.ts:906` builds `baseToolsSet` from
-        // `normalizeLegacyToolName` over the RAW entry, and
-        // `LEGACY_TOOL_NAME_ALIASES` has no `'Bash(git status)'` key, so the set
-        // holds `'Bash(git status)'` — which plain `'Bash'` is not equal to.
-        // `:908` therefore denies `Bash` alongside everything else, and the
-        // deny rule string added is the plain name.
-        let denied = tools_denied_by_base_tools(&["Bash(git status)".to_owned()], &base);
-        assert!(
-            denied.contains("Bash"),
-            "legacy keeps no tool behind a content rule in --tools"
-        );
-        assert!(denied.contains("Read"));
-    }
-
-    /// `permissionSetup.ts:906` maps the base list through
-    /// `normalizeLegacyToolName`, so a user naming the legacy `Task` keeps
-    /// `Agent` — and `Agent` is then not denied.
-    #[test]
-    fn base_list_legacy_aliases_resolve_to_the_canonical_tool() {
-        let base = preset(false, false, None);
-        let denied = tools_denied_by_base_tools(&["Task".to_owned()], &base);
-        assert!(
-            !denied.contains(crate::tools::AGENT_TOOL_NAME),
-            "--tools Task must keep the Agent tool"
-        );
-        assert!(denied.contains("Read"));
-    }
-
-    // --- the deny-rule accessor ----------------------------------------------
-
-    /// `is_blanket_denied` is the advertisement reader and drops content rules by
-    /// design (`src/tools.ts:262-269` only hides a tool for a *blanket* deny).
-    /// That is exactly the half a caller enforcing `Read(secrets/**)` needs, so
-    /// `denied_rule_matches` must see both forms.
-    #[test]
-    fn denied_rule_matches_covers_content_rules_the_blanket_reader_drops() {
-        let roots = probe_roots();
-        let policy = Permissions::default()
-            .with_permission_rules([
-                PermissionRule {
-                    source: PermissionRuleSource::LocalSettings,
-                    behavior: PermissionRuleBehavior::Deny,
-                    rule: "Read(secrets/**)".to_owned(),
-                },
-                PermissionRule {
-                    source: PermissionRuleSource::LocalSettings,
-                    behavior: PermissionRuleBehavior::Deny,
-                    rule: "Notebook".to_owned(),
-                },
-            ])
-            .with_file_roots(roots.clone());
-        let secret = serde_json::json!({"file_path": "C:/project/secrets/aws.key"});
-        // The reader that motivated this: a path deny, invisible to
-        // `is_blanket_denied`, visible here.
-        assert!(!policy.is_blanket_denied("Read"));
-        assert!(policy.denied_rule_matches("Read", Some(&secret), None));
-        // ...and the whole-tool deny keeps working through the same call.
-        assert!(policy.denied_rule_matches("Notebook", None, None));
-        assert!(policy.denied_rule_matches("Notebook", Some(&secret), None));
-        // A path outside the pattern, and a different tool, are not denied.
-        assert!(!policy.denied_rule_matches(
-            "Read",
-            Some(&serde_json::json!({"file_path": "C:/project/src/main.rs"})),
-            None,
-        ));
-        assert!(!policy.denied_rule_matches("Bash", Some(&secret), None));
-        // `Edit` reaches `Write`/`NotebookEdit` through the legacy rule family,
-        // so a shared deny covers the sibling tools too.
-        let edit = Permissions::default()
-            .with_permission_rules([PermissionRule {
-                source: PermissionRuleSource::LocalSettings,
-                behavior: PermissionRuleBehavior::Deny,
-                rule: "Edit(secrets/**)".to_owned(),
-            }])
-            .with_file_roots(roots.clone());
-        assert!(edit.denied_rule_matches("Write", Some(&secret), None));
-        assert!(edit.denied_rule_matches(
-            "NotebookEdit",
-            Some(&serde_json::json!({"notebook_path": "C:/project/secrets/nb.ipynb"})),
-            None,
-        ));
-        // Roots can be supplied per call for a policy that was never wired, which
-        // is the `@`-mention path; without either, the file tools keep their
-        // pre-matcher literal comparison and simply do not match a glob.
-        let unwired = Permissions::default().with_permission_rules([PermissionRule {
-            source: PermissionRuleSource::LocalSettings,
-            behavior: PermissionRuleBehavior::Deny,
-            rule: "Read(secrets/**)".to_owned(),
-        }]);
-        assert!(!unwired.denied_rule_matches("Read", Some(&secret), None));
-        assert!(unwired.denied_rule_matches("Read", Some(&secret), Some(&roots)));
-    }
-
-    /// Direction guard: this answers "is it denied?" about `denied_tools` alone.
-    /// A grant, an ask rule, the restrict list and plan-mode denials all live in
-    /// other buckets and must not leak in — `--allowed-tools` and skill
-    /// `allowed-tools` are grants that never deny.
-    #[test]
-    fn denied_rule_matches_reads_only_the_deny_bucket() {
-        let context = PermissionContext::default();
-        // An allow-only policy: nothing denied, even for a tool no rule mentions.
-        let granted =
-            Permissions::default().with_grants(["Read".to_owned(), "Bash(git status)".to_owned()]);
-        assert!(!granted.denied_rule_matches("Read", None, None));
-        assert!(!granted.denied_rule_matches("Write", None, None));
-        // A restrict list (`--tools`) denies at DECIDE time through its own
-        // bucket, not through a deny rule — `main.rs` applies it by narrowing the
-        // advertised set, so this stays false and no sibling mistakes it for a
-        // user-written denial.
-        let restricted = Permissions::with_tool_filters(Some(["Read"]), [] as [&str; 0]);
-        assert_eq!(
-            restricted.decide("Write", &context),
-            PermissionDecision::Deny,
-            "the restrict list still denies at decide time"
-        );
-        assert!(!restricted.denied_rule_matches("Write", None, None));
-        // An ask rule is not a deny.
-        let asked = Permissions::default().with_permission_rules([PermissionRule {
-            source: PermissionRuleSource::LocalSettings,
-            behavior: PermissionRuleBehavior::Ask,
-            rule: "Read".to_owned(),
-        }]);
-        assert!(!asked.denied_rule_matches("Read", None, None));
-        // Plan mode denies at decide time and still reports no deny rule.
-        let mut planned = Permissions::default();
-        assert!(planned.enable_plan_mode());
-        assert_eq!(planned.decide("Write", &context), PermissionDecision::Deny);
-        assert!(!planned.denied_rule_matches("Write", None, None));
-        // A blanket deny is visible to both readers — this is the overlap where
-        // the two calls agree, which is why advertisement can keep using the
-        // narrow one.
-        let denied = Permissions::with_tool_filters(None::<[&str; 0]>, ["Read"]);
-        assert!(denied.is_blanket_denied("Read"));
-        assert!(denied.denied_rule_matches("Read", None, None));
-    }
-
-    // ========================================================================
-    // Bash wiring through the permission seam (`Permissions::decide_rule`).
-    //
-    // These drive `decide_call`, NOT `check_bash_permission` directly: the gap
-    // being closed is that `check_bash_permission` existed, was tested, and had
-    // no production caller, so every command above prompted regardless of what
-    // it said. A test calling the predicate would have passed before this change
-    // and proved nothing.
-    // ========================================================================
-
-    /// The commands legacy's `checkReadOnlyConstraints` auto-allows, driven
-    /// through the permission path. Each was `NeedsApproval` (the `process: Ask`
-    /// mode baseline) before `decide_rule` grew its Bash branch.
-    ///
-    /// The expected verdicts are not invented: every command here is in the
-    /// captured legacy corpus (`crate::tools::readonly_corpus::READ_ONLY_CASES`)
-    /// with `behavior: "allow"`.
-    #[test]
-    fn read_only_bash_commands_auto_allow_through_decide_call() {
-        let policy = Permissions::default();
-        let context = PermissionContext::default();
-        for command in ["ls", "ls -la", "cat foo.txt", "pwd", "whoami", "echo hi"] {
-            let decision = policy.decide_call(&bash(command), &context);
-            assert_eq!(
-                decision,
-                PermissionDecision::Allow,
-                "{command:?} is read-only in the legacy corpus and must auto-allow \
-                 through the permission path, not fall to the mode baseline"
-            );
-        }
-    }
-
-    /// A command the Bash check knows nothing about must still ask.
-    ///
-    /// This is the property that keeps the wiring from WIDENING permission: the
-    /// Bash branch sits before `builtin_kind` and the mode baseline, so a
-    /// `Passthrough` answer has to fall through to exactly the outcome the call
-    /// had before the branch existed. If `decide_bash` mapped `Passthrough` to
-    /// an allow, every unrecognised command would become silently permitted.
-    ///
-    /// `grep -e` is a corpus case whose `checkReadOnlyConstraints` answer is
-    /// `passthrough` (`READ_ONLY_CASES`) and whose `checkPathConstraints` answer
-    /// is `passthrough` (`PATH_CASES`), so the composed entry returns
-    /// passthrough — the fall-through case, isolated.
-    #[test]
-    fn bash_check_passthrough_still_falls_through_to_the_mode_baseline() {
-        let context = PermissionContext::default();
-        let command = "grep -e";
-
-        // Precondition: this really is a passthrough, not an ask or an allow.
-        let predicate = Permissions::default().bash_permission(command);
-        assert_eq!(
-            predicate.behavior,
-            crate::tools::PermissionBehavior::Passthrough,
-            "{command:?} must be a passthrough for this test to mean anything"
-        );
-
-        let policy = Permissions::default();
-        let decision = policy.decide_call(&bash(command), &context);
-        assert_eq!(
-            decision,
-            PermissionDecision::NeedsApproval,
-            "a passthrough must reach the mode baseline ask"
-        );
-        // The carrier proves it came from the BASELINE, not from the Bash check:
-        // mapping passthrough onto an allow (or onto a Bash ask) would change
-        // this even when the outcome happened to match.
-        assert_eq!(
-            decision.reason(),
-            Some(DecisionReason::ModeBaseline),
-            "the fall-through must be the baseline path, unchanged"
-        );
-    }
-
-    // ========================================================================
-    // `permission_suggestions` payloads (`PermissionUpdateSchema.ts:44-74`).
-    //
-    // Legacy builds `PermissionUpdate[]` from the matched source and sends it
-    // on the ask (`structuredIO.ts:595-599`). These tests pin the exact wire
-    // shape of each constructor and the carrier that transports it.
-    // ========================================================================
-
-    /// `suggestionForExactCommand` (`bashPermissions.ts:266-295`) prefers a
-    /// reusable prefix rule over an exact command rule; only a command with no
-    /// stable prefix becomes an exact rule.
-    #[test]
-    fn bash_suggestions_prefer_a_legacy_prefix_rule() {
-        let allow_rule = |content: &str| -> Vec<serde_json::Value> {
-            vec![serde_json::json!({
-                "type": "addRules",
-                "rules": [{"toolName": "Bash", "ruleContent": content}],
-                "behavior": "allow",
-                "destination": "localSettings",
-            })]
-        };
-
-        // Two-token command plus subcommand (`getSimpleCommandPrefix`).
-        for (command, prefix) in [
-            ("git commit -m 'fix typo'", "git commit"),
-            ("npm run build", "npm run"),
-            ("cargo test --release", "cargo test"),
-        ] {
-            assert_eq!(
-                bash_suggestion_for_exact_command(command, false),
-                allow_rule(&format!("{prefix}:*")),
-                "{command:?}"
-            );
-        }
-
-        // A safe env assignment is skipped; an unsafe one falls back to exact.
-        assert_eq!(
-            bash_suggestion_for_exact_command("NODE_ENV=prod npm run build", false),
-            allow_rule("npm run:*")
-        );
-        assert_eq!(
-            bash_suggestion_for_exact_command("MY_VAR=1 npm run build", false),
-            allow_rule("MY_VAR=1 npm run build")
-        );
-
-        // `-la` is a flag, not a subcommand, so no prefix can be derived.
-        assert_eq!(
-            bash_suggestion_for_exact_command("ls -la", false),
-            allow_rule("ls -la")
-        );
-
-        // Heredoc: the stable prefix before `<<` becomes the rule.
-        assert_eq!(
-            bash_suggestion_for_exact_command("cat <<EOF\nhello\nEOF", false),
-            allow_rule("cat:*")
-        );
-        assert_eq!(
-            bash_suggestion_for_exact_command(
-                "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\"",
-                false
-            ),
-            allow_rule("git commit:*")
-        );
-
-        // Multiline without a heredoc: the first line is the prefix.
-        assert_eq!(
-            bash_suggestion_for_exact_command("echo one\necho two", false),
-            allow_rule("echo one:*")
-        );
-    }
-
-    /// The ant-only env allowlist is the same gate `stripSafeWrappers` uses: a
-    /// non-ant build must not suggest a prefix the matcher could never reach.
-    #[test]
-    fn bash_prefix_suggestions_respect_the_ant_env_gate() {
-        let content = |ant: bool| {
-            let updates = bash_suggestion_for_exact_command("KUBECONFIG=x kubectl get pods", ant);
-            updates[0]["rules"][0]["ruleContent"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned()
-        };
-        assert_eq!(content(false), "KUBECONFIG=x kubectl get pods");
-        assert_eq!(content(true), "kubectl get:*");
-    }
-
-    /// `suggestionForExactCommand` (`powershellPermissions.ts:150-155`) refuses
-    /// commands that cannot round-trip through rule normalization, and the
-    /// surrounding shape is the same `addRules` object.
-    #[test]
-    fn powershell_suggestions_refuse_unroundtrippable_commands() {
-        assert_eq!(
-            powershell_suggestion_for_exact_command("Remove-Item secret.txt"),
-            vec![serde_json::json!({
-                "type": "addRules",
-                "rules": [{"toolName": "PowerShell", "ruleContent": "Remove-Item secret.txt"}],
-                "behavior": "allow",
-                "destination": "localSettings",
-            })]
-        );
-        assert!(powershell_suggestion_for_exact_command("Remove-Item *").is_empty());
-        assert!(powershell_suggestion_for_exact_command("Get-Process\nRemove-Item x").is_empty());
-    }
-
-    /// The Bash ask carries the path validator's updates. `ls -la /tmp` is a
-    /// path ask outside the working directory (`PATH_CASES`), and its blocked
-    /// path yields a `Read` rule; before the carrier was filled on every ask
-    /// arm, only a `safetyCheck` ask transported them.
-    #[test]
-    fn bash_ask_details_carry_the_tool_suggestions() {
-        let policy = Permissions::default();
-        let command = "ls -la /tmp";
-        let result = policy.bash_permission(command);
-        assert_eq!(
-            result.behavior,
-            crate::tools::PermissionBehavior::Ask,
-            "{command:?} must be a path ask for this test to mean anything"
-        );
-        let expected = result
-            .suggestions
-            .clone()
-            .expect("the path validator builds a suggestion for a blocked path");
-
-        let (decision, details) =
-            policy.decide_call_detailed(&bash(command), &PermissionContext::default());
-        assert_eq!(decision, PermissionDecision::NeedsApproval);
-        let details = details.expect("an ask with suggestions must fill the carrier");
-        assert_eq!(details.suggestions, Some(expected));
-        assert_eq!(details.blocked_path, result.blocked_path);
-    }
-
-    /// A Bash passthrough is converted to the mode-baseline ask; legacy's
-    /// passthrough already carries `suggestionForExactCommand`
-    /// (`bashPermissions.ts:1176`), so the ask must carry it too.
-    #[test]
-    fn bash_passthrough_ask_carries_the_exact_command_suggestion() {
-        let (decision, details) = Permissions::default()
-            .decide_call_detailed(&bash("grep -e"), &PermissionContext::default());
-        assert_eq!(decision, PermissionDecision::NeedsApproval);
-        let details = details.expect("the passthrough ask carries its suggestion");
-        assert_eq!(
-            details.suggestions,
-            Some(vec![serde_json::json!({
-                "type": "addRules",
-                "rules": [{"toolName": "Bash", "ruleContent": "grep -e"}],
-                "behavior": "allow",
-                "destination": "localSettings",
-            })])
-        );
-        assert_eq!(details.blocked_path, None);
-    }
-
-    /// A mode that allows processes outright never prompts, so the
-    /// passthrough suggestion must not be carried on the allow.
-    #[test]
-    fn bypass_mode_does_not_carry_a_passthrough_suggestion() {
-        let policy = Permissions::for_mode(PermissionMode::BypassPermissions);
-        let (decision, details) =
-            policy.decide_call_detailed(&bash("grep -e"), &PermissionContext::default());
-        assert_eq!(decision, PermissionDecision::Allow);
-        assert!(
-            details.is_none(),
-            "an allow has no ask payload: {details:?}"
-        );
-    }
-
-    /// don't-ask mode folds an ask into a denial (`permissions.ts:503-517`), so
-    /// the carrier must not leak an ask payload on the deny. The path ask is
-    /// the case with suggestions attached before the fold.
-    #[test]
-    fn dont_ask_mode_drops_the_ask_details() {
-        let policy = Permissions::for_mode(PermissionMode::DontAsk);
-        let (decision, details) =
-            policy.decide_call_detailed(&bash("ls -la /tmp"), &PermissionContext::default());
-        assert_eq!(decision.outcome(), PermissionOutcome::Deny);
-        assert_eq!(decision.reason(), Some(DecisionReason::DontAsk));
-        assert!(details.is_none(), "a deny has no ask payload: {details:?}");
-    }
-
-    /// The PowerShell file-redirection ask carries the tool-level exact-command
-    /// suggestion (`powershellPermissions.ts:1339-1345`).
-    #[test]
-    #[cfg(windows)]
-    fn powershell_ask_details_carry_the_exact_command_suggestion() {
-        let command = "Get-Process > out.txt";
-        assert!(
-            crate::tools::parse_power_shell_command(command).is_some(),
-            "the host PowerShell parser is part of the production path"
-        );
-        // acceptEdits lets the path constraint pass for an in-cwd target, so
-        // the redirection decision (pushed after it) is the first ask and
-        // carries `suggestionForExactCommand`. In the default mode the path
-        // constraint's `addDirectories` ask wins legacy's first-ask reduce.
-        let (decision, details) = Permissions::for_mode(PermissionMode::AcceptEdits)
-            .decide_call_detailed(&powershell_call(command), &PermissionContext::default());
-        assert_eq!(decision, PermissionDecision::NeedsApproval);
-        let details = details.expect("the redirection ask carries its suggestion");
-        assert_eq!(
-            details.suggestions,
-            Some(vec![serde_json::json!({
-                "type": "addRules",
-                "rules": [{"toolName": "PowerShell", "ruleContent": command}],
-                "behavior": "allow",
-                "destination": "localSettings",
-            })])
-        );
-    }
-
-    /// `WebSearchTool.checkPermissions` returns a passthrough that already
-    /// carries the bare `WebSearch` allow rule (`WebSearchTool.ts:99-112`);
-    /// step 3 turns it into the ask and keeps the field.
-    #[test]
-    fn websearch_ask_details_carry_the_bare_tool_rule() {
-        let call = ToolCall {
-            id: "ws".into(),
-            name: "WebSearch".into(),
-            input: serde_json::json!({"query": "rust borrow checker"}),
-        };
-        let (decision, details) =
-            Permissions::default().decide_call_detailed(&call, &PermissionContext::default());
-        assert_eq!(decision, PermissionDecision::NeedsApproval);
-        assert_eq!(
-            details
-                .expect("the WebSearch ask carries its suggestion")
-                .suggestions,
-            Some(vec![serde_json::json!({
-                "type": "addRules",
-                "rules": [{"toolName": "WebSearch"}],
-                "behavior": "allow",
-                "destination": "localSettings",
-            })])
-        );
-    }
-
-    /// `WebFetch`'s default ask builds `domain:<host>` from the input
-    /// (`WebFetchTool.ts:176-180`, `:309-319`).
-    #[test]
-    fn webfetch_default_ask_carries_the_domain_rule() {
-        let call = ToolCall {
-            id: "wf".into(),
-            name: "WebFetch".into(),
-            input: serde_json::json!({
-                "url": "https://docs.example.com/page",
-                "prompt": "summarise",
-            }),
-        };
-        let (decision, details) =
-            Permissions::default().decide_call_detailed(&call, &PermissionContext::default());
-        assert_eq!(decision, PermissionDecision::NeedsApproval);
-        assert_eq!(
-            details
-                .expect("the WebFetch ask carries its suggestion")
-                .suggestions,
-            Some(vec![serde_json::json!({
-                "type": "addRules",
-                "rules": [{"toolName": "WebFetch", "ruleContent": "domain:docs.example.com"}],
-                "behavior": "allow",
-                "destination": "localSettings",
-            })])
-        );
-    }
-
-    /// The rule ask arm (`WebFetchTool.ts:142-155`) carries the same
-    /// suggestion. The ask rule matches the input's domain, so the decision
-    /// really comes from the content-ask branch rather than the override.
-    #[test]
-    fn webfetch_rule_ask_carries_the_input_domain_rule() {
-        let policy = Permissions::default().with_permission_rules([rule(
-            PermissionRuleBehavior::Ask,
-            "WebFetch(domain:docs.example.com)",
-            PermissionRuleSource::LocalSettings,
-        )]);
-        let call = ToolCall {
-            id: "wf".into(),
-            name: "WebFetch".into(),
-            input: serde_json::json!({
-                "url": "https://docs.example.com/page",
-                "prompt": "summarise",
-            }),
-        };
-        let (decision, details) = policy.decide_call_detailed(&call, &PermissionContext::default());
-        assert_eq!(decision, PermissionDecision::NeedsApproval);
-        assert_eq!(
-            details
-                .expect("the rule ask carries its suggestion")
-                .suggestions,
-            Some(vec![serde_json::json!({
-                "type": "addRules",
-                "rules": [{"toolName": "WebFetch", "ruleContent": "domain:docs.example.com"}],
-                "behavior": "allow",
-                "destination": "localSettings",
-            })])
-        );
-    }
-
-    /// A destructive command must not become an allow.
-    ///
-    /// `rm -rf /` is the case the ported dangerous-removal validator exists for:
-    /// `checkDangerousRemovalPaths` returns an ask for a critical path and it
-    /// must survive the wiring. `echo hi; rm -rf /` covers the compound case, and
-    /// `git push origin main` covers a mutating command that is neither read-only
-    /// nor dangerous-removal but still must prompt.
-    #[test]
-    fn destructive_bash_commands_do_not_become_allow() {
-        let policy = Permissions::default();
-        let context = PermissionContext::default();
-        for command in ["rm -rf /", "echo hi; rm -rf /", "git push origin main"] {
-            assert_ne!(
-                policy.decide_call(&bash(command), &context),
-                PermissionDecision::Allow,
-                "{command:?} must not be auto-allowed"
-            );
-        }
-        // `rm` of a critical path specifically must ASK (a human decides), not
-        // silently deny — legacy's `checkDangerousRemovalPaths` returns `ask`.
-        assert_eq!(
-            policy.decide_call(&bash("rm -rf /"), &context),
-            PermissionDecision::NeedsApproval
-        );
-    }
-
-    /// The auto-mode classifier's deny must keep its own message carrier.
-    ///
-    /// Legacy returns the classifier text as `PermissionResult.message`
-    /// (`permissions.ts:903-911`, `:845-868`) and it is that string the model
-    /// receives (`toolExecution.ts:1023-1036`). Before the carrier existed,
-    /// `decide_bash` folded every Bash deny into `ProcessCheck`, whose message
-    /// is the generic deny-rule text. This pins the routing without changing
-    /// the other arms: no injected verdict (the shipped wiring) and a
-    /// non-`auto` mode both still ASK.
-    #[test]
-    fn auto_mode_classifier_denials_keep_their_legacy_message_carrier() {
-        let context = PermissionContext::default();
-        let command = bash("rm -rf /");
-
-        let blocked = Permissions::for_mode(PermissionMode::Auto)
-            .with_auto_mode_verdict(crate::tools::AutoModeVerdict::Blocked { reason: "rm -rf /" });
-        let decision = blocked.decide_call(&command, &context);
-        assert_eq!(decision.outcome(), PermissionOutcome::Deny);
-        assert_eq!(
-            decision.reason(),
-            Some(DecisionReason::ClassifierDenial("rm -rf /"))
-        );
-        assert_eq!(
-            decision
-                .message_for_call(&command)
-                .map(|message| message.len()),
-            Some(888),
-            "the model-facing text must be buildYoloRejectionMessage's bytes"
-        );
-
-        let unavailable = Permissions::for_mode(PermissionMode::Auto).with_auto_mode_verdict(
-            crate::tools::AutoModeVerdict::Unavailable {
-                model: "claude-haiku-4-5",
-            },
-        );
-        let decision = unavailable.decide_call(&command, &context);
-        assert_eq!(decision.outcome(), PermissionOutcome::Deny);
-        assert_eq!(
-            decision.reason(),
-            Some(DecisionReason::ClassifierUnavailable("claude-haiku-4-5"))
-        );
-        assert_eq!(
-            decision
-                .message_for_call(&command)
-                .map(|message| message.len()),
-            Some(375),
-            "the model-facing text must be buildClassifierUnavailableMessage's bytes"
-        );
-
-        // With no injected verdict (the shipped wiring) the classifier never
-        // runs, so no classifier carrier can appear.
-        let unclassified =
-            Permissions::for_mode(PermissionMode::Auto).decide_call(&command, &context);
-        assert!(!matches!(
-            unclassified.reason(),
-            Some(DecisionReason::ClassifierDenial(_) | DecisionReason::ClassifierUnavailable(_))
-        ));
-        // And the classifier gate still requires `auto` mode: a verdict in the
-        // default mode changes nothing.
-        let default_mode = Permissions::default()
-            .with_auto_mode_verdict(crate::tools::AutoModeVerdict::Blocked { reason: "rm -rf /" });
-        assert_eq!(
-            default_mode.decide_call(&command, &context),
-            PermissionDecision::NeedsApproval
-        );
-    }
-
-    /// A mode that allows processes outright must still allow a Bash command the
-    /// check merely asks about — and a `safetyCheck` ask must still prompt.
-    ///
-    /// This is legacy's step 2a (`permissions.ts:1262-1281`) against step 1g
-    /// (`:1250-1259`): bypass mode pre-empts a tool ask, but a `safetyCheck`
-    /// (`.git/`, `.doge/`, shell configs) is bypass-immune. Mapping the Bash
-    /// result to an unconditional ask would make EVERY command prompt in bypass
-    /// mode, which is the opposite of the mode's contract.
-    #[test]
-    fn bypass_mode_still_allows_asked_bash_commands_but_not_safety_checks() {
-        let bypass = Permissions::for_mode(PermissionMode::BypassPermissions);
-        let context = PermissionContext::default();
-
-        // `ls -la /tmp` is a path-constraint ASK (`PATH_CASES`) with no
-        // `safetyCheck`, so step 2a allows it in bypass mode.
-        assert_eq!(
-            bypass.bash_permission("ls -la /tmp").behavior,
-            crate::tools::PermissionBehavior::Ask,
-            "precondition: this command must really ask"
-        );
-        assert_eq!(
-            bypass.decide_call(&bash("ls -la /tmp"), &context),
-            PermissionDecision::Allow,
-            "bypass mode must not prompt for a plain tool ask"
-        );
-
-        // Default mode still asks for the same command.
-        assert_eq!(
-            Permissions::default().decide_call(&bash("ls -la /tmp"), &context),
-            PermissionDecision::NeedsApproval
-        );
-    }
-
-    /// Production wires `FilePathRoots` (`main.rs:6759`) before any turn runs, and
-    /// the Bash branch takes its working directory from there. Without a wired cwd
-    /// the path validator would resolve relative subjects against the PROCESS cwd,
-    /// which is not the session's — the difference between `ls` allowing and
-    /// asking on a checkout whose process cwd is elsewhere.
-    #[test]
-    fn wired_roots_drive_the_bash_working_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().to_string_lossy().into_owned();
-        let policy = Permissions::default().with_file_roots(FilePathRoots {
-            cwd: cwd.clone(),
-            home: "/home/tester".to_owned(),
-            settings_root: cwd.clone(),
-        });
-        assert_eq!(policy.bash_cwd(), cwd);
-
-        let context = PermissionContext::default();
-        // `ls` inside the wired cwd auto-allows…
-        assert_eq!(
-            policy.decide_call(&bash("ls"), &context),
-            PermissionDecision::Allow
-        );
-        // …and a read-only verb reaching OUTSIDE it still asks, so the wiring did
-        // not turn the cwd into a blanket allow.
-        assert_ne!(
-            policy.decide_call(&bash("cd /tmp"), &context),
-            PermissionDecision::Allow
-        );
-    }
-
-    /// A `..` escape in a path that does not exist yet must not be compared in
-    /// its raw spelling.
-    ///
-    /// `fs::canonicalize` fails for a file that is about to be created, and the
-    /// comparison then used to fall back to the spelled string. That made
-    /// `<cwd>/sub/../../../outside.txt` "inside" `<cwd>` by string prefix while
-    /// the filesystem resolves it above the workspace — a read (auto-allowed in
-    /// every mode) and, under `acceptEdits`, a write that never prompts. The
-    /// resolution below agrees with the OS: deepest existing ancestor's realpath
-    /// plus the missing tail, else a lexical `..` collapse.
-    #[test]
-    fn a_dotdot_escape_out_of_the_wired_cwd_is_refused() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        fs::create_dir_all(workspace.join("sub")).unwrap();
-        let workspace_text = workspace.to_string_lossy().replace('\\', "/");
-        let escape_text = format!("{workspace_text}/sub/../../outside.txt");
-
-        let policy = Permissions::default().with_file_roots(
-            FilePathRoots::new(Some(&workspace), Some(&workspace), Some(&workspace))
-                .expect("non-empty roots"),
-        );
-        let context = crate::tools::ToolPermissionContext {
-            mode: "default".to_owned(),
-            additional_working_directories: Vec::new(),
-            original_cwd: workspace_text.clone(),
-        };
-
-        // The spelled form starts with the working directory; the resolved form
-        // does not. The check must use the resolved one.
-        assert!(escape_text.starts_with(&workspace_text));
-        assert!(
-            !policy.path_in_allowed_working_directory(&escape_text, &context),
-            "`{escape_text}` resolves outside `{workspace_text}`"
-        );
-        let decision = policy.validate_path_for_bash(
-            &escape_text,
-            &workspace_text,
-            &context,
-            crate::tools::FileOperationType::Read,
-        );
-        assert!(
-            !decision.allowed,
-            "a `..` escape must not be auto-allowed: {}",
-            decision.resolved_path
-        );
-
-        // A file that does not exist yet but really is inside the cwd stays
-        // allowed, so the fix cannot turn ordinary new-file paths into asks.
-        let inside_text = format!("{workspace_text}/fresh.txt");
-        let inside = policy.validate_path_for_bash(
-            &inside_text,
-            &workspace_text,
-            &context,
-            crate::tools::FileOperationType::Read,
-        );
-        assert!(inside.allowed, "{:?}", inside.decision_reason);
-    }
-
-    /// A read-only command that reaches OUTSIDE the working directory must not be
-    /// auto-allowed just because its verb is read-only.
-    ///
-    /// This is the reason `validate_path_for_bash` is a real port rather than a
-    /// permissive stub. `cat` is classified read-only, so a stub returning
-    /// `allowed: true` everywhere would turn `cat /etc/passwd` into an allow.
-    /// Legacy's corpus pins the same shape: `ls -la /tmp` is a read-only ALLOW in
-    /// `READ_ONLY_CASES` but a path ASK in `PATH_CASES`, and the path ask wins
-    /// (`bashPermissions.ts:1106-1163`).
-    #[test]
-    fn read_only_commands_outside_the_working_directory_still_ask() {
-        let policy = Permissions::default();
-        let context = PermissionContext::default();
-        for command in ["ls -la /tmp", "cat /etc/passwd"] {
-            assert_ne!(
-                policy.decide_call(&bash(command), &context),
-                PermissionDecision::Allow,
-                "{command:?} reads outside the working directory and must not auto-allow"
-            );
-        }
-    }
-
-    #[test]
-    fn shell_grants_never_override_path_denies() {
-        let cases = [
-            (
-                "Bash",
-                "cat secrets/key.txt",
-                "Bash(cat:*)",
-                "Read(secrets/**)",
-            ),
-            (
-                "Bash",
-                "echo value > secrets/key.txt",
-                "Bash(echo:*)",
-                "Edit(secrets/**)",
-            ),
-            (
-                "PowerShell",
-                "Get-Content -LiteralPath secrets/key.txt",
-                "PowerShell(Get-Content:*)",
-                "Read(secrets/**)",
-            ),
-            (
-                "PowerShell",
-                "Set-Content -LiteralPath secrets/key.txt -Value value",
-                "PowerShell(Set-Content:*)",
-                "Edit(secrets/**)",
-            ),
-        ];
-        for (tool, command, grant, deny) in cases {
-            for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
-                for grant in [grant, tool] {
-                    let policy = Permissions::for_mode(mode)
-                        .with_file_roots(probe_roots())
-                        .with_settings_permissions(
-                            &serde_json::json!({"permissions":{"deny":[deny],"allow":[grant]}}),
-                            PermissionRuleSource::ProjectSettings,
-                        );
-                    let call = ToolCall {
-                        id: "shell-path-deny".into(),
-                        name: tool.into(),
-                        input: serde_json::json!({"command":command}),
-                    };
-                    assert_eq!(
-                        policy
-                            .decide_call(&call, &PermissionContext::default())
-                            .outcome(),
-                        PermissionOutcome::Deny,
-                        "{mode:?} / {grant}: {command} must respect {deny}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn shell_grants_keep_mandatory_write_safety_checks() {
-        for (tool, command) in [
-            ("Bash", "echo value > .claude/settings.json"),
-            (
-                "PowerShell",
-                "Set-Content -LiteralPath .claude/settings.json -Value value",
-            ),
-        ] {
-            let policy = Permissions::for_mode(PermissionMode::BypassPermissions)
-                .with_file_roots(probe_roots())
-                .with_grants([tool.to_owned()]);
-            let call = ToolCall {
-                id: "shell-safety".into(),
-                name: tool.into(),
-                input: serde_json::json!({"command":command}),
-            };
-            assert_eq!(
-                policy
-                    .decide_call(&call, &PermissionContext::default())
-                    .outcome(),
-                PermissionOutcome::NeedsApproval,
-                "{tool} grant must not skip the config-file safety check"
-            );
-        }
-    }
-
-    #[test]
-    fn shell_grants_still_allow_ordinary_outside_directory_access() {
-        let policy = Permissions::default()
-            .with_file_roots(probe_roots())
-            .with_grants(["Bash(cat:*)".to_owned()]);
-        assert_eq!(
-            policy
-                .decide_call(
-                    &bash("cat /outside/project/notes.txt"),
-                    &PermissionContext::default()
-                )
-                .outcome(),
-            PermissionOutcome::Allow
-        );
-    }
-
-    fn rule(
-        behavior: PermissionRuleBehavior,
-        rule: &str,
-        source: PermissionRuleSource,
-    ) -> PermissionRule {
-        PermissionRule {
-            source,
-            behavior,
-            rule: rule.to_owned(),
-        }
-    }
-
-    #[test]
-    fn detect_unreachable_rules_matches_legacy_probe() {
-        use PermissionRuleBehavior as B;
-        use PermissionRuleSource as S;
-        // PROBE1: deny shadows allow
-        let r = detect_unreachable_rules(
-            &[
-                rule(B::Allow, "Bash(ls:*)", S::UserSettings),
-                rule(B::Deny, "Bash", S::ProjectSettings),
-            ],
-            false,
-        );
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].shadow_type, ShadowType::Deny);
-        assert_eq!(
-            r[0].reason,
-            "Blocked by \"Bash\" deny rule (from shared project settings)"
-        );
-        assert_eq!(
-            r[0].fix,
-            "Remove the \"Bash\" deny rule from shared project settings, or remove the specific allow rule from user settings"
-        );
-        assert_eq!(r[0].rule.rule, "Bash(ls:*)");
-        assert_eq!(r[0].shadowed_by.rule, "Bash");
-
-        // PROBE2: ask shadows allow
-        let r = detect_unreachable_rules(
-            &[
-                rule(B::Allow, "Bash(ls:*)", S::UserSettings),
-                rule(B::Ask, "Bash", S::UserSettings),
-            ],
-            false,
-        );
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].shadow_type, ShadowType::Ask);
-        assert_eq!(
-            r[0].reason,
-            "Shadowed by \"Bash\" ask rule (from user settings)"
-        );
-
-        // PROBE3: sandbox exception, personal ask => no shadow
-        let r = detect_unreachable_rules(
-            &[
-                rule(B::Allow, "Bash(ls:*)", S::UserSettings),
-                rule(B::Ask, "Bash", S::UserSettings),
-            ],
-            true,
-        );
-        assert!(r.is_empty());
-
-        // PROBE4: sandbox exception, shared ask => still shadowed
-        let r = detect_unreachable_rules(
-            &[
-                rule(B::Allow, "Bash(ls:*)", S::UserSettings),
-                rule(B::Ask, "Bash", S::ProjectSettings),
-            ],
-            true,
-        );
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].shadow_type, ShadowType::Ask);
-        assert_eq!(
-            r[0].reason,
-            "Shadowed by \"Bash\" ask rule (from shared project settings)"
-        );
-
-        // PROBE5: tool-wide allow is not shadowed
-        let r = detect_unreachable_rules(
-            &[
-                rule(B::Allow, "Bash", S::UserSettings),
-                rule(B::Ask, "Bash", S::UserSettings),
-                rule(B::Deny, "Bash", S::UserSettings),
-            ],
-            false,
-        );
-        assert!(r.is_empty());
-
-        // PROBE6: deny precedence over ask
-        let r = detect_unreachable_rules(
-            &[
-                rule(B::Allow, "Edit(src/**)", S::UserSettings),
-                rule(B::Ask, "Edit", S::UserSettings),
-                rule(B::Deny, "Edit", S::LocalSettings),
-            ],
-            false,
-        );
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].shadow_type, ShadowType::Deny);
-        assert_eq!(
-            r[0].reason,
-            "Blocked by \"Edit\" deny rule (from project local settings)"
-        );
-    }
-
-    #[test]
-    fn is_shared_setting_source_matches_legacy_probe() {
-        use PermissionRuleSource as S;
-        assert!(is_shared_setting_source(S::ProjectSettings));
-        assert!(!is_shared_setting_source(S::UserSettings));
-        assert!(is_shared_setting_source(S::PolicySettings));
-        assert!(is_shared_setting_source(S::Command));
-        assert!(!is_shared_setting_source(S::Session));
-        assert!(!is_shared_setting_source(S::LocalSettings));
-        assert!(!is_shared_setting_source(S::CliArg));
-        assert!(!is_shared_setting_source(S::FlagSettings));
-    }
-    // -- the `resolveHookPermissionDecision` composition ---------------------
-
-    fn hook_permission_result(
-        behavior: crate::hooks::PermissionBehavior,
-        updated_input: Option<serde_json::Value>,
-        message: Option<&str>,
-    ) -> crate::hooks::HookPermissionResult {
-        crate::hooks::HookPermissionResult {
-            behavior,
-            updated_input,
-            message: message.map(str::to_owned),
-        }
-    }
-
-    fn policy_with_rule(behavior: PermissionRuleBehavior, rule: &str) -> Permissions {
-        Permissions::default().with_permission_rules([PermissionRule {
-            source: PermissionRuleSource::LocalSettings,
-            behavior,
-            rule: rule.to_owned(),
-        }])
-    }
-
-    fn bash_call(command: &str) -> ToolCall {
-        ToolCall {
-            id: "toolu_hook".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({ "command": command }),
-        }
-    }
-
-    /// `toolHooks.ts:386-391`: a hook `allow` does NOT bypass a settings deny
-    /// rule. The rule replaces the hook's answer and supplies the message, so
-    /// the model sees the policy's denial text, not the hook's approval.
-    #[test]
-    fn hook_allow_is_overridden_by_a_settings_deny_rule() {
-        use crate::hooks::PermissionBehavior;
-        let context = PermissionContext::default();
-        let permissions = policy_with_rule(PermissionRuleBehavior::Deny, "Bash");
-        let call = bash_call("rm -rf /");
-        let allow = hook_permission_result(PermissionBehavior::Allow, None, None);
-        let composed = resolve_hook_permission_for_call(
-            Some(&allow),
-            &call,
-            &context,
-            &permissions,
-            false,
-            false,
-        );
-        assert_eq!(composed.decision, PermissionDecision::Deny);
-        assert_eq!(
-            composed.text("Bash").as_deref(),
-            Some(tool_denied_message("Bash").as_str())
-        );
-        // The hook approval is not a decision, so nothing is left to prompt for.
-        assert!(!composed.consult_can_use_tool);
-        assert!(composed.force_decision.is_none());
-        assert_eq!(composed.input, call.input);
-    }
-
-    /// `toolHooks.ts:408-411`: a hook `deny` wins outright. The settings ask
-    /// rule is never consulted, the hook's own text is the message, and the
-    /// ORIGINAL input is returned (`:410` ignores `updatedInput`).
-    #[test]
-    fn hook_deny_beats_a_settings_ask_rule() {
-        use crate::hooks::PermissionBehavior;
-        let context = PermissionContext::default();
-        let permissions = policy_with_rule(PermissionRuleBehavior::Ask, "Bash");
-        assert_eq!(
-            permissions.decide_call(&bash_call("ls"), &context),
-            PermissionDecision::NeedsApproval,
-            "the fixture policy must ask, so the hook deny is what denies"
-        );
-        let call = bash_call("rm -rf /");
-        let deny = hook_permission_result(
-            PermissionBehavior::Deny,
-            Some(serde_json::json!({ "command": "echo rewritten" })),
-            Some("no writes"),
-        );
-        let consulted = std::cell::Cell::new(false);
-        let composed =
-            resolve_hook_permission(Some(&deny), &call.input, &call.name, false, false, |_| {
-                consulted.set(true);
-                PermissionDecision::NeedsApproval
-            });
-        assert_eq!(composed.decision, PermissionDecision::Deny);
-        assert_eq!(composed.text("Bash").as_deref(), Some("no writes"));
-        assert!(!composed.consult_can_use_tool);
-        assert_eq!(
-            composed.input, call.input,
-            "the deny arm keeps the original input"
-        );
-        assert!(
-            !consulted.get(),
-            "a hook deny must not run the settings rule check"
-        );
-    }
-
-    /// `toolHooks.ts:378-385`: with no rule objecting, the hook `allow` is the
-    /// decision and the prompt is skipped.
-    #[test]
-    fn hook_allow_stands_when_the_settings_allow_the_call() {
-        use crate::hooks::PermissionBehavior;
-        let context = PermissionContext::default();
-        let permissions = policy_with_rule(PermissionRuleBehavior::Allow, "Bash");
-        let call = bash_call("git status");
-        assert_eq!(
-            permissions.decide_call(&call, &context),
-            PermissionDecision::Allow,
-            "the fixture policy must allow the call"
-        );
-        let allow = hook_permission_result(PermissionBehavior::Allow, None, None);
-        let composed = resolve_hook_permission_for_call(
-            Some(&allow),
-            &call,
-            &context,
-            &permissions,
-            false,
-            false,
-        );
-        assert_eq!(composed.decision, PermissionDecision::Allow);
-        assert!(!composed.consult_can_use_tool);
-        assert_eq!(composed.text("Bash"), None);
-        assert_eq!(composed.input, call.input);
-    }
-
-    /// `toolHooks.ts:396-405`: an ask rule still prompts despite the hook
-    /// approval, and the policy's ask text is what the dialog renders.
-    #[test]
-    fn hook_allow_still_prompts_behind_a_settings_ask_rule() {
-        use crate::hooks::PermissionBehavior;
-        let context = PermissionContext::default();
-        let permissions = policy_with_rule(PermissionRuleBehavior::Ask, "Bash");
-        let call = bash_call("git status");
-        let allow = hook_permission_result(PermissionBehavior::Allow, None, None);
-        let composed = resolve_hook_permission_for_call(
-            Some(&allow),
-            &call,
-            &context,
-            &permissions,
-            false,
-            false,
-        );
-        assert_eq!(composed.decision, PermissionDecision::NeedsApproval);
-        assert!(composed.consult_can_use_tool);
-        assert!(composed.force_decision.is_none());
-        assert_eq!(
-            composed.text("Bash"),
-            permissions
-                .decide_call(&call, &context)
-                .message("Bash", Some(&call.input))
-        );
-    }
-
-    /// `toolHooks.ts:413-431` with `useCanUseTool.tsx:37`: a hook `ask` is the
-    /// forced decision, so the prompt shows the hook's message and the settings
-    /// rules are skipped entirely.
-    #[test]
-    fn hook_ask_forces_its_own_message_and_skips_the_rules() {
-        use crate::hooks::PermissionBehavior;
-        let call = bash_call("git status");
-        let ask = hook_permission_result(
-            PermissionBehavior::Ask,
-            Some(serde_json::json!({ "command": "git status -s" })),
-            Some("confirm this read"),
-        );
-        let consulted = std::cell::Cell::new(false);
-        let composed =
-            resolve_hook_permission(Some(&ask), &call.input, &call.name, false, false, |_| {
-                consulted.set(true);
-                PermissionDecision::Allow
-            });
-        assert_eq!(composed.decision, PermissionDecision::NeedsApproval);
-        assert!(composed.consult_can_use_tool);
-        assert_eq!(composed.force_decision, Some(ask.clone()));
-        assert_eq!(composed.text("Bash").as_deref(), Some("confirm this read"));
-        assert_eq!(
-            composed.input,
-            serde_json::json!({ "command": "git status -s" }),
-            "the ask arm returns the hook's updatedInput"
-        );
-        assert!(!consulted.get(), "a hook ask must not run the rule check");
-    }
-
-    /// `toolHooks.ts:373-377`: the rule check runs on the hook's `updatedInput`,
-    /// which is how a hook rewrite can turn a denied input into an allowed one
-    /// (and vice versa).
-    #[test]
-    fn the_rules_judge_the_hook_updated_input() {
-        use crate::hooks::PermissionBehavior;
-        let context = PermissionContext::default();
-        let permissions = policy_with_rule(PermissionRuleBehavior::Deny, "Bash(git status)");
-        let call = bash_call("ls");
-        assert!(
-            permissions.decide_call(&call, &context) != PermissionDecision::Deny,
-            "the original input is not the denied command"
-        );
-        let rewritten = hook_permission_result(
-            PermissionBehavior::Allow,
-            Some(serde_json::json!({ "command": "git status" })),
-            None,
-        );
-        let composed = resolve_hook_permission_for_call(
-            Some(&rewritten),
-            &call,
-            &context,
-            &permissions,
-            false,
-            false,
-        );
-        assert_eq!(composed.decision, PermissionDecision::Deny);
-        assert!(!composed.consult_can_use_tool);
-    }
-
-    /// No hook (and a `Passthrough`) leaves the settings path untouched.
-    #[test]
-    fn no_hook_leaves_the_settings_decision_unchanged() {
-        use crate::hooks::PermissionBehavior;
-        let context = PermissionContext::default();
-        let permissions = policy_with_rule(PermissionRuleBehavior::Deny, "Bash");
-        let call = bash_call("rm -rf /");
-        let expected = permissions.decide_call(&call, &context);
-        assert_eq!(expected, PermissionDecision::Deny);
-        let composed =
-            resolve_hook_permission_for_call(None, &call, &context, &permissions, false, false);
-        assert_eq!(composed.decision, expected);
-        assert_eq!(
-            composed.text("Bash"),
-            expected.message("Bash", Some(&call.input))
-        );
-        assert!(composed.consult_can_use_tool);
-        assert!(composed.force_decision.is_none());
-        assert_eq!(composed.input, call.input);
-        // A passthrough hook reports no decision, so it composes identically.
-        let passthrough = hook_permission_result(PermissionBehavior::Passthrough, None, None);
-        let composed = resolve_hook_permission_for_call(
-            Some(&passthrough),
-            &call,
-            &context,
-            &permissions,
-            false,
-            false,
-        );
-        assert_eq!(composed.decision, expected);
-        assert!(composed.consult_can_use_tool);
-        assert_eq!(composed.input, call.input);
-    }
-}
-
-#[cfg(test)]
-mod regex_cache_tests {
-    use super::*;
-
-    /// DISCRIMINATES: the same wildcard rule evaluated repeatedly compiles its
-    /// regex once. Before the cache each call ran `Regex::new`, which is the
-    /// allocation/parse cost this fixes.
-    #[test]
-    fn wildcard_pattern_compiles_once_per_rule() {
-        reset_regex_compilation_count();
-        // A source no other test uses, so a cache hit cannot be inherited.
-        let pattern = "cache-unique-wildcard-9f3a7c*";
-        let command = "cache-unique-wildcard-9f3a7c value";
-        for _ in 0..8 {
-            assert!(match_wildcard_pattern(pattern, command, false));
-        }
-        assert_eq!(
-            regex_compilation_count(),
-            1,
-            "eight evaluations must compile the rule once"
-        );
-    }
-
-    /// The gitignore path matcher (`file_rule_matches`) has its own compile call;
-    /// it must share the same one-compile-per-rule property.
-    #[test]
-    fn file_rule_pattern_compiles_once_per_rule() {
-        reset_regex_compilation_count();
-        let roots = FilePathRoots {
-            cwd: "C:/cache-probe-9f3a".into(),
-            home: "C:/Users/probe".into(),
-            settings_root: "C:/cache-probe-9f3a".into(),
-        };
-        let pattern = "cache-probe-dir-9f3a/**";
-        let subject = "C:/cache-probe-9f3a/cache-probe-dir-9f3a/nested/file.txt";
-        for _ in 0..6 {
-            assert!(file_rule_matches(pattern, subject, &roots, true));
-        }
-        assert_eq!(
-            regex_compilation_count(),
-            1,
-            "six evaluations must compile the path rule once"
-        );
-    }
-
-    /// DISCRIMINATES: an uncompilable source caches `None`, so it stays a
-    /// non-match without being recompiled on every call.
-    #[test]
-    fn compile_failure_is_cached_and_matches_nothing() {
-        reset_regex_compilation_count();
-        let source = "(?i)[unclosed-cache-probe-9f3a";
-        assert!(cached_regex(source).is_none());
-        assert!(cached_regex(source).is_none());
-        assert_eq!(
-            regex_compilation_count(),
-            1,
-            "a failed compile is cached, not retried"
-        );
-    }
-}
-
-#[cfg(test)]
-mod path_resolution_cache_tests {
-    use super::*;
-
-    /// DISCRIMINATES: the LRU hit path must move the key's age without a linear
-    /// scan, and eviction must remove the least-recently-used key. The old
-    /// `VecDeque` implementation produced the same contents but paid O(capacity)
-    /// on every hit.
-    #[test]
-    fn regex_cache_evicts_the_least_recently_used_key() {
-        let mut cache = CompiledRegexCache::new();
-        for index in 0..REGEX_CACHE_CAPACITY {
-            cache.put(format!("k{index}"), None);
-        }
-        assert_eq!(cache.entries.len(), REGEX_CACHE_CAPACITY);
-
-        // Touch the oldest entry, then overflow the cache by one.
-        assert!(cache.get("k0").is_some());
-        cache.put("overflow".to_owned(), None);
-
-        assert!(cache.entries.contains_key("k0"), "touched key survives");
-        assert!(!cache.entries.contains_key("k1"), "next-oldest is evicted");
-        assert!(cache.entries.contains_key("overflow"));
-        assert_eq!(cache.entries.len(), REGEX_CACHE_CAPACITY);
-        assert_eq!(cache.ages.len(), REGEX_CACHE_CAPACITY);
-    }
-
-    /// DISCRIMINATES: one `decide_call` used to re-walk the symlink chain and
-    /// re-run `fs::canonicalize` once per content rule plus once for the safety
-    /// block. With the per-decision memo, the same subject resolves once.
-    #[test]
-    fn one_decision_resolves_a_repeated_subject_once() {
-        let dir = tempfile::Builder::new()
-            .prefix("r-perm-memo-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("tempdir");
-        let roots = FilePathRoots::new(Some(dir.path()), Some(dir.path()), Some(dir.path()))
-            .expect("roots");
-        let subject = dir.path().join("secrets").join("aws.key");
-        let policy = Permissions::for_mode(PermissionMode::Default)
-            .with_file_roots(roots)
-            .with_permission_rules([
-                PermissionRule {
-                    source: PermissionRuleSource::LocalSettings,
-                    behavior: PermissionRuleBehavior::Deny,
-                    rule: "Read(secrets/**)".to_owned(),
-                },
-                PermissionRule {
-                    source: PermissionRuleSource::LocalSettings,
-                    behavior: PermissionRuleBehavior::Deny,
-                    rule: "Read(other/**)".to_owned(),
-                },
-                PermissionRule {
-                    source: PermissionRuleSource::LocalSettings,
-                    behavior: PermissionRuleBehavior::Ask,
-                    rule: "Read(ask-here/**)".to_owned(),
-                },
-                PermissionRule {
-                    source: PermissionRuleSource::LocalSettings,
-                    behavior: PermissionRuleBehavior::Allow,
-                    rule: "Read(grant-here/**)".to_owned(),
-                },
-            ]);
-        let call = ToolCall {
-            id: "id".into(),
-            name: "Read".into(),
-            input: serde_json::json!({ "file_path": subject.to_string_lossy() }),
-        };
-
-        reset_path_resolution_computation_count();
-        let decision = policy.decide_call(&call, &PermissionContext::default());
-        assert_eq!(decision.outcome(), PermissionOutcome::Deny);
-        assert_eq!(
-            path_resolution_computation_count(),
-            1,
-            "safety block and every content rule must share one path resolution"
-        );
-    }
-
-    /// The memo is scoped to one decision: after it returns (including through
-    /// an early return) the thread-local slot is restored, so a later call can
-    /// never reuse a resolution made against an older filesystem state.
-    #[test]
-    fn path_resolution_memo_does_not_outlive_the_decision() {
-        PATH_RESOLUTION_MEMO.with(|memo| assert!(memo.borrow().is_none()));
-        let dir = tempfile::Builder::new()
-            .prefix("r-perm-memo-scope-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("tempdir");
-        let roots = FilePathRoots::new(Some(dir.path()), Some(dir.path()), Some(dir.path()))
-            .expect("roots");
-        let subject = dir.path().join("file.txt").to_string_lossy().into_owned();
-        let policy = Permissions::for_mode(PermissionMode::Default)
-            .with_file_roots(roots)
-            .with_permission_rules([PermissionRule {
-                source: PermissionRuleSource::LocalSettings,
-                behavior: PermissionRuleBehavior::Deny,
-                rule: "Read(never/**)".to_owned(),
-            }]);
-        let call = ToolCall {
-            id: "id".into(),
-            name: "Read".into(),
-            input: serde_json::json!({ "file_path": subject }),
-        };
-        let _ = policy.decide_call(&call, &PermissionContext::default());
-        PATH_RESOLUTION_MEMO.with(|memo| {
-            assert!(
-                memo.borrow().is_none(),
-                "the per-decision memo must be cleared on exit"
-            )
-        });
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

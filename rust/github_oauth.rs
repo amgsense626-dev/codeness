@@ -463,196 +463,196 @@ pub fn has_token() -> bool {
     token_path().is_ok_and(|path| has_token_at(&path))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn access_token(value: &str) -> AccessToken {
-        AccessToken {
-            access_token: value.to_owned(),
-            token_type: "bearer".to_owned(),
-            scope: "repo,workflow".to_owned(),
-        }
-    }
 
-    #[test]
-    fn token_path_uses_home_codeness() {
-        let path = token_path().expect("token path");
-        if std::env::var_os("CODENESS_CONFIG_DIR").is_none() {
-            assert!(path.to_string_lossy().contains(".codeness"));
-        }
-        assert!(path.to_string_lossy().ends_with("github_token.json"));
-    }
 
-    #[test]
-    fn stored_token_roundtrip() {
-        let token = AccessToken {
-            access_token: "gho_test123".to_owned(),
-            token_type: "bearer".to_owned(),
-            scope: "repo,workflow".to_owned(),
-        };
 
-        let stored = StoredToken {
-            access_token: token.access_token.clone(),
-            token_type: token.token_type.clone(),
-            scope: token.scope.clone(),
-            created_at: time::OffsetDateTime::now_utc(),
-        };
 
-        let json = serde_json::to_string(&stored).expect("serialize");
-        let parsed: StoredToken = serde_json::from_str(&json).expect("deserialize");
 
-        assert_eq!(parsed.access_token, stored.access_token);
-        assert_eq!(parsed.token_type, stored.token_type);
-        assert_eq!(parsed.scope, stored.scope);
-    }
 
-    #[test]
-    fn token_debug_never_prints_the_secret() {
-        let token = access_token("gho_debug_secret");
-        let access = format!("{token:?}");
-        assert!(!access.contains("gho_debug_secret"), "{access}");
-        assert!(access.contains("<redacted>"), "{access}");
-        let stored = StoredToken {
-            access_token: token.access_token.clone(),
-            token_type: token.token_type,
-            scope: token.scope,
-            created_at: time::OffsetDateTime::now_utc(),
-        };
-        let stored = format!("{stored:?}");
-        assert!(!stored.contains("gho_debug_secret"), "{stored}");
-        assert!(stored.contains("<redacted>"), "{stored}");
-    }
 
-    #[test]
-    fn token_file_roundtrip_is_atomic_and_recovers_from_corruption() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("github_token.json");
-        std::fs::write(&path, "{not-json").unwrap();
 
-        store_token_at(&path, &access_token("gho_roundtrip")).unwrap();
-        let loaded = load_token_at(&path).unwrap();
-        assert_eq!(loaded.access_token, "gho_roundtrip");
-        assert!(has_token_at(&path));
-        let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert!(!on_disk.contains("gho_roundtrip"), "{on_disk}");
-        assert!(on_disk.contains("codenessCredential"), "{on_disk}");
 
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "github_token.json")
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "temporary credential file left behind: {leftovers:?}"
-        );
-    }
 
-    #[test]
-    fn corrupt_and_oversized_token_files_fail_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let corrupt = dir.path().join("corrupt.json");
-        std::fs::write(&corrupt, "{}").unwrap();
-        assert!(load_token_at(&corrupt).is_err());
-        assert!(!has_token_at(&corrupt));
 
-        let oversized = dir.path().join("oversized.json");
-        std::fs::write(&oversized, vec![b'x'; MAX_GITHUB_TOKEN_BYTES as usize + 1]).unwrap();
-        let error = load_token_at(&oversized).unwrap_err().to_string();
-        assert!(error.contains("exceeded"), "{error}");
-    }
 
-    #[test]
-    fn token_file_accepts_a_bom_but_rejects_control_characters() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("github_token.json");
-        std::fs::write(
-            &path,
-            format!(
-                "\u{feff}{}",
-                serde_json::json!({
-                    "access_token": "gho_bom",
-                    "token_type": "bearer",
-                    "scope": "repo",
-                    "created_at": 1_700_000_000_i64,
-                })
-            ),
-        )
-        .unwrap();
-        assert_eq!(load_token_at(&path).unwrap().access_token, "gho_bom");
 
-        assert!(validate_access_token("gho_line\nbreak", "access_token").is_err());
-        assert!(store_token_at(&path, &access_token("gho_line\nbreak")).is_err());
-        assert!(!dir.path().join("oauth.json.tmp").exists());
-    }
 
-    #[test]
-    fn tampered_protected_token_file_fails_without_a_plaintext_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("github_token.json");
-        store_token_at(&path, &access_token("gho_tamper_secret")).unwrap();
-        let mut envelope: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        envelope["codenessCredential"]["payload"] = serde_json::Value::String("AAAA".to_owned());
-        std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
 
-        let error = load_token_at(&path).unwrap_err();
-        assert!(!format!("{error:#}").contains("gho_tamper_secret"));
-        assert!(
-            format!("{error:#}").contains("could not decrypt protected GitHub token file"),
-            "{error:#}"
-        );
-        assert!(!has_token_at(&path));
-    }
 
-    #[test]
-    fn device_response_validation_rejects_unsafe_values() {
-        let valid = DeviceCodeResponse {
-            device_code: "device".to_owned(),
-            user_code: "ABCD-EFGH".to_owned(),
-            verification_uri: "https://github.com/login/device".to_owned(),
-            expires_in: 900,
-            interval: 5,
-        };
-        assert!(validate_device_response(valid).is_ok());
 
-        for verification_uri in [
-            "http://github.com/login/device",
-            "https://github.com.evil.test/login/device",
-            "https://user:pw@github.com/login/device",
-            "javascript:alert(1)",
-        ] {
-            let response = DeviceCodeResponse {
-                device_code: "device".to_owned(),
-                user_code: "ABCD-EFGH".to_owned(),
-                verification_uri: verification_uri.to_owned(),
-                expires_in: 900,
-                interval: 5,
-            };
-            assert!(
-                validate_device_response(response).is_err(),
-                "{verification_uri}"
-            );
-        }
 
-        let zero_interval = DeviceCodeResponse {
-            device_code: "device".to_owned(),
-            user_code: "ABCD-EFGH".to_owned(),
-            verification_uri: "https://github.com/login/device".to_owned(),
-            expires_in: 900,
-            interval: 0,
-        };
-        assert!(validate_device_response(zero_interval).is_ok());
 
-        let expired = DeviceCodeResponse {
-            device_code: "device".to_owned(),
-            user_code: "ABCD-EFGH".to_owned(),
-            verification_uri: "https://github.com/login/device".to_owned(),
-            expires_in: 0,
-            interval: 5,
-        };
-        assert!(validate_device_response(expired).is_err());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

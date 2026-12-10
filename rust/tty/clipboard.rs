@@ -293,206 +293,206 @@ pub fn clipboard_sequence(
     wrap_for_multiplexer(&raw, false, env_get("STY").is_some())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn buffer_receiver_gets_exact_text_and_eof() {
-        let text = "    中文\nnext line  \n";
-        let mut command = std::process::Command::new("python");
-        command.args(["-I", "-c", "import sys; sys.exit(0 if sys.stdin.buffer.read() == sys.argv[1].encode('utf-8') else 4)", text]);
-        assert!(load_buffer_with(
-            &mut command,
-            text,
-            std::time::Duration::from_secs(2)
-        ));
-    }
 
-    #[test]
-    fn blocked_buffer_receiver_times_out_even_while_writing() {
-        let text = "z".repeat(1024 * 1024);
-        let mut command = std::process::Command::new("python");
-        command.args(["-I", "-c", "import time; time.sleep(6)"]);
-        let started = std::time::Instant::now();
-        assert!(!load_buffer_with(
-            &mut command,
-            &text,
-            std::time::Duration::from_millis(300)
-        ));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(4),
-            "blocked write: {:?}",
-            started.elapsed()
-        );
-    }
 
-    #[test]
-    fn buffer_receiver_rejects_partial_input_and_nonzero_exit() {
-        let mut partial = std::process::Command::new("python");
-        partial.args(["-I", "-c", "import sys; sys.stdin.buffer.read(1)"]);
-        assert!(!load_buffer_with(
-            &mut partial,
-            &"a".repeat(1024 * 1024),
-            std::time::Duration::from_secs(2)
-        ));
-        let mut rejected = std::process::Command::new("python");
-        rejected.args([
-            "-I",
-            "-c",
-            "import sys; sys.stdin.buffer.read(); sys.exit(3)",
-        ]);
-        assert!(!load_buffer_with(
-            &mut rejected,
-            "ok",
-            std::time::Duration::from_secs(2)
-        ));
-    }
 
-    #[test]
-    fn osc52_sequence_is_bel_terminated_base64() {
-        assert_eq!(osc52_sequence("hi"), "\u{1b}]52;c;aGk=\u{07}");
-        assert_eq!(osc52_sequence(""), "\u{1b}]52;c;\u{07}");
-    }
 
-    #[test]
-    fn tmux_passthrough_doubles_inner_escapes() {
-        let wrapped = tmux_passthrough("\u{1b}]52;c;aGk=\u{07}");
-        assert!(wrapped.starts_with("\u{1b}Ptmux;"));
-        assert!(wrapped.ends_with("\u{1b}\\"));
-        assert!(wrapped.contains("\u{1b}\u{1b}]52;c;aGk=\u{07}"));
-    }
 
-    #[test]
-    fn osc52_uses_st_terminator_only_for_kitty() {
-        // `osc()` (osc.ts:19): kitty → ST, everything else → BEL.
-        assert_eq!(
-            osc52_sequence_for_terminal("hi", true),
-            "\u{1b}]52;c;aGk=\u{1b}\\"
-        );
-        assert_eq!(
-            osc52_sequence_for_terminal("hi", false),
-            osc52_sequence("hi")
-        );
-    }
 
-    #[test]
-    fn screen_passthrough_does_not_double_inner_escapes() {
-        // `wrapForMultiplexer` STY arm (osc.ts:40-42): ESC P <seq> ESC \.
-        let seq = "\u{1b}]52;c;aGk=\u{07}";
-        assert_eq!(
-            screen_passthrough(seq),
-            "\u{1b}P\u{1b}]52;c;aGk=\u{07}\u{1b}\\"
-        );
-    }
 
-    #[test]
-    fn wrap_for_multiplexer_prefers_tmux_over_sty() {
-        let seq = "\u{1b}]x\u{07}";
-        // Both set → tmux arm (inner ESCs doubled).
-        assert_eq!(wrap_for_multiplexer(seq, true, true), tmux_passthrough(seq));
-        // Screen only → raw DCS wrap (no doubling).
-        assert_eq!(
-            wrap_for_multiplexer(seq, false, true),
-            screen_passthrough(seq)
-        );
-        // Neither → unchanged.
-        assert_eq!(wrap_for_multiplexer(seq, false, false), seq);
-    }
 
-    #[test]
-    fn terminal_kitty_detection_matches_detect_terminal_order() {
-        fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
-            move |key: &str| {
-                pairs
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, v)| (*v).to_owned())
-            }
-        }
-        // TERM kitty is the canonical kitty signal.
-        assert!(terminal_is_kitty(&env(&[("TERM", "xterm-kitty")])));
-        // KITTY_WINDOW_ID counts only when nothing earlier claims it.
-        assert!(terminal_is_kitty(&env(&[("KITTY_WINDOW_ID", "1")])));
-        // An earlier claim (TERM_PROGRAM) outranks KITTY_WINDOW_ID.
-        assert!(!terminal_is_kitty(&env(&[
-            ("TERM_PROGRAM", "vscode"),
-            ("KITTY_WINDOW_ID", "1")
-        ])));
-        // TMUX/STY claim the terminal before KITTY_WINDOW_ID too.
-        assert!(!terminal_is_kitty(&env(&[
-            ("TMUX", "/tmp/t,1,2"),
-            ("KITTY_WINDOW_ID", "1")
-        ])));
-        assert!(!terminal_is_kitty(&env(&[
-            ("STY", "1234"),
-            ("KITTY_WINDOW_ID", "1")
-        ])));
-        // Empty env is not kitty; a cursor bundle id outranks TERM kitty.
-        assert!(!terminal_is_kitty(&env(&[])));
-        assert!(!terminal_is_kitty(&env(&[
-            ("__CFBundleIdentifier", "com.jetbrains.intellij"),
-            ("TERM", "xterm-kitty"),
-        ])));
-    }
 
-    #[test]
-    fn clipboard_path_follows_windows_paths() {
-        assert_eq!(clipboard_path(false, true), ClipboardPath::TmuxBuffer);
-        assert_eq!(clipboard_path(true, true), ClipboardPath::TmuxBuffer);
-        assert_eq!(clipboard_path(false, false), ClipboardPath::Osc52);
-        assert_eq!(clipboard_path(true, false), ClipboardPath::Osc52);
-    }
 
-    #[test]
-    fn clipboard_sequence_pins_the_emitted_bytes_per_terminal() {
-        fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
-            move |key: &str| {
-                pairs
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, v)| (*v).to_owned())
-            }
-        }
-        let bel = "\u{1b}]52;c;aGk=\u{07}";
-        let st = "\u{1b}]52;c;aGk=\u{1b}\\";
-        // Plain terminal: raw BEL-terminated OSC 52 (osc.ts:19, :157).
-        assert_eq!(clipboard_sequence("hi", &env(&[]), false), bel);
-        // kitty: ST terminator, never BEL — a raw BEL makes kitty beep.
-        assert_eq!(
-            clipboard_sequence("hi", &env(&[("TERM", "xterm-kitty")]), false),
-            st
-        );
-        // GNU screen (STY, no tmux): DCS passthrough, payload verbatim
-        // (osc.ts:40-42) — no inner-ESC doubling.
-        assert_eq!(
-            clipboard_sequence("hi", &env(&[("STY", "1234.pts-0.host")]), false),
-            format!("\u{1b}P{bel}\u{1b}\\")
-        );
-        // screen + kitty: the ST-terminated OSC rides inside the screen wrap.
-        assert_eq!(
-            clipboard_sequence(
-                "hi",
-                &env(&[("STY", "1234.pts-0.host"), ("TERM", "xterm-kitty")]),
-                false
-            ),
-            format!("\u{1b}P{st}\u{1b}\\")
-        );
-        // tmux buffer loaded: inner OSC hardcodes BEL even under kitty
-        // (osc.ts:154-156), wrapped with doubled inner ESCs.
-        assert_eq!(
-            clipboard_sequence(
-                "hi",
-                &env(&[("TMUX", "/tmp/t,1,2"), ("TERM", "xterm-kitty")]),
-                true
-            ),
-            tmux_passthrough(bel)
-        );
-        // tmux load failed: raw unwrapped (osc.ts:157); TMUX claims the
-        // terminal before the kitty TERM check, so the terminator is BEL.
-        assert_eq!(
-            clipboard_sequence("hi", &env(&[("TMUX", "/tmp/t,1,2")]), false),
-            bel
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

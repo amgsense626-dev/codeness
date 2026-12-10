@@ -362,204 +362,204 @@ Important:
 # Other common operations
 - View comments on a Github PR: gh api repos/foo/bar/pulls/123/comments"#;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    const TEST_TRAILER: &str = "Co-Authored-By: Test Model <noreply@example.test>";
-    const TEST_PR: &str = "\u{1f916} Generated with [Claude Code](https://example.test)";
 
-    #[test]
-    fn function_description_respects_the_git_and_attribution_settings() {
-        let with_git = function_description(TEST_TRAILER, TEST_PR, true);
-        assert_eq!(with_git.matches(TEST_TRAILER).count(), 1);
-        assert_eq!(with_git.matches(TEST_PR).count(), 1);
-        assert!(with_git.contains("Commit and push only when requested"));
 
-        let no_attribution = function_description("", "", true);
-        assert!(!no_attribution.contains("End the commit message"));
-        assert!(!no_attribution.contains("End the pull request description"));
-        let no_git = function_description(TEST_TRAILER, TEST_PR, false);
-        assert!(!no_git.contains(TEST_TRAILER));
-        assert!(!no_git.contains(TEST_PR));
-        assert!(!no_git.contains("For commits and pull requests"));
-        assert!(no_git.contains("Preserve hooks and signing"));
-    }
 
-    #[test]
-    fn carries_the_major_legacy_sections() {
-        let prompt = description_with_git_gate(TEST_TRAILER, TEST_PR, true);
-        for section in [
-            "Executes a given bash command and returns its output.",
-            "The working directory persists between commands, but shell state does not.",
-            " - File search: Use Glob (NOT find or ls)",
-            " - Content search: Use Grep (NOT grep or rg)",
-            "# Instructions",
-            " - You may specify an optional timeout in milliseconds (up to 600000ms / 10 minutes). By default, your command will timeout after 120000ms (2 minutes).",
-            " - You can use the `run_in_background` parameter",
-            " - Avoid unnecessary `sleep` commands:",
-            " - For git commands:",
-            "# Committing changes with git",
-            "Git Safety Protocol:",
-            "Git Safety Protocol:\n- NEVER update the git config",
-            "git commit -m \"$(cat <<'EOF'",
-            "# Creating pull requests",
-            "gh pr create --title \"the pr title\"",
-            "# Other common operations",
-            "- View comments on a Github PR: gh api repos/foo/bar/pulls/123/comments",
-        ] {
-            assert!(prompt.contains(section), "missing section: {section:?}");
-        }
-    }
 
-    #[test]
-    fn commit_heredoc_embeds_a_non_empty_trailer() {
-        let prompt = description_with_git_gate(TEST_TRAILER, TEST_PR, true);
-        assert!(prompt.contains(
-            "   - Create the commit with a message ending with:\n   Co-Authored-By: Test Model <noreply@example.test>\n   - Run git status"
-        ));
-        assert!(prompt.contains(
-            "git commit -m \"$(cat <<'EOF'\n   Commit message here.\n\n   Co-Authored-By: Test Model <noreply@example.test>\n   EOF\n   )\""
-        ));
-        assert_eq!(
-            prompt.matches(TEST_TRAILER).count(),
-            2,
-            "the trailer belongs in the hint and the heredoc only"
-        );
-    }
 
-    #[test]
-    fn pr_heredoc_embeds_the_pr_trailer_once() {
-        let prompt = description_with_git_gate(TEST_TRAILER, TEST_PR, true);
-        assert!(
-            prompt.contains(&format!(
-                "pull request...]\n\n{TEST_PR}\nEOF\n)\"\n</example>"
-            )),
-            "the PR trailer belongs between the summary and the body HEREDOC close"
-        );
-        assert_eq!(
-            prompt.matches(TEST_PR).count(),
-            1,
-            "legacy interpolates `prAttribution` at `prompt.ts:150` only"
-        );
-    }
 
-    #[test]
-    fn empty_trailer_omits_the_hint_and_heredoc_lines() {
-        let prompt = description_with_git_gate("", "", true);
-        assert!(prompt.contains("   - Create the commit with a message.\n   - Run git status"));
-        assert!(
-            prompt
-                .contains("git commit -m \"$(cat <<'EOF'\n   Commit message here.\n   EOF\n   )\"")
-        );
-        assert!(!prompt.contains("ending with"));
-        assert!(!prompt.contains("Commit message here.\n\n"));
-        assert!(
-            prompt.contains("pull request...]\nEOF\n)\"\n</example>"),
-            "an empty PR attribution must not leave a blank line in the body HEREDOC"
-        );
-        assert!(!prompt.contains("Generated with [Claude Code]"));
-    }
 
-    #[test]
-    fn no_legacy_template_placeholders_survive() {
-        for prompt in [
-            description_with_git_gate(TEST_TRAILER, TEST_PR, true),
-            description_with_git_gate("", "", true),
-            description_with_git_gate(TEST_TRAILER, TEST_PR, false),
-        ] {
-            for marker in ["${", "@@"] {
-                assert!(!prompt.contains(marker), "placeholder {marker:?} left");
-            }
-        }
-    }
 
-    /// `getSimplePrompt()` (`prompt.ts:358-369`) ends with the empty sandbox
-    /// element when `getCommitAndPRInstructions()` is `''`; the array join then
-    /// leaves exactly one newline after the last instruction bullet, and none
-    /// of the git sections survive.
-    #[test]
-    fn should_include_git_instructions_false_omits_the_git_sections() {
-        let last_bullet = " - If you must sleep, keep the duration short (1-5 seconds) to avoid blocking the user.";
-        let without = description_with_git_gate(TEST_TRAILER, TEST_PR, false);
-        assert!(
-            without.ends_with(&format!("{last_bullet}\n")),
-            "the prompt must end after the empty sandbox element: {:?}",
-            without.rsplit('\n').next()
-        );
-        for section in [
-            "# Committing changes with git",
-            "# Creating pull requests",
-            "# Other common operations",
-            "Git Safety Protocol",
-            "gh pr create",
-            TEST_TRAILER,
-            TEST_PR,
-        ] {
-            assert!(
-                !without.contains(section),
-                "disabled gate leaked: {section:?}"
-            );
-        }
-        assert!(
-            without.contains(" - For git commands:"),
-            "the Bash safety bullets are not the gated section"
-        );
 
-        let with = description_with_git_gate(TEST_TRAILER, TEST_PR, true);
-        assert!(with.contains(&format!("{last_bullet}\n\n\n# Committing changes with git")));
-    }
 
-    /// The setting's disk read: absent -> `None` (gate default `true`), and a
-    /// boolean wins; a non-boolean is refused by the settings schema, so the
-    /// whole document is skipped rather than coerced (`"no"` does not parse as
-    /// `false`).
-    #[test]
-    fn settings_file_exposes_include_git_instructions_as_an_optional_bool() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = crate::config::SettingsPaths::from_parts(
-            root.path().join("user"),
-            root.path().join("legacy"),
-            root.path().join("cwd"),
-            root.path().join("managed"),
-        );
-        std::fs::create_dir_all(paths.user_settings_file().parent().unwrap()).unwrap();
-        std::fs::create_dir_all(&paths.cwd).unwrap();
-        let enabled = [crate::config::SettingSource::User];
-        let policy = crate::config::PolicySources::default();
 
-        assert_eq!(
-            include_git_instructions_setting(&paths, &enabled, &policy),
-            None,
-            "an absent key is not the same as false"
-        );
-        std::fs::write(
-            paths.user_settings_file(),
-            r#"{"includeGitInstructions": false}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            include_git_instructions_setting(&paths, &enabled, &policy),
-            Some(false)
-        );
-        std::fs::write(
-            paths.user_settings_file(),
-            r#"{"includeGitInstructions": true}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            include_git_instructions_setting(&paths, &enabled, &policy),
-            Some(true)
-        );
-        std::fs::write(
-            paths.user_settings_file(),
-            r#"{"includeGitInstructions": "no"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            include_git_instructions_setting(&paths, &enabled, &policy),
-            None,
-            "a string value is not a boolean setting"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

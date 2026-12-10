@@ -621,12 +621,12 @@ impl QuestionDialog {
         }
     }
 
-    /// The dialog's rows. Everything the frame shows is built here once, so the
-    /// printed and erased row counts always agree.
-    #[cfg(test)]
-    fn lines(&self, width: u16) -> Vec<Line<'static>> {
-        self.layout(width).lines
-    }
+    
+
+
+
+
+     
 
     fn layout(&self, width: u16) -> ModalLayout {
         let theme = theme::current();
@@ -1447,825 +1447,825 @@ pub fn responder() -> Arc<dyn QuestionResponder> {
     Arc::new(TerminalQuestionResponder)
 }
 
-#[cfg(test)]
-mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use serde_json::json;
 
-    use super::*;
-    use crate::tools::{format_answers, outcome_json};
 
-    struct RejectLegacyWriter;
 
-    impl Write for RejectLegacyWriter {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other(
-                "an owned modal accessed the ordinary writer",
-            ))
-        }
 
-        fn flush(&mut self) -> io::Result<()> {
-            Err(io::Error::other(
-                "an owned modal flushed the ordinary writer",
-            ))
-        }
-    }
 
-    #[test]
-    fn owned_modal_preserves_other_answer_across_resize_without_accessing_stdout() {
-        let questions = [question(
-            "Which option?",
-            false,
-            vec![option("preset", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        let answer = "中文 e\u{301} 👩🏽‍💻 custom";
-        let mut events = [
-            ModalEvent::Input(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))),
-            ModalEvent::Input(Event::Paste(answer.to_owned())),
-            ModalEvent::Size((16, 3)),
-            ModalEvent::Input(Event::Resize(28, 7)),
-            ModalEvent::Input(Event::Key(KeyEvent::new(
-                KeyCode::Enter,
-                KeyModifiers::NONE,
-            ))),
-        ]
-        .into_iter();
-        let mut frames = Vec::new();
-        let mut cleared = 0;
-        let outcome = drive_modal_with_session_output(
-            &mut RejectLegacyWriter,
-            &mut dialog,
-            (40, 8),
-            QuestionDialog::render_in,
-            handle_event,
-            || Ok(events.next().unwrap_or(ModalEvent::Closed)),
-            DialogOutcome::Cancelled,
-            true,
-            |operation| {
-                match operation {
-                    ModalSessionOutput::Frame(rendered, size) => {
-                        let text = super::super::session_buffer_rows(&rendered.buffer)
-                            .iter()
-                            .map(Line::to_string)
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        frames.push((size, text));
-                    }
-                    ModalSessionOutput::Clear => cleared += 1,
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-        let DialogOutcome::Answered(answers) = outcome else {
-            panic!("the resized Other input did not submit its answer");
-        };
-        assert_eq!(answers.answers[0].1, answer);
-        assert!(frames.iter().any(|(size, _)| *size == (16, 3)));
-        assert!(frames.iter().any(|(size, _)| *size == (28, 7)));
-        assert!(
-            frames
-                .iter()
-                .any(|(_, text)| text.contains("中文") && text.contains("👩🏽‍💻"))
-        );
-        assert_eq!(cleared, 1);
-    }
 
-    #[test]
-    fn owned_modal_repaints_caret_motion_even_when_text_cells_do_not_change() {
-        let mut column = 2u16;
-        let mut events = [KeyCode::Left, KeyCode::Enter].into_iter();
-        let mut carets = Vec::new();
-        drive_modal_with_session_output(
-            &mut RejectLegacyWriter,
-            &mut column,
-            (20, 3),
-            |column, _, _| ui::Rendered::new(Buffer::with_lines(["unchanged"]), Some((*column, 0))),
-            |column, event| match event {
-                Event::Key(key) if key.code == KeyCode::Left => {
-                    *column = 0;
-                    None
-                }
-                Event::Key(key) if key.code == KeyCode::Enter => Some(()),
-                _ => None,
-            },
-            || {
-                Ok(events.next().map_or(ModalEvent::Closed, |code| {
-                    ModalEvent::Input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
-                }))
-            },
-            (),
-            true,
-            |operation| {
-                if let ModalSessionOutput::Frame(rendered, _) = operation {
-                    carets.push(rendered.caret);
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(carets, [Some((2, 0)), Some((0, 0))]);
-    }
 
-    #[test]
-    fn owned_modal_repaints_a_native_resize_that_returns_to_the_same_size() {
-        let mut events = [ModalEvent::Input(Event::Resize(20, 3)), ModalEvent::Closed].into_iter();
-        let mut frames = Vec::new();
-        let mut clears = 0;
-        drive_modal_with_session_output(
-            &mut RejectLegacyWriter,
-            &mut (),
-            (20, 3),
-            |_, _, _| ui::Rendered::new(Buffer::with_lines(["unchanged"]), Some((2, 0))),
-            |_, _| None::<()>,
-            || Ok(events.next().unwrap_or(ModalEvent::Closed)),
-            (),
-            true,
-            |operation| {
-                match operation {
-                    ModalSessionOutput::Frame(rendered, size) => {
-                        frames.push((
-                            ui::lines_at(&rendered.buffer, colour::level()),
-                            rendered.caret,
-                            size,
-                        ));
-                    }
-                    ModalSessionOutput::Clear => clears += 1,
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0], frames[1]);
-        assert_eq!(clears, 1);
-    }
 
-    #[test]
-    fn owned_modal_unchanged_size_polls_do_not_emit_extra_frames() {
-        let mut events = [
-            ModalEvent::Size((20, 3)),
-            ModalEvent::Size((20, 3)),
-            ModalEvent::Size((20, 3)),
-            ModalEvent::Closed,
-        ]
-        .into_iter();
-        let mut frames = 0;
-        let mut clears = 0;
-        drive_modal_with_session_output(
-            &mut RejectLegacyWriter,
-            &mut (),
-            (20, 3),
-            |_, _, _| ui::Rendered::new(Buffer::with_lines(["unchanged"]), Some((2, 0))),
-            |_, _| None::<()>,
-            || Ok(events.next().unwrap_or(ModalEvent::Closed)),
-            (),
-            true,
-            |operation| {
-                match operation {
-                    ModalSessionOutput::Frame(_, _) => frames += 1,
-                    ModalSessionOutput::Clear => clears += 1,
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(frames, 1);
-        assert_eq!(clears, 1);
-    }
 
-    #[test]
-    fn owned_modal_clears_its_overlay_when_the_event_source_fails() {
-        let mut operations = Vec::new();
-        let error = drive_modal_with_session_output(
-            &mut RejectLegacyWriter,
-            &mut (),
-            (0, 0),
-            |_, width, height| {
-                ui::Rendered::new(Buffer::empty(Rect::new(0, 0, width, height)), None)
-            },
-            |_, _| None::<()>,
-            || Err(io::Error::other("event source disappeared")),
-            (),
-            true,
-            |operation| {
-                operations.push(match operation {
-                    ModalSessionOutput::Frame(_, size) => {
-                        assert_eq!(size, (1, 1));
-                        "frame"
-                    }
-                    ModalSessionOutput::Clear => "clear",
-                });
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), "event source disappeared");
-        assert_eq!(operations, ["frame", "clear"]);
-    }
 
-    fn option(label: &str, preview: Option<&str>) -> crate::tools::QuestionOption {
-        crate::tools::QuestionOption {
-            label: label.to_owned(),
-            description: format!("about {label}"),
-            preview: preview.map(str::to_owned),
-        }
-    }
 
-    fn question(
-        text: &str,
-        multi_select: bool,
-        options: Vec<crate::tools::QuestionOption>,
-    ) -> Question {
-        Question {
-            question: text.to_owned(),
-            header: "Header".to_owned(),
-            options,
-            multi_select,
-        }
-    }
 
-    fn press(dialog: &mut QuestionDialog, code: KeyCode) -> DialogOutcome {
-        dialog.handle_key_event(&KeyEvent::new(code, KeyModifiers::NONE))
-    }
 
-    fn type_text(dialog: &mut QuestionDialog, text: &str) {
-        for character in text.chars() {
-            let outcome = press(dialog, KeyCode::Char(character));
-            assert_eq!(outcome, DialogOutcome::Pending);
-        }
-    }
 
-    /// The single-question, single-select path: Enter on an option auto-submits
-    /// (`AskUserQuestionPermissionRequest.tsx:442-450`).
-    #[test]
-    fn single_select_answers_on_enter_and_auto_submits() {
-        let questions = vec![question(
-            "Which library?",
-            false,
-            vec![option("date-fns", None), option("moment", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        let outcome = press(&mut dialog, KeyCode::Enter);
-        let DialogOutcome::Answered(answers) = outcome else {
-            panic!("expected an answer, got {outcome:?}");
-        };
-        assert_eq!(
-            answers.answers,
-            vec![("Which library?".to_owned(), "moment".to_owned())]
-        );
-        assert!(answers.annotations.is_empty());
-    }
 
-    /// Digits pick by index without moving focus first
-    /// (`use-select-input.ts:255-281`).
-    #[test]
-    fn digits_select_an_option_by_its_one_based_index() {
-        let questions = vec![question(
-            "Which library?",
-            false,
-            vec![option("date-fns", None), option("moment", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Char('2')) else {
-            panic!("digit did not submit");
-        };
-        assert_eq!(answers.answers[0].1, "moment");
-    }
 
-    /// Space toggles in toggle order, Enter on the Submit row advances to the
-    /// review screen, and the answer is legacy's `", "` join.
-    #[test]
-    fn multi_select_space_toggles_and_submit_joins_in_toggle_order() {
-        let questions = vec![question(
-            "Which features?",
-            true,
-            vec![option("auth", None), option("billing", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char(' ')),
-            DialogOutcome::Pending
-        );
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char(' ')),
-            DialogOutcome::Pending
-        );
-        // Down twice: Other, then the Submit row.
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(press(&mut dialog, KeyCode::Enter), DialogOutcome::Pending);
-        assert!(dialog.in_submit_view());
-        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("submit view did not answer");
-        };
-        assert_eq!(answers.answers[0].1, "auth, billing");
-    }
 
-    /// The "Other" row is an inline text field; its text is both the answer and
-    /// the question's `notes` annotation (`submitAnswers`, `:381-397`).
-    #[test]
-    fn other_text_becomes_the_answer_and_the_notes_annotation() {
-        let questions = vec![question(
-            "Which library?",
-            false,
-            vec![option("date-fns", None), option("moment", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        type_text(&mut dialog, "custom");
-        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("Other did not submit");
-        };
-        assert_eq!(
-            answers.answers,
-            vec![("Which library?".to_owned(), "custom".to_owned())]
-        );
-        assert_eq!(
-            answers.annotations,
-            vec![(
-                "Which library?".to_owned(),
-                Annotation {
-                    preview: None,
-                    notes: Some("custom".to_owned()),
-                }
-            )]
-        );
-    }
 
-    /// The Other text is added to a multiSelect answer only when the row itself
-    /// is toggled, but it is always reported as notes — legacy's exact split.
-    #[test]
-    fn multi_select_other_text_is_joined_and_annotated() {
-        let questions = vec![question(
-            "Which features?",
-            true,
-            vec![option("auth", None), option("billing", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        // Down to Other before typing: option rows ignore letters.
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        type_text(&mut dialog, "cache");
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char(' ')),
-            DialogOutcome::Pending
-        );
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(press(&mut dialog, KeyCode::Enter), DialogOutcome::Pending);
-        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("submit view did not answer");
-        };
-        assert_eq!(answers.answers[0].1, "cache");
-        assert_eq!(answers.annotations[0].1.notes.as_deref(), Some("cache"));
-    }
 
-    /// Two questions: answering each advances, and the review screen returns
-    /// both in question order.
-    #[test]
-    fn multiple_questions_advance_and_review_returns_both() {
-        let questions = vec![
-            question(
-                "Which library?",
-                false,
-                vec![option("date-fns", None), option("moment", None)],
-            ),
-            question(
-                "Which runtime?",
-                false,
-                vec![option("node", None), option("bun", None)],
-            ),
-        ];
-        let mut dialog = QuestionDialog::new(&questions);
-        assert_eq!(press(&mut dialog, KeyCode::Enter), DialogOutcome::Pending);
-        assert_eq!(dialog.index(), 1);
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(press(&mut dialog, KeyCode::Enter), DialogOutcome::Pending);
-        assert!(dialog.in_submit_view());
-        assert_eq!(
-            press(&mut dialog, KeyCode::Tab),
-            DialogOutcome::Pending,
-            "Tab at the submit view is bounded"
-        );
-        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("submit view did not answer");
-        };
-        assert_eq!(
-            answers.answers,
-            vec![
-                ("Which library?".to_owned(), "date-fns".to_owned()),
-                ("Which runtime?".to_owned(), "bun".to_owned()),
-            ]
-        );
-    }
 
-    /// Esc is a cancellation at every screen, matching legacy's `onCancel` path.
-    #[test]
-    fn escape_cancels_from_a_question_and_from_the_review_screen() {
-        let questions = vec![
-            question(
-                "Which library?",
-                false,
-                vec![option("date-fns", None), option("moment", None)],
-            ),
-            question(
-                "Which runtime?",
-                false,
-                vec![option("node", None), option("bun", None)],
-            ),
-        ];
-        let mut dialog = QuestionDialog::new(&questions);
-        assert_eq!(press(&mut dialog, KeyCode::Esc), DialogOutcome::Cancelled);
 
-        let mut dialog = QuestionDialog::new(&questions);
-        press(&mut dialog, KeyCode::Enter);
-        press(&mut dialog, KeyCode::Enter);
-        assert!(dialog.in_submit_view());
-        assert_eq!(press(&mut dialog, KeyCode::Esc), DialogOutcome::Cancelled);
-        // The Cancel row is the second one in the review list.
-        let mut dialog = QuestionDialog::new(&questions);
-        press(&mut dialog, KeyCode::Enter);
-        press(&mut dialog, KeyCode::Enter);
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(press(&mut dialog, KeyCode::Enter), DialogOutcome::Cancelled);
-    }
 
-    /// The answer JSON is legacy's `{questions, answers, annotations}` object,
-    /// and the text form is `mapToolResultToToolResultBlockParam`'s sentence.
-    #[test]
-    fn answer_json_matches_the_legacy_output_shape() {
-        let questions = vec![question(
-            "Which library?",
-            false,
-            vec![
-                option("date-fns", Some("<div>small</div>")),
-                option("moment", None),
-            ],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("expected an answer");
-        };
 
-        assert_eq!(
-            format_answers(&answers.answers, &answers.annotations),
-            "User has answered your questions: \"Which library?\"=\"date-fns\" selected preview:\n<div>small</div>. You can now continue with the user's answers in mind."
-        );
-        assert_eq!(
-            outcome_json(&questions, &answers.answers, &answers.annotations),
-            json!({
-                "questions": [{
-                    "question": "Which library?",
-                    "header": "Header",
-                    "multiSelect": false,
-                    "options": [
-                        {"label": "date-fns", "description": "about date-fns", "preview": "<div>small</div>"},
-                        {"label": "moment", "description": "about moment"}
-                    ]
-                }],
-                "answers": {"Which library?": "date-fns"},
-                "annotations": {"Which library?": {"preview": "<div>small</div>"}}
-            })
-        );
-    }
 
-    /// The preview pane renders the focused option's content verbatim — the
-    /// documented divergence from `applyMarkdown` styling.
-    #[test]
-    fn the_preview_pane_shows_the_focused_option_content_as_text() {
-        let questions = vec![question(
-            "Which mockup?",
-            false,
-            vec![
-                option("boxed", Some("<div>boxed</div>\nsecond line")),
-                option("plain", None),
-            ],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(press(&mut dialog, KeyCode::Up), DialogOutcome::Pending);
-        let text = dialog
-            .lines(80)
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("<div>boxed</div>"), "{text}");
-        assert!(text.contains("second line"), "{text}");
-        assert!(text.contains('\u{250c}'), "a bordered box is drawn: {text}");
-    }
 
-    fn rendered_text(dialog: &QuestionDialog, width: u16) -> String {
-        dialog
-            .lines(width)
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 
-    /// The "Chat about this" footer is a rendered row, not just a keyboard
-    /// destination: legacy numbers it below the select and moves the pointer
-    /// onto it (`QuestionView.tsx:334-389`). Before this the focus could reach
-    /// a row the frame never drew.
-    #[test]
-    fn the_chat_about_this_row_is_drawn_and_can_be_submitted() {
-        let questions = vec![question(
-            "Which library?",
-            false,
-            vec![option("date-fns", None), option("moment", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        let text = rendered_text(&dialog, 80);
-        assert!(text.contains("4. Chat about this"), "{text}");
-        assert!(!text.contains("> 4. Chat about this"), "{text}");
-        // Option 1, option 2, Other, footer.
-        for _ in 0..3 {
-            assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        }
-        let text = rendered_text(&dialog, 80);
-        assert!(text.contains("> 4. Chat about this"), "{text}");
-        let DialogOutcome::Feedback(feedback) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("Enter on the footer must reject with feedback");
-        };
-        assert!(feedback.contains("clarify these questions"), "{feedback}");
-        assert!(feedback.contains("(No answer provided)"), "{feedback}");
-    }
 
-    /// `Select`'s focus wraps inside its own option rows; the footer is
-    /// outside it (`use-select-navigation.ts:128-136`). Up from the first
-    /// option goes to Other, not to the multiSelect Submit row, and Down on
-    /// the footer stays there.
-    #[test]
-    fn up_from_the_first_option_wraps_inside_the_select_not_into_the_footer() {
-        let single = vec![question(
-            "Which library?",
-            false,
-            vec![option("date-fns", None), option("moment", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&single);
-        assert_eq!(press(&mut dialog, KeyCode::Up), DialogOutcome::Pending);
-        assert_eq!(dialog.states[0].focus, 2, "wraps to Other");
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(dialog.states[0].focus, 3, "then into the footer");
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(dialog.states[0].focus, 3, "Down on the footer stays");
-        assert_eq!(press(&mut dialog, KeyCode::Up), DialogOutcome::Pending);
-        assert_eq!(dialog.states[0].focus, 2, "Up returns to the last row");
 
-        let mut dialog = QuestionDialog::new(&single);
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char('j')),
-            DialogOutcome::Pending
-        );
-        assert_eq!(
-            dialog.states[0].focus, 0,
-            "single-select has no j/k binding"
-        );
 
-        let multi = vec![question(
-            "Which features?",
-            true,
-            vec![option("auth", None), option("billing", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&multi);
-        assert_eq!(press(&mut dialog, KeyCode::Up), DialogOutcome::Pending);
-        assert_eq!(
-            dialog.states[0].focus, 2,
-            "wraps to Other, not the Submit row"
-        );
-        // Other is a text field: j/k type there instead of navigating.
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char('j')),
-            DialogOutcome::Pending
-        );
-        assert_eq!(dialog.states[0].focus, 2);
-        assert_eq!(dialog.states[0].other, "j");
 
-        // On option rows `j`/`k` are the multiSelect aliases for Down/Up.
-        let mut dialog = QuestionDialog::new(&multi);
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(dialog.states[0].focus, 1);
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char('k')),
-            DialogOutcome::Pending
-        );
-        assert_eq!(dialog.states[0].focus, 0, "k moves up an option");
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char('k')),
-            DialogOutcome::Pending
-        );
-        assert_eq!(
-            dialog.states[0].focus, 2,
-            "k at the first option wraps to Other"
-        );
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(dialog.states[0].focus, 3, "Down reaches the Submit row");
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char('j')),
-            DialogOutcome::Pending
-        );
-        assert_eq!(
-            dialog.states[0].focus, 4,
-            "j from Submit falls through to the footer like Down"
-        );
-    }
 
-    /// Legacy mounts the Tabs bindings with
-    /// `isActive: !(isInTextInput && !isInSubmitView)`
-    /// (`AskUserQuestionPermissionRequest.tsx:525-530`). While the Other input
-    /// is focused, Left/Right belong to its caret and Tab must not change the
-    /// question; Up/Down stay live there (`use-select-input.ts:165-190`).
-    #[test]
-    fn tab_and_horizontal_arrows_do_not_leave_the_other_input() {
-        let questions = vec![
-            question("First?", false, vec![option("one", None)]),
-            question("Second?", false, vec![option("two", None)]),
-        ];
-        let mut dialog = QuestionDialog::new(&questions);
-        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
-        assert_eq!(dialog.states[0].focus, 1, "Down reaches Other");
-        type_text(&mut dialog, "half-typed");
-        for code in [
-            KeyCode::Left,
-            KeyCode::Right,
-            KeyCode::Tab,
-            KeyCode::BackTab,
-        ] {
-            assert_eq!(press(&mut dialog, code), DialogOutcome::Pending);
-            assert_eq!(dialog.index(), 0, "{code:?} must not switch questions");
-            assert_eq!(dialog.states[0].focus, 1, "{code:?} keeps Other focused");
-            assert_eq!(dialog.states[0].other, "half-typed");
-        }
-        assert_eq!(press(&mut dialog, KeyCode::Up), DialogOutcome::Pending);
-        assert_eq!(dialog.states[0].focus, 0, "Up still leaves Other");
-        assert_eq!(
-            dialog.states[0].other, "half-typed",
-            "and the typed answer survives"
-        );
-        assert_eq!(press(&mut dialog, KeyCode::Right), DialogOutcome::Pending);
-        assert_eq!(dialog.index(), 1, "outside the input Right switches");
-    }
 
-    /// Exiting through `drive` (the painter's event seam) erases every row it
-    /// painted, and an exhausted event stream is a cancellation rather than an
-    /// empty answer.
-    #[test]
-    fn drive_cancels_on_an_exhausted_event_stream_and_erases_its_rows() {
-        let questions = vec![question(
-            "Which library?",
-            false,
-            vec![option("date-fns", None), option("moment", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        let mut out = Vec::new();
-        let outcome = drive(&mut out, &mut dialog, 80, std::iter::empty()).unwrap();
-        assert_eq!(outcome, DialogOutcome::Cancelled);
-        let printed = String::from_utf8(out).unwrap();
-        let rows = printed.matches("\r\n").count();
-        assert!(rows > 0, "the dialog painted");
-        assert!(
-            printed.contains(&format!("\u{1b}[{}A", rows)),
-            "the erase walks back over exactly those rows: {printed:?}"
-        );
-    }
 
-    #[test]
-    fn a_short_question_frame_follows_focus_through_a_long_preview() {
-        let preview = "你好世界\n".repeat(20);
-        let questions = [question(
-            "Choose a layout",
-            false,
-            vec![option("first", Some(&preview)), option("second", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        for (code, focus) in [(None, "> 1. first"), (Some(KeyCode::Down), "> 2. second")] {
-            if let Some(code) = code {
-                assert_eq!(press(&mut dialog, code), DialogOutcome::Pending);
-            }
-            let frame = dialog.render_in(30, 4);
-            let lines = ui::lines_at(&frame.buffer, 0);
-            assert_eq!(lines.len(), 3);
-            assert_eq!(lines.first().map(String::as_str), Some("Choose a layout"));
-            assert!(
-                lines.iter().any(|line| line.starts_with(focus)),
-                "{lines:?}"
-            );
-        }
-        assert!(matches!(
-            press(&mut dialog, KeyCode::Enter),
-            DialogOutcome::Answered(_)
-        ));
-    }
 
-    #[test]
-    fn a_resized_question_keeps_typed_text_and_erases_only_the_new_height() {
-        let questions = [question(
-            "Which option?",
-            false,
-            vec![option("preset", None)],
-        )];
-        let mut dialog = QuestionDialog::new(&questions);
-        let input = "abcdefghijklmnopqrstuvwx";
-        let events = [
-            Event::Resize(16, 3),
-            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
-            Event::Paste(input.to_owned()),
-            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        ];
-        let mut out = Vec::new();
-        let DialogOutcome::Answered(answers) =
-            drive(&mut out, &mut dialog, 80, events.into_iter()).unwrap()
-        else {
-            panic!("the focused Other row must remain usable");
-        };
-        assert_eq!(answers.answers[0].1, input);
-        let bytes = String::from_utf8(out).unwrap();
-        let (_, resized) = bytes
-            .split_once("\u{1b}[2J")
-            .expect("resize clears stale screen geometry");
-        assert!(resized.contains("vwx"), "{resized:?}");
-        assert!(resized.ends_with("\u{1b}[2A\u{1b}[J"), "{resized:?}");
-        assert!(
-            !resized.contains("\u{1b}[3J"),
-            "resize must not purge scrollback"
-        );
-    }
 
-    #[test]
-    fn a_one_row_terminal_does_not_scroll_the_dialog_away() {
-        let questions = [question("Pick one", false, vec![option("visible", None)])];
-        let mut dialog = QuestionDialog::new(&questions);
-        let mut out = Vec::new();
-        let outcome = drive_modal(
-            &mut out,
-            &mut dialog,
-            (20, 1),
-            QuestionDialog::render_in,
-            handle_event,
-            || Ok(ModalEvent::Closed),
-            DialogOutcome::Cancelled,
-        )
-        .unwrap();
-        assert_eq!(outcome, DialogOutcome::Cancelled);
-        let bytes = String::from_utf8(out).unwrap();
-        assert!(bytes.contains("visible"), "{bytes:?}");
-        assert!(!bytes.contains('\n'), "{bytes:?}");
-        assert!(!bytes.contains("\u{1b}[1A"), "{bytes:?}");
-    }
 
-    #[test]
-    fn long_option_labels_and_cjk_headers_stay_on_one_row_per_choice() {
-        let mut long = option(
-            "\u{6a21}\u{578b}\u{90e8}\u{7f72}\u{6d4b}\u{8bd5}\u{ff1a}\u{643a}\u{5e26}\u{8def}\u{5f84}\u{7684}\u{9009}\u{9879}",
-            None,
-        );
-        long.description =
-            "\u{63cf}\u{8ff0}".repeat(40) + " plain words that can wrap with their indent";
-        let questions = vec![Question {
-            question: "Which deployment should this session use?".to_owned(),
-            header: "\u{90e8}\u{7f72}\u{9009}\u{62e9}\u{5668}".repeat(10),
-            options: vec![long, option("short", None)],
-            multi_select: true,
-        }];
-        let dialog = QuestionDialog::new(&questions);
-        for width in [24u16, 40, 60, 80, 120] {
-            let rendered = dialog.render(width);
-            let rows = ui::plain_rows(&rendered.buffer);
-            assert!(
-                rows.iter()
-                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
-                "{width}: {rows:?}"
-            );
-            let choices = rows
-                .iter()
-                .filter(|row| {
-                    let text = row.trim_start_matches([' ', '>']);
-                    let Some((number, _)) = text.split_once(". ") else {
-                        return false;
-                    };
-                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-                })
-                .count();
-            // Two options plus Other and Chat about this are numbered; Submit is not.
-            assert_eq!(
-                choices, 4,
-                "{width}: a label wrapped into a phantom row: {rows:?}"
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

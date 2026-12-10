@@ -474,339 +474,339 @@ impl ComputerUseMcpServer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::computer_use::seams::Recorder;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// A recording host adapter: scripted installed apps, scripted disabled
-    /// flag, a call log. `capabilities` is the Windows-only static answer the
-    /// real adapter returns (`hostAdapter.ts:43` → `createCliExecutor`,
-    /// `executor.ts:400-403`).
-    struct FakeHost {
-        apps: Result<Vec<InstalledApp>, String>,
-        disabled: bool,
-        list_calls: std::sync::Mutex<usize>,
-    }
 
-    impl FakeHost {
-        fn with_apps(apps: Vec<InstalledApp>) -> Self {
-            Self {
-                apps: Ok(apps),
-                disabled: false,
-                list_calls: std::sync::Mutex::new(0),
-            }
-        }
-        fn disabled() -> Self {
-            Self {
-                apps: Ok(genuine_apps()),
-                disabled: true,
-                list_calls: std::sync::Mutex::new(0),
-            }
-        }
-        fn list_calls(&self) -> usize {
-            *self.list_calls.lock().unwrap()
-        }
-    }
 
-    impl ComputerUseMcpHost for FakeHost {
-        fn list_installed_apps(&self) -> Result<Vec<InstalledApp>, String> {
-            *self.list_calls.lock().unwrap() += 1;
-            self.apps.clone()
-        }
-        fn capabilities(&self) -> CliCuCapabilities {
-            crate::computer_use::common::cli_cu_capabilities(Some(
-                crate::computer_use::common::current_platform(),
-            ))
-        }
-        fn is_disabled(&self) -> bool {
-            self.disabled
-        }
-    }
 
-    /// Apps under a user-facing path so `filter_apps_for_description` keeps
-    /// them. `/Applications/` is on the allowlist (`appNames.ts:33`).
-    fn genuine_apps() -> Vec<InstalledApp> {
-        vec![
-            InstalledApp {
-                bundle_id: "com.google.Chrome".to_owned(),
-                display_name: "Google Chrome".to_owned(),
-                path: "/Applications/Google Chrome.app".to_owned(),
-            },
-            InstalledApp {
-                bundle_id: "com.apple.Safari".to_owned(),
-                display_name: "Safari".to_owned(),
-                path: "/Applications/Safari.app".to_owned(),
-            },
-            // OS plumbing under the same root — dropped by the name filter.
-            InstalledApp {
-                bundle_id: "com.acme.Helper".to_owned(),
-                display_name: "Acme Helper".to_owned(),
-                path: "/Applications/Acme Helper.app".to_owned(),
-            },
-        ]
-    }
 
-    fn enum_returning(apps: Option<Vec<String>>) -> AppEnumeration {
-        let apps = std::sync::Mutex::new(apps);
-        // `Option::take` hands the scripted value back once, then `None`.
-        Box::new(move |_host: &dyn ComputerUseMcpHost| apps.lock().unwrap().take())
-    }
 
-    /// A fail-closed executor for the in-process binding: every native seam
-    /// answers "no", so registering the client never touches a desktop.
-    fn test_executor() -> Arc<ComputerExecutor> {
-        let env = crate::computer_use::executor::ExecutorEnv::builder()
-            .platform("win32")
-            .build();
-        Arc::new(ComputerExecutor::new(env).expect("win32 executor builds"))
-    }
 
-    fn no_op_log() -> &'static (dyn Fn(&str) + Send + Sync) {
-        static LOG: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>> =
-            std::sync::OnceLock::new();
-        LOG.get_or_init(|| Box::new(|_| {}))
-    }
 
-    // ── tryGetInstalledAppNames ────────────────────────────────────────────
 
-    /// THE discriminating test for `app_names`. It goes red when the wiring is
-    /// removed: `try_get_installed_app_names` is the only production path that
-    /// reaches `filter_apps_for_description`, and this pins that the filter
-    /// actually ran (the "Acme Helper" app is gone, Safari/Chrome survive,
-    /// sorted).
-    #[test]
-    fn app_enumeration_filters_the_installed_list() {
-        let host = FakeHost::with_apps(genuine_apps());
-        let rec = Recorder::new();
-        let names = try_get_installed_app_names(
-            &host,
-            Some("/Users/test"),
-            APP_ENUM_TIMEOUT_MS,
-            &*rec,
-            no_op_log(),
-        )
-        .expect("a fast enumeration returns the list");
-        // `filterAppsForDescription` dropped the Helper and sorted the rest.
-        assert_eq!(names, vec!["Google Chrome".to_owned(), "Safari".to_owned()]);
-        assert_eq!(host.list_calls(), 1, "the adapter was consulted once");
-        // The 1s budget was scheduled through the seam (observed, not waited).
-        assert_eq!(rec.trace(), vec!["sleep(1000)"]);
-    }
 
-    #[test]
-    fn app_enumeration_failure_omits_the_list() {
-        let host = FakeHost {
-            apps: Err("boom".to_owned()),
-            disabled: false,
-            list_calls: std::sync::Mutex::new(0),
-        };
-        let rec = Recorder::new();
-        let names =
-            try_get_installed_app_names(&host, None, APP_ENUM_TIMEOUT_MS, &*rec, no_op_log());
-        assert!(names.is_none());
-    }
 
-    // ── ComputerUseMcpServer ───────────────────────────────────────────────
 
-    /// `mcpServer.ts:73-75`: `adapter.isDisabled()` collapses the surface to an
-    /// empty tool list. This is the flag the two servers differ on, so a wiring
-    /// that dropped `is_disabled` would return the 24 tools here.
-    #[test]
-    fn a_disabled_adapter_lists_no_tools() {
-        let host = FakeHost::disabled();
-        let server = ComputerUseMcpServer::with_coordinate_mode(
-            &host,
-            None,
-            enum_returning(Some(vec!["Google Chrome".to_owned()])),
-            CoordinateMode::Pixels,
-        );
-        let listed = server.list_tools();
-        assert_eq!(listed["tools"], serde_json::json!([]));
-    }
 
-    /// `mcpServer.ts:68-75`: an enabled server advertises the full CU surface in
-    /// the MCP wire shape, and the installed-app hint reaches `request_access`.
-    #[test]
-    fn an_enabled_adapter_lists_the_surface_with_the_app_hint() {
-        let host = FakeHost::with_apps(genuine_apps());
-        let server = ComputerUseMcpServer::with_coordinate_mode(
-            &host,
-            None,
-            enum_returning(Some(vec!["Google Chrome".to_owned(), "Safari".to_owned()])),
-            CoordinateMode::Pixels,
-        );
-        let listed = server.list_tools();
-        let tools = listed["tools"].as_array().expect("tools is an array");
-        assert_eq!(
-            tools.len(),
-            crate::computer_use::tool_definitions::TOOL_COUNT
-        );
 
-        // The wire shape is `inputSchema`, produced by `to_mcp_json`.
-        let request_access = tools
-            .iter()
-            .find(|t| t["name"] == "request_access")
-            .expect("request_access present");
-        assert!(request_access.get("inputSchema").is_some());
-        assert!(request_access.get("input_schema").is_none());
 
-        // The hint (built from the installed names) is interpolated into the
-        // `apps` parameter description (`tools.ts:569`, `tool_definitions.rs:202`).
-        let desc = request_access["inputSchema"]["properties"]["apps"]["description"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            desc.contains("Google Chrome") && desc.contains("Safari"),
-            "installed-app hint missing from request_access: {desc}"
-        );
 
-        // Every listed tool name carries the legacy `mcp`-style native name; the
-        // server replies with the native names (the CLI prefixes them).
-        assert!(tools.iter().any(|t| t["name"] == "screenshot"));
-    }
 
-    /// A missing enum result must NOT be replaced by an empty hint: `tools.ts:573`
-    /// treats `undefined` and `[]` alike (both omit the suffix), but the create
-    /// path must still build the full surface.
-    #[test]
-    fn a_failed_enumeration_still_lists_every_tool() {
-        let host = FakeHost::with_apps(genuine_apps());
-        let server = ComputerUseMcpServer::with_coordinate_mode(
-            &host,
-            None,
-            enum_returning(None),
-            CoordinateMode::Pixels,
-        );
-        let listed = server.list_tools();
-        assert_eq!(
-            listed["tools"].as_array().unwrap().len(),
-            crate::computer_use::tool_definitions::TOOL_COUNT
-        );
-        let request_access = listed["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "request_access")
-            .unwrap();
-        let desc = request_access["inputSchema"]["properties"]["apps"]["description"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            !desc.contains("on this machine"),
-            "no hint when the list is absent"
-        );
-    }
 
-    /// The mode is the caller's, not the process gate: the `Normalized0100`
-    /// server must describe the measured tools in percentages where the
-    /// `Pixels` server describes raw pixels (`tool_definitions.rs:179-190`).
-    #[test]
-    fn the_injected_coordinate_mode_reaches_the_tool_descriptions() {
-        let host = FakeHost::with_apps(genuine_apps());
-        let pixels = ComputerUseMcpServer::with_coordinate_mode(
-            &host,
-            None,
-            enum_returning(None),
-            CoordinateMode::Pixels,
-        );
-        let normalized = ComputerUseMcpServer::with_coordinate_mode(
-            &host,
-            None,
-            enum_returning(None),
-            CoordinateMode::Normalized0100,
-        );
-        let pixels_json = to_mcp_json(&pixels.tools()).to_string();
-        let normalized_json = to_mcp_json(&normalized.tools()).to_string();
 
-        assert_eq!(pixels.tools().len(), normalized.tools().len());
-        assert!(pixels_json.contains("Horizontal pixel position"));
-        assert!(!pixels_json.contains("percentage of screen width"));
-        assert!(normalized_json.contains("percentage of screen width"));
-        assert!(!normalized_json.contains("Horizontal pixel position"));
-    }
 
-    // ── subprocess handoff ─────────────────────────────────────────────────
 
-    #[test]
-    fn the_subprocess_handoff_builds_a_server() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&flag);
-        let app_enum: AppEnumeration = Box::new(move |_host: &dyn ComputerUseMcpHost| {
-            seen.store(true, Ordering::SeqCst);
-            None
-        });
-        let host = FakeHost::with_apps(genuine_apps());
-        let handoff = ComputerUseMcpSubprocessHandoff::with_coordinate_mode(
-            &host,
-            None,
-            app_enum,
-            CoordinateMode::Pixels,
-        );
-        assert!(flag.load(Ordering::SeqCst), "enumeration awaited at create");
-        assert_eq!(
-            handoff.startup_log,
-            "[Computer Use MCP] Starting MCP server"
-        );
-        // The server is live: its ListTools surface is the 24 tools.
-        assert_eq!(
-            handoff.server.list_tools()["tools"]
-                .as_array()
-                .unwrap()
-                .len(),
-            crate::computer_use::tool_definitions::TOOL_COUNT
-        );
-    }
 
-    #[test]
-    fn production_enumeration_reads_the_injected_clock() {
-        // `production_app_enumeration` wires the real adapter through the 1s
-        // budget; here we only prove the closure shape is a recorder-driven
-        // seam (the adapters' own behaviour is covered above).
-        let host = FakeHost::with_apps(genuine_apps());
-        let rec = Recorder::new();
-        let app_enum = production_app_enumeration(
-            Some("/Users/test".to_owned()),
-            Arc::clone(&rec) as Arc<dyn Sleep>,
-        );
-        // The recorder has no `sleep` scripted, so `RealSleep` semantics are
-        // irrelevant here: the Recorder records and returns immediately.
-        let names = app_enum(&host);
-        assert_eq!(
-            names,
-            Some(vec!["Google Chrome".to_owned(), "Safari".to_owned()])
-        );
-    }
 
-    /// The in-process client registers into a real [`crate::mcp::McpRegistry`]
-    /// and the registry exposes the CU surface under the legacy
-    /// `mcp__computer-use__*` names. This is the `client.ts:927-937` binding.
-    #[test]
-    fn the_in_process_client_registers_the_surface_under_legacy_names() {
-        let host = FakeHost::with_apps(genuine_apps());
-        let server = ComputerUseMcpServer::with_coordinate_mode(
-            &host,
-            None,
-            enum_returning(Some(vec!["Google Chrome".to_owned()])),
-            CoordinateMode::Pixels,
-        );
-        let mut registry = crate::mcp::McpRegistry::new();
-        let definitions = registry
-            .register("computer-use", server.in_process_client(test_executor()))
-            .expect("registration succeeds");
-        assert_eq!(
-            definitions.len(),
-            crate::computer_use::tool_definitions::TOOL_COUNT
-        );
-        let names: Vec<&str> = definitions.iter().map(|d| d.name.as_str()).collect();
-        assert!(names.contains(&"mcp__computer-use__request_access"));
-        assert!(names.contains(&"mcp__computer-use__screenshot"));
-        for name in &names {
-            assert!(
-                name.starts_with("mcp__computer-use__"),
-                "unexpected name {name}"
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

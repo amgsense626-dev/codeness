@@ -542,14 +542,14 @@ impl LspDiagnosticRegistry {
         }
     }
 
-    /// Test seam: override the delivered-tracking LRU capacity so eviction is
-    /// exercisable without 500 files.
-    #[cfg(test)]
-    fn with_delivered_cap(max_delivered: usize) -> Self {
-        let mut r = Self::new();
-        r.delivered = DeliveredLru::new(max_delivered);
-        r
-    }
+    
+
+
+
+
+
+
+     
 
     /// `registerPendingLSPDiagnostic({ serverName, files })`.
     pub fn register_pending(&mut self, server_name: &str, files: Vec<DiagnosticFile>) {
@@ -1183,1346 +1183,1346 @@ impl PassiveDiagnosticsHandler {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn pos(line: i64, character: i64) -> Position {
-        Position { line, character }
-    }
-    fn range(sl: i64, sc: i64, el: i64, ec: i64) -> Range {
-        Range {
-            start: pos(sl, sc),
-            end: pos(el, ec),
-        }
-    }
-    fn diag(message: &str, severity: Severity, r: Range) -> Diagnostic {
-        Diagnostic {
-            message: message.to_string(),
-            severity,
-            range: r,
-            source: None,
-            code: None,
-        }
-    }
-    fn file(uri: &str, diagnostics: Vec<Diagnostic>) -> DiagnosticFile {
-        DiagnosticFile {
-            uri: uri.to_string(),
-            diagnostics,
-        }
-    }
-    /// Identity URI resolver — tests exercise behaviour downstream of resolution.
-    fn identity_uri(u: &str) -> String {
-        u.to_string()
-    }
-
-    #[test]
-    fn maps_lsp_severity_numbers() {
-        assert_eq!(Severity::from_lsp(Some(1)), Severity::Error);
-        assert_eq!(Severity::from_lsp(Some(2)), Severity::Warning);
-        assert_eq!(Severity::from_lsp(Some(3)), Severity::Info);
-        assert_eq!(Severity::from_lsp(Some(4)), Severity::Hint);
-        // default → Error, incl. missing, out-of-range
-        assert_eq!(Severity::from_lsp(None), Severity::Error);
-        assert_eq!(Severity::from_lsp(Some(0)), Severity::Error);
-        assert_eq!(Severity::from_lsp(Some(9)), Severity::Error);
-    }
-
-    #[test]
-    fn key_is_byte_identical_to_json_stringify() {
-        // Expected strings captured from live node JSON.stringify on 2026-10-10.
-        let d = Diagnostic {
-            message: "m".into(),
-            severity: Severity::Error,
-            range: range(1, 2, 3, 4),
-            source: Some("s".into()),
-            code: Some("7".into()),
-        };
-        assert_eq!(
-            create_diagnostic_key(&d),
-            r#"{"message":"m","severity":"Error","range":{"start":{"line":1,"character":2},"end":{"line":3,"character":4}},"source":"s","code":"7"}"#
-        );
-    }
-
-    #[test]
-    fn key_collapses_empty_and_missing_source_code_to_null() {
-        // `source || null` / `code || null`
-        let base = Diagnostic {
-            message: "m".into(),
-            severity: Severity::Error,
-            range: range(0, 0, 0, 0),
-            source: None,
-            code: None,
-        };
-        let with_nulls = r#"{"message":"m","severity":"Error","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"source":null,"code":null}"#;
-        assert_eq!(create_diagnostic_key(&base), with_nulls);
-        // empty string is falsy → null
-        let empty = Diagnostic {
-            source: Some(String::new()),
-            code: Some(String::new()),
-            ..base.clone()
-        };
-        assert_eq!(create_diagnostic_key(&empty), with_nulls);
-        // but "0" is a truthy string → kept (JS String(0) ran before the || guard)
-        let zero_code = Diagnostic {
-            code: Some("0".into()),
-            ..base
-        };
-        assert!(create_diagnostic_key(&zero_code).contains(r#""code":"0""#));
-    }
-
-    #[test]
-    fn key_is_injective_and_stable() {
-        let a = diag("same", Severity::Error, range(1, 1, 1, 1));
-        let b = diag("same", Severity::Error, range(1, 1, 1, 1));
-        assert_eq!(create_diagnostic_key(&a), create_diagnostic_key(&b));
-        // any distinguishing field changes the key
-        let c = diag("same", Severity::Warning, range(1, 1, 1, 1));
-        let d = diag("same", Severity::Error, range(1, 1, 1, 2));
-        let e = diag("other", Severity::Error, range(1, 1, 1, 1));
-        let keys: HashSet<String> = [a, c, d, e].iter().map(create_diagnostic_key).collect();
-        assert_eq!(keys.len(), 4);
-    }
-
-    #[test]
-    fn key_escapes_strings_like_json() {
-        let d = Diagnostic {
-            message: "quote\" back\\slash \n nl".into(),
-            severity: Severity::Info,
-            range: range(0, 0, 0, 0),
-            source: None,
-            code: None,
-        };
-        let key = create_diagnostic_key(&d);
-        assert!(key.contains(r#"quote\"#));
-        assert!(key.contains(r#"back\\slash"#));
-        assert!(key.contains(r"\n"));
-        // sanity: it round-trips as valid JSON
-        let parsed: serde_json::Value = serde_json::from_str(&key).unwrap();
-        assert_eq!(parsed["message"], "quote\" back\\slash \n nl");
-    }
-
-    #[test]
-    fn format_maps_severity_range_and_code() {
-        let params = PublishDiagnosticsParams {
-            uri: "file:///x.ts".into(),
-            diagnostics: vec![
-                RawDiagnostic {
-                    message: "err".into(),
-                    severity: Some(1),
-                    range: range(1, 2, 3, 4),
-                    source: Some("tsc".into()),
-                    code: Some(RawCode::Num(2345)),
-                },
-                RawDiagnostic {
-                    message: "no sev/code".into(),
-                    severity: None,
-                    range: range(0, 0, 0, 0),
-                    source: None,
-                    code: None,
-                },
-                RawDiagnostic {
-                    message: "text code".into(),
-                    severity: Some(4),
-                    range: range(0, 0, 0, 0),
-                    source: None,
-                    code: Some(RawCode::Text("E0".into())),
-                },
-            ],
-        };
-        let out = format_diagnostics_for_attachment(&params, identity_uri);
-        assert_eq!(out.len(), 1);
-        let f = &out[0];
-        assert_eq!(f.uri, "file:///x.ts");
-        assert_eq!(f.diagnostics.len(), 3);
-        assert_eq!(f.diagnostics[0].severity, Severity::Error);
-        assert_eq!(f.diagnostics[0].code.as_deref(), Some("2345"));
-        assert_eq!(f.diagnostics[0].source.as_deref(), Some("tsc"));
-        assert_eq!(f.diagnostics[0].range, range(1, 2, 3, 4));
-        // missing severity defaults to Error, missing code stays None
-        assert_eq!(f.diagnostics[1].severity, Severity::Error);
-        assert_eq!(f.diagnostics[1].code, None);
-        // numeric code became a display string; hint preserved
-        assert_eq!(f.diagnostics[2].severity, Severity::Hint);
-        assert_eq!(f.diagnostics[2].code.as_deref(), Some("E0"));
-    }
-
-    #[test]
-    fn format_applies_resolved_uri() {
-        // The resolver's output becomes the file uri; resolution itself is injected.
-        let params = PublishDiagnosticsParams {
-            uri: "file:///c:/a.ts".into(),
-            diagnostics: vec![RawDiagnostic {
-                message: "m".into(),
-                severity: Some(1),
-                range: range(0, 0, 0, 0),
-                source: None,
-                code: None,
-            }],
-        };
-        let out = format_diagnostics_for_attachment(&params, |_| "c:\\a.ts".to_string());
-        assert_eq!(out[0].uri, "c:\\a.ts");
-    }
-
-    #[test]
-    fn register_then_deliver_returns_single_joined_result() {
-        let mut reg = LspDiagnosticRegistry::new();
-        reg.register_pending(
-            "eslint",
-            vec![file(
-                "a.ts",
-                vec![diag("x", Severity::Error, range(0, 0, 0, 1))],
-            )],
-        );
-        reg.register_pending(
-            "tsserver",
-            vec![file(
-                "b.ts",
-                vec![diag("y", Severity::Warning, range(1, 0, 1, 5))],
-            )],
-        );
-        assert_eq!(reg.pending_count(), 2);
-
-        let results = reg.check_for_diagnostics();
-        assert_eq!(results.len(), 1);
-        // server names joined, first-seen order
-        assert_eq!(results[0].server_name, "eslint, tsserver");
-        assert_eq!(results[0].files.len(), 2);
-        assert_eq!(results[0].files[0].uri, "a.ts");
-        assert_eq!(results[0].files[1].uri, "b.ts");
-        // pending drained after delivery
-        assert_eq!(reg.pending_count(), 0);
-    }
-
-    #[test]
-    fn empty_batch_delivers_nothing_and_keeps_pending() {
-        let mut reg = LspDiagnosticRegistry::new();
-        // a pending entry with an empty files vec: all_files stays empty → [] and
-        // pending is NOT cleared (legacy returns early before deletion).
-        reg.register_pending("srv", vec![]);
-        let results = reg.check_for_diagnostics();
-        assert!(results.is_empty());
-        assert_eq!(reg.pending_count(), 1);
-    }
-
-    #[test]
-    fn dedups_within_batch_across_same_uri() {
-        let mut reg = LspDiagnosticRegistry::new();
-        let dup = diag("same", Severity::Error, range(0, 0, 0, 0));
-        reg.register_pending(
-            "srv",
-            vec![file(
-                "a.ts",
-                vec![
-                    dup.clone(),
-                    dup.clone(),
-                    diag("other", Severity::Error, range(0, 0, 0, 0)),
-                ],
-            )],
-        );
-        let results = reg.check_for_diagnostics();
-        assert_eq!(
-            results[0].files[0].diagnostics.len(),
-            2,
-            "one duplicate dropped"
-        );
-    }
-
-    #[test]
-    fn dedups_same_uri_registered_in_separate_batches_into_one_file() {
-        let mut reg = LspDiagnosticRegistry::new();
-        reg.register_pending(
-            "srv",
-            vec![file(
-                "a.ts",
-                vec![diag("x", Severity::Error, range(0, 0, 0, 0))],
-            )],
-        );
-        reg.register_pending(
-            "srv",
-            vec![file(
-                "a.ts",
-                vec![diag("y", Severity::Error, range(0, 0, 0, 0))],
-            )],
-        );
-        let results = reg.check_for_diagnostics();
-        // both from same turn → same URI merged into one file
-        assert_eq!(results[0].files.len(), 1);
-        assert_eq!(results[0].files[0].diagnostics.len(), 2);
-    }
-
-    #[test]
-    fn cross_turn_dedup_suppresses_repeated_diagnostic() {
-        let mut reg = LspDiagnosticRegistry::new();
-        let d = diag("boom", Severity::Error, range(2, 0, 2, 9));
-        reg.register_pending("srv", vec![file("a.ts", vec![d.clone()])]);
-        assert_eq!(reg.check_for_diagnostics()[0].files[0].diagnostics.len(), 1);
-
-        // Turn 2: identical diagnostic must be filtered (already delivered).
-        reg.register_pending("srv", vec![file("a.ts", vec![d.clone()])]);
-        assert!(
-            reg.check_for_diagnostics().is_empty(),
-            "identical diagnostic across turns is deduplicated"
-        );
-    }
-
-    #[test]
-    fn editing_file_clears_delivered_so_diagnostic_returns() {
-        let mut reg = LspDiagnosticRegistry::new();
-        let d = diag("boom", Severity::Error, range(0, 0, 0, 1));
-        reg.register_pending("srv", vec![file("a.ts", vec![d.clone()])]);
-        assert_eq!(reg.check_for_diagnostics().len(), 1);
-        reg.register_pending("srv", vec![file("a.ts", vec![d.clone()])]);
-        assert!(reg.check_for_diagnostics().is_empty());
-        // user edits the file → clear that file's delivered set
-        assert!(reg.clear_delivered_for_file("a.ts"));
-        reg.register_pending("srv", vec![file("a.ts", vec![d])]);
-        assert_eq!(
-            reg.check_for_diagnostics().len(),
-            1,
-            "re-delivered after edit"
-        );
-    }
-
-    #[test]
-    fn volume_limit_caps_per_file_and_sorts_by_severity() {
-        let mut reg = LspDiagnosticRegistry::new();
-        // 25 diagnostics on one file: 20 Hint + 5 Error, deliberately Errors LAST
-        // to prove the stable severity sort promotes them ahead of the cap.
-        let mut diags = Vec::new();
-        for i in 0..20 {
-            diags.push(diag(&format!("hint{i}"), Severity::Hint, range(i, 0, i, 1)));
-        }
-        for i in 0..5 {
-            diags.push(diag(&format!("err{i}"), Severity::Error, range(i, 0, i, 1)));
-        }
-        reg.register_pending("srv", vec![file("big.ts", diags)]);
-        let out = reg.check_for_diagnostics();
-        let kept = &out[0].files[0].diagnostics;
-        assert_eq!(kept.len(), MAX_DIAGNOSTICS_PER_FILE, "capped at 10/file");
-        // the 5 errors sort to the front, then 5 of the hints
-        assert_eq!(
-            kept[..5].iter().map(|d| d.severity).collect::<Vec<_>>(),
-            vec![Severity::Error; 5]
-        );
-        assert!(kept[5..].iter().all(|d| d.severity == Severity::Hint));
-        // stable: hints keep their original order
-        assert_eq!(kept[5].message, "hint0");
-    }
-
-    #[test]
-    fn volume_limit_caps_total_across_files_in_order() {
-        let mut reg = LspDiagnosticRegistry::new();
-        // 4 files x 10 diagnostics = 40, over the 30 total cap.
-        for f in 0..4 {
-            let mut diags = Vec::new();
-            for i in 0..10 {
-                diags.push(diag(
-                    &format!("f{f}d{i}"),
-                    Severity::Error,
-                    range(i, 0, i, 1),
-                ));
-            }
-            reg.register_pending("srv", vec![file(&format!("file{f}.ts"), diags)]);
-        }
-        let out = reg.check_for_diagnostics();
-        let total: usize = out[0].files.iter().map(|f| f.diagnostics.len()).sum();
-        assert_eq!(total, MAX_TOTAL_DIAGNOSTICS, "30 total across files");
-        // first files fill the budget, the last is dropped entirely
-        assert_eq!(out[0].files.len(), 3);
-        assert!(out[0].files.iter().all(|f| f.diagnostics.len() == 10));
-    }
-
-    /// Turn 2 carrying one already-delivered diagnostic AND one brand-new one for
-    /// the same file: only the new one is delivered, and the file is NOT dropped.
-    ///
-    /// This is the half `cross_turn_dedup_suppresses_repeated_diagnostic` cannot
-    /// see. That test's turn 2 is entirely duplicate, so a port that filtered at
-    /// the FILE level (drop a file whose first diagnostic is delivered) would pass
-    /// it. Here the surviving file must be present with exactly one diagnostic.
-    ///
-    /// Measured on legacy under bun (`.tmp-r68probe/probe2.ts`): a second turn
-    /// carrying a mixture yields the new diagnostic alone.
-    #[test]
-    fn cross_turn_delivery_suppresses_only_the_already_delivered_diagnostic() {
-        let mut reg = LspDiagnosticRegistry::new();
-        let old = diag("old", Severity::Error, range(2, 0, 2, 9));
-        let fresh = diag("fresh", Severity::Warning, range(7, 0, 7, 4));
-        reg.register_pending("srv", vec![file("a.ts", vec![old.clone()])]);
-        assert_eq!(reg.check_for_diagnostics()[0].files[0].diagnostics.len(), 1);
-
-        reg.register_pending("srv", vec![file("a.ts", vec![old, fresh])]);
-        let second = reg.check_for_diagnostics();
-        assert_eq!(second.len(), 1, "the file still has something new to say");
-        assert_eq!(second[0].files.len(), 1);
-        assert_eq!(
-            second[0].files[0]
-                .diagnostics
-                .iter()
-                .map(|d| d.message.as_str())
-                .collect::<Vec<_>>(),
-            vec!["fresh"],
-            "only the undelivered diagnostic survives cross-turn dedup"
-        );
-    }
-
-    /// `clear_delivered_for_file` takes the **registry key**, which is whatever
-    /// `format_diagnostics_for_attachment` resolved the URI to — a filesystem path,
-    /// not a `file://` URI.
-    ///
-    /// Legacy's two production callers (`FileEditTool.ts:497`,
-    /// `FileWriteTool.ts:311`) build the argument as `` `file://${absolutePath}` ``,
-    /// so on Windows they pass `file://C:\proj\a.ts` while the set is keyed
-    /// `C:\proj\a.ts` — the clear removes nothing and the diagnostic stays
-    /// suppressed. Measured (`probe7.ts`): `after tool-style clear = 0`,
-    /// `after correct-key clear = 1`. This test pins the key space so a future
-    /// caller cannot repeat the mistake silently.
-    #[test]
-    fn clear_delivered_for_file_takes_the_registry_key_not_a_file_uri() {
-        let mut reg = LspDiagnosticRegistry::new();
-        // The resolved path `passiveFeedback`'s `fileURLToPath` step produces.
-        let key = "C:\\proj\\a.ts";
-        let d = diag("boom", Severity::Error, range(0, 0, 0, 1));
-        reg.register_pending("srv", vec![file(key, vec![d.clone()])]);
-        assert_eq!(reg.check_for_diagnostics().len(), 1);
-        reg.register_pending("srv", vec![file(key, vec![d.clone()])]);
-        assert!(reg.check_for_diagnostics().is_empty(), "cross-turn dedup");
-
-        // The spelling legacy's edit/write tools pass: not the key, so no-op.
-        assert!(
-            !reg.clear_delivered_for_file("file://C:\\proj\\a.ts"),
-            "an entry that does not exist cannot be cleared"
-        );
-        reg.register_pending("srv", vec![file(key, vec![d.clone()])]);
-        assert!(
-            reg.check_for_diagnostics().is_empty(),
-            "a file://-built argument leaves the delivered set intact"
-        );
-
-        // The actual key does clear, and the diagnostic is re-delivered.
-        assert!(reg.clear_delivered_for_file(key));
-        reg.register_pending("srv", vec![file(key, vec![d])]);
-        assert_eq!(reg.check_for_diagnostics().len(), 1);
-    }
-
-    /// Exactly 30 across three files: everything is delivered, nothing is dropped,
-    /// and no empty fourth file appears. The boundary below 31.
-    ///
-    /// Measured on legacy (`probe3.ts`, "Q4 30"): `files= 3 total= 30`.
-    #[test]
-    fn total_cap_boundary_keeps_exactly_thirty_across_three_files() {
-        let mut reg = LspDiagnosticRegistry::new();
-        for f in 0..3 {
-            let diags = (0..10)
-                .map(|i| diag(&format!("f{f}d{i}"), Severity::Error, range(i, 0, i, 1)))
-                .collect();
-            reg.register_pending("srv", vec![file(&format!("file{f}.ts"), diags)]);
-        }
-        let out = reg.check_for_diagnostics();
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].files.len(), 3, "exactly 30 is not truncated");
-        let total: usize = out[0].files.iter().map(|f| f.diagnostics.len()).sum();
-        assert_eq!(total, 30);
-        assert_eq!(total, MAX_TOTAL_DIAGNOSTICS);
-    }
-
-    /// 31 across four files (10,10,10,1): the 31st is dropped and the file that
-    /// held it disappears entirely, because `retain` removes empty files.
-    ///
-    /// Measured on legacy (`probe3.ts`, "Q4 31"): `files= 3 total= 30
-    /// uris= g0.ts,g1.ts,g2.ts`.
-    #[test]
-    fn the_thirty_first_diagnostic_is_dropped_from_the_last_file() {
-        let mut reg = LspDiagnosticRegistry::new();
-        for f in 0..4 {
-            let count = if f == 3 { 1 } else { 10 };
-            let diags = (0..count)
-                .map(|i| diag(&format!("g{f}d{i}"), Severity::Error, range(i, 0, i, 1)))
-                .collect();
-            reg.register_pending("srv", vec![file(&format!("g{f}.ts"), diags)]);
-        }
-        let out = reg.check_for_diagnostics();
-        assert_eq!(
-            out[0]
-                .files
-                .iter()
-                .map(|f| f.uri.as_str())
-                .collect::<Vec<_>>(),
-            vec!["g0.ts", "g1.ts", "g2.ts"],
-            "the truncated-away file is removed, not left empty"
-        );
-        let total: usize = out[0].files.iter().map(|f| f.diagnostics.len()).sum();
-        assert_eq!(total, MAX_TOTAL_DIAGNOSTICS);
-    }
-
-    /// **The discriminating case for Q4**: the total cap runs in FILE order, not
-    /// in global severity order.
-    ///
-    /// Each file is sorted by severity before capping, but the cap consumes a
-    /// positional budget, so an all-Hint file registered first takes 10 of the 30
-    /// slots and an all-Error file registered last is dropped whole. A port that
-    /// gathered diagnostics globally and sorted them by severity would deliver the
-    /// 10 Errors and drop the Hints instead, and would still pass
-    /// `volume_limit_caps_total_across_files_in_order` — that test uses Errors
-    /// everywhere and so cannot tell the two orders apart.
-    ///
-    /// Measured on legacy (`probe3.ts`, "Q4 order"): `uris= hint.ts,mid0.ts,mid1.ts`.
-    #[test]
-    fn total_cap_runs_in_file_order_not_global_severity_order() {
-        let mut reg = LspDiagnosticRegistry::new();
-        let block = |prefix: &str, severity: Severity| -> Vec<Diagnostic> {
-            (0..10)
-                .map(|i| diag(&format!("{prefix}{i}"), severity, range(i, 0, i, 1)))
-                .collect()
-        };
-        // Registered first: the weakest severity in the batch.
-        reg.register_pending("srv", vec![file("hint.ts", block("h", Severity::Hint))]);
-        for f in 0..2 {
-            let uri = format!("mid{f}.ts");
-            let prefix = format!("m{f}");
-            reg.register_pending("srv", vec![file(&uri, block(&prefix, Severity::Info))]);
-        }
-        // Registered last: the strongest severity in the batch.
-        reg.register_pending("srv", vec![file("err.ts", block("e", Severity::Error))]);
-
-        let out = reg.check_for_diagnostics();
-        let uris: Vec<&str> = out[0].files.iter().map(|f| f.uri.as_str()).collect();
-        assert_eq!(
-            uris,
-            vec!["hint.ts", "mid0.ts", "mid1.ts"],
-            "the budget follows file order: the later all-Error file loses"
-        );
-        let kept: Vec<Severity> = out[0]
-            .files
-            .iter()
-            .flat_map(|f| f.diagnostics.iter().map(|d| d.severity))
-            .collect();
-        assert!(
-            kept.iter().all(|severity| *severity != Severity::Error),
-            "not one Error survives — a global severity order would keep all ten"
-        );
-        let total: usize = out[0].files.iter().map(|f| f.diagnostics.len()).sum();
-        assert_eq!(total, MAX_TOTAL_DIAGNOSTICS);
-    }
-
-    #[test]
-    fn truncated_diagnostic_can_be_redelivered_next_turn() {
-        let mut reg = LspDiagnosticRegistry::new();
-        // 12 errors → 10 delivered, 2 truncated (not recorded as delivered).
-        let mut diags = Vec::new();
-        for i in 0..12 {
-            diags.push(diag(&format!("e{i}"), Severity::Error, range(i, 0, i, 1)));
-        }
-        reg.register_pending("srv", vec![file("a.ts", diags)]);
-        let first = reg.check_for_diagnostics();
-        assert_eq!(first[0].files[0].diagnostics.len(), 10);
-        // Re-send the SAME 12: the first 10 are deduped away, but e10/e11 were
-        // never recorded as delivered, so they reappear (then get capped again).
-        let mut again = Vec::new();
-        for i in 0..12 {
-            again.push(diag(&format!("e{i}"), Severity::Error, range(i, 0, i, 1)));
-        }
-        reg.register_pending("srv", vec![file("a.ts", again)]);
-        let second = reg.check_for_diagnostics();
-        assert_eq!(second.len(), 1);
-        let msgs: Vec<String> = second[0].files[0]
-            .diagnostics
-            .iter()
-            .map(|d| d.message.clone())
-            .collect();
-        assert_eq!(msgs, vec!["e10".to_string(), "e11".to_string()]);
-    }
-
-    #[test]
-    fn clear_all_pending_keeps_delivered_tracking() {
-        let mut reg = LspDiagnosticRegistry::new();
-        let d = diag("k", Severity::Error, range(0, 0, 0, 0));
-        reg.register_pending("srv", vec![file("a.ts", vec![d.clone()])]);
-        reg.check_for_diagnostics(); // delivers d, records it as delivered
-
-        // A second copy arrives, then is dropped before delivery.
-        reg.register_pending("srv", vec![file("a.ts", vec![d.clone()])]);
-        reg.clear_all_pending(); // drops pending only
-        assert_eq!(reg.pending_count(), 0);
-
-        // Delivered tracking must have survived: re-offering d is still deduped.
-        reg.register_pending("srv", vec![file("a.ts", vec![d.clone()])]);
-        assert!(
-            reg.check_for_diagnostics().is_empty(),
-            "clear_all_pending must not reset cross-turn dedup"
-        );
-    }
-
-    #[test]
-    fn reset_all_state_clears_delivered_too() {
-        let mut reg = LspDiagnosticRegistry::new();
-        let d = diag("k", Severity::Error, range(0, 0, 0, 0));
-        reg.register_pending("srv", vec![file("a.ts", vec![d.clone()])]);
-        reg.check_for_diagnostics();
-        reg.reset_all_state();
-        // delivered tracking gone, so the same diagnostic delivers again
-        reg.register_pending("srv", vec![file("a.ts", vec![d])]);
-        assert_eq!(reg.check_for_diagnostics().len(), 1);
-    }
-
-    #[test]
-    fn delivered_lru_evicts_oldest_uri_over_capacity() {
-        let mut reg = LspDiagnosticRegistry::with_delivered_cap(2);
-        let mk = |m: &str| diag(m, Severity::Error, range(0, 0, 0, 0));
-        // Fill 2 tracked URIs.
-        reg.register_pending("srv", vec![file("u0.ts", vec![mk("a")])]);
-        reg.check_for_diagnostics();
-        reg.register_pending("srv", vec![file("u1.ts", vec![mk("b")])]);
-        reg.check_for_diagnostics();
-        // u1 is more recent; adding a third evicts the LRU (u0).
-        reg.register_pending("srv", vec![file("u2.ts", vec![mk("c")])]);
-        reg.check_for_diagnostics();
-        // u0's tracking was evicted → its diagnostic "a" is delivered again.
-        reg.register_pending("srv", vec![file("u0.ts", vec![mk("a")])]);
-        assert_eq!(
-            reg.check_for_diagnostics().len(),
-            1,
-            "evicted URI re-delivers"
-        );
-    }
-
-    #[test]
-    fn server_name_dedup_in_join() {
-        let mut reg = LspDiagnosticRegistry::new();
-        // same server registered twice → name appears once in the join
-        reg.register_pending(
-            "dup",
-            vec![file(
-                "a.ts",
-                vec![diag("x", Severity::Error, range(0, 0, 0, 0))],
-            )],
-        );
-        reg.register_pending(
-            "dup",
-            vec![file(
-                "b.ts",
-                vec![diag("y", Severity::Error, range(0, 0, 0, 0))],
-            )],
-        );
-        let out = reg.check_for_diagnostics();
-        assert_eq!(out[0].server_name, "dup");
-    }
-
-    #[test]
-    fn second_empty_check_after_drain_returns_empty() {
-        let mut reg = LspDiagnosticRegistry::new();
-        reg.register_pending(
-            "srv",
-            vec![file(
-                "a.ts",
-                vec![diag("x", Severity::Error, range(0, 0, 0, 0))],
-            )],
-        );
-        assert_eq!(reg.check_for_diagnostics().len(), 1);
-        assert!(reg.check_for_diagnostics().is_empty(), "nothing pending");
-    }
-
-    // -----------------------------------------------------------------------
-    // formatDiagnosticsSummary — diagnosticTracking.ts:352-379
-    //
-    // Every expectation below was PRINTED by the real legacy module under bun
-    // (`.tmp-probe/` in the lane worktree), not transcribed from the source.
-    // -----------------------------------------------------------------------
-
-    /// The full two-file/three-diagnostic render, byte for byte. Covers the
-    /// `filename` derivation (`file:///a/b/c.ts` → `c.ts`), the 1-based position
-    /// arithmetic, `code` and `source` suffixes, `\n` between diagnostics and
-    /// `\n\n` between files, and each of the four severity glyphs.
-    #[test]
-    fn summary_renders_legacys_bytes_for_a_two_file_batch() {
-        let files = vec![
-            file(
-                "file:///a/b/c.ts",
-                vec![
-                    Diagnostic {
-                        message: "msg one".into(),
-                        severity: Severity::Error,
-                        range: range(0, 2, 0, 5),
-                        source: Some("ts".into()),
-                        code: Some("E1".into()),
-                    },
-                    diag("msg two", Severity::Warning, range(9, 0, 9, 1)),
-                ],
-            ),
-            file(
-                "d.ts",
-                vec![Diagnostic {
-                    message: "m3".into(),
-                    severity: Severity::Hint,
-                    range: range(1, 1, 1, 2),
-                    source: Some("s".into()),
-                    code: None,
-                }],
-            ),
-        ];
-        assert_eq!(
-            format_diagnostics_summary(&files),
-            "c.ts:\n  \u{2718} [Line 1:3] msg one [E1] (ts)\n  \u{26a0} [Line 10:1] msg two\n\nd.ts:\n  \u{2605} [Line 2:2] m3 (s)"
-        );
-    }
-
-    /// The Info glyph on its own, so a swap between two arms of
-    /// [`severity_symbol`] cannot hide behind the four-glyph case above.
-    #[test]
-    fn summary_uses_the_info_glyph_for_info() {
-        let files = vec![file(
-            "a.ts",
-            vec![diag("x", Severity::Info, range(0, 0, 0, 0))],
-        )];
-        assert_eq!(
-            format_diagnostics_summary(&files),
-            "a.ts:\n  \u{2139} [Line 1:1] x"
-        );
-    }
-
-    /// `d.code ? … : ''` is JS truthiness, so an EMPTY code is omitted exactly
-    /// like `None`. The same test pins that `"0"` is emitted — a `!code.is_empty()`
-    /// written as a Rust `Option` check alone would still pass the first half.
-    #[test]
-    fn summary_omits_empty_code_and_source_but_keeps_the_string_zero() {
-        let files = vec![file(
-            "x.ts",
-            vec![
-                Diagnostic {
-                    message: "a".into(),
-                    severity: Severity::Error,
-                    range: range(0, 0, 0, 0),
-                    source: Some(String::new()),
-                    code: Some(String::new()),
-                },
-                Diagnostic {
-                    message: "b".into(),
-                    severity: Severity::Hint,
-                    range: range(0, 0, 0, 0),
-                    source: None,
-                    code: Some("0".into()),
-                },
-            ],
-        )];
-        assert_eq!(
-            format_diagnostics_summary(&files),
-            "x.ts:\n  \u{2718} [Line 1:1] a\n  \u{2605} [Line 1:1] b [0]"
-        );
-    }
-
-    /// An empty `files` list is `[]` joined — the empty string, which is what the
-    /// renderer arm above then turns into "no message at all".
-    #[test]
-    fn summary_of_no_files_is_empty() {
-        assert_eq!(format_diagnostics_summary(&[]), "");
-    }
-
-    /// A file with no diagnostics still renders its header plus a trailing
-    /// newline (`"${filename}:\n${''}"`). Pinned because it is the shape a
-    /// "skip empty files" tidy-up would silently change — legacy only skips whole
-    /// attachments whose FIRST file has no diagnostics, not individual files.
-    #[test]
-    fn summary_renders_the_header_of_a_file_with_no_diagnostics() {
-        let files = vec![file("plain.ts", Vec::new())];
-        assert_eq!(format_diagnostics_summary(&files), "plain.ts:\n");
-    }
-
-    /// `uri.split('/').pop() || uri`: a URI ending in `/` pops the empty string,
-    /// which is falsy, so the WHOLE uri becomes the display name.
-    #[test]
-    fn summary_falls_back_to_the_whole_uri_when_the_last_segment_is_empty() {
-        let files = vec![file(
-            "a/b/",
-            vec![diag("x", Severity::Info, range(0, 0, 0, 0))],
-        )];
-        assert_eq!(
-            format_diagnostics_summary(&files),
-            "a/b/:\n  \u{2139} [Line 1:1] x"
-        );
-        // A URI with no `/` at all is its own pop.
-        let plain = vec![file(
-            "plain.ts",
-            vec![diag("x", Severity::Info, range(0, 0, 0, 0))],
-        )];
-        assert_eq!(
-            format_diagnostics_summary(&plain),
-            "plain.ts:\n  \u{2139} [Line 1:1] x"
-        );
-    }
-
-    /// The truncation boundary, measured against legacy rather than reasoned
-    /// about. The prefix `"x.ts:\n  ✘ [Line 1:1] "` is 21 UTF-16 units, so 3979
-    /// `m`s render exactly 4000 units and are NOT truncated; one more `m` tips it
-    /// over and the result is 4000 units again — `slice(0, 4000 - 12) + marker`
-    /// — ending in the marker. A port that appends the marker to a full 4000-char
-    /// slice lands on 4012 and fails both assertions.
-    #[test]
-    fn summary_truncates_to_exactly_the_cap_including_the_marker() {
-        let render = |count: usize| {
-            format_diagnostics_summary(&[file(
-                "x.ts",
-                vec![diag(&"m".repeat(count), Severity::Error, range(0, 0, 0, 1))],
-            )])
-        };
-        let exact = render(3979);
-        assert_eq!(exact.encode_utf16().count(), MAX_DIAGNOSTICS_SUMMARY_CHARS);
-        assert!(
-            !exact.ends_with(DIAGNOSTICS_TRUNCATION_MARKER),
-            "3979 m's fit exactly, so nothing is truncated"
-        );
-        let over = render(3980);
-        assert_eq!(over.encode_utf16().count(), MAX_DIAGNOSTICS_SUMMARY_CHARS);
-        assert!(
-            over.ends_with(DIAGNOSTICS_TRUNCATION_MARKER),
-            "3980 m's must be truncated: {over:?}"
-        );
-        assert_eq!(
-            over.strip_suffix(DIAGNOSTICS_TRUNCATION_MARKER),
-            Some(&exact[..exact.len() - DIAGNOSTICS_TRUNCATION_MARKER.encode_utf16().count()]),
-            "the kept prefix is the same 3988 UTF-16 units legacy slides off"
-        );
-    }
-
-    /// `String.prototype.slice` counts UTF-16 units, so a message of non-ASCII
-    /// text is measured by its unit count, not its char count. A char-counted
-    /// port would not truncate this string at all (3000 chars < 4000) and would
-    /// emit 6000 units.
-    ///
-    /// The result is 3999, not 4000: 3000 emoji are 6000 units, the 21-unit
-    /// prefix pushes the total to 6021, and the cut lands at unit 3988 — the
-    /// middle of an emoji. JS keeps half of it (a lone surrogate); Rust cannot
-    /// represent one, so [`utf16_prefix`] drops the straddling char whole. That
-    /// 1-unit gap is the port's only divergence from legacy here, and this test
-    /// states it rather than papering over it.
-    #[test]
-    fn summary_measures_the_cap_in_utf16_units_not_chars() {
-        let rendered = format_diagnostics_summary(&[file(
-            "x.ts",
-            vec![diag(
-                &"\u{1f600}".repeat(3000),
-                Severity::Error,
-                range(0, 0, 0, 0),
-            )],
-        )]);
-        assert_eq!(
-            rendered.encode_utf16().count(),
-            MAX_DIAGNOSTICS_SUMMARY_CHARS - 1,
-            "one unit short of the cap: the straddling emoji is dropped whole"
-        );
-        assert!(rendered.ends_with(DIAGNOSTICS_TRUNCATION_MARKER));
-    }
-
-    /// The cut never splits a Rust `char`, and the loss is bounded to one unit.
-    /// JS can leave a lone surrogate here; Rust cannot hold one, so the port
-    /// stops one char short — the divergence [`utf16_prefix`] documents.
-    #[test]
-    fn summary_never_splits_a_multibyte_char_at_the_cut() {
-        for (label, text) in [
-            ("emoji", "\u{1f600}".repeat(2100)),
-            ("accent", "\u{e9}".repeat(4000)),
-        ] {
-            let rendered = format_diagnostics_summary(&[file(
-                "x.ts",
-                vec![diag(&text, Severity::Error, range(0, 0, 0, 0))],
-            )]);
-            assert!(rendered.ends_with(DIAGNOSTICS_TRUNCATION_MARKER), "{label}");
-            let units = rendered.encode_utf16().count();
-            assert!(
-                (3999..=4000).contains(&units),
-                "{label}: the cut may lose at most one UTF-16 unit, got {units}"
-            );
-            // Every char is whole, so the string round-trips through UTF-8.
-            assert!(
-                std::str::from_utf8(rendered.as_bytes()).is_ok(),
-                "{label}: the cut produced an invalid string"
-            );
-        }
-    }
-
-    /// `getSeveritySymbol`'s `|| figures.bullet` default is unreachable from a
-    /// four-variant enum, so the port has no fake branch for it. This test pins
-    /// what IS reachable: the four main glyphs are distinct and match `figures`.
-    #[test]
-    fn severity_symbols_match_the_figures_main_variant() {
-        assert_eq!(
-            [
-                severity_symbol(Severity::Error),
-                severity_symbol(Severity::Warning),
-                severity_symbol(Severity::Info),
-                severity_symbol(Severity::Hint),
-            ],
-            ["\u{2718}", "\u{26a0}", "\u{2139}", "\u{2605}"]
-        );
-    }
-
-    /// A Windows path has no `/`, so `split('/').pop()` returns it whole — the
-    /// display name is the full `C:\proj\a.ts`, not `a.ts`.
-    #[test]
-    fn summary_keeps_a_windows_path_whole_because_only_slashes_split() {
-        let files = vec![file(
-            "C:\\proj\\a.ts",
-            vec![diag("x", Severity::Info, range(0, 0, 0, 0))],
-        )];
-        assert_eq!(
-            format_diagnostics_summary(&files),
-            "C:\\proj\\a.ts:\n  \u{2139} [Line 1:1] x"
-        );
-    }
-
-    /// A pending entry with no files still contributes its server name to the
-    /// join: `serverNames.add(diagnostic.serverName)` runs before the files are
-    /// examined (`LSPDiagnosticRegistry.ts:206-211`).
-    #[test]
-    fn an_empty_pending_entry_still_contributes_its_server_name() {
-        let mut reg = LspDiagnosticRegistry::new();
-        reg.register_pending("eslint", vec![]);
-        reg.register_pending(
-            "tsserver",
-            vec![file(
-                "b.ts",
-                vec![diag("y", Severity::Warning, range(1, 0, 1, 5))],
-            )],
-        );
-        let out = reg.check_for_diagnostics();
-        assert_eq!(out[0].server_name, "eslint, tsserver");
-        assert_eq!(out[0].files.len(), 1);
-    }
-
-    /// Eviction follows RECENCY, and a dedup read is a use: `deliveredDiagnostics
-    /// .get(uri)` (`LSPDiagnosticRegistry.ts:153`) refreshes the entry, so the
-    /// uri admitted last is not necessarily the one evicted.
-    ///
-    /// With a cap of two, u0 and u1 are tracked (u1 written last). A batch that
-    /// reads u0 while admitting u2 must evict u1, the written-but-unread uri. A
-    /// port whose `contains` did not touch recency would evict u0 instead and
-    /// re-deliver the diagnostic this test expects to stay suppressed.
-    #[test]
-    fn delivered_recency_follows_the_dedup_read_so_the_unread_uri_is_evicted() {
-        let mut reg = LspDiagnosticRegistry::with_delivered_cap(2);
-        let mk = |uri: &str, message: &str| {
-            file(uri, vec![diag(message, Severity::Error, range(0, 0, 0, 1))])
-        };
-        reg.register_pending("srv", vec![mk("u0.ts", "a")]);
-        assert_eq!(reg.check_for_diagnostics().len(), 1);
-        reg.register_pending("srv", vec![mk("u1.ts", "b")]);
-        assert_eq!(reg.check_for_diagnostics().len(), 1);
-
-        reg.register_pending("srv", vec![mk("u0.ts", "a"), mk("u2.ts", "c")]);
-        let delivered = reg.check_for_diagnostics();
-        assert_eq!(delivered[0].files.len(), 1);
-        assert_eq!(delivered[0].files[0].uri, "u2.ts");
-
-        reg.register_pending("srv", vec![mk("u0.ts", "a")]);
-        assert!(
-            reg.check_for_diagnostics().is_empty(),
-            "u0 was read by the previous batch, so it survived the eviction"
-        );
-        reg.register_pending("srv", vec![mk("u1.ts", "b")]);
-        assert_eq!(
-            reg.check_for_diagnostics().len(),
-            1,
-            "u1 was the least recently used uri, so its diagnostic is new again"
-        );
-    }
-
-    /// The production cap, exercised at its real size: 500 tracked files, and
-    /// the 501st evicts the first. The file that was evicted is offered again
-    /// successfully; the next one stays deduplicated.
-    #[test]
-    fn delivered_tracking_holds_the_production_cap_and_evicts_the_oldest_uri() {
-        assert_eq!(MAX_DELIVERED_FILES, 500);
-        let mut reg = LspDiagnosticRegistry::new();
-        let mk = |i: usize| {
-            file(
-                &format!("u{i}.ts"),
-                vec![diag(&format!("d{i}"), Severity::Error, range(0, 0, 0, 1))],
-            )
-        };
-        for i in 0..MAX_DELIVERED_FILES {
-            reg.register_pending("srv", vec![mk(i)]);
-            assert_eq!(reg.check_for_diagnostics().len(), 1);
-        }
-        reg.register_pending("srv", vec![mk(MAX_DELIVERED_FILES)]);
-        assert_eq!(reg.check_for_diagnostics().len(), 1);
-
-        reg.register_pending("srv", vec![mk(1)]);
-        assert!(
-            reg.check_for_diagnostics().is_empty(),
-            "u1 is still tracked at the cap"
-        );
-        reg.register_pending("srv", vec![mk(0)]);
-        assert_eq!(
-            reg.check_for_diagnostics().len(),
-            1,
-            "u0 was evicted by the 501st file, so its diagnostic returns"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // `passiveFeedback.ts` registration layer
-    // -----------------------------------------------------------------------
-
-    /// `registerLSPNotificationHandlers`: both failure shapes become one
-    /// `registrationErrors` entry each, with legacy's wording, and the rest of
-    /// the servers still register. Order is server order.
-    #[test]
-    fn registration_names_the_two_failure_shapes_and_keeps_the_other_servers() {
-        let registration = register_notification_handlers(&[
-            ("eslint", NotificationCapability::OnNotification),
-            ("nullish", NotificationCapability::MissingInstance),
-            ("legacy", NotificationCapability::NoOnNotificationMethod),
-            ("tsserver", NotificationCapability::OnNotification),
-        ]);
-        assert_eq!(registration.total_servers, 4);
-        assert_eq!(registration.success_count, 2);
-        assert_eq!(
-            registration.registration_errors,
-            vec![
-                RegistrationError {
-                    server_name: "nullish".to_string(),
-                    error: REGISTRATION_ERROR_MISSING_INSTANCE.to_string(),
-                },
-                RegistrationError {
-                    server_name: "legacy".to_string(),
-                    error: REGISTRATION_ERROR_NO_ON_NOTIFICATION.to_string(),
-                },
-            ]
-        );
-        assert_eq!(
-            registration.failed_servers(),
-            "nullish (Server instance is null/undefined), legacy (Server instance has no onNotification method)"
-        );
-        assert_eq!(
-            registration.aggregate_error().as_deref(),
-            Some(
-                "Failed to register diagnostics for 2 LSP server(s): nullish (Server instance is null/undefined), legacy (Server instance has no onNotification method)"
-            )
-        );
-        assert_eq!(
-            registration.summary(),
-            "LSP notification handler registration: 2/4 succeeded. Failed servers: nullish (Server instance is null/undefined), legacy (Server instance has no onNotification method). Diagnostics from failed servers will not be delivered."
-        );
-    }
-
-    /// A clean pass — including the zero-server pass the manager can reach —
-    /// takes the other `logForDebugging` branch and has no aggregate error.
-    #[test]
-    fn a_clean_registration_has_no_aggregate_error_and_a_different_summary() {
-        let clean = register_notification_handlers(&[
-            ("a", NotificationCapability::OnNotification),
-            ("b", NotificationCapability::OnNotification),
-        ]);
-        assert!(clean.registration_errors.is_empty());
-        assert_eq!(clean.aggregate_error(), None);
-        assert_eq!(
-            clean.summary(),
-            "LSP notification handlers registered successfully for all 2 server(s)"
-        );
-
-        let none = register_notification_handlers(&[]);
-        assert_eq!(none.total_servers, 0);
-        assert_eq!(none.success_count, 0);
-        assert_eq!(
-            none.summary(),
-            "LSP notification handlers registered successfully for all 0 server(s)"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // `passiveFeedback.ts` notification trigger
-    // -----------------------------------------------------------------------
-
-    fn push_params(uri: &str, diagnostics: Value) -> Value {
-        json!({ "uri": uri, "diagnostics": diagnostics })
-    }
-
-    fn pushed_diagnostic(message: &str, severity: Value, line: i64) -> Value {
-        json!({
-            "message": message,
-            "severity": severity,
-            "range": {
-                "start": { "line": line, "character": 0 },
-                "end": { "line": line, "character": 4 },
-            },
-        })
-    }
-
-    /// The `:169-183` guard is a KEY test, not a type test: a non-object, an
-    /// object missing `uri`, an object missing `diagnostics`, or JSON `null` is
-    /// dropped without queueing anything AND without counting a failure.
-    #[test]
-    fn a_push_without_both_keys_is_dropped_uncounted() {
-        let mut handler = PassiveDiagnosticsHandler::new("srv");
-        let mut reg = LspDiagnosticRegistry::new();
-        for params in [
-            Value::Null,
-            json!("not an object"),
-            json!({}),
-            json!({ "uri": "file:///a.ts" }),
-            json!({ "diagnostics": [] }),
-            json!({ "params": { "uri": "file:///a.ts", "diagnostics": [] } }),
-        ] {
-            assert_eq!(
-                handler.handle(&params, &mut reg, identity_uri),
-                NotificationOutcome::InvalidParams,
-                "expected an invalid-params drop for {params}"
-            );
-        }
-        assert_eq!(handler.failures().count(), 0);
-        assert_eq!(reg.pending_count(), 0);
-    }
-
-    /// `:194-205`: zero diagnostics means "do not queue it" — and, because the
-    /// return happens before the registration call, the failure streak is left
-    /// alone even when it is already at two.
-    #[test]
-    fn a_push_with_no_diagnostics_is_dropped_before_registration() {
-        let mut handler = PassiveDiagnosticsHandler::new("srv");
-        let mut reg = LspDiagnosticRegistry::new();
-        let malformed = push_params("file:///a.ts", json!("not an array"));
-        for _ in 0..2 {
-            assert!(matches!(
-                handler.handle(&malformed, &mut reg, identity_uri),
-                NotificationOutcome::Failed { .. }
-            ));
-        }
-        assert_eq!(handler.failures().count(), 2);
-
-        assert_eq!(
-            handler.handle(
-                &push_params("file:///a.ts", json!([])),
-                &mut reg,
-                identity_uri
-            ),
-            NotificationOutcome::SkippedEmpty
-        );
-        assert_eq!(reg.pending_count(), 0);
-        assert_eq!(
-            handler.failures().count(),
-            2,
-            "an empty push neither fails nor succeeds"
-        );
-    }
-
-    /// `:210-220`: a usable push formats, queues ONE file for the handler's
-    /// server, and deletes the failure streak (`diagnosticFailures.delete`).
-    #[test]
-    fn a_valid_push_registers_one_file_and_clears_the_failure_streak() {
-        let mut handler = PassiveDiagnosticsHandler::new("eslint");
-        let mut reg = LspDiagnosticRegistry::new();
-        let malformed = push_params("file:///a.ts", json!({}));
-        for _ in 0..2 {
-            handler.handle(&malformed, &mut reg, identity_uri);
-        }
-        assert_eq!(handler.failures().count(), 2);
-
-        let params = push_params(
-            "file:///a.ts",
-            json!([pushed_diagnostic("boom", json!(1), 2)]),
-        );
-        assert_eq!(
-            handler.handle(&params, &mut reg, identity_uri),
-            NotificationOutcome::Registered {
-                files: 1,
-                diagnostics: 1
-            }
-        );
-        assert_eq!(handler.failures().count(), 0);
-        assert_eq!(handler.failures().last_error(), "");
-        assert_eq!(reg.pending_count(), 1);
-
-        let delivery = reg.check_for_diagnostics();
-        assert_eq!(delivery[0].server_name, "eslint");
-        assert_eq!(delivery[0].files.len(), 1);
-        assert_eq!(delivery[0].files[0].uri, "file:///a.ts");
-    }
-
-    /// `passiveFeedback.ts:216` interpolates `diagnosticFiles.length`, not
-    /// `diagnostics.length`: the success line counts FILES. A real push formats
-    /// into one file, and the synthetic three-file batch proves the count is the
-    /// file count and not the diagnostic count (the old port logged the first
-    /// file's diagnostic count under the `diagnostic(s)` wording).
-    #[test]
-    fn the_registration_success_line_counts_files_not_diagnostics() {
-        let mut handler = PassiveDiagnosticsHandler::new("tsserver");
-        let mut reg = LspDiagnosticRegistry::new();
-        let params = push_params(
-            "file:///a.ts",
-            json!([
-                pushed_diagnostic("one", json!(1), 0),
-                pushed_diagnostic("two", json!(1), 1)
-            ]),
-        );
-        let registered = handler.handle(&params, &mut reg, identity_uri);
-        assert_eq!(
-            registered.registered_log_line("tsserver").as_deref(),
-            Some(
-                "LSP Diagnostics: Registered 1 diagnostic file(s) from tsserver for async delivery"
-            )
-        );
-
-        let three_files = NotificationOutcome::Registered {
-            files: 3,
-            diagnostics: 9,
-        };
-        assert_eq!(
-            three_files.registered_log_line("eslint").as_deref(),
-            Some("LSP Diagnostics: Registered 3 diagnostic file(s) from eslint for async delivery")
-        );
-
-        assert_eq!(
-            NotificationOutcome::SkippedEmpty.registered_log_line("eslint"),
-            None
-        );
-    }
-
-    /// The three-strike rule: no warning on failures 1 and 2; from 3 on, EVERY
-    /// failure warns, and each warning names the CURRENT streak — failure 3
-    /// says "3 times consecutively" and failure 4 says "4". Legacy increments
-    /// `failures.count` and then interpolates `${failures.count}` into the
-    /// message (`passiveFeedback.ts:236-246`; the outer catch repeats the same
-    /// rule at `:262-268`), so the text is rebuilt per failure; it is not a
-    /// single message held at the threshold. One successful
-    /// push resets the streak, so the next failure starts at 1 and is silent
-    /// again. None of the failures reach the registry.
-    #[test]
-    fn the_third_consecutive_failure_warns_and_a_success_resets_the_streak() {
-        let mut handler = PassiveDiagnosticsHandler::new("srv");
-        let mut reg = LspDiagnosticRegistry::new();
-        let malformed = push_params("file:///a.ts", json!("not an array"));
-        let error = "publishDiagnostics params carry a non-array diagnostics field";
-
-        for expected in 1..=2 {
-            match handler.handle(&malformed, &mut reg, identity_uri) {
-                NotificationOutcome::Failed { error: e, warning } => {
-                    assert_eq!(e, error);
-                    assert_eq!(warning, None);
-                }
-                other => panic!("failure {expected} produced {other:?}"),
-            }
-        }
-        let expected_warning = |count: u32| {
-            format!(
-                "WARNING: LSP diagnostic handler for srv has failed {count} times \
-                 consecutively. Last error: {error}. This may indicate a problem with the LSP \
-                 server or diagnostic processing. Check logs for details."
-            )
-        };
-        for expected_count in 3..=4u32 {
-            match handler.handle(&malformed, &mut reg, identity_uri) {
-                NotificationOutcome::Failed {
-                    error: e,
-                    warning: Some(w),
-                } => {
-                    assert_eq!(e, error);
-                    assert_eq!(
-                        w,
-                        expected_warning(expected_count),
-                        "failure {expected_count} must report a streak of {expected_count}"
-                    );
-                }
-                other => panic!("failure {expected_count} produced {other:?}"),
-            }
-        }
-        assert_eq!(reg.pending_count(), 0, "a failed push queues nothing");
-
-        let good = push_params(
-            "file:///a.ts",
-            json!([pushed_diagnostic("ok", json!(1), 0)]),
-        );
-        assert!(matches!(
-            handler.handle(&good, &mut reg, identity_uri),
-            NotificationOutcome::Registered { .. }
-        ));
-        assert_eq!(handler.failures().count(), 0);
-
-        match handler.handle(&malformed, &mut reg, identity_uri) {
-            NotificationOutcome::Failed { warning, .. } => assert_eq!(
-                warning, None,
-                "the streak restarted, so one failure cannot warn"
-            ),
-            other => panic!("expected a failure, got {other:?}"),
-        }
-    }
-
-    /// End to end through the model-visible formatter: severity, `String(code)`,
-    /// `source`, and the 1-based line/column render, all from a raw push.
-    #[test]
-    fn a_registered_push_renders_through_the_model_visible_summary() {
-        let mut handler = PassiveDiagnosticsHandler::new("tsserver");
-        let mut reg = LspDiagnosticRegistry::new();
-        let params = push_params(
-            "file:///proj/a.ts",
-            json!([
-                pushed_diagnostic("boom", json!(2), 0),
-                {
-                    "message": "gone",
-                    "severity": 3,
-                    "range": {
-                        "start": { "line": 0, "character": 0 },
-                        "end": { "line": 0, "character": 4 },
-                    },
-                    "code": 7,
-                    "source": "ts",
-                },
-            ]),
-        );
-        assert_eq!(
-            handler.handle(&params, &mut reg, identity_uri),
-            NotificationOutcome::Registered {
-                files: 1,
-                diagnostics: 2
-            }
-        );
-        let delivery = reg.check_for_diagnostics();
-        assert_eq!(
-            format_diagnostics_summary(&delivery[0].files),
-            "a.ts:\n  \u{26a0} [Line 1:1] boom\n  \u{2139} [Line 1:1] gone [7] (ts)"
-        );
-    }
-
-    /// `mapLSPSeverity`'s switch is JS numeric equality: `3.0` is the number 3
-    /// (Info), while `3.5` matches nothing and falls through to `Error`.
-    #[test]
-    fn severity_matching_is_numeric_equality_like_javascript() {
-        let mut handler = PassiveDiagnosticsHandler::new("srv");
-        let mut reg = LspDiagnosticRegistry::new();
-        let params = push_params(
-            "file:///a.ts",
-            json!([
-                pushed_diagnostic("integral", json!(3.0), 0),
-                pushed_diagnostic("fractional", json!(3.5), 1),
-                {
-                    "message": "absent",
-                    "range": {
-                        "start": { "line": 2, "character": 0 },
-                        "end": { "line": 2, "character": 4 },
-                    },
-                },
-            ]),
-        );
-        assert!(matches!(
-            handler.handle(&params, &mut reg, identity_uri),
-            NotificationOutcome::Registered {
-                files: 1,
-                diagnostics: 3
-            }
-        ));
-        let delivery = reg.check_for_diagnostics();
-        assert_eq!(
-            delivery[0].files[0]
-                .diagnostics
-                .iter()
-                .map(|d| (d.message.as_str(), d.severity))
-                .collect::<Vec<_>>(),
-            // The delivery sorts by severity, so the two Errors lead; stability
-            // keeps `fractional` before `absent`.
-            vec![
-                ("fractional", Severity::Error),
-                ("absent", Severity::Error),
-                ("integral", Severity::Info),
-            ]
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

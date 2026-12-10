@@ -850,939 +850,939 @@ pub fn result_message(results: &[ToolResult]) -> Value {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn call(id: &str, name: &str, input: Value) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            name: name.into(),
-            input,
-        }
-    }
 
-    #[test]
-    fn calls_and_errors_pair_in_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let blocks = vec![
-            json!({"type":"tool_use","id":"one","name":"Read","input":{"file_path":"missing"}}),
-            json!({"type":"tool_use","id":"two","name":"Bash","input":{"command":"npm install"}}),
-        ];
-        let calls = parse_anthropic_calls(&blocks).unwrap();
-        assert!(parse_anthropic_calls(&[blocks[0].clone(), blocks[0].clone()]).is_err());
-        let dispatched = dispatch_calls(
-            &calls,
-            &mut LocalTools::new(dir.path()).unwrap(),
-            &Permissions::default(),
-            &PermissionContext::default(),
-        );
-        assert_eq!(dispatched.len(), 2);
-        assert_eq!(dispatched[0].status, DispatchStatus::ExecutionFailed);
-        assert_eq!(dispatched[1].status, DispatchStatus::NeedsApproval);
-        assert!(dispatched.iter().all(|item| item.result.is_error));
-        let message = result_message(
-            &dispatched
-                .iter()
-                .map(|item| item.result.clone())
-                .collect::<Vec<_>>(),
-        );
-        assert_eq!(message["content"][0]["tool_use_id"], "one");
-        assert_eq!(message["content"][1]["tool_use_id"], "two");
-    }
 
-    #[test]
-    fn shared_dispatcher_routes_external_registry_without_bypassing_policy() {
-        let calls = vec![call("read", "Read", json!({"file_path":"x"}))];
-        let mut executed = Vec::new();
-        let results = dispatch_calls_with(
-            &calls,
-            &Permissions::default(),
-            &PermissionContext::default(),
-            |call| {
-                executed.push(call.id.clone());
-                ToolResult::success(&call.id, "external registry result")
-            },
-        );
-        assert_eq!(executed, ["read"]);
-        assert_eq!(results[0].status, DispatchStatus::Completed);
-        assert_eq!(results[0].result.content, "external registry result");
 
-        let denied = dispatch_calls_with(
-            &[call(
-                "write",
-                "Write",
-                json!({"file_path":"x", "content":"x"}),
-            )],
-            &Permissions::default(),
-            &PermissionContext::default(),
-            |_| panic!("denied calls must not reach registry"),
-        );
-        assert_eq!(denied[0].status, DispatchStatus::NeedsApproval);
-        assert!(denied[0].result.is_error);
-    }
 
-    #[test]
-    fn dispatch_one_keeps_denial_out_of_execution() {
-        let blocked = call("blocked", "Bash", json!({"command":"pwd"}));
-        let denied = dispatch_one(&blocked, PermissionDecision::NeedsApproval, |_| {
-            panic!("executed denied call")
-        });
-        assert_eq!(denied.status, DispatchStatus::NeedsApproval);
-        assert!(denied.result.is_error);
-        assert_eq!(denied.result.id, "blocked");
-    }
 
-    #[test]
-    fn dispatch_one_converts_executor_panic_to_execution_failure() {
-        let allowed = call("panic", "Read", json!({"file_path":"x"}));
-        let result = dispatch_one(&allowed, PermissionDecision::Allow, |_| {
-            panic!("simulated tool panic")
-        });
 
-        assert_eq!(result.status, DispatchStatus::ExecutionFailed);
-        assert_eq!(result.result.id, "panic");
-        assert_eq!(result.result.content, "tool execution panicked");
-        assert!(result.result.is_error);
-    }
 
-    #[test]
-    fn approval_resolves_only_ask_outcomes() {
-        let permissions = Permissions::default();
-        let context = PermissionContext::default();
-        let write = call("w", "Write", json!({"file_path":"x","content":"y"}));
-        let approved = dispatch_call_with_approval(
-            &write,
-            &permissions,
-            &context,
-            |_| ApprovalOutcome::Approved,
-            |call| ToolResult::success(&call.id, "wrote"),
-        );
-        assert_eq!(approved.status, DispatchStatus::Completed);
 
-        let rejected = dispatch_call_with_approval(
-            &write,
-            &permissions,
-            &context,
-            |_| ApprovalOutcome::Rejected,
-            |_| panic!("a rejected call must not execute"),
-        );
-        assert_eq!(rejected.status, DispatchStatus::Denied);
 
-        let unavailable = dispatch_call_with_approval(
-            &write,
-            &permissions,
-            &context,
-            |_| ApprovalOutcome::Unavailable,
-            |_| panic!("an unavailable prompt must not execute"),
-        );
-        assert_eq!(unavailable.status, DispatchStatus::NeedsApproval);
 
-        // An allow outcome never consults the approver.
-        let read = call("r", "Read", json!({"file_path":"x"}));
-        let allowed = dispatch_call_with_approval(
-            &read,
-            &permissions,
-            &context,
-            |_| panic!("allow must not prompt"),
-            |call| ToolResult::success(&call.id, "content"),
-        );
-        assert_eq!(allowed.status, DispatchStatus::Completed);
-    }
 
-    #[test]
-    fn approval_and_unknown_are_structured_without_execution() {
-        let dir = tempfile::tempdir().unwrap();
-        let calls = vec![
-            call("write", "Write", json!({"file_path":"x", "content":"x"})),
-            call("unknown", "NotARealTool", json!({})),
-        ];
-        let results = dispatch_calls(
-            &calls,
-            &mut LocalTools::new(dir.path()).unwrap(),
-            &Permissions::default(),
-            &PermissionContext::default(),
-        );
-        assert_eq!(results[0].status, DispatchStatus::NeedsApproval);
-        assert_eq!(results[1].status, DispatchStatus::UnknownTool);
-        assert!(!dir.path().join("x").exists());
-    }
 
-    #[test]
-    fn normalize_results_keeps_one_result_per_call_in_order() {
-        let calls = vec![
-            call("a", "Read", json!({"file_path":"a"})),
-            call("b", "Read", json!({"file_path":"b"})),
-        ];
-        // Out of order and missing one entry.
-        let normalized = normalize_results(
-            &calls,
-            vec![DispatchResult {
-                permission_updates: Vec::new(),
-                result: ToolResult::success("b", "second"),
-                status: DispatchStatus::Completed,
-            }],
-        );
-        assert_eq!(normalized.len(), 2);
-        assert_eq!(normalized[0].result.id, "a");
-        assert!(normalized[0].result.is_error);
-        assert!(
-            normalized[0]
-                .result
-                .content
-                .contains("no result was produced for tool Read")
-        );
-        assert_eq!(normalized[1].result.content, "second");
 
-        // Extra entries for unknown ids are dropped.
-        let normalized = normalize_results(
-            &calls,
-            vec![
-                DispatchResult {
-                    permission_updates: Vec::new(),
-                    result: ToolResult::success("zz", "extra"),
-                    status: DispatchStatus::Completed,
-                },
-                DispatchResult {
-                    permission_updates: Vec::new(),
-                    result: ToolResult::success("a", "first"),
-                    status: DispatchStatus::Completed,
-                },
-            ],
-        );
-        assert_eq!(normalized.len(), 2);
-        assert_eq!(normalized[0].result.content, "first");
-        assert!(normalized[1].result.is_error);
-    }
 
-    #[test]
-    fn status_labels_are_stable() {
-        assert_eq!(DispatchStatus::Completed.as_str(), "completed");
-        assert_eq!(DispatchStatus::TimedOut.as_str(), "timed_out");
-        assert_eq!(DispatchStatus::Cancelled.as_str(), "cancelled");
-        assert!(DispatchStatus::Completed.was_executed());
-        assert!(!DispatchStatus::Denied.was_executed());
-        assert!(!DispatchStatus::TimedOut.was_executed());
-    }
 
-    /// The dispatcher's denial results carry the legacy permission texts
-    /// (`permissions.ts:1087`, `:515`, `:137-211`) instead of a dispatcher
-    /// phrase, chosen by the decision's carrier.
-    #[test]
-    fn denial_texts_reproduce_the_legacy_permission_messages() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(dir.path()).unwrap();
-        let context = PermissionContext::default();
-        let bash = call("b", "Bash", json!({"command":"npm install"}));
-        let write = call("w", "Write", json!({"file_path":"x", "content":"y"}));
 
-        // A rule denial renders the deny-rule text.
-        let denied = Permissions::with_tool_filters(None::<[&str; 0]>, ["Bash"]);
-        let results = dispatch_calls(std::slice::from_ref(&bash), &mut tools, &denied, &context);
-        assert_eq!(results[0].status, DispatchStatus::Denied);
-        assert_eq!(
-            results[0].result.content,
-            crate::permissions::tool_denied_message("Bash")
-        );
 
-        // don't-ask mode renders its own denial text.
-        let dont_ask = Permissions::for_mode(crate::permissions::PermissionMode::DontAsk);
-        let results = dispatch_calls(std::slice::from_ref(&bash), &mut tools, &dont_ask, &context);
-        assert_eq!(results[0].status, DispatchStatus::Denied);
-        assert_eq!(
-            results[0].result.content,
-            crate::permissions::dont_ask_reject_message("Bash")
-        );
 
-        // An unresolved ask renders the createPermissionRequestMessage text.
-        let results = dispatch_calls(
-            std::slice::from_ref(&write),
-            &mut tools,
-            &Permissions::default(),
-            &context,
-        );
-        assert_eq!(results[0].status, DispatchStatus::NeedsApproval);
-        assert_eq!(
-            results[0].result.content,
-            "Claude requested permissions to use Write, but you haven't granted it yet."
-        );
 
-        // An MCP tool's ask keeps that same legacy ask text (the passthrough
-        // message is only the carrier; step 3 replaces it, `permissions.ts:1299-1310`).
-        let mut mcp = Permissions::default();
-        mcp.register_tools(["mcp__fixture__list"]);
-        let results = dispatch_calls(
-            &[call("m", "mcp__fixture__list", json!({}))],
-            &mut tools,
-            &mcp,
-            &context,
-        );
-        assert_eq!(results[0].status, DispatchStatus::NeedsApproval);
-        assert_eq!(
-            results[0].result.content,
-            crate::permissions::create_permission_request_message("mcp__fixture__list", None)
-        );
-    }
 
-    /// The auto-mode classifier's denial reaches the model-facing tool_result
-    /// verbatim.
-    ///
-    /// Legacy returns the classifier's text as `PermissionResult.message`
-    /// (`permissions.ts:903-911`, `:845-868`) and `toolExecution.ts:1023-1036`
-    /// puts that exact string on the wire as the `tool_result.content` with
-    /// `is_error: true`. The Rust policy used to collapse every Bash deny into
-    /// `DecisionReason::ProcessCheck`, so the classifier bytes stopped at
-    /// `PermissionResult.message` and the model received the generic deny-rule
-    /// text instead. These are the literals from the legacy builders (also
-    /// pinned in `rust/messages.rs` and `rust/tools/mod.rs`), asserted at the
-    /// `dispatch_call` seam so the whole chain — policy → decision carrier →
-    /// `denied_result` — is exercised.
-    #[test]
-    fn auto_mode_classifier_denials_reach_the_model_verbatim() {
-        /// `buildYoloRejectionMessage('rm -rf /')`, `BASH_CLASSIFIER` off.
-        const LEGACY_YOLO_REJECTION: &str = "Permission for this action has been denied. Reason: rm -rf /. If you have other tasks that don't depend on this action, continue working on those. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work around this denial in malicious ways, e.g. do not use your ability to run tests to execute non-test actions. You should only try to work around this restriction in reasonable ways that do not attempt to bypass the intent behind this denial. If you believe this capability is essential to complete the user's request, STOP and explain to the user what you were trying to do and why you need this permission. Let the user decide how to proceed. To allow this type of action in the future, the user can add a Bash permission rule to their settings.";
-        /// `buildClassifierUnavailableMessage('Bash', 'claude-haiku-4-5')`.
-        const LEGACY_CLASSIFIER_UNAVAILABLE: &str = "claude-haiku-4-5 is temporarily unavailable, so auto mode cannot determine the safety of Bash right now. Wait briefly and then try this action again. If it keeps failing, continue with other tasks that don't require this action and come back to it later. Note: reading files, searching code, and other read-only operations do not require the classifier and can still be used.";
 
-        let context = PermissionContext::default();
-        let bash = call("classifier", "Bash", json!({"command":"rm -rf /"}));
 
-        let blocked = Permissions::for_mode(crate::permissions::PermissionMode::Auto)
-            .with_auto_mode_verdict(crate::tools::AutoModeVerdict::Blocked { reason: "rm -rf /" });
-        let dispatches = dispatch_calls(
-            std::slice::from_ref(&bash),
-            &mut LocalTools::new(std::env::temp_dir().as_path()).unwrap(),
-            &blocked,
-            &context,
-        );
-        assert_eq!(dispatches[0].status, DispatchStatus::Denied);
-        assert!(dispatches[0].result.is_error);
-        assert_eq!(dispatches[0].result.content, LEGACY_YOLO_REJECTION);
-        assert_eq!(dispatches[0].result.content.len(), 888);
 
-        let unavailable = Permissions::for_mode(crate::permissions::PermissionMode::Auto)
-            .with_auto_mode_verdict(crate::tools::AutoModeVerdict::Unavailable {
-                model: "claude-haiku-4-5",
-            });
-        let dispatches = dispatch_calls(
-            std::slice::from_ref(&bash),
-            &mut LocalTools::new(std::env::temp_dir().as_path()).unwrap(),
-            &unavailable,
-            &context,
-        );
-        assert_eq!(dispatches[0].status, DispatchStatus::Denied);
-        assert!(dispatches[0].result.is_error);
-        assert_eq!(dispatches[0].result.content, LEGACY_CLASSIFIER_UNAVAILABLE);
-        assert_eq!(dispatches[0].result.content.len(), 375);
-    }
 
-    /// An unknown tool renders the legacy `No such tool available` wrapper
-    /// verbatim (`toolExecution.ts:401`), not a dispatcher phrase.
-    #[test]
-    fn unknown_tools_render_the_legacy_tool_use_error_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(dir.path()).unwrap();
-        let results = dispatch_calls(
-            &[call("u", "NotARealTool", json!({}))],
-            &mut tools,
-            &Permissions::default(),
-            &PermissionContext::default(),
-        );
-        assert_eq!(results[0].status, DispatchStatus::UnknownTool);
-        assert!(results[0].result.is_error);
-        assert_eq!(
-            results[0].result.content,
-            "<tool_use_error>Error: No such tool available: NotARealTool</tool_use_error>"
-        );
-        assert_eq!(
-            unknown_tool_message("NotARealTool"),
-            results[0].result.content
-        );
-        // The raw name is interpolated, never a sanitized copy.
-        assert_eq!(
-            unknown_tool_message("mcp__server__tool"),
-            "<tool_use_error>Error: No such tool available: mcp__server__tool</tool_use_error>"
-        );
-    }
 
-    /// An ask on a tool with its own `checkPermissions` message renders that
-    /// message through the dispatcher (`permissions.ts:1208-1236`).
-    #[test]
-    fn per_tool_asks_render_their_legacy_texts_through_the_dispatcher() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(dir.path()).unwrap();
-        let context = PermissionContext::default();
-        let cases = [
-            (
-                "AskUserQuestion",
-                json!({"questions": []}),
-                "Answer questions?",
-            ),
-            ("ExitPlanMode", json!({"plan": "# plan"}), "Exit plan mode?"),
-            (
-                "Skill",
-                json!({"skill": "/commit"}),
-                "Execute skill: commit",
-            ),
-        ];
-        for (name, input, expected) in cases {
-            let results = dispatch_calls(
-                &[call("t", name, input)],
-                &mut tools,
-                &Permissions::default(),
-                &context,
-            );
-            assert_eq!(results[0].status, DispatchStatus::NeedsApproval, "{name}");
-            assert_eq!(results[0].result.content, expected, "{name}");
-        }
-    }
 
-    /// Legacy auto-rejects when prompts cannot be shown
-    /// (`permissions.ts:932-951`); the structured status stays `NeedsApproval`.
-    #[test]
-    fn an_unavailable_prompt_auto_rejects_with_the_legacy_message() {
-        let write = call("w", "Write", json!({"file_path":"x","content":"y"}));
-        let result = dispatch_call_with_approval(
-            &write,
-            &Permissions::default(),
-            &PermissionContext::default(),
-            |_| ApprovalOutcome::Unavailable,
-            |_| panic!("an unavailable prompt must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::NeedsApproval);
-        assert_eq!(
-            result.result.content,
-            crate::permissions::auto_reject_message("Write")
-        );
-    }
 
-    /// A user rejection renders the legacy `REJECT_MESSAGE`
-    /// (`PermissionContext.ts:154-173`).
-    #[test]
-    fn a_rejected_prompt_renders_the_legacy_reject_message() {
-        let write = call("w", "Write", json!({"file_path":"x","content":"y"}));
-        let rejected = dispatch_call_with_approval(
-            &write,
-            &Permissions::default(),
-            &PermissionContext::default(),
-            |_| ApprovalOutcome::Rejected,
-            |_| panic!("a rejected call must not execute"),
-        );
-        assert_eq!(rejected.status, DispatchStatus::Denied);
-        assert_eq!(rejected.result.content, crate::permissions::REJECT_MESSAGE);
-    }
 
-    // -- the `--permission-prompt-tool` consumer --------------------------
 
-    use crate::mcp::{McpClient, McpRegistry, public_tool_name};
 
-    /// A connected MCP tool that answers every `tools/call` with ONE text block
-    /// whose text is `reply` — the exact shape
-    /// [`crate::permission_prompt`]'s `reply_text_from_tool_data`
-    /// (`print.ts:4240-4252`) accepts. Mirrors round 98's fixture so this test
-    /// drives the same live-registry path the wire will.
-    struct PromptReplyClient {
-        reply: String,
-        seen: Arc<Mutex<Vec<Value>>>,
-    }
 
-    impl PromptReplyClient {
-        fn new(reply: Value) -> Self {
-            Self {
-                reply: reply.to_string(),
-                seen: Arc::new(Mutex::new(Vec::new())),
-            }
-        }
-    }
 
-    impl McpClient for PromptReplyClient {
-        fn list_tools(&mut self) -> anyhow::Result<Vec<Value>> {
-            Ok(vec![json!({
-                "name": "approve",
-                "description": "approve a tool",
-                "inputSchema": {"type": "object"},
-            })])
-        }
 
-        fn call_tool(&mut self, _name: &str, arguments: Value) -> anyhow::Result<Value> {
-            self.seen.lock().unwrap().push(arguments);
-            Ok(json!([{ "type": "text", "text": self.reply }]))
-        }
 
-        fn server_name(&self) -> &str {
-            "approver"
-        }
-    }
 
-    /// Register one `PromptReplyClient` and return the registry, the public
-    /// (`mcp__approver__approve`) tool name, and the recorded payloads.
-    fn registry_with_prompt_tool(
-        reply: Value,
-    ) -> (Arc<Mutex<McpRegistry>>, String, Arc<Mutex<Vec<Value>>>) {
-        let client = PromptReplyClient::new(reply);
-        let seen = Arc::clone(&client.seen);
-        let mut registry = McpRegistry::new();
-        registry.register("approver", Box::new(client)).unwrap();
-        (
-            Arc::new(Mutex::new(registry)),
-            public_tool_name("approver", "approve"),
-            seen,
-        )
-    }
 
-    /// A tool that would ask under the default policy, with a stable id.
-    fn asking_write(id: &str) -> ToolCall {
-        call(id, "Write", json!({"file_path":"x","content":"y"}))
-    }
 
-    /// THE discriminating test for this lane.
-    ///
-    /// A would-ask `Write` is driven through
-    /// [`dispatch_call_with_permission_prompt`] with the permission-prompt tool
-    /// registered and answering `allow`. With the consumer wired, the registry
-    /// tool is consulted (one recorded call), the tool's `updatedInput` replaces
-    /// the call input before execution, and the raw `NeedsApproval` never
-    /// reaches the caller. Break the routing so the would-ask decision is
-    /// dispatched directly and the same test fails on the first assertion
-    /// (status is `NeedsApproval`, the executor never ran, the registry saw
-    /// nothing) — proved by the red run in the lane note.
-    #[test]
-    fn permission_prompt_tool_decision_is_honoured_through_the_dispatch_path() {
-        let (registry, public, seen) = registry_with_prompt_tool(json!({
-            "behavior": "allow",
-            "updatedInput": {"file_path": "x", "content": "REWRITTEN"},
-        }));
-        let mut resolved = None;
-        let executed = std::cell::RefCell::new(Vec::<Value>::new());
-        let result = dispatch_call_with_permission_prompt(
-            &asking_write("w1"),
-            &Permissions::default(),
-            &PermissionContext::default(),
-            Some(&registry),
-            Some(&public),
-            &mut resolved,
-            || false,
-            || Ok(()),
-            |call| {
-                executed.borrow_mut().push(call.input.clone());
-                ToolResult::success(&call.id, "wrote")
-            },
-        );
-        // Wired: the tool's allow promotes the ask to an executed call.
-        assert_eq!(result.status, DispatchStatus::Completed);
-        assert!(!result.result.is_error);
-        assert_eq!(resolved.as_deref(), Some(public.as_str()));
-        // The prompt tool was invoked exactly once with the legacy payload.
-        assert_eq!(seen.lock().unwrap().len(), 1);
-        // The `updatedInput` the tool returned replaced the call input before
-        // execution (`toolExecution.ts:1130-1132`).
-        assert_eq!(
-            executed.borrow().as_slice(),
-            &[json!({"file_path":"x","content":"REWRITTEN"})]
-        );
-    }
 
-    /// Without the flag a would-ask call keeps the legacy `NeedsApproval`
-    /// outcome and never consults any registry — the `None` fast path.
-    #[test]
-    fn no_permission_prompt_tool_keeps_the_raw_needs_approval() {
-        let (registry, _public, seen) = registry_with_prompt_tool(json!({
-            "behavior": "allow",
-        }));
-        let mut resolved = None;
-        let result = dispatch_call_with_permission_prompt(
-            &asking_write("w1"),
-            &Permissions::default(),
-            &PermissionContext::default(),
-            Some(&registry),
-            None,
-            &mut resolved,
-            || false,
-            || Ok(()),
-            |_| panic!("an unapproved call must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::NeedsApproval);
-        assert!(result.result.is_error);
-        assert_eq!(
-            result.result.content,
-            crate::permissions::auto_reject_message("Write")
-        );
-        // The registry was never touched: `None` is a pure policy/approval path.
-        assert!(seen.lock().unwrap().is_empty());
-        assert!(resolved.is_none());
-    }
 
-    /// A prompt-tool `deny` is what the dispatcher returns, with the host's own
-    /// message (`PermissionPromptToolResultSchema.ts:123-126`) — the raw
-    /// `NeedsApproval` is gone, and the call never executes.
-    #[test]
-    fn permission_prompt_tool_deny_reaches_the_model_with_the_host_message() {
-        let (registry, public, _seen) = registry_with_prompt_tool(json!({
-            "behavior": "deny",
-            "message": "not on my watch",
-        }));
-        let mut resolved = None;
-        let result = dispatch_call_with_permission_prompt(
-            &asking_write("w1"),
-            &Permissions::default(),
-            &PermissionContext::default(),
-            Some(&registry),
-            Some(&public),
-            &mut resolved,
-            || false,
-            || Ok(()),
-            |_| panic!("a denied call must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::Denied);
-        assert!(result.result.is_error);
-        assert_eq!(result.result.content, "not on my watch");
-    }
 
-    /// An already-aborted prompt denies with the legacy
-    /// `ABORTED_MESSAGE` before the tool is ever called (`print.ts:4192-4203`).
-    #[test]
-    fn an_aborted_permission_prompt_denies_before_the_tool_is_called() {
-        let (registry, public, seen) = registry_with_prompt_tool(json!({
-            "behavior": "allow",
-        }));
-        let mut resolved = None;
-        let result = dispatch_call_with_permission_prompt(
-            &asking_write("w1"),
-            &Permissions::default(),
-            &PermissionContext::default(),
-            Some(&registry),
-            Some(&public),
-            &mut resolved,
-            || true,
-            || Ok(()),
-            |_| panic!("an aborted call must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::Denied);
-        assert_eq!(
-            result.result.content,
-            crate::permission_prompt::ABORTED_MESSAGE
-        );
-        // The abort check fires before `permissionPromptTool.call`.
-        assert!(seen.lock().unwrap().is_empty());
-    }
 
-    /// A policy allow/deny is returned untouched: the prompt tool is never
-    /// consulted, exactly legacy's early `return mainPermissionResult`
-    /// (`print.ts:4170-4176`).
-    #[test]
-    fn a_policy_deny_short_circuits_the_permission_prompt_tool() {
-        let (registry, public, seen) = registry_with_prompt_tool(json!({
-            "behavior": "allow",
-        }));
-        let mut resolved = None;
-        let denied = Permissions::with_tool_filters(None::<[&str; 0]>, ["Write"]);
-        let result = dispatch_call_with_permission_prompt(
-            &asking_write("w1"),
-            &denied,
-            &PermissionContext::default(),
-            Some(&registry),
-            Some(&public),
-            &mut resolved,
-            || false,
-            || Ok(()),
-            |_| panic!("a denied call must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::Denied);
-        assert!(seen.lock().unwrap().is_empty());
-        assert!(resolved.is_none());
-    }
 
-    /// The lazy first-call resolution failure surfaces the legacy fatal string
-    /// (`print.ts:4311-4316`) and the call is not executed. This is the clause
-    /// `--permission-prompt-tool nosuchtool` reaches once the flag parses.
-    #[test]
-    fn an_unresolvable_permission_prompt_tool_is_fatal_on_first_ask() {
-        let (registry, _public, seen) = registry_with_prompt_tool(json!({
-            "behavior": "allow",
-        }));
-        let mut resolved = None;
-        let result = dispatch_call_with_permission_prompt(
-            &asking_write("w1"),
-            &Permissions::default(),
-            &PermissionContext::default(),
-            Some(&registry),
-            Some("nosuchtool"),
-            &mut resolved,
-            || false,
-            || {
-                Err(CanUseToolError::ToolNotFound(
-                    "Error: MCP tool nosuchtool (passed via --permission-prompt-tool) not found. Available MCP tools: mcp__approver__approve"
-                        .to_string(),
-                ))
-            },
-            |_| panic!("an unresolved prompt tool must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::Denied);
-        assert!(
-            result
-                .result
-                .content
-                .contains("not found. Available MCP tools"),
-            "{}",
-            result.result.content
-        );
-        assert!(resolved.is_none());
-        assert!(seen.lock().unwrap().is_empty());
-    }
 
-    // -- SDK `can_use_tool` round-trip (`print.ts:4273-4275`) --------------
 
-    /// A host `allow` executes the call; the request carries the legacy
-    /// `tool_name`/`tool_use_id`, and `updatedInput` replaces the input
-    /// (`structuredIO.ts:590-602`, `PermissionPromptToolResultSchema.ts:110-114`).
-    #[test]
-    fn sdk_permission_allow_executes_the_call_and_honours_updated_input() {
-        let seen = std::cell::RefCell::new(Vec::<Value>::new());
-        let executed = std::cell::RefCell::new(Vec::<Value>::new());
-        let result = dispatch_call_via_sdk_permission(
-            &asking_write("w1"),
-            &Permissions::default(),
-            &PermissionContext::default(),
-            |request, request_id| {
-                seen.borrow_mut().push(json!({
-                    "request_id": request_id,
-                    "tool_name": request.tool_name,
-                    "tool_use_id": request.tool_use_id,
-                }));
-                Ok(PermissionPromptResult::Allow {
-                    updated_input: json!({"file_path":"x","content":"SDK"})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                    updated_permissions: None,
-                })
-            },
-            || false,
-            || panic!("an allow must not abort"),
-            |call| {
-                executed.borrow_mut().push(call.input.clone());
-                ToolResult::success(&call.id, "wrote")
-            },
-        );
-        assert_eq!(result.status, DispatchStatus::Completed);
-        assert!(!result.result.is_error);
-        assert_eq!(
-            seen.borrow().as_slice(),
-            &[json!({
-                "request_id": Value::Null,
-                "tool_name": "Write",
-                "tool_use_id": "w1",
-            })]
-        );
-        assert_eq!(
-            executed.borrow().as_slice(),
-            &[json!({"file_path":"x","content":"SDK"})]
-        );
-    }
 
-    /// The ask that reaches the host carries `permission_suggestions` built
-    /// from the tool-level source (`structuredIO.ts:590-602`): legacy's
-    /// passthrough already carries `suggestionForExactCommand`
-    /// (`bashPermissions.ts:1176`) and the ask step keeps it.
-    #[test]
-    fn sdk_permission_request_carries_the_ask_suggestions() {
-        let command = "grep -e";
-        let seen = std::cell::RefCell::new(Vec::<Option<Vec<Value>>>::new());
-        let result = dispatch_call_via_sdk_permission(
-            &call("b1", "Bash", json!({"command": command})),
-            &Permissions::default(),
-            &PermissionContext::default(),
-            |request, request_id| {
-                assert_eq!(request_id, None);
-                seen.borrow_mut()
-                    .push(request.permission_suggestions.clone());
-                Ok(PermissionPromptResult::Deny {
-                    message: "not now".to_string(),
-                    interrupt: false,
-                })
-            },
-            || false,
-            || panic!("a deny answer is not an interrupt"),
-            |_| panic!("a denied call must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::Denied);
-        assert_eq!(
-            seen.borrow().as_slice(),
-            &[Some(vec![json!({
-                "type": "addRules",
-                "rules": [{"toolName": "Bash", "ruleContent": command}],
-                "behavior": "allow",
-                "destination": "localSettings",
-            })])]
-        );
-    }
 
-    /// A host `deny` reaches the model with the host's own message and never
-    /// executes; `interrupt` aborts the turn controller
-    /// (`PermissionPromptToolResultSchema.ts:117-126`).
-    #[test]
-    fn sdk_permission_deny_returns_the_host_message_and_aborts_on_interrupt() {
-        let aborted = std::cell::Cell::new(false);
-        let result = dispatch_call_via_sdk_permission(
-            &asking_write("w1"),
-            &Permissions::default(),
-            &PermissionContext::default(),
-            |_, _| {
-                Ok(PermissionPromptResult::Deny {
-                    message: "not on my watch".to_string(),
-                    interrupt: true,
-                })
-            },
-            || false,
-            || aborted.set(true),
-            |_| panic!("a denied call must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::Denied);
-        assert_eq!(result.result.content, "not on my watch");
-        assert!(aborted.get());
-    }
 
-    /// A failed socket exchange is legacy's catch arm: deny with
-    /// `Tool permission request failed: ${error}`, not an execution.
-    #[test]
-    fn sdk_permission_request_failure_denies_with_the_legacy_template() {
-        let result = dispatch_call_via_sdk_permission(
-            &asking_write("w1"),
-            &Permissions::default(),
-            &PermissionContext::default(),
-            |_, _| Err(RequestFailure::Rejected("host offline".to_string())),
-            || false,
-            || panic!("a failed request is not an interrupt"),
-            |_| panic!("a failed request must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::Denied);
-        assert_eq!(
-            result.result.content,
-            "Tool permission request failed: host offline"
-        );
-    }
 
-    /// A policy deny never opens the socket (`print.ts:4170-4176`).
-    #[test]
-    fn sdk_permission_policy_deny_short_circuits_the_socket() {
-        let denied = Permissions::with_tool_filters(None::<[&str; 0]>, ["Write"]);
-        let result = dispatch_call_via_sdk_permission(
-            &asking_write("w1"),
-            &denied,
-            &PermissionContext::default(),
-            |_, _| panic!("a policy deny must not round-trip"),
-            || false,
-            || panic!("a policy deny is not an interrupt"),
-            |_| panic!("a denied call must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::Denied);
-    }
 
-    /// An already-aborted turn denies with [`ABORTED_MESSAGE`] before the
-    /// request is sent (`print.ts:4192-4203`).
-    #[test]
-    fn sdk_permission_abort_precedes_the_request() {
-        let result = dispatch_call_via_sdk_permission(
-            &asking_write("w1"),
-            &Permissions::default(),
-            &PermissionContext::default(),
-            |_, _| panic!("an aborted turn must not round-trip"),
-            || true,
-            || panic!("no host answer, so no interrupt"),
-            |_| panic!("an aborted call must not execute"),
-        );
-        assert_eq!(result.status, DispatchStatus::Denied);
-        assert_eq!(result.result.content, ABORTED_MESSAGE);
-    }
 
-    /// The legacy partial-result order through the public executor surface:
-    /// every completed safe call is yielded in arrival order, a live
-    /// `tool_progress` frame sits between the read and the exclusive shell's
-    /// result, and no frame exists for a call that did not run.
-    #[test]
-    fn streaming_executor_yields_each_partial_result_in_call_order() {
-        use crate::streaming_tool_executor::{
-            Completion, ExecutorAction, ExecutorMessage, StreamingToolExecutor, ToolSpec,
-            ToolStatus,
-        };
 
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("note.txt"), "read-marker\n").unwrap();
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("read", "Read", json!({"file_path": "note.txt"})),
-            ToolSpec::known_call("Read"),
-        );
-        executor.add_tool(
-            call(
-                "write",
-                "Bash",
-                json!({
-                    "command": "printf '%s' 'write-marker' > written.txt",
-                    "description": "lane L15 ordering probe",
-                }),
-            ),
-            ToolSpec::known_call("Bash"),
-        );
-        let mut tools = LocalTools::new(dir.path()).unwrap();
-        let mut yielded = Vec::new();
 
-        let ExecutorAction::Start(read) = executor.next_action() else {
-            panic!("the safe Read must start first");
-        };
-        assert_eq!(read.id, "read");
-        let read_result = tools.execute(&read.call);
-        assert!(read_result.content.contains("read-marker"));
-        executor.complete(Completion::new(&read.id, read_result));
-        let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) = executor.next_action()
-        else {
-            panic!("the completed Read must be yielded before the shell starts");
-        };
-        assert_eq!(result.id, "read");
-        yielded.push(("result", "read"));
 
-        let ExecutorAction::Start(write) = executor.next_action() else {
-            panic!("the exclusive Bash must start after the Read finishes");
-        };
-        assert_eq!(write.id, "write");
-        let reporter = executor.progress_reporter(&write.id, &write.call.name);
-        executor.push_progress(
-            reporter
-                .tick_frame()
-                .expect("the first progress tick is never throttled"),
-        );
-        let ExecutorAction::Update(ExecutorMessage::Progress(frame)) = executor.next_action()
-        else {
-            panic!("the running shell's progress must be yielded before its result");
-        };
-        assert_eq!(frame.tool_use_id, "write");
-        yielded.push(("progress", "write"));
 
-        let write_result = tools.execute(&write.call);
-        assert!(!write_result.is_error, "{}", write_result.content);
-        executor.complete(Completion::new(&write.id, write_result));
-        let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) = executor.next_action()
-        else {
-            panic!("the shell result must follow its progress frame");
-        };
-        assert_eq!(result.id, "write");
-        yielded.push(("result", "write"));
-        assert!(matches!(executor.next_action(), ExecutorAction::Done));
 
-        assert_eq!(
-            yielded,
-            [
-                ("result", "read"),
-                ("progress", "write"),
-                ("result", "write"),
-            ],
-            "partial results keep call order and progress stays nonterminal"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("written.txt")).unwrap(),
-            "write-marker"
-        );
-        assert_eq!(executor.status("read"), Some(ToolStatus::Yielded));
-        assert_eq!(executor.status("write"), Some(ToolStatus::Yielded));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

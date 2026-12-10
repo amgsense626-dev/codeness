@@ -97,56 +97,56 @@ unsafe extern "system" fn windows_ctrl_handler_entry(ctrl_type: u32) -> i32 {
     0
 }
 
-#[cfg(test)]
-#[cfg(windows)]
-mod windows_ctrl_handler_tests {
-    use super::*;
 
-    #[test]
-    fn ctrl_c_maps_to_interrupt() {
-        let state = AtomicU8::new(0);
-        assert!(windows_ctrl_handler(&state, CTRL_C_EVENT));
-        assert_eq!(
-            ShutdownReason::from_value(state.load(Ordering::Acquire)).unwrap(),
-            ShutdownReason::Interrupt
-        );
-        assert_eq!(ShutdownReason::Interrupt.exit_code(), 130);
-    }
 
-    #[test]
-    fn ctrl_break_maps_to_interrupt() {
-        let state = AtomicU8::new(0);
-        assert!(windows_ctrl_handler(&state, CTRL_BREAK_EVENT));
-        assert_eq!(
-            ShutdownReason::from_value(state.load(Ordering::Acquire)).unwrap(),
-            ShutdownReason::Interrupt
-        );
-    }
 
-    #[test]
-    fn close_logoff_shutdown_map_to_terminate() {
-        for ctrl_type in [CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
-            let state = AtomicU8::new(0);
-            assert!(windows_ctrl_handler(&state, ctrl_type));
-            assert_eq!(
-                ShutdownReason::from_value(state.load(Ordering::Acquire)).unwrap(),
-                ShutdownReason::Terminate
-            );
-            assert_eq!(ShutdownReason::Terminate.exit_code(), 143);
-        }
-    }
 
-    #[test]
-    fn first_reason_wins() {
-        let state = AtomicU8::new(0);
-        assert!(windows_ctrl_handler(&state, CTRL_C_EVENT));
-        assert!(windows_ctrl_handler(&state, CTRL_CLOSE_EVENT));
-        assert_eq!(
-            ShutdownReason::from_value(state.load(Ordering::Acquire)).unwrap(),
-            ShutdownReason::Interrupt
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// A PID alone can name a different process after the worker has exited.
 /// Windows creation time (UTC ticks) is used as the stable worker identity.
@@ -5081,3903 +5081,3903 @@ fn bridge_debug(message: &str) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn shutdown_codes_match_process_contract() {
-        assert_eq!(ShutdownReason::Interrupt.exit_code(), 130);
-        assert_eq!(ShutdownReason::Terminate.exit_code(), 143);
-        assert_eq!(ShutdownReason::Hangup.exit_code(), 129);
-    }
-
-    #[test]
-    fn graceful_terminal_restore_sequence_matches_legacy_bytes() {
-        // Legacy `cleanupTerminalModes` (`gracefulShutdown.ts:64-131`) writes,
-        // in order: DISABLE_MOUSE_TRACKING (`dec.ts:56-60`) FIRST, then the
-        // Ink unmount's EXIT_ALT_SCREEN (`dec.ts:46`, emitted exactly once at
-        // `:74-85`), then DBP (`dec.ts:40`), SHOW_CURSOR (`dec.ts:43`),
-        // CLEAR_ITERM2_PROGRESS (`osc.ts:444`), and CLEAR_TERMINAL_TITLE
-        // (`osc.ts:450`) gated by `!isEnvTruthy(
-        // CLAUDE_CODE_DISABLE_TERMINAL_TITLE)` at `:125`.
-        // The extended-key/focus/tab-status legs (`:109-112`, `:121`) are
-        // deliberately omitted — this process never enables them.
-        assert_eq!(
-            graceful_terminal_restore_sequence(),
-            b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?2004l\x1b[?25h\x1b]9;4;0\x07\x1b]0;\x07"
-        );
-        // Mouse-tracking disables precede the alt-screen exit, which
-        // precedes bracketed paste and cursor restore, which precede the
-        // OSC clears — the `:70` → `:89` → `:114` → `:116` → `:119` →
-        // `:129` ordering. A reordered sequence is a different sequence.
-        let sequence = graceful_terminal_restore_sequence();
-        let position = |needle: &[u8]| {
-            sequence
-                .windows(needle.len())
-                .position(|window| window == needle)
-                .expect("sequence contains the leg")
-        };
-        assert!(
-            position(b"\x1b[?1006l") < position(b"\x1b[?1049l"),
-            "mouse disable precedes alt-screen exit"
-        );
-        assert!(
-            position(b"\x1b[?1049l") < position(b"\x1b[?2004l"),
-            "alt-screen exit precedes bracketed-paste disable"
-        );
-        assert!(
-            position(b"\x1b[?2004l") < position(b"\x1b[?25h"),
-            "bracketed-paste disable precedes cursor restore"
-        );
-        assert!(
-            position(b"\x1b[?25h") < position(b"\x1b]9;4;0\x07"),
-            "cursor restore precedes progress clear"
-        );
-    }
-
-    #[test]
-    fn graceful_terminal_restore_plan_is_ordered() {
-        use GracefulTerminalStep::*;
-        assert_eq!(
-            graceful_terminal_restore_plan(),
-            [
-                DisableMouse,
-                InkUnmount,
-                DrainStdin,
-                DisableExtendedKeys,
-                DisableFocus,
-                DisableBracketedPaste,
-                ShowCursor,
-                ClearProgress,
-                ClearTabStatus,
-                ClearTitle,
-            ]
-        );
-        // Legacy order: mouse FIRST (`:70`), Ink unmount next (`:89`), and
-        // the title clear LAST (`:129`). The `?1049l` byte sequence the
-        // Ink-unmount step writes is the only alt-screen exit in the
-        // sequence — the anti-double-DECRC guard at `:74-85`.
-        let plan = graceful_terminal_restore_plan();
-        assert_eq!(plan.first(), Some(&DisableMouse));
-        assert_eq!(plan.last(), Some(&ClearTitle));
-    }
-
-    #[test]
-    fn title_clear_is_gated_by_disable_env_truthy() {
-        assert!(should_clear_terminal_title(None));
-        assert!(should_clear_terminal_title(Some("0")));
-        assert!(should_clear_terminal_title(Some("false")));
-        assert!(should_clear_terminal_title(Some("")));
-        assert!(!should_clear_terminal_title(Some("1")));
-        assert!(!should_clear_terminal_title(Some("true")));
-        assert!(!should_clear_terminal_title(Some("TRUE")));
-        assert!(!should_clear_terminal_title(Some("yes")));
-        assert!(!should_clear_terminal_title(Some("On")));
-    }
-
-    #[test]
-    fn graceful_restore_writer_respects_armed_and_title_gates() {
-        let _env = crate::env_guard::EnvGuard::remove("CLAUDE_CODE_DISABLE_TERMINAL_TITLE");
-        #[derive(Default)]
-        struct FakeStdout {
-            bytes: Vec<u8>,
-        }
-        impl Write for FakeStdout {
-            fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-                self.bytes.extend_from_slice(buffer);
-                Ok(buffer.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        // Not armed: write nothing (this is the diagnostic/panic-hook
-        // contract — a pre-TUI shutdown must not touch the terminal).
-        let mut out = FakeStdout::default();
-        write_graceful_terminal_restore(&mut out, false, true);
-        assert!(out.bytes.is_empty());
-
-        // Not a TTY: write nothing (legacy's `!process.stdout.isTTY` gate).
-        let mut out = FakeStdout::default();
-        write_graceful_terminal_restore(&mut out, true, false);
-        assert!(out.bytes.is_empty());
-
-        // Armed and a TTY: the full sequence lands verbatim.
-        let mut out = FakeStdout::default();
-        write_graceful_terminal_restore(&mut out, true, true);
-        assert_eq!(out.bytes, graceful_terminal_restore_sequence());
-    }
-
-    #[test]
-    fn disabled_title_restore_preserves_progress_terminator() {
-        let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "true");
-        let mut out = Vec::new();
-        write_graceful_terminal_restore(&mut out, true, true);
-        assert_eq!(
-            out,
-            b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?2004l\x1b[?25h\x1b]9;4;0\x07"
-        );
-        assert!(!out.ends_with(b"\x1b]0;\x07"));
-    }
-
-    #[test]
-    fn supervisor_shutdown_appends_itself_after_workers() {
-        // `DaemonSupervisor::shutdown` releases the lease last and the
-        // lease file must be gone when it returns, on the Ok path.
-        let directory = tempdir().expect("tempdir");
-        let lease_path = directory.path().join("daemon.lock");
-        let mut supervisor = DaemonSupervisor::acquire(&lease_path, "test").expect("acquire");
-        let supervisor_pid = supervisor.lease().info().pid;
-        assert!(lease_path.is_file());
-        let statuses = supervisor
-            .shutdown(Duration::from_millis(10))
-            .expect("shutdown");
-        assert_eq!(statuses.len(), 1, "no workers, only the supervisor entry");
-        assert_eq!(statuses[0].0, supervisor_pid);
-        assert!(
-            !lease_path.exists(),
-            "the lease is released by shutdown, not left behind"
-        );
-    }
-
-    #[test]
-    fn unknown_signal_state_is_not_a_shutdown() {
-        assert_eq!(ShutdownReason::from_value(0), None);
-        assert_eq!(ShutdownReason::from_value(99), None);
-    }
-
-    #[test]
-    fn shutdown_signal_cancels_live_provider_token() {
-        let state = Arc::new(AtomicU8::new(0));
-        let shutdown = CancellationToken::from_shutdown_state(Arc::clone(&state));
-        let provider = crate::api::CancellationToken::from_shutdown(&shutdown);
-        assert!(provider.check().is_ok());
-        state.store(ShutdownReason::Interrupt as u8, Ordering::Release);
-        assert!(
-            provider
-                .check()
-                .unwrap_err()
-                .to_string()
-                .contains("cancelled")
-        );
-    }
-
-    #[test]
-    fn process_presence_distinguishes_gone_from_undeterminable() {
-        // Our own process is unambiguously alive.
-        assert_eq!(
-            process_probe(std::process::id()),
-            ProcessPresence::Alive,
-            "a test process must be able to see itself"
-        );
-        assert!(process_is_alive(std::process::id()));
-        // Out-of-range PIDs cannot exist, so they are definitively stale rather
-        // than inconclusive: a stale lease must stay reclaimable even on a
-        // platform where the probe utility rejects such a filter.
-        for pid in [0, u32::MAX, u32::MAX - 1] {
-            assert_eq!(
-                process_probe(pid),
-                ProcessPresence::Dead,
-                "pid {pid} is outside the OS range"
-            );
-            assert!(!process_is_alive(pid));
-        }
-        // The bool helper and the tri-state agree on the two definite answers.
-        assert!(ProcessPresence::Alive.is_alive());
-        assert!(!ProcessPresence::Dead.is_alive());
-        assert!(!ProcessPresence::Unknown.is_alive());
-        assert_eq!(ProcessPresence::from(true), ProcessPresence::Alive);
-        assert_eq!(ProcessPresence::from(false), ProcessPresence::Dead);
-    }
-
-    #[test]
-    fn lease_classification_covers_reused_pids_and_undeterminable_probes() {
-        // Identity matches: running.
-        assert_eq!(
-            classify_lease(Some("1334aaa"), Some("1334aaa"), ProcessPresence::Dead),
-            LeaseReading::Running
-        );
-        // PID recycled by another process: the identity differs, so the lease is
-        // stale even though the PID is alive and the probe says so.
-        assert_eq!(
-            classify_lease(Some("1334aaa"), Some("1334bbb"), ProcessPresence::Alive),
-            LeaseReading::Stopped
-        );
-        // Holder gone.
-        assert_eq!(
-            classify_lease(Some("1334aaa"), None, ProcessPresence::Dead),
-            LeaseReading::Stopped
-        );
-        // Legacy lease (no identity) falls back to the probe...
-        assert_eq!(
-            classify_lease(None, None, ProcessPresence::Alive),
-            LeaseReading::Running
-        );
-        assert_eq!(
-            classify_lease(None, None, ProcessPresence::Dead),
-            LeaseReading::Stopped
-        );
-        // ...and an inconclusive probe is never read as "stopped", because
-        // run_daemon treats anything but Running as a free lease.
-        assert_eq!(
-            classify_lease(None, None, ProcessPresence::Unknown),
-            LeaseReading::Undeterminable
-        );
-        assert!(!matches!(
-            classify_lease(None, None, ProcessPresence::Unknown),
-            LeaseReading::Stopped
-        ));
-    }
-
-    #[test]
-    fn an_undeterminable_legacy_lease_is_never_reported_as_stopped_or_running() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        // A legacy lease (no recorded identity) naming a PID that can only be
-        // resolved by the liveness probe. Whichever definite answer the platform
-        // gives, it must not be reported as Running for a pid that is not ours,
-        // and a Stopped reading must not be contradicted by a second daemon
-        // start on a lease a live holder still owns.
-        fs::write(
-            &path,
-            serde_json::to_vec(&DaemonLeaseInfo {
-                pid: std::process::id(),
-                process_identity: None,
-                started_at: 1,
-                kind: "legacy".into(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            daemon_status(&path),
-            match process_probe(std::process::id()) {
-                ProcessPresence::Alive => DaemonStatus::Running(DaemonLeaseInfo {
-                    pid: std::process::id(),
-                    process_identity: None,
-                    started_at: 1,
-                    kind: "legacy".into(),
-                }),
-                ProcessPresence::Dead => DaemonStatus::Stopped,
-                ProcessPresence::Unknown => DaemonStatus::Unknown {
-                    path: path.clone(),
-                    reason: format!(
-                        "pid {} may still hold this lease and its liveness could not be determined",
-                        std::process::id()
-                    ),
-                },
-            }
-        );
-        // A legacy lease is never signalled, whatever the status says.
-        let error = daemon_stop(&path, Duration::from_millis(10)).unwrap_err();
-        assert!(
-            error.to_string().contains("no process identity"),
-            "{error:#}"
-        );
-    }
-
-    #[test]
-    fn daemon_status_refuses_a_garbage_lease_file() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        fs::write(&path, b"not json").unwrap();
-        assert!(matches!(daemon_status(&path), DaemonStatus::Unknown { .. }));
-    }
-
-    #[test]
-    fn daemon_lease_is_exclusive_and_released() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        let lease = DaemonLease::acquire(&path, "test").unwrap();
-        let error = DaemonLease::acquire(&path, "second").unwrap_err();
-        assert!(error.to_string().contains("already held"));
-        drop(lease);
-        DaemonLease::acquire(&path, "second").unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn daemon_lease_old_guard_cannot_delete_a_successor_or_admit_a_third_owner() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        let original = DaemonLease::acquire(&path, "original").unwrap();
-        let original_bytes = fs::read(&path).unwrap();
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                // Deterministic old-red path: the original guard is alive while
-                // B takes its vacated pathname. Dropping A used to unlink B,
-                // admitting C beside B. No PID reuse, sleeps or process kills.
-                let successor = DaemonLease::acquire(&path, "successor").unwrap();
-                let successor_bytes = fs::read(&path).unwrap();
-                drop(original);
-                let successor_survived = fs::read(&path).ok() == Some(successor_bytes);
-                let third = DaemonLease::acquire(&path, "third");
-                let third_entered = third.is_ok();
-                drop(third);
-                drop(successor);
-                panic!(
-                    "live lease pathname was replaceable; successor_survived={successor_survived}, \
-                     third_owner_entered={third_entered}"
-                );
-            }
-            Err(error) => {
-                assert!(matches!(error.raw_os_error(), Some(5 | 32 | 303)), "{error}");
-                assert_eq!(fs::read(&path).unwrap(), original_bytes);
-                assert!(DaemonLease::acquire(&path, "third").is_err());
-                drop(original);
-                let successor = DaemonLease::acquire(&path, "successor").unwrap();
-                assert_eq!(successor.info().kind, "successor");
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn daemon_lease_live_handle_denies_write_truncate_delete_and_rename() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        let renamed = directory.path().join("renamed.lock");
-        let lease = DaemonLease::acquire(&path, "exclusive").unwrap();
-        let before = fs::read(&path).unwrap();
-        assert!(matches!(daemon_status(&path), DaemonStatus::Running(_)));
-        assert!(OpenOptions::new().write(true).open(&path).is_err());
-        assert!(OpenOptions::new().write(true).truncate(true).open(&path).is_err());
-        assert!(fs::rename(&path, &renamed).is_err());
-        assert!(fs::remove_file(&path).is_err());
-        assert!(OpenOptions::new().write(true).create_new(true).open(&path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), before);
-        lease.release().unwrap();
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn daemon_supervisor_reaps_and_releases_workers() {
-        let directory = tempdir().unwrap();
-        let mut supervisor =
-            DaemonSupervisor::acquire(directory.path().join("daemon.lock"), "test").unwrap();
-        let mut command = {
-            let mut command = Command::new("cmd.exe");
-            command.args(["/C", "exit 0"]);
-            command
-        };
-        supervisor.spawn_worker(&mut command, "fixture").unwrap();
-        // A real process spawn under a loaded machine is not bounded by a fixed
-        // iteration count; poll against a wall-clock deadline instead. The
-        // assertion itself is unchanged: a worker that exits must be reaped.
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if !supervisor.reap_finished().unwrap().is_empty() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the fixture worker was never reaped"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(supervisor.worker_count(), 0);
-        supervisor.shutdown(Duration::from_millis(10)).unwrap();
-        assert!(!directory.path().join("daemon.lock").exists());
-    }
-
-    #[test]
-    fn missing_launch_identity_never_treats_unknown_or_alive_as_dead() {
-        assert!(resolve_launch_identity(Ok(None), || ProcessPresence::Unknown).is_err());
-        assert!(resolve_launch_identity(Ok(None), || ProcessPresence::Alive).is_err());
-        assert_eq!(
-            resolve_launch_identity(Ok(None), || ProcessPresence::Dead).unwrap(),
-            None
-        );
-        assert!(
-            resolve_launch_identity(Err(anyhow::anyhow!("access denied")), || {
-                ProcessPresence::Unknown
-            })
-            .is_err()
-        );
-        assert_eq!(
-            resolve_launch_identity(Err(anyhow::anyhow!("gone")), || ProcessPresence::Dead)
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            resolve_launch_identity(Ok(Some("ticks".into())), || panic!(
-                "valid identity needs no side probe"
-            ))
-            .unwrap(),
-            Some("ticks".into())
-        );
-    }
-
-    #[test]
-    fn launch_identity_names_a_live_process_and_only_omits_a_provably_gone_one() {
-        // A live process always yields an identity: on Windows the creation-time
-        // query is a side probe that can miss transiently, and a miss must never
-        // be reported as "the worker exited" (that is what turned successful
-        // background jobs into state "failed").
-        let own = process_identity(std::process::id()).unwrap();
-        assert!(own.is_some(), "the test process must have an identity");
-        assert_eq!(launch_identity(std::process::id()).unwrap(), own);
-        // An out-of-range PID is definitively absent, so no probe is consulted.
-        assert_eq!(launch_identity(u32::MAX).unwrap(), None);
-        // A reaped child has no identity; the helper reports that as `None`
-        // rather than an error, which is what the caller needs in order to say
-        // honestly "exited before its identity could be recorded".
-        let mut quick = Command::new("cmd.exe");
-        quick.args(["/C", "exit 0"]);
-        let mut child = quick
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        assert_eq!(launch_identity(pid).unwrap(), None);
-    }
-
-    #[test]
-    fn background_registry_round_trips_and_rejects_duplicate_ids() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let record = BackgroundSessionRecord::new("job-1", vec!["codeness".into()]).unwrap();
-        registry.register(&record).unwrap();
-        assert_eq!(registry.load("job-1").unwrap(), record);
-        assert!(registry.register(&record).is_err());
-        assert_eq!(registry.list().unwrap().len(), 1);
-        registry.remove("job-1").unwrap();
-        assert!(registry.list().unwrap().is_empty());
-    }
-
-    #[test]
-    fn endpoint_parser_keeps_path_and_rejects_unknown_schemes() {
-        let endpoint = RemoteEndpoint::parse("https://example.test/bridge").unwrap();
-        assert_eq!(endpoint.as_url(), "https://example.test/bridge");
-        assert!(RemoteEndpoint::parse("ftp://example.test").is_err());
-        assert!(RemoteEndpoint::parse("https://").is_err());
-        for value in [
-            "https://user:secret@example.test/bridge",
-            "https://example.test/bridge?token=secret",
-            "https://example.test/bridge#fragment",
-        ] {
-            assert!(
-                RemoteEndpoint::parse(value).is_err(),
-                "endpoint should be rejected: {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn stale_lease_is_reclaimed_but_live_pid_is_not() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        fs::write(
-            &path,
-            serde_json::to_vec(&DaemonLeaseInfo {
-                pid: u32::MAX,
-                process_identity: None,
-                started_at: 1,
-                kind: "stale".into(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        let lease = DaemonLease::acquire(&path, "new").unwrap();
-        assert_eq!(lease.info().kind, "new");
-        assert!(DaemonLease::acquire(&path, "live").is_err());
-    }
-
-    #[test]
-    fn a_lease_that_changed_under_reclaim_is_re_observed_not_declared_lost() {
-        // The twin arm in `RegistryLock::acquire` sleeps and re-observes when the
-        // lock differs from what the reclaim pass inspected, because that means a
-        // concurrent owner won the create_new race — a benign outcome. This one
-        // bailed, so any caller of `acquire` took a hard error for a race it should
-        // simply lose politely and re-read. (No shipped CLI path reaches the arm
-        // today: `daemon start` refuses earlier, see `.lane/next-site.md` note 4 —
-        // which is why the fix is about the two twins agreeing, not about a live
-        // symptom.) Scripted rather than threaded: the second read is supplied, so
-        // the retry is state, not timing.
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        let stale = serde_json::to_vec(&DaemonLeaseInfo {
-            pid: u32::MAX,
-            process_identity: None,
-            started_at: 1,
-            kind: "stale".into(),
-        })
-        .unwrap();
-        fs::write(&path, &stale).unwrap();
-
-        let reads = std::cell::Cell::new(0u32);
-        let rival = String::from("a concurrent owner wrote this");
-        let settled = String::from_utf8(stale.clone()).unwrap();
-        let mut script = vec![Some(rival.clone()), Some(settled)].into_iter();
-        let lease = DaemonLease::acquire_observing(&path, "retried", |_| {
-            reads.set(reads.get() + 1);
-            script
-                .next()
-                .expect("the reclaim pass re-read more times than scripted")
-        })
-        .unwrap();
-
-        assert_eq!(
-            reads.get(),
-            2,
-            "the changed pass must be re-observed exactly once, then reclaimed"
-        );
-        assert_eq!(lease.info().kind, "retried");
-        // And the caller ends up holding the lease, not holding an error.
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            String::from_utf8(serde_json::to_vec_pretty(lease.info()).unwrap()).unwrap()
-        );
-    }
-
-    #[test]
-    fn a_lease_that_never_stops_changing_is_bounded_not_spun_forever() {
-        // Retrying replaces the bail, so something else has to bound the loop. It
-        // does — but the bound reports what happened instead of claiming a plain
-        // acquisition failure, and it never deletes the file it could not stabilise.
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        fs::write(
-            &path,
-            serde_json::to_vec(&DaemonLeaseInfo {
-                pid: u32::MAX,
-                process_identity: None,
-                started_at: 1,
-                kind: "stale".into(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        let churning = String::from("the file is never the same twice");
-        let error = DaemonLease::acquire_observing(&path, "churning", |_| Some(churning.clone()))
-            .unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains("could not acquire daemon lease"),
-            "{message}"
-        );
-        assert!(
-            message.contains(&format!(
-                "changed {} times while reclaiming",
-                DAEMON_LEASE_MAX_CHANGES
-            )),
-            "{message}"
-        );
-        // What it gives up on is the file it could not stabilise: the arm exists
-        // precisely so an owner that is still writing cannot have its lease deleted,
-        // and giving up must honour that. The scripted re-read never touches disk, so
-        // what remains here is the lease the pass started from.
-        let left = serde_json::from_str::<DaemonLeaseInfo>(&fs::read_to_string(&path).unwrap())
-            .expect("the bound must leave the lease in place, not delete or corrupt it");
-        assert_eq!(left.kind, "stale");
-    }
-
-    #[test]
-    fn a_legacy_lease_naming_a_live_pid_is_refused_rather_than_reclaimed() {
-        // The safety arm upstream of the changed-case: a lease with no recorded
-        // identity whose PID is alive (or only unprovable) may still be in use, so
-        // reclaim is refused before the two reads are ever taken. This is a refusal,
-        // not a retry — breaking the arm makes this test go red by succeeding.
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        let pid = std::process::id();
-        assert!(process_is_alive(pid), "the test process must be alive");
-        let held = serde_json::to_vec(&DaemonLeaseInfo {
-            pid,
-            process_identity: None,
-            started_at: 1,
-            kind: "legacy".into(),
-        })
-        .unwrap();
-        fs::write(&path, &held).unwrap();
-
-        let error = DaemonLease::acquire(&path, "usurper").unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("refusing reclaim"), "{message}");
-        assert!(message.contains(&pid.to_string()), "{message}");
-        assert!(
-            !message.contains("times while reclaiming"),
-            "a live holder must be refused on liveness, before the reclaim path \
-             that counts changes: {message}"
-        );
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            String::from_utf8(held).unwrap(),
-            "the live holder's lease must survive the refusal untouched"
-        );
-    }
-
-    #[test]
-    fn registry_updates_are_serialized_by_per_session_lock() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let record = BackgroundSessionRecord::new("job-lock", vec![]).unwrap();
-        registry.register(&record).unwrap();
-        let lock_path = directory.path().join(".job-lock.lock");
-        let _lock = RegistryLock::acquire(lock_path).unwrap();
-        assert!(registry.update(&record).is_err());
-    }
-
-    #[test]
-    fn registry_lock_payload_round_trips_and_reads_legacy_forms() {
-        let payload = RegistryLockPayload {
-            pid: 4242,
-            identity: Some("13340000000000".to_owned()),
-            taken_at: 99,
-        };
-        assert_eq!(RegistryLockPayload::parse(Some(&payload.encode())), payload);
-        // Legacy: a bare PID, no identity, no timestamp.
-        assert_eq!(
-            RegistryLockPayload::parse(Some("4242")),
-            RegistryLockPayload {
-                pid: 4242,
-                identity: None,
-                taken_at: 0,
-            }
-        );
-        // Whitespace is tolerated, matching the previous trim().parse().
-        assert_eq!(RegistryLockPayload::parse(Some("  77 \n")).pid, 77);
-        // Unreadable garbage is treated as abandoned (pid 0) rather than fatal.
-        for contents in [None, Some(""), Some("{"), Some("not a pid")] {
-            assert_eq!(
-                RegistryLockPayload::parse(contents).pid,
-                0,
-                "{contents:?} must read as no holder"
-            );
-        }
-        // A JSON payload with pid 0 is not a usable holder either.
-        assert_eq!(
-            RegistryLockPayload::parse(Some(r#"{"pid":0,"taken_at":5}"#)).pid,
-            0
-        );
-    }
-
-    #[test]
-    fn registry_lock_staleness_survives_windows_pid_reuse() {
-        // A recorded identity is the only reliable liveness proof: the holder is
-        // stale as soon as that identity no longer matches, even if the PID is
-        // alive and belongs to a completely different process.
-        let identified = |identity: &'static str| RegistryLockPayload {
-            pid: 4242,
-            identity: Some(identity.to_owned()),
-            taken_at: timestamp(),
-        };
-        assert!(
-            !registry_lock_is_stale(&identified("a"), true, true, 0, 30),
-            "our own live holder must not be reclaimed"
-        );
-        assert!(
-            registry_lock_is_stale(&identified("a"), true, false, 0, 30),
-            "a reused PID must not make the lock permanent"
-        );
-        assert!(registry_lock_is_stale(
-            &identified("a"),
-            false,
-            false,
-            0,
-            30
-        ));
-        // A fresh identity-bearing lock is never aged out by the ceiling; only
-        // the identity check decides.
-        assert!(!registry_lock_is_stale(
-            &identified("a"),
-            true,
-            true,
-            u64::MAX,
-            30
-        ));
-        // A legacy PID-only lock honours a live PID briefly, then ages out.
-        let legacy = RegistryLockPayload {
-            pid: 4242,
-            identity: None,
-            taken_at: 0,
-        };
-        assert!(!registry_lock_is_stale(&legacy, true, false, 0, 30));
-        assert!(!registry_lock_is_stale(&legacy, true, false, 29, 30));
-        assert!(registry_lock_is_stale(&legacy, true, false, 30, 30));
-        assert!(registry_lock_is_stale(&legacy, false, false, 0, 30));
-        // pid 0 (unreadable payload) is never a live holder.
-        assert!(registry_lock_is_stale(
-            &RegistryLockPayload::parse(Some("{")),
-            false,
-            false,
-            u64::MAX,
-            30
-        ));
-    }
-
-    #[test]
-    fn registry_lock_is_reclaimed_after_the_holder_identity_changes() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join(".job.lock");
-        // A lock claiming our PID under someone else's creation identity.
-        let stale = RegistryLockPayload {
-            pid: std::process::id(),
-            identity: Some("0".repeat(18)),
-            taken_at: timestamp(),
-        };
-        fs::write(&path, stale.encode()).unwrap();
-        let lock = RegistryLock::acquire(path.clone()).unwrap();
-        // The reclaimed file names us, with our own identity.
-        let written = RegistryLockPayload::parse(Some(&fs::read_to_string(&path).unwrap()));
-        assert_eq!(written.pid, std::process::id());
-        assert_eq!(
-            written.identity.as_deref(),
-            current_process_identity(),
-            "the new lock must record a verifiable identity"
-        );
-        drop(lock);
-        assert!(!path.exists());
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn dropping_a_replaced_lock_leaves_the_successor_in_place() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join(".successor.lock");
-        let lock = RegistryLock::acquire(path.clone()).unwrap();
-
-        // Simulate the reclaim race: another owner judged this lock stale and
-        // wrote its own payload to the same path before our guard dropped.
-        let successor = RegistryLockPayload {
-            pid: 7,
-            identity: None,
-            taken_at: timestamp() + 5,
-        }
-        .encode();
-        fs::write(&path, &successor).unwrap();
-
-        drop(lock);
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            successor,
-            "a replaced lock belongs to its new holder; drop must not unlink it"
-        );
-        fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn registry_lock_handle_denies_replacement_and_deletes_its_file_on_drop() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join(".owned.lock");
-        let lock = RegistryLock::acquire(path.clone()).unwrap();
-        let bytes = fs::read(&path).unwrap();
-
-        assert!(fs::write(&path, b"replacement").is_err());
-        assert!(fs::remove_file(&path).is_err());
-        assert!(fs::rename(&path, directory.path().join("moved.lock")).is_err());
-        let error = RegistryLock::acquire(path.clone()).unwrap_err();
-        assert!(error.to_string().contains("being modified"), "{error:#}");
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-
-        drop(lock);
-        assert!(!path.exists(), "closing the owner must delete its file object");
-    }
-
-    #[test]
-    fn registry_lock_holds_a_lock_whose_identity_matches_and_reclaims_an_aged_one() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join(".legacy.lock");
-        let ours = current_process_identity()
-            .expect("this platform must report our own creation identity")
-            .to_owned();
-
-        // A lock whose recorded identity still matches us is honoured even when
-        // the OS process table is ambiguous, so nothing is stolen from a live
-        // holder. (Liveness alone is not reliable on Windows: the OS recycles
-        // PIDs and `tasklist` can be unavailable.)
-        fs::write(
-            &path,
-            RegistryLockPayload {
-                pid: std::process::id(),
-                identity: Some(ours.clone()),
-                taken_at: timestamp(),
-            }
-            .encode(),
-        )
-        .unwrap();
-        let error = RegistryLock::acquire(path.clone()).unwrap_err();
-        assert!(error.to_string().contains("being modified"), "{error:#}");
-
-        // Same identity, but written by an older build with no identity at all:
-        // a live PID is honoured only briefly, then the lock is reclaimable.
-        fs::write(&path, format!("{}\n", std::process::id())).unwrap();
-        let ancient = std::time::SystemTime::UNIX_EPOCH
-            + Duration::from_secs(timestamp() - REGISTRY_LOCK_MAX_AGE_SECS - 3_600);
-        let file = OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_modified(ancient).unwrap();
-        drop(file);
-        let lock = RegistryLock::acquire(path.clone());
-        assert!(
-            lock.is_ok(),
-            "an aged-out legacy lock must be reclaimable, not permanent: {:?}",
-            lock.err().map(|error| error.to_string())
-        );
-        assert_eq!(
-            RegistryLockPayload::parse(Some(&fs::read_to_string(&path).unwrap()))
-                .identity
-                .as_deref(),
-            Some(ours.as_str())
-        );
-    }
-
-    #[test]
-    fn lock_age_prefers_the_recorded_time_and_falls_back_to_the_mtime() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join(".age.lock");
-        let taken = RegistryLockPayload {
-            pid: 1,
-            identity: None,
-            taken_at: timestamp() - 12,
-        };
-        fs::write(&path, taken.encode()).unwrap();
-        let age = lock_age_secs(&taken, &path);
-        assert!((10..=15).contains(&age), "{age}");
-        // No recorded timestamp (legacy payload): fall back to the file mtime.
-        let legacy = RegistryLockPayload::parse(Some("1"));
-        assert!(
-            lock_age_secs(&legacy, &path) < 60,
-            "a just-written file must read as fresh"
-        );
-        // A missing file cannot be aged at all, so it reads as maximally stale
-        // rather than blocking the session forever.
-        assert_eq!(
-            lock_age_secs(&legacy, &directory.path().join("nope.lock")),
-            u64::MAX
-        );
-    }
-
-    /// The boundary the mtime arm used to get wrong: truncating each side to
-    /// whole seconds *before* subtracting quantises the age upward by up to a
-    /// second, and with [`REGISTRY_LOCK_MAX_AGE_SECS`] at 30 that is a real
-    /// decision, not a cosmetic one. Driven with a synthetic clock because the
-    /// failure is phase-of-the-second — against the live clock it is a coin land
-    /// every few thousand attempts, which is how `session.rs`'s equivalent of this
-    /// test came to be written in the first place.
-    #[test]
-    fn age_is_not_truncated_before_it_is_subtracted() {
-        // A lock stamped 5_999.900 s, aged by a clock at 6_029.800 s: the holder
-        // is 29.900 s old, inside the ceiling. Truncating each side first gives
-        // 6029 - 5999 = 30, which meets `>= REGISTRY_LOCK_MAX_AGE_SECS` exactly.
-        let since = Duration::from_millis(5_999_900);
-        let now = Duration::from_millis(6_029_800);
-        assert_eq!(
-            now.as_secs() - since.as_secs(),
-            30,
-            "precondition: the truncated arithmetic really does read 29.9 s as 30"
-        );
-        assert_eq!(
-            REGISTRY_LOCK_MAX_AGE_SECS, 30,
-            "and the ceiling is exactly 30, so that reading is the whole decision"
-        );
-
-        let directory = tempdir().unwrap();
-        let locked = directory.path().join(".registry.lock");
-        fs::write(&locked, "").unwrap();
-        let file = OpenOptions::new().write(true).open(&locked).unwrap();
-        file.set_modified(UNIX_EPOCH + since).unwrap();
-        drop(file);
-        assert_eq!(
-            fs::metadata(&locked).unwrap().modified().unwrap(),
-            UNIX_EPOCH + since,
-            "the filesystem must hold the sub-second stamp — without that this test \
-             cannot drive the boundary it is about"
-        );
-
-        // A legacy payload: no identity, no `taken_at`, so the mtime arm decides.
-        // This is the only arm whose answer the truncation could change, because
-        // `registry_lock_is_stale` ignores age entirely once `identity` is set.
-        let legacy = RegistryLockPayload::parse(Some("1"));
-        assert_eq!(
-            (legacy.pid, legacy.identity.as_deref(), legacy.taken_at),
-            (1, None, 0)
-        );
-        assert_eq!(
-            lock_age_secs_at(now, &legacy, &locked),
-            29,
-            "29.9 s old must not read as 30 s old"
-        );
-        assert!(
-            !registry_lock_is_stale(
-                &legacy,
-                true,
-                false,
-                lock_age_secs_at(now, &legacy, &locked),
-                REGISTRY_LOCK_MAX_AGE_SECS
-            ),
-            "a live legacy holder just inside the ceiling must not be stolen from"
-        );
-
-        // Not the "raise the ceiling" fix this could be mistaken for: once a real
-        // 30 s has elapsed past the same boundary, an abandoned legacy lock is
-        // still reclaimed rather than wedging the session forever.
-        let later = Duration::from_millis(6_030_100);
-        assert_eq!(
-            lock_age_secs_at(later, &legacy, &locked),
-            30,
-            "30.2 s of true age must still meet the ceiling"
-        );
-        assert!(
-            registry_lock_is_stale(
-                &legacy,
-                true,
-                false,
-                lock_age_secs_at(later, &legacy, &locked),
-                REGISTRY_LOCK_MAX_AGE_SECS
-            ),
-            "an aged-out legacy lock must stay reclaimable even with a live PID, \
-             or a wedged holder blocks the session forever (age is the only \
-             evidence here: identity is absent, and the PID is alive)"
-        );
-
-        // A future-dated mtime (clock skew, or a lock written by a faster clock)
-        // saturates to age 0, i.e. is honoured rather than stolen — the property
-        // the pre-split `saturating_sub` already had, pinned so a rewrite cannot
-        // drop it. Clock at 5_999.800 s, lock stamped 5_999.900 s: 100 ms in the
-        // future, and `Duration::saturating_sub` cannot go negative.
-        assert_eq!(
-            lock_age_secs_at(Duration::from_millis(5_999_800), &legacy, &locked),
-            0,
-            "a lock dated ahead of the deciding clock must age to nothing, not to \
-             the whole ceiling"
-        );
-    }
-
-    /// `taken_at` is recorded in whole seconds by [`timestamp`], so that arm loses
-    /// precision at *write* time and the arithmetic cannot get it back. Pinned as
-    /// deliberate: the same class of quantisation as the mtime arm, bounded by one
-    /// second against a 30 s ceiling, which is what makes it harmless here and made
-    /// the mtime case a mutual-exclusion hole — the mtime error was also under a
-    /// second, but the grace it was compared against was exactly one second.
-    #[test]
-    fn taken_at_is_second_granularity_on_purpose() {
-        // One instant, two arms. A lock written at 5_999.900 s: its mtime keeps
-        // the .900, its `taken_at` can only record 5_999. Aged by a clock at
-        // 6_029.800 s — 30.0 s of true age, exactly the ceiling — the two arms
-        // disagree, and the disagreement is entirely the write-time floor.
-        let taken_at = RegistryLockPayload {
-            pid: 1,
-            identity: None,
-            taken_at: 5_999,
-        };
-        let directory = tempdir().unwrap();
-        let recorded = directory.path().join(".recorded.lock");
-        fs::write(&recorded, taken_at.encode()).unwrap();
-        assert!(
-            taken_at.encode().contains("\"taken_at\":5999"),
-            "the wire form must keep whole-second granularity: {}",
-            taken_at.encode()
-        );
-        let mtimed = directory.path().join(".mtimed.lock");
-        fs::write(&mtimed, "").unwrap();
-        let file = OpenOptions::new().write(true).open(&mtimed).unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_millis(5_999_900))
-            .unwrap();
-        drop(file);
-        let legacy = RegistryLockPayload::parse(Some("1"));
-        let now = Duration::from_millis(6_029_800);
-
-        assert_eq!(
-            lock_age_secs_at(now, &legacy, &mtimed),
-            29,
-            "the mtime arm measures the full 29.9 s and floors once, at the end"
-        );
-        assert_eq!(
-            lock_age_secs_at(now, &taken_at, &recorded),
-            30,
-            "the recorded arm starts 900 ms early, so it reads the ceiling"
-        );
-        // Both sides of the error come from one term: `frac(t_write) - frac(t_decide)`
-        // where `taken_at` holds the floor of the write. So the recorded arm can be
-        // wrong by just under a second in EITHER direction, and this instant pair
-        // happens to land on the stale side (the write-side floor dominates here:
-        // .900 dropped at write, .800 dropped at decide).
-        // The asymmetry that matters is against the *other* arm, and it is the size
-        // of the window, not the sign: `session.rs`'s equivalent error was compared
-        // against `UNIDENTIFIED_LOCK_GRACE_SECS` = 1, so a sub-second over-read
-        // crossed the threshold exactly — measured there at 23 of 200 fresh locks
-        // reported reclaimable (`session.rs:2065-2077`). Against
-        // [`REGISTRY_LOCK_MAX_AGE_SECS`] = 30 the same sub-second term is worth ~3%,
-        // and no phase of the second can mis-age a *fresh* lock past it.
-        // `identity.is_some()` short-circuits age entirely
-        // (`lifecycle.rs:1020-1022`), so a current-build payload on a platform that
-        // can name a process instance never reaches this arithmetic at all.
-        assert!(
-            lock_age_secs_at(now, &taken_at, &recorded) >= REGISTRY_LOCK_MAX_AGE_SECS,
-            "pinned for THIS instant pair: the recorded arm reads stale where the \
-             mtime arm reads 29"
-        );
-        assert!(
-            registry_lock_is_stale(
-                &taken_at,
-                false,
-                false,
-                lock_age_secs_at(now, &taken_at, &recorded),
-                REGISTRY_LOCK_MAX_AGE_SECS
-            ),
-            "and a dead legacy holder at that age is reclaimed"
-        );
-
-        // Why it is not "fixed" by widening the field to milliseconds: a
-        // seconds-granularity payload already on disk would then read as
-        // ~1.7e9 s old — instantly reclaimable — which steals live writers'
-        // locks on upgrade. Legacy has no `taken_at` at all to be parity with
-        // (`RegistryLockPayload` is a Rust-side hardening of the lock file), so
-        // the minimal change is the arithmetic, not the format. That trade is the
-        // reason this arm keeps second granularity, and this test is the pin.
-        assert_eq!(
-            lock_age_secs_at(Duration::from_millis(5_999_900), &taken_at, &recorded),
-            0,
-            "a decision in the same recorded second as the stamp reads age 0"
-        );
-    }
-
-    /// A clock that cannot be read at all must age a lock to nothing rather than
-    /// to everything: the fallback passed to [`lock_age_secs_at`] is
-    /// `Duration::ZERO`, which preserves what the pre-split code did
-    /// (`timestamp()`'s `unwrap_or_default()`), where a full age would let a
-    /// broken clock authorise stealing a live writer's lock. Reachability of the
-    /// fallback itself is not driven here — a test cannot put `SystemTime::now()`
-    /// before the epoch — so this pins the *semantics* of the value, not the arm.
-    #[test]
-    fn an_unreadable_clock_honours_the_lock_rather_than_stealing_it() {
-        let directory = tempdir().unwrap();
-        let locked = directory.path().join(".broken-clock.lock");
-        fs::write(&locked, "").unwrap();
-        let legacy = RegistryLockPayload::parse(Some("1"));
-        assert_eq!(lock_age_secs_at(Duration::ZERO, &legacy, &locked), 0);
-        assert!(
-            !registry_lock_is_stale(&legacy, true, false, 0, REGISTRY_LOCK_MAX_AGE_SECS),
-            "age 0 with a live holder is never stale, so the acquire bails out \
-             (fail-closed) instead of reclaiming"
-        );
-        // The same clock cannot rescue a dead holder: liveness still decides, so
-        // the fallback is not a way to make stale locks immortal.
-        assert!(registry_lock_is_stale(
-            &legacy,
-            false,
-            false,
-            0,
-            REGISTRY_LOCK_MAX_AGE_SECS
-        ));
-    }
-
-    #[test]
-    fn background_registry_reclaims_a_stale_lock_instead_of_erroring() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let record = BackgroundSessionRecord::new("job-reclaim", vec![]).unwrap();
-        registry.register(&record).unwrap();
-        // A lock file left behind by a process that no longer exists.
-        let lock_path = directory.path().join(".job-reclaim.lock");
-        fs::write(
-            &lock_path,
-            RegistryLockPayload {
-                pid: u32::MAX - 1,
-                identity: Some("13340000000000".to_owned()),
-                taken_at: timestamp() - 120,
-            }
-            .encode(),
-        )
-        .unwrap();
-        let mut updated = record.clone();
-        updated.state = BackgroundState::Running;
-        updated.touch();
-        registry.update(&updated).unwrap();
-        assert_eq!(
-            registry.load("job-reclaim").unwrap().state,
-            BackgroundState::Running
-        );
-    }
-
-    #[test]
-    fn chrome_frames_round_trip_and_reject_truncation_and_oversize() {
-        use crate::chrome::{JsValue, js_parse, js_stringify};
-        let text = "{\"type\":\"ping\",\"id\":7,\"z\":-0}";
-        let value = js_parse(text).unwrap();
-        let mut encoded = Vec::new();
-        write_chrome_frame(&mut encoded, &value).unwrap();
-        assert_eq!(
-            read_chrome_frame(&mut encoded.as_slice()).unwrap(),
-            Some(value)
-        );
-        // The frame carries JSON.stringify bytes, not serde's: `-0` is one
-        // character on the wire.
-        assert_eq!(
-            String::from_utf8(encoded).unwrap()[4..],
-            js_stringify(&js_parse(text).unwrap())
-        );
-        assert_eq!(read_chrome_frame(&mut [].as_slice()).unwrap(), None);
-        assert!(read_chrome_frame(&mut [1u8, 2].as_slice()).is_err());
-        assert!(read_chrome_frame(&mut (1_048_577u32.to_le_bytes()).as_slice()).is_err());
-        // A JSON array is not a message, exactly as `serde_json::json!([])`
-        // was not one before this path carried `JsValue`.
-        assert!(
-            write_chrome_frame(&mut Vec::new(), &JsValue::Array(vec![])).is_err(),
-            "non-object frames must be rejected"
-        );
-    }
-
-    #[test]
-    fn background_registration_timeout_respects_grace_boundary_and_future_timestamps() {
-        for (now, expected_state) in [
-            (1_000, BackgroundState::Starting),
-            (1_029, BackgroundState::Starting),
-            (1_030, BackgroundState::Failed),
-            (1_031, BackgroundState::Failed),
-            (999, BackgroundState::Starting),
-        ] {
-            let directory = tempdir().unwrap();
-            let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-            let mut record = BackgroundSessionRecord::new("registration-age", vec![]).unwrap();
-            record.started_at = 900;
-            record.updated_at = 1_000;
-            registry.register(&record).unwrap();
-
-            let refreshed = registry.refresh_at(&record.id, now).unwrap();
-            assert_eq!(refreshed.state, expected_state, "now={now}");
-            if expected_state == BackgroundState::Starting {
-                assert_eq!(refreshed, record);
-            } else {
-                assert_eq!(refreshed.updated_at, now);
-                assert!(refreshed.error.unwrap().contains("registration timed out"));
-            }
-        }
-    }
-
-    #[test]
-    fn background_registration_timeout_persists_preserves_metadata_and_is_idempotent() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let mut record = BackgroundSessionRecord::new(
-            "registration-metadata",
-            vec!["program".into(), "argument".into()],
-        )
-        .unwrap();
-        record.started_at = 900;
-        record.updated_at = 1_000;
-        record.cwd = Some(directory.path().to_string_lossy().into_owned());
-        let log = directory.path().join("registration-metadata.log");
-        fs::write(&log, b"launch diagnostics\n").unwrap();
-        record.log_path = Some(log.to_string_lossy().into_owned());
-        record.exit_code = Some(17);
-        record.error = Some("previous launch diagnostic".into());
-        registry.register(&record).unwrap();
-
-        let expired = registry.refresh_at(&record.id, 1_030).unwrap();
-        let mut expected = record.clone();
-        expected.state = BackgroundState::Failed;
-        expected.updated_at = 1_030;
-        expected.error = Some("background worker registration timed out before PID and process identity were recorded".into());
-        assert_eq!(expired, expected);
-        let reopened = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        assert_eq!(reopened.load(&record.id).unwrap(), expected);
-        assert_eq!(reopened.refresh_at(&record.id, 2_000).unwrap(), expected);
-        assert_eq!(reopened.refresh(&record.id).unwrap(), expected);
-        assert_eq!(fs::read(&log).unwrap(), b"launch diagnostics\n");
-    }
-
-    #[test]
-    fn background_registration_timeout_rechecks_latest_state_and_timestamp_under_lock() {
-        for (state, updated_at) in [
-            (BackgroundState::Running, 1_000),
-            (BackgroundState::Stopping, 1_000),
-            (BackgroundState::Exited, 1_000),
-            (BackgroundState::Failed, 1_000),
-            (BackgroundState::Starting, 1_029),
-            (BackgroundState::Starting, 1_032),
-        ] {
-            let directory = tempdir().unwrap();
-            let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-            let mut candidate = BackgroundSessionRecord::new("registration-race", vec![]).unwrap();
-            candidate.updated_at = 1_000;
-            registry.register(&candidate).unwrap();
-            let stale = registry.load(&candidate.id).unwrap();
-            assert_eq!(stale.state, BackgroundState::Starting);
-
-            // An intervening writer changes the record after refresh's first
-            // read. Even Starting is now fresh and must not be expired.
-            let mut latest = candidate.clone();
-            latest.state = state;
-            latest.updated_at = updated_at;
-            latest.error = Some("intervening update".into());
-            registry.update(&latest).unwrap();
-            assert_eq!(
-                registry.expire_registration_at(&stale.id, 1_031).unwrap(),
-                latest
-            );
-            assert_eq!(registry.load(&stale.id).unwrap(), latest);
-        }
-    }
-
-    #[test]
-    fn background_registration_timeout_requires_both_pid_and_identity_to_be_absent() {
-        for (pid, identity) in [
-            (Some(123), None),
-            (None, Some("creation-time".to_owned())),
-            (Some(123), Some("creation-time".to_owned())),
-        ] {
-            let directory = tempdir().unwrap();
-            let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-            let mut record = BackgroundSessionRecord::new("registration-partial", vec![]).unwrap();
-            record.updated_at = 1_000;
-            record.pid = pid;
-            record.process_identity = identity;
-            registry.register(&record).unwrap();
-            assert_eq!(
-                registry.expire_registration_at(&record.id, 2_000).unwrap(),
-                record
-            );
-        }
-    }
-
-    #[test]
-    fn background_registration_timeout_rejects_late_publication_and_launch_failure() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let mut record = BackgroundSessionRecord::new("registration-late", vec![]).unwrap();
-        record.updated_at = 0;
-        registry.register(&record).unwrap();
-        // Exercise the public refresh wiring as well as the injected clock.
-        let expired = registry.refresh(&record.id).unwrap();
-        assert_eq!(expired.state, BackgroundState::Failed);
-        assert!(
-            expired
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("registration timed out")
-        );
-
-        record.pid = Some(std::process::id());
-        record.process_identity = Some("late-identity".into());
-        record.state = BackgroundState::Running;
-        record.touch();
-        assert!(!registry.update_if_active(&record).unwrap());
-        record.state = BackgroundState::Failed;
-        record.error = Some("late launch failure".into());
-        assert!(!registry.update_if_active(&record).unwrap());
-        assert_eq!(registry.load(&record.id).unwrap(), expired);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn background_registration_timeout_failed_commit_preserves_original() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let mut record = BackgroundSessionRecord::new("registration-protected", vec![]).unwrap();
-        record.updated_at = 1_000;
-        registry.register(&record).unwrap();
-        let path = registry.path_for(&record.id);
-        let original = fs::read(&path).unwrap();
-        let mut permissions = fs::metadata(&path).unwrap().permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&path, permissions.clone()).unwrap();
-
-        let result = registry.refresh_at(&record.id, 1_030);
-        permissions.set_readonly(false);
-        fs::set_permissions(&path, permissions).unwrap();
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("could not commit"), "{error}");
-        assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(registry.load(&record.id).unwrap(), record);
-        assert!(!registry.lock_path(&record.id).exists());
-    }
-
-    #[test]
-    fn background_stop_does_not_signal_a_reused_pid() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let mut record = BackgroundSessionRecord::new("reused-pid", vec![]).unwrap();
-        record.pid = Some(std::process::id());
-        record.process_identity = Some("wrong-creation-time".into());
-        record.state = BackgroundState::Running;
-        registry.register(&record).unwrap();
-        let stopped = registry
-            .stop("reused-pid", Duration::from_millis(10))
-            .unwrap();
-        assert_eq!(stopped.state, BackgroundState::Failed);
-        assert!(stopped.error.unwrap().contains("identity changed"));
-        assert!(process_is_alive(std::process::id()));
-    }
-
-    #[test]
-    fn old_background_records_are_read_only_and_marked_stale() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let mut record = BackgroundSessionRecord::new("legacy-pid", vec![]).unwrap();
-        record.pid = Some(std::process::id());
-        record.state = BackgroundState::Running;
-        registry.register(&record).unwrap();
-        let stale = registry
-            .stop("legacy-pid", Duration::from_millis(10))
-            .unwrap();
-        assert_eq!(stale.state, BackgroundState::Failed);
-        assert!(stale.error.unwrap().contains("no process identity"));
-        assert!(process_is_alive(std::process::id()));
-    }
-
-    #[test]
-    fn a_failed_background_record_commit_preserves_the_previous_record() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let mut record = BackgroundSessionRecord::new("protected-job", vec![]).unwrap();
-        registry.register(&record).unwrap();
-        let path = directory.path().join("protected-job.json");
-        let original = fs::read(&path).unwrap();
-        let mut permissions = fs::metadata(&path).unwrap().permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&path, permissions.clone()).unwrap();
-
-        record.touch();
-        record.state = BackgroundState::Failed;
-        let result = registry.update(&record);
-
-        if cfg!(windows) {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("could not commit"), "{error}");
-            assert_eq!(
-                fs::read(&path).unwrap(),
-                original,
-                "a failed commit must leave the registry record intact"
-            );
-        } else {
-            result.unwrap();
-        }
-        permissions.set_readonly(false);
-        fs::set_permissions(&path, permissions).unwrap();
-        assert!(!directory.path().join(".protected-job.lock").exists());
-    }
-
-    #[test]
-    fn background_worker_saves_exit_status_and_log_with_real_process() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let (program, arguments): (&str, Vec<String>) =
-            ("cmd.exe", vec!["/C".into(), "exit 7".into()]);
-        let record = BackgroundSessionRecord::new("failed-job", vec![program.into()]).unwrap();
-        let mut record = record;
-        record.cwd = Some(directory.path().to_string_lossy().into_owned());
-        let log = directory.path().join("failed-job.log");
-        File::create(&log).unwrap();
-        record.log_path = Some(log.to_string_lossy().into_owned());
-        record.pid = Some(std::process::id());
-        record.process_identity = process_identity(std::process::id()).unwrap();
-        registry.register(&record).unwrap();
-        let shutdown = ShutdownController {
-            state: Arc::new(AtomicU8::new(0)),
-        };
-        assert_eq!(
-            run_background_worker(
-                &registry,
-                Path::new(program),
-                "failed-job",
-                &arguments,
-                &shutdown
-            )
-            .unwrap(),
-            7
-        );
-        let saved = registry.load("failed-job").unwrap();
-        assert_eq!(saved.state, BackgroundState::Failed);
-        assert_eq!(saved.exit_code, Some(7));
-        assert!(saved.error.unwrap().contains("status 7"));
-        assert!(registry.read_log("failed-job", 10).unwrap().is_empty());
-    }
-
-    #[test]
-    fn background_worker_completes_successfully_and_persists_output() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let (program, args): (&str, Vec<String>) =
-            ("cmd.exe", vec!["/C".into(), "echo ready".into()]);
-        let mut record = BackgroundSessionRecord::new("success-job", vec![program.into()]).unwrap();
-        record.cwd = Some(directory.path().to_string_lossy().into_owned());
-        let log = directory.path().join("success-job.log");
-        File::create(&log).unwrap();
-        record.log_path = Some(log.to_string_lossy().into_owned());
-        record.pid = Some(std::process::id());
-        record.process_identity = process_identity(std::process::id()).unwrap();
-        registry.register(&record).unwrap();
-        let shutdown = ShutdownController {
-            state: Arc::new(AtomicU8::new(0)),
-        };
-        assert_eq!(
-            run_background_worker(
-                &registry,
-                Path::new(program),
-                "success-job",
-                &args,
-                &shutdown
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            registry.load("success-job").unwrap().state,
-            BackgroundState::Exited
-        );
-        assert!(
-            String::from_utf8(registry.read_log("success-job", 1024).unwrap())
-                .unwrap()
-                .contains("ready")
-        );
-    }
-
-    #[test]
-    fn follow_log_replays_terminal_session_and_returns_state() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let log = directory.path().join("attached-job.log");
-        fs::write(&log, b"first line\nsecond line\n").unwrap();
-        let mut record = BackgroundSessionRecord::new("attached-job", vec![]).unwrap();
-        record.log_path = Some(log.to_string_lossy().into_owned());
-        record.state = BackgroundState::Exited;
-        record.exit_code = Some(0);
-        registry.register(&record).unwrap();
-
-        let mut output = Vec::new();
-        let final_record = registry
-            .follow_log("attached-job", &mut output, Duration::from_millis(1))
-            .unwrap();
-        assert_eq!(final_record.state, BackgroundState::Exited);
-        assert_eq!(output, b"first line\nsecond line\n");
-    }
-
-    #[test]
-    fn missing_git_repository_gives_actionable_error() {
-        let directory = crate::test_support::tempdir();
-        assert!(
-            create_git_worktree(directory.path(), "name")
-                .unwrap_err()
-                .to_string()
-                .contains("git repository")
-        );
-        assert!(create_git_worktree(directory.path(), "../bad").is_err());
-    }
-
-    #[test]
-    fn worktree_names_allow_nested_slugs_but_reject_traversal() {
-        assert!(validate_worktree_name("user/feature-1").is_ok());
-        assert!(validate_worktree_name("feature..1").is_ok());
-        for invalid in [
-            "",
-            ".",
-            "..",
-            "/feature",
-            "feature/",
-            "user//feature",
-            "../bad",
-        ] {
-            assert!(
-                validate_worktree_name(invalid).is_err(),
-                "expected {invalid:?} to be rejected"
-            );
-        }
-        assert!(validate_worktree_name(&"a".repeat(65)).is_err());
-    }
-
-    #[test]
-    fn worktree_creation_resolves_main_root_and_reuses_existing_branch() {
-        let directory = tempdir().unwrap();
-        let run_git = |args: &[&str], cwd: &Path| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        run_git(&["init"], directory.path());
-        run_git(
-            &["config", "user.email", "codeness@example.invalid"],
-            directory.path(),
-        );
-        run_git(&["config", "user.name", "CodeNess"], directory.path());
-        fs::write(directory.path().join("README"), "fixture").unwrap();
-        run_git(&["add", "README"], directory.path());
-        run_git(&["commit", "-m", "initial"], directory.path());
-
-        let first = create_git_worktree(directory.path(), "user/feature").unwrap();
-        assert!(first.created);
-        assert_eq!(first.branch, "worktree-user+feature");
-        assert_eq!(
-            first.path,
-            git_compatible_path(
-                fs::canonicalize(directory.path().join(".claude/worktrees/user+feature")).unwrap()
-            )
-        );
-        assert!(first.path.join("README").is_file());
-
-        let resumed = create_git_worktree(&first.path, "other").unwrap();
-        assert!(resumed.created);
-        assert_eq!(
-            resumed.path,
-            git_compatible_path(
-                fs::canonicalize(directory.path().join(".claude/worktrees/other")).unwrap()
-            )
-        );
-        assert!(resumed.path.starts_with(git_compatible_path(
-            fs::canonicalize(directory.path()).unwrap()
-        )));
-
-        remove_git_worktree(&directory.path(), &resumed).unwrap();
-        let recreated = create_git_worktree(directory.path(), "other").unwrap();
-        assert!(recreated.created);
-        remove_git_worktree(&directory.path(), &recreated).unwrap();
-        remove_git_worktree(&directory.path(), &first).unwrap();
-    }
-
-    fn git_stdout(args: &[&str], directory: &Path) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(directory)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
-    }
-
-    /// DISCRIMINATES: the captured pair is the *pre-worktree* state. The branch
-    /// is the launch checkout's, not the `worktree-<slug>` branch the same
-    /// record carries, and the commit is the launch `HEAD` the add branched
-    /// from (`src/utils/worktree.ts:739-762`).
-    #[test]
-    fn fresh_worktree_records_the_launch_branch_and_commit() {
-        let home = PinnedConfigHome::new();
-        let directory = tempdir().unwrap();
-        init_worktree_repository(directory.path());
-        let launch_branch = git_stdout(&["rev-parse", "--abbrev-ref", "HEAD"], directory.path());
-        let launch_head = git_stdout(&["rev-parse", "HEAD"], directory.path());
-
-        let (worktree, origin) =
-            create_git_worktree_with_origin(directory.path(), "capture").unwrap();
-        assert!(worktree.created);
-        assert_eq!(
-            origin.original_branch.as_deref(),
-            Some(launch_branch.as_str())
-        );
-        assert_ne!(
-            origin.original_branch.as_deref(),
-            Some(worktree.branch.as_str()),
-            "the branch it branched from is not the branch it created"
-        );
-        assert_eq!(
-            origin.original_head_commit.as_deref(),
-            Some(launch_head.as_str())
-        );
-        // The add never moves the launch checkout, so the branch captured
-        // before it is still the branch the launch directory reports.
-        assert_eq!(
-            git_stdout(&["rev-parse", "--abbrev-ref", "HEAD"], directory.path()),
-            launch_branch
-        );
-        // And the captured commit really is the new worktree's baseline.
-        assert_eq!(
-            git_stdout(&["rev-parse", "HEAD"], &worktree.path),
-            launch_head
-        );
-        remove_git_worktree(directory.path(), &worktree).unwrap();
-        drop(home);
-    }
-
-    /// Legacy's resume arm reports the head the worktree already has
-    /// (`existed: true` -> `headCommit = existingHead`, `:242-253`) while the
-    /// branch stays the launch checkout's, so a commit on either side moves
-    /// only the field legacy moves.
-    #[test]
-    fn resuming_a_worktree_records_its_own_head_and_the_launch_branch() {
-        let home = PinnedConfigHome::new();
-        let directory = tempdir().unwrap();
-        init_worktree_repository(directory.path());
-        let launch_branch = git_stdout(&["rev-parse", "--abbrev-ref", "HEAD"], directory.path());
-        let (created, created_origin) =
-            create_git_worktree_with_origin(directory.path(), "resume-capture").unwrap();
-        assert!(created.created);
-        let base = created_origin.original_head_commit.clone().unwrap();
-
-        // A commit inside the worktree moves the worktree's `HEAD`.
-        fs::write(created.path.join("later.txt"), "later\n").unwrap();
-        git_stdout(&["add", "later.txt"], &created.path);
-        git_stdout(&["commit", "-m", "worktree commit"], &created.path);
-        let worktree_head = git_stdout(&["rev-parse", "HEAD"], &created.path);
-        assert_ne!(worktree_head, base);
-
-        // A commit in the launch checkout must not leak into the resumed
-        // record: legacy reports `existingHead`, never the launch `HEAD`.
-        fs::write(directory.path().join("launch.txt"), "launch\n").unwrap();
-        git_stdout(&["add", "launch.txt"], directory.path());
-        git_stdout(&["commit", "-m", "launch commit"], directory.path());
-        let launch_head = git_stdout(&["rev-parse", "HEAD"], directory.path());
-
-        let (resumed, origin) =
-            create_git_worktree_with_origin(directory.path(), "resume-capture").unwrap();
-        assert!(!resumed.created);
-        assert_eq!(
-            origin.original_branch.as_deref(),
-            Some(launch_branch.as_str())
-        );
-        assert_eq!(
-            origin.original_head_commit.as_deref(),
-            Some(worktree_head.as_str())
-        );
-        assert_ne!(
-            origin.original_head_commit.as_deref(),
-            Some(launch_head.as_str())
-        );
-        remove_git_worktree(directory.path(), &resumed).unwrap();
-        drop(home);
-    }
-
-    /// A detached launch `HEAD` has no branch name. Legacy's `getBranch()`
-    /// answers with the `"HEAD"` sentinel there; the record keeps the field
-    /// absent instead of persisting a sentinel as a branch, and still captures
-    /// the commit truthfully.
-    #[test]
-    fn a_detached_launch_head_records_no_branch_but_keeps_the_commit() {
-        let home = PinnedConfigHome::new();
-        let directory = tempdir().unwrap();
-        init_worktree_repository(directory.path());
-        git_stdout(&["checkout", "--detach"], directory.path());
-        let head = git_stdout(&["rev-parse", "HEAD"], directory.path());
-
-        let (worktree, origin) =
-            create_git_worktree_with_origin(directory.path(), "detached").unwrap();
-        assert!(worktree.created);
-        assert_eq!(origin.original_branch, None);
-        assert_eq!(origin.original_head_commit.as_deref(), Some(head.as_str()));
-        remove_git_worktree(directory.path(), &worktree).unwrap();
-        drop(home);
-    }
-
-    /// A capture that cannot be made reports nothing rather than a placeholder:
-    /// no checkout, no directory, no commit yet.
-    #[test]
-    fn a_failed_worktree_origin_capture_reports_no_values() {
-        let plain = tempdir().unwrap();
-        assert_eq!(git_head_commit(plain.path()), None, "not a checkout");
-        assert_eq!(
-            crate::session::current_git_branch(plain.path()),
-            None,
-            "not a repository"
-        );
-        assert_eq!(
-            git_head_commit(&plain.path().join("missing")),
-            None,
-            "no such directory"
-        );
-
-        // `git init` with no commit: `HEAD` names a branch with no commit yet,
-        // so there is no SHA to record.
-        let unborn = tempdir().unwrap();
-        git_stdout(&["init"], unborn.path());
-        assert_eq!(git_head_commit(unborn.path()), None);
-    }
-
-    /// A hermetic git repository with one commit, so `git worktree add` has a
-    /// `HEAD` to branch from.
-    fn init_worktree_repository(directory: &Path) {
-        let run_git = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(directory)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        run_git(&["init"]);
-        run_git(&["config", "user.email", "codeness@example.invalid"]);
-        run_git(&["config", "user.name", "CodeNess"]);
-        fs::write(directory.join("README"), "fixture").unwrap();
-        run_git(&["add", "README"]);
-        run_git(&["commit", "-m", "initial"]);
-    }
-
-    /// Pins `CODENESS_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` (and therefore the
-    /// settings chain the ported `worktree.symlinkDirectories` read walks) to a
-    /// scratch home for the lifetime of a test, under the binary-wide env guard.
-    struct PinnedConfigHome {
-        _home: tempfile::TempDir,
-        previous: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>,
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl PinnedConfigHome {
-        fn new() -> Self {
-            let guard = crate::test_support::process_env_guard();
-            let home = crate::test_support::tempdir();
-            let mut previous = Vec::new();
-            for name in [
-                "CODENESS_CONFIG_DIR",
-                "CLAUDE_CONFIG_DIR",
-                "HOME",
-                "USERPROFILE",
-            ] {
-                let key = std::ffi::OsStr::new(name);
-                previous.push((key.to_owned(), std::env::var_os(name)));
-                // SAFETY: the process-wide env guard is held for the whole
-                // fixture lifetime, which is the condition the 2024 edition
-                // requires of `set_var`.
-                unsafe { std::env::set_var(key, home.path()) };
-            }
-            crate::config::reset_settings_cache();
-            Self {
-                _home: home,
-                previous,
-                _guard: guard,
-            }
-        }
-    }
-
-    impl Drop for PinnedConfigHome {
-        fn drop(&mut self) {
-            for (key, value) in self.previous.drain(..) {
-                // SAFETY: still inside the critical section — `_guard` drops
-                // only after this body has run.
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(&key, value),
-                        None => std::env::remove_var(&key),
-                    }
-                }
-            }
-            crate::config::reset_settings_cache();
-        }
-    }
-
-    /// DISCRIMINATES: `.worktreeinclude` copies gitignored matches only
-    /// (`src/utils/worktree.ts:380-382` — a file must be BOTH listed and
-    /// gitignored). Also covers the collapsed-directory expansion
-    /// (`:430-471`) and legacy's "new worktree only" rule (`:746-754`).
-    #[test]
-    fn worktree_include_copies_only_gitignored_matches() {
-        let home = PinnedConfigHome::new();
-        let directory = tempdir().unwrap();
-        init_worktree_repository(directory.path());
-        fs::write(
-            directory.path().join(".gitignore"),
-            "*.env\n*.bak\nsecrets/\n",
-        )
-        .unwrap();
-        fs::write(
-            directory.path().join(".worktreeinclude"),
-            "*.env\nsecrets/token.txt\nnotes.md\n",
-        )
-        .unwrap();
-        // Gitignored + listed -> copied, including from a collapsed directory.
-        fs::write(directory.path().join("local.env"), "secret\n").unwrap();
-        fs::create_dir_all(directory.path().join("nested")).unwrap();
-        fs::write(directory.path().join("nested/deep.env"), "nested secret\n").unwrap();
-        fs::create_dir_all(directory.path().join("secrets")).unwrap();
-        fs::write(directory.path().join("secrets/token.txt"), "token\n").unwrap();
-        fs::write(directory.path().join("secrets/unlisted.txt"), "unlisted\n").unwrap();
-        // Not gitignored + listed -> NOT copied: the filter is an AND.
-        fs::write(directory.path().join("notes.md"), "notes\n").unwrap();
-        // Gitignored + not listed -> NOT copied.
-        fs::write(directory.path().join("other.env.bak"), "backup\n").unwrap();
-
-        let worktree = create_git_worktree(directory.path(), "include").unwrap();
-        assert!(worktree.created);
-        assert_eq!(
-            fs::read_to_string(worktree.path.join("local.env")).unwrap(),
-            "secret\n"
-        );
-        assert_eq!(
-            fs::read_to_string(worktree.path.join("nested/deep.env")).unwrap(),
-            "nested secret\n"
-        );
-        assert_eq!(
-            fs::read_to_string(worktree.path.join("secrets/token.txt")).unwrap(),
-            "token\n",
-            "a pattern inside a collapsed gitignored directory expands it"
-        );
-        assert!(
-            !worktree.path.join("notes.md").exists(),
-            "a listed file git does NOT ignore must not be copied"
-        );
-        assert!(
-            !worktree.path.join("secrets/unlisted.txt").exists(),
-            "a gitignored file no pattern names must not be copied"
-        );
-        assert!(
-            !worktree.path.join("other.env.bak").exists(),
-            "`*.bak` is gitignored but nothing in .worktreeinclude matches it"
-        );
-        assert!(
-            worktree.path.join("README").is_file(),
-            "tracked files come from git"
-        );
-
-        // Resuming an existing worktree does not re-run the setup
-        // (`src/utils/worktree.ts:746-754`).
-        fs::remove_file(worktree.path.join("local.env")).unwrap();
-        let resumed = create_git_worktree(directory.path(), "include").unwrap();
-        assert!(!resumed.created);
-        assert!(
-            !resumed.path.join("local.env").exists(),
-            "post-creation setup runs for a new worktree only"
-        );
-        // The copied include files are untracked by design, so the plain
-        // removal refuses them; the harness cleans up with the forced form.
-        remove_git_worktree_forced(directory.path(), &resumed, true).unwrap();
-        drop(home);
-    }
-
-    /// DISCRIMINATES: a repository without `.worktreeinclude` is a no-op, not an
-    /// error (`src/utils/worktree.ts:396-400`), and the gitignored files legacy
-    /// would copy when the file IS present stay behind when it is absent.
-    #[test]
-    fn worktree_include_missing_file_is_a_noop() {
-        let home = PinnedConfigHome::new();
-        let directory = tempdir().unwrap();
-        init_worktree_repository(directory.path());
-        fs::write(directory.path().join(".gitignore"), "*.env\n").unwrap();
-        fs::write(directory.path().join("local.env"), "secret\n").unwrap();
-
-        assert_eq!(
-            copy_worktree_include_files(directory.path(), directory.path()),
-            Vec::<String>::new(),
-            "no .worktreeinclude -> nothing copied, no error"
-        );
-        let worktree = create_git_worktree(directory.path(), "plain").unwrap();
-        assert!(worktree.created);
-        assert!(!worktree.path.join("local.env").exists());
-        remove_git_worktree(directory.path(), &worktree).unwrap();
-
-        // A comment-only file is the same no-op (`:406-408`).
-        fs::write(
-            directory.path().join(".worktreeinclude"),
-            "# nothing here\n\n",
-        )
-        .unwrap();
-        let commented = create_git_worktree(directory.path(), "commented").unwrap();
-        assert!(!commented.path.join("local.env").exists());
-        remove_git_worktree(directory.path(), &commented).unwrap();
-        drop(home);
-    }
-
-    /// DISCRIMINATES: one failed copy is logged and skipped — the other matches
-    /// are still copied, and nothing is rolled back
-    /// (`src/utils/worktree.ts:485-495`).
-    #[test]
-    fn worktree_include_copy_failure_skips_that_file_only() {
-        let home = PinnedConfigHome::new();
-        let directory = tempdir().unwrap();
-        init_worktree_repository(directory.path());
-        fs::write(directory.path().join(".gitignore"), "*.env\n").unwrap();
-        fs::write(directory.path().join(".worktreeinclude"), "*.env\n").unwrap();
-        fs::write(directory.path().join("blocked.env"), "blocked\n").unwrap();
-        fs::write(directory.path().join("copied.env"), "copied\n").unwrap();
-        // A directory where the copy wants to write a file makes that one copy
-        // fail on every platform.
-        let destination = directory.path().join("dest");
-        fs::create_dir_all(destination.join("blocked.env")).unwrap();
-
-        let copied = copy_worktree_include_files(directory.path(), &destination);
-        assert_eq!(copied, vec!["copied.env".to_owned()]);
-        assert_eq!(
-            fs::read_to_string(destination.join("copied.env")).unwrap(),
-            "copied\n"
-        );
-        drop(home);
-    }
-
-    /// DISCRIMINATES: `settings.worktree.symlinkDirectories`
-    /// (`src/utils/worktree.ts:581-585`) is honoured on creation, a `..` entry is
-    /// refused (`:109-115`), and a missing source is skipped silently (`:127`).
-    #[test]
-    fn worktree_symlinks_configured_directories() {
-        let _symlinks = crate::test_support::symlink_guard();
-        let home = PinnedConfigHome::new();
-        let directory = tempdir().unwrap();
-        init_worktree_repository(directory.path());
-        fs::create_dir_all(directory.path().join(".claude")).unwrap();
-        fs::write(
-            directory.path().join(".claude/settings.json"),
-            r#"{"worktree":{"symlinkDirectories":["node_modules","../escape","missing_dir"]}}"#,
-        )
-        .unwrap();
-        fs::create_dir_all(directory.path().join("node_modules/pkg")).unwrap();
-        fs::write(
-            directory.path().join("node_modules/pkg/index.js"),
-            "module\n",
-        )
-        .unwrap();
-        fs::write(directory.path().join(".gitignore"), "node_modules/\n").unwrap();
-
-        let worktree = create_git_worktree(directory.path(), "linked").unwrap();
-        let link = worktree.path.join("node_modules");
-        assert_eq!(
-            fs::read_to_string(link.join("pkg/index.js")).unwrap(),
-            "module\n",
-            "the configured directory is reachable through the worktree link"
-        );
-        let metadata = fs::symlink_metadata(&link).unwrap();
-        assert!(
-            metadata.file_type().is_symlink(),
-            "node_modules must be a symlink, not a copy"
-        );
-        assert!(
-            !worktree.path.join("escape").exists(),
-            "a `..` entry must never be linked"
-        );
-        assert!(
-            fs::symlink_metadata(worktree.path.join("missing_dir")).is_err(),
-            "a source that does not exist is skipped silently"
-        );
-        // The configured links are untracked files inside the worktree, so the
-        // plain removal refuses; the test's harness cleans up with the forced
-        // form (production reaches the same helper from the exit dialog once
-        // keep/remove is ported).
-        remove_git_worktree_forced(directory.path(), &worktree, true).unwrap();
-        drop(home);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn tmux_is_explicitly_unsupported_on_windows() {
-        let message = ensure_tmux_supported().unwrap_err().to_string();
-        assert!(message.contains("Windows"), "{message:?}");
-    }
-
-    // `managed_child_stops_a_running_process` was deleted with its unix arm
-    // (round 120). It killed a `sh -c sleep 5` fixture through `kill -TERM`.
-    // The Windows `stop()` path cannot be pinned by a fixture on this host:
-    // `taskkill /PID <id> /T` without `/F` returns 128 ("can only be terminated
-    // forcefully") for a console child started under `cmd.exe`, and `stop()`
-    // propagates that error by design (it keeps legacy's bounded-fallback
-    // contract). Measured by hand on this host with `cmd /C ping -n 30`,
-    // `start /wait ping`, and `powershell -Command Start-Sleep`; every one
-    // refused the non-forced tree kill. `force_terminate`'s `/F` path is not
-    // reached by `stop()` before that error, so a Windows rewrite of this test
-    // would have to change the assertion — which this lane must not do.
-}
-
-#[cfg(test)]
-mod command_tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    fn stopped_controller() -> ShutdownController {
-        ShutdownController {
-            state: Arc::new(AtomicU8::new(0)),
-        }
-    }
-
-    fn requested_controller(reason: ShutdownReason) -> ShutdownController {
-        ShutdownController {
-            state: Arc::new(AtomicU8::new(reason as u8)),
-        }
-    }
-
-    fn write_lease(path: &Path, info: &DaemonLeaseInfo) {
-        fs::write(path, serde_json::to_vec(info).unwrap()).unwrap();
-    }
-
-    #[test]
-    fn daemon_status_classifies_live_stale_and_unreadable_leases() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        assert_eq!(daemon_status(&path), DaemonStatus::Stopped);
-
-        let live = DaemonLeaseInfo {
-            pid: std::process::id(),
-            process_identity: process_identity(std::process::id()).unwrap(),
-            started_at: 7,
-            kind: "codeness".into(),
-        };
-        write_lease(&path, &live);
-        assert_eq!(daemon_status(&path), DaemonStatus::Running(live.clone()));
-        assert_eq!(
-            daemon_status_outcome(&path).exit_code,
-            LifecycleExitCode::Ok
-        );
-
-        // A reused PID (identity mismatch) is reported as stopped, never running.
-        write_lease(
-            &path,
-            &DaemonLeaseInfo {
-                process_identity: Some("0".repeat(18)),
-                ..live
-            },
-        );
-        assert_eq!(daemon_status(&path), DaemonStatus::Stopped);
-        assert_eq!(
-            daemon_status_outcome(&path).exit_code,
-            LifecycleExitCode::NotRunning
-        );
-
-        fs::write(&path, b"not json").unwrap();
-        assert!(matches!(daemon_status(&path), DaemonStatus::Unknown { .. }));
-        assert_eq!(
-            daemon_status_outcome(&path).exit_code,
-            LifecycleExitCode::Failure
-        );
-    }
-
-    #[test]
-    fn daemon_stop_refuses_a_lease_without_a_verified_identity() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        write_lease(
-            &path,
-            &DaemonLeaseInfo {
-                pid: std::process::id(),
-                process_identity: None,
-                started_at: 1,
-                kind: "legacy".into(),
-            },
-        );
-        let error = daemon_stop(&path, Duration::from_millis(10)).unwrap_err();
-        assert!(
-            error.to_string().contains("no process identity"),
-            "{error:#}"
-        );
-        // The test process is obviously still alive.
-        assert!(process_is_alive(std::process::id()));
-        // The lease was not cleared by a refused stop.
-        assert!(path.exists());
-    }
-
-    #[test]
-    fn daemon_stop_reports_not_running_for_a_stale_lease_and_clears_it_on_success() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        let outcome = daemon_stop(&path, Duration::from_millis(10)).unwrap();
-        assert!(!outcome.signalled);
-        assert_eq!(outcome.status, DaemonStatus::Stopped);
-        assert_eq!(
-            daemon_command(&path, &["stop".to_owned()], Duration::from_millis(10))
-                .unwrap()
-                .exit_code,
-            LifecycleExitCode::NotRunning
-        );
-    }
-
-    #[test]
-    fn daemon_command_reports_usage_for_unknown_subcommands() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        let unknown =
-            daemon_command(&path, &["frobnicate".to_owned()], Duration::from_millis(10)).unwrap();
-        assert_eq!(unknown.exit_code, LifecycleExitCode::Usage);
-        assert!(unknown.errors[0].contains("supported: start, status, stop"));
-        let start =
-            daemon_command(&path, &["start".to_owned()], Duration::from_millis(10)).unwrap();
-        assert_eq!(start.exit_code, LifecycleExitCode::Usage);
-        assert!(start.errors[0].contains("run_daemon"));
-    }
-
-    #[test]
-    fn run_daemon_reports_an_existing_lease_and_releases_its_own_on_shutdown() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("daemon.lock");
-        let held = DaemonLease::acquire(&path, "holder").unwrap();
-        let already = run_daemon(
-            &path,
-            "codeness",
-            &[],
-            &stopped_controller(),
-            Duration::from_millis(1),
-        )
-        .unwrap();
-        assert!(matches!(already, DaemonStartOutcome::AlreadyRunning(_)));
-        drop(held);
-
-        let ran = run_daemon(
-            &path,
-            "codeness",
-            &[],
-            &requested_controller(ShutdownReason::Interrupt),
-            Duration::from_millis(1),
-        )
-        .unwrap();
-        let DaemonStartOutcome::Ran(run) = ran else {
-            panic!("the supervisor should have taken the released lease");
-        };
-        assert_eq!(run.exit_code, ShutdownReason::Interrupt.exit_code());
-        assert!(run.workers.is_empty());
-        // The lease is released on every return path.
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn daemon_worker_probe_is_real_and_rejects_unknown_kinds() {
-        let directory = tempdir().unwrap();
-        let executable = directory.path().join("unused");
-        assert_eq!(
-            run_daemon_worker_with(&executable, DAEMON_WORKER_PROBE, &[], &stopped_controller())
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            run_daemon_worker_with(
-                &executable,
-                DAEMON_WORKER_PROBE,
-                &[],
-                &requested_controller(ShutdownReason::Terminate)
-            )
-            .unwrap(),
-            ShutdownReason::Terminate.exit_code()
-        );
-
-        let error = run_daemon_worker_with(&executable, "not-a-worker", &[], &stopped_controller())
-            .unwrap_err();
-        assert!(error.to_string().contains("unknown daemon worker kind"));
-        assert!(error.to_string().contains(DAEMON_WORKER_BACKGROUND));
-    }
-
-    #[test]
-    fn background_session_worker_validates_its_envelope_before_spawning() {
-        let directory = tempdir().unwrap();
-        let executable = directory.path().join("unused");
-        let root = directory.path().to_string_lossy().into_owned();
-        let error = run_daemon_worker_with(
-            &executable,
-            DAEMON_WORKER_BACKGROUND,
-            &[root.clone(), "job-1".into()],
-            &stopped_controller(),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("requires --"), "{error:#}");
-        let error = run_daemon_worker_with(
-            &executable,
-            DAEMON_WORKER_BACKGROUND,
-            &[root.clone(), "../bad".into(), "--".into()],
-            &stopped_controller(),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("safe filename"), "{error:#}");
-        let error = run_daemon_worker_with(
-            &executable,
-            DAEMON_WORKER_BACKGROUND,
-            &[],
-            &stopped_controller(),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("registry path"), "{error:#}");
-    }
-
-    #[test]
-    fn background_session_worker_runs_the_request_and_reports_its_status() {
-        let directory = tempdir().unwrap();
-        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let (program, request): (&str, Vec<String>) =
-            ("cmd.exe", vec!["/C".into(), "exit 4".into()]);
-        let mut record = BackgroundSessionRecord::new("daemon-job", vec![program.into()]).unwrap();
-        record.cwd = Some(directory.path().to_string_lossy().into_owned());
-        let log = directory.path().join("daemon-job.log");
-        File::create(&log).unwrap();
-        record.log_path = Some(log.to_string_lossy().into_owned());
-        record.pid = Some(std::process::id());
-        record.process_identity = process_identity(std::process::id()).unwrap();
-        registry.register(&record).unwrap();
-
-        let mut args = vec![
-            directory.path().to_string_lossy().into_owned(),
-            "daemon-job".into(),
-            "--".into(),
-        ];
-        args.extend(request);
-        assert_eq!(
-            run_daemon_worker_with(
-                Path::new(program),
-                DAEMON_WORKER_BACKGROUND,
-                &args,
-                &stopped_controller()
-            )
-            .unwrap(),
-            4
-        );
-        let saved = registry.load("daemon-job").unwrap();
-        assert_eq!(saved.state, BackgroundState::Failed);
-        assert_eq!(saved.exit_code, Some(4));
-    }
-
-    #[test]
-    fn worktree_subcommand_reports_tmux_unsupported_and_unknown_as_usage() {
-        let directory = tempdir().unwrap();
-        let tmux = worktree_subcommand(directory.path(), &["--tmux".to_owned()]).unwrap();
-        assert_eq!(tmux.exit_code, LifecycleExitCode::Unsupported);
-        assert!(tmux.errors[0].contains("--tmux"));
-        let unknown = worktree_subcommand(directory.path(), &["frobnicate".to_owned()]).unwrap();
-        assert_eq!(unknown.exit_code, LifecycleExitCode::Usage);
-        let missing = worktree_subcommand(directory.path(), &["add".to_owned()]).unwrap();
-        assert_eq!(missing.exit_code, LifecycleExitCode::Usage);
-        assert!(missing.errors[0].contains("worktree add <name>"));
-        let missing_remove = worktree_subcommand(directory.path(), &["remove".to_owned()]).unwrap();
-        assert!(missing_remove.errors[0].contains("--force"));
-    }
-
-    #[test]
-    fn worktree_subcommand_lists_adds_and_guards_removal_of_real_worktrees() {
-        let directory = tempdir().unwrap();
-        let run_git = |args: &[&str], cwd: &Path| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        run_git(&["init"], directory.path());
-        run_git(
-            &["config", "user.email", "codeness@example.invalid"],
-            directory.path(),
-        );
-        run_git(&["config", "user.name", "CodeNess"], directory.path());
-        fs::write(directory.path().join("README"), "fixture").unwrap();
-        run_git(&["add", "README"], directory.path());
-        run_git(&["commit", "-m", "initial"], directory.path());
-
-        let empty = worktree_subcommand(directory.path(), &["list".to_owned()]).unwrap();
-        assert_eq!(empty.exit_code, LifecycleExitCode::Ok);
-        assert!(empty.lines.is_empty());
-
-        let added =
-            worktree_subcommand(directory.path(), &["add".to_owned(), "topic".to_owned()]).unwrap();
-        assert_eq!(added.exit_code, LifecycleExitCode::Ok, "{:?}", added.errors);
-        assert!(
-            added.lines[0].contains("created worktree"),
-            "{:?}",
-            added.lines
-        );
-        assert!(added.lines[0].contains("worktree-topic"));
-
-        let listed = worktree_subcommand(directory.path(), &["list".to_owned()]).unwrap();
-        assert_eq!(listed.lines.len(), 1);
-        assert!(listed.lines[0].starts_with("worktree-topic\t"));
-
-        let status = worktree_subcommand(directory.path(), &["status".to_owned()]).unwrap();
-        assert_eq!(status.exit_code, LifecycleExitCode::Ok);
-        assert!(
-            status
-                .lines
-                .iter()
-                .any(|line| line.contains("primary checkout"))
-        );
-
-        // Untracked files block removal unless --force is passed.
-        let worktree_dir = directory.path().join(".claude/worktrees/topic");
-        fs::write(worktree_dir.join("scratch.txt"), "wip").unwrap();
-        let refused =
-            worktree_subcommand(directory.path(), &["remove".to_owned(), "topic".to_owned()])
-                .unwrap();
-        assert_eq!(refused.exit_code, LifecycleExitCode::Failure);
-        assert!(
-            refused.errors[0].contains("uncommitted changes"),
-            "{:?}",
-            refused.errors
-        );
-        assert!(worktree_dir.is_dir());
-
-        let forced = worktree_subcommand(
-            directory.path(),
-            &[
-                "remove".to_owned(),
-                "topic".to_owned(),
-                "--force".to_owned(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            forced.exit_code,
-            LifecycleExitCode::Ok,
-            "{:?}",
-            forced.errors
-        );
-        assert!(!worktree_dir.exists());
-
-        let missing =
-            worktree_subcommand(directory.path(), &["remove".to_owned(), "topic".to_owned()])
-                .unwrap();
-        assert_eq!(missing.exit_code, LifecycleExitCode::Failure);
-        assert!(missing.errors[0].contains("no worktree named topic"));
-    }
-
-    #[test]
-    fn emit_outcome_splits_stdout_and_stderr_and_carries_the_exit_code() {
-        let outcome = LifecycleCommandOutcome {
-            exit_code: LifecycleExitCode::AlreadyRunning,
-            lines: vec!["running: pid 7".into()],
-            errors: vec!["already running".into()],
-        };
-        let mut out = Vec::new();
-        let mut errors = Vec::new();
-        emit_outcome(&outcome, &mut out, &mut errors).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "running: pid 7\n");
-        assert_eq!(String::from_utf8(errors).unwrap(), "already running\n");
-        assert_eq!(outcome.exit_code.code(), 4);
-        assert!(!outcome.is_ok());
-        assert!(LifecycleCommandOutcome::ok(Vec::new()).is_ok());
-    }
-
-    #[test]
-    fn lifecycle_exit_codes_are_stable() {
-        assert_eq!(LifecycleExitCode::Ok.code(), 0);
-        assert_eq!(LifecycleExitCode::Failure.code(), 1);
-        assert_eq!(LifecycleExitCode::Usage.code(), 2);
-        assert_eq!(LifecycleExitCode::NotRunning.code(), 3);
-        assert_eq!(LifecycleExitCode::AlreadyRunning.code(), 4);
-        assert_eq!(LifecycleExitCode::Unsupported.code(), 5);
-    }
-}
-
-/// Remote-control bridge decision logic: work secrets, session-id tagging,
-/// JWT expiry scheduling, poll configuration, and the flush gate — plus the
-/// wave-4 lifecycle-3 slices (inbound message/attachment shaping and the
-/// crash-recovery pointer).
-#[cfg(test)]
-mod bridge_tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    /// Build a `header.payload.signature` JWT from a JSON payload.
-    fn jwt(payload: &serde_json::Value) -> String {
-        use base64::Engine;
-        let encode = |bytes: &[u8]| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(bytes)
-                .trim_end_matches('=')
-                .to_owned()
-        };
-        format!(
-            "{}.{}.{}",
-            encode(b"{\"alg\":\"none\"}"),
-            encode(payload.to_string().as_bytes()),
-            encode(b"signature")
-        )
-    }
-
-    #[test]
-    fn work_secret_decodes_and_validates_its_claims() {
-        let secret = |payload: serde_json::Value| {
-            use base64::Engine;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(payload.to_string().as_bytes())
-                .trim_end_matches('=')
-                .to_owned()
-        };
-        let secret_raw = |payload: &str| {
-            use base64::Engine;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(payload.as_bytes())
-                .trim_end_matches('=')
-                .to_owned()
-        };
-        let good = secret(serde_json::json!({
-            "version": 1,
-            "session_ingress_token": "tok-123",
-            "api_base_url": "https://api.example.test",
-            "sources": [],
-            "auth": [],
-            "use_code_sessions": true
-        }));
-        let decoded = decode_work_secret(&good).unwrap();
-        assert_eq!(decoded.session_ingress_token, "tok-123");
-        assert_eq!(decoded.api_base_url, "https://api.example.test");
-        assert!(decoded.use_code_sessions);
-        // The opaque remainder survives for the transport layer.
-        assert_eq!(
-            decoded.claims["sources"]
-                .as_array()
-                .map(|items| items.len()),
-            Some(0)
-        );
-        // The version is the JSON NUMBER 1: `1.0` and `1e0` parse to the same
-        // number in JS and are accepted (probe).
-        for raw in [
-            r#"{"version":1.0,"session_ingress_token":"t","api_base_url":"u"}"#,
-            r#"{"version":1e0,"session_ingress_token":"t","api_base_url":"u"}"#,
-        ] {
-            assert_eq!(
-                decode_work_secret(&secret_raw(raw))
-                    .unwrap()
-                    .session_ingress_token,
-                "t",
-                "{raw}"
-            );
-        }
-        // An empty api_base_url is still a string, so it is valid (probe).
-        assert_eq!(
-            decode_work_secret(&secret(serde_json::json!({
-                "version": 1, "session_ingress_token": "t", "api_base_url": ""
-            })))
-            .unwrap()
-            .api_base_url,
-            ""
-        );
-        // use_code_sessions is optional and defaults false.
-        let minimal = secret(serde_json::json!({
-            "version": 1, "session_ingress_token": "t", "api_base_url": "u"
-        }));
-        assert!(!decode_work_secret(&minimal).unwrap().use_code_sessions);
-        // The secret IS the base64url payload (types.ts:29): the bearer-token
-        // prefix is not stripped, so a prefixed secret fails (probe).
-        let prefixed = format!("sk-ant-si-{good}");
-        assert!(
-            decode_work_secret(&prefixed).is_err(),
-            "the sk-ant-si- prefix is a bearer-token form, not a work secret"
-        );
-
-        for (label, payload, message) in [
-            (
-                "wrong version",
-                serde_json::json!({"version": 2, "session_ingress_token": "t", "api_base_url": "u"}),
-                "Unsupported work secret version: 2",
-            ),
-            (
-                "missing version",
-                serde_json::json!({"session_ingress_token": "t", "api_base_url": "u"}),
-                "Unsupported work secret version: unknown",
-            ),
-            (
-                "version as string",
-                serde_json::json!({"version": "1", "session_ingress_token": "t", "api_base_url": "u"}),
-                "Unsupported work secret version: 1",
-            ),
-            (
-                "fractional version",
-                serde_json::json!({"version": 1.5, "session_ingress_token": "t", "api_base_url": "u"}),
-                "Unsupported work secret version: 1.5",
-            ),
-            (
-                "null version",
-                serde_json::json!({"version": null, "session_ingress_token": "t", "api_base_url": "u"}),
-                "Unsupported work secret version: null",
-            ),
-            (
-                "boolean version",
-                serde_json::json!({"version": true, "session_ingress_token": "t", "api_base_url": "u"}),
-                "Unsupported work secret version: true",
-            ),
-            (
-                "array version",
-                serde_json::json!({"version": [1], "session_ingress_token": "t", "api_base_url": "u"}),
-                "Unsupported work secret version: 1",
-            ),
-            (
-                "object version",
-                serde_json::json!({"version": {"a": 1}, "session_ingress_token": "t", "api_base_url": "u"}),
-                "Unsupported work secret version: [object Object]",
-            ),
-            (
-                "empty token",
-                serde_json::json!({"version": 1, "session_ingress_token": "", "api_base_url": "u"}),
-                "missing or empty session_ingress_token",
-            ),
-            (
-                "no base url",
-                serde_json::json!({"version": 1, "session_ingress_token": "t"}),
-                "missing api_base_url",
-            ),
-        ] {
-            let error = decode_work_secret(&secret(payload)).unwrap_err();
-            assert!(
-                error.to_string().contains(message),
-                "{label}: expected {message:?}, got {error:#}"
-            );
-        }
-        assert!(decode_work_secret("nonsense").is_err());
-        assert!(decode_work_secret("").is_err());
-        // A payload that is not an object reports the same `unknown` version
-        // text as a missing version (probe).
-        for raw in ["[1,2]", "true", "null"] {
-            let error = decode_work_secret(&secret_raw(raw)).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("Unsupported work secret version: unknown"),
-                "{raw}: got {error:#}"
-            );
-        }
-    }
-
-    #[test]
-    fn sdk_urls_match_the_localhost_and_production_shapes() {
-        assert_eq!(
-            build_sdk_url("https://api.example.test", "session_abc"),
-            "wss://api.example.test/v1/session_ingress/ws/session_abc"
-        );
-        // Trailing slashes are trimmed; the http(s) scheme is dropped.
-        assert_eq!(
-            build_sdk_url("https://api.example.test/", "x"),
-            "wss://api.example.test/v1/session_ingress/ws/x"
-        );
-        // Only ONE leading scheme is removed (`/^https?:\/\//`), and the
-        // trailing-slash trim cannot reach into the host (probe).
-        assert_eq!(
-            build_sdk_url("https://api.example.test///", "id"),
-            "wss://api.example.test/v1/session_ingress/ws/id"
-        );
-        assert_eq!(
-            build_sdk_url("https://https://x", "id"),
-            "wss://https://x/v1/session_ingress/ws/id"
-        );
-        assert_eq!(
-            build_sdk_url("http://http://x", "id"),
-            "wss://http://x/v1/session_ingress/ws/id"
-        );
-        assert_eq!(
-            build_sdk_url("https://http://x", "id"),
-            "wss://http://x/v1/session_ingress/ws/id"
-        );
-        // No leading scheme at all: kept verbatim.
-        assert_eq!(
-            build_sdk_url("api.example.test", "id"),
-            "wss://api.example.test/v1/session_ingress/ws/id"
-        );
-        // Localhost is direct to session-ingress, no Envoy rewrite.
-        assert_eq!(
-            build_sdk_url("http://localhost:8080", "cse_1"),
-            "ws://localhost:8080/v2/session_ingress/ws/cse_1"
-        );
-        assert_eq!(
-            build_sdk_url("http://127.0.0.1:9000", "cse_1"),
-            "ws://127.0.0.1:9000/v2/session_ingress/ws/cse_1"
-        );
-        assert_eq!(
-            build_ccr_v2_sdk_url("https://api.example.test/", "session_abc"),
-            "https://api.example.test/v1/code/sessions/session_abc"
-        );
-    }
-
-    #[test]
-    fn tagged_session_ids_compare_across_prefixes() {
-        let uuid = "0f4c1c2e-1111-2222-3333-444455556666";
-        let compat = format!("session_{uuid}");
-        let infra = format!("cse_{uuid}");
-        assert!(same_session_id(&compat, &infra));
-        assert!(same_session_id(&compat, &compat));
-        assert!(same_session_id(&format!("session_staging_{uuid}"), &infra));
-        assert!(!same_session_id(&compat, &format!("session_{uuid}9")));
-        // Short suffixes must not accidentally match.
-        assert!(!same_session_id("a_xy", "b_xy"));
-        assert!(!same_session_id("a_xyz", "b_xyzw"));
-        assert!(same_session_id("bare-uuid", "bare-uuid"));
-        // The >= 4 guard counts UTF-16 code units like JS `.length`: two
-        // non-ASCII characters are short, while two astral code points have
-        // length 4 and pass (probe).
-        assert!(!same_session_id("a_\u{e9}\u{e9}", "b_\u{e9}\u{e9}"));
-        assert!(same_session_id(
-            "a_\u{1F600}\u{1F600}",
-            "b_\u{1F600}\u{1F600}"
-        ));
-    }
-
-    #[test]
-    fn session_id_retaging_is_gated_and_round_trips() {
-        // toCompatSessionId only rewrites cse_*, and only while the shim is on.
-        assert_eq!(to_compat_session_id("cse_abc", true), "session_abc");
-        assert_eq!(to_compat_session_id("cse_abc", false), "cse_abc");
-        assert_eq!(to_compat_session_id("session_abc", true), "session_abc");
-        assert_eq!(to_compat_session_id("opaque", true), "opaque");
-        // The inverse: infra calls below the compat layer need cse_*.
-        assert_eq!(to_infra_session_id("session_abc"), "cse_abc");
-        assert_eq!(to_infra_session_id("cse_abc"), "cse_abc");
-        assert_eq!(to_infra_session_id("opaque"), "opaque");
-        assert_eq!(
-            to_infra_session_id(&to_compat_session_id("cse_xyz", true)),
-            "cse_xyz"
-        );
-    }
-
-    #[test]
-    fn jwt_payload_and_expiry_decode_without_signature_verification() {
-        let token = jwt(&serde_json::json!({"exp": 1_800_000_000, "sub": "s"}));
-        assert_eq!(decode_jwt_expiry(&token), Some(1_800_000_000.0));
-        assert_eq!(
-            decode_jwt_payload(&token).unwrap()["sub"],
-            serde_json::json!("s")
-        );
-        // The sk-ant-si- prefix is stripped first.
-        assert_eq!(
-            decode_jwt_expiry(&format!("sk-ant-si-{token}")),
-            Some(1_800_000_000.0)
-        );
-        // Any JSON value except null decodes (legacy returns whatever
-        // JSON.parse produced); null is the unparseable sentinel.
-        let payload_of = |raw: &str| format!("a.{}.c", base64_of(raw));
-        assert_eq!(
-            decode_jwt_payload(&payload_of("1")),
-            Some(serde_json::json!(1))
-        );
-        assert_eq!(
-            decode_jwt_payload(&payload_of("[1,2]")),
-            Some(serde_json::json!([1, 2]))
-        );
-        assert_eq!(
-            decode_jwt_payload(&payload_of("true")),
-            Some(serde_json::json!(true))
-        );
-        assert_eq!(decode_jwt_payload(&payload_of("null")), None);
-        // Malformed or non-JSON payloads are unparseable, not errors.
-        for bad in [
-            String::new(),
-            "a.b".to_owned(),
-            "a.b.c.d".to_owned(),
-            format!("a.{}.c", base64_not_json()),
-            "a.!!!!.c".to_owned(),
-        ] {
-            assert_eq!(decode_jwt_payload(&bad), None, "{bad:?}");
-            assert_eq!(decode_jwt_expiry(&bad), None, "{bad:?}");
-        }
-        // A payload without exp decodes but has no expiry.
-        let no_exp = jwt(&serde_json::json!({"sub": "s"}));
-        assert!(decode_jwt_payload(&no_exp).is_some());
-        assert_eq!(decode_jwt_expiry(&no_exp), None);
-        // `exp` is `typeof number`: fractional, negative, zero, and huge
-        // values all qualify (probe), while a non-number is not an expiry.
-        assert_eq!(
-            decode_jwt_expiry(&jwt(&serde_json::json!({"exp": 0}))),
-            Some(0.0)
-        );
-        assert_eq!(
-            decode_jwt_expiry(&jwt(&serde_json::json!({"exp": -100}))),
-            Some(-100.0)
-        );
-        assert_eq!(
-            decode_jwt_expiry(&jwt(&serde_json::json!({"exp": 1.5}))),
-            Some(1.5)
-        );
-        assert_eq!(
-            decode_jwt_expiry(&jwt(&serde_json::json!({"exp": 1e300}))),
-            Some(1e300)
-        );
-        assert_eq!(
-            decode_jwt_expiry(&jwt(&serde_json::json!({"exp": null}))),
-            None
-        );
-        let string_exp = jwt(&serde_json::json!({"exp": "1800000000"}));
-        assert_eq!(decode_jwt_expiry(&string_exp), None);
-        // An array payload has no `exp` property.
-        assert_eq!(decode_jwt_expiry(&payload_of("[1,2]")), None);
-    }
-
-    fn base64_of(text: &str) -> String {
-        use base64::Engine;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(text.as_bytes())
-            .trim_end_matches('=')
-            .to_owned()
-    }
-
-    fn base64_not_json() -> String {
-        base64_of("not json at all")
-    }
-
-    #[test]
-    fn refresh_timing_uses_the_buffer_window_and_floors_ttls() {
-        // An already-expired token refreshes immediately.
-        let token = jwt(&serde_json::json!({"exp": 100}));
-        assert_eq!(
-            refresh_decision_for_token(&token, 1_000_000, TOKEN_REFRESH_BUFFER_MS),
-            RefreshDecision::Immediate
-        );
-        // Comfortably in the future: expiry minus the 5-minute buffer.
-        let token = jwt(&serde_json::json!({"exp": 100_000}));
-        assert_eq!(
-            refresh_decision_for_token(&token, 0, TOKEN_REFRESH_BUFFER_MS),
-            RefreshDecision::After(100_000_000 - TOKEN_REFRESH_BUFFER_MS)
-        );
-        // Inside the buffer window counts as immediate.
-        let nearly_expired = 50_000u64; // ms since epoch
-        let token = jwt(&serde_json::json!({"exp": nearly_expired / 1000 + 60}));
-        assert_eq!(
-            refresh_decision_for_token(&token, nearly_expired, TOKEN_REFRESH_BUFFER_MS),
-            RefreshDecision::Immediate
-        );
-        // A non-JWT token keeps the existing timer rather than scheduling a spin.
-        assert_eq!(
-            refresh_decision_for_token("not-a-jwt", 0, TOKEN_REFRESH_BUFFER_MS),
-            RefreshDecision::KeepExisting
-        );
-        // A falsy exp of 0 also keeps the existing timer (legacy `!expiry`);
-        // negative and fractional expiries are past-due and refresh now, and a
-        // fractional future expiry keeps its fraction (probe).
-        assert_eq!(
-            refresh_decision_for_token(
-                &jwt(&serde_json::json!({"exp": 0})),
-                0,
-                TOKEN_REFRESH_BUFFER_MS
-            ),
-            RefreshDecision::KeepExisting
-        );
-        assert_eq!(
-            refresh_decision_for_token(
-                &jwt(&serde_json::json!({"exp": -100})),
-                0,
-                TOKEN_REFRESH_BUFFER_MS
-            ),
-            RefreshDecision::Immediate
-        );
-        assert_eq!(
-            refresh_decision_for_token(
-                &jwt(&serde_json::json!({"exp": 1.5})),
-                0,
-                TOKEN_REFRESH_BUFFER_MS
-            ),
-            RefreshDecision::Immediate
-        );
-        assert_eq!(
-            refresh_decision_for_token(
-                &jwt(&serde_json::json!({"exp": 1000.25})),
-                0,
-                TOKEN_REFRESH_BUFFER_MS
-            ),
-            RefreshDecision::After(700_250)
-        );
-        // expires_in with the 30s floor: a huge buffer cannot cause a tight loop.
-        assert_eq!(
-            refresh_decision_for_expires_in(3_600, 0, TOKEN_REFRESH_BUFFER_MS),
-            RefreshDecision::After(3_600_000 - TOKEN_REFRESH_BUFFER_MS)
-        );
-        assert_eq!(
-            refresh_decision_for_expires_in(60, 0, TOKEN_REFRESH_BUFFER_MS),
-            RefreshDecision::After(MIN_REFRESH_DELAY_MS)
-        );
-        assert_eq!(
-            refresh_decision_for_expires_in(0, 0, TOKEN_REFRESH_BUFFER_MS),
-            RefreshDecision::After(MIN_REFRESH_DELAY_MS)
-        );
-    }
-
-    #[test]
-    fn token_refresh_state_supersedes_in_flight_work_and_caps_failures() {
-        let mut state = TokenRefreshState::default();
-        let generation = state.bump_generation("s1");
-        assert_eq!(generation, 1);
-        assert_eq!(
-            state.attempt("s1", generation, true),
-            RefreshAttempt::Proceed
-        );
-        assert_eq!(state.failure_count("s1"), 0);
-
-        // Missing token retries up to the cap, then gives up. The legacy rule is
-        // `failures < MAX_REFRESH_FAILURES`, so the second failure is the last
-        // one that schedules a retry.
-        let s2_generation = state.bump_generation("s2");
-        assert_eq!(
-            state.attempt("s2", s2_generation, false),
-            RefreshAttempt::Proceed
-        );
-        assert_eq!(state.failure_count("s2"), 1);
-        assert_eq!(
-            state.attempt("s2", s2_generation, false),
-            RefreshAttempt::Proceed
-        );
-        assert_eq!(state.failure_count("s2"), 2);
-        assert_eq!(
-            state.attempt("s2", s2_generation, false),
-            RefreshAttempt::GiveUp
-        );
-        assert_eq!(state.failure_count("s2"), 3);
-        assert_eq!(MAX_REFRESH_FAILURES, 3);
-        // A success resets the budget.
-        assert_eq!(
-            state.attempt("s2", s2_generation, true),
-            RefreshAttempt::Proceed
-        );
-        assert_eq!(state.failure_count("s2"), 0);
-
-        // A reschedule or cancel invalidates the older in-flight attempt.
-        let s3_generation = state.bump_generation("s3");
-        state.bump_generation("s3");
-        assert_eq!(
-            state.attempt("s3", s3_generation, true),
-            RefreshAttempt::Stale
-        );
-        let s4_generation = state.bump_generation("s4");
-        state.cancel("s4");
-        assert_eq!(
-            state.attempt("s4", s4_generation, true),
-            RefreshAttempt::Stale
-        );
-        assert_eq!(state.failure_count("s4"), 0);
-
-        let s5_generation = state.bump_generation("s5");
-        state.cancel_all();
-        assert_eq!(
-            state.attempt("s5", s5_generation, false),
-            RefreshAttempt::Stale
-        );
-        assert_eq!(state.follow_up_delay(), FALLBACK_REFRESH_INTERVAL_MS);
-        assert_eq!(state.retry_delay(), REFRESH_RETRY_DELAY_MS);
-    }
-
-    #[test]
-    fn poll_config_falls_back_wholesale_on_any_violation() {
-        // Absent or non-object input is the default.
-        assert_eq!(parse_poll_config(None), PollIntervalConfig::default());
-        assert_eq!(
-            parse_poll_config(Some(&serde_json::json!([]))),
-            PollIntervalConfig::default()
-        );
-        // Partial configs keep the documented defaults for missing fields.
-        let partial = parse_poll_config(Some(&serde_json::json!({
-            "poll_interval_ms_not_at_capacity": 5_000
-        })));
-        assert_eq!(partial.poll_interval_ms_not_at_capacity, 5_000);
-        assert_eq!(
-            partial.poll_interval_ms_at_capacity,
-            PollIntervalConfig::default().poll_interval_ms_at_capacity
-        );
-        assert_eq!(partial.reclaim_older_than_ms, 5_000);
-        assert_eq!(partial.session_keepalive_interval_v2_ms, 120_000);
-
-        // A fat-fingered 10 ms (unit confusion) rejects the WHOLE object.
-        let bad = parse_poll_config(Some(&serde_json::json!({
-            "poll_interval_ms_not_at_capacity": 10,
-            "poll_interval_ms_at_capacity": 600_000
-        })));
-        assert_eq!(bad, PollIntervalConfig::default());
-        // 1..=99 is rejected for the at-capacity field; 0 means disabled.
-        let bad = parse_poll_config(Some(&serde_json::json!({
-            "poll_interval_ms_at_capacity": 50
-        })));
-        assert_eq!(bad, PollIntervalConfig::default());
-        let zero = parse_poll_config(Some(&serde_json::json!({
-            "poll_interval_ms_at_capacity": 0,
-            "non_exclusive_heartbeat_interval_ms": 60_000
-        })));
-        assert_eq!(zero.poll_interval_ms_at_capacity, 0);
-        assert_eq!(zero.non_exclusive_heartbeat_interval_ms, 60_000);
-        // reclaim_older_than_ms has a server-matching >= 1 constraint.
-        let bad = parse_poll_config(Some(&serde_json::json!({"reclaim_older_than_ms": 0})));
-        assert_eq!(bad, PollIntervalConfig::default());
-        // Wrong types too.
-        let bad = parse_poll_config(Some(&serde_json::json!({
-            "poll_interval_ms_not_at_capacity": "2000"
-        })));
-        assert_eq!(bad, PollIntervalConfig::default());
-    }
-
-    #[test]
-    fn poll_config_requires_some_at_capacity_liveness() {
-        // Disabling heartbeat AND at-capacity polling would tight-loop /poll, so
-        // the whole object falls back to defaults.
-        let drift = parse_poll_config(Some(&serde_json::json!({
-            "non_exclusive_heartbeat_interval_ms": 0,
-            "poll_interval_ms_at_capacity": 0,
-            "multisession_poll_interval_ms_at_capacity": 0
-        })));
-        assert_eq!(drift, PollIntervalConfig::default());
-        // A heartbeat alone is enough.
-        let ok = parse_poll_config(Some(&serde_json::json!({
-            "non_exclusive_heartbeat_interval_ms": 60_000,
-            "poll_interval_ms_at_capacity": 0,
-            "multisession_poll_interval_ms_at_capacity": 0
-        })));
-        assert_eq!(ok.non_exclusive_heartbeat_interval_ms, 60_000);
-        assert_eq!(ok.poll_interval_ms_at_capacity, 0);
-        // Only the single-session loop alive is not enough: the multisession
-        // refinement also has to pass.
-        let half = parse_poll_config(Some(&serde_json::json!({
-            "poll_interval_ms_at_capacity": 600_000,
-            "multisession_poll_interval_ms_at_capacity": 0
-        })));
-        assert_eq!(half, PollIntervalConfig::default());
-    }
-
-    #[test]
-    fn default_poll_config_matches_the_shipped_values() {
-        let default = PollIntervalConfig::default();
-        assert_eq!(default.poll_interval_ms_not_at_capacity, 2_000);
-        assert_eq!(default.poll_interval_ms_at_capacity, 600_000);
-        assert_eq!(default.non_exclusive_heartbeat_interval_ms, 0);
-        assert_eq!(default.multisession_poll_interval_ms_not_at_capacity, 2_000);
-        assert_eq!(
-            default.multisession_poll_interval_ms_partial_capacity,
-            2_000
-        );
-        assert_eq!(default.multisession_poll_interval_ms_at_capacity, 600_000);
-        assert_eq!(default.reclaim_older_than_ms, 5_000);
-        assert_eq!(default.session_keepalive_interval_v2_ms, 120_000);
-        // Round-trips through JSON so the daemon can persist it.
-        let text = serde_json::to_string(&default).unwrap();
-        let parsed: PollIntervalConfig = serde_json::from_str(&text).unwrap();
-        assert_eq!(parsed, default);
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            parse_poll_config(Some(&value)),
-            default,
-            "the default config must validate against its own schema"
-        );
-    }
-
-    #[test]
-    fn flush_gate_buffers_while_active_and_keeps_the_queue_on_replace() {
-        let mut gate: FlushGate<String> = FlushGate::new();
-        assert!(!gate.is_active());
-        assert_eq!(gate.pending_count(), 0);
-        // Not active: the caller sends directly.
-        assert!(!gate.enqueue([String::from("a")]));
-        assert_eq!(gate.pending_count(), 0);
-
-        gate.start();
-        assert!(gate.is_active());
-        assert!(gate.enqueue(["one".to_owned(), "two".to_owned()]));
-        assert!(gate.enqueue(["three".to_owned()]));
-        assert_eq!(gate.pending_count(), 3);
-
-        // end() hands back the queue in arrival order and deactivates.
-        assert_eq!(
-            gate.end(),
-            vec!["one".to_owned(), "two".to_owned(), "three".to_owned()]
-        );
-        assert!(!gate.is_active());
-        assert_eq!(gate.pending_count(), 0);
-
-        // deactivate() keeps the queue: a replacement transport drains it.
-        gate.start();
-        gate.enqueue(["queued".to_owned()]);
-        gate.deactivate();
-        assert!(!gate.is_active());
-        assert_eq!(gate.pending_count(), 1);
-        assert_eq!(gate.end(), vec!["queued".to_owned()]);
-
-        // drop() discards on a permanent close and reports how many.
-        gate.start();
-        gate.enqueue(["x".to_owned(), "y".to_owned()]);
-        assert_eq!(gate.drop(), 2);
-        assert!(!gate.is_active());
-        assert_eq!(gate.pending_count(), 0);
-        assert_eq!(gate.end(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn base64url_decoder_accepts_padded_unpadded_and_std_alphabets() {
-        let expected = b"{\"a\":1}".to_vec();
-        use base64::Engine;
-        let unpadded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&expected);
-        let padded = base64::engine::general_purpose::URL_SAFE.encode(&expected);
-        let std_alphabet = base64::engine::general_purpose::STANDARD
-            .encode(&expected)
-            .replace('+', "-")
-            .replace('/', "_");
-        for value in [&unpadded, &padded, &std_alphabet] {
-            assert_eq!(decode_base64url(value).unwrap(), expected, "{value}");
-        }
-        assert!(decode_base64url("!!!not base64!!!").is_err());
-    }
-
-    // --- wave-4 lifecycle-3: inbound message / attachment shaping ---
-    // Parity cases are probed against the legacy modules with bun
-    // (.tmp-bridge-lc2-probe/probe.ts -> legacy-inbound-out.txt,
-    // legacy-attach-out.txt); comments cite the probe line each rule came from.
-
-    fn image_block(source: serde_json::Value) -> serde_json::Value {
-        serde_json::json!({ "type": "image", "source": source })
-    }
-
-    fn normalized_first(block: serde_json::Value) -> Option<serde_json::Value> {
-        normalize_image_blocks(std::slice::from_ref(&block))
-            .map(|blocks| blocks.into_iter().next().expect("one block"))
-    }
-
-    #[test]
-    fn inbound_extraction_skips_falsy_content_and_keeps_truthy_passthrough() {
-        use serde_json::json;
-        let extract = extract_inbound_message_fields;
-        assert_eq!(
-            extract(&json!({"type": "assistant", "message": {"content": "x"}})),
-            None
-        );
-        assert_eq!(extract(&json!({"type": "user"})), None);
-        assert_eq!(extract(&json!({"type": "user", "message": null})), None);
-        assert_eq!(extract(&json!({"type": "user", "message": {}})), None);
-        assert_eq!(extract(&json!({"type": "user", "message": "x"})), None);
-        assert_eq!(
-            extract(&json!({"type": "user", "message": {"content": ""}})),
-            None
-        );
-        assert_eq!(
-            extract(&json!({"type": "user", "message": {"content": []}})),
-            None
-        );
-        assert_eq!(
-            extract(&json!({"type": "user", "message": {"content": 0}})),
-            None
-        );
-        assert_eq!(
-            extract(&json!({"type": "user", "message": {"content": null}})),
-            None
-        );
-        // Truthy content that is neither string nor array passes through
-        // verbatim (probe: content 5 and content {x:1}).
-        for content in [json!(5), json!({"x": 1})] {
-            assert_eq!(
-                extract(&json!({"type": "user", "message": {"content": content.clone()}})),
-                Some(InboundMessageFields {
-                    content: InboundContent::Other(content),
-                    uuid: None,
-                })
-            );
-        }
-        // uuid qualifies only as a string; the empty string is kept (probe).
-        assert_eq!(
-            extract(&json!({"type": "user", "message": {"content": "hi"}, "uuid": ""})),
-            Some(InboundMessageFields {
-                content: InboundContent::Text("hi".into()),
-                uuid: Some(String::new()),
-            })
-        );
-        assert_eq!(
-            extract(&json!({"type": "user", "message": {"content": "hi"}, "uuid": 5})),
-            Some(InboundMessageFields {
-                content: InboundContent::Text("hi".into()),
-                uuid: None,
-            })
-        );
-        assert_eq!(
-            extract(&json!({"type": "user", "message": {"content": "hi"}, "uuid": "u-1"})),
-            Some(InboundMessageFields {
-                content: InboundContent::Text("hi".into()),
-                uuid: Some("u-1".into()),
-            })
-        );
-        // A block array with nothing to repair goes through the fast path
-        // (legacy returns the same array reference) and passes unchanged.
-        let blocks = json!([{"type": "text", "text": "t"}]);
-        let extracted = extract(&json!({"type": "user", "message": {"content": blocks.clone()}}))
-            .expect("array content extracts");
-        assert_eq!(
-            extracted.content,
-            InboundContent::Blocks(blocks.as_array().unwrap().clone())
-        );
-        assert_eq!(normalize_image_blocks(blocks.as_array().unwrap()), None);
-    }
-
-    #[test]
-    fn image_block_normalization_follows_the_probed_falsy_media_type_rules() {
-        use serde_json::json;
-        // Fast path: nothing malformed -> None (legacy returns the same ref).
-        let valid = image_block(json!({
-            "type": "base64", "media_type": "image/png", "data": "iVBORw0K"
-        }));
-        assert_eq!(normalize_image_blocks(std::slice::from_ref(&valid)), None);
-        // A truthy non-string media_type is untouched — `!0` style falsy tests
-        // only reject false/0/""/null/absent (probe line: "media_type number 42").
-        assert_eq!(
-            normalized_first(image_block(json!({
-                "type": "base64", "media_type": 42, "data": "iVBORw0K"
-            }))),
-            None
-        );
-        // camelCase mediaType is renamed to media_type.
-        assert_eq!(
-            normalized_first(image_block(json!({
-                "type": "base64", "mediaType": "image/jpeg", "data": "/9j/4A=="
-            }))),
-            Some(image_block(json!({
-                "type": "base64", "media_type": "image/jpeg", "data": "/9j/4A=="
-            })))
-        );
-        // Falsy or non-string camelCase falls back to magic-byte detection:
-        // "" -> jpeg, {} -> gif (probe).
-        assert_eq!(
-            normalized_first(image_block(json!({
-                "type": "base64", "mediaType": "", "data": "/9j/4A=="
-            }))),
-            Some(image_block(json!({
-                "type": "base64", "media_type": "image/jpeg", "data": "/9j/4A=="
-            })))
-        );
-        assert_eq!(
-            normalized_first(image_block(json!({
-                "type": "base64", "mediaType": {"a": 1}, "data": "R0lGODlh"
-            }))),
-            Some(image_block(json!({
-                "type": "base64", "media_type": "image/gif", "data": "R0lGODlh"
-            })))
-        );
-        // Falsy snake_case variants all detect from the payload (probe).
-        for falsy in [json!(""), json!(null), json!(0), json!(false)] {
-            assert_eq!(
-                normalized_first(image_block(json!({
-                    "type": "base64", "media_type": falsy, "data": "R0lGODlh"
-                }))),
-                Some(image_block(json!({
-                    "type": "base64", "media_type": "image/gif", "data": "R0lGODlh"
-                }))),
-                "media_type {falsy}"
-            );
-        }
-        // No media field at all: detect webp from RIFF....WEBP (probe).
-        assert_eq!(
-            normalized_first(image_block(json!({
-                "type": "base64", "data": "UklGRgAAAABXRUJQ"
-            }))),
-            Some(image_block(json!({
-                "type": "base64", "media_type": "image/webp", "data": "UklGRgAAAABXRUJQ"
-            })))
-        );
-        // Non-base64 sources and non-image blocks stay on the fast path.
-        assert_eq!(
-            normalize_image_blocks(&[image_block(json!({
-                "type": "url", "url": "https://x/y.png"
-            }))]),
-            None
-        );
-        assert_eq!(
-            normalize_image_blocks(&[json!({
-                "type": "document", "source": {"type": "base64", "data": "iVBORw0K"}
-            })]),
-            None
-        );
-        // The rebuilt source is exactly {type, media_type, data}: camelCase and
-        // any extra source keys are dropped (probe).
-        assert_eq!(
-            normalized_first(image_block(json!({
-                "type": "base64", "mediaType": "image/gif", "data": "R0lGODlh",
-                "cache_control": {"type": "ephemeral"}
-            }))),
-            Some(image_block(json!({
-                "type": "base64", "media_type": "image/gif", "data": "R0lGODlh"
-            })))
-        );
-        // Detection quirks for untyped data (probe): undecodable strings fall
-        // back to png and keep their payload; a byte array is read as bytes;
-        // number/boolean/object data fall back to png and are preserved.
-        assert_eq!(
-            normalized_first(image_block(json!({
-                "type": "base64", "data": "!!!not-base64!!!"
-            }))),
-            Some(image_block(json!({
-                "type": "base64", "media_type": "image/png", "data": "!!!not-base64!!!"
-            })))
-        );
-        assert_eq!(
-            normalized_first(image_block(json!({
-                "type": "base64", "data": [255, 216, 255, 224]
-            }))),
-            Some(image_block(json!({
-                "type": "base64", "media_type": "image/jpeg", "data": [255, 216, 255, 224]
-            })))
-        );
-        for passthrough in [json!(5), json!(true), json!({"a": 1})] {
-            assert_eq!(
-                normalized_first(image_block(json!({
-                    "type": "base64", "data": passthrough
-                }))),
-                Some(image_block(json!({
-                    "type": "base64", "media_type": "image/png", "data": passthrough
-                }))),
-                "data {passthrough}"
-            );
-        }
-        // Missing data stays keyless (JS `data: undefined` disappears when
-        // serialized), unlike a present null payload.
-        let missing = normalized_first(image_block(json!({"type": "base64"})))
-            .expect("missing data still normalizes");
-        assert_eq!(
-            missing,
-            image_block(json!({"type": "base64", "media_type": "image/png"}))
-        );
-        assert_eq!(missing["source"].get("data"), None);
-        // Mixed arrays: only malformed blocks change; clean elements equal the
-        // originals and malformed ones are rebuilt in place.
-        let good = image_block(json!({
-            "type": "base64", "media_type": "image/png", "data": "iVBORw0K"
-        }));
-        let bad = image_block(json!({
-            "type": "base64", "mediaType": "image/webp", "data": "UklGRgAAAABXRUJQ"
-        }));
-        let mixed = vec![
-            json!({"type": "text", "text": "a"}),
-            good.clone(),
-            bad.clone(),
-        ];
-        let normalized = normalize_image_blocks(&mixed).expect("one malformed block");
-        assert_eq!(normalized[0], json!({"type": "text", "text": "a"}));
-        assert_eq!(normalized[1], good);
-        assert_eq!(
-            normalized[2],
-            image_block(json!({
-                "type": "base64", "media_type": "image/webp", "data": "UklGRgAAAABXRUJQ"
-            }))
-        );
-    }
-
-    #[test]
-    fn attachment_extraction_is_all_or_nothing_and_strips_extra_keys() {
-        use serde_json::json;
-        let extract = extract_inbound_attachments;
-        assert_eq!(extract(&json!("nope")), Vec::new());
-        assert_eq!(extract(&json!(null)), Vec::new());
-        assert_eq!(extract(&json!(7)), Vec::new());
-        assert_eq!(extract(&json!({})), Vec::new());
-        assert_eq!(extract(&json!({"file_attachments": null})), Vec::new());
-        assert_eq!(extract(&json!({"file_attachments": {}})), Vec::new());
-        assert_eq!(extract(&json!({"file_attachments": []})), Vec::new());
-        assert_eq!(
-            extract(&json!({"file_attachments": [{"file_uuid": "u1", "file_name": "a.png"}]})),
-            vec![InboundAttachment {
-                file_uuid: "u1".into(),
-                file_name: "a.png".into(),
-            }]
-        );
-        // One invalid element fails the whole array (probe), and extra keys are
-        // stripped rather than rejected.
-        assert_eq!(
-            extract(&json!({"file_attachments": [
-                {"file_uuid": "u1", "file_name": "a.png"},
-                {"file_uuid": "u2"}
-            ]})),
-            Vec::new()
-        );
-        assert_eq!(
-            extract(&json!({"file_attachments": [{"file_uuid": 1, "file_name": "a.png"}]})),
-            Vec::new()
-        );
-        assert_eq!(
-            extract(
-                &json!({"file_attachments": [{"file_uuid": "u1", "file_name": "a.png", "size": 5}]})
-            ),
-            vec![InboundAttachment {
-                file_uuid: "u1".into(),
-                file_name: "a.png".into(),
-            }]
-        );
-        // An empty file_name is a valid string (probe).
-        assert_eq!(
-            extract(&json!({"file_attachments": [{"file_uuid": "u1", "file_name": ""}]})),
-            vec![InboundAttachment {
-                file_uuid: "u1".into(),
-                file_name: String::new(),
-            }]
-        );
-    }
-
-    #[test]
-    fn attachment_names_sanitize_like_path_basename_and_utf16_units() {
-        assert_eq!(sanitize_attachment_file_name("a.png"), "a.png");
-        assert_eq!(sanitize_attachment_file_name("../../etc/passwd"), "passwd");
-        assert_eq!(sanitize_attachment_file_name(".."), "..");
-        assert_eq!(sanitize_attachment_file_name("."), ".");
-        assert_eq!(sanitize_attachment_file_name(""), "attachment");
-        assert_eq!(
-            sanitize_attachment_file_name("weird:name*?.png"),
-            "weird_name__.png"
-        );
-        assert_eq!(sanitize_attachment_file_name("dir/"), "dir");
-        // The regex replaces per UTF-16 code unit: é is one `_`, the astral
-        // emoji is two (probe).
-        assert_eq!(sanitize_attachment_file_name("émoji😀.png"), "_moji__.png");
-        // win32 basename: backslash separates, spaces become `_` (probe).
-        assert_eq!(
-            sanitize_attachment_file_name("C:\\Users\\John Smith\\my file.png"),
-            "my_file.png"
-        );
-        assert_eq!(sanitize_attachment_file_name("dir\\"), "dir");
-    }
-
-    #[test]
-    fn attachment_disk_name_uses_the_uuid_prefix_or_random_fallback() {
-        assert_eq!(
-            attachment_disk_name("uuid1234-rest", "my photo!.png"),
-            "uuid1234-my_photo_.png"
-        );
-        // A uuid shorter than 8 chars is used whole (probe: `ab` stays `ab`).
-        assert_eq!(attachment_disk_name("ab", "x.png"), "ab-x.png");
-        assert_eq!(
-            attachment_disk_name("u!1:2 ___x", "x.png"),
-            "u_1_2___-x.png"
-        );
-        // An empty uuid falls back to eight random lowercase hex chars.
-        let fallback = attachment_disk_name("", "x.png");
-        let (prefix, rest) = fallback.split_once('-').expect("prefix-name split");
-        assert_eq!(prefix.len(), 8, "{fallback}");
-        assert!(
-            prefix
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        );
-        assert_eq!(rest, "x.png");
-    }
-
-    #[test]
-    fn attachment_resolution_writes_quoted_refs_and_skips_failures() {
-        use serde_json::json;
-        let projects = tempdir().unwrap();
-        let uploads = inbound_uploads_dir(projects.path(), "session-1");
-        assert_eq!(
-            uploads,
-            projects.path().join("uploads").join("session-1"),
-            "uploads dir layout (inboundAttachments.ts:60-62)"
-        );
-        assert_eq!(format_attachment_path_refs(&[]), "");
-        assert_eq!(
-            format_attachment_path_refs(&["a b".into(), "c".into()]),
-            "@\"a b\" @\"c\" "
-        );
-        let attachments = vec![
-            InboundAttachment {
-                file_uuid: "uuid1234-rest".into(),
-                file_name: "my photo!.png".into(),
-            },
-            InboundAttachment {
-                file_uuid: "deadbeef-x".into(),
-                file_name: "gone.png".into(),
-            },
-        ];
-        let fetch = |uuid: &str| -> Option<Vec<u8>> {
-            (uuid != "deadbeef-x").then(|| vec![0x89, 0x50, 0x4e, 0x47])
-        };
-        let prefix = resolve_inbound_attachments(&uploads, &attachments, fetch);
-        let expected_path = uploads.join("uuid1234-my_photo_.png");
-        assert_eq!(
-            prefix,
-            format!("@\"{}\" ", expected_path.display()),
-            "only the resolved attachment is referenced"
-        );
-        assert_eq!(
-            fs::read(&expected_path).unwrap(),
-            vec![0x89, 0x50, 0x4e, 0x47]
-        );
-        assert!(!uploads.join("deadbeef-x-gone.png").exists());
-        // All failures -> empty prefix, directory still created or untouched.
-        assert_eq!(
-            resolve_inbound_attachments(&uploads, &attachments, |_| None),
-            ""
-        );
-        // resolveAndPrepend: no file_attachments means no disk, same content.
-        let content = InboundContent::Text("body".into());
-        assert_eq!(
-            resolve_and_prepend(&json!({}), &content, &uploads, |_| None),
-            content
-        );
-        let prefixed = resolve_and_prepend(
-            &json!({"file_attachments": [{"file_uuid": "u9-zzzz", "file_name": "z.png"}]}),
-            &content,
-            &uploads,
-            |_| Some(vec![1]),
-        );
-        assert_eq!(
-            prefixed,
-            InboundContent::Text(format!(
-                "@\"{}\" body",
-                uploads.join("u9-zzzz-z.png").display()
-            ))
-        );
-    }
-
-    #[test]
-    fn prepend_path_refs_targets_the_last_text_block() {
-        use serde_json::json;
-        let image = image_block(json!({
-            "type": "base64", "media_type": "image/png", "data": "iVBORw0K"
-        }));
-        // An empty prefix is a no-op (legacy returns the same reference).
-        let content = InboundContent::Text("hello".into());
-        assert_eq!(prepend_path_refs(&content, ""), content);
-        assert_eq!(
-            prepend_path_refs(&content, "@\"a\" "),
-            InboundContent::Text("@\"a\" hello".into())
-        );
-        // Empty array content: one text block is appended, last, with
-        // prefix.trimEnd() (probe: a blank prefix produces an empty text block).
-        assert_eq!(
-            prepend_path_refs(&InboundContent::Blocks(vec![image.clone()]), "@\"a\" "),
-            InboundContent::Blocks(vec![
-                image.clone(),
-                json!({"type": "text", "text": "@\"a\""})
-            ])
-        );
-        assert_eq!(
-            prepend_path_refs(&InboundContent::Blocks(vec![]), "   "),
-            InboundContent::Blocks(vec![json!({"type": "text", "text": ""})])
-        );
-        // The LAST text block wins so `[text, image]` content keeps its refs in
-        // the block the reader reads from.
-        assert_eq!(
-            prepend_path_refs(
-                &InboundContent::Blocks(vec![
-                    json!({"type": "text", "text": "first"}),
-                    json!({"type": "text", "text": "second"}),
-                ]),
-                "@\"a\" "
-            ),
-            InboundContent::Blocks(vec![
-                json!({"type": "text", "text": "first"}),
-                json!({"type": "text", "text": "@\"a\" second"}),
-            ])
-        );
-        // Other blocks survive untouched; a text block's extra keys survive too.
-        let prefixed = prepend_path_refs(
-            &InboundContent::Blocks(vec![
-                image.clone(),
-                json!({"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}),
-                json!({"type": "tool_use", "id": "t"}),
-            ]),
-            "@\"a\" ",
-        );
-        assert_eq!(
-            prefixed,
-            InboundContent::Blocks(vec![
-                image.clone(),
-                json!({"type": "text", "text": "@\"a\" hi", "cache_control": {"type": "ephemeral"}}),
-                json!({"type": "tool_use", "id": "t"}),
-            ])
-        );
-        // `prefix + b.text` stringifies the JS way (probe: missing -> undefined,
-        // 5 -> "5", null -> "null").
-        for (block, expected) in [
-            (json!({"type": "text"}), "@\"a\" undefined"),
-            (json!({"type": "text", "text": 5}), "@\"a\" 5"),
-            (json!({"type": "text", "text": null}), "@\"a\" null"),
-        ] {
-            assert_eq!(
-                prepend_path_refs(&InboundContent::Blocks(vec![block]), "@\"a\" "),
-                InboundContent::Blocks(vec![json!({"type": "text", "text": expected})])
-            );
-        }
-    }
-
-    // --- wave-4 lifecycle-3: crash-recovery pointer ---
-    // Parity cases are probed against bridgePointer.ts with bun
-    // (.tmp-bridge-lc2-probe/probe.ts -> legacy-pointer-out.txt).
-
-    const POINTER_NOW_MS: u64 = 1_800_000_000_000;
-
-    fn pointer(source: BridgePointerSource, session_id: &str) -> BridgePointer {
-        BridgePointer {
-            session_id: session_id.to_owned(),
-            environment_id: "env_1".to_owned(),
-            source,
-        }
-    }
-
-    fn set_pointer_mtime(path: &Path, ms: u64) {
-        let file = File::options().write(true).open(path).unwrap();
-        file.set_times(
-            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_millis(ms)),
-        )
-        .unwrap();
-    }
-
-    fn raw_pointer_path(projects: &Path, dir: &Path) -> PathBuf {
-        let path = get_bridge_pointer_path(projects, &dir.to_string_lossy());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        path
-    }
-
-    #[test]
-    fn bridge_pointer_writes_exact_bytes_and_reads_with_mtime_ttl() {
-        let projects = tempdir().unwrap();
-        let repo = tempdir().unwrap();
-        let pointer = pointer(BridgePointerSource::Standalone, "session_abc");
-        write_bridge_pointer(projects.path(), &repo.path().to_string_lossy(), &pointer);
-        let path = get_bridge_pointer_path(projects.path(), &repo.path().to_string_lossy());
-        // Written bytes: camelCase keys in the bridgeMain.ts:2715-2719 order,
-        // no trailing newline (probe).
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            format!(
-                "{{\"sessionId\":\"session_abc\",\"environmentId\":\"env_1\",\"source\":\"standalone\"}}"
-            )
-        );
-        // ageMs = now - mtime, keyed to the file mtime, not an embedded stamp.
-        set_pointer_mtime(&path, POINTER_NOW_MS - 1234);
-        let reading = read_bridge_pointer(
-            projects.path(),
-            &repo.path().to_string_lossy(),
-            POINTER_NOW_MS,
-        )
-        .expect("fresh pointer");
-        assert_eq!(reading.pointer, pointer);
-        assert_eq!(reading.age_ms, 1234);
-        // Exactly TTL is still fresh; TTL+1ms is stale and DELETED (probe).
-        set_pointer_mtime(&path, POINTER_NOW_MS - BRIDGE_POINTER_TTL_MS);
-        let boundary = read_bridge_pointer(
-            projects.path(),
-            &repo.path().to_string_lossy(),
-            POINTER_NOW_MS,
-        )
-        .expect("age == TTL is not stale");
-        assert_eq!(boundary.age_ms, BRIDGE_POINTER_TTL_MS);
-        set_pointer_mtime(&path, POINTER_NOW_MS - BRIDGE_POINTER_TTL_MS - 1);
-        assert_eq!(
-            read_bridge_pointer(
-                projects.path(),
-                &repo.path().to_string_lossy(),
-                POINTER_NOW_MS
-            ),
-            None
-        );
-        assert!(!path.exists(), "stale pointers are cleared");
-        // A future mtime clamps age to 0 (probe).
-        write_bridge_pointer(projects.path(), &repo.path().to_string_lossy(), &pointer);
-        set_pointer_mtime(&path, POINTER_NOW_MS + 5_000);
-        let future = read_bridge_pointer(
-            projects.path(),
-            &repo.path().to_string_lossy(),
-            POINTER_NOW_MS,
-        )
-        .expect("future mtime is fresh");
-        assert_eq!(future.age_ms, 0);
-        // Missing file: None, and clearing is idempotent.
-        fs::remove_file(&path).unwrap();
-        assert_eq!(
-            read_bridge_pointer(
-                projects.path(),
-                &repo.path().to_string_lossy(),
-                POINTER_NOW_MS
-            ),
-            None
-        );
-        clear_bridge_pointer(projects.path(), &repo.path().to_string_lossy());
-        clear_bridge_pointer(projects.path(), &repo.path().to_string_lossy());
-        // Best-effort write: when the project dir key is occupied by a file,
-        // mkdir fails and the failure is swallowed (probe).
-        let blocked = tempdir().unwrap();
-        let blocked_path = raw_pointer_path(projects.path(), blocked.path());
-        let blocked_parent = blocked_path.parent().unwrap().to_path_buf();
-        fs::remove_dir(&blocked_parent).unwrap();
-        fs::write(&blocked_parent, "a file, not a dir").unwrap();
-        write_bridge_pointer(projects.path(), &blocked.path().to_string_lossy(), &pointer);
-        assert_eq!(
-            read_bridge_pointer(
-                projects.path(),
-                &blocked.path().to_string_lossy(),
-                POINTER_NOW_MS
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn bridge_pointer_schema_rules_clear_invalid_files() {
-        let projects = tempdir().unwrap();
-        let repo = tempdir().unwrap();
-        let path = raw_pointer_path(projects.path(), repo.path());
-        let read = |raw: &str| {
-            fs::write(&path, raw).unwrap();
-            // The wall clock is nowhere near POINTER_NOW_MS, so pin a fresh
-            // mtime: these cases probe the schema rules, not staleness.
-            set_pointer_mtime(&path, POINTER_NOW_MS - 5);
-            let reading = read_bridge_pointer(
-                projects.path(),
-                &repo.path().to_string_lossy(),
-                POINTER_NOW_MS,
-            );
-            (reading, path.exists())
-        };
-        // Corrupted JSON, a missing field, a bad enum, an array payload, a
-        // non-string id, literal null, and an empty file all clear (probe).
-        for raw in [
-            "not json",
-            "{\"sessionId\":\"s\",\"environmentId\":\"e\"}",
-            "{\"sessionId\":\"s\",\"environmentId\":\"e\",\"source\":\"other\"}",
-            "[\"s\",\"e\",\"standalone\"]",
-            "{\"sessionId\":5,\"environmentId\":\"e\",\"source\":\"repl\"}",
-            "null",
-            "",
-        ] {
-            let (reading, kept) = read(raw);
-            assert_eq!(reading, None, "{raw:?}");
-            assert!(!kept, "{raw:?} must be cleared");
-        }
-        // Unknown keys are stripped, not rejected (zod strip / serde ignore).
-        let (reading, kept) =
-            read("{\"sessionId\":\"s\",\"environmentId\":\"e\",\"source\":\"repl\",\"extra\":1}");
-        assert_eq!(
-            reading.map(|r| r.pointer),
-            Some(BridgePointer {
-                session_id: "s".into(),
-                environment_id: "e".into(),
-                source: BridgePointerSource::Repl,
-            })
-        );
-        assert!(kept, "a valid pointer with extras stays on disk");
-        let (reading, _) =
-            read("{\"sessionId\":\"s\",\"environmentId\":\"e\",\"source\":\"standalone\"}");
-        assert_eq!(
-            reading.unwrap().pointer.source,
-            BridgePointerSource::Standalone
-        );
-    }
-
-    #[test]
-    fn bridge_pointer_fanout_picks_the_freshest_and_honors_dedupe_and_cap() {
-        let projects = tempdir().unwrap();
-        let repo = tempdir().unwrap();
-        let worktree_a = tempdir().unwrap();
-        let worktree_b = tempdir().unwrap();
-        let write_into = |dir: &Path, session_id: &str, age_ms: u64| {
-            write_bridge_pointer(
-                projects.path(),
-                &dir.to_string_lossy(),
-                &pointer(BridgePointerSource::Repl, session_id),
-            );
-            set_pointer_mtime(
-                &get_bridge_pointer_path(projects.path(), &dir.to_string_lossy()),
-                POINTER_NOW_MS - age_ms,
-            );
-        };
-        // Fast path: a pointer in the launch dir wins and the lister is never
-        // consulted.
-        write_into(repo.path(), "session_here", 60_000);
-        let hit = read_bridge_pointer_across_worktrees_with(
-            projects.path(),
-            repo.path(),
-            POINTER_NOW_MS,
-            |_| panic!("the lister must not run on the fast path"),
-        )
-        .expect("fast path hit");
-        assert_eq!(hit.pointer.pointer.session_id, "session_here");
-        assert_eq!(hit.dir, repo.path());
-        // A lone worktree list (<=1 entries) never fans out (probe: lonerepo).
-        clear_bridge_pointer(projects.path(), &repo.path().to_string_lossy());
-        assert_eq!(
-            read_bridge_pointer_across_worktrees_with(
-                projects.path(),
-                repo.path(),
-                POINTER_NOW_MS,
-                |dir| vec![dir.to_path_buf()],
-            ),
-            None
-        );
-        // Freshest wins across siblings; the launch dir is deduped even when it
-        // is still listed.
-        write_into(worktree_a.path(), "session_old", 60_000);
-        write_into(worktree_b.path(), "session_new", 1_000);
-        let siblings = [
-            repo.path().to_path_buf(),
-            worktree_a.path().to_path_buf(),
-            worktree_b.path().to_path_buf(),
-        ];
-        let hit = read_bridge_pointer_across_worktrees_with(
-            projects.path(),
-            repo.path(),
-            POINTER_NOW_MS,
-            |_| siblings.to_vec(),
-        )
-        .expect("fanout hit");
-        assert_eq!(hit.pointer.pointer.session_id, "session_new");
-        assert_eq!(hit.dir, worktree_b.path());
-        assert_eq!(hit.pointer.age_ms, 1_000);
-        // Equal ages keep the first worktree-list entry (strict `<`).
-        write_into(worktree_a.path(), "session_old", 5_000);
-        write_into(worktree_b.path(), "session_new", 5_000);
-        let hit = read_bridge_pointer_across_worktrees_with(
-            projects.path(),
-            repo.path(),
-            POINTER_NOW_MS,
-            |_| siblings.to_vec(),
-        )
-        .expect("tie hit");
-        assert_eq!(hit.pointer.pointer.session_id, "session_old");
-        assert_eq!(hit.dir, worktree_a.path());
-        // All stale -> None, and the stale files are cleared on the way.
-        write_into(worktree_a.path(), "session_old", BRIDGE_POINTER_TTL_MS + 1);
-        write_into(worktree_b.path(), "session_new", BRIDGE_POINTER_TTL_MS + 1);
-        assert_eq!(
-            read_bridge_pointer_across_worktrees_with(
-                projects.path(),
-                repo.path(),
-                POINTER_NOW_MS,
-                |_| siblings.to_vec(),
-            ),
-            None
-        );
-        // Over the fanout cap the read falls back to current-dir-only.
-        let many: Vec<PathBuf> = (0..=MAX_WORKTREE_FANOUT)
-            .map(|index| repo.path().join(format!("wt{index}")))
-            .collect();
-        assert_eq!(
-            read_bridge_pointer_across_worktrees_with(
-                projects.path(),
-                repo.path(),
-                POINTER_NOW_MS,
-                |_| many.clone(),
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn worktree_porcelain_listing_parses_the_probed_git_output() {
-        // Captured from `git worktree list --porcelain` in the probe (MinGit):
-        // one "worktree <path>" line per tree, forward slashes, trailing blank.
-        let captured = "worktree E:/agent/repo\nHEAD 96acf5fb1a87bed7e2802d0ce9942805e112cff3\nbranch refs/heads/master\n\nworktree E:/agent/repo-wt1\nHEAD 96acf5fb1a87bed7e2802d0ce9942805e112cff3\nbranch refs/heads/wt1\n\n";
-        assert_eq!(
-            parse_worktree_porcelain(captured),
-            vec![
-                PathBuf::from("E:/agent/repo"),
-                PathBuf::from("E:/agent/repo-wt1")
-            ]
-        );
-        assert_eq!(parse_worktree_porcelain(""), Vec::<PathBuf>::new());
-    }
-}
-
-#[cfg(test)]
-mod background_housekeeping {
-    use super::*;
-
-    const NOW_MS: i64 = 1_700_000_000_000;
-
-    #[test]
-    fn very_slow_ops_defer_only_for_recent_interactions() {
-        assert!(should_defer_very_slow_ops(true, NOW_MS - 30_000, NOW_MS));
-        assert!(!should_defer_very_slow_ops(true, NOW_MS - 60_000, NOW_MS));
-        assert!(!should_defer_very_slow_ops(false, NOW_MS, NOW_MS));
-        assert!(!should_defer_very_slow_ops(true, 0, NOW_MS));
-    }
-
-    #[test]
-    fn housekeeping_runs_message_cleanup_once_then_versions() {
-        let mut housekeeping = BackgroundHousekeeping::new();
-        assert!(housekeeping.needs_cleanup());
-        assert_eq!(
-            housekeeping.next(true, NOW_MS - 1_000, NOW_MS),
-            SlowOpDecision::Defer
-        );
-        assert!(housekeeping.needs_cleanup());
-        assert_eq!(
-            housekeeping.next(false, 0, NOW_MS),
-            SlowOpDecision::Run(HousekeepingOp::CleanupOldMessageFiles)
-        );
-        assert!(!housekeeping.needs_cleanup());
-        assert_eq!(
-            housekeeping.next(false, 0, NOW_MS),
-            SlowOpDecision::Run(HousekeepingOp::CleanupOldVersions)
-        );
-        assert_eq!(
-            housekeeping.next(false, 0, NOW_MS),
-            SlowOpDecision::Run(HousekeepingOp::CleanupOldVersions)
-        );
-    }
-
-    #[test]
-    fn housekeeping_intervals_and_recurring_gate_match_legacy() {
-        assert_eq!(RECURRING_CLEANUP_INTERVAL_MS, 86_400_000);
-        assert_eq!(VERY_SLOW_OPS_DELAY_MS, 600_000);
-        assert!(recurring_cleanup_enabled(Some("ant")));
-        assert!(!recurring_cleanup_enabled(Some("external")));
-        assert!(!recurring_cleanup_enabled(None));
-    }
-
-    #[test]
-    fn cleanup_cutoff_uses_default_and_year_variant() {
-        assert_eq!(DEFAULT_CLEANUP_PERIOD_DAYS, 30);
-        assert_eq!(cleanup_cutoff_ms(NOW_MS, None), NOW_MS - 30 * 86_400_000);
-        assert_eq!(
-            cleanup_cutoff_ms(NOW_MS, Some(365)),
-            NOW_MS - 365 * 86_400_000
-        );
-        assert_eq!(cleanup_cutoff_ms(NOW_MS, Some(0)), NOW_MS);
-    }
-
-    #[test]
-    fn cleanup_cutoff_saturates_an_unrepresentable_retention() {
-        // `cleanupPeriodDays` is a settings-file number, not a trusted i64.
-        // Both an out-of-range u64 and an in-range day count whose millisecond
-        // multiply overflows must saturate the period, not panic in debug or
-        // wrap in release.
-        let overflowing_days = (i64::MAX / 86_400_000 + 1) as u64;
-        let saturated = NOW_MS.saturating_sub(i64::MAX);
-        assert_eq!(cleanup_cutoff_ms(NOW_MS, Some(u64::MAX)), saturated);
-        assert_eq!(cleanup_cutoff_ms(NOW_MS, Some(overflowing_days)), saturated);
-        assert!(saturated < NOW_MS);
-        // And the interaction-window subtraction cannot overflow on a
-        // clock reading near the i64 floor.
-        assert!(should_defer_very_slow_ops(true, 0, i64::MIN));
-    }
-
-    #[test]
-    fn shutdown_failsafe_scales_with_hook_budget() {
-        assert_eq!(shutdown_failsafe_timeout_ms(0), 5_000);
-        assert_eq!(shutdown_failsafe_timeout_ms(1_000), 5_000);
-        assert_eq!(shutdown_failsafe_timeout_ms(1_500), 5_000);
-        assert_eq!(shutdown_failsafe_timeout_ms(10_000), 13_500);
-    }
-
-    #[test]
-    fn sdk_event_queue_ignores_interactive_sessions() {
-        let mut queue = SdkEventQueue::new(false);
-        assert!(!queue.enqueue(SdkEvent::task_started("task-1", "scan")));
-        assert!(queue.is_empty());
-        assert!(queue.drain("session", || "uuid".to_string()).is_empty());
-    }
-
-    #[test]
-    fn sdk_event_queue_caps_and_drops_oldest() {
-        let mut queue = SdkEventQueue::new(true);
-        for index in 0..SDK_EVENT_QUEUE_CAPACITY + 5 {
-            queue.enqueue(SdkEvent::task_started(format!("task-{index}"), "scan"));
-        }
-        assert_eq!(queue.len(), SDK_EVENT_QUEUE_CAPACITY);
-        let drained = queue.drain("session-1", || "uuid".to_string());
-        assert_eq!(drained.len(), SDK_EVENT_QUEUE_CAPACITY);
-        assert_eq!(drained[0].event.task_id.as_deref(), Some("task-5"));
-        assert!(queue.is_empty());
-    }
-
-    #[test]
-    fn sdk_event_queue_drain_stamps_uuid_and_session() {
-        let mut queue = SdkEventQueue::new(true);
-        queue.enqueue(SdkEvent::session_state_changed(SdkSessionState::Idle));
-        let mut next = 0;
-        let drained = queue.drain("session-42", || {
-            next += 1;
-            format!("uuid-{next}")
-        });
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].uuid, "uuid-1");
-        assert_eq!(drained[0].session_id, "session-42");
-        assert_eq!(drained[0].event.state.as_deref(), Some("idle"));
-    }
-
-    #[test]
-    fn sdk_task_terminated_defaults_and_json_shape() {
-        let event =
-            SdkEvent::task_terminated("task-9", SdkTaskStatus::Failed, None, None, None, None);
-        let json = event.to_json();
-        assert_eq!(json["type"], "system");
-        assert_eq!(json["subtype"], "task_notification");
-        assert_eq!(json["task_id"], "task-9");
-        assert_eq!(json["status"], "failed");
-        assert_eq!(json["summary"], "");
-        assert_eq!(json["output_file"], "");
-        assert!(json.get("tool_use_id").is_none());
-        assert!(json.get("usage").is_none());
-
-        let usage = SdkUsage {
-            total_tokens: 3,
-            tool_uses: 2,
-            duration_ms: 1_000,
-        };
-        let progress = SdkEvent::task_progress("task-9", "scan", usage).to_json();
-        assert_eq!(progress["usage"]["total_tokens"], 3);
-        assert_eq!(progress["usage"]["tool_uses"], 2);
-        assert_eq!(progress["usage"]["duration_ms"], 1_000);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -54,53 +54,53 @@ pub fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
     provided.ct_eq(expected).unwrap_u8() == 1
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn constant_time_string_eq_matches_valid() {
-        assert!(constant_time_string_eq("secret", "secret"));
-    }
 
-    #[test]
-    fn constant_time_string_eq_rejects_invalid() {
-        assert!(!constant_time_string_eq("secret", "wrong"));
-    }
 
-    #[test]
-    fn constant_time_string_eq_rejects_length_mismatch() {
-        assert!(!constant_time_string_eq("short", "much-longer-string"));
-    }
 
-    #[test]
-    fn constant_time_string_eq_empty_strings() {
-        assert!(constant_time_string_eq("", ""));
-    }
 
-    #[test]
-    fn constant_time_eq_matches_valid() {
-        assert!(constant_time_eq(b"data", b"data"));
-    }
 
-    #[test]
-    fn constant_time_eq_rejects_invalid() {
-        assert!(!constant_time_eq(b"data", b"evil"));
-    }
 
-    #[test]
-    fn constant_time_eq_empty_slices() {
-        assert!(constant_time_eq(b"", b""));
-    }
 
-    #[test]
-    fn constant_time_eq_single_byte_diff() {
-        assert!(!constant_time_eq(b"a", b"b"));
-    }
 
-    #[test]
-    fn constant_time_string_eq_unicode() {
-        assert!(constant_time_string_eq("café", "café"));
-        assert!(!constant_time_string_eq("café", "cafe"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

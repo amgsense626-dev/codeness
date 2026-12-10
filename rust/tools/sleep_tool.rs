@@ -132,45 +132,45 @@ pub fn execute(input: &Value, cancelled: &impl Fn() -> bool) -> Result<String> {
     Ok(format!("Slept for {ms} ms"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    #[test]
-    fn requested_ms_prefers_seconds_and_rejects_missing() {
-        assert_eq!(requested_ms(&json!({"ms": 50})).unwrap(), 50);
-        assert_eq!(
-            requested_ms(&json!({"seconds": 0.05, "ms": 5000})).unwrap(),
-            50
-        );
-        assert!(requested_ms(&json!({})).is_err());
-        assert!(requested_ms(&json!({"ms": 600_001})).is_err());
-        assert!(requested_ms(&json!({"ms": "50"})).is_err());
-    }
 
-    #[test]
-    fn execute_sleeps_and_reports() {
-        let start = Instant::now();
-        let out = execute(&json!({"ms": 20}), &|| false).unwrap();
-        assert_eq!(out, "Slept for 20 ms");
-        assert!(start.elapsed() >= Duration::from_millis(20));
-        assert!(start.elapsed() < Duration::from_millis(2000));
-    }
 
-    #[test]
-    fn execute_rejects_unknown_field_and_cancellation() {
-        assert!(execute(&json!({"ms": 10, "surprise": true}), &|| false).is_err());
-        assert!(execute(&json!({"ms": 10}), &|| true).is_err());
-    }
 
-    #[test]
-    fn legacy_predicates() {
-        assert_eq!(SLEEP_TOOL_NAME, "Sleep");
-        assert_eq!(DESCRIPTION, "Wait for a specified duration");
-        assert!(!is_enabled());
-        assert!(is_read_only());
-        assert!(is_concurrency_safe());
-        assert!(PROMPT.contains("<tick>"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

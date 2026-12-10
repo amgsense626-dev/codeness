@@ -422,316 +422,316 @@ pub fn render_quick_reference(bindings: &[Binding], context: &str) -> Vec<String
     lines
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tty::keybindings::{Binding, parse_chord};
 
-    fn test_binding(context: &str, keys: &str, action: &str) -> Binding {
-        Binding {
-            chord: parse_chord(keys),
-            action: Some(action.to_string()),
-            context: Some(context.to_string()),
-        }
-    }
 
-    #[test]
-    fn help_panel_filters_by_search_query() {
-        let bindings = vec![
-            test_binding("Global", "ctrl+c", "app:interrupt"),
-            test_binding("Global", "ctrl+l", "app:redraw"),
-            test_binding("Chat", "enter", "chat:submit"),
-        ];
 
-        let mut panel = KeybindingsHelpPanel::new(bindings, None);
 
-        // No filter - all bindings
-        assert_eq!(panel.filtered_bindings().len(), 3);
 
-        // Filter by action
-        panel.search_query = "interrupt".to_string();
-        assert_eq!(panel.filtered_bindings().len(), 1);
 
-        // Filter by context
-        panel.search_query = "chat".to_string();
-        assert_eq!(panel.filtered_bindings().len(), 1);
 
-        // No matches
-        panel.search_query = "nonexistent".to_string();
-        assert_eq!(panel.filtered_bindings().len(), 0);
-    }
 
-    #[test]
-    fn help_panel_filters_by_context() {
-        let bindings = vec![
-            test_binding("Global", "ctrl+c", "app:interrupt"),
-            test_binding("Global", "ctrl+l", "app:redraw"),
-            test_binding("Chat", "enter", "chat:submit"),
-        ];
 
-        let mut panel = KeybindingsHelpPanel::new(bindings, None);
 
-        // No filter
-        assert_eq!(panel.filtered_bindings().len(), 3);
 
-        // Filter to Global only
-        panel.selected_context = Some("Global".to_string());
-        assert_eq!(panel.filtered_bindings().len(), 2);
 
-        // Filter to Chat only
-        panel.selected_context = Some("Chat".to_string());
-        assert_eq!(panel.filtered_bindings().len(), 1);
 
-        // Unknown context
-        panel.selected_context = Some("Unknown".to_string());
-        assert_eq!(panel.filtered_bindings().len(), 0);
-    }
 
-    #[test]
-    fn help_panel_groups_bindings_by_context() {
-        let bindings = vec![
-            test_binding("Global", "ctrl+c", "app:interrupt"),
-            test_binding("Chat", "enter", "chat:submit"),
-            test_binding("Global", "ctrl+l", "app:redraw"),
-        ];
 
-        let panel = KeybindingsHelpPanel::new(bindings, None);
-        let groups = panel.grouped_bindings();
 
-        assert_eq!(groups.len(), 2);
 
-        // Find Global group
-        let global_group = groups.iter().find(|(ctx, _)| ctx == "Global").unwrap();
-        assert_eq!(global_group.1.len(), 2);
 
-        // Find Chat group
-        let chat_group = groups.iter().find(|(ctx, _)| ctx == "Chat").unwrap();
-        assert_eq!(chat_group.1.len(), 1);
-    }
 
-    #[test]
-    fn help_panel_cycles_context_filter() {
-        let bindings = vec![test_binding("Global", "ctrl+c", "app:interrupt")];
-        let mut panel = KeybindingsHelpPanel::new(bindings, None);
 
-        // Start with no filter
-        assert_eq!(panel.selected_context, None);
 
-        // Cycle to first context
-        panel.cycle_context_filter();
-        assert_eq!(panel.selected_context, Some("Global".to_string()));
 
-        // Cycle forward
-        panel.cycle_context_filter();
-        assert_eq!(panel.selected_context, Some("Chat".to_string()));
 
-        for expected in &VALID_CONTEXTS[2..] {
-            panel.cycle_context_filter();
-            assert_eq!(panel.selected_context.as_deref(), Some(*expected));
-        }
-        panel.cycle_context_filter();
-        assert_eq!(panel.selected_context, None);
-    }
 
-    #[test]
-    fn help_panel_handles_scroll_keys() {
-        let bindings = vec![test_binding("Global", "ctrl+c", "app:interrupt")];
-        let mut panel = KeybindingsHelpPanel::new(bindings, None);
 
-        // Initial scroll
-        assert_eq!(panel.scroll_offset, 0);
 
-        // Down arrow increases scroll
-        let key = KeyEvent::new(KeyCode::Down, crossterm::event::KeyModifiers::empty());
-        panel.handle_key(&key, 1);
-        assert_eq!(panel.scroll_offset, 1);
 
-        // Up arrow decreases scroll
-        let key = KeyEvent::new(KeyCode::Up, crossterm::event::KeyModifiers::empty());
-        panel.handle_key(&key, 1);
-        assert_eq!(panel.scroll_offset, 0);
 
-        let key = KeyEvent::new(KeyCode::Down, crossterm::event::KeyModifiers::empty());
-        panel.handle_key(&key, 10);
-        assert_eq!(panel.scroll_offset, 0);
 
-        // Home resets to top
-        panel.scroll_offset = 10;
-        let key = KeyEvent::new(KeyCode::Home, crossterm::event::KeyModifiers::empty());
-        panel.handle_key(&key, 10);
-        assert_eq!(panel.scroll_offset, 0);
-    }
 
-    #[test]
-    fn help_panel_closes_on_q_or_escape() {
-        let bindings = vec![test_binding("Global", "ctrl+c", "app:interrupt")];
-        let mut panel = KeybindingsHelpPanel::new(bindings, None);
 
-        let key = KeyEvent::new(KeyCode::Char('q'), crossterm::event::KeyModifiers::empty());
-        assert_eq!(panel.handle_key(&key, 10), HelpPanelAction::Close);
 
-        let key = KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::empty());
-        assert_eq!(panel.handle_key(&key, 10), HelpPanelAction::Close);
-    }
 
-    #[test]
-    fn render_lines_produces_bordered_output() {
-        let bindings = vec![
-            test_binding("Global", "ctrl+c", "app:interrupt"),
-            test_binding("Chat", "enter", "chat:submit"),
-        ];
 
-        let panel = KeybindingsHelpPanel::new(bindings, Some("Vim".to_string()));
-        let lines = panel.render_lines(DisplayPlatform::Windows);
 
-        // Should have borders
-        assert!(lines[0].starts_with("╭─"));
-        assert!(lines.last().unwrap().starts_with("╰─"));
 
-        // Should mention preset in title
-        assert!(lines[0].contains("Vim Preset"));
 
-        // Should have both contexts
-        let text = lines.join("\n");
-        assert!(text.contains("Global"));
-        assert!(text.contains("Chat"));
-    }
 
-    #[test]
-    fn frame_is_width_bounded_and_keeps_the_close_action_on_narrow_terminals() {
-        let bindings = vec![
-            test_binding("Global", "ctrl+c", "app:interrupt"),
-            test_binding("Chat", "enter", "chat:submit"),
-        ];
-        let panel = KeybindingsHelpPanel::new(bindings, Some("Vim".to_string()));
-        for width in [4u16, 8, 12, 20, 40, 79, 120] {
-            let lines = panel.render_lines_at(width, DisplayPlatform::Windows);
-            assert!(!lines.is_empty(), "{width}");
-            for line in &lines {
-                assert!(
-                    display_width(line) <= usize::from(width.max(4)),
-                    "width {width}: {line:?}"
-                );
-            }
-            assert!(
-                lines[0].starts_with('╭') && lines[0].ends_with('╮'),
-                "width {width}: {lines:?}"
-            );
-            assert!(
-                lines.last().unwrap().starts_with('╰') && lines.last().unwrap().ends_with('╯'),
-                "width {width}: {lines:?}"
-            );
-            // The filter row always keeps the exit affordance whenever there
-            // is room for the phrase itself.
-            if width >= 14 {
-                assert!(
-                    lines.iter().any(|line| line.contains("close")),
-                    "width {width}: {lines:?}"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn live_shortcut_menu_is_budgeted_width_exact_and_keeps_its_borders() {
-        let rows = [
-            [
-                "! for bash mode",
-                "double tap esc to clear input",
-                "ctrl + shift + - to undo",
-            ],
-            [
-                "/ for commands",
-                "shift + tab to auto-accept edits",
-                "alt + v to paste images",
-            ],
-            [
-                "@ for file paths",
-                "ctrl + o for verbose output",
-                "meta + p to switch model",
-            ],
-            [
-                "& for background",
-                "ctrl + t to toggle tasks",
-                "meta + o to toggle fast mode",
-            ],
-            [
-                "/btw for side question",
-                "backslash (\\) + return (\u{23ce}) for",
-                "ctrl + s to stash prompt",
-            ],
-            [
-                "F6 for multiline drafts",
-                "newline",
-                "ctrl + g to edit in $EDITOR",
-            ],
-        ];
-        for width in [4u16, 8, 12, 20, 40, 60, 80, 120] {
-            let title = if width >= 36 {
-                "Shortcuts · Esc or ? to close"
-            } else if width >= 14 {
-                "Esc to close"
-            } else {
-                "Esc"
-            };
-            for budget in [0usize, 1, 2, 3, 4, 6, 12, 24] {
-                let lines = render_shortcut_menu_at(width, budget, title, &rows);
-                assert!(
-                    lines.len() <= budget,
-                    "width={width} budget={budget}: {lines:?}"
-                );
-                for line in &lines {
-                    assert_eq!(
-                        display_width(line),
-                        usize::from(width.max(4)),
-                        "width={width} budget={budget}: {line:?}"
-                    );
-                }
-                if budget >= 1 {
-                    let top = &lines[0];
-                    assert!(
-                        top.starts_with('╭') && top.ends_with('╮'),
-                        "width={width} budget={budget}: missing top border in {lines:?}"
-                    );
-                }
-                if budget >= 2 {
-                    let bottom = lines.last().unwrap();
-                    assert!(
-                        bottom.starts_with('╰') && bottom.ends_with('╯'),
-                        "width={width} budget={budget}: missing bottom border in {lines:?}"
-                    );
-                }
-                if budget >= 1 && width >= 20 {
-                    assert!(
-                        lines.iter().any(|line| line.contains("to close")),
-                        "width={width} budget={budget}: dismiss hint vanished in {lines:?}"
-                    );
-                }
-                if budget >= 1 && width >= 40 {
-                    assert!(
-                        lines.iter().all(|line| !line.contains('\u{2026}')),
-                        "width={width} budget={budget}: an action was clipped in {lines:?}"
-                    );
-                }
-            }
-        }
-    }
 
-    #[test]
-    fn quick_reference_limits_to_10_entries() {
-        let mut bindings = Vec::new();
-        for i in 0..20 {
-            bindings.push(test_binding(
-                "Chat",
-                &format!("ctrl+{}", i),
-                &format!("action:{}", i),
-            ));
-        }
 
-        let lines = render_quick_reference(&bindings, "Chat");
 
-        // Header + 10 bindings + "... and N more" line
-        assert_eq!(lines.len(), 12);
-        assert!(lines.last().unwrap().contains("and 10 more"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

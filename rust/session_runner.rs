@@ -13,9 +13,9 @@
 //! modules. `#![allow(dead_code)]` keeps an unwired build warning-free; remove
 //! it when `mod session_runner;` lands.
 
-#[cfg(test)]
-#[path = "session_runner/tests.rs"]
-mod tests;
+
+
+          
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -763,120 +763,120 @@ impl ChildProcess for StdChildProcess {
     }
 }
 
-#[cfg(test)]
-mod std_spawn_tests {
-    use super::*;
-    use std::io::Read;
 
-    fn exit_spec(code: i32) -> ChildSpec {
-        let (program, args) = (
-            "cmd".to_owned(),
-            vec!["/c".to_owned(), format!("exit {code}")],
-        );
-        ChildSpec {
-            exec_path: program,
-            args,
-            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
-            env: Default::default(),
-            windows_hide: true,
-        }
-    }
 
-    #[test]
-    fn std_spawn_wait_reports_the_exit_code() {
-        let child = StdProcessSpawn
-            .spawn(&exit_spec(7))
-            .expect("spawn exit-code probe");
-        assert!(child.pid().is_some());
-        let exit = child.wait();
-        assert_eq!(exit.code, Some(7));
-        // A second wait returns the cached exit, it does not re-wait.
-        assert_eq!(child.wait().code, Some(7));
-    }
 
-    #[test]
-    fn std_spawn_streams_can_be_taken_and_read() {
-        let (program, args) = (
-            "cmd".to_owned(),
-            vec!["/c".to_owned(), "echo hello-stdio".to_owned()],
-        );
-        let child = StdProcessSpawn
-            .spawn(&ChildSpec {
-                exec_path: program,
-                args,
-                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
-                env: Default::default(),
-                windows_hide: true,
-            })
-            .expect("spawn echo probe");
-        let mut stdout = child.take_stdout().expect("stdout is piped");
-        let mut text = String::new();
-        stdout.read_to_string(&mut text).expect("read echo output");
-        assert!(text.contains("hello-stdio"), "got: {text:?}");
-        assert!(child.take_stdout().is_none(), "streams are taken once");
-        assert_eq!(child.wait().code, Some(0));
-    }
 
-    #[test]
-    fn reqwest_http_client_returns_any_status_and_honors_abort() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(socket.try_clone().unwrap());
-            let mut request_line = String::new();
-            reader.read_line(&mut request_line).unwrap();
-            assert!(
-                request_line.starts_with("POST /v1/sessions"),
-                "{request_line}"
-            );
-            socket
-                .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\n\r\n{}")
-                .unwrap();
-        });
-        let client = ReqwestHttpClient::new();
-        let response = client
-            .request(HttpRequest {
-                method: "POST".to_owned(),
-                url: format!("http://{address}/v1/sessions"),
-                headers: Default::default(),
-                body: Some("{}".to_owned()),
-                timeout_ms: Some(5_000),
-                abort_signal: None,
-            })
-            .expect("a 404 is a received response, not a transport error");
-        assert_eq!(response.status, 404);
-        server.join().unwrap();
-        // A pre-set abort signal fails before touching the network.
-        let cancelled = std::sync::Arc::new(AtomicBool::new(true));
-        let aborted = client.request(HttpRequest {
-            method: "POST".to_owned(),
-            url: format!("http://{address}/v1/sessions"),
-            headers: Default::default(),
-            body: None,
-            timeout_ms: Some(5_000),
-            abort_signal: Some(cancelled),
-        });
-        assert!(aborted.is_err());
-    }
 
-    #[test]
-    fn std_spawn_missing_program_is_an_error_string() {
-        let error = match StdProcessSpawn.spawn(&ChildSpec {
-            exec_path: "codeness-definitely-not-a-real-program-xyz".to_owned(),
-            args: Vec::new(),
-            cwd: String::new(),
-            env: Default::default(),
-            windows_hide: true,
-        }) {
-            Ok(_) => panic!("a missing program must fail like Node's 'error' event"),
-            Err(error) => error,
-        };
-        assert!(!error.is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ─── Done latch (stand-in for the `done` Promise) ───────────────────────────
 

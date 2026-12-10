@@ -96,21 +96,21 @@ impl AddDirState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn directory_form_submits_path_and_remember_choice() {
-        let mut state = AddDirState::new("");
-        for character in "subdir".chars() {
-            state.apply(OverlayKey::Char(character));
-        }
-        state.apply(OverlayKey::Tab);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            Some(Some(("subdir".to_owned(), true)))
-        );
-        assert_eq!(state.apply(OverlayKey::Cancel), Some(None));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

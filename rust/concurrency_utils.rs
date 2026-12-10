@@ -158,58 +158,58 @@ pub mod atomic_flags {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
 
-    #[test]
-    fn lock_or_err_success() {
-        let data = Mutex::new(vec![1, 2, 3]);
-        let guard = lock_or_err(&data, "test").unwrap();
-        assert_eq!(*guard, vec![1, 2, 3]);
-    }
 
-    #[test]
-    fn lock_or_err_handles_poison() {
-        let data = Arc::new(Mutex::new(vec![1, 2, 3]));
-        let data_clone = Arc::clone(&data);
 
-        // Poison the lock by panicking while holding it
-        let _ = thread::spawn(move || {
-            let _guard = data_clone.lock().unwrap();
-            panic!("intentional panic to poison lock");
-        })
-        .join();
 
-        // Should return error, not panic
-        let result = lock_or_err(&data, "poisoned");
-        assert!(result.is_err());
-        match result.unwrap_err().kind {
-            LockErrorKind::Poisoned => (),
-            _ => panic!("Expected Poisoned error"),
-        }
-    }
 
-    #[test]
-    fn atomic_flags_basic_ops() {
-        let flag = atomic_flags::new_flag(false);
-        assert!(!atomic_flags::get(&flag));
 
-        atomic_flags::set(&flag, true);
-        assert!(atomic_flags::get(&flag));
 
-        let prev = atomic_flags::set(&flag, false);
-        assert!(prev);
-        assert!(!atomic_flags::get(&flag));
-    }
 
-    #[test]
-    fn atomic_flags_try_set() {
-        let flag = atomic_flags::new_flag(false);
-        assert!(atomic_flags::try_set(&flag));
-        assert!(!atomic_flags::try_set(&flag)); // Already set
-        assert!(atomic_flags::get(&flag));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

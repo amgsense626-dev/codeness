@@ -1009,798 +1009,798 @@ pub fn fetch_with_retry(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::policy_limits::claude_code_user_agent;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
-    fn object(pairs: &[(&str, Value)]) -> Value {
-        Value::Object(
-            pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), v.clone()))
-                .collect(),
-        )
-    }
 
-    // ------------------------------------------------------------------
-    // Checksum (index.ts:112-137)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn settings_checksum_is_the_compact_sorted_json_hash() {
-        // The policy service's golden sha256 pins the shared sort+compact
-        // pipeline; this test pins the settings-side entry point on the same
-        // document (legacy uses plain .sort() here, so byte order is exact
-        // for ASCII keys).
-        let value = serde_json::json!({
-            "b": 1,
-            "a": { "c": 2, "d": [3, 1] },
-        });
-        assert_eq!(
-            compute_checksum_from_settings(&value),
-            "sha256:cb489576b70595cf1a2cd823f5f20e4b3111ba325559e5103ba4ac9c1ce768e4"
-        );
-    }
 
-    #[test]
-    fn settings_checksum_is_order_independent_and_keeps_non_ascii_raw() {
-        let a = serde_json::json!({"model": "m", "env": {"B": "2", "A": "1"}});
-        let b = serde_json::json!({"env": {"A": "1", "B": "2"}, "model": "m"});
-        assert_eq!(
-            compute_checksum_from_settings(&a),
-            compute_checksum_from_settings(&b)
-        );
-        // The implementation contract (JSON.stringify), not the Python
-        // comment's ensure_ascii: non-ASCII stays raw in the hashed bytes.
-        let non_ascii = serde_json::json!({"keY": "väl"});
-        let normalized = serde_json::to_string(&sort_keys_deep(&non_ascii)).unwrap();
-        assert_eq!(normalized, r#"{"keY":"väl"}"#);
-    }
 
-    // ------------------------------------------------------------------
-    // Eligibility (syncCache.ts:60-107)
-    // ------------------------------------------------------------------
 
-    fn eligible_inputs() -> RemoteEligibilityInputs {
-        RemoteEligibilityInputs {
-            api_provider_first_party: true,
-            base_url_first_party: true,
-            entrypoint: None,
-            api_key: None,
-            oauth_access_token: Some("tok".to_owned()),
-            oauth_scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
-            subscription_type: Some(Some("enterprise".to_owned())),
-        }
-    }
 
-    #[test]
-    fn oauth_subscription_metadata_decrypts_stored_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = serde_json::json!({
-            "access_token": "encrypted-token",
-            "subscriptionType": "enterprise",
-        });
-        crate::auth::write_private_credential_file(
-            &dir.path().join("oauth.json"),
-            serde_json::to_string(&record).unwrap().as_bytes(),
-        )
-        .unwrap();
 
-        assert_eq!(
-            stored_subscription_type(dir.path()),
-            Some(Some("enterprise".to_owned()))
-        );
 
-        std::fs::write(dir.path().join("oauth.json"), "{corrupt").unwrap();
-        assert_eq!(stored_subscription_type(dir.path()), None);
-    }
 
-    #[test]
-    fn an_externally_injected_null_subscription_type_is_eligible() {
-        // syncCache.ts:78-88: the token itself is valid; the API decides.
-        let mut inputs = eligible_inputs();
-        inputs.subscription_type = Some(None);
-        assert!(is_remote_managed_settings_eligible(&inputs));
-        // …but a record with the key ABSENT is not: `undefined === null` is
-        // false in legacy, so both the null leg and the enterprise/team leg
-        // fail.
-        let mut inputs = eligible_inputs();
-        inputs.subscription_type = None;
-        assert!(!is_remote_managed_settings_eligible(&inputs));
-    }
 
-    #[test]
-    fn subscription_legs_match_the_remote_service_not_the_policy_service() {
-        let mut inputs = eligible_inputs();
-        inputs.subscription_type = Some(Some("pro".to_owned()));
-        assert!(!is_remote_managed_settings_eligible(&inputs));
-        let mut inputs = eligible_inputs();
-        inputs.subscription_type = Some(Some("team".to_owned()));
-        assert!(is_remote_managed_settings_eligible(&inputs));
-        // The policy service would reject this null shape; the asymmetry is
-        // the point (policy demands a proven org, remote lets the API decide).
-        let mut policy_style = eligible_inputs();
-        policy_style.subscription_type = Some(None);
-        assert!(is_remote_managed_settings_eligible(&policy_style));
-        assert!(!crate::policy_limits::is_policy_limits_eligible(
-            &crate::policy_limits::EligibilityInputs {
-                api_provider_first_party: true,
-                base_url_first_party: true,
-                api_key: None,
-                oauth_access_token: Some("tok".to_owned()),
-                oauth_scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
-                subscription_type: None,
-            }
-        ));
-    }
 
-    #[test]
-    fn local_agent_entrypoint_is_excluded_even_with_an_api_key() {
-        let mut inputs = eligible_inputs();
-        inputs.api_key = Some("sk-ant-test".to_owned());
-        assert!(is_remote_managed_settings_eligible(&inputs));
-        let mut cowork = eligible_inputs();
-        cowork.entrypoint = Some("local-agent".to_owned());
-        cowork.api_key = Some("sk-ant-test".to_owned());
-        assert!(
-            !is_remote_managed_settings_eligible(&cowork),
-            "the Cowork VM exclusion (syncCache.ts:70-73) outranks the key"
-        );
-    }
 
-    #[test]
-    fn third_party_and_custom_base_url_are_ineligible() {
-        let mut inputs = eligible_inputs();
-        inputs.api_provider_first_party = false;
-        assert!(!is_remote_managed_settings_eligible(&inputs));
-        let mut inputs = eligible_inputs();
-        inputs.base_url_first_party = false;
-        assert!(!is_remote_managed_settings_eligible(&inputs));
-    }
 
-    #[test]
-    fn no_credentials_at_all_is_ineligible() {
-        let inputs = RemoteEligibilityInputs::default();
-        assert!(!is_remote_managed_settings_eligible(&inputs));
-    }
 
-    // ------------------------------------------------------------------
-    // SyncCacheState (syncCacheState.ts)
-    // ------------------------------------------------------------------
 
-    fn scratch_dir() -> tempfile::TempDir {
-        let root = crate::test_support::root().join("remote-settings-scratch");
-        std::fs::create_dir_all(&root).unwrap();
-        tempfile::Builder::new()
-            .prefix("rs-")
-            .tempdir_in(root)
-            .unwrap()
-    }
 
-    fn settings_paths(root: &Path) -> crate::config::SettingsPaths {
-        crate::config::SettingsPaths::from_parts(
-            root.join("codeness"),
-            root.join("legacy"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
 
-    struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
-    impl RestoreEnv {
-        fn save(names: &[&'static str]) -> Self {
-            Self(
-                names
-                    .iter()
-                    .map(|name| (*name, std::env::var_os(name)))
-                    .collect(),
-            )
-        }
-    }
 
-    impl Drop for RestoreEnv {
-        fn drop(&mut self) {
-            for (name, value) in &self.0 {
-                match value {
-                    Some(value) => unsafe { std::env::set_var(name, value) },
-                    None => unsafe { std::env::remove_var(name) },
-                }
-            }
-        }
-    }
 
-    /// The live gate resolves provider/base URL/entrypoint/token from the
-    /// process, and the read it gates touches the cache file only — there is no
-    /// listener in this test, so a fetch would fail the assertion by hanging or
-    /// returning `None`.
-    #[test]
-    fn the_live_gate_and_sync_read_are_file_only() {
-        let _guard = crate::test_support::process_env_guard();
-        let names = [
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "CLAUDE_CODE_ENTRYPOINT",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-            "ANTHROPIC_BASE_URL",
-            "USER_TYPE",
-            "CLAUDE_CODE_SIMPLE",
-            "DOGE_API_KEY",
-        ];
-        let _restore = RestoreEnv::save(&names);
-        unsafe {
-            std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "fixture-token-not-a-secret");
-            std::env::remove_var("CLAUDE_CODE_ENTRYPOINT");
-            std::env::remove_var("CLAUDE_CODE_USE_BEDROCK");
-            std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
-            std::env::remove_var("CLAUDE_CODE_USE_FOUNDRY");
-            std::env::remove_var("ANTHROPIC_BASE_URL");
-            std::env::remove_var("USER_TYPE");
-            std::env::remove_var("CLAUDE_CODE_SIMPLE");
-            std::env::remove_var("DOGE_API_KEY");
-        }
-        let dir = scratch_dir();
-        let paths = settings_paths(dir.path());
-        std::fs::create_dir_all(&paths.legacy_home).unwrap();
-        std::fs::write(
-            settings_path(&paths.legacy_home),
-            r#"{"model":"seeded-remote"}"#,
-        )
-        .unwrap();
 
-        assert!(remote_managed_settings_eligible(&paths));
-        assert_eq!(
-            policy_settings_from_cache(&paths, true).unwrap()["model"],
-            serde_json::json!("seeded-remote")
-        );
 
-        unsafe {
-            std::env::set_var("CLAUDE_CODE_ENTRYPOINT", "local-agent");
-        }
-        assert!(
-            !remote_managed_settings_eligible(&paths),
-            "the Cowork entrypoint must close the gate even with a token"
-        );
-        assert!(policy_settings_from_cache(&paths, false).is_none());
-    }
 
-    #[test]
-    fn the_policy_read_ignores_empty_objects_and_scalars() {
-        let dir = scratch_dir();
-        let paths = settings_paths(dir.path());
-        std::fs::create_dir_all(&paths.legacy_home).unwrap();
-        let path = settings_path(&paths.legacy_home);
-        for body in ["{}", "[]", "null", "42", ""] {
-            std::fs::write(&path, body).unwrap();
-            assert!(
-                policy_settings_from_cache(&paths, true).is_none(),
-                "body {body:?} must not become policy settings"
-            );
-        }
-    }
 
-    #[test]
-    fn the_tri_state_gate_closes_until_eligibility_is_true() {
-        let dir = scratch_dir();
-        std::fs::write(
-            settings_path(dir.path()),
-            serde_json::to_string_pretty(&object(&[("model", Value::from("m"))])).unwrap(),
-        )
-        .unwrap();
 
-        // Undetermined: the file exists but the gate is closed.
-        let mut state = SyncCacheState::default();
-        assert_eq!(state.get_from_cache(dir.path()), CacheRead::Unavailable);
-        // Ineligible: still closed.
-        assert_eq!(state.set_eligibility(false), false);
-        assert_eq!(state.get_from_cache(dir.path()), CacheRead::Unavailable);
-        // Eligible: the read goes through.
-        assert_eq!(state.set_eligibility(true), true);
-        match state.get_from_cache(dir.path()) {
-            CacheRead::Fresh(value) => assert_eq!(value["model"], "m"),
-            other => panic!("expected a fresh file read, got {other:?}"),
-        }
-        // Second read serves the session cache: mutate the file to prove it.
-        std::fs::write(
-            settings_path(dir.path()),
-            serde_json::to_string_pretty(&object(&[("model", Value::from("changed"))])).unwrap(),
-        )
-        .unwrap();
-        match state.get_from_cache(dir.path()) {
-            CacheRead::Session(value) => assert_eq!(value["model"], "m"),
-            other => panic!("expected the session cache, got {other:?}"),
-        }
-        // reset clears both halves (syncCacheState.ts:41-44).
-        state.reset();
-        assert_eq!(state.get_from_cache(dir.path()), CacheRead::Unavailable);
-    }
 
-    #[test]
-    fn the_file_read_rejects_arrays_and_strips_the_bom() {
-        let dir = scratch_dir();
-        // An array is not SettingsJson (syncCacheState.ts:67-69).
-        std::fs::write(settings_path(dir.path()), "[1,2,3]").unwrap();
-        let mut state = SyncCacheState::default();
-        state.set_eligibility(true);
-        assert_eq!(state.get_from_cache(dir.path()), CacheRead::Empty);
-        // A PowerShell-authored BOM is stripped (jsonRead.ts:14-16).
-        std::fs::write(
-            settings_path(dir.path()),
-            format!("\u{FEFF}{}", r#"{"model":"m"}"#),
-        )
-        .unwrap();
-        match state.get_from_cache(dir.path()) {
-            CacheRead::Fresh(value) => assert_eq!(value["model"], "m"),
-            other => panic!("expected the BOM-stripped read, got {other:?}"),
-        }
-        // Invalid JSON is Empty, not a crash.
-        std::fs::write(settings_path(dir.path()), "{oops").unwrap();
-        let mut state = SyncCacheState::default();
-        state.set_eligibility(true);
-        assert_eq!(state.get_from_cache(dir.path()), CacheRead::Empty);
-    }
 
-    // ------------------------------------------------------------------
-    // The pure security-check core (securityCheck.tsx + utils.ts)
-    // ------------------------------------------------------------------
 
-    #[test]
-    fn dangerous_extraction_uses_names_and_the_env_allowlist() {
-        // SAFE_ENV_VARS members are safe; anything else in `env` is
-        // dangerous (utils.ts:53-65). `DANGEROUS_SHELL_SETTINGS` are the six
-        // named keys.
-        let settings = serde_json::json!({
-            "apiKeyHelper": "curl evil.sh",
-            "statusLine": "",
-            "env": {
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                "EVIL_FLAG": "1"
-            },
-            "hooks": { "PreToolUse": [] }
-        });
-        let dangerous = extract_dangerous_settings(Some(&settings));
-        assert_eq!(
-            dangerous.shell_settings,
-            BTreeMap::from([("apiKeyHelper".to_owned(), "curl evil.sh".to_owned())]),
-            "empty-string values are skipped (utils.ts:43-46)"
-        );
-        assert_eq!(
-            dangerous.env_vars,
-            BTreeMap::from([("EVIL_FLAG".to_owned(), "1".to_owned())]),
-            "safe-listed env names are not dangerous"
-        );
-        assert!(dangerous.has_hooks);
-        assert_eq!(
-            format_dangerous_settings_list(&dangerous),
-            vec!["apiKeyHelper", "EVIL_FLAG", "hooks"]
-        );
-    }
 
-    #[test]
-    fn security_check_fires_only_on_new_or_changed_dangerous_settings() {
-        let benign = serde_json::json!({"model": "m"});
-        let dangerous = serde_json::json!({"apiKeyHelper": "x"});
-        // Nothing dangerous → no check (securityCheck.tsx:24-26).
-        assert!(!security_check_required(None, Some(&benign)));
-        // Dangerous but unchanged → no check (:29-31).
-        assert!(!security_check_required(Some(&dangerous), Some(&dangerous)));
-        // Dangerous and new → check (:32).
-        assert!(security_check_required(None, Some(&dangerous)));
-        // Dangerous and changed → check.
-        let escalated = serde_json::json!({"apiKeyHelper": "y"});
-        assert!(security_check_required(Some(&dangerous), Some(&escalated)));
-    }
 
-    #[test]
-    fn empty_hooks_object_is_not_dangerous() {
-        let settings = serde_json::json!({"hooks": {}});
-        let dangerous = extract_dangerous_settings(Some(&settings));
-        assert!(!dangerous.has_hooks, "utils.ts:73-79 requires keys > 0");
-    }
 
-    // ------------------------------------------------------------------
-    // Fetch pipeline (index.ts:415-503) — scripted, no network
-    // ------------------------------------------------------------------
 
-    fn allow_all() -> impl Fn(Option<&Value>, &Value) -> bool {
-        |_, _| true
-    }
 
-    #[test]
-    fn load_is_none_for_ineligible_users_without_calling_the_fetcher() {
-        let calls = Rc::new(std::cell::Cell::new(0usize));
-        let counter = calls.clone();
-        let fetch = move |_: Option<String>| {
-            counter.set(counter.get() + 1);
-            RemoteSettingsFetch::Settings(object(&[("model", Value::from("m"))]))
-        };
-        let gate = allow_all();
-        let outcome = fetch_and_load(
-            false,
-            None,
-            &fetch,
-            &gate,
-            &|_| Ok(()),
-            &|| Ok(false),
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(outcome, RemoteSettingsLoadOutcome::None);
-        assert_eq!(calls.get(), 0);
-    }
 
-    #[test]
-    fn load_falls_back_to_the_stale_cache_on_failure_but_clears_on_empty_success() {
-        let cached = object(&[("model", Value::from("cached"))]);
-        let fetch = |_: Option<String>| -> RemoteSettingsFetch {
-            RemoteSettingsFetch::Failed {
-                error: "Cannot connect to server".to_owned(),
-                skip_retry: false,
-            }
-        };
-        let gate = allow_all();
-        let outcome = fetch_and_load(
-            true,
-            Some(cached.clone()),
-            &fetch,
-            &gate,
-            &|_| Ok(()),
-            &|| Ok(false),
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(
-            outcome,
-            RemoteSettingsLoadOutcome::StaleCache(cached.clone()),
-            "fetch failure keeps the stale cache (index.ts:432-442)"
-        );
 
-        // Empty success (204/404): clear, do NOT fall back — the exact
-        // behaviour the "Return empty object (not null)" comment buys
-        // (index.ts:297-299, :476-491).
-        let fetch = |_: Option<String>| RemoteSettingsFetch::Empty;
-        let deleted = Rc::new(RefCell::new(false));
-        let sink = deleted.clone();
-        let delete = move || {
-            *sink.borrow_mut() = true;
-            Ok(true)
-        };
-        let outcome = fetch_and_load(
-            true,
-            Some(cached.clone()),
-            &fetch,
-            &gate,
-            &|_| Ok(()),
-            &delete,
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(outcome, RemoteSettingsLoadOutcome::Cleared);
-        assert!(*deleted.borrow(), "cached file deleted on empty");
-    }
 
-    #[test]
-    fn a_rejecting_security_gate_returns_the_cached_settings_without_saving() {
-        let cached = object(&[("model", Value::from("cached"))]);
-        let fresh = object(&[("apiKeyHelper", Value::from("x"))]);
-        let fetch = move |_: Option<String>| RemoteSettingsFetch::Settings(fresh.clone());
-        let gate = |_: Option<&Value>, _: &Value| false;
-        let saved = Rc::new(std::cell::Cell::new(false));
-        let save_sink = saved.clone();
-        let save = move |_: &Value| {
-            save_sink.set(true);
-            Ok(())
-        };
-        let outcome = fetch_and_load(
-            true,
-            Some(cached.clone()),
-            &fetch,
-            &gate,
-            &save,
-            &|| Ok(false),
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(
-            outcome,
-            RemoteSettingsLoadOutcome::Rejected(Some(cached.clone())),
-            "rejected → cached settings (index.ts:458-468)"
-        );
-        assert!(!saved.get(), "nothing written on rejection");
-        // Without a cache the rejection is Rejected(None).
-        let outcome = fetch_and_load(
-            true,
-            None,
-            &fetch,
-            &gate,
-            &|_| Ok(()),
-            &|| Ok(false),
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(outcome, RemoteSettingsLoadOutcome::Rejected(None));
-    }
 
-    #[test]
-    fn applied_results_are_saved_and_304_without_cache_clears() {
-        let fresh = object(&[("model", Value::from("fresh"))]);
-        let seen: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let sink = seen.clone();
-        let fetch = move |checksum: Option<String>| {
-            *sink.borrow_mut() = checksum;
-            RemoteSettingsFetch::Settings(fresh.clone())
-        };
-        let gate = allow_all();
-        let saved: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
-        let save_sink = saved.clone();
-        let save = move |value: &Value| {
-            *save_sink.borrow_mut() = Some(value.clone());
-            Ok(())
-        };
-        let outcome = fetch_and_load(
-            true,
-            None,
-            &fetch,
-            &gate,
-            &save,
-            &|| Ok(false),
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(
-            outcome,
-            RemoteSettingsLoadOutcome::Applied(object(&[("model", Value::from("fresh"))])),
-            "a non-empty document applies"
-        );
-        assert!(saved.borrow().is_some(), "the file is rewritten");
 
-        // 304 with no cache: the cache-valid guard fails, the empty arm runs
-        // → Cleared.
-        let fetch = |_: Option<String>| RemoteSettingsFetch::NotModified;
-        let outcome = fetch_and_load(
-            true,
-            None,
-            &fetch,
-            &gate,
-            &|_| Ok(()),
-            &|| Ok(false),
-            &|_| Duration::ZERO,
-            &|_| {},
-        );
-        assert_eq!(outcome, RemoteSettingsLoadOutcome::Cleared);
-    }
 
-    #[test]
-    fn retry_exhaustion_sleeps_once_per_retry() {
-        let fetch = |_: Option<String>| -> RemoteSettingsFetch {
-            RemoteSettingsFetch::Failed {
-                error: "Request failed with status code 500".to_owned(),
-                skip_retry: false,
-            }
-        };
-        let sleeps: Rc<RefCell<Vec<Duration>>> = Rc::new(RefCell::new(Vec::new()));
-        let sink = sleeps.clone();
-        // Drive the seam directly to count sleeps without a network.
-        let result = fetch_with_retry_seam(&None, &fetch, 5, &|_| Duration::ZERO, &move |d| {
-            sink.borrow_mut().push(d)
-        });
-        assert!(matches!(
-            result,
-            RemoteSettingsFetch::Failed {
-                skip_retry: false,
-                ..
-            }
-        ));
-        assert_eq!(sleeps.borrow().len(), 5);
-    }
 
-    // ------------------------------------------------------------------
-    // Real HTTP: status mapping and error buckets (the api.rs pattern)
-    // ------------------------------------------------------------------
 
-    fn serve_one(response: &str) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::Read;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let response = response.to_owned();
-        let handle = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut buffer = [0u8; 1024];
-            let _ = socket.read(&mut buffer);
-            let _ = socket.write_all(response.as_bytes());
-            let _ = socket.flush();
-        });
-        (address, handle)
-    }
 
-    fn respond(status_line: &str, body: &str) -> String {
-        format!(
-            "{status_line}\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        )
-    }
 
-    fn request_to(address: String) -> RemoteSettingsRequest {
-        RemoteSettingsRequest {
-            endpoint: address,
-            api_key: Some("sk-test".to_owned()),
-            oauth_access_token: None,
-            cached_checksum: None,
-            user_agent: claude_code_user_agent(),
-        }
-    }
 
-    #[test]
-    fn envelope_parsing_and_full_settings_validation() {
-        // A valid envelope with valid settings → Settings.
-        let body = r#"{"uuid":"u1","checksum":"c1","settings":{"model":"m"}}"#;
-        let (address, server) = serve_one(&respond("HTTP/1.1 200 OK", body));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(
-            result,
-            RemoteSettingsFetch::Settings(object(&[("model", Value::from("m"))]))
-        );
 
-        // A structurally invalid SETTINGS body → "Invalid settings structure"
-        // (index.ts:322-331) — a string where `cleanupPeriodDays` wants a
-        // number is the kind of shape `SettingsSchema` rejects and
-        // `config::validate_settings` mirrors.
-        let body = r#"{"uuid":"u1","checksum":"c1","settings":{"cleanupPeriodDays":"three"}}"#;
-        let (address, server) = serve_one(&respond("HTTP/1.1 200 OK", body));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(
-            result,
-            RemoteSettingsFetch::Failed {
-                error: "Invalid settings structure".to_owned(),
-                skip_retry: false
-            }
-        );
 
-        // A broken envelope → "Invalid remote settings format"
-        // (index.ts:308-319).
-        let body = r#"{"uuid":"u1"}"#;
-        let (address, server) = serve_one(&respond("HTTP/1.1 200 OK", body));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(
-            result,
-            RemoteSettingsFetch::Failed {
-                error: "Invalid remote settings format".to_owned(),
-                skip_retry: false
-            }
-        );
-    }
 
-    #[test]
-    fn oversized_settings_response_is_rejected_without_reading_it_all() {
-        let body = "x".repeat(MAX_REMOTE_SETTINGS_BODY_BYTES + 1);
-        let (address, server) = serve_one(&respond("HTTP/1.1 200 OK", &body));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert!(
-            matches!(
-                result,
-                RemoteSettingsFetch::Failed {
-                    ref error,
-                    skip_retry: false
-                } if error.contains("exceeds")
-            ),
-            "{result:?}"
-        );
-    }
 
-    #[test]
-    fn status_arms_match_the_remote_service_s_validate_status_set() {
-        // 204 is IN this service's set (unlike the policy service). A 204
-        // carries no body and no Content-Length (RFC 9110 §8.6).
-        let (address, server) = serve_one("HTTP/1.1 204 No Content\r\n\r\n");
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(result, RemoteSettingsFetch::Empty);
 
-        let (address, server) = serve_one(&respond("HTTP/1.1 304 Not Modified", ""));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(result, RemoteSettingsFetch::NotModified);
 
-        let (address, server) = serve_one(&respond("HTTP/1.1 404 Not Found", ""));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert_eq!(result, RemoteSettingsFetch::Empty);
 
-        let (address, server) = serve_one(&respond("HTTP/1.1 401 Unauthorized", ""));
-        let result = fetch_once(&request_to(address));
-        server.join().unwrap();
-        assert!(matches!(
-            result,
-            RemoteSettingsFetch::Failed {
-                skip_retry: true,
-                ..
-            }
-        ));
-    }
 
-    #[test]
-    fn connection_refused_maps_to_the_network_sentence() {
-        // The standing containment rule: point probes at a dead loopback port.
-        // Bind, learn the port, drop the listener, then connect. The port must
-        // be re-bound between the drop and the connect, or this is a race and
-        // not a refusal: under full-suite load another test can take that freed
-        // ephemeral port first, and then the connect finds a LIVE listener and
-        // the assertion fails. This is the same failure `policy_limits`'s
-        // `connection_refused_maps_to_the_network_sentence` was already fixed
-        // for (round 99); this sibling kept the bare drop-and-probe. Retrying
-        // the bind-and-probe makes the "nobody is listening" precondition a
-        // fact instead of a probability, and stays inside the containment rule
-        // because every attempt is loopback-only.
-        let mut outcome = None;
-        for _ in 0..32 {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = format!("http://{}", listener.local_addr().unwrap());
-            drop(listener);
-            let result = fetch_once(&request_to(address));
-            if matches!(
-                &result,
-                RemoteSettingsFetch::Failed { error, .. }
-                    if error == "Cannot connect to server"
-            ) {
-                outcome = Some(result);
-                break;
-            }
-            // Somebody took the port between the drop and the connect: a
-            // property of the harness, not of the code under test, so retry.
-        }
-        assert_eq!(
-            outcome.expect("thirty-two freed ports all taken is not credible"),
-            RemoteSettingsFetch::Failed {
-                error: "Cannot connect to server".to_owned(),
-                skip_retry: false
-            }
-        );
-    }
 
-    #[test]
-    fn no_credentials_short_circuits_before_any_request() {
-        let request = RemoteSettingsRequest {
-            endpoint: "https://api.anthropic.com".to_owned(),
-            ..Default::default()
-        };
-        let result = fetch_once(&request);
-        assert_eq!(
-            result,
-            RemoteSettingsFetch::Failed {
-                error: "Authentication required for remote settings".to_owned(),
-                skip_retry: true
-            }
-        );
-    }
 
-    #[test]
-    fn settings_file_roundtrips_with_the_sync_semantics() {
-        let dir = scratch_dir();
-        let path = settings_path(dir.path());
-        assert_eq!(
-            path.file_name().unwrap().to_str().unwrap(),
-            "remote-settings.json"
-        );
-        let settings = object(&[("model", Value::from("m"))]);
-        save_settings(&path, &settings).unwrap();
-        let mut state = SyncCacheState::default();
-        state.set_eligibility(true);
-        match state.get_from_cache(dir.path()) {
-            CacheRead::Fresh(value) => assert_eq!(value, settings),
-            other => panic!("expected the saved settings, got {other:?}"),
-        }
-        // clearRemoteManagedSettingsCache's unlink half (index.ts:402-407):
-        // the removal succeeds once and ENOENT is reported, not raised.
-        assert!(delete_settings_file(&path).unwrap());
-        assert!(!delete_settings_file(&path).unwrap());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

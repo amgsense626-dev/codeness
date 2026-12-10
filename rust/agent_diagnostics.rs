@@ -1000,681 +1000,681 @@ fn capture_diagnostics(runtime: &mut AgentRuntimeMonitor, agent_id: &str) -> Res
         .map_err(anyhow::Error::msg)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent_health::HealthCheckResult;
 
-    fn request(agent_id: &str) -> crate::agents::SubagentRequest {
-        crate::agents::SubagentRequest {
-            agent_id: agent_id.to_owned(),
-            session_id: "session".to_owned(),
-            parent_tool_use_id: None,
-            agent_type: "general-purpose".to_owned(),
-            system_prompt: String::new(),
-            builtin_identity: None,
-            model_from_agent_selector: false,
-            prompt: "p".to_owned(),
-            tools: Vec::new(),
-            model: None,
-            model_tier: None,
-            effort: None,
-            permission_mode: None,
-            max_turns: None,
-            cwd: std::env::temp_dir(),
-            additional_contexts: Vec::new(),
-            initial_user_message: None,
-            is_async: false,
-            background: false,
-            parent_advertised_tools: None,
-            critical_system_reminder: None,
-        }
-    }
 
-    #[test]
-    fn failed_start_releases_the_lifecycle_id_for_a_retry() {
-        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new()));
-        {
-            let mut runtime = runtime.lock().unwrap();
-            // Leave a stale execution context so `start_inner` fails after the
-            // lifecycle has already moved to `Starting`.
-            runtime
-                .executor
-                .start(
-                    "agent-retry".to_owned(),
-                    "general-purpose".to_owned(),
-                    "session".to_owned(),
-                    ResourceLimits::default(),
-                )
-                .unwrap();
-        }
 
-        let error = match AgentRuntimeMonitor::start(&runtime, &request("agent-retry")) {
-            Ok(_) => panic!("a duplicate execution context must fail the start"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("already exists"), "{error}");
 
-        let mut runtime = runtime.lock().unwrap();
-        assert!(
-            runtime.lifecycle.get_state("agent-retry").is_none(),
-            "a failed start must not leave a terminal lifecycle entry behind"
-        );
-        runtime
-            .lifecycle
-            .create_agent("agent-retry".to_owned())
-            .expect("the released id must be reusable");
-    }
 
-    #[test]
-    fn monitor_reports_the_remaining_run_deadline() {
-        let limits = ResourceLimits {
-            max_duration: Some(Duration::from_secs(60)),
-            ..ResourceLimits::default()
-        };
-        let runtime = Arc::new(Mutex::new(
-            AgentRuntimeMonitor::new().with_resource_limits(limits),
-        ));
-        let monitor =
-            AgentRuntimeMonitor::start(&runtime, &request("agent-deadline")).expect("start");
-        let remaining = monitor.time_remaining().expect("deadline is configured");
-        assert!(
-            remaining <= Duration::from_secs(60),
-            "remaining {remaining:?}"
-        );
-        monitor
-            .finish(AgentTerminalOutcome::Completed, None)
-            .expect("settle");
-    }
 
-    /// Regression for an explicitly configured 16 000-token response limit.
-    ///
-    /// Every `complete_turn` runs `ensure_limits_and_health`, which used to
-    /// compare that bound against the run's CUMULATIVE output. A subagent that
-    /// was working normally therefore died mid-run — "Maximum output tokens
-    /// exceeded: 17000 > 16000" — and settled as `Failed`. The bound is a
-    /// per-response one, so twenty 1 000-token turns must all be accepted.
-    #[test]
-    fn a_healthy_multi_turn_run_is_not_killed_by_its_cumulative_output() {
-        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
-            ResourceLimits {
-                max_output_tokens: Some(16_000),
-                ..ResourceLimits::default()
-            },
-        )));
-        let monitor =
-            AgentRuntimeMonitor::start(&runtime, &request("agent-budget")).expect("start");
-        for _ in 0..20 {
-            monitor.begin_turn().expect("the turn cap is far away");
-            monitor
-                .complete_turn(20_000, 1_000, Duration::from_millis(5), true)
-                .expect("a per-response token bound must not end the run");
-            monitor
-                .begin_tool_call()
-                .expect("the tool-call cap is far away");
-            monitor
-                .complete_tool_call("Read", Duration::from_millis(1), true, None)
-                .expect("a healthy call must not trip the health checks");
-        }
-        let report = monitor
-            .finish(AgentTerminalOutcome::Completed, None)
-            .expect("settle");
-        assert!(
-            !report
-                .diagnostics
-                .contains("Maximum output tokens exceeded"),
-            "{}",
-            report.diagnostics
-        );
-    }
 
-    /// A settlement that cannot build its text report must still release the
-    /// agent's live bookkeeping.
-    ///
-    /// The `?` on `capture_diagnostics` used to return before `release_agent`,
-    /// so one failed report stranded the execution context, metrics, health
-    /// monitor and a terminal lifecycle entry for the rest of the process — and
-    /// the next `start` for that id (an in-process `SendMessage` resume) failed
-    /// with "Agent X already exists in lifecycle manager".
-    #[test]
-    fn a_settlement_that_cannot_capture_its_report_still_releases_the_id() {
-        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new()));
-        let monitor = AgentRuntimeMonitor::start(&runtime, &request("agent-leak")).expect("start");
-        // Simulate the state a concurrent settle (or a poisoned lock) leaves
-        // behind: the metrics the report is built from are gone.
-        let _ = runtime.lock().unwrap().metrics.remove_agent("agent-leak");
 
-        let error = monitor
-            .finish(AgentTerminalOutcome::Failed, None)
-            .expect_err("the report cannot be captured");
-        assert!(
-            format!("{error:#}").contains("capture diagnostics"),
-            "{error:#}"
-        );
 
-        let mut runtime = runtime.lock().unwrap();
-        assert!(runtime.executor.get("agent-leak").is_none());
-        assert!(runtime.metrics.get_metrics("agent-leak").is_none());
-        assert!(!runtime.health.contains_key("agent-leak"));
-        runtime
-            .lifecycle
-            .create_agent("agent-leak".to_owned())
-            .expect("the released id must be reusable");
-    }
 
-    #[test]
-    fn test_diagnostics_creation() {
-        let metrics = MetricsSnapshot::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
 
-        let health = HealthStatus::new(vec![HealthCheckResult::ok("check1", "ok")]);
 
-        let diagnostics = AgentDiagnostics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            AgentLifecycleState::Running,
-            metrics,
-            health,
-            None,
-        );
 
-        assert_eq!(diagnostics.agent_id, "agent1");
-        assert!(diagnostics.is_running);
-        assert!(!diagnostics.recommendations.is_empty());
-    }
 
-    /// A run at 90% of its turn budget is healthy, so the diagnostics list must
-    /// describe it as approaching the limit rather than as an exceeded one.
-    #[test]
-    fn resource_warnings_do_not_report_a_healthy_run_as_exceeded() {
-        let metrics = MetricsSnapshot::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
-        let health = HealthStatus::new(vec![HealthCheckResult::ok("check1", "ok")]);
-        let mut context = AgentExecutionContext::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            ResourceLimits {
-                max_turns: Some(10),
-                max_memory_mb: None,
-                ..ResourceLimits::default()
-            },
-        );
-        context.usage.turns = 9;
 
-        let diagnostics = AgentDiagnostics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            AgentLifecycleState::Running,
-            metrics,
-            health,
-            Some(&context),
-        );
-        assert!(!diagnostics.resource_warnings.is_empty());
-        assert!(diagnostics.resource_critical.is_empty());
-        for warning in &diagnostics.resource_warnings {
-            assert!(!warning.contains("exceeded"), "{warning}");
-        }
-        assert!(
-            diagnostics
-                .resource_warnings
-                .iter()
-                .any(|warning| warning.contains("Approaching")),
-            "{:?}",
-            diagnostics.resource_warnings
-        );
-    }
 
-    #[test]
-    fn test_text_export() {
-        let metrics = MetricsSnapshot::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
 
-        let health = HealthStatus::new(vec![]);
 
-        let diagnostics = AgentDiagnostics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            AgentLifecycleState::Running,
-            metrics,
-            health,
-            None,
-        );
 
-        let text = diagnostics.to_text();
-        assert!(text.contains("Agent Diagnostics"));
-        assert!(text.contains("agent1"));
-    }
 
-    #[test]
-    fn test_json_export() {
-        let metrics = MetricsSnapshot::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
 
-        let health = HealthStatus::new(vec![]);
 
-        let diagnostics = AgentDiagnostics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            AgentLifecycleState::Running,
-            metrics,
-            health,
-            None,
-        );
 
-        let json = diagnostics.to_json().unwrap();
-        assert!(json.contains("agent_id"));
-        assert!(json.contains("agent1"));
-    }
 
-    #[test]
-    fn test_prometheus_export() {
-        let metrics = MetricsSnapshot::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
 
-        let health = HealthStatus::new(vec![]);
 
-        let diagnostics = AgentDiagnostics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            AgentLifecycleState::Running,
-            metrics,
-            health,
-            None,
-        );
 
-        let prom = diagnostics.to_prometheus();
-        assert!(prom.contains("agent_health_score"));
-        assert!(prom.contains("agent_turns_total"));
-    }
 
-    #[test]
-    fn terminal_release_frees_the_id_but_keeps_the_report() {
-        let mut runtime = AgentRuntimeMonitor::new();
-        let limits = ResourceLimits::default();
-        runtime
-            .lifecycle
-            .create_agent("agent-1".to_owned())
-            .unwrap();
-        runtime
-            .executor
-            .start(
-                "agent-1".to_owned(),
-                "general-purpose".to_owned(),
-                "session".to_owned(),
-                limits.clone(),
-            )
-            .unwrap();
-        runtime
-            .metrics
-            .start_agent(
-                "agent-1".to_owned(),
-                "general-purpose".to_owned(),
-                "session".to_owned(),
-            )
-            .unwrap();
-        runtime.health.insert(
-            "agent-1".to_owned(),
-            HealthMonitor::new(CompositeHealthCheck::with_defaults()),
-        );
-        runtime
-            .lifecycle
-            .transition("agent-1", AgentLifecycleState::Starting)
-            .unwrap();
-        runtime
-            .lifecycle
-            .transition("agent-1", AgentLifecycleState::Running)
-            .unwrap();
-        runtime
-            .lifecycle
-            .transition("agent-1", AgentLifecycleState::Stopping)
-            .unwrap();
-        runtime
-            .lifecycle
-            .transition("agent-1", AgentLifecycleState::Stopped)
-            .unwrap();
-        runtime.retain_diagnostics("agent-1".to_owned(), "report".to_owned());
 
-        runtime.release_agent("agent-1");
 
-        assert!(runtime.lifecycle.get_lifecycle("agent-1").is_none());
-        assert!(runtime.executor.get("agent-1").is_none());
-        assert!(runtime.metrics.get_metrics("agent-1").is_none());
-        assert!(!runtime.health.contains_key("agent-1"));
-        assert_eq!(runtime.last_diagnostics("agent-1"), Some("report"));
 
-        // A reused id starts from a clean slate.
-        runtime
-            .lifecycle
-            .create_agent("agent-1".to_owned())
-            .expect("released id must be reusable");
-    }
 
-    #[test]
-    fn retained_diagnostics_are_bounded() {
-        let mut runtime = AgentRuntimeMonitor::new();
-        for index in 0..(MAX_RETAINED_DIAGNOSTICS + 8) {
-            runtime.retain_diagnostics(format!("agent-{index}"), "report".to_owned());
-        }
-        assert_eq!(runtime.diagnostics.len(), MAX_RETAINED_DIAGNOSTICS);
-        assert!(runtime.last_diagnostics("agent-0").is_none());
-        assert!(runtime.last_diagnostics("agent-7").is_none());
-        assert!(
-            runtime
-                .last_diagnostics(&format!("agent-{}", MAX_RETAINED_DIAGNOSTICS + 7))
-                .is_some()
-        );
-    }
 
-    #[test]
-    fn test_recommendations() {
-        let mut metrics = MetricsSnapshot::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
 
-        // Set up poor metrics
-        metrics.total_turns = 10;
-        metrics.successful_turns = 2;
-        metrics.turn_success_rate = 20.0;
 
-        let health = HealthStatus::new(vec![HealthCheckResult::error("test", "test error")]);
 
-        let diagnostics = AgentDiagnostics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            AgentLifecycleState::Running,
-            metrics,
-            health,
-            None,
-        );
 
-        assert!(!diagnostics.recommendations.is_empty());
-        assert!(
-            diagnostics
-                .recommendations
-                .iter()
-                .any(|r| r.contains("success rate"))
-        );
-    }
-    #[test]
-    fn continuation_request_is_billed_without_spending_a_logical_turn() {
-        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
-            ResourceLimits {
-                max_turns: Some(1),
-                max_input_tokens: Some(20),
-                max_output_tokens: Some(12),
-                max_memory_mb: None,
-                ..ResourceLimits::default()
-            },
-        )));
-        let monitor =
-            AgentRuntimeMonitor::start(&runtime, &request("recovery-accounting")).unwrap();
-        monitor.begin_turn().unwrap();
-        monitor
-            .complete_continuation_request(7, 12, Duration::from_millis(5))
-            .unwrap();
-        monitor
-            .begin_turn()
-            .expect("the same logical turn may continue");
-        monitor
-            .complete_turn(18, 2, Duration::from_millis(7), true)
-            .unwrap();
-        let error = monitor
-            .begin_turn()
-            .expect_err("a second logical turn is forbidden");
-        assert_eq!(
-            crate::agent_execution::limit_exceeded(&error)
-                .unwrap()
-                .limit(),
-            &crate::agent_execution::ResourceLimitExceeded::MaxTurns { limit: 1, used: 1 }
-        );
-        let context = runtime
-            .lock()
-            .unwrap()
-            .executor
-            .get("recovery-accounting")
-            .unwrap();
-        let context = context.lock().unwrap();
-        assert_eq!(context.usage.turns, 1);
-        assert_eq!(context.usage.requests, 2);
-        assert_eq!(context.usage.input_tokens, 25);
-        assert_eq!(context.usage.output_tokens, 14);
-        assert_eq!(context.usage.last_turn_input_tokens, 18);
-        assert_eq!(context.usage.last_turn_output_tokens, 2);
-        let latency = context.metrics.lock().unwrap();
-        assert_eq!(latency.turns_completed, 1);
-        assert_eq!(latency.requests_completed, 2);
-        assert_eq!(latency.total_turn_duration, Duration::from_millis(12));
-        assert_eq!(latency.last_turn_duration, Some(Duration::from_millis(7)));
-        drop(latency);
-        drop(context);
-        let metrics = runtime
-            .lock()
-            .unwrap()
-            .metrics
-            .get_metrics("recovery-accounting")
-            .unwrap();
-        let snapshot = metrics.lock().unwrap().snapshot();
-        assert_eq!(snapshot.total_requests, 2);
-        assert_eq!(snapshot.total_turns, 1);
-        assert_eq!(snapshot.successful_turns, 1);
-        assert_eq!(snapshot.failed_turns, 0);
-        assert!(
-            !snapshot.has_errors,
-            "a bounded continuation is not a failed turn"
-        );
-        assert_eq!(snapshot.input_tokens, 25);
-        assert_eq!(snapshot.output_tokens, 14);
-        monitor
-            .finish(AgentTerminalOutcome::Completed, None)
-            .unwrap();
-    }
 
-    #[test]
-    fn continuation_request_enforces_input_and_output_bounds_before_another_request() {
-        use crate::agent_execution::{ResourceLimitExceeded, limit_exceeded};
-        for (max_input_tokens, max_output_tokens, expected) in [
-            (
-                Some(8),
-                None,
-                ResourceLimitExceeded::MaxInputTokens { limit: 8, used: 9 },
-            ),
-            (
-                None,
-                Some(6),
-                ResourceLimitExceeded::MaxOutputTokens { limit: 6, used: 7 },
-            ),
-        ] {
-            let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
-                ResourceLimits {
-                    max_turns: Some(1),
-                    max_input_tokens,
-                    max_output_tokens,
-                    max_memory_mb: None,
-                    ..ResourceLimits::default()
-                },
-            )));
-            let monitor =
-                AgentRuntimeMonitor::start(&runtime, &request("recovery-token-cap")).unwrap();
-            monitor.begin_turn().unwrap();
-            let error = monitor
-                .complete_continuation_request(9, 7, Duration::from_millis(2))
-                .unwrap_err();
-            assert_eq!(limit_exceeded(&error).unwrap().limit(), &expected);
-            let next = monitor
-                .begin_turn()
-                .expect_err("a continuation cannot bypass its token bound");
-            assert_eq!(limit_exceeded(&next).unwrap().limit(), &expected);
-            monitor
-                .with_context(|context| {
-                    assert_eq!(context.usage.turns, 0);
-                    assert_eq!(context.usage.requests, 1);
-                    assert_eq!(context.usage.input_tokens, 9);
-                    assert_eq!(context.usage.output_tokens, 7);
-                    Ok(())
-                })
-                .unwrap();
-            monitor
-                .finish(AgentTerminalOutcome::Failed, Some(error.to_string()))
-                .unwrap();
-        }
-    }
 
-    #[test]
-    fn continuation_request_keeps_cancellation_and_deadline_admission_checks() {
-        for cancel in [true, false] {
-            let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
-                ResourceLimits {
-                    max_turns: Some(1),
-                    max_memory_mb: None,
-                    ..ResourceLimits::default()
-                },
-            )));
-            let monitor =
-                AgentRuntimeMonitor::start(&runtime, &request("recovery-admission")).unwrap();
-            monitor.begin_turn().unwrap();
-            monitor
-                .complete_continuation_request(3, 4, Duration::from_millis(1))
-                .unwrap();
-            monitor
-                .with_context(|context| {
-                    if cancel {
-                        context.request_cancel();
-                    } else {
-                        context.set_deadline(std::time::Instant::now() - Duration::from_secs(1));
-                    }
-                    Ok(())
-                })
-                .unwrap();
-            let error = monitor
-                .begin_turn()
-                .expect_err("recovery must not skip admission checks");
-            assert!(
-                error.to_string().contains(if cancel {
-                    "cancelled"
-                } else {
-                    "deadline exceeded"
-                }),
-                "{error:#}"
-            );
-            monitor
-                .with_context(|context| {
-                    assert_eq!(context.usage.requests, 1);
-                    assert_eq!(context.usage.turns, 0);
-                    Ok(())
-                })
-                .unwrap();
-            monitor
-                .finish(AgentTerminalOutcome::Failed, Some(error.to_string()))
-                .unwrap();
-        }
-    }
 
-    #[test]
-    fn continuation_request_checks_wallclock_after_billing_its_response() {
-        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
-            ResourceLimits {
-                max_turns: Some(1),
-                max_duration: Some(Duration::from_secs(60)),
-                max_memory_mb: None,
-                ..ResourceLimits::default()
-            },
-        )));
-        let monitor = AgentRuntimeMonitor::start(&runtime, &request("recovery-duration")).unwrap();
-        monitor.begin_turn().unwrap();
-        monitor
-            .with_context(|context| {
-                context.start_time = std::time::Instant::now() - Duration::from_secs(61);
-                context.set_deadline(std::time::Instant::now() - Duration::from_secs(1));
-                Ok(())
-            })
-            .unwrap();
-        let error = monitor
-            .complete_continuation_request(5, 6, Duration::from_secs(61))
-            .unwrap_err();
-        assert!(matches!(
-            crate::agent_execution::limit_exceeded(&error)
-                .unwrap()
-                .limit(),
-            crate::agent_execution::ResourceLimitExceeded::MaxDuration { .. }
-        ));
-        monitor
-            .with_context(|context| {
-                assert_eq!(context.usage.requests, 1);
-                assert_eq!(context.usage.turns, 0);
-                assert_eq!(context.usage.input_tokens, 5);
-                assert_eq!(context.usage.output_tokens, 6);
-                Ok(())
-            })
-            .unwrap();
-        monitor
-            .begin_turn()
-            .expect_err("no continuation after the run deadline");
-        monitor
-            .finish(AgentTerminalOutcome::Failed, Some(error.to_string()))
-            .unwrap();
-    }
 
-    #[test]
-    fn continuation_request_keeps_memory_enforcement_after_billing() {
-        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
-            ResourceLimits {
-                max_turns: Some(1),
-                max_memory_mb: None,
-                ..ResourceLimits::default()
-            },
-        )));
-        let monitor = AgentRuntimeMonitor::start(&runtime, &request("recovery-memory")).unwrap();
-        monitor.begin_turn().unwrap();
-        monitor
-            .with_context(|context| {
-                // Inject a known peak, avoiding dependence on host memory or sleeps.
-                context.limits.max_memory_mb = Some(1);
-                context.usage.peak_memory_mb = 2;
-                Ok(())
-            })
-            .unwrap();
-        let error = monitor
-            .complete_continuation_request(3, 4, Duration::from_millis(1))
-            .unwrap_err();
-        assert!(matches!(
-            crate::agent_execution::limit_exceeded(&error).unwrap().limit(),
-            crate::agent_execution::ResourceLimitExceeded::MaxMemory { limit: 1, used } if *used >= 2
-        ));
-        monitor
-            .with_context(|context| {
-                assert_eq!(context.usage.requests, 1);
-                assert_eq!(context.usage.turns, 0);
-                assert_eq!(context.usage.input_tokens, 3);
-                assert_eq!(context.usage.output_tokens, 4);
-                Ok(())
-            })
-            .unwrap();
-        monitor
-            .finish(AgentTerminalOutcome::Failed, Some(error.to_string()))
-            .unwrap();
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

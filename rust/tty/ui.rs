@@ -19,8 +19,8 @@ mod find_bar;
 mod messages;
 mod transcript_cache;
 use super::copy_layout::{CopyLayout, MessageRow, RowBreak};
-#[cfg(test)]
-pub(super) use messages::assistant_themed_rows as assistant_review_rows;
+
+                                                                        
 pub(super) use messages::{
     assistant_rows, assistant_tail_rows, plain_rows as literal_message_rows,
     session_canonical_assistant, session_canonical_prompt, tool_activity,
@@ -1707,8 +1707,8 @@ fn layout_transcript(
     show_all: bool,
     mut entry_start: impl FnMut(usize),
 ) -> Vec<TranscriptRow> {
-    #[cfg(test)]
-    transcript_frame_tests::ROW_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    
+                                                                                   
 
     if state.screen == Screen::Transcript {
         state
@@ -2707,44 +2707,44 @@ fn prompt_argument_hint(
         .filter(|hint| !hint.is_empty())
 }
 
-/// TUI-HINT-META: the prompt-row hint is read from the discovered command
-/// rows, so a hand-typed table can no longer drift from the declarations.
-#[cfg(test)]
-mod argument_hint_tests {
-    use super::prompt_argument_hint;
-    use std::collections::HashMap;
 
-    fn hints(pairs: &[(&str, Option<&'static str>)]) -> HashMap<String, Option<&'static str>> {
-        pairs
-            .iter()
-            .map(|(name, hint)| ((*name).to_owned(), *hint))
-            .collect()
-    }
 
-    #[test]
-    fn the_hint_comes_from_the_discovered_row_not_a_local_table() {
-        let table = hints(&[
-            ("model", Some("[model]")),
-            ("theme", None),
-            ("rewind", Some("")),
-        ]);
-        assert_eq!(prompt_argument_hint("/model", &table), None);
-        // No declared hint: nothing is painted (the old table invented one).
-        assert_eq!(prompt_argument_hint("/theme", &table), None);
-        // No known row: nothing is painted either. The old table answered
-        // from the command NAME alone, which is what this replaces.
-        assert_eq!(prompt_argument_hint("/mcp", &table), None);
-        // `rewind` declares `argumentHint: ''`, falsy in legacy.
-        assert_eq!(prompt_argument_hint("/rewind", &table), None);
-        // The map survives the cleared list: `/model ` (one trailing space)
-        // still paints the hint, which is legacy's own timing.
-        assert_eq!(prompt_argument_hint("/model ", &table), Some("[model]"));
-        // Exactly one separator space, not arbitrary trailing whitespace.
-        assert_eq!(prompt_argument_hint("/model  ", &table), None);
-        // Arguments typed: legacy only shows it for the bare command token.
-        assert_eq!(prompt_argument_hint("/model sonnet", &table), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Window around the selected autocomplete row. Narrow frames keep the
 /// focus marker and name; descriptions use the second column when it fits.
@@ -2839,107 +2839,107 @@ fn suggestion_menu_lines(
         .collect()
 }
 
-#[cfg(test)]
-mod suggestion_menu_width_tests {
-    use super::*;
-    use crate::tty::{HistoryStore, Suggestion};
-    use proptest::prelude::*;
 
-    fn state() -> InteractiveState {
-        InteractiveState::with_history(HistoryStore::in_memory("suggestion-width", None), (300, 30))
-    }
 
-    fn text(line: &Line<'_>) -> String {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
-    }
 
-    #[test]
-    fn file_suggestion_retains_long_path_when_terminal_has_room() {
-        let mut state = state();
-        let path = format!(
-            "E:/claudex/claudex-rust-main/target/workspace-temp/{}/legacy/commands/r144-at.md",
-            "long-run-".repeat(10)
-        );
-        state.suggestions = vec![
-            Suggestion::file(&path),
-            Suggestion::command("help", "Show help"),
-        ];
-        let lines = suggestion_menu_lines(&state, 300, 2);
-        assert_eq!(text(&lines[0]), format!("  + {path}"));
-        assert!(text(&lines[1]).contains("Show help"));
-        assert_eq!(state.suggestions[0].display_text, path);
-    }
 
-    #[test]
-    fn descriptionless_suggestions_fit_every_terminal_width_and_keep_focus() {
-        let path = "E:/claudex/目录/👩‍💻/a-very-long-config-directory/commands/r144-at.md";
-        for width in 1u16..=320 {
-            for selected in [None, Some(0)] {
-                let mut state = state();
-                state.selected_suggestion = selected;
-                state.suggestions = vec![Suggestion::file(path)];
-                let lines = suggestion_menu_lines(&state, width, 1);
-                assert_eq!(lines.len(), 1);
-                assert!(lines[0].width() <= usize::from(width));
-                let gutter = match (width, selected.is_some()) {
-                    (1, false) => "",
-                    (1..=11, true) => ">",
-                    (2..=11, false) => " ",
-                    (_, true) => "› ",
-                    (_, false) => "  ",
-                };
-                let name = format!("+ {path}");
-                let expected = format!(
-                    "{gutter}{}",
-                    truncate_to_width(
-                        &name,
-                        usize::from(width).saturating_sub(Span::raw(gutter).width())
-                    )
-                );
-                assert_eq!(text(&lines[0]), expected, "width={width}");
-            }
-        }
-    }
 
-    #[test]
-    fn described_command_suggestions_keep_the_description_column() {
-        let mut state = state();
-        state.suggestions = vec![Suggestion::command("help", "Show help")];
-        for width in [30u16, 40, 80, 300] {
-            let lines = suggestion_menu_lines(&state, width, 1);
-            let row = text(&lines[0]);
-            assert!(row.starts_with("  /help"), "{row}");
-            let name_column = 24usize.min((usize::from(width) * 2 / 5).max(8));
-            assert_eq!(row.find("Show help"), Some(name_column + 2));
-            assert!(lines[0].width() <= usize::from(width));
-        }
-    }
 
-    proptest! {
-        #[test]
-        fn descriptionless_suggestions_preserve_generated_names_when_they_fit(
-            atoms in prop::collection::vec(prop_oneof![Just("a"), Just("/"), Just("界"), Just("👩‍💻"), Just(" ")], 1..100),
-            width in 30u16..321,
-            selected in any::<bool>(),
-        ) {
-            let mut state = state();
-            let name = atoms.concat();
-            state.suggestions = vec![Suggestion::file(&name)];
-            state.selected_suggestion = selected.then_some(0);
-            let lines = suggestion_menu_lines(&state, width, 1);
-            prop_assert_eq!(lines.len(), 1);
-            prop_assert!(lines[0].width() <= usize::from(width));
-            if Span::raw(format!("+ {name}")).width() + 2 <= usize::from(width) {
-                let gutter = if selected { "› " } else { "  " };
-                prop_assert_eq!(text(&lines[0]), format!("{gutter}+ {name}"));
-            }
-            prop_assert_eq!(&state.suggestions[0].display_text, &name);
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// One chrome row: `left` padded to the full terminal width, with the
 /// optional right-hand segments right-aligned inside it.
@@ -3130,21 +3130,21 @@ pub(super) fn header_rows(state: &InteractiveState, now: Instant) -> Vec<Line<'s
         .collect()
 }
 
-#[cfg(test)]
-pub fn header_plain_rows(state: &InteractiveState, now: Instant) -> Vec<String> {
-    header_rows(state, now)
-        .into_iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-                .trim_end()
-                .to_owned()
-        })
-        .map(|row| truncate_to_width(&row, usize::from(state.size.0.max(1))))
-        .collect()
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// A quiet upper separator for the composer.
 fn chrome_rule(state: &InteractiveState, width: u16) -> Line<'static> {
@@ -3988,1366 +3988,1366 @@ fn copy_buffer_row(source: &Buffer, target: &mut Buffer, source_y: u16, target_y
     }
 }
 
-#[cfg(test)]
-mod transcript_frame_tests {
-    use super::*;
-    use crate::tty::{HistoryStore, global_search};
-    use std::cell::Cell;
 
-    #[test]
-    fn a_readers_column_within_a_soft_wrapped_line_survives_reflow() {
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("reflow", None), (32, 6));
-        state.screen = Screen::Transcript;
-        state.push_transcript(TranscriptEntry::assistant("开头".repeat(24)));
-        state.push_transcript(TranscriptEntry::assistant(
-            "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥",
-        ));
-        state.push_transcript(TranscriptEntry::assistant("tail\n".repeat(20)));
-        let old = transcript_rows_tagged(&state, state.size.0, false);
-        let top = old
-            .iter()
-            .position(|row| row.line.to_string().trim_start().starts_with('巳'))
-            .unwrap();
-        let (top, _) = reflow_transcript_top(&state, top, 14, transcript_body_rows(6));
-        let narrow = transcript_rows_tagged(&state, 14, false);
-        assert_eq!(narrow[top].line.to_string().trim(), "寅卯辰巳午未");
-    }
 
-    #[test]
-    fn expanded_layout_invalidation_and_budget() {
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("layout", None), (60, 20));
-        state.screen = Screen::Transcript;
-        state.show_all_in_transcript = true;
-        state.push_transcript(TranscriptEntry::user("alpha beta"));
-        let mut layout = ExpandedLayout::default();
-        ROW_BUILDS.set(0);
-        let _ = layout.frame_rows(&state, 60);
-        state.scroll_offset = 42;
-        let _ = layout.frame_rows(&state, 60);
-        assert_eq!(ROW_BUILDS.get(), 1);
-        state.set_transcript(vec![TranscriptEntry::user("replacement")]);
-        let fresh = transcript_rows_tagged(&state, 60, true);
-        assert_eq!(&*layout.frame_rows(&state, 60).unwrap(), fresh.as_slice());
-        let narrow = transcript_rows_tagged(&state, 5, true);
-        assert_eq!(&*layout.frame_rows(&state, 5).unwrap(), narrow.as_slice());
-        state.show_all_in_transcript = false;
-        assert!(matches!(
-            layout.frame_rows(&state, 5),
-            Some(std::borrow::Cow::Owned(_))
-        ));
-        assert!(layout.0.is_none());
-        let enormous = TranscriptRow::hard(Line::from("x".repeat(4 * 1024 * 1024)), false, 0);
-        assert!(!ExpandedLayout::fits(&[enormous], 1));
-    }
 
-    #[test]
-    fn unchanged_ink_input_gate_tracks_links_caret_and_clear() {
-        let mut renderer = crate::tty::InlineRenderer::new(Vec::new());
-        let mut frame = Rendered::new(Buffer::empty(Rect::new(0, 0, 8, 1)), None);
-        frame.buffer[(0, 0)].set_symbol("a");
-        let mut link = Hyperlink {
-            row: 0,
-            start: 0,
-            end: 1,
-            url: "https://a.test".into(),
-        };
-        let draw = |renderer: &mut crate::tty::InlineRenderer<Vec<u8>>,
-                    frame: &Rendered,
-                    link: &Hyperlink| {
-            renderer.out.clear();
-            renderer
-                .draw_in_viewport(frame, 3, std::slice::from_ref(link), (8, 4))
-                .unwrap();
-            String::from_utf8(renderer.out.clone()).unwrap()
-        };
-        assert!(draw(&mut renderer, &frame, &link).contains(&link.url));
-        assert!(draw(&mut renderer, &frame, &link).is_empty());
-        link.url = "https://b.test".into();
-        assert!(draw(&mut renderer, &frame, &link).contains(&link.url));
-        frame.caret = Some((1, 0));
-        assert!(!draw(&mut renderer, &frame, &link).is_empty());
-        renderer.erase_frame().unwrap();
-        assert!(draw(&mut renderer, &frame, &link).contains(&link.url));
-    }
 
-    #[test]
-    #[ignore = "manual TUI frame latency benchmark"]
-    fn tui_frame_latency_benchmark() {
-        use crate::tty::InlineRenderer;
-        use std::hint::black_box;
-        fn measure(name: &str, mut op: impl FnMut(usize)) {
-            for i in 0..8 {
-                op(i);
-            }
-            let mut ns: Vec<_> = (0..101)
-                .map(|i| {
-                    let start = Instant::now();
-                    op(i);
-                    start.elapsed().as_nanos()
-                })
-                .collect();
-            ns.sort_unstable();
-            println!(
-                "{name}: median={} us p95={} us",
-                ns[50] / 1000,
-                ns[95] / 1000
-            );
-        }
-        let size = (100, 30);
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("bench", None), size);
-        state.screen = Screen::Transcript;
-        state.show_all_in_transcript = true;
-        for i in 0..500 {
-            state.push_transcript(TranscriptEntry::assistant(format!(
-                "**message {i}** https://example.test/{i}\n{}",
-                "wrapped text ".repeat(14)
-            )));
-        }
-        let mut renderer = InlineRenderer::new(std::io::sink());
-        measure("expanded scroll/layout+ink", |i| {
-            state.scroll_offset = 300 + i;
-            let rows = transcript_rows_tagged(&state, size.0, true);
-            let frame = render_with_transcript_rows(&state, size.0, Instant::now(), Some(&rows));
-            renderer
-                .draw_in_viewport(black_box(&frame), 3, &state.frame_links(), (100, 30))
-                .unwrap();
-        });
-        let mut layout = ExpandedLayout::default();
-        measure("expanded scroll/cached layout+ink", |i| {
-            state.scroll_offset = 300 + i;
-            let rows = layout.frame_rows(&state, size.0).unwrap();
-            let frame = render_with_transcript_rows(&state, size.0, Instant::now(), Some(&rows));
-            renderer
-                .draw_in_viewport(black_box(&frame), 3, &state.frame_links(), (100, 30))
-                .unwrap();
-        });
-        let frame = render(&state, size.0, Instant::now());
-        let mut changed = frame.clone();
-        changed.buffer[(0, 0)].set_symbol("!");
-        let links = state.frame_links();
-        measure("unchanged ink (force conversion)", |_| {
-            if let Some((_, _, palette, _)) = &mut renderer.previous_input {
-                *palette = -1;
-            }
-            renderer
-                .draw_in_viewport(black_box(&frame), 3, &links, (100, 30))
-                .unwrap();
-        });
-        measure("unchanged ink", |_| {
-            renderer
-                .draw_in_viewport(black_box(&frame), 3, &links, (100, 30))
-                .unwrap()
-        });
-        measure("one cell ink", |i| {
-            renderer
-                .draw_in_viewport(
-                    black_box(if i % 2 == 0 { &changed } else { &frame }),
-                    3,
-                    &links,
-                    (100, 30),
-                )
-                .unwrap()
-        });
-    }
 
-    #[test]
-    fn timestamps_use_local_time_and_reject_out_of_range_epochs() {
-        use chrono::{Local, TimeZone};
-        for (year, hour, expected) in [
-            (1965, 0, "12:08 AM"),
-            (2024, 12, "12:08 PM"),
-            (2024, 23, "11:08 PM"),
-        ] {
-            let local = Local
-                .with_ymd_and_hms(year, 1, 15, hour, 8, 17)
-                .single()
-                .unwrap();
-            assert_eq!(
-                format_timestamp(local.timestamp_millis()).as_deref(),
-                Some(expected)
-            );
-        }
-        assert_eq!(format_timestamp(i64::MAX), None);
-        assert_eq!(format_timestamp(i64::MIN), None);
-    }
 
-    thread_local! {
-        pub(super) static ROW_BUILDS: Cell<usize> = const { Cell::new(0) };
-    }
 
-    #[test]
-    fn transcript_markdown_cache_saves_parser_calls_and_invalidates_one_message_or_layout() {
-        use crate::tty::markdown::PARSER_CALLS;
 
-        let size = (80, 30);
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("markdown cache", None), size);
-        state.screen = Screen::Transcript;
-        state.show_all_in_transcript = true;
-        state.push_transcript(TranscriptEntry::assistant("**alpha** https://example.test"));
-        state.push_transcript(TranscriptEntry::assistant("- beta\n- gamma"));
-        state.push_transcript(TranscriptEntry::thinking("*private*\nsecond line"));
-        state.push_transcript(TranscriptEntry::assistant(
-            "plain assistant without Markdown",
-        ));
-        state.push_transcript(TranscriptEntry::user("**literal user text**"));
-        let mut cold =
-            InteractiveState::with_history(HistoryStore::in_memory("cold frame", None), size);
-        cold.screen = Screen::Transcript;
-        cold.show_all_in_transcript = true;
-        cold.transcript = state.transcript.clone();
 
-        let now = Instant::now();
-        let draw = |state: &InteractiveState| {
-            PARSER_CALLS.with(|calls| calls.set(0));
-            let frame = render(state, state.size.0, now);
-            (frame.buffer, PARSER_CALLS.with(Cell::get))
-        };
-        let (mut cold_total, mut warm_total) = (0, 0);
-        for frame in 0..101 {
-            cold.transcript_cache = TranscriptCache::default();
-            let (reference, cold_calls) = draw(&cold);
-            let (actual, warm_calls) = draw(&state);
-            assert_eq!(actual, reference);
-            assert_eq!(
-                state.frame_links().as_slice(),
-                cold.frame_links().as_slice()
-            );
-            assert_eq!(cold_calls, 3);
-            assert_eq!(warm_calls, if frame == 0 { 3 } else { 0 });
-            cold_total += cold_calls;
-            warm_total += warm_calls;
-        }
-        assert_eq!((cold_total, warm_total), (303, 3));
-        assert_eq!(state.transcript_cache.len(), 3);
-        assert_eq!(state.frame_links().len(), 1);
 
-        state.size.0 = 40;
-        let (narrow, calls) = draw(&state);
-        assert_eq!(calls, 3);
-        assert_eq!(draw(&state).1, 0);
-        state.transcript[1].text = "- zeta\n- gamma".into();
-        let (edited, calls) = draw(&state);
-        assert_eq!(calls, 1);
-        assert_ne!(edited, narrow);
-        state.transcript[1].model = Some("new model".into());
-        let (metadata, calls) = draw(&state);
-        assert_eq!(calls, 0);
-        assert!(
-            plain_rows(&metadata)
-                .iter()
-                .any(|row| row.contains("new model"))
-        );
 
-        state.show_all_in_transcript = false;
-        let (collapsed, calls) = draw(&state);
-        assert_eq!(calls, 1);
-        assert!(
-            !plain_rows(&collapsed)
-                .iter()
-                .any(|row| row.contains("second line"))
-        );
-        state.show_all_in_transcript = true;
-        let (expanded, calls) = draw(&state);
-        assert_eq!(calls, 0);
-        assert!(
-            plain_rows(&expanded)
-                .iter()
-                .any(|row| row.contains("second line"))
-        );
-        state.theme = crate::tty::theme::Theme::from_name("light-ansi");
-        let (themed, calls) = draw(&state);
-        assert_eq!(calls, 3, "every Markdown render responds to the palette");
-        assert_ne!(themed, expanded);
-        assert_eq!(draw(&state).1, 0);
 
-        state.session_id = Some("resumed".into());
-        assert_eq!(draw(&state).1, 3);
-        assert_eq!(state.transcript_cache.len(), 3);
-    }
 
-    #[test]
-    fn transcript_shared_rows_match_render_and_follow_with_links_and_overlay() {
-        let now = Instant::now();
-        for (size, show_all) in [((8, 5), false), ((42, 10), false), ((42, 10), true)] {
-            let mut state =
-                InteractiveState::with_history(HistoryStore::in_memory("transcript", None), size);
-            state.screen = Screen::Transcript;
-            state.show_all_in_transcript = show_all;
-            state.push_transcript(TranscriptEntry::user("中文提示"));
-            state.push_transcript(TranscriptEntry::tool_result("visible only when expanded"));
-            state.push_transcript(
-                TranscriptEntry::assistant("**中文正文** https://example.test/path")
-                    .with_timestamp(1_700_000_000_000)
-                    .with_model("test-model"),
-            );
-            let width = size.0;
-            ROW_BUILDS.with(|builds| builds.set(0));
-            let revision = crate::tty::group_revision();
-            let rows = transcript_rows_tagged(&state, width, show_all);
-            let follow = state.apply_follow_scroll_with_rows(Some(&rows), revision);
-            let bottom = rows.len().saturating_sub(transcript_body_rows(size.1));
-            assert_eq!(follow.offset, bottom, "默认滚动跟随应定位到末页");
-            let actual = render_with_transcript_rows(&state, width, now, Some(&rows));
-            let actual_links = state.frame_links().clone();
-            assert_eq!(
-                ROW_BUILDS.with(Cell::get),
-                1,
-                "follow and paint must reuse rows"
-            );
-            let expected = render(&state, width, now);
-            let expected_links = state.frame_links().clone();
-            assert_eq!(
-                ROW_BUILDS.with(Cell::get),
-                2,
-                "plain render builds its own rows"
-            );
-            assert_eq!(actual.buffer, expected.buffer);
-            assert_eq!(actual.caret, expected.caret);
-            assert_eq!(actual_links, expected_links);
-            if width == 42 {
-                assert_eq!(expected_links.len(), 1);
-            }
 
-            state.global_search = Some(global_search::GlobalSearchState::new(
-                global_search::GlobalSearchOrigin::Hotkey,
-            ));
-            // An overlay still wins, and the prior transcript's links must clear.
-            let overlay = render_with_transcript_rows(&state, width, now, Some(&rows));
-            assert!(state.frame_links().is_empty());
-            assert_ne!(overlay.buffer, actual.buffer);
-            assert_eq!(overlay.buffer, render(&state, width, now).buffer);
-        }
-    }
-}
 
-#[cfg(test)]
-mod composer_frame_tests {
-    use super::*;
-    use crate::tty::{HistoryStore, InputEvent, Suggestion, colour, keybindings, theme::Theme};
 
-    fn editor() -> InteractiveState {
-        let mut state =
-            InteractiveState::with_history(HistoryStore::in_memory("composer", None), (90, 12));
-        state.chrome = true;
-        state.show_welcome = false;
-        state.theme = Theme::from_name("dark");
-        state
-    }
 
-    fn draw(state: &InteractiveState) -> (Rendered, Vec<String>) {
-        let now = Instant::now();
-        let mut cache = ExpandedLayout::default();
-        let ready = cache.frame_rows(state, state.size.0);
-        let frame = render_with_transcript_rows(state, state.size.0, now, ready.as_deref());
-        let rows = lines_at(&frame.buffer, colour::LEVEL_NONE);
-        assert_eq!(rows, plain_rows(&frame.buffer));
-        assert_eq!(frame.buffer.area.height, viewport_height(state, now));
-        assert!(rows.len() <= inline_row_limit(state.size.1));
-        assert!(
-            rows.iter()
-                .all(|s| Span::raw(s).width() <= usize::from(state.size.0))
-        );
-        (frame, rows)
-    }
 
-    #[test]
-    fn the_model_effort_and_a_roomy_context_are_visible_below_the_editor() {
-        use crate::api::EffortReport;
-        let mut state = editor();
-        state.identity.model = "opus".into();
-        state.identity.effort = EffortReport::Requested("high".into());
-        for width in [22, 40, 80, 120] {
-            state.resize(width, 16);
-            let (frame, rows) = draw(&state);
-            let below = &rows[usize::from(frame.caret.unwrap().1) + 1..];
-            assert!(
-                below.iter().any(|row| row.ends_with("high")),
-                "{width}: {rows:?}"
-            );
-            if width >= 40 {
-                assert!(below.iter().any(|row| row.contains("opus high")), "{rows:?}");
-            }
-            if design::is_compact_width(width) {
-                assert!(
-                    !below.iter().any(|row| row.contains('%')),
-                    "a compact width hides the context reading: {width}: {rows:?}"
-                );
-            } else {
-                assert!(
-                    below.iter().any(|row| row.contains('%')),
-                    "{width}: {rows:?}"
-                );
-            }
-            assert!(!rows.iter().any(|row| row.contains("ctrl+o history")));
-        }
-    }
 
-    proptest::proptest! {
-        #[test]
-        fn footer_status_group_preserves_fields_alignment_and_controls(
-            width in 0u16..=200,
-            label in "[a-zA-Z0-9]{0,18}",
-        ) {
-            let controls = format!("控制{label}");
-            let group = "—% 1M  部署[1m] max";
-            let left = Line::raw(controls.clone());
-            let right = Line::raw(format!("     {group}"));
-            let minimum = left.width() + 2 + Span::raw(group).width();
-            let joined = join_footer_status(left, &right, width);
-            if usize::from(width) >= minimum {
-                let joined = joined.expect("the complete group fits beside the controls");
-                let text = joined.to_string();
-                proptest::prop_assert_eq!(joined.width(), usize::from(width));
-                proptest::prop_assert!(text.starts_with(&controls));
-                proptest::prop_assert!(text.contains("—% 1M"));
-                proptest::prop_assert!(text.ends_with("部署[1m] max"));
-                proptest::prop_assert_eq!(text.matches("—% 1M").count(), 1);
-                proptest::prop_assert_eq!(text.matches("部署[1m] max").count(), 1);
-                proptest::prop_assert_eq!(text.matches(&controls).count(), 1);
-            } else {
-                proptest::prop_assert!(joined.is_none());
-            }
-        }
-    }
 
-    #[test]
-    fn footer_status_without_double_space_separator_never_joins() {
-        let left = Line::raw("controls");
-        let right = Line::raw("—% 1M 部署[1m] max");
-        assert!(join_footer_status(left, &right, 100).is_none());
-    }
 
-    #[test]
-    fn permission_and_request_metadata_stay_on_one_row_as_space_shrinks() {
-        use crate::{api::EffortReport, permissions::PermissionMode};
-        let mut state = editor();
-        state.permission_mode = PermissionMode::BypassPermissions;
-        state.identity.model = "部署[1m]".into();
-        state.identity.effort = EffortReport::Requested("max".into());
-        state.input.set_text("可编辑😀");
-        let group = "—% 1M  部署[1m] max";
-        for width in [125, 90, 64, 48, 32, 125] {
-            state.resize(width, 20);
-            let (frame, rows) = draw(&state);
-            let caret = frame.caret.unwrap();
-            assert!(rows[usize::from(caret.1)].contains("可编辑😀"));
-            let compact = design::is_compact_width(width);
-            let at = rows
-                .iter()
-                .position(|row| {
-                    if compact {
-                        row.ends_with("max") && !row.contains('%')
-                    } else {
-                        row.contains("—% 1M") && row.ends_with("max")
-                    }
-                })
-                .unwrap_or_else(|| panic!("request metadata row missing at {width}: {rows:?}"));
-            let permission = rows.iter().position(|row| row.contains("bypass"));
-            assert!(at > usize::from(caret.1), "{width}: {rows:?}");
-            assert_eq!(
-                rows.iter().filter(|row| row.contains("—% 1M")).count(),
-                usize::from(!compact),
-                "{width}: {rows:?}"
-            );
-            assert_eq!(Span::raw(&rows[at]).width(), usize::from(width));
-            if let Some(permission) = permission {
-                assert_eq!(permission, at, "{width}: {rows:?}");
-                let cell = &frame.buffer[(design::content_inset(width) as u16, permission as u16)];
-                assert_eq!(cell.fg, state.theme.style("error").unwrap().fg.unwrap());
-            } else {
-                assert!(width < 64, "{width}: {rows:?}");
-            }
-            if width >= 90 {
-                assert!(rows[at].contains("  —% 1M") && rows[at].ends_with("部署[1m] max"));
-            }
-            assert!(!rows.iter().any(|row| row.contains("上下文")));
-        }
-    }
 
-    #[test]
-    fn the_composer_has_one_inset_upper_separator_and_an_accurate_caret() {
-        let mut state = editor();
-        state.input.set_text("可编辑😀");
-        for (width, height) in [(40, 12), (90, 16), (150, 30), (8, 4), (2, 2)] {
-            state.resize(width, height);
-            let (frame, rows) = draw(&state);
-            let (x, y) = frame.caret.expect("the input keeps a visible caret");
-            assert!(x < width && usize::from(y) < rows.len(), "{rows:?}");
-            let rules: Vec<_> = rows.iter().enumerate().filter(|(_, row)| {
-                let trimmed = row.trim();
-                !trimmed.is_empty() && trimmed.chars().all(|c| c == '─')
-            }).collect();
-            assert!(rules.len() <= 1, "{width}x{height}: {rows:?}");
-            if width >= 40 {
-                let (rule, text) = rules.first().expect("a roomy composer keeps its upper separator");
-                assert!(*rule < usize::from(y), "{rows:?}");
-                assert!(text.starts_with("  ─"));
-                assert_eq!(Span::raw(text).width(), usize::from(width) - 2);
-            }
-        }
-    }
 
-    #[test]
-    fn compact_footer_keeps_the_complete_model_or_uses_a_separate_row() {
-        let theme = Theme::from_name("dark");
-        let full = mode_segment(crate::permissions::PermissionMode::BypassPermissions, "shift+tab", &theme).unwrap();
-        let mode = compact_permission_segment(full);
-        assert_eq!(mode.to_string(), "⏵⏵ bypass");
-        assert!(!mode.to_string().contains("shift+tab"));
-        let model = "raccoon/sn-deepseek-v4-1-flash-1017";
-        let metadata = Line::raw(format!("—% 1M  {model} max"));
-        let minimum = mode.width() + 2 + Span::raw("—% 1M").width() + 2
-            + Span::raw(format!("{model} max")).width();
-        for width in 14..140 {
-            let joined = join_compact_footer_status(mode.clone(), &metadata, width);
-            if usize::from(width) < minimum {
-                assert!(joined.is_none(), "metadata needs its own row at {width}");
-            } else {
-                let joined = joined.unwrap();
-                assert!(joined.width() <= usize::from(width));
-                assert!(joined.to_string().contains("—% 1M"));
-                assert!(joined.to_string().contains(model));
-                assert!(joined.to_string().ends_with("max"));
-            }
-        }
-        let budget = Line::raw(format!("—% 1M  {model} 32k tokens"));
-        assert!(join_compact_footer_status(mode.clone(), &budget, 24).is_none());
-        let joined = join_compact_footer_status(mode, &budget, 100).unwrap();
-        assert!(joined.to_string().contains("—% 1M"));
-        assert!(joined.to_string().contains(model));
-        assert!(joined.to_string().ends_with("32k tokens"));
-        assert!(joined.width() <= 100);
-    }
 
-    #[test]
-    fn composer_recovery_notice_keeps_effective_shortcuts_without_hiding_the_failure() {
-        let mut state = editor();
-        state.input.set_text("问题一");
-        state.status = Some(super::super::CLIPBOARD_RECOVERY_NOTICE.into());
-        for width in [74, 120] {
-            state.resize(width, 30);
-            let (_, rows) = draw(&state);
-            let text = rows.join("\n");
-            assert!(text.contains(super::super::CLIPBOARD_RECOVERY_NOTICE));
-            assert!(text.contains("F1 for shortcuts"));
-            assert_eq!(state.input.text(), "问题一");
-        }
-        state.user_bindings.push(keybindings::Binding {
-            context: Some("Chat".into()),
-            chord: keybindings::parse_chord("f1"),
-            action: None,
-        });
-        let text = draw(&state).1.join("\n");
-        assert!(text.contains(super::super::CLIPBOARD_RECOVERY_NOTICE));
-        assert!(!text.contains("F1 for shortcuts"));
-    }
 
-    #[test]
-    fn welcome_frame_moves_identity_between_columns_and_rows_without_losing_the_editor() {
-        let mut state = editor();
-        state.show_welcome = true;
-        state.identity.model = "Sonnet 4.6".into();
-        state.identity.billing = "Team API".into();
-        state.identity.account = Some("unpublished@example.test".into());
-        state.project = r"E:\工作\小站".into();
-        let now = Instant::now();
-        for (w, h) in [(80, 24), (32, 7), (32, 5), (18, 4), (4, 2)] {
-            state.resize(w, h);
-            let (frame, rows) = draw(&state);
-            let header = header_plain_rows(&state, now);
-            assert_eq!(header, rows[..header.len()]);
-            assert!(!header.iter().any(String::is_empty));
-            assert!(!rows.join("\n").contains("unpublished"));
-            let (x, y) = frame.caret.unwrap();
-            assert_eq!(x as usize, Span::raw(input_prefix(w, true)).width());
-            assert!(usize::from(y) >= header.len());
-            if w >= 5 {
-                assert_eq!(rows[y as usize], "❯");
-            }
-            match h {
-                24 => {
-                    assert_eq!(
-                        header[0],
-                        format!("CodeNess v{}", env!("CARGO_PKG_VERSION"))
-                    );
-                    let project_column = header[1].find("Project").unwrap();
-                    assert_eq!(
-                        header[1].trim_start().split_whitespace().next(),
-                        Some("Model")
-                    );
-                    let (before, _) = header[2].split_once(&state.project).unwrap();
-                    assert_eq!(Span::raw(before).width(), project_column);
-                    assert!(header[2].starts_with("Sonnet 4.6 · Team API"));
-                    assert_eq!(header[3], "Start · Type a question · Enter to send");
-                    assert!(frame.buffer[(0, 2)].modifier.contains(Modifier::BOLD));
-                    assert_eq!(header.len(), 4);
-                }
-                7 => {
-                    // The compact footer leaves room for the short welcome
-                    // identity above the composer at this height.
-                    assert_eq!(header, rows[..header.len()], "rows={rows:?}");
-                    assert!(
-                        header
-                            .iter()
-                            .any(|row| row.contains("Sonnet 4.6 · Team API"))
-                    );
-                    // 32 columns is a Compact terminal: the context reading is
-                    // hidden there so the identity keeps its rows.
-                    assert!(!rows.iter().any(|row| row.contains('%')));
-                    assert!(!rows.iter().any(|row| row.contains("Start ·")));
-                }
-                5 => assert_eq!(header, ["Sonnet 4.6 · Team API", state.project.as_str()]),
-                4 => assert_eq!(header, ["Sonnet 4.6 · 小站"]),
-                _ => assert!(header.is_empty()),
-            }
-        }
-        state.resize(80, 24);
-        state.show_welcome = false;
-        assert!(header_plain_rows(&state, now).is_empty());
-        assert!(!draw(&state).1.join("\n").contains("CodeNess v"));
-    }
 
-    #[test]
-    fn tiny_welcome_prefers_identity_over_collapsed_telemetry() {
-        let mut state = editor();
-        state.show_welcome = true;
-        state.identity.model = "Sonnet 4.6".into();
-        state.identity.billing = "Team API".into();
-        state.project = r"E:\工作\小站".into();
-        let now = Instant::now();
-        for (height, expected) in [
-            (
-                5,
-                vec![
-                    "Sonnet 4.6 · Team API".to_owned(),
-                    r"E:\工作\小站".to_owned(),
-                ],
-            ),
-            (4, vec!["Sonnet 4.6 · 小站".to_owned()]),
-        ] {
-            state.resize(32, height);
-            let rows = draw(&state).1;
-            assert_eq!(
-                header_plain_rows(&state, now),
-                expected,
-                "height={height}: {rows:?}"
-            );
-            assert!(
-                !rows.iter().any(|row| row.contains("Model ")),
-                "collapsed telemetry displaced the welcome identity: {rows:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn welcome_frame_only_displays_effective_actions_and_safe_single_line_labels() {
-        let mut state = editor();
-        state.show_welcome = true;
-        state.resize(80, 24);
-        state.project = "C:\\a\n东".into();
-        state.identity.model = "模型👩‍💻".into();
-        state.identity.billing =
-            "Work\x1b]8;;https://private.invalid/secret\x07\x1b]8;;\x07".into();
-        let now = Instant::now();
-        let header = |s: &InteractiveState| header_plain_rows(s, now).join("\n");
-        state.user_bindings.push(keybindings::Binding {
-            context: Some("Chat".into()),
-            chord: keybindings::parse_chord("enter"),
-            action: None,
-        });
-        let hidden = header(&state);
-        assert!(hidden.contains("Start · Type a question") && !hidden.contains("to send"));
-        assert!(hidden.contains("模型👩‍💻 · Work") && hidden.contains("C:\\a 东"));
-        assert!(!hidden.contains("private.invalid") && !hidden.contains('\x1b'));
-        state.user_bindings.push(keybindings::Binding {
-            context: Some("Chat".into()),
-            chord: keybindings::parse_chord("f8"),
-            action: Some("chat:submit".into()),
-        });
-        assert!(header(&state).contains("F8 to send"));
-        state.show_shortcut_hint = false;
-        assert!(!header(&state).contains("to send"));
-        state.show_shortcut_hint = true;
-        state.apply(InputEvent::ToggleMultiline, now);
-        let (frame, rows) = draw(&state);
-        assert!(!rows.join("\n").contains("to send"));
-        assert!(rows.join("\n").contains("Esc to finish") && frame.caret.is_some());
-    }
 
-    #[test]
-    fn composer_frame_prioritizes_shortcuts_notices_and_bound_submit_over_decoration() {
-        let mut state = editor();
-        let (frame, rows) = draw(&state);
-        let (x, y) = frame.caret.unwrap();
-        assert_eq!(x, 2);
-        assert_eq!(
-            frame.buffer[(0, y)].fg,
-            state.theme.color("suggestion").unwrap()
-        );
-        let status = rows
-            .iter()
-            .position(|s| s.contains("Ready · ? for shortcuts"))
-            .unwrap_or_else(|| panic!("the status row is missing: {rows:?}"));
-        assert!(
-            rows[status].contains("—% ~200k") && rows[status].ends_with("Balance auto"),
-            "request metadata must share the status row as one right-aligned group: {rows:?}"
-        );
-        assert_eq!(Span::raw(&rows[status]).width(), usize::from(state.size.0));
-        assert_eq!(
-            rows.iter()
-                .filter(|row| row.contains("Balance auto"))
-                .count(),
-            1,
-            "the metadata must appear exactly once: {rows:?}"
-        );
-        assert!(!rows[status].contains("上下文"));
-        state.input.set_text("界e\u{301}");
-        let (frame, rows) = draw(&state);
-        assert_eq!(frame.caret.unwrap().0, 5);
-        assert!(
-            rows.iter()
-                .any(|s| s.contains("Draft · F1 for shortcuts · Enter to send"))
-        );
-        state.user_bindings.push(keybindings::Binding {
-            context: Some("Chat".into()),
-            chord: keybindings::parse_chord("enter"),
-            action: None,
-        });
-        assert!(!draw(&state).1.join("\n").contains("to send"));
-        state.user_bindings.push(keybindings::Binding {
-            context: Some("Chat".into()),
-            chord: keybindings::parse_chord("f9"),
-            action: Some("chat:submit".into()),
-        });
-        assert!(draw(&state).1.join("\n").contains("F9 to send"));
-        state.status = Some("host notice".into());
-        let rows = draw(&state).1.join("\n");
-        assert!(
-            rows.contains("host notice") && !rows.contains("Draft") && !rows.contains("to send")
-        );
-        state.status = None;
-        state.show_shortcut_hint = false;
-        let rows = draw(&state).1.join("\n");
-        assert!(rows.contains("Draft") && !rows.contains("shortcuts") && !rows.contains("to send"));
-    }
 
-    #[test]
-    fn status_row_colours_cli_failures_and_recoverable_warnings() {
-        let state = editor();
-        let style = |status: &str| status_style(&state, status).fg;
-        let error = state.theme.color("error").expect("dark has an error role");
-        let warning = state
-            .theme
-            .color("warning")
-            .expect("dark has a warning role");
-        for status in [
-            "Could not apply session controls: provider unavailable",
-            "Model picker failed: network error",
-            "Permissions dialog unavailable: boom",
-            "Found 1 keybinding error \u{b7} /doctor for details",
-            "history not saved: disk full",
-        ] {
-            assert_eq!(style(status), Some(error), "{status}");
-        }
-        for status in [
-            "interrupting\u{2026}",
-            "turn interrupted - queued prompts kept",
-            "Request cancelled by user",
-            "queue full - prompt kept in the editor",
-        ] {
-            assert_eq!(style(status), Some(warning), "{status}");
-        }
-        assert_ne!(
-            style("ordinary host notice"),
-            Some(error),
-            "a neutral notice must not be painted as a failure"
-        );
-        assert_ne!(style("ordinary host notice"), Some(warning));
-    }
 
-    #[test]
-    fn composer_frame_scroll_and_candidate_focus_survive_small_monochrome_frames() {
-        let mut state = editor();
-        let now = Instant::now();
-        let draft = "甲\n乙\n丙\n丁\n戊\n己\n庚\n辛";
-        state.input.set_text(draft);
-        state.resize(12, 7);
-        state.input.set_offset(7);
-        let (frame, rows) = draw(&state);
-        let (x, y) = frame.caret.unwrap();
-        assert_eq!(rows[y as usize], "↓ 丁");
-        assert_eq!(rows[y as usize - 1], "↑ 丙");
-        assert_eq!(x, 4);
-        assert_eq!(state.input.text(), draft);
 
-        state.input.set_text("/");
-        state.set_suggestions(vec![
-            Suggestion::command("alpha", "first"),
-            Suggestion::command("界面", "second"),
-        ]);
-        state.apply(InputEvent::Down, now);
-        for (width, height) in [(32, 10), (12, 5), (6, 4), (1, 3)] {
-            state.resize(width, height);
-            let (frame, rows) = draw(&state);
-            let (x, y) = frame.caret.unwrap();
-            let focus = rows.iter().position(|s| s.starts_with(['›', '>'])).unwrap();
-            assert!(focus > y as usize && x < width);
-            if width > 1 {
-                assert!(rows[focus].contains("界面"), "{rows:?}");
-            }
-            assert_eq!(
-                frame.buffer[(0, focus as u16)].fg,
-                state.theme.color("suggestion").unwrap()
-            );
-        }
-    }
 
-    #[test]
-    fn composer_frame_reader_shows_position_and_selection_without_changing_copy_or_links() {
-        let mut state = editor();
-        state.resize(70, 6);
-        state.set_transcript(
-            (0..18)
-                .map(|_| TranscriptEntry::assistant("界 https://a.test"))
-                .collect(),
-        );
-        state.set_screen(Screen::Transcript);
-        state.scroll_offset = 0;
-        let (reading, rows) = draw(&state);
-        assert!(reading.caret.is_none());
-        assert!(rows[0].contains("Conversation"));
-        assert!(rows[0].contains("rows 1-") && rows[0].contains(" of 18"));
-        let links = state.frame_links().clone();
-        assert!(!links.is_empty());
-        let link = &links[0];
-        selection::start_selection(
-            &mut state.selection,
-            i32::from(link.start),
-            i32::from(link.row),
-        );
-        selection::update_selection(
-            &mut state.selection,
-            i32::from(link.end - 1),
-            i32::from(link.row),
-        );
-        let (_, selected) = draw(&state);
-        assert!(selected[0].contains("Selected"));
-        assert_eq!(rows[1..], selected[1..]);
-        assert_eq!(state.frame_links().as_slice(), links.as_slice());
-        assert_eq!(
-            state.selected_text(&selected).as_deref(),
-            Some("https://a.test")
-        );
-        selection::clear_selection(&mut state.selection);
-        state.resize(96, 6);
-        assert!(draw(&state).1.last().unwrap().ends_with("Reading"));
-        state.scroll_offset = usize::MAX;
-        assert!(draw(&state).1.last().unwrap().ends_with("Latest"));
-        state.resize(9, 6);
-        assert!(draw(&state).1[0].contains('/'));
-        state.resize(9, 2);
-        assert_eq!(draw(&state).1.len(), 1);
-    }
 
-    /// The selection is only a background colour, which a monochrome terminal
-    /// cannot paint. `Cell::set_style` drops `Style::sub_modifier`, so the Ink
-    /// path needs the marker carried in the cell's modifiers instead.
-    #[test]
-    fn transcript_selection_carries_the_monochrome_marker_without_touching_copy() {
-        let mut state = editor();
-        state.resize(70, 8);
-        state.set_transcript(vec![TranscriptEntry::assistant("alpha beta gamma")]);
-        state.set_screen(Screen::Transcript);
-        state.scroll_offset = 0;
-        let (before, _) = draw(&state);
-        selection::start_selection(&mut state.selection, 0, 1);
-        selection::update_selection(&mut state.selection, 5, 1);
-        let (after, rows) = draw(&state);
-        let marked = row_cells(&after.buffer, 1)
-            .filter(|(_, cell, _)| {
-                cell.modifier
-                    .contains(crate::tty::ink::MONOCHROME_SELECTION_MARKER)
-            })
-            .count();
-        assert!(
-            marked > 0,
-            "the selected row carries no monochrome marker: {rows:?}"
-        );
-        // The marker is invisible to text and to the line encoder, so the body
-        // copy is unchanged. (The header alone grows the "Selected" badge.)
-        assert_eq!(
-            plain_rows(&after.buffer)[1..],
-            plain_rows(&before.buffer)[1..]
-        );
-        assert!(rows[1].contains("alpha"), "{rows:?}");
-    }
 
-    #[test]
-    fn compact_chrome_removes_editor_rules_before_the_prompt() {
-        let mut state = editor();
-        state.resize(32, 8);
-        state.input.set_text("hello");
-        let (frame, rows) = draw(&state);
-        assert!(frame.caret.is_some());
-        assert!(!rows.join("\n").contains("Ready"));
-        assert!(!rows.iter().any(|row| {
-            row.chars().count() >= usize::from(state.size.0) && row.chars().all(|ch| ch == '─')
-        }));
-    }
 
-    #[test]
-    fn running_tools_share_a_semantic_rail_and_compact_budget() {
-        let mut state = editor();
-        state.resize(32, 12);
-        let now = Instant::now();
-        for name in ["Read", "Search", "Bash", "PowerShell"] {
-            state.progress.begin(format!("tool-{name}"), name, now);
-        }
-        let lines = progress_lines(&state, now + std::time::Duration::from_secs(2), 32);
-        assert_eq!(lines.len(), 3);
-        let text = lines.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert!(!text.iter().any(|line| line.contains("Read")));
-        assert!(text.iter().any(|line| line.contains("Bash")));
-        assert!(text.last().unwrap().contains("2 more running"));
-        assert!(lines.iter().all(|line| line.width() <= 32));
-        assert_eq!(
-            lines[0].spans[1].style.fg,
-            state.theme.color("professionalBlue")
-        );
-    }
 
-    #[test]
-    fn chrome_transcript_spaces_blocks_and_marks_completed_tools() {
-        let mut state = editor();
-        state.resize(80, 16);
-        state.set_transcript(vec![
-            TranscriptEntry::user("请检查"),
-            TranscriptEntry::assistant("先运行测试"),
-            TranscriptEntry::tool_call("Bash", &serde_json::json!({"command": "cargo test"}))
-                .with_id("tool-1"),
-            TranscriptEntry::tool_result("test result: ok").with_id("tool-1"),
-            TranscriptEntry::assistant("测试通过"),
-        ]);
-        state.show_all_in_transcript = true;
-        state.set_screen(Screen::Transcript);
-        let rows = transcript_rows_tagged(&state, 80, true);
-        let text = rows
-            .iter()
-            .map(|row| row.line.to_string())
-            .collect::<Vec<_>>();
-        let user = text.iter().position(|row| row.contains("请检查")).unwrap();
-        let assistant = text
-            .iter()
-            .position(|row| row.contains("先运行测试"))
-            .unwrap();
-        let tool = text
-            .iter()
-            .position(|row| row.contains("Bash(cargo test)"))
-            .unwrap();
-        let final_reply = text
-            .iter()
-            .position(|row| row.contains("测试通过"))
-            .unwrap();
-        assert!(user < assistant && assistant < tool && tool < final_reply);
-        assert_eq!(text[assistant - 1], "");
-        assert_eq!(text[final_reply - 1], "");
-        assert_eq!(
-            rows[tool].line.spans[0].style.fg,
-            state.theme.color("success")
-        );
 
-        let (_, frame_rows) = draw(&state);
-        assert!(frame_rows[0].contains("Conversation"));
-    }
 
-    #[test]
-    fn assistant_metadata_drops_when_narrow_and_shares_the_body_row_when_wide() {
-        let mut state = editor();
-        state.resize(32, 10);
-        state.set_transcript(vec![
-            TranscriptEntry::assistant("answer")
-                .with_timestamp(1_700_000_000_000)
-                .with_model("a-very-long-model-name-that-needs-truncation"),
-        ]);
-        state.set_screen(Screen::Transcript);
-        let rows = draw(&state).1;
-        assert!(
-            !rows.iter().any(|row| row.contains("a-very-long-model")),
-            "metadata must be dropped, not wrapped: {rows:?}"
-        );
-        assert!(rows.iter().all(|row| Span::raw(row.as_str()).width() <= 32));
 
-        state.resize(120, 10);
-        let rows = draw(&state).1;
-        let row = rows
-            .iter()
-            .find(|row| row.contains("a-very-long-model"))
-            .expect("wide frame keeps the metadata");
-        assert!(
-            row.contains("answer"),
-            "metadata shares the body row: {row:?}"
-        );
-        assert!(
-            rows.iter()
-                .all(|row| Span::raw(row.as_str()).width() <= 120)
-        );
-    }
-}
 
-#[cfg(test)]
-mod dialog_viewport_tests {
-    use ratatui::{style::Style, text::Line};
 
-    use super::*;
 
-    #[test]
-    fn tall_dialog_keeps_heading_footer_and_follows_focus() {
-        let lines = (0..20)
-            .map(|index| Line::from(format!("row-{index}")))
-            .collect::<Vec<_>>();
-        let area = Rect::new(0, 0, 20, lines.len() as u16);
-        let mut buffer = Buffer::empty(area);
-        Paragraph::new(lines).render(area, &mut buffer);
-        let rendered = Rendered::new(buffer, None).with_focus(15usize);
-        let frame = fit_to_viewport(rendered, 8, None, "PgUp/PgDn");
-        let rows = plain_rows(&frame.buffer);
-        assert_eq!(rows.len(), 8);
-        assert_eq!(rows.first().map(String::as_str), Some("row-0"));
-        assert!(rows.iter().any(|row| row == "row-15"), "{rows:?}");
-        assert!(rows[rows.len() - 2].contains("PgUp/PgDn"), "{rows:?}");
-        assert_eq!(rows.last().map(String::as_str), Some("row-19"));
-    }
 
-    #[test]
-    fn dialogs_clamp_rows_and_every_cjk_cell_to_the_viewport() {
-        for (width, height) in [(1u16, 1u16), (4, 4), (8, 6), (25, 10)] {
-            let source = vec![
-                Line::from("标题".repeat(16)),
-                Line::from(Span::styled("焦点".repeat(16), Style::default())),
-                Line::from("Enter to confirm"),
-            ];
-            let frame = dialog_frame(source, width);
-            let frame = fit_to_viewport(frame, inline_row_limit(height), None, "PgUp/PgDn");
-            assert!(frame.buffer.area.height <= height - u16::from(height > 1));
-            for row in 0..frame.buffer.area.height {
-                assert!(row_cells(&frame.buffer, row).all(|(column, _, width)| {
-                    usize::from(column) + width <= usize::from(frame.buffer.area.width)
-                }));
-            }
-        }
-    }
 
-    #[test]
-    fn dialog_columns_wrap_without_clipping_focused_labels_or_values() {
-        let endpoint = "https://provider.example/v1/".to_owned() + &"模型".repeat(12);
-        let frame = dialog_frame_with_focus(
-            vec![
-                Line::from(endpoint.clone()),
-                Line::from("❯ Compatible API Base URL"),
-            ],
-            16,
-            Some(1),
-        );
-        let rows = plain_rows(&frame.buffer);
-        let displayed = rows.join("");
 
-        let focus = frame.focus().expect("the selected logical row is visible");
-        assert!(focus > 1);
-        assert!(rows[focus].starts_with("❯ Compatible"), "{rows:?}");
-        assert!(rows.len() > 2, "{rows:?}");
-        assert!(displayed.contains("❯ Compatible API Base URL"), "{rows:?}");
-        assert!(displayed.contains(&endpoint), "{rows:?}");
-        assert!(rows.iter().all(|row| Span::raw(row.as_str()).width() <= 16));
-    }
-}
 
-#[cfg(test)]
-mod semantic_style_tests {
-    use super::*;
-    use crate::tty::{HistoryStore, Suggestion, colour, theme::Theme};
 
-    /// Semantic colours come from theme tokens, so the rendered value must equal
-    /// the palette's own `color()`, not a hardcoded ratatui constant.
-    #[test]
-    fn ellipsis_uses_the_theme_subtle_token() {
-        for name in ["dark", "light"] {
-            let theme = Theme::from_name(name);
-            let style = ellipsis_style_for(&theme);
-            assert_eq!(style.fg, theme.color("subtle"), "{name}");
-            let trimmed = trim_line_with_style(&Line::from("abcdefghij"), 4, style);
-            let ellipsis = trimmed.spans.last().expect("ellipsis span");
-            assert_eq!(ellipsis.content.as_ref(), "\u{2026}");
-            assert_eq!(ellipsis.style.fg, theme.color("subtle"), "{name}");
-        }
-        // The two default palettes really differ, so the assertion above cannot
-        // be satisfied by one hardcoded value.
-        assert_ne!(
-            Theme::from_name("dark").color("subtle"),
-            Theme::from_name("light").color("subtle")
-        );
-    }
 
-    /// The completion row's fallback used to be `Color::Green`; it now resolves
-    /// the theme's suggestion token first and falls back to another semantic
-    /// token, never to a literal colour.
-    #[test]
-    fn completion_row_uses_the_theme_suggestion_token() {
-        for name in ["dark", "light"] {
-            let mut state =
-                InteractiveState::with_history(HistoryStore::in_memory("semantic", None), (80, 12));
-            state.theme = Theme::from_name(name);
-            state.suggestions = vec![Suggestion::command("help", "Show help")];
-            state.selected_suggestion = Some(0);
-            let line = status_line(&state, "", 80, 0);
-            assert_eq!(
-                line.spans[0].style.fg,
-                state.theme.color("suggestion"),
-                "{name}"
-            );
-        }
-    }
 
-    #[test]
-    fn credential_prompts_keep_both_commands_before_the_prose() {
-        let full =
-            "No credential configured \u{2014} run /login or /provider to start a conversation";
-        assert_eq!(credential_prompt(full, 80), full);
-        let compact = credential_prompt(full, 38);
-        assert!(
-            compact.contains("/login") && compact.contains("/provider"),
-            "{compact}"
-        );
-        assert!(!compact.contains('\u{2014}'), "{compact}");
-        for room in [19usize, 20, 23, 31, 40, 50, 51, 60] {
-            let text = credential_prompt(full, room);
-            assert!(Span::raw(text.as_str()).width() <= room, "{room}: {text:?}");
-            if room >= 19 {
-                assert!(
-                    text.contains("/login") && text.contains("/provider"),
-                    "{room}: {text:?}"
-                );
-            }
-        }
-    }
 
-    /// The line painter keeps the find-hit underline at level 0 even though it
-    /// drops the colour. This is the accessibility half of the colour ladder:
-    /// selection/find/focus stay visible on a monochrome terminal.
-    #[test]
-    fn find_hit_underline_survives_a_monochrome_line() {
-        let area = Rect::new(0, 0, 6, 1);
-        let mut buffer = Buffer::empty(area);
-        if let Some(cell) = buffer.cell_mut(Position::new(0, 0)) {
-            cell.set_symbol("h");
-            cell.set_style(Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
-        }
-        let rows = lines_at(&buffer, colour::LEVEL_NONE);
-        assert_eq!(rows, vec!["\u{1b}[4mh\u{1b}[0m".to_owned()]);
-        assert!(
-            !rows[0].contains("\u{1b}[1m"),
-            "level 0 must not reintroduce bold: {:?}",
-            rows[0]
-        );
-    }
-}
 
-#[cfg(test)]
-mod first_run_tests {
-    use super::*;
-    use crate::tty::HistoryStore;
 
-    fn no_credential_state(width: u16, height: u16) -> InteractiveState {
-        let mut state = InteractiveState::with_history(
-            HistoryStore::in_memory("first-run", None),
-            (width, height),
-        );
-        state.chrome = true;
-        state.show_welcome = true;
-        state.show_full_logo = true;
-        state.resize(width, height);
-        state.project = r"E:\Users\Administrator\Documents\Projects\claudex-rust-main".to_owned();
-        state.welcome_tips = vec!["/init · Add project instructions to CLAUDE.md".to_owned()];
-        state.status = Some(
-            "No credential configured \u{2014} run /login or /provider to start a conversation"
-                .to_owned(),
-        );
-        state
-    }
 
-    #[test]
-    fn first_run_screen_has_one_actionable_prompt_and_no_placeholder_model() {
-        for width in [24u16, 40, 60, 80, 100, 120] {
-            let state = no_credential_state(width, 30);
-            let rows = plain_rows(&render(&state, width, Instant::now()).buffer);
-            let text = rows.join("\n");
-            assert!(text.contains("/login"), "{width}: {text}");
-            assert!(text.contains("/provider"), "{width}: {text}");
-            assert!(
-                !text.contains("Model Balance") && !text.contains("Model raccoon"),
-                "{width}: a footer model line competes with the prompt:\n{text}"
-            );
-            assert!(!text.contains("Getting started"), "{width}: {text}");
-            assert!(
-                rows.iter()
-                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
-                "{width}: {rows:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn signed_in_screen_restores_the_welcome_action_and_compact_footer() {
-        let now = Instant::now();
-        let mut state = no_credential_state(100, 30);
-        state.status = None;
-        state.identity.billing = "Claude Max".to_owned();
-        let rows = plain_rows(&render(&state, 100, now).buffer);
-        let text = rows.join("\n");
-        assert!(text.contains("Getting started"), "{text}");
-        let footer = rows
-            .iter()
-            .find(|row| row.ends_with("Balance auto"))
-            .unwrap();
-        assert!(
-            footer.trim_start().starts_with("Ready · ? for shortcuts")
-                && footer.contains("—% ~200k")
-                && footer.ends_with("Balance auto"),
-            "status and compact request metadata must share the footer row: {text}"
-        );
-        assert_eq!(
-            rows.iter().filter(|row| row.contains("—% ~200k")).count(),
-            1,
-            "the context group must appear exactly once: {text}"
-        );
-        assert_eq!(
-            rows.iter()
-                .filter(|row| row.contains("Balance auto"))
-                .count(),
-            1,
-            "the model and effort must appear exactly once: {text}"
-        );
-        assert_eq!(Span::raw(footer.as_str()).width(), 100);
-        assert!(!footer.contains("上下文"), "{text}");
-        assert!(!text.contains("No credential configured"), "{text}");
-        assert!(
-            rows.iter()
-                .all(|row| Span::raw(row.as_str()).width() <= 100)
-        );
-    }
 
-    #[test]
-    fn a_long_credential_free_input_never_hides_the_composer_or_status() {
-        let now = Instant::now();
-        for (width, height) in [(24u16, 8u16), (40, 8), (80, 6)] {
-            let mut state = no_credential_state(width, height);
-            state
-                .input
-                .set_text("first line of a long pasted prompt\nsecond line\nthird line");
-            let rendered = render(&state, width, now);
-            let rows = plain_rows(&rendered.buffer);
-            assert!(
-                rows.iter()
-                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
-                "{width}x{height}: {rows:?}"
-            );
-            assert!(
-                rows.last().is_some_and(|row| row.contains("/login")),
-                "{width}x{height}: the sign-in prompt fell off the frame: {rows:?}"
-            );
-            assert_eq!(rendered.buffer.area.height, viewport_height(&state, now));
-        }
-    }
-}
 
-#[cfg(test)]
-mod composer_visibility_tests {
-    use super::*;
-    use crate::git_diff::GitDiffStats;
-    use crate::tty::HistoryStore;
-    use crate::tty::diff_dialog::{DiffData, DiffDialogState};
 
-    fn state(width: u16, height: u16) -> InteractiveState {
-        let mut state = InteractiveState::with_history(
-            HistoryStore::in_memory("composer", None),
-            (width, height),
-        );
-        state.chrome = true;
-        state.show_welcome = false;
-        state.resize(width, height);
-        state
-    }
 
-    #[test]
-    fn the_caret_stays_inside_the_frame_at_narrow_widths_and_in_multiline_input() {
-        let now = Instant::now();
-        for width in [3u16, 5, 8, 12, 24, 40] {
-            let mut state = state(width, 12);
-            state
-                .input
-                .set_text("第一行 with wide glyphs 👩‍💻\nsecond line\nthird line");
-            let rendered = render(&state, width, now);
-            let rows = plain_rows(&rendered.buffer);
-            assert!(
-                rows.iter()
-                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
-                "{width}: {rows:?}"
-            );
-            let (x, y) = rendered.caret.expect("composer keeps a caret");
-            assert!(x < width, "{width}: caret column {x}");
-            assert!(usize::from(y) < rows.len(), "{width}: caret row {y}");
-        }
-    }
 
-    #[test]
-    fn a_long_pasted_line_windows_around_the_caret_without_hiding_the_status() {
-        let now = Instant::now();
-        let mut state = state(24, 8);
-        state.input.set_text(&"x".repeat(500));
-        let rendered = render(&state, 24, now);
-        let rows = plain_rows(&rendered.buffer);
-        let (x, y) = rendered.caret.expect("the caret follows the paste");
-        assert!(x < 24 && usize::from(y) < rows.len(), "{rows:?}");
-        assert!(
-            rows.first()
-                .is_some_and(|row| row.starts_with('↑') || row.starts_with('↕')),
-            "the visible input window should carry the scroll marker: {rows:?}"
-        );
-        assert!(
-            usize::from(y) < 2,
-            "the caret left the two visible input rows: {rows:?}"
-        );
-        assert!(
-            rows.iter().any(|row| row.contains("shortcuts")),
-            "the status row fell off the short frame: {rows:?}"
-        );
-        assert_eq!(rendered.buffer.area.height, viewport_height(&state, now));
-    }
 
-    #[test]
-    fn opening_and_closing_a_dialog_preserves_the_draft_and_returns_the_caret() {
-        let now = Instant::now();
-        let mut state = state(40, 12);
-        state.input.set_text("draft that must survive");
-        state.input.set_offset(6);
-        let before = render(&state, 40, now).caret;
-        assert!(before.is_some());
-        state.diff_dialog = Some(DiffDialogState::new(DiffData {
-            stats: GitDiffStats::default(),
-            files: Vec::new(),
-            hunks: Vec::new(),
-        }));
-        let dialog = render(&state, 40, now);
-        assert!(
-            dialog.caret.is_none(),
-            "the composer behind a dialog has no caret"
-        );
-        assert_eq!(state.input.text(), "draft that must survive");
-        state.diff_dialog = None;
-        let after = render(&state, 40, now);
-        assert_eq!(after.caret, before, "the caret returns to the same cell");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -164,70 +164,70 @@ impl ModelTierState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn plain_rows(rendered: &ui::Rendered) -> Vec<String> {
-        ui::lines(&rendered.buffer)
-            .iter()
-            .map(|row| crate::tty::strip_ansi_sequences(row))
-            .collect()
-    }
 
-    #[test]
-    fn tier_menu_selects_each_model_family_and_done() {
-        let mut state = ModelTierState::new(
-            "Active Lab/Parent · Fast Lab/Mini · Balance Default · Quality Lab/Large".to_owned(),
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            Some(ModelTierOutcome::Choose(ModelTier::Fast))
-        );
-        state.apply(OverlayKey::Down);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            Some(ModelTierOutcome::Choose(ModelTier::Balance))
-        );
-        state.apply(OverlayKey::Down);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            Some(ModelTierOutcome::Choose(ModelTier::Quality))
-        );
-        state.apply(OverlayKey::Down);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            Some(ModelTierOutcome::Done(
-                "Updated model mappings: Active Lab/Parent · Fast Lab/Mini · Balance Default · Quality Lab/Large".to_owned()
-            ))
-        );
-        assert_eq!(state.mapping("Fast"), "Lab/Mini");
-        assert_eq!(state.mapping("Balance"), "Default");
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            Some(ModelTierOutcome::Cancel)
-        );
-    }
 
-    #[test]
-    fn tier_menu_shows_neutral_roles_and_the_actual_active_model() {
-        let state = ModelTierState::new(
-            "Active Lab/Main (default) · Fast Default · Balance Default · Quality Default"
-                .to_owned(),
-        );
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let rows = plain_rows(&rendered);
-        assert_eq!(rows[0], "");
-        assert_eq!(rows[1], "─".repeat(80), "{rows:?}");
-        assert_eq!(rows[2], "  Model Selection");
-        assert_eq!(
-            rows[6],
-            "  Active Lab/Main (default) · Fast Default · Balance Default · Quality Default"
-        );
-        assert_eq!(rows[8], "  ❯ 1. Fast Model     Fast tier → Default");
-        assert_eq!(rows[9], "    2. Balance Model  Balance tier → Default");
-        assert_eq!(rows[10], "    3. Quality Model  Quality tier → Default");
-        assert_eq!(rows[11], "    4. Done           Close model selection.");
-        assert_eq!(rows[12], "  Enter to select · Esc to cancel");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

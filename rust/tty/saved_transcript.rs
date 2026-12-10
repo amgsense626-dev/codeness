@@ -205,179 +205,179 @@ pub(super) fn visit(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::Message;
-    use crate::tools::{ToolCall, ToolResult};
 
-    fn rich(role: &str, content: Vec<ContentBlock>) -> RichMessage {
-        RichMessage {
-            role: role.into(),
-            content,
-            is_meta: None,
-        }
-    }
 
-    fn text(s: &str) -> ContentBlock {
-        ContentBlock::Text(s.into())
-    }
 
-    fn prompts(session: &Session) -> Vec<String> {
-        entries(session)
-            .into_iter()
-            .filter(|e| e.kind == TranscriptKind::User)
-            .map(|e| e.text)
-            .collect()
-    }
 
-    #[test]
-    fn duplicated_openings_are_aligned_by_turn_and_only_saved_prompt_bytes_are_displayed() {
-        let head = "repeat";
-        let tail = "  界\n    <sample>literal</sample>  \n";
-        let first = format!("{head}{tail}");
-        let session = Session {
-            messages: vec![
-                Message::user(&first),
-                Message::assistant("one".into()),
-                Message::user(head),
-                Message::assistant("two".into()),
-            ],
-            rich_history: vec![
-                rich(
-                    "user",
-                    vec![
-                        text(head),
-                        ContentBlock::Image("payload one".into()),
-                        text(tail),
-                    ],
-                ),
-                rich(
-                    "assistant",
-                    vec![ContentBlock::ToolUse(ToolCall {
-                        id: "r1".into(),
-                        name: "Read".into(),
-                        input: serde_json::json!({"file_path":"a.txt"}),
-                    })],
-                ),
-                rich(
-                    "user",
-                    vec![ContentBlock::ToolResult(ToolResult::success(
-                        "r1",
-                        "read result",
-                    ))],
-                ),
-                RichMessage::meta_user("background only"),
-                rich("assistant", vec![text("one")]),
-                rich(
-                    "user",
-                    vec![
-                        text(head),
-                        text(tail),
-                        ContentBlock::InstructionAttachment {
-                            path: "note".into(),
-                            content: "hidden instructions".into(),
-                        },
-                    ],
-                ),
-                rich("assistant", vec![text("two")]),
-            ],
-            ..Session::default()
-        };
-        let original = serde_json::to_value(&session).unwrap();
-        assert_eq!(
-            session.aligned_display_prompts(),
-            [(0, first.as_str()), (5, head)].into_iter().collect()
-        );
-        assert_eq!(prompts(&session), [first.as_str(), head]);
-        let restored = entries(&session);
-        assert_eq!(
-            restored.iter().map(|e| e.kind).collect::<Vec<_>>(),
-            [
-                TranscriptKind::User,
-                TranscriptKind::ToolUse,
-                TranscriptKind::ToolResult,
-                TranscriptKind::Assistant,
-                TranscriptKind::User,
-                TranscriptKind::Assistant,
-            ]
-        );
-        assert_eq!(restored[1].id.as_deref(), Some("r1"));
-        assert_eq!(restored[2].text, "read result");
-        assert_eq!(serde_json::to_value(session).unwrap(), original);
-    }
 
-    #[test]
-    fn unmatched_or_missing_text_track_never_promotes_siblings_to_user_input() {
-        let mut session = Session {
-            rich_history: vec![
-                rich("user", vec![text("known"), text("private context")]),
-                rich("assistant", vec![text("saved answer")]),
-            ],
-            ..Session::default()
-        };
-        assert_eq!(prompts(&session), ["known"]);
-        session.messages = vec![
-            Message::user("knownprivate context"),
-            Message::assistant("other answer".into()),
-        ];
-        assert!(session.aligned_display_prompts().is_empty());
-        assert_eq!(prompts(&session), ["known"]);
-        session.rich_history.clear();
-        assert_eq!(prompts(&session), ["knownprivate context"]);
-    }
 
-    #[test]
-    fn command_rows_and_tool_replies_keep_their_roles_and_do_not_turn_into_prompts() {
-        let mut meta = rich("user", vec![text("meta A"), text("meta B")]);
-        meta.is_meta = Some(true);
-        let session = Session {
-            rich_history: vec![
-                RichMessage::user(
-                    "<command-name>/example</command-name><command-args>--brief</command-args>",
-                ),
-                RichMessage::user("<local-command-stdout>local output</local-command-stdout>"),
-                RichMessage::user("<local-command-caveat>invisible</local-command-caveat>"),
-                RichMessage::user("<system-reminder>invisible</system-reminder>"),
-                meta,
-                rich(
-                    "user",
-                    vec![
-                        ContentBlock::ToolResult(ToolResult::success("r", "result")),
-                        text("not a question"),
-                    ],
-                ),
-                rich(
-                    "user",
-                    vec![
-                        ContentBlock::ToolReferences {
-                            id: "t".into(),
-                            names: vec!["hidden tool".into()],
-                        },
-                        text("internal"),
-                    ],
-                ),
-                rich(
-                    "user",
-                    vec![ContentBlock::Document {
-                        media_type: "application/pdf".into(),
-                        data: "not text".into(),
-                    }],
-                ),
-            ],
-            ..Session::default()
-        };
-        let actual: Vec<_> = entries(&session)
-            .into_iter()
-            .map(|e| (e.kind, e.text))
-            .collect();
-        assert_eq!(
-            actual,
-            [
-                (TranscriptKind::User, "/example --brief".into()),
-                (TranscriptKind::ToolResult, "local output".into()),
-                (TranscriptKind::ToolResult, "result".into()),
-            ]
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

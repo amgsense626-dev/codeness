@@ -2639,2328 +2639,2328 @@ impl CronScheduler {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// UTC-anchored so no host timezone reaches an expectation. chrono hid the
-    /// plain `FixedOffset::UTC` associated const behind `utc()` in 0.4.23;
-    /// `east_opt` is the const fn that still spells the same zero offset here.
-    const UTC_OFFSET: chrono::FixedOffset = match chrono::offset::FixedOffset::east_opt(0) {
-        Some(offset) => offset,
-        None => panic!("zero is always a valid fixed offset"),
-    };
-    const UTC: CronZone = CronZone::Fixed(UTC_OFFSET);
-
-    fn millis(y: i32, month: u32, d: u32, hh: u32, mm: u32) -> i64 {
-        NaiveDate::from_ymd_opt(y, month, d)
-            .and_then(|date| date.and_hms_opt(hh, mm, 0))
-            .and_then(|naive| UTC.millis_from_naive(naive))
-            .unwrap()
-    }
-
-    fn dir() -> (tempfile::TempDir, CronStore) {
-        let root = tempfile::tempdir().unwrap();
-        let store = CronStore::for_root(root.path());
-        (root, store)
-    }
-
-    fn context(now_ms: i64) -> CronContext {
-        CronContext {
-            durable_enabled: true,
-            agent_id: None,
-            now_ms,
-            zone: Some(UTC),
-        }
-    }
-
-    // --- schema parity, field for field against the bun oracle ---
-
-    #[test]
-    fn create_schema_matches_the_legacy_zod_output() {
-        let definition = create_definition();
-        assert_eq!(definition.name, "CronCreate");
-        assert!(definition.defer_loading, "shouldDefer: true on all three");
-        let schema = &definition.input_schema;
-        assert_eq!(schema["type"], "object");
-        assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["required"], json!(["cron", "prompt"]));
-        assert_eq!(schema["properties"]["cron"]["type"], "string");
-        assert_eq!(
-            schema["properties"]["cron"]["description"],
-            "Standard 5-field cron expression in local time: \"M H DoM Mon DoW\" (e.g. \"*/5 * * * *\" = every 5 minutes, \"30 14 28 2 *\" = Feb 28 at 2:30pm local once)."
-        );
-        assert_eq!(
-            schema["properties"]["prompt"]["description"],
-            "The prompt to enqueue at each fire time."
-        );
-        // semanticBoolean emits a bare boolean; the string tolerance is invisible.
-        for key in ["recurring", "durable"] {
-            assert_eq!(schema["properties"][key]["type"], "boolean", "{key}");
-            assert!(
-                schema["properties"][key].get("enum").is_none(),
-                "{key} must not advertise string values"
-            );
-        }
-        assert_eq!(
-            schema["properties"]["recurring"]["description"],
-            "true (default) = fire on every cron match until deleted or auto-expired after 7 days. false = fire once at the next match, then auto-delete. Use false for \"remind me at X\" one-shot requests with pinned minute/hour/dom/month."
-        );
-        assert_eq!(
-            schema["properties"]["durable"]["description"],
-            "true = persist to .doge/scheduled_tasks.json and survive restarts. false (default) = in-memory only, dies when this Claude session ends. Use true only when the user asks the task to survive across sessions."
-        );
-        // The advertised key set is exactly the oracle's.
-        let keys: Vec<&str> = schema["properties"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(keys.len(), 4);
-        for key in ["cron", "prompt", "recurring", "durable"] {
-            assert!(keys.contains(&key), "unexpected/missing {key}");
-        }
-    }
-
-    #[test]
-    fn list_and_delete_schemas_are_closed_objects() {
-        let list = list_definition().input_schema;
-        assert_eq!(list["type"], "object");
-        assert_eq!(list["additionalProperties"], false);
-        assert_eq!(list["properties"], json!({}));
-        assert!(
-            list.get("required").is_none(),
-            "z.strictObject({{}}) emits none"
-        );
-
-        let delete = delete_definition().input_schema;
-        assert_eq!(delete["required"], json!(["id"]));
-        assert_eq!(delete["additionalProperties"], false);
-        assert_eq!(
-            delete["properties"]["id"]["description"],
-            "Job ID returned by CronCreate."
-        );
-    }
-
-    #[test]
-    fn the_advertised_description_is_prompt_not_description() {
-        // `toolToAPISchema` advertises `tool.prompt()`, so the description text
-        // never reaches the model. Both are ported and pinned separately.
-        let create = create_definition().description;
-        assert!(create.starts_with("Schedule a prompt to be enqueued at a future time."));
-        assert!(create.contains("## Durability"));
-        assert!(create.contains("Returns a job ID you can pass to CronDelete."));
-        assert_eq!(
-            delete_definition().description,
-            "Cancel a cron job previously scheduled with CronCreate. Removes it from .doge/scheduled_tasks.json (durable jobs) or the in-memory session store (session-only jobs)."
-        );
-        assert_eq!(
-            list_definition().description,
-            "List all cron jobs scheduled via CronCreate, both durable (.doge/scheduled_tasks.json) and session-only."
-        );
-    }
-
-    #[test]
-    fn the_durability_gate_switches_both_sections_of_the_create_prompt() {
-        let on = build_cron_create_prompt(true);
-        let off = build_cron_create_prompt(false);
-        assert!(on.contains("Session-only jobs die with the process"));
-        assert!(!off.contains("## Durability"));
-        assert!(off.contains("## Session-only"));
-        assert!(off.contains("Jobs live only in this Claude session"));
-        // The durable runtime note is spliced into the same sentence.
-        assert!(on.contains("not mid-query). Durable jobs persist to"));
-        assert!(off.contains("not mid-query). The scheduler adds"));
-        // …and both keep the shared tail byte-identical.
-        assert!(
-            on.ends_with(
-                off[off.len() - 40..]
-                    .rsplit_once('\n')
-                    .map_or("", |(_, t)| t)
-            )
-        );
-        assert_eq!(
-            build_cron_create_description(false),
-            "Schedule a prompt to run at a future time within this Claude session — either recurring on a cron schedule, or once at a specific time."
-        );
-        assert_eq!(
-            build_cron_list_prompt(false),
-            "List all cron jobs scheduled via CronCreate in this session."
-        );
-        assert_eq!(
-            build_cron_delete_prompt(false),
-            "Cancel a cron job previously scheduled with CronCreate. Removes it from the in-memory session store."
-        );
-    }
-
-    // --- gates ---
-
-    #[test]
-    fn the_gate_chain_matches_prompt_ts() {
-        // feature('AGENT_TRIGGERS') off ⇒ nothing, whatever the flags say.
-        assert!(!kairos_cron_enabled_for(false, None, true));
-        // On: the GB gate default (true) enables, the local override wins.
-        assert!(kairos_cron_enabled_for(true, None, true));
-        assert!(!kairos_cron_enabled_for(true, Some("1".into()), true));
-        assert!(!kairos_cron_enabled_for(true, Some("TRUE".into()), true));
-        assert!(!kairos_cron_enabled_for(true, Some(" on ".into()), true));
-        // isEnvTruthy is an allowlist, so a meaningless value is falsey.
-        assert!(kairos_cron_enabled_for(true, Some("maybe".into()), true));
-        // …and the GB kill switch still works.
-        assert!(!kairos_cron_enabled_for(true, None, false));
-    }
-
-    // --- cron parsing ---
-
-    #[test]
-    fn parses_the_supported_field_syntax() {
-        let fields = parse_cron_expression("*/15 9-17 1,15 Jan *")
-            .or(parse_cron_expression("*/15 9-17 1,15 1 *"));
-        let fields = fields.unwrap();
-        assert_eq!(fields.minute, vec![0, 15, 30, 45]);
-        assert_eq!(fields.hour, (9..=17).collect::<Vec<u32>>());
-        assert_eq!(fields.day_of_month, vec![1, 15]);
-        assert_eq!(fields.month, vec![1]);
-        assert_eq!(fields.day_of_week, (0..=6).collect::<Vec<u32>>());
-    }
-
-    #[test]
-    fn accepts_the_sunday_alias_and_rejects_everything_else() {
-        // 7 is the Sunday alias, both bare and as a range endpoint.
-        assert_eq!(
-            parse_cron_expression("0 0 * * 7").unwrap().day_of_week,
-            vec![0]
-        );
-        assert_eq!(
-            parse_cron_expression("0 0 * * 5-7").unwrap().day_of_week,
-            vec![0, 5, 6]
-        );
-        for bad in [
-            "",
-            "* * * *",
-            "* * * * * *",
-            "60 * * * *",
-            "* 24 * * *",
-            "0 0 0 1 *",
-            "0 0 1 13 *",
-            "L * * * *",
-            "* * * * MON",
-            "5-1 * * * *",
-            "*/0 * * * *",
-            "1,,2 * * * *",
-            "* * * * 8",
-            "*/x * * * *",
-            "1-2-3 * * * *",
-        ] {
-            assert!(parse_cron_expression(bad).is_none(), "accepted {bad:?}");
-        }
-    }
-
-    #[test]
-    fn a_range_endpoint_uses_the_dow_alias_maximum() {
-        // `hi > effMax` with effMax 7, so 0-7 is legal and expands to all days.
-        let all = parse_cron_expression("0 0 * * 0-7").unwrap().day_of_week;
-        assert_eq!(all, vec![0, 1, 2, 3, 4, 5, 6]);
-    }
-
-    #[test]
-    fn next_run_is_strictly_after_and_minute_aligned() {
-        let from = millis(2026, 3, 5, 9, 7);
-        let next = next_cron_run_ms("*/5 * * * *", from, UTC).unwrap();
-        assert!(next > from);
-        assert_eq!(next % MINUTE_MS, 0);
-        assert_eq!(next, millis(2026, 3, 5, 9, 10));
-        // Exactly on a match still advances, never returns `from`.
-        let on_match = millis(2026, 3, 5, 9, 10);
-        assert_eq!(
-            next_cron_run_ms("*/5 * * * *", on_match, UTC),
-            Some(millis(2026, 3, 5, 9, 15))
-        );
-    }
-
-    #[test]
-    fn day_of_month_and_day_of_week_or_when_both_constrained() {
-        // 13th OR Friday, March 2026. Both fields constrained ⇒ OR, so the first
-        // Friday (the 6th) wins over the 13th; probe
-        // `.scratch-cronfix/probe/dow-oracle.ts` (TZ=UTC, legacy code):
-        // "0 0 13 * 5" from 03-01 → 2026-03-06, from 03-06 → 2026-03-13,
-        // from 03-13 → 2026-03-20.
-        let from = millis(2026, 3, 1, 0, 0);
-        assert_eq!(
-            next_cron_run_ms("0 0 13 * 5", from, UTC),
-            Some(millis(2026, 3, 6, 0, 0))
-        );
-        assert_eq!(
-            next_cron_run_ms("0 0 13 * 5", millis(2026, 3, 6, 0, 0), UTC),
-            Some(millis(2026, 3, 13, 0, 0))
-        );
-        assert_eq!(
-            next_cron_run_ms("0 0 13 * 5", millis(2026, 3, 13, 0, 0), UTC),
-            Some(millis(2026, 3, 20, 0, 0))
-        );
-        // One field wildcarded ⇒ the other alone decides (AND with nothing).
-        assert_eq!(
-            next_cron_run_ms("0 0 13 * *", from, UTC),
-            Some(millis(2026, 3, 13, 0, 0))
-        );
-        assert_eq!(
-            next_cron_run_ms("0 0 * * 1", from, UTC),
-            Some(millis(2026, 3, 2, 0, 0))
-        );
-    }
-
-    #[test]
-    fn a_pinned_date_that_passed_wraps_to_next_year() {
-        let from = millis(2026, 10, 12, 0, 0);
-        assert_eq!(
-            next_cron_run_ms("30 14 28 2 *", from, UTC),
-            Some(millis(2027, 2, 28, 14, 30))
-        );
-        // Feb 30 matches no calendar date at all.
-        assert_eq!(next_cron_run_ms("0 0 30 2 *", from, UTC), None);
-    }
-
-    #[test]
-    fn cron_to_human_covers_the_documented_patterns_and_nothing_else() {
-        // Values measured from the real cronToHuman:
-        // .tmp-vim-probe/cron-store-oracle.json → `humans`.
-        for (cron, expected) in [
-            ("*/5 * * * *", "Every 5 minutes"),
-            ("*/2 * * * *", "Every 2 minutes"),
-            ("0 * * * *", "Every hour"),
-            ("7 * * * *", "Every hour at :07"),
-            ("30 14 * * *", "Every day at 2:30 PM"),
-            ("57 8 * * 3", "Every Wednesday at 8:57 AM"),
-            ("0 9 * * 1-5", "Weekdays at 9:00 AM"),
-            ("0 9 * * 7", "Every Sunday at 9:00 AM"),
-            ("0 9 * * *", "Every day at 9:00 AM"),
-            // Not a pattern, so the raw string: `* * * * *` has no `*/N` minute,
-            // and a pinned dom/month falls through every branch.
-            ("* * * * *", "* * * * *"),
-            ("15 6 3 4 *", "15 6 3 4 *"),
-            ("bogus", "bogus"),
-        ] {
-            assert_eq!(cron_to_human(cron), expected, "cron {cron:?}");
-        }
-        // Midnight is 12 AM, noon is 12 PM, and the hour is not zero-padded.
-        assert_eq!(cron_to_human("0 0 * * *"), "Every day at 12:00 AM");
-        assert_eq!(cron_to_human("0 12 * * *"), "Every day at 12:00 PM");
-        assert_eq!(cron_to_human("5 9 * * *"), "Every day at 9:05 AM");
-    }
-
-    // --- store layout ---
-
-    #[test]
-    fn a_missing_store_reads_as_missing_not_corrupt() {
-        let (_root, store) = dir();
-        assert_eq!(store.read(), CronRead::Missing);
-        assert!(store.list_all().unwrap().is_empty());
-        assert!(!store.has_tasks());
-    }
-
-    #[test]
-    fn the_written_file_is_legacy_bytes_key_order_and_all() {
-        let (_root, store) = dir();
-        store
-            .write(&[
-                CronTask {
-                    id: "deadbeef".into(),
-                    cron: "*/5 * * * *".into(),
-                    prompt: "hi".into(),
-                    created_at: 1_700_000_000_000,
-                    last_fired_at: None,
-                    recurring: true,
-                    permanent: false,
-                    durable: Some(true),
-                    agent_id: Some("ghost".into()),
-                },
-                CronTask {
-                    id: "cafebabe".into(),
-                    cron: "30 14 28 2 *".into(),
-                    prompt: "once".into(),
-                    created_at: 1_700_000_000_001,
-                    last_fired_at: Some(1_700_000_000_002),
-                    recurring: false,
-                    permanent: true,
-                    durable: Some(false),
-                    agent_id: None,
-                },
-            ])
-            .unwrap();
-        let text = fs::read_to_string(store.path()).unwrap();
-        // Compared against the oracle's `written_bytes` shape: 2-space indent,
-        // one trailing newline, `durable`/`agentId` stripped, `recurring` only
-        // when true, `lastFiredAt`/`permanent` only when set.
-        assert_eq!(
-            text,
-            "{\n  \"tasks\": [\n    {\n      \"id\": \"deadbeef\",\n      \"cron\": \"*/5 * * * *\",\n      \"prompt\": \"hi\",\n      \"createdAt\": 1700000000000,\n      \"recurring\": true\n    },\n    {\n      \"id\": \"cafebabe\",\n      \"cron\": \"30 14 28 2 *\",\n      \"prompt\": \"once\",\n      \"createdAt\": 1700000000001,\n      \"lastFiredAt\": 1700000000002,\n      \"permanent\": true\n    }\n  ]\n}\n"
-        );
-        // …and it reads back unchanged, with no `durable` on either.
-        let CronRead::Ok { tasks, skipped } = store.read() else {
-            panic!("the file we just wrote must read back clean");
-        };
-        assert_eq!(skipped, 0);
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].recurring, true);
-        assert_eq!(tasks[0].durable, None);
-        assert_eq!(tasks[0].agent_id, None);
-        assert_eq!(tasks[1].last_fired_at, Some(1_700_000_000_002));
-        assert_eq!(tasks[1].permanent, true);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_failed_atomic_rewrite_preserves_the_previous_store() {
-        let (_root, store) = dir();
-        store
-            .write(&[task("deadbeef", "0 9 * * *", 1_700_000_000_000, false)])
-            .unwrap();
-        let original = fs::read(store.path()).unwrap();
-        let permissions = fs::metadata(store.path()).unwrap().permissions();
-        let mut read_only = permissions.clone();
-        read_only.set_readonly(true);
-        fs::set_permissions(store.path(), read_only).unwrap();
-
-        let error = store.write(&[]).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("could not commit"),
-            "the error must identify the failed atomic commit: {error:#}"
-        );
-        assert_eq!(fs::read(store.path()).unwrap(), original);
-
-        fs::set_permissions(store.path(), permissions).unwrap();
-    }
-
-    #[test]
-    fn concurrent_durable_writers_preserve_every_update() {
-        const WRITERS: usize = 8;
-
-        let root = tempfile::tempdir().unwrap();
-        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
-        let handles = (0..WRITERS)
-            .map(|index| {
-                let path = root.path().to_path_buf();
-                let barrier = Arc::clone(&barrier);
-                thread::spawn(move || {
-                    let mut store = CronStore::for_root(&path);
-                    barrier.wait();
-                    store
-                        .add(
-                            "*/5 * * * *",
-                            &format!("writer-{index}"),
-                            true,
-                            true,
-                            None,
-                            1_700_000_000_000 + index as i64,
-                        )
-                        .unwrap();
-                })
-            })
-            .collect::<Vec<_>>();
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        let store = CronStore::for_root(root.path());
-        assert_eq!(
-            store.list_all().unwrap().len(),
-            WRITERS,
-            "no writer may overwrite another writer's durable task"
-        );
-        assert!(
-            !store.lock_path().exists(),
-            "the short-lived mutation lock must be released"
-        );
-    }
-
-    #[test]
-    fn a_live_store_lock_fails_clearly_within_the_budget() {
-        let (_root, store) = dir();
-        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        let payload = crate::session::FileLockPayload::current().encode();
-        fs::write(store.lock_path(), &payload).unwrap();
-
-        let error = CronFileLock::acquire_within(store.lock_path(), Duration::from_millis(40))
-            .expect_err("a live holder must not be stolen");
-        assert!(
-            error.to_string().contains("could not lock cron store"),
-            "{error:#}"
-        );
-        assert_eq!(
-            fs::read_to_string(store.lock_path()).unwrap(),
-            payload,
-            "the failed waiter must leave the live holder's lock untouched"
-        );
-        fs::remove_file(store.lock_path()).unwrap();
-        assert_eq!(
-            store.list_all().unwrap().len(),
-            0,
-            "the temp root starts empty"
-        );
-    }
-
-    fn dead_owner_payload() -> crate::session::FileLockPayload {
-        crate::session::FileLockPayload {
-            pid: u32::MAX - 1,
-            identity: None,
-            taken_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            nonce: Some("dead-owner".to_owned()),
-        }
-    }
-
-    #[test]
-    fn only_one_live_scheduler_can_own_and_fire_file_backed_jobs() {
-        let (root, mut store) = dir();
-        let created = millis(2026, 3, 5, 8, 0);
-        store
-            .add("0 9 * * *", "owner only", false, true, None, created)
-            .unwrap();
-        let mut owner = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        let mut rival = CronScheduler::new(CronStore::for_root(root.path()))
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        owner.reload().unwrap();
-        rival.reload().unwrap();
-
-        assert!(owner.try_set_owner(true).unwrap());
-        assert!(
-            !rival
-                .try_set_owner_within(true, Duration::from_millis(40))
-                .unwrap(),
-            "a live owner must not be stolen"
-        );
-        assert!(!rival.is_owner());
-
-        let due = millis(2026, 3, 5, 9, 0);
-        assert_eq!(owner.tick(due).unwrap().fired.len(), 1);
-        assert!(
-            rival.tick(due).unwrap().fired.is_empty(),
-            "the non-owner must not fire the same file-backed task"
-        );
-    }
-
-    #[test]
-    fn a_lease_left_by_a_dead_owner_is_reclaimed() {
-        let (_root, store) = dir();
-        fs::create_dir_all(store.owner_lease_path().parent().unwrap()).unwrap();
-        let stale = dead_owner_payload();
-        fs::write(store.owner_lease_path(), stale.encode()).unwrap();
-
-        let mut scheduler = CronScheduler::new(store).with_zone(UTC);
-        assert!(scheduler.try_set_owner(true).unwrap());
-        assert!(scheduler.is_owner());
-        assert_ne!(
-            fs::read_to_string(scheduler.store().owner_lease_path()).unwrap(),
-            stale.encode(),
-            "the dead owner's payload must be replaced by the live holder"
-        );
-    }
-
-    #[test]
-    fn a_lost_owner_lease_fails_closed_until_another_owner_acquires_it() {
-        let (root, mut store) = dir();
-        let created = millis(2026, 3, 5, 8, 0);
-        store
-            .add("0 9 * * *", "handoff", false, true, None, created)
-            .unwrap();
-        let mut owner = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        owner.reload().unwrap();
-        assert!(owner.try_set_owner(true).unwrap());
-
-        fs::remove_file(owner.store().owner_lease_path()).unwrap();
-        let due = millis(2026, 3, 5, 9, 0);
-        assert!(
-            owner.tick(due).unwrap().fired.is_empty(),
-            "a scheduler that lost its lease must fail closed"
-        );
-        assert!(!owner.is_owner());
-
-        let mut replacement = CronScheduler::new(CronStore::for_root(root.path()))
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        replacement.reload().unwrap();
-        assert!(replacement.try_set_owner(true).unwrap());
-        assert_eq!(replacement.tick(due).unwrap().fired.len(), 1);
-    }
-
-    #[test]
-    fn concurrent_owner_candidates_elect_exactly_one_live_owner() {
-        const CANDIDATES: usize = 6;
-        let root = tempfile::tempdir().unwrap();
-        let start = Arc::new(std::sync::Barrier::new(CANDIDATES));
-        let finish = Arc::new(std::sync::Barrier::new(CANDIDATES));
-        let handles = (0..CANDIDATES)
-            .map(|_| {
-                let root = root.path().to_path_buf();
-                let start = Arc::clone(&start);
-                let finish = Arc::clone(&finish);
-                thread::spawn(move || {
-                    let mut scheduler = CronScheduler::new(CronStore::for_root(&root));
-                    start.wait();
-                    let owned = scheduler
-                        .try_set_owner_within(true, Duration::from_millis(200))
-                        .unwrap_or(false);
-                    finish.wait();
-                    owned
-                })
-            })
-            .collect::<Vec<_>>();
-        let owners = handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .filter(|owned| *owned)
-            .count();
-        assert_eq!(owners, 1, "only one live candidate may acquire the lease");
-        assert!(
-            !CronStore::for_root(root.path()).owner_lease_path().exists(),
-            "the last owner must release its lease when dropped"
-        );
-    }
-
-    const CRON_OWNER_CHILD_ROOT: &str = "CODENESS_TEST_CRON_OWNER_ROOT";
-    const CRON_OWNER_CHILD_RESULT: &str = "CODENESS_TEST_CRON_OWNER_RESULT";
-    const CRON_OWNER_CHILD_RELEASE: &str = "CODENESS_TEST_CRON_OWNER_RELEASE";
-    const CRON_OWNER_CHILD_HOLD: &str = "CODENESS_TEST_CRON_OWNER_HOLD";
-    const CRON_OWNER_CHILD_BUDGET_MS: &str = "CODENESS_TEST_CRON_OWNER_BUDGET_MS";
-
-    fn spawn_owner_child(
-        root: &Path,
-        result: &Path,
-        release: &Path,
-        hold: bool,
-        budget_ms: u64,
-    ) -> std::process::Child {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--nocapture", "cron_owner_process_helper"])
-            .env(CRON_OWNER_CHILD_ROOT, root)
-            .env(CRON_OWNER_CHILD_RESULT, result)
-            .env(CRON_OWNER_CHILD_RELEASE, release)
-            .env(CRON_OWNER_CHILD_HOLD, if hold { "1" } else { "0" })
-            .env(CRON_OWNER_CHILD_BUDGET_MS, budget_ms.to_string())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
-            .spawn()
-            .unwrap()
-    }
-
-    fn wait_for_owner_result(child: &mut std::process::Child, result: &Path) -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if result.exists() {
-                return fs::read_to_string(result).unwrap().trim().to_owned();
-            }
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("cron owner helper exited before reporting ownership: {status}");
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                panic!("timed out waiting for {}", result.display());
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    #[ignore = "child process body for the cross-process owner-lease test"]
-    fn cron_owner_process_helper() {
-        let Some(root) = std::env::var_os(CRON_OWNER_CHILD_ROOT) else {
-            return;
-        };
-        let result = std::env::var_os(CRON_OWNER_CHILD_RESULT).unwrap();
-        let release = std::env::var_os(CRON_OWNER_CHILD_RELEASE).unwrap();
-        let hold = std::env::var(CRON_OWNER_CHILD_HOLD).as_deref() == Ok("1");
-        let budget_ms = std::env::var(CRON_OWNER_CHILD_BUDGET_MS)
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(1_000);
-
-        let mut scheduler = CronScheduler::new(CronStore::for_root(Path::new(&root)));
-        let owned = scheduler
-            .try_set_owner_within(true, Duration::from_millis(budget_ms))
-            .unwrap_or(false);
-        fs::write(&result, if owned { "1" } else { "0" }).unwrap();
-        if owned && hold {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !Path::new(&release).exists() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
-
-    #[test]
-    fn owner_lease_excludes_another_process_and_releases_on_step_down() {
-        let root = tempfile::tempdir().unwrap();
-        let release = root.path().join("release");
-        let holder_result = root.path().join("holder.result");
-        let rival_result = root.path().join("rival.result");
-        let successor_result = root.path().join("successor.result");
-
-        let mut holder = spawn_owner_child(root.path(), &holder_result, &release, true, 1_000);
-        assert_eq!(
-            wait_for_owner_result(&mut holder, &holder_result),
-            "1",
-            "the first live process must acquire the lease"
-        );
-
-        let mut rival = spawn_owner_child(root.path(), &rival_result, &release, false, 100);
-        assert_eq!(
-            wait_for_owner_result(&mut rival, &rival_result),
-            "0",
-            "a second process must not acquire while the first is alive"
-        );
-        rival.wait().unwrap();
-
-        fs::write(&release, "release").unwrap();
-        holder.wait().unwrap();
-
-        let mut successor =
-            spawn_owner_child(root.path(), &successor_result, &release, false, 1_000);
-        assert_eq!(
-            wait_for_owner_result(&mut successor, &successor_result),
-            "1",
-            "the lease must be acquirable after the owner steps down"
-        );
-        successor.wait().unwrap();
-    }
-
-    #[test]
-    fn an_empty_task_list_keeps_the_file() {
-        let (_root, store) = dir();
-        store.write(&[]).unwrap();
-        assert_eq!(
-            fs::read_to_string(store.path()).unwrap(),
-            "{\n  \"tasks\": []\n}\n"
-        );
-        assert!(
-            store.path().exists(),
-            "not deleted, so a watcher sees the change"
-        );
-        assert!(!store.has_tasks());
-    }
-
-    #[test]
-    fn a_bad_entry_is_dropped_without_blocking_the_file() {
-        let (_root, store) = dir();
-        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        fs::write(
-            store.path(),
-            "{\"tasks\":[{\"id\":\"good\",\"cron\":\"0 9 * * *\",\"prompt\":\"p\",\"createdAt\":1},\
-             null,{\"id\":1,\"cron\":\"0 9 * * *\",\"prompt\":\"p\",\"createdAt\":1},\
-             {\"id\":\"badcron\",\"cron\":\"nonsense\",\"prompt\":\"p\",\"createdAt\":1}]}",
-        )
-        .unwrap();
-        let CronRead::Ok { tasks, skipped } = store.read() else {
-            panic!("a partly-bad file is still readable");
-        };
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].id, "good");
-        assert_eq!(skipped, 3);
-    }
-
-    #[test]
-    fn a_corrupt_store_is_reported_and_the_tools_refuse() {
-        // Probe (`cron-store-oracle.json`) shows legacy answers [] to all four;
-        // this port distinguishes them so "No scheduled jobs." is never a lie.
-        for (label, body) in [
-            ("bad JSON", "{ this is not json"),
-            ("empty", ""),
-            ("array root", "[1,2,3]"),
-            ("tasks not an array", "{\"tasks\": \"nope\"}"),
-            ("no tasks key", "{\"jobz\": []}"),
-            ("null root", "null"),
-        ] {
-            let (_root, store) = dir();
-            fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-            fs::write(store.path(), body).unwrap();
-            assert!(
-                matches!(store.read(), CronRead::Corrupt(_)),
-                "{label} must read as Corrupt"
-            );
-            let error = store.list_all().unwrap_err().to_string();
-            assert!(error.contains("is corrupted"), "{label}: {error}");
-            assert!(error.contains(CRON_FILE_NAME), "{label}: {error}");
-            // Every tool refuses rather than reporting an empty schedule.
-            let error = list(&store).unwrap_err().to_string();
-            assert!(error.contains("is corrupted"), "{label}: {error}");
-            let error = delete(&mut store.clone(), &json!({"id": "x"}), None)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("is corrupted"), "{label}: {error}");
-        }
-    }
-
-    #[test]
-    fn a_corrupt_store_blocks_create_rather_than_applying_blindly() {
-        let (_root, mut store) = dir();
-        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        fs::write(store.path(), "garbage").unwrap();
-        let error = create(
-            &mut store,
-            &json!({"cron": "0 9 * * *", "prompt": "p", "durable": true}),
-            &context(1_700_000_000_000),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("is corrupted"), "{error}");
-        // The store was not overwritten on the way out.
-        assert_eq!(fs::read_to_string(store.path()).unwrap(), "garbage");
-    }
-
-    // --- behaviour ---
-
-    #[test]
-    fn create_defaults_to_recurring_session_only_and_reports_it() {
-        let (_root, mut store) = dir();
-        let outcome = create(
-            &mut store,
-            &json!({"cron": "*/5 * * * *", "prompt": "check the deploy"}),
-            &context(millis(2026, 3, 5, 9, 7)),
-        )
-        .unwrap();
-        assert!(outcome.recurring);
-        assert!(!outcome.durable);
-        assert_eq!(outcome.human_schedule, "Every 5 minutes");
-        assert_eq!(outcome.id.len(), 8);
-        assert!(outcome.message.starts_with(&format!(
-            "Scheduled recurring job {} (Every 5 minutes). ",
-            outcome.id
-        )));
-        assert!(outcome.message.contains("Session-only (not written to disk, dies when Claude exits). Auto-expires after 7 days. Use CronDelete to cancel sooner."));
-        assert_eq!(outcome.to_json()["durable"], json!(false));
-        // Session-only ⇒ nothing on disk, and the store still holds it.
-        assert!(!store.path().exists());
-        assert_eq!(store.session_task_ids(), vec![outcome.id.clone()]);
-        assert_eq!(store.list_all().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn a_one_shot_is_labelled_as_such() {
-        let (_root, mut store) = dir();
-        let outcome = create(
-            &mut store,
-            &json!({"cron": "30 14 28 2 *", "prompt": "p", "recurring": false}),
-            &context(millis(2026, 3, 5, 9, 7)),
-        )
-        .unwrap();
-        assert!(!outcome.recurring);
-        assert!(outcome.message.starts_with("Scheduled one-shot task "));
-        assert!(
-            outcome
-                .message
-                .ends_with("It will fire once then auto-delete.")
-        );
-        let jobs = list_scoped(&store, None).unwrap().jobs;
-        assert_eq!(jobs[0].get("recurring"), None, "only emitted when true");
-        assert_eq!(jobs[0]["durable"], json!(false), "merged session task");
-        assert_eq!(jobs[0]["humanSchedule"], "30 14 28 2 *");
-    }
-
-    #[test]
-    fn quoted_boolean_strings_are_coerced_like_semantic_boolean() {
-        let (_root, mut store) = dir();
-        let outcome = create(
-            &mut store,
-            &json!({"cron": "0 9 * * *", "prompt": "p", "recurring": "false", "durable": "false"}),
-            &context(millis(2026, 3, 5, 9, 7)),
-        )
-        .unwrap();
-        assert!(!outcome.recurring, "\"false\" must not become true");
-        assert!(!outcome.durable);
-        // A quoted "true" does read as true.
-        let (_root2, mut store2) = dir();
-        let outcome = create(
-            &mut store2,
-            &json!({"cron": "0 9 * * *", "prompt": "p", "recurring": "true"}),
-            &context(millis(2026, 3, 5, 9, 7)),
-        )
-        .unwrap();
-        assert!(outcome.recurring);
-        // Anything else is a type error, not a coercion.
-        assert!(
-            create(
-                &mut store2,
-                &json!({"cron": "0 9 * * *", "prompt": "p", "recurring": "yes"}),
-                &context(0)
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn durable_writes_the_file_and_survives_a_fresh_store() {
-        let (root, mut store) = dir();
-        let outcome = create(
-            &mut store,
-            &json!({"cron": "0 9 * * *", "prompt": "keep going", "durable": true}),
-            &context(1_700_000_000_000),
-        )
-        .unwrap();
-        assert!(outcome.durable);
-        assert!(
-            outcome
-                .message
-                .contains(&format!("Persisted to {CRON_CONFIG_DIR}/{CRON_FILE_NAME}"))
-        );
-        assert_eq!(store.session_task_ids(), Vec::<String>::new());
-        let reopened = CronStore::for_root(root.path());
-        let tasks = reopened.list_all().unwrap();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].id, outcome.id);
-        assert_eq!(tasks[0].durable, None, "file tasks are durable by omission");
-        // …and `durable` is not stamped on a file-backed row's list entry.
-        assert_eq!(
-            list_scoped(&reopened, None).unwrap().jobs[0].get("durable"),
-            None
-        );
-    }
-
-    #[test]
-    fn the_durable_kill_switch_forces_session_only_without_a_schema_error() {
-        let (_root, mut store) = dir();
-        let mut context = context(millis(2026, 3, 5, 9, 7));
-        context.durable_enabled = false;
-        let outcome = create(
-            &mut store,
-            &json!({"cron": "0 9 * * *", "prompt": "p", "durable": true}),
-            &context,
-        )
-        .unwrap();
-        assert!(!outcome.durable);
-        assert!(!store.path().exists());
-        assert!(outcome.message.contains("Session-only"));
-    }
-
-    #[test]
-    fn validation_rejects_in_legacy_message_order() {
-        let (_root, mut store) = dir();
-        let now = millis(2026, 3, 5, 9, 7);
-        let mut error = |input: Value| {
-            create(&mut store, &input, &context(now))
-                .unwrap_err()
-                .to_string()
-        };
-        assert_eq!(
-            error(json!({"cron": "nope", "prompt": "p"})),
-            "Invalid cron expression 'nope'. Expected 5 fields: M H DoM Mon DoW."
-        );
-        // Valid syntax, no matching calendar date within 366 days.
-        assert_eq!(
-            error(json!({"cron": "0 0 30 2 *", "prompt": "p"})),
-            "Cron expression '0 0 30 2 *' does not match any calendar date in the next year."
-        );
-        assert_eq!(
-            error(json!({"cron": "0 9 * * *", "prompt": "p", "durable": true, "agent_id_ish": 1})),
-            "tool input must contain only cron, prompt, recurring, durable"
-        );
-        assert!(error(json!({"cron": "0 9 * * *"})).contains("prompt"));
-    }
-
-    #[test]
-    fn a_teammate_may_not_create_a_durable_cron() {
-        let (_root, mut store) = dir();
-        let mut context = context(millis(2026, 3, 5, 9, 7));
-        context.agent_id = Some("agent-2".to_owned());
-        assert_eq!(
-            create(
-                &mut store,
-                &json!({"cron": "0 9 * * *", "prompt": "p", "durable": true}),
-                &context
-            )
-            .unwrap_err()
-            .to_string(),
-            "durable crons are not supported for teammates (teammates do not persist across sessions)"
-        );
-        // Session-only is still fine, and it carries the agentId.
-        let outcome = create(
-            &mut store,
-            &json!({"cron": "0 9 * * *", "prompt": "p"}),
-            &context,
-        )
-        .unwrap();
-        let tasks = store.list_all().unwrap();
-        assert_eq!(tasks[0].agent_id.as_deref(), Some("agent-2"));
-        assert!(!store.path().exists());
-        assert_eq!(outcome.recurring, true);
-    }
-
-    #[test]
-    fn the_job_cap_counts_session_and_file_tasks_together() {
-        let (_root, mut store) = dir();
-        let now = millis(2026, 3, 5, 9, 7);
-        for index in 0..MAX_JOBS {
-            store
-                .add("0 9 * * *", &format!("p{index}"), true, false, None, now)
-                .unwrap();
-        }
-        assert_eq!(store.list_all().unwrap().len(), MAX_JOBS);
-        assert_eq!(
-            create(
-                &mut store,
-                &json!({"cron": "0 9 * * *", "prompt": "one too many"}),
-                &context(now)
-            )
-            .unwrap_err()
-            .to_string(),
-            "Too many scheduled jobs (max 50). Cancel one first."
-        );
-    }
-
-    #[test]
-    fn list_renders_one_line_per_job_in_legacy_format() {
-        let (_root, mut store) = dir();
-        let now = millis(2026, 3, 5, 9, 7);
-        store
-            .write(&[CronTask {
-                id: "aaaa1111".into(),
-                cron: "0 9 * * *".into(),
-                prompt: "durable job".into(),
-                created_at: now,
-                last_fired_at: None,
-                recurring: true,
-                permanent: false,
-                durable: None,
-                agent_id: None,
-            }])
-            .unwrap();
-        store
-            .add("*/5 * * * *", "session job", false, false, None, now)
-            .unwrap();
-        let listed = list_scoped(&store, None).unwrap();
-        // File rows first, then session rows — the merge order in listAllCronTasks.
-        assert_eq!(
-            listed.message,
-            "aaaa1111 \u{2014} Every day at 9:00 AM (recurring): durable job\n\
-             bbbb0000 \u{2014} Every 5 minutes (one-shot) [session-only]: session job"
-                .replace("bbbb0000", &store.list_all().unwrap()[1].id)
-        );
-        assert!(listed.message.contains("[session-only]"));
-        assert!(!listed.message.contains("aaaa1111 [session-only]"));
-    }
-
-    #[test]
-    fn an_empty_list_is_a_sentence_not_a_blank() {
-        let (_root, store) = dir();
-        let listed = list_scoped(&store, None).unwrap();
-        assert_eq!(listed.message, "No scheduled jobs.");
-        assert_eq!(listed.jobs, Vec::<Value>::new());
-        assert_eq!(listed.to_json(), json!({"jobs": []}));
-    }
-
-    #[test]
-    fn a_teammate_only_sees_its_own_crons_and_the_lead_sees_all() {
-        let (_root, mut store) = dir();
-        let now = millis(2026, 3, 5, 9, 7);
-        let mut mine = context(now);
-        mine.agent_id = Some("me".to_owned());
-        let mut theirs = context(now);
-        theirs.agent_id = Some("other".to_owned());
-        let mine_id = create(
-            &mut store,
-            &json!({"cron": "0 9 * * *", "prompt": "mine"}),
-            &mine,
-        )
-        .unwrap()
-        .id;
-        create(
-            &mut store,
-            &json!({"cron": "0 9 * * *", "prompt": "theirs"}),
-            &theirs,
-        )
-        .unwrap();
-        assert_eq!(list_scoped(&store, Some("me")).unwrap().jobs.len(), 1);
-        assert_eq!(
-            list_scoped(&store, Some("me")).unwrap().jobs[0]["prompt"],
-            "mine"
-        );
-        assert_eq!(list_scoped(&store, None).unwrap().jobs.len(), 2);
-        assert_eq!(list_scoped(&store, Some("nobody")).unwrap().jobs.len(), 0);
-        // Deletion is scoped the same way.
-        assert_eq!(
-            delete(&mut store.clone(), &json!({"id": mine_id}), Some("other"))
-                .unwrap_err()
-                .to_string(),
-            format!("Cannot delete cron job '{mine_id}': owned by another agent")
-        );
-        assert_eq!(store.session_task_ids().len(), 2);
-        let outcome = delete(&mut store, &json!({"id": mine_id}), Some("me")).unwrap();
-        assert_eq!(outcome.message, format!("Cancelled job {mine_id}."));
-        assert_eq!(store.session_task_ids().len(), 1);
-    }
-
-    #[test]
-    fn delete_removes_from_either_store_and_rejects_an_unknown_id() {
-        let (root, mut store) = dir();
-        let now = millis(2026, 3, 5, 9, 7);
-        let durable_id = create(
-            &mut store,
-            &json!({"cron": "0 9 * * *", "prompt": "p", "durable": true}),
-            &context(now),
-        )
-        .unwrap()
-        .id;
-        let session_id = create(
-            &mut store,
-            &json!({"cron": "0 9 * * *", "prompt": "p"}),
-            &context(now),
-        )
-        .unwrap()
-        .id;
-
-        assert_eq!(
-            delete(&mut store, &json!({"id": "zzzzzzzz"}), None)
-                .unwrap_err()
-                .to_string(),
-            "No scheduled job with id 'zzzzzzzz'"
-        );
-        assert!(delete(&mut store, &json!({}), None).is_err());
-
-        // The durable row goes off disk; the session row stays.
-        delete(&mut store, &json!({"id": durable_id}), None).unwrap();
-        assert_eq!(
-            CronStore::for_root(root.path()).list_all().unwrap().len(),
-            0,
-            "file rewritten without it"
-        );
-        assert_eq!(store.session_task_ids(), vec![session_id.clone()]);
-        delete(&mut store, &json!({"id": session_id}), None).unwrap();
-        assert!(store.session_task_ids().is_empty());
-        assert!(list_scoped(&store, None).unwrap().message == "No scheduled jobs.");
-    }
-
-    #[test]
-    fn removing_the_last_task_leaves_an_empty_file_not_a_missing_one() {
-        let (root, mut store) = dir();
-        let id = store
-            .add("0 9 * * *", "p", true, true, None, 1_700_000_000_000)
-            .unwrap();
-        store.remove(&[id]).unwrap();
-        let reopened = CronStore::for_root(root.path());
-        assert!(reopened.path().exists());
-        assert_eq!(
-            fs::read_to_string(reopened.path()).unwrap(),
-            "{\n  \"tasks\": []\n}\n"
-        );
-    }
-
-    #[test]
-    fn remove_sweeps_the_session_store_first() {
-        // Legacy: if every id was in the session store, the file is never read.
-        let (_root, mut store) = dir();
-        let id = store.add("0 9 * * *", "p", true, false, None, 1).unwrap();
-        // A session-only add never touched the file, so the store directory does
-        // not exist yet; create it so the sentinel write below tests what it is
-        // meant to test (the store FILE is still absent).
-        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        fs::write(store.path().parent().unwrap().join("sentinel"), "x").unwrap();
-        assert_eq!(store.remove(&[id]).unwrap(), 1);
-        assert!(!store.path().exists(), "no file touched, so none created");
-        // Unknown ids are a no-op, matching removeSessionCronTasks returning 0.
-        assert_eq!(store.remove(&["nope".to_owned()]).unwrap(), 0);
-        assert_eq!(store.remove(&[]).unwrap(), 0);
-    }
-
-    #[test]
-    fn session_state_is_shared_with_a_cloned_store() {
-        let (_root, mut store) = dir();
-        let id = store.add("0 9 * * *", "p", true, false, None, 1).unwrap();
-        let clone = store.clone();
-        assert_eq!(clone.session_task_ids(), vec![id.clone()]);
-        store.remove(&[id]).unwrap();
-        assert!(clone.session_task_ids().is_empty());
-    }
-
-    #[test]
-    fn a_prompt_is_cut_at_its_first_newline_with_the_legacy_marker() {
-        let one_line = "x".repeat(200);
-        let text = format!("{}\nsecond line", "y".repeat(40));
-        assert_eq!(
-            // `.length` in legacy counts UTF-16 code units and `…` is one of
-            // them; `&str::len()` here counts bytes and U+2026 is three, so the
-            // comparison has to be on chars. Probe
-            // `.scratch-cronfix/probe/dow-oracle.ts`: jsCodeUnits 41, utf8Bytes 43.
-            truncate_single_line(&text, 80)
-                .lines()
-                .next()
-                .unwrap()
-                .chars()
-                .count(),
-            41,
-            "40 y's plus the ellipsis"
-        );
-        assert!(truncate_single_line(&text, 80).ends_with('\u{2026}'));
-        assert_eq!(truncate_single_line("short", 80), "short");
-        assert_eq!(
-            truncate_single_line(&one_line, 80),
-            format!("{}\u{2026}", "x".repeat(79))
-        );
-        // A first line that would overflow the budget itself is width-cut.
-        let long_first = "z".repeat(90);
-        assert_eq!(
-            truncate_single_line(&format!("{long_first}\ntail"), 80),
-            format!("{}\u{2026}", "z".repeat(79))
-        );
-    }
-
-    #[test]
-    fn the_store_path_follows_the_project_root_not_the_workspace() {
-        let root = tempfile::tempdir().unwrap();
-        let store = CronStore::for_root(root.path());
-        assert_eq!(
-            store.path(),
-            root.path().join(CRON_CONFIG_DIR).join(CRON_FILE_NAME)
-        );
-        // An explicit path (legacy's `dir` argument) is honoured too.
-        let explicit = tempfile::tempdir().unwrap();
-        let other = CronStore::at(explicit.path().join("elsewhere.json"));
-        assert_eq!(other.path().file_name().unwrap(), "elsewhere.json");
-    }
-
-    #[test]
-    fn ids_are_eight_hex_characters_and_unique() {
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..200 {
-            let id = short_id();
-            assert_eq!(id.len(), 8, "{id}");
-            assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id}");
-            assert!(seen.insert(id));
-        }
-    }
-
-    #[test]
-    fn id_allocation_retries_on_a_collision_and_fails_bounded() {
-        let existing = vec![task("deadbeef", "0 9 * * *", 1, false)];
-        let mut candidates = ["deadbeef", "cafebabe"].into_iter();
-        let id = allocate_id(
-            |candidate| existing.iter().any(|task| task.id == candidate),
-            || candidates.next().unwrap().to_owned(),
-        )
-        .unwrap();
-        assert_eq!(id, "cafebabe");
-
-        let error = allocate_id(|_| true, || "deadbeef".to_owned()).unwrap_err();
-        assert!(error.to_string().contains("unique scheduled-task id"));
-    }
-
-    #[test]
-    fn the_input_field_table_covers_all_three_tools() {
-        assert_eq!(
-            input_fields(CRON_CREATE_TOOL_NAME),
-            Some((&["cron", "prompt"][..], &["recurring", "durable"][..]))
-        );
-        assert_eq!(
-            input_fields(CRON_DELETE_TOOL_NAME),
-            Some((&["id"][..], &[][..]))
-        );
-        assert_eq!(input_fields(CRON_LIST_TOOL_NAME), Some((&[][..], &[][..])));
-        assert_eq!(input_fields("Read"), None);
-    }
-
-    #[test]
-    fn definitions_are_returned_in_registration_order() {
-        let names: Vec<String> = definitions()
-            .into_iter()
-            .map(|definition| definition.name)
-            .collect();
-        assert_eq!(names, vec!["CronCreate", "CronDelete", "CronList"]);
-    }
-
-    // --- advertisement ---
-
-    /// The trio is appended only when the gate says so, and only once. This is
-    /// the whole of the advertisement fix: legacy's `cronTools` spread
-    /// (`src/tools.ts:29-35`) is the same conditional append.
-    #[test]
-    fn the_trio_is_appended_only_under_its_gate_and_only_once() {
-        let baseline = vec![ToolDefinition::new(
-            "Read",
-            "read",
-            json!({"type": "object"}),
-        )];
-
-        // Gate off: the set is untouched, byte for byte.
-        let mut off = baseline.clone();
-        assert!(!append_advertised(&mut off, false));
-        assert_eq!(off.len(), 1);
-        assert_eq!(off[0].name, "Read");
-
-        // Gate on: the three land after the existing entries, in legacy's order.
-        let mut on = baseline.clone();
-        assert!(append_advertised(&mut on, true));
-        let names: Vec<&str> = on
-            .iter()
-            .map(|definition| definition.name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                "Read",
-                CRON_CREATE_TOOL_NAME,
-                CRON_DELETE_TOOL_NAME,
-                CRON_LIST_TOOL_NAME
-            ]
-        );
-        // Appending twice is a no-op: a second call finds all three present.
-        assert!(!append_advertised(&mut on, true));
-        assert_eq!(on.len(), 4);
-
-        // A set that already carries one of them (the LSP push's shape) gains only
-        // the missing rows.
-        let mut partial = baseline.clone();
-        partial.push(create_definition());
-        assert!(append_advertised(&mut partial, true));
-        assert_eq!(partial.len(), 4);
-    }
-
-    /// The advertised rows carry the hint legacy declares, and the copy in this
-    /// module cannot drift from `mod.rs::TOOL_SEARCH_HINTS` — an appended set
-    /// skips the hint-stamping loop inside
-    /// `definitions_with_swarms_and_tool_search`, so a divergence here would
-    /// silently make an advertised cron tool half as findable as legacy's.
-    #[test]
-    fn the_advertised_rows_carry_legacy_s_search_hints() {
-        for (definition, expected) in [
-            (
-                create_definition().with_search_hint(CRON_CREATE_SEARCH_HINT),
-                "schedule a recurring or one-shot prompt",
-            ),
-            (
-                delete_definition().with_search_hint(CRON_DELETE_SEARCH_HINT),
-                "cancel a scheduled cron job",
-            ),
-            (
-                list_definition().with_search_hint(CRON_LIST_SEARCH_HINT),
-                "list active cron jobs",
-            ),
-        ] {
-            assert_eq!(definition.search_hint.as_deref(), Some(expected));
-            // …and `mod.rs`'s central table agrees with the constant used here.
-            assert_eq!(
-                crate::tools::tool_search_hint(&definition.name),
-                Some(expected),
-                "{} disagrees with TOOL_SEARCH_HINTS",
-                definition.name
-            );
-        }
-        // `advertised_definitions` is exactly the hinted trio, not a fourth copy
-        // that forgot the hints.
-        let advertised = advertised_definitions();
-        assert_eq!(advertised.len(), 3);
-        assert!(advertised.iter().all(|row| row.search_hint.is_some()));
-        assert_eq!(
-            advertised
-                .iter()
-                .map(|row| row.name.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                CRON_CREATE_TOOL_NAME,
-                CRON_DELETE_TOOL_NAME,
-                CRON_LIST_TOOL_NAME
-            ]
-        );
-        // The search hint is not part of the wire block, so advertising it must not
-        // change the JSON a provider sees.
-        for row in advertised {
-            assert_eq!(row.as_json().get("searchHint"), None);
-        }
-    }
-
-    /// A phantom tool is the defect class `5eeb412` names
-    /// (`docs/rust-parity-matrix.md`): every advertised name must also be one the
-    /// executor can reach. `mod.rs::is_builtin_tool` consults `definitions()`,
-    /// which never carries the trio, so this asserts the dispatcher's own table
-    /// instead — the two must agree or the append advertises a name that bails
-    /// "unavailable".
-    #[test]
-    fn every_advertised_name_is_dispatchable() {
-        for definition in advertised_definitions() {
-            assert!(
-                input_fields(&definition.name).is_some(),
-                "{} is advertised but the dispatcher has no field table for it",
-                definition.name
-            );
-        }
-        // And the reverse: no cron name is in the table without a definition.
-        for name in [
-            CRON_CREATE_TOOL_NAME,
-            CRON_DELETE_TOOL_NAME,
-            CRON_LIST_TOOL_NAME,
-        ] {
-            assert!(
-                advertised_definitions()
-                    .iter()
-                    .any(|definition| definition.name == name)
-            );
-        }
-    }
-
-    /// Legacy declares `searchHint` on every Cron tool
-    /// (`CronCreateTool.ts:58`, `CronDeleteTool.ts:37`, `CronListTool.ts:39`) and
-    /// `ToolSearch` scores it. The table in `mod.rs::tool_search_hint` is keyed by
-    /// name, so the definitions themselves need no hint — but the *names* must be
-    /// in it, or an advertised cron tool is half as findable as legacy's.
-    #[test]
-    fn the_trio_is_fully_advertisable() {
-        // Every definition carries a name, a non-empty description and a closed
-        // object schema: the three properties `toolToAPISchema` needs, and the
-        // reason a gated append cannot produce a phantom row.
-        for definition in definitions() {
-            assert!(
-                matches!(
-                    definition.name.as_str(),
-                    CRON_CREATE_TOOL_NAME | CRON_DELETE_TOOL_NAME | CRON_LIST_TOOL_NAME
-                ),
-                "unexpected name {}",
-                definition.name
-            );
-            assert!(
-                !definition.description.trim().is_empty(),
-                "{} has no prompt text",
-                definition.name
-            );
-            // `toolToAPISchema` sends `tool.prompt()` (`src/utils/api.ts:171-176`),
-            // not `description()` — pinned separately by
-            // `the_advertised_description_is_prompt_not_description`. Here the
-            // requirement is that it is legacy's `prompt()` for *this* session's
-            // durability gate, not a paraphrase or the short `description()`:
-            // `description()` is 121 bytes against the prompt's 3 000.
-            let durable = durable_cron_enabled();
-            let expected = match definition.name.as_str() {
-                CRON_CREATE_TOOL_NAME => build_cron_create_prompt(durable),
-                CRON_DELETE_TOOL_NAME => build_cron_delete_prompt(durable),
-                _ => build_cron_list_prompt(durable),
-            };
-            assert_eq!(definition.description, expected, "{}", definition.name);
-            assert!(
-                definition.description.len() > 80,
-                "{} advertises {} bytes, which is an abbreviation",
-                definition.name,
-                definition.description.len()
-            );
-            assert!(definition.defer_loading, "{} shouldDefer", definition.name);
-            assert_eq!(
-                definition.input_schema["type"], "object",
-                "{} runtime schema",
-                definition.name
-            );
-            assert_eq!(
-                definition.input_schema["additionalProperties"], false,
-                "{} must be a z.strictObject",
-                definition.name
-            );
-        }
-        // The dispatcher's own table covers all three, so an advertised tool is
-        // also a runnable one.
-        for name in [
-            CRON_CREATE_TOOL_NAME,
-            CRON_DELETE_TOOL_NAME,
-            CRON_LIST_TOOL_NAME,
-        ] {
-            assert!(input_fields(name).is_some(), "{name} is not dispatchable");
-        }
-    }
-
-    // --- jitter, from the oracle ---
-
-    /// Every value below is `jitterFrac` measured in bun
-    /// (`.tmp-vim-probe/cron-jitter-oracle.json` → `jitterFrac`). The interesting
-    /// rows are the ones a naive `u32::from_str_radix` would get wrong:
-    /// `parseInt` stops at the first non-hex character, consumes a `0x` prefix,
-    /// accepts a sign, and yields `NaN` → 0 when there is no digit at all.
-    #[test]
-    fn jitter_frac_reproduces_javascript_parse_int() {
-        for (id, expected) in [
-            ("00000000", 0.0),
-            ("ffffffff", 0.9999999997671694),
-            ("80000000", 0.5),
-            ("00000001", 2.3283064365386963e-10),
-            // Stops at `z`, so this is 0x12ab, not NaN.
-            ("12abzzzz", 0.000001112697646021843),
-            ("zzzzzzzz", 0.0),
-            ("ABCDEF12", 0.6711110514588654),
-            // A negative fraction is legal and means "fire early".
-            ("-1", -2.3283064365386963e-10),
-            ("", 0.0),
-            // The 0x prefix is consumed, so this is 0x1234567 — not NaN.
-            ("0x1234567", 0.00027777766808867455),
-            ("deadbeef", 0.8698386510368437),
-        ] {
-            let actual = jitter_frac(id);
-            assert!(
-                (actual - expected).abs() < 1e-12,
-                "{id}: {actual} != {expected}"
-            );
-        }
-        // Only the first eight characters count, and a longer id is truncated
-        // rather than rejected.
-        assert_eq!(jitter_frac("000000000000"), 0.0);
-        assert_eq!(jitter_frac("ffffffff00000000"), jitter_frac("ffffffff"));
-    }
-
-    /// The `parseInt` whitespace set, measured rather than assumed.
-    ///
-    /// Enumerating every BMP code unit through `parseInt(s + "ff", 16)` in node
-    /// 22 answers 27 that reach `255`: the 25 below plus `+` (a sign) and `0`
-    /// (which makes `0ff` = 255). Rust's `char::is_whitespace` disagrees with
-    /// that set at both ends, and each disagreement is a jitter value, so each
-    /// one is pinned here:
-    ///
-    /// * U+FEFF (ZWNBSP): `parseInt` strips it, `is_whitespace()` does not.
-    ///   A BOM-prefixed id used to fall to the 0 fallback and lose its jitter.
-    /// * U+0085 (NEL): `is_whitespace()` strips it, `parseInt` does not, so the
-    ///   id used to gain jitter it must not have.
-    #[test]
-    fn the_int_whitespace_set_matches_parse_int_at_its_two_edges() {
-        // Both directions of the edge, from node: `parseInt("\uFEFFff", 16)`
-        // is 255, `parseInt("\u008512", 16)` is NaN.
-        assert_eq!(jitter_frac("\u{FEFF}ff"), 255.0 / 4_294_967_296.0);
-        assert_eq!(jitter_frac("\u{0085}12"), 0.0);
-        // The set's ordinary members agree in both languages; pinned so a
-        // future "just use trim_start" rewrite fails here instead of in a
-        // fleet-wide jitter distribution.
-        for id in ["\u{0009}ff", "\u{00A0}ff", "\u{2028}ff", "\u{3000}ff"] {
-            assert_eq!(jitter_frac(id), 255.0 / 4_294_967_296.0, "{id:?}");
-        }
-        // …and the two look-alikes that are whitespace to neither: U+180E
-        // (Mongolian vowel separator, reclassified in Unicode 6.3) and U+200B
-        // (zero-width space) stop the parse dead.
-        for id in ["\u{180E}ff", "\u{200B}ff"] {
-            assert_eq!(jitter_frac(id), 0.0, "{id:?}");
-        }
-    }
-
-    #[test]
-    fn recurring_jitter_is_proportional_capped_and_symmetric_in_order() {
-        let from = millis(2026, 3, 5, 9, 7);
-        let config = DEFAULT_CRON_JITTER_CONFIG;
-        // The intermediate is pinned first, so a reader can check the arithmetic
-        // against the code without re-deriving IEEE rounding. A failure of THIS
-        // line means `jitter_frac` or the config moved; a failure of the
-        // assertions below but not this one means the combination did.
-        //
-        // `frac * 0.1 * 300_000` in f64 is 29 999.99999301508 — not 30 000 — and
-        // `1772701800000.0 + that` is exactly 1772701830000.0, which is why the
-        // sum has to stay in f64 until the single final truncation.
-        assert_eq!(
-            jitter_frac("ffffffff") * config.recurring_frac * 300_000.0,
-            29_999.99999301508
-        );
-        assert_eq!(
-            (1_772_701_800_000f64 + jitter_frac("ffffffff") * 0.1 * 300_000.0) as i64,
-            1_772_701_830_000
-        );
-        // Oracle: `*/5 * * * *` from 09:07 → 09:10 at zero fraction, 09:10:30 at
-        // full (a 5-minute gap × 0.1 = 30 s of headroom), and the same 09:10:30
-        // under a 60 s cap because 30 s is already under it.
-        assert_eq!(
-            jittered_next_cron_run_ms("*/5 * * * *", from, "00000000", UTC, config),
-            Some(millis(2026, 3, 5, 9, 10))
-        );
-        assert_eq!(
-            jittered_next_cron_run_ms("*/5 * * * *", from, "ffffffff", UTC, config),
-            Some(millis(2026, 3, 5, 9, 10) + 30_000)
-        );
-        // Hourly from 09:07: the first match is 10:00, and a 60-minute gap × 0.1
-        // = 6 min of headroom, so half the fraction lands at 10:03. The default
-        // 15 min cap does not bind here.
-        assert_eq!(
-            jittered_next_cron_run_ms("0 * * * *", from, "80000000", UTC, config),
-            Some(millis(2026, 3, 5, 10, 3))
-        );
-        // …and a 60 s cap does bind here.
-        let capped = CronJitterConfig {
-            recurring_cap_ms: 60_000,
-            ..config
-        };
-        assert_eq!(
-            jittered_next_cron_run_ms("0 * * * *", from, "ffffffff", UTC, capped),
-            Some(millis(2026, 3, 5, 10, 0) + 60_000)
-        );
-        // A pinned *annual* date still has a second match — a year out — so it does
-        // get jitter, and the gap is so large that the cap always binds. Oracle
-        // (`.tmp-vim-probe/cron-jitter-oracle.json` → `jittered`): the Feb 28 row
-        // is 1803825000000 at zero fraction, 1803825900000 at full (t1 + the
-        // 15 min cap), 1803825060000 under a 60 s cap. An earlier version of this
-        // test asserted "no jitter" here on the theory that a pinned date has no
-        // second match; the oracle falsifies that, and only a cron that matches no
-        // calendar date has no second match (next assertion).
-        assert_eq!(
-            jittered_next_cron_run_ms("30 14 28 2 *", from, "00000000", UTC, config),
-            Some(millis(2027, 2, 28, 14, 30))
-        );
-        assert_eq!(
-            jittered_next_cron_run_ms("30 14 28 2 *", from, "ffffffff", UTC, config),
-            Some(millis(2027, 2, 28, 14, 30) + config.recurring_cap_ms)
-        );
-        assert_eq!(
-            jittered_next_cron_run_ms("30 14 28 2 *", from, "ffffffff", UTC, capped),
-            Some(millis(2027, 2, 28, 14, 30) + 60_000)
-        );
-        // An impossible date stays `None`; jitter must not invent one.
-        assert_eq!(
-            jittered_next_cron_run_ms("0 0 30 2 *", from, "ffffffff", UTC, config),
-            None
-        );
-    }
-
-    #[test]
-    fn one_shot_jitter_only_moves_the_round_minutes_and_never_early_past_creation() {
-        // 09:07 local, so the next `0 9 * * *` match is 09:00 *tomorrow* — the
-        // oracle (`.tmp-vim-probe/cron-jitter-oracle.json` → `oneShot`) reports
-        // 1772787600000 at zero fraction and 1772787510000 at full, which is
-        // 2026-03-06T09:00Z minus exactly 90 s.
-        let from = millis(2026, 3, 5, 9, 7);
-        let config = DEFAULT_CRON_JITTER_CONFIG;
-        // Same component pin as the recurring case: the lead is 89 999.9999790…
-        // and `1772787600000.0 - lead` is exactly 1772787510000.0, so a 1 ms
-        // difference here means the lead itself moved, not the rounding.
-        let frac = jitter_frac("ffffffff");
-        assert_eq!(frac, 0.9999999997671694);
-        assert_eq!(
-            frac * (config.one_shot_max_ms - config.one_shot_floor_ms) as f64,
-            89_999.99997904524
-        );
-        assert_eq!(
-            (1_772_787_600_000f64 - frac * 90_000.0) as i64,
-            1_772_787_510_000
-        );
-        // 09:00 tomorrow.
-        let nine_am = millis(2026, 3, 6, 9, 0);
-        // 09:00 is a `%30` minute, so it gets up to 90 s of lead; at full
-        // fraction that is exactly 90 s.
-        assert_eq!(
-            one_shot_jittered_next_cron_run_ms("0 9 * * *", from, "ffffffff", UTC, config),
-            Some(nine_am - 90_000)
-        );
-        // …at zero fraction, on the mark.
-        assert_eq!(
-            one_shot_jittered_next_cron_run_ms("0 9 * * *", from, "00000000", UTC, config),
-            Some(nine_am)
-        );
-        // 14:30 is still today (oracle: 1772721000000 / 1772720910000).
-        assert_eq!(
-            one_shot_jittered_next_cron_run_ms("30 14 * * *", from, "00000000", UTC, config),
-            Some(millis(2026, 3, 5, 14, 30))
-        );
-        assert_eq!(
-            one_shot_jittered_next_cron_run_ms("30 14 * * *", from, "ffffffff", UTC, config),
-            Some(millis(2026, 3, 5, 14, 30) - 90_000)
-        );
-        // 09:05 is not a round minute, so no lead at all — a user-pinned time is
-        // not nudged earlier for no reason (oracle: 1772787900000 both ways).
-        for id in ["00000000", "ffffffff"] {
-            assert_eq!(
-                one_shot_jittered_next_cron_run_ms("5 9 * * *", from, id, UTC, config),
-                Some(millis(2026, 3, 6, 9, 5)),
-                "{id}"
-            );
-        }
-        // A floor guarantees lead even for an id that hashes to zero.
-        let floored = CronJitterConfig {
-            one_shot_floor_ms: 30_000,
-            ..config
-        };
-        assert_eq!(
-            one_shot_jittered_next_cron_run_ms("0 9 * * *", from, "00000000", UTC, floored),
-            Some(nine_am - 30_000)
-        );
-        // The fire never precedes creation: a task created inside its own lead
-        // window clamps to `from_ms`.
-        let inside = millis(2026, 3, 5, 8, 59) + 30_000;
-        assert_eq!(
-            one_shot_jittered_next_cron_run_ms("0 9 * * *", inside, "ffffffff", UTC, config),
-            Some(inside)
-        );
-    }
-
-    #[test]
-    fn the_jitter_config_defaults_are_legacy_s() {
-        // `cronTasks.ts:348-355`, and `DEFAULT_MAX_AGE_DAYS` is derived from the
-        // max-age row so the two cannot drift.
-        assert_eq!(DEFAULT_CRON_JITTER_CONFIG.recurring_frac, 0.1);
-        assert_eq!(DEFAULT_CRON_JITTER_CONFIG.recurring_cap_ms, 900_000);
-        assert_eq!(DEFAULT_CRON_JITTER_CONFIG.one_shot_max_ms, 90_000);
-        assert_eq!(DEFAULT_CRON_JITTER_CONFIG.one_shot_floor_ms, 0);
-        assert_eq!(DEFAULT_CRON_JITTER_CONFIG.one_shot_minute_mod, 30);
-        assert_eq!(DEFAULT_CRON_JITTER_CONFIG.recurring_max_age_ms, 604_800_000);
-        assert_eq!(
-            DEFAULT_CRON_JITTER_CONFIG.recurring_max_age_ms / 86_400_000,
-            7
-        );
-        assert_eq!(
-            DEFAULT_CRON_JITTER_CONFIG.recurring_max_age_ms / 86_400_000,
-            DEFAULT_MAX_AGE_DAYS as i64
-        );
-    }
-
-    // --- missed tasks ---
-
-    #[test]
-    fn missed_detection_anchors_on_created_at_and_keeps_recurring() {
-        // Oracle: `["past","recurring-past"]` — the future task has not missed,
-        // the unparseable cron cannot be missed, and a *recurring* task whose
-        // window passed is still reported (the caller filters one-shots only).
-        let tasks = vec![
-            CronTask {
-                id: "past".into(),
-                cron: "0 9 * * *".into(),
-                prompt: "p".into(),
-                created_at: millis(2026, 3, 1, 9, 7),
-                last_fired_at: None,
-                recurring: false,
-                permanent: false,
-                durable: None,
-                agent_id: None,
-            },
-            CronTask {
-                id: "future".into(),
-                cron: "0 9 * * *".into(),
-                prompt: "p".into(),
-                created_at: millis(2026, 3, 10, 9, 7),
-                last_fired_at: None,
-                recurring: false,
-                permanent: false,
-                durable: None,
-                agent_id: None,
-            },
-            CronTask {
-                id: "recurring-past".into(),
-                cron: "0 9 * * *".into(),
-                prompt: "p".into(),
-                created_at: millis(2026, 3, 1, 9, 7),
-                last_fired_at: None,
-                recurring: true,
-                permanent: false,
-                durable: None,
-                agent_id: None,
-            },
-            CronTask {
-                id: "bad-cron".into(),
-                cron: "nope".into(),
-                prompt: "p".into(),
-                created_at: millis(2026, 3, 1, 9, 7),
-                last_fired_at: None,
-                recurring: false,
-                permanent: false,
-                durable: None,
-                agent_id: None,
-            },
-        ];
-        let missed: Vec<String> = find_missed_tasks(&tasks, millis(2026, 3, 6, 0, 0), UTC)
-            .into_iter()
-            .map(|task| task.id)
-            .collect();
-        assert_eq!(missed, vec!["past", "recurring-past"]);
-    }
-
-    #[test]
-    fn the_missed_notification_fences_with_one_more_backtick_than_the_prompt() {
-        // Byte-for-byte against `.tmp-vim-probe/cron-jitter-oracle.json` →
-        // `missedNotification`. The second prompt contains a ``` run, so its
-        // fence has to be five backticks or it would close early and un-wrap the
-        // rest of the prompt.
-        let created = millis(2026, 3, 1, 9, 7);
-        let notification = build_missed_task_notification(
-            &[
-                CronTask {
-                    id: "one".into(),
-                    cron: "0 9 * * *".into(),
-                    prompt: "run the smoke test".into(),
-                    created_at: created,
-                    last_fired_at: None,
-                    recurring: false,
-                    permanent: false,
-                    durable: None,
-                    agent_id: None,
-                },
-                CronTask {
-                    id: "two".into(),
-                    cron: "*/5 * * * *".into(),
-                    prompt: "a ``` fenced\nbody with ```` four".into(),
-                    created_at: created,
-                    last_fired_at: None,
-                    recurring: false,
-                    permanent: false,
-                    durable: None,
-                    agent_id: None,
-                },
-            ],
-            UTC,
-        );
-        assert_eq!(
-            notification,
-            "The following one-shot scheduled tasks were missed while Claude was not running. \
-             They have already been removed from .codeness/scheduled_tasks.json.\n\n\
-             Do NOT execute these prompts yet. First use the AskUserQuestion tool to ask whether to run each one now. \
-             Only execute if the user confirms.\n\n\
-             [Every day at 9:00 AM, created 2026/3/1 09:07:00]\n```\nrun the smoke test\n```\n\n\
-             [Every 5 minutes, created 2026/3/1 09:07:00]\n`````\na ``` fenced\nbody with ```` four\n`````"
-        );
-        // Singular wording for one task.
-        let single = build_missed_task_notification(
-            &[CronTask {
-                id: "one".into(),
-                cron: "0 9 * * *".into(),
-                prompt: "p".into(),
-                created_at: created,
-                last_fired_at: None,
-                recurring: false,
-                permanent: false,
-                durable: None,
-                agent_id: None,
-            }],
-            UTC,
-        );
-        assert!(single.contains("task was missed"));
-        assert!(single.contains("It has already been removed"));
-        assert!(single.contains("Do NOT execute this prompt yet"));
-        assert!(single.contains("whether to run it now"));
-    }
-
-    #[test]
-    fn a_recurring_task_ages_out_on_schedule_but_a_permanent_one_never_does() {
-        let config = DEFAULT_CRON_JITTER_CONFIG;
-        let task = |recurring: bool, permanent: bool, created_at: i64| CronTask {
-            id: "x".into(),
-            cron: "0 9 * * *".into(),
-            prompt: "p".into(),
-            created_at,
-            last_fired_at: None,
-            recurring,
-            permanent,
-            durable: None,
-            agent_id: None,
-        };
-        let now = millis(2026, 3, 8, 9, 0);
-        let seven_days_ago = millis(2026, 3, 1, 9, 0);
-        assert!(is_recurring_task_aged(
-            &task(true, false, seven_days_ago),
-            now,
-            config.recurring_max_age_ms
-        ));
-        // `permanent` is the assistant-mode escape hatch.
-        assert!(!is_recurring_task_aged(
-            &task(true, true, seven_days_ago),
-            now,
-            config.recurring_max_age_ms
-        ));
-        // Only recurring tasks age; a one-shot is removed by firing instead.
-        assert!(!is_recurring_task_aged(
-            &task(false, false, seven_days_ago),
-            now,
-            config.recurring_max_age_ms
-        ));
-        // The boundary is `>=`, and a younger task is not aged.
-        assert!(is_recurring_task_aged(
-            &task(true, false, now - config.recurring_max_age_ms),
-            now,
-            config.recurring_max_age_ms
-        ));
-        assert!(!is_recurring_task_aged(
-            &task(true, false, now - config.recurring_max_age_ms + 1),
-            now,
-            config.recurring_max_age_ms
-        ));
-        // `0` means unlimited.
-        assert!(!is_recurring_task_aged(&task(true, false, 0), now, 0));
-    }
-
-    // --- lastFiredAt write-back ---
-
-    #[test]
-    fn mark_fired_stamps_only_the_named_file_tasks_and_skips_the_session_store() {
-        let (root, mut store) = dir();
-        let now = 1_700_000_000_000;
-        let durable_one = store.add("0 9 * * *", "a", true, true, None, now).unwrap();
-        store.add("0 9 * * *", "b", true, true, None, now).unwrap();
-        let session = store.add("0 9 * * *", "s", true, false, None, now).unwrap();
-
-        assert!(
-            store
-                .mark_fired(std::slice::from_ref(&durable_one), now + 5)
-                .unwrap()
-        );
-        let reopened = CronStore::for_root(root.path());
-        let tasks = reopened.list_all().unwrap();
-        assert_eq!(tasks[0].last_fired_at, Some(now + 5));
-        assert_eq!(tasks[1].last_fired_at, None, "only the named id is stamped");
-        // Session tasks are process-local; their fire time is never persisted,
-        // and the session copy itself is untouched by the write-back.
-        let session_task = store
-            .session_tasks()
-            .into_iter()
-            .find(|task| task.id == session)
-            .unwrap();
-        assert_eq!(session_task.last_fired_at, None);
-        // No id matched → no write, and the answer says so.
-        assert!(!store.mark_fired(&["nope".to_owned()], now).unwrap());
-        assert!(!store.mark_fired(&[], now).unwrap());
-        // A corrupt store still fails closed rather than reporting "not fired".
-        fs::write(store.path(), "garbage").unwrap();
-        assert!(
-            store
-                .mark_fired(&[durable_one], now)
-                .unwrap_err()
-                .to_string()
-                .contains("is corrupted")
-        );
-    }
-
-    #[test]
-    fn a_fired_task_reads_back_with_its_anchor_so_the_next_process_agrees() {
-        // The scheduler anchors a fired recurring task from `last_fired_at`; the
-        // write-back has to round-trip that exact value through legacy's bytes or
-        // a restarted process would recompute a different next fire.
-        let (root, mut store) = dir();
-        let now = 1_700_000_000_000;
-        let id = store
-            .add("*/5 * * * *", "p", true, true, None, now)
-            .unwrap();
-        let fired_at = now + 123_456;
-        store.mark_fired(&[id], fired_at).unwrap();
-        let reopened = CronStore::for_root(root.path());
-        let task = reopened.list_all().unwrap().remove(0);
-        assert_eq!(task.last_fired_at, Some(fired_at));
-        let text = fs::read_to_string(reopened.path()).unwrap();
-        assert!(
-            text.contains(&format!("\"lastFiredAt\": {fired_at}")),
-            "{text}"
-        );
-        // The anchor the scheduler would use next is derived from that value.
-        assert_eq!(
-            jittered_next_cron_run_ms(
-                &task.cron,
-                task.last_fired_at.unwrap_or(task.created_at),
-                &task.id,
-                UTC,
-                DEFAULT_CRON_JITTER_CONFIG
-            ),
-            jittered_next_cron_run_ms(
-                &task.cron,
-                fired_at,
-                &task.id,
-                UTC,
-                DEFAULT_CRON_JITTER_CONFIG
-            )
-        );
-    }
-
-    // --- the scheduler ---
-
-    /// Jitter is a fleet-load-shedding lever, and it is derived from the task id.
-    /// `store.add` generates a random id, so a scheduler test that asserted exact
-    /// instants would be asserting against 32 random bits. Zeroing both levers
-    /// makes the tick a pure function of the cron string; the jitter itself has
-    /// its own oracle-pinned tests above. `recurring_max_age_ms: 0` is legacy's
-    /// "unlimited" so a fixture created weeks before its fire time does not age.
-    fn no_jitter() -> CronJitterConfig {
-        CronJitterConfig {
-            recurring_frac: 0.0,
-            recurring_cap_ms: 0,
-            one_shot_max_ms: 0,
-            one_shot_floor_ms: 0,
-            one_shot_minute_mod: 30,
-            recurring_max_age_ms: 0,
-        }
-    }
-
-    fn task(id: &str, cron: &str, created_at: i64, recurring: bool) -> CronTask {
-        CronTask {
-            id: id.to_owned(),
-            cron: cron.to_owned(),
-            prompt: format!("prompt for {id}"),
-            created_at,
-            last_fired_at: None,
-            recurring,
-            permanent: false,
-            durable: None,
-            agent_id: None,
-        }
-    }
-
-    #[test]
-    fn a_session_one_shot_fires_once_and_is_removed_without_touching_the_file() {
-        let (root, mut store) = dir();
-        // Created at 08:00, so the next `0 9 * * *` match is 09:00 the same day.
-        let created = millis(2026, 3, 5, 8, 0);
-        let id = store
-            .add("0 9 * * *", "remind me", false, false, None, created)
-            .unwrap();
-        // `is_owner` defaults false and session tasks fire anyway: they are
-        // process-private, so no other session can see or double-fire them.
-        let mut scheduler = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        let tick = scheduler.tick(created).unwrap();
-        assert!(tick.fired.is_empty(), "not due yet");
-        assert_eq!(
-            scheduler.next_fire_time(),
-            Some(millis(2026, 3, 5, 9, 0)),
-            "the fire time is visible before it happens"
-        );
-        let tick = scheduler.tick(millis(2026, 3, 5, 9, 0)).unwrap();
-        assert_eq!(tick.fired.len(), 1);
-        assert_eq!(tick.fired[0].task.id, id);
-        assert_eq!(tick.fired[0].task.prompt, "remind me");
-        assert_eq!(tick.fired[0].fired_at, millis(2026, 3, 5, 9, 0));
-        assert_eq!(tick.removed, vec![id.clone()]);
-        assert!(!tick.is_empty());
-        // Gone from the session store, never on disk.
-        assert!(scheduler.store().session_task_ids().is_empty());
-        assert!(
-            !root
-                .path()
-                .join(CRON_CONFIG_DIR)
-                .join(CRON_FILE_NAME)
-                .exists()
-        );
-        // A second tick at the same instant does not re-fire it.
-        assert!(
-            scheduler
-                .tick(millis(2026, 3, 5, 9, 0))
-                .unwrap()
-                .fired
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_file_task_is_untouched_until_the_session_owns_the_lock() {
-        let (root, mut store) = dir();
-        let created = millis(2026, 3, 5, 8, 0);
-        store
-            .add("0 9 * * *", "lead job", false, true, None, created)
-            .unwrap();
-        let mut scheduler = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        assert!(!scheduler.is_owner(), "conservative default");
-        let due = millis(2026, 3, 5, 9, 0);
-        let tick = scheduler.tick(due).unwrap();
-        assert!(tick.fired.is_empty(), "another session may own this task");
-        assert!(tick.removed.is_empty());
-        // Nothing was written: the task is still on disk, unfired.
-        let reopened = CronStore::for_root(root.path());
-        let task = reopened.list_all().unwrap().remove(0);
-        assert_eq!(task.last_fired_at, None);
-
-        // Taking the lock makes it fireable.
-        scheduler.set_owner(true);
-        let tick = scheduler.tick(due).unwrap();
-        assert_eq!(tick.fired.len(), 1);
-        assert_eq!(
-            tick.removed.len(),
-            1,
-            "the one-shot is deleted after firing"
-        );
-        assert!(
-            CronStore::for_root(root.path())
-                .list_all()
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_recurring_file_task_reschedules_and_persists_its_anchor() {
-        let (root, mut store) = dir();
-        let created = millis(2026, 3, 5, 8, 0);
-        store
-            .add("0 * * * *", "hourly", true, true, None, created)
-            .unwrap();
-        let mut scheduler = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        scheduler.set_owner(true);
-        let fire_at = millis(2026, 3, 5, 9, 0);
-        let tick = scheduler.tick(fire_at).unwrap();
-        assert_eq!(tick.fired.len(), 1);
-        assert!(
-            tick.removed.is_empty(),
-            "recurring tasks survive their fire"
-        );
-        // `lastFiredAt` was written back, so a fresh process agrees on the next
-        // fire instead of re-anchoring from `createdAt` and firing immediately.
-        let reopened = CronStore::for_root(root.path());
-        let stored = reopened.list_all().unwrap().remove(0);
-        assert_eq!(stored.last_fired_at, Some(fire_at));
-        // Next fire is strictly after, one hour on.
-        let next = scheduler.next_fire_time().unwrap();
-        assert!(next > fire_at, "{next} must be after {fire_at}");
-        assert_eq!(next - fire_at, 3_600_000);
-        // …and the next tick at `next` fires, while one at `next - 1` does not.
-        assert!(scheduler.tick(next - 1).unwrap().fired.is_empty());
-        assert_eq!(scheduler.tick(next).unwrap().fired.len(), 1);
-    }
-
-    #[test]
-    fn a_pinned_recurring_task_anchors_from_created_at_not_from_now() {
-        // The defect `cronScheduler.ts:255-263` documents: anchoring a never-fired
-        // pinned cron from `now` computes next *year*, so the task would never
-        // fire. `30 14 27 2 *` created on Feb 1 is due later the same month.
-        let (_root, mut store) = dir();
-        let created = millis(2026, 2, 1, 0, 0);
-        store
-            .add("30 14 27 2 *", "pinned", true, true, None, created)
-            .unwrap();
-        let mut scheduler = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        scheduler.set_owner(true);
-        assert_eq!(
-            scheduler.tick(created).unwrap().fired.len(),
-            0,
-            "nothing fires at creation"
-        );
-        assert_eq!(
-            scheduler.next_fire_time(),
-            Some(millis(2026, 2, 27, 14, 30)),
-            "the same year, not the next"
-        );
-        let tick = scheduler.tick(millis(2026, 2, 27, 14, 30)).unwrap();
-        assert_eq!(tick.fired.len(), 1);
-        assert!(tick.removed.is_empty(), "recurring, and never ages here");
-        // The following match is a year out.
-        assert_eq!(
-            scheduler.next_fire_time(),
-            Some(millis(2027, 2, 27, 14, 30))
-        );
-    }
-
-    #[test]
-    fn a_recurring_task_past_its_max_age_fires_one_last_time_then_is_deleted() {
-        let (root, mut store) = dir();
-        let created = millis(2026, 3, 1, 9, 0);
-        let id = store
-            .add("0 9 * * *", "aged", true, true, None, created)
-            .unwrap();
-        // The default max age (7 days), not `no_jitter`: this test is *about* the
-        // expiry, so the real value has to be in play.
-        let mut scheduler = CronScheduler::new(store).with_zone(UTC);
-        scheduler.set_owner(true);
-        // Exactly seven days after creation the task is at the boundary (`>=`).
-        let tick = scheduler.tick(millis(2026, 3, 8, 9, 0)).unwrap();
-        assert_eq!(tick.fired.len(), 1, "one final fire");
-        assert_eq!(tick.removed, vec![id]);
-        assert!(
-            CronStore::for_root(root.path())
-                .list_all()
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(scheduler.next_fire_time(), None);
-        // The next tick has nothing to do.
-        assert!(scheduler.tick(millis(2026, 3, 8, 9, 1)).unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_permanent_recurring_task_never_ages_out() {
-        let (root, mut store) = dir();
-        let created = millis(2026, 3, 1, 9, 0);
-        store
-            .write(&[CronTask {
-                permanent: true,
-                ..task("perm", "0 9 * * *", created, true)
-            }])
-            .unwrap();
-        let mut scheduler =
-            CronScheduler::new(store)
-                .with_zone(UTC)
-                .with_jitter(CronJitterConfig {
-                    // Real default max age, so expiry is live and `permanent` is what
-                    // suppresses it.
-                    recurring_frac: 0.0,
-                    one_shot_max_ms: 0,
-                    ..DEFAULT_CRON_JITTER_CONFIG
-                });
-        scheduler.set_owner(true);
-        let tick = scheduler.tick(millis(2026, 4, 1, 9, 0)).unwrap();
-        assert_eq!(tick.fired.len(), 1);
-        assert!(tick.removed.is_empty(), "permanent tasks never age");
-        assert_eq!(
-            CronStore::for_root(root.path()).list_all().unwrap().len(),
-            1
-        );
-    }
-
-    #[test]
-    fn missed_one_shots_are_surfaced_once_deleted_and_never_also_fired() {
-        let (root, mut store) = dir();
-        let created = millis(2026, 3, 1, 9, 7);
-        let id = store
-            .add("0 9 * * *", "missed job", false, true, None, created)
-            .unwrap();
-        let mut scheduler = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        scheduler.set_owner(true);
-        let tick = scheduler.tick(millis(2026, 3, 6, 0, 0)).unwrap();
-        assert_eq!(tick.missed.len(), 1);
-        assert_eq!(tick.missed[0].id, id);
-        assert!(
-            tick.missed_notification
-                .contains("missed while Claude was not running")
-        );
-        assert!(
-            tick.fired.is_empty(),
-            "a missed one-shot must not also deliver its raw prompt"
-        );
-        // Deleted before the model saw the notice.
-        assert!(
-            CronStore::for_root(root.path())
-                .list_all()
-                .unwrap()
-                .is_empty()
-        );
-        // Asking twice is what `missed_asked` prevents.
-        let again = scheduler.tick(millis(2026, 3, 6, 0, 1)).unwrap();
-        assert!(again.missed.is_empty());
-        assert!(again.fired.is_empty());
-    }
-
-    #[test]
-    fn a_missed_recurring_task_is_fired_not_surfaced() {
-        // Legacy filters the missed list to one-shots: a recurring task whose
-        // window passed has only one sensible answer, so `check()` fires it and
-        // reschedules forward.
-        let (_root, mut store) = dir();
-        let created = millis(2026, 3, 1, 9, 7);
-        store
-            .add("0 9 * * *", "recurring", true, true, None, created)
-            .unwrap();
-        let mut scheduler = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        scheduler.set_owner(true);
-        let tick = scheduler.tick(millis(2026, 3, 6, 0, 0)).unwrap();
-        assert!(tick.missed.is_empty());
-        assert_eq!(tick.fired.len(), 1);
-        assert!(tick.removed.is_empty());
-    }
-
-    #[test]
-    fn a_corrupt_store_fails_the_first_tick_instead_of_silently_firing_nothing() {
-        // Divergence 2 for the scheduler: legacy's `readCronTasks` answers `[]`
-        // for a file it cannot parse, which would stop every durable job with no
-        // signal at all.
-        let (_root, store) = dir();
-        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        fs::write(store.path(), "{ not json").unwrap();
-        let mut scheduler = CronScheduler::new(store).with_zone(UTC);
-        let error = scheduler.tick(1_700_000_000_000).unwrap_err().to_string();
-        assert!(error.contains("is corrupted"), "{error}");
-    }
-
-    #[test]
-    fn reload_picks_up_a_file_task_added_after_the_scheduler_started() {
-        // Stands in for chokidar's `add`/`change` handler: the tick loop does not
-        // re-read the file itself, so an externally added task needs a reload.
-        let (root, mut store) = dir();
-        let created = millis(2026, 3, 5, 8, 0);
-        let mut scheduler = CronScheduler::new(store.clone())
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        scheduler.set_owner(true);
-        let due = millis(2026, 3, 5, 9, 0);
-        assert!(scheduler.tick(due).unwrap().fired.is_empty());
-        // Another process writes the task.
-        store
-            .add("0 9 * * *", "added later", false, true, None, created)
-            .unwrap();
-        assert_eq!(
-            CronStore::for_root(root.path()).list_all().unwrap().len(),
-            1
-        );
-        // Without the reload the tick loop still holds the old (empty) list.
-        assert!(scheduler.tick(due).unwrap().fired.is_empty());
-        scheduler.reload().unwrap();
-        assert_eq!(scheduler.tick(due).unwrap().fired.len(), 1);
-    }
-
-    #[test]
-    fn an_unschedulable_cron_is_never_fired_and_never_announced_as_next() {
-        let (_root, mut store) = dir();
-        let created = millis(2026, 3, 5, 9, 7);
-        // `store.add` does not validate (legacy validates in the tool layer), so a
-        // hand-edited file can carry one of these. Feb 28 exists; Feb 30 does not.
-        store
-            .write(&[task("impossible", "0 0 30 2 *", created, true)])
-            .unwrap();
-        let mut scheduler = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        scheduler.set_owner(true);
-        let tick = scheduler.tick(created).unwrap();
-        assert!(tick.fired.is_empty());
-        assert_eq!(scheduler.next_fire_time(), None, "never is not a timestamp");
-        // A year of ticks later it still has not fired.
-        assert!(
-            scheduler
-                .tick(created + 366 * 86_400_000)
-                .unwrap()
-                .fired
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_teammate_created_session_task_keeps_its_agent_id_through_a_fire() {
-        // The caller routes the fire to the teammate's queue by `agent_id`
-        // (`useScheduledTasks.ts:91-99`), so the id has to survive the tick.
-        let (_root, mut store) = dir();
-        let created = millis(2026, 3, 5, 8, 0);
-        let id = store
-            .add(
-                "0 9 * * *",
-                "teammate job",
-                false,
-                false,
-                Some("agent-2".to_owned()),
-                created,
-            )
-            .unwrap();
-        let mut scheduler = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        let tick = scheduler.tick(millis(2026, 3, 5, 9, 0)).unwrap();
-        assert_eq!(tick.fired.len(), 1);
-        assert_eq!(tick.fired[0].task.id, id);
-        assert_eq!(tick.fired[0].task.agent_id.as_deref(), Some("agent-2"));
-    }
-
-    #[test]
-    fn a_duplicate_id_in_the_store_fires_once_per_tick() {
-        let (_root, mut store) = dir();
-        let created = millis(2026, 3, 5, 8, 0);
-        let duplicate = task("duplicate", "0 9 * * *", created, false);
-        store
-            .write(&[duplicate.clone(), duplicate.clone()])
-            .unwrap();
-        let mut scheduler = CronScheduler::new(store)
-            .with_zone(UTC)
-            .with_jitter(no_jitter());
-        scheduler.set_owner(true);
-
-        let tick = scheduler.tick(millis(2026, 3, 5, 9, 0)).unwrap();
-        assert_eq!(tick.fired.len(), 1, "{tick:?}");
-        assert_eq!(tick.removed, vec![duplicate.id]);
-        assert!(scheduler.store().list_all().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_tick_that_fires_nothing_is_cheap_and_reports_nothing() {
-        let (_root, store) = dir();
-        let mut scheduler = CronScheduler::new(store).with_zone(UTC);
-        let tick = scheduler.tick(millis(2026, 3, 5, 9, 7)).unwrap();
-        assert!(tick.is_empty());
-        assert_eq!(tick, CronTick::default());
-        assert_eq!(scheduler.next_fire_time(), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

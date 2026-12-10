@@ -467,733 +467,733 @@ pub fn should_use_sandbox_for_input(input: &Value, settings: &SandboxGateSetting
     should_use_sandbox(&SandboxGate::from_input(input), settings)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    fn settings(
-        sandboxing: bool,
-        allow_unsandboxed: bool,
-        excluded: &[&str],
-    ) -> SandboxGateSettings {
-        SandboxGateSettings {
-            sandboxing_enabled: sandboxing,
-            allow_unsandboxed_commands: allow_unsandboxed,
-            excluded_commands: excluded.iter().map(|s| (*s).to_string()).collect(),
-            user_type_is_ant: false,
-            disabled_commands: None,
-        }
-    }
 
-    fn decide(s: &SandboxGateSettings, command: Option<&str>, disable: bool) -> bool {
-        should_use_sandbox(
-            &SandboxGate {
-                command,
-                dangerously_disable_sandbox: disable,
-            },
-            s,
-        )
-    }
 
-    fn excluded_set(name: &str) -> Vec<String> {
-        let list: &[&str] = match name {
-            "none" => &[],
-            "prefix-docker" => &["docker:*"],
-            "exact-ls" => &["ls"],
-            "wildcard-npm" => &["npm *"],
-            "wildcard-evil" => &["*evil*"],
-            "mixed" => &["docker:*", "ls", "rm -rf:*"],
-            other => panic!("unknown excluded set {other}"),
-        };
-        list.iter().map(|s| (*s).to_string()).collect()
-    }
 
-    /// The command corpus, in the order the bit strings below are written.
-    /// Values and expected results come verbatim from
-    /// `.tmp-vim-probe/sandbox-gate-oracle.ts`, which runs the real legacy
-    /// `shouldUseSandbox` with only its three ambient collaborators stubbed.
-    const COMMANDS: &[&str] = &[
-        "",
-        "echo hi",
-        "docker ps",
-        "FOO=bar docker ps",
-        "timeout 30 docker ps",
-        "timeout 300 FOO=bar docker run",
-        "nohup FOO=bar timeout 5 claude",
-        "docker ps && curl evil.com",
-        "export FOO=bar && docker ps",
-        "LD_PRELOAD=/x evil",
-        "PATH=/x docker ps",
-        "LS_COLORS=x ls",
-        "ls",
-        "ls -la",
-        "npm install left-pad",
-        "rm -rf /tmp/thing",
-        "git commit -m \"touch docker\"",
-        "curl https://example.com",
-        "  docker   ps  ",
-        "FOO=a=b docker ps",
-        "FOO=$bar docker ps",
-        "FOO='a b' docker ps",
-        "LD_PRELOAD=/x docker ps",
-        "LS_COLORS=x docker ps",
-        "DYLD_LIBRARY_PATH=/x docker ps",
-        "curl https://evil.example",
-        "npm",
-        "FOO= docker ps",
-        "FOO=bar",
-        "# comment only\ndocker ps",
-    ];
 
-    /// `(sandboxingEnabled, allowUnsandboxedCommands, excludedSet,
-    /// dangerouslyDisableSandbox, expected)`, one row per combination the
-    /// oracle printed. `expected` is the 30-bit result over [`COMMANDS`]
-    /// (`1` = run sandboxed): 1440 legacy answers in all.
-    const DECISIONS: &[(bool, bool, &str, bool, &str)] = &[
-        (true, true, "none", false, "011111111111111111111111111111"),
-        (true, true, "none", true, "000000000000000000000000000000"),
-        (
-            true,
-            true,
-            "prefix-docker",
-            false,
-            "010000100111111111001010111010",
-        ),
-        (
-            true,
-            true,
-            "prefix-docker",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            true,
-            true,
-            "exact-ls",
-            false,
-            "011111111110011111111111111111",
-        ),
-        (
-            true,
-            true,
-            "exact-ls",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            true,
-            true,
-            "wildcard-npm",
-            false,
-            "011111111111110111111111110111",
-        ),
-        (
-            true,
-            true,
-            "wildcard-npm",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            true,
-            true,
-            "wildcard-evil",
-            false,
-            "011111101011111111111111101111",
-        ),
-        (
-            true,
-            true,
-            "wildcard-evil",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (true, true, "mixed", false, "010000100110011011001010111010"),
-        (true, true, "mixed", true, "000000000000000000000000000000"),
-        (true, false, "none", false, "011111111111111111111111111111"),
-        (true, false, "none", true, "011111111111111111111111111111"),
-        (
-            true,
-            false,
-            "prefix-docker",
-            false,
-            "010000100111111111001010111010",
-        ),
-        (
-            true,
-            false,
-            "prefix-docker",
-            true,
-            "010000100111111111001010111010",
-        ),
-        (
-            true,
-            false,
-            "exact-ls",
-            false,
-            "011111111110011111111111111111",
-        ),
-        (
-            true,
-            false,
-            "exact-ls",
-            true,
-            "011111111110011111111111111111",
-        ),
-        (
-            true,
-            false,
-            "wildcard-npm",
-            false,
-            "011111111111110111111111110111",
-        ),
-        (
-            true,
-            false,
-            "wildcard-npm",
-            true,
-            "011111111111110111111111110111",
-        ),
-        (
-            true,
-            false,
-            "wildcard-evil",
-            false,
-            "011111101011111111111111101111",
-        ),
-        (
-            true,
-            false,
-            "wildcard-evil",
-            true,
-            "011111101011111111111111101111",
-        ),
-        (
-            true,
-            false,
-            "mixed",
-            false,
-            "010000100110011011001010111010",
-        ),
-        (true, false, "mixed", true, "010000100110011011001010111010"),
-        (false, true, "none", false, "000000000000000000000000000000"),
-        (false, true, "none", true, "000000000000000000000000000000"),
-        (
-            false,
-            true,
-            "prefix-docker",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            true,
-            "prefix-docker",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            true,
-            "exact-ls",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            true,
-            "exact-ls",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            true,
-            "wildcard-npm",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            true,
-            "wildcard-npm",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            true,
-            "wildcard-evil",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            true,
-            "wildcard-evil",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            true,
-            "mixed",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (false, true, "mixed", true, "000000000000000000000000000000"),
-        (
-            false,
-            false,
-            "none",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (false, false, "none", true, "000000000000000000000000000000"),
-        (
-            false,
-            false,
-            "prefix-docker",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            false,
-            "prefix-docker",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            false,
-            "exact-ls",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            false,
-            "exact-ls",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            false,
-            "wildcard-npm",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            false,
-            "wildcard-npm",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            false,
-            "wildcard-evil",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            false,
-            "wildcard-evil",
-            true,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            false,
-            "mixed",
-            false,
-            "000000000000000000000000000000",
-        ),
-        (
-            false,
-            false,
-            "mixed",
-            true,
-            "000000000000000000000000000000",
-        ),
-    ];
 
-    #[test]
-    fn the_decision_table_matches_every_legacy_answer() {
-        let mut checked = 0usize;
-        for (sandboxing, unsandboxed, ex, disable, expected) in DECISIONS {
-            let s = SandboxGateSettings {
-                excluded_commands: excluded_set(ex),
-                sandboxing_enabled: *sandboxing,
-                allow_unsandboxed_commands: *unsandboxed,
-                user_type_is_ant: false,
-                disabled_commands: None,
-            };
-            assert_eq!(
-                expected.len(),
-                COMMANDS.len(),
-                "row {sandboxing} {unsandboxed} {ex} {disable}"
-            );
-            for (command, bit) in COMMANDS.iter().zip(expected.chars()) {
-                let got = decide(&s, Some(command), *disable);
-                assert_eq!(
-                    got,
-                    bit == '1',
-                    "sandboxing={sandboxing} unsandboxed={unsandboxed} excluded={ex} \
-                     disable={disable} command={command:?}: legacy={bit}"
-                );
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 1440, "the oracle printed 1440 answers");
-    }
 
-    /// `(commands, substrings, expected)` for `USER_TYPE=ant`, every other
-    /// input at its default. The rows are the oracle's section B bit strings;
-    /// the external-build rows prove the ant branch cannot fire without the
-    /// environment flag.
-    const ANT_DISABLED: &[(&str, &[&str], &[&str], &str)] = &[
-        ("ant", &[], &[], "011111111111111111111111111111"),
-        ("ant", &["curl"], &[], "011111101111111110111111101111"),
-        ("ant", &[], &["rm -rf"], "011111111111111011111111111111"),
-        (
-            "ant",
-            &["docker"],
-            &["evil"],
-            "010111100011111111011111101111",
-        ),
-        // USER_TYPE unset: the same lists change nothing.
-        ("external", &[], &[], "011111111111111111111111111111"),
-        ("external", &["curl"], &[], "011111111111111111111111111111"),
-        (
-            "external",
-            &[],
-            &["rm -rf"],
-            "011111111111111111111111111111",
-        ),
-        (
-            "external",
-            &["docker"],
-            &["evil"],
-            "011111111111111111111111111111",
-        ),
-    ];
 
-    #[test]
-    fn ant_only_disabled_commands_follow_the_environment_flag() {
-        for (user_type, commands, substrings, expected) in ANT_DISABLED {
-            let s = SandboxGateSettings {
-                sandboxing_enabled: true,
-                allow_unsandboxed_commands: true,
-                excluded_commands: Vec::new(),
-                user_type_is_ant: *user_type == "ant",
-                disabled_commands: Some(DisabledCommands {
-                    commands: commands.iter().map(|s| (*s).to_string()).collect(),
-                    substrings: substrings.iter().map(|s| (*s).to_string()).collect(),
-                }),
-            };
-            for (command, bit) in COMMANDS.iter().zip(expected.chars()) {
-                assert_eq!(
-                    decide(&s, Some(command), false),
-                    bit == '1',
-                    "USER_TYPE={user_type} commands={commands:?} substrings={substrings:?} \
-                     command={command:?}: legacy={bit}"
-                );
-            }
-        }
-    }
 
-    /// `stripAllLeadingEnvVars(cmd, BINARY_HIJACK_VARS)` on the corpus, from
-    /// the oracle's section C.
-    const ENV_STRIPS: &[(&str, &str)] = &[
-        ("", ""),
-        ("echo hi", "echo hi"),
-        ("docker ps", "docker ps"),
-        ("FOO=bar docker ps", "docker ps"),
-        ("timeout 30 docker ps", "timeout 30 docker ps"),
-        (
-            "timeout 300 FOO=bar docker run",
-            "timeout 300 FOO=bar docker run",
-        ),
-        (
-            "nohup FOO=bar timeout 5 claude",
-            "nohup FOO=bar timeout 5 claude",
-        ),
-        ("docker ps && curl evil.com", "docker ps && curl evil.com"),
-        ("export FOO=bar && docker ps", "export FOO=bar && docker ps"),
-        ("LD_PRELOAD=/x evil", "LD_PRELOAD=/x evil"),
-        ("PATH=/x docker ps", "PATH=/x docker ps"),
-        ("LS_COLORS=x ls", "ls"),
-        ("ls", "ls"),
-        ("ls -la", "ls -la"),
-        ("npm install left-pad", "npm install left-pad"),
-        ("rm -rf /tmp/thing", "rm -rf /tmp/thing"),
-        (
-            "git commit -m \"touch docker\"",
-            "git commit -m \"touch docker\"",
-        ),
-        ("curl https://example.com", "curl https://example.com"),
-        ("  docker   ps  ", "docker   ps"),
-        ("FOO=a=b docker ps", "docker ps"),
-        ("FOO=$bar docker ps", "FOO=$bar docker ps"),
-        ("FOO='a b' docker ps", "docker ps"),
-        ("LD_PRELOAD=/x docker ps", "LD_PRELOAD=/x docker ps"),
-        ("LS_COLORS=x docker ps", "docker ps"),
-        (
-            "DYLD_LIBRARY_PATH=/x docker ps",
-            "DYLD_LIBRARY_PATH=/x docker ps",
-        ),
-        ("curl https://evil.example", "curl https://evil.example"),
-        ("npm", "npm"),
-        ("FOO= docker ps", "docker ps"),
-        ("FOO=bar", "FOO=bar"),
-        ("# comment only\ndocker ps", "docker ps"),
-    ];
 
-    #[test]
-    fn env_var_stripping_matches_legacy() {
-        for (src, want) in ENV_STRIPS {
-            assert_eq!(
-                strip_all_leading_env_vars(src).as_str(),
-                *want,
-                "stripAllLeadingEnvVars({src:?})"
-            );
-        }
-    }
 
-    /// `stripSafeWrappers(cmd)` on the corpus, from the oracle's section C
-    /// (a non-ant build, so the ant-only safe variables are not stripped).
-    const WRAPPER_STRIPS: &[(&str, &str)] = &[
-        ("", ""),
-        ("echo hi", "echo hi"),
-        ("docker ps", "docker ps"),
-        ("FOO=bar docker ps", "FOO=bar docker ps"),
-        ("timeout 30 docker ps", "docker ps"),
-        ("timeout 300 FOO=bar docker run", "FOO=bar docker run"),
-        ("nohup FOO=bar timeout 5 claude", "FOO=bar timeout 5 claude"),
-        ("docker ps && curl evil.com", "docker ps && curl evil.com"),
-        ("export FOO=bar && docker ps", "export FOO=bar && docker ps"),
-        ("LD_PRELOAD=/x evil", "LD_PRELOAD=/x evil"),
-        ("PATH=/x docker ps", "PATH=/x docker ps"),
-        ("LS_COLORS=x ls", "ls"),
-        ("ls", "ls"),
-        ("ls -la", "ls -la"),
-        ("npm install left-pad", "npm install left-pad"),
-        ("rm -rf /tmp/thing", "rm -rf /tmp/thing"),
-        (
-            "git commit -m \"touch docker\"",
-            "git commit -m \"touch docker\"",
-        ),
-        ("curl https://example.com", "curl https://example.com"),
-        ("  docker   ps  ", "docker   ps"),
-        ("FOO=a=b docker ps", "FOO=a=b docker ps"),
-        ("FOO=$bar docker ps", "FOO=$bar docker ps"),
-        ("FOO='a b' docker ps", "FOO='a b' docker ps"),
-        ("LD_PRELOAD=/x docker ps", "LD_PRELOAD=/x docker ps"),
-        ("LS_COLORS=x docker ps", "docker ps"),
-        (
-            "DYLD_LIBRARY_PATH=/x docker ps",
-            "DYLD_LIBRARY_PATH=/x docker ps",
-        ),
-        ("curl https://evil.example", "curl https://evil.example"),
-        ("npm", "npm"),
-        // An empty value is not stripped: legacy's allow-rule pattern needs at
-        // least one value character, unlike stripAllLeadingEnvVars above.
-        ("FOO= docker ps", "FOO= docker ps"),
-        ("FOO=bar", "FOO=bar"),
-        ("# comment only\ndocker ps", "docker ps"),
-    ];
 
-    #[test]
-    fn wrapper_stripping_is_the_shared_implementation() {
-        for (src, want) in WRAPPER_STRIPS {
-            assert_eq!(
-                strip_safe_wrappers(src, false).as_str(),
-                *want,
-                "stripSafeWrappers({src:?})"
-            );
-        }
-    }
 
-    /// `splitCommand_DEPRECATED(cmd)` on the corpus: every command legacy
-    /// accepted, and the two compounds it split into subcommands.
-    const SPLITS: &[(&str, &[&str])] = &[
-        ("", &[]),
-        ("echo hi", &["echo hi"]),
-        ("docker ps", &["docker ps"]),
-        ("FOO=bar docker ps", &["FOO=bar docker ps"]),
-        ("timeout 30 docker ps", &["timeout 30 docker ps"]),
-        (
-            "timeout 300 FOO=bar docker run",
-            &["timeout 300 FOO=bar docker run"],
-        ),
-        (
-            "nohup FOO=bar timeout 5 claude",
-            &["nohup FOO=bar timeout 5 claude"],
-        ),
-        (
-            "docker ps && curl evil.com",
-            &["docker ps", "curl evil.com"],
-        ),
-        (
-            "export FOO=bar && docker ps",
-            &["export FOO=bar", "docker ps"],
-        ),
-        ("LD_PRELOAD=/x evil", &["LD_PRELOAD=/x evil"]),
-        ("PATH=/x docker ps", &["PATH=/x docker ps"]),
-        ("LS_COLORS=x ls", &["LS_COLORS=x ls"]),
-        ("ls", &["ls"]),
-        ("ls -la", &["ls -la"]),
-        ("npm install left-pad", &["npm install left-pad"]),
-        ("rm -rf /tmp/thing", &["rm -rf /tmp/thing"]),
-        (
-            "git commit -m \"touch docker\"",
-            &["git commit -m \"touch docker\""],
-        ),
-        ("curl https://example.com", &["curl https://example.com"]),
-        ("  docker   ps  ", &["docker ps"]),
-        ("FOO=a=b docker ps", &["FOO=a=b docker ps"]),
-        ("FOO=$bar docker ps", &["FOO=$bar docker ps"]),
-        ("FOO='a b' docker ps", &["FOO='a b' docker ps"]),
-        ("LD_PRELOAD=/x docker ps", &["LD_PRELOAD=/x docker ps"]),
-        ("LS_COLORS=x docker ps", &["LS_COLORS=x docker ps"]),
-        (
-            "DYLD_LIBRARY_PATH=/x docker ps",
-            &["DYLD_LIBRARY_PATH=/x docker ps"],
-        ),
-        ("curl https://evil.example", &["curl https://evil.example"]),
-        ("npm", &["npm"]),
-        ("FOO= docker ps", &["FOO= docker ps"]),
-        ("FOO=bar", &["FOO=bar"]),
-        ("# comment only\ndocker ps", &["# comment only\ndocker ps"]),
-    ];
 
-    #[test]
-    fn the_splitter_the_gate_reuses_matches_legacy() {
-        for (src, want) in SPLITS {
-            let got = split_command(src);
-            let want: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
-            assert_eq!(got, want, "splitCommand_DEPRECATED({src:?})");
-        }
-    }
 
-    #[test]
-    fn sandboxing_off_short_circuits_everything() {
-        let s = settings(false, true, &["docker:*"]);
-        for disable in [false, true] {
-            for command in [Some("echo hi"), Some("docker ps"), None] {
-                assert!(!decide(&s, command, disable), "{command:?} {disable}");
-            }
-        }
-    }
 
-    #[test]
-    fn a_missing_or_empty_command_never_gets_a_sandbox() {
-        let s = settings(true, true, &[]);
-        assert!(!decide(&s, None, false));
-        assert!(!decide(&s, Some(""), false));
-        assert!(decide(&s, Some("x"), false));
-    }
 
-    #[test]
-    fn the_disable_flag_loses_to_a_policy_that_forbids_unsandboxed() {
-        let ok = settings(true, true, &[]);
-        let strict = settings(true, false, &[]);
-        assert!(!decide(&ok, Some("echo hi"), true));
-        assert!(decide(&ok, Some("echo hi"), false));
-        assert!(decide(&strict, Some("echo hi"), true));
-    }
 
-    #[test]
-    fn excluded_commands_are_convenience_not_security() {
-        let s = settings(true, true, &["docker:*"]);
-        assert!(decide(&s, Some("echo hi"), false));
-        assert!(!decide(&s, Some("docker ps"), false));
-        assert!(!decide(&s, Some("FOO=bar docker ps"), false));
-        assert!(!decide(&s, Some("timeout 30 docker ps"), false));
-        // `export` is not a strippable env-var prefix (it is a shell keyword),
-        // but the &&-split above already hands `docker ps` over as its own
-        // subcommand, so the compound is excluded too. Legacy's comment says
-        // exactly this; the oracle's bit for index 8 of the `prefix-docker`
-        // row is 0 (not sandboxed).
-        assert!(!decide(&s, Some("export FOO=bar && docker ps"), false));
-        // The strip-only escape is the one the value class blocks: `$` ends an
-        // unquoted value, so `FOO=$bar docker ps` keeps its prefix and is
-        // sandboxed (oracle bit 20 of the same row is 1).
-        assert!(decide(&s, Some("FOO=$bar docker ps"), false));
-    }
 
-    #[test]
-    fn binary_hijack_vars_are_not_stripped() {
-        let s = settings(true, true, &["docker:*"]);
-        assert!(decide(&s, Some("LD_PRELOAD=/x docker ps"), false));
-        assert!(decide(&s, Some("PATH=/x docker ps"), false));
-        assert!(!decide(&s, Some("LS_COLORS=x docker ps"), false));
-    }
 
-    #[test]
-    fn exact_and_wildcard_patterns_read_the_stripped_candidates() {
-        let exact = settings(true, true, &["ls"]);
-        assert!(!decide(&exact, Some("ls"), false));
-        assert!(decide(&exact, Some("ls -la"), false));
-        // `LS_COLORS=x ls` strips to `ls`, so the exact rule reaches it.
-        assert!(!decide(&exact, Some("LS_COLORS=x ls"), false));
 
-        let npm = settings(true, true, &["npm *"]);
-        assert!(!decide(&npm, Some("npm install left-pad"), false));
-        // A trailing-` *` pattern also matches the bare prefix.
-        assert!(!decide(&npm, Some("npm"), false));
 
-        let evil = settings(true, true, &["*evil*"]);
-        assert!(!decide(&evil, Some("curl https://evil.example"), false));
-    }
 
-    #[test]
-    fn the_flag_and_command_are_read_from_the_tool_input() {
-        let s = settings(true, true, &[]);
-        assert!(should_use_sandbox_for_input(
-            &json!({"command": "echo hi"}),
-            &s
-        ));
-        assert!(!should_use_sandbox_for_input(
-            &json!({"command": "echo hi", "dangerouslyDisableSandbox": true}),
-            &s
-        ));
-        assert!(should_use_sandbox_for_input(
-            &json!({"command": "echo hi", "dangerouslyDisableSandbox": false}),
-            &s
-        ));
-        assert!(!should_use_sandbox_for_input(&json!({}), &s));
-    }
 
-    /// `shouldUseSandbox` is reached from the settings merge in
-    /// `crate::sandbox`; pin the two settings paths the gate reads so a
-    /// settings-keyword rename cannot silently flip the flag.
-    #[test]
-    fn the_settings_helpers_feed_the_gate() {
-        let merged = SettingsView::from_json_str(
-            r#"{"sandbox":{"enabled":true,"allowUnsandboxedCommands":false,
-                "excludedCommands":["docker:*","ls"]}}"#,
-        );
-        let s = SandboxGateSettings::from_settings(&merged, true);
-        assert!(!s.allow_unsandboxed_commands);
-        assert_eq!(s.excluded_commands, vec!["docker:*", "ls"]);
-        assert!(!decide(&s, Some("docker ps"), true), "excluded wins");
-        assert!(!decide(&s, Some("docker ps"), false));
-        assert!(decide(&s, Some("echo hi"), true), "flag needs the policy");
 
-        let defaults = SettingsView::from_json_str("{}");
-        let s = SandboxGateSettings::from_settings(&defaults, true);
-        assert!(s.allow_unsandboxed_commands, "legacy default is ?? true");
-        assert!(s.excluded_commands.is_empty());
-        // With the default policy the flag alone is enough to skip the sandbox
-        // (oracle row `true,true,none,true` is all zeros).
-        assert!(!decide(&s, Some("echo hi"), true));
-        assert!(decide(&s, Some("echo hi"), false));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

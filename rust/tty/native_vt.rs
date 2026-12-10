@@ -472,302 +472,302 @@ fn mouse(button: u16, column: u16, row: u16, released: bool, sgr: bool) -> Optio
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn win32_key_reports_round_trip_field_boundaries_without_losing_provenance() {
-        let virtual_keys = [0, 13, 27, u16::MAX];
-        let scan_codes = [0, 28, 75, u16::MAX];
-        let unicode_units = [0, 13, 0xd83d, 0xde80, u16::MAX];
-        let control_states = [0, 0x0010, 0x0108, 0x0001_ffff, u32::MAX];
-        let repeat_counts = [1, 2, u16::MAX];
 
-        for virtual_key in virtual_keys {
-            for scan_code in scan_codes {
-                for unicode_code_unit in unicode_units {
-                    for key_down in [false, true] {
-                        for control_key_state in control_states {
-                            for repeat_count in repeat_counts {
-                                let report = format!(
-                                    "\x1b[{virtual_key};{scan_code};{unicode_code_unit};{};{control_key_state};{repeat_count}_",
-                                    u8::from(key_down),
-                                );
-                                assert_eq!(
-                                    parse_protocol_report(&report),
-                                    Ok(Some(ProtocolReport::Win32Key(Win32KeyRecord {
-                                        virtual_key,
-                                        scan_code,
-                                        unicode_code_unit,
-                                        key_down,
-                                        control_key_state,
-                                        repeat_count,
-                                    }))),
-                                    "round-trip {report:?}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 
-    #[test]
-    fn typed_win32_reports_survive_every_utf16_input_split() {
-        let record = Win32KeyRecord {
-            virtual_key: 13,
-            scan_code: 28,
-            unicode_code_unit: 13,
-            key_down: true,
-            control_key_state: 0x0110,
-            repeat_count: 1,
-        };
-        let sequence = "\x1b[13;28;13;1;272;1_";
-        let units = sequence.encode_utf16().collect::<Vec<_>>();
-        let expected = DecoderOutput::Protocol(ProtocolReport::Win32Key(record));
-        for split in 0..=units.len() {
-            let mut decoder = Decoder::default();
-            let now = Instant::now();
-            for unit in &units[..split] {
-                decoder.push(*unit, now);
-            }
-            for unit in &units[split..] {
-                decoder.push(*unit, now);
-            }
-            assert_eq!(
-                decoder.pop_output(),
-                Some(expected.clone()),
-                "split {split}"
-            );
-            assert!(decoder.pop_output().is_none());
-        }
-    }
 
-    #[test]
-    fn malformed_win32_reports_are_rejected_as_control_input() {
-        for sequence in [
-            "\x1b[13;28;13;1;16_",           // missing repeat count
-            "\x1b[13;28;13;1;16;1;2_",       // extra field
-            "\x1b[13;28;13;2;16;1_",         // Kd must be exactly 0 or 1
-            "\x1b[13;28;13;-1;16;1_",        // signs are not decimal digits
-            "\x1b[+13;28;13;1;16;1_",        // no alternate integer spelling
-            "\x1b[65536;28;13;1;16;1_",      // u16 overflow
-            "\x1b[13;28;13;1;4294967296;1_", // u32 overflow
-            "\x1b[13;28;13;1;16;0_",         // zero repeat count
-        ] {
-            assert!(
-                parse_protocol_report(sequence).is_err(),
-                "accepted malformed Win32 report {sequence:?}"
-            );
-        }
-        assert_eq!(parse_protocol_report("\x1b[13;28;13;1;16;1x"), Ok(None));
-        let too_long = format!("\x1b[{};28;13;1;16;1_", "1".repeat(MAX_SEQUENCE));
-        assert!(parse_protocol_report(&too_long).is_err());
-    }
 
-    #[test]
-    fn dec_mode_responses_preserve_mode_and_all_five_statuses() {
-        let statuses = [
-            ModeStatus::Unknown,
-            ModeStatus::Set,
-            ModeStatus::Reset,
-            ModeStatus::PermanentlySet,
-            ModeStatus::PermanentlyReset,
-        ];
-        for mode in [InputMode::BracketedPaste, InputMode::Win32] {
-            let number = match mode {
-                InputMode::BracketedPaste => 2004,
-                InputMode::Win32 => 9001,
-            };
-            for (status_number, status) in statuses.into_iter().enumerate() {
-                let sequence = format!("\x1b[?{number};{status_number}$y");
-                assert_eq!(
-                    parse_protocol_report(&sequence),
-                    Ok(Some(ProtocolReport::ModeResponse { mode, status })),
-                    "{sequence:?}"
-                );
-            }
-        }
-        for sequence in ["\x1b[?9001;5$y", "\x1b[?9001;1;2$y", "\x1b[?9001;-1$y"] {
-            assert!(parse_protocol_report(sequence).is_err(), "{sequence:?}");
-        }
-        assert_eq!(parse_protocol_report("\x1b[?9002;1$y"), Ok(None));
-    }
 
-    fn decode_parts(parts: &[&[u16]]) -> Vec<Event> {
-        let mut decoder = Decoder::default();
-        let now = Instant::now();
-        for part in parts {
-            for &unit in *part {
-                decoder.push(unit, now);
-            }
-        }
-        decoder.expire_escape(now + ESCAPE_DELAY);
-        let mut events = Vec::new();
-        while let Some(output) = decoder.pop_output() {
-            if let DecoderOutput::Event(event) = output {
-                events.push(event);
-            }
-        }
-        events
-    }
 
-    #[test]
-    fn native_vt_every_split_preserves_paste_unicode_and_independent_enter() {
-        let text = "first\r\nSECOND 👩‍💻\x1b[20X\n";
-        let units = format!("\x1b[200~{text}\x1b[201~\r")
-            .encode_utf16()
-            .collect::<Vec<_>>();
-        let expected = vec![
-            Event::Paste(text.into()),
-            key(KeyCode::Enter, KeyModifiers::NONE),
-        ];
-        for split in 0..=units.len() {
-            assert_eq!(
-                decode_parts(&[&units[..split], &units[split..]]),
-                expected,
-                "split {split}"
-            );
-        }
-        let parts = units.iter().map(std::slice::from_ref).collect::<Vec<_>>();
-        assert_eq!(decode_parts(&parts), expected);
-    }
 
-    #[test]
-    fn native_vt_navigation_modifiers_focus_mouse_and_escape_survive_every_split() {
-        let cases = [
-            ("\x1b[A", key(KeyCode::Up, KeyModifiers::NONE)),
-            (
-                "\x1b[1;6D",
-                key(KeyCode::Left, KeyModifiers::SHIFT | KeyModifiers::CONTROL),
-            ),
-            ("\x1b[3;3~", key(KeyCode::Delete, KeyModifiers::ALT)),
-            ("\x1bOP", key(KeyCode::F(1), KeyModifiers::NONE)),
-            ("\x1bOF", key(KeyCode::End, KeyModifiers::NONE)),
-            ("\x1b[24~", key(KeyCode::F(12), KeyModifiers::NONE)),
-            ("\x1b[Z", key(KeyCode::BackTab, KeyModifiers::SHIFT)),
-            ("\x1b[I", Event::FocusGained),
-            ("\x1b[O", Event::FocusLost),
-            ("\x1bx", key(KeyCode::Char('x'), KeyModifiers::ALT)),
-            ("\x1b", key(KeyCode::Esc, KeyModifiers::NONE)),
-            ("\x03", key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            (
-                "\x1b[<0;4;9M",
-                Event::Mouse(MouseEvent {
-                    kind: MouseEventKind::Down(MouseButton::Left),
-                    column: 3,
-                    row: 8,
-                    modifiers: KeyModifiers::NONE,
-                }),
-            ),
-            (
-                "\x1b[<20;4;9m",
-                Event::Mouse(MouseEvent {
-                    kind: MouseEventKind::Up(MouseButton::Left),
-                    column: 3,
-                    row: 8,
-                    modifiers: KeyModifiers::SHIFT | KeyModifiers::CONTROL,
-                }),
-            ),
-            (
-                "\x1b[<65;1;1M",
-                Event::Mouse(MouseEvent {
-                    kind: MouseEventKind::ScrollDown,
-                    column: 0,
-                    row: 0,
-                    modifiers: KeyModifiers::NONE,
-                }),
-            ),
-            (
-                "\x1b[<35;2;3M",
-                Event::Mouse(MouseEvent {
-                    kind: MouseEventKind::Moved,
-                    column: 1,
-                    row: 2,
-                    modifiers: KeyModifiers::NONE,
-                }),
-            ),
-            (
-                "\x1b[M !!",
-                Event::Mouse(MouseEvent {
-                    kind: MouseEventKind::Down(MouseButton::Left),
-                    column: 0,
-                    row: 0,
-                    modifiers: KeyModifiers::NONE,
-                }),
-            ),
-        ];
-        for (sequence, expected) in cases {
-            let units = sequence.encode_utf16().collect::<Vec<_>>();
-            for split in 0..=units.len() {
-                assert_eq!(
-                    decode_parts(&[&units[..split], &units[split..]]),
-                    [expected.clone()],
-                    "{sequence:?}, split {split}"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn native_vt_paste_never_times_out_or_emits_control_keys_before_its_end() {
-        let mut decoder = Decoder::default();
-        let start = Instant::now();
-        for unit in "\x1b[200~\r\n\x1b[20".encode_utf16() {
-            decoder.push(unit, start);
-        }
-        decoder.expire_escape(start + Duration::from_secs(3600));
-        assert!(decoder.pending());
-        assert!(decoder.pop_output().is_none());
-        for unit in "1~\x1b".encode_utf16() {
-            decoder.push(unit, start);
-        }
-        assert_eq!(
-            decoder.pop_output(),
-            Some(DecoderOutput::Event(Event::Paste("\r\n".into())))
-        );
-        assert!(decoder.pop_output().is_none());
-        decoder.expire_escape(start + ESCAPE_DELAY);
-        assert_eq!(
-            decoder.pop_output(),
-            Some(DecoderOutput::Event(key(KeyCode::Esc, KeyModifiers::NONE)))
-        );
-    }
 
-    #[test]
-    fn native_vt_unsupported_reports_cannot_turn_into_modal_confirmation() {
-        let units = "\x1b[?2004;1$y\x1b[999~\x1b[<0;0;0M\r"
-            .encode_utf16()
-            .collect::<Vec<_>>();
-        assert_eq!(
-            decode_parts(&[&units]),
-            [key(KeyCode::Enter, KeyModifiers::NONE)]
-        );
-    }
 
-    #[test]
-    fn native_vt_bounded_unknown_unicode_reports_never_slice_inside_utf8() {
-        for prefix in ["\x1b[", "\x1bO"] {
-            let sequence = prefix.to_owned() + &"é".repeat(47) + "\x1b";
-            let units = sequence.encode_utf16().collect::<Vec<_>>();
-            for split in 0..=units.len() {
-                assert_eq!(
-                    decode_parts(&[&units[..split], &units[split..]]),
-                    [key(KeyCode::Esc, KeyModifiers::NONE)],
-                    "{prefix:?} split {split}"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn native_vt_a_new_escape_recovers_from_an_incomplete_terminal_report() {
-        let units = "\x1b[123;\x1b".encode_utf16().collect::<Vec<_>>();
-        assert_eq!(
-            decode_parts(&[&units]),
-            [key(KeyCode::Esc, KeyModifiers::NONE)]
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

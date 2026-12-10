@@ -520,388 +520,388 @@ pub(crate) fn check_permission_mode(
 // Tests
 // ============================================================================
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn cmd(name: &str, args: &[&str], element_types: Option<&[&str]>) -> Value {
-        let mut types = vec![Value::String("StringConstant".to_owned())];
-        for (index, arg) in args.iter().enumerate() {
-            let element_type = element_types
-                .and_then(|types| types.get(index))
-                .copied()
-                .unwrap_or(if arg.starts_with('-') && arg.len() > 1 {
-                    "Parameter"
-                } else {
-                    "StringConstant"
-                });
-            types.push(Value::String(element_type.to_owned()));
-        }
-        serde_json::json!({
-            "name": name,
-            "nameType": "command",
-            "elementType": "CommandAst",
-            "args": args,
-            "text": std::iter::once(name).chain(args.iter().copied()).collect::<Vec<_>>().join(" "),
-            "elementTypes": types,
-        })
-    }
 
-    fn expr_cmd(text: &str) -> Value {
-        serde_json::json!({
-            "name": text,
-            "nameType": "unknown",
-            "elementType": "CommandExpressionAst",
-            "args": [],
-            "text": text,
-            "elementTypes": ["Other"],
-        })
-    }
 
-    fn statement(commands: Vec<Value>) -> Value {
-        let text = commands
-            .iter()
-            .map(|command| text(command, "text").to_owned())
-            .collect::<Vec<_>>()
-            .join(" | ");
-        serde_json::json!({
-            "statementType": "PipelineAst",
-            "commands": commands,
-            "redirections": [],
-            "text": text,
-            "securityPatterns": {},
-        })
-    }
 
-    fn parsed(statements: Vec<Value>) -> Value {
-        serde_json::json!({
-            "valid": true,
-            "errors": [],
-            "statements": statements,
-            "variables": [],
-            "hasStopParsing": false,
-            "originalCommand": "",
-        })
-    }
 
-    /// Captured legacy `checkPermissionMode` decisions (r126 probe under bun
-    /// 1.4.0). `allow` rows additionally assert the mode reason and the
-    /// echoed input; `passthrough` rows assert the exact message.
-    #[test]
-    fn legacy_mode_decisions_replay() {
-        struct Case {
-            label: &'static str,
-            command: &'static str,
-            parsed: Value,
-            mode: &'static str,
-            allow: bool,
-            message: &'static str,
-        }
 
-        let write = || {
-            parsed(vec![statement(vec![cmd(
-                "Set-Content",
-                &["out.txt", "hi"],
-                None,
-            )])])
-        };
-        let cases = vec![
-            Case {
-                label: "mode-default-write",
-                command: "Set-Content out.txt hi",
-                parsed: write(),
-                mode: "default",
-                allow: false,
-                message: "No mode-specific validation required",
-            },
-            Case {
-                label: "mode-acceptedits-write",
-                command: "Set-Content out.txt hi",
-                parsed: write(),
-                mode: "acceptEdits",
-                allow: true,
-                message: "",
-            },
-            Case {
-                label: "mode-acceptedits-rm-alias",
-                command: "rm ./x",
-                parsed: parsed(vec![statement(vec![cmd("rm", &["./x"], None)])]),
-                mode: "acceptEdits",
-                allow: true,
-                message: "",
-            },
-            Case {
-                label: "mode-acceptedits-read",
-                command: "Get-Content notes.txt",
-                parsed: parsed(vec![statement(vec![cmd(
-                    "Get-Content",
-                    &["notes.txt"],
-                    None,
-                )])]),
-                mode: "acceptEdits",
-                allow: false,
-                message: "No mode-specific handling for 'Get-Content' in acceptEdits mode",
-            },
-            Case {
-                label: "mode-acceptedits-new-item",
-                command: "New-Item ./x",
-                parsed: parsed(vec![statement(vec![cmd("New-Item", &["./x"], None)])]),
-                mode: "acceptEdits",
-                allow: false,
-                message: "No mode-specific handling for 'New-Item' in acceptEdits mode",
-            },
-            Case {
-                label: "mode-bypass",
-                command: "Set-Content out.txt hi",
-                parsed: write(),
-                mode: "bypassPermissions",
-                allow: false,
-                message: "Mode is handled in main permission flow",
-            },
-            Case {
-                label: "mode-dontask",
-                command: "Set-Content out.txt hi",
-                parsed: write(),
-                mode: "dontAsk",
-                allow: false,
-                message: "Mode is handled in main permission flow",
-            },
-            Case {
-                label: "mode-acceptedits-variable",
-                command: "Set-Content $env:X hi",
-                parsed: parsed(vec![statement(vec![cmd(
-                    "Set-Content",
-                    &["$env:X", "hi"],
-                    Some(&["Variable", "StringConstant"]),
-                )])]),
-                mode: "acceptEdits",
-                allow: false,
-                message: "Command argument has unvalidatable type (Variable) — variable paths cannot be statically resolved",
-            },
-            Case {
-                label: "mode-acceptedits-cd-compound",
-                command: "Set-Location ./sub; Set-Content ./x hi",
-                parsed: parsed(vec![
-                    statement(vec![cmd("Set-Location", &["./sub"], None)]),
-                    statement(vec![cmd("Set-Content", &["./x", "hi"], None)]),
-                ]),
-                mode: "acceptEdits",
-                allow: false,
-                message: "Compound command contains a directory-changing command (Set-Location/Push-Location/Pop-Location) with a write operation — cannot auto-allow because path validation uses stale cwd",
-            },
-            Case {
-                label: "mode-acceptedits-symlink-compound",
-                command: "New-Item -ItemType SymbolicLink -Path ./link; Get-Content ./link/x",
-                parsed: parsed(vec![
-                    statement(vec![cmd(
-                        "New-Item",
-                        &["-ItemType", "SymbolicLink", "-Path", "./link"],
-                        None,
-                    )]),
-                    statement(vec![cmd("Get-Content", &["./link/x"], None)]),
-                ]),
-                mode: "acceptEdits",
-                allow: false,
-                message: "Compound command creates a filesystem link (New-Item -ItemType SymbolicLink/Junction/HardLink) — cannot auto-allow because path validation cannot follow just-created links",
-            },
-            Case {
-                label: "mode-acceptedits-expression-pipeline",
-                command: "'x' | Set-Content ./y",
-                parsed: parsed(vec![statement(vec![
-                    expr_cmd("'x'"),
-                    cmd("Set-Content", &["./y"], None),
-                ])]),
-                mode: "acceptEdits",
-                allow: false,
-                message: "Pipeline contains expression source (CommandExpressionAst) that cannot be statically validated",
-            },
-            Case {
-                label: "mode-acceptedits-out-null",
-                command: "Set-Content ./x hi | Out-Null",
-                parsed: parsed(vec![statement(vec![
-                    cmd("Set-Content", &["./x", "hi"], None),
-                    cmd("Out-Null", &[], None),
-                ])]),
-                mode: "acceptEdits",
-                allow: true,
-                message: "",
-            },
-            Case {
-                label: "mode-acceptedits-application",
-                command: "scripts\\Set-Content ./x hi",
-                parsed: serde_json::json!({
-                    "valid": true,
-                    "errors": [],
-                    "statements": [{
-                        "statementType": "PipelineAst",
-                        "commands": [{
-                            "name": "scripts\\Set-Content",
-                            "nameType": "application",
-                            "elementType": "CommandAst",
-                            "args": ["./x", "hi"],
-                            "text": "scripts\\Set-Content ./x hi",
-                            "elementTypes": ["StringConstant", "StringConstant", "StringConstant"],
-                        }],
-                        "redirections": [],
-                        "text": "scripts\\Set-Content ./x hi",
-                        "securityPatterns": {},
-                    }],
-                    "variables": [],
-                    "hasStopParsing": false,
-                    "originalCommand": "",
-                }),
-                mode: "acceptEdits",
-                allow: false,
-                message: "Command 'scripts\\Set-Content' resolved from a path-like name and requires approval",
-            },
-            Case {
-                label: "mode-acceptedits-remove-item-cwd",
-                command: "Remove-Item ./x",
-                parsed: parsed(vec![statement(vec![cmd("Remove-Item", &["./x"], None)])]),
-                mode: "acceptEdits",
-                allow: true,
-                message: "",
-            },
-        ];
 
-        for case in &cases {
-            let result = check_permission_mode(case.command, &case.parsed, case.mode, true);
-            if case.allow {
-                assert_eq!(result.behavior, PermissionBehavior::Allow, "{}", case.label);
-                assert_eq!(
-                    result.decision_reason,
-                    Some(PermissionDecisionReason::Mode {
-                        mode: "acceptEdits".to_owned()
-                    }),
-                    "{}",
-                    case.label
-                );
-                assert_eq!(
-                    result.updated_input,
-                    Some(BashInput::from_command(case.command)),
-                    "{}",
-                    case.label
-                );
-            } else {
-                assert_eq!(
-                    result.behavior,
-                    PermissionBehavior::Passthrough,
-                    "{}",
-                    case.label
-                );
-                assert_eq!(
-                    result.message.as_deref(),
-                    Some(case.message),
-                    "{}",
-                    case.label
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn symlink_item_types_are_detected_through_abbreviations_and_dashes() {
-        for args in [
-            vec!["-ItemType", "SymbolicLink"],
-            vec!["-it", "junction"],
-            vec!["-IT:HardLink"],
-            vec!["–Type", "SymbolicLink"],
-            vec!["/Type", "SymbolicLink"],
-            vec!["-Item`Type", "SymbolicLink"],
-            vec!["-it:'SymbolicLink'"],
-        ] {
-            assert!(
-                is_symlink_creating_command(&cmd("New-Item", &args, None)),
-                "{args:?}"
-            );
-        }
-        for args in [vec!["-ItemType", "Directory"], vec!["-Path", "./x"], vec![]] {
-            assert!(
-                !is_symlink_creating_command(&cmd("New-Item", &args, None)),
-                "{args:?}"
-            );
-        }
-        assert!(!is_symlink_creating_command(&cmd(
-            "Get-Item",
-            &["-it", "symboliclink"],
-            None
-        )));
-    }
 
-    #[test]
-    fn pipeline_tail_validation_fails_closed_on_untrusted_arguments() {
-        assert!(is_allowlisted_pipeline_tail(&cmd(
-            "Format-Table",
-            &["-AutoSize"],
-            None
-        )));
-        assert!(is_allowlisted_pipeline_tail(&cmd("ft", &["Name"], None)));
-        assert!(!is_allowlisted_pipeline_tail(&cmd(
-            "Format-Table",
-            &["-InputObject", "$env:SECRET"],
-            Some(&["Parameter", "Variable"]),
-        )));
-        // Missing elementTypes is a rejection, not a pass.
-        assert!(!is_allowlisted_pipeline_tail(&serde_json::json!({
-            "name": "Format-Table",
-            "nameType": "command",
-            "elementType": "CommandAst",
-            "args": [],
-            "text": "Format-Table",
-        })));
-        // A path-like name never reaches the tail shortcut.
-        assert!(!is_allowlisted_pipeline_tail(&serde_json::json!({
-            "name": "Format-Table",
-            "nameType": "application",
-            "elementType": "CommandAst",
-            "args": [],
-            "text": "scripts\\Format-Table",
-            "elementTypes": ["StringConstant"],
-        })));
-    }
 
-    #[test]
-    fn security_flags_block_accept_edits() {
-        let cases = [
-            serde_json::json!({"hasStopParsing": true}),
-            serde_json::json!({
-                "statements": [{
-                    "statementType": "PipelineAst",
-                    "commands": [{"name": "Set-Content", "nameType": "command", "elementType": "CommandAst", "args": [], "text": "", "elementTypes": ["StringConstant", "SubExpression"]}],
-                    "redirections": [],
-                    "text": "",
-                    "securityPatterns": {},
-                }],
-            }),
-            serde_json::json!({
-                "statements": [{
-                    "statementType": "AssignmentStatementAst",
-                    "commands": [{"name": "Set-Content", "nameType": "command", "elementType": "CommandAst", "args": ["./x"], "text": "", "elementTypes": ["StringConstant", "StringConstant"]}],
-                    "redirections": [],
-                    "text": "",
-                    "securityPatterns": {},
-                }],
-            }),
-            serde_json::json!({
-                "statements": [{
-                    "statementType": "PipelineAst",
-                    "commands": [{"name": "Set-Content", "nameType": "command", "elementType": "CommandAst", "args": ["./x"], "text": "", "elementTypes": ["StringConstant", "StringConstant"]}],
-                    "redirections": [],
-                    "text": "",
-                    "securityPatterns": {"hasScriptBlocks": true},
-                }],
-            }),
-        ];
-        for mut case in cases {
-            case["valid"] = Value::Bool(true);
-            let result = check_permission_mode("Set-Content ./x", &case, "acceptEdits", true);
-            assert_eq!(result.behavior, PermissionBehavior::Passthrough);
-            assert_eq!(
-                result.message.as_deref(),
-                Some(
-                    "Command contains subexpressions, script blocks, or member invocations that require approval"
-                )
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

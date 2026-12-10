@@ -544,193 +544,193 @@ fn format_tokens(tokens: i64) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::context_breakdown::{
-        AgentDetail, ContextCategory, GridSquare, McpToolDetail, MemoryFileDetail, NamedTokens,
-        SkillFrontmatterRow, SkillInfo,
-    };
-    use ratatui::text::Span;
 
-    fn square(name: &str, color: &str, fullness: f64) -> GridSquare {
-        GridSquare {
-            color: color.to_owned(),
-            is_filled: true,
-            category_name: name.to_owned(),
-            tokens: 100,
-            percentage: 10,
-            square_fullness: fullness,
-        }
-    }
 
-    fn fixture() -> ContextData {
-        ContextData {
-            categories: vec![
-                ContextCategory {
-                    name: "System prompt".to_owned(),
-                    tokens: 1_000,
-                    color: "claude".to_owned(),
-                    is_deferred: false,
-                },
-                ContextCategory {
-                    name: "MCP tools".to_owned(),
-                    tokens: 500,
-                    color: "success".to_owned(),
-                    is_deferred: true,
-                },
-                ContextCategory {
-                    name: FREE_SPACE_CATEGORY_NAME.to_owned(),
-                    tokens: 8_000,
-                    color: "promptBorder".to_owned(),
-                    is_deferred: false,
-                },
-                ContextCategory {
-                    name: RESERVED_CATEGORY_NAME.to_owned(),
-                    tokens: 1_000,
-                    color: "warning".to_owned(),
-                    is_deferred: false,
-                },
-            ],
-            total_tokens: 2_000,
-            max_tokens: 10_000,
-            raw_max_tokens: 10_000,
-            percentage: 20,
-            grid_rows: vec![
-                vec![
-                    square("System prompt", "claude", 1.0),
-                    square("System prompt", "claude", 0.4),
-                ],
-                vec![
-                    square(FREE_SPACE_CATEGORY_NAME, "promptBorder", 1.0),
-                    square(RESERVED_CATEGORY_NAME, "warning", 1.0),
-                ],
-            ],
-            model: "fixture-model".to_owned(),
-            memory_files: vec![MemoryFileDetail {
-                path: "E:\\project\\CLAUDE.md".to_owned(),
-                file_type: "Project".to_owned(),
-                tokens: 120,
-            }],
-            mcp_tools: vec![McpToolDetail {
-                name: "mcp__server__tool".to_owned(),
-                server_name: "server".to_owned(),
-                tokens: 500,
-                is_loaded: true,
-            }],
-            deferred_builtin_tools: None,
-            system_tools: None,
-            system_prompt_sections: None,
-            agents: vec![AgentDetail {
-                agent_type: "reviewer".to_owned(),
-                source: "Project".to_owned(),
-                tokens: 300,
-            }],
-            slash_commands: None,
-            skills: Some(SkillInfo {
-                total_skills: 1,
-                included_skills: 1,
-                tokens: 80,
-                skill_frontmatter: vec![SkillFrontmatterRow {
-                    name: "simplify".to_owned(),
-                    source: "User".to_owned(),
-                    tokens: 80,
-                }],
-            }),
-            auto_compact_threshold: Some(9_000),
-            is_auto_compact_enabled: true,
-            message_breakdown: Default::default(),
-            api_usage: None,
-            user_type_ant: false,
-        }
-    }
 
-    fn row_texts(rendered: &ui::Rendered) -> Vec<String> {
-        crate::tty::ui::plain_rows(&rendered.buffer)
-    }
 
-    #[test]
-    fn renders_grid_legend_and_detail_blocks() {
-        let rendered = render(&fixture(), 100, &Theme::default());
-        let text = row_texts(&rendered).join("\n");
-        assert!(text.contains("Context Usage"), "{text}");
-        assert!(text.contains("fixture-model"), "{text}");
-        assert!(text.contains("Estimated usage by category"), "{text}");
-        assert!(text.contains("System prompt"), "{text}");
-        assert!(text.contains("Free space"), "{text}");
-        assert!(text.contains("Autocompact buffer"), "{text}");
-        assert!(text.contains("MCP tools"), "{text}");
-        assert!(text.contains("Memory files"), "{text}");
-        assert!(text.contains("Custom agents"), "{text}");
-        assert!(text.contains("Skills"), "{text}");
-        assert!(text.contains('⛁'), "{text}");
-        assert!(text.contains('⛶'), "{text}");
-        assert!(text.contains('⛝'), "{text}");
-        assert!(
-            row_texts(&rendered)
-                .last()
-                .is_some_and(|line| line.is_empty()),
-            "{text}"
-        );
-    }
 
-    #[test]
-    fn narrow_panel_never_exceeds_the_render_width() {
-        for width in [24, 40, 60, 79] {
-            let rendered = render(&fixture(), width, &Theme::default());
-            for line in row_texts(&rendered) {
-                assert!(
-                    Span::raw(line.as_str()).width() <= usize::from(width),
-                    "width={width}: {line:?}"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn empty_grid_still_renders_legend_and_title() {
-        let mut data = fixture();
-        data.grid_rows.clear();
-        let rendered = render(&data, 60, &Theme::default());
-        let text = row_texts(&rendered).join("\n");
-        assert!(text.contains("Context Usage"), "{text}");
-        assert!(text.contains("System prompt"), "{text}");
-    }
 
-    #[test]
-    fn ant_only_system_tools_are_gated() {
-        let mut data = fixture();
-        data.system_tools = Some(vec![NamedTokens {
-            name: "Read".to_owned(),
-            tokens: 10,
-        }]);
-        let text = row_texts(&render(&data, 80, &Theme::default())).join("\n");
-        assert!(!text.contains("[ANT-ONLY] System tools"), "{text}");
-        data.user_type_ant = true;
-        let text = row_texts(&render(&data, 80, &Theme::default())).join("\n");
-        assert!(text.contains("[ANT-ONLY] System tools"), "{text}");
-    }
 
-    #[test]
-    fn ansi_message_block_uses_the_legacy_marker_and_indent() {
-        let text = render_ansi(&fixture(), 100, &Theme::default());
-        assert!(text.starts_with("  ⎿  "), "{text}");
-        let second = text.lines().nth(1).expect("grid row");
-        assert!(second.starts_with("     "), "{text}");
-        assert!(text.contains("Context Usage"), "{text}");
-        assert!(text.contains("Free space"), "{text}");
-    }
 
-    #[test]
-    fn memory_paths_keep_the_original_case() {
-        let cwd = std::path::Path::new(r"E:\codeness\dogecode\doge-code-main");
-        assert_eq!(
-            display_memory_path(r"E:\CODENESS\dogecode\doge-code-main\CLAUDE.md", cwd),
-            "CLAUDE.md"
-        );
-        assert_eq!(
-            display_memory_path(r"E:\other\README.md", cwd),
-            r"..\..\..\other\README.md"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

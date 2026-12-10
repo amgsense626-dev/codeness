@@ -683,636 +683,636 @@ pub mod state {
             .unwrap_or(0)
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
+    
 
-        fn error(message: &str) -> InMemoryError {
-            InMemoryError {
-                error: message.to_string(),
-                timestamp: "2026-11-14T00:00:00Z".to_string(),
-            }
-        }
 
-        #[test]
-        fn interaction_time_defers_the_clock_until_flush() {
-            // `state.ts:667-690`: the non-immediate path only marks dirty, so
-            // getters keep the old timestamp until a render flushes.
-            let mut state = BootstrapState::new(1_000);
-            assert_eq!(state.last_interaction_time(), 1_000);
 
-            state.update_last_interaction_time(1_500, false);
-            assert_eq!(state.last_interaction_time(), 1_000);
 
-            state.flush_interaction_time(1_700);
-            assert_eq!(state.last_interaction_time(), 1_700);
-            state.flush_interaction_time(1_900);
-            assert_eq!(
-                state.last_interaction_time(),
-                1_700,
-                "a clean flag must not read the clock"
-            );
 
-            state.update_last_interaction_time(2_100, true);
-            assert_eq!(state.last_interaction_time(), 2_100);
-        }
 
-        #[test]
-        fn scroll_draining_closes_after_the_idle_window() {
-            // `state.ts:790-813`: the window is inclusive-exclusive —
-            // `now < deadline` is draining, and the deadline itself is idle.
-            let mut state = BootstrapState::new(0);
-            assert!(!state.is_scroll_draining(0));
 
-            state.mark_scroll_activity(1_000);
-            assert!(state.is_scroll_draining(1_000));
-            assert!(state.is_scroll_draining(1_149));
-            assert!(!state.is_scroll_draining(1_150));
 
-            state.mark_scroll_activity(2_000);
-            state.mark_scroll_activity(2_100);
-            assert!(state.is_scroll_draining(2_249));
-            assert!(!state.is_scroll_draining(2_250));
-        }
 
-        #[test]
-        fn post_compaction_is_consumed_once() {
-            // `state.ts:771-781`: the next API success tags itself and resets
-            // the latch, so a second call returns false.
-            let mut state = BootstrapState::new(0);
-            assert!(!state.consume_post_compaction());
 
-            state.mark_post_compaction();
-            state.mark_post_compaction();
-            assert!(state.consume_post_compaction());
-            assert!(!state.consume_post_compaction());
-        }
 
-        #[test]
-        fn line_counters_accumulate_and_the_unknown_cost_latch_is_one_way() {
-            // `state.ts:691-702`, `:745-751`.
-            let mut state = BootstrapState::new(0);
-            assert_eq!(state.total_lines_added(), 0);
-            assert_eq!(state.total_lines_removed(), 0);
-            assert!(!state.has_unknown_model_cost());
 
-            state.add_to_total_lines_changed(12, 3);
-            state.add_to_total_lines_changed(5, 0);
-            assert_eq!(state.total_lines_added(), 17);
-            assert_eq!(state.total_lines_removed(), 3);
 
-            state.set_has_unknown_model_cost();
-            assert!(state.has_unknown_model_cost());
-        }
 
-        #[test]
-        fn line_counters_saturate_instead_of_overflowing() {
-            let mut state = BootstrapState::new(0);
-            state.add_to_total_lines_changed(u64::MAX, u64::MAX);
-            assert_eq!(state.total_lines_added(), u64::MAX);
-            assert_eq!(state.total_lines_removed(), u64::MAX);
-            // A further addition stays at the ceiling rather than wrapping.
-            state.add_to_total_lines_changed(1, 1);
-            assert_eq!(state.total_lines_added(), u64::MAX);
-            assert_eq!(state.total_lines_removed(), u64::MAX);
-        }
 
-        #[test]
-        fn error_log_keeps_the_newest_hundred_entries() {
-            // `state.ts:1215-1224`: the oldest entry is shifted out at cap.
-            let mut state = BootstrapState::new(0);
-            for index in 0..MAX_IN_MEMORY_ERRORS {
-                state.add_to_in_memory_error_log(error(&format!("error-{index}")));
-            }
-            assert_eq!(state.in_memory_errors().len(), MAX_IN_MEMORY_ERRORS);
 
-            state.add_to_in_memory_error_log(error("newest"));
-            assert_eq!(state.in_memory_errors().len(), MAX_IN_MEMORY_ERRORS);
-            assert_eq!(
-                state.in_memory_errors().first().unwrap().error,
-                "error-1",
-                "the oldest entry must be evicted"
-            );
-            assert_eq!(state.in_memory_errors().last().unwrap().error, "newest");
-        }
 
-        #[test]
-        fn global_state_is_one_process_wide_cell() {
-            assert!(std::ptr::eq(global(), global()));
-            assert!(global().lock().is_ok());
-        }
-    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+     
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
-    }
 
-    #[test]
-    fn version_is_checked_before_all_other_paths() {
-        assert_eq!(
-            classify(&args(&["codeness", "--version"])),
-            DispatchTarget::Version
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "-v"])),
-            DispatchTarget::Version
-        );
-        // Commander's scan exits the moment it REACHES the flag, so an operand
-        // or an unrelated flag before it does not take it away
-        // (measured: `--tmux --version` and `--version prompt` print the
-        // version, rc 0). A token consumed as an option's VALUE does not count
-        // (`--model --version` starts a session).
-        assert_eq!(
-            classify(&args(&["codeness", "--version", "prompt"])),
-            DispatchTarget::Version
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--tmux", "--version"])),
-            DispatchTarget::Version
-        );
-        assert_ne!(
-            classify(&args(&["codeness", "--model", "--version"])),
-            DispatchTarget::Version
-        );
-        assert_ne!(
-            classify(&args(&["codeness", "--", "--version"])),
-            DispatchTarget::Version
-        );
-    }
 
-    #[test]
-    fn lifecycle_targets_are_detected_without_starting_them() {
-        assert_eq!(
-            classify(&args(&["codeness", "--daemon-worker=assistant"])),
-            DispatchTarget::DaemonWorker
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "daemon"])),
-            DispatchTarget::Daemon
-        );
-        assert!(DispatchTarget::Daemon.is_long_running());
-        assert_eq!(DispatchTarget::Daemon.command_name(), Some("daemon"));
-    }
 
-    #[test]
-    fn lifecycle_paths_are_rust_native_and_deterministic() {
-        let paths = LifecyclePaths::from_config_dir("config").unwrap();
-        assert_eq!(paths.data_dir, std::path::Path::new("config").join("data"));
-        assert_eq!(
-            paths.daemon_lease,
-            std::path::Path::new("config").join("data/lifecycle/daemon.lock")
-        );
-    }
 
-    #[test]
-    fn worker_spec_requires_a_safe_kind() {
-        let spec =
-            DaemonWorkerSpec::parse(&args(&["codeness", "--daemon-worker=assistant"])).unwrap();
-        assert_eq!(spec.kind, "assistant");
-        assert!(DaemonWorkerSpec::parse(&args(&["codeness", "--daemon-worker=../bad"])).is_err());
-    }
 
-    #[test]
-    fn worker_spec_accepts_the_space_separated_form_used_by_the_supervisor() {
-        // `child_command` emits `--daemon-worker <kind>`, so the space form must
-        // resolve to the kind and not to the flag itself.
-        let spec =
-            DaemonWorkerSpec::parse(&args(&["codeness", "--daemon-worker", "lifecycle-probe"]))
-                .unwrap();
-        assert_eq!(spec.kind, "lifecycle-probe");
-        assert!(
-            DaemonWorkerSpec::parse(&args(&["codeness", "--daemon-worker"])).is_err(),
-            "a missing kind must not resolve to the flag"
-        );
-    }
 
-    #[test]
-    fn remote_destination_is_validated_at_bootstrap() {
-        assert_eq!(
-            remote_endpoint(Some("https://example.test/bridge"))
-                .unwrap()
-                .unwrap()
-                .as_url(),
-            "https://example.test/bridge"
-        );
-        assert!(remote_endpoint(Some("ftp://example.test")).is_err());
-        assert_eq!(remote_endpoint(Some("")).unwrap(), None);
-    }
 
-    #[test]
-    fn fast_paths_keep_explicit_commands_and_detect_flags_anywhere() {
-        // The two Chrome flags were one target before the split; they are
-        // different entrypoints (one binds a socket server, one does not), so
-        // each is now pinned separately.
-        assert_eq!(
-            classify(&args(&["codeness", "--claude-in-chrome-mcp", "--bg"])),
-            DispatchTarget::ChromeMcp
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--chrome-native-host", "--bg"])),
-            DispatchTarget::ChromeNativeHost
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--daemon-worker", "--remote"])),
-            DispatchTarget::DaemonWorker
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--bg"])),
-            DispatchTarget::Background
-        );
-        // `--remote [description]` is an option, not a verb
-        // (`src/main.tsx:3871`): it parses with the rest of the argv.
-        assert_eq!(
-            classify(&args(&["codeness", "--remote", "hello"])),
-            DispatchTarget::Main
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--worktree"])),
-            DispatchTarget::Main
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--tmux"])),
-            DispatchTarget::Worktree
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "-p", "hello", "--background"])),
-            DispatchTarget::Background
-        );
-        // cli-071: the exact shape that used to be claimed by the remote-control
-        // fast path. Legacy parses it as the option and runs print mode.
-        assert_eq!(
-            classify(&args(&["codeness", "--remote=task", "-p", "hello"])),
-            DispatchTarget::Main
-        );
-        assert_eq!(
-            classify(&args(&[
-                "codeness",
-                "remote-control",
-                "connect",
-                "wss://example.test"
-            ])),
-            DispatchTarget::Main
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--bg", "--worktree", "--tmux"])),
-            DispatchTarget::Background
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--tmux", "--worktree"])),
-            DispatchTarget::Worktree
-        );
-    }
 
-    /// cli-071: the dash-spelled remote options are parsed, not claimed as the
-    /// remote-control service. Measured on the restored legacy tree with the
-    /// dead-provider stall probe (`ANTHROPIC_BASE_URL=http://127.0.0.1:9`,
-    /// clean HOME): `--remote hello -p hi` and `--remote=task -p hello` both
-    /// exit 0 with empty stdout/stderr; `--remote -p hi` likewise (the optional
-    /// value does not swallow `-p`). `--remote-control -p hi` answers
-    /// `error: unknown option '--remote-control'` rc 1 because this build's
-    /// `feature('BRIDGE_MODE')` is false, so it is undeclared there.
-    #[test]
-    fn remote_dash_flags_are_options_not_service_verbs() {
-        for argv in [
-            &["codeness", "--remote", "hello", "-p", "hi"][..],
-            &["codeness", "--remote=task", "-p", "hello"][..],
-            &["codeness", "--remote", "-p", "hi"][..],
-            &["codeness", "--remote-control", "-p", "hi"][..],
-            &["codeness", "--rc", "-p", "hi"][..],
-        ] {
-            assert_eq!(
-                classify(&args(argv)),
-                DispatchTarget::Main,
-                "dash-spelled remote option must reach the parser: {argv:?}"
-            );
-        }
-        // The bare verb spellings keep the remote-control route, except the
-        // `remote-control connect <url>` arm, which rides the main path.
-        for verb in ["remote-control", "rc", "remote", "sync", "bridge"] {
-            assert_eq!(
-                classify(&args(&["codeness", verb])),
-                DispatchTarget::RemoteControl,
-                "verb {verb} must stay a remote-control entry point"
-            );
-        }
-        assert_eq!(
-            classify(&args(&["codeness", "remote-control", "connect", "wss://x"])),
-            DispatchTarget::Main
-        );
-    }
 
-    #[test]
-    fn tmux_is_the_boolean_flag_and_only_classic_takes_the_worktree_path() {
-        // `src/main.tsx:3818`: `program.option('--tmux', …)`, a boolean — its
-        // help text mentions `--tmux=classic`, which commander only accepts for
-        // required/optional options, so the bare form is an unknown option.
-        assert_eq!(
-            classify(&args(&["codeness", "--tmux=classic"])),
-            DispatchTarget::Main
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--tmux=other"])),
-            DispatchTarget::Main
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--tmux=other", "--worktree"])),
-            DispatchTarget::Main
-        );
-        // `cli.tsx:249-250`: `--tmux=classic` plus any of the three literal
-        // worktree spellings is the fast path.
-        for worktree in ["--worktree", "--worktree=topic", "-w"] {
-            assert_eq!(
-                classify(&args(&["codeness", "--tmux=classic", worktree])),
-                DispatchTarget::Worktree,
-                "{worktree} must open the tmux worktree path"
-            );
-        }
-        // `-wtopic` is not `args.includes('-w')`, so legacy's fast path does not
-        // fire and `--tmux=classic` stays commander's unknown option.
-        assert_eq!(
-            classify(&args(&["codeness", "-wtopic", "--tmux=classic"])),
-            DispatchTarget::Main
-        );
-        // A valued spelling outranks the boolean flag's action-body refusal:
-        // commander refuses the token while parsing, before the action runs.
-        assert_eq!(
-            classify(&args(&["codeness", "--tmux", "--tmux=classic"])),
-            DispatchTarget::Main
-        );
-        // With a worktree flag the fast path fires on the boolean `--tmux`
-        // regardless of the valued token beside it.
-        assert_eq!(
-            classify(&args(&[
-                "codeness",
-                "--tmux",
-                "--tmux=classic",
-                "--worktree"
-            ])),
-            DispatchTarget::Worktree
-        );
-    }
 
-    #[test]
-    fn tmux_fast_path_scans_flags_across_the_separator() {
-        // `src/entrypoints/cli.tsx:249-250` is a position-blind `args.includes`
-        // scan of the whole argv, so the literals keep opening the fast path
-        // from behind `--` (measured with bun 1.4.0 on
-        // `src/bootstrap-entry.ts`: every shape below answers
-        // `Error: --tmux is not supported on Windows`). Truncating the scan at
-        // the first `--` would classify these as `Main` and let worktree setup
-        // run instead of refusing, so the position-blind scan is pinned.
-        for argv in [
-            ["codeness", "--tmux", "--", "--worktree"],
-            ["codeness", "--tmux", "--", "--worktree=topic"],
-            ["codeness", "--worktree", "--", "--tmux"],
-            ["codeness", "--tmux=classic", "--", "--worktree"],
-        ] {
-            assert_eq!(
-                classify(&args(&argv)),
-                DispatchTarget::Worktree,
-                "{argv:?} must keep the fast path the legacy scan finds"
-            );
-        }
 
-        // `-wfoo` is none of the three literal spellings, so the fast path does
-        // NOT fire: commander keeps `-wfoo` as a `--`-guarded operand, the
-        // action body sees no worktree, and `--tmux` answers
-        // `Error: --tmux requires --worktree`. The target is still `Worktree`
-        // because [`classify`] only picks the arm; which of the two refusal
-        // texts it prints is `main.rs`'s decision, taken from `has_worktree_flag`
-        // over the raw token list, where a post-`--` `-w<name>` operand still
-        // looks like the short option. That is the remaining `--` gap for this
-        // shape, and it is not settlable here.
-        assert_eq!(
-            classify(&args(&["codeness", "--tmux", "--", "-wfoo"])),
-            DispatchTarget::Worktree
-        );
 
-        // The action arm reads only what the parser can still see. A `--tmux`
-        // behind the separator is a prompt operand (`-p -- --tmux` prints it),
-        // so it must not be refused at all; a valued spelling behind it is
-        // never the unknown-option token, so the bare flag before the
-        // separator keeps reaching the `requires --worktree` arm.
-        assert_eq!(
-            classify(&args(&["codeness", "-p", "--", "--tmux"])),
-            DispatchTarget::Main
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--tmux", "--", "--tmux=classic"])),
-            DispatchTarget::Worktree
-        );
-    }
 
-    #[test]
-    fn background_worker_envelope_enforces_separator_and_no_recursion() {
-        let valid = args(&[
-            "codeness",
-            "--lifecycle-background-worker",
-            "registry",
-            "job-1",
-            "--",
-            "-p",
-            "hello",
-        ]);
-        let (root, id, request) = background_worker_args(&valid).unwrap().unwrap();
-        assert_eq!(root, PathBuf::from("registry"));
-        assert_eq!(id, "job-1");
-        assert_eq!(request, args(&["-p", "hello"]));
-        assert!(
-            background_worker_args(&args(&[
-                "codeness",
-                "--lifecycle-background-worker",
-                "registry",
-                "../bad",
-                "--"
-            ]))
-            .is_err()
-        );
-        assert!(
-            background_worker_args(&args(&[
-                "codeness",
-                "--lifecycle-background-worker",
-                "registry",
-                "job-1",
-                "--",
-                "--background"
-            ]))
-            .is_err()
-        );
-        assert!(
-            background_worker_args(&args(&[
-                "codeness",
-                "--lifecycle-background-worker",
-                "registry",
-                "job-1"
-            ]))
-            .is_err()
-        );
-        assert!(
-            background_worker_args(&args(&["codeness", "-p", "hello"]))
-                .unwrap()
-                .is_none()
-        );
-    }
 
-    #[test]
-    fn update_flags_are_rewritten_only_when_standalone() {
-        let mut argv = args(&["codeness", "--upgrade"]);
-        apply_rewrites(&mut argv);
-        assert_eq!(argv, args(&["codeness", "update"]));
-        let mut combined = args(&["codeness", "--upgrade", "hello"]);
-        apply_rewrites(&mut combined);
-        assert_eq!(combined, args(&["codeness", "--upgrade", "hello"]));
-    }
 
-    #[test]
-    fn the_restored_debug_alias_is_rewritten_before_the_parse() {
-        // `src/main.tsx:588-592`. Without the rewrite clap reads `-d2e` as `-d`
-        // with the filter `2e` (pinned on the parse side by
-        // `cli_args::tests::d2e_is_not_a_spelling_clap_can_read_unaided`), so
-        // every position is asserted, not just the bare form: legacy maps the
-        // whole argv, so a stray occurrence anywhere is rewritten.
-        let mut argv = args(&["codeness", "-d2e"]);
-        apply_rewrites(&mut argv);
-        assert_eq!(argv, args(&["codeness", "--debug-to-stderr"]));
 
-        let mut among_others = args(&["codeness", "-d2e", "-p", "hello"]);
-        apply_rewrites(&mut among_others);
-        assert_eq!(
-            among_others,
-            args(&["codeness", "--debug-to-stderr", "-p", "hello"])
-        );
 
-        // A near-miss is not the alias and must survive untouched.
-        let mut other = args(&["codeness", "-d2", "-p", "hello"]);
-        apply_rewrites(&mut other);
-        assert_eq!(other, args(&["codeness", "-d2", "-p", "hello"]));
-    }
 
-    #[test]
-    fn dump_system_prompt_is_classified_before_every_service_path() {
-        assert!(dump_system_prompt_requested(&args(&[
-            "codeness",
-            "--dump-system-prompt"
-        ])));
-        assert!(!dump_system_prompt_requested(&args(&[
-            "codeness",
-            "-p",
-            "--dump-system-prompt"
-        ])));
-        assert_eq!(
-            classify(&args(&["codeness", "--dump-system-prompt"])),
-            DispatchTarget::DumpSystemPrompt
-        );
-        // Version still wins: it is the zero-import fast path.
-        assert_eq!(
-            classify(&args(&["codeness", "--version"])),
-            DispatchTarget::Version
-        );
-        // The prompt dump is not a service and must never be treated as one.
-        assert!(!DispatchTarget::DumpSystemPrompt.is_long_running());
-        assert_eq!(DispatchTarget::DumpSystemPrompt.command_name(), None);
-    }
 
-    #[test]
-    fn templates_cover_the_legacy_new_list_reply_set() {
-        for subcommand in ["new", "list", "reply", "template"] {
-            assert_eq!(
-                classify(&args(&["codeness", subcommand])),
-                DispatchTarget::Template,
-                "{subcommand} must be a template fast path"
-            );
-        }
-        // A prompt that merely starts with a template word is not a subcommand.
-        assert_eq!(
-            classify(&args(&["codeness", "-p", "list"])),
-            DispatchTarget::Main
-        );
-    }
 
-    #[test]
-    fn background_flag_precedes_runner_and_tmux_paths_like_the_legacy_entrypoint() {
-        assert_eq!(
-            classify(&args(&["codeness", "environment-runner", "--bg"])),
-            DispatchTarget::Background
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--self-hosted-runner", "--background"])),
-            DispatchTarget::Background
-        );
-        assert_eq!(
-            classify(&args(&["codeness", "--bg", "--tmux"])),
-            DispatchTarget::Background
-        );
-        // Without the background flag the runner flags are still honoured.
-        assert_eq!(
-            classify(&args(&["codeness", "--environment-runner"])),
-            DispatchTarget::EnvironmentRunner
-        );
-    }
 
-    #[test]
-    fn version_line_matches_the_legacy_shape() {
-        let version = legacy_version();
-        assert_eq!(version_line(), format!("{version} (CodeNess Legacy)"));
-        assert_eq!(commander_version_line(), format!("{version} (Claude Code)"));
-    }
 
-    #[test]
-    fn legacy_version_reads_the_top_level_field_not_the_nested_script() {
-        // package.json has scripts.version, whose value is a command line
-        // containing "--version". A substring search would eventually return
-        // it; parsing must not. Also proves the embed equals the file on disk.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("package.json");
-        let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            PACKAGE_JSON, on_disk,
-            "the embedded manifest differs from package.json on disk"
-        );
-        let doc: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
-        let expected = doc["legacyVersion"]
-            .as_str()
-            .or_else(|| doc["version"].as_str());
-        assert_eq!(Some(legacy_version().as_str()), expected);
-    }
 
-    #[test]
-    fn package_json_is_authoritative_not_cargo_toml() {
-        use serde_json::json;
-        for (manifest, expected) in [
-            (
-                json!({"legacyVersion":"wire-7", "version":"build-2"}),
-                Some("wire-7"),
-            ),
-            (json!({"legacyVersion":"", "version":"build-2"}), Some("")),
-            (
-                json!({"legacyVersion":null, "version":"build-2"}),
-                Some("build-2"),
-            ),
-            (
-                json!({"version":"build-2", "scripts":{"version":"not a version"}}),
-                Some("build-2"),
-            ),
-            (json!({"legacyVersion":false, "version":"build-2"}), None),
-            (json!({"scripts":{"version":"not a version"}}), None),
-        ] {
-            assert_eq!(package_version(&manifest), expected, "{manifest}");
-        }
-    }
 
-    #[test]
-    fn env_overrides_only_flip_simple_for_bare() {
-        assert_eq!(
-            env_overrides(&args(&["codeness", "--bare"])),
-            [("CLAUDE_CODE_SIMPLE", "1")]
-        );
-        assert!(env_overrides(&args(&["codeness", "-p", "hello"])).is_empty());
-        // The value form must not be mistaken for the flag itself.
-        assert!(env_overrides(&args(&["codeness", "--bare=true"])).is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

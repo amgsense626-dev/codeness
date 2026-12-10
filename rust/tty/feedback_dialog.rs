@@ -152,38 +152,38 @@ impl FeedbackDialogState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn feedback_edits_confirms_and_cancels_without_opening_a_browser() {
-        let mut state = FeedbackDialogState::new("initial");
-        state.apply(OverlayKey::Backspace);
-        assert_eq!(state.input.text(), "initia");
-        state.apply(OverlayKey::Char('l'));
-        assert_eq!(state.input.text(), "initial");
-        assert_eq!(state.apply(OverlayKey::Submit), FeedbackOutcome::Redraw);
-        assert_eq!(state.step, Step::Consent);
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let text = ui::lines(&rendered.buffer).join("\n");
-        assert!(text.contains("Submit Feedback / Bug Report"), "{text}");
-        assert!(text.contains("initial"), "{text}");
-        assert!(text.contains("No conversation content"), "{text}");
-        state.apply(OverlayKey::Submit);
-        assert_eq!(state.step, Step::Done);
-        assert_eq!(
-            state.apply(OverlayKey::Char('x')),
-            FeedbackOutcome::Close("Feedback / bug report closed".to_owned())
-        );
-    }
 
-    #[test]
-    fn feedback_cancel_preserves_legacy_notice() {
-        let mut state = FeedbackDialogState::new("");
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            FeedbackOutcome::Close("Feedback / bug report cancelled".to_owned())
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

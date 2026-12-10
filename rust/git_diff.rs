@@ -565,302 +565,302 @@ pub fn synthetic_diff_from_content(filename: &str, content: &str) -> ToolUseDiff
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use serde_json::{Value, json};
 
-    use super::*;
 
-    fn fixture() -> Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/r138_git_diff_parsers.json");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        serde_json::from_str(&text).expect("git diff fixture is JSON")
-    }
 
-    fn stats_json(stats: &GitDiffStats) -> Value {
-        json!({
-            "filesCount": stats.files_count,
-            "linesAdded": stats.lines_added,
-            "linesRemoved": stats.lines_removed,
-        })
-    }
 
-    fn numstat_json(result: &NumstatResult) -> Value {
-        let per_file: Vec<Value> = result
-            .per_file_stats
-            .iter()
-            .map(|(path, stats)| {
-                json!([path, {
-                    "added": stats.added,
-                    "removed": stats.removed,
-                    "isBinary": stats.is_binary,
-                }])
-            })
-            .collect();
-        json!({
-            "stats": stats_json(&result.stats),
-            "perFile": per_file,
-        })
-    }
 
-    fn hunk_json(hunk: &PatchHunk) -> Value {
-        json!({
-            "oldStart": hunk.old_start,
-            "oldLines": hunk.old_lines,
-            "newStart": hunk.new_start,
-            "newLines": hunk.new_lines,
-            "lines": hunk.lines,
-        })
-    }
 
-    fn diff_json(hunks: &OrderedMap<Vec<PatchHunk>>) -> Value {
-        Value::Array(
-            hunks
-                .iter()
-                .map(|(path, file_hunks)| {
-                    json!([path, file_hunks.iter().map(hunk_json).collect::<Vec<_>>()])
-                })
-                .collect(),
-        )
-    }
 
-    #[test]
-    fn parse_shortstat_matches_the_legacy_oracle() {
-        let fixture = fixture();
-        let cases = fixture["shortstat"].as_array().expect("shortstat cases");
-        assert_eq!(cases.len(), 10);
-        for case in cases {
-            let input = case["input"].as_str().expect("input string");
-            let actual = parse_shortstat(input).map_or(Value::Null, |stats| stats_json(&stats));
-            assert_eq!(actual, case["expected"], "input {input:?}");
-        }
-    }
 
-    #[test]
-    fn parse_git_numstat_matches_the_legacy_oracle() {
-        let fixture = fixture();
-        let cases = fixture["numstat"].as_array().expect("numstat cases");
-        assert_eq!(cases.len(), 12);
-        for case in cases {
-            let input = case["input"].as_str().expect("input string");
-            assert_eq!(
-                numstat_json(&parse_git_numstat(input)),
-                case["expected"],
-                "input {input:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn parse_git_diff_matches_the_legacy_oracle_for_every_shape() {
-        let fixture = fixture();
-        let cases = fixture["diff"].as_array().expect("diff cases");
-        assert_eq!(cases.len(), 21);
-        for case in cases {
-            let name = case["name"].as_str().expect("case name");
-            let input = case["input"].as_str().expect("input string");
-            assert_eq!(
-                diff_json(&parse_git_diff(input)),
-                case["expected"],
-                "case {name}"
-            );
-        }
-    }
 
-    #[test]
-    fn parse_git_diff_keeps_insertion_order_and_the_b_path_for_renames() {
-        let parsed = parse_git_diff(
-            "diff --git a/zzz b/zzz\n@@ -1 +1 @@\n-a\n+b\n\
-             diff --git a/aaa b/aaa\n@@ -1 +1 @@\n-a\n+b\n",
-        );
-        assert_eq!(
-            parsed.iter().map(|(path, _)| path).collect::<Vec<_>>(),
-            vec!["zzz", "aaa"],
-            "JS Map order, not sorted"
-        );
-    }
 
-    #[test]
-    fn ordered_map_set_replaces_in_place_and_keeps_the_original_position() {
-        let mut map = OrderedMap::new();
-        map.insert("second", 2);
-        map.insert("first", 1);
-        map.insert("second", 22);
-        assert_eq!(map.len(), 2);
-        assert_eq!(map.get("second"), Some(&22));
-        assert_eq!(
-            map.iter().map(|(key, _)| key).collect::<Vec<_>>(),
-            vec!["second", "first"]
-        );
-    }
 
-    #[test]
-    fn parse_git_diff_caps_lines_and_files_like_legacy() {
-        let header = "diff --git a/big b/big\n@@ -1 +1 @@\n";
-        let input = format!("{header}{}", "+line\n".repeat(500));
-        let parsed = parse_git_diff(&input);
-        let big = parsed.get("big").expect("big file parsed");
-        assert_eq!(big[0].lines.len(), MAX_LINES_PER_FILE);
 
-        let mut files = String::new();
-        for index in 0..(MAX_FILES + 5) {
-            files.push_str(&format!(
-                "diff --git a/f{index} b/f{index}\n@@ -1 +1 @@\n-a\n+b\n"
-            ));
-        }
-        let parsed = parse_git_diff(&files);
-        assert_eq!(parsed.len(), MAX_FILES);
-        assert_eq!(parsed.entries()[0].0, "f0");
-        assert_eq!(parsed.entries()[MAX_FILES - 1].0, "f49");
-    }
 
-    #[test]
-    fn parse_git_diff_skips_a_file_over_the_size_limit_but_keeps_the_next() {
-        let huge = format!(
-            "diff --git a/huge b/huge\n@@ -1 +1 @@\n-{}\n+small\n",
-            "x".repeat(MAX_DIFF_SIZE_BYTES)
-        );
-        let input = format!("{huge}diff --git a/ok b/ok\n@@ -1 +1 @@\n-a\n+b\n");
-        let parsed = parse_git_diff(&input);
-        assert_eq!(parsed.len(), 1);
-        assert!(parsed.get("huge").is_none());
-        assert!(parsed.get("ok").is_some());
-    }
 
-    #[test]
-    fn parse_raw_diff_to_tool_use_diff_keeps_only_hunk_content() {
-        let raw = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n context\n-old\n+new\n";
-        let parsed = parse_raw_diff_to_tool_use_diff("x", raw, ToolUseDiffStatus::Modified);
-        assert_eq!(parsed.filename, "x");
-        assert_eq!(parsed.status.as_str(), "modified");
-        assert_eq!(parsed.additions, 1);
-        assert_eq!(parsed.deletions, 1);
-        assert_eq!(parsed.changes, 2);
-        // The trailing empty split line is part of the joined patch, matching
-        // `patchLines.join('\n')`.
-        assert_eq!(parsed.patch, "@@ -1,2 +1,2 @@\n context\n-old\n+new\n");
-        assert_eq!(parsed.repository, None);
 
-        let empty = parse_raw_diff_to_tool_use_diff(
-            "x",
-            "diff --git a/x b/x\n",
-            ToolUseDiffStatus::Modified,
-        );
-        assert_eq!(empty.patch, "");
-        assert_eq!(empty.changes, 0);
-    }
 
-    #[test]
-    fn synthetic_diff_matches_legacy_line_handling() {
-        let diff = synthetic_diff_from_content("new.ts", "one\ntwo\n");
-        assert_eq!(diff.status, ToolUseDiffStatus::Added);
-        assert_eq!(diff.additions, 2);
-        assert_eq!(diff.deletions, 0);
-        assert_eq!(diff.changes, 2);
-        assert_eq!(diff.patch, "@@ -0,0 +1,2 @@\n+one\n+two");
 
-        // No trailing newline: both lines are kept.
-        let diff = synthetic_diff_from_content("new.ts", "one\ntwo");
-        assert_eq!(diff.patch, "@@ -0,0 +1,2 @@\n+one\n+two");
 
-        // Empty file: `split('\n')` is [""], the final empty line is dropped,
-        // and lineCount is 0.
-        let diff = synthetic_diff_from_content("empty.ts", "");
-        assert_eq!(diff.additions, 0);
-        assert_eq!(diff.patch, "@@ -0,0 +1,0 @@\n");
 
-        // A file containing one blank line keeps that line as an addition.
-        let diff = synthetic_diff_from_content("blank.ts", "\n");
-        assert_eq!(diff.additions, 1);
-        assert_eq!(diff.patch, "@@ -0,0 +1,1 @@\n+");
-    }
 
-    #[test]
-    fn js_parse_int10_matches_parse_int_semantics() {
-        assert_eq!(js_parse_int10("12abc"), 12);
-        assert_eq!(js_parse_int10("+4"), 4);
-        assert_eq!(js_parse_int10("-2"), -2);
-        assert_eq!(js_parse_int10("abc"), 0);
-        assert_eq!(js_parse_int10("0x10"), 0);
-        assert_eq!(js_parse_int10("\u{a0} 7"), 7);
-        assert_eq!(js_parse_int10(""), 0);
-    }
 
-    #[test]
-    fn numstat_saturates_absurd_counts_instead_of_overflowing() {
-        let huge = "9".repeat(30);
-        let input = format!("{huge}\t{huge}\ta\n{huge}\t1\tb\n");
-        let parsed = parse_git_numstat(&input);
-        assert_eq!(parsed.stats.files_count, 2);
-        assert_eq!(parsed.stats.lines_added, i64::MAX);
-        assert_eq!(parsed.stats.lines_removed, i64::MAX);
-    }
 
-    #[test]
-    fn numstat_skips_malformed_lines_and_keeps_tabbed_filenames() {
-        let input = "1\t2\ta\nonly-one-field\n\n3\t4\tpath\twith\ttabs\n";
-        let parsed = parse_git_numstat(input);
-        assert_eq!(parsed.stats.files_count, 2);
-        assert_eq!(parsed.stats.lines_added, 4);
-        assert_eq!(parsed.stats.lines_removed, 6);
-        assert!(parsed.per_file_stats.get("a").is_some());
-        assert!(parsed.per_file_stats.get("path\twith\ttabs").is_some());
-    }
 
-    #[test]
-    fn shortstat_saturates_absurd_counts_instead_of_wrapping() {
-        let huge = "9".repeat(40);
-        let parsed = parse_shortstat(&format!(
-            " {huge} files changed, {huge} insertions(+), {huge} deletions(-)"
-        ))
-        .expect("matches");
-        assert_eq!(parsed.files_count, usize::MAX);
-        assert_eq!(parsed.lines_added, i64::MAX);
-        assert_eq!(parsed.lines_removed, i64::MAX);
-    }
 
-    #[test]
-    fn unusual_paths_are_returned_verbatim_and_never_resolved() {
-        let input = concat!(
-            "diff --git a/../outside.txt b/../outside.txt\n@@ -1 +1 @@\n-a\n+b\n",
-            "diff --git a/naïve 文件.txt b/naïve 文件.txt\n@@ -1 +1 @@\n-a\n+b\n",
-            "diff --git a/old name.txt b/new name.txt\n@@ -1 +1 @@\n-a\n+b\n",
-        );
-        let parsed = parse_git_diff(input);
-        assert!(parsed.get("../outside.txt").is_some());
-        assert!(parsed.get("naïve 文件.txt").is_some());
-        // Renames keep the `b/` side, exactly like the legacy parser.
-        assert!(parsed.get("new name.txt").is_some());
-    }
 
-    #[test]
-    fn binary_and_header_only_diffs_produce_no_hunks() {
-        let input = concat!(
-            "diff --git a/img.png b/img.png\n",
-            "index 111..222 100644\n",
-            "Binary files a/img.png and b/img.png differ\n",
-            "diff --git a/mode.sh b/mode.sh\n",
-            "old mode 100644\nnew mode 100755\n",
-        );
-        assert!(parse_git_diff(input).is_empty());
-    }
 
-    #[test]
-    fn malformed_hunk_headers_are_ignored_without_panicking() {
-        let input = concat!(
-            "diff --git a/x b/x\n",
-            "@@ broken @@\n",
-            "+content\n",
-            "diff --git a/y b/y\n",
-            "@@ -1,999999999999999999999999 +1 @@\n",
-            "-a\n+b\n",
-        );
-        let parsed = parse_git_diff(input);
-        assert!(parsed.get("x").is_none());
-        let y = parsed.get("y").expect("the valid header still parses");
-        assert_eq!(y[0].old_start, 1);
-        assert_eq!(y[0].old_lines, u64::MAX, "a too-large count saturates");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

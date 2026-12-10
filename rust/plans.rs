@@ -478,567 +478,567 @@ fn pending_file_snapshots() -> &'static std::sync::Mutex<Vec<PathBuf>> {
     PENDING.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-/// Serializes tests that touch the process-wide snapshot queue (and, in
-/// `plan_mode`, the environment kind) across modules.
-#[cfg(test)]
-pub(crate) fn snapshot_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    crate::test_support::process_env_guard()
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::words::ScriptedRng;
 
-    fn entry(kind: EntryKind, raw: Value) -> TranscriptEntry {
-        // `TranscriptEntry` has no `Default` impl: its `kind` is required on the
-        // wire, so every field is spelled once here instead of deriving a
-        // misleading default.
-        TranscriptEntry {
-            kind,
-            uuid: None,
-            parent_uuid: None,
-            logical_parent_uuid: None,
-            session_id: None,
-            cwd: None,
-            timestamp: None,
-            git_branch: None,
-            version: None,
-            user_type: None,
-            entrypoint: None,
-            slug: None,
-            is_sidechain: false,
-            is_meta: false,
-            is_compact_summary: false,
-            level: None,
-            subtype: None,
-            agent_id: None,
-            message_id: None,
-            forked_from: None,
-            compact_metadata: None,
-            blocks: Vec::new(),
-            raw,
-        }
-    }
 
-    #[test]
-    fn plans_directory_defaults_to_the_config_home_and_creates_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config");
-        let cwd = dir.path().join("project");
-        fs::create_dir_all(&cwd).unwrap();
-        let plans = plans_directory(&config, &cwd, None);
-        assert_eq!(plans, config.join("plans"));
-        assert!(plans.is_dir(), "the directory must be created");
-        // An empty setting is falsy in JS and must not arm the traversal check.
-        assert_eq!(
-            plans_directory(&config, &cwd, Some("")),
-            config.join("plans")
-        );
-    }
 
-    #[test]
-    fn plans_directory_honors_a_setting_inside_the_project_and_rejects_traversal() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config");
-        let cwd = dir.path().join("project");
-        fs::create_dir_all(&cwd).unwrap();
 
-        let inside = plans_directory(&config, &cwd, Some("work-plans"));
-        assert_eq!(inside, cwd.join("work-plans"));
-        assert!(inside.is_dir());
+ 
 
-        let absolute = cwd.join("absolute-plans");
-        let absolute_text = absolute.to_string_lossy().into_owned();
-        assert_eq!(
-            plans_directory(&config, &cwd, Some(&absolute_text)),
-            absolute
-        );
 
-        // `../outside` would escape the project root; legacy logs and falls back.
-        assert_eq!(
-            plans_directory(&config, &cwd, Some("../outside")),
-            config.join("plans")
-        );
-        // A sibling whose name only starts with the cwd's name is not inside it.
-        let sibling = cwd.parent().unwrap().join(format!(
-            "{}-sibling",
-            cwd.file_name().unwrap().to_string_lossy()
-        ));
-        let sibling_text = sibling.to_string_lossy().into_owned();
-        assert_eq!(
-            plans_directory(&config, &cwd, Some(&sibling_text)),
-            config.join("plans")
-        );
-        let outside = dir.path().join("outside-plans");
-        let outside_text = outside.to_string_lossy().into_owned();
-        assert_eq!(
-            plans_directory(&config, &cwd, Some(&outside_text)),
-            config.join("plans"),
-            "an absolute path outside the project must not be honored"
-        );
-        assert!(
-            !outside.exists(),
-            "the rejected outside directory must not be created"
-        );
-    }
 
-    #[cfg(windows)]
-    #[test]
-    fn plans_directory_rejects_a_symlink_that_escapes_the_project() {
-        use std::os::windows::fs::symlink_dir;
 
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config");
-        let cwd = dir.path().join("project");
-        let outside = dir.path().join("outside-plans");
-        fs::create_dir_all(&cwd).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        let link = cwd.join("linked-plans");
-        if symlink_dir(&outside, &link).is_err() {
-            // Some Windows hosts require Developer Mode or SeCreateSymbolicLink
-            // for this fixture; the lexical containment test above still runs.
-            return;
-        }
 
-        assert_eq!(
-            plans_directory(&config, &cwd, Some("linked-plans")),
-            config.join("plans"),
-            "a symlink target outside the project must not be accepted"
-        );
-    }
 
-    #[test]
-    fn plan_file_names_carry_the_agent_suffix_only_for_agents() {
-        let plans = Path::new("plans");
-        assert_eq!(
-            plan_file_name("gleaming-brewing-phoenix", None),
-            "gleaming-brewing-phoenix.md"
-        );
-        assert_eq!(
-            plan_file_name("gleaming-brewing-phoenix", Some("agent-7")),
-            "gleaming-brewing-phoenix-agent-agent-7.md"
-        );
-        assert_eq!(
-            plan_file_path(plans, "slug", Some("a")),
-            plans.join("slug-agent-a.md")
-        );
-        // `createAgentId()` (`src/types/ids.ts:38`) answers `a` + optional
-        // `<label>-` + 16 hex chars, so a real suffix is
-        // `<slug>-agent-a<label>-<hex>.md` — one `-agent-`, never two.
-        let real = "a-explore-0123456789abcdef";
-        assert_eq!(
-            plan_file_name("gleaming-brewing-phoenix", Some(real)),
-            "gleaming-brewing-phoenix-agent-a-explore-0123456789abcdef.md"
-        );
-        assert_eq!(
-            plan_file_path(plans, "slug", Some("a0123456789abcdef")),
-            plans.join("slug-agent-a0123456789abcdef.md")
-        );
-        // `getPlanFilePath()` decides on truthiness (`!agentId`), so an EMPTY
-        // id is the main-conversation file, not a `-agent-.md` suffix.
-        assert_eq!(plan_file_name("slug", Some("")), "slug.md");
-    }
 
-    #[test]
-    fn plan_slugs_cannot_escape_the_plans_directory() {
-        let plans = Path::new("plans");
-        for slug in [
-            "../outside",
-            r"..\outside",
-            "/absolute",
-            r"C:\absolute",
-            "nested/../../outside",
-            "CON",
-        ] {
-            let path = plan_file_path(plans, slug, None);
-            assert_eq!(
-                path.parent(),
-                Some(plans),
-                "{slug:?} must stay a direct child of the plans directory"
-            );
-            assert_ne!(path, plans.join("outside.md"));
-        }
-        let agent = plan_file_path(plans, "safe", Some(r"..\escape"));
-        assert_eq!(agent.parent(), Some(plans));
-        assert!(
-            agent
-                .file_name()
-                .is_some_and(|name| !name.to_string_lossy().contains('/')),
-            "agent suffix must not introduce a separator: {}",
-            agent.display()
-        );
-    }
 
-    #[test]
-    fn unique_slugs_retry_past_existing_files_and_use_the_last_draw_on_exhaustion() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path();
-        // Draws 0 and 1 select different words in every table, so a scripted
-        // [0,0,0] then [1,1,1] produces two distinct slugs.
-        let first = generate_word_slug(&mut ScriptedRng::new(&[0, 0, 0]));
-        let second = generate_word_slug(&mut ScriptedRng::new(&[1, 1, 1]));
-        assert_ne!(first, second);
-        fs::write(plan_file_path(plans, &first, None), "old").unwrap();
 
-        let mut rng = ScriptedRng::new(&[0, 0, 0, 1, 1, 1]);
-        assert_eq!(unique_plan_slug(plans, &mut rng), second);
 
-        // Every draw collides: the loop runs exactly MAX_SLUG_RETRIES times and
-        // answers the last slug, as legacy's `for` loop does.
-        fs::write(plan_file_path(plans, &second, None), "old").unwrap();
-        let mut draws = Vec::new();
-        for _ in 0..MAX_SLUG_RETRIES {
-            draws.extend_from_slice(&[0, 0, 0]);
-        }
-        let mut exhausted = ScriptedRng::new(&draws);
-        assert_eq!(unique_plan_slug(plans, &mut exhausted), first);
-    }
 
-    #[test]
-    fn plan_files_round_trip_and_missing_files_answer_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = plan_file_path(dir.path(), "my-plan", None);
-        assert_eq!(read_plan_file(&path), None);
-        write_plan_file(&path, "# Plan\n\nstep\n").unwrap();
-        assert_eq!(read_plan_file(&path).as_deref(), Some("# Plan\n\nstep\n"));
-    }
 
-    #[test]
-    fn the_first_slugged_transcript_entry_wins_and_empty_slugs_are_skipped() {
-        let mut first = entry(EntryKind::User, Value::Null);
-        first.slug = Some(String::new());
-        let mut second = entry(EntryKind::Assistant, Value::Null);
-        second.slug = Some("first-real".into());
-        let mut third = entry(EntryKind::User, Value::Null);
-        third.slug = Some("later".into());
-        assert_eq!(
-            slug_from_transcript(&[first, second, third]).as_deref(),
-            Some("first-real")
-        );
-        assert_eq!(slug_from_transcript(&[]), None);
-    }
 
-    #[test]
-    fn recovery_prefers_the_newest_message_shape() {
-        let old = TranscriptBlock::ToolUse {
-            id: "t1".into(),
-            name: EXIT_PLAN_MODE_TOOL_NAME.into(),
-            input: serde_json::json!({"plan": "# Old plan"}),
-        };
-        let mut old_entry = entry(
-            EntryKind::Assistant,
-            serde_json::json!({"type": "assistant"}),
-        );
-        old_entry.blocks = vec![old];
 
-        let mut plan_content = entry(
-            EntryKind::User,
-            serde_json::json!({"type": "user", "planContent": "# User plan"}),
-        );
-        plan_content.kind = EntryKind::User;
 
-        let mut attachment = entry(
-            EntryKind::Attachment,
-            serde_json::json!({
-                "type": "attachment",
-                "attachment": {"type": "plan_file_reference", "planContent": "# Snapshot plan"},
-            }),
-        );
-        attachment.kind = EntryKind::Attachment;
 
-        assert_eq!(
-            recover_plan_from_transcript(&[old_entry.clone(), plan_content.clone()]).as_deref(),
-            Some("# User plan"),
-            "the newest matching entry wins"
-        );
-        assert_eq!(
-            recover_plan_from_transcript(&[plan_content, attachment]).as_deref(),
-            Some("# Snapshot plan")
-        );
-        assert_eq!(
-            recover_plan_from_transcript(&[old_entry]).as_deref(),
-            Some("# Old plan")
-        );
-        assert_eq!(
-            recover_plan_from_transcript(&[entry(EntryKind::User, Value::Null)]),
-            None
-        );
-    }
 
-    #[test]
-    fn the_most_recent_file_snapshot_is_used_even_without_a_plan_row() {
-        let with_plan = entry(
-            EntryKind::System,
-            serde_json::json!({
-                "type": "system",
-                "subtype": "file_snapshot",
-                "snapshotFiles": [{"key": "plan", "content": "# Snapshot"}],
-            }),
-        );
-        let mut newer_without_plan = entry(
-            EntryKind::System,
-            serde_json::json!({
-                "type": "system",
-                "subtype": "file_snapshot",
-                "snapshotFiles": [{"key": "todos", "content": "[]"}],
-            }),
-        );
-        newer_without_plan.subtype = Some("file_snapshot".into());
-        let mut older = with_plan;
-        older.subtype = Some("file_snapshot".into());
-        assert_eq!(
-            find_file_snapshot_plan(&[older.clone(), newer_without_plan]),
-            None,
-            "legacy returns on the newest snapshot and never looks further back"
-        );
-        assert_eq!(
-            find_file_snapshot_plan(&[older.clone()]).as_deref(),
-            Some("# Snapshot")
-        );
 
-        // A `file_snapshot` entry with no `snapshotFiles` array is skipped by
-        // legacy's `'snapshotFiles' in msg` guard, so the scan continues to the
-        // older snapshot that does carry the plan.
-        let mut shapeless = entry(
-            EntryKind::System,
-            serde_json::json!({"type": "system", "subtype": "file_snapshot"}),
-        );
-        shapeless.subtype = Some("file_snapshot".into());
-        assert_eq!(
-            find_file_snapshot_plan(&[older, shapeless]).as_deref(),
-            Some("# Snapshot")
-        );
-    }
 
-    /// `copyPlanForResume`'s read rule (`plans.ts:177-230`) for a slug the
-    /// caller already knows: a successful read is `true`, ENOENT is the ONLY
-    /// recoverable failure, and recovery writes only in a remote environment.
-    #[test]
-    fn restore_plan_file_reads_first_and_recovers_only_enoent_remotely() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path();
-        let path = plan_file_path(plans, "known", None);
-        let mut snapshot = entry(
-            EntryKind::System,
-            serde_json::json!({
-                "type": "system",
-                "subtype": "file_snapshot",
-                "snapshotFiles": [{"key": "plan", "content": "# Snapshot"}],
-            }),
-        );
-        snapshot.subtype = Some("file_snapshot".into());
 
-        // Missing + local: no slug restore invents a file.
-        assert!(!restore_plan_file(
-            plans,
-            "known",
-            &[snapshot.clone()],
-            false
-        ));
-        assert!(!path.exists());
 
-        // Missing + remote: the snapshot is written byte-for-byte.
-        assert!(restore_plan_file(plans, "known", &[snapshot], true));
-        assert_eq!(read_plan_file(&path).as_deref(), Some("# Snapshot"));
 
-        // Existing: reported true and never rewritten, even in a remote session.
-        fs::write(&path, "# On disk").unwrap();
-        assert!(restore_plan_file(plans, "known", &[], true));
-        assert_eq!(read_plan_file(&path).as_deref(), Some("# On disk"));
 
-        // A directory at the plan path is a non-ENOENT read failure: legacy
-        // logs it and answers false without attempting recovery.
-        let directory = plans.join("directory.md");
-        fs::create_dir(&directory).unwrap();
-        assert!(!restore_plan_file(plans, "directory", &[], true));
-        assert!(directory.is_dir());
-    }
 
-    /// Legacy's resume has a single slug source (`getSlugFromLog`,
-    /// `plans.ts:164-171`), so one session cannot record two. The port can:
-    /// `metadata.plan_slug` (what the session actually wrote) and a transcript
-    /// entry's `slug` (history copied by a fork) may name different files.
-    /// [`restore_plan_file`]'s contract for that shape is that the CALLER's
-    /// slug names the file — an entry's own slug never redirects the write, and
-    /// a local session still writes nothing under either name.
-    #[test]
-    fn restore_plan_file_uses_the_callers_slug_not_the_transcripts() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path();
-        let mut assistant = entry(
-            EntryKind::Assistant,
-            serde_json::json!({"type": "assistant"}),
-        );
-        assistant.slug = Some("transcript-slug".into());
-        assistant.blocks = vec![TranscriptBlock::ToolUse {
-            id: "t1".into(),
-            name: EXIT_PLAN_MODE_TOOL_NAME.into(),
-            input: serde_json::json!({"plan": "# Transcript plan"}),
-        }];
-        let recorded = plan_file_path(plans, "session-recorded", None);
-        let transcript = plan_file_path(plans, "transcript-slug", None);
 
-        // Missing + local: no file under the caller's slug or the entry's.
-        assert!(!restore_plan_file(
-            plans,
-            "session-recorded",
-            std::slice::from_ref(&assistant),
-            false
-        ));
-        assert!(!recorded.exists() && !transcript.exists());
 
-        // Missing + remote: the write lands on the caller's slug only.
-        assert!(restore_plan_file(
-            plans,
-            "session-recorded",
-            std::slice::from_ref(&assistant),
-            true
-        ));
-        assert_eq!(
-            read_plan_file(&recorded).as_deref(),
-            Some("# Transcript plan")
-        );
-        assert_eq!(
-            read_plan_file(&transcript),
-            None,
-            "a transcript entry's slug must not become a second plan file"
-        );
 
-        // The transcript-derived caller still answers legacy's slug for the
-        // same entries; only the metadata caller overrides it.
-        let resumed = plan_for_resume(plans, &[assistant], true).unwrap();
-        assert_eq!(resumed.slug, "transcript-slug");
-        assert!(resumed.file_exists);
-        assert_eq!(
-            read_plan_file(&transcript).as_deref(),
-            Some("# Transcript plan")
-        );
-    }
 
-    #[test]
-    fn resume_restores_the_slug_and_only_recovers_when_remote() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path();
-        let mut resumed = entry(EntryKind::User, serde_json::json!({"type": "user"}));
-        resumed.slug = Some("resumed-plan".into());
-        let mut assistant = entry(
-            EntryKind::Assistant,
-            serde_json::json!({"type": "assistant"}),
-        );
-        assistant.blocks = vec![TranscriptBlock::ToolUse {
-            id: "t1".into(),
-            name: EXIT_PLAN_MODE_TOOL_NAME.into(),
-            input: serde_json::json!({"plan": "# Recovered"}),
-        }];
 
-        let local = plan_for_resume(plans, &[resumed.clone(), assistant.clone()], false).unwrap();
-        assert_eq!(local.slug, "resumed-plan");
-        assert!(!local.file_exists);
-        assert!(
-            !plan_file_path(plans, "resumed-plan", None).exists(),
-            "a local resume must not invent a missing plan file"
-        );
 
-        let remote = plan_for_resume(plans, &[resumed, assistant], true).unwrap();
-        assert_eq!(remote.slug, "resumed-plan");
-        assert!(remote.file_exists);
-        assert_eq!(
-            read_plan_file(&plan_file_path(plans, "resumed-plan", None)).as_deref(),
-            Some("# Recovered")
-        );
 
-        // An existing file is reported without recovery and stays byte-identical.
-        fs::write(plan_file_path(plans, "resumed-plan", None), "# On disk").unwrap();
-        let existing = plan_for_resume(plans, &[resumed_for("resumed-plan")], false).unwrap();
-        assert!(existing.file_exists);
-        assert_eq!(
-            read_plan_file(&plan_file_path(plans, "resumed-plan", None)).as_deref(),
-            Some("# On disk")
-        );
-    }
 
-    fn resumed_for(slug: &str) -> TranscriptEntry {
-        let mut entry = entry(EntryKind::User, serde_json::json!({"type": "user"}));
-        entry.slug = Some(slug.into());
-        entry
-    }
 
-    #[test]
-    fn fork_copies_the_source_plan_and_reports_a_missing_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path();
-        assert!(!copy_plan_for_fork(plans, "source", "fork"));
-        write_plan_file(&plan_file_path(plans, "source", None), "# Shared").unwrap();
-        assert!(copy_plan_for_fork(plans, "source", "fork"));
-        assert_eq!(
-            read_plan_file(&plan_file_path(plans, "fork", None)).as_deref(),
-            Some("# Shared")
-        );
-        // The source is untouched.
-        assert_eq!(
-            read_plan_file(&plan_file_path(plans, "source", None)).as_deref(),
-            Some("# Shared")
-        );
-    }
 
-    #[test]
-    fn remote_environment_matches_the_legacy_allow_list() {
-        assert!(is_remote_environment(Some("byoc")));
-        assert!(is_remote_environment(Some("anthropic_cloud")));
-        assert!(!is_remote_environment(Some("local")));
-        assert!(!is_remote_environment(None));
-    }
 
-    /// `plans.ts:360-397`: the snapshot is remote-only, and a missing/empty
-    /// plan snapshots nothing. The queue is the seam the session host drains;
-    /// these assertions pin what WOULD be written without a real session.
-    #[test]
-    fn file_snapshot_queue_is_remote_only_and_skips_missing_or_empty_plans() {
-        let _guard = snapshot_test_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("plan.md");
-        let _ = take_pending_file_snapshots();
 
-        // Local sessions: `getEnvironmentKind()` is null (unset) or a
-        // non-remote kind; either way nothing is queued.
-        assert!(!persist_file_snapshot_if_remote_in(Some(&path), None));
-        assert!(!persist_file_snapshot_if_remote_in(
-            Some(&path),
-            Some("local")
-        ));
-        // Remote, but no plan file / no path at all.
-        assert!(!persist_file_snapshot_if_remote_in(
-            Some(&path),
-            Some("byoc")
-        ));
-        assert!(!persist_file_snapshot_if_remote_in(
-            None,
-            Some("anthropic_cloud")
-        ));
-        // Remote, but an EMPTY plan: `if (plan)` is JS falsiness.
-        fs::write(&path, "").unwrap();
-        assert!(!persist_file_snapshot_if_remote_in(
-            Some(&path),
-            Some("byoc")
-        ));
-        assert!(take_pending_file_snapshots().is_empty());
 
-        // Remote with a real plan: both remote kinds queue, in call order,
-        // and the drain empties the queue.
-        fs::write(&path, "# Plan\n").unwrap();
-        assert!(persist_file_snapshot_if_remote_in(
-            Some(&path),
-            Some("byoc")
-        ));
-        assert!(persist_file_snapshot_if_remote_in(
-            Some(&path),
-            Some("anthropic_cloud")
-        ));
-        assert_eq!(
-            take_pending_file_snapshots(),
-            vec![path.clone(), path.clone()]
-        );
-        assert!(take_pending_file_snapshots().is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

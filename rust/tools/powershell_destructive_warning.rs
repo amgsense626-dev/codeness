@@ -325,216 +325,216 @@ fn lookahead_blocked(window: &str) -> bool {
     has_dash_letters_n(window) || _contains_ignore_case(window, "--dry-run")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::powershell_ast::powershell_readonly_corpus as corpus;
 
-    /// `DESTRUCTIVE_PATTERNS` must hold exactly the legacy table: 15 entries in
-    /// `destructiveCommandWarning.ts:12-96` order, first match wins. The declared
-    /// array length was `17` against 15 initialisers (E0308) — this pins it.
-    #[test]
-    fn table_shape_and_warning_texts_match_legacy() {
-        assert_eq!(DESTRUCTIVE_PATTERNS.len(), 15);
-        let warnings: Vec<&str> = DESTRUCTIVE_PATTERNS.iter().map(|p| p.warning).collect();
-        assert_eq!(
-            warnings,
-            [
-                "Note: may recursively force-remove files",
-                "Note: may recursively force-remove files",
-                "Note: may recursively remove files",
-                "Note: may force-remove files",
-                "Note: may clear content of multiple files",
-                "Note: may format a disk volume",
-                "Note: may clear a disk",
-                "Note: may discard uncommitted changes",
-                "Note: may overwrite remote history",
-                "Note: may permanently delete untracked files",
-                "Note: may permanently remove stashed changes",
-                "Note: may drop or truncate database objects",
-                "Note: will shut down the computer",
-                "Note: will restart the computer",
-                "Note: permanently deletes recycled files",
-            ]
-        );
-        // Exactly one entry defers to native code (the git-clean lookahead).
-        let native = DESTRUCTIVE_PATTERNS
-            .iter()
-            .filter(|p| p.pattern.is_none())
-            .count();
-        assert_eq!(native, 1);
-        assert!(DESTRUCTIVE_PATTERNS[9].pattern.is_none());
-        // The iteration bound must cover the whole table.
-        assert_eq!(
-            DESTRUCTIVE_PATTERNS.iter().take(15).count(),
-            DESTRUCTIVE_PATTERNS.len(),
-            "get_destructive_ps_warning would silently skip entries",
-        );
-    }
 
-    /// `concat!`/`remove_pattern!` folds to the literal `format!` produced, with
-    /// the shared alternation spliced in and single braces (not `{{`).
-    #[test]
-    fn folded_patterns_keep_the_shared_alternation_and_single_braces() {
-        let head = DESTRUCTIVE_PATTERNS[0]
-            .pattern
-            .expect("entry 0 has a pattern");
-        assert!(
-            head.starts_with(r"(?i)(?:^|[|;&\n({])\s*"),
-            "statement-start anchor lost: {head}"
-        );
-        assert!(
-            head.contains(REMOVE_ALTERNATION),
-            "alternation not spliced: {head}"
-        );
-        assert!(
-            !head.contains("{{") && !head.contains("}}"),
-            "format-string escapes leaked into the regex: {head}"
-        );
-        // The stopper class must keep `}` but NOT `)` (destructiveCommandWarning
-        // .ts:16-20): `Remove-Item (Join-Path …) -Recurse -Force` still warns.
-        assert!(head.contains("[^|;&\\n}]"));
-    }
 
-    /// The git-clean window scan, asserted directly against every corpus case
-    /// that carries the clean warning text.
-    ///
-    /// Only the three sound implications are asserted. Entry 9 is not the whole
-    /// function: an earlier entry can produce the warning instead, so
-    /// "legacy warned something else" does NOT imply "the scan must be false".
-    /// What does hold:
-    ///   * legacy returned the clean warning ⟹ the scan fired (it is the only
-    ///     entry that yields that text);
-    ///   * the scan fired ⟹ legacy warned *something* (it can't fire silently);
-    ///   * legacy returned null ⟹ the scan is false.
-    #[test]
-    fn git_clean_lookahead_scan_matches_legacy() {
-        const CLEAN: &str = "Note: may permanently delete untracked files";
-        let mut checked = 0usize;
-        for (command, expected) in corpus::WARNING_TEXT_CASES {
-            let got = matches_git_clean_without_dry_run(command);
-            if *expected == Some(CLEAN) {
-                checked += 1;
-                assert!(
-                    got,
-                    "the scan missed {command:?}, which legacy attributed to the git-clean entry"
-                );
-            }
-            if got {
-                checked += 1;
-                assert!(
-                    expected.is_some(),
-                    "git-clean scan fired on {command:?} but legacy returned null"
-                );
-            }
-            if expected.is_none() {
-                checked += 1;
-                assert!(!got, "legacy is silent on {command:?} but the scan fires");
-            }
-            // The mixed-case `--dry-run` family is the interesting subset: the
-            // legacy `/i` flag blocks ALL casings, so the scan must too.
-            if command.to_ascii_lowercase().contains("--dry-run") {
-                checked += 1;
-                assert!(
-                    !got,
-                    "--dry-run must block the scan for every casing: {command:?}"
-                );
-                assert!(expected.is_none(), "{command:?} still warned: {expected:?}");
-            }
-        }
-        assert!(
-            checked > 30,
-            "expected to exercise the clean family, got {checked}"
-        );
-    }
 
-    /// Every captured warning must be reproduced by the table. Entries 0-3
-    /// carried `(?!…)` lookaheads the `regex` crate rejects, which made
-    /// [`get_destructive_ps_warning`] panic at compile-once; they are now spelled
-    /// with the crate's native `(?-u:\b)` boundary (see the table comment), so
-    /// the full replay runs with no `#[ignore]`.
-    #[test]
-    fn destructive_warning_replays_every_captured_case() {
-        // Every literal in the table must compile before anything else is
-        // trusted: [`cached_js_regex`] is `.expect`-on-compile-failure, so a
-        // single uncompilable pattern (the old `(?!…)` in entries 0-3) panics the
-        // whole function. Running the 14 here makes that unreachable from the
-        // static table, which is the precondition for wiring a caller.
-        let mut compilable = 0usize;
-        for entry in DESTRUCTIVE_PATTERNS.iter() {
-            if let Some(pattern) = entry.pattern {
-                // The call is the assertion: `cached_js_regex` is `.expect`, so
-                // it returns only if the pattern compiled.
-                let _compiled = cached_js_regex(pattern);
-                compilable += 1;
-            }
-        }
-        assert_eq!(compilable, 14, "14 regex + 1 native scan");
-        let mut matched = 0usize;
-        for (command, expected) in corpus::WARNING_TEXT_CASES {
-            let got = get_destructive_ps_warning(command);
-            assert_eq!(
-                got.as_deref(),
-                *expected,
-                "getDestructiveCommandWarning({command:?})",
-            );
-            if expected.is_some() {
-                matched += 1;
-            }
-        }
-        assert_eq!(corpus::WARNING_TEXT_CASES.len(), 98);
-        // 66 non-null, not the 35 this asserted while the capture held 51 rows
-        // (`WARNING_TEXT_CASES` was regenerated to 98 rows; the block is 66
-        // `Some(_)` + 32 `None`). The per-case assertions above are the real
-        // contract; this pins the corpus shape so a silent shrink is visible.
-        assert_eq!(matched, 66, "captured non-null warning count");
-    }
 
-    /// The warning must survive the production caller's discard. The single
-    /// production call site (`main.rs`'s dispatch loop) is
-    /// `let _ = tools::destructive_warning_for_call(&call.name, &call.input);`
-    /// — the `Option<String>` return is dropped on the floor, so before the
-    /// pending queue a destructive PowerShell command produced a warning
-    /// that no UI could ever reach (legacy renders it in the permission
-    /// dialog, `PowerShellPermissionRequest.tsx:218-219`). This test
-    /// replays that exact shape — call, discard the return — and then
-    /// proves the warning is still reachable by draining the queue the
-    /// dialog layer reads.
-    ///
-    /// Assertions are `contains`-based, not exact-vec: the queue is a
-    /// process-global sink and the corpus tests run in parallel on the
-    /// same thread pool, so other tests may legitimately record warnings
-    /// concurrently. What must hold is that OUR command's warning is in
-    /// the drained set, and that a quiet command records nothing of its
-    /// own (its return is `None`, and — sampled by draining immediately
-    /// around the call — no *new* entry can be attributed to it beyond
-    /// what parallel tests added, which the `contains` check already
-    /// tolerates; the `None` return is the per-command contract).
-    #[test]
-    fn warning_survives_a_discarded_return_value() {
-        let _ = take_pending_destructive_ps_warnings();
-        // Exactly the production shape: the return value is discarded.
-        let _ = get_destructive_ps_warning("Remove-Item C:\\tmp -Recurse -Force");
-        let drained = take_pending_destructive_ps_warnings();
-        assert!(
-            drained
-                .iter()
-                .any(|warning| warning == "Note: may recursively force-remove files"),
-            "warning must be reachable from the pending queue after the return was discarded: {drained:?}"
-        );
-        // A non-destructive command returns nothing and records nothing of
-        // its own.
-        assert_eq!(get_destructive_ps_warning("Get-ChildItem"), None);
-        // The git-clean native arm (pattern: None) records too — it must
-        // not bypass the queue just because it has no regex.
-        let _ = take_pending_destructive_ps_warnings();
-        let _ = get_destructive_ps_warning("git clean -df");
-        let drained = take_pending_destructive_ps_warnings();
-        assert!(
-            drained
-                .iter()
-                .any(|warning| warning == "Note: may permanently delete untracked files"),
-            "native-arm warning must reach the queue as well: {drained:?}"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

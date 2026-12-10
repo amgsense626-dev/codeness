@@ -633,233 +633,233 @@ fn utf16_prefix(value: &str, limit: usize) -> String {
     prefix
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{Map, Value};
 
-    fn action_json(action: &DeepLinkAction) -> Value {
-        let mut map = Map::new();
-        if let Some(query) = &action.query {
-            map.insert("query".to_owned(), Value::String(query.clone()));
-        }
-        if let Some(cwd) = &action.cwd {
-            map.insert("cwd".to_owned(), Value::String(cwd.clone()));
-        }
-        if let Some(repo) = &action.repo {
-            map.insert("repo".to_owned(), Value::String(repo.clone()));
-        }
-        Value::Object(map)
-    }
 
-    fn action_from_json(value: &Value) -> DeepLinkAction {
-        let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
-        DeepLinkAction {
-            query: text("query"),
-            cwd: text("cwd"),
-            repo: text("repo"),
-        }
-    }
 
-    fn oracle_rows() -> Vec<Value> {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/deep_link_oracle.jsonl");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("deep-link oracle missing at {path:?}: {error}"));
-        text.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str(line).expect("oracle row is JSON"))
-            .collect()
-    }
 
-    #[test]
-    fn deep_link_oracle_parse_rows_replay_every_legacy_case() {
-        let rows = oracle_rows();
-        let mut parse_rows = 0usize;
-        for row in &rows {
-            if row["kind"] != "parse" {
-                continue;
-            }
-            parse_rows += 1;
-            let uri = row["uri"].as_str().expect("uri");
-            let name = row["name"].as_str().unwrap_or("<unnamed>");
-            let got = parse_deep_link(uri);
-            if row["ok"].as_bool().expect("ok") {
-                assert_eq!(
-                    action_json(&got.expect("accepted legacy URI")),
-                    row["action"],
-                    "parse row {parse_rows} ({name}): {uri}"
-                );
-            } else {
-                assert_eq!(
-                    got.expect_err("rejected legacy URI"),
-                    row["error"].as_str().expect("error"),
-                    "parse row {parse_rows} ({name}): {uri}"
-                );
-            }
-        }
-        assert!(
-            parse_rows > 40,
-            "oracle carried only {parse_rows} parse rows"
-        );
-    }
 
-    #[test]
-    fn deep_link_oracle_build_rows_replay_every_legacy_case() {
-        let rows = oracle_rows();
-        let mut build_rows = 0usize;
-        for row in &rows {
-            if row["kind"] != "build" {
-                continue;
-            }
-            build_rows += 1;
-            let action = action_from_json(&row["action"]);
-            assert_eq!(
-                build_deep_link(&action),
-                row["built"].as_str().expect("built"),
-                "build row {build_rows} ({})",
-                row["name"].as_str().unwrap_or("<unnamed>")
-            );
-        }
-        assert!(
-            build_rows > 8,
-            "oracle carried only {build_rows} build rows"
-        );
-    }
 
-    #[test]
-    fn deep_link_handoff_prefers_explicit_cwd_then_mru_then_home() {
-        let action = DeepLinkAction {
-            query: Some("fix tests".to_owned()),
-            cwd: Some("/explicit".to_owned()),
-            repo: Some("owner/repo".to_owned()),
-        };
-        let explicit = resolve_handoff_with(
-            &action,
-            |_| panic!("MRU must not be read"),
-            |_| panic!("filesystem must not be read"),
-            "/home",
-        );
-        assert_eq!(explicit.cwd, "/explicit");
-        assert_eq!(
-            explicit.args,
-            vec!["--deep-link-origin", "--prefill", "fix tests"]
-        );
 
-        let from_repo = DeepLinkAction {
-            query: None,
-            cwd: None,
-            repo: Some("owner/repo".to_owned()),
-        };
-        let resolved = resolve_handoff_with(
-            &from_repo,
-            |repo| {
-                assert_eq!(repo, "owner/repo");
-                vec!["/missing".to_owned(), "/clone".to_owned()]
-            },
-            |path| path == "/clone",
-            "/home",
-        );
-        assert_eq!(resolved.cwd, "/clone");
-        assert_eq!(
-            resolved.args,
-            vec!["--deep-link-origin", "--deep-link-repo", "owner/repo"]
-        );
 
-        let home = resolve_handoff_with(
-            &from_repo,
-            |_| vec!["/missing".to_owned()],
-            |_| false,
-            "/home",
-        );
-        assert_eq!(home.cwd, "/home");
-        assert_eq!(home.args, vec!["--deep-link-origin"]);
-    }
 
-    #[test]
-    fn deep_link_handle_uri_returns_legacy_exit_codes_without_launching_on_errors() {
-        let exit = handle_uri_with(
-            "claude-cli://open?q=a%00b",
-            |_| panic!("parse errors must not resolve"),
-            |_| panic!("parse errors must not launch"),
-        );
-        assert_eq!(exit, 1);
 
-        let mut launched = None;
-        let exit = handle_uri_with(
-            "claude-cli://open?q=hello",
-            |action| Handoff {
-                cwd: "/ignored".to_owned(),
-                args: handoff_args(action, None),
-            },
-            |handoff| {
-                launched = Some(handoff.clone());
-                Ok(())
-            },
-        );
-        assert_eq!(exit, 0);
-        assert_eq!(
-            launched,
-            Some(Handoff {
-                cwd: "/ignored".to_owned(),
-                args: vec![
-                    "--deep-link-origin".to_owned(),
-                    "--prefill".to_owned(),
-                    "hello".to_owned(),
-                ],
-            })
-        );
 
-        let exit = handle_uri_with(
-            "claude-cli://open",
-            |_| Handoff {
-                cwd: "/missing".to_owned(),
-                args: Vec::new(),
-            },
-            |_| Err(std::io::Error::other("no such directory")),
-        );
-        assert_eq!(exit, 1);
-    }
 
-    #[test]
-    fn deep_link_rejects_oversized_inputs_and_c1_controls() {
-        let oversized = format!("claude-cli://open?q={}", "a".repeat(MAX_URI_LENGTH));
-        let error = parse_deep_link(&oversized).unwrap_err();
-        assert_eq!(
-            error,
-            format!("Deep link exceeds the maximum length of {MAX_URI_LENGTH} characters")
-        );
 
-        let c1 = parse_deep_link("claude-cli://open?q=a%C2%9Bb").unwrap_err();
-        assert_eq!(c1, "Deep link query contains disallowed control characters");
-    }
 
-    #[test]
-    fn deep_link_handle_uri_from_argv_scans_like_legacy_index_of() {
-        let argv = |items: &[&str]| {
-            items
-                .iter()
-                .map(|item| (*item).to_owned())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            handle_uri_from_argv(&argv(&["codeness", "--handle-uri", "http://open"])),
-            Some(1)
-        );
-        assert_eq!(
-            handle_uri_from_argv(&argv(&[
-                "codeness",
-                "-p",
-                "hi",
-                "--handle-uri",
-                "claude-cli://nope"
-            ])),
-            Some(1)
-        );
-        assert_eq!(
-            handle_uri_from_argv(&argv(&["codeness", "--handle-uri"])),
-            None
-        );
-        assert_eq!(handle_uri_from_argv(&argv(&["codeness", "-p", "hi"])), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

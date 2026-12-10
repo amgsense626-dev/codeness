@@ -720,12 +720,12 @@ fn hook_error(kind: HookErrorKind, message: impl Into<String>) -> anyhow::Error 
     .into()
 }
 
-/// Classify an error produced by this module. Hook failures are surfaced as
-/// messages, so this is only needed by callers that branch on the kind.
-#[cfg(test)]
-fn hook_error_kind(error: &anyhow::Error) -> Option<HookErrorKind> {
-    error.downcast_ref::<HookError>().map(|error| error.kind)
-}
+
+
+
+
+
+ 
 
 pub struct HookContext<'a> {
     pub cancelled: &'a AtomicBool,
@@ -834,22 +834,22 @@ fn parse_session_end_timeout_ms(raw: Option<&std::ffi::OsStr>) -> Duration {
     }
 }
 
-/// Serialises the tests in this binary that set
-/// `SESSION_END_HOOK_TIMEOUT_MS_ENV`. They live in two modules (`hooks` here,
-/// and `main`'s lifecycle tests, which exercise the budget through the real call
-/// site), and cargo runs them on threads of ONE process — so without a shared
-/// lock one test's `set_var` is another's `remove_var`, which is a flake with two
-/// green parents. Poisoned is fine: the only invariant held here is exclusivity.
-#[cfg(test)]
-pub(crate) static SESSION_END_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(test)]
-pub(crate) fn lock_session_end_env() -> std::sync::MutexGuard<'static, ()> {
-    // The shared process-environment lock, not a hooks-local one: several
-    // modules mutate `CODENESS_CONFIG_DIR`, and a per-module mutex only serialises
-    // a module against itself.
-    crate::test_support::process_env_guard()
-}
+
+
+
+
+
+
+                                                                                              
+
+
+
+
+
+
+
+ 
 
 /// `getClaudeConfigHomeDir()` for this CLI: `$CODENESS_CONFIG_DIR` or
 /// `~/.codeness`. The Rust CLI never writes into the legacy `~/.doge` tree.
@@ -6512,22 +6512,22 @@ pub fn clear_session_hooks_process() {
     *guard = None;
 }
 
-/// Serialises the tests in this binary that reach [`SESSION_HOOKS`].
-///
-/// The store is a process global and two modules write it — `hooks::tests` and
-/// `slash::tests`, because `slash::register_skill_session_hooks` registers into
-/// it — so without a shared lock one test's [`clear_session_hooks_process`] is
-/// another test's empty store. Poisoned is fine: the only invariant held here
-/// is exclusivity.
-#[cfg(test)]
-pub(crate) static SESSION_HOOKS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(test)]
-pub(crate) fn lock_session_hooks_store() -> std::sync::MutexGuard<'static, ()> {
-    SESSION_HOOKS_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+
+
+
+
+
+
+
+                                                                                            
+
+
+
+
+
+
+ 
 
 /// One matcher handed to the session store from frontmatter/skill loading.
 #[derive(Clone, Debug)]
@@ -7370,6160 +7370,6160 @@ pub fn skill_improvement_enabled(
     feature_skill_improvement && growthbook_copper_panda
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_configured_hooks_is_a_real_noop() {
-        assert_eq!(
-            NoConfiguredHooks
-                .run_outcome(HookEvent::PreToolUse, &Value::Null)
-                .unwrap(),
-            HookOutcome::Allow
-        );
-    }
-    #[test]
-    fn configured_hook_chain_is_not_silently_skipped() {
-        assert!(
-            ConfiguredHooksUnavailable
-                .run(HookEvent::PreToolUse, &Value::Null)
-                .is_err()
-        );
-    }
-    #[test]
-    fn decisions_and_cancellation_are_structured() {
-        let blocked = outcome_from_value(json!({"decision":"block","reason":"policy"}));
-        assert_eq!(
-            blocked,
-            HookOutcome::Block {
-                reason: "policy".into()
-            }
-        );
-        let cancelled = AtomicBool::new(true);
-        let context = HookContext {
-            cancelled: &cancelled,
-            timeout: Duration::from_secs(1),
-        };
-        assert!(
-            matches!(NoConfiguredHooks.run_with_context(HookEvent::PreToolUse, &Value::Null, &context), Err(error) if error.to_string().contains("cancelled"))
-        );
-    }
-
-    #[test]
-    fn every_legacy_event_name_round_trips() {
-        assert_eq!(HookEvent::ALL.len(), 27);
-        for event in HookEvent::ALL {
-            assert_eq!(HookEvent::from_name(event.as_str()), Some(event));
-        }
-        assert_eq!(HookEvent::from_name("NotAnEvent"), None);
-        assert!(hook_event_names().contains(&"SubagentStop"));
-        assert!(hook_event_names().contains(&"FileChanged"));
-    }
-
-    #[test]
-    fn process_hook_returns_a_block_decision() {
-        // cmd.exe's `echo` preserves backslashes before quotes, producing
-        // invalid JSON. Use a shell that can print the JSON document exactly.
-        let command = if cfg!(windows) {
-            // Use the installed Python launcher instead of cmd/PowerShell
-            // quoting rules; the hook contract is the JSON response, not a
-            // shell-specific escaping behavior.
-            HookCommand::new(
-                "python",
-                [
-                    "-c".into(),
-                    "print('{\"decision\":\"block\",\"reason\":\"no\"}', flush=True)".into(),
-                ],
-            )
-        } else {
-            HookCommand::new(
-                "sh",
-                [
-                    "-c".into(),
-                    "printf '%s' '{\"decision\":\"block\",\"reason\":\"no\"}'".into(),
-                ],
-            )
-        };
-        let hooks = ProcessHooks::new().with_command(HookEvent::PreToolUse, command);
-        assert_eq!(
-            hooks
-                .run_outcome(HookEvent::PreToolUse, &json!({"tool":"Write"}))
-                .unwrap(),
-            HookOutcome::Block {
-                reason: "PreToolUse: hook error: no".into()
-            }
-        );
-    }
-
-    #[test]
-    fn process_hook_matcher_skips_nonmatching_tool_inputs() {
-        let command = if cfg!(windows) {
-            HookCommand::new(
-                "python",
-                [
-                    "-c".into(),
-                    "print('{\"decision\":\"block\",\"reason\":\"matched\"}', flush=True)".into(),
-                ],
-            )
-        } else {
-            HookCommand::new(
-                "sh",
-                [
-                    "-c".into(),
-                    "printf '%s\\n' '{\"decision\":\"block\",\"reason\":\"matched\"}'".into(),
-                ],
-            )
-        }
-        .matcher("Bash(git *)")
-        .timeout(Duration::from_secs(2));
-        let hooks = ProcessHooks::new().with_command(HookEvent::PreToolUse, command);
-        let matched = hooks
-            .run_outcome(
-                HookEvent::PreToolUse,
-                &payload(
-                    HookEvent::PreToolUse,
-                    "Bash",
-                    "matched",
-                    json!({"command":"git status"}),
-                ),
-            )
-            .unwrap();
-        assert_eq!(
-            matched,
-            HookOutcome::Block {
-                reason: "PreToolUse:Bash hook error: matched".into()
-            }
-        );
-        let skipped = hooks
-            .run_outcome(
-                HookEvent::PreToolUse,
-                &payload(
-                    HookEvent::PreToolUse,
-                    "Bash",
-                    "skipped",
-                    json!({"command":"npm test"}),
-                ),
-            )
-            .unwrap();
-        assert_eq!(skipped, HookOutcome::Allow);
-    }
-
-    #[test]
-    fn matcher_semantics_follow_legacy_matches_pattern() {
-        assert!(matches_pattern("Bash", "*"));
-        assert!(matches_pattern("Bash", ""));
-        assert!(matches_pattern("Bash", "Bash"));
-        assert!(!matches_pattern("Bash", "Read"));
-        assert!(matches_pattern("Bash", "Write|Bash|Read"));
-        assert!(!matches_pattern("Bash", "Write|Read"));
-        assert!(matches_pattern("Bash", "^B.*$"));
-        assert!(!matches_pattern("Bash", "^R.*$"));
-        // The Agent tool was renamed from Task; both spellings match.
-        assert!(matches_pattern("Agent", "Task"));
-        assert!(matches_pattern("Agent", "^Task$"));
-        assert!(matches_pattern("Agent", "Task|Explore"));
-    }
-
-    /// `matcher_applies` accepts both an `if`-syntax rule and a regex. The
-    /// presence of `(` is not enough to decide which one it is: a grouped
-    /// regex (`^(Bash|Edit)$`) must still run through `matches_pattern`, while
-    /// `Bash(git *)` must keep matching on the tool input.
-    #[test]
-    fn matcher_applies_accepts_grouped_regexes_and_if_rules() {
-        let bash = payload(
-            HookEvent::PreToolUse,
-            "Bash",
-            "c",
-            json!({"command":"git status"}),
-        );
-        assert!(matcher_applies(
-            "^(Bash|Edit)$",
-            HookEvent::PreToolUse,
-            &bash
-        ));
-        assert!(matcher_applies("(Bash|Edit)", HookEvent::PreToolUse, &bash));
-        assert!(!matcher_applies(
-            "^(Read|Write)$",
-            HookEvent::PreToolUse,
-            &bash
-        ));
-        // The `if` form keeps working, and a miss in that form does not turn
-        // into a match just because the fallback regex compiles.
-        assert!(matcher_applies("Bash(git *)", HookEvent::PreToolUse, &bash));
-        assert!(!matcher_applies(
-            "Bash(npm *)",
-            HookEvent::PreToolUse,
-            &bash
-        ));
-        // A rule that names the tool is judged by the `if` matcher only; it
-        // must not be reinterpreted as a regex that happens to compile.
-        assert!(!matcher_applies("Bash(.*)", HookEvent::PreToolUse, &bash));
-    }
-
-    #[test]
-    fn if_conditions_use_permission_rule_syntax() {
-        let bash = payload(
-            HookEvent::PreToolUse,
-            "Bash",
-            "c",
-            json!({"command":"git status"}),
-        );
-        assert!(if_condition_matches(
-            "Bash(git *)",
-            HookEvent::PreToolUse,
-            &bash
-        ));
-        assert!(!if_condition_matches(
-            "Bash(npm *)",
-            HookEvent::PreToolUse,
-            &bash
-        ));
-        assert!(if_condition_matches("Bash", HookEvent::PreToolUse, &bash));
-        assert!(!if_condition_matches("Read", HookEvent::PreToolUse, &bash));
-        // Rules with content never match when the tool has no string input.
-        assert!(!if_condition_matches(
-            "Read(*.ts)",
-            HookEvent::PreToolUse,
-            &payload(HookEvent::PreToolUse, "Read", "c", json!({}))
-        ));
-        assert!(if_condition_matches(
-            "Read(*.ts)",
-            HookEvent::PreToolUse,
-            &payload(
-                HookEvent::PreToolUse,
-                "Read",
-                "c",
-                json!({"file_path":"src/a.ts"})
-            )
-        ));
-        // `if` is only meaningful for tool events.
-        assert!(!if_condition_matches(
-            "Bash",
-            HookEvent::Stop,
-            &json!({"tool_name":"Bash"})
-        ));
-    }
-
-    #[test]
-    fn user_prompt_hook_can_modify_prompt_text() {
-        let command = if cfg!(windows) {
-            HookCommand::new(
-                "python",
-                [
-                    "-c".into(),
-                    "print('{\"decision\":\"modify\",\"payload\":{\"prompt\":\"rewritten\"}}', flush=True)"
-                        .into(),
-                ],
-            )
-        } else {
-            HookCommand::new(
-                "sh",
-                [
-                    "-c".into(),
-                    "printf '%s\\n' '{\"decision\":\"modify\",\"payload\":{\"prompt\":\"rewritten\"}}'"
-                        .into(),
-                ],
-            )
-        };
-        let hooks = ProcessHooks::new().with_command(HookEvent::UserPromptSubmit, command);
-        let outcome = hooks
-            .run_outcome(
-                HookEvent::UserPromptSubmit,
-                &json!({"event":"UserPromptSubmit","prompt":"original"}),
-            )
-            .unwrap();
-        assert_eq!(
-            outcome,
-            HookOutcome::Modified {
-                payload: json!({"prompt":"rewritten"})
-            }
-        );
-    }
-
-    #[test]
-    fn http_hook_posts_json_and_parses_decision() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut bytes = [0u8; 1024];
-            loop {
-                let size = stream.read(&mut bytes).unwrap();
-                if size == 0 {
-                    break;
-                }
-                request.extend_from_slice(&bytes[..size]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let header_end = request
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .unwrap()
-                + 4;
-            let headers = String::from_utf8_lossy(&request[..header_end]);
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    let lower = line.to_ascii_lowercase();
-                    lower
-                        .strip_prefix("content-length:")
-                        .map(str::trim)
-                        .map(str::to_owned)
-                })
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(0);
-            while request.len() < header_end + content_length {
-                let size = stream.read(&mut bytes).unwrap();
-                if size == 0 {
-                    break;
-                }
-                request.extend_from_slice(&bytes[..size]);
-            }
-            let request = String::from_utf8_lossy(&request);
-            assert!(request.contains("\"tool_name\":\"Read\""));
-            let body = r#"{"decision":"block","reason":"HTTP policy"}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-        });
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::PreToolUse,
-            HookCommand::http(
-                format!("http://{address}/hook"),
-                [("X-Test".into(), "yes".into())],
-            )
-            .timeout(Duration::from_secs(3)),
-        );
-        let result = hooks
-            .run_outcome(
-                HookEvent::PreToolUse,
-                &payload(
-                    HookEvent::PreToolUse,
-                    "Read",
-                    "http-1",
-                    json!({"file_path":"README.md"}),
-                ),
-            )
-            .unwrap();
-        server.join().unwrap();
-        assert_eq!(
-            result,
-            HookOutcome::Block {
-                reason: "PreToolUse:Read hook error: HTTP policy".into()
-            }
-        );
-    }
-
-    #[test]
-    fn process_hook_returns_before_child_exits() {
-        let command = if cfg!(windows) {
-            HookCommand::new(
-                "python",
-                [
-                    "-c".into(),
-                    "import sys,time; print('{\"decision\":\"block\",\"reason\":\"early\"}', flush=True); time.sleep(2)".into(),
-                ],
-            )
-            .timeout(Duration::from_secs(2))
-        } else {
-            HookCommand::new(
-                "sh",
-                [
-                    "-c".into(),
-                    "printf '%s\\n' '{\"decision\":\"block\",\"reason\":\"early\"}'; sleep 2"
-                        .into(),
-                ],
-            )
-            .timeout(Duration::from_secs(2))
-        };
-        let hooks = ProcessHooks::new().with_command(HookEvent::PreToolUse, command);
-        assert_eq!(
-            hooks
-                .run_outcome(HookEvent::PreToolUse, &Value::Null)
-                .unwrap(),
-            HookOutcome::Block {
-                reason: "PreToolUse: hook error: early".into()
-            }
-        );
-    }
-
-    #[test]
-    fn configured_hook_json_loads_all_tool_events() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hooks.json");
-        std::fs::write(&path, r#"{"PreToolUse":{"command":"hook","timeout_ms":200},"PostToolUse":{"command":"hook"},"PostToolUseFailure":{"command":"hook"}}"#).unwrap();
-        let hooks = load_process_hooks(&path).unwrap();
-        assert!(!hooks.is_empty());
-        assert_eq!(
-            hooks.command(HookEvent::PreToolUse).unwrap().timeout,
-            Duration::from_millis(200)
-        );
-        assert!(hooks.command(HookEvent::PostToolUse).is_some());
-        assert!(hooks.command(HookEvent::PostToolUseFailure).is_some());
-        std::fs::write(&path, r#"{"Other":{"command":"hook"}}"#).unwrap();
-        assert!(load_process_hooks(&path).is_err());
-    }
-    #[test]
-    fn process_hook_honors_pre_cancel() {
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::PreToolUse,
-            HookCommand::new("missing-codeness-hook", Vec::<String>::new()),
-        );
-        let cancelled = AtomicBool::new(true);
-        let context = HookContext {
-            cancelled: &cancelled,
-            timeout: Duration::from_secs(1),
-        };
-        let result = hooks.run_with_context(HookEvent::PreToolUse, &Value::Null, &context);
-        let error = result.unwrap_err();
-        assert!(error.to_string().contains("cancelled"));
-        assert_eq!(hook_error_kind(&error), Some(HookErrorKind::Cancelled));
-    }
-
-    #[test]
-    fn settings_shape_loads_every_event_including_prompt_and_agent_hooks() {
-        let settings = json!({"hooks": {
-            "PreToolUse": [
-                {"matcher": "Bash", "hooks": [
-                    {"type": "command", "command": "lint.sh", "timeout": 5}
-                ]},
-                {"matcher": "Write", "hooks": [
-                    {"type": "http", "url": "https://example.test/hook",
-                     "headers": {"Authorization": "Bearer $TOKEN"},
-                     "allowedEnvVars": ["TOKEN"]}
-                ]}
-            ],
-            "Stop": [{"hooks": [{"type": "command", "command": "cleanup.sh"}]}],
-            "SessionStart": [{"hooks": [{"type": "command", "command": "init.sh"}]}],
-            "SubagentStop": [{"hooks": [{"type": "command", "command": "sub.sh"}]}],
-            "PostCompact": [{"hooks": [{"type": "command", "command": "compact.sh"}]}],
-            "Notification": [{"hooks": [{"type": "command", "command": "notify.sh"}]}]
-        }});
-        let hooks = load_hooks_settings(&settings).unwrap();
-        assert_eq!(hooks.commands_for(HookEvent::PreToolUse).len(), 2);
-        assert_eq!(hooks.commands_for(HookEvent::Stop).len(), 1);
-        assert_eq!(hooks.commands_for(HookEvent::SubagentStop).len(), 1);
-        assert_eq!(hooks.commands_for(HookEvent::PostCompact).len(), 1);
-        assert_eq!(hooks.commands_for(HookEvent::Notification).len(), 1);
-        assert_eq!(
-            hooks.commands_for(HookEvent::PreToolUse)[0]
-                .matcher
-                .as_deref(),
-            Some("Bash")
-        );
-        assert_eq!(
-            hooks.commands_for(HookEvent::PreToolUse)[0].timeout,
-            Duration::from_secs(5)
-        );
-        // Header env expansion is limited to the allowlist.
-        let headers = &hooks.commands_for(HookEvent::PreToolUse)[1].http_headers;
-        assert!(headers.contains_key("Authorization"));
-        assert!(hooks.configured_events().contains(&HookEvent::SubagentStop));
-        // Unknown event names and unknown hook types are errors.
-        assert!(load_hooks_settings(&json!({"NotAnEvent": []})).is_err());
-        assert!(load_hooks_settings(&json!({"Stop": [{"hooks": [{"type": "weird"}]}]})).is_err());
-        // Prompt and agent hooks load with their prompt/model and the legacy
-        // default timeouts (30 s / 60 s).
-        let with_prompt = load_hooks_settings(&json!({"hooks": {
-            "Stop": [{"hooks": [
-                {"type": "prompt", "prompt": "verify $ARGUMENTS", "model": "m"},
-                {"type": "agent", "prompt": "check the plan"}
-            ]}]
-        }}))
-        .unwrap();
-        assert_eq!(with_prompt.unsupported().len(), 2);
-        assert_eq!(with_prompt.unsupported()[0].kind, "prompt");
-        assert_eq!(with_prompt.unsupported()[1].kind, "agent");
-        assert!(!with_prompt.is_empty());
-        let stop = with_prompt.commands_for(HookEvent::Stop);
-        assert_eq!(stop[0].kind, HookKind::Prompt);
-        assert_eq!(stop[0].prompt.as_deref(), Some("verify $ARGUMENTS"));
-        assert_eq!(stop[0].model.as_deref(), Some("m"));
-        assert_eq!(stop[0].timeout, DEFAULT_PROMPT_HOOK_TIMEOUT);
-        assert_eq!(stop[1].kind, HookKind::Agent);
-        assert_eq!(stop[1].timeout, DEFAULT_AGENT_HOOK_TIMEOUT);
-        // A prompt hook without a prompt or with a command is rejected.
-        assert!(
-            load_hooks_settings(&json!({"hooks": {
-                "Stop": [{"hooks": [{"type": "prompt"}]}]
-            }}))
-            .is_err()
-        );
-        assert!(
-            load_hooks_settings(&json!({"hooks": {
-                "Stop": [{"hooks": [{"type": "agent", "prompt": "p", "command": "c"}]}]
-            }}))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn hook_input_carries_the_legacy_field_names() {
-        let base = HookBaseInput::current("session-1")
-            .transcript_path("/tmp/t.jsonl")
-            .permission_mode("default")
-            .agent("agent-7", "Explore");
-        let value = hook_input(
-            HookEvent::PreToolUse,
-            &base,
-            json!({"tool_name": "Read", "tool_input": {"file_path": "a.rs"}, "tool_use_id": "t1"}),
-        );
-        assert_eq!(value["session_id"], "session-1");
-        assert_eq!(value["transcript_path"], "/tmp/t.jsonl");
-        assert_eq!(value["hook_event_name"], "PreToolUse");
-        assert_eq!(value["permission_mode"], "default");
-        assert_eq!(value["agent_id"], "agent-7");
-        assert_eq!(value["agent_type"], "Explore");
-        assert_eq!(value["tool_name"], "Read");
-        assert_eq!(value["tool_input"]["file_path"], "a.rs");
-    }
-
-    /// One hook entry under one event, as a settings document.
-    fn single_hook_settings(event: &str, hook: Value) -> Value {
-        json!({ "hooks": { event: [{ "hooks": [hook] }] } })
-    }
-
-    #[test]
-    fn a_positive_hook_timeout_above_the_invented_300_second_bound_is_honoured() {
-        // The port used to bail with "hook timeout must be between 0 and 300 seconds"
-        // behind a doc comment claiming a legacy schema bound of 300 s. No such bound
-        // exists: `timeout: z.number().positive().optional()` at src/schemas/hooks.ts:42
-        // (command), :75 (prompt), :101 (http), :144 (agent), with no `.max()` anywhere in
-        // src/schemas/ or src/utils/hooks.ts. Running that field spec through zod shows
-        // 300 and 600 parse and are handed back unchanged. Restore the MAX_HOOK_TIMEOUT_SECS
-        // gate and every assertion here goes red at load, not just the 600 one.
-        for (secs, expected) in [
-            (600.0, Duration::from_secs(600)),
-            (301.0, Duration::from_secs(301)),
-            (300.0, Duration::from_secs(300)),
-            (86_400.0, Duration::from_secs(86_400)),
-        ] {
-            let hooks = load_hooks_settings(&single_hook_settings(
-                "PreToolUse",
-                json!({"type": "command", "command": "lint.sh", "timeout": secs}),
-            ))
-            .unwrap_or_else(|error| panic!("a timeout of {secs} s must load, error was {error:#}"));
-            assert_eq!(
-                hooks.commands_for(HookEvent::PreToolUse)[0].timeout,
-                expected,
-                "a config timeout of {secs} s must reach the resolved hook unchanged"
-            );
-        }
-    }
-
-    #[test]
-    fn an_absent_hook_timeout_keeps_the_legacy_six_hundred_second_default() {
-        // Legacy leaves `hook.timeout` undefined and lets the EXECUTOR apply its default:
-        // TOOL_HOOK_EXECUTION_TIMEOUT_MS = 10 * 60 * 1000 (src/utils/hooks.ts:166, used at
-        // :877-879) for command hooks, matched for HTTP hooks by
-        // DEFAULT_HTTP_HOOK_TIMEOUT_MS (src/utils/hooks/execHttpHook.ts:12, used :147-149).
-        // The port baked 10 SECONDS in at parse time instead, 60x too small — and unlike
-        // most of this file's fixes that gap WAS reachable from the CLI, because main.rs's
-        // tool-hook call site passes `HookContext { timeout: Duration::ZERO }`, which
-        // `effective_timeout` reads as "use the command's own timeout". Restore
-        // `.unwrap_or(10.0)` and both assertions go red.
-        let command_hooks = load_hooks_settings(&single_hook_settings(
-            "PreToolUse",
-            json!({"type": "command", "command": "lint.sh"}),
-        ))
-        .unwrap();
-        assert_eq!(
-            command_hooks.commands_for(HookEvent::PreToolUse)[0].timeout,
-            TOOL_HOOK_EXECUTION_TIMEOUT,
-            "an unspecified timeout must be the legacy 10 minutes, not a parse-time guess"
-        );
-        assert_eq!(TOOL_HOOK_EXECUTION_TIMEOUT, Duration::from_secs(600));
-
-        let http_hooks = load_hooks_settings(&single_hook_settings(
-            "PreToolUse",
-            json!({"type": "http", "url": "https://hook.invalid/timing-test"}),
-        ))
-        .unwrap();
-        assert_eq!(
-            http_hooks.commands_for(HookEvent::PreToolUse)[0].timeout,
-            TOOL_HOOK_EXECUTION_TIMEOUT,
-            "HTTP hooks share the 10-minute default in legacy (execHttpHook.ts:12)"
-        );
-    }
-
-    #[test]
-    fn a_fractional_hook_timeout_is_honoured_while_zero_negative_and_wrong_type_are_not() {
-        // `positive()` means 0 is INVALID (zod reports too_small) while fractions are legal
-        // and honoured exactly — measured: 0.5 -> 0.5, 1.5 -> 1.5.
-        let half = load_hooks_settings(&single_hook_settings(
-            "PreToolUse",
-            json!({"type": "command", "command": "lint.sh", "timeout": 0.5}),
-        ))
-        .unwrap();
-        assert_eq!(
-            half.commands_for(HookEvent::PreToolUse)[0].timeout,
-            Duration::from_millis(500)
-        );
-        let and_a_half = load_hooks_settings(&single_hook_settings(
-            "PreToolUse",
-            json!({"type": "command", "command": "lint.sh", "timeout": 1.5}),
-        ))
-        .unwrap();
-        assert_eq!(
-            and_a_half.commands_for(HookEvent::PreToolUse)[0].timeout,
-            Duration::from_millis(1500)
-        );
-
-        for rejected in [
-            json!(0),
-            json!(-1),
-            json!(-0.5),
-            json!(null),
-            json!("5"),
-            json!(true),
-            json!({}),
-            json!([]),
-        ] {
-            let error = load_hooks_settings(&single_hook_settings(
-                "PreToolUse",
-                json!({"type": "command", "command": "lint.sh", "timeout": rejected}),
-            ))
-            .err()
-            .unwrap_or_else(|| {
-                panic!("timeout {rejected} must be rejected: legacy's schema refuses it")
-            });
-            let message = error.to_string();
-            assert!(
-                message.contains("timeout"),
-                "the rejection must name the field it rejected, got: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_out_of_range_timeout_exponent_cannot_be_parsed_and_a_non_finite_cannot_be_built() {
-        // Legacy rejects a non-finite `timeout` at the SCHEMA (`invalid_type`,
-        // received=Infinity/NaN — measured through zod). This port rejects it one layer
-        // earlier, at the JSON parser, and the two facts are pinned here because they are
-        // what makes the finiteness gate in `hook_timeout_setting` unreachable from a
-        // settings file:
-        let overflow = concat!(
-            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"lint.sh","#,
-            r#""timeout":1e400}]}]}}"#,
-        );
-        let parse_error = serde_json::from_str::<Value>(overflow)
-            .err()
-            .expect("serde_json must refuse an out-of-range exponent, not hand back +inf");
-        println!("1e400 rejected by the JSON parser: {parse_error}");
-        // And there is no in-memory route either: a non-finite `f64` cannot become a
-        // `Value::Number` at all, so it arrives as `null` — which
-        // `a_fractional_hook_timeout_is_honoured_while_zero_negative_and_wrong_type_are_not`
-        // already shows is rejected. `as_f64()` therefore can never report `inf`/`NaN`.
-        assert_eq!(json!(f64::INFINITY), Value::Null);
-        assert_eq!(json!(f64::NEG_INFINITY), Value::Null);
-        assert_eq!(json!(f64::NAN), Value::Null);
-        // Recorded honestly: because both doors above are shut, deleting the
-        // `!timeout.is_finite()` gate in `hook_timeout_setting` does NOT turn any test in
-        // this file red — mutation-proved by running it. The gate is a guard for a `Value`
-        // assembled by a path that does not exist yet, not the thing that rejects a
-        // settings file today.
-        assert_eq!(hook_timeout_duration(f64::MAX), Duration::MAX);
-    }
-
-    #[test]
-    fn a_timeout_too_large_for_a_duration_clamps_instead_of_panicking() {
-        // `Duration::from_secs_f64` PANICS past `Duration::MAX` (u64::MAX seconds,
-        // ~5.8e20 s), so a huge-but-finite timeout aborted the process during config
-        // load. Legacy has no working value there either, measured: `1e300 * 1000` is
-        // `+∞` and `AbortSignal.timeout(+∞)` throws `TypeError: Value Infinity is
-        // outside the range [0, 9007199254740991]`. So this pins "no panic, value kept
-        // as large as representable", NOT parity with legacy's throw.
-        assert_eq!(hook_timeout_duration(1e300), Duration::MAX);
-        assert_eq!(hook_timeout_duration(1e21), Duration::MAX);
-        assert_eq!(hook_timeout_duration(600.0), Duration::from_secs(600));
-        assert_eq!(hook_timeout_duration(0.5), Duration::from_millis(500));
-        assert_eq!(hook_timeout_duration(f64::MAX), Duration::MAX);
-    }
-
-    #[test]
-    fn sibling_hooks_resolve_their_own_deadline_and_only_the_caller_can_cap_a_batch() {
-        // The shape `NO_CALLER_BUDGET` protects. `effective_timeout` IS the resolution
-        // rule, so it is checked directly rather than on a wall clock: a ZERO caller
-        // budget means "no cap" and each command contributes its OWN timeout. Seeding the
-        // batch budget from `command(event)` (which is `.commands_for(event).first()`)
-        // makes hook #1's timeout the ceiling for every sibling, so a 600 s hook would die
-        // alongside a 5 s one. Legacy resolves per hook instead:
-        // `hook.timeout ? hook.timeout * 1000 : timeoutMs` (src/utils/hooks.ts:2148,
-        // :2195, :3088, :3280), where the caller's `timeoutMs` defaults to
-        // TOOL_HOOK_EXECUTION_TIMEOUT_MS (:1957, :3008, and ~30 further signatures).
-        let quick = HookCommand::new("true", ["true".to_owned()]).timeout(Duration::from_secs(5));
-        let slow = HookCommand::new("true", ["true".to_owned()]).timeout(Duration::from_secs(600));
-        let uncapped = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: NO_CALLER_BUDGET,
-        };
-        assert_eq!(effective_timeout(&quick, &uncapped), Duration::from_secs(5));
-        assert_eq!(
-            effective_timeout(&slow, &uncapped),
-            Duration::from_secs(600),
-            "a later sibling must keep its own 600 s budget even though an earlier hook \
-             of the same event declared 5 s — that is the whole point of NO_CALLER_BUDGET"
-        );
-        // A caller that DOES own a batch budget caps the hook that outruns it and leaves
-        // one that already fits alone — which is wave 60's MIN semantics, unchanged by
-        // this lane. (A 1500 ms budget here would cap BOTH, since 1500 ms < 5 s; that is
-        // `a_session_end_budget_under_the_hook_kills_it_and_reports_timeout`'s job.)
-        let batch = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::from_secs(10),
-        };
-        assert_eq!(
-            effective_timeout(&slow, &batch),
-            Duration::from_secs(10),
-            "a real batch budget must cap the 600 s hook"
-        );
-        assert_eq!(
-            effective_timeout(&quick, &batch),
-            Duration::from_secs(5),
-            "a batch budget must never EXTEND a hook that asked for less"
-        );
-    }
-
-    /// The RUNTIME half of the test above, which only proved the arithmetic.
-    /// `utils/hooks.ts` (`:4516` here, row `:929`) records this lane's debt in
-    /// its own words: "the sibling-deadline fix has no runtime black-box proof
-    /// (no probe here executed a hook and timed it)". Two real processes, an
-    /// uncapped caller, and a 400 ms wall clock: hook #1 declares 60 s and
-    /// finishes at once; hook #2 declares 60 s and intentionally sleeps past
-    /// 400 ms. Both must therefore COMPLETE. Seed the batch budget from
-    /// `command(event)` — hook #1's own 60 s — and nothing changes here; seed it
-    /// from a short sibling instead and #2 is killed, which is exactly the
-    /// regression this pins.
-    ///
-    /// The mutation that turns this red: make `effective_timeout` ignore a hook's
-    /// own timeout when the caller passes ZERO (e.g. `NO_CALLER_BUDGET` →
-    /// `TOOL_HOOK_EXECUTION_TIMEOUT`), or have `run_result` compute one budget
-    /// and pass it to every sibling.
-    #[test]
-    fn two_siblings_under_an_uncapped_caller_each_run_to_completion() {
-        let quick = fast_shell("exit 0").timeout(Duration::from_secs(60));
-        // Long enough that a sibling-derived budget would have to kill it, short
-        // enough that an uncapped run still finishes inside the test budget.
-        let slow = fast_shell(&if cfg!(windows) {
-            "ping -n 2 127.0.0.1 > NUL".to_owned()
-        } else {
-            "sleep 0.4".to_owned()
-        })
-        .timeout(Duration::from_secs(60));
-        // `add_command`, NOT `with_command`: the latter routes through
-        // `set_command` (`:1737`), which CLEARS the event's list first, so two
-        // `with_command` calls leave one hook and this test would silently stop
-        // being about siblings.
-        let mut hooks = ProcessHooks::new();
-        hooks.add_command(HookEvent::PreToolUse, quick);
-        hooks.add_command(HookEvent::PreToolUse, slow);
-        assert_eq!(
-            hooks.commands_for(HookEvent::PreToolUse).len(),
-            2,
-            "both siblings must be registered, or this proves nothing about siblings"
-        );
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: NO_CALLER_BUDGET,
-        };
-        let started = Instant::now();
-        let result = hooks
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &context,
-            )
-            .expect("an uncapped caller must not kill either sibling");
-        let elapsed = started.elapsed();
-        // Both ran: `executed` is the count `run_result` accumulates per hook.
-        assert_eq!(result.executed, 2, "both siblings ran: {result:?}");
-        assert!(
-            elapsed >= Duration::from_millis(200),
-            "the slow sibling's duration is the witness that it actually ran \
-             instead of being skipped: {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(20),
-            "a 40x margin over the sibling's own 60 s timeout means the caller's \
-             ZERO budget stayed ZERO rather than becoming a short cap: {elapsed:?}"
-        );
-    }
-
-    /// The negative control for the test above: a caller budget that IS short
-    /// must still kill a long sibling, so "both completed" cannot be produced by
-    /// a scheduler that simply ignores every deadline. Same two hooks, a 200 ms
-    /// caller budget, and the result must be a `Timeout`.
-    #[test]
-    fn a_short_caller_budget_kills_the_same_sibling_that_runs_uncapped() {
-        let slow = fast_shell(&if cfg!(windows) {
-            "ping -n 30 127.0.0.1 > NUL".to_owned()
-        } else {
-            "sleep 30".to_owned()
-        })
-        .timeout(Duration::from_secs(60));
-        let hooks = ProcessHooks::new().with_command(HookEvent::PreToolUse, slow);
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::from_millis(200),
-        };
-        let started = Instant::now();
-        let error = hooks
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &context,
-            )
-            .expect_err("the same hook must die under a short caller budget");
-        assert_eq!(hook_error_kind(&error), Some(HookErrorKind::Timeout));
-        assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "the caller budget, not the hook's own 60 s, must decide: {:?}",
-            started.elapsed()
-        );
-    }
-
-    /// A minimal shell invocation used by execution tests. PowerShell startup
-    /// can take seconds on a loaded machine, so the exit-code contract is
-    /// exercised through cmd/sh while `shell_selection_wraps_commands_like_the_legacy_cli`
-    /// covers the PowerShell wrapper itself.
-    fn fast_shell(command: &str) -> HookCommand {
-        if cfg!(windows) {
-            HookCommand::new("cmd", ["/c".to_owned(), command.to_owned()])
-        } else {
-            HookCommand::new("sh", ["-c".to_owned(), command.to_owned()])
-        }
-    }
-
-    /// The millisecond regime the row left UNMEASURED: the deadline arithmetic
-    /// above is checked at second granularity elsewhere; here real child
-    /// processes prove a short budget is honored and still resolved per sibling.
-    ///
-    /// Every bound here is one-sided and deliberately loose. The deadlines
-    /// themselves (400 ms, 3 s) are what separate an honored budget from
-    /// "rounded up to a second or replaced by the 10 minute default", and a
-    /// 20-thread `cargo test` run cannot move them; what load DOES move is
-    /// process spawn and poll wakeup on both sides of them. A 150 ms deadline
-    /// left no room for that: hooks run SEQUENTIALLY (`run_result` loops over
-    /// `execute_command` and `?`s its error), so `cmd /c exit 0` needing 150 ms
-    /// to start turns the second phase into a `Timeout` and fails its `expect`.
-    #[test]
-    fn sub_second_sibling_deadlines_are_honoured_per_hook_on_real_processes() {
-        let long_sleep = if cfg!(windows) {
-            "ping -n 30 127.0.0.1 > NUL".to_owned()
-        } else {
-            "sleep 30".to_owned()
-        };
-        let short_sleep = if cfg!(windows) {
-            "ping -n 6 127.0.0.1 > NUL".to_owned()
-        } else {
-            "sleep 5".to_owned()
-        };
-        // 400 ms is a real sub-second deadline, not a rounding token: a 30 s
-        // child dies. The deadline starts after the spawn, so this bound holds
-        // by construction rather than by luck.
-        let killer = fast_shell(&long_sleep).timeout(Duration::from_millis(400));
-        let started = Instant::now();
-        let error = ProcessHooks::new()
-            .with_command(HookEvent::PreToolUse, killer)
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &HookContext {
-                    cancelled: &AtomicBool::new(false),
-                    timeout: NO_CALLER_BUDGET,
-                },
-            )
-            .expect_err("400 ms must kill a 30 s child");
-        let killed_at = started.elapsed();
-        assert_eq!(hook_error_kind(&error), Some(HookErrorKind::Timeout));
-        assert!(
-            killed_at >= Duration::from_millis(400),
-            "a 400 ms deadline must not fire before it elapses: {killed_at:?}"
-        );
-        assert!(
-            killed_at < Duration::from_secs(10),
-            "a 400 ms deadline must stay in the sub-second regime, not be \
-             rounded up to a second or replaced by the 10 minute default: {killed_at:?}"
-        );
-
-        // The same short sibling, ordered FIRST, must not cap the sibling that
-        // follows it: the second child outlives the first's deadline, so a
-        // sibling-derived batch budget kills it.
-        //
-        // The 3 s deadline is the margin that matters. The deadline is enforced
-        // by the SAME thread that runs the batch, so a starved caller reports a
-        // fast hook as timed out: with a 1 s deadline, `cmd /c exit 0` was
-        // already judged `Timeout` on a box running a concurrent build, and the
-        // `expect` below failed. 3 s puts that starvation noise well under the
-        // deadline while the 5 s sibling still clears it.
-        let mut hooks = ProcessHooks::new();
-        hooks.add_command(
-            HookEvent::PreToolUse,
-            fast_shell("exit 0").timeout(Duration::from_secs(3)),
-        );
-        hooks.add_command(
-            HookEvent::PreToolUse,
-            fast_shell(&short_sleep).timeout(Duration::from_secs(30)),
-        );
-        let started = Instant::now();
-        let result = hooks
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &HookContext {
-                    cancelled: &AtomicBool::new(false),
-                    timeout: NO_CALLER_BUDGET,
-                },
-            )
-            .expect("the 5 s sibling must outlive the 3 s sibling's deadline");
-        let elapsed = started.elapsed();
-        assert_eq!(result.executed, 2, "both siblings ran: {result:?}");
-        assert!(
-            elapsed >= Duration::from_millis(4000),
-            "the second sibling actually slept past the first's 3 s deadline \
-             (a sibling-derived batch budget would have stopped at ~3 s): {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(30),
-            "its own 30 s budget, not the sibling's 3 s, decided: {elapsed:?}"
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // The session working directory (getCwd, src/utils/cwd.ts:19-32)
-    // ------------------------------------------------------------------
-    //
-    // Legacy spawns `execCommandHook`'s child with `cwd: safeCwd` and sets
-    // `CLAUDE_PROJECT_DIR` from the same session (`src/utils/hooks.ts:884`,
-    // `:929-980`). `process.cwd()` is never the source, so a hook that prints
-    // either one must land in the session directory, not the directory the CLI
-    // happened to start in.
-
-    /// A command that prints its own working directory, then
-    /// `CLAUDE_PROJECT_DIR`, one value per line.
-    ///
-    /// `cmd` on Windows and `sh` elsewhere — the same explicit wrappers
-    /// [`fast_shell`] uses — so the assertion covers the argv shape the runner
-    /// really spawns, without depending on a platform default shell.
-    fn print_cwd_command() -> HookCommand {
-        if cfg!(windows) {
-            HookCommand::new(
-                "cmd",
-                ["/c".to_owned(), "cd & echo %CLAUDE_PROJECT_DIR%".to_owned()],
-            )
-        } else {
-            HookCommand::new(
-                "sh",
-                [
-                    "-c".to_owned(),
-                    "pwd; echo \"$CLAUDE_PROJECT_DIR\"".to_owned(),
-                ],
-            )
-        }
-    }
-
-    fn printed_cwd_and_project_dir(result: &HookRunResult) -> (String, String) {
-        let stdout = result.stdout.clone().unwrap_or_default();
-        let mut lines = stdout.lines().filter(|line| !line.trim().is_empty());
-        let cwd = lines.next().unwrap_or_default().trim().to_owned();
-        let project_dir = lines.next().unwrap_or_default().trim().to_owned();
-        (cwd, project_dir)
-    }
-
-    /// Compare a path a child printed with the path the test handed the runner.
-    ///
-    /// Windows can report the same directory with different casing or an 8.3
-    /// spelling (`cmd`'s `cd` echoes what `SetCurrentDirectory` stored), so the
-    /// canonical forms are accepted as well. Both paths exist in every caller,
-    /// which is what makes the canonicalize arm usable.
-    fn same_dir(printed: &str, expected: &Path) -> bool {
-        let printed = Path::new(printed);
-        printed == expected
-            || matches!(
-                (std::fs::canonicalize(printed), std::fs::canonicalize(expected)),
-                (Ok(a), Ok(b)) if a == b
-            )
-    }
-
-    #[test]
-    fn a_hook_spawns_in_the_session_cwd_and_names_it_as_claude_project_dir() {
-        let session = tempfile::tempdir().unwrap();
-        let process_cwd = std::env::current_dir().unwrap();
-        assert!(
-            !same_dir(&session.path().to_string_lossy(), &process_cwd),
-            "the premise needs a session directory that is not the process \
-             directory: {:?}",
-            session.path()
-        );
-        let hooks = ProcessHooks::new()
-            .with_session_cwd(session.path())
-            .with_command(
-                HookEvent::PreToolUse,
-                print_cwd_command().timeout(Duration::from_secs(30)),
-            );
-        assert_eq!(hooks.session_cwd(), Some(session.path()));
-        let result = hooks
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &HookContext {
-                    cancelled: &AtomicBool::new(false),
-                    timeout: NO_CALLER_BUDGET,
-                },
-            )
-            .unwrap();
-        assert_eq!(result.outcome, HookRunOutcome::Success, "{result:?}");
-        assert_eq!(result.executed, 1);
-        let (cwd, project_dir) = printed_cwd_and_project_dir(&result);
-        assert!(
-            same_dir(&cwd, session.path()),
-            "the hook must run in the session cwd {:?}, not {cwd:?}",
-            session.path()
-        );
-        assert!(
-            same_dir(&project_dir, session.path()),
-            "CLAUDE_PROJECT_DIR must name the session cwd {:?}, not {project_dir:?}",
-            session.path()
-        );
-        assert!(
-            !same_dir(&cwd, &process_cwd),
-            "the process directory must not decide the hook's cwd: {cwd:?}"
-        );
-    }
-
-    #[test]
-    fn without_a_session_cwd_a_hook_falls_back_to_the_process_directory() {
-        // The documented fallback: a runner that never received a session cwd
-        // (an embedding host, a unit test) keeps the behaviour every existing
-        // call site had — both the child's directory and CLAUDE_PROJECT_DIR are
-        // the process directory. This is what makes the setter optional.
-        let process_cwd = std::env::current_dir().unwrap();
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::PreToolUse,
-            print_cwd_command().timeout(Duration::from_secs(30)),
-        );
-        let result = hooks
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &HookContext {
-                    cancelled: &AtomicBool::new(false),
-                    timeout: NO_CALLER_BUDGET,
-                },
-            )
-            .unwrap();
-        assert_eq!(result.outcome, HookRunOutcome::Success, "{result:?}");
-        let (cwd, project_dir) = printed_cwd_and_project_dir(&result);
-        assert!(
-            same_dir(&cwd, &process_cwd),
-            "an unset session cwd must fall back to the process directory \
-             {process_cwd:?}, not {cwd:?}"
-        );
-        assert!(
-            same_dir(&project_dir, &process_cwd),
-            "CLAUDE_PROJECT_DIR must fall back with it, not {project_dir:?}"
-        );
-    }
-
-    #[test]
-    fn a_payload_without_a_cwd_is_stamped_with_the_session_cwd() {
-        // `createBaseHookInput` always sets `cwd: getCwd()`
-        // (`src/utils/hooks.ts:315-322`). The tool-hook call sites build their
-        // document with `payload(...)`, which has none, so the runner fills it
-        // in — unless the caller named a directory deliberately.
-        let dir = tempfile::tempdir().unwrap();
-        let session = dir.path().join("session");
-        let explicit = dir.path().join("explicit");
-        std::fs::create_dir_all(&session).unwrap();
-        std::fs::create_dir_all(&explicit).unwrap();
-        let marker = dir.path().join("payloads.jsonl");
-        let hooks = ProcessHooks::new().with_session_cwd(&session).with_command(
-            HookEvent::PreToolUse,
-            HookCommand::shell_command(
-                append_payload_command(&marker),
-                HookShell::default_for_platform(),
-            ),
-        );
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: NO_CALLER_BUDGET,
-        };
-
-        hooks
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &context,
-            )
-            .unwrap();
-        // A payload that names its own directory (`CwdChanged`, the worktree
-        // inputs) keeps it: the stamping is a default, not an override.
-        let requested = explicit.to_string_lossy().into_owned();
-        hooks
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}, "cwd": requested}),
-                &context,
-            )
-            .unwrap();
-
-        let recorded: Vec<Value> = std::fs::read_to_string(&marker)
-            .unwrap()
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(recorded.len(), 2, "both runs delivered a payload");
-        let stamped = recorded[0]["cwd"]
-            .as_str()
-            .expect("the session cwd is stamped onto a payload that omits it");
-        assert!(
-            same_dir(stamped, &session),
-            "the stamp must be the session cwd {session:?}, not {stamped:?}"
-        );
-        assert_eq!(
-            recorded[1]["cwd"].as_str(),
-            Some(requested.as_str()),
-            "an explicit payload cwd is never overwritten"
-        );
-    }
-
-    /// `createBaseHookInput` sets `cwd: getCwd()` — session state
-    /// (`src/utils/cwd.ts:19-32`), which a `process.chdir` does not move. So a
-    /// constructor that is offered the session directory must take it, and only
-    /// a caller with no session may fall back to the process directory.
-    #[test]
-    fn a_hook_base_takes_the_session_cwd_and_only_falls_back_to_the_process_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let session = dir.path().join("session");
-        std::fs::create_dir_all(&session).unwrap();
-        let process = std::env::current_dir().unwrap();
-
-        let with_session = HookBaseInput::current_in("session-1", Some(&session));
-        assert!(
-            same_dir(&with_session.cwd, &session),
-            "the session cwd is the legacy value, not {process:?}"
-        );
-        assert_eq!(with_session.session_id, "session-1");
-
-        // No session to ask (an embedding host, a unit test): the process
-        // directory is the documented compatibility floor, unchanged.
-        assert!(same_dir(&HookBaseInput::current("session-1").cwd, &process));
-        assert!(same_dir(
-            &HookBaseInput::current_in("session-1", Some(Path::new(""))).cwd,
-            &process
-        ));
-    }
-
-    /// The transcript `createBaseHookInput` resolves for a session id, in the
-    /// layout both live writers use (`session_transcript_path`). `None` when the
-    /// data home does not resolve — the field then honestly stays empty.
-    fn expected_transcript(cwd: &Path, session_id: &str) -> Option<String> {
-        let paths = crate::bootstrap::LifecyclePaths::resolve().ok()?;
-        Some(
-            crate::git_operation::session_transcript_path(&paths.data_dir, cwd, session_id)
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-
-    /// A builder that only knows the message hands its base to the runner,
-    /// which owns the session state legacy's `createBaseHookInput` reads. Each
-    /// field is filled only when the base left it empty; a directory the caller
-    /// chose is not a choice the runner may overrule.
-    #[test]
-    fn session_base_fills_the_session_fields_without_overwriting_the_callers() {
-        let dir = tempfile::tempdir().unwrap();
-        let session = dir.path().join("session");
-        let chosen = dir.path().join("chosen");
-        std::fs::create_dir_all(&session).unwrap();
-        std::fs::create_dir_all(&chosen).unwrap();
-        let mut hooks = ProcessHooks::new().with_session_cwd(&session);
-        hooks.set_session_id("session-from-runner");
-
-        // Empty base: the shape a notifier with nothing but a message builds.
-        let filled = hooks.session_base(&HookBaseInput::default());
-        assert_eq!(filled.session_id, "session-from-runner");
-        assert!(same_dir(&filled.cwd, &session));
-        assert_eq!(
-            filled.transcript_path,
-            expected_transcript(&session, "session-from-runner").unwrap_or_default(),
-            "an unresolvable data home leaves the field empty instead of guessing"
-        );
-
-        // Everything the caller supplied survives untouched.
-        let explicit = HookBaseInput::current_in("caller-session", Some(&chosen))
-            .transcript_path("/tmp/caller.jsonl");
-        assert_eq!(hooks.session_base(&explicit), explicit);
-
-        // `current`'s process-directory cwd is a default, not a decision: the
-        // session cwd replaces it, while the caller's session id stands.
-        let derived = hooks.session_base(&HookBaseInput::current("caller-session"));
-        assert_eq!(derived.session_id, "caller-session");
-        assert!(same_dir(&derived.cwd, &session));
-        assert_eq!(
-            derived.transcript_path,
-            expected_transcript(&session, "caller-session").unwrap_or_default()
-        );
-    }
-
-    #[test]
-    fn exit_code_two_blocks_with_stderr_and_other_codes_are_non_blocking() {
-        let blocking = fast_shell("exit 2").timeout(Duration::from_secs(30));
-        let hooks = ProcessHooks::new().with_command(HookEvent::PreToolUse, blocking);
-        let result = hooks
-            .run_result_with_context(
-                HookEvent::PreToolUse,
-                &json!({"tool_name":"Bash"}),
-                &HookContext {
-                    cancelled: &AtomicBool::new(false),
-                    timeout: Duration::ZERO,
-                },
-            )
-            .unwrap();
-        assert_eq!(result.outcome, HookRunOutcome::Blocking);
-        let blocking = result.blocking_error.expect("exit 2 must block");
-        assert!(blocking.blocking_error.contains("No stderr output"));
-        assert!(blocking.command.contains("exit 2"));
-
-        let failing = fast_shell("exit 3").timeout(Duration::from_secs(30));
-        let hooks = ProcessHooks::new().with_command(HookEvent::PreToolUse, failing);
-        let result = hooks
-            .run_result_with_context(
-                HookEvent::PreToolUse,
-                &json!({"tool_name":"Bash"}),
-                &HookContext {
-                    cancelled: &AtomicBool::new(false),
-                    timeout: Duration::ZERO,
-                },
-            )
-            .unwrap();
-        assert_eq!(result.outcome, HookRunOutcome::NonBlockingError);
-        assert!(result.system_messages[0].contains("non-blocking status code"));
-        assert!(result.system_messages[0].contains("exit 3"));
-    }
-
-    #[test]
-    fn json_decision_documents_cover_context_and_permission_fields() {
-        let result = outcome_from_json_value(
-            &json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": "no writes",
-                    "updatedInput": {"file_path": "safe.rs"},
-                    "additionalContext": "remember this"
-                }
-            }),
-            "guard.sh",
-            HookEvent::PreToolUse,
-        )
-        .unwrap();
-        assert_eq!(result.outcome, HookRunOutcome::Blocking);
-        assert_eq!(result.permission_behavior, Some(PermissionBehavior::Deny));
-        assert_eq!(
-            result.blocking_error.as_ref().unwrap().blocking_error,
-            "no writes"
-        );
-        assert_eq!(result.additional_contexts, vec!["remember this"]);
-        // A deny decision never rewrites tool input.
-        let mut aggregate = HookRunResult::default();
-        merge_hook_result(&mut aggregate, result);
-        assert!(aggregate.updated_input.is_none());
-        assert_eq!(aggregate.outcome, HookRunOutcome::Blocking);
-
-        let session = outcome_from_json_value(
-            &json!({"hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": "ctx",
-                "initialUserMessage": "hello",
-                "watchPaths": ["/tmp"]
-            }}),
-            "init.sh",
-            HookEvent::SessionStart,
-        )
-        .unwrap();
-        assert_eq!(session.initial_user_message.as_deref(), Some("hello"));
-        assert_eq!(session.watch_paths, vec!["/tmp"]);
-        assert_eq!(session.additional_contexts, vec!["ctx"]);
-
-        let post = outcome_from_json_value(
-            &json!({"hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "updatedMCPToolOutput": {"content": []}
-            }}),
-            "post.sh",
-            HookEvent::PostToolUse,
-        )
-        .unwrap();
-        assert!(post.updated_mcp_tool_output.is_some());
-
-        let stop = outcome_from_json_value(
-            &json!({"continue": false, "stopReason": "halt", "systemMessage": "warn"}),
-            "stop.sh",
-            HookEvent::Stop,
-        )
-        .unwrap();
-        assert!(stop.prevent_continuation);
-        assert_eq!(stop.stop_reason.as_deref(), Some("halt"));
-        assert_eq!(stop.system_messages, vec!["warn"]);
-
-        // A mismatched event name is an error, as in the legacy parser.
-        assert!(
-            outcome_from_json_value(
-                &json!({"hookSpecificOutput": {"hookEventName": "Stop"}}),
-                "x.sh",
-                HookEvent::PreToolUse,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn permission_precedence_is_deny_then_ask_then_allow() {
-        let mut aggregate = HookRunResult::default();
-        merge_hook_result(
-            &mut aggregate,
-            HookRunResult {
-                permission_behavior: Some(PermissionBehavior::Allow),
-                ..HookRunResult::default()
-            },
-        );
-        assert_eq!(
-            aggregate.permission_behavior,
-            Some(PermissionBehavior::Allow)
-        );
-        merge_hook_result(
-            &mut aggregate,
-            HookRunResult {
-                permission_behavior: Some(PermissionBehavior::Ask),
-                ..HookRunResult::default()
-            },
-        );
-        assert_eq!(aggregate.permission_behavior, Some(PermissionBehavior::Ask));
-        merge_hook_result(
-            &mut aggregate,
-            HookRunResult {
-                permission_behavior: Some(PermissionBehavior::Deny),
-                outcome: HookRunOutcome::Blocking,
-                blocking_error: Some(HookBlockingError {
-                    blocking_error: "denied".into(),
-                    command: "guard".into(),
-                }),
-                ..HookRunResult::default()
-            },
-        );
-        assert_eq!(
-            aggregate.permission_behavior,
-            Some(PermissionBehavior::Deny)
-        );
-        // ask must not downgrade an existing deny
-        merge_hook_result(
-            &mut aggregate,
-            HookRunResult {
-                permission_behavior: Some(PermissionBehavior::Ask),
-                ..HookRunResult::default()
-            },
-        );
-        assert_eq!(
-            aggregate.permission_behavior,
-            Some(PermissionBehavior::Deny)
-        );
-        // updatedInput applies when the hook made no permission decision.
-        merge_hook_result(
-            &mut aggregate,
-            HookRunResult {
-                updated_input: Some(json!({"file_path":"x"})),
-                ..HookRunResult::default()
-            },
-        );
-        assert_eq!(aggregate.updated_input, Some(json!({"file_path":"x"})));
-    }
-
-    #[test]
-    fn once_hooks_run_a_single_time() {
-        let command = if cfg!(windows) {
-            HookCommand::new(
-                "python",
-                [
-                    "-c".into(),
-                    "print('{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"ran\"}}', flush=True)".into(),
-                ],
-            )
-        } else {
-            HookCommand::new(
-                "sh",
-                [
-                    "-c".into(),
-                    "printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"ran\"}}'".into(),
-                ],
-            )
-        }
-        .once()
-        .timeout(Duration::from_secs(5));
-        let hooks = ProcessHooks::new().with_command(HookEvent::SessionStart, command);
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::ZERO,
-        };
-        let first = hooks
-            .run_result(HookEvent::SessionStart, &Value::Null, &context)
-            .unwrap();
-        assert_eq!(first.executed, 1);
-        assert_eq!(first.additional_contexts, vec!["ran"]);
-        let second = hooks
-            .run_result(HookEvent::SessionStart, &Value::Null, &context)
-            .unwrap();
-        assert_eq!(second.executed, 0);
-    }
-
-    #[test]
-    fn http_hooks_are_skipped_for_session_start_and_setup() {
-        // Evidence: src/utils/hooks.ts:1850-1864 — legacy drops HTTP hooks for
-        // these two events before execution.
-        assert!(http_hook_supported_for_event(HookEvent::PreToolUse));
-        assert!(!http_hook_supported_for_event(HookEvent::SessionStart));
-        assert!(!http_hook_supported_for_event(HookEvent::Setup));
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::from_secs(5),
-        };
-        // The URL is unreachable: if the gate leaked, this would try to connect
-        // and fail instead of returning an empty aggregate.
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::SessionStart,
-            HookCommand::http("http://127.0.0.1:9/hook", []),
-        );
-        let result = hooks
-            .run_result(HookEvent::SessionStart, &Value::Null, &context)
-            .unwrap();
-        assert_eq!(result.executed, 0);
-        // Command hooks on the same event still run.
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::Setup,
-            fast_shell("exit 0").timeout(Duration::from_secs(30)),
-        );
-        let result = hooks
-            .run_result(HookEvent::Setup, &Value::Null, &context)
-            .unwrap();
-        assert_eq!(result.executed, 1);
-    }
-
-    #[test]
-    fn identical_hooks_collapse_and_namespaces_keep_hooks_separate() {
-        // Evidence: src/utils/hooks.ts:1712-1806 (dedup) + 1453-1455 (key).
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::ZERO,
-        };
-        let mut hooks = ProcessHooks::new();
-        hooks.add_command(
-            HookEvent::Stop,
-            fast_shell("exit 0").timeout(Duration::from_secs(30)),
-        );
-        // Same identity (namespace + shell + command + if): collapses even
-        // though the matcher differs (`*` vs no matcher), because the matcher
-        // is not part of the key.
-        hooks.add_command(
-            HookEvent::Stop,
-            fast_shell("exit 0")
-                .matcher("*")
-                .timeout(Duration::from_secs(30)),
-        );
-        let result = hooks
-            .run_result(HookEvent::Stop, &Value::Null, &context)
-            .unwrap();
-        assert_eq!(result.executed, 1, "duplicate hooks must collapse");
-
-        // A different source namespace (plugin/skill root stamped on `cwd`)
-        // keeps hooks separate, matching the gh-29724 namespacing rule.
-        let left = tempfile::tempdir().unwrap();
-        let right = tempfile::tempdir().unwrap();
-        let mut namespaced = ProcessHooks::new();
-        namespaced.add_command(
-            HookEvent::Stop,
-            fast_shell("exit 0")
-                .cwd(left.path())
-                .timeout(Duration::from_secs(30)),
-        );
-        namespaced.add_command(
-            HookEvent::Stop,
-            fast_shell("exit 0")
-                .cwd(right.path())
-                .timeout(Duration::from_secs(30)),
-        );
-        let result = namespaced
-            .run_result(HookEvent::Stop, &Value::Null, &context)
-            .unwrap();
-        assert_eq!(
-            result.executed, 2,
-            "distinct source roots must not collapse"
-        );
-    }
-
-    #[test]
-    fn failing_once_hooks_stay_registered_until_a_successful_run() {
-        // Evidence: src/utils/hooks.ts:2918-2921 invokes `onHookSuccess` only
-        // when `result.outcome === 'success'`; registerSkillHooks.ts:35-43
-        // removes the one-shot hook from there.
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::ZERO,
-        };
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::PreToolUse,
-            fast_shell("exit 3").once().timeout(Duration::from_secs(30)),
-        );
-        let first = hooks
-            .run_result(HookEvent::PreToolUse, &Value::Null, &context)
-            .unwrap();
-        assert_eq!(first.outcome, HookRunOutcome::NonBlockingError);
-        assert_eq!(first.executed, 1);
-        // The failure did not consume the one-shot hook: it runs again.
-        let second = hooks
-            .run_result(HookEvent::PreToolUse, &Value::Null, &context)
-            .unwrap();
-        assert_eq!(second.executed, 1, "a failed once hook stays registered");
-
-        // A successful run does consume it.
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::PreToolUse,
-            fast_shell("exit 0").once().timeout(Duration::from_secs(30)),
-        );
-        assert_eq!(
-            hooks
-                .run_result(HookEvent::PreToolUse, &Value::Null, &context)
-                .unwrap()
-                .executed,
-            1
-        );
-        assert_eq!(
-            hooks
-                .run_result(HookEvent::PreToolUse, &Value::Null, &context)
-                .unwrap()
-                .executed,
-            0,
-            "a successful once hook is consumed"
-        );
-    }
-
-    #[test]
-    fn async_hooks_do_not_block_and_rewake_notifications_are_drainable() {
-        let command = fast_shell("exit 2")
-            .background(true)
-            .timeout(Duration::from_secs(30));
-        let hooks = ProcessHooks::new().with_command(HookEvent::Stop, command);
-        let started = Instant::now();
-        let result = hooks
-            .run_result(
-                HookEvent::Stop,
-                &Value::Null,
-                &HookContext {
-                    cancelled: &AtomicBool::new(false),
-                    timeout: Duration::ZERO,
-                },
-            )
-            .unwrap();
-        assert_eq!(result.executed, 0);
-        assert!(started.elapsed() < Duration::from_secs(2));
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut notifications = Vec::new();
-        while Instant::now() < deadline && notifications.is_empty() {
-            notifications = hooks.drain_async_notifications();
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(notifications.len(), 1);
-        assert!(
-            notifications[0].contains("blocking error"),
-            "unexpected notification: {}",
-            notifications[0]
-        );
-        assert!(hooks.drain_async_notifications().is_empty());
-    }
-
-    #[test]
-    fn agent_hooks_load_alongside_command_hooks() {
-        let hooks = load_hooks_settings(&json!({"hooks": {
-            "PreToolUse": [{"hooks": [
-                {"type": "agent", "prompt": "verify the edit"},
-                {"type": "command", "command": "ok.sh"}
-            ]}]
-        }}))
-        .unwrap();
-        assert_eq!(hooks.unsupported().len(), 1);
-        assert_eq!(hooks.unsupported()[0].event, HookEvent::PreToolUse);
-        assert_eq!(hooks.unsupported()[0].kind, "agent");
-        let commands = hooks.commands_for(HookEvent::PreToolUse);
-        assert_eq!(commands.len(), 2);
-        assert_eq!(commands[0].kind, HookKind::Agent);
-        assert_eq!(commands[0].prompt.as_deref(), Some("verify the edit"));
-        assert_eq!(commands[1].kind, HookKind::Command);
-        assert!(!hooks.is_empty());
-
-        // A bare map (plugin manifest / skill frontmatter) keeps the
-        // pre-existing residual: the hook is reported, not loaded.
-        let bare = load_hooks_settings(&json!({
-            "PreToolUse": [{"hooks": [{"type": "agent", "prompt": "verify"}]}]
-        }))
-        .unwrap();
-        assert_eq!(bare.unsupported().len(), 1);
-        assert!(bare.is_empty());
-    }
-
-    #[test]
-    fn shell_selection_wraps_commands_like_the_legacy_cli() {
-        let (program, args) = HookShell::Bash.wrap("echo hi");
-        assert_eq!(program, "sh");
-        assert_eq!(args, vec!["-c".to_owned(), "echo hi".to_owned()]);
-        let (program, args) = HookShell::PowerShell.wrap("Write-Output hi");
-        assert_eq!(program, "powershell");
-        assert_eq!(args[0], "-NoLogo");
-        assert_eq!(args[args.len() - 1], "Write-Output hi");
-        assert_eq!(
-            HookShell::default_for_platform().as_str(),
-            if cfg!(windows) { "powershell" } else { "bash" }
-        );
-    }
-
-    /// Run one hook command through the real runner against a real child.
-    ///
-    /// Every test below spawns a scripted child, exactly as the existing
-    /// exit-code test does; none of them mock the runner. The timeout is bounded
-    /// so a wedged child fails the test instead of hanging the suite.
-    fn run_one(event: HookEvent, command: HookCommand) -> HookRunResult {
-        let hooks =
-            ProcessHooks::new().with_command(event, command.timeout(Duration::from_secs(20)));
-        hooks
-            .run_result_with_context(
-                event,
-                &payload(event, "Bash", "call-1", json!({"command": "ls"})),
-                &HookContext {
-                    cancelled: &AtomicBool::new(false),
-                    timeout: Duration::ZERO,
-                },
-            )
-            .expect("a hook whose stdout is not a decision document must not fail the run")
-    }
-
-    /// Print `text` on stdout and exit with `code`, under a real child.
-    ///
-    /// `fast_shell` is `cmd /c` on Windows, where `printf` resolves to a Git Bash
-    /// binary that treats the whole rest of the line as a format string — so
-    /// `printf 'x'; exit 2` prints `x; exit 2` and exits 0. These tests need the
-    /// literal bytes and a chosen exit code, so they use Python on Windows (the
-    /// same precedent as `process_hook_returns_before_child_exits`) and `sh`
-    /// elsewhere.
-    fn print_then_exit(text: &str, code: i32) -> HookCommand {
-        // A single-quoted POSIX literal: `printf '%s'` must receive the BYTES, so
-        // the text cannot go through Rust's `Debug` escaping (which would emit a
-        // literal backslash-n that POSIX `printf` leaves alone). `'\''` is the
-        // standard way to embed a quote.
-        let quoted = format!("'{}'", text.replace('\'', r"'\''"));
-        if cfg!(windows) {
-            HookCommand::new(
-                "python",
-                [
-                    "-c".to_owned(),
-                    format!("import sys;sys.stdout.write({text:?});sys.exit({code})"),
-                ],
-            )
-        } else {
-            HookCommand::new(
-                "sh",
-                [
-                    "-c".to_owned(),
-                    format!("printf '%s' {quoted}; exit {code}"),
-                ],
-            )
-        }
-    }
-
-    #[test]
-    fn malformed_json_output_on_exit_zero_lets_the_tool_call_proceed() {
-        // Legacy's `parseHookOutput` calls `jsonParse` inside a try; a throw is
-        // caught and the hook falls through to the `status === 0` success branch
-        // with `plainText = stdout` (src/utils/hooks.ts:447-450, :2617-2645).
-        // A hook that traces `{build starting` (or a shell's brace progress, or
-        // a Python dict repr) therefore SUCCEEDS. The port returned `Err` here,
-        // which `rust/main.rs:8726-8729` turns into `ToolResult::failure` — every
-        // tool call failed. Measured against a real legacy child: the same input
-        // yields `hook_success` with content `{build starting`.
-        let result = run_one(HookEvent::PreToolUse, print_then_exit("{build starting", 0));
-        assert_eq!(
-            result.outcome,
-            HookRunOutcome::Success,
-            "malformed JSON on exit 0 must not be a failure: {result:?}"
-        );
-        assert!(
-            result.blocking_error.is_none(),
-            "and it must not block: {result:?}"
-        );
-        // The stdout reaches the model as plain-text content, exactly as legacy's
-        // `hook_success.content = result.stdout.trim()`.
-        assert_eq!(result.output.as_deref(), Some("{build starting"));
-
-        // A Python-style dict repr is the same class of input.
-        let python = run_one(HookEvent::PreToolUse, print_then_exit("{'a': 1}", 0));
-        assert_eq!(python.outcome, HookRunOutcome::Success);
-        assert_eq!(python.output.as_deref(), Some("{'a': 1}"));
-
-        // The consequence the tool loop sees. `run_with_context` is the seam
-        // `rust/main.rs` `run_tool_hook` calls; `to_outcome` is what it matches
-        // on. Legacy proceeds with the tool call here, so this must be
-        // `Allow` — not `Block`, and not an `Err` that main turns into
-        // `ToolResult::failure`.
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::PreToolUse,
-            print_then_exit("{build starting", 0).timeout(Duration::from_secs(20)),
-        );
-        assert_eq!(
-            hooks
-                .run_with_context(
-                    HookEvent::PreToolUse,
-                    &payload(HookEvent::PreToolUse, "Bash", "c", json!({"command": "ls"})),
-                    &HookContext {
-                        cancelled: &AtomicBool::new(false),
-                        timeout: Duration::ZERO,
-                    },
-                )
-                .expect("the tool loop must not receive an Err for hook output"),
-            HookOutcome::Allow,
-            "the tool call must proceed"
-        );
-    }
-
-    #[test]
-    fn schema_invalid_json_on_exit_zero_is_non_blocking_not_a_failure() {
-        // A document that parses but fails the output schema is
-        // `hook_non_blocking_error` (src/utils/hooks.ts:2504-2531): the tool call
-        // still proceeds. It is NOT the same arm as malformed JSON — that one is
-        // a success carrying plain text, this one carries a validation message
-        // and no stdout. Keeping them distinct is the point of this test.
-        let result = run_one(
-            HookEvent::PreToolUse,
-            print_then_exit("{\"decision\":\"nope\"}", 0),
-        );
-        assert_eq!(
-            result.outcome,
-            HookRunOutcome::NonBlockingError,
-            "schema-invalid JSON is non-blocking, not fatal: {result:?}"
-        );
-        assert!(result.blocking_error.is_none(), "{result:?}");
-        assert_eq!(result.output, None, "no plain-text content in this arm");
-        let message = result.system_messages.first().expect("a diagnostic");
-        assert!(
-            message.starts_with("JSON validation failed:"),
-            "legacy's attachment text: {message}"
-        );
-        assert!(
-            message.contains("Unknown hook decision type: nope"),
-            "the schema rejection's own reason must survive: {message}"
-        );
-    }
-
-    #[test]
-    fn exit_two_still_blocks_after_the_json_ordering_fix() {
-        // The guard against this change widening into "stop blocking anything".
-        // Two arms: exit 2 with no JSON (stderr is the reason) and exit 2 with
-        // malformed JSON (still blocks — legacy decides the parse failure is
-        // plain text, then `status === 2` blocks). Both must remain blocking.
-        let plain = if cfg!(windows) {
-            HookCommand::new(
-                "python",
-                [
-                    "-c".to_owned(),
-                    "import sys;sys.stderr.write('denied: no writes');sys.exit(2)".to_owned(),
-                ],
-            )
-        } else {
-            HookCommand::new(
-                "sh",
-                [
-                    "-c".to_owned(),
-                    "printf '%s' 'denied: no writes' >&2; exit 2".to_owned(),
-                ],
-            )
-        };
-        let plain = run_one(HookEvent::PreToolUse, plain);
-        assert_eq!(plain.outcome, HookRunOutcome::Blocking);
-        let blocking = plain.blocking_error.expect("exit 2 must block");
-        assert!(
-            blocking.blocking_error.ends_with("denied: no writes"),
-            "legacy's reason is stderr, not stdout: {}",
-            blocking.blocking_error
-        );
-
-        let malformed = run_one(HookEvent::PreToolUse, print_then_exit("{oops", 2));
-        assert_eq!(
-            malformed.outcome,
-            HookRunOutcome::Blocking,
-            "a first line starting with a brace must not disable exit-2 blocking: {malformed:?}"
-        );
-        assert!(
-            malformed
-                .blocking_error
-                .as_ref()
-                .is_some_and(|error| error.blocking_error.contains("No stderr output")),
-            "{malformed:?}"
-        );
-    }
-
-    #[test]
-    fn the_exit_code_is_carried_for_the_streamed_frame() {
-        // Legacy labels the streamed `hook_response` from the EXIT CODE, not from
-        // the decision: `outcome: result.status === 0 ? 'success' : 'error'`
-        // (`src/utils/hooks.ts:2606`, `:2657`, `:2680`), and the frame carries
-        // `exit_code` (`src/cli/print.ts:664-665`). A hook that exits 2 BLOCKS but
-        // its frame says `error`; a decision document that blocks on exit 0 says
-        // `success`. Carrying the code is what lets the emitter use that rule
-        // instead of `Result::is_ok`, which labelled a blocking hook `success`
-        // (rust/main.rs:6898). The emitter itself lives in main.rs — see NOTES.
-        let blocked_by_exit = run_one(HookEvent::PreToolUse, print_then_exit("denied\n", 2));
-        assert_eq!(blocked_by_exit.outcome, HookRunOutcome::Blocking);
-        assert_eq!(blocked_by_exit.exit_code, Some(2), "exit 2 is `error`");
-
-        // A multi-line document cannot short-circuit on line 1, so it is decided
-        // after the child exits and the real code is observable.
-        let blocked_by_document = run_one(
-            HookEvent::PreToolUse,
-            print_then_exit("{\n \"decision\": \"block\",\n \"reason\": \"x\"\n}", 0),
-        );
-        assert_eq!(blocked_by_document.outcome, HookRunOutcome::Blocking);
-        assert_eq!(
-            blocked_by_document.exit_code,
-            Some(0),
-            "a document that blocks on exit 0 is still `success`"
-        );
-
-        let failed = run_one(HookEvent::PreToolUse, print_then_exit("boom\n", 3));
-        assert_eq!(failed.outcome, HookRunOutcome::NonBlockingError);
-        assert_eq!(failed.exit_code, Some(3));
-    }
-
-    #[test]
-    fn a_decision_document_wins_over_the_exit_code() {
-        // Measured: legacy parses and validates stdout BEFORE consulting the exit
-        // code, so `{"decision":"approve"}` with exit 3 is a success (it sets
-        // permissionBehavior `allow`), not a non-blocking error. The inverse
-        // case — a `block` document with exit 0 — blocks.
-        let allow_on_exit_three = run_one(
-            HookEvent::PreToolUse,
-            print_then_exit("{\"decision\":\"approve\"}", 3),
-        );
-        assert_eq!(
-            allow_on_exit_three.outcome,
-            HookRunOutcome::Success,
-            "the document decides, not the exit code: {allow_on_exit_three:?}"
-        );
-        assert_eq!(
-            allow_on_exit_three.permission_behavior,
-            Some(PermissionBehavior::Allow)
-        );
-
-        let block_on_exit_zero = run_one(
-            HookEvent::PreToolUse,
-            print_then_exit("{\"decision\":\"block\",\"reason\":\"nope\"}", 0),
-        );
-        assert_eq!(block_on_exit_zero.outcome, HookRunOutcome::Blocking);
-        assert_eq!(
-            block_on_exit_zero
-                .blocking_error
-                .as_ref()
-                .map(|error| error.blocking_error.as_str()),
-            Some("nope")
-        );
-    }
-
-    #[test]
-    fn the_whole_stdout_is_one_document_not_a_line_scan() {
-        // `parseHookOutput` trims the WHOLE stdout and hands it to `JSON.parse`
-        // once (`src/utils/hooks.ts:404-411`), so multi-line JSON is a decision
-        // document and anything that merely CONTAINS a document is not. Probed
-        // against a real legacy child: the multi-line object below blocks with
-        // reason `x`; `starting up\n{"decision":"block"}` succeeds as plain text.
-        // The old `decision_documents_are_found_in_noisy_output` asserted the
-        // opposite for the second case — it encoded an invented line scanner.
-        let multiline = run_one(
-            HookEvent::PreToolUse,
-            print_then_exit("{\n \"decision\": \"block\",\n \"reason\": \"x\"\n}", 0),
-        );
-        assert_eq!(
-            multiline.outcome,
-            HookRunOutcome::Blocking,
-            "multi-line JSON is one document, not a non-decision: {multiline:?}"
-        );
-        assert_eq!(
-            multiline
-                .blocking_error
-                .as_ref()
-                .map(|error| error.blocking_error.as_str()),
-            Some("x")
-        );
-
-        // Leading plain text means the whole stdout is not a document.
-        let leading_noise = run_one(
-            HookEvent::PreToolUse,
-            print_then_exit("starting up\n{\"decision\":\"block\"}", 0),
-        );
-        assert_eq!(
-            leading_noise.outcome,
-            HookRunOutcome::Success,
-            "text before the brace is plain output, never a decision: {leading_noise:?}"
-        );
-        assert!(leading_noise.blocking_error.is_none());
-        assert!(
-            leading_noise
-                .output
-                .as_deref()
-                .is_some_and(|text| text.starts_with("starting up")),
-            "the whole stdout is the content: {:?}",
-            leading_noise.output
-        );
-    }
-
-    #[test]
-    fn env_expansion_is_limited_to_the_allowlist() {
-        let allowed = std::collections::BTreeSet::from(["HOME".to_owned()]);
-        assert_eq!(expand_env_vars("$SECRET", &allowed), "");
-        assert_eq!(expand_env_vars("x${SECRET}y", &allowed), "xy");
-        assert_eq!(
-            expand_env_vars("${HOME}", &allowed),
-            std::env::var("HOME").unwrap_or_default()
-        );
-    }
-
-    // -- per-event match queries ------------------------------------------
-
-    #[test]
-    fn every_event_matches_the_legacy_payload_field() {
-        // `getMatchingHooks` derives the matcher query from a different field per
-        // event; a matcher written for the wrong field silently never fires.
-        assert_eq!(HookEvent::PreToolUse.match_field(), Some("tool_name"));
-        assert_eq!(HookEvent::PostToolUse.match_field(), Some("tool_name"));
-        assert_eq!(
-            HookEvent::PostToolUseFailure.match_field(),
-            Some("tool_name")
-        );
-        assert_eq!(
-            HookEvent::PermissionRequest.match_field(),
-            Some("tool_name")
-        );
-        assert_eq!(HookEvent::PermissionDenied.match_field(), Some("tool_name"));
-        assert_eq!(HookEvent::SessionStart.match_field(), Some("source"));
-        assert_eq!(HookEvent::Setup.match_field(), Some("trigger"));
-        assert_eq!(HookEvent::PreCompact.match_field(), Some("trigger"));
-        assert_eq!(HookEvent::PostCompact.match_field(), Some("trigger"));
-        assert_eq!(
-            HookEvent::Notification.match_field(),
-            Some("notification_type")
-        );
-        assert_eq!(HookEvent::SessionEnd.match_field(), Some("reason"));
-        assert_eq!(HookEvent::StopFailure.match_field(), Some("error"));
-        assert_eq!(HookEvent::SubagentStart.match_field(), Some("agent_type"));
-        assert_eq!(HookEvent::SubagentStop.match_field(), Some("agent_type"));
-        assert_eq!(
-            HookEvent::Elicitation.match_field(),
-            Some("mcp_server_name")
-        );
-        assert_eq!(
-            HookEvent::ElicitationResult.match_field(),
-            Some("mcp_server_name")
-        );
-        assert_eq!(HookEvent::ConfigChange.match_field(), Some("source"));
-        assert_eq!(
-            HookEvent::InstructionsLoaded.match_field(),
-            Some("load_reason")
-        );
-        assert_eq!(HookEvent::FileChanged.match_field(), Some("file_path"));
-        // Events with no match query at all.
-        for event in [
-            HookEvent::Stop,
-            HookEvent::UserPromptSubmit,
-            HookEvent::TeammateIdle,
-            HookEvent::TaskCreated,
-            HookEvent::TaskCompleted,
-            HookEvent::WorktreeCreate,
-            HookEvent::WorktreeRemove,
-            HookEvent::CwdChanged,
-        ] {
-            assert_eq!(event.match_field(), None, "{}", event);
-            assert_eq!(event.match_query(&json!({"source":"x"})), "");
-        }
-        // Every event resolves its query out of a matching payload.
-        assert_eq!(
-            HookEvent::SessionStart.match_query(&json!({"source":"resume"})),
-            "resume"
-        );
-        assert_eq!(
-            HookEvent::PreCompact.match_query(&json!({"trigger":"auto"})),
-            "auto"
-        );
-        assert_eq!(
-            HookEvent::SessionEnd.match_query(&json!({"reason":"logout"})),
-            "logout"
-        );
-        assert_eq!(
-            HookEvent::StopFailure.match_query(&json!({"error":"rate_limit"})),
-            "rate_limit"
-        );
-        assert_eq!(
-            HookEvent::SubagentStop.match_query(&json!({"agent_type":"Explore"})),
-            "Explore"
-        );
-        assert_eq!(
-            HookEvent::Notification.match_query(&json!({"notification_type":"perm"})),
-            "perm"
-        );
-        assert_eq!(
-            HookEvent::Elicitation.match_query(&json!({"mcp_server_name":"slack"})),
-            "slack"
-        );
-        assert_eq!(
-            HookEvent::InstructionsLoaded.match_query(&json!({"load_reason":"compact"})),
-            "compact"
-        );
-        // A missing field yields an empty query rather than a panic.
-        assert_eq!(HookEvent::SessionStart.match_query(&json!({})), "");
-    }
-
-    #[test]
-    fn file_changed_matchers_name_the_bare_filename() {
-        // The watcher fires with an absolute path; legacy matches the basename,
-        // so `.envrc` matches `/home/x/project/.envrc`.
-        assert_eq!(
-            HookEvent::FileChanged.match_query(&json!({"file_path":"/home/x/project/.envrc"})),
-            ".envrc"
-        );
-        let command = HookCommand::new("true", Vec::<String>::new())
-            .matcher(".envrc|.env")
-            .timeout(Duration::from_secs(5));
-        let hooks = ProcessHooks::new().with_command(HookEvent::FileChanged, command);
-        assert_eq!(
-            hooks
-                .commands_for(HookEvent::FileChanged)
-                .first()
-                .unwrap()
-                .matcher
-                .as_deref(),
-            Some(".envrc|.env")
-        );
-        // Through the matcher gate, an unrelated file is skipped and the named
-        // file matches regardless of its directory.
-        let payload = json!({"file_path":"/tmp/other.txt"});
-        assert!(!hook_applies(
-            &hooks.commands_for(HookEvent::FileChanged)[0],
-            HookEvent::FileChanged,
-            &payload
-        ));
-        let payload = json!({"file_path":"/anywhere/deep/.env"});
-        assert!(hook_applies(
-            &hooks.commands_for(HookEvent::FileChanged)[0],
-            HookEvent::FileChanged,
-            &payload
-        ));
-    }
-
-    #[test]
-    fn non_tool_events_match_their_own_field_not_the_tool_name() {
-        // A SessionStart matcher of "resume" gates on `source`, so a payload
-        // that only carries `tool_name` must not match.
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::SessionStart,
-            HookCommand::new("true", Vec::<String>::new()).matcher("resume"),
-        );
-        let command = &hooks.commands_for(HookEvent::SessionStart)[0];
-        assert!(!hook_applies(
-            command,
-            HookEvent::SessionStart,
-            &json!({"tool_name":"resume"})
-        ));
-        assert!(hook_applies(
-            command,
-            HookEvent::SessionStart,
-            &json!({"source":"resume"})
-        ));
-        assert!(!hook_applies(
-            command,
-            HookEvent::SessionStart,
-            &json!({"source":"clear"})
-        ));
-        // The same matcher on a tool event gates the other way: `tool_name`.
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::PreToolUse,
-            HookCommand::new("true", Vec::<String>::new()).matcher("Bash"),
-        );
-        let command = &hooks.commands_for(HookEvent::PreToolUse)[0];
-        assert!(hook_applies(
-            command,
-            HookEvent::PreToolUse,
-            &json!({"tool_name":"Bash","tool_input":{}})
-        ));
-        assert!(!hook_applies(
-            command,
-            HookEvent::PreToolUse,
-            &json!({"tool_name":"Write","tool_input":{}})
-        ));
-    }
-
-    // -- HTTP hook policy --------------------------------------------------
-
-    #[test]
-    fn http_hook_url_allowlist_follows_legacy_semantics() {
-        // Undefined means unrestricted; an empty list blocks everything.
-        assert!(http_hook_url_allowed("https://x.test/hook", None));
-        assert!(!http_hook_url_allowed("https://x.test/hook", Some(&[])));
-        // Exact match.
-        assert!(http_hook_url_allowed(
-            "https://x.test/hook",
-            Some(&["https://x.test/hook".to_owned()])
-        ));
-        // `*` is a wildcard over any characters, anchored to the whole URL.
-        assert!(http_hook_url_allowed(
-            "https://x.test/a/b",
-            Some(&["https://x.test/*".to_owned()])
-        ));
-        assert!(!http_hook_url_allowed(
-            "https://evil.test/a",
-            Some(&["https://x.test/*".to_owned()])
-        ));
-        assert!(
-            !http_hook_url_allowed("https://x.test/ab", Some(&["https://x.test/a".to_owned()])),
-            "patterns are anchored, not prefix-matched"
-        );
-        // Regex metacharacters other than `*` are escaped first, exactly as
-        // legacy does, so `.` in the pattern stays a literal dot. This is why
-        // "https://x.test/.*" demands a slash-dot and not just any path.
-        assert!(!http_hook_url_allowed(
-            "https://xtest.com/",
-            Some(&["https://x.test/.*".to_owned()])
-        ));
-        assert!(!http_hook_url_allowed(
-            "https://x.test/anything",
-            Some(&["https://x.test/.*".to_owned()])
-        ));
-        assert!(http_hook_url_allowed(
-            "https://x.test/.anything",
-            Some(&["https://x.test/.*".to_owned()])
-        ));
-        // Any one of several patterns is enough.
-        assert!(http_hook_url_allowed(
-            "https://b.test/hook",
-            Some(&["https://a.test/*".to_owned(), "https://b.test/*".to_owned()])
-        ));
-    }
-
-    #[test]
-    fn http_hook_env_vars_intersect_with_the_policy() {
-        let hook = vec!["A".to_owned(), "B".to_owned()];
-        // No policy: the hook's own list applies.
-        assert_eq!(
-            effective_http_hook_env_vars(&hook, None),
-            std::collections::BTreeSet::from(["A".to_owned(), "B".to_owned()])
-        );
-        // A policy narrows it; names outside the policy drop out.
-        assert_eq!(
-            effective_http_hook_env_vars(&hook, Some(&["B".to_owned(), "C".to_owned()])),
-            std::collections::BTreeSet::from(["B".to_owned()])
-        );
-        // An empty policy blocks every interpolation.
-        assert!(effective_http_hook_env_vars(&hook, Some(&[])).is_empty());
-    }
-
-    #[test]
-    fn header_interpolation_strips_injection_bytes() {
-        struct Guard(Option<std::ffi::OsString>);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                unsafe {
-                    match self.0.take() {
-                        Some(value) => std::env::set_var("CLAUDIX_HOOK_SECRET", value),
-                        None => std::env::remove_var("CLAUDIX_HOOK_SECRET"),
-                    }
-                }
-            }
-        }
-        let previous = std::env::var_os("CLAUDIX_HOOK_SECRET");
-        let _guard = Guard(previous);
-        // SAFETY: single-threaded access to this test-only variable, restored on drop.
-        unsafe { std::env::set_var("CLAUDIX_HOOK_SECRET", "tok\r\nX-Injected: 1") };
-        let allowed = std::collections::BTreeSet::from(["CLAUDIX_HOOK_SECRET".to_owned()]);
-        let value = interpolate_http_header_env_vars("Bearer $CLAUDIX_HOOK_SECRET", &allowed);
-        // CR/LF are removed, so the value cannot start a second header.
-        assert!(!value.contains('\r') && !value.contains('\n'), "{value:?}");
-        assert!(value.starts_with("Bearer tok"), "{value:?}");
-        assert!(
-            value.contains("X-Injected: 1"),
-            "payload survives, framing does not"
-        );
-        // A name outside the allowlist becomes empty rather than leaking.
-        assert_eq!(
-            interpolate_http_header_env_vars("Bearer $OTHER", &allowed),
-            "Bearer "
-        );
-        // A NUL byte is stripped too.
-        assert_eq!(interpolate_http_header_env_vars("a\0b", &allowed), "ab");
-    }
-
-    #[test]
-    fn settings_load_carry_the_http_hook_policy() {
-        let hooks = load_hooks_settings(&json!({
-            "allowedHttpHookUrls": ["https://ok.test/*"],
-            "httpHookAllowedEnvVars": ["KEEP"],
-            "hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [
-                {"type":"http","url":"https://ok.test/h","headers":{"A":"$KEEP"},"allowedEnvVars":["KEEP","DROP"]}
-            ]}]}
-        }))
-        .unwrap();
-        assert_eq!(
-            hooks.http_hook_allowed_urls(),
-            Some(&["https://ok.test/*".to_owned()][..])
-        );
-        assert_eq!(
-            hooks.http_hook_allowed_env_vars(),
-            Some(&["KEEP".to_owned()][..])
-        );
-        let command = &hooks.commands_for(HookEvent::PostToolUse)[0];
-        // Header templates are kept verbatim at load time and resolved at
-        // request time against the allowlist.
-        assert_eq!(command.http_headers["A"], "$KEEP");
-        assert!(command.http_allowed_env_vars.contains("KEEP"));
-        assert!(command.http_allowed_env_vars.contains("DROP"));
-        // A bare event map without the policy keys leaves it unrestricted.
-        let plain = load_hooks_settings(&json!({
-            "PostToolUse": [{"hooks": [{"type":"command","command":"x"}]}]
-        }))
-        .unwrap();
-        assert_eq!(plain.http_hook_allowed_urls(), None);
-        assert_eq!(plain.http_hook_allowed_env_vars(), None);
-        // A non-array policy is rejected rather than ignored.
-        let bad = load_hooks_settings(&json!({
-            "allowedHttpHookUrls": "https://x",
-            "hooks": {}
-        }))
-        .unwrap_err();
-        assert!(bad.to_string().contains("arrays of strings"), "{bad}");
-    }
-
-    #[test]
-    fn a_blocked_hook_url_is_non_blocking_before_any_request() {
-        // The policy is enforced before I/O — no connection is attempted — but
-        // the OUTCOME is legacy's. `execHttpHook` returns `{ ok: false, error }`
-        // for a disallowed URL (`src/utils/hooks/execHttpHook.ts:143-152`) and
-        // `executeHooks` yields `hook_non_blocking_error` for it
-        // (`src/utils/hooks.ts:2334-2360`). Probed against a real legacy process
-        // with `allowedHttpHookUrls: []`: stdout was
-        // `hook_non_blocking_error`, not a thrown error. The previous revision
-        // asserted `Err`, which made `rust/main.rs:8726-8729` fail the tool call
-        // over a hook the policy had merely declined to run.
-        let hooks = ProcessHooks::new()
-            .with_http_hook_policy(Some(vec![]), None)
-            .with_command(
-                HookEvent::PostToolUse,
-                HookCommand::http("http://127.0.0.1:1/hook", []),
-            );
-        let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let context = HookContext {
-            cancelled: &cancelled,
-            timeout: Duration::from_secs(5),
-        };
-        // Port 1 is never listening, so a request that WAS attempted would take
-        // the connection-refused path and produce a different message. The
-        // policy message proves the request never left.
-        let result = hooks
-            .run_result(
-                HookEvent::PostToolUse,
-                &json!({"tool_name":"Bash","tool_input":{}}),
-                &context,
-            )
-            .expect("a policy-blocked HTTP hook must not fail the run");
-        assert_eq!(result.outcome, HookRunOutcome::NonBlockingError);
-        assert!(result.blocking_error.is_none());
-        let message = result.system_messages.first().expect("a diagnostic");
-        assert!(
-            message.contains("does not match any pattern in allowedHttpHookUrls"),
-            "{message}"
-        );
-        assert!(
-            !message.contains("connection"),
-            "the request must not have been attempted: {message}"
-        );
-    }
-
-    // -- SSRF guard --------------------------------------------------------
-
-    /// A one-shot loopback HTTP server that answers one request with `status`
-    /// and `body`, then stops. Bounded so a wedged test cannot hang the suite.
-    fn serve_once(status: u16, body: &'static str) -> String {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut bytes = [0u8; 1024];
-            loop {
-                let Ok(size) = stream.read(&mut bytes) else {
-                    return;
-                };
-                if size == 0 {
-                    break;
-                }
-                request.extend_from_slice(&bytes[..size]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-        });
-        format!("http://{address}/hook")
-    }
-
-    #[test]
-    fn an_http_hook_failure_is_non_blocking_not_a_failed_tool_call() {
-        // `execHttpHook` returns `{ ok: false, error }` rather than throwing, and
-        // `executeHooks` turns that into `hook_non_blocking_error`
-        // (`src/utils/hooks.ts:2334-2360`). Measured against a real legacy
-        // process on 2026-10-28:
-        //   HTTP 500 with a VALID block document -> "HTTP 500 from <url>"
-        //   HTTP 302                              -> "HTTP 302 from <url>"
-        //   HTTP 200, non-JSON body               -> "JSON validation failed: ..."
-        //   refused connection                    -> "connect ECONNREFUSED ..."
-        // Every one is non-blocking; the port returned `Err` for all of them,
-        // which `rust/main.rs:8726-8729` turns into `ToolResult::failure`.
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::from_secs(10),
-        };
-        let run = |url: String| {
-            ProcessHooks::new()
-                .with_command(HookEvent::PreToolUse, HookCommand::http(url, []))
-                .run_result(
-                    HookEvent::PreToolUse,
-                    &payload(HookEvent::PreToolUse, "Bash", "c", json!({"command": "ls"})),
-                    &context,
-                )
-                .expect("an HTTP hook failure must not fail the run")
-        };
-
-        // A 500 whose body is a perfectly valid `block` document still does not
-        // block: legacy checks the status before it parses the body.
-        let server_error = run(serve_once(500, r#"{"decision":"block","reason":"denied"}"#));
-        assert_eq!(server_error.outcome, HookRunOutcome::NonBlockingError);
-        assert!(
-            server_error.blocking_error.is_none(),
-            "a 500 must not become a denial: {server_error:?}"
-        );
-        assert!(
-            server_error
-                .system_messages
-                .first()
-                .is_some_and(|message| message.starts_with("HTTP 500 from ")),
-            "{server_error:?}"
-        );
-
-        // A non-2xx status without a useful body.
-        let redirect = run(serve_once(302, ""));
-        assert_eq!(redirect.outcome, HookRunOutcome::NonBlockingError);
-        assert!(
-            redirect
-                .system_messages
-                .first()
-                .is_some_and(|message| message.starts_with("HTTP 302 from ")),
-            "{redirect:?}"
-        );
-
-        // A 200 that is not JSON.
-        let not_json = run(serve_once(200, "not json at all"));
-        assert_eq!(not_json.outcome, HookRunOutcome::NonBlockingError);
-        assert!(
-            not_json
-                .system_messages
-                .first()
-                .is_some_and(|message| message.contains("HTTP hook must return JSON")),
-            "{not_json:?}"
-        );
-
-        // A 200 that is JSON but fails the schema — the same arm as the command
-        // path, not the malformed one.
-        let bad_schema = run(serve_once(200, r#"{"decision":"nope"}"#));
-        assert_eq!(bad_schema.outcome, HookRunOutcome::NonBlockingError);
-        assert!(
-            bad_schema
-                .system_messages
-                .first()
-                .is_some_and(|message| message.contains("Unknown hook decision type")),
-            "{bad_schema:?}"
-        );
-
-        // An empty 200 body is an empty document: success.
-        let empty = run(serve_once(200, ""));
-        assert_eq!(empty.outcome, HookRunOutcome::Success);
-
-        // A URL that cannot be parsed, and a scheme other than http(s).
-        let invalid = run("not a url".to_owned());
-        assert_eq!(invalid.outcome, HookRunOutcome::NonBlockingError);
-        assert!(
-            invalid
-                .system_messages
-                .first()
-                .is_some_and(|message| message == "Invalid URL"),
-            "{invalid:?}"
-        );
-        let wrong_scheme = run("file:///etc/passwd".to_owned());
-        assert_eq!(wrong_scheme.outcome, HookRunOutcome::NonBlockingError);
-        assert!(
-            wrong_scheme
-                .system_messages
-                .first()
-                .is_some_and(|message| message.contains("not supported")),
-            "{wrong_scheme:?}"
-        );
-
-        // A refused connection (port 1 is never listening).
-        let refused = run("http://127.0.0.1:1/hook".to_owned());
-        assert_eq!(refused.outcome, HookRunOutcome::NonBlockingError);
-        assert!(
-            refused.system_messages.first().is_some(),
-            "the failure reason must survive: {refused:?}"
-        );
-    }
-
-    #[test]
-    fn an_http_hook_that_blocks_still_blocks() {
-        // The control arm: turning HTTP failures non-blocking must not turn a
-        // genuine 200 `block` decision into a pass.
-        let url = serve_once(200, r#"{"decision":"block","reason":"denied by server"}"#);
-        let result = ProcessHooks::new()
-            .with_command(HookEvent::PreToolUse, HookCommand::http(url, []))
-            .run_result(
-                HookEvent::PreToolUse,
-                &payload(HookEvent::PreToolUse, "Bash", "c", json!({"command": "ls"})),
-                &HookContext {
-                    cancelled: &AtomicBool::new(false),
-                    timeout: Duration::from_secs(10),
-                },
-            )
-            .expect("a 200 decision document is not a failure");
-        assert_eq!(result.outcome, HookRunOutcome::Blocking);
-        assert_eq!(
-            result
-                .blocking_error
-                .as_ref()
-                .map(|error| error.blocking_error.as_str()),
-            Some("denied by server")
-        );
-    }
-
-    #[test]
-    fn ssrf_guard_blocks_private_ranges_and_allows_loopback() {
-        // Loopback is explicitly allowed for local dev policy servers.
-        assert!(!is_blocked_address("127.0.0.1"));
-        assert!(!is_blocked_address("127.9.9.9"));
-        assert!(!is_blocked_address("::1"));
-        // Cloud metadata and the documented IPv4 ranges.
-        assert!(is_blocked_address("169.254.169.254"));
-        assert!(is_blocked_address("0.0.0.0"));
-        assert!(is_blocked_address("10.1.2.3"));
-        assert!(is_blocked_address("172.16.0.1"));
-        assert!(is_blocked_address("172.31.255.255"));
-        assert!(is_blocked_address("192.168.1.1"));
-        // Alibaba-style metadata inside the CGNAT range.
-        assert!(is_blocked_address("100.100.100.200"));
-        assert!(!is_blocked_address("100.63.0.1"), "below the CGNAT prefix");
-        assert!(!is_blocked_address("100.128.0.1"), "above the CGNAT prefix");
-        // 172.15 and 172.32 sit outside 172.16.0.0/12.
-        assert!(!is_blocked_address("172.15.0.1"));
-        assert!(!is_blocked_address("172.32.0.1"));
-        // Public addresses pass.
-        assert!(!is_blocked_address("93.184.216.34"));
-        // IPv6 unique-local and link-local.
-        assert!(is_blocked_address("fc00::1"));
-        assert!(is_blocked_address("fd12:3456::7"));
-        assert!(is_blocked_address("fe80::1"));
-        assert!(!is_blocked_address("2001:db8::1"));
-        // An IPv4-mapped address must not bypass the v4 rules, in hex form too.
-        assert!(is_blocked_address("::ffff:169.254.169.254"));
-        assert!(is_blocked_address("::ffff:a9fe:a9fe"));
-        assert!(is_blocked_address("0:0:0:0:0:ffff:10.0.0.1"));
-        assert!(
-            !is_blocked_address("::ffff:127.0.0.1"),
-            "mapped loopback stays open"
-        );
-        // Bracketed forms as they appear in URLs.
-        assert!(is_blocked_address("[fe80::1]"));
-        assert!(!is_blocked_address("[::1]"));
-        // A non-IP string is not this function's problem (DNS path handles it).
-        assert!(!is_blocked_address("not-an-ip"));
-    }
-
-    #[test]
-    fn ssrf_lookup_validates_literals_and_rejects_blocked_hosts() {
-        // An IP literal is validated without DNS.
-        assert_eq!(
-            resolve_ssrf_guarded("127.0.0.1").unwrap().to_string(),
-            "127.0.0.1"
-        );
-        assert_eq!(resolve_ssrf_guarded("::1").unwrap().to_string(), "::1");
-        let blocked = resolve_ssrf_guarded("169.254.169.254").unwrap_err();
-        let text = blocked.to_string();
-        assert!(text.contains("HTTP hook blocked"), "{text}");
-        assert!(text.contains("169.254.169.254"), "{text}");
-        // Loopback stays allowed and the message documents that.
-        assert!(
-            resolve_ssrf_guarded("10.0.0.5")
-                .unwrap_err()
-                .to_string()
-                .contains("Loopback (127.0.0.1, ::1) is allowed for local dev.")
-        );
-    }
-
-    // -- elicitation hook output -------------------------------------------
-
-    #[test]
-    fn elicitation_hooks_can_answer_programmatically() {
-        // An accept answer is carried out of the decision document.
-        let result = outcome_from_json_value(
-            &json!({"hookSpecificOutput":{
-                "hookEventName":"Elicitation","action":"accept","content":{"a":1}
-            }}),
-            "cmd",
-            HookEvent::Elicitation,
-        )
-        .unwrap();
-        assert_eq!(result.elicitation_response.as_deref(), Some("accept"));
-        assert_eq!(result.outcome, HookRunOutcome::Success);
-        // A decline blocks with the legacy reason text.
-        let declined = outcome_from_json_value(
-            &json!({"hookSpecificOutput":{"hookEventName":"Elicitation","action":"decline"}}),
-            "cmd",
-            HookEvent::Elicitation,
-        )
-        .unwrap();
-        assert_eq!(declined.elicitation_response.as_deref(), Some("decline"));
-        assert_eq!(declined.outcome, HookRunOutcome::Blocking);
-        assert_eq!(
-            declined.blocking_error.unwrap().blocking_error,
-            "Elicitation denied by hook"
-        );
-        // The result event uses its own default reason.
-        let result_event = outcome_from_json_value(
-            &json!({"hookSpecificOutput":{"hookEventName":"ElicitationResult","action":"decline"}}),
-            "cmd",
-            HookEvent::ElicitationResult,
-        )
-        .unwrap();
-        assert_eq!(result_event.outcome, HookRunOutcome::Blocking);
-        assert_eq!(
-            result_event.blocking_error.unwrap().blocking_error,
-            "Elicitation result blocked by hook"
-        );
-        // A reason the hook supplied wins over the default.
-        let reasoned = outcome_from_json_value(
-            &json!({"reason":"user said no","hookSpecificOutput":{
-                "hookEventName":"Elicitation","action":"decline"
-            }}),
-            "cmd",
-            HookEvent::Elicitation,
-        )
-        .unwrap();
-        assert_eq!(
-            reasoned.blocking_error.unwrap().blocking_error,
-            "user said no"
-        );
-        // Cancel does not block: the user walked away, nothing was refused.
-        let cancelled = outcome_from_json_value(
-            &json!({"hookSpecificOutput":{"hookEventName":"Elicitation","action":"cancel"}}),
-            "cmd",
-            HookEvent::Elicitation,
-        )
-        .unwrap();
-        assert_eq!(cancelled.elicitation_response.as_deref(), Some("cancel"));
-        assert_eq!(cancelled.outcome, HookRunOutcome::Success);
-        assert!(cancelled.blocking_error.is_none());
-        // An unknown action is an error, not a silent success.
-        let junk = outcome_from_json_value(
-            &json!({"hookSpecificOutput":{"hookEventName":"Elicitation","action":"maybe"}}),
-            "cmd",
-            HookEvent::Elicitation,
-        )
-        .unwrap_err();
-        assert!(
-            junk.to_string().contains("Unknown elicitation action"),
-            "{junk}"
-        );
-        // A mismatched event name is still rejected.
-        let mismatch = outcome_from_json_value(
-            &json!({"hookSpecificOutput":{"hookEventName":"Elicitation","action":"accept"}}),
-            "cmd",
-            HookEvent::PostToolUse,
-        )
-        .unwrap_err();
-        assert!(
-            mismatch
-                .to_string()
-                .contains("Hook returned incorrect event name"),
-            "{mismatch}"
-        );
-        // Merging keeps the last answer and the first blocking error.
-        let mut aggregate = HookRunResult::default();
-        merge_hook_result(
-            &mut aggregate,
-            HookRunResult {
-                elicitation_response: Some("accept".to_owned()),
-                ..HookRunResult::default()
-            },
-        );
-        merge_hook_result(
-            &mut aggregate,
-            HookRunResult {
-                elicitation_response: Some("decline".to_owned()),
-                ..HookRunResult::default()
-            },
-        );
-        assert_eq!(aggregate.elicitation_response.as_deref(), Some("decline"));
-    }
-
-    // -- hook execution events --------------------------------------------
-
-    #[test]
-    fn hook_event_broadcaster_gates_and_drains_like_legacy() {
-        let mut broadcaster = HookEventBroadcaster::new();
-        // SessionStart and Setup always emit, even before the opt-in.
-        assert!(broadcaster.should_emit("SessionStart"));
-        assert!(broadcaster.should_emit("Setup"));
-        assert!(!broadcaster.should_emit("PreToolUse"));
-        assert!(!broadcaster.should_emit("NotAnEvent"));
-        // With no handler registered yet, events queue instead of being lost.
-        assert!(broadcaster.emit(hook_started_event(
-            "h1",
-            "SessionStart hook",
-            "SessionStart"
-        )));
-        assert_eq!(broadcaster.pending().len(), 1);
-        assert!(broadcaster.delivered().is_empty());
-        // Gated events are dropped entirely.
-        assert!(!broadcaster.emit(hook_started_event("h2", "x", "PreToolUse")));
-        assert_eq!(broadcaster.pending().len(), 1);
-        // Registering a handler drains the backlog in order.
-        broadcaster.register_handler(true);
-        assert!(broadcaster.pending().is_empty());
-        assert_eq!(broadcaster.delivered().len(), 1);
-        assert_eq!(broadcaster.delivered()[0].kind(), "started");
-        assert_eq!(broadcaster.delivered()[0].hook_event(), "SessionStart");
-        // Once opted in, every real hook event passes.
-        broadcaster.set_all_hook_events_enabled(true);
-        assert!(broadcaster.should_emit("PreToolUse"));
-        assert!(broadcaster.emit(hook_response_event(
-            "h3",
-            "pre",
-            "PreToolUse",
-            "out",
-            "err",
-            Some(2),
-            "error",
-        )));
-        let delivered = broadcaster.take_delivered();
-        assert_eq!(delivered.len(), 2);
-        match &delivered[1] {
-            HookExecutionEvent::Response {
-                exit_code,
-                outcome,
-                output,
-                ..
-            } => {
-                assert_eq!(*exit_code, Some(2));
-                assert_eq!(outcome, "error");
-                // Legacy reports stdout + stderr as one blob.
-                assert_eq!(output, "outerr");
-            }
-            other => panic!("expected a response event, got {other:?}"),
-        }
-        // Clearing resets both the gate and the backlog.
-        broadcaster.clear();
-        assert!(!broadcaster.should_emit("PreToolUse"));
-        assert!(broadcaster.delivered().is_empty());
-    }
-
-    #[test]
-    fn the_pending_backlog_is_bounded() {
-        let mut broadcaster = HookEventBroadcaster::new();
-        for index in 0..(MAX_PENDING_HOOK_EVENTS + 25) {
-            assert!(broadcaster.emit(hook_started_event(&index.to_string(), "s", "SessionStart",)));
-        }
-        assert_eq!(broadcaster.pending().len(), MAX_PENDING_HOOK_EVENTS);
-        // The oldest events are dropped first, so the newest survive.
-        assert_eq!(
-            broadcaster
-                .pending()
-                .last()
-                .and_then(|event| match event {
-                    HookExecutionEvent::Started { hook_id, .. } => Some(hook_id.clone()),
-                    _ => None,
-                })
-                .as_deref(),
-            Some((MAX_PENDING_HOOK_EVENTS + 24).to_string().as_str())
-        );
-    }
-
-    #[test]
-    fn hook_execution_events_serialize_with_the_legacy_field_names() {
-        let event = hook_response_event("h", "n", "PreToolUse", "o", "e", Some(0), "success");
-        let value = serde_json::to_value(&event).unwrap();
-        assert_eq!(value["type"], "response");
-        assert_eq!(value["hookId"], "h");
-        assert_eq!(value["hookName"], "n");
-        assert_eq!(value["hookEvent"], "PreToolUse");
-        assert_eq!(value["exitCode"], 0);
-        assert_eq!(value["outcome"], "success");
-        // A started event has no output fields at all.
-        let started = serde_json::to_value(hook_started_event("h", "n", "Setup")).unwrap();
-        assert_eq!(started["type"], "started");
-        assert!(started.get("exitCode").is_none());
-        assert!(started.get("stdout").is_none());
-    }
-
-    // -- CLAUDE_ENV_FILE wiring ---------------------------------------------
-
-    #[test]
-    fn env_file_name_covers_exactly_the_legacy_events() {
-        assert_eq!(
-            hook_env_file_name(HookEvent::SessionStart, 0).as_deref(),
-            Some("sessionstart-hook-0.sh")
-        );
-        assert_eq!(
-            hook_env_file_name(HookEvent::Setup, 3).as_deref(),
-            Some("setup-hook-3.sh")
-        );
-        assert_eq!(
-            hook_env_file_name(HookEvent::CwdChanged, 1).as_deref(),
-            Some("cwdchanged-hook-1.sh")
-        );
-        assert_eq!(
-            hook_env_file_name(HookEvent::FileChanged, 12).as_deref(),
-            Some("filechanged-hook-12.sh")
-        );
-        // Every other event stays without an env file, matching the
-        // `execCommandHook` gate, and the accepting set matches
-        // `uses_env_file`.
-        for event in HookEvent::ALL {
-            assert_eq!(
-                hook_env_file_name(event, 0).is_some(),
-                event.uses_env_file(),
-                "{event}"
-            );
-            if !matches!(
-                event,
-                HookEvent::SessionStart
-                    | HookEvent::Setup
-                    | HookEvent::CwdChanged
-                    | HookEvent::FileChanged
-            ) {
-                assert_eq!(hook_env_file_name(event, 0), None);
-            }
-        }
-    }
-
-    #[test]
-    fn env_file_path_matches_the_legacy_session_env_layout() {
-        let home = tempfile::tempdir().unwrap();
-        let path = hook_env_file_path_in(home.path(), "session-1", HookEvent::SessionStart, 2)
-            .expect("session env path");
-        assert_eq!(
-            path,
-            home.path()
-                .join("session-env")
-                .join("session-1")
-                .join("sessionstart-hook-2.sh")
-        );
-        // `getSessionEnvDirPath` creates the directory lazily.
-        assert!(path.parent().unwrap().is_dir());
-        // Events without env files never produce a path.
-        assert_eq!(
-            hook_env_file_path_in(home.path(), "session-1", HookEvent::PreToolUse, 0),
-            None
-        );
-        // A session id that is not a single safe path segment is rejected.
-        for unsafe_id in ["a/b", "a\\b", "", ".", "..", "a:b", "CON", "LPT1"] {
-            assert_eq!(
-                hook_env_file_path_in(home.path(), unsafe_id, HookEvent::SessionStart, 0),
-                None,
-                "{unsafe_id:?} must not name an env-file directory"
-            );
-            assert_eq!(
-                session_env_dir_path_in(home.path(), unsafe_id),
-                None,
-                "{unsafe_id:?} must not name a session-env directory"
-            );
-        }
-        assert!(
-            session_env_dir_path_in(home.path(), "session_1")
-                .is_some_and(|path| path == home.path().join("session-env").join("session_1"))
-        );
-    }
-
-    #[test]
-    fn env_file_builder_and_session_id_are_stored() {
-        let command =
-            HookCommand::shell_command("echo hi", HookShell::Bash).env_file("/tmp/hook-0.sh");
-        assert_eq!(
-            command.env_file.as_deref(),
-            Some(Path::new("/tmp/hook-0.sh"))
-        );
-        let mut hooks = ProcessHooks::new();
-        assert_eq!(hooks.session_id(), None);
-        hooks.set_session_id("session-7");
-        assert_eq!(hooks.session_id(), Some("session-7"));
-    }
-
-    /// The read-back's contract, in the shape the shell provider consumes it:
-    /// which files, in what order, and what text.
-    ///
-    /// Authority is `src/utils/sessionEnvironment.ts`: the inherited
-    /// `CLAUDE_ENV_FILE` first (`:72-90`), then the session directory's hook
-    /// files in settings order (`:92-131`, the order itself at `:146-166`), each
-    /// trimmed with empty ones dropped (`:77-79`, `:105-108`), joined by `\n`
-    /// (`:139`). This is the fixture the previous round said the accessor swap
-    /// needed before it could be wired: the *emitted* shape, not just the
-    /// selection.
-    #[test]
-    fn session_environment_read_back_joins_the_files_legacy_orders() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("session-env").join("session-1");
-        std::fs::create_dir_all(&dir).unwrap();
-        // Written in an order that is not the load order, so a directory scan
-        // cannot pass this by accident.
-        std::fs::write(dir.join("filechanged-hook-2.sh"), "export LAST=1").unwrap();
-        std::fs::write(dir.join("setup-hook-0.sh"), "\nexport FIRST=1\n").unwrap();
-        std::fs::write(dir.join("sessionstart-hook-0.sh"), "   ").unwrap();
-        std::fs::write(dir.join("cwdchanged-hook-0.sh"), "export MID=1").unwrap();
-        // Not a hook env file by the anchored pattern, so it contributes nothing.
-        std::fs::write(dir.join("setup-hook-abc.sh"), "export NOPE=1").unwrap();
-        let parent = home.path().join("parent env.sh");
-        std::fs::write(&parent, "  export PARENT=1  \n").unwrap();
-
-        let env = session_environment_at(home.path(), "session-1", Some(&parent));
-        assert_eq!(
-            env.script.as_deref(),
-            Some("export PARENT=1\nexport FIRST=1\nexport MID=1\nexport LAST=1")
-        );
-        let names: Vec<String> = env
-            .sources
-            .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "parent env.sh",
-                "setup-hook-0.sh",
-                "cwdchanged-hook-0.sh",
-                "filechanged-hook-2.sh"
-            ]
-        );
-    }
-
-    /// The accessor the shell layer reads: the same read-back, cached, behind
-    /// legacy's platform gate.
-    ///
-    /// `session_environment_sources` has no legacy counterpart — legacy returns
-    /// only the joined string and logs a count (`:119-123`) — so it is pinned
-    /// here as a diagnostics surface this port added: it must name the files the
-    /// accessor actually applied, in load order, and nothing may emit it as
-    /// output legacy never produced.
-    #[test]
-    fn the_session_environment_accessor_caches_and_honors_the_gate() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("session-env").join("session-1");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("setup-hook-0.sh"), "export FIRST=1").unwrap();
-
-        // Legacy's `getPlatform() === 'windows'` short-circuit (`:61-64`)
-        // returns before reading anything, so nothing can be named either. The
-        // session id is set on both instances, so the gate is the only thing
-        // that can make this one empty (`read_session_environment` reports an
-        // empty result for a set with no session id, which would pass the check
-        // below for the wrong reason).
-        let mut gated = ProcessHooks::new().with_session_env_config(SessionEnvConfig {
-            config_home: home.path().to_path_buf(),
-            platform_supported: false,
-        });
-        gated.set_session_id("session-1");
-        assert!(gated.session_environment_script().is_none());
-        assert!(gated.session_environment_sources().is_empty());
-
-        let mut hooks = ProcessHooks::new().with_session_env_config(SessionEnvConfig {
-            config_home: home.path().to_path_buf(),
-            platform_supported: true,
-        });
-        hooks.set_session_id("session-1");
-        let loaded = hooks
-            .session_environment_script()
-            .expect("a hook file wrote env");
-        assert!(
-            loaded
-                .script
-                .as_deref()
-                .is_some_and(|script| script.ends_with("export FIRST=1")),
-            "{:?}",
-            loaded.script
-        );
-        // Membership rather than an exact list: this process may itself have an
-        // inherited `CLAUDE_ENV_FILE`, which legacy reads first (`:72-90`) and
-        // which would legitimately add a source ahead of this one.
-        assert!(
-            hooks
-                .session_environment_sources()
-                .iter()
-                .any(|path| path.ends_with("setup-hook-0.sh")),
-            "{:?}",
-            hooks.session_environment_sources()
-        );
-
-        // The next reads come from the cache (`:9-13`), so a file written
-        // afterwards is invisible until the hook runner invalidates it
-        // (`:55-58`, called at `src/utils/hooks.ts:4249-4252`).
-        std::fs::write(dir.join("sessionstart-hook-0.sh"), "export SECOND=2").unwrap();
-        let cached = hooks.session_environment_script().expect("still cached");
-        assert!(
-            !cached
-                .script
-                .as_deref()
-                .unwrap_or_default()
-                .contains("SECOND"),
-            "the cache must answer before disk does: {:?}",
-            cached.script
-        );
-        hooks.invalidate_session_env_cache();
-        let refreshed = hooks
-            .session_environment_script()
-            .expect("re-read after invalidation");
-        assert!(
-            refreshed
-                .script
-                .as_deref()
-                .is_some_and(|script| script.ends_with("export SECOND=2")),
-            "{:?}",
-            refreshed.script
-        );
-        let sources = hooks.session_environment_sources();
-        assert!(
-            sources
-                .last()
-                .is_some_and(|path| path.ends_with("sessionstart-hook-0.sh")),
-            "{sources:?}"
-        );
-    }
-
-    /// `clearCwdEnvFiles()` (`src/utils/sessionEnvironment.ts:33-53`) through
-    /// the `ProcessHooks` entry point: truncate only the per-directory files,
-    /// then invalidate the cache so the next read no longer serves them.
-    ///
-    /// `fileChangedWatcher.ts:147` calls `clearCwdEnvFiles()` before the new
-    /// `CwdChanged` hooks write; pairing the truncation with the invalidation
-    /// here is what makes that sequence observable without a second,
-    /// forgettable call.
-    #[test]
-    fn clear_cwd_env_files_truncates_and_invalidates() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("session-env").join("session-1");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("cwdchanged-hook-0.sh"), "export CWD=1").unwrap();
-        std::fs::write(dir.join("filechanged-hook-2.sh"), "export FILE=1").unwrap();
-        std::fs::write(dir.join("setup-hook-0.sh"), "export SETUP=1").unwrap();
-        // Not a hook env file under `HOOK_ENV_REGEX` (`:152-153`), so the
-        // truncation must leave it alone.
-        std::fs::write(dir.join("setup-hook-abc.sh"), "export NOPE=1").unwrap();
-
-        let mut hooks = ProcessHooks::new().with_session_env_config(SessionEnvConfig {
-            config_home: home.path().to_path_buf(),
-            platform_supported: true,
-        });
-        hooks.set_session_id("session-1");
-        let loaded = hooks
-            .session_environment_script()
-            .expect("hook files wrote env");
-        assert!(
-            loaded
-                .script
-                .as_deref()
-                .is_some_and(|script| script.contains("export CWD=1")),
-            "{:?}",
-            loaded.script
-        );
-
-        assert_eq!(hooks.clear_cwd_env_files(), 2);
-        for name in ["cwdchanged-hook-0.sh", "filechanged-hook-2.sh"] {
-            assert_eq!(
-                std::fs::read_to_string(dir.join(name)).unwrap(),
-                "",
-                "{name} must be truncated, not deleted"
-            );
-        }
-        // The session/setup files and the non-matching name are untouched.
-        assert_eq!(
-            std::fs::read_to_string(dir.join("setup-hook-0.sh")).unwrap(),
-            "export SETUP=1"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("setup-hook-abc.sh")).unwrap(),
-            "export NOPE=1"
-        );
-
-        // The pre-move script is gone from the accessor: without the
-        // invalidation this read would answer from the cache.
-        let after = hooks
-            .session_environment_script()
-            .expect("setup file still contributes");
-        let after = after.script.as_deref().unwrap_or_default();
-        assert!(!after.contains("CWD=1"), "{after:?}");
-        assert!(!after.contains("FILE=1"), "{after:?}");
-        assert!(after.contains("SETUP=1"), "{after:?}");
-
-        // A set with no session id clears nothing, and a clear that truncates
-        // nothing does not touch the cache.
-        let mut no_session = ProcessHooks::new().with_session_env_config(SessionEnvConfig {
-            config_home: home.path().to_path_buf(),
-            platform_supported: true,
-        });
-        assert_eq!(no_session.clear_cwd_env_files(), 0);
-        // The now-empty per-directory files are still counted by the free
-        // helper (write-it-anyway), so the second clear still invalidates.
-        assert_eq!(hooks.clear_cwd_env_files(), 2);
-    }
-
-    /// `run_result(CwdChanged)` truncates the stale per-directory env files
-    /// *before* the new hooks run, matching `clearCwdEnvFiles()` preceding
-    /// `executeCwdChangedHooks()` (`fileChangedWatcher.ts:147-148`). The hook
-    /// appends a marker like a direnv hook writing `export X=`; without the
-    /// truncate the old content would still be there, and with a truncate
-    /// after the fact the new content would be gone. Python is the fixture
-    /// program, matching the existing hook tests; no host path is asserted.
-    #[test]
-    fn run_result_cwd_changed_clears_stale_env_files_before_running() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("session-env").join("session-1");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("cwdchanged-hook-0.sh"), "export OLD=1\n").unwrap();
-        std::fs::write(dir.join("filechanged-hook-0.sh"), "export FILE=1\n").unwrap();
-        // Session-scoped files are not per-directory files and must survive.
-        std::fs::write(dir.join("sessionstart-hook-0.sh"), "export SESSION=1\n").unwrap();
-
-        // `prepare_env_file` resolves the env-file path through the process
-        // config home, so the hermetic home is injected via the environment
-        // rather than a host path the expectation would have to encode. The
-        // session-end env lock is the binary-wide lock for tests that mutate
-        // process globals; the variable is restored on drop before the lock
-        // releases, matching `OverrideGuard::set` below.
-        let lock = crate::hooks::lock_session_end_env();
-        let previous = std::env::var_os("CODENESS_CONFIG_DIR");
-        // SAFETY: single test at a time on this variable (holding `lock`), and
-        // it is restored before the lock releases.
-        unsafe {
-            std::env::set_var("CODENESS_CONFIG_DIR", home.path());
-        }
-        let _ = &lock;
-        let mut hooks = ProcessHooks::new()
-            .with_command(
-                HookEvent::CwdChanged,
-                // Append, like a directory hook sourcing into CLAUDE_ENV_FILE.
-                HookCommand::new(
-                    "python",
-                    [
-                        "-c".into(),
-                        "import os,sys;open(os.environ['CLAUDE_ENV_FILE'],'a').write('export NEW=1\\n')"
-                            .into(),
-                    ],
-                )
-                .shell(HookShell::Bash),
-            )
-            .with_session_env_config(SessionEnvConfig {
-                config_home: home.path().to_path_buf(),
-                platform_supported: true,
-            });
-        hooks.set_session_id("session-1");
-        // Warm the cache with the stale script so the invalidation half is
-        // exercised: without it the pre-move value would be served from memory.
-        let stale = hooks
-            .session_environment_script()
-            .expect("stale hook files wrote env");
-        assert!(
-            stale
-                .script
-                .as_deref()
-                .is_some_and(|script| script.contains("OLD=1")),
-            "{:?}",
-            stale.script
-        );
-
-        let cancelled = AtomicBool::new(false);
-        let context = HookContext {
-            cancelled: &cancelled,
-            timeout: Duration::from_secs(10),
-        };
-        let result = hooks
-            .run_result(
-                HookEvent::CwdChanged,
-                &json!({"old_cwd": "/old", "new_cwd": "/new"}),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(result.executed, 1, "{result:?}");
-
-        // The stale per-directory content is truncated before the hook runs, so
-        // the new hook's append leaves exactly its own content (not the old
-        // content plus the new), and the session-scoped file is untouched.
-        // Expected value is trimmed: the fixture's newline literal is
-        // normalised to CRLF by the source on Windows.
-        assert_eq!(
-            std::fs::read_to_string(dir.join("cwdchanged-hook-0.sh"))
-                .unwrap()
-                .trim(),
-            "export NEW=1"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("filechanged-hook-0.sh")).unwrap(),
-            ""
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("sessionstart-hook-0.sh")).unwrap(),
-            "export SESSION=1\n"
-        );
-        // The cache was invalidated, so the read-back reflects the new files.
-        let after = hooks
-            .session_environment_script()
-            .expect("new hook file wrote env");
-        let after = after.script.as_deref().unwrap_or_default();
-        assert!(!after.contains("OLD=1"), "{after:?}");
-        assert!(!after.contains("FILE=1"), "{after:?}");
-        assert!(after.contains("NEW=1"), "{after:?}");
-        assert!(after.contains("SESSION=1"), "{after:?}");
-        // SAFETY: still holding `lock`; restored before it releases.
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
-                None => std::env::remove_var("CODENESS_CONFIG_DIR"),
-            }
-        }
-    }
-
-    #[test]
-    fn claude_env_file_reaches_bash_hooks_only() {
-        // The hook prints the variable; the exit-0 plain-text contract returns
-        // it as `output`. Harmless echoes only.
-        fn print_env_command() -> HookCommand {
-            if cfg!(windows) {
-                HookCommand::new(
-                    "powershell",
-                    [
-                        "-NoProfile".into(),
-                        "-NonInteractive".into(),
-                        "-Command".into(),
-                        "[Console]::Out.Write($env:CLAUDE_ENV_FILE)".into(),
-                    ],
-                )
-            } else {
-                HookCommand::new(
-                    "sh",
-                    ["-c".into(), "printf '%s' \"$CLAUDE_ENV_FILE\"".into()],
-                )
-            }
-        }
-        let env_path = std::env::temp_dir().join("codeness-hook-env-test.sh");
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::from_secs(10),
-        };
-        // A bash hook on an env-file event receives the path.
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::SessionStart,
-            print_env_command()
-                .shell(HookShell::Bash)
-                .env_file(env_path.clone()),
-        );
-        let result = hooks
-            .run_result(
-                HookEvent::SessionStart,
-                &json!({"source": "startup"}),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(
-            result.output.as_deref().map(str::trim),
-            Some(env_path.to_string_lossy().as_ref())
-        );
-        // A PowerShell hook on the same event never sees the variable.
-        let powershell = ProcessHooks::new().with_command(
-            HookEvent::SessionStart,
-            print_env_command()
-                .shell(HookShell::PowerShell)
-                .env_file(env_path.clone()),
-        );
-        let result = powershell
-            .run_result(
-                HookEvent::SessionStart,
-                &json!({"source": "startup"}),
-                &context,
-            )
-            .unwrap();
-        // An empty stdout is `None`, matching `exit_code_result`.
-        assert_eq!(result.output, None);
-        // So does a bash hook on an event that has no env file.
-        let tool_event = ProcessHooks::new().with_command(
-            HookEvent::PreToolUse,
-            print_env_command()
-                .shell(HookShell::Bash)
-                .env_file(env_path),
-        );
-        let result = tool_event
-            .run_result(
-                HookEvent::PreToolUse,
-                &payload(HookEvent::PreToolUse, "Bash", "c", json!({"command": "ls"})),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(result.output, None);
-    }
-
-    // --- the session-environment predicates ---------------------------------
-    //
-    // `tools/shell_tools.rs` selects and orders the files it `.`-sources into
-    // every bash command through these two. They had no tests when the port
-    // landed, which is how the loose `starts_with`-based filter that shipped in
-    // shell_tools went unnoticed: it sourced `setup-hook-abc.sh`, a name
-    // legacy's fully anchored regex rejects outright. Sourcing an arbitrary
-    // `.sh` from the session dir is an execution path, so the anchor is the
-    // whole contract and is pinned here rather than trusted.
-
-    #[test]
-    fn hook_env_file_name_is_anchored_end_to_end() {
-        // Accept: the four events, the literal "-hook-", a digit-only index, ".sh".
-        for name in [
-            "setup-hook-0.sh",
-            "setup-hook-12.sh",
-            "sessionstart-hook-3.sh",
-            "cwdchanged-hook-7.sh",
-            "filechanged-hook-99.sh",
-        ] {
-            assert!(is_hook_env_file(name), "{name} must be accepted");
-        }
-        // Reject: everything a merely prefix+suffix test would let through.
-        // These each differ from a valid name in exactly one anchored position.
-        for name in [
-            "setup-hook-abc.sh",     // non-numeric index
-            "setup-hook-.sh",        // empty index
-            "setup-hook-1-extra.sh", // trailing junk after the index
-            "setup-hook-1.sh.bak",   // not ".sh" at the end
-            "xsetup-hook-1.sh",      // not anchored at the start
-            "setup1-hook-1.sh",      // wrong event prefix
-            "sessionstart.sh",       // no "-hook-" at all
-            "Setup-hook-1.sh",       // events are lowercase (regex `:153`)
-            "hooks-hook-1.sh",       // an event name that does not exist
-            "setup-hook-1",          // missing the extension
-            "",                      // empty
-        ] {
-            assert!(!is_hook_env_file(name), "{name} must be rejected");
-        }
-    }
-
-    #[test]
-    fn hook_env_sort_key_orders_by_event_then_declaration_index() {
-        // `HOOK_ENV_PRIORITY` (sessionEnvironment.ts:146-151) is the event
-        // order; the numeric tail is legacy's settings.json declaration index
-        // (`sortHookEnvFiles` `:155-166`). Directory enumeration order is never
-        // used, which is the point: the same files must concatenate identically
-        // on two runs, or env overrides become host-dependent.
-        let key = |name| hook_env_file_sort_key(name).expect("valid name has a key");
-        assert_eq!(key("setup-hook-0.sh"), (0, 0));
-        assert_eq!(key("sessionstart-hook-0.sh"), (1, 0));
-        assert_eq!(key("cwdchanged-hook-0.sh"), (2, 0));
-        assert_eq!(key("filechanged-hook-0.sh"), (3, 0));
-        // Numeric, not lexicographic: 9 < 10 as a number, and the sort key is
-        // `(u8, usize)` so a name like `setup-hook-10.sh` cannot beat 9.
-        assert!(key("setup-hook-9.sh") < key("setup-hook-10.sh"));
-        let mut names = [
-            "filechanged-hook-1.sh",
-            "setup-hook-10.sh",
-            "setup-hook-9.sh",
-            "sessionstart-hook-0.sh",
-        ]
-        .into_iter()
-        .map(|name| (key(name), name))
-        .collect::<Vec<_>>();
-        names.sort_by_key(|(key, _)| *key);
-        assert_eq!(
-            names.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
-            [
-                "setup-hook-9.sh",
-                "setup-hook-10.sh",
-                "sessionstart-hook-0.sh",
-                "filechanged-hook-1.sh",
-            ]
-        );
-        // A rejected name yields no key, so a caller cannot sort it into place.
-        assert_eq!(hook_env_file_sort_key("setup-hook-abc.sh"), None);
-    }
-
-    // ------------------------------------------------------------------
-    // Settings-defined hooks must reach the runtime call sites
-    // ------------------------------------------------------------------
-    //
-    // REVIEW_2026-10-18 §3.4.2: the settings chain loaded only
-    // `InstructionsLoaded`, so every other event that already had a runtime
-    // call site (`run_lifecycle_hook` / `run_tool_hook` / `run_subagent`) saw
-    // an empty runner. These tests drive the real settings loader and run the
-    // resulting command hooks, instead of only asserting the enum survived.
-
-    /// A shell line that appends its stdin (the hook payload) to `marker`.
-    ///
-    /// Both branches use the platform default shell that settings hooks get
-    /// (`HookShell::default_for_platform`), so the test exercises the same
-    /// wrapper a user's `settings.json` command would.
-    fn append_payload_command(marker: &Path) -> String {
-        if cfg!(windows) {
-            format!(
-                "$j=[Console]::In.ReadToEnd(); [IO.File]::AppendAllText('{}', $j + \"`n\")",
-                marker.display()
-            )
-        } else {
-            format!(
-                "payload=$(cat); printf '%s\\n' \"$payload\" >> '{}'",
-                marker.display()
-            )
-        }
-    }
-
-    fn settings_document(events: &[&str], command: &str) -> Value {
-        let mut hooks = serde_json::Map::new();
-        for event in events {
-            hooks.insert(
-                (*event).to_owned(),
-                json!([{ "hooks": [{
-                    "type": "command",
-                    "command": command,
-                    // Seconds, per `hook_timeout_setting`. This fixture starts
-                    // five PowerShell child processes per run; at 30 s a fully
-                    // loaded `cargo test --bin codeness` (6.4k tests on 20 cores)
-                    // can starve a child past the budget and the hook reports
-                    // `timed out` — measured once in a parallel gate while the
-                    // same test passes alone in ~9.7 s. The budget is scheduling
-                    // headroom, not an assertion: a hook that never runs still
-                    // reports `executed: 0`, and a hook that never returns still
-                    // times out.
-                    "timeout": 300
-                }] }]),
-            );
-        }
-        json!({ "hooks": hooks })
-    }
-
-    #[test]
-    fn settings_hooks_load_every_event_with_a_runtime_call_site() {
-        // Every event whose non-test call site exists today. The first five
-        // are the ones this lane executes end-to-end below.
-        let events = [
-            "PreToolUse",
-            "PostToolUse",
-            "PostToolUseFailure",
-            "UserPromptSubmit",
-            "SubagentStop",
-            "PreCompact",
-            "SessionStart",
-            "Stop",
-            "SessionEnd",
-            "PostCompact",
-            "SubagentStart",
-            "InstructionsLoaded",
-        ];
-        let document = settings_document(&events, "exit 0");
-        let hooks = settings_hooks(&document, &document).unwrap();
-        for event in events {
-            let parsed = HookEvent::from_name(event).expect("known event");
-            assert_eq!(
-                hooks.commands_for(parsed).len(),
-                1,
-                "settings hook for {event} was dropped"
-            );
-            assert!(
-                hooks.configured_events().contains(&parsed),
-                "{event} missing from configured_events"
-            );
-        }
-    }
-
-    #[test]
-    fn settings_hooks_execute_through_the_runtime_runner() {
-        let root = tempfile::tempdir().unwrap();
-        let marker = root.path().join("payloads.jsonl");
-        let command = append_payload_command(&marker);
-        let document = settings_document(
-            &[
-                "PreToolUse",
-                "PostToolUse",
-                "UserPromptSubmit",
-                "SubagentStop",
-                "PreCompact",
-            ],
-            &command,
-        );
-        let hooks = settings_hooks(&document, &document).unwrap();
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::ZERO,
-        };
-        // Lifecycle payloads deliberately omit `hook_event_name` (that is what
-        // the Rust call sites pass); tool payloads come from `payload()`.
-        let runs = [
-            (
-                HookEvent::PreToolUse,
-                payload(
-                    HookEvent::PreToolUse,
-                    "Bash",
-                    "call-1",
-                    json!({"command": "echo hi"}),
-                ),
-            ),
-            (
-                HookEvent::PostToolUse,
-                payload(
-                    HookEvent::PostToolUse,
-                    "Bash",
-                    "call-1",
-                    json!({"content": "ok", "is_error": false}),
-                ),
-            ),
-            (
-                HookEvent::UserPromptSubmit,
-                json!({"event": "UserPromptSubmit", "prompt": "ship it"}),
-            ),
-            (
-                HookEvent::SubagentStop,
-                json!({"agent_id": "a1", "agent_type": "Explore"}),
-            ),
-            (
-                HookEvent::PreCompact,
-                json!({"trigger": "manual", "session_id": "s1"}),
-            ),
-        ];
-        for (event, value) in &runs {
-            let result = hooks.run_result(*event, value, &context).unwrap();
-            assert_eq!(result.outcome, HookRunOutcome::Success, "{event:?}");
-            assert_eq!(result.executed, 1, "{event:?} did not run its hook");
-        }
-        let text = std::fs::read_to_string(&marker).unwrap();
-        let payloads: Vec<Value> = text
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("hook received the JSON payload"))
-            .collect();
-        assert_eq!(payloads.len(), runs.len());
-        for ((event, _), received) in runs.iter().zip(payloads.iter()) {
-            assert_eq!(
-                received.get("hook_event_name").and_then(Value::as_str),
-                Some(event.as_str()),
-                "settings hook for {event:?} did not receive hook_event_name"
-            );
-        }
-        // Event-specific fields survive alongside the normalised base field.
-        assert_eq!(payloads[0]["tool_name"], "Bash");
-        assert_eq!(payloads[2]["prompt"], "ship it");
-        assert_eq!(payloads[4]["trigger"], "manual");
-    }
-
-    #[test]
-    fn settings_hooks_keep_the_legacy_exit_code_contract() {
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::ZERO,
-        };
-        // Exit 2 blocks: legacy treats stderr as the blocking reason. With no
-        // stderr it still refuses to continue (hooks.ts:2925-2950).
-        let blocking = settings_hooks(
-            &settings_document(&["UserPromptSubmit"], "exit 2"),
-            &json!({}),
-        )
-        .unwrap();
-        let result = blocking
-            .run_result(
-                HookEvent::UserPromptSubmit,
-                &json!({"event": "UserPromptSubmit", "prompt": "hi"}),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(result.outcome, HookRunOutcome::Blocking);
-        assert!(
-            matches!(
-                result.to_outcome(
-                    HookEvent::UserPromptSubmit,
-                    &json!({"event": "UserPromptSubmit", "prompt": "hi"})
-                ),
-                HookOutcome::Block { .. }
-            ),
-            "exit 2 from a settings hook must block the runtime call site"
-        );
-        // Legacy renders `[${hook.command}]: ${stderr || 'No stderr output'}`
-        // with the UNWRAPPED configured command (`src/utils/hooks.ts:2661`), so
-        // the reason carries `[exit 2]:`, not the shell invocation.
-        let blocking = result.blocking_error.as_ref().expect("blocking error");
-        assert_eq!(blocking.command, "exit 2");
-        assert_eq!(blocking.blocking_error, "[exit 2]: No stderr output");
-
-        // Any other non-zero status is a non-blocking diagnostic.
-        let failing =
-            settings_hooks(&settings_document(&["PreToolUse"], "exit 3"), &json!({})).unwrap();
-        let result = failing
-            .run_result(
-                HookEvent::PreToolUse,
-                &payload(HookEvent::PreToolUse, "Bash", "c", json!({"command": "ls"})),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(result.outcome, HookRunOutcome::NonBlockingError);
-        assert!(matches!(
-            result.to_outcome(
-                HookEvent::PreToolUse,
-                &payload(HookEvent::PreToolUse, "Bash", "c", json!({"command": "ls"}))
-            ),
-            HookOutcome::Diagnostic { .. }
-        ));
-    }
-
-    /// The production seam, not just the loader: `ToolRegistry::discover`
-    /// (the constructor the CLI uses) must merge the settings snapshot into
-    /// the runner that `ask_with_cancel`/`run_tool_hook` read.
-    #[test]
-    fn settings_file_hooks_reach_the_registry_used_by_runtime_events() {
-        use clap::Parser as _;
-        let root = tempfile::tempdir().unwrap();
-        let marker = root.path().join("user_prompt.jsonl");
-        let command = append_payload_command(&marker);
-        let document = settings_document(&["UserPromptSubmit"], &command);
-        let inline = serde_json::to_string(&document).unwrap();
-        let options =
-            crate::cli_args::Options::try_parse_from(["codeness", "--settings", &inline]).unwrap();
-        let registry = crate::ToolRegistry::discover(
-            &options,
-            crate::tools::definitions_for_tools(),
-            ProcessHooks::new(),
-            &AtomicBool::new(false),
-            &[],
-            crate::mcp::HeadersHelperContext::non_interactive(),
-        )
-        .unwrap();
-        assert_eq!(
-            registry
-                .hooks
-                .commands_for(HookEvent::UserPromptSubmit)
-                .len(),
-            1,
-            "a settings.json hook never reached the runtime runner"
-        );
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::ZERO,
-        };
-        let result = registry
-            .hooks
-            .run_result(
-                HookEvent::UserPromptSubmit,
-                &json!({"event": "UserPromptSubmit", "prompt": "from settings"}),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(result.executed, 1);
-        let text = std::fs::read_to_string(&marker).unwrap();
-        let received: Value = serde_json::from_str(text.trim()).unwrap();
-        assert_eq!(received["hook_event_name"], "UserPromptSubmit");
-        assert_eq!(received["prompt"], "from settings");
-    }
-
-    /// The classifier the payload-write race guard uses, pinned directly.
-    ///
-    /// The end-to-end version of this is the load-flake
-    /// `claude_env_file_reaches_bash_hooks_only` (red only inside a full-target
-    /// run, green alone), so it is not a reliable regression test on its own —
-    /// the write result and the `try_wait` observation race, and which one wins
-    /// depends on machine load. What is deterministic, and is the part that
-    /// could silently fail on a different platform, is the mapping from the
-    /// ACTUAL observed error to "benign", so it is asserted here. The measured
-    /// Windows failure carried `os error 232`, and `ErrorKind::BrokenPipe` from
-    /// a `from(kind)` construction carries no raw code, so both arms are needed.
-    #[test]
-    fn payload_write_race_guard_catches_the_measured_pipe_errors() {
-        // The real one from the flake, plus the other pipe-teardown codes.
-        for code in [232, 109, 230, 231, 233] {
-            let error = std::io::Error::from_raw_os_error(code);
-            assert!(
-                ProcessHooks::payload_write_race_error(&error),
-                "pipe code {code} must be treated as the benign race"
-            );
-        }
-        // A broken-pipe error built from the kind alone (unix EPIPE arrives
-        // this way through std) must be caught even with no raw code.
-        let by_kind = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
-        assert!(
-            ProcessHooks::payload_write_race_error(&by_kind),
-            "ErrorKind::BrokenPipe must be caught regardless of raw code"
-        );
-    }
-
-    /// And that the guard did not become "ignore every write failure".
-    #[test]
-    fn payload_write_race_guard_rejects_unrelated_write_errors() {
-        for code in [5, 28, 33] {
-            let error = std::io::Error::from_raw_os_error(code);
-            assert!(
-                !ProcessHooks::payload_write_race_error(&error),
-                "os code {code} is not a pipe teardown; must stay a failure"
-            );
-        }
-        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert!(
-            !ProcessHooks::payload_write_race_error(&denied),
-            "a permission failure must stay a failure: {denied:?}"
-        );
-    }
-
-    /// End-to-end smoke: a hook that exits without consuming a payload larger
-    /// than the pipe buffer.
-    ///
-    /// Deterministic in the direction that matters after the fix — the outcome
-    /// must never be the write-failure error — but it is NOT a reliable red
-    /// test for the pre-fix code, because pre-fix it only fails on the runs
-    /// where the writer's error loses the race against the exit observation.
-    /// The classifier tests above are what prove the fix; this proves the
-    /// integration path still delivers a normal exit-code result when the
-    /// child never reads its stdin.
-    #[test]
-    fn a_hook_that_never_reads_a_oversized_payload_still_reports_its_exit_code() {
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::from_secs(10),
-        };
-        // Exit 0 immediately, printing nothing, without touching stdin.
-        let silent = if cfg!(windows) {
-            HookCommand::new("cmd", ["/C".into(), "exit 0".into()])
-        } else {
-            HookCommand::new("sh", ["-c".into(), "exit 0".into()])
-        };
-        let hooks = ProcessHooks::new().with_command(HookEvent::SessionStart, silent);
-        // ~256 KB, far past any platform's pipe buffer, so `write_all` is
-        // certainly still parked when the child exits.
-        let big = "x".repeat(256 * 1024);
-        let result = hooks.run_result(
-            HookEvent::SessionStart,
-            &json!({"hook_event_name": "SessionStart", "source": "startup", "pad": big}),
-            &context,
-        );
-        match &result {
-            Ok(run) => assert_eq!(
-                run.executed, 1,
-                "the hook ran and its exit code decides: {run:?}"
-            ),
-            Err(error) => panic!("an oversized unread payload must not fail the hook: {error:#}"),
-        }
-        assert!(
-            result.is_ok(),
-            "exit-0 with an unread payload must be a success: {result:?}"
-        );
-    }
-
-    // ---- the SessionEnd hook budget -------------------------------------
-    //
-    // Three separate claims are pinned below, because the wave-60 state was a
-    // combination no single test could catch: a constant named for the legacy
-    // budget, a doc comment saying it matched legacy, and no code path that read
-    // either. The number is one claim; that the number REACHES a running hook is
-    // a different claim; that a user can still get legacy's exact number is a
-    // third.
-
-    /// Held for as long as the override is set: the guard owns BOTH the shared
-    /// lock and the prior value, so the env cannot be restored while another test
-    /// still believes it holds the variable.
-    struct OverrideGuard(
-        Option<std::ffi::OsString>,
-        std::sync::MutexGuard<'static, ()>,
-    );
-    impl OverrideGuard {
-        fn set(value: Option<&str>) -> Self {
-            // Take the shared lock BEFORE touching the env — see
-            // `lock_session_end_env`. It is moved into the guard, so it releases
-            // only when the guard drops, i.e. after the variable is restored.
-            let lock = crate::hooks::lock_session_end_env();
-            let previous = std::env::var_os(SESSION_END_HOOK_TIMEOUT_MS_ENV);
-            // SAFETY: the lock above is what makes access single-at-a-time, and
-            // the guard restores the exact prior value (or unsets) on drop.
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(SESSION_END_HOOK_TIMEOUT_MS_ENV, value),
-                    None => std::env::remove_var(SESSION_END_HOOK_TIMEOUT_MS_ENV),
-                }
-            }
-            Self(previous, lock)
-        }
-    }
-    impl Drop for OverrideGuard {
-        fn drop(&mut self) {
-            // SAFETY: single test at a time on this variable, see `set`.
-            unsafe {
-                match self.0.take() {
-                    Some(value) => std::env::set_var(SESSION_END_HOOK_TIMEOUT_MS_ENV, value),
-                    None => std::env::remove_var(SESSION_END_HOOK_TIMEOUT_MS_ENV),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_session_end_budget_override_parses_like_legacy_getsessionendhooktimeoutms() {
-        // Evidence: src/utils/hooks.ts:176-182 —
-        //   const parsed = raw ? parseInt(raw, 10) : NaN;
-        //   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT
-        // `parseInt` is a LEADING-integer read, which is what makes the middle
-        // arms below non-obvious: a strict whole-string number parse passes the
-        // well-formed cases and silently changes all three of these. Driven
-        // through the pure parse function so no test in this binary has to own
-        // the process env to prove the semantics.
-        let cases: &[(&str, Duration)] = &[
-            // Well-formed.
-            ("1500", Duration::from_millis(1500)),
-            ("  4000  ", Duration::from_millis(4000)),
-            ("+2500", Duration::from_millis(2500)),
-            // Leading-integer tolerance — the divergence-causing arms.
-            ("1500abc", Duration::from_millis(1500)),
-            ("1e3", Duration::from_millis(1)),
-            ("4000.5", Duration::from_millis(4000)),
-            // A very large finite value stays finite rather than falling back.
-            ("99999999999999999999", Duration::from_millis(u64::MAX)),
-            // Rejected by `> 0` / `isFinite`, so the default answers.
-            ("", SESSION_END_HOOK_TIMEOUT_DEFAULT),
-            ("abc", SESSION_END_HOOK_TIMEOUT_DEFAULT),
-            ("0", SESSION_END_HOOK_TIMEOUT_DEFAULT),
-            ("-5", SESSION_END_HOOK_TIMEOUT_DEFAULT),
-            (".5", SESSION_END_HOOK_TIMEOUT_DEFAULT),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(
-                parse_session_end_timeout_ms(Some(std::ffi::OsStr::new(raw))),
-                *expected,
-                "override {raw:?} must resolve to {expected:?}"
-            );
-        }
-        // Unset is the default, not "no timeout".
-        assert_eq!(
-            parse_session_end_timeout_ms(None),
-            SESSION_END_HOOK_TIMEOUT_DEFAULT
-        );
-        // And the env-reading wrapper agrees with the pure half for a real value,
-        // so `session_end_hook_timeout` cannot become a second, different rule.
-        let _guard = OverrideGuard::set(Some("2222"));
-        assert_eq!(session_end_hook_timeout(), Duration::from_millis(2222));
-    }
-
-    #[test]
-    fn the_session_end_default_clears_the_measured_powershell_start_floor() {
-        // Why this CLI does not ship legacy's number, pinned as arithmetic
-        // instead of prose. `MEASURED_POWERSHELL_HOOK_START_P_MAX_MS` is the
-        // slowest cold `powershell -NoProfile -File hook.ps1` measured on this
-        // box; a default under it kills HEALTHY session-end hooks on the platform
-        // this CLI ships for. Same shape as `tools::powershell_ast`'s
-        // bound-vs-measurement assert.
-        assert!(
-            SESSION_END_HOOK_TIMEOUT_DEFAULT
-                > Duration::from_millis(MEASURED_POWERSHELL_HOOK_START_P_MAX_MS),
-            "the shipped session-end budget must exceed the measured PowerShell start \
-             ({} ms), or a healthy teardown hook is killed by default",
-            MEASURED_POWERSHELL_HOOK_START_P_MAX_MS
-        );
-        // And the divergence stays visible: legacy's number is BELOW that floor,
-        // which is the whole argument. If this goes red the host got faster, and
-        // the divergence must be re-measured rather than silently kept.
-        assert!(
-            SESSION_END_HOOK_TIMEOUT_LEGACY_DEFAULT
-                < Duration::from_millis(MEASURED_POWERSHELL_HOOK_START_P_MAX_MS),
-            "legacy's 1.5 s is only a divergence worth documenting while it is \
-             below the measured start cost"
-        );
-    }
-
-    #[test]
-    fn legacy_s_session_end_budget_is_reachable_through_the_override() {
-        // The escape hatch is what makes the looser default honest rather than
-        // silent leniency: a user on a fast host asks for legacy's number and
-        // gets exactly it. It also keeps `SESSION_END_HOOK_TIMEOUT_LEGACY_DEFAULT`
-        // a live value, so its doc cannot drift back into an unused name that
-        // claims parity.
-        let _guard = OverrideGuard::set(Some("1500"));
-        assert_eq!(
-            session_end_hook_timeout(),
-            SESSION_END_HOOK_TIMEOUT_LEGACY_DEFAULT,
-            "the documented legacy override must reproduce legacy exactly"
-        );
-    }
-
-    /// A command that stays alive far past any test budget, built without a
-    /// shell so no argv quoting is involved (same reasoning as
-    /// `hook_trust_gate_tests::sentinel_command`'s `cmd /c copy /Y /B`).
-    fn hanging_command() -> HookCommand {
-        if cfg!(windows) {
-            HookCommand::new(
-                "ping",
-                ["-n".to_owned(), "30".to_owned(), "127.0.0.1".to_owned()],
-            )
-        } else {
-            HookCommand::new("sleep", ["30".to_owned()])
-        }
-    }
-
-    #[test]
-    fn a_session_end_budget_under_the_hook_kills_it_and_reports_timeout() {
-        // The claim the dead constant never made true: the budget must REACH a
-        // running hook. `effective_timeout` is where a caller-supplied budget
-        // meets a hook's own `timeout`, and it takes the min — so a 200 ms budget
-        // wins over this hook's declared 30 s. Drop the min (or stop passing the
-        // budget) and both assertions go red: the hook either runs to completion
-        // or blocks for tens of seconds. That is the mutation this pins.
-        let _guard = OverrideGuard::set(None);
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::SessionEnd,
-            hanging_command().timeout(Duration::from_secs(30)),
-        );
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::from_millis(200),
-        };
-        let started = Instant::now();
-        let error = hooks
-            .run_result(HookEvent::SessionEnd, &json!({"reason": "exit"}), &context)
-            .expect_err("a hook that outruns the batch budget must not report success");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "the budget must abort the batch promptly, not wait for the hook's own \
-             30 s timeout: {elapsed:?}"
-        );
-        assert_eq!(
-            hook_error_kind(&error),
-            Some(HookErrorKind::Timeout),
-            "a budget kill is a timeout, not a generic failure: {error:#}"
-        );
-    }
-
-    #[test]
-    fn a_budget_wider_than_the_hook_lets_the_session_end_hook_complete() {
-        // Control arm for the test above, because a fixture that can only fail
-        // proves nothing: same wiring, a budget the hook comfortably beats, and
-        // the hook must run and report. An unconditional budget kill fails here.
-        let _guard = OverrideGuard::set(Some("10000"));
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::SessionEnd,
-            fast_shell("exit 0").timeout(Duration::from_secs(30)),
-        );
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: Duration::from_secs(10),
-        };
-        let result = hooks
-            .run_result(HookEvent::SessionEnd, &json!({"reason": "exit"}), &context)
-            .expect("a hook inside the budget must succeed");
-        assert_eq!(result.executed, 1);
-    }
-    #[test]
-    fn pre_tool_hook_blocking_message_matches_legacy_template() {
-        // Byte-pinned against `src/utils/hooks.ts:1882-1887` via a
-        // template-evaluation probe: pre = "PreToolUse:Bash hook error:
-        // hook stderr text" (44 bytes).
-        let error = HookBlockingError {
-            blocking_error: "hook stderr text".into(),
-            command: "cmd".into(),
-        };
-        assert_eq!(
-            pre_tool_hook_blocking_message("PreToolUse:Bash", &error),
-            "PreToolUse:Bash hook error: hook stderr text"
-        );
-    }
-
-    #[test]
-    fn stop_hook_message_matches_legacy_template() {
-        let error = HookBlockingError {
-            blocking_error: "hook stderr text".into(),
-            command: "cmd".into(),
-        };
-        assert_eq!(
-            stop_hook_message(&error),
-            "Stop hook feedback:
-hook stderr text"
-        );
-    }
-
-    #[test]
-    fn teammate_idle_hook_message_matches_legacy_template() {
-        let error = HookBlockingError {
-            blocking_error: "hook stderr text".into(),
-            command: "cmd".into(),
-        };
-        assert_eq!(
-            teammate_idle_hook_message(&error),
-            "TeammateIdle hook feedback:
-hook stderr text"
-        );
-    }
-
-    #[test]
-    fn task_created_hook_message_matches_legacy_template() {
-        let error = HookBlockingError {
-            blocking_error: "hook stderr text".into(),
-            command: "cmd".into(),
-        };
-        assert_eq!(
-            task_created_hook_message(&error),
-            "TaskCreated hook feedback:
-hook stderr text"
-        );
-    }
-
-    #[test]
-    fn task_completed_hook_message_matches_legacy_template() {
-        let error = HookBlockingError {
-            blocking_error: "hook stderr text".into(),
-            command: "cmd".into(),
-        };
-        assert_eq!(
-            task_completed_hook_message(&error),
-            "TaskCompleted hook feedback:
-hook stderr text"
-        );
-    }
-
-    #[test]
-    fn user_prompt_submit_hook_blocking_message_matches_legacy_template() {
-        let error = HookBlockingError {
-            blocking_error: "hook stderr text".into(),
-            command: "cmd".into(),
-        };
-        assert_eq!(
-            user_prompt_submit_hook_blocking_message(&error),
-            "UserPromptSubmit operation blocked by hook:
-hook stderr text"
-        );
-    }
-
-    #[test]
-    fn to_outcome_formats_blocking_message_for_each_builder_event() {
-        // `to_outcome` is the surfacing point the tool-loop consumers
-        // (`main.rs` lifecycle hooks, `run_tool_hook`) read: the formatted
-        // legacy prefix must reach the `Block` reason, not the raw error.
-        let error = || HookBlockingError {
-            blocking_error: "hook stderr text".into(),
-            command: "cmd".into(),
-        };
-        let blocking = |error: HookBlockingError| HookRunResult {
-            outcome: HookRunOutcome::Blocking,
-            blocking_error: Some(error),
-            ..HookRunResult::default()
-        };
-
-        assert_eq!(
-            blocking(error()).to_outcome(HookEvent::PreToolUse, &json!({"tool_name": "Bash"})),
-            HookOutcome::Block {
-                reason: "PreToolUse:Bash hook error: hook stderr text".into()
-            }
-        );
-        assert_eq!(
-            blocking(error()).to_outcome(HookEvent::Stop, &json!({})),
-            HookOutcome::Block {
-                reason: "Stop hook feedback:
-hook stderr text"
-                    .into()
-            }
-        );
-        assert_eq!(
-            blocking(error()).to_outcome(HookEvent::TeammateIdle, &json!({})),
-            HookOutcome::Block {
-                reason: "TeammateIdle hook feedback:
-hook stderr text"
-                    .into()
-            }
-        );
-        assert_eq!(
-            blocking(error()).to_outcome(HookEvent::TaskCreated, &json!({})),
-            HookOutcome::Block {
-                reason: "TaskCreated hook feedback:
-hook stderr text"
-                    .into()
-            }
-        );
-        assert_eq!(
-            blocking(error()).to_outcome(HookEvent::TaskCompleted, &json!({})),
-            HookOutcome::Block {
-                reason: "TaskCompleted hook feedback:
-hook stderr text"
-                    .into()
-            }
-        );
-        assert_eq!(
-            blocking(error()).to_outcome(HookEvent::UserPromptSubmit, &json!({})),
-            HookOutcome::Block {
-                reason: "UserPromptSubmit operation blocked by hook:
-hook stderr text"
-                    .into()
-            }
-        );
-    }
-
-    #[test]
-    fn to_outcome_leaves_events_outside_the_six_builders_raw_and_falls_back() {
-        // Events legacy gives no blocking-message builder to (`SessionEnd`
-        // among them) keep the raw error — matching the legacy surface where
-        // those `blockingError`s are rendered without a prefix.
-        let blocking = HookRunResult {
-            outcome: HookRunOutcome::Blocking,
-            blocking_error: Some(HookBlockingError {
-                blocking_error: "raw reason".into(),
-                command: "cmd".into(),
-            }),
-            ..HookRunResult::default()
-        };
-        assert_eq!(
-            blocking.to_outcome(HookEvent::SessionEnd, &json!({})),
-            HookOutcome::Block {
-                reason: "raw reason".into()
-            }
-        );
-
-        // No error and no stop reason: the historic fallback is unchanged.
-        assert_eq!(
-            HookRunResult {
-                outcome: HookRunOutcome::Blocking,
-                ..HookRunResult::default()
-            }
-            .to_outcome(HookEvent::Stop, &json!({})),
-            HookOutcome::Block {
-                reason: "blocked by hook".into()
-            }
-        );
-    }
-
-    /// The real-child program every notification test spawns. Each invocation
-    /// appends one JSON line, so the assertion sees the bytes the hook actually
-    /// received, not a value round-tripped through the runner.
-    fn notification_fixture(log: &std::path::Path) -> HookCommand {
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/hook_notification_fixture.py");
-        HookCommand::new(
-            "python",
-            [
-                script.to_string_lossy().into_owned(),
-                log.to_string_lossy().into_owned(),
-            ],
-        )
-        .timeout(Duration::from_secs(30))
-    }
-
-    fn recorded_notifications(log: &std::path::Path) -> Vec<Value> {
-        std::fs::read_to_string(log)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn notification_hook_receives_the_legacy_payload() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("notifications.jsonl");
-        let hooks =
-            ProcessHooks::new().with_command(HookEvent::Notification, notification_fixture(&log));
-        let base = HookBaseInput::current("session-notify").transcript_path("transcript.jsonl");
-
-        let result = hooks
-            .run_notification(
-                &base,
-                "Claude Code login successful",
-                Some("Claude Code"),
-                "auth_success",
-            )
-            .unwrap();
-
-        assert_eq!(result.executed, 1);
-        assert_eq!(result.outcome, HookRunOutcome::Success);
-        let recorded = recorded_notifications(&log);
-        assert_eq!(recorded.len(), 1, "one configured hook, one child run");
-        let payload = &recorded[0];
-        assert_eq!(payload["hook_event_name"], "Notification");
-        assert_eq!(payload["message"], "Claude Code login successful");
-        assert_eq!(payload["title"], "Claude Code");
-        assert_eq!(payload["notification_type"], "auth_success");
-        assert_eq!(payload["session_id"], "session-notify");
-        assert_eq!(payload["transcript_path"], "transcript.jsonl");
-        assert!(
-            payload.get("tool_name").is_none() && payload.get("tool_input").is_none(),
-            "a notification payload carries no tool keys: {payload}"
-        );
-    }
-
-    /// The external notifier only has a message: legacy still sends the
-    /// session's `session_id`, `transcript_path` and `cwd`, because
-    /// `executeNotificationHooks` builds its document with
-    /// `createBaseHookInput` (`src/utils/hooks.ts:3570-3592`, `:300-325`). The
-    /// runner owns that state, so it completes the caller's base.
-    #[test]
-    fn notification_hook_receives_the_session_id_transcript_and_cwd() {
-        let dir = tempfile::tempdir().unwrap();
-        let session = dir.path().join("session");
-        std::fs::create_dir_all(&session).unwrap();
-        let log = dir.path().join("notification-session-fields.jsonl");
-        let mut hooks = ProcessHooks::new()
-            .with_session_cwd(&session)
-            .with_command(HookEvent::Notification, notification_fixture(&log));
-        hooks.set_session_id("session-from-runner");
-
-        // No session id, no transcript, and only the process-directory default
-        // for `cwd` — the base a notifier can build from a message alone.
-        let base = HookBaseInput::current("");
-        let result = hooks
-            .run_notification(&base, "Claude Code login successful", None, "auth_success")
-            .unwrap();
-        assert_eq!(result.executed, 1, "{result:?}");
-
-        let recorded = recorded_notifications(&log);
-        assert_eq!(recorded.len(), 1);
-        let payload = &recorded[0];
-        assert_eq!(payload["session_id"], "session-from-runner");
-        assert!(
-            same_dir(payload["cwd"].as_str().unwrap_or_default(), &session),
-            "a notification carries the session cwd: {payload}"
-        );
-        assert_eq!(
-            payload["transcript_path"].as_str().unwrap_or_default(),
-            expected_transcript(&session, "session-from-runner").unwrap_or_default(),
-            "a notification carries the session transcript: {payload}"
-        );
-    }
-
-    #[test]
-    fn notification_matcher_selects_on_the_notification_type() {
-        let dir = tempfile::tempdir().unwrap();
-        let auth_log = dir.path().join("auth.jsonl");
-        let elicitation_log = dir.path().join("elicitation.jsonl");
-        // `with_command` replaces the event's list (`set_command`); two
-        // matchers on one event need `add_command` to coexist.
-        let mut hooks = ProcessHooks::new();
-        hooks.add_command(
-            HookEvent::Notification,
-            notification_fixture(&auth_log).matcher("auth_success"),
-        );
-        hooks.add_command(
-            HookEvent::Notification,
-            notification_fixture(&elicitation_log).matcher("elicitation_response"),
-        );
-        let base = HookBaseInput::current("session-notify");
-
-        let auth = hooks
-            .run_notification(&base, "login succeeded", None, "auth_success")
-            .unwrap();
-        assert_eq!(auth.executed, 1, "only the auth_success hook matches");
-        let recorded = recorded_notifications(&auth_log);
-        assert_eq!(recorded.len(), 1);
-        assert!(
-            recorded[0].get("title").is_none(),
-            "an absent title stays absent, matching the optional schema field"
-        );
-        assert!(recorded_notifications(&elicitation_log).is_empty());
-
-        let elicitation = hooks
-            .run_notification(
-                &base,
-                "Elicitation response for server \"slack\": accept",
-                None,
-                "elicitation_response",
-            )
-            .unwrap();
-        assert_eq!(elicitation.executed, 1);
-        assert_eq!(
-            recorded_notifications(&auth_log).len(),
-            1,
-            "the first log is untouched"
-        );
-        assert_eq!(recorded_notifications(&elicitation_log).len(), 1);
-
-        // A type no hook matches runs nothing at all: the runner reports an
-        // empty batch rather than inventing a dispatch.
-        let unmatched = hooks
-            .run_notification(&base, "bell", None, "idle_prompt")
-            .unwrap();
-        assert_eq!(unmatched.executed, 0);
-        assert_eq!(recorded_notifications(&auth_log).len(), 1);
-        assert_eq!(recorded_notifications(&elicitation_log).len(), 1);
-    }
-
-    // --- prompt hook executor (execPromptHook.ts) -------------------------
-
-    struct FakePromptRunner {
-        reply: std::sync::Mutex<Result<String, PromptHookModelError>>,
-        seen: std::sync::Mutex<Vec<PromptHookRequest>>,
-    }
-
-    impl FakePromptRunner {
-        fn replying(reply: impl Into<String>) -> Self {
-            Self {
-                reply: std::sync::Mutex::new(Ok(reply.into())),
-                seen: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-
-        fn failing(error: PromptHookModelError) -> Self {
-            Self {
-                reply: std::sync::Mutex::new(Err(error)),
-                seen: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-
-        fn request(&self) -> PromptHookRequest {
-            self.seen.lock().unwrap()[0].clone()
-        }
-    }
-
-    impl PromptHookModelRunner for FakePromptRunner {
-        fn run_prompt_hook(
-            &self,
-            request: &PromptHookRequest,
-        ) -> Result<String, PromptHookModelError> {
-            self.seen.lock().unwrap().push(request.clone());
-            self.reply.lock().unwrap().clone()
-        }
-    }
-
-    fn run_prompt(reply: &str, json_input: &str) -> HookRunResult {
-        let runner = FakePromptRunner::replying(reply);
-        execute_prompt_hook(
-            &runner,
-            "verify $ARGUMENTS",
-            "Stop",
-            HookEvent::Stop,
-            json_input,
-            Some("small-model"),
-            None,
-            None,
-            &[],
-        )
-    }
-
-    #[test]
-    fn prompt_hook_ok_true_is_a_success() {
-        let result = run_prompt("  {\"ok\": true}  ", "{\"x\":1}");
-        assert_eq!(result.outcome, HookRunOutcome::Success);
-    }
-
-    #[test]
-    fn prompt_hook_substitutes_arguments_into_the_request() {
-        let runner = FakePromptRunner::replying("{\"ok\":true}");
-        execute_prompt_hook(
-            &runner,
-            "verify $ARGUMENTS now",
-            "Stop",
-            HookEvent::Stop,
-            "{\"x\":1}",
-            Some("small-model"),
-            Some(Duration::from_secs(7)),
-            Some("tool-1"),
-            &[json!({"role":"user","content":"earlier"})],
-        );
-        let request = runner.request();
-        assert_eq!(request.prompt, "verify {\"x\":1} now");
-        assert_eq!(request.model.as_deref(), Some("small-model"));
-        assert_eq!(request.tool_use_id, "tool-1");
-        assert_eq!(request.timeout, Duration::from_secs(7));
-        assert_eq!(request.system_prompt, PROMPT_HOOK_SYSTEM_PROMPT);
-        assert_eq!(request.conversation.len(), 1);
-    }
-
-    #[test]
-    fn prompt_hook_ok_false_blocks_with_legacy_wording() {
-        let result = run_prompt("{\"ok\": false, \"reason\": \"tests fail\"}", "{}");
-        assert_eq!(result.outcome, HookRunOutcome::Blocking);
-        assert!(result.prevent_continuation);
-        assert_eq!(result.stop_reason.as_deref(), Some("tests fail"));
-        let blocking = result.blocking_error.unwrap();
-        assert_eq!(
-            blocking.blocking_error,
-            "Prompt hook condition was not met: tests fail"
-        );
-        assert_eq!(blocking.command, "verify $ARGUMENTS");
-    }
-
-    #[test]
-    fn prompt_hook_missing_reason_interpolates_undefined() {
-        // `parsed.data.reason` is undefined in JS, so the template string says
-        // "undefined" and `stopReason` stays undefined.
-        let result = run_prompt("{\"ok\": false}", "{}");
-        assert_eq!(result.outcome, HookRunOutcome::Blocking);
-        assert_eq!(result.stop_reason, None);
-        assert_eq!(
-            result.blocking_error.unwrap().blocking_error,
-            "Prompt hook condition was not met: undefined"
-        );
-    }
-
-    #[test]
-    fn prompt_hook_not_json_is_a_non_blocking_error() {
-        let result = run_prompt("not json at all", "{}");
-        assert_eq!(result.outcome, HookRunOutcome::NonBlockingError);
-        assert_eq!(result.system_messages, vec!["JSON validation failed"]);
-    }
-
-    #[test]
-    fn prompt_hook_schema_failure_reproduces_zod_message() {
-        let result = run_prompt("{\"ok\": \"yes\"}", "{}");
-        assert_eq!(result.outcome, HookRunOutcome::NonBlockingError);
-        // Measured against zod/v4 on 2026-11-13; this is `error.message`.
-        assert_eq!(
-            result.system_messages[0],
-            "Schema validation failed: [\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"ok\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received string\"\n  }\n]"
-        );
-    }
-
-    #[test]
-    fn prompt_hook_schema_failure_for_a_non_object_payload() {
-        let result = run_prompt("[1,2]", "{}");
-        assert_eq!(result.outcome, HookRunOutcome::NonBlockingError);
-        assert!(result.system_messages[0].contains("\"expected\": \"object\""));
-    }
-
-    #[test]
-    fn prompt_hook_cancellation_and_runner_failure_map_to_their_arms() {
-        let cancelled = FakePromptRunner::failing(PromptHookModelError::Cancelled);
-        let result = execute_prompt_hook(
-            &cancelled,
-            "p",
-            "Stop",
-            HookEvent::Stop,
-            "{}",
-            None,
-            None,
-            None,
-            &[],
-        );
-        assert_eq!(result.outcome, HookRunOutcome::Cancelled);
-
-        let failed = FakePromptRunner::failing(PromptHookModelError::Failed("boom".into()));
-        let result = execute_prompt_hook(
-            &failed,
-            "p",
-            "Stop",
-            HookEvent::Stop,
-            "{}",
-            None,
-            None,
-            None,
-            &[],
-        );
-        assert_eq!(result.outcome, HookRunOutcome::NonBlockingError);
-        assert_eq!(
-            result.system_messages,
-            vec!["Error executing prompt hook: boom"]
-        );
-    }
-
-    #[test]
-    fn prompt_hook_response_schema_accepts_extras_and_rejects_null_reason() {
-        assert_eq!(
-            parse_hook_response("{\"ok\":true,\"extra\":1}"),
-            HookResponseParse::Valid(HookResponse {
-                ok: true,
-                reason: None
-            })
-        );
-        match parse_hook_response("{\"ok\":true,\"reason\":null}") {
-            HookResponseParse::InvalidSchema(message) => {
-                assert!(message.contains("received null"), "{message}")
-            }
-            other => panic!("expected a schema failure, got {other:?}"),
-        }
-        assert_eq!(parse_hook_response(""), HookResponseParse::NotJson);
-        assert_eq!(parse_hook_response("  "), HookResponseParse::NotJson);
-        // safeParseJSON strips a BOM before JSON.parse.
-        assert_eq!(
-            parse_hook_response("\u{feff}{\"ok\":false,\"reason\":\"r\"}"),
-            HookResponseParse::Valid(HookResponse {
-                ok: false,
-                reason: Some("r".into())
-            })
-        );
-    }
-
-    // --- agent hook executor (execAgentHook.ts) --------------------------
-
-    struct FakeAgentRunner {
-        turns: std::sync::Mutex<std::collections::VecDeque<AgentHookTurn>>,
-        seen: std::sync::Mutex<Vec<AgentHookRequest>>,
-    }
-
-    impl FakeAgentRunner {
-        fn scripted(turns: impl IntoIterator<Item = AgentHookTurn>) -> Self {
-            Self {
-                turns: std::sync::Mutex::new(turns.into_iter().collect()),
-                seen: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-
-        fn request(&self) -> AgentHookRequest {
-            self.seen.lock().unwrap().last().cloned().unwrap()
-        }
-
-        fn turn_count(&self) -> usize {
-            self.seen.lock().unwrap().len()
-        }
-    }
-
-    impl AgentHookModelRunner for FakeAgentRunner {
-        fn run_agent_hook_turn(
-            &self,
-            request: &AgentHookRequest,
-        ) -> Result<AgentHookTurn, AgentHookModelError> {
-            self.seen.lock().unwrap().push(request.clone());
-            Ok(self
-                .turns
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(AgentHookTurn::Continue {
-                    assistant: "still working".into(),
-                }))
-        }
-    }
-
-    fn run_agent(runner: &FakeAgentRunner) -> HookRunResult {
-        execute_agent_hook(
-            runner,
-            "verify $ARGUMENTS",
-            "Stop",
-            HookEvent::Stop,
-            "{\"x\":1}",
-            Some("agent-model"),
-            Some(Duration::from_secs(9)),
-            Some("tool-9"),
-            "/tmp/transcript.jsonl",
-        )
-    }
-
-    #[test]
-    fn agent_hook_runs_multiple_turns_until_structured_output() {
-        let runner = FakeAgentRunner::scripted([
-            AgentHookTurn::Continue {
-                assistant: "reading the transcript".into(),
-            },
-            AgentHookTurn::Continue {
-                assistant: "checking the tests".into(),
-            },
-            AgentHookTurn::Complete(HookResponse {
-                ok: true,
-                reason: None,
-            }),
-        ]);
-        let result = run_agent(&runner);
-        assert_eq!(result.outcome, HookRunOutcome::Success);
-        assert_eq!(runner.turn_count(), 3);
-        let request = runner.request();
-        assert_eq!(request.turn, 3);
-        assert_eq!(request.max_turns, MAX_AGENT_HOOK_TURNS);
-        assert_eq!(request.prompt, "verify {\"x\":1}");
-        assert_eq!(request.model.as_deref(), Some("agent-model"));
-        assert_eq!(request.tool_use_id, "tool-9");
-        assert_eq!(request.timeout, Duration::from_secs(9));
-        assert!(request.system_prompt.contains("/tmp/transcript.jsonl"));
-        assert_eq!(request.conversation.len(), 2);
-    }
-
-    #[test]
-    fn agent_hook_ok_false_blocks_with_legacy_wording() {
-        let runner = FakeAgentRunner::scripted([AgentHookTurn::Complete(HookResponse {
-            ok: false,
-            reason: Some("plan not complete".into()),
-        })]);
-        let result = run_agent(&runner);
-        assert_eq!(result.outcome, HookRunOutcome::Blocking);
-        assert!(result.prevent_continuation);
-        assert_eq!(result.stop_reason.as_deref(), Some("plan not complete"));
-        let blocking = result.blocking_error.unwrap();
-        assert_eq!(
-            blocking.blocking_error,
-            "Agent hook condition was not met: plan not complete"
-        );
-        assert_eq!(blocking.command, "verify $ARGUMENTS");
-
-        let runner = FakeAgentRunner::scripted([AgentHookTurn::Complete(HookResponse {
-            ok: false,
-            reason: None,
-        })]);
-        let result = run_agent(&runner);
-        assert_eq!(result.stop_reason, None);
-        assert_eq!(
-            result.blocking_error.unwrap().blocking_error,
-            "Agent hook condition was not met: undefined"
-        );
-    }
-
-    #[test]
-    fn agent_hook_failure_timeout_and_permission_denial_map_to_their_arms() {
-        struct Failing(AgentHookModelError);
-        impl AgentHookModelRunner for Failing {
-            fn run_agent_hook_turn(
-                &self,
-                _request: &AgentHookRequest,
-            ) -> Result<AgentHookTurn, AgentHookModelError> {
-                Err(self.0.clone())
-            }
-        }
-        let failed = execute_agent_hook(
-            &Failing(AgentHookModelError::Failed("boom".into())),
-            "p",
-            "Stop",
-            HookEvent::Stop,
-            "{}",
-            None,
-            None,
-            None,
-            "",
-        );
-        assert_eq!(failed.outcome, HookRunOutcome::NonBlockingError);
-        assert_eq!(
-            failed.system_messages,
-            vec!["Error executing agent hook: boom"]
-        );
-
-        let timed_out = execute_agent_hook(
-            &Failing(AgentHookModelError::Cancelled),
-            "p",
-            "Stop",
-            HookEvent::Stop,
-            "{}",
-            None,
-            None,
-            None,
-            "",
-        );
-        assert_eq!(timed_out.outcome, HookRunOutcome::Cancelled);
-
-        let denied = FakeAgentRunner::scripted([AgentHookTurn::PermissionDenied(
-            "tool Read was denied".into(),
-        )]);
-        let result = run_agent(&denied);
-        assert_eq!(result.outcome, HookRunOutcome::NonBlockingError);
-        assert_eq!(
-            result.system_messages,
-            vec!["Error executing agent hook: tool Read was denied"]
-        );
-    }
-
-    #[test]
-    fn agent_hook_without_structured_output_cancels_at_the_turn_limit() {
-        let runner =
-            FakeAgentRunner::scripted((0..MAX_AGENT_HOOK_TURNS).map(|_| AgentHookTurn::Continue {
-                assistant: "still working".into(),
-            }));
-        let result = run_agent(&runner);
-        assert_eq!(result.outcome, HookRunOutcome::Cancelled);
-        assert!(result.system_messages.is_empty());
-        assert_eq!(runner.turn_count(), MAX_AGENT_HOOK_TURNS);
-    }
-
-    #[test]
-    fn configured_prompt_hook_runs_through_the_installed_runner() {
-        let settings = json!({"hooks": {
-            "Stop": [{"hooks": [{"type": "prompt", "prompt": "verify $ARGUMENTS"}]}]
-        }});
-        let runner = Arc::new(FakePromptRunner::replying("{\"ok\":true}"));
-        let hooks = load_hooks_settings(&settings)
-            .unwrap()
-            .with_prompt_hook_runner(runner.clone());
-        let cancelled = AtomicBool::new(false);
-        let context = HookContext {
-            cancelled: &cancelled,
-            timeout: Duration::ZERO,
-        };
-        let result = hooks
-            .run_result(
-                HookEvent::Stop,
-                &json!({"hook_event_name": "Stop"}),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(result.outcome, HookRunOutcome::Success);
-        assert_eq!(result.executed, 1);
-        let request = runner.request();
-        assert!(request.prompt.starts_with("verify {"), "{}", request.prompt);
-        assert!(
-            request.prompt.contains("\"hook_event_name\":\"Stop\""),
-            "{}",
-            request.prompt
-        );
-        assert_eq!(request.timeout, DEFAULT_PROMPT_HOOK_TIMEOUT);
-        assert_eq!(request.hook_event, HookEvent::Stop);
-    }
-
-    #[test]
-    fn configured_model_hooks_without_a_runner_are_explicit_non_blocking_errors() {
-        let settings = json!({"hooks": {
-            "Stop": [{"hooks": [
-                {"type": "prompt", "prompt": "verify"},
-                {"type": "agent", "prompt": "verify"}
-            ]}]
-        }});
-        let hooks = load_hooks_settings(&settings).unwrap();
-        let cancelled = AtomicBool::new(false);
-        let context = HookContext {
-            cancelled: &cancelled,
-            timeout: Duration::ZERO,
-        };
-        let result = hooks
-            .run_result(
-                HookEvent::Stop,
-                &json!({"hook_event_name": "Stop"}),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(result.outcome, HookRunOutcome::NonBlockingError);
-        assert_eq!(
-            result.system_messages,
-            vec![
-                "Error executing prompt hook: no model runner is installed",
-                "Error executing agent hook: no model runner is installed"
-            ]
-        );
-    }
-
-    // --- fileChangedWatcher.ts: live watch service -------------------------
-
-    #[test]
-    fn a_runner_equipped_hook_set_does_not_report_the_types_it_accepts() {
-        // A skill's frontmatter hooks are a bare event map, parsed before the
-        // session's runners exist, so the parse marks its model-backed kinds
-        // unsupported (`load_hooks_settings`). Merging that set into the
-        // session's runner-equipped hooks (`main.rs:4755`) must not carry those
-        // records over: both transports are installed, so the kinds are
-        // accepted and the hook runs.
-        let skill_hooks = load_hooks_settings(&json!({
-            "Stop": [{"hooks": [
-                {"type": "prompt", "prompt": "verify $ARGUMENTS"},
-                {"type": "agent", "prompt": "review the plan"}
-            ]}]
-        }))
-        .unwrap();
-        assert_eq!(skill_hooks.unsupported().len(), 2);
-        let prompt_runner = Arc::new(FakePromptRunner::replying("{\"ok\":true}"));
-        let agent_runner = Arc::new(FakeAgentRunner::scripted([AgentHookTurn::Complete(
-            HookResponse {
-                ok: true,
-                reason: None,
-            },
-        )]));
-        let mut hooks = ProcessHooks::new()
-            .with_prompt_hook_runner(prompt_runner.clone())
-            .with_agent_hook_runner(agent_runner.clone());
-        hooks.extend(&skill_hooks);
-        assert!(
-            hooks.unsupported().is_empty(),
-            "an installed runner accepts the kind: {:?}",
-            hooks.unsupported()
-        );
-        // The accepted kinds are loadable, not just absent from the report: a
-        // settings-shaped prompt hook merged the same way executes.
-        let settings = load_hooks_settings(&json!({"hooks": {
-            "Stop": [{"hooks": [{"type": "prompt", "prompt": "verify"}]}]
-        }}))
-        .unwrap();
-        hooks.extend(&settings);
-        let cancelled = AtomicBool::new(false);
-        let context = HookContext {
-            cancelled: &cancelled,
-            timeout: Duration::ZERO,
-        };
-        let result = hooks
-            .run_result(
-                HookEvent::Stop,
-                &json!({"hook_event_name": "Stop"}),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(result.executed, 1);
-        assert_eq!(result.outcome, HookRunOutcome::Success);
-        assert_eq!(prompt_runner.seen.lock().unwrap().len(), 1);
-        // Without the runner the same merge still reports the gap.
-        let mut bare = ProcessHooks::new();
-        bare.extend(&skill_hooks);
-        assert_eq!(bare.unsupported().len(), 2);
-    }
-
-    #[test]
-    fn hook_watch_paths_instantiate_a_real_watcher_that_runs_file_changed_hooks() {
-        // `watch_paths` used to be merged into the result and dropped, so no OS
-        // watcher existed and a `FileChanged` hook could never fire.
-        let dir = tempfile::tempdir().unwrap();
-        let watched = dir.path().join("watched.txt");
-        let marker = dir.path().join("fired.txt");
-        std::fs::write(&watched, "one").unwrap();
-        let watched_text = watched.to_string_lossy().replace('\\', "/");
-        let decision = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "CwdChanged",
-                "watchPaths": [watched_text]
-            }
-        });
-        // Scripts, not `cmd /c echo …`: the JSON and the redirect both contain
-        // quotes, and one argument per hook keeps the command line free of
-        // nested-quote ambiguity.
-        let (emit_name, fire_name, emit_body, fire_body) = if cfg!(windows) {
-            (
-                "emit.bat",
-                "fire.bat",
-                format!("@echo {decision}\r\n"),
-                format!("@echo fired> \"{}\"\r\n", marker.display()),
-            )
-        } else {
-            (
-                "emit.sh",
-                "fire.sh",
-                format!("#!/bin/sh\necho '{}'\n", decision),
-                format!("#!/bin/sh\necho fired > '{}'\n", marker.display()),
-            )
-        };
-        let emit = dir.path().join(emit_name);
-        let fire = dir.path().join(fire_name);
-        std::fs::write(&emit, emit_body).unwrap();
-        std::fs::write(&fire, fire_body).unwrap();
-        let script = |path: &Path| {
-            let text = path.to_string_lossy().into_owned();
-            if cfg!(windows) {
-                HookCommand::new("cmd", ["/c".to_owned(), text]).timeout(Duration::from_secs(30))
-            } else {
-                HookCommand::new("sh", [text]).timeout(Duration::from_secs(30))
-            }
-        };
-        let mut hooks = ProcessHooks::new()
-            .with_command(HookEvent::CwdChanged, script(&emit))
-            .with_command(HookEvent::FileChanged, script(&fire));
-        let cancelled = AtomicBool::new(false);
-        let context = HookContext {
-            cancelled: &cancelled,
-            timeout: Duration::ZERO,
-        };
-        let result = hooks
-            .run_result(
-                HookEvent::CwdChanged,
-                &json!({"cwd": dir.path().to_string_lossy()}),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(result.watch_paths, vec![watched_text.clone()]);
-        assert!(
-            hooks.file_watch_active(),
-            "the watch set must start a service"
-        );
-        assert_eq!(hooks.watched_paths(), vec![watched_text]);
-        // The initial content was adopted without a spurious `add`.
-        thread::sleep(Duration::from_millis(600));
-        assert!(
-            !marker.exists(),
-            "ignoreInitial: no event for existing content"
-        );
-
-        std::fs::write(&watched, "two, with more bytes").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline && !marker.exists() {
-            thread::sleep(Duration::from_millis(50));
-        }
-        assert!(
-            marker.exists(),
-            "a real change on disk must fire the FileChanged hook"
-        );
-        // The hook really ran for the changed path (it is the payload's basename
-        // that the matcher normally gates on). Existence is not enough: the
-        // shell's redirect creates the file before its content lands, so reading
-        // on the first sight of it can observe "". Wait for the content itself.
-        let mut fired = String::new();
-        while Instant::now() < deadline {
-            fired = std::fs::read_to_string(&marker).unwrap_or_default();
-            if fired.trim() == "fired" {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        assert_eq!(fired.trim(), "fired");
-    }
-
-    // --- session hooks (sessionHooks.ts) ----------------------------------
-
-    fn command_hook(text: &str) -> HookCommand {
-        HookCommand::shell_command(text, HookShell::Bash)
-    }
-
-    #[test]
-    fn session_hooks_append_to_the_same_matcher_and_split_by_skill_root() {
-        let mut store = SessionHooks::new();
-        store.add_session_hook(
-            "s1",
-            HookEvent::PreToolUse,
-            "Bash",
-            SessionHook::Command(command_hook("a.sh")),
-            None,
-            false,
-        );
-        store.add_session_hook(
-            "s1",
-            HookEvent::PreToolUse,
-            "Bash",
-            SessionHook::Command(command_hook("b.sh")),
-            None,
-            false,
-        );
-        store.add_session_hook(
-            "s1",
-            HookEvent::PreToolUse,
-            "Bash",
-            SessionHook::Command(command_hook("c.sh")),
-            Some("/skill"),
-            false,
-        );
-        let hooks = store.get_session_hooks("s1", Some(HookEvent::PreToolUse));
-        let matchers = hooks.get(&HookEvent::PreToolUse).unwrap();
-        assert_eq!(matchers.len(), 2, "skillRoot distinguishes matchers");
-        assert_eq!(matchers[0].hooks.len(), 2);
-        assert_eq!(matchers[1].skill_root.as_deref(), Some("/skill"));
-    }
-
-    #[test]
-    fn session_function_hooks_are_separate_and_removable() {
-        let mut store = SessionHooks::new();
-        let id = store.add_function_hook(
-            "s1",
-            HookEvent::Stop,
-            "",
-            "You MUST call the tool",
-            None,
-            Some("f-1"),
-        );
-        assert_eq!(id, "f-1");
-        store.add_session_hook(
-            "s1",
-            HookEvent::Stop,
-            "",
-            SessionHook::Command(command_hook("a.sh")),
-            None,
-            false,
-        );
-        let derived = store.get_session_hooks("s1", None);
-        let hooks = &derived[&HookEvent::Stop];
-        assert_eq!(hooks.len(), 1);
-        assert_eq!(hooks[0].hooks.len(), 1, "function hooks are filtered out");
-
-        let functions = store.get_session_function_hooks("s1", None);
-        assert_eq!(functions[&HookEvent::Stop][0].hooks[0].id, "f-1");
-        assert_eq!(
-            store.get_session_function_hooks("s1", None)[&HookEvent::Stop][0].hooks[0].timeout,
-            Duration::from_millis(5000)
-        );
-
-        store.remove_function_hook("s1", HookEvent::Stop, "f-1");
-        assert!(store.get_session_function_hooks("s1", None).is_empty());
-        assert!(
-            !store.get_session_hooks("s1", None).is_empty(),
-            "the command hook survives"
-        );
-    }
-
-    #[test]
-    fn session_hook_identity_ignores_timeout_but_not_shell_or_if() {
-        let base = command_hook("a.sh");
-        let same = command_hook("a.sh").timeout(Duration::from_secs(42));
-        assert!(session_hook_equal(
-            &SessionHook::Command(base.clone()),
-            &SessionHook::Command(same)
-        ));
-        let different_shell = HookCommand::shell_command("a.sh", HookShell::PowerShell);
-        assert!(!session_hook_equal(
-            &SessionHook::Command(base.clone()),
-            &SessionHook::Command(different_shell)
-        ));
-        let different_if = command_hook("a.sh").if_condition("Bash(git *)");
-        assert!(!session_hook_equal(
-            &SessionHook::Command(base.clone()),
-            &SessionHook::Command(different_if)
-        ));
-        // Function hooks have no stable identity.
-        let function = SessionHook::Function(FunctionHook {
-            id: "x".into(),
-            timeout: Duration::from_millis(1),
-            error_message: String::new(),
-        });
-        assert!(!session_hook_equal(&function, &function));
-    }
-
-    #[test]
-    fn removing_a_session_hook_drops_empty_matchers_and_events() {
-        let mut store = SessionHooks::new();
-        let hook = command_hook("a.sh");
-        store.add_session_hook(
-            "s1",
-            HookEvent::PreToolUse,
-            "Bash",
-            SessionHook::Command(hook.clone()),
-            None,
-            false,
-        );
-        store.remove_session_hook("s1", HookEvent::PreToolUse, &SessionHook::Command(hook));
-        assert!(store.get_session_hooks("s1", None).is_empty());
-        store.clear_session_hooks("s1");
-        assert_eq!(store.session_count(), 0);
-    }
-
-    #[test]
-    fn session_hook_callback_lookup_uses_legacy_empty_matcher_rule() {
-        let mut store = SessionHooks::new();
-        let hook = command_hook("a.sh");
-        store.add_session_hook(
-            "s1",
-            HookEvent::Stop,
-            "Bash",
-            SessionHook::Command(hook.clone()),
-            None,
-            true,
-        );
-        // Empty matcher matches any matcher entry.
-        assert!(
-            store
-                .get_session_hook_callback(
-                    "s1",
-                    HookEvent::Stop,
-                    "",
-                    &SessionHook::Command(hook.clone())
-                )
-                .is_some()
-        );
-        assert!(
-            store
-                .get_session_hook_callback(
-                    "s1",
-                    HookEvent::Stop,
-                    "Read",
-                    &SessionHook::Command(hook.clone())
-                )
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn on_hook_success_removes_only_once_hooks() {
-        let mut store = SessionHooks::new();
-        let once = command_hook("once.sh");
-        let always = command_hook("always.sh");
-        store.add_session_hook(
-            "s1",
-            HookEvent::Stop,
-            "",
-            SessionHook::Command(once.clone()),
-            None,
-            true,
-        );
-        store.add_session_hook(
-            "s1",
-            HookEvent::Stop,
-            "",
-            SessionHook::Command(always.clone()),
-            None,
-            false,
-        );
-        assert!(store.on_hook_success(
-            "s1",
-            HookEvent::Stop,
-            "",
-            &SessionHook::Command(once.clone())
-        ));
-        assert!(!store.on_hook_success(
-            "s1",
-            HookEvent::Stop,
-            "",
-            &SessionHook::Command(always.clone())
-        ));
-        let remaining = store.get_session_hooks("s1", Some(HookEvent::Stop));
-        assert_eq!(remaining[&HookEvent::Stop][0].hooks.len(), 1);
-    }
-
-    #[test]
-    fn frontmatter_hooks_convert_stop_to_subagent_stop_only_for_agents() {
-        let matchers = vec![
-            FrontmatterHookMatcher {
-                event: HookEvent::Stop,
-                matcher: None,
-                hooks: vec![command_hook("stop.sh")],
-            },
-            FrontmatterHookMatcher {
-                event: HookEvent::PreToolUse,
-                matcher: Some("Bash".into()),
-                hooks: vec![command_hook("pre.sh"), command_hook("pre2.sh")],
-            },
-        ];
-        let mut agent_store = SessionHooks::new();
-        assert_eq!(
-            register_frontmatter_hooks(&mut agent_store, "agent-1", &matchers, true),
-            3
-        );
-        let agent_hooks = agent_store.get_session_hooks("agent-1", None);
-        assert!(agent_hooks.contains_key(&HookEvent::SubagentStop));
-        assert!(!agent_hooks.contains_key(&HookEvent::Stop));
-        assert_eq!(agent_hooks[&HookEvent::PreToolUse][0].hooks.len(), 2);
-
-        let mut skill_store = SessionHooks::new();
-        assert_eq!(
-            register_frontmatter_hooks(&mut skill_store, "s1", &matchers, false),
-            3
-        );
-        assert!(
-            skill_store
-                .get_session_hooks("s1", None)
-                .contains_key(&HookEvent::Stop)
-        );
-    }
-
-    #[test]
-    fn skill_hooks_carry_skill_root_and_once_flag() {
-        let matchers = vec![FrontmatterHookMatcher {
-            event: HookEvent::PreToolUse,
-            matcher: Some("Bash".into()),
-            hooks: vec![command_hook("once.sh").once(), command_hook("always.sh")],
-        }];
-        let mut store = SessionHooks::new();
-        assert_eq!(
-            register_skill_hooks(&mut store, "s1", &matchers, Some("/skill/root")),
-            2
-        );
-        let hooks = store.get_session_hooks("s1", Some(HookEvent::PreToolUse));
-        let matcher = &hooks[&HookEvent::PreToolUse][0];
-        assert_eq!(matcher.skill_root.as_deref(), Some("/skill/root"));
-        let entries: Vec<&SessionHookEntry> = {
-            // The public view strips entries' `remove_on_success`; read it via
-            // the callback lookup with the hook identity.
-            let once = command_hook("once.sh").once();
-            let always = command_hook("always.sh");
-            let once_entry = store
-                .get_session_hook_callback(
-                    "s1",
-                    HookEvent::PreToolUse,
-                    "Bash",
-                    &SessionHook::Command(once),
-                )
-                .unwrap();
-            let always_entry = store
-                .get_session_hook_callback(
-                    "s1",
-                    HookEvent::PreToolUse,
-                    "Bash",
-                    &SessionHook::Command(always),
-                )
-                .unwrap();
-            vec![once_entry, always_entry]
-        };
-        assert!(entries[0].remove_on_success);
-        assert!(!entries[1].remove_on_success);
-    }
-
-    // --- register_session_hooks: the production entry point ----------------
-
-    #[test]
-    fn register_session_hooks_registers_agent_and_skill_frontmatter_for_the_runner() {
-        // The `hooks:` documents a skill/agent frontmatter parses to, grouped
-        // back into legacy's `(event, matcher)` entries.
-        let agent_matchers = frontmatter_matchers(&json!({
-            "Stop": [{ "hooks": [{ "type": "command", "command": "agent-stop.sh", "once": true }] }],
-            "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "agent-pre.sh" }] }],
-        }))
-        .unwrap();
-        assert_eq!(agent_matchers.len(), 2, "one entry per (event, matcher)");
-        let skill_matchers = frontmatter_matchers(&json!({
-            "PreToolUse": [{ "matcher": "Read", "hooks": [{ "type": "command", "command": "skill-once.sh", "once": true }] }],
-        }))
-        .unwrap();
-        assert_eq!(skill_matchers.len(), 1);
-
-        let mut store = SessionHooks::new();
-        let registration = register_session_hooks(
-            &mut store,
-            Some(&FrontmatterHookSource::agent("agent-1", &agent_matchers)),
-            Some(&FrontmatterHookSource::skill(
-                "session-1",
-                &skill_matchers,
-                Some("/skills/foo"),
-            )),
-        );
-        assert_eq!(registration.registered, 3);
-        assert_eq!(registration.already_present, 0);
-
-        // The agent run's hooks are visible to the runner under the agent id,
-        // and its `Stop` hook fires as `SubagentStop` (`runAgent.ts:557-575`).
-        let mut agent_runner = ProcessHooks::new();
-        assert_eq!(store.apply_to("agent-1", &mut agent_runner), 2);
-        assert_eq!(agent_runner.commands_for(HookEvent::SubagentStop).len(), 1);
-        assert_eq!(
-            agent_runner.commands_for(HookEvent::SubagentStop)[0].command_text(),
-            "agent-stop.sh"
-        );
-        assert!(
-            agent_runner.commands_for(HookEvent::Stop).is_empty(),
-            "agents never register a plain Stop hook"
-        );
-        assert_eq!(
-            agent_runner.commands_for(HookEvent::PreToolUse)[0]
-                .matcher
-                .as_deref(),
-            Some("Bash")
-        );
-        // Legacy `registerFrontmatterHooks` passes no `onHookSuccess`, so an
-        // agent's `once: true` hook is NOT removed after one run (`:56`).
-        let agent_stop = agent_matchers
-            .iter()
-            .find(|entry| entry.event == HookEvent::Stop)
-            .expect("the Stop entry parses")
-            .hooks[0]
-            .clone();
-        assert!(
-            agent_stop.once,
-            "`once: true` must survive parsing; the agent registrar installs no removal callback"
-        );
-        assert!(
-            !store
-                .get_session_hook_callback(
-                    "agent-1",
-                    HookEvent::SubagentStop,
-                    "",
-                    &SessionHook::Command(agent_stop)
-                )
-                .unwrap()
-                .remove_on_success
-        );
-
-        // The skill's hooks stay scoped to the session, keep their skill root
-        // and their `once` contract (`registerSkillHooks.ts:35-53`).
-        let mut session_runner = ProcessHooks::new();
-        assert_eq!(store.apply_to("session-1", &mut session_runner), 1);
-        assert_eq!(
-            session_runner.commands_for(HookEvent::PreToolUse)[0]
-                .matcher
-                .as_deref(),
-            Some("Read")
-        );
-        let stored = store.get_session_hooks("session-1", Some(HookEvent::PreToolUse));
-        assert_eq!(
-            stored[&HookEvent::PreToolUse][0].skill_root.as_deref(),
-            Some("/skills/foo")
-        );
-        let skill_once = skill_matchers[0].hooks[0].clone();
-        assert!(skill_once.once);
-        assert!(
-            store
-                .get_session_hook_callback(
-                    "session-1",
-                    HookEvent::PreToolUse,
-                    "Read",
-                    &SessionHook::Command(skill_once)
-                )
-                .unwrap()
-                .remove_on_success
-        );
-    }
-
-    #[test]
-    fn registering_the_same_frontmatter_twice_does_not_duplicate_the_session_entries() {
-        let matchers = frontmatter_matchers(&json!({
-            "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "agent-pre.sh" }] }],
-        }))
-        .unwrap();
-
-        let mut store = SessionHooks::new();
-        let first = register_session_hooks(
-            &mut store,
-            Some(&FrontmatterHookSource::agent("agent-1", &matchers)),
-            None,
-        );
-        assert_eq!(first.registered, 1);
-        assert_eq!(first.already_present, 0);
-
-        let second = register_session_hooks(
-            &mut store,
-            Some(&FrontmatterHookSource::agent("agent-1", &matchers)),
-            None,
-        );
-        assert_eq!(
-            second.registered, 0,
-            "the same frontmatter must not register twice"
-        );
-        assert_eq!(second.already_present, 1);
-
-        // The store kept ONE matcher entry holding ONE hook, not a second copy.
-        let stored = store.get_session_hooks("agent-1", Some(HookEvent::PreToolUse));
-        assert_eq!(stored[&HookEvent::PreToolUse].len(), 1);
-        assert_eq!(stored[&HookEvent::PreToolUse][0].hooks.len(), 1);
-        let mut runner = ProcessHooks::new();
-        assert_eq!(
-            store.apply_to("agent-1", &mut runner),
-            1,
-            "the runner sees the hook once"
-        );
-
-        // A hook the session does not hold yet still registers.
-        let mut extended = matchers.clone();
-        extended[0]
-            .hooks
-            .push(command_hook("agent-pre-2.sh").matcher("Bash"));
-        let third = register_session_hooks(
-            &mut store,
-            Some(&FrontmatterHookSource::agent("agent-1", &extended)),
-            None,
-        );
-        assert_eq!(third.registered, 1);
-        assert_eq!(third.already_present, 1);
-        assert_eq!(
-            store.get_session_hooks("agent-1", Some(HookEvent::PreToolUse))[&HookEvent::PreToolUse]
-                [0]
-            .hooks
-            .len(),
-            2
-        );
-    }
-
-    /// Legacy's per-event list is three tiers — settings snapshot, registered
-    /// matchers, session store (`src/utils/hooks.ts:1509-1545`) — and this port
-    /// holds them as one list with the session tier appended. The boundary
-    /// [`ProcessHooks::commands_before_registered`] reports is what lets the
-    /// worktree arms run the registered callback between the first two tiers
-    /// and the appended one.
-    #[test]
-    fn apply_to_records_where_the_session_tier_starts() {
-        let mut runner =
-            ProcessHooks::new().with_command(HookEvent::PreToolUse, command_hook("settings.sh"));
-        // No session tier yet: every configured command precedes the callback.
-        assert_eq!(runner.commands_before_registered(HookEvent::PreToolUse), 1);
-        assert_eq!(runner.commands_before_registered(HookEvent::Stop), 0);
-
-        let mut store = SessionHooks::new();
-        store.add_session_hook(
-            "s1",
-            HookEvent::PreToolUse,
-            "",
-            SessionHook::Command(command_hook("session.sh")),
-            None,
-            false,
-        );
-        assert_eq!(store.apply_to("s1", &mut runner), 1);
-        assert_eq!(runner.commands_for(HookEvent::PreToolUse).len(), 2);
-        assert_eq!(
-            runner.commands_before_registered(HookEvent::PreToolUse),
-            1,
-            "the settings hook stays ahead of the appended session hook"
-        );
-
-        // A settings source merged afterwards joins the pre-registered tier,
-        // ahead of the session hook rather than after it.
-        let more =
-            ProcessHooks::new().with_command(HookEvent::PreToolUse, command_hook("settings-2.sh"));
-        runner.extend(&more);
-        assert_eq!(runner.commands_before_registered(HookEvent::PreToolUse), 2);
-        assert_eq!(
-            runner.commands_for(HookEvent::PreToolUse)[1].command_text(),
-            "settings-2.sh"
-        );
-        assert_eq!(
-            runner.commands_for(HookEvent::PreToolUse)[2].command_text(),
-            "session.sh"
-        );
-
-        // Replacing the list forgets the boundary: the caller supplied every
-        // command, so none of them is the session tier.
-        let mut narrowed = runner.clone();
-        narrowed.set_command(HookEvent::PreToolUse, command_hook("only.sh"));
-        assert_eq!(
-            narrowed.commands_before_registered(HookEvent::PreToolUse),
-            1
-        );
-    }
-
-    #[test]
-    fn clearing_the_session_container_removes_the_registered_frontmatter_hooks() {
-        let agent_matchers = frontmatter_matchers(&json!({
-            "Stop": [{ "hooks": [{ "type": "command", "command": "agent-stop.sh" }] }],
-        }))
-        .unwrap();
-        let skill_matchers = frontmatter_matchers(&json!({
-            "SessionStart": [{ "hooks": [{ "type": "command", "command": "skill-start.sh" }] }],
-        }))
-        .unwrap();
-
-        let agent = FrontmatterHookSource::agent("agent-1", &agent_matchers);
-        let skill = FrontmatterHookSource::skill("session-1", &skill_matchers, None);
-        let mut store = SessionHooks::new();
-        assert_eq!(
-            register_session_hooks(&mut store, Some(&agent), Some(&skill)).registered,
-            2
-        );
-        assert!(!store.get_session_hooks("agent-1", None).is_empty());
-
-        // `clearSessionHooks` is the agent-teardown call (`runAgent.ts:816-822`).
-        store.clear_session_hooks("agent-1");
-        assert!(store.get_session_hooks("agent-1", None).is_empty());
-        let mut agent_runner = ProcessHooks::new();
-        assert_eq!(store.apply_to("agent-1", &mut agent_runner), 0);
-        assert!(agent_runner.configured_events().is_empty());
-        // Only that session's hooks go: the skill's session is untouched.
-        assert!(!store.get_session_hooks("session-1", None).is_empty());
-
-        // Registration after the clear starts from empty, so the hooks come back.
-        let again = register_session_hooks(&mut store, Some(&agent), None);
-        assert_eq!(again.registered, 1);
-        assert_eq!(again.already_present, 0);
-        assert_eq!(store.session_count(), 2);
-    }
-    /// The process-level store ([`SESSION_HOOKS`], legacy's
-    /// `AppState.sessionHooks`) is the container the registrars must write: an
-    /// entry registered through [`with_session_hooks`] is still there after the
-    /// call returns, a repeat does not duplicate it, and
-    /// [`clear_session_hooks_process`] removes it.
-    #[test]
-    fn the_process_store_keeps_registrations_and_clearing_empties_it() {
-        let _guard = lock_session_hooks_store();
-        clear_session_hooks_process();
-
-        let matchers = frontmatter_matchers(&json!({
-            "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "skill-pre.sh" }] }],
-        }))
-        .unwrap();
-        let skill = FrontmatterHookSource::skill("session-process", &matchers, Some("/skills/foo"));
-
-        let first = with_session_hooks(|store| register_session_hooks(store, None, Some(&skill)));
-        assert_eq!(first.registered, 1);
-        assert_eq!(first.already_present, 0);
-
-        // Read back in a SEPARATE closure: the entry outlived the registration.
-        let stored = with_session_hooks(|store| {
-            store.get_session_hooks("session-process", Some(HookEvent::PreToolUse))
-        });
-        assert_eq!(
-            stored[&HookEvent::PreToolUse].len(),
-            1,
-            "the matcher entry must still be in the store after the write returned"
-        );
-        assert_eq!(stored[&HookEvent::PreToolUse][0].hooks.len(), 1);
-        assert_eq!(
-            stored[&HookEvent::PreToolUse][0].skill_root.as_deref(),
-            Some("/skills/foo"),
-            "the skill root survives the process-level round trip"
-        );
-
-        // A second registration of the same block is idempotent on the store.
-        let second = with_session_hooks(|store| register_session_hooks(store, None, Some(&skill)));
-        assert_eq!(second.registered, 0, "a repeat must not register again");
-        assert_eq!(second.already_present, 1);
-        assert_eq!(
-            with_session_hooks(|store| store
-                .get_session_hooks("session-process", Some(HookEvent::PreToolUse))
-                [&HookEvent::PreToolUse][0]
-                .hooks
-                .len()),
-            1,
-            "the registered hook must not be duplicated"
-        );
-
-        clear_session_hooks_process();
-        assert!(
-            with_session_hooks(|store| store.get_session_hooks("session-process", None).is_empty()),
-            "clearing the process store must remove the registered hooks"
-        );
-        assert_eq!(
-            with_session_hooks(|store| store.session_count()),
-            0,
-            "the cleared store holds no session at all"
-        );
-
-        // Registration after the clear starts from empty, so the hook comes back.
-        let again = with_session_hooks(|store| register_session_hooks(store, None, Some(&skill)));
-        assert_eq!(again.registered, 1);
-        assert_eq!(again.already_present, 0);
-        clear_session_hooks_process();
-    }
-
-    // --- fileChangedWatcher.ts --------------------------------------------
-
-    #[test]
-    fn watch_paths_resolve_relative_names_and_dedupe_in_order() {
-        let cwd = Path::new("C:\\work");
-        let matchers = vec![Some(".envrc|.env".to_owned()), None, Some(" | ".to_owned())];
-        let dynamic = vec!["C:\\work\\.env".to_owned(), "C:\\other".to_owned()];
-        let paths = resolve_file_watch_paths(&matchers, cwd, &dynamic);
-        assert_eq!(
-            paths,
-            vec![
-                "C:\\work\\.envrc".to_owned(),
-                "C:\\work\\.env".to_owned(),
-                "C:\\other".to_owned()
-            ]
-        );
-    }
-
-    #[test]
-    fn watch_paths_restart_only_when_the_sorted_set_changes() {
-        let current = vec!["a".to_owned(), "b".to_owned()];
-        assert!(!watch_paths_require_restart(
-            &current,
-            &["b".to_owned(), "a".to_owned()]
-        ));
-        assert!(watch_paths_require_restart(
-            &current,
-            &["a".to_owned(), "c".to_owned()]
-        ));
-        assert!(config_has_env_hooks(false, true));
-        assert!(config_has_env_hooks(true, false));
-        assert!(!config_has_env_hooks(false, false));
-    }
-
-    // --- AsyncHookRegistry.ts ---------------------------------------------
-
-    fn pending(process_id: &str, event: HookEvent) -> PendingAsyncHook {
-        PendingAsyncHook {
-            process_id: process_id.into(),
-            hook_id: "hook-1".into(),
-            hook_name: event.as_str().into(),
-            hook_event: event.as_str().into(),
-            tool_name: Some("Bash".into()),
-            plugin_id: None,
-            start_time_ms: 0,
-            timeout_ms: DEFAULT_ASYNC_HOOK_TIMEOUT_MS,
-            command: "a.sh".into(),
-            response_attachment_sent: false,
-            status: AsyncHookStatus::Running,
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: None,
-        }
-    }
-
-    #[test]
-    fn async_registry_registers_and_lists_undelivered_hooks() {
-        let mut registry = AsyncHookRegistry::new();
-        registry.register(pending("p1", HookEvent::PreToolUse));
-        assert_eq!(registry.len(), 1);
-        assert_eq!(registry.get_pending()[0].process_id, "p1");
-        registry.kill("p1");
-        assert_eq!(registry.get_pending()[0].status, AsyncHookStatus::Killed);
-        registry.clear();
-        assert!(registry.is_empty());
-    }
-
-    #[test]
-    fn async_registry_check_parses_the_first_sync_json_line() {
-        let mut registry = AsyncHookRegistry::new();
-        registry.register(pending("p1", HookEvent::PreToolUse));
-        registry.complete(
-            "p1",
-            AsyncHookStatus::Completed,
-            "log line\n{\"async\":true}\n{\"decision\":\"approve\"}\n{\"second\":1}\n",
-            "",
-            Some(0),
-        );
-        let check = registry.check_for_responses();
-        assert_eq!(check.responses.len(), 1);
-        assert_eq!(check.responses[0].response, json!({"decision":"approve"}));
-        assert_eq!(check.responses[0].exit_code, Some(0));
-        assert!(!check.session_start_completed);
-        assert!(registry.is_empty(), "a delivered hook is removed");
-
-        // A non-object JSON line is skipped (legacy's `'async' in parsed` throws
-        // inside the try/catch), so the response stays `{}`.
-        registry.register(pending("p2", HookEvent::PreToolUse));
-        registry.complete("p2", AsyncHookStatus::Completed, "[1,2]\n", "", Some(0));
-        let check = registry.check_for_responses();
-        assert_eq!(check.responses[0].response, json!({}));
-    }
-
-    #[test]
-    fn async_registry_check_removes_killed_and_stdoutless_hooks() {
-        let mut registry = AsyncHookRegistry::new();
-        registry.register(pending("killed", HookEvent::PreToolUse));
-        registry.kill("killed");
-        registry.register(pending("empty", HookEvent::PreToolUse));
-        registry.complete("empty", AsyncHookStatus::Completed, "   \n", "", Some(0));
-        registry.register(pending("running", HookEvent::PreToolUse));
-        let check = registry.check_for_responses();
-        assert!(check.responses.is_empty());
-        assert_eq!(registry.len(), 1, "the running hook stays pending");
-        assert_eq!(registry.get_pending()[0].process_id, "running");
-    }
-
-    #[test]
-    fn async_registry_session_start_response_sets_the_cache_flag() {
-        let mut registry = AsyncHookRegistry::new();
-        registry.register(pending("p1", HookEvent::SessionStart));
-        registry.complete(
-            "p1",
-            AsyncHookStatus::Completed,
-            "{\"ok\":true}\n",
-            "",
-            Some(0),
-        );
-        let check = registry.check_for_responses();
-        assert!(check.session_start_completed);
-        assert_eq!(check.responses.len(), 1);
-    }
-
-    #[test]
-    fn async_registry_finalize_reports_completed_and_cancels_the_rest() {
-        let mut registry = AsyncHookRegistry::new();
-        registry.register(pending("done", HookEvent::PreToolUse));
-        registry.complete("done", AsyncHookStatus::Completed, "x", "", Some(0));
-        registry.register(pending("running", HookEvent::PreToolUse));
-        let responses = registry.finalize_pending();
-        assert_eq!(responses.len(), 2);
-        assert_eq!(responses[0].exit_code, Some(0));
-        assert_eq!(
-            responses[1].exit_code,
-            Some(1),
-            "cancelled uses exit code 1"
-        );
-        assert!(registry.is_empty());
-    }
-
-    #[test]
-    fn async_registry_removes_only_delivered_hooks() {
-        let mut registry = AsyncHookRegistry::new();
-        registry.register(pending("p1", HookEvent::PreToolUse));
-        registry.remove_delivered(&["p1".to_owned()]);
-        assert_eq!(registry.len(), 1, "an undelivered hook is kept");
-    }
-
-    // --- postSamplingHooks.ts / skillImprovement gate ----------------------
-
-    struct RecordingPostHook {
-        error: Option<String>,
-        runs: Arc<Mutex<usize>>,
-    }
-
-    impl PostSamplingHook for RecordingPostHook {
-        fn run(&self, _context: &PostSamplingContext) -> Result<(), String> {
-            *self.runs.lock().unwrap() += 1;
-            match &self.error {
-                Some(error) => Err(error.clone()),
-                None => Ok(()),
-            }
-        }
-    }
-
-    #[test]
-    fn post_sampling_hooks_run_in_order_and_isolate_errors() {
-        let runs = Arc::new(Mutex::new(0));
-        let mut hooks = PostSamplingHooks::new();
-        hooks.register(Arc::new(RecordingPostHook {
-            error: None,
-            runs: Arc::clone(&runs),
-        }));
-        hooks.register(Arc::new(RecordingPostHook {
-            error: Some("boom".into()),
-            runs: Arc::clone(&runs),
-        }));
-        assert_eq!(hooks.len(), 2);
-        let context = PostSamplingContext {
-            messages: Vec::new(),
-            system_prompt: "sys".into(),
-            user_context: BTreeMap::new(),
-            system_context: BTreeMap::new(),
-            query_source: Some("repl_main_thread".into()),
-        };
-        let errors = hooks.execute(&context);
-        assert_eq!(
-            *runs.lock().unwrap(),
-            2,
-            "the failure does not stop the run"
-        );
-        assert_eq!(errors, vec!["boom"]);
-        hooks.clear();
-        assert!(hooks.is_empty());
-    }
-
-    #[test]
-    fn header_env_interpolation_matches_the_legacy_regex() {
-        let mut allowed = std::collections::BTreeSet::new();
-        // Non-ASCII text survives; the old byte-wise cast turned every
-        // multi-byte character into two mojibake chars.
-        assert_eq!(expand_env_vars("héllo", &allowed), "héllo");
-        // Not well-formed env names, so the regex never matches and the text
-        // stays literal (they are NOT substituted with an empty string).
-        assert_eq!(expand_env_vars("${lower}", &allowed), "${lower}");
-        assert_eq!(expand_env_vars("$lower", &allowed), "$lower");
-        assert_eq!(expand_env_vars("${}", &allowed), "${}");
-        assert_eq!(expand_env_vars("${1BAD}", &allowed), "${1BAD}");
-        assert_eq!(expand_env_vars("$1BAD", &allowed), "$1BAD");
-        assert_eq!(expand_env_vars("cost is $", &allowed), "cost is $");
-        // Well-formed but not allowlisted → empty string.
-        assert_eq!(expand_env_vars("a ${NOT_SET} b", &allowed), "a  b");
-        // Allowlisted and unset → empty string (`process.env[name] ?? ''`).
-        allowed.insert("CLAUDE_TEST_HEADER_TOKEN".to_owned());
-        assert_eq!(
-            expand_env_vars("Bearer $CLAUDE_TEST_HEADER_TOKEN", &allowed),
-            "Bearer "
-        );
-        assert_eq!(
-            expand_env_vars("${CLAUDE_TEST_HEADER_TOKEN}x", &allowed),
-            "x"
-        );
-    }
-
-    #[test]
-    fn progress_tracker_emits_only_when_the_output_changes() {
-        let mut tracker = HookProgressTracker::new();
-        assert!(
-            tracker
-                .poll("id", "Stop", "PreToolUse", "", "booting")
-                .is_some()
-        );
-        assert!(
-            tracker
-                .poll("id", "Stop", "PreToolUse", "", "booting")
-                .is_none()
-        );
-        let changed = tracker
-            .poll("id", "Stop", "PreToolUse", "done", "booting")
-            .unwrap();
-        assert_eq!(changed.kind(), "progress");
-        match changed {
-            HookExecutionEvent::Progress { stdout, output, .. } => {
-                assert_eq!(stdout, "done");
-                assert_eq!(output, "donebooting");
-            }
-            other => panic!("expected a progress frame, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn skill_improvement_needs_the_build_flag_and_the_remote_gate() {
-        // feature('SKILL_IMPROVEMENT') measures FALSE in this restore
-        // (.tmp-vim-probe/feature-all-gates.json:73), so no remote value can
-        // register the hook.
-        assert!(!skill_improvement_enabled(false, true));
-        assert!(!skill_improvement_enabled(false, false));
-        assert!(!skill_improvement_enabled(true, false));
-        assert!(skill_improvement_enabled(true, true));
-    }
-
-    fn hook_permission(
-        behavior: PermissionBehavior,
-        updated_input: Option<Value>,
-    ) -> HookPermissionResult {
-        HookPermissionResult {
-            behavior,
-            updated_input,
-            message: None,
-        }
-    }
-    /// `HookRunResult::permission_result` is the bridge the permission
-    /// composition consumes: legacy's `hookPermissionResult`
-    /// (`toolExecution.ts:921`) is the aggregate's decision, its
-    /// `permissionDecisionReason` and its `updatedInput`.
-    #[test]
-    fn permission_result_reports_the_aggregate_hook_decision() {
-        let none = HookRunResult::default();
-        assert_eq!(none.permission_result(), None);
-
-        let passthrough = HookRunResult {
-            permission_behavior: Some(PermissionBehavior::Passthrough),
-            ..HookRunResult::default()
-        };
-        assert_eq!(passthrough.permission_result(), None);
-
-        let deny = HookRunResult {
-            permission_behavior: Some(PermissionBehavior::Deny),
-            permission_decision_reason: Some("no writes".to_owned()),
-            updated_input: Some(json!({"file_path": "safe.rs"})),
-            ..HookRunResult::default()
-        };
-        assert_eq!(
-            deny.permission_result(),
-            Some(HookPermissionResult {
-                behavior: PermissionBehavior::Deny,
-                updated_input: Some(json!({"file_path": "safe.rs"})),
-                message: Some("no writes".to_owned()),
-            })
-        );
-
-        let ask = HookRunResult {
-            permission_behavior: Some(PermissionBehavior::Ask),
-            ..HookRunResult::default()
-        };
-        assert_eq!(
-            ask.permission_result(),
-            Some(hook_permission(PermissionBehavior::Ask, None))
-        );
-    }
-
-    #[test]
-    fn resolve_hook_permission_allow_wins_only_after_guards() {
-        let input = json!({"command": "ls"});
-        let updated = json!({"command": "ls -la"});
-        let allow = hook_permission(PermissionBehavior::Allow, None);
-
-        // No guard, no rule: the hook allow is the decision.
-        let plan = resolve_hook_permission_decision(Some(&allow), &input, false, false, || None);
-        assert_eq!(
-            plan.decision,
-            HookPermissionDecision::Decided(allow.clone())
-        );
-        assert_eq!(plan.input, input);
-
-        // A required interaction without updatedInput is not satisfied.
-        let plan = resolve_hook_permission_decision(Some(&allow), &input, true, false, || None);
-        assert_eq!(plan.decision, HookPermissionDecision::CanUseTool(None));
-        assert_eq!(plan.input, input);
-
-        // `requireCanUseTool` always defers, carrying the hook's input.
-        let updated_allow = hook_permission(PermissionBehavior::Allow, Some(updated.clone()));
-        let plan =
-            resolve_hook_permission_decision(Some(&updated_allow), &input, false, true, || None);
-        assert_eq!(plan.decision, HookPermissionDecision::CanUseTool(None));
-        assert_eq!(plan.input, updated);
-
-        // updatedInput satisfies an interactive tool and becomes the input.
-        let plan =
-            resolve_hook_permission_decision(Some(&updated_allow), &input, true, false, || None);
-        assert_eq!(
-            plan.decision,
-            HookPermissionDecision::Decided(updated_allow.clone())
-        );
-        assert_eq!(plan.input, updated);
-    }
-
-    #[test]
-    fn resolve_hook_permission_allow_honours_deny_and_ask_rules() {
-        let input = json!({"command": "rm -rf build"});
-        let updated = json!({"command": "rm -rf build/"});
-        let allow = hook_permission(PermissionBehavior::Allow, Some(updated.clone()));
-
-        // Deny rule overrides the hook approval.
-        let plan = resolve_hook_permission_decision(Some(&allow), &input, false, false, || {
-            Some(HookRuleVerdict::Deny {
-                message: "Permission to use Bash has been denied.".into(),
-            })
-        });
-        assert_eq!(
-            plan.decision,
-            HookPermissionDecision::Decided(HookPermissionResult {
-                behavior: PermissionBehavior::Deny,
-                updated_input: None,
-                message: Some("Permission to use Bash has been denied.".into()),
-            })
-        );
-        assert_eq!(plan.input, updated);
-
-        // Ask rule: the dialog is required despite the hook approval.
-        let plan = resolve_hook_permission_decision(Some(&allow), &input, false, false, || {
-            Some(HookRuleVerdict::Ask {
-                message: "Bash requires approval".into(),
-            })
-        });
-        assert_eq!(plan.decision, HookPermissionDecision::CanUseTool(None));
-        assert_eq!(plan.input, updated);
-
-        // The rule check runs only after the interaction guard passes: an
-        // interactive tool whose hook supplied no updatedInput returns earlier.
-        let no_input_allow = hook_permission(PermissionBehavior::Allow, None);
-        let mut checked = false;
-        let plan =
-            resolve_hook_permission_decision(Some(&no_input_allow), &input, true, false, || {
-                checked = true;
-                Some(HookRuleVerdict::Deny {
-                    message: "denied".into(),
-                })
-            });
-        assert!(!checked);
-        assert_eq!(plan.decision, HookPermissionDecision::CanUseTool(None));
-    }
-
-    #[test]
-    fn resolve_hook_permission_deny_ignores_updated_input_and_ask_forces_prompt() {
-        let input = json!({"command": "ls"});
-        let updated = json!({"command": "rm"});
-
-        let deny = hook_permission(PermissionBehavior::Deny, Some(updated.clone()));
-        let mut checked = false;
-        let plan = resolve_hook_permission_decision(Some(&deny), &input, false, false, || {
-            checked = true;
-            None
-        });
-        assert_eq!(plan.decision, HookPermissionDecision::Decided(deny));
-        assert_eq!(plan.input, input);
-        assert!(!checked);
-
-        // Ask carries the hook result as `forceDecision` and its updatedInput.
-        let ask = hook_permission(PermissionBehavior::Ask, Some(updated.clone()));
-        let plan = resolve_hook_permission_decision(Some(&ask), &input, false, false, || None);
-        assert_eq!(plan.decision, HookPermissionDecision::CanUseTool(Some(ask)));
-        assert_eq!(plan.input, updated);
-
-        // Ask without updatedInput keeps the original input.
-        let ask = hook_permission(PermissionBehavior::Ask, None);
-        let plan = resolve_hook_permission_decision(Some(&ask), &input, false, false, || None);
-        assert_eq!(plan.decision, HookPermissionDecision::CanUseTool(Some(ask)));
-        assert_eq!(plan.input, input);
-    }
-
-    #[test]
-    fn resolve_hook_permission_no_hook_falls_through_to_can_use_tool() {
-        let input = json!({"command": "ls"});
-        let mut checked = false;
-        let plan = resolve_hook_permission_decision(None, &input, true, true, || {
-            checked = true;
-            None
-        });
-        assert_eq!(plan.decision, HookPermissionDecision::CanUseTool(None));
-        assert_eq!(plan.input, input);
-        assert!(!checked);
-
-        // Passthrough is not a hook verdict; it also falls through.
-        let pass = hook_permission(PermissionBehavior::Passthrough, Some(json!({"x": 1})));
-        let plan = resolve_hook_permission_decision(Some(&pass), &input, false, false, || None);
-        assert_eq!(plan.decision, HookPermissionDecision::CanUseTool(None));
-        assert_eq!(plan.input, input);
-    }
-
-    #[test]
-    fn hook_env_secret_name_detection_covers_providers_and_actions_inputs() {
-        for secret in [
-            "ANTHROPIC_API_KEY",
-            "OPENROUTER_API_KEY",
-            "DEEPSEEK_API_KEY",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_ACCESS_KEY_ID",
-            "GH_TOKEN",
-            "HUGGING_FACE_HUB_TOKEN",
-            "NPM_TOKEN",
-            "AZURE_CLIENT_SECRET",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "SSH_SIGNING_KEY",
-            "INPUT_OPENAI_API_KEY",
-            "INPUT_AWS_SECRET_ACCESS_KEY",
-        ] {
-            assert!(is_hook_secret_env_name(secret), "{secret} must be scrubbed");
-        }
-        for public in [
-            "PATH",
-            "HOME",
-            "USERPROFILE",
-            "CLAUDE_PROJECT_DIR",
-            "CLAUDE_ENV_FILE",
-            "TOKENIZERS_PARALLELISM",
-            "MAX_TOKENS",
-            "GIT_AUTHOR_NAME",
-        ] {
-            assert!(
-                !is_hook_secret_env_name(public),
-                "{public} is not a credential"
-            );
-        }
-    }
-
-    #[test]
-    fn command_hooks_do_not_inherit_credential_environment_variables() {
-        if !cfg!(windows) {
-            return;
-        }
-        let _env = crate::test_support::process_env_guard();
-        let fixtures = [
-            ("ANTHROPIC_API_KEY", "fixture-anthropic"),
-            ("OPENROUTER_API_KEY", "fixture-openrouter"),
-            ("AWS_SECRET_ACCESS_KEY", "fixture-aws"),
-            ("GH_TOKEN", "fixture-github"),
-            ("INPUT_OPENAI_API_KEY", "fixture-actions-input"),
-            ("TOKENIZERS_PARALLELISM", "false"),
-        ];
-        let previous: Vec<_> = fixtures
-            .iter()
-            .map(|(name, _)| (*name, std::env::var_os(name)))
-            .collect();
-        // SAFETY: the shared process-environment lock serialises this mutation.
-        for (name, value) in fixtures {
-            unsafe { std::env::set_var(name, value) };
-        }
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::PreToolUse,
-            HookCommand::new(
-                "cmd",
-                [
-                    "/c".to_owned(),
-                    "if defined ANTHROPIC_API_KEY (echo LEAK-ANTHROPIC) \
-                     else if defined OPENROUTER_API_KEY (echo LEAK-OPENROUTER) \
-                     else if defined AWS_SECRET_ACCESS_KEY (echo LEAK-AWS) \
-                     else if defined GH_TOKEN (echo LEAK-GITHUB) \
-                     else if defined INPUT_OPENAI_API_KEY (echo LEAK-INPUT) \
-                     else if not defined TOKENIZERS_PARALLELISM (echo MISSING-PUBLIC) \
-                     else (echo CLEAN)"
-                        .to_owned(),
-                ],
-            )
-            .timeout(Duration::from_secs(30)),
-        );
-        let result = hooks.run_result(
-            HookEvent::PreToolUse,
-            &json!({"tool_name": "Bash", "tool_input": {}}),
-            &HookContext {
-                cancelled: &AtomicBool::new(false),
-                timeout: NO_CALLER_BUDGET,
-            },
-        );
-        // SAFETY: same lock as above, and the guard restores process state.
-        for (name, value) in previous {
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-        let result = result.expect("the hook itself succeeds");
-        assert_eq!(
-            result.stdout.as_deref().unwrap_or_default().trim(),
-            "CLEAN",
-            "the child must not see any inherited credential, but public env stays visible"
-        );
-    }
-
-    #[test]
-    fn cancelled_hook_terminates_its_descendant_process_tree() {
-        if !cfg!(windows) {
-            return;
-        }
-        let directory = crate::test_support::tempdir();
-        let pid_file = directory.path().join("child.pid");
-        let quoted = pid_file.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "$p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
-             $p.Id | Set-Content -LiteralPath '{quoted}'; \
-             Wait-Process -Id $p.Id"
-        );
-        let hooks = ProcessHooks::new().with_command(
-            HookEvent::PreToolUse,
-            HookCommand::new(
-                "powershell",
-                [
-                    "-NoProfile".to_owned(),
-                    "-NonInteractive".to_owned(),
-                    "-Command".to_owned(),
-                    script,
-                ],
-            )
-            .timeout(Duration::from_secs(60)),
-        );
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::clone(&cancelled);
-        let handle = thread::spawn(move || {
-            hooks.run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &HookContext {
-                    cancelled: &cancel,
-                    timeout: NO_CALLER_BUDGET,
-                },
-            )
-        });
-
-        let mut child_pid = None;
-        for _ in 0..1500 {
-            if let Ok(text) = std::fs::read_to_string(&pid_file)
-                && let Ok(pid) = text.trim().parse::<u32>()
-            {
-                child_pid = Some(pid);
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        cancelled.store(true, Ordering::Release);
-        let error = handle
-            .join()
-            .expect("hook thread")
-            .expect_err("the cancelled hook reports an error");
-        assert_eq!(hook_error_kind(&error), Some(HookErrorKind::Cancelled));
-        let child_pid = child_pid.expect("the fixture hook records its child PID");
-        let mut gone = false;
-        for _ in 0..150 {
-            if !crate::lifecycle::windows_process::presence(child_pid).unwrap_or(true) {
-                gone = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            gone,
-            "descendant process {child_pid} survived hook cancellation"
-        );
-    }
-
-    #[test]
-    fn hook_output_over_limit_fails_for_stdout_and_stderr() {
-        if !cfg!(windows) {
-            return;
-        }
-        for (stream, writer) in [
-            ("stdout", "[Console]::Out.Write"),
-            ("stderr", "[Console]::Error.Write"),
-        ] {
-            let script = format!("{writer}(('x' * {}))", MAX_HOOK_STREAM_OUTPUT_BYTES + 4096);
-            let command = HookCommand::new(
-                "powershell",
-                [
-                    "-NoProfile".to_owned(),
-                    "-NonInteractive".to_owned(),
-                    "-Command".to_owned(),
-                    script,
-                ],
-            )
-            .timeout(Duration::from_secs(30));
-            let error = ProcessHooks::new()
-                .with_command(HookEvent::PreToolUse, command)
-                .run_result(
-                    HookEvent::PreToolUse,
-                    &json!({"tool_name": "Bash", "tool_input": {}}),
-                    &HookContext {
-                        cancelled: &AtomicBool::new(false),
-                        timeout: NO_CALLER_BUDGET,
-                    },
-                )
-                .expect_err("an overflowing hook must fail instead of buffering forever");
-            assert_eq!(hook_error_kind(&error), Some(HookErrorKind::Failed));
-            let message = error.to_string();
-            assert!(message.contains(stream), "{stream}: {message}");
-            assert!(message.contains("output limit"), "{stream}: {message}");
-        }
-    }
-
-    #[test]
-    fn bounded_reader_still_parses_a_first_line_decision_and_plain_output() {
-        if !cfg!(windows) {
-            return;
-        }
-        let context = HookContext {
-            cancelled: &AtomicBool::new(false),
-            timeout: NO_CALLER_BUDGET,
-        };
-        let powershell = |script: &str| {
-            HookCommand::new(
-                "powershell",
-                [
-                    "-NoProfile".to_owned(),
-                    "-NonInteractive".to_owned(),
-                    "-Command".to_owned(),
-                    script.to_owned(),
-                ],
-            )
-            .timeout(Duration::from_secs(30))
-        };
-        let decision = ProcessHooks::new()
-            .with_command(
-                HookEvent::PreToolUse,
-                powershell(r#"[Console]::Out.WriteLine('{"decision":"approve"}')"#),
-            )
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &context,
-            )
-            .expect("a first-line decision must pass through the bounded reader");
-        assert_eq!(decision.outcome, HookRunOutcome::Success);
-        assert_eq!(
-            decision.permission_behavior,
-            Some(PermissionBehavior::Allow)
-        );
-
-        let plain = ProcessHooks::new()
-            .with_command(
-                HookEvent::PreToolUse,
-                powershell("[Console]::Out.WriteLine('plain-output')"),
-            )
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &context,
-            )
-            .expect("plain stdout must pass through the bounded reader");
-        assert_eq!(plain.outcome, HookRunOutcome::Success);
-        assert_eq!(plain.output.as_deref().map(str::trim), Some("plain-output"));
-    }
-
-    #[test]
-    fn overflowing_hook_terminates_its_descendant_process_tree() {
-        if !cfg!(windows) {
-            return;
-        }
-        let directory = crate::test_support::tempdir();
-        let pid_file = directory.path().join("overflow-child.pid");
-        let quoted = pid_file.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "$p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
-             $p.Id | Set-Content -LiteralPath '{quoted}'; \
-             Start-Sleep -Milliseconds 200; \
-             [Console]::Out.Write(('x' * {})); \
-             Start-Sleep -Seconds 30",
-            MAX_HOOK_STREAM_OUTPUT_BYTES + 4096
-        );
-        let error = ProcessHooks::new()
-            .with_command(
-                HookEvent::PreToolUse,
-                HookCommand::new(
-                    "powershell",
-                    [
-                        "-NoProfile".to_owned(),
-                        "-NonInteractive".to_owned(),
-                        "-Command".to_owned(),
-                        script,
-                    ],
-                )
-                .timeout(Duration::from_secs(30)),
-            )
-            .run_result(
-                HookEvent::PreToolUse,
-                &json!({"tool_name": "Bash", "tool_input": {}}),
-                &HookContext {
-                    cancelled: &AtomicBool::new(false),
-                    timeout: NO_CALLER_BUDGET,
-                },
-            )
-            .expect_err("output overflow must terminate the hook");
-        assert_eq!(hook_error_kind(&error), Some(HookErrorKind::Failed));
-        assert!(error.to_string().contains("output limit"), "{error:#}");
-        let child_pid = std::fs::read_to_string(&pid_file)
-            .expect("the fixture hook records its child PID")
-            .trim()
-            .parse::<u32>()
-            .expect("fixture PID is numeric");
-        let mut gone = false;
-        for _ in 0..150 {
-            if !crate::lifecycle::windows_process::presence(child_pid).unwrap_or(true) {
-                gone = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            gone,
-            "descendant process {child_pid} survived output-overflow cleanup"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

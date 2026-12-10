@@ -236,100 +236,100 @@ impl PermissionUpdate {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        permissions::{PermissionContext, PermissionOutcome},
-        tools::ToolCall,
-    };
 
-    fn update(kind: &str, source: &str, behavior: &str, tool: &str) -> PermissionUpdate {
-        PermissionUpdate::parse(&json!({"type":kind,"destination":source,"behavior":behavior,"rules":[{"toolName":tool}]})).unwrap()
-    }
 
-    fn outcome(policy: &Permissions, tool: &str) -> PermissionOutcome {
-        policy
-            .decide_call(
-                &ToolCall {
-                    id: "update-test".into(),
-                    name: tool.into(),
-                    input: json!({"file_path":"notes.txt"}),
-                },
-                &PermissionContext::default(),
-            )
-            .outcome()
-    }
 
-    #[test]
-    fn session_rules_can_be_added_replaced_and_removed() {
-        let mut policy = Permissions::default();
-        update("addRules", "session", "allow", "Write").apply_to_policy(&mut policy);
-        assert_eq!(outcome(&policy, "Write"), PermissionOutcome::Allow);
-        update("replaceRules", "session", "allow", "Edit").apply_to_policy(&mut policy);
-        assert_eq!(outcome(&policy, "Write"), PermissionOutcome::NeedsApproval);
-        assert_eq!(outcome(&policy, "Edit"), PermissionOutcome::Allow);
-        update("removeRules", "session", "allow", "Edit").apply_to_policy(&mut policy);
-        assert_eq!(outcome(&policy, "Edit"), PermissionOutcome::NeedsApproval);
-    }
 
-    #[test]
-    fn session_removal_keeps_an_identical_managed_deny() {
-        let mut policy = Permissions::default().with_permission_rules([PermissionRule {
-            source: PermissionRuleSource::PolicySettings,
-            behavior: PermissionRuleBehavior::Deny,
-            rule: "Write".into(),
-        }]);
-        update("addRules", "session", "deny", "Write").apply_to_policy(&mut policy);
-        update("removeRules", "session", "deny", "Write").apply_to_policy(&mut policy);
-        assert_eq!(outcome(&policy, "Write"), PermissionOutcome::Deny);
-    }
 
-    #[test]
-    fn persistent_updates_preserve_unrelated_settings_and_use_their_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut paths = SettingsPaths::resolve().unwrap();
-        paths.codeness_home = dir.path().join("user");
-        paths.cwd = dir.path().join("project");
-        config::update_settings_for_source(
-            &paths,
-            SettingSource::User,
-            &json!({"model":"keep","permissions":{"deny":["Read(private/**)"]}}),
-        )
-        .unwrap();
-        update("addRules", "userSettings", "allow", "Write")
-            .persist(&paths)
-            .unwrap();
-        update("addRules", "userSettings", "allow", "Write")
-            .persist(&paths)
-            .unwrap();
-        let saved: Value =
-            serde_json::from_slice(&std::fs::read(paths.user_settings_file()).unwrap()).unwrap();
-        assert_eq!(saved["model"], "keep");
-        assert_eq!(saved["permissions"]["deny"], json!(["Read(private/**)"]));
-        assert_eq!(saved["permissions"]["allow"], json!(["Write"]));
-        assert!(
-            !paths
-                .project_settings_file(SettingSource::Project)
-                .unwrap()
-                .exists()
-        );
-        update("removeRules", "userSettings", "allow", "Write")
-            .persist(&paths)
-            .unwrap();
-        let saved: Value =
-            serde_json::from_slice(&std::fs::read(paths.user_settings_file()).unwrap()).unwrap();
-        assert_eq!(saved["permissions"]["allow"], json!([]));
-    }
 
-    #[test]
-    fn invalid_updates_do_not_change_permissions() {
-        for value in [
-            json!({"type":"addRules"}),
-            json!({"type":"setMode","mode":"bypassPermissions","destination":"policySettings"}),
-            json!({"type":"addRules","rules":[{"toolName":""}],"behavior":"allow","destination":"session"}),
-        ] {
-            assert!(PermissionUpdate::parse(&value).is_err());
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

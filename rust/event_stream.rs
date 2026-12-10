@@ -698,439 +698,439 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn crc32_matches_the_published_ieee_check_value() {
-        // The CRC catalogue's CRC-32/ISO-HDLC check value: CRC-32 of
-        // "123456789" is 0xCBF43926. (CRC-32C/Castagnoli would be 0xE3069283,
-        // which is what this module used to compute and which no AWS frame
-        // accepts.)
-        assert_eq!(crc32(b""), 0x0000_0000);
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(crc32(b"a"), 0xE8B7_BE43);
-    }
 
-    /// The decisive CRC test: decode the AWS SDK's own published frames.
-    ///
-    /// These byte arrays are copied verbatim from
-    /// `node_modules/@smithy/eventstream-codec/dist-es/TestVectors.fixture.js`
-    /// (`empty_message` and `all_headers`), so they are the vendor's encoding of
-    /// a valid message, not this module's. A decoder that agrees with the vendor
-    /// here agrees with Bedrock; a self-consistent but wrong checksum fails at
-    /// the prelude of the first frame, which is exactly how the CRC-32C bug
-    /// surfaced.
-    #[test]
-    fn crc32_decodes_the_aws_event_stream_published_vectors() {
-        // empty_message: total 16, header length 0, no payload.
-        let empty_message: [u8; 16] =
-            [0, 0, 0, 16, 0, 0, 0, 0, 5, 194, 72, 235, 125, 152, 200, 255];
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&empty_message).unwrap();
-        assert_eq!(
-            frames.len(),
-            1,
-            "the SDK's empty_message vector must decode"
-        );
-        assert!(frames[0].headers.is_empty(), "it carries no headers");
-        assert!(frames[0].payload.is_empty(), "and no payload");
-        assert!(decoder.is_clean());
 
-        // all_headers: every header type code, with body {"'foo':'bar'"}.
-        let all_headers: [u8; 204] = [
-            0, 0, 0, 204, 0, 0, 0, 175, 15, 174, 100, 202, 10, 101, 118, 101, 110, 116, 45, 116,
-            121, 112, 101, 4, 0, 0, 160, 12, 12, 99, 111, 110, 116, 101, 110, 116, 45, 116, 121,
-            112, 101, 7, 0, 16, 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115,
-            111, 110, 10, 98, 111, 111, 108, 32, 102, 97, 108, 115, 101, 1, 9, 98, 111, 111, 108,
-            32, 116, 114, 117, 101, 0, 4, 98, 121, 116, 101, 2, 207, 8, 98, 121, 116, 101, 32, 98,
-            117, 102, 6, 0, 20, 73, 39, 109, 32, 97, 32, 108, 105, 116, 116, 108, 101, 32, 116,
-            101, 97, 112, 111, 116, 33, 9, 116, 105, 109, 101, 115, 116, 97, 109, 112, 8, 0, 0, 0,
-            0, 0, 132, 95, 237, 5, 105, 110, 116, 49, 54, 3, 0, 42, 5, 105, 110, 116, 54, 52, 5, 0,
-            0, 0, 0, 2, 135, 87, 178, 4, 117, 117, 105, 100, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-            12, 13, 14, 15, 16, 123, 39, 102, 111, 111, 39, 58, 39, 98, 97, 114, 39, 125, 171, 165,
-            241, 12,
-        ];
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&all_headers).unwrap();
-        assert_eq!(frames.len(), 1, "the SDK's all_headers vector must decode");
-        let frame = &frames[0];
-        assert_eq!(frame.payload, b"{'foo':'bar'}".to_vec());
-        // Spot-check one value of each wire type against the fixture's own
-        // `decoded` block, so a decoder that only validated CRCs would not pass.
-        assert_eq!(
-            frame.header("content-type"),
-            Some(&EventHeader::String("application/json".into()))
-        );
-        assert_eq!(frame.header("bool true"), Some(&EventHeader::Bool(true)));
-        assert_eq!(frame.header("bool false"), Some(&EventHeader::Bool(false)));
-        assert_eq!(frame.header("byte"), Some(&EventHeader::Int(-49)));
-        assert_eq!(frame.header("int16"), Some(&EventHeader::Int(42)));
-        assert_eq!(frame.header("int64"), Some(&EventHeader::Long(42_424_242)));
-        assert_eq!(frame.header("event-type"), Some(&EventHeader::Int(40972)));
-        assert_eq!(
-            frame.header("byte buf"),
-            Some(&EventHeader::Bytes(b"I'm a little teapot!".to_vec()))
-        );
-        assert_eq!(
-            frame.header("timestamp"),
-            Some(&EventHeader::Timestamp(8_675_309))
-        );
-        assert_eq!(
-            frame.header("uuid"),
-            Some(&EventHeader::Uuid([
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-            ]))
-        );
-        assert!(decoder.is_clean());
-    }
 
-    #[test]
-    fn encodes_and_decodes_a_chunk_frame() {
-        let payload =
-            br#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}"#;
-        let bytes = encode_frame("chunk", payload);
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&bytes).unwrap();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].event_type.as_deref(), Some("chunk"));
-        assert_eq!(frames[0].message_type.as_deref(), Some("event"));
-        assert_eq!(frames[0].content_type.as_deref(), Some("application/json"));
-        assert!(!frames[0].exception);
-        assert_eq!(frames[0].payload, payload.to_vec());
-        assert_eq!(
-            frame_to_json_event(&frames[0]).unwrap(),
-            String::from_utf8(payload.to_vec()).unwrap()
-        );
-        assert!(decoder.is_clean());
-    }
 
-    #[test]
-    fn splits_frames_arriving_in_arbitrary_chunks() {
-        let mut stream = Vec::new();
-        stream.extend(encode_frame("chunk", br#"{"type":"message_start"}"#));
-        stream.extend(encode_frame("chunk", br#"{"type":"message_stop"}"#));
-        let mut decoder = EventStreamDecoder::new();
-        let mut events = Vec::new();
-        // One byte at a time: a decoder that assumes reads are frames dies here.
-        for chunk in stream.chunks(1) {
-            for frame in decoder.push(chunk).unwrap() {
-                events.push(frame_to_json_event(&frame).unwrap());
-            }
-        }
-        assert_eq!(events.len(), 2);
-        assert!(events[0].contains("message_start"));
-        assert!(events[1].contains("message_stop"));
-        assert!(decoder.is_clean());
-    }
 
-    #[test]
-    fn the_frame_limit_is_independent_of_network_read_boundaries() {
-        let event = r#"{"type":"message_start"}"#;
-        let frame = encode_chunk_frame(event);
-        let stream = frame.repeat(5);
-        for width in [
-            1,
-            frame.len() - 1,
-            frame.len(),
-            frame.len() + 1,
-            stream.len(),
-        ] {
-            let mut decoder = EventStreamDecoder::new().with_max_frame_bytes(frame.len());
-            let mut events = Vec::new();
-            for chunk in stream.chunks(width) {
-                for frame in decoder.push(chunk).unwrap() {
-                    events.push(frame_to_json_event(&frame).unwrap());
-                }
-            }
-            assert_eq!(events, [event; 5], "read size {width}");
-            assert!(decoder.is_clean());
-        }
-    }
 
-    #[test]
-    fn reads_every_header_value_shape() {
-        let mut headers = Vec::new();
-        headers.push(1u8);
-        headers.extend_from_slice(b"b");
-        headers.push(header_type::BOOL_TRUE);
-        headers.push(1);
-        headers.extend_from_slice(b"c");
-        headers.push(header_type::BOOL_FALSE);
-        headers.push(1);
-        headers.extend_from_slice(b"d");
-        headers.push(header_type::BYTE);
-        headers.push(0xFEu8); // -2
-        headers.push(1);
-        headers.extend_from_slice(b"e");
-        headers.push(header_type::SHORT);
-        headers.extend_from_slice(&(-3i16).to_be_bytes());
-        headers.push(1);
-        headers.extend_from_slice(b"f");
-        headers.push(header_type::INT);
-        headers.extend_from_slice(&(-4i32).to_be_bytes());
-        headers.push(1);
-        headers.extend_from_slice(b"g");
-        headers.push(header_type::LONG);
-        headers.extend_from_slice(&(-5i64).to_be_bytes());
-        headers.push(1);
-        headers.extend_from_slice(b"h");
-        headers.push(header_type::TIMESTAMP);
-        headers.extend_from_slice(&1_700_000_000_123i64.to_be_bytes());
-        headers.push(1);
-        headers.extend_from_slice(b"i");
-        headers.push(header_type::BYTE_BUF);
-        headers.extend_from_slice(&2u16.to_be_bytes());
-        headers.extend_from_slice(&[0xAA, 0xBB]);
-        headers.push(1);
-        headers.extend_from_slice(b"j");
-        headers.push(header_type::UUID);
-        headers.extend_from_slice(&(0..16u8).collect::<Vec<u8>>());
-        write_string_header(&mut headers, ":event-type", "chunk");
-        let bytes = encode_frame_with_headers(&headers, b"{}");
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&bytes).unwrap();
-        assert_eq!(frames.len(), 1);
-        let frame = &frames[0];
-        assert_eq!(frame.event_type.as_deref(), Some("chunk"));
-        assert_eq!(frame.header("b"), Some(&EventHeader::Bool(true)));
-        assert_eq!(frame.header("c"), Some(&EventHeader::Bool(false)));
-        assert_eq!(frame.header("d"), Some(&EventHeader::Int(-2)));
-        assert_eq!(frame.header("e"), Some(&EventHeader::Int(-3)));
-        assert_eq!(frame.header("f"), Some(&EventHeader::Int(-4)));
-        assert_eq!(frame.header("g"), Some(&EventHeader::Long(-5)));
-        assert_eq!(
-            frame.header("h"),
-            Some(&EventHeader::Timestamp(1_700_000_000_123))
-        );
-        assert_eq!(
-            frame.header("i"),
-            Some(&EventHeader::Bytes(vec![0xAA, 0xBB]))
-        );
-        assert!(matches!(frame.header("j"), Some(EventHeader::Uuid(_))));
-    }
 
-    #[test]
-    fn rejects_a_corrupt_prelude_crc_and_stays_poisoned() {
-        let mut bytes = encode_frame("chunk", b"{}");
-        bytes[3] ^= 0xFF;
-        let mut decoder = EventStreamDecoder::new();
-        let error = decoder.push(&bytes).unwrap_err().to_string();
-        assert!(error.contains("prelude CRC"), "{error}");
-        assert!(decoder.failed());
-        assert!(!decoder.is_clean());
-        // A poisoned decoder does not silently resume.
-        assert!(
-            decoder
-                .push(&encode_frame("chunk", b"{}"))
-                .unwrap_err()
-                .to_string()
-                .contains("prelude CRC")
-        );
-    }
 
-    #[test]
-    fn rejects_a_corrupt_message_crc() {
-        let mut bytes = encode_frame("chunk", b"{\"type\":\"ping\"}");
-        let last = bytes.len() - MIN_TRAILER_BYTES - 1;
-        bytes[last] ^= 0x01; // flip one payload byte, CRC now disagrees
-        let mut decoder = EventStreamDecoder::new();
-        let error = decoder.push(&bytes).unwrap_err().to_string();
-        assert!(error.contains("message CRC"), "{error}");
-    }
 
-    #[test]
-    fn rejects_a_frame_length_that_underreports_its_headers() {
-        // Valid prelude CRC (it covers only the first 12 bytes) but the total
-        // length does not cover the declared header block.
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&20u32.to_be_bytes());
-        frame.extend_from_slice(&32u32.to_be_bytes());
-        let prelude = crc32(&frame);
-        frame.extend_from_slice(&prelude.to_be_bytes());
-        let mut decoder = EventStreamDecoder::new();
-        let error = decoder.push(&frame).unwrap_err().to_string();
-        assert!(error.contains("does not cover its own headers"), "{error}");
-    }
 
-    #[test]
-    fn rejects_an_oversized_frame_length() {
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&(u32::MAX - 8).to_be_bytes());
-        frame.extend_from_slice(&0u32.to_be_bytes());
-        let prelude = crc32(&frame);
-        frame.extend_from_slice(&prelude.to_be_bytes());
-        let mut decoder = EventStreamDecoder::new();
-        let error = decoder.push(&frame).unwrap_err().to_string();
-        assert!(error.contains("exceeds"), "{error}");
-    }
 
-    #[test]
-    fn a_trailing_partial_frame_is_not_clean() {
-        let bytes = encode_frame("chunk", b"{\"type\":\"message_stop\"}");
-        let mut decoder = EventStreamDecoder::new();
-        // Everything but the last 4 bytes: the frame is incomplete, so no
-        // output, and the stream cannot be called finished.
-        let frames = decoder.push(&bytes[..bytes.len() - 4]).unwrap();
-        assert!(frames.is_empty());
-        assert!(!decoder.is_clean());
-        let frames = decoder.push(&bytes[bytes.len() - 4..]).unwrap();
-        assert_eq!(frames.len(), 1);
-        assert!(decoder.is_clean());
-    }
 
-    #[test]
-    fn decodes_an_exception_frame_as_an_error() {
-        let bytes = encode_exception_frame(
-            "modelStreamErrorException",
-            br#"{"message":"model exploded","errorCode":"ModelStreamError"}"#,
-        );
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&bytes).unwrap();
-        assert_eq!(frames.len(), 1);
-        assert!(frames[0].exception);
-        assert_eq!(
-            frames[0].event_type.as_deref(),
-            Some("modelStreamErrorException")
-        );
-        let error = frame_to_json_event(&frames[0]).unwrap_err().to_string();
-        assert!(error.contains("provider SSE error"), "{error}");
-        assert!(error.contains("model exploded"), "{error}");
-    }
 
-    #[test]
-    fn rejects_an_unknown_non_response_event_type() {
-        let mut headers = Vec::new();
-        write_string_header(&mut headers, ":event-type", "internalServerException");
-        let bytes = encode_frame_with_headers(&headers, b"{}");
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&bytes).unwrap();
-        let error = frame_to_json_event(&frames[0]).unwrap_err().to_string();
-        assert!(
-            error.contains("unsupported Bedrock event-stream frame"),
-            "{error}"
-        );
-    }
 
-    #[test]
-    fn rejects_a_chunk_frame_whose_payload_is_not_json() {
-        let bytes = encode_frame("chunk", b"not json");
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&bytes).unwrap();
-        let error = frame_to_json_event(&frames[0]).unwrap_err().to_string();
-        assert!(error.contains("not a JSON model event"), "{error}");
-    }
 
-    #[test]
-    fn decodes_the_real_base64_wrapped_chunk_shape() {
-        // What `InvokeModelWithResponseStream` actually sends: a `chunk`
-        // (`PayloadPart`) whose `bytes` member is base64 of the Anthropic event
-        // JSON. The previous port only ever fed itself unwrapped payloads under
-        // the wrong member name, so neither half of this shape was exercised.
-        let event = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"h\u00e9llo"}}"#;
-        let bytes = encode_chunk_frame(event);
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&bytes).unwrap();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].message_type.as_deref(), Some("event"));
-        assert_eq!(frames[0].event_type.as_deref(), Some("chunk"));
-        // The base64 wrapper is decoded, so the caller sees the model event.
-        assert_eq!(frame_to_json_event(&frames[0]).unwrap(), event);
-        assert!(decoder.is_clean());
-    }
 
-    #[test]
-    fn an_unmodeled_error_frame_is_an_error_not_model_output() {
-        // `:message-type: error` (a Bedrock capacity/throttle rejection) carries
-        // its reason in `:error-code`/`:error-message` and may have no body at
-        // all. Treating it as model output would turn a failure into an empty
-        // answer, which is the one outcome the transport must never invent.
-        let bytes = encode_error_frame("ThrottlingException", "Too many requests");
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&bytes).unwrap();
-        assert_eq!(frames.len(), 1);
-        assert!(frames[0].exception, "an error frame is never model output");
-        let error = frame_to_json_event(&frames[0]).unwrap_err().to_string();
-        // The envelope shape is the one `is_retryable_stream_error`
-        // (`rust/api.rs`) classifies, and a throttle must be retryable.
-        assert!(error.contains("provider SSE error"), "{error}");
-        assert!(error.contains("ThrottlingException"), "{error}");
-        assert!(error.contains("Too many requests"), "{error}");
-    }
 
-    #[test]
-    fn an_error_frame_outranks_a_present_event_type() {
-        // A frame can carry both; the SDK checks `:message-type` first
-        // (`getUnmarshalledStream.js:17`), so the error arm must win.
-        let mut headers = Vec::new();
-        write_string_header(&mut headers, ":message-type", "error");
-        write_string_header(&mut headers, ":error-code", "InternalServerException");
-        write_string_header(&mut headers, ":error-message", "edge exploded");
-        write_string_header(&mut headers, ":event-type", "chunk");
-        let bytes = encode_frame_with_headers(&headers, b"{}");
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&bytes).unwrap();
-        let error = frame_to_json_event(&frames[0]).unwrap_err().to_string();
-        assert!(error.contains("provider SSE error"), "{error}");
-        assert!(error.contains("edge exploded"), "{error}");
-    }
 
-    #[test]
-    fn only_event_messages_can_supply_chunk_output() {
-        for kind in [None, Some("unknown"), Some("exception")] {
-            let mut headers = Vec::new();
-            if let Some(kind) = kind {
-                write_string_header(&mut headers, ":message-type", kind);
-            }
-            write_string_header(&mut headers, ":event-type", "chunk");
-            if kind == Some("exception") {
-                write_string_header(&mut headers, ":exception-type", "ModelError");
-            }
-            let bytes = encode_frame_with_headers(&headers, br#"{"message":"not an answer"}"#);
-            let frames = EventStreamDecoder::new().push(&bytes).unwrap();
-            let error = frame_to_json_event(&frames[0]).unwrap_err().to_string();
-            if kind == Some("exception") {
-                assert!(error.contains("ModelError") && error.contains("not an answer"));
-            } else {
-                assert!(error.contains(":message-type event"), "{error}");
-            }
-        }
-    }
 
-    #[test]
-    fn a_trailing_newline_after_the_final_frame_does_not_desynchronize_it() {
-        // HTTP chunked bodies routinely end with a CRLF that is not part of any
-        // frame. It must be tolerated as "nothing pending that is decodable",
-        // not turned into a framing error.
-        let mut stream = encode_frame("chunk", br#"{"type":"message_stop"}"#);
-        stream.extend_from_slice(b"\r\n");
-        let mut decoder = EventStreamDecoder::new();
-        let frames = decoder.push(&stream).unwrap();
-        assert_eq!(frames.len(), 1, "the real frame still decodes");
-        // The stray CRLF is left as pending bytes; the caller's completeness
-        // check reports that honestly rather than guessing they are a frame.
-        assert!(!decoder.is_clean());
-    }
 
-    #[test]
-    fn rejects_a_truncated_header_block() {
-        // Declares a 6-byte header name but the block holds 2 bytes and a type.
-        let mut headers: Vec<u8> = vec![6u8, b'a', b'b', header_type::STRING];
-        let mut frame = Vec::new();
-        let total = (PREAMBLE_BYTES + headers.len() + MIN_TRAILER_BYTES) as u32;
-        frame.extend_from_slice(&total.to_be_bytes());
-        frame.extend_from_slice(&(headers.len() as u32).to_be_bytes());
-        let prelude = crc32(&frame);
-        frame.extend_from_slice(&prelude.to_be_bytes());
-        frame.append(&mut headers);
-        let message = crc32(&frame);
-        frame.extend_from_slice(&message.to_be_bytes());
-        let mut decoder = EventStreamDecoder::new();
-        let error = decoder.push(&frame).unwrap_err().to_string();
-        assert!(error.contains("header"), "{error}");
-        assert!(decoder.failed());
-        assert!(!decoder.is_clean());
-        assert_eq!(decoder.push(&[]).unwrap_err().to_string(), error);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

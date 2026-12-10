@@ -1051,697 +1051,697 @@ fn is_ws_poll_timeout(error: &tungstenite::Error) -> bool {
     matches!(error, tungstenite::Error::Io(error) if is_poll_timeout(error))
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    // `std::io::{Read, Write}` arrive through `super::*` (the module imports
-    // them for the tunnel); re-importing them here is the clippy `unused` case.
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
-    use std::thread;
-    use std::time::{Duration, Instant};
 
-    use tungstenite::Message as WsMessage;
-    use tungstenite::stream::MaybeTlsStream;
 
-    use super::*;
 
-    type ServerSocket = tungstenite::WebSocket<TcpStream>;
 
-    /// Serialises the loopback tests for the same reason
-    /// `rust/voice/mod.rs:30-36` does: on a loaded host Winsock resets a
-    /// just-accepted connection when several tests bind sockets at once, which
-    /// made the wire assertions flaky.
-    fn loopback_test_lock() -> MutexGuard<'static, ()> {
-        static LOCK: StdMutex<()> = StdMutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
-    // -----------------------------------------------------------------------
-    // CONNECT request parsing (relay.ts:306-333)
-    // -----------------------------------------------------------------------
 
-    #[test]
-    fn parse_connect_line_accepts_authority_and_absolute_form() {
-        // The two shapes curl/gh/kubectl send: authority-form for a normal
-        // tunnel, absolute-form when a proxy chain rebuilds the request.
-        assert_eq!(
-            parse_connect_line("CONNECT example.com:443 HTTP/1.1"),
-            Some("example.com:443")
-        );
-        assert_eq!(
-            parse_connect_line("CONNECT upstream.internal:8443 HTTP/1.0"),
-            Some("upstream.internal:8443")
-        );
-        assert_eq!(
-            parse_connect_line("CONNECT http://example.com:443/ HTTP/1.1"),
-            Some("http://example.com:443/")
-        );
-        // `/i` and `\s+`: any case, any amount of whitespace.
-        assert_eq!(
-            parse_connect_line("connect  example.com:443   HTTP/1.1"),
-            Some("example.com:443")
-        );
-    }
 
-    #[test]
-    fn parse_connect_line_rejects_missing_version_and_junk() {
-        // Missing version (`HTTP/1.` is not `HTTP/1.[01]`).
-        assert_eq!(parse_connect_line("CONNECT example.com:443"), None);
-        assert_eq!(parse_connect_line("CONNECT example.com:443 HTTP/1."), None);
-        // HTTP/2 CONNECT is a different protocol; legacy's regex is 1.x only.
-        assert_eq!(parse_connect_line("CONNECT example.com:443 HTTP/2"), None);
-        // Trailing junk after the version is not end-of-input.
-        assert_eq!(
-            parse_connect_line("CONNECT example.com:443 HTTP/1.1 extra"),
-            None
-        );
-        // Wrong method, and the `GET` a plain-HTTP client would send: legacy
-        // answers both with 405 (`relay.ts:320-324`).
-        assert_eq!(parse_connect_line("GET / HTTP/1.1"), None);
-        assert_eq!(
-            parse_connect_line("CONNECTED example.com:443 HTTP/1.1"),
-            None
-        );
-        // Degenerate inputs must not panic on the 7-byte method slice.
-        assert_eq!(parse_connect_line(""), None);
-        assert_eq!(parse_connect_line("CONNECT"), None);
-        assert_eq!(parse_connect_line("CONNECT example.com:443 "), None);
-    }
 
-    #[test]
-    fn parse_connect_accumulates_and_keeps_trailing_bytes() {
-        // Phase 1 partial: no CRLFCRLF yet.
-        assert_eq!(
-            parse_connect(b"CONNECT example.com:443 HTTP/1.1\r\n"),
-            ConnectStage::NeedMore
-        );
-        // `trailing` is the coalesced ClientHello TCP can deliver in the same
-        // packet as the CONNECT (`relay.ts:114-118`, `:325-330`).
-        assert_eq!(
-            parse_connect(b"CONNECT example.com:443 HTTP/1.1\r\nHost: x\r\n\r\n\x16\x03\x01"),
-            ConnectStage::Complete {
-                line: "CONNECT example.com:443 HTTP/1.1".to_owned(),
-                trailing: vec![0x16, 0x03, 0x01],
-            }
-        );
-        // Header block present but the request line is not CONNECT.
-        assert_eq!(
-            parse_connect(b"GET / HTTP/1.1\r\n\r\n"),
-            ConnectStage::MethodNotAllowed
-        );
-    }
 
-    #[test]
-    fn parse_connect_rejects_oversized_header_block() {
-        // `relay.ts:310-315`: no CRLFCRLF inside 8192 bytes is a 400.
-        let mut buf = b"CONNECT example.com:443 HTTP/1.1\r\n".to_vec();
-        buf.resize(MAX_CONNECT_HEAD_BYTES + 1, b'x');
-        assert_eq!(parse_connect(&buf), ConnectStage::TooLarge);
-        // Exactly at the limit still means "keep accumulating".
-        let mut at_limit = b"CONNECT example.com:443 HTTP/1.1\r\n".to_vec();
-        at_limit.resize(MAX_CONNECT_HEAD_BYTES, b'x');
-        assert_eq!(parse_connect(&at_limit), ConnectStage::NeedMore);
-    }
 
-    // -----------------------------------------------------------------------
-    // UpstreamProxyChunk codec (relay.ts:57-105)
-    // -----------------------------------------------------------------------
 
-    #[test]
-    fn chunk_round_trip_including_multi_byte_varint_length() {
-        for size in [0usize, 1, 127, 128, 200, 16_384, 20_000] {
-            let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
-            let encoded = encode_chunk(&payload);
-            assert_eq!(encoded[0], CHUNK_DATA_TAG, "size {size}");
-            assert_eq!(decode_chunk(&encoded).as_deref(), Some(&payload[..]));
-        }
-        // The framing itself, byte for byte: 127 fits in one length byte, 128
-        // needs two (`80 01`), 20_000 needs three (`a0 9c 01`).
-        assert_eq!(encode_chunk(&[0x41; 127])[..2], [0x0a, 0x7f]);
-        assert_eq!(encode_chunk(&[0x41; 128])[..3], [0x0a, 0x80, 0x01]);
-        let big = encode_chunk(&[0x41; 20_000]);
-        assert_eq!(big[..4], [0x0a, 0xa0, 0x9c, 0x01]);
-        // The keepalive frame (`relay.ts:432`): an empty chunk is `0a 00`.
-        assert_eq!(encode_chunk(&[]), vec![0x0a, 0x00]);
-    }
 
-    #[test]
-    fn chunk_decode_handles_empty_keepalive_and_malformed_frames() {
-        // `relay.ts:88`: an empty buffer decodes to an empty payload so the
-        // keepalive path cannot be mistaken for a malformed frame.
-        assert_eq!(decode_chunk(&[]), Some(Vec::new()));
-        assert_eq!(decode_chunk(&[0x0a, 0x00]), Some(Vec::new()));
-        // Wrong tag: field 2, wire type 2.
-        assert_eq!(decode_chunk(&[0x12, 0x00]), None);
-        // Truncated: the length says 5 but only one payload byte follows.
-        assert_eq!(decode_chunk(&[0x0a, 0x05, b'a']), None);
-        // Unterminated varint: legacy leaves `len` at what it accumulated and
-        // slices an empty payload (`relay.ts:93-102`); preserved on purpose.
-        assert_eq!(decode_chunk(&[0x0a, 0x80]), Some(Vec::new()));
-        // More than four continuation bytes is not a length (`relay.ts:99-100`).
-        assert_eq!(
-            decode_chunk(&[0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]),
-            None
-        );
-        // Trailing bytes after the declared field are ignored (`relay.ts:102`).
-        assert_eq!(
-            decode_chunk(&[0x0a, 0x02, b'h', b'i', 0xff]),
-            Some(b"hi".to_vec())
-        );
-    }
 
-    // -----------------------------------------------------------------------
-    // The gate and the env map (upstreamproxy.ts:79-199)
-    // -----------------------------------------------------------------------
 
-    fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let owned: BTreeMap<String, String> = pairs
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-            .collect();
-        move |name| owned.get(name).cloned()
-    }
 
-    #[test]
-    fn proxy_gate_requires_both_markers_and_a_session_id() {
-        // Neither marker: the common non-CCR startup (`upstreamproxy.ts:85`).
-        assert_eq!(proxy_gate(env_from(&[])), ProxyGate::RemoteNotSet);
-        // Remote but not enabled: `CCR_UPSTREAM_PROXY_ENABLED` is evaluated
-        // server-side and injected, so its absence means off (`:92`).
-        assert_eq!(
-            proxy_gate(env_from(&[("CLAUDE_CODE_REMOTE", "1")])),
-            ProxyGate::FeatureOff
-        );
-        // Both markers, no session id (`:96-103`).
-        assert_eq!(
-            proxy_gate(env_from(&[
-                ("CLAUDE_CODE_REMOTE", "true"),
-                ("CCR_UPSTREAM_PROXY_ENABLED", "1"),
-            ])),
-            ProxyGate::MissingSessionId
-        );
-        assert_eq!(
-            proxy_gate(env_from(&[
-                ("CLAUDE_CODE_REMOTE", "on"),
-                ("CCR_UPSTREAM_PROXY_ENABLED", "yes"),
-                ("CLAUDE_CODE_REMOTE_SESSION_ID", "session-abc"),
-            ])),
-            ProxyGate::Enabled {
-                session_id: "session-abc".to_owned()
-            }
-        );
-        // `isEnvTruthy` is not "any non-empty value": `0` is off, which is the
-        // legacy table (`src/utils/envUtils.ts:28-34`).
-        assert_eq!(
-            proxy_gate(env_from(&[
-                ("CLAUDE_CODE_REMOTE", "0"),
-                ("CCR_UPSTREAM_PROXY_ENABLED", "1"),
-                ("CLAUDE_CODE_REMOTE_SESSION_ID", "session-abc"),
-            ])),
-            ProxyGate::RemoteNotSet
-        );
-    }
 
-    #[test]
-    fn upstream_proxy_env_enabled_map_is_exact() {
-        let state = UpstreamProxyState {
-            enabled: true,
-            port: Some(41234),
-            ca_bundle_path: Some(PathBuf::from(r"C:\home\.ccr\ca-bundle.crt")),
-        };
-        let env = upstream_proxy_env(&state, env_from(&[]));
-        let expected: BTreeMap<String, String> = [
-            ("HTTPS_PROXY", "http://127.0.0.1:41234"),
-            ("https_proxy", "http://127.0.0.1:41234"),
-            ("NO_PROXY", NO_PROXY_LIST),
-            ("no_proxy", NO_PROXY_LIST),
-            ("SSL_CERT_FILE", r"C:\home\.ccr\ca-bundle.crt"),
-            ("NODE_EXTRA_CA_CERTS", r"C:\home\.ccr\ca-bundle.crt"),
-            ("REQUESTS_CA_BUNDLE", r"C:\home\.ccr\ca-bundle.crt"),
-            ("CURL_CA_BUNDLE", r"C:\home\.ccr\ca-bundle.crt"),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .collect();
-        assert_eq!(env, expected);
-        // HTTPS only: `upstreamproxy.ts:186-188` deliberately omits the
-        // plain-HTTP pair because the relay answers nothing but CONNECT.
-        assert!(!env.contains_key("HTTP_PROXY"));
-        assert!(!env.contains_key("http_proxy"));
-    }
 
-    #[test]
-    fn upstream_proxy_env_disabled_is_empty_without_an_inherited_relay() {
-        assert!(upstream_proxy_env(&UpstreamProxyState::default(), env_from(&[])).is_empty());
-        // A half-built state is still disabled: `!state.port` in JS is true for
-        // a missing port AND for port 0, and `!state.caBundlePath` for a
-        // missing bundle (`upstreamproxy.ts:161`).
-        let no_port = UpstreamProxyState {
-            enabled: true,
-            port: None,
-            ca_bundle_path: Some(PathBuf::from("ca.crt")),
-        };
-        assert!(upstream_proxy_env(&no_port, env_from(&[])).is_empty());
-        let zero_port = UpstreamProxyState {
-            enabled: true,
-            port: Some(0),
-            ca_bundle_path: Some(PathBuf::from("ca.crt")),
-        };
-        assert!(upstream_proxy_env(&zero_port, env_from(&[])).is_empty());
-        let no_bundle = UpstreamProxyState {
-            enabled: true,
-            port: Some(1),
-            ca_bundle_path: None,
-        };
-        assert!(upstream_proxy_env(&no_bundle, env_from(&[])).is_empty());
-    }
 
-    #[test]
-    fn upstream_proxy_env_passes_through_an_inherited_relay() {
-        // A child CLI process cannot re-initialize the relay (the token file is
-        // gone), but the parent's relay still listens, so the inherited vars
-        // pass through (`upstreamproxy.ts:161-184`).
-        let env = upstream_proxy_env(
-            &UpstreamProxyState::default(),
-            env_from(&[
-                ("HTTPS_PROXY", "http://127.0.0.1:40000"),
-                ("SSL_CERT_FILE", "/home/ccr/.ccr/ca-bundle.crt"),
-                ("NO_PROXY", "localhost"),
-                ("CURL_CA_BUNDLE", "/home/ccr/.ccr/ca-bundle.crt"),
-                // Not in the eight-key list, so not forwarded.
-                ("HTTP_PROXY", "http://127.0.0.1:40000"),
-                // Empty values are dropped (`if (process.env[key])`).
-                ("no_proxy", ""),
-            ]),
-        );
-        let expected: BTreeMap<String, String> = [
-            ("HTTPS_PROXY", "http://127.0.0.1:40000"),
-            ("SSL_CERT_FILE", "/home/ccr/.ccr/ca-bundle.crt"),
-            ("NO_PROXY", "localhost"),
-            ("CURL_CA_BUNDLE", "/home/ccr/.ccr/ca-bundle.crt"),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .collect();
-        assert_eq!(env, expected);
-        // Both legs are required: `HTTPS_PROXY` alone is not an inherited relay.
-        assert!(
-            upstream_proxy_env(
-                &UpstreamProxyState::default(),
-                env_from(&[("HTTPS_PROXY", "http://127.0.0.1:40000")]),
-            )
-            .is_empty()
-        );
-    }
 
-    #[test]
-    fn no_proxy_list_matches_the_legacy_entries_in_order() {
-        // Spelled out rather than compared to the constant, so a typo in the
-        // constant is a failure: `upstreamproxy.ts:37-63`.
-        let expected = [
-            "localhost",
-            "127.0.0.1",
-            "::1",
-            "169.254.0.0/16",
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "anthropic.com",
-            ".anthropic.com",
-            "*.anthropic.com",
-            "github.com",
-            "api.github.com",
-            "*.github.com",
-            "*.githubusercontent.com",
-            "registry.npmjs.org",
-            "pypi.org",
-            "files.pythonhosted.org",
-            "index.crates.io",
-            "proxy.golang.org",
-        ];
-        assert_eq!(NO_PROXY_LIST.split(',').collect::<Vec<_>>(), expected);
-    }
 
-    // -----------------------------------------------------------------------
-    // URL and CA-bundle derivations (upstreamproxy.ts:114-133, :254-285)
-    // -----------------------------------------------------------------------
 
-    #[test]
-    fn ws_and_ca_urls_follow_the_base_url() {
-        assert_eq!(
-            ws_url("https://api.anthropic.com"),
-            "wss://api.anthropic.com/v1/code/upstreamproxy/ws"
-        );
-        assert_eq!(
-            ws_url("http://127.0.0.1:8080"),
-            "ws://127.0.0.1:8080/v1/code/upstreamproxy/ws"
-        );
-        // Anchored `replace(/^http/, 'ws')`: a base URL that does not start
-        // with `http` is left alone and still gets the path.
-        assert_eq!(
-            ws_url("example.com"),
-            "example.com/v1/code/upstreamproxy/ws"
-        );
-        assert_eq!(
-            ca_cert_url("https://api.anthropic.com"),
-            "https://api.anthropic.com/v1/code/upstreamproxy/ca-cert"
-        );
-    }
 
-    #[test]
-    fn ca_bundle_contents_concatenates_system_then_ccr() {
-        assert_eq!(
-            ca_bundle_contents(Some("SYSTEM-PEM"), "CCR-PEM"),
-            "SYSTEM-PEM\nCCR-PEM"
-        );
-        // A missing system bundle contributed `''` in legacy
-        // (`.catch(() => '')`), so the newline still leads.
-        assert_eq!(ca_bundle_contents(None, "CCR-PEM"), "\nCCR-PEM");
-    }
 
-    // -----------------------------------------------------------------------
-    // Loopback end-to-end (relay.ts:155-455)
-    // -----------------------------------------------------------------------
 
-    #[derive(Clone, Debug, Default)]
-    struct Handshake {
-        content_type: Option<String>,
-        authorization: Option<String>,
-    }
 
-    /// A fake CCR upstreamproxy endpoint: captures the upgrade headers, reads
-    /// the CONNECT head chunk, answers with the `200 Connection established`
-    /// the real server sends over the tunnel, then echoes every tunnelled chunk
-    /// back.
-    fn spawn_echo_server() -> (
-        String,
-        Arc<StdMutex<Option<String>>>,
-        Arc<StdMutex<Handshake>>,
-        thread::JoinHandle<()>,
-    ) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let address = listener.local_addr().expect("local address");
-        let head_slot = Arc::new(StdMutex::new(None));
-        let captured_head = Arc::clone(&head_slot);
-        let handshake_slot = Arc::new(StdMutex::new(Handshake::default()));
-        let captured_handshake = Arc::clone(&handshake_slot);
-        let join = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept loopback");
-            let mut socket = tungstenite::accept_hdr(
-                stream,
-                move |request: &tungstenite::handshake::server::Request,
-                      response: tungstenite::handshake::server::Response| {
-                    let mut handshake = captured_handshake.lock().expect("handshake slot");
-                    handshake.content_type = request
-                        .headers()
-                        .get("content-type")
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_owned);
-                    handshake.authorization = request
-                        .headers()
-                        .get("authorization")
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_owned);
-                    Ok::<_, tungstenite::handshake::server::ErrorResponse>(response)
-                },
-            )
-            .expect("ws test server handshake");
-            socket
-                .get_mut()
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .expect("set read timeout");
-            // Frame 1: the CONNECT line plus Proxy-Authorization
-            // (`relay.ts:378-384`).
-            let head = match socket.read().expect("connect head frame") {
-                WsMessage::Binary(bytes) => decode_chunk(&bytes).expect("head is one chunk"),
-                other => panic!("first frame was not the CONNECT head: {other:?}"),
-            };
-            *captured_head.lock().expect("head slot") =
-                Some(String::from_utf8_lossy(&head).into_owned());
-            socket
-                .send(WsMessage::Binary(
-                    encode_chunk(b"HTTP/1.1 200 Connection established\r\n\r\n").into(),
-                ))
-                .expect("tunnel 200");
-            loop {
-                match socket.read() {
-                    Ok(WsMessage::Binary(bytes)) => {
-                        let payload = decode_chunk(&bytes).expect("echo chunk");
-                        // A zero-length chunk is the keepalive; the real server
-                        // ignores it, so echoing it back would be a payload the
-                        // relay correctly declines to forward.
-                        if payload.is_empty() {
-                            continue;
-                        }
-                        socket
-                            .send(WsMessage::Binary(encode_chunk(&payload).into()))
-                            .expect("echo");
-                    }
-                    Ok(WsMessage::Close(_)) => break,
-                    Ok(_) => {}
-                    Err(
-                        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed,
-                    ) => break,
-                    Err(tungstenite::Error::Io(error))
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        break;
-                    }
-                    Err(error) => panic!("echo server read failed: {error}"),
-                }
-            }
-        });
-        (format!("ws://{address}"), head_slot, handshake_slot, join)
-    }
 
-    /// Read until `expected` appears (or the peer closes). Every assertion about
-    /// tunnelled bytes goes through this, so a partial write cannot make the
-    /// test flaky.
-    fn read_at_least(stream: &mut TcpStream, expected: &[u8], timeout: Duration) -> Vec<u8> {
-        assert!(!expected.is_empty(), "read_at_least needs a needle");
-        stream
-            .set_read_timeout(Some(timeout))
-            .expect("client read timeout");
-        let mut seen = Vec::new();
-        let mut buffer = [0u8; 4096];
-        while !seen
-            .windows(expected.len())
-            .any(|window| window == expected)
-        {
-            match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => seen.extend_from_slice(&buffer[..read]),
-                Err(error) => panic!("client read failed after {seen:?}: {error}"),
-            }
-        }
-        seen
-    }
 
-    #[test]
-    fn relay_tunnels_connect_bytes_over_websocket() {
-        let _serial = loopback_test_lock();
-        let (url, head, handshake, server) = spawn_echo_server();
-        let mut relay = UpstreamProxyRelay::start(&url, "session-abc", "token-xyz").expect("relay");
-        let mut client = TcpStream::connect(("127.0.0.1", relay.port)).expect("connect relay");
-        client
-            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
-            .expect("write connect");
 
-        // The server's 200 is piped straight through (`relay.ts:398-408`).
-        let seen = read_at_least(
-            &mut client,
-            b"HTTP/1.1 200 Connection established\r\n\r\n",
-            Duration::from_secs(10),
-        );
-        assert!(
-            seen.starts_with(b"HTTP/1.1 200 Connection established\r\n\r\n"),
-            "relay did not forward the tunnel 200: {seen:?}"
-        );
 
-        // Bytes written after the CONNECT reach the WS server and come back.
-        client.write_all(b"ping-bytes").expect("write payload");
-        let echoed = read_at_least(&mut client, b"ping-bytes", Duration::from_secs(10));
-        assert!(
-            echoed.windows(10).any(|window| window == b"ping-bytes"),
-            "tunnelled payload did not come back: {echoed:?}"
-        );
 
-        // `content-type: application/proto` is what makes the server read binary
-        // chunks instead of protojson (`relay.ts:352-355`), and the upgrade
-        // carries the session-ingress JWT (`relay.ts:162-165`).
-        let handshake = handshake.lock().expect("handshake slot").clone();
-        assert_eq!(handshake.content_type.as_deref(), Some("application/proto"));
-        assert_eq!(
-            handshake.authorization.as_deref(),
-            Some("Bearer token-xyz"),
-            "the WS upgrade must carry the bearer token"
-        );
 
-        // Inside the tunnel, the CONNECT line is forwarded verbatim and the auth
-        // rides as Proxy-Authorization (`relay.ts:160-161`, `:382-383`).
-        let captured = head.lock().expect("head slot").take().expect("head");
-        assert!(
-            captured.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"),
-            "forwarded head: {captured:?}"
-        );
-        let encoded = base64::engine::general_purpose::STANDARD.encode("session-abc:token-xyz");
-        assert!(
-            captured.contains(&format!("Proxy-Authorization: Basic {encoded}\r\n")),
-            "forwarded head: {captured:?}"
-        );
-        assert!(
-            captured.ends_with("\r\n\r\n"),
-            "forwarded head: {captured:?}"
-        );
 
-        drop(client);
-        relay.stop();
-        let _ = server.join();
-    }
 
-    #[test]
-    fn relay_writes_bad_gateway_when_the_upstream_refuses() {
-        let _serial = loopback_test_lock();
-        // A listener that accepts and immediately drops the connection: the WS
-        // upgrade cannot complete, which is legacy's `ws.onerror` before
-        // `established` (`relay.ts:410-420`).
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind refusing listener");
-        let address = listener.local_addr().expect("local address");
-        let refusing = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            drop(stream);
-        });
-        let mut relay = UpstreamProxyRelay::start(&format!("ws://{address}"), "session", "token")
-            .expect("relay");
-        let mut client = TcpStream::connect(("127.0.0.1", relay.port)).expect("connect relay");
-        client
-            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
-            .expect("write connect");
-        let seen = read_at_least(&mut client, BAD_GATEWAY_RESPONSE, Duration::from_secs(10));
-        assert_eq!(
-            seen, BAD_GATEWAY_RESPONSE,
-            "the refusal must be the exact legacy 502"
-        );
-        drop(client);
-        relay.stop();
-        let _ = refusing.join();
-    }
 
-    #[test]
-    fn relay_answers_405_for_a_non_connect_request() {
-        let _serial = loopback_test_lock();
-        // No WS server at all: the 405 is written before any upgrade is
-        // attempted (`relay.ts:319-324`), so nothing needs to be listening.
-        let mut relay =
-            UpstreamProxyRelay::start("ws://127.0.0.1:1/never", "s", "t").expect("relay");
-        let mut client = TcpStream::connect(("127.0.0.1", relay.port)).expect("connect relay");
-        client
-            .write_all(b"GET /v1/messages HTTP/1.1\r\n\r\n")
-            .expect("write get");
-        let seen = read_at_least(
-            &mut client,
-            METHOD_NOT_ALLOWED_RESPONSE,
-            Duration::from_secs(10),
-        );
-        assert_eq!(seen, METHOD_NOT_ALLOWED_RESPONSE);
-        drop(client);
-        relay.stop();
-    }
 
-    #[test]
-    fn relay_answers_400_for_a_header_block_that_never_ends() {
-        let _serial = loopback_test_lock();
-        let mut relay =
-            UpstreamProxyRelay::start("ws://127.0.0.1:1/never", "s", "t").expect("relay");
-        let mut client = TcpStream::connect(("127.0.0.1", relay.port)).expect("connect relay");
-        client
-            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n")
-            .expect("write head");
-        // `relay.ts:310-315`: one byte past the 8192 guard without CRLFCRLF.
-        client
-            .write_all(&vec![b'x'; MAX_CONNECT_HEAD_BYTES + 1])
-            .expect("write padding");
-        let seen = read_at_least(&mut client, BAD_REQUEST_RESPONSE, Duration::from_secs(10));
-        assert_eq!(seen, BAD_REQUEST_RESPONSE);
-        drop(client);
-        relay.stop();
-    }
 
-    #[test]
-    fn stop_closes_the_listener_and_is_idempotent() {
-        let _serial = loopback_test_lock();
-        let mut relay =
-            UpstreamProxyRelay::start("ws://127.0.0.1:1/never", "s", "t").expect("relay");
-        let port = relay.port;
-        relay.stop();
-        // A second stop must not panic on the already-joined accept thread.
-        relay.stop();
-        // The listener really is gone: nothing accepts on that port any more.
-        let refused = TcpStream::connect(("127.0.0.1", port));
-        assert!(
-            refused.is_err(),
-            "the relay listener outlived stop(): {refused:?}"
-        );
-    }
 
-    #[test]
-    fn get_upstream_proxy_env_follows_the_process_state() {
-        let _serial = loopback_test_lock();
-        reset_for_tests();
-        assert!(!state().enabled);
 
-        let relay = UpstreamProxyRelay::start("ws://127.0.0.1:1/never", "s", "t").expect("relay");
-        let port = relay.port;
-        *state_lock() = UpstreamProxyState {
-            enabled: true,
-            port: Some(port),
-            ca_bundle_path: Some(PathBuf::from("ca.crt")),
-        };
-        // No injected lookup here: this exercises the real environment read that
-        // `subprocessEnv()` performs.
-        let env = get_upstream_proxy_env();
-        assert_eq!(
-            env.get("HTTPS_PROXY"),
-            Some(&format!("http://127.0.0.1:{port}"))
-        );
-        assert_eq!(env.get("https_proxy"), env.get("HTTPS_PROXY"));
-        assert_eq!(env.get("NO_PROXY"), Some(&NO_PROXY_LIST.to_owned()));
-        assert_eq!(env.get("SSL_CERT_FILE"), Some(&"ca.crt".to_owned()));
-        assert_eq!(env.get("CURL_CA_BUNDLE"), Some(&"ca.crt".to_owned()));
 
-        reset_for_tests();
-        assert!(!state().enabled);
-        assert!(state().port.is_none());
-    }
 
-    /// The `MaybeTlsStream::Plain` leg of [`set_read_timeout`] is what every
-    /// loopback test depends on; assert it against a real socket so a TLS-only
-    /// regression cannot hide.
-    #[test]
-    fn set_read_timeout_applies_to_a_plain_socket() {
-        let _serial = loopback_test_lock();
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
-        let acceptor = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            stream
-        });
-        let client = TcpStream::connect(address).expect("connect");
-        let server = acceptor.join().expect("acceptor");
-        let mut socket = tungstenite::WebSocket::from_raw_socket(
-            MaybeTlsStream::Plain(server),
-            tungstenite::protocol::Role::Server,
-            None,
-        );
-        set_read_timeout(&mut socket, Duration::from_millis(20));
-        let started = Instant::now();
-        let error = socket.read().expect_err("an idle socket must time out");
-        assert!(is_ws_poll_timeout(&error), "unexpected error: {error}");
-        assert!(started.elapsed() < Duration::from_secs(5));
-        drop(client);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

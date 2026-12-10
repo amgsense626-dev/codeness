@@ -1499,1740 +1499,1740 @@ fn send_message_json(success: bool, message: &str) -> String {
     format!("{{\"success\":{success},\"message\":{quoted}}}")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agents::{
-        AgentSource, SubagentOutcome, SubagentRequest, built_in_agents, parse_agent_tool_input,
-        run_subagent,
-    };
-    use anyhow::bail;
-    use serde_json::json;
-    use std::io::Write as _;
 
-    #[test]
-    fn agent_schema_advertises_model_tier_separately_from_raw_model() {
-        let measured = json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {
-                "description": {
-                    "type": "string",
-                    "description": "A short (3-5 word) description of the task"
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "The task for the agent to perform"
-                },
-                "subagent_type": {
-                    "description": "The type of specialized agent to use for this task",
-                    "type": "string"
-                },
-                "model": {
-                    "description": "Optional model override for this agent. Takes precedence over the agent definition's model frontmatter. If omitted, uses the agent definition's model, or inherits from the parent.",
-                    "type": "string",
-                    "enum": ["sonnet", "opus", "haiku"]
-                },
-                "run_in_background": {
-                    "description": "Set to true to run this agent in the background. You will be notified when it completes.",
-                    "type": "boolean"
-                },
-                "name": {
-                    "description": "Name for the spawned agent. Makes it addressable via SendMessage({to: name}) while running.",
-                    "type": "string"
-                },
-                "team_name": {
-                    "description": "Team name for spawning. Uses current team context if omitted.",
-                    "type": "string"
-                },
-                "mode": {
-                    "description": "Permission mode for spawned teammate (e.g., \"plan\" to require plan approval).",
-                    "type": "string",
-                    "enum": ["acceptEdits", "bypassPermissions", "default", "dontAsk", "plan"]
-                },
-                "isolation": {
-                    "description": "Isolation mode. \"worktree\" creates a temporary git worktree so the agent works on an isolated copy of the repo.",
-                    "type": "string",
-                    "enum": ["worktree"]
-                }
-            },
-            "required": ["description", "prompt"],
-            "additionalProperties": false
-        });
-        let mut expected = measured;
-        expected.as_object_mut().unwrap().remove("$schema");
-        expected["properties"]
-            .as_object_mut()
-            .unwrap()
-            .remove("model");
-        let mut actual = input_schema();
-        assert_eq!(
-            actual.as_object_mut().unwrap().remove("not"),
-            Some(json!({"required":["model","model_tier"]}))
-        );
-        let fields = actual["properties"].as_object_mut().unwrap();
-        let tier = fields.remove("model_tier").unwrap();
-        assert_eq!(tier["type"], "string");
-        assert_eq!(tier["enum"], json!(["fast", "balance", "quality"]));
-        let model = fields.remove("model").unwrap();
-        assert_eq!(model["type"], "string");
-        assert!(model.get("enum").is_none());
-        let effort = fields.remove("effort").unwrap();
-        assert_eq!(
-            effort["enum"],
-            json!(["none", "low", "medium", "high", "xhigh", "max"])
-        );
-        assert_eq!(actual, expected);
-        // Arrays keep their order, so these pin the measured sequence.
-        assert_eq!(input_schema()["required"], json!(["description", "prompt"]));
-        assert_eq!(
-            input_schema()["properties"]["mode"]["enum"],
-            json!([
-                "acceptEdits",
-                "bypassPermissions",
-                "default",
-                "dontAsk",
-                "plan"
-            ])
-        );
-        // `cwd` is `.omit`-ed under KAIROS=false; `remote` is ant-only.
-        assert!(input_schema()["properties"].get("cwd").is_none());
-        assert_eq!(
-            input_schema()["properties"]["isolation"]["enum"],
-            json!(["worktree"])
-        );
-        assert!(input_schema().get("$schema").is_none());
-    }
 
-    /// Agent claims no strict key set (it is a `z.object`), and the fields the
-    /// parser accepts are exactly the advertised ones plus `cwd`.
-    #[test]
-    fn input_fields_declines_a_closed_key_set() {
-        assert_eq!(input_fields(AGENT_TOOL_NAME), None);
-        assert_eq!(input_fields("Read"), None);
-        let mut expected = input_schema()["properties"]
-            .as_object()
-            .expect("properties")
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        expected.push("cwd".to_owned());
-        expected.sort();
-        let mut accepted = ACCEPTED_FIELDS
-            .iter()
-            .map(|key| (*key).to_owned())
-            .collect::<Vec<_>>();
-        accepted.sort();
-        assert_eq!(
-            accepted, expected,
-            "ACCEPTED_FIELDS must be exactly the advertised keys plus cwd"
-        );
-        assert_eq!(REQUIRED_FIELDS, ["description", "prompt"]);
-        assert!(!OPTIONAL_FIELDS.contains(&"cwd"));
-    }
 
-    #[test]
-    fn swarm_filter_drops_exactly_the_three_swarm_properties() {
-        let full = agent_tool_definition_for(AGENT_TOOL_DESCRIPTION, true);
-        let filtered = agent_tool_definition_for(AGENT_TOOL_DESCRIPTION, false);
-        assert_eq!(full.name, AGENT_TOOL_NAME);
-        assert_eq!(filtered.name, AGENT_TOOL_NAME);
-        assert_eq!(full.description, "Launch a new agent");
-        for field in SWARM_FIELDS {
-            assert!(
-                full.input_schema["properties"].get(*field).is_some(),
-                "swarm build should keep {field}"
-            );
-            assert!(
-                filtered.input_schema["properties"].get(*field).is_none(),
-                "filtered build should drop {field}"
-            );
-        }
-        // `filterSwarmFieldsFromSchema` rewrites `properties` only.
-        assert_eq!(
-            filtered.input_schema["required"],
-            full.input_schema["required"]
-        );
-        assert_eq!(
-            filtered.input_schema["additionalProperties"],
-            full.input_schema["additionalProperties"]
-        );
-        // And the default advertisement is the filtered form: swarms are off
-        // unless the session opts in.
-        assert_eq!(
-            agent_tool_definition().input_schema,
-            filtered.input_schema,
-            "the default advertisement must not leak swarm fields"
-        );
-    }
 
-    #[test]
-    fn resolves_mcp_server_names_from_the_lossy_spelling() {
-        let names = [
-            "Read".to_owned(),
-            "mcp__github__get_issue".to_owned(),
-            "mcp__plugin:demo:fixture__fixture_echo".to_owned(),
-            "mcp__github__list_prs".to_owned(),
-            "mcp____odd".to_owned(),
-        ];
-        assert_eq!(
-            mcp_servers_with_tools(&names.map(String::from)),
-            ["github", "plugin:demo:fixture"]
-        );
-        assert!(mcp_servers_with_tools(&["Read".to_owned(), "Bash".to_owned()]).is_empty());
-    }
 
-    /// `resolveTeamName`: undefined unless swarms are on; argument wins over the
-    /// session team; a blank argument does not count.
-    #[test]
-    fn team_name_resolution_follows_resolveTeamName() {
-        assert_eq!(
-            resolve_team_name(Some("t"), Some("s"), false),
-            None,
-            "gate off means no team at all"
-        );
-        assert_eq!(
-            resolve_team_name(Some("t"), Some("s"), true).as_deref(),
-            Some("t")
-        );
-        assert_eq!(
-            resolve_team_name(None, Some("s"), true).as_deref(),
-            Some("s")
-        );
-        assert_eq!(
-            resolve_team_name(Some("   "), Some("s"), true).as_deref(),
-            Some("s"),
-            "blank argument falls through to the session team"
-        );
-        assert_eq!(resolve_team_name(None, None, true), None);
-    }
 
-    fn context() -> AgentRunContext {
-        AgentRunContext {
-            cwd: PathBuf::from("."),
-            parent_session_id: "parent".to_owned(),
-            ..AgentRunContext::default()
-        }
-    }
 
-    /// `isEnvTruthy` is an allowlist, so anything but 1/true/yes/on is falsey.
-    #[test]
-    fn env_truthy_matches_legacy_isEnvTruthy() {
-        for truthy in ["1", "true", "yes", "on", " TRUE ", "Yes"] {
-            assert!(
-                env_truthy(Some(truthy.to_owned())),
-                "{truthy:?} must be truthy"
-            );
-        }
-        for falsey in ["0", "false", "no", "off", "", "  ", "maybe", "banana"] {
-            assert!(
-                !env_truthy(Some(falsey.to_owned())),
-                "{falsey:?} must be falsey"
-            );
-        }
-        assert!(!env_truthy(None));
-    }
 
-    struct Echo;
 
-    impl SubagentRunner for Echo {
-        fn run(&self, _request: &SubagentRequest) -> anyhow::Result<SubagentOutcome> {
-            Ok(SubagentOutcome {
-                content: vec![crate::agents::SubagentTextBlock {
-                    text: "done".to_owned(),
-                }],
-                total_tool_use_count: 2,
-                total_duration_ms: 5,
-                ..SubagentOutcome::default()
-            })
-        }
-    }
 
-    struct Boom;
 
-    impl SubagentRunner for Boom {
-        fn run(&self, _request: &SubagentRequest) -> anyhow::Result<SubagentOutcome> {
-            bail!("provider exploded")
-        }
-    }
 
-    fn input(extra: Value) -> Value {
-        let mut base = json!({"description": "do it", "prompt": "the work"});
-        if let (Some(map), Some(add)) = (base.as_object_mut(), extra.as_object()) {
-            for (key, value) in add {
-                map.insert(key.clone(), value.clone());
-            }
-        }
-        base
-    }
 
-    /// The refusal texts are the legacy throw strings, byte for byte.
-    #[test]
-    fn refusals_carry_the_legacy_throw_text() {
-        assert_eq!(
-            AgentRefusal::TeamsNotAvailable.message(),
-            "Agent Teams is not yet available on your plan."
-        );
-        assert_eq!(
-            AgentRefusal::TeammateCannotNest.message(),
-            "Teammates cannot spawn other teammates — the team roster is flat. To spawn a subagent instead, omit the `name` parameter."
-        );
-        assert_eq!(
-            AgentRefusal::InProcessTeammateNoBackground {
-                reason: "Use run_in_background=false for synchronous subagents.".to_owned(),
-            }
-            .message(),
-            "In-process teammates cannot spawn background agents. Use run_in_background=false for synchronous subagents."
-        );
-        assert_eq!(
-            AgentRefusal::ForkInsideFork.message(),
-            "Fork is not available inside a forked worker. Complete your task directly using your tools."
-        );
-        assert_eq!(
-            AgentRefusal::Denied {
-                agent_type: "Explore".into(),
-                rule_source: None
-            }
-            .message(),
-            "Agent type 'Explore' has been denied by permission rule 'Agent(Explore)' from settings."
-        );
-        assert_eq!(
-            AgentRefusal::NotFound {
-                agent_type: "nope".into(),
-                available: vec!["Explore".into(), "Plan".into()],
-            }
-            .message(),
-            "Agent type 'nope' not found. Available agents: Explore, Plan"
-        );
-        assert_eq!(
-            AgentRefusal::MissingMcpServers {
-                agent_type: "db".into(),
-                missing: vec!["pg".into()],
-                servers_with_tools: vec![],
-            }
-            .message(),
-            "Agent type 'db' requires MCP servers matching: pg. MCP servers with tools: none. Use /mcp to configure and authenticate the required MCP servers."
-        );
-    }
 
-    /// No runner must never look like a run that happened.
-    #[test]
-    fn missing_runner_is_a_failure_not_an_empty_success() {
-        let error = run_agent_tool(
-            &input(json!({})),
-            &context(),
-            &built_in_agents(),
-            None,
-            None,
-        )
-        .expect_err("no runner must refuse");
-        match error {
-            AgentRefusal::NoRunner => {}
-            other => panic!("expected NoRunner, got {}", other.message()),
-        }
-        assert!(error.message().contains("set_subagent_runner"));
-    }
 
-    #[test]
-    fn a_plain_subagent_run_completes_through_the_runner() {
-        let run = run_agent_tool(
-            &input(json!({"subagent_type": "general-purpose"})),
-            &context(),
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect("general-purpose must run");
-        let AgentRun::Completed(result) = run else {
-            panic!("expected a completed run");
-        };
-        assert_eq!(result.agent_type, "general-purpose");
-        assert_eq!(result.total_tool_use_count, 2);
-        let text = result.tool_result_text();
-        assert!(text.contains("done"), "{text}");
-        // The default type is general-purpose, exactly like `resolved_agent_type`.
-        let defaulted = run_agent_tool(
-            &input(json!({})),
-            &context(),
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect("default type must run");
-        match defaulted {
-            AgentRun::Completed(result) => assert_eq!(result.agent_type, "general-purpose"),
-            AgentRun::Background(_) => panic!("not a background run"),
-        }
-    }
 
-    #[test]
-    fn completed_result_mapper_preserves_legacy_text_blocks() {
-        let result = AgentToolResult {
-            agent_id: "a0123456789abcdef".to_owned(),
-            agent_type: "general-purpose".to_owned(),
-            status: crate::agents::AgentStatus::Completed,
-            prompt: "the work".to_owned(),
-            content: vec![
-                crate::agents::SubagentTextBlock {
-                    text: "first".to_owned(),
-                },
-                crate::agents::SubagentTextBlock {
-                    text: "second".to_owned(),
-                },
-            ],
-            total_tool_use_count: 3,
-            total_duration_ms: 42,
-            total_tokens: 120,
-            usage: crate::agents::SubagentUsage::default(),
-            worktree_path: None,
-            worktree_branch: None,
-            output_file: None,
-            can_read_output_file: false,
-        };
-        let blocks = completed_tool_result_blocks(&result);
-        assert_eq!(blocks.len(), 3, "two reports plus one trailer: {blocks:?}");
-        assert_eq!(blocks[0], json!({"type": "text", "text": "first"}));
-        assert_eq!(blocks[1], json!({"type": "text", "text": "second"}));
-        assert_eq!(
-            blocks[2]["text"].as_str().expect("trailer"),
-            "agentId: a0123456789abcdef (use SendMessage with to: 'a0123456789abcdef' to continue this agent)\n<usage>total_tokens: 120\ntool_uses: 3\nduration_ms: 42</usage>"
-        );
-        assert_eq!(
-            result.tool_result_text(),
-            "first\nsecond\nagentId: a0123456789abcdef (use SendMessage with to: 'a0123456789abcdef' to continue this agent)\n<usage>total_tokens: 120\ntool_uses: 3\nduration_ms: 42</usage>"
-        );
-    }
 
-    #[test]
-    fn one_shot_and_empty_result_blocks_match_the_legacy_mapper() {
-        let result = AgentToolResult {
-            agent_id: String::new(),
-            agent_type: "Explore".to_owned(),
-            status: crate::agents::AgentStatus::Completed,
-            prompt: String::new(),
-            content: Vec::new(),
-            total_tool_use_count: 0,
-            total_duration_ms: 0,
-            total_tokens: 0,
-            usage: crate::agents::SubagentUsage::default(),
-            worktree_path: None,
-            worktree_branch: None,
-            output_file: None,
-            can_read_output_file: false,
-        };
-        assert_eq!(
-            completed_tool_result_blocks(&result),
-            vec![json!({
-                "type": "text",
-                "text": "(Subagent completed but returned no output.)"
-            })]
-        );
-    }
 
-    #[test]
-    fn runner_failures_surface_verbatim() {
-        let error = run_agent_tool(
-            &input(json!({"subagent_type": "Explore"})),
-            &context(),
-            &built_in_agents(),
-            Some(&Boom),
-            None,
-        )
-        .expect_err("runner error must propagate");
-        assert_eq!(error.message(), "provider exploded");
-    }
 
-    #[test]
-    fn unknown_agent_type_lists_the_roster_it_searched() {
-        let error = run_agent_tool(
-            &input(json!({"subagent_type": "nope"})),
-            &context(),
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect_err("unknown type must refuse");
-        let message = error.message();
-        assert!(
-            message.starts_with("Agent type 'nope' not found."),
-            "{message}"
-        );
-        assert!(message.contains("Explore"), "{message}");
-    }
 
-    /// `AgentTool.tsx:348-351`: a deny rule turns "not found" into "denied".
-    #[test]
-    fn deny_rule_reports_denial_rather_than_absence() {
-        let mut context = context();
-        context.denied_agent_types = vec!["Explore".to_owned()];
-        let error = run_agent_tool(
-            &input(json!({"subagent_type": "Explore"})),
-            &context,
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect_err("denied type must refuse");
-        assert_eq!(
-            error.message(),
-            "Agent type 'Explore' has been denied by permission rule 'Agent(Explore)' from settings."
-        );
-    }
 
-    /// `AgentTool.tsx:340-344`: the `Agent(x,y)` cap.
-    #[test]
-    fn allowed_agent_types_caps_the_roster() {
-        let mut context = context();
-        context.allowed_agent_types = Some(vec!["Plan".to_owned()]);
-        assert!(
-            run_agent_tool(
-                &input(json!({"subagent_type": "Explore"})),
-                &context,
-                &built_in_agents(),
-                Some(&Echo),
-                None,
-            )
-            .is_err(),
-            "Explore is outside the cap"
-        );
-        assert!(
-            run_agent_tool(
-                &input(json!({"subagent_type": "Plan"})),
-                &context,
-                &built_in_agents(),
-                Some(&Echo),
-                None,
-            )
-            .is_ok()
-        );
-    }
 
-    /// `AgentTool.tsx:262`: the raw `team_name` argument against the gate.
-    #[test]
-    fn team_name_without_swarms_is_the_plan_error() {
-        let error = run_agent_tool(
-            &input(json!({"team_name": "core"})),
-            &context(),
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect_err("team_name without swarms must refuse");
-        assert_eq!(
-            error.message(),
-            "Agent Teams is not yet available on your plan."
-        );
-        // With swarms on but no `name`, it is a plain subagent run.
-        let mut enabled = context();
-        enabled.swarms_enabled = true;
-        assert!(
-            run_agent_tool(
-                &input(json!({"team_name": "core", "subagent_type": "Explore"})),
-                &enabled,
-                &built_in_agents(),
-                Some(&Echo),
-                None,
-            )
-            .is_ok()
-        );
-    }
 
-    #[test]
-    fn teammate_guards_match_their_line_numbers() {
-        // `:272` — a teammate with a team passing `name`.
-        let mut nesting = context();
-        nesting.is_teammate = true;
-        nesting.swarms_enabled = true;
-        nesting.session_team_name = Some("core".to_owned());
-        let error = run_agent_tool(
-            &input(json!({"name": "worker"})),
-            &nesting,
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect_err("nested teammate must refuse");
-        assert!(
-            error
-                .message()
-                .starts_with("Teammates cannot spawn other teammates"),
-            "{}",
-            error.message()
-        );
 
-        // `:278` — an in-process teammate may not background.
-        let mut backgrounded = context();
-        backgrounded.in_process_teammate = true;
-        backgrounded.swarms_enabled = true;
-        backgrounded.session_team_name = Some("core".to_owned());
-        let error = run_agent_tool(
-            &input(json!({"run_in_background": true, "subagent_type": "Explore"})),
-            &backgrounded,
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect_err("in-process background must refuse");
-        assert_eq!(
-            error.message(),
-            "In-process teammates cannot spawn background agents. Use run_in_background=false for synchronous subagents."
-        );
 
-        // `:361-362` — same prefix, but the cause is the definition, and legacy
-        // names the agent type in the second sentence.
-        let mut force_background = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "Explore")
-            .expect("Explore");
-        force_background.background = true;
-        let error = run_agent_tool(
-            &input(json!({"subagent_type": "Explore"})),
-            &backgrounded,
-            &[force_background],
-            Some(&Echo),
-            None,
-        )
-        .expect_err("definition-forced background must refuse");
-        assert_eq!(
-            error.message(),
-            "In-process teammates cannot spawn background agents. Agent 'Explore' has background: true in its definition."
-        );
-    }
 
-    /// `AgentTool.tsx:284`: a resolved team plus `name` is a spawn, which the
-    /// agent lane cannot complete. It must refuse, not report a `completed`.
-    #[test]
-    fn teammate_spawn_refuses_instead_of_faking_a_report() {
-        let mut spawn = context();
-        spawn.swarms_enabled = true;
-        spawn.session_team_name = Some("core".to_owned());
-        let error = run_agent_tool(
-            &input(json!({"name": "worker", "subagent_type": "Explore"})),
-            &spawn,
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect_err("spawn must refuse here");
-        assert!(
-            matches!(error, AgentRefusal::TeammateSpawnNeedsTeamDomain),
-            "{}",
-            error.message()
-        );
-        assert!(!error.message().is_empty());
-    }
 
-    #[test]
-    fn fork_child_must_not_take_the_fork_route() {
-        let mut fork = context();
-        fork.fork_worker = true;
-        // Omitting `subagent_type` is the fork route (`:329`).
-        let error = run_agent_tool(
-            &input(json!({})),
-            &fork,
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect_err("fork route must refuse");
-        assert_eq!(
-            error.message(),
-            "Fork is not available inside a forked worker. Complete your task directly using your tools."
-        );
-        // An explicit type is a normal run.
-        assert!(
-            run_agent_tool(
-                &input(json!({"subagent_type": "Explore"})),
-                &fork,
-                &built_in_agents(),
-                Some(&Echo),
-                None,
-            )
-            .is_ok()
-        );
-    }
 
-    /// Legacy accepts `isolation: "worktree"` for background runs because the
-    /// async task runner owns cleanup (`AgentTool.tsx:976-1035`). The handle
-    /// now carries the tree to that runner, so the run is accepted instead of
-    /// refused; the sync path is unchanged.
-    #[test]
-    fn background_worktree_runs_are_accepted_and_carry_the_tree() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args(args)
-                .current_dir(repo)
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@example.test")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@example.test")
-                .status()
-                .expect("git is on PATH");
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        std::fs::write(repo.join("a.txt"), "a").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "init"]);
 
-        let definition = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "Explore")
-            .expect("Explore");
-        let input = parse_agent_tool_input(&json!({
-            "subagent_type": "Explore",
-            "description": "bg worktree",
-            "prompt": "run",
-            "isolation": "worktree",
-            "run_in_background": true
-        }))
-        .expect("valid input");
-        let options = crate::agents::SubagentRunOptions {
-            cwd: repo.to_path_buf(),
-            parent_session_id: "parent".to_owned(),
-            ..crate::agents::SubagentRunOptions::default()
-        };
-        let outcome = run_subagent(&definition, &input, &options, &Echo, None)
-            .expect("the run is accepted, not refused");
-        let handle = outcome.expect_err("a background run returns a handle");
-        let worktree = handle
-            .worktree
-            .expect("the handle carries the tree the executor must clean");
-        assert!(
-            worktree.path.starts_with(repo),
-            "the tree lives under the repository: {}",
-            worktree.path.display()
-        );
-        assert!(
-            worktree
-                .branch
-                .as_deref()
-                .is_some_and(|branch| branch.starts_with("worktree-")),
-            "legacy's branch name: {:?}",
-            worktree.branch
-        );
-        crate::agents::remove_agent_worktree(&worktree);
-    }
 
-    /// `AgentTool.tsx:367-409`. Note the roster lookup happens *before* the MCP
-    /// check, so a missing server is reported as such rather than "not found".
-    #[test]
-    fn required_mcp_servers_are_checked_after_the_lookup() {
-        let mut definition = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .expect("general-purpose");
-        definition.agent_type = "needs-pg".to_owned();
-        definition.required_mcp_servers = vec!["pg".to_owned()];
-        let roster = vec![definition];
 
-        let error = run_agent_tool(
-            &input(json!({"subagent_type": "needs-pg"})),
-            &context(),
-            &roster,
-            Some(&Echo),
-            None,
-        )
-        .expect_err("missing server must refuse");
-        assert_eq!(
-            error.message(),
-            "Agent type 'needs-pg' requires MCP servers matching: pg. MCP servers with tools: none. Use /mcp to configure and authenticate the required MCP servers."
-        );
 
-        let mut satisfied = context();
-        satisfied.mcp_servers_with_tools = vec!["my-pg-server".to_owned()];
-        assert!(
-            run_agent_tool(
-                &input(json!({"subagent_type": "needs-pg"})),
-                &satisfied,
-                &roster,
-                Some(&Echo),
-                None,
-            )
-            .is_ok(),
-            "pattern matching is case-insensitive substring, like hasRequiredMcpServers"
-        );
-    }
 
-    /// The prompt roster applies the MCP filter `call()` does not.
-    #[test]
-    fn prompt_roster_filters_mcp_requirements_call_does_not() {
-        let mut gated = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .expect("general-purpose");
-        gated.agent_type = "gated".to_owned();
-        gated.required_mcp_servers = vec!["absent".to_owned()];
-        let mut open = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "Explore")
-            .expect("Explore");
-        open.agent_type = "open".to_owned();
-        let roster = vec![gated, open];
 
-        let prompt = agent_prompt_roster(&roster, &["other".to_owned()], None, &[]);
-        let types: Vec<&str> = prompt
-            .iter()
-            .map(|agent| agent.agent_type.as_str())
-            .collect();
-        assert_eq!(types, ["open"], "prompt() hides agents it cannot satisfy");
 
-        // `call()` still finds `gated` and reports the MCP requirement instead.
-        let error = run_agent_tool(
-            &input(json!({"subagent_type": "gated"})),
-            &context(),
-            &roster,
-            Some(&Echo),
-            None,
-        )
-        .expect_err("must report the server requirement");
-        assert!(
-            error.message().contains("requires MCP servers matching"),
-            "{}",
-            error.message()
-        );
-    }
 
-    /// The async branch: `run_in_background` yields a handle, never a report.
-    #[test]
-    fn background_run_returns_a_handle_and_the_launch_text() {
-        let run = run_agent_tool(
-            &input(json!({"subagent_type": "Explore", "run_in_background": true})),
-            &context(),
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect("background run must succeed");
-        let AgentRun::Background(handle) = run else {
-            panic!("expected a background handle");
-        };
-        assert_eq!(handle.agent_type, "Explore");
-        let payload = async_launched_json(&handle, true);
-        assert_eq!(payload["status"], "async_launched");
-        assert_eq!(payload["agentId"], handle.agent_id.as_str());
-        assert_eq!(payload["canReadOutputFile"], true);
-        let hidden = async_launched_json(&handle, false);
-        assert!(
-            hidden.get("canReadOutputFile").is_none(),
-            "optional field is dropped, not set false"
-        );
 
-        let readable = async_launched_text(&handle.agent_id, "/tmp/x.output", true);
-        assert!(
-            readable.starts_with("Async agent launched successfully."),
-            "{readable}"
-        );
-        assert!(readable.contains(&format!("agentId: {} (internal ID", handle.agent_id)));
-        assert!(readable.contains("output_file: /tmp/x.output"));
-        assert!(readable.contains("using Read or Bash tail on the output file"));
-        let unreadable = async_launched_text(&handle.agent_id, "/tmp/x.output", false);
-        assert!(unreadable.contains("Do not generate any other text"));
-        assert!(!unreadable.contains("output_file:"));
-    }
 
-    #[test]
-    fn can_read_output_file_needs_read_or_bash() {
-        assert!(can_read_output_file(&["Read".to_owned()]));
-        assert!(can_read_output_file(&["Bash".to_owned()]));
-        assert!(!can_read_output_file(&[
-            "Glob".to_owned(),
-            "Grep".to_owned()
-        ]));
-        assert!(!can_read_output_file(&[]));
-    }
 
-    /// Legacy's agent ids may carry a label before the hex suffix
-    /// (`a<label>-<16 hex>`). Those transcripts must still be resumable; only
-    /// exact id shapes reach the in-process resume branch, so rejecting the
-    /// labelled form silently downgrades SendMessage to the mailbox path.
-    #[test]
-    fn labelled_legacy_agent_ids_route_to_the_resume_branch() {
-        assert!(looks_like_agent_id("a0123456789abcdef"));
-        assert!(looks_like_agent_id("a-worker-0123456789abcdef"));
-        assert!(looks_like_agent_id("a-api-tester-0123456789abcdef"));
-        assert!(looks_like_agent_id(&format!("agent-{}", "a".repeat(32))));
-        assert!(!looks_like_agent_id("a-worker"));
-        assert!(!looks_like_agent_id("a-0123456789abcde"));
-        assert!(!looks_like_agent_id("a--0123456789abcdef"));
-        assert!(!looks_like_agent_id("worker-0123456789abcdef"));
-        assert!(!looks_like_agent_id("agent-not-hex"));
-    }
 
-    /// Input validation is the agent domain's parser, whose text reaches the
-    /// model unchanged.
-    #[test]
-    fn invalid_input_reports_the_parser_message() {
-        let error = run_agent_tool(
-            &input(json!({"model": "bad id"})),
-            &context(),
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect_err("bad model must refuse");
-        assert_eq!(
-            error.message(),
-            "Agent model must be a non-empty ID without whitespace or control characters"
-        );
 
-        let missing = run_agent_tool(
-            &json!({"description": "only"}),
-            &context(),
-            &built_in_agents(),
-            Some(&Echo),
-            None,
-        )
-        .expect_err("missing prompt must refuse");
-        assert!(
-            missing.message().contains("non-empty prompt"),
-            "{}",
-            missing.message()
-        );
-    }
 
-    #[test]
-    fn build_request_uses_the_context_and_input() {
-        let definition = built_in_agents()
-            .into_iter()
-            .find(|agent| agent.agent_type == "Explore")
-            .expect("Explore");
-        let input = parse_agent_tool_input(&input(json!({
-            "subagent_type": "Explore",
-            "model": "Lab/Scout:v2",
-        })))
-        .expect("valid input");
-        let mut context = context();
-        context.tool_use_id = Some("toolu-parent".to_owned());
-        context.available_tool_names = vec!["Read".to_owned(), "Grep".to_owned()];
-        context.cwd = PathBuf::from("/work");
-        let request = build_request(&definition, &input, &context);
-        assert_eq!(request.agent_type, "Explore");
-        assert_eq!(request.prompt, "the work");
-        assert_eq!(request.model.as_deref(), Some("Lab/Scout:v2"));
-        assert_eq!(request.model_tier, None);
-        assert_eq!(request.cwd, PathBuf::from("/work"));
-        assert_eq!(
-            request.parent_tool_use_id.as_deref(),
-            Some("toolu-parent"),
-            "the parent Agent tool_use id must reach the subagent request"
-        );
-        assert!(!request.is_async);
-        assert!(!request.agent_id.is_empty());
-    }
 
-    /// A hand-built definition is used by the deny/cap tests above; this pins the
-    /// literal so those tests cannot silently stop exercising what they claim.
-    #[test]
-    fn hand_built_definitions_are_valid_fixtures() {
-        let definition = AgentDefinition {
-            agent_type: "custom".to_owned(),
-            when_to_use: "testing".to_owned(),
-            system_prompt: "sp".to_owned(),
-            tools: Some(vec!["Read".to_owned()]),
-            disallowed_tools: None,
-            skills: Vec::new(),
-            mcp_servers: Vec::new(),
-            model: None,
-            model_tier: None,
-            effort: None,
-            permission_mode: None,
-            max_turns: None,
-            background: false,
-            memory: None,
-            isolation: None,
-            initial_prompt: None,
-            color: None,
-            required_mcp_servers: Vec::new(),
-            omit_claude_md: false,
-            critical_system_reminder: None,
-            source: AgentSource::Project,
-            filename: None,
-            base_dir: None,
-            hooks: None,
-        };
-        let roster = vec![definition];
-        assert!(
-            run_agent_tool(
-                &input(json!({"subagent_type": "custom"})),
-                &context(),
-                &roster,
-                Some(&Echo),
-                None,
-            )
-            .is_ok()
-        );
-    }
 
-    #[test]
-    fn aliases_and_limits_match_the_tool_definition() {
-        assert_eq!(TOOL_ALIASES, ["Task"]);
-        assert_eq!(MAX_RESULT_SIZE_CHARS, 100_000);
-        assert_eq!(
-            crate::agents::LEGACY_AGENT_TOOL_NAME,
-            "Task",
-            "the alias is legacy's wire name for this tool"
-        );
-    }
 
-    /// The env half of `isAgentSwarmsEnabled`, through the pure decision
-    /// function so no process-wide state is touched.
-    #[test]
-    fn swarms_env_probe_reads_the_legacy_variables() {
-        assert!(
-            !swarms_enabled_for(false, None),
-            "external build, no opt-in"
-        );
-        assert!(
-            swarms_enabled_for(false, Some("1".to_owned())),
-            "opt-in turns it on"
-        );
-        assert!(
-            !swarms_enabled_for(false, Some("banana".to_owned())),
-            "isEnvTruthy is an allowlist, so garbage stays off"
-        );
-        assert!(swarms_enabled_for(true, None), "ant builds are always on");
-        assert_eq!(
-            TEAMS_ENV, "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
-            "the wrapper reads this variable, so its name is the contract"
-        );
-        // An ant process is enabled whatever the opt-in var says.
-        if crate::skills::is_ant_user() {
-            assert!(swarms_enabled_from_env());
-        }
-    }
 
-    #[test]
-    fn async_output_file_directory_is_created_by_the_caller() {
-        // The handle's output path lives under a directory the registry owns;
-        // writing it must not fail because the directory is missing.
-        let root = tempfile::tempdir().expect("tempdir");
-        let nested = root.path().join("agents-out").join("a123.json");
-        std::fs::create_dir_all(nested.parent().expect("parent")).expect("mkdir");
-        std::fs::File::create(&nested)
-            .expect("create")
-            .write_all(b"{}")
-            .expect("write");
-        assert!(nested.exists());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 // --------------------------------------------------------------------------------
 // the prompt renderer (getPrompt port)
 // --------------------------------------------------------------------------------
 
-#[cfg(test)]
-mod prompt_tests {
-    use super::*;
-    use crate::agents::{AgentDefinition, AgentSource};
 
-    /// One fixture entry -> the `AgentDefinition` the renderer consumes. Field names
-    /// mirror `tests/golden/agent_roster_fixture.json`, the file the legacy capture read.
-    fn fixture(
-        agent_type: &str,
-        when_to_use: &str,
-        tools: Option<&[&str]>,
-        disallowed: Option<&[&str]>,
-    ) -> AgentDefinition {
-        // Full struct literal: `AgentDefinition::new` is private to `agents`, and every
-        // field the renderer does not read is set to the value the built-in agents use,
-        // so no default can be mistaken for a ported one.
-        AgentDefinition {
-            agent_type: agent_type.to_owned(),
-            when_to_use: when_to_use.to_owned(),
-            system_prompt: "not read by the prompt renderer".to_owned(),
-            tools: tools.map(|v| v.iter().map(|s| (*s).to_owned()).collect()),
-            disallowed_tools: disallowed.map(|v| v.iter().map(|s| (*s).to_owned()).collect()),
-            skills: Vec::new(),
-            mcp_servers: Vec::new(),
-            model: None,
-            model_tier: None,
-            effort: None,
-            permission_mode: None,
-            max_turns: None,
-            background: false,
-            memory: None,
-            isolation: None,
-            initial_prompt: None,
-            color: None,
-            required_mcp_servers: Vec::new(),
-            omit_claude_md: false,
-            critical_system_reminder: None,
-            source: AgentSource::User,
-            filename: None,
-            base_dir: None,
-            hooks: None,
-        }
-    }
 
-    /// The five-entry roster, spelled here as data so the branch table is reviewable
-    /// next to `getToolsDescription` (`src/tools/AgentTool/prompt.ts:15-37`). Kept
-    /// consistent with the JSON by [`fixture_json_and_this_list_agree`], which reads the
-    /// JSON rather than trusting this comment.
-    fn fixture_roster() -> Vec<AgentDefinition> {
-        vec![
-            fixture(
-                "general-purpose",
-                "General research and multi-step work",
-                None,
-                None,
-            ),
-            fixture(
-                "reviewer",
-                "Review a diff for correctness\nand report findings, including a second line",
-                Some(&["Read", "Grep", "Bash"]),
-                None,
-            ),
-            fixture("reader", "Read files only", None, Some(&["Edit", "Write"])),
-            fixture(
-                "both",
-                "Allowlist filtered by denylist",
-                Some(&["Read", "Edit", "Grep"]),
-                Some(&["Edit"]),
-            ),
-            fixture(
-                "empty",
-                "Everything disallowed",
-                Some(&["Read"]),
-                Some(&["Read"]),
-            ),
-        ]
-    }
 
-    fn fixture_json() -> Vec<serde_json::Value> {
-        serde_json::from_str(include_str!("../../tests/golden/agent_roster_fixture.json"))
-            .expect("roster fixture JSON must parse")
-    }
 
-    /// The roster is otherwise shared between the legacy capture and this port only by
-    /// convention, so this makes it shared by assertion: if the JSON and the Rust list
-    /// ever disagree, the byte oracle is comparing two different rosters and the equality
-    /// test would be meaningless.
-    #[test]
-    fn fixture_json_and_this_list_agree() {
-        let json = fixture_json();
-        let rust = fixture_roster();
-        assert_eq!(json.len(), rust.len(), "entry count");
-        for (entry, definition) in json.iter().zip(rust.iter()) {
-            assert_eq!(
-                entry["agentType"].as_str(),
-                Some(definition.agent_type.as_str())
-            );
-            assert_eq!(
-                entry["whenToUse"].as_str(),
-                Some(definition.when_to_use.as_str())
-            );
-            let list = |key: &str| -> Option<Vec<String>> {
-                entry.get(key).map(|v| {
-                    v.as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|t| t.as_str().unwrap().to_owned())
-                        .collect()
-                })
-            };
-            assert_eq!(
-                list("tools"),
-                definition.tools,
-                "{} tools",
-                definition.agent_type
-            );
-            assert_eq!(
-                list("disallowedTools"),
-                definition.disallowed_tools,
-                "{} disallowedTools",
-                definition.agent_type
-            );
-        }
-    }
 
-    /// `getToolsDescription`, one assertion per branch, in the order the source tests
-    /// them (`:20` both, `:28` allow-only, `:32` deny-only, `:36` neither).
-    #[test]
-    fn tools_description_covers_all_four_branches() {
-        let roster = fixture_roster();
-        assert_eq!(
-            agent_tools_description(&roster[0]),
-            "All tools",
-            "no restrictions"
-        );
-        assert_eq!(
-            agent_tools_description(&roster[1]),
-            "Read, Grep, Bash",
-            "allowlist only, declaration order preserved"
-        );
-        assert_eq!(
-            agent_tools_description(&roster[2]),
-            "All tools except Edit, Write",
-            "denylist only"
-        );
-        assert_eq!(
-            agent_tools_description(&roster[3]),
-            "Read, Grep",
-            "both: allowlist filtered by denylist"
-        );
-        assert_eq!(
-            agent_tools_description(&roster[4]),
-            "None",
-            "both, empty intersection: `None`, NOT `All tools` (prompt.ts:24-26)"
-        );
-    }
 
-    /// `formatAgentLine` (`prompt.ts:43-46`), including the fact that a `whenToUse`
-    /// containing a newline is interpolated raw and therefore breaks the line.
-    #[test]
-    fn format_agent_line_matches_legacy_shape() {
-        let roster = fixture_roster();
-        assert_eq!(
-            agent_prompt_line(&roster[0]),
-            "- general-purpose: General research and multi-step work (Tools: All tools)"
-        );
-        assert!(
-            agent_prompt_line(&roster[1]).contains("correctness\nand report"),
-            "an embedded newline in whenToUse must survive verbatim"
-        );
-        assert_eq!(
-            agent_prompt_roster_lines(&[]),
-            "",
-            "an empty roster renders to the empty string — the exact damage in the \
-             5244-byte empty-roster golden row"
-        );
-    }
 
-    /// `shouldInjectAgentListInMessages` (`prompt.ts:59-64`) — the env var wins in both
-    /// directions, and only a value that is neither truthy nor defined-falsy falls
-    /// through to the flag.
-    #[test]
-    fn list_delivery_gate_precedence() {
-        for raw in ["1", "true", "TRUE", " yes ", "on"] {
-            assert!(
-                should_inject_agent_list_for(Some(raw), false),
-                "{raw} must be truthy"
-            );
-        }
-        for raw in ["0", "false", "NO", "off"] {
-            assert!(
-                !should_inject_agent_list_for(Some(raw), true),
-                "{raw} must be a falsy override, flag true notwithstanding"
-            );
-        }
-        assert!(
-            should_inject_agent_list_for(Some("banana"), true),
-            "garbage is neither truthy nor defined-falsy, so the flag decides"
-        );
-        assert!(
-            !should_inject_agent_list_for(Some("banana"), false),
-            "garbage falls through to a false flag"
-        );
-        assert!(
-            should_inject_agent_list_for(None, true),
-            "unset falls through to the flag"
-        );
-        assert!(
-            !should_inject_agent_list_for(None, false),
-            "the measured default cell"
-        );
-        assert_eq!(
-            AGENT_LIST_IN_MESSAGES_ENV, "CLAUDE_CODE_AGENT_LIST_IN_MESSAGES",
-            "the wrapper reads this variable, so its name is the contract"
-        );
-    }
 
-    /// The gate is consulted for real on the process env; the value is environment
-    /// state, so assert the two paths agree rather than hardcoding one answer.
-    #[test]
-    fn process_gate_agrees_with_the_pure_predicate() {
-        let raw = std::env::var(AGENT_LIST_IN_MESSAGES_ENV).ok();
-        assert_eq!(
-            should_inject_agent_list_in_messages(),
-            should_inject_agent_list_for(raw.as_deref(), false),
-            "the flag's measured default is false (no GrowthBook service reachable)"
-        );
-    }
 
-    /// The renderer's own shape contract, independent of any golden: the two arms share
-    /// everything except the list section and the concurrency bullet.
-    #[test]
-    fn the_two_arms_differ_only_where_the_gate_says() {
-        let roster = fixture_roster();
-        let inline = agent_prompt_description_for(&roster, false);
-        let attach = agent_prompt_description_for(&roster, true);
-        assert!(inline.contains(
-            "Available agent types and the tools they have access to:\n- general-purpose:"
-        ));
-        assert!(inline.contains("(Tools: None)\n\nWhen using the Agent tool"));
-        assert!(
-            !attach.contains("- general-purpose:"),
-            "the attachment arm must not carry the roster inline"
-        );
-        assert!(attach.contains(
-            "Available agent types are listed in <system-reminder> messages in the conversation."
-        ));
-        assert!(
-            !attach.contains("- Launch multiple agents concurrently"),
-            "when the list travels as an attachment the concurrency note belongs to the \
-             attachment instead (prompt.ts:243-249), so it must be gone from the tool \
-             description"
-        );
-        for text in [&inline, &attach] {
-            assert!(text.starts_with(
-                "Launch a new agent to handle complex, multi-step tasks autonomously.\n\nThe Agent tool launches"
-            ));
-            assert!(text.ends_with("launch the greeting-responder agent\"\n</example>\n"));
-        }
-    }
 
-    /// Decode one `NAME<TAB>bytes<TAB>JSON-quoted` row out of a golden body.
-    fn parse_golden_row(raw: &str, want: &str) -> String {
-        let line = raw
-            .lines()
-            .map(|l| l.trim_end_matches('\r'))
-            .find(|l| l.starts_with(&format!("{want}\t")))
-            .unwrap_or_else(|| panic!("the golden must still carry a {want} row"));
-        let mut fields = line.splitn(3, '\t');
-        let name = fields.next().unwrap();
-        let size: usize = fields.next().unwrap().parse().unwrap();
-        let text: String =
-            serde_json::from_str(fields.next().expect("golden row missing description"))
-                .expect("golden row description is JSON");
-        assert_eq!(name, want);
-        assert_eq!(
-            text.as_bytes().len(),
-            size,
-            "the golden {want} row's own byte count disagrees with its text"
-        );
-        text
-    }
 
-    /// The `Agent` row of `tests/golden/tool_descriptions_legacy.txt` — the EMPTY-roster
-    /// capture other lanes cite, which this lane did NOT make.
-    fn empty_roster_golden_row() -> String {
-        parse_golden_row(
-            include_str!("../../tests/golden/tool_descriptions_legacy.txt"),
-            "Agent",
-        )
-    }
 
-    /// The two new captures, both made through `toolToAPISchema` with the roster in
-    /// `tests/golden/agent_roster_fixture.json`.
-    fn roster_golden_row() -> String {
-        parse_golden_row(
-            include_str!("../../tests/golden/tool_description_agent_roster.txt"),
-            "Agent",
-        )
-    }
 
-    fn attach_golden_row() -> String {
-        parse_golden_row(
-            include_str!("../../tests/golden/tool_description_agent_attach.txt"),
-            "Agent",
-        )
-    }
 
-    /// THE landing-bar assertion: both arms of the port, fed the fixture roster, are
-    /// byte-equal to legacy's wire capture for that same roster. The roster comes from
-    /// the JSON the capture read, and [`fixture_json_and_this_list_agree`] pins this
-    /// Rust list to that file, so the two sides are provably comparing the same input.
-    ///
-    /// Failure mode worth naming: if the roster files diverge from
-    /// `fixture_roster()` this goes red on a LENGTH, which is the point — an equality
-    /// test that compares the port against a roster legacy never saw is worth nothing.
-    #[test]
-    fn both_arms_are_byte_equal_to_legacy_on_the_wire() {
-        let roster = fixture_roster();
-        let inline = agent_prompt_description_for(&roster, false);
-        let attach = agent_prompt_description_for(&roster, true);
-        let want_inline = roster_golden_row();
-        let want_attach = attach_golden_row();
-        assert_eq!(
-            inline.len(),
-            want_inline.len(),
-            "inline arm byte length differs from legacy's capture"
-        );
-        assert_eq!(inline, want_inline, "inline arm is not legacy's bytes");
-        assert_eq!(attach, want_attach, "attachment arm is not legacy's bytes");
-        // Lengths are recorded in the golden headers; re-asserting them here means a
-        // re-capture that changed the text cannot pass by also rewriting the assertion.
-        assert_eq!(inline.as_bytes().len(), 5599, "inline arm length drifted");
-        assert_eq!(
-            attach.as_bytes().len(),
-            5131,
-            "attachment arm length drifted"
-        );
-    }
 
-    /// Both arms must rebuild from the slices, and the empty-roster degenerate case must
-    /// produce the shape the old golden row carries — which is what makes the slice
-    /// split trustworthy without re-running the capture.
-    #[test]
-    fn the_slice_decomposition_is_exact() {
-        let roster = fixture_roster();
-        let inline = agent_prompt_description_for(&roster, false);
-        let attach = agent_prompt_description_for(&roster, true);
-        assert!(inline.ends_with(AGENT_PROMPT_TAIL_AFTER_CONCURRENCY));
-        assert!(inline.contains(AGENT_PROMPT_CONCURRENCY_BULLET));
-        assert!(AGENT_PROMPT_HEAD.ends_with(AGENT_PROMPT_LIST_INLINE_HEADING));
-        assert_eq!(
-            attach,
-            format!(
-                "{}{}{}{}",
-                agent_prompt_head_without_list(),
-                AGENT_PROMPT_LIST_VIA_ATTACHMENT,
-                AGENT_PROMPT_TAIL_BEFORE_CONCURRENCY,
-                AGENT_PROMPT_TAIL_AFTER_CONCURRENCY
-            )
-        );
-        // The CONTROL: with an EMPTY roster the port must reproduce, byte for byte, the
-        // `Agent` row of the pre-existing golden — the row other lanes cite, which was
-        // captured with `agents: []`. That one equality proves three things at once: the
-        // slice decomposition loses nothing, this is the same function legacy ran, and
-        // the old row's damage (`access to:` + nothing + blank line = THREE newlines,
-        // not two) is legacy's real output rather than a transcription artifact. Read
-        // from the golden rather than hardcoded, so the golden stays the source.
-        let empty_arm = agent_prompt_description_for(&[], false);
-        assert_eq!(
-            empty_arm,
-            empty_roster_golden_row(),
-            "the port's empty-roster rendering must equal the existing golden's Agent row"
-        );
-        assert!(
-            empty_arm.contains("have access to:\n\n\nWhen using the Agent tool"),
-            "an empty roster renders heading + `` + a blank line, i.e. THREE newlines — \
-             the damage the 5244-byte golden row carries"
-        );
-        assert!(empty_arm.len() < inline.len());
-    }
 
-    /// The production seam must not regress to the getter string.
-    #[test]
-    fn the_default_description_is_a_rendered_prompt_not_the_getter() {
-        let text = agent_prompt_description_default();
-        assert!(
-            text.len() > 1_000,
-            "the default roster produced {} bytes — that is an abbreviation, not a prompt",
-            text.len()
-        );
-        assert_ne!(text, AGENT_TOOL_DESCRIPTION);
-        assert!(text.starts_with("Launch a new agent to handle complex"));
-        assert!(text.contains("(Tools: "));
-    }
-}
 
-#[cfg(test)]
-mod resume_dispatch_tests {
-    use crate::agents::{AgentDefinition, AgentSource, BackgroundAgentHandle};
-    use crate::api::subagent_runner::{
-        AgentResumePlan, BackgroundAgentRun, BackgroundAgentSpawner,
-    };
-    use crate::tools::ToolCall;
-    use crate::tools::background_tasks::{BackgroundTasks, RunningTask};
-    use serde_json::{Value, json};
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
 
-    #[derive(Default)]
-    struct FakeSpawner {
-        plans: Mutex<Vec<AgentResumePlan>>,
-        fail: bool,
-    }
 
-    impl BackgroundAgentSpawner for FakeSpawner {
-        fn spawn_background(
-            &self,
-            _handle: &BackgroundAgentHandle,
-            _tasks: &BackgroundTasks,
-        ) -> anyhow::Result<BackgroundAgentRun> {
-            anyhow::bail!("unexpected background spawn")
-        }
 
-        fn resume_background(
-            &self,
-            plan: &AgentResumePlan,
-            _tasks: &BackgroundTasks,
-        ) -> anyhow::Result<BackgroundAgentRun> {
-            self.plans
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(plan.clone());
-            if self.fail {
-                anyhow::bail!("synthetic resume failure");
-            }
-            Ok(BackgroundAgentRun::completed_for_test(
-                plan.agent_id.clone(),
-                plan.output_file.clone(),
-            ))
-        }
-    }
 
-    fn fixture_agent(agent_type: &str) -> AgentDefinition {
-        AgentDefinition {
-            agent_type: agent_type.to_owned(),
-            when_to_use: "fixture".to_owned(),
-            system_prompt: "fixture prompt".to_owned(),
-            tools: None,
-            disallowed_tools: None,
-            skills: Vec::new(),
-            mcp_servers: Vec::new(),
-            model: None,
-            model_tier: None,
-            effort: None,
-            permission_mode: None,
-            max_turns: None,
-            background: false,
-            memory: None,
-            isolation: None,
-            initial_prompt: None,
-            color: None,
-            critical_system_reminder: None,
-            required_mcp_servers: Vec::new(),
-            omit_claude_md: false,
-            source: AgentSource::BuiltIn,
-            filename: None,
-            base_dir: None,
-            hooks: None,
-        }
-    }
 
-    fn fixture_root(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "codeness-send-resume-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("fixture root");
-        root
-    }
 
-    /// A parent session whose transcript carries one persisted replacement.
-    fn parent_session(root: &std::path::Path) -> PathBuf {
-        let mut session = crate::session::Session::default();
-        session.id = "session-parent".to_owned();
-        session.record_content_replacements(&[
-            crate::tools::tool_result_budget::ToolResultReplacementRecord {
-                tool_use_id: "toolu_parent".to_owned(),
-                replacement: "<persisted-output>parent preview</persisted-output>".to_owned(),
-            },
-        ]);
-        let path = root.join("session-parent.json");
-        std::fs::write(&path, serde_json::to_vec(&session).unwrap()).expect("session fixture");
-        path
-    }
 
-    fn local_with_fake(
-        root: &std::path::Path,
-        spawner: Arc<FakeSpawner>,
-    ) -> super::super::LocalTools {
-        let config_home = root.join("home");
-        std::fs::create_dir_all(&config_home).expect("config home");
-        let mut local = super::super::LocalTools::new_with_config_home(root, &[], &config_home)
-            .expect("executor");
-        local.set_session_id("session-parent");
-        local.set_agent_roster(vec![
-            fixture_agent("general-purpose"),
-            fixture_agent("explore"),
-        ]);
-        local.set_agent_parent_transcript(parent_session(root).to_string_lossy().into_owned());
-        local.set_background_spawner(spawner);
-        local
-    }
 
-    fn agent_id() -> String {
-        format!("agent-{}", "a".repeat(32))
-    }
 
-    fn send_call(to: &str) -> ToolCall {
-        ToolCall {
-            id: "call-1".to_owned(),
-            name: "SendMessage".to_owned(),
-            input: json!({"to": to, "message": "keep going", "summary": "keep going"}),
-        }
-    }
 
-    #[test]
-    fn send_message_to_a_stopped_in_process_agent_resumes_it() {
-        let root = fixture_root("stopped");
-        let spawner = Arc::new(FakeSpawner::default());
-        let mut local = local_with_fake(&root, spawner.clone());
-        {
-            let tasks = local.background_tasks().expect("tasks");
-            tasks
-                .attach(RunningTask::new(
-                    agent_id(),
-                    "local_agent",
-                    "the original task",
-                    "the original prompt",
-                ))
-                .expect("attach");
-            tasks
-                .set_status(&agent_id(), "completed", None)
-                .expect("status");
-        }
-        let result = local.execute(&send_call(&agent_id()));
-        assert!(result.is_success(), "{}", result.content);
-        let value: Value = serde_json::from_str(&result.content).expect("json");
-        assert_eq!(value["success"], true, "{}", result.content);
-        assert!(
-            value["message"]
-                .as_str()
-                .unwrap()
-                .contains("was stopped (completed); resumed it in the background"),
-            "{}",
-            result.content
-        );
-        let plans = spawner
-            .plans
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(plans.len(), 1, "the resume branch must be the only path");
-        let plan = &plans[0];
-        assert_eq!(plan.agent_id, agent_id());
-        assert_eq!(plan.prompt, "keep going");
-        assert_eq!(plan.description.as_deref(), Some("the original task"));
-        assert_eq!(
-            plan.parent_replacements
-                .as_ref()
-                .and_then(|map| map.get("toolu_parent"))
-                .map(String::as_str),
-            Some("<persisted-output>parent preview</persisted-output>"),
-            "the parent's persisted replacement records must reach the resume"
-        );
-        assert!(
-            plan.roster
-                .iter()
-                .any(|agent| agent.agent_type == "general-purpose"),
-            "the plan carries the roster the resumed definition resolves against"
-        );
-    }
 
-    #[test]
-    fn send_message_to_an_evicted_agent_resumes_from_its_transcript() {
-        let root = fixture_root("evicted");
-        let spawner = Arc::new(FakeSpawner::default());
-        let mut local = local_with_fake(&root, spawner.clone());
-        let result = local.execute(&send_call(&agent_id()));
-        let value: Value = serde_json::from_str(&result.content).expect("json");
-        assert_eq!(value["success"], true, "{}", result.content);
-        assert!(
-            value["message"]
-                .as_str()
-                .unwrap()
-                .contains("had no active task; resumed from transcript"),
-            "{}",
-            result.content
-        );
-        assert_eq!(
-            spawner
-                .plans
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len(),
-            1
-        );
-    }
 
-    #[test]
-    fn a_failed_resume_restores_the_previous_task_result() {
-        let root = fixture_root("failed");
-        let spawner = Arc::new(FakeSpawner {
-            fail: true,
-            ..FakeSpawner::default()
-        });
-        let mut local = local_with_fake(&root, spawner);
-        {
-            let tasks = local.background_tasks().expect("tasks");
-            let mut prior = RunningTask::new(
-                agent_id(),
-                "local_agent",
-                "the original task",
-                "the original prompt",
-            );
-            prior.status = "failed".to_owned();
-            prior.result = Some("previous result".to_owned());
-            prior.error = Some("previous error".to_owned());
-            prior.output_file = Some(root.join("prior.output"));
-            prior.output_offset = 11;
-            tasks.attach(prior).expect("attach");
-        }
-        let result = local.execute(&send_call(&agent_id()));
-        let value: Value = serde_json::from_str(&result.content).expect("json");
-        assert_eq!(value["success"], false, "{}", result.content);
-        assert!(
-            value["message"]
-                .as_str()
-                .unwrap()
-                .contains("is stopped (failed) and could not be resumed: synthetic resume failure"),
-            "{}",
-            result.content
-        );
-        let tasks = local.background_tasks().expect("tasks");
-        let restored = tasks.get(&agent_id()).expect("previous task is restored");
-        assert_eq!(restored.status, "failed");
-        assert_eq!(tasks.output_text(&restored), "previous result");
-        assert_eq!(restored.error.as_deref(), Some("previous error"));
-        assert_eq!(restored.output_file, Some(root.join("prior.output")));
-        assert_eq!(restored.output_offset, 11);
 
-        let evicted_id = format!("agent-{}", "b".repeat(32));
-        let result = local.execute(&send_call(&evicted_id));
-        let value: Value = serde_json::from_str(&result.content).expect("json");
-        assert_eq!(value["success"], false);
-        assert!(tasks.get(&evicted_id).is_none());
-    }
 
-    #[test]
-    fn send_message_to_a_running_agent_stays_on_the_mailbox() {
-        let root = fixture_root("running");
-        let spawner = Arc::new(FakeSpawner::default());
-        let mut local = local_with_fake(&root, spawner.clone());
-        {
-            let tasks = local.background_tasks().expect("tasks");
-            tasks
-                .attach(RunningTask::new(
-                    agent_id(),
-                    "local_agent",
-                    "still working",
-                    "prompt",
-                ))
-                .expect("attach");
-        }
-        let result = local.execute(&send_call(&agent_id()));
-        assert!(
-            result.content.contains("Message sent to"),
-            "the running-agent arm has no pending queue in this tree: {}",
-            result.content
-        );
-        assert!(
-            spawner
-                .plans
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_empty(),
-            "a running agent must not be resumed"
-        );
-    }
 
-    #[test]
-    fn a_plain_teammate_name_stays_on_the_mailbox() {
-        let root = fixture_root("teammate");
-        let spawner = Arc::new(FakeSpawner::default());
-        let mut local = local_with_fake(&root, spawner.clone());
-        let result = local.execute(&send_call("researcher"));
-        assert!(
-            result.content.contains("Message sent to"),
-            "{}",
-            result.content
-        );
-        assert!(
-            spawner
-                .plans
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_empty()
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

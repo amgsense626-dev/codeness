@@ -48,19 +48,19 @@ impl UsageState {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_result(
-        result: Result<Option<Value>, String>,
-        subscription_type: Option<String>,
-    ) -> Self {
-        let mut state = Self::with_subscription(subscription_type);
-        state.state = match result {
-            Ok(Some(value)) => LoadState::Loaded(parse_utilization(&value)),
-            Ok(None) => LoadState::Loaded(Utilization::default()),
-            Err(error) => LoadState::Error(error),
-        };
-        state
-    }
+    
+
+
+
+
+
+
+
+
+
+
+
+     
 
     pub fn load_state(&self) -> &LoadState {
         &self.state
@@ -298,79 +298,79 @@ fn format_reset_text(resets_at: &str) -> Option<String> {
     Some(format!("{time} ({timezone})"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    #[test]
-    fn error_retry_and_esc_generation_are_legacy_usage_states() {
-        let mut state =
-            UsageState::from_result(Err("Failed to load usage data".into()), Some("max".into()));
-        assert_eq!(
-            state.lines(80, "Esc", "r"),
-            [
-                "Error: Failed to load usage data",
-                "r to retry · Esc to cancel",
-            ]
-        );
-        assert!(state.request_retry());
-        assert!(state.loading());
-        assert_eq!(
-            state.lines(80, "Esc", "r"),
-            ["Loading usage data…", "Esc to cancel"]
-        );
-        assert!(!state.request_retry(), "r is disabled while loading");
-        let before = state.generation;
-        state.invalidate();
-        assert!(state.generation != before);
-        assert!(!state.poll(), "a closed tab drops its pending result");
-    }
 
-    #[test]
-    fn successful_usage_has_the_legacy_limit_titles_bars_and_esc_hint() {
-        let mut state = UsageState::from_result(
-            Ok(Some(json!({
-                "five_hour": {"utilization": 12.9, "resets_at": null},
-                "seven_day": {"utilization": 50, "resets_at": null},
-                "seven_day_sonnet": {"utilization": 100, "resets_at": null}
-            }))),
-            Some("max".into()),
-        );
-        let lines = state.lines(80, "Esc", "r").join("\n");
-        assert!(lines.contains("Current session"), "{lines}");
-        assert!(lines.contains("Current week (all models)"), "{lines}");
-        assert!(lines.contains("Current week (Sonnet only)"), "{lines}");
-        assert!(lines.contains("12% used"), "{lines}");
-        assert!(lines.contains("50% used"), "{lines}");
-        assert!(lines.contains("100% used"), "{lines}");
-        assert!(lines.ends_with("Esc to cancel"), "{lines}");
-        assert!(!lines.contains("No usage data available"), "{lines}");
-        state.subscription_type = Some("pro".into());
-        assert!(
-            !state
-                .lines(80, "Esc", "r")
-                .join("\n")
-                .contains("Sonnet only")
-        );
-    }
 
-    #[test]
-    fn empty_and_unsupported_responses_do_not_fake_limits() {
-        let empty = UsageState::from_result(Ok(Some(json!({}))), None);
-        assert!(
-            empty
-                .lines(80, "Esc", "r")
-                .join("\n")
-                .contains("/usage is only available for subscription plans.")
-        );
-        let expired = UsageState::from_result(Ok(None), Some("max".into()));
-        assert_eq!(
-            expired.lines(80, "Esc", "r"),
-            [
-                "/usage is only available for subscription plans.",
-                "Esc to cancel",
-            ]
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

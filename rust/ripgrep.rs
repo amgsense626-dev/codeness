@@ -373,334 +373,334 @@ pub fn status() -> (bool, String) {
     (working, doctor_label(config))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn env_with<'a>(
-        exe: Option<&'a Path>,
-        path_var: Option<&'a OsStr>,
-        use_builtin: Option<&'a str>,
-        path_override: Option<&'a str>,
-    ) -> Environment<'a> {
-        Environment {
-            path_override,
-            use_builtin,
-            exe,
-            path_var,
-            pathext: Some(".COM;.EXE;.BAT;.CMD"),
-            manifest_dir: None,
-        }
-    }
 
-    /// A tree shaped like the repository: `root/target/debug/codeness[.exe]` and
-    /// `root/src/utils/vendor/ripgrep/<tag>/rg[.exe]`.
-    fn repo_like_tree(root: &Path) -> PathBuf {
-        let tag = platform_tag().expect("this test host has a vendored directory");
-        let vendor = root
-            .join("src")
-            .join("utils")
-            .join("vendor")
-            .join("ripgrep")
-            .join(tag);
-        std::fs::create_dir_all(&vendor).unwrap();
-        let binary = vendor.join(vendored_file_name());
-        std::fs::write(&binary, b"stub").unwrap();
-        let bin_dir = root.join("target").join("debug");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let exe = bin_dir.join(if cfg!(windows) {
-            "codeness.exe"
-        } else {
-            "codeness"
-        });
-        std::fs::write(&exe, b"stub").unwrap();
-        binary
-    }
 
-    /// `CODENESS_RIPGREP_PATH` wins over every other arm, including a falsy
-    /// `USE_BUILTIN_RIPGREP` and an existing vendored tree.
-    #[test]
-    fn explicit_override_wins_over_every_other_arm() {
-        let root = tempfile::tempdir().unwrap();
-        let vendored = repo_like_tree(root.path());
-        let exe = root
-            .path()
-            .join("target")
-            .join("debug")
-            .join(if cfg!(windows) {
-                "codeness.exe"
-            } else {
-                "codeness"
-            });
-        let path_var = std::env::var_os("PATH");
-        let config = resolve(&env_with(
-            Some(&exe),
-            path_var.as_deref(),
-            Some("0"),
-            Some("C:/custom/rg"),
-        ));
-        assert_eq!(config.mode, Mode::System, "{config:?}");
-        assert_eq!(config.command, "C:/custom/rg");
-        assert_ne!(
-            config.command,
-            vendored.display().to_string(),
-            "the override must not be ignored in favour of the vendored tree"
-        );
-        assert_eq!(doctor_label(&config), "C:/custom/rg");
-    }
 
-    /// Legacy's default arm, measured under bun: with nothing set, the vendored
-    /// binary is selected and `/doctor` says `vendor` — not `system`.
-    #[test]
-    fn default_arm_is_the_vendored_binary_and_reports_vendor() {
-        let root = tempfile::tempdir().unwrap();
-        let vendored = repo_like_tree(root.path());
-        let exe = root
-            .path()
-            .join("target")
-            .join("debug")
-            .join(if cfg!(windows) {
-                "codeness.exe"
-            } else {
-                "codeness"
-            });
-        for use_builtin in [None, Some("1"), Some("true"), Some("")] {
-            let config = resolve(&env_with(Some(&exe), None, use_builtin, None));
-            assert_eq!(config.mode, Mode::Builtin, "{use_builtin:?}: {config:?}");
-            assert_eq!(config.command, vendored.display().to_string());
-            assert_eq!(doctor_label(&config), "vendor", "{use_builtin:?}");
-        }
-    }
 
-    /// `USE_BUILTIN_RIPGREP` defined falsy with `rg` on `PATH` selects the
-    /// system arm, and legacy's label is the bare name — NOT the resolved path
-    /// (`ripgrep.ts:40-42` is a deliberate PATH-hijack guard).
-    #[test]
-    fn falsy_use_builtin_with_rg_on_path_selects_system_and_labels_it_rg() {
-        let root = tempfile::tempdir().unwrap();
-        repo_like_tree(root.path());
-        let exe = root
-            .path()
-            .join("target")
-            .join("debug")
-            .join(if cfg!(windows) {
-                "codeness.exe"
-            } else {
-                "codeness"
-            });
-        let bin = root.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(
-            bin.join(if cfg!(windows) { "rg.exe" } else { "rg" }),
-            b"stub",
-        )
-        .unwrap();
-        let path_var = bin.into_os_string();
-        for spelling in ["0", "false", "no", "off", " FALSE "] {
-            let config = resolve(&env_with(Some(&exe), Some(&path_var), Some(spelling), None));
-            assert_eq!(config.mode, Mode::System, "{spelling:?}: {config:?}");
-            assert_eq!(config.command, "rg", "the command stays the bare name");
-            assert_eq!(doctor_label(&config), "rg");
-        }
-    }
 
-    /// The arm that looks like a bug and is legacy behaviour: asking for the
-    /// system binary when none is on `PATH` falls through to the vendored one.
-    /// Measured with `PATH=/usr/bin bun …/rg-probe.ts` + `USE_BUILTIN_RIPGREP=0`.
-    #[test]
-    fn falsy_use_builtin_without_rg_on_path_falls_back_to_the_vendored_binary() {
-        let root = tempfile::tempdir().unwrap();
-        let vendored = repo_like_tree(root.path());
-        let exe = root
-            .path()
-            .join("target")
-            .join("debug")
-            .join(if cfg!(windows) {
-                "codeness.exe"
-            } else {
-                "codeness"
-            });
-        let empty = root.path().join("empty-bin");
-        std::fs::create_dir_all(&empty).unwrap();
-        let path_var = empty.into_os_string();
-        let config = resolve(&env_with(Some(&exe), Some(&path_var), Some("0"), None));
-        assert_eq!(config.mode, Mode::Builtin, "{config:?}");
-        assert_eq!(config.command, vendored.display().to_string());
-        assert_eq!(doctor_label(&config), "vendor");
-    }
 
-    /// The other shipped layout: assets placed beside the executable
-    /// (`<exe dir>/vendor/ripgrep/<tag>/rg`), which the walk checks first.
-    #[test]
-    fn the_asset_beside_the_binary_layout_is_found() {
-        let root = tempfile::tempdir().unwrap();
-        let tag = platform_tag().unwrap();
-        let beside = root.path().join("vendor").join("ripgrep").join(tag);
-        std::fs::create_dir_all(&beside).unwrap();
-        let binary = beside.join(vendored_file_name());
-        std::fs::write(&binary, b"stub").unwrap();
-        let exe = root.path().join(if cfg!(windows) {
-            "codeness.exe"
-        } else {
-            "codeness"
-        });
-        std::fs::write(&exe, b"stub").unwrap();
-        let config = resolve(&env_with(Some(&exe), None, None, None));
-        assert_eq!(config.mode, Mode::Builtin, "{config:?}");
-        assert_eq!(config.command, binary.display().to_string());
-    }
 
-    /// With no vendored tree anywhere the chain lands on the PATH arm and says
-    /// so; the mode word is the bare command, never `vendor`.
-    #[test]
-    fn no_vendored_binary_reports_the_path_arm() {
-        // A vendored lookup walks up from `exe`, so this root must sit outside
-        // the checkout: a `%TEMP%`-or-checkout root either is not writable or
-        // climbs into the tree's own `src/utils/vendor/ripgrep` and flips the
-        // arm under test to `Builtin`.
-        let root = crate::test_support::tempdir();
-        let exe = root.path().join("bin").join(if cfg!(windows) {
-            "codeness.exe"
-        } else {
-            "codeness"
-        });
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, b"stub").unwrap();
-        let config = resolve(&env_with(Some(&exe), None, None, None));
-        assert_eq!(config.mode, Mode::System, "{config:?}");
-        assert_eq!(config.command, "rg");
-        assert_eq!(doctor_label(&config), "rg");
-    }
 
-    /// The manifest anchor: an `exe` whose ancestor chain cannot reach the
-    /// tree (an out-of-tree `CARGO_TARGET_DIR`) still resolves the in-tree
-    /// vendored binary when the package root is supplied, and lands on
-    /// `PATH` when it is not. The `exe` sits under `crate::test_support`'s
-    /// non-repository root so only the anchor can answer.
-    #[test]
-    fn the_manifest_dir_anchor_finds_the_vendored_binary_without_a_walkable_exe() {
-        let root = crate::test_support::tempdir();
-        let package = crate::test_support::unique_dir("package");
-        let vendored = repo_like_tree(&package);
-        let exe = root.path().join("bin").join(if cfg!(windows) {
-            "codeness.exe"
-        } else {
-            "codeness"
-        });
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, b"stub").unwrap();
 
-        let empty = root.path().join("empty-bin");
-        std::fs::create_dir_all(&empty).unwrap();
-        let path_var = empty.into_os_string();
 
-        let mut anchored = env_with(Some(&exe), Some(&path_var), None, None);
-        anchored.manifest_dir = Some(&package);
-        let config = resolve(&anchored);
-        assert_eq!(config.mode, Mode::Builtin, "{config:?}");
-        assert_eq!(config.command, vendored.display().to_string());
-        assert_eq!(doctor_label(&config), "vendor");
 
-        // Without the anchor the same walk lands on the bare `rg`.
-        let unanchored = env_with(Some(&exe), Some(&path_var), None, None);
-        let config = resolve(&unanchored);
-        assert_eq!(config.mode, Mode::System, "{config:?}");
-        assert_eq!(doctor_label(&config), "rg");
-    }
 
-    /// `doctor_label`'s unreachable-in-practice fallback, pinned because
-    /// `Doctor.tsx:315` spells it: an empty system command reads `system`.
-    #[test]
-    fn empty_system_command_reads_system() {
-        let config = Config {
-            mode: Mode::System,
-            command: String::new(),
-            args: Vec::new(),
-        };
-        assert_eq!(doctor_label(&config), "system");
-    }
 
-    /// `which` honours `PATHEXT` on Windows and never yields a directory.
-    #[test]
-    fn which_walks_path_entries_in_order() {
-        let root = tempfile::tempdir().unwrap();
-        let first = root.path().join("first");
-        let second = root.path().join("second");
-        std::fs::create_dir_all(&first).unwrap();
-        std::fs::create_dir_all(&second).unwrap();
-        // A directory named like the command must not be mistaken for it.
-        std::fs::create_dir_all(second.join("rg")).ok();
-        std::fs::write(
-            second.join(if cfg!(windows) { "rg.exe" } else { "rg" }),
-            b"x",
-        )
-        .unwrap();
-        let path_var = std::env::join_paths([&first, &second]).unwrap();
-        let env = env_with(None, Some(&path_var), None, None);
-        let found = which("rg", &env).expect("second entry carries rg");
-        assert!(
-            found.starts_with(&second),
-            "expected the second PATH entry, got {}",
-            found.display()
-        );
-    }
 
-    /// `command_exists` answers the sandbox's `checkDependencies` question: a
-    /// vendored/override path is checked directly, and a bare name goes through
-    /// `PATH`. This is the arm that turns `/sandbox`'s "ripgrep (rg) not found"
-    /// into "found" on a machine with only the vendored binary.
-    #[test]
-    fn command_exists_checks_absolute_paths_directly_and_bare_names_on_path() {
-        let root = tempfile::tempdir().unwrap();
-        let vendored = repo_like_tree(root.path());
-        let empty_path = root.path().join("empty-bin");
-        std::fs::create_dir_all(&empty_path).unwrap();
-        let path_var = empty_path.clone().into_os_string();
-        let env = env_with(None, Some(&path_var), None, None);
 
-        let builtin = Config {
-            mode: Mode::Builtin,
-            command: vendored.display().to_string(),
-            args: Vec::new(),
-        };
-        assert!(
-            command_exists(&builtin, &env),
-            "the vendored binary exists, so the dependency probe must pass"
-        );
 
-        // A missing absolute path is not rescued by a coincidental PATH entry.
-        let stale = Config {
-            mode: Mode::Builtin,
-            command: root
-                .path()
-                .join("gone")
-                .join("rg.exe")
-                .display()
-                .to_string(),
-            args: Vec::new(),
-        };
-        assert!(!command_exists(&stale, &env));
 
-        // An override path is checked directly too.
-        let override_config = Config {
-            mode: Mode::System,
-            command: vendored.display().to_string(),
-            args: Vec::new(),
-        };
-        assert!(command_exists(&override_config, &env));
 
-        // The bare name needs PATH, which this fixture leaves empty.
-        let bare = Config {
-            mode: Mode::System,
-            command: "rg".to_owned(),
-            args: Vec::new(),
-        };
-        assert!(!command_exists(&bare, &env), "an empty PATH has no rg");
-        std::fs::write(
-            empty_path.join(if cfg!(windows) { "rg.exe" } else { "rg" }),
-            b"x",
-        )
-        .unwrap();
-        assert!(command_exists(&bare, &env), "now the PATH entry answers");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

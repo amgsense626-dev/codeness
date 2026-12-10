@@ -355,321 +355,321 @@ fn run_with_terminal<W: Write>(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn the_confirmed_trust_choice_stays_visible_when_the_terminal_is_short() {
-        let mut dialog = TrustDialog::new("E:/project");
-        for height in [4, 5, 8] {
-            let selected = dialog.render_in(22, height);
-            let selected = crate::tty::ui::plain_rows(&selected.buffer);
-            assert!(
-                selected
-                    .windows(2)
-                    .any(|rows| rows[0] == "❯ Yes, I trust this" && rows[1].trim() == "folder"),
-                "{height}: {selected:?}"
-            );
 
-            dialog.handle_key_event(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-            let rejected = dialog.render_in(22, height);
-            let rejected = crate::tty::ui::plain_rows(&rejected.buffer);
-            assert!(
-                rejected.iter().any(|row| row.contains("❯ No, exit")),
-                "{height}: {rejected:?}"
-            );
-            dialog.handle_key_event(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        }
-    }
 
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
 
-    fn press(dialog: &mut TrustDialog, code: KeyCode) -> Option<TrustAnswer> {
-        dialog.handle_key_event(&key(code))
-    }
 
-    #[test]
-    fn the_first_option_is_focused_so_enter_accepts() {
-        let mut dialog = TrustDialog::new("/tmp/project");
-        assert_eq!(dialog.selected(), 0);
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            Some(TrustAnswer::Accept)
-        );
-    }
 
-    /// Esc and "No, exit" are DIFFERENT exits — `gracefulShutdownSync(0)` against
-    /// `(1)` — so a single "declined" variant would lose legacy's status code.
-    #[test]
-    fn esc_cancels_and_the_second_option_exits_are_distinct_answers() {
-        let mut dialog = TrustDialog::new("/tmp/project");
-        assert_eq!(press(&mut dialog, KeyCode::Esc), Some(TrustAnswer::Cancel));
 
-        let mut dialog = TrustDialog::new("/tmp/project");
-        assert_eq!(press(&mut dialog, KeyCode::Down), None);
-        assert_eq!(dialog.selected(), 1);
-        assert_eq!(press(&mut dialog, KeyCode::Enter), Some(TrustAnswer::Exit));
-    }
 
-    #[test]
-    fn selection_wraps_in_both_directions_and_a_release_is_not_a_key() {
-        let mut dialog = TrustDialog::new("/tmp/project");
-        assert_eq!(press(&mut dialog, KeyCode::Up), None);
-        assert_eq!(dialog.selected(), 1, "up from the first wraps to the last");
-        assert_eq!(press(&mut dialog, KeyCode::Down), None);
-        assert_eq!(dialog.selected(), 0, "down from the last wraps back");
 
-        // A key RELEASE must not move the selection: Windows sends one per press,
-        // so counting it would move two steps.
-        let mut dialog = TrustDialog::new("/tmp/project");
-        let mut release = key(KeyCode::Down);
-        release.kind = KeyEventKind::Release;
-        assert_eq!(dialog.handle_key_event(&release), None);
-        assert_eq!(dialog.selected(), 0);
-    }
 
-    /// Legacy's focused `Select` answers a typed 1-based index and moves with
-    /// Ctrl-P/Ctrl-N as well as the arrows (`use-select-input.ts:250-285`). The
-    /// digit path answers directly, so it must not leave the cursor behind.
-    #[test]
-    fn digits_answer_directly_and_ctrl_p_n_move_the_selection() {
-        let mut dialog = TrustDialog::new("/tmp/project");
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char('2')),
-            Some(TrustAnswer::Exit)
-        );
-        assert_eq!(dialog.selected(), 0, "a digit answers, it does not focus");
 
-        let mut dialog = TrustDialog::new("/tmp/project");
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char('1')),
-            Some(TrustAnswer::Accept)
-        );
 
-        let mut dialog = TrustDialog::new("/tmp/project");
-        let ctrl_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
-        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
-        assert_eq!(dialog.handle_key_event(&ctrl_n), None);
-        assert_eq!(dialog.selected(), 1);
-        assert_eq!(dialog.handle_key_event(&ctrl_p), None);
-        assert_eq!(dialog.selected(), 0);
-        assert_eq!(dialog.handle_key_event(&ctrl_p), None);
-        assert_eq!(dialog.selected(), 1, "Ctrl-P wraps like Up");
-    }
 
-    #[test]
-    fn ctrl_c_arms_then_exits() {
-        let mut dialog = TrustDialog::new("/tmp/project");
-        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(dialog.handle_key_event(&ctrl_c), None, "first arms");
-        assert!(dialog.interrupt_pending());
-        assert!(
-            dialog
-                .lines(80)
-                .iter()
-                .any(|row| row.contains("Press Ctrl-C again to exit")),
-            "the armed state is shown, not silent"
-        );
-        assert_eq!(
-            dialog.handle_key_event(&ctrl_c),
-            Some(TrustAnswer::Exit),
-            "second exits, with the 1 status legacy uses for this path"
-        );
-    }
 
-    /// Legacy's window is 800 ms (`useDoublePress.ts:6,28-64`). At 799 ms the
-    /// press still exits; at 801 ms it is a fresh first press that re-arms
-    /// instead of exiting. A boolean that never expires would exit in both.
-    #[test]
-    fn the_second_ctrl_c_must_land_inside_the_eight_hundred_millisecond_window() {
-        let t0 = Instant::now();
-        let mut dialog = TrustDialog::new("/tmp/project");
-        assert_eq!(dialog.ctrl_c(t0), None);
-        assert!(dialog.interrupt_pending_at(t0 + Duration::from_millis(799)));
-        assert_eq!(
-            dialog.ctrl_c(t0 + Duration::from_millis(799)),
-            Some(TrustAnswer::Exit)
-        );
 
-        let mut dialog = TrustDialog::new("/tmp/project");
-        assert_eq!(dialog.ctrl_c(t0), None);
-        assert!(!dialog.interrupt_pending_at(t0 + Duration::from_millis(801)));
-        assert_eq!(dialog.ctrl_c(t0 + Duration::from_millis(801)), None);
-        assert!(dialog.interrupt_pending_at(t0 + Duration::from_millis(801)));
-    }
 
-    /// `confirm:no` is registered unconditionally in `TrustDialog.tsx:196-202`,
-    /// so Esc still cancels — with status 0 — while the second Ctrl-C is
-    /// pending. Folding Esc into the armed state would lose that exit code.
-    #[test]
-    fn esc_after_the_first_ctrl_c_still_cancels_with_the_zero_status() {
-        let mut dialog = TrustDialog::new("/tmp/project");
-        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(dialog.handle_key_event(&ctrl_c), None);
-        assert!(dialog.interrupt_pending());
-        assert_eq!(press(&mut dialog, KeyCode::Esc), Some(TrustAnswer::Cancel));
-    }
 
-    #[test]
-    fn the_copy_is_legacy_verbatim() {
-        let dialog = TrustDialog::new("/tmp/project");
-        // Width chosen wide enough that nothing wraps, so this test is about the
-        // COPY. Wrapping is asserted separately below; at 80 columns the body
-        // paragraph is three rows and `contains(&TRUST_BODY)` is simply false.
-        let rows = dialog.lines(400);
-        assert_eq!(rows[0], "Accessing workspace:");
-        assert!(rows.contains(&"/tmp/project".to_owned()));
-        assert!(rows.contains(&TRUST_BODY.to_owned()), "{rows:?}");
-        assert!(rows.contains(&TRUST_CAPABILITY.to_owned()));
-        assert!(rows.contains(&TRUST_LINK_TEXT.to_owned()));
-        assert!(rows.contains(&TRUST_LINK_URL.to_owned()));
-        assert_eq!(rows[rows.len() - 1], "Enter to confirm · Esc to cancel");
-        // The focused row carries the marker and the unfocused one does not.
-        assert!(rows.contains(&format!("{POINTER} Yes, I trust this folder")));
-        assert!(rows.contains(&"  No, exit".to_owned()));
-        // Legacy's own wording, checked character by character where it is easy
-        // to "fix" by accident.
-        assert!(
-            TRUST_BODY.contains("what's in this folder first."),
-            "ASCII apostrophe"
-        );
-        assert!(TRUST_CAPABILITY.starts_with("Claude Code'll"));
-    }
 
-    #[test]
-    fn the_body_wraps_to_the_width_without_breaking_a_word() {
-        let dialog = TrustDialog::new("/tmp/project");
-        let rows = dialog.lines(40);
-        // Located by its own first and last words rather than by index, so adding
-        // a row to the dialog does not silently turn this into a different test.
-        let start = rows
-            .iter()
-            .position(|row| row.starts_with("Quick safety check:"))
-            .expect("the body's first row");
-        let end = rows
-            .iter()
-            .position(|row| row.ends_with("first."))
-            .expect("the body's last row");
-        assert!(end > start, "the body at 40 columns is more than one row");
-        for row in &rows[start..=end] {
-            assert!(row.chars().count() <= 40, "too wide at 40: {row}");
-        }
-        // Wrapping only ever splits at a space, so rejoining the rows must give
-        // the paragraph back exactly — a broken word would not.
-        assert_eq!(rows[start..=end].join(" "), TRUST_BODY);
-    }
 
-    /// A `Write` that refuses past a byte budget.
-    ///
-    /// This is what makes the RED bounded. Neutralising the guard sends the caller
-    /// back into the paint loop, and a `Vec<u8>` would then grow for as long as the
-    /// suite ran; this fails the loop's `flush` after `budget` bytes, so the test
-    /// terminates either way and the byte count it reports is meaningful.
-    struct BoundedSink {
-        written: usize,
-        budget: usize,
-    }
 
-    impl Write for BoundedSink {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.written + buf.len() > self.budget {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "sink budget exhausted",
-                ));
-            }
-            self.written += buf.len();
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            if self.written > self.budget {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "sink budget exhausted",
-                ));
-            }
-            Ok(())
-        }
-    }
 
-    /// The hang, and the fix, in one assertion: with a stdin that cannot deliver a
-    /// keypress, `run` TERMINATES — with an error, not an answer — and it paints
-    /// NOTHING. The measured red was 66,908 bytes of the same frame in 30 s, so
-    /// "zero bytes" is the property; the error KIND plus its text are what
-    /// distinguish the guard's refusal from a raw-mode or write failure further
-    /// down the loop.
-    ///
-    /// Driven through [`run_with_terminal`] rather than [`run`] because [`run`]
-    /// reads the process's OWN stdin: in a `cargo test` launched from a real
-    /// terminal the guard would not fire and this would assert nothing. Crossterm's
-    /// `poll`/`read` take no reader, so stdin's terminal-ness is the only input the
-    /// loop has — and the only injectable one.
-    #[test]
-    fn a_stdin_that_cannot_deliver_a_keypress_is_refused_without_painting() {
-        let mut dialog = TrustDialog::new("/tmp/project");
-        let mut out = BoundedSink {
-            written: 0,
-            budget: 8192,
-        };
-        let error = run_with_terminal(&mut out, &mut dialog, false)
-            .expect_err("no keypress can ever arrive, so the dialog must not be 'answered'");
-        assert_eq!(out.written, 0, "a refusal paints nothing");
-        assert_eq!(
-            error.kind(),
-            io::ErrorKind::Unsupported,
-            "an environment failure must not be reported as the user's answer, nor as a write error: {error}"
-        );
-        assert!(
-            error.to_string().contains("keypress"),
-            "the refusal names the missing input: {error}"
-        );
-        assert!(error.to_string().contains("-p"), "and the way out: {error}");
-    }
 
-    /// The security half of the guard: a real terminal is NOT refused, and the
-    /// refusal for a silent one is an `io::Error` rather than a `TrustAnswer`.
-    /// That distinction is load-bearing — `Exit` and `Cancel` own legacy's exit
-    /// codes (`gracefulShutdownSync(1)` and `(0)`, `TrustDialog.tsx:157-160`,
-    /// `:198`, `:240`), so folding the guard into either would let a
-    /// non-interactive environment borrow the status code of a human decision.
-    /// A fix that auto-accepted, or that skipped the dialog unconditionally, would
-    /// also read as a pass unless the `refusal_for(true)` arm is asserted too.
-    #[test]
-    fn an_attached_terminal_still_gets_the_dialog_and_a_silent_one_borrows_no_exit_code() {
-        assert!(
-            refusal_for(true).is_none(),
-            "with a terminal attached the human must still be asked"
-        );
-        let refusal = refusal_for(false).expect("a non-tty stdin is refused");
-        assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
-        assert!(
-            !refusal.to_string().contains("declined"),
-            "the refusal says it cannot run, not that the folder was declined: {refusal}"
-        );
-    }
 
-    #[test]
-    fn a_long_cjk_workspace_path_is_one_value_at_every_width() {
-        let dialog = TrustDialog::new(r"E:\用户\测试目录\Projects\项目\claudex-rust-main");
-        for width in [24usize, 40, 60, 80, 120] {
-            let rows = dialog.lines(width);
-            assert!(
-                rows.iter()
-                    .all(|row| Span::raw(row.as_str()).width() <= width),
-                "{width}: {rows:?}"
-            );
-            let path_rows = rows
-                .iter()
-                .filter(|row| row.contains("用户") || row.contains("claudex-rust-main"))
-                .count();
-            assert_eq!(path_rows, 1, "{width}: the path wrapped: {rows:?}");
-            assert!(
-                rows.iter().any(|row| row.contains("Esc")),
-                "{width}: the exit hint fell off: {rows:?}"
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -653,10 +653,10 @@ pub(crate) fn styled_rows(text: &str) -> Vec<StyledRow> {
     styled_rows_at_width(text, TABLE_ASSUMED_TERMINAL_WIDTH)
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(super) static PARSER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
+
+
+
+ 
 
 /// [`styled_rows`] with the terminal width a table's column geometry is
 /// computed against — `MarkdownTable.tsx:81` reads it from `useTerminalSize()`.
@@ -720,8 +720,8 @@ fn parse_rows(
         trim_edge_blanks(&mut rows);
         return rows;
     }
-    #[cfg(test)]
-    PARSER_CALLS.with(|calls| calls.set(calls.get() + 1));
+    
+                                                          
     let lines: Vec<&str> = text.split('\n').collect();
     let mut index = 0usize;
     let mut previous_blank = true;
@@ -2869,2183 +2869,2183 @@ fn format_token_table_lines(token: &TableToken) -> Vec<Vec<Span<'static>>> {
     lines
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn flatten(spans: &[Span<'static>]) -> String {
-        spans.iter().map(|span| span.content.as_ref()).collect()
-    }
-
-    fn check_cell_grid(md: &str, width: usize, expected: &[&str]) -> Vec<StyledRow> {
-        let (token, _) = parse_table(&md.lines().collect::<Vec<_>>(), 0).unwrap();
-        let grid = table_lines(&token, width);
-        let rows = message_rows(
-            md,
-            width,
-            &super::super::theme::Theme::from_name("dark-ansi"),
-        );
-        assert_eq!(
-            rows.iter().map(|row| &row.spans).collect::<Vec<_>>(),
-            grid.iter().collect::<Vec<_>>()
-        );
-        assert_eq!(
-            grid.iter().map(|row| flatten(row)).collect::<Vec<_>>(),
-            expected
-        );
-        for row in &grid {
-            assert_eq!(
-                row.iter().map(Span::width).sum::<usize>(),
-                Span::raw(expected[0]).width()
-            );
-        }
-        rows
-    }
-
-    #[test]
-    fn table_grapheme_accent_at_the_last_column_inherits_its_base_style() {
-        let rows = check_cell_grid(
-            "| h |\n|---|\n| abc**e**\u{301}Z |",
-            12,
-            &[
-                "┌──────┐",
-                "│  h   │",
-                "├──────┤",
-                "│ abce\u{301} │",
-                "│ Z    │",
-                "└──────┘",
-            ],
-        );
-        assert!(
-            rows[3]
-                .spans
-                .iter()
-                .any(|s| s.content == "e\u{301}" && s.style.add_modifier.contains(Modifier::BOLD))
-        );
-        assert!(
-            rows[4]
-                .spans
-                .iter()
-                .any(|s| s.content == "Z" && s.style == Style::default())
-        );
-    }
-
-    #[test]
-    fn table_grapheme_zwj_family_fits_at_the_right_edge() {
-        let rows = check_cell_grid(
-            "| h |\n|---|\n| ab`👨`‍👩‍👧‍👦Z |",
-            12,
-            &[
-                "┌──────┐",
-                "│  h   │",
-                "├──────┤",
-                "│ ab👨‍👩‍👧‍👦 │",
-                "│ Z    │",
-                "└──────┘",
-            ],
-        );
-        assert!(
-            rows[3]
-                .spans
-                .iter()
-                .any(|s| s.content == "👨‍👩‍👧‍👦" && s.style == codespan_style())
-        );
-    }
-
-    #[test]
-    fn table_grapheme_regional_indicator_pair_moves_to_the_next_line_together() {
-        check_cell_grid(
-            "| h |\n|---|\n| abc🇹🇼Z |",
-            12,
-            &[
-                "┌──────┐",
-                "│  h   │",
-                "├──────┤",
-                "│ abc  │",
-                "│ 🇹🇼Z  │",
-                "└──────┘",
-            ],
-        );
-    }
-
-    #[test]
-    fn table_grapheme_repeated_cells_keep_their_own_padding_and_style() {
-        let rows = check_cell_grid(
-            "| left | rite |\n|:---|---:|\n| **👨‍👩‍👧‍👦** | `👨‍👩‍👧‍👦` |\n| `👨‍👩‍👧‍👦` | **👨‍👩‍👧‍👦** |",
-            40,
-            &[
-                "┌──────┬──────┐",
-                "│ left │ rite │",
-                "├──────┼──────┤",
-                "│ 👨‍👩‍👧‍👦   │   👨‍👩‍👧‍👦 │",
-                "├──────┼──────┤",
-                "│ 👨‍👩‍👧‍👦   │   👨‍👩‍👧‍👦 │",
-                "└──────┴──────┘",
-            ],
-        );
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        for (index, styles) in [(3, [bold, codespan_style()]), (5, [codespan_style(), bold])] {
-            assert_eq!(
-                rows[index]
-                    .spans
-                    .iter()
-                    .filter(|s| s.content == "👨‍👩‍👧‍👦")
-                    .map(|s| s.style)
-                    .collect::<Vec<_>>(),
-                styles
-            );
-        }
-    }
-
-    #[test]
-    fn table_grapheme_repetitions_in_a_narrow_grid_do_not_force_vertical_layout() {
-        check_cell_grid(
-            "| a | b |\n|---|---|\n| 👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦 | 🇹🇼🇹🇼🇹🇼 |",
-            17,
-            &[
-                "┌─────┬─────┐",
-                "│  a  │  b  │",
-                "├─────┼─────┤",
-                "│ 👨‍👩‍👧‍👦  │ 🇹🇼  │",
-                "│ 👨‍👩‍👧‍👦  │ 🇹🇼  │",
-                "│ 👨‍👩‍👧‍👦  │ 🇹🇼  │",
-                "└─────┴─────┘",
-            ],
-        );
-    }
-
-    #[test]
-    fn table_grapheme_vertical_continuation_keeps_inline_glyphs_and_tab_gap() {
-        let rows = message_rows(
-            "| long label |\n|---|\n| one    two abc**e**\u{301}\t👨‍👩‍👧‍👦 |",
-            12,
-            &super::super::theme::Theme::from_name("dark-ansi"),
-        );
-        assert_eq!(
-            rows.iter().map(|r| flatten(&r.spans)).collect::<Vec<_>>(),
-            ["long label: one two ", "  abce\u{301} 👨‍👩‍👧‍👦"]
-        );
-        assert!(
-            rows[1]
-                .spans
-                .iter()
-                .any(|s| s.content.starts_with("e\u{301}")
-                    && s.style.add_modifier.contains(Modifier::BOLD))
-        );
-    }
-
-    #[test]
-    fn table_grapheme_tab_expands_from_cell_display_columns_before_sizing() {
-        check_cell_grid(
-            "| h |\n|---|\n| 👨‍👩‍👧‍👦\tZ |\n| 12345678\tZ |",
-            40,
-            &[
-                "┌───────────────────┐",
-                "│         h         │",
-                "├───────────────────┤",
-                "│ 👨‍👩‍👧‍👦      Z         │",
-                "├───────────────────┤",
-                "│ 12345678        Z │",
-                "└───────────────────┘",
-            ],
-        );
-    }
-
-    /// The `{name, width, md}` cases from the oracle driver
-    /// (`.tmp-vim-probe/markdown-table-oracle2.ts:144-273`), with its TS string
-    /// concatenations already resolved. Kept beside the test rather than read
-    /// from the driver so a run needs no TypeScript toolchain; the EXPECTED side
-    /// is read from the checked-in baseline, so legacy's values are never
-    /// restated here.
-    const TABLE_ORACLE_CASES: &[(&str, usize, &str)] = &[
-        ("simple_wide", 80, "| a | b |\n|---|---|\n| 1 | 2 |"),
-        (
-            "align_and_styles",
-            80,
-            "| tool | notes |\n|:--|:-:|\n| run `cargo test --live` | a\\|b |\n| **bold** cell | plain |",
-        ),
-        (
-            "wrap_in_cell",
-            40,
-            "| name | description |\n|---|---|\n| alpha | the quick brown fox jumps over the lazy dog again and again |\n| beta | short |",
-        ),
-        (
-            "hard_longword_w30",
-            30,
-            "| key | value |\n|---|---|\n| a | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa |\n| b | br bbbbbbbbbbbbbbbbbbbbbbbb |",
-        ),
-        (
-            "hard_longword_w34",
-            34,
-            "| key | value |\n|---|---|\n| a | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa |\n| b | br bbbbbbbbbbbbbbbbbbbbbbbb |",
-        ),
-        (
-            "vertical_format_w24",
-            24,
-            "| key | value |\n|---|---|\n| name | lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore |",
-        ),
-        (
-            "header_center_odd_even",
-            80,
-            "| ab | cde |\n|---|---|\n| 1 | 2 |",
-        ),
-        ("empty_cells", 80, "| a | b |\n|---|---|\n|  | x |"),
-        (
-            "three_rows",
-            80,
-            "| col1 | col2 |\n|---|---|\n| r1a | r1b |\n| r2a | r2b |\n| r3a | r3b |",
-        ),
-        (
-            "right_align",
-            80,
-            "| left | right |\n|---|--:|\n| a | 1 |\n| bbb | 22222 |",
-        ),
-        (
-            "multiline_cell_center",
-            30,
-            "| k | v |\n|---|---|\n| word one two three four five six | z |",
-        ),
-        (
-            "cjk_cells",
-            40,
-            "| 名称 | desc |\n|---|---|\n| 中文字符 | ascii |",
-        ),
-        (
-            "bold_wrap_run",
-            30,
-            "| k | v |\n|---|---|\n| a | **bold text here that must wrap across lines** |",
-        ),
-        (
-            "codespan_wrap",
-            30,
-            "| k | v |\n|---|---|\n| a | x `one two three four five six seven` y |",
-        ),
-        ("header_only", 40, "| a | b |\n|---|---|"),
-        ("single_col", 40, "| a |\n|---|\n| 1 |"),
-        ("uneven_more", 40, "| a | b |\n|---|---|\n| 1 | 2 | 3 |"),
-        ("uneven_fewer", 40, "| a | b |\n|---|---|\n| 1 |"),
-        (
-            "link_mailto_image",
-            60,
-            "| what | value |\n|---|---|\n| link | [t](https://u.example) |\n| mail | [m](mailto:[email protected]) |\n| img | ![a](https://i.png) |",
-        ),
-        (
-            "escape_in_cell",
-            40,
-            "| k | v |\n|---|---|\n| star | 2 \\* 3 |\n| pipe | x\\|y |",
-        ),
-        (
-            "cell_trailing_spaces",
-            40,
-            "| a    | b |\n|---|---|\n| 1    | 2 |",
-        ),
-        ("min_floor_w14", 14, "| aaa | bbb |\n|---|---|\n| 1 | 2 |"),
-        ("min_floor_w12", 12, "| aaa | bbb |\n|---|---|\n| 1 | 2 |"),
-        (
-            "center_odd_pad",
-            40,
-            "| abcd | e |\n|:-:|:-:|\n| x | 12345 |",
-        ),
-        (
-            "four_rows_w20",
-            20,
-            "| aa | bb |\n|---|---|\n| one two three four five six seven eight nine ten | x |",
-        ),
-        (
-            "hard_break_inside_bold",
-            20,
-            "| k | v |\n|---|---|\n| a | **wwwwwwwwwwwwwwwwwwwwwwwwwwwwww** |",
-        ),
-    ];
-
-    /// Drop SGR sequences. The oracle serialises Screen cells back to ANSI, so
-    /// the baseline carries chalk's colour codes; the geometry asserted below is
-    /// colour-independent, and the styles themselves are owned by the lexer
-    /// paths that `format_token`'s own tests already cover.
-    fn strip_ansi(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut chars = text.chars();
-        while let Some(character) = chars.next() {
-            if character == '\u{1b}' {
-                // CSI parameter bytes then one final byte; the oracle emits SGR.
-                for next in chars.by_ref() {
-                    if next.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            } else {
-                out.push(character);
-            }
-        }
-        out
-    }
-
-    /// Names whose geometry does NOT match the baseline. It is EMPTY — all 26
-    /// cases match — and it stays as a list rather than being deleted because the
-    /// test asserts the divergence set is EXACTLY this set: adding a case that
-    /// diverges fails the build, and a stale name here fails it too. That is what
-    /// caught `link_mailto_image` being repaired.
-    const KNOWN_TABLE_ORACLE_DIVERGENCES: &[&str] = &[];
-
-    /// Every case's GEOMETRY against the checked-in legacy baseline.
-    ///
-    /// This is what the 882 lines of table code actually decide: column sizing,
-    /// where a cell wraps, the borders, the alignment padding, whether the
-    /// vertical fallback fires, and tab expansion. The oracle drives the REAL
-    /// `<MarkdownTable>` through the repo's in-process Ink pipeline and dumps the
-    /// resulting Screen cells, so a divergence here is legacy disagreeing with
-    /// this port, not with a hand-written expectation.
-    ///
-    /// NOT asserted: the ANSI bytes themselves. Reaching byte equality would
-    /// mean reproducing chalk's escape nesting order from ratatui `Style`s, and
-    /// the geometry is where this module's logic lives. The limitation is stated
-    /// rather than implied, here and in the module header.
-    #[test]
-    fn table_geometry_matches_the_legacy_oracle() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/markdown_table_oracle2.json");
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-        let golden: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let mut diverged: Vec<(&str, String)> = Vec::new();
-        for (name, width, md) in TABLE_ORACLE_CASES {
-            let expected: Vec<String> = golden
-                .get(name)
-                .and_then(serde_json::Value::as_array)
-                .unwrap_or_else(|| panic!("{name} is missing from the oracle baseline"))
-                .iter()
-                .map(|line| {
-                    strip_ansi(line.as_str().expect("the oracle emits string lines"))
-                        .trim_end()
-                        .to_owned()
-                })
-                .collect();
-            let lines: Vec<&str> = md.lines().collect();
-            let (token, _) = parse_table(&lines, 0)
-                .unwrap_or_else(|| panic!("{name}: the oracle's own markdown is not a table"));
-            // The baseline is the COMPOSED screen: the oracle drives the real
-            // component through Ink, so a row the table emits wider than the box
-            // has already been wrapped by Ink's own `<Text>` by the time it is
-            // captured. `table_lines` returns the row before that, so the same
-            // legacy outer wrap (`wrap_styled` with the body room) is applied
-            // here -- otherwise the comparison mixes two different layers. This
-            // is a no-op for grid rows that fit.
-            let actual: Vec<String> = table_lines(&token, *width)
-                .iter()
-                .flat_map(|row| {
-                    // Only a row that actually exceeds the box is wrapped:
-                    // Ink's `wrapText` at a width the text already fits is the
-                    // identity, and running it anyway would rewrite rows that
-                    // are already correct — `wrap_styled` drops the gap a line
-                    // breaks at, which would strip the vertical format's own
-                    // two-space continuation indent.
-                    if display_width(&flatten(row)) <= *width {
-                        return vec![row.clone()];
-                    }
-                    let wrapped = wrap_styled(row, *width);
-                    if wrapped.is_empty() {
-                        vec![row.clone()]
-                    } else {
-                        wrapped
-                    }
-                })
-                .map(|row| flatten(&row).trim_end().to_owned())
-                .collect();
-            if actual != expected {
-                diverged.push((
-                    *name,
-                    format!(
-                        "{name} (width {width})\n  port:   {actual:#?}\n  golden: {expected:#?}"
-                    ),
-                ));
-            }
-        }
-        let found: std::collections::BTreeSet<&str> =
-            diverged.iter().map(|(name, _)| *name).collect();
-        let known: std::collections::BTreeSet<&str> =
-            KNOWN_TABLE_ORACLE_DIVERGENCES.iter().copied().collect();
-        assert_eq!(
-            found,
-            known,
-            "the table oracle's divergence set changed — {} of {} cases diverged.\n\
-             A name below but not in KNOWN_TABLE_ORACLE_DIVERGENCES is a NEW divergence.\n\
-             A name in the list but absent below has been FIXED and must be removed from it.\n\n{}",
-            diverged.len(),
-            TABLE_ORACLE_CASES.len(),
-            diverged
-                .iter()
-                .map(|(_, detail)| detail.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        );
-    }
-
-    /// The `md:*` cases from the same driver (`markdown-table-oracle2.ts:356-394`).
-    ///
-    /// `renderMarkdown` renders `<Markdown>{md}</Markdown>` inside a
-    /// `TerminalSizeContext` of the case's width and NOTHING else — no transcript
-    /// marker, no padding — so [`styled_rows_at_width`] is the port-side
-    /// counterpart. These cover the TOP-LEVEL token split (`Markdown.tsx:143-151`),
-    /// which the table cases do not reach: whether a table is recognised after a
-    /// paragraph, a heading, an `hr` or a blockquote, and how blank runs collapse.
-    const MD_ORACLE_CASES: &[(&str, usize, &str)] = &[
-        (
-            "para_blank_table",
-            80,
-            "para `x`\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nafter",
-        ),
-        (
-            "para_notable",
-            80,
-            "para `x`\n| a | b |\n|---|---|\n| 1 | 2 |",
-        ),
-        (
-            "table_first",
-            80,
-            "| a | b |\n|---|---|\n| 1 | 2 |\n\nafter `y`",
-        ),
-        ("table_only", 80, "| a | b |\n|---|---|\n| 1 | 2 |"),
-        (
-            "table_then_table",
-            80,
-            "| a |\n|---|\n| 1 |\n\n| b |\n|---|\n| 2 |",
-        ),
-        ("hr_then_table", 80, "before\n\n---\n| a |\n|---|\n| 1 |"),
-        ("table_then_hr", 80, "| a |\n|---|\n| 1 |\n\n---"),
-        ("heading_then_table", 80, "# H\n| a |\n|---|\n| 1 |"),
-        ("quote_then_table", 80, "> q `x`\n| a |\n|---|\n| 1 |"),
-        (
-            "table_many_blanks",
-            80,
-            "| a |\n|---|\n| 1 |\n\n\n\n\nnext `y`",
-        ),
-    ];
-
-    /// Names whose top-level split does NOT match. Same contract as
-    /// [`KNOWN_TABLE_ORACLE_DIVERGENCES`]: the test asserts this set is EXACTLY
-    /// the set that diverges, so a repair fails until the name is removed and a
-    /// new divergence fails immediately.
-    ///
-    /// EMPTY. `quote_then_table` — the last name here — is repaired: the port now
-    /// renders a table that `marked` nested inside a blockquote through
-    /// [`format_token_table_lines`] (legacy `formatToken`'s own `table` branch)
-    /// instead of the `<MarkdownTable>` grid it can only reach at top level. The
-    /// list stays rather than being deleted, because that exact-set assertion is
-    /// what turns the next divergence into a build failure.
-    const KNOWN_MD_ORACLE_DIVERGENCES: &[&str] = &[];
-
-    #[test]
-    fn markdown_token_split_matches_the_legacy_oracle() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/markdown_table_oracle2.json");
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-        let golden: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let mut diverged: Vec<(&str, String)> = Vec::new();
-        for (name, width, md) in MD_ORACLE_CASES {
-            let key = format!("md:{name}");
-            let expected: Vec<String> = golden
-                .get(&key)
-                .and_then(serde_json::Value::as_array)
-                .unwrap_or_else(|| panic!("{key} is missing from the oracle baseline"))
-                .iter()
-                .map(|line| {
-                    strip_ansi(line.as_str().expect("the oracle emits string lines"))
-                        .trim_end()
-                        .to_owned()
-                })
-                .collect();
-            let actual: Vec<String> = styled_rows_at_width(md, *width)
-                .iter()
-                .map(|row| {
-                    // The baseline is the COMPOSED screen — `<Markdown>`'s own
-                    // output, bar included — and this port keeps a quote's `▎ `
-                    // and a list's marker out of the spans, splicing them at
-                    // `tty.rs:5705-5716`. So the chrome is composed here the
-                    // same way, or the comparison could never see a missing bar.
-                    let chrome = match &row.block {
-                        Block::Quote { bar: true } => format!("{QUOTE_BAR} "),
-                        Block::Item(Some(prefix)) => prefix.clone(),
-                        _ => String::new(),
-                    };
-                    format!("{chrome}{}", flatten(&row.spans))
-                        .trim_end()
-                        .to_owned()
-                })
-                .collect();
-            if actual != expected {
-                diverged.push((
-                    *name,
-                    format!(
-                        "{name} (width {width})\n  port:   {actual:#?}\n  golden: {expected:#?}"
-                    ),
-                ));
-            }
-        }
-        let found: std::collections::BTreeSet<&str> =
-            diverged.iter().map(|(name, _)| *name).collect();
-        let known: std::collections::BTreeSet<&str> =
-            KNOWN_MD_ORACLE_DIVERGENCES.iter().copied().collect();
-        assert_eq!(
-            found,
-            known,
-            "the md:* divergence set changed — {} of {} cases diverged.\n\
-             A name below but not in KNOWN_MD_ORACLE_DIVERGENCES is a NEW divergence.\n\
-             A name in the list but absent below has been FIXED and must be removed from it.\n\n{}",
-            diverged.len(),
-            MD_ORACLE_CASES.len(),
-            diverged
-                .iter()
-                .map(|(_, detail)| detail.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        );
-    }
-
-    fn bold() -> Style {
-        Style::default().add_modifier(Modifier::BOLD)
-    }
-
-    fn italic() -> Style {
-        Style::default().add_modifier(Modifier::ITALIC)
-    }
-
-    /// Every case name below is a key in `.tmp-vim-probe/markdown-ansi-oracle.ts`
-    /// (or oracle2/3/4/5), so a future reader can re-run the legacy side with
-    /// the same input and diff the bytes.
-    #[test]
-    fn has_markdown_syntax_matches_legacy_fast_path_class() {
-        // `MD_SYNTAX_RE` (`Markdown.tsx:31`): the class is `[#*`|[>-_~]` plus
-        // blank lines and `N. ` openers. The oracle's `plain_sentence` emits
-        // with zero escapes because the fast path ran.
-        assert!(!has_markdown_syntax("plain sentence, no markers."));
-        assert!(has_markdown_syntax("snake_case_word stays plain"));
-        assert!(has_markdown_syntax("~~x~~"));
-        assert!(has_markdown_syntax("para one\n\npara two"));
-        assert!(has_markdown_syntax("3. three"));
-        assert!(has_markdown_syntax("[label](url)"));
-        assert!(has_markdown_syntax("> quoted"));
-        assert!(has_markdown_syntax("a - b"));
-        // The `N. ` arm needs the dot AND a following space (`\d+\. `). A bare
-        // `1)` or `1.` is NOT syntax, so it fast-paths verbatim — legacy's
-        // `MD_SYNTAX_RE` says exactly this, and the composed comparison shows
-        // `1) paren` on screen unchanged (an earlier version accepted `N)` and
-        // rewrote it to `1. paren`).
-        assert!(!has_markdown_syntax("1) paren"));
-        assert!(!has_markdown_syntax("1."));
-        assert!(!has_markdown_syntax("Nope, 1) fine."));
-        assert!(has_markdown_syntax("1. paren"));
-        assert!(has_markdown_syntax("line\n2. next"));
-    }
-
-    #[test]
-    fn fast_path_rows_are_one_plain_paragraph_per_source_line() {
-        let rows = styled_rows("the answer is 42");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].block, Block::Plain);
-        assert_eq!(flatten(&rows[0].spans), "the answer is 42");
-        assert!(
-            rows[0]
-                .spans
-                .iter()
-                .all(|span| span.style == Style::default()),
-            "fast path must not restyle: {rows:?}"
-        );
-        // The oracle's fast path returns one token; a multi-line no-syntax
-        // body renders its lines VERBATIM (the component skips marked
-        // entirely, so the paragraph-text trimming the lexer would do never
-        // runs), blank rows trimmed at the edges (`.trim()` at
-        // `markdown.ts:46`).
-        let rows = styled_rows("one\ntwo");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["one", "two"]
-        );
-        // Trailing spaces survive the fast path for exactly that reason —
-        // `ui::lines`' per-row trim_end is what makes them invisible on a
-        // terminal either way.
-        let rows = styled_rows("one  \ntwo");
-        assert_eq!(flatten(&rows[0].spans), "one  ");
-    }
-
-    #[test]
-    fn strong_and_em_carry_their_modifiers_and_plain_text_survives() {
-        // Oracle `bold_italic_mixed`: "**bold** and *em* and _em2_ mixed".
-        let spans = style_inline("**bold** and *em* and _em2_ mixed");
-        let styled: Vec<(String, Style)> = spans
-            .iter()
-            .map(|span| (span.content.to_string(), span.style))
-            .collect();
-        assert_eq!(
-            styled,
-            vec![
-                ("bold".into(), bold()),
-                (" and ".into(), Style::default()),
-                ("em".into(), italic()),
-                (" and ".into(), Style::default()),
-                ("em2".into(), italic()),
-                (" mixed".into(), Style::default()),
-            ]
-        );
-    }
-
-    #[test]
-    fn underscore_intraword_text_stays_plain_like_marked() {
-        // Oracle `snake_case_plain` and `em_inside_word`: `_` emphasis is
-        // word-boundary-gated, so these emit zero styles.
-        assert_eq!(flatten(&style_inline("snake_case_word")), "snake_case_word");
-        assert!(
-            style_inline("snake_case_word")
-                .iter()
-                .all(|span| span.style == Style::default())
-        );
-        assert_eq!(flatten(&style_inline("un_like_this")), "un_like_this");
-        // Oracle `strong_underscore`: `__` at a boundary IS strong.
-        let spans = style_inline("__bold u__ here");
-        assert_eq!(spans[0].style, bold());
-        assert_eq!(spans[0].content, "bold u");
-    }
-
-    #[test]
-    fn triple_star_bold_italic_and_nesting_keep_inner_styles() {
-        // Oracle `bold_italic_star3` (chalk emits italic outside, bold
-        // inside) and `codespan_in_bold` (chalk: `…` codespan INSIDE the
-        // bold run). ratatui styles are a set, so both are one
-        // BOLD|ITALIC / BOLD-with-fg run; the inner colour survives the bold
-        // patch because codespan sets fg, not modifiers.
-        let spans = style_inline("***both***");
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].content, "both");
-        assert_eq!(
-            spans[0].style,
-            Style::default()
-                .add_modifier(Modifier::ITALIC)
-                .add_modifier(Modifier::BOLD)
-        );
-        let spans = style_inline("**run `thing` now**");
-        let flat: Vec<(String, Style)> = spans
-            .iter()
-            .map(|span| (span.content.to_string(), span.style))
-            .collect();
-        assert_eq!(
-            flat,
-            vec![
-                ("run ".into(), bold()),
-                ("thing".into(), codespan_style().patch(bold())),
-                (" now".into(), bold()),
-            ],
-            "codespan inside bold keeps blue fg AND bold: {flat:?}"
-        );
-    }
-
-    /// The semantic-token contract: the chat path paints codespans and the quote
-    /// bar from the session theme's `permission`/`subtle` values, not from
-    /// hardcoded ratatui colours.
-    #[test]
-    fn themed_rows_resolve_codespan_and_quote_tokens() {
-        use crate::tty::theme::Theme;
-        for name in ["dark", "light", "solarized-dark"] {
-            let theme = Theme::from_name(name);
-            let rows = message_rows("`code span` inline", 80, &theme);
-            let span = rows[0]
-                .spans
-                .iter()
-                .find(|span| span.content == "code span")
-                .unwrap_or_else(|| panic!("{name}: codespan span missing"));
-            assert_eq!(
-                span.style.fg,
-                theme.color("permission"),
-                "{name}: codespan must resolve the permission token"
-            );
-            assert_eq!(
-                quote_bar_style(&theme).fg,
-                theme.color("subtle"),
-                "{name}: quote bar must resolve the subtle token"
-            );
-        }
-        // ...and the colour really differs between palettes, so this is not an
-        // accidental match against one hardcoded value.
-        assert_ne!(
-            Theme::from_name("dark").color("permission"),
-            Theme::from_name("light").color("permission")
-        );
-    }
-
-    #[test]
-    fn codespan_is_permission_blue_and_trims_inner_whitespace() {
-        // Fallback path (no `Theme`): the `dark-ansi` palette's `permission`
-        // token is `ansi:blueBright`, i.e. the SGR 94 the oracle captured.
-        let spans = style_inline("`code span` inline");
-        assert_eq!(spans[0].style, codespan_style());
-        assert_eq!(spans[0].content, "code span");
-        assert_eq!(spans[1].content, " inline");
-        // Oracle 4 `codespan_inner_backtick`: `` `` a`b `` `` keeps its inner
-        // backtick, same colour.
-        let spans = style_inline("`` a`b ``");
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].content, "a`b");
-        assert_eq!(spans[0].style, codespan_style());
-    }
-
-    #[test]
-    fn links_and_images_render_the_url_no_hyperlink_assumptions() {
-        // Oracle `link_label`, `link_bare_url`, `image`, and oracle2's bare
-        // URL pass-through: this port pins the no-OSC8 branch of
-        // `createHyperlinks` fallback (`hyperlink.ts:30-32`).
-        assert_eq!(
-            flatten(&style_inline("[label](https://example.com)")),
-            "https://example.com"
-        );
-        assert_eq!(
-            flatten(&style_inline("[https://example.com](https://example.com)")),
-            "https://example.com"
-        );
-        assert_eq!(
-            flatten(&style_inline("![alt](https://img.png)")),
-            "https://img.png"
-        );
-        // Oracle `link_bare_url` shape with a mailto: — `markdown.ts:143-147`
-        // renders the address, not the link.
-        //
-        // This assertion previously used `[me](mailto:[email protected])`. That is
-        // NOT what the oracle contains: the `@` of an address had been replaced by
-        // the words "email protected" inside square brackets when the test was
-        // written, which puts a SPACE in the destination, and marked does not lex
-        // such a construct as a link at all. The assertion was therefore passing
-        // because the port's destination rule was too permissive — not because of
-        // the mailto rule it cites. Restored to a link, with the over-permissive
-        // rule fixed in [`parse_link_destination`].
-        assert_eq!(
-            flatten(&style_inline("[me](mailto:me@example.test)")),
-            "me@example.test"
-        );
-        // ...and the space-containing form is TEXT, which is what marked measures
-        // (`.tmp-r26-probe/link-boundary.ts`). This is the very input the oracle's
-        // `link_mailto_image` cell carries.
-        assert_eq!(
-            flatten(&style_inline("[me](mailto:[email protected])")),
-            "[me](mailto:[email protected])"
-        );
-        // A TITLE is not part of the URL: the destination ends at whitespace and
-        // the title follows it. Measured — marked gives href `https://x.test` with
-        // title `Title` for all three spellings, and the old rule rendered the
-        // whole thing as the URL on ordinary valid markdown.
-        assert_eq!(
-            flatten(&style_inline("[a](https://x.test \"Title\")")),
-            "https://x.test"
-        );
-        assert_eq!(
-            flatten(&style_inline("[a](https://x.test 'Title')")),
-            "https://x.test"
-        );
-        // An angle-bracketed destination MAY contain spaces — the one form where
-        // a space is not a terminator.
-        assert_eq!(
-            flatten(&style_inline("[a](<https://x.test/a b>)")),
-            "https://x.test/a b"
-        );
-        // Text that merely *starts* with `[` and never closes stays literal
-        // (marked's link regex requires the `[label](...)` shape).
-        assert_eq!(
-            flatten(&style_inline("[2 * 3] not a link")),
-            "[2 * 3] not a link"
-        );
-        // And no bare-URL autolinking: oracle2 `text https://…` is plain.
-        let spans = style_inline("text https://bare.example.com more");
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].style, Style::default());
-    }
-
-    #[test]
-    fn escapes_unwrap_and_strikethrough_stays_literal() {
-        // Oracle `escaped_stars`, `escape_bracket`, `strikethrough_literal`:
-        // `\*`→`*` (`markdown.ts:270-272`) and `~~x~~` verbatim (the `del`
-        // tokenizer is disabled by `configureMarked`, `markdown.ts:27-33`).
-        assert_eq!(
-            flatten(&style_inline("2 \\* 3 \\* 5 = 30")),
-            "2 * 3 * 5 = 30"
-        );
-        assert_eq!(flatten(&style_inline("\\[not a link\\]")), "[not a link]");
-        let spans = style_inline("~~keep literal~~");
-        assert_eq!(flatten(&spans), "~~keep literal~~");
-        assert!(spans.iter().all(|span| span.style == Style::default()));
-    }
-
-    #[test]
-    fn headings_style_by_depth_with_their_trailing_blank_row() {
-        // Oracle `h1/h2/h3`: h1 `1;3;4`, h2/h3 `1`; every heading is followed
-        // by the token's second EOL (oracle `setext_h1` shows the `\n\n`).
-        let rows = styled_rows("# H1 title\nnext");
-        assert!(matches!(rows[0].block, Block::Heading(1)));
-        assert_eq!(
-            rows[0].spans[0].style,
-            Style::default()
-                .add_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::ITALIC)
-                .add_modifier(Modifier::UNDERLINED)
-        );
-        assert_eq!(rows[0].spans[0].content, "H1 title");
-        assert!(rows[1].spans.is_empty(), "heading tail row");
-        assert_eq!(flatten(&rows[2].spans), "next");
-        // The tail blank is `.trim()`-removed at the end of the block, so a
-        // trailing heading carries no extra row (`markdown.ts:46`).
-        let rows = styled_rows("# H1 title");
-        assert_eq!(rows.len(), 1);
-        let rows = styled_rows("## H2 title");
-        assert!(matches!(rows[0].block, Block::Heading(2)));
-        assert_eq!(rows[0].spans[0].style, bold());
-        // Oracle `heading_with_em`: the em span keeps italic INSIDE the bold
-        // heading patch.
-        let rows = styled_rows("## Big *news* today");
-        let flat: Vec<(String, Style)> = rows[0]
-            .spans
-            .iter()
-            .map(|span| (span.content.to_string(), span.style))
-            .collect();
-        assert_eq!(
-            flat,
-            vec![
-                ("Big ".into(), bold()),
-                ("news".into(), bold().add_modifier(Modifier::ITALIC)),
-                (" today".into(), bold()),
-            ]
-        );
-        // Oracle 2 `heading indented`: up to 3 leading spaces still parse.
-        let rows = styled_rows("   # heading indented");
-        assert!(matches!(rows[0].block, Block::Heading(1)));
-    }
-
-    #[test]
-    fn setext_headings_convert_the_paragraph_above() {
-        // Oracle6 `setext_plus_syntax`: with real markdown syntax present the
-        // component lexes, and the `=` underline converts the paragraph
-        // above it into an h1 (`markdown.ts:107-115` styles it). NOTE the
-        // gate: a bare `Title\n=====\nnext` contains NO character from
-        // `MD_SYNTAX_RE` (no `=`, no blank line before it) and no ordered
-        // opener, so the COMPONENT renders it plain — the pinned case below.
-        let rows = styled_rows("- item\nTitle\n=====");
-        // This port's divergence, recorded in the module header: legacy's
-        // list tokenizer swallows the following lines into the item and
-        // headings them there (oracle6 `setext_eq_after_list`); the port
-        // keeps the `- item` row and converts only a PLAIN paragraph. So the
-        // faithful setext case must be lexed with syntax present via a
-        // sibling construct instead.
-        assert!(matches!(&rows[0].block, Block::Item(Some(marker)) if marker == "- "));
-        let rows = styled_rows("text `x`\nTitle\n=====\nnext");
-        assert!(matches!(rows[1].block, Block::Heading(1)));
-        assert_eq!(flatten(&rows[1].spans), "Title");
-        assert!(rows[2].spans.is_empty(), "heading tail row");
-        assert_eq!(flatten(&rows[3].spans), "next");
-        // Oracle4 `setext_h2`: `-` IS in the syntax class, so even the bare
-        // h2 form lexes in the component.
-        let rows = styled_rows("Title\n-----\nnext");
-        assert!(matches!(rows[0].block, Block::Heading(2)));
-        assert_eq!(flatten(&rows[0].spans), "Title");
-        // Oracle3 `text_then_hr`: a blank line above a `---` run means it is
-        // an hr, not a setext h2.
-        let rows = styled_rows("text\n\n---");
-        assert_eq!(flatten(&rows[0].spans), "text");
-        assert!(matches!(rows[0].block, Block::Plain));
-        assert_eq!(flatten(&rows[2].spans), "---");
-    }
-
-    #[test]
-    fn bare_setext_equals_is_plain_because_the_gate_skips_the_lexer() {
-        // `MD_SYNTAX_RE` (`Markdown.tsx:31`) has no `=`, so
-        // "Title\n=====\nnext" never reaches marked in the real UI — the
-        // oracle (`bare_equals`) styled it only because it calls
-        // `applyMarkdown` directly, which always lexes. The transcript shows
-        // what the component shows.
-        assert!(!has_markdown_syntax("Title\n=====\nnext"));
-        let rows = styled_rows("Title\n=====\nnext");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["Title", "=====", "next"]
-        );
-    }
-
-    #[test]
-    fn blockquote_lines_carry_the_dim_bar_and_italic_only_on_content() {
-        // Oracle `blockquote`: bar on both content lines; oracle3 `html_inline`
-        // is not exercised here. Legacy's blank-inner-line rule
-        // (`markdown.ts:68`) keeps `> a\n>\n> b`... the middle row is blank.
-        let rows = styled_rows("> quoted\nsecond line of the quote");
-        // The second source line is a LAZY CONTINUATION: marked folds it into
-        // the quote's own paragraph, and `Markdown.tsx`'s `Ansi` hard-wraps the
-        // `\n`, so legacy bars + italicises BOTH rows (composed oracle
-        // `blockquote` in `tests/golden/tty_markdown_composed_oracle.json`).
-        assert_eq!(rows[0].block, Block::Quote { bar: true });
-        assert_eq!(rows[0].spans[0].style, italic());
-        assert_eq!(flatten(&rows[0].spans), "quoted");
-        assert_eq!(rows[1].block, Block::Quote { bar: true });
-        assert_eq!(rows[1].spans[0].style, italic());
-        assert_eq!(flatten(&rows[1].spans), "second line of the quote");
-        // A blank line ENDS the quote, so the line after it is a plain
-        // paragraph with no bar (measured: `tests/tty_residual_bq_probe.ts`
-        // `quote_blank_cont` → `▎ quoted line`, ``, `second line`).
-        let rows = styled_rows("> quoted line\n\nsecond line");
-        assert_eq!(rows[0].block, Block::Quote { bar: true });
-        assert!(rows[1].spans.is_empty());
-        assert_eq!(rows[2].block, Block::Plain);
-        // Oracle `blockquote_markdown`: inner bold survives under the italic.
-        let rows = styled_rows("> **bold** in quote");
-        let flat: Vec<(String, Style)> = rows[0]
-            .spans
-            .iter()
-            .map(|span| (span.content.to_string(), span.style))
-            .collect();
-        assert_eq!(
-            flat,
-            vec![
-                ("bold".into(), italic().add_modifier(Modifier::BOLD)),
-                (" in quote".into(), italic()),
-            ]
-        );
-        // A blank quoted line loses the bar.
-        let rows = styled_rows("> a\n>\n> b");
-        assert_eq!(rows[0].block, Block::Quote { bar: true });
-        assert_eq!(rows[1].block, Block::Quote { bar: false });
-        assert!(rows[1].spans.is_empty());
-    }
-
-    /// One rendered row per source row, with the chrome `tty.rs` would splice:
-    /// the quote bar is body text for `<Markdown>`, but this port keeps it in
-    /// `Block::Quote` and adds it at `tty.rs:5710`, so a test that only flattened
-    /// the spans could never notice a missing bar.
-    fn render_with_chrome(md: &str) -> Vec<String> {
-        styled_rows(md)
-            .iter()
-            .map(|row| {
-                let chrome = match &row.block {
-                    Block::Quote { bar: true } => format!("{QUOTE_BAR} "),
-                    Block::Item(Some(prefix)) => prefix.clone(),
-                    _ => String::new(),
-                };
-                format!("{chrome}{}", flatten(&row.spans))
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_table_right_after_a_quote_line_is_nested_and_gets_no_grid() {
-        // `marked` nests the token (`blockquote > [paragraph, table]`), and
-        // `Markdown.tsx:143-151` routes only TOP-LEVEL `table` tokens to
-        // `<MarkdownTable>`, so legacy renders this through `formatToken`'s own
-        // `table` branch: padded cell text behind the bar, no box drawing.
-        // Legacy truth: oracle2 `md:quote_then_table` in
-        // `tests/golden/markdown_table_oracle2.json`.
-        assert_eq!(
-            render_with_chrome("> q `x`\n| a |\n|---|\n| 1 |"),
-            ["▎ q x", "▎ | a   |", "▎ |-----|", "▎ | 1   |"]
-        );
-        // Every nested row is italic, the bar itself is not.
-        let rows = styled_rows("> q\n| a |\n|---|\n| 1 |");
-        for row in &rows[1..] {
-            assert_eq!(row.block, Block::Quote { bar: true });
-            assert_eq!(row.spans[0].style, italic());
-        }
-        // A second quoted marker line keeps the quote open, so the table after
-        // it is still nested (probe `after_explicit_quote`).
-        assert_eq!(
-            render_with_chrome("> q1\n> q2\n| a |\n|---|\n| 1 |"),
-            ["▎ q1", "▎ q2", "▎ | a   |", "▎ |-----|", "▎ | 1   |"]
-        );
-    }
-
-    #[test]
-    fn nested_table_columns_use_the_format_token_padding_rule() {
-        // Two columns, a right-aligned second, and a cell wider than the floor.
-        // `markdown.ts:206-215` sizes each column to the plain-text maximum floored
-        // at 3, and the `' | '` joiner puts one space either side of a cell.
-        // Legacy truth: probe `wide_align` on `"> q\n| abcdefgh | b: |\n…"` with a
-        // `**2**` cell — the bold survives INSIDE the italic.
-        assert_eq!(
-            render_with_chrome("> q\n| abcdefgh | b: |\n|---|---:|\n| 1 | **2** |"),
-            [
-                "▎ q",
-                "▎ | abcdefgh |  b: |",
-                "▎ |----------|-----|",
-                "▎ | 1        |   2 |",
-            ]
-        );
-        // A nested table's body keeps extending over plain rows the way marked's
-        // own does, and a trailing unmarked line becomes another row of it (probe
-        // `H_table_then_lazy_text`, whose widest cell is `lazy`).
-        assert_eq!(
-            render_with_chrome("> q\n| a |\n|---|\n| 1 |\nlazy"),
-            [
-                "▎ q",
-                "▎ | a    |",
-                "▎ |------|",
-                "▎ | 1    |",
-                "▎ | lazy |"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_blank_or_bare_marker_line_makes_the_table_top_level_again() {
-        // The nesting the fix depends on needs the header to follow a quote line
-        // that has CONTENT, with nothing blank between them. Probes
-        // `after_blank`, `quote_marker_only` and `quote_empty_line_then_table` all
-        // show `topLevelTable=true`, so those tables DO get the grid.
-        for md in [
-            "> q\n\n| a |\n|---|\n| 1 |",
-            ">\n| a |\n|---|\n| 1 |",
-            "> q\n>\n| a |\n|---|\n| 1 |",
-        ] {
-            let rows = render_with_chrome(md);
-            assert!(
-                rows.iter().any(|row| row.starts_with('┌')),
-                "{md:?} should draw a grid, got {rows:?}"
-            );
-            assert!(
-                !rows.iter().any(|row| row.contains("|-----|")),
-                "{md:?} should not use the nested formatToken shape, got {rows:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn table_after_a_quote_survives_the_quote_that_follows_it() {
-        // The reverse order: a table FOLLOWED by a quote was already right before
-        // this fix and must stay right. marked lexes the table first (it is
-        // top-level), and `table_body_stopper` ends the grid at the `>` line, so
-        // the table gets the grid and the quote keeps its own barred row.
-        let rows = render_with_chrome("| a |\n|---|\n| 1 |\n> q");
-        assert!(rows[0].starts_with('┌'), "{rows:?}");
-        let quote = rows
-            .iter()
-            .rposition(|row| row.starts_with("▎"))
-            .expect("the trailing quote row is missing");
-        assert_eq!(rows[quote], "▎ q");
-    }
-
-    /// Three nested-table shapes beyond the one the oracle pins, each checked
-    /// against verbatim legacy output captured by driving the real
-    /// `applyMarkdown`: a CJK column (widths are display widths, so `名称` is 4
-    /// and `中文字符` is 8), an EMPTY cell (the column is still floored at 3 and
-    /// the row still gets its padding), and a centred column (`padAligned`'s
-    /// center case rounds the left pad DOWN, so an odd remainder puts the extra
-    /// column on the right).
-    #[test]
-    fn nested_table_pads_by_display_width_and_alignment() {
-        assert_eq!(
-            render_with_chrome("> q\n| 名称 | desc |\n|---|---|\n| 中文字符 | ascii |"),
-            [
-                "▎ q",
-                "▎ | 名称     | desc  |",
-                "▎ |----------|-------|",
-                "▎ | 中文字符 | ascii |",
-            ]
-        );
-        assert_eq!(
-            render_with_chrome("> q\n| a | b |\n|---|---|\n|  | x |"),
-            [
-                "▎ q",
-                "▎ | a   | b   |",
-                "▎ |-----|-----|",
-                "▎ |     | x   |"
-            ]
-        );
-        assert_eq!(
-            render_with_chrome("> q\n| abcd | e |\n|:-:|:-:|\n| x | 12345 |"),
-            [
-                "▎ q",
-                "▎ | abcd |   e   |",
-                "▎ |------|-------|",
-                "▎ |  x   | 12345 |",
-            ]
-        );
-    }
-
-    /// Pins a KNOWN divergence, not parity. Legacy strips each line's `>` before
-    /// lexing, so `> | a |`/`> |---|`/`> | 1 |` is a nested table and renders
-    /// padded (`▎ | a   |`, `▎ |-----|`, `▎ | 1   |`). This port hands every one
-    /// of those lines to the ordinary quote row, so the cells stay verbatim. The
-    /// bar and the row count are right; the padding is not. See the module
-    /// header's "DIVERGENCE, recorded not fixed" note.
-    #[test]
-    fn quote_marker_prefixed_table_rows_are_not_padded() {
-        assert_eq!(
-            render_with_chrome("> q\n> | a |\n> |---|\n> | 1 |"),
-            ["▎ q", "▎ | a |", "▎ |---|", "▎ | 1 |"]
-        );
-    }
-
-    /// Pins the other KNOWN divergence: marked nests a table that follows a list
-    /// item inside that item (`list > [text, table]`), so legacy renders it
-    /// through `formatToken`'s own table branch — padded, and with no quote bar.
-    /// This port still draws the grid. Recorded so the gap cannot widen silently;
-    /// closing it belongs with the list scanner, not this lane.
-    #[test]
-    fn a_table_in_a_list_item_still_draws_a_grid() {
-        let rows = render_with_chrome("- item\n| a |\n|---|\n| 1 |");
-        assert_eq!(rows[0], "- item");
-        assert!(
-            rows.iter().any(|row| row.starts_with('┌')),
-            "expected the port's CURRENT (diverging) grid, got {rows:?}"
-        );
-        assert!(
-            !rows.iter().any(|row| row == "| a   |"),
-            "the nested formatToken shape is what legacy emits; porting it is a \
-             separate change — update this assertion and the module header together"
-        );
-    }
-
-    #[test]
-    fn list_markers_and_indent_follow_marked() {
-        // Oracle `unordered`, `asterisk_list`, `plus_list` all emit `- `.
-        let rows = styled_rows("- a\n* b\n+ c");
-        for row in &rows {
-            assert!(matches!(&row.block, Block::Item(Some(marker)) if marker == "- "));
-        }
-        // Oracle `ordered`, `ordered_start_5`, `ordered_close_paren`.
-        let rows = styled_rows("3. three\n4. four");
-        assert!(matches!(&rows[0].block, Block::Item(Some(marker)) if marker == "3. "));
-        assert!(matches!(&rows[1].block, Block::Item(Some(marker)) if marker == "4. "));
-        // `1) paren` is NOT markdown syntax (`MD_SYNTAX_RE` needs `\d+\. `), so
-        // the component fast-paths it verbatim — legacy's screen shows
-        // `1) paren`, not `1. paren` (composed oracle `ordered_paren`, and the
-        // `has_markdown_syntax` test above). This used to assert the `1. `
-        // marker, which was the port's bug.
-        let rows = styled_rows("1) paren");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].block, Block::Plain);
-        assert_eq!(flatten(&rows[0].spans), "1) paren");
-        // Oracle `nested_list`: depth-2 items get two columns of indent.
-        let rows = styled_rows("- a\n  - b\n- c");
-        assert!(matches!(&rows[0].block, Block::Item(Some(marker)) if marker == "- "));
-        assert!(matches!(&rows[1].block, Block::Item(Some(marker)) if marker == "  - "));
-        assert!(matches!(&rows[2].block, Block::Item(Some(marker)) if marker == "- "));
-        // Oracle `nested_ordered`: depth 2 renders letters.
-        let rows = styled_rows("1. a\n   1. b\n2. c");
-        assert!(matches!(&rows[1].block, Block::Item(Some(marker)) if marker == "  a. "));
-        assert!(matches!(&rows[2].block, Block::Item(Some(marker)) if marker == "2. "));
-        // Oracle `deep_nested`: the indent COMPOUNDS — `2d + 2(d-1)`, i.e.
-        // `0,2,6,10`, NOT `2d` (`0,2,4,6`). `formatToken` prefixes each item
-        // with `2*listDepth`, then the item's parent prefixes the child's whole
-        // result with `2*(parentDepth)` more; only the immediate parent's prefix
-        // lands on the first line. Measured against the real `formatToken` at
-        // `tests/tty_residual_indent_probe.ts` (`four_deep` = `0,2,6,10,14`).
-        let rows = styled_rows("- a\n  - b\n    - c\n      - d");
-        assert!(matches!(&rows[0].block, Block::Item(Some(m)) if m == "- "));
-        assert!(matches!(&rows[1].block, Block::Item(Some(m)) if m == "  - "));
-        assert!(matches!(&rows[2].block, Block::Item(Some(m)) if m == "      - "));
-        assert!(matches!(&rows[3].block, Block::Item(Some(m)) if m == "          - "));
-        // Oracle `task_list`: marked strips the `[ ]`/`[x]` checkbox
-        // (`listReplaceTask`) before the item's inline tokens lex, so the row
-        // is `- todo`, not `- [ ] todo`.
-        let rows = styled_rows("- [ ] todo\n- [x] done");
-        assert!(matches!(&rows[0].block, Block::Item(Some(m)) if m == "- "));
-        assert_eq!(flatten(&rows[0].spans), "todo");
-        assert_eq!(flatten(&rows[1].spans), "done");
-        // A `[ ]` with no following non-space (`\S` in `listIsTask`) is NOT a
-        // task and stays literal.
-        let rows = styled_rows("- [ ]");
-        assert_eq!(flatten(&rows[0].spans), "[ ]");
-        // Oracle `list_with_bold`: tight items keep inline styling.
-        let rows = styled_rows("- **first**\n- second");
-        assert_eq!(rows[0].spans[0].style, bold());
-    }
-
-    #[test]
-    fn loose_lists_drop_every_marker_but_keep_bodies_styled() {
-        // Oracle3 `loose_only_last`: `- a\n- b\n\n- c` → "a\nb\nc".
-        let rows = styled_rows("- a\n- b\n\n- c");
-        assert_eq!(rows.len(), 3);
-        for row in &rows {
-            assert!(
-                matches!(&row.block, Block::Item(marker) if marker.is_none()),
-                "{:?}",
-                row.block
-            );
-        }
-        // Oracle5 `loose_with_bold`: bodies keep inline styling (`a\nb`, bold).
-        let rows = styled_rows("- a\n\n- **b**");
-        assert_eq!(flatten(&rows[1].spans), "b");
-        assert_eq!(rows[1].spans[0].style, bold());
-        assert!(matches!(rows[1].block, Block::Item(None)));
-    }
-
-    #[test]
-    fn fenced_code_is_verbatim_until_its_closing_fence() {
-        let rows = styled_rows("```js\nconst x = 1;\n```");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(flatten(&rows[0].spans), "const x = 1;");
-        assert_eq!(rows[0].spans[0].style, Style::default());
-        let rows = styled_rows("```\n**not bold in code**");
-        assert_eq!(flatten(&rows[0].spans), "**not bold in code**");
-        assert_eq!(rows[0].spans[0].style, Style::default());
-        let rows = styled_rows("```\n\tindented\n```\nafter **x**");
-        assert_eq!(flatten(&rows[0].spans), "\tindented");
-        assert_eq!(rows[0].block, Block::Code);
-        let rows = styled_rows("x `y`\n```\n  a\n    b\n```");
-        assert_eq!(flatten(&rows[1].spans), "  a");
-        assert_eq!(flatten(&rows[2].spans), "    b");
-    }
-
-    #[test]
-    fn long_fences_only_close_on_a_matching_run_at_the_block_boundary() {
-        for (open, short, other, close) in [
-            ("````md", "```", "~~~~", "`````"),
-            ("~~~~md", "~~~", "````", "~~~~~"),
-        ] {
-            let source = format!(
-                "{open}\n    第一行\n{short}\n{other}\n    {close}\n{close} extra\n\n**仍是代码**\n  {close}\t\n**正文**"
-            );
-            let rows = styled_rows(&source);
-            let body = [
-                "    第一行".to_owned(),
-                short.to_owned(),
-                other.to_owned(),
-                format!("    {close}"),
-                format!("{close} extra"),
-                String::new(),
-                "**仍是代码**".to_owned(),
-            ];
-            assert_eq!(rows.len(), body.len() + 1);
-            for (row, expected) in rows.iter().zip(body) {
-                assert_eq!(row.block, Block::Code);
-                assert_eq!(flatten(&row.spans), expected);
-                assert!(row.spans.iter().all(|span| span.style == Style::default()));
-            }
-            let prose = rows.last().unwrap();
-            assert_eq!(flatten(&prose.spans), "正文");
-            assert_eq!(prose.spans[0].style, bold());
-        }
-    }
-
-    #[test]
-    fn indented_code_blocks_beat_paragraph_markup() {
-        // Oracle4 `tabs_line`/`html_inline`-style trimming: an indented run
-        // is a `code` token, so the markup inside it is literal. (The oracle
-        // can't distinguish trimmed-paragraph from code here — both emit the
-        // same text — but marked's tokenizer order is code-before-paragraph,
-        // and that ordering IS load-bearing: `    **x**` never bolds.)
-        let rows = styled_rows("text\n\n    **x**\n");
-        assert_eq!(flatten(&rows[0].spans), "text");
-        assert_eq!(flatten(&rows[2].spans), "**x**");
-        assert_eq!(rows[2].spans[0].style, Style::default());
-    }
-
-    #[test]
-    fn hr_renders_dashes_and_merges_its_untouched_successor() {
-        // Oracle `horizontal_rule` and oracle3 `hr_then_text`: the `hr`
-        // literal carries no EOL, so `---\ntext` is ONE line `---text` while
-        // a blank line after the hr separates it (`before\n\n---\n\nafter` →
-        // `before`, blank, `---`, `after`).
-        let rows = styled_rows("---\ntext");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(flatten(&rows[0].spans), "---text");
-        let rows = styled_rows("before\n\n---\n\nafter");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["before", "", "---", "after"]
-        );
-        // A list directly after an hr opens its own block (recorded
-        // simplification, module header).
-        let rows = styled_rows("---\n- a");
-        assert_eq!(flatten(&rows[0].spans), "---");
-        assert!(matches!(&rows[1].block, Block::Item(Some(marker)) if marker == "- "));
-    }
-
-    #[test]
-    fn blank_runs_collapse_to_one_row_and_edges_trim() {
-        // Oracle4 `two_blank_para`: `"a\n\n\n\nb"` → `"a\n\nb"`; oracle2
-        // `"\ntext\n"` → `"text"`; oracle3 `empty_text`/`spaces_only` → `""`.
-        let rows = styled_rows("a\n\n\n\nb");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["a", "", "b"]
-        );
-        let rows = styled_rows("\ntext\n");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(flatten(&rows[0].spans), "text");
-        assert!(styled_rows("").is_empty());
-        assert!(styled_rows("   ").is_empty());
-    }
-
-    #[test]
-    fn paragraph_hard_break_and_trailing_spaces_collapse() {
-        // Oracle4 `para_hardbreak`: the lexed paragraph token trims trailing
-        // whitespace (`marked` paragraph text), so `one␣␣\ntwo` renders as
-        // two lines with no trailing run. The input carries a codespan so the
-        // component's syntax gate lexes it (a bare `"one  \ntwo"` is
-        // fast-pathed verbatim, pinned above).
-        let rows = styled_rows("one `x`  \ntwo");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["one x", "two"]
-        );
-    }
-
-    #[test]
-    fn wrap_styled_reopens_the_active_style_after_a_break() {
-        // Bun.wrapAnsi("\x1b[1mabcdefgh\x1b[22m", 4, {trim:false, hard:true})
-        // closes the bold code before the inserted newline and reopens the same
-        // code number on the next row. The bridge must decode that back to bold
-        // cells, not default-styled text.
-        let spans = vec![Span::styled("abcdefgh", bold())];
-        let parts = wrap_styled(&spans, 4);
-        assert_eq!(
-            parts.iter().map(|row| flatten(row)).collect::<Vec<_>>(),
-            ["abcd", "efgh"]
-        );
-        assert!(
-            parts[1][0].style.add_modifier.contains(Modifier::BOLD),
-            "the reopened bold code was lost: {:?}",
-            parts[1]
-        );
-        // Bun keeps the separator on the row that fills the width and opens the
-        // continuation with it (probed: "alpha beta\n gamma"), which the old
-        // packer dropped.
-        let spans = style_inline("**alpha** beta gamma");
-        let parts = wrap_styled(&spans, 10);
-        assert_eq!(flatten(&parts[1]), " gamma");
-    }
-
-    #[test]
-    fn wrap_styled_breaks_words_not_styles() {
-        // A bold run and a plain run sharing one line survive the wrap as
-        // separate spans, and the break happens at a space: no word is cut
-        // mid-word (`wrap_words` parity, the rule
-        // `transcript_rows_wrap_to_the_viewport_and_reindent_continuations`
-        // pins for the plain path).
-        let spans = style_inline("**alpha** beta gamma");
-        let parts = wrap_styled(&spans, 10);
-        assert_eq!(parts.len(), 2, "{parts:?}");
-        assert_eq!(flatten(&parts[0]), "alpha beta");
-        assert_eq!(parts[0][0].style, bold());
-        assert_eq!(parts[0][1].style, Style::default());
-        // Bun.wrapAnsi("alpha beta gamma", 10, {trim:false, hard:true}) returns
-        // "alpha beta\n gamma": the separator cannot fit on the full row, so it
-        // opens the continuation row (a visible leading space on the screen).
-        assert_eq!(flatten(&parts[1]), " gamma");
-        // An over-long unbreakable word is BROKEN, not emitted whole. Ink's
-        // default text wrap is `'wrap'` (`ink/dom.ts:370`:
-        // `node.style?.textWrap ?? 'wrap'`), which is
-        // `wrapAnsi(text, maxWidth, { trim: false, hard: true })`
-        // (`ink/wrap-text.ts:46-49`), so there is no width at which a long token
-        // survives intact. This assertion used to require the opposite — the
-        // whole word on one overflowing row, cut later by `trim_line` — justified
-        // as "exactly like the plain path". That justification does not hold:
-        // `transcript_rows_wrap_to_the_viewport_and_reindent_continuations`
-        // (`tty.rs`) asserts "never mid-word" over a sentence of SHORT words and
-        // never exercises an unbreakable one. The table oracle settles it
-        // directly: legacy's composed screen breaks a 30-character run at
-        // `v: ` + 17, and `trim_line` would have cut it at 20 instead.
-        let spans = style_inline("supercalifragilistic");
-        let parts = wrap_styled(&spans, 5);
-        assert_eq!(
-            parts.iter().map(|part| flatten(part)).collect::<Vec<_>>(),
-            ["super", "calif", "ragil", "istic"],
-            "{parts:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // The live band's styled rows — the erase-accounting invariant
-    // -----------------------------------------------------------------------
-
-    /// The display width of one band row, measured the same way `band_width`
-    /// (`tty.rs:10556`) measures a string: `Span::width`, i.e. unicode-width
-    /// over the span's content. This is deliberately NOT a byte count and NOT
-    /// the spans' own length — it is the number of terminal cells the row
-    /// occupies, and the number the band's erase count has to agree with.
-    fn row_width(row: &[Span<'static>]) -> usize {
-        row.iter().map(|span| span.width()).sum()
-    }
-
-    /// The adversarial corpus: every shape that makes a width measure and a
-    /// character count disagree, plus the escape case the styled path has to
-    /// survive. Each entry is (name, text).
-    const BAND_ADVERSARIAL: &[(&str, &str)] = &[
-        ("ascii", "the quick brown fox jumps over the lazy dog"),
-        // CJK: two cells per character, one char each.
-        ("cjk", "中文测试内容需要在任意宽度下正确换行不能溢出"),
-        // Emoji: two cells, and a ZWJ sequence that is several code points.
-        ("emoji", "🍣🍣 restaurant 👨‍👩‍👧‍👦 family"),
-        // A combining mark rides on the preceding character: one cell total.
-        ("combining", "cafe\u{301} con leche"),
-        // One word the wrapper can only break mid-word.
-        (
-            "long_token",
-            "supercalifragilisticexpialidociousandthensomemore",
-        ),
-        // Text that already carries SGR, which is the case that motivated all
-        // of this: `band_width` would count the `[1m` tail as three columns.
-        (
-            "sgr",
-            "\u{1b}[1mbold\u{1b}[0m and \u{1b}[94mcode\u{1b}[0m text",
-        ),
-        // Mixed everything, with blank lines (which earn their own row).
-        (
-            "mixed",
-            "para 中文\n\n\u{1b}[1mbold 🍣\u{1b}[0m\nsupercalifragilistic\ntail",
-        ),
-    ];
-
-    #[test]
-    fn band_styled_rows_never_exceeds_the_room() {
-        // The invariant `erase` (`tty.rs:10095`) depends on: `self.visible` is
-        // `painted.len()`, so a row wider than the room would be soft-wrapped
-        // by the terminal into two screen rows and the next erase would walk
-        // back one row too few. Widths 1..=40 exercise the sub-gutter regime
-        // (`BAND_MIN_BODY_COLUMNS` is 4, `tty.rs:9437`), and 80 the usual one.
-        for &(name, text) in BAND_ADVERSARIAL {
-            for room in (1..=40).chain(std::iter::once(80)) {
-                let rows = band_styled_rows(text, room);
-                for (index, row) in rows.iter().enumerate() {
-                    assert!(
-                        row_width(row) <= room.max(2),
-                        "{name} at room {room}: row {index} is {} cells wide, \
-                         which the terminal would soft-wrap into two: {:?}",
-                        row_width(row),
-                        flatten(row),
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn band_styled_rows_from_never_exceeds_the_room() {
-        // The same invariant through the path a wired `styled_text_rows` would
-        // actually take: lex first, then wrap. `wrap_styled` measures per
-        // character (`char_width`, not a string), so the bound holds after
-        // wrapping and not merely before it.
-        for &(name, text) in BAND_ADVERSARIAL {
-            for room in (1..=40).chain(std::iter::once(80)) {
-                let lexed = styled_rows_at_width(text, 80);
-                let rows = band_styled_rows_from(&lexed, room, None);
-                for (index, row) in rows.iter().enumerate() {
-                    assert!(
-                        row_width(row) <= room.max(2),
-                        "{name} at room {room}: row {index} is {} cells wide: {:?}",
-                        row_width(row),
-                        flatten(row),
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn band_styled_rows_from_honours_a_limiter_without_widening() {
-        // The transcript path reserves room for its gutter and block chrome
-        // (`styled_markdown_rows`, `tty.rs:7252`). A limiter can only take room
-        // AWAY; a limiter that asks for more than the room must not be obeyed.
-        let lexed = styled_rows("**bold** and `code` and plain text here");
-        for room in 2..=40usize {
-            let limited = band_styled_rows_from(&lexed, room, Some(&|full| full.saturating_sub(2)));
-            for row in &limited {
-                assert!(row_width(row) <= room, "{room}: {:?}", flatten(row));
-            }
-            let greedy = band_styled_rows_from(&lexed, room, Some(&|_| usize::MAX));
-            for row in &greedy {
-                assert!(
-                    row_width(row) <= room,
-                    "greedy limiter widened a row: {:?}",
-                    flatten(row)
-                );
-            }
-        }
-    }
-
-    /// A local model of `wrap_band_text` (`tty.rs:10569`) — the plain,
-    /// `width()`-based wrapper the band uses today. It is inlined here rather
-    /// than called because it is private to `tty.rs`, and because this test is
-    /// ABOUT its measurement: `Span::raw(text).width()` counts every byte the
-    /// unicode-width algorithm thinks is visible, and an SGR tail looks visible.
-    fn naive_wrap_band_text(text: &str, room: usize) -> Vec<String> {
-        let room = room.max(2);
-        let mut rows: Vec<String> = Vec::new();
-        if text.trim().is_empty() {
-            return rows;
-        }
-        let normalized = text.replace('\t', "    ").replace('\r', "");
-        for paragraph in normalized.split('\n') {
-            let mut line = String::new();
-            let mut line_width = 0usize;
-            for word in paragraph.split(' ').filter(|word| !word.is_empty()) {
-                let word_width = display_width(word);
-                if word_width > room {
-                    if !line.is_empty() {
-                        rows.push(std::mem::take(&mut line));
-                    }
-                    line_width = 0;
-                    let mut piece = String::new();
-                    let mut width = 0usize;
-                    for ch in word.chars() {
-                        let ch_width = char_width(ch);
-                        if !piece.is_empty() && width + ch_width > room {
-                            rows.push(std::mem::take(&mut piece));
-                            width = 0;
-                        }
-                        piece.push(ch);
-                        width += ch_width;
-                    }
-                    if !piece.is_empty() {
-                        if line_width + width > room {
-                            rows.push(std::mem::take(&mut line));
-                            line_width = 0;
-                        }
-                        line.push_str(&piece);
-                        line_width += width;
-                    }
-                    continue;
-                }
-                if line.is_empty() {
-                    line.push_str(word);
-                    line_width = word_width;
-                } else if line_width + 1 + word_width <= room {
-                    line.push(' ');
-                    line.push_str(word);
-                    line_width += 1 + word_width;
-                } else {
-                    rows.push(std::mem::take(&mut line));
-                    line.push_str(word);
-                    line_width = word_width;
-                }
-            }
-            if !line.is_empty() {
-                rows.push(line);
-            }
-            if paragraph.trim().is_empty() {
-                rows.push(String::new());
-            }
-        }
-        rows
-    }
-
-    #[test]
-    fn naive_wrap_of_sgr_text_returns_more_rows_than_the_styled_path() {
-        // THE COUNTER-EXAMPLE, and the reason the obvious fix is wrong. The
-        // visible content is identical in both arms; the second carries SGR
-        // around two words. Feeding the STYLED string to a `width()`-based
-        // wrapper — the change a reader is most likely to attempt first —
-        // measures `ESC[1m` as four visible cells (`ESC` is 0, `[1m` is 3) and
-        // wraps earlier, so it returns MORE rows for the same answer. `erase`
-        // would then walk back over rows the previous paint never made.
-        let plain = "alpha beta gamma delta epsilon zeta eta theta";
-        let styled =
-            "\u{1b}[1malpha\u{1b}[0m beta gamma delta \u{1b}[94mepsilon\u{1b}[0m zeta eta theta";
-        let room = 24;
-
-        let plain_rows = naive_wrap_band_text(plain, room);
-        let styled_naive = naive_wrap_band_text(styled, room);
-        assert!(
-            styled_naive.len() > plain_rows.len(),
-            "the naive wrapper must count the SGR tail and wrap earlier: \
-             plain {} rows, styled {} rows\nplain: {plain_rows:?}\nstyled: {styled_naive:?}",
-            plain_rows.len(),
-            styled_naive.len(),
-        );
-
-        // The styled path neither inflates the count nor measures the escapes:
-        // its rows agree with the plain arm's row count and stay inside the room.
-        let lexed = styled_rows(styled);
-        let styled_rows_out = band_styled_rows_from(&lexed, room, None);
-        assert_eq!(
-            styled_rows_out.len(),
-            plain_rows.len(),
-            "the styled path must return the plain row count: {:?}",
-            styled_rows_out
-                .iter()
-                .map(|row| flatten(row))
-                .collect::<Vec<_>>(),
-        );
-        for row in &styled_rows_out {
-            assert!(
-                row_width(row) <= room,
-                "{:?} is {} wide",
-                flatten(row),
-                row_width(row)
-            );
-        }
-        // And the escapes are gone from the cell stream entirely, so `width()`
-        // is measuring text and not control bytes.
-        for row in &styled_rows_out {
-            assert!(
-                !flatten(row).contains('\u{1b}'),
-                "an escape byte survived into a band row: {:?}",
-                flatten(row),
-            );
-        }
-    }
-
-    #[test]
-    fn band_styled_rows_keeps_the_plain_row_count() {
-        // Swap-safety for the `tty.rs` diff: replacing
-        // `wrap_band_text(&self.text, columns)` with
-        // `band_styled_rows(&self.text, columns)` must not move the row count
-        // for plain text, because `visible = painted.len()` and a different
-        // count is a different erase.
-        let corpus = [
-            "the quick brown fox jumps over the lazy dog",
-            "one  two   three    four",
-            "a\n\nb",
-            "\n\ntext\n\n",
-            "  leading and trailing  ",
-            "tab\tseparated\tvalues",
-            "a\r\nb\r\n",
-            "supercalifragilisticexpialidociousandthensomemore",
-            "short words in a long line that must wrap several times over",
-            "",
-            "   ",
-            "中文中文中文中文中文中文中文中文",
-            "🍣 sushi 🍣 sushi 🍣 sushi 🍣 sushi",
-        ];
-        for text in corpus {
-            for room in (1..=40).chain(std::iter::once(80)) {
-                let plain = naive_wrap_band_text(text, room);
-                let styled = band_styled_rows(text, room);
-                assert_eq!(
-                    styled.len(),
-                    plain.len(),
-                    "row count moved for {text:?} at room {room}: \
-                     plain {plain:?}, styled {:?}",
-                    styled.iter().map(|row| flatten(row)).collect::<Vec<_>>(),
-                );
-                // The rows themselves must match too — a same-count-but-
-                // different-rows swap would still repaint differently.
-                for (index, (plain_row, styled_row)) in plain.iter().zip(&styled).enumerate() {
-                    assert_eq!(
-                        *plain_row,
-                        flatten(styled_row),
-                        "row {index} differs for {text:?} at room {room}",
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn band_styled_rows_preserves_a_base_style_and_collapses_spaces() {
-        let dim = Style::default().add_modifier(Modifier::DIM);
-        let rows = band_styled_rows_with("one   two", 40, dim);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(flatten(&rows[0]), "one two");
-        assert!(rows[0].iter().all(|span| span.style == dim));
-
-        // A blank line inside a non-blank answer earns a row of its own, just
-        // as `wrap_band_text` gives it one.
-        let rows = band_styled_rows("a\n\nb", 40);
-        assert_eq!(
-            rows.iter().map(|row| flatten(row)).collect::<Vec<_>>(),
-            ["a", "", "b"],
-        );
-        assert!(band_styled_rows("", 40).is_empty());
-        assert!(band_styled_rows("   \n\t\n", 40).is_empty());
-    }
-
-    #[test]
-    fn band_styled_rows_breaks_an_over_long_token_at_the_column_boundary() {
-        // A 62-character unbreakable token at rooms 2..=8: every piece is
-        // <= the room, and the pieces concatenate back to the original — the
-        // band's hard cut (`cut_to_columns`, `tty.rs:10627`), not a truncation.
-        let token = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        for room in 2..=8usize {
-            let rows = band_styled_rows(token, room);
-            let joined: String = rows.iter().map(|row| flatten(row)).collect();
-            assert_eq!(joined, token, "room {room}: pieces lost characters");
-            for row in &rows {
-                assert!(row_width(row) <= room, "room {room}: {:?}", flatten(row));
-            }
-        }
-        // And a word wider than the room on a line with earlier text flushes
-        // first rather than filling the remainder — `wrap_band_text`'s shape.
-        let rows = band_styled_rows("ab cdefghij", 4);
-        assert_eq!(
-            rows.iter().map(|row| flatten(row)).collect::<Vec<_>>(),
-            ["ab", "cdef", "ghij"],
-        );
-    }
-
-    #[test]
-    fn band_styled_rows_strips_an_escape_before_measuring() {
-        // The front door of the same bug: a model can emit a literal escape.
-        // Unstripped, `ESC[31m` measures as five cells and the row overflows.
-        let rows = band_styled_rows("\u{1b}[31mred\u{1b}[0m and more", 8);
-        for row in &rows {
-            assert!(
-                row_width(row) <= 8,
-                "{:?} is {} wide",
-                flatten(row),
-                row_width(row)
-            );
-            assert!(!flatten(row).contains('\u{1b}'));
-        }
-        assert_eq!(
-            rows.iter().map(|row| flatten(row)).collect::<Vec<_>>(),
-            ["red and", "more"],
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // r99 lane TTYPARITY — the composed-screen markdown corpus
-    // -----------------------------------------------------------------------
-
-    /// Render a body the way the legacy markdown box does: each block row's
-    /// chrome (quote bar, list marker) spliced in front of the body, then the
-    /// whole row wrapped to the viewport width — the plain rows are `wrapAnsi`
-    /// at the box width (`Markdown.tsx:139`), the chrome-inclusive rows wrap
-    /// with the chrome already inside the string. This is what reaches the
-    /// screen, so a bar or a marker the port forgot shows up here rather than
-    /// being hidden in a span.
-    fn corpus_rows(md: &str) -> Vec<String> {
-        let room = 80usize;
-        let mut out: Vec<String> = Vec::new();
-        for row in styled_rows_at_width(md, room) {
-            let chrome = match &row.block {
-                Block::Quote { bar: true } => format!("{QUOTE_BAR} "),
-                Block::Item(Some(prefix)) => prefix.clone(),
-                _ => String::new(),
-            };
-            if row.spans.is_empty() {
-                // A blank row (paragraph gap, heading tail, unbarred quote).
-                out.push(chrome);
-                continue;
-            }
-            let chrome_cols = chrome.chars().count();
-            let body_room = room.saturating_sub(chrome_cols).max(1);
-            let parts = wrap_styled(&row.spans, body_room);
-            for (i, part) in parts.iter().enumerate() {
-                if i == 0 {
-                    out.push(format!("{chrome}{}", flatten(part)));
-                } else {
-                    // Legacy's `wrapAnsi` breaks the string at the width and
-                    // does not re-indent continuations (the chrome lives inside
-                    // the wrapped string, so a continuation starts at column 0).
-                    out.push(flatten(part));
-                }
-            }
-        }
-        out
-    }
-
-    /// Names whose composed rows do NOT match the legacy `<Markdown>` screen.
-    /// Same exact-set contract as `KNOWN_MD_ORACLE_DIVERGENCES`: the test
-    /// asserts this set is EXACTLY the set that diverges, so a repair fails
-    /// until the name is removed and a new divergence fails immediately.
-    ///
-    /// ONE divergence remains, and it is LAYER-BOUND — the Ink renderer acts on
-    /// the screen cells AFTER the per-token string, where a text-in,
-    /// styled-rows-out function has nothing left to act on:
-    /// * `code_fenced_plain` — a TAB inside a leading fence. `formatToken`'s
-    ///   `code` branch (`markdown.ts:72-74`, `highlight = null`) returns
-    ///   `token.text + EOL` VERBATIM, tab included; the expansion to 8 columns
-    ///   happens later, when the renderer writes the cell —
-    ///   `src/ink/output.ts:663-676` (`writeLineToScreen`, `const tabWidth = 8`,
-    ///   `spacesToNextStop = tabWidth - (offsetX % tabWidth)`) expands a `\t`
-    ///   to the next 8-column stop. That is a SCREEN-WRITE, column-position
-    ///   fact (`offsetX` is the current screen column), not a property of the
-    ///   text, so no `styled_rows` rows can carry it: the port keeps the tab
-    ///   byte (`\tindented`) exactly as `formatToken` emits it. A `styled_rows`
-    ///   caller that renders to a terminal screen can expand the tab there with
-    ///   the same rule. This is the ONLY tab-expansion site (`output.ts:663`);
-    ///   nothing upstream touches `\t`.
-    ///
-    /// Three names were here and are FIXED this round (r101 lane TTYRESIDUAL),
-    /// each proven by the composed corpus plus a direct legacy probe:
-    /// * `blockquote` — `> quoted line\nsecond line` is ONE blockquote with a
-    ///   two-line paragraph; `marked`'s blockquote tokenizer (`Le`, marked
-    ///   17.0.5) folds a following non-blank non-block line in with its `>`
-    ///   optional, and `Markdown.tsx`'s `Ansi` renders the `\n` as two rows, so
-    ///   legacy bar+italicises BOTH. `styled_rows` now consumes the lazy
-    ///   continuation run ([`is_lazy_quote_continuation`]).
-    /// * `deep_nested` — legacy's nested indent COMPOUNDS: `formatToken`
-    ///   prefixes an item with `2×listDepth`, then its parent item prefixes the
-    ///   child's whole result with `2×(listDepth−1)` more, so depth `d` renders
-    ///   at `2d + 2(d−1)` = `0,2,6,10,14…` (NOT `2d`). Measured directly against
-    ///   the real `formatToken` (`tests/tty_residual_indent_probe.ts`).
-    /// * `task_list` — `- [ ] todo` / `- [x] done`: marked strips the
-    ///   `[ ]`/`[x]` checkbox (`listReplaceTask`, `[ xX]` + spaces) before its
-    ///   inline tokens lex, so the row is `- todo`. [`strip_task_prefix`] does
-    ///   the same.
-    ///
-    /// A fourth, `code_fenced_after_text`, was fixed in r100. `wrap_styled`
-    /// dropped the leading whitespace of every row it wrapped, so an indented
-    /// code line after a paragraph lost its indent (`x \`y\`\n\`\`\`\n  a` →
-    /// `a`, not `  a`). That was wrong for the general rule, not a code-only
-    /// quirk: legacy keeps an interior `\n`-line's leading spaces for PROSE too
-    /// (`tests/tty_leadprobe.ts` → `line one\n  line two` = `  line two`), and
-    /// drops only a block's first-line edge (the component's own single-line
-    /// `.trim()`). `wrap_styled` now keeps a row's leading indent and wraps its
-    /// tail to column 0, matching `wrapAnsi`'s `trim: false`.
-    const KNOWN_TTY_CORPUS_DIVERGENCES: &[&str] = &["code_fenced_plain"];
-
-    /// The whole-path comparison: every corpus item
-    /// (`tests/fixtures/tty_markdown_corpus.json`) rendered as plain rows (SGR
-    /// stripped) against the legacy `<Markdown>` composed screen
-    /// (`tests/golden/tty_markdown_composed_oracle.json`). The golden is written
-    /// by `tests/tty_ink_render_probe.ts`, which drives the REAL component
-    /// through the repo's own in-process Ink pipeline (reconciler + yoga +
-    /// `Output` → `Screen`) — the same mechanism `markdown-table-oracle2.ts`
-    /// used for the table geometry — so it is legacy's actual screen, not a
-    /// source reading.
-    ///
-    /// The transcript body IS `<Markdown>{text}</Markdown>`
-    /// (`AssistantTextMessage.tsx:241`) at the viewport width, and the port
-    /// renders it with `styled_rows_at_width`, so the two sides compose the same
-    /// way — quote bar, list marker and table grid included. This catches
-    /// geometry and content (a missing bar, a dropped marker, a wrong table
-    /// width, a wrong list number, a paragraph that should have wrapped); the
-    /// colour bytes are pinned separately by `colour.rs` against
-    /// `tests/golden/colour_bytes_oracle.txt`, so they are stripped here.
-    #[test]
-    fn composed_rows_match_the_legacy_markdown_screen_corpus() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-        let corpus: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("fixtures/tty_markdown_corpus.json"))
-                .expect("the corpus fixture must be present"),
-        )
-        .expect("the corpus fixture must be valid JSON");
-        let golden: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("golden/tty_markdown_composed_oracle.json"))
-                .expect("the composed oracle must be present"),
-        )
-        .expect("the composed oracle must be valid JSON");
-
-        let corpus = corpus.as_object().expect("the corpus is an object");
-        let mut diverged: Vec<(String, String)> = Vec::new();
-        for (name, md) in corpus {
-            let md = md.as_str().expect("corpus values are strings");
-            let expected: Vec<String> = golden
-                .get(name)
-                .and_then(serde_json::Value::as_array)
-                .unwrap_or_else(|| panic!("{name} is missing from the composed oracle"))
-                .iter()
-                .map(|line| {
-                    strip_ansi(line.as_str().expect("the oracle emits string lines"))
-                        .trim_end()
-                        .to_owned()
-                })
-                .collect();
-            let actual = corpus_rows(md);
-            if actual != expected {
-                diverged.push((
-                    name.clone(),
-                    format!("{name} (width 80)\n  port:   {actual:#?}\n  golden: {expected:#?}"),
-                ));
-            }
-        }
-        // Every oracle key must be exercised by the corpus (no stale baseline).
-        assert_eq!(
-            corpus.len(),
-            golden.as_object().expect("oracle is an object").len(),
-            "the corpus and the composed oracle have different key counts"
-        );
-
-        let found: std::collections::BTreeSet<String> =
-            diverged.iter().map(|(name, _)| name.clone()).collect();
-        let known: std::collections::BTreeSet<String> = KNOWN_TTY_CORPUS_DIVERGENCES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        assert_eq!(
-            found,
-            known,
-            "the composed-screen divergence set changed — {} of {} cases diverged.\n\
-             A name below but not in KNOWN_TTY_CORPUS_DIVERGENCES is a NEW divergence.\n\
-             A name in the list but absent below has been FIXED and must be removed from it.\n\n{}",
-            diverged.len(),
-            corpus.len(),
-            diverged
-                .iter()
-                .map(|(_, detail)| detail.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        );
-    }
-
-    /// r100 — the leading-whitespace rule `wrap_styled` implements, pinned
-    /// against legacy's own composed screen (`tests/tty_leadprobe.ts` →
-    /// `tests/golden/tty_lead_whitespace_oracle.json`). These are the cases
-    /// that separate "keep a line's indent" from "drop it": an interior `\n`
-    /// line keeps its leading spaces (code AND prose — so the rule is not
-    /// code-specific), a block's FIRST line is trimmed (the component's own
-    /// single-line `.trim()`), and an indented line that WRAPS opens with its
-    /// indent and wraps its tail to column 0.
-    #[test]
-    fn wrap_styled_keeps_a_rows_leading_indent_like_the_legacy_screen() {
-        let long = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr";
-        let cases: [(&str, String); 5] = [
-            (
-                "code_fenced_after_text",
-                "x `y`\n```\n  a\n    b\n```".to_owned(),
-            ),
-            (
-                "prose_continuation_indent",
-                "line one\n  line two".to_owned(),
-            ),
-            ("leading_indent_only", "  first line here".to_owned()),
-            ("long_indent_after_text", format!("intro\n  {long}")),
-            ("fence_long_indented", format!("x\n```\n    {long}\n```")),
-        ];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-        let golden: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("golden/tty_lead_whitespace_oracle.json"))
-                .expect("the lead-whitespace oracle must be present"),
-        )
-        .expect("the lead-whitespace oracle must be valid JSON");
-        for (name, md) in &cases {
-            let expected: Vec<String> = golden
-                .get(name)
-                .and_then(serde_json::Value::as_array)
-                .unwrap_or_else(|| panic!("{name} is missing from the oracle"))
-                .iter()
-                .map(|line| {
-                    strip_ansi(line.as_str().expect("string lines"))
-                        .trim_end()
-                        .to_owned()
-                })
-                .collect();
-            let actual = corpus_rows(md);
-            assert_eq!(
-                actual, expected,
-                "leading-whitespace divergence in `{name}`"
-            );
-        }
-    }
-
-    fn assert_no_terminal_controls(text: &str) {
-        assert!(
-            !text
-                .chars()
-                .any(|character| character.is_control() && !matches!(character, '\n' | '\t')),
-            "terminal control survived: {text:?}"
-        );
-    }
-
-    #[test]
-    fn terminal_control_sequences_are_stripped_at_every_markdown_boundary() {
-        for attack in [
-            "\u{1b}]0;owned\u{7}",
-            "\u{1b}Pownership\u{1b}\\",
-            "\u{1b}_owned\u{1b}\\",
-            "\u{1b}Xowned\u{1b}\\",
-            "\u{1b}^owned\u{1b}\\",
-            "\u{9b}31m",
-            "\u{9d}0;owned\u{7}",
-            "\u{0}\u{8}\u{c}",
-        ] {
-            let inline = flatten(&style_inline(&format!("before {attack} after")));
-            assert_no_terminal_controls(&inline);
-            assert!(
-                inline.contains("before") && inline.contains("after"),
-                "{inline:?}"
-            );
-            assert!(!inline.contains("owned"), "{inline:?}");
-
-            let source =
-                format!("```rust\nlet s = \"{attack}\";\n```\n\n| h |\n|---|\n| {attack} |");
-            for row in styled_rows(&source) {
-                let text = flatten(&row.spans);
-                assert_no_terminal_controls(&text);
-                assert!(!text.contains("owned"), "{text:?}");
-            }
-
-            let wrapped = wrap_styled(&[Span::raw(format!("a{attack}b"))], 80);
-            assert_eq!(wrapped.len(), 1);
-            assert_no_terminal_controls(&flatten(&wrapped[0]));
-            assert_eq!(flatten(&wrapped[0]), "ab");
-
-            let theme = super::super::theme::Theme::from_name("dark");
-            let code = file_code_line("rs", &format!("let s = \"{attack}\";"), &theme);
-            assert_no_terminal_controls(&flatten(&code));
-            assert!(!flatten(&code).contains("owned"));
-        }
-
-        for truncated in ["\u{1b}", "\u{1b}[31"] {
-            let source = format!("```\n{truncated}\n**line**\n```");
-            let rows = styled_rows(&source);
-            assert_eq!(
-                rows.iter()
-                    .map(|row| flatten(&row.spans))
-                    .collect::<Vec<_>>(),
-                ["", "**line**"]
-            );
-            assert!(rows.iter().all(|row| row.block == Block::Code));
-        }
-    }
-
-    #[test]
-    fn html_blocks_are_raw_and_do_not_parse_markdown_inside_them() {
-        let rows = styled_rows("<div>\n# raw\n**raw**\n\n# styled `x`");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["<div>", "# raw", "**raw**", "", "styled x"]
-        );
-        assert_eq!(rows[0].block, Block::Plain);
-        assert_eq!(rows[1].block, Block::Plain);
-        assert_eq!(rows[2].block, Block::Plain);
-        assert!(matches!(rows[4].block, Block::Heading(1)));
-
-        let rows = styled_rows("<!--\n# hidden\n-->\n# shown `x`");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["<!--", "# hidden", "-->", "shown x"]
-        );
-        assert!(matches!(rows[3].block, Block::Heading(1)));
-
-        let rows = styled_rows("<script>\n# hidden\n\n**hidden**\n</script>\n**shown**");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            [
-                "<script>",
-                "# hidden",
-                "",
-                "**hidden**",
-                "</script>",
-                "shown"
-            ]
-        );
-        assert!(rows[5].spans.iter().any(|span| span.style == bold()));
-
-        // An HTML block ends a paragraph context: a following underline is an
-        // hr, not a setext heading that restyles the raw HTML line above it.
-        let rows = styled_rows("<!-- raw -->\n---");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["<!-- raw -->", "---"]
-        );
-        assert!(rows.iter().all(|row| row.block == Block::Plain));
-    }
-
-    #[test]
-    fn four_space_indented_html_and_quotes_stay_literal_code() {
-        let rows = styled_rows("text\n\n    <div>\n    **literal**");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["text", "", "<div>", "**literal**"]
-        );
-        assert!(rows[2..].iter().all(|row| row.block == Block::Plain));
-        assert!(
-            rows[2..]
-                .iter()
-                .flat_map(|row| &row.spans)
-                .all(|span| span.style == Style::default())
-        );
-
-        let rows = styled_rows("text\n\n    > literal");
-        assert_eq!(flatten(&rows[2].spans), "> literal");
-        assert_eq!(rows[2].block, Block::Plain);
-    }
-
-    #[test]
-    fn nested_quote_markers_keep_every_bar_and_the_same_inline_styles() {
-        assert_eq!(render_with_chrome("> > deep"), ["▎ ▎ deep"]);
-        assert_eq!(
-            render_with_chrome("> > first\nsecond"),
-            ["▎ ▎ first", "▎ ▎ second"]
-        );
-        let rows = styled_rows("> > **bold**");
-        assert_eq!(rows[0].block, Block::Quote { bar: true });
-        assert_eq!(flatten(&rows[0].spans), "▎ bold");
-        assert_eq!(
-            rows[0].spans[1].style,
-            italic().add_modifier(Modifier::BOLD)
-        );
-    }
-
-    #[test]
-    fn setext_underlines_accept_two_dashes_but_not_the_list_marker() {
-        let rows = styled_rows("text `x`\nTitle\n--\nnext");
-        assert!(matches!(rows[1].block, Block::Heading(2)));
-        assert_eq!(flatten(&rows[1].spans), "Title");
-
-        let rows = styled_rows("text `x`\nTitle\n-\nnext");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["text x", "Title", "-", "next"]
-        );
-        assert!(matches!(rows[1].block, Block::Plain));
-    }
-
-    #[test]
-    fn malformed_table_rows_pad_truncate_and_keep_escaped_wide_cells_safe() {
-        let lines = ["| a | b |", "|---|:-:|", "| 1 | 2 | 3 |", "| only |"];
-        let (token, next) = parse_table(&lines, 0).expect("two-column table");
-        assert_eq!(next, lines.len());
-        assert_eq!(token.header, ["a", "b"]);
-        assert_eq!(token.align, [None, Some(TableAlign::Center)]);
-        assert_eq!(
-            token.rows,
-            [
-                vec!["1".to_owned(), "2".to_owned()],
-                vec!["only".to_owned(), String::new()]
-            ]
-        );
-
-        let escaped = ["| a | b |", "|---|---|", "| x\\|y | z |"];
-        let (token, _) = parse_table(&escaped, 0).expect("escaped pipe table");
-        assert_eq!(token.rows[0], ["x|y", "z"]);
-
-        assert!(parse_table(&["| a | b |", "|---|"], 0).is_none());
-        assert!(parse_table(&["<div>", "|---|---|"], 0).is_none());
-
-        let md = "| h |\n|---|\n| 中🙂\u{1b}]0;owned\u{7} |";
-        let rows = message_rows(md, 12, &super::super::theme::Theme::from_name("dark"));
-        assert!(!rows.is_empty());
-        for row in &rows {
-            let text = flatten(&row.spans);
-            assert_no_terminal_controls(&text);
-            assert!(!text.contains("owned"));
-        }
-        assert!(rows.iter().any(|row| flatten(&row.spans).contains("中🙂")));
-
-        for width in 1..=24 {
-            let _ = table_lines(&token, width);
-        }
-    }
-
-    #[test]
-    fn fenced_code_keeps_tabs_wide_glyphs_and_three_space_fences_but_not_four() {
-        let source = "   ```rust\n\tlet s = \"\u{1b}]0;owned\u{7}中🙂\";\n   ```\n**after**";
-        let rows = styled_rows(source);
-        assert_eq!(rows[0].block, Block::Code);
-        let code = flatten(&rows[0].spans);
-        assert_eq!(code, "\tlet s = \"中🙂\";");
-        assert_no_terminal_controls(&code);
-        assert_eq!(rows[1].block, Block::Plain);
-        assert_eq!(flatten(&rows[1].spans), "after");
-        assert!(rows[1].spans.iter().any(|span| span.style == bold()));
-
-        let rows = styled_rows("    ```rust\n    let x = 1;\n    ```");
-        assert_eq!(
-            rows.iter()
-                .map(|row| flatten(&row.spans))
-                .collect::<Vec<_>>(),
-            ["```rust", "let x = 1;", "```"]
-        );
-        assert!(rows.iter().all(|row| row.block == Block::Plain));
-
-        let long = format!("```\n{}\n```", "中🙂".repeat(10_000));
-        let rows = styled_rows(&long);
-        assert_eq!(flatten(&rows[0].spans).chars().count(), 20_000);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

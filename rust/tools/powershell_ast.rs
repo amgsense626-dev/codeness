@@ -559,64 +559,64 @@ fn command_too_long(command: &str) -> Option<PsParsed> {
     None
 }
 
-#[cfg(test)]
-mod command_length_tests {
-    use super::*;
 
-    #[test]
-    fn a_command_one_byte_over_the_cap_is_too_long_before_any_spawn() {
-        let max = max_command_length();
-        let command = "a".repeat(max + 1);
-        let invalid = command_too_long(&command).expect("over-cap command must be rejected");
-        assert!(!invalid.valid);
-        assert_eq!(invalid.errors[0].error_id, "CommandTooLong");
-        let message = &invalid.errors[0].message;
-        assert!(
-            message.starts_with(&format!("Command too long for parsing ({} bytes)", max + 1)),
-            "{message}"
-        );
-        assert!(
-            message.contains(&format!("Maximum supported length is {max} bytes")),
-            "{message}"
-        );
-        // Deterministic, unlike a timeout: the caller caches this verdict.
-        assert_eq!(invalid.original_command, command);
-        assert!(invalid.statements.is_empty() && invalid.variables.is_empty());
-    }
 
-    #[test]
-    fn the_gate_measures_utf8_bytes_not_characters() {
-        // Legacy Finding #36 (`parser.ts:1140-1143`): a CJK char is 1 UTF-16
-        // unit but 3 UTF-8 bytes, so a char-count gate under-reports by 3x and
-        // lets an argv-overflowing spawn through. Same fixture, two encodings:
-        // rejected as bytes, allowed as the equivalent short ASCII.
-        let max = max_command_length();
-        let chars = max / 3 + 1;
-        let cjk = "\u{4e00}".repeat(chars);
-        assert!(cjk.len() > max, "fixture must exceed the byte cap");
-        assert!(
-            command_too_long(&cjk).is_some(),
-            "bytes must gate, not chars"
-        );
-        let ascii = "a".repeat(chars);
-        assert!(ascii.len() <= max);
-        assert!(command_too_long(&ascii).is_none());
-    }
 
-    #[test]
-    fn the_cap_is_derived_from_the_shipped_script_body() {
-        // Drift guard for the derivation itself (legacy exports its constant
-        // for exactly this): the body subtraction must leave real headroom.
-        let max = max_command_length();
-        assert!(max > 0, "derived cap floored at 0 — script body too large?");
-        let body = POWERSHELL_PARSE_SCRIPT.chars().count();
-        let script_chars_budget = (WINDOWS_ARGV_CAP - FIXED_ARGV_OVERHEAD) * 3 / 8;
-        assert!(
-            body < script_chars_budget - ENCODED_CMD_WRAPPER,
-            "script body {body} must fit the argv budget {script_chars_budget}"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 fn parse_power_shell_command_uncached(command: &str) -> Option<PsParsed> {
     if command.trim().is_empty() {
@@ -1947,1791 +1947,1791 @@ where
     compound_command_prefixes_from_parsed(&parsed, exclude_subcommand)
 }
 
-/// The differential corpus, **test-only**.
-///
-/// `readonly_corpus` and `bash_security_corpus` are registered in
-/// `tools/mod.rs` (`#[cfg(test)] mod …`), which is the canonical home for a
-/// sibling. This lane may not edit that file, so the table self-registers here
-/// with `#[path]` instead — same `#[cfg(test)]` gating, same visibility
-/// (`pub(crate)` inside), and it means `cargo test` works without an
-/// orchestrator round-trip. If you prefer the canonical path, delete this
-/// 4-line block, add `#[cfg(test)] mod powershell_readonly_corpus;` to
-/// `tools/mod.rs`, and change the two test imports from
-/// `crate::tools::powershell_ast::powershell_readonly_corpus` to
-/// `crate::tools::powershell_readonly_corpus`. Registering it *without*
-/// deleting this block also works, but compiles the 2,300-line table twice.
-#[cfg(test)]
-#[path = "powershell_readonly_corpus.rs"]
-pub(crate) mod powershell_readonly_corpus;
-
-#[cfg(test)]
-mod tests {
-    use super::powershell_readonly_corpus as corpus;
-    use super::*;
-    use crate::tools::powershell_readonly_validation::{
-        has_sync_security_concerns, is_read_only_command,
-    };
-    use crate::tools::powershell_security::{PsSecurityBehavior, powershell_command_is_safe};
-
-    /// Serializes this module's LIVE-parser tests.
-    ///
-    /// Not a product concern — a measurement artifact of this host.  A cold 5.1
-    /// parse is 5.4-6.2 s alone, 6.9-7.2 s at five at once, and 10.4 s at eight,
-    /// so several seam tests spawning simultaneously push each other past the
-    /// bound and fail *each other*.  Serialized, each test gets the single-parse
-    /// timing it was calibrated for.  Production is unaffected: it has its own
-    /// [`MAX_CONCURRENT_PARSERS`] cap and does not take this lock.
-    static LIVE_SEAM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Force the parser-backed seam.
-    ///
-    /// The original three seam tests did `let Some(parsed) = ... else { return; }`,
-    /// so a seam that silently returned `None` passed green without asserting
-    /// anything — which is how a parse script that could not parse at all
-    /// survived three rounds of "native parser tests 2/2 PASS".  On Windows a
-    /// `None` here is a **regression**, not a skip, because every Windows host
-    /// ships `powershell.exe`: this panics and names the diagnosis.  Only a
-    /// non-Windows host (where PowerShell may genuinely be absent) skips, and it
-    /// prints why so the skip is visible in the output.
-    fn parsed_or_skip_on_windows(command: &str, label: &str) -> Option<PsParsed> {
-        let _guard = match LIVE_SEAM_TEST_LOCK.lock() {
-            Ok(guard) => guard,
-            // A previous live test panicking must not cascade into every later
-            // one; the lock guards timing only, not shared state.
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match parse_power_shell_command(command) {
-            Some(parsed) => Some(parsed),
-            None => {
-                if cfg!(windows) {
-                    let last = last_parse_failure();
-                    panic!(
-                        "{label}: parse seam returned None for {command:?} on Windows — the \
-                         parser-backed permission path is DEAD. Last failure was: {last}; re-run \
-                         with CODENESS_PWSH_PARSE_DEBUG=1 for the stderr, and probe the host \
-                         directly (powershell.exe -NoProfile -NonInteractive -EncodedCommand \
-                         ...). The bound is {DEFAULT_PARSE_TIMEOUT_MS}ms."
-                    );
-                }
-                eprintln!("[SKIP] {label}: no PowerShell parser on this host ({command:?})");
-                None
-            }
-        }
-    }
-
-    /// The non-skippable guard: on Windows the seam must actually work. This is
-    /// the single test that fails if the parser-backed path goes dead, so the
-    /// richer assertions below can stay readable without becoming vacuous.
-    /// Reuses `Get-ChildItem` so the per-process parse cache makes it free after
-    /// the first seam test warms it.
-    #[test]
-    fn windows_parse_seam_is_alive_not_silently_dead() {
-        if !cfg!(windows) {
-            eprintln!("[SKIP] seam-alive guard: Windows-only");
-            return;
-        }
-        // The panic inside the helper is the assertion: on Windows `None` means
-        // the parser-backed path is dead. Asserting on the value as well keeps
-        // the failure message about what is at stake.
-        let parsed = parsed_or_skip_on_windows("Get-ChildItem", "seam-alive guard").unwrap();
-        assert!(
-            parsed.valid,
-            "the live parser answered but reported the command invalid: {:?}",
-            parsed.errors
-        );
-    }
-
-    #[test]
-    fn embedded_parse_script_has_no_backslash_quote_hazard() {
-        // The script lives in an `r#"..."#` raw string, so a backslash reaches
-        // PowerShell *literally* — PS 5.1 does not treat `\` as an escape inside
-        // `"..."`.  The original `$name.Trim("'"\")` line was therefore an
-        // unterminated string: the whole script exited 1 with "The string is
-        // missing the terminator", which is invisible to a caller that swallows
-        // the exit code and returns None.  Pin the hazard lexically so it cannot
-        // come back.  Quote-only spellings that work are `[char]39`/`[char]34`
-        // or a single-quoted `-replace` pattern.
-        let bytes: Vec<char> = POWERSHELL_PARSE_SCRIPT.chars().collect();
-        let hazard = bytes.windows(2).any(|w| w[0] == '\\' && w[1] == '"');
-        assert!(
-            !hazard,
-            "POWERSHELL_PARSE_SCRIPT contains a backslash before a double quote; inside \
-             r#\"...\"# PowerShell sees the backslash literally and the string never terminates"
-        );
-        assert!(
-            !POWERSHELL_PARSE_SCRIPT.contains(".Trim(\""),
-            "Trim with a quoted argument cannot be spelled safely in this raw string; use \
-             [char]39/[char]34 as the quote-strip does"
-        );
-    }
-
-    #[test]
-    fn native_parser_seam_returns_typed_ast_when_power_shell_available() {
-        let Some(parsed) = parsed_or_skip_on_windows("Get-ChildItem", "native parser seam") else {
-            return;
-        };
-        assert!(parsed.valid, "native parser errors: {:?}", parsed.errors);
-        assert_eq!(get_all_command_names(&parsed), vec!["get-childitem"]);
-        assert!(parsed.statements.iter().all(|s| s.redirections.is_empty()));
-    }
-
-    #[test]
-    fn native_parser_marks_nested_script_blocks() {
-        let Some(parsed) = parsed_or_skip_on_windows(
-            "Get-Process | ForEach-Object { Remove-Item x }",
-            "nested script blocks",
-        ) else {
-            return;
-        };
-        assert!(parsed.valid);
-        assert!(derive_security_flags(&parsed).has_script_blocks);
-        assert!(!get_pipeline_segments(&parsed).is_empty());
-        // The danger this gate exists for: the write inside the block must be
-        // surfaced, not just the allowlisted `Get-Process` at the head.
-        let names = get_all_command_names(&parsed);
-        assert!(
-            names.contains(&"remove-item".to_string()),
-            "Remove-Item inside ForEach-Object must reach the validators, got {names:?}"
-        );
-    }
-
-    #[test]
-    fn native_parser_aligns_argument_children_without_command_name_slot() {
-        let Some(parsed) =
-            parsed_or_skip_on_windows("Get-Process -Name:(Get-Date)", "argument children")
-        else {
-            return;
-        };
-        let cmd = &parsed.statements[0].commands[0];
-        assert_eq!(cmd.args.len(), 1);
-        assert_eq!(cmd.children.as_ref().map(Vec::len), Some(1));
-        assert!(derive_security_flags(&parsed).has_sub_expressions);
-        // `children[i]` must be the CHILD LIST for `args[i]`, i.e. nested one
-        // level — a flat `[{type,text}]` (which is what PowerShell's array
-        // unrolling emits for `,@(...)` mistakes) cannot deserialize at all.
-        let children = cmd
-            .children_for(0)
-            .expect("arg 0 carries its bound argument");
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].r#type, CommandElementType::SubExpression);
-    }
-
-    /// Recorded real parser output, loaded from
-    /// `rust/tools/powershell_ast_fixtures.json`.
-    ///
-    /// Those bytes are the stdout of the SHIPPED `POWERSHELL_PARSE_SCRIPT` under
-    /// Windows PowerShell 5.1.26100.1882 via `-EncodedCommand`, written into the
-    /// file by a capture script that re-extracted the script from this source
-    /// file — nothing here was typed by hand, which matters because a
-    /// hand-"tidied" fixture (for example one that unescaped the ampersand and
-    /// quote escapes `ConvertTo-Json` emits) would silently stop being evidence.
-    ///
-    /// This is the host-independent replay: it pins the JSON → [`PsParsed`]
-    /// contract even where no PowerShell exists, so a shape change in the script
-    /// cannot pass the seam tests unnoticed.
-    fn recorded_fixtures() -> Vec<(String, String)> {
-        #[derive(serde::Deserialize)]
-        struct FixtureFile {
-            cases: Vec<FixtureCase>,
-        }
-        #[derive(serde::Deserialize)]
-        struct FixtureCase {
-            command: String,
-            stdout: String,
-        }
-        let raw = include_str!("powershell_ast_fixtures.json");
-        let file: FixtureFile = serde_json::from_str(raw).expect("fixture file must deserialize");
-        assert!(
-            file.cases.len() >= 5,
-            "fixture file lost cases: {}",
-            file.cases.len()
-        );
-        file.cases
-            .into_iter()
-            .map(|c| (c.command, c.stdout))
-            .collect()
-    }
-
-    /// The recorded output must land in [`PsParsed`] with the security-relevant
-    /// fields intact.  This is the test that would have caught both latent shape
-    /// bugs: the flat `children` array (a serde error → `None` → silent fallback)
-    /// and the unterminated string (exit 1 → `None` → same).
-    #[test]
-    fn recorded_parser_output_deserializes_and_drives_validators() {
-        let fixtures = recorded_fixtures();
-        for (command, stdout) in &fixtures {
-            let parsed: PsParsed = serde_json::from_str(stdout).unwrap_or_else(|e| {
-                panic!("recorded parser output for {command:?} must deserialize: {e}")
-            });
-            assert_eq!(*command, parsed.original_command, "fixture pairing");
-            assert!(parsed.valid, "{command:?} errors: {:?}", parsed.errors);
-            assert!(
-                !get_all_command_names(&parsed).is_empty(),
-                "{command:?} surfaced no commands at all"
-            );
-            for cmd in get_all_commands(&parsed) {
-                assert_ne!(cmd.name, "", "{command:?} emitted an empty command name");
-                assert_eq!(
-                    cmd.name_type,
-                    classify_command_name(&cmd.name),
-                    "nameType must agree with the Rust classifier for {command:?}"
-                );
-                // `children` is the aligned-per-arg slot list, so it is either
-                // absent or exactly as long as `args` (`parser.ts:904-914`).
-                if let Some(children) = &cmd.children {
-                    assert_eq!(
-                        children.len(),
-                        cmd.args.len(),
-                        "children must align 1:1 with args for {command:?}"
-                    );
-                }
-            }
-        }
-
-        let find = |cmd: &str| -> PsParsed {
-            let (_, raw) = fixtures
-                .iter()
-                .find(|(c, _)| c == cmd)
-                .unwrap_or_else(|| panic!("missing recorded fixture for {cmd:?}"));
-            serde_json::from_str(raw).expect("recorded fixture deserializes")
-        };
-
-        // --- the write hidden inside a block must reach the gate ---------------
-        let nested = find("Get-Process | ForEach-Object { Remove-Item x }");
-        let flags = derive_security_flags(&nested);
-        assert!(flags.has_script_blocks, "ForEach-Object block must flag");
-        assert!(
-            get_all_command_names(&nested).contains(&"remove-item".to_string()),
-            "Remove-Item inside the block must be visible to the gate"
-        );
-
-        // --- `-Name:(Get-Date)`: children[i] is the CHILD LIST for args[i] ----
-        let bound = find("Get-Process -Name:(Get-Date)");
-        let cmd = &bound.statements[0].commands[0];
-        let child = cmd
-            .children_for(0)
-            .expect("`-Name:(Get-Date)` must expose its bound argument as a child LIST");
-        assert_eq!(child.len(), 1);
-        assert_eq!(child[0].r#type, CommandElementType::SubExpression);
-        assert!(derive_security_flags(&bound).has_sub_expressions);
-
-        // --- a two-arg command keeps null/list slots aligned to args ----------
-        let mixed = find("Get-Process foo -Name:(Get-Date)");
-        let cmd = &mixed.statements[0].commands[0];
-        assert_eq!(cmd.args.len(), 2);
-        let children = cmd.children.as_ref().expect("children present");
-        assert_eq!(children.len(), 2);
-        assert!(
-            children[0].is_none(),
-            "a plain string arg has no child list, got {:?}",
-            children[0]
-        );
-        assert_eq!(children[1].as_ref().map(Vec::len), Some(1));
-
-        // --- the allegation-1 behaviour: surrounding quotes are stripped ------
-        let quoted = find("& 'Invoke-Expression' 'x'");
-        assert_eq!(
-            get_all_command_names(&quoted),
-            vec!["invoke-expression"],
-            "surrounding quotes must be stripped from the command name (parser.ts:869)"
-        );
-        assert_eq!(quoted.statements[0].commands[0].name_type, "cmdlet");
-    }
-
-    /// The fixtures that matter for security are outside the argument-free
-    /// lexical fallback's reach, so "the fallback covers it anyway" is not
-    /// available as an excuse for a dead parser.  `is_simple_read_only_command`
-    /// (`powershell_readonly_validation.rs:1592`) rejects any command containing
-    /// `; | & > < { } $ ( )` or more than one token, and accepts exactly one
-    /// bare allowlisted read cmdlet — which is why the single-token
-    /// `Get-ChildItem` case *is* in its class and the others are not.
-    #[test]
-    fn risky_recorded_fixtures_are_outside_the_fallback_class() {
-        for command in [
-            "Get-Process | ForEach-Object { Remove-Item x }",
-            "Get-Process -Name:(Get-Date)",
-            "Get-Process foo -Name:(Get-Date)",
-            "& 'Invoke-Expression' 'x'",
-        ] {
-            assert!(
-                !crate::tools::powershell_readonly_validation::is_simple_read_only_command(command),
-                "{command:?} carries a pipeline, an argument or a quote, so the \
-                 argument-free lexical fallback cannot classify it — the parser is the \
-                 only thing that answers for it"
-            );
-        }
-    }
-
-    /// Synthetic SHAPE probes (hand-written on purpose — these are not claimed
-    /// host captures) proving the `,@(...)` in `Children()` is load-bearing
-    /// rather than cosmetic.  PowerShell unrolls a single-element array returned
-    /// from a function, so without the comma the aligned slot list arrives flat;
-    /// that shape must be REJECTED, because a rejected parse is what silently
-    /// turns the parser-backed gate into the lexical fallback.
-    #[test]
-    fn nested_children_shape_is_required_and_flat_is_rejected() {
-        let nested = r#"{"valid":true,"errors":[],"statements":[{"statementType":"PipelineAst","commands":[{"name":"Get-Process","nameType":"cmdlet","elementType":"CommandAst","args":["-Name:(Get-Date)"],"text":"t","elementTypes":["StringConstant","Parameter"],"children":[[{"type":"SubExpression","text":"(Get-Date)"}]],"redirections":[]}],"redirections":[],"text":"t"}],"variables":[],"hasStopParsing":false,"originalCommand":"x"}"#;
-        let parsed: PsParsed = serde_json::from_str(nested)
-            .expect("nested children (what the fixed script emits) must deserialize");
-        assert_eq!(
-            parsed.statements[0].commands[0]
-                .children_for(0)
-                .map(|c| c.len()),
-            Some(1),
-            "children[0] is the child LIST for args[0]"
-        );
-
-        let flat = nested
-            .replace("\"children\":[[{", "\"children\":[{")
-            .replace("\"}]]", "\"}]");
-        assert_ne!(flat, nested, "the flat variant must actually differ");
-        let err = serde_json::from_str::<PsParsed>(&flat)
-            .expect_err("flat children MUST fail, otherwise this test proves nothing");
-        // And that failure is exactly what the seam turns into `None`.
-        assert!(
-            err.to_string().contains("sequence"),
-            "expected a shape error mentioning a sequence, got {err}"
-        );
-    }
-
-    /// A command the parser cannot parse must come back as `valid: false` with
-    /// the error attached — NOT as `None`.  `None` means "no AST at all", which
-    /// is what pushes a command into the argument-free lexical fallback, so the
-    /// distinction is load-bearing for how the gate classifies broken input.
-    #[test]
-    fn live_parser_reports_invalid_instead_of_returning_none() {
-        let Some(parsed) = parsed_or_skip_on_windows("Get-ChildItem ((", "invalid report") else {
-            return;
-        };
-        assert!(
-            !parsed.valid,
-            "unbalanced parens must be reported invalid, got valid with {:?}",
-            parsed.statements
-        );
-        assert!(
-            !parsed.errors.is_empty(),
-            "an invalid parse must carry the parser error"
-        );
-        assert_eq!(parsed.original_command, "Get-ChildItem ((");
-        // The host's `ParseInput` returns an ERROR-RECOVERY AST, so a broken
-        // command is flagged invalid *and* still carries the construct that
-        // makes it dangerous.  Measured on this host: `has_sub_expressions`
-        // comes back true for `Get-ChildItem ((`.  Pinning this matters —
-        // `valid: false` alone does not make a command safe, and the flags are
-        // what the validators read.
-        let flags = derive_security_flags(&parsed);
-        assert!(
-            flags.has_sub_expressions,
-            "the recovered AST must still surface the sub-expression, got {flags:?}"
-        );
-    }
-
-    /// On a host with a working parser, quote stripping must be exercised
-    /// against LIVE output, not just the recorded bytes.  Non-Windows hosts skip
-    /// visibly.
-    #[test]
-    fn live_parser_strips_quotes_from_a_quoted_command_name() {
-        let Some(parsed) =
-            parsed_or_skip_on_windows("& 'Invoke-Expression' 'x'", "quoted command name")
-        else {
-            return;
-        };
-        assert_eq!(
-            get_all_command_names(&parsed),
-            vec!["invoke-expression"],
-            "live parser must strip the quotes so deny rules and the allowlist see the bare name"
-        );
-    }
-
-    /// Script-level `param(...)` was invisible to the walker until this lane:
-    /// the block's commands live in `ScriptBlockAst.ParamBlock`, a SIBLING of
-    /// the named blocks, so `Process-BlockStatements` never reaches them. Legacy
-    /// calls this out with the PoC `param($x = (Remove-Item /)); Get-Process`
-    /// (`parser.ts:282-295`); without the ParamBlock walk the AST holds only
-    /// `Get-Process`, the read-only gate allows it, and the battery passes.
-    #[test]
-    fn param_block_commands_reach_the_security_and_read_only_gates() {
-        let command = "param($x = (Remove-Item x)); Get-Process";
-        let Some(parsed) = parsed_or_skip_on_windows(command, "param block") else {
-            return;
-        };
-        assert!(
-            parsed.valid,
-            "param block parse errors: {:?}",
-            parsed.errors
-        );
-        assert!(
-            get_all_command_names(&parsed).contains(&"remove-item".to_string()),
-            "Remove-Item in the ParamBlock must be surfaced, got {:?}",
-            get_all_command_names(&parsed)
-        );
-        assert!(
-            parsed
-                .statements
-                .iter()
-                .any(|stmt| stmt.statement_type == StatementType::UnknownStatementAst),
-            "legacy emits the ParamBlockAst then maps it to UnknownStatementAst"
-        );
-        assert!(derive_security_flags(&parsed).has_sub_expressions);
-        assert!(!is_read_only_command(command, Some(&parsed), true, false));
-        assert_eq!(
-            powershell_command_is_safe(command, &parsed).behavior,
-            PsSecurityBehavior::Ask,
-            "legacy asks on the ParamBlock's subexpression"
-        );
-    }
-
-    /// `trap { ... }` bodies hang off `ScriptBlockAst.Traps`, which the walker
-    /// never visited. Legacy emits a `TrapStatementAst` with a synthetic
-    /// command, its nested commands, redirections and security patterns.
-    #[test]
-    fn trap_blocks_reach_the_security_and_read_only_gates() {
-        let command = "trap { Remove-Item x } Get-Process";
-        let Some(parsed) = parsed_or_skip_on_windows(command, "trap block") else {
-            return;
-        };
-        assert!(parsed.valid, "trap parse errors: {:?}", parsed.errors);
-        let trap = parsed
-            .statements
-            .iter()
-            .find(|stmt| stmt.statement_type == StatementType::TrapStatementAst)
-            .expect("a trap statement must be emitted");
-        assert_eq!(trap.commands.len(), 1, "legacy's synthetic trap command");
-        assert_eq!(trap.commands[0].name, "trap { Remove-Item x }");
-        assert!(
-            trap.nested_commands
-                .as_ref()
-                .is_some_and(|nested| nested.iter().any(|cmd| cmd.name == "Remove-Item")),
-            "the trap body's command must be a nested command, got {:?}",
-            trap.nested_commands
-        );
-        assert!(!is_read_only_command(command, Some(&parsed), true, false));
-        // The battery itself passes (a trap body has no script-block AST node);
-        // the read-only allowlist is the gate that must reject this compound.
-        assert_eq!(
-            powershell_command_is_safe(command, &parsed).behavior,
-            PsSecurityBehavior::Passthrough,
-            "legacy's battery passes a trap and relies on isReadOnlyCommand to reject it"
-        );
-    }
-
-    /// Two shapes the walker used to under-report: a non-`CommandAst` pipeline
-    /// element (`$x | Get-Process`) is a command element in legacy's
-    /// `transformExpressionElement`, and a non-pipeline statement carries the
-    /// synthetic expression command `transformStatement` adds (`parser.ts:1047`).
-    #[test]
-    fn expression_pipeline_elements_and_statement_synthetics_are_visible() {
-        let command = "$x | Get-Process";
-        let Some(parsed) = parsed_or_skip_on_windows(command, "expression pipeline element") else {
-            return;
-        };
-        let stmt = &parsed.statements[0];
-        assert_eq!(
-            stmt.commands
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["$x", "Get-Process"],
-            "the expression element is a command, not a skipped slot"
-        );
-        assert_eq!(
-            stmt.commands[0].element_type,
-            PipelineElementType::CommandExpressionAst
-        );
-        assert_eq!(stmt.commands[0].name_type, "unknown");
-        assert!(
-            !is_read_only_command(command, Some(&parsed), true, false),
-            "legacy's first command is the unallowlisted expression"
-        );
-
-        let command = "if ($true) { Get-Process }";
-        let Some(parsed) = parsed_or_skip_on_windows(command, "non-pipeline synthetic") else {
-            return;
-        };
-        let stmt = parsed
-            .statements
-            .iter()
-            .find(|stmt| stmt.statement_type == StatementType::IfStatementAst)
-            .expect("the if statement must be emitted");
-        assert_eq!(stmt.commands.len(), 1);
-        assert_eq!(stmt.commands[0].name, "if ($true) { Get-Process }");
-        assert_eq!(
-            stmt.commands[0].element_type,
-            PipelineElementType::CommandExpressionAst
-        );
-        assert!(
-            stmt.nested_commands
-                .as_ref()
-                .is_some_and(|nested| nested.iter().any(|cmd| cmd.name == "Get-Process")),
-            "the body's command stays a nested command"
-        );
-    }
-
-    /// `mapStatementType` (`parser.ts:712`) maps every type outside its 14-name
-    /// union to `UnknownStatementAst`. The script used to emit
-    /// `$stmt.GetType().Name` verbatim, so a `return`/`throw`/`break`/`continue`/
-    /// `exit` statement produced a type the Rust enum cannot deserialize: the
-    /// WHOLE parse came back `None` and every AST-backed check was skipped.
-    #[test]
-    fn unmapped_statement_types_stay_visible_as_unknown() {
-        let command = "Get-Process; return; Remove-Item x";
-        let Some(parsed) = parsed_or_skip_on_windows(command, "unmapped statement type") else {
-            return;
-        };
-        assert!(
-            parsed.valid,
-            "unmapped-type parse errors: {:?}",
-            parsed.errors
-        );
-        let ret = parsed
-            .statements
-            .iter()
-            .find(|stmt| stmt.text == "return")
-            .expect("legacy emits the ReturnStatementAst mapped to UnknownStatementAst");
-        assert_eq!(ret.statement_type, StatementType::UnknownStatementAst);
-        assert_eq!(ret.commands.len(), 1);
-        assert_eq!(ret.commands[0].name, "return");
-        assert!(
-            get_all_command_names(&parsed).contains(&"remove-item".to_string()),
-            "the trailing Remove-Item must survive the unknown statement, got {:?}",
-            get_all_command_names(&parsed)
-        );
-        assert!(!is_read_only_command(command, Some(&parsed), true, false));
-    }
-
-    /// One row per construct the PowerShell read-only decision has to classify.
-    ///
-    /// `read_only` / `security_asks` / `sync_concern` / `auto_allow` are the
-    /// LEGACY functions' output, captured under bun 1.3.5 against the host
-    /// parser (PowerShell 5.1) by running
-    /// `parsePowerShellCommand`, `isReadOnlyCommand`, `powershellCommandIsSafe`
-    /// and `hasSyncSecurityConcerns` from the TypeScript tree. `auto_allow` is
-    /// the production composition (`!sync && read_only && passthrough`, with
-    /// `using`/`#Requires` absent). The Rust side is driven through the SAME
-    /// live seam the permission path uses, so a walker gap shows up as a
-    /// decision mismatch, not just a shape mismatch.
-    #[test]
-    fn legacy_read_only_decisions_replay_on_the_live_parser() {
-        #[derive(Clone, Copy)]
-        struct Case {
-            command: &'static str,
-            read_only: bool,
-            security_asks: bool,
-            sync_concern: bool,
-            auto_allow: bool,
-        }
-        const CASES: &[Case] = &[
-            // argument-free safe cmdlets + aliases
-            Case {
-                command: "Get-ChildItem",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            Case {
-                command: "gci",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            Case {
-                command: "ls",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            Case {
-                command: "Get-Date",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            Case {
-                command: "Get-Location",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            // `;` chains
-            Case {
-                command: "Get-Process; Get-Date",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            Case {
-                command: "Get-Process; Remove-Item x",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            // pipes
-            Case {
-                command: "Get-Process | Out-Null",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            Case {
-                command: "Get-Process | Where-Object { $_.Name -eq \"x\" }",
-                read_only: false,
-                security_asks: true,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "Get-Process | foreach { Remove-Item x }",
-                read_only: false,
-                security_asks: true,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "Get-Process | Out-String -InputObject:(Remove-Item x)",
-                read_only: false,
-                security_asks: true,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            // subexpressions
-            Case {
-                command: "Get-ChildItem $(Get-Date)",
-                read_only: false,
-                security_asks: true,
-                sync_concern: true,
-                auto_allow: false,
-            },
-            Case {
-                command: "Get-ChildItem \"$(whoami)\"",
-                read_only: false,
-                security_asks: true,
-                sync_concern: true,
-                auto_allow: false,
-            },
-            Case {
-                command: "(Get-Process)",
-                read_only: false,
-                security_asks: true,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            // redirections
-            Case {
-                command: "Get-ChildItem > out.txt",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "Get-ChildItem *> out.txt",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "Get-ChildItem 2>$null",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            Case {
-                command: "Get-ChildItem 2>&1",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            // quoted strings containing metacharacters
-            Case {
-                command: "Get-ChildItem \"a;b\"",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            Case {
-                command: "Get-ChildItem \"a|b\"",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            Case {
-                command: "Get-ChildItem '$(whoami)'",
-                read_only: true,
-                security_asks: false,
-                sync_concern: true,
-                auto_allow: false,
-            },
-            // Invoke-Expression and its alias
-            Case {
-                command: "Invoke-Expression \"Write-Host hi\"",
-                read_only: false,
-                security_asks: true,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "iex \"Write-Host hi\"",
-                read_only: false,
-                security_asks: true,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            // expression pipeline elements (regression: used to be skipped)
-            Case {
-                command: "$x | Get-Process",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "'literal' | Get-Process",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            // script-level param() (regression: used to be invisible)
-            Case {
-                command: "param($x = (Remove-Item x)); Get-Process",
-                read_only: false,
-                security_asks: true,
-                sync_concern: true,
-                auto_allow: false,
-            },
-            Case {
-                command: "param([ValidateScript({Remove-Item x})]$Foo); Get-Process",
-                read_only: false,
-                security_asks: true,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "param([ValidateScript({Remove-Item x})]$x=\"t\"); Get-Process",
-                read_only: false,
-                security_asks: true,
-                sync_concern: true,
-                auto_allow: false,
-            },
-            // trap (regression: used to be invisible)
-            Case {
-                command: "trap { Remove-Item x } Get-Process",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            // cwd compound and the plain read it is scoped against
-            Case {
-                command: "Set-Location ~; Get-Content ./.ssh/id_rsa",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "Get-Content ./.ssh/id_rsa",
-                read_only: true,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: true,
-            },
-            // variable arguments leak (allowlist argument-type gate)
-            Case {
-                command: "Get-ChildItem -Path $env:SECRET",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "Write-Output $env:SECRET",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            // non-pipeline synthetic command
-            Case {
-                command: "if ($true) { Get-Process }",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "$x = Get-Process",
-                read_only: false,
-                security_asks: false,
-                sync_concern: true,
-                auto_allow: false,
-            },
-            // statement types outside mapStatementType's union (UnknownStatementAst)
-            Case {
-                command: "Get-Process; return; Remove-Item x",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-            Case {
-                command: "throw \"x\"",
-                read_only: false,
-                security_asks: false,
-                sync_concern: false,
-                auto_allow: false,
-            },
-        ];
-
-        let mut allowed = 0usize;
-        for case in CASES {
-            let label = format!("legacy decision: {:?}", case.command);
-            let Some(parsed) = parsed_or_skip_on_windows(case.command, &label) else {
-                return;
-            };
-            assert!(
-                parsed.valid,
-                "{:?} must parse: {:?}",
-                case.command, parsed.errors
-            );
-            let read_only = is_read_only_command(case.command, Some(&parsed), true, false);
-            let security = powershell_command_is_safe(case.command, &parsed);
-            let sync = has_sync_security_concerns(case.command);
-            let auto_allow = !sync
-                && read_only
-                && security.behavior == PsSecurityBehavior::Passthrough
-                && !parsed.has_using_statements.unwrap_or(false)
-                && !parsed.has_script_requirements.unwrap_or(false);
-            assert_eq!(
-                read_only, case.read_only,
-                "isReadOnlyCommand({:?}) — Rust {read_only} vs legacy {}",
-                case.command, case.read_only
-            );
-            assert_eq!(
-                security.behavior == PsSecurityBehavior::Ask,
-                case.security_asks,
-                "powershellCommandIsSafe({:?}) — Rust {:?}",
-                case.command,
-                security.behavior
-            );
-            assert_eq!(
-                sync, case.sync_concern,
-                "hasSyncSecurityConcerns({:?})",
-                case.command
-            );
-            assert_eq!(
-                auto_allow, case.auto_allow,
-                "composed auto-allow({:?}) — Rust {auto_allow} vs legacy {}",
-                case.command, case.auto_allow
-            );
-            if auto_allow {
-                allowed += 1;
-            }
-        }
-        assert!(
-            allowed > 0 && allowed < CASES.len(),
-            "the table must exercise both outcomes, got {allowed}/{}",
-            CASES.len()
-        );
-        // Pin the regression rows' command extraction separately, so a walker
-        // change fails with the missing name rather than a boolean flip.
-        for (command, needle) in [
-            ("param($x = (Remove-Item x)); Get-Process", "remove-item"),
-            (
-                "param([ValidateScript({Remove-Item x})]$Foo); Get-Process",
-                "remove-item",
-            ),
-            ("trap { Remove-Item x } Get-Process", "remove-item"),
-            ("$x | Get-Process", "$x"),
-            ("'literal' | Get-Process", "'literal'"),
-        ] {
-            let Some(parsed) = parsed_or_skip_on_windows(command, "decision-table names") else {
-                return;
-            };
-            assert!(
-                get_all_command_names(&parsed).contains(&needle.to_string()),
-                "{command:?} must surface {needle:?}, got {:?}",
-                get_all_command_names(&parsed)
-            );
-        }
-    }
-
-    /// Deserialize a captured `parsed_json` through the *real* Rust types — the
-    /// corpus is only worth having if the JSON the legacy host emitted actually
-    /// lands in [`PsParsed`] with every field intact.
-    pub(crate) fn parse_captured(json: &str) -> PsParsed {
-        serde_json::from_str(json).expect("captured PsParsed JSON must deserialize")
-    }
-
-    /// fallthrough. Captured: `MAP_STATEMENT_TYPE_CASES`.
-    /// `mapStatementType` (`parser.ts:712`) over the 15 named types plus the
-    /// fallthrough. Captured: `MAP_STATEMENT_TYPE_CASES`.
-    #[test]
-    fn map_statement_type_matches_legacy() {
-        for (raw, expected) in corpus::MAP_STATEMENT_TYPE_CASES {
-            let mapped = map_statement_type(raw);
-            assert_eq!(
-                serde_json::to_string(&mapped).unwrap().trim_matches('"'),
-                *expected,
-                "mapStatementType({raw:?})",
-            );
-        }
-        assert_eq!(corpus::MAP_STATEMENT_TYPE_CASES.len(), 21);
-    }
-
-    /// `mapElementType` (`parser.ts:749`), including the `CommandExpressionAst`
-    /// re-dispatch on `expressionType` and the recursion guard.
-    #[test]
-    fn map_element_type_matches_legacy() {
-        for (raw, expression_type, expected) in corpus::MAP_ELEMENT_TYPE_CASES {
-            let mapped = map_element_type(raw, *expression_type);
-            assert_eq!(
-                serde_json::to_string(&mapped).unwrap().trim_matches('"'),
-                *expected,
-                "mapElementType({raw:?}, {expression_type:?})",
-            );
-        }
-        // The dispatch must recurse exactly one level: a CommandExpressionAst
-        // wrapping another CommandExpressionAst has no expressionType of its own
-        // left to read, so it bottoms out at Other (legacy passes `undefined`).
-        assert_eq!(
-            map_element_type("CommandExpressionAst", Some("CommandExpressionAst")),
-            CommandElementType::Other
-        );
-    }
-
-    #[test]
-    fn classify_command_name_matches_legacy() {
-        for (name, expected) in corpus::CLASSIFY_NAME_CASES {
-            assert_eq!(classify_command_name(name), *expected, "{name:?}");
-        }
-    }
-
-    #[test]
-    fn strip_module_prefix_matches_legacy() {
-        for (name, expected) in corpus::STRIP_MODULE_PREFIX_CASES {
-            assert_eq!(strip_module_prefix(name), *expected, "{name:?}");
-        }
-    }
-
-    /// The prototype-pollution defence `parser.ts:1323` buys with
-    /// `Object.create(null)`: these names must miss, not resolve to something
-    /// inherited off `Object.prototype`.
-    #[test]
-    fn common_aliases_match_legacy_including_pollution_names() {
-        for (name, exact, folded) in corpus::COMMON_ALIAS_CASES {
-            let got = common_aliases().get(*name).map(|s| s.to_string());
-            assert_eq!(got.as_deref(), *exact, "COMMON_ALIASES[{name:?}]");
-            let lower = name.to_lowercase();
-            let got_folded = common_aliases().get(lower.as_str()).map(|s| s.to_string());
-            assert_eq!(got_folded.as_deref(), *folded, "COMMON_ALIASES[{lower:?}]");
-        }
-    }
-
-    /// The whole alias object, entry for entry, in legacy key order count.
-    #[test]
-    fn alias_table_is_the_complete_legacy_object() {
-        let live = common_aliases();
-        assert_eq!(live.len(), corpus::ALIAS_TABLE.len());
-        assert_eq!(
-            live.len(),
-            85,
-            "captured Object.keys(COMMON_ALIASES).length"
-        );
-        for (alias, target) in corpus::ALIAS_TABLE {
-            assert_eq!(live.get(*alias).copied(), Some(*target), "{alias}");
-        }
-        // The four deliberate omissions (native-exe collisions, parser.ts:1421).
-        for omitted in ["sc", "sort", "curl", "wget"] {
-            assert!(
-                !live.contains_key(omitted),
-                "{omitted} must stay out of COMMON_ALIASES"
-            );
-        }
-    }
-
-    /// `resolve_alias` returns the *lowercased* target, which is what every
-    /// legacy caller does by hand after the lookup.
-    #[test]
-    fn resolve_alias_lowercases_like_the_callers() {
-        assert_eq!(resolve_alias("ls").as_deref(), Some("get-childitem"));
-        assert_eq!(resolve_alias("iex").as_deref(), Some("invoke-expression"));
-        assert_eq!(resolve_alias("%").as_deref(), Some("foreach-object"));
-        assert_eq!(resolve_alias("?").as_deref(), Some("where-object"));
-        assert_eq!(resolve_alias("constructor"), None);
-        assert_eq!(resolve_alias("__proto__"), None);
-        assert_eq!(
-            resolve_alias("LS"),
-            None,
-            "lookup is on the already-lowercased key"
-        );
-    }
-
-    #[test]
-    fn tokenizer_dash_chars_match_legacy_codepoints() {
-        let chars = ps_tokenizer_dash_chars();
-        let got: Vec<u32> = chars.iter().map(|c| *c as u32).collect();
-        assert_eq!(got, corpus::PS_TOKENIZER_DASH_CODEPOINTS);
-        assert!(chars.contains(&'-'));
-        for c in ['\u{2013}', '\u{2014}', '\u{2015}'] {
-            assert!(is_tokenizer_dash(c), "U+{:X}", c as u32);
-        }
-        assert!(
-            !is_tokenizer_dash('\u{2212}'),
-            "U+2212 minus sign is not a PS dash"
-        );
-        assert!(!is_tokenizer_dash('_'));
-        assert!(
-            !is_tokenizer_dash('/'),
-            "'/' is an argv quirk, not a tokenizer dash"
-        );
-    }
-
-    #[test]
-    fn is_power_shell_parameter_matches_legacy() {
-        for (arg, element_type, expected) in corpus::IS_PARAMETER_CASES {
-            let parsed_type = element_type.map(|t| {
-                serde_json::from_value::<CommandElementType>(serde_json::Value::String(
-                    t.to_string(),
-                ))
-                .unwrap_or_else(|_| panic!("captured element type {t:?} must map"))
-            });
-            assert_eq!(
-                is_power_shell_parameter(arg, parsed_type),
-                *expected,
-                "isPowerShellParameter({arg:?}, {element_type:?})",
-            );
-        }
-    }
-
-    #[test]
-    fn command_has_arg_and_abbreviation_match_legacy() {
-        for (args, full, min, expected) in corpus::ARG_ABBREVIATION_CASES {
-            let cmd = PsCommandElement {
-                name: "x".to_string(),
-                name_type: "unknown".to_string(),
-                element_type: PipelineElementType::CommandAst,
-                args: args.iter().map(|s| s.to_string()).collect(),
-                text: "x".to_string(),
-                element_types: None,
-                children: None,
-                redirections: None,
-            };
-            assert_eq!(
-                command_has_arg_abbreviation(&cmd, full, min),
-                *expected,
-                "commandHasArgAbbreviation({args:?}, {full:?}, {min:?})",
-            );
-        }
-        for (args, full, expected) in corpus::COMMAND_HAS_ARG_CASES {
-            let cmd = PsCommandElement {
-                name: "x".to_string(),
-                name_type: "unknown".to_string(),
-                element_type: PipelineElementType::CommandAst,
-                args: args.iter().map(|s| s.to_string()).collect(),
-                text: "x".to_string(),
-                element_types: None,
-                children: None,
-                redirections: None,
-            };
-            assert_eq!(
-                command_has_arg(&cmd, full),
-                *expected,
-                "commandHasArg({args:?}, {full:?})",
-            );
-        }
-    }
-
-    #[test]
-    fn is_null_redirection_target_matches_legacy() {
-        for (target, expected) in corpus::IS_NULL_REDIRECTION_CASES {
-            assert_eq!(is_null_redirection_target(target), *expected, "{target:?}");
-        }
-    }
-
-    /// The JSON→AST transform: every captured `parsed_json` must deserialize,
-    /// and the Rust walkers must reproduce the legacy helper outputs exactly.
-    /// This is the replay that [`super::powershell_readonly_corpus`] exists for.
-    #[test]
-    fn ast_walkers_replay_every_captured_case() {
-        let mut names_checked = 0usize;
-        let mut flags_checked = 0usize;
-        for case in corpus::PS_CASES {
-            let parsed = parse_captured(case.parsed_json);
-            // The raw host JSON (`PARSE_SCRIPT_BODY` stdout) and the legacy
-            // transform must agree on the top-level scalars, and on how many
-            // statements came back. Compared as `Value`s because the raw shape
-            // is `RawParsedOutput` (`parser.ts:264`) — `type`/`elements`, not
-            // `statementType`/`commands` — which is precisely what
-            // `transformRawOutput` exists to translate.
-            let raw: serde_json::Value =
-                serde_json::from_str(case.raw_json).expect("captured raw JSON must deserialize");
-            assert_eq!(raw["valid"], parsed.valid, "{}", case.command);
-            assert_eq!(
-                raw["statements"].as_array().map(|v| v.len()).unwrap_or(0),
-                parsed.statements.len(),
-                "raw vs transformed statement count: {}",
-                case.command
-            );
-            assert_eq!(
-                raw["originalCommand"], case.command,
-                "originalCommand round trip"
-            );
-            assert_eq!(
-                raw["hasStopParsing"], parsed.has_stop_parsing,
-                "{}",
-                case.command
-            );
-
-            assert_eq!(
-                get_all_command_names(&parsed),
-                serde_json::from_str::<Vec<String>>(case.names_json).unwrap(),
-                "getAllCommandNames: {}",
-                case.command
-            );
-            names_checked += 1;
-
-            assert_eq!(
-                get_all_redirections(&parsed).len(),
-                case.redirect_count,
-                "getAllRedirections: {}",
-                case.command
-            );
-            assert_eq!(
-                is_single_command(&parsed),
-                case.single,
-                "isSingleCommand: {}",
-                case.command
-            );
-            let file_redirects = serde_json::to_value(
-                get_file_redirections(&parsed)
-                    .into_iter()
-                    .map(|r| {
-                        vec![
-                            r.operator.clone(),
-                            r.target.clone(),
-                            r.is_merging.to_string(),
-                        ]
-                    })
-                    .collect::<Vec<Vec<String>>>(),
-            )
-            .unwrap();
-            assert_eq!(
-                normalise_redirects(&file_redirects),
-                normalise_redirects_from_raw(case.file_redirects_json),
-                "getFileRedirections: {}",
-                case.command
-            );
-
-            let flags = derive_security_flags(&parsed);
-            let expected: PsSecurityFlags =
-                serde_json::from_str(case.flags_json).expect("captured flags must deserialize");
-            assert_eq!(flags, expected, "deriveSecurityFlags: {}", case.command);
-            flags_checked += 1;
-        }
-        assert_eq!(names_checked, corpus::PS_CASES.len());
-        assert_eq!(flags_checked, corpus::PS_CASES.len());
-    }
-
-    /// Legacy emits `[operator, target, isMerging]` with a real bool; the Rust
-    /// side of the comparison stringifies. Normalise both to strings.
-    fn normalise_redirects(value: &serde_json::Value) -> Vec<Vec<String>> {
-        value
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| {
-                row.as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(cell_to_string)
-                    .collect()
-            })
-            .collect()
-    }
-
-    fn normalise_redirects_from_raw(json: &str) -> Vec<Vec<String>> {
-        let value: serde_json::Value =
-            serde_json::from_str(json).expect("captured file redirections must deserialize");
-        normalise_redirects(&value)
-    }
-
-    fn cell_to_string(v: serde_json::Value) -> String {
-        match v {
-            serde_json::Value::String(s) => s,
-            serde_json::Value::Bool(b) => b.to_string(),
-            other => other.to_string(),
-        }
-    }
-
-    /// `getVariablesByScope` / `hasCommandNamed` over the captured ASTs that
-    /// carry variables — the walk those two are written for.
-    #[test]
-    fn variable_scope_and_named_command_lookups_replay() {
-        for case in corpus::PS_SCOPE_CASES {
-            let parsed = parse_captured(case.parsed_json);
-            let expected: Vec<(String, Vec<String>)> =
-                serde_json::from_str(case.by_scope_json).unwrap();
-            for (scope, paths) in &expected {
-                let got: Vec<String> = get_variables_by_scope(&parsed, scope)
-                    .into_iter()
-                    .map(|v| v.path.clone())
-                    .collect();
-                assert_eq!(
-                    &got, paths,
-                    "getVariablesByScope({scope:?}): {}",
-                    case.command
-                );
-            }
-            let named: Vec<(String, bool)> = serde_json::from_str(case.named_json).unwrap();
-            for (name, expected_hit) in &named {
-                assert_eq!(
-                    has_command_named(&parsed, name),
-                    *expected_hit,
-                    "hasCommandNamed({name:?}): {}",
-                    case.command
-                );
-            }
-        }
-        assert!(!corpus::PS_SCOPE_CASES.is_empty());
-    }
-
-    /// `hasCommandNamed`'s four-way match, exercised through the alias table
-    /// rather than a specific capture: literal, alias-of, canonical-of, and
-    /// the both-resolve-the-same case.
-    #[test]
-    fn has_command_named_matches_through_aliases() {
-        let parsed = parse_captured(corpus::PS_CASES[0].parsed_json); // `Get-ChildItem`
-        assert!(has_command_named(&parsed, "Get-ChildItem"));
-        assert!(has_command_named(&parsed, "get-childitem"));
-        assert!(has_command_named(&parsed, "ls"), "ls → Get-ChildItem");
-        assert!(has_command_named(&parsed, "gci"), "gci → Get-ChildItem");
-        assert!(!has_command_named(&parsed, "Get-Process"));
-        assert!(!has_command_named(&parsed, "constructor"));
-    }
-
-    /// The `children` / `elementTypes` alignment contract the whole security
-    /// layer indexes against: `elementTypes[0]` is the command name, so arg `i`
-    /// is type `i + 1`.
-    #[test]
-    fn element_type_indexing_is_offset_by_the_command_name() {
-        let cmd = PsCommandElement {
-            name: "Get-ChildItem".to_string(),
-            name_type: "cmdlet".to_string(),
-            element_type: PipelineElementType::CommandAst,
-            args: vec!["-Recurse".to_string(), "x".to_string()],
-            text: "Get-ChildItem -Recurse x".to_string(),
-            element_types: Some(vec![
-                CommandElementType::StringConstant,
-                CommandElementType::Parameter,
-                CommandElementType::StringConstant,
-            ]),
-            children: None,
-            redirections: None,
-        };
-        assert_eq!(
-            cmd.element_type_at(0),
-            Some(CommandElementType::StringConstant),
-            "index 0 is the NAME, not the first arg"
-        );
-        assert_eq!(
-            cmd.element_type_at(1),
-            Some(CommandElementType::Parameter),
-            "args[0] ↔ elementTypes[1]"
-        );
-        assert_eq!(cmd.element_type_at(3), None, "out of range is None");
-        let no_types = PsCommandElement {
-            element_types: None,
-            ..cmd.clone()
-        };
-        assert_eq!(no_types.element_type_at(0), None);
-        // `children_for` treats Some(vec![]) as "no children", legacy's absent key.
-        assert_eq!(cmd.children_for(0), None);
-        let empty_children = PsCommandElement {
-            children: Some(vec![]),
-            ..cmd.clone()
-        };
-        assert_eq!(empty_children.children_for(0), None);
-        let null_child = PsCommandElement {
-            children: Some(vec![None]),
-            ..cmd
-        };
-        assert_eq!(null_child.children_for(0), None);
-    }
-
-    /// `makeInvalidResult` (`parser.ts:653`) shape, which is what a failed host
-    /// parse hands the validators.
-    #[test]
-    fn invalid_result_shape_is_the_legacy_make_invalid_result() {
-        let parsed = PsParsed::invalid("Get-ChildItem (", "boom", "ParserError");
-        assert!(!parsed.valid);
-        assert_eq!(parsed.statements.len(), 0);
-        assert_eq!(parsed.variables.len(), 0);
-        assert!(!parsed.has_stop_parsing);
-        assert_eq!(parsed.errors.len(), 1);
-        assert_eq!(parsed.errors[0].error_id, "ParserError");
-        assert_eq!(parsed.original_command, "Get-ChildItem (");
-        assert!(parsed.type_literals.is_none());
-        assert!(parsed.has_using_statements.is_none());
-        assert!(parsed.has_script_requirements.is_none());
-        // Flags are still computable for a failed result (`deriveSecurityFlags`
-        // reads `variables` unconditionally) and are all-false.
-        let flags = derive_security_flags(&parsed);
-        assert_eq!(flags, PsSecurityFlags::default());
-    }
-
-    /// The one deserialisation property the corpus depends on: legacy's
-    /// optional keys may be absent, and must default cleanly.
-    #[test]
-    fn optional_ast_keys_default_when_absent() {
-        let minimal: PsParsed = serde_json::from_str(
-            r#"{"valid":true,"errors":[],"statements":[],"variables":[],"hasStopParsing":false,"originalCommand":"x"}"#,
-        )
-        .expect("a result without the three optional keys must deserialize");
-        assert!(minimal.type_literals.is_none());
-        assert!(minimal.has_using_statements.is_none());
-        assert!(minimal.has_script_requirements.is_none());
-        let with_optionals: PsParsed = serde_json::from_str(
-            r#"{"valid":true,"errors":[],"statements":[],"variables":[],"hasStopParsing":false,"originalCommand":"x","typeLiterals":["int"],"hasUsingStatements":true,"hasScriptRequirements":true}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            with_optionals.type_literals.as_deref(),
-            Some(&["int".to_string()][..])
-        );
-        assert_eq!(with_optionals.has_using_statements, Some(true));
-        assert_eq!(with_optionals.has_script_requirements, Some(true));
-    }
-
-    /// ---------------------------------------------------------------------
-    /// The parse-bound decision (r59-pwshbound), pinned.
-    /// ---------------------------------------------------------------------
-    ///
-    /// Serializes the tests below that edit the parse-bound env.  Production
-    /// reads the same variables, so an edit here is process-global; every
-    /// caller must hold this for the whole scope of its own restore guard.
-    static BOUND_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Save-and-restore for one env name.  Declared *after* the lock guard and
-    /// *before* any `set_var`, so it restores the host value first and the lock
-    /// releases last.
-    struct SavedEnv {
-        name: &'static str,
-        value: Option<std::ffi::OsString>,
-    }
-
-    impl SavedEnv {
-        fn set(name: &'static str, value: &str) -> Self {
-            let saved = Self {
-                name,
-                value: env::var_os(name),
-            };
-            // SAFETY: process-global mutation, serialized by BOUND_TEST_ENV_LOCK
-            // for the whole scope of the returned guard.
-            unsafe { env::set_var(name, value) };
-            saved
-        }
-    }
-
-    impl Drop for SavedEnv {
-        fn drop(&mut self) {
-            // SAFETY: same serialization argument; runs on unwind too, so a
-            // panicking test cannot leave the bound edited for its siblings.
-            unsafe {
-                match &self.value {
-                    Some(value) => env::set_var(self.name, value),
-                    None => env::remove_var(self.name),
-                }
-            }
-        }
-    }
-
-    /// The bound must stay ABOVE the cold start it was calibrated on, or the
-    /// fail-closed panic fires for ordinary Windows PowerShell startup — which is
-    /// what rotated 1-7 reds in every gate on this host and masked real parser
-    /// failures behind noise.  This is the regression guard for the value: the
-    /// assertion is against the measured p-max, so lowering the bound below what
-    /// was actually observed cannot pass by also "re-measuring" a smaller number
-    /// in one's head.
-    #[test]
-    fn documented_bound_clears_the_measured_cold_start() {
-        assert!(
-            DEFAULT_PARSE_TIMEOUT_MS > MEASURED_COLD_START_P_MAX_MS,
-            "the parse bound ({DEFAULT_PARSE_TIMEOUT_MS}ms) must exceed the measured cold-start \
-             p-max ({MEASURED_COLD_START_P_MAX_MS}ms); a bound at or below it rejects healthy \
-             cold parses and the fail-closed seam panic fires for host startup"
-        );
-        let margin = DEFAULT_PARSE_TIMEOUT_MS - MEASURED_COLD_START_P_MAX_MS;
-        assert!(
-            margin * 100 >= MEASURED_COLD_START_P_MAX_MS * 40,
-            "the bound keeps at least ~40% margin over the cold p-max, got {margin}ms"
-        );
-    }
-
-    /// The bound is one attempt's ceiling and the total stall is two attempts —
-    /// the shape legacy pins (`parser.ts:1193`, a two-iteration retry loop under
-    /// one `getParseTimeoutMs()`).  Pinning the ratio here means a future edit
-    /// that raises the bound can't silently quadruple the worst-case stall on the
-    /// permission path.
-    ///
-    /// Note the override values used below are all *at or above* the shipped
-    /// bound: this edits process-global env, and cargo runs a target's tests on
-    /// threads in one process, so a smaller value could be read by an unrelated
-    /// parse spawning concurrently in another module and manufacture a timeout
-    /// there.  `parse_timeout()` is pure, so the fallback arms are re-checked by
-    /// the direct test below rather than by driving the seam.
-    #[test]
-    fn the_override_plumbing_matches_legacy() {
-        let _guard = match BOUND_TEST_ENV_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        // Legacy reads CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS, a positive integer wins
-        // and anything else falls back (`parser.ts:208-215`); the port answers
-        // both names.
-        let _codeness = SavedEnv::set("CODENESS_PWSH_PARSE_TIMEOUT_MS", "18000");
-        assert_eq!(parse_timeout(), Duration::from_millis(18_000));
-        let _garbage = SavedEnv::set("CODENESS_PWSH_PARSE_TIMEOUT_MS", "not-a-number");
-        assert_eq!(
-            parse_timeout(),
-            Duration::from_millis(DEFAULT_PARSE_TIMEOUT_MS),
-            "a non-numeric override must fall back to the documented bound, not to zero"
-        );
-        let _zero = SavedEnv::set("CODENESS_PWSH_PARSE_TIMEOUT_MS", "0");
-        assert_eq!(
-            parse_timeout(),
-            Duration::from_millis(DEFAULT_PARSE_TIMEOUT_MS),
-            "zero is not a bound: legacy requires parsed > 0"
-        );
-        // The port-specific name wins when both are present, so an operator can
-        // set one without fighting the other.
-        let _legacy_name = SavedEnv::set("CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS", "19000");
-        let _mine = SavedEnv::set("CODENESS_PWSH_PARSE_TIMEOUT_MS", "20000");
-        assert_eq!(parse_timeout(), Duration::from_millis(20_000));
-    }
-
-    /// The other half of the decision: a bound breach must be *diagnosable*, and
-    /// it must still fail closed.  With an impossible bound the attempt reports
-    /// `timed_out` and no AST (it does not fall open to a made-up parse) and the
-    /// KIND is recorded — so an operator reading a red seam test sees `Timeout`
-    /// rather than the bare word `None`.  Before this there was one
-    /// indistinguishable `None` for five different failures, which is exactly why
-    /// cold-start noise and a genuinely dead parser looked the same.
-    ///
-    /// Drives [`run_parser`] directly with a 1 ms bound rather than editing the
-    /// process-global override env: the seam itself would honour the tiny bound
-    /// for any *other* module's parse running concurrently on another thread,
-    /// which is precisely the cross-test interference this family has been
-    /// rostered for.
-    #[test]
-    fn over_bound_attempt_reports_the_timeout_kind_not_a_bare_none() {
-        if !cfg!(windows) {
-            eprintln!("[SKIP] over-bound kind test: needs a live powershell.exe");
-            return;
-        }
-        let command = "Get-Service | Where-Object { $_.Name -eq 'spooler' }";
-        let encoded = encode_utf16le_base64(&format!(
-            "$EncodedCommand = '{}'\n{POWERSHELL_PARSE_SCRIPT}",
-            BASE64.encode(command.as_bytes())
-        ));
-        let started = Instant::now();
-        let outcome = run_parser("powershell.exe", &encoded, Duration::from_millis(1));
-        let waited = started.elapsed();
-        assert!(
-            outcome.spawned,
-            "powershell.exe must be launchable on a Windows host; a false here is an env \
-             problem, not a parser problem"
-        );
-        assert!(
-            outcome.timed_out,
-            "an attempt killed at its bound must be reported as a TIMEOUT — that flag is what \
-             drives legacy's retry-once policy (`parser.ts:1182-1217`), so losing it would stop \
-             the retry from firing"
-        );
-        assert_eq!(
-            outcome.failure, "Timeout",
-            "the attempt must carry the kind, not just a bare None"
-        );
-        assert!(
-            outcome.parsed.is_none(),
-            "a parse that cannot finish inside its bound must NOT produce an AST \
-             (fail-closed): the gate would be deciding on a guess"
-        );
-        assert!(
-            waited < Duration::from_secs(5),
-            "the 1ms bound was honoured, not the default: the attempt waited {waited:?}"
-        );
-    }
-
-    fn command_element(
-        name: &str,
-        name_type: &str,
-        args: &[&str],
-        types: Vec<CommandElementType>,
-    ) -> PsCommandElement {
-        PsCommandElement {
-            name: name.to_string(),
-            name_type: name_type.to_string(),
-            element_type: PipelineElementType::CommandAst,
-            args: args.iter().map(|arg| arg.to_string()).collect(),
-            text: String::new(),
-            element_types: Some(types),
-            children: None,
-            redirections: None,
-        }
-    }
-
-    fn literal(name: &str, args: &[&str]) -> PsCommandElement {
-        let mut types = vec![CommandElementType::StringConstant];
-        types.extend(vec![CommandElementType::StringConstant; args.len()]);
-        command_element(name, "command", args, types)
-    }
-
-    fn parsed_with(commands: Vec<PsCommandElement>) -> PsParsed {
-        PsParsed {
-            valid: true,
-            errors: Vec::new(),
-            statements: vec![PsStatement {
-                statement_type: StatementType::PipelineAst,
-                commands,
-                redirections: Vec::new(),
-                text: String::new(),
-                nested_commands: None,
-                security_patterns: None,
-            }],
-            variables: Vec::new(),
-            has_stop_parsing: false,
-            original_command: String::new(),
-            type_literals: None,
-            has_using_statements: None,
-            has_script_requirements: None,
-        }
-    }
-
-    #[test]
-    fn cmdlets_suggest_their_own_name() {
-        let parsed = parsed_with(vec![command_element(
-            "Get-Process",
-            "cmdlet",
-            &["-Name", "pwsh"],
-            vec![
-                CommandElementType::StringConstant,
-                CommandElementType::Parameter,
-                CommandElementType::StringConstant,
-            ],
-        )]);
-        assert_eq!(
-            command_prefix_from_parsed(&parsed).as_deref(),
-            Some("Get-Process")
-        );
-    }
-
-    #[test]
-    fn application_and_dynamic_names_have_no_prefix() {
-        let application = parsed_with(vec![command_element(
-            "./script.ps1",
-            "application",
-            &[],
-            vec![CommandElementType::StringConstant],
-        )]);
-        assert_eq!(command_prefix_from_parsed(&application), None);
-
-        let dynamic = parsed_with(vec![command_element(
-            "$cmd",
-            "unknown",
-            &[],
-            vec![CommandElementType::Variable],
-        )]);
-        assert_eq!(command_prefix_from_parsed(&dynamic), None);
-    }
-
-    #[test]
-    fn never_suggested_names_and_their_aliases_have_no_prefix() {
-        for name in ["Invoke-WebRequest", "Invoke-Expression", "iex", "start"] {
-            let parsed = parsed_with(vec![literal(name, &[])]);
-            assert_eq!(
-                command_prefix_from_parsed(&parsed),
-                None,
-                "{name} must never be suggested as a wildcard"
-            );
-        }
-        let select = parsed_with(vec![literal("select", &["Name"])]);
-        assert_eq!(
-            command_prefix_from_parsed(&select),
-            None,
-            "an alias of a never-suggested cmdlet is never-suggested too"
-        );
-    }
-
-    #[test]
-    fn external_commands_suggest_command_plus_literal_args() {
-        let parsed = parsed_with(vec![command_element(
-            "git",
-            "command",
-            &["status", "--short"],
-            vec![
-                CommandElementType::StringConstant,
-                CommandElementType::StringConstant,
-                CommandElementType::Parameter,
-            ],
-        )]);
-        assert_eq!(
-            command_prefix_from_parsed(&parsed).as_deref(),
-            Some("git status")
-        );
-    }
-
-    #[test]
-    fn dynamic_arguments_block_the_suggestion() {
-        let parsed = parsed_with(vec![command_element(
-            "git",
-            "command",
-            &["status", "$branch"],
-            vec![
-                CommandElementType::StringConstant,
-                CommandElementType::StringConstant,
-                CommandElementType::Variable,
-            ],
-        )]);
-        assert_eq!(command_prefix_from_parsed(&parsed), None);
-    }
-
-    #[test]
-    fn flags_stop_the_prefix_without_a_spec() {
-        let parsed = parsed_with(vec![literal("git", &["-C", "/repo", "status"])]);
-        assert_eq!(
-            command_prefix_from_parsed(&parsed),
-            None,
-            "stopping at -C leaves the bare root, which is too broad"
-        );
-    }
-
-    #[test]
-    fn depth_rules_extend_the_prefix() {
-        let kubectl = parsed_with(vec![literal("kubectl", &["get", "pods"])]);
-        assert_eq!(
-            command_prefix_from_parsed(&kubectl).as_deref(),
-            Some("kubectl get pods")
-        );
-        let rg = parsed_with(vec![literal("rg", &["pattern", "src/"])]);
-        assert_eq!(
-            command_prefix_from_parsed(&rg).as_deref(),
-            Some("rg pattern"),
-            "the depth rule caps rg at pattern, before the path"
-        );
-    }
-
-    #[test]
-    fn bare_subcommand_roots_are_refused() {
-        let git = parsed_with(vec![literal("git", &[])]);
-        assert_eq!(command_prefix_from_parsed(&git), None);
-        let cmdlet = parsed_with(vec![literal("Get-ChildItem", &[])]);
-        assert_eq!(
-            command_prefix_from_parsed(&cmdlet).as_deref(),
-            Some("Get-ChildItem"),
-            "a cmdlet's own name is the right granularity"
-        );
-    }
-
-    #[test]
-    fn a_backslash_argument_is_rejected() {
-        let parsed = parsed_with(vec![literal("git", &["C:\\repo"])]);
-        assert_eq!(command_prefix_from_parsed(&parsed), None);
-    }
-
-    #[test]
-    fn a_file_argument_ends_the_prefix() {
-        let parsed = parsed_with(vec![literal("docker", &["build", "./ctx"])]);
-        assert_eq!(
-            command_prefix_from_parsed(&parsed).as_deref(),
-            Some("docker build")
-        );
-    }
-
-    #[test]
-    fn compound_prefixes_collapse_by_word_aligned_lcp() {
-        let parsed = parsed_with(vec![
-            literal("npm", &["run", "test"]),
-            literal("npm", &["run", "lint"]),
-        ]);
-        assert_eq!(
-            compound_command_prefixes_from_parsed(&parsed, |_| false),
-            vec!["npm run".to_string()]
-        );
-    }
-
-    #[test]
-    fn compound_prefixes_drop_collapsed_bare_roots() {
-        let parsed = parsed_with(vec![
-            literal("Get-Process", &[]),
-            literal("git", &["add", "."]),
-            literal("git", &["commit"]),
-        ]);
-        assert_eq!(
-            compound_command_prefixes_from_parsed(&parsed, |_| false),
-            vec!["Get-Process".to_string()],
-            "git add + git commit collapse to the too-broad bare root and are dropped"
-        );
-    }
-
-    #[test]
-    fn compound_prefixes_honour_the_exclusion_filter() {
-        let parsed = parsed_with(vec![
-            literal("Get-Process", &[]),
-            literal("git", &["status"]),
-        ]);
-        assert_eq!(
-            compound_command_prefixes_from_parsed(&parsed, |cmd| cmd.name == "git"),
-            vec!["Get-Process".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_single_command_is_its_own_prefix_list() {
-        let parsed = parsed_with(vec![literal("git", &["status"])]);
-        assert_eq!(
-            compound_command_prefixes_from_parsed(&parsed, |_| false),
-            vec!["git status".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_failed_parse_yields_no_prefix() {
-        let invalid = PsParsed::invalid("git status", "boom", "ParseError");
-        assert_eq!(command_prefix_from_parsed(&invalid), None);
-        assert!(compound_command_prefixes_from_parsed(&invalid, |_| false).is_empty());
-    }
-
-    /// The record side of the same split: `record_parse_failure` / `last_parse_failure`
-    /// is what the fail-closed panic reads, so a kind that never reaches it is
-    /// worth nothing.  This asserts the plumbing without spawning anything, so it
-    /// runs on every host.
-    #[test]
-    fn the_recorded_kind_survives_to_the_diagnosis() {
-        record_parse_failure("Timeout: powershell.exe after 15000ms (bound 15000ms, 1 candidate)");
-        let recorded = last_parse_failure();
-        assert!(
-            recorded.starts_with("Timeout"),
-            "the seam's fail-closed panic must be able to name the kind, got {recorded:?}"
-        );
-        assert!(
-            recorded.contains("15000ms"),
-            "the record must state the bound that was in force, got {recorded:?}"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                          
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

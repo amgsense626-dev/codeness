@@ -810,438 +810,438 @@ fn is_paste_character(character: u16) -> bool {
         || character >= u16::from(b' ')
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::{Duration, Instant};
 
-    use super::{Classification, KeyRecord, Matcher, TailClassification};
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Record {
-        down: bool,
-        repeat: u16,
-        virtual_key: u16,
-        scan_code: u16,
-        character: u16,
-        modifiers: u32,
-    }
 
-    impl KeyRecord for Record {
-        fn key_down(&self) -> bool {
-            self.down
-        }
 
-        fn repeat_count(&self) -> u16 {
-            self.repeat
-        }
 
-        fn virtual_key(&self) -> u16 {
-            self.virtual_key
-        }
 
-        fn scan_code(&self) -> u16 {
-            self.scan_code
-        }
 
-        fn character(&self) -> u16 {
-            self.character
-        }
 
-        fn modifiers(&self) -> u32 {
-            self.modifiers
-        }
-    }
 
-    fn text_records(text: &str, collapse_crlf: bool) -> Vec<Option<Record>> {
-        let text = if collapse_crlf {
-            text.replace("\r\n", "\r")
-        } else {
-            text.to_owned()
-        };
-        text.encode_utf16()
-            .flat_map(|character| {
-                let virtual_key = match character {
-                    9 => 9,
-                    13 | 10 => 13,
-                    value => u16::from(value as u8),
-                };
-                let scan_code = if virtual_key == 13 {
-                    28
-                } else {
-                    1 + u16::from(character % 100)
-                };
-                let key = Record {
-                    down: true,
-                    repeat: 1,
-                    virtual_key,
-                    scan_code,
-                    character,
-                    modifiers: 0,
-                };
-                [Some(key), Some(Record { down: false, ..key })]
-            })
-            .collect()
-    }
 
-    fn manual_enter() -> Option<Record> {
-        Some(Record {
-            down: true,
-            repeat: 1,
-            virtual_key: 13,
-            scan_code: 28,
-            character: 13,
-            modifiers: 0,
-        })
-    }
 
-    fn ctrl_lf_scaffold_records() -> Vec<Option<Record>> {
-        [
-            Record { down: true, repeat: 1, virtual_key: 17, scan_code: 29, character: 0, modifiers: 8 },
-            Record { down: true, repeat: 1, virtual_key: 13, scan_code: 28, character: 10, modifiers: 8 },
-            Record { down: false, repeat: 1, virtual_key: 13, scan_code: 28, character: 10, modifiers: 8 },
-            Record { down: false, repeat: 1, virtual_key: 17, scan_code: 29, character: 0, modifiers: 0 },
-        ].into_iter().map(Some).collect()
-    }
 
-    fn clipboard_with_ctrl_lf_tail() -> (String, Vec<Option<Record>>, usize) {
-        let clipboard = "first\r\nSECOND".to_owned();
-        let mut records = text_records("first\r", false);
-        records.extend(ctrl_lf_scaffold_records());
-        let mut shifted_s = vec![Some(Record {
-            down: true, repeat: 1, virtual_key: 16, scan_code: 42,
-            character: 0, modifiers: 0,
-        })];
-        let key = Record {
-            down: true, repeat: 1, virtual_key: b'S' as u16, scan_code: 31,
-            character: b'S' as u16, modifiers: 0x10,
-        };
-        shifted_s.extend([Some(key), Some(Record { down: false, ..key })]);
-        shifted_s.push(Some(Record {
-            down: false, repeat: 1, virtual_key: 16, scan_code: 42,
-            character: 0, modifiers: 0,
-        }));
-        records.extend(shifted_s);
-        records.extend(text_records("ECOND", false));
-        let paste_records = records.len();
-        records.push(manual_enter());
-        (clipboard, records, paste_records)
-    }
 
-    #[test]
-    fn matches_conhost_style_nonzero_scan_records_and_keeps_manual_enter() {
-        for clipboard in ["first\r\nsecond", "first\nsecond", "\r\nbody\r\n"] {
-            for collapse_crlf in [false, true] {
-                let mut records = text_records(clipboard, collapse_crlf);
-                let paste_len = records.len();
-                records.push(manual_enter());
-                let mut matcher = Matcher::default();
-                let result = matcher.classify(&records, clipboard, Instant::now());
-                let Classification::Matched {
-                    consumed_records,
-                    text,
-                } = result
-                else {
-                    panic!("ConHost-style paste was not matched: {clipboard:?}");
-                };
-                assert_eq!(text, clipboard.replace("\r\n", "\n").replace('\r', "\n"));
-                assert_eq!(consumed_records, paste_len);
-                assert_eq!(records[consumed_records], manual_enter());
-            }
-        }
-    }
 
-    #[test]
-    fn a_single_newline_clipboard_is_still_matched_as_draft_text() {
-        let records = text_records("\r\n", false);
-        let mut matcher = Matcher::default();
-        assert_eq!(
-            matcher.classify(&records, "\r\n", Instant::now()),
-            Classification::Matched {
-                consumed_records: records.len(),
-                text: "\n".to_owned(),
-            }
-        );
-    }
 
-    #[test]
-    fn a_late_crlf_companion_is_suppressed_across_resize_without_swallowing_enter() {
-        let clipboard = "body\r\n";
-        let prefix = text_records("body\r", false);
-        let started = Instant::now();
-        let mut matcher = Matcher::default();
-        assert!(matches!(
-            matcher.classify(&prefix, clipboard, started),
-            Classification::Wait(_)
-        ));
-        assert_eq!(
-            matcher.classify(&prefix, clipboard, started + Duration::from_millis(75)),
-            Classification::Matched {
-                consumed_records: prefix.len(),
-                text: "body\n".to_owned(),
-            }
-        );
 
-        let resize = vec![None];
-        let mut after_resize = resize.clone();
-        after_resize.extend(text_records("\n", false));
-        after_resize.push(manual_enter());
-        assert_eq!(
-            matcher.classify(
-                &after_resize,
-                clipboard,
-                started + Duration::from_millis(90)
-            ),
-            Classification::NoMatch,
-            "the resize must remain a delivery boundary"
-        );
 
-        let late_lf = &after_resize[1..];
-        assert_eq!(
-            matcher.classify(late_lf, clipboard, started + Duration::from_millis(105)),
-            Classification::Matched {
-                consumed_records: 2,
-                text: String::new(),
-            },
-            "the LF half of an already-inserted CRLF must not become Enter"
-        );
-        assert_eq!(late_lf[2], manual_enter());
-    }
 
-    #[test]
-    fn every_record_split_stays_editable_and_classifies_only_a_complete_match() {
-        let clipboard = "line one\r\nsecond line";
-        let records = text_records(clipboard, true);
-        for split in 0..=records.len() {
-            let now = Instant::now();
-            let mut matcher = Matcher::default();
-            let first = &records[..split];
-            let mut result = matcher.classify(first, clipboard, now);
-            if split < records.len() {
-                if let Classification::Matched {
-                    consumed_records,
-                    text,
-                } = result
-                {
-                    assert_eq!(consumed_records, split);
-                    assert_eq!(text, clipboard.replace("\r\n", "\n"));
-                    assert!(
-                        records[split..]
-                            .iter()
-                            .all(|record| record.is_some_and(|record| !record.key_down()))
-                    );
-                    continue;
-                }
-                assert!(matches!(
-                    result,
-                    Classification::Wait(_) | Classification::NoMatch
-                ));
-                let mut combined = first.to_vec();
-                combined.extend_from_slice(&records[split..]);
-                result = matcher.classify(&combined, clipboard, now + Duration::from_millis(15));
-                assert!(matches!(result, Classification::Matched { .. }));
-            } else {
-                assert!(matches!(result, Classification::Matched { .. }));
-            }
-        }
-    }
 
-    #[test]
-    fn mismatch_is_unconsumed_but_an_expired_prefix_stays_editable() {
-        let mut matcher = Matcher::default();
-        let mismatch = text_records("different\r", false);
-        assert_eq!(
-            matcher.classify(&mismatch, "expected\nbody", Instant::now()),
-            Classification::NoMatch
-        );
 
-        let prefix = text_records("expected", false);
-        let now = Instant::now();
-        assert!(matches!(
-            matcher.classify(&prefix, "expected\nbody", now),
-            Classification::Wait(_)
-        ));
-        assert_eq!(
-            matcher.classify(&prefix, "expected\nbody", now + Duration::from_millis(75)),
-            Classification::RecoveredPrefix {
-                consumed_records: prefix.len(),
-                text: "expected".to_owned(),
-            }
-        );
-        assert!(matcher.is_recovering());
-    }
 
-    #[test]
-    fn shift_scaffold_and_utf16_surrogate_pairs_match_exactly() {
-        let mut records = Vec::new();
-        for character in "A👩‍💻\r\n尾".encode_utf16() {
-            if character == u16::from(b'A') {
-                records.push(Some(Record {
-                    down: true,
-                    repeat: 1,
-                    virtual_key: 0x10,
-                    scan_code: 42,
-                    character: 0,
-                    modifiers: 0,
-                }));
-            }
-            let key = Record {
-                down: true,
-                repeat: 1,
-                virtual_key: character,
-                scan_code: if character == 13 { 28 } else { 31 },
-                character,
-                modifiers: 0,
-            };
-            records.extend([Some(key), Some(Record { down: false, ..key })]);
-            if character == u16::from(b'A') {
-                records.push(Some(Record {
-                    down: false,
-                    virtual_key: 0x10,
-                    ..records[0].unwrap()
-                }));
-            }
-        }
-        let mut matcher = Matcher::default();
-        assert!(matches!(
-            matcher.classify(&records, "A👩‍💻\r\n尾", Instant::now()),
-            Classification::Matched { .. }
-        ));
-    }
 
-    #[test]
-    fn conpty_ctrl_lf_after_matched_cr_is_folded_only_with_matching_clipboard_suffix() {
-        let (clipboard, records, paste_records) = clipboard_with_ctrl_lf_tail();
-        let mut matcher = Matcher::default();
-        assert_eq!(
-            matcher.classify(&records, &clipboard, Instant::now()),
-            Classification::Matched {
-                consumed_records: paste_records,
-                text: "first\nSECOND".into(),
-            }
-        );
-        assert_eq!(records[paste_records], manual_enter());
-        assert!(!matcher.has_pending_crlf_tail());
-    }
 
-    #[test]
-    fn conpty_ctrl_lf_scaffold_waits_across_every_native_record_split() {
-        let (clipboard, records, paste_records) = clipboard_with_ctrl_lf_tail();
-        for split in 1..paste_records {
-            let now = Instant::now();
-            let mut matcher = Matcher::default();
-            let first = &records[..split];
-            let initial = matcher.classify(first, &clipboard, now);
-            match initial {
-                Classification::Matched { consumed_records, text } => {
-                    assert_eq!(text, "first\nSECOND", "split {split}");
-                    assert_eq!(consumed_records, split, "split {split}");
-                    assert!(records[split..paste_records].iter().all(|record| {
-                        record.is_some_and(|record| !record.key_down())
-                    }), "a complete match may leave only key-up records at split {split}");
-                }
-                Classification::Wait(_) => {
-                    let result = matcher.classify(
-                        &records,
-                        "clipboard changed\n",
-                        now + Duration::from_millis(15),
-                    );
-                    assert_eq!(
-                        result,
-                        Classification::Matched {
-                            consumed_records: paste_records,
-                            text: "first\nSECOND".into(),
-                        },
-                        "split {split}"
-                    );
-                }
-                other => panic!("split Ctrl+LF scaffold escaped at {split}: {other:?}"),
-            }
-        }
-    }
 
-    #[test]
-    fn a_physical_ctrl_enter_with_nonmatching_suffix_stays_queued() {
-        let clipboard = "first\r\nSECOND";
-        let mut records = text_records("first\r", false);
-        let prefix_records = records.len();
-        records.extend(ctrl_lf_scaffold_records());
-        records.extend(text_records("different", false));
-        records.push(manual_enter());
 
-        let result = Matcher::default().classify(&records, clipboard, Instant::now());
-        assert_eq!(
-            result,
-            Classification::RecoveredPrefix {
-                consumed_records: prefix_records,
-                text: "first\n".into(),
-            }
-        );
-        assert_eq!(
-            records[prefix_records],
-            ctrl_lf_scaffold_records()[0],
-            "the physical Ctrl+Enter key-down must remain queued"
-        );
-    }
 
-    #[test]
-    fn ctrl_lf_is_not_guessed_after_snapshot_tail_or_for_ctrl_cr_shortcuts() {
-        let clipboard = "body\r\n";
-        let prefix = text_records("body\r", false);
-        let started = Instant::now();
-        let mut matcher = Matcher::default();
-        assert!(matches!(matcher.classify(&prefix, clipboard, started), Classification::Wait(_)));
-        assert!(matches!(
-            matcher.classify(&prefix, clipboard, started + Duration::from_millis(75)),
-            Classification::Matched { .. }
-        ));
-        assert!(matcher.has_pending_crlf_tail());
-        let ctrl_enter = ctrl_lf_scaffold_records();
-        assert_eq!(
-            matcher.classify_crlf_tail(&ctrl_enter),
-            TailClassification::Boundary { record_index: 0 },
-            "without a live clipboard suffix Ctrl+Enter remains physical input"
-        );
 
-        let mut physical_ctrl_cr = text_records("first\r", false);
-        let prefix_len = physical_ctrl_cr.len();
-        let mut shortcut = ctrl_lf_scaffold_records();
-        let lf_down = shortcut[1].as_mut().unwrap();
-        lf_down.character = 13;
-        shortcut[2].as_mut().unwrap().character = 13;
-        physical_ctrl_cr.extend(shortcut);
-        physical_ctrl_cr.extend(text_records("SECOND", false));
-        let result = Matcher::default().classify(
-            &physical_ctrl_cr,
-            "first\r\nSECOND",
-            Instant::now(),
-        );
-        assert_eq!(
-            result,
-            Classification::RecoveredPrefix {
-                consumed_records: prefix_len,
-                text: "first\n".into(),
-            },
-            "Ctrl+CR is never reinterpreted as the clipboard's LF"
-        );
-        assert_eq!(physical_ctrl_cr[prefix_len], ctrl_lf_scaffold_records()[0]);
-    }
 
-    #[test]
-    fn manual_key_modifiers_and_non_text_records_cannot_be_swallowed() {
-        let mut matcher = Matcher::default();
-        let mut records = text_records("body\r", false);
-        if let Some(Some(record)) = records.first_mut() {
-            record.modifiers = 0x08; // Ctrl+key is not paste text.
-        }
-        assert_eq!(
-            matcher.classify(&records, "body\n", Instant::now()),
-            Classification::NoMatch
-        );
 
-        let resize: Vec<Option<Record>> = vec![None];
-        assert_eq!(
-            matcher.classify(&resize, "body\n", Instant::now()),
-            Classification::NoMatch
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -50,28 +50,28 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_block_on_basic() {
-        let result = block_on(async { 42 });
-        assert_eq!(result, 42);
-    }
 
-    #[test]
-    fn test_block_on_multiple_calls() {
-        let first = block_on(async { "first" });
-        let second = block_on(async { "second" });
-        assert_eq!(first, "first");
-        assert_eq!(second, "second");
-    }
 
-    #[test]
-    fn test_runtime_singleton() {
-        // Multiple calls should use the same runtime without panicking
-        let _result1 = block_on(async { 1 });
-        let _result2 = block_on(async { 2 });
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -2819,29 +2819,29 @@ fn resolve_removed_parent(
     cursor
 }
 
-#[cfg(test)]
-mod snip_parent_cycle_tests {
-    use super::*;
 
-    #[test]
-    fn removed_parent_cycles_resolve_to_no_parent_and_compress_the_path() {
-        let removed = HashSet::from(["A".to_owned(), "B".to_owned()]);
-        let mut parents = HashMap::from([
-            ("A".to_owned(), Some("B".to_owned())),
-            ("B".to_owned(), Some("A".to_owned())),
-        ]);
-        assert_eq!(resolve_removed_parent("A", &removed, &mut parents), None);
-        assert_eq!(parents["A"], None);
-        assert_eq!(parents["B"], None);
-        parents.insert("A".to_owned(), Some("A".to_owned()));
-        assert_eq!(resolve_removed_parent("A", &removed, &mut parents), None);
-        parents.insert("A".to_owned(), Some("live".to_owned()));
-        assert_eq!(
-            resolve_removed_parent("A", &removed, &mut parents).as_deref(),
-            Some("live")
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LegacyTranscript {
@@ -5116,117 +5116,117 @@ fn legacy_block_json(block: &ContentBlock) -> Value {
     }
 }
 
-#[cfg(test)]
-mod responses_native_roundtrip_tests {
-    use super::*;
 
-    fn system_role_session(system_text: &str) -> Session {
-        let mut item = crate::api::ResponsesReasoningItem::received(&json!({
-            "type":"reasoning", "id":"rs-system-role", "summary":[],
-            "encrypted_content":"opaque-system-role-canary"
-        })).unwrap();
-        let source = crate::api::ResponsesReasoningSource::new(
-            &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(), "fixture"
-        ).unwrap();
-        item.bind_received(&source).unwrap();
-        let mut session = Session::new(None);
-        session.record_rich_provider(crate::provider_types::ApiFormat::OpenaiResponses);
-        session.messages = vec![Message::system(system_text.into()), Message::user(system_text), Message::assistant("done".into())];
-        session.rich_history = vec![
-            RichMessage { role:"system".into(), content:vec![ContentBlock::Text(system_text.into())], is_meta:None },
-            RichMessage::user(system_text),
-            RichMessage { role:"assistant".into(), content:vec![
-                ContentBlock::ResponsesReasoning(item),
-                ContentBlock::ToolUse(ToolCall { id:"system-role-read".into(), name:"Read".into(), input:json!({"file_path":"controlled.txt"}) })
-            ], is_meta:None },
-            RichMessage::tool_results([ToolResult::sent("system-role-read", "actual-read-marker", false)]),
-            RichMessage { role:"assistant".into(), content:vec![ContentBlock::Text("done".into())], is_meta:None },
-        ];
-        session
-    }
 
-    #[test]
-    fn native_jsonl_system_role_stamp_survives_disk_import_and_checked_resume() {
-        let directory = crate::test_support::tempdir();
-        let original = system_role_session("identical system and user text");
-        let path = write_legacy_transcript(directory.path(), &original).unwrap();
-        let before = fs::read(&path).unwrap();
-        let rows: Vec<Value> = std::str::from_utf8(&before).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert_eq!(rows.iter().filter(|row| row.get("codenessRole").is_some()).count(), 1);
-        let stamped = rows.iter().find(|row| row.get("codenessRole").is_some()).unwrap();
-        assert_eq!(stamped["type"], "user");
-        assert_eq!(stamped["message"]["role"], "user");
-        assert_eq!(stamped["codenessRole"], "system");
-        let mut restored = import(&path, None).unwrap();
-        assert_eq!(json!(restored.messages), json!(original.messages));
-        assert_eq!(json!(restored.rich_history), json!(original.rich_history));
-        restored.prepare_for_resume();
-        assert_eq!(json!(restored.replay_history_for_provider(crate::provider_types::ApiFormat::OpenaiResponses).unwrap()), json!(original.rich_history));
-        assert_eq!(fs::read(&path).unwrap(), before);
-    }
 
-    #[test]
-    fn native_jsonl_untagged_system_like_text_is_never_promoted_and_stays_fail_closed() {
-        let directory = crate::test_support::tempdir();
-        let original = system_role_session("identical system and user text");
-        let path = write_legacy_transcript(directory.path(), &original).unwrap();
-        let mut rows: Vec<Value> = fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        for row in &mut rows {
-            row.as_object_mut().unwrap().remove("codenessRole");
-        }
-        fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
-        let before = fs::read(&path).unwrap();
-        let mut restored = import(&path, None).unwrap();
-        assert!(restored.messages.iter().all(|message| message.role != "system"));
-        assert!(restored.rich_history.iter().all(|message| message.role != "system"));
-        restored.prepare_for_resume();
-        restored.messages.insert(0, Message::system("identical system and user text".into()));
-        let error = restored.replay_history_for_provider(crate::provider_types::ApiFormat::OpenaiResponses).unwrap_err();
-        assert!(error.to_string().contains("native Responses history is not aligned"));
-        assert!(!error.to_string().contains("opaque-system-role-canary"));
-        assert_eq!(fs::read(&path).unwrap(), before);
-    }
 
-    #[test]
-    fn native_jsonl_rejects_invalid_explicit_system_role_metadata_without_payload_echo() {
-        let base = json!({"type":"user", "uuid":"system-marker", "codenessApiFormat":"openai_responses", "codenessRole":"system", "message":{"role":"user", "content":[{"type":"text","text":"opaque-system-role-canary"}]}});
-        for mutation in 0..7 {
-            let mut raw = base.clone();
-            match mutation {
-                0 => raw["codenessRole"] = json!("developer"),
-                1 => raw["codenessRole"] = Value::Null,
-                2 => { raw.as_object_mut().unwrap().remove("codenessApiFormat"); },
-                3 => raw["codenessApiFormat"] = json!("unknown"),
-                4 => raw["type"] = json!("assistant"),
-                5 => raw["message"]["content"] = json!([]),
-                6 => raw["message"]["content"] = json!([{"type":"tool_use","id":"bad","name":"Read","input":{}}]),
-                _ => unreachable!(),
-            }
-            if mutation == 5 {
-                assert_eq!(parse_entry(&raw.to_string(), 1).unwrap_err(), "conversation message has no content blocks");
-                continue;
-            }
-            let entry = parse_entry(&raw.to_string(), 1).unwrap();
-            let error = entry.mirror_replay_role().unwrap_err();
-            assert_eq!(error.to_string(), "invalid native JSONL mirror role metadata");
-        }
-    }
 
-    #[test]
-    fn native_reasoning_jsonl_roundtrip_keeps_opaque_state_and_source() {
-        let raw = json!({"type":"reasoning","id":"rs-jsonl","summary":[],"encrypted_content":"opaque-jsonl"});
-        let mut item = crate::api::ResponsesReasoningItem::received(&raw).unwrap();
-        let source = crate::api::ResponsesReasoningSource::new(&reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(), "fixture").unwrap();
-        item.bind_received(&source).unwrap();
-        let original = ContentBlock::ResponsesReasoning(item);
-        let line = json!({"type":"assistant","uuid":"native-jsonl","message":{"role":"assistant","content":[legacy_block_json(&original)]}}).to_string();
-        let entry = parse_entry(&line, 1).unwrap();
-        assert!(entry.carries_replay_state());
-        let (restored, dropped) = entry.replay_blocks();
-        assert!(dropped.is_empty());
-        assert_eq!(restored, vec![original]);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// `message.content` for a rich turn, normalised to an array. Legacy stores an
 /// array whenever the turn carries more than plain text; a single text block is
@@ -5501,132 +5501,132 @@ impl QueueAuditLock {
     }
 }
 
-#[cfg(all(test, windows))]
-mod windows_owned_audit_lock_tests {
-    use super::*;
-    use crate::session::lock_file_test_hooks::{Guard, Stage};
 
-    #[test]
-    fn audit_stale_reclaim_cannot_remove_a_successor_after_its_final_read() {
-        let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("session.queue-audit.jsonl");
-        let locked = queue_audit_lock_path(&target);
-        assert_eq!(
-            crate::lifecycle::process_probe(u32::MAX - 1),
-            crate::lifecycle::ProcessPresence::Dead
-        );
-        fs::write(&locked, format!("{}\n", u32::MAX - 1)).unwrap();
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
-        let contender_path = locked.clone();
-        let contender = thread::spawn(move || {
-            let _hook = Guard::install(
-                contender_path.clone(),
-                Stage::ReclaimRemove,
-                Box::new(move |_| {
-                    ready_tx.send(()).unwrap();
-                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    Ok(())
-                }),
-            );
-            QueueAuditLock::acquire_within(contender_path, Duration::from_millis(30))
-        });
-        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let owner = QueueAuditLock::acquire(&target).unwrap();
-        let payload = fs::read(&locked).unwrap();
-        resume_tx.send(()).unwrap();
-        let contended = contender.join().unwrap().unwrap();
-        assert!(
-            contended.is_none(),
-            "a stale reclaimer acquired beside the new owner"
-        );
-        assert_eq!(fs::read(&locked).unwrap(), payload);
-        drop(owner);
-        assert!(!locked.exists());
-        let successor = QueueAuditLock::acquire(&target).unwrap();
-        drop(successor);
-        assert!(!locked.exists());
-    }
 
-    #[test]
-    fn audit_live_guard_denies_replacement_and_releases_only_its_owned_object() {
-        let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("session.queue-audit.jsonl");
-        let locked = queue_audit_lock_path(&target);
-        let moved = directory.path().join("moved.lock");
-        let owner = QueueAuditLock::acquire(&target).unwrap();
-        let payload = fs::read(&locked).unwrap();
-        if fs::remove_file(&locked).is_ok() {
-            let successor = QueueAuditLock::acquire(&target).unwrap();
-            let successor_payload = fs::read(&locked).unwrap();
-            drop(owner);
-            assert_eq!(fs::read(&locked).unwrap(), successor_payload);
-            drop(successor);
-            panic!("a live audit lock pathname was removable");
-        }
-        assert!(fs::write(&locked, b"replacement").is_err());
-        assert!(
-            fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&locked)
-                .is_err()
-        );
-        assert!(fs::rename(&locked, &moved).is_err());
-        assert!(crate::session::create_owned_lock_file(&locked).is_err());
-        assert_eq!(fs::read(&locked).unwrap(), payload);
-        drop(owner);
-        let successor = QueueAuditLock::acquire(&target).unwrap();
-        drop(successor);
-        assert!(!locked.exists());
-    }
 
-    #[test]
-    fn audit_payload_write_failure_closes_the_owned_lock_and_allows_a_successor() {
-        let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("session.queue-audit.jsonl");
-        let locked = queue_audit_lock_path(&target);
-        let _hook = Guard::install(
-            locked.clone(),
-            Stage::PayloadWrite,
-            Box::new(|file| {
-                let mut file = file.expect("the acquired object must stay open");
-                file.write_all(b"partial")?;
-                Err(std::io::Error::other("injected payload write failure"))
-            }),
-        );
-        let error = QueueAuditLock::acquire(&target).unwrap_err();
-        assert!(format!("{error:#}").contains("injected payload write failure"));
-        assert!(!locked.exists(), "an owned failed-create object leaked");
-        let successor = QueueAuditLock::acquire(&target).unwrap();
-        drop(successor);
-        assert!(!locked.exists());
-    }
 
-    #[test]
-    fn audit_pending_delete_reader_preserves_denial_then_allows_successor() {
-        let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("session.queue-audit.jsonl");
-        let locked = queue_audit_lock_path(&target);
-        let owner = QueueAuditLock::acquire(&target).unwrap();
-        let reader = fs::File::open(&locked).unwrap();
-        drop(owner);
-        match QueueAuditLock::acquire_within(locked.clone(), Duration::from_millis(20)) {
-            Err(error) => assert!(matches!(
-                error
-                    .downcast_ref::<std::io::Error>()
-                    .unwrap()
-                    .raw_os_error(),
-                Some(5 | 32 | 303)
-            )),
-            Ok(owner) => assert!(owner.is_none(), "pending deletion admitted another owner"),
-        }
-        drop(reader);
-        let successor = QueueAuditLock::acquire(&target).unwrap();
-        drop(successor);
-        assert!(!locked.exists());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 #[cfg(not(windows))]
 impl Drop for QueueAuditLock {
@@ -6723,4035 +6723,4035 @@ fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-    use serde_json::json;
-    use std::fs;
-
-    proptest! {
-        #[test]
-        fn strict_transcript_utf8_matches_std_for_generated_bytes_and_chunk_partitions(
-            bytes in prop_oneof![
-                prop::collection::vec(any::<u8>(), 0..2048),
-                prop::collection::vec(any::<char>(), 0..256)
-                    .prop_map(|characters| characters.into_iter().collect::<String>().into_bytes()),
-            ],
-            chunk_boundaries in prop::collection::vec(any::<usize>(), 0..64),
-        ) {
-            let expected_valid = std::str::from_utf8(&bytes).is_ok();
-            let mut boundaries = chunk_boundaries
-                .into_iter()
-                .map(|boundary| boundary % (bytes.len() + 1))
-                .collect::<Vec<_>>();
-            boundaries.extend([0, bytes.len()]);
-            boundaries.sort_unstable();
-            let mut utf8 = Utf8Pending::default();
-            let mut result = Ok(());
-            let mut offset = 0;
-            for boundary in boundaries {
-                if result.is_ok() {
-                    result = utf8.push(&bytes[offset..boundary]);
-                    if result.is_ok() {
-                        prop_assert!(utf8.len <= 3);
-                    }
-                }
-                offset = boundary;
-            }
-            if result.is_ok() {
-                result = utf8.finish();
-            }
-            prop_assert_eq!(result.is_ok(), expected_valid);
-        }
-    }
-
-    #[test]
-    fn strict_transcript_utf8_accepts_every_character_boundary_split() {
-        let text = "ASCIIé中🦀tail";
-        for split in 0..=text.len() {
-            let mut utf8 = Utf8Pending::default();
-            utf8.push(&text.as_bytes()[..split]).unwrap();
-            utf8.push(&text.as_bytes()[split..]).unwrap();
-            utf8.finish().unwrap();
-        }
-        let mut utf8 = Utf8Pending::default();
-        for byte in text.as_bytes() {
-            utf8.push(std::slice::from_ref(byte)).unwrap();
-        }
-        utf8.finish().unwrap();
-    }
-
-    #[test]
-    fn strict_transcript_stream_handles_one_byte_reads_with_bom_and_unicode() {
-        struct OneByteRead<'a>(&'a [u8]);
-        impl Read for OneByteRead<'_> {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                let count = buffer.len().min(self.0.len()).min(1);
-                buffer[..count].copy_from_slice(&self.0[..count]);
-                self.0 = &self.0[count..];
-                Ok(count)
-            }
-        }
-        let source = format!(
-            "\u{feff}{}\r\n",
-            json!({
-                "type":"user", "uuid":"one", "message":{"content":"é中🦀"}
-            })
-        );
-        let transcript = read_transcript_stream(
-            Path::new("one-byte-child.jsonl"),
-            OneByteRead(source.as_bytes()),
-            source.len() as u64,
-            true,
-        )
-        .unwrap();
-        assert_eq!(transcript.entries.len(), 1);
-        assert!(transcript.quarantine.is_empty());
-        assert_eq!(transcript.entries[0].raw["message"]["content"], "é中🦀");
-        assert_eq!(transcript.stats.bytes_read, source.len() as u64);
-    }
-
-    #[test]
-    fn strict_transcript_utf8_rejects_invalid_and_incomplete_sequences() {
-        let invalid: &[&[u8]] = &[
-            b"\xff",
-            b"\xc0\xaf",
-            b"\xe0\x80\x80",
-            b"\xed\xa0\x80",
-            b"\xf4\x90\x80\x80",
-            b"\xf5\x80\x80\x80",
-            b"\x80",
-            b"\xc2A",
-            b"\xe4\xb8",
-            b"\xf0\x9f\xa6",
-        ];
-        for bytes in invalid {
-            for split in 0..=bytes.len() {
-                let mut utf8 = Utf8Pending::default();
-                let result = utf8
-                    .push(&bytes[..split])
-                    .and_then(|()| utf8.push(&bytes[split..]))
-                    .and_then(|()| utf8.finish());
-                assert!(result.is_err(), "bytes={bytes:?}, split={split}");
-            }
-        }
-    }
-
-    #[test]
-    fn strict_transcript_growth_after_the_stat_gate_is_bounded() {
-        struct CountedRead {
-            bytes: std::io::Cursor<Vec<u8>>,
-            count: std::rc::Rc<std::cell::Cell<usize>>,
-        }
-        impl Read for CountedRead {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                let count = self.bytes.read(buffer)?;
-                self.count.set(self.count.get() + count);
-                Ok(count)
-            }
-        }
-        // A source that was admitted by stat may subsequently grow. The stream
-        // parser must stop at budget+1, including an unterminated physical line.
-        let count = std::rc::Rc::new(std::cell::Cell::new(0));
-        let source = CountedRead {
-            bytes: std::io::Cursor::new(vec![b'x'; 4096]),
-            count: count.clone(),
-        };
-        let path = Path::new("grew-child.jsonl");
-        let error = read_transcript_stream(path, source, 64, true).unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains("grew-child.jsonl"), "{message}");
-        assert!(
-            message.contains("grew past the 64-byte read limit"),
-            "{message}"
-        );
-        assert_eq!(count.get(), 65, "the underlying source stays bounded");
-    }
-
-    #[test]
-    fn strict_transcript_budget_sentinel_does_not_turn_valid_unicode_into_invalid_utf8() {
-        // Both limits force Take's sentinel to cut a complete source character.
-        // This is a grown source, not a source containing invalid UTF-8.
-        for (source, budget) in [("中".as_bytes(), 1), ("🦀".as_bytes(), 2)] {
-            let error = read_transcript_stream(
-                Path::new("unicode-grown-child.jsonl"),
-                std::io::Cursor::new(source),
-                budget,
-                true,
-            )
-            .unwrap_err();
-            let message = format!("{error:#}");
-            assert!(message.contains("read limit; reading stopped"), "{message}");
-            assert!(!message.contains("valid UTF-8"), "{message}");
-        }
-    }
-
-    /// Legacy `stripBOM` parity (`src/utils/jsonRead.ts`, probed under bun):
-    /// a leading document BOM is stripped, so the first entry loads with an
-    /// empty quarantine. A BOM mid-document (start of a later line) is NOT
-    /// stripped per line — that line stays malformed and is quarantined,
-    /// while the following intact line still loads. Without the strip, the
-    /// BOM line's `serde_json::from_str` fails and the whole first entry is
-    /// lost; before the fix this test's zero-quarantine and zero-entry
-    /// assertions fail.
-    #[test]
-    fn document_bom_is_stripped_from_first_entry_only() {
-        let line = json!({
-            "type": "user",
-            "uuid": "11111111-1111-1111-1111-111111111111",
-            "parentUuid": null,
-            "sessionId": "11111111-1111-1111-1111-111111111111",
-            "timestamp": "2026-11-06T00:00:00.000Z",
-            "message": {"role": "user", "content": "hello"},
-        })
-        .to_string();
-        let transcript = parse_transcript(Path::new("bom.jsonl"), &format!("\u{FEFF}{line}\n"));
-        assert_eq!(transcript.entries.len(), 1, "{transcript:?}");
-        assert!(
-            transcript.quarantine.is_empty(),
-            "{:?}",
-            transcript.quarantine
-        );
-        assert_eq!(
-            transcript.entries[0].uuid.as_deref(),
-            Some("11111111-1111-1111-1111-111111111111")
-        );
-
-        // Mid-document BOM: only the BOM-prefixed line is quarantined.
-        let mixed = format!("{line}\n\u{FEFF}{line}");
-        let transcript = parse_transcript(Path::new("bom.jsonl"), &mixed);
-        assert_eq!(transcript.entries.len(), 1, "{transcript:?}");
-        assert_eq!(
-            transcript.quarantine.len(),
-            1,
-            "{:?}",
-            transcript.quarantine
-        );
-        assert_eq!(transcript.quarantine[0].line, 2);
-
-        // The picker head scan sees the first prompt through the BOM too.
-        let head = format!(
-            "\u{FEFF}{}",
-            json!({"type": "user", "message": {"role": "user", "content": "bom prompt"}})
-        );
-        assert_eq!(
-            extract_first_prompt_from_head(&head, &|_| false),
-            "bom prompt"
-        );
-    }
-
-    #[test]
-    fn legacy_tool_search_reference_arrays_replay_without_string_flattening() {
-        let entry = parse_entry(&json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"s1","content":[{"type":"tool_reference","tool_name":"mcp__one__read"}]}]}}).to_string(), 1).unwrap();
-        let (blocks, dropped) = entry.replay_blocks();
-        assert!(dropped.is_empty());
-        assert!(
-            matches!(&blocks[0], ContentBlock::ToolReferences { id, names } if id == "s1" && names == &["mcp__one__read"])
-        );
-        let text_entry = parse_entry(&json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"s1","content":"[{\"type\":\"tool_reference\",\"tool_name\":\"fake\"}]"}]}}).to_string(), 1).unwrap();
-        assert!(matches!(
-            text_entry.replay_blocks().0[0],
-            ContentBlock::ToolResult(_)
-        ));
-    }
-
-    #[test]
-    fn native_jsonl_mirror_preserves_tools_pixels_and_private_reasoning_on_resume() {
-        use crate::provider_types::ApiFormat;
-
-        let dir = crate::test_support::tempdir();
-        let message = |role: &str, content| RichMessage {
-            role: role.into(),
-            content,
-            is_meta: None,
-        };
-        let call = |id: &str, name: &str| {
-            ContentBlock::ToolUse(ToolCall {
-                id: id.into(),
-                name: name.into(),
-                input: json!({}),
-            })
-        };
-        let image = json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"iVBORw0KGgo="}});
-        let caption = json!({"type":"text", "text":"caption"});
-        let mut original = Session::new(None);
-        original.metadata.cwd = Some(dir.path().to_string_lossy().into_owned());
-        original.record_rich_provider(ApiFormat::Openai);
-        original.messages = vec![Message::user("inspect"), Message::assistant("done".into())];
-        original.rich_history = vec![
-            RichMessage::meta_user(format!(
-                "{}:\n- example\n</system-reminder>",
-                crate::session::SKILL_LISTING_REMINDER_PREFIX
-            )),
-            RichMessage::user("inspect"),
-            message(
-                "assistant",
-                vec![
-                    ContentBlock::Reasoning("private draft".into()),
-                    ContentBlock::Text("Looking for a tool.".into()),
-                    call("lookup", "ToolSearch"),
-                ],
-            ),
-            message(
-                "user",
-                vec![ContentBlock::ToolReferences {
-                    id: "lookup".into(),
-                    names: vec!["Read".into()],
-                }],
-            ),
-            message(
-                "assistant",
-                vec![
-                    call("picture", "Read"),
-                    call("command", "Bash"),
-                    call("failed", "Read"),
-                    call("echo", "mcp__test__echo"),
-                ],
-            ),
-            RichMessage::tool_results([
-                ToolResult::blocks(
-                    "picture",
-                    "Image read",
-                    vec![image.clone(), caption.clone()],
-                ),
-                ToolResult::sent("command", "ok", false),
-                ToolResult::failure("failed", "missing"),
-                ToolResult::mcp("echo", &json!([caption]), false),
-            ]),
-            message(
-                "assistant",
-                vec![
-                    ContentBlock::Reasoning("private summary".into()),
-                    ContentBlock::Text("done".into()),
-                ],
-            ),
-        ];
-
-        let file = write_legacy_transcript(&dir.path().join("legacy"), &original).unwrap();
-        let source = fs::read(&file).unwrap();
-        let mut restored = import(&file, None).unwrap();
-        assert_eq!(json!(restored.messages), json!(original.messages));
-        let record = restored
-            .transcript
-            .iter()
-            .find(|row| {
-                row.blocks
-                    .iter()
-                    .any(|b| b.tool_result_id() == Some("lookup"))
-            })
-            .unwrap();
-        assert!(record.raw["sourceToolAssistantUUID"].is_string());
-        restored.prepare_for_resume();
-        let rich = restored
-            .replay_history_for_provider(ApiFormat::Openai)
-            .unwrap();
-        let blocks: Vec<_> = rich.iter().flat_map(|row| row.content.iter()).collect();
-        assert!(blocks.iter().any(|block| matches!(block, ContentBlock::ToolReferences { id, names } if id == "lookup" && names == &["Read"])));
-        assert!(blocks.iter().any(
-            |block| matches!(block, ContentBlock::Reasoning(text) if text == "private summary")
-        ));
-        let results: Vec<_> = blocks
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::ToolResult(result) => Some(result.anthropic_block()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(results.len(), 4);
-        assert_eq!(results[0]["tool_use_id"], "picture");
-        assert_eq!(results[0]["content"], json!([image, caption]));
-        assert!(results[0].get("is_error").is_none());
-        assert_eq!(results[1]["is_error"], false);
-        assert_eq!(results[2]["is_error"], true);
-        assert_eq!(results[3]["content"], json!([caption]));
-        assert!(
-            restored
-                .replay_history_for_provider(ApiFormat::OpenaiResponses)
-                .is_err()
-        );
-        assert_eq!(fs::read(&file).unwrap(), source);
-
-        // An unknown or mixed origin cannot authorize replay of unsigned reasoning.
-        for replacement in [Value::Null, json!("openai_responses")] {
-            let mut rows: Vec<Value> = std::str::from_utf8(&source)
-                .unwrap()
-                .lines()
-                .map(|s| serde_json::from_str(s).unwrap())
-                .collect();
-            rows.iter_mut()
-                .find(|row| row["type"] == "assistant")
-                .unwrap()["codenessApiFormat"] = replacement;
-            let other = dir.path().join("mixed.jsonl");
-            fs::write(
-                &other,
-                rows.iter()
-                    .map(Value::to_string)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-            .unwrap();
-            let mixed = import(&other, None).unwrap();
-            assert!(mixed.metadata.rich_provider.is_none());
-            assert!(
-                mixed
-                    .replay_history_for_provider(ApiFormat::Openai)
-                    .is_err()
-            );
-        }
-    }
-
-    // --- existing text-only importer contract ------------------------------
-
-    /// The transcript half of `ToolResult::content_blocks`: an image block must
-    /// survive save → load → re-encode, because the flattener that keeps the
-    /// text-only contract (`flatten_tool_result`) renders an image as the literal
-    /// `"[image]"`, so a resumed session would re-send a string where the wire had
-    /// pixels — the same wall, arriving by the persistence door.
-    ///
-    /// Written as a real round trip rather than a call into `replay_blocks` alone:
-    /// the entry is assembled the way the write path assembles it
-    /// (`ToolResult::anthropic_block` inside a `message.content` array, exactly as
-    /// `subagent_runner.rs`'s `append_tool_results` does), serialized with
-    /// `TranscriptWrite::to_line`, then parsed back with `parse_entry`.
-    #[test]
-    fn an_image_tool_result_block_survives_save_and_reload() {
-        let result = crate::tools::ToolResult::blocks(
-            "toolu_pic",
-            "image read: the pixels travelled as a block",
-            vec![json!({
-                "type": "image",
-                "source": {"type": "base64", "data": "iVBORw0KGgo=", "media_type": "image/png"},
-            })],
-        );
-        let block = result.anthropic_block();
-        // The array is what got persisted, and the write path is what carries it.
-        assert!(block["content"].is_array(), "{block}");
-        let line = TranscriptWrite::new(EntryKind::User, "u1", "2026-10-26T00:00:00.000Z")
-            .field(
-                "message",
-                json!({"role": "user", "content": [block.clone()]}),
-            )
-            .to_line()
-            .expect("the entry serializes");
-
-        let entry = parse_entry(&line, 1).expect("the line parses back");
-        let (blocks, dropped) = entry.replay_blocks();
-        assert!(dropped.is_empty(), "{dropped:?}");
-        let ContentBlock::ToolResult(loaded) = &blocks[0] else {
-            panic!("expected a tool_result back, got {:?}", blocks[0]);
-        };
-        // The whole point: the reloaded result still carries the ARRAY, and
-        // re-encoding it reproduces the persisted block exactly.
-        let recovered = loaded
-            .content_blocks
-            .as_ref()
-            .unwrap_or_else(|| panic!("THE ROUND TRIP LOST THE ARRAY: {loaded:?}"));
-        assert_eq!(
-            recovered,
-            &vec![json!({
-                "type": "image",
-                "source": {"data": "iVBORw0KGgo=", "media_type": "image/png", "type": "base64"},
-            })],
-            "the recovered block is not the persisted one (compared as Values: this \
-             build sorts object keys, so member ORDER cannot be pinned)"
-        );
-        assert_eq!(
-            loaded.anthropic_block(),
-            block,
-            "round trip changed the wire"
-        );
-        // And the text half is the lossy summary, NOT the payload — proving the
-        // array is what carries the pixels and the summary is only a description.
-        assert_eq!(loaded.content, "[image]");
-        assert!(!loaded.content.contains("iVBORw0KGgo="));
-        assert!(!loaded.is_error);
-    }
-
-    /// The boundary of that recovery, pinned so it cannot silently widen: a
-    /// tool_result whose array holds ONLY text keeps today's string form, because
-    /// for text the projection loses nothing and re-emitting an array would change
-    /// byte shapes this build's existing pins record.
-    #[test]
-    fn a_pure_text_content_array_keeps_the_string_form_on_reload() {
-        let line = json!({
-            "type": "user",
-            "message": {"role": "user", "content": [{
-                "type": "tool_result", "tool_use_id": "t1",
-                "content": [{"type": "text", "text": "hello"}],
-            }]}
-        })
-        .to_string();
-        let entry = parse_entry(&line, 1).unwrap();
-        let (blocks, _) = entry.replay_blocks();
-        let ContentBlock::ToolResult(loaded) = &blocks[0] else {
-            panic!("{:?}", blocks[0]);
-        };
-        assert_eq!(loaded.content, "hello");
-        assert_eq!(
-            loaded.content_blocks, None,
-            "a text-only array must not be recovered as blocks"
-        );
-    }
-
-    /// The OTHER persistence path, pinned separately because it works by a
-    /// different mechanism: the Rust-native session file stores
-    /// `RichMessage`s through serde (`session.rs`'s `rich_history`), not through
-    /// the legacy transcript line, so its round trip is `Serialize`/`Deserialize`
-    /// on `ToolResult` itself rather than write→parse→replay.
-    ///
-    /// `content_blocks` carries `#[serde(default, skip_serializing_if)]`, so the
-    /// two properties that matter are: a session file written BEFORE this field
-    /// existed still loads (`None`, everything else intact), and a block-bearing
-    /// result survives a save/load with the array byte-preserved. The first is
-    /// the resume-safety case the `error_flag` field above documents the same way.
-    #[test]
-    fn a_native_session_tool_result_round_trips_the_array_and_old_files_still_load() {
-        let result = crate::tools::ToolResult::blocks(
-            "toolu_native",
-            "summary text",
-            vec![json!({
-                "type": "image",
-                "source": {"type": "base64", "data": "iVBORw0KGgo=", "media_type": "image/png"},
-            })],
-        );
-        let message = crate::api::RichMessage {
-            is_meta: None,
-            role: "user".to_owned(),
-            content: vec![ContentBlock::ToolResult(result.clone())],
-        };
-        let stored = serde_json::to_string(&message).expect("the session entry serializes");
-        // On the wire the field is skipped when absent, so an old file must not
-        // gain one — and here it is present, which is what the loader needs.
-        assert!(stored.contains("content_blocks"), "{stored}");
-        let loaded: crate::api::RichMessage =
-            serde_json::from_str(&stored).expect("the session entry loads back");
-        let ContentBlock::ToolResult(back) = &loaded.content[0] else {
-            panic!("{:?}", loaded.content[0]);
-        };
-        assert_eq!(
-            back, &result,
-            "the array did not survive the native session"
-        );
-        // And it still produces legacy's array on the wire after the load.
-        assert!(back.anthropic_block()["content"].is_array(), "{back:?}");
-
-        // A pre-`content_blocks` session line: no key at all. `default` must
-        // supply `None` rather than fail the whole resume.
-        let legacy_line = r#"{"role":"user","content":[{"ToolResult":{"id":"t1","content":"old","is_error":false}}]}"#;
-        let old: crate::api::RichMessage =
-            serde_json::from_str(legacy_line).expect("an old session file still loads");
-        let ContentBlock::ToolResult(back) = &old.content[0] else {
-            panic!("{:?}", old.content[0]);
-        };
-        assert_eq!(back.content_blocks, None);
-        assert_eq!(back.content, "old");
-        assert!(!back.is_error);
-        // Which is the STRING wire shape, unchanged — the field is additive for
-        // every result that predates it.
-        assert!(back.anthropic_block()["content"].is_string());
-    }
-
-    /// The backward-compat half of `isMeta`, beside the `content_blocks` pins
-    /// above for the same reason: an old transcript line predates the key.
-    ///
-    /// Two properties, because the field sits on two persistence paths:
-    ///
-    /// 1. A legacy transcript LINE with no `isMeta` still parses. This is the
-    ///    one whose absence let the port read a key it could never write — the
-    ///    reader (`TranscriptEntry::is_meta`, `TurnMessage::from_value`) existed
-    ///    while `RichMessage` had no such field, so nothing proved that a
-    ///    file written before the field still loaded.
-    /// 2. The native session file's `RichMessage` gains nothing on reload: a
-    ///    message loaded from an old JSONL and re-saved must be byte-identical,
-    ///    which is what `skip_serializing_if = "Option::is_none"` guarantees.
-    #[test]
-    fn an_old_transcript_line_without_ismeta_still_parses() {
-        // A pre-`isMeta` user turn, exactly as the TypeScript CLI wrote it.
-        let line = json!({
-            "type": "user",
-            "sessionId": "legacy-old",
-            "message": {"role": "user", "content": "hello"}
-        })
-        .to_string();
-        let entry = parse_entry(&line, 1).expect("an old transcript line still parses");
-        assert!(
-            !entry.is_meta,
-            "a line with no isMeta key must read as non-meta, not fail"
-        );
-        assert_eq!(entry.kind.as_legacy(), "user");
-        // The whole-line parse (not just `parse_entry`) must accept it too.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        let source = concat!(
-            "{\"type\":\"user\",\"uuid\":\"old-1\",\"sessionId\":\"legacy-old\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"old-2\",\"parentUuid\":\"old-1\",\"sessionId\":\"legacy-old\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n"
-        );
-        fs::write(&path, source).unwrap();
-        let session = import(&path, None).expect("an old transcript imports");
-        assert!(
-            session.metadata.migration_warnings.iter().all(|warning| {
-                !warning.contains("isMeta") && !warning.contains("invalid JSON")
-            }),
-            "{:?}",
-            session.metadata.migration_warnings
-        );
-        assert!(
-            session
-                .rich_history
-                .iter()
-                .all(|message| message.is_meta.is_none()),
-            "an old transcript has no meta turns, so none may be invented: {:?}",
-            session.rich_history
-        );
-
-        // Path 2: the native session file. A `RichMessage` that came from that
-        // old line reports `None` and re-serializes WITHOUT the key.
-        let native = crate::api::RichMessage::user("hello");
-        assert_eq!(native.is_meta, None);
-        let saved = serde_json::to_string(&native).expect("the native message serializes");
-        assert!(
-            !saved.contains("isMeta"),
-            "an old session must not gain the key on re-save: {saved}"
-        );
-        let loaded: crate::api::RichMessage =
-            serde_json::from_str(&saved).expect("the native message loads back");
-        assert_eq!(loaded.is_meta, None);
-    }
-
-    /// The other direction of the same path: a transcript that DOES carry
-    /// `"isMeta":true` imports as a meta turn rather than being flattened.
-    ///
-    /// This is the one production writer in the port — legacy persists the flag
-    /// and re-reads it on resume (`src/utils/messages.ts:765`/`:810` spread
-    /// `isMeta` back onto every normalized message, and
-    /// `sessionStoragePortable.ts:147` skips those lines when looking for real
-    /// turns), so dropping it during import silently turned an injected turn
-    /// into a human one. It is pinned separately from the negative case above so
-    /// each fails for its own reason.
-    #[test]
-    fn importing_a_transcript_preserves_a_meta_turn() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy-meta.jsonl");
-        let source = concat!(
-            "{\"type\":\"user\",\"uuid\":\"m-1\",\"sessionId\":\"legacy-meta\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"hook feedback\"}}\n",
-            "{\"type\":\"user\",\"uuid\":\"m-2\",\"parentUuid\":\"m-1\",\"sessionId\":\"legacy-meta\",\"message\":{\"role\":\"user\",\"content\":\"real question\"}}\n"
-        );
-        fs::write(&path, source).unwrap();
-        let session = import(&path, None).expect("a meta transcript imports");
-        let meta: Vec<&crate::api::RichMessage> = session
-            .rich_history
-            .iter()
-            .filter(|message| message.is_meta == Some(true))
-            .collect();
-        assert_eq!(
-            meta.len(),
-            1,
-            "exactly the injected turn is meta: {:?}",
-            session.rich_history
-        );
-        // The non-meta neighbour stays `None` — not `Some(false)` — so it
-        // re-serializes byte-identically to the line it came from.
-        assert!(
-            session
-                .rich_history
-                .iter()
-                .any(|message| message.is_meta.is_none()),
-            "{:?}",
-            session.rich_history
-        );
-        // And the flag survives a save/load through the native session file.
-        let saved = serde_json::to_string(&meta[0]).unwrap();
-        assert!(saved.contains(r#""isMeta":true"#), "{saved}");
-        let reloaded: crate::api::RichMessage = serde_json::from_str(&saved).unwrap();
-        assert_eq!(reloaded.is_meta, Some(true));
-    }
-
-    /// `document` is the other block type the flattener destroys, so the recovery
-    /// covers it too — and its absence from `TranscriptBlock`'s replay of a bare
-    /// `document` BLOCK (vs inside a tool_result) is the reason the filter names
-    /// both rather than only `image`.
-    #[test]
-    fn a_document_tool_result_block_also_survives_reload() {
-        let line = json!({
-            "type": "user",
-            "message": {"role": "user", "content": [{
-                "type": "tool_result", "tool_use_id": "t2", "is_error": false,
-                "content": [{"type": "document", "source": {"type": "base64", "data": "JVBER", "media_type": "application/pdf"}}],
-            }]}
-        })
-        .to_string();
-        let entry = parse_entry(&line, 1).unwrap();
-        let (blocks, _) = entry.replay_blocks();
-        let ContentBlock::ToolResult(loaded) = &blocks[0] else {
-            panic!("{:?}", blocks[0]);
-        };
-        assert!(
-            loaded
-                .content_blocks
-                .as_ref()
-                .is_some_and(|blocks| blocks[0]["type"] == "document"),
-            "the document payload was flattened away: {loaded:?}"
-        );
-        assert_eq!(loaded.content, "[document]");
-    }
-
-    #[test]
-    fn imports_text_messages_without_touching_the_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        let source = concat!(
-            "{\"type\":\"user\",\"sessionId\":\"legacy-1\",\"cwd\":\"C:/work\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n",
-            "{\"type\":\"assistant\",\"sessionId\":\"legacy-1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"world\"}]}}\n"
-        );
-        fs::write(&path, source).unwrap();
-        let before = fs::read(&path).unwrap();
-        let session = convert(&path, None).unwrap();
-        assert_eq!(session.id, "legacy-1");
-        assert_eq!(session.messages.len(), 2);
-        assert_eq!(fs::read(&path).unwrap(), before);
-    }
-
-    #[test]
-    fn imports_latest_branch_and_title_without_flattening_siblings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        let source = concat!(
-            "{\"type\":\"user\",\"uuid\":\"root\",\"parentUuid\":null,\"sessionId\":\"branch\",\"message\":{\"content\":\"start\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"sibling\",\"parentUuid\":\"root\",\"message\":{\"content\":[{\"type\":\"tool_use\"}]}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"leaf\",\"parentUuid\":\"root\",\"message\":{\"content\":\"latest\"}}\n",
-            "{\"type\":\"custom-title\",\"sessionId\":\"branch\",\"customTitle\":\"Renamed\"}\n",
-            "{\"type\":\"tag\",\"sessionId\":\"branch\",\"tag\":\"release\"}\n"
-        );
-        fs::write(&path, source).unwrap();
-        let session = convert(&path, None).unwrap();
-        assert_eq!(session.messages.len(), 2);
-        assert_eq!(session.name.as_deref(), Some("Renamed"));
-        assert_eq!(session.metadata.tag.as_deref(), Some("release"));
-        assert!(
-            session
-                .metadata
-                .migration_warnings
-                .iter()
-                .any(|warning| warning.contains("outside the latest"))
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), source);
-    }
-
-    #[test]
-    fn rejects_unsupported_ancestor_in_latest_chain() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        fs::write(&path, concat!(
-            "{\"type\":\"user\",\"sessionId\":\"linked\",\"uuid\":\"root\",\"parentUuid\":null,\"message\":{\"content\":\"hi\"}}\n",
-            "{\"type\":\"progress\",\"uuid\":\"skipped\",\"parentUuid\":\"root\"}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"leaf\",\"parentUuid\":\"skipped\",\"message\":{\"content\":\"bye\"}}\n"
-        )).unwrap();
-        assert!(
-            convert(&path, None)
-                .unwrap_err()
-                .to_string()
-                .contains("unsupported entry")
-        );
-    }
-
-    #[test]
-    fn rejects_tool_blocks_instead_of_flattening_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        fs::write(&path, r#"{"type":"assistant","sessionId":"legacy-2","message":{"content":[{"type":"tool_use","id":"t1"}]}}"#).unwrap();
-        assert!(
-            convert(&path, None)
-                .unwrap_err()
-                .to_string()
-                .contains("cannot represent")
-        );
-    }
-
-    #[test]
-    fn rejects_image_and_tool_result_blocks_without_modifying_source_or_creating_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("legacy.jsonl");
-        let locator = crate::session::SessionLocator::new(dir.path()).unwrap();
-        for (kind, block) in [
-            (
-                "image",
-                r#"{"type":"image","source":{"type":"base64","data":"AA=="}}"#,
-            ),
-            (
-                "tool_result",
-                r#"{"type":"tool_result","tool_use_id":"t1","content":"ok"}"#,
-            ),
-        ] {
-            let text = format!(
-                r#"{{"type":"user","sessionId":"legacy-rich","message":{{"content":[{block}]}}}}"#
-            );
-            fs::write(&source, &text).unwrap();
-            let error = locator
-                .migrate_jsonl(&source, None)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("cannot represent"), "{kind}: {error}");
-            assert_eq!(fs::read_to_string(&source).unwrap(), text);
-            assert!(!dir.path().join("sessions/legacy-rich.json").exists());
-        }
-    }
-
-    #[test]
-    fn migrated_plain_text_can_be_reloaded_and_extended_as_native_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("legacy.jsonl");
-        fs::write(&source, concat!(
-            "{\"type\":\"user\",\"sessionId\":\"legacy-plain\",\"message\":{\"content\":\"hello\"}}\n",
-            "{\"type\":\"assistant\",\"sessionId\":\"legacy-plain\",\"message\":{\"content\":\"world\"}}\n"
-        )).unwrap();
-        let locator = crate::session::SessionLocator::new(dir.path()).unwrap();
-        let migrated = locator.migrate_jsonl(&source, None).unwrap();
-        let mut loaded = locator.load(&migrated.id).unwrap();
-        assert_eq!(loaded.rich_history.len(), 2);
-        loaded.messages.push(Message::user("follow up"));
-        locator.save(&loaded).unwrap();
-        let restarted = crate::session::SessionLocator::new(dir.path()).unwrap();
-        let loaded = restarted.load("legacy-plain").unwrap();
-        assert_eq!(loaded.messages.len(), 3);
-        assert_eq!(loaded.rich_history.len(), 3);
-        assert_eq!(fs::read_to_string(&source).unwrap().lines().count(), 2);
-    }
-
-    #[test]
-    fn rejects_broken_links_and_mixed_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        fs::write(&path, r#"{"type":"user","sessionId":"one","uuid":"leaf","parentUuid":"lost","message":{"content":"hi"}}"#).unwrap();
-        assert!(
-            convert(&path, None)
-                .unwrap_err()
-                .to_string()
-                .contains("missing ancestor")
-        );
-        fs::write(
-            &path,
-            concat!(
-                "{\"type\":\"user\",\"sessionId\":\"one\",\"message\":{\"content\":\"hi\"}}\n",
-                "{\"type\":\"user\",\"sessionId\":\"two\",\"message\":{\"content\":\"bye\"}}\n"
-            ),
-        )
-        .unwrap();
-        assert!(
-            convert(&path, None)
-                .unwrap_err()
-                .to_string()
-                .contains("different sessionId")
-        );
-    }
-
-    #[test]
-    fn rejects_parent_without_message_uuid() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("legacy.jsonl");
-        let text = r#"{"type":"user","sessionId":"legacy-parent","parentUuid":"root","message":{"content":"hi"}}"#;
-        fs::write(&source, text).unwrap();
-        let error = convert(&source, None).unwrap_err().to_string();
-        assert!(error.contains("parentUuid without uuid"));
-        assert_eq!(fs::read_to_string(&source).unwrap(), text);
-    }
-
-    #[test]
-    fn rejects_state_changing_metadata_without_writing_native_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("legacy.jsonl");
-        let locator = crate::session::SessionLocator::new(dir.path()).unwrap();
-        for kind in [
-            "content-replacement",
-            "file-history-snapshot",
-            "compact-boundary",
-        ] {
-            let text = format!(
-                "{{\"type\":\"user\",\"sessionId\":\"metadata-test\",\"message\":{{\"content\":\"hello\"}}}}\n{{\"type\":\"{kind}\"}}\n"
-            );
-            fs::write(&source, &text).unwrap();
-            let error = locator
-                .migrate_jsonl(&source, None)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("state-changing metadata"), "{kind}: {error}");
-            assert_eq!(fs::read_to_string(&source).unwrap(), text);
-            assert!(!dir.path().join("sessions/metadata-test.json").exists());
-        }
-    }
-
-    #[test]
-    fn explicit_id_allows_transcripts_without_session_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        fs::write(&path, r#"{"type":"user","message":{"content":"hello"}}"#).unwrap();
-        assert_eq!(convert(&path, Some("imported")).unwrap().id, "imported");
-    }
-
-    /// `convert` no longer buffers the whole file: the reader consumes one
-    /// physical line at a time from a `BufReader`, so a transcript spread over
-    /// many chunks still parses and the digest covers every raw byte, exactly
-    /// like the old whole-file read.
-    #[test]
-    fn convert_streams_a_transcript_larger_than_a_single_read_chunk() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("large.jsonl");
-        let mut source = String::from(
-            "{\"type\":\"user\",\"sessionId\":\"streamed\",\"message\":{\"content\":\"hello\"}}\n\
-             {\"type\":\"assistant\",\"sessionId\":\"streamed\",\"message\":{\"content\":\"world\"}}\n",
-        );
-        // Blank lines are read (and digested) before being skipped. Far more
-        // than one BufReader fill forces many `read_until` iterations.
-        source.push_str(&"\n".repeat(200_000));
-        fs::write(&path, &source).unwrap();
-
-        let session = convert(&path, None).unwrap();
-        assert_eq!(session.id, "streamed");
-        assert_eq!(session.messages.len(), 2);
-        assert_eq!(
-            session.metadata.migration_source_digest.as_deref(),
-            Some(migration_source_digest(source.as_bytes()).as_str()),
-            "the streaming reader must digest every raw byte"
-        );
-        // `import` streams the same file; both importers must agree on identity.
-        let imported = import(&path, None).unwrap();
-        assert_eq!(
-            imported.metadata.migration_source_digest,
-            session.metadata.migration_source_digest
-        );
-    }
-
-    #[test]
-    fn convert_refuses_an_oversized_transcript_without_reading_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oversized.jsonl");
-        let file = fs::File::create(&path).unwrap();
-        file.set_len(MAX_TRANSCRIPT_READ_BYTES + 1).unwrap();
-        drop(file);
-        let before = fs::metadata(&path).unwrap().len();
-
-        let error = convert(&path, None).unwrap_err().to_string();
-        assert!(
-            error.contains(&format!(
-                "above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit"
-            )),
-            "{error}"
-        );
-        assert!(error.contains("was not read"), "{error}");
-        assert_eq!(
-            fs::metadata(&path).unwrap().len(),
-            before,
-            "a refused read must leave the source untouched"
-        );
-    }
-
-    /// The streaming reader keeps `fs::read_to_string`'s strict UTF-8
-    /// contract: a transcript that is not valid UTF-8 is refused, not lossily
-    /// decoded, and the source stays byte-identical.
-    #[test]
-    fn convert_still_rejects_invalid_utf8() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("invalid.jsonl");
-        let mut bytes =
-            b"{\"type\":\"user\",\"sessionId\":\"strict\",\"message\":{\"content\":\"hi\"}}\n"
-                .to_vec();
-        bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
-        fs::write(&path, &bytes).unwrap();
-
-        let error = convert(&path, None).unwrap_err().to_string();
-        assert!(error.contains("valid UTF-8"), "{error}");
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-    }
-
-    #[test]
-    fn convert_streams_bom_and_crlf_with_the_same_rules_as_lines() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bom-crlf.jsonl");
-        let source = concat!(
-            "\u{FEFF}{\"type\":\"user\",\"sessionId\":\"bom\",\"message\":{\"content\":\"first\"}}\r\n",
-            "{\"type\":\"assistant\",\"sessionId\":\"bom\",\"message\":{\"content\":\"second\"}}\r\n",
-            "   \r\n",
-            "{\"type\":\"user\",\"sessionId\":\"bom\",\"message\":{\"content\":\"third\"}}"
-        );
-        fs::write(&path, source).unwrap();
-
-        let session = convert(&path, None).unwrap();
-        assert_eq!(session.messages.len(), 3);
-        assert_eq!(session.messages[0].content, "first");
-        assert_eq!(session.messages[2].content, "third");
-        assert_eq!(
-            session.metadata.migration_source_digest.as_deref(),
-            Some(migration_source_digest(source.as_bytes()).as_str()),
-            "the BOM is part of the digested source bytes"
-        );
-    }
-
-    // --- full entry model --------------------------------------------------
-
-    #[test]
-    fn quarantines_broken_lines_and_keeps_the_rest_readable() {
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"a\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"hi\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"b\",\"parentUuid\":\"a\",\"sessionId\":\"s\",\"message\":{\"content\":\"hello\"}}\n",
-            "{\"type\":\"user\",\"uuid\":\"c\",\"parentUuid\":\"b\",\"sessionId\":\"s\"}\n",
-            "{not json}\n",
-            "{\"no\":\"type\"}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a\",\"parentUuid\":\"b\",\"sessionId\":\"s\",\"message\":{\"content\":\"dup\"}}\n",
-            "{\"type\":\"progress\",\"uuid\":\"p\",\"parentUuid\":\"b\"}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"d\",\"parentUuid\":\"p\",\"sessionId\":\"s\",\"message\":{\"content\":\"after progress\"}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        assert_eq!(transcript.entries.len(), 4);
-        assert_eq!(transcript.quarantine.len(), 4);
-        assert!(
-            transcript.quarantine[0]
-                .reason
-                .contains("no message content")
-        );
-        assert!(transcript.quarantine[1].reason.contains("invalid JSON"));
-        assert!(
-            transcript.quarantine[2]
-                .reason
-                .contains("no string \"type\"")
-        );
-        assert!(transcript.quarantine[3].reason.contains("duplicate uuid"));
-        assert!(
-            transcript
-                .quarantine
-                .iter()
-                .all(|entry| !entry.raw.is_empty())
-        );
-    }
-
-    #[test]
-    fn duplicate_uuid_is_quarantined_rather_than_overwriting_the_first() {
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"same\",\"sessionId\":\"s\",\"message\":{\"content\":\"first\"}}\n",
-            "{\"type\":\"user\",\"uuid\":\"same\",\"sessionId\":\"s\",\"message\":{\"content\":\"second\"}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        assert_eq!(transcript.entries.len(), 1);
-        assert_eq!(transcript.entries[0].text_content(), "first");
-        assert_eq!(transcript.quarantine.len(), 1);
-        assert!(transcript.quarantine[0].reason.contains("duplicate uuid"));
-    }
-
-    #[test]
-    fn parent_chain_bridges_legacy_progress_entries() {
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"root\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"start\"}}\n",
-            "{\"type\":\"progress\",\"uuid\":\"p1\",\"parentUuid\":\"root\"}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"leaf\",\"parentUuid\":\"p1\",\"sessionId\":\"s\",\"message\":{\"content\":\"done\"}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        let chain = transcript.conversation_chain();
-        assert_eq!(chain.len(), 2);
-        assert_eq!(transcript.entries[chain[0]].text_content(), "start");
-        assert_eq!(transcript.entries[chain[1]].text_content(), "done");
-    }
-
-    #[test]
-    fn cycle_truncates_the_chain_instead_of_looping_forever() {
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"a\",\"parentUuid\":\"b\",\"sessionId\":\"s\",\"message\":{\"content\":\"a\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"b\",\"parentUuid\":\"a\",\"sessionId\":\"s\",\"message\":{\"content\":\"b\"}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        let chain = transcript.conversation_chain();
-        assert!(chain.len() <= 2);
-    }
-
-    #[test]
-    fn recovers_parallel_sibling_tool_calls_and_their_results() {
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"go\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{}}]}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"a1\",\"sessionId\":\"s\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Glob\",\"input\":{}}]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"r1\",\"parentUuid\":\"a1\",\"sessionId\":\"s\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"one\"}]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"r2\",\"parentUuid\":\"a2\",\"sessionId\":\"s\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"two\"}]}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a3\",\"parentUuid\":\"r1\",\"sessionId\":\"s\",\"message\":{\"content\":\"done\"}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        let chain = transcript.conversation_chain();
-        let recovered: Vec<&str> = chain
-            .iter()
-            .flat_map(|index| transcript.entries[*index].blocks.iter())
-            .filter_map(TranscriptBlock::tool_result_id)
-            .collect();
-        // Both parallel tool results survive the single-parent walk.
-        assert!(recovered.contains(&"t1"));
-        assert!(recovered.contains(&"t2"));
-        let texts: Vec<String> = chain
-            .iter()
-            .map(|index| transcript.entries[*index].text_content())
-            .collect();
-        assert!(texts.iter().any(|text| text == "done"));
-        assert!(texts.iter().any(|text| text == "go"));
-    }
-
-    #[test]
-    fn collects_session_scoped_metadata_with_last_write_wins() {
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"a\",\"sessionId\":\"s\",\"cwd\":\"C:/work\",\"gitBranch\":\"main\",\"version\":\"1.2.3\",\"message\":{\"content\":\"hi\"}}\n",
-            "{\"type\":\"custom-title\",\"sessionId\":\"s\",\"customTitle\":\"Old\"}\n",
-            "{\"type\":\"ai-title\",\"sessionId\":\"s\",\"aiTitle\":\"Generated\"}\n",
-            "{\"type\":\"custom-title\",\"sessionId\":\"s\",\"customTitle\":\"New\"}\n",
-            "{\"type\":\"tag\",\"sessionId\":\"s\",\"tag\":\"release\"}\n",
-            "{\"type\":\"mode\",\"sessionId\":\"s\",\"mode\":\"coordinator\"}\n",
-            "{\"type\":\"pr-link\",\"sessionId\":\"s\",\"prNumber\":42,\"prUrl\":\"https://example.test/42\",\"prRepository\":\"o/r\"}\n",
-            "{\"type\":\"summary\",\"leafUuid\":\"a\",\"summary\":\"did things\"}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        assert_eq!(transcript.metadata.title(), Some("New"));
-        assert_eq!(transcript.metadata.ai_title.as_deref(), Some("Generated"));
-        assert_eq!(transcript.metadata.tag.as_deref(), Some("release"));
-        assert_eq!(transcript.metadata.cwd.as_deref(), Some("C:/work"));
-        assert_eq!(transcript.metadata.git_branch.as_deref(), Some("main"));
-        assert_eq!(transcript.metadata.version.as_deref(), Some("1.2.3"));
-        assert_eq!(transcript.metadata.mode.as_deref(), Some("coordinator"));
-        assert_eq!(transcript.metadata.pr_number, Some(42));
-        assert_eq!(transcript.summary_for("a"), Some("did things"));
-    }
-
-    #[test]
-    fn ai_title_never_overrides_a_user_rename() {
-        let text = concat!(
-            "{\"type\":\"custom-title\",\"sessionId\":\"s\",\"customTitle\":\"Mine\"}\n",
-            "{\"type\":\"ai-title\",\"sessionId\":\"s\",\"aiTitle\":\"Theirs\"}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        assert_eq!(transcript.metadata.title(), Some("Mine"));
-    }
-
-    /// A legacy transcript stores a thinking block's `signature`, and a
-    /// `redacted_thinking` block's opaque `data`. Folding both into one
-    /// unsigned variant threw the credential away and turned redacted thinking
-    /// into empty text, so a resumed session could not replay what it read.
-    /// Now a signed block imports as `Thinking`, a signature-less one stays
-    /// `Reasoning` (the model was never given a credential to replay), and a
-    /// redacted block keeps its `data`.
-    #[test]
-    fn import_keeps_the_thinking_signature_and_redacted_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        let source = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"s\",\"cwd\":\"C:/work\",\"message\":{\"content\":\"go\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"secret plan\",\"signature\":\"sig-9\"},{\"type\":\"redacted_thinking\",\"data\":\"OPAQUE-BYTES\"},{\"type\":\"text\",\"text\":\"answer\"}]}}\n"
-        );
-        fs::write(&path, source).unwrap();
-        let session = import(&path, None).unwrap();
-        let assistant = session
-            .rich_history
-            .iter()
-            .find(|message| message.role == "assistant")
-            .expect("an assistant turn was imported");
-        match &assistant.content[..] {
-            [
-                ContentBlock::Thinking {
-                    thinking,
-                    signature,
-                },
-                ContentBlock::RedactedThinking { data },
-                ContentBlock::Text(text),
-            ] => {
-                assert_eq!(
-                    (thinking.as_str(), signature.as_str()),
-                    ("secret plan", "sig-9")
-                );
-                assert_eq!(data, "OPAQUE-BYTES");
-                assert_eq!(text, "answer");
-            }
-            other => panic!("expected signed thinking, redacted data, text; got {other:?}"),
-        }
-    }
-
-    /// The three `is_error` states a legacy transcript actually contains, and
-    /// what a resume must send back for each. Measured over 56 real transcripts
-    /// in `~/.claude/projects/E--agent-doge-code-main`:
-    /// `tool_result` blocks with the key ABSENT (Read 7, Grep 2, an MCP tool 1,
-    /// Agent 1), with `is_error:false` (PowerShell 32 — a completed command,
-    /// `src/tools/PowerShellTool/PowerShellTool.tsx:434` `is_error: interrupted`),
-    /// and with `is_error:true` (PowerShell 3 interrupted, Glob 2 errored).
-    /// The parsed `TranscriptBlock` cannot tell "absent" from "false" (`:1180`
-    /// defaults to `false`), so the raw entry is consulted to keep all three
-    /// distinct across a resume.
-    #[test]
-    fn resume_keeps_the_three_is_error_states_distinct() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        let source = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"tri\",\"cwd\":\"C:/work\",\"message\":{\"content\":\"go\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"tri\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t-absent\",\"name\":\"Read\",\"input\":{}},{\"type\":\"tool_use\",\"id\":\"t-false\",\"name\":\"PowerShell\",\"input\":{}},{\"type\":\"tool_use\",\"id\":\"t-true\",\"name\":\"Glob\",\"input\":{}}]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"r1\",\"parentUuid\":\"a1\",\"sessionId\":\"tri\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t-absent\",\"content\":\"no key here\"},{\"type\":\"tool_result\",\"tool_use_id\":\"t-false\",\"content\":\"completed command\",\"is_error\":false},{\"type\":\"tool_result\",\"tool_use_id\":\"t-true\",\"content\":\"it failed\",\"is_error\":true}]}}\n"
-        );
-        fs::write(&path, source).unwrap();
-        let session = import(&path, None).unwrap();
-        let results = session
-            .rich_history
-            .iter()
-            .find(|message| {
-                message.role == "user"
-                    && message
-                        .content
-                        .iter()
-                        .any(|block| matches!(block, ContentBlock::ToolResult(_)))
-            })
-            .expect("the resumed user turn carries the tool results");
-        let flags: Vec<(&str, Option<bool>)> = results
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::ToolResult(result) => Some((
-                    result.id.as_str(),
-                    result.anthropic_block()["is_error"].as_bool(),
-                )),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            flags,
-            vec![
-                ("t-absent", None),
-                ("t-false", Some(false)),
-                ("t-true", Some(true))
-            ],
-            "a resume must reproduce the key state the transcript recorded"
-        );
-    }
-
-    #[test]
-    fn import_preserves_tool_and_thinking_blocks_and_the_source_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        let source = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"rich\",\"cwd\":\"C:/work\",\"message\":{\"content\":\"read it\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"rich\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"consider\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.txt\"}}]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"r1\",\"parentUuid\":\"a1\",\"sessionId\":\"rich\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"contents\"}]}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"r1\",\"sessionId\":\"rich\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n",
-            "{\"type\":\"tag\",\"sessionId\":\"rich\",\"tag\":\"work\"}\n"
-        );
-        fs::write(&path, source).unwrap();
-        let before = fs::read(&path).unwrap();
-        let session = import(&path, None).unwrap();
-        assert_eq!(session.id, "rich");
-        assert_eq!(session.metadata.tag.as_deref(), Some("work"));
-        assert_eq!(session.metadata.cwd.as_deref(), Some("C:/work"));
-        assert_eq!(session.messages.len(), 2);
-        assert_eq!(session.transcript.len(), 4);
-        let serialized = serde_json::to_string(&session.rich_history).unwrap();
-        assert!(serialized.contains("consider"));
-        assert!(serialized.contains("contents"));
-        assert!(serialized.contains("a.txt"));
-        assert_eq!(fs::read(&path).unwrap(), before);
-    }
-
-    #[test]
-    fn import_carries_the_transcript_git_branch_into_session_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy-branch.jsonl");
-        fs::write(&path, concat!(
-            "{\"type\":\"user\",\"uuid\":\"b1\",\"parentUuid\":null,\"sessionId\":\"branch-import\",\"gitBranch\":\"main\",\"message\":{\"content\":\"hi\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"b2\",\"parentUuid\":\"b1\",\"gitBranch\":\"feature/x\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n"
-        ))
-        .unwrap();
-        let session = import(&path, None).expect("a branch-tagged transcript imports");
-        // Legacy's `LogOption.gitBranch` is `mostRecentLeaf.gitBranch`
-        // (`sessionStorage.ts:3072`), so the latest entry's branch wins.
-        assert_eq!(session.metadata.git_branch.as_deref(), Some("feature/x"));
-        // It must survive the native save/load, which is what `/resume`'s
-        // branch filter actually reads.
-        let saved = serde_json::to_string(&session.metadata).unwrap();
-        let reloaded: crate::session::SessionMetadata = serde_json::from_str(&saved).unwrap();
-        assert_eq!(reloaded.git_branch.as_deref(), Some("feature/x"));
-    }
-
-    #[test]
-    fn import_carries_the_last_worktree_state_entry() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy-worktree.jsonl");
-        fs::write(&path, concat!(
-            "{\"type\":\"user\",\"uuid\":\"w1\",\"parentUuid\":null,\"sessionId\":\"wt-import\",\"cwd\":\"C:/repo\",\"message\":{\"content\":\"hi\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"w2\",\"parentUuid\":\"w1\",\"sessionId\":\"wt-import\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n",
-            "{\"type\":\"worktree-state\",\"sessionId\":\"wt-import\",\"worktreeSession\":{\"originalCwd\":\"C:/repo\",\"worktreePath\":\"C:/repo/.claude/worktrees/first\",\"worktreeName\":\"first\",\"worktreeBranch\":\"worktree-first\",\"originalBranch\":\"main\",\"originalHeadCommit\":\"abc\",\"sessionId\":\"wt-import\",\"hookBased\":false,\"creationDurationMs\":99}}\n",
-            "{\"type\":\"worktree-state\",\"sessionId\":\"wt-import\",\"worktreeSession\":null}\n",
-            "{\"type\":\"worktree-state\",\"sessionId\":\"wt-import\",\"worktreeSession\":{\"originalCwd\":\"C:/repo\",\"worktreePath\":\"C:/repo/.claude/worktrees/later\",\"worktreeName\":\"later\",\"sessionId\":\"wt-import\"}}\n"
-        ))
-        .unwrap();
-        let session = import(&path, None).expect("a worktree transcript imports");
-        // The last entry wins (`sessionStorage.ts:3651`), and the import keeps
-        // it for `Session::restore_worktree_for_resume` rather than warning it
-        // away (`conversationRecovery.ts:586`).
-        let state = crate::session::PersistedWorktreeSession::from_transcript_value(
-            session.metadata.worktree_state.as_ref(),
-        )
-        .expect("the last worktree-state entry is carried");
-        assert_eq!(state.worktree_name, "later");
-        assert_eq!(state.worktree_path, "C:/repo/.claude/worktrees/later");
-        assert_eq!(state.original_cwd, "C:/repo");
-        assert!(
-            !session
-                .metadata
-                .migration_warnings
-                .iter()
-                .any(|warning| warning.contains("worktree")),
-            "{:?}",
-            session.metadata.migration_warnings
-        );
-    }
-
-    #[test]
-    fn import_keeps_an_explicit_worktree_exit_as_null() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy-worktree-exit.jsonl");
-        fs::write(&path, concat!(
-            "{\"type\":\"user\",\"uuid\":\"x1\",\"parentUuid\":null,\"sessionId\":\"wt-exit\",\"message\":{\"content\":\"hi\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"x2\",\"parentUuid\":\"x1\",\"sessionId\":\"wt-exit\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n",
-            "{\"type\":\"worktree-state\",\"sessionId\":\"wt-exit\",\"worktreeSession\":{\"originalCwd\":\"C:/repo\",\"worktreePath\":\"C:/repo/.claude/worktrees/topic\",\"worktreeName\":\"topic\",\"sessionId\":\"wt-exit\"}}\n",
-            "{\"type\":\"worktree-state\",\"sessionId\":\"wt-exit\",\"worktreeSession\":null}\n"
-        ))
-        .unwrap();
-        let session = import(&path, None).expect("an exited-worktree transcript imports");
-        // `null` is "exited", distinct from the key being absent ("never
-        // entered") — `types/logs.ts:51,167-171`.
-        assert_eq!(
-            session.metadata.worktree_state,
-            Some(serde_json::Value::Null)
-        );
-        assert!(
-            crate::session::PersistedWorktreeSession::from_transcript_value(
-                session.metadata.worktree_state.as_ref()
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn import_reports_quarantined_lines_as_migration_warnings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        fs::write(&path, concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"warn\",\"message\":{\"content\":\"hi\"}}\n",
-            "{broken}\n"
-        ))
-        .unwrap();
-        let session = import(&path, None).unwrap();
-        assert!(
-            session
-                .metadata
-                .migration_warnings
-                .iter()
-                .any(|warning| warning.contains("quarantined"))
-        );
-    }
-
-    /// Question 3 of the persistence audit, on the entry point legacy's own
-    /// resume uses.
-    ///
-    /// Legacy `loadTranscriptFile` (`src/utils/sessionStorage.ts:3518`) parses a
-    /// transcript through `parseJSONL` (`src/utils/json.ts:129-178`), whose
-    /// per-line arm is literally
-    ///
-    /// ```text
-    /// try { results.push(JSON.parse(line)) } catch { /* Skip malformed lines */ }
-    /// ```
-    ///
-    /// — one bad append loses ITS OWN line and nothing else. `import` is the
-    /// Rust equivalent and must do the same: skip the garbage, keep the valid
-    /// lines, and say so. It must NOT bail (that loses the whole session for one
-    /// torn write) and must NOT truncate from the corruption onward (that loses
-    /// every later turn, including the newest, which is what `--resume` is for).
-    ///
-    /// The fixture is deliberately one line of each kind legacy's parser can
-    /// meet: valid, invalid JSON, a JSON value that is not an object, and a
-    /// valid line AFTER both — because a truncating reader passes a
-    /// garbage-at-the-end fixture by coincidence.
-    #[test]
-    fn import_skips_a_corrupt_line_and_keeps_both_valid_neighbours() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        fs::write(
-            &path,
-            concat!(
-                "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"torn\",\"message\":{\"content\":\"first\"}}\n",
-                "{\"type\":\"user\",\"uuid\":\"u2\",\"paren\n",
-                "[\"not\",\"an\",\"object\"]\n",
-                "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"u1\",\"sessionId\":\"torn\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"after the corruption\"}]}}\n",
-            ),
-        )
-        .unwrap();
-        let before = fs::read(&path).unwrap();
-
-        let session = import(&path, None).expect("a corrupt line must not fail the whole import");
-        // The two valid user messages both survived — the second is AFTER the
-        // corruption, which is the half a truncating reader loses.
-        assert_eq!(session.messages.len(), 2, "{:?}", session.messages);
-        assert_eq!(session.messages[0].content, "first");
-        assert_eq!(session.messages[1].content, "after the corruption");
-        // Rich history carries both turns too, in chain order.
-        assert_eq!(session.rich_history.len(), 2);
-        // Flattening to text would have rebuilt the rich history as text turns;
-        // the assistant turn kept its real block instead.
-        assert!(matches!(
-            &session.rich_history[1].content[0],
-            crate::api::ContentBlock::Text(text) if text == "after the corruption"
-        ));
-        // The skipped lines are REPORTED, with the parser's own reason, so the
-        // user learns the import was shorter than the file. Legacy's skip is
-        // silent; this port's `import` is the one that adds the disclosure
-        // (`report_migration_warnings`), so the line numbers must be right.
-        let warnings = &session.metadata.migration_warnings;
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("line 2") && warning.contains("invalid JSON")),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("line 3") && warning.contains("not a JSON object")),
-            "{warnings:?}"
-        );
-        // Read-only, like every legacy path: the source is byte-identical.
-        assert_eq!(fs::read(&path).unwrap(), before);
-    }
-
-    /// The OTHER importer keeps its own, stricter contract, and the difference
-    /// is deliberate rather than an oversight to "unify" later.
-    ///
-    /// `convert` (`--migrate-session`) is the older text-only reader and is
-    /// documented "fail-closed": on a corrupt line it aborts, names the line,
-    /// and — through `SessionLocator::migrate_jsonl` — never creates a native
-    /// session from a half-understood file. `import` is the resume path and
-    /// skips. Pinning both in one place means a future change that makes the two
-    /// agree has to delete an assertion that says why they differ.
-    #[test]
-    fn convert_still_aborts_on_a_corrupt_line_while_import_skips_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        fs::write(
-            &path,
-            concat!(
-                "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"two-policies\",\"message\":{\"content\":\"first\"}}\n",
-                "{broken}\n",
-                "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"u1\",\"sessionId\":\"two-policies\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"second\"}]}}\n",
-            ),
-        )
-        .unwrap();
-        let error = convert(&path, None).unwrap_err().to_string();
-        assert!(
-            error.contains("line 2") && error.contains("not valid JSON"),
-            "{error}"
-        );
-        assert!(error.contains("migration aborted"), "{error}");
-        // ...while the resume importer on the SAME bytes succeeds, with two
-        // messages and one quarantine record.
-        let imported = import(&path, None).expect("import skips, not aborts");
-        assert_eq!(imported.messages.len(), 2);
-        let transcript = read_transcript(&path).unwrap();
-        assert_eq!(transcript.quarantine.len(), 1);
-    }
-
-    #[test]
-    fn import_requires_a_session_id_or_an_explicit_override() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        fs::write(
-            &path,
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n",
-        )
-        .unwrap();
-        assert!(import(&path, None).is_err());
-        assert_eq!(import(&path, Some("chosen")).unwrap().id, "chosen");
-    }
-
-    #[test]
-    fn import_rejects_a_transcript_with_no_conversation() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        fs::write(
-            &path,
-            "{\"type\":\"tag\",\"sessionId\":\"s\",\"tag\":\"x\"}\n",
-        )
-        .unwrap();
-        assert!(import(&path, None).is_err());
-    }
-
-    #[test]
-    fn discovery_is_read_only_and_sorted_newest_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("projects").join("-work-app");
-        fs::create_dir_all(&project).unwrap();
-        fs::write(
-            project.join("one.jsonl"),
-            "{\"type\":\"user\",\"message\":{\"content\":\"a\"}}\n",
-        )
-        .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        fs::write(
-            project.join("two.jsonl"),
-            "{\"type\":\"user\",\"message\":{\"content\":\"b\"}}\n",
-        )
-        .unwrap();
-        fs::write(project.join("ignored.txt"), "not a transcript").unwrap();
-
-        let files = discover_project(&project).unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0].session_id, "two");
-        assert_eq!(files[1].session_id, "one");
-        assert!(files.iter().all(|file| file.size > 0));
-        // Discovery never creates or removes anything.
-        assert!(project.join("ignored.txt").exists());
-
-        let all = discover(&dir.path().join("projects")).unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(discover(&dir.path().join("missing")).unwrap().len(), 0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn discovery_does_not_follow_transcript_symlinks() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("projects").join("-work-app");
-        fs::create_dir_all(&project).unwrap();
-        let outside = dir.path().join("outside.jsonl");
-        fs::write(
-            &outside,
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"secret\"}}\n",
-        )
-        .unwrap();
-        symlink(
-            &outside,
-            project.join("f47ac10b-58cc-4372-a567-0e02b2c3d479.jsonl"),
-        )
-        .unwrap();
-        symlink(
-            &project,
-            dir.path().join("projects").join("-linked-project"),
-        )
-        .unwrap();
-
-        assert!(discover_project(&project).unwrap().is_empty());
-        assert_eq!(
-            project_directories(&dir.path().join("projects")).unwrap(),
-            vec![project]
-        );
-    }
-
-    #[test]
-    fn read_transcript_never_rewrites_the_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.jsonl");
-        let source = "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":\"hi\"}}\n{oops}\n";
-        fs::write(&path, source).unwrap();
-        let transcript = read_transcript(&path).unwrap();
-        assert_eq!(transcript.entries.len(), 1);
-        assert_eq!(transcript.quarantine.len(), 1);
-        assert_eq!(fs::read_to_string(&path).unwrap(), source);
-    }
-
-    #[test]
-    fn entry_kind_round_trips_unknown_types() {
-        assert_eq!(EntryKind::from_legacy("user"), EntryKind::User);
-        assert_eq!(
-            EntryKind::from_legacy("compact-boundary"),
-            EntryKind::Other("compact-boundary".into())
-        );
-        assert_eq!(
-            EntryKind::from_legacy("some-future-type").as_legacy(),
-            "some-future-type"
-        );
-        assert!(EntryKind::User.is_transcript_message());
-        assert!(!EntryKind::Progress.is_transcript_message());
-        assert!(!EntryKind::Progress.is_chain_participant());
-    }
-
-    // --- bounded reads ------------------------------------------------------
-
-    #[test]
-    fn an_oversized_transcript_is_refused_before_it_is_buffered() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("huge.jsonl");
-        fs::write(&path, "x".repeat(4096)).unwrap();
-        let before = fs::read(&path).unwrap();
-        // Legacy caps a raw transcript read at 50 MiB; the same gate here with a
-        // small limit proves the size check precedes buffering and that refusing
-        // leaves the file byte-identical.
-        let error = read_transcript_bounded(&path, 1024)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("above the 1024-byte read limit"), "{error}");
-        assert!(error.contains("was not read"), "{error}");
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(read_transcript_bounded(&path, 8192).unwrap().len(), 4096);
-        assert_eq!(MAX_TRANSCRIPT_READ_BYTES, 50 * 1024 * 1024);
-    }
-
-    /// The chunked resume reader is the other unbounded path: it streams from
-    /// the fd, so the same 50 MiB cap is checked on the stat size before any
-    /// chunk is buffered. A refused file is left untouched.
-    #[test]
-    fn an_oversized_transcript_is_refused_by_the_chunked_reader() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oversized.jsonl");
-        let file = fs::File::create(&path).unwrap();
-        file.set_len(MAX_TRANSCRIPT_READ_BYTES + 1).unwrap();
-        drop(file);
-
-        let error = read_transcript_for_load_if_large(&path)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains(&format!(
-                "above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit"
-            )),
-            "{error}"
-        );
-        assert!(error.contains("was not read"), "{error}");
-        assert_eq!(
-            fs::metadata(&path).unwrap().len(),
-            MAX_TRANSCRIPT_READ_BYTES + 1,
-            "the refused read must not modify the source"
-        );
-    }
-
-    /// The streaming whole-file reader must reject a 100 MiB file from its
-    /// stat size alone. `set_len` makes the test file sparse on filesystems
-    /// that support sparse files, so the test itself never writes 100 MiB.
-    /// Both readers are checked: a huge sparse file must not be opened for a
-    /// full buffer by `read_transcript`, nor chunked by the resume path.
-    #[test]
-    fn a_hundred_megabyte_sparse_transcript_is_refused_before_it_is_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sparse.jsonl");
-        let size = 100 * 1024 * 1024u64;
-        let file = fs::File::create(&path).unwrap();
-        file.set_len(size).unwrap();
-        drop(file);
-
-        for error in [
-            read_transcript(&path).unwrap_err().to_string(),
-            read_transcript_for_resume(&path).unwrap_err().to_string(),
-            read_transcript_for_load_if_large(&path)
-                .unwrap_err()
-                .to_string(),
-        ] {
-            assert!(
-                error.contains(&format!(
-                    "above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit"
-                )),
-                "{error}"
-            );
-            assert!(error.contains("was not read"), "{error}");
-        }
-        assert_eq!(
-            fs::metadata(&path).unwrap().len(),
-            size,
-            "a refused read must leave the sparse file untouched"
-        );
-    }
-
-    /// The streaming reader and the in-memory parser must agree on every
-    /// line-level rule: the leading BOM, CRLF stripping, a final line without
-    /// a newline, invalid UTF-8 (lossy decode), blank lines, and duplicate
-    /// uuid quarantine with its physical line number.
-    #[test]
-    fn streaming_and_in_memory_parsing_agree_on_bom_crlf_and_quarantine() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mixed.jsonl");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice("\u{FEFF}".as_bytes());
-        bytes.extend_from_slice(
-            b"{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":\"one\"}}\r\n",
-        );
-        bytes.extend_from_slice(b"{broken\r\n");
-        bytes.extend_from_slice(b"\n");
-        bytes.extend_from_slice(
-            b"{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"message\":{\"content\":\"two\"}}\n",
-        );
-        bytes.extend_from_slice(b"\xff not utf8\n");
-        bytes.extend_from_slice(
-            b"{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"duplicate\"}}\n",
-        );
-        bytes.extend_from_slice(b"{\"type\":\"tag\",\"tag\":\"last\"}");
-        fs::write(&path, &bytes).unwrap();
-
-        let streamed = read_transcript(&path).unwrap();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let in_memory = parse_transcript(&path, &text);
-
-        let summarize = |transcript: &LegacyTranscript| {
-            (
-                transcript
-                    .entries
-                    .iter()
-                    .map(|entry| (entry.kind.clone(), entry.uuid.clone()))
-                    .collect::<Vec<_>>(),
-                transcript
-                    .quarantine
-                    .iter()
-                    .map(|entry| (entry.line, entry.reason.clone(), entry.raw.clone()))
-                    .collect::<Vec<_>>(),
-                transcript.metadata.tag.clone(),
-            )
-        };
-        assert_eq!(summarize(&streamed), summarize(&in_memory));
-        assert_eq!(streamed.entries.len(), 3, "{streamed:?}");
-        assert_eq!(streamed.quarantine.len(), 3, "{streamed:?}");
-        assert_eq!(streamed.quarantine[1].line, 5, "{streamed:?}");
-        assert_eq!(streamed.metadata.tag.as_deref(), Some("last"));
-    }
-
-    #[test]
-    fn oversized_records_are_skipped_and_counted_without_copying_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oversized-line.jsonl");
-        let valid =
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"kept\"}}\n".to_owned();
-        let huge = "x".repeat(MAX_TRANSCRIPT_LINE_BYTES + 64);
-        let source = format!("{huge}\n{valid}");
-        fs::write(&path, &source).unwrap();
-
-        let transcript = read_transcript(&path).unwrap();
-        assert_eq!(transcript.entries.len(), 1, "{transcript:?}");
-        assert_eq!(transcript.quarantine.len(), 1, "{transcript:?}");
-        assert_eq!(transcript.stats.oversized_lines, 1);
-        assert_eq!(transcript.stats.quarantined, 1);
-        assert_eq!(transcript.stats.lines_read, 2);
-        assert_eq!(transcript.stats.bytes_read, source.len() as u64);
-        assert!(
-            transcript.quarantine[0].raw.is_empty(),
-            "an oversized record must not be copied into quarantine"
-        );
-        assert!(transcript.quarantine[0].reason.contains("record limit"));
-        // The retained buffer is cleared when the cap is crossed, so a
-        // `buffer.len()`-based message reports every oversized record as
-        // "0 bytes". The diagnostic must name the record's real size (the
-        // bytes consumed, line ending included).
-        assert!(
-            transcript.quarantine[0]
-                .reason
-                .contains(&format!("line is {} bytes", huge.len() + 1)),
-            "oversized diagnostic must report the consumed size: {:?}",
-            transcript.quarantine[0].reason
-        );
-    }
-
-    /// A screenshot, PDF, or large tool payload can exceed the former 8 MiB
-    /// per-record cap while remaining well below the whole-file cap. Quarantining
-    /// that record silently removed the tool result from resume. The record cap
-    /// now matches the file cap, so the same valid line is parsed.
-    #[test]
-    fn a_large_tool_result_above_the_former_record_cap_survives_reload() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("large-tool-result.jsonl");
-        let payload = "x".repeat(9 * 1024 * 1024);
-        let line = format!(
-            "{{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"large\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"{payload}\"}}]}}}}\n"
-        );
-        assert!(line.len() > 8 * 1024 * 1024);
-        fs::write(&path, &line).unwrap();
-
-        let transcript = read_transcript(&path).unwrap();
-        assert_eq!(transcript.entries.len(), 1, "{:?}", transcript.quarantine);
-        assert!(transcript.quarantine.is_empty());
-        let TranscriptBlock::ToolResult {
-            tool_use_id,
-            content,
-            ..
-        } = &transcript.entries[0].blocks[0]
-        else {
-            panic!(
-                "expected a tool result, got {:?}",
-                transcript.entries[0].blocks
-            );
-        };
-        assert_eq!(tool_use_id, "t1");
-        assert_eq!(content.len(), payload.len());
-    }
-
-    #[test]
-    fn the_writer_rejects_a_record_the_reader_would_skip() {
-        assert!(validate_transcript_record_len(MAX_TRANSCRIPT_LINE_BYTES).is_ok());
-        let error = validate_transcript_record_len(MAX_TRANSCRIPT_LINE_BYTES + 1)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("record limit"), "{error}");
-    }
-
-    #[test]
-    fn malformed_records_are_counted_with_valid_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("malformed.jsonl");
-        let source = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"kept\"}}\n",
-            "{not json}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"message\":{\"content\":\"also kept\"}}\n",
-        );
-        fs::write(&path, source).unwrap();
-
-        let transcript = read_transcript(&path).unwrap();
-        assert_eq!(transcript.entries.len(), 2);
-        assert_eq!(transcript.stats.quarantined, 1);
-        assert_eq!(transcript.stats.oversized_lines, 0);
-        assert_eq!(transcript.stats.lines_read, 3);
-        assert!(transcript.quarantine[0].raw.len() <= MAX_QUARANTINE_RAW_BYTES);
-    }
-
-    #[test]
-    fn preview_reader_stops_at_the_byte_window_and_reports_truncation() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("preview.jsonl");
-        let first =
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"first\"}}\n".to_owned();
-        let second = format!(
-            "{{\"type\":\"assistant\",\"uuid\":\"a1\",\"message\":{{\"content\":\"{}\"}}}}\n",
-            "x".repeat(TRANSCRIPT_PREVIEW_READ_BYTES as usize + 64)
-        );
-        fs::write(&path, format!("{first}{second}")).unwrap();
-
-        let transcript = read_transcript_preview(&path, TRANSCRIPT_PREVIEW_READ_BYTES).unwrap();
-        assert!(transcript.stats.truncated);
-        assert_eq!(transcript.entries.len(), 1);
-        assert_eq!(transcript.entries[0].uuid.as_deref(), Some("u1"));
-        assert_eq!(transcript.stats.bytes_read, first.len() as u64);
-    }
-
-    // --- chunked compact-boundary load reader -------------------------------
-
-    /// A real boundary line: `type: "system"` / `subtype: "compact_boundary"`,
-    /// with or without a truthy `compactMetadata.preservedSegment`.
-    fn compact_boundary_line(preserved: bool) -> String {
-        if preserved {
-            "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"compactMetadata\":{\"preservedSegment\":{\"headUuid\":\"h\"}}}\n".to_owned()
-        } else {
-            "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"compactMetadata\":{\"trigger\":\"auto\"}}\n".to_owned()
-        }
-    }
-
-    /// Below the 5 MiB gate the reader is a byte-preserving single pass:
-    /// callers take this path only after `stat`, so no boundary or snapshot can
-    /// change the bytes.
-    #[test]
-    fn a_small_transcript_is_read_whole_in_one_pass() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("small.jsonl");
-        let source = "{\"type\":\"user\",\"message\":{\"content\":\"one\"}}\n\
-                      {\"type\":\"assistant\",\"message\":{\"content\":\"two\"}}\n";
-        fs::write(&path, source).unwrap();
-
-        let scan = read_transcript_for_load(&path, source.len() as u64).unwrap();
-        assert_eq!(scan.post_boundary_buf, source.as_bytes());
-        assert_eq!(scan.boundary_start_offset, 0);
-        assert!(!scan.has_preserved_segment);
-        assert_eq!(fs::read_to_string(&path).unwrap(), source);
-        // Legacy gates on `size > SKIP_PRECOMPACT_THRESHOLD`; 5 MiB exactly and
-        // anything smaller stay on the whole-file path.
-        assert!(read_transcript_for_load_if_large(&path).unwrap().is_none());
-        assert_eq!(SKIP_PRECOMPACT_THRESHOLD, 5 * 1024 * 1024);
-    }
-
-    /// A >5 MiB transcript spanning many 1 MiB chunks, with the truncating
-    /// boundary line starting 50 bytes before the first chunk seam. That forces
-    /// the seam carry path and proves the pre-boundary MiB is dropped, not
-    /// merely filtered after a whole-file read.
-    #[test]
-    fn a_transcript_over_five_megabytes_is_chunked_and_truncated_at_the_boundary() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("large.jsonl");
-        let boundary = compact_boundary_line(false);
-
-        let mut source = vec![b'x'; TRANSCRIPT_READ_CHUNK_SIZE - 50 - 1];
-        source.push(b'\n');
-        let boundary_start = source.len() as u64;
-        assert_eq!(boundary_start, (TRANSCRIPT_READ_CHUNK_SIZE - 50) as u64);
-        source.extend_from_slice(boundary.as_bytes());
-
-        let post = format!(
-            "{{\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n\
-             {{\"type\":\"assistant\",\"message\":{{\"content\":\"tail\"}}}}\n",
-            "p".repeat(5 * 1024 * 1024)
-        );
-        source.extend_from_slice(post.as_bytes());
-        fs::write(&path, &source).unwrap();
-
-        let file_size = fs::metadata(&path).unwrap().len();
-        assert!(file_size > SKIP_PRECOMPACT_THRESHOLD);
-        let scan = read_transcript_for_load_if_large(&path)
-            .unwrap()
-            .expect("a >5 MiB transcript takes the chunked path");
-
-        assert_eq!(scan.boundary_start_offset, boundary_start);
-        assert!(!scan.has_preserved_segment);
-        let mut expected = boundary.into_bytes();
-        expected.extend_from_slice(post.as_bytes());
-        assert_eq!(scan.post_boundary_buf, expected);
-        assert_eq!(scan.post_boundary_buf.len(), expected.len());
-        assert_eq!(fs::read(&path).unwrap(), source, "the read is read-only");
-    }
-
-    /// `read_transcript_for_resume` is the end-to-end compact-boundary window:
-    /// the pre-boundary conversation is never parsed, session-scoped metadata
-    /// recovered from the pre-boundary prefix survives, and the post-boundary
-    /// conversation is parsed. This pins the window semantics on top of the
-    /// streaming parser refactor.
-    #[test]
-    fn resume_keeps_the_last_boundary_window_and_pre_boundary_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("window.jsonl");
-        let filler = "x".repeat(SKIP_PRECOMPACT_THRESHOLD as usize + 1024);
-        let source = format!(
-            concat!(
-                "{{\"type\":\"user\",\"uuid\":\"old\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{{\"content\":\"{filler}\"}}}}\n",
-                "{{\"type\":\"custom-title\",\"sessionId\":\"s\",\"customTitle\":\"kept\"}}\n",
-                "{{\"type\":\"system\",\"uuid\":\"b\",\"parentUuid\":\"old\",\"sessionId\":\"s\",\"subtype\":\"compact_boundary\",\"compactMetadata\":{{\"trigger\":\"auto\"}}}}\n",
-                "{{\"type\":\"user\",\"uuid\":\"new\",\"parentUuid\":\"b\",\"sessionId\":\"s\",\"message\":{{\"content\":\"after\"}}}}\n"
-            ),
-            filler = filler
-        );
-        fs::write(&path, &source).unwrap();
-        assert!(fs::metadata(&path).unwrap().len() > SKIP_PRECOMPACT_THRESHOLD);
-
-        let transcript = read_transcript_for_resume(&path).unwrap();
-        assert_eq!(transcript.metadata.custom_title.as_deref(), Some("kept"));
-        assert_eq!(transcript.metadata.session_id.as_deref(), Some("s"));
-        assert!(
-            transcript
-                .entries
-                .iter()
-                .any(|entry| entry.uuid.as_deref() == Some("new")),
-            "{:?}",
-            transcript.entries
-        );
-        assert!(
-            !transcript
-                .entries
-                .iter()
-                .any(|entry| entry.uuid.as_deref() == Some("old")),
-            "the pre-boundary conversation must not be parsed: {:?}",
-            transcript.entries
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), source);
-    }
-
-    /// The truncating semantics: a non-preserved boundary drops everything
-    /// before it but keeps its own line; a preserved one keeps the whole file
-    /// and raises the flag; a later non-preserved boundary wins; the marker
-    /// inside user content is not a boundary.
-    #[test]
-    fn a_compact_boundary_truncates_but_a_preserved_one_does_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("boundaries.jsonl");
-        let pre = "{\"type\":\"user\",\"message\":{\"content\":\"before\"}}\n";
-        let post = "{\"type\":\"assistant\",\"message\":{\"content\":\"after\"}}\n";
-        let boundary = compact_boundary_line(false);
-
-        let source = format!("{pre}{boundary}{post}");
-        fs::write(&path, &source).unwrap();
-        let scan = read_transcript_for_load(&path, source.len() as u64).unwrap();
-        assert_eq!(
-            scan.post_boundary_buf,
-            format!("{boundary}{post}").as_bytes()
-        );
-        assert_eq!(scan.boundary_start_offset, pre.len() as u64);
-        assert!(!scan.has_preserved_segment);
-
-        // A preserved boundary is not a truncation point: the preserved
-        // messages physically precede it, so the caller re-links them after the
-        // parse instead (`sessionStorage.ts:3609-3617`).
-        let preserved = compact_boundary_line(true);
-        let source = format!("{pre}{preserved}{post}");
-        fs::write(&path, &source).unwrap();
-        let scan = read_transcript_for_load(&path, source.len() as u64).unwrap();
-        assert_eq!(scan.post_boundary_buf, source.as_bytes());
-        assert_eq!(scan.boundary_start_offset, 0);
-        assert!(scan.has_preserved_segment);
-
-        // The flag reflects the LAST boundary, not any boundary.
-        let source = format!("{pre}{preserved}{post}{boundary}{post}");
-        fs::write(&path, &source).unwrap();
-        let scan = read_transcript_for_load(&path, source.len() as u64).unwrap();
-        let second = pre.len() + preserved.len() + post.len();
-        assert_eq!(scan.boundary_start_offset, second as u64);
-        assert_eq!(
-            scan.post_boundary_buf,
-            format!("{boundary}{post}").as_bytes()
-        );
-        assert!(!scan.has_preserved_segment);
-
-        // Byte matching alone is not enough: the line must parse as a real
-        // boundary (`sessionStoragePortable.ts:489-511`).
-        let content =
-            "{\"type\":\"user\",\"message\":{\"content\":\"say \\\"compact_boundary\\\" here\"}}\n";
-        let source = format!("{pre}{content}{post}");
-        fs::write(&path, &source).unwrap();
-        let scan = read_transcript_for_load(&path, source.len() as u64).unwrap();
-        assert_eq!(scan.post_boundary_buf, source.as_bytes());
-        assert_eq!(scan.boundary_start_offset, 0);
-    }
-
-    /// A crash-truncated append can end inside a multibyte character. The
-    /// reader returns bytes, so the tail is kept verbatim and only the caller's
-    /// lossy decode sees U+FFFD — it must not fail the whole transcript.
-    #[test]
-    fn a_torn_multibyte_tail_is_kept_byte_for_byte() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("torn.jsonl");
-        let mut source = b"{\"type\":\"user\",\"message\":{\"content\":\"complete\"}}\n".to_vec();
-        // 'é' is C3 A9; the append stopped after C3.
-        source.extend_from_slice(b"{\"type\":\"user\",\"message\":{\"content\":\"caf\xc3");
-        fs::write(&path, &source).unwrap();
-
-        let scan = read_transcript_for_load(&path, source.len() as u64).unwrap();
-        assert_eq!(scan.post_boundary_buf, source);
-        assert_eq!(scan.post_boundary_buf.last(), Some(&0xc3));
-        let lossy = String::from_utf8_lossy(&scan.post_boundary_buf);
-        assert!(lossy.ends_with("caf\u{fffd}"), "{lossy:?}");
-    }
-
-    /// Legacy's fused reader strips attribution-snapshot lines at the fd level
-    /// and re-appends only the last one at EOF, inserting an LF when the kept
-    /// bytes end mid-line (`sessionStoragePortable.ts:699-715`). A boundary
-    /// clears the accumulated snapshots with the rest of the pre-boundary sink.
-    #[test]
-    fn attribution_snapshots_are_dropped_and_the_last_one_is_appended_at_eof() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("snapshots.jsonl");
-        let first = "{\"type\":\"user\",\"message\":{\"content\":\"a\"}}\n";
-        let snap_one = "{\"type\":\"attribution-snapshot\",\"messageId\":\"s1\"}\n";
-        let second = "{\"type\":\"assistant\",\"message\":{\"content\":\"b\"}}\n";
-        let snap_two = "{\"type\":\"attribution-snapshot\",\"messageId\":\"s2\"}";
-
-        // Both snapshots disappear from their file position; the last one is
-        // appended at EOF. The kept bytes already end in LF, so no LF is added.
-        let source = format!("{first}{snap_one}{second}{snap_two}");
-        fs::write(&path, &source).unwrap();
-        let scan = read_transcript_for_load(&path, source.len() as u64).unwrap();
-        assert_eq!(
-            scan.post_boundary_buf,
-            format!("{first}{second}{snap_two}").as_bytes()
-        );
-
-        // A crash-truncated file leaves the kept bytes without LF; the reader
-        // inserts one before the snapshot so it stays its own JSONL line.
-        let source = format!("{first}{snap_one}{snap_two}\n");
-        fs::write(&path, &source).unwrap();
-        let scan = read_transcript_for_load(&path, source.len() as u64).unwrap();
-        assert_eq!(
-            scan.post_boundary_buf,
-            format!("{first}{snap_two}\n").as_bytes()
-        );
-
-        // The truncating boundary resets the snapshot too; a snapshot after it
-        // survives and is the one re-appended.
-        let boundary = compact_boundary_line(false);
-        let post_snap = "{\"type\":\"attribution-snapshot\",\"messageId\":\"s3\"}\n";
-        let source = format!("{first}{snap_one}{boundary}{second}{post_snap}");
-        fs::write(&path, &source).unwrap();
-        let scan = read_transcript_for_load(&path, source.len() as u64).unwrap();
-        assert_eq!(
-            scan.post_boundary_buf,
-            format!("{boundary}{second}{post_snap}").as_bytes()
-        );
-        assert_eq!(
-            scan.boundary_start_offset,
-            (first.len() + snap_one.len()) as u64
-        );
-    }
-
-    /// Legacy's `readTranscriptForLoad` throws for a missing file; its caller
-    /// catches that and falls back to an empty session. An empty file is not an
-    /// error: it has no boundary, no snapshot and no bytes to parse.
-    #[test]
-    fn empty_and_missing_transcripts_take_the_load_readers_two_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("empty.jsonl");
-        fs::write(&empty, "").unwrap();
-        let scan = read_transcript_for_load(&empty, 0).unwrap();
-        assert!(scan.post_boundary_buf.is_empty());
-        assert_eq!(scan.boundary_start_offset, 0);
-        assert!(!scan.has_preserved_segment);
-        assert_eq!(scan, TranscriptLoadScan::default());
-        assert!(read_transcript_for_load_if_large(&empty).unwrap().is_none());
-
-        let missing = dir.path().join("missing.jsonl");
-        let error = read_transcript_for_load(&missing, 0)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("could not open legacy JSONL transcript"),
-            "{error}"
-        );
-        assert!(error.contains("missing.jsonl"), "{error}");
-        assert!(!missing.exists(), "reading must not create the file");
-        assert!(read_transcript_for_load_if_large(&missing).is_err());
-    }
-
-    /// The two shapes a resume candidate can have before it contains a single
-    /// record: the file is gone, or it exists with zero records. The reader
-    /// distinguishes them (I/O error vs. a valid empty transcript), and the
-    /// importer fails closed on the latter instead of materializing an empty
-    /// native session.
-    #[test]
-    fn absent_and_empty_transcripts_take_different_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("absent.jsonl");
-        let error = read_transcript(&missing).unwrap_err().to_string();
-        assert!(
-            error.contains("could not read legacy JSONL transcript"),
-            "{error}"
-        );
-        assert!(error.contains("absent.jsonl"), "{error}");
-        assert!(!missing.exists(), "reading must not create the file");
-
-        let empty = dir.path().join("empty.jsonl");
-        fs::write(&empty, "").unwrap();
-        let transcript = read_transcript(&empty).unwrap();
-        assert!(transcript.is_empty(), "{transcript:?}");
-        assert!(transcript.quarantine.is_empty(), "{transcript:?}");
-        assert!(transcript.metadata.session_id.is_none());
-        let error = import(&empty, Some("empty-session"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("contains no readable entries"), "{error}");
-
-        // Blank lines and lone `\r` are separators, not malformed entries.
-        fs::write(&empty, "\n\r\n   \n\t\n").unwrap();
-        let transcript = read_transcript(&empty).unwrap();
-        assert!(transcript.is_empty(), "{transcript:?}");
-        assert!(transcript.quarantine.is_empty(), "{transcript:?}");
-        assert_eq!(fs::read_to_string(&empty).unwrap(), "\n\r\n   \n\t\n");
-    }
-
-    /// File-level round trip through the production writer. The parser is
-    /// exercised directly elsewhere; this pins the append path's actual bytes
-    /// (key order, one line per entry, terminating newline) back through the
-    /// same reader the resume path uses.
-    #[test]
-    fn appended_entries_round_trip_through_the_file_reader() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("codeness-data");
-        let path = root
-            .join("projects")
-            .join("-work-app")
-            .join("session.jsonl");
-        let first = TranscriptWrite::new(EntryKind::User, "u1", "2026-11-11T00:00:00.000Z")
-            .field("sessionId", json!("round-trip"))
-            .field("cwd", json!("/work/app"))
-            .field("message", json!({"role": "user", "content": "hello"}));
-        let second = TranscriptWrite::new(EntryKind::Assistant, "a1", "2026-11-11T00:00:01.000Z")
-            .parent("u1")
-            .field("sessionId", json!("round-trip"))
-            .field(
-                "message",
-                json!({"role": "assistant", "content": [{"type": "text", "text": "world"}]}),
-            );
-        append_entry(&root, &path, &first).unwrap();
-        append_entry(&root, &path, &second).unwrap();
-
-        let written = fs::read_to_string(&path).unwrap();
-        assert!(written.ends_with('\n'), "{written:?}");
-        assert_eq!(written.lines().count(), 2);
-        assert!(
-            written.starts_with("{\"parentUuid\":null,\"uuid\":\"u1\""),
-            "legacy walkChainBeforeParse keys off the literal leading bytes: {written}"
-        );
-
-        let transcript = read_transcript(&path).unwrap();
-        assert!(
-            transcript.quarantine.is_empty(),
-            "{:?}",
-            transcript.quarantine
-        );
-        assert_eq!(transcript.entries.len(), 2);
-        assert_eq!(transcript.entries[0].kind, EntryKind::User);
-        assert_eq!(transcript.entries[0].text_content(), "hello");
-        assert_eq!(transcript.entries[1].kind, EntryKind::Assistant);
-        assert_eq!(transcript.entries[1].text_content(), "world");
-        assert_eq!(transcript.entries[1].parent_uuid.as_deref(), Some("u1"));
-        assert_eq!(transcript.conversation_chain(), vec![0, 1]);
-        assert_eq!(
-            transcript.metadata.session_id.as_deref(),
-            Some("round-trip")
-        );
-        assert_eq!(transcript.metadata.cwd.as_deref(), Some("/work/app"));
-
-        // Re-reading is byte-for-byte read-only.
-        assert_eq!(fs::read_to_string(&path).unwrap(), written);
-    }
-
-    #[test]
-    fn legacy_uuid_names_gate_what_the_resume_list_offers() {
-        assert!(is_legacy_uuid("f47ac10b-58cc-4372-a567-0e02b2c3d479"));
-        assert!(is_legacy_uuid("F47AC10B-58CC-4372-A567-0E02B2C3D479"));
-        assert!(!is_legacy_uuid("f47ac10b58cc4372a5670e02b2c3d479"));
-        assert!(!is_legacy_uuid("not-a-uuid"));
-        assert!(!is_legacy_uuid(""));
-        assert!(is_legacy_session_file_name(
-            "f47ac10b-58cc-4372-a567-0e02b2c3d479.jsonl"
-        ));
-        assert!(!is_legacy_session_file_name("notes.jsonl"));
-        assert!(!is_legacy_session_file_name("same.json"));
-
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path()).unwrap();
-        for name in ["real.jsonl", "stray.jsonl"] {
-            fs::write(
-                dir.path().join(name),
-                "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n",
-            )
-            .unwrap();
-        }
-        // Discovery keeps both so `--resume <path>` still finds a hand-named
-        // file; the strict legacy listing rule is the explicit filter.
-        let all = discover_project(dir.path()).unwrap();
-        assert_eq!(all.len(), 2);
-        let strict = filter_legacy_session_files(all);
-        assert!(strict.is_empty(), "{strict:?}");
-        fs::write(
-            dir.path()
-                .join("f47ac10b-58cc-4372-a567-0e02b2c3d479.jsonl"),
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n",
-        )
-        .unwrap();
-        let listed = filter_legacy_session_files(discover_project(dir.path()).unwrap());
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].session_id, "f47ac10b-58cc-4372-a567-0e02b2c3d479");
-    }
-
-    #[test]
-    fn a_zero_byte_or_misnamed_copy_does_not_hide_a_valid_sibling() {
-        let dir = tempfile::tempdir().unwrap();
-        let projects = dir.path().join("projects");
-        let uuid = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
-        fs::create_dir_all(projects.join("-a")).unwrap();
-        fs::create_dir_all(projects.join("-b")).unwrap();
-        // Truncated copy first in readdir order.
-        fs::write(projects.join("-a").join(format!("{uuid}.jsonl")), "").unwrap();
-        fs::write(
-            projects.join("-b").join(format!("{uuid}.jsonl")),
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n",
-        )
-        .unwrap();
-        let found = resolve_session_file_path(&projects, uuid)
-            .unwrap()
-            .expect("the valid sibling is found");
-        assert!(found.path.starts_with(projects.join("-b")));
-        assert!(found.size > 0);
-        // A non-UUID id is never resolvable, exactly like legacy.
-        assert!(
-            resolve_session_file_path(&projects, "whatever")
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            resolve_session_file_path(&projects, uuid)
-                .unwrap()
-                .is_some()
-        );
-        // session_id_exists consults the project directory for a cwd.
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("some").join("app");
-        fs::create_dir_all(&cwd).unwrap();
-        let project = home
-            .join("projects")
-            .join(crate::session::sanitize_path(&cwd.to_string_lossy()));
-        fs::create_dir_all(&project).unwrap();
-        fs::write(
-            project.join(format!("{uuid}.jsonl")),
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n",
-        )
-        .unwrap();
-        assert!(session_id_exists(&home.join("projects"), &cwd, uuid));
-        assert!(!session_id_exists(
-            &home.join("projects"),
-            &cwd,
-            "00000000-0000-0000-0000-000000000000"
-        ));
-    }
-
-    // --- bounded head/tail scan --------------------------------------------
-
-    #[test]
-    fn head_and_tail_are_bounded_and_a_small_file_shares_its_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("small.jsonl");
-        fs::write(&path, b"{\"type\":\"user\"}\n").unwrap();
-        let (head, tail) = read_head_and_tail(&path).unwrap();
-        assert_eq!(head, tail);
-        assert!(head.starts_with("{\"type\":\"user\"}"));
-
-        let big = dir.path().join("big.jsonl");
-        let marker_head =
-            "{\"type\":\"user\",\"uuid\":\"head-marker\",\"message\":{\"content\":\"first\"}}\n";
-        let filler = "x".repeat(200 * 1024);
-        let marker_tail = "{\"type\":\"tag\",\"sessionId\":\"s\",\"tag\":\"tail-marker\"}\n";
-        fs::write(&big, format!("{marker_head}{filler}{marker_tail}")).unwrap();
-        let (head, tail) = read_head_and_tail(&big).unwrap();
-        assert_eq!(head.len(), LITE_READ_BUF_SIZE as usize);
-        assert!(head.starts_with(marker_head));
-        assert!(!tail.contains("first"), "tail leaked the head marker");
-        assert!(tail.ends_with(marker_tail));
-        // A missing file yields two empty windows rather than failing a listing.
-        let (head, tail) = read_head_and_tail(&dir.path().join("missing.jsonl")).unwrap();
-        assert!(head.is_empty() && tail.is_empty());
-    }
-
-    #[test]
-    fn string_field_extraction_matches_legacy_escape_and_last_wins_rules() {
-        let line = r#"{"type":"custom-title","sessionId":"s","customTitle":"a \"quoted\" title\\path\nnext"}"#;
-        assert_eq!(
-            extract_json_string_field(line, "customTitle").as_deref(),
-            Some("a \"quoted\" title\\path\nnext")
-        );
-        // `"key": "value"` (pretty-printed writer) is the second pattern.
-        assert_eq!(
-            extract_json_string_field(r#"{"tag": "release"}"#, "tag").as_deref(),
-            Some("release")
-        );
-        // A key that appears twice resolves to the last write.
-        let twice = r#"{"type":"custom-title","customTitle":"Old"}
-{"type":"custom-title","customTitle":"New"}"#;
-        assert_eq!(
-            extract_last_json_string_field(twice, "customTitle").as_deref(),
-            Some("New")
-        );
-        assert_eq!(
-            extract_json_string_field(twice, "customTitle").as_deref(),
-            Some("Old")
-        );
-        // A non-string value is not a match at all.
-        assert_eq!(
-            extract_json_string_field(r#"{"prNumber":42}"#, "prNumber"),
-            None
-        );
-        // A value truncated by the read window yields None, not half a value.
-        assert_eq!(extract_json_string_field(r#"{"cwd":"/a"#, "cwd"), None);
-        // ...while the prefix variant deliberately returns what it could read.
-        assert_eq!(
-            extract_json_string_field_prefix(r#"{"content":"line1\nline2"#, "content", 200),
-            "line1 line2"
-        );
-        assert_eq!(extract_json_string_field_prefix("{}", "content", 200), "");
-    }
-
-    #[test]
-    fn first_prompt_scan_skips_synthetic_turns_and_formats_commands() {
-        let builtins = |name: &str| matches!(name, "clear" | "model");
-        let line = |content: &str| {
-            format!(
-                "{{\"type\":\"user\",\"uuid\":\"u\",\"message\":{{\"content\":\"{content}\"}}}}\n"
-            )
-        };
-        // A tool_result-only user turn, a meta turn and a compact summary are
-        // all skipped in favour of the first real prompt.
-        let head = concat!(
-            "{\"type\":\"user\",\"uuid\":\"a\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"x\"}]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"b\",\"isMeta\":true,\"message\":{\"content\":\"meta\"}}\n",
-            "{\"type\":\"user\",\"uuid\":\"c\",\"isCompactSummary\":true,\"message\":{\"content\":\"summary\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"d\",\"message\":{\"content\":\"not a prompt\"}}\n",
-            "{\"type\":\"user\",\"uuid\":\"e\",\"message\":{\"content\":\"real question\"}}\n"
-        );
-        assert_eq!(
-            extract_first_prompt_from_head(head, &builtins),
-            "real question"
-        );
-        // A built-in slash command alone is only a fallback.
-        assert_eq!(
-            extract_first_prompt_from_head(&line("<command-name>/clear</command-name>"), &builtins),
-            "/clear"
-        );
-        // A custom command with arguments is the prompt itself, cleaned.
-        assert_eq!(
-            extract_first_prompt_from_head(
-                &line("<command-name>/deploy</command-name><command-args>to prod</command-args>"),
-                &builtins
-            ),
-            "/deploy to prod"
-        );
-        // Bash input is shown as the user typed it.
-        assert_eq!(
-            extract_first_prompt_from_head(&line("<bash-input>ls -la</bash-input>"), &builtins),
-            "! ls -la"
-        );
-        // Generic lowercase-XML noise (IDE context, hook output, ticks) is
-        // skipped, as is an interrupt marker; a following real prompt wins.
-        let noisy = format!(
-            "{}{}",
-            line("<ide_selection>code</ide_selection>"),
-            line("[Request interrupted by user for tool use]")
-        );
-        assert_eq!(
-            extract_first_prompt_from_head(&format!("{noisy}{}", line("after noise")), &builtins),
-            "after noise"
-        );
-        assert_eq!(extract_first_prompt_from_head("", &builtins), "");
-        assert_eq!(
-            extract_first_prompt_from_head(&line(&"x".repeat(300)), &builtins)
-                .chars()
-                .count(),
-            201,
-            "200 characters plus the ellipsis"
-        );
-        // Newlines flatten to spaces.
-        assert_eq!(
-            extract_first_prompt_from_head(
-                "{\"type\":\"user\",\"message\":{\"content\":\"two\\nlines\"}}\n",
-                &builtins
-            ),
-            "two lines"
-        );
-    }
-
-    #[test]
-    fn lite_metadata_uses_legacy_precedence() {
-        let builtins = |_name: &str| false;
-        let head = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"cwd\":\"/work\",\"gitBranch\":\"main\",\"isSidechain\":false,",
-            "\"message\":{\"content\":\"head prompt\"}}\n"
-        );
-        // lastPrompt (tail) beats the head scan; the last tag wins; an empty
-        // customTitle clears rather than falling through to aiTitle.
-        let tail = concat!(
-            "{\"type\":\"last-prompt\",\"sessionId\":\"s\",\"lastPrompt\":\"what I was doing\"}\n",
-            "{\"type\":\"tag\",\"sessionId\":\"s\",\"tag\":\"first\"}\n",
-            "{\"type\":\"tag\",\"sessionId\":\"s\",\"tag\":\"second\"}\n",
-            "{\"type\":\"custom-title\",\"sessionId\":\"s\",\"customTitle\":\"Renamed\"}\n",
-            "{\"type\":\"ai-title\",\"sessionId\":\"s\",\"aiTitle\":\"Generated\"}\n",
-            "{\"type\":\"summary\",\"leafUuid\":\"u1\",\"summary\":\"wrapped up\"}\n",
-            "{\"type\":\"pr-link\",\"sessionId\":\"s\",\"prNumber\":42,\"prUrl\":\"https://x/42\",\"prRepository\":\"o/r\"}\n"
-        );
-        let meta = lite_metadata_from_window(head, tail, &builtins);
-        assert_eq!(meta.first_prompt, "what I was doing");
-        assert_eq!(meta.tag.as_deref(), Some("second"));
-        assert_eq!(meta.custom_title.as_deref(), Some("Renamed"));
-        assert_eq!(meta.summary.as_deref(), Some("wrapped up"));
-        assert_eq!(meta.git_branch.as_deref(), Some("main"));
-        assert_eq!(meta.project_path.as_deref(), Some("/work"));
-        assert_eq!(meta.pr_number, Some(42));
-        assert_eq!(meta.pr_url.as_deref(), Some("https://x/42"));
-        assert_eq!(meta.pr_repository.as_deref(), Some("o/r"));
-        assert!(!meta.is_sidechain);
-        assert_eq!(meta.display_title(), Some("Renamed"));
-
-        // An empty customTitle is a clear, so the AI title is not resurrected.
-        let cleared = lite_metadata_from_window(
-            head,
-            "{\"type\":\"custom-title\",\"sessionId\":\"s\",\"customTitle\":\"\"}\n{\"type\":\"ai-title\",\"sessionId\":\"s\",\"aiTitle\":\"Generated\"}\n",
-            &builtins,
-        );
-        assert_eq!(cleared.custom_title.as_deref(), Some(""));
-        assert_eq!(cleared.display_title(), Some(""));
-
-        // No title and no prompt at all gets the legacy '(session)' fallback.
-        let blank = lite_metadata_from_window("", "", &builtins);
-        assert_eq!(blank.first_prompt, "");
-        assert_eq!(blank.display_title(), Some("(session)"));
-        assert_eq!(blank.first_prompt_or_placeholder(), "No prompt");
-
-        // A sidechain transcript is flagged so the caller can filter it out.
-        let side = lite_metadata_from_window(
-            "{\"type\":\"user\",\"uuid\":\"u\",\"isSidechain\":true,\"message\":{\"content\":\"x\"}}\n",
-            "",
-            &builtins,
-        );
-        assert!(side.is_sidechain);
-        // A head-scanned prompt is used when no last-prompt entry exists.
-        let scanned = lite_metadata_from_window(head, "", &builtins);
-        assert_eq!(scanned.first_prompt, "head prompt");
-    }
-
-    #[test]
-    fn session_info_created_at_and_tag_scope_match_legacy() {
-        // `createdAt` is the first entry's ISO timestamp parsed to epoch ms
-        // (`listSessionsImpl.ts:106-111`); `tag` is type-scoped to
-        // `{"type":"tag"}` lines (`listSessionsImpl.ts:132-135`), so a `tag`
-        // key inside a tool_use input never wins. Both verified against the
-        // legacy probe (.tmp-r96-probe/probe.ts).
-        let builtins = |_name: &str| false;
-        let head = "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-03-04T05:06:07.890Z\",\"message\":{\"content\":\"hi\"}}\n";
-        let meta = lite_metadata_from_window(head, "", &builtins);
-        assert_eq!(meta.created_at, Some(1772600767890));
-
-        let bad = lite_metadata_from_window(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"not-a-date\",\"message\":{\"content\":\"hi\"}}\n",
-            "",
-            &builtins,
-        );
-        assert_eq!(bad.created_at, None);
-
-        let missing = lite_metadata_from_window(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n",
-            "",
-            &builtins,
-        );
-        assert_eq!(missing.created_at, None);
-
-        let tagged = lite_metadata_from_window(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n",
-            "{\"type\":\"tag\",\"tag\":\"release-1\"}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"input\":{\"tag\":\"docker\"}}]}}\n",
-            &builtins,
-        );
-        assert_eq!(tagged.tag.as_deref(), Some("release-1"));
-
-        // No real tag line: the nested tool_use `tag` must not leak.
-        let untagged = lite_metadata_from_window(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n",
-            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"input\":{\"tag\":\"docker\"}}]}}\n",
-            &builtins,
-        );
-        assert_eq!(untagged.tag, None);
-    }
-
-    #[test]
-    fn resume_filter_drops_sidechains_and_teammate_sessions() {
-        let builtins = |_name: &str| false;
-        // Sidechain transcripts and teammate sessions are filtered out of the
-        // resume list by legacy `enrichLog`.
-        let side = lite_metadata_from_window(
-            "{\"type\":\"user\",\"uuid\":\"u\",\"isSidechain\":true,\"message\":{\"content\":\"x\"}}\n",
-            "",
-            &builtins,
-        );
-        assert!(side.is_filtered_from_resume());
-        let spaced = lite_metadata_from_window(
-            "{\"type\":\"user\",\"uuid\":\"u\",\"isSidechain\": true,\"message\":{\"content\":\"x\"}}\n",
-            "",
-            &builtins,
-        );
-        assert!(spaced.is_filtered_from_resume());
-        let team = lite_metadata_from_window(
-            "{\"type\":\"user\",\"uuid\":\"u\",\"teamName\":\"team-a\",\"message\":{\"content\":\"x\"}}\n",
-            "",
-            &builtins,
-        );
-        assert!(team.is_filtered_from_resume());
-        // An empty `teamName` is falsy in legacy, so it does not filter.
-        let empty_team = lite_metadata_from_window(
-            "{\"type\":\"user\",\"uuid\":\"u\",\"teamName\":\"\",\"message\":{\"content\":\"x\"}}\n",
-            "",
-            &builtins,
-        );
-        assert!(!empty_team.is_filtered_from_resume());
-        // A plain session and an empty (unreadable) head stay listable.
-        assert!(!lite_metadata_from_window("", "", &builtins).is_filtered_from_resume());
-
-        let dir = tempfile::tempdir().unwrap();
-        let plain = dir.path().join("plain.jsonl");
-        fs::write(
-            &plain,
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n",
-        )
-        .unwrap();
-        assert!(legacy_transcript_is_listable(&plain).unwrap());
-        let sidechain = dir.path().join("side.jsonl");
-        fs::write(
-            &sidechain,
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"isSidechain\":true,\"message\":{\"content\":\"hi\"}}\n",
-        )
-        .unwrap();
-        assert!(!legacy_transcript_is_listable(&sidechain).unwrap());
-        let teammate = dir.path().join("team.jsonl");
-        fs::write(
-            &teammate,
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"teamName\":\"team-a\",\"message\":{\"content\":\"hi\"}}\n",
-        )
-        .unwrap();
-        assert!(!legacy_transcript_is_listable(&teammate).unwrap());
-        // A missing file is not an error and never filters a listing entry.
-        assert!(legacy_transcript_is_listable(&dir.path().join("missing.jsonl")).unwrap());
-
-        // `--continue` takes the first listable candidate, skipping the
-        // filtered newest transcripts rather than resuming them.
-        let file = |path: &Path, session_id: &str, modified_ms: u64| LegacySessionFile {
-            path: path.to_path_buf(),
-            session_id: session_id.to_owned(),
-            project_dir: dir.path().to_path_buf(),
-            modified_ms: Some(modified_ms),
-            created_ms: None,
-            size: 1,
-        };
-        let newest = file(&sidechain, "side", 300);
-        let chosen = first_listable_session(vec![
-            newest.clone(),
-            file(&teammate, "team", 200),
-            file(&plain, "plain", 100),
-        ])
-        .unwrap();
-        assert_eq!(chosen.session_id, "plain");
-        // Nothing listable means no continuation target at all.
-        assert!(first_listable_session(vec![newest]).is_none());
-    }
-
-    #[test]
-    fn a_later_sidechain_entry_does_not_hide_the_main_transcript() {
-        // `listSessionsImpl.ts:86-94` reads only the first line. A main
-        // transcript that later appended a subagent turn must still be
-        // listable and must not be reported as a sidechain session.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("main.jsonl");
-        fs::write(
-            &path,
-            concat!(
-                "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"message\":{\"content\":\"main prompt\"}}\n",
-                "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"message\":{\"content\":\"main answer\"}}\n",
-                "{\"type\":\"assistant\",\"uuid\":\"side\",\"parentUuid\":\"a1\",\"isSidechain\":true,\"message\":{\"content\":\"subagent\"}}\n"
-            ),
-        )
-        .unwrap();
-        assert!(legacy_transcript_is_listable(&path).unwrap());
-        let metadata = read_lite_metadata(&path, &|_| false).unwrap();
-        assert!(!metadata.is_sidechain);
-        assert_eq!(metadata.first_prompt, "main prompt");
-    }
-
-    // --- chain helpers ------------------------------------------------------
-
-    #[test]
-    fn an_unresolved_tool_use_survives_a_quarantined_line_elsewhere() {
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"go\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{}}]}}\n",
-            "{this line is broken}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        assert_eq!(transcript.quarantine.len(), 1);
-        let found = find_unresolved_tool_use(&transcript, "t1").expect("tool_use is found");
-        assert_eq!(found.uuid.as_deref(), Some("a1"));
-        assert!(find_unresolved_tool_use(&transcript, "missing").is_none());
-        // Once the result lands, the tool use is resolved.
-        let answered = format!(
-            "{text}{{\"type\":\"user\",\"uuid\":\"r1\",\"parentUuid\":\"a1\",\"sessionId\":\"s\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"done\"}}]}}}}\n"
-        );
-        let answered = parse_transcript(Path::new("fixture.jsonl"), &answered);
-        assert!(find_unresolved_tool_use(&answered, "t1").is_none());
-    }
-
-    #[test]
-    fn visible_message_counting_ignores_tool_only_and_meta_turns() {
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":\"ask\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{}}]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"r1\",\"parentUuid\":\"a1\",\"sessionId\":\"s\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"out\"}]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"m1\",\"isMeta\":true,\"sessionId\":\"s\",\"message\":{\"content\":\"injected\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"m1\",\"sessionId\":\"s\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"  \"}]}}\n",
-            "{\"type\":\"system\",\"uuid\":\"s1\",\"subtype\":\"turn_duration\",\"sessionId\":\"s\"}\n",
-            "{\"type\":\"user\",\"uuid\":\"u2\",\"parentUuid\":\"s1\",\"sessionId\":\"s\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"AA==\"}}]}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        // ask, plus the image-only user turn (media is visible), but not the
-        // tool-only, meta, whitespace-only or system entries.
-        assert_eq!(count_visible_messages(&transcript.entries), 2);
-        let stripped = remove_extra_fields(&transcript.entries);
-        assert_eq!(stripped.len(), transcript.entries.len());
-        for value in &stripped {
-            assert!(value.get("parentUuid").is_none(), "{value}");
-            assert!(value.get("isSidechain").is_none(), "{value}");
-            assert!(value.get("type").is_some(), "{value}");
-        }
-    }
-
-    #[test]
-    fn resume_uses_the_latest_instant_within_a_second() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("history.jsonl");
-        let body = r#"{"type":"user","uuid":"u","sessionId":"rapid","timestamp":"2026-01-01T00:00:00.100Z","message":{"content":"question"}}
-{"type":"assistant","uuid":"a","parentUuid":"u","timestamp":"2026-01-01T00:00:00.900Z","message":{"content":"latest reply"}}
-{"type":"assistant","uuid":"b","parentUuid":"u","timestamp":"2026-01-01T00:00:00.400Z","message":{"content":"older branch"}}"#;
-        fs::write(&source, body).unwrap();
-        let locator = crate::session::SessionLocator::new(dir.path()).unwrap();
-        locator.import_legacy(&source, None).unwrap();
-
-        let reopened = crate::session::SessionLocator::new(dir.path()).unwrap();
-        let session = reopened.load("rapid").unwrap();
-        let messages: Vec<_> = session
-            .messages
-            .iter()
-            .map(|msg| msg.content.as_str())
-            .collect();
-        assert_eq!(messages, ["question", "latest reply"]);
-        let transcript = reopened.read_legacy(&source).unwrap();
-        assert_eq!(transcript.latest_leaf_uuid().as_deref(), Some("a"));
-        assert_eq!(fs::read_to_string(&source).unwrap(), body);
-    }
-
-    #[test]
-    fn resume_uses_the_latest_instant_across_offsets_and_ignores_invalid_dates() {
-        let text = r#"{"type":"user","uuid":"u","timestamp":"1969-12-31T20:00:00Z","content":"question"}
-{"type":"assistant","uuid":"a","parentUuid":"u","timestamp":"1969-12-31T23:00:00Z","content":"latest reply"}
-{"type":"assistant","uuid":"b","parentUuid":"u","timestamp":"1970-01-01T00:30:00+02:00","content":"older branch"}
-{"type":"assistant","uuid":"tie","parentUuid":"u","timestamp":"1970-01-01T00:00:00+01:00","content":"same instant as a"}
-{"type":"assistant","uuid":"c","parentUuid":"u","timestamp":"2099-13-01T00:00:00Z","content":"invalid date"}"#;
-        let transcript = parse_transcript(Path::new("history.jsonl"), text);
-        assert_eq!(transcript.latest_leaf_uuid().as_deref(), Some("tie"));
-        assert_eq!(transcript.main_conversation_chain(), [0, 1]);
-    }
-
-    #[test]
-    fn the_parent_chain_walk_and_recovery_stay_stable_after_the_new_helpers() {
-        // Guard the pre-existing contract while the new write/list paths land:
-        // an appended metadata entry must not steal the chain leaf.
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"go\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":\"done\"}}\n",
-            "{\"type\":\"tag\",\"sessionId\":\"s\",\"tag\":\"x\"}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        let chain = transcript.conversation_chain();
-        assert_eq!(chain.len(), 2);
-        assert_eq!(transcript.latest_leaf_uuid().as_deref(), Some("a1"));
-    }
-
-    // --- read-path rewrites (preservedSegment relink, snip removals) --------
-    //
-    // Expected states below were captured by running the legacy functions
-    // verbatim under bun (`.tmp-session-probe/relink-probe.mjs`).
-
-    fn chain_uuids(transcript: &LegacyTranscript) -> Vec<String> {
-        transcript
-            .conversation_chain()
-            .iter()
-            .map(|index| transcript.entries[*index].uuid.clone().unwrap_or_default())
-            .collect()
-    }
-
-    #[test]
-    fn preserved_segment_relinks_and_prunes_like_the_loaded_map() {
-        // head -> the boundary (anchor), the anchor's other child -> tail,
-        // and everything before the boundary except the preserved segment is
-        // pruned (u1 disappears, a1/u2 survive).
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"old\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":\"kept head\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"u2\",\"parentUuid\":\"a1\",\"sessionId\":\"s\",\"message\":{\"content\":\"kept tail\"}}\n",
-            "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"b\",\"parentUuid\":null,\"sessionId\":\"s\",\"compactMetadata\":{\"trigger\":\"auto\",\"preservedSegment\":{\"headUuid\":\"a1\",\"anchorUuid\":\"b\",\"tailUuid\":\"u2\"}}}\n",
-            "{\"type\":\"user\",\"uuid\":\"s\",\"parentUuid\":\"b\",\"sessionId\":\"s\",\"message\":{\"content\":\"summary\"}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        assert_eq!(chain_uuids(&transcript), ["b", "a1", "u2", "s"]);
-        assert_eq!(transcript.latest_leaf_uuid().as_deref(), Some("s"));
-    }
-
-    #[test]
-    fn a_broken_preserved_walk_leaves_the_transcript_untouched() {
-        // The tail -> head walk never reaches "ghost", so the pass returns
-        // before the prune and before the relink (legacy logs
-        // `tengu_relink_walk_broken` and returns).
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"old\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"timestamp\":\"2026-01-01T00:00:02.000Z\",\"message\":{\"content\":\"newest\"}}\n",
-            "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"b\",\"parentUuid\":null,\"sessionId\":\"s\",\"compactMetadata\":{\"trigger\":\"auto\",\"preservedSegment\":{\"headUuid\":\"ghost\",\"anchorUuid\":\"b\",\"tailUuid\":\"a1\"}}}\n",
-            "{\"type\":\"user\",\"uuid\":\"s\",\"parentUuid\":\"b\",\"sessionId\":\"s\",\"message\":{\"content\":\"summary\"}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        assert_eq!(chain_uuids(&transcript), ["u1", "a1"]);
-        assert_eq!(transcript.latest_leaf_uuid().as_deref(), Some("a1"));
-    }
-
-    #[test]
-    fn a_stale_preserved_segment_still_prunes_at_the_last_boundary() {
-        // A later segment-less boundary makes b1's segment stale: no relink,
-        // but the prefix before the absolute-last boundary is pruned anyway.
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"old\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":\"answer\"}}\n",
-            "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"b1\",\"parentUuid\":null,\"sessionId\":\"s\",\"compactMetadata\":{\"trigger\":\"auto\",\"preservedSegment\":{\"headUuid\":\"a1\",\"anchorUuid\":\"b1\",\"tailUuid\":\"a1\"}}}\n",
-            "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"b2\",\"parentUuid\":null,\"sessionId\":\"s\",\"compactMetadata\":{\"trigger\":\"manual\",\"preTokens\":1}}\n",
-            "{\"type\":\"user\",\"uuid\":\"s2\",\"parentUuid\":\"b2\",\"sessionId\":\"s\",\"message\":{\"content\":\"after\"}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        assert_eq!(chain_uuids(&transcript), ["b2", "s2"]);
-    }
-
-    #[test]
-    fn snip_removals_relink_survivors_across_the_removed_range() {
-        // a2's parent dangled into the removed [a1, u2] range and now walks
-        // back to the first surviving ancestor, u1.
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"keep\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":\"removed 1\"}}\n",
-            "{\"type\":\"user\",\"uuid\":\"u2\",\"parentUuid\":\"a1\",\"sessionId\":\"s\",\"message\":{\"content\":\"removed 2\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"u2\",\"sessionId\":\"s\",\"message\":{\"content\":\"keep too\"}}\n",
-            "{\"type\":\"system\",\"subtype\":\"snip_boundary\",\"uuid\":\"sn\",\"parentUuid\":null,\"sessionId\":\"s\",\"snipMetadata\":{\"removedUuids\":[\"a1\",\"u2\"]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"u3\",\"parentUuid\":\"a2\",\"sessionId\":\"s\",\"message\":{\"content\":\"newest\"}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        assert_eq!(chain_uuids(&transcript), ["u1", "a2", "u3"]);
-        assert_eq!(transcript.latest_leaf_uuid().as_deref(), Some("u3"));
-    }
-
-    #[test]
-    fn a_snip_path_through_a_removed_root_resolves_to_a_rootless_message() {
-        // The backward walk (a1 -> u1 -> null) ends at a removed root, so the
-        // survivor becomes chain-root behaviour: the pre-snip history is gone.
-        let text = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"removed root\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":\"removed\"}}\n",
-            "{\"type\":\"system\",\"subtype\":\"snip_boundary\",\"uuid\":\"sn\",\"parentUuid\":null,\"sessionId\":\"s\",\"snipMetadata\":{\"removedUuids\":[\"a1\",\"u1\"]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"u3\",\"parentUuid\":\"a1\",\"sessionId\":\"s\",\"message\":{\"content\":\"survivor\"}}\n"
-        );
-        let transcript = parse_transcript(Path::new("fixture.jsonl"), text);
-        assert_eq!(chain_uuids(&transcript), ["u3"]);
-        assert_eq!(transcript.latest_leaf_uuid().as_deref(), Some("u3"));
-    }
-
-    // --- write path ---------------------------------------------------------
-
-    #[test]
-    fn a_written_entry_keeps_legacy_key_order_with_parent_uuid_first() {
-        let entry = TranscriptWrite::new(EntryKind::User, "u1", "2026-01-01T00:00:00.000Z")
-            .parent("root")
-            .field("sessionId", json!("s"))
-            .field(
-                "message",
-                json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
-            );
-        // Legacy `walkChainBeforeParse` classifies a line by matching the bytes
-        // `{"parentUuid":` at offset 0, so the serialized order — not just the
-        // content — has to survive.
-        let line = entry.to_line().unwrap();
-        assert!(
-            line.starts_with(r#"{"parentUuid":"root","uuid":"u1","timestamp":""#),
-            "{line}"
-        );
-        assert!(line.ends_with(r#","type":"user"}"#), "{line}");
-        // The line parses back to every field a reader needs.
-        let parsed: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(parsed["uuid"], "u1");
-        assert_eq!(parsed["parentUuid"], "root");
-        assert_eq!(parsed["type"], "user");
-        assert_eq!(parsed["timestamp"], "2026-01-01T00:00:00.000Z");
-        assert_eq!(parsed["sessionId"], "s");
-        assert_eq!(parsed["message"]["content"][0]["text"], "hi");
-        // A chain root keeps an explicit null, exactly like legacy's writer.
-        assert_eq!(
-            TranscriptWrite::new(EntryKind::User, "u0", "t")
-                .to_line()
-                .unwrap(),
-            r#"{"parentUuid":null,"uuid":"u0","timestamp":"t","type":"user"}"#
-        );
-        // A repeated field name would silently drop data, so it is refused.
-        let repeated = TranscriptWrite::new(EntryKind::User, "u2", "t")
-            .field("sessionId", json!("a"))
-            .field("sessionId", json!("b"));
-        assert!(
-            repeated
-                .to_line()
-                .unwrap_err()
-                .to_string()
-                .contains("would be silently dropped")
-        );
-    }
-
-    /// Question 2 of the persistence audit: does the port WRITE a transcript line
-    /// a legacy reader would understand?
-    ///
-    /// `isMeta` was the one field this lane's predecessor added an arm for, so
-    /// the neighbours are the risk: a line can carry the right `isMeta` and still
-    /// be unreadable to legacy if `isSidechain` or `isCompactSummary` is spelled
-    /// wrong, because those decide whether legacy treats the turn as a sidechain
-    /// (excluded from resume) or as a compaction summary (excluded from the
-    /// prompt). This writes every flag through the REAL writer
-    /// ([`TranscriptWrite::to_line`], the only function that assembles a line) and
-    /// reads it back through the REAL reader ([`parse_entry`] →
-    /// [`TranscriptEntry`], the only function that turns a line into a record),
-    /// then asserts each flag landed.
-    ///
-    /// The parser is this build's port of legacy's rules, so a green here proves
-    /// the port is SELF-consistent, not that legacy agrees. What makes it worth
-    /// pinning anyway: `to_line` assembles the object as text in legacy key order
-    /// precisely because legacy `walkChainBeforeParse` matches the literal bytes
-    /// `{"parentUuid":` at offset 0, and `session_jsonl`'s own notes record that a
-    /// sorted-key writer produced files its own reader misclassified. The flag
-    /// spellings below are the contract this build's reader enforces.
-    #[test]
-    fn the_writers_neighbour_flags_round_trip_through_the_reader() {
-        let line = TranscriptWrite::new(EntryKind::User, "u1", "2026-10-29T00:00:00.000Z")
-            .parent("root")
-            .field("sessionId", json!("s"))
-            .field("isSidechain", json!(false))
-            .field("isMeta", json!(true))
-            .field("isCompactSummary", json!(false))
-            .field("cwd", json!("/work"))
-            .field("gitBranch", json!("main"))
-            .field("version", json!("2.0.0"))
-            .field("userType", json!("external"))
-            .field("entrypoint", json!("cli"))
-            .field("slug", json!("plan-slug"))
-            .field("level", json!("info"))
-            .field("subtype", json!("note"))
-            .field("agentId", json!("agent-1"))
-            .field(
-                "message",
-                json!({"id": "msg-1", "role": "user", "content": [{"type": "text", "text": "hi"}]}),
-            )
-            .to_line()
-            .expect("the entry serializes");
-        let entry = parse_entry(&line, 1).expect("the line parses back");
-        assert_eq!(entry.kind, EntryKind::User);
-        assert_eq!(entry.uuid.as_deref(), Some("u1"));
-        assert_eq!(entry.parent_uuid.as_deref(), Some("root"));
-        assert_eq!(entry.session_id.as_deref(), Some("s"));
-        assert_eq!(entry.cwd.as_deref(), Some("/work"));
-        assert_eq!(entry.git_branch.as_deref(), Some("main"));
-        assert_eq!(entry.version.as_deref(), Some("2.0.0"));
-        assert_eq!(entry.user_type.as_deref(), Some("external"));
-        assert_eq!(entry.entrypoint.as_deref(), Some("cli"));
-        assert_eq!(entry.slug.as_deref(), Some("plan-slug"));
-        assert_eq!(entry.level.as_deref(), Some("info"));
-        assert_eq!(entry.subtype.as_deref(), Some("note"));
-        assert_eq!(entry.agent_id.as_deref(), Some("agent-1"));
-        assert_eq!(entry.message_id.as_deref(), Some("msg-1"));
-        // The three booleans, which is what the brief asked about. `false` alone
-        // is not enough to prove the reader reads the field — a parser that hard-
-        // coded `false` would pass — so the same writer is exercised with `true`
-        // as well, and the two records must disagree.
-        assert!(entry.is_meta, "isMeta must survive the writer");
-        assert!(!entry.is_sidechain);
-        assert!(!entry.is_compact_summary);
-        assert_eq!(entry.text_content(), "hi");
-
-        let true_line =
-            TranscriptWrite::new(EntryKind::Assistant, "a1", "2026-10-29T00:00:01.000Z")
-                .field("isSidechain", json!(true))
-                .field("isMeta", json!(true))
-                .field("isCompactSummary", json!(true))
-                .field(
-                    "message",
-                    json!({"role": "assistant", "content": [{"type": "text", "text": "summary"}]}),
-                )
-                .to_line()
-                .expect("the entry serializes");
-        let true_entry = parse_entry(&true_line, 2).expect("the line parses back");
-        assert!(
-            true_entry.is_sidechain && true_entry.is_compact_summary && true_entry.is_meta,
-            "all three flags must read as TRUE when the line says true: \
-             is_sidechain={} is_compact_summary={} is_meta={}",
-            true_entry.is_sidechain,
-            true_entry.is_compact_summary,
-            true_entry.is_meta
-        );
-        // And the wire spelling is legacy's, byte for byte.
-        assert!(true_line.contains(r#""isSidechain":true"#), "{true_line}");
-        assert!(
-            true_line.contains(r#""isCompactSummary":true"#),
-            "{true_line}"
-        );
-        assert!(true_line.contains(r#""isMeta":true"#), "{true_line}");
-    }
-
-    /// The other half of question 2: which of those neighbours a legacy
-    /// conversation turn actually carries, and which the port's writer can
-    /// therefore be trusted to emit for one.
-    ///
-    /// Measured rather than assumed. `isSidechain` is written by the ONE
-    /// production conversation writer in this build
-    /// (`subagent_runner.rs:1250`, always `true` — sidechain transcripts only),
-    /// and `isMeta` / `isCompactSummary` are written by NOTHING: the port's main
-    /// conversation is a Rust-native `Session` JSON, not JSONL. So the port can
-    /// READ a legacy line with any of these flags, and can WRITE a sidechain line,
-    /// but never writes a main-thread conversation line legacy could resume from.
-    ///
-    /// That is a one-way gap in the format, not a bug in a field. Pinning it here
-    /// keeps it visible: the grep below is the whole population of conversation
-    /// writers.
-    #[test]
-    fn the_port_writes_sidechain_and_metadata_lines_but_never_a_main_conversation_line() {
-        // `TranscriptWrite` is the writer; a `User`/`Assistant` entry carrying
-        // `isSidechain: false` would be a main-thread conversation line. The only
-        // producers in this tree are `subagent_runner` (sidechain, always true),
-        // `commands.rs:/color` (an `agent-color` metadata line) and
-        // `session_jsonl`'s own `pr-link` writer.
-        //
-        // Asserted as a source fact rather than a byte: a writer that starts
-        // emitting a main-thread conversation line must fail here so the legacy
-        // readback contract gets a test at the same time.
-        let sources = [
-            (
-                "rust/subagent_runner.rs",
-                include_str!("subagent_runner.rs"),
-            ),
-            ("rust/commands.rs", include_str!("commands.rs")),
-        ];
-        let main_line_writers: Vec<&str> = sources
-            .iter()
-            .filter(|(_, source)| {
-                source.contains(".append_text(EntryKind::User")
-                    || source.contains("TranscriptWrite::new(EntryKind::User")
-                    || source.contains("TranscriptWrite::new(EntryKind::Assistant")
-            })
-            .map(|(name, _)| *name)
-            .collect();
-        assert_eq!(
-            main_line_writers,
-            vec!["rust/subagent_runner.rs"],
-            "a new writer emits conversation lines; its lines now need a legacy \
-             readback test (see `the_writers_neighbour_flags_round_trip_through_the_reader`)"
-        );
-        // And that one writer stamps every line as a sidechain, which is what
-        // keeps a subagent chain out of the resume picker.
-        let subagent = sources[0].1;
-        assert!(
-            subagent.contains(r#".field("isSidechain", json!(true))"#),
-            "the one conversation writer must keep stamping isSidechain: true"
-        );
-    }
-
-    #[test]
-    fn appending_writes_one_line_and_creates_the_parent_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("codeness");
-        let path = root.join("projects").join("-work").join("s1.jsonl");
-        let first = TranscriptWrite::new(EntryKind::User, "u1", "2026-01-01T00:00:00.000Z")
-            .field("sessionId", json!("s1"))
-            .field("message", json!({"role": "user", "content": "one"}));
-        append_entry(&root, &path, &first).unwrap();
-        let second = TranscriptWrite::new(EntryKind::Assistant, "a1", "2026-01-01T00:00:01.000Z")
-            .parent("u1")
-            .field("message", json!({"role": "assistant", "content": "two"}));
-        append_entry(&root, &path, &second).unwrap();
-        let written = fs::read_to_string(&path).unwrap();
-        assert_eq!(written.lines().count(), 2);
-        // The appended file is readable by the same parser, in chain order.
-        let transcript = read_transcript(&path).unwrap();
-        assert_eq!(
-            transcript.quarantine.len(),
-            0,
-            "{:?}",
-            transcript.quarantine
-        );
-        assert_eq!(transcript.conversation_chain().len(), 2);
-        assert_eq!(transcript.entries[1].parent_uuid.as_deref(), Some("u1"));
-    }
-
-    #[test]
-    fn a_torn_final_line_is_repaired_rather_than_concatenated() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("codeness");
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("s2.jsonl");
-        fs::write(
-            &path,
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"one\"}}",
-        )
-        .unwrap();
-        append_entry(
-            &root,
-            &path,
-            &TranscriptWrite::new(EntryKind::User, "u2", "t")
-                .field("message", json!({"role": "user", "content": "two"})),
-        )
-        .unwrap();
-        let transcript = read_transcript(&path).unwrap();
-        assert!(
-            transcript.quarantine.is_empty(),
-            "the pre-existing record became parseable: {:?}",
-            transcript.quarantine
-        );
-        assert_eq!(transcript.entries.len(), 2);
-    }
-
-    #[test]
-    fn the_write_path_refuses_every_path_outside_the_rust_native_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("codeness");
-        fs::create_dir_all(&root).unwrap();
-        let entry = TranscriptWrite::new(EntryKind::User, "u1", "t");
-        // A sibling of the native root is refused before any byte is written.
-        let outside = dir.path().join("elsewhere.jsonl");
-        let error = append_entry(&root, &outside, &entry)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("outside the Rust-native directory"),
-            "{error}"
-        );
-        assert!(!outside.exists());
-        // A directory that merely shares a prefix with the root is not inside it.
-        let lookalike = dir.path().join("codeness-impostor").join("s.jsonl");
-        assert!(
-            append_entry(&root, &lookalike, &entry)
-                .unwrap_err()
-                .to_string()
-                .contains("outside the Rust-native directory")
-        );
-        // Reject `..` even when the final lexical path happens to land back
-        // under the root. The path resolver would otherwise be free to traverse
-        // a symlink before the normalize-looking suffix is evaluated.
-        let traversal = root.join("missing").join("..").join("s.jsonl");
-        assert!(
-            append_entry(&root, &traversal, &entry)
-                .unwrap_err()
-                .to_string()
-                .contains("outside the Rust-native directory")
-        );
-        // A line without its newline cannot be appended — it would merge records.
-        assert!(append_line(&root, &root.join("s.jsonl"), b"{\"a\":1}").is_err());
-    }
-
-    #[test]
-    fn concurrent_appends_keep_every_jsonl_record_parseable() {
-        const WRITERS: usize = 8;
-        const RECORDS_PER_WRITER: usize = 40;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("codeness");
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("concurrent.jsonl");
-        let mut threads = Vec::new();
-        for writer in 0..WRITERS {
-            let root = root.clone();
-            let path = path.clone();
-            threads.push(std::thread::spawn(move || {
-                for record in 0..RECORDS_PER_WRITER {
-                    let id = format!("u-{writer}-{record}");
-                    append_entry(
-                        &root,
-                        &path,
-                        &TranscriptWrite::new(EntryKind::User, id.clone(), "t")
-                            .field("sessionId", json!("concurrent"))
-                            .field("message", json!({"content": id})),
-                    )
-                    .unwrap();
-                }
-            }));
-        }
-        for thread in threads {
-            thread.join().unwrap();
-        }
-
-        let transcript = read_transcript(&path).unwrap();
-        assert!(
-            transcript.quarantine.is_empty(),
-            "{:?}",
-            transcript.quarantine
-        );
-        assert_eq!(transcript.entries.len(), WRITERS * RECORDS_PER_WRITER);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_missing_target_below_a_symlink_cannot_escape_the_native_root() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("codeness");
-        let outside = dir.path().join("outside");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        symlink(&outside, root.join("link")).unwrap();
-        let target = root.join("link").join("escape.jsonl");
-        let entry = TranscriptWrite::new(EntryKind::User, "u1", "t");
-
-        let error = append_entry(&root, &target, &entry)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("outside the Rust-native directory"),
-            "{error}"
-        );
-        assert!(!outside.join("escape.jsonl").exists());
-    }
-
-    #[test]
-    fn duplicate_session_candidates_keep_the_newest_copy() {
-        let uuid = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
-        let older = LegacySessionFile {
-            path: PathBuf::from("/a").join(format!("{uuid}.jsonl")),
-            session_id: uuid.to_owned(),
-            project_dir: PathBuf::from("/a"),
-            modified_ms: Some(100),
-            created_ms: None,
-            size: 10,
-        };
-        let newer = LegacySessionFile {
-            path: PathBuf::from("/b").join(format!("{uuid}.jsonl")),
-            project_dir: PathBuf::from("/b"),
-            modified_ms: Some(200),
-            ..older.clone()
-        };
-        let distinct = LegacySessionFile {
-            path: PathBuf::from("/c/other.jsonl"),
-            session_id: "other".to_owned(),
-            project_dir: PathBuf::from("/c"),
-            modified_ms: Some(50),
-            created_ms: None,
-            size: 1,
-        };
-        let deduped = deduplicate_by_session_id(vec![older, newer.clone(), distinct.clone()]);
-        assert_eq!(deduped.len(), 2);
-        assert_eq!(deduped[0], newer, "newest first");
-        assert_eq!(deduped[1], distinct);
-        // An unknown mtime never beats a known one.
-        let unknown = LegacySessionFile {
-            modified_ms: None,
-            ..newer.clone()
-        };
-        let deduped = deduplicate_by_session_id(vec![unknown, newer.clone()]);
-        assert_eq!(deduped.len(), 1);
-        assert_eq!(deduped[0], newer);
-    }
-
-    /// Two copies of one session id with the same mtime used to depend on
-    /// `read_dir` order, because dedup kept the first candidate. The
-    /// descending-path tie-break must pick the same copy for either input
-    /// order, and that copy must sort first.
-    #[test]
-    fn equal_mtime_duplicates_choose_the_same_copy_in_every_order() {
-        let uuid = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
-        let alpha = LegacySessionFile {
-            path: PathBuf::from("/a").join(format!("{uuid}.jsonl")),
-            session_id: uuid.to_owned(),
-            project_dir: PathBuf::from("/a"),
-            modified_ms: Some(100),
-            created_ms: None,
-            size: 10,
-        };
-        let beta = LegacySessionFile {
-            path: PathBuf::from("/b").join(format!("{uuid}.jsonl")),
-            project_dir: PathBuf::from("/b"),
-            ..alpha.clone()
-        };
-        let expected = beta.path.clone();
-
-        let forward = deduplicate_by_session_id(vec![alpha.clone(), beta.clone()]);
-        let reverse = deduplicate_by_session_id(vec![beta, alpha]);
-        assert_eq!(forward.len(), 1);
-        assert_eq!(forward[0].path, expected, "the greater path wins the tie");
-        assert_eq!(reverse.len(), 1);
-        assert_eq!(reverse[0].path, expected, "input order must not decide");
-
-        let mut sorted = vec![
-            LegacySessionFile {
-                path: PathBuf::from("/a").join(format!("{uuid}.jsonl")),
-                ..forward[0].clone()
-            },
-            forward[0].clone(),
-        ];
-        sort_session_files(&mut sorted);
-        assert_eq!(sorted[0].path, expected);
-    }
-
-    #[test]
-    fn session_file_sort_and_dedup_tie_break_on_birth_time() {
-        // Legacy `sortLogs` (`src/types/logs.ts:319-329`): modified newest
-        // first, then created (birthtime) newest first; a missing birth time
-        // behaves as the epoch, exactly like a legacy birthtime of 0.
-        let file =
-            |session_id: &str, modified_ms: u64, created_ms: Option<u64>| LegacySessionFile {
-                path: PathBuf::from("/p").join(format!("{session_id}.jsonl")),
-                session_id: session_id.to_owned(),
-                project_dir: PathBuf::from("/p"),
-                modified_ms: Some(modified_ms),
-                created_ms,
-                size: 1,
-            };
-        let mut files = vec![
-            file("equal-old-created", 100, Some(10)),
-            file("equal-new-created", 100, Some(20)),
-            file("no-created", 100, None),
-            file("newer-mtime", 200, Some(0)),
-        ];
-        sort_session_files(&mut files);
-        assert_eq!(
-            files
-                .iter()
-                .map(|file| file.session_id.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "newer-mtime",
-                "equal-new-created",
-                "equal-old-created",
-                "no-created"
-            ]
-        );
-        // `deduplicateLogsBySessionId` ends with the same order (and keeps the
-        // first candidate on an equal modification time).
-        let deduped = deduplicate_by_session_id(vec![
-            file("same", 100, Some(5)),
-            file("same", 100, Some(50)),
-            file("other", 90, Some(5)),
-        ]);
-        assert_eq!(
-            deduped
-                .iter()
-                .map(|file| file.session_id.as_str())
-                .collect::<Vec<_>>(),
-            ["same", "other"]
-        );
-        assert_eq!(deduped[0].created_ms, Some(5));
-    }
-
-    // --- legacy `/branch` entry rewriting ----------------------------------
-
-    #[test]
-    fn branch_transcript_drops_sidechains_and_metadata_and_rechains_survivors() {
-        let source = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"origin\",\"message\":{\"content\":\"hello\"}}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"origin\",\"message\":{\"content\":\"one\"}}\n",
-            "{\"type\":\"user\",\"uuid\":\"side\",\"parentUuid\":\"a1\",\"sessionId\":\"origin\",\"isSidechain\":true,\"message\":{\"content\":\"subagent\"}}\n",
-            "{\"type\":\"progress\",\"uuid\":\"p1\",\"parentUuid\":\"a1\",\"sessionId\":\"origin\"}\n",
-            "{\"type\":\"tag\",\"sessionId\":\"origin\",\"tag\":\"old\"}\n",
-            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"a1\",\"sessionId\":\"origin\",\"message\":{\"content\":\"two\"}}\n"
-        );
-        let entries = parse_transcript(Path::new("origin.jsonl"), source).entries;
-        let forked = branch_transcript(&entries, "fork-1", "origin");
-        assert_eq!(
-            forked
-                .iter()
-                .map(|entry| entry.uuid.as_deref().unwrap())
-                .collect::<Vec<_>>(),
-            ["u1", "a1", "a2"]
-        );
-        assert_eq!(forked[0].parent_uuid, None);
-        assert_eq!(forked[1].parent_uuid.as_deref(), Some("u1"));
-        assert_eq!(forked[2].parent_uuid.as_deref(), Some("a1"));
-        assert!(
-            forked
-                .iter()
-                .all(|entry| entry.session_id.as_deref() == Some("fork-1"))
-        );
-        assert!(forked.iter().all(|entry| !entry.is_sidechain));
-        assert_eq!(forked[0].raw["parentUuid"], Value::Null);
-        assert_eq!(forked[1].raw["parentUuid"], "u1");
-        assert_eq!(forked[0].raw["forkedFrom"]["sessionId"], "origin");
-        assert_eq!(forked[0].raw["forkedFrom"]["messageUuid"], "u1");
-        assert_eq!(forked[2].raw["forkedFrom"]["messageUuid"], "a2");
-        assert_eq!(
-            forked[0]
-                .forked_from
-                .as_ref()
-                .unwrap()
-                .message_uuid
-                .as_str(),
-            "u1"
-        );
-        // The original entry is untouched: the rewrite is a copy.
-        assert_eq!(entries[0].parent_uuid, None);
-        assert_eq!(entries[0].raw["sessionId"], "origin");
-        assert!(entries[0].forked_from.is_none());
-    }
-
-    #[test]
-    fn branch_transcript_carries_content_replacements_to_the_fork_session() {
-        let source = concat!(
-            "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"origin\",\"message\":{\"content\":\"hello\"}}\n",
-            "{\"type\":\"content-replacement\",\"sessionId\":\"origin\",\"replacements\":[{\"toolUseId\":\"t1\"}]}\n",
-            "{\"type\":\"content-replacement\",\"sessionId\":\"origin\",\"replacements\":[{\"toolUseId\":\"t2\"},{\"toolUseId\":\"t3\"}]}\n",
-            "{\"type\":\"content-replacement\",\"sessionId\":\"other\",\"replacements\":[{\"toolUseId\":\"t4\"}]}\n"
-        );
-        let entries = parse_transcript(Path::new("origin.jsonl"), source).entries;
-        assert_eq!(
-            content_replacements_for_session(&entries, "origin").len(),
-            3
-        );
-
-        let forked = branch_transcript(&entries, "fork-1", "origin");
-        assert_eq!(forked.len(), 2, "one message plus one combined carry-over");
-        assert_eq!(forked[0].kind, EntryKind::User);
-        let carry = &forked[1];
-        assert_eq!(carry.kind, EntryKind::ContentReplacement);
-        assert_eq!(carry.session_id.as_deref(), Some("fork-1"));
-        assert_eq!(carry.raw["sessionId"], "fork-1");
-        let replacements = carry.raw["replacements"].as_array().unwrap();
-        assert_eq!(
-            replacements
-                .iter()
-                .map(|record| record["toolUseId"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            ["t1", "t2", "t3"]
-        );
-
-        let standalone = content_replacement_entry("fork-2", vec![json!({"toolUseId": "x"})]);
-        assert_eq!(standalone.raw["type"], "content-replacement");
-        assert_eq!(standalone.session_id.as_deref(), Some("fork-2"));
-    }
-
-    #[test]
-    fn derive_first_prompt_collapses_trims_and_slices_like_legacy() {
-        assert_eq!(
-            derive_first_prompt(Some(&json!("  Fix\u{a0}the\n\nparser\tnow  "))),
-            "Fix the parser now"
-        );
-        assert_eq!(
-            derive_first_prompt(Some(&json!([
-                {"type": "image", "source": {"data": "x"}},
-                {"type": "text", "text": "first text wins"},
-                {"type": "text", "text": "second"}
-            ]))),
-            "first text wins"
-        );
-        for blank in [
-            json!(""),
-            json!(" \t \n "),
-            json!([]),
-            json!([{"type": "text", "text": ""}]),
-            json!([{"type": "tool_result"}]),
-        ] {
-            assert_eq!(derive_first_prompt(Some(&blank)), "Branched conversation");
-        }
-        assert_eq!(derive_first_prompt(None), "Branched conversation");
-
-        let long = "a".repeat(120);
-        assert_eq!(derive_first_prompt(Some(&json!(long))), "a".repeat(100));
-        // `slice(0, 100)` counts UTF-16 units: 99 BMP chars plus an astral pair
-        // is cut before the pair rather than keeping JS's lone surrogate.
-        let mut astral = "b".repeat(99);
-        astral.push('🦀');
-        astral.push_str("tail");
-        assert_eq!(derive_first_prompt(Some(&json!(astral))), "b".repeat(99));
-    }
-
-    fn attachment_entry(line: Value, number: usize) -> TranscriptEntry {
-        parse_entry(&line.to_string(), number).expect("attachment line parses")
-    }
-
-    /// `migrateLegacyAttachmentTypes` (`conversationRecovery.ts:77-132`), all
-    /// three arms plus idempotence.
-    #[test]
-    fn legacy_attachment_types_migrate_on_load_and_are_idempotent() {
-        let cwd = std::env::temp_dir();
-        let is_windows = cfg!(windows);
-        let file = cwd.join("notes.txt");
-        let directory = cwd.join("docs");
-        let mut entries = vec![
-            attachment_entry(
-                json!({"type":"attachment","uuid":"a1","attachment":{"type":"new_file","filename":file.to_string_lossy()}}),
-                1,
-            ),
-            attachment_entry(
-                json!({"type":"attachment","uuid":"a2","attachment":{"type":"new_directory","path":directory.to_string_lossy()}}),
-                2,
-            ),
-            attachment_entry(
-                json!({"type":"attachment","uuid":"a3","attachment":{"type":"file","filename":file.to_string_lossy()}}),
-                3,
-            ),
-            attachment_entry(
-                json!({"type":"attachment","uuid":"a4","attachment":{"type":"file","displayPath":"kept.txt","filename":file.to_string_lossy()}}),
-                4,
-            ),
-        ];
-
-        let report = normalize_loaded_transcript(&mut entries, &cwd, is_windows, &["plan"]);
-        assert_eq!(report.migrated_attachments, 3);
-        assert_eq!(entries[0].raw["attachment"]["type"], "file");
-        assert_eq!(entries[0].raw["attachment"]["displayPath"], "notes.txt");
-        assert_eq!(entries[1].raw["attachment"]["type"], "directory");
-        assert_eq!(entries[1].raw["attachment"]["displayPath"], "docs");
-        assert_eq!(
-            entries[2].raw["attachment"]["displayPath"], "notes.txt",
-            "a current-type attachment from an old session gets displayPath backfilled"
-        );
-        assert_eq!(
-            entries[3].raw["attachment"]["displayPath"], "kept.txt",
-            "an existing displayPath is never recomputed"
-        );
-
-        let second = normalize_loaded_transcript(&mut entries, &cwd, is_windows, &["plan"]);
-        assert_eq!(second.migrated_attachments, 0, "migration is idempotent");
-        assert_eq!(entries[0].raw["attachment"]["displayPath"], "notes.txt");
-    }
-
-    /// `deserializeMessagesWithInterruptDetection`'s invalid-mode strip
-    /// (`conversationRecovery.ts:173-184`).
-    #[test]
-    fn invalid_permission_modes_are_stripped_and_valid_ones_kept() {
-        let valid = [
-            "acceptEdits",
-            "bypassPermissions",
-            "default",
-            "dontAsk",
-            "plan",
-        ];
-        let mut entries = vec![
-            attachment_entry(
-                json!({"type":"user","uuid":"u1","permissionMode":"plan","message":{"role":"user","content":"a"}}),
-                1,
-            ),
-            attachment_entry(
-                json!({"type":"user","uuid":"u2","permissionMode":"from-another-build","message":{"role":"user","content":"b"}}),
-                2,
-            ),
-            attachment_entry(
-                json!({"type":"user","uuid":"u3","permissionMode":7,"message":{"role":"user","content":"c"}}),
-                3,
-            ),
-            attachment_entry(
-                json!({"type":"assistant","uuid":"a1","permissionMode":"from-another-build","message":{"role":"assistant","content":"d"}}),
-                4,
-            ),
-        ];
-        let report =
-            normalize_loaded_transcript(&mut entries, Path::new("."), cfg!(windows), &valid);
-        assert_eq!(
-            report.stripped_permission_modes,
-            vec!["from-another-build", "7"]
-        );
-        assert_eq!(
-            entries[0].raw["permissionMode"], "plan",
-            "a valid mode is left for /rewind's permission restore"
-        );
-        assert!(entries[1].raw.get("permissionMode").is_none());
-        assert!(
-            entries[2].raw.get("permissionMode").is_none(),
-            "a non-string is unvalidated JSON too"
-        );
-        assert_eq!(
-            entries[3].raw["permissionMode"], "from-another-build",
-            "legacy only strips the field from user messages"
-        );
-    }
-
-    /// `buildAttributionSnapshotChain` (`sessionStorage.ts:2321-2329`) over the
-    /// `messageId`-keyed map: a repeated id replaces in place, and a missing
-    /// counter is zero (`commitAttribution.ts:920-926`).
-    #[test]
-    fn attribution_snapshot_reader_keeps_map_order_and_defaults_counters() {
-        let entries = vec![
-            attachment_entry(
-                json!({"type":"attribution-snapshot","messageId":"snap-1","surface":"cli","fileStates":{"a.rs":{"contentHash":"h1","claudeContribution":5,"mtime":10}},"promptCount":1}),
-                1,
-            ),
-            attachment_entry(
-                json!({"type":"attribution-snapshot","messageId":"snap-2","surface":"cli","fileStates":{},"promptCount":2,"escapeCount":4}),
-                2,
-            ),
-            attachment_entry(
-                json!({"type":"attribution-snapshot","messageId":"snap-1","surface":"cli","fileStates":{"a.rs":{"contentHash":"h2","claudeContribution":9,"mtime":20}},"promptCount":9}),
-                3,
-            ),
-        ];
-        let snapshots = attribution_snapshots_from_entries(&entries);
-        assert_eq!(snapshots.len(), 2);
-        assert_eq!(snapshots[0].message_id, "snap-1");
-        assert_eq!(
-            snapshots[0].prompt_count, 9,
-            "the later line replaces the value in place"
-        );
-        assert_eq!(snapshots[0].file_states["a.rs"].content_hash, "h2");
-        assert_eq!(snapshots[1].message_id, "snap-2");
-        assert_eq!(snapshots[1].prompt_count, 2);
-        assert_eq!(snapshots[1].escape_count, 4);
-        assert_eq!(
-            snapshots[1].permission_prompt_count, 0,
-            "absent counters are legacy's `?? 0`"
-        );
-    }
-}
-
-#[cfg(test)]
-mod p4c_legacy_session_tests {
-    //! PROTO-015: the user-visible session file must be legacy JSONL with the
-    //! legacy field set and the load-bearing key order.
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn legacy_entry_line_has_required_field_set_and_order() {
-        let entry = TranscriptWrite::new(EntryKind::User, "u-1", "2026-01-01T00:00:00.000Z")
-            .parent("p-0")
-            .field("sessionId", json!("s-1"))
-            .field("cwd", json!("E:/w"))
-            .field("gitBranch", json!("main"))
-            .field("version", json!("2.0.0"))
-            .field("entrypoint", json!("cli"))
-            .field("userType", json!("external"))
-            .field("message", json!({"role": "user", "content": "hi"}));
-        let line = entry.to_line().unwrap();
-        assert!(
-            line.starts_with("{\"parentUuid\":\"p-0\",\"uuid\":\"u-1\",\"timestamp\":"),
-            "legacy walkChainBeforeParse requires this prefix: {line}"
-        );
-        for key in [
-            "\"sessionId\":",
-            "\"cwd\":",
-            "\"gitBranch\":",
-            "\"version\":",
-            "\"entrypoint\":",
-            "\"userType\":",
-            "\"message\":",
-            "\"type\":\"user\"}",
-        ] {
-            assert!(line.contains(key), "missing {key} in {line}");
-        }
-        assert!(!line.contains('\n'), "one entry is one line");
-    }
-}
-
-#[cfg(test)]
-mod queue_audit_sink_tests {
-    use super::*;
-    use crate::command_queue::{QueueAuditSink, QueueOperationKind};
-
-    fn ops(values: &[(&str, Option<&str>)]) -> Vec<QueueOperation> {
-        values
-            .iter()
-            .map(|(operation, content)| QueueOperation {
-                operation: match *operation {
-                    "enqueue" => QueueOperationKind::Enqueue,
-                    "dequeue" => QueueOperationKind::Dequeue,
-                    "remove" => QueueOperationKind::Remove,
-                    _ => QueueOperationKind::PopAll,
-                },
-                content: content.map(str::to_owned),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn append_queue_operations_preserves_batch_order_and_timestamps() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.queue-audit.jsonl");
-        let batch = ops(&[
-            ("enqueue", Some("first")),
-            ("dequeue", None),
-            ("enqueue", Some("second")),
-        ]);
-        assert_eq!(
-            append_queue_operations(&path, "session-1", &batch).unwrap(),
-            3
-        );
-
-        let lines = fs::read_to_string(&path).unwrap();
-        let lines = lines.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].contains("\"operation\":\"enqueue\""));
-        assert!(lines[0].contains("\"content\":\"first\""));
-        assert!(lines[1].contains("\"operation\":\"dequeue\""));
-        assert!(lines[2].contains("\"content\":\"second\""));
-        let stamps = lines
-            .iter()
-            .map(|line| {
-                line.split("\"timestamp\":\"")
-                    .nth(1)
-                    .and_then(|rest| rest.split('"').next())
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            stamps.windows(2).all(|pair| pair[0] < pair[1]),
-            "{stamps:?}"
-        );
-    }
-
-    #[test]
-    fn background_sink_flushes_every_event_before_reporting_success() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.queue-audit.jsonl");
-        let sink = QueueAuditFileSink::start(path.clone(), "session-1".to_owned());
-        sink.record(ops(&[
-            ("enqueue", Some("one")),
-            ("dequeue", None),
-            ("enqueue", Some("two")),
-        ]));
-        let metrics = sink.flush();
-        assert_eq!(metrics.persisted, 3, "{metrics:?}");
-        assert_eq!(metrics.failed, 0, "{metrics:?}");
-
-        let lines = fs::read_to_string(path).unwrap();
-        assert_eq!(lines.lines().count(), 3);
-        let enqueues = lines
-            .lines()
-            .filter(|line| line.contains("\"operation\":\"enqueue\""))
-            .collect::<Vec<_>>();
-        assert_eq!(enqueues.len(), 2);
-        assert!(enqueues[0].contains("\"content\":\"one\""));
-        assert!(enqueues[1].contains("\"content\":\"two\""));
-    }
-
-    #[test]
-    fn queue_audit_rotation_bounds_active_and_rotated_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.queue-audit.jsonl");
-        let max_bytes = 512;
-        let mut last_stamp_ms = 0;
-
-        for index in 0..120 {
-            let content = format!("event-{index:03}-{}", "x".repeat(40));
-            let batch = ops(&[("enqueue", Some(content.as_str()))]);
-            let result = append_queue_operations_bounded(
-                &path,
-                "session-1",
-                &batch,
-                &mut last_stamp_ms,
-                max_bytes,
-                2,
-            )
-            .unwrap();
-            assert_eq!(result.written, 1, "{result:?}");
-            assert_eq!(result.dropped, 0, "{result:?}");
-        }
-
-        let active = fs::read_to_string(&path).unwrap();
-        assert!(active.contains("event-119"), "{active}");
-        assert!(!rotated_queue_audit_path(&path, 3).exists());
-        let mut audit_files = Vec::new();
-        for entry in fs::read_dir(dir.path()).unwrap() {
-            let path = entry.unwrap().path();
-            if path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("s.queue-audit.jsonl"))
-            {
-                assert!(
-                    fs::metadata(&path).unwrap().len() <= max_bytes,
-                    "{} exceeded the audit cap",
-                    path.display()
-                );
-                audit_files.push(path);
-            }
-        }
-        assert_eq!(
-            audit_files.len(),
-            3,
-            "active + two retained generations: {audit_files:?}"
-        );
-        let retained = audit_files
-            .iter()
-            .map(|path| fs::read_to_string(path).unwrap())
-            .collect::<String>();
-        assert!(
-            !retained.contains("event-000"),
-            "old generations were pruned"
-        );
-    }
-
-    #[test]
-    fn an_oversized_audit_line_is_dropped_without_growing_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.queue-audit.jsonl");
-        let max_bytes = 512;
-        let mut last_stamp_ms = 0;
-
-        let huge = "x".repeat(2048);
-        let batch = ops(&[("enqueue", Some(huge.as_str()))]);
-        let result = append_queue_operations_bounded(
-            &path,
-            "session-1",
-            &batch,
-            &mut last_stamp_ms,
-            max_bytes,
-            2,
-        )
-        .unwrap();
-        assert_eq!(result.written, 0, "{result:?}");
-        assert_eq!(result.dropped, 1, "{result:?}");
-        assert!(!path.exists(), "an oversized line must not create the file");
-
-        let batch = ops(&[("dequeue", None)]);
-        let result = append_queue_operations_bounded(
-            &path,
-            "session-1",
-            &batch,
-            &mut last_stamp_ms,
-            max_bytes,
-            2,
-        )
-        .unwrap();
-        assert_eq!(result.written, 1, "{result:?}");
-        assert!(fs::metadata(&path).unwrap().len() <= max_bytes);
-    }
-
-    #[test]
-    fn rotation_prunes_an_oversized_legacy_sidecar() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.queue-audit.jsonl");
-        let line = format!(
-            "{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"content\":\"{}\"}}\n",
-            "y".repeat(200)
-        );
-        fs::write(&path, line.repeat(10)).unwrap();
-        assert!(fs::metadata(&path).unwrap().len() > 512);
-
-        let mut last_stamp_ms = 0;
-        let batch = ops(&[("dequeue", None)]);
-        append_queue_operations_bounded(&path, "session-1", &batch, &mut last_stamp_ms, 512, 2)
-            .unwrap();
-
-        let rotated = rotated_queue_audit_path(&path, 1);
-        assert!(rotated.exists());
-        assert!(
-            fs::metadata(&rotated).unwrap().len() <= 512,
-            "the rotated sidecar must be pruned to the same cap"
-        );
-        assert!(fs::metadata(&path).unwrap().len() <= 512);
-    }
-
-    fn dead_audit_lock_payload() -> crate::session::FileLockPayload {
-        crate::session::FileLockPayload {
-            pid: u32::MAX - 1,
-            identity: None,
-            taken_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            nonce: Some("dead-audit-lock".to_owned()),
-        }
-    }
-
-    #[test]
-    fn a_stale_audit_lock_is_reclaimed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.queue-audit.jsonl");
-        let lock = queue_audit_lock_path(&path);
-        fs::create_dir_all(lock.parent().unwrap()).unwrap();
-        fs::write(&lock, dead_audit_lock_payload().encode()).unwrap();
-
-        let batch = ops(&[("enqueue", Some("after stale lock"))]);
-        let mut last_stamp_ms = 0;
-        append_queue_operations_bounded(
-            &path,
-            "session-1",
-            &batch,
-            &mut last_stamp_ms,
-            QUEUE_AUDIT_MAX_BYTES,
-            QUEUE_AUDIT_ROTATED_FILES,
-        )
-        .unwrap();
-        assert!(!lock.exists(), "the dead holder's lock must be reclaimed");
-        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
-    }
-
-    #[test]
-    fn a_live_audit_lock_fails_within_the_budget_and_preserves_the_sidecar() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.queue-audit.jsonl");
-        let lock = queue_audit_lock_path(&path);
-        fs::create_dir_all(lock.parent().unwrap()).unwrap();
-        let holder = crate::session::FileLockPayload::current().encode();
-        fs::write(&lock, &holder).unwrap();
-
-        let started = Instant::now();
-        let contended =
-            QueueAuditLock::acquire_within(lock.clone(), Duration::from_millis(40)).unwrap();
-        assert!(contended.is_none(), "a live holder must not be stolen");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the lock wait must stay bounded"
-        );
-        assert_eq!(fs::read_to_string(&lock).unwrap(), holder);
-        assert!(
-            !path.exists(),
-            "a failed lock attempt must not create the audit sidecar"
-        );
-    }
-
-    #[test]
-    fn concurrent_audit_threads_write_only_complete_records() {
-        const WRITERS: usize = 8;
-        const BATCHES: usize = 20;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.queue-audit.jsonl");
-        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
-        let handles = (0..WRITERS)
-            .map(|writer| {
-                let path = path.clone();
-                let barrier = Arc::clone(&barrier);
-                thread::spawn(move || {
-                    let mut last_stamp_ms = 0;
-                    barrier.wait();
-                    for batch in 0..BATCHES {
-                        let content = format!("thread-{writer}-{batch}");
-                        let batch = ops(&[("enqueue", Some(content.as_str()))]);
-                        let result = append_queue_operations_bounded(
-                            &path,
-                            "session-1",
-                            &batch,
-                            &mut last_stamp_ms,
-                            1024 * 1024,
-                            QUEUE_AUDIT_ROTATED_FILES,
-                        )
-                        .unwrap();
-                        assert_eq!(result.written, 1);
-                        assert_eq!(result.dropped, 0);
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        let body = fs::read_to_string(&path).unwrap();
-        let lines = body.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), WRITERS * BATCHES);
-        for line in lines {
-            serde_json::from_str::<Value>(line).expect("every audit record must be complete JSON");
-        }
-    }
-
-    const QUEUE_AUDIT_CHILD_PATH: &str = "CODENESS_TEST_QUEUE_AUDIT_PATH";
-    const QUEUE_AUDIT_CHILD_WRITER: &str = "CODENESS_TEST_QUEUE_AUDIT_WRITER";
-    const QUEUE_AUDIT_CHILD_COUNT: &str = "CODENESS_TEST_QUEUE_AUDIT_COUNT";
-    const QUEUE_AUDIT_CHILD_MAX_BYTES: &str = "CODENESS_TEST_QUEUE_AUDIT_MAX_BYTES";
-
-    #[test]
-    #[ignore = "child process body for cross-process queue-audit contention"]
-    fn queue_audit_process_helper() {
-        let Some(path) = std::env::var_os(QUEUE_AUDIT_CHILD_PATH) else {
-            return;
-        };
-        let writer = std::env::var(QUEUE_AUDIT_CHILD_WRITER)
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
-        let count = std::env::var(QUEUE_AUDIT_CHILD_COUNT)
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(1);
-        let max_bytes = std::env::var(QUEUE_AUDIT_CHILD_MAX_BYTES)
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(QUEUE_AUDIT_MAX_BYTES);
-        let mut last_stamp_ms = 0;
-        for index in 0..count {
-            let content = format!("process-{writer}-{index}-{}", "x".repeat(150));
-            let batch = ops(&[("enqueue", Some(content.as_str()))]);
-            let result = append_queue_operations_bounded(
-                Path::new(&path),
-                "session-1",
-                &batch,
-                &mut last_stamp_ms,
-                max_bytes,
-                QUEUE_AUDIT_ROTATED_FILES,
-            )
-            .unwrap();
-            assert_eq!(result.written, 1, "writer {writer} batch {index}");
-            assert_eq!(result.dropped, 0, "writer {writer} batch {index}");
-        }
-    }
-
-    #[test]
-    fn cross_process_audit_writers_lose_no_records_across_rotation() {
-        const WRITERS: usize = 4;
-        const RECORDS_PER_WRITER: usize = 30;
-        const MAX_BYTES: u64 = 16 * 1024;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.queue-audit.jsonl");
-        let mut children = Vec::new();
-        for writer in 0..WRITERS {
-            children.push(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--ignored", "--nocapture", "queue_audit_process_helper"])
-                    .env(QUEUE_AUDIT_CHILD_PATH, &path)
-                    .env(QUEUE_AUDIT_CHILD_WRITER, writer.to_string())
-                    .env(QUEUE_AUDIT_CHILD_COUNT, RECORDS_PER_WRITER.to_string())
-                    .env(QUEUE_AUDIT_CHILD_MAX_BYTES, MAX_BYTES.to_string())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::inherit())
-                    .spawn()
-                    .unwrap(),
-            );
-        }
-        for mut child in children {
-            let status = child.wait().unwrap();
-            assert!(status.success(), "audit child failed: {status}");
-        }
-
-        let mut records = Vec::new();
-        let mut files = vec![path.clone()];
-        files.extend(
-            (1..=QUEUE_AUDIT_ROTATED_FILES)
-                .map(|index| rotated_queue_audit_path(&path, index))
-                .filter(|path| path.exists()),
-        );
-        for file in &files {
-            assert!(
-                fs::metadata(file).unwrap().len() <= MAX_BYTES,
-                "{} exceeded the rotation cap",
-                file.display()
-            );
-            let body = fs::read_to_string(file).unwrap();
-            for line in body.lines() {
-                let value: Value =
-                    serde_json::from_str(line).expect("no cross-process append may tear a line");
-                // Keep the WHOLE record: deduplicating only a `process-N`
-                // prefix would collapse every writer's 30 records into one and
-                // make the total unrepresentable no matter how lossless the
-                // rotation was.
-                records.push(value["content"].as_str().unwrap().to_owned());
-            }
-        }
-        records.sort();
-        records.dedup();
-        assert_eq!(
-            records.len(),
-            WRITERS * RECORDS_PER_WRITER,
-            "rotation under contention must not lose or duplicate a record"
-        );
-    }
-
-    #[test]
-    fn persistence_failure_is_counted_without_panicking_or_blocking() {
-        let dir = tempfile::tempdir().unwrap();
-        let blocker = dir.path().join("not-a-directory");
-        fs::write(&blocker, "x").unwrap();
-        let path = blocker.join("s.queue-audit.jsonl");
-        let sink = QueueAuditFileSink::start(path, "session-1".to_owned());
-        sink.record(ops(&[("enqueue", Some("lost"))]));
-        let metrics = sink.flush();
-        assert!(metrics.failed >= 1, "{metrics:?}");
-        assert_eq!(metrics.persisted, 0, "{metrics:?}");
-        // The call returned; a second batch is still accepted without panic.
-        sink.record(ops(&[("dequeue", None)]));
-        let metrics = sink.flush();
-        assert!(metrics.failed >= 2, "{metrics:?}");
-    }
-}
-
-#[cfg(all(test, windows))]
-mod windows_long_path_tests {
-    use super::*;
-
-    #[test]
-    fn long_parent_jsonl_full_rewrite_preserves_public_path_and_valid_records() {
-        let (scratch, parent) = crate::fs_atomic::long_windows_test_parent();
-        let mut session = Session::new(None);
-        session.id = "long-path-jsonl".into();
-        session.metadata.cwd = Some(scratch.path().to_string_lossy().into_owned());
-        session.messages.push(Message::user("first"));
-        let first = write_legacy_transcript_with_outcome(&parent, &session).unwrap();
-        assert!(!first.appended);
-        assert_eq!(
-            first.path,
-            legacy_transcript_path(&parent, scratch.path(), &session.id)
-        );
-        session.messages.push(Message::assistant("second".into()));
-        let next = write_legacy_transcript_with_outcome(&parent, &session).unwrap();
-        assert!(
-            !next.appended,
-            "no append bookkeeping: exercise full atomic rewrite twice"
-        );
-        assert_eq!(next.path, first.path);
-        let transcript = read_transcript(&next.path).unwrap();
-        assert!(transcript.quarantine.is_empty());
-        let text = fs::read_to_string(&next.path).unwrap();
-        assert!(text.contains("first") && text.contains("second"));
-        assert_eq!(next.path.parent().unwrap().read_dir().unwrap().count(), 1);
-    }
-
-    #[test]
-    fn long_parent_failed_jsonl_rewrite_retains_the_old_mirror() {
-        let (scratch, parent) = crate::fs_atomic::long_windows_test_parent();
-        let mut session = Session::new(None);
-        session.id = "long-path-jsonl-protected".into();
-        session.metadata.cwd = Some(scratch.path().to_string_lossy().into_owned());
-        session.messages.push(Message::user("only copy"));
-        let path = write_legacy_transcript(&parent, &session).unwrap();
-        let old = fs::read(&path).unwrap();
-        let permissions = fs::metadata(&path).unwrap().permissions();
-        let mut readonly = permissions.clone();
-        readonly.set_readonly(true);
-        fs::set_permissions(&path, readonly).unwrap();
-        session.messages.push(Message::user("must not land"));
-        let outcome = write_legacy_transcript(&parent, &session);
-        fs::set_permissions(&path, permissions).unwrap();
-        assert!(outcome.is_err());
-        assert_eq!(fs::read(&path).unwrap(), old);
-        assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

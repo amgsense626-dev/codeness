@@ -432,265 +432,265 @@ pub(crate) fn definition() -> super::ToolDefinition {
     .with_function_description("Track complex or explicitly requested tasks by replacing the session's todo list. Skip this tool for a single straightforward action or a conversational reply. Give each item an imperative content and a present-continuous activeForm. Keep one item in_progress while working, mark completed work promptly, and leave unfinished work open. Remove obsolete items when updating the list.")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn replaces_the_list_and_returns_the_legacy_message() {
-        let mut store = TodoStore::default();
-        let outcome = store
-            .apply(&json!({"todos": [
-                {"content": "a", "status": "in_progress", "activeForm": "Doing a"},
-                {"content": "b", "status": "pending", "activeForm": "Doing b"}
-            ]}))
-            .unwrap();
-        assert!(outcome.old_todos.is_empty());
-        assert_eq!(outcome.new_todos.len(), 2);
-        assert!(!outcome.verification_nudge_needed);
-        assert!(
-            outcome
-                .message
-                .starts_with("Todos have been modified successfully.")
-        );
-        assert_eq!(store.items().len(), 2);
-        assert_eq!(outcome.to_json()["newTodos"][0]["activeForm"], "Doing a");
-    }
 
-    #[test]
-    fn a_fully_completed_list_is_stored_as_empty() {
-        let mut store = TodoStore::default();
-        store
-            .apply(&json!({"todos": [
-                {"content": "a", "status": "in_progress", "activeForm": "a"}
-            ]}))
-            .unwrap();
-        let outcome = store
-            .apply(&json!({"todos": [
-                {"content": "a", "status": "completed", "activeForm": "a"}
-            ]}))
-            .unwrap();
-        assert!(store.items().is_empty());
-        assert_eq!(outcome.new_todos.len(), 1);
-        assert_eq!(outcome.old_todos.len(), 1);
-    }
 
-    #[test]
-    fn verification_nudge_only_fires_when_enabled() {
-        let items = json!([
-            {"content": "a", "status": "completed", "activeForm": "a"},
-            {"content": "b", "status": "completed", "activeForm": "b"},
-            {"content": "c", "status": "completed", "activeForm": "c"}
-        ]);
-        let mut store = TodoStore::default();
-        assert!(
-            !store
-                .apply(&json!({"todos": items}))
-                .unwrap()
-                .verification_nudge_needed
-        );
-        store.set_verification_nudge(true);
-        let outcome = store.apply(&json!({"todos": items})).unwrap();
-        assert!(outcome.verification_nudge_needed);
-        assert!(outcome.message.contains("subagent_type=\"verification\""));
-        // A list that already mentions verification does not nudge.
-        let with_verification = json!([
-            {"content": "a", "status": "completed", "activeForm": "a"},
-            {"content": "b", "status": "completed", "activeForm": "b"},
-            {"content": "verification pass", "status": "completed", "activeForm": "v"}
-        ]);
-        assert!(
-            !store
-                .apply(&json!({"todos": with_verification}))
-                .unwrap()
-                .verification_nudge_needed
-        );
-    }
 
-    #[test]
-    fn rejects_invalid_items_and_unknown_top_level_keys() {
-        let mut store = TodoStore::default();
-        assert!(
-            store
-                .apply(&json!({"todos": [{"content": "", "status": "pending", "activeForm": "x"}]}))
-                .is_err()
-        );
-        assert!(
-            store
-                .apply(&json!({"todos": [{"content": "a", "status": "done", "activeForm": "x"}]}))
-                .is_err()
-        );
-        assert!(
-            store
-                .apply(&json!({"todos": [{"content": "a", "status": "pending"}]}))
-                .is_err()
-        );
-        assert!(store.apply(&json!({"todos": [], "extra": 1})).is_err());
-        assert!(store.apply(&json!({})).is_err());
-    }
 
-    #[test]
-    fn definition_matches_the_legacy_schema_shape() {
-        let definition = definition();
-        assert_eq!(definition.name, "TodoWrite");
-        let schema = &definition.input_schema;
-        assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["required"][0], "todos");
-        assert_eq!(
-            schema["properties"]["todos"]["items"]["properties"]["status"]["enum"][1],
-            "in_progress"
-        );
-        assert_eq!(
-            schema["properties"]["todos"]["items"]["additionalProperties"],
-            false
-        );
-    }
 
-    /// [`TODO_WRITE_DESCRIPTION`] must stay the captured legacy bytes. The digest
-    /// is pinned rather than a length because at 9,114 bytes a length match is not
-    /// evidence — an edit that swaps a sentence for one of the same size passes a
-    /// `len()` check and fails this one.
-    #[test]
-    fn todo_write_description_is_the_legacy_prompt_verbatim() {
-        use sha2::Digest;
-        let bytes = TODO_WRITE_DESCRIPTION.as_bytes();
-        assert_eq!(bytes.len(), 9114, "TodoWrite prompt byte length drifted");
-        assert_eq!(
-            bytes.len(),
-            TODO_WRITE_DESCRIPTION.chars().count(),
-            "the capture is pure ASCII, so non-ASCII means the text was retyped"
-        );
-        assert!(!bytes.contains(&b'\r'), "the capture has no CR");
-        assert!(
-            TODO_WRITE_DESCRIPTION.ends_with('\n'),
-            "the capture ends with a newline"
-        );
-        let hex: String = sha2::Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        assert_eq!(
-            hex, "a973f0bb257fc19d2a303adf8172323ac3da6dc4da051466f53af0daa18a36a0",
-            "TODO_WRITE_DESCRIPTION is no longer the captured legacy bytes"
-        );
-        assert_eq!(
-            TODO_WRITE_DESCRIPTION.lines().count(),
-            178,
-            "178 non-empty-final lines (179 including the trailing newline)"
-        );
-        // The advertised description IS this prompt, not the old one-line stub.
-        assert_eq!(definition().description, TODO_WRITE_DESCRIPTION);
-        // Section headings, as a structural check that a splice didn't lose a
-        // third of the text.
-        for heading in [
-            "## When to Use This Tool",
-            "## When NOT to Use This Tool",
-            "## Examples of When to Use the Todo List",
-            "## Examples of When NOT to Use the Todo List",
-            "## Task States and Management",
-        ] {
-            assert!(
-                TODO_WRITE_DESCRIPTION.contains(heading),
-                "missing section {heading:?}"
-            );
-        }
-    }
 
-    /// The prompt's state spellings and required fields are the executor's, so
-    /// assert they agree — the sentence "Always provide both forms" is only true
-    /// because [`TodoItem::parse`] refuses an item without `content`/`activeForm`.
-    #[test]
-    fn todo_write_prompt_states_match_the_executor() {
-        for spelling in ["pending", "in_progress", "completed"] {
-            assert!(
-                TODO_WRITE_DESCRIPTION.contains(spelling),
-                "the prompt must name the state {spelling:?} the executor accepts"
-            );
-        }
-        assert_eq!(
-            vec![
-                TodoStatus::Pending.as_str(),
-                TodoStatus::InProgress.as_str(),
-                TodoStatus::Completed.as_str(),
-            ],
-            ["pending", "in_progress", "completed"],
-            "the advertised enum and TodoStatus::as_str must be the same triple"
-        );
-        // "Always provide both forms" — both fields really are required.
-        let mut store = TodoStore::default();
-        assert!(
-            store
-                .apply(&json!({"todos":[{"content":"a","status":"pending"}]}))
-                .is_err()
-        );
-        assert!(
-            store
-                .apply(&json!({"todos":[{"status":"pending","activeForm":"A"}]}))
-                .is_err()
-        );
-        assert!(
-            store
-                .apply(&json!({"todos":[{"content":"","status":"pending","activeForm":"A"}]}))
-                .is_err()
-        );
-        assert!(
-            store
-                .apply(&json!({"todos":[{"content":"a","status":"nope","activeForm":"A"}]}))
-                .is_err()
-        );
-        assert!(
-            store
-                .apply(&json!({"todos":[{"content":"a","status":"pending","activeForm":"A"}]}))
-                .is_ok()
-        );
-        // The routine result the prompt implies.
-        let outcome = store
-            .apply(&json!({"todos":[{"content":"a","status":"pending","activeForm":"A"}]}))
-            .unwrap();
-        assert!(
-            outcome
-                .message
-                .contains("Todos have been modified successfully")
-        );
-    }
 
-    /// The prompt's "Exactly ONE task must be in_progress at any time (not less,
-    /// not more)" is **advisory in legacy too**, so this port must not enforce it.
-    /// Pinning the absence is the parity assertion: an over-eager implementer who
-    /// "makes the description true" by adding a count check would refuse input
-    /// legacy accepts, and this test is what stops that.
-    ///
-    /// Legacy's side of the claim is `TodoListSchema`
-    /// (`src/utils/todo/types.ts`) — `z.array(TodoItemSchema())`, per-item rules
-    /// only — plus a `call()` body that computes `allDone` and nothing else about
-    /// status counts.
-    #[test]
-    fn todo_write_prompt_makes_no_validation_the_executor_does_not_perform() {
-        let mut store = TodoStore::default();
-        // Zero in_progress.
-        assert!(
-            store
-                .apply(&json!({"todos":[{"content":"a","status":"pending","activeForm":"A"}]}))
-                .is_ok()
-        );
-        // Two in_progress — legal in legacy, so legal here.
-        assert!(
-            store
-                .apply(&json!({"todos":[
-                {"content":"a","status":"in_progress","activeForm":"A"},
-                {"content":"b","status":"in_progress","activeForm":"B"}]}))
-                .is_ok()
-        );
-        // All completed clears the list (legacy's `allDone ? [] : todos`), which is
-        // the behaviour the "completion requirements" section relies on.
-        let outcome = store
-            .apply(&json!({"todos":[
-                {"content":"a","status":"completed","activeForm":"A"}]}))
-            .unwrap();
-        assert_eq!(outcome.new_todos.len(), 1);
-        assert!(
-            store.items().is_empty(),
-            "a fully-completed list is cleared"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

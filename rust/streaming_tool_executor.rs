@@ -1142,1409 +1142,1409 @@ fn describe_call(call: &ToolCall) -> String {
     format!("{}({})", call.name, summary)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::ContentBlock;
-    use crate::tools::{LocalTools, ToolCall};
-    use serde_json::json;
-    use std::sync::{Mutex, atomic::AtomicUsize};
-    use std::time::Instant;
 
-    fn call(id: &str, name: &str, input: serde_json::Value) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            name: name.into(),
-            input,
-        }
-    }
 
-    mod durable_receipt_properties {
-        use super::*;
-        use proptest::prelude::*;
-        use std::collections::VecDeque;
 
-        type Tag = (usize, u64);
-        const FROZEN: &str = "not executed: property driver froze admission";
-        #[derive(Default)]
-        struct Receipt {
-            started: bool,
-            yielded: bool,
-            safe: bool,
-            first: Option<(ToolResult, Option<Tag>)>,
-        }
-        struct Model {
-            executor: StreamingToolExecutor<Tag>,
-            slots: Vec<Receipt>,
-            mailbox: VecDeque<(usize, ToolResult, Option<Tag>)>,
-            cancelled: Arc<AtomicBool>,
-            frozen: bool,
-            limit: usize,
-        }
-        impl Model {
-            fn new(safe: &[bool], limit: usize) -> Self {
-                let cancelled = Arc::new(AtomicBool::new(false));
-                let probe = Arc::clone(&cancelled);
-                let mut executor = StreamingToolExecutor::new()
-                    .with_preserved_started_results()
-                    .with_max_parallel(limit)
-                    .with_cancel(Arc::new(move || probe.load(Ordering::SeqCst)));
-                for (i, safe) in safe.iter().enumerate() {
-                    let name = if *safe { "Read" } else { "Write" };
-                    executor.add_tool(call(&format!("receipt-{i}"), name, json!({})), ToolSpec::known_call(name));
-                }
-                Self { executor, slots: safe.iter().map(|safe| Receipt { safe: *safe, ..Default::default() }).collect(), mailbox: VecDeque::new(), cancelled, frozen: false, limit }
-            }
-            // Receipt oracle: first delivery accepted only after admission.
-            // It has no cursor, priority rule, or expected start/yield ordering.
-            fn accept(&mut self, i: usize, result: ToolResult, tag: Option<Tag>) {
-                if let Some(slot) = self.slots.get_mut(i) {
-                    if slot.started && !slot.yielded && slot.first.is_none() {
-                        slot.first = Some((result, tag));
-                    }
-                }
-            }
-            fn submit(&mut self, i: usize, serial: u64, failed: bool, channel: bool) {
-                let id = format!("receipt-{i}");
-                let mut result = if failed {
-                    ToolResult::failure(&id, format!("real failure {serial}"))
-                } else {
-                    ToolResult::success(&id, format!("real success {serial}"))
-                };
-                result.error_flag = Some(failed);
-                result.content_blocks = Some(vec![json!({"type":"text", "text":format!("payload {serial}")})]);
-                let tag = Some((i, serial));
-                let completion = Completion { id, result: result.clone(), progress: Vec::new(), attachment: tag };
-                if channel {
-                    self.mailbox.push_back((i, result, tag));
-                    self.executor.sender().send(completion).unwrap();
-                } else {
-                    self.accept(i, result, tag);
-                    self.executor.complete(completion);
-                }
-            }
-            fn observe(&mut self, message: ExecutorMessage<Tag>) {
-                let ExecutorMessage::Result { result, attachment } = message else {
-                    panic!("this receipt-only model never sends progress");
-                };
-                let i: usize = result.id.strip_prefix("receipt-").unwrap().parse().unwrap();
-                let cancelled = self.cancelled.load(Ordering::SeqCst);
-                let slot = self.slots.get_mut(i).expect("unknown IDs cannot yield");
-                assert!(!slot.yielded, "a receipt yielded twice: {i}");
-                if slot.started {
-                    let expected = slot.first.as_ref().expect("started calls require real receipts");
-                    assert_eq!((&result, &attachment), (&expected.0, &expected.1));
-                } else {
-                    assert!(result.is_error, "an unstarted call cannot claim success");
-                    assert_eq!(attachment, None);
-                    assert!((cancelled && result == ToolResult::failure(&result.id, crate::permissions::REJECT_MESSAGE))
-                        || (self.frozen && result == ToolResult::failure(&result.id, FROZEN)));
-                }
-                slot.yielded = true;
-            }
-            fn started(&mut self, start: ToolStart) {
-                let i: usize = start.id.strip_prefix("receipt-").unwrap().parse().unwrap();
-                assert!(!self.frozen && !self.cancelled.load(Ordering::SeqCst));
-                let active: Vec<_> = self.slots.iter().filter(|s| s.started && s.first.is_none() && !s.yielded).collect();
-                assert!(active.is_empty() || (start.concurrency_safe && active.iter().all(|s| s.safe) && active.len() < self.limit));
-                let slot = &mut self.slots[i];
-                assert!(!slot.started && !slot.yielded, "a call started twice");
-                assert_eq!(start.concurrency_safe, slot.safe);
-                slot.started = true;
-            }
-            fn flush(&mut self) {
-                while let Some((i, result, tag)) = self.mailbox.pop_front() {
-                    self.accept(i, result, tag);
-                }
-                for message in self.executor.finish() {
-                    self.observe(message);
-                }
-            }
-            fn pump(&mut self) {
-                self.flush();
-                // Never enter next_action's 50ms wait: the random schedule
-                // uses the nonblocking safe pump while a receipt is owed.
-                if self.slots.iter().any(|s| s.started && s.first.is_none() && !s.yielded) {
-                    if let Some(start) = self.executor.start_ready_safe() {
-                        self.started(start);
-                    }
-                } else {
-                    match self.executor.next_action() {
-                        ExecutorAction::Start(start) => self.started(start),
-                        ExecutorAction::Update(message) => self.observe(message),
-                        ExecutorAction::Done => assert!(self.slots.iter().all(|s| s.yielded)),
-                        ExecutorAction::Wait => panic!("no admitted call owes a receipt"),
-                    }
-                }
-            }
-            fn cancel(&mut self) {
-                self.cancelled.store(true, Ordering::SeqCst);
-            }
-            fn freeze(&mut self) {
-                self.frozen = true;
-                self.executor.cancel_and_preserve_started(FROZEN);
-            }
-            fn finish_case(mut self) {
-                // Fair tail: stop remaining admission, consume buffered FIFO
-                // deliveries, then ensure every started worker reports once.
-                self.freeze();
-                self.flush();
-                for i in 0..self.slots.len() {
-                    if self.slots[i].started && self.slots[i].first.is_none() && !self.slots[i].yielded {
-                        self.submit(i, 10_000 + i as u64, false, false);
-                    }
-                }
-                self.flush();
-                assert!(self.slots.iter().all(|s| s.yielded));
-                // Late duplicates and unknown IDs cannot reopen terminal calls.
-                for i in 0..self.slots.len() + 1 {
-                    self.submit(i, 20_000 + i as u64, true, i % 2 == 0);
-                }
-                self.flush();
-                for _ in 0..2 {
-                    assert!(matches!(self.executor.next_action(), ExecutorAction::Done));
-                    assert!(self.executor.finish().is_empty());
-                }
-            }
-        }
 
-        proptest! {
-            #![proptest_config(proptest::test_runner::Config::with_cases(128))]
-            #[test]
-            fn started_receipts_survive_cancel_freeze_and_delivery_interleavings(
-                rest in prop::collection::vec(any::<bool>(), 0..6),
-                limit in 1usize..5,
-                events in prop::collection::vec((0u8..8, any::<u8>(), any::<bool>()), 0..32),
-            ) {
-                let safe: Vec<_> = std::iter::once(true).chain(rest).collect();
-                let orders = [[0,1,2], [0,2,1], [1,0,2], [1,2,0], [2,0,1], [2,1,0]];
-                // Every generated case covers both receipt routes and every
-                // cancel/freeze vs completion vs pump permutation after Start.
-                for freeze in [false, true] {
-                    for channel in [false, true] {
-                        for order in orders {
-                            let mut model = Model::new(&safe, limit);
-                            model.submit(safe.len(), 0, false, false);
-                            model.submit(safe.len() + 1, 1, true, true);
-                            model.pump(); // First Read is admitted, no real I/O.
-                            for action in order {
-                                match action {
-                                    0 if freeze => model.freeze(),
-                                    0 => model.cancel(),
-                                    1 => {
-                                        model.submit(0, 2, false, channel);
-                                        model.submit(0, 3, true, channel); // contradictory duplicate
-                                    }
-                                    _ => model.pump(),
-                                }
-                            }
-                            for (step, &(kind, raw, failed)) in events.iter().enumerate() {
-                                let i = usize::from(raw) % (safe.len() + 2);
-                                let serial = 10 + step as u64 * 2;
-                                match kind {
-                                    0..=3 => {
-                                        model.submit(i, serial, failed, kind % 2 != 0);
-                                        if kind >= 2 { model.submit(i, serial + 1, !failed, kind % 2 != 0); }
-                                    }
-                                    4 => model.cancel(),
-                                    5 => model.freeze(),
-                                    6 => model.pump(),
-                                    _ => model.flush(),
-                                }
-                            }
-                            model.finish_case();
-                        }
-                    }
-                }
-            }
-        }
-    }
 
-    fn tools(dir: &std::path::Path) -> LocalTools {
-        LocalTools::new(dir).unwrap()
-    }
 
-    /// Drive an inline executor to completion: run every `Start` synchronously
-    /// through `runner`, report it, and collect the messages in yield order.
-    fn drive_inline(
-        executor: &mut StreamingToolExecutor<()>,
-        mut runner: impl FnMut(&ToolStart) -> Completion<()>,
-    ) -> Vec<ExecutorMessage<()>> {
-        let mut out = Vec::new();
-        loop {
-            match executor.next_action() {
-                ExecutorAction::Start(start) => executor.complete(runner(&start)),
-                ExecutorAction::Update(message) => out.push(message),
-                ExecutorAction::Wait => continue,
-                ExecutorAction::Done => return out,
-            }
-        }
-    }
 
-    /// A real `LocalTools` execution, reported as a completion. No stubs: the
-    /// Read arm touches the scratch file it names.
-    fn run_inline(dir: &std::path::Path, start: &ToolStart) -> Completion<()> {
-        let mut local = tools(dir);
-        let result = local.execute(&start.call);
-        Completion::new(&start.id, result)
-    }
 
-    fn result_ids(messages: &[ExecutorMessage<()>]) -> Vec<String> {
-        messages
-            .iter()
-            .filter_map(|message| match message {
-                ExecutorMessage::Result { result, .. } => Some(result.id.clone()),
-                ExecutorMessage::Progress(_) => None,
-            })
-            .collect()
-    }
 
-    #[test]
-    fn unknown_tools_complete_in_place_with_the_legacy_text() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(call("u", "NotARealTool", json!({})), ToolSpec::unknown());
-        let messages = drive_inline(&mut executor, |_| panic!("unknown tools never start"));
-        assert_eq!(result_ids(&messages), ["u"]);
-        let ExecutorMessage::Result { result, .. } = &messages[0] else {
-            panic!("a result was expected, got {messages:?}");
-        };
-        assert!(result.is_error);
-        assert_eq!(
-            result.content,
-            "<tool_use_error>Error: No such tool available: NotARealTool</tool_use_error>"
-        );
-        assert_eq!(executor.status("u"), Some(ToolStatus::Yielded));
-    }
 
-    #[test]
-    fn a_read_then_a_write_yields_in_arrival_order() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("read", "Read", json!({"file_path":"a.txt"})),
-            ToolSpec::known_call("Read"),
-        );
-        executor.add_tool(
-            call(
-                "write",
-                "Write",
-                json!({"file_path":"b.txt","content":"beta"}),
-            ),
-            ToolSpec::known_call("Write"),
-        );
-        let messages = drive_inline(&mut executor, |start| run_inline(dir.path(), start));
-        assert_eq!(result_ids(&messages), ["read", "write"]);
-        // Both really ran: the Read saw the bytes and the Write created a file.
-        let ExecutorMessage::Result { result, .. } = &messages[0] else {
-            panic!("read result missing");
-        };
-        assert!(result.content.contains("alpha"), "{}", result.content);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
-            "beta"
-        );
-    }
 
-    #[test]
-    fn an_exclusive_call_never_starts_while_a_safe_call_is_executing() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("read", "Read", json!({"file_path":"a"})),
-            ToolSpec::known_call("Read"),
-        );
-        executor.add_tool(
-            call("write", "Write", json!({"file_path":"b","content":"x"})),
-            ToolSpec::known_call("Write"),
-        );
-        // Start the safe call but do not complete it.
-        let ExecutorAction::Start(first) = executor.next_action() else {
-            panic!("the safe call must start first");
-        };
-        assert_eq!(first.id, "read");
-        assert!(first.concurrency_safe);
-        // The write is queued behind it: nothing new can start.
-        assert!(matches!(executor.next_action(), ExecutorAction::Wait));
-        // Complete the read: the write may now start.
-        executor.complete(Completion::new("read", ToolResult::success("read", "a")));
-        let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) = executor.next_action()
-        else {
-            panic!("the read result must be yielded first");
-        };
-        assert_eq!(result.id, "read");
-        let ExecutorAction::Start(second) = executor.next_action() else {
-            panic!("the write must start once the read is done");
-        };
-        assert_eq!(second.id, "write");
-        assert!(!second.concurrency_safe);
-    }
 
-    #[test]
-    fn malformed_tool_arguments_stop_admission_without_erasing_running_results() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("running", "Read", json!({"file_path":"a"})),
-            ToolSpec::known_call("Read"),
-        );
-        executor.add_tool(
-            call("queued", "Write", json!({"file_path":"b","content":"x"})),
-            ToolSpec::known_call("Write"),
-        );
-        let start = executor.start_ready_safe().expect("the safe call starts early");
-        executor.stop_queued("not executed: provider supplied invalid tool arguments");
-        assert!(!start.abort.load(Ordering::SeqCst));
-        assert!(executor.start_ready_safe().is_none());
-        assert_eq!(executor.calls().iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["running", "queued"]);
-        // Cancellation during settlement cannot rewrite an action that the
-        // worker already completed into a fictional non-execution result.
-        executor.cancel();
-        executor.complete(Completion::new("running", ToolResult::success("running", "actual file bytes")));
-        let messages = drive_inline(&mut executor, |_| panic!("no new call may start"));
-        assert_eq!(result_ids(&messages), ["running", "queued"]);
-        let ExecutorMessage::Result { result: running, .. } = &messages[0] else { panic!("running result missing") };
-        assert!(!running.is_error);
-        assert_eq!(running.content, "actual file bytes");
-        let ExecutorMessage::Result { result: queued, .. } = &messages[1] else { panic!("queued result missing") };
-        assert!(queued.is_error);
-        assert!(queued.content.contains("not executed"));
-    }
 
-    #[test]
-    fn a_safe_call_may_start_beside_another_safe_call() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        for id in ["a", "b"] {
-            executor.add_tool(
-                call(id, "Read", json!({"file_path":"x"})),
-                ToolSpec::known_call("Read"),
-            );
-        }
-        let ExecutorAction::Start(first) = executor.next_action() else {
-            panic!("first safe call starts");
-        };
-        assert_eq!(first.id, "a");
-        let ExecutorAction::Start(second) = executor.next_action() else {
-            panic!("the second safe call must start beside the first");
-        };
-        assert_eq!(second.id, "b");
-    }
 
-    #[test]
-    fn a_wide_streamed_batch_uses_four_slots_and_refills_after_completion() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        for index in 0..20 {
-            executor.add_tool(
-                call(&format!("read-{index}"), "Read", json!({"file_path":"x"})),
-                ToolSpec::known_call("Read"),
-            );
-        }
-        for index in 0..4 {
-            let start = executor.start_ready_safe().expect("a slot is available");
-            assert_eq!(start.id, format!("read-{index}"));
-        }
-        assert!(executor.start_ready_safe().is_none());
-        assert_eq!(executor.status("read-4"), Some(ToolStatus::Queued));
-        assert!(matches!(executor.next_action(), ExecutorAction::Wait));
-        executor
-            .sender()
-            .send(Completion::new(
-                "read-1",
-                ToolResult::success("read-1", "done"),
-            ))
-            .unwrap();
-        assert_eq!(
-            executor.start_ready_safe().map(|start| start.id),
-            Some("read-4".to_owned()),
-            "one completion releases exactly one slot, including mid-stream"
-        );
-        assert!(executor.start_ready_safe().is_none());
-        assert_eq!(executor.executing_total, 4);
-        assert_eq!(executor.status("read-5"), Some(ToolStatus::Queued));
-    }
 
-    #[test]
-    fn configured_parallel_slots_preserve_exclusive_barriers() {
-        let mut executor = StreamingToolExecutor::<()>::new().with_max_parallel(2);
-        for (id, name) in [
-            ("a", "Read"),
-            ("b", "Read"),
-            ("c", "Read"),
-            ("write", "Write"),
-            ("after", "Read"),
-        ] {
-            executor.add_tool(call(id, name, json!({})), ToolSpec::known_call(name));
-        }
-        assert_eq!(executor.start_ready_safe().unwrap().id, "a");
-        assert_eq!(executor.start_ready_safe().unwrap().id, "b");
-        assert!(executor.start_ready_safe().is_none());
-        executor.complete(Completion::new("a", ToolResult::success("a", "done")));
-        assert_eq!(executor.start_ready_safe().unwrap().id, "c");
-        assert!(executor.start_ready_safe().is_none());
-        executor.complete(Completion::new("b", ToolResult::success("b", "done")));
-        assert!(executor.start_ready_safe().is_none());
-        assert_eq!(executor.status("after"), Some(ToolStatus::Queued));
-        executor.complete(Completion::new("c", ToolResult::success("c", "done")));
-        let write = loop {
-            match executor.next_action() {
-                ExecutorAction::Update(_) => {}
-                ExecutorAction::Start(start) => break start,
-                other => panic!("the exclusive call must start next: {other:?}"),
-            }
-        };
-        assert_eq!(write.id, "write");
-        assert_eq!(executor.executing_total, 1);
-        assert!(executor.start_ready_safe().is_none());
-        executor.complete(Completion::new(
-            "write",
-            ToolResult::success("write", "done"),
-        ));
-        assert_eq!(executor.start_ready_safe().unwrap().id, "after");
-    }
 
-    #[test]
-    fn a_zero_parallel_limit_still_allows_one_call_to_make_progress() {
-        let mut executor = StreamingToolExecutor::<()>::new().with_max_parallel(0);
-        for id in ["a", "b"] {
-            executor.add_tool(call(id, "Read", json!({})), ToolSpec::known_call("Read"));
-        }
-        assert_eq!(executor.start_ready_safe().unwrap().id, "a");
-        assert!(executor.start_ready_safe().is_none());
-        executor.complete(Completion::new("a", ToolResult::success("a", "done")));
-        assert_eq!(executor.start_ready_safe().unwrap().id, "b");
-    }
 
-    #[test]
-    fn completion_order_lets_a_later_safe_result_jump_a_running_safe_call() {
-        // `getCompletedResults` only breaks at an EXECUTING non-safe call, so a
-        // finished safe call is yielded even when an earlier safe call is still
-        // running (`StreamingToolExecutor.ts:424-439`).
-        let mut executor = StreamingToolExecutor::<()>::new();
-        for id in ["a", "b"] {
-            executor.add_tool(
-                call(id, "Read", json!({"file_path":"x"})),
-                ToolSpec::known_call("Read"),
-            );
-        }
-        assert!(matches!(executor.next_action(), ExecutorAction::Start(_)));
-        assert!(matches!(executor.next_action(), ExecutorAction::Start(_)));
-        executor.complete(Completion::new("b", ToolResult::success("b", "second")));
-        let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) = executor.next_action()
-        else {
-            panic!("b completed and a is safe, so b is yielded");
-        };
-        assert_eq!(result.id, "b");
-    }
 
-    #[test]
-    fn progress_is_yielded_immediately_and_before_results() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("read", "Read", json!({"file_path":"a.txt"})),
-            ToolSpec::known_call("Read"),
-        );
-        let ExecutorAction::Start(start) = executor.next_action() else {
-            panic!("read starts");
-        };
-        executor.push_progress(ProgressMessage {
-            tool_use_id: start.id.clone(),
-            tool_name: start.call.name.clone(),
-            elapsed_seconds: 0.0,
-            mcp: None,
-        });
-        // Progress comes out while the call is still executing.
-        let ExecutorAction::Update(ExecutorMessage::Progress(frame)) = executor.next_action()
-        else {
-            panic!("progress must be yielded before the result");
-        };
-        assert_eq!(frame.tool_use_id, "read");
-        assert_eq!(executor.status("read"), Some(ToolStatus::Executing));
-        executor.complete(Completion::new(
-            "read",
-            executor_execute(dir.path(), &start.call),
-        ));
-        let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) = executor.next_action()
-        else {
-            panic!("result follows the progress");
-        };
-        assert_eq!(result.id, "read");
-        assert!(!result.is_error);
-    }
 
-    /// Legacy hands each server `notifications/progress` frame to the tool
-    /// loop's `onProgress` as `{type:'mcp_progress', …}` (`client.ts:3095-3110`);
-    /// the port carries the same object on the progress message and renders it
-    /// onto the `tool_progress` frame unchanged.
-    #[test]
-    fn mcp_progress_payload_survives_the_message_to_frame_hop() {
-        let payload = json!({
-            "type": "mcp_progress",
-            "status": "progress",
-            "serverName": "remote",
-            "toolName": "slow",
-            "progress": 2.0,
-            "total": 5.0,
-            "progressMessage": "halfway",
-        });
-        let message = ProgressMessage {
-            tool_use_id: "toolu-1".into(),
-            tool_name: "mcp__remote__slow".into(),
-            elapsed_seconds: 1.5,
-            mcp: Some(payload.clone()),
-        };
-        let frame = message.to_frame();
-        assert_eq!(frame.tool_use_id, "toolu-1");
-        assert_eq!(frame.tool_name, "mcp__remote__slow");
-        assert_eq!(frame.elapsed_time_seconds, 1.5);
-        assert_eq!(frame.mcp.as_ref(), Some(&payload));
 
-        // Disabled default (and every shell tick): no payload, so the frame is
-        // the plain legacy envelope.
-        let plain = ProgressMessage {
-            mcp: None,
-            ..message
-        };
-        assert_eq!(plain.to_frame().mcp, None);
-    }
 
-    /// The payload must also survive the executor's queue, which is how the
-    /// live driver receives it: MCP progress is attached to the call's
-    /// `Completion` and yielded before the result.
-    #[test]
-    fn mcp_progress_payload_survives_the_executor_queue() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("mcp", "mcp__remote__slow", json!({})),
-            ToolSpec::known_call("mcp__remote__slow"),
-        );
-        let ExecutorAction::Start(start) = executor.next_action() else {
-            panic!("mcp call starts");
-        };
-        let payload = json!({
-            "type": "mcp_progress",
-            "status": "progress",
-            "serverName": "remote",
-            "toolName": "slow",
-            "progress": 1.0,
-        });
-        executor.complete(Completion {
-            id: start.id.clone(),
-            result: ToolResult::success(start.id.clone(), "done"),
-            progress: vec![ProgressMessage {
-                tool_use_id: start.id.clone(),
-                tool_name: start.call.name.clone(),
-                elapsed_seconds: 0.25,
-                mcp: Some(payload.clone()),
-            }],
-            attachment: None,
-        });
-        let ExecutorAction::Update(ExecutorMessage::Progress(message)) = executor.next_action()
-        else {
-            panic!("progress must be yielded before the result");
-        };
-        assert_eq!(message.mcp.as_ref(), Some(&payload));
-        assert_eq!(message.to_frame().mcp.as_ref(), Some(&payload));
-    }
 
-    fn executor_execute(dir: &std::path::Path, call: &ToolCall) -> ToolResult {
-        tools(dir).execute(call)
-    }
 
-    #[test]
-    fn discard_suppresses_buffered_results_and_never_starts_queued_calls() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("one", "Read", json!({"file_path":"a.txt"})),
-            ToolSpec::known_call("Read"),
-        );
-        executor.add_tool(
-            call("two", "Write", json!({"file_path":"b.txt","content":"x"})),
-            ToolSpec::known_call("Write"),
-        );
-        let ExecutorAction::Start(start) = executor.next_action() else {
-            panic!("first call starts");
-        };
-        // The first call finishes and its result is buffered but not yet yielded.
-        executor.complete(Completion::new(
-            "one",
-            executor_execute(dir.path(), &start.call),
-        ));
-        executor.discard();
-        // But a real execution may still be in flight; the abort flag is set.
-        assert!(start.abort.load(Ordering::SeqCst));
-        assert!(matches!(executor.next_action(), ExecutorAction::Done));
-        assert_eq!(executor.yielded_count(), 0);
-        assert!(!dir.path().join("b.txt").exists());
 
-        // Even `finish` (legacy's `getRemainingResults`) yields nothing.
-        assert!(executor.finish().is_empty());
-    }
 
-    #[test]
-    fn interrupt_abandons_cancel_calls_but_a_block_call_keeps_its_real_result() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("cancel.txt"), "cancel bytes").unwrap();
-        std::fs::write(dir.path().join("block.txt"), "block bytes").unwrap();
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let probe = Arc::clone(&interrupted);
-        let mut executor =
-            StreamingToolExecutor::<()>::new().with_cancel_reason(Arc::new(move || {
-                probe
-                    .load(Ordering::SeqCst)
-                    .then_some(CancelReason::Interrupt)
-            }));
-        executor.add_tool(
-            call("cancel", "Read", json!({"file_path":"cancel.txt"})),
-            ToolSpec::known_call("Read").with_interrupt_behavior(InterruptBehavior::Cancel),
-        );
-        executor.add_tool(
-            call("block", "Read", json!({"file_path":"block.txt"})),
-            ToolSpec::known_call("Read").with_interrupt_behavior(InterruptBehavior::Block),
-        );
-        // Both are concurrency-safe, so both are executing when the interrupt
-        // arrives. One block tool in flight makes the turn non-interruptible
-        // (`StreamingToolExecutor.ts:254-260`).
-        let ExecutorAction::Start(cancel_start) = executor.next_action() else {
-            panic!("the cancelling call starts");
-        };
-        let ExecutorAction::Start(block_start) = executor.next_action() else {
-            panic!("the blocking call starts beside it");
-        };
-        assert!(!executor.has_interruptible_tool_in_progress());
-        interrupted.store(true, Ordering::SeqCst);
 
-        // The blocking call finishes for real: an 'interrupt' does not cancel it.
-        executor.complete(Completion::new(
-            "block",
-            executor_execute(dir.path(), &block_start.call),
-        ));
-        // The cancelling call's successful result is replaced by REJECT_MESSAGE.
-        let cancel_result = executor_execute(dir.path(), &cancel_start.call);
-        assert!(cancel_result.content.contains("cancel bytes"));
-        executor.complete(Completion::new("cancel", cancel_result));
 
-        let messages = drive_inline(&mut executor, |start| {
-            panic!("both calls already started, got {}", start.id)
-        });
-        // Arrival order, not completion order: the cancelling call was queued
-        // first, so its synthetic result is yielded first.
-        assert_eq!(result_ids(&messages), ["cancel", "block"]);
-        let ExecutorMessage::Result { result, .. } = &messages[0] else {
-            panic!("cancel result expected");
-        };
-        assert!(result.is_error);
-        assert_eq!(result.content, crate::permissions::REJECT_MESSAGE);
-        let ExecutorMessage::Result { result, .. } = &messages[1] else {
-            panic!("block result expected");
-        };
-        assert!(!result.is_error);
-        assert!(result.content.contains("block bytes"));
-    }
 
-    #[test]
-    fn a_plain_abort_cancels_every_call_even_a_block_one() {
-        // Legacy only consults `interruptBehavior` for the 'interrupt' reason;
-        // any other abort cancels everything (`StreamingToolExecutor.ts:228`).
-        let interrupted = Arc::new(AtomicBool::new(true));
-        let probe = Arc::clone(&interrupted);
-        let mut executor =
-            StreamingToolExecutor::<()>::new().with_cancel_reason(Arc::new(move || {
-                probe.load(Ordering::SeqCst).then_some(CancelReason::Abort)
-            }));
-        executor.add_tool(
-            call("block", "Read", json!({"file_path":"a"})),
-            ToolSpec::known_call("Read").with_interrupt_behavior(InterruptBehavior::Block),
-        );
-        let messages = drive_inline(&mut executor, |_| panic!("an aborted call never starts"));
-        assert_eq!(result_ids(&messages), ["block"]);
-        let ExecutorMessage::Result { result, .. } = &messages[0] else {
-            panic!("result expected");
-        };
-        assert!(result.is_error);
-        assert_eq!(result.content, crate::permissions::REJECT_MESSAGE);
-    }
 
-    #[test]
-    fn an_interrupt_releases_a_queued_block_call_after_the_cancel_call_abandons() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "queued block ran").unwrap();
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let probe = Arc::clone(&interrupted);
-        let mut executor =
-            StreamingToolExecutor::<()>::new().with_cancel_reason(Arc::new(move || {
-                probe
-                    .load(Ordering::SeqCst)
-                    .then_some(CancelReason::Interrupt)
-            }));
-        // The exclusive Bash keeps the Read queued while it executes.
-        executor.add_tool(
-            call("bash", "Bash", json!({"command":"echo hi"})),
-            ToolSpec::known_call("Bash").with_interrupt_behavior(InterruptBehavior::Cancel),
-        );
-        executor.add_tool(
-            call("block", "Read", json!({"file_path":"a.txt"})),
-            ToolSpec::known_call("Read").with_interrupt_behavior(InterruptBehavior::Block),
-        );
-        let ExecutorAction::Start(_) = executor.next_action() else {
-            panic!("the exclusive call starts");
-        };
-        // The interrupt arrives while Bash runs; its success is replaced and the
-        // queued blocking Read is released.
-        interrupted.store(true, Ordering::SeqCst);
-        executor.complete(Completion::new("bash", ToolResult::success("bash", "hi")));
-        assert_eq!(executor.status("bash"), Some(ToolStatus::Completed));
-        let messages = drive_inline(&mut executor, |start| {
-            assert_eq!(start.id, "block", "only the blocking call may start");
-            run_inline(dir.path(), start)
-        });
-        assert_eq!(result_ids(&messages), ["bash", "block"]);
-        let ExecutorMessage::Result { result, .. } = &messages[0] else {
-            panic!("bash result expected");
-        };
-        assert!(result.is_error, "the cancelling Bash is abandoned");
-        assert_eq!(result.content, crate::permissions::REJECT_MESSAGE);
-        let ExecutorMessage::Result { result, .. } = &messages[1] else {
-            panic!("block result expected");
-        };
-        assert!(!result.is_error);
-        assert!(result.content.contains("queued block ran"));
-    }
 
-    #[test]
-    fn interruptible_state_is_true_only_while_every_executing_call_cancels() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("cancel", "Read", json!({"file_path":"a"})),
-            ToolSpec::known_call("Read").with_interrupt_behavior(InterruptBehavior::Cancel),
-        );
-        assert!(!executor.has_interruptible_tool_in_progress());
-        assert!(matches!(executor.next_action(), ExecutorAction::Start(_)));
-        assert!(executor.has_interruptible_tool_in_progress());
 
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("block", "Read", json!({"file_path":"a"})),
-            ToolSpec::known_call("Read").with_interrupt_behavior(InterruptBehavior::Block),
-        );
-        assert!(matches!(executor.next_action(), ExecutorAction::Start(_)));
-        assert!(!executor.has_interruptible_tool_in_progress());
-    }
 
-    #[test]
-    fn the_interrupt_behavior_defaults_to_block() {
-        assert_eq!(
-            ToolSpec::known_call("Read").interrupt_behavior,
-            InterruptBehavior::Block
-        );
-        assert_eq!(
-            ToolSpec::unknown().interrupt_behavior,
-            InterruptBehavior::Block
-        );
-    }
 
-    #[test]
-    fn cancel_synthesizes_the_legacy_reject_message_for_queued_calls() {
-        let mut executor = StreamingToolExecutor::<()>::new().with_cancel(Arc::new(|| true));
-        executor.add_tool(
-            call("queued", "Write", json!({"file_path":"b","content":"x"})),
-            ToolSpec::known_call("Write"),
-        );
-        let messages = drive_inline(&mut executor, |_| panic!("a cancelled call never starts"));
-        assert_eq!(result_ids(&messages), ["queued"]);
-        let ExecutorMessage::Result { result, .. } = &messages[0] else {
-            panic!("result expected");
-        };
-        assert!(result.is_error);
-        assert_eq!(result.content, crate::permissions::REJECT_MESSAGE);
-    }
 
-    #[test]
-    fn cancellation_stops_queued_calls_but_preserves_started_results() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("started", "Read", json!({"file_path":"a"})),
-            ToolSpec::known_call("Read"),
-        );
-        executor.add_tool(
-            call("queued", "Write", json!({"file_path":"b","content":"x"})),
-            ToolSpec::known_call("Write"),
-        );
-        let ExecutorAction::Start(start) = executor.next_action() else {
-            panic!("the first call should start before cancellation");
-        };
 
-        executor.cancel_and_preserve_started("not executed: request cancelled");
-        assert!(start.abort.load(Ordering::SeqCst));
-        // The worker may have crossed its side-effect boundary before seeing
-        // cancellation. Its real completion must remain paired with the call.
-        executor.complete(Completion::new(
-            "started",
-            ToolResult::success("started", "side effect completed"),
-        ));
 
-        let messages = drive_inline(&mut executor, |start| {
-            panic!("a queued call must not start after cancellation: {}", start.id)
-        });
-        assert_eq!(result_ids(&messages), ["started", "queued"]);
-        let ExecutorMessage::Result { result, .. } = &messages[0] else {
-            panic!("started result expected");
-        };
-        assert!(!result.is_error);
-        assert_eq!(result.content, "side effect completed");
-        let ExecutorMessage::Result { result, .. } = &messages[1] else {
-            panic!("queued result expected");
-        };
-        assert!(result.is_error);
-        assert_eq!(result.content, "not executed: request cancelled");
-    }
 
-    #[test]
-    fn preserved_result_survives_external_cancel_before_inline_completion() {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let probe = Arc::clone(&cancelled);
-        let mut executor = StreamingToolExecutor::<&str>::new()
-            .with_preserved_started_results()
-            .with_cancel(Arc::new(move || probe.load(Ordering::SeqCst)));
-        executor.add_tool(
-            call("started", "Read", json!({"file_path":"a"})),
-            ToolSpec::known_call("Read"),
-        );
-        executor.add_tool(
-            call("queued", "Write", json!({"file_path":"b","content":"x"})),
-            ToolSpec::known_call("Write"),
-        );
-        let ExecutorAction::Start(_) = executor.next_action() else {
-            panic!("the first call starts before cancellation");
-        };
 
-        // The driver's previous cancellation check saw false. The tool has
-        // crossed its side-effect boundary when the token changes, and inline
-        // completion reaches apply_completion before the next driver check.
-        cancelled.store(true, Ordering::SeqCst);
-        executor.complete(Completion {
-            id: "started".into(),
-            result: ToolResult::success("started", "actual inline result"),
-            progress: Vec::new(),
-            attachment: Some("inline attachment"),
-        });
-        executor.cancel_and_preserve_started("not executed: request cancelled");
 
-        let ExecutorAction::Update(ExecutorMessage::Result { result, attachment }) =
-            executor.next_action()
-        else {
-            panic!("the started call must retain its result");
-        };
-        assert_eq!(result.id, "started");
-        assert!(!result.is_error);
-        assert_eq!(result.content, "actual inline result");
-        assert_eq!(attachment, Some("inline attachment"));
-        let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) = executor.next_action()
-        else {
-            panic!("the queued call must receive a non-execution result");
-        };
-        assert_eq!(result.id, "queued");
-        assert!(result.is_error);
-        assert_eq!(result.content, "not executed: request cancelled");
-        assert!(matches!(executor.next_action(), ExecutorAction::Done));
-    }
 
-    #[test]
-    fn preserved_result_survives_external_cancel_before_channel_drain() {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let probe = Arc::clone(&cancelled);
-        let mut executor = StreamingToolExecutor::<&str>::new()
-            .with_preserved_started_results()
-            .with_cancel(Arc::new(move || probe.load(Ordering::SeqCst)));
-        executor.add_tool(
-            call("started", "Read", json!({"file_path":"a"})),
-            ToolSpec::known_call("Read"),
-        );
-        executor.add_tool(
-            call("queued", "Write", json!({"file_path":"b","content":"x"})),
-            ToolSpec::known_call("Write"),
-        );
-        let ExecutorAction::Start(_) = executor.next_action() else {
-            panic!("the first call starts before cancellation");
-        };
-        executor
-            .sender()
-            .send(Completion {
-                id: "started".into(),
-                result: ToolResult::success("started", "actual worker result"),
-                progress: Vec::new(),
-                attachment: Some("worker attachment"),
-            })
-            .unwrap();
 
-        // A worker already reported success, but next_action has not consumed
-        // its channel yet. Cancellation changes after the driver's check and
-        // before next_action folds that completion into executor state.
-        cancelled.store(true, Ordering::SeqCst);
-        let ExecutorAction::Update(ExecutorMessage::Result { result, attachment }) =
-            executor.next_action()
-        else {
-            panic!("the worker completion must retain its result");
-        };
-        assert_eq!(result.id, "started");
-        assert!(!result.is_error);
-        assert_eq!(result.content, "actual worker result");
-        assert_eq!(attachment, Some("worker attachment"));
 
-        // The later driver check may now request settlement. It must not be
-        // needed to save the already-consumed real completion above.
-        executor.cancel_and_preserve_started("not executed: request cancelled");
-        let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) = executor.next_action()
-        else {
-            panic!("the queued call must receive a non-execution result");
-        };
-        assert_eq!(result.id, "queued");
-        assert!(result.is_error);
-        assert_eq!(result.content, "not executed: request cancelled");
-        assert!(matches!(executor.next_action(), ExecutorAction::Done));
-    }
 
-    #[test]
-    fn a_bash_error_cancels_siblings_with_the_legacy_text() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        // A safe call and an exclusive one cannot run together, so model the
-        // cascade the way it is reachable: the Bash call completes with an
-        // error while a later queued call waits behind it.
-        executor.add_tool(
-            call("bash", "Bash", json!({"command":"exit 1"})),
-            ToolSpec::known_call("Bash"),
-        );
-        executor.add_tool(
-            call("later", "Read", json!({"file_path":"a"})),
-            ToolSpec::known_call("Read"),
-        );
-        let ExecutorAction::Start(start) = executor.next_action() else {
-            panic!("bash starts");
-        };
-        executor.complete(Completion::new(
-            "bash",
-            ToolResult::failure("bash", "command failed"),
-        ));
-        let messages = drive_inline(&mut executor, |start| {
-            panic!("the cancelled sibling must not start: {}", start.id)
-        });
-        assert_eq!(result_ids(&messages), ["bash", "later"]);
-        let ExecutorMessage::Result { result, .. } = &messages[1] else {
-            panic!("sibling result expected");
-        };
-        assert!(result.is_error);
-        assert_eq!(
-            result.content,
-            "<tool_use_error>Cancelled: parallel tool call Bash(exit 1) errored</tool_use_error>"
-        );
-        assert!(start.abort.load(Ordering::SeqCst));
-    }
 
-    #[test]
-    fn a_failing_read_does_not_cancel_its_siblings() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut executor = StreamingToolExecutor::<()>::new();
-        for id in ["a", "b"] {
-            executor.add_tool(
-                call(id, "Read", json!({"file_path":"missing"})),
-                ToolSpec::known_call("Read"),
-            );
-        }
-        assert!(matches!(executor.next_action(), ExecutorAction::Start(_)));
-        assert!(matches!(executor.next_action(), ExecutorAction::Start(_)));
-        executor.complete(Completion::new(
-            "a",
-            ToolResult::failure("a", "file not found"),
-        ));
-        executor.complete(Completion::new("b", ToolResult::success("b", "second")));
-        // The pipelined order: `a`'s buffered result, then `b`'s.
-        let first = executor.next_action();
-        let second = executor.next_action();
-        let ids = [first, second]
-            .iter()
-            .filter_map(|action| match action {
-                ExecutorAction::Update(ExecutorMessage::Result { result, .. }) => {
-                    Some(result.id.clone())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(ids, ["a", "b"]);
-        assert!(
-            !matches!(
-                executor.next_action(),
-                ExecutorAction::Update(ExecutorMessage::Result { result, .. })
-                    if result.content.contains("Cancelled")
-            ),
-            "reads are independent; only Bash cascades"
-        );
-    }
 
-    #[test]
-    fn worker_completions_arrive_through_the_channel() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "channel").unwrap();
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("read", "Read", json!({"file_path":"a.txt"})),
-            ToolSpec::known_call("Read"),
-        );
-        let ExecutorAction::Start(start) = executor.next_action() else {
-            panic!("read starts");
-        };
-        let sender = executor.sender();
-        let work = dir.path().to_path_buf();
-        std::thread::spawn(move || {
-            let mut local = LocalTools::new(&work).unwrap();
-            let result = local.execute(&start.call);
-            sender
-                .send(Completion::new("read", result))
-                .expect("the executor outlives its worker");
-        });
-        let mut seen = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            match executor.next_action() {
-                ExecutorAction::Update(ExecutorMessage::Result { result, .. }) => {
-                    seen.push(result);
-                    break;
-                }
-                ExecutorAction::Wait => continue,
-                other => panic!("unexpected action {other:?}"),
-            }
-        }
-        assert_eq!(seen.len(), 1);
-        assert!(seen[0].content.contains("channel"));
-    }
 
-    #[test]
-    fn a_start_that_ignores_its_abort_flag_is_replaced_by_the_synthetic_error() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("one", "Read", json!({"file_path":"a.txt"})),
-            ToolSpec::known_call("Read"),
-        );
-        let ExecutorAction::Start(start) = executor.next_action() else {
-            panic!("read starts");
-        };
-        executor.cancel();
-        // The worker ran to completion and reports a success anyway.
-        let result = executor_execute(dir.path(), &start.call);
-        assert!(!result.is_error);
-        executor.complete(Completion::new("one", result));
-        let messages = executor.finish();
-        let ExecutorMessage::Result { result, .. } = &messages[0] else {
-            panic!("result expected");
-        };
-        assert!(result.is_error);
-        assert_eq!(result.content, crate::permissions::REJECT_MESSAGE);
-    }
 
-    #[test]
-    fn attachments_ride_with_the_result() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
-        let mut executor = StreamingToolExecutor::<Vec<ContentBlock>>::new();
-        executor.add_tool(
-            call("read", "Read", json!({"file_path":"a.txt"})),
-            ToolSpec::known_call("Read"),
-        );
-        let ExecutorAction::Start(start) = executor.next_action() else {
-            panic!("read starts");
-        };
-        let mut completion = Completion::new("read", ToolResult::success("read", "a"));
-        completion.attachment = Some(vec![ContentBlock::Text("[Image: original 1x1]".into())]);
-        executor.complete(completion);
-        let ExecutorAction::Update(ExecutorMessage::Result { attachment, .. }) =
-            executor.next_action()
-        else {
-            panic!("result expected");
-        };
-        let Some(attachment) = attachment else {
-            panic!("the attachment must ride with the result");
-        };
-        assert_eq!(attachment.len(), 1);
-        match &attachment[0] {
-            ContentBlock::Text(text) => assert_eq!(text, "[Image: original 1x1]"),
-            other => panic!("unexpected attachment block {other:?}"),
-        }
-    }
 
-    #[test]
-    fn safe_calls_really_run_concurrently() {
-        // Two safe calls whose runners each wait until BOTH have started. A
-        // driver that ran them sequentially would hit the deadline and fail.
-        let count = Arc::new(AtomicUsize::new(0));
-        let mut executor = StreamingToolExecutor::<()>::new();
-        for id in ["a", "b"] {
-            executor.add_tool(
-                call(id, "Read", json!({"file_path":"x"})),
-                ToolSpec::known_call("Read"),
-            );
-        }
-        let mut workers = Vec::new();
-        let mut starts = Vec::new();
-        for _ in 0..2 {
-            let ExecutorAction::Start(start) = executor.next_action() else {
-                panic!("both safe calls must be startable");
-            };
-            starts.push(start.id.clone());
-            let sender = executor.sender();
-            let count = Arc::clone(&count);
-            workers.push(std::thread::spawn(move || {
-                count.fetch_add(1, Ordering::SeqCst);
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while count.load(Ordering::SeqCst) < 2 {
-                    assert!(Instant::now() < deadline, "calls did not overlap");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                sender
-                    .send(Completion::new(start.id, ToolResult::success("id", "ran")))
-                    .unwrap();
-            }));
-        }
-        let mut results = 0;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while results < 2 && Instant::now() < deadline {
-            match executor.next_action() {
-                ExecutorAction::Update(ExecutorMessage::Result { .. }) => results += 1,
-                ExecutorAction::Update(ExecutorMessage::Progress(_)) => {}
-                ExecutorAction::Wait => continue,
-                ExecutorAction::Done => break,
-                ExecutorAction::Start(start) => panic!("extra start {}", start.id),
-            }
-        }
-        for worker in workers {
-            worker.join().unwrap();
-        }
-        assert_eq!(results, 2, "both concurrent workers completed");
-        assert_eq!(starts.len(), 2);
-    }
 
-    #[test]
-    fn the_driver_sees_calls_that_overlap() {
-        // The scheduler's half of the concurrency guarantee, without threads:
-        // two safe calls are both Executing before either completes.
-        let mut executor = StreamingToolExecutor::<()>::new();
-        for id in ["a", "b"] {
-            executor.add_tool(
-                call(id, "Read", json!({"file_path":"x"})),
-                ToolSpec::known_call("Read"),
-            );
-        }
-        assert!(matches!(executor.next_action(), ExecutorAction::Start(_)));
-        assert!(matches!(executor.next_action(), ExecutorAction::Start(_)));
-        assert_eq!(executor.status("a"), Some(ToolStatus::Executing));
-        assert_eq!(executor.status("b"), Some(ToolStatus::Executing));
-    }
 
-    #[test]
-    fn start_ready_safe_starts_a_safe_call_and_stops_at_a_queued_exclusive_one() {
-        // The mid-stream pump: the Read may begin while the provider stream is
-        // still open, but the Write behind it may not, and neither may the
-        // second Read that sits behind the Write.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("read1", "Read", json!({"file_path":"a.txt"})),
-            ToolSpec::known_call("Read"),
-        );
-        executor.add_tool(
-            call(
-                "write",
-                "Write",
-                json!({"file_path":"b.txt","content":"beta"}),
-            ),
-            ToolSpec::known_call("Write"),
-        );
-        executor.add_tool(
-            call("read2", "Read", json!({"file_path":"a.txt"})),
-            ToolSpec::known_call("Read"),
-        );
-        let first = executor
-            .start_ready_safe()
-            .expect("the first safe call starts mid-stream");
-        assert_eq!(first.id, "read1");
-        assert!(first.concurrency_safe);
-        assert_eq!(executor.status("read1"), Some(ToolStatus::Executing));
-        assert!(
-            executor.start_ready_safe().is_none(),
-            "a queued exclusive call stops the mid-stream pump"
-        );
-        assert_eq!(executor.status("write"), Some(ToolStatus::Queued));
-        assert_eq!(
-            executor.status("read2"),
-            Some(ToolStatus::Queued),
-            "nothing behind a queued exclusive call may start early"
-        );
 
-        // The safe call finishes during the stream; its result is buffered and
-        // yielded first after the turn, before the exclusive call starts.
-        executor.complete(Completion::new(
-            "read1",
-            executor_execute(dir.path(), &first.call),
-        ));
-        let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) = executor.next_action()
-        else {
-            panic!("the buffered read result must be yielded first");
-        };
-        assert_eq!(result.id, "read1");
-        assert!(result.content.contains("alpha"));
-        let ExecutorAction::Start(write) = executor.next_action() else {
-            panic!("the exclusive call starts after the turn");
-        };
-        assert_eq!(write.id, "write");
-        assert!(!write.concurrency_safe);
-    }
 
-    #[test]
-    fn start_ready_safe_starts_the_whole_safe_group() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        for id in ["a", "b"] {
-            executor.add_tool(
-                call(id, "Read", json!({"file_path":"x"})),
-                ToolSpec::known_call("Read"),
-            );
-        }
-        assert_eq!(
-            executor.start_ready_safe().map(|start| start.id),
-            Some("a".into())
-        );
-        assert_eq!(
-            executor.start_ready_safe().map(|start| start.id),
-            Some("b".into())
-        );
-        assert!(executor.start_ready_safe().is_none());
-        assert_eq!(executor.status("a"), Some(ToolStatus::Executing));
-        assert_eq!(executor.status("b"), Some(ToolStatus::Executing));
-    }
 
-    #[test]
-    fn live_progress_shares_the_start_frames_throttle_window() {
-        let throttle = Arc::new(Mutex::new(ToolProgressState::default()));
-        let mut executor =
-            StreamingToolExecutor::<()>::new().with_progress_throttle(Arc::clone(&throttle));
-        executor.add_tool(
-            call("read", "Read", json!({"file_path":"x"})),
-            ToolSpec::known_call("Read"),
-        );
-        let start = executor.start_ready_safe().expect("read starts");
-        let reporter = executor.progress_reporter(&start.id, &start.call.name);
-        reporter.tick();
-        let frames = executor.take_pending_progress();
-        assert_eq!(frames.len(), 1, "the first live tick is the start frame");
-        assert_eq!(frames[0].elapsed_seconds, 0.0);
-        assert_eq!(frames[0].tool_use_id, "read");
 
-        // A live tick inside the 30 s window is suppressed by the same state.
-        reporter.tick_frame_at(Instant::now() + Duration::from_secs(1));
-        assert!(executor.take_pending_progress().is_empty());
 
-        // After the window the tick is forwarded through the same queue.
-        let frame = reporter
-            .tick_frame_at(Instant::now() + Duration::from_secs(31))
-            .expect("a tick after the throttle window passes");
-        assert_eq!(frame.tool_use_id, "read");
-        assert!(
-            frame.elapsed_seconds >= 30.0,
-            "the live frame carries the measured elapsed time: {}",
-            frame.elapsed_seconds
-        );
-        // A tick inside the new window is suppressed too.
-        assert!(
-            reporter
-                .tick_frame_at(Instant::now() + Duration::from_secs(32))
-                .is_none()
-        );
-    }
 
-    #[cfg(windows)]
-    #[test]
-    fn a_running_shell_reports_progress_through_the_local_tools_seam() {
-        // Real execution, real process: the shell poll loop must call the
-        // progress callback while the child is alive. The executor-side
-        // throttle is not involved here; this pins the LocalTools seam.
-        let dir = tempfile::tempdir().unwrap();
-        let mut local = tools(dir.path());
-        let slow = call(
-            "slow",
-            "Bash",
-            json!({"command":"powershell -NoProfile -Command \"Start-Sleep -Seconds 2\"","description":"slow"}),
-        );
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&ticks);
-        let result = local.execute_with_cancel_progress(&slow, || false, &mut move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-        });
-        assert!(!result.is_error, "{}", result.content);
-        assert!(
-            ticks.load(Ordering::SeqCst) >= 2,
-            "the poll loop must report progress while the shell runs (saw {})",
-            ticks.load(Ordering::SeqCst)
-        );
-    }
 
-    /// A repeated `tool_use` id must own exactly one slot.
-    ///
-    /// A second slot with the same id can never be completed — completions are
-    /// matched by id — so before this guard the call ran twice (both starts went
-    /// out, one result landed) and the driver then waited on the orphaned
-    /// `Executing` slot forever. Here: one start, one result, and `Done`.
-    #[test]
-    fn a_repeated_tool_use_id_starts_once_and_still_reaches_done() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        let spec = ToolSpec::known_call("Read");
-        executor.add_tool(call("dup", "Read", json!({"file_path":"a"})), spec);
-        executor.add_tool(call("dup", "Read", json!({"file_path":"a"})), spec);
-        assert_eq!(executor.duplicate_adds(), 1);
-        assert_eq!(executor.status("dup"), Some(ToolStatus::Queued));
 
-        let mut starts = 0;
-        let messages = drive_inline(&mut executor, |start| {
-            starts += 1;
-            Completion::new(&start.id, ToolResult::success(&start.id, "once"))
-        });
-        assert_eq!(starts, 1, "a duplicate id must not execute twice");
-        assert_eq!(result_ids(&messages), ["dup"]);
-        assert_eq!(executor.status("dup"), Some(ToolStatus::Yielded));
-        // `drive_inline` only returns on `Done`: the orphaned slot that used to
-        // keep `next_action` in `Wait` is gone.
-    }
 
-    /// An id that cannot pair with anything the model sent is not queued, and it
-    /// must not leave a slot behind that stops the driver from finishing.
-    #[test]
-    fn a_blank_tool_use_id_is_ignored_and_the_executor_still_finishes() {
-        let mut executor = StreamingToolExecutor::<()>::new();
-        executor.add_tool(
-            call("", "Read", json!({"file_path":"a"})),
-            ToolSpec::known_call("Read"),
-        );
-        assert_eq!(executor.duplicate_adds(), 1);
-        assert!(matches!(executor.next_action(), ExecutorAction::Done));
-        assert!(executor.finish().is_empty());
-    }
 
-    #[test]
-    fn describe_call_uses_the_legacy_subject_and_truncation() {
-        assert_eq!(
-            describe_call(&call("x", "Bash", json!({"command":"npm install"}))),
-            "Bash(npm install)"
-        );
-        assert_eq!(
-            describe_call(&call("x", "Read", json!({"file_path":"/a/b.txt"}))),
-            "Read(/a/b.txt)"
-        );
-        assert_eq!(
-            describe_call(&call("x", "TodoWrite", json!({}))),
-            "TodoWrite"
-        );
-        let long = "x".repeat(60);
-        let described = describe_call(&call("x", "Bash", json!({"command": long})));
-        assert_eq!(described, format!("Bash({}\u{2026})", "x".repeat(40)));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -4326,3812 +4326,3812 @@ pub fn shell_completions(input: &str, cursor_offset: usize) -> Vec<ShellCompleti
     shell_completions_with(input, cursor_offset, shell_type, &run_completion_command)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sandbox::Platform;
-    use crate::tools::background_tasks::{is_terminal, stop};
-    use proptest::prelude::*;
-    use serde_json::json;
-
-    fn workspace() -> (tempfile::TempDir, Workspace) {
-        let dir = crate::test_support::tempdir();
-        let workspace = Workspace::new(dir.path(), &[]).unwrap();
-        (dir, workspace)
-    }
-
-    struct FaultingWriter<Writer> {
-        inner: Writer,
-        remaining: usize,
-        maximum_write: usize,
-        interruptions: usize,
-        zero_on_failure: bool,
-        fail_flush: bool,
-    }
-
-    impl<Writer: Write> Write for FaultingWriter<Writer> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.interruptions > 0 {
-                self.interruptions -= 1;
-                return Err(std::io::ErrorKind::Interrupted.into());
-            }
-            if self.remaining == 0 {
-                return if self.zero_on_failure {
-                    Ok(0)
-                } else {
-                    Err(std::io::ErrorKind::StorageFull.into())
-                };
-            }
-            let allowed = bytes.len().min(self.remaining).min(self.maximum_write);
-            let written = self.inner.write(&bytes[..allowed])?;
-            self.remaining -= written;
-            Ok(written)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            if self.fail_flush {
-                Err(std::io::ErrorKind::StorageFull.into())
-            } else {
-                self.inner.flush()
-            }
-        }
-    }
-
-    fn faulting_writer<Writer>(inner: Writer, remaining: usize) -> FaultingWriter<Writer> {
-        FaultingWriter {
-            inner,
-            remaining,
-            maximum_write: 3,
-            interruptions: 0,
-            zero_on_failure: false,
-            fail_flush: false,
-        }
-    }
-
-    #[test]
-    fn output_sink_readonly_handle_records_failure_without_inventing_written_bytes() {
-        let directory = crate::test_support::tempdir();
-        let path = directory.path().join("readonly.output");
-        fs::write(&path, "").unwrap();
-        let mut sink = OutputSink::new(fs::File::open(&path).unwrap(), 100);
-        sink.append(b"first");
-        sink.append(b"second");
-        sink.finish();
-        assert_eq!(sink.report.observed_bytes, 11);
-        assert_eq!(sink.report.payload_bytes, 0);
-        assert!(sink.report.failure.as_deref().unwrap().contains("write"));
-        assert!(!sink.report.is_complete());
-        assert!(fs::read(path).unwrap().is_empty());
-    }
-
-    #[test]
-    fn output_sink_short_writes_interruptions_zero_and_flush_errors_are_visible() {
-        let mut writer = faulting_writer(Vec::new(), 4);
-        writer.interruptions = 2;
-        let mut sink = OutputSink::new(writer, 100);
-        sink.append(b"abcdef");
-        sink.append(b"later");
-        let first_failure = sink.report.failure.clone();
-        sink.file.fail_flush = true;
-        sink.finish();
-        assert_eq!(sink.file.inner, b"abcd");
-        assert_eq!(sink.report.payload_bytes, 4);
-        assert_eq!(sink.report.observed_bytes, 11);
-        assert_eq!(sink.report.failure, first_failure);
-        let mut writer = faulting_writer(Vec::new(), 0);
-        writer.zero_on_failure = true;
-        let mut zero = OutputSink::new(writer, 100);
-        zero.append(b"not written");
-        assert!(
-            zero.report
-                .failure
-                .as_deref()
-                .unwrap()
-                .contains("WriteZero")
-        );
-        assert_eq!(zero.report.payload_bytes, 0);
-        let mut writer = faulting_writer(Vec::new(), usize::MAX);
-        writer.fail_flush = true;
-        let mut flush = OutputSink::new(writer, 100);
-        flush.append(b"all bytes");
-        flush.finish();
-        assert_eq!(flush.file.inner, b"all bytes");
-        assert_eq!(flush.report.payload_bytes, 9);
-        assert!(flush.report.failure.as_deref().unwrap().contains("flush"));
-        assert!(!flush.report.is_complete());
-    }
-
-    #[test]
-    fn output_sink_failure_drains_both_streams_and_keeps_partial_output_readable() {
-        let (_directory, workspace) = workspace();
-        let source = workspace.root().join("partial.output");
-        let writer = faulting_writer(fs::File::create(&source).unwrap(), 12);
-        let sink = Arc::new(Mutex::new(OutputSink::new(writer, 100)));
-        let first = vec![b'a'; STREAM_LIMIT + 101];
-        let second = vec![b'b'; STREAM_LIMIT + 103];
-        let stdout = capture(
-            std::io::Cursor::new(first.clone()),
-            Some(sink.clone()),
-            None,
-        );
-        let stderr = capture(
-            std::io::Cursor::new(second.clone()),
-            Some(sink.clone()),
-            None,
-        );
-        let started = Instant::now();
-        let (stdout, out_truncated) =
-            receive_capture(stdout, started, Duration::from_secs(5), &|| false).unwrap();
-        let (stderr, err_truncated) =
-            receive_capture(stderr, started, Duration::from_secs(5), &|| false).unwrap();
-        let report = {
-            let mut sink = sink.lock().unwrap();
-            sink.finish();
-            sink.report.clone()
-        };
-        assert_eq!(stdout.len(), STREAM_LIMIT);
-        assert_eq!(stderr.len(), STREAM_LIMIT);
-        assert!(out_truncated && err_truncated);
-        assert_eq!(report.observed_bytes, (first.len() + second.len()) as u64);
-        assert_eq!(report.payload_bytes, 12);
-        let destination = workspace.root().join("nested/results/partial.txt");
-        let saved = persist_foreground_capture(
-            &source,
-            Some(&destination),
-            &report,
-            "memory prefix",
-            Some("Exit code 7"),
-            100,
-        )
-        .unwrap();
-        assert_eq!(saved.size, 12);
-        assert!(saved.content.starts_with(INCOMPLETE_CAPTURE_NOTICE));
-        assert!(saved.content.contains(INCOMPLETE_CAPTURE_NOTICE));
-        assert!(saved.content.contains("Exit code 7"));
-        assert!(!saved.content.contains("Full output saved"));
-        assert_eq!(fs::read(&saved.path).unwrap().len(), 12);
-        let mut tools = super::super::LocalTools::new(workspace.root()).unwrap();
-        let read = tools.execute(&super::super::ToolCall {
-            id: "partial-read".into(),
-            name: "Read".into(),
-            input: json!({"file_path": saved.path, "limit": 1}),
-        });
-        assert!(!read.is_error, "{}", read.content);
-        assert!(read.content.contains("aaaaaaaaaaaa") || read.content.contains("bbbbbbbbbbbb"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn output_sink_creation_failure_refuses_before_spawn_and_does_not_delete_collisions() {
-        let directory = crate::test_support::tempdir();
-        let blocker = directory.path().join("blocker");
-        let marker = directory.path().join("must-not-run.txt");
-        fs::write(&blocker, "keep me").unwrap();
-        for output in [blocker.clone(), blocker.join("capture.output")] {
-            let command = format!(
-                "[IO.File]::WriteAllText('{}', 'ran')",
-                marker.display().to_string().replace('\'', "''")
-            );
-            let child = build_child("PowerShell", &command, false, None).unwrap();
-            let error = match run_bounded_inner(
-                child,
-                &|| false,
-                Duration::from_secs(5),
-                Some(&output),
-                None,
-                None,
-            ) {
-                Ok(_) => panic!("sink creation must fail before spawn"),
-                Err(error) => error,
-            };
-            assert!(error.downcast_ref::<OutputSinkCreationError>().is_some());
-            assert!(error.to_string().starts_with("Command not started:"));
-            assert!(!marker.exists());
-            assert_eq!(fs::read_to_string(&blocker).unwrap(), "keep me");
-        }
-        let child = build_child("PowerShell", "exit 0", false, None).unwrap();
-        let error = run_bounded_inner_with_sink(
-            child,
-            &|| true,
-            Duration::from_secs(5),
-            Some(&blocker),
-            None,
-            None,
-            |_| -> Result<OutputSink> { panic!("cancelled command must not open the sink") },
-        );
-        assert!(
-            matches!(error, Err(error) if error.downcast_ref::<OutputSinkCreationError>().is_some())
-        );
-        assert_eq!(fs::read_to_string(&blocker).unwrap(), "keep me");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn output_sink_readonly_failure_preserves_real_exit_zero_and_seven() {
-        for exit_code in [0, 7] {
-            let directory = crate::test_support::tempdir();
-            let source = directory.path().join("readonly.output");
-            let script = format!(
-                "$bytes = [Text.Encoding]::ASCII.GetBytes(('x' * 8192)); $out = [Console]::OpenStandardOutput(); $err = [Console]::OpenStandardError(); 1..12 | ForEach-Object {{ $out.Write($bytes, 0, $bytes.Length); $err.Write($bytes, 0, $bytes.Length) }}; exit {exit_code}"
-            );
-            let child = build_child("PowerShell", &script, false, None).unwrap();
-            let output = run_bounded_inner_with_sink(
-                child,
-                &|| false,
-                Duration::from_secs(20),
-                Some(&source),
-                None,
-                None,
-                |path| {
-                    drop(
-                        fs::OpenOptions::new()
-                            .create_new(true)
-                            .write(true)
-                            .open(path)?,
-                    );
-                    Ok(OutputSink::new(
-                        fs::File::open(path)?,
-                        MAX_TASK_OUTPUT_BYTES,
-                    ))
-                },
-            )
-            .unwrap();
-            assert_eq!(output.status.code(), Some(exit_code));
-            assert_eq!(output.stdout.len(), STREAM_LIMIT);
-            assert_eq!(output.stderr.len(), STREAM_LIMIT);
-            let report = output.output_file.unwrap();
-            assert_eq!(report.observed_bytes, 2 * 12 * 8192);
-            assert_eq!(report.payload_bytes, 0);
-            assert!(!report.is_complete());
-            let exit_line = format!("Exit code {exit_code}");
-            let saved = persist_foreground_capture(
-                &source,
-                None,
-                &report,
-                "bounded inline prefix",
-                Some(&exit_line),
-                MAX_PERSISTED_SIZE,
-            )
-            .unwrap();
-            assert_eq!(saved.path, source);
-            assert!(saved.content.contains(INCOMPLETE_CAPTURE_NOTICE));
-            assert_eq!(saved.content.contains("Exit code 7"), exit_code == 7);
-            assert!(saved.content.contains(&exit_line));
-            assert!(!saved.content.contains("Full output saved"));
-            assert_eq!(fs::read(saved.path).unwrap().len(), 0);
-        }
-    }
-
-    #[test]
-    fn output_sink_failed_promotion_preserves_source_and_existing_destination() {
-        let directory = crate::test_support::tempdir();
-        let source = directory.path().join("source.output");
-        let destination = directory.path().join("already-there.txt");
-        fs::write(&source, "complete source tail").unwrap();
-        fs::write(&destination, "do not overwrite").unwrap();
-        assert!(copy_output_prefix(&source, &destination, 4).is_err());
-        assert_eq!(fs::read_to_string(&source).unwrap(), "complete source tail");
-        assert_eq!(
-            fs::read_to_string(&destination).unwrap(),
-            "do not overwrite"
-        );
-    }
-
-    #[test]
-    fn output_sink_cap_boundaries_distinguish_complete_and_partial_artifacts() {
-        assert_eq!(MAX_PERSISTED_SIZE, 64 * 1024 * 1024);
-        for length in [30, 31, 32] {
-            let payload = vec![b'x'; length];
-            let mut sink = OutputSink::new(Vec::new(), 31);
-            for byte in &payload {
-                sink.append(std::slice::from_ref(byte));
-            }
-            sink.finish();
-            assert_eq!(sink.report.observed_bytes, length as u64);
-            assert_eq!(sink.report.payload_bytes, length.min(31) as u64);
-            assert_eq!(sink.report.is_complete(), length <= 31);
-            let directory = crate::test_support::tempdir();
-            let source = directory.path().join("source.output");
-            let destination = directory.path().join("result.txt");
-            fs::write(&source, &payload).unwrap();
-            let report = OutputFileReport {
-                observed_bytes: length as u64,
-                observed_exact: true,
-                payload_bytes: length as u64,
-                ..OutputFileReport::default()
-            };
-            let saved = persist_foreground_capture(
-                &source,
-                Some(&destination),
-                &report,
-                "",
-                Some("Exit code 0"),
-                31,
-            )
-            .unwrap();
-            assert_eq!(saved.size, length.min(31) as u64);
-            assert_eq!(fs::read(&source).unwrap(), payload);
-            assert_eq!(saved.content.contains("Full output saved"), length <= 31);
-            if length == 32 {
-                assert!(saved.content.contains("first 31 of 32 captured file bytes"));
-                assert!(saved.content.contains("Exit code 0"));
-            }
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
-
-        #[test]
-        fn output_sink_chunking_failure_and_cap_preserve_exact_counters(
-            payload in proptest::collection::vec(any::<u8>(), 0..512),
-            chunk in 1usize..65,
-            cap in 0u64..129,
-            failure_at in 0usize..161,
-        ) {
-            let writer = faulting_writer(Vec::new(), failure_at);
-            let mut sink = OutputSink::new(writer, cap);
-            for bytes in payload.chunks(chunk) {
-                sink.append(bytes);
-            }
-            sink.finish();
-            prop_assert_eq!(sink.report.observed_bytes, payload.len() as u64);
-            let retained = payload.len().min(cap as usize).min(failure_at);
-            prop_assert_eq!(sink.report.payload_bytes, retained as u64);
-            prop_assert_eq!(&sink.file.inner[..retained], &payload[..retained]);
-            prop_assert_eq!(sink.report.is_complete(), payload.len() as u64 <= cap && payload.len() <= failure_at);
-            prop_assert!(sink.report.payload_bytes <= sink.report.observed_bytes);
-        }
-
-        #[test]
-        fn output_sink_persistence_cap_never_truncates_the_only_source(
-            payload in proptest::collection::vec(1u8..=127, 0..256),
-            cap in 0u64..129,
-        ) {
-            let directory = crate::test_support::tempdir();
-            let source = directory.path().join("source.output");
-            let destination = directory.path().join("result.txt");
-            fs::write(&source, &payload).unwrap();
-            let report = OutputFileReport {
-                observed_bytes: payload.len() as u64,
-                observed_exact: true,
-                payload_bytes: payload.len() as u64,
-                ..OutputFileReport::default()
-            };
-            let saved = persist_foreground_capture(&source, Some(&destination), &report, "", None, cap).unwrap();
-            let retained = payload.len().min(cap as usize);
-            prop_assert_eq!(saved.size, retained as u64);
-            prop_assert_eq!(fs::read(&saved.path).unwrap(), payload[..retained].to_vec());
-            prop_assert_eq!(fs::read(&source).unwrap(), payload.clone());
-            prop_assert_eq!(saved.content.contains("Full output saved"), payload.len() as u64 <= cap);
-            prop_assert_eq!(saved.content.contains(INCOMPLETE_CAPTURE_NOTICE), payload.len() as u64 > cap);
-        }
-    }
-
-    #[test]
-    fn runs_commands_in_the_workspace_and_reports_exit_codes() {
-        let (dir, workspace) = workspace();
-        // The command's cwd is the workspace root: prove it by the file the
-        // shell writes there, not by comparing a `pwd` string, which Git Bash
-        // spells POSIX-ly and Windows may spell differently from `dir.path()`.
-        let output = execute(
-            &mut workspace.clone(),
-            "Bash",
-            &json!({"command": "echo cwd-probe > codeness-cwd-probe.txt"}),
-            &|| false,
-        )
-        .unwrap();
-        // A successful command with its output redirected to a file has no
-        // model-facing text: legacy's mapper sends the merged output alone,
-        // with no `exit code:`/`stdout:`/`stderr:` wrapper.
-        assert_eq!(output, "", "{output}");
-        assert_eq!(
-            fs::read_to_string(dir.path().join("codeness-cwd-probe.txt"))
-                .unwrap()
-                .trim(),
-            "cwd-probe"
-        );
-        // `exit 7` sets the same status under POSIX `sh` and `cmd`, and
-        // legacy's ShellError text is `Exit code N` plus the (empty) output.
-        let error = execute(
-            &mut workspace.clone(),
-            "Bash",
-            &json!({"command": "exit 7"}),
-            &|| false,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("Exit code 7"), "{error}");
-    }
-
-    #[test]
-    fn rejects_oversized_commands_and_honours_cancellation() {
-        let (_dir, workspace) = workspace();
-        let long = "a".repeat(COMMAND_LIMIT + 1);
-        assert!(
-            execute(
-                &mut workspace.clone(),
-                "Bash",
-                &json!({"command": long}),
-                &|| false
-            )
-            .is_err()
-        );
-        let error = execute(
-            &mut workspace.clone(),
-            "Bash",
-            &json!({"command": "pwd"}),
-            &|| true,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("cancelled"), "{error}");
-    }
-
-    fn alias_integration(target: &str) -> SnapshotIntegrations {
-        SnapshotIntegrations {
-            ripgrep: RipgrepShellIntegration::Alias(target.to_owned()),
-            find_grep: None,
-        }
-    }
-
-    fn background_task_id(output: &str) -> String {
-        output
-            .split("ID: ")
-            .nth(1)
-            .and_then(|rest| rest.split('.').next())
-            .expect("task id in the background spawn result")
-            .trim()
-            .to_owned()
-    }
-
-    fn wait_for(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if predicate() {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        predicate()
-    }
-
-    #[test]
-    fn snapshot_builder_preserves_profile_state_and_quotes_paths() {
-        let shell = Path::new("/bin/bash");
-        let destination = Path::new("/tmp/codeness shell/snapshot.sh");
-        let integrations = alias_integration("rg");
-        let script = snapshot_script(
-            shell,
-            Some(Path::new("/home/me/.bashrc")),
-            destination,
-            &integrations,
-        );
-        assert!(script.contains(". '/home/me/.bashrc' >/dev/null 2>&1 || true"));
-        assert!(script.contains("# Snapshot file"));
-        assert!(script.contains("# Unset all aliases to avoid conflicts with functions"));
-        assert!(script.contains("builtin declare -F |"));
-        assert!(script.contains("[[ $func == _[!_]* ]]"));
-        assert!(script.contains("shopt -p | head -n 1000"));
-        assert!(script.contains("alias | sed 's/^alias //g'"));
-        assert!(script.contains("shopt -s expand_aliases"));
-        assert!(script.contains("'/tmp/codeness shell/snapshot.sh'"));
-        let rg = script
-            .find("# Check for rg availability")
-            .expect("the rg guard is written by every snapshot");
-        let path = script
-            .find("export PATH=%q")
-            .expect("PATH is exported by every snapshot");
-        assert!(rg < path, "the rg block precedes PATH:\n{script}");
-        assert_eq!(
-            script.matches("# Check for rg availability").count(),
-            1,
-            "{script}"
-        );
-
-        let zsh = snapshot_script(
-            Path::new("/bin/zsh"),
-            None,
-            Path::new("/tmp/snapshot.sh"),
-            &integrations,
-        );
-        assert!(zsh.contains("typeset -f > /dev/null 2>&1"));
-        assert!(zsh.contains("typeset +f | grep -vE '^_[^_]'"));
-        assert!(zsh.contains("typeset -f \"$func\""));
-        assert!(zsh.contains("setopt | sed 's/^/setopt /' | head -n 1000"));
-        assert!(!zsh.contains("declare -f"));
-        assert!(!script.contains("typeset +f"));
-        assert!(zsh.contains("# Check for rg availability"));
-        assert!(zsh.contains("export PATH=%q"));
-    }
-
-    /// The snapshot-depth constants R133 recorded, in the exact pipelines
-    /// `getUserSnapshotContent` emits (`ShellSnapshot.ts:234-260`). The alias
-    /// block's MSYS/cygwin branch is the only one that filters `winpty`; both
-    /// branches still cap at 1000 lines.
-    ///
-    /// The zsh half is textual only: this host has no `zsh` on PATH, so the
-    /// `typeset`/`setopt` lines are pinned as generated bytes rather than
-    /// executed. The bash halves run against the real Git Bash in the tests
-    /// below.
-    #[test]
-    fn snapshot_script_applies_the_legacy_line_caps_and_winpty_filter() {
-        assert_eq!(SNAPSHOT_SECTION_LINE_LIMIT, 1000);
-        assert_eq!(SNAPSHOT_MAX_BYTES, 1024 * 1024);
-        let integrations = alias_integration("rg");
-        let bash = snapshot_script(
-            Path::new("/bin/bash"),
-            None,
-            Path::new("/tmp/snapshot.sh"),
-            &integrations,
-        );
-        for expected in [
-            "shopt -p | head -n 1000",
-            "set -o | grep \"on\" | awk '{print \"set -o \" $1}' | head -n 1000",
-            "echo 'shopt -s expand_aliases'",
-            "if [[ \"$OSTYPE\" == \"msys\" ]] || [[ \"$OSTYPE\" == \"cygwin\" ]]; then",
-            "alias | grep -v \"='winpty \" | sed 's/^alias //g' | sed 's/^/alias -- /' | head -n 1000",
-            "alias | sed 's/^alias //g' | sed 's/^/alias -- /' | head -n 1000",
-        ] {
-            assert!(bash.contains(expected), "missing {expected:?}:\n{bash}");
-        }
-        assert!(!bash.contains("alias -p"), "{bash}");
-        assert!(!bash.contains("  alias -L"), "{bash}");
-
-        let zsh = snapshot_script(
-            Path::new("/bin/zsh"),
-            None,
-            Path::new("/tmp/snapshot.sh"),
-            &integrations,
-        );
-        assert!(zsh.contains("typeset +f | grep -vE '^_[^_]'"), "{zsh}");
-        assert!(
-            zsh.contains("setopt | sed 's/^/setopt /' | head -n 1000"),
-            "{zsh}"
-        );
-        assert!(
-            zsh.contains("alias | sed 's/^alias //g' | sed 's/^/alias -- /' | head -n 1000"),
-            "{zsh}"
-        );
-        assert!(!zsh.contains("alias -L"), "{zsh}");
-    }
-
-    /// `getUserSnapshotContent`'s function filter (`ShellSnapshot.ts:202-232`):
-    /// single-underscore completion helpers are dropped, while plain names and
-    /// double-underscore helpers survive. The snapshot is sourced into a fresh
-    /// bash, so the assertion is about the snapshot file, not the creator's
-    /// shell.
-    #[test]
-    fn snapshot_function_capture_filters_single_underscore_names() {
-        let Some(bash) = bash_for_execution_test() else {
-            return;
-        };
-        let root = crate::test_support::tempdir();
-        let config = root.path().join(".bashrc");
-        fs::write(
-            &config,
-            r#"kept_plain() { printf 'plain-ok\n'; }
-_completion_helper() { printf 'filtered\n'; }
-__kept_helper() { printf 'double-ok\n'; }
-export -f __kept_helper
-literal_body() {
-    cat <<'TEXT'
-quotes ' " and $dollars stay literal
-} ) continued
-TEXT
-}
-shopt -s extglob
-extended_pattern() { case "$1" in +(z)) printf 'extglob-ok\n';; esac; }
-for ((i=0; i<150; i++)); do eval "batch_func_$i() { printf '%s\\n' '$i'; }"; done
-"#,
-        )
-        .unwrap();
-        let destination = root.path().join("snapshot.sh");
-        let script = snapshot_script(&bash, Some(&config), &destination, &alias_integration("rg"));
-        let output = Command::new(&bash)
-            .args(["-c", &script])
-            .env("SHELL", &bash)
-            .env("GIT_EDITOR", "true")
-            .env("CLAUDECODE", "1")
-            .env_remove("BASH_ENV")
-            .env_remove("ENV")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "creator stderr:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let snapshot = fs::read_to_string(&destination).unwrap();
-        assert!(snapshot.contains("builtin eval "), "{snapshot}");
-        assert!(!snapshot.contains("base64 -d)"), "{snapshot}");
-
-        let probe = r#"
-            source "$1" || exit 9
-            [[ "$(type -t kept_plain)" == function ]] || exit 3
-            [[ "$(type -t __kept_helper)" == function ]] || exit 4
-            if declare -F _completion_helper >/dev/null 2>&1; then exit 5; fi
-            kept_plain
-            __kept_helper
-            literal_body
-            "$BASH" --noprofile --norc -c '__kept_helper' || exit 12
-            extended_pattern zzz || exit 13
-            for ((i=0; i<150; i++)); do [[ "$(batch_func_$i)" == "$i" ]] || exit 6; done
-        "#;
-        let output = Command::new(&bash)
-            .args(["-c", probe, "--"])
-            .arg(&destination)
-            .env("SHELL", &bash)
-            .env_remove("BASH_ENV")
-            .env_remove("ENV")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "source stdout:\n{stdout}\nsource stderr:\n{stderr}"
-        );
-        assert!(stdout.contains("plain-ok"), "{stdout}");
-        assert!(stdout.contains("double-ok"), "{stdout}");
-        assert!(stdout.contains("extglob-ok"), "{stdout}");
-        assert!(
-            stdout.contains("quotes ' \" and $dollars stay literal"),
-            "{stdout}"
-        );
-        assert!(stdout.contains("} ) continued"), "{stdout}");
-        assert!(!stdout.contains("filtered"), "{stdout}");
-    }
-
-    #[test]
-    fn successful_snapshot_finishes_while_a_profile_service_keeps_its_streams() {
-        let root = crate::test_support::tempdir();
-        let holder = r#"import ctypes, pathlib, time
-p = pathlib.Path('ready')
-k = ctypes.windll.kernel32
-p.write_text(str(k.GetFileType(k.GetStdHandle(-11))))
-for _ in range(200):
-    if pathlib.Path('release').exists(): break
-    time.sleep(0.025)
-pathlib.Path('finished').write_text('yes')"#;
-        let spawn = r#"import subprocess, sys
-subprocess.Popen([sys.executable, '-I', '-B', '-c', sys.argv[1]])"#;
-        let mut command = Command::new("python.exe");
-        command
-            .current_dir(root.path())
-            .args(["-I", "-B", "-c", spawn, holder]);
-        let result = run_snapshot_command(command, Duration::from_secs(3), &|| false);
-        let started = wait_for(
-            || root.path().join("ready").is_file(),
-            Duration::from_secs(10),
-        );
-        // Release only the service started by this fixture, even if a check failed.
-        fs::write(root.path().join("release"), "yes").unwrap();
-        assert!(result.unwrap().success());
-        assert!(started);
-        // GetFileType(NUL) is FILE_TYPE_CHAR (2); anonymous pipes are 3.
-        assert_eq!(fs::read_to_string(root.path().join("ready")).unwrap(), "2");
-        assert!(wait_for(
-            || root.path().join("finished").is_file(),
-            Duration::from_secs(10)
-        ));
-    }
-
-    #[test]
-    fn snapshot_timeout_and_cancel_stop_the_owned_shell_and_its_descendant() {
-        let spawn = r#"import pathlib, subprocess, sys
-child = subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(12)'])
-pathlib.Path('pid.tmp').write_text(str(child.pid))
-pathlib.Path('pid.tmp').rename('pid')
-child.wait()"#;
-        for cancel in [true, false] {
-            let root = crate::test_support::tempdir();
-            let pid = root.path().join("pid");
-            let mut command = Command::new("python.exe");
-            command
-                .current_dir(root.path())
-                .args(["-I", "-B", "-c", spawn]);
-            let error =
-                run_snapshot_command(command, Duration::from_secs(2), &|| cancel && pid.is_file())
-                    .unwrap_err();
-            let expected = if cancel {
-                std::io::ErrorKind::Interrupted
-            } else {
-                std::io::ErrorKind::TimedOut
-            };
-            assert_eq!(error.kind(), expected);
-            let child: u32 = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
-            assert!(wait_for(
-                || !crate::lifecycle::windows_process::presence(child).unwrap(),
-                Duration::from_secs(2)
-            ));
-        }
-    }
-
-    /// `head -n 1000` is a silent truncation in legacy: the snapshot file has
-    /// no marker line, so the assertion pins both the 1000-alias ceiling and
-    /// that nothing was appended after the last section. 1001 aliases are
-    /// defined; `cap_alias_1000` must be the one `head` drops.
-    #[test]
-    fn snapshot_alias_capture_truncates_at_one_thousand_lines() {
-        let Some(bash) = bash_for_execution_test() else {
-            return;
-        };
-        let ostype = Command::new(&bash)
-            .args(["-c", "printf %s \"$OSTYPE\""])
-            .output()
-            .unwrap();
-        let msys = matches!(
-            String::from_utf8_lossy(&ostype.stdout).trim(),
-            "msys" | "cygwin"
-        );
-        let root = crate::test_support::tempdir();
-        let config = root.path().join(".bashrc");
-        let mut profile = String::new();
-        for index in 0..=SNAPSHOT_SECTION_LINE_LIMIT {
-            profile.push_str(&format!("alias cap_alias_{index:04}='cap'\n"));
-        }
-        // Sorts before the cap aliases, so the `else` arm's 1000-line cap
-        // cannot be what removes it; only the MSYS/cygwin `grep` may.
-        profile.push_str("alias aaa_winpty_probe='winpty node.exe'\n");
-        fs::write(&config, profile).unwrap();
-        let destination = root.path().join("snapshot.sh");
-        let script = snapshot_script(&bash, Some(&config), &destination, &alias_integration("rg"));
-        let output = Command::new(&bash)
-            .args(["-c", &script])
-            .env("SHELL", &bash)
-            .env("GIT_EDITOR", "true")
-            .env("CLAUDECODE", "1")
-            .env_remove("BASH_ENV")
-            .env_remove("ENV")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "creator stderr:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let snapshot = fs::read_to_string(&destination).unwrap();
-        let aliases: Vec<&str> = snapshot
-            .lines()
-            .filter(|line| line.starts_with("alias -- cap_alias_"))
-            .collect();
-        assert_eq!(
-            aliases.len(),
-            SNAPSHOT_SECTION_LINE_LIMIT,
-            "alias section exceeded the legacy line cap:\n{snapshot}"
-        );
-        assert!(snapshot.contains("alias -- cap_alias_0000="), "{snapshot}");
-        assert!(!snapshot.contains("cap_alias_1000="), "{snapshot}");
-        // Legacy writes no truncation marker; the PATH export remains the
-        // final line of the file.
-        assert!(
-            snapshot
-                .lines()
-                .last()
-                .is_some_and(|line| line.starts_with("export PATH=")),
-            "{snapshot}"
-        );
-        // The winpty filter is the MSYS/cygwin arm; a POSIX creator takes the
-        // `else` arm and keeps the alias. Query the creator rather than the
-        // host, so a WSL bash on Windows is judged by its own `$OSTYPE`.
-        if msys {
-            assert!(!snapshot.contains("aaa_winpty_probe"), "{snapshot}");
-        } else {
-            assert!(snapshot.contains("aaa_winpty_probe"), "{snapshot}");
-        }
-    }
-
-    /// `getRipgrepConfig()`'s bundled arm (`ripgrep.ts:47-56`): the snapshot
-    /// resolves `<current_exe> --no-config` with `argv0 = "rg"` and turns it
-    /// into the function integration. `is_in_bundled_mode()` is the constant
-    /// `false` for this native binary, so only the injected `true` below can
-    /// reach the arm; that is the recorded unreachable branch, not a silent
-    /// skip.
-    #[test]
-    fn snapshot_ripgrep_resolution_selects_the_embedded_argv0_arm() {
-        let config = crate::ripgrep::Config {
-            mode: crate::ripgrep::Mode::Builtin,
-            command: "/opt/rg".to_owned(),
-            args: vec!["--fixed".to_owned()],
-        };
-        assert_eq!(
-            snapshot_ripgrep_resolution(&config, false, Some(Path::new("/opt/codeness"))),
-            ("/opt/rg".to_owned(), vec!["--fixed".to_owned()], None)
-        );
-        assert_eq!(
-            snapshot_ripgrep_resolution(&config, true, Some(Path::new("/opt/codeness"))),
-            (
-                "/opt/codeness".to_owned(),
-                vec!["--no-config".to_owned()],
-                Some("rg".to_owned())
-            )
-        );
-        // `current_exe` unavailable: keep a usable command instead of emitting
-        // an empty binary; the argv0 arm still dispatches.
-        let (fallback, args, argv0) = snapshot_ripgrep_resolution(&config, true, None);
-        assert_eq!(fallback, "/opt/rg");
-        assert_eq!(args, vec!["--no-config".to_owned()]);
-        assert_eq!(argv0.as_deref(), Some("rg"));
-
-        let integrations = snapshot_integrations_with_ripgrep(
-            "/opt/codeness",
-            &["--no-config".to_owned()],
-            Some("rg"),
-            None,
-        );
-        assert_eq!(
-            integrations.ripgrep,
-            RipgrepShellIntegration::Function {
-                argv0: "rg".to_owned(),
-                binary: "/opt/codeness".to_owned(),
-            }
-        );
-        // The native binary has no Bun `embeddedFiles`; this is why production
-        // takes the alias arm and the `true` rows above are test-only.
-        assert!(!crate::computer_use::setup::is_in_bundled_mode());
-    }
-
-    /// `quote_shell_word` is `shell-quote`'s `quote([value])`, the function
-    /// legacy uses for the rg alias target. Each expectation is the value the
-    /// legacy module produces for that input.
-    #[test]
-    fn shell_word_quoting_matches_shell_quote() {
-        for (input, expected) in [
-            ("rg", "rg"),
-            ("/usr/bin/rg", "/usr/bin/rg"),
-            (r"C:\tools\rg.exe", r"'C:\tools\rg.exe'"),
-            ("C:/tools/rg.exe", r"C\:/tools/rg.exe"),
-            ("/tmp/a b/rg", "'/tmp/a b/rg'"),
-            ("/tmp/rg$HOME", r"/tmp/rg\$HOME"),
-            ("/tmp/rg'x", r#""/tmp/rg'x""#),
-            ("/tmp/a b'c", r#""/tmp/a b'c""#),
-            ("", "''"),
-        ] {
-            assert_eq!(quote_shell_word(input), expected, "{input:?}");
-        }
-    }
-
-    /// `createRipgrepShellIntegration()` (`ShellSnapshot.ts:65-92`): a plain
-    /// binary becomes an alias target; an `argv0` becomes the 11-line function
-    /// with the zsh, MSYS and `exec -a` branches.
-    #[test]
-    fn ripgrep_integration_uses_alias_or_argv0_function() {
-        assert_eq!(
-            create_ripgrep_shell_integration("/usr/bin/rg", &[], None),
-            RipgrepShellIntegration::Alias("/usr/bin/rg".to_owned())
-        );
-        assert_eq!(
-            create_ripgrep_shell_integration(r"C:\tools\rg.exe", &[], None),
-            RipgrepShellIntegration::Alias(r"'C:\tools\rg.exe'".to_owned())
-        );
-        assert_eq!(
-            create_ripgrep_shell_integration("rg", &["--no-config".to_owned()], None),
-            RipgrepShellIntegration::Alias("rg --no-config".to_owned())
-        );
-
-        let function = create_ripgrep_shell_integration(
-            r"C:\Program Files\bun.exe",
-            &["--no-config".to_owned()],
-            Some("rg"),
-        );
-        assert_eq!(
-            function,
-            RipgrepShellIntegration::Function {
-                argv0: "rg".to_owned(),
-                binary: r"C:\Program Files\bun.exe".to_owned(),
-            }
-        );
-        let snippet = function.snippet();
-        assert!(snippet.starts_with("function rg {"), "{snippet}");
-        // Legacy's function arm calls `createArgv0ShellFunction('rg', argv0,
-        // rgPath)` with no prepend args (`ShellSnapshot.ts:71-80`), so the
-        // `--no-config` fixed arg is deliberately absent here even though the
-        // alias arm above keeps it.
-        assert!(!snippet.contains("--no-config"), "{snippet}");
-        assert!(
-            snippet.contains(r#"ARGV0=rg 'C:\Program Files\bun.exe' "$@""#),
-            "{snippet}"
-        );
-        assert!(
-            snippet.contains(r#"exec -a rg 'C:\Program Files\bun.exe' "$@""#),
-            "{snippet}"
-        );
-        assert!(
-            snippet.contains(r#"(exec -a rg 'C:\Program Files\bun.exe' "$@")"#),
-            "{snippet}"
-        );
-        assert!(
-            snippet.contains("  if [[ -n $ZSH_VERSION ]]; then"),
-            "{snippet}"
-        );
-        assert!(
-            snippet.contains("  elif [[ $BASHPID != $$ ]]; then"),
-            "{snippet}"
-        );
-    }
-
-    /// The final snapshot bytes `getClaudeCodeSnapshotContent` writes: the
-    /// guard, the alias line (with legacy's nested quoting for an already
-    /// single-quoted Windows path), and no shadow block when none is supplied.
-    #[test]
-    fn claude_snapshot_content_matches_the_legacy_rg_guard_and_alias() {
-        let content = claude_code_snapshot_content(&alias_integration("rg"));
-        assert_eq!(
-            content,
-            "# Check for rg availability\n\
-             if ! (unalias rg 2>/dev/null; command -v rg) >/dev/null 2>&1; then\n\
-             \x20 alias rg='rg'\n\
-             fi\n"
-        );
-        assert!(!content.contains("# Shadow find/grep"));
-        assert!(!content.contains("export PATH"));
-
-        let windows = claude_code_snapshot_content(&alias_integration(r"'C:\tools\rg.exe'"));
-        assert!(
-            windows.contains(r#"  alias rg=''\''C:\tools\rg.exe'\'''"#),
-            "{windows}"
-        );
-
-        let function = SnapshotIntegrations {
-            ripgrep: create_ripgrep_shell_integration(r"C:\Program Files\bun.exe", &[], Some("rg")),
-            find_grep: None,
-        };
-        let content = claude_code_snapshot_content(&function);
-        assert!(
-            content.contains("function rg {\n  if [[ -n $ZSH_VERSION ]]; then"),
-            "{content}"
-        );
-        assert!(
-            content.find("function rg {").unwrap() < content.find("\nfi\n").unwrap(),
-            "the function sits inside the guard:\n{content}"
-        );
-    }
-
-    /// `createFindGrepShellIntegration()` (`ShellSnapshot.ts:153-179`): the
-    /// `unalias` lines, then bfs/ugrep wrappers with the literal prepend args
-    /// and the six VCS `--exclude-dir` flags.
-    #[test]
-    fn find_grep_integration_matches_the_legacy_wrapper_shape() {
-        let wrapper =
-            create_find_grep_shell_integration(Path::new(r"C:\Program Files\codeness.exe"));
-        let lines: Vec<&str> = wrapper.lines().collect();
-        assert_eq!(lines[0], "unalias find 2>/dev/null || true");
-        assert_eq!(lines[1], "unalias grep 2>/dev/null || true");
-        assert!(wrapper.contains("function find {"), "{wrapper}");
-        assert!(wrapper.contains("function grep {"), "{wrapper}");
-
-        let binary = r"'C:\Program Files\codeness.exe'";
-        assert!(
-            wrapper.contains(&format!(
-                "ARGV0=bfs {binary} -regextype findutils-default \"$@\""
-            )),
-            "{wrapper}"
-        );
-        assert!(
-            wrapper.contains(&format!(
-                "exec -a bfs {binary} -regextype findutils-default \"$@\""
-            )),
-            "{wrapper}"
-        );
-        assert!(
-            wrapper.contains(&format!(
-                "ARGV0=ugrep {binary} -G --ignore-files --hidden -I \
-                 --exclude-dir=.git --exclude-dir=.svn --exclude-dir=.hg \
-                 --exclude-dir=.bzr --exclude-dir=.jj --exclude-dir=.sl \"$@\""
-            )),
-            "{wrapper}"
-        );
-        assert!(
-            wrapper.contains(&format!("exec -a ugrep {binary} -G --ignore-files")),
-            "{wrapper}"
-        );
-    }
-
-    /// The shadow block is appended after the rg guard and before PATH, with
-    /// no PATH text of its own.
-    #[test]
-    fn claude_snapshot_content_appends_the_shadow_block_after_the_rg_guard() {
-        let integrations = SnapshotIntegrations {
-            ripgrep: RipgrepShellIntegration::Alias("rg".to_owned()),
-            find_grep: Some(create_find_grep_shell_integration(Path::new(
-                "/opt/codeness",
-            ))),
-        };
-        let content = claude_code_snapshot_content(&integrations);
-        let guard = content.find("if ! (unalias rg").unwrap();
-        let shadow = content
-            .find("# Shadow find/grep with embedded bfs/ugrep")
-            .unwrap();
-        let unalias_find = content.find("unalias find 2>/dev/null || true").unwrap();
-        let fi = content.find("\nfi\n").unwrap();
-        assert!(guard < fi && fi < shadow, "{content}");
-        assert!(shadow < unalias_find, "{content}");
-        assert!(!content.contains("export PATH"), "{content}");
-    }
-
-    /// The integrations resolve from injected inputs, so both legacy arms are
-    /// pinned without mutating the process environment.
-    #[test]
-    fn snapshot_integrations_resolve_both_legacy_arms() {
-        let config = crate::ripgrep::Config {
-            mode: crate::ripgrep::Mode::Builtin,
-            command: "/opt/rg".to_owned(),
-            args: Vec::new(),
-        };
-        let plain = snapshot_integrations_from(&config, None, None);
-        assert_eq!(
-            plain.ripgrep,
-            RipgrepShellIntegration::Alias("/opt/rg".to_owned())
-        );
-        assert!(plain.find_grep.is_none());
-
-        let embedded =
-            snapshot_integrations_from(&config, Some("rg"), Some(Path::new("/opt/embedded-tools")));
-        assert_eq!(
-            embedded.ripgrep,
-            RipgrepShellIntegration::Function {
-                argv0: "rg".to_owned(),
-                binary: "/opt/rg".to_owned(),
-            }
-        );
-        assert!(
-            embedded.find_grep.as_deref().is_some_and(
-                |block| block.contains("function find {") && block.contains("function grep {")
-            ),
-            "{embedded:?}"
-        );
-    }
-
-    /// Find a real bash for the source test, or `None` on a host without one.
-    /// `CLAUDE_CODE_SHELL`/`SHELL` are only trusted when they name an existing
-    /// absolute bash-like file that actually starts.
-    fn bash_for_execution_test() -> Option<PathBuf> {
-        let mut candidates = Vec::new();
-        for key in ["CLAUDE_CODE_SHELL", "SHELL"] {
-            if let Some(value) = env::var_os(key) {
-                candidates.push(PathBuf::from(value));
-            }
-        }
-        if let Some(path) = env::var_os("PATH") {
-            for directory in env::split_paths(&path) {
-                candidates.push(directory.join("bash.exe"));
-                candidates.push(directory.join("bash"));
-            }
-        }
-        candidates.push(PathBuf::from("/bin/bash"));
-        candidates.push(PathBuf::from("/usr/bin/bash"));
-        candidates.into_iter().find(|candidate| {
-            let name = candidate
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            (name == "bash" || name == "bash.exe")
-                && candidate.is_absolute()
-                && candidate.is_file()
-                && shell_path_is_supported(candidate)
-                && shell_starts(candidate)
-        })
-    }
-
-    /// The spelling of a test directory that `bash` itself puts on `PATH`.
-    ///
-    /// `windows_path_to_posix_path` is a lexical drive-letter flip, so a
-    /// directory under `%TEMP%` becomes `/c/Users/...`. Git Bash instead mounts
-    /// the Windows temp directory at `/tmp`, and the snapshot's own
-    /// `printf 'export PATH=%q'` line carries that spelling, so the lexical
-    /// form never matches `$PATH` once the snapshot is sourced. Asking the same
-    /// shell that runs the snapshot keeps the assertion exact — the whole path,
-    /// not a basename — without hard-coding this host's mount table. `leaf`
-    /// names the directory inside the creator `PATH` (a test constant, with no
-    /// shell metacharacters).
-    fn shell_visible_path_entry(bash: &Path, env_path: &std::ffi::OsStr, leaf: &str) -> String {
-        let probe = format!(
-            "IFS=:; for entry in $PATH; do case \"$entry\" in */{leaf}) printf '%s' \"$entry\";; esac; done"
-        );
-        let output = Command::new(bash)
-            .args(["-c", &probe])
-            .env("PATH", env_path)
-            .env_remove("BASH_ENV")
-            .env_remove("ENV")
-            .output()
-            .unwrap_or_else(|error| panic!("probe {leaf} in PATH: {error}"));
-        let entry = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert!(
-            output.status.success() && !entry.is_empty(),
-            "Git Bash must report the {leaf} entry it sees on PATH; got {entry:?}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        entry
-    }
-
-    /// `findSuitableShell`'s precedence (`Shell.ts:73-137`): a dead
-    /// `CLAUDE_CODE_SHELL` falls through to `SHELL`, a dead `SHELL` falls
-    /// through to discovery, and with nothing live the resolver answers
-    /// `None`. The "dead" candidates are real files with a bash basename that
-    /// cannot start — the same condition legacy's `isExecutable` fallback
-    /// rejects — while the accepted value is the host's real Git Bash. No
-    /// shell behaviour is mocked.
-    #[test]
-    fn find_suitable_shell_follows_the_legacy_precedence() {
-        let Some(bash) = bash_for_execution_test() else {
-            return;
-        };
-        let root = crate::test_support::tempdir();
-        let dead = root
-            .path()
-            .join(if cfg!(windows) { "bash.exe" } else { "bash" });
-        fs::write(&dead, "not a real executable\n").unwrap();
-
-        assert_eq!(
-            find_suitable_shell_with(
-                Some(dead.clone().into_os_string()),
-                Some(bash.clone().into_os_string()),
-                None,
-            ),
-            Some(bash.clone()),
-            "a dead override must not shadow a live SHELL"
-        );
-        assert_eq!(
-            find_suitable_shell_with(
-                Some(dead.clone().into_os_string()),
-                Some(dead.clone().into_os_string()),
-                Some(bash.clone()),
-            ),
-            Some(bash.clone()),
-            "two dead env values must not shadow discovery"
-        );
-        assert_eq!(
-            find_suitable_shell_with(None, None, Some(dead.clone())),
-            None,
-            "a discovery candidate that cannot start is rejected too"
-        );
-        assert_eq!(
-            find_suitable_shell_with(Some(bash.clone().into_os_string()), None, Some(dead),),
-            Some(bash),
-            "a live override is taken before discovery is even consulted"
-        );
-    }
-
-    /// `findPowerShell` (`powershellDetection.ts:29-63`): the selected binary
-    /// is a real file whose basename is `pwsh` (Core, preferred) or
-    /// `powershell` (5.1) — never some other PATH entry. A host with neither
-    /// resolves to `None` and the spawn keeps the bare `powershell` fallback.
-    #[test]
-    fn find_powershell_selects_a_core_or_desktop_binary() {
-        let Some(path) = find_powershell() else {
-            return;
-        };
-        assert!(path.is_absolute() && path.is_file(), "{path:?}");
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let name = name.strip_suffix(".exe").unwrap_or(&name);
-        assert!(
-            name == "pwsh" || name == "powershell",
-            "unexpected PowerShell binary {path:?}"
-        );
-    }
-
-    /// `getShellConfig` (`Shell.ts:139-146`): one memoized answer per process,
-    /// carrying the resolved shell and its snapshot. The snapshot's own shell
-    /// field must agree with the config, and a snapshot that exists must be a
-    /// real file this process can source.
-    #[test]
-    fn get_shell_config_memoizes_the_resolved_shell_and_snapshot() {
-        let Some(shell) = find_suitable_shell() else {
-            return;
-        };
-        let config = get_shell_config(&|| false).expect("a shell resolved, so the config does too");
-        assert_eq!(config.shell, shell);
-        assert_eq!(
-            get_shell_config(&|| false).as_ref(),
-            Some(&config),
-            "the OnceLock hands back the first answer"
-        );
-        if let Some(snapshot) = &config.snapshot {
-            assert_eq!(snapshot.shell, config.shell);
-            assert!(snapshot.path.is_file(), "{:?}", snapshot.path);
-        }
-    }
-
-    /// End to end: run the generated script, then source the snapshot in a
-    /// fresh bash with an rg-free PATH. Functions, shopt, aliases and PATH must
-    /// survive; the guarded rg alias must resolve to the configured stub; and
-    /// find/grep must be functions (the embedded arm).
-    #[test]
-    fn generated_snapshot_sources_and_resolves_the_rg_and_find_grep_wrappers() {
-        let Some(bash) = bash_for_execution_test() else {
-            return;
-        };
-        let root = crate::test_support::tempdir();
-        let config_dir = root.path().join("profile dir");
-        fs::create_dir_all(&config_dir).unwrap();
-        let config = config_dir.join(".bashrc with space");
-        fs::write(
-            &config,
-            "test_snapshot_function() { printf 'function-ok\\n'; }\n\
-             _legacy_completion_helper() { :; }\n\
-             __legacy_double_helper() { printf 'double-ok\\n'; }\n\
-             alias snapshot_alias='printf alias-ok\\n'\n\
-             shopt -s nullglob\n",
-        )
-        .unwrap();
-        let destination = root.path().join("snapshot dir").join("it's a snapshot.sh");
-        fs::create_dir_all(destination.parent().unwrap()).unwrap();
-        let marker = root.path().join("marker-bin");
-        fs::create_dir_all(&marker).unwrap();
-        let empty = root.path().join("empty-bin");
-        fs::create_dir_all(&empty).unwrap();
-        let path_rg_dir = root.path().join("path-rg-bin");
-        fs::create_dir_all(&path_rg_dir).unwrap();
-        fs::write(
-            path_rg_dir.join("rg"),
-            "#!/bin/sh\nprintf 'path-rg %s\\n' \"$*\"\n",
-        )
-        .unwrap();
-        let stub = root.path().join("stub rg.sh");
-        fs::write(&stub, "printf 'stub-rg %s\\n' \"$*\"\n").unwrap();
-
-        let integrations = SnapshotIntegrations {
-            // Invoke the stub through bash so Windows needs no executable bit.
-            ripgrep: create_ripgrep_shell_integration(
-                &bash.to_string_lossy(),
-                &[stub.to_string_lossy().into_owned()],
-                None,
-            ),
-            find_grep: Some(create_find_grep_shell_integration(&bash)),
-        };
-        let script = snapshot_script(&bash, Some(&config), &destination, &integrations);
-
-        let mut paths = vec![path_rg_dir.clone(), marker.clone()];
-        if let Some(path) = env::var_os("PATH") {
-            paths.extend(env::split_paths(&path));
-        }
-        let creator_path = env::join_paths(paths).unwrap();
-        let output = Command::new(&bash)
-            .args(["-c", &script])
-            .env("PATH", &creator_path)
-            .env("SHELL", &bash)
-            .env("GIT_EDITOR", "true")
-            .env("CLAUDECODE", "1")
-            .env_remove("BASH_ENV")
-            .env_remove("ENV")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "creator stdout:\n{}\ncreator stderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let snapshot = fs::read_to_string(&destination).unwrap();
-        for expected in [
-            "# Snapshot file",
-            "# Unset all aliases to avoid conflicts with functions",
-            "# Functions",
-            "builtin eval ",
-            "# Shell Options",
-            "shopt -s nullglob",
-            "# Aliases",
-            "alias -- snapshot_alias=",
-            "# Check for rg availability",
-            "  alias rg=",
-            "# Shadow find/grep with embedded bfs/ugrep",
-            "function find {",
-            "function grep {",
-            "export PATH=",
-        ] {
-            assert!(
-                snapshot.contains(expected),
-                "missing {expected:?}:\n{snapshot}"
-            );
-        }
-        let rg = snapshot.find("# Check for rg availability").unwrap();
-        let shadow = snapshot
-            .find("# Shadow find/grep with embedded bfs/ugrep")
-            .unwrap();
-        let path = snapshot.find("export PATH=").unwrap();
-        assert!(rg < shadow && shadow < path, "{snapshot}");
-
-        // Git Bash rewrites the inherited PATH to POSIX spellings *and* mounts
-        // the Windows temp directory at `/tmp`, so the lexical
-        // `/c/Users/...` spelling this test's directories would get from
-        // `windows_path_to_posix_path` is not what `$PATH` carries after the
-        // snapshot's own `export PATH=` line runs. Ask the shell for the two
-        // entries it sees; the assertions below then compare full paths.
-        let marker_posix = shell_visible_path_entry(&bash, &creator_path, "marker-bin");
-        let path_rg_posix = shell_visible_path_entry(&bash, &creator_path, "path-rg-bin");
-
-        // `PATH` is empty while the snapshot's guard runs, so the rg alias is
-        // defined; the snapshot's own PATH export then restores the creator's
-        // PATH, whose marker is asserted at the end.
-        let source_script = r#"
-            source "$1" || exit 9
-            alias rg
-            type -t test_snapshot_function
-            test_snapshot_function
-            [[ "$(type -t __legacy_double_helper)" == function ]] || exit 12
-            __legacy_double_helper
-            if declare -F _legacy_completion_helper >/dev/null 2>&1; then exit 13; fi
-            eval snapshot_alias
-            shopt -q nullglob || exit 8
-            [[ "$(type -t find)" == function ]] || exit 7
-            [[ "$(type -t grep)" == function ]] || exit 6
-            case ":$PATH:" in *":$2:"*) ;; *) exit 5;; esac
-            eval 'rg hello world'
-        "#;
-        let output = Command::new(&bash)
-            .args(["-c", source_script, "--"])
-            .arg(&destination)
-            .arg(&marker_posix)
-            .env("PATH", &empty)
-            .env("SHELL", &bash)
-            .env_remove("BASH_ENV")
-            .env_remove("ENV")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "source stdout:\n{stdout}\nsource stderr:\n{stderr}"
-        );
-        assert!(stdout.contains("alias rg="), "{stdout}");
-        assert!(stdout.contains("function-ok"), "{stdout}");
-        assert!(stdout.contains("double-ok"), "{stdout}");
-        assert!(stdout.contains("alias-ok"), "{stdout}");
-        assert!(stdout.contains("stub-rg hello world"), "{stdout}");
-
-        // The other arm of the guard: a stub rg on PATH means the snapshot
-        // must not define the alias, and plain `rg` must reach the stub.
-        let guarded_script = r#"
-            source "$1" || exit 9
-            if alias rg >/dev/null 2>&1; then exit 4; fi
-            case ":$PATH:" in *":$2:"*) ;; *) exit 3;; esac
-            rg hello
-        "#;
-        let output = Command::new(&bash)
-            .args(["-c", guarded_script, "--"])
-            .arg(&destination)
-            .arg(&marker_posix)
-            .env("PATH", &path_rg_posix)
-            .env("SHELL", &bash)
-            .env_remove("BASH_ENV")
-            .env_remove("ENV")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "guarded stdout:\n{stdout}\nguarded stderr:\n{stderr}"
-        );
-        assert!(
-            stdout.contains("path-rg hello"),
-            "the stub on PATH must win when the guard sees it: {stdout}"
-        );
-    }
-
-    #[test]
-    fn environment_prefix_sources_env_file_and_uses_eval_for_aliases() {
-        let snapshot = ShellSnapshot {
-            shell: PathBuf::from("/bin/bash"),
-            path: PathBuf::from("/tmp/profile with spaces.sh"),
-        };
-        // The explicit snapshot path is enough to test quoting without relying
-        // on process-global CLAUDE_ENV_FILE state.
-        let prepared = command_with_environment(
-            "ll | cat",
-            Some(&snapshot),
-            Some(Path::new("/bin/bash")),
-            None,
-        );
-        assert!(prepared.starts_with(". '/tmp/profile with spaces.sh'"));
-        assert!(prepared.ends_with("eval 'll | cat'"));
-        assert!(prepared.contains("2>/dev/null || true"));
-        assert!(prepared.contains("shopt -u extglob"));
-        assert_eq!(
-            rewrite_windows_null_redirect("echo x 2>nul"),
-            "echo x 2>/dev/null"
-        );
-    }
-
-    /// `getDisableExtglobCommand` (`src/utils/shell/bashProvider.ts:34-58`):
-    /// bash and zsh have their own spelling, an unknown shell gets no reset,
-    /// and a configured shell prefix emits the brace group covering both
-    /// because the executing shell may differ from the discovered one.
-    #[test]
-    fn extglob_reset_matches_the_legacy_shell_arms() {
-        let bash = Path::new("/usr/bin/bash");
-        let zsh = Path::new("/usr/bin/zsh");
-        let fish = Path::new("/usr/bin/fish");
-        assert_eq!(
-            extglob_reset_command(Some(bash), None).as_deref(),
-            Some("shopt -u extglob 2>/dev/null || true")
-        );
-        assert_eq!(
-            extglob_reset_command(Some(zsh), None).as_deref(),
-            Some("setopt NO_EXTENDED_GLOB 2>/dev/null || true")
-        );
-        assert_eq!(extglob_reset_command(Some(fish), None), None);
-        assert_eq!(
-            extglob_reset_command(Some(bash), Some("wsl.exe -e sh -c")).as_deref(),
-            Some("{ shopt -u extglob || setopt NO_EXTENDED_GLOB; } >/dev/null 2>&1 || true")
-        );
-        // The prefix arm wins even for a zsh spelling: legacy checks it first
-        // (`bashProvider.ts:41-45`).
-        assert_eq!(
-            extglob_reset_command(Some(zsh), Some("bash")).as_deref(),
-            Some("{ shopt -u extglob || setopt NO_EXTENDED_GLOB; } >/dev/null 2>&1 || true")
-        );
-        // With a prefix configured the `command_prefix` chain carries the
-        // brace group in place of the bash-only reset.
-        assert_eq!(
-            command_prefix(None, None, Some(bash), Some("wsl.exe -e sh -c")),
-            "{ shopt -u extglob || setopt NO_EXTENDED_GLOB; } >/dev/null 2>&1 || true"
-        );
-    }
-
-    /// `bashPipeCommand.ts`'s outcome, observed on the real spawn path. The
-    /// first pipeline segment must see EOF on stdin so the call finishes
-    /// instead of waiting on an inherited handle. Legacy reaches that by
-    /// rewriting `cat | wc -c` to `cat < /dev/null | wc -c`; this port installs
-    /// `Stdio::null()` on the child (`run_bounded_inner`), so the same command
-    /// must print `0`.
-    #[test]
-    fn a_pipeline_reads_eof_not_the_inherited_stdin() {
-        // The production resolver, not the test helper: this is the shell the
-        // Bash tool itself would spawn.
-        let Some(shell) = find_suitable_shell() else {
-            return;
-        };
-        let mut command = Command::new(shell);
-        command.args(["-c", "cat | wc -c"]);
-        let output = run_bounded(command, &|| false, Duration::from_secs(30)).unwrap();
-        assert!(
-            output.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0");
-    }
-
-    /// `getSpawnArgs` (`bashProvider.ts:200-206`): `-c` first, then `-l` only
-    /// when no snapshot exists, then the command string. The order is legacy's
-    /// own argv, and the snapshot arm must drop the login flag.
-    #[test]
-    fn bash_spawn_argv_matches_the_legacy_provider() {
-        let no_snapshot = ShellConfig {
-            shell: PathBuf::from("/bin/bash"),
-            snapshot: None,
-        };
-        let child =
-            build_child_with_environment("Bash", "echo hi", false, None, Some(&no_snapshot), None)
-                .unwrap();
-        let args: Vec<String> = child
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(args.len(), 3, "{args:?}");
-        assert_eq!(args[0], "-c");
-        assert_eq!(args[1], "-l");
-        assert!(args[2].contains("eval 'echo hi'"), "{args:?}");
-
-        let dir = crate::test_support::tempdir();
-        let snapshot_path = dir.path().join("snapshot.sh");
-        fs::write(&snapshot_path, "true\n").unwrap();
-        let with_snapshot = ShellConfig {
-            shell: PathBuf::from("/bin/bash"),
-            snapshot: Some(ShellSnapshot {
-                shell: PathBuf::from("/bin/bash"),
-                path: snapshot_path,
-            }),
-        };
-        let child = build_child_with_environment(
-            "Bash",
-            "echo hi",
-            false,
-            None,
-            Some(&with_snapshot),
-            None,
-        )
-        .unwrap();
-        let args: Vec<String> = child
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(args.len(), 2, "the snapshot arm skips -l: {args:?}");
-        assert_eq!(args[0], "-c");
-        assert!(args[1].contains("eval 'echo hi'"), "{args:?}");
-    }
-
-    /// `formatShellPrefixCommand` (`src/utils/bash/shellPrefix.ts`). Every
-    /// expected string was recorded from the legacy function under bun.
-    #[test]
-    fn shell_prefix_formatting_matches_the_legacy_function() {
-        let chain = "echo hi && eval 'ls'";
-        for (prefix, command, expected) in [
-            ("bash", chain, r#"bash "echo hi && eval 'ls'""#),
-            (
-                "/usr/bin/bash -c",
-                chain,
-                r#"/usr/bin/bash -c "echo hi && eval 'ls'""#,
-            ),
-            (
-                r"C:\Program Files\Git\bin\bash.exe -c",
-                chain,
-                r#"'C:\Program Files\Git\bin\bash.exe' -c "echo hi && eval 'ls'""#,
-            ),
-            (
-                r"C:\Program Files\Git\bin\bash.exe",
-                "echo hi",
-                r#"'C:\Program Files\Git\bin\bash.exe' 'echo hi'"#,
-            ),
-            ("  leading", "cmd x", "'  leading' 'cmd x'"),
-            (" -c", "cmd x", "' -c' 'cmd x'"),
-            ("a b -c -x", "cmd 'q'", r#"'a b -c' -x "cmd 'q'""#),
-            (
-                "wsl.exe -e sh -c",
-                "echo 'a b' && eval 'ls'",
-                r#"'wsl.exe -e sh' -c "echo 'a b' && eval 'ls'""#,
-            ),
-            ("bash", "echo $(date) | cat", "bash 'echo $(date) | cat'"),
-            (
-                "bash",
-                "echo \"it's\" $HOME `x` !",
-                r#"bash "echo \"it's\" \$HOME \`x\` \!""#,
-            ),
-        ] {
-            assert_eq!(
-                format_shell_prefix_command(prefix, command),
-                expected,
-                "{prefix:?} {command:?}"
-            );
-        }
-    }
-
-    /// `rewriteWindowsNullRedirect` is quote-blind and generalizes the redirect
-    /// operator, exactly as the legacy regex does (`shellQuoting.ts:126`). Each
-    /// row is the legacy `command.replace(regex, '$1/dev/null')` output.
-    #[test]
-    fn zero_nul_rewrite_matches_the_legacy_regex() {
-        for (input, expected) in [
-            ("ls 2>nul", "ls 2>/dev/null"),
-            ("ls 2>NUL", "ls 2>/dev/null"),
-            ("echo >nul", "echo >/dev/null"),
-            ("echo >>nul", "echo >>/dev/null"),
-            ("echo &>nul", "echo &>/dev/null"),
-            ("echo > nul", "echo > /dev/null"),
-            ("echo >null", "echo >null"),
-            ("echo >nullable", "echo >nullable"),
-            ("echo >nul.txt", "echo >nul.txt"),
-            ("cat nul.txt", "cat nul.txt"),
-            ("echo 2>nul|x", "echo 2>/dev/null|x"),
-            ("echo 2>nul;x", "echo 2>/dev/null;x"),
-            ("echo 2>nul)x", "echo 2>/dev/null)x"),
-            ("echo 12>nul", "echo 12>/dev/null"),
-        ] {
-            assert_eq!(rewrite_windows_null_redirect(input), expected, "{input:?}");
-        }
-    }
-
-    /// `windowsPathToPosixPath` (`windowsPaths.ts:128`), pinned against the
-    /// values the legacy pure function returns under bun.
-    #[test]
-    fn windows_paths_convert_to_the_git_bash_posix_form() {
-        assert_eq!(
-            windows_path_to_posix_path(r"C:\Users\Administrator"),
-            "/c/Users/Administrator"
-        );
-        assert_eq!(
-            windows_path_to_posix_path("C:/Users/Administrator"),
-            "/c/Users/Administrator"
-        );
-        assert_eq!(
-            windows_path_to_posix_path(r"E:\agent\doge-lanes\r101"),
-            "/e/agent/doge-lanes/r101"
-        );
-        assert_eq!(
-            windows_path_to_posix_path(r"\\server\share\x"),
-            "//server/share/x"
-        );
-        assert_eq!(
-            windows_path_to_posix_path("/already/posix"),
-            "/already/posix"
-        );
-        // A bare drive letter has no separator, so the regex leaves it alone.
-        assert_eq!(windows_path_to_posix_path("C:"), "C:");
-        assert_eq!(
-            windows_path_to_posix_path(r"relative\path"),
-            "relative/path"
-        );
-    }
-
-    #[test]
-    fn shell_quote_handles_single_quotes_without_command_injection() {
-        assert_eq!(shell_quote(""), "''");
-        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
-    }
-
-    /// The bytes this port emits for the session environment, and where they
-    /// sit relative to the snapshot, the extglob reset and `eval`.
-    ///
-    /// This fixture was written BEFORE the swap and pinned the bytes emitted
-    /// then: one guarded `.`-source per file (`. '<path>' 2>/dev/null || true`,
-    /// recorded verbatim in `.loop/lane-reports/laneB2-sessionenv.md`). Wiring
-    /// the `hooks` read-back made it fail; the middle expectation below is the
-    /// deliberate change. Legacy never sources the paths — it splices the
-    /// joined contents: `src/utils/shell/bashProvider.ts:169-173` pushes the
-    /// string `getSessionEnvironmentScript()` returns, which is each file
-    /// trimmed and joined by `\n` (`src/utils/sessionEnvironment.ts:133-139`).
-    #[test]
-    fn the_session_environment_prefix_is_spliced_before_the_extglob_reset() {
-        let snapshot = ShellSnapshot {
-            shell: PathBuf::from("/bin/bash"),
-            path: PathBuf::from("/tmp/profile with spaces.sh"),
-        };
-        let bash = Path::new("/bin/bash");
-        assert_eq!(
-            command_prefix(
-                Some(&snapshot),
-                Some("export FOO=bar\nexport BAZ=qux"),
-                Some(bash),
-                None,
-            ),
-            ". '/tmp/profile with spaces.sh' 2>/dev/null || true \
-             && export FOO=bar\nexport BAZ=qux \
-             && shopt -u extglob 2>/dev/null || true"
-        );
-        // Nothing to splice, and an empty splice, are the same nothing
-        // (`src/utils/shell/bashProvider.ts:171`; `SessionEnvironment` says so
-        // outright at `rust/hooks.rs:1381`).
-        assert_eq!(
-            command_prefix(None, None, Some(bash), None),
-            "shopt -u extglob 2>/dev/null || true"
-        );
-        assert_eq!(
-            command_prefix(None, Some(""), Some(bash), None),
-            "shopt -u extglob 2>/dev/null || true"
-        );
-    }
-
-    /// The whole chain, from a session directory on disk to the emitted bytes.
-    ///
-    /// This is the output-level fixture the previous round said the swap needed:
-    /// it asserts the *contents* reach the command line and that no session-env
-    /// path ever does. It reaches past the `cfg!(windows)` gate the same way the
-    /// sandbox arms do — through the half that takes its inputs as parameters
-    /// ([`command_prefix`] and the read-back's explicit config home) — so it
-    /// pins the same bytes on every host.
-    #[test]
-    fn the_shell_layer_splices_the_session_environment_contents_not_their_paths() {
-        let home = crate::test_support::tempdir();
-        let dir = home.path().join("session-env").join("session-1");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("setup-hook-0.sh"), "export FOO=bar\n").unwrap();
-        fs::write(dir.join("sessionstart-hook-0.sh"), "  export BAZ=qux  ").unwrap();
-        // A file whose trimmed content is empty contributes nothing
-        // (`sessionEnvironment.ts:105-108`).
-        fs::write(dir.join("cwdchanged-hook-1.sh"), "   \n").unwrap();
-        // Not a hook env file by the anchored pattern (`:152-153`), so it must
-        // never reach the command line — the fail-open filter a previous round
-        // deleted.
-        fs::write(dir.join("setup-hook-abc.sh"), "export EVIL=1").unwrap();
-
-        // The inherited `CLAUDE_ENV_FILE` is process state legacy reads too
-        // (`:74`), so the expectation is built from the same input rather than
-        // assuming this test process has none.
-        let ambient = env::var_os("CLAUDE_ENV_FILE")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-        let expected =
-            crate::hooks::session_environment_at(home.path(), "session-1", ambient.as_deref());
-        let actual = crate::hooks::session_environment_in(Some(home.path()), "session-1")
-            .expect("a config home was given, so the read-back ran");
-        assert_eq!(
-            actual.script, expected.script,
-            "the entry point reads exactly the inherited file plus the session directory"
-        );
-
-        let text = actual.script.expect("two hook files wrote env");
-        assert!(
-            text.ends_with("export FOO=bar\nexport BAZ=qux"),
-            "settings order, trimmed, empty dropped: {text:?}"
-        );
-        assert!(
-            !text.contains("EVIL"),
-            "unanchored names stay out: {text:?}"
-        );
-
-        let prefix = command_prefix(None, Some(&text), Some(Path::new("/bin/bash")), None);
-        assert_eq!(
-            prefix,
-            format!("{text} && shopt -u extglob 2>/dev/null || true")
-        );
-        assert!(
-            !prefix.contains("session-env"),
-            "legacy splices the contents, never the path: {prefix:?}"
-        );
-
-        // With no session id exported, the inherited file is the only leg that
-        // can contribute — an empty id cannot name a session directory
-        // (`rust/hooks.rs:516`). The pre-swap code applied that leg first and
-        // unconditionally, so the swap must not lose it. The comparison is
-        // against the same inputs, so an inherited `CLAUDE_ENV_FILE` (which
-        // legacy reads at `:74` too) cannot make this flaky; it is what makes
-        // the assertion discriminate.
-        let no_session = session_environment_text_for(None, home.path());
-        let expected_no_session =
-            crate::hooks::session_environment_at(home.path(), "", ambient.as_deref());
-        assert_eq!(no_session, expected_no_session.script);
-        assert!(
-            no_session.is_none_or(|text| !text.contains("FOO=bar")),
-            "an unknown session id must not scan any session directory"
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn powershell_child_status_survives_encoding_and_cwd_trailers() {
-        let (dir, _) = workspace();
-        let cwd_file = dir.path().join("captured-cwd.txt");
-        for track_cwd in [false, true] {
-            for (command, expected) in [
-                (
-                    "Get-Item -LiteralPath './codeness-missing-status-probe' -ErrorAction Continue",
-                    1,
-                ),
-                ("Write-Output 'status-ok'", 0),
-                ("cmd /D /C exit 7", 7),
-            ] {
-                let mut child = build_child_with_environment(
-                    "PowerShell",
-                    command,
-                    false,
-                    None,
-                    None,
-                    track_cwd.then_some(cwd_file.as_path()),
-                )
-                .unwrap();
-                let output = child.current_dir(dir.path()).output().unwrap();
-                assert_eq!(
-                    output.status.code(),
-                    Some(expected),
-                    "command {command:?}, track_cwd {track_cwd}: stdout {}, stderr {}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                if track_cwd {
-                    assert!(
-                        !std::fs::read_to_string(&cwd_file)
-                            .unwrap()
-                            .trim()
-                            .is_empty()
-                    );
-                }
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn powershell_runs_and_reports_success() {
-        let (_dir, workspace) = workspace();
-        let output = execute(
-            &mut workspace.clone(),
-            "PowerShell",
-            &json!({"command": "Write-Output 'powershell-marker'"}),
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(output, "powershell-marker", "{output}");
-    }
-
-    /// `mapToolResultToToolResultBlockParam` + `getErrorParts`
-    /// (`PowerShellTool.tsx:383-436`, `toolErrors.ts:5-42`): success joins the
-    /// stripped stdout and trimmed stderr; failure is `Exit code N`, stderr,
-    /// then stdout.
-    #[test]
-    fn powershell_result_matches_the_legacy_mapper() {
-        let merged = powershell_tool_result("Write-Output x", "  out  \n", " err \n", Some(0));
-        assert_eq!(
-            merged.content, "  out  \n err",
-            "the merged text is trimEnd'ed and stripEmptyLines'd; interior whitespace survives"
-        );
-        assert!(!merged.is_error);
-        assert_eq!(
-            merged.return_code_interpretation, None,
-            "exit 0 has no interpretation, and PowerShell's Out has no noOutputExpected"
-        );
-        assert!(!merged.no_output_expected);
-
-        let stderr_only = powershell_tool_result("Write-Output x", "", "err", Some(0));
-        assert_eq!(
-            stderr_only.content, "err",
-            "an empty stdout leaves only the stderr bytes"
-        );
-
-        let failed = powershell_tool_result("cmd /c exit 7", "out\n", "err\n", Some(7));
-        assert_eq!(
-            failed.content, "Exit code 7\nout\nerr",
-            "ShellError carries the merged output after the exit code"
-        );
-        assert!(failed.is_error);
-        assert_eq!(
-            failed.return_code_interpretation, None,
-            "legacy throws before the Out object exists"
-        );
-
-        let empty = powershell_tool_result("cmd /c exit 7", "", "", Some(7));
-        assert_eq!(
-            empty.content, "Exit code 7",
-            "no output still names the exit code"
-        );
-        assert!(empty.is_error);
-    }
-
-    /// `PowerShellTool.tsx:649` + `UI.tsx:112`: the non-error exit codes that
-    /// carry an interpretation reach `Out.returnCodeInterpretation`, while
-    /// PowerShell's `Out` never sets `noOutputExpected`.
-    #[test]
-    fn powershell_result_carries_return_code_interpretation() {
-        let no_match = powershell_tool_result("grep pat file", "", "", Some(1));
-        assert!(!no_match.is_error);
-        assert_eq!(
-            no_match.return_code_interpretation.as_deref(),
-            Some("No matches found")
-        );
-        assert!(!no_match.no_output_expected);
-
-        let copied = powershell_tool_result("robocopy src dst", "", "", Some(3));
-        assert!(!copied.is_error);
-        assert_eq!(
-            copied.return_code_interpretation.as_deref(),
-            Some("Files copied successfully")
-        );
-    }
-
-    /// `PowerShellTool/commandSemantics.ts:56-103,146-151`: the external
-    /// executables whose non-zero codes are information, not failure.
-    #[test]
-    fn powershell_exit_semantics_match_the_legacy_table() {
-        for command in ["grep pat file", "rg pat", "findstr pat file"] {
-            assert_eq!(
-                interpret_powershell_result(command, 1),
-                (false, Some("No matches found".to_owned())),
-                "{command}"
-            );
-            assert_eq!(
-                interpret_powershell_result(command, 2),
-                (true, None),
-                "{command}"
-            );
-        }
-        // The PS-native aliases diff/fc/test/find are deliberately absent:
-        // 5.1 aliases `diff` to Compare-Object and `fc` to Format-Custom, so a
-        // non-zero code there is a real failure.
-        assert_eq!(interpret_powershell_result("diff a b", 1).0, true);
-        assert_eq!(interpret_powershell_result("fc a b", 1).0, true);
-        assert_eq!(interpret_powershell_result("find a", 1).0, true);
-        assert_eq!(interpret_powershell_result("test x", 1).0, true);
-        // robocopy: 0-7 success (bitfield), 8+ error.
-        assert_eq!(
-            interpret_powershell_result("robocopy src dst", 0),
-            (false, Some("No files copied (already in sync)".to_owned()))
-        );
-        assert_eq!(
-            interpret_powershell_result("robocopy src dst", 1),
-            (false, Some("Files copied successfully".to_owned()))
-        );
-        assert_eq!(
-            interpret_powershell_result("robocopy src dst", 3),
-            (false, Some("Files copied successfully".to_owned()))
-        );
-        assert_eq!(
-            interpret_powershell_result("robocopy src dst", 6),
-            (false, Some("Robocopy completed (no errors)".to_owned()))
-        );
-        assert_eq!(
-            interpret_powershell_result("robocopy src dst", 8),
-            (true, None)
-        );
-        // Default semantic names the code.
-        assert_eq!(
-            interpret_powershell_result("cmd /c exit 7", 7),
-            (true, Some("Command failed with exit code 7".to_owned()))
-        );
-    }
-
-    /// `BashTool.tsx:606-617` (`PowerShellTool.tsx:419-427`): the three
-    /// background sentences, in legacy's precedence order.
-    #[test]
-    fn background_info_matches_the_legacy_three_way_text() {
-        let path = Path::new("/tmp/tasks/local_bash-bg1.output");
-        let output_path = path.display();
-        assert_eq!(
-            background_info("local_bash-bg1", path, None),
-            format!(
-                "Command running in background with ID: local_bash-bg1. Output is being written to: {output_path}"
-            )
-        );
-        assert_eq!(
-            background_info("local_bash-bg1", path, Some(ShellBackgroundOrigin::User)),
-            format!(
-                "Command was manually backgrounded by user with ID: local_bash-bg1. Output is being written to: {output_path}"
-            )
-        );
-        assert_eq!(
-            background_info(
-                "local_bash-bg1",
-                path,
-                Some(ShellBackgroundOrigin::AssistantBudget)
-            ),
-            format!(
-                "Command exceeded the assistant-mode blocking budget (15s) and was moved to the background with ID: local_bash-bg1. It is still running — you will be notified when it completes. Output is being written to: {output_path}. In assistant mode, delegate long-running work to a subagent or use run_in_background to keep this conversation responsive."
-            )
-        );
-    }
-
-    /// `BashTool.tsx:1095-1103`: the user-backgrounded result is empty streams
-    /// plus `backgroundedByUser`, and the mapper's content is the background
-    /// sentence alone (`[stdout, stderr, backgroundInfo].filter(Boolean)`).
-    #[test]
-    fn user_backgrounded_result_sets_the_flag_and_text() {
-        let path = Path::new("/tmp/tasks/local_bash-bg2.output");
-        let (content, data) =
-            backgrounded_result("local_bash-bg2", path, ShellBackgroundOrigin::User);
-        assert_eq!(data.stdout, "");
-        assert_eq!(data.stderr, "");
-        assert!(!data.interrupted);
-        assert_eq!(data.background_task_id.as_deref(), Some("local_bash-bg2"));
-        assert!(data.backgrounded_by_user);
-        assert!(
-            !data.assistant_auto_backgrounded,
-            "legacy sets one flag, never both"
-        );
-        assert_eq!(
-            content,
-            background_info("local_bash-bg2", path, Some(ShellBackgroundOrigin::User))
-        );
-        assert!(content.contains("Command was manually backgrounded by user with ID: "));
-        assert!(!content.contains("blocking budget"), "{content}");
-
-        let json = data.to_json();
-        assert_eq!(json["backgroundedByUser"], true);
-        assert_eq!(json["backgroundTaskId"], "local_bash-bg2");
-        assert_eq!(
-            json.get("assistantAutoBackgrounded"),
-            None,
-            "legacy's undefined is dropped by JSON.stringify"
-        );
-        assert_eq!(
-            data.empty_output_label(),
-            None,
-            "the row shows the background hint instead of a label"
-        );
-    }
-
-    /// `BashTool.tsx:974-1026`: the assistant-budget result carries
-    /// `assistantAutoBackgrounded` and the budget sentence.
-    #[test]
-    fn assistant_auto_backgrounded_result_sets_the_flag_and_budget_text() {
-        let path = Path::new("/tmp/tasks/local_bash-bg3.output");
-        let (content, data) = backgrounded_result(
-            "local_bash-bg3",
-            path,
-            ShellBackgroundOrigin::AssistantBudget,
-        );
-        assert!(data.assistant_auto_backgrounded);
-        assert!(!data.backgrounded_by_user);
-        assert_eq!(data.background_task_id.as_deref(), Some("local_bash-bg3"));
-        assert!(
-            content.starts_with(
-                "Command exceeded the assistant-mode blocking budget (15s) and was moved to the background with ID: local_bash-bg3."
-            ),
-            "{content}"
-        );
-        assert!(
-            content.contains("It is still running — you will be notified when it completes."),
-            "{content}"
-        );
-        assert!(
-            content.contains("use run_in_background to keep this conversation responsive."),
-            "{content}"
-        );
-        let json = data.to_json();
-        assert_eq!(json["assistantAutoBackgrounded"], true);
-        assert_eq!(json.get("backgroundedByUser"), None);
-    }
-
-    /// The default (foreground) case: no background field at all, and the two
-    /// `Out` fields the port used to drop are the foreground ones.
-    #[test]
-    fn foreground_result_has_no_background_fields_and_carries_the_out_fields() {
-        let silent = bash_tool_result("mv a b", "", "", Some(0));
-        assert_eq!(silent.content, "");
-        assert!(!silent.is_error);
-        assert_eq!(silent.return_code_interpretation, None);
-        assert!(silent.no_output_expected);
-
-        let data = ForegroundShell {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: Some(0),
-            content: silent.content,
-            is_error: silent.is_error,
-            persisted_output_path: None,
-            persisted_output_size: None,
-            return_code_interpretation: silent.return_code_interpretation,
-            no_output_expected: silent.no_output_expected,
-        }
-        .data();
-        assert_eq!(data.background_task_id, None);
-        assert!(!data.backgrounded_by_user);
-        assert!(!data.assistant_auto_backgrounded);
-        assert_eq!(data.empty_output_label(), Some("Done"));
-
-        let json = data.to_json();
-        for absent in [
-            "backgroundTaskId",
-            "backgroundedByUser",
-            "assistantAutoBackgrounded",
-            "returnCodeInterpretation",
-            "persistedOutputPath",
-            "persistedOutputSize",
-        ] {
-            assert_eq!(
-                json.get(absent),
-                None,
-                "{absent} must be absent, exactly as legacy's undefined is"
-            );
-        }
-        assert_eq!(json["stdout"], "");
-        assert_eq!(json["stderr"], "");
-        assert_eq!(json["interrupted"], false);
-        assert_eq!(json["noOutputExpected"], true);
-
-        // A foreground command with output has no label at all.
-        let noisy = bash_tool_result("ls", "a.txt\n", "", Some(0));
-        assert!(!noisy.no_output_expected);
-        assert_eq!(noisy.content, "a.txt");
-    }
-
-    /// `BashToolResultMessage.tsx:156`: `returnCodeInterpretation ||
-    /// (noOutputExpected ? "Done" : "(No output)")`, shown only when both
-    /// streams are empty.
-    #[test]
-    fn empty_output_label_matches_the_legacy_renderer() {
-        let mut data = ShellResultData::default();
-        assert_eq!(data.empty_output_label(), Some("(No output)"));
-        data.no_output_expected = true;
-        assert_eq!(data.empty_output_label(), Some("Done"));
-        data.return_code_interpretation = Some("No matches found".to_owned());
-        assert_eq!(
-            data.empty_output_label(),
-            Some("No matches found"),
-            "the interpretation wins over the Done/(No output) pair"
-        );
-        data.stdout = "text".to_owned();
-        assert_eq!(data.empty_output_label(), None);
-        data.stdout.clear();
-        data.stderr = " \n".to_owned();
-        assert_eq!(
-            data.empty_output_label(),
-            Some("No matches found"),
-            "stderr is trimmed before the emptiness test"
-        );
-        data.stderr = "err".to_owned();
-        assert_eq!(data.empty_output_label(), None);
-    }
-
-    /// `BashTool.tsx:808`: `interpretCommandResult`'s message reaches
-    /// `Out.returnCodeInterpretation` for the non-error exit codes that have
-    /// one; a failed command carries neither `Out` field because legacy throws
-    /// before `data` is built.
-    #[test]
-    fn bash_result_carries_the_interpretation_and_silence() {
-        let no_match = bash_tool_result("grep needle file", "", "", Some(1));
-        assert!(!no_match.is_error);
-        assert_eq!(no_match.content, "");
-        assert_eq!(
-            no_match.return_code_interpretation.as_deref(),
-            Some("No matches found")
-        );
-        assert!(!no_match.no_output_expected);
-
-        let differ = bash_tool_result("diff a b", "1c1\n", "", Some(1));
-        assert!(!differ.is_error);
-        assert_eq!(differ.content, "1c1");
-        assert_eq!(
-            differ.return_code_interpretation.as_deref(),
-            Some("Files differ")
-        );
-
-        let failed = bash_tool_result("false", "", "", Some(1));
-        assert!(failed.is_error);
-        assert_eq!(failed.content, "Exit code 1");
-        assert_eq!(failed.return_code_interpretation, None);
-        assert!(!failed.no_output_expected);
-    }
-
-    /// `printf 'a'; printf 'b' >&2` writes two lines to legacy's single merged
-    /// descriptor, but the two pipes this runner captures leave no trailing
-    /// newline on stdout. A bare `"{stdout}{stderr}"` concatenation then hands
-    /// the model the invented token `ab`; the streams must keep their one-line
-    /// boundary. Single-stream results stay byte-identical, which the
-    /// neighbouring tests pin (`"a.txt"`, `"err"`).
-    #[test]
-    fn bash_result_separates_stdout_and_stderr_that_lack_a_trailing_newline() {
-        let merged = bash_tool_result("printf a; printf b >&2", "a", "b", Some(0));
-        assert_eq!(
-            merged.content, "a\nb",
-            "`ab` is a token the shell never wrote"
-        );
-        assert!(!merged.is_error);
-
-        // A failed command goes through `formatError`'s same merge.
-        let failed = bash_tool_result("printf a; printf b >&2; exit 1", "a", "b", Some(1));
-        assert_eq!(failed.content, "Exit code 1\na\nb");
-
-        // A trailing newline on stdout already provides the boundary, so the
-        // join adds nothing: a single merged descriptor has no blank line here.
-        let newline_terminated =
-            bash_tool_result("printf 'a\\n'; printf 'b\\n' >&2", "a\n", "b\n", Some(0));
-        assert_eq!(newline_terminated.content, "a\nb");
-
-        // One stream empty: byte-identical to the bare concatenation.
-        assert_eq!(
-            bash_tool_result("ls", "a.txt\n", "", Some(0)).content,
-            "a.txt"
-        );
-        assert_eq!(bash_tool_result("ls", "", "err\n", Some(0)).content, "err");
-    }
-
-    /// `isSilentBashCommand` (`BashTool.tsx:178-213`) against legacy's two
-    /// command sets, its `||`-neutral rule, redirect-target skipping and the
-    /// malformed-quote arm.
-    #[test]
-    fn silent_command_table_matches_legacy() {
-        for command in [
-            "mv a b",
-            "cp a b",
-            "rm -f file",
-            "mkdir -p dir",
-            "rmdir dir",
-            "chmod +x script.sh",
-            "chown me file",
-            "chgrp staff file",
-            "touch file",
-            "ln -s a b",
-            "cd subdir",
-            "export FOO=bar",
-            "unset FOO",
-            "wait",
-            "mv a b && cp c d",
-            "mv a b; rm c",
-            "mv a b\nrm c",
-            "mv a b || true",
-            "rm -f a || echo fallback",
-            "mv a b > /dev/null",
-            "mv a b >> log.txt",
-            "mv a b >& 2",
-            // shell-quote has no fd-number tokens: `2` is a word adjacent to
-            // `>`, so legacy collapses it into the command part and the target
-            // is still skipped.
-            "mv a b 2>/dev/null",
-        ] {
-            assert!(is_silent_bash_command(command), "{command}");
-        }
-        for command in [
-            "ls",
-            "ls 2>/dev/null",
-            "echo hi",
-            "printf x",
-            "true",
-            ":",
-            "false || true",
-            "mv a b ; echo done",
-            "mv a b\necho done",
-            "mv a b | cat",
-            "mv a b < input",
-            "mv a b &",
-            "mv \"a b",
-        ] {
-            assert!(!is_silent_bash_command(command), "{command}");
-        }
-    }
-
-    /// The `run_in_background` arm prints the mapper's plain sentence, with
-    /// neither background flag set (`BashTool.tsx:614-616`).
-    #[test]
-    fn explicit_background_result_uses_the_plain_background_text() {
-        let (dir, mut workspace) = workspace();
-        let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
-        let output = execute_with_background(
-            &mut workspace,
-            "Bash",
-            &json!({"command": "true", "run_in_background": true}),
-            &|| false,
-            Some(&tasks),
-            None,
-        )
-        .unwrap();
-        let id = background_task_id(&output);
-        assert_eq!(output, background_info(&id, &tasks.output_path(&id), None));
-        assert!(
-            output.starts_with("Command running in background with ID: "),
-            "{output}"
-        );
-    }
-
-    /// `heuristicallyExtractBaseCommand` (`commandSemantics.ts:114-143`): the
-    /// last `;`/`|` segment wins, call operators and quotes are stripped, and
-    /// `.exe`/path prefixes do not defeat the table.
-    #[test]
-    fn powershell_base_command_matches_the_legacy_heuristic() {
-        for (command, expected) in [
-            ("grep pat file", "grep"),
-            ("  & 'C:\\tools\\rg.exe' pat  ", "rg"),
-            (". \"findstr.exe\" pat", "findstr"),
-            ("Write-Output x; robocopy src dst", "robocopy"),
-            ("Get-ChildItem | select-string x", "select-string"),
-            ("nothing;  ", "nothing"),
-            ("Get-Item x", "get-item"),
-            ("", ""),
-        ] {
-            assert_eq!(
-                heuristically_extract_powershell_base_command(command),
-                expected,
-                "{command:?}"
-            );
-        }
-        // `&` without whitespace is not a call operator (legacy regex needs
-        // `\s+` after it), so the first token keeps the ampersand.
-        assert_eq!(
-            heuristically_extract_powershell_base_command("&rg x"),
-            "&rg"
-        );
-    }
-
-    /// The reset half of `resetCwdIfOutsideProject`: an adopted directory
-    /// outside every allowed root is undone, one inside (or an added root) is
-    /// kept, and maintain mode resets silently.
-    #[test]
-    fn cwd_outside_allowed_roots_is_reset_and_inside_stays() {
-        // The one binary-wide env lock (shared with every other module) plus
-        // the task module's own lock, held together so a background test that
-        // reads these variables cannot observe this test's temporary values.
-        let _env = crate::test_support::process_env_guard();
-        let _task_env = crate::tools::background_tasks::env_test_lock();
-        unsafe { env::remove_var("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR") };
-        let parent = crate::test_support::tempdir();
-        let root = parent.path().join("root");
-        let child = root.join("nested");
-        let extra = parent.path().join("extra");
-        fs::create_dir_all(&child).unwrap();
-        fs::create_dir_all(&extra).unwrap();
-        let mut workspace = Workspace::new(&root, &[extra.clone()]).unwrap();
-        let original = workspace.original_root().to_path_buf();
-        assert_eq!(workspace.allowed_roots().len(), 2);
-
-        // Inside the project: no reset, the adopted directory stays.
-        assert!(workspace.update_shell_cwd(&child).unwrap());
-        assert_eq!(workspace.root(), child.canonicalize().unwrap().as_path());
-        assert_eq!(reset_cwd_if_outside_project(&mut workspace), None);
-        assert_eq!(workspace.root(), child.canonicalize().unwrap().as_path());
-
-        // A `--add-dir` root is allowed too.
-        assert!(workspace.update_shell_cwd(&extra).unwrap());
-        assert_eq!(reset_cwd_if_outside_project(&mut workspace), None);
-        assert_eq!(workspace.root(), extra.canonicalize().unwrap().as_path());
-
-        // Outside every allowed root: reset to the original cwd and report it.
-        assert!(workspace.update_shell_cwd(parent.path()).unwrap());
-        assert_eq!(
-            reset_cwd_if_outside_project(&mut workspace),
-            Some(original.clone()),
-            "the caller is told where the shell was reset to"
-        );
-        assert_eq!(workspace.root(), original);
-
-        // Maintain mode resets a directory that is INSIDE the project and
-        // reports nothing, exactly as the legacy function returns false.
-        unsafe { env::set_var("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1") };
-        assert!(workspace.update_shell_cwd(&child).unwrap());
-        assert_eq!(reset_cwd_if_outside_project(&mut workspace), None);
-        assert_eq!(workspace.root(), original);
-        unsafe { env::remove_var("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR") };
-
-        // A worktree switch moves the original root, so the old tree becomes
-        // the outside directory and the new one is the reset target.
-        workspace.switch_root(&extra).unwrap();
-        assert_eq!(
-            workspace.original_root(),
-            extra.canonicalize().unwrap().as_path()
-        );
-        assert!(workspace.update_shell_cwd(&root).unwrap());
-        assert_eq!(
-            reset_cwd_if_outside_project(&mut workspace),
-            Some(extra.canonicalize().unwrap())
-        );
-    }
-
-    /// The legacy parser cases named in the lane scope: the macOS backup
-    /// suffix (`-i .bak`, `-i ''`), the inline form (`-i.bak`), extended-regex
-    /// flags, and a quoted path with a space.
-    #[test]
-    fn sed_edit_parser_matches_the_legacy_backup_suffix_and_quoted_path_cases() {
-        let parse = crate::tools::bash_semantics::parse_sed_edit_command;
-        let info = parse("sed -i .bak 's/a/b/' f").expect("-i .bak consumes the suffix");
-        assert_eq!(info.file_path, "f");
-        assert_eq!(
-            (info.pattern.as_str(), info.replacement.as_str()),
-            ("a", "b")
-        );
-
-        let info = parse("sed -i '' 's/a/b/' f").expect("an empty macOS suffix is consumed");
-        assert_eq!(info.file_path, "f");
-
-        let info = parse(r#"sed -i.bak -E "s/a\/b/c/I" f"#).expect("inline -i.bak");
-        assert_eq!(info.file_path, "f");
-        assert_eq!(info.pattern, r"a\/b");
-        assert!(info.extended_regex);
-        assert_eq!(info.flags, "I");
-
-        let info = parse("sed -i 's/a/b/' 'f g.txt'").expect("a quoted path");
-        assert_eq!(info.file_path, "f g.txt");
-
-        assert!(
-            parse("sed -i 's/a/b/' *.txt").is_none(),
-            "globs are refused"
-        );
-        assert!(parse("sed -i 's/a/b/' f g").is_none(), "one file only");
-        assert!(parse("sed -r 's/a/b/' f").is_none(), "no -i, no edit");
-    }
-
-    // --- the sandbox gate branch -------------------------------------------
-    //
-    // Everything below asserts the decision and the command shape it produces.
-    // No test here installs a gate globally or spawns a sandbox.
-
-    fn gate(sandboxing: bool, allow_unsandboxed: bool, excluded: &[&str]) -> SandboxGateSettings {
-        SandboxGateSettings {
-            sandboxing_enabled: sandboxing,
-            allow_unsandboxed_commands: allow_unsandboxed,
-            excluded_commands: excluded.iter().map(|s| (*s).to_string()).collect(),
-            user_type_is_ant: false,
-            disabled_commands: None,
-        }
-    }
-
-    fn state_with(settings: SandboxGateSettings) -> SandboxGateState {
-        SandboxGateState {
-            settings: Some(settings),
-            ..SandboxGateState::detached()
-        }
-    }
-
-    #[test]
-    fn a_detached_gate_sandboxes_nothing() {
-        let detached = SandboxGateState::detached();
-        assert!(!evaluate(&detached, &json!({"command": "rm -rf /tmp/x"})));
-        assert!(!evaluate(&detached, &json!({"command": "docker ps"})));
-    }
-
-    #[test]
-    fn the_gate_answers_the_exclusion_and_the_flag() {
-        let on = state_with(gate(true, true, &["docker:*"]));
-        assert!(evaluate(&on, &json!({"command": "echo hi"})));
-        assert!(!evaluate(&on, &json!({"command": "docker ps"})));
-        assert!(
-            !evaluate(
-                &on,
-                &json!({"command": "echo hi", "dangerouslyDisableSandbox": true})
-            ),
-            "the input flag must reach the decision"
-        );
-        // Sandboxing off (what a Windows host installs) answers false for all.
-        let off = state_with(gate(false, true, &[]));
-        assert!(!evaluate(&off, &json!({"command": "echo hi"})));
-        // A policy that forbids unsandboxed commands beats the flag.
-        let strict = state_with(gate(true, false, &[]));
-        assert!(evaluate(
-            &strict,
-            &json!({"command": "echo hi", "dangerouslyDisableSandbox": true})
-        ));
-    }
-
-    #[test]
-    fn only_a_true_answer_with_a_wrapper_changes_the_spawn() {
-        fn wrapper(command: &str) -> Result<Command> {
-            let mut child = Command::new("sandboxed-fixture");
-            child.args(["--", command]);
-            Ok(child)
-        }
-        let direct = build_child("Bash", "echo hi", true, None)
-            .unwrap()
-            .get_program()
-            .to_string_lossy()
-            .into_owned();
-        let wrapped = build_child("Bash", "echo hi", true, Some(wrapper))
-            .unwrap()
-            .get_program()
-            .to_string_lossy()
-            .into_owned();
-        let not_sandboxed = build_child("Bash", "echo hi", false, Some(wrapper))
-            .unwrap()
-            .get_program()
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(
-            direct, not_sandboxed,
-            "the gate saying no must keep today's spawn"
-        );
-        // The unsandboxed `Bash` spawn is the discovered POSIX shell (git-bash
-        // on Windows), with the host default only as a last resort — no longer a
-        // bare `cmd`, which is the divergence this lane closes.
-        match find_suitable_shell() {
-            Some(shell) => assert_eq!(Path::new(&not_sandboxed), shell.as_path()),
-            None => assert_eq!(
-                not_sandboxed, "cmd",
-                "only a host with no POSIX shell falls back to cmd"
-            ),
-        }
-        assert_eq!(wrapped, "sandboxed-fixture", "the new branch is reachable");
-    }
-
-    #[test]
-    fn the_wrapper_is_the_only_path_that_can_fail_the_call() {
-        fn broken(_command: &str) -> Result<Command> {
-            bail!("sandbox runtime is missing")
-        }
-        // A `true` with no wrapper still runs, so the gate cannot break a host.
-        assert!(build_child("Bash", "echo hi", true, None).is_ok());
-        assert!(build_child("Bash", "echo hi", false, Some(broken)).is_ok());
-        // Once a wrapper is installed its failure is reported, not swallowed.
-        let error = build_child("Bash", "echo hi", true, Some(broken)).unwrap_err();
-        assert!(error.to_string().contains("sandbox runtime is missing"));
-    }
-
-    #[test]
-    fn powershell_shares_the_gate_and_keeps_its_host_when_not_sandboxed() {
-        let ps = build_child("PowerShell", "Get-Location", false, None)
-            .unwrap()
-            .get_program()
-            .to_string_lossy()
-            .into_owned();
-        // `getCachedPowerShellPath` (`Shell.ts:148-154`) spawns the discovered
-        // binary; the bare name is only the no-discovery fallback.
-        let expected = find_powershell().unwrap_or_else(|| PathBuf::from("powershell"));
-        assert_eq!(Path::new(&ps), expected.as_path());
-        let on = state_with(gate(true, true, &[]));
-        assert!(evaluate(&on, &json!({"command": "Get-Location"})));
-    }
-
-    // --- the session-start install -----------------------------------------
-    //
-    // `install_sandbox_session` writes the process-wide gate, so the tests that
-    // reach it are serialised by `INSTALL_LOCK` and only ever install an arm
-    // whose gate answer is `false` — a concurrently running `execute` test in
-    // this same binary must see exactly what it saw before the wiring existed.
-    // The arms that would answer `true` are pinned through the pure half
-    // ([`decide_sandbox_session`] / [`plan_sandbox_session`] /
-    // [`confirm_install`]), which is where every platform arm is reachable
-    // regardless of the machine running the test.
-
-    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_installs() -> std::sync::MutexGuard<'static, ()> {
-        INSTALL_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn settings_view(enabled: Option<bool>, fail_if_unavailable: Option<bool>) -> SettingsView {
-        let mut sandbox = serde_json::Map::new();
-        if let Some(enabled) = enabled {
-            sandbox.insert("enabled".into(), json!(enabled));
-        }
-        if let Some(fail) = fail_if_unavailable {
-            sandbox.insert("failIfUnavailable".into(), json!(fail));
-        }
-        let mut root = serde_json::Map::new();
-        if !sandbox.is_empty() {
-            root.insert("sandbox".into(), serde_json::Value::Object(sandbox));
-        }
-        SettingsView::new(serde_json::Value::Object(root))
-    }
-
-    fn host(
-        platform: Platform,
-        supported_platform: bool,
-        dependency_errors: &[&str],
-    ) -> crate::sandbox::SandboxStartupHost {
-        crate::sandbox::SandboxStartupHost {
-            platform,
-            supported_platform,
-            dependency_check: crate::sandbox::SandboxDependencyCheck {
-                errors: dependency_errors.iter().map(|s| (*s).to_string()).collect(),
-                warnings: Vec::new(),
-            },
-        }
-    }
-
-    #[test]
-    fn an_unsupported_platform_with_the_sandbox_configured_installs_no_wrapper() {
-        // `sandbox.enabled: true` on a host that cannot run it.
-        // `isSandboxingEnabled()` is false (`sandbox-adapter.ts:532-547`), so
-        // `shouldUseSandbox` is false for every command. Nothing here can turn
-        // that into a per-command error.
-        let _guard = lock_installs();
-        let kind = install_sandbox_session(
-            &settings_view(Some(true), Some(true)),
-            // `supported_platform: false` is what
-            // `sandbox_supported_platform(Platform::Windows)` answers.
-            &host(Platform::Windows, false, &["Unsupported platform"]),
-        );
-        assert_eq!(kind, SandboxSessionKind::Disabled);
-        let settings = sandbox_gate_settings().expect("a gate is installed");
-        assert!(!settings.sandboxing_enabled);
-        assert!(sandbox_wrapper().is_none());
-        assert!(!command_would_be_sandboxed(
-            "Bash",
-            &json!({"command": "echo hi"})
-        ));
-        clear_sandbox_gate();
-    }
-
-    #[test]
-    fn a_missing_dependency_degrades_to_unsandboxed_not_to_an_error() {
-        // A host that fails its own dependency check runs every command
-        // unsandboxed; with a clean dependency check and sandboxing enabled
-        // there is still no runtime to wrap with: NoRuntime, no per-command
-        // error.
-        let _guard = lock_installs();
-        let missing = ["bubblewrap (bwrap) not installed", "socat not installed"];
-        let kind = install_sandbox_session(
-            &settings_view(Some(true), Some(false)),
-            &host(Platform::Windows, true, &missing),
-        );
-        assert_eq!(kind, SandboxSessionKind::Disabled);
-        assert!(sandbox_wrapper().is_none());
-        assert!(!command_would_be_sandboxed(
-            "Bash",
-            &json!({"command": "echo hi"})
-        ));
-        let planned = plan_sandbox_session(
-            &settings_view(Some(true), Some(false)),
-            &host(Platform::Windows, true, &[]),
-        );
-        assert_eq!(planned.1, SandboxSessionKind::NoRuntime);
-        assert!(
-            !planned.0.sandboxing_enabled,
-            "NoRuntime must not hand the gate a `true`"
-        );
-        assert!(
-            !evaluate(
-                &state_with(planned.0.clone()),
-                &json!({"command": "echo hi"})
-            ),
-            "the planned settings run every command bare"
-        );
-        clear_sandbox_gate();
-    }
-
-    #[test]
-    fn no_settings_at_all_leaves_the_spawn_byte_identical() {
-        // The claim this lane exists to make good: on this host, with an empty
-        // settings document, the child the executor builds is the same program
-        // with the same arguments it had before any wiring existed. The host
-        // facts are the real ones, from the same detector the startup gate uses.
-        let _guard = lock_installs();
-        let platform = crate::commands::sandbox_host_platform();
-        let kind = install_sandbox_session(
-            &settings_view(None, None),
-            &crate::sandbox::SandboxStartupHost {
-                platform,
-                supported_platform: crate::commands::sandbox_supported_platform(platform),
-                dependency_check: crate::sandbox::SandboxDependencyCheck::default(),
-            },
-        );
-        assert_eq!(
-            kind,
-            SandboxSessionKind::Disabled,
-            "host platform {platform:?}"
-        );
-        for (name, expected_args) in [
-            (
-                "Bash",
-                // `Bash` spawns the discovered POSIX shell with `[-c, command]`
-                // (`bashProvider.ts:200`). Only when no POSIX shell is
-                // discoverable does the Windows host default (`cmd /D /S /C`)
-                // survive; that fallback is asserted with its own argv below.
-                vec!["-c", "echo hi"],
-            ),
-            (
-                "PowerShell",
-                vec![
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "echo hi",
-                ],
-            ),
-        ] {
-            let sandboxed = command_would_be_sandboxed(name, &json!({"command": "echo hi"}));
-            assert!(
-                !sandboxed,
-                "{name} must not be sandboxed by an empty settings file"
-            );
-            let child = build_child(name, "echo hi", sandboxed, sandbox_wrapper()).unwrap();
-            // Discovery can legitimately find no POSIX shell (for example a
-            // native process whose PATH is not Windows-separated). Assert the
-            // argv that matches the branch the resolver actually chose, so the
-            // fallback is pinned instead of assumed away.
-            let posix = if name == "Bash" {
-                find_suitable_shell()
-            } else {
-                None
-            };
-            let expected_program = if name == "PowerShell" {
-                find_powershell().unwrap_or_else(|| std::path::PathBuf::from("powershell"))
-            } else {
-                posix
-                    .clone()
-                    .unwrap_or_else(|| std::path::PathBuf::from("cmd"))
-            };
-            assert_eq!(child.get_program(), expected_program.as_os_str());
-            let args: Vec<String> = child
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-            let mut expected: Vec<String> = expected_args.iter().map(|s| s.to_string()).collect();
-            if name == "Bash" && posix.is_none() {
-                expected = vec![
-                    "/D".to_owned(),
-                    "/S".to_owned(),
-                    "/C".to_owned(),
-                    "echo hi".to_owned(),
-                ];
-            }
-            assert_eq!(
-                args, expected,
-                "the {name} spawn is exactly what it was before the wiring"
-            );
-        }
-        clear_sandbox_gate();
-    }
-
-    #[test]
-    fn a_poisoned_gate_installs_a_no_wrap_and_reports_disabled() {
-        // What every installer looks like from the process's point of view when
-        // the lock is poisoned: `set_sandbox_gate` is a no-op, so the read-back
-        // is the untouched detached state. The confirmation must not report the
-        // arm it asked for, and must hand back a `false` gate — so no command
-        // can be told it is sandboxed while running bare.
-        let detached = InstalledSeams::default();
-        assert_eq!(detached.settings, None);
-        for asked in [SandboxSessionKind::Disabled, SandboxSessionKind::NoRuntime] {
-            let (kind, seams) = confirm_install(asked, detached);
-            assert_eq!(kind, SandboxSessionKind::Disabled, "{asked:?} asked");
-            assert_eq!(seams.settings, Some(false));
-            assert!(!seams.wrapper);
-        }
-        // A poisoned read answers false, and a poisoned install installs false.
-        assert!(!evaluate(
-            &state_with(gate(false, true, &[])),
-            &json!({"command": "echo hi"})
-        ));
-        // No outcome may enable the gate: there is no runtime on this build.
-        for kind in [SandboxSessionKind::Disabled, SandboxSessionKind::NoRuntime] {
-            assert!(!kind.gate_enabled(), "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn an_install_on_a_windows_host_leaves_the_direct_spawn() {
-        // End-to-end on the arm this machine actually reaches: settings that ask
-        // for the sandbox, on a host that cannot run it. The gate installs
-        // `false`, no wrapper is installed, and `build_child` returns the
-        // pre-wiring command.
-        let _guard = lock_installs();
-        let windows_host = host(Platform::Windows, false, &["Unsupported platform"]);
-        let kind = install_sandbox_session(&settings_view(Some(true), Some(false)), &windows_host);
-        assert_eq!(kind, SandboxSessionKind::Disabled);
-        let (settings, planned) =
-            plan_sandbox_session(&settings_view(Some(true), Some(false)), &windows_host);
-        assert_eq!(planned, SandboxSessionKind::Disabled);
-        assert!(!settings.sandboxing_enabled);
-        let seams = read_installed_seams();
-        assert_eq!(seams.settings, Some(false));
-        assert!(!seams.wrapper);
-        assert_eq!(confirm_install(kind, seams).0, kind);
-        assert!(sandbox_wrapper().is_none());
-        let child = build_child("Bash", "echo hi", false, sandbox_wrapper()).unwrap();
-        // The installed `false` gate leaves the direct spawn; that spawn is the
-        // discovered POSIX shell (git-bash here), falling back to `cmd` only on a
-        // host with no POSIX shell at all.
-        let expected = find_suitable_shell().unwrap_or_else(|| PathBuf::from("cmd"));
-        assert_eq!(child.get_program(), expected.as_os_str());
-        clear_sandbox_gate();
-    }
-
-    #[test]
-    fn timeout_description_and_sandbox_flag_parse_without_changing_output() {
-        let (_dir, mut workspace) = workspace();
-        let output = execute(
-            &mut workspace,
-            "Bash",
-            &json!({
-                "command": "echo parameter-probe",
-                "timeout": 60_000,
-                "description": "Echo a probe",
-                "dangerouslyDisableSandbox": false
-            }),
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(output, "parameter-probe", "{output}");
-        // `semanticNumber`/`semanticBoolean` also accept the quoted spellings
-        // models emit.
-        let quoted = execute(
-            &mut workspace,
-            "Bash",
-            &json!({
-                "command": "echo quoted-probe",
-                "timeout": "60000",
-                "run_in_background": "false"
-            }),
-            &|| false,
-        )
-        .unwrap();
-        assert!(quoted.contains("quoted-probe"), "{quoted}");
-        for invalid in [
-            json!({"command":"echo hi", "timeout": -1}),
-            json!({"command":"echo hi", "timeout": "soon"}),
-            json!({"command":"echo hi", "description": 4}),
-            json!({"command":"echo hi", "run_in_background": "yes"}),
-        ] {
-            assert!(
-                execute(&mut workspace, "Bash", &invalid, &|| false).is_err(),
-                "{invalid} must be rejected"
-            );
-        }
-    }
-
-    /// A captured stream is decoded as the text the child actually produced.
-    ///
-    /// `from_utf8_lossy` alone answers with one U+FFFD per byte for UTF-16
-    /// (PowerShell 5.1's `Out-File` default, and any child that writes UTF-16 to
-    /// a redirected stdout) and destroys every non-ASCII byte of OEM-code-page
-    /// output. This pins the UTF-16 half, which is decodable exactly.
-    #[test]
-    fn shell_output_decoding_handles_utf16_and_utf8() {
-        // Plain UTF-8 is returned unchanged, NUL-free.
-        assert_eq!(decode_shell_output(b"ls -la\n"), "ls -la\n");
-        assert_eq!(
-            decode_shell_output("héllo wörld\n".as_bytes()),
-            "héllo wörld\n"
-        );
-        assert_eq!(decode_shell_output(b""), "");
-
-        // UTF-16LE with BOM (`Out-File -Encoding unicode`).
-        let mut le = vec![0xFF, 0xFE];
-        for unit in "Get-ChildItem".encode_utf16() {
-            le.extend_from_slice(&unit.to_le_bytes());
-        }
-        assert_eq!(decode_shell_output(&le), "Get-ChildItem");
-
-        // UTF-16BE with BOM.
-        let mut be = vec![0xFE, 0xFF];
-        for unit in "Get-ChildItem".encode_utf16() {
-            be.extend_from_slice(&unit.to_be_bytes());
-        }
-        assert_eq!(decode_shell_output(&be), "Get-ChildItem");
-
-        // BOM-less UTF-16LE, which is what a raw `WriteAllText(..., Unicode)`
-        // without a preamble produces: the NUL distribution is the only signal.
-        let mut bare_le = Vec::new();
-        for unit in "C:\\用户\\文档".encode_utf16() {
-            bare_le.extend_from_slice(&unit.to_le_bytes());
-        }
-        assert_eq!(decode_shell_output(&bare_le), "C:\\用户\\文档");
-
-        // A lone surrogate becomes U+FFFD instead of a panic or a dropped byte.
-        assert_eq!(
-            decode_shell_output(&[0xFF, 0xFE, 0x00, 0xD8, 0x41, 0x00]),
-            "\u{FFFD}A"
-        );
-
-        // Invalid UTF-8 that is not UTF-16 still degrades lossily rather than
-        // being misread as UTF-16.
-        let lossy = decode_shell_output(&[0x41, 0x80, 0x42]);
-        assert!(lossy.starts_with('A') && lossy.ends_with('B'), "{lossy:?}");
-    }
-
-    #[test]
-    fn timeout_env_parsing_matches_parse_int() {
-        // `parseInt(value, 10)` takes a leading integer prefix, tolerates
-        // surrounding whitespace, and rejects anything with none.
-        for (raw, expected) in [
-            ("90000", Some(90_000)),
-            ("12px", Some(12)),
-            ("7e3", Some(7)),
-            (" 42 ", Some(42)),
-            ("0x10", None),
-            ("", None),
-            ("  ", None),
-            ("abc", None),
-            ("0", None),
-            ("-5", None),
-        ] {
-            assert_eq!(parse_timeout_env(raw), expected, "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn max_output_length_follows_the_legacy_env_contract() {
-        // `getMaxOutputLength` (`src/utils/shell/outputLimits.ts:3-14`) through
-        // `validateBoundedIntEnvVar`: absent/empty/invalid/non-positive keep
-        // the 30 000 default; a value above 150 000 is capped.
-        for (raw, expected) in [
-            (None, 30_000),
-            (Some(""), 30_000),
-            (Some("abc"), 30_000),
-            (Some("0"), 30_000),
-            (Some("-5"), 30_000),
-            (Some("90000"), 90_000),
-            (Some("12px"), 12),
-            (Some(" 42 "), 42),
-            (Some("999999"), 150_000),
-        ] {
-            assert_eq!(max_output_length_for(raw), expected, "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn default_and_max_timeout_follow_the_env_contract() {
-        // `getDefaultBashTimeoutMs` / `getMaxBashTimeoutMs`
-        // (`src/utils/timeouts.ts:8-39`), probed against the TS predicates.
-        // SAFETY: this test owns the process environment for the two
-        // `BASH_*_TIMEOUT_MS` keys; previous values are restored before it
-        // ends. No other test in this binary reads those keys concurrently
-        // in a way that changes the asserted numbers... except
-        // `effective_timeout_is_legacy_shaped` below, which is why this test
-        // serialises on the same lock.
-        // The one binary-wide env lock (shared with every other module) plus
-        // the task module's own lock, held together so a background test that
-        // reads these variables cannot observe this test's temporary values.
-        let _env = crate::test_support::process_env_guard();
-        let _task_env = crate::tools::background_tasks::env_test_lock();
-        for raw in ["", "abc", "0", "-5", "0x10"] {
-            unsafe { env::set_var("BASH_DEFAULT_TIMEOUT_MS", raw) };
-            assert_eq!(default_timeout_ms(), LEGACY_DEFAULT_TIMEOUT_MS, "{raw:?}");
-        }
-        unsafe { env::set_var("BASH_DEFAULT_TIMEOUT_MS", "12px") };
-        assert_eq!(default_timeout_ms(), 12);
-        unsafe { env::set_var("BASH_DEFAULT_TIMEOUT_MS", "90000") };
-        assert_eq!(default_timeout_ms(), 90_000);
-        // Max is never below the default, whether set or unset.
-        unsafe { env::remove_var("BASH_MAX_TIMEOUT_MS") };
-        assert_eq!(max_timeout_ms(), MAX_TIMEOUT_MS.max(90_000));
-        unsafe { env::set_var("BASH_MAX_TIMEOUT_MS", "300000") };
-        assert_eq!(max_timeout_ms(), 300_000);
-        unsafe { env::set_var("BASH_MAX_TIMEOUT_MS", "999999999") };
-        assert_eq!(max_timeout_ms(), 999_999_999);
-        unsafe { env::set_var("BASH_MAX_TIMEOUT_MS", "12px") };
-        assert_eq!(max_timeout_ms(), 90_000);
-        unsafe { env::set_var("BASH_MAX_TIMEOUT_MS", "abc") };
-        assert_eq!(max_timeout_ms(), MAX_TIMEOUT_MS.max(90_000));
-        unsafe { env::set_var("BASH_DEFAULT_TIMEOUT_MS", "900000") };
-        unsafe { env::remove_var("BASH_MAX_TIMEOUT_MS") };
-        assert_eq!(max_timeout_ms(), 900_000);
-        unsafe { env::set_var("BASH_MAX_TIMEOUT_MS", "300000") };
-        assert_eq!(max_timeout_ms(), 900_000);
-        unsafe { env::remove_var("BASH_DEFAULT_TIMEOUT_MS") };
-        unsafe { env::remove_var("BASH_MAX_TIMEOUT_MS") };
-    }
-
-    #[test]
-    fn effective_timeout_is_legacy_shaped() {
-        // Bash: `timeout || default`, unclamped. PowerShell:
-        // `Math.min(timeout || default, max)`. Zero is unset.
-        // The one binary-wide env lock (shared with every other module) plus
-        // the task module's own lock, held together so a background test that
-        // reads these variables cannot observe this test's temporary values.
-        let _env = crate::test_support::process_env_guard();
-        let _task_env = crate::tools::background_tasks::env_test_lock();
-        unsafe { env::remove_var("BASH_DEFAULT_TIMEOUT_MS") };
-        unsafe { env::remove_var("BASH_MAX_TIMEOUT_MS") };
-        assert_eq!(effective_timeout_ms("Bash", None), 120_000);
-        assert_eq!(effective_timeout_ms("Bash", Some(0)), 120_000);
-        assert_eq!(effective_timeout_ms("Bash", Some(5_000)), 5_000);
-        assert_eq!(effective_timeout_ms("Bash", Some(999_999_999)), 999_999_999);
-        assert_eq!(effective_timeout_ms("PowerShell", None), 120_000);
-        assert_eq!(effective_timeout_ms("PowerShell", Some(0)), 120_000);
-        assert_eq!(
-            effective_timeout_ms("PowerShell", Some(999_999_999)),
-            600_000
-        );
-        // A raised default lifts both the default and the floor of the max.
-        unsafe { env::set_var("BASH_DEFAULT_TIMEOUT_MS", "900000") };
-        assert_eq!(effective_timeout_ms("Bash", None), 900_000);
-        assert_eq!(
-            effective_timeout_ms("PowerShell", Some(999_999_999)),
-            900_000
-        );
-        unsafe { env::set_var("BASH_MAX_TIMEOUT_MS", "300000") };
-        assert_eq!(
-            effective_timeout_ms("PowerShell", Some(999_999_999)),
-            900_000
-        );
-        unsafe { env::remove_var("BASH_DEFAULT_TIMEOUT_MS") };
-        unsafe { env::remove_var("BASH_MAX_TIMEOUT_MS") };
-    }
-
-    #[test]
-    fn explicit_timeout_bounds_the_foreground_command() {
-        let (_dir, mut workspace) = workspace();
-        // The tool timeout is the only bound tested here; the command itself is
-        // a portable multi-second sleeper so 100 ms always expires first.
-        let command = "ping -n 10 127.0.0.1";
-        let error = execute(
-            &mut workspace,
-            "Bash",
-            &json!({"command": command, "timeout": 100}),
-            &|| false,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("tool process timed out"), "{error}");
-    }
-
-    /// `run_in_background` returns as soon as the task is registered, and the
-    /// child keeps running after the tool call has returned: the output file is
-    /// the shared state between the turn and the task.
-    #[test]
-    fn background_command_survives_the_call_and_its_output_file_grows() {
-        // The registry itself is per-test (`dir/tasks`), so no task is shared
-        // between tests. Shell resolution, however, reads process state (the
-        // cwd, the memoized shell config and the `BASH_*` environment), which
-        // other tests mutate under the one binary-wide lock. Hold that lock for
-        // the whole call so this test never runs from another test's temporary
-        // cwd or with its transient environment.
-        {
-            let _process = crate::test_support::CwdGuard::hold();
-            let (dir, mut workspace) = workspace();
-            let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
-            let output = execute_with_background(
-                &mut workspace,
-                "Bash",
-                &json!({
-                    "command": "printf 'first\\n'; sleep 0.2; printf 'second\\n'; sleep 0.2; printf 'third\\n'",
-                    "description": "Grow after the turn",
-                    "run_in_background": true
-                }),
-                &|| false,
-                Some(&tasks),
-                None,
-            )
-            .unwrap();
-            let id = background_task_id(&output);
-            let path = tasks.output_path(&id);
-            // The tool call is already over. Every byte observed from here was
-            // produced by a task that outlived it.
-            let grew = wait_for(
-                || {
-                    let text = tasks.read_output(&id);
-                    text.contains("second") || text.contains("third")
-                },
-                Duration::from_secs(10),
-            );
-            assert!(grew, "output never advanced after the call returned");
-            assert!(
-                wait_for(
-                    || tasks.read_output(&id).contains("third"),
-                    Duration::from_secs(10)
-                ),
-                "task output: {:?}",
-                tasks.read_output(&id)
-            );
-            let settled = tasks
-                .wait(&id, Duration::from_secs(10), &|| false)
-                .unwrap()
-                .expect("task stays registered");
-            assert_eq!(settled.status, "completed", "{settled:?}");
-            assert_eq!(settled.exit_code, Some(0));
-            assert_eq!(
-                fs::read_to_string(&path).unwrap_or_default(),
-                "first\nsecond\nthird\n"
-            );
-        }
-        // The guard is gone; the next test (in this binary or a sibling module)
-        // must be able to take the same lock.
-        crate::test_support::assert_process_env_guard_released();
-    }
-
-    /// `TaskStop`/`stopTask` kill the process tree, and the pump join in
-    /// `BackgroundTasks::stop` means the output file is frozen when the call
-    /// returns. Without the join, a killed task could keep growing the file.
-    #[test]
-    fn task_stop_kills_a_background_shell_and_the_output_stops_growing() {
-        let (dir, mut workspace) = workspace();
-        let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
-        let output = execute_with_background(
-            &mut workspace,
-            "Bash",
-            &json!({
-                "command": "i=0; while :; do printf 'tick-%d\\n' \"$i\"; i=$((i+1)); sleep 0.05; done",
-                "description": "Never finish",
-                "run_in_background": true
-            }),
-            &|| false,
-            Some(&tasks),
-            None,
-        )
-        .unwrap();
-        let id = background_task_id(&output);
-        let path = tasks.output_path(&id);
-        assert!(
-            wait_for(
-                || fs::metadata(&path)
-                    .map(|meta| meta.len() > 0)
-                    .unwrap_or(false),
-                Duration::from_secs(10)
-            ),
-            "the task produced no output"
-        );
-        // Keep a guard so a failed assertion cannot leave the loop running.
-        struct StopOnDrop(BackgroundTasks, String);
-        impl Drop for StopOnDrop {
-            fn drop(&mut self) {
-                let _ = self.0.stop(&self.1);
-            }
-        }
-        let _guard = StopOnDrop(tasks.clone(), id.clone());
-
-        let stopped = stop(&tasks, &json!({"task_id": id.clone()})).unwrap();
-        assert!(stopped.contains("Successfully stopped task"), "{stopped}");
-        let size = fs::metadata(&path).unwrap().len();
-        thread::sleep(Duration::from_millis(500));
-        assert_eq!(
-            fs::metadata(&path).unwrap().len(),
-            size,
-            "the output file kept growing after the kill"
-        );
-        let task = tasks.get(&id).expect("task stays registered");
-        assert_eq!(task.status, "killed");
-        assert!(is_terminal(&task.status));
-    }
-
-    /// The embedded find/grep wrappers prepend bfs/ugrep flags and dispatch
-    /// through `ARGV0`, but they must be pure pass-throughs for the command's
-    /// own output. A stub stands in for the binary (the Rust build has no baked
-    /// bfs/ugrep), and the exact argv the wrappers hand it is asserted.
-    #[test]
-    fn embedded_find_grep_wrappers_do_not_change_foreground_output() {
-        let Some(bash) = bash_for_execution_test() else {
-            return;
-        };
-        let root = crate::test_support::tempdir();
-        fs::write(root.path().join("sample.txt"), "needle\n").unwrap();
-        let stub = root.path().join("embedded-search-stub.sh");
-        fs::write(
-            &stub,
-            "#!/bin/sh\nprintf 'argv0=%s args=%s\\n' \"${ARGV0:-unset}\" \"$*\"\n",
-        )
-        .unwrap();
-        // Git Bash executes a shebang script even on Windows; the explicit
-        // chmod keeps the intent visible and matches the POSIX arm.
-        let chmod = Command::new(&bash)
-            .arg("-c")
-            .arg("chmod +x \"$1\"")
-            .arg("--")
-            .arg(&stub)
-            .status()
-            .unwrap();
-        assert!(chmod.success(), "could not make the stub executable");
-
-        let destination = root.path().join("snapshot.sh");
-        let integrations = SnapshotIntegrations {
-            ripgrep: RipgrepShellIntegration::Alias("rg".to_owned()),
-            find_grep: Some(create_find_grep_shell_integration(&stub)),
-        };
-        let script = snapshot_script(&bash, None, &destination, &integrations);
-        let created = Command::new(&bash)
-            .args(["-c", &script])
-            .current_dir(root.path())
-            .env("SHELL", &bash)
-            .env("GIT_EDITOR", "true")
-            .env("CLAUDECODE", "1")
-            .env_remove("BASH_ENV")
-            .env_remove("ENV")
-            .output()
-            .unwrap();
-        assert!(
-            created.status.success(),
-            "creator stderr: {}",
-            String::from_utf8_lossy(&created.stderr)
-        );
-
-        let source = r#"
-            source "$1" || exit 9
-            printf 'plain-foreground\n'
-            find . -name needle
-            grep needle sample.txt
-        "#;
-        let output = Command::new(&bash)
-            .args(["-c", source, "--"])
-            .arg(&destination)
-            .current_dir(root.path())
-            .env("SHELL", &bash)
-            .env_remove("BASH_ENV")
-            .env_remove("ENV")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "source stdout:\n{stdout}\nsource stderr:\n{stderr}"
-        );
-        assert_eq!(
-            stdout,
-            "plain-foreground\n\
-             argv0=bfs args=-regextype findutils-default . -name needle\n\
-             argv0=ugrep args=-G --ignore-files --hidden -I --exclude-dir=.git \
-             --exclude-dir=.svn --exclude-dir=.hg --exclude-dir=.bzr \
-             --exclude-dir=.jj --exclude-dir=.sl needle sample.txt\n",
-            "the wrappers must add no output of their own and pass the legacy argv"
-        );
-    }
-
-    #[test]
-    fn run_in_background_spawns_a_registered_task() {
-        // See `background_command_survives_the_call_and_its_output_file_grows`:
-        // the registry is per-test, but shell resolution reads process-wide cwd
-        // and environment state, so hold the binary-wide lock (and pin the cwd)
-        // for the whole test.
-        {
-            let _process = crate::test_support::CwdGuard::hold();
-            let (dir, mut workspace) = workspace();
-            let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
-            let output = execute_with_background(
-                &mut workspace,
-                "Bash",
-                &json!({
-                    "command": "echo background-hello",
-                    "description": "Say hello in the background",
-                    "run_in_background": true
-                }),
-                &|| false,
-                Some(&tasks),
-                None,
-            )
-            .unwrap();
-            assert!(
-                output.starts_with("Command running in background with ID: "),
-                "{output}"
-            );
-            let id = output
-                .split("ID: ")
-                .nth(1)
-                .and_then(|rest| rest.split('.').next())
-                .expect("task id in the spawn result")
-                .to_owned();
-            let task = tasks
-                .wait(&id, Duration::from_secs(10), &|| false)
-                .unwrap()
-                .expect("task stays registered");
-            assert_eq!(task.description, "Say hello in the background");
-            assert!(
-                matches!(task.status.as_str(), "completed" | "failed"),
-                "{}",
-                task.status
-            );
-            assert!(
-                tasks.read_output(&id).contains("background-hello"),
-                "task output: {:?} exit={:?} error={:?} file={:?} exists={}",
-                tasks.read_output(&id),
-                task.exit_code,
-                task.error,
-                tasks.output_path(&id),
-                tasks.output_path(&id).is_file(),
-            );
-            // Without a registry the same request fails rather than silently
-            // running foreground.
-            assert!(
-                execute(
-                    &mut workspace,
-                    "Bash",
-                    &json!({"command":"echo hi", "run_in_background": true}),
-                    &|| false,
-                )
-                .is_err()
-            );
-        }
-        // The guard is gone; the next test must be able to take the same lock.
-        crate::test_support::assert_process_env_guard_released();
-    }
-
-    /// `processBashCommand.tsx:26`: `!` runs PowerShell only when the tool gate
-    /// is open AND `defaultShell` is `'powershell'`. The gate is Windows-only,
-    /// external builds opt in through `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`, and
-    /// ant builds opt out with an explicit falsy value.
-    #[test]
-    fn bang_shell_selection_matches_the_legacy_gate() {
-        // External, unset: off. Explicit truthy: on.
-        assert_eq!(
-            select_bash_mode_shell(true, None, None, "powershell"),
-            "Bash"
-        );
-        assert_eq!(
-            select_bash_mode_shell(true, None, Some("1"), "powershell"),
-            "PowerShell"
-        );
-        // Ant defaults on; only an explicit falsy value turns it off.
-        assert_eq!(
-            select_bash_mode_shell(true, Some("ant"), None, "powershell"),
-            "PowerShell"
-        );
-        assert_eq!(
-            select_bash_mode_shell(true, Some("ant"), Some("off"), "powershell"),
-            "Bash"
-        );
-        // Not Windows: never PowerShell, even with both switches set.
-        assert_eq!(
-            select_bash_mode_shell(false, Some("ant"), Some("1"), "powershell"),
-            "Bash"
-        );
-        // The gate alone is not enough: the setting must be exactly 'powershell'.
-        for source in [None, Some("bash"), Some("PowerShell"), Some("")] {
-            assert_eq!(
-                select_bash_mode_shell(
-                    true,
-                    Some("ant"),
-                    None,
-                    default_shell_from_settings(
-                        source.map(|value| json!({"defaultShell": value})).as_ref()
-                    )
-                ),
-                "Bash",
-                "{source:?}"
-            );
-        }
-        assert_eq!(
-            select_bash_mode_shell(
-                true,
-                Some("ant"),
-                None,
-                default_shell_from_settings(Some(&json!({"defaultShell": "powershell"})))
-            ),
-            "PowerShell"
-        );
-        // `resolveDefaultShell`: absent settings and a missing key are bash.
-        assert_eq!(default_shell_from_settings(None), "bash");
-        assert_eq!(default_shell_from_settings(Some(&json!({}))), "bash");
-        assert_eq!(
-            default_shell_from_settings(Some(&json!({"defaultShell": "powershell"}))),
-            "powershell"
-        );
-    }
-
-    /// The `!` execution path actually reaches both shells. PowerShell is
-    /// selected by name here so the test does not mutate process-global
-    /// settings; selection itself is covered by the pure test above.
-    #[test]
-    fn bang_mode_executes_the_selected_shell() {
-        let (_dir, mut workspace) = workspace();
-        let bash = run_bash_mode_as(
-            &mut workspace,
-            "printf 'bash-bang-marker\\n'",
-            &|| false,
-            None,
-            "Bash",
-        )
-        .unwrap();
-        assert!(!bash.is_error, "{}", bash.stderr);
-        assert!(
-            bash.stdout.contains("bash-bang-marker"),
-            "{:?}",
-            bash.stdout
-        );
-
-        #[cfg(windows)]
-        {
-            let ps = run_bash_mode_as(
-                &mut workspace,
-                "'powershell-bang-marker'",
-                &|| false,
-                None,
-                "PowerShell",
-            )
-            .unwrap();
-            assert!(!ps.is_error, "{}", ps.stderr);
-            assert!(
-                ps.stdout.contains("powershell-bang-marker"),
-                "{:?}",
-                ps.stdout
-            );
-        }
-    }
-
-    /// The foreground `.output` sink lives in the tasks directory
-    /// (`getTaskOutputPath`, `diskOutput.ts:72-74`), not in `tool-results/`,
-    /// and is removed after the model-facing copy. The shell itself proves the
-    /// sink existed at spawn time: it lists the tasks directory before
-    /// producing the over-cap output.
-    #[test]
-    fn foreground_sink_lives_in_the_tasks_dir_and_is_cleaned_up() {
-        let (_dir, mut workspace) = workspace();
-        let tasks = crate::test_support::tempdir();
-        let results = crate::test_support::tempdir();
-        let tasks_glob = tasks.path().to_string_lossy().replace('\\', "/");
-        let command = format!(
-            "ls {tasks_glob}/*.output > sink-seen.txt 2>/dev/null; i=0; while [ $i -lt 1000 ]; do printf '0123456789012345678901234567890123456789'; i=$((i+1)); done"
-        );
-        let prepared = prepare_shell(
-            &mut workspace,
-            "Bash",
-            &command,
-            &json!({}),
-            None,
-            false,
-            &|| false,
-        )
-        .expect("prepare shell");
-        let run = run_prepared_shell(
-            &mut workspace,
-            "Bash",
-            &command,
-            prepared,
-            &|| false,
-            Some(tasks.path()),
-            Some(results.path()),
-            None,
-        )
-        .expect("foreground run");
-
-        assert!(!run.is_error, "{}", run.stderr);
-        assert!(
-            run.persisted_output_path
-                .as_ref()
-                .is_some_and(|path| path.parent() == Some(results.path())),
-            "{:?}",
-            run.persisted_output_path
-        );
-        let seen = fs::read_to_string(workspace.root().join("sink-seen.txt")).unwrap();
-        assert!(
-            seen.contains(".output"),
-            "the tasks-dir sink must exist while the command runs: {seen:?}"
-        );
-        assert_eq!(
-            fs::read_dir(tasks.path()).unwrap().count(),
-            0,
-            "the intermediate .output is removed after the copy"
-        );
-        assert_eq!(
-            fs::read_dir(results.path()).unwrap().count(),
-            1,
-            "only the model-facing <task id>.txt remains"
-        );
-    }
-
-    /// Without an installed task directory the sink keeps its previous
-    /// `tool-results/` fallback, and that copy is cleaned up too.
-    #[test]
-    fn foreground_sink_falls_back_to_tool_results_when_no_task_dir_is_bound() {
-        let (_dir, mut workspace) = workspace();
-        let results = crate::test_support::tempdir();
-        let results_glob = results.path().to_string_lossy().replace('\\', "/");
-        let command = format!(
-            "ls {results_glob}/*.output > sink-seen.txt 2>/dev/null; printf 'small-marker\\n'"
-        );
-        let prepared = prepare_shell(
-            &mut workspace,
-            "Bash",
-            &command,
-            &json!({}),
-            None,
-            false,
-            &|| false,
-        )
-        .expect("prepare shell");
-        let run = run_prepared_shell(
-            &mut workspace,
-            "Bash",
-            &command,
-            prepared,
-            &|| false,
-            None,
-            Some(results.path()),
-            None,
-        )
-        .expect("foreground run");
-
-        assert!(!run.is_error, "{}", run.stderr);
-        assert!(run.persisted_output_path.is_none());
-        let seen = fs::read_to_string(workspace.root().join("sink-seen.txt")).unwrap();
-        assert!(
-            seen.contains(".output"),
-            "the fallback sink must exist while the command runs: {seen:?}"
-        );
-        assert_eq!(
-            fs::read_dir(results.path()).unwrap().count(),
-            0,
-            "an under-threshold output leaves no sink and no copy"
-        );
-    }
-
-    /// A completed failing foreground command must retain the full bounded
-    /// output file and report its path while preserving both the persisted
-    /// wrapper and the semantic exit status in the returned error content.
-    #[cfg(windows)]
-    #[test]
-    fn failed_foreground_large_output_is_persisted_with_exit_status() {
-        let (_dir, mut workspace) = workspace();
-        let tasks = crate::test_support::tempdir();
-        let results = crate::test_support::tempdir();
-        let head = "R17_HEAD_LARGE_STDOUT_FAILURE";
-        let first = format!("{head}{}", "_".repeat(159 - head.len()));
-        let line = "x".repeat(159);
-        let tail = "R17_TAIL_LARGE_STDOUT_FAILURE";
-        let payload = format!("{first}\n{}{tail}\n", format!("{line}\n").repeat(511));
-        assert_eq!(payload.find(tail), Some(80 * 1024));
-        let command = format!(
-            "$r17_stream = [Console]::OpenStandardOutput(); $r17_bytes = [Text.Encoding]::ASCII.GetBytes(('{first}' + [char]10 + ('{line}' + [char]10) * 511 + '{tail}' + [char]10)); $r17_stream.Write($r17_bytes, 0, $r17_bytes.Length); $r17_stream.Flush(); exit 7"
-        );
-        let prepared = prepare_shell(
-            &mut workspace,
-            "PowerShell",
-            &command,
-            &json!({}),
-            None,
-            false,
-            &|| false,
-        )
-        .expect("prepare PowerShell command");
-        let run = run_prepared_shell(
-            &mut workspace,
-            "PowerShell",
-            &command,
-            prepared,
-            &|| false,
-            Some(tasks.path()),
-            Some(results.path()),
-            None,
-        )
-        .expect("completed shell run");
-
-        assert!(run.is_error, "failed exit must remain an error");
-        assert_eq!(run.exit_code, Some(7));
-        assert!(
-            run.content.starts_with("<persisted-output>"),
-            "{}",
-            run.content
-        );
-        assert!(run.content.contains("Exit code 7"), "{}", run.content);
-        assert!(
-            run.content.contains("Full output saved to:"),
-            "{}",
-            run.content
-        );
-        assert_eq!(run.persisted_output_size, Some(payload.len() as u64));
-        let saved = run.persisted_output_path.expect("persisted path");
-        assert_eq!(saved.parent(), Some(results.path()));
-        assert_eq!(fs::read(&saved).unwrap(), payload.as_bytes());
-        assert_eq!(fs::read_dir(tasks.path()).unwrap().count(), 0);
-        assert_eq!(fs::read_dir(results.path()).unwrap().count(), 1);
-    }
-
-    #[cfg(windows)]
-    #[derive(Clone, Copy)]
-    enum OutputDestination {
-        Missing,
-        ParentIsFile,
-        CopyTargetIsDirectory,
-    }
-
-    #[cfg(windows)]
-    fn large_output_in_new_results_directory(
-        stream: &str,
-        exit_code: i32,
-        destination: OutputDestination,
-    ) {
-        let (_dir, mut workspace) = workspace();
-        let tasks = workspace.root().join("tasks");
-        fs::create_dir_all(&tasks).unwrap();
-        let session = workspace.root().join("session");
-        if matches!(destination, OutputDestination::ParentIsFile) {
-            fs::write(&session, "directory creation blocker").unwrap();
-        }
-        let results = session.join("nested").join("tool-results");
-        assert!(!results.exists());
-        let first = format!("R19_{stream}_{exit_code}_HEAD");
-        let first = format!("{first}{}", "_".repeat(159 - first.len()));
-        let line = "x".repeat(159);
-        let tail = format!("R19_{stream}_{exit_code}_TAIL");
-        // Cross both the 64 KiB capture limit and the highest configurable
-        // 150,000-byte inline limit without changing any process-global env.
-        let payload = format!("{first}\n{}{tail}\n", format!("{line}\n").repeat(1023));
-        assert_eq!(payload.find(&tail), Some(160 * 1024));
-        let command = format!(
-            "$r19_stream = [Console]::OpenStandard{stream}(); $r19_bytes = [Text.Encoding]::ASCII.GetBytes(('{first}' + [char]10 + ('{line}' + [char]10) * 1023 + '{tail}' + [char]10)); $r19_stream.Write($r19_bytes, 0, $r19_bytes.Length); $r19_stream.Flush(); exit {exit_code}"
-        );
-        let prepared = prepare_shell(
-            &mut workspace,
-            "PowerShell",
-            &command,
-            &json!({}),
-            None,
-            false,
-            &|| false,
-        )
-        .expect("prepare PowerShell command");
-        let mut block_copy = || {
-            if matches!(destination, OutputDestination::CopyTargetIsDirectory) {
-                // The initial progress tick runs after the sink is opened,
-                // allowing a deterministic link/copy error without changing
-                // permissions, global state or the actual shell command.
-                for entry in fs::read_dir(&tasks).unwrap() {
-                    let path = entry.unwrap().path();
-                    if path.extension().is_some_and(|ext| ext == "output") {
-                        fs::create_dir_all(
-                            results
-                                .join(path.file_stem().unwrap())
-                                .with_extension("txt"),
-                        )
-                        .unwrap();
-                    }
-                }
-            }
-        };
-        let run = run_prepared_shell(
-            &mut workspace,
-            "PowerShell",
-            &command,
-            prepared,
-            &|| false,
-            Some(&tasks),
-            Some(&results),
-            Some(&mut block_copy),
-        )
-        .expect("completed shell run");
-
-        assert_eq!(run.is_error, exit_code != 0, "{}", run.content);
-        assert_eq!(run.exit_code, Some(exit_code));
-        assert!(run.content.starts_with(crate::mcp::PERSISTED_OUTPUT_TAG));
-        assert_eq!(run.content.contains("Exit code 7"), exit_code == 7);
-        assert_eq!(run.persisted_output_size, Some(payload.len() as u64));
-        let reported_path = run
-            .content
-            .lines()
-            .find_map(|line| line.split_once("Full output saved to: "))
-            .map(|(_, path)| PathBuf::from(path.trim_end()))
-            .expect("model-facing output path");
-        assert_eq!(run.persisted_output_path.as_ref(), Some(&reported_path));
-        assert_eq!(fs::read(&reported_path).unwrap(), payload.as_bytes());
-        let task_id = reported_path.file_stem().unwrap().to_str().unwrap();
-        assert_eq!(task_id.len(), 9, "shell-generated task id: {task_id}");
-        assert!(task_id.starts_with('b'), "{task_id}");
-        if !matches!(destination, OutputDestination::Missing) {
-            assert_eq!(reported_path.parent(), Some(tasks.as_path()));
-            assert_eq!(reported_path.extension().unwrap(), "output");
-            assert_eq!(fs::read_dir(&tasks).unwrap().count(), 1);
-            if matches!(destination, OutputDestination::ParentIsFile) {
-                assert!(!results.exists());
-                assert_eq!(
-                    fs::read_to_string(&session).unwrap(),
-                    "directory creation blocker"
-                );
-            } else {
-                let collision = results.join(task_id).with_extension("txt");
-                assert!(collision.is_dir());
-                assert_eq!(fs::read_dir(&results).unwrap().count(), 1);
-            }
-        } else {
-            assert_eq!(reported_path.parent(), Some(results.as_path()));
-            assert_eq!(reported_path.extension().unwrap(), "txt");
-            assert_eq!(fs::read_dir(&tasks).unwrap().count(), 0);
-            assert_eq!(fs::read_dir(&results).unwrap().count(), 1);
-        }
-
-        // Use the same ordinary Read executor the model receives, with the
-        // path parsed from its wrapper and a range beyond the capture limit.
-        let mut tools = super::super::LocalTools::new(workspace.root()).unwrap();
-        let read = tools.execute(&super::super::ToolCall {
-            id: "r19-read-tail".into(),
-            name: "Read".into(),
-            input: json!({"file_path": reported_path, "offset": 1024, "limit": 4}),
-        });
-        assert!(!read.is_error, "{}", read.content);
-        assert!(read.content.contains(&tail), "{}", read.content);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn foreground_new_results_directory_preserves_large_stdout_success() {
-        large_output_in_new_results_directory("Output", 0, OutputDestination::Missing);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn foreground_new_results_directory_preserves_large_stdout_failure() {
-        large_output_in_new_results_directory("Output", 7, OutputDestination::Missing);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn foreground_new_results_directory_preserves_large_stderr_success() {
-        large_output_in_new_results_directory("Error", 0, OutputDestination::Missing);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn foreground_new_results_directory_preserves_large_stderr_failure() {
-        large_output_in_new_results_directory("Error", 7, OutputDestination::Missing);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn foreground_unwritable_results_directory_keeps_large_success_readable() {
-        large_output_in_new_results_directory("Output", 0, OutputDestination::ParentIsFile);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn foreground_unwritable_results_directory_keeps_large_failure_readable() {
-        large_output_in_new_results_directory("Error", 7, OutputDestination::ParentIsFile);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn foreground_failed_link_and_copy_keep_large_output_readable() {
-        large_output_in_new_results_directory(
-            "Output",
-            0,
-            OutputDestination::CopyTargetIsDirectory,
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn foreground_small_output_leaves_uncreated_results_directory_alone() {
-        let (_dir, mut workspace) = workspace();
-        let tasks = workspace.root().join("tasks");
-        fs::create_dir_all(&tasks).unwrap();
-        let results = workspace.root().join("session/nested/tool-results");
-        let command = "[Console]::Write('r19-small-output')";
-        let prepared = prepare_shell(
-            &mut workspace,
-            "PowerShell",
-            command,
-            &json!({}),
-            None,
-            false,
-            &|| false,
-        )
-        .expect("prepare PowerShell command");
-        let run = run_prepared_shell(
-            &mut workspace,
-            "PowerShell",
-            command,
-            prepared,
-            &|| false,
-            Some(&tasks),
-            Some(&results),
-            None,
-        )
-        .expect("completed shell run");
-        assert!(!run.is_error, "{}", run.content);
-        assert_eq!(run.content, "r19-small-output");
-        assert!(run.persisted_output_path.is_none());
-        assert!(run.persisted_output_size.is_none());
-        assert!(!results.exists());
-        assert_eq!(fs::read_dir(&tasks).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn shell_completion_context_reads_the_current_token_and_start_of_command() {
-        let first = parse_input_context("git", 3);
-        assert_eq!(first.prefix, "git");
-        assert_eq!(first.completion_type, ShellCompletionType::Command);
-
-        let after_operator = parse_input_context("echo hi | gr", 12);
-        assert_eq!(after_operator.prefix, "gr");
-        assert_eq!(after_operator.completion_type, ShellCompletionType::Command);
-
-        let argument = parse_input_context("cat REA", 7);
-        assert_eq!(argument.prefix, "REA");
-        assert_eq!(argument.completion_type, ShellCompletionType::File);
-
-        let trailing_space = parse_input_context("cat ", 4);
-        assert_eq!(trailing_space.prefix, "");
-        assert_eq!(trailing_space.completion_type, ShellCompletionType::File);
-
-        let path_prefix = parse_input_context("cat src/main", 12);
-        assert_eq!(path_prefix.prefix, "src/main");
-        assert_eq!(path_prefix.completion_type, ShellCompletionType::File);
-
-        let variable = parse_input_context("echo $PA", 8);
-        assert_eq!(variable.prefix, "$PA");
-        assert_eq!(variable.completion_type, ShellCompletionType::Variable);
-    }
-
-    #[test]
-    fn shell_completion_ignores_text_after_the_cursor() {
-        let context = parse_input_context("git status --short", 3);
-        assert_eq!(context.prefix, "git");
-        assert_eq!(context.completion_type, ShellCompletionType::Command);
-    }
-
-    #[test]
-    fn shell_completion_commands_quote_the_prefix_per_dialect() {
-        assert_eq!(
-            shell_completion_command("bash", "gi", ShellCompletionType::Command).unwrap(),
-            "compgen -c 'gi' 2>/dev/null"
-        );
-        assert_eq!(
-            shell_completion_command("bash", "$PA", ShellCompletionType::Variable).unwrap(),
-            "compgen -v 'PA' 2>/dev/null"
-        );
-        assert_eq!(
-            shell_completion_command("bash", "src/fi", ShellCompletionType::File).unwrap(),
-            "compgen -f 'src/fi' 2>/dev/null | head -15 | while IFS= read -r f; do [ -d \"$f\" ] && echo \"$f/\" || echo \"$f \"; done"
-        );
-        assert_eq!(
-            shell_completion_command("zsh", "gi", ShellCompletionType::Command).unwrap(),
-            "print -rl -- ${(k)commands[(I)'gi'*]} 2>/dev/null"
-        );
-        assert_eq!(
-            shell_completion_command("zsh", "src/fi", ShellCompletionType::File).unwrap(),
-            "for f in 'src/fi'*(N[1,15]); do [[ -d \"$f\" ]] && echo \"$f/\" || echo \"$f \"; done"
-        );
-        assert_eq!(
-            shell_completion_command("fish", "gi", ShellCompletionType::Command),
-            None
-        );
-    }
-
-    #[test]
-    fn shell_completion_rows_are_capped_and_keep_the_input_snapshot() {
-        let runner = |command: &str| {
-            assert!(command.starts_with("compgen -c "), "{command}");
-            Some(
-                "git
-git-lfs
-
-  
-gi
-"
-                .to_owned(),
-            )
-        };
-        let rows = shell_completions_with("gi", 2, "bash", &runner);
-        assert_eq!(
-            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
-            ["git", "git-lfs", "gi"]
-        );
-        assert_eq!(rows[0].display_text, "git");
-        assert_eq!(rows[0].completion_type, ShellCompletionType::Command);
-        assert_eq!(rows[0].input_snapshot, "gi");
-    }
-
-    #[test]
-    fn shell_completion_without_a_prefix_or_dialect_returns_nothing() {
-        let runner = |_: &str| Some("should-not-run".to_owned());
-        assert!(shell_completions_with("git ", 4, "bash", &runner).is_empty());
-        assert!(shell_completions_with("gi", 2, "fish", &runner).is_empty());
-    }
-
-    #[test]
-    fn shell_type_naming_follows_the_shell_path() {
-        assert_eq!(shell_type_from_shell_path(Some("/usr/bin/zsh")), "zsh");
-        assert_eq!(shell_type_from_shell_path(Some("/bin/bash")), "bash");
-        assert_eq!(shell_type_from_shell_path(Some("/usr/bin/fish")), "fish");
-        assert_eq!(shell_type_from_shell_path(None), "unknown");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

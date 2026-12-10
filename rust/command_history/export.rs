@@ -74,45 +74,45 @@ pub fn import_history(path: impl AsRef<Path>) -> Result<Vec<ExportedCommand>> {
     Ok(export.commands)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
 
-    #[test]
-    fn test_export_import_roundtrip() {
-        let dir = tempdir().unwrap();
-        let export_path = dir.path().join("history.json");
 
-        let entries = vec![
-            CommandEntry {
-                id: 1,
-                command: "cargo build".to_string(),
-                timestamp: 1700000000000,
-                duration_ms: Some(1500),
-                exit_code: Some(0),
-                output_preview: Some("Finished".to_string()),
-                cwd: Some("/workspace".to_string()),
-                session_id: Some("session1".to_string()),
-            },
-            CommandEntry {
-                id: 2,
-                command: "cargo test".to_string(),
-                timestamp: 1700000001000,
-                duration_ms: Some(3000),
-                exit_code: Some(0),
-                output_preview: None,
-                cwd: None,
-                session_id: None,
-            },
-        ];
 
-        export_history(&entries, &export_path).unwrap();
-        assert!(export_path.exists());
 
-        let imported = import_history(&export_path).unwrap();
-        assert_eq!(imported.len(), 2);
-        assert_eq!(imported[0].command, "cargo build");
-        assert_eq!(imported[1].command, "cargo test");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

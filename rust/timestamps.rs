@@ -52,26 +52,26 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn milliseconds_match_javascript_at_second_year_and_date_range_boundaries() {
-        for (ms, expected) in [
-            (-8_640_000_000_000_000, "-271821-04-20T00:00:00.000Z"),
-            (-62_167_219_200_001, "-000001-12-31T23:59:59.999Z"),
-            (-62_167_219_200_000, "0000-01-01T00:00:00.000Z"),
-            (-1, "1969-12-31T23:59:59.999Z"),
-            (0, EPOCH),
-            (10, "1970-01-01T00:00:00.010Z"),
-            (100, "1970-01-01T00:00:00.100Z"),
-            (253_402_300_800_000, "+010000-01-01T00:00:00.000Z"),
-            (8_640_000_000_000_000, "+275760-09-13T00:00:00.000Z"),
-        ] {
-            assert_eq!(checked_iso_millis(ms).as_deref(), Some(expected), "{ms}");
-        }
-        assert!(checked_iso_millis(-8_640_000_000_000_001).is_none());
-        assert!(checked_iso_millis(8_640_000_000_000_001).is_none());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

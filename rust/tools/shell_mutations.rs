@@ -932,146 +932,146 @@ fn command_basename(word: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn bash_targets_of(command: &str) -> Vec<String> {
-        scan(ShellDialect::Bash, command).targets
-    }
 
-    fn powershell_targets_of(command: &str) -> Vec<String> {
-        scan(ShellDialect::PowerShell, command).targets
-    }
 
-    #[test]
-    fn bash_redirects_tee_and_sed_are_static_targets() {
-        assert_eq!(
-            bash_targets_of("echo hi > out.txt 2>> logs/app.log"),
-            ["out.txt", "logs/app.log"]
-        );
-        assert_eq!(bash_targets_of("echo hi | tee -a out.txt"), ["out.txt"]);
-        assert_eq!(bash_targets_of("sed -i 's/a/b/' notes.txt"), ["notes.txt"]);
-        assert!(bash_targets_of("echo hi > $OUT").is_empty());
-        assert!(bash_targets_of("echo hi > /dev/null").is_empty());
-        assert!(bash_targets_of("sed -n '1p' notes.txt").is_empty());
-    }
 
-    #[test]
-    fn bash_mutating_commands_name_their_paths() {
-        assert_eq!(bash_targets_of("cp a.txt b.txt"), ["b.txt"]);
-        assert_eq!(bash_targets_of("mv a.txt b.txt"), ["a.txt", "b.txt"]);
-        assert_eq!(bash_targets_of("rm -f a.txt b.txt"), ["a.txt", "b.txt"]);
-        assert_eq!(bash_targets_of("touch new.txt"), ["new.txt"]);
-        assert_eq!(bash_targets_of("chmod 755 script.sh"), ["script.sh"]);
-        assert_eq!(bash_targets_of("dd if=/dev/zero of=disk.img"), ["disk.img"]);
-        assert!(bash_targets_of("ls -la").is_empty());
-    }
 
-    #[test]
-    fn bash_script_bodies_are_reported_for_recursive_scanning() {
-        let parsed = scan(ShellDialect::Bash, "bash scripts/rewrite.sh");
-        assert_eq!(
-            parsed.scripts,
-            [NestedScript {
-                dialect: ShellDialect::Bash,
-                source: ScriptSource::File("scripts/rewrite.sh".to_string()),
-            }]
-        );
 
-        let parsed = scan(ShellDialect::Bash, "bash -lc 'printf after > notes.txt'");
-        assert_eq!(
-            parsed.scripts,
-            [NestedScript {
-                dialect: ShellDialect::Bash,
-                source: ScriptSource::Inline("printf after > notes.txt".to_string()),
-            }]
-        );
 
-        let parsed = scan(ShellDialect::Bash, "./run.sh");
-        assert_eq!(
-            parsed.scripts,
-            [NestedScript {
-                dialect: ShellDialect::Bash,
-                source: ScriptSource::File("./run.sh".to_string()),
-            }]
-        );
 
-        let parsed = scan(
-            ShellDialect::Bash,
-            "powershell -Command \"Set-Content notes.txt hi\"",
-        );
-        assert_eq!(
-            parsed.scripts,
-            [NestedScript {
-                dialect: ShellDialect::PowerShell,
-                source: ScriptSource::Inline("Set-Content notes.txt hi".to_string()),
-            }]
-        );
-    }
 
-    #[test]
-    fn powershell_write_cmdlets_and_redirections_are_targets() {
-        assert_eq!(
-            powershell_targets_of("Set-Content -Path notes.txt -Value after"),
-            ["notes.txt"]
-        );
-        assert_eq!(
-            powershell_targets_of("Add-Content -LiteralPath:notes.txt -Value x"),
-            ["notes.txt"]
-        );
-        assert_eq!(
-            powershell_targets_of("'x' | Out-File -FilePath out.txt -Encoding utf8"),
-            ["out.txt"]
-        );
-        assert_eq!(
-            powershell_targets_of("Remove-Item -Force notes.txt"),
-            ["notes.txt"]
-        );
-        assert_eq!(
-            powershell_targets_of("Copy-Item source.txt -Destination copy.txt"),
-            ["copy.txt"]
-        );
-        assert_eq!(
-            powershell_targets_of("Move-Item source.txt moved.txt"),
-            ["source.txt", "moved.txt"]
-        );
-        assert_eq!(powershell_targets_of("echo hi > out.txt"), ["out.txt"]);
-        assert!(powershell_targets_of("Get-ChildItem -Recurse").is_empty());
-        assert!(powershell_targets_of("Get-Content notes.txt").is_empty());
-        assert!(powershell_targets_of("Set-Content -Path $env:TEMP -Value x").is_empty());
-    }
 
-    #[test]
-    fn powershell_nested_scripts_are_reported() {
-        let parsed = scan(
-            ShellDialect::PowerShell,
-            "powershell -NoProfile -Command \"Set-Content notes.txt hi\"",
-        );
-        assert_eq!(
-            parsed.scripts,
-            [NestedScript {
-                dialect: ShellDialect::PowerShell,
-                source: ScriptSource::Inline("Set-Content notes.txt hi".to_string()),
-            }]
-        );
 
-        let parsed = scan(ShellDialect::PowerShell, ". .\\build.ps1");
-        assert_eq!(
-            parsed.scripts,
-            [NestedScript {
-                dialect: ShellDialect::PowerShell,
-                source: ScriptSource::File(".\\build.ps1".to_string()),
-            }]
-        );
 
-        let parsed = scan(ShellDialect::PowerShell, "iex 'Remove-Item notes.txt'");
-        assert_eq!(
-            parsed.scripts,
-            [NestedScript {
-                dialect: ShellDialect::PowerShell,
-                source: ScriptSource::Inline("Remove-Item notes.txt".to_string()),
-            }]
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

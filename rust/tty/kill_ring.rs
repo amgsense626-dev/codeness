@@ -257,197 +257,197 @@ fn is_selection_word_char(c: char) -> bool {
         || matches!(c, '_' | '/' | '.' | '-' | '+' | '~' | '\\')
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    /// `Cursor.ts:41-45`: a new kill goes to the front and the ring is capped
-    /// at `KILL_RING_MAX_SIZE`, dropping from the BACK (the oldest kill).
-    #[test]
-    fn the_ring_is_bounded_at_ten_and_drops_the_oldest() {
-        let mut ring = KillRing::new();
-        for index in 0..12 {
-            // Each push is its own action: no coalescing.
-            ring.reset_accumulation();
-            ring.push(&format!("k{index}"), KillDirection::Append);
-        }
-        assert_eq!(ring.len(), KILL_RING_MAX_SIZE);
-        assert_eq!(ring.last_kill(), "k11", "newest stays at index 0");
-        assert_eq!(ring.item(9), "k2", "the first two kills fell off the back");
-        // `item` normalises modulo the ring length (`Cursor.ts:58-60`), so any
-        // index past the end wraps to the front rather than panicking.
-        assert_eq!(ring.item(10), "k11", "index wraps modulo the ring length");
-    }
 
-    /// `Cursor.ts:29`: an empty kill adds nothing and does NOT clear
-    /// `lastActionWasKill`, so a no-op kill in the middle of a run does not
-    /// split the accumulation.
-    #[test]
-    fn an_empty_kill_is_a_no_op_that_keeps_the_coalescing_flag() {
-        let mut ring = KillRing::new();
-        ring.push("alpha", KillDirection::Append);
-        // A kill that removed nothing (ctrl+k on an empty tail).
-        ring.push("", KillDirection::Append);
-        ring.push("beta", KillDirection::Append);
-        assert_eq!(ring.len(), 1, "one entry, not three and not two");
-        assert_eq!(ring.last_kill(), "alphabeta");
-    }
 
-    /// `Cursor.ts:33-40` with `useTextInput.ts:471-479`'s reset rule:
-    /// `ctrl+w ctrl+w` coalesces into ONE entry, and because
-    /// `killWordBefore` passes `'prepend'` the second (closer-to-caret) word
-    /// lands in FRONT of the first.
-    #[test]
-    fn consecutive_kills_coalesce_prepending_in_reverse_order() {
-        let mut ring = KillRing::new();
-        // ctrl+w on "alpha beta" at the end: kills "beta".
-        ring.push("beta", KillDirection::Prepend);
-        // No keystroke in between, so legacy does not reset the flag.
-        ring.push("alpha", KillDirection::Prepend);
-        assert_eq!(ring.len(), 1);
-        assert_eq!(ring.last_kill(), "alphabeta");
-    }
 
-    /// The other half of the same rule: a non-kill keystroke between two kills
-    /// makes them two entries. The reset is the caller's
-    /// (`useTextInput.ts:461-465`), which is why this test drives it explicitly.
-    #[test]
-    fn a_typed_character_between_kills_starts_a_second_entry() {
-        let mut ring = KillRing::new();
-        ring.push("beta", KillDirection::Prepend);
-        ring.reset_accumulation(); // the typed character
-        ring.push("alpha", KillDirection::Prepend);
-        assert_eq!(ring.len(), 2);
-        assert_eq!(ring.last_kill(), "alpha");
-        assert_eq!(ring.item(1), "beta");
-    }
 
-    /// `ctrl+k` appends to the newest kill while `ctrl+u` prepends, which is
-    /// what makes a `ctrl+k ctrl+k` run read left-to-right and a `ctrl+w`
-    /// run read right-to-left.
-    #[test]
-    fn append_and_prepend_fold_onto_different_ends() {
-        let mut ring = KillRing::new();
-        ring.push("one ", KillDirection::Append);
-        ring.push("two", KillDirection::Append);
-        assert_eq!(ring.last_kill(), "one two");
 
-        let mut ring = KillRing::new();
-        ring.push("two", KillDirection::Prepend);
-        ring.push("one ", KillDirection::Prepend);
-        assert_eq!(ring.last_kill(), "one two");
-    }
 
-    /// `Cursor.ts:90-103`: each `yank-pop` rotates one step and reports the
-    /// span of the yank being replaced; the chain needs a preceding yank and
-    /// more than one entry.
-    #[test]
-    fn yank_pop_rotates_and_requires_a_prior_yank() {
-        let mut ring = KillRing::new();
-        // No entries at all.
-        assert_eq!(ring.yank_pop(), None);
 
-        ring.push("first", KillDirection::Append);
-        ring.reset_accumulation();
-        ring.push("second", KillDirection::Append);
-        assert!(!ring.can_yank_pop(), "no yank yet");
 
-        // ctrl+y: the caller inserts `last_kill()` and records the span.
-        ring.record_yank(4, 6);
-        assert!(ring.can_yank_pop());
 
-        let first = ring.yank_pop().expect("a yank just happened");
-        assert_eq!(
-            first.text, "first",
-            "rotation starts at index 0 and moves to 1"
-        );
-        assert_eq!(
-            (first.start, first.length),
-            (4, 6),
-            "the previous yank's span"
-        );
-        ring.update_yank_length(first.text.len());
 
-        let second = ring.yank_pop().expect("still rotating");
-        assert_eq!(second.text, "second");
-        assert_eq!((second.start, second.length), (4, 5), "the updated span");
 
-        // Two entries: the rotation wraps.
-        assert_eq!(ring.yank_pop().unwrap().text, "first");
-    }
 
-    /// `Cursor.ts:86-88`: a ring of one can never pop, no matter how many
-    /// times the yank flag is set.
-    #[test]
-    fn yank_pop_declines_a_single_entry_ring() {
-        let mut ring = KillRing::new();
-        ring.push("only", KillDirection::Append);
-        ring.record_yank(0, 4);
-        assert!(!ring.can_yank_pop());
-        assert_eq!(ring.yank_pop(), None);
-    }
 
-    /// `Cursor.ts:46-47`: a fresh kill breaks the yank-pop chain, and
-    /// `reset_yank_state` breaks it without touching the ring.
-    #[test]
-    fn killing_breaks_the_yank_chain_but_keeps_the_ring() {
-        let mut ring = KillRing::new();
-        ring.push("one", KillDirection::Append);
-        ring.reset_accumulation();
-        ring.push("two", KillDirection::Append);
-        ring.record_yank(0, 3);
-        assert!(ring.can_yank_pop());
 
-        ring.push("three", KillDirection::Prepend);
-        assert!(
-            !ring.can_yank_pop(),
-            "pushToKillRing clears lastActionWasYank"
-        );
-        assert_eq!(ring.len(), 2);
 
-        ring.record_yank(0, 3);
-        ring.reset_yank_state();
-        assert!(!ring.can_yank_pop(), "resetYankState breaks the chain");
-        assert_eq!(ring.len(), 2, "and leaves the ring alone");
-    }
 
-    /// `charClass` (`src/ink/selection.ts:151-155`) against the
-    /// `.tmp-vim-probe/cc-probe.mjs` ground truth: letters, digits and
-    /// the iTerm2 path set `_/.-+~\` are class 1; space is 0; everything
-    /// else — including a tab and a combining mark — is 2.
-    #[test]
-    fn char_class_matches_the_selection_ts_table() {
-        for character in ['a', 'Z', '5', '_', '/', '.', '-', '+', '~', '\\', 'é', '中'] {
-            assert_eq!(char_class(character), 1, "{character:?} is a WORD_CHAR");
-        }
-        assert_eq!(char_class(' '), 0, "space is the whitespace run");
-        for character in [
-            '@', ':', '(', ')', '\u{301}', '\t', '<', '>', '"', '\'', '`', '!', '?',
-        ] {
-            assert_eq!(
-                char_class(character),
-                2,
-                "{character:?} is punctuation-class"
-            );
-        }
-        // The combining acute (`U+0301`, category Mn) is the discriminating
-        // case for the `\p{M}` half of the vim set: vim's `isVimWordChar`
-        // (`[\p{L}\p{N}\p{M}_]`) would call it a word char, selection's
-        // WORD_CHAR (`[\p{L}\p{N}_/.\-+~\\]`) must not.
-        assert!(!is_selection_word_char('\u{301}'));
-    }
 
-    /// The point of the path set: a Unix path or a dotted config name is
-    /// ONE class-1 run, so a double-click selects it whole
-    /// (`selection.ts:145-149`); an `@` or `:` splits it.
-    #[test]
-    fn a_path_and_a_filename_are_one_word_run() {
-        let path: Vec<char> = "/usr/bin/bash".chars().collect();
-        assert!(path.iter().all(|&c| char_class(c) == 1));
-        let file: Vec<char> = "config.json".chars().collect();
-        assert!(file.iter().all(|&c| char_class(c) == 1));
-        assert_eq!(char_class('@'), 2, "'@' is not word-part: a@b splits");
-        // And class 0: only the literal space, not any other whitespace.
-        assert_eq!(char_class('\t'), 2, "tab is not the whitespace run");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -740,8 +740,13 @@ def prepare_payload(root: Path) -> dict[str, bytes]:
         guarded = '#[cfg(all(test, feature = "hot-path-probes"))]'
         if perf.count(old) == 1 and guarded not in perf:
             perf = perf.replace(old, guarded)
-        elif old in perf or perf.count(guarded) != 1:
+        elif old in perf or perf.count(guarded) > 1:
             raise ExportError("hot-path test declaration changed; review source export")
+        elif guarded not in perf and (
+            "hot_paths" in perf
+            or any(line.strip() and not line.lstrip().startswith("//!") for line in perf.splitlines())
+        ):
+            raise ExportError("unexpected code in production-only performance module")
         payload[perf_path] = perf.encode()
     payload.update({
         "README.md": SOURCE_README.encode(),

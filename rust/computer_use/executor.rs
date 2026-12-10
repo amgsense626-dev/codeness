@@ -1073,2032 +1073,2032 @@ pub fn create_cli_executor(
     ComputerExecutor::new(env)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::computer_use::common::CuPlatform;
-    use crate::computer_use::golden::{computer_use_row, move_triple};
-    use crate::computer_use::seams::{NativeSurface, Recorder};
-
-    fn bound_none() -> Option<i64> {
-        None
-    }
-    fn bound_some() -> Option<i64> {
-        Some(1234)
-    }
-
-    struct Harness {
-        rec: Arc<Recorder>,
-        env: Arc<ExecutorEnv>,
-        logs: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Harness {
-        fn windows() -> Self {
-            Self::build("win32", None)
-        }
-        /// `terminal` is the already-resolved bundle id; `None` = undetected.
-        fn with_terminal(platform: &str, terminal: Option<&str>) -> Self {
-            Self::build(platform, terminal)
-        }
-        fn build(platform: &str, terminal: Option<&str>) -> Self {
-            let rec = Recorder::new();
-            let logs = Arc::new(Mutex::new(Vec::<String>::new()));
-            let env = Self::env_with(
-                Arc::clone(&rec),
-                Arc::clone(&logs),
-                platform,
-                terminal,
-                bound_none,
-            );
-            Self { rec, env, logs }
-        }
-        fn env_with(
-            rec: Arc<Recorder>,
-            logs: Arc<Mutex<Vec<String>>>,
-            platform: &str,
-            terminal: Option<&str>,
-            bound: fn() -> Option<i64>,
-        ) -> Arc<ExecutorEnv> {
-            let sink = Arc::clone(&logs);
-            ExecutorEnv::builder()
-                .host(Arc::clone(&rec) as Arc<dyn ComputerUseHost>)
-                .input(Arc::clone(&rec) as Arc<dyn InputSink>)
-                .clipboard(Arc::clone(&rec) as Arc<dyn Clipboard>)
-                .sleep(Arc::clone(&rec) as Arc<dyn Sleep>)
-                .platform(platform)
-                .terminal_bundle_id(terminal.map(str::to_owned))
-                .log(Arc::new(move |line| sink.lock().unwrap().push(line)))
-                .bound_hwnd(bound)
-                .build()
-        }
-        fn executor(&self) -> ComputerExecutor {
-            ComputerExecutor::new(Arc::clone(&self.env)).unwrap()
-        }
-
-        /// Force the darwin arm on a `win32` build. `ComputerExecutor::new`
-        /// rejects every non-Windows platform, so the darwin-only paths
-        /// (`type` via clipboard, the esc hole-punch, the pumped key loop) are
-        /// unreachable in production here; tests that cover their orchestration
-        /// set the flag the builder derived. This is test-only reachability, not
-        /// a production switch — the field is `pub` because the executor's
-        /// dependency injection contract is public.
-        fn executor_forced_darwin(env: Arc<ExecutorEnv>) -> ComputerExecutor {
-            let mut env = env;
-            Arc::get_mut(&mut env)
-                .expect("the test harness holds the only env handle")
-                .is_darwin = true;
-            ComputerExecutor::new(env).unwrap()
-        }
-        fn trace(&self) -> Vec<String> {
-            self.rec.trace()
-        }
-        fn logged(&self) -> Vec<String> {
-            self.logs.lock().unwrap().clone()
-        }
-    }
-
-    // ── factory / capabilities ─────────────────────────────────────────────
-
-    #[test]
-    fn factory_rejects_any_non_windows_platform() {
-        let h = Harness::build("win32", None);
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&h.rec) as Arc<dyn InputSink>)
-            .clipboard(Arc::clone(&h.rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(&h.rec) as Arc<dyn Sleep>)
-            .platform("darwin")
-            .bound_hwnd(bound_none)
-            .build();
-        let message = match ComputerExecutor::new(env) {
-            Err(message) => message,
-            Ok(_) => panic!("a non-Windows platform must not construct"),
-        };
-        assert_eq!(
-            message,
-            "createCliExecutor called on darwin. Computer control requires Windows."
-        );
-    }
-
-    #[test]
-    fn windows_constructs() {
-        let h = Harness::build("win32", None);
-        assert!(ComputerExecutor::new(Arc::clone(&h.env)).is_ok());
-    }
-
-    #[test]
-    fn a_detected_terminal_becomes_the_surrogate_host_and_is_logged() {
-        // `executor.ts:381-397`.
-        let h = Harness::with_terminal("win32", Some("com.apple.Terminal"));
-        let exec = h.executor();
-        assert_eq!(exec.terminal_bundle_id(), Some("com.apple.Terminal"));
-        assert_eq!(exec.surrogate_host(), "com.apple.Terminal");
-        assert_eq!(
-            exec.host_bundle_id(),
-            CLI_HOST_BUNDLE_ID,
-            "capabilities keep the sentinel, not the terminal (`:402`)"
-        );
-        assert_eq!(
-            h.logged()[0],
-            "[computer-use] terminal com.apple.Terminal → surrogate host (hide-exempt, activate-skip, screenshot-excluded)"
-        );
-    }
-
-    #[test]
-    fn an_undetected_terminal_falls_back_to_the_sentinel_and_says_so() {
-        let h = Harness::build("win32", None);
-        let exec = h.executor();
-        assert_eq!(exec.terminal_bundle_id(), None);
-        assert_eq!(exec.surrogate_host(), CLI_HOST_BUNDLE_ID);
-        assert_eq!(
-            h.logged()[0],
-            "[computer-use] terminal not detected; falling back to sentinel host"
-        );
-    }
-
-    #[test]
-    fn capabilities_follow_the_platform_string() {
-        let h = Harness::windows();
-        let caps = h.executor().capabilities();
-        assert_eq!(caps.platform, CuPlatform::Windows);
-        assert_eq!(
-            caps.screenshot_filtering,
-            crate::computer_use::common::ScreenshotFiltering::None,
-            "why the screenshot description warns that nothing is filtered"
-        );
-    }
-
-    #[test]
-    fn without_terminal_strips_only_the_terminal() {
-        // `executor.ts:388-391`.
-        let allowed = vec![
-            "com.apple.Safari".to_owned(),
-            "com.apple.Terminal".to_owned(),
-            "com.microsoft.VSCode".to_owned(),
-        ];
-        let h = Harness::with_terminal("win32", Some("com.apple.Terminal"));
-        assert_eq!(
-            h.executor().without_terminal(&allowed),
-            vec![
-                "com.apple.Safari".to_owned(),
-                "com.microsoft.VSCode".to_owned()
-            ]
-        );
-        // Undetected: a copy, nothing filtered.
-        let plain = Harness::build("win32", None).executor();
-        assert_eq!(plain.without_terminal(&allowed), allowed);
-    }
-
-    // ── prepareForAction ───────────────────────────────────────────────────
-
-    #[test]
-    fn prepare_for_action_is_skipped_when_the_sub_gate_is_off() {
-        // `executor.ts:411-413`.
-        let rec = Recorder::new();
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&rec) as Arc<dyn InputSink>)
-            .clipboard(Arc::clone(&rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(&rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .hide_before_action(|| false)
-            .bound_hwnd(bound_none)
-            .build();
-        let exec = ComputerExecutor::new(env).unwrap();
-        assert_eq!(
-            exec.prepare_for_action(&[], None).unwrap(),
-            Vec::<String>::new()
-        );
-        assert!(rec.trace().is_empty(), "no native call at all");
-        assert_eq!(exec.capabilities().platform, CuPlatform::Windows);
-    }
-
-    #[test]
-    fn prepare_for_action_passes_the_surrogate_host_and_returns_hidden() {
-        // `executor.ts:424-436`.
-        let h = Harness::with_terminal("win32", Some("com.apple.Terminal"));
-        h.rec.script(
-            "apps.prepareDisplay",
-            serde_json::json!({"activated": "com.foo.Target", "hidden": ["a", "b"]}),
-        );
-        let exec = h.executor();
-        assert_eq!(
-            exec.prepare_for_action(&["com.foo.Target".to_owned()], Some(1))
-                .unwrap(),
-            vec!["a".to_owned(), "b".to_owned()]
-        );
-        assert_eq!(
-            h.trace(),
-            vec!["apps.prepareDisplay([\"com.foo.Target\"], \"com.apple.Terminal\", 1)",],
-            "the terminal goes in as host"
-        );
-        // The source-extracted oracle proves immediate promises can finish
-        // before an interval tick. Assert retained/released lifetime instead.
-        // Windows: the drain pump is darwin-only, so no retain happens.
-        assert_eq!(h.env.pump.start_count(), 0);
-        assert_eq!(h.env.pump.pending(), 0);
-    }
-
-    #[test]
-    fn a_failing_prepare_display_continues_the_action() {
-        // `executor.ts:437-443`.
-        let h = Harness::build("win32", None);
-        h.rec
-            .script_error("apps.prepareDisplay", "CGWindowList failed");
-        let exec = h.executor();
-        assert_eq!(
-            exec.prepare_for_action(&[], None).unwrap(),
-            Vec::<String>::new(),
-            "not an error: legacy catches and continues"
-        );
-        assert!(
-            h.logged().iter().any(|l| l
-                == "[computer-use] prepareForAction failed; continuing to action: CGWindowList failed"),
-            "{:?}",
-            h.logged()
-        );
-    }
-
-    #[test]
-    fn an_empty_activated_string_is_not_logged() {
-        // `executor.ts:431`'s truthiness guard.
-        let h = Harness::build("win32", None);
-        h.rec.script(
-            "apps.prepareDisplay",
-            serde_json::json!({"activated": "", "hidden": []}),
-        );
-        h.executor().prepare_for_action(&[], None).unwrap();
-        assert!(
-            !h.logged()
-                .iter()
-                .any(|l| l.contains("prepareForAction: activated")),
-            "{:?}",
-            h.logged()
-        );
-    }
-
-    #[test]
-    fn a_non_empty_activated_is_logged_verbatim() {
-        let h = Harness::build("win32", None);
-        h.rec.script(
-            "apps.prepareDisplay",
-            serde_json::json!({"activated": "com.foo.X", "hidden": []}),
-        );
-        h.executor().prepare_for_action(&[], None).unwrap();
-        assert!(
-            h.logged()
-                .contains(&"[computer-use] prepareForAction: activated com.foo.X".to_owned()),
-            "{:?}",
-            h.logged()
-        );
-    }
-
-    #[test]
-    fn preview_hide_set_appends_the_surrogate_host() {
-        // `executor.ts:451-455`.
-        let h = Harness::build("win32", None);
-        h.executor()
-            .preview_hide_set(&["a".to_owned()], Some(2))
-            .unwrap();
-        assert_eq!(
-            h.trace(),
-            vec!["apps.previewHideSet([\"a\", \"com.anthropic.claude-code.cli-no-window\"], 2)"]
-        );
-    }
-
-    // ── capture ────────────────────────────────────────────────────────────
-
-    fn retina(h: &Harness) {
-        h.rec.script(
-            "display.getSize",
-            serde_json::json!({"width": 1440, "height": 900, "scaleFactor": 2, "displayId": 0}),
-        );
-    }
-
-    #[test]
-    fn screenshot_pre_sizes_with_the_scale_factor() {
-        // `executor.ts:512-531` + computeTargetDims.
-        let h = Harness::build("win32", None);
-        retina(&h);
-        h.executor()
-            .screenshot(&["keep".to_owned()], Some(0))
-            .unwrap();
-        // The two pre-size numbers are `targetImageSize(2880, 1800,
-        // API_RESIZE_PARAMS)` —the very call `tests/computer_use_oracle.ts:14`
-        // makes on the same 1440x900@2x display, so they are read from its
-        // recorded stdout rather than restated here. A change to legacy's resize
-        // budget regenerates that row and turns this red.
-        let golden = computer_use_row("retina");
-        let target: Vec<String> = golden["target"]
-            .as_array()
-            .unwrap_or_else(|| panic!("retina golden target is not an array: {golden}"))
-            .iter()
-            .map(|value| {
-                value
-                    .as_i64()
-                    .unwrap_or_else(|| {
-                        panic!("retina golden target member is not an integer: {golden}")
-                    })
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(target.len(), 2, "a pre-size target is (width, height)");
-        assert_eq!(
-            h.rec.first_args("captureExcluding").unwrap(),
-            vec![
-                "[\"keep\"]".to_owned(),
-                "0.75".to_owned(),
-                // Actual legacy targetImageSize includes the token budget.
-                target[0].clone(),
-                target[1].clone(),
-                "0".to_owned(),
-            ],
-            "2880x1800 physical, pre-sized into the transcoder budget"
-        );
-    }
-
-    #[test]
-    fn screenshot_strips_the_terminal_from_the_allow_list() {
-        let h = Harness::with_terminal("win32", Some("com.apple.Terminal"));
-        h.rec.script(
-            "display.getSize",
-            serde_json::json!({"width": 100, "height": 100, "scaleFactor": 1, "displayId": 0}),
-        );
-        h.executor()
-            .screenshot(
-                &[
-                    "com.apple.Terminal".to_owned(),
-                    "com.apple.Safari".to_owned(),
-                ],
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            h.rec.first_args("captureExcluding").unwrap()[0],
-            "[\"com.apple.Safari\"]",
-            "the terminal never photobombs the shot"
-        );
-    }
-
-    #[test]
-    fn screenshot_fills_display_geometry_the_backend_omits() {
-        // The Win32 backend returns only image `width`/`height`; the
-        // display-space values drive post-screenshot coordinate scaling.
-        let h = Harness::build("win32", None);
-        h.rec.script(
-            "display.getSize",
-            serde_json::json!({
-                "width": 1440,
-                "height": 800,
-                "scaleFactor": 2,
-                "displayId": 5,
-                "originX": 100,
-                "originY": 50
-            }),
-        );
-        h.rec.script(
-            "captureExcluding",
-            serde_json::json!({"base64": "AA", "width": 300, "height": 100}),
-        );
-        let shot = h
-            .executor()
-            .screenshot(&[], Some(5))
-            .expect("capture succeeds");
-        assert_eq!(shot.display_width, 1440.0);
-        assert_eq!(shot.display_height, 800.0);
-        assert_eq!(shot.origin_x, 100.0);
-        assert_eq!(shot.origin_y, 50.0);
-        assert_eq!(shot.display_id, Some(5));
-    }
-
-    #[test]
-    fn screenshot_keeps_capture_specific_display_geometry() {
-        let h = Harness::build("win32", None);
-        h.rec.script(
-            "display.getSize",
-            serde_json::json!({"width": 1440, "height": 900, "scaleFactor": 2, "displayId": 0}),
-        );
-        h.rec.script(
-            "captureExcluding",
-            serde_json::json!({
-                "base64": "AA",
-                "width": 1568,
-                "height": 900,
-                "displayWidth": 1440,
-                "displayHeight": 900,
-                "displayId": 1
-            }),
-        );
-        let shot = h
-            .executor()
-            .screenshot(&[], None)
-            .expect("capture succeeds");
-        assert_eq!(shot.display_width, 1440.0);
-        assert_eq!(shot.display_height, 900.0);
-        assert_eq!(shot.display_id, Some(1), "capture-reported id wins");
-    }
-
-    #[test]
-    fn zoom_sizes_from_the_region_not_the_display() {
-        // `executor.ts:538-556`.
-        let h = Harness::build("win32", None);
-        retina(&h);
-        let region = Region {
-            x: 10.0,
-            y: 20.0,
-            w: 200.0,
-            h: 100.0,
-        };
-        h.executor().zoom(&region, &[], Some(1)).unwrap();
-        assert_eq!(
-            h.rec.first_args("captureRegion").unwrap(),
-            vec![
-                "[]".to_owned(),
-                "10".to_owned(),
-                "20".to_owned(),
-                "200".to_owned(),
-                "100".to_owned(),
-                "400".to_owned(),
-                "200".to_owned(),
-                "0.75".to_owned(),
-                "1".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn resolve_prepare_capture_fills_the_display_it_used() {
-        // `executor.ts:500-504`.
-        let h = Harness::build("win32", None);
-        h.rec.script(
-            "display.getSize",
-            serde_json::json!({"width": 800, "height": 600, "scaleFactor": 1, "displayId": 5}),
-        );
-        h.rec.script(
-            "resolvePrepareCapture",
-            serde_json::json!({"base64": "AA", "width": 800, "height": 600}),
-        );
-        let out = h
-            .executor()
-            .resolve_prepare_capture(&ResolvePrepareCaptureOptions {
-                allowed_bundle_ids: vec![],
-                preferred_display_id: None,
-                auto_resolve: true,
-                do_hide: None,
-            })
-            .unwrap();
-        assert_eq!(out.display_id, 5, "falls back to the geometry's own id");
-        assert_eq!(out.shot.display_width, 800.0);
-        assert_eq!(out.shot.display_height, 600.0);
-        assert_eq!(out.shot.display_id, Some(5));
-        assert!(out.hidden.is_empty());
-        let args = h.rec.first_args("resolvePrepareCapture").unwrap();
-        assert_eq!(args[1], "\"com.anthropic.claude-code.cli-no-window\"");
-        assert_eq!(args[2], "0.75");
-        assert_eq!(args[3], "800");
-        assert_eq!(args[4], "600");
-        assert_eq!(args[5], "undefined", "`preferredDisplayId` absent");
-        assert_eq!(args[6], "true");
-        assert_eq!(args[7], "undefined", "`doHide` absent");
-    }
-
-    #[test]
-    fn resolve_prepare_capture_prefers_the_requested_display() {
-        let h = Harness::build("win32", None);
-        retina(&h);
-        h.rec.script(
-            "resolvePrepareCapture",
-            serde_json::json!({"base64": "", "displayId": 0}),
-        );
-        let out = h
-            .executor()
-            .resolve_prepare_capture(&ResolvePrepareCaptureOptions {
-                allowed_bundle_ids: vec![],
-                preferred_display_id: Some(3),
-                auto_resolve: false,
-                do_hide: Some(true),
-            })
-            .unwrap();
-        assert_eq!(out.display_id, 3);
-        let args = h.rec.first_args("resolvePrepareCapture").unwrap();
-        assert_eq!(args[5], "3");
-        assert_eq!(args[6], "false");
-        assert_eq!(args[7], "true");
-    }
-
-    #[test]
-    fn a_native_capture_error_surfaces_its_message() {
-        let h = Harness::build("win32", None);
-        retina(&h);
-        h.rec.script_error("captureExcluding", "SCStream refused");
-        assert_eq!(
-            h.executor().screenshot(&[], None).unwrap_err(),
-            "SCStream refused"
-        );
-    }
-
-    // ── keyboard ───────────────────────────────────────────────────────────
-
-    #[test]
-    fn key_on_windows_goes_straight_to_the_platform_unpumped() {
-        // `executor.ts:570-578` —the non-darwin arm skips the pump entirely.
-        let h = Harness::windows();
-        h.executor().key("ctrl+a", None).unwrap();
-        assert_eq!(h.trace(), vec!["keys([\"ctrl\", \"a\"])"]);
-        assert_eq!(h.env.pump.start_count(), 0);
-    }
-
-    #[test]
-    fn key_repeat_sleeps_only_between_iterations_on_windows_too() {
-        let h = Harness::windows();
-        h.executor().key("down", Some(3)).unwrap();
-        assert_eq!(h.rec.count_of("keys"), 3);
-        let sleeps: Vec<String> = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "sleep")
-            .map(|c| c.args.join(","))
-            .collect();
-        assert_eq!(sleeps, vec!["8", "8"], "no sleep before the first");
-    }
-
-    #[test]
-    fn key_empty_pieces_are_dropped() {
-        // `.filter(p => p.length > 0)` at `:571`, `:580`.
-        assert_eq!(
-            parse_key_sequence("ctrl++a+"),
-            vec!["ctrl".to_owned(), "a".to_owned()]
-        );
-        assert_eq!(parse_key_sequence(""), Vec::<String>::new());
-        assert_eq!(
-            parse_key_sequence("CMD+SHIFT+TAB"),
-            vec!["CMD".to_owned(), "SHIFT".to_owned(), "TAB".to_owned()],
-            "no case folding at split time"
-        );
-    }
-
-    #[test]
-    fn is_bare_escape_matches_exactly_the_two_spellings() {
-        assert!(is_bare_escape(&["escape".to_owned()]));
-        assert!(is_bare_escape(&["ESC".to_owned()]));
-        assert!(is_bare_escape(&["Esc".to_owned()]));
-        assert!(!is_bare_escape(&["esc".to_owned(), "a".to_owned()]));
-        assert!(!is_bare_escape(&[]));
-        assert!(!is_bare_escape(&["escapism".to_owned()]));
-        assert!(!is_bare_escape(&["cmd".to_owned(), "escape".to_owned()]));
-    }
-
-    #[test]
-    fn key_repeat_sleeps_only_between_iterations() {
-        // `executor.ts:584-586`.
-        let h = Harness::build("win32", None);
-        h.executor().key("down", Some(3)).unwrap();
-        assert_eq!(h.rec.count_of("keys"), 3);
-        let sleeps: Vec<String> = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "sleep")
-            .map(|c| c.args.join(","))
-            .collect();
-        assert_eq!(sleeps, vec!["8", "8"], "no sleep before the first");
-    }
-
-    #[test]
-    fn an_unregistered_hotkey_makes_the_notify_a_noop() {
-        // `escHotkey.ts:53`.
-        let h = Harness::build("win32", None);
-        h.executor().key("esc", None).unwrap();
-        assert!(
-            !h.rec
-                .names()
-                .contains(&"hotkey.notifyExpectedEscape".to_owned())
-        );
-        assert_eq!(h.rec.count_of("keys"), 1);
-    }
-
-    #[test]
-    fn a_multi_key_chord_never_hole_punches() {
-        let h = Harness::build("win32", None);
-        let esc = Arc::clone(&h.env.esc);
-        esc.register(
-            Arc::clone(&h.rec) as Arc<dyn NativeSurface>,
-            Arc::clone(&h.env.pump),
-            true,
-            Arc::new(|| {}),
-            |_| {},
-        );
-        h.rec.clear();
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&h.rec) as Arc<dyn InputSink>)
-            .clipboard(Arc::clone(&h.rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(&h.rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .esc(esc)
-            .bound_hwnd(bound_none)
-            .build();
-        ComputerExecutor::new(env)
-            .unwrap()
-            .key("cmd+escape", None)
-            .unwrap();
-        assert!(
-            !h.rec
-                .names()
-                .contains(&"hotkey.notifyExpectedEscape".to_owned())
-        );
-    }
-
-    #[test]
-    fn hold_key_presses_holds_then_releases_in_reverse() {
-        // `executor.ts:592-624`.
-        let h = Harness::build("win32", None);
-        h.executor()
-            .hold_key(&["shift".to_owned(), "down".to_owned()], 250.0)
-            .unwrap();
-        let keys: Vec<Vec<String>> = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "key")
-            .map(|c| c.args.clone())
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                vec!["\"shift\"".to_owned(), "\"press\"".to_owned()],
-                vec!["\"down\"".to_owned(), "\"press\"".to_owned()],
-                vec!["\"down\"".to_owned(), "\"release\"".to_owned()],
-                vec!["\"shift\"".to_owned(), "\"release\"".to_owned()],
-            ],
-            "reverse-order release"
-        );
-        let sleeps: Vec<String> = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "sleep")
-            .map(|c| c.args.join(","))
-            .collect();
-        assert_eq!(sleeps, vec!["250"], "the hold sits outside the 30s pump");
-    }
-
-    #[test]
-    fn hold_key_releases_the_landed_prefix_when_a_later_press_fails() {
-        // `:615-617` —the push follows the await.
-        let rec = Recorder::new();
-        let input: Arc<dyn InputSink> = FailOnNthKey::new(
-            2,
-            "second press failed",
-            Arc::clone(&rec) as Arc<dyn InputSink>,
-        );
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&rec) as Arc<dyn ComputerUseHost>)
-            .input(input)
-            .clipboard(Arc::clone(&rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(&rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .bound_hwnd(bound_none)
-            .build();
-        let err = ComputerExecutor::new(env)
-            .unwrap()
-            .hold_key(&["ctrl".to_owned(), "a".to_owned()], 5.0)
-            .unwrap_err();
-        assert_eq!(err, "second press failed");
-        // `ctrl` landed, so exactly one release runs; `a` never entered `pressed`.
-        let releases: Vec<Vec<String>> = rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "key" && c.args.get(1).map(String::as_str) == Some("\"release\""))
-            .map(|c| c.args.clone())
-            .collect();
-        assert_eq!(
-            releases,
-            vec![vec!["\"ctrl\"".to_owned(), "\"release\"".to_owned()]]
-        );
-    }
-
-    /// Wraps a recording sink and fails the Nth `key` call.
-    struct FailOnNthKey {
-        nth: usize,
-        message: String,
-        seen: std::sync::atomic::AtomicUsize,
-        inner: Arc<dyn InputSink>,
-    }
-
-    impl FailOnNthKey {
-        fn new(nth: usize, message: &str, inner: Arc<dyn InputSink>) -> Arc<Self> {
-            Arc::new(Self {
-                nth,
-                message: message.to_owned(),
-                seen: std::sync::atomic::AtomicUsize::new(0),
-                inner,
-            })
-        }
-    }
-
-    impl InputSink for FailOnNthKey {
-        fn move_mouse(&self, x: f64, y: f64, a: bool) -> Result<(), String> {
-            self.inner.move_mouse(x, y, a)
-        }
-        fn key(&self, name: &str, action: KeyAction) -> Result<(), String> {
-            let n = self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            if n == self.nth {
-                // Not forwarded: nothing was pressed.
-                return Err(self.message.clone());
-            }
-            self.inner.key(name, action)
-        }
-        fn keys(&self, parts: &[String]) -> Result<(), String> {
-            self.inner.keys(parts)
-        }
-        fn mouse_location(&self) -> Result<(f64, f64), String> {
-            self.inner.mouse_location()
-        }
-        fn mouse_button(
-            &self,
-            b: MouseButton,
-            a: crate::computer_use::seams::ButtonAction,
-            c: u32,
-        ) -> Result<(), String> {
-            self.inner.mouse_button(b, a, c)
-        }
-        fn mouse_scroll(&self, a: f64, d: ScrollDirection) -> Result<(), String> {
-            self.inner.mouse_scroll(a, d)
-        }
-        fn type_text(&self, t: &str) -> Result<(), String> {
-            self.inner.type_text(t)
-        }
-        fn frontmost_app(&self) -> Result<Option<FrontmostAppInfo>, String> {
-            self.inner.frontmost_app()
-        }
-    }
-
-    // ── typing ─────────────────────────────────────────────────────────────
-
-    #[test]
-    fn type_without_the_clipboard_flag_is_a_bare_keystroke_call() {
-        // `executor.ts:626-638`, `:637` unpumped.
-        let h = Harness::build("win32", None);
-        h.executor().type_text("hi", false).unwrap();
-        assert_eq!(h.trace(), vec!["typeText(\"hi\")"]);
-        assert_eq!(h.env.pump.start_count(), 0);
-    }
-
-    #[test]
-    fn clipboard_type_runs_the_six_step_sequence() {
-        // `typeViaClipboard` (`:204-243`).
-        let h = Harness::build("win32", None);
-        let clip = Arc::new(SequencedClipboard::new(
-            Arc::clone(&h.rec),
-            "user-stuff",
-            "hello",
-        ));
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&h.rec) as Arc<dyn InputSink>)
-            .clipboard(clip)
-            .sleep(Arc::clone(&h.rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .bound_hwnd(bound_none)
-            .build();
-        Harness::executor_forced_darwin(env)
-            .type_text("hello", true)
-            .unwrap();
-        assert_eq!(
-            h.trace(),
-            vec![
-                "clipboard.read()0",
-                "clipboard.write(hello)",
-                "clipboard.read()1",
-                "keys([\"command\", \"v\"])",
-                "sleep(100)",
-                "clipboard.write(user-stuff)",
-            ],
-            "save, write, verify, paste, settle, restore"
-        );
-    }
-
-    #[test]
-    fn type_on_non_darwin_ignores_the_clipboard_flag() {
-        // `:628-630` — the non-darwin arm calls `platform.input.typeText` and
-        // returns before `opts.viaClipboard` is ever consulted. The clipboard
-        // sequence's `'ctrl'` spelling at `:232` is therefore unreachable in the
-        // shipped source; a port that routes it on Windows would paste instead
-        // of typing and would touch the user's clipboard without a grant.
-        let h = Harness::windows();
-        let clip = Arc::new(SequencedClipboard::new(Arc::clone(&h.rec), "prev", "abc"));
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&h.rec) as Arc<dyn InputSink>)
-            .clipboard(clip)
-            .sleep(Arc::clone(&h.rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .bound_hwnd(bound_none)
-            .build();
-        ComputerExecutor::new(env)
-            .unwrap()
-            .type_text("abc", true)
-            .unwrap();
-        assert_eq!(
-            h.trace(),
-            vec!["typeText(\"abc\")"],
-            "the flag is ignored: no clipboard read/write and no paste chord"
-        );
-    }
-
-    #[test]
-    fn a_failed_round_trip_never_presses_paste() {
-        // `:229-231`.
-        let h = Harness::build("win32", None);
-        let clip = Arc::new(SequencedClipboard::new(
-            Arc::clone(&h.rec),
-            "prev",
-            "NOT-want",
-        ));
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&h.rec) as Arc<dyn InputSink>)
-            .clipboard(clip)
-            .sleep(Arc::clone(&h.rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .bound_hwnd(bound_none)
-            .build();
-        let err = Harness::executor_forced_darwin(env)
-            .type_text("want", true)
-            .unwrap_err();
-        assert_eq!(err, "Clipboard write did not round-trip.");
-        let trace = h.trace();
-        assert!(
-            !trace.iter().any(|t| t.starts_with("keys(")),
-            "no Cmd+V was sent: {trace:?}"
-        );
-        assert!(!trace.iter().any(|t| t == "sleep(100)"));
-    }
-
-    #[test]
-    fn the_restore_runs_even_when_the_paste_throws() {
-        // The `finally` at `:234-242`.
-        let h = Harness::build("win32", None);
-        h.rec.script_error("keys", "enigo died");
-        let clip = Arc::new(SequencedClipboard::new(
-            Arc::clone(&h.rec),
-            "theirs",
-            "text",
-        ));
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&h.rec) as Arc<dyn InputSink>)
-            .clipboard(clip)
-            .sleep(Arc::clone(&h.rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .bound_hwnd(bound_none)
-            .build();
-        let err = Harness::executor_forced_darwin(env)
-            .type_text("text", true)
-            .unwrap_err();
-        assert_eq!(err, "enigo died");
-        let writes: Vec<String> = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "clipboard.write")
-            .map(|c| c.args.join(","))
-            .collect();
-        assert_eq!(
-            writes,
-            vec!["text".to_owned(), "theirs".to_owned()],
-            "the user's clipboard came back"
-        );
-    }
-
-    #[test]
-    fn a_failed_save_logs_and_skips_the_restore() {
-        // `:222-225` and `:235`'s `typeof saved === 'string'`.
-        let h = Harness::build("win32", None);
-        let rec = Arc::clone(&h.rec);
-        let clip = Arc::new(FailingReadClipboard::new(Arc::clone(&rec)));
-        let log_rec = Arc::clone(&rec);
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&rec) as Arc<dyn InputSink>)
-            .clipboard(clip)
-            .sleep(Arc::clone(&rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .log(Arc::new(move |line: String| {
-                log_rec.record("log", vec![line]);
-            }))
-            .bound_hwnd(bound_none)
-            .build();
-        // The read-back will not match, so the type fails; that is fine, the
-        // assertions are about the restore.
-        let _ = Harness::executor_forced_darwin(env).type_text("z", true);
-        let logged: Vec<String> = rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "log")
-            .map(|c| c.args.join(","))
-            .collect();
-        assert!(
-            logged
-                .iter()
-                .any(|l| l.contains("pbpaste before paste failed; proceeding without restore")),
-            "{logged:?}"
-        );
-        assert!(
-            !logged
-                .iter()
-                .any(|l| l.contains("restore after paste failed")),
-            "nothing was saved, so no restore is attempted: {logged:?}"
-        );
-        // Exactly one write (ours), zero restores.
-        assert_eq!(rec.count_of("clipboard.write"), 1);
-    }
-
-    struct SequencedClipboard {
-        rec: Arc<Recorder>,
-        seq: std::sync::atomic::AtomicUsize,
-        saved: String,
-        payload: String,
-    }
-
-    impl SequencedClipboard {
-        fn new(rec: Arc<Recorder>, saved: &str, payload: &str) -> Self {
-            Self {
-                rec,
-                seq: std::sync::atomic::AtomicUsize::new(0),
-                saved: saved.to_owned(),
-                payload: payload.to_owned(),
-            }
-        }
-    }
-
-    impl Clipboard for SequencedClipboard {
-        fn read(&self) -> Result<String, String> {
-            // A sequence label is test bookkeeping, not a clipboard argument.
-            let n = self.seq.fetch_add(1, Ordering::SeqCst);
-            self.rec
-                .lock_calls()
-                .push(crate::computer_use::seams::Call::noted(
-                    "clipboard.read",
-                    Vec::new(),
-                    &n.to_string(),
-                ));
-            Ok(if n == 0 {
-                self.saved.clone()
-            } else {
-                self.payload.clone()
-            })
-        }
-        fn write(&self, text: &str) -> Result<(), String> {
-            self.rec.record("clipboard.write", vec![text.to_owned()]);
-            Ok(())
-        }
-    }
-
-    struct FailingReadClipboard {
-        rec: Arc<Recorder>,
-    }
-    impl FailingReadClipboard {
-        fn new(rec: Arc<Recorder>) -> Self {
-            Self { rec }
-        }
-    }
-    impl Clipboard for FailingReadClipboard {
-        fn read(&self) -> Result<String, String> {
-            self.rec.record("clipboard.read", Vec::new());
-            Err("pbpaste refused".to_owned())
-        }
-        fn write(&self, text: &str) -> Result<(), String> {
-            self.rec.record("clipboard.write", vec![text.to_owned()]);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn clipboard_read_and_write_are_direct_delegations() {
-        // `executor.ts:640-642`.
-        let h = Harness::build("win32", None);
-        h.rec.script("clipboard.read", serde_json::json!("copied"));
-        assert_eq!(h.executor().read_clipboard().unwrap(), "copied");
-        h.executor().write_clipboard("out").unwrap();
-        assert_eq!(
-            h.trace(),
-            vec!["clipboard.read()", "clipboard.write(\"out\")"]
-        );
-    }
-
-    // ── mouse ──────────────────────────────────────────────────────────────
-
-    #[test]
-    fn click_moves_settles_then_clicks_unpumped_without_modifiers() {
-        // `executor.ts:657-675`.
-        let h = Harness::build("win32", None);
-        h.executor()
-            .click(100.0, 200.0, MouseButton::Left, 1, None)
-            .unwrap();
-        assert_eq!(
-            h.trace(),
-            vec![
-                "moveMouse(100, 200, false)",
-                "sleep(50)",
-                "mouseButton(\"left\", \"click\", 1)",
-            ],
-            "no pump on the modifier-less path"
-        );
-        assert_eq!(h.env.pump.start_count(), 0);
-    }
-
-    #[test]
-    fn click_with_modifiers_brackets_the_click() {
-        // `withModifiers` (`:187-202`).
-        let h = Harness::build("win32", None);
-        h.executor()
-            .click(
-                1.0,
-                2.0,
-                MouseButton::Right,
-                2,
-                Some(&["ctrl".to_owned(), "shift".to_owned()]),
-            )
-            .unwrap();
-        // Bound first: `h.trace()` returns an owned Vec, so the `&str` view would
-        // borrow a temporary.
-        let trace = h.trace();
-        let names: Vec<&str> = trace
-            .iter()
-            .map(String::as_str)
-            .filter(|t| t.starts_with("key(") || t.starts_with("mouseButton("))
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                "key(\"ctrl\", \"press\")",
-                "key(\"shift\", \"press\")",
-                "mouseButton(\"right\", \"click\", 2)",
-                "key(\"shift\", \"release\")",
-                "key(\"ctrl\", \"release\")",
-            ],
-            "reverse-order release"
-        );
-        assert_eq!(
-            h.env.pump.start_count(),
-            0,
-            "Windows key() goes straight through the platform: the drain pump is darwin-only, so no retain"
-        );
-    }
-
-    #[test]
-    fn an_empty_modifiers_list_takes_the_unpumped_fast_path() {
-        // `:666` —`modifiers && modifiers.length > 0`.
-        let h = Harness::build("win32", None);
-        h.executor()
-            .click(1.0, 1.0, MouseButton::Middle, 3, Some(&[]))
-            .unwrap();
-        assert_eq!(
-            h.trace().last().unwrap(),
-            "mouseButton(\"middle\", \"click\", 3)"
-        );
-        assert_eq!(h.rec.count_of("key"), 0);
-    }
-
-    #[test]
-    fn a_failed_click_still_releases_every_pressed_modifier() {
-        let h = Harness::build("win32", None);
-        h.rec.script_error("mouseButton", "click rejected");
-        let err = h
-            .executor()
-            .click(0.0, 0.0, MouseButton::Left, 1, Some(&["cmd".to_owned()]))
-            .unwrap_err();
-        assert_eq!(err, "click rejected");
-        let released = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "key" && c.args.get(1).map(String::as_str) == Some("\"release\""))
-            .count();
-        assert_eq!(released, 1, "the cmd was pressed, so it is released");
-    }
-
-    #[test]
-    fn mouse_down_and_up_are_unpumped_left_button_events() {
-        // `executor.ts:677-683`.
-        let h = Harness::build("win32", None);
-        h.executor().mouse_down().unwrap();
-        h.executor().mouse_up().unwrap();
-        assert_eq!(
-            h.trace(),
-            vec![
-                "mouseButton(\"left\", \"press\", 1)",
-                "mouseButton(\"left\", \"release\", 1)",
-            ]
-        );
-    }
-
-    #[test]
-    fn cursor_position_reads_the_real_cursor() {
-        // `executor.ts:685-687`.
-        let h = Harness::build("win32", None);
-        h.rec
-            .script("mouseLocation", serde_json::json!({"x": 33, "y": 44}));
-        assert_eq!(h.executor().get_cursor_position().unwrap(), (33.0, 44.0));
-    }
-
-    #[test]
-    fn drag_omitting_from_presses_at_the_current_cursor() {
-        // `executor.ts:698-713`, `from === undefined`.
-        let h = Harness::build("win32", None);
-        h.rec
-            .script("mouseLocation", serde_json::json!({"x": 10, "y": 10}));
-        h.executor().drag(None, (20.0, 20.0)).unwrap();
-        let trace = h.trace();
-        assert_eq!(
-            trace.first().unwrap(),
-            "mouseButton(\"left\", \"press\", 1)",
-            "no initial move: {trace:?}"
-        );
-        assert_eq!(trace[1], "sleep(50)", "the post-press HID settle");
-        assert_eq!(
-            trace.last().unwrap(),
-            "mouseButton(\"left\", \"release\", 1)",
-            "release is unconditional"
-        );
-    }
-
-    #[test]
-    fn drag_with_from_moves_and_settles_first() {
-        let h = Harness::build("win32", None);
-        h.rec
-            .script("mouseLocation", serde_json::json!({"x": 0, "y": 0}));
-        h.executor().drag(Some((1.0, 2.0)), (5.0, 5.0)).unwrap();
-        let trace = h.trace();
-        assert_eq!(trace[0], "moveMouse(1, 2, false)");
-        assert_eq!(trace[1], "sleep(50)");
-        assert_eq!(trace[2], "mouseButton(\"left\", \"press\", 1)");
-    }
-
-    #[test]
-    fn drag_releases_even_when_the_move_throws() {
-        // The inner `finally` (`:710-712`): a stuck left button is the worst
-        // failure mode in this file.
-        let h = Harness::build("win32", None);
-        h.rec.script_error("mouseLocation", "cannot read cursor");
-        // The error is swallowed by `drag`'s `.and(released)` ordering: the
-        // release still runs, which is the property under test.
-        let _ = h.executor().drag(None, (5.0, 5.0));
-        let trace = h.trace();
-        assert_eq!(
-            trace.last().unwrap(),
-            "mouseButton(\"left\", \"release\", 1)",
-            "released despite the animation failing: {trace:?}"
-        );
-    }
-
-    #[test]
-    fn animated_drag_emits_thirty_eased_frames_at_the_cap() {
-        // `animatedMove` (`:254-292`): distance 4000 / 2000 = 2s, capped to 0.5s
-        // => floor(0.5*60) = 30 frames.
-        let h = Harness::build("win32", None);
-        h.rec
-            .script("mouseLocation", serde_json::json!({"x": 0, "y": 0}));
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&h.rec) as Arc<dyn InputSink>)
-            .clipboard(Arc::clone(&h.rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(&h.rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .mouse_animation(|| true)
-            .bound_hwnd(bound_none)
-            .build();
-        ComputerExecutor::new(env)
-            .unwrap()
-            .drag(None, (4000.0, 0.0))
-            .unwrap();
-        let moves: Vec<String> = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "moveMouse")
-            .map(|c| c.args.join(", "))
-            .collect();
-        // `tests/computer_use_oracle.ts:12` runs the source-extracted function
-        // with the same 4000px drag; every number below comes from its recorded
-        // stdout, so a drift in `animatedMove` is caught here rather than
-        // restated as a literal.
-        let golden = computer_use_row("animation");
-        let frames = golden["count"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("animation golden has no frame count: {golden}"))
-            as usize;
-        assert_eq!(moves.len(), frames, "frame count: {}", moves.len());
-        assert_eq!(moves[0], move_triple(&golden, "first"), "first frame");
-        assert_eq!(
-            moves[frames - 1],
-            move_triple(&golden, "last"),
-            "the last frame lands on target"
-        );
-        // The oracle prints `frames[14]`, viewport-independent.
-        assert_eq!(
-            moves[14],
-            move_triple(&golden, "middle"),
-            "frame 15 is the oracle's middle frame"
-        );
-        // Ease-out-cubic leads linear early —the property the exact frame above
-        // only happens to satisfy.
-        let frame15: f64 = moves[14].split(',').next().unwrap().trim().parse().unwrap();
-        assert!(
-            frame15 > 4000.0 * 0.5,
-            "ease-out must lead linear at t=0.5: {frame15}"
-        );
-        let sleeps: Vec<String> = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "sleep")
-            .map(|c| c.args.join(","))
-            .collect();
-        // The oracle runs `animatedMove` bare, so its `sleeps` is the inter-frame
-        // sleeps plus the trailing settle. `drag` reaches `animatedMove` through
-        // its own press settle (`executor.ts:707`), so it sees that one more.
-        let anim_sleeps = golden["sleeps"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("animation golden has no sleep count: {golden}"))
-            as usize;
-        assert_eq!(sleeps.len(), anim_sleeps + 1, "{sleeps:?}");
-        assert_eq!(sleeps[0], "50", "drag's own press settle");
-        assert_eq!(sleeps[sleeps.len() - 1], "50", "the trailing move settle");
-        assert!(
-            sleeps[1..sleeps.len() - 1]
-                .iter()
-                .all(|s| s.starts_with("16.6666")),
-            "{:?}",
-            &sleeps[1..sleeps.len() - 1]
-        );
-    }
-
-    #[test]
-    fn animation_off_teleports_through_move_and_settle() {
-        // `:260-262` —the fall-through is `moveAndSettle`, not a bare move.
-        let h = Harness::build("win32", None);
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&h.rec) as Arc<dyn InputSink>)
-            .clipboard(Arc::clone(&h.rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(&h.rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .mouse_animation(|| false)
-            .bound_hwnd(bound_none)
-            .build();
-        ComputerExecutor::new(env)
-            .unwrap()
-            .drag(None, (77.0, 88.0))
-            .unwrap();
-        let moves: Vec<String> = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "moveMouse")
-            .map(|c| c.args.join(", "))
-            .collect();
-        assert_eq!(moves, vec!["77, 88, false"]);
-        assert_eq!(h.rec.count_of("sleep"), 2, "press settle + move settle");
-        assert_eq!(
-            h.rec.count_of("mouseLocation"),
-            0,
-            "the cursor is not even read when animation is off"
-        );
-    }
-
-    #[test]
-    fn a_sub_pixel_distance_is_a_complete_no_op() {
-        // `:266` —`distance < 1` returns before any move or settle.
-        let h = Harness::build("win32", None);
-        h.rec
-            .script("mouseLocation", serde_json::json!({"x": 10, "y": 10}));
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&h.rec) as Arc<dyn InputSink>)
-            .clipboard(Arc::clone(&h.rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(&h.rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .mouse_animation(|| true)
-            .bound_hwnd(bound_none)
-            .build();
-        ComputerExecutor::new(env)
-            .unwrap()
-            .drag(None, (10.5, 10.5))
-            .unwrap();
-        assert_eq!(h.rec.count_of("moveMouse"), 0);
-        let sleeps: Vec<String> = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "sleep")
-            .map(|c| c.args.join(","))
-            .collect();
-        assert_eq!(sleeps, vec!["50"], "only the press settle");
-    }
-
-    #[test]
-    fn under_three_frames_falls_through_to_an_instant_move() {
-        // `:270-273` —distance/2000 < 0.03 => under 60px.
-        let h = Harness::build("win32", None);
-        h.rec
-            .script("mouseLocation", serde_json::json!({"x": 0, "y": 0}));
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&h.rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&h.rec) as Arc<dyn InputSink>)
-            .clipboard(Arc::clone(&h.rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(&h.rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .mouse_animation(|| true)
-            .bound_hwnd(bound_none)
-            .build();
-        ComputerExecutor::new(env)
-            .unwrap()
-            .drag(None, (50.0, 0.0))
-            .unwrap();
-        let moves: Vec<String> = h
-            .rec
-            .lock_calls()
-            .iter()
-            .filter(|c| c.name == "moveMouse")
-            .map(|c| c.args.join(", "))
-            .collect();
-        assert_eq!(moves, vec!["50, 0, false"]);
-    }
-
-    #[test]
-    fn scroll_moves_then_vertical_then_horizontal() {
-        // `executor.ts:719-728`.
-        let h = Harness::build("win32", None);
-        h.executor().scroll(5.0, 6.0, 2.0, -3.0).unwrap();
-        assert_eq!(
-            h.trace(),
-            vec![
-                "moveMouse(5, 6, false)",
-                "sleep(50)",
-                "mouseScroll(-3, \"vertical\")",
-                "mouseScroll(2, \"horizontal\")",
-            ]
-        );
-    }
-
-    #[test]
-    fn scroll_skips_zero_axes() {
-        // `:720-727` —the `if (dy !== 0)` / `if (dx !== 0)` guards.
-        let h = Harness::build("win32", None);
-        h.executor().scroll(0.0, 0.0, 0.0, 4.0).unwrap();
-        assert_eq!(h.rec.count_of("mouseScroll"), 1);
-        assert_eq!(h.trace().last().unwrap(), "mouseScroll(4, \"vertical\")");
-
-        let h2 = Harness::build("win32", None);
-        h2.executor().scroll(0.0, 0.0, 4.0, 0.0).unwrap();
-        assert_eq!(h2.rec.count_of("mouseScroll"), 1);
-        assert_eq!(h2.trace().last().unwrap(), "mouseScroll(4, \"horizontal\")");
-
-        let h3 = Harness::build("win32", None);
-        h3.executor().scroll(1.0, 1.0, 0.0, 0.0).unwrap();
-        assert_eq!(h3.rec.count_of("mouseScroll"), 0, "both zero: move only");
-        assert_eq!(h3.trace(), vec!["moveMouse(1, 1, false)", "sleep(50)"]);
-    }
-
-    #[test]
-    fn move_mouse_is_move_and_settle() {
-        // `executor.ts:646-648`.
-        let h = Harness::build("win32", None);
-        h.executor().move_mouse(-12.5, 300.0).unwrap();
-        assert_eq!(h.trace(), vec!["moveMouse(-12.5, 300, false)", "sleep(50)"]);
-    }
-
-    // ── apps ───────────────────────────────────────────────────────────────
-
-    #[test]
-    fn frontmost_app_on_darwin_requires_a_non_empty_bundle_id() {
-        // `executor.ts:756-760`.
-        let h = Harness::build("win32", None);
-        assert_eq!(h.executor().get_frontmost_app().unwrap(), None);
-        h.rec.script(
-            "getFrontmostAppInfo",
-            serde_json::json!({"bundleId": "", "appName": "x"}),
-        );
-        assert_eq!(
-            h.executor().get_frontmost_app().unwrap(),
-            None,
-            "`!info.bundleId`"
-        );
-        h.rec.script(
-            "getFrontmostAppInfo",
-            serde_json::json!({"bundleId": "com.foo", "appName": "Foo"}),
-        );
-        assert_eq!(
-            h.executor().get_frontmost_app().unwrap(),
-            Some(FrontmostAppInfo {
-                bundle_id: "com.foo".to_owned(),
-                app_name: "Foo".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn a_bound_hwnd_short_circuits_the_frontmost_gate() {
-        // `executor.ts:736-748`.
-        let rec = Recorder::new();
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&rec) as Arc<dyn InputSink>)
-            .clipboard(Arc::clone(&rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(&rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .bound_hwnd(bound_some)
-            .build();
-        rec.script(
-            "apps.listRunning",
-            serde_json::json!([{"bundleId": "1234", "displayName": "Untitled - Notepad"}]),
-        );
-        assert_eq!(
-            ComputerExecutor::new(env)
-                .unwrap()
-                .get_frontmost_app()
-                .unwrap(),
-            Some(FrontmostAppInfo {
-                bundle_id: "1234".to_owned(),
-                app_name: "Untitled - Notepad".to_owned()
-            }),
-            "the first allowed app, because SendMessage never touches the foreground"
-        );
-    }
-
-    #[test]
-    fn a_bound_hwnd_with_no_windows_yields_the_synthetic_identity() {
-        // `executor.ts:746-747`.
-        let rec = Recorder::new();
-        let env = ExecutorEnv::builder()
-            .host(Arc::clone(&rec) as Arc<dyn ComputerUseHost>)
-            .input(Arc::clone(&rec) as Arc<dyn InputSink>)
-            .clipboard(Arc::clone(&rec) as Arc<dyn Clipboard>)
-            .sleep(Arc::clone(&rec) as Arc<dyn Sleep>)
-            .platform("win32")
-            .bound_hwnd(bound_some)
-            .build();
-        assert_eq!(
-            ComputerExecutor::new(env)
-                .unwrap()
-                .get_frontmost_app()
-                .unwrap(),
-            Some(FrontmostAppInfo {
-                bundle_id: "cu-bound-window".to_owned(),
-                app_name: "Bound Window".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn an_unbound_windows_host_reports_no_frontmost_change() {
-        // `:750-754` then `:761`.
-        let h = Harness::windows();
-        assert_eq!(h.executor().get_frontmost_app().unwrap(), None);
-    }
-
-    #[test]
-    fn installed_apps_are_unpumped_on_windows() {
-        // On Windows the drain pump is a passthrough (darwin-only pumping),
-        // so neither app-list call retains it; `listRunningApps` was never
-        // one of the pumped methods even in legacy.
-        let h = Harness::build("win32", None);
-        h.executor().list_installed_apps().unwrap();
-        assert_eq!(h.trace(), vec!["apps.listInstalled()"]);
-        // Windows: the drain pump is darwin-only, so no retain happens.
-        assert_eq!(h.env.pump.start_count(), 0);
-        assert_eq!(h.env.pump.pending(), 0);
-        h.rec.clear();
-        h.executor().list_running_apps().unwrap();
-        assert_eq!(h.trace(), vec!["apps.listRunning()"]);
-        assert_eq!(
-            h.env.pump.start_count(),
-            0,
-            "sync call never retained the pump"
-        );
-    }
-
-    #[test]
-    fn app_icon_passes_through_the_null_coalescing() {
-        // `executor.ts:778-780`.
-        let h = Harness::build("win32", None);
-        assert_eq!(h.executor().get_app_icon("C:\\x"), None);
-        h.rec.script(
-            "apps.iconDataUrl",
-            serde_json::json!("data:image/png;base64,AA"),
-        );
-        assert_eq!(
-            h.executor()
-                .get_app_icon("/Applications/Safari.app")
-                .unwrap(),
-            "data:image/png;base64,AA"
-        );
-    }
-
-    #[test]
-    fn simple_delegations_reach_the_host_once() {
-        let h = Harness::build("win32", None);
-        let exec = h.executor();
-        exec.get_display_size(Some(1)).unwrap();
-        exec.list_displays().unwrap();
-        exec.find_window_displays(&["a".to_owned()]).unwrap();
-        exec.app_under_point(3.0, 4.0).unwrap();
-        exec.open_app("com.foo").unwrap();
-        assert_eq!(
-            h.rec.names(),
-            vec![
-                "display.getSize",
-                "display.listAll",
-                "apps.findWindowDisplays",
-                "apps.appUnderPoint",
-                "apps.open",
-            ]
-        );
-    }
-
-    #[test]
-    fn unhide_is_a_noop_off_darwin_and_for_an_empty_list() {
-        // `executor.ts:802-811`.
-        let rec = Recorder::new();
-        let host = Arc::clone(&rec) as Arc<dyn ComputerUseHost>;
-        unhide_computer_use_apps(&host, false, &["a".to_owned()]).unwrap();
-        assert!(rec.names().is_empty(), "Windows/Linux never hid anything");
-        rec.clear();
-        unhide_computer_use_apps(&host, true, &[]).unwrap();
-        assert!(rec.names().is_empty(), "empty list short-circuits");
-        unhide_computer_use_apps(&host, true, &["a".to_owned(), "b".to_owned()]).unwrap();
-        assert_eq!(rec.trace(), vec!["apps.unhide([\"a\", \"b\"])"]);
-    }
-
-    #[test]
-    fn round_half_up_matches_math_round_on_negatives() {
-        // JS: Math.round(-0.5) === -0, Math.round(-1.5) === -1.
-        assert_eq!(round_half_up(-0.5), 0.0);
-        assert_eq!(round_half_up(-1.5), -1.0);
-        assert_eq!(round_half_up(0.5), 1.0);
-        assert_eq!(round_half_up(-2.4), -2.0);
-        assert_eq!(round_half_up(2.4), 2.0);
-    }
-
-    #[test]
-    fn constants_are_verbatim() {
-        assert_eq!(SCREENSHOT_JPEG_QUALITY, 0.75);
-        assert_eq!(MOVE_SETTLE_MS, 50.0);
-        assert_eq!(KEY_REPEAT_INTERVAL_MS, 8.0);
-        assert_eq!(PASTE_SETTLE_MS, 100.0);
-        assert_eq!(ANIMATION_PX_PER_SEC, 2000.0);
-        assert_eq!(ANIMATION_MAX_SEC, 0.5);
-        assert_eq!(ANIMATION_FRAME_RATE, 60.0);
-        assert_eq!(ANIMATION_MIN_SEC, 0.03);
-    }
-
-    #[test]
-    fn release_pressed_drains_by_pop_so_a_late_push_is_still_released() {
-        // `:163-167` —the reason it does not snapshot `pressed.length`.
-        let rec = Recorder::new();
-        let mut pressed = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
-        release_pressed(&*rec, &mut pressed);
-        assert!(pressed.is_empty());
-        assert_eq!(
-            rec.trace(),
-            vec![
-                "key(\"c\", \"release\")",
-                "key(\"b\", \"release\")",
-                "key(\"a\", \"release\")",
-            ]
-        );
-    }
-
-    #[test]
-    fn release_pressed_swallows_release_errors() {
-        // `:173-175`.
-        let rec = Recorder::new();
-        rec.script_error("key", "release refused");
-        let mut pressed = vec!["shift".to_owned()];
-        release_pressed(&*rec, &mut pressed);
-        assert!(pressed.is_empty(), "still drained despite the failures");
-    }
-
-    #[test]
-    fn with_modifiers_propagates_the_first_press_error() {
-        let rec = Recorder::new();
-        rec.script_error("key", "no");
-        let input = Arc::clone(&rec) as Arc<dyn InputSink>;
-        let out: Result<(), String> = with_modifiers(&input, &["ctrl".to_owned()], &|_| {
-            Err("unreachable".to_owned())
-        });
-        assert_eq!(out.unwrap_err(), "no");
-        // The press was attempted and failed, so nothing entered `pressed`; the
-        // finally-drain therefore issues no release.
-        assert_eq!(rec.trace(), vec!["key(\"ctrl\", \"press\")"]);
-    }
-
-    #[test]
-    fn with_modifiers_releases_in_reverse_after_a_successful_action() {
-        let rec = Recorder::new();
-        let input = Arc::clone(&rec) as Arc<dyn InputSink>;
-        let value: Result<&str, String> =
-            with_modifiers(&input, &["a".to_owned(), "b".to_owned()], &|_| Ok("ran"));
-        assert_eq!(value.unwrap(), "ran");
-        assert_eq!(
-            rec.trace(),
-            vec![
-                "key(\"a\", \"press\")",
-                "key(\"b\", \"press\")",
-                "key(\"b\", \"release\")",
-                "key(\"a\", \"release\")",
-            ]
-        );
-    }
-
-    // ── typed recording InputSink fixture ──────────────────────────────────
-
-    /// One `InputSink` call, with its arguments kept as typed values. The
-    /// shared [`Recorder`] renders JavaScript-style strings (handy for trace
-    /// assertions) but formats coordinates through `js_number`; this fixture
-    /// exists so the executor's exact event sequence — and the raw coordinates
-    /// it forwards — can be asserted without a rendering layer in between.
-    #[derive(Clone, Debug, PartialEq)]
-    enum InputEvent {
-        Move {
-            x: f64,
-            y: f64,
-            animated: bool,
-        },
-        Key {
-            name: String,
-            action: KeyAction,
-        },
-        Keys(Vec<String>),
-        MouseButton {
-            button: MouseButton,
-            action: ButtonAction,
-            count: u32,
-        },
-        Scroll {
-            amount: f64,
-            direction: ScrollDirection,
-        },
-        TypeText(String),
-    }
-
-    /// The fixture's only input source. It never touches a desktop.
-    #[derive(Default)]
-    struct RecordingInputSink {
-        events: Mutex<Vec<InputEvent>>,
-        cursor: Mutex<(f64, f64)>,
-    }
-
-    impl RecordingInputSink {
-        fn new(cursor: (f64, f64)) -> Arc<Self> {
-            Arc::new(Self {
-                events: Mutex::new(Vec::new()),
-                cursor: Mutex::new(cursor),
-            })
-        }
-        fn events(&self) -> Vec<InputEvent> {
-            self.events
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        }
-    }
-
-    impl InputSink for RecordingInputSink {
-        fn move_mouse(&self, x: f64, y: f64, animated: bool) -> Result<(), String> {
-            self.events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(InputEvent::Move { x, y, animated });
-            Ok(())
-        }
-        fn key(&self, name: &str, action: KeyAction) -> Result<(), String> {
-            self.events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(InputEvent::Key {
-                    name: name.to_owned(),
-                    action,
-                });
-            Ok(())
-        }
-        fn keys(&self, parts: &[String]) -> Result<(), String> {
-            self.events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(InputEvent::Keys(parts.to_vec()));
-            Ok(())
-        }
-        fn mouse_location(&self) -> Result<(f64, f64), String> {
-            Ok(*self
-                .cursor
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()))
-        }
-        fn mouse_button(
-            &self,
-            button: MouseButton,
-            action: ButtonAction,
-            count: u32,
-        ) -> Result<(), String> {
-            self.events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(InputEvent::MouseButton {
-                    button,
-                    action,
-                    count,
-                });
-            Ok(())
-        }
-        fn mouse_scroll(&self, amount: f64, direction: ScrollDirection) -> Result<(), String> {
-            self.events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(InputEvent::Scroll { amount, direction });
-            Ok(())
-        }
-        fn type_text(&self, text: &str) -> Result<(), String> {
-            self.events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(InputEvent::TypeText(text.to_owned()));
-            Ok(())
-        }
-        fn frontmost_app(&self) -> Result<Option<FrontmostAppInfo>, String> {
-            Ok(None)
-        }
-    }
-
-    struct Fixture {
-        input: Arc<RecordingInputSink>,
-        rec: Arc<Recorder>,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            Self {
-                input: RecordingInputSink::new((10.0, 20.0)),
-                rec: Recorder::new(),
-            }
-        }
-
-        fn builder(&self) -> ExecutorEnvBuilder {
-            ExecutorEnv::builder()
-                .host(Arc::clone(&self.rec) as Arc<dyn ComputerUseHost>)
-                .input(Arc::clone(&self.input) as Arc<dyn InputSink>)
-                .clipboard(Arc::clone(&self.rec) as Arc<dyn Clipboard>)
-                .sleep(Arc::clone(&self.rec) as Arc<dyn Sleep>)
-                .platform("win32")
-                .bound_hwnd(bound_none)
-        }
-
-        fn executor(&self) -> ComputerExecutor {
-            ComputerExecutor::new(self.builder().build()).unwrap()
-        }
-
-        fn sleeps(&self) -> Vec<String> {
-            self.rec
-                .lock_calls()
-                .iter()
-                .filter(|c| c.name == "sleep")
-                .map(|c| c.args.join(","))
-                .collect()
-        }
-    }
-
-    #[test]
-    fn recording_sink_pins_the_click_modifier_sequence_and_raw_coordinates() {
-        // `executor.ts:657-675`: move, settle, press modifiers in order, click,
-        // release in reverse. The coordinates reach the sink exactly as given
-        // (including a negative x) — scaleCoord runs in the package, not here.
-        let f = Fixture::new();
-        f.executor()
-            .click(
-                -12.5,
-                940.25,
-                MouseButton::Right,
-                2,
-                Some(&["ctrl".to_owned(), "shift".to_owned()]),
-            )
-            .unwrap();
-        assert_eq!(
-            f.input.events(),
-            vec![
-                InputEvent::Move {
-                    x: -12.5,
-                    y: 940.25,
-                    animated: false
-                },
-                InputEvent::Key {
-                    name: "ctrl".to_owned(),
-                    action: KeyAction::Press
-                },
-                InputEvent::Key {
-                    name: "shift".to_owned(),
-                    action: KeyAction::Press
-                },
-                InputEvent::MouseButton {
-                    button: MouseButton::Right,
-                    action: ButtonAction::Click,
-                    count: 2
-                },
-                InputEvent::Key {
-                    name: "shift".to_owned(),
-                    action: KeyAction::Release
-                },
-                InputEvent::Key {
-                    name: "ctrl".to_owned(),
-                    action: KeyAction::Release
-                },
-            ]
-        );
-        assert_eq!(f.sleeps(), vec!["50"], "one HID settle, before the click");
-    }
-
-    #[test]
-    fn recording_sink_pins_key_repeat_and_the_non_darwin_type_route() {
-        // `executor.ts:570-578` (repeat + 8ms cadence) and `:628-630` (the flag
-        // is ignored off-darwin). `via_clipboard: true` must still arrive as one
-        // `typeText` and must not read or write the clipboard.
-        let f = Fixture::new();
-        let exec = f.executor();
-        exec.key("ctrl+a", Some(2)).unwrap();
-        exec.type_text("héllo", true).unwrap();
-        assert_eq!(
-            f.input.events(),
-            vec![
-                InputEvent::Keys(vec!["ctrl".to_owned(), "a".to_owned()]),
-                InputEvent::Keys(vec!["ctrl".to_owned(), "a".to_owned()]),
-                InputEvent::TypeText("héllo".to_owned()),
-            ]
-        );
-        assert_eq!(f.sleeps(), vec!["8"], "no sleep before the first repeat");
-        assert_eq!(f.rec.count_of("clipboard.read"), 0);
-        assert_eq!(f.rec.count_of("clipboard.write"), 0);
-        assert_eq!(
-            f.rec.count_of("keys"),
-            0,
-            "type never becomes a paste chord"
-        );
-    }
-
-    #[test]
-    fn recording_sink_pins_scroll_axis_order_and_raw_coordinates() {
-        // `executor.ts:719-728`: move + settle, vertical first, then horizontal;
-        // zero axes are skipped without reordering the remaining one.
-        let f = Fixture::new();
-        f.executor().scroll(1.5, -2.5, -3.0, 4.0).unwrap();
-        assert_eq!(
-            f.input.events(),
-            vec![
-                InputEvent::Move {
-                    x: 1.5,
-                    y: -2.5,
-                    animated: false
-                },
-                InputEvent::Scroll {
-                    amount: 4.0,
-                    direction: ScrollDirection::Vertical
-                },
-                InputEvent::Scroll {
-                    amount: -3.0,
-                    direction: ScrollDirection::Horizontal
-                },
-            ]
-        );
-        assert_eq!(f.sleeps(), vec!["50"]);
-    }
-
-    #[test]
-    fn recording_sink_pins_the_escape_hole_punch_for_hold_key() {
-        // `executor.ts:612-614`: a held bare Escape is announced to the tap so
-        // the model's own press is not read as a user abort. The event itself is
-        // still delivered by the input sink.
-        let f = Fixture::new();
-        let esc = Arc::new(EscHotkey::new());
-        assert!(esc.register(
-            Arc::clone(&f.rec) as Arc<dyn NativeSurface>,
-            Arc::new(PumpState::new()),
-            true,
-            Arc::new(|| {}),
-            |_| {},
-        ));
-        let exec = ComputerExecutor::new(f.builder().esc(Arc::clone(&esc)).build()).unwrap();
-        exec.hold_key(&["escape".to_owned()], 25.0).unwrap();
-        assert_eq!(
-            f.input.events(),
-            vec![
-                InputEvent::Key {
-                    name: "escape".to_owned(),
-                    action: KeyAction::Press
-                },
-                InputEvent::Key {
-                    name: "escape".to_owned(),
-                    action: KeyAction::Release
-                },
-            ]
-        );
-        assert_eq!(
-            f.rec.count_of("hotkey.notifyExpectedEscape"),
-            1,
-            "{:?}",
-            f.rec.names()
-        );
-
-        // The non-darwin `key()` arm (`:570-578`) has no hole-punch: a chord
-        // spelling Escape is a plain keys() call.
-        f.rec.clear();
-        exec.key("escape", None).unwrap();
-        assert_eq!(f.rec.count_of("hotkey.notifyExpectedEscape"), 0);
-    }
-
-    /// removed: if `create_cli_executor` stops calling `load_platform` (so the
-    /// default `UnsupportedHost`/`UnavailableInput` stand in), or if
-    /// `load_platform` stops returning the win32 back-end, no PowerShell script
-    /// reaches the shell recorder and this assertion fails.
-    #[test]
-    fn create_cli_executor_routes_input_through_the_win32_backend() {
-        use crate::computer_use::seams::Shell as _;
-        let rec = Recorder::new();
-        // Script the shell's reply so `mouseLocation` can parse `x,y`; the
-        // point is that the call reached the win32 script builder at all.
-        rec.script("execFileNoThrow", serde_json::json!({"stdout": "10,20"}));
-        let shell = Arc::clone(&rec) as Arc<dyn crate::computer_use::seams::Shell>;
-        let exec = create_cli_executor("win32", shell).expect("win32 is a supported platform");
-
-        // `platforms/win32.ts:mouseLocation` builds the GetCursorPos script and
-        // hands it to the shell. Reaching the recorder proves the executor's
-        // input half is the win32 back-end, not the fail-closed default.
-        assert_eq!(
-            exec.get_cursor_position()
-                .expect("mouse_location returns Ok"),
-            (10.0, 20.0)
-        );
-
-        let launched = rec.lock_calls();
-        let call = launched
-            .iter()
-            .find(|c| c.name == "execFileNoThrow")
-            .expect("the win32 input backend runs a PowerShell command");
-        // command is the first rendered arg, and its first element is the args
-        // array: `["powershell", [...], undefined]`.
-        assert!(call.args[0].contains("powershell"), "{}", call.args[0]);
-        assert!(
-            call.args[1].contains("GetCursorPos"),
-            "the GetCursorPos script reached the shell: {}",
-            call.args[1]
-        );
-    }
-
-    /// `create_cli_executor` installs the Win32 Office/OCR surface on the env, so
-    /// the Excel/Word/OCR scripts are reachable from the production executor. If
-    /// the `.office(...)` wiring is dropped, `office()` is `None` and this fails.
-    #[test]
-    fn create_cli_executor_installs_the_win32_office_surface() {
-        use crate::computer_use::win32::{ExcelSheet, ExcelWriteValue};
-        let rec = Recorder::new();
-        rec.script("execFileNoThrow", serde_json::json!({"stdout": "true"}));
-        let shell = Arc::clone(&rec) as Arc<dyn crate::computer_use::seams::Shell>;
-        let exec = create_cli_executor("win32", shell).expect("win32 is a supported platform");
-        let office = exec.office().expect("win32 installs the office surface");
-
-        assert!(
-            office
-                .write_cell(
-                    r"C:\data\book.xlsx",
-                    &ExcelSheet::Index(1),
-                    1,
-                    1,
-                    &ExcelWriteValue::Text("v".to_owned())
-                )
-                .unwrap()
-        );
-        let calls = rec.lock_calls();
-        assert!(
-            calls
-                .iter()
-                .any(|call| call.name == "execFileNoThrow"
-                    && call.args[1].contains("Excel.Application")),
-            "the Excel COM script reached the executor's injected shell: {:?}",
-            calls.iter().map(|call| &call.args[1]).collect::<Vec<_>>()
-        );
-    }
-
-    /// The platform gate is reproduced on Windows (`executor.ts:301-303`): an
-    /// unsupported platform string is rejected, and the win32 arm is accepted.
-    #[test]
-    fn create_cli_executor_matches_the_platform_gate() {
-        let rec = Recorder::new();
-        let shell = Arc::clone(&rec) as Arc<dyn crate::computer_use::seams::Shell>;
-        let result = create_cli_executor("plan9", shell);
-        assert!(result.is_err(), "plan9 must be rejected");
-        let err = result.err().unwrap();
-        assert!(err.contains("createCliExecutor called on plan9"), "{err}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

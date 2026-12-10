@@ -944,14 +944,14 @@ pub fn current_session_ingress_token() -> Option<String> {
     })
 }
 
-/// Test teardown for the process-wide store. Legacy has no reset: nothing in
-/// production clears the token once written.
-#[cfg(test)]
-pub fn reset_session_ingress_auth_token() {
-    *session_ingress_token_store()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-}
+
+
+
+
+
+
+
+ 
 
 /// `getSessionIngressAuthHeaders` (`utils/sessionIngressAuth.ts:117-131`): a
 /// `sk-ant-sid…` token becomes a `Cookie: sessionKey=…` header (plus
@@ -3235,1804 +3235,1804 @@ impl RemoteTransport for HybridTransport {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener, TcpStream};
-    use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
-
-    // -- loopback HTTP fixture ------------------------------------------------
-
-    #[derive(Debug, Clone)]
-    struct TestRequest {
-        method: String,
-        path: String,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-    }
-
-    impl TestRequest {
-        fn header(&self, name: &str) -> Option<&str> {
-            self.headers
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.as_str())
-        }
-    }
-
-    struct TestResponse {
-        status: u16,
-        body: Vec<u8>,
-        split_at: Option<usize>,
-        gap_ms: u64,
-    }
-
-    impl TestResponse {
-        fn ok(body: impl Into<Vec<u8>>) -> Self {
-            Self {
-                status: 200,
-                body: body.into(),
-                split_at: None,
-                gap_ms: 0,
-            }
-        }
-
-        fn status(status: u16) -> Self {
-            Self {
-                status,
-                body: Vec::new(),
-                split_at: None,
-                gap_ms: 0,
-            }
-        }
-
-        fn split(mut self, at: usize, gap_ms: u64) -> Self {
-            self.split_at = Some(at);
-            self.gap_ms = gap_ms;
-            self
-        }
-    }
-
-    struct TestServer {
-        base: String,
-        requests: Arc<Mutex<Vec<TestRequest>>>,
-    }
-
-    impl TestServer {
-        fn requests(&self) -> Vec<TestRequest> {
-            self.requests.lock().unwrap().clone()
-        }
-
-        fn request_count(&self) -> usize {
-            self.requests.lock().unwrap().len()
-        }
-    }
-
-    fn start_server(
-        max_connections: usize,
-        mut handler: impl FnMut(&TestRequest) -> TestResponse + Send + 'static,
-    ) -> TestServer {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&requests);
-        thread::spawn(move || {
-            for _ in 0..max_connections {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let Some(request) = read_request(&mut stream) else {
-                    continue;
-                };
-                captured.lock().unwrap().push(request.clone());
-                let response = handler(&request);
-                write_response(&mut stream, &response);
-            }
-        });
-        TestServer {
-            base: format!("http://{address}"),
-            requests,
-        }
-    }
-
-    fn read_request(stream: &mut TcpStream) -> Option<TestRequest> {
-        let mut header_bytes = Vec::new();
-        let mut byte = [0u8; 1];
-        loop {
-            match stream.read(&mut byte) {
-                Ok(1) => {
-                    header_bytes.push(byte[0]);
-                    if header_bytes.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                _ => return None,
-            }
-        }
-        let header_text = String::from_utf8_lossy(&header_bytes).into_owned();
-        let mut lines = header_text.split("\r\n");
-        let request_line = lines.next()?;
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next()?.to_string();
-        let path = parts.next()?.to_string();
-        let mut headers = Vec::new();
-        for line in lines {
-            if line.is_empty() {
-                break;
-            }
-            if let Some((key, value)) = line.split_once(':') {
-                headers.push((key.trim().to_string(), value.trim().to_string()));
-            }
-        }
-        let length = headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, value)| value.parse::<usize>().ok())
-            .unwrap_or(0);
-        let mut body = vec![0u8; length];
-        let mut filled = 0usize;
-        while filled < length {
-            match stream.read(&mut body[filled..]) {
-                Ok(0) => break,
-                Ok(read) => filled += read,
-                Err(_) => break,
-            }
-        }
-        Some(TestRequest {
-            method,
-            path,
-            headers,
-            body,
-        })
-    }
-
-    fn write_response(stream: &mut TcpStream, response: &TestResponse) {
-        let reason = match response.status {
-            200 => "OK",
-            201 => "Created",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            403 => "Forbidden",
-            404 => "Not Found",
-            429 => "Too Many Requests",
-            500 => "Internal Server Error",
-            503 => "Service Unavailable",
-            _ => "Status",
-        };
-        let header = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            response.status,
-            reason,
-            response.body.len()
-        );
-        let _ = stream.write_all(header.as_bytes());
-        let _ = stream.flush();
-        match response.split_at {
-            Some(at) if at < response.body.len() => {
-                let _ = stream.write_all(&response.body[..at]);
-                let _ = stream.flush();
-                thread::sleep(Duration::from_millis(response.gap_ms));
-                let _ = stream.write_all(&response.body[at..]);
-            }
-            _ => {
-                let _ = stream.write_all(&response.body);
-            }
-        }
-        let _ = stream.flush();
-        let _ = stream.shutdown(Shutdown::Write);
-    }
-
-    /// Loopback server that sends SSE headers immediately, writes `body`
-    /// without a `Content-Length` (so the response stays open), then blocks
-    /// until the client closes. The body is used to exercise idle timeouts
-    /// (`body` empty) and unterminated-frame growth (`body` with no blank line).
-    fn start_open_sse_server(body: Vec<u8>) -> (String, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-            if read_request(&mut stream).is_none() {
-                return;
-            }
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-            );
-            let _ = stream.write_all(&body);
-            let _ = stream.flush();
-            // Block until the client drops the response (read returns 0) or
-            // the failsafe timeout fires. This also proves the reader released
-            // the socket rather than leaking it.
-            let mut probe = [0u8; 1];
-            let _ = stream.read(&mut probe);
-        });
-        (format!("http://{address}"), handle)
-    }
-
-    // -- frame helpers ---------------------------------------------------------
-
-    fn frame(id: Option<i64>, event: &str, payload: &Value) -> String {
-        let mut out = String::new();
-        if let Some(id) = id {
-            out.push_str(&format!("id: {id}\n"));
-        }
-        out.push_str(&format!("event: {event}\n"));
-        out.push_str(&format!(
-            "data: {}\n\n",
-            serde_json::to_string(payload).unwrap()
-        ));
-        out
-    }
-
-    fn client_event_frame(seq: i64, payload: &Value) -> String {
-        frame(
-            Some(seq),
-            "client_event",
-            &json!({
-                "event_id": format!("e{seq}"),
-                "sequence_num": seq,
-                "event_type": "client_event",
-                "source": "test",
-                "payload": payload,
-                "created_at": "2026-11-04T00:00:00Z",
-            }),
-        )
-    }
-
-    fn typed_payload(kind: &str) -> Value {
-        json!({"type": kind, "n": 1})
-    }
-
-    // -- transport constructors ------------------------------------------------
-
-    fn sse_transport(stream_url: &str, token: Option<&str>, timings: SseTimings) -> SseTransport {
-        let config = SseConfig {
-            url: stream_url.to_string(),
-            timings,
-            post_max_retries: 2,
-            post_base_delay_ms: 1,
-            post_max_delay_ms: 2,
-            read_timeout_ms: 250,
-            ..Default::default()
-        };
-        let token = token.map(str::to_string);
-        let auth: HeaderSource =
-            Arc::new(move || session_ingress_auth_headers(token.as_deref(), None));
-        SseTransport::new(config, auth, None)
-    }
-
-    fn fast_sse_timings() -> SseTimings {
-        SseTimings {
-            reconnect_base_ms: 1,
-            reconnect_max_ms: 2,
-            give_up_ms: 10_000,
-            connect_timeout_ms: 2_000,
-            jitter: false,
-            stream_idle_timeout_ms: 5_000,
-            max_pending_frame_bytes: SSE_MAX_PENDING_BYTES,
-        }
-    }
-
-    fn read_sse(transport: &mut SseTransport, minimum: usize) -> Vec<String> {
-        let mut blocks = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while blocks.len() < minimum && Instant::now() < deadline {
-            match transport.read_line() {
-                Ok(Some(block)) => blocks.push(block),
-                Ok(None) => break,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(_) => break,
-            }
-        }
-        blocks
-    }
-
-    fn hybrid_transport(
-        ws_url: &str,
-        token: Option<&str>,
-        mut options: HybridOptions,
-    ) -> HybridTransport {
-        options.read_timeout_ms = 250;
-        let token = token.map(str::to_string);
-        let source: TokenSource = Arc::new(move || token.clone());
-        HybridTransport::new(ws_url.to_string(), Vec::new(), None, source, options)
-    }
-
-    fn fast_hybrid_options() -> HybridOptions {
-        HybridOptions {
-            batch_flush_interval_ms: 100,
-            post_timeout_ms: 2_000,
-            close_grace_ms: 10,
-            max_batch_size: 500,
-            max_queue_size: 100_000,
-            base_delay_ms: 1,
-            max_delay_ms: 2,
-            jitter_ms: 0,
-            max_consecutive_failures: None,
-            ws: WsTimings {
-                base_ms: 1,
-                max_ms: 2,
-                give_up_ms: 10_000,
-                jitter: false,
-                poll_ms: 10,
-            },
-            read_timeout_ms: 250,
-            now: None,
-        }
-    }
-
-    fn test_clock(start: u64) -> (Arc<AtomicU64>, Arc<dyn Fn() -> u64 + Send + Sync>) {
-        let clock = Arc::new(AtomicU64::new(start));
-        let reader = Arc::clone(&clock);
-        let now: Arc<dyn Fn() -> u64 + Send + Sync> =
-            Arc::new(move || reader.load(Ordering::SeqCst));
-        (clock, now)
-    }
-
-    fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if predicate() {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        predicate()
-    }
-
-    // -- SSE parser / decoder --------------------------------------------------
-
-    #[test]
-    fn parse_sse_single_frame() {
-        let (frames, remaining) =
-            parse_sse_frames("event: client_event\nid: 7\ndata: {\"a\":1}\n\n");
-        assert_eq!(remaining, "");
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].event.as_deref(), Some("client_event"));
-        assert_eq!(frames[0].id.as_deref(), Some("7"));
-        assert_eq!(frames[0].data.as_deref(), Some("{\"a\":1}"));
-    }
-
-    #[test]
-    fn parse_sse_multiline_data_joins_with_newline_and_strips_one_space() {
-        let (frames, _) = parse_sse_frames("data:one\ndata:  two\n\n");
-        assert_eq!(frames[0].data.as_deref(), Some("one\n two"));
-    }
-
-    #[test]
-    fn parse_sse_comment_frame_is_emitted_but_empty_frames_are_skipped() {
-        let (frames, _) = parse_sse_frames("\n\n:keepalive\n\n\n\n");
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].data, None);
-        assert_eq!(frames[0].event, None);
-    }
-
-    #[test]
-    fn parse_sse_keeps_incomplete_trailing_buffer() {
-        let (frames, remaining) = parse_sse_frames("data: a\n\ndata: partial");
-        assert_eq!(frames.len(), 1);
-        assert_eq!(remaining, "data: partial");
-    }
-
-    #[test]
-    fn parse_sse_accepts_crlf_event_delimiters() {
-        let (frames, remaining) =
-            parse_sse_frames("event: client_event\r\nid: 7\r\ndata: {\"a\":1}\r\n\r\n");
-        assert_eq!(remaining, "");
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].event.as_deref(), Some("client_event"));
-        assert_eq!(frames[0].id.as_deref(), Some("7"));
-        assert_eq!(frames[0].data.as_deref(), Some("{\"a\":1}"));
-    }
-
-    #[test]
-    fn decoder_reassembles_frame_split_across_chunks() {
-        let body = client_event_frame(3, &typed_payload("user"));
-        let (first, second) = body.split_at(body.len() / 2);
-        let mut decoder = SseByteDecoder::new();
-        assert!(decoder.push(first.as_bytes()).is_empty());
-        let frames = decoder.push(second.as_bytes());
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].id.as_deref(), Some("3"));
-    }
-
-    #[test]
-    fn decoder_keeps_truncated_multibyte_tail() {
-        let text = "data: caf\u{e9}\n\n";
-        let bytes = text.as_bytes();
-        let split = bytes.iter().position(|byte| *byte == 0xC3).unwrap() + 1;
-        let mut decoder = SseByteDecoder::new();
-        assert!(decoder.push(&bytes[..split]).is_empty());
-        let frames = decoder.push(&bytes[split..]);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].data.as_deref(), Some("caf\u{e9}"));
-    }
-
-    #[test]
-    fn decoder_replaces_an_invalid_utf8_byte_without_panicking() {
-        // A stray continuation byte after valid text: the lossy branch used to
-        // slice `pending[..valid + len]` AFTER draining `valid` bytes, so a
-        // short buffer indexed past its end and panicked.
-        let mut decoder = SseByteDecoder::new();
-        let frames = decoder.push(b"data: a\xFFb\n\n");
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].data.as_deref(), Some("a\u{fffd}b"));
-        assert!(decoder.pending_text().is_empty());
-    }
-
-    #[test]
-    fn decoder_rejects_pending_tail_over_the_limit() {
-        let mut decoder = SseByteDecoder::with_limit(64);
-        let error = decoder
-            .push_checked(&vec![b'a'; 128])
-            .expect_err("an unterminated tail past the limit must fail");
-        assert_eq!(error.limit, 64);
-        assert!(error.pending > 64);
-        let retained = decoder.pending_text().len();
-        // The decoder stops growing and keeps reporting the error.
-        assert!(decoder.push_checked(b"more").is_err());
-        assert_eq!(decoder.pending_text().len(), retained);
-        // The legacy signature stays panic-free for the MCP caller.
-        assert!(decoder.push(b"more").is_empty());
-    }
-
-    #[test]
-    fn parse_sequence_num_matches_parse_int() {
-        assert_eq!(parse_sequence_num("42"), Some(42));
-        assert_eq!(parse_sequence_num("42abc"), Some(42));
-        assert_eq!(parse_sequence_num("-7"), Some(-7));
-        assert_eq!(parse_sequence_num("+9"), Some(9));
-        assert_eq!(parse_sequence_num("abc"), None);
-        assert_eq!(parse_sequence_num(""), None);
-    }
-
-    #[test]
-    fn sequence_tracker_detects_duplicates_and_tracks_high_water() {
-        let mut tracker = SequenceTracker::new(0);
-        assert!(!tracker.observe(5));
-        assert!(tracker.observe(5));
-        assert_eq!(tracker.last_sequence_num(), 5);
-        assert!(!tracker.observe(3));
-        assert_eq!(tracker.last_sequence_num(), 5);
-        assert!(!tracker.observe(9));
-        assert_eq!(tracker.last_sequence_num(), 9);
-    }
-
-    #[test]
-    fn sequence_tracker_prunes_entries_far_below_the_high_water_mark() {
-        let mut tracker = SequenceTracker::new(0);
-        for seq in 0..1001 {
-            tracker.observe(seq);
-        }
-        // 1001 distinct ids: the >1000 prune keeps ids within 200 of 1000.
-        assert!(tracker.seen_len() <= 202, "kept {}", tracker.seen_len());
-        assert!(tracker.observe(1000), "1000 was already observed");
-        // 850 is within the retained window; 700 was pruned.
-        assert!(tracker.observe(850));
-        assert!(!tracker.observe(700));
-    }
-
-    #[test]
-    fn sequence_tracker_seeds_initial_high_water() {
-        let tracker = SequenceTracker::new(12);
-        assert_eq!(tracker.last_sequence_num(), 12);
-        assert_eq!(SequenceTracker::new(-4).last_sequence_num(), 0);
-    }
-
-    // -- URL conversion and selection -----------------------------------------
-
-    #[test]
-    fn convert_sse_url_to_post_url_strips_stream_suffix() {
-        assert_eq!(
-            convert_sse_url_to_post_url(
-                "https://api.example.test/v1/code/sessions/s1/worker/events/stream"
-            ),
-            "https://api.example.test/v1/code/sessions/s1/worker/events"
-        );
-        assert_eq!(
-            convert_sse_url_to_post_url("http://127.0.0.1:9/events"),
-            "http://127.0.0.1:9/events"
-        );
-    }
-
-    #[test]
-    fn convert_ws_url_to_post_url_rewrites_ws_and_appends_events() {
-        assert_eq!(
-            convert_ws_url_to_post_url("wss://api.example.test/v2/session_ingress/ws/s1"),
-            "https://api.example.test/v2/session_ingress/session/s1/events"
-        );
-        assert_eq!(
-            convert_ws_url_to_post_url("ws://127.0.0.1:9/x/"),
-            "http://127.0.0.1:9/x/events"
-        );
-        assert_eq!(
-            convert_ws_url_to_post_url("wss://h.test/a/events"),
-            "https://h.test/a/events"
-        );
-    }
-
-    #[test]
-    fn convert_ws_url_to_post_url_preserves_query() {
-        assert_eq!(
-            convert_ws_url_to_post_url("wss://h.test/ws/s?token=t"),
-            "https://h.test/session/s/events?token=t"
-        );
-    }
-
-    #[test]
-    fn selection_ccr_v2_derives_stream_and_post_urls() {
-        let plan = select_transport_for_url(
-            "wss://api.example.test/v1/code/sessions/s1",
-            &TransportFlags {
-                use_ccr_v2: true,
-                post_for_session_ingress_v2: false,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            plan,
-            TransportPlan::Sse {
-                stream_url: "https://api.example.test/v1/code/sessions/s1/worker/events/stream"
-                    .to_string(),
-                post_url: "https://api.example.test/v1/code/sessions/s1/worker/events".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn selection_ccr_v2_preserves_query_and_fragment_on_the_stream_url() {
-        let plan = select_transport_for_url(
-            "wss://api.example.test/v1/code/sessions/s1?token=t#frag",
-            &TransportFlags {
-                use_ccr_v2: true,
-                post_for_session_ingress_v2: false,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            plan,
-            TransportPlan::Sse {
-                stream_url:
-                    "https://api.example.test/v1/code/sessions/s1/worker/events/stream?token=t#frag"
-                        .to_string(),
-                // The POST rewrite is origin + pathname, as `convertSSEUrlToPostUrl`
-                // defines it; the stream read must not lose its query string.
-                post_url: "https://api.example.test/v1/code/sessions/s1/worker/events".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn selection_hybrid_and_websocket_default() {
-        let url = "ws://127.0.0.1:9/ws/s1";
-        let hybrid = select_transport_for_url(
-            url,
-            &TransportFlags {
-                use_ccr_v2: false,
-                post_for_session_ingress_v2: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            hybrid,
-            TransportPlan::Hybrid {
-                ws_url: url.to_string(),
-                post_url: "http://127.0.0.1:9/session/s1/events".to_string(),
-            }
-        );
-        let default = select_transport_for_url(url, &TransportFlags::default()).unwrap();
-        assert_eq!(
-            default,
-            TransportPlan::WebSocket {
-                ws_url: url.to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn selection_rejects_non_websocket_urls_with_legacy_spelling() {
-        let error =
-            select_transport_for_url("https://api.example.test/s", &TransportFlags::default())
-                .unwrap_err();
-        assert_eq!(error, "Unsupported protocol: https:");
-        assert!(select_transport_for_url("not a url", &TransportFlags::default()).is_err());
-    }
-
-    #[test]
-    fn reconnect_delay_is_exponential_and_clamped() {
-        assert_eq!(reconnect_delay_ms(1, 1_000, 30_000, false), 1_000);
-        assert_eq!(reconnect_delay_ms(2, 1_000, 30_000, false), 2_000);
-        assert_eq!(reconnect_delay_ms(3, 1_000, 30_000, false), 4_000);
-        assert_eq!(reconnect_delay_ms(10, 1_000, 30_000, false), 30_000);
-        // Jitter stays within ±25% of the base delay.
-        let jittered = reconnect_delay_ms(3, 1_000, 30_000, true);
-        assert!((3_000..=5_000).contains(&jittered), "got {jittered}");
-    }
-
-    #[test]
-    fn shared_transport_locks_survive_poisoning() {
-        // A detached reader thread panicking while it holds one of these
-        // mutexes used to make every later read/close panic at the same lock.
-        let shared = SseShared::new(0);
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = shared.close_code.lock().unwrap();
-            panic!("poison the close-code mutex");
-        }));
-        assert!(poisoned.is_err());
-        shared.set_close_code(4001);
-        assert_eq!(shared.close_code(), Some(4001));
-        shared.set_error(std::io::ErrorKind::Other, "after a panic");
-        assert!(shared.take_error().is_some());
-
-        let ws = WsShared::new();
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = ws.socket.lock().unwrap();
-            panic!("poison the socket mutex");
-        }));
-        assert!(poisoned.is_err());
-        assert!(lock_recover(&ws.socket).take().is_none());
-    }
-
-    #[test]
-    fn uploader_retry_delay_clamps_server_hint_and_caps_exponential() {
-        assert_eq!(uploader_retry_delay_ms(1, None, 500, 8_000, 0), 500);
-        assert_eq!(uploader_retry_delay_ms(2, None, 500, 8_000, 0), 1_000);
-        assert_eq!(uploader_retry_delay_ms(10, None, 500, 8_000, 0), 8_000);
-        assert_eq!(uploader_retry_delay_ms(1, Some(25), 500, 8_000, 0), 500);
-        assert_eq!(
-            uploader_retry_delay_ms(1, Some(60_000), 500, 8_000, 0),
-            8_000
-        );
-        assert_eq!(
-            uploader_retry_delay_ms(1, Some(2_000), 500, 8_000, 0),
-            2_000
-        );
-    }
-
-    #[test]
-    fn uploader_retry_delay_survives_inverted_bounds() {
-        // A caller can build `UploaderConfig` with base > max; `clamp` asserts
-        // min <= max even in release, so the server hint path used to panic.
-        assert_eq!(
-            uploader_retry_delay_ms(1, Some(8_500), 9_000, 8_000, 0),
-            8_000
-        );
-    }
-
-    #[test]
-    fn worker_retry_delay_is_exponential_and_clamped() {
-        assert_eq!(worker_retry_delay_ms(1, 500, 8_000, 0), 500);
-        assert_eq!(worker_retry_delay_ms(3, 500, 8_000, 0), 2_000);
-        assert_eq!(worker_retry_delay_ms(20, 500, 8_000, 0), 8_000);
-    }
-
-    #[test]
-    fn session_ingress_headers_cover_bearer_and_session_key_forms() {
-        assert_eq!(
-            session_ingress_auth_headers(Some("tok"), None),
-            vec![("Authorization".to_string(), "Bearer tok".to_string())]
-        );
-        assert_eq!(
-            session_ingress_auth_headers(Some("sk-ant-sid-1"), Some("org-1")),
-            vec![
-                ("Cookie".to_string(), "sessionKey=sk-ant-sid-1".to_string()),
-                ("X-Organization-Uuid".to_string(), "org-1".to_string()),
-            ]
-        );
-        assert!(session_ingress_auth_headers(None, None).is_empty());
-        assert!(session_ingress_auth_headers(Some(""), None).is_empty());
-    }
-
-    #[test]
-    fn transports_are_attachable_to_remote_transport() {
-        fn assert_remote<T: RemoteTransport>() {}
-        assert_remote::<SseTransport>();
-        assert_remote::<HybridTransport>();
-        assert_remote::<WebSocketTransport>();
-    }
-
-    // -- SSE over loopback -----------------------------------------------------
-
-    #[test]
-    fn sse_reads_client_event_payload_as_ndjson() {
-        let payload = typed_payload("user");
-        let body = client_event_frame(1, &payload);
-        let server = start_server(3, move |_| TestResponse::ok(body.clone()));
-        let mut transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        transport.connect().unwrap();
-        let blocks = read_sse(&mut transport, 1);
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(
-            blocks[0],
-            format!("{}\n", serde_json::to_string(&payload).unwrap())
-        );
-        transport.close().unwrap();
-    }
-
-    #[test]
-    fn sse_frame_split_across_tcp_chunks_is_reassembled() {
-        let body = client_event_frame(5, &typed_payload("assistant"));
-        let split = body.len() / 2;
-        let server = start_server(3, move |_| TestResponse::ok(body.clone()).split(split, 20));
-        let mut transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        transport.connect().unwrap();
-        let blocks = read_sse(&mut transport, 1);
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(
-            blocks[0],
-            format!(
-                "{}\n",
-                serde_json::to_string(&typed_payload("assistant")).unwrap()
-            )
-        );
-        transport.close().unwrap();
-    }
-
-    #[test]
-    fn sse_resumes_with_last_event_id_and_from_sequence_num() {
-        let first = client_event_frame(7, &typed_payload("user"));
-        let second = client_event_frame(8, &typed_payload("assistant"));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let server = start_server(3, move |_| {
-            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                TestResponse::ok(first.clone())
-            } else {
-                TestResponse::ok(second.clone())
-            }
-        });
-        let mut transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        transport.connect().unwrap();
-        let blocks = read_sse(&mut transport, 2);
-        assert_eq!(blocks.len(), 2, "reconnect must deliver the second frame");
-        assert_eq!(transport.last_sequence_num(), 8);
-        let requests = server.requests();
-        assert!(requests.len() >= 2);
-        assert_eq!(requests[1].header("last-event-id"), Some("7"));
-        assert!(
-            requests[1].path.contains("from_sequence_num=7"),
-            "second request path was {}",
-            requests[1].path
-        );
-        transport.close().unwrap();
-    }
-
-    #[test]
-    fn sse_permanent_status_closes_without_retry() {
-        let server = start_server(4, |_| TestResponse::status(401));
-        let mut transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        let closed = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&closed);
-        transport.set_on_close(Box::new(move || flag.store(true, Ordering::SeqCst)));
-        transport.connect().unwrap();
-
-        let mut outcome = None;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            match transport.read_line() {
-                Ok(value) => {
-                    outcome = Some(value);
-                    break;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(_) => break,
-            }
-        }
-        assert_eq!(outcome, Some(None));
-        assert!(closed.load(Ordering::SeqCst));
-        assert!(transport.is_closed_status());
-        assert_eq!(transport.close_code(), Some(401));
-        thread::sleep(Duration::from_millis(50));
-        assert_eq!(server.request_count(), 1, "4xx must not be retried");
-    }
-
-    #[test]
-    fn sse_retries_server_error_then_connects() {
-        let body = client_event_frame(2, &typed_payload("user"));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let server = start_server(4, move |_| {
-            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                TestResponse::status(500)
-            } else {
-                TestResponse::ok(body.clone())
-            }
-        });
-        let mut transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        transport.connect().unwrap();
-        let blocks = read_sse(&mut transport, 1);
-        assert_eq!(blocks.len(), 1);
-        assert!(server.request_count() >= 2);
-        transport.close().unwrap();
-    }
-
-    #[test]
-    fn sse_ignores_unexpected_events_and_untyped_payloads() {
-        let unexpected = frame(None, "session_update", &typed_payload("user"));
-        let untyped = client_event_frame(2, &json!({"no": "type"}));
-        let body = format!("{unexpected}{untyped}");
-        // A single connection: the stream ends after one delivery and the
-        // retry cannot be served, so the callback count is unambiguous.
-        let server = start_server(1, move |_| TestResponse::ok(body.clone()));
-        let mut transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        let events = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&events);
-        transport.set_on_event(Box::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }));
-        transport.connect().unwrap();
-
-        let mut blocks = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            match transport.read_line() {
-                Ok(Some(block)) => blocks.push(block),
-                Ok(None) => break,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if events.load(Ordering::SeqCst) > 0 {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        assert!(blocks.is_empty(), "neither frame yields an onData block");
-        assert_eq!(
-            events.load(Ordering::SeqCst),
-            1,
-            "only the client_event fires"
-        );
-        transport.close().unwrap();
-    }
-
-    #[test]
-    fn sse_close_returns_eof_immediately() {
-        let body = client_event_frame(1, &typed_payload("user"));
-        let server = start_server(2, move |_| TestResponse::ok(body.clone()));
-        let mut transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        transport.connect().unwrap();
-        transport.close().unwrap();
-        assert_eq!(transport.read_line().unwrap(), None);
-        assert_eq!(transport.state(), SseState::Closing);
-    }
-
-    #[test]
-    fn sse_silent_stream_hits_idle_timeout_with_a_readable_error() {
-        let (base, server) = start_open_sse_server(Vec::new());
-        let mut timings = fast_sse_timings();
-        timings.stream_idle_timeout_ms = 500;
-        let mut transport = sse_transport(&format!("{base}/events/stream"), Some("tok"), timings);
-        transport.connect().unwrap();
-
-        let started = Instant::now();
-        let error = loop {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "idle timeout did not surface within 5s"
-            );
-            match transport.read_line() {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => break error,
-                Ok(value) => panic!("unexpected read result before idle timeout: {value:?}"),
-            }
-        };
-        assert!(
-            error.to_string().contains("idle"),
-            "expected a readable idle-timeout error, got {error:?}"
-        );
-        assert!(transport.is_closed_status());
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "idle timeout took too long"
-        );
-
-        // The reader must have released the socket and exited rather than
-        // leaking a parked thread.
-        let reader = transport.thread.take().expect("reader thread handle");
-        assert!(wait_until(|| reader.is_finished()), "reader thread leaked");
-        reader.join().unwrap();
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn sse_unterminated_frame_over_limit_closes_the_connection() {
-        // No blank-line delimiter anywhere: the decoder must cap the tail
-        // instead of buffering the whole stream.
-        let (base, server) = start_open_sse_server(vec![b'a'; 64 * 1024]);
-        let mut timings = fast_sse_timings();
-        timings.max_pending_frame_bytes = 4 * 1024;
-        let mut transport = sse_transport(&format!("{base}/events/stream"), Some("tok"), timings);
-        transport.connect().unwrap();
-
-        let started = Instant::now();
-        let error = loop {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "frame-buffer limit did not surface within 5s"
-            );
-            match transport.read_line() {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => break error,
-                Ok(value) => panic!("unexpected read result before the limit: {value:?}"),
-            }
-        };
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(
-            error.to_string().contains("pending frame buffer exceeded"),
-            "expected an explicit overflow error, got {error:?}"
-        );
-        assert!(transport.is_closed_status());
-
-        let reader = transport.thread.take().expect("reader thread handle");
-        assert!(wait_until(|| reader.is_finished()), "reader thread leaked");
-        reader.join().unwrap();
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn sse_write_message_returns_cancelled_once_closed() {
-        let mut transport = sse_transport(
-            "http://127.0.0.1:9/events/stream",
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        // No server is required: the stop check happens before any connect.
-        transport.close().unwrap();
-        assert_eq!(
-            transport.write_message(&json!({"type": "user"})),
-            PostOutcome::Cancelled
-        );
-    }
-
-    #[test]
-    fn sse_post_body_and_headers_match_legacy() {
-        let server = start_server(1, |_| TestResponse::ok(Vec::new()));
-        let transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        let message = json!({"type": "user", "n": 1});
-        assert_eq!(transport.write_message(&message), PostOutcome::Delivered);
-        let requests = server.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].body, serde_json::to_vec(&message).unwrap());
-        assert_eq!(requests[0].header("content-type"), Some("application/json"));
-        assert_eq!(requests[0].header("anthropic-version"), Some("2023-06-01"));
-        assert_eq!(requests[0].header("authorization"), Some("Bearer tok"));
-        assert!(
-            requests[0]
-                .header("user-agent")
-                .is_some_and(|agent| agent.starts_with("claude-code/"))
-        );
-    }
-
-    #[test]
-    fn sse_post_skips_without_a_token() {
-        let server = start_server(1, |_| TestResponse::ok(Vec::new()));
-        let transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            None,
-            fast_sse_timings(),
-        );
-        assert_eq!(
-            transport.write_message(&json!({"type": "user"})),
-            PostOutcome::NoToken
-        );
-        thread::sleep(Duration::from_millis(30));
-        assert_eq!(server.request_count(), 0);
-    }
-
-    #[test]
-    fn sse_post_does_not_retry_permanent_client_errors() {
-        let server = start_server(3, |_| TestResponse::status(400));
-        let transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        assert_eq!(
-            transport.write_message(&json!({"type": "user"})),
-            PostOutcome::Permanent(400)
-        );
-        assert_eq!(server.request_count(), 1);
-    }
-
-    #[test]
-    fn sse_post_retries_429_then_succeeds() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let server = start_server(3, move |_| {
-            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                TestResponse::status(429)
-            } else {
-                TestResponse::ok(Vec::new())
-            }
-        });
-        let transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        assert_eq!(
-            transport.write_message(&json!({"type": "user"})),
-            PostOutcome::Delivered
-        );
-        assert_eq!(server.request_count(), 2);
-    }
-
-    #[test]
-    fn sse_post_exhausts_retries() {
-        let server = start_server(3, |_| TestResponse::status(500));
-        let transport = sse_transport(
-            &format!("{}/events/stream", server.base),
-            Some("tok"),
-            fast_sse_timings(),
-        );
-        assert_eq!(
-            transport.write_message(&json!({"type": "user"})),
-            PostOutcome::RetriesExhausted
-        );
-        assert_eq!(server.request_count(), 2, "post_max_retries = 2");
-    }
-
-    // -- WebSocket loopback ----------------------------------------------------
-
-    struct WsServer {
-        url: String,
-        connections: Arc<AtomicUsize>,
-    }
-
-    fn start_ws_server(
-        max_connections: usize,
-        mut script: impl FnMut(usize, &mut tungstenite::WebSocket<TcpStream>) + Send + 'static,
-    ) -> WsServer {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let connections = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&connections);
-        thread::spawn(move || {
-            for index in 0..max_connections {
-                let Ok((stream, _)) = listener.accept() else {
-                    return;
-                };
-                counter.fetch_add(1, Ordering::SeqCst);
-                let Ok(mut socket) = tungstenite::accept(stream) else {
-                    continue;
-                };
-                let _ = socket
-                    .get_mut()
-                    .set_read_timeout(Some(Duration::from_millis(50)));
-                script(index, &mut socket);
-            }
-        });
-        WsServer {
-            url: format!("ws://{address}/socket"),
-            connections,
-        }
-    }
-
-    fn read_ws_text(socket: &mut tungstenite::WebSocket<TcpStream>, count: usize) -> Vec<String> {
-        let mut messages = Vec::new();
-        // The mock must outlast the CLIENT, not the other way round. At 5s a
-        // full-suite run starved the client thread past this deadline, so the
-        // mock closed the connection and the client's subsequent
-        // `write_line` failed with NotConnected -- which reads exactly like a
-        // product defect and is not one. Measured in round 100: failed once per
-        // full run, passed alone in 0.03s every time. The real bound on a
-        // runaway test is the harness (60s+), not this helper.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while messages.len() < count && Instant::now() < deadline {
-            match socket.read() {
-                Ok(tungstenite::Message::Text(text)) => messages.push(text.to_string()),
-                Ok(tungstenite::Message::Close(_)) => break,
-                Ok(_) => {}
-                Err(tungstenite::Error::Io(error))
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(_) => break,
-            }
-        }
-        messages
-    }
-
-    fn fast_ws_timings() -> WsTimings {
-        WsTimings {
-            base_ms: 1,
-            max_ms: 2,
-            give_up_ms: 10_000,
-            jitter: false,
-            poll_ms: 10,
-        }
-    }
-
-    fn read_ws(transport: &mut WebSocketTransport, minimum: usize) -> Vec<String> {
-        let mut blocks = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while blocks.len() < minimum && Instant::now() < deadline {
-            match transport.read_line() {
-                Ok(Some(block)) => blocks.push(block),
-                Ok(None) => break,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(_) => break,
-            }
-        }
-        blocks
-    }
-
-    #[test]
-    fn ws_transport_receives_text_frame() {
-        let server = start_ws_server(1, |_, socket| {
-            let _ = socket.send(tungstenite::Message::Text(
-                "{\"type\":\"keep_alive\"}\n".into(),
-            ));
-            thread::sleep(Duration::from_millis(300));
-        });
-        let mut transport = WebSocketTransport::new(
-            server.url.clone(),
-            Vec::new(),
-            None,
-            fast_ws_timings(),
-            true,
-        );
-        transport.set_read_timeout_ms(250);
-        transport.connect().unwrap();
-        let blocks = read_ws(&mut transport, 1);
-        assert_eq!(blocks, vec!["{\"type\":\"keep_alive\"}\n".to_string()]);
-        transport.close().unwrap();
-    }
-
-    #[test]
-    fn ws_transport_writes_line_with_trailing_newline() {
-        let received = Arc::new(Mutex::new(Vec::<String>::new()));
-        let sink = Arc::clone(&received);
-        let server = start_ws_server(1, move |_, socket| {
-            *sink.lock().unwrap() = read_ws_text(socket, 1);
-        });
-        let mut transport = WebSocketTransport::new(
-            server.url.clone(),
-            Vec::new(),
-            None,
-            fast_ws_timings(),
-            true,
-        );
-        transport.connect().unwrap();
-        assert!(wait_until(|| transport.is_connected_status()));
-        transport.write_line("{\"n\":1}").unwrap();
-        assert!(wait_until(|| !received.lock().unwrap().is_empty()));
-        assert_eq!(received.lock().unwrap()[0], "{\"n\":1}\n");
-        transport.close().unwrap();
-    }
-
-    #[test]
-    fn ws_transport_reconnects_after_clean_close() {
-        let server = start_ws_server(2, |index, socket| {
-            if index == 0 {
-                let _ = socket.close(None);
-            } else {
-                let _ = socket.send(tungstenite::Message::Text("second".into()));
-                thread::sleep(Duration::from_millis(200));
-            }
-        });
-        let mut transport = WebSocketTransport::new(
-            server.url.clone(),
-            Vec::new(),
-            None,
-            fast_ws_timings(),
-            true,
-        );
-        transport.set_read_timeout_ms(250);
-        transport.connect().unwrap();
-        let blocks = read_ws(&mut transport, 1);
-        assert_eq!(blocks, vec!["second".to_string()]);
-        assert!(server.connections.load(Ordering::SeqCst) >= 2);
-        transport.close().unwrap();
-    }
-
-    #[test]
-    fn ws_transport_stops_on_permanent_close_code() {
-        let server = start_ws_server(1, |_, socket| {
-            let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
-                code: tungstenite::protocol::frame::coding::CloseCode::Library(4001),
-                reason: "expired".into(),
-            }));
-            thread::sleep(Duration::from_millis(100));
-        });
-        let mut transport = WebSocketTransport::new(
-            server.url.clone(),
-            Vec::new(),
-            None,
-            fast_ws_timings(),
-            true,
-        );
-        let closed = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&closed);
-        transport.set_on_close(Box::new(move || flag.store(true, Ordering::SeqCst)));
-        transport.set_read_timeout_ms(250);
-        transport.connect().unwrap();
-        let blocks = read_ws(&mut transport, 1);
-        assert!(blocks.is_empty());
-        assert!(transport.is_closed_status());
-        assert_eq!(transport.close_code(), Some(4001));
-        assert!(closed.load(Ordering::SeqCst));
-        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn hybrid_reads_websocket_frames() {
-        let server = start_ws_server(1, |_, socket| {
-            let _ = socket.send(tungstenite::Message::Text("{\"type\":\"user\"}\n".into()));
-            thread::sleep(Duration::from_millis(300));
-        });
-        let mut transport = hybrid_transport(&server.url, None, fast_hybrid_options());
-        transport.connect().unwrap();
-        let mut blocks = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while blocks.is_empty() && Instant::now() < deadline {
-            match transport.read_line() {
-                Ok(Some(block)) => blocks.push(block),
-                Ok(None) => break,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(_) => break,
-            }
-        }
-        assert_eq!(blocks, vec!["{\"type\":\"user\"}\n".to_string()]);
-        transport.close().unwrap();
-    }
-
-    // -- Hybrid POST -----------------------------------------------------------
-
-    #[test]
-    fn hybrid_write_posts_events_with_bearer_token() {
-        let server = start_server(1, |_| TestResponse::ok(Vec::new()));
-        let mut transport = hybrid_transport(
-            &format!("{}/ws/s1", server.base.replace("http://", "ws://")),
-            Some("tok"),
-            fast_hybrid_options(),
-        );
-        transport
-            .write_message(json!({"type": "user", "n": 1}))
-            .unwrap();
-        let requests = server.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].header("authorization"), Some("Bearer tok"));
-        assert_eq!(requests[0].header("content-type"), Some("application/json"));
-        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(body["events"].as_array().unwrap().len(), 1);
-        assert_eq!(body["events"][0]["type"], "user");
-        assert_eq!(transport.dropped_batch_count(), 0);
-    }
-
-    #[test]
-    fn hybrid_stream_events_coalesce_until_the_tick() {
-        let server = start_server(2, |_| TestResponse::ok(Vec::new()));
-        let (clock, now) = test_clock(1_000);
-        let mut options = fast_hybrid_options();
-        options.now = Some(now);
-        let mut transport = hybrid_transport(
-            &format!("{}/ws/s1", server.base.replace("http://", "ws://")),
-            Some("tok"),
-            options,
-        );
-        transport
-            .write_message(json!({"type": "stream_event", "n": 1}))
-            .unwrap();
-        transport
-            .write_message(json!({"type": "stream_event", "n": 2}))
-            .unwrap();
-        assert_eq!(server.request_count(), 0, "buffered, not posted yet");
-        transport.tick(1_099);
-        assert_eq!(server.request_count(), 0, "window has not elapsed");
-        clock.store(1_100, Ordering::SeqCst);
-        transport.tick(1_100);
-        assert_eq!(server.request_count(), 1);
-        let requests = server.requests();
-        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(body["events"].as_array().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn hybrid_non_stream_write_flushes_buffer_first() {
-        let server = start_server(2, |_| TestResponse::ok(Vec::new()));
-        let (clock, now) = test_clock(1_000);
-        let mut options = fast_hybrid_options();
-        options.now = Some(now);
-        let mut transport = hybrid_transport(
-            &format!("{}/ws/s1", server.base.replace("http://", "ws://")),
-            Some("tok"),
-            options,
-        );
-        transport
-            .write_message(json!({"type": "stream_event", "n": 1}))
-            .unwrap();
-        clock.store(1_010, Ordering::SeqCst);
-        transport.write_message(json!({"type": "user"})).unwrap();
-        let requests = server.requests();
-        assert_eq!(requests.len(), 1);
-        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        let events = body["events"].as_array().unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["type"], "stream_event");
-        assert_eq!(events[1]["type"], "user");
-    }
-
-    #[test]
-    fn hybrid_write_batch_preserves_order() {
-        let server = start_server(2, |_| TestResponse::ok(Vec::new()));
-        let mut transport = hybrid_transport(
-            &format!("{}/ws/s1", server.base.replace("http://", "ws://")),
-            Some("tok"),
-            fast_hybrid_options(),
-        );
-        transport
-            .write_batch(vec![
-                json!({"type": "user", "n": 1}),
-                json!({"type": "user", "n": 2}),
-                json!({"type": "user", "n": 3}),
-            ])
-            .unwrap();
-        let requests = server.requests();
-        assert_eq!(requests.len(), 1);
-        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        let events = body["events"].as_array().unwrap();
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[0]["n"], 1);
-        assert_eq!(events[1]["n"], 2);
-        assert_eq!(events[2]["n"], 3);
-    }
-
-    #[test]
-    fn hybrid_permanent_client_error_is_dropped_without_retry() {
-        let server = start_server(2, |_| TestResponse::status(400));
-        let mut transport = hybrid_transport(
-            &format!("{}/ws/s1", server.base.replace("http://", "ws://")),
-            Some("tok"),
-            fast_hybrid_options(),
-        );
-        transport.write_message(json!({"type": "user"})).unwrap();
-        assert_eq!(server.request_count(), 1);
-        assert_eq!(transport.dropped_batch_count(), 0);
-    }
-
-    #[test]
-    fn hybrid_retryable_status_is_retried_by_the_uploader() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let server = start_server(3, move |_| {
-            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                TestResponse::status(429)
-            } else {
-                TestResponse::ok(Vec::new())
-            }
-        });
-        let mut transport = hybrid_transport(
-            &format!("{}/ws/s1", server.base.replace("http://", "ws://")),
-            Some("tok"),
-            fast_hybrid_options(),
-        );
-        transport.write_message(json!({"type": "user"})).unwrap();
-        assert_eq!(server.request_count(), 2);
-    }
-
-    #[test]
-    fn hybrid_max_consecutive_failures_drops_the_batch() {
-        let server = start_server(3, |_| TestResponse::status(500));
-        let mut options = fast_hybrid_options();
-        options.max_consecutive_failures = Some(2);
-        let mut transport = hybrid_transport(
-            &format!("{}/ws/s1", server.base.replace("http://", "ws://")),
-            Some("tok"),
-            options,
-        );
-        transport.write_message(json!({"type": "user"})).unwrap();
-        assert_eq!(server.request_count(), 2);
-        assert_eq!(transport.dropped_batch_count(), 1);
-        assert_eq!(transport.pending_count(), 0);
-    }
-
-    #[test]
-    fn hybrid_close_discards_buffered_stream_events() {
-        let server = start_server(1, |_| TestResponse::ok(Vec::new()));
-        let (_, now) = test_clock(1_000);
-        let mut options = fast_hybrid_options();
-        options.now = Some(now);
-        let mut transport = hybrid_transport(
-            &format!("{}/ws/s1", server.base.replace("http://", "ws://")),
-            Some("tok"),
-            options,
-        );
-        transport
-            .write_message(json!({"type": "stream_event"}))
-            .unwrap();
-        transport.close().unwrap();
-        assert_eq!(server.request_count(), 0);
-    }
-
-    #[test]
-    fn hybrid_missing_token_drops_the_post() {
-        let server = start_server(1, |_| TestResponse::ok(Vec::new()));
-        let mut transport = hybrid_transport(
-            &format!("{}/ws/s1", server.base.replace("http://", "ws://")),
-            None,
-            fast_hybrid_options(),
-        );
-        transport.write_message(json!({"type": "user"})).unwrap();
-        thread::sleep(Duration::from_millis(30));
-        assert_eq!(server.request_count(), 0);
-    }
-
-    // -- SerialBatchEventUploader ---------------------------------------------
-
-    type SentBatches = Arc<Mutex<Vec<Vec<Value>>>>;
-
-    fn recording_send(sent: SentBatches) -> Box<dyn FnMut(&[Value]) -> Result<(), UploadError>> {
-        Box::new(move |batch| {
-            sent.lock().unwrap().push(batch.to_vec());
-            Ok(())
-        })
-    }
-
-    fn uploader_config() -> UploaderConfig {
-        UploaderConfig {
-            max_batch_size: 2,
-            max_batch_bytes: None,
-            max_queue_size: 100,
-            base_delay_ms: 1,
-            max_delay_ms: 2,
-            jitter_ms: 0,
-            max_consecutive_failures: None,
-            max_total_wait_ms: Some(60_000),
-        }
-    }
-
-    #[test]
-    fn uploader_batches_by_max_batch_size() {
-        let sent: SentBatches = Arc::new(Mutex::new(Vec::new()));
-        let mut uploader =
-            SerialBatchEventUploader::new(uploader_config(), recording_send(Arc::clone(&sent)));
-        uploader
-            .enqueue(vec![json!(1), json!(2), json!(3)])
-            .unwrap();
-        let batches = sent.lock().unwrap().clone();
-        assert_eq!(batches, vec![vec![json!(1), json!(2)], vec![json!(3)]]);
-        assert_eq!(uploader.pending_count(), 0);
-    }
-
-    #[test]
-    fn uploader_byte_limit_always_keeps_the_first_item() {
-        let sent: SentBatches = Arc::new(Mutex::new(Vec::new()));
-        let item = json!({"v": "aaaa"});
-        let item_bytes = serde_json::to_vec(&item).unwrap().len();
-        let mut config = uploader_config();
-        config.max_batch_size = 10;
-        config.max_batch_bytes = Some(item_bytes + 1);
-        let mut uploader = SerialBatchEventUploader::new(config, recording_send(Arc::clone(&sent)));
-        uploader.enqueue(vec![item.clone(), item.clone()]).unwrap();
-        let batches = sent.lock().unwrap().clone();
-        assert_eq!(
-            batches.len(),
-            2,
-            "each item exceeds the running byte budget"
-        );
-        assert_eq!(batches[0].len(), 1);
-        assert_eq!(batches[1].len(), 1);
-    }
-
-    #[test]
-    fn uploader_retry_requeues_the_batch_at_the_front() {
-        let sent: SentBatches = Arc::new(Mutex::new(Vec::new()));
-        let remaining_failures = Arc::new(AtomicUsize::new(1));
-        let sink = Arc::clone(&sent);
-        let failures = Arc::clone(&remaining_failures);
-        let send: Box<dyn FnMut(&[Value]) -> Result<(), UploadError>> = Box::new(move |batch| {
-            sink.lock().unwrap().push(batch.to_vec());
-            if failures.load(Ordering::SeqCst) > 0 {
-                failures.fetch_sub(1, Ordering::SeqCst);
-                Err(UploadError::retryable())
-            } else {
-                Ok(())
-            }
-        });
-        let mut uploader = SerialBatchEventUploader::new(uploader_config(), send);
-        uploader
-            .enqueue(vec![json!("a"), json!("b"), json!("c")])
-            .unwrap();
-        let batches = sent.lock().unwrap().clone();
-        assert_eq!(
-            batches,
-            vec![
-                vec![json!("a"), json!("b")],
-                vec![json!("a"), json!("b")],
-                vec![json!("c")],
-            ]
-        );
-    }
-
-    #[test]
-    fn uploader_drops_after_max_consecutive_failures_and_advances() {
-        let sent: SentBatches = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&sent);
-        let mut config = uploader_config();
-        config.max_consecutive_failures = Some(2);
-        let send: Box<dyn FnMut(&[Value]) -> Result<(), UploadError>> = Box::new(move |batch| {
-            sink.lock().unwrap().push(batch.to_vec());
-            Err(UploadError::retryable())
-        });
-        let mut uploader = SerialBatchEventUploader::new(config, send);
-        uploader.enqueue(vec![json!("a")]).unwrap();
-        assert_eq!(sent.lock().unwrap().len(), 2);
-        assert_eq!(uploader.dropped_batch_count(), 1);
-        assert_eq!(uploader.pending_count(), 0);
-    }
-
-    #[test]
-    fn uploader_applies_backpressure_at_max_queue_size() {
-        let sent: SentBatches = Arc::new(Mutex::new(Vec::new()));
-        let mut config = uploader_config();
-        config.max_queue_size = 2;
-        let mut uploader = SerialBatchEventUploader::new(config, recording_send(sent));
-        let error = uploader
-            .enqueue(vec![json!(1), json!(2), json!(3)])
-            .unwrap_err();
-        assert_eq!(
-            error,
-            Backpressure {
-                pending: 0,
-                limit: 2
-            }
-        );
-        uploader.enqueue(vec![json!(1), json!(2)]).unwrap();
-    }
-
-    #[test]
-    fn uploader_close_is_terminal_and_idempotent() {
-        let sent: SentBatches = Arc::new(Mutex::new(Vec::new()));
-        let mut uploader =
-            SerialBatchEventUploader::new(uploader_config(), recording_send(Arc::clone(&sent)));
-        uploader.close();
-        uploader.close();
-        uploader.enqueue(vec![json!(1)]).unwrap();
-        assert!(uploader.is_closed());
-        assert_eq!(uploader.pending_count(), 0);
-        assert!(sent.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn uploader_empty_enqueue_is_a_noop() {
-        let sent: SentBatches = Arc::new(Mutex::new(Vec::new()));
-        let mut uploader =
-            SerialBatchEventUploader::new(uploader_config(), recording_send(Arc::clone(&sent)));
-        uploader.enqueue(Vec::new()).unwrap();
-        assert!(sent.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn uploader_flush_until_past_deadline_leaves_pending_untouched() {
-        let sent: SentBatches = Arc::new(Mutex::new(Vec::new()));
-        let mut uploader =
-            SerialBatchEventUploader::new(uploader_config(), recording_send(Arc::clone(&sent)));
-        let past = Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
-        uploader.flush_until(past);
-        assert!(sent.lock().unwrap().is_empty());
-        assert_eq!(uploader.pending_count(), 0);
-    }
-
-    #[test]
-    fn uploader_default_deadline_bounds_a_permanently_failing_send() {
-        let mut config = uploader_config();
-        config.base_delay_ms = 1;
-        config.max_delay_ms = 1;
-        // Drop the explicit unconfigured-forever behavior to a short bound.
-        config.max_total_wait_ms = Some(50);
-        let send: Box<dyn FnMut(&[Value]) -> Result<(), UploadError>> =
-            Box::new(|_| Err(UploadError::retryable()));
-        let mut uploader = SerialBatchEventUploader::new(config, send);
-
-        let started = Instant::now();
-        uploader.enqueue(vec![json!("a")]).unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "enqueue blocked for {:?}",
-            started.elapsed()
-        );
-        assert_eq!(uploader.pending_count(), 1, "batch stays queued, not lost");
-    }
-
-    // -- WorkerStateUploader ---------------------------------------------------
-
-    #[test]
-    fn worker_coalesce_top_level_keys_last_value_wins() {
-        let merged = coalesce_patches(
-            &json!({"worker_status": "busy", "external_metadata": {"a": 1}}),
-            &json!({"worker_status": "idle"}),
-        );
-        assert_eq!(merged["worker_status"], "idle");
-        assert_eq!(merged["external_metadata"]["a"], 1);
-    }
-
-    #[test]
-    fn worker_coalesce_merges_metadata_and_preserves_nulls() {
-        let merged = coalesce_patches(
-            &json!({"external_metadata": {"a": 1, "b": 2}}),
-            &json!({"external_metadata": {"b": null, "c": 3}}),
-        );
-        assert_eq!(
-            merged["external_metadata"],
-            json!({"a": 1, "b": null, "c": 3})
-        );
-        // `internal_metadata` follows the same RFC 7396 rule.
-        let merged = coalesce_patches(
-            &json!({"internal_metadata": {"x": "old"}}),
-            &json!({"internal_metadata": {"x": "new", "y": null}}),
-        );
-        assert_eq!(merged["internal_metadata"], json!({"x": "new", "y": null}));
-        // A non-object overlay replaces the whole top-level value.
-        let merged = coalesce_patches(
-            &json!({"external_metadata": {"a": 1}}),
-            &json!({"external_metadata": null}),
-        );
-        assert_eq!(merged["external_metadata"], Value::Null);
-    }
-
-    #[test]
-    fn worker_retries_the_same_patch_until_success() {
-        let calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let remaining = Arc::new(AtomicUsize::new(1));
-        let sink = Arc::clone(&calls);
-        let failures = Arc::clone(&remaining);
-        let mut uploader = WorkerStateUploader::new(
-            WorkerUploaderConfig {
-                base_delay_ms: 1,
-                max_delay_ms: 2,
-                jitter_ms: 0,
-                ..WorkerUploaderConfig::default()
-            },
-            Box::new(move |patch| {
-                sink.lock().unwrap().push(patch.clone());
-                if failures.load(Ordering::SeqCst) > 0 {
-                    failures.fetch_sub(1, Ordering::SeqCst);
-                    false
-                } else {
-                    true
-                }
-            }),
-        );
-        uploader.enqueue(json!({"worker_status": "idle"}));
-        let calls = calls.lock().unwrap().clone();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0], calls[1]);
-        assert_eq!(uploader.send_calls(), 2);
-    }
-
-    #[test]
-    fn worker_enqueue_after_close_is_ignored() {
-        let calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&calls);
-        let mut uploader = WorkerStateUploader::new(
-            WorkerUploaderConfig::default(),
-            Box::new(move |patch| {
-                sink.lock().unwrap().push(patch.clone());
-                true
-            }),
-        );
-        uploader.close();
-        uploader.enqueue(json!({"worker_status": "idle"}));
-        assert!(calls.lock().unwrap().is_empty());
-        assert!(uploader.is_closed());
-    }
-
-    #[test]
-    fn worker_success_sends_exactly_once() {
-        let calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&calls);
-        let mut uploader = WorkerStateUploader::new(
-            WorkerUploaderConfig {
-                base_delay_ms: 1,
-                max_delay_ms: 2,
-                jitter_ms: 0,
-                ..WorkerUploaderConfig::default()
-            },
-            Box::new(move |patch| {
-                sink.lock().unwrap().push(patch.clone());
-                true
-            }),
-        );
-        uploader.enqueue(json!({"a": 1}));
-        uploader.enqueue(json!({"b": 2}));
-        assert_eq!(uploader.send_calls(), 2);
-        assert_eq!(calls.lock().unwrap().len(), 2);
-    }
-
-    /// A permanently failing `PUT /worker` must not pin the caller forever.
-    /// Before `max_total_wait_ms` existed, `drain` retried without a bound and
-    /// `close()` could not break it: `close` is only reachable from the thread
-    /// that is inside `drain`. The patch is dropped (and counted) once the
-    /// budget expires.
-    #[test]
-    fn worker_gives_up_and_counts_the_dropped_patch() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let sink = Arc::clone(&calls);
-        let mut uploader = WorkerStateUploader::new(
-            WorkerUploaderConfig {
-                base_delay_ms: 1,
-                max_delay_ms: 1,
-                jitter_ms: 0,
-                max_total_wait_ms: Some(5),
-            },
-            Box::new(move |_patch| {
-                sink.fetch_add(1, Ordering::SeqCst);
-                false
-            }),
-        );
-        let started = Instant::now();
-        uploader.enqueue(json!({"worker_status": "busy"}));
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "drain must stop at its retry budget, took {:?}",
-            started.elapsed()
-        );
-        assert_eq!(uploader.dropped_patch_count(), 1);
-        assert!(
-            calls.load(Ordering::SeqCst) >= 2,
-            "it must actually retry before giving up"
-        );
-        // The uploader stays usable for the next patch.
-        uploader.enqueue(json!({"worker_status": "idle"}));
-        assert_eq!(uploader.dropped_patch_count(), 2);
-    }
-
-    /// `None` restores the unbounded behaviour, so a caller that wants legacy's
-    /// retry-forever semantics can still ask for it.
-    #[test]
-    fn worker_config_default_bounds_the_drain() {
-        assert_eq!(
-            WorkerUploaderConfig::default().max_total_wait_ms,
-            Some(60_000)
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

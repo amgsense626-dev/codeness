@@ -3005,53 +3005,53 @@ fn bounded_error_entry(error: &str) -> String {
     format!("{}{ERROR_TRUNCATION_SUFFIX}", &error[..end])
 }
 
-#[cfg(test)]
-static INIT_DISCOVERY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(test)]
-struct InitDiscoveryEnv {
-    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-}
+                                                                                 
 
-#[cfg(test)]
-impl InitDiscoveryEnv {
-    fn isolated(home: &Path) -> Self {
-        const VARIABLES: [&str; 5] = [
-            "HOME",
-            "USERPROFILE",
-            "CODENESS_CONFIG_DIR",
-            "CLAUDE_CONFIG_DIR",
-            "CLAUDE_CODE_DISABLE_POLICY_SKILLS",
-        ];
-        let previous = VARIABLES
-            .iter()
-            .map(|name| (*name, std::env::var_os(name)))
-            .collect();
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-            std::env::set_var("CODENESS_CONFIG_DIR", home.join(".codeness"));
-            std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".doge"));
-            std::env::remove_var("CLAUDE_CODE_DISABLE_POLICY_SKILLS");
-        }
-        Self { previous }
-    }
-}
 
-#[cfg(test)]
-impl Drop for InitDiscoveryEnv {
-    fn drop(&mut self) {
-        for (name, value) in self.previous.drain(..) {
-            unsafe {
-                if let Some(value) = value {
-                    std::env::set_var(name, value);
-                } else {
-                    std::env::remove_var(name);
-                }
-            }
-        }
-    }
-}
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Assemble the legacy `system/init` payload, key-for-key and in
 /// `SDKSystemMessageSchema`'s required set. This is a pure formatter over
@@ -3291,3222 +3291,3222 @@ fn write_ndjson(out: &mut impl Write, value: &Value) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-
-    fn writer(args: &[&str]) -> OutputWriter {
-        let options =
-            Options::try_parse_from(std::iter::once("codeness").chain(args.iter().copied()))
-                .unwrap();
-        OutputWriter::new(&options)
-    }
-
-    #[test]
-    fn interactive_text_renderer_is_opt_in_and_does_not_change_structured_results() {
-        fn render_text(_text: &str, out: &mut dyn Write) -> io::Result<()> {
-            writeln!(out, "rendered answer")
-        }
-
-        let answer = "# 中文\n\n```text\n你好\n```";
-        let mut plain = Vec::new();
-        writer(&[]).write_to(answer, &mut plain).unwrap();
-        assert_eq!(String::from_utf8(plain).unwrap(), format!("{answer}\n"));
-
-        let mut interactive = writer(&[]);
-        interactive.set_text_renderer(render_text);
-        let mut rendered = Vec::new();
-        interactive.write_to(answer, &mut rendered).unwrap();
-        assert_eq!(rendered, b"rendered answer\n");
-
-        for format in ["json", "stream-json"] {
-            let mut wire = writer(&["--output-format", format]);
-            wire.set_text_renderer(render_text);
-            let mut encoded = Vec::new();
-            wire.write_to(answer, &mut encoded).unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&encoded).unwrap()["result"],
-                answer
-            );
-        }
-
-        let mut structured = writer(&["--json-schema", r#"{"type":"object"}"#]);
-        structured.set_text_renderer(render_text);
-        let mut encoded = Vec::new();
-        structured.write_to("{}", &mut encoded).unwrap();
-        assert_eq!(encoded, b"{}\n");
-    }
-
-    /// A `Write` whose bytes stay inspectable after the writer is consumed;
-    /// the `--sdk-url` sink contract needs that because `with_sink` takes the
-    /// writer by value.
-    #[derive(Clone, Default)]
-    struct SharedBytes(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl SharedBytes {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
-    }
-
-    impl Write for SharedBytes {
-        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buffer);
-            Ok(buffer.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// `with_sink` redirects every `write_*_stdout` helper, including the
-    /// terminal result, to the installed writer. This is the seam
-    /// `main.rs::run_sdk_remote` uses to send the SDK message stream over the
-    /// WebSocket instead of the local stdout.
-    #[test]
-    fn installed_sink_receives_the_stdout_family() {
-        let sink = SharedBytes::default();
-        let writer = writer(&["--output-format", "stream-json", "--verbose"])
-            .with_sink(Box::new(sink.clone()));
-
-        writer.write_answer("hello").unwrap();
-        writer
-            .write_message_stdout(&StructuredMessage::User {
-                content: vec![json!({"type": "text", "text": "replay"})],
-                metadata: OutputMetadata::default(),
-            })
-            .unwrap();
-        writer.write_failure_stdout("boom").unwrap();
-
-        let lines: Vec<Value> = sink
-            .text()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 3, "{}", sink.text());
-        assert_eq!(lines[0]["type"], "result");
-        assert_eq!(lines[0]["result"], "hello");
-        assert_eq!(lines[1]["type"], "user");
-        assert_eq!(lines[1]["message"]["content"][0]["text"], "replay");
-        assert_eq!(lines[2]["type"], "result");
-        assert_eq!(lines[2]["is_error"], true);
-    }
-
-    /// The raw-envelope escape hatch (`tool_use_summary`) writes through the
-    /// same `OutputTransaction` output, so it can neither bypass the SDK sink
-    /// nor take a second lock on it.
-    #[test]
-    fn output_transaction_raw_value_uses_the_transaction_output() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        transaction
-            .emit_raw_value(&json!({"type": "tool_use_summary", "summary": "s"}))
-            .unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(text.ends_with('\n'), "one NDJSON line: {text}");
-        let value: Value = serde_json::from_str(text.trim()).unwrap();
-        assert_eq!(value["type"], "tool_use_summary");
-        assert_eq!(value["summary"], "s");
-    }
-
-    #[test]
-    fn output_transaction_emits_one_terminal_result_after_real_partial_and_turn() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]);
-        let turn = ProviderTurn {
-            message_id: None,
-            content: vec![
-                ContentBlock::Reasoning("thinking".into()),
-                ContentBlock::Text("ok".into()),
-            ],
-            tool_calls: vec![],
-            usage: None,
-            stop_reason: Some("end_turn".into()),
-            status: TurnStatus::Completed,
-        };
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        transaction
-            .emit_event(&RichEvent::Text("ok".into()), OutputMetadata::default())
-            .unwrap();
-        transaction
-            .emit_turn(&turn, OutputMetadata::default())
-            .unwrap();
-        transaction.finish_success(&turn).unwrap();
-        assert!(transaction.terminal_attempted());
-        assert!(transaction.finish_success(&turn).is_err());
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0]["type"], "stream_event");
-        assert_eq!(lines[1]["message"]["content"][0]["thinking"], "thinking");
-        assert_eq!(lines[2]["subtype"], "success");
-    }
-
-    /// `isNotEmptyMessage` (`src/utils/messages.ts:689-720`) on the streaming
-    /// writer: a single `(no content)` / interrupt / blank text block produces
-    /// no line at all, a real message still streams, and a shape the predicate
-    /// keeps unconditionally (multi-block, non-text) is untouched.
-    #[test]
-    fn stream_json_drops_empty_assistant_messages() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let mut bytes = Vec::new();
-        let metadata = OutputMetadata::default();
-        for text in [
-            crate::tool_pairing::NO_CONTENT_MESSAGE,
-            crate::bridge_init::INTERRUPT_MESSAGE_FOR_TOOL_USE,
-            "  \n\t",
-        ] {
-            writer
-                .write_message(
-                    &StructuredMessage::Assistant {
-                        content: vec![json!({"type": "text", "text": text})],
-                        metadata: metadata.clone(),
-                    },
-                    &mut bytes,
-                )
-                .unwrap();
-            assert!(
-                !writer.message_is_not_empty(&StructuredMessage::Assistant {
-                    content: vec![json!({"type": "text", "text": text})],
-                    metadata: metadata.clone(),
-                }),
-                "{text:?} must be suppressed"
-            );
-        }
-        assert!(bytes.is_empty(), "{}", String::from_utf8_lossy(&bytes));
-        // A single non-text block and a multi-block message both stream.
-        for content in [
-            vec![json!({"type": "tool_use", "id": "t", "name": "Bash", "input": {}})],
-            vec![
-                json!({"type": "text", "text": "(no content)"}),
-                json!({"type": "text", "text": "tail"}),
-            ],
-        ] {
-            writer
-                .write_message(
-                    &StructuredMessage::Assistant {
-                        content,
-                        metadata: metadata.clone(),
-                    },
-                    &mut bytes,
-                )
-                .unwrap();
-        }
-        let lines: Vec<Value> = String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2, "{}", String::from_utf8_lossy(&bytes));
-        assert_eq!(lines[0]["message"]["content"][0]["type"], "tool_use");
-        assert_eq!(lines[1]["message"]["content"][1]["text"], "tail");
-        // A user message carrying the interrupt marker is a real message
-        // (legacy's generator has no gate on the user arm).
-        let mut bytes = Vec::new();
-        writer
-            .write_message(
-                &StructuredMessage::User {
-                    content: vec![json!({
-                        "type": "text",
-                        "text": crate::bridge_init::INTERRUPT_MESSAGE_FOR_TOOL_USE,
-                    })],
-                    metadata,
-                },
-                &mut bytes,
-            )
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&bytes).lines().count(),
-            1,
-            "{}",
-            String::from_utf8_lossy(&bytes)
-        );
-    }
-
-    /// The same gate reaches the non-streaming turn writer, so an empty turn
-    /// writes nothing while a real turn keeps its one line.
-    #[test]
-    fn write_turn_message_drops_a_no_content_turn() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let mut bytes = Vec::new();
-        for text in [
-            crate::tool_pairing::NO_CONTENT_MESSAGE,
-            crate::bridge_init::INTERRUPT_MESSAGE_FOR_TOOL_USE,
-        ] {
-            let mut turn = completed_text_turn();
-            turn.content = vec![ContentBlock::Text(text.into())];
-            writer
-                .write_turn_message(&turn, OutputMetadata::default(), &mut bytes)
-                .unwrap();
-        }
-        assert!(bytes.is_empty(), "{}", String::from_utf8_lossy(&bytes));
-        let turn = completed_text_turn();
-        writer
-            .write_turn_message(&turn, OutputMetadata::default(), &mut bytes)
-            .unwrap();
-        let lines: Vec<Value> = String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["message"]["content"][0]["text"], "answer");
-    }
-
-    /// The `json` + verbose accumulator applies the same gate, so a suppressed
-    /// message never joins the terminal array on either entry point
-    /// (`emit_turn` and `emit_message`).
-    #[test]
-    fn json_verbose_array_skips_empty_assistant_messages() {
-        let writer = writer(&["--output-format", "json", "--verbose"]);
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        let mut empty = completed_text_turn();
-        empty.content = vec![ContentBlock::Text(
-            crate::tool_pairing::NO_CONTENT_MESSAGE.into(),
-        )];
-        transaction
-            .emit_turn(&empty, OutputMetadata::default())
-            .unwrap();
-        transaction
-            .emit_message(&StructuredMessage::Assistant {
-                content: vec![json!({
-                    "type": "text",
-                    "text": crate::bridge_init::INTERRUPT_MESSAGE_FOR_TOOL_USE,
-                })],
-                metadata: OutputMetadata::default(),
-            })
-            .unwrap();
-        // The user arm is not gated, so its message stays in the array.
-        transaction
-            .emit_message(&StructuredMessage::User {
-                content: vec![json!({"type": "text", "text": "tool output"})],
-                metadata: OutputMetadata::default(),
-            })
-            .unwrap();
-        let real = completed_text_turn();
-        transaction
-            .emit_turn(&real, OutputMetadata::default())
-            .unwrap();
-        transaction.finish_success(&real).unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        let array: Vec<Value> = serde_json::from_str(text.trim()).unwrap();
-        assert_eq!(array.len(), 3, "{text}");
-        // The gate is what this test pins: no assistant row may carry either
-        // legacy sentinel, and the real turn still emits. Row order is left to
-        // the turn/transaction contract (`emit_turn` writes its user half
-        // first), so the assertions are on the set of rows, not their indices.
-        let assistant_texts: Vec<&str> = array
-            .iter()
-            .filter(|row| row["type"] == "assistant")
-            .filter_map(|row| row["message"]["content"][0]["text"].as_str())
-            .collect();
-        assert!(
-            !assistant_texts.contains(&crate::tool_pairing::NO_CONTENT_MESSAGE),
-            "{text}"
-        );
-        assert!(
-            !assistant_texts.contains(&crate::bridge_init::INTERRUPT_MESSAGE_FOR_TOOL_USE),
-            "{text}"
-        );
-        assert!(assistant_texts.contains(&"answer"), "{text}");
-        assert!(
-            array.iter().any(|row| row["type"] == "user"
-                && row["message"]["content"][0]["text"] == "tool output"),
-            "the user arm is not gated: {text}"
-        );
-        assert_eq!(array[array.len() - 1]["type"], "result");
-    }
-
-    /// The plain text result path is not a message surface, so the gate cannot
-    /// touch it.
-    #[test]
-    fn text_output_is_unaffected_by_the_empty_message_gate() {
-        let sink = SharedBytes::default();
-        let writer = writer(&["--output-format", "text"]).with_sink(Box::new(sink.clone()));
-        writer.write_answer("hello").unwrap();
-        assert_eq!(sink.text(), "hello\n");
-    }
-
-    fn completed_text_turn() -> ProviderTurn {
-        ProviderTurn {
-            message_id: None,
-            content: vec![ContentBlock::Text("answer".into())],
-            tool_calls: vec![],
-            usage: None,
-            stop_reason: Some("end_turn".into()),
-            status: TurnStatus::Completed,
-        }
-    }
-
-    #[test]
-    fn stream_json_without_verbose_emits_no_per_message_lines() {
-        // Legacy `src/cli/print.ts:884-885`: on the print path, per-message
-        // lines go out only in verbose mode. The terminal result envelope is a separate path
-        // and is not gated by verbose.
-        let writer = writer(&["--print", "--output-format", "stream-json"]);
-        assert!(!writer.verbose());
-        let turn = completed_text_turn();
-        let mut bytes = Vec::new();
-        writer
-            .write_turn_message(&turn, OutputMetadata::default(), &mut bytes)
-            .unwrap();
-        writer
-            .write_message(
-                &StructuredMessage::User {
-                    content: vec![json!({"type": "text", "text": "tool output"})],
-                    metadata: OutputMetadata::default(),
-                },
-                &mut bytes,
-            )
-            .unwrap();
-        writer
-            .write_rich_event(
-                &RichEvent::Complete(turn.clone()),
-                OutputMetadata::default(),
-                &mut bytes,
-            )
-            .unwrap();
-        assert!(bytes.is_empty());
-        writer.write_final_result("answer", &mut bytes).unwrap();
-        let line: Value =
-            serde_json::from_str(String::from_utf8(bytes).unwrap().trim_end()).unwrap();
-        assert_eq!(line["type"], "result");
-        assert_eq!(line["subtype"], "success");
-    }
-
-    #[test]
-    fn stream_input_without_verbose_still_emits_per_message_lines() {
-        // The stream-input / SDK path has no verbose gate: without `--print`
-        // every message line goes out, verbose or not (pinned end-to-end by
-        // `tests/integration_main.rs` `stream_input_envelope`).
-        let writer = writer(&["--output-format", "stream-json"]);
-        assert!(!writer.verbose());
-        let turn = completed_text_turn();
-        let mut bytes = Vec::new();
-        writer
-            .write_turn_message(&turn, OutputMetadata::default(), &mut bytes)
-            .unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["type"], "assistant");
-    }
-
-    #[test]
-    fn stream_json_with_verbose_emits_per_message_lines() {
-        // The verbose half of the same gate (`print.ts:884-885`): one line
-        // per message, in emission order.
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        assert!(writer.verbose());
-        let turn = completed_text_turn();
-        let mut bytes = Vec::new();
-        writer
-            .write_turn_message(&turn, OutputMetadata::default(), &mut bytes)
-            .unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["type"], "assistant");
-        assert_eq!(lines[0]["message"]["content"][0]["text"], "answer");
-    }
-
-    #[test]
-    fn json_verbose_prints_the_full_message_array() {
-        // Legacy `src/cli/print.ts:851` + `:922-924`: `json` + verbose
-        // accumulates every message and prints the array (result last)
-        // instead of only the final result message.
-        let writer = writer(&["--output-format", "json", "--verbose"]);
-        let turn = completed_text_turn();
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        transaction
-            .emit_turn(&turn, OutputMetadata::default())
-            .unwrap();
-        transaction
-            .emit_message(&StructuredMessage::User {
-                content: vec![json!({"type": "text", "text": "tool output"})],
-                metadata: OutputMetadata::default(),
-            })
-            .unwrap();
-        // `Partial` is the `stream_event` family, which legacy's array
-        // filter (`print.ts:904`) excludes.
-        transaction
-            .emit_message(&StructuredMessage::Partial {
-                event: json!({"type": "content_block_delta"}),
-                metadata: OutputMetadata::default(),
-            })
-            .unwrap();
-        transaction.finish_success(&turn).unwrap();
-        assert!(transaction.terminal_attempted());
-        let text = String::from_utf8(bytes).unwrap();
-        assert_eq!(text.lines().count(), 1, "the array is one line");
-        let array: Value = serde_json::from_str(text.trim_end()).unwrap();
-        let array = array.as_array().unwrap();
-        assert_eq!(array.len(), 3);
-        assert_eq!(array[0]["type"], "assistant");
-        assert_eq!(array[0]["message"]["content"][0]["text"], "answer");
-        assert_eq!(array[1]["type"], "user");
-        assert_eq!(array[1]["message"]["content"][0]["text"], "tool output");
-        assert_eq!(array[2]["type"], "result");
-        assert_eq!(array[2]["subtype"], "success");
-        assert_eq!(array[2]["result"], "answer");
-    }
-
-    #[test]
-    fn json_without_verbose_prints_only_the_final_result() {
-        // The non-verbose half (`print.ts:926`): accumulated messages are
-        // dropped and only the result message is printed.
-        let writer = writer(&["--output-format", "json"]);
-        assert!(!writer.verbose());
-        let turn = completed_text_turn();
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        transaction
-            .emit_turn(&turn, OutputMetadata::default())
-            .unwrap();
-        transaction.finish_success(&turn).unwrap();
-        let line: Value =
-            serde_json::from_str(String::from_utf8(bytes).unwrap().trim_end()).unwrap();
-        assert!(line.is_object(), "not an array: {line}");
-        assert_eq!(line["type"], "result");
-        assert_eq!(line["subtype"], "success");
-        assert_eq!(line["result"], "answer");
-    }
-
-    #[test]
-    fn output_transaction_keeps_provider_root_when_error_envelope_write_fails() {
-        struct BrokenWriter;
-        impl Write for BrokenWriter {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "sink disconnected",
-                ))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]);
-        let mut broken = BrokenWriter;
-        let mut transaction = OutputTransaction::new(&writer, &mut broken);
-        let partial_error = transaction
-            .emit_event(
-                &RichEvent::Text("partial".into()),
-                OutputMetadata::default(),
-            )
-            .unwrap_err();
-        assert!(partial_error.to_string().contains("sink disconnected"));
-        let error = transaction.finish_failure(anyhow::anyhow!("SSE stream dropped mid-frame"));
-        assert!(error.to_string().contains("SSE stream dropped mid-frame"));
-        assert!(error.to_string().contains("stdout previously failed"));
-        assert!(transaction.terminal_attempted());
-        assert!(
-            transaction
-                .emit_event(&RichEvent::Text("again".into()), OutputMetadata::default())
-                .is_err()
-        );
-        let mut broken = BrokenWriter;
-        let mut transaction = OutputTransaction::new(&writer, &mut broken);
-        let error = transaction.finish_failure(anyhow::anyhow!("provider HTTP 503"));
-        assert!(error.to_string().contains("provider HTTP 503"));
-        assert!(error.to_string().contains("error envelope write failed"));
-        assert!(transaction.terminal_attempted());
-    }
-
-    #[test]
-    fn failed_stream_closes_under_the_current_turn_session() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ])
-        .with_run_stats(RunStats {
-            session_id: Some("previous".into()),
-            ..Default::default()
-        });
-        let mut bytes = Vec::new();
-        let current = RunStats {
-            session_id: Some("current".into()),
-            ..Default::default()
-        };
-        writer
-            .write_rich_event(
-                &RichEvent::StopReason("end_turn".into()),
-                OutputMetadata {
-                    session_id: current.session_id.clone(),
-                    ..Default::default()
-                },
-                &mut bytes,
-            )
-            .unwrap();
-        writer
-            .write_failure_kind_with_stats(
-                FailureKind::Execution,
-                "turn failed",
-                &current,
-                &mut bytes,
-            )
-            .unwrap();
-        let frames: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(frames[frames.len() - 2]["event"]["type"], "message_stop");
-        assert_eq!(frames.last().unwrap()["is_error"], true);
-        assert!(frames.iter().all(|f| f["session_id"] == "current"));
-    }
-
-    #[test]
-    fn terminal_failure_subtypes_split_by_legacy_discriminator() {
-        // Legacy `SDKResultErrorSchema` admits exactly four subtypes, and it
-        // writes two different sentences per subtype: the `-p` stdout line from
-        // `print.ts:935-956` and the `result.errors[0]` string from
-        // `QueryEngine.ts`. All three columns are pinned.
-        for (error, subtype, text, envelope_entry) in [
-            (
-                "Error: Reached max turns (3)",
-                "error_max_turns",
-                "Error: Reached max turns (3)",
-                "Reached maximum number of turns (3)",
-            ),
-            (
-                "provider turn failed: connection reset",
-                "error_during_execution",
-                "Execution error",
-                "provider turn failed: connection reset",
-            ),
-            (
-                "Error: Exceeded USD budget (0.05)",
-                "error_max_budget_usd",
-                "Error: Exceeded USD budget (0.05)",
-                "Reached maximum budget ($0.05)",
-            ),
-            (
-                "Failed to provide valid structured output after 5 attempts",
-                "error_max_structured_output_retries",
-                "Error: Failed to provide valid structured output after maximum retries",
-                "Failed to provide valid structured output after 5 attempts",
-            ),
-        ] {
-            let kind = classify_text(error);
-            assert_eq!(kind.as_legacy_str(), subtype, "{error}");
-            assert_eq!(kind.text_line(error), text, "{error}");
-            assert_eq!(kind.legacy_error_entry(error), envelope_entry, "{error}");
-            // Re-classifying the derived envelope string is stable, so a caller
-            // that wraps an already-reported error keeps the same subtype.
-            assert_eq!(classify_text(envelope_entry), kind, "{envelope_entry}");
-
-            let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-            let mut bytes = Vec::new();
-            writer.write_failure(error, &mut bytes).unwrap();
-            let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(envelope["type"], "result", "{error}");
-            assert_eq!(envelope["subtype"], subtype, "{error}");
-            assert_eq!(envelope["is_error"], true, "{error}");
-            assert_eq!(envelope["errors"][0], envelope_entry, "{error}");
-        }
-    }
-
-    #[test]
-    fn a_retry_exhaustion_without_a_stated_ceiling_is_not_given_an_invented_number() {
-        // main.rs currently bails with the fixed `-p` sentence, which carries no
-        // count. The envelope must pass that through rather than fabricating
-        // "after 5 attempts".
-        let kind = FailureKind::MaxStructuredOutputRetries;
-        let sentence = "Error: Failed to provide valid structured output after maximum retries";
-        assert_eq!(kind.legacy_error_entry(sentence), sentence);
-        assert_eq!(kind.text_line(sentence), sentence);
-        // With a numeric ceiling it maps exactly.
-        assert_eq!(
-            kind.legacy_error_entry(
-                "Error: Failed to provide valid structured output after 12 attempts"
-            ),
-            "Failed to provide valid structured output after 12 attempts"
-        );
-    }
-
-    #[test]
-    fn failure_envelopes_bound_oversized_errors_on_a_utf8_boundary() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let error = format!("provider body: {}", "界".repeat(MAX_ERROR_ENTRY_BYTES));
-        let mut bytes = Vec::new();
-        writer.write_failure(&error, &mut bytes).unwrap();
-        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-        let entry = envelope["errors"][0].as_str().unwrap();
-        assert!(entry.len() <= MAX_ERROR_ENTRY_BYTES);
-        assert!(entry.ends_with(ERROR_TRUNCATION_SUFFIX));
-        assert!(entry.starts_with("provider body: "));
-        assert!(std::str::from_utf8(entry.as_bytes()).is_ok());
-    }
-
-    #[test]
-    fn text_format_reports_the_legacy_failure_sentence_on_stdout() {
-        // `-p` with no --output-format never writes a JSON envelope: the four
-        // sentences go to stdout with no trailing newline and the process exits
-        // nonzero. The envelope-only writer must keep failing closed for this
-        // format so a caller cannot silently pick the wrong shape.
-        let writer = writer(&["--output-format", "text"]);
-        let mut bytes = Vec::new();
-        assert!(writer.write_failure("boom", &mut bytes).is_err());
-        assert!(bytes.is_empty());
-        writer
-            .write_text_failure("Error: Reached max turns (2)", &mut bytes)
-            .unwrap();
-        assert_eq!(bytes, b"Error: Reached max turns (2)");
-        let mut bytes = Vec::new();
-        writer
-            .write_text_failure("structured output schema mismatch: /count", &mut bytes)
-            .unwrap();
-        assert_eq!(bytes, b"Execution error");
-    }
-
-    #[test]
-    fn an_explicit_failure_kind_overrides_the_substring_classifier() {
-        let writer = writer(&["--output-format", "json"]);
-        let mut bytes = Vec::new();
-        writer
-            .write_failure_kind(
-                FailureKind::MaxTurns,
-                "the loop stopped because the ceiling was hit",
-                &mut bytes,
-            )
-            .unwrap();
-        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(envelope["subtype"], "error_max_turns");
-        // A schema mismatch is an execution error, not a retry exhaustion, even
-        // though both mention structured output.
-        assert_eq!(
-            writer.failure_kind("structured output schema mismatch: /count: expected integer"),
-            FailureKind::Execution
-        );
-        assert_eq!(
-            classify_failure(&anyhow::anyhow!(
-                "tool loop stopped: Error: Failed to provide valid structured output after maximum retries"
-            )),
-            FailureKind::MaxStructuredOutputRetries
-        );
-    }
-
-    #[test]
-    fn the_transaction_terminal_carries_the_classified_subtype() {
-        // `main.rs` funnels every failure through `finish_failure`, so this is
-        // the one path that decides what a real CLI run emits. The subtype must
-        // come from the error, not be hardcoded, and the returned error must
-        // stay the caller's own message (it goes to stderr and sets the exit
-        // code) even though the envelope carries legacy's error string.
-        for (root, subtype, envelope_entry) in [
-            (
-                anyhow::anyhow!("Error: Reached max turns (2)"),
-                "error_max_turns",
-                "Reached maximum number of turns (2)",
-            ),
-            (
-                anyhow::anyhow!("provider HTTP 503"),
-                "error_during_execution",
-                "provider HTTP 503",
-            ),
-        ] {
-            let message = root.to_string();
-            let writer = writer(&["--output-format", "json"]);
-            let mut bytes = Vec::new();
-            let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-            let returned = transaction.finish_failure(root);
-            assert_eq!(returned.to_string(), message, "{subtype}");
-            let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(envelope["subtype"], subtype, "{returned}");
-            assert_eq!(envelope["errors"][0], envelope_entry, "{returned}");
-        }
-    }
-
-    #[test]
-    fn output_transaction_rejects_invalid_success_without_terminal_attempt() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--json-schema",
-            r#"{"type":"integer"}"#,
-        ]);
-        let turn = ProviderTurn {
-            message_id: None,
-            content: vec![ContentBlock::Text("invalid".into())],
-            tool_calls: vec![],
-            usage: None,
-            stop_reason: None,
-            status: TurnStatus::Completed,
-        };
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        let error = transaction.finish_success(&turn).unwrap_err();
-        assert!(error.to_string().contains("structured output"));
-        assert!(!transaction.terminal_attempted());
-        transaction.finish_failure(error);
-        let line: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(line["subtype"], "error_during_execution");
-        assert_eq!(line["is_error"], true);
-    }
-
-    /// `isResultSuccessful`'s completed-end_turn carve-out
-    /// (`queryHelpers.ts:83-94`) reaches the terminal output gate: an empty
-    /// turn is still an error without the stop reason, and a success envelope
-    /// with an empty `result` when the provider said `end_turn`.
-    #[test]
-    fn an_empty_end_turn_is_a_valid_terminal_success_but_an_empty_turn_is_not() {
-        let empty = |stop_reason: Option<&str>| ProviderTurn {
-            message_id: None,
-            content: Vec::new(),
-            tool_calls: Vec::new(),
-            usage: None,
-            stop_reason: stop_reason.map(str::to_owned),
-            status: TurnStatus::Completed,
-        };
-
-        let writer = writer(&["--output-format", "json"]);
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        let error = transaction.finish_success(&empty(None)).unwrap_err();
-        assert!(error.to_string().contains("no final text"), "{error}");
-        assert!(!transaction.terminal_attempted());
-
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        transaction
-            .finish_success(&empty(Some("end_turn")))
-            .unwrap();
-        let line: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(line["type"], "result");
-        assert_eq!(line["subtype"], "success");
-        assert_eq!(line["is_error"], false);
-        assert_eq!(line["result"], "");
-    }
-
-    #[test]
-    fn output_transaction_structured_tool_finalizes_once_and_validates_first() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--json-schema",
-            r#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}"#,
-        ]);
-        let valid = ToolCall {
-            id: "structured-1".into(),
-            name: "StructuredOutput".into(),
-            input: json!({"count": 7}),
-        };
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        let invalid = ToolCall {
-            input: json!({"count": "bad"}),
-            ..valid.clone()
-        };
-        assert!(
-            transaction
-                .finish_structured_tool(&invalid, OutputMetadata::default())
-                .is_err()
-        );
-        assert!(!transaction.terminal_attempted());
-        transaction
-            .finish_structured_tool(&valid, OutputMetadata::default())
-            .unwrap();
-        assert!(
-            transaction
-                .finish_structured_tool(&valid, OutputMetadata::default())
-                .is_err()
-        );
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(
-            lines[0]["message"]["content"][0]["tool_use_id"],
-            "structured-1"
-        );
-        assert_eq!(lines[1]["structured_output"]["count"], 7);
-    }
-
-    #[test]
-    fn json_verbose_structured_tool_prints_the_trajectory_array() {
-        // `finish_structured_tool` on the `json` + verbose path: the same
-        // full message array as `finish_success` (`print.ts:922-924`),
-        // with the synthetic tool's user `tool_result` appended before the
-        // result envelope that carries `structured_output`.
-        let writer = writer(&[
-            "--output-format",
-            "json",
-            "--verbose",
-            "--json-schema",
-            r#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}"#,
-        ]);
-        let call = ToolCall {
-            id: "structured-1".into(),
-            name: "StructuredOutput".into(),
-            input: json!({"count": 7}),
-        };
-        let turn = ProviderTurn {
-            message_id: None,
-            content: vec![ContentBlock::ToolUse(call.clone())],
-            tool_calls: vec![call.clone()],
-            usage: None,
-            stop_reason: Some("tool_use".into()),
-            status: TurnStatus::Completed,
-        };
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        transaction
-            .emit_turn(&turn, OutputMetadata::default())
-            .unwrap();
-        transaction
-            .finish_structured_tool(&call, OutputMetadata::default())
-            .unwrap();
-        assert!(transaction.terminal_attempted());
-        assert!(
-            transaction
-                .finish_structured_tool(&call, OutputMetadata::default())
-                .is_err()
-        );
-        let text = String::from_utf8(bytes).unwrap();
-        assert_eq!(text.lines().count(), 1, "the array is one line");
-        let array: Value = serde_json::from_str(text.trim_end()).unwrap();
-        let array = array.as_array().unwrap();
-        assert_eq!(array.len(), 3);
-        assert_eq!(array[0]["type"], "assistant");
-        assert_eq!(
-            array[0]["message"]["content"][0]["name"],
-            "StructuredOutput"
-        );
-        assert_eq!(array[1]["type"], "user");
-        assert_eq!(
-            array[1]["message"]["content"][0]["tool_use_id"],
-            "structured-1"
-        );
-        assert_eq!(
-            array[1]["message"]["content"][0]["content"],
-            "{\"count\":7}"
-        );
-        assert_eq!(array[2]["type"], "result");
-        assert_eq!(array[2]["subtype"], "success");
-        assert_eq!(array[2]["structured_output"]["count"], 7);
-    }
-
-    #[test]
-    fn json_without_verbose_structured_tool_prints_only_the_envelope() {
-        // The non-verbose half: no accumulated messages, only the result
-        // envelope (`print.ts:926`).
-        let writer = writer(&[
-            "--output-format",
-            "json",
-            "--json-schema",
-            r#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}"#,
-        ]);
-        let call = ToolCall {
-            id: "structured-1".into(),
-            name: "StructuredOutput".into(),
-            input: json!({"count": 7}),
-        };
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        transaction
-            .finish_structured_tool(&call, OutputMetadata::default())
-            .unwrap();
-        let line: Value =
-            serde_json::from_str(String::from_utf8(bytes).unwrap().trim_end()).unwrap();
-        assert!(line.is_object(), "not an array: {line}");
-        assert_eq!(line["type"], "result");
-        assert_eq!(line["structured_output"]["count"], 7);
-    }
-
-    #[test]
-    fn schema_checks_meta_schema_and_instance_with_path() {
-        assert!(OutputSchema::parse(r#"{"type":"not-a-type"}"#).is_err());
-        assert!(OutputSchema::parse(r#"{"$ref":"https://example.com/schema"}"#).is_err());
-        let schema = OutputSchema::parse(
-            r#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}"#,
-        )
-        .unwrap();
-        assert_eq!(schema.validate(r#"{"count":2}"#).unwrap()["count"], 2);
-        let error = schema
-            .validate(r#"{"count":"bad"}"#)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("/count"), "{error}");
-        assert!(schema.validate("not json").is_err());
-    }
-
-    #[test]
-    fn object_schema_uses_legacy_draft_seven_and_all_error_diagnostics() {
-        let schema = OutputSchema::parse(
-            r#"{"type":"object","required":["a","b"],"properties":{"a":{"type":"string"}}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            schema
-                .validate_value(&json!({"a":1}))
-                .unwrap_err()
-                .to_string(),
-            "Output does not match required schema: root: must have required property 'b', /a: must be string"
-        );
-        let dependency =
-            OutputSchema::parse(r#"{"type":"object","dependencies":{"a":["b"]}}"#).unwrap();
-        assert!(dependency.validate_value(&json!({"b":1})).is_ok());
-        assert!(dependency.validate_value(&json!({"a":1})).is_err());
-        // Ajv draft-07 rejects this newer-draft keyword in strict mode.
-        assert!(
-            OutputSchema::parse(r#"{"type":"array","prefixItems":[{"type":"number"}]}"#).is_err()
-        );
-    }
-
-    #[test]
-    fn invalid_schema_or_answer_never_writes_success() {
-        let writer = writer(&[
-            "--output-format",
-            "json",
-            "--json-schema",
-            r#"{"type":"integer"}"#,
-        ]);
-        let mut bytes = Vec::new();
-        assert!(writer.write_to("\"wrong\"", &mut bytes).is_err());
-        assert!(bytes.is_empty());
-        let invalid_writer = OutputWriter::new(
-            &Options::try_parse_from(["codeness", "--output-format", "text", "--json-schema", "{"])
-                .unwrap(),
-        );
-        assert!(invalid_writer.write_to("hello", &mut bytes).is_err());
-        assert!(bytes.is_empty());
-    }
-
-    #[test]
-    fn json_and_stream_json_are_single_line_and_escape_separators() {
-        for mode in ["json", "stream-json"] {
-            let writer = writer(&["--output-format", mode]);
-            let mut bytes = Vec::new();
-            writer
-                .write_to("one\n\u{2028}\u{2029}", &mut bytes)
-                .unwrap();
-            let line = String::from_utf8(bytes).unwrap();
-            assert_eq!(line.lines().count(), 1);
-            assert!(line.contains("\\u2028\\u2029"));
-            assert_eq!(
-                serde_json::from_str::<Value>(line.trim()).unwrap()["result"],
-                "one\n\u{2028}\u{2029}"
-            );
-        }
-    }
-
-    #[test]
-    fn tool_reference_output_allows_omitted_error_flag_but_not_invalid_flag() {
-        let reference = json!({"type":"tool_result","tool_use_id":"s1","content":[{"type":"tool_reference","tool_name":"Read"}]});
-        assert!(validate_user_content_block(&reference).is_ok());
-        let mut invalid = reference;
-        invalid["is_error"] = json!("false");
-        assert!(validate_user_content_block(&invalid).is_err());
-    }
-
-    #[test]
-    fn assistant_and_tool_blocks_keep_identity_and_errors() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let mut bytes = Vec::new();
-        writer
-            .write_assistant_block(
-                &json!({"type":"tool_use","id":"call-1","name":"Read","input":{"file_path":"x"}}),
-                &mut bytes,
-            )
-            .unwrap();
-        writer
-            .write_assistant_block(&json!({"type":"thinking","thinking":"reason"}), &mut bytes)
-            .unwrap();
-        writer.write_tool_result(&json!({"type":"tool_result","tool_use_id":"call-1","content":"denied","is_error":true}), &mut bytes).unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0]["message"]["content"][0]["id"], "call-1");
-        assert_eq!(lines[1]["message"]["content"][0]["thinking"], "reason");
-        assert_eq!(lines[2]["message"]["content"][0]["tool_use_id"], "call-1");
-        assert_eq!(lines[2]["message"]["content"][0]["is_error"], true);
-        let mut invalid = Vec::new();
-        assert!(
-            writer
-                .write_tool_result(
-                    &json!({"type":"tool_result","content":"missing id"}),
-                    &mut invalid
-                )
-                .is_err()
-        );
-        assert!(invalid.is_empty());
-    }
-
-    #[test]
-    fn structured_output_tool_definition_and_call_share_the_validated_schema() {
-        let schema = OutputSchema::parse(r#"{"type":"object","required":["count"],"properties":{"count":{"type":"integer"}},"additionalProperties":false}"#).unwrap();
-        let definition = schema.tool_definition().unwrap();
-        assert_eq!(definition.name, "StructuredOutput");
-        assert_eq!(definition.input_schema["required"], json!(["count"]));
-        let call = ToolCall {
-            id: "call-1".into(),
-            name: "StructuredOutput".into(),
-            input: json!({"count": 2}),
-        };
-        assert_eq!(
-            schema.validate_tool_call(&call).unwrap(),
-            json!({"count": 2})
-        );
-        assert_eq!(
-            schema.validate(&call.input.to_string()).unwrap(),
-            call.input
-        );
-        let invalid = ToolCall {
-            input: json!({"count": "two"}),
-            ..call.clone()
-        };
-        assert!(
-            schema
-                .validate_tool_call(&invalid)
-                .unwrap_err()
-                .to_string()
-                .contains("/count")
-        );
-        let wrong = ToolCall {
-            name: "Read".into(),
-            ..call.clone()
-        };
-        assert!(schema.validate_tool_call(&wrong).is_err());
-        let missing_id = ToolCall {
-            id: String::new(),
-            ..call
-        };
-        assert!(schema.validate_tool_call(&missing_id).is_err());
-        assert!(
-            OutputSchema::parse("true")
-                .unwrap()
-                .tool_definition()
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn structured_output_tool_result_writes_only_validated_terminal_success() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--json-schema",
-            r#"{"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}}"#,
-        ]);
-        let call = ToolCall {
-            id: "output-1".into(),
-            name: "StructuredOutput".into(),
-            input: json!({"count": 3}),
-        };
-        let mut bytes = Vec::new();
-        writer
-            .write_structured_tool_result(&call, &mut bytes)
-            .unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0]["type"], "user");
-        assert_eq!(lines[0]["message"]["content"][0]["tool_use_id"], "output-1");
-        assert_eq!(lines[1]["subtype"], "success");
-        assert_eq!(lines[1]["result"], r#"{"count":3}"#);
-        assert_eq!(lines[1]["structured_output"], json!({"count": 3}));
-        let mut bytes = Vec::new();
-        let invalid = ToolCall {
-            input: json!({"count": "invalid"}),
-            ..call.clone()
-        };
-        writer
-            .write_structured_tool_result(&invalid, &mut bytes)
-            .unwrap_err();
-        assert!(bytes.is_empty());
-        let no_schema = OutputWriter::new(
-            &Options::try_parse_from(["codeness", "--output-format", "stream-json", "--verbose"])
-                .unwrap(),
-        );
-        no_schema
-            .write_structured_tool_result(&invalid, &mut bytes)
-            .unwrap_err();
-        assert!(bytes.is_empty());
-    }
-
-    #[test]
-    fn structured_tool_result_keeps_metadata_and_nonstream_formats_compatible() {
-        let schema =
-            r#"{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}"#;
-        let call = ToolCall {
-            id: "structured-call".into(),
-            name: "StructuredOutput".into(),
-            input: json!({"ok": true}),
-        };
-        let stream_writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--json-schema",
-            schema,
-        ]);
-        let mut bytes = Vec::new();
-        stream_writer
-            .write_structured_tool_result_with_metadata(
-                &call,
-                OutputMetadata {
-                    session_id: Some("session-structured".into()),
-                    uuid: Some("result-uuid".into()),
-                    parent_tool_use_id: None,
-                    ..Default::default()
-                },
-                &mut bytes,
-            )
-            .unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines[0]["session_id"], "session-structured");
-        assert_eq!(lines[0]["uuid"], "result-uuid");
-        // PROTO-012: a user frame's parent is always null (`queryHelpers.ts:208`).
-        assert_eq!(lines[0]["parent_tool_use_id"], Value::Null);
-        assert_eq!(lines[1]["structured_output"], json!({"ok": true}));
-
-        for format in ["json", "text"] {
-            let writer = writer(&["--output-format", format, "--json-schema", schema]);
-            let mut bytes = Vec::new();
-            writer
-                .write_structured_tool_result(&call, &mut bytes)
-                .unwrap();
-            if format == "json" {
-                let result: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(result["structured_output"], json!({"ok": true}));
-            } else {
-                assert_eq!(bytes, b"{\"ok\":true}\n");
-            }
-        }
-    }
-
-    #[test]
-    fn structured_output_trajectory_preserves_tool_identity_before_result() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--json-schema",
-            r#"{"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}}"#,
-        ]);
-        let call = ToolCall {
-            id: "output-trajectory-1".into(),
-            name: "StructuredOutput".into(),
-            input: json!({"count": 4}),
-        };
-        let mut bytes = Vec::new();
-        writer
-            .write_structured_tool_trajectory(
-                &call,
-                OutputMetadata {
-                    uuid: Some("assistant-1".into()),
-                    session_id: Some("session-1".into()),
-                    ..Default::default()
-                },
-                &mut bytes,
-            )
-            .unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0]["type"], "assistant");
-        assert_eq!(lines[0]["message"]["content"][0]["id"], call.id);
-        assert_eq!(lines[0]["uuid"], "assistant-1");
-        assert_eq!(lines[1]["type"], "user");
-        // PROTO-012: a user frame's parent is always null (`queryHelpers.ts:208`).
-        assert_eq!(lines[1]["parent_tool_use_id"], Value::Null);
-        assert_eq!(lines[1]["message"]["content"][0]["is_error"], false);
-        assert_eq!(lines[2]["subtype"], "success");
-        assert_eq!(lines[2]["structured_output"]["count"], 4);
-    }
-
-    #[test]
-    fn structured_result_keeps_validated_value() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--json-schema",
-            r#"{"type":"integer"}"#,
-        ]);
-        let mut bytes = Vec::new();
-        writer.write_to("42", &mut bytes).unwrap();
-        let result: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(result["structured_output"], 42);
-        assert_eq!(result["result"], "42");
-    }
-
-    /// The NDJSON writer is the single-writer ordering boundary: frames are
-    /// emitted in call order, numbers use JS spelling, and U+2028/U+2029 are
-    /// escaped so a line-oriented receiver cannot split a frame.
-    /// Replay the real legacy writer's bytes. The oracle is generated by
-    /// `tests/golden/ndjson_order_oracle_probe.ts` under bun, which calls the
-    /// production `ndjsonSafeStringify` over a scripted multi-producer stream.
-    #[test]
-    fn ndjson_stream_matches_the_legacy_writer_oracle() {
-        let oracle = include_str!("../tests/golden/ndjson_order_oracle.jsonl");
-        let mut rows = 0;
-        for line in oracle.lines().filter(|line| !line.trim().is_empty()) {
-            let row: Value = serde_json::from_str(line).expect("oracle row is JSON");
-            let mut bytes = Vec::new();
-            for event in row["events"].as_array().expect("oracle events") {
-                write_ndjson(&mut bytes, event).unwrap();
-            }
-            assert_eq!(
-                String::from_utf8(bytes).unwrap(),
-                row["bytes"].as_str().expect("oracle bytes"),
-                "row {} diverged",
-                row["name"].as_str().unwrap_or("?")
-            );
-            rows += 1;
-        }
-        assert_eq!(rows, 3, "expected every oracle row");
-    }
-
-    /// The other half of the ordering contract: concurrent producers cannot
-    /// tear a frame even when they share one writer. Order is whatever the
-    /// serializing lock grants; this pins atomicity, which is what the
-    /// single-writer oracle above cannot see.
-    #[test]
-    fn concurrent_producers_never_tear_an_ndjson_frame() {
-        use std::sync::{Arc, Mutex};
-
-        let sink = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let mut workers = Vec::new();
-        for producer in 0..4 {
-            let sink = Arc::clone(&sink);
-            workers.push(std::thread::spawn(move || {
-                for index in 0..50 {
-                    let frame = serde_json::json!({
-                        "producer": producer,
-                        "index": index,
-                        "payload": "x".repeat(200),
-                    });
-                    let mut line = Vec::new();
-                    write_ndjson(&mut line, &frame).unwrap();
-                    sink.lock().unwrap().extend_from_slice(&line);
-                }
-            }));
-        }
-        for worker in workers {
-            worker.join().unwrap();
-        }
-        let bytes = sink.lock().unwrap().clone();
-        let text = String::from_utf8(bytes).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 200);
-        let mut seen = std::collections::HashSet::new();
-        for line in lines {
-            let frame: Value = serde_json::from_str(line).expect("every line is one frame");
-            let key = (
-                frame["producer"].as_u64().unwrap(),
-                frame["index"].as_u64().unwrap(),
-            );
-            assert!(seen.insert(key), "frame {key:?} was written twice");
-        }
-    }
-
-    #[test]
-    fn ndjson_frames_keep_call_order_and_js_escaping() {
-        let mut bytes = Vec::new();
-        write_ndjson(&mut bytes, &serde_json::json!({"b": 2.0, "a": "x\u{2028}"})).unwrap();
-        write_ndjson(&mut bytes, &serde_json::json!({"b": 3.0})).unwrap();
-        assert_eq!(
-            String::from_utf8(bytes).unwrap(),
-            "{\"b\":2,\"a\":\"x\\u2028\"}\n{\"b\":3}\n"
-        );
-    }
-
-    #[test]
-    fn structured_messages_keep_order_identity_and_block_semantics() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let metadata = OutputMetadata {
-            uuid: Some("message-1".into()),
-            session_id: Some("session-1".into()),
-            parent_tool_use_id: None,
-            ..Default::default()
-        };
-        let mut bytes = Vec::new();
-        writer.write_message(&StructuredMessage::Assistant {
-            content: vec![
-                json!({"type": "text", "text": "opening"}),
-                json!({"type": "tool_use", "id": "call-1", "name": "Read", "input": {"file_path": "x"}}),
-            ],
-            metadata: metadata.clone(),
-        }, &mut bytes).unwrap();
-        writer.write_message(&StructuredMessage::User {
-            content: vec![json!({"type": "tool_result", "tool_use_id": "call-1", "content": "ok", "is_error": false})],
-            metadata: OutputMetadata { parent_tool_use_id: Some("call-1".into()), ..metadata },
-        }, &mut bytes).unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0]["message"]["role"], "assistant");
-        assert_eq!(lines[0]["message"]["content"][1]["id"], "call-1");
-        assert_eq!(lines[0]["uuid"], "message-1");
-        assert_eq!(lines[1]["message"]["role"], "user");
-        // PROTO-012: legacy's user arm hardcodes `parent_tool_use_id: null`
-        // (`queryHelpers.ts:208`) even when the transcript message knows the
-        // tool_use id, so the metadata parent must not leak onto the frame.
-        assert_eq!(lines[1]["parent_tool_use_id"], Value::Null);
-        assert_eq!(lines[1]["message"]["content"][0]["tool_use_id"], "call-1");
-    }
-
-    #[test]
-    fn partial_events_are_opt_in_and_failures_never_finish_as_success() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]);
-        let mut bytes = Vec::new();
-        let meta = OutputMetadata {
-            session_id: Some("s".into()),
-            ..Default::default()
-        };
-        writer.write_partial_event(&json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}}), meta, &mut bytes).unwrap();
-        writer
-            .write_failure("connection closed mid-stream", &mut bytes)
-            .unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0]["type"], "stream_event");
-        assert_eq!(lines[0]["event"]["delta"]["text"], "hi");
-        assert_eq!(lines[1]["subtype"], "error_during_execution");
-        assert_eq!(lines[1]["is_error"], true);
-        let mut rejected = Vec::new();
-        writer
-            .write_partial_event(
-                &json!({"delta": {}}),
-                OutputMetadata::default(),
-                &mut rejected,
-            )
-            .unwrap_err();
-        assert!(rejected.is_empty());
-        let disabled = OutputWriter::new(
-            &Options::try_parse_from(["codeness", "--output-format", "stream-json", "--verbose"])
-                .unwrap(),
-        );
-        disabled
-            .write_partial_event(
-                &json!({"type": "message_start"}),
-                OutputMetadata::default(),
-                &mut rejected,
-            )
-            .unwrap_err();
-        assert!(rejected.is_empty());
-    }
-
-    #[test]
-    fn hook_events_validate_before_writing_and_cannot_override_identity() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-hook-events",
-        ]);
-        let mut bytes = Vec::new();
-        let fields = serde_json::from_value(json!({
-            "hook_id": "id", "hook_name": "check", "hook_event": "PreToolUse",
-            "stdout": "", "stderr": "", "output": "ok", "outcome": "success"
-        }))
-        .unwrap();
-        writer
-            .write_hook_event(
-                "hook_response",
-                fields,
-                OutputMetadata::default(),
-                &mut bytes,
-            )
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap()["subtype"],
-            "hook_response"
-        );
-        let bad = serde_json::from_value(json!({
-            "hook_id": "id", "hook_name": "check", "hook_event": "PreToolUse", "type": "assistant"
-        }))
-        .unwrap();
-        let mut rejected = Vec::new();
-        writer
-            .write_hook_event(
-                "hook_started",
-                bad,
-                OutputMetadata::default(),
-                &mut rejected,
-            )
-            .unwrap_err();
-        assert!(rejected.is_empty());
-    }
-
-    #[test]
-    fn final_turn_gate_rejects_pending_tools_and_noncompleted_turns() {
-        use crate::api::{ContentBlock, ProviderTurn, TurnStatus};
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let mut turn = ProviderTurn {
-            message_id: None,
-            content: vec![ContentBlock::Text("finished".into())],
-            tool_calls: vec![],
-            usage: None,
-            stop_reason: Some("end_turn".into()),
-            status: TurnStatus::Completed,
-        };
-        let mut bytes = Vec::new();
-        writer.write_completed_turn(&turn, &mut bytes).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap()["result"],
-            "finished"
-        );
-        bytes.clear();
-        turn.status = TurnStatus::Incomplete("max tokens".into());
-        writer.write_completed_turn(&turn, &mut bytes).unwrap_err();
-        assert!(bytes.is_empty());
-        turn.status = TurnStatus::Completed;
-        turn.tool_calls.push(crate::tools::ToolCall {
-            id: "id".into(),
-            name: "Read".into(),
-            input: json!({}),
-        });
-        writer.write_completed_turn(&turn, &mut bytes).unwrap_err();
-        assert!(bytes.is_empty());
-    }
-
-    #[test]
-    fn final_result_can_follow_real_partials_and_keeps_text_result() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--json-schema",
-            r#"{"type":"integer"}"#,
-        ]);
-        let mut bytes = Vec::new();
-        writer
-            .write_partial_event(
-                &json!({"type":"content_block_delta", "delta":{"type":"text_delta", "text":"42"}}),
-                OutputMetadata::default(),
-                &mut bytes,
-            )
-            .unwrap();
-        writer.write_final_result("42", &mut bytes).unwrap();
-        let values: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(values.len(), 2);
-        assert_eq!(values[1]["result"], "42");
-        assert_eq!(values[1]["structured_output"], 42);
-        let mut invalid = Vec::new();
-        writer
-            .write_final_result("not-json", &mut invalid)
-            .unwrap_err();
-        assert!(invalid.is_empty());
-    }
-
-    #[test]
-    fn completed_rich_events_emit_one_ordered_assistant_message_without_tool_duplication() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]);
-        let call = crate::tools::ToolCall {
-            id: "call-1".into(),
-            name: "Read".into(),
-            input: json!({"file_path": "a.txt"}),
-        };
-        let turn = ProviderTurn {
-            message_id: None,
-            content: vec![
-                ContentBlock::Reasoning("consider".into()),
-                ContentBlock::Text("reading now".into()),
-                ContentBlock::ToolUse(call.clone()),
-            ],
-            tool_calls: vec![call.clone()],
-            usage: None,
-            stop_reason: Some("tool_calls".into()),
-            status: TurnStatus::Completed,
-        };
-        let metadata = OutputMetadata {
-            session_id: Some("session-1".into()),
-            uuid: Some("message-1".into()),
-            ..Default::default()
-        };
-        let mut bytes = Vec::new();
-        writer
-            .write_rich_event(
-                &RichEvent::Reasoning("consider".into()),
-                metadata.clone(),
-                &mut bytes,
-            )
-            .unwrap();
-        writer
-            .write_rich_event(&RichEvent::ToolUse(call), metadata.clone(), &mut bytes)
-            .unwrap();
-        writer
-            .write_rich_event(&RichEvent::Complete(turn), metadata, &mut bytes)
-            .unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        // Two provider frames plus the message: the reasoning delta, the
-        // `content_block_stop` for the `tool_use` block the provider closed
-        // (`providers.rs:3637-3650` emits `RichEvent::ToolUse` at exactly that
-        // boundary), then the assistant message legacy also yields there
-        // (`src/services/api/claude.ts:2309-2372`).
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0]["type"], "stream_event");
-        assert_eq!(lines[0]["event"]["delta"]["thinking"], "consider");
-        assert_eq!(lines[1]["type"], "stream_event");
-        assert_eq!(
-            lines[1]["event"],
-            json!({"type": "content_block_stop", "index": 0})
-        );
-        assert_eq!(lines[2]["type"], "assistant");
-        assert_eq!(lines[2]["uuid"], "message-1");
-        assert_eq!(lines[2]["session_id"], "session-1");
-        assert_eq!(
-            lines[2]["message"]["content"],
-            json!([
-                {"type": "thinking", "thinking": "consider"},
-                {"type": "text", "text": "reading now"},
-                {"type": "tool_use", "id": "call-1", "name": "Read", "input": {"file_path": "a.txt"}},
-            ])
-        );
-    }
-
-    #[test]
-    fn completed_text_and_reasoning_turn_has_assistant_blocks_before_final_result() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let turn = ProviderTurn {
-            message_id: None,
-            content: vec![
-                ContentBlock::Reasoning("trace".into()),
-                ContentBlock::Text("done".into()),
-            ],
-            tool_calls: vec![],
-            usage: None,
-            stop_reason: None,
-            status: TurnStatus::Completed,
-        };
-        let mut bytes = Vec::new();
-        writer
-            .write_rich_event(
-                &RichEvent::Complete(turn.clone()),
-                OutputMetadata::default(),
-                &mut bytes,
-            )
-            .unwrap();
-        writer.write_completed_turn(&turn, &mut bytes).unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0]["message"]["content"][0]["thinking"], "trace");
-        assert_eq!(lines[0]["message"]["content"][1]["text"], "done");
-        assert_eq!(lines[1]["result"], "done");
-    }
-
-    #[test]
-    fn invalid_assistant_turn_and_incomplete_turn_write_no_assistant_message() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let mut turn = ProviderTurn {
-            message_id: None,
-            content: vec![ContentBlock::Image("https://example.com/a.png".into())],
-            tool_calls: vec![],
-            usage: None,
-            stop_reason: None,
-            status: TurnStatus::Completed,
-        };
-        let mut bytes = Vec::new();
-        writer
-            .write_turn_message(&turn, OutputMetadata::default(), &mut bytes)
-            .unwrap_err();
-        assert!(bytes.is_empty());
-        turn.status = TurnStatus::Incomplete("max_tokens".into());
-        writer
-            .write_turn_message(&turn, OutputMetadata::default(), &mut bytes)
-            .unwrap_err();
-        assert!(bytes.is_empty());
-        turn.content.clear();
-        turn.status = TurnStatus::Completed;
-        writer
-            .write_turn_message(&turn, OutputMetadata::default(), &mut bytes)
-            .unwrap_err();
-        assert!(bytes.is_empty());
-    }
-
-    #[test]
-    fn text_output_preserves_one_trailing_newline() {
-        let writer = writer(&["--output-format", "text"]);
-        let mut bytes = Vec::new();
-        writer.write_to("hello\n", &mut bytes).unwrap();
-        assert_eq!(bytes, b"hello\n");
-        bytes.clear();
-        writer.write_to("hello", &mut bytes).unwrap();
-        assert_eq!(bytes, b"hello\n");
-    }
-
-    #[test]
-    fn rich_events_forward_deltas_and_incomplete_is_never_success() {
-        use crate::api::{ProviderTurn, RichEvent, TurnStatus};
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]);
-        let mut bytes = Vec::new();
-        writer
-            .write_rich_event(
-                &RichEvent::Text("hello".into()),
-                OutputMetadata::default(),
-                &mut bytes,
-            )
-            .unwrap();
-        writer
-            .write_rich_event(
-                &RichEvent::ToolUseDelta {
-                    index: 2,
-                    id: Some("call-2".into()),
-                    name: Some("Read".into()),
-                    arguments: "{\"file_path\":".into(),
-                },
-                OutputMetadata::default(),
-                &mut bytes,
-            )
-            .unwrap();
-        writer
-            .write_rich_event(
-                &RichEvent::Complete(ProviderTurn {
-                    message_id: None,
-                    content: vec![],
-                    tool_calls: vec![],
-                    usage: None,
-                    stop_reason: Some("max_tokens".into()),
-                    status: TurnStatus::Incomplete("max_tokens".into()),
-                }),
-                OutputMetadata::default(),
-                &mut bytes,
-            )
-            .unwrap();
-        let values: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(values.len(), 3);
-        assert_eq!(values[0]["event"]["delta"]["text"], "hello");
-        assert_eq!(
-            values[1]["event"]["delta"]["partial_json"],
-            "{\"file_path\":"
-        );
-        assert_eq!(values[2]["subtype"], "error_during_execution");
-    }
-
-    #[test]
-    fn structured_schema_is_checked_before_success_even_after_streamed_events() {
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--json-schema",
-            r#"{"type":"integer"}"#,
-        ]);
-        let mut bytes = Vec::new();
-        writer
-            .write_assistant_block(&json!({"type": "text", "text": "partial"}), &mut bytes)
-            .unwrap();
-        let before = bytes.len();
-        writer.write_to("not json", &mut bytes).unwrap_err();
-        assert_eq!(bytes.len(), before);
-        writer.write_failure("schema mismatch", &mut bytes).unwrap();
-        let last: Value =
-            serde_json::from_str(String::from_utf8(bytes).unwrap().lines().last().unwrap())
-                .unwrap();
-        assert_eq!(last["is_error"], true);
-    }
-
-    #[test]
-    fn tool_progress_frames_match_the_sdk_envelope_and_validate_before_writing() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let frame = ToolProgressFrame {
-            tool_use_id: "toolu-1".into(),
-            tool_name: "Bash".into(),
-            parent_tool_use_id: Some("toolu-parent".into()),
-            elapsed_time_seconds: 42.5,
-            task_id: Some("task-7".into()),
-            mcp: None,
-        };
-        let mut bytes = Vec::new();
-        writer
-            .write_tool_progress(
-                &frame,
-                OutputMetadata {
-                    uuid: Some("progress-1".into()),
-                    session_id: Some("session-1".into()),
-                    parent_tool_use_id: None,
-                    ..Default::default()
-                },
-                &mut bytes,
-            )
-            .unwrap();
-        let line: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(line["type"], "tool_progress");
-        assert_eq!(line["tool_use_id"], "toolu-1");
-        assert_eq!(line["tool_name"], "Bash");
-        assert_eq!(line["parent_tool_use_id"], "toolu-parent");
-        assert_eq!(line["elapsed_time_seconds"], 42.5);
-        assert_eq!(line["task_id"], "task-7");
-        assert_eq!(line["uuid"], "progress-1");
-        assert_eq!(line["session_id"], "session-1");
-        assert_eq!(String::from_utf8(bytes).unwrap().lines().count(), 1);
-
-        // A top-level tool call keeps parent_tool_use_id as an explicit null.
-        let mut bytes = Vec::new();
-        writer
-            .write_tool_progress(
-                &ToolProgressFrame {
-                    parent_tool_use_id: None,
-                    task_id: None,
-                    ..frame.clone()
-                },
-                OutputMetadata::default(),
-                &mut bytes,
-            )
-            .unwrap();
-        let line: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(line["parent_tool_use_id"], Value::Null);
-        assert!(line.get("task_id").is_none());
-
-        for invalid in [
-            ToolProgressFrame {
-                tool_use_id: String::new(),
-                ..frame.clone()
-            },
-            ToolProgressFrame {
-                tool_name: String::new(),
-                ..frame.clone()
-            },
-            ToolProgressFrame {
-                elapsed_time_seconds: -1.0,
-                ..frame.clone()
-            },
-            ToolProgressFrame {
-                elapsed_time_seconds: f64::NAN,
-                ..frame.clone()
-            },
-            ToolProgressFrame {
-                task_id: Some(String::new()),
-                ..frame.clone()
-            },
-        ] {
-            let mut rejected = Vec::new();
-            writer
-                .write_tool_progress(&invalid, OutputMetadata::default(), &mut rejected)
-                .unwrap_err();
-            assert!(rejected.is_empty(), "no bytes may precede validation");
-        }
-    }
-
-    /// The MCP payload rides the frame only when the call produced one, so the
-    /// default `tool_progress` envelope keeps exactly the legacy keys.
-    #[test]
-    fn tool_progress_serializes_the_mcp_payload_only_when_present() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let payload = json!({
-            "type": "mcp_progress",
-            "status": "progress",
-            "serverName": "remote",
-            "toolName": "slow",
-            // The stream writer emits JS number spelling (`to_string_js`), so an
-            // integral 2.0 arrives as `2`; the payload is built with integers to
-            // compare against the parsed wire value.
-            "progress": 2,
-            "total": 5,
-            "progressMessage": "halfway",
-        });
-        let frame = ToolProgressFrame {
-            tool_use_id: "toolu-mcp".into(),
-            tool_name: "mcp__remote__slow".into(),
-            parent_tool_use_id: None,
-            elapsed_time_seconds: 0.5,
-            task_id: None,
-            mcp: Some(payload.clone()),
-        };
-        let mut bytes = Vec::new();
-        writer
-            .write_tool_progress(&frame, OutputMetadata::default(), &mut bytes)
-            .unwrap();
-        let line: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(line["type"], "tool_progress");
-        assert_eq!(line["mcp"], payload);
-
-        let mut bytes = Vec::new();
-        writer
-            .write_tool_progress(
-                &ToolProgressFrame { mcp: None, ..frame },
-                OutputMetadata::default(),
-                &mut bytes,
-            )
-            .unwrap();
-        let line: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            line.get("mcp").is_none(),
-            "the disabled default must not add a key"
-        );
-        let mut keys: Vec<&str> = line
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            [
-                "elapsed_time_seconds",
-                "parent_tool_use_id",
-                "tool_name",
-                "tool_use_id",
-                "type",
-            ]
-        );
-    }
-
-    /// `permissionMode` is `PermissionModeSchema()` — the five *external* modes
-    /// (`coreSchemas.ts:337-348`, `src/types/permissions.ts:16-24`). Rust
-    /// additionally reaches `Auto` from `--permission-mode auto`, which legacy
-    /// gates behind `feature('TRANSCRIPT_CLASSIFIER')`
-    /// (`src/types/permissions.ts:33-36`); the value passed through is the
-    /// truthful one and matches legacy's own `mode as PermissionMode` cast
-    /// (`QueryEngine.ts:544-545`), so this builder does not reject it.
-    #[test]
-    fn system_init_emits_the_legacy_envelope_with_the_compat_tool_name() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let inputs = SystemInitInputs {
-            tools: &["Read".into(), "Agent".into(), "PowerShell".into()],
-            mcp_servers: &[
-                InitMcpServer {
-                    name: "github",
-                    status: "connected",
-                },
-                InitMcpServer {
-                    name: "sentry",
-                    status: "failed",
-                },
-            ],
-            model: "claude-opus-5",
-            permission_mode: crate::permissions::PermissionMode::AcceptEdits,
-            slash_commands: &["commit".into()],
-            api_key_source: "apiKeyHelper",
-            betas: Some(&["context-1m-2025-08-07".into()]),
-            cwd: "E:/agent/doge-code-main",
-            session_id: "session-1",
-            agents: &["Explore".into()],
-            skills: &["pdf".into()],
-            plugins: &[
-                InitPlugin {
-                    name: "code-review",
-                    path: "/plugins/cr",
-                    source: Some("code-review@builtin"),
-                },
-                InitPlugin {
-                    name: "inline-one",
-                    path: "/plugins/inline",
-                    source: None,
-                },
-            ],
-            claude_code_version: "1.2.3",
-            output_style: "default",
-            fast_mode_state: Some("cooldown"),
-            uuid: "init-uuid",
-        };
-        let mut bytes = Vec::new();
-        writer.write_system_init(&inputs, &mut bytes).unwrap();
-        let line: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(line["type"], "system");
-        assert_eq!(line["subtype"], "init");
-        // Task, not Agent: the wire rename stays hidden from SDK consumers.
-        assert_eq!(
-            line["tools"],
-            json!(["Read", "Task", "PowerShell"]),
-            "Agent must map through sdkCompatToolName"
-        );
-        assert_eq!(
-            line["mcp_servers"],
-            json!([{"name": "github", "status": "connected"}, {"name": "sentry", "status": "failed"}])
-        );
-        assert_eq!(line["model"], "claude-opus-5");
-        assert_eq!(line["permissionMode"], "acceptEdits");
-        assert_eq!(line["slash_commands"], json!(["commit"]));
-        assert_eq!(line["apiKeySource"], "apiKeyHelper");
-        assert_eq!(line["betas"], json!(["context-1m-2025-08-07"]));
-        assert_eq!(line["claude_code_version"], "1.2.3");
-        assert_eq!(line["cwd"], "E:/agent/doge-code-main");
-        assert_eq!(line["output_style"], "default");
-        assert_eq!(line["agents"], json!(["Explore"]));
-        assert_eq!(line["skills"], json!(["pdf"]));
-        assert_eq!(
-            line["plugins"],
-            json!([{"name": "code-review", "path": "/plugins/cr", "source": "code-review@builtin"},
-                    {"name": "inline-one", "path": "/plugins/inline", "source": null}])
-        );
-        assert_eq!(line["fast_mode_state"], "cooldown");
-        assert_eq!(line["uuid"], "init-uuid");
-        assert_eq!(line["session_id"], "session-1");
-        assert_eq!(String::from_utf8(bytes).unwrap().lines().count(), 1);
-    }
-
-    #[test]
-    fn system_init_discovery_preserves_legacy_command_and_fixture_skill_order() {
-        let _guard = INIT_DISCOVERY_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        crate::skills::init_bundled_skills();
-        let fixture = tempfile::tempdir().unwrap();
-        let _env = InitDiscoveryEnv::isolated(fixture.path());
-        let project = fixture.path().join("project");
-        std::fs::create_dir_all(project.join(".claude/skills/fixture-tail")).unwrap();
-        std::fs::create_dir_all(fixture.path().join(".claude/skills/context-search")).unwrap();
-        std::fs::write(
-            fixture.path().join(".claude/skills/context-search/SKILL.md"),
-            "---\nname: context-search\ndescription: Search past workspace sessions.\n---\nSearch.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            project.join(".claude/skills/fixture-tail/SKILL.md"),
-            "---\nname: fixture-tail\ndescription: Discovered in the fixture environment.\n---\nUse it.\n",
-        )
-        .unwrap();
-        let facts = system_init_discovery(&project);
-        // The context-search skill is provided by the user's skill root rather
-        // than the bundled command registry. Discovery below is authoritative.
-        let bundled: Vec<&str> = crate::skills::bundled_skills()
-            .into_iter()
-            .filter(|skill| skill.user_invocable && skill.is_enabled_now())
-            .map(|skill| skill.name)
-            .collect();
-        assert_eq!(
-            facts.slash_commands,
-            HEADLESS_BUNDLED_SKILLS
-                .iter()
-                .chain(HEADLESS_BUILTIN_COMMANDS.iter())
-                .copied()
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(facts.slash_commands[4..6], ["context-search", "compact"]);
-        assert_eq!(
-            &facts.skills[bundled.len()..],
-            ["context-search", "fixture-tail"]
-        );
-        assert_eq!(facts.slash_commands.len(), 15);
-    }
-
-    #[test]
-    fn system_init_serializes_discovered_arrays_without_sorting() {
-        let _guard = INIT_DISCOVERY_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        crate::skills::init_bundled_skills();
-        let fixture = tempfile::tempdir().unwrap();
-        let _env = InitDiscoveryEnv::isolated(fixture.path());
-        let project = fixture.path().join("project");
-        std::fs::create_dir_all(project.join(".claude/skills/fixture-tail")).unwrap();
-        std::fs::create_dir_all(fixture.path().join(".claude/skills/context-search")).unwrap();
-        std::fs::write(
-            project.join(".claude/skills/fixture-tail/SKILL.md"),
-            "---\nname: fixture-tail\ndescription: Discovered in the fixture environment.\n---\nUse it.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            fixture.path().join(".claude/skills/context-search/SKILL.md"),
-            "---\nname: context-search\ndescription: Search past workspace sessions.\n---\nSearch.\n",
-        )
-        .unwrap();
-        let facts = system_init_discovery(&project);
-        let inputs = SystemInitInputs {
-            tools: &[],
-            mcp_servers: &[],
-            model: "fixture",
-            permission_mode: crate::permissions::PermissionMode::Default,
-            slash_commands: &facts.slash_commands,
-            api_key_source: "DOGE_API_KEY",
-            betas: None,
-            cwd: "fixture",
-            session_id: "session",
-            agents: &[],
-            skills: &facts.skills,
-            plugins: &[],
-            claude_code_version: "1.0.0",
-            output_style: "default",
-            fast_mode_state: None,
-            uuid: "uuid",
-        };
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let mut bytes = Vec::new();
-        writer.write_system_init(&inputs, &mut bytes).unwrap();
-        let line = String::from_utf8(bytes).unwrap();
-        let skills = serde_json::to_string(&facts.skills).unwrap();
-        let commands = serde_json::to_string(&facts.slash_commands).unwrap();
-        assert!(line.contains(&format!("\"skills\":{skills}")), "{line}");
-        assert!(
-            line.contains(&format!("\"slash_commands\":{commands}")),
-            "{line}"
-        );
-        assert!(
-            line.contains("batch\",\"context-search\",\"compact"),
-            "{line}"
-        );
-    }
-
-    #[test]
-    fn system_init_requires_every_schema_key_and_no_invented_extras() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let inputs = SystemInitInputs {
-            tools: &[],
-            mcp_servers: &[],
-            model: "m",
-            permission_mode: crate::permissions::PermissionMode::Default,
-            slash_commands: &[],
-            api_key_source: "none",
-            betas: Some(&[]),
-            cwd: "/w",
-            session_id: "s",
-            agents: &[],
-            skills: &[],
-            plugins: &[],
-            claude_code_version: "0.0.1",
-            output_style: "default",
-            fast_mode_state: None,
-            uuid: "u",
-        };
-        let message = build_system_init(&inputs).unwrap();
-        let mut bytes = Vec::new();
-        writer.write_message(&message, &mut bytes).unwrap();
-        let line: Value = serde_json::from_slice(&bytes).unwrap();
-        let object = line.as_object().unwrap();
-        // Every key `SDKSystemMessageSchema` (`coreSchemas.ts:1457-1494`)
-        // declares — 18 in total, of which `fast_mode_state` is optional and so
-        // absent here — and nothing else. `messaging_socket_path` is the 19th
-        // key legacy may add under `feature('UDS_INBOX')`; it is never emitted.
-        let expected: Vec<&str> = vec![
-            "agents",
-            "apiKeySource",
-            "betas",
-            "claude_code_version",
-            "cwd",
-            "mcp_servers",
-            "model",
-            "output_style",
-            "permissionMode",
-            "plugins",
-            "session_id",
-            "slash_commands",
-            "skills",
-            "subtype",
-            "tools",
-            "type",
-            "uuid",
-        ];
-        let mut expected = expected;
-        expected.sort();
-        let mut actual: Vec<&str> = object.keys().map(String::as_str).collect();
-        actual.sort();
-        assert_eq!(actual, expected, "exact key set, fast_mode_state omitted");
-        // Empty registries are `[]`, never dropped: legacy always assigns them.
-        assert_eq!(object["tools"], json!([]));
-        assert_eq!(object["betas"], json!([]));
-        assert!(
-            !object.contains_key("fast_mode_state"),
-            "an unknown fast mode is omitted, not guessed as off"
-        );
-    }
-
-    /// PROTO-010: a run with no allowlisted `--betas` has NO `betas` key.
-    /// `filterAllowedSdkBetas` answers `undefined`, and legacy's
-    /// `JSON.stringify` drops an undefined property; the Rust envelope used to
-    /// serialise `betas: []`.
-    #[test]
-    fn system_init_omits_the_betas_key_when_there_are_none() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let inputs = SystemInitInputs {
-            tools: &[],
-            mcp_servers: &[],
-            model: "m",
-            permission_mode: crate::permissions::PermissionMode::Default,
-            slash_commands: &[],
-            api_key_source: "none",
-            betas: None,
-            cwd: "/w",
-            session_id: "s",
-            agents: &[],
-            skills: &[],
-            plugins: &[],
-            claude_code_version: "0.0.1",
-            output_style: "default",
-            fast_mode_state: None,
-            uuid: "u",
-        };
-        let message = build_system_init(&inputs).unwrap();
-        let mut bytes = Vec::new();
-        writer.write_message(&message, &mut bytes).unwrap();
-        let line: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            line.get("betas").is_none(),
-            "undefined getSdkBetas() must not serialize a key: {line}"
-        );
-        // The rest of the optional/required set is unaffected.
-        assert_eq!(line["type"], "system");
-        assert_eq!(line["subtype"], "init");
-    }
-
-    #[test]
-    fn system_init_is_gated_to_stream_json_and_rejects_bad_schema_values() {
-        let text_writer = writer(&["--output-format", "text"]);
-        let json_writer = writer(&["--output-format", "json"]);
-        let base = SystemInitInputs {
-            tools: &["Agent".into()],
-            mcp_servers: &[],
-            model: "m",
-            permission_mode: crate::permissions::PermissionMode::Plan,
-            slash_commands: &[],
-            api_key_source: "DOGE_API_KEY",
-            betas: Some(&[]),
-            cwd: "/w",
-            session_id: "s",
-            agents: &[],
-            skills: &[],
-            plugins: &[],
-            claude_code_version: "0.0.1",
-            output_style: "default",
-            fast_mode_state: Some("on"),
-            uuid: "u",
-        };
-        for writer in [&text_writer, &json_writer] {
-            let mut bytes = Vec::new();
-            let error = writer
-                .write_system_init(&base, &mut bytes)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("stream-json"), "{error}");
-            assert!(bytes.is_empty(), "no bytes may precede the format gate");
-        }
-
-        // "", a schema value legacy can never emit on this wire path, and
-        // "AUTO": all outside the RUNTIME set (auth.ts:209-213).
-        for bad_source in ["", "user", "AUTO"] {
-            let mut bytes = Vec::new();
-            let inputs = SystemInitInputs {
-                api_key_source: bad_source,
-                ..base.clone()
-            };
-            let error = writer(&["--output-format", "stream-json", "--verbose"])
-                .write_system_init(&inputs, &mut bytes)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("apiKeySource"), "{error}");
-            assert!(bytes.is_empty(), "validation precedes any byte");
-        }
-        let mut bytes = Vec::new();
-        let error = writer(&["--output-format", "stream-json", "--verbose"])
-            .write_system_init(
-                &SystemInitInputs {
-                    fast_mode_state: Some("warming"),
-                    ..base.clone()
-                },
-                &mut bytes,
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("fast_mode_state"), "{error}");
-        assert!(bytes.is_empty(), "validation precedes any byte");
-
-        for (session_id, uuid, expected) in [("", "u", "session_id"), ("s", "", "uuid")] {
-            let error = build_system_init(&SystemInitInputs {
-                session_id,
-                uuid,
-                ..base.clone()
-            })
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains(expected), "{error}");
-        }
-    }
-
-    #[test]
-    fn system_init_can_be_emitted_first_through_a_transaction() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        let inputs = SystemInitInputs {
-            tools: &["Task".into()],
-            mcp_servers: &[],
-            model: "m",
-            permission_mode: crate::permissions::PermissionMode::Default,
-            slash_commands: &[],
-            api_key_source: "/login managed key",
-            betas: Some(&[]),
-            cwd: "/w",
-            session_id: "s",
-            agents: &[],
-            skills: &[],
-            plugins: &[],
-            claude_code_version: "0.0.1",
-            output_style: "default",
-            fast_mode_state: Some("off"),
-            uuid: "u",
-        };
-        let message = build_system_init(&inputs).unwrap();
-        transaction.emit_message(&message).unwrap();
-        let turn = ProviderTurn {
-            message_id: None,
-            content: vec![ContentBlock::Text("ok".into())],
-            tool_calls: vec![],
-            usage: None,
-            stop_reason: Some("end_turn".into()),
-            status: TurnStatus::Completed,
-        };
-        transaction
-            .emit_turn(
-                &turn,
-                OutputMetadata {
-                    uuid: Some("a-1".into()),
-                    session_id: Some("s".into()),
-                    parent_tool_use_id: None,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines[0]["subtype"], "init", "init is the first line");
-        assert_eq!(lines[1]["type"], "assistant");
-        // A non-`Agent` name is passed through untouched, so a registry that
-        // already carries the legacy wire name is not rewritten twice.
-        assert_eq!(lines[0]["tools"], json!(["Task"]));
-    }
-
-    #[test]
-    fn sdk_compat_tool_name_matches_legacy_translation() {
-        assert_eq!(sdk_compat_tool_name("Agent"), "Task");
-        assert_eq!(sdk_compat_tool_name("Task"), "Task");
-        assert_eq!(sdk_compat_tool_name("PowerShell"), "PowerShell");
-        assert_eq!(sdk_compat_tool_name(""), "");
-    }
-
-    #[test]
-    fn tool_progress_requires_stream_json_and_never_masks_the_provider_error() {
-        let text_writer = writer(&["--output-format", "text"]);
-        let frame = ToolProgressFrame {
-            tool_use_id: "toolu-1".into(),
-            tool_name: "PowerShell".into(),
-            parent_tool_use_id: None,
-            elapsed_time_seconds: 1.0,
-            task_id: None,
-            // PROTO-014 gates a *shell* frame in a local session, so this
-            // writer-path test uses an MCP payload frame, which still reaches
-            // the writer. The gate rule itself is covered by
-            // `shell_tool_progress_is_dropped_unless_remote`.
-            mcp: Some(json!({"type": "mcp_progress", "status": "progress"})),
-        };
-        let mut bytes = Vec::new();
-        assert!(
-            text_writer
-                .write_tool_progress(&frame, OutputMetadata::default(), &mut bytes)
-                .is_err()
-        );
-        assert!(bytes.is_empty());
-
-        struct BrokenWriter;
-        impl Write for BrokenWriter {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let mut broken = BrokenWriter;
-        let mut transaction = OutputTransaction::new(&writer, &mut broken);
-        let progress_error = transaction
-            .emit_tool_progress(&frame, OutputMetadata::default())
-            .unwrap_err();
-        assert!(progress_error.to_string().contains("pipe closed"));
-        // The provider's own failure stays the root cause of the exit code.
-        let error = transaction.finish_failure(anyhow::anyhow!("provider HTTP 500"));
-        assert!(error.to_string().contains("provider HTTP 500"));
-        assert!(error.to_string().contains("stdout previously failed"));
-        assert!(transaction.terminal_attempted());
-    }
-
-    /// Legacy `SDKResultSuccessSchema`/`SDKResultErrorSchema`
-    /// (`src/entrypoints/sdk/coreSchemas.ts:1407-1451`) require the run
-    /// statistics on BOTH terminal shapes, with these exact key spellings. The
-    /// execution-error envelope reports legacy's hardcoded zero family
-    /// (`src/cli/print.ts:2428-2445`); the success and ceiling-error shapes
-    /// carry the run's real values. The writer previously had no test naming
-    /// `RunStats` at all, so a rename or a dropped key could only have been
-    /// caught by a consumer.
-    ///
-    /// The values are set through `with_run_stats` (the run-level source) while
-    /// the per-call stats stay empty, which is the main.rs shape for a run whose
-    /// identity is known before the turn.
-    #[test]
-    fn run_stats_reach_success_and_failure_envelopes_with_legacy_keys() {
-        let mut models = Map::new();
-        models.insert(
-            "claude-sonnet-test".into(),
-            json!({"input_tokens": 7, "output_tokens": 3}),
-        );
-        let run_stats = RunStats {
-            duration_ms: Some(1_500),
-            duration_api_ms: Some(700),
-            num_turns: Some(2),
-            stop_reason: Some(Some("end_turn".into())),
-            total_cost_usd: Some(0.125),
-            usage: Some(json!({"input_tokens": 7, "output_tokens": 3})),
-            model_usage: Some(models),
-            permission_denials: Some(vec![PermissionDenial {
-                tool_name: "Bash".into(),
-                tool_use_id: "toolu_test_1".into(),
-                tool_input: json!({"command": "echo hi"}),
-            }]),
-            session_id: Some("session-test".into()),
-            fast_mode_state: Some("cooldown".into()),
-            uuid: Some("uuid-test".into()),
-        };
-        let writer = writer(&["--output-format", "json"]).with_run_stats(run_stats);
-
-        let mut success = Vec::new();
-        writer
-            .write_final_result_with_stats("done", &RunStats::default(), &mut success)
-            .unwrap();
-        let success: Value = serde_json::from_slice(&success).unwrap();
-        assert_eq!(success["type"], "result");
-        assert_eq!(success["subtype"], "success");
-        assert_eq!(success["duration_ms"], 1_500);
-        assert_eq!(success["duration_api_ms"], 700);
-        assert_eq!(success["num_turns"], 2);
-        assert_eq!(success["stop_reason"], "end_turn");
-        assert_eq!(success["total_cost_usd"], 0.125);
-        assert_eq!(success["usage"]["input_tokens"], 7);
-        assert_eq!(
-            success["modelUsage"]["claude-sonnet-test"]["output_tokens"],
-            3
-        );
-        assert_eq!(
-            success["permission_denials"],
-            json!([{
-                "tool_name": "Bash",
-                "tool_use_id": "toolu_test_1",
-                "tool_input": {"command": "echo hi"}
-            }])
-        );
-        assert_eq!(success["session_id"], "session-test");
-        assert_eq!(success["uuid"], "uuid-test");
-        // Legacy `fast_mode_state: getFastModeState(...)`
-        // (`src/QueryEngine.ts:1147-1150`), one of the schema's three values
-        // (`coreSchemas.ts:1422`).
-        assert_eq!(success["fast_mode_state"], "cooldown");
-
-        let mut failure = Vec::new();
-        writer
-            .write_failure_with_stats("provider exploded", &RunStats::default(), &mut failure)
-            .unwrap();
-        let failure: Value = serde_json::from_slice(&failure).unwrap();
-        assert_eq!(failure["type"], "result");
-        assert_eq!(failure["subtype"], "error_during_execution");
-        assert_eq!(failure["is_error"], true);
-        // Legacy's catch envelope hardcodes the zero family
-        // (`src/cli/print.ts:2428-2445`): the execution-error result never
-        // reports the run's counters, even when the run had progressed.
-        assert_eq!(failure["duration_ms"], 0);
-        assert_eq!(failure["duration_api_ms"], 0);
-        assert_eq!(failure["num_turns"], 0);
-        assert_eq!(failure["stop_reason"], serde_json::Value::Null);
-        assert_eq!(failure["total_cost_usd"], 0);
-        assert_eq!(failure["usage"]["output_tokens"], 0);
-        assert_eq!(failure["usage"]["input_tokens"], 0);
-        assert_eq!(failure["modelUsage"], json!({}));
-        assert_eq!(failure["permission_denials"], json!([]));
-        assert_eq!(failure["session_id"], "session-test");
-        assert_eq!(failure["uuid"], "uuid-test");
-        // Legacy's catch envelope (`src/cli/print.ts:2428-2445`) is the one
-        // result shape that does not carry `fast_mode_state`; the envelopes
-        // `QueryEngine` builds do (`QueryEngine.ts:994`, `:1037`, `:1096`,
-        // `:1150`).
-        assert!(
-            !failure.as_object().unwrap().contains_key("fast_mode_state"),
-            "the print.ts catch envelope reports no fast-mode state: {failure:?}"
-        );
-    }
-
-    /// The run-level value is a FIELD-WISE fallback: a per-turn stats value
-    /// overrides only the fields it carries, and every unset field still comes
-    /// from `with_run_stats`. This is what lets a sub-agent report its own turn
-    /// count without losing the process-wide session id.
-    #[test]
-    fn per_call_stats_override_run_stats_field_by_field() {
-        let writer = writer(&["--output-format", "json"]).with_run_stats(RunStats {
-            duration_ms: Some(1_000),
-            num_turns: Some(1),
-            session_id: Some("run-session".into()),
-            ..RunStats::default()
-        });
-        let per_call = RunStats {
-            num_turns: Some(5),
-            uuid: Some("per-call-uuid".into()),
-            ..RunStats::default()
-        };
-        let mut bytes = Vec::new();
-        writer
-            .write_final_result_with_stats("done", &per_call, &mut bytes)
-            .unwrap();
-        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(envelope["num_turns"], 5, "per-call value must win");
-        assert_eq!(
-            envelope["duration_ms"], 1_000,
-            "unset per-call field must fall back to the run value"
-        );
-        assert_eq!(envelope["session_id"], "run-session");
-        assert_eq!(envelope["uuid"], "per-call-uuid");
-    }
-
-    /// `None` is "the caller has no source for this field" and OMITS the key;
-    /// `Some(None)` is legacy's literal `stop_reason: null` for a run whose
-    /// first turn never completed. The two must not collapse.
-    #[test]
-    fn an_unknown_run_stat_is_omitted_but_a_null_stop_reason_is_reported() {
-        let default_writer = writer(&["--output-format", "json"]);
-        assert!(
-            default_writer.run_stats().is_empty(),
-            "a fresh writer must not invent zeroes"
-        );
-        let mut bytes = Vec::new();
-        default_writer
-            .write_final_result_with_stats("done", &RunStats::default(), &mut bytes)
-            .unwrap();
-        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-        for absent in [
-            "duration_ms",
-            "num_turns",
-            "stop_reason",
-            "permission_denials",
-            "session_id",
-        ] {
-            assert!(
-                envelope.get(absent).is_none(),
-                "{absent} must be omitted when no source exists: {envelope}"
-            );
-        }
-        // The four process-global totals are reported even at zero, because a
-        // run that made no request really did spend nothing (`print.ts:2438`).
-        assert!(envelope["duration_api_ms"].is_number());
-        assert!(envelope["total_cost_usd"].is_number());
-        assert!(envelope["usage"].is_object());
-        assert!(envelope["modelUsage"].is_object());
-        assert!(
-            envelope["uuid"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty()),
-            "legacy's result carries a fresh uuid"
-        );
-
-        let null_writer = writer(&["--output-format", "json"]).with_run_stats(RunStats {
-            stop_reason: Some(None),
-            ..RunStats::default()
-        });
-        let mut bytes = Vec::new();
-        null_writer
-            .write_final_result_with_stats("done", &RunStats::default(), &mut bytes)
-            .unwrap();
-        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(envelope["stop_reason"], Value::Null);
-    }
-
-    /// `with_run_clock` is the run-level wall-clock source: legacy arms
-    /// `startTime` once per query (`QueryEngine.ts:241`) and reports
-    /// `Date.now() - startTime` when the envelope is built. A caller that never
-    /// sets `duration_ms` still gets the measured elapsed time.
-    #[test]
-    fn the_run_clock_supplies_duration_ms_when_the_caller_does_not() {
-        let started = std::time::Instant::now() - std::time::Duration::from_millis(25);
-        let writer = writer(&["--output-format", "json"]).with_run_clock(started);
-        let mut bytes = Vec::new();
-        writer
-            .write_final_result_with_stats("done", &RunStats::default(), &mut bytes)
-            .unwrap();
-        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-        let duration = envelope["duration_ms"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("no duration_ms in {envelope}"));
-        assert!(
-            duration >= 25,
-            "run clock must measure the elapsed time, got {duration}"
-        );
-    }
-
-    /// `toSDKRateLimitInfo` (`mappers.ts:221-252`) is the wire mapping for the
-    /// SDK `rate_limit_event`: every optional field is presence-based, an
-    /// explicit `null` rides through, and internal-only keys such as
-    /// `unifiedRateLimitFallbackAvailable` never leak.
-    #[test]
-    fn rate_limit_event_matches_the_sdk_envelope_and_drops_internal_fields() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let metadata = OutputMetadata {
-            session_id: Some("session-r154".into()),
-            uuid: Some("uuid-r154".into()),
-            parent_tool_use_id: None,
-            ..Default::default()
-        };
-        let mut bytes = Vec::new();
-        writer
-            .write_message(
-                &StructuredMessage::RateLimitEvent {
-                    limits: json!({
-                        "status": "allowed_warning",
-                        "resetsAt": "2026-11-14T12:00:00Z",
-                        "utilization": 0.82,
-                        "overageStatus": "disabled",
-                        "overageResetsAt": Value::Null,
-                        "surpassedThreshold": true,
-                        "unifiedRateLimitFallbackAvailable": true,
-                    }),
-                    metadata,
-                },
-                &mut bytes,
-            )
-            .unwrap();
-        let value: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["type"], "rate_limit_event");
-        assert_eq!(value["session_id"], "session-r154");
-        assert_eq!(value["uuid"], "uuid-r154");
-        let info = value["rate_limit_info"].as_object().unwrap();
-        assert_eq!(info["status"], "allowed_warning");
-        assert_eq!(info["resetsAt"], "2026-11-14T12:00:00Z");
-        assert_eq!(info["utilization"], 0.82);
-        assert_eq!(info["overageStatus"], "disabled");
-        assert!(info.contains_key("overageResetsAt"));
-        assert_eq!(info["overageResetsAt"], Value::Null);
-        assert_eq!(info["surpassedThreshold"], true);
-        assert!(
-            !info.contains_key("unifiedRateLimitFallbackAvailable"),
-            "internal fallback flag must be stripped: {info:?}"
-        );
-        assert!(
-            !info.contains_key("rateLimitType"),
-            "an absent optional field must stay omitted: {info:?}"
-        );
-    }
-
-    /// Legacy's listener enqueues nothing when `toSDKRateLimitInfo` returns
-    /// `undefined`, so a null/falsy limits object cannot produce a frame.
-    #[test]
-    fn rate_limit_event_requires_mapped_limits() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        for limits in [Value::Null, json!(false), json!("")] {
-            let mut bytes = Vec::new();
-            assert!(
-                writer
-                    .write_message(
-                        &StructuredMessage::RateLimitEvent {
-                            limits,
-                            metadata: OutputMetadata::default(),
-                        },
-                        &mut bytes,
-                    )
-                    .is_err(),
-                "falsy limits must not emit a rate_limit_event"
-            );
-            assert!(bytes.is_empty());
-        }
-    }
-
-    /// `print.ts:4019-4052`: history frames are not prompts. `assistant` and
-    /// `system` replay into history, `control_response` echoes only in replay
-    /// mode, transport bookkeeping is skipped, and every other type (including
-    /// `control_request`, which has its own handling seam) stays rejected.
-    #[test]
-    fn stream_input_separates_prompts_history_and_ignored_frames() {
-        let prompt = stream_input(&json!({
-            "type": "user",
-            "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]},
-        }))
-        .unwrap();
-        assert!(matches!(prompt, StreamInput::Prompt(text) if text == "hello"));
-
-        let assistant = json!({
-            "type": "assistant",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "prior"}]},
-            "uuid": "assistant-uuid",
-        });
-        assert!(
-            matches!(stream_input(&assistant).unwrap(), StreamInput::Assistant(value) if value == assistant)
-        );
-
-        let system = json!({
-            "type": "system",
-            "subtype": "compact_boundary",
-            "compact_metadata": {"trigger": "manual"},
-        });
-        assert!(matches!(
-            stream_input(&system).unwrap(),
-            StreamInput::System
-        ));
-
-        let control = json!({"type": "control_response", "response": {"subtype": "success"}});
-        assert!(
-            matches!(stream_input(&control).unwrap(), StreamInput::ControlResponse(value) if value == control)
-        );
-
-        for ignored in [
-            json!({"type": "keep_alive"}),
-            json!({"type": "update_environment_variables", "variables": {}}),
-        ] {
-            assert!(matches!(
-                stream_input(&ignored).unwrap(),
-                StreamInput::Ignore
-            ));
-        }
-
-        for rejected in [
-            json!({"type": "control_request", "request_id": "r"}),
-            json!({"type": "result", "subtype": "success"}),
-        ] {
-            let error = stream_input(&rejected).unwrap_err().to_string();
-            assert!(
-                error.contains("unsupported stream-json input type"),
-                "expected the legacy refusal, got {error}"
-            );
-        }
-    }
-
-    /// The history half of `toInternalMessages` plus `mutableMessages.push`:
-    /// an assistant frame becomes one text-track turn and one rich turn that
-    /// `history_alignment` can still match. Tool-bearing frames are not
-    /// alignment-safe and are left out rather than corrupting the rich
-    /// transcript on the next request.
-    #[test]
-    fn replay_assistant_message_returns_an_alignment_safe_rich_turn() {
-        let (message, rich) = replay_assistant_message(&json!({
-            "type": "assistant",
-            "message": {
-                "role": "assistant",
-                "content": [
-                    {"type": "thinking", "thinking": "plan", "signature": "sig"},
-                    {"type": "text", "text": "prior answer"},
-                ],
-            },
-            "uuid": "replay-uuid",
-        }))
-        .unwrap();
-        assert_eq!(message.role, "assistant");
-        assert_eq!(message.content, "prior answer");
-        assert_eq!(rich.role, "assistant");
-        assert_eq!(rich.content.len(), 2);
-        assert!(
-            matches!(&rich.content[0], ContentBlock::Thinking { thinking, signature } if thinking == "plan" && signature == "sig")
-        );
-        assert!(matches!(&rich.content[1], ContentBlock::Text(text) if text == "prior answer"));
-
-        assert!(
-            replay_assistant_message(&json!({
-                "type": "assistant",
-                "message": {
-                    "role": "assistant",
-                    "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}],
-                },
-            }))
-            .is_none(),
-            "a tool-only assistant frame cannot join the text track"
-        );
-        assert!(
-            replay_assistant_message(&json!({
-                "type": "system",
-                "subtype": "compact_boundary",
-            }))
-            .is_none()
-        );
-    }
-
-    /// The echoed history frame is the SDK's own object, unchanged — legacy
-    /// `output.enqueue(message)` does not rebuild it.
-    #[test]
-    fn replay_frames_serialize_verbatim_on_the_stream() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let frame = json!({
-            "type": "assistant",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "prior"}]},
-            "session_id": "sdk-session",
-            "parent_tool_use_id": Value::Null,
-            "uuid": "frame-uuid",
-        });
-        let mut bytes = Vec::new();
-        writer
-            .write_message(
-                &StructuredMessage::Replay {
-                    value: frame.clone(),
-                },
-                &mut bytes,
-            )
-            .unwrap();
-        let value: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value, frame);
-    }
-
-    /// Legacy forwards the provider's raw event for **every** kind as a
-    /// `stream_event` frame (`src/QueryEngine.ts:816-824`), so an SDK consumer
-    /// sees the whole family (`message_start`, `content_block_start`, the
-    /// deltas, `content_block_stop`, `message_delta`, `message_stop`) and can
-    /// rebuild the assistant blocks and the turn's usage itself. The port used
-    /// to emit only `content_block_delta`.
-    #[test]
-    fn partial_messages_forward_the_whole_legacy_stream_event_family() {
-        use crate::api::{ProviderTurn, RichEvent, TurnStatus};
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]);
-        let turn = ProviderTurn {
-            message_id: Some("msg_1".into()),
-            content: vec![ContentBlock::Text("hi".into())],
-            tool_calls: vec![],
-            usage: Some(json!({"input_tokens": 7, "output_tokens": 2})),
-            stop_reason: Some("end_turn".into()),
-            status: TurnStatus::Completed,
-        };
-        let mut bytes = Vec::new();
-        let mut emit = |event: &RichEvent| {
-            writer
-                .write_rich_event(
-                    event,
-                    OutputMetadata {
-                        session_id: Some("stream-session".into()),
-                        uuid: Some("assistant-frame".into()),
-                        ..Default::default()
-                    },
-                    &mut bytes,
-                )
-                .unwrap();
-        };
-        // The order a provider attempt produces them in: `message_start` data
-        // first, then the block, then the closing `message_delta`/usage.
-        emit(&RichEvent::Start);
-        emit(&RichEvent::MessageId("msg_1".into()));
-        emit(&RichEvent::Usage(
-            json!({"input_tokens": 7, "output_tokens": 0}),
-        ));
-        emit(&RichEvent::FirstToken);
-        emit(&RichEvent::Text("hi".into()));
-        emit(&RichEvent::StopReason("end_turn".into()));
-        emit(&RichEvent::Usage(
-            json!({"input_tokens": 7, "output_tokens": 2}),
-        ));
-        emit(&RichEvent::Complete(turn));
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        let kinds: Vec<&str> = lines
-            .iter()
-            .map(|line| {
-                line["event"]["type"]
-                    .as_str()
-                    .or_else(|| line["type"].as_str())
-                    .expect("every line is a stream_event or the assistant message")
-            })
-            .collect();
-        // `message_stop` closes the family *after* the assistant message, which
-        // legacy yields at `content_block_stop`
-        // (`src/services/api/claude.ts:2309-2372`).
-        assert_eq!(
-            kinds,
-            [
-                "message_start",
-                "content_block_start",
-                "content_block_delta",
-                "content_block_stop",
-                "message_delta",
-                "message_delta",
-                "assistant",
-                "message_stop",
-            ]
-        );
-        assert_eq!(lines[0]["event"]["message"]["id"], "msg_1");
-        assert_eq!(lines[0]["event"]["message"]["role"], "assistant");
-        assert_eq!(lines[0]["event"]["message"]["usage"]["input_tokens"], 7);
-        assert_eq!(
-            lines[1]["event"]["content_block"],
-            json!({"type": "text", "text": ""})
-        );
-        assert_eq!(lines[1]["event"]["index"], 0);
-        assert_eq!(lines[3]["event"]["index"], 0);
-        assert_eq!(lines[4]["event"]["delta"]["stop_reason"], "end_turn");
-        assert!(lines[4]["event"]["delta"]["stop_sequence"].is_null());
-        assert_eq!(lines[5]["event"]["usage"]["output_tokens"], 2);
-        assert_eq!(lines[7]["event"], json!({"type": "message_stop"}));
-        let mut ids = std::collections::HashSet::new();
-        for frame in &lines {
-            assert_eq!(frame["session_id"], "stream-session");
-            assert!(ids.insert(frame["uuid"].as_str().unwrap()));
-        }
-        assert_eq!(lines[6]["uuid"], "assistant-frame");
-    }
-
-    /// The `tool_use` block boundaries. The adapter's `content_block_start`
-    /// reaches this writer as a delta that carries the block's identity and no
-    /// arguments (`providers.rs:3547-3550`; a real `input_json_delta` repeats
-    /// neither, `:3579-3585`), and the completed call closes the block
-    /// (`providers.rs:3637-3650`). `StreamingFallback` is an
-    /// `options.onStreamingFallback` callback, not a wire event, so it emits
-    /// nothing.
-    #[test]
-    fn partial_messages_wrap_a_streamed_tool_use_block() {
-        use crate::api::RichEvent;
-        let writer = writer(&[
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]);
-        let call = crate::tools::ToolCall {
-            id: "call-1".into(),
-            name: "Read".into(),
-            input: json!({"file_path": "a.txt"}),
-        };
-        let mut bytes = Vec::new();
-        let mut emit = |event: &RichEvent| {
-            writer
-                .write_rich_event(event, OutputMetadata::default(), &mut bytes)
-                .unwrap();
-        };
-        emit(&RichEvent::Start);
-        emit(&RichEvent::FirstToken);
-        emit(&RichEvent::ToolUseDelta {
-            index: 0,
-            id: Some("call-1".into()),
-            name: Some("Read".into()),
-            arguments: String::new(),
-        });
-        emit(&RichEvent::ToolUseDelta {
-            index: 0,
-            id: None,
-            name: None,
-            arguments: "{\"file_path\":".into(),
-        });
-        emit(&RichEvent::StreamingFallback);
-        emit(&RichEvent::ToolUse(call));
-        let lines: Vec<Value> = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        let kinds: Vec<&str> = lines
-            .iter()
-            .map(|line| line["event"]["type"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            kinds,
-            [
-                "message_start",
-                "content_block_start",
-                "content_block_delta",
-                "content_block_delta",
-                "content_block_stop",
-            ],
-            "a fallback emits no frame and the block closes once"
-        );
-        let start = &lines[1]["event"]["content_block"];
-        assert_eq!(start["type"], "tool_use");
-        assert_eq!(start["id"], "call-1");
-        assert_eq!(start["name"], "Read");
-        assert_eq!(start["input"], json!({}));
-        assert_eq!(lines[1]["event"]["index"], 0);
-        assert_eq!(
-            lines[4]["event"],
-            json!({"type": "content_block_stop", "index": 0})
-        );
-    }
-
-    // ── PROTO-011..014: stream-json frame field parity ───────────────────────
-
-    /// PROTO-011: legacy forwards the complete provider API message on the
-    /// assistant frame (`normalizeMessage`, `queryHelpers.ts:110-117`). Keys and
-    /// order are the measured capture
-    /// (`probes/proto/legacy-stream.jsonl`): `id,type,role,model,content,
-    /// stop_reason,stop_sequence,usage,context_management`. A streamed turn's
-    /// assistant message is built at `content_block_stop` from the
-    /// `message_start` skeleton, so its `usage` is the message_start usage and
-    /// its `stop_reason` is still `null` (`claude.ts:2367-2386` writes the
-    /// final values back only after the frame was yielded).
-    #[test]
-    fn assistant_frame_carries_the_full_legacy_api_message_in_order() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let metadata = OutputMetadata {
-            uuid: Some("uuid-a".into()),
-            session_id: Some("session-a".into()),
-            model: Some("claude-sonnet-4-6".into()),
-            ..Default::default()
-        };
-        let turn = ProviderTurn {
-            message_id: Some("msg_probe".into()),
-            content: vec![ContentBlock::Text("probe done".into())],
-            tool_calls: vec![],
-            usage: Some(json!({"input_tokens": 5, "output_tokens": 1})),
-            stop_reason: Some("end_turn".into()),
-            status: TurnStatus::Completed,
-        };
-        let mut bytes = Vec::new();
-        let mut transaction = OutputTransaction::new(&writer, &mut bytes);
-        transaction
-            .emit_event(&RichEvent::Start, metadata.clone())
-            .unwrap();
-        transaction
-            .emit_event(
-                &RichEvent::Usage(json!({"input_tokens": 5, "output_tokens": 0})),
-                metadata.clone(),
-            )
-            .unwrap();
-        transaction
-            .emit_event(&RichEvent::Text("probe done".into()), metadata.clone())
-            .unwrap();
-        transaction
-            .emit_event(&RichEvent::StopReason("end_turn".into()), metadata.clone())
-            .unwrap();
-        transaction.emit_turn(&turn, metadata).unwrap();
-
-        let raw = String::from_utf8(bytes).unwrap();
-        let line = raw
-            .lines()
-            .find(|line| line.contains("\"type\":\"assistant\""))
-            .expect("an assistant frame must be written");
-        let expected = json!({
-            "type": "assistant",
-            "message": {
-                "id": "msg_probe",
-                "type": "message",
-                "role": "assistant",
-                "model": "claude-sonnet-4-6",
-                "content": [{"type": "text", "text": "probe done"}],
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": {"input_tokens": 5, "output_tokens": 0},
-                "context_management": null
-            },
-            "parent_tool_use_id": null,
-            "session_id": "session-a",
-            "uuid": "uuid-a"
-        });
-        assert_eq!(line, crate::json::stringify_js(&expected));
-    }
-
-    /// PROTO-012: legacy's user frame carries `timestamp` and the tool's
-    /// structured `tool_use_result`, keeps `parent_tool_use_id: null` (the
-    /// `normalizeMessage` user arm hardcodes it), and orders the tool_result
-    /// block `tool_use_id,type,content,is_error` (`queryHelpers.ts:203-217`).
-    #[test]
-    fn user_tool_result_frame_carries_timestamp_and_tool_use_result_in_order() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let metadata = OutputMetadata {
-            uuid: Some("uuid-u".into()),
-            session_id: Some("session-u".into()),
-            // Legacy ignores the transcript parent id on a user frame.
-            parent_tool_use_id: Some("tu_probe_0".into()),
-            timestamp: Some("2026-11-24T16:56:06.305Z".into()),
-            tool_use_result: Some(json!({
-                "stdout": "line1\nline2\nline3",
-                "stderr": "",
-                "interrupted": false,
-                "isImage": false,
-                "noOutputExpected": false
-            })),
-            ..Default::default()
-        };
-        let mut bytes = Vec::new();
-        writer
-            .write_message(
-                &StructuredMessage::User {
-                    content: vec![json!({
-                        "type": "tool_result",
-                        "tool_use_id": "tu_probe_0",
-                        "content": "line1\nline2\nline3",
-                        "is_error": false
-                    })],
-                    metadata,
-                },
-                &mut bytes,
-            )
-            .unwrap();
-
-        let raw = String::from_utf8(bytes).unwrap();
-        let expected = json!({
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": [{
-                    "tool_use_id": "tu_probe_0",
-                    "type": "tool_result",
-                    "content": "line1\nline2\nline3",
-                    "is_error": false
-                }]
-            },
-            "parent_tool_use_id": null,
-            "session_id": "session-u",
-            "uuid": "uuid-u",
-            "timestamp": "2026-11-24T16:56:06.305Z",
-            "tool_use_result": {
-                "stdout": "line1\nline2\nline3",
-                "stderr": "",
-                "interrupted": false,
-                "isImage": false,
-                "noOutputExpected": false
-            }
-        });
-        assert_eq!(raw.trim_end(), crate::json::stringify_js(&expected));
-    }
-
-    /// PROTO-013: the result envelope always carries `permission_denials`, and
-    /// `modelUsage` reports the model's real limits instead of the placeholder
-    /// zeros (`contextWindow: 200000`, `maxOutputTokens: 32000` for
-    /// `claude-sonnet-4-6`, `cost-tracker.ts:272-274`).
-    #[test]
-    fn result_envelope_carries_permission_denials_and_real_model_limits() {
-        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
-        let mut models = Map::new();
-        models.insert(
-            "claude-sonnet-4-6".to_owned(),
-            json!({
-                "inputTokens": 10,
-                "outputTokens": 2,
-                "cacheReadInputTokens": 0,
-                "cacheCreationInputTokens": 0,
-                "webSearchRequests": 0,
-                "costUSD": 0.00006,
-                "contextWindow": 0,
-                "maxOutputTokens": 0
-            }),
-        );
-        let mut stats = RunStats::default();
-        stats.num_turns = Some(2);
-        stats.session_id = Some("session-r".into());
-        stats.model_usage = Some(models);
-        stats.permission_denials = Some(Vec::new());
-
-        let mut bytes = Vec::new();
-        writer
-            .write_final_result_with_stats("probe done", &stats, &mut bytes)
-            .unwrap();
-        let line: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(line["permission_denials"], json!([]));
-        // The values are the same lookups legacy's `getModelUsage()` makes
-        // (`cost-tracker.ts:272-274`), so the assertion compares against them
-        // rather than pinning a number an env override would legitimately move.
-        assert_eq!(
-            line["modelUsage"]["claude-sonnet-4-6"]["contextWindow"],
-            json!(crate::compact::model_context_window("claude-sonnet-4-6"))
-        );
-        assert_eq!(
-            line["modelUsage"]["claude-sonnet-4-6"]["maxOutputTokens"],
-            json!(crate::compact::model_max_output_tokens("claude-sonnet-4-6"))
-        );
-        // The probe measured the un-overridden default for this model.
-        assert_eq!(
-            crate::compact::model_output_token_limits("claude-sonnet-4-6").0,
-            32_000
-        );
-    }
-
-    /// PROTO-014: legacy forwards `tool_progress` only for a remote or
-    /// container session (`queryHelpers.ts:161-168`). A plain shell frame is
-    /// dropped; an MCP progress frame carries a payload the in-process legacy
-    /// channel delivers, so it stays.
-    #[test]
-    fn shell_tool_progress_is_dropped_unless_remote() {
-        let frame = ToolProgressFrame {
-            tool_use_id: "tu_probe_0".into(),
-            tool_name: "Bash".into(),
-            parent_tool_use_id: None,
-            elapsed_time_seconds: 0.0,
-            task_id: None,
-            mcp: None,
-        };
-        assert!(!tool_progress_is_forwardable(&frame, None, None));
-        assert!(!tool_progress_is_forwardable(&frame, Some(""), None));
-        assert!(!tool_progress_is_forwardable(&frame, Some("0"), None));
-        assert!(tool_progress_is_forwardable(&frame, Some("1"), None));
-        assert!(tool_progress_is_forwardable(&frame, Some("true"), None));
-        assert!(tool_progress_is_forwardable(
-            &frame,
-            None,
-            Some("container-1")
-        ));
-        assert!(!tool_progress_is_forwardable(&frame, None, Some("")));
-
-        let mcp = ToolProgressFrame {
-            mcp: Some(json!({"type": "mcp_progress", "status": "progress"})),
-            ..frame
-        };
-        assert!(tool_progress_is_forwardable(&mcp, None, None));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

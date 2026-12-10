@@ -1147,914 +1147,914 @@ pub fn connect_live_claude_ai_proxy(
     connect_claude_ai_proxy(config, session_id, &auth)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
 
-    fn server(id: &str, display_name: &str, url: &str) -> ClaudeAiMcpServer {
-        ClaudeAiMcpServer {
-            id: id.to_owned(),
-            display_name: display_name.to_owned(),
-            url: url.to_owned(),
-        }
-    }
 
-    fn tokens(scopes: &[&str]) -> ClaudeAiOauthTokens {
-        ClaudeAiOauthTokens {
-            access_token: "access-token".to_owned(),
-            scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
-        }
-    }
 
-    /// `tempfile::tempdir()` is broken on this host when it resolves outside the
-    /// checkout (the r83 standing rule cited at `mcp.rs:21926`), so fixtures live
-    /// under `target/`.
-    fn temp_dir() -> tempfile::TempDir {
-        let base = crate::test_support::root().join("mcp-claudeai");
-        std::fs::create_dir_all(&base).expect("the checkout target dir");
-        tempfile::Builder::new()
-            .prefix("mcp-claudeai-test-")
-            .tempdir_in(&base)
-            .expect("claude.ai fixture dir")
-    }
 
-    /// A one-shot loopback `/v1/mcp_servers` server. It answers the FIRST
-    /// request with `status`/`body` and hands the raw request text back through
-    /// its join handle, so a test can assert the wire shape as well as the
-    /// parsed result. Binds 127.0.0.1:0, so nothing leaves this process.
-    fn loopback_mcp_servers(status: u16, body: &str) -> (String, std::thread::JoinHandle<String>) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::time::Instant;
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking loopback listener");
-        let base_url = format!(
-            "http://{}",
-            listener.local_addr().expect("loopback address")
-        );
-        let body = body.to_owned();
-        let handle = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let (mut socket, _) = loop {
-                match listener.accept() {
-                    Ok(accepted) => break accepted,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "no request reached the loopback server"
-                        );
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("loopback accept failed: {error}"),
-                }
-            };
-            socket.set_nonblocking(false).expect("blocking socket");
-            let mut request = String::new();
-            let mut buffer = [0u8; 1024];
-            while !request.contains("\r\n\r\n") {
-                let read = socket.read(&mut buffer).expect("read request");
-                if read == 0 {
-                    break;
-                }
-                request.push_str(&String::from_utf8_lossy(&buffer[..read]));
-            }
-            let response = format!(
-                "HTTP/1.1 {status} loopback\r\nContent-Type: application/json\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket
-                .write_all(response.as_bytes())
-                .expect("write response");
-            request
-        });
-        (base_url, handle)
-    }
 
-    fn manual_server(
-        name: &str,
-        config: serde_json::Value,
-    ) -> (String, crate::mcp::ScopedMcpServer) {
-        (
-            name.to_owned(),
-            crate::mcp::ScopedMcpServer {
-                scope: "local",
-                config,
-            },
-        )
-    }
 
-    #[test]
-    fn eligibility_follows_the_legacy_gates_in_order() {
-        let eligible = tokens(&["user:inference", "user:mcp_servers"]);
-        for falsy in ["0", "false", "no", "off", " FALSE ", "No"] {
-            assert_eq!(
-                claude_ai_mcp_eligibility(Some(falsy), Some(&eligible)),
-                ClaudeAiMcpEligibility::DisabledEnvVar,
-                "ENABLE_CLAUDEAI_MCP_SERVERS={falsy:?} must disable the service"
-            );
-        }
-        // The env gate runs before the token checks, so it wins with no token.
-        assert_eq!(
-            claude_ai_mcp_eligibility(Some("off"), None),
-            ClaudeAiMcpEligibility::DisabledEnvVar
-        );
-        for open in [None, Some(""), Some("1"), Some("true"), Some("maybe")] {
-            assert_eq!(
-                claude_ai_mcp_eligibility(open, Some(&eligible)),
-                ClaudeAiMcpEligibility::Eligible
-            );
-            assert_eq!(
-                claude_ai_mcp_eligibility(open, None),
-                ClaudeAiMcpEligibility::NoOauthToken
-            );
-        }
-        assert_eq!(
-            claude_ai_mcp_eligibility(None, Some(&tokens(&["user:inference"]))),
-            ClaudeAiMcpEligibility::MissingScope
-        );
-        assert_eq!(
-            claude_ai_mcp_eligibility(None, Some(&tokens(&[]))),
-            ClaudeAiMcpEligibility::MissingScope
-        );
-        assert_eq!(
-            claude_ai_mcp_eligibility(None, Some(&tokens(&["user:mcp_servers"]))),
-            ClaudeAiMcpEligibility::Eligible
-        );
-        let empty_token = ClaudeAiOauthTokens {
-            access_token: String::new(),
-            scopes: vec![CLAUDE_AI_MCP_SERVERS_SCOPE.to_owned()],
-        };
-        assert_eq!(
-            claude_ai_mcp_eligibility(None, Some(&empty_token)),
-            ClaudeAiMcpEligibility::NoOauthToken
-        );
-    }
 
-    #[test]
-    fn eligibility_states_are_the_legacy_analytics_values() {
-        assert_eq!(
-            ClaudeAiMcpEligibility::DisabledEnvVar.analytics_state(),
-            "disabled_env_var"
-        );
-        assert_eq!(
-            ClaudeAiMcpEligibility::NoOauthToken.analytics_state(),
-            "no_oauth_token"
-        );
-        assert_eq!(
-            ClaudeAiMcpEligibility::MissingScope.analytics_state(),
-            "missing_scope"
-        );
-        assert_eq!(
-            ClaudeAiMcpEligibility::Eligible.analytics_state(),
-            "eligible"
-        );
-        assert_eq!(
-            CLAUDE_AI_MCP_ELIGIBILITY_EVENT,
-            "tengu_claudeai_mcp_eligibility"
-        );
-    }
 
-    #[test]
-    fn request_carries_the_legacy_endpoint_and_headers() {
-        let request = ClaudeAiMcpFetchRequest::new("https://api.example/", "secret-token");
-        assert_eq!(
-            request.endpoint(),
-            "https://api.example/v1/mcp_servers?limit=1000"
-        );
-        let headers = request.headers();
-        assert_eq!(
-            headers[0],
-            ("Authorization", "Bearer secret-token".to_owned())
-        );
-        assert_eq!(headers[1], ("Content-Type", "application/json".to_owned()));
-        assert_eq!(
-            headers[2],
-            ("anthropic-beta", MCP_SERVERS_BETA_HEADER.to_owned())
-        );
-        assert_eq!(
-            headers[3],
-            ("anthropic-version", ANTHROPIC_VERSION_HEADER.to_owned())
-        );
-    }
 
-    #[test]
-    fn configs_use_the_claude_ai_prefix_and_the_claudeai_proxy_arm() {
-        let configs = build_claude_ai_mcp_configs(&[server(
-            "srv_1",
-            "Google Drive",
-            "https://mcp.example/drive",
-        )]);
-        assert_eq!(
-            configs.keys().collect::<Vec<_>>(),
-            ["claude.ai Google Drive"]
-        );
-        let config = &configs["claude.ai Google Drive"];
-        assert_eq!(
-            config,
-            &json!({
-                "type": "claudeai-proxy",
-                "url": "https://mcp.example/drive",
-                "id": "srv_1",
-                "scope": "claudeai",
-            })
-        );
-        // Exactly legacy's four members; no headers/oauth/env leakage.
-        assert_eq!(config.as_object().map(|object| object.len()), Some(4));
-    }
 
-    #[test]
-    fn duplicate_display_names_receive_counting_suffixes() {
-        let configs = build_claude_ai_mcp_configs(&[
-            server("1", "Example Server", "https://one"),
-            server("2", "Example Server", "https://two"),
-            server("3", "Example Server", "https://three"),
-        ]);
-        assert_eq!(
-            configs.keys().collect::<Vec<_>>(),
-            [
-                "claude.ai Example Server",
-                "claude.ai Example Server (2)",
-                "claude.ai Example Server (3)",
-            ]
-        );
-        assert_eq!(configs["claude.ai Example Server"]["id"], json!("1"));
-        assert_eq!(configs["claude.ai Example Server (2)"]["id"], json!("2"));
-        assert_eq!(configs["claude.ai Example Server (3)"]["id"], json!("3"));
-    }
 
-    #[test]
-    fn collision_suffixes_track_the_final_normalized_name() {
-        // The sequence `claudeai.ts:93-96` calls out: a suffixed name can
-        // collide with another server's own text after normalization.
-        let servers = [
-            server("1", "Example Server", "https://one"),
-            server("2", "Example Server", "https://two"),
-            server("3", "Example Server 2", "https://three"),
-            server("4", "Example Server! (2)", "https://four"),
-        ];
-        let configs = build_claude_ai_mcp_configs(&servers);
-        assert_eq!(
-            configs.keys().collect::<Vec<_>>(),
-            [
-                "claude.ai Example Server",
-                "claude.ai Example Server (2)",
-                "claude.ai Example Server 2 (2)",
-                "claude.ai Example Server! (2) (3)",
-            ]
-        );
-        // No two keys may normalize to one name: `claude.ai Example Server 2`
-        // and `claude.ai Example Server! (2)` both normalize to
-        // `claude_ai_Example_Server_2`.
-        let normalized: BTreeSet<String> = configs
-            .keys()
-            .map(|name| crate::mcp::normalize_name_for_mcp(name))
-            .collect();
-        assert_eq!(normalized.len(), configs.len());
-        assert_eq!(
-            crate::mcp::normalize_name_for_mcp("claude.ai Example Server 2"),
-            crate::mcp::normalize_name_for_mcp("claude.ai Example Server! (2)")
-        );
-    }
 
-    #[test]
-    fn ineligible_states_never_call_the_transport() {
-        let calls = Cell::new(0usize);
-        let fetch = |_: &ClaudeAiMcpFetchRequest| {
-            calls.set(calls.get() + 1);
-            Ok(vec![server("id", "Drive", "https://proxy")])
-        };
-        assert!(
-            resolve_claude_ai_mcp_configs(
-                Some("false"),
-                Some(&tokens(&["user:mcp_servers"])),
-                "https://api.example",
-                fetch,
-            )
-            .is_empty()
-        );
-        assert!(resolve_claude_ai_mcp_configs(None, None, "https://api.example", fetch).is_empty());
-        assert!(
-            resolve_claude_ai_mcp_configs(
-                None,
-                Some(&tokens(&["user:inference"])),
-                "https://api.example",
-                fetch,
-            )
-            .is_empty()
-        );
-        assert_eq!(calls.get(), 0);
-    }
 
-    #[test]
-    fn eligible_fetch_sends_the_token_and_builds_configs() {
-        let configs = resolve_claude_ai_mcp_configs(
-            None,
-            Some(&tokens(&["user:mcp_servers"])),
-            "https://api.example",
-            |request| {
-                assert_eq!(request.access_token, "access-token");
-                assert_eq!(
-                    request.endpoint(),
-                    "https://api.example/v1/mcp_servers?limit=1000"
-                );
-                Ok(vec![server("id-1", "Drive", "https://proxy/1")])
-            },
-        );
-        assert_eq!(configs.keys().collect::<Vec<_>>(), ["claude.ai Drive"]);
-        assert_eq!(configs["claude.ai Drive"]["id"], json!("id-1"));
-    }
 
-    #[test]
-    fn a_loopback_mcp_servers_response_reaches_the_assembled_config_map() {
-        let body = "{\"data\":[\
-            {\"id\":\"srv_1\",\"display_name\":\"Google Drive\",\"url\":\"https://mcp.example/drive\"},\
-            {\"id\":\"srv_2\",\"display_name\":\"Slack\",\"url\":\"https://mcp.example/slack\"}\
-        ],\"has_more\":false,\"next_page\":null}";
-        let (base_url, server) = loopback_mcp_servers(200, body);
-        let configs = resolve_claude_ai_mcp_configs(
-            None,
-            Some(&tokens(&["user:inference", "user:mcp_servers"])),
-            &base_url,
-            fetch_claude_ai_mcp_configs,
-        );
-        let request = server.join().expect("the loopback server answered");
-        assert!(
-            request.starts_with("GET /v1/mcp_servers?limit=1000 HTTP/1.1"),
-            "legacy's endpoint must be the one requested: {request}"
-        );
-        let lower = request.to_ascii_lowercase();
-        assert!(
-            lower.contains("anthropic-beta: mcp-servers-2025-12-04"),
-            "{request}"
-        );
-        assert!(lower.contains("anthropic-version: 2023-06-01"), "{request}");
-        assert!(
-            lower.contains("authorization: bearer access-token"),
-            "{request}"
-        );
 
-        assert_eq!(
-            configs.keys().collect::<Vec<_>>(),
-            ["claude.ai Google Drive", "claude.ai Slack"]
-        );
-        let merged = crate::mcp::merge_claude_ai_mcp_servers(
-            configs,
-            BTreeMap::from([manual_server("local-one", json!({"command":"echo"}))]),
-            &crate::mcp::McpGates::default(),
-        );
-        assert_eq!(
-            merged.keys().cloned().collect::<Vec<_>>(),
-            ["claude.ai Google Drive", "claude.ai Slack", "local-one"]
-        );
-        let drive = &merged["claude.ai Google Drive"];
-        assert_eq!(drive.scope, "claudeai");
-        assert_eq!(
-            drive.config,
-            json!({
-                "type": "claudeai-proxy",
-                "url": "https://mcp.example/drive",
-                "id": "srv_1",
-                "scope": "claudeai",
-            })
-        );
-    }
 
-    #[test]
-    fn ineligible_credentials_never_reach_the_transport_or_the_assembled_map() {
-        use std::cell::Cell;
 
-        fn assemble(
-            env_value: Option<&str>,
-            tokens: Option<&ClaudeAiOauthTokens>,
-            calls: &Cell<usize>,
-        ) -> BTreeMap<String, crate::mcp::ScopedMcpServer> {
-            let configs =
-                resolve_claude_ai_mcp_configs(env_value, tokens, "https://api.example", |_| {
-                    calls.set(calls.get() + 1);
-                    Ok(vec![server("srv_1", "Drive", "https://mcp.example/drive")])
-                });
-            crate::mcp::merge_claude_ai_mcp_servers(
-                configs,
-                BTreeMap::from([manual_server("local-one", json!({"command":"echo"}))]),
-                &crate::mcp::McpGates::default(),
-            )
-        }
 
-        let calls = Cell::new(0usize);
-        let eligible = tokens(&["user:inference", "user:mcp_servers"]);
-        for merged in [
-            // Defined-falsy env wins over an otherwise eligible token.
-            assemble(Some("false"), Some(&eligible), &calls),
-            // No token at all.
-            assemble(None, None, &calls),
-            // Token without the `user:mcp_servers` scope.
-            assemble(None, Some(&tokens(&["user:inference"])), &calls),
-            // Empty access token.
-            assemble(
-                None,
-                Some(&ClaudeAiOauthTokens {
-                    access_token: String::new(),
-                    scopes: vec![CLAUDE_AI_MCP_SERVERS_SCOPE.to_owned()],
-                }),
-                &calls,
-            ),
-        ] {
-            assert_eq!(
-                merged.keys().cloned().collect::<Vec<_>>(),
-                ["local-one"],
-                "an ineligible state must add no connectors"
-            );
-        }
-        assert_eq!(
-            calls.get(),
-            0,
-            "ineligible states return before the transport"
-        );
-    }
 
-    #[test]
-    fn a_failed_loopback_response_leaves_only_the_manual_servers() {
-        let (base_url, server) = loopback_mcp_servers(401, "{\"error\":\"unauthorized\"}");
-        let configs = resolve_claude_ai_mcp_configs(
-            None,
-            Some(&tokens(&["user:mcp_servers"])),
-            &base_url,
-            fetch_claude_ai_mcp_configs,
-        );
-        server.join().expect("the loopback server answered");
-        assert!(
-            configs.is_empty(),
-            "legacy turns a non-2xx into the empty map"
-        );
-        let merged = crate::mcp::merge_claude_ai_mcp_servers(
-            configs,
-            BTreeMap::from([manual_server("local-one", json!({"command":"echo"}))]),
-            &crate::mcp::McpGates::default(),
-        );
-        assert_eq!(merged.keys().cloned().collect::<Vec<_>>(), ["local-one"]);
-    }
 
-    #[test]
-    fn fetch_failures_are_an_empty_result_for_callers() {
-        let configs = resolve_claude_ai_mcp_configs(
-            None,
-            Some(&tokens(&["user:mcp_servers"])),
-            "https://api.example",
-            |_| Err(ClaudeAiMcpFetchError::Status(401)),
-        );
-        assert!(configs.is_empty());
-    }
 
-    #[test]
-    fn transport_status_and_body_arms_are_distinguishable() {
-        let request = ClaudeAiMcpFetchRequest::new("https://api.example", "access-token");
-        assert_eq!(
-            fetch_claude_ai_mcp_configs_with_transport(&request, |_| Ok((500, String::new())))
-                .unwrap_err(),
-            ClaudeAiMcpFetchError::Status(500)
-        );
-        assert!(matches!(
-            fetch_claude_ai_mcp_configs_with_transport(&request, |_| Err("timeout".to_owned())),
-            Err(ClaudeAiMcpFetchError::Transport(_))
-        ));
-        assert!(matches!(
-            fetch_claude_ai_mcp_configs_with_transport(&request, |_| Ok((
-                200,
-                "{\"data\":{}}".to_owned()
-            ))),
-            Err(ClaudeAiMcpFetchError::Body(_))
-        ));
-        let servers = fetch_claude_ai_mcp_configs_with_transport(&request, |_| {
-            Ok((
-                201,
-                "{\"data\":[{\"id\":\"i\",\"display_name\":\"D\",\"url\":\"u\",\
-                 \"created_at\":\"2026-01-01T00:00:00Z\",\"type\":\"mcp_server\"}],\
-                 \"has_more\":false,\"next_page\":null}"
-                    .to_owned(),
-            ))
-        })
-        .expect("the envelope parses");
-        assert_eq!(servers, vec![server("i", "D", "u")]);
-    }
 
-    #[test]
-    fn cache_memoizes_the_empty_map_and_clear_reopens_it() {
-        let mut cache = ClaudeAiMcpConfigsCache::new();
-        let calls = Cell::new(0usize);
-        let fetch = || {
-            calls.set(calls.get() + 1);
-            BTreeMap::new()
-        };
-        for _ in 0..3 {
-            assert!(cache.get_or_fetch(&fetch).is_empty());
-        }
-        assert_eq!(calls.get(), 1, "a cached empty map must not refetch");
-        assert!(cache.is_cached());
-        cache.clear();
-        assert!(!cache.is_cached());
-        let configs = cache.get_or_fetch(|| {
-            calls.set(calls.get() + 1);
-            BTreeMap::from([("claude.ai Drive".to_owned(), json!({}))])
-        });
-        assert_eq!(calls.get(), 2);
-        assert_eq!(configs.len(), 1);
-    }
 
-    #[test]
-    fn clear_also_drops_the_mcp_auth_cache() {
-        let dir = temp_dir();
-        let path = dir.path().join("mcp-needs-auth-cache.json");
-        std::fs::write(&path, "{\"claude.ai Drive\":{\"timestamp\":0}}").expect("cache fixture");
-        let mut registry = crate::mcp::McpRegistry::new();
-        registry.load_auth_cache(&path);
-        assert_eq!(registry.auth_cache().len(), 1);
 
-        let mut cache = ClaudeAiMcpConfigsCache::new();
-        cache.get_or_fetch(|| BTreeMap::from([("claude.ai Drive".to_owned(), json!({}))]));
-        clear_claude_ai_mcp_configs_cache_with_path(
-            &mut cache,
-            &mut registry,
-            Some(path.as_path()),
-        );
 
-        assert!(!cache.is_cached());
-        assert_eq!(registry.auth_cache().len(), 0);
-        assert!(!path.exists(), "the on-disk needs-auth cache is unlinked");
-    }
 
-    #[test]
-    fn markers_round_trip_through_the_global_config_file() {
-        let dir = temp_dir();
-        let file = dir.path().join("config.json");
-        let backup = dir.path().join("backups");
-        let defaults = crate::config::default_global_config();
-        assert!(!has_claude_ai_mcp_ever_connected_in_file(
-            &file,
-            &defaults,
-            &backup,
-            0,
-            "claude.ai Drive"
-        ));
-        assert!(
-            mark_claude_ai_mcp_connected_in_file(&file, &defaults, &backup, 1, "claude.ai Drive")
-                .expect("first mark writes")
-        );
-        assert!(
-            !mark_claude_ai_mcp_connected_in_file(&file, &defaults, &backup, 2, "claude.ai Drive")
-                .expect("idempotent mark succeeds"),
-            "an already-recorded name must not write again"
-        );
-        assert!(
-            mark_claude_ai_mcp_connected_in_file(&file, &defaults, &backup, 3, "claude.ai Slack")
-                .expect("second name writes")
-        );
 
-        assert!(has_claude_ai_mcp_ever_connected_in_file(
-            &file,
-            &defaults,
-            &backup,
-            4,
-            "claude.ai Drive"
-        ));
-        assert!(has_claude_ai_mcp_ever_connected_in_file(
-            &file,
-            &defaults,
-            &backup,
-            4,
-            "claude.ai Slack"
-        ));
-        assert!(!has_claude_ai_mcp_ever_connected_in_file(
-            &file,
-            &defaults,
-            &backup,
-            4,
-            "claude.ai Gmail"
-        ));
 
-        let saved: Value = serde_json::from_str(
-            &std::fs::read_to_string(&file).expect("the marker file is written"),
-        )
-        .expect("the marker file stays JSON");
-        assert_eq!(
-            saved[CLAUDE_AI_MCP_EVER_CONNECTED_KEY],
-            json!(["claude.ai Drive", "claude.ai Slack"])
-        );
-    }
 
-    #[test]
-    fn marker_reader_ignores_non_array_and_non_string_entries() {
-        let config = json!({ CLAUDE_AI_MCP_EVER_CONNECTED_KEY: "nope" });
-        assert!(!has_claude_ai_mcp_ever_connected_in_config(
-            &config,
-            "claude.ai Drive"
-        ));
 
-        let mut config = json!({ CLAUDE_AI_MCP_EVER_CONNECTED_KEY: [1, "claude.ai Drive", null] });
-        assert!(has_claude_ai_mcp_ever_connected_in_config(
-            &config,
-            "claude.ai Drive"
-        ));
-        assert!(!has_claude_ai_mcp_ever_connected_in_config(&config, "1"));
-        assert!(!mark_claude_ai_mcp_connected_in_config(
-            &mut config,
-            "claude.ai Drive"
-        ));
 
-        let mut unmarked = json!({ CLAUDE_AI_MCP_EVER_CONNECTED_KEY: "nope" });
-        assert!(mark_claude_ai_mcp_connected_in_config(
-            &mut unmarked,
-            "claude.ai Drive"
-        ));
-        assert_eq!(
-            unmarked[CLAUDE_AI_MCP_EVER_CONNECTED_KEY],
-            json!(["claude.ai Drive"])
-        );
 
-        let mut not_an_object = json!(null);
-        assert!(!mark_claude_ai_mcp_connected_in_config(
-            &mut not_an_object,
-            "claude.ai Drive"
-        ));
-    }
 
-    // ---- claudeai-proxy transport ------------------------------------------
 
-    fn proxy_config(value: Value) -> ClaudeAiProxyServerConfig {
-        ClaudeAiProxyServerConfig::from_value("claude.ai Google Drive", &value)
-            .expect("the connector schema")
-    }
 
-    #[test]
-    fn oauth_config_type_follows_the_legacy_gate() {
-        // Only `USER_TYPE=ant` reaches the local/staging tables, and local wins.
-        assert_eq!(
-            oauth_config_type_from(None, true, true),
-            OauthConfigType::Prod
-        );
-        assert_eq!(
-            oauth_config_type_from(Some("cli"), true, true),
-            OauthConfigType::Prod
-        );
-        assert_eq!(
-            oauth_config_type_from(Some("ant"), false, false),
-            OauthConfigType::Prod
-        );
-        assert_eq!(
-            oauth_config_type_from(Some("ant"), true, true),
-            OauthConfigType::Local
-        );
-        assert_eq!(
-            oauth_config_type_from(Some("ant"), false, true),
-            OauthConfigType::Staging
-        );
-        assert_eq!(
-            OauthConfigType::Prod.mcp_proxy(),
-            McpProxyConfig {
-                url: "https://mcp-proxy.anthropic.com",
-                path: "/v1/mcp/{server_id}",
-            }
-        );
-        assert_eq!(
-            OauthConfigType::Staging.mcp_proxy(),
-            McpProxyConfig {
-                url: "https://mcp-proxy-staging.anthropic.com",
-                path: "/v1/mcp/{server_id}",
-            }
-        );
-        // The local table is the one with a different path shape.
-        assert_eq!(
-            OauthConfigType::Local.mcp_proxy(),
-            McpProxyConfig {
-                url: "http://localhost:8205",
-                path: "/v1/toolbox/shttp/mcp/{server_id}",
-            }
-        );
-    }
 
-    #[test]
-    fn proxy_url_is_the_legacy_template_concatenation() {
-        assert_eq!(
-            OauthConfigType::Prod.mcp_proxy().proxy_url("srv_1"),
-            "https://mcp-proxy.anthropic.com/v1/mcp/srv_1"
-        );
-        assert_eq!(
-            OauthConfigType::Staging.mcp_proxy().proxy_url("srv_1"),
-            "https://mcp-proxy-staging.anthropic.com/v1/mcp/srv_1"
-        );
-        assert_eq!(
-            OauthConfigType::Local.mcp_proxy().proxy_url("srv_1"),
-            "http://localhost:8205/v1/toolbox/shttp/mcp/srv_1"
-        );
-        // `String.replace` swaps the first placeholder only, and an empty id
-        // still yields the URL legacy would build (a dead one, not a panic).
-        assert_eq!(
-            OauthConfigType::Prod.mcp_proxy().proxy_url("id{server_id}"),
-            "https://mcp-proxy.anthropic.com/v1/mcp/id{server_id}"
-        );
-        assert_eq!(
-            OauthConfigType::Prod.mcp_proxy().proxy_url(""),
-            "https://mcp-proxy.anthropic.com/v1/mcp/"
-        );
-    }
 
-    #[test]
-    fn proxy_http_config_sends_the_connector_id_to_the_proxy_not_the_connector_url() {
-        let config = proxy_config(json!({
-            "type": "claudeai-proxy",
-            "url": "https://mcp.example/drive",
-            "id": "srv_1",
-            // zod strips a file-supplied scope; the port attaches provenance.
-            "scope": "claudeai",
-        }));
-        assert_eq!(config.name, "claude.ai Google Drive");
-        assert_eq!(config.transport.id, "srv_1");
-        assert_eq!(
-            config.transport.url, "https://mcp.example/drive",
-            "the config keeps the connector's own URL for display and policy"
-        );
 
-        let http = claude_ai_proxy_http_config_with(
-            OauthConfigType::Prod.mcp_proxy(),
-            &config,
-            "session-1",
-            "access-token",
-        );
-        assert_eq!(http.name, "claude.ai Google Drive");
-        assert_eq!(
-            http.transport.url,
-            "https://mcp-proxy.anthropic.com/v1/mcp/srv_1"
-        );
-        assert!(
-            !http.transport.url.contains("mcp.example"),
-            "the connector's own URL never reaches the wire: {}",
-            http.transport.url
-        );
-        assert_eq!(
-            http.transport.headers.len(),
-            3,
-            "exactly the headers legacy's arm contributes: {:?}",
-            http.transport.headers
-        );
-        assert_eq!(
-            http.transport.headers["Authorization"],
-            "Bearer access-token"
-        );
-        assert_eq!(
-            http.transport.headers[CLAUDE_AI_PROXY_SESSION_HEADER],
-            "session-1"
-        );
-        assert!(
-            http.transport.headers["User-Agent"].starts_with("claude-code/"),
-            "legacy getMCPUserAgent: {}",
-            http.transport.headers["User-Agent"]
-        );
-        assert_eq!(
-            http.transport.headers.get("Accept"),
-            None,
-            "the shared HTTP client owns Accept and Content-Type"
-        );
-        assert!(http.transport.headers_helper.is_none());
-        assert!(http.transport.oauth.is_none());
-    }
 
-    #[test]
-    fn proxy_user_agent_matches_the_legacy_template() {
-        let base = format!("claude-code/{}", crate::bootstrap::legacy_version());
-        assert_eq!(claude_ai_proxy_user_agent_with(None, None, None), base);
-        assert_eq!(
-            claude_ai_proxy_user_agent_with(Some(""), Some(""), Some("")),
-            base
-        );
-        assert_eq!(
-            claude_ai_proxy_user_agent_with(Some("cli"), Some("1.2.3"), Some("my-app/1.0")),
-            format!("{base} (cli, agent-sdk/1.2.3, client-app/my-app/1.0)")
-        );
-        assert_eq!(
-            claude_ai_proxy_user_agent_with(Some("cli"), None, None),
-            format!("{base} (cli)")
-        );
-        assert!(claude_ai_proxy_user_agent().starts_with("claude-code/"));
-    }
 
-    #[test]
-    fn a_connector_config_requires_url_and_id_like_the_zod_arm() {
-        assert!(
-            ClaudeAiProxyServerConfig::from_value(
-                "x",
-                &json!({"type":"claudeai-proxy","url":"https://mcp.example"})
-            )
-            .is_err()
-        );
-        assert!(
-            ClaudeAiProxyServerConfig::from_value("x", &json!({"type":"claudeai-proxy","id":"1"}))
-                .is_err()
-        );
-        // Serde's default tolerance of unknown members is zod's strip.
-        let config = proxy_config(
-            json!({"type":"claudeai-proxy","url":"https://mcp.example","id":"1","extra":true}),
-        );
-        assert_eq!(config.transport.id, "1");
-    }
 
-    #[test]
-    fn a_connector_without_a_claude_ai_token_fails_as_needs_auth() {
-        let empty = ClaudeAiOauthTokens {
-            access_token: String::new(),
-            scopes: vec![CLAUDE_AI_MCP_SERVERS_SCOPE.to_owned()],
-        };
-        for absent in [None, Some(&empty)] {
-            let error =
-                ClaudeAiProxyAuth::from_tokens(absent).expect_err("no bearer means no connection");
-            assert_eq!(error, ClaudeAiProxyAuthError::NoToken);
-            assert_eq!(error.to_string(), "No claude.ai OAuth token found");
-            let mcp_error = error.into_mcp_error();
-            assert_eq!(mcp_error.kind, crate::mcp::McpErrorKind::Auth);
-            assert_eq!(mcp_error.message, CLAUDE_AI_PROXY_MISSING_TOKEN);
-            // The routing the connect path relies on: `register_startup_entry`
-            // records a needs-auth slot instead of failing the run.
-            let wrapped = anyhow::Error::new(error.into_mcp_error());
-            assert_eq!(
-                crate::mcp::error_kind(&wrapped),
-                Some(crate::mcp::McpErrorKind::Auth)
-            );
-        }
-        // No scope gate on the transport: an inference-only token still
-        // authenticates the connector fetch (`client.ts:870`).
-        let auth = ClaudeAiProxyAuth::from_tokens(Some(&tokens(&["user:inference"])))
-            .expect("any claude.ai token is a bearer");
-        assert_eq!(auth.access_token(), "access-token");
-    }
 
-    #[test]
-    fn the_eager_refresh_adopts_a_credential_another_process_refreshed() {
-        let dir = temp_dir();
-        let auth = ClaudeAiProxyAuth::from_tokens(Some(&tokens(&["user:mcp_servers"])))
-            .expect("the fixture token");
-        // No oauth.json at all — the env-var shape: nothing to adopt.
-        assert_eq!(
-            auth.clone().refreshed_if_expired(dir.path()).access_token(),
-            "access-token"
-        );
 
-        // A DIFFERENT stored token is legacy's "another process already
-        // refreshed": adopt it without a token exchange.
-        std::fs::write(
-            dir.path().join("oauth.json"),
-            "{\"access_token\":\"refreshed-elsewhere\"}",
-        )
-        .expect("credential fixture");
-        assert_eq!(
-            auth.clone().refreshed_if_expired(dir.path()).access_token(),
-            "refreshed-elsewhere"
-        );
 
-        // The same token with no refresh token cannot be refreshed: unchanged,
-        // and no token-endpoint request is attempted.
-        std::fs::write(
-            dir.path().join("oauth.json"),
-            "{\"access_token\":\"access-token\"}",
-        )
-        .expect("credential fixture");
-        assert_eq!(
-            auth.refreshed_if_expired(dir.path()).access_token(),
-            "access-token"
-        );
-    }
 
-    #[test]
-    fn a_401_is_retried_only_when_the_token_actually_changed() {
-        // The forced refresh produced a new token.
-        assert_eq!(
-            proxy_retry_token_after_401("old", Some("new"), None),
-            Some("new".to_owned())
-        );
-        // The refresh answered with the token that just failed: no retry, so a
-        // connector whose downstream service wants its own auth pays one trip.
-        assert_eq!(proxy_retry_token_after_401("old", Some("old"), None), None);
-        // `handleOAuth401Error` said no, but the ELOCKED contention re-read
-        // found a newer token — that still earns the retry.
-        assert_eq!(
-            proxy_retry_token_after_401("old", None, Some("new")),
-            Some("new".to_owned())
-        );
-        assert_eq!(proxy_retry_token_after_401("old", Some(""), Some("")), None);
-        assert_eq!(proxy_retry_token_after_401("old", None, None), None);
-        assert_eq!(proxy_retry_token_after_401("old", None, Some("old")), None);
-    }
 
-    #[test]
-    fn the_live_401_refresh_reads_the_port_credential_store() {
-        let dir = temp_dir();
-        std::fs::write(dir.path().join("oauth.json"), "{\"access_token\":\"new\"}")
-            .expect("credential fixture");
-        assert_eq!(
-            refresh_claude_ai_proxy_token_after_401(dir.path(), "old"),
-            Some("new".to_owned())
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

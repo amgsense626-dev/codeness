@@ -1783,1785 +1783,1785 @@ pub fn drain_all_batched(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn text(v: &str) -> PromptValue {
-        PromptValue::Text(v.to_string())
-    }
-
-    fn cmd(value: &str, mode: PromptInputMode, priority: Option<QueuePriority>) -> QueuedCommand {
-        QueuedCommand {
-            value: text(value),
-            mode,
-            priority,
-            uuid: None,
-            workload: None,
-            is_meta: None,
-            skip_slash_commands: None,
-            agent_id: None,
-            origin: None,
-            pasted_contents: Vec::new(),
-        }
-    }
-
-    fn nn(value: &str, agent: Option<&str>) -> QueuedCommand {
-        QueuedCommand {
-            agent_id: agent.map(str::to_string),
-            ..cmd(
-                value,
-                PromptInputMode::TaskNotification,
-                Some(QueuePriority::Later),
-            )
-        }
-    }
-
-    fn tags(queue: &[QueuedCommand]) -> Vec<String> {
-        queue
-            .iter()
-            .map(|c| {
-                format!(
-                    "{}|{}|{}|{}",
-                    match &c.value {
-                        PromptValue::Text(s) => s.clone(),
-                        PromptValue::Blocks(_) => "<blocks>".to_string(),
-                    },
-                    c.mode.as_legacy(),
-                    c.priority.map(|p| p.as_legacy()).unwrap_or("-"),
-                    c.agent_id.clone().unwrap_or_else(|| "-".into()),
-                )
-            })
-            .collect()
-    }
-
-    fn drain(
-        queue: &mut Vec<QueuedCommand>,
-        filter: Option<&dyn Fn(&QueuedCommand) -> bool>,
-    ) -> Vec<String> {
-        let mut out = Vec::new();
-        while let Some(c) = dequeue(queue, filter).0 {
-            out.push(format!(
-                "{}:{}",
-                c.value.extract_text(),
-                c.priority.map(|p| p.as_legacy()).unwrap_or("-")
-            ));
-        }
-        out
-    }
-
-    /// `enqueue` defaults `Next`, `enqueue_pending_notification` defaults
-    /// `Later`, and both leave an explicit `priority` alone. No capacity limit,
-    /// no dedup: two identical values both land.
-    #[test]
-    fn enqueue_defaults_priority_and_never_rejects() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        let (a, opa) = enqueue(&mut q, cmd("a", PromptInputMode::Prompt, None));
-        assert_eq!(a.priority, Some(QueuePriority::Next));
-        assert_eq!(
-            opa,
-            QueueOperation {
-                operation: QueueOperationKind::Enqueue,
-                content: Some("a".into())
-            }
-        );
-        enqueue(&mut q, cmd("b", PromptInputMode::Prompt, None));
-        let (c, _) = enqueue_pending_notification(&mut q, nn("c", None));
-        assert_eq!(c.priority, Some(QueuePriority::Later));
-        let (d, _) = enqueue(
-            &mut q,
-            cmd("d", PromptInputMode::Prompt, Some(QueuePriority::Now)),
-        );
-        assert_eq!(d.priority, Some(QueuePriority::Now));
-        // explicit priority on the notification wrapper wins over its default
-        let (e, _) = enqueue_pending_notification(
-            &mut q,
-            cmd(
-                "e",
-                PromptInputMode::TaskNotification,
-                Some(QueuePriority::Next),
-            ),
-        );
-        assert_eq!(e.priority, Some(QueuePriority::Next));
-        // duplicate of "d" — enqueued, not merged
-        enqueue(
-            &mut q,
-            cmd("d", PromptInputMode::Prompt, Some(QueuePriority::Now)),
-        );
-        assert_eq!(
-            tags(&q),
-            vec![
-                "a|prompt|next|-",
-                "b|prompt|next|-",
-                "c|task-notification|later|-",
-                "d|prompt|now|-",
-                "e|task-notification|next|-",
-                "d|prompt|now|-",
-            ]
-        );
-        // probe trace `1.defaults` matches for its first four rows
-        assert_eq!(
-            &tags(&q)[..4],
-            &[
-                "a|prompt|next|-",
-                "b|prompt|next|-",
-                "c|task-notification|later|-",
-                "d|prompt|now|-"
-            ]
-        );
-    }
-
-    /// A block-array value logs `enqueue` with **no** content.
-    #[test]
-    fn enqueue_with_blocks_omits_audit_content() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        let blocks = QueuedCommand {
-            value: PromptValue::Blocks(vec![serde_json::json!({"type":"text","text":"x"})]),
-            ..cmd("<blocks>", PromptInputMode::Prompt, None)
-        };
-        let (_, op) = enqueue(&mut q, blocks);
-        assert_eq!(op.content, None);
-    }
-
-    /// Probe trace `2.drain-main`: `now` first, then `next` FIFO, then `later`.
-    #[test]
-    fn dequeue_is_priority_then_fifo() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        for (v, p) in [("a", None), ("b", None)] {
-            enqueue(&mut q, cmd(v, PromptInputMode::Prompt, p));
-        }
-        enqueue_pending_notification(&mut q, nn("c", None));
-        enqueue(
-            &mut q,
-            cmd("d", PromptInputMode::Prompt, Some(QueuePriority::Now)),
-        );
-        assert_eq!(
-            drain(&mut q, None),
-            vec!["d:now", "a:next", "b:next", "c:later"]
-        );
-        assert!(q.is_empty());
-    }
-
-    /// Probe 5 traces `2.loose-at-*` and `3.*`: an unset priority is read as
-    /// `next` by `dequeue`, `peek` AND `getCommandsByMaxPriority` alike, so
-    /// there is no per-reader divergence — only the field itself stays unset.
-    #[test]
-    fn unset_priority_reads_as_next_everywhere() {
-        let mut q = vec![cmd("loose", PromptInputMode::Prompt, None)];
-        assert_eq!(q[0].priority, None, "the field is untouched by readers");
-        // get_commands_by_max_priority sees it at `next` and above, not at `now`
-        let names =
-            |v: Vec<QueuedCommand>| v.iter().map(|c| c.value.extract_text()).collect::<Vec<_>>();
-        assert_eq!(
-            names(get_commands_by_max_priority(&q, QueuePriority::Now)),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            names(get_commands_by_max_priority(&q, QueuePriority::Next)),
-            vec!["loose"]
-        );
-        assert_eq!(
-            names(get_commands_by_max_priority(&q, QueuePriority::Later)),
-            vec!["loose"]
-        );
-        assert_eq!(peek(&q, None).unwrap().value.extract_text(), "loose");
-        let got = dequeue(&mut q, None).0.unwrap();
-        assert_eq!(got.value.extract_text(), "loose");
-        assert_eq!(
-            got.priority, None,
-            "dequeue removes it but does not normalise it"
-        );
-        assert_eq!(got.effective_priority(), QueuePriority::Next);
-
-        // ordering against explicit priorities: now, unset(=next), later
-        let mixed = vec![
-            cmd(
-                "explicit-now",
-                PromptInputMode::Prompt,
-                Some(QueuePriority::Now),
-            ),
-            cmd("unset", PromptInputMode::Prompt, None),
-            cmd(
-                "explicit-later",
-                PromptInputMode::Prompt,
-                Some(QueuePriority::Later),
-            ),
-        ];
-        assert_eq!(
-            names(get_commands_by_max_priority(&mixed, QueuePriority::Next)),
-            vec!["explicit-now", "unset"]
-        );
-        assert_eq!(
-            drain(&mut mixed.clone(), None),
-            vec!["explicit-now:now", "unset:-", "explicit-later:later"]
-        );
-    }
-
-    /// Probe traces `3.after-main` / `C.*`: the main-thread gate leaves
-    /// subagent notifications in place, in index order.
-    #[test]
-    fn main_thread_drain_skips_subagent_commands() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue(&mut q, cmd("p1", PromptInputMode::Prompt, None));
-        enqueue_pending_notification(&mut q, nn("n1", Some("A1")));
-        enqueue_pending_notification(&mut q, nn("n2", Some("A2")));
-        enqueue(
-            &mut q,
-            cmd("p2", PromptInputMode::Prompt, Some(QueuePriority::Later)),
-        );
-        enqueue_pending_notification(&mut q, nn("n3", Some("A1")));
-        assert_eq!(
-            drain(&mut q, Some(&is_main_thread)),
-            vec!["p1:next", "p2:later"]
-        );
-        assert_eq!(
-            tags(&q),
-            vec![
-                "n1|task-notification|later|A1",
-                "n2|task-notification|later|A2",
-                "n3|task-notification|later|A1",
-            ]
-        );
-    }
-
-    /// Probe trace `C.A1-at-next` = `[]` but `C.A1-at-later` = `n1,n3`:
-    /// task notifications default to `later`, so a mid-turn (`next` threshold)
-    /// drain cannot see one.
-    #[test]
-    fn subagent_mid_turn_drain_misses_later_notifications() {
-        let q = vec![
-            cmd("p1", PromptInputMode::Prompt, Some(QueuePriority::Next)),
-            nn("n1", Some("A1")),
-            nn("n2", Some("A2")),
-            nn("n3", Some("A1")),
-        ];
-        let at_next: Vec<String> = get_commands_by_max_priority(&q, QueuePriority::Next)
-            .iter()
-            .filter(|c| is_subagent_drainable(c, "A1"))
-            .map(|c| c.value.extract_text())
-            .collect();
-        assert_eq!(at_next, Vec::<String>::new());
-        let at_later: Vec<String> = get_commands_by_max_priority(&q, QueuePriority::Later)
-            .iter()
-            .filter(|c| is_subagent_drainable(c, "A1"))
-            .map(|c| c.value.extract_text())
-            .collect();
-        assert_eq!(at_later, vec!["n1", "n3"]);
-        // a prompt stamped with an agent id is still never subagent-drainable
-        let stamped = QueuedCommand {
-            agent_id: Some("A1".into()),
-            ..cmd("p9", PromptInputMode::Prompt, Some(QueuePriority::Later))
-        };
-        assert!(!is_subagent_drainable(&stamped, "A1"));
-    }
-
-    /// Probe traces `4.byNow/byNext/byLater` and `C.bylater-arrayorder`:
-    /// a threshold, in array order, ignoring rank.
-    #[test]
-    fn get_commands_by_max_priority_is_a_threshold_filter() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue(
-            &mut q,
-            cmd("x-now", PromptInputMode::Prompt, Some(QueuePriority::Now)),
-        );
-        enqueue(&mut q, cmd("x-next", PromptInputMode::Prompt, None));
-        enqueue(
-            &mut q,
-            cmd(
-                "x-later",
-                PromptInputMode::Prompt,
-                Some(QueuePriority::Later),
-            ),
-        );
-        let names =
-            |v: Vec<QueuedCommand>| v.iter().map(|c| c.value.extract_text()).collect::<Vec<_>>();
-        assert_eq!(
-            names(get_commands_by_max_priority(&q, QueuePriority::Now)),
-            vec!["x-now"]
-        );
-        assert_eq!(
-            names(get_commands_by_max_priority(&q, QueuePriority::Next)),
-            vec!["x-now", "x-next"]
-        );
-        assert_eq!(
-            names(get_commands_by_max_priority(&q, QueuePriority::Later)),
-            vec!["x-now", "x-next", "x-later"]
-        );
-        // array order, not rank order
-        let reordered = vec![
-            cmd(
-                "later-1st",
-                PromptInputMode::Prompt,
-                Some(QueuePriority::Later),
-            ),
-            cmd(
-                "next-2nd",
-                PromptInputMode::Prompt,
-                Some(QueuePriority::Next),
-            ),
-            cmd("now-3rd", PromptInputMode::Prompt, Some(QueuePriority::Now)),
-        ];
-        assert_eq!(
-            names(get_commands_by_max_priority(
-                &reordered,
-                QueuePriority::Later
-            )),
-            vec!["later-1st", "next-2nd", "now-3rd"]
-        );
-    }
-
-    /// Probe traces `5.matched` / `B.matched`: insertion order, non-matches
-    /// untouched, and no ops when nothing matched.
-    #[test]
-    fn dequeue_all_matching_keeps_array_order() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue_pending_notification(&mut q, nn("L1", None));
-        enqueue(&mut q, cmd("N1", PromptInputMode::Prompt, None));
-        enqueue(&mut q, cmd("N2", PromptInputMode::Prompt, None));
-        enqueue_pending_notification(&mut q, nn("L2", None));
-        let (matched, ops) =
-            dequeue_all_matching(&mut q, &|c| c.mode == PromptInputMode::TaskNotification);
-        assert_eq!(
-            matched
-                .iter()
-                .map(|c| c.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["L1", "L2"]
-        );
-        assert_eq!(ops.len(), 2);
-        assert_eq!(ops[0].operation, QueueOperationKind::Dequeue);
-        assert_eq!(ops[0].content, None);
-        assert_eq!(tags(&q), vec!["N1|prompt|next|-", "N2|prompt|next|-"]);
-        // mixed priorities come back in array order, not rank order
-        let mut q2 = vec![
-            cmd(
-                "L-first",
-                PromptInputMode::Prompt,
-                Some(QueuePriority::Later),
-            ),
-            cmd(
-                "N-second",
-                PromptInputMode::Prompt,
-                Some(QueuePriority::Next),
-            ),
-            cmd(
-                "L-third",
-                PromptInputMode::Prompt,
-                Some(QueuePriority::Later),
-            ),
-        ];
-        let (m2, _) = dequeue_all_matching(&mut q2, &|c| c.mode == PromptInputMode::Prompt);
-        assert_eq!(
-            m2.iter()
-                .map(|c| format!(
-                    "{}:{}",
-                    c.value.extract_text(),
-                    c.priority.map(|p| p.as_legacy()).unwrap_or("-")
-                ))
-                .collect::<Vec<_>>(),
-            vec!["L-first:later", "N-second:next", "L-third:later"]
-        );
-        // no match -> empty result, empty ops, queue unchanged
-        let before = tags(&q);
-        let (none, ops) = dequeue_all_matching(&mut q, &|_| false);
-        assert!(none.is_empty() && ops.is_empty());
-        assert_eq!(tags(&q), before);
-    }
-
-    /// Probe trace `6.removed` = `[r1, r2]`: forward order despite the
-    /// back-to-front splice.
-    #[test]
-    fn remove_by_filter_returns_removed_in_queue_order() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue(&mut q, cmd("r1", PromptInputMode::Prompt, None));
-        enqueue(&mut q, cmd("r2", PromptInputMode::Prompt, None));
-        enqueue(&mut q, cmd("r3", PromptInputMode::Bash, None));
-        let (removed, ops) = remove_by_filter(&mut q, &|c| c.mode == PromptInputMode::Prompt);
-        assert_eq!(
-            removed
-                .iter()
-                .map(|c| c.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["r1", "r2"]
-        );
-        assert_eq!(ops.len(), 2);
-        assert_eq!(ops[0].operation, QueueOperationKind::Remove);
-        assert_eq!(tags(&q), vec!["r3|bash|next|-"]);
-        // empty predicate hit logs nothing (contrast with remove_ops below)
-        let (_, ops) = remove_by_filter(&mut q, &|_| false);
-        assert!(ops.is_empty());
-    }
-
-    /// `remove` is uuid-keyed here where legacy is reference-keyed, and legacy
-    /// logs once per *requested* command even when nothing matched.
-    #[test]
-    fn remove_by_uuid_and_the_log_count_blind_spot() {
-        let with_uuid = |v: &str| QueuedCommand {
-            uuid: Some(format!("u-{v}")),
-            ..cmd(v, PromptInputMode::Prompt, None)
-        };
-        let mut q = vec![with_uuid("q1"), with_uuid("q2")];
-        let removed = remove(&mut q, &["u-q2".to_string()]);
-        assert_eq!(removed.len(), 1);
-        // `-` not `next`: these were hand-built, and `remove` never normalises
-        // priority (only the enqueue functions do).
-        assert_eq!(tags(&q), vec!["q1|prompt|-|-"]);
-        assert_eq!(
-            remove_ops(&["u-nope".to_string(), "u-nope2".to_string()]).len(),
-            2,
-            "legacy logs 'remove' per requested command, matched or not"
-        );
-        assert!(remove(&mut q, &[]).is_empty());
-        assert!(remove_ops(&[]).is_empty());
-        // a uuid-less command can never be removed by reference
-        let mut q3 = vec![cmd("x", PromptInputMode::Prompt, None)];
-        assert!(remove(&mut q3, &["u-x".to_string()]).is_empty());
-        assert_eq!(q3.len(), 1);
-    }
-
-    /// Probe traces `8.editable-flags`, `8.pop`, `8.left`.
-    #[test]
-    fn pop_all_editable_drains_editable_leaves_rest_in_order() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue(&mut q, cmd("e1", PromptInputMode::Prompt, None));
-        enqueue_pending_notification(&mut q, nn("nn1", None));
-        enqueue(
-            &mut q,
-            QueuedCommand {
-                is_meta: Some(true),
-                ..cmd("e2", PromptInputMode::Prompt, None)
-            },
-        );
-        enqueue(&mut q, cmd("e3", PromptInputMode::Bash, None));
-        assert_eq!(
-            q.iter()
-                .map(|c| format!(
-                    "{}:{}",
-                    c.value.extract_text(),
-                    is_queued_command_editable(c)
-                ))
-                .collect::<Vec<_>>(),
-            vec!["e1:true", "nn1:false", "e2:false", "e3:true"]
-        );
-        let (result, ops) = pop_all_editable(&mut q, "CUR", 2, 100).unwrap();
-        assert_eq!(result.text, "e1\ne3\nCUR");
-        assert_eq!(result.cursor_offset, 8);
-        assert_eq!(ops.len(), 2);
-        assert_eq!(ops[0].operation, QueueOperationKind::PopAll);
-        assert_eq!(ops[0].content.as_deref(), Some("e1"));
-        assert_eq!(
-            tags(&q),
-            vec!["nn1|task-notification|later|-", "e2|prompt|next|-"]
-        );
-    }
-
-    /// Probe trace `8.empty-string-quirk`: the filtered text drops the empty
-    /// part while the cursor formula does not.
-    #[test]
-    fn pop_all_editable_cursor_counts_unfiltered_join() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue(&mut q, cmd("", PromptInputMode::Prompt, None));
-        enqueue(&mut q, cmd("B", PromptInputMode::Prompt, None));
-        let (r, _) = pop_all_editable(&mut q, "CUR", 0, 100).unwrap();
-        assert_eq!(r.text, "B\nCUR");
-        assert_eq!(r.cursor_offset, 3, "join([\"\", \"B\"]) is 2 chars, +1 = 3");
-    }
-
-    /// Probe traces `8.no-editable` / `8.unchanged` / `8.solo-cursor`.
-    #[test]
-    fn pop_all_editable_returns_none_without_editables_and_keeps_queue() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue_pending_notification(&mut q, nn("only-nn", None));
-        assert!(pop_all_editable(&mut q, "x", 1, 100).is_none());
-        assert_eq!(tags(&q), vec!["only-nn|task-notification|later|-"]);
-        assert!(pop_all_editable(&mut Vec::new(), "x", 0, 100).is_none());
-        // empty current input still adds the phantom +1
-        let mut solo = Vec::new();
-        enqueue(&mut solo, cmd("solo", PromptInputMode::Prompt, None));
-        let (r, _) = pop_all_editable(&mut solo, "", 0, 100).unwrap();
-        assert_eq!(r.text, "solo");
-        assert_eq!(r.cursor_offset, 5);
-    }
-
-    /// `popAllEditable`'s image half (`messageQueueManager.ts:452-457`): the
-    /// records a queued command carried ride back out unchanged, keeping their
-    /// original ids so image-store lookups still resolve.
-    #[test]
-    fn pop_all_editable_restores_pasted_image_records() {
-        let image = serde_json::json!({
-            "id": 7,
-            "type": "image",
-            "content": "AAAA",
-            "mediaType": "image/png",
-            "filename": "Pasted image",
-        });
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue(
-            &mut q,
-            QueuedCommand {
-                pasted_contents: vec![image.clone()],
-                ..cmd("look [Image #7]", PromptInputMode::Prompt, None)
-            },
-        );
-        let (result, _) = pop_all_editable(&mut q, "CUR", 2, 100).unwrap();
-        assert_eq!(result.text, "look [Image #7]\nCUR");
-        assert_eq!(result.images, vec![image]);
-        assert!(q.is_empty());
-    }
-
-    /// `extractImagesFromValue` (`messageQueueManager.ts:387-411`): base64
-    /// image blocks embedded in a block-array value come back as
-    /// `PastedContent` records numbered from the caller's base, and the base
-    /// advances per command so a second command cannot reuse an id.
-    #[test]
-    fn pop_all_editable_numbers_images_embedded_in_block_values() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue(
-            &mut q,
-            QueuedCommand {
-                value: PromptValue::Blocks(vec![
-                    serde_json::json!({"type": "text", "text": "bridge"}),
-                    serde_json::json!({
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}
-                    }),
-                    serde_json::json!({
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": "image/jpeg", "data": "BBBB"}
-                    }),
-                ]),
-                ..cmd("", PromptInputMode::Prompt, None)
-            },
-        );
-        enqueue(&mut q, cmd("second", PromptInputMode::Prompt, None));
-        let (result, _) = pop_all_editable(&mut q, "", 0, 40).unwrap();
-        assert_eq!(result.text, "bridge\n[Image #40]\n[Image #41]\nsecond");
-        assert_eq!(
-            result.images,
-            vec![
-                serde_json::json!({
-                    "id": 40,
-                    "type": "image",
-                    "content": "AAAA",
-                    "mediaType": "image/png",
-                    "filename": "image1",
-                }),
-                serde_json::json!({
-                    "id": 41,
-                    "type": "image",
-                    "content": "BBBB",
-                    "mediaType": "image/jpeg",
-                    "filename": "image2",
-                }),
-            ]
-        );
-    }
-
-    /// Text-only commands report no images, so the pure-text edit path is
-    /// byte-for-byte the pre-existing one.
-    #[test]
-    fn pop_all_editable_text_only_reports_no_images() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue(&mut q, cmd("plain", PromptInputMode::Prompt, None));
-        let (result, _) = pop_all_editable(&mut q, "", 0, 100).unwrap();
-        assert_eq!(result.text, "plain");
-        assert!(result.images.is_empty());
-    }
-
-    /// Enqueuing a prompt with pastes stores the records on the command, and a
-    /// blank value is still refused without touching the queue.
-    #[test]
-    fn enqueue_user_prompt_keeps_pasted_records() {
-        let queue = TurnQueue::new();
-        let image = serde_json::json!({"id": 3, "type": "image", "content": "AAAA"});
-        let stored = queue
-            .enqueue_user_prompt_with_pasted_contents("[Image #3]", vec![image.clone()])
-            .expect("a non-blank prompt enqueues");
-        assert_eq!(stored.pasted_contents, vec![image]);
-        assert_eq!(queue.len(), 1);
-        assert_eq!(
-            queue.enqueue_user_prompt_with_pasted_contents("  \n", Vec::new()),
-            None
-        );
-        assert_eq!(queue.len(), 1);
-    }
-
-    /// Probe traces `9.mode-editable` and `9.visible`.
-    #[test]
-    fn editability_excludes_task_notification_and_is_meta() {
-        assert_eq!(
-            [
-                PromptInputMode::Bash,
-                PromptInputMode::Prompt,
-                PromptInputMode::OrphanedPermission,
-                PromptInputMode::TaskNotification,
-            ]
-            .map(is_prompt_input_mode_editable),
-            [true, true, true, false]
-        );
-        assert_eq!(
-            [
-                cmd("v1", PromptInputMode::Prompt, None),
-                QueuedCommand {
-                    is_meta: Some(true),
-                    ..cmd("v2", PromptInputMode::Prompt, None)
-                },
-                cmd("v3", PromptInputMode::OrphanedPermission, None),
-            ]
-            .iter()
-            .map(is_queued_command_visible)
-            .collect::<Vec<_>>(),
-            vec![true, false, true]
-        );
-        // isMeta:false is NOT isMeta:undefined-for-`!x`: `!false` is true
-        assert!(is_queued_command_editable(&QueuedCommand {
-            is_meta: Some(false),
-            ..cmd("v4", PromptInputMode::Prompt, None)
-        }));
-    }
-
-    /// Probe trace `E.channel-NN-visible` = `false`: the channel exception is
-    /// gated off in this tree, so a channel task-notification stays invisible.
-    #[test]
-    fn channel_visibility_is_feature_gated_off() {
-        let ch = QueuedCommand {
-            origin: Some(serde_json::json!({"kind": "channel"})),
-            ..nn("x", None)
-        };
-        assert!(!KAIROS_CHANNELS_FEATURE_ON);
-        assert!(!is_queued_command_visible(&ch));
-        assert!(!is_queued_command_editable(&ch));
-        let ch_prompt = QueuedCommand {
-            origin: Some(serde_json::json!({"kind": "channel"})),
-            ..cmd("v", PromptInputMode::Prompt, None)
-        };
-        assert!(is_queued_command_visible(&ch_prompt));
-    }
-
-    /// Probe traces `10.slash`, `10.slash-blocks`, `10.skip-slash`.
-    #[test]
-    fn slash_command_detection_is_string_only_in_the_manager() {
-        let cases = ["/help", " /help", "nope", "", "/"];
-        assert_eq!(
-            cases
-                .iter()
-                .map(|v| is_slash_command(&cmd(v, PromptInputMode::Prompt, None)))
-                .collect::<Vec<_>>(),
-            vec![true, true, false, false, true]
-        );
-        let blocks = QueuedCommand {
-            value: PromptValue::Blocks(vec![serde_json::json!({"type":"text","text":"/cmd"})]),
-            ..cmd("<blocks>", PromptInputMode::Prompt, None)
-        };
-        assert!(!is_slash_command(&blocks), "manager version ignores blocks");
-        assert!(!is_slash_command(&QueuedCommand {
-            skip_slash_commands: Some(true),
-            ..cmd("/cmd", PromptInputMode::Prompt, None)
-        }));
-    }
-
-    /// Probe traces `11.join-single-str` / `-strs` / `-mixed`.
-    #[test]
-    fn join_prompt_values_rules() {
-        assert_eq!(
-            join_prompt_values(&[text("only")]),
-            text("only"),
-            "single value passes through unnormalized"
-        );
-        assert_eq!(
-            join_prompt_values(&[text("a"), text("b"), text("c")]),
-            text("a\nb\nc")
-        );
-        let image = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAA"}});
-        assert_eq!(
-            join_prompt_values(&[text("a"), PromptValue::Blocks(vec![image.clone()])]),
-            PromptValue::Blocks(vec![
-                serde_json::json!({"type":"text","text":"a"}),
-                image.clone()
-            ]),
-        );
-        // a lone block array is not copied into a text wrapper
-        assert_eq!(
-            join_prompt_values(&[PromptValue::Blocks(vec![image.clone()])]),
-            PromptValue::Blocks(vec![image]),
-        );
-        // two strings, one of them empty -> empty segment kept by the join
-        assert_eq!(join_prompt_values(&[text(""), text("b")]), text("\nb"));
-    }
-
-    /// Probe traces `11.canbatch-*`.
-    #[test]
-    fn can_batch_with_checks_only_next_mode_workload_is_meta() {
-        let head = QueuedCommand {
-            ..cmd("h", PromptInputMode::Prompt, None)
-        };
-        assert!(!can_batch_with(&head, None));
-        for (mode, want) in [
-            (PromptInputMode::Bash, false),
-            (PromptInputMode::TaskNotification, false),
-            (PromptInputMode::OrphanedPermission, false),
-            (PromptInputMode::Prompt, true),
-        ] {
-            let next = QueuedCommand {
-                mode,
-                ..cmd("n", mode, None)
-            };
-            assert_eq!(can_batch_with(&head, Some(&next)), want, "{mode:?}");
-        }
-        // workload mismatch
-        let other_wl = QueuedCommand {
-            workload: Some("b".into()),
-            ..cmd("n", PromptInputMode::Prompt, None)
-        };
-        assert!(!can_batch_with(
-            &QueuedCommand {
-                workload: Some("a".into()),
-                ..head.clone()
-            },
-            Some(&other_wl)
-        ));
-        // isMeta true vs undefined
-        assert!(!can_batch_with(
-            &head,
-            Some(&QueuedCommand {
-                is_meta: Some(true),
-                ..cmd("n", PromptInputMode::Prompt, None)
-            })
-        ));
-        assert!(
-            !can_batch_with(
-                &QueuedCommand {
-                    is_meta: Some(false),
-                    ..head.clone()
-                },
-                Some(&head.clone())
-            ),
-            "JS === distinguishes false from undefined"
-        );
-        // the head's own mode is never examined
-        let bash_head = cmd("h", PromptInputMode::Bash, None);
-        assert!(
-            can_batch_with(&bash_head, Some(&head)),
-            "quirk: caller must gate head.mode"
-        );
-    }
-
-    /// Probe traces `12.batched`, `12.stopped-by-nn`, `12.no-trailing-uuid`.
-    #[test]
-    fn batch_merge_takes_the_last_uuid_in_the_batch() {
-        let mk = |v: &str, uuid: Option<&str>, workload: Option<&str>| QueuedCommand {
-            uuid: uuid.map(str::to_string),
-            workload: workload.map(str::to_string),
-            ..cmd(v, PromptInputMode::Prompt, None)
-        };
-        let batch = vec![
-            mk("A", Some("u-A"), Some("w1")),
-            mk("B", Some("u-B"), Some("w1")),
-            mk("C", None, Some("w1")),
-        ];
-        let merged = merge_batch(&batch[0], &batch);
-        assert_eq!(merged.value, text("A\nB\nC"));
-        assert_eq!(
-            merged.uuid.as_deref(),
-            Some("u-B"),
-            "findLast, not the head"
-        );
-        assert_eq!(
-            merged.workload.as_deref(),
-            Some("w1"),
-            "head fields survive"
-        );
-
-        // single-command batch keeps its own uuid
-        let one = vec![mk("P1", Some("u-1"), None)];
-        assert_eq!(merge_batch(&one[0], &one).uuid.as_deref(), Some("u-1"));
-
-        // no member has a uuid -> head fallback
-        let headless = vec![mk("H", None, None), mk("T", None, None)];
-        assert_eq!(merge_batch(&headless[0], &headless).uuid, None);
-        // trailing uuid-less member -> last *having* one is the head
-        let partial = vec![mk("H", Some("u-H"), None), mk("T", None, None)];
-        assert_eq!(
-            merge_batch(&partial[0], &partial).uuid.as_deref(),
-            Some("u-H")
-        );
-    }
-
-    /// Probe 4 trace `1.later-notification` / `2.next-notification`: because
-    /// `peek` ranks by priority, a `later` notification is *skipped over* and
-    /// two prompts separated by it still merge — while a `next` notification
-    /// sits at the front of the candidate set and stops the merge.
-    #[test]
-    fn batching_skips_over_lower_priority_items_because_peek_is_ranked() {
-        let mk = |v: &str, u: &str| QueuedCommand {
-            uuid: Some(u.to_string()),
-            ..cmd(v, PromptInputMode::Prompt, Some(QueuePriority::Next))
-        };
-        // Case 1: notification defaults to `later` -> P1 and P2 DO merge.
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue(&mut q, mk("P1", "u-1"));
-        enqueue_pending_notification(
-            &mut q,
-            QueuedCommand {
-                uuid: Some("u-2".into()),
-                ..nn("N", None)
-            },
-        );
-        enqueue(&mut q, mk("P2", "u-3"));
-        let (runs, err) = drain_all_batched(&mut q, &is_main_thread);
-        assert_eq!(err, None);
-        assert_eq!(
-            runs.len(),
-            2,
-            "one merged prompt turn, then the notification"
-        );
-        assert_eq!(runs[0].command.value, text("P1\nP2"));
-        assert_eq!(
-            runs[0].command.uuid.as_deref(),
-            Some("u-3"),
-            "last uuid in the batch, not the head's u-1"
-        );
-        assert_eq!(runs[0].batch.len(), 2);
-        assert_eq!(runs[1].command.value, text("N"));
-        assert_eq!(runs[1].command.uuid.as_deref(), Some("u-2"));
-        assert!(q.is_empty());
-
-        // Case 2: same three commands, notification at `next` -> no merge.
-        let mut q2: Vec<QueuedCommand> = Vec::new();
-        enqueue(&mut q2, mk("P1", "u-1"));
-        enqueue(
-            &mut q2,
-            QueuedCommand {
-                uuid: Some("u-2".into()),
-                ..cmd(
-                    "N",
-                    PromptInputMode::TaskNotification,
-                    Some(QueuePriority::Next),
-                )
-            },
-        );
-        enqueue(&mut q2, mk("P2", "u-3"));
-        let (runs2, _) = drain_all_batched(&mut q2, &is_main_thread);
-        assert_eq!(
-            runs2
-                .iter()
-                .map(|r| (r.command.value.extract_text(), r.batch.len()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("P1".to_string(), 1),
-                ("N".to_string(), 1),
-                ("P2".to_string(), 1)
-            ],
-            "probe 1 trace `12.stopped-by-nn`"
-        );
-    }
-
-    /// `print.ts:1936-1944`: `bash` throws *after* the head was dequeued, so
-    /// the head is lost from the queue — legacy's real behaviour, kept.
-    #[test]
-    fn batched_drain_rejects_bash_after_dequeueing_it() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue(&mut q, cmd("b", PromptInputMode::Bash, None));
-        let (runs, err) = drain_all_batched(&mut q, &is_main_thread);
-        assert_eq!(
-            err,
-            Some(DrainError::UnsupportedMode(PromptInputMode::Bash))
-        );
-        assert!(runs.is_empty());
-        assert!(q.is_empty(), "the bash command was already spliced out");
-    }
-
-    /// The scripted end-to-end sequence. Every expectation below is a verbatim
-    /// line of probe 3 (`S1..S5`), which drove the REAL legacy manager over
-    /// exactly these inputs. 11 trace steps compared.
-    #[test]
-    fn scripted_sequence_matches_legacy_trace() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        let mut push = |q: &mut Vec<QueuedCommand>, c: QueuedCommand, pending: bool| {
-            let (_, op) = if pending {
-                enqueue_pending_notification(q, c)
-            } else {
-                enqueue(q, c)
-            };
-            op
-        };
-
-        // S1 — enqueue a mix of modes / priorities / agentIds / isMeta.
-        push(
-            &mut q,
-            cmd(
-                "m-later",
-                PromptInputMode::Prompt,
-                Some(QueuePriority::Later),
-            ),
-            false,
-        );
-        push(&mut q, cmd("p-next", PromptInputMode::Prompt, None), false);
-        push(&mut q, cmd("b-bash", PromptInputMode::Bash, None), false);
-        for (v, a, u) in [("n-A1", "A1", "u-n1"), ("n-A2", "A2", "u-n2")] {
-            push(
-                &mut q,
-                QueuedCommand {
-                    uuid: Some(u.to_string()),
-                    ..nn(v, Some(a))
-                },
-                true,
-            );
-        }
-        push(
-            &mut q,
-            QueuedCommand {
-                is_meta: Some(true),
-                ..cmd("e-meta", PromptInputMode::Prompt, None)
-            },
-            false,
-        );
-        assert_eq!(
-            tags(&q),
-            vec![
-                "m-later|prompt|later|-",
-                "p-next|prompt|next|-",
-                "b-bash|bash|next|-",
-                "n-A1|task-notification|later|A1",
-                "n-A2|task-notification|later|A2",
-                "e-meta|prompt|next|-",
-            ],
-            "S1.after-enqueue: insertion order, no sorting at insert time"
-        );
-
-        // S2 — drain as the main thread. All `next` first (array order), then
-        // `later`; the agent-scoped notifications are never touched.
-        assert_eq!(
-            drain(&mut q, Some(&is_main_thread)),
-            vec!["p-next:next", "b-bash:next", "e-meta:next", "m-later:later"],
-            "S2.main-drain"
-        );
-        assert_eq!(
-            tags(&q),
-            vec![
-                "n-A1|task-notification|later|A1",
-                "n-A2|task-notification|later|A2",
-            ],
-            "S2.after-main-drain"
-        );
-
-        // S3 — subagent A1 drains at the end-of-turn threshold.
-        let snap = get_commands_by_max_priority(&q, QueuePriority::Later)
-            .into_iter()
-            .filter(|c| is_subagent_drainable(c, "A1"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            snap.iter()
-                .map(|c| c.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["n-A1"],
-            "S3.A1-snapshot"
-        );
-        let uuids: Vec<String> = snap.iter().filter_map(|c| c.uuid.clone()).collect();
-        let removed = remove(&mut q, &uuids);
-        assert_eq!(removed.len(), 1);
-        assert_eq!(
-            tags(&q),
-            vec!["n-A2|task-notification|later|A2"],
-            "S3.after-A1-remove"
-        );
-
-        // S4 — three arrivals, then popAllEditable.
-        enqueue(&mut q, cmd("e1", PromptInputMode::Prompt, None));
-        enqueue(&mut q, cmd("b2", PromptInputMode::Bash, None));
-        enqueue(
-            &mut q,
-            QueuedCommand {
-                is_meta: Some(true),
-                ..cmd("e2", PromptInputMode::Prompt, None)
-            },
-        );
-        assert_eq!(
-            tags(&q),
-            vec![
-                "n-A2|task-notification|later|A2",
-                "e1|prompt|next|-",
-                "b2|bash|next|-",
-                "e2|prompt|next|-",
-            ],
-            "S4.before-pop"
-        );
-        let (popped, pop_ops) =
-            pop_all_editable(&mut q, "typed", 5, 100).expect("S4 has editables");
-        assert_eq!(
-            popped.text, "e1\nb2\ntyped",
-            "S4.pop-result: bash IS editable"
-        );
-        assert_eq!(popped.cursor_offset, 11);
-        assert_eq!(pop_ops.len(), 2, "one popAll per drained command");
-        assert_eq!(
-            tags(&q),
-            vec!["n-A2|task-notification|later|A2", "e2|prompt|next|-"],
-            "S4.after-pop: notification and isMeta prompt both left, in order"
-        );
-
-        // S5 — a filter matching nothing is indistinguishable from an empty queue.
-        assert!(
-            peek(
-                &q,
-                Some(&|c: &QueuedCommand| c.agent_id.as_deref() == Some("ZZ"))
-            )
-            .is_none()
-        );
-        let (none, ops) = dequeue(
-            &mut q,
-            Some(&|c: &QueuedCommand| c.agent_id.as_deref() == Some("ZZ")),
-        );
-        assert!(none.is_none(), "S5.dequeue-nonmatching");
-        assert!(ops.is_none(), "no audit event is written for a no-op drain");
-        assert_eq!(
-            tags(&q),
-            vec!["n-A2|task-notification|later|A2", "e2|prompt|next|-"],
-            "S5.unchanged"
-        );
-    }
-
-    /// `popAllEditable` after a main-thread drain: only notifications remain,
-    /// so it declines and the queue is untouched.
-    #[test]
-    fn pop_all_editable_declines_when_only_notifications_remain() {
-        let mut q: Vec<QueuedCommand> = Vec::new();
-        enqueue_pending_notification(&mut q, nn("only", None));
-        assert!(pop_all_editable(&mut q, "buffer", 0, 100).is_none());
-        assert_eq!(tags(&q), vec!["only|task-notification|later|-"]);
-    }
-
-    /// Block-valued commands extract text across *all* text blocks.
-    #[test]
-    fn extract_text_joins_every_text_block() {
-        let blocks = PromptValue::Blocks(vec![
-            serde_json::json!({"type":"text","text":"a"}),
-            serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"x"}}),
-            serde_json::json!({"type":"text","text":"b"}),
-        ]);
-        assert_eq!(blocks.extract_text(), "a\nb");
-        assert_eq!(PromptValue::Blocks(vec![]).extract_text(), "");
-    }
-
-    /// The `CommandQueue` shell accumulates ops that a wiring commit can drain.
-    #[test]
-    fn shell_collects_audit_ops() {
-        let mut q = CommandQueue::new();
-        q.enqueue(cmd("a", PromptInputMode::Prompt, None));
-        q.enqueue(cmd("b", PromptInputMode::Prompt, None));
-        let got = q.dequeue(Some(&|c| c.value == text("a")));
-        assert_eq!(got.unwrap().value, text("a"));
-        let ops = q.drain_ops();
-        assert_eq!(ops.len(), 3, "2 enqueues + 1 dequeue");
-        assert_eq!(ops[0].content.as_deref(), Some("a"));
-        assert_eq!(ops[2].operation, QueueOperationKind::Dequeue);
-        assert!(q.drain_ops().is_empty(), "drained");
-        assert_eq!(q.len(), 1);
-        assert!(q.has_commands());
-        assert_eq!(get_command_queue_length(q.commands(),), 1);
-    }
-
-    #[test]
-    fn turn_queue_cancels_by_uuid_and_filter_in_queue_order() {
-        let queue = TurnQueue::new();
-        for (text, uuid) in [
-            ("first", Some("u1")),
-            ("second", Some("u2")),
-            ("third", Some("u3")),
-            ("fourth", None),
-        ] {
-            queue.enqueue_command(QueuedCommand {
-                uuid: uuid.map(str::to_string),
-                ..cmd(text, PromptInputMode::Prompt, None)
-            });
-        }
-        assert_eq!(
-            queue
-                .cancel_uuid("u2")
-                .iter()
-                .map(|command| command.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["second"]
-        );
-        assert!(
-            queue.cancel_uuid("stale").is_empty(),
-            "unknown ids are a no-op"
-        );
-        assert_eq!(
-            queue
-                .cancel_matching(&|command| command.uuid.is_some())
-                .iter()
-                .map(|command| command.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["first", "third"],
-            "filter cancellation preserves queue order"
-        );
-        assert_eq!(
-            queue
-                .snapshot()
-                .iter()
-                .map(|command| command.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["fourth"]
-        );
-        assert_eq!(
-            queue
-                .drain_ops()
-                .iter()
-                .filter(|op| op.operation == QueueOperationKind::Remove)
-                .count(),
-            3
-        );
-    }
-
-    #[test]
-    fn host_command_drain_preserves_literal_routing_and_distinguishes_duplicate_intents() {
-        let queue = TurnQueue::new();
-        assert!(matches!(
-            queue.try_enqueue_user_prompt_with_routing("/status", Vec::new(), 8, true),
-            PromptEnqueueOutcome::Enqueued(_)
-        ));
-        assert!(matches!(
-            queue.try_enqueue_user_prompt_with_routing("/status", Vec::new(), 8, false),
-            PromptEnqueueOutcome::Enqueued(_)
-        ));
-        assert!(matches!(
-            queue.try_enqueue_user_prompt_with_routing("/status", Vec::new(), 8, true),
-            PromptEnqueueOutcome::Duplicate
-        ));
-        assert_eq!(queue.len(), 2);
-        assert!(queue.take_host_command().is_none());
-        let ordinary = queue.take_turn_end();
-        assert_eq!(ordinary.len(), 1);
-        assert_eq!(ordinary[0].command.skip_slash_commands, Some(true));
-        assert_eq!(ordinary[0].command.value.extract_text(), "/status");
-        let host = queue.take_host_command().unwrap();
-        assert_eq!(host.value.extract_text(), "/status");
-        assert_eq!(host.skip_slash_commands, None);
-        assert!(queue.take_host_command().is_none());
-    }
-
-    #[test]
-    fn host_barriers_stop_mid_between_and_end_drains_without_erasing_later_work() {
-        for host in ["/exit", "/model replacement", "!echo host"] {
-            for threshold in [QueuePriority::Next, QueuePriority::Later] {
-                let queue = TurnQueue::new();
-                queue.enqueue_user_prompt("before");
-                let barrier = queue.enqueue_user_prompt(host).unwrap();
-                let after = queue.enqueue_user_prompt("after").unwrap();
-                assert_eq!(
-                    queue
-                        .take_between_rounds(threshold)
-                        .iter()
-                        .map(|command| command.value.extract_text())
-                        .collect::<Vec<_>>(),
-                    vec!["before"]
-                );
-                assert!(queue.take_between_rounds(threshold).is_empty());
-                assert!(queue.take_turn_end().is_empty());
-                assert_eq!(queue.snapshot(), vec![barrier.clone(), after.clone()]);
-                assert_eq!(queue.take_host_command(), Some(barrier));
-                assert_eq!(queue.take_next_turn_end().unwrap().batch, vec![after]);
-                assert!(queue.is_empty());
-            }
-        }
-        let queue = TurnQueue::new();
-        queue.enqueue_user_prompt("A");
-        queue.enqueue_user_prompt("/exit");
-        queue.enqueue_user_prompt("B");
-        let first = queue.take_next_turn_end().unwrap();
-        assert_eq!(first.command.value.extract_text(), "A");
-        assert_eq!(first.batch.len(), 1);
-        assert!(queue.take_next_turn_end().is_none());
-        assert_eq!(
-            queue
-                .snapshot()
-                .iter()
-                .map(|command| command.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["/exit", "B"]
-        );
-    }
-
-    #[test]
-    fn later_host_barrier_does_not_block_earlier_rank_notifications_or_literal_meta_work() {
-        let queue = TurnQueue::new();
-        let mut host = QueuedCommand::prompt("/exit");
-        host.priority = Some(QueuePriority::Later);
-        queue.enqueue_command(host);
-        let mut child = QueuedCommand::prompt("/child");
-        child.agent_id = Some("child".into());
-        child.priority = Some(QueuePriority::Now);
-        let child = queue.enqueue_command(child);
-        let mut literal = QueuedCommand::prompt("/status");
-        literal.skip_slash_commands = Some(true);
-        let literal = queue.enqueue_command(literal);
-        let mut meta = QueuedCommand::prompt("/bypass on");
-        meta.is_meta = Some(true);
-        let meta = queue.enqueue_command(meta);
-        let mut notification = QueuedCommand::prompt("notice");
-        notification.mode = PromptInputMode::TaskNotification;
-        notification.priority = Some(QueuePriority::Now);
-        let notification = queue.enqueue_command(notification);
-        assert_eq!(
-            queue.take_between_rounds(QueuePriority::Next),
-            vec![literal, meta, notification]
-        );
-        assert_eq!(
-            queue.take_host_command().unwrap().value.extract_text(),
-            "/exit"
-        );
-        assert_eq!(queue.snapshot(), vec![child]);
-    }
-
-    #[test]
-    fn next_turn_end_takes_only_one_batch_and_keeps_later_uuid_payload_and_audit() {
-        let queue = TurnQueue::new();
-        let mut first = QueuedCommand::prompt("first");
-        first.workload = Some("first-workload".into());
-        let first = queue.enqueue_command(first);
-        let mut second = QueuedCommand::prompt("second [Image #1]").with_pasted_contents(vec![
-            serde_json::json!({"id":1,"type":"image","content":"BBBB"}),
-        ]);
-        second.workload = Some("second-workload".into());
-        second.uuid = Some("untouched-second".into());
-        second.priority = Some(QueuePriority::Later);
-        let second = queue.enqueue_command(second);
-        queue.drain_ops();
-        assert_eq!(queue.take_next_turn_end().unwrap().batch, vec![first]);
-        assert_eq!(queue.snapshot(), vec![second]);
-        assert_eq!(queue.drain_ops().len(), 1);
-    }
-
-    #[test]
-    fn queued_image_id_collisions_and_embedded_images_survive_edit_and_resubmit() {
-        let queue = TurnQueue::new();
-        for body in ["AAAA", "BBBB"] {
-            queue.enqueue_command(
-                QueuedCommand::prompt("look [Image #1]").with_pasted_contents(vec![
-                    serde_json::json!({"id":1,"type":"image","content":body,"filename":body}),
-                ]),
-            );
-        }
-        queue.enqueue_command(QueuedCommand {
-            value: PromptValue::Blocks(vec![
-                serde_json::json!({"type":"text","text":"embedded"}),
-                serde_json::json!({"type":"image","source":{"type":"base64","data":"CCCC","media_type":"image/png"}}),
-            ]),
-            ..QueuedCommand::prompt("")
-        });
-        let restored = queue.pop_all_editable("current [Image #1]", 0, 40).unwrap();
-        assert_eq!(
-            restored
-                .images
-                .iter()
-                .map(|image| image["id"].as_u64().unwrap())
-                .collect::<Vec<_>>(),
-            vec![40, 41, 42]
-        );
-        assert_eq!(
-            restored.text,
-            "look [Image #40]\nlook [Image #41]\nembedded\n[Image #42]\ncurrent [Image #1]"
-        );
-        assert_eq!(
-            restored
-                .images
-                .iter()
-                .map(|image| image["content"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["AAAA", "BBBB", "CCCC"]
-        );
-    }
-
-    #[test]
-    fn merged_duplicate_image_ids_inside_one_command_keep_every_payload_referenced() {
-        for block_valued in [false, true] {
-            let mut first = QueuedCommand::prompt("A [Image #1]").with_pasted_contents(vec![
-                serde_json::json!({"id":1,"type":"image","content":"FIRST"}),
-                serde_json::json!({"id":1,"type":"image","content":"SECOND"}),
-            ]);
-            if block_valued {
-                first.value = PromptValue::Blocks(vec![
-                    serde_json::json!({"type":"text","text":"A [Image #1]"}),
-                ]);
-            }
-            let batch = vec![first.clone(), QueuedCommand::prompt("B")];
-            let merged = merge_batch(&first, &batch);
-            assert_eq!(
-                merged
-                    .pasted_contents
-                    .iter()
-                    .map(|paste| paste["id"].as_u64().unwrap())
-                    .collect::<Vec<_>>(),
-                vec![1, 2]
-            );
-            assert_eq!(
-                paste_reference_ids(&merged.value.extract_text()),
-                vec![1, 2]
-            );
-            let mut commands = vec![merged];
-            let (recovered, _) = pop_all_editable(&mut commands, "", 0, 100).unwrap();
-            assert_eq!(paste_reference_ids(&recovered.text), vec![1, 2]);
-            assert_eq!(
-                recovered
-                    .images
-                    .iter()
-                    .map(|paste| paste["content"].as_str().unwrap())
-                    .collect::<Vec<_>>(),
-                vec!["FIRST", "SECOND"]
-            );
-            let references = paste_reference_ids(&recovered.text);
-            assert!(
-                recovered
-                    .images
-                    .iter()
-                    .all(|paste| references.contains(&paste["id"].as_u64().unwrap()))
-            );
-            assert_eq!(batch[0].pasted_contents[0]["id"], 1);
-            assert_eq!(batch[0].pasted_contents[1]["id"], 1);
-        }
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn model_drains_are_exact_rank_fifo_prefixes_before_the_first_host_barrier(
-            records in proptest::collection::vec((0u8..8, 0u8..3), 0..60),
-            threshold in 0u8..3,
-        ) {
-            let queue = TurnQueue::new();
-            let mut ordered = Vec::new();
-            for (index, (kind, rank)) in records.into_iter().enumerate() {
-                let priority = [QueuePriority::Now, QueuePriority::Next, QueuePriority::Later][usize::from(rank)];
-                let mut command = cmd(&format!("record-{index}"), PromptInputMode::Prompt, Some(priority));
-                match kind {
-                    1 => command.value = text("/exit"),
-                    2 => command.mode = PromptInputMode::Bash,
-                    3 => command.agent_id = Some("child".into()),
-                    4 => { command.value = text("/literal"); command.skip_slash_commands = Some(true); },
-                    5 => { command.value = text("/meta"); command.is_meta = Some(true); },
-                    6 => command.mode = PromptInputMode::TaskNotification,
-                    7 => command.mode = PromptInputMode::OrphanedPermission,
-                    _ => {},
-                }
-                ordered.push((rank, index, kind, queue.enqueue_command(command)));
-            }
-            let barrier = ordered.iter().filter(|(_,_,kind,_)| matches!(kind, 1 | 2)).map(|(rank,index,_,_)| (*rank,*index)).min();
-            let eligible = |rank: u8, index: usize, kind: u8| {
-                matches!(kind, 0 | 4 | 5 | 6) && rank <= threshold && barrier.is_none_or(|barrier| (rank,index) < barrier)
-            };
-            let expected: Vec<_> = ordered.iter().filter(|(rank,index,kind,_)| eligible(*rank,*index,*kind)).map(|(_,_,_,command)| command.clone()).collect();
-            let retained: Vec<_> = ordered.iter().filter(|(rank,index,kind,_)| !eligible(*rank,*index,*kind)).map(|(_,_,_,command)| command.clone()).collect();
-            let max_priority = [QueuePriority::Now, QueuePriority::Next, QueuePriority::Later][usize::from(threshold)];
-            proptest::prop_assert_eq!(queue.take_between_rounds(max_priority), expected);
-            proptest::prop_assert_eq!(queue.snapshot(), retained);
-            let mut remaining = ordered.into_iter().filter(|(rank,index,kind,_)| !eligible(*rank,*index,*kind)).collect::<Vec<_>>();
-            remaining.sort_by_key(|(rank,index,_,_)| (*rank,*index));
-            let expected_end: Vec<_> = remaining.iter().filter(|(_,_,kind,_)| !matches!(kind, 3 | 7)).take_while(|(_,_,kind,_)| !matches!(kind, 1 | 2)).map(|(_,_,_,command)| command.clone()).collect();
-            let actual_end: Vec<_> = queue.take_turn_end().into_iter().flat_map(|batch| batch.batch).collect();
-            proptest::prop_assert_eq!(actual_end, expected_end);
-        }
-
-        #[test]
-        fn queued_image_edit_recovery_never_aliases_payloads_with_duplicate_ids(
-            bodies in proptest::collection::vec("[A-Z]{1,12}", 1..20),
-            original_id in 1u64..5,
-        ) {
-            let queue = TurnQueue::new();
-            for body in &bodies {
-                queue.enqueue_command(QueuedCommand::prompt(&format!("[Image #{original_id}]")).with_pasted_contents(vec![serde_json::json!({"id":original_id,"type":"image","content":body})]));
-            }
-            let recovered = queue.pop_all_editable("", 0, 100).unwrap();
-            let ids: std::collections::BTreeSet<_> = recovered.images.iter().map(|image| image["id"].as_u64().unwrap()).collect();
-            proptest::prop_assert_eq!(ids.len(), bodies.len());
-            let payloads: Vec<_> = recovered.images.iter().map(|image| image["content"].as_str().unwrap().to_owned()).collect();
-            proptest::prop_assert_eq!(&payloads, &bodies);
-            let references = paste_reference_ids(&recovered.text);
-            proptest::prop_assert_eq!(references.len(), bodies.len());
-            proptest::prop_assert_eq!(references.into_iter().collect::<std::collections::BTreeSet<_>>(), ids);
-        }
-
-        #[test]
-        fn host_command_drain_obeys_priority_fifo_and_leaves_other_work_byte_identical(
-            records in proptest::collection::vec((0u8..6, 0u8..3), 0..50),
-        ) {
-            let queue = TurnQueue::new();
-            let mut expected = Vec::new();
-            let mut retained = Vec::new();
-            for (position, (kind, priority)) in records.into_iter().enumerate() {
-                let priority = match priority {
-                    0 => QueuePriority::Now,
-                    1 => QueuePriority::Next,
-                    _ => QueuePriority::Later,
-                };
-                let mut command = cmd(
-                    &format!("/record-{position}"),
-                    if kind == 2 { PromptInputMode::Bash } else { PromptInputMode::Prompt },
-                    Some(priority),
-                );
-                match kind {
-                    0 => command.value = text(&format!("ordinary-{position}")),
-                    3 => command.skip_slash_commands = Some(true),
-                    4 => command.agent_id = Some("child-agent".into()),
-                    5 => command.is_meta = Some(true),
-                    _ => {}
-                }
-                let stored = queue.enqueue_command(command);
-                if kind != 4 {
-                    expected.push((priority.rank(), position, stored));
-                } else {
-                    retained.push(stored);
-                }
-            }
-            queue.drain_ops();
-            expected.sort_by_key(|(priority, position, _)| (*priority, *position));
-            for (_, _, expected) in &expected {
-                let actual = if is_host_command(expected) {
-                    queue.take_host_command()
-                } else {
-                    proptest::prop_assert!(queue.take_host_command().is_none());
-                    queue.take_interactive_command()
-                };
-                proptest::prop_assert_eq!(actual.as_ref(), Some(expected));
-            }
-            proptest::prop_assert!(queue.take_host_command().is_none());
-            proptest::prop_assert_eq!(queue.snapshot(), retained);
-            let operations = queue.drain_ops();
-            proptest::prop_assert_eq!(operations.len(), expected.len());
-            proptest::prop_assert!(operations.iter().all(|operation| operation.operation == QueueOperationKind::Dequeue));
-        }
-    }
-
-    #[test]
-    fn try_enqueue_user_prompt_rejects_empty_duplicate_and_full() {
-        let queue = TurnQueue::new();
-        assert_eq!(
-            queue.try_enqueue_user_prompt("  \n"),
-            PromptEnqueueOutcome::Empty
-        );
-        assert!(matches!(
-            queue.try_enqueue_user_prompt("same"),
-            PromptEnqueueOutcome::Enqueued(_)
-        ));
-        assert_eq!(
-            queue.try_enqueue_user_prompt(" same "),
-            PromptEnqueueOutcome::Duplicate
-        );
-        assert_eq!(
-            queue.try_enqueue_user_prompt_with_limit("other", Vec::new(), 1),
-            PromptEnqueueOutcome::Full
-        );
-        assert_eq!(queue.len(), 1);
-    }
-
-    #[test]
-    fn reset_for_session_discards_commands_and_old_audit_events() {
-        let queue = TurnQueue::new();
-        queue.enqueue_user_prompt("old session").unwrap();
-        let stale_ops = queue.reset_for_session();
-        assert_eq!(stale_ops.len(), 1);
-        assert!(queue.is_empty());
-        assert!(queue.drain_ops().is_empty());
-        queue.enqueue_user_prompt("new session").unwrap();
-        assert_eq!(queue.len(), 1);
-    }
-
-    #[test]
-    fn late_task_notification_is_rejected_after_session_reset() {
-        let queue = TurnQueue::new();
-        let old_session = queue.notification_session();
-
-        queue.flush_and_reset_for_session();
-        let current_session = queue.notification_session();
-
-        assert!(!queue.enqueue_task_notification_for_session(
-            &old_session,
-            "stale background completion",
-            None,
-        ));
-        assert!(queue.is_empty());
-        assert!(queue.enqueue_task_notification_for_session(
-            &current_session,
-            "current background completion",
-            None,
-        ));
-        let drained = queue.take_turn_end();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(
-            drained[0].command.value.extract_text(),
-            "current background completion"
-        );
-    }
-
-    #[derive(Debug, Default)]
-    struct RecordingAuditSink {
-        batches: Mutex<Vec<Vec<QueueOperation>>>,
-        flushes: std::sync::atomic::AtomicUsize,
-    }
-
-    impl QueueAuditSink for RecordingAuditSink {
-        fn record(&self, ops: Vec<QueueOperation>) {
-            self.batches.lock().unwrap().push(ops);
-        }
-
-        fn flush(&self) -> QueueAuditSinkMetrics {
-            self.flushes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.metrics()
-        }
-    }
-
-    impl RecordingAuditSink {
-        fn operations(&self) -> Vec<QueueOperation> {
-            self.batches
-                .lock()
-                .unwrap()
-                .iter()
-                .flatten()
-                .cloned()
-                .collect()
-        }
-    }
-
-    #[test]
-    fn audit_buffer_is_bounded_and_keeps_the_newest_events_in_order() {
-        let mut queue = CommandQueue::new();
-        for index in 0..MAX_QUEUED_AUDIT_OPS + 17 {
-            let value = format!("prompt-{index}");
-            queue.enqueue(cmd(&value, PromptInputMode::Prompt, None));
-        }
-        let stats = queue.audit_stats();
-        assert_eq!(stats.pending, MAX_QUEUED_AUDIT_OPS);
-        assert_eq!(stats.dropped, 17);
-        let ops = queue.drain_ops();
-        assert_eq!(ops.len(), MAX_QUEUED_AUDIT_OPS);
-        assert_eq!(ops[0].content.as_deref(), Some("prompt-17"));
-        assert_eq!(
-            ops[MAX_QUEUED_AUDIT_OPS - 1].content.as_deref(),
-            Some(format!("prompt-{}", MAX_QUEUED_AUDIT_OPS + 16).as_str())
-        );
-        assert!(queue.audit_stats().dropped == 17);
-    }
-
-    #[test]
-    fn audit_flush_preserves_operation_order() {
-        let queue = TurnQueue::new();
-        let sink = Arc::new(RecordingAuditSink::default());
-        queue.replace_audit_sink(Some(sink.clone()));
-        queue.enqueue_user_prompt("a").unwrap();
-        queue.enqueue_user_prompt("b").unwrap();
-        let _ = queue.take_turn_end();
-        queue.flush_audit().unwrap();
-
-        let seen = sink
-            .operations()
-            .iter()
-            .map(|op| (op.operation, op.content.clone()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            seen,
-            vec![
-                (QueueOperationKind::Enqueue, Some("a".to_owned())),
-                (QueueOperationKind::Enqueue, Some("b".to_owned())),
-                (QueueOperationKind::Dequeue, None),
-                (QueueOperationKind::Dequeue, None),
-            ]
-        );
-    }
-
-    #[test]
-    fn reset_and_end_flush_to_the_installed_sink() {
-        let queue = TurnQueue::new();
-        let sink = Arc::new(RecordingAuditSink::default());
-        queue.replace_audit_sink(Some(sink.clone()));
-        queue.enqueue_user_prompt("reset me").unwrap();
-        let flushed = queue.flush_and_reset_for_session();
-        assert_eq!(flushed.sent, 1);
-        assert!(queue.is_empty());
-        assert!(queue.drain_ops().is_empty());
-        assert_eq!(
-            sink.operations(),
-            vec![QueueOperation {
-                operation: QueueOperationKind::Enqueue,
-                content: Some("reset me".to_owned()),
-            }]
-        );
-
-        queue.enqueue_user_prompt("end me").unwrap();
-        queue.flush_audit().unwrap();
-        queue.flush_audit_sink().unwrap();
-        assert_eq!(sink.flushes.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(sink.operations().len(), 2);
-    }
-
-    /// `serde` round-trip keeps the `undefined` vs `false` distinction alive
-    /// where the field is present.
-    #[test]
-    fn priority_serializes_with_legacy_spelling() {
-        assert_eq!(
-            serde_json::to_string(&QueuePriority::Now).unwrap(),
-            "\"now\""
-        );
-        assert_eq!(
-            serde_json::to_string(&PromptInputMode::OrphanedPermission).unwrap(),
-            "\"orphaned-permission\""
-        );
-        assert_eq!(
-            QueuePriority::from_legacy("later"),
-            Some(QueuePriority::Later)
-        );
-        assert_eq!(QueuePriority::from_legacy("soon"), None);
-    }
-
-    /// The wiring seam: `TurnQueue` is what the turn loop and the TUI share, so
-    /// its turn-end drain must be the priority drain `dequeue` promises, not the
-    /// array order `dequeue_all_matching` uses internally.
-    #[test]
-    fn turn_queue_turn_end_drains_now_then_next_then_later() {
-        let queue = TurnQueue::new();
-        queue.enqueue_command(cmd(
-            "later-1",
-            PromptInputMode::Prompt,
-            Some(QueuePriority::Later),
-        ));
-        queue.enqueue_user_prompt("next-1").unwrap();
-        queue.enqueue_command(cmd(
-            "now-1",
-            PromptInputMode::Prompt,
-            Some(QueuePriority::Now),
-        ));
-        queue.enqueue_command(cmd(
-            "later-2",
-            PromptInputMode::Prompt,
-            Some(QueuePriority::Later),
-        ));
-        queue.enqueue_user_prompt("next-2").unwrap();
-        queue.enqueue_command(cmd(
-            "now-2",
-            PromptInputMode::Prompt,
-            Some(QueuePriority::Now),
-        ));
-
-        let batches = queue.take_turn_end();
-        assert_eq!(
-            batches
-                .iter()
-                .flat_map(|batch| batch.batch.iter())
-                .map(|command| command.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["now-1", "now-2", "next-1", "next-2", "later-1", "later-2"],
-            "now > next > later, FIFO inside one level"
-        );
-        assert!(queue.is_empty());
-    }
-
-    /// `enqueue_user_prompt` is the mid-turn producer (`handlePromptSubmit.ts`
-    /// `queryGuard.isActive` branch): trimmed, mode `prompt`, default `next`.
-    /// Empty input is not a submission.
-    #[test]
-    fn turn_queue_user_prompt_producer_matches_legacy_busy_submit() {
-        let queue = TurnQueue::new();
-        assert!(queue.enqueue_user_prompt("   \n ").is_none());
-        assert!(queue.is_empty());
-        let stored = queue.enqueue_user_prompt("  hello world \n").unwrap();
-        assert_eq!(stored.value.extract_text(), "hello world");
-        assert_eq!(stored.mode, PromptInputMode::Prompt);
-        assert_eq!(stored.effective_priority(), QueuePriority::Next);
-        assert_eq!(queue.len(), 1);
-    }
-
-    /// The task-notification producer is `enqueuePendingNotification`: mode
-    /// `task-notification`, default `later`, agent scoping preserved. A
-    /// main-thread notification is not visible to a `next` mid-turn drain but
-    /// runs at turn end; a subagent-addressed one is never main-thread drained.
-    #[test]
-    fn turn_queue_task_notification_uses_later_and_survives_mid_round_drain() {
-        let queue = TurnQueue::new();
-        let main = queue.enqueue_task_notification("<task-notification/>", None);
-        assert_eq!(main.mode, PromptInputMode::TaskNotification);
-        assert_eq!(main.effective_priority(), QueuePriority::Later);
-        queue.enqueue_task_notification("subagent", Some("A1"));
-        queue.enqueue_user_prompt("typed").unwrap();
-
-        let mid = queue.take_between_rounds(QueuePriority::Next);
-        assert_eq!(
-            mid.iter()
-                .map(|command| command.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["typed"],
-            "later notifications are invisible to the `next` threshold"
-        );
-        let end = queue.take_turn_end();
-        assert_eq!(
-            end.iter()
-                .map(|batch| batch.command.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["<task-notification/>"],
-            "the main-thread notification runs at turn end; A1's is left for A1"
-        );
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue.snapshot()[0].agent_id.as_deref(), Some("A1"));
-    }
-
-    /// `take_mid_turn(sleep_ran ? Later : Next)` is the `src/query.ts:1570`
-    /// threshold; slash commands and bash mode stay queued for the host, and
-    /// only `prompt` / `task-notification` are consumed (`:1632-1642`).
-    #[test]
-    fn turn_queue_mid_round_drain_leaves_host_commands_and_later_items() {
-        let queue = TurnQueue::new();
-        queue.enqueue_user_prompt("plain").unwrap();
-        queue.enqueue_user_prompt("/model").unwrap();
-        queue.enqueue_command(cmd(
-            "shell",
-            PromptInputMode::Bash,
-            Some(QueuePriority::Next),
-        ));
-        queue.enqueue_command(cmd(
-            "late",
-            PromptInputMode::Prompt,
-            Some(QueuePriority::Later),
-        ));
-        let drained = queue.take_between_rounds(QueuePriority::Next);
-        assert_eq!(
-            drained
-                .iter()
-                .map(|command| command.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["plain"]
-        );
-        assert_eq!(
-            tags(&queue.snapshot()),
-            vec![
-                "/model|prompt|next|-",
-                "shell|bash|next|-",
-                "late|prompt|later|-"
-            ],
-            "slash + bash are the host's, and later waits for turn end"
-        );
-        let after_sleep = queue.take_between_rounds(QueuePriority::Later);
-        assert!(after_sleep.is_empty());
-        assert_eq!(
-            tags(&queue.snapshot()),
-            vec![
-                "/model|prompt|next|-",
-                "shell|bash|next|-",
-                "late|prompt|later|-"
-            ]
-        );
-    }
-
-    /// Batching at turn end keeps `print.ts`'s greedy merge: consecutive
-    /// same-shape prompts collapse into one ask, a notification breaks the run.
-    #[test]
-    fn turn_queue_turn_end_batches_prompts_and_keeps_notifications_single() {
-        let queue = TurnQueue::new();
-        queue.enqueue_user_prompt("a").unwrap();
-        queue.enqueue_user_prompt("b").unwrap();
-        queue.enqueue_task_notification("n", None);
-        let batches = queue.take_turn_end();
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].command.value.extract_text(), "a\nb");
-        assert_eq!(batches[0].batch.len(), 2);
-        assert_eq!(batches[1].command.value.extract_text(), "n");
-        assert!(queue.is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -818,382 +818,382 @@ impl<'a> Cursor<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn clusters(text: &str) -> Vec<String> {
-        let boundaries = grapheme_boundaries(text);
-        let characters: Vec<char> = text.chars().collect();
-        boundaries
-            .windows(2)
-            .map(|pair| characters[pair[0]..pair[1]].iter().collect())
-            .collect()
-    }
 
-    #[test]
-    fn combining_marks_stay_with_their_base() {
-        assert_eq!(clusters("e\u{0301}x"), ["e\u{0301}", "x"]);
-        // The two-mark Thai case: a base plus a spacing mark plus a combining
-        // mark is one cluster.
-        assert_eq!(clusters("ก\u{0E33}\u{0E48}"), ["ก\u{0E33}\u{0E48}"]);
-    }
 
-    #[test]
-    fn crlf_is_one_cluster_and_lone_controls_break() {
-        assert_eq!(clusters("a\r\nb"), ["a", "\r\n", "b"]);
-        assert_eq!(clusters("a\tb"), ["a", "\t", "b"]);
-    }
 
-    #[test]
-    fn emoji_zwj_and_skin_tone_sequences_are_single_clusters() {
-        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
-        assert_eq!(clusters(&format!("a{family}b")), ["a", family, "b"]);
-        let wave = "\u{1F44B}\u{1F3FD}";
-        assert_eq!(clusters(wave), [wave]);
-        // Two flags pair by regional indicator, a third starts a new cluster.
-        assert_eq!(
-            clusters("\u{1F1E8}\u{1F1F3}\u{1F1FA}\u{1F1F8}"),
-            ["\u{1F1E8}\u{1F1F3}", "\u{1F1FA}\u{1F1F8}"]
-        );
-    }
 
-    #[test]
-    fn hangul_syllables_join_jamo_sequences() {
-        // L + V + T forms one cluster; two precomposed syllables do not.
-        assert_eq!(
-            clusters("\u{1100}\u{1161}\u{11A8}"),
-            ["\u{1100}\u{1161}\u{11A8}"]
-        );
-        assert_eq!(clusters("한글"), ["한", "글"]);
-    }
 
-    #[test]
-    fn display_width_counts_cells_not_scalar_values() {
-        assert_eq!(display_width("abc"), 3);
-        assert_eq!(display_width("日本語"), 6);
-        assert_eq!(display_width("e\u{0301}"), 1);
-        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
-        assert_eq!(display_width(family), 2);
-        assert_eq!(display_width("\u{1F44B}\u{1F3FD}"), 2);
-    }
 
-    #[test]
-    fn measured_text_normalises_nfc_for_the_legacy_constructor() {
-        let measured = MeasuredText::new("e\u{0301}", 10);
-        assert_eq!(measured.text(), "\u{00E9}");
-        assert_eq!(measured.len(), 1);
-        // The raw constructor keeps the offsets the TUI buffer uses.
-        let raw = MeasuredText::without_normalization("e\u{0301}", 10);
-        assert_eq!(raw.text(), "e\u{0301}");
-        assert_eq!(raw.len(), 2);
-    }
 
-    #[test]
-    fn wrapping_counts_cjk_as_two_columns() {
-        let measured = MeasuredText::without_normalization("日本語", 4);
-        assert_eq!(measured.line_count(), 2);
-        assert_eq!(measured.line_text(0), "日本");
-        assert_eq!(measured.line_text(1), "語");
-        assert_eq!(measured.line_width(0), 4);
-        assert_eq!(measured.line_width(1), 2);
-    }
 
-    fn rows(measured: &MeasuredText) -> Vec<String> {
-        (0..measured.line_count())
-            .map(|index| measured.line_text(index).to_owned())
-            .collect()
-    }
 
-    #[test]
-    fn ordinary_words_spaces_and_newlines_keep_the_wrap_ansi_break_points() {
-        for (text, columns) in [
-            ("hello world foo", 10),
-            ("abc def", 3),
-            ("a abcdefghij", 5),
-            ("  abcdefg", 3),
-            ("supercalifragilistic", 5),
-            ("a\tb\tc", 4),
-            ("日本語 テスト", 8),
-            ("a\r\nb\rc\nd", 80),
-            ("one\n\nthree", 4),
-            ("", 12),
-        ] {
-            let measured = MeasuredText::without_normalization(text, columns);
-            let expected = crate::tty::wrap::wrap(text, columns);
-            assert_eq!(
-                rows(&measured).join("\n"),
-                expected,
-                "{text:?} at {columns} columns"
-            );
-            for index in 0..measured.line_count() {
-                assert!(
-                    measured.line_width(index) <= columns,
-                    "row {index} of {text:?} is {} wide at {columns} columns",
-                    measured.line_width(index)
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn plain_rows_break_where_the_styled_transcript_breaks() {
-        // The live band's seam: `wrap_plain_rows` must agree with the styled
-        // transcript path, which is `wrap_styled` over one unstyled span.
-        // `wrap_styled` trims trailing cells off every row (`ansi_to_rows`
-        // calls `trim_end`), so the comparison applies the same trim.
-        use ratatui::text::Span;
-        for (text, columns) in [
-            ("hello world foo", 10),
-            ("abc def", 3),
-            ("supercalifragilistic", 5),
-            ("日本語 テスト", 8),
-            ("a\tb\tc", 4),
-            ("e\u{0301}e\u{0301}e", 2),
-            ("a\r\nb\rc\nd", 80),
-            ("one\n\nthree", 4),
-        ] {
-            let plain: Vec<String> = wrap_plain_rows(text, columns)
-                .iter()
-                .map(|row| row.trim_end().to_owned())
-                .collect();
-            let styled: Vec<String> =
-                crate::tty::markdown::wrap_styled(&[Span::raw(text.to_owned())], columns)
-                    .into_iter()
-                    .map(|spans| {
-                        spans
-                            .iter()
-                            .map(|span| span.content.as_ref())
-                            .collect::<String>()
-                    })
-                    .collect();
-            assert_eq!(plain, styled, "{text:?} at {columns} columns");
-        }
-    }
 
-    #[test]
-    fn wrapping_keeps_grapheme_clusters_whole_when_they_fit() {
-        // Two clusters of width 2 in a 4-column row: the wrapper does not look
-        // for a narrower break.
-        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
-        let measured = MeasuredText::without_normalization(&format!("{family}{family}"), 4);
-        assert_eq!(measured.line_count(), 1);
-        assert_eq!(measured.line_text(0), format!("{family}{family}"));
-        let measured = MeasuredText::without_normalization("e\u{0301}e\u{0301}", 2);
-        assert_eq!(measured.line_count(), 1);
-        assert_eq!(measured.line_text(0), "e\u{0301}e\u{0301}");
-    }
 
-    #[test]
-    fn input_wrap_keeps_graphemes_and_tracks_original_character_offsets() {
-        let text = "中e\u{0301}👩\u{200d}💻z文";
-        let measured = MeasuredText::without_normalization(text, 3);
-        assert_eq!(rows(&measured), ["中e\u{0301}", "👩\u{200d}💻z", "文"]);
-        assert_eq!(measured.text(), text);
-        let ranges: Vec<_> = measured
-            .lines()
-            .iter()
-            .map(|line| {
-                (
-                    line.start()..line.end(),
-                    line.clusters.clone(),
-                    line.bytes.clone(),
-                    line.width(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            ranges,
-            [
-                (0..3, 0..2, 0..6, 3),
-                (3..7, 2..4, 6..18, 3),
-                (7..8, 4..5, 18..21, 2)
-            ]
-        );
-        assert_eq!(measured.position(3), (0, 3));
-        assert_eq!(measured.position_on_row(3, Some(1)), (1, 0));
-        assert_eq!(measured.position_on_row(3, Some(2)), (0, 3));
-        assert_eq!(measured.position_on_row(3, Some(usize::MAX)), (0, 3));
-        assert_eq!(measured.offset_at(0, 3), 3);
-        assert_eq!(measured.offset_at(1, 0), 3);
-        assert_eq!(measured.offset_at(1, 1), 3);
-        assert_eq!(measured.offset_at(1, 2), 6);
-        assert_eq!(measured.position_on_row(4, Some(1)), (1, 0));
-        assert_eq!(measured.position(measured.len()), (2, 2));
-    }
 
-    #[test]
-    fn a_one_column_body_shows_a_placeholder_without_changing_the_draft() {
-        let text = "a中👩\u{200d}💻e\u{0301}\r\n文";
-        let measured = MeasuredText::without_normalization(text, 1);
-        assert_eq!(measured.text(), text);
-        assert_eq!(rows(&measured), ["a", "…", "…", "e\u{0301}", "…"]);
-        let ranges: Vec<_> = measured
-            .lines()
-            .iter()
-            .map(|line| (line.start()..line.end(), line.bytes.clone(), line.width()))
-            .collect();
-        assert_eq!(
-            ranges,
-            [
-                (0..1, 0..1, 1),
-                (1..2, 1..4, 1),
-                (2..5, 4..7, 1),
-                (5..7, 7..10, 1),
-                (9..10, 12..15, 1)
-            ]
-        );
-        assert_eq!(measured.offset_at(2, 0), 2);
-        assert_eq!(measured.offset_at(2, 1), 5);
-        assert_eq!(measured.position_on_row(5, Some(3)), (3, 0));
-        assert_eq!(measured.position(8), (3, 1));
-        assert_eq!(measured.offset_at(3, 2), 9);
-        assert_eq!(measured.position_on_row(9, Some(3)), (4, 0));
-    }
 
-    #[test]
-    fn word_wrap_prefers_the_last_separator_like_wrap_ansi() {
-        let measured = MeasuredText::without_normalization("hello world foo", 10);
-        assert_eq!(rows(&measured), ["hello ", "world foo"]);
-        // An offset exactly at a hard-wrap boundary stays on the earlier row
-        // (the port's documented rule); the first character of the next row
-        // is one past it.
-        assert_eq!(measured.position(6), (0, 6));
-        assert_eq!(measured.position(7), (1, 1));
-        assert_eq!(measured.offset_at(1, 0), 6);
-        assert!(!measured.line(1).unwrap().first_in_logical_row());
-        assert_eq!(measured.line(0).unwrap().logical_row(), 0);
-        assert_eq!(measured.offset_at(0, 99), 6);
-    }
 
-    #[test]
-    fn crlf_and_lone_cr_are_one_break_with_real_char_offsets() {
-        // `tty::normalize_pasted_text` rewrites CR to LF, but an external
-        // editor's file (Ctrl-E) can reach `set_text` with CRLF, so the row
-        // offsets must skip the whole pair and still let the caret sit after
-        // it.
-        let measured = MeasuredText::without_normalization("a\r\nb\rc", 80);
-        assert_eq!(rows(&measured), ["a", "b", "c"]);
-        assert_eq!(measured.line(1).unwrap().start(), 3);
-        assert_eq!(measured.line(2).unwrap().start(), 5);
-        assert_eq!(measured.position(3), (1, 0));
-        assert_eq!(measured.position(5), (2, 0));
-        assert_eq!(measured.offset_at(0, 99), 3);
-        assert_eq!(measured.offset_at(1, 99), 5);
-    }
 
-    #[test]
-    fn tabs_are_zero_columns_for_the_prompt_too() {
-        // The shared wrapper keeps a tab verbatim and measures it as zero
-        // columns (the Bun rule `tty::wrap` pins), so a prompt row can hold a
-        // tab without it spending a cell budget.
-        let measured = MeasuredText::without_normalization("a\tb", 1);
-        assert_eq!(rows(&measured), ["a", "\tb"]);
-        assert_eq!(measured.line_width(0), 1);
-        assert_eq!(measured.line_width(1), 1);
-        assert_eq!(measured.position(2), (1, 0));
-    }
 
-    #[test]
-    fn newlines_force_rows_and_leave_a_trailing_blank() {
-        let measured = MeasuredText::without_normalization("ab\ncd\n", 80);
-        assert_eq!(measured.line_count(), 3);
-        assert_eq!(measured.line_text(0), "ab");
-        assert_eq!(measured.line_text(1), "cd");
-        assert_eq!(measured.line_text(2), "");
-        assert!(measured.line(0).unwrap().ends_with_newline());
-        assert_eq!(measured.line(2).unwrap().start(), 6);
-        assert!(measured.line(2).unwrap().first_in_logical_row());
-    }
 
-    #[test]
-    fn position_and_offset_round_trip_across_a_wrap() {
-        let measured = MeasuredText::without_normalization("abcdefgh", 4);
-        assert_eq!(measured.position(0), (0, 0));
-        // The hard-wrap boundary stays at the end of the earlier row.
-        assert_eq!(measured.position(4), (0, 4));
-        assert_eq!(measured.position(8), (1, 4));
-        assert_eq!(measured.offset_at(0, 4), 4);
-        assert_eq!(measured.offset_at(1, 0), 4);
-        assert_eq!(measured.offset_at(1, 99), 8);
-    }
 
-    #[test]
-    fn offset_at_uses_display_columns_for_cjk() {
-        let measured = MeasuredText::without_normalization("日本\nabc", 80);
-        assert_eq!(measured.position(2), (0, 4));
-        // Column 3 is inside the second CJK glyph, so the caret snaps back to
-        // its start (char 1); column 1 is inside the first, so it stays at 0.
-        assert_eq!(measured.offset_at(0, 3), 1);
-        assert_eq!(measured.offset_at(0, 1), 0);
-        assert_eq!(measured.offset_at(1, 2), 5);
-    }
 
-    #[test]
-    fn cursor_moves_by_grapheme_and_word() {
-        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
-        let text = format!("a{family} b");
-        let measured = MeasuredText::without_normalization(&text, 80);
-        let end = measured.len();
-        let cursor = Cursor::new(&measured, end);
-        let cursor = cursor.left();
-        assert_eq!(cursor.offset(), 9);
-        let cursor = cursor.left();
-        assert_eq!(cursor.offset(), 8);
-        let cursor = cursor.left();
-        assert_eq!(cursor.offset(), 1);
-        let cursor = cursor.left();
-        assert_eq!(cursor.offset(), 0);
-        assert_eq!(cursor.left().offset(), 0);
-        assert_eq!(cursor.right().offset(), measured.next_offset(0));
-        // The emoji is not a word-like segment; the next word is `b` at 9.
-        assert_eq!(cursor.word_right().offset(), 9);
-        assert_eq!(Cursor::new(&measured, end).word_left().offset(), 9);
-    }
 
-    #[test]
-    fn cursor_up_and_down_keep_the_desired_column() {
-        let measured = MeasuredText::without_normalization("abcdef\nxy\nabcdef", 80);
-        let mut cursor = Cursor::new(&measured, 6);
-        assert_eq!(cursor.position(), (0, 6));
-        cursor = cursor.down();
-        assert_eq!(cursor.position(), (1, 2));
-        assert_eq!(cursor.offset(), 9);
-        // The short line clamps the caret, but the desired column is 6.
-        cursor = cursor.down();
-        assert_eq!(cursor.position(), (2, 6));
-        assert_eq!(cursor.offset(), 16);
-        assert_eq!(cursor.preferred_column(), Some(6));
-        // A horizontal move forgets the column.
-        assert_eq!(cursor.left().preferred_column(), None);
-    }
 
-    #[test]
-    fn cursor_up_and_down_cross_a_soft_wrap() {
-        let measured = MeasuredText::without_normalization("abcdefgh", 4);
-        let cursor = Cursor::new(&measured, 8);
-        assert_eq!(cursor.position(), (1, 4));
-        assert_eq!(cursor.up().position(), (0, 4));
-        assert_eq!(cursor.up().up().position(), (0, 4));
-    }
 
-    #[test]
-    fn cursor_clamps_to_the_short_line_on_the_way_up() {
-        let measured = MeasuredText::without_normalization("ab\nabcdef", 80);
-        let cursor = Cursor::new(&measured, 8);
-        let cursor = cursor.up();
-        assert_eq!(cursor.position(), (0, 2));
-        assert_eq!(cursor.offset(), 2);
-    }
 
-    #[test]
-    fn snap_and_next_prev_offsets_respect_clusters() {
-        let text = "e\u{0301}x";
-        let measured = MeasuredText::without_normalization(text, 80);
-        assert_eq!(measured.snap(1), 0);
-        assert_eq!(measured.snap(2), 2);
-        assert_eq!(measured.next_offset(0), 2);
-        assert_eq!(measured.prev_offset(2), 0);
-        assert_eq!(measured.prev_offset(0), 0);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

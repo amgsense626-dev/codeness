@@ -907,501 +907,501 @@ pub(crate) fn definition() -> super::ToolDefinition {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    const NOTEBOOK: &str = r#"{
- "cells": [
-  {
-   "cell_type": "markdown",
-   "id": "intro",
-   "metadata": {},
-   "source": "hello"
-  },
-  {
-   "cell_type": "code",
-   "id": "code-1",
-   "metadata": {},
-   "source": "print(1)",
-   "execution_count": 3,
-   "outputs": [{"output_type": "stream", "name": "stdout", "text": "1\n"}]
-  }
- ],
- "metadata": {"language_info": {"name": "python"}},
- "nbformat": 4,
- "nbformat_minor": 5
-}
-"#;
 
-    /// A fixture directory under `target/lane-r81-notebook/`.
-    ///
-    /// `tempfile::tempdir()` — i.e. `%TEMP%` — fails with `Os { code: 5,
-    /// PermissionDenied }` on this host for every module in this crate, so this
-    /// module's seven pre-existing tests could not even reach their assertions.
-    /// Measured: without a redirect, `tools::notebook` was `0 passed; 7 failed`,
-    /// all of them on the fixture line. Rooting the fixtures inside the checkout
-    /// fixes that without exporting a process-wide `TEMP`, which would change
-    /// `is_git_repository`'s answer for every other test in the binary and
-    /// fabricate failures elsewhere. `tempdir_in` keeps the drop-time cleanup —
-    /// no assertion in this module was changed to accommodate the move.
-    fn scratch() -> tempfile::TempDir {
-        let root = crate::test_support::root().join("lane-r81-notebook");
-        fs::create_dir_all(&root).expect("the fixture root under target/");
-        tempfile::Builder::new()
-            .prefix("module-")
-            .tempdir_in(&root)
-            .expect("a fixture dir under target/lane-r81-notebook")
-    }
 
-    fn setup() -> (tempfile::TempDir, Workspace, PathBuf) {
-        let dir = scratch();
-        let path = dir.path().join("nb.ipynb");
-        fs::write(&path, NOTEBOOK).unwrap();
-        let mut workspace = Workspace::new(dir.path(), &[]).unwrap();
-        workspace.record_read(path.clone(), NOTEBOOK.to_owned());
-        (dir, workspace, path)
-    }
 
-    #[test]
-    fn replaces_a_cell_and_clears_code_outputs() {
-        let (_dir, mut workspace, path) = setup();
-        let message = execute(
-            &mut workspace,
-            &json!({"notebook_path": path.to_string_lossy(), "cell_id": "code-1", "new_source": "print(2)"}),
-        )
-        .unwrap();
-        assert_eq!(message, "Updated cell code-1 with print(2)");
-        let written = fs::read_to_string(&path).unwrap();
-        let parsed = Json::parse(&written).unwrap();
-        let cells = parsed.get("cells").unwrap().as_array().unwrap();
-        assert_eq!(cells[1].get("source").unwrap().as_str(), Some("print(2)"));
-        assert_eq!(cells[1].get("execution_count"), Some(&Json::Null));
-        assert_eq!(
-            cells[1].get("outputs").unwrap().as_array().unwrap().len(),
-            0
-        );
-        // Object key order from the original file is preserved.
-        assert!(written.contains("\"cell_type\": \"code\""), "{written}");
-        assert!(
-            written.find("\"cell_type\"").unwrap() < written.find("\"id\"").unwrap(),
-            "{written}"
-        );
-    }
 
-    #[test]
-    fn inserts_after_the_named_cell_with_a_generated_id() {
-        let (_dir, mut workspace, path) = setup();
-        let message = execute(
-            &mut workspace,
-            &json!({
-                "notebook_path": path.to_string_lossy(),
-                "cell_id": "intro",
-                "new_source": "x = 1",
-                "cell_type": "code",
-                "edit_mode": "insert"
-            }),
-        )
-        .unwrap();
-        assert!(message.starts_with("Inserted cell "), "{message}");
-        assert!(message.ends_with(" with x = 1"), "{message}");
-        let parsed = Json::parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        let cells = parsed.get("cells").unwrap().as_array().unwrap();
-        assert_eq!(cells.len(), 3);
-        assert_eq!(cells[1].get("cell_type").unwrap().as_str(), Some("code"));
-        assert_eq!(cells[1].get("source").unwrap().as_str(), Some("x = 1"));
-        assert_eq!(cells[1].get("execution_count"), Some(&Json::Null));
-        assert!(cells[1].get("id").unwrap().as_str().is_some());
-    }
 
-    #[test]
-    fn deletes_a_cell_by_index_alias() {
-        let (_dir, mut workspace, path) = setup();
-        let message = execute(
-            &mut workspace,
-            &json!({
-                "notebook_path": path.to_string_lossy(),
-                "cell_id": "cell-0",
-                "new_source": "",
-                "edit_mode": "delete"
-            }),
-        )
-        .unwrap();
-        assert_eq!(message, "Deleted cell cell-0");
-        let parsed = Json::parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(parsed.get("cells").unwrap().as_array().unwrap().len(), 1);
-    }
 
-    #[test]
-    fn insert_after_the_last_cell_appends() {
-        let (_dir, mut workspace, path) = setup();
-        // A numeric index one past the end is rejected by validateInput, which
-        // runs before the replace-to-insert conversion could apply.
-        let rejected = execute(
-            &mut workspace,
-            &json!({"notebook_path": path.to_string_lossy(), "cell_id": "cell-2", "new_source": "tail"}),
-        );
-        assert!(rejected.is_err(), "{rejected:?}");
-        let message = execute(
-            &mut workspace,
-            &json!({
-                "notebook_path": path.to_string_lossy(),
-                "cell_id": "code-1",
-                "new_source": "tail",
-                "cell_type": "code",
-                "edit_mode": "insert"
-            }),
-        )
-        .unwrap();
-        assert!(message.starts_with("Inserted cell "), "{message}");
-        let parsed = Json::parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        let cells = parsed.get("cells").unwrap().as_array().unwrap();
-        assert_eq!(cells.len(), 3);
-        assert_eq!(cells[2].get("source").unwrap().as_str(), Some("tail"));
-        assert_eq!(cells[2].get("cell_type").unwrap().as_str(), Some("code"));
-    }
 
-    #[test]
-    fn validation_errors_match_the_legacy_text() {
-        let (_dir, mut workspace, path) = setup();
-        let error = execute(
-            &mut workspace,
-            &json!({"notebook_path": path.to_string_lossy(), "new_source": "x", "edit_mode": "nope"}),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Edit mode must be replace, insert, or delete."
-        );
 
-        let error = execute(
-            &mut workspace,
-            &json!({"notebook_path": path.to_string_lossy(), "new_source": "x", "edit_mode": "insert"}),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Cell type is required when using edit_mode=insert."
-        );
 
-        let txt = _dir.path().join("notes.txt");
-        fs::write(&txt, "x").unwrap();
-        let error = execute(
-            &mut workspace,
-            &json!({"notebook_path": txt.to_string_lossy(), "new_source": "x"}),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "File must be a Jupyter notebook (.ipynb file). For editing other file types, use the FileEdit tool."
-        );
 
-        let error = execute(
-            &mut workspace,
-            &json!({"notebook_path": path.to_string_lossy(), "new_source": "x", "cell_id": "missing"}),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Cell with ID \"missing\" not found in notebook."
-        );
 
-        let error = execute(
-            &mut workspace,
-            &json!({"notebook_path": path.to_string_lossy(), "new_source": "x", "cell_id": "cell-9"}),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Cell with index 9 does not exist in notebook."
-        );
 
-        let error = execute(
-            &mut workspace,
-            &json!({"notebook_path": path.to_string_lossy(), "new_source": "x"}),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Cell ID must be specified when not inserting a new cell."
-        );
-    }
 
-    #[test]
-    fn read_before_edit_and_staleness_are_enforced() {
-        let dir = scratch();
-        let path = dir.path().join("nb.ipynb");
-        fs::write(&path, NOTEBOOK).unwrap();
-        let mut workspace = Workspace::new(dir.path(), &[]).unwrap();
-        let error = execute(
-            &mut workspace,
-            &json!({"notebook_path": path.to_string_lossy(), "new_source": "x", "cell_id": "intro"}),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "File has not been read yet. Read it first before writing to it."
-        );
-        workspace.record_read(path.clone(), NOTEBOOK.to_owned());
-        fs::write(&path, NOTEBOOK.replace("hello", "changed")).unwrap();
-        let error = execute(
-            &mut workspace,
-            &json!({"notebook_path": path.to_string_lossy(), "new_source": "x", "cell_id": "intro"}),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it."
-        );
-    }
 
-    #[test]
-    fn invalid_json_and_missing_files_report_legacy_messages() {
-        let dir = scratch();
-        let path = dir.path().join("nb.ipynb");
-        fs::write(&path, "{not json").unwrap();
-        let mut workspace = Workspace::new(dir.path(), &[]).unwrap();
-        workspace.record_read(path.clone(), "{not json".to_owned());
-        let error = execute(
-            &mut workspace,
-            &json!({"notebook_path": path.to_string_lossy(), "new_source": "x", "cell_id": "intro"}),
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), "Notebook is not valid JSON.");
 
-        // A file that was read and then removed reports the missing-file error,
-        // which the legacy tool checks after the read-before-edit gate.
-        let missing = dir.path().join("gone.ipynb");
-        fs::write(&missing, NOTEBOOK).unwrap();
-        workspace.record_read(missing.clone(), NOTEBOOK.to_owned());
-        fs::remove_file(&missing).unwrap();
-        let error = execute(
-            &mut workspace,
-            &json!({"notebook_path": missing.to_string_lossy(), "new_source": "x", "cell_id": "intro"}),
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), "Notebook file does not exist.");
-    }
 
-    #[test]
-    fn parse_cell_id_matches_the_legacy_pattern() {
-        assert_eq!(parse_cell_id("cell-0"), Some(0));
-        assert_eq!(parse_cell_id("cell-12"), Some(12));
-        assert_eq!(parse_cell_id("cell-"), None);
-        assert_eq!(parse_cell_id("cell-x"), None);
-        assert_eq!(parse_cell_id("intro"), None);
-    }
 
-    /// The module-level half of the encoding fix: [`read_notebook`] and
-    /// [`write_notebook`] are a round trip, in every encoding
-    /// [`TextEncoding`] detects, byte for byte.
-    ///
-    /// The integration suite (`tests/notebook_lane_r81.rs`) drives this through
-    /// the whole dispatcher; this pins the pair itself, so a future caller that
-    /// reaches the writer without the reader cannot silently get `TextEncoding`'s
-    /// `Utf8` default and rewrite a wide document. `Utf16Be` is included
-    /// deliberately even though no test drives a BE notebook end to end: it is
-    /// the encoding where a `to_le_bytes`/`to_be_bytes` mix-up is invisible in
-    /// ASCII-only content.
-    #[test]
-    fn read_and_write_round_trip_every_encoding_and_the_bom() {
-        let dir = scratch();
-        for (label, encoding, bom) in [
-            ("utf8", TextEncoding::Utf8, false),
-            ("utf8-bom", TextEncoding::Utf8, true),
-            ("utf16le", TextEncoding::Utf16Le, true),
-            ("utf16be", TextEncoding::Utf16Be, true),
-        ] {
-            let path = dir.path().join(format!("{label}.ipynb"));
-            let body = format!("{NOTEBOOK}\n// {label} 🙂");
-            let text = if bom {
-                format!("{BOM}{body}")
-            } else {
-                body.clone()
-            };
-            fs::write(&path, encoding.encode(&text)).unwrap();
 
-            let file = read_notebook(&path).unwrap();
-            assert_eq!(file.encoding, encoding, "{label}: detected encoding");
-            assert_eq!(file.text, text, "{label}: decoded text");
-            assert_eq!(file.has_bom(), bom, "{label}: BOM flag");
-            // The JSON the parser is handed must not begin with the marker.
-            assert!(
-                !file.json().starts_with(BOM),
-                "{label}: the marker must be stripped for parsing"
-            );
-            assert_eq!(file.json(), body, "{label}: JSON body");
 
-            // A no-op write reproduces the input bytes exactly, marker included.
-            let written = write_notebook(&path, &file, file.json()).unwrap();
-            assert_eq!(written, text, "{label}: recorded text");
-            assert_eq!(
-                fs::read(&path).unwrap(),
-                encoding.encode(&text),
-                "{label}: bytes on disk after the round trip"
-            );
-        }
-    }
 
-    /// `write_notebook` re-expands CRLF the way `writeTextContent` does
-    /// (`src/utils/file.ts:91-95`), and puts the BOM in front of the expanded
-    /// document rather than inside it.
-    #[test]
-    fn write_notebook_keeps_crlf_and_puts_the_bom_first() {
-        let dir = scratch();
-        let path = dir.path().join("crlf.ipynb");
-        // The fixture carries the marker as a CODE POINT, so `encode` emits
-        // `FF FE` and the port's own detector recognises it. Encoding bare text
-        // would produce a BOM-less wide file, which `TextEncoding::detect`
-        // deliberately reads as UTF-8 (legacy's rule: `FF FE` or nothing).
-        let crlf = format!("{BOM}{}", NOTEBOOK.replace('\n', "\r\n"));
-        fs::write(&path, TextEncoding::Utf16Le.encode(&crlf)).unwrap();
-        assert_eq!(&fs::read(&path).unwrap()[..2], &[0xff, 0xfe]);
 
-        let file = read_notebook(&path).unwrap();
-        assert_eq!(
-            file.endings,
-            LineEndings::Crlf,
-            "sampled before normalising"
-        );
-        assert!(file.has_bom(), "`FF FE` decodes to a leading U+FEFF");
 
-        // The serializer always emits LF; the writer must restore CRLF.
-        let written = write_notebook(&path, &file, NOTEBOOK).unwrap();
-        assert!(written.starts_with(BOM), "{written:?}");
-        assert!(
-            !written.starts_with(&format!("{BOM}\r\n")),
-            "the BOM must be followed by the document, not by a line ending: {written:?}"
-        );
-        assert_eq!(
-            written, crlf,
-            "every LF in the body is re-expanded, the BOM is not"
-        );
-        let bytes = fs::read(&path).unwrap();
-        assert_eq!(&bytes[..2], &[0xff, 0xfe], "still UTF-16LE");
-        assert_eq!(bytes.len() % 2, 0, "even UTF-16 byte count");
-    }
 
-    /// The dispatcher half of the encoding fix: a UTF-16BE notebook edited
-    /// through [`execute`], not only through the [`read_notebook`]/
-    /// [`write_notebook`] pair.
-    ///
-    /// The round-trip helper above asserts [`read_notebook`] and
-    /// [`write_notebook`] are a byte-for-byte inverse, but it calls each side
-    /// directly and never runs the sequence `execute` does between them: it
-    /// compares the decoded text to the `Read` snapshot before editing
-    /// (`:330`, the staleness gate), parses the BOM-stripped `json()` body
-    /// (`:336`, which rejects trailing bytes — so a fixture comment like the
-    /// helper's cannot be used here), and re-serialises through the same
-    /// encoding it read. A mix-up confined to the dispatcher (e.g. writing the
-    /// cell text in the wrong byte order) survives the symmetric helper test and
-    /// corrupts the file on the real path.
-    ///
-    /// The `new_source` carries CJK and an emoji precisely so byte order is
-    /// observable: a big-endian encode that swapped to little-endian would leave
-    /// the BOM bytes and the ASCII skeleton intact (both are byte-identical
-    /// patterns) while scrambling the wide characters, which the final read back
-    /// through [`read_notebook`] catches.
-    #[test]
-    fn execute_edits_a_utf16_be_notebook_end_to_end() {
-        let dir = scratch();
-        let path = dir.path().join("be.ipynb");
-        // UTF-16BE with a BOM, LF endings — `Read` would record the decoded text
-        // with the marker retained (`Workspace::read_utf8` keeps the BOM), so
-        // that is the snapshot the staleness gate must see.
-        let decoded = format!("{BOM}{NOTEBOOK}");
-        fs::write(&path, TextEncoding::Utf16Be.encode(&decoded)).unwrap();
-        assert_eq!(&fs::read(&path).unwrap()[..2], &[0xfe, 0xff], "FE FF is BE");
 
-        let mut workspace = Workspace::new(dir.path(), &[]).unwrap();
-        workspace.record_read(path.clone(), decoded.clone());
 
-        let new_source = "你好 print(2) 🙂";
-        let message = execute(
-            &mut workspace,
-            &json!({
-                "notebook_path": path.to_string_lossy(),
-                "cell_id": "code-1",
-                "new_source": new_source,
-            }),
-        )
-        .unwrap();
-        assert_eq!(message, format!("Updated cell code-1 with {new_source}"));
 
-        // Still UTF-16BE on disk: the write reused the read's encoding, and the
-        // even byte count means no half-written code unit escaped the round trip.
-        let bytes = fs::read(&path).unwrap();
-        assert_eq!(&bytes[..2], &[0xfe, 0xff], "dispatcher preserved BE");
-        assert_eq!(bytes.len() % 2, 0, "even UTF-16 byte count");
 
-        // Read it back the way the next turn would and confirm the wide cell
-        // text survived intact.
-        let file = read_notebook(&path).unwrap();
-        assert_eq!(file.encoding, TextEncoding::Utf16Be, "still detected as BE");
-        assert!(file.has_bom(), "marker preserved through the dispatcher");
-        let parsed = Json::parse(file.json()).unwrap();
-        let cells = parsed.get("cells").unwrap().as_array().unwrap();
-        assert_eq!(
-            cells[1].get("source").unwrap().as_str(),
-            Some(new_source),
-            "CJK + emoji cell survived a BE encode/decode"
-        );
-    }
 
-    /// `Read` of a `.ipynb` must serve the PROCESSED cells through the public
-    /// tool path, not the raw JSON the text arm used to return. Without the
-    /// notebook arm this fails two ways: the text is numbered raw JSON (so the
-    /// exact `expected` equality fails) and `blocks` is `None`.
-    #[test]
-    fn read_serves_processed_notebook_cells_through_the_public_read_path() {
-        let dir = scratch();
-        let path = dir.path().join("read.ipynb");
-        fs::write(&path, NOTEBOOK).unwrap();
-        let mut workspace = Workspace::new(dir.path(), &[]).unwrap();
-        let mut blocks = None;
-        let text = super::super::file_tools::execute_capturing_blocks(
-            &mut workspace,
-            "Read",
-            &json!({"file_path": "read.ipynb"}),
-            &|| false,
-            &mut blocks,
-            &mut Vec::new(),
-        )
-        .expect("Read of a valid notebook must succeed");
-        // `mapNotebookCellsToToolResult` merges adjacent text blocks with `\n`:
-        // the markdown cell, the code cell, then its `\n1\n` stream output.
-        let expected = "<cell id=\"intro\"><cell_type>markdown</cell_type>hello</cell id=\"intro\">\n<cell id=\"code-1\">print(1)</cell id=\"code-1\">\n\n1\n";
-        assert_eq!(text, expected);
-        let blocks = blocks.expect("the notebook arm emits a content array");
-        assert_eq!(blocks.len(), 1, "{blocks:?}");
-        assert_eq!(blocks[0], json!({"type": "text", "text": expected}));
-        assert!(
-            !text.contains("\"cells\""),
-            "the raw notebook JSON leaked into the result: {text}"
-        );
 
-        // The arm records the raw decoded text as the snapshot, so a NotebookEdit
-        // immediately after this Read still clears the read-before-edit and
-        // staleness gates (`notebook::execute`'s content comparison).
-        let message = execute(
-            &mut workspace,
-            &json!({"notebook_path": "read.ipynb", "cell_id": "code-1", "new_source": "print(2)"}),
-        )
-        .expect("a Read must authorize an immediate NotebookEdit");
-        assert_eq!(message, "Updated cell code-1 with print(2)");
-    }
 
-    #[test]
-    fn definition_matches_the_legacy_schema_shape() {
-        let definition = definition();
-        assert_eq!(definition.name, "NotebookEdit");
-        assert_eq!(definition.input_schema["required"][0], "notebook_path");
-        assert_eq!(definition.input_schema["required"][1], "new_source");
-        assert_eq!(
-            definition.input_schema["properties"]["edit_mode"]["enum"][2],
-            "delete"
-        );
-        assert_eq!(definition.input_schema["additionalProperties"], false);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

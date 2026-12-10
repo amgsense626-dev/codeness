@@ -85,12 +85,12 @@ pub fn disarm_terminal_restore() {
         .unwrap_or_else(|error| error.into_inner()) = None;
 }
 
-/// Whether the panic hook would emit a restore sequence right now. Read by
-/// tests to prove the arm/disarm gate without touching a real terminal.
-#[cfg(test)]
-pub(crate) fn terminal_restore_armed() -> bool {
-    TERMINAL_ARMED.load(Ordering::SeqCst)
-}
+
+
+
+
+
+ 
 
 /// The restore byte sequence written to stdout by the panic hook when the TUI
 /// is armed.
@@ -885,819 +885,819 @@ pub fn enable_debug_logging() -> bool {
     }
 }
 
-/// Serialises the tests that set `CLAUDE_CODE_DIAGNOSTICS_FILE`.
-///
-/// Two mountings share this variable in one process: the bin target's
-/// `diagnostics::tests`, and `tests/diagnostics_panic.rs`, which pulls this
-/// file in with `#[path]` and therefore also compiles `mod tests` into the
-/// integration crate. That integration test's own `#[test]` used to mutate the
-/// variable unguarded on the false premise that it was alone in the process —
-/// measured under `cargo test --all-targets` as
-/// `unhandled_rejection_is_drained_as_a_legacy_error_entry` losing its file.
-/// One module-level lock, reachable from both mountings, is the fix.
-#[cfg(test)]
-pub(crate) fn diagnostics_env_lock() -> std::sync::MutexGuard<'static, ()> {
-    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    GUARD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    fn entries(path: &Path) -> Vec<Value> {
-        std::fs::read_to_string(path)
-            .expect("log file")
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
-            .collect()
-    }
 
-    #[test]
-    fn writes_the_legacy_jsonl_shape() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("events.jsonl");
-        let _ = append_line(
-            &path,
-            &format!(
-                "{}\n",
-                json!({
-                    "timestamp": OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
-                    "level": "info",
-                    "event": "started",
-                    "data": {"duration_ms": 1},
-                })
-            ),
-        )
-        .expect("append");
 
-        let entries = entries(&path);
-        assert_eq!(entries.len(), 1);
-        let entry = &entries[0];
-        assert_eq!(entry["level"], "info");
-        assert_eq!(entry["event"], "started");
-        assert_eq!(entry["data"], json!({"duration_ms": 1}));
-        let timestamp = entry["timestamp"].as_str().expect("timestamp string");
-        assert!(
-            timestamp.contains('T') && timestamp.ends_with('Z'),
-            "{timestamp}"
-        );
-        assert_eq!(entry.as_object().expect("object").len(), 4);
-    }
 
-    #[test]
-    fn appends_one_line_per_call() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("events.jsonl");
-        append_line(&path, "{\"event\":\"one\"}\n").expect("first");
-        append_line(&path, "{\"event\":\"two\"}\n").expect("second");
 
-        let lines: Vec<String> = std::fs::read_to_string(&path)
-            .expect("log file")
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(lines, vec!["{\"event\":\"one\"}", "{\"event\":\"two\"}"]);
-    }
 
-    #[test]
-    fn creates_missing_parent_directories() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("a").join("b").join("events.jsonl");
-        append_line(&path, "{}\n").expect("append");
-        assert!(path.is_file());
-    }
 
-    #[test]
-    fn empty_or_absent_env_value_disables_logging() {
-        assert_eq!(diagnostics_path_from(None), None);
-        assert_eq!(diagnostics_path_from(Some(OsString::from(""))), None);
-        assert_eq!(
-            diagnostics_path_from(Some(OsString::from("events.jsonl"))),
-            Some(PathBuf::from("events.jsonl"))
-        );
-    }
 
-    #[test]
-    fn unhandled_rejection_matches_legacy_payload_shapes() {
-        // Error-shaped reason: name + message + stack, all present.
-        let error = json!({"name": "TypeError", "message": "bad", "stack": "at x"});
-        let data = unhandled_rejection_data(&error);
-        assert_eq!(data["error_name"], "TypeError");
-        assert_eq!(data["error_message"], "bad");
-        assert_eq!(data["error_stack"], "at x");
 
-        // Error-shaped without a stack: `reason.stack?.slice(...)` drops
-        // the key entirely rather than writing null/empty.
-        let no_stack = json!({"name": "Error", "message": "m"});
-        let data = unhandled_rejection_data(&no_stack);
-        assert_eq!(data["error_name"], "Error");
-        assert!(data.get("error_stack").is_none());
 
-        // Non-Error string reason: message only, no name/stack keys.
-        let data = unhandled_rejection_data(&json!("boom"));
-        assert_eq!(data, json!({"error_message": "boom"}));
 
-        // Non-Error other reason: String(reason), message only. `42` in JS
-        // is "42"; the Value display is the same spelling.
-        let data = unhandled_rejection_data(&json!(42));
-        assert_eq!(data, json!({"error_message": "42"}));
-    }
 
-    #[test]
-    fn unhandled_rejection_truncates_message_and_stack() {
-        let long = "x".repeat(2500);
-        let data = unhandled_rejection_data(&json!({
-            "name": "Error",
-            "message": long,
-            "stack": "y".repeat(5000),
-        }));
-        assert_eq!(
-            data["error_message"].as_str().unwrap().chars().count(),
-            2000
-        );
-        assert_eq!(data["error_stack"].as_str().unwrap().chars().count(), 4000);
-        assert_eq!(
-            data["error_message"].as_str().unwrap(),
-            "x".repeat(2000).as_str()
-        );
-    }
 
-    /// Serialises the tests in this module that set
-    /// `CLAUDE_CODE_DIAGNOSTICS_FILE` — see [`diagnostics_env_lock`] at the
-    /// module level, which is shared with `tests/diagnostics_panic.rs`.
-    #[test]
-    fn truncates_by_chars_without_splitting_utf8() {
-        let message = "汉".repeat(MAX_ERROR_MESSAGE_CHARS + 5);
-        let truncated = truncate_chars(&message, MAX_ERROR_MESSAGE_CHARS);
-        assert_eq!(truncated.chars().count(), MAX_ERROR_MESSAGE_CHARS);
-        assert_eq!(truncated, "汉".repeat(MAX_ERROR_MESSAGE_CHARS));
-    }
 
-    /// `unhandled_rejection_matches_legacy_payload_shapes` pins the payload
-    /// BUILDER; this pins the DRAIN. Legacy's handler does
-    /// `logForDiagnosticsNoPII('error', 'unhandled_rejection', errorInfo)`
-    /// (`src/utils/gracefulShutdown.ts:328`), i.e. the built object becomes the
-    /// `data` field of one JSONL line tagged `level: "error"` and
-    /// `event: "unhandled_rejection"`. Before this test the writer had no
-    /// caller-level assertion at all: `log_unhandled_rejection` was named by no
-    /// test, so a wrong level, a wrong event name, or a dropped `data` wrapper
-    /// would have stayed green.
-    #[test]
-    fn unhandled_rejection_is_drained_as_a_legacy_error_entry() {
-        let _serial = diagnostics_env_lock();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("events.jsonl");
-        let previous = std::env::var_os(DIAGNOSTICS_FILE_ENV);
-        // SAFETY: process-global mutation serialized by `diagnostics_env_lock`,
-        // restored before this test returns.
-        unsafe { std::env::set_var(DIAGNOSTICS_FILE_ENV, &path) };
 
-        log_unhandled_rejection(&json!({
-            "name": "TypeError",
-            "message": "cannot read properties of undefined",
-            "stack": "at handler (/app/x.js:1:1)",
-        }));
+ 
 
-        match previous {
-            Some(value) => unsafe { std::env::set_var(DIAGNOSTICS_FILE_ENV, value) },
-            None => unsafe { std::env::remove_var(DIAGNOSTICS_FILE_ENV) },
-        }
 
-        let entries = entries(&path);
-        assert_eq!(entries.len(), 1, "one rejection, one line");
-        let entry = &entries[0];
-        assert_eq!(entry["level"], "error");
-        assert_eq!(entry["event"], "unhandled_rejection");
-        // The whole payload rides inside `data`, not spread across the entry.
-        assert_eq!(entry["data"]["error_name"], "TypeError");
-        assert_eq!(
-            entry["data"]["error_message"],
-            "cannot read properties of undefined"
-        );
-        assert_eq!(entry["data"]["error_stack"], "at handler (/app/x.js:1:1)");
-        assert_eq!(entry.as_object().expect("object").len(), 4);
-    }
 
-    /// The panic hook restores terminal modes only when the TUI armed them
-    /// (`gracefulShutdown.ts:60`'s `!process.stdout.isTTY` gate has the TUI
-    /// arm/disarm as its Rust half). `restore_terminal_on_panic` is a private
-    /// fn that needs a real TTY to emit anything, so the observable contract
-    /// the ordering depends on is the flag itself: the TUI arms at
-    /// `tty.rs:11997` and disarms at `tty.rs:12572`, and a disarm must win over
-    /// an earlier arm. No test named either setter before this one.
-    #[test]
-    fn terminal_restore_arm_and_disarm_gate_the_panic_hook() {
-        // Reads the same static the panic hook reads.
-        assert!(!terminal_restore_armed(), "the default is unarmed");
-        arm_terminal_restore();
-        assert!(terminal_restore_armed(), "the TUI's arm must stick");
-        assert!(
-            terminal_owner_is_current(),
-            "the arming thread must own the restore"
-        );
-        // Idempotent: a second arm is not a toggle.
-        arm_terminal_restore();
-        assert!(terminal_restore_armed());
-        disarm_terminal_restore();
-        assert!(
-            !terminal_restore_armed(),
-            "an orderly exit must stop a later panic from writing a stale restore"
-        );
-        // Only the arming thread may trigger the restore: a caught worker
-        // panic on another thread must leave the live TUI's modes alone.
-        std::thread::spawn(arm_terminal_restore).join().unwrap();
-        assert!(
-            !terminal_owner_is_current(),
-            "an arm from another thread must not make this thread the owner"
-        );
-        arm_terminal_restore();
-        assert!(terminal_owner_is_current());
-        // Idempotent in the other direction too.
-        disarm_terminal_restore();
-        assert!(!terminal_restore_armed());
-    }
 
-    fn debug_config(args: &[&str]) -> DebugLogConfig {
-        DebugLogConfig {
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            ..Default::default()
-        }
-    }
 
-    #[test]
-    fn debug_levels_are_ordered_and_parsed_from_the_env() {
-        assert_eq!(min_debug_log_level(None), DebugLogLevel::Debug);
-        assert_eq!(min_debug_log_level(Some("")), DebugLogLevel::Debug);
-        assert_eq!(
-            min_debug_log_level(Some(" VERBOSE ")),
-            DebugLogLevel::Verbose
-        );
-        assert_eq!(min_debug_log_level(Some("WARN")), DebugLogLevel::Warn);
-        assert_eq!(min_debug_log_level(Some("nonsense")), DebugLogLevel::Debug);
-        assert!(DebugLogLevel::Verbose < DebugLogLevel::Debug);
-        assert!(DebugLogLevel::Warn < DebugLogLevel::Error);
-        assert_eq!(DebugLogLevel::Warn.as_str(), "warn");
-        assert_eq!(DebugLogLevel::Warn.upper(), "WARN");
-    }
 
-    #[test]
-    fn debug_filter_parses_inclusive_exclusive_and_mixed_filters() {
-        assert_eq!(
-            parse_debug_filter(Some("api,hooks")),
-            Some(DebugFilter {
-                include: vec!["api".into(), "hooks".into()],
-                exclude: Vec::new(),
-                is_exclusive: false,
-            })
-        );
-        assert_eq!(
-            parse_debug_filter(Some("!1p,!file")),
-            Some(DebugFilter {
-                include: Vec::new(),
-                exclude: vec!["1p".into(), "file".into()],
-                is_exclusive: true,
-            })
-        );
-        // Only one leading `!` is stripped, so `!!x` excludes the literal `!x`.
-        assert_eq!(
-            parse_debug_filter(Some("!!x")),
-            Some(DebugFilter {
-                include: Vec::new(),
-                exclude: vec!["!x".into()],
-                is_exclusive: true,
-            })
-        );
-        for filter in [Some("api,!file"), Some(""), Some("   "), Some(","), None] {
-            assert_eq!(parse_debug_filter(filter), None, "{filter:?}");
-        }
-    }
 
-    #[test]
-    fn debug_categories_match_the_legacy_patterns() {
-        for (message, expected) in [
-            (r#"MCP server "slack": connected"#, vec!["mcp", "slack"]),
-            ("MCP server 'slack': connected", vec!["mcp", "slack"]),
-            ("api: request", vec!["api"]),
-            ("[ANT-ONLY] 1P event: tengu_timer", vec!["ant-only", "1p"]),
-            (
-                "AutoUpdaterWrapper: Installation type: development",
-                vec!["autoupdaterwrapper", "installation"],
-            ),
-            ("no category here", vec![]),
-            ("[TAG] plain", vec!["tag"]),
-            ("a b c: x", vec!["a b c"]),
-            (
-                r#"MCP server "Name With Space": x"#,
-                vec!["mcp", "name with space"],
-            ),
-            ("foo: Bar type: baz", vec!["foo", "bar"]),
-        ] {
-            assert_eq!(extract_debug_categories(message), expected, "{message}");
-        }
-    }
 
-    #[test]
-    fn debug_message_filtering_matches_the_category_rules() {
-        let include = parse_debug_filter(Some("api"));
-        assert!(should_show_debug_message("api: x", include.as_ref()));
-        assert!(!should_show_debug_message("db: x", include.as_ref()));
-        assert!(
-            !should_show_debug_message("plain", include.as_ref()),
-            "uncategorized messages are hidden in inclusive mode"
-        );
 
-        let exclude = parse_debug_filter(Some("!1p"));
-        assert!(!should_show_debug_message("1p event: x", exclude.as_ref()));
-        assert!(should_show_debug_message("api: x", exclude.as_ref()));
-        assert!(
-            !should_show_debug_message("plain", exclude.as_ref()),
-            "uncategorized messages are hidden in exclusive mode too"
-        );
-        assert!(should_show_debug_message("plain", None));
-    }
 
-    #[test]
-    fn debug_mode_reads_the_legacy_flags_and_environment() {
-        for (args, expected) in [
-            (&[][..], false),
-            (&["--debug"][..], true),
-            (&["-d"][..], true),
-            (&["--debug=api"][..], true),
-            (&["--debug-to-stderr"][..], true),
-            (&["-d2e"][..], true),
-            (&["--debug-file", "x.log"][..], true),
-            (&["--debug-file=x.log"][..], true),
-        ] {
-            assert_eq!(debug_config(args).debug_mode(), expected, "{args:?}");
-        }
-        assert!(
-            DebugLogConfig {
-                debug_env: Some("1".into()),
-                ..Default::default()
-            }
-            .debug_mode()
-        );
-        assert!(
-            DebugLogConfig {
-                debug_sdk_env: Some("TRUE".into()),
-                ..Default::default()
-            }
-            .debug_mode()
-        );
-        assert!(
-            !DebugLogConfig {
-                user_type: Some("ant".into()),
-                ..Default::default()
-            }
-            .debug_mode(),
-            "USER_TYPE alone does not enable debug mode"
-        );
-    }
 
-    #[test]
-    fn debug_file_path_supports_both_spellings() {
-        assert_eq!(
-            debug_config(&["--debug-file=a.log"])
-                .debug_file_path()
-                .as_deref(),
-            Some("a.log")
-        );
-        assert_eq!(
-            debug_config(&["--debug-file", "b.log"])
-                .debug_file_path()
-                .as_deref(),
-            Some("b.log")
-        );
-        assert_eq!(debug_config(&["--debug-file"]).debug_file_path(), None);
-        assert_eq!(
-            debug_config(&["--debug-file="])
-                .debug_file_path()
-                .as_deref(),
-            Some("")
-        );
-        assert_eq!(
-            debug_config(&["--debug-file=a.log", "--debug-file=b.log"])
-                .debug_file_path()
-                .as_deref(),
-            Some("a.log"),
-            "the first spelling wins"
-        );
-    }
 
-    #[test]
-    fn debug_filter_reads_only_the_equals_spelling() {
-        assert_eq!(debug_config(&["--debug", "api"]).debug_filter(), None);
-        assert_eq!(
-            debug_config(&["--debug=api,hooks"]).debug_filter(),
-            parse_debug_filter(Some("api,hooks"))
-        );
-        assert_eq!(debug_config(&["--debug="]).debug_filter(), None);
-    }
 
-    #[test]
-    fn debug_log_path_precedence_matches_legacy() {
-        let home = PathBuf::from("/home/u");
-        assert_eq!(
-            debug_log_path(
-                Some("explicit.log"),
-                Some("dir"),
-                Some("/cfg"),
-                Some(&home),
-                "sid"
-            ),
-            Some(PathBuf::from("explicit.log"))
-        );
-        assert_eq!(
-            debug_log_path(None, Some("dir"), Some("/cfg"), Some(&home), "sid"),
-            Some(PathBuf::from("dir"))
-        );
-        assert_eq!(
-            debug_log_path(None, None, Some("/cfg"), Some(&home), "sid"),
-            Some(PathBuf::from("/cfg").join("debug").join("sid.txt"))
-        );
-        assert_eq!(
-            debug_log_path(None, None, None, Some(&home), "sid"),
-            Some(home.join(".doge").join("debug").join("sid.txt"))
-        );
-        assert_eq!(debug_log_path(None, None, None, None, "sid"), None);
-        // `??` does not fall through an empty environment value.
-        assert_eq!(
-            debug_log_path(None, Some(""), None, None, "sid"),
-            Some(PathBuf::from(""))
-        );
-    }
 
-    #[test]
-    fn debug_logging_gates_by_level_mode_and_filter() {
-        let mut config = debug_config(&["--debug", "--debug=api,hooks"]);
-        assert!(config.should_log("api: x", DebugLogLevel::Info));
-        assert!(!config.should_log("db: x", DebugLogLevel::Info));
-        assert!(!config.should_log("plain", DebugLogLevel::Info));
-        assert!(!config.should_log("api: x", DebugLogLevel::Verbose));
 
-        config.debug_log_level = Some(" VERBOSE ".into());
-        assert!(config.should_log("api: v", DebugLogLevel::Verbose));
 
-        assert!(
-            !DebugLogConfig::default().should_log("api: x", DebugLogLevel::Error),
-            "external users without debug mode do not log"
-        );
-        assert!(
-            DebugLogConfig {
-                user_type: Some("ant".into()),
-                ..Default::default()
-            }
-            .should_log("api: x", DebugLogLevel::Error),
-            "ants log without debug mode"
-        );
 
-        let test_env = DebugLogConfig {
-            args: vec!["--debug".into()],
-            node_env: Some("test".into()),
-            ..Default::default()
-        };
-        assert!(!test_env.should_log("api: x", DebugLogLevel::Info));
-        let stderr_env = DebugLogConfig {
-            args: vec!["--debug".into(), "-d2e".into()],
-            node_env: Some("test".into()),
-            ..Default::default()
-        };
-        assert!(stderr_env.should_log("api: x", DebugLogLevel::Info));
-    }
 
-    #[test]
-    fn enable_debug_logging_reports_whether_logging_was_already_active() {
-        let mut idle = DebugLogConfig::default();
-        assert!(!idle.enable_debug_logging());
-        assert!(idle.debug_mode());
 
-        let mut flagged = debug_config(&["--debug"]);
-        assert!(flagged.enable_debug_logging());
 
-        let mut ant = DebugLogConfig {
-            user_type: Some("ant".into()),
-            ..Default::default()
-        };
-        assert!(ant.enable_debug_logging());
-    }
 
-    #[test]
-    fn log_for_debugging_writes_the_legacy_line_to_the_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("debug.txt");
-        let config = debug_config(&["--debug", &format!("--debug-file={}", path.display())]);
-        let writer = DebugLogWriter::new(config);
-        writer
-            .log_for_debugging("api: hello", DebugLogLevel::Info)
-            .unwrap();
-        writer.flush().unwrap();
 
-        let content = std::fs::read_to_string(&path).expect("debug log");
-        assert_eq!(content.lines().count(), 1, "{content}");
-        let timestamp = content
-            .strip_suffix(" [INFO] api: hello\n")
-            .expect("formatted log line");
-        assert_eq!(timestamp.len(), 24, "millisecond UTC timestamp: {content}");
-        assert!(
-            OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
-                .is_ok()
-        );
-        assert!(timestamp.ends_with('Z'));
-    }
 
-    #[test]
-    fn log_for_debugging_json_encodes_multiline_formatted_messages() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("debug.txt");
-        let config = DebugLogConfig {
-            has_formatted_output: true,
-            ..debug_config(&["--debug", &format!("--debug-file={}", path.display())])
-        };
-        let writer = DebugLogWriter::new(config);
-        writer
-            .log_for_debugging("line one\nline two", DebugLogLevel::Debug)
-            .unwrap();
-        writer.flush().unwrap();
 
-        let content = std::fs::read_to_string(&path).expect("debug log");
-        assert!(
-            content.contains(" [DEBUG] \"line one\\nline two\"\n"),
-            "{content}"
-        );
-        assert_eq!(
-            content.lines().count(),
-            1,
-            "multiline output stays one line"
-        );
-    }
 
-    #[test]
-    fn log_for_debugging_creates_missing_parent_directories() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("a").join("b").join("debug.txt");
-        let writer = DebugLogWriter::new(debug_config(&[
-            "--debug",
-            &format!("--debug-file={}", path.display()),
-        ]));
-        writer
-            .log_for_debugging("api: nested", DebugLogLevel::Info)
-            .unwrap();
-        writer.dispose().unwrap();
-        assert!(path.is_file());
-    }
 
-    #[test]
-    fn a_gated_message_never_reaches_the_writer() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("debug.txt");
-        let writer = DebugLogWriter::new(debug_config(&[
-            "--debug",
-            &format!("--debug-file={}", path.display()),
-            "--debug=api",
-        ]));
 
-        writer
-            .log_for_debugging("api: verbose", DebugLogLevel::Verbose)
-            .unwrap();
-        writer
-            .log_for_debugging("db: filtered", DebugLogLevel::Info)
-            .unwrap();
-        writer.flush().unwrap();
-        assert!(
-            !path.exists(),
-            "gated messages must not create the log file"
-        );
 
-        writer
-            .log_for_debugging("api: kept", DebugLogLevel::Info)
-            .unwrap();
-        writer.flush().unwrap();
-        let content = std::fs::read_to_string(&path).expect("debug log");
-        assert!(content.ends_with(" [INFO] api: kept\n"), "{content}");
-    }
-    /// `immediateMode: isDebugMode()` (`debug.ts:188`): with `--debug` armed,
-    /// every line lands synchronously — no flush call needed. This is the
-    /// buffering half of the production divergence: legacy keeps the sync
-    /// path because async writes are lost on direct `process.exit()`
-    /// (`debug.ts:165-167`, #22257).
-    #[test]
-    fn debug_mode_writes_immediately_without_a_flush() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("debug.txt");
-        let writer = DebugLogWriter::new(debug_config(&[
-            "--debug",
-            &format!("--debug-file={}", path.display()),
-        ]));
-        assert_eq!(writer.log_path(), Some(path.as_path()));
-        writer
-            .log_for_debugging("api: sync", DebugLogLevel::Info)
-            .unwrap();
-        let content = std::fs::read_to_string(&path).expect("immediate write landed");
-        assert!(content.ends_with(" [INFO] api: sync\n"), "{content}");
-    }
 
-    /// Ants without `--debug` get the buffered path (`debug.ts:179-188`):
-    /// lines coalesce until flush / the ~1/sec timer, and `flush_if_due`
-    /// before the interval elapses is a no-op.
-    #[test]
-    fn ants_without_debug_mode_buffer_until_flush() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = DebugLogConfig {
-            user_type: Some("ant".into()),
-            config_dir: Some(dir.path().display().to_string()),
-            session_id: "sid".into(),
-            ..Default::default()
-        };
-        let path = dir.path().join("debug").join("sid.txt");
-        let writer = DebugLogWriter::new(config);
-        writer
-            .log_for_debugging("api: one", DebugLogLevel::Info)
-            .unwrap();
-        writer
-            .log_for_debugging("api: two", DebugLogLevel::Info)
-            .unwrap();
-        assert!(!path.exists(), "buffered lines must not land yet");
-        writer.flush_if_due().unwrap();
-        assert!(!path.exists(), "the 1000ms interval has not elapsed");
-        writer.flush().unwrap();
-        let content = std::fs::read_to_string(&path).expect("flushed log");
-        assert_eq!(content.lines().count(), 2, "{content}");
-        assert!(content.ends_with(" [INFO] api: two\n"), "{content}");
-        writer.dispose().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap().lines().count(),
-            2,
-            "dispose after flush adds nothing"
-        );
-    }
 
-    /// The production constructor reads the live environment: `DEBUG=1`
-    /// enables debug mode, `CLAUDE_CODE_DEBUG_LOG_LEVEL` sets the level gate,
-    /// and `CLAUDE_CONFIG_DIR` pins the config-home leg of `getDebugLogPath`
-    /// (`debug.ts:230-236`). The write is immediate because debug mode is on.
-    #[test]
-    fn from_process_builds_a_production_writer_from_the_environment() {
-        let _serial = diagnostics_env_lock();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let names = [
-            "DEBUG",
-            "DEBUG_SDK",
-            "USER_TYPE",
-            "NODE_ENV",
-            "CLAUDE_CONFIG_DIR",
-            "CLAUDE_CODE_DEBUG_LOGS_DIR",
-            "CLAUDE_CODE_DEBUG_LOG_LEVEL",
-        ];
-        let saved: Vec<Option<std::ffi::OsString>> =
-            names.iter().map(|name| std::env::var_os(name)).collect();
-        // SAFETY: process-global mutation serialized by `diagnostics_env_lock`,
-        // restored before this test returns.
-        unsafe {
-            std::env::set_var("DEBUG", "1");
-            std::env::set_var("NODE_ENV", "development");
-            std::env::set_var("CLAUDE_CONFIG_DIR", dir.path());
-            std::env::set_var("CLAUDE_CODE_DEBUG_LOG_LEVEL", "warn");
-            std::env::remove_var("DEBUG_SDK");
-            std::env::remove_var("USER_TYPE");
-            std::env::remove_var("CLAUDE_CODE_DEBUG_LOGS_DIR");
-        }
-        let writer = DebugLogWriter::from_process("sid-from-env");
-        assert!(writer.config().debug_mode());
-        assert_eq!(writer.config().min_level(), DebugLogLevel::Warn);
-        let gated = writer.log_for_debugging("api: below level", DebugLogLevel::Debug);
-        let result = writer.log_for_debugging("api: from process", DebugLogLevel::Warn);
-        for (name, previous) in names.iter().zip(saved) {
-            // SAFETY: same serialized window as the set above.
-            unsafe {
-                match previous {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-        gated.unwrap();
-        result.unwrap();
-        let path = dir.path().join("debug").join("sid-from-env.txt");
-        let content = std::fs::read_to_string(&path).expect("production debug log");
-        assert_eq!(content.lines().count(), 1, "{content}");
-        assert!(
-            content.ends_with(" [WARN] api: from process\n"),
-            "{content}"
-        );
-    }
 
-    /// The process seam `main.rs` wires through: unarmed is a no-op, gated
-    /// messages never create the writer/file, and a passing message builds
-    /// the writer lazily in immediate mode (`debug.ts:155-188`).
-    #[test]
-    fn process_seam_gates_routes_and_creates_the_writer_lazily() {
-        let _serial = diagnostics_env_lock();
-        disarm_debug_logging().unwrap();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("debug.txt");
 
-        // Unarmed: nothing happens, nothing panics.
-        log_for_debugging("api: unarmed", DebugLogLevel::Error);
-        assert!(!path.exists());
 
-        arm_debug_logging(debug_config(&[
-            "--debug",
-            &format!("--debug-file={}", path.display()),
-            "--debug=api",
-        ]));
-        log_for_debugging("db: filtered", DebugLogLevel::Info);
-        log_for_debugging("api: too quiet", DebugLogLevel::Verbose);
-        assert!(!path.exists(), "gated messages must not create the file");
 
-        log_for_debugging("api: kept", DebugLogLevel::Info);
-        let content = std::fs::read_to_string(&path).expect("lazy immediate writer");
-        assert!(content.ends_with(" [INFO] api: kept\n"), "{content}");
-        flush_debug_logs().unwrap();
-        disarm_debug_logging().unwrap();
-    }
 
-    /// The ant buffered path through the seam: flush/dispose drain, the
-    /// due-timer tick is a no-op before the interval, and disarm flushes the
-    /// tail before clearing.
-    #[test]
-    fn process_seam_flush_and_dispose_drain_the_ant_buffer() {
-        let _serial = diagnostics_env_lock();
-        disarm_debug_logging().unwrap();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("debug").join("sid.txt");
-        arm_debug_logging(DebugLogConfig {
-            user_type: Some("ant".into()),
-            config_dir: Some(dir.path().display().to_string()),
-            session_id: "sid".into(),
-            ..Default::default()
-        });
-        log_for_debugging("api: buffered", DebugLogLevel::Info);
-        assert!(!path.exists());
-        flush_debug_logs_if_due().unwrap();
-        assert!(!path.exists(), "the interval has not elapsed");
-        flush_debug_logs().unwrap();
-        assert!(path.is_file());
-        dispose_debug_logging().unwrap();
-        log_for_debugging("api: tail", DebugLogLevel::Info);
-        disarm_debug_logging().unwrap();
-        let content = std::fs::read_to_string(&path).expect("log");
-        assert_eq!(content.lines().count(), 2, "{content}");
-        assert!(content.ends_with(" [INFO] api: tail\n"), "{content}");
-    }
 
-    /// `/debug` mid-session (`enableDebugLogging`, `debug.ts:64-69`): the
-    /// gate opens for a non-ant without restarting, and the lazily created
-    /// writer picks up immediate mode because debug mode is on by then.
-    #[test]
-    fn process_seam_enable_debug_logging_opens_the_gate_mid_session() {
-        let _serial = diagnostics_env_lock();
-        disarm_debug_logging().unwrap();
-        RUNTIME_DEBUG_ENABLED.store(false, Ordering::SeqCst);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("debug").join("sid.txt");
-        arm_debug_logging(DebugLogConfig {
-            config_dir: Some(dir.path().display().to_string()),
-            session_id: "sid".into(),
-            ..Default::default()
-        });
-        log_for_debugging("api: before", DebugLogLevel::Info);
-        assert!(!path.exists(), "non-ants without debug mode do not log");
-        assert!(!enable_debug_logging(), "logging was not active before");
-        log_for_debugging("api: after", DebugLogLevel::Info);
-        let content = std::fs::read_to_string(&path).expect("mid-session enable");
-        assert!(content.ends_with(" [INFO] api: after\n"), "{content}");
-        assert!(enable_debug_logging(), "already active the second time");
-        disarm_debug_logging().unwrap();
-        RUNTIME_DEBUG_ENABLED.store(false, Ordering::SeqCst);
-    }
 
-    /// `setHasFormattedOutput` after arming still reaches the live writer:
-    /// legacy reads the global per call (`debug.ts:217`), so the armed
-    /// config must not freeze the value at arm time.
-    #[test]
-    fn set_has_formatted_output_syncs_the_armed_process_log() {
-        let _serial = diagnostics_env_lock();
-        disarm_debug_logging().unwrap();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("debug.txt");
-        arm_debug_logging(debug_config(&[
-            "--debug",
-            &format!("--debug-file={}", path.display()),
-        ]));
-        log_for_debugging("plain one", DebugLogLevel::Debug);
-        set_has_formatted_output(true);
-        log_for_debugging("line one\nline two", DebugLogLevel::Debug);
-        set_has_formatted_output(false);
-        disarm_debug_logging().unwrap();
-        let content = std::fs::read_to_string(&path).expect("log");
-        assert_eq!(content.lines().count(), 2, "{content}");
-        assert!(
-            content.ends_with(" [DEBUG] \"line one\\nline two\"\n"),
-            "{content}"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -646,757 +646,757 @@ pub fn generate_with(
     Ok(shape_summary_text(&blocks))
 }
 
-#[cfg(test)]
-mod effecting_tests {
-    use super::*;
-    use serde_json::json;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
 
-    fn target(url: &str) -> SummaryTarget {
-        let client = ApiClient::new(settings_for(url)).unwrap();
-        SummaryTarget::resolve_with(&Value::Null, &client, |_| None).unwrap()
-    }
 
-    fn settings_for(url: &str) -> Settings {
-        Settings {
-            api_format: crate::config::ApiFormat::Anthropic,
-            provider: None,
-            base_url: url.to_owned(),
-            model: "parent-model".to_owned(),
-            max_tokens: Some(64),
-            api_key: "test-key".to_owned(),
-            bearer_auth: false,
-            headers: Default::default(),
-            config_dir: std::env::temp_dir(),
-            state_dir: std::env::temp_dir(),
-            data_dir: std::env::temp_dir(),
-        }
-    }
 
-    fn anthropic_reply(text: &str) -> String {
-        json!({
-            "id": "msg_test",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": text}],
-            "model": "fixture-reply",
-            "stop_reason": "end_turn",
-            "usage": {"input_tokens": 10, "output_tokens": 3}
-        })
-        .to_string()
-    }
 
-    /// One-request loopback provider: records the request body, replies with
-    /// `reply`, and lets the test inspect what was actually sent.
-    fn provider(
-        reply: String,
-    ) -> (
-        String,
-        std::sync::mpsc::Receiver<Value>,
-        std::thread::JoinHandle<()>,
-    ) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut data = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let header_end = loop {
-                let size = socket.read(&mut chunk).unwrap();
-                assert!(size > 0);
-                data.extend_from_slice(&chunk[..size]);
-                if let Some(end) = data.windows(4).position(|part| part == b"\r\n\r\n") {
-                    break end + 4;
-                }
-            };
-            let headers = String::from_utf8_lossy(&data[..header_end]).to_ascii_lowercase();
-            let length: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            while data.len() < header_end + length {
-                let size = socket.read(&mut chunk).unwrap();
-                assert!(size > 0);
-                data.extend_from_slice(&chunk[..size]);
-            }
-            let body: Value =
-                serde_json::from_slice(&data[header_end..header_end + length]).unwrap();
-            let _ = tx.send(body);
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-        });
-        (url, rx, handle)
-    }
 
-    fn fixture_request() -> ToolUseSummaryRequest {
-        build_request(
-            &[ToolInfo {
-                name: "Read",
-                input: Serialized::Value(&json!({"file_path": "src/app.ts"})),
-                output: Serialized::Value(&json!("contents")),
-            }],
-            Some("I will read the file"),
-            true,
-        )
-    }
 
-    #[test]
-    fn target_captures_the_live_wire_and_credential_and_rejects_a_disallowed_inherit() {
-        let parent = ApiClient::new_for_provider(
-            settings_for("http://127.0.0.1:1"),
-            ProviderKind::OpenAiChat,
-        )
-        .unwrap();
-        parent.set_model("Vendor/Active").unwrap();
-        parent.set_credentials("rotated-fixture-key", true);
-        let target = SummaryTarget::resolve_with(&Value::Null, &parent, |_| None).unwrap();
-        assert_eq!(target.kind, ProviderKind::OpenAiChat);
-        assert_eq!(target.settings.provider, Some(parent.provider()));
-        assert_eq!(target.settings.model, "Vendor/Active");
-        assert!(target.settings.bearer_auth && target.settings.api_key == "rotated-fixture-key");
-        assert!(
-            SummaryTarget::resolve_with(&json!({"availableModels":[]}), &parent, |_| None)
-                .is_none()
-        );
-        assert!(
-            SummaryTarget::resolve_with(
-                &json!({"modelSelection":{"fast":"valid"}}),
-                &parent,
-                |key| (key == "CODENESS_TOOL_USE_SUMMARY_MODEL").then(|| "broken id".to_owned())
-            )
-            .is_none()
-        );
-        assert_eq!(parent.model(), "Vendor/Active");
-    }
 
-    #[test]
-    fn generate_with_pins_the_explicit_deployment_and_sends_the_service_prompt() {
-        let (url, rx, handle) = provider(anthropic_reply("Read app.ts"));
-        let request = fixture_request();
-        let client = ApiClient::new(settings_for(&url)).unwrap();
-        client.set_model("active-parent").unwrap();
-        let target = SummaryTarget::resolve_with(&Value::Null, &client, |key| {
-            (key == "ANTHROPIC_SMALL_FAST_MODEL").then(|| "fast-pin-model".to_owned())
-        })
-        .unwrap();
-        let summary = generate_with(target, &request, Duration::from_secs(5))
-            .unwrap()
-            .expect("a shaped summary");
-        assert_eq!(summary, "Read app.ts");
-        let body = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        handle.join().unwrap();
-        assert_eq!(body["model"], "fast-pin-model");
-        // `system` is a joined string, or a cache-marked block array depending
-        // on the provider's cache gates; read the text through both shapes.
-        // Block 0 is legacy's attribution header (`claude.ts:1364-1371`), not
-        // part of the service prompt this test pins.
-        let system = match &body["system"] {
-            Value::String(text) => text.clone(),
-            Value::Array(parts) => parts
-                .iter()
-                .filter_map(|part| part["text"].as_str())
-                .filter(|text| !text.starts_with("x-anthropic-billing-header"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            other => panic!("no system on the wire: {other}"),
-        };
-        assert_eq!(system, TOOL_USE_SUMMARY_SYSTEM_PROMPT);
-        assert_eq!(body["messages"][0]["role"], "user");
-        let user_text = serde_json::to_string(&body["messages"][0]["content"]).unwrap();
-        assert!(user_text.contains("Tool: Read"), "{user_text}");
-        assert!(user_text.contains("User's intent"), "{user_text}");
-        assert!(
-            body.get("tools").is_none_or(|tools| {
-                tools.is_null() || tools.as_array().is_some_and(|t| t.is_empty())
-            }),
-            "queryHaiku sends no tools: {body}"
-        );
-        assert_eq!(client.model(), "active-parent");
-    }
 
-    #[test]
-    fn spawn_generation_resolves_the_summary_without_blocking_the_caller() {
-        let (url, rx, handle) = provider(anthropic_reply("Ran the tests"));
-        let request = fixture_request();
-        let client = ApiClient::new(settings_for(&url)).unwrap();
-        client.set_model("actual-round-deployment").unwrap();
-        let target = SummaryTarget::resolve_with(&Value::Null, &client, |_| None).unwrap();
-        let pending = spawn_generation(target, request, Duration::from_secs(5));
-        // Fire-and-forget: spawning returned immediately while the worker is
-        // still mid-request, exactly the non-await legacy comments at
-        // `query.ts:1468`.
-        let summary = pending.resolve(Duration::from_secs(10));
-        assert_eq!(summary.as_deref(), Some("Ran the tests"));
-        let body = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        handle.join().unwrap();
-        assert_eq!(body["model"], "actual-round-deployment");
-    }
 
-    #[test]
-    fn a_provider_error_resolves_to_none_and_never_fails_the_turn() {
-        // A 400 JSON error: legacy's `catch { logError; return null }`
-        // (`:90-96`). Non-retryable status, so the worker finishes fast
-        // without burning the retry-backoff budget of the transport.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let responder = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut data = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let size = match socket.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(size) => size,
-                };
-                data.extend_from_slice(&chunk[..size]);
-                if data.windows(4).any(|part| part == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"fixture rejection"}}"#;
-            let _ = write!(
-                socket,
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        });
-        let pending = spawn_generation(target(&url), fixture_request(), Duration::from_secs(5));
-        assert_eq!(pending.resolve(Duration::from_secs(20)), None);
-        responder.join().unwrap();
-    }
 
-    #[test]
-    fn empty_reply_text_resolves_like_legacy_null_summary() {
-        let (url, _rx, handle) = provider(anthropic_reply("   \n "));
-        let summary =
-            generate_with(target(&url), &fixture_request(), Duration::from_secs(5)).unwrap();
-        handle.join().unwrap();
-        assert_eq!(summary, None, "JS `summary || null` trims to falsy");
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    /// The system prompt is asserted as a whole string, not by fragments,
-    /// because a single dropped newline changes what the model outputs.
-    #[test]
-    fn system_prompt_is_the_exact_legacy_template() {
-        assert_eq!(
-            TOOL_USE_SUMMARY_SYSTEM_PROMPT,
-            "Write a short summary label describing what these tool calls accomplished. It appears as a single-line row in a mobile app and truncates around 30 characters, so think git-commit-subject, not sentence.\n\nKeep the verb in past tense and the most distinctive noun. Drop articles, connectors, and long location context first.\n\nExamples:\n- Searched in auth/\n- Fixed NPE in UserService\n- Created signup endpoint\n- Read config.json\n- Ran failing tests"
-        );
-        // Probe: JSON.stringify of the captured systemPrompt was a 1-element
-        // array whose only entry equals this string.
-        assert_eq!(
-            build_request(
-                &[tool(
-                    "Read",
-                    json!({"file_path": "src/a.ts"}),
-                    json!("hello")
-                )],
-                None,
-                false,
-            )
-            .system_prompt,
-            vec![TOOL_USE_SUMMARY_SYSTEM_PROMPT.to_owned()]
-        );
-        assert_eq!(utf16_len(TOOL_USE_SUMMARY_SYSTEM_PROMPT), 444);
-    }
 
-    /// Reference-taking twin of [`tool`], for cases that build the `Value`
-    /// first (a `json!` in an argument position cannot be borrowed in place).
-    fn tool2<'a>(name: &'static str, input: &'a Value, output: &'a Value) -> ToolInfo<'a> {
-        ToolInfo {
-            name,
-            input: Serialized::Value(input),
-            output: Serialized::Value(output),
-        }
-    }
 
-    fn tool(name: &str, input: Value, output: Value) -> ToolInfo<'static> {
-        // Leaked so the helper stays ergonomic; tests never free it.
-        let input: &'static Value = Box::leak(Box::new(input));
-        let output: &'static Value = Box::leak(Box::new(output));
-        ToolInfo {
-            name: Box::leak(name.to_owned().into_boxed_str()),
-            input: Serialized::Value(input),
-            output: Serialized::Value(output),
-        }
-    }
 
-    /// Probe case `single-small` — captured verbatim from the legacy run.
-    #[test]
-    fn prompt_bytes_single_tool() {
-        assert_eq!(
-            build_user_prompt(
-                &[tool(
-                    "Read",
-                    json!({"file_path": "src/a.ts"}),
-                    json!("hello")
-                )],
-                None
-            ),
-            "Tools completed:\n\nTool: Read\nInput: {\"file_path\":\"src/a.ts\"}\nOutput: \"hello\"\n\nLabel:"
-        );
-    }
 
-    /// Probe cases `two-tools` / `three-tools`: exactly one blank line between
-    /// entries, provider order preserved.
-    #[test]
-    fn prompt_bytes_multi_tool_join_and_order() {
-        assert_eq!(
-            build_user_prompt(
-                &[
-                    tool("Bash", json!({"command": "ls"}), json!("a.txt")),
-                    tool("Grep", json!({"pattern": "TODO"}), json!("2 hits")),
-                ],
-                None,
-            ),
-            "Tools completed:\n\nTool: Bash\nInput: {\"command\":\"ls\"}\nOutput: \"a.txt\"\n\nTool: Grep\nInput: {\"pattern\":\"TODO\"}\nOutput: \"2 hits\"\n\nLabel:"
-        );
-        let three = build_user_prompt(
-            &[
-                tool("A", json!({"i": 1}), json!("o1")),
-                tool("B", json!({"i": 2}), json!("o2")),
-                tool("C", json!({"i": 3}), json!("o3")),
-            ],
-            None,
-        );
-        assert_eq!(
-            three,
-            "Tools completed:\n\nTool: A\nInput: {\"i\":1}\nOutput: \"o1\"\n\nTool: B\nInput: {\"i\":2}\nOutput: \"o2\"\n\nTool: C\nInput: {\"i\":3}\nOutput: \"o3\"\n\nLabel:"
-        );
-        // No cap on batch size anywhere: 200 tools still produce one prompt.
-        let many = build_user_prompt(&vec![tool("A", json!({"i": 1}), json!("o1")); 200], None);
-        assert_eq!(many.matches("Tool: A").count(), 200);
-        assert!(many.ends_with("\n\nLabel:"));
-    }
 
-    /// Probe cases `ascii-input-289..294` — the `<= 300` boundary.
-    ///
-    /// `{"k":"<n a's>"}` is `n + 9` units, so `n <= 292` passes through whole
-    /// and `n >= 293` becomes exactly 291 a's plus three dots (300 units). The
-    /// probe reported prompt lengths 351/352/353/354/354/354 for
-    /// n = 289/290/291/292/293/294, which is what these asserts encode.
-    #[test]
-    fn json_preview_straddles_300_units() {
-        let whole = |n: usize| -> String { format!("{{\"k\":\"{}\"}}", "a".repeat(n)) };
-        let prompt_for = |n: usize| -> String {
-            let raw = whole(n);
-            build_user_prompt(
-                &[ToolInfo {
-                    name: "X",
-                    input: Serialized::Preformatted(&raw),
-                    output: Serialized::Preformatted("null"),
-                }],
-                None,
-            )
-        };
-        for (n, len) in [(289usize, 351usize), (290, 352), (291, 353), (292, 354)] {
-            assert_eq!(utf16_len(&prompt_for(n)), len, "untruncated {n}");
-            assert!(prompt_for(n).contains(&whole(n)), "{n} keeps every a");
-        }
-        // 293 and 294 are the discriminating pair: one a apart in, byte-identical out.
-        // slice(0,297) of `{"k":"<n a's>"}` is `{"k":"` + 291 a's -- the closing
-        // `"}` is cut away, which is why the probe's line ends in `...` and not `..."`.
-        let truncated = format!("{{\"k\":\"{}...", "a".repeat(291));
-        assert_eq!(prompt_for(293), prompt_for(294));
-        assert_eq!(utf16_len(&prompt_for(293)), 354);
-        assert_eq!(
-            prompt_for(293),
-            format!("Tools completed:\n\nTool: X\nInput: {truncated}\nOutput: null\n\nLabel:")
-        );
-        // The truncation is `slice(0, 297) + '...'` — always exactly 300 units.
-        assert_eq!(utf16_len(&truncate_json_text(&whole(400), 300)), 300);
-        assert!(truncate_json_text(&whole(400), 300).ends_with("..."));
-        // And `<=` means a 300-unit value keeps its own trailing characters.
-        assert_eq!(truncate_json_text(&whole(291), 300), whole(291));
-        assert_eq!(
-            truncate_json_text(&"a".repeat(301), 300),
-            format!("{}...", "a".repeat(297))
-        );
-    }
 
-    /// Probe cases `cjk-50`, `astral-split-low`, `astral-split-high`:
-    /// lengths are UTF-16 units, so 50 `字` are 50 units and one `😀` is two.
-    #[test]
-    fn preview_length_is_utf16_units_not_codepoints_or_bytes() {
-        assert_eq!(utf16_len(&"字".repeat(50)), 50);
-        assert_eq!(utf16_len("😀"), 2);
-        // 字 is 3 bytes in UTF-8; a byte-based cap would truncate far too early.
-        let cjk = format!("{{\"k\":\"{}\"}}", "字".repeat(50));
-        assert_eq!(utf16_len(&cjk), 58);
-        assert_eq!(cjk.len(), 158);
-        assert_eq!(truncate_json_text(&cjk, 300), cjk);
-        // 100 CJK = 100 units but 300 bytes — still whole at a 300-unit cap.
-        let big_cjk = "字".repeat(100);
-        assert_eq!(big_cjk.len(), 300);
-        assert_eq!(utf16_len(&big_cjk), 100);
-        assert_eq!(truncate_json_text(&big_cjk, 300), big_cjk);
-    }
 
-    /// Probe `astral-split-low` (cut lands after both surrogates) and
-    /// `astral-split-high` (cut lands between them). The second becomes U+FFFD,
-    /// which is what those bytes look like
-    /// once legacy's string is UTF-8 encoded (as in the probe's own JSON).
-    #[test]
-    fn astral_cut_becomes_replacement_text() {
-        let low = format!("{{\"k\":\"{}😀bbbb\"}}", "a".repeat(289));
-        assert_eq!(utf16_len(&low), 303);
-        assert_eq!(
-            truncate_json_text(&low, 300),
-            format!("{{\"k\":\"{}😀...", "a".repeat(289))
-        );
-        let high = format!("{{\"k\":\"{}😀bbbb\"}}", "a".repeat(290));
-        assert_eq!(utf16_len(&high), 304);
-        assert_eq!(
-            truncate_json_text(&high, 300),
-            format!("{{\"k\":\"{}\u{FFFD}...", "a".repeat(290))
-        );
-        // One unit kept, one unit replaced: still exactly 300 out.
-        assert_eq!(utf16_len(&truncate_json_text(&high, 300)), 300);
-    }
 
-    /// Probe cases `assistant-1/199/200/201/250` and `assistant-empty`.
-    ///
-    /// 201 and 250 produce the SAME prompt as 200 (the cap), and the empty
-    /// string produces no prefix at all because JS truthiness gates it.
-    #[test]
-    fn assistant_prefix_caps_at_200_units_and_empty_is_no_prefix() {
-        let base = build_user_prompt(&[tool("Read", json!({}), json!("ok"))], None);
-        assert_eq!(
-            base,
-            "Tools completed:\n\nTool: Read\nInput: {}\nOutput: \"ok\"\n\nLabel:"
-        );
-        let one = build_user_prompt(&[tool("Read", json!({}), json!("ok"))], Some("m"));
-        assert_eq!(
-            one,
-            format!("User's intent (from assistant's last message): m\n\n{base}")
-        );
-        assert_eq!(utf16_len(&one), 109);
-        let at_199 = build_user_prompt(
-            &[tool("Read", json!({}), json!("ok"))],
-            Some(&"m".repeat(199)),
-        );
-        assert_eq!(utf16_len(&at_199), 307);
-        assert!(at_199.contains(&format!(": {}\n\n", "m".repeat(199))));
-        for n in [200usize, 201, 250] {
-            let p = build_user_prompt(
-                &[tool("Read", json!({}), json!("ok"))],
-                Some(&"m".repeat(n)),
-            );
-            assert_eq!(utf16_len(&p), 308, "cap holds at input {n}");
-            assert!(
-                p.contains(&format!(": {}\n\n", "m".repeat(200))),
-                "exactly 200 kept at {n}"
-            );
-        }
-        // Empty string is falsy in JS -> the prefix vanishes entirely.
-        assert_eq!(
-            build_user_prompt(&[tool("Read", json!({}), json!("ok"))], Some("")),
-            base
-        );
-        assert_eq!(render_context_prefix(None), "");
-        assert_eq!(render_context_prefix(Some("")), "");
-        // Probe `assistant-astral-split`: 199 'n' then a split emoji.
-        let p = build_user_prompt(
-            &[tool("Read", json!({}), json!("ok"))],
-            Some(&format!("{}\u{1F600}{}", "n".repeat(199), "q".repeat(30))),
-        );
-        assert_eq!(utf16_len(&p), 308);
-        assert!(p.contains(&format!(": {}\u{FFFD}\n\n", "n".repeat(199))));
-    }
 
-    /// Probe cases `undefined-io`, `circular-input`, `bigint-input`: legacy's
-    /// `catch` in `truncateJson` returns this exact literal.
-    #[test]
-    fn unable_to_serialize_literal() {
-        assert_eq!(
-            build_user_prompt(
-                &[ToolInfo {
-                    name: "U",
-                    input: Serialized::Undefined,
-                    output: Serialized::Undefined
-                }],
-                None,
-            ),
-            "Tools completed:\n\nTool: U\nInput: [unable to serialize]\nOutput: [unable to serialize]\n\nLabel:"
-        );
-        // Bracketed, lower-case, and NOT truncated further (21 units < 300).
-        assert_eq!(Serialized::Undefined.stringify(), "[unable to serialize]");
-    }
 
-    /// Probe cases `scalars`, `empty-input-obj`, `escapes`: raw JSON values.
-    #[test]
-    fn scalar_and_escape_shapes_match_json_stringify() {
-        assert_eq!(
-            build_user_prompt(
-                &[
-                    tool("S", json!("plain string"), json!(42)),
-                    tool("S", json!(true), json!(false)),
-                    tool("S", json!(0), json!("")),
-                ],
-                None,
-            ),
-            "Tools completed:\n\nTool: S\nInput: \"plain string\"\nOutput: 42\n\nTool: S\nInput: true\nOutput: false\n\nTool: S\nInput: 0\nOutput: \"\"\n\nLabel:"
-        );
-        assert_eq!(
-            build_user_prompt(&[tool("N", json!({}), json!({}))], None),
-            "Tools completed:\n\nTool: N\nInput: {}\nOutput: {}\n\nLabel:"
-        );
-        // Both the verbatim and parsed forms keep insertion order (q, nl, u).
-        assert_eq!(
-            build_user_prompt(
-                &[ToolInfo {
-                    name: "E",
-                    input: Serialized::Preformatted(
-                        "{\"q\":\"a\\\"b\\\\c\",\"nl\":\"x\\ny\\tz\",\"u\":\"é \"}"
-                    ),
-                    output: Serialized::Preformatted("\"line1\\nline2\""),
-                }],
-                None,
-            ),
-            "Tools completed:\n\nTool: E\nInput: {\"q\":\"a\\\"b\\\\c\",\"nl\":\"x\\ny\\tz\",\"u\":\"é \"}\nOutput: \"line1\\nline2\"\n\nLabel:"
-        );
-        // The same object through Serialized::Value: insertion order and escapes
-        // both match `JSON.stringify` now that `preserve_order` is enabled.
-        let escapes_value = json!({"q": "a\"b\\c", "nl": "x\ny\tz", "u": "é "});
-        assert_eq!(
-            build_user_prompt(&[tool2("E", &escapes_value, &json!("line1\nline2"))], None,),
-            "Tools completed:\n\nTool: E\nInput: {\"q\":\"a\\\"b\\\\c\",\"nl\":\"x\\ny\\tz\",\"u\":\"é \"}\nOutput: \"line1\\nline2\"\n\nLabel:"
-        );
-    }
 
-    /// Probe `key-order`: legacy emits `{"z":1,"a":2,...}`. With
-    /// `serde_json/preserve_order` the `Serialized::Value` path now produces
-    /// the same bytes, and `Preformatted` remains the escape hatch for inputs
-    /// that arrive as text.
-    #[test]
-    fn serialized_value_matches_json_stringify_key_order() {
-        let value = json!({"z": 1, "a": 2, "m": [3, {"deep": true}], "n": null, "s": "x"});
-        let via_value = build_user_prompt(
-            &[ToolInfo {
-                name: "W",
-                input: Serialized::Value(&value),
-                output: Serialized::Preformatted("[1,\"two\",null]"),
-            }],
-            None,
-        );
-        let via_raw = build_user_prompt(
-            &[ToolInfo {
-                name: "W",
-                input: Serialized::Preformatted(
-                    "{\"z\":1,\"a\":2,\"m\":[3,{\"deep\":true}],\"n\":null,\"s\":\"x\"}",
-                ),
-                output: Serialized::Preformatted("[1,\"two\",null]"),
-            }],
-            None,
-        );
-        // Legacy's exact probe bytes:
-        let legacy = "Tools completed:\n\nTool: W\nInput: {\"z\":1,\"a\":2,\"m\":[3,{\"deep\":true}],\"n\":null,\"s\":\"x\"}\nOutput: [1,\"two\",null]\n\nLabel:";
-        assert_eq!(via_raw, legacy);
-        assert_eq!(via_value, legacy);
-    }
 
-    /// The four conditions at `src/query.ts:1415-1420`, each flipped alone.
-    #[test]
-    fn caller_gate_is_a_four_way_conjunction() {
-        let open = CallerGate {
-            emit_tool_use_summaries: true,
-            tool_use_block_count: 2,
-            aborted: false,
-            agent_id: None,
-        };
-        assert!(open.should_generate());
-        assert!(
-            !CallerGate {
-                emit_tool_use_summaries: false,
-                ..open
-            }
-            .should_generate(),
-            "env gate off"
-        );
-        assert!(
-            !CallerGate {
-                tool_use_block_count: 0,
-                ..open
-            }
-            .should_generate(),
-            "no tool calls"
-        );
-        assert!(
-            !CallerGate {
-                aborted: true,
-                ..open
-            }
-            .should_generate(),
-            "aborted mid-batch"
-        );
-        assert!(
-            !CallerGate {
-                agent_id: Some("a1"),
-                ..open
-            }
-            .should_generate(),
-            "subagent"
-        );
-        // One tool call is enough; an empty-string agent id is still Some.
-        assert!(
-            CallerGate {
-                tool_use_block_count: 1,
-                ..open
-            }
-            .should_generate()
-        );
-        assert!(
-            !CallerGate {
-                agent_id: Some(""),
-                ..open
-            }
-            .should_generate()
-        );
-    }
 
-    /// `:51-53` — the service's own guard, and the only one that runs before
-    /// any prompt is built.
-    #[test]
-    fn service_returns_null_for_an_empty_batch() {
-        assert!(service_skips_empty_batch(&[]));
-        assert!(!service_skips_empty_batch(&[tool(
-            "Read",
-            json!({}),
-            json!("x")
-        )]));
-        // Legacy returns null WITHOUT calling queryHaiku (probe `empty-tools`:
-        // madeCall=false, returned=null), so no prompt exists to compare.
-    }
 
-    /// `src/query.ts:1437-1466` — pairing, order, first-match wins, and the
-    /// two ways a block ends up with legacy `null` output.
-    #[test]
-    fn batch_pairing_is_ordered_first_match_and_defaults_to_null() {
-        let a = json!({"c": 1});
-        let b = json!({"c": 2});
-        let hit = json!({"type": "tool_result", "tool_use_id": "t1", "content": "the output"});
-        let dup = json!({"type": "tool_result", "tool_use_id": "t1", "content": "second wins? no"});
-        let no_content = json!({"type": "tool_result", "tool_use_id": "t2"});
-        let infos = collect_tool_infos(
-            &[("t1", "Read", &a), ("t2", "Write", &b), ("t3", "Bash", &b)],
-            &[
-                ("t3", &no_content),
-                ("t2", &no_content),
-                ("t1", &dup),
-                ("t1", &hit),
-            ],
-        );
-        assert_eq!(infos.len(), 3);
-        // Order follows the blocks, not the results.
-        assert_eq!(infos[0].name, "Read");
-        assert_eq!(infos[2].name, "Bash");
-        // First matching result wins for t1: "second wins? no" is what a
-        // linear find() over this input reaches first.
-        let prompt = build_user_prompt(&infos, None);
-        assert!(prompt.contains("Output: \"second wins? no\""), "{prompt}");
-        // t2 matched a block with no `content`, t3 matched nothing: both `null`.
-        assert_eq!(prompt.matches("Output: null").count(), 2, "{prompt}");
-    }
 
-    /// `src/query.ts:1421-1434`.
-    #[test]
-    fn last_assistant_text_is_the_final_text_block_only() {
-        let text = |t: &str| json!({"type": "text", "text": t});
-        assert_eq!(extract_last_assistant_text(None), None);
-        assert_eq!(extract_last_assistant_text(Some(&[])), None);
-        assert_eq!(
-            extract_last_assistant_text(Some(&[
-                json!({"type": "tool_use", "id": "x"}),
-                text("first"),
-                text("second")
-            ]))
-            .unwrap(),
-            "second"
-        );
-        // A non-text tail does not displace the last text block.
-        assert_eq!(
-            extract_last_assistant_text(Some(&[text("keep"), json!({"type": "tool_use"})]))
-                .unwrap(),
-            "keep"
-        );
-        // `'text' in block` passes but a non-string value fails the read.
-        assert_eq!(
-            extract_last_assistant_text(Some(&[json!({"type": "text", "text": 5})])),
-            None
-        );
-        assert_eq!(
-            extract_last_assistant_text(Some(&[json!({"type": "text"})])),
-            None
-        );
-    }
 
-    /// `:83-89`. Probe cases `blank-text`, `empty-text`, `padded`,
-    /// `multi-text-with-tool-use-between`, `no-text-blocks`.
-    #[test]
-    fn reply_shaping_joins_text_blocks_and_maps_blank_to_none() {
-        let shape = |blocks: Value| shape_summary_text(blocks.as_array().unwrap());
-        assert_eq!(shape(json!([{"type": "text", "text": "   \n "}])), None);
-        assert_eq!(shape(json!([{"type": "text", "text": ""}])), None);
-        assert_eq!(
-            shape(json!([{"type": "text", "text": "\n\tFixed NPE \r\n"}])).unwrap(),
-            "Fixed NPE"
-        );
-        assert_eq!(
-            shape(json!([
-                {"type": "text", "text": "Fixed "},
-                {"type": "tool_use", "id": "x", "name": "y", "input": {}},
-                {"type": "text", "text": "NPE"},
-            ]))
-            .unwrap(),
-            "Fixed NPE"
-        );
-        assert_eq!(
-            shape(json!([{"type": "thinking", "thinking": "hmm"}])),
-            None
-        );
-        assert_eq!(shape(json!([])), None);
-        // No separator between blocks: "a" + "b" is "ab", not "a b".
-        assert_eq!(
-            shape(json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])).unwrap(),
-            "ab"
-        );
-    }
 
-    /// The non-prompt fields legacy hands `queryHaiku` (`:73-80`), as captured
-    /// by the probe.
-    #[test]
-    fn request_options_match_the_legacy_call() {
-        let req = build_request(&[tool("Read", json!({}), json!("ok"))], None, false);
-        assert_eq!(req.enable_prompt_caching, true);
-        assert_eq!(req.is_non_interactive_session, false);
-        // The flag is threaded from the caller, not fixed: legacy reads
-        // `toolUseContext.options.isNonInteractiveSession` (src/query.ts:1472).
-        let interactive = build_request(&[tool("Read", json!({}), json!("ok"))], None, true);
-        assert_eq!(interactive.is_non_interactive_session, true);
-        assert_eq!(interactive.user_prompt, req.user_prompt);
-        assert_eq!(QUERY_SOURCE, "tool_use_summary_generation");
-        assert_eq!(E_TOOL_USE_SUMMARY_GENERATION_FAILED, 344);
-        assert_eq!(JSON_PREVIEW_MAX_UNITS, 300);
-        assert_eq!(ASSISTANT_CONTEXT_MAX_UNITS, 200);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

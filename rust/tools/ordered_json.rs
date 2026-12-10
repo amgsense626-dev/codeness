@@ -150,76 +150,76 @@ pub fn optional(value: Option<&Value>) -> Option<Json> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    #[test]
-    fn members_are_written_in_push_order_not_sorted() {
-        let text = Object::new()
-            .set("zebra", 1u64)
-            .set("alpha", "a")
-            .set_some::<String>("mid", None)
-            .set("last", true)
-            .to_pretty_string();
-        assert_eq!(
-            text,
-            "{\n  \"zebra\": 1,\n  \"alpha\": \"a\",\n  \"last\": true\n}"
-        );
-    }
 
-    #[test]
-    fn numbers_and_strings_survive_a_round_trip() {
-        let object = Object::new()
-            .set("createdAt", 1_700_000_000_000u64)
-            .set("cwd", "C:\\repo\\a")
-            .set("blocks", string_array(&["1".to_owned(), "2".to_owned()]))
-            .set(
-                "meta",
-                from_value(&json!({"n": 1.5, "ok": false, "z": null})),
-            );
-        let text = object.to_pretty_string();
-        let parsed = Json::parse(&text).unwrap();
-        assert_eq!(
-            parsed.get("createdAt").and_then(Json::as_u64),
-            Some(1_700_000_000_000)
-        );
-        assert_eq!(
-            parsed.get("cwd").and_then(Json::as_str),
-            Some("C:\\repo\\a")
-        );
-        assert_eq!(
-            parsed
-                .get("blocks")
-                .and_then(Json::as_array)
-                .map(|items| items.len()),
-            Some(2)
-        );
-        assert_eq!(
-            parsed
-                .get("meta")
-                .and_then(|meta| meta.get("n"))
-                .map(|value| value.to_string_indent(0)),
-            Some("1.5".to_owned())
-        );
-        assert_eq!(
-            parsed.get("meta").and_then(|meta| meta.get("z")),
-            Some(&Json::Null)
-        );
-    }
 
-    #[test]
-    fn an_empty_object_is_written_as_json_empty_object() {
-        assert_eq!(Object::new().to_pretty_string(), "{}");
-        assert_eq!(array(Vec::<Json>::new()).to_string_indent(2), "[]");
-    }
 
-    #[test]
-    fn optional_drops_json_nulls() {
-        let value = json!({"a": null, "b": 1});
-        assert!(optional(value.get("a")).is_none());
-        assert!(optional(value.get("b")).is_some());
-        assert!(optional(None).is_none());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

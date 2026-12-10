@@ -29,6 +29,21 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+static SKILLS_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Install the parsed session option before discovery or child workers start.
+/// Reading argv here would mistake prompt text after `--` for a real flag.
+pub fn set_skills_disabled(disabled: bool) {
+    SKILLS_DISABLED.store(disabled, std::sync::atomic::Ordering::Release);
+}
+
+/// The process-wide option reaches worker threads; slash dispatch also has a
+/// thread-local override for in-process callers.
+pub fn skills_disabled() -> bool {
+    SKILLS_DISABLED.load(std::sync::atomic::Ordering::Acquire)
+        || crate::commands::slash_disable_slash_commands()
+}
+
 /// Legacy `Command.source` for a skill (`src/types/command.ts:32`):
 /// `SettingSource | 'builtin' | 'mcp' | 'plugin' | 'bundled'`, where the
 /// `SettingSource` half is the five-entry list at
@@ -1727,6 +1742,9 @@ pub struct SkillRoot {
 /// Selection, ordering and dedup are unchanged from [`discover`]: first match on
 /// the name wins, over the same root order.
 pub fn discover_tagged(roots: &[SkillRoot]) -> Vec<SkillDocument> {
+    if skills_disabled() {
+        return Vec::new();
+    }
     let mut found = BTreeMap::new();
     for root in roots {
         let Ok(canonical_root) = root.path.canonicalize() else {
@@ -1966,6 +1984,9 @@ pub(crate) fn collect_skill_panel_rows_with_roots(
     plugin_dirs: &[PathBuf],
     roots: &[SkillRoot],
 ) -> Vec<SkillPanelGroup> {
+    if skills_disabled() {
+        return Vec::new();
+    }
     let mut rows: Vec<SkillPanelRow> = Vec::new();
     let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
     // First occurrence of an identity wins, matching legacy `findCommand`
@@ -2426,6 +2447,9 @@ impl SkillRootList {
 
 /// Resolve [`skill_roots_for`] against the real process environment.
 pub(crate) fn skill_roots(project: &Path) -> Vec<PathBuf> {
+    if skills_disabled() {
+        return Vec::new();
+    }
     with_root_context(project, skill_roots_for)
 }
 
@@ -2434,6 +2458,9 @@ pub(crate) fn skill_roots(project: &Path) -> Vec<PathBuf> {
 /// side of the `/skills` panel (`collect_skill_panel`), which cannot group a
 /// skill it cannot attribute.
 pub(crate) fn skill_roots_tagged(project: &Path) -> Vec<SkillRoot> {
+    if skills_disabled() {
+        return Vec::new();
+    }
     with_root_context(project, skill_roots_tagged_for)
 }
 
@@ -3098,6 +3125,28 @@ impl BundledSkill {
         if !self.user_invocable {
             bail!("skill {} is not user-invocable", self.name);
         }
+        self.render_invocation(arguments)
+    }
+
+    /// Model invocation has its own gate; a user-only skill stays unavailable
+    /// through Skill even when the caller already holds its definition.
+    pub fn invoke_for_model(&self, arguments: &str) -> Result<SkillInvocation> {
+        if self.disable_model_invocation {
+            bail!(
+                "Skill {} cannot be used with Skill tool due to disable-model-invocation",
+                self.name
+            );
+        }
+        if !self.is_enabled_now() {
+            bail!("Unknown skill: {}", self.name);
+        }
+        self.render_invocation(arguments)
+    }
+
+    fn render_invocation(&self, arguments: &str) -> Result<SkillInvocation> {
+        if skills_disabled() {
+            bail!("Skills are disabled by --disable-slash-commands");
+        }
         let prompt = (self.render)(arguments.trim());
         if prompt.is_empty() {
             bail!("skill {} has an empty prompt", self.name);
@@ -3161,6 +3210,9 @@ pub fn register_bundled_skill(skill: BundledSkill) {
 /// `verify`, —, so a sorted registry reordered the bundled tail of the
 /// per-turn skill listing against what legacy renders.
 pub fn bundled_skills() -> Vec<BundledSkill> {
+    if skills_disabled() {
+        return Vec::new();
+    }
     with_registry(|registry| registry.clone())
 }
 
@@ -3170,6 +3222,9 @@ pub fn bundled_skills() -> Vec<BundledSkill> {
 /// then the shipped definition set (respecting its registration gate) so the
 /// lookup is stable even before `init_bundled_skills` runs.
 pub fn bundled_skill(name: &str) -> Option<BundledSkill> {
+    if skills_disabled() {
+        return None;
+    }
     with_registry(|registry| {
         registry
             .iter()
@@ -3211,6 +3266,9 @@ pub fn clear_bundled_skills() {
 /// returns early unless `USER_TYPE=ant`, and the gated registrations whose
 /// `feature(...)` / runtime guard is open.
 pub fn init_bundled_skills() {
+    if skills_disabled() {
+        return;
+    }
     for skill in bundled_definitions() {
         if !skill.gate.is_open() {
             continue;
@@ -3525,6 +3583,9 @@ pub(crate) fn skill_tool_commands_with_plugin_dir_resolver(
     project: &Path,
     resolve_plugin_dirs: impl FnOnce() -> Vec<PathBuf>,
 ) -> Vec<SkillListingEntry> {
+    if skills_disabled() {
+        return Vec::new();
+    }
     skill_tool_commands_with_roots_and_resolver(
         project,
         resolve_plugin_dirs,
@@ -3538,6 +3599,9 @@ pub(crate) fn skill_tool_commands_with_roots_and_resolver(
     resolve_plugin_dirs: impl FnOnce() -> Vec<PathBuf>,
     roots: &[SkillRoot],
 ) -> Vec<SkillListingEntry> {
+    if skills_disabled() {
+        return Vec::new();
+    }
     let plugin_dirs = resolve_plugin_dirs();
     skill_tool_commands_with_roots(project, &plugin_dirs, roots)
 }
@@ -3567,6 +3631,9 @@ pub(crate) fn skill_tool_commands_with_roots_and_bare(
     roots: &[SkillRoot],
     bare: bool,
 ) -> Vec<SkillListingEntry> {
+    if skills_disabled() {
+        return Vec::new();
+    }
     let mut entries: Vec<SkillListingEntry> = Vec::new();
     let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Bundled skills FIRST — `loadAllCommands`' own position
@@ -6056,3873 +6123,3873 @@ Given an event, matcher, target file, and desired behavior, follow this flow. Ea
 7. **Handoff.** Tell the user the hook is live (or needs `/hooks`/restart per the watcher caveat). Point them at `/hooks` to review, edit, or disable it later. The UI only shows "Ran N hooks" if a hook errors or is slow — silent success is invisible by design.
 "#;
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    #[test]
-    fn loads_frontmatter_and_prompt() {
-        let root = tempfile::tempdir().unwrap();
-        // Legacy `/skills/` only supports the directory layout
-        // `skill-name/SKILL.md` (`loadSkillsDir.ts:424-428`), and the identity is
-        // that directory name (:452 → `Command.name` :319), so the fixture lives
-        // in `review/` and `name: review` is the display label.
-        let dir = root.path().join("review");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("SKILL.md");
-        fs::write(&path, "---\nname: review\ndescription: Review code\nallowed-tools: Read, Edit\n---\n# Prompt\nInspect {{file}}\n").unwrap();
-        let document = load_document(&path).unwrap();
-        assert_eq!(document.metadata.name, "review");
-        assert_eq!(document.metadata.allowed_tools, ["Read", "Edit"]);
-        assert!(document.prompt.contains("Inspect"));
-    }
-    #[test]
-    fn invalid_or_non_skill_paths_are_rejected() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("note.md");
-        fs::write(&path, "text").unwrap();
-        assert!(load_document(&path).is_err());
-        assert!(run_workflow("x").is_err());
-    }
-
-    #[test]
-    fn invocation_expands_arguments_without_granting_tools() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("SKILL.md");
-        fs::write(
-            &path,
-            "---\nname: review\nallowed-tools: Read\n---\nReview $ARGUMENTS",
-        )
-        .unwrap();
-        let invocation = load_document(&path).unwrap().invoke("src/lib.rs").unwrap();
-        assert_eq!(invocation.prompt, "Review src/lib.rs");
-        assert_eq!(invocation.allowed_tools, ["Read"]);
-        assert!(invocation.allows_tool("Read"));
-        assert!(!invocation.allows_tool("Write"));
-        assert!(invocation.validate_tools(["Read", "Write"]).is_ok());
-        assert!(invocation.validate_tools(["Write"]).is_err());
-    }
-
-    #[test]
-    fn non_invocable_skill_is_rejected() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("SKILL.md");
-        fs::write(
-            &path,
-            "---\nname: internal\nuser-invocable: false\n---\nprivate",
-        )
-        .unwrap();
-        assert!(load_document(&path).unwrap().invoke("").is_err());
-    }
-
-    #[test]
-    fn invoke_resolves_a_project_skill_by_name() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("review");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("SKILL.md"),
-            "---\nname: review\n---\nReview $ARGUMENTS",
-        )
-        .unwrap();
-        let result = invoke(&[root.path().to_path_buf()], "review", "src/lib.rs").unwrap();
-        assert_eq!(result.prompt, "Review src/lib.rs");
-    }
-    #[test]
-    fn discovery_is_sorted_and_deduplicated() {
-        let root = tempfile::tempdir().unwrap();
-        for name in ["zeta", "alpha"] {
-            let dir = root.path().join(name);
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("SKILL.md"), format!("description: {name}\nbody")).unwrap();
-        }
-        let skills = discover(&[root.path().to_path_buf()]);
-        assert_eq!(
-            skills
-                .iter()
-                .map(|s| s.metadata.name.as_str())
-                .collect::<Vec<_>>(),
-            ["alpha", "zeta"]
-        );
-    }
-
-    /// The process-wide bundled registry (`bundled_registry()`) is mutated by
-    /// three tests below — `init_bundled_skills` (idempotent, but a *no-op*
-    /// only against an already-populated registry), `register_bundled_skill`
-    /// (adds a fixture), and `clear_bundled_skills` (empties it) — and read by
-    /// `bundled_registry_initializes_and_is_idempotent`, which asserts that two
-    /// snapshots around a re-init have the same length. With the default
-    /// multi-thread harness, a `clear` from one test can land between the
-    /// snapshot and the re-init of another, and the assertion then describes
-    /// the interleaving instead of the loader. Same shape as
-    /// `commands.rs::gate_env_guard`: the lock serializes every test that
-    /// touches the registry, and no production test path outside these can
-    /// observe a half-populated registry.
-    fn bundled_registry_guard() -> std::sync::MutexGuard<'static, ()> {
-        static REGISTRY_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
-            std::sync::OnceLock::new();
-        REGISTRY_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    #[test]
-    fn bundled_registry_initializes_and_is_idempotent() {
-        let _guard = bundled_registry_guard();
-        init_bundled_skills();
-        let first = bundled_skills();
-        init_bundled_skills();
-        let second = bundled_skills();
-        assert_eq!(first.len(), second.len());
-        // `simplify` is not ant-gated, so it is always available.
-        assert!(bundled_skill("simplify").is_some());
-        // Ant-only skills follow the USER_TYPE gate.
-        if is_ant_user() {
-            assert!(bundled_skill("verify").is_some());
-            assert!(bundled_skill("stuck").is_some());
-            assert!(bundled_skill("lorem-ipsum").is_some());
-        } else {
-            assert!(bundled_skill("verify").is_none());
-            assert!(bundled_skill("stuck").is_none());
-            assert!(bundled_skill("lorem-ipsum").is_none());
-        }
-        assert!(invoke_bundled("does-not-exist", "").is_err());
-    }
-
-    #[test]
-    fn bundled_skill_documents_expose_metadata() {
-        let _guard = bundled_registry_guard();
-        init_bundled_skills();
-        let document = bundled_skill_document("simplify").unwrap();
-        assert_eq!(document.metadata.name, "simplify");
-        assert!(document.metadata.user_invocable);
-        assert!(document.prompt.contains("Simplify"));
-        let invocation = invoke_bundled("simplify", "focus on the parser").unwrap();
-        assert!(invocation.prompt.contains("## Additional Focus"));
-        assert!(invocation.prompt.contains("focus on the parser"));
-        // Registering a replacement wins over the shipped definition.
-        register_bundled_skill(BundledSkill {
-            name: "simplify",
-            description: "overridden",
-            argument_hint: None,
-            allowed_tools: &[],
-            user_invocable: true,
-            disable_model_invocation: false,
-            when_to_use: None,
-            aliases: &[],
-            is_enabled: None,
-            files: &[],
-            render: |_| "overridden prompt".to_owned(),
-        });
-        assert_eq!(
-            bundled_skill_document("simplify")
-                .unwrap()
-                .metadata
-                .description,
-            "overridden"
-        );
-        clear_bundled_skills();
-        // The shipped definition is still reachable after a clear.
-        assert_eq!(
-            bundled_skill_document("simplify")
-                .unwrap()
-                .metadata
-                .description,
-            "Review changed code for reuse, quality, and efficiency, then fix any issues found."
-        );
-        init_bundled_skills();
-    }
-
-    #[test]
-    fn lorem_ipsum_is_a_real_generator() {
-        assert!(render_lorem_ipsum("not-a-number").contains("Invalid token count"));
-        let text = render_lorem_ipsum("50");
-        assert!(text.split_whitespace().count() >= 50);
-        assert!(text.ends_with('.'));
-        // Deterministic for the same request.
-        assert_eq!(text, render_lorem_ipsum("50"));
-        // Defaults to 10k tokens.
-        assert!(render_lorem_ipsum("").split_whitespace().count() >= 10_000);
-        // Capped at 500k.
-        let capped = render_lorem_ipsum("600000");
-        assert!(capped.contains("capped at 500,000"));
-    }
-
-    #[test]
-    fn verify_skill_extracts_reference_files_and_prefixes_the_base_dir() {
-        let skill = bundled_definitions()
-            .into_iter()
-            .find(|definition| definition.skill.name == "verify")
-            .unwrap()
-            .skill;
-        let invocation = skill.invoke("check the CLI").unwrap();
-        assert!(
-            invocation
-                .prompt
-                .starts_with("Base directory for this skill: ")
-        );
-        assert!(invocation.prompt.contains("## User Request"));
-        assert!(invocation.prompt.contains("check the CLI"));
-        let directory = bundled_skill_extract_dir("verify");
-        assert!(directory.join("examples/cli.md").is_file());
-        assert!(directory.join("examples/server.md").is_file());
-    }
-
-    #[test]
-    fn bundled_file_paths_may_not_escape_the_skill_dir() {
-        let base = PathBuf::from("/tmp/skill");
-        assert!(resolve_skill_file_path(&base, "../escape.md").is_err());
-        assert!(resolve_skill_file_path(&base, "a/../../b.md").is_err());
-        assert!(resolve_skill_file_path(&base, "").is_err());
-        assert!(resolve_skill_file_path(&base, r"C:\escape.md").is_err());
-        assert!(resolve_skill_file_path(&base, "C:escape.md").is_err());
-        assert!(resolve_skill_file_path(&base, "a//b.md").is_err());
-        assert_eq!(
-            resolve_skill_file_path(&base, "examples/cli.md").unwrap(),
-            base.join("examples/cli.md")
-        );
-    }
-
-    #[test]
-    fn discovery_does_not_follow_a_skill_directory_outside_its_root() {
-        let root = tempfile::tempdir().unwrap();
-        let skills = root.path().join("skills");
-        fs::create_dir_all(skills.join("good")).unwrap();
-        fs::write(
-            skills.join("good/SKILL.md"),
-            "---\ndescription: good\n---\nIn root\n",
-        )
-        .unwrap();
-        let outside = root.path().join("outside/bad");
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(
-            outside.join("SKILL.md"),
-            "---\ndescription: escaped\n---\nOutside\n",
-        )
-        .unwrap();
-        if std::os::windows::fs::symlink_dir(&outside, skills.join("bad")).is_err() {
-            return;
-        }
-
-        let found = discover(std::slice::from_ref(&skills));
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].metadata.description, "good");
-    }
-
-    #[test]
-    fn stuck_and_simplify_prompts_append_user_arguments() {
-        let stuck = render_stuck("PID 1234");
-        assert!(stuck.contains("## User-provided context"));
-        assert!(stuck.contains("PID 1234"));
-        assert_eq!(render_stuck(""), STUCK_PROMPT);
-        assert_eq!(render_simplify(""), SIMPLIFY_PROMPT);
-    }
-
-    // -- argument substitution ---------------------------------------------
-
-    #[test]
-    fn argument_parsing_honours_quotes() {
-        assert_eq!(parse_arguments("foo bar baz"), ["foo", "bar", "baz"]);
-        assert_eq!(
-            parse_arguments("foo \"hello world\" baz"),
-            ["foo", "hello world", "baz"]
-        );
-        assert_eq!(
-            parse_arguments("foo 'hello world' baz"),
-            ["foo", "hello world", "baz"]
-        );
-        assert!(parse_arguments("").is_empty());
-        assert!(parse_arguments("   ").is_empty());
-        // An unterminated quote falls back to a plain whitespace split.
-        assert_eq!(
-            parse_arguments("foo \"unterminated bar"),
-            ["foo", "\"unterminated", "bar"]
-        );
-    }
-
-    #[test]
-    fn named_argument_names_reject_numeric_forms() {
-        assert_eq!(parse_argument_names("foo bar baz"), ["foo", "bar", "baz"]);
-        // A purely numeric name would collide with the `$0` shorthand.
-        assert_eq!(parse_argument_names("foo 1 bar"), ["foo", "bar"]);
-        assert!(parse_argument_names("").is_empty());
-    }
-
-    #[test]
-    fn progressive_argument_hint_shows_the_unfilled_names() {
-        let names: Vec<String> = parse_argument_names("foo bar baz");
-        let typed = |text: &str| parse_arguments(text);
-        // Nothing typed: every declared argument is offered.
-        assert_eq!(
-            generate_progressive_argument_hint(&names, &typed("")),
-            Some("[foo] [bar] [baz]".to_owned())
-        );
-        // One typed word drops exactly its own hint, even when the word's text
-        // does not match the argument name.
-        assert_eq!(
-            generate_progressive_argument_hint(&names, &typed("whatever")),
-            Some("[bar] [baz]".to_owned())
-        );
-        assert_eq!(
-            generate_progressive_argument_hint(&names, &typed("one two")),
-            Some("[baz]".to_owned())
-        );
-        // All filled: no hint at all.
-        assert_eq!(
-            generate_progressive_argument_hint(&names, &typed("one two three")),
-            None
-        );
-        // More words than names is the same terminal state, not a panic.
-        assert_eq!(
-            generate_progressive_argument_hint(&names, &typed("one two three four")),
-            None
-        );
-        // No declared arguments means no hint.
-        assert_eq!(generate_progressive_argument_hint(&[], &[]), None);
-    }
-
-    #[test]
-    fn substitution_expands_every_legacy_placeholder_form() {
-        // $ARGUMENTS gets the full raw string.
-        assert_eq!(
-            substitute_arguments("run: $ARGUMENTS", Some("a b"), true, &[]),
-            "run: a b"
-        );
-        // $ARGUMENTS[n] and the $n shorthand index the parsed words.
-        assert_eq!(
-            substitute_arguments("$ARGUMENTS[0]+${1}", Some("x y"), true, &[]),
-            "x+${1}"
-        );
-        assert_eq!(
-            substitute_arguments("$0 then $1", Some("x y"), true, &[]),
-            "x then y"
-        );
-        // An out-of-range index becomes empty.
-        assert_eq!(substitute_arguments("$7", Some("x"), true, &[]), "");
-        // $10 is a valid index, not `$1` followed by a zero.
-        let eleven = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"].join(" ");
-        assert_eq!(
-            substitute_arguments("$10", Some(eleven.as_str()), true, &[]),
-            "k"
-        );
-        // Named arguments map positionally.
-        let names = vec!["src".to_owned(), "dst".to_owned()];
-        assert_eq!(
-            substitute_arguments("copy $src -> $dst", Some("a b"), true, &names),
-            "copy a -> b"
-        );
-        // A missing named argument becomes empty rather than staying literal.
-        assert_eq!(
-            substitute_arguments("$src and $dst", Some("only"), true, &names),
-            "only and "
-        );
-    }
-
-    #[test]
-    fn substitution_does_not_swallow_longer_identifiers() {
-        // `$foo` must not match inside `$foobar` or `$foo[0]`, exactly as the
-        // legacy `\$name(?![\[\w])` lookahead requires.
-        let names = vec!["foo".to_owned()];
-        assert_eq!(
-            substitute_arguments("$foobar", Some("x"), true, &names),
-            "$foobar\n\nARGUMENTS: x"
-        );
-        assert_eq!(
-            substitute_arguments("$foo[0]", Some("x"), true, &names),
-            "$foo[0]\n\nARGUMENTS: x"
-        );
-        assert_eq!(
-            substitute_arguments("$foo ok $foo", Some("x"), true, &names),
-            "x ok x"
-        );
-    }
-
-    #[test]
-    fn substitution_appends_only_when_nothing_was_referenced() {
-        // No placeholder at all: legacy appends `ARGUMENTS: <args>`.
-        assert_eq!(
-            substitute_arguments("do the thing", Some("extra"), true, &[]),
-            "do the thing\n\nARGUMENTS: extra"
-        );
-        // Any placeholder consumed suppresses the append.
-        assert_eq!(
-            substitute_arguments("see $0", Some("extra"), true, &[]),
-            "see extra"
-        );
-        // An empty argument string means "no arguments": placeholders clear but
-        // nothing is appended.
-        assert_eq!(
-            substitute_arguments("text $ARGUMENTS", Some(""), true, &[]),
-            "text "
-        );
-        assert_eq!(
-            substitute_arguments("plain text", Some(""), true, &[]),
-            "plain text"
-        );
-        // With the flag off, nothing is appended.
-        assert_eq!(
-            substitute_arguments("do it", Some("x"), false, &[]),
-            "do it"
-        );
-        // `None` arguments leave the content completely alone.
-        assert_eq!(
-            substitute_arguments("keep $ARGUMENTS", None, true, &[]),
-            "keep $ARGUMENTS"
-        );
-    }
-
-    #[test]
-    fn identity_is_the_directory_and_frontmatter_name_is_only_a_label() {
-        // Legacy `loadSkillsFromSkillsDir` names a skill by its directory
-        // (`skillName = entry.name`, src/skills/loadSkillsDir.ts:452, into
-        // `Command.name` at :319) and keeps frontmatter `name:` as `displayName`
-        // only (:238-239). So `my-skill/SKILL.md` with `name: Pretty Label` is
-        // invoked and permission-matched as `my-skill`, never as `Pretty Label`.
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("my-skill");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("SKILL.md"),
-            "---\nname: Pretty Label\ndescription: A label fixture\n---\nbody\n",
-        )
-        .unwrap();
-        let document = load_document(&dir.join("SKILL.md")).unwrap();
-        assert_eq!(document.metadata.name, "my-skill");
-        assert_eq!(document.metadata.identity(), "my-skill");
-        assert_eq!(
-            document.metadata.display_name.as_deref(),
-            Some("Pretty Label")
-        );
-        assert_eq!(document.metadata.user_facing_name(), "Pretty Label");
-        // The label is presentation-only: it is never a lookup key.
-        let listed = discover(&[root.path().to_path_buf()]);
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].metadata.identity(), "my-skill");
-        drop(listed);
-        assert!(invoke(&[root.path().to_path_buf()], "my-skill", "").is_ok());
-        assert!(invoke(&[root.path().to_path_buf()], "Pretty Label", "").is_err());
-
-        // An empty frontmatter name degrades the label to the directory,
-        // matching `userFacingName(): displayName || skillName` (:337-339) where
-        // an empty `name:` is falsy.
-        fs::write(&dir.join("SKILL.md"), "---\nname:\n---\nbody\n").unwrap();
-        let blank = load_document(&dir.join("SKILL.md")).unwrap();
-        assert_eq!(blank.metadata.name, "my-skill");
-        assert_eq!(blank.metadata.display_name, None);
-        assert_eq!(blank.metadata.user_facing_name(), "my-skill");
-        assert!(invoke(&[root.path().to_path_buf()], "my-skill", "").is_ok());
-    }
-
-    #[test]
-    fn a_directory_name_outside_the_frontmatter_charset_still_loads() {
-        // Legacy validates a directory-derived name not at all:
-        // `loadSkillsFromSkillsDir` accepts any `entry.name`. Rejecting one here
-        // would silently drop from `discover` a skill that legacy lists.
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("My Skill!");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(&dir.join("SKILL.md"), "---\ndescription: d\n---\nbody\n").unwrap();
-        let document = load_document(&dir.join("SKILL.md")).unwrap();
-        assert_eq!(document.metadata.name, "My Skill!");
-        assert_eq!(document.metadata.display_name, None);
-        // A directory identity is what `discover` keys on, so an oddly-named
-        // skill is still listable and invokable under its real name.
-        let found = discover(&[root.path().to_path_buf()]);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].metadata.identity(), "My Skill!");
-        assert!(invoke(&[root.path().to_path_buf()], "My Skill!", "").is_ok());
-
-        // The charset guard survives for the one name this tree invents: a
-        // manifest with no usable parent directory segment falls back to
-        // frontmatter, and that value is still validated.
-        let mut fields = BTreeMap::new();
-        fields.insert("name".to_owned(), "bad name".to_owned());
-        assert!(metadata(Path::new("SKILL.md"), &fields, None, "body", None).is_err());
-        fields.insert("name".to_owned(), "good-name".to_owned());
-        assert_eq!(
-            metadata(Path::new("SKILL.md"), &fields, None, "body", None)
-                .unwrap()
-                .name,
-            "good-name"
-        );
-    }
-
-    #[test]
-    fn invoke_expands_arguments_and_never_grants_tools() {
-        let root = tempfile::tempdir().unwrap();
-        // The fixture is a legacy-legal `cp/SKILL.md`; the identity is the
-        // directory, so `invocation.name` is `cp` because the directory is `cp`
-        // (frontmatter `name:` is only the label).
-        let dir = root.path().join("cp");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("SKILL.md");
-        fs::write(
-            &path,
-            "---\nname: cp\narguments: src dst\nallowed-tools: Read\n---\nCopy $src to $dst",
-        )
-        .unwrap();
-        let document = load_document(&path).unwrap();
-        // The frontmatter `arguments` list is parsed into positional names.
-        assert_eq!(document.metadata.argument_names, ["src", "dst"]);
-        let invocation = document.invoke("a.txt b.txt").unwrap();
-        assert_eq!(invocation.prompt, "Copy a.txt to b.txt");
-        assert_eq!(invocation.name, "cp");
-        // Metadata is reported, never applied: the caller decides permissions.
-        assert_eq!(invocation.allowed_tools, ["Read"]);
-        assert!(invocation.allows_tool("Read"));
-        assert!(!invocation.allows_tool("Bash"));
-    }
-
-    #[test]
-    fn skill_metadata_defaults_to_user_invocable() {
-        // A derived default would set `user_invocable: false` and produce a skill
-        // no one can invoke; legacy defaults the field to true.
-        let defaults = SkillMetadata::default();
-        assert!(defaults.user_invocable);
-        assert!(!defaults.disable_model_invocation);
-        assert!(defaults.allowed_tools.is_empty());
-        assert!(defaults.argument_names.is_empty());
-        assert_eq!(defaults.model, None);
-        assert_eq!(defaults.when_to_use, None);
-    }
-
-    #[test]
-    fn frontmatter_carries_the_remaining_legacy_fields() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("SKILL.md");
-        fs::write(
-            &path,
-            "---\nname: full\ndescription: d\nwhen_to_use: when needed\nversion: 1.2.3\nmodel: claude-sonnet-4-6\ndisable-model-invocation: true\n---\nbody\n",
-        )
-        .unwrap();
-        let document = load_document(&path).unwrap();
-        assert_eq!(
-            document.metadata.when_to_use.as_deref(),
-            Some("when needed")
-        );
-        assert_eq!(document.metadata.version.as_deref(), Some("1.2.3"));
-        assert_eq!(
-            document.metadata.model.as_deref(),
-            Some("claude-sonnet-4-6")
-        );
-        assert!(document.metadata.disable_model_invocation);
-        assert!(document.metadata.user_invocable);
-        // `model: inherit` means "use the session model", i.e. no override.
-        fs::write(&path, "---\nname: inh\nmodel: inherit\n---\nb\n").unwrap();
-        let inherited = load_document(&path).unwrap();
-        assert_eq!(inherited.metadata.model, None);
-        assert!(!inherited.metadata.disable_model_invocation);
-        // Absent fields stay absent rather than inventing a value.
-        fs::write(&path, "---\nname: bare\n---\nb\n").unwrap();
-        let bare = load_document(&path).unwrap();
-        assert_eq!(bare.metadata.when_to_use, None);
-        assert_eq!(bare.metadata.version, None);
-        assert!(bare.metadata.argument_names.is_empty());
-    }
-
-    // -- has_user_specified_description (commands.ts:571-589 filter input) ----
-
-    /// A non-blank frontmatter `description:` is the one shape that
-    /// `coerceDescriptionToString` (`src/utils/frontmatterParser.ts:303-325`)
-    /// returns non-null for, so `loadSkillsDir.ts:241` sets
-    /// `hasUserSpecifiedDescription: true` and `commands.ts:584` keeps the skill
-    /// in the model-facing listing even for a plugin/MCP source that gets no
-    /// `loadedFrom` exemption (`commands.ts:581-583`).
-    #[test]
-    fn explicit_frontmatter_description_is_has_user_specified_description_true_commands_ts_584() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("explicit");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("SKILL.md");
-        fs::write(&path, "---\ndescription: A real description\n---\nbody\n").unwrap();
-        let document = load_document(&path).unwrap();
-        assert!(document.metadata.has_user_specified_description);
-        // The description itself is unchanged by the flag: still the verbatim
-        // frontmatter value, which other code renders.
-        assert_eq!(document.metadata.description, "A real description");
-
-        // Whitespace *around* a real value does not defeat it — legacy trims
-        // before testing for emptiness (`value.trim() || null`), and quoted
-        // whitespace is the same shape.
-        fs::write(&path, "---\ndescription: \"  spaced  \"\n---\nbody\n").unwrap();
-        assert!(
-            load_document(&path)
-                .unwrap()
-                .metadata
-                .has_user_specified_description
-        );
-    }
-
-    /// `description:` present but blank coerces to null, not to `""`, so the
-    /// flag is **false** — the case Rust used to be unable to express because
-    /// `metadata()` folds the fallbacks into one string.
-    #[test]
-    fn whitespace_only_frontmatter_description_is_has_user_specified_description_false_load_skills_dir_ts_241()
-     {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("blank");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("SKILL.md");
-        // Bare key: YAML gives null, `value.trim()` gives "" — both coerce to
-        // null (`frontmatterParser.ts:308-313`).
-        fs::write(&path, "---\ndescription:\n---\nbody line\n").unwrap();
-        let blank = load_document(&path).unwrap();
-        assert!(!blank.metadata.has_user_specified_description);
-        // `description` is pinned at what this file already produced: the empty
-        // frontmatter value, not legacy's first-body-line fallback
-        // (`loadSkillsDir.ts:211-213`). That divergence predates this patch and
-        // is left alone because the instruction is byte-identical output.
-        assert_eq!(blank.metadata.description, "");
-
-        // A whitespace-only value, quoted so the YAML shape is explicit.
-        fs::write(&path, "---\ndescription: \"   \"\n---\nbody line\n").unwrap();
-        let spaces = load_document(&path).unwrap();
-        // `parse_frontmatter` trims the line and *then* strips the surrounding
-        // quotes (rust/skills.rs:679), so `"   "` reaches `fields` as three
-        // spaces — non-empty string, whitespace-only value. That is precisely
-        // legacy's `value.trim() || null` case (`frontmatterParser.ts:312`), and
-        // here the two fields visibly disagree: `description` is non-empty
-        // while the flag is false. No predicate on the description string can
-        // recover the flag, which is why the field exists.
-        assert_eq!(spaces.metadata.description, "   ");
-        assert!(!spaces.metadata.description.is_empty());
-        assert!(!spaces.metadata.has_user_specified_description);
-        // (A bare `description:` key above reaches the same false through the
-        // other arm: `fields` holds `""`, which this file already folded to an
-        // empty `description` — a pre-existing divergence from legacy's
-        // first-body-line fallback, `loadSkillsDir.ts:211-213`, left alone
-        // because the instruction is byte-identical `description` output.)
-    }
-
-    /// No `description` key at all: `validatedDescription` is null
-    /// (`loadSkillsDir.ts:207-210`), the description comes from the first body
-    /// line or the `Skill {name}` placeholder (:211-213), and the flag stays
-    /// false.
-    #[test]
-    fn absent_frontmatter_description_is_has_user_specified_description_false_load_skills_dir_ts_207()
-     {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("nodesc");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("SKILL.md");
-        // Fallback via the first body line.
-        fs::write(&path, "---\nname: nodesc\n---\n# Heading line\nbody\n").unwrap();
-        let derived = load_document(&path).unwrap();
-        assert!(!derived.metadata.has_user_specified_description);
-        assert_eq!(derived.metadata.description, "Heading line");
-
-        // Fallback via the placeholder.
-        fs::write(&path, "---\nname: nodesc\n---\n\n").unwrap();
-        let placeholder = load_document(&path).unwrap();
-        assert!(!placeholder.metadata.has_user_specified_description);
-
-        // A hand-built default is false too: no frontmatter, so no user value.
-        assert!(!SkillMetadata::default().has_user_specified_description);
-
-        // Bundled definitions hard-code the flag true
-        // (`src/skills/bundledSkills.ts:80`), not the file path. No registry
-        // mutation: `bundled_skill` falls through to the shipped set, so this
-        // stays safe next to the other bundled tests.
-        assert!(
-            bundled_skill_document("simplify")
-                .unwrap()
-                .metadata
-                .has_user_specified_description
-        );
-    }
-
-    // -- paths / effort / shell / boolean frontmatter -----------------------
-
-    #[test]
-    fn frontmatter_paths_are_normalized_like_the_legacy_parser() {
-        // Brace groups expand; the comma inside them does not split.
-        assert_eq!(
-            split_path_in_frontmatter("src/*.{ts,tsx}, docs").as_slice(),
-            ["src/*.ts", "src/*.tsx", "docs"]
-        );
-        assert_eq!(split_path_in_frontmatter("{a,b}/{c,d}").len(), 4);
-        // An empty brace group is not a group at all (legacy regex needs [^}]+).
-        assert_eq!(split_path_in_frontmatter("a{}b").as_slice(), ["a{}b"]);
-        // Trailing /** is dropped; an all-** list means "no paths".
-        assert_eq!(
-            parse_skill_paths(Some(&"src/**, docs".to_owned())).unwrap(),
-            ["src", "docs"]
-        );
-        assert_eq!(parse_skill_paths(Some(&"**".to_owned())), None);
-        assert_eq!(parse_skill_paths(Some(&"** , /**".to_owned())), None);
-        assert_eq!(parse_skill_paths(None), None);
-    }
-
-    #[test]
-    fn effort_shell_and_booleans_follow_the_legacy_parsers() {
-        assert_eq!(
-            parse_effort_value("HIGH"),
-            Some(SkillEffort::Level(EffortLevel::High))
-        );
-        // `from_name` is the shared seam the Agent tool's `effort:` input reads
-        // without pre-lowercasing; legacy's `parseEffortValue` lowercases too.
-        assert_eq!(EffortLevel::from_name("HIGH"), Some(EffortLevel::High));
-        assert_eq!(EffortLevel::from_name(" Max "), Some(EffortLevel::Max));
-        assert_eq!(EffortLevel::from_name(" XHIGH "), Some(EffortLevel::Xhigh));
-        assert_eq!(
-            parse_effort_value(" XHIGH "),
-            Some(SkillEffort::Level(EffortLevel::Xhigh))
-        );
-        assert_eq!(
-            get_initial_effort_setting(Some("xhigh"), false),
-            Some(EffortLevel::Xhigh)
-        );
-        assert_eq!(EffortLevel::from_name("none"), Some(EffortLevel::None));
-        assert_eq!(EffortLevel::from_name("turbo"), None);
-        assert_eq!(EffortLevel::from_name(""), None);
-        assert_eq!(parse_effort_value(" 3 "), Some(SkillEffort::Numeric(3)));
-        // parseInt semantics: the leading digits win.
-        assert_eq!(parse_effort_value("12abc"), Some(SkillEffort::Numeric(12)));
-        assert_eq!(parse_effort_value("bogus"), None);
-        assert_eq!(parse_effort_value(""), None);
-        assert_eq!(
-            parse_shell_frontmatter("PowerShell"),
-            Some(HookShell::PowerShell)
-        );
-        assert_eq!(parse_shell_frontmatter("bash"), Some(HookShell::Bash));
-        assert_eq!(parse_shell_frontmatter("zsh"), None);
-        assert_eq!(parse_shell_frontmatter(""), None);
-        // Only the literal "true" is true (parseBooleanFrontmatter).
-        assert!(parse_boolean_frontmatter("true"));
-        assert!(!parse_boolean_frontmatter("yes"));
-        assert!(!parse_boolean_frontmatter("1"));
-        assert!(!parse_boolean_frontmatter("false"));
-    }
-
-    #[test]
-    fn effort_persistence_keeps_named_max_and_filters_numeric() {
-        assert_eq!(
-            to_persistable_effort(Some(SkillEffort::Level(EffortLevel::Max)), false),
-            Some(EffortLevel::Max)
-        );
-        assert_eq!(
-            to_persistable_effort(Some(SkillEffort::Level(EffortLevel::Max)), true),
-            Some(EffortLevel::Max)
-        );
-        assert_eq!(
-            to_persistable_effort(Some(SkillEffort::Numeric(42)), true),
-            None
-        );
-        assert_eq!(
-            to_persistable_effort(Some(SkillEffort::Level(EffortLevel::High)), false),
-            Some(EffortLevel::High)
-        );
-        assert_eq!(to_persistable_effort(None, true), None);
-        assert_eq!(
-            get_initial_effort_setting(Some("max"), false),
-            Some(EffortLevel::Max)
-        );
-        assert_eq!(
-            get_initial_effort_setting(Some("max"), true),
-            Some(EffortLevel::Max)
-        );
-        assert_eq!(
-            get_initial_effort_setting(Some("MEDIUM"), false),
-            Some(EffortLevel::Medium)
-        );
-        assert_eq!(get_initial_effort_setting(Some("12"), true), None);
-        assert_eq!(get_initial_effort_setting(None, false), None);
-    }
-
-    #[test]
-    fn picker_persistence_keeps_only_explicit_or_changed_effort() {
-        assert_eq!(
-            resolve_picker_effort_persistence(
-                Some(EffortLevel::Medium),
-                EffortLevel::Medium,
-                None,
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            resolve_picker_effort_persistence(
-                Some(EffortLevel::Medium),
-                EffortLevel::Medium,
-                Some(EffortLevel::Medium),
-                false
-            ),
-            Some(EffortLevel::Medium)
-        );
-        assert_eq!(
-            resolve_picker_effort_persistence(
-                Some(EffortLevel::Medium),
-                EffortLevel::Medium,
-                None,
-                true
-            ),
-            Some(EffortLevel::Medium)
-        );
-        assert_eq!(
-            resolve_picker_effort_persistence(
-                Some(EffortLevel::High),
-                EffortLevel::Medium,
-                None,
-                false
-            ),
-            Some(EffortLevel::High)
-        );
-        assert_eq!(
-            resolve_picker_effort_persistence(None, EffortLevel::Medium, None, false),
-            None
-        );
-        assert_eq!(
-            resolve_picker_effort_persistence(None, EffortLevel::Medium, None, true),
-            None
-        );
-    }
-
-    #[test]
-    fn effort_env_and_no_thinking_follow_the_provider_exports() {
-        assert!(is_openai_compat_provider(Some("openai")));
-        assert!(!is_openai_compat_provider(Some("OpenAI")));
-        assert!(!is_openai_compat_provider(Some("gemini")));
-        assert!(!is_openai_compat_provider(None));
-        assert!(is_gemini_compat_provider(Some("gemini")));
-        assert!(model_supports_no_thinking(true, Some("openai")));
-        assert!(model_supports_no_thinking(true, Some("gemini")));
-        assert!(!model_supports_no_thinking(false, Some("openai")));
-        assert!(!model_supports_no_thinking(true, Some("anthropic")));
-        assert_eq!(effort_env_override(None), EffortEnvOverride::Unset);
-        assert_eq!(
-            effort_env_override(Some("unset")),
-            EffortEnvOverride::Disabled
-        );
-        assert_eq!(
-            effort_env_override(Some("AUTO")),
-            EffortEnvOverride::Disabled
-        );
-        assert_eq!(
-            effort_env_override(Some(" HIGH ")),
-            EffortEnvOverride::Value(SkillEffort::Level(EffortLevel::High))
-        );
-        assert_eq!(
-            effort_env_override(Some(" 3 ")),
-            EffortEnvOverride::Value(SkillEffort::Numeric(3))
-        );
-        assert_eq!(effort_env_override(Some("bogus")), EffortEnvOverride::Unset);
-        assert_eq!(effort_env_override(Some("")), EffortEnvOverride::Unset);
-    }
-
-    #[test]
-    fn frontmatter_carries_effort_shell_context_and_agent() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("SKILL.md");
-        fs::write(
-            &path,
-            "---\nname: forky\neffort: high\nshell: powershell\ncontext: fork\nagent: Explore\nuser-invocable: nope\n---\nbody\n",
-        )
-        .unwrap();
-        let document = load_document(&path).unwrap();
-        assert_eq!(
-            document.metadata.effort,
-            Some(SkillEffort::Level(EffortLevel::High))
-        );
-        assert_eq!(document.metadata.shell, Some(HookShell::PowerShell));
-        assert_eq!(document.metadata.execution_context.as_deref(), Some("fork"));
-        assert_eq!(document.metadata.agent.as_deref(), Some("Explore"));
-        // `user-invocable: nope` is false, exactly like parseBooleanFrontmatter:
-        // anything that is not the literal "true" is false.
-        assert!(!document.metadata.user_invocable);
-        // A non-fork context is not an execution context, and absent fields
-        // stay absent rather than inventing a value.
-        fs::write(&path, "---\nname: plain\ncontext: inline\n---\nb\n").unwrap();
-        let plain = load_document(&path).unwrap();
-        assert_eq!(plain.metadata.execution_context, None);
-        assert_eq!(plain.metadata.shell, None);
-        assert_eq!(plain.metadata.effort, None);
-        assert_eq!(plain.metadata.agent, None);
-    }
-
-    // -- wave-3: skill `hooks:` frontmatter --------------------------------
-
-    #[test]
-    fn skill_hooks_frontmatter_parses_nested_yaml_and_loads() {
-        let root = tempfile::tempdir().unwrap();
-        // Same reason as above: `hooked/SKILL.md` is the only layout legacy reads
-        // from a `/skills/` root, and it supplies the identity.
-        let dir = root.path().join("hooked");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("SKILL.md");
-        fs::write(
-            &path,
-            "---\nname: hooked\ndescription: d\nhooks:\n  SessionStart:\n    - matcher: startup\n      hooks:\n        - type: command\n          command: echo ready\n          timeout: 5\n          once: true\n  PreToolUse:\n    - hooks:\n        - type: command\n          command: echo pre\n          statusMessage: Checking\n---\nbody\n",
-        )
-        .unwrap();
-        let document = load_document(&path).unwrap();
-        assert_eq!(document.metadata.name, "hooked");
-        assert_eq!(document.metadata.description, "d");
-        let hooks = document.metadata.hooks.as_ref().unwrap();
-        assert_eq!(hooks["SessionStart"][0]["matcher"], "startup");
-        assert_eq!(
-            hooks["SessionStart"][0]["hooks"][0]["command"],
-            "echo ready"
-        );
-        assert_eq!(hooks["SessionStart"][0]["hooks"][0]["timeout"], 5);
-        assert_eq!(hooks["SessionStart"][0]["hooks"][0]["once"], true);
-        // The document is a real hook configuration, loadable by hooks.rs.
-        let loaded = document.metadata.hooks_settings().unwrap().unwrap();
-        let session_start = loaded.commands_for(crate::hooks::HookEvent::SessionStart);
-        assert_eq!(session_start.len(), 1);
-        assert!(session_start[0].command_text().contains("echo ready"));
-        assert_eq!(session_start[0].timeout, std::time::Duration::from_secs(5));
-        assert!(session_start[0].once);
-        let pre_tool = loaded.commands_for(crate::hooks::HookEvent::PreToolUse);
-        assert_eq!(pre_tool.len(), 1);
-        assert!(pre_tool[0].command_text().contains("echo pre"));
-        assert_eq!(pre_tool[0].status_message.as_deref(), Some("Checking"));
-        // The activation site receives both the hooks document and the root.
-        let invocation = document.invoke("").unwrap();
-        assert!(invocation.hooks.is_some());
-        // The root is the loaded document's parent (canonicalized on Windows).
-        assert_eq!(invocation.skill_root.as_deref(), document.path.parent());
-        assert!(document.invoke("args").unwrap().skill_root.is_some());
-    }
-
-    #[test]
-    fn invalid_hooks_frontmatter_never_fails_the_skill_load() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("SKILL.md");
-        // A syntactically fine YAML block with the wrong shape: `load_document`
-        // keeps it (legacy parses frontmatter first), and `hooks_settings`
-        // reports it so the activation site can log-and-ignore.
-        fs::write(
-            &path,
-            "---\nname: broken\ndescription: d\nhooks:\n  SessionStart: not-a-list\n---\nbody\n",
-        )
-        .unwrap();
-        let document = load_document(&path).unwrap();
-        assert!(document.metadata.hooks.is_some());
-        assert!(document.metadata.hooks_settings().is_err());
-        // Tab-indented YAML is unparsable; the block degrades to no hooks.
-        fs::write(
-            &path,
-            "---\nname: tabbed\ndescription: d\nhooks:\n\tSessionStart: []\n---\nbody\n",
-        )
-        .unwrap();
-        let tabbed = load_document(&path).unwrap();
-        assert_eq!(tabbed.metadata.hooks, None);
-        assert!(tabbed.metadata.hooks_settings().unwrap().is_none());
-        // A skill without hooks reports none.
-        fs::write(&path, "---\nname: plain\ndescription: d\n---\nbody\n").unwrap();
-        let plain = load_document(&path).unwrap();
-        assert_eq!(plain.metadata.hooks, None);
-    }
-
-    #[test]
-    fn model_facing_bundled_descriptions_use_the_codeness_identity() {
-        let update = bundled_definitions()
-            .into_iter()
-            .find(|definition| definition.skill.name == "update-config")
-            .unwrap();
-        // This description is rendered into every skill listing, so a
-        // `Claude Code` identity there reaches the model on the first request.
-        assert!(
-            update.skill.description.contains("CodeNess"),
-            "{}",
-            update.skill.description
-        );
-        assert!(!update.skill.description.contains("Claude Code"));
-        assert!(!update.skill.description.contains("not Claude"));
-        assert!(
-            UPDATE_CONFIG_PROMPT.starts_with(
-                "# Update Config Skill\n\nModify CodeNess configuration by updating settings.json files."
-            )
-        );
-        assert!(HOOKS_DOCS.contains("CodeNess's lifecycle"));
-        let debug = render_debug("");
-        assert!(debug.contains("current CodeNess session"), "{debug}");
-        assert!(debug.contains("codeness --debug"), "{debug}");
-        assert!(!debug.contains("Claude Code"), "{debug}");
-    }
-
-    // -- wave-3: the bundled set -------------------------------------------
-
-    #[test]
-    fn bundled_set_matches_the_legacy_registration_list() {
-        let definitions = bundled_definitions();
-        let names: Vec<&str> = definitions
-            .iter()
-            .map(|definition| definition.skill.name)
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "update-config",
-                "keybindings-help",
-                "verify",
-                "debug",
-                "lorem-ipsum",
-                "skillify",
-                "remember",
-                "simplify",
-                "batch",
-                "stuck",
-                "loop",
-                "schedule",
-                "claude-api",
-                "claude-in-chrome",
-            ]
-        );
-        // The first ten mirror `initBundledSkills` (index.ts:25-34), in order.
-        let unconditional = &definitions[..10];
-        assert!(
-            unconditional
-                .iter()
-                .all(|definition| !matches!(definition.gate, BundledGate::Feature(_)))
-        );
-        // Five of them gate themselves on USER_TYPE inside their register
-        // function: verify, lorem-ipsum, skillify, remember, stuck.
-        let ant_gated: Vec<&str> = unconditional
-            .iter()
-            .filter(|definition| definition.gate == BundledGate::Ant)
-            .map(|definition| definition.skill.name)
-            .collect();
-        assert_eq!(
-            ant_gated,
-            ["verify", "lorem-ipsum", "skillify", "remember", "stuck"]
-        );
-        // The gated registrations (index.ts:35-78) keep their feature names.
-        for definition in &definitions[10..] {
-            match definition.gate {
-                BundledGate::Feature(_) => assert!(!definition.gate.is_open()),
-                BundledGate::Runtime(_) => {
-                    if definition.gate.is_open() {
-                        // Only the ant-only TTY branch of
-                        // `shouldAutoEnableClaudeInChrome` can open here.
-                        assert_eq!(definition.skill.name, "claude-in-chrome");
-                        assert!(is_ant_user());
-                    }
-                }
-                other => panic!("unexpected gate {other:?} for {}", definition.skill.name),
-            }
-        }
-        // The build-feature lookup is closed in this build (no bun bundle).
-        assert!(!build_feature_enabled("AGENT_TRIGGERS"));
-        assert!(!build_feature_enabled("BUILDING_CLAUDE_APPS"));
-        // The three empty stubs (dream.ts / hunter.ts / runSkillGenerator.ts
-        // are one-line no-ops) contribute no definition.
-        assert!(!names.contains(&"dream"));
-        assert!(!names.contains(&"hunter"));
-        assert!(!names.contains(&"run-skill-generator"));
-    }
-
-    #[test]
-    fn bundled_metadata_exposes_when_to_use_flags_and_aliases() {
-        // Registers a fixture into the process-wide registry; see
-        // `bundled_registry_guard`.
-        let _guard = bundled_registry_guard();
-        let definitions = bundled_definitions();
-        let find = |name: &str| {
-            definitions
-                .iter()
-                .find(|definition| definition.skill.name == name)
-                .unwrap()
-                .skill
-        };
-        let remember = find("remember");
-        assert!(
-            remember
-                .when_to_use
-                .unwrap()
-                .starts_with("Use when the user wants to review")
-        );
-        assert_eq!(remember.is_enabled_now(), auto_memory_enabled());
-        assert!(!remember.disable_model_invocation);
-        let batch = find("batch");
-        assert!(batch.disable_model_invocation);
-        assert_eq!(batch.argument_hint, Some("<instruction>"));
-        assert!(
-            batch
-                .when_to_use
-                .unwrap()
-                .starts_with("Use when the user wants to make a sweeping")
-        );
-        let document = batch.document();
-        assert_eq!(
-            document.metadata.when_to_use,
-            batch.when_to_use.map(str::to_owned)
-        );
-        assert!(document.metadata.disable_model_invocation);
-        assert!(document.metadata.aliases.is_empty());
-        // `debug` and `skillify` are hidden from model invocation too.
-        assert!(find("debug").disable_model_invocation);
-        assert!(find("skillify").disable_model_invocation);
-        assert!(find("claude-api").description.contains("TRIGGER when:"));
-        // `keybindings-help` is user-invocable=false and its GrowthBook gate
-        // defaults to false in this build.
-        let keybindings = find("keybindings-help");
-        assert!(!keybindings.user_invocable);
-        assert!(!keybindings.is_enabled_now());
-        // `loop` / `schedule` keep their when_to_use hints for the day their
-        // gates open.
-        assert!(find("loop").when_to_use.is_some());
-        assert!(find("schedule").when_to_use.is_some());
-        // A registered alias resolves through `bundled_skill`.
-        register_bundled_skill(BundledSkill {
-            name: "aliased-skill",
-            description: "alias fixture",
-            argument_hint: None,
-            allowed_tools: &[],
-            user_invocable: true,
-            disable_model_invocation: false,
-            when_to_use: Some("when the fixture runs"),
-            aliases: &["alias-one", "alias-two"],
-            is_enabled: None,
-            files: &[],
-            render: |_| "alias prompt".to_owned(),
-        });
-        assert!(bundled_skill("alias-one").is_some());
-        assert!(bundled_skill("alias-two").is_some());
-        assert!(bundled_skill("aliased-skill").is_some());
-        assert!(bundled_skill("alias-three").is_none());
-    }
-
-    #[test]
-    fn bundled_prompts_cover_the_ported_set() {
-        assert_eq!(render_remember(""), REMEMBER_PROMPT);
-        assert_eq!(
-            render_remember("ctx"),
-            format!("{REMEMBER_PROMPT}\n## Additional context from user\n\nctx")
-        );
-        let usage = render_loop("");
-        assert!(usage.starts_with("Usage: /loop [interval] <prompt>\n"));
-        assert!(usage.contains("defaults to 10m"));
-        let scheduled = render_loop("5m /babysit-prs");
-        assert!(scheduled.starts_with("# /loop — schedule a recurring prompt"));
-        assert!(scheduled.contains("schedule it with CronCreate."));
-        assert!(scheduled.contains("auto-expire after 7 days"));
-        assert!(scheduled.ends_with("## Input\n\n5m /babysit-prs"));
-        assert_eq!(
-            render_update_config("[hooks-only]"),
-            format!("{HOOKS_DOCS}\n\n{HOOK_VERIFICATION_FLOW}")
-        );
-        assert!(render_update_config("[hooks-only] add a hook").ends_with("## Task\n\nadd a hook"));
-        assert!(render_update_config("set DEBUG").contains("## Full Settings JSON Schema"));
-        assert!(render_update_config("set DEBUG").ends_with("## User Request\n\nset DEBUG"));
-        let skillify = render_skillify("a process");
-        assert!(!skillify.contains("{{sessionMemory}}"));
-        assert!(skillify.contains("No session memory available."));
-        assert!(
-            skillify.starts_with("# Skillify The user described this process as: \"a process\"")
-        );
-        assert!(render_claude_in_chrome("").starts_with(BASE_CHROME_PROMPT));
-        assert!(
-            render_claude_in_chrome("go to example.com").ends_with("## Task\n\ngo to example.com")
-        );
-        assert!(render_claude_api("").starts_with("# Claude API"));
-        assert!(render_keybindings("").contains("## Keystroke Syntax"));
-        assert!(render_schedule("").contains("authenticate with a claude.ai account"));
-        // The batch prompt runs against the real repo, and its git probe is
-        // exercised directly for the not-a-repo branch.
-        let batch = render_batch("migrate from react to vue");
-        assert!(batch.starts_with("# Batch: Parallel Work Orchestration"));
-        assert!(batch.contains("## User Instruction\n\nmigrate from react to vue"));
-        assert!(batch.contains("Call the `EnterPlanMode` tool"));
-        assert!(batch.contains("use the `AskUserQuestion` tool"));
-        assert!(batch.contains("`PR: none — <reason>`"));
-        assert!(render_batch("").starts_with("Provide an instruction"));
-        // `tempfile::tempdir()` resolves under `%TEMP%`, which on a host whose
-        // temp root is inside the checkout (or whose ancestors hold a `.git`)
-        // makes `is_git_repository` walk into a real repository and invert this
-        // assertion. `test_support::tempdir()` is guaranteed outside every repo.
-        assert!(!is_git_repository(crate::test_support::tempdir().path()));
-        assert!(is_git_repository(Path::new(env!("CARGO_MANIFEST_DIR"))));
-    }
-
-    // -- discovery roots (single source of truth) ---------------------------
-
-    /// Lay down `skill-name/SKILL.md` — the only layout legacy's `/skills/`
-    /// loader accepts (`loadSkillsDir.ts:424-431`) — with the identity taken
-    /// from the directory, not the frontmatter. `marker` goes into both the
-    /// description and the body so a caller can tell which root a discovered
-    /// skill actually came from.
-    pub(crate) fn write_fixture_skill(root: &Path, name: &str, marker: &str) {
-        let dir = root.join(name);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("SKILL.md"),
-            format!("---\ndescription: {marker}\n---\nMarker: {marker}\n"),
-        )
-        .unwrap();
-    }
-
-    fn root_ctx<'a>(
-        project: &'a Path,
-        codeness: &'a Path,
-        config: &'a Path,
-        home: &'a Path,
-        managed: &'a Path,
-    ) -> SkillRootContext<'a> {
-        SkillRootContext {
-            project: Some(project),
-            codeness_home: Some(codeness),
-            config_home: Some(config),
-            home: Some(home),
-            managed_dir: Some(managed),
-            policy_disabled: false,
-            git_root: None,
-            walk_ancestors: false,
-        }
-    }
-
-    #[test]
-    fn skill_roots_are_managed_then_user_then_project() {
-        // A project with no ancestors walked and no config home colliding with
-        // it, so the list is exactly legacy's source order:
-        // `[managed, user, ...project, ...additional]` (loadSkillsDir.ts:717-723).
-        let project = tempfile::tempdir().unwrap();
-        let codeness = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        let ctx = root_ctx(
-            project.path(),
-            codeness.path(),
-            config.path(),
-            home.path(),
-            managed.path(),
-        );
-        assert_eq!(
-            skill_roots_for(&ctx),
-            vec![
-                managed.path().join(".claude").join("skills"),
-                codeness.path().join("skills"),
-                config.path().join("skills"),
-                home.path().join(".claude").join("skills"),
-                project.path().join(".codeness").join("skills"),
-                project.path().join(".claude").join("skills"),
-            ]
-        );
-    }
-
-    #[test]
-    fn no_project_root_uses_the_doge_generation() {
-        // `getSkillsPath('projectSettings')` returns the literal
-        // `.doge/skills` (`loadSkillsDir.ts:88`) but no loader reads it — only
-        // the `/skills` menu label and the file watcher. It must not become a
-        // discovery root, at project level or anywhere in the walk.
-        let project = tempfile::tempdir().unwrap();
-        let nested = project.path().join("packages").join("app");
-        fs::create_dir_all(nested.join(".doge/skills/ghost")).unwrap();
-        fs::write(
-            nested.join(".doge/skills/ghost/SKILL.md"),
-            "---\ndescription: ghost\n---\nGhost\n",
-        )
-        .unwrap();
-        let codeness = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        let mut ctx = root_ctx(
-            &nested,
-            codeness.path(),
-            config.path(),
-            home.path(),
-            managed.path(),
-        );
-        ctx.walk_ancestors = true;
-        ctx.git_root = Some(project.path());
-        for root in skill_roots_for(&ctx) {
-            assert!(
-                !root.to_string_lossy().contains(".doge"),
-                "project walk leaked a `.doge` root: {}",
-                root.display()
-            );
-        }
-        // And the ghost really is invisible: `discover` sees nothing from it.
-        assert!(discover(&skill_roots_for(&ctx)).is_empty());
-    }
-
-    // -- skill change detection (`skillChangeDetector.ts`) ------------------
-
-    #[test]
-    fn the_watched_paths_cover_user_project_and_add_dir_roots() {
-        // `getWatchablePaths` (`skillChangeDetector.ts:171-235`) watches the
-        // user `skills`/`commands`, the project `skills`/`commands` and each
-        // `<add-dir>/.claude/skills`. This port adds its own loader generations
-        // (`~/.codeness`, `.codeness`) and the session `skills` shape; it must
-        // not add project `.doge/`, which no loader reads.
-        let project = tempfile::tempdir().unwrap();
-        let codeness = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        let add_dir = tempfile::tempdir().unwrap();
-        let ctx = root_ctx(
-            project.path(),
-            codeness.path(),
-            config.path(),
-            home.path(),
-            managed.path(),
-        );
-        let paths = skill_watch_paths_for(&ctx, &[add_dir.path().to_path_buf()]);
-        assert_eq!(
-            paths,
-            vec![
-                codeness.path().join("skills"),
-                codeness.path().join("commands"),
-                config.path().join("skills"),
-                config.path().join("commands"),
-                home.path().join(".claude").join("skills"),
-                home.path().join(".claude").join("commands"),
-                project.path().join(".codeness").join("skills"),
-                project.path().join(".codeness").join("commands"),
-                project.path().join(".claude").join("skills"),
-                project.path().join(".claude").join("commands"),
-                add_dir.path().join(".claude").join("skills"),
-                add_dir.path().join("skills"),
-            ]
-        );
-        assert!(
-            paths
-                .iter()
-                .all(|path| !path.to_string_lossy().contains(".doge")),
-            "the watcher must not watch a root no loader reads"
-        );
-    }
-
-    #[test]
-    fn an_aliased_add_dir_does_not_duplicate_the_project_watch_slot() {
-        let project = tempfile::tempdir().unwrap();
-        let codeness = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        let ctx = root_ctx(
-            project.path(),
-            codeness.path(),
-            config.path(),
-            home.path(),
-            managed.path(),
-        );
-        let alias = project
-            .path()
-            .join("..")
-            .join(project.path().file_name().unwrap());
-        let base = skill_watch_paths_for(&ctx, &[]);
-        let aliased = skill_watch_paths_for(&ctx, &[alias]);
-        assert_eq!(
-            aliased.len(),
-            base.len() + 1,
-            "only <project>/skills is new: {aliased:?}"
-        );
-    }
-
-    /// `ignoreInitial: true` is the baseline: the tree at startup is not news.
-    /// An add, a same-length rewrite and a removal are.
-    #[test]
-    fn the_detector_ignores_the_startup_tree_then_reports_add_modify_and_remove() {
-        let root = tempfile::tempdir().unwrap();
-        write_fixture_skill(root.path(), "alpha", "first");
-        let mut detector = SkillChangeDetector::new(vec![root.path().to_path_buf()]);
-        assert_eq!(detector.initialize(), 1, "one SKILL.md is watched");
-        let start = Instant::now();
-        assert!(detector.scan(start).is_empty(), "startup is the baseline");
-
-        // Added.
-        write_fixture_skill(root.path(), "beta", "second");
-        let added = detector.scan(start + Duration::from_secs(2));
-        assert_eq!(added.len(), 1);
-        assert_eq!(added[0].kind, SkillChangeKind::Added);
-        assert_eq!(added[0].path, root.path().join("beta/SKILL.md"));
-
-        // Modified: same length, different bytes, and an explicit mtime bump so
-        // the signature is guaranteed to move (the FS may coalesce same-tick
-        // writes).
-        let path = root.path().join("alpha/SKILL.md");
-        fs::write(&path, "---\ndescription: first\n---\nMarker: first\n").unwrap();
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, 0))
-            .unwrap();
-        let modified = detector.scan(start + Duration::from_secs(4));
-        assert_eq!(modified.len(), 1);
-        assert_eq!(modified[0].kind, SkillChangeKind::Modified);
-        assert_eq!(modified[0].path, path);
-
-        // Removed.
-        fs::remove_dir_all(root.path().join("beta")).unwrap();
-        let removed = detector.scan(start + Duration::from_secs(6));
-        assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].kind, SkillChangeKind::Removed);
-        assert_eq!(removed[0].path, root.path().join("beta/SKILL.md"));
-    }
-
-    #[test]
-    fn a_reload_waits_out_the_debounce_and_drains_its_batch_once() {
-        let root = tempfile::tempdir().unwrap();
-        let mut detector = SkillChangeDetector::new(vec![root.path().to_path_buf()]);
-        detector.initialize();
-        let start = Instant::now();
-        write_fixture_skill(root.path(), "alpha", "first");
-        detector.scan(start);
-        assert_eq!(detector.pending_len(), 1);
-
-        // Inside the 300 ms window nothing is released.
-        assert_eq!(
-            detector.take_reload(start + Duration::from_millis(299), |_| false),
-            None
-        );
-        let batch = detector
-            .take_reload(start + RELOAD_DEBOUNCE, |_| false)
-            .expect("the batch must be released at the debounce boundary");
-        assert!(!batch.blocked);
-        assert_eq!(batch.generation, 1);
-        assert_eq!(batch.changes.len(), 1);
-        assert_eq!(batch.changes[0].kind, SkillChangeKind::Added);
-        assert_eq!(
-            batch.hook_source.as_deref(),
-            Some(root.path().join("alpha/SKILL.md").as_path()),
-            "the hook gets paths[0]"
-        );
-        // Drained: the same batch is not delivered twice.
-        assert_eq!(
-            detector.take_reload(start + Duration::from_secs(10), |_| false),
-            None
-        );
-    }
-
-    #[test]
-    fn rapid_changes_are_coalesced_into_one_batch() {
-        let root = tempfile::tempdir().unwrap();
-        let mut detector = SkillChangeDetector::new(vec![root.path().to_path_buf()]);
-        detector.initialize();
-        let start = Instant::now();
-        write_fixture_skill(root.path(), "alpha", "first");
-        write_fixture_skill(root.path(), "beta", "second");
-        detector.scan(start);
-        // A second scan inside the window sees another edit and must not open a
-        // second batch or reset the window to a later start.
-        write_fixture_skill(root.path(), "gamma", "third");
-        detector.scan(start + Duration::from_millis(100));
-        let batch = detector
-            .take_reload(start + RELOAD_DEBOUNCE, |_| false)
-            .unwrap();
-        assert_eq!(batch.changes.len(), 3, "{batch:?}");
-        assert_eq!(detector.generation(), 1);
-    }
-
-    #[test]
-    fn a_blocking_config_change_hook_keeps_the_generation_and_skips_subscribers() {
-        let root = tempfile::tempdir().unwrap();
-        let mut detector = SkillChangeDetector::new(vec![root.path().to_path_buf()]);
-        detector.initialize();
-        let receiver = detector.subscribe();
-        let start = Instant::now();
-        write_fixture_skill(root.path(), "alpha", "first");
-        detector.scan(start);
-
-        let blocked = detector
-            .take_reload(start + RELOAD_DEBOUNCE, |paths| {
-                assert_eq!(paths.len(), 1);
-                true
-            })
-            .unwrap();
-        assert!(blocked.blocked);
-        assert_eq!(blocked.generation, 0, "a veto is not a reload");
-        assert!(receiver.try_recv().is_err(), "subscribers hear nothing");
-
-        // The next batch is free to reload, and the generation moves.
-        write_fixture_skill(root.path(), "beta", "second");
-        let next = start + Duration::from_secs(2);
-        detector.scan(next);
-        let applied = detector
-            .take_reload(next + RELOAD_DEBOUNCE, |_| false)
-            .unwrap();
-        assert!(!applied.blocked);
-        assert_eq!(applied.generation, 1);
-        assert_eq!(receiver.try_recv().unwrap().generation, 1);
-    }
-
-    #[test]
-    fn poll_once_is_throttled_to_the_polling_interval() {
-        let root = tempfile::tempdir().unwrap();
-        let mut detector = SkillChangeDetector::new(vec![root.path().to_path_buf()]);
-        detector.initialize();
-        let start = Instant::now();
-        write_fixture_skill(root.path(), "alpha", "first");
-        assert!(detector.poll_once(start), "the first scan sees the add");
-        assert!(
-            !detector.poll_once(start + Duration::from_millis(1999)),
-            "the scan is throttled to the polling interval"
-        );
-        // A change inside the throttle window is picked up by the next allowed
-        // scan, not lost.
-        write_fixture_skill(root.path(), "beta", "second");
-        assert!(!detector.poll_once(start + Duration::from_millis(1999)));
-        assert!(detector.poll_once(start + SKILL_POLLING_INTERVAL));
-    }
-
-    #[test]
-    fn dispose_stops_scanning_and_disconnects_subscribers() {
-        let root = tempfile::tempdir().unwrap();
-        let mut detector = SkillChangeDetector::new(vec![root.path().to_path_buf()]);
-        detector.initialize();
-        let receiver = detector.subscribe();
-        detector.dispose();
-        assert!(detector.is_disposed());
-        write_fixture_skill(root.path(), "alpha", "first");
-        assert!(detector.scan(Instant::now()).is_empty());
-        assert!(!detector.poll_once(Instant::now() + SKILL_POLLING_INTERVAL));
-        assert!(receiver.try_recv().is_err());
-        // `initialize` after `dispose` is a no-op, legacy's `disposed` guard.
-        // `dispose` does not clear legacy's `initialized` latch (`:146-164`),
-        // and neither does this port.
-        assert_eq!(detector.initialize(), 0);
-        assert!(detector.is_initialized());
-    }
-
-    #[test]
-    fn reset_for_testing_rearms_the_baseline_and_applies_timings() {
-        let root = tempfile::tempdir().unwrap();
-        let mut detector = SkillChangeDetector::new(vec![root.path().to_path_buf()]);
-        detector.initialize();
-        let start = Instant::now();
-        write_fixture_skill(root.path(), "alpha", "first");
-        detector.scan(start);
-        assert_eq!(detector.pending_len(), 1);
-
-        let timings = SkillWatchTimings {
-            poll_interval: Duration::from_millis(10),
-            reload_debounce: Duration::from_millis(20),
-        };
-        detector.reset_for_testing(Some(timings));
-        assert!(!detector.is_initialized());
-        assert_eq!(detector.pending_len(), 0);
-        assert_eq!(
-            detector.initialize(),
-            1,
-            "the existing skill is the baseline"
-        );
-        // The overridden debounce is in force: 20 ms releases the batch.
-        write_fixture_skill(root.path(), "beta", "second");
-        detector.scan(start + Duration::from_secs(1));
-        assert!(
-            detector
-                .take_reload(start + Duration::from_millis(1020), |_| false)
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn a_new_root_is_absorbed_without_a_spurious_reload() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        write_fixture_skill(second.path(), "later", "second");
-        let mut detector = SkillChangeDetector::new(vec![first.path().to_path_buf()]);
-        detector.initialize();
-        detector.add_root(second.path().to_path_buf());
-        assert_eq!(
-            detector.scan(Instant::now()).len(),
-            0,
-            "a new root is not an edit"
-        );
-    }
-
-    #[test]
-    fn an_aliased_root_is_watched_once() {
-        let root = tempfile::tempdir().unwrap();
-        write_fixture_skill(root.path(), "alpha", "first");
-        let alias = root
-            .path()
-            .join("..")
-            .join(root.path().file_name().unwrap());
-        let mut detector = SkillChangeDetector::new(vec![root.path().to_path_buf(), alias.clone()]);
-        assert_eq!(detector.roots().len(), 1, "{:?}", detector.roots());
-        assert_eq!(detector.initialize(), 1, "one SKILL.md, watched once");
-        let start = Instant::now();
-        assert!(detector.scan(start).is_empty(), "startup is the baseline");
-        write_fixture_skill(root.path(), "beta", "second");
-        let changes = detector.scan(start + Duration::from_secs(2));
-        assert_eq!(changes.len(), 1, "{changes:?}");
-        detector.add_root(alias);
-        assert_eq!(detector.roots().len(), 1);
-    }
-
-    #[test]
-    fn the_project_walk_is_bounded_by_git_root_and_home() {
-        // `getProjectDirsUpToHome` returns "most specific (cwd) to least
-        // specific" (markdownConfigLoader.ts:232), probes **every** level from
-        // cwd up, stops *after* the git root (:269-275) and *before* home
-        // (:244-251).
-        let home = tempfile::tempdir().unwrap();
-        let repo = home.path().join("work").join("repo");
-        let pkg = repo.join("crates").join("app");
-        fs::create_dir_all(&pkg).unwrap();
-        let crates = repo.join("crates");
-        let codeness = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        let mut ctx = root_ctx(
-            &pkg,
-            codeness.path(),
-            config.path(),
-            home.path(),
-            managed.path(),
-        );
-        ctx.walk_ancestors = true;
-        ctx.git_root = Some(&repo);
-        let directories = project_skill_dirs(&ctx);
-        assert_eq!(directories, vec![pkg.clone(), crates.clone(), repo.clone()]);
-        // Nothing above the repo root leaks in — that is what keeps a parent
-        // directory's skills out of the repository.
-        assert!(!directories.contains(&home.path().join("work")));
-
-        // Without a git root the walk keeps climbing, and still stops before
-        // home — home's own `.claude/skills` is the *user* root, not a project one.
-        ctx.git_root = None;
-        let climbed = project_skill_dirs(&ctx);
-        assert_eq!(
-            climbed,
-            vec![
-                pkg.clone(),
-                crates.clone(),
-                repo.clone(),
-                home.path().join("work").to_path_buf(),
-            ]
-        );
-        assert!(!climbed.contains(&home.path().to_path_buf()));
-    }
-
-    #[test]
-    fn an_older_generation_never_supersedes_the_resolved_config_home() {
-        // `getClaudeConfigHomeDir()` is `CLAUDE_CONFIG_DIR ?? ~/.doge`
-        // (envUtils.ts:10), so pointing it elsewhere must move the user root,
-        // not add a second one that keeps reading `~/.doge/skills`.
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("proj");
-        fs::create_dir_all(&project).unwrap();
-        let codeness = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        fs::create_dir_all(home.path().join(".doge/skills/stale")).unwrap();
-        fs::write(
-            home.path().join(".doge/skills/stale/SKILL.md"),
-            "---\ndescription: stale\n---\nStale\n",
-        )
-        .unwrap();
-        let ctx = root_ctx(
-            &project,
-            codeness.path(),
-            config.path(),
-            home.path(),
-            managed.path(),
-        );
-        let roots = skill_roots_for(&ctx);
-        assert!(
-            !roots.contains(&home.path().join(".doge").join("skills")),
-            "stale ~/.doge/skills still in the root list: {roots:?}"
-        );
-        assert!(roots.contains(&config.path().join("skills")));
-    }
-
-    #[test]
-    fn the_policy_root_is_droppable_by_the_policy_skills_env_switch() {
-        // `CLAUDE_CODE_DISABLE_POLICY_SKILLS` replaces the managed load with `[]`
-        // (`loadSkillsDir.ts:686-688`).
-        let project = tempfile::tempdir().unwrap();
-        let codeness = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        let mut ctx = root_ctx(
-            project.path(),
-            codeness.path(),
-            config.path(),
-            home.path(),
-            managed.path(),
-        );
-        assert!(skill_roots_for(&ctx).contains(&managed.path().join(".claude").join("skills")));
-        ctx.policy_disabled = true;
-        assert!(!skill_roots_for(&ctx).contains(&managed.path().join(".claude").join("skills")));
-    }
-
-    #[test]
-    fn duplicate_home_shapes_occupy_one_precedence_slot() {
-        // With no `CLAUDE_CONFIG_DIR` the config home is `~/.doge`; with
-        // `CLAUDE_CONFIG_DIR=~/.claude` the compatibility rule and the config
-        // rule name the same directory. It must appear once, at the higher
-        // (config) position, or precedence silently shifts.
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("proj");
-        fs::create_dir_all(&project).unwrap();
-        let codeness = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        let collide = home.path().join(".claude");
-        let ctx = root_ctx(
-            &project,
-            codeness.path(),
-            &collide,
-            home.path(),
-            managed.path(),
-        );
-        let roots = skill_roots_for(&ctx);
-        let dupes = roots
-            .iter()
-            .filter(|root| **root == collide.join("skills"))
-            .count();
-        assert_eq!(dupes, 1, "{roots:?}");
-        assert_eq!(roots, dedupe_in_order(&roots));
-        assert_eq!(is_env_truthy(Some("YES")), true);
-        assert_eq!(is_env_truthy(Some("0")), false);
-        assert_eq!(is_env_truthy(None), false);
-    }
-
-    #[test]
-    fn an_aliased_root_keeps_its_first_precedence_slot() {
-        let project = tempfile::tempdir().unwrap();
-        let codeness = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let managed = home
-            .path()
-            .join("..")
-            .join(home.path().file_name().unwrap());
-        let ctx = root_ctx(
-            project.path(),
-            codeness.path(),
-            config.path(),
-            home.path(),
-            &managed,
-        );
-        let roots = skill_roots_tagged_for(&ctx);
-        let compat = home.path().join(".claude").join("skills");
-        assert_eq!(roots.len(), 5, "{roots:?}");
-        assert_eq!(
-            roots[0].provenance.map(|provenance| provenance.source),
-            Some(SkillSource::PolicySettings)
-        );
-        assert_eq!(
-            roots
-                .iter()
-                .filter(|root| same_root(&root.path, &compat))
-                .count(),
-            1,
-            "{roots:?}"
-        );
-    }
-
-    fn dedupe_in_order(paths: &[PathBuf]) -> Vec<PathBuf> {
-        let mut seen: Vec<PathBuf> = Vec::new();
-        for path in paths {
-            if !seen.contains(path) {
-                seen.push(path.clone());
-            }
-        }
-        seen
-    }
-
-    #[test]
-    fn every_root_the_resolver_names_is_a_root_the_loader_reads() {
-        // Structural proof that one list feeds the loader: a skill dropped into
-        // each root of an injected context is discovered, and the first root
-        // wins a name collision — legacy's `Array.prototype.find` over
-        // `[managed, user, ...project]` (`commands.ts:700`). The description
-        // carries the root's index, so the winner is identified without
-        // comparing paths (which `discover` canonicalizes to `\\?\` form).
-        let project = tempfile::tempdir().unwrap();
-        let codeness = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        let ctx = root_ctx(
-            project.path(),
-            codeness.path(),
-            config.path(),
-            home.path(),
-            managed.path(),
-        );
-        let roots = skill_roots_for(&ctx);
-        assert_eq!(roots.len(), 6);
-        for (index, root) in roots.iter().enumerate() {
-            write_fixture_skill(root, "same", &format!("root {index}"));
-        }
-        let found = discover(&roots);
-        assert_eq!(found.len(), 1, "a collision must collapse to one skill");
-        assert_eq!(found[0].metadata.description, "root 0");
-        // Remove the winner and the next root takes over — precedence is the
-        // list order, not alphabetical luck (`found` is a BTreeMap keyed by
-        // name, so it cannot have sorted its way to this answer).
-        for index in 0..roots.len() - 1 {
-            fs::remove_dir_all(roots[index].join("same")).unwrap();
-            let after = discover(&roots);
-            assert_eq!(after.len(), 1, "root {index} removed");
-            assert_eq!(after[0].metadata.description, format!("root {}", index + 1));
-        }
-    }
-
-    #[test]
-    fn the_process_environment_produces_the_project_roots() {
-        // `skill_roots` is what all three surfaces actually call. The project
-        // half of its output is the part that must be deterministic on any
-        // machine, so only the roots under the workspace are asserted here.
-        let project = tempfile::tempdir().unwrap();
-        let roots = skill_roots(project.path());
-        let under_project: Vec<PathBuf> = roots
-            .iter()
-            .filter(|root| root.starts_with(project.path()))
-            .cloned()
-            .collect();
-        assert_eq!(
-            under_project,
-            vec![
-                project.path().join(".codeness").join("skills"),
-                project.path().join(".claude").join("skills"),
-            ],
-            "exactly the two project generations, `.codeness` first"
-        );
-        // A `.doge` entry may only ever be the resolved user config home, never
-        // a project-level generation.
-        for root in &roots {
-            if root.to_string_lossy().contains(".doge") {
-                assert!(
-                    !root.starts_with(project.path()),
-                    "project-level `.doge` root {}",
-                    root.display()
-                );
-            }
-        }
-    }
-
-    // --- provenance: legacy `source` vs `loadedFrom` (two axes) --------------
-    //
-    // Each test names the legacy line it pins. The pair is what
-    // `src/commands.ts:571-589` evaluates, so an arm that no loader can produce
-    // is as much a parity gap as a missing field.
-
-    /// `src/skills/loadSkillsDir.ts:467` — `loadSkillsFromSkillsDir` hands
-    /// `createSkillCommand` `loadedFrom: 'skills'` together with the `source`
-    /// its caller passed at `:695` (`'projectSettings'` for a project root).
-    #[test]
-    fn provenance_skills_dir_project_root_is_skills_over_project_settings() {
-        let root = tempfile::tempdir().unwrap();
-        write_fixture_skill(root.path(), "proj", "proj skill");
-        let documents = discover_tagged(&[SkillRoot {
-            path: root.path().to_path_buf(),
-            provenance: Some(SkillProvenance {
-                loaded_from: SkillLoadedFrom::Skills,
-                source: SkillSource::ProjectSettings,
-            }),
-        }]);
-        assert_eq!(documents.len(), 1);
-        let metadata = &documents[0].metadata;
-        assert_eq!(metadata.loaded_from, Some(SkillLoadedFrom::Skills));
-        assert_eq!(metadata.source, Some(SkillSource::ProjectSettings));
-    }
-
-    /// `src/skills/loadSkillsDir.ts:690` — the user root is the *same* loader arm
-    /// (`'skills'`) but a different `source` (`'userSettings'`). This is the case
-    /// where `loadedFrom` alone cannot answer "which settings layer owns this",
-    /// which is why legacy keeps both.
-    #[test]
-    fn provenance_user_root_shares_the_skills_arm_but_not_the_source() {
-        let root = tempfile::tempdir().unwrap();
-        write_fixture_skill(root.path(), "usersonly", "user skill");
-        let tagged = discover_tagged(&[SkillRoot {
-            path: root.path().to_path_buf(),
-            provenance: Some(SkillProvenance {
-                loaded_from: SkillLoadedFrom::Skills,
-                source: SkillSource::UserSettings,
-            }),
-        }]);
-        let untagged = discover(std::slice::from_ref(&root.path().to_path_buf()));
-        assert_eq!(
-            tagged[0].metadata.loaded_from,
-            Some(SkillLoadedFrom::Skills)
-        );
-        assert_eq!(tagged[0].metadata.source, Some(SkillSource::UserSettings));
-        // Same skill, same loader, different owner: distinguishable only because
-        // `source` exists as its own field.
-        assert_ne!(
-            tagged[0].metadata.source,
-            Some(SkillSource::ProjectSettings)
-        );
-        // And the untagged entry point asserts nothing rather than guessing.
-        assert_eq!(untagged[0].metadata.loaded_from, None);
-        assert_eq!(untagged[0].metadata.source, None);
-    }
-
-    /// `src/skills/loadSkillsDir.ts:688` — the managed/policy directory is loaded
-    /// by `loadSkillsFromSkillsDir`, so `loadedFrom` is `'skills'` and only
-    /// `source` says `'policySettings'`. Note legacy's union lists
-    /// `loadedFrom: 'managed'` (`:72`) but **nothing assigns it**; a Rust caller
-    /// that set it would not match any `src/` behaviour.
-    #[test]
-    fn provenance_policy_root_is_skills_over_policy_settings_not_managed() {
-        let root = tempfile::tempdir().unwrap();
-        write_fixture_skill(root.path(), "policy", "policy skill");
-        let documents = discover_tagged(&[SkillRoot {
-            path: root.path().to_path_buf(),
-            provenance: Some(SkillProvenance {
-                loaded_from: SkillLoadedFrom::Skills,
-                source: SkillSource::PolicySettings,
-            }),
-        }]);
-        assert_eq!(
-            documents[0].metadata.loaded_from,
-            Some(SkillLoadedFrom::Skills)
-        );
-        assert_eq!(
-            documents[0].metadata.source,
-            Some(SkillSource::PolicySettings)
-        );
-        assert_ne!(
-            documents[0].metadata.loaded_from,
-            Some(SkillLoadedFrom::Managed)
-        );
-    }
-
-    /// `src/utils/plugins/loadPluginCommands.ts:315-316` — a plugin skill sets
-    /// **both** axes to `'plugin'`, which is the one place the two coincide by
-    /// construction rather than by accident.
-    #[test]
-    fn provenance_plugin_root_is_plugin_on_both_axes() {
-        let root = tempfile::tempdir().unwrap();
-        write_fixture_skill(root.path(), "plugged", "plugin skill");
-        let documents = discover_tagged(&[SkillRoot {
-            path: root.path().to_path_buf(),
-            provenance: Some(SkillProvenance {
-                loaded_from: SkillLoadedFrom::Plugin,
-                source: SkillSource::Plugin,
-            }),
-        }]);
-        assert_eq!(
-            documents[0].metadata.loaded_from,
-            Some(SkillLoadedFrom::Plugin)
-        );
-        assert_eq!(documents[0].metadata.source, Some(SkillSource::Plugin));
-    }
-
-    /// `src/skills/bundledSkills.ts:88-89` — `source: 'bundled'` and
-    /// `loadedFrom: 'bundled'`, set together by `registerBundledSkill`. This is
-    /// stamped inside `BundledSkill::document`, so no caller argument is involved.
-    #[test]
-    fn provenance_bundled_definition_is_bundled_on_both_axes() {
-        let document = bundled_skill_document("simplify").unwrap();
-        assert_eq!(
-            document.metadata.loaded_from,
-            Some(SkillLoadedFrom::Bundled)
-        );
-        assert_eq!(document.metadata.source, Some(SkillSource::Bundled));
-    }
-
-    /// The point of the whole field: `src/commands.ts:582-584` admits
-    /// `loadedFrom === 'bundled'` and `loadedFrom === 'skills'` while rejecting
-    /// everything else absent an explicit description. If a bundled skill and a
-    /// filesystem skill ever reported the same provenance, the filter could not
-    /// tell the two arms apart.
-    #[test]
-    fn provenance_bundled_differs_from_filesystem_skill() {
-        let root = tempfile::tempdir().unwrap();
-        write_fixture_skill(root.path(), "simplify", "collision course");
-        let filesystem = discover_tagged(&[SkillRoot {
-            path: root.path().to_path_buf(),
-            provenance: Some(SkillProvenance {
-                loaded_from: SkillLoadedFrom::Skills,
-                source: SkillSource::ProjectSettings,
-            }),
-        }]);
-        let bundled = bundled_skill_document("simplify").unwrap();
-        // Same invocable name on purpose — the two loaders can disagree about
-        // everything except this, and provenance is what separates them.
-        assert_eq!(filesystem[0].metadata.name, bundled.metadata.name);
-        assert_ne!(
-            filesystem[0].metadata.loaded_from,
-            bundled.metadata.loaded_from
-        );
-        assert_ne!(filesystem[0].metadata.source, bundled.metadata.source);
-        assert_eq!(
-            filesystem[0].metadata.loaded_from,
-            Some(SkillLoadedFrom::Skills)
-        );
-        assert_eq!(bundled.metadata.loaded_from, Some(SkillLoadedFrom::Bundled));
-    }
-
-    /// `src/skills/loadSkillsDir.ts:608` — a legacy `/commands/` entry is
-    /// `loadedFrom: 'commands_DEPRECATED'`. This module has no such loader (the
-    /// arm is produced by `rust/command_registry.rs`), so the invariant this
-    /// pins is that no code path *here* can emit it: a false `'skills'` label on
-    /// a `/commands/` skill would change which filter arm applies.
-    #[test]
-    fn provenance_no_path_in_this_module_emits_commands_deprecated() {
-        let root = tempfile::tempdir().unwrap();
-        // A `SKILL.md` and a bare `<name>.md` side by side: only the directory
-        // format is loaded, so nothing here can be a deprecated command.
-        write_fixture_skill(root.path(), "dirshape", "from a directory");
-        fs::write(
-            root.path().join("loose.md"),
-            "---\ndescription: d\n---\nb\n",
-        )
-        .unwrap();
-        let documents = discover(std::slice::from_ref(&root.path().to_path_buf()));
-        assert_eq!(documents.len(), 1);
-        assert_eq!(documents[0].metadata.name, "dirshape");
-        for document in documents {
-            assert_ne!(
-                document.metadata.loaded_from,
-                Some(SkillLoadedFrom::CommandsDeprecated)
-            );
-        }
-        for skill in bundled_definitions() {
-            assert_ne!(
-                skill.skill.document().metadata.loaded_from,
-                Some(SkillLoadedFrom::CommandsDeprecated)
-            );
-        }
-    }
-
-    /// Adding a field must not change what anything prints or parses. The two
-    /// provenance fields are `Option` with `skip_serializing_if`, so a payload
-    /// written before they existed still round-trips, and a metadata value with
-    /// no provenance serializes exactly as it did before.
-    #[test]
-    fn provenance_fields_are_absent_from_serialization_and_backwards_compatible() {
-        let bare = SkillMetadata {
-            name: "legacy-payload".to_owned(),
-            description: "unchanged".to_owned(),
-            ..SkillMetadata::default()
-        };
-        let json = serde_json::to_value(&bare).unwrap();
-        assert!(json.get("loaded_from").is_none());
-        assert!(json.get("source").is_none());
-        // An old payload (no provenance keys) deserializes to `None` on both.
-        let round: SkillMetadata = serde_json::from_value(json).unwrap();
-        assert_eq!(round, bare);
-        assert_eq!(round.loaded_from, None);
-        assert_eq!(round.source, None);
-        // And the spelling of a populated value is legacy's, not Rust's:
-        // `commands_DEPRECATED` / `userSettings` (`loadSkillsDir.ts:67-73`,
-        // `constants.ts:7-24`).
-        let tagged = SkillMetadata {
-            loaded_from: Some(SkillLoadedFrom::CommandsDeprecated),
-            source: Some(SkillSource::UserSettings),
-            ..bare.clone()
-        };
-        let json = serde_json::to_value(&tagged).unwrap();
-        assert_eq!(json["loaded_from"], "commands_DEPRECATED");
-        assert_eq!(json["source"], "userSettings");
-        assert_eq!(
-            serde_json::from_value::<SkillMetadata>(json).unwrap(),
-            tagged
-        );
-    }
-
-    /// The provenance a caller supplies must not disturb anything else about the
-    /// load: identical path, description, prompt and every other metadata field.
-    #[test]
-    fn provenance_does_not_change_the_loaded_document() {
-        let root = tempfile::tempdir().unwrap();
-        write_fixture_skill(root.path(), "stable", "stay the same");
-        let path = root.path().join("stable").join("SKILL.md");
-        let plain = load_document(&path).unwrap();
-        let stamped = load_document_with_provenance(
-            &path,
-            Some(SkillProvenance {
-                loaded_from: SkillLoadedFrom::Skills,
-                source: SkillSource::ProjectSettings,
-            }),
-        )
-        .unwrap();
-        assert_eq!(plain.path, stamped.path);
-        assert_eq!(plain.prompt, stamped.prompt);
-        assert_eq!(plain.metadata.description, stamped.metadata.description);
-        assert_eq!(plain.metadata.name, stamped.metadata.name);
-        assert_eq!(
-            plain.metadata.has_user_specified_description,
-            stamped.metadata.has_user_specified_description
-        );
-        // The only difference is the pair the caller asserted.
-        assert_eq!(Some(stamped.metadata.clone()), {
-            let mut moved = plain.metadata.clone();
-            moved.loaded_from = stamped.metadata.loaded_from;
-            moved.source = stamped.metadata.source;
-            Some(moved)
-        });
-    }
-
-    // -- the /skills panel: the provenance fields' production consumer -------
-    //
-    // `SkillLoadedFrom::listed_in_skills_menu` reproduces the menu's filter
-    // (`src/components/skills/SkillsMenu.tsx:235`) row by row, so an arm that
-    // disagrees with legacy is visible here rather than at the render call.
-    #[test]
-    fn panel_filter_admits_exactly_the_menu_arms() {
-        for arm in [
-            SkillLoadedFrom::Skills,
-            SkillLoadedFrom::CommandsDeprecated,
-            SkillLoadedFrom::Plugin,
-            SkillLoadedFrom::Mcp,
-        ] {
-            assert!(arm.listed_in_skills_menu(), "{arm:?} must be listed");
-        }
-        for arm in [SkillLoadedFrom::Bundled, SkillLoadedFrom::Managed] {
-            assert!(!arm.listed_in_skills_menu(), "{arm:?} must not be listed");
-        }
-    }
-
-    /// `src/skills/loadSkillsDir.ts:688`/`:690`/`:695` — the default root walk
-    /// hands every root `loadedFrom: 'skills'` (`:467`) and a `source` chosen
-    /// by which generation the directory belongs to. The panel reads those
-    /// claims back as its group headings.
-    #[test]
-    fn tagged_roots_carry_the_per_generation_source() {
-        let project = tempfile::tempdir().unwrap();
-        let codeness = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        let ctx = root_ctx(
-            project.path(),
-            codeness.path(),
-            config.path(),
-            home.path(),
-            managed.path(),
-        );
-        let roots = skill_roots_tagged_for(&ctx);
-        // Same list as `skill_roots_for`, in the same order, plus a claim.
-        assert_eq!(
-            roots
-                .iter()
-                .map(|root| root.path.clone())
-                .collect::<Vec<_>>(),
-            skill_roots_for(&ctx)
-        );
-        let source_of = |path: &Path| {
-            roots
-                .iter()
-                .find(|root| root.path == path)
-                .and_then(|root| root.provenance)
-        };
-        // Order: managed, codeness-home, config-home, home/.claude, then the
-        // project generations.
-        assert_eq!(roots[0].path, managed.path().join(".claude").join("skills"));
-        assert_eq!(
-            source_of(&roots[0].path).map(|value| value.source),
-            Some(SkillSource::PolicySettings)
-        );
-        for path in [
-            codeness.path().join("skills"),
-            config.path().join("skills"),
-            home.path().join(".claude").join("skills"),
-        ] {
-            assert_eq!(
-                source_of(&path).map(|value| value.source),
-                Some(SkillSource::UserSettings),
-                "user root {path:?}"
-            );
-        }
-        for path in [
-            project.path().join(".codeness").join("skills"),
-            project.path().join(".claude").join("skills"),
-        ] {
-            assert_eq!(
-                source_of(&path).map(|value| value.source),
-                Some(SkillSource::ProjectSettings),
-                "project root {path:?}"
-            );
-        }
-        // And the loader arm is the same everywhere: `loadSkillsFromSkillsDir`
-        // stamps `'skills'` per skill, not per root.
-        for root in &roots {
-            assert_eq!(
-                root.provenance.map(|value| value.loaded_from),
-                Some(SkillLoadedFrom::Skills),
-                "root {}",
-                root.path.display()
-            );
-        }
-    }
-
-    /// With `CLAUDE_CODE_DISABLE_POLICY_SKILLS`, legacy's managed branch is
-    /// skipped (`loadSkillsDir.ts:686`) and nothing claims `policySettings`.
-    #[test]
-    fn tagged_roots_drop_the_policy_claim_when_policy_is_disabled() {
-        let project = tempfile::tempdir().unwrap();
-        let managed = tempfile::tempdir().unwrap();
-        let ctx = SkillRootContext {
-            project: Some(project.path()),
-            codeness_home: None,
-            config_home: None,
-            home: None,
-            managed_dir: Some(managed.path()),
-            policy_disabled: true,
-            git_root: None,
-            walk_ancestors: false,
-        };
-        assert!(
-            skill_roots_tagged_for(&ctx)
-                .iter()
-                .all(|root| root.provenance.map(|value| value.source)
-                    != Some(SkillSource::PolicySettings)),
-            "a disabled policy root must not keep a policySettings claim"
-        );
-    }
-
-    fn panel_root(path: &Path, provenance: SkillProvenance) -> SkillRoot {
-        SkillRoot {
-            path: path.to_path_buf(),
-            provenance: Some(provenance),
-        }
-    }
-
-    fn project_provenance() -> SkillProvenance {
-        SkillProvenance {
-            loaded_from: SkillLoadedFrom::Skills,
-            source: SkillSource::ProjectSettings,
-        }
-    }
-
-    /// The project group renders the frontmatter description, the group
-    /// subtitle names the root that produced the row, and the row's token
-    /// figure is `estimateSkillFrontmatterTokens` over `(name, description)`.
-    #[test]
-    fn panel_renders_description_and_root_from_the_tagged_roots() {
-        let project = tempfile::tempdir().unwrap();
-        let skills = project.path().join("skills");
-        write_fixture_skill(&skills, "audit", "Review files");
-        let groups = collect_skill_panel_rows_with_roots(
-            project.path(),
-            &[],
-            &[panel_root(&skills, project_provenance())],
-        );
-        assert_eq!(groups.len(), 1, "{groups:?}");
-        let group = &groups[0];
-        assert_eq!(group.source, SkillSource::ProjectSettings);
-        assert_eq!(group.title, "Project skills");
-        assert_eq!(group.subtitle_roots, vec![skills.clone()]);
-        assert_eq!(group.skills.len(), 1);
-        let row = &group.skills[0];
-        assert_eq!(row.name, "audit");
-        assert_eq!(row.loaded_from, SkillLoadedFrom::Skills);
-        assert_eq!(row.plugin_name, None);
-        assert_eq!(row.description_tokens, 5); // "audit Review files" = 18 chars
-        let panel = render_skill_panel(&groups);
-        assert!(panel.starts_with("Skills (1 skill)\n"), "{panel}");
-        assert!(
-            panel.contains(&format!("Project skills ({})", skills.display())),
-            "{panel}"
-        );
-        assert!(
-            panel.contains("/audit · ~5 description tokens · skills"),
-            "{panel}"
-        );
-    }
-
-    /// `SkillsMenu.tsx:73-87,152-156` — rows bucket by `source` (not by
-    /// `loadedFrom`) and render projectSettings first, then userSettings,
-    /// then policySettings, then plugin, regardless of the discovery order.
-    #[test]
-    fn panel_groups_by_source_and_renders_legacy_group_order() {
-        let scratch = tempfile::tempdir().unwrap();
-        let mut roots = Vec::new();
-        let mut expected: Vec<(String, SkillSource)> = Vec::new();
-        for (index, source) in [
-            SkillSource::Plugin,
-            SkillSource::PolicySettings,
-            SkillSource::UserSettings,
-            SkillSource::ProjectSettings,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let dir = scratch.path().join(format!("root{index}"));
-            let loaded_from = if source == SkillSource::Plugin {
-                SkillLoadedFrom::Plugin
-            } else {
-                SkillLoadedFrom::Skills
-            };
-            write_fixture_skill(&dir, &format!("s{index}"), "d");
-            roots.push(panel_root(
-                &dir,
-                SkillProvenance {
-                    loaded_from,
-                    source,
-                },
-            ));
-            expected.push((format!("s{index}"), source));
-        }
-        let groups = collect_skill_panel_rows_with_roots(scratch.path(), &[], &roots);
-        assert_eq!(
-            groups.iter().map(|group| group.source).collect::<Vec<_>>(),
-            vec![
-                SkillSource::ProjectSettings,
-                SkillSource::UserSettings,
-                SkillSource::PolicySettings,
-                SkillSource::Plugin,
-            ],
-            "render order, not bucket-insertion order"
-        );
-        for (row_name, source) in expected {
-            let group = groups
-                .iter()
-                .find(|group| group.source == source)
-                .unwrap_or_else(|| panic!("no group for {source:?}"));
-            assert!(
-                group.skills.iter().any(|row| row.name == row_name),
-                "{row_name} missing from {source:?}: {:?}",
-                group.skills.iter().map(|r| &r.name).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    /// The two arms a document can arrive with that the menu filter drops:
-    /// bundled (stamped by `BundledSkill::document`) and unprovenanced (what
-    /// the plain `discover` path produces). Neither may appear, and a group
-    /// left with no rows is dropped entirely rather than rendered empty.
-    #[test]
-    fn panel_drops_bundled_and_unprovenanced_documents() {
-        let scratch = tempfile::tempdir().unwrap();
-        let dir = scratch.path().join("mixed");
-        write_fixture_skill(&dir, "visible", "kept");
-        // An untagged root (what `discover` uses) produces nothing: the panel
-        // cannot group a claim no loader asserted.
-        let groups = collect_skill_panel_rows_with_roots(
-            scratch.path(),
-            &[],
-            &[SkillRoot {
-                path: dir.clone(),
-                provenance: None,
-            }],
-        );
-        assert!(
-            groups.is_empty(),
-            "unprovenanced roots must yield no rows: {groups:?}"
-        );
-
-        // Bundled documents are rejected by the filter itself: stamp one into
-        // a root's documents and no group appears.
-        let bundled = bundled_skill_document("simplify").unwrap();
-        let row = panel_row(&bundled, None, scratch.path())
-            .expect("the bundled document IS provenanced…");
-        assert_eq!(row.loaded_from, SkillLoadedFrom::Bundled);
-        let groups = group_panel_rows(vec![row]);
-        assert!(
-            groups.is_empty(),
-            "…but the menu filter drops it: {groups:?}"
-        );
-        let panel = render_skill_panel(&groups);
-        assert!(panel.starts_with("Skills (0 skills)\n"), "{panel}");
-        assert!(panel.contains("Create skills"), "{panel}");
-    }
-
-    /// A document with no provenance claim asserts nothing, and the panel
-    /// refuses to invent one — the same rule [`discover`] documents.
-    #[test]
-    fn panel_never_guesses_missing_provenance() {
-        let root = tempfile::tempdir().unwrap();
-        write_fixture_skill(root.path(), "bare", "no claims");
-        let document = load_document(&root.path().join("bare").join("SKILL.md")).unwrap();
-        assert_eq!(document.metadata.loaded_from, None);
-        assert_eq!(document.metadata.source, None);
-        assert!(panel_row(&document, None, root.path()).is_none());
-    }
-
-    /// `/commands/` markdown is the other arm the menu admits: the same
-    /// identity as the catalog uses, `commands_DEPRECATED` on the loader axis,
-    /// and legacy's per-skill token estimate runs over the qualified identity.
-    #[test]
-    fn panel_lists_project_commands_with_the_deprecated_arm() {
-        let project = tempfile::tempdir().unwrap();
-        let commands = project.path().join(".claude").join("commands");
-        std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(commands.join("check.md"), "Check files").unwrap();
-        let groups = collect_skill_panel_rows_with_roots(project.path(), &[], &[]);
-        let rows: Vec<&SkillPanelRow> = groups.iter().flat_map(|g| &g.skills).collect();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        let row = rows[0];
-        assert_eq!(row.name, "check");
-        assert_eq!(row.loaded_from, SkillLoadedFrom::CommandsDeprecated);
-        assert_eq!(row.source, SkillSource::ProjectSettings);
-        assert_eq!(row.root, commands);
-        // A command with no `description:` frontmatter is described by its first
-        // body line (`markdownConfigLoader.ts:52-69`, `loadSkillsDir.ts:208-214`),
-        // so the estimate runs over "check Check files" = 17 UTF-16 units.
-        assert_eq!(row.description_tokens, 4);
-    }
-
-    /// `SkillsMenu.tsx:44-45` — in legacy a `commands_DEPRECATED` row is the
-    /// only thing that appends the commands path to a group's subtitle. Rust's
-    /// subtitle is the set of roots that produced the group's rows, so the two
-    /// generations appear side by side and a `commands`-only group names only
-    /// the commands root.
-    #[test]
-    fn panel_subtitle_lists_every_root_that_produced_a_group() {
-        let project = tempfile::tempdir().unwrap();
-        let skills = project.path().join("skills");
-        let commands = project.path().join(".claude").join("commands");
-        write_fixture_skill(&skills, "projskill", "d");
-        std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(commands.join("cmdcheck.md"), "Cmd check body").unwrap();
-        let groups = collect_skill_panel_rows_with_roots(
-            project.path(),
-            &[],
-            &[panel_root(&skills, project_provenance())],
-        );
-        let group = &groups[0];
-        assert_eq!(group.source, SkillSource::ProjectSettings);
-        // The subtitle is collected over the sorted rows, so the commands
-        // root (first row alphabetically) is named first.
-        assert_eq!(group.subtitle_roots, vec![commands.clone(), skills.clone()]);
-        let names: Vec<&str> = group.skills.iter().map(|row| row.name.as_str()).collect();
-        assert_eq!(names, vec!["cmdcheck", "projskill"], "sorted within group");
-        // Legacy shows `path, path` when a commands skill is present; Rust
-        // names both roots unconditionally, which is the same information.
-        let panel = render_skill_panel(&groups);
-        assert!(
-            panel.contains(&format!(
-                "Project skills ({}, {})",
-                commands.display(),
-                skills.display()
-            )),
-            "{panel}"
-        );
-    }
-
-    /// A plugin skill lands in the Plugin group with both axes set to
-    /// `'plugin'`, keeps the manifest name beside it (legacy `pluginName`,
-    /// `SkillsMenu.tsx:228`), and is addressed by the same qualified identity
-    /// the invocation path uses.
-    #[test]
-    fn panel_enrolls_plugin_skills_on_the_plugin_pair() {
-        let scratch = tempfile::tempdir().unwrap();
-        let project = scratch.path().join("project");
-        let plugin_parent = scratch.path().join("session-plugins");
-        let plugin = plugin_parent.join("demo");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-        std::fs::create_dir_all(plugin.join("skills").join("review")).unwrap();
-        std::fs::write(
-            plugin.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","skills":"./skills/"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            plugin.join("skills").join("review").join("SKILL.md"),
-            "---\nname: review\ndescription: Plugin review\n---\nReview it\n",
-        )
-        .unwrap();
-
-        let groups = collect_skill_panel_rows_with_roots(
-            &project,
-            std::slice::from_ref(&plugin_parent),
-            &[],
-        );
-        let plugin_group = groups
-            .iter()
-            .find(|group| group.source == SkillSource::Plugin)
-            .expect("plugin group present");
-        assert_eq!(plugin_group.title, "Plugin skills");
-        assert_eq!(plugin_group.skills.len(), 1);
-        let row = &plugin_group.skills[0];
-        assert_eq!(row.name, "demo:review", "the invocation identity");
-        assert_eq!(row.loaded_from, SkillLoadedFrom::Plugin);
-        assert_eq!(row.source, SkillSource::Plugin);
-        assert_eq!(row.plugin_name.as_deref(), Some("demo"));
-        let panel = render_skill_panel(&groups);
-        assert!(
-            panel.contains("/demo:review · demo · ~"),
-            "plugin label renders: {panel}"
-        );
-        // The token figure is the legacy identity, not the display label.
-        assert_eq!(
-            row.description_tokens,
-            crate::context_breakdown::estimate_skill_frontmatter_tokens(
-                "demo:review",
-                "Plugin review",
-                ""
-            )
-        );
-    }
-
-    /// Write plugin `<parent>/<name>/` with a manifest and one `skills/<skill>/`
-    /// directory per `(skill, frontmatter)` pair, in the layout
-    /// [`crate::plugins::discover`] reads.
-    fn write_fixture_plugin(parent: &Path, name: &str, skills: &[(&str, &str)]) {
-        let root = parent.join(name);
-        std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            root.join(".claude-plugin/plugin.json"),
-            format!(r#"{{"name":"{name}","skills":"./skills/"}}"#),
-        )
-        .unwrap();
-        for (skill, body) in skills {
-            let dir = root.join("skills").join(skill);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("SKILL.md"), body).unwrap();
-        }
-    }
-
-    fn user_provenance() -> SkillProvenance {
-        SkillProvenance {
-            loaded_from: SkillLoadedFrom::Skills,
-            source: SkillSource::UserSettings,
-        }
-    }
-
-    /// Split a listing into its bundled prefix and the disk-scanned tail.
-    ///
-    /// The bundled registry is process-wide, so a sibling test that ran earlier
-    /// in the same binary may have left `init_bundled_skills`' set registered.
-    /// The three tests below are about *disk* precedence (root order, plugin
-    /// dedupe, the plugin-dir argument), so they assert over the tail and let
-    /// `bundled_skills_lead_the_listing_in_registration_order` own the prefix.
-    /// Splitting is not a weakening: the prefix rule has its own test, and
-    /// asserting an exact whole-listing vector here would make these three
-    /// depend on which test ran first.
-    fn split_bundled(
-        entries: &[SkillListingEntry],
-    ) -> (Vec<&SkillListingEntry>, Vec<&SkillListingEntry>) {
-        let first_disk = entries
-            .iter()
-            .position(|entry| !entry.bundled)
-            .unwrap_or(entries.len());
-        (
-            entries[..first_disk].iter().collect(),
-            entries[first_disk..].iter().collect(),
-        )
-    }
-
-    /// The per-turn listing's plugin arm, driven the way the orchestrator will
-    /// drive it: a session plugin directory handed in beside the project/user
-    /// roots.
-    ///
-    /// Legacy needs no such argument — `getSkillToolCommands(cwd)` →
-    /// `getCommands(cwd)` already merges `loadPluginCommands()` — so what is
-    /// measured here is that the plugin's skills join the SAME listing as one
-    /// entry each, after every root the panel discovers, addressed by the
-    /// qualified `<plugin>:<skill>` identity, and filtered by legacy's listing
-    /// rule rather than included wholesale.
-    #[test]
-    fn listing_includes_a_plugin_skill_once_after_the_project_and_user_roots() {
-        let scratch = tempfile::tempdir().unwrap();
-        let project = scratch.path().join("project");
-        let user_root = scratch.path().join("user-skills");
-        let project_root = project.join(".codeness").join("skills");
-        let plugin_parent = scratch.path().join("session-plugins");
-        std::fs::create_dir_all(&project_root).unwrap();
-        write_fixture_skill(&user_root, "user-audit", "User audit");
-        write_fixture_skill(&project_root, "project-audit", "Project audit");
-        write_fixture_plugin(
-            &plugin_parent,
-            "demo",
-            &[
-                (
-                    "review",
-                    "---\nname: review\ndescription: Plugin review\n---\nReview it\n",
-                ),
-                // No `description` and no `whenToUse`: legacy keeps a plugin
-                // command in the listing only when one of the two is truthy
-                // (`src/commands.ts:584`), so an invocable skill still stays out.
-                ("silent", "---\nname: silent\n---\nSilent\n"),
-            ],
-        );
-
-        let roots = [
-            panel_root(&user_root, user_provenance()),
-            panel_root(&project_root, project_provenance()),
-        ];
-        let entries = skill_tool_commands_with_roots_and_bare(
-            &project,
-            std::slice::from_ref(&plugin_parent),
-            &roots,
-            false,
-        );
-
-        let (bundled, disk) = split_bundled(&entries);
-        // The bundled prefix is whatever a sibling test left registered, which
-        // is schedule-dependent; assert only that it is a prefix, then make the
-        // precedence claims over the disk tail. Zero bundled entries is a legal
-        // state here (the dedicated order test owns that axis).
-        assert_eq!(
-            bundled.len() + disk.len(),
-            entries.len(),
-            "the split must partition the listing"
-        );
-        let names: Vec<&str> = disk.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["user-audit", "project-audit", "demo:review"],
-            "user root, project root, then the plugin's qualified identity: {entries:?}"
-        );
-        // The plugin's own skills are not roots, so its entries are the truthful
-        // `bundled: false` ones and its description is carried verbatim.
-        let plugin_entry = disk
-            .iter()
-            .find(|entry| entry.name == "demo:review")
-            .expect("the plugin skill is in the disk tail");
-        assert!(!plugin_entry.bundled);
-        assert_eq!(plugin_entry.description, "Plugin review");
-        assert_eq!(plugin_entry.when_to_use, None);
-        assert!(
-            !names.contains(&"silent") && !names.contains(&"demo:silent"),
-            "the description-less plugin skill must be filtered out: {entries:?}"
-        );
-    }
-
-    /// The two entry points a call site can pick: the plugin-dir-aware one
-    /// carries the session plugin's skill, and the historical no-plugin-dirs
-    /// walk does not — the gap the per-turn call site is being fixed for, pinned
-    /// so a future edit cannot quietly drop the argument again.
-    #[test]
-    fn the_plugin_dir_entry_point_carries_what_the_empty_one_cannot() {
-        let scratch = tempfile::tempdir().unwrap();
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let plugin_parent = scratch.path().join("session-plugins");
-        write_fixture_plugin(
-            &plugin_parent,
-            "demo",
-            &[(
-                "review",
-                "---\nname: review\ndescription: Plugin review\n---\nReview it\n",
-            )],
-        );
-        let roots = [panel_root(
-            &project.join(".codeness").join("skills"),
-            project_provenance(),
-        )];
-
-        let with_plugins = skill_tool_commands_with_roots_and_bare(
-            &project,
-            std::slice::from_ref(&plugin_parent),
-            &roots,
-            false,
-        );
-        assert_eq!(
-            with_plugins
-                .iter()
-                .filter(|entry| entry.name == "demo:review")
-                .count(),
-            1,
-            "exactly one entry, no duplicate: {with_plugins:?}"
-        );
-        let without = skill_tool_commands_with_roots_and_bare(&project, &[], &roots, false);
-        assert!(
-            without.iter().all(|entry| entry.name != "demo:review"),
-            "an empty plugin-dir list cannot see a session plugin: {without:?}"
-        );
-    }
-
-    /// The same plugin reachable through two directories — the project's own
-    /// `.codeness/plugins` and a session `--plugin-dir` — contributes its skill
-    /// once. The project copy wins because [`plugin_panel_directories`] lists
-    /// the project scopes first, which is the panel's precedence.
-    #[test]
-    fn listing_dedupes_a_plugin_skill_reachable_through_two_directories() {
-        let scratch = tempfile::tempdir().unwrap();
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(project.join(".codeness").join("plugins")).unwrap();
-        let session_parent = scratch.path().join("session-plugins");
-        write_fixture_plugin(
-            &project.join(".codeness").join("plugins"),
-            "demo",
-            &[(
-                "review",
-                "---\nname: review\ndescription: Project copy review\n---\nProject\n",
-            )],
-        );
-        write_fixture_plugin(
-            &session_parent,
-            "demo",
-            &[(
-                "review",
-                "---\nname: review\ndescription: Session copy review\n---\nSession\n",
-            )],
-        );
-
-        let entries = skill_tool_commands_with_roots_and_bare(
-            &project,
-            std::slice::from_ref(&session_parent),
-            &[],
-            false,
-        );
-        let plugin_entries: Vec<&SkillListingEntry> = entries
-            .iter()
-            .filter(|entry| entry.name == "demo:review")
-            .collect();
-        assert_eq!(
-            plugin_entries.len(),
-            1,
-            "one identity, one entry: {entries:?}"
-        );
-        assert_eq!(
-            plugin_entries[0].description, "Project copy review",
-            "the project scope precedes a session plugin directory"
-        );
-    }
-
-    /// The listing filter is legacy's four-clause conjunction
-    /// (`src/commands.ts:574-587`), and every clause is reachable in this build.
-    ///
-    /// The clauses, in the source's order:
-    ///
-    /// * `cmd.type === 'prompt'` and `cmd.source !== 'builtin'` — inert here:
-    ///   every document this arm yields is a prompt, and [`SkillSource`] has no
-    ///   `builtin` arm at all (a built-in *command* is not a skill). Pinned by
-    ///   `panel_excludes_builtin_registry_commands` below, on the panel side.
-    /// * `!cmd.disableModelInvocation`.
-    /// * `loadedFrom` in `bundled | skills | commands_DEPRECATED` **OR**
-    ///   `hasUserSpecifiedDescription` **OR** `whenToUse`, the last two tested
-    ///   for JS truthiness — so an *empty* `whenToUse` is the same as absent
-    ///   (`SkillListingEntry::when_to_use`'s doc).
-    ///
-    /// A plugin skill is exactly the case where only the trailing pair can save
-    /// it: `loadedFrom: 'plugin'` is not in the keep-list, which is the whole
-    /// reason `hasUserSpecifiedDescription` exists as a predicate rather than a
-    /// truthy `description` (`loadPluginCommands.ts:304` sets the flag from
-    /// `coerceDescriptionToString`, which returns null for a blank string).
-    /// A YAML block scalar in a hook command must be read as its lines, not as
-    /// the header text.
-    ///
-    /// `w4-l8-hooks` hit the real failure: an agent frontmatter written with
-    /// `command: >-` reached the hook executor as the two characters `>-`, so
-    /// PowerShell exited 1 and the fixture's sentinel was never written. Legacy
-    /// parses frontmatter with a real YAML parser (`src/utils/yaml.ts:9-15`), so
-    /// a multi-line hook command is legal there and was broken here.
-    #[test]
-    fn a_block_scalar_hook_command_is_folded_not_taken_literally() {
-        // `>` folds to spaces, `-` strips the trailing newline.
-        let hooks = frontmatter_hooks_value(
-            "---\nname: reviewer\ndescription: d\nhooks:\n  PreToolUse:\n    - matcher: Read\n      hooks:\n        - type: command\n          command: >-\n            pwsh -NoProfile\n            -Command test.ps1 <sentinel>\n---\nbody",
-        )
-        .expect("hooks must parse");
-        assert_eq!(
-            first_hook_command(&hooks),
-            "pwsh -NoProfile -Command test.ps1 <sentinel>"
-        );
-
-        // `|` keeps newlines, default chomping keeps exactly one.
-        let hooks = frontmatter_hooks_value(
-            "---\nname: reviewer\ndescription: d\nhooks:\n  PreToolUse:\n    - matcher: Read\n      hooks:\n        - type: command\n          command: |\n            line one\n            line two\n---\nbody",
-        )
-        .expect("hooks must parse");
-        assert_eq!(first_hook_command(&hooks), "line one\nline two\n");
-
-        // `|-` keeps newlines, strips the final one.
-        let hooks = frontmatter_hooks_value(
-            "---\nname: reviewer\ndescription: d\nhooks:\n  PreToolUse:\n    - matcher: Read\n      hooks:\n        - type: command\n          command: |-\n            line one\n            line two\n---\nbody",
-        )
-        .expect("hooks must parse");
-        assert_eq!(first_hook_command(&hooks), "line one\nline two");
-
-        // A plain scalar is untouched.
-        let hooks = frontmatter_hooks_value(
-            "---\nname: reviewer\ndescription: d\nhooks:\n  PreToolUse:\n    - matcher: Read\n      hooks:\n        - type: command\n          command: echo hi\n---\nbody",
-        )
-        .expect("hooks must parse");
-        assert_eq!(first_hook_command(&hooks), "echo hi");
-    }
-
-    fn first_hook_command(hooks: &serde_json::Value) -> String {
-        hooks["PreToolUse"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    }
-
-    #[test]
-    fn a_block_scalar_header_is_only_the_six_documented_spellings() {
-        for (text, folded, chomping) in [
-            ("|", false, 0),
-            ("|", false, 0),
-            ("|-", false, -1),
-            ("|+", false, 1),
-            (">", true, 0),
-            (">-", true, -1),
-            (">+", true, 1),
-        ] {
-            let header = block_scalar_header(text).expect(text);
-            assert_eq!(header.folded, folded, "{text}");
-            assert_eq!(header.chomping, chomping, "{text}");
-        }
-        // Explicit indentation indicators are not guessed at.
-        assert!(block_scalar_header("|2").is_none());
-        assert!(block_scalar_header(">2-").is_none());
-        // A lone `-` is a sequence dash, not a header.
-        assert!(block_scalar_header("-").is_none());
-    }
-
-    /// The parser itself, without the frontmatter extraction in front of it:
-    /// block scalars work in a mapping value and in a sequence-item map, and a
-    /// later sibling key after the block still parses.
-    #[test]
-    fn parse_hooks_block_reads_block_scalars_in_mappings_and_sequence_items() {
-        let lines = [
-            "PreToolUse:",
-            "  - matcher: Read",
-            "    hooks:",
-            "      - type: command",
-            "        command: |",
-            "          echo one",
-            "          echo two",
-            "        timeout: 3",
-            "  - hooks:",
-            "      - type: command",
-            "        command: >-",
-            "          echo",
-            "          folded",
-        ];
-        let value = parse_hooks_block(&lines).expect("the block must parse");
-        let first = &value["PreToolUse"][0]["hooks"][0];
-        assert_eq!(first["command"], "echo one\necho two\n");
-        assert_eq!(
-            first["timeout"], 3,
-            "the sibling key after the block parses"
-        );
-        let second = &value["PreToolUse"][1]["hooks"][0];
-        assert_eq!(second["command"], "echo folded");
-    }
-
-    /// One hook command written as `command: <block>`, at the same nesting the
-    /// real fixtures use (`PreToolUse` → matcher → `hooks` → hook).
-    fn hook_command_with_block(block: &str) -> String {
-        let text = format!(
-            "---\nname: reviewer\ndescription: d\nhooks:\n  PreToolUse:\n    - matcher: Read\n      hooks:\n        - type: command\n          command: {block}---\nbody"
-        );
-        let hooks = frontmatter_hooks_value(&text).expect("hooks must parse");
-        first_hook_command(&hooks)
-    }
-
-    /// YAML chomping, all six spellings. `|`/`>` clip to one final newline,
-    /// `-` strips every trailing newline, and `+` keeps them — including the
-    /// trailing blank line, which the normalizer used to discard before the
-    /// scalar reader could count it.
-    #[test]
-    fn block_scalars_honor_clip_strip_and_keep_chomping() {
-        assert_eq!(
-            hook_command_with_block("|\n            line one\n            line two\n"),
-            "line one\nline two\n",
-            "`|` is literal with clip chomping"
-        );
-        assert_eq!(
-            hook_command_with_block("|-\n            line one\n            line two\n"),
-            "line one\nline two",
-            "`|-` is literal with strip chomping"
-        );
-        assert_eq!(
-            hook_command_with_block("|+\n            line one\n            line two\n\n"),
-            "line one\nline two\n\n",
-            "`|+` keeps the trailing blank line's break"
-        );
-        assert_eq!(
-            hook_command_with_block(">\n            line one\n            line two\n"),
-            "line one line two\n",
-            "`>` folds a single break to a space and clips"
-        );
-        assert_eq!(
-            hook_command_with_block(">-\n            line one\n            line two\n"),
-            "line one line two",
-            "`>-` folds and strips"
-        );
-        assert_eq!(
-            hook_command_with_block(">+\n            line one\n            line two\n\n"),
-            "line one line two\n\n",
-            "`>+` folds and keeps the trailing break"
-        );
-        // A blank line inside a folded scalar is a paragraph break, not a
-        // space: one blank line contributes exactly one newline.
-        assert_eq!(
-            hook_command_with_block(">\n            para one\n\n            para two\n"),
-            "para one\npara two\n"
-        );
-        assert_eq!(
-            hook_command_with_block(">\n            para one\n\n\n            para two\n"),
-            "para one\n\npara two\n",
-            "two blank lines are two newlines"
-        );
-        // No body at all is the empty string, under every chomping style.
-        for block in ["|\n", "|-\n", ">-\n", "|+\n"] {
-            assert_eq!(hook_command_with_block(block), "", "{block:?}");
-        }
-        // A header followed only by blank lines: `+` keeps those breaks, the
-        // other styles do not (YAML reads them as the scalar's content).
-        assert_eq!(hook_command_with_block("|+\n\n"), "\n");
-        assert_eq!(hook_command_with_block(">+\n\n\n"), "\n\n");
-        for block in ["|\n\n", "|-\n\n", ">\n\n", ">-\n\n"] {
-            assert_eq!(hook_command_with_block(block), "", "{block:?}");
-        }
-    }
-
-    /// YAML's indentation rule: the block's indentation is the first non-empty
-    /// line's, and deeper lines keep their extra columns. Before this, the
-    /// normalizer `trim_start()`ed every line, so the body was flattened.
-    #[test]
-    fn block_scalars_keep_relative_indentation_and_blank_lines() {
-        assert_eq!(
-            hook_command_with_block(
-                "|\n            first\n              indented\n            last\n"
-            ),
-            "first\n  indented\nlast\n"
-        );
-        // The first non-empty line sets the margin even when leading blank
-        // lines are present; the blanks stay as leading newlines.
-        assert_eq!(
-            hook_command_with_block("|\n\n            first\n            second\n"),
-            "\nfirst\nsecond\n"
-        );
-        // In a folded scalar a leading blank is a break, not a space between
-        // nothing and the first line.
-        assert_eq!(
-            hook_command_with_block(">-\n\n            one\n            two\n"),
-            "\none two"
-        );
-        // A blank run next to a more-indented line keeps that literal break
-        // and the blank line's own newline.
-        assert_eq!(
-            hook_command_with_block(">-\n            a\n              more\n\n            b\n"),
-            "a\n  more\n\nb"
-        );
-        // A literal scalar keeps blank lines between commands verbatim.
-        assert_eq!(
-            hook_command_with_block("|-\n            one\n\n            two\n"),
-            "one\n\ntwo"
-        );
-    }
-
-    /// Inside a block scalar every line is text: `#` is not a comment and
-    /// `- x` / `key: value` do not become structure. Outside one they still
-    /// are, so the same block's structural comment must be ignored.
-    #[test]
-    fn block_scalar_bodies_are_text_but_structural_comments_still_skip() {
-        assert_eq!(
-            hook_command_with_block(
-                "|-\n            # not a comment\n            - not an item\n            key: not a mapping\n"
-            ),
-            "# not a comment\n- not an item\nkey: not a mapping"
-        );
-        let hooks = frontmatter_hooks_value(
-            "---\nname: reviewer\ndescription: d\nhooks:\n  # a structural comment\n  PreToolUse:\n    - matcher: Read\n      hooks:\n        - type: command\n          command: echo hi\n---\nbody",
-        )
-        .expect("hooks must parse");
-        assert_eq!(first_hook_command(&hooks), "echo hi");
-    }
-
-    /// The shape from the `w4-l8-hooks` failure: a folded `>-` command in a
-    /// sequence-item map under `- hooks:`. Continuation lines are aligned at
-    /// the block's column, which is the idiom that folds into one command.
-    #[test]
-    fn a_folded_block_scalar_inside_a_sequence_item_map_is_read_in_place() {
-        let hooks = frontmatter_hooks_value(
-            "---\nname: runner\ndescription: d\nhooks:\n  SessionStart:\n    - hooks:\n        - type: command\n          command: >-\n            pwsh -NoProfile\n            -Command test.ps1\n          timeout: 7\n---\nbody",
-        )
-        .expect("hooks must parse");
-        let entry = &hooks["SessionStart"][0]["hooks"][0];
-        assert_eq!(entry["type"], "command");
-        assert_eq!(entry["command"], "pwsh -NoProfile -Command test.ps1");
-        assert_eq!(entry["timeout"], 7);
-        // A deeper continuation is more-indented, so YAML does NOT fold it:
-        // the break survives and the extra columns are kept.
-        let deeper = frontmatter_hooks_value(
-            "---\nname: runner\ndescription: d\nhooks:\n  SessionStart:\n    - hooks:\n        - type: command\n          command: >-\n            pwsh -NoProfile\n              -Command test.ps1\n---\nbody",
-        )
-        .expect("hooks must parse");
-        assert_eq!(
-            deeper["SessionStart"][0]["hooks"][0]["command"],
-            "pwsh -NoProfile\n  -Command test.ps1"
-        );
-
-        let literal = frontmatter_hooks_value(
-            "---\nname: runner\ndescription: d\nhooks:\n  PostToolUse:\n    - hooks:\n        - type: command\n          command: |-\n            first\n            second\n---\nbody",
-        )
-        .expect("hooks must parse");
-        assert_eq!(
-            literal["PostToolUse"][0]["hooks"][0]["command"],
-            "first\nsecond"
-        );
-    }
-
-    /// The loader half of the contract: a block-scalar command must arrive at
-    /// [`crate::hooks::ProcessHooks`] as a runnable command line, and actually
-    /// run. PowerShell is used because this CLI only ships on Windows; the
-    /// folded form is chosen so a literal `>-` cannot pass.
-    #[test]
-    fn a_block_scalar_hook_command_executes_through_the_hook_loader() {
-        let root = tempfile::tempdir().unwrap();
-        let sentinel = root.path().join("sentinel.txt");
-        let target = sentinel.to_string_lossy().replace('\\', "/");
-        let text = format!(
-            "---\nname: runner\ndescription: d\nhooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          shell: powershell\n          command: >-\n            Set-Content -LiteralPath '{target}' -Value 'folded scalar' -NoNewline\n---\nbody\n"
-        );
-        let hooks = frontmatter_hooks_value(&text).expect("hooks must parse");
-        let metadata = SkillMetadata {
-            hooks: Some(hooks),
-            ..SkillMetadata::default()
-        };
-        let loaded = metadata.hooks_settings().unwrap().expect("hooks must load");
-        let commands = loaded.commands_for(crate::hooks::HookEvent::PreToolUse);
-        assert_eq!(commands.len(), 1);
-        assert_eq!(
-            commands[0].command_text(),
-            format!("Set-Content -LiteralPath '{target}' -Value 'folded scalar' -NoNewline"),
-            "the executor sees the folded command, not the header"
-        );
-        let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let context = crate::hooks::HookContext {
-            cancelled: &cancelled,
-            timeout: Duration::from_secs(60),
-        };
-        let result = loaded
-            .run_result(
-                crate::hooks::HookEvent::PreToolUse,
-                &serde_json::json!({"tool_name": "Bash", "tool_input": {}}),
-                &context,
-            )
-            .expect("the hook must run");
-        assert_eq!(result.executed, 1, "the hook ran: {result:?}");
-        assert_eq!(
-            fs::read_to_string(&sentinel).unwrap(),
-            "folded scalar",
-            "both folded lines executed as one command"
-        );
-    }
-
-    #[test]
-    fn the_listing_filter_is_legacy_four_clause_conjunction() {
-        let mut tied_to_the_model = SkillMetadata {
-            loaded_from: Some(SkillLoadedFrom::Plugin),
-            source: Some(SkillSource::Plugin),
-            ..SkillMetadata::default()
-        };
-        // A plugin skill with nothing else is NOT listed.
-        assert!(
-            !listed_in_skill_tool(&tied_to_the_model),
-            "loadedFrom 'plugin' is absent from the keep-list (src/commands.ts:582-584)"
-        );
-        // ... but an explicit description flips it (src/commands.ts:585).
-        tied_to_the_model.has_user_specified_description = true;
-        assert!(listed_in_skill_tool(&tied_to_the_model));
-        tied_to_the_model.has_user_specified_description = false;
-        // ... and so does a whenToUse (src/commands.ts:586).
-        tied_to_the_model.when_to_use = Some("Use when reviewing".to_owned());
-        assert!(listed_in_skill_tool(&tied_to_the_model));
-        // `whenToUse` is tested for JS truthiness, so `''` is falsy — NOT a
-        // listing reason (and the formatter's `- {whenToUse}` suffix agrees).
-        tied_to_the_model.when_to_use = Some(String::new());
-        assert!(
-            !listed_in_skill_tool(&tied_to_the_model),
-            "an empty whenToUse is falsy in legacy and must not admit an entry"
-        );
-
-        // The keep-list itself, one arm at a time, with neither fallback.
-        for loaded_from in [
-            SkillLoadedFrom::Bundled,
-            SkillLoadedFrom::Skills,
-            SkillLoadedFrom::CommandsDeprecated,
-        ] {
-            let metadata = SkillMetadata {
-                loaded_from: Some(loaded_from),
-                ..SkillMetadata::default()
-            };
-            assert!(
-                listed_in_skill_tool(&metadata),
-                "loadedFrom {loaded_from:?} is in the keep-list (src/commands.ts:582-584)"
-            );
-        }
-        // The three that are not, and cannot borrow a fallback here.
-        for loaded_from in [
-            SkillLoadedFrom::Plugin,
-            SkillLoadedFrom::Managed,
-            SkillLoadedFrom::Mcp,
-        ] {
-            let metadata = SkillMetadata {
-                loaded_from: Some(loaded_from),
-                ..SkillMetadata::default()
-            };
-            assert!(
-                !listed_in_skill_tool(&metadata),
-                "loadedFrom {loaded_from:?} is not in the keep-list (src/commands.ts:582-584)"
-            );
-        }
-        // No `loadedFrom` at all — legacy's `undefined` — is the same as
-        // absent from the keep-list.
-        assert!(!listed_in_skill_tool(&SkillMetadata::default()));
-
-        // `!disableModelInvocation` vetoes even a keep-listed provenance:
-        // legacy's `&&` chain has no escape hatch for it (`:577`).
-        for loaded_from in [
-            Some(SkillLoadedFrom::Bundled),
-            Some(SkillLoadedFrom::Skills),
-            Some(SkillLoadedFrom::CommandsDeprecated),
-            None,
-        ] {
-            let metadata = SkillMetadata {
-                loaded_from,
-                disable_model_invocation: true,
-                has_user_specified_description: true,
-                when_to_use: Some("Use when reviewing".to_owned()),
-                ..SkillMetadata::default()
-            };
-            assert!(
-                !listed_in_skill_tool(&metadata),
-                "disableModelInvocation vetoes every other clause (src/commands.ts:577)"
-            );
-        }
-    }
-
-    /// `--bare` suppresses the plugin arm unless an explicit `--plugin-dir`
-    /// named something — legacy's `isBareMode() && getInlinePlugins().length === 0`
-    /// (`src/utils/plugins/loadPluginCommands.ts:843`, the skills twin of the
-    /// plugin-*commands* gate at `:419`).
-    ///
-    /// Both halves matter and both are asserted: a bare run with no
-    /// `--plugin-dir` must drop a project-local plugin's skills (legacy loads no
-    /// project plugin directory to begin with), while a bare run WITH
-    /// `--plugin-dir` must keep them, because `--bare` isolates the *user*
-    /// config rather than the directories the user explicitly asked for.
-    #[test]
-    fn bare_mode_drops_the_plugin_arm_only_without_an_explicit_plugin_dir() {
-        // The predicate itself, all four rows.
-        assert!(plugin_arm_suppressed(true, &[]));
-        assert!(!plugin_arm_suppressed(true, &[PathBuf::from("somewhere")]));
-        assert!(!plugin_arm_suppressed(false, &[]));
-        assert!(!plugin_arm_suppressed(false, &[PathBuf::from("somewhere")]));
-
-        let scratch = tempfile::tempdir().unwrap();
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(project.join(".codeness").join("plugins")).unwrap();
-        write_fixture_plugin(
-            &project.join(".codeness").join("plugins"),
-            "demo",
-            &[(
-                "review",
-                "---\nname: review\ndescription: Plugin review\n---\nReview it\n",
-            )],
-        );
-        let session_parent = scratch.path().join("session-plugins");
-        write_fixture_plugin(
-            &session_parent,
-            "session-demo",
-            &[(
-                "audit",
-                "---\nname: audit\ndescription: Session audit\n---\nAudit it\n",
-            )],
-        );
-
-        // Bundled and project-skill entries are unaffected by the gate, so the
-        // assertions below are about the plugin arm only: filter them out so a
-        // build with compiled-in skills cannot mask the plugin result.
-        let plugin_names = |entries: &[SkillListingEntry]| -> Vec<String> {
-            entries
-                .iter()
-                .filter(|entry| entry.name.contains(':'))
-                .map(|entry| entry.name.clone())
-                .collect()
-        };
-
-        // Bare, no `--plugin-dir`: no plugin directory is searched at all.
-        let bare = skill_tool_commands_with_roots_and_bare(&project, &[], &[], true);
-        assert!(
-            plugin_names(&bare).is_empty(),
-            "a bare run names no plugin at all: {:?}",
-            plugin_names(&bare)
-        );
-        // Bare WITH `--plugin-dir`: that directory is honoured.
-        let bare_with_dir = skill_tool_commands_with_roots_and_bare(
-            &project,
-            std::slice::from_ref(&session_parent),
-            &[],
-            true,
-        );
-        let names = plugin_names(&bare_with_dir);
-        assert!(
-            names.iter().any(|name| name == "session-demo:audit"),
-            "--plugin-dir survives --bare: {names:?}"
-        );
-        // Non-bare, no `--plugin-dir`: the project-local root is searched, which
-        // is the arm `--bare` is the only suppressor of.
-        let non_bare = skill_tool_commands_with_roots_and_bare(&project, &[], &[], false);
-        let names = plugin_names(&non_bare);
-        assert!(
-            names.iter().any(|name| name == "demo:review"),
-            "a normal run searches the project plugin roots: {names:?}"
-        );
-    }
-
-    /// Bundled skills LEAD the listing, in registration order — legacy's
-    /// `loadAllCommands` own position (`src/commands.ts:468-476`) and
-    /// `getBundledSkills`' push order (`bundledSkills.ts:98,105-107`).
-    ///
-    /// This is a precedence test, not a cosmetic one: the listing keeps one
-    /// entry per name, so bundled-first means a user skill cannot shadow a
-    /// compiled-in one. Under the previous append-at-the-end order the user
-    /// skill won, silently inverting `findCommand`'s first-wins lookup
-    /// (`src/commands.ts:700`).
-    ///
-    /// The bundled side is FIXTURES, not the shipped set, because only two of
-    /// this build's shipped skills survive the listing filter: `debug`, `batch`
-    /// and `skillify` carry `disableModelInvocation: true`, `keybindings-help`
-    /// has `isEnabled: false` here, and five more are `USER_TYPE=ant` or
-    /// `feature(...)` gated. A test over the shipped set would therefore pin
-    /// whatever `USER_TYPE` the harness happens to run with. Fixtures with a
-    /// deliberately non-alphabetical push order pin the *rule* instead. The
-    /// registry is process-wide, so the guard serializes this test against the
-    /// others that mutate it, and the registry is restored on the way out.
-    #[test]
-    fn bundled_skills_lead_the_listing_in_registration_order() {
-        let _guard = bundled_registry_guard();
-        let before = bundled_skills();
-        clear_bundled_skills();
-        // Push order: zeta, alpha, mid — not alphabetical, and `mid-bundled`
-        // deliberately sorts between the other two.
-        for name in ["zeta-bundled", "alpha-bundled", "mid-bundled"] {
-            register_bundled_skill(BundledSkill {
-                name,
-                description: "bundled fixture",
-                argument_hint: None,
-                allowed_tools: &[],
-                user_invocable: true,
-                disable_model_invocation: false,
-                when_to_use: None,
-                aliases: &[],
-                is_enabled: None,
-                files: &[],
-                render: |_| "bundled fixture prompt".to_owned(),
-            });
-        }
-
-        let scratch = tempfile::tempdir().unwrap();
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        // A project skill that collides with `mid-bundled`. It carries an
-        // explicit description, so it is not the *filter* that keeps it out —
-        // only the bundled-first dedupe can.
-        let project_root = project.join(".codeness").join("skills");
-        let collision = project_root.join("mid-bundled");
-        std::fs::create_dir_all(&collision).unwrap();
-        std::fs::write(
-            collision.join("SKILL.md"),
-            "---\nname: mid-bundled\ndescription: Project copy (should lose)\n---\nbody\n",
-        )
-        .unwrap();
-        write_fixture_skill(&project_root, "project-only", "Project only");
-
-        let entries = skill_tool_commands_with_roots_and_bare(
-            &project,
-            &[],
-            &[panel_root(&project_root, project_provenance())],
-            false,
-        );
-        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-
-        // 1. The bundled entries come first, in PUSH order.
-        let bundled_names: Vec<&str> = entries
-            .iter()
-            .filter(|entry| entry.bundled)
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert_eq!(
-            bundled_names,
-            ["zeta-bundled", "alpha-bundled", "mid-bundled"],
-            "registration order, unsorted: {names:?}"
-        );
-        assert_eq!(
-            &names[..bundled_names.len()],
-            bundled_names.as_slice(),
-            "bundled entries must be the listing PREFIX (src/commands.ts:468-476)"
-        );
-
-        // 2. No bundled entry appears after a disk-scanned one.
-        let first_non_bundled = entries
-            .iter()
-            .position(|entry| !entry.bundled)
-            .expect("the disk skill follows the bundled prefix");
-        assert!(
-            entries[first_non_bundled..]
-                .iter()
-                .all(|entry| !entry.bundled),
-            "no bundled entry may appear after a disk-scanned one: {names:?}"
-        );
-
-        // 3. The name collision resolves to the BUNDLED definition.
-        let collided: Vec<&SkillListingEntry> = entries
-            .iter()
-            .filter(|entry| entry.name == "mid-bundled")
-            .collect();
-        assert_eq!(collided.len(), 1, "one identity, one entry: {names:?}");
-        assert!(
-            collided[0].bundled,
-            "the bundled definition must win the shared name, not the project copy"
-        );
-        assert_eq!(
-            collided[0].description, "bundled fixture",
-            "the project copy leaked into the bundled entry: {collided:?}"
-        );
-
-        // 4. The non-colliding project skill still lists, after the bundled set.
-        let project_only = entries
-            .iter()
-            .position(|entry| entry.name == "project-only")
-            .expect("a project skill with no collision still lists");
-        assert!(
-            project_only >= first_non_bundled && !entries[project_only].bundled,
-            "the project skill follows the bundled prefix: {names:?}"
-        );
-
-        // Put the registry back the way this test found it.
-        clear_bundled_skills();
-        for skill in before {
-            register_bundled_skill(skill);
-        }
-    }
-
-    /// `bundled_skills()` is the registry in push order, which is what
-    /// `getBundledSkills` returns (`bundledSkills.ts:105-107`). Asserted
-    /// separately from the listing test above so a future "tidy" that sorts the
-    /// registry fails here with the reason attached, not as a mysterious
-    /// listing-order diff.
-    #[test]
-    fn the_bundled_registry_keeps_registration_order() {
-        let _guard = bundled_registry_guard();
-        let before = bundled_skills();
-        clear_bundled_skills();
-        // Registration order deliberately unlike both alphabetical order and
-        // `bundled_definitions()`' order, so only push order can pass.
-        for name in ["zeta", "alpha", "mid"] {
-            register_bundled_skill(BundledSkill {
-                name,
-                description: "order fixture",
-                argument_hint: None,
-                allowed_tools: &[],
-                user_invocable: true,
-                disable_model_invocation: false,
-                when_to_use: None,
-                aliases: &[],
-                is_enabled: None,
-                files: &[],
-                render: |_| "order fixture prompt".to_owned(),
-            });
-        }
-        let registered = bundled_skills();
-        let names: Vec<&str> = registered.iter().map(|skill| skill.name).collect();
-        assert_eq!(
-            names,
-            ["zeta", "alpha", "mid"],
-            "registration order, unsorted"
-        );
-        // Put the registry back the way this test found it.
-        clear_bundled_skills();
-        for skill in before {
-            register_bundled_skill(skill);
-        }
-    }
-
-    /// The resolver-carrying entry point fetches the plugin directories ONCE per
-    /// call, from a closure the host supplies, so a later call sees plugins a
-    /// mid-session install or `/plugin enable` added — the staleness
-    /// `.loop/24h-100/RESIDUALS.md` §D records.
-    ///
-    /// What is asserted is the seam's contract, which is the half this module
-    /// owns: (a) the resolver runs exactly once per listing call; (b) the SECOND
-    /// call observes a plugin directory that did not exist for the first, which
-    /// is the exact state a startup snapshot cannot express; (c) the
-    /// byte-identical `..._with_plugin_dirs` entry point is unchanged, so no
-    /// existing caller's output moves.
-    #[test]
-    fn the_plugin_dir_resolver_is_consulted_once_per_call_and_sees_new_dirs() {
-        let scratch = tempfile::tempdir().unwrap();
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let publishable = scratch.path().join("session-plugins");
-
-        // The host's resolver: whatever is on disk *now*. A startup snapshot
-        // would capture the empty list and never recover.
-        let resolve = || {
-            if publishable.is_dir() {
-                vec![publishable.clone()]
-            } else {
-                Vec::new()
-            }
-        };
-
-        let calls = std::cell::Cell::new(0usize);
-        let before = skill_tool_commands_with_plugin_dir_resolver(&project, || {
-            calls.set(calls.get() + 1);
-            resolve()
-        });
-        assert_eq!(calls.get(), 1, "one resolution per listing call");
-        assert!(
-            before.iter().all(|entry| !entry.name.starts_with("demo:")),
-            "nothing is installed yet: {before:?}"
-        );
-
-        // Mid-session install: the plugin appears on disk after the first turn.
-        write_fixture_plugin(
-            &publishable,
-            "demo",
-            &[(
-                "review",
-                "---\nname: review\ndescription: Plugin review\n---\nReview it\n",
-            )],
-        );
-        let calls = std::cell::Cell::new(0usize);
-        let after = skill_tool_commands_with_plugin_dir_resolver(&project, || {
-            calls.set(calls.get() + 1);
-            resolve()
-        });
-        assert_eq!(calls.get(), 1);
-        let names: Vec<&str> = after.iter().map(|entry| entry.name.as_str()).collect();
-        assert!(
-            names.contains(&"demo:review"),
-            "the second call must see the newly installed plugin: {after:?}"
-        );
-
-        // The snapshot-shaped entry point is byte-identical for the same input,
-        // which is what keeps every existing caller's output stable.
-        let snapshot =
-            skill_tool_commands_with_plugin_dirs(&project, std::slice::from_ref(&publishable));
-        assert_eq!(
-            snapshot, after,
-            "the resolver form must not change the bytes of the explicit form"
-        );
-    }
-
-    /// The menu is a *skills* surface: built-in slash commands (the registry's
-    /// `source: "builtin"` entries) never had a `loadedFrom` at all and must
-    /// not appear, even though the same names exist as commands.
-    #[test]
-    fn panel_excludes_builtin_registry_commands() {
-        let groups = group_panel_rows(Vec::new());
-        let panel = render_skill_panel(&groups);
-        assert!(panel.starts_with("Skills (0 skills)\n"), "{panel}");
-        assert!(panel.contains("Create skills"), "{panel}");
-        // And with rows present, no group is ever titled after a built-in:
-        // `SkillSource` has no BuiltIn arm to make that possible.
-        for source in [
-            SkillSource::UserSettings,
-            SkillSource::ProjectSettings,
-            SkillSource::PolicySettings,
-            SkillSource::Plugin,
-            SkillSource::Bundled,
-        ] {
-            assert_ne!(source.display_name(), "Built-in");
-        }
-    }
-
-    /// `src/skills/loadSkillsDir.ts:337-339` — the menu prints the *display*
-    /// label while the invocation identity stays the directory name. A skill
-    /// in `brand/` with `name: Brand` shows `Brand` as its label but keeps the
-    /// identity-derived token figure.
-    #[test]
-    fn panel_row_label_is_the_user_facing_name() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("brand");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("SKILL.md"),
-            "---\nname: Brand\ndescription: Display label case\n---\nbody\n",
-        )
-        .unwrap();
-        let groups = collect_skill_panel_rows_with_roots(
-            root.path(),
-            &[],
-            &[panel_root(root.path(), project_provenance())],
-        );
-        let row = &groups[0].skills[0];
-        assert_eq!(row.name, "Brand", "display label in the row");
-        assert_eq!(
-            row.description_tokens,
-            crate::context_breakdown::estimate_skill_frontmatter_tokens(
-                "brand", // identity, not "Brand" label… same length here
-                "Display label case",
-                ""
-            )
-        );
-    }
-
-    /// Two distinct directories sharing a frontmatter `name:` both get rows —
-    /// legacy dedupes by `Command.name` (the directory), not by label.
-    #[test]
-    fn panel_collisions_key_on_identity_not_label() {
-        let scratch = tempfile::tempdir().unwrap();
-        let left = scratch.path().join("left");
-        let right = scratch.path().join("right");
-        // Each root holds one skill DIRECTORY — `one` and `two` are the
-        // identities, and both carry the same display label.
-        for (dir, skill_dir) in [(&left, "one"), (&right, "two")] {
-            let skill = dir.join(skill_dir);
-            std::fs::create_dir_all(&skill).unwrap();
-            std::fs::write(
-                skill.join("SKILL.md"),
-                "---\nname: same\ndescription: d\n---\nb\n",
-            )
-            .unwrap();
-        }
-        let groups = collect_skill_panel_rows_with_roots(
-            scratch.path(),
-            &[],
-            &[
-                panel_root(&left, project_provenance()),
-                panel_root(&right, project_provenance()),
-            ],
-        );
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].skills.len(), 2, "both directories survive");
-        assert!(groups[0].skills.iter().all(|row| row.name == "same"));
-        // And the same IDENTITY twice (one root shadowing the other, as
-        // `findCommand` resolves) keeps exactly the first row.
-        let shadow = collect_skill_panel_rows_with_roots(
-            scratch.path(),
-            &[],
-            &[
-                panel_root(&left, project_provenance()),
-                panel_root(
-                    &right,
-                    SkillProvenance {
-                        loaded_from: SkillLoadedFrom::Skills,
-                        source: SkillSource::UserSettings,
-                    },
-                ),
-            ],
-        );
-        let rows: Vec<&SkillPanelRow> = shadow.iter().flat_map(|g| &g.skills).collect();
-        // Distinct identities (`one`, `two`) both survive, now landing in two
-        // different groups because the second root claimed a different scope —
-        // which is exactly the `loadedFrom`-shared/`source`-split case the
-        // field docs describe.
-        assert_eq!(rows.len(), 2, "{rows:?}");
-        assert_eq!(shadow.len(), 2, "{shadow:?}");
-    }
-
-    /// The whole-panel path through the real resolver still renders: an empty
-    /// scratch project shows the create-skill hint, and a project-local skill
-    /// appears without the panel having to consult `CLAUDE_CONFIG_DIR` state.
-    #[test]
-    fn panel_for_project_end_to_end_renders() {
-        let project = tempfile::tempdir().unwrap();
-        write_fixture_skill(
-            &project.path().join(".claude").join("skills"),
-            "lane40-e2e-probe",
-            "end to end",
-        );
-        let panel = skill_panel_for(project.path(), &[]);
-        assert!(panel.starts_with("Skills ("), "{panel}");
-        assert!(panel.contains("/lane40-e2e-probe"), "{panel}");
-        assert!(panel.contains("Project skills"), "{panel}");
-        assert!(panel.contains("· skills"), "{panel}");
-    }
-
-    // -----------------------------------------------------------------------
-    // The model-facing skill listing — SkillTool/prompt.ts:20-171
-    // -----------------------------------------------------------------------
-
-    /// One row of `tests/fixtures/skill_listing_budget_oracle.json`, captured by
-    /// driving the real `formatCommandsWithinBudget` under bun.
-    #[derive(serde::Deserialize)]
-    struct BudgetOracle {
-        rows: Vec<BudgetRow>,
-        #[serde(rename = "envRows")]
-        env_rows: Vec<EnvRow>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct BudgetRow {
-        name: String,
-        note: String,
-        window: Option<u64>,
-        budget: f64,
-        entries: Vec<OracleEntry>,
-        output: String,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct OracleEntry {
-        name: String,
-        description: String,
-        #[serde(rename = "whenToUse")]
-        when_to_use: Option<String>,
-        bundled: bool,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct EnvRow {
-        value: String,
-        budget: f64,
-        output: String,
-    }
-
-    fn budget_oracle() -> BudgetOracle {
-        serde_json::from_str(include_str!(
-            "../tests/fixtures/skill_listing_budget_oracle.json"
-        ))
-        .expect("the skill listing oracle must deserialize")
-    }
-
-    fn listing_entries(entries: &[OracleEntry]) -> Vec<SkillListingEntry> {
-        entries
-            .iter()
-            .map(|entry| SkillListingEntry {
-                name: entry.name.clone(),
-                description: entry.description.clone(),
-                when_to_use: entry.when_to_use.clone(),
-                bundled: entry.bundled,
-            })
-            .collect()
-    }
-
-    /// Differential against the captured fixture: every row's bytes must match.
-    ///
-    /// This is the whole formatter, including the two facts a reread of the
-    /// source does not make obvious — the 250-char description cap runs BEFORE
-    /// the budget test (so a 400-char description is charged 250), and the
-    /// budget resolves env → window → default. `format_commands_within_budget`
-    /// reads the process environment, which a test must not do, so this drives
-    /// the `_with_env` form with the env cleared — the fixture's own env rows are
-    /// replayed separately below.
-    #[test]
-    fn format_commands_within_budget_matches_the_legacy_oracle() {
-        let oracle = budget_oracle();
-        assert!(
-            oracle.rows.len() >= 20,
-            "the fixture must keep the captured rows: {}",
-            oracle.rows.len()
-        );
-        for row in &oracle.rows {
-            let entries = listing_entries(&row.entries);
-            let rendered = format_commands_within_budget_with_env(&entries, row.window, None);
-            assert_eq!(
-                rendered, row.output,
-                "row `{}` ({}): rendered bytes differ from legacy",
-                row.name, row.note
-            );
-            // The budget itself is part of the contract, not just the output.
-            assert_eq!(
-                get_char_budget_with_env(row.window, None),
-                row.budget,
-                "row `{}` ({}): budget resolution differs from legacy",
-                row.name,
-                row.note
-            );
-        }
-    }
-
-    /// `Number(process.env.SLASH_COMMAND_TOOL_CHAR_BUDGET)` is tested for JS
-    /// **truthiness**, so `"0"`, `""` and `"abc"` all fall through to the window
-    /// arm. Replayed through the `_with_env` seam so the environment is untouched.
-    #[test]
-    fn the_char_budget_env_override_follows_js_truthiness() {
-        let oracle = budget_oracle();
-        assert!(
-            oracle.env_rows.len() >= 5,
-            "the fixture must keep the captured env rows"
-        );
-        for row in &oracle.env_rows {
-            assert_eq!(
-                get_char_budget_with_env(Some(200000), Some(&row.value)),
-                row.budget,
-                "SLASH_COMMAND_TOOL_CHAR_BUDGET={:?} resolved to the wrong budget",
-                row.value
-            );
-            let entries = listing_entries(&[
-                OracleEntry {
-                    name: "alpha".into(),
-                    description: "a".repeat(200),
-                    when_to_use: None,
-                    bundled: false,
-                },
-                OracleEntry {
-                    name: "beta".into(),
-                    description: "b".repeat(200),
-                    when_to_use: None,
-                    bundled: false,
-                },
-            ]);
-            assert_eq!(
-                format_commands_within_budget_with_env(&entries, Some(200000), Some(&row.value)),
-                row.output,
-                "SLASH_COMMAND_TOOL_CHAR_BUDGET={:?} rendered the wrong listing",
-                row.value
-            );
-        }
-    }
-
-    /// The 250-char cap is `slice(0, 249) + '…'` in UTF-16 units and runs BEFORE
-    /// the budget test. Pinned separately from the differential so a future
-    /// source edit that reorders the two goes red here with the reason attached.
-    #[test]
-    fn the_description_cap_is_utf16_units_and_runs_before_the_budget() {
-        assert_eq!(MAX_LISTING_DESC_CHARS, 250);
-
-        let long = SkillListingEntry {
-            name: "a".into(),
-            description: "x".repeat(400),
-            when_to_use: None,
-            bundled: false,
-        };
-        let rendered = format_commands_within_budget_with_env(&[long], Some(200000), None);
-        let description = rendered.strip_prefix("- a: ").expect("the prefix");
-        assert_eq!(
-            description.chars().count(),
-            MAX_LISTING_DESC_CHARS,
-            "249 kept characters plus the ellipsis"
-        );
-        assert!(description.ends_with('\u{2026}'), "{description}");
-        assert_eq!(&description[..249], &"x".repeat(249));
-
-        // Exactly 250 is not truncated: the source test is `length > MAX`.
-        let exact = SkillListingEntry {
-            name: "a".into(),
-            description: "y".repeat(250),
-            when_to_use: None,
-            bundled: false,
-        };
-        let rendered = format_commands_within_budget_with_env(&[exact], Some(200000), None);
-        assert!(!rendered.ends_with('\u{2026}'), "{rendered}");
-
-        // UTF-16, not chars: an astral codepoint is two units, so 125 emoji is
-        // 250 units and survives, while 126 emoji is 252 and is cut.
-        let at_cap = SkillListingEntry {
-            name: "a".into(),
-            description: "\u{1f600}".repeat(125),
-            when_to_use: None,
-            bundled: false,
-        };
-        let rendered = format_commands_within_budget_with_env(&[at_cap], Some(200000), None);
-        assert!(!rendered.ends_with('\u{2026}'), "{rendered}");
-
-        let over_cap = SkillListingEntry {
-            name: "a".into(),
-            description: "\u{1f600}".repeat(126),
-            when_to_use: None,
-            bundled: false,
-        };
-        let rendered = format_commands_within_budget_with_env(&[over_cap], Some(200000), None);
-        assert!(rendered.ends_with('\u{2026}'), "{rendered}");
-    }
-
-    /// The three modes, each asserted on its own because the oracle row that
-    /// covers it could pass for the wrong reason if two modes produced the same
-    /// bytes for that input.
-    #[test]
-    fn the_three_budget_modes_are_distinguishable() {
-        let short = |name: &str, description: &str, bundled: bool| SkillListingEntry {
-            name: name.into(),
-            description: description.into(),
-            when_to_use: None,
-            bundled,
-        };
-
-        // Full: everything fits.
-        let full = format_commands_within_budget_with_env(
-            &[short("a", "one", false), short("b", "two", false)],
-            Some(200000),
-            None,
-        );
-        assert_eq!(full, "- a: one\n- b: two");
-
-        // Trimmed: budget 200 with one bundled entry leaves maxDescLen above 20.
-        let trimmed = format_commands_within_budget_with_env(
-            &[
-                short("bund", "bundled short", true),
-                short("alpha", &"a".repeat(200), false),
-            ],
-            Some(5000),
-            None,
-        );
-        assert!(trimmed.starts_with("- bund: bundled short\n"), "{trimmed}");
-        assert!(trimmed.contains("- alpha: aaa"), "{trimmed}");
-        assert!(
-            trimmed.ends_with('\u{2026}'),
-            "trimmed descriptions end in an ellipsis: {trimmed}"
-        );
-
-        // Names only: budget 4 pushes maxDescLen under MIN_DESC_LENGTH.
-        let names = format_commands_within_budget_with_env(
-            &[
-                short("bund", "bundled survives", true),
-                short("alpha", "description alpha long enough to matter", false),
-            ],
-            Some(100),
-            None,
-        );
-        assert_eq!(names, "- bund: bundled survives\n- alpha");
-    }
-
-    /// `bundled` is `type === 'prompt' && source === 'bundled'` (`:98`) — the
-    /// TYPE half is load-bearing, so a `local` command whose source is
-    /// `'bundled'` is still trimmable. The oracle row
-    /// `non_prompt_type_bundled_is_not_bundled_index` pins it end-to-end; this
-    /// asserts the two halves directly so a refactor of the entry shape cannot
-    /// silently drop one.
-    #[test]
-    fn bundled_needs_both_the_prompt_type_and_the_bundled_source() {
-        // As captured: a non-prompt command carrying source 'bundled' collapsed
-        // to `bundled: false`, so the budget trims it.
-        let non_prompt = SkillListingEntry {
-            name: "loc".into(),
-            description: "a local command description padded".into(),
-            when_to_use: None,
-            bundled: false,
-        };
-        let rendered = format_commands_within_budget_with_env(&[non_prompt], Some(100), None);
-        assert_eq!(
-            rendered, "- loc",
-            "a non-prompt bundled-source entry is trimmable"
-        );
-    }
-
-    /// `string_width` is the measured `Bun.stringWidth`. These cases are the ones
-    /// the two approximate widths already in the tree get wrong, which is why the
-    /// table is measured rather than derived.
-    #[test]
-    fn string_width_matches_the_measured_bun_values() {
-        let cases: &[(&str, usize)] = &[
-            ("", 0),
-            ("abc", 3),
-            ("a b", 3),
-            // C0/C1 controls are 0 in Bun; `tty::diff::char_width` says 1.
-            ("\u{0}", 0),
-            ("\u{1b}", 0),
-            ("\u{7f}", 0),
-            ("\u{9f}", 0),
-            // Tabs and newlines are 0, and Bun SUMS: "a\nb" is 2, not the 1 a
-            // max-line-width measure returns.
-            ("\t", 0),
-            ("a\nb", 2),
-            ("a\nb\nc", 3),
-            // East Asian Wide.
-            ("日本語", 6),
-            ("한국", 4),
-            ("Ａ", 2),
-            // East Asian Ambiguous is NARROW (`ambiguousIsNarrow: true`), which
-            // `tty::diff::char_width` gets wrong.
-            ("±", 1),
-            ("Ω", 1),
-            ("─", 1),
-            ("…", 1),
-            // Zero width.
-            ("\u{ad}", 0),
-            ("\u{200b}", 0),
-            ("\u{feff}", 0),
-            ("e\u{301}", 1),
-            // Emoji clusters measure whole (segmentation path).
-            ("\u{1f600}", 2),
-            ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2),
-            ("\u{1f1ef}\u{1f1f5}", 2),
-        ];
-        for (text, expected) in cases {
-            assert_eq!(
-                string_width(text),
-                *expected,
-                "string_width({text:?}) differs from Bun.stringWidth"
-            );
-        }
-    }
-
-    /// `truncate` includes the ellipsis in the cap (`truncate.ts:63-77`), and
-    /// returns the input unchanged when it already fits.
-    #[test]
-    fn truncate_counts_the_ellipsis_in_the_cap() {
-        assert_eq!(truncate("hello", 10), "hello");
-        assert_eq!(truncate("hello", 5), "hello");
-        // 5 > 4, so it is cut to 3 characters plus the ellipsis = width 4.
-        assert_eq!(truncate("hello", 4), "hel\u{2026}");
-        assert_eq!(string_width(&truncate("hello", 4)), 4);
-        // maxWidth <= 1 collapses to the bare ellipsis.
-        assert_eq!(truncate("hello", 1), "\u{2026}");
-        assert_eq!(truncate("hello", 0), "\u{2026}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

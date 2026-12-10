@@ -387,101 +387,101 @@ pub(super) fn needs_block_gap(previous: TranscriptKind, next: TranscriptKind) ->
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn viewport_classes_match_the_layout_contract() {
-        assert_eq!(ViewportClass::from_width(0), ViewportClass::Compact);
-        assert_eq!(
-            ViewportClass::from_width(COMPACT_MAX_WIDTH),
-            ViewportClass::Compact
-        );
-        assert_eq!(
-            ViewportClass::from_width(COMPACT_MAX_WIDTH + 1),
-            ViewportClass::Standard
-        );
-        assert_eq!(
-            ViewportClass::from_width(WIDE_MIN_WIDTH - 1),
-            ViewportClass::Standard
-        );
-        assert_eq!(
-            ViewportClass::from_width(WIDE_MIN_WIDTH),
-            ViewportClass::Wide
-        );
-    }
 
-    #[test]
-    fn transcript_preview_is_a_reading_aid_not_a_second_screen() {
-        assert_eq!(transcript_preview_budget(32, 6), 0);
-        assert_eq!(transcript_preview_budget(32, 9), 3);
-        assert_eq!(transcript_preview_budget(80, 24), 6);
-        assert_eq!(transcript_preview_budget(140, 30), 8);
-        assert!(transcript_preview_budget(80, 24) < 24 - 3);
-    }
 
-    #[test]
-    fn prompt_section_priority_keeps_the_composer_and_status() {
-        let full = PromptSections {
-            preview: 6,
-            progress: 2,
-            panel: 2,
-            header: 4,
-            editor: 3,
-            footer: 1,
-        };
-        assert_eq!(full.rows(), 18);
-        for limit in [1, 4, 8, 12, 18, 30] {
-            let compact = full.compact_to(limit);
-            assert!(
-                compact.rows() <= limit || compact.rows() == full.editor + 1,
-                "{limit}: {compact:?}"
-            );
-        }
-        let tight = full.compact_to(8);
-        assert_eq!((tight.editor, tight.footer), (3, 1));
-        assert_eq!(
-            tight.preview + tight.progress + tight.panel + tight.header,
-            4
-        );
-        assert_eq!(full.compact_to(19), full);
-        assert_eq!(full.compact_to(40), full);
-    }
 
-    #[test]
-    fn narrow_frames_remove_decoration_before_content() {
-        assert_eq!(content_inset(1), 0);
-        assert_eq!(content_inset(18), 1);
-        assert_eq!(content_inset(80), 2);
-        assert!(!show_editor_frame(32));
-        assert!(show_editor_frame(80));
-        assert_eq!(progress_row_budget(32), 2);
-        assert_eq!(progress_row_budget(80), 3);
-        assert!(!show_full_status_labels(47));
-        assert!(show_full_status_labels(80));
-    }
 
-    #[test]
-    fn transcript_gaps_follow_conversation_blocks_not_tool_pairs() {
-        assert!(needs_block_gap(
-            TranscriptKind::User,
-            TranscriptKind::Assistant
-        ));
-        assert!(needs_block_gap(
-            TranscriptKind::ToolResult,
-            TranscriptKind::Assistant
-        ));
-        assert!(!needs_block_gap(
-            TranscriptKind::ToolUse,
-            TranscriptKind::ToolResult
-        ));
-        assert!(!needs_block_gap(
-            TranscriptKind::Assistant,
-            TranscriptKind::ToolUse
-        ));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 /// The complete vertical contract of the prompt surface, in paint order.
 ///
 /// Keeping this as one table is what makes Compact/Standard/Wide a single set

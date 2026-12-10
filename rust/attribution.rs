@@ -571,585 +571,585 @@ pub fn get_enhanced_pr_attribution(
     summary
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn inputs<'a>(model: &'a str) -> AttributionInputs<'a> {
-        AttributionInputs {
-            user_type: None,
-            client_type: "cli",
-            remote_session_id: None,
-            session_ingress_url: None,
-            cse_shim_enabled: true,
-            model,
-            repo_class: RepoClass::Unknown,
-            one_m_context_disabled: false,
-            has_attribution_object: false,
-            attribution_commit: None,
-            attribution_pr: None,
-            include_co_authored_by: None,
-            undercover_env: false,
-        }
-    }
 
-    fn pr_inputs<'a>() -> EnhancedPrInputs<'a> {
-        EnhancedPrInputs {
-            claude_percent: None,
-            prompt_count: 0,
-            memory_access_count: 0,
-            canonical_model: "claude-opus-4-6",
-            is_internal_repo: false,
-            has_attribution_data: false,
-            feature_commit_attribution: false,
-            pr_trailers: None,
-        }
-    }
 
-    /// `base|suffix`, or `NONE` — keeps the suffix-parse assertions readable.
-    fn parse(model: &str, one_m_disabled: bool) -> String {
-        match parse_model_context_suffix(model, one_m_disabled) {
-            Some((base, suffix)) => format!("{base}|{suffix}"),
-            None => "NONE".to_owned(),
-        }
-    }
 
-    const DEFAULT_PR: &str = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
-    const DEFAULT_COMMIT: &str = "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>";
-    const FALLBACK_COMMIT: &str =
-        "Co-Authored-By: Claude (unrecognized deployment) <noreply@anthropic.com>";
 
-    #[test]
-    fn default_commit_trailer_bytes_are_exact() {
-        // attribution.ts:80 with a known public model (model.ts:432-433).
-        let texts = get_attribution_texts(&inputs("claude-opus-4-6"));
-        assert_eq!(
-            texts.commit,
-            "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>"
-        );
-    }
 
-    #[test]
-    fn default_pr_line_bytes_are_exact() {
-        // attribution.ts:79 + product.ts:1.
-        let texts = get_attribution_texts(&inputs("claude-opus-4-6"));
-        assert_eq!(texts.pr, DEFAULT_PR);
-        // The emoji is one char, so a byte-only check could miss a variant
-        // selector; pin both.
-        assert_eq!(texts.pr.as_bytes(), DEFAULT_PR.as_bytes());
-        assert_eq!(texts.pr.chars().count(), 62);
-    }
 
-    #[test]
-    fn include_co_authored_by_false_suppresses_both_texts() {
-        // attribution.ts:93-95.
-        let mut i = inputs("claude-opus-4-6");
-        i.include_co_authored_by = Some(false);
-        assert_eq!(
-            get_attribution_texts(&i),
-            AttributionTexts {
-                commit: String::new(),
-                pr: String::new()
-            }
-        );
-    }
 
-    #[test]
-    fn include_co_authored_by_true_and_absent_both_keep_defaults() {
-        // The documented default is true (settings/types.ts:359-365), and only
-        // an explicit false suppresses.
-        let mut truthy = inputs("claude-opus-4-6");
-        truthy.include_co_authored_by = Some(true);
-        let absent = inputs("claude-opus-4-6");
-        assert_eq!(
-            get_attribution_texts(&truthy),
-            get_attribution_texts(&absent)
-        );
-        assert!(!get_attribution_texts(&truthy).commit.is_empty());
-    }
 
-    #[test]
-    fn attribution_object_beats_include_co_authored_by() {
-        // attribution.ts:85-90 is reached before :93.
-        let mut i = inputs("claude-opus-4-6");
-        i.include_co_authored_by = Some(false);
-        i.has_attribution_object = true;
-        i.attribution_commit = Some("Co-Authored-By: Nobody <n@example.com>");
-        let texts = get_attribution_texts(&i);
-        assert_eq!(texts.commit, "Co-Authored-By: Nobody <n@example.com>");
-        // The absent `pr` key still gets the default, not the suppression.
-        assert_eq!(texts.pr, DEFAULT_PR);
-    }
 
-    #[test]
-    fn empty_attribution_object_yields_both_defaults() {
-        // `settings.attribution` is truthy even when `{}` (`:85`), and `??`
-        // only substitutes for an absent key (`:87-88`).
-        let mut i = inputs("claude-opus-4-6");
-        i.has_attribution_object = true;
-        assert_eq!(
-            get_attribution_texts(&i),
-            get_attribution_texts(&inputs("claude-opus-4-6"))
-        );
-        // …but it still beats includeCoAuthoredBy=false.
-        let mut suppressed = i.clone();
-        suppressed.include_co_authored_by = Some(false);
-        assert_eq!(get_attribution_texts(&suppressed).commit, DEFAULT_COMMIT);
-    }
 
-    #[test]
-    fn empty_string_commit_hides_only_the_commit() {
-        // settings/types.ts:339-345: "Empty string hides attribution."
-        let mut i = inputs("claude-opus-4-6");
-        i.has_attribution_object = true;
-        i.attribution_commit = Some("");
-        let texts = get_attribution_texts(&i);
-        assert_eq!(texts.commit, "");
-        assert_eq!(texts.pr, DEFAULT_PR);
-    }
 
-    #[test]
-    fn unknown_model_in_external_repo_uses_the_hardcoded_fallback() {
-        // attribution.ts:74-78: not cached-internal and not a known public
-        // model → FALLBACK_MODEL_NAME, so a codename cannot leak.
-        let mut i = inputs("tengu-internal-v3");
-        i.repo_class = RepoClass::External;
-        let texts = get_attribution_texts(&i);
-        assert_eq!(texts.commit, FALLBACK_COMMIT);
-        // Only the model name is guarded; the PR line is unchanged.
-        assert_eq!(texts.pr, DEFAULT_PR);
-    }
 
-    #[test]
-    fn unknown_model_in_internal_repo_keeps_the_raw_name() {
-        // getPublicModelName's `Claude ({model})` arm (model.ts:504) is used
-        // verbatim once the repo is allowlisted.
-        let mut i = inputs("tengu-internal-v3");
-        i.repo_class = RepoClass::Internal;
-        assert_eq!(
-            get_attribution_texts(&i).commit,
-            "Co-Authored-By: Claude (tengu-internal-v3) <noreply@anthropic.com>"
-        );
-    }
 
-    #[test]
-    fn unconfirmed_repo_class_still_falls_back_externally() {
-        // isInternalModelRepoCached() is false until the check runs
-        // (commitAttribution.ts:106-108), so `Unknown` behaves like `External`
-        // for the leak guard — including `None` (no remote).
-        for class in [RepoClass::Unknown, RepoClass::None] {
-            let mut i = inputs("tengu-internal-v3");
-            i.repo_class = class;
-            assert_eq!(
-                get_attribution_texts(&i).commit,
-                FALLBACK_COMMIT,
-                "{class:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn model_with_context_suffix_renders_the_display_tail() {
-        // attribution.ts:75-78 via model.ts:425-433 + context.ts:61-64.
-        let mut i = inputs("claude-opus-4-6[1m]");
-        i.repo_class = RepoClass::Internal;
-        assert_eq!(
-            get_attribution_texts(&i).commit,
-            "Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>"
-        );
 
-        // is1mContextDisabled makes the suffix unparseable, so the id no longer
-        // matches a public name and the external fallback applies.
-        i.one_m_context_disabled = true;
-        i.repo_class = RepoClass::External;
-        assert_eq!(get_attribution_texts(&i).commit, FALLBACK_COMMIT);
 
-        // …while an internal repo leaks the raw suffixed id instead.
-        i.repo_class = RepoClass::Internal;
-        assert_eq!(
-            get_attribution_texts(&i).commit,
-            "Co-Authored-By: Claude (claude-opus-4-6[1m]) <noreply@anthropic.com>"
-        );
-    }
 
-    #[test]
-    fn bare_alias_is_not_a_public_display_name() {
-        // Only a full model id matches (model.ts:431-455).
-        assert_eq!(
-            public_model_display_name("claude-sonnet-4-6[1m]", false).as_deref(),
-            Some("Sonnet 4.6 (1M context)")
-        );
-        assert_eq!(public_model_display_name("sonnet[1m]", false), None);
-        assert_eq!(
-            public_model_name("sonnet[1m]", false),
-            "Claude (sonnet[1m])"
-        );
-    }
 
-    #[test]
-    fn every_public_model_id_maps_to_its_display_name() {
-        // model.ts:431-453 over configs.ts:9-84.
-        let cases = [
-            ("claude-opus-4-6", "Opus 4.6"),
-            ("claude-opus-4-5-20251101", "Opus 4.5"),
-            ("claude-opus-4-1-20250805", "Opus 4.1"),
-            ("claude-opus-4-20250514", "Opus 4"),
-            ("claude-sonnet-4-6", "Sonnet 4.6"),
-            ("claude-sonnet-4-5-20250929", "Sonnet 4.5"),
-            ("claude-sonnet-4-20250514", "Sonnet 4"),
-            ("claude-3-7-sonnet-20250219", "Sonnet 3.7"),
-            ("claude-3-5-sonnet-20241022", "Sonnet 3.5"),
-            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
-            ("claude-3-5-haiku-20241022", "Haiku 3.5"),
-        ];
-        assert_eq!(cases.len(), PUBLIC_MODEL_DISPLAY_NAMES.len());
-        for (id, display) in cases {
-            assert_eq!(
-                public_model_name(id, false),
-                format!("Claude {display}"),
-                "{id}"
-            );
-            assert_eq!(
-                get_attribution_texts(&inputs(id)).commit,
-                format!("Co-Authored-By: Claude {display} <noreply@anthropic.com>")
-            );
-        }
-    }
 
-    #[test]
-    fn undercover_builds_emit_no_text_at_all() {
-        // attribution.ts:53-55 and :300-302. Only an `ant` build can be
-        // undercover (undercover.ts:29).
-        let mut i = inputs("claude-opus-4-6");
-        i.user_type = Some("ant");
-        assert!(i.is_undercover(), "an unconfirmed repo class is ON");
-        let texts = get_attribution_texts(&i);
-        assert_eq!(texts.commit, "");
-        assert_eq!(texts.pr, "");
-        assert_eq!(get_enhanced_pr_attribution(&i, &pr_inputs()), "");
 
-        // A positively-confirmed internal repo turns it OFF.
-        i.repo_class = RepoClass::Internal;
-        assert!(!i.is_undercover());
-        assert!(!get_attribution_texts(&i).commit.is_empty());
 
-        // CLAUDE_CODE_UNDERCOVER overrides that confirmation.
-        i.undercover_env = true;
-        assert!(i.is_undercover());
-        assert_eq!(get_attribution_texts(&i).commit, "");
 
-        // A non-ant build can never be undercover, even with the var set.
-        let mut external = inputs("claude-opus-4-6");
-        external.user_type = Some("external");
-        external.undercover_env = true;
-        assert!(!external.is_undercover());
-    }
 
-    #[test]
-    fn env_truthy_matches_the_legacy_value_set() {
-        // envUtils.ts:32-37.
-        for truthy in ["1", " TRUE ", "yes", "On"] {
-            assert!(env_truthy(Some(truthy)), "{truthy}");
-        }
-        for falsy in ["", "0", "nope", "false", "off", "no"] {
-            assert!(!env_truthy(Some(falsy)), "{falsy}");
-        }
-        assert!(!env_truthy(None));
-    }
 
-    #[test]
-    fn remote_client_replaces_both_texts_with_the_session_url() {
-        // attribution.ts:57-68.
-        let mut i = inputs("claude-opus-4-6");
-        i.client_type = "remote";
-        i.remote_session_id = Some("session_abc");
-        let texts = get_attribution_texts(&i);
-        assert_eq!(texts.commit, "https://claude.ai/code/session_abc");
-        assert_eq!(texts.pr, "https://claude.ai/code/session_abc");
-    }
 
-    #[test]
-    fn remote_client_custom_settings_are_ignored() {
-        // The remote branch returns before :85, so a custom commit never
-        // reaches it.
-        let mut i = inputs("claude-opus-4-6");
-        i.client_type = "remote";
-        i.remote_session_id = Some("session_abc");
-        i.has_attribution_object = true;
-        i.attribution_commit = Some("mine");
-        assert_eq!(
-            get_attribution_texts(&i).commit,
-            "https://claude.ai/code/session_abc"
-        );
-    }
 
-    #[test]
-    fn remote_client_without_a_persistable_session_emits_nothing() {
-        // No session id at all (`:67`), and a `_local_` id skipped at `:62`.
-        let mut i = inputs("claude-opus-4-6");
-        i.client_type = "remote";
-        assert_eq!(get_attribution_texts(&i).commit, "");
-        assert_eq!(get_attribution_texts(&i).pr, "");
-        i.remote_session_id = Some("cse_local_abc");
-        assert_eq!(get_attribution_texts(&i).commit, "");
-        assert_eq!(get_enhanced_pr_attribution(&i, &pr_inputs()), "");
-        // An ingress URL containing localhost is the other skip condition.
-        i.remote_session_id = Some("session_abc");
-        i.session_ingress_url = Some("http://localhost:4000");
-        assert_eq!(get_attribution_texts(&i).commit, "");
-        assert_eq!(get_enhanced_pr_attribution(&i, &pr_inputs()), "");
-    }
 
-    #[test]
-    fn remote_session_url_retags_and_selects_base() {
-        // sessionIdCompat.ts:38-42 + product.ts:39-50,65-76.
-        assert_eq!(
-            remote_session_url("cse_deadbeef", None, true),
-            "https://claude.ai/code/session_deadbeef"
-        );
-        // Gate off → no re-tag.
-        assert_eq!(
-            remote_session_url("cse_deadbeef", None, false),
-            "https://claude.ai/code/cse_deadbeef"
-        );
-        // Non-cse ids are untouched.
-        assert_eq!(to_compat_session_id("session_x", true), "session_x");
-        assert_eq!(
-            remote_session_url("cse_staging_x", None, true),
-            "https://claude-ai.staging.ant.dev/code/session_staging_x"
-        );
-        // The retagged id still contains `_local_` (the separator underscore
-        // survives `cse_`→`session_`), so the local base is selected. In the
-        // real caller such an id never gets here: `attribution.ts:62` tests the
-        // ORIGINAL id and skips local sessions outright.
-        assert_eq!(
-            remote_session_url("cse_local_x", None, true),
-            "http://localhost:4000/code/session_local_x"
-        );
-        // An ingress localhost URL forces the local base regardless.
-        assert_eq!(
-            remote_session_url("session_x", Some("http://localhost:9"), true),
-            "http://localhost:4000/code/session_x"
-        );
-    }
 
-    #[test]
-    fn enhanced_pr_summary_bytes_are_exact() {
-        // attribution.ts:374.
-        let mut pr = pr_inputs();
-        pr.claude_percent = Some(93);
-        pr.prompt_count = 3;
-        pr.memory_access_count = 2;
-        pr.is_internal_repo = true;
-        assert_eq!(
-            get_enhanced_pr_attribution(&inputs("claude-opus-4-6"), &pr),
-            "🤖 Generated with [Claude Code](https://claude.com/claude-code) (93% 3-shotted by claude-opus-4-6, 2 memories recalled)"
-        );
-    }
 
-    #[test]
-    fn enhanced_pr_memory_suffix_pluralizes_and_omits_zero() {
-        // attribution.ts:370-373.
-        let i = inputs("claude-opus-4-6");
-        let mut pr = pr_inputs();
-        pr.is_internal_repo = true;
-        pr.prompt_count = 1;
-        pr.memory_access_count = 1;
-        assert!(get_enhanced_pr_attribution(&i, &pr).ends_with(", 1 memory recalled)"));
-        pr.memory_access_count = 0;
-        assert!(get_enhanced_pr_attribution(&i, &pr).ends_with("1-shotted by claude-opus-4-6)"));
-        pr.claude_percent = Some(5);
-        pr.prompt_count = 0;
-        assert!(get_enhanced_pr_attribution(&i, &pr).contains("(5% 0-shotted"));
-    }
 
-    #[test]
-    fn enhanced_pr_sanitizes_the_model_name_for_external_repos() {
-        // attribution.ts:357-361 → commitAttribution.ts:154-168.
-        let mut pr = pr_inputs();
-        pr.claude_percent = Some(50);
-        pr.is_internal_repo = false;
-        assert_eq!(
-            get_enhanced_pr_attribution(&inputs("claude-opus-4-6"), &pr),
-            "🤖 Generated with [Claude Code](https://claude.com/claude-code) (50% 0-shotted by claude-opus-4-6)"
-        );
-        pr.canonical_model = "capybara-v3-fast";
-        assert!(get_enhanced_pr_attribution(&inputs("x"), &pr).contains("by claude)"));
-        assert_eq!(sanitize_model_name("opus-4-5-preview"), "claude-opus-4-5");
-        // Arm order: `opus-4-6` must be tested before `opus-4`.
-        assert_eq!(sanitize_model_name("opus-4-6"), "claude-opus-4-6");
-        assert_eq!(sanitize_model_name("sonnet-4-5"), "claude-sonnet-4-5");
-        assert_eq!(sanitize_model_name("haiku-3-5"), "claude-haiku-3-5");
-    }
 
-    #[test]
-    fn enhanced_pr_async_internal_flag_not_the_cache_decides_the_name() {
-        // :348/:359 await isInternalModelRepo(); :76 uses the cache. A repo the
-        // async check confirms but the cache has not picked up yet still gets
-        // the unsanitized name here.
-        let mut i = inputs("claude-opus-4-6");
-        i.repo_class = RepoClass::Unknown;
-        let mut pr = pr_inputs();
-        pr.claude_percent = Some(1);
-        pr.is_internal_repo = true;
-        pr.canonical_model = "capybara-v3-fast";
-        assert!(get_enhanced_pr_attribution(&i, &pr).contains("by capybara-v3-fast)"));
-    }
 
-    #[test]
-    fn enhanced_pr_with_no_stats_returns_the_plain_default() {
-        // attribution.ts:364-367 — percent is `?? 0`, so all-zero means no data.
-        assert_eq!(
-            get_enhanced_pr_attribution(&inputs("claude-opus-4-6"), &pr_inputs()),
-            DEFAULT_PR
-        );
-    }
 
-    #[test]
-    fn enhanced_pr_custom_text_short_circuits_everything() {
-        // attribution.ts:319-321.
-        let mut i = inputs("claude-opus-4-6");
-        i.attribution_pr = Some("shipped by hand");
-        let mut pr = pr_inputs();
-        pr.prompt_count = 7;
-        assert_eq!(get_enhanced_pr_attribution(&i, &pr), "shipped by hand");
-    }
 
-    #[test]
-    fn enhanced_pr_empty_custom_text_falls_through_unlike_get_attribution_texts() {
-        // :319 tests truthiness where :88 uses `??`, so an empty custom pr is
-        // *returned* by get_attribution_texts but ignored here.
-        let mut i = inputs("claude-opus-4-6");
-        i.has_attribution_object = true;
-        i.attribution_pr = Some("");
-        assert_eq!(get_attribution_texts(&i).pr, "");
-        assert_eq!(get_enhanced_pr_attribution(&i, &pr_inputs()), DEFAULT_PR);
-    }
 
-    #[test]
-    fn enhanced_pr_co_authored_by_false_returns_empty() {
-        // attribution.ts:324-326.
-        let mut i = inputs("claude-opus-4-6");
-        i.include_co_authored_by = Some(false);
-        let mut pr = pr_inputs();
-        pr.prompt_count = 4;
-        assert_eq!(get_enhanced_pr_attribution(&i, &pr), "");
-    }
 
-    #[test]
-    fn enhanced_pr_trailers_only_attach_for_internal_feature_flagged_runs() {
-        // attribution.ts:383-389.
-        let i = inputs("claude-opus-4-6");
-        let mut pr = pr_inputs();
-        pr.prompt_count = 2;
-        pr.is_internal_repo = true;
-        pr.has_attribution_data = true;
-        pr.feature_commit_attribution = true;
-        pr.pr_trailers = Some("Co-Authored-By: X\nReviewed-by: Y");
-        assert_eq!(
-            get_enhanced_pr_attribution(&i, &pr),
-            format!(
-                "{DEFAULT_PR} (0% 2-shotted by claude-opus-4-6)\n\nCo-Authored-By: X\nReviewed-by: Y"
-            )
-        );
 
-        // Feature off → no trailer block.
-        pr.feature_commit_attribution = false;
-        assert!(!get_enhanced_pr_attribution(&i, &pr).contains("Reviewed-by"));
-        // Internal repo required.
-        pr.feature_commit_attribution = true;
-        pr.is_internal_repo = false;
-        assert!(!get_enhanced_pr_attribution(&i, &pr).contains("Reviewed-by"));
-        // Attribution data required.
-        pr.is_internal_repo = true;
-        pr.has_attribution_data = false;
-        assert!(!get_enhanced_pr_attribution(&i, &pr).contains("Reviewed-by"));
-        // Trailers absent → nothing appended, not even the blank line.
-        pr.has_attribution_data = true;
-        pr.pr_trailers = None;
-        assert_eq!(
-            get_enhanced_pr_attribution(&i, &pr),
-            format!("{DEFAULT_PR} (0% 2-shotted by claude-opus-4-6)")
-        );
-    }
 
-    #[test]
-    fn counts_user_prompts_and_skips_terminal_output() {
-        // attribution.ts:119-162 with xml.ts:16-23.
-        let messages: Vec<Value> = serde_json::from_str(
-            r#"[
-              {"type":"user","message":{"content":"hello"}},
-              {"type":"user","message":{"content":"   "}},
-              {"type":"user","message":{"content":"<bash-stdout>ran it</bash-stdout>"}},
-              {"type":"user","message":{"content":"<bash-input>ls</bash-input>"}},
-              {"type":"user","message":{"content":"<local-command-stdout>x</local-command-stdout>"}},
-              {"type":"user","message":{"content":"<local-command-stderr>x</local-command-stderr>"}},
-              {"type":"user","message":{"content":"<local-command-caveat>x</local-command-caveat>"}},
-              {"type":"user","message":{"content":"<bash-stderr>x</bash-stderr>"}},
-              {"type":"user","message":{"content":[{"type":"text","text":"real"},{"type":"text","text":"more"}]}},
-              {"type":"user","message":{"content":[{"type":"tool_result","content":"nope"}]}},
-              {"type":"user","message":{"content":[{"type":"image"}]}},
-              {"type":"user","message":{"content":[{"type":"document"}]}},
-              {"type":"user","message":{"content":[]}},
-              {"type":"user","message":{"content":""}},
-              {"type":"user","message":{"content":null}},
-              {"type":"user"},
-              {"type":"assistant","message":{"content":"hi"}},
-              {"type":"user","message":{"content":[{"no_type":true}]}},
-              {"type":"user","message":{"content":[{"type":"text","text":42}]}},
-              {"type":"user","message":{"content":[{"type":"text"}]}},
-              {"type":"user","message":{"content":[{"type":"text","text":"<bash-input>a</bash-input>"}]}},
-              {"type":"user","message":{"content":42}},
-              {"type":"user","message":{"content":{"a":1}}},
-              {"type":"user","message":null},
-              {"message":{"content":"no type"}}
-            ]"#,
-        )
-        .unwrap();
-        // Counted: row 1 ("hello"), row 9 (text array), image, document = 4.
-        assert_eq!(count_user_prompts_in_messages(&messages), 4);
-    }
 
-    #[test]
-    fn empty_message_list_counts_zero() {
-        assert_eq!(count_user_prompts_in_messages(&[]), 0);
-    }
 
-    #[test]
-    fn terminal_tag_detection_needs_the_open_bracket() {
-        // `content.includes(`<${tag}>`)` — a bare tag name is not enough
-        // (attribution.ts:106).
-        assert!(!is_terminal_output("see bash-stdout for details"));
-        assert!(is_terminal_output("see <bash-stdout> for details"));
-        assert!(is_terminal_output("<bash-input>"));
-    }
 
-    #[test]
-    fn context_suffix_parsing_edges() {
-        // context.ts:43-76 against the anchored /\[(\d+)([km]?)\]$/i.
-        assert_eq!(parse("claude-opus-4-6[1m]", false), "claude-opus-4-6|[1m]");
-        // The suffix text is rebuilt from the parsed integer.
-        assert_eq!(parse("m[007k]", false), "m|[7k]");
-        assert_eq!(parse("m[2M]", false), "m|[2m]");
-        assert_eq!(parse("m[3]", false), "m|[3]");
-        assert_eq!(parse("m[0m]", false), "NONE");
-        assert_eq!(parse("m[0]", false), "NONE");
-        assert_eq!(parse("[1m]", false), "NONE", "empty base");
-        assert_eq!(parse("m[1x]", false), "NONE");
-        assert_eq!(parse("m[]", false), "NONE");
-        assert_eq!(parse("m[k]", false), "NONE");
-        assert_eq!(parse("m[1mm]", false), "NONE");
-        assert_eq!(parse("m[1m", false), "NONE", "unterminated");
-        assert_eq!(parse("m[1m]x", false), "NONE", "not anchored at end");
-        // A `]` earlier in the string must not confuse the scan.
-        assert_eq!(parse("a[b]c[1m]", false), "a[b]c|[1m]");
-        // Whitespace: legacy trims the model first, then slices.
-        assert_eq!(parse("  m[1m]  ", false), "m|[1m]");
-        assert_eq!(parse("m [1m]", false), "m|[1m]", "inner trim of the base");
-        assert_eq!(parse("m[1m]", true), "NONE");
-        assert_eq!(strip_model_context_suffix("m[1m]", true), "m[1m]");
-        assert_eq!(strip_model_context_suffix("m[1m]", false), "m");
-        assert_eq!(strip_model_context_suffix("no suffix", false), "no suffix");
-        assert_eq!(strip_model_context_suffix("  padded  ", false), "padded");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

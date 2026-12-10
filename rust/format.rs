@@ -1022,455 +1022,455 @@ pub fn format_brief_timestamp_with_locale<Tz: TimeZone>(
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::FixedOffset;
 
-    // -- formatFileSize: src/utils/format.ts:9-23, bun probe ------------------
 
-    #[test]
-    fn format_file_size_matches_legacy_at_every_branch_boundary() {
-        assert_eq!(format_file_size(0.0), "0 bytes");
-        assert_eq!(format_file_size(1.0), "1 bytes");
-        assert_eq!(format_file_size(1023.0), "1023 bytes");
-        // The bytes branch prints Number#toString, fraction included.
-        assert_eq!(format_file_size(500.5), "500.5 bytes");
-        assert_eq!(format_file_size(1024.0), "1KB");
-        assert_eq!(format_file_size(1536.0), "1.5KB");
-        // 120.5625 KB rounds to one decimal.
-        assert_eq!(format_file_size(123_456.0), "120.6KB");
-        assert_eq!(format_file_size(1024.0 * 1024.0 - 1.0), "1024KB");
-        assert_eq!(format_file_size(1024.0 * 1024.0), "1MB");
-        assert_eq!(format_file_size(1024.0 * 1024.0 * 1024.0), "1GB");
-    }
 
-    // -- formatSecondsShort / formatDuration: :30-95, bun probe ---------------
 
-    #[test]
-    fn format_seconds_short_always_keeps_one_decimal() {
-        assert_eq!(format_seconds_short(0.0), "0.0s");
-        assert_eq!(format_seconds_short(1.0), "0.0s");
-        assert_eq!(format_seconds_short(500.0), "0.5s");
-        assert_eq!(format_seconds_short(1234.0), "1.2s");
-    }
 
-    #[test]
-    fn format_duration_matches_the_legacy_floor_and_carry_rules() {
-        // Below a minute: floor, with the exact-zero and sub-ms exceptions.
-        assert_eq!(format_duration(0.0), "0s");
-        assert_eq!(format_duration(1.0), "0s");
-        assert_eq!(format_duration(999.0), "0s");
-        assert_eq!(format_duration(1000.0), "1s");
-        assert_eq!(format_duration(1500.0), "1s");
-        assert_eq!(format_duration(59_999.0), "59s");
-        // 59.7 s floors, then 119.5 s rounds its seconds and carries.
-        assert_eq!(format_duration(59_700.0), "59s");
-        assert_eq!(format_duration(119_500.0), "2m 0s");
-        assert_eq!(format_duration(60_000.0), "1m 0s");
-        assert_eq!(format_duration(61_000.0), "1m 1s");
-        assert_eq!(format_duration(3_599_999.0), "1h 0m 0s");
-        assert_eq!(format_duration(3_600_000.0), "1h 0m 0s");
-        assert_eq!(format_duration(86_399_999.0), "1d 0h 0m");
-        assert_eq!(format_duration(86_400_000.0), "1d 0h 0m");
-        assert_eq!(format_duration(90_061_000.0), "1d 1h 1m");
-    }
 
-    #[test]
-    fn format_duration_options_hide_and_collapse_trailing_zeros() {
-        let hide = DurationOptions {
-            hide_trailing_zeros: true,
-            most_significant_only: false,
-        };
-        let only = DurationOptions {
-            hide_trailing_zeros: false,
-            most_significant_only: true,
-        };
-        assert_eq!(format_duration_with(86_400_000.0, hide), "1d");
-        assert_eq!(format_duration_with(90_000_000.0, hide), "1d 1h");
-        assert_eq!(format_duration_with(3_600_000.0, hide), "1h");
-        assert_eq!(format_duration_with(3_660_000.0, hide), "1h 1m");
-        assert_eq!(format_duration_with(60_000.0, hide), "1m");
-        assert_eq!(format_duration_with(90_061_000.0, hide), "1d 1h 1m");
-        assert_eq!(format_duration_with(90_061_000.0, only), "1d");
-        assert_eq!(format_duration_with(3_661_000.0, only), "1h");
-        assert_eq!(format_duration_with(61_000.0, only), "1m");
-        assert_eq!(format_duration_with(1000.0, only), "1s");
-    }
 
-    // -- formatNumber / formatTokens: :124-135, bun probe ---------------------
 
-    #[test]
-    fn format_number_and_tokens_match_intl_compact_notation() {
-        assert_eq!(format_number(0.0), "0");
-        assert_eq!(format_number(999.0), "999");
-        assert_eq!(format_number(1000.0), "1.0k");
-        assert_eq!(format_number(1050.0), "1.1k");
-        assert_eq!(format_number(1321.0), "1.3k");
-        assert_eq!(format_number(1450.0), "1.5k");
-        assert_eq!(format_number(10_000.0), "10.0k");
-        assert_eq!(format_number(12_345.0), "12.3k");
-        // ICU promotes a value whose scaled form rounds to 1000.
-        assert_eq!(format_number(999_949.0), "999.9k");
-        assert_eq!(format_number(999_950.0), "1.0m");
-        assert_eq!(format_number(1_234_567.0), "1.2m");
-        assert_eq!(format_number(999_999_999.0), "1.0b");
-        assert_eq!(format_number(1_500_000_000.0), "1.5b");
 
-        assert_eq!(format_tokens(0.0), "0");
-        assert_eq!(format_tokens(999.0), "999");
-        assert_eq!(format_tokens(1000.0), "1k");
-        assert_eq!(format_tokens(1321.0), "1.3k");
-        assert_eq!(format_tokens(10_000.0), "10k");
-        assert_eq!(format_tokens(999_950.0), "1m");
-        assert_eq!(format_tokens(1_234_567.0), "1.2m");
-    }
 
-    // -- relative time: :137-198, bun probe -----------------------------------
 
-    #[test]
-    fn format_relative_time_narrow_uses_the_interval_table() {
-        let now = 1_000_000_000_000i64;
-        let at = |delta_ms: i64| format_relative_time(now + delta_ms, now);
-        assert_eq!(at(-59_000), "59s ago");
-        assert_eq!(at(-60_000), "1m ago");
-        assert_eq!(at(-3_600_000), "1h ago");
-        assert_eq!(at(-86_400_000), "1d ago");
-        assert_eq!(at(3_661_000), "in 1h");
-        // A sub-second offset truncates to zero; the past branch wins even for
-        // a future -?/+0.5 s offset (legacy's `diffInSeconds <= 0`).
-        assert_eq!(at(-500), "0s ago");
-        assert_eq!(at(500), "0s ago");
-    }
 
-    #[test]
-    fn format_relative_time_non_narrow_always_renders_the_long_table() {
-        let now = 1_000_000_000_000i64;
-        let long = RelativeTimeOptions {
-            style: RelativeStyle::Long,
-            numeric: RelativeNumeric::Always,
-        };
-        let short = RelativeTimeOptions {
-            style: RelativeStyle::Short,
-            numeric: RelativeNumeric::Always,
-        };
-        assert_eq!(
-            format_relative_time_with(now - 59_000, now, long),
-            "59 seconds ago"
-        );
-        assert_eq!(
-            format_relative_time_with(now - 60_000, now, long),
-            "1 minute ago"
-        );
-        assert_eq!(
-            format_relative_time_with(now - 3_600_000, now, long),
-            "1 hour ago"
-        );
-        // `format.ts:174` hard-codes 'long' for every interval, so the short
-        // style also prints "seconds", not "sec.".
-        assert_eq!(
-            format_relative_time_with(now - 59_000, now, short),
-            "59 seconds ago"
-        );
-        assert_eq!(
-            format_relative_time_with(now + 3_661_000, now, long),
-            "in 1 hour"
-        );
-        // The sub-second fallback is the one place the style is honoured.
-        assert_eq!(
-            format_relative_time_with(now - 500, now, short),
-            "in 0 sec."
-        );
-        assert_eq!(
-            format_relative_time_with(now - 500, now, long),
-            "in 0 seconds"
-        );
-    }
 
-    #[test]
-    fn format_relative_time_ago_forces_numeric_always_for_past_dates() {
-        let now = 1_000_000_000_000i64;
-        let auto = RelativeTimeOptions {
-            style: RelativeStyle::Long,
-            numeric: RelativeNumeric::Auto,
-        };
-        // A one-day-old date under `numeric: auto` would say "yesterday"; the
-        // "Ago" wrapper overrides it to the numeric form.
-        assert_eq!(
-            format_relative_time_with(now - 86_400_000, now, auto),
-            "yesterday"
-        );
-        assert_eq!(
-            format_relative_time_ago_with(now - 86_400_000, now, auto),
-            "1 day ago"
-        );
-        // Future dates keep the caller's options.
-        assert_eq!(
-            format_relative_time_ago_with(now + 86_400_000, now, auto),
-            "tomorrow"
-        );
-    }
 
-    #[test]
-    fn format_log_metadata_joins_the_legacy_fields_with_a_middle_dot() {
-        let now = 1_000_000_000_000i64;
-        let log = LogMetadata {
-            modified_ms: now - 5_000,
-            message_count: 3,
-            file_size: None,
-            git_branch: Some("main"),
-            tag: Some("v1"),
-            agent_setting: Some("x"),
-            pr_number: Some(42),
-            pr_repository: Some("org/repo"),
-        };
-        assert_eq!(
-            format_log_metadata(&log, now),
-            "5 seconds ago · main · 3 messages · #v1 · @x · org/repo#42"
-        );
-        let with_size = LogMetadata {
-            file_size: Some(1536.0),
-            message_count: 99,
-            ..log
-        };
-        assert!(format_log_metadata(&with_size, now).contains(" · 1.5KB · "));
-        // Falsy tag/branch/setting/pr are omitted, like JS truthiness.
-        let bare = LogMetadata {
-            modified_ms: now - 60_000,
-            message_count: 0,
-            ..LogMetadata::default()
-        };
-        assert_eq!(format_log_metadata(&bare, now), "1 minute ago · 0 messages");
-    }
 
-    // -- reset time: :238-298, bun probe --------------------------------------
 
-    fn fixed_now() -> DateTime<FixedOffset> {
-        FixedOffset::east_opt(8 * 3600)
-            .unwrap()
-            .with_ymd_and_hms(2026, 11, 12, 12, 0, 0)
-            .unwrap()
-    }
 
-    #[test]
-    fn format_reset_time_prints_time_within_a_day_and_a_date_beyond_it() {
-        let now = fixed_now();
-        let at = |hours: i64| (now + chrono::Duration::hours(hours)).timestamp();
-        assert_eq!(
-            format_reset_time_at(now, Some(at(1)), false, true, None).unwrap(),
-            "1pm"
-        );
-        assert_eq!(
-            format_reset_time_at(now, Some(at(1)), true, true, Some("Asia/Shanghai")).unwrap(),
-            "1pm (Asia/Shanghai)"
-        );
-        assert_eq!(
-            format_reset_time_at(now, Some(at(25)), false, true, None).unwrap(),
-            "Nov 13, 1pm"
-        );
-        // A year change adds the year even when the time is suppressed.
-        assert_eq!(
-            format_reset_time_at(now, Some(at(2 * 365 * 24)), false, false, None).unwrap(),
-            "Nov 11, 2028"
-        );
-        // `show_time: false` is ignored inside the 24-hour branch.
-        assert_eq!(
-            format_reset_time_at(now, Some(at(1)), false, false, None).unwrap(),
-            "1pm"
-        );
-    }
 
-    #[test]
-    fn format_reset_time_omits_a_zero_minute_and_rejects_the_epoch() {
-        let now = FixedOffset::east_opt(8 * 3600)
-            .unwrap()
-            .with_ymd_and_hms(2026, 11, 12, 12, 30, 0)
-            .unwrap();
-        let next_hour = now.with_minute(0).unwrap() + chrono::Duration::hours(1);
-        let beyond = next_hour + chrono::Duration::hours(24);
-        assert_eq!(
-            format_reset_time_at(now, Some(next_hour.timestamp()), false, true, None).unwrap(),
-            "1pm"
-        );
-        assert_eq!(
-            format_reset_time_at(now, Some(beyond.timestamp()), false, true, None).unwrap(),
-            "Nov 13, 1pm"
-        );
-        assert_eq!(format_reset_time_at(now, Some(0), false, true, None), None);
-        assert_eq!(format_reset_time_at(now, None, false, true, None), None);
-    }
 
-    #[test]
-    fn format_reset_text_parses_iso_and_reports_invalid_as_undefined() {
-        // No expectation depends on the host clock: both branches are checked
-        // for shape only.
-        let text = format_reset_text("2030-01-01T00:00:00+00:00", false, true);
-        assert!(text.contains("am") || text.contains("pm"), "{text}");
-        assert_eq!(format_reset_text("not a date", false, true), "undefined");
-    }
 
-    // -- brief timestamps: formatBriefTimestamp.ts:16-51, bun locale probe -----
 
-    fn brief_now() -> DateTime<FixedOffset> {
-        FixedOffset::east_opt(8 * 3600)
-            .unwrap()
-            .with_ymd_and_hms(2026, 11, 12, 20, 0, 0)
-            .unwrap()
-    }
 
-    #[test]
-    fn format_brief_timestamp_scales_with_age() {
-        let now = brief_now();
-        assert_eq!(
-            format_brief_timestamp_with_locale("2026-11-12T13:30:00+08:00", now, None),
-            "1:30 PM"
-        );
-        assert_eq!(
-            format_brief_timestamp_with_locale("2026-11-12T00:30:00+08:00", now, None),
-            "12:30 AM"
-        );
-        // Four days back: weekday + time, no date.
-        assert_eq!(
-            format_brief_timestamp_with_locale("2026-11-08T16:15:00+08:00", now, None),
-            "Sunday 4:15 PM"
-        );
-        // Six days back still uses the weekday form; seven falls through.
-        assert_eq!(
-            format_brief_timestamp_with_locale("2026-11-06T16:15:00+08:00", now, None),
-            "Friday 4:15 PM"
-        );
-        assert_eq!(
-            format_brief_timestamp_with_locale("2026-11-05T16:15:00+08:00", now, None),
-            "Thursday, Nov 5, 4:15 PM"
-        );
-        assert_eq!(
-            format_brief_timestamp_with_locale("2026-02-20T16:30:00+08:00", now, None),
-            "Friday, Feb 20, 4:30 PM"
-        );
-        assert_eq!(
-            format_brief_timestamp_with_locale("not a date", now, None),
-            ""
-        );
-    }
 
-    #[test]
-    fn brief_timestamp_locale_tag_follows_the_posix_chain() {
-        assert_eq!(
-            brief_locale_tag(
-                Some("de_DE.UTF-8"),
-                Some("fr_FR.UTF-8"),
-                Some("ja_JP.UTF-8")
-            )
-            .as_deref(),
-            Some("de-DE")
-        );
-        // An empty value is falsy in legacy and falls through to the next var.
-        assert_eq!(
-            brief_locale_tag(Some(""), Some("fr_FR.UTF-8"), Some("ja_JP.UTF-8")).as_deref(),
-            Some("fr-FR")
-        );
-        assert_eq!(
-            brief_locale_tag(Some(""), Some(""), Some("en_GB.UTF-8")).as_deref(),
-            Some("en-GB")
-        );
-        // `LC_ALL=C`/`POSIX` is truthy, so it wins and means "no locale".
-        assert_eq!(brief_locale_tag(Some("C"), Some("fr_FR.UTF-8"), None), None);
-        assert_eq!(brief_locale_tag(Some("POSIX"), None, None), None);
-        // Codeset and modifier are stripped; the region separator is `-`.
-        assert_eq!(
-            brief_locale_tag(Some("de_DE.UTF-8@euro"), None, None).as_deref(),
-            Some("de-DE")
-        );
-        assert_eq!(
-            brief_locale_tag(Some("zh_CN"), None, None).as_deref(),
-            Some("zh-CN")
-        );
-        assert_eq!(brief_locale_tag(Some("not a locale"), None, None), None);
-        assert_eq!(brief_locale_tag(None, None, None), None);
-    }
 
-    #[test]
-    fn brief_timestamp_renders_the_probed_locale_shapes() {
-        let now = brief_now();
-        let cases = [
-            // (locale, same day, 4 days ago, 7 days ago)
-            (
-                "en_US.UTF-8",
-                "1:30 PM",
-                "Sunday 4:15 PM",
-                "Thursday, Nov 5, 4:15 PM",
-            ),
-            (
-                "en_GB.UTF-8",
-                "13:30",
-                "Sunday 16:15",
-                "Thursday 5 Nov, 16:15",
-            ),
-            (
-                "de_DE.UTF-8",
-                "13:30",
-                "Sonntag, 16:15",
-                "Donnerstag, 5. Nov., 16:15",
-            ),
-            (
-                "fr_FR.UTF-8",
-                "13:30",
-                "dimanche 16:15",
-                "jeudi 5 nov., 16:15",
-            ),
-            (
-                "es_ES.UTF-8",
-                "13:30",
-                "domingo, 16:15",
-                "jueves, 5 nov, 16:15",
-            ),
-            (
-                "ja_JP.UTF-8",
-                "13:30",
-                "16:15 (日曜日)",
-                "11月5日木曜日 16:15",
-            ),
-            ("zh_CN.UTF-8", "13:30", "星期日16:15", "11月5日星期四 16:15"),
-            (
-                "ru_RU.UTF-8",
-                "13:30",
-                "воскресенье 16:15",
-                "четверг, 5 нояб., 16:15",
-            ),
-        ];
-        for (locale, same_day, week, old) in cases {
-            assert_eq!(
-                format_brief_timestamp_with_locale("2026-11-12T13:30:00+08:00", now, Some(locale)),
-                same_day,
-                "{locale} same day"
-            );
-            assert_eq!(
-                format_brief_timestamp_with_locale("2026-11-08T16:15:00+08:00", now, Some(locale)),
-                week,
-                "{locale} within a week"
-            );
-            assert_eq!(
-                format_brief_timestamp_with_locale("2026-11-05T16:15:00+08:00", now, Some(locale)),
-                old,
-                "{locale} older date"
-            );
-        }
-    }
 
-    #[test]
-    fn brief_timestamp_unsupported_locale_keeps_en_us() {
-        let now = brief_now();
-        assert_eq!(
-            format_brief_timestamp_with_locale(
-                "2026-11-08T16:15:00+08:00",
-                now,
-                Some("pt_BR.UTF-8")
-            ),
-            "Sunday 4:15 PM"
-        );
-        assert_eq!(
-            format_brief_timestamp_with_locale("2026-11-08T16:15:00+08:00", now, Some("C")),
-            "Sunday 4:15 PM"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

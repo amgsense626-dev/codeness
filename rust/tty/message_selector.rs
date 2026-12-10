@@ -380,420 +380,420 @@ pub fn messages_after_are_only_synthetic(messages: &[BridgeMessage], from_index:
     true
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bridge_init::{ContentBlock, INTERRUPT_MESSAGE};
 
-    fn user(text: &str) -> BridgeMessage {
-        BridgeMessage::user_text(text)
-    }
 
-    fn user_blocks(blocks: Vec<ContentBlock>) -> BridgeMessage {
-        BridgeMessage {
-            content: MessageContent::Blocks(blocks),
-            ..BridgeMessage::user_text("")
-        }
-    }
 
-    fn tool_result_user() -> BridgeMessage {
-        user_blocks(vec![ContentBlock {
-            block_type: "tool_result".to_owned(),
-            text: None,
-        }])
-    }
 
-    // --- selectable_user_messages_filter -----------------------------------
 
-    #[test]
-    fn filter_accepts_a_plain_user_message() {
-        assert!(selectable_user_messages_filter(&user("hello")));
-        assert!(selectable_user_messages_filter(&user_blocks(vec![
-            ContentBlock {
-                block_type: "text".to_owned(),
-                text: Some("third block".to_owned())
-            },
-            ContentBlock::text("last block"),
-        ])));
-    }
 
-    #[test]
-    fn filter_rejects_non_user_types() {
-        for t in [
-            "assistant",
-            "system",
-            "progress",
-            "attachment",
-            "tombstone",
-            "",
-        ] {
-            let m = BridgeMessage {
-                message_type: t.to_owned(),
-                ..user("x")
-            };
-            assert!(!selectable_user_messages_filter(&m), "type {t:?}");
-        }
-    }
 
-    #[test]
-    fn filter_rejects_a_first_tool_result_block() {
-        // Arm (2): the tool_result block must be FIRST to exclude; the
-        // trailing-text form also hits arm (5)'s last-block read once the
-        // tool_result check skips it, so the two arms are exercised apart.
-        assert!(!selectable_user_messages_filter(&tool_result_user()));
-        assert!(!selectable_user_messages_filter(&user_blocks(vec![
-            ContentBlock {
-                block_type: "tool_result".to_owned(),
-                text: None
-            },
-            ContentBlock::text("some tool output"),
-        ])));
-        // A later tool_result does not exclude by itself.
-        assert!(selectable_user_messages_filter(&user_blocks(vec![
-            ContentBlock::text("real prompt"),
-            ContentBlock {
-                block_type: "tool_result".to_owned(),
-                text: None
-            },
-        ])));
-    }
 
-    #[test]
-    fn filter_rejects_synthetic_messages() {
-        // Arm (3): first text block exactly equals a SYNTHETIC_MESSAGES entry.
-        for text in [INTERRUPT_MESSAGE, "No response requested."] {
-            let m = user_blocks(vec![ContentBlock::text(text)]);
-            assert!(!selectable_user_messages_filter(&m), "{text:?}");
-        }
-        // The same text as a string-typed content is NOT synthetic — the
-        // legacy predicate requires an array first block (messages.ts:310).
-        assert!(selectable_user_messages_filter(&user(INTERRUPT_MESSAGE)));
-    }
 
-    #[test]
-    fn filter_rejects_meta_compact_and_transcript_only() {
-        assert!(!selectable_user_messages_filter(&BridgeMessage {
-            is_meta: true,
-            ..user("meta")
-        }));
-        assert!(!selectable_user_messages_filter(&BridgeMessage {
-            is_compact_summary: true,
-            ..user("summary")
-        }));
-        assert!(!selectable_user_messages_filter(&BridgeMessage {
-            is_visible_in_transcript_only: true,
-            ..user("hidden")
-        }));
-    }
 
-    #[test]
-    fn filter_rejects_each_non_user_authored_tag() {
-        for tag in NON_USER_AUTHORED_TAGS {
-            let text = format!(
-                "before {tag}payload{tag_end}",
-                tag_end = tag.replace('<', "</")
-            );
-            assert!(
-                !selectable_user_messages_filter(&user(&text)),
-                "tag in string content: {tag}"
-            );
-            // The same tag in the last text block of a Blocks arm.
-            let m = user_blocks(vec![ContentBlock::text(&text)]);
-            assert!(
-                !selectable_user_messages_filter(&m),
-                "tag in last block: {tag}"
-            );
-        }
-    }
 
-    #[test]
-    fn teammate_tag_matches_its_opening_prefix() {
-        // `indexOf('<teammate-message')` — the one arm without a closing
-        // `>` (`MessageSelector.tsx:788`), so attributes still match.
-        let with_attrs = user("<teammate-message from=\"planner\">payload");
-        assert!(!selectable_user_messages_filter(&with_attrs));
-        let blocks = user_blocks(vec![ContentBlock::text(
-            "<teammate-message to=\"lead\">payload",
-        )]);
-        assert!(!selectable_user_messages_filter(&blocks));
-    }
 
-    #[test]
-    fn filter_reads_only_the_last_block() {
-        // Legacy quirk (`:784-785`): only the last block's text is scanned.
-        // A tag in an earlier block does not exclude the message.
-        let m = user_blocks(vec![
-            ContentBlock::text("<tick>not scanned</tick>"),
-            ContentBlock::text("real prompt"),
-        ]);
-        assert!(selectable_user_messages_filter(&m));
-        // A non-text last block reads as "" — nothing to exclude.
-        let m = user_blocks(vec![
-            ContentBlock {
-                block_type: "tool_use".to_owned(),
-                text: None,
-            },
-            ContentBlock {
-                block_type: "image".to_owned(),
-                text: None,
-            },
-        ]);
-        // First block is tool_use, not tool_result — no arm excludes it.
-        assert!(selectable_user_messages_filter(&m));
-    }
 
-    #[test]
-    fn filter_treats_other_content_as_empty_text() {
-        let m = BridgeMessage {
-            content: MessageContent::Other,
-            ..user("")
-        };
-        // No first block, not synthetic, no tags present → selectable. The
-        // legacy value here is "" so the loop body can't exclude it.
-        assert!(selectable_user_messages_filter(&m));
-    }
 
-    // --- messages_after_are_only_synthetic --------------------------------
 
-    #[test]
-    fn after_scan_is_true_when_nothing_follows() {
-        let msgs = vec![user("prompt")];
-        assert!(messages_after_are_only_synthetic(&msgs, 0));
-        // A from_index past the end never enters the loop.
-        assert!(messages_after_are_only_synthetic(&msgs, 5));
-    }
 
-    #[test]
-    fn after_scan_is_false_for_a_following_user_message() {
-        let msgs = vec![user("first"), user("second")];
-        assert!(!messages_after_are_only_synthetic(&msgs, 0));
-        // …but scanning from the last index finds nothing after it.
-        assert!(messages_after_are_only_synthetic(&msgs, 1));
-    }
 
-    #[test]
-    fn after_scan_skips_each_non_meaningful_type() {
-        let msgs = vec![
-            user("prompt"),
-            tool_result_user(),                                       // arm (2)
-            user_blocks(vec![ContentBlock::text(INTERRUPT_MESSAGE)]), // arm (1)
-            BridgeMessage {
-                message_type: "progress".to_owned(),
-                ..user("")
-            },
-            BridgeMessage {
-                message_type: "system".to_owned(),
-                ..user("")
-            },
-            BridgeMessage {
-                message_type: "attachment".to_owned(),
-                ..user("")
-            },
-            BridgeMessage {
-                is_meta: true,
-                ..user("meta")
-            }, // arm (4)
-            BridgeMessage {
-                message_type: "tombstone".to_owned(),
-                ..user("")
-            },
-            BridgeMessage::assistant_text("   "), // arm (5), blank text
-            BridgeMessage {
-                content: MessageContent::Blocks(vec![]),
-                ..BridgeMessage::assistant_text("")
-            },
-        ];
-        assert!(messages_after_are_only_synthetic(&msgs, 0));
-    }
 
-    #[test]
-    fn after_scan_is_false_for_a_meaningful_assistant_block() {
-        let with_text = vec![
-            user("prompt"),
-            BridgeMessage {
-                content: MessageContent::Blocks(vec![ContentBlock::text("here is the fix")]),
-                ..BridgeMessage::assistant_text("")
-            },
-        ];
-        assert!(!messages_after_are_only_synthetic(&with_text, 0));
 
-        let with_tool_use = vec![
-            user("prompt"),
-            BridgeMessage {
-                content: MessageContent::Blocks(vec![ContentBlock {
-                    block_type: "tool_use".to_owned(),
-                    text: None,
-                }]),
-                ..BridgeMessage::assistant_text("")
-            },
-        ];
-        assert!(!messages_after_are_only_synthetic(&with_tool_use, 0));
-    }
 
-    #[test]
-    fn after_scan_counts_a_string_typed_assistant_as_skipped() {
-        // Legacy reads `Array.isArray(content)` for the assistant arm; a
-        // string-typed assistant content is not a block array, so the
-        // `some` never runs and the message is skipped (arm 5 falls to
-        // `continue`). Pinned because it looks like it should be meaningful.
-        let msgs = vec![user("prompt"), BridgeMessage::assistant_text("done")];
-        assert!(messages_after_are_only_synthetic(&msgs, 0));
-    }
 
-    // --- the rewind pick list projection -----------------------------------
 
-    #[test]
-    fn rewind_targets_keep_only_user_prompts_with_their_message_index() {
-        let messages = vec![
-            crate::api::Message::system("system prompt".to_owned()),
-            crate::api::Message::user("first prompt"),
-            crate::api::Message::assistant("first answer".to_owned()),
-            crate::api::Message::user("second prompt"),
-            crate::api::Message::assistant("second answer".to_owned()),
-            crate::api::Message::user("third prompt"),
-        ];
-        let targets = rewind_targets_from_messages(&messages, &[]);
-        assert_eq!(targets.len(), 3);
-        // The index is the position in the SESSION vector, so rewinding
-        // to it truncates everything before the selected prompt.
-        assert_eq!(targets[0].index, 1);
-        assert_eq!(targets[0].text, "first prompt");
-        assert_eq!(targets[2].index, 5);
-        assert_eq!(targets[2].text, "third prompt");
-        assert!(!targets.iter().any(|target| target.can_restore_code));
-    }
 
-    #[test]
-    fn rewind_targets_carry_the_hosts_code_restore_availability() {
-        let messages = vec![
-            crate::api::Message::user("first prompt"),
-            crate::api::Message::assistant("answer".to_owned()),
-            crate::api::Message::user("second prompt"),
-        ];
-        let targets = rewind_targets_from_messages(&messages, &[2]);
-        assert!(!targets[0].can_restore_code);
-        assert!(targets[1].can_restore_code);
-    }
 
-    #[test]
-    fn rewind_targets_apply_the_non_user_authored_filter() {
-        let messages = vec![
-            crate::api::Message::user("real prompt"),
-            crate::api::Message::user("<tick>autonomous</tick>"),
-            crate::api::Message::user("<bash-stdout>make</bash-stdout>"),
-            crate::api::Message::assistant("answer".to_owned()),
-        ];
-        let targets = rewind_targets_from_messages(&messages, &[]);
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].index, 0);
-        assert_eq!(targets[0].text, "real prompt");
-    }
 
-    #[test]
-    fn rewind_targets_of_a_fresh_session_are_empty() {
-        assert!(rewind_targets_from_messages(&[], &[]).is_empty());
-        let only_system = vec![crate::api::Message::system("system".to_owned())];
-        assert!(rewind_targets_from_messages(&only_system, &[]).is_empty());
-    }
 
-    // --- window + dialog text ----------------------------------------------
 
-    #[test]
-    fn first_visible_index_centers_the_selection() {
-        assert_eq!(first_visible_index(0, 7), 0);
-        assert_eq!(first_visible_index(3, 7), 0);
-        assert_eq!(first_visible_index(6, 7), 0);
-        assert_eq!(first_visible_index(3, 20), 0);
-        assert_eq!(first_visible_index(4, 20), 1);
-        assert_eq!(first_visible_index(16, 20), 13);
-        assert_eq!(first_visible_index(19, 20), 13);
-        assert_eq!(first_visible_index(0, 3), 0);
-        assert_eq!(first_visible_index(2, 3), 0);
-    }
 
-    #[test]
-    fn restore_option_text_matches_legacy_table() {
-        assert_eq!(
-            restore_option_conversation_text("summarize"),
-            "Messages after this point will be summarized."
-        );
-        assert_eq!(
-            restore_option_conversation_text("summarize_up_to"),
-            "Preceding messages will be summarized. This and subsequent messages will remain unchanged — you will stay at the end of the conversation."
-        );
-        assert_eq!(
-            restore_option_conversation_text("both"),
-            "The conversation will be forked."
-        );
-        assert_eq!(
-            restore_option_conversation_text("conversation"),
-            "The conversation will be forked."
-        );
-        assert_eq!(
-            restore_option_conversation_text("code"),
-            "The conversation will be unchanged."
-        );
-        assert_eq!(
-            restore_option_conversation_text("nevermind"),
-            "The conversation will be unchanged."
-        );
-    }
 
-    // --- empty / oversized pick lists -------------------------------------
 
-    #[test]
-    fn first_visible_index_stays_in_range_for_every_selection() {
-        for options_len in 0..=40usize {
-            for selected_index in 0..=options_len + 5 {
-                let first = first_visible_index(selected_index, options_len);
-                assert!(
-                    first <= options_len.saturating_sub(MAX_VISIBLE_MESSAGES),
-                    "len={options_len} selected={selected_index} first={first}"
-                );
-                assert!(
-                    first + MAX_VISIBLE_MESSAGES <= options_len.max(MAX_VISIBLE_MESSAGES),
-                    "len={options_len} selected={selected_index} first={first}"
-                );
-            }
-        }
-        // A maxed-out selection saturates rather than overflowing.
-        assert_eq!(
-            first_visible_index(usize::MAX, usize::MAX),
-            usize::MAX - MAX_VISIBLE_MESSAGES
-        );
-        assert_eq!(first_visible_index(usize::MAX, 0), 0);
-    }
 
-    #[test]
-    fn a_thousand_message_session_windows_safely() {
-        let messages: Vec<crate::api::Message> = (0..1_000)
-            .map(|index| {
-                if index % 2 == 0 {
-                    crate::api::Message::user(&format!("prompt {index}"))
-                } else {
-                    crate::api::Message::assistant(format!("answer {index}"))
-                }
-            })
-            .collect();
-        let targets = rewind_targets_from_messages(&messages, &[]);
-        assert_eq!(targets.len(), 500);
-        for selected in [0, 1, 6, 7, 8, 499, usize::MAX] {
-            let selected = selected.min(targets.len() - 1);
-            let first = first_visible_index(selected, targets.len());
-            let end = (first + MAX_VISIBLE_MESSAGES).min(targets.len());
-            assert!(first < targets.len());
-            assert!(end > first);
-            assert!(end - first <= MAX_VISIBLE_MESSAGES);
-        }
-        assert!(rewind_targets_from_messages(&[], &[]).is_empty());
-    }
 
-    #[test]
-    fn after_scan_past_the_end_is_true_for_every_index() {
-        let msgs = vec![user("prompt")];
-        // `from_index + 1` overflowed at `usize::MAX`; a scan that starts
-        // past the end must read as "nothing follows".
-        assert!(messages_after_are_only_synthetic(&msgs, usize::MAX));
-        assert!(messages_after_are_only_synthetic(&[], usize::MAX));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

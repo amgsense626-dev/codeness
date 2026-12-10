@@ -693,24 +693,24 @@ impl BackgroundTasks {
         Ok((tasks, session))
     }
 
-    /// Test seam for the size watchdog: a tiny cap and a short poll interval
-    /// make the overrun path observable without writing 5 GiB.
-    #[cfg(test)]
-    fn with_output_limit(mut self, limit: u64, interval: Duration) -> Self {
-        self.output_limit = limit;
-        self.watchdog_interval = interval;
-        self
-    }
+    
 
-    #[cfg(test)]
-    fn with_ephemeral_cleanup_timeout(&self, timeout: Duration) {
-        if let Some(workers) = &self.ephemeral {
-            *workers
-                .cleanup_timeout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
-        }
-    }
+
+
+
+
+
+     
+
+    
+
+
+
+
+
+
+
+     
 
     pub fn tasks_dir(&self) -> &Path {
         &self.tasks_dir
@@ -2127,1359 +2127,1359 @@ pub fn input_fields(name: &str) -> Option<(&'static [&'static str], &'static [&'
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn registry() -> (tempfile::TempDir, BackgroundTasks) {
-        let dir = tempfile::tempdir().unwrap();
-        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
-        (dir, tasks)
-    }
-
-    /// A command that stays running long enough to observe `running`.
-    fn slow_command() -> &'static str {
-        if cfg!(windows) {
-            "ping -n 6 127.0.0.1 > NUL"
-        } else {
-            "sleep 3"
-        }
-    }
-
-    fn cwd() -> PathBuf {
-        std::env::current_dir().unwrap()
-    }
-
-    #[test]
-    fn ids_use_the_legacy_type_prefix_and_alphabet() {
-        for (task_type, prefix) in TASK_ID_PREFIXES {
-            let id = generate_task_id(task_type);
-            assert!(id.starts_with(prefix), "{id} for {task_type}");
-            assert_eq!(id.chars().count(), 9, "{id}");
-            assert!(
-                id[1..].bytes().all(|byte| TASK_ID_ALPHABET.contains(&byte)),
-                "{id}"
-            );
-        }
-        assert!(generate_task_id("unknown_type").starts_with('x'));
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..200 {
-            assert!(seen.insert(generate_task_id("local_bash")));
-        }
-    }
-
-    #[test]
-    fn task_allocation_skips_registered_ids_and_stale_output_files() {
-        let (_dir, tasks) = registry();
-        let registered = RunningTask::new("b-taken".into(), "local_bash", "existing", "cmd");
-        fs::write(tasks.output_path("b-stale"), b"old output").unwrap();
-        let mut candidates = ["b-taken", "b-stale", "b-fresh"].into_iter();
-
-        let (id, path) = tasks
-            .allocate_task_output(std::slice::from_ref(&registered), "local_bash", |_| {
-                candidates.next().unwrap().to_owned()
-            })
-            .unwrap();
-        assert_eq!(id, "b-fresh");
-        assert_eq!(path, tasks.output_path("b-fresh"));
-        assert_eq!(fs::read(&path).unwrap(), b"");
-        assert_eq!(
-            fs::read(tasks.output_path("b-stale")).unwrap(),
-            b"old output"
-        );
-    }
-
-    /// The pump's half of `ShellCommand`'s size guard: bytes past the shared
-    /// budget are dropped, the overrun is latched for the watchdog, and the
-    /// pipe is still drained (a blocking read would deadlock the child).
-    #[test]
-    fn the_output_pump_drops_bytes_past_the_shared_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("capped.output");
-        let cap = Arc::new(OutputCap::new(1024));
-        let pump = pump_stdout_to_file(std::io::Cursor::new(vec![b'x'; 4096]), &path, cap.clone());
-        pump.join().unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().len(), 1024);
-        assert!(cap.exceeded.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn a_pump_that_cannot_open_the_output_records_the_io_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("output-is-a-directory");
-        fs::create_dir(&path).unwrap();
-        let cap = Arc::new(OutputCap::new(1024));
-        let pump = pump_stdout_to_file(std::io::Cursor::new(vec![b'x'; 16]), &path, cap.clone());
-        pump.join().unwrap();
-        let error = cap.io_error().expect("the open failure must be reported");
-        assert!(error.contains("could not open"), "{error}");
-        assert!(error.contains("output-is-a-directory"), "{error}");
-    }
-
-    #[test]
-    fn an_output_write_failure_settles_the_task_as_failed() {
-        let (_dir, tasks) = registry();
-        let task = tasks
-            .spawn_shell(slow_command(), "linger", &cwd(), false)
-            .unwrap()
-            .0;
-        tasks
-            .kill_for_output_failure(
-                &task.id,
-                "could not write output: disk full",
-                "failed",
-                None,
-            )
-            .unwrap();
-        let settled = tasks.get(&task.id).unwrap();
-        assert_eq!(settled.status, "failed");
-        assert_eq!(settled.exit_code, None);
-        assert_eq!(
-            settled.error.as_deref(),
-            Some("could not write output: disk full")
-        );
-    }
-
-    /// `ShellCommand.#startSizeWatchdog` (`src/utils/ShellCommand.ts:277-300`):
-    /// a backgrounded task past the output cap is killed, not merely truncated.
-    /// The test cap and poll interval are injected so this costs kilobytes and
-    /// milliseconds instead of 5 GiB and five seconds.
-    ///
-    /// The cap is 8 KiB, not 64 KiB, because the producer is a real PowerShell
-    /// process: its start-up alone measured 5.7–7 s on a box running a
-    /// concurrent build, and it emits roughly 110 lines/s through the pipe. At
-    /// 64 KiB the producer needed ~1638 lines (~15 s of load-dependent work)
-    /// before the watchdog could fire, which spent most of the 30 s `wait`
-    /// below and left the run one hiccup away from reporting `running`. The
-    /// property under test — the pump's shared counter crossing the cap ends
-    /// the task with code 137 and the legacy message — is identical at 8 KiB.
-    #[test]
-    fn the_output_watchdog_kills_a_task_past_the_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let tasks = BackgroundTasks::new(dir.path().join("tasks"))
-            .unwrap()
-            .with_output_limit(8 * 1024, Duration::from_millis(10));
-        let (task, path) = tasks
-            .spawn_shell(
-                "while ($true) { '0123456789012345678901234567890123456789' }",
-                "flood",
-                &cwd(),
-                true,
-            )
-            .unwrap();
-        let settled = tasks
-            .wait(&task.id, Duration::from_secs(30), &|| false)
-            .unwrap()
-            .expect("task stays registered");
-        assert_eq!(settled.status, "killed", "{settled:?}");
-        assert_eq!(settled.exit_code, Some(137));
-        assert!(
-            settled
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("output file exceeded")),
-            "{settled:?}"
-        );
-        let size = fs::metadata(&path).unwrap().len();
-        assert!(size <= 8 * 1024, "the cap bounds the file: {size}");
-        // "A killed task must not keep writing" is an ORDERING claim (growth
-        // stops), not a fixed duration. `join_pumps` is bounded at 2 s and
-        // deliberately detaches a pump that had not drained, so bytes already
-        // read off the pipe can still land after the task settles; a fixed
-        // `sleep(300ms)` then assumes that never happens on a loaded box.
-        // Observe the settled size instead: 500 ms of no growth, inside a 10 s
-        // ceiling that still fails a task which never stops writing.
-        let mut settled_size = size;
-        let mut quiet_since = Instant::now();
-        let ceiling = Instant::now() + Duration::from_secs(10);
-        while quiet_since.elapsed() < Duration::from_millis(500) && Instant::now() < ceiling {
-            thread::sleep(Duration::from_millis(25));
-            let current = fs::metadata(&path).unwrap().len();
-            if current != settled_size {
-                settled_size = current;
-                quiet_since = Instant::now();
-            }
-        }
-        assert!(
-            quiet_since.elapsed() >= Duration::from_millis(500),
-            "a killed task must not keep writing: the output file was still \
-             growing, at {settled_size} bytes when the 10 s ceiling ran out"
-        );
-        assert!(
-            settled_size <= 8 * 1024,
-            "the cap bounds the file once it settles: {settled_size}"
-        );
-    }
-
-    #[test]
-    fn spawn_writes_output_and_settles_when_done() {
-        let (_dir, tasks) = registry();
-        let (task, path) = tasks
-            .spawn_shell("echo hello", "greet", &cwd(), false)
-            .unwrap();
-        assert!(task.id.starts_with('b'));
-        assert_eq!(task.status, "running");
-        assert_eq!(path, tasks.output_path(&task.id));
-        let settled = tasks
-            .wait(&task.id, Duration::from_secs(30), &|| false)
-            .unwrap()
-            .expect("task stays registered");
-        assert_eq!(settled.status, "completed", "{settled:?}");
-        assert_eq!(settled.exit_code, Some(0));
-        assert!(tasks.read_output(&task.id).contains("hello"));
-        assert!(path.is_file());
-    }
-
-    #[test]
-    fn a_failing_child_reports_its_exit_code() {
-        let (_dir, tasks) = registry();
-        let command = if cfg!(windows) { "exit /b 7" } else { "exit 7" };
-        let task = tasks.spawn_shell(command, "fail", &cwd(), false).unwrap().0;
-        let settled = tasks
-            .wait(&task.id, Duration::from_secs(30), &|| false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(settled.status, "failed");
-        assert_eq!(settled.exit_code, Some(7));
-        assert!(is_terminal("failed") && is_terminal("killed") && is_terminal("completed"));
-        assert!(!is_terminal("running") && !is_terminal("pending"));
-    }
-
-    #[test]
-    fn stop_owned_agent_sets_cancel_and_late_completion_cannot_revive_it() {
-        let (_dir, tasks) = registry();
-        tasks
-            .attach(RunningTask::new(
-                "agent-stop".into(),
-                "local_agent",
-                "report",
-                "prompt",
-            ))
-            .unwrap();
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut lease = tasks
-            .register_agent_cancellation("agent-stop", cancel.clone())
-            .unwrap();
-        assert_eq!(tasks.stop("agent-stop").unwrap().status, "killed");
-        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(
-            lease
-                .finish("completed", Some("late".into()), None)
-                .unwrap(),
-            Some("killed")
-        );
-        assert_eq!(tasks.get("agent-stop").unwrap().status, "killed");
-    }
-
-    #[test]
-    fn a_late_worker_result_cannot_replace_an_agents_first_terminal_record() {
-        let (_dir, tasks) = registry();
-        let id = "agent-already-failed";
-        tasks
-            .attach(RunningTask::new(
-                id.into(),
-                "local_agent",
-                "report",
-                "prompt",
-            ))
-            .unwrap();
-        let mut lease = tasks
-            .register_agent_cancellation(id, Arc::new(AtomicBool::new(false)))
-            .unwrap();
-        assert_eq!(
-            lease
-                .finish("failed", None, Some("provider failed".into()))
-                .unwrap(),
-            Some("failed")
-        );
-        let failed = tasks.get(id).unwrap();
-        assert_eq!(
-            lease
-                .finish("completed", Some("late".into()), None)
-                .unwrap(),
-            None
-        );
-        assert!(tasks.set_status(id, "completed", None).is_err());
-        drop(lease);
-        assert!(tasks.set_status(id, "completed", None).is_err());
-        let task = tasks.get(id).unwrap();
-        assert_eq!(task.status, "failed");
-        assert_eq!(task.ended, failed.ended);
-        assert_eq!(task.error.as_deref(), Some("provider failed"));
-        assert!(task.result.is_none());
-        assert!(
-            tasks
-                .register_agent_cancellation(id, Arc::new(AtomicBool::new(false)))
-                .is_err()
-        );
-        assert!(tasks.remove(id).unwrap());
-    }
-
-    #[test]
-    fn an_agent_worker_exiting_without_finish_does_not_leave_a_running_record() {
-        let (_dir, tasks) = registry();
-        let id = "agent-early-exit";
-        tasks
-            .attach(RunningTask::new(
-                id.into(),
-                "local_agent",
-                "worker",
-                "start",
-            ))
-            .unwrap();
-        let lease = tasks
-            .register_agent_cancellation(id, Arc::new(AtomicBool::new(false)))
-            .unwrap();
-        thread::spawn(move || drop(lease)).join().unwrap();
-
-        let task = tasks.wait(id, Duration::ZERO, &|| false).unwrap().unwrap();
-        assert_eq!(task.status, "failed");
-        assert!(task.error.unwrap().contains("without settling"));
-        assert!(task.result.is_none());
-        assert!(task.ended.is_some());
-        assert!(tasks.remove(id).unwrap());
-    }
-
-    #[test]
-    fn resume_and_eviction_wait_until_the_previous_agent_finishes_cleanup() {
-        let (_dir, tasks) = registry();
-        let task_id = "agent-resume";
-        let replacement =
-            || RunningTask::new(task_id.into(), "local_agent", "replacement", "continue");
-        tasks
-            .attach(RunningTask::new(
-                task_id.into(),
-                "local_agent",
-                "original",
-                "start",
-            ))
-            .unwrap();
-        let previous_cancel = Arc::new(AtomicBool::new(false));
-        let mut previous = tasks
-            .register_agent_cancellation(task_id, previous_cancel.clone())
-            .unwrap();
-        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
-        let previous_worker = thread::spawn(move || {
-            finish_rx.recv().unwrap();
-            previous
-                .finish("completed", Some("late".into()), None)
-                .unwrap()
-        });
-
-        assert_eq!(tasks.stop(task_id).unwrap().status, "killed");
-        assert!(previous_cancel.load(Ordering::Acquire));
-        tasks.mark_notified(task_id).unwrap();
-        assert!(!tasks.evict_terminal_task(task_id));
-        tasks.poll_tasks();
-        assert!(tasks.reserve_agent_resume(replacement()).is_err());
-        assert_eq!(tasks.get(task_id).unwrap().description, "original");
-
-        finish_tx.send(()).unwrap();
-        assert_eq!(previous_worker.join().unwrap(), Some("killed"));
-        let reservation = tasks.reserve_agent_resume(replacement()).unwrap();
-        let replacement_cancel = Arc::new(AtomicBool::new(false));
-        let _replacement = tasks
-            .register_agent_cancellation(task_id, replacement_cancel.clone())
-            .unwrap();
-        let current = tasks.get(task_id).unwrap();
-        assert_eq!(current.status, "running");
-        assert!(current.result.is_none());
-        assert!(!replacement_cancel.load(Ordering::Acquire));
-        assert_eq!(tasks.stop(task_id).unwrap().status, "killed");
-        assert!(replacement_cancel.load(Ordering::Acquire));
-        reservation.commit().unwrap();
-        assert_eq!(tasks.get(task_id).unwrap().status, "killed");
-    }
-
-    #[test]
-    fn stop_kills_a_running_task_and_reproduces_the_legacy_errors() {
-        let (_dir, tasks) = registry();
-        let task = tasks
-            .spawn_shell(slow_command(), "linger", &cwd(), false)
-            .unwrap()
-            .0;
-        let stopped = tasks.stop(&task.id).unwrap();
-        assert_eq!(stopped.status, "killed");
-        assert_eq!(
-            stop_result(&stopped),
-            format!(
-                r#"{{"message":"Successfully stopped task: {} ({})","task_id":"{}","task_type":"local_bash","command":"{}"}}"#,
-                task.id, task.command, task.id, task.command
-            )
-        );
-        assert_eq!(
-            tasks.stop(&task.id).unwrap_err().to_string(),
-            format!("Task {} is not running (status: killed)", task.id)
-        );
-        assert_eq!(
-            tasks.stop("nosuch").unwrap_err().to_string(),
-            "No task found with ID: nosuch"
-        );
-    }
-
-    #[test]
-    fn the_stop_tool_accepts_the_deprecated_shell_id() {
-        let (_dir, tasks) = registry();
-        let task = tasks
-            .spawn_shell(slow_command(), "linger", &cwd(), false)
-            .unwrap()
-            .0;
-        let text = stop(
-            &tasks,
-            &json!({"shell_id": task.id.clone(), "task_id": task.id.clone()}),
-        )
-        .unwrap();
-        assert!(text.contains("\"task_type\":\"local_bash\""), "{text}");
-        // task_id wins when both are present, and an empty id is refused.
-        assert_eq!(
-            stop(&tasks, &json!({"task_id": ""}))
-                .unwrap_err()
-                .to_string(),
-            "Missing required parameter: task_id"
-        );
-        assert_eq!(
-            stop(&tasks, &json!({})).unwrap_err().to_string(),
-            "Missing required parameter: task_id"
-        );
-        assert!(stop(&tasks, &json!({"task_id": "ghost"})).is_err());
-        assert!(stop(&tasks, &json!({"task_id": 5})).is_err());
-        assert!(stop(&tasks, &json!({"nope": 1})).is_err());
-    }
-
-    #[test]
-    fn wait_honours_the_timeout_and_cancellation() {
-        let (_dir, tasks) = registry();
-        let task = tasks
-            .spawn_shell(slow_command(), "linger", &cwd(), false)
-            .unwrap()
-            .0;
-        let pending = tasks
-            .wait(&task.id, Duration::from_millis(150), &|| false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(pending.status, "running");
-        assert_eq!(
-            tasks
-                .wait(&task.id, Duration::from_secs(30), &|| true)
-                .unwrap_err()
-                .to_string(),
-            "tool execution cancelled"
-        );
-        let _ = tasks.stop(&task.id);
-    }
-
-    #[test]
-    fn attached_tasks_are_visible_but_not_signalable() {
-        let (_dir, tasks) = registry();
-        let mut agent =
-            RunningTask::new("agent1234".into(), "local_agent", "subagent", "prompt text");
-        agent.prompt = Some("prompt text".into());
-        tasks.attach(agent).unwrap();
-        let seen = tasks.get("agent1234").unwrap();
-        assert_eq!(seen.task_type, "local_agent");
-        assert_eq!(
-            tasks.stop("agent1234").unwrap_err().to_string(),
-            "Unsupported task type: local_agent (this process does not own the task)"
-        );
-        let mut lease = tasks
-            .register_agent_cancellation("agent1234", Arc::new(AtomicBool::new(false)))
-            .unwrap();
-        lease
-            .finish("completed", Some("the answer".into()), None)
-            .unwrap();
-        let done = tasks.get("agent1234").unwrap();
-        assert_eq!(done.status, "completed");
-        // An agent result wins over the (irrelevant) transcript file.
-        assert_eq!(tasks.output_text(&done), "the answer");
-        assert!(
-            tasks
-                .attach(RunningTask::new(
-                    "agent1234".into(),
-                    "local_agent",
-                    "dupe",
-                    "x"
-                ))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn attached_task_reads_its_stable_output_file_after_registry_rebind() {
-        let (dir, mut tasks) = registry();
-        let original = dir.path().join("original-agent.output");
-        fs::write(&original, "partial transcript\n").unwrap();
-        let mut agent = RunningTask::new("agent-file".into(), "local_agent", "subagent", "prompt");
-        agent.output_file = Some(original.clone());
-        tasks.attach(agent).unwrap();
-        tasks
-            .set_tasks_dir(dir.path().join("tasks").join("new-list"))
-            .unwrap();
-        let snapshot = tasks.get("agent-file").unwrap();
-        assert_eq!(tasks.output_text(&snapshot), "partial transcript\n");
-        assert_eq!(tasks.read_output("agent-file"), "partial transcript\n");
-    }
-
-    #[test]
-    fn task_output_renders_the_legacy_tag_sequence() {
-        let (_dir, tasks) = registry();
-        let task = tasks
-            .spawn_shell("echo hello", "greet", &cwd(), false)
-            .unwrap()
-            .0;
-        let settled = tasks
-            .wait(&task.id, Duration::from_secs(30), &|| false)
-            .unwrap()
-            .unwrap();
-        let text = output(
-            &tasks,
-            &json!({"task_id": task.id, "block": false}),
-            &|| false,
-        )
-        .unwrap();
-        assert!(
-            text.starts_with("<retrieval_status>success</retrieval_status>\n\n"),
-            "{text}"
-        );
-        assert!(text.contains(&format!("<task_id>{}</task_id>", task.id)));
-        assert!(text.contains("<task_type>local_bash</task_type>"));
-        assert!(text.contains("<status>completed</status>"));
-        assert!(text.contains("<exit_code>0</exit_code>"));
-        assert!(text.contains("<output>\nhello"), "{text}");
-        assert!(!text.contains("<error>"));
-        assert_eq!(settled.status, "completed");
-    }
-
-    #[test]
-    fn task_output_reports_not_ready_while_running() {
-        let (_dir, tasks) = registry();
-        let task = tasks
-            .spawn_shell(slow_command(), "linger", &cwd(), false)
-            .unwrap()
-            .0;
-        let text = output(
-            &tasks,
-            &json!({"task_id": task.id, "block": "false"}),
-            &|| false,
-        )
-        .unwrap();
-        assert!(
-            text.starts_with("<retrieval_status>not_ready</retrieval_status>"),
-            "{text}"
-        );
-        let _ = tasks.stop(&task.id);
-    }
-
-    #[test]
-    fn task_output_times_out_with_the_task_block_and_none_when_evicted() {
-        let (_dir, tasks) = registry();
-        let task = tasks
-            .spawn_shell(slow_command(), "linger", &cwd(), false)
-            .unwrap()
-            .0;
-        let text = output(
-            &tasks,
-            &json!({"task_id": task.id, "block": true, "timeout": 100}),
-            &|| false,
-        )
-        .unwrap();
-        assert!(
-            text.starts_with("<retrieval_status>timeout</retrieval_status>"),
-            "{text}"
-        );
-        assert!(text.contains("<status>running</status>"), "{text}");
-        // A vanished task keeps the header only.
-        let gone = render_output(&tasks, "timeout", None, "");
-        assert_eq!(gone, "<retrieval_status>timeout</retrieval_status>");
-        assert_eq!(
-            output(&tasks, &json!({"task_id": "nope"}), &|| false)
-                .unwrap_err()
-                .to_string(),
-            "No task found with ID: nope"
-        );
-        let _ = tasks.stop(&task.id);
-    }
-
-    #[test]
-    fn task_output_validates_its_input() {
-        let (_dir, tasks) = registry();
-        assert!(
-            output(&tasks, &json!({}), &|| false).is_err(),
-            "task_id is required"
-        );
-        let task = tasks
-            .spawn_shell(slow_command(), "linger", &cwd(), false)
-            .unwrap()
-            .0;
-        assert!(
-            output(
-                &tasks,
-                &json!({"task_id": task.id, "timeout": 600001}),
-                &|| false
-            )
-            .is_err(),
-            "timeout is capped by the schema"
-        );
-        assert!(
-            output(
-                &tasks,
-                &json!({"task_id": task.id, "block": "maybe"}),
-                &|| false
-            )
-            .is_err()
-        );
-        assert!(output(&tasks, &json!({"task_id": task.id, "extra": 1}), &|| false).is_err());
-        let _ = tasks.stop(&task.id);
-    }
-
-    #[test]
-    fn spawn_rejects_an_empty_command_and_a_missing_directory() {
-        let (_dir, tasks) = registry();
-        assert!(tasks.spawn_shell("", "nope", &cwd(), false).is_err());
-        assert!(tasks.spawn_shell("nul\0", "nope", &cwd(), false).is_err());
-        let missing = cwd().join("definitely-not-a-directory-here");
-        assert!(
-            tasks
-                .spawn_shell("echo hi", "nope", &missing, false)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn output_truncation_keeps_the_tail_and_points_at_the_file() {
-        // A fixed cap keeps this deterministic regardless of the ambient
-        // TASK_MAX_OUTPUT_LENGTH.
-        let cap = 200;
-        let big = "abcdefgh".repeat(100);
-        let path = Path::new("/tmp/claude/E--proj/session/tasks/b1.output");
-        let formatted = format_task_output_within(&big, path, cap);
-        assert!(formatted.starts_with("[Truncated. Full output: "));
-        assert!(formatted.contains("b1.output"));
-        assert_eq!(
-            formatted.chars().count(),
-            cap,
-            "truncated output must fit the cap"
-        );
-        assert!(formatted.ends_with("abcdefgh"), "the tail survives");
-        assert_eq!(format_task_output_within("abc", path, cap), "abc");
-        // Exactly at the cap is not truncated.
-        let edge = "x".repeat(cap);
-        assert_eq!(format_task_output_within(&edge, path, cap), edge);
-    }
-
-    #[test]
-    fn bounded_int_env_follows_validate_bounded_int_env_var() {
-        let default = 32_000;
-        let upper = 160_000;
-        // Absent or empty -> default (`if (!value)`).
-        for raw in [None, Some("")] {
-            assert_eq!(bounded_int_env(raw, default, upper), default, "{raw:?}");
-        }
-        // NaN or non-positive -> default.
-        for raw in ["abc", "0", "-5", " ", "-0"] {
-            assert_eq!(
-                bounded_int_env(Some(raw), default, upper),
-                default,
-                "{raw:?}"
-            );
-        }
-        // Above the limit -> capped.
-        assert_eq!(bounded_int_env(Some("500000"), default, upper), upper);
-        // A plain in-range value wins.
-        assert_eq!(bounded_int_env(Some("1200"), default, upper), 1_200);
-        // `parseInt` reads the leading integer and ignores trailing junk.
-        assert_eq!(bounded_int_env(Some("12px"), default, upper), 12);
-        assert_eq!(bounded_int_env(Some(" 45 "), default, upper), 45);
-        // The real constants are the ones legacy uses.
-        assert_eq!(TASK_MAX_OUTPUT_DEFAULT, default);
-        assert_eq!(TASK_MAX_OUTPUT_UPPER_LIMIT, upper);
-    }
-
-    #[test]
-    fn output_paths_use_the_legacy_sanitizer() {
-        let (_dir, tasks) = registry();
-        assert_eq!(
-            tasks.output_path("b 1/x"),
-            tasks
-                .tasks_dir()
-                .join(format!("{}.output", sanitize_path_component("b 1/x")))
-        );
-    }
-
-    #[test]
-    fn definitions_and_input_fields_match_legacy() {
-        let definitions = definitions();
-        assert_eq!(definitions.len(), 2);
-        assert_eq!(definitions[0].name, "TaskOutput");
-        // The wire description is legacy's `prompt()`, not `description()`
-        // (`src/utils/api.ts:169-176`), so this is the ported prompt text.
-        assert_eq!(definitions[0].description, TASK_OUTPUT_DESCRIPTION);
-        let output = &definitions[0].input_schema;
-        assert_eq!(output["required"], json!(["task_id", "block", "timeout"]));
-        assert_eq!(output["properties"]["block"]["default"], true);
-        assert_eq!(output["properties"]["timeout"]["default"], 30000);
-        assert_eq!(output["properties"]["timeout"]["maximum"], 600000);
-        assert_eq!(output["properties"]["timeout"]["minimum"], 0);
-        assert_eq!(output["additionalProperties"], false);
-        assert_eq!(definitions[1].name, "TaskStop");
-        assert_eq!(definitions[1].description, TASK_STOP_DESCRIPTION);
-        let stop = &definitions[1].input_schema;
-        assert!(stop.get("required").is_none(), "{stop}");
-        assert_eq!(stop["properties"]["shell_id"]["type"], "string");
-        assert_eq!(stop["additionalProperties"], false);
-        assert_eq!(
-            input_fields("TaskOutput").unwrap(),
-            (&["task_id"][..], &["block", "timeout"][..])
-        );
-        assert_eq!(
-            input_fields("TaskStop").unwrap(),
-            (&[][..], &["task_id", "shell_id"][..])
-        );
-        assert!(input_fields("TaskCreate").is_none());
-    }
-
-    /// [`TASK_STOP_DESCRIPTION`] must stay the bytes legacy puts on the wire.
-    /// Every number here comes from the capture (`.tmp-r50l8-capture.ts` under
-    /// bun, writing `.tmp-vim-probe/r50-l8/taskstop.txt`), not from re-reading
-    /// the TypeScript, so a re-typed literal cannot satisfy it.
-    #[test]
-    fn task_stop_description_is_the_legacy_prompt_verbatim() {
-        let bytes = TASK_STOP_DESCRIPTION.as_bytes();
-        assert_eq!(bytes.len(), 203, "TaskStop prompt length drifted");
-        assert_eq!(
-            bytes.len(),
-            TASK_STOP_DESCRIPTION.chars().count(),
-            "the capture is pure ASCII, so non-ASCII means the text was retyped"
-        );
-        assert!(!bytes.contains(&b'\r'), "the capture has no CR");
-        // The legacy template literal opens with a newline after the backtick,
-        // so BOTH edges are newlines — dropping either is a real divergence.
-        assert!(
-            TASK_STOP_DESCRIPTION.starts_with('\n'),
-            "the capture starts with a newline"
-        );
-        assert!(
-            TASK_STOP_DESCRIPTION.ends_with('\n'),
-            "the capture ends with a newline"
-        );
-        // `lines()` ignores a trailing terminator, so 5 here = the blank first
-        // line of the template plus the four bullets.
-        let lines: Vec<&str> = TASK_STOP_DESCRIPTION.lines().collect();
-        assert_eq!(lines.len(), 5, "{lines:?}");
-        assert_eq!(lines[0], "");
-        assert_eq!(lines[1], "- Stops a running background task by its ID");
-        assert_eq!(
-            lines[2],
-            "- Takes a task_id parameter identifying the task to stop"
-        );
-        assert_eq!(lines[3], "- Returns a success or failure status");
-        assert_eq!(
-            lines[4],
-            "- Use this tool when you need to terminate a long-running task"
-        );
-    }
-
-    /// The claim-vs-behaviour coupling for TaskStop: line 4 of the capture says
-    /// *"Returns a success or failure status"*. That is only true if the failure
-    /// paths are distinguishable results rather than one generic error, so pin
-    /// both halves — legacy's verbatim success JSON and its three verbatim
-    /// failure texts (`TaskStopTool.ts:65-88`, `stopTask.ts`).
-    #[test]
-    fn task_stop_returns_a_status_for_both_outcomes() {
-        let (_dir, tasks) = registry();
-        // No status at all when no id was supplied.
-        assert_eq!(
-            stop(&tasks, &json!({})).unwrap_err().to_string(),
-            "Missing required parameter: task_id"
-        );
-        // A failure status naming the id.
-        assert_eq!(
-            stop(&tasks, &json!({"task_id": "nosuch"}))
-                .unwrap_err()
-                .to_string(),
-            "No task found with ID: nosuch"
-        );
-        let (task, _path) = tasks.spawn_shell("echo s", "greet", &cwd(), false).unwrap();
-        // A stopped task is no longer `running`, so a second stop reports the
-        // state rather than silently succeeding — the "failure status" half.
-        tasks.stop(&task.id).unwrap();
-        assert_eq!(
-            stop(&tasks, &json!({"task_id": task.id.clone()}))
-                .unwrap_err()
-                .to_string(),
-            format!("Task {} is not running (status: killed)", task.id)
-        );
-        // And the success half carries a machine-readable status object.
-        let (_second, _path) = tasks
-            .spawn_shell("echo s2", "greet2", &cwd(), false)
-            .unwrap();
-        let again = tasks.ids().into_iter().last().unwrap();
-        let ok = stop(&tasks, &json!({"task_id": again})).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&ok).unwrap();
-        assert_eq!(parsed["task_id"], again);
-        assert_eq!(parsed["task_type"], "local_bash");
-        assert!(
-            parsed["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("Successfully stopped task: "),
-            "{ok}"
-        );
-    }
-
-    /// [`TASK_OUTPUT_DESCRIPTION`] must stay the legacy bytes — and this is the
-    /// case that `chars` cannot catch. The capture is 701 **characters** but 703
-    /// **bytes**, because of one U+2014 em dash; an ASCII hyphen substitution
-    /// keeps the char count and breaks the byte count.
-    #[test]
-    fn task_output_description_is_the_legacy_prompt_verbatim() {
-        let bytes = TASK_OUTPUT_DESCRIPTION.as_bytes();
-        assert_eq!(bytes.len(), 703, "TaskOutput prompt byte length drifted");
-        assert_eq!(
-            TASK_OUTPUT_DESCRIPTION.chars().count(),
-            701,
-            "the capture is 701 chars / 703 bytes; matching only one of the two \
-             would let an em dash become a hyphen"
-        );
-        assert!(
-            bytes.len() != TASK_OUTPUT_DESCRIPTION.chars().count(),
-            "chars and bytes must differ, i.e. the em dash is still there"
-        );
-        assert!(
-            TASK_OUTPUT_DESCRIPTION.contains('\u{2014}'),
-            "the one non-ASCII character is U+2014 EM DASH"
-        );
-        assert!(!bytes.contains(&b'\r'), "the capture has no CR");
-        assert!(
-            !TASK_OUTPUT_DESCRIPTION.ends_with('\n'),
-            "the capture has no trailing newline"
-        );
-        let lines: Vec<&str> = TASK_OUTPUT_DESCRIPTION.lines().collect();
-        assert_eq!(lines.len(), 9, "{lines:?}");
-        assert_eq!(lines[1], "");
-        assert_eq!(
-            lines[2],
-            "- Retrieves output from a running or completed task (background shell, agent, or remote session)"
-        );
-        assert_eq!(
-            lines[6],
-            "- Use block=false for non-blocking check of current status"
-        );
-        assert_eq!(lines[7], "- Task IDs can be found using the /tasks command");
-        assert_eq!(
-            lines[8],
-            "- Works with all task types: background shells, async agents, and remote sessions"
-        );
-    }
-
-    /// The three claims in [`TASK_OUTPUT_DESCRIPTION`] that this port does **not**
-    /// back, pinned to the fact each one depends on. This is not a green
-    /// checkbox: it is a red-lit register, so that whoever implements the missing
-    /// behaviour (a task-notification producer, a `/tasks` that can see tool
-    /// tasks, remote-session task registration) finds the claim already named
-    /// here and updates this test deliberately rather than by accident.
-    #[test]
-    fn task_output_description_claims_are_tracked() {
-        // Claim: "you receive a <task-notification> ... when the task completes".
-        // GAP: `crate::command_queue` can carry such a command, but nothing in
-        // this binary enqueues one outside tests. Assert the sentence is present
-        // so removing it is a deliberate act.
-        assert!(
-            TASK_OUTPUT_DESCRIPTION
-                .contains("<task-notification> with the same path when the task completes"),
-            "the notification claim must stay verbatim until the producer lands"
-        );
-        // Claim: "Task IDs can be found using the /tasks command".
-        // GAP: `/tasks` reads `lifecycle::BackgroundSessionRegistry` (ids
-        // `bg-<pid>-<ms>`); this registry's ids come from `generate_task_id` and
-        // carry the [`TASK_ID_PREFIXES`] letters. The namespaces do not
-        // intersect, which is the observable half of the gap.
-        assert!(
-            !generate_task_id("local_bash").starts_with("bg-"),
-            "tool-task ids and lifecycle `/tasks` ids are different namespaces; \
-             if this ever changes, re-check the /tasks claim"
-        );
-        // Claim: "Works with all task types: ... and remote sessions".
-        // GAP: `remote_agent` is a known prefix with no registration site.
-        assert!(
-            TASK_ID_PREFIXES
-                .iter()
-                .any(|(kind, _)| *kind == "remote_agent"),
-            "the type is at least modelled; the gap is that nothing attaches one"
-        );
-        // The claims that ARE backed, asserted so a future refactor of the
-        // executor cannot quietly drop them:
-        let (_dir, tasks) = registry();
-        let (task, path) = tasks.spawn_shell("echo x", "x", &cwd(), false).unwrap();
-        // "Background tasks return their output file path in the tool result"
-        // — the spawn result text does carry the path (`shell_tools.rs:1142`).
-        assert!(path.exists() || tasks.read_output(&task.id).is_empty());
-        let blocking = output(
-            &tasks,
-            &json!({"task_id": task.id, "block": true, "timeout": 15_000}),
-            &|| false,
-        )
-        .unwrap();
-        // "Returns the task output along with status information"
-        assert!(blocking.contains("<retrieval_status>"), "{blocking}");
-        assert!(blocking.contains("<status>"), "{blocking}");
-        // "Use block=false for non-blocking check of current status"
-        let nonblocking = output(
-            &tasks,
-            &json!({"task_id": task.id, "block": false}),
-            &|| false,
-        )
-        .unwrap();
-        assert!(nonblocking.contains("<retrieval_status>"), "{nonblocking}");
-    }
-
-    fn attach_output_file(tasks: &BackgroundTasks, id: &str, path: PathBuf) -> RunningTask {
-        let mut task = RunningTask::new(id.to_owned(), "local_bash", "output", "output");
-        task.status = "completed".to_owned();
-        task.output_file = Some(path);
-        tasks.attach(task).unwrap();
-        tasks.get(id).unwrap()
-    }
-
-    /// `getTaskOutput` (`diskOutput.ts:336-356`): a file past the 8 MiB window
-    /// is read as its tail, and the omitted byte count is reported.
-    #[test]
-    fn large_task_output_reads_as_a_bounded_tail_with_the_omission_marker() {
-        let (dir, tasks) = registry();
-        let path = dir.path().join("large.output");
-        let mut bytes = vec![b'o'; 3 * 1024];
-        bytes.resize(3 * 1024 + DEFAULT_MAX_READ_BYTES as usize, b'k');
-        fs::write(&path, &bytes).unwrap();
-        let task = attach_output_file(&tasks, "b-large", path);
-
-        let expected_marker = "[3KB of earlier output omitted]\n";
-        let output = tasks.read_output("b-large");
-        assert!(output.starts_with(expected_marker), "{output:.40}");
-        let content = output.strip_prefix(expected_marker).unwrap();
-        assert_eq!(content.len(), DEFAULT_MAX_READ_BYTES as usize);
-        assert!(content.bytes().all(|byte| byte == b'k'));
-        // The live `TaskOutput` view is the same bounded tail for a bash task
-        // with no agent result.
-        assert_eq!(tasks.output_text(&task), output);
-    }
-
-    /// `getTaskOutputDelta` (`diskOutput.ts:304-324`): the window clamps to the
-    /// bytes that exist, and an offset at or past EOF yields nothing without
-    /// moving the caller's offset.
-    #[test]
-    fn output_range_clamps_to_the_file_end_and_keeps_the_offset_at_eof() {
-        let (dir, tasks) = registry();
-        let path = dir.path().join("range.output");
-        fs::write(&path, b"0123456789").unwrap();
-        attach_output_file(&tasks, "b-range", path);
-
-        assert_eq!(
-            tasks.read_output_range("b-range", 2, 5),
-            ("23456".to_owned(), 7)
-        );
-        assert_eq!(
-            tasks.read_output_range("b-range", 8, 100),
-            ("89".to_owned(), 10)
-        );
-        assert_eq!(
-            tasks.read_output_range("b-range", 10, 5),
-            (String::new(), 10)
-        );
-        assert_eq!(
-            tasks.read_output_range("b-range", 11, 5),
-            (String::new(), 11)
-        );
-        assert_eq!(
-            tasks.read_output_delta("b-range", 6),
-            ("6789".to_owned(), 10)
-        );
-    }
-
-    #[test]
-    fn task_output_smaller_than_the_read_window_is_returned_whole() {
-        let (dir, tasks) = registry();
-        let path = dir.path().join("small.output");
-        fs::write(&path, b"hello\nworld\n").unwrap();
-        let task = attach_output_file(&tasks, "b-small", path);
-
-        assert_eq!(tasks.read_output("b-small"), "hello\nworld\n");
-        assert_eq!(tasks.output_text(&task), "hello\nworld\n");
-        assert_eq!(
-            tasks.read_output_delta("b-small", 6),
-            ("world\n".to_owned(), 12)
-        );
-    }
-
-    /// Missing output is empty, not an error: both the unregistered-task
-    /// fallback and an attached task whose file vanished keep the previous
-    /// `read_to_string(...).unwrap_or_default()` contract.
-    #[test]
-    fn missing_task_output_reads_as_empty() {
-        let (dir, tasks) = registry();
-        assert_eq!(tasks.read_output("b-missing"), "");
-        assert_eq!(
-            tasks.read_output_delta("b-missing", 42),
-            (String::new(), 42)
-        );
-
-        let task = attach_output_file(&tasks, "b-gone", dir.path().join("gone.output"));
-        assert_eq!(tasks.output_text(&task), "");
-        assert_eq!(tasks.read_output("b-gone"), "");
-    }
-
-    #[test]
-    fn max_output_length_follows_the_env_contract() {
-        let _guard = env_test_lock();
-        // The default when unset or malformed.
-        for raw in ["", "abc", "0", "-5"] {
-            // SAFETY: single-threaded within this test, and the previous value
-            // is restored before the test ends.
-            unsafe { std::env::set_var("TASK_MAX_OUTPUT_LENGTH", raw) };
-            assert_eq!(max_task_output_length(), 32_000, "{raw:?}");
-        }
-        unsafe { std::env::set_var("TASK_MAX_OUTPUT_LENGTH", "500000") };
-        assert_eq!(max_task_output_length(), 160_000);
-        unsafe { std::env::set_var("TASK_MAX_OUTPUT_LENGTH", "1200") };
-        assert_eq!(max_task_output_length(), 1_200);
-        unsafe { std::env::remove_var("TASK_MAX_OUTPUT_LENGTH") };
-    }
-
-    // -- `src/tasks/LocalMainSessionTask.ts` --------------------------------
-
-    /// `generateMainSessionTaskId` (`LocalMainSessionTask.ts:73-82`): `s` + 8
-    /// characters from the legacy alphabet, distinct from the agent namespace.
-    #[test]
-    fn main_session_task_ids_use_the_s_namespace() {
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..200 {
-            let id = generate_main_session_task_id();
-            assert!(id.starts_with('s'), "{id}");
-            assert_eq!(id.chars().count(), 9, "{id}");
-            assert!(
-                id[1..].bytes().all(|byte| TASK_ID_ALPHABET.contains(&byte)),
-                "{id}"
-            );
-            assert!(seen.insert(id));
-        }
-        // `local_agent` keeps its `a` prefix; the main-session generator is a
-        // separate branch, not `generate_task_id("local_agent")`.
-        assert!(generate_task_id("local_agent").starts_with('a'));
-    }
-
-    /// `registerMainSessionTask` (`LocalMainSessionTask.ts:94-161`): a
-    /// `local_agent` task with the description as prompt, running from launch,
-    /// and its output file materialised like legacy's
-    /// `initTaskOutputAsSymlink` fallback does.
-    #[test]
-    fn register_main_session_task_matches_legacys_state_and_creates_output() {
-        let (_dir, tasks) = registry();
-        let task = tasks
-            .register_main_session_task("Background session")
-            .unwrap();
-        assert!(task.id.starts_with('s'), "{}", task.id);
-        assert_eq!(task.task_type, "local_agent");
-        assert_eq!(task.status, "running");
-        assert_eq!(task.prompt.as_deref(), Some("Background session"));
-        assert_eq!(task.command, "Background session");
-        let expected_path = tasks.output_path(&task.id);
-        assert_eq!(task.output_file.as_deref(), Some(expected_path.as_path()));
-        assert!(expected_path.is_file(), "output exists from launch");
-        let seen = tasks.get(&task.id).expect("registered");
-        assert_eq!(seen.task_type, "local_agent");
-        assert_eq!(seen.output_offset, 0);
-        // A second registration is a different task, not a duplicate id.
-        let second = tasks.register_main_session_task("again").unwrap();
-        assert_ne!(task.id, second.id);
-    }
-
-    // -- `src/utils/task/framework.ts` attachment/poll half ------------------
-
-    /// `generateTaskAttachments` + `applyTaskOffsetsAndEvictions`
-    /// (`framework.ts:158-249`): a real child's output is read once, its offset
-    /// stored, and only bytes appended after that offset are read next.
-    #[test]
-    fn running_output_offsets_advance_across_the_attachment_scan() {
-        let (_dir, tasks) = registry();
-        let command = if cfg!(windows) {
-            // One line now, a pause, one line later, then a longer pause so the
-            // task is still running while both scans happen. Native timers do
-            // not depend on ping access or cmd's nested quote interpretation.
-            "Write-Output one; Start-Sleep -Milliseconds 1000; Write-Output two; Start-Sleep -Seconds 3"
-        } else {
-            "echo one; sleep 1; echo two; sleep 3"
-        };
-        let (task, _path) = tasks
-            .spawn_shell(command, "phased", &cwd(), cfg!(windows))
-            .unwrap();
-
-        let wait_for = |marker: &str| {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !tasks.read_output(&task.id).contains(marker) {
-                assert!(
-                    Instant::now() < deadline,
-                    "marker {marker:?} never reached the output file"
-                );
-                thread::sleep(Duration::from_millis(20));
-            }
-        };
-
-        wait_for("one");
-        assert_eq!(tasks.get(&task.id).unwrap().status, "running");
-        let first = tasks.collect_output_offsets();
-        let first_delta = first
-            .iter()
-            .find(|delta| delta.task_id == task.id)
-            .unwrap_or_else(|| panic!("no delta for {}: {first:?}", task.id));
-        assert!(first_delta.new_offset >= 5, "{first_delta:?}");
-        tasks.apply_output_offsets(&first);
-        assert_eq!(
-            tasks.get(&task.id).unwrap().output_offset,
-            first_delta.new_offset
-        );
-        // Nothing new yet: the consumed bytes are not re-reported.
-        assert!(
-            tasks
-                .collect_output_offsets()
-                .iter()
-                .all(|delta| delta.task_id != task.id),
-            "consumed bytes must not produce a second delta"
-        );
-
-        wait_for("two");
-        assert_eq!(tasks.get(&task.id).unwrap().status, "running");
-        // The composed poll (`pollTasks`): scan and apply in one call.
-        tasks.poll_task_output();
-        let advanced = tasks.get(&task.id).unwrap().output_offset;
-        assert!(
-            advanced > first_delta.new_offset,
-            "{advanced} after {first_delta:?}"
-        );
-
-        // A settled task is no longer scanned, exactly `status === 'running'`.
-        let settled = tasks
-            .wait(&task.id, Duration::from_secs(30), &|| false)
-            .unwrap()
-            .expect("task stays registered");
-        assert_eq!(settled.status, "completed", "{settled:?}");
-        assert!(
-            tasks
-                .collect_output_offsets()
-                .iter()
-                .all(|delta| delta.task_id != task.id)
-        );
-    }
-
-    /// The `applyTaskOffsetsAndEvictions` TOCTOU guard
-    /// (`framework.ts:226-232`): an offset computed while a task was running is
-    /// dropped when the task settled during the disk read.
-    #[test]
-    fn apply_output_offsets_skips_a_task_that_settled_during_the_read() {
-        let (dir, tasks) = registry();
-        let path = dir.path().join("settled.output");
-        fs::write(&path, b"partial\n").unwrap();
-        let mut task = RunningTask::new("b-settle".into(), "local_bash", "settling", "cmd");
-        task.output_file = Some(path);
-        tasks.attach(task).unwrap();
-
-        let deltas = tasks.collect_output_offsets();
-        assert_eq!(
-            deltas,
-            vec![TaskOutputDelta {
-                task_id: "b-settle".into(),
-                new_offset: 8,
-                resume_generation: 0,
-            }]
-        );
-        // Settle the task before the apply half runs, as a completion callback
-        // would between legacy's two steps.
-        tasks.set_status("b-settle", "completed", None).unwrap();
-        tasks.apply_output_offsets(&deltas);
-        assert_eq!(tasks.get("b-settle").unwrap().output_offset, 0);
-    }
-
-    #[test]
-    fn stale_output_offsets_cannot_advance_a_reserved_or_resumed_agent() {
-        let (dir, tasks) = registry();
-        let task_id = "agent-resume-offset";
-        let output = dir.path().join("resume.output");
-        fs::write(&output, b"prior output\n").unwrap();
-        let mut prior = RunningTask::new(task_id.into(), "local_agent", "old", "old");
-        prior.output_file = Some(output.clone());
-        tasks.attach(prior).unwrap();
-        let prior_offsets = tasks.collect_output_offsets();
-        assert_eq!(prior_offsets.len(), 1);
-        tasks.set_status(task_id, "completed", None).unwrap();
-
-        let mut resumed = RunningTask::new(task_id.into(), "local_agent", "new", "continue");
-        resumed.output_file = Some(output);
-        let reservation = tasks.reserve_agent_resume(resumed).unwrap();
-        assert!(tasks.remove(task_id).is_err());
-        assert!(tasks.collect_output_offsets().is_empty());
-        tasks.apply_output_offsets(&prior_offsets);
-        assert_eq!(tasks.get(task_id).unwrap().output_offset, 0);
-
-        reservation.commit().unwrap();
-        tasks.apply_output_offsets(&prior_offsets);
-        assert_eq!(tasks.get(task_id).unwrap().output_offset, 0);
-
-        let resumed_offsets = tasks.collect_output_offsets();
-        assert_eq!(resumed_offsets.len(), 1);
-        tasks.apply_output_offsets(&resumed_offsets);
-        assert_eq!(tasks.get(task_id).unwrap().output_offset, 13);
-    }
-
-    fn attach_status(tasks: &BackgroundTasks, id: &str, status: &str) -> RunningTask {
-        let mut task = RunningTask::new(id.to_owned(), "local_bash", id, "cmd");
-        task.status = status.to_owned();
-        tasks.attach(task).unwrap();
-        tasks.get(id).unwrap()
-    }
-
-    /// `generateTaskAttachments`'s eviction arm (`framework.ts:159-180`): only
-    /// a notified task in a terminal state is evicted; a notified `pending`
-    /// task is kept, and a notified `running` task still contributes its
-    /// output offset.
-    #[test]
-    fn terminal_notified_tasks_are_evicted_and_the_rest_are_kept() {
-        let (dir, tasks) = registry();
-        attach_status(&tasks, "b-done", "completed");
-        attach_status(&tasks, "b-failed", "failed");
-        attach_status(&tasks, "b-killed", "killed");
-        attach_status(&tasks, "b-unnotified", "completed");
-        attach_status(&tasks, "b-pending", "pending");
-        let running_path = dir.path().join("running.output");
-        fs::write(&running_path, b"live\n").unwrap();
-        let mut running = RunningTask::new("b-running".into(), "local_bash", "live", "cmd");
-        running.output_file = Some(running_path);
-        tasks.attach(running).unwrap();
-
-        for id in ["b-done", "b-failed", "b-killed", "b-pending", "b-running"] {
-            tasks.mark_notified(id).unwrap();
-        }
-        let result = tasks.generate_task_attachments();
-        assert_eq!(
-            result.evicted_task_ids,
-            vec!["b-done", "b-failed", "b-killed"]
-        );
-        assert!(
-            result.attachments.is_empty(),
-            "per-type callbacks own these"
-        );
-        assert_eq!(
-            result.updated_offsets,
-            vec![TaskOutputDelta {
-                task_id: "b-running".into(),
-                new_offset: 5,
-                resume_generation: 0,
-            }]
-        );
-
-        tasks.poll_tasks();
-        assert!(tasks.get("b-done").is_none());
-        assert!(tasks.get("b-failed").is_none());
-        assert!(tasks.get("b-killed").is_none());
-        assert!(tasks.get("b-unnotified").is_some());
-        assert!(tasks.get("b-pending").is_some());
-        let kept = tasks.get("b-running").expect("running task survives");
-        assert_eq!(kept.output_offset, 5);
-        // Nothing left to evict on the next scan.
-        assert!(
-            tasks
-                .generate_task_attachments()
-                .evicted_task_ids
-                .is_empty()
-        );
-    }
-
-    /// The `evictAfter` grace period (`framework.ts:124-133`): a retained task
-    /// waits for its deadline in both the lazy and the eager eviction paths.
-    #[test]
-    fn retained_task_respects_the_eviction_grace_deadline() {
-        let (_dir, tasks) = registry();
-        attach_status(&tasks, "b-retained", "completed");
-        tasks.mark_notified("b-retained").unwrap();
-        let future = now_millis() + 60_000;
-        tasks.set_evict_after("b-retained", Some(future)).unwrap();
-
-        assert!(!tasks.evict_terminal_task("b-retained"));
-        let result = tasks.poll_tasks();
-        assert_eq!(result.evicted_task_ids, vec!["b-retained"]);
-        assert!(tasks.get("b-retained").is_some(), "grace still open");
-
-        tasks
-            .set_evict_after("b-retained", Some(now_millis()))
-            .unwrap();
-        assert!(tasks.evict_terminal_task("b-retained"));
-        assert!(tasks.get("b-retained").is_none());
-    }
-
-    /// `evictTerminalTask` (`framework.ts:123-141`): every gate — existence,
-    /// terminal status, notified, deadline — must pass before the record goes.
-    #[test]
-    fn eager_eviction_requires_terminal_notified_and_a_passed_deadline() {
-        let (_dir, tasks) = registry();
-        assert!(!tasks.evict_terminal_task("b-unknown"));
-
-        attach_status(&tasks, "b-running", "running");
-        tasks.mark_notified("b-running").unwrap();
-        assert!(!tasks.evict_terminal_task("b-running"), "still running");
-        assert!(tasks.get("b-running").is_some());
-
-        attach_status(&tasks, "b-terminal", "completed");
-        assert!(!tasks.evict_terminal_task("b-terminal"), "not notified");
-        tasks.mark_notified("b-terminal").unwrap();
-        tasks
-            .set_evict_after("b-terminal", Some(now_millis() + 5_000))
-            .unwrap();
-        assert!(!tasks.evict_terminal_task("b-terminal"), "grace open");
-        tasks.set_evict_after("b-terminal", None).unwrap();
-        assert!(tasks.evict_terminal_task("b-terminal"));
-        assert!(tasks.get("b-terminal").is_none());
-    }
-
-    /// `emitTaskProgress` (`sdkProgress.ts:23-35`): the `task_progress` event
-    /// shape, with duration derived from the caller's clock and absent optional
-    /// fields omitted like `JSON.stringify` drops `undefined`.
-    #[test]
-    fn task_progress_event_matches_the_sdk_wire_shape() {
-        let event = emit_task_progress(
-            &TaskProgress {
-                task_id: "a-12345678".into(),
-                tool_use_id: Some("toolu_1".into()),
-                description: "probe".into(),
-                start_time_millis: 1_000,
-                total_tokens: 42,
-                tool_uses: 3,
-                last_tool_name: Some("Bash".into()),
-                summary: Some("done".into()),
-                workflow_progress: Some(vec![json!({"phase": "run"})]),
-            },
-            2_500,
-        );
-        assert_eq!(event["type"], "system");
-        assert_eq!(event["subtype"], "task_progress");
-        assert_eq!(event["task_id"], "a-12345678");
-        assert_eq!(event["tool_use_id"], "toolu_1");
-        assert_eq!(event["description"], "probe");
-        assert_eq!(event["usage"]["total_tokens"], 42);
-        assert_eq!(event["usage"]["tool_uses"], 3);
-        assert_eq!(event["usage"]["duration_ms"], 1_500);
-        assert_eq!(event["last_tool_name"], "Bash");
-        assert_eq!(event["summary"], "done");
-        assert_eq!(event["workflow_progress"][0]["phase"], "run");
-
-        let minimal = emit_task_progress(
-            &TaskProgress {
-                task_id: "w-1".into(),
-                description: "wf".into(),
-                start_time_millis: 5_000,
-                ..TaskProgress::default()
-            },
-            4_000,
-        );
-        assert_eq!(minimal["usage"]["duration_ms"], 0);
-        assert!(minimal.get("tool_use_id").is_none());
-        assert!(minimal.get("summary").is_none());
-        assert!(minimal.get("workflow_progress").is_none());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

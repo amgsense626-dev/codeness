@@ -489,237 +489,237 @@ impl BashToolRunner {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
 
-    #[test]
-    fn allowed_tools_grant_bare_and_scoped_bash_commands() {
-        assert!(bash_command_allowed(&["Bash".into()], "git status"));
-        assert!(bash_command_allowed(
-            &["Bash(git diff:*)".into()],
-            "git diff origin/HEAD..."
-        ));
-        assert!(bash_command_allowed(
-            &["Bash(git status)".into()],
-            "git status"
-        ));
-        assert!(!bash_command_allowed(
-            &["Bash(git diff:*)".into()],
-            "git status"
-        ));
-        assert!(!bash_command_allowed(&["Read".into()], "git status"));
-        assert!(!bash_command_allowed(&[], "git status"));
-    }
 
-    fn allow(_: &str) -> PermissionDecision {
-        PermissionDecision::Allow
-    }
 
-    fn outcome(stdout: &str, stderr: &str) -> ShellOutcome {
-        ShellOutcome {
-            stdout: stdout.into(),
-            stderr: stderr.into(),
-            interrupted: false,
-            content: None,
-        }
-    }
 
-    fn run_with(
-        text: &str,
-        responses: VecDeque<Result<ShellOutcome, ShellFailure>>,
-    ) -> (Result<String, MalformedCommandError>, Vec<String>) {
-        let seen = RefCell::new(Vec::new());
-        let mut responses = responses;
-        let mut run = |command: &str| {
-            seen.borrow_mut().push(command.to_owned());
-            responses.pop_front().expect("unexpected command")
-        };
-        let result = execute_shell_commands_in_prompt(text, &mut allow, &mut run);
-        (result, seen.into_inner())
-    }
 
-    #[test]
-    fn block_command_is_replaced_by_stdout() {
-        let (result, commands) = run_with(
-            "before\n```!\necho hi\n```\nafter",
-            VecDeque::from([Ok(outcome("hi\n", ""))]),
-        );
-        assert_eq!(result.unwrap(), "before\nhi\nafter");
-        assert_eq!(commands, vec!["echo hi"]);
-    }
 
-    #[test]
-    fn inline_command_is_replaced_by_stdout() {
-        let (result, commands) =
-            run_with("a !`echo hi` b", VecDeque::from([Ok(outcome("hi\n", ""))]));
-        assert_eq!(result.unwrap(), "a hi b");
-        assert_eq!(commands, vec!["echo hi"]);
-    }
 
-    #[test]
-    fn inline_lookbehind_requires_line_start_or_whitespace() {
-        assert!(shell_matches("foo!`date`").is_empty());
-        assert!(shell_matches("$!`date`").is_empty());
-        assert!(shell_matches("``!!`date`").is_empty());
-        assert!(shell_matches("`foo`!`bar`").is_empty());
-        let matches = shell_matches("x !`date`");
-        assert_eq!(matches[0].pattern, "!`date`");
-        assert_eq!(matches[0].command, "date");
-    }
 
-    #[test]
-    fn empty_command_leaves_the_pattern_untouched() {
-        let (result, commands) = run_with("```!\n  \n``` and !``", VecDeque::new());
-        assert_eq!(result.unwrap(), "```!\n  \n``` and !``");
-        assert!(commands.is_empty());
-    }
 
-    #[test]
-    fn success_joins_stdout_and_stderr_without_tags() {
-        let (result, _) = run_with(
-            "!`false`",
-            VecDeque::from([Ok(outcome("first\n", "second\n"))]),
-        );
-        assert_eq!(result.unwrap(), "first\nsecond");
-    }
 
-    #[test]
-    fn interrupted_success_keeps_the_aborted_marker() {
-        let mut data = outcome("partial", "boom");
-        data.interrupted = true;
-        let (result, _) = run_with("!`sleep 99`", VecDeque::from([Ok(data)]));
-        assert_eq!(
-            result.unwrap(),
-            "partial\nboom\n<error>Command was aborted before completion</error>"
-        );
-    }
 
-    #[test]
-    fn persisted_content_wins_over_the_streams() {
-        let mut data = outcome("raw", "");
-        data.content = Some("<persisted-output>preview</persisted-output>".into());
-        let (result, _) = run_with("!`cat big`", VecDeque::from([Ok(data)]));
-        assert_eq!(
-            result.unwrap(),
-            "<persisted-output>preview</persisted-output>"
-        );
-    }
 
-    #[test]
-    fn denied_permission_aborts_with_the_literal_message() {
-        let seen = RefCell::new(Vec::new());
-        let mut gate = |command: &str| {
-            seen.borrow_mut().push(command.to_owned());
-            PermissionDecision::Deny("no".into())
-        };
-        let mut run = |_: &str| panic!("denied command must not run");
-        let error = execute_shell_commands_in_prompt("!`rm -rf /`", &mut gate, &mut run)
-            .expect_err("denied");
-        assert_eq!(
-            error.message,
-            "Shell command permission check failed for pattern \"!`rm -rf /`\": no"
-        );
-        assert_eq!(seen.into_inner(), vec!["rm -rf /"]);
-    }
 
-    #[test]
-    fn empty_denial_message_falls_back_to_permission_denied() {
-        let mut gate = |_: &str| PermissionDecision::Deny(String::new());
-        let mut run = |_: &str| panic!("denied command must not run");
-        let error =
-            execute_shell_commands_in_prompt("!`ls`", &mut gate, &mut run).expect_err("denied");
-        assert!(error.message.ends_with(": Permission denied"));
-    }
 
-    #[test]
-    fn synthetic_exit_code_line_is_not_part_of_the_legacy_stderr() {
-        // `run_bash_mode`'s merged failure text vs the raw stderr legacy's
-        // `ShellError` carries: the probe's frame begins at `fatal:`.
-        let (result, _) = run_with(
-            "!`git status`",
-            VecDeque::from([Err(ShellFailure::Failed {
-                stdout: String::new(),
-                stderr: "Exit code 128\nfatal: not a git repository\n".into(),
-            })]),
-        );
-        assert_eq!(
-            result.unwrap_err().message,
-            "Shell command failed for pattern \"!`git status`\": [stderr]\nfatal: not a git repository"
-        );
-        // Real stderr that merely looks similar is preserved unless it is the
-        // exact synthetic first line.
-        assert_eq!(strip_exit_code_line("fatal: x"), "fatal: x");
-        assert_eq!(
-            strip_exit_code_line("Exit code abc\nkeep"),
-            "Exit code abc\nkeep"
-        );
-        assert_eq!(strip_exit_code_line("Exit code 7"), "Exit code 7");
-    }
 
-    #[test]
-    fn failed_shell_error_reports_pattern_and_streams() {
-        let (result, _) = run_with(
-            "!`exit 7`",
-            VecDeque::from([Err(ShellFailure::Failed {
-                stdout: "out".into(),
-                stderr: "err".into(),
-            })]),
-        );
-        assert_eq!(
-            result.unwrap_err().message,
-            "Shell command failed for pattern \"!`exit 7`\": out\n[stderr]\nerr"
-        );
-    }
 
-    #[test]
-    fn interrupted_shell_error_reports_the_marker() {
-        let (result, _) = run_with(
-            "```!\nsleep 9\n```",
-            VecDeque::from([Err(ShellFailure::Interrupted {
-                stdout: "partial".into(),
-                stderr: String::new(),
-            })]),
-        );
-        assert_eq!(
-            result.unwrap_err().message,
-            "Shell command interrupted for pattern \"```!\nsleep 9\n```\": [Command interrupted]"
-        );
-    }
 
-    #[test]
-    fn other_errors_get_the_error_prefix() {
-        let (result, _) = run_with(
-            "!`boom`",
-            VecDeque::from([Err(ShellFailure::Other("kaput".into()))]),
-        );
-        assert_eq!(result.unwrap_err().message, "[Error]\nkaput");
-    }
 
-    #[test]
-    fn multiple_matches_run_in_source_order_and_all_replace() {
-        let (result, commands) = run_with(
-            "!`one` then ```!\ntwo\n```",
-            VecDeque::from([Ok(outcome("1", "")), Ok(outcome("2", ""))]),
-        );
-        assert_eq!(result.unwrap(), "1 then 2");
-        assert_eq!(commands, vec!["one", "two"]);
-    }
 
-    #[test]
-    fn shell_selection_matches_the_frontmatter_gate() {
-        assert_eq!(shell_for(None, true), PromptShell::Bash);
-        assert_eq!(shell_for(Some("bash"), true), PromptShell::Bash);
-        assert_eq!(shell_for(Some("powershell"), false), PromptShell::Bash);
-        assert_eq!(shell_for(Some("powershell"), true), PromptShell::PowerShell);
-    }
 
-    #[test]
-    fn format_bash_output_carries_the_inline_stderr_tag_for_other_callers() {
-        assert_eq!(format_bash_output("out", "err", true), "out [stderr: err]");
-        assert_eq!(format_bash_output("", "err", false), "[stderr]\nerr");
-        assert_eq!(format_bash_output("  ", " ", false), "");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

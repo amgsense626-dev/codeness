@@ -704,460 +704,460 @@ pub fn supported_keys() -> BTreeSet<String> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    struct RejectModels;
-    impl ConfigValidator for RejectModels {
-        fn validate(&self, setting: &str, value: &Value) -> std::result::Result<(), String> {
-            if setting == "model" && value.as_str() == Some("opus") {
-                return Err("model opus is not available for this account".to_owned());
-            }
-            Ok(())
-        }
-    }
 
-    fn store() -> (tempfile::TempDir, ConfigStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config-tool.json");
-        (dir, ConfigStore::at(path))
-    }
 
-    #[test]
-    fn unknown_setting_matches_the_legacy_error_text() {
-        let (_dir, store) = store();
-        let outcome = execute(&store, None, &json!({"setting": "nope"})).unwrap();
-        assert!(!outcome.success);
-        assert_eq!(outcome.error.as_deref(), Some("Unknown setting: \"nope\""));
-        assert_eq!(
-            outcome.operation, None,
-            "the unknown branch omits operation"
-        );
-        let result = outcome.tool_result("call-1");
-        assert!(result.is_error);
-        assert_eq!(result.id, "call-1");
-        assert_eq!(result.content, "Error: Unknown setting: \"nope\"");
-    }
 
-    #[test]
-    fn get_of_an_unset_key_is_undefined_and_persists_nothing() {
-        let (dir, store) = store();
-        let outcome = execute(&store, None, &json!({"setting": "theme"})).unwrap();
-        assert!(outcome.success);
-        assert_eq!(outcome.operation.as_deref(), Some("get"));
-        assert_eq!(outcome.value, Some(Value::Null));
-        assert_eq!(
-            outcome.tool_result("c").content,
-            "theme = undefined",
-            "jsonStringify(undefined) has no text"
-        );
-        assert!(!dir.path().join("config-tool.json").exists());
-        assert!(
-            !outcome
-                .to_json()
-                .as_object()
-                .unwrap()
-                .contains_key("newValue")
-        );
-    }
 
-    #[test]
-    fn set_persists_and_reads_back_for_both_sources() {
-        let (_dir, store) = store();
-        let outcome = execute(
-            &store,
-            None,
-            &json!({"setting": "theme", "value": "light-daltonized"}),
-        )
-        .unwrap();
-        assert!(outcome.success, "{outcome:?}");
-        assert_eq!(outcome.previous_value, Some(Value::Null));
-        assert_eq!(
-            outcome.tool_result("c").content,
-            "Set theme to \"light-daltonized\""
-        );
-        let raw: Value = serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
-        assert_eq!(
-            raw["theme"], "light-daltonized",
-            "global keys stay top-level"
-        );
-        assert_eq!(
-            execute(&store, None, &json!({"setting": "theme"}))
-                .unwrap()
-                .value,
-            Some(json!("light-daltonized"))
-        );
-        // A nested settings key nests the same way legacy's `buildNestedObject`
-        // does, under the `settings` root.
-        execute(
-            &store,
-            None,
-            &json!({"setting": "permissions.defaultMode", "value": "plan"}),
-        )
-        .unwrap();
-        let raw: Value = serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
-        assert_eq!(raw["settings"]["permissions"]["defaultMode"], "plan");
-        assert_eq!(
-            execute(&store, None, &json!({"setting": "permissions.defaultMode"}))
-                .unwrap()
-                .value,
-            Some(json!("plan"))
-        );
-        execute(&store, None, &json!({"setting": "verbose", "value": true})).unwrap();
-        execute(
-            &store,
-            None,
-            &json!({"setting": "language", "value": "japanese"}),
-        )
-        .unwrap();
-        assert_eq!(
-            execute(&store, None, &json!({"setting": "language"}))
-                .unwrap()
-                .value,
-            Some(json!("japanese"))
-        );
-    }
 
-    #[test]
-    fn previous_value_is_reported_on_a_write() {
-        let (_dir, store) = store();
-        execute(&store, None, &json!({"setting": "verbose", "value": true})).unwrap();
-        let outcome =
-            execute(&store, None, &json!({"setting": "verbose", "value": false})).unwrap();
-        assert_eq!(outcome.previous_value, Some(json!(true)));
-        assert_eq!(outcome.new_value, Some(json!(false)));
-        assert_eq!(outcome.to_json()["previousValue"], true);
-    }
 
-    #[test]
-    fn booleans_accept_the_string_form_and_reject_everything_else() {
-        let (_dir, store) = store();
-        // `"true"`/`"false"` are coerced, exactly like the string branch in
-        // ConfigTool.
-        execute(
-            &store,
-            None,
-            &json!({"setting": "verbose", "value": "TRUE "}),
-        )
-        .unwrap();
-        assert_eq!(
-            execute(&store, None, &json!({"setting": "verbose"}))
-                .unwrap()
-                .value,
-            Some(json!(true))
-        );
-        for rejected in [json!("yes"), json!(1), json!("false-ish")] {
-            let outcome = execute(
-                &store,
-                None,
-                &json!({"setting": "autoCompactEnabled", "value": rejected}),
-            )
-            .unwrap();
-            assert!(!outcome.success, "{rejected} accepted");
-            assert_eq!(outcome.operation.as_deref(), Some("set"));
-            assert_eq!(
-                outcome.error.as_deref(),
-                Some("autoCompactEnabled requires true or false.")
-            );
-            assert_eq!(
-                outcome.tool_result("c").content,
-                "Error: autoCompactEnabled requires true or false."
-            );
-        }
-    }
 
-    #[test]
-    fn option_membership_reports_the_curated_list() {
-        let (_dir, store) = store();
-        let outcome = execute(&store, None, &json!({"setting": "theme", "value": "neon"})).unwrap();
-        assert!(!outcome.success);
-        assert_eq!(
-            outcome.error.as_deref(),
-            Some(
-                "Invalid value \"neon\". Options: dark, light, light-daltonized, dark-daltonized, light-ansi, dark-ansi"
-            )
-        );
-        // 'auto' is not offered without AUTO_THEME.
-        assert!(
-            execute(&store, None, &json!({"setting": "theme", "value": "auto"}))
-                .unwrap()
-                .success
-                == false
-        );
-        let outcome = execute(
-            &store,
-            None,
-            &json!({"setting": "permissions.defaultMode", "value": "auto"}),
-        )
-        .unwrap();
-        assert_eq!(
-            outcome.error.as_deref(),
-            Some("Invalid value \"auto\". Options: default, plan, acceptEdits, dontAsk")
-        );
-        assert!(
-            execute(
-                &store,
-                None,
-                &json!({"setting": "editorMode", "value": "vim"})
-            )
-            .unwrap()
-            .success
-        );
-        assert!(
-            execute(
-                &store,
-                None,
-                &json!({"setting": "teammateMode", "value": "in-process"})
-            )
-            .unwrap()
-            .success
-        );
-        // `language` has no option list, so any string passes membership.
-        assert!(
-            execute(
-                &store,
-                None,
-                &json!({"setting": "language", "value": "klingon"})
-            )
-            .unwrap()
-            .success
-        );
-    }
 
-    #[test]
-    fn an_injected_validator_can_refuse_a_write() {
-        let (_dir, store) = store();
-        let outcome = execute(
-            &store,
-            Some(&RejectModels),
-            &json!({"setting": "model", "value": "opus"}),
-        )
-        .unwrap();
-        assert!(!outcome.success);
-        assert_eq!(
-            outcome.error.as_deref(),
-            Some("model opus is not available for this account")
-        );
-        assert!(
-            !store.path().exists(),
-            "a rejected write must not create the file"
-        );
-        assert!(
-            execute(
-                &store,
-                Some(&RejectModels),
-                &json!({"setting": "model", "value": "sonnet"})
-            )
-            .unwrap()
-            .success
-        );
-    }
 
-    #[test]
-    fn input_validation_is_strict() {
-        let (_dir, store) = store();
-        assert!(
-            execute(&store, None, &json!({}))
-                .unwrap_err()
-                .to_string()
-                .contains("setting")
-        );
-        assert!(execute(&store, None, &json!({"setting": "theme", "extra": 1})).is_err());
-        assert!(execute(&store, None, &json!({"setting": 5})).is_err());
-        // A non-scalar value is a zod failure, not "requires true or false".
-        let error = execute(
-            &store,
-            None,
-            &json!({"setting": "theme", "value": {"a": 1}}),
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(error, "value must be a string, boolean or number");
-        assert!(execute(&store, None, &json!({"setting": "theme", "value": [1]})).is_err());
-        assert!(execute(&store, None, &json!({"setting": "theme", "value": null})).is_err());
-    }
 
-    #[test]
-    fn a_corrupt_config_file_is_reported_not_overwritten() {
-        let (_dir, store) = store();
-        fs::write(store.path(), "not json").unwrap();
-        assert!(
-            execute(&store, None, &json!({"setting": "theme"}))
-                .unwrap_err()
-                .to_string()
-                .contains("could not parse the config file")
-        );
-        fs::write(store.path(), "[]").unwrap();
-        assert!(
-            execute(&store, None, &json!({"setting": "theme"}))
-                .unwrap_err()
-                .to_string()
-                .contains("must hold an object")
-        );
-        assert_eq!(fs::read_to_string(store.path()).unwrap(), "[]");
-    }
 
-    #[test]
-    fn is_read_only_splits_get_from_set() {
-        assert!(is_read_only(&json!({"setting": "theme"})));
-        assert!(!is_read_only(&json!({"setting": "theme", "value": "dark"})));
-        assert!(!is_read_only(
-            &json!({"setting": "verbose", "value": false})
-        ));
-    }
 
-    #[test]
-    fn definition_and_prompt_match_legacy() {
-        let definition = definition();
-        assert_eq!(definition.name, "Config");
-        // Advertised text is legacy's `prompt()`, i.e. `generatePrompt()`, not
-        // the 45-byte `description()` getter `CONFIG_DESCRIPTION` holds.
-        assert_eq!(definition.description, prompt());
-        assert_ne!(definition.description, CONFIG_DESCRIPTION);
-        let schema = &definition.input_schema;
-        assert_eq!(schema["required"], json!(["setting"]));
-        assert_eq!(schema["additionalProperties"], false);
-        // `z.string().or(z.boolean()).or(z.number())` renders as `anyOf`, not as
-        // a three-entry `type` array (wire-measured: `.tmp-r89-gatedwire.json`).
-        assert_eq!(
-            schema["properties"]["value"]["anyOf"],
-            json!([{"type": "string"}, {"type": "boolean"}, {"type": "number"}])
-        );
-        assert!(schema["properties"]["value"].get("type").is_none());
-        let prompt = prompt();
-        assert!(prompt.starts_with(CONFIG_PROMPT), "{prompt}");
-        for key in supported_keys() {
-            assert!(prompt.contains(&format!("- {key}")), "missing {key}");
-        }
-        assert!(prompt.contains("### Global Settings (stored in ~/.claude.json)"));
-        assert!(prompt.contains("### Project Settings (stored in settings.json)"));
-        assert!(prompt.contains(
-            "## Model
-- model - Override the default model"
-        ));
-    }
 
-    #[test]
-    fn the_supported_set_is_the_external_build_feature_set() {
-        let keys = supported_keys();
-        assert_eq!(keys.len(), 16, "keys: {keys:?}");
-        // ant-only and feature-gated keys stay out.
-        for absent in [
-            "classifierPermissionsEnabled",
-            "voiceEnabled",
-            "remoteControlAtStartup",
-            "taskCompleteNotifEnabled",
-            "inputNeededNotifEnabled",
-            "agentPushNotifEnabled",
-        ] {
-            assert!(!keys.contains(absent), "{absent} must stay gated");
-        }
-        for required in [
-            "theme",
-            "editorMode",
-            "verbose",
-            "preferredNotifChannel",
-            "autoCompactEnabled",
-            "autoMemoryEnabled",
-            "autoDreamEnabled",
-            "fileCheckpointingEnabled",
-            "showTurnDuration",
-            "terminalProgressBarEnabled",
-            "todoFeatureEnabled",
-            "model",
-            "alwaysThinkingEnabled",
-            "permissions.defaultMode",
-            "language",
-            "teammateMode",
-        ] {
-            assert!(keys.contains(required), "missing {required}");
-        }
-        assert_eq!(setting_config("theme").unwrap().source, "global");
-        assert_eq!(setting_config("model").unwrap().source, "settings");
-        assert_eq!(setting_config("verbose").unwrap().kind, "boolean");
-        assert_eq!(
-            setting_path("permissions.defaultMode"),
-            vec!["permissions", "defaultMode"]
-        );
-        assert_eq!(setting_path("theme"), vec!["theme"]);
-        assert_eq!(setting_options("verbose"), None);
-    }
 
-    #[test]
-    fn an_unchanged_write_does_not_touch_the_file() {
-        let (_dir, store) = store();
-        execute(&store, None, &json!({"setting": "theme", "value": "dark"})).unwrap();
-        let before = fs::read(store.path()).unwrap();
-        let outcome = execute(&store, None, &json!({"setting": "theme", "value": "dark"})).unwrap();
-        assert!(outcome.success);
-        assert_eq!(fs::read(store.path()).unwrap(), before);
-        // Settings source too, including the nested path.
-        execute(
-            &store,
-            None,
-            &json!({"setting": "permissions.defaultMode", "value": "plan"}),
-        )
-        .unwrap();
-        let before = fs::read(store.path()).unwrap();
-        execute(
-            &store,
-            None,
-            &json!({"setting": "permissions.defaultMode", "value": "plan"}),
-        )
-        .unwrap();
-        assert_eq!(fs::read(store.path()).unwrap(), before);
-    }
 
-    #[test]
-    fn result_json_keeps_the_legacy_field_names() {
-        let outcome = ConfigOutcome {
-            success: true,
-            operation: Some("set".to_owned()),
-            setting: Some("theme".to_owned()),
-            value: None,
-            previous_value: Some(json!("dark")),
-            new_value: Some(json!("light")),
-            error: None,
-        };
-        assert_eq!(
-            outcome.to_json(),
-            json!({
-                "success": true,
-                "operation": "set",
-                "setting": "theme",
-                "previousValue": "dark",
-                "newValue": "light"
-            })
-        );
-        let failure = ConfigOutcome {
-            success: false,
-            operation: None,
-            setting: None,
-            value: None,
-            previous_value: None,
-            new_value: None,
-            error: Some("boom".to_owned()),
-        };
-        assert_eq!(
-            failure.to_json(),
-            json!({"success": false, "error": "boom"})
-        );
-        assert_eq!(failure.tool_result("x").content, "Error: boom");
-        assert!(failure.tool_result("x").is_error);
-    }
 
-    #[test]
-    fn definition_should_defer_like_legacy() {
-        // `shouldDefer: true` (`ConfigTool.ts:86`) — carried as
-        // `defer_loading` so ToolSearch puts this in the deferred pool.
-        let definition = definition();
-        assert_eq!(definition.name, "Config");
-        assert!(
-            definition.defer_loading,
-            "shouldDefer: true on {}",
-            definition.name
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

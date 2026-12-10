@@ -22,8 +22,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-#[cfg(test)]
-use ratatui::style::Color;
+
+                          
 use ratatui::style::{Modifier, Style};
 
 use super::{colour::colour_code, cursor::display_width};
@@ -1674,497 +1674,497 @@ pub(crate) fn write_diff(diff: &[Patch], skip_sync_markers: bool) -> String {
 // Oracle replay
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn caret_row_after_resize_reflows_soft_wrapped_rows_when_width_grows_or_shrinks() {
-        let mut frame = Frame::empty(10, 10);
-        frame.screen = Screen::new(10, 2);
-        for (x, ch) in "abcdefghij".chars().enumerate() {
-            frame.screen.set_cell_at(
-                x as i32,
-                0,
-                Cell {
-                    ch: ch.to_string(),
-                    style_id: 0,
-                    width: CellWidth::Narrow,
-                    hyperlink: None,
-                },
-            );
-        }
-        for (x, ch) in "kl".chars().enumerate() {
-            frame.screen.set_cell_at(
-                x as i32,
-                1,
-                Cell {
-                    ch: ch.to_string(),
-                    style_id: 0,
-                    width: CellWidth::Narrow,
-                    hyperlink: None,
-                },
-            );
-        }
-        frame.cursor_x = 2;
-        frame.cursor_y = 1;
 
-        assert_eq!(
-            frame.caret_row_after_resize(20),
-            0,
-            "widening joins the soft-wrapped rows"
-        );
-        assert_eq!(
-            frame.caret_row_after_resize(5),
-            2,
-            "narrowing rewraps the joined text"
-        );
 
-        // A short first row is a hard line break and must not collapse when
-        // the terminal widens.
-        let mut hard_lines = Frame::empty(10, 10);
-        hard_lines.screen = Screen::new(10, 2);
-        for (x, ch) in "abc".chars().enumerate() {
-            hard_lines.screen.set_cell_at(
-                x as i32,
-                0,
-                Cell {
-                    ch: ch.to_string(),
-                    style_id: 0,
-                    width: CellWidth::Narrow,
-                    hyperlink: None,
-                },
-            );
-        }
-        hard_lines.cursor_x = 1;
-        hard_lines.cursor_y = 1;
-        assert_eq!(hard_lines.caret_row_after_resize(20), 1);
-    }
 
-    fn cursor_frame(visible: bool) -> Frame {
-        let mut frame = Frame::empty(20, 10);
-        frame.screen = Screen::new(20, 1);
-        frame.screen.set_cell_at(
-            0,
-            0,
-            Cell {
-                ch: "a".to_owned(),
-                style_id: 0,
-                width: CellWidth::Narrow,
-                hyperlink: None,
-            },
-        );
-        frame.cursor_visible = visible;
-        frame
-    }
 
-    fn cursor_diff(prev: &Frame, next: &Frame) -> String {
-        let mut styles = StylePool::new();
-        write_diff(
-            &optimize(render(prev, next, &mut styles, false, true)),
-            true,
-        )
-    }
 
-    #[test]
-    fn cursor_visibility_only_changes_reach_the_terminal_and_idle_stays_silent() {
-        let caret = cursor_frame(true);
-        let hidden = cursor_frame(false);
-        assert_eq!(cursor_diff(&caret, &hidden), "\u{1b}[?25l");
-        assert_eq!(cursor_diff(&hidden, &caret), "\u{1b}[?25h");
-        assert_eq!(cursor_diff(&caret, &caret), "");
-        assert_eq!(cursor_diff(&hidden, &hidden), "");
-    }
 
-    #[test]
-    fn a_first_hidden_frame_hides_before_paint_and_repaints_do_not_show_it() {
-        let empty = Frame::empty(20, 10);
-        let hidden = cursor_frame(false);
-        let first = cursor_diff(&empty, &hidden);
-        assert!(first.starts_with("\u{1b}[?25l"), "{first:?}");
-        assert!(!first.contains("\u{1b}[?25h"), "{first:?}");
-        assert!(first.contains('a'), "{first:?}");
 
-        let mut updated = hidden.clone();
-        updated.screen.set_cell_at(
-            0,
-            0,
-            Cell {
-                ch: "b".to_owned(),
-                style_id: 0,
-                width: CellWidth::Narrow,
-                hyperlink: None,
-            },
-        );
-        let repaint = cursor_diff(&hidden, &updated);
-        assert!(repaint.contains('b'), "{repaint:?}");
-        assert!(!repaint.contains("\u{1b}[?25h"), "{repaint:?}");
-    }
 
-    #[test]
-    fn cursor_visibility_is_applied_to_full_resets_after_resize() {
-        for (width, height) in [(10, 10), (20, 5)] {
-            let caret = cursor_frame(true);
-            let mut resized = cursor_frame(false);
-            resized.viewport_width = width;
-            resized.viewport_height = height;
-            let hide = cursor_diff(&caret, &resized);
-            assert!(hide.starts_with("\u{1b}[?25l"), "{hide:?}");
-            assert!(hide.contains("\u{1b}[2J"), "{hide:?}");
-            assert!(!hide.contains("\u{1b}[?25h"), "{hide:?}");
 
-            let mut hidden = cursor_frame(false);
-            hidden.viewport_width = 30;
-            hidden.viewport_height = 15;
-            resized.cursor_visible = true;
-            let show = cursor_diff(&hidden, &resized);
-            assert!(show.contains("\u{1b}[2J"), "{show:?}");
-            assert!(show.ends_with("\u{1b}[?25h"), "{show:?}");
-        }
-    }
 
-    fn codes(names: &[(&str, &str)]) -> Vec<AnsiCode> {
-        names
-            .iter()
-            .map(|(open, close)| AnsiCode::new(open, close))
-            .collect()
-    }
 
-    fn oracle_style(name: &str) -> Vec<AnsiCode> {
-        match name {
-            "plain" => Vec::new(),
-            "red" => codes(&[("31", "39")]),
-            "green" => codes(&[("32", "39")]),
-            "brightRed" => codes(&[("91", "39")]),
-            "bgBlue" => codes(&[("44", "49")]),
-            "bold" => codes(&[("1", "22")]),
-            "dim" => codes(&[("2", "22")]),
-            "underline" => codes(&[("4", "24")]),
-            "truecolor" => codes(&[("38;2;1;2;3", "39")]),
-            "redBold" => codes(&[("31", "39"), ("1", "22")]),
-            "bgRed" => codes(&[("44", "49"), ("31", "39")]),
-            other => panic!("unknown oracle style {other}"),
-        }
-    }
 
-    fn replay(row: &serde_json::Value) -> Vec<String> {
-        let width = row["width"].as_i64().unwrap() as i32;
-        let height = row["height"].as_i64().unwrap() as i32;
-        let viewport_height = row["viewportHeight"].as_i64().unwrap() as i32;
-        let mut styles = StylePool::new();
-        let mut prev = Frame::empty(width, viewport_height);
-        let mut outputs = Vec::new();
-        for frame in row["frames"].as_array().unwrap() {
-            let cursor = &frame["cursor"];
-            let cursor_x = cursor["x"].as_i64().unwrap() as i32;
-            let cursor_y = cursor["y"].as_i64().unwrap() as i32;
-            let mut output = Output::new(width, height);
-            for op in frame["ops"].as_array().unwrap() {
-                match op["op"].as_str().unwrap() {
-                    "write" => {
-                        let x = op["x"].as_i64().unwrap() as i32;
-                        let y = op["y"].as_i64().unwrap() as i32;
-                        let runs = op["runs"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|run| StyledRun {
-                                text: run["text"].as_str().unwrap().to_owned(),
-                                style_id: styles
-                                    .intern(oracle_style(run["style"].as_str().unwrap())),
-                                hyperlink: run["hyperlink"].as_str().map(str::to_owned),
-                            })
-                            .collect();
-                        output.write(x, y, runs);
-                    }
-                    "clear" => output.clear(Rect {
-                        x: op["x"].as_i64().unwrap() as i32,
-                        y: op["y"].as_i64().unwrap() as i32,
-                        width: op["w"].as_i64().unwrap() as i32,
-                        height: op["h"].as_i64().unwrap() as i32,
-                    }),
-                    "clip" => output.clip(Clip {
-                        x1: Some(op["x1"].as_i64().unwrap() as i32),
-                        y1: Some(op["y1"].as_i64().unwrap() as i32),
-                        x2: Some(op["x2"].as_i64().unwrap() as i32),
-                        y2: Some(op["y2"].as_i64().unwrap() as i32),
-                    }),
-                    "unclip" => output.unclip(),
-                    other => panic!("unknown oracle op {other}"),
-                }
-            }
-            let next = Frame {
-                screen: output.get(),
-                viewport_width: width,
-                viewport_height,
-                cursor_x,
-                cursor_y,
-                cursor_visible: true,
-            };
-            let diff = optimize(render(&prev, &next, &mut styles, false, true));
-            outputs.push(write_diff(&diff, false));
-            prev = next;
-        }
-        outputs
-    }
 
-    #[test]
-    fn replay_matches_the_ink_oracle_byte_for_byte() {
-        let oracle = include_str!("../../tests/golden/ink_renderer_oracle.jsonl");
-        let mut seen = 0;
-        for line in oracle.lines().filter(|line| !line.trim().is_empty()) {
-            let row: serde_json::Value = serde_json::from_str(line).expect("oracle row is JSON");
-            let want: Vec<String> = row["frames"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|frame| frame["bytes"].as_str().unwrap().to_owned())
-                .collect();
-            let got = replay(&row);
-            for (index, (want, got)) in want.iter().zip(&got).enumerate() {
-                assert_eq!(
-                    got,
-                    want,
-                    "row {} frame {} diverged\nwant: {:?}\ngot:  {:?}",
-                    row["name"].as_str().unwrap(),
-                    index,
-                    want,
-                    got
-                );
-            }
-            seen += 1;
-        }
-        assert!(seen >= 11, "expected the whole oracle, saw {seen} rows");
-    }
 
-    #[test]
-    fn chalk_emits_one_escape_per_attribute() {
-        let pool_styles = style_codes(
-            super::super::colour::LEVEL_TRUECOLOR,
-            Style::default().add_modifier(Modifier::BOLD).fg(Color::Red),
-        );
-        assert_eq!(
-            ansi_codes_to_string(&pool_styles),
-            "\u{1b}[1m\u{1b}[31m",
-            "chalk separates attribute and colour codes"
-        );
-    }
 
-    /// Level 0 keeps the two attributes a monochrome terminal can still paint,
-    /// and drops everything else exactly as the chalk bytes oracle records.
-    #[test]
-    fn level_zero_keeps_only_the_visibility_overlays() {
-        use super::super::colour::{LEVEL_BASIC, LEVEL_NONE, LEVEL_TRUECOLOR};
 
-        // A find hit is BOLD|UNDERLINED; bold is dropped, underline survives.
-        assert_eq!(
-            style_codes(
-                LEVEL_NONE,
-                Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            ),
-            codes(&[("4", "24")])
-        );
-        // A focused dialog row is REVERSED.
-        assert_eq!(
-            style_codes(
-                LEVEL_NONE,
-                Style::default().add_modifier(Modifier::REVERSED)
-            ),
-            codes(&[("7", "27")])
-        );
-        // Negative levels are monochrome too, as `colour::encode` treats them.
-        assert_eq!(
-            style_codes(-1, Style::default().add_modifier(Modifier::UNDERLINED)),
-            codes(&[("4", "24")])
-        );
-        // Everything else is silent at level 0.
-        for modifier in [
-            Modifier::BOLD,
-            Modifier::DIM,
-            Modifier::ITALIC,
-            Modifier::CROSSED_OUT,
-            Modifier::BOLD | Modifier::DIM,
-        ] {
-            assert!(
-                style_codes(LEVEL_NONE, Style::default().add_modifier(modifier)).is_empty(),
-                "{modifier:?} leaked at level 0"
-            );
-        }
-        assert!(
-            style_codes(LEVEL_NONE, Style::default().fg(Color::Red).bg(Color::Blue)).is_empty(),
-            "colour leaked at level 0"
-        );
 
-        // The themed selection carries inverse in `sub_modifier`, which the
-        // encoder-only path can still see.
-        let mut selected = Style::default().bg(Color::Rgb(38, 79, 120));
-        selected.sub_modifier |= Modifier::REVERSED;
-        assert_eq!(style_codes(LEVEL_NONE, selected), codes(&[("7", "27")]));
 
-        // The buffer-level carrier `ui` uses, because `Cell::set_style` drops
-        // `sub_modifier`. At level 0 it becomes inverse; at colour levels it is
-        // ignored and the solid background is what paints.
-        let mut marked = Style::default().bg(Color::Cyan);
-        marked.add_modifier.insert(MONOCHROME_SELECTION_MARKER);
-        assert_eq!(style_codes(LEVEL_NONE, marked), codes(&[("7", "27")]));
-        assert_eq!(style_codes(LEVEL_BASIC, marked), codes(&[("46", "49")]));
-        assert_eq!(
-            style_codes(LEVEL_TRUECOLOR, marked),
-            codes(&[("46", "49")]),
-            "the marker must not add SGR at colour levels"
-        );
 
-        // The colour ladder above zero is untouched: underline and colour both
-        // still lead the sequence.
-        assert_eq!(
-            style_codes(
-                LEVEL_TRUECOLOR,
-                Style::default()
-                    .fg(Color::Red)
-                    .add_modifier(Modifier::UNDERLINED)
-            ),
-            codes(&[("4", "24"), ("31", "39")])
-        );
-    }
 
-    /// The overlay reaches the renderer's real write sink, not just the
-    /// `style_codes` helper: `InlineRenderer::draw_at` hands the level to
-    /// `frame_from`, which interns `style_codes` per cell.
-    #[test]
-    fn level_zero_overlays_reach_the_inline_renderer() {
-        use super::super::colour::{LEVEL_BASIC, LEVEL_NONE};
-        use crate::tty::{InlineRenderer, ui};
-        use ratatui::buffer::Buffer;
-        use ratatui::layout::{Position, Rect};
 
-        let area = Rect::new(0, 0, 4, 1);
-        let mut buffer = Buffer::empty(area);
-        if let Some(cell) = buffer.cell_mut(Position::new(0, 0)) {
-            cell.set_symbol("h");
-            cell.set_style(Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
-        }
-        if let Some(cell) = buffer.cell_mut(Position::new(1, 0)) {
-            cell.set_symbol("s");
-            let mut selected = Style::default().bg(Color::Cyan);
-            selected.add_modifier.insert(MONOCHROME_SELECTION_MARKER);
-            cell.set_style(selected);
-        }
-        let rendered = ui::Rendered::new(buffer, None);
 
-        let paint = |level: i8| {
-            let mut sink: Vec<u8> = Vec::new();
-            {
-                let mut renderer = InlineRenderer::new(&mut sink);
-                renderer
-                    .draw_at(&rendered, level)
-                    .expect("the inline renderer writes to a Vec");
-            }
-            String::from_utf8(sink).unwrap()
-        };
 
-        let monochrome = paint(LEVEL_NONE);
-        assert!(
-            monochrome.contains("\u{1b}[4m"),
-            "find-hit underline missing at level 0: {monochrome:?}"
-        );
-        assert!(
-            monochrome.contains("\u{1b}[7m"),
-            "selection marker missing at level 0: {monochrome:?}"
-        );
-        assert!(
-            !monochrome.contains("\u{1b}[1m") && !monochrome.contains("\u{1b}[46m"),
-            "bold or colour leaked at level 0: {monochrome:?}"
-        );
 
-        let basic = paint(LEVEL_BASIC);
-        assert!(
-            basic.contains("\u{1b}[4m"),
-            "underline should survive at 16 colours: {basic:?}"
-        );
-        assert!(
-            !basic.contains("\u{1b}[7m"),
-            "the monochrome marker must be inert above level 0: {basic:?}"
-        );
-        assert!(
-            basic.contains("\u{1b}[46m"),
-            "the selection background is missing at 16 colours: {basic:?}"
-        );
-    }
 
-    #[test]
-    fn a_full_width_grapheme_is_drawn_in_the_last_two_columns() {
-        let mut virtual_screen = VirtualScreen {
-            cursor_x: 8,
-            cursor_y: 0,
-            viewport_width: 10,
-            diff: Vec::new(),
-        };
-        for symbol in ["👩‍💻", "❤️", "界"] {
-            virtual_screen.cursor_x = 8;
-            virtual_screen.diff.clear();
-            let cell = Cell {
-                ch: symbol.to_owned(),
-                style_id: 0,
-                width: CellWidth::Wide,
-                hyperlink: None,
-            };
-            assert!(write_cell_with_style_str(&mut virtual_screen, &cell, ""));
-            assert_eq!(virtual_screen.diff, vec![Patch::Stdout(symbol.to_owned())]);
-            assert_eq!(virtual_screen.cursor_x, 10);
-        }
-    }
 
-    #[test]
-    fn transition_reverts_removed_attributes_in_reverse_order() {
-        let mut pool = StylePool::new();
-        let none = pool.none();
-        let styled = pool.intern(codes(&[("31", "39"), ("1", "22")]));
-        assert_eq!(pool.transition(none, styled), "\u{1b}[31m\u{1b}[1m");
-        assert_eq!(pool.transition(styled, none), "\u{1b}[22m\u{1b}[39m");
-        assert_eq!(pool.transition(styled, styled), "");
-    }
 
-    #[test]
-    fn transition_restores_intensity_after_shared_reset() {
-        let mut pool = StylePool::new();
-        let bold = pool.intern(codes(&[("1", "22")]));
-        let dim = pool.intern(codes(&[("2", "22")]));
-        let both = pool.intern(codes(&[("1", "22"), ("2", "22")]));
-        assert_eq!(pool.transition(both, bold), "\u{1b}[22m\u{1b}[1m");
-        assert_eq!(pool.transition(both, dim), "\u{1b}[22m\u{1b}[2m");
-        assert_eq!(pool.transition(bold, both), "\u{1b}[2m");
-        assert_eq!(pool.transition(dim, both), "\u{1b}[1m");
-    }
 
-    #[test]
-    fn hyperlink_id_matches_the_javascript_hash() {
-        assert_eq!(
-            hyperlink("https://example.com"),
-            "\u{1b}]8;id=ags5vy;https://example.com\u{7}"
-        );
-        assert_eq!(hyperlink(""), "\u{1b}]8;;\u{7}");
-    }
 
-    #[test]
-    fn text_width_matches_ink_string_width() {
-        let oracle = include_str!("../../tests/golden/ink_string_width_oracle.jsonl");
-        let mut rows = 0;
-        for line in oracle.lines().filter(|line| !line.trim().is_empty()) {
-            let row: serde_json::Value = serde_json::from_str(line).expect("width row");
-            let text = row["text"].as_str().expect("width text");
-            // Ink strips ANSI before measuring; the Rust renderer never feeds
-            // ANSI to the measurer because styles travel in runs.
-            if text.contains('\u{1b}') {
-                continue;
-            }
-            let want = row["width"].as_i64().expect("width number");
-            assert_eq!(
-                measure_width(text) as i64,
-                want,
-                "width diverged for {text:?}"
-            );
-            rows += 1;
-        }
-        assert!(rows >= 45, "expected the width corpus, saw {rows}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

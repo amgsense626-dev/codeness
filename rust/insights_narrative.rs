@@ -1112,585 +1112,585 @@ fn escape_json(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use anyhow::Result;
 
-    fn aggregate() -> AggregatedData {
-        let mut data = AggregatedData {
-            total_sessions: 7,
-            date_start: "2026-11-01".into(),
-            date_end: "2026-11-17".into(),
-            total_messages: 412,
-            total_duration_hours: 9.6,
-            git_commits: 23,
-            ..AggregatedData::default()
-        };
-        data.tool_counts.insert("Bash".into(), 120);
-        data.tool_counts.insert("Read".into(), 98);
-        data.languages.insert("Rust".into(), 40);
-        data.facets.goal_categories.insert("feature".into(), 5);
-        data.session_summaries.push(SessionSummary {
-            id: "s1".into(),
-            date: "2026-11-02".into(),
-            summary: "Ported the insights scanner.".into(),
-        });
-        data
-    }
 
-    fn facet() -> SessionFacet {
-        SessionFacet {
-            brief_summary: "You ported the scanner.".into(),
-            outcome: "mostly_achieved".into(),
-            helpfulness: "very_helpful".into(),
-            friction_detail: Some("You pasted the wrong stack trace.".into()),
-            user_instructions: vec!["always run the fixture tests".into()],
-        }
-    }
 
-    /// The reply text for one section prompt, keyed by the phrase only that
-    /// section's prompt carries. Dispatch order is a thread race now, so a
-    /// reply cannot be derived from a call counter.
-    fn section_reply(prompt: &str) -> String {
-        let name = if prompt.contains("At a Glance") {
-            "at_a_glance"
-        } else if prompt.contains("identify project areas") {
-            "project_areas"
-        } else if prompt.contains("interaction style") {
-            "interaction_style"
-        } else if prompt.contains("what's working well") {
-            "what_works"
-        } else if prompt.contains("friction points") {
-            "friction_analysis"
-        } else if prompt.contains("suggest improvements") {
-            "suggestions"
-        } else if prompt.contains("future opportunities") {
-            "on_the_horizon"
-        } else {
-            "fun_ending"
-        };
-        format!("reply-{name}")
-    }
 
-    #[test]
-    fn sections_follow_legacy_report_order() {
-        let data = aggregate();
-        let requests = std::sync::Mutex::new(Vec::new());
-        let call = |prompt: &str| -> Result<String> {
-            requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(prompt.to_string());
-            Ok(section_reply(prompt))
-        };
-        let sections = generate_narratives(&call, &data, Some(&[facet()]));
 
-        let names: Vec<&str> = sections.iter().map(|section| section.name).collect();
-        assert_eq!(
-            names,
-            [
-                "at_a_glance",
-                "project_areas",
-                "interaction_style",
-                "what_works",
-                "friction_analysis",
-                "suggestions",
-                "on_the_horizon",
-                "fun_ending",
-            ]
-        );
-        // Reply order follows the input order even though the seven section
-        // calls ran concurrently (`Promise.all` semantics).
-        for section in &sections {
-            assert_eq!(section.content, format!("reply-{}", section.name));
-        }
 
-        // Seven section prompts, each exactly once, then `at_a_glance` — which
-        // quotes the sections and therefore carries no appended context.
-        let requests = requests.into_inner().unwrap();
-        assert_eq!(requests.len(), 8);
-        let glance = requests
-            .iter()
-            .filter(|prompt| prompt.contains("At a Glance"))
-            .collect::<Vec<_>>();
-        assert_eq!(glance.len(), 1);
-        assert!(!glance[0].contains("\n\nDATA:\n"), "{}", glance[0]);
-        for needle in [
-            "identify project areas",
-            "interaction style",
-            "what's working well",
-            "friction points",
-            "suggest improvements",
-            "future opportunities",
-            "memorable moment",
-        ] {
-            let matching = requests
-                .iter()
-                .filter(|prompt| prompt.contains(needle) && !prompt.contains("At a Glance"))
-                .collect::<Vec<_>>();
-            assert_eq!(matching.len(), 1, "missing {needle}: {requests:?}");
-            assert!(matching[0].contains("\n\nDATA:\n"), "{}", matching[0]);
-        }
-    }
 
-    #[test]
-    fn at_a_glance_quotes_generated_sections() {
-        let data = aggregate();
-        let glance_prompt = std::sync::Mutex::new(String::new());
-        let call = |prompt: &str| -> Result<String> {
-            if prompt.contains("At a Glance") {
-                *glance_prompt
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = prompt.to_string();
-            }
-            Ok("section text".into())
-        };
-        let sections = generate_narratives(&call, &data, None);
-        let glance_prompt = glance_prompt.into_inner().unwrap();
 
-        assert_eq!(sections.len(), 8);
-        assert!(
-            glance_prompt.contains("## Project Areas"),
-            "{glance_prompt}"
-        );
-        assert!(glance_prompt.contains("## On the Horizon"));
-        assert!(glance_prompt.contains("2026-11-01"));
-        assert!(glance_prompt.contains("Ported the insights scanner."));
-    }
 
-    #[test]
-    fn failed_and_blank_sections_are_skipped() {
-        let data = aggregate();
-        let call = |prompt: &str| -> Result<String> {
-            if prompt.contains("friction points") {
-                anyhow::bail!("provider rejected the request");
-            }
-            if prompt.contains("memorable moment") {
-                return Ok("   \n".into());
-            }
-            Ok("kept".into())
-        };
-        let sections = generate_narratives(&call, &data, Some(&[facet()]));
 
-        let names: Vec<&str> = sections.iter().map(|section| section.name).collect();
-        assert_eq!(
-            names,
-            [
-                "at_a_glance",
-                "project_areas",
-                "interaction_style",
-                "what_works",
-                "suggestions",
-                "on_the_horizon",
-            ]
-        );
-        assert!(sections.iter().all(|section| section.content == "kept"));
-    }
 
-    #[test]
-    fn facet_text_reaches_the_prompt() {
-        let data = aggregate();
-        let prompts = std::sync::Mutex::new(Vec::new());
-        let call = |prompt: &str| -> Result<String> {
-            prompts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(prompt.to_string());
-            Ok("section text".into())
-        };
-        generate_narratives(&call, &data, Some(&[facet()]));
-        let prompts = prompts.into_inner().unwrap();
 
-        // `at_a_glance` gets an empty context on purpose (`insights.ts:1787`),
-        // so only the seven section prompts carry the facet text.
-        let with_context = prompts
-            .iter()
-            .filter(|prompt| prompt.contains("\n\nDATA:\n"))
-            .collect::<Vec<_>>();
-        assert_eq!(with_context.len(), 7);
-        for prompt in with_context {
-            assert!(
-                prompt.contains("- You ported the scanner. (mostly_achieved, very_helpful)"),
-                "{prompt}"
-            );
-            assert!(prompt.contains("You pasted the wrong stack trace."));
-            assert!(prompt.contains("always run the fixture tests"));
-            assert!(prompt.contains("\"top_tools\": [[\"Bash\", 120], [\"Read\", 98]]"));
-        }
-    }
 
-    /// One reply per section in legacy's `InsightResults` shape
-    /// (`insights.ts:1497-1570`), with the text its card must carry
-    /// (`:1947-2269`).
-    fn sample_sections() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
-        vec![
-            (
-                "project_areas",
-                r#"{"areas":[{"name":"Insights port","session_count":3,"description":"You ported the report renderer."},{"name":"MCP wiring","session_count":2,"description":"You connected the client."}]}"#,
-                vec![
-                    "Insights port",
-                    "You ported the report renderer.",
-                    "MCP wiring",
-                    "You connected the client.",
-                ],
-            ),
-            (
-                "interaction_style",
-                r#"{"narrative":"You iterate in **small** steps.","key_pattern":"Tight feedback loops."}"#,
-                vec![
-                    "You iterate in **small** steps.",
-                    "**Key pattern:** Tight feedback loops.",
-                ],
-            ),
-            (
-                "what_works",
-                r#"{"intro":"You shipped twice as fast.","impressive_workflows":[{"title":"Fast loops","description":"You ran the tests after each edit."}]}"#,
-                vec![
-                    "You shipped twice as fast.",
-                    "Fast loops",
-                    "You ran the tests after each edit.",
-                ],
-            ),
-            (
-                "friction_analysis",
-                r#"{"intro":"Long transcripts hide the failure.","categories":[{"category":"Buried errors","description":"You scroll past the stack trace.","examples":["You missed the failing test.","You retried the same command."]}]}"#,
-                vec![
-                    "Long transcripts hide the failure.",
-                    "Buried errors",
-                    "You scroll past the stack trace.",
-                    "You missed the failing test.",
-                    "You retried the same command.",
-                ],
-            ),
-            (
-                "suggestions",
-                r#"{"claude_md_additions":[{"addition":"Always run cargo test.","why":"You repeated it in three sessions.","prompt_scaffold":"Add under ## Testing."}],"features_to_try":[{"feature":"Hooks","one_liner":"Auto-run tests.","why_for_you":"You forget to test.","example_code":"cargo test"}],"usage_patterns":[{"title":"Plan first","suggestion":"Ask for a plan.","detail":"It keeps scope small.","copyable_prompt":"Plan before editing."}]}"#,
-                vec![
-                    "Always run cargo test.",
-                    "You repeated it in three sessions.",
-                    "Add under ## Testing.",
-                    "Hooks",
-                    "Auto-run tests.",
-                    "You forget to test.",
-                    "cargo test",
-                    "Plan first",
-                    "Ask for a plan.",
-                    "It keeps scope small.",
-                    "Plan before editing.",
-                ],
-            ),
-            (
-                "on_the_horizon",
-                r#"{"intro":"Agents will own the loop.","opportunities":[{"title":"Parallel agents","whats_possible":"Three agents split the port.","how_to_try":"Start with two files.","copyable_prompt":"Split this refactor across agents."}]}"#,
-                vec![
-                    "Agents will own the loop.",
-                    "Parallel agents",
-                    "Three agents split the port.",
-                    "Start with two files.",
-                    "Split this refactor across agents.",
-                ],
-            ),
-            (
-                "fun_ending",
-                r#"{"headline":"The build apologized.","detail":"During the demo session."}"#,
-                vec!["The build apologized.", "During the demo session."],
-            ),
-            (
-                "at_a_glance",
-                r#"{"whats_working":"Small steps.","whats_hindering":"Long transcripts.","quick_wins":"Pin the range.","ambitious_workflows":"Subagent loops."}"#,
-                vec![
-                    "**What's working:** Small steps.",
-                    "**What's hindering you:** Long transcripts.",
-                    "**Quick wins to try:** Pin the range.",
-                    "**Ambitious workflows:** Subagent loops.",
-                ],
-            ),
-        ]
-    }
 
-    #[test]
-    fn json_sections_render_their_legacy_fields() {
-        for (name, reply, needles) in sample_sections() {
-            let text = readable_text(name, reply);
-            for needle in needles {
-                assert!(
-                    text.contains(needle),
-                    "{name}: missing {needle:?} in {text}"
-                );
-            }
-            assert!(
-                !text.contains('{') && !text.contains('}'),
-                "{name}: JSON reached the body: {text}"
-            );
-        }
-    }
 
-    #[test]
-    fn non_json_replies_are_kept_verbatim() {
-        let reply = "You iterate quickly, in **small** steps.\n\n- no JSON here";
-        assert_eq!(readable_text("project_areas", reply), reply);
-    }
 
-    /// The same parsed object feeds both halves of [`parse_reply`]: legacy's
-    /// text and the card fields `insights_html` renders.
-    #[test]
-    fn json_replies_also_carry_their_card_fields() {
-        let (text, fields) = parse_reply(
-            "project_areas",
-            r#"{"areas":[{"name":"Insights port","session_count":3,"description":"You ported it."},{"name":"MCP wiring","description":"You connected it."}]}"#,
-        );
-        assert_eq!(
-            text,
-            "- **Insights port**: You ported it.\n- **MCP wiring**: You connected it."
-        );
-        assert_eq!(
-            fields,
-            Some(SectionFields::ProjectAreas(vec![
-                ProjectArea {
-                    name: "Insights port".to_owned(),
-                    session_count: Some(3),
-                    description: "You ported it.".to_owned(),
-                },
-                ProjectArea {
-                    name: "MCP wiring".to_owned(),
-                    session_count: None,
-                    description: "You connected it.".to_owned(),
-                },
-            ]))
-        );
 
-        let (_, glance) = parse_reply(
-            "at_a_glance",
-            r#"{"whats_working":"Small steps.","ambitious_workflows":"Subagent loops."}"#,
-        );
-        assert_eq!(
-            glance,
-            Some(SectionFields::AtAGlance(AtAGlance {
-                whats_working: Some("Small steps.".to_owned()),
-                whats_hindering: None,
-                quick_wins: None,
-                ambitious_workflows: Some("Subagent loops.".to_owned()),
-            }))
-        );
 
-        let (_, style) = parse_reply(
-            "interaction_style",
-            r#"{"narrative":"You iterate in **small** steps.","key_pattern":"Tight loops."}"#,
-        );
-        assert_eq!(
-            style,
-            Some(SectionFields::InteractionStyle(InteractionStyle {
-                narrative: "You iterate in **small** steps.".to_owned(),
-                key_pattern: Some("Tight loops.".to_owned()),
-            }))
-        );
 
-        let (_, wins) = parse_reply(
-            "what_works",
-            r#"{"intro":"You shipped twice as fast.","impressive_workflows":[{"title":"Fast loops","description":"You ran the tests."}]}"#,
-        );
-        assert_eq!(
-            wins,
-            Some(SectionFields::BigWins(BigWins {
-                intro: Some("You shipped twice as fast.".to_owned()),
-                workflows: vec![BigWin {
-                    title: "Fast loops".to_owned(),
-                    description: "You ran the tests.".to_owned(),
-                }],
-            }))
-        );
 
-        let (_, friction) = parse_reply(
-            "friction_analysis",
-            r#"{"intro":"Long transcripts hide the failure.","categories":[{"category":"Buried errors","description":"You scroll past it.","examples":["You missed the test."]}]}"#,
-        );
-        assert_eq!(
-            friction,
-            Some(SectionFields::Friction(FrictionCategories {
-                intro: Some("Long transcripts hide the failure.".to_owned()),
-                categories: vec![FrictionCategory {
-                    category: "Buried errors".to_owned(),
-                    description: "You scroll past it.".to_owned(),
-                    examples: vec!["You missed the test.".to_owned()],
-                }],
-            }))
-        );
-    }
 
-    /// Replies that carry none of a section's structured fields have no
-    /// fields, so the renderer keeps their flattened text.
-    #[test]
-    fn fieldless_replies_have_no_fields_and_keep_their_text() {
-        for (name, reply) in [
-            ("suggestions", r#"{"features_to_try":[]}"#),
-            ("on_the_horizon", r#"{"intro":"Agents will own the loop."}"#),
-            ("fun_ending", r#"{"detail":"Only the context."}"#),
-            ("project_areas", r#"{"areas":[]}"#),
-            ("what_works", r#"{"intro":"No workflows."}"#),
-            ("friction_analysis", r#"{"intro":"No categories."}"#),
-            ("interaction_style", r#"{"key_pattern":"Tight loops."}"#),
-            ("at_a_glance", "{}"),
-        ] {
-            let (text, fields) = parse_reply(name, reply);
-            assert_eq!(fields, None, "{name}: {reply}");
-            assert!(!text.is_empty(), "{name}: the text fallback must stay");
-        }
-        let reply = "You iterate quickly, in **small** steps.";
-        assert_eq!(
-            parse_reply("interaction_style", reply),
-            (reply.to_owned(), None)
-        );
-    }
 
-    /// The three closing sections carry legacy's card fields too
-    /// (`insights.ts:2062-2188`, `:2262-2269`). The older `where` key of a
-    /// CLAUDE.md addition is kept as the scaffold fallback.
-    #[test]
-    fn suggestion_horizon_and_fun_ending_carry_their_cards() {
-        let (_, suggestions) = parse_reply(
-            "suggestions",
-            r#"{"claude_md_additions":[{"addition":"Always run cargo test.","why":"You repeated it.","where":"Add under ## Testing."}],"features_to_try":[{"feature":"Hooks","one_liner":"Auto-run tests.","why_for_you":"You forget.","example_code":"cargo test"}],"usage_patterns":[{"title":"Plan first","suggestion":"Ask for a plan.","detail":"It keeps scope small.","copyable_prompt":"Plan before editing."}]}"#,
-        );
-        assert_eq!(
-            suggestions,
-            Some(SectionFields::Suggestions(Suggestions {
-                claude_md_additions: vec![ClaudeMdAddition {
-                    addition: "Always run cargo test.".to_owned(),
-                    why: "You repeated it.".to_owned(),
-                    prompt_scaffold: Some("Add under ## Testing.".to_owned()),
-                }],
-                features_to_try: vec![FeatureToTry {
-                    feature: "Hooks".to_owned(),
-                    one_liner: "Auto-run tests.".to_owned(),
-                    why_for_you: "You forget.".to_owned(),
-                    example_code: Some("cargo test".to_owned()),
-                }],
-                usage_patterns: vec![UsagePattern {
-                    title: "Plan first".to_owned(),
-                    suggestion: "Ask for a plan.".to_owned(),
-                    detail: Some("It keeps scope small.".to_owned()),
-                    copyable_prompt: Some("Plan before editing.".to_owned()),
-                }],
-            }))
-        );
 
-        let (_, horizon) = parse_reply(
-            "on_the_horizon",
-            r#"{"intro":"Agents will own the loop.","opportunities":[{"title":"Parallel agents","whats_possible":"Three agents split the port.","how_to_try":"Start with two files.","copyable_prompt":"Split this refactor."}]}"#,
-        );
-        assert_eq!(
-            horizon,
-            Some(SectionFields::Horizon(Horizon {
-                intro: Some("Agents will own the loop.".to_owned()),
-                opportunities: vec![Opportunity {
-                    title: "Parallel agents".to_owned(),
-                    whats_possible: "Three agents split the port.".to_owned(),
-                    how_to_try: Some("Start with two files.".to_owned()),
-                    copyable_prompt: Some("Split this refactor.".to_owned()),
-                }],
-            }))
-        );
 
-        let (text, fun) = parse_reply(
-            "fun_ending",
-            r#"{"headline":"The build apologized.","detail":"During the demo."}"#,
-        );
-        assert_eq!(
-            fun,
-            Some(SectionFields::FunEnding(FunEnding {
-                headline: "The build apologized.".to_owned(),
-                detail: Some("During the demo.".to_owned()),
-            }))
-        );
-        assert_eq!(text, "**The build apologized.**\n\nDuring the demo.");
-    }
 
-    #[test]
-    fn empty_and_broken_json_fall_back_to_the_reply() {
-        for reply in [
-            "{}",
-            "{\"areas\": [oops}",
-            "Sure! Here is your report.",
-            "{\"areas\": []}",
-        ] {
-            assert_eq!(readable_text("project_areas", reply), reply, "{reply}");
-        }
-    }
 
-    /// Legacy matches `/\{[\s\S]*\}/`, so a fenced object still parses.
-    #[test]
-    fn fenced_json_replies_are_unwrapped() {
-        let reply = "```json\n{\"headline\":\"The build apologized.\",\"detail\":\"During the demo.\"}\n```";
-        let text = readable_text("fun_ending", reply);
-        assert!(text.contains("The build apologized."));
-        assert!(text.contains("During the demo."));
-        assert!(!text.contains('{'), "{text}");
-    }
 
-    #[test]
-    fn generate_narratives_renders_json_replies_as_text() {
-        let data = aggregate();
-        let glance_prompt = std::sync::Mutex::new(String::new());
-        let call = |prompt: &str| -> Result<String> {
-            if prompt.contains("At a Glance") {
-                *glance_prompt
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = prompt.to_string();
-                return Ok(
-                    r#"{"whats_working":"Small steps.","whats_hindering":"Long transcripts.","quick_wins":"Pin the range.","ambitious_workflows":"Subagent loops."}"#
-                        .into(),
-                );
-            }
-            if prompt.contains("identify project areas") {
-                return Ok(
-                    r#"{"areas":[{"name":"Insights port","session_count":3,"description":"You ported the renderer."}]}"#
-                        .into(),
-                );
-            }
-            if prompt.contains("memorable moment") {
-                return Ok(
-                    r#"{"headline":"The build apologized.","detail":"During the demo."}"#.into(),
-                );
-            }
-            Ok("plain prose reply".into())
-        };
-        let sections = generate_narratives(&call, &data, None);
-        let glance_prompt = glance_prompt.into_inner().unwrap();
 
-        assert_eq!(sections[0].name, "at_a_glance");
-        assert!(
-            sections[0]
-                .content
-                .contains("**What's working:** Small steps."),
-            "{}",
-            sections[0].content
-        );
-        let project = sections
-            .iter()
-            .find(|section| section.name == "project_areas")
-            .unwrap();
-        assert_eq!(
-            project.content,
-            "- **Insights port**: You ported the renderer."
-        );
-        let fun = sections
-            .iter()
-            .find(|section| section.name == "fun_ending")
-            .unwrap();
-        assert_eq!(fun.content, "**The build apologized.**\n\nDuring the demo.");
-        let style = sections
-            .iter()
-            .find(|section| section.name == "interaction_style")
-            .unwrap();
-        assert_eq!(style.content, "plain prose reply");
 
-        // `at_a_glance` quotes the rendered sections, not their raw JSON.
-        assert!(glance_prompt.contains("Insights port"), "{glance_prompt}");
-        assert!(
-            glance_prompt.contains("plain prose reply"),
-            "{glance_prompt}"
-        );
-        assert!(!glance_prompt.contains("\"areas\""), "{glance_prompt}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

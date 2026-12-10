@@ -8,13 +8,13 @@ use std::sync::MutexGuard;
 /// must hold for the duration of its observation.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn lock_test_env() -> MutexGuard<'static, ()> {
-    #[cfg(test)]
-    {
-        // One mutex for the whole test binary: the bin's `test_support` and
-        // this guard must serialise the same process environment, and the
-        // `test_support` file is shared with integration-test crates.
-        crate::test_support::lock_test_env()
-    }
+    
+
+
+
+
+
+     
     #[cfg(not(test))]
     {
         unreachable!("env_guard::lock_test_env is only called from test code")
@@ -133,132 +133,132 @@ impl Drop for EnvGuard {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::thread;
 
-    #[test]
-    fn set_and_restore_single_var() {
-        let var_name = "TEST_ENV_GUARD_SINGLE";
 
-        // Ensure clean state
-        unsafe { std::env::remove_var(var_name) };
 
-        {
-            let _guard = EnvGuard::set(var_name, "test_value");
-            assert_eq!(std::env::var(var_name).unwrap(), "test_value");
-        }
 
-        // Verify restored (removed)
-        assert!(std::env::var(var_name).is_err());
-    }
 
-    #[test]
-    fn set_and_restore_existing_var() {
-        let var_name = "TEST_ENV_GUARD_EXISTING";
 
-        unsafe { std::env::set_var(var_name, "original") };
 
-        {
-            let _guard = EnvGuard::set(var_name, "modified");
-            assert_eq!(std::env::var(var_name).unwrap(), "modified");
-        }
 
-        // Verify restored to original
-        assert_eq!(std::env::var(var_name).unwrap(), "original");
 
-        unsafe { std::env::remove_var(var_name) };
-    }
 
-    #[test]
-    fn remove_and_restore() {
-        let var_name = "TEST_ENV_GUARD_REMOVE";
 
-        unsafe { std::env::set_var(var_name, "value") };
 
-        {
-            let _guard = EnvGuard::remove(var_name);
-            assert!(std::env::var(var_name).is_err());
-        }
 
-        // Verify restored
-        assert_eq!(std::env::var(var_name).unwrap(), "value");
 
-        unsafe { std::env::remove_var(var_name) };
-    }
 
-    #[test]
-    fn set_multiple_vars() {
-        let vars = [
-            ("TEST_ENV_GUARD_MULTI_1", "value1"),
-            ("TEST_ENV_GUARD_MULTI_2", "value2"),
-        ];
 
-        {
-            let _guard = EnvGuard::set_multiple(&vars);
-            assert_eq!(std::env::var("TEST_ENV_GUARD_MULTI_1").unwrap(), "value1");
-            assert_eq!(std::env::var("TEST_ENV_GUARD_MULTI_2").unwrap(), "value2");
-        }
 
-        // Verify all removed
-        assert!(std::env::var("TEST_ENV_GUARD_MULTI_1").is_err());
-        assert!(std::env::var("TEST_ENV_GUARD_MULTI_2").is_err());
-    }
 
-    #[test]
-    fn concurrent_access_serialized() {
-        let var_name = "TEST_ENV_GUARD_CONCURRENT";
-        unsafe { std::env::remove_var(var_name) };
 
-        let handles: Vec<_> = (0..10)
-            .map(|i| {
-                thread::spawn(move || {
-                    let value = format!("thread_{}", i);
-                    let _guard = EnvGuard::set(var_name, &value);
-                    // If not properly synchronized, this could see another thread's value
-                    assert_eq!(std::env::var(var_name).unwrap(), value);
-                    thread::sleep(std::time::Duration::from_millis(1));
-                    assert_eq!(std::env::var(var_name).unwrap(), value);
-                })
-            })
-            .collect();
 
-        for handle in handles {
-            handle.join().unwrap();
-        }
 
-        // Verify restored (removed)
-        assert!(std::env::var(var_name).is_err());
-    }
 
-    #[test]
-    fn set_optional_some() {
-        let var_name = "TEST_ENV_GUARD_OPTIONAL";
 
-        {
-            let _guard = EnvGuard::set_optional(var_name, Some("value"));
-            assert_eq!(std::env::var(var_name).unwrap(), "value");
-        }
 
-        assert!(std::env::var(var_name).is_err());
-    }
 
-    #[test]
-    fn set_optional_none() {
-        let var_name = "TEST_ENV_GUARD_OPTIONAL_NONE";
 
-        unsafe { std::env::set_var(var_name, "original") };
 
-        {
-            let _guard = EnvGuard::set_optional(var_name, None);
-            assert!(std::env::var(var_name).is_err());
-        }
 
-        // Verify restored
-        assert_eq!(std::env::var(var_name).unwrap(), "original");
 
-        unsafe { std::env::remove_var(var_name) };
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

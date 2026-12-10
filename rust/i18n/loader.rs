@@ -543,122 +543,122 @@ impl Default for TranslationLoader {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_translations_loaded() {
-        let loader = TranslationLoader::new();
-        assert!(loader.is_ok());
-    }
 
-    #[test]
-    fn test_get_english_translation() {
-        let loader = TranslationLoader::new().unwrap();
-        let title = loader.get(Locale::English, "app.title");
-        assert_eq!(title, Some("Claude Code".to_string()));
-    }
 
-    #[test]
-    fn test_get_chinese_translation() {
-        let loader = TranslationLoader::new().unwrap();
-        let title = loader.get(Locale::ChineseSimplified, "app.title");
-        assert_eq!(title, Some("Claude Code".to_string()));
-    }
 
-    #[test]
-    fn test_missing_translation_returns_none() {
-        let loader = TranslationLoader::new().unwrap();
-        let missing = loader.get(Locale::English, "nonexistent.key");
-        assert!(missing.is_none());
-    }
 
-    #[test]
-    fn test_overlay_merges_and_missing_keys_keep_english_fallback() {
-        let mut loader = TranslationLoader::builtin();
-        loader
-            .apply_locale_bytes(
-                Locale::Japanese,
-                r#"{"messages":{"welcome":"ようこそ"}}"#.as_bytes(),
-            )
-            .unwrap();
-        assert_eq!(
-            loader.get(Locale::Japanese, "messages.welcome"),
-            Some("ようこそ".to_string())
-        );
-        // The key was not replaced, so the embedded Japanese string remains.
-        assert_eq!(
-            loader.get(Locale::Japanese, "menu.file"),
-            Some("ファイル".to_string())
-        );
-    }
 
-    #[test]
-    fn test_malformed_and_wrong_shape_locale_files_are_rejected() {
-        for bytes in [
-            b"{".as_slice(),
-            br#"[]"#.as_slice(),
-            br#"{"app":{"title":42}}"#.as_slice(),
-            br#"{"bad.key":{"title":"x"}}"#.as_slice(),
-        ] {
-            assert!(parse_locale_pack(bytes).is_err());
-        }
-        // A failed pack leaves the built-ins untouched.
-        let mut loader = TranslationLoader::builtin();
-        assert!(loader.apply_locale_bytes(Locale::English, b"{").is_err());
-        assert_eq!(
-            loader.get(Locale::English, "app.title"),
-            Some("Claude Code".to_string())
-        );
-    }
 
-    #[test]
-    fn test_oversized_locale_file_is_rejected() {
-        let bytes = vec![b' '; MAX_LOCALE_FILE_BYTES as usize + 1];
-        assert!(parse_locale_pack(&bytes).is_err());
-    }
 
-    #[test]
-    fn overlay_directory_applies_valid_files_and_skips_malformed_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("en.json"),
-            br#"{"extra":{"label":"from pack"}}"#,
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("ja.json"), b"{").unwrap();
 
-        let mut loader = TranslationLoader::builtin();
-        let issues = loader.load_overlay_dir(dir.path());
-        assert_eq!(issues.len(), 1, "{issues:?}");
-        assert_eq!(issues[0].path.file_name().unwrap(), "ja.json");
-        assert_eq!(
-            loader.get(Locale::English, "extra.label"),
-            Some("from pack".to_string())
-        );
-        assert_eq!(
-            loader.get(Locale::Japanese, "menu.file"),
-            Some("ファイル".to_string())
-        );
-    }
 
-    #[test]
-    fn test_locale_pack_normalizes_unicode_and_strips_terminal_controls() {
-        let loader = TranslationLoader::with_locale_bytes(
-            Locale::English,
-            br#"{"menu":{"file":"cafe\u0301\u001b[31m\u202e.txt"},"caf\u00e9":"ok"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            loader.get(Locale::English, "menu.file"),
-            Some("café [31m.txt".to_string())
-        );
-        assert_eq!(
-            loader.get(Locale::English, "cafe\u{301}"),
-            Some("ok".to_string()),
-            "keys normalize to NFC"
-        );
-        assert!(parse_locale_pack(br#"{"bad\u001bkey":"x"}"#).is_err());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

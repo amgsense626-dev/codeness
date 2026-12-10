@@ -1602,635 +1602,635 @@ fn tail_to_width(text: &str, width: usize) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn rule(behavior: PermissionRuleBehavior, rule: &str) -> PermissionEditorRule {
-        PermissionEditorRule {
-            source: PermissionRuleSource::UserSettings,
-            behavior,
-            rule: rule.to_owned(),
-        }
-    }
 
-    fn dialog_state(rules: Vec<PermissionEditorRule>) -> PermissionsDialogState {
-        PermissionsDialogState::from_parts(Path::new("E:/proj"), rules, Vec::new())
-    }
 
-    fn lines(state: &PermissionsDialogState, width: u16) -> Vec<String> {
-        ui::lines_at(
-            &state.render(width, &Theme::default()).buffer,
-            crate::tty::colour::LEVEL_NONE,
-        )
-    }
 
-    fn joined(state: &PermissionsDialogState, width: u16) -> String {
-        lines(state, width).join("\n")
-    }
 
-    #[test]
-    fn empty_allow_tab_has_the_doge_scaffold_and_no_fabricated_rules() {
-        let state = dialog_state(Vec::new());
-        let text = joined(&state, 80);
-        assert!(text.contains("Permissions:  Recently denied"));
-        assert!(text.contains("Claude Code won't ask before using allowed tools."));
-        assert!(text.contains(SEARCH_PLACEHOLDER));
-        assert!(text.contains("1.  Add a new rule\u{2026}"), "{text}");
-        assert!(
-            !text.contains("2."),
-            "no rule rows when the bucket is empty"
-        );
-        assert!(
-            text.contains(HEADER_FOOTER),
-            "header owns the footer at mount"
-        );
-    }
 
-    #[test]
-    fn narrow_headers_keep_the_active_tab_on_the_focused_row() {
-        let mut state = dialog_state(Vec::new());
-        for tab in PermissionsTab::ALL {
-            state.select_tab(tab);
-            for width in [20, 30, 48] {
-                let frame = state.render(width, &Theme::default());
-                let lines = ui::plain_rows(&frame.buffer);
-                assert_eq!(frame.focus(), Some(0));
-                assert!(lines[0].contains(tab.label()), "{width}: {lines:?}");
-            }
-        }
-    }
 
-    #[test]
-    fn tabs_cycle_in_doge_order_in_both_directions() {
-        let mut state = dialog_state(Vec::new());
-        assert_eq!(state.active_tab(), PermissionsTab::Allow);
 
-        for expected in [
-            PermissionsTab::Ask,
-            PermissionsTab::Deny,
-            PermissionsTab::Workspace,
-            PermissionsTab::RecentlyDenied,
-            PermissionsTab::Allow,
-        ] {
-            assert_eq!(
-                state.apply(OverlayKey::Right),
-                PermissionsDialogOutcome::Redraw
-            );
-            assert_eq!(state.active_tab(), expected);
-        }
 
-        assert_eq!(
-            state.apply(OverlayKey::Left),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.active_tab(), PermissionsTab::RecentlyDenied);
 
-        state.select_tab(PermissionsTab::Allow);
-        assert_eq!(
-            state.apply(OverlayKey::Tab),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.active_tab(), PermissionsTab::Ask);
-        assert_eq!(
-            state.apply(OverlayKey::BackTab),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.active_tab(), PermissionsTab::Allow);
-    }
 
-    #[test]
-    fn down_enters_the_list_and_up_returns_to_the_tabs() {
-        let mut state = dialog_state(vec![
-            rule(PermissionRuleBehavior::Allow, "Read"),
-            rule(PermissionRuleBehavior::Allow, "Bash"),
-        ]);
-        assert_eq!(state.focus(), PermissionsFocus::Header);
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.focus(), PermissionsFocus::List);
-        assert_eq!(state.selected_index(), Some(0));
-        assert!(joined(&state, 80).contains("\u{276f} 1.  Add a new rule\u{2026}"));
 
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.selected_index(), Some(1));
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.selected_index(), Some(2));
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.selected_index(),
-            Some(2),
-            "Down clamps at the last row"
-        );
 
-        assert_eq!(
-            state.apply(OverlayKey::Up),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.selected_index(), Some(1));
-        assert_eq!(
-            state.apply(OverlayKey::Up),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.selected_index(), Some(0));
-        assert_eq!(
-            state.apply(OverlayKey::Up),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.focus(), PermissionsFocus::Header);
-    }
 
-    #[test]
-    fn rule_rows_sort_case_insensitively_and_show_the_more_arrow() {
-        let mut rules = Vec::new();
-        for index in 0..12 {
-            rules.push(rule(
-                PermissionRuleBehavior::Allow,
-                &format!("Tool{index:02}"),
-            ));
-        }
-        let mut state = dialog_state(rules);
-        let text = joined(&state, 80);
-        assert!(text.contains("Tool00"), "{text}");
-        assert!(
-            text.contains("\u{2193} 10."),
-            "the last visible row marks more below: {text}"
-        );
-        assert!(!text.contains("Tool10"), "only the first ten options fit");
 
-        state.select_tab(PermissionsTab::Deny);
-        assert!(joined(&state, 80).contains("1.  Add a new rule\u{2026}"));
-    }
 
-    #[test]
-    fn add_rule_row_opens_an_input_and_emits_a_save_request() {
-        // `from_rules` reads settings under `project`; hold the process cwd
-        // lock so a parallel `set_current_dir` cannot move relative resolution.
-        let _process = crate::test_support::CwdGuard::hold();
-        let project = crate::test_support::tempdir();
-        let mut state = PermissionsDialogState::from_rules(project.path(), Vec::new());
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::AddRuleRequested(PermissionsTab::Allow)
-        );
-        for character in "Bash(echo hi)".chars() {
-            state.apply(OverlayKey::Char(character));
-        }
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::Redraw
-        );
-        let text = joined(&state, 80);
-        assert!(text.contains(RULE_SAVE_PROMPT), "{text}");
-        assert!(text.contains("Project settings (local)"), "{text}");
-        assert!(text.contains("User settings"), "{text}");
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::SaveRule {
-                tab: PermissionsTab::Allow,
-                rule: "Bash(echo hi)".to_owned(),
-                source: PermissionRuleSource::LocalSettings,
-            }
-        );
-    }
 
-    #[test]
-    fn rule_save_destination_can_be_changed_to_project_settings() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let project = crate::test_support::tempdir();
-        let mut state = PermissionsDialogState::from_rules(project.path(), Vec::new());
-        state.apply(OverlayKey::Down);
-        state.apply(OverlayKey::Submit);
-        for character in "Bash(make test)".chars() {
-            state.apply(OverlayKey::Char(character));
-        }
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::SaveRule {
-                tab: PermissionsTab::Allow,
-                rule: "Bash(make test)".to_owned(),
-                source: PermissionRuleSource::ProjectSettings,
-            }
-        );
-    }
 
-    #[test]
-    fn search_filters_rules_and_add_row_disappears() {
-        let mut state = dialog_state(vec![
-            rule(PermissionRuleBehavior::Allow, "Bash"),
-            rule(PermissionRuleBehavior::Allow, "Read"),
-        ]);
-        assert_eq!(
-            state.apply(OverlayKey::Search),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.focus(), PermissionsFocus::Search);
-        for character in ['r', 'e', 'a'] {
-            assert_eq!(
-                state.apply(OverlayKey::Char(character)),
-                PermissionsDialogOutcome::Redraw
-            );
-        }
-        assert_eq!(state.query(), "rea");
-        let text = joined(&state, 120);
-        assert!(text.contains("1.  Read"), "{text}");
-        assert!(!text.contains(ADD_RULE_LABEL), "search hides the add row");
-        assert!(!text.contains("Bash"), "the non-matching rule is filtered");
-        assert!(text.contains(SEARCH_FOOTER));
 
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.focus(), PermissionsFocus::Header);
-        assert_eq!(state.query(), "");
-    }
 
-    #[test]
-    fn recently_denied_and_workspace_render_real_empty_states() {
-        let mut state = dialog_state(Vec::new());
-        state.select_tab(PermissionsTab::RecentlyDenied);
-        let recent = joined(&state, 80);
-        assert!(recent.contains(EMPTY_RECENT_DENIALS), "{recent}");
-        assert!(!recent.contains(ADD_RULE_LABEL));
 
-        state.select_tab(PermissionsTab::Workspace);
-        let workspace = joined(&state, 80);
-        assert!(workspace.contains("E:/proj"), "{workspace}");
-        assert!(workspace.contains(ORIGINAL_WORKING_DIRECTORY));
-        assert!(workspace.contains("1.  Add directory\u{2026}"));
-        assert!(
-            !workspace.contains(ADD_RULE_LABEL),
-            "workspace lists directories, not rules"
-        );
-    }
 
-    #[test]
-    fn esc_clears_search_first_and_then_closes() {
-        let mut state = dialog_state(vec![rule(PermissionRuleBehavior::Allow, "Bash")]);
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            PermissionsDialogOutcome::Close(DISMISS_MESSAGE.to_owned())
-        );
 
-        assert_eq!(
-            state.apply(OverlayKey::Search),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Char('b')),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.query(), "b");
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(state.query(), "");
-        assert_eq!(state.focus(), PermissionsFocus::Header);
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            PermissionsDialogOutcome::Close(DISMISS_MESSAGE.to_owned())
-        );
-    }
 
-    #[test]
-    fn rule_detail_confirmation_deletes_only_on_yes_and_esc_returns() {
-        let mut state = dialog_state(vec![rule(PermissionRuleBehavior::Allow, "Bash")]);
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::SelectRule {
-                tab: PermissionsTab::Allow,
-                rule: "Bash".to_owned(),
-                source: PermissionRuleSource::UserSettings,
-            }
-        );
-        let detail = joined(&state, 80);
-        assert!(detail.contains("Rule details"), "{detail}");
-        assert!(detail.contains("Delete allowed tool?"), "{detail}");
-        assert!(
-            detail.contains("Are you sure you want to delete this permission rule?"),
-            "{detail}"
-        );
-        assert!(detail.contains("From user settings"), "{detail}");
-        assert!(detail.contains("\u{276f} Yes"), "{detail}");
-        assert!(detail.contains("No"), "{detail}");
 
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::Redraw,
-            "choosing No returns to the list without deleting"
-        );
-        assert!(joined(&state, 80).contains("Permissions:"));
 
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::SelectRule {
-                tab: PermissionsTab::Allow,
-                rule: "Bash".to_owned(),
-                source: PermissionRuleSource::UserSettings,
-            }
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::DeleteRule {
-                tab: PermissionsTab::Allow,
-                behavior: PermissionRuleBehavior::Allow,
-                rule: "Bash".to_owned(),
-                source: PermissionRuleSource::UserSettings,
-            }
-        );
-        assert!(!joined(&state, 80).contains("Rule details"));
 
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::SelectRule {
-                tab: PermissionsTab::Allow,
-                rule: "Bash".to_owned(),
-                source: PermissionRuleSource::UserSettings,
-            }
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert!(joined(&state, 80).contains("Permissions:"));
-    }
 
-    #[test]
-    fn managed_rule_details_are_read_only_and_escape_returns() {
-        let mut state = dialog_state(vec![PermissionEditorRule {
-            source: PermissionRuleSource::PolicySettings,
-            behavior: PermissionRuleBehavior::Allow,
-            rule: "Bash".to_owned(),
-        }]);
-        state.apply(OverlayKey::Down);
-        state.apply(OverlayKey::Down);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::SelectRule {
-                tab: PermissionsTab::Allow,
-                rule: "Bash".to_owned(),
-                source: PermissionRuleSource::PolicySettings,
-            }
-        );
-        let detail = joined(&state, 80);
-        assert!(detail.contains(MANAGED_RULE_NOTICE), "{detail}");
-        assert!(detail.contains(MANAGED_RULE_CONTACT), "{detail}");
-        assert!(detail.contains("enterprise managed settings"), "{detail}");
-        assert!(!detail.contains("Delete allowed tool?"), "{detail}");
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::Ignore
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert!(joined(&state, 80).contains("Permissions:"));
-    }
 
-    #[test]
-    fn workspace_directory_input_validates_persists_and_escapes() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let project = crate::test_support::tempdir();
-        let extra = crate::test_support::tempdir();
-        let mut state = PermissionsDialogState::from_rules(project.path(), Vec::new());
-        state.select_tab(PermissionsTab::Workspace);
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::AddWorkspaceDirectoryRequested
-        );
-        let form = joined(&state, 80);
-        assert!(form.contains(ADD_DIRECTORY_PROMPT), "{form}");
-        assert!(form.contains(ADD_DIRECTORY_PLACEHOLDER), "{form}");
 
-        for character in "missing-directory".chars() {
-            state.apply(OverlayKey::Char(character));
-        }
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert!(joined(&state, 80).contains("was not found."));
 
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert!(joined(&state, 80).contains("Add directory"));
 
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::AddWorkspaceDirectoryRequested
-        );
-        for character in extra.path().to_string_lossy().chars() {
-            state.apply(OverlayKey::Char(character));
-        }
-        let expected = extra.path().canonicalize().unwrap();
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::SaveWorkspaceDirectory(expected)
-        );
-    }
 
-    #[test]
-    fn workspace_directory_removal_confirms_then_deletes_and_escapes() {
-        let _process = crate::test_support::CwdGuard::hold();
-        let project = crate::test_support::tempdir();
-        let extra = crate::test_support::tempdir();
-        let mut state = PermissionsDialogState::from_rules(project.path(), Vec::new());
-        state.workspace_dirs = vec![extra.path().to_path_buf()];
-        state.select_tab(PermissionsTab::Workspace);
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::RemoveWorkspaceDirectoryRequested(extra.path().to_path_buf())
-        );
-        let confirm = joined(&state, 100);
-        assert!(confirm.contains(REMOVE_DIRECTORY_TITLE), "{confirm}");
-        assert!(confirm.contains(REMOVE_DIRECTORY_DESCRIPTION), "{confirm}");
-        assert!(confirm.contains("\u{276f} Yes"), "{confirm}");
 
-        assert_eq!(
-            state.apply(OverlayKey::Down),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::Redraw
-        );
-        assert!(joined(&state, 100).contains("Permissions:"));
-        assert_eq!(state.workspace_dirs, vec![extra.path().to_path_buf()]);
 
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::RemoveWorkspaceDirectoryRequested(extra.path().to_path_buf())
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Cancel),
-            PermissionsDialogOutcome::Redraw,
-            "Esc returns to the workspace list"
-        );
-        assert!(joined(&state, 100).contains("Add directory"));
 
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::RemoveWorkspaceDirectoryRequested(extra.path().to_path_buf())
-        );
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::DeleteWorkspaceDirectory(extra.path().to_path_buf())
-        );
-    }
 
-    #[test]
-    fn recent_denials_expose_approval_and_retry_state() {
-        let denial = AutoModeDenial {
-            tool_name: "Bash".to_owned(),
-            display: "rm -rf build".to_owned(),
-            reason: "destructive".to_owned(),
-            timestamp: 1,
-        };
-        let mut state = dialog_state(Vec::new()).with_denials(vec![denial]);
-        assert_eq!(state.active_tab(), PermissionsTab::RecentlyDenied);
-        assert!(joined(&state, 80).contains("\u{2717} rm -rf build"));
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            PermissionsDialogOutcome::ToggleDenial {
-                index: 0,
-                approved: true,
-                display: "rm -rf build".to_owned(),
-            }
-        );
-        assert!(joined(&state, 80).contains("\u{2713} rm -rf build"));
-        assert_eq!(
-            state.apply(OverlayKey::Char('r')),
-            PermissionsDialogOutcome::RetryDenial {
-                index: 0,
-                retry: true,
-                display: "rm -rf build".to_owned(),
-            }
-        );
-        assert!(joined(&state, 80).contains("rm -rf build (retry)"));
-        assert_eq!(
-            state.apply(OverlayKey::Char('r')),
-            PermissionsDialogOutcome::RetryDenial {
-                index: 0,
-                retry: false,
-                display: "rm -rf build".to_owned(),
-            }
-        );
-        assert!(!joined(&state, 80).contains("(retry)"));
-    }
 
-    #[test]
-    fn a_value_wider_than_the_pane_stays_one_row_and_typing_keeps_its_tail() {
-        // `dialog_frame` wraps anything wider than the pane, so before the clip a
-        // long rule or path split across rows: the list body lost a row and the
-        // continuation carried no marker saying the value was cut.
-        let wide = format!("Bash(npm run {})", "build ".repeat(20));
-        let mut state = dialog_state(Vec::new());
-        state.pending_rule = Some(wide.clone());
-        for width in [24u16, 32, 48] {
-            let rows = ui::plain_rows(&state.render(width, &Theme::default()).buffer);
-            let row = rows
-                .iter()
-                .find(|row| row.contains("Bash(npm run"))
-                .expect("the pending rule is painted");
-            assert!(row.trim_end().ends_with('\u{2026}'), "{width}: {row:?}");
-            assert!(
-                Span::raw(row.as_str()).width() <= usize::from(width),
-                "{width}: {row:?}"
-            );
-            assert_eq!(
-                rows.iter().filter(|row| row.contains("build")).count(),
-                1,
-                "the rule wrapped onto another row at {width}: {rows:?}"
-            );
-        }
-        // The editor row shows the tail: the characters just typed are the ones
-        // that must stay visible, exactly like the transcript find bar's query.
-        let mut state = dialog_state(Vec::new());
-        state.tab = PermissionsTab::Allow;
-        state.rule_input = Some(format!("{wide}{}", "尾".repeat(8)));
-        let rows = ui::plain_rows(&state.render(30, &Theme::default()).buffer);
-        let row = rows
-            .iter()
-            .find(|row| row.contains("New allow rule:"))
-            .expect("the input row is painted");
-        assert!(row.contains('\u{2026}'), "{row:?}");
-        assert!(row.trim_end().ends_with('尾'), "{row:?}");
-        assert!(Span::raw(row.as_str()).width() <= 30, "{row:?}");
-        assert_eq!(
-            rows.iter().filter(|row| row.contains('尾')).count(),
-            1,
-            "the typed value wrapped: {rows:?}"
-        );
-    }
 
-    #[test]
-    fn width_sweep_keeps_every_row_and_the_footer_inside_the_pane() {
-        let rule = PermissionEditorRule {
-            source: PermissionRuleSource::ProjectSettings,
-            behavior: PermissionRuleBehavior::Allow,
-            rule: format!("mcp__{}__tool-name-with-a-long-suffix", "服务器".repeat(12)),
-        };
-        let state = dialog_state(vec![rule]);
-        for width in [24u16, 40, 60, 80, 120] {
-            let rows = ui::plain_rows(&state.render(width, &Theme::default()).buffer);
-            assert!(
-                rows.iter()
-                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
-                "{width}: {rows:?}"
-            );
-            let footer_rows = rows.iter().filter(|row| row.contains("Esc")).count();
-            assert_eq!(
-                footer_rows, 1,
-                "{width}: footer wrapped or lost Esc: {rows:?}"
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

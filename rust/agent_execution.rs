@@ -867,411 +867,411 @@ impl Default for AgentExecutor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_resource_limits_presets() {
-        let default = ResourceLimits::default();
-        assert!(default.max_turns.is_some());
-        assert!(default.max_duration.is_some());
 
-        let unlimited = ResourceLimits::unlimited();
-        assert!(unlimited.max_turns.is_none());
-        assert!(unlimited.max_duration.is_none());
 
-        let strict = ResourceLimits::strict();
-        assert!(strict.max_turns.is_some());
-        assert!(strict.max_turns.unwrap() < default.max_turns.unwrap());
-    }
 
-    /// The production default must not cap a request below the model's own
-    /// context window.
-    ///
-    /// A fixed 400k input cap killed a healthy child on a 1M-window deployment:
-    /// an OpenAI-compatible wire reports the whole prompt as `input_tokens`, so
-    /// the first turn past 400k became "Maximum input tokens exceeded" instead
-    /// of a normal turn. The model window (plus auto-compaction) is the real
-    /// bound; callers that want a per-request cap still set one explicitly.
-    #[test]
-    fn the_default_limits_do_not_cap_a_large_context_request() {
-        assert_eq!(ResourceLimits::default().max_input_tokens, None);
-        // An explicit cap is still enforced, so the limit itself is untouched.
-        assert_eq!(ResourceLimits::strict().max_input_tokens, Some(100_000));
 
-        let mut context = AgentExecutionContext::new(
-            "agent-big".to_string(),
-            "general-purpose".to_string(),
-            "session-big".to_string(),
-            ResourceLimits::default(),
-        );
-        context.record_turn(800_000, 1_000);
-        let check = context.check_limits().unwrap();
-        assert!(
-            !check
-                .critical_violations
-                .iter()
-                .any(|violation| matches!(violation, ResourceLimitExceeded::MaxInputTokens { .. })),
-            "an 800k-token turn must not be a critical violation: {:?}",
-            check.critical_violations
-        );
-    }
 
-    #[test]
-    fn validate_rejects_a_zero_turn_cap_before_the_first_turn() {
-        let limits = ResourceLimits {
-            max_turns: Some(0),
-            ..ResourceLimits::default()
-        };
-        let error = limits.validate().unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("maximum agent turns must be greater than zero"),
-            "{error}"
-        );
-        // `None` remains the unbounded arm.
-        assert!(
-            ResourceLimits {
-                max_turns: None,
-                ..limits
-            }
-            .validate()
-            .is_ok()
-        );
-    }
 
-    #[test]
-    fn test_resource_usage() {
-        let usage = ResourceUsage {
-            input_tokens: 100,
-            output_tokens: 50,
-            ..Default::default()
-        };
 
-        assert_eq!(usage.total_tokens(), 150);
-    }
 
-    #[test]
-    fn test_limit_exceeded_messages() {
-        let exceeded = ResourceLimitExceeded::MaxTurns {
-            limit: 10,
-            used: 15,
-        };
-        let msg = exceeded.message();
-        assert!(msg.contains("15"));
-        assert!(msg.contains("10"));
-    }
 
-    /// A warning is emitted before the limit is crossed, so it must not use the
-    /// "exceeded" wording the hard stop uses. Both strings still name the limit
-    /// and its counts.
-    #[test]
-    fn warning_message_never_claims_the_limit_was_exceeded() {
-        let warning = ResourceLimitExceeded::MaxToolCalls {
-            limit: 100,
-            used: 81,
-        };
-        let message = warning.warning_message();
-        assert!(message.contains("Approaching"), "{message}");
-        assert!(!message.contains("exceeded"), "{message}");
-        assert!(message.contains("81"), "{message}");
-        assert!(message.contains("100"), "{message}");
 
-        for warning in [
-            ResourceLimitExceeded::MaxTurns { limit: 10, used: 9 },
-            ResourceLimitExceeded::MaxInputTokens {
-                limit: 1000,
-                used: 900,
-            },
-            ResourceLimitExceeded::MaxOutputTokens {
-                limit: 1000,
-                used: 900,
-            },
-            ResourceLimitExceeded::MaxDuration {
-                limit: Duration::from_secs(10),
-                used: Duration::from_secs(9),
-            },
-            ResourceLimitExceeded::MaxMemory {
-                limit: 100,
-                used: 90,
-            },
-        ] {
-            let message = warning.warning_message();
-            assert!(message.starts_with("Approaching"), "{message}");
-            assert!(!message.contains("exceeded"), "{message}");
-        }
-    }
 
-    #[test]
-    fn test_execution_context_creation() {
-        let ctx = AgentExecutionContext::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            ResourceLimits::default(),
-        );
 
-        assert_eq!(ctx.agent_id, "agent1");
-        assert!(!ctx.is_cancelled());
-        assert!(!ctx.is_deadline_exceeded());
-    }
 
-    #[test]
-    fn test_cancellation() {
-        let ctx = AgentExecutionContext::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            ResourceLimits::default(),
-        );
 
-        assert!(!ctx.is_cancelled());
-        ctx.request_cancel();
-        assert!(ctx.is_cancelled());
-    }
 
-    #[test]
-    fn test_timeout() {
-        let mut ctx = AgentExecutionContext::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            ResourceLimits::default(),
-        );
 
-        ctx.set_timeout(Duration::from_secs(5));
-        assert!(ctx.deadline.is_some());
-        assert!(!ctx.is_deadline_exceeded());
-    }
 
-    #[test]
-    fn test_limit_check() {
-        let mut ctx = AgentExecutionContext::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            ResourceLimits {
-                max_turns: Some(10),
-                ..ResourceLimits::default()
-            },
-        );
 
-        ctx.usage.turns = 5;
-        let check = ctx.check_limits().unwrap();
-        assert!(check.is_ok());
 
-        ctx.usage.turns = 15;
-        let check = ctx.check_limits().unwrap();
-        assert!(!check.is_ok());
-        assert!(!check.critical_violations.is_empty());
-    }
 
-    #[test]
-    fn test_executor() {
-        let mut executor = AgentExecutor::new();
 
-        let ctx = executor
-            .start(
-                "agent1".to_string(),
-                "general-purpose".to_string(),
-                "session1".to_string(),
-                ResourceLimits::default(),
-            )
-            .unwrap();
 
-        assert_eq!(executor.active_count(), 1);
-        assert_eq!(executor.active_contexts(), vec!["agent1"]);
 
-        executor.cancel("agent1").unwrap();
-        assert!(ctx.lock().unwrap().is_cancelled());
 
-        executor.remove("agent1");
-        assert_eq!(executor.active_count(), 0);
-    }
 
-    /// Comparing an explicit output bound against the run's cumulative output
-    /// killed a healthy multi-turn subagent
-    /// once its total crossed 16k ("Maximum output tokens exceeded"). The bound
-    /// is per response — the same axis as the provider's own `max_tokens` — so
-    /// seventeen 1k-output turns must not trip it, while one oversized response
-    /// must.
-    #[test]
-    fn token_limits_bound_a_single_response_not_the_run_total() {
-        let mut ctx = AgentExecutionContext::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            ResourceLimits {
-                max_output_tokens: Some(16_000),
-                max_turns: None,
-                max_duration: None,
-                max_memory_mb: None,
-                ..ResourceLimits::default()
-            },
-        );
 
-        for _ in 0..17 {
-            ctx.record_turn(10_000, 1_000);
-            ctx.begin_turn()
-                .expect("a per-response token bound must not end the run");
-            let check = ctx.check_limits().unwrap();
-            assert!(
-                check.critical_violations.is_empty(),
-                "cumulative spend {}in/{}out must not violate the per-response bound",
-                ctx.usage.input_tokens,
-                ctx.usage.output_tokens
-            );
-        }
-        assert!(
-            ctx.usage.output_tokens > 16_000,
-            "the totals really accumulated past the per-response bound"
-        );
 
-        // One oversized response IS the violation, and it stays typed.
-        ctx.record_turn(0, 20_000);
-        let error = ctx.begin_turn().unwrap_err();
-        let limit = limit_exceeded(&error).expect("a limit stop must stay typed");
-        assert_eq!(
-            limit.limit(),
-            &ResourceLimitExceeded::MaxOutputTokens {
-                limit: 16_000,
-                used: 20_000
-            }
-        );
-        // The Display text names the limit and shows used/allowed counts.
-        assert_eq!(
-            error.to_string(),
-            "Agent resource limit exceeded: output tokens (used 20000 of 16000 allowed)"
-        );
 
-        // Same rule for the prompt side. The default carries NO input cap —
-        // the model's context window is the real bound, and a fixed 400k cap
-        // sits below a 1M deployment's window — so the per-response rule is
-        // exercised through an explicit bound here.
-        let mut ctx = AgentExecutionContext::new(
-            "agent2".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            ResourceLimits {
-                max_turns: None,
-                max_duration: None,
-                max_memory_mb: None,
-                ..ResourceLimits::default()
-            },
-        );
-        assert_eq!(ctx.limits.max_input_tokens, None);
-        for _ in 0..5 {
-            ctx.record_turn(30_000, 10);
-        }
-        assert!(ctx.usage.input_tokens > 100_000);
-        assert!(ctx.check_limits().unwrap().critical_violations.is_empty());
-        ctx.record_turn(400_001, 10);
-        assert!(
-            ctx.check_limits().unwrap().critical_violations.is_empty(),
-            "the default must not cap the prompt below the model window"
-        );
-        ctx.limits.max_input_tokens = Some(400_000);
-        assert!(
-            ctx.check_limits()
-                .unwrap()
-                .critical_violations
-                .iter()
-                .any(|violation| matches!(violation, ResourceLimitExceeded::MaxInputTokens { .. })),
-            "an explicit input cap still bounds one response"
-        );
-    }
 
-    #[test]
-    fn default_output_limit_accepts_the_model_reply_and_explicit_limits_still_apply() {
-        let mut context = AgentExecutionContext::new(
-            "large-output".into(),
-            "general-purpose".into(),
-            "session".into(),
-            ResourceLimits {
-                max_memory_mb: None,
-                ..ResourceLimits::default()
-            },
-        );
-        context.record_turn(30, 64_000);
-        assert!(
-            context
-                .check_limits()
-                .unwrap()
-                .critical_violations
-                .is_empty()
-        );
 
-        context.limits.max_output_tokens = Some(16_000);
-        context.record_turn(30, 20_000);
-        let error = context.begin_tool_call().unwrap_err();
-        assert_eq!(
-            limit_exceeded(&error).unwrap().limit(),
-            &ResourceLimitExceeded::MaxOutputTokens {
-                limit: 16_000,
-                used: 20_000,
-            }
-        );
-        context.record_turn(30, 16_000);
-        assert!(context.begin_tool_call().is_ok());
-        assert_eq!(ResourceLimits::strict().max_output_tokens, Some(4_000));
-    }
 
-    /// A turn/tool-call stop stays available as a typed cause so the subagent
-    /// loop can answer the rest of a batch instead of failing the run.
-    #[test]
-    fn a_tool_call_cap_stop_is_typed() {
-        let mut ctx = AgentExecutionContext::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            ResourceLimits {
-                max_tool_calls: Some(1),
-                ..ResourceLimits::default()
-            },
-        );
-        ctx.begin_tool_call()
-            .expect("the first call is inside the cap");
-        ctx.record_tool_call(true);
-        let error = ctx.begin_tool_call().unwrap_err();
-        let limit = limit_exceeded(&error).expect("typed");
-        assert_eq!(
-            limit.limit(),
-            &ResourceLimitExceeded::MaxToolCalls { limit: 1, used: 1 }
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("Agent resource limit exceeded: tool calls"),
-            "{error}"
-        );
-    }
 
-    /// The cap is inclusive: `begin_turn` refuses the (limit + 1)-th turn and
-    /// the refusal is typed, not a bare string.
-    #[test]
-    fn the_turn_cap_is_typed_and_refuses_the_turn_after_the_last() {
-        let mut ctx = AgentExecutionContext::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            ResourceLimits {
-                max_turns: Some(2),
-                max_duration: None,
-                max_memory_mb: None,
-                ..ResourceLimits::default()
-            },
-        );
-        for _ in 0..2 {
-            ctx.begin_turn().unwrap();
-            ctx.record_turn(1, 1);
-        }
-        let error = ctx.begin_turn().unwrap_err();
-        let limit = limit_exceeded(&error).expect("typed");
-        assert_eq!(
-            limit.limit(),
-            &ResourceLimitExceeded::MaxTurns { limit: 2, used: 2 }
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

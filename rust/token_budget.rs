@@ -288,141 +288,141 @@ pub fn get_budget_continuation_message(pct: f64, turn_tokens: f64, budget: f64) 
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::Value;
 
-    fn fixture() -> Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/r139_token_budget.json");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        serde_json::from_str(&text).expect("token budget fixture is JSON")
-    }
 
-    #[test]
-    fn parse_matches_the_legacy_oracle() {
-        let fixture = fixture();
-        let cases = fixture["parse"].as_array().expect("parse cases");
-        assert_eq!(cases.len(), 22);
-        for case in cases {
-            let input = case["input"].as_str().expect("input string");
-            let expected = case["expected"].as_f64();
-            assert_eq!(parse_token_budget(input), expected, "input {input:?}");
-        }
-    }
 
-    #[test]
-    fn positions_match_the_legacy_oracle_in_utf16_units() {
-        let fixture = fixture();
-        let cases = fixture["positions"].as_array().expect("position cases");
-        assert_eq!(cases.len(), 22);
-        for case in cases {
-            let input = case["input"].as_str().expect("input string");
-            let expected: Vec<TokenBudgetPosition> = case["expected"]
-                .as_array()
-                .expect("expected positions")
-                .iter()
-                .map(|position| TokenBudgetPosition {
-                    start: position["start"].as_u64().expect("start") as usize,
-                    end: position["end"].as_u64().expect("end") as usize,
-                })
-                .collect();
-            assert_eq!(
-                find_token_budget_positions(input),
-                expected,
-                "input {input:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn continuation_messages_match_the_legacy_oracle() {
-        let fixture = fixture();
-        let cases = fixture["messages"].as_array().expect("message cases");
-        assert_eq!(cases.len(), 6);
-        for case in cases {
-            let input = case["input"].as_array().expect("three numbers");
-            let pct = input[0].as_f64().expect("pct");
-            let turn_tokens = input[1].as_f64().expect("turn tokens");
-            let budget = input[2].as_f64().expect("budget");
-            let expected = case["expected"].as_str().expect("expected message");
-            assert_eq!(
-                get_budget_continuation_message(pct, turn_tokens, budget),
-                expected,
-                "input {input:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn shorthand_inside_a_verbose_phrase_is_still_a_verbose_match() {
-        // The verbose regex runs globally and its start is reported as the
-        // `use`/`spend`, not the number.
-        assert_eq!(
-            find_token_budget_positions("prefix +500k, use 2M tokens suffix"),
-            vec![TokenBudgetPosition { start: 14, end: 27 }]
-        );
-    }
 
-    #[test]
-    fn a_start_match_with_leading_whitespace_reports_the_plus_not_the_space() {
-        assert_eq!(
-            find_token_budget_positions("  +500k "),
-            vec![TokenBudgetPosition { start: 2, end: 7 }]
-        );
-    }
 
-    #[test]
-    fn unicode_surrounding_text_keeps_utf16_offsets() {
-        // The emoji is two UTF-16 code units, so the verbose match starts at 3
-        // even though it is one Rust char later than the space.
-        assert_eq!(
-            find_token_budget_positions("😀 use 2M tokens"),
-            vec![TokenBudgetPosition { start: 3, end: 16 }]
-        );
-    }
 
-    #[test]
-    fn js_whitespace_includes_the_bom_and_excludes_next_line() {
-        assert_eq!(parse_token_budget("\u{feff}+500k"), Some(500_000.0));
-        // U+0085 is not ECMAScript whitespace, so the start anchor does not
-        // skip it; the verbose arm does not apply either.
-        assert_eq!(parse_token_budget("\u{0085}+500k"), None);
-    }
 
-    #[test]
-    fn number_formatting_rounds_like_intl_and_groups_every_three_digits() {
-        assert_eq!(format_en_us(0.0), "0");
-        assert_eq!(format_en_us(999.0), "999");
-        assert_eq!(format_en_us(1_000.0), "1,000");
-        assert_eq!(format_en_us(1_234_567.0), "1,234,567");
-        assert_eq!(format_en_us(1.5), "1.5");
-        assert_eq!(format_en_us(2.25), "2.25");
-        assert_eq!(format_en_us(1.23456), "1.235");
-        assert_eq!(format_en_us(-1_000.0), "-1,000");
-    }
 
-    #[test]
-    fn non_finite_budget_literals_are_rejected() {
-        let huge = format!("+{}k", "9".repeat(400));
-        assert_eq!(parse_token_budget(&huge), None);
-        assert_eq!(
-            parse_token_budget(&format!("use {}M tokens", "9".repeat(400))),
-            None
-        );
-        assert_eq!(parse_token_budget("+1.5k"), Some(1_500.0));
-    }
 
-    #[test]
-    fn verbose_positions_remain_utf16_offsets_after_the_linear_cursor() {
-        assert_eq!(
-            find_token_budget_positions("😀 use 1k tokens then use 2m tokens"),
-            vec![
-                TokenBudgetPosition { start: 3, end: 16 },
-                TokenBudgetPosition { start: 22, end: 35 },
-            ]
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

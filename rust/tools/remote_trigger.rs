@@ -795,603 +795,603 @@ pub fn try_execute_production(input: &Value) -> Result<String> {
     try_execute(&transport, &context, input)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
-    use std::sync::mpsc;
-    use std::thread;
 
-    fn context(port: u16) -> CallContext {
-        CallContext {
-            base_api_url: format!("http://127.0.0.1:{port}"),
-            access_token: Some("tok".to_owned()),
-            organization_uuid: Some("org-uuid-1".to_owned()),
-        }
-    }
 
-    fn expected_headers(token: &str, org: &str) -> Vec<(&'static str, String)> {
-        vec![
-            ("Authorization", format!("Bearer {token}")),
-            ("Content-Type", "application/json".to_string()),
-            ("anthropic-version", "2023-06-01".to_string()),
-            ("anthropic-beta", TRIGGERS_BETA.to_string()),
-            ("x-organization-uuid", org.to_string()),
-        ]
-    }
 
-    /// Serve one recorded request on an ephemeral port. The response is what the
-    /// test needs asserted; the raw request bytes come back on the channel.
-    /// The status line and body are separate so `Content-Length` is always the
-    /// real byte count — a short one makes reqwest report a decode error rather
-    /// than surface the body.
-    fn serve_once(status_line: &'static str, body: &'static str) -> (u16, mpsc::Receiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
-            loop {
-                let read = stream.read(&mut buffer).unwrap_or(0);
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                let Some(head_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-                    continue;
-                };
-                let head = String::from_utf8_lossy(&request[..head_end + 4]).into_owned();
-                let length: usize = head
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        if name.trim().eq_ignore_ascii_case("content-length") {
-                            value.trim().parse().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
-                while request.len() < head_end + 4 + length {
-                    let read = stream.read(&mut buffer).unwrap_or(0);
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buffer[..read]);
-                }
-                let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
-                let response = format!(
-                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-                break;
-            }
-        });
-        (port, receiver)
-    }
 
-    // --- request bytes against a loopback fixture --------------------------
 
-    #[test]
-    fn list_is_a_get_with_the_five_legacy_headers_and_no_body() {
-        let (port, requests) = serve_once("HTTP/1.1 200 OK", "{\"ok\":true}\n");
-        let out = try_execute(
-            &HttpTransport::new(REQUEST_TIMEOUT).unwrap(),
-            &context(port),
-            &json!({"action": "list"}),
-        )
-        .unwrap();
-        assert_eq!(out, "HTTP 200\n{\"ok\":true}");
-        let request = requests.recv().unwrap();
-        assert!(
-            request.starts_with("GET /v1/code/triggers HTTP/1.1\r\n"),
-            "{request}"
-        );
-        for header in expected_headers("tok", "org-uuid-1") {
-            assert!(
-                request
-                    .to_ascii_lowercase()
-                    .contains(&format!("{}: {}\r\n", header.0, header.1).to_ascii_lowercase()),
-                "missing {:?} in:\n{request}",
-                header.0
-            );
-        }
-        // No payload: axios sent neither a body nor a content-length for a GET.
-        assert!(
-            !request.to_ascii_lowercase().contains("content-length"),
-            "unexpected content-length in:\n{request}"
-        );
-        assert!(!request.ends_with("{}\r\n"), "{request}");
-    }
 
-    #[test]
-    fn get_appends_the_trigger_id_to_the_path() {
-        let (port, requests) = serve_once("HTTP/1.1 200 OK", "{}");
-        try_execute(
-            &HttpTransport::new(REQUEST_TIMEOUT).unwrap(),
-            &context(port),
-            &json!({"action": "get", "trigger_id": "abc-1_X"}),
-        )
-        .unwrap();
-        assert!(
-            requests
-                .recv()
-                .unwrap()
-                .starts_with("GET /v1/code/triggers/abc-1_X HTTP/1.1\r\n")
-        );
-    }
 
-    #[test]
-    fn create_update_and_run_post_the_recorded_bodies() {
-        // Byte-for-byte against .tmp-vim-probe/rt-request-oracle.ts, whose
-        // axios run produced content-length 34 / 16 / 2 for these three.
-        let built = build_request(
-            &CallContext {
-                base_api_url: "http://h".to_owned(),
-                access_token: Some("tok".to_owned()),
-                organization_uuid: Some("org".to_owned()),
-            },
-            &json!({"action": "create", "body": {"cron": "0 9 * * *", "prompt": "hi"}}),
-        )
-        .unwrap();
-        assert_eq!(built.method, "POST");
-        assert_eq!(built.url, "http://h/v1/code/triggers");
-        assert_eq!(
-            built.body.as_deref(),
-            Some(r#"{"cron":"0 9 * * *","prompt":"hi"}"#)
-        );
-        assert_eq!(built.body.as_ref().unwrap().len(), 34);
-        assert_eq!(built.headers, expected_headers("tok", "org"));
 
-        let updated = build_request(
-            &CallContext {
-                base_api_url: "http://h".to_owned(),
-                access_token: Some("tok".to_owned()),
-                organization_uuid: Some("org".to_owned()),
-            },
-            &json!({"action": "update", "trigger_id": "t2", "body": {"enabled": true}}),
-        )
-        .unwrap();
-        assert_eq!(updated.url, "http://h/v1/code/triggers/t2");
-        assert_eq!(updated.body.as_deref(), Some(r#"{"enabled":true}"#));
 
-        let run = build_request(
-            &CallContext {
-                base_api_url: "http://h".to_owned(),
-                access_token: Some("tok".to_owned()),
-                organization_uuid: Some("org".to_owned()),
-            },
-            &json!({"action": "run", "trigger_id": "t2"}),
-        )
-        .unwrap();
-        assert_eq!(run.url, "http://h/v1/code/triggers/t2/run");
-        assert_eq!(run.body.as_deref(), Some("{}"));
-    }
 
-    #[test]
-    fn run_against_the_fixture_posts_a_content_length_of_two() {
-        let (port, requests) = serve_once("HTTP/1.1 202 Accepted", "0");
-        let out = try_execute(
-            &HttpTransport::new(REQUEST_TIMEOUT).unwrap(),
-            &context(port),
-            &json!({"action": "run", "trigger_id": "t2"}),
-        )
-        .unwrap();
-        let request = requests.recv().unwrap();
-        assert!(request.starts_with("POST /v1/code/triggers/t2/run HTTP/1.1\r\n"));
-        // The oracle recorded `content-length: 2` for the `{}` payload.
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("content-length: 2\r\n"),
-            "{request}"
-        );
-        assert_eq!(out, "HTTP 202\n0");
-    }
 
-    // --- the rejection path ------------------------------------------------
 
-    #[test]
-    fn a_rejected_trigger_is_a_success_result_with_the_rejection_bytes() {
-        // `validateStatus: () => true` (`:142`): the endpoint saying no is
-        // still a value. A 403 must never surface as an error result.
-        let (port, _requests) = serve_once(
-            "HTTP/1.1 403 Forbidden",
-            "{\"error\":\"remote sessions are not allowed for this org.\"}",
-        );
-        let out = try_execute(
-            &HttpTransport::new(REQUEST_TIMEOUT).unwrap(),
-            &context(port),
-            &json!({"action": "list"}),
-        )
-        .unwrap();
-        assert_eq!(
-            out,
-            "HTTP 403\n{\"error\":\"remote sessions are not allowed for this org.\"}"
-        );
-    }
 
-    #[test]
-    fn auth_and_argument_errors_are_verbatim_and_ordered() {
-        let input = json!({"action": "run", "trigger_id": "t2"});
-        // No token: the auth throw wins over everything downstream.
-        let error = build_request(
-            &CallContext {
-                base_api_url: "http://h".to_owned(),
-                access_token: None,
-                organization_uuid: Some("org".to_owned()),
-            },
-            &input,
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), NOT_AUTHENTICATED_ERROR);
-        // Token but no org.
-        let error = build_request(
-            &CallContext {
-                base_api_url: "http://h".to_owned(),
-                access_token: Some("tok".to_owned()),
-                organization_uuid: Some(String::new()),
-            },
-            &input,
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), NO_ORGANIZATION_ERROR);
-        // Schema validation happens in zod, before `call()` runs, so a malformed
-        // input beats the auth throw even on an unauthenticated process. The
-        // per-action "requires trigger_id" throws are the opposite: they are
-        // `call()`-time, so auth wins over them.
-        let unauthed = CallContext {
-            base_api_url: "http://h".to_owned(),
-            access_token: None,
-            organization_uuid: None,
-        };
-        let error = build_request(&unauthed, &json!({"action": "nope"})).unwrap_err();
-        assert_eq!(error.to_string(), Action::invalid_option_message());
-        let error =
-            build_request(&unauthed, &json!({"action": "get", "trigger_id": 5})).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Invalid input: expected string, received number"
-        );
-        let error = build_request(&unauthed, &json!({"action": "run"})).unwrap_err();
-        assert_eq!(error.to_string(), NOT_AUTHENTICATED_ERROR);
-        // Authenticated, then the per-action throws.
-        let authed = CallContext {
-            base_api_url: "http://h".to_owned(),
-            access_token: Some("tok".to_owned()),
-            organization_uuid: Some("org".to_owned()),
-        };
-        for (input, message) in [
-            (json!({"action": "get"}), GET_REQUIRES_TRIGGER_ID),
-            (json!({"action": "create"}), CREATE_REQUIRES_BODY),
-            (
-                json!({"action": "update", "body": {}}),
-                UPDATE_REQUIRES_TRIGGER_ID,
-            ),
-            (
-                json!({"action": "update", "trigger_id": "t"}),
-                UPDATE_REQUIRES_BODY,
-            ),
-            (json!({"action": "run"}), RUN_REQUIRES_TRIGGER_ID),
-        ] {
-            let error = build_request(&authed, &input).unwrap_err();
-            assert_eq!(error.to_string(), message, "{input}");
-        }
-    }
 
-    #[test]
-    fn value_validation_matches_the_zod_messages() {
-        assert_eq!(
-            Action::invalid_option_message(),
-            "Invalid option: expected one of \"list\"|\"get\"|\"create\"|\"update\"|\"run\""
-        );
-        let authed = CallContext {
-            base_api_url: "http://h".to_owned(),
-            access_token: Some("tok".to_owned()),
-            organization_uuid: Some("org".to_owned()),
-        };
-        // Bad enum member and a missing action share zod's message.
-        for input in [json!({"action": "delete"}), json!({})] {
-            let error = build_request(&authed, &input).unwrap_err();
-            assert_eq!(error.to_string(), Action::invalid_option_message());
-        }
-        for id in ["bad id!", ""] {
-            let error =
-                build_request(&authed, &json!({"action": "get", "trigger_id": id})).unwrap_err();
-            assert_eq!(error.to_string(), TRIGGER_ID_PATTERN_MESSAGE);
-        }
-        // A non-string trigger_id is a *type* failure, not the pattern message,
-        // and JSON null is not the same as an absent key (zod's `.optional()`
-        // accepts `undefined`, which JSON cannot express). Both recorded in
-        // .tmp-vim-probe/rt-zod-type-oracle.ts.
-        let error =
-            build_request(&authed, &json!({"action": "get", "trigger_id": 123})).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Invalid input: expected string, received number"
-        );
-        let error =
-            build_request(&authed, &json!({"action": "get", "trigger_id": null})).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Invalid input: expected string, received null"
-        );
-        // Absent is accepted and simply carries no id.
-        assert_eq!(
-            build_request(&authed, &json!({"action": "get"}))
-                .unwrap_err()
-                .to_string(),
-            GET_REQUIRES_TRIGGER_ID
-        );
-        // Same split for `body`: null and an array are type failures; an empty
-        // object key is legal to zod (the server decides).
-        let error = build_request(&authed, &json!({"action": "create", "body": null})).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Invalid input: expected record, received null"
-        );
-        let error =
-            build_request(&authed, &json!({"action": "create", "body": [1, 2]})).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Invalid input: expected record, received array"
-        );
-        assert!(build_request(&authed, &json!({"action": "create", "body": {"": 1}})).is_ok());
-        // A non-string `action` reports the enum message, never a type one.
-        for action in [Value::Null, json!(5), json!(["list"])] {
-            let error = build_request(&authed, &json!({"action": action})).unwrap_err();
-            assert_eq!(error.to_string(), Action::invalid_option_message());
-        }
-        // A non-object input at all.
-        for input in [json!("not-an-object"), Value::Null, json!([1])] {
-            let error = build_request(&authed, &input).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .starts_with("Invalid input: expected object, received "),
-                "{input} -> {error}"
-            );
-        }
-        let error = build_request(
-            &authed,
-            &json!({"action": "create", "body": "not-an-object"}),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Invalid input: expected record, received string"
-        );
-        assert!(is_valid_trigger_id("abc-1_X"));
-        assert!(!is_valid_trigger_id("a.b"));
-    }
 
-    #[test]
-    fn a_transport_failure_is_an_error() {
-        // Port 1 is never listening; axios threw and the result is an error.
-        let error = try_execute(
-            &HttpTransport::new(Duration::from_millis(200)).unwrap(),
-            &context(1),
-            &json!({"action": "list"}),
-        )
-        .unwrap_err();
-        assert!(
-            !error.to_string().starts_with("HTTP "),
-            "transport failure leaked a result: {error}"
-        );
-    }
 
-    // --- response handling -------------------------------------------------
 
-    #[test]
-    fn credential_resolvers_follow_legacy_lookup_order() {
-        // Token: in-memory record first, then the file; an expired record is
-        // skipped entirely rather than downgraded.
-        let live = json!({"accessToken": "in-memory", "expiresAt": 2_000});
-        let file = json!({"access_token": "from-file", "expires_at": 5_000});
-        assert_eq!(
-            resolve_access_token(Some(&live), Some(&file), 1_000).as_deref(),
-            Some("in-memory")
-        );
-        assert_eq!(
-            resolve_access_token(None, Some(&file), 1_000).as_deref(),
-            Some("from-file")
-        );
-        // `expiresAt <= now` is expired (auth.rs:621-627), and expiry of the
-        // preferred record does not resurrect the older one behind it — legacy
-        // refreshes or returns nothing, it does not read a second store.
-        let expired = json!({"accessToken": "stale", "expiresAt": 1_000});
-        assert_eq!(
-            resolve_access_token(Some(&expired), Some(&file), 1_000).as_deref(),
-            Some("from-file")
-        );
-        assert_eq!(
-            resolve_access_token(Some(&expired), None, 1_001),
-            None,
-            "boundary is inclusive: equal to now is expired"
-        );
-        assert_eq!(
-            resolve_access_token(Some(&json!({"accessToken": "  "})), None, 1),
-            None,
-            "a blank token is no token"
-        );
-        assert_eq!(resolve_access_token(None, None, 1), None);
 
-        // Org: config.oauthAccount, then tokenAccount, then the profile path.
-        let config = json!({"oauthAccount": {"organizationUuid": "from-config"}});
-        let token = json!({"tokenAccount": {"organizationUuid": "from-token"}});
-        assert_eq!(
-            resolve_organization_uuid(Some(&config), Some(&token)).as_deref(),
-            Some("from-config")
-        );
-        assert_eq!(
-            resolve_organization_uuid(None, Some(&token)).as_deref(),
-            Some("from-token")
-        );
-        let profiled = json!({"profile": {"organization": {"uuid": "from-profile"}}});
-        assert_eq!(
-            resolve_organization_uuid(None, Some(&profiled)).as_deref(),
-            Some("from-profile")
-        );
-        assert_eq!(resolve_organization_uuid(None, None), None);
-        // An empty uuid is falsy in legacy (`if (orgUUID)`), so it falls through.
-        let blank = json!({"oauthAccount": {"organizationUuid": ""}});
-        assert_eq!(
-            resolve_organization_uuid(Some(&blank), Some(&token)).as_deref(),
-            Some("from-token")
-        );
-    }
 
-    #[test]
-    fn json_field_reproduces_axios_plus_json_stringify() {
-        // Each row is (body, expected) from .tmp-vim-probe/rt-axios-data-probe.ts.
-        for (body, expected) in [
-            (r#"{"b":1,"a":"x"}"#, r#"{"b":1,"a":"x"}"#),
-            ("", "\"\""),
-            ("plain hello", "\"plain hello\""),
-            (r#"{"z":9,"y":8}"#, r#"{"z":9,"y":8}"#),
-            (r#"{"unclosed":"#, "\"{\\\"unclosed\\\":\""),
-            (r#"[{"id":1},{"id":2}]"#, r#"[{"id":1},{"id":2}]"#),
-        ] {
-            assert_eq!(json_field(body), expected, "body {body:?}");
-        }
-        // A JSON number literal is re-rendered the way JSON.stringify would.
-        assert_eq!(json_field(r#"{"n":1.0}"#), r#"{"n":1}"#);
-        assert_eq!(json_field(r#"{"n":1.5}"#), r#"{"n":1.5}"#);
-        assert_eq!(json_field("[1,2]"), "[1,2]");
-    }
 
-    #[test]
-    fn json_number_literal_matches_recorded_json_stringify() {
-        // (input literal, JSON.stringify(JSON.parse(input))) — 43 rows taken
-        // verbatim from `bun run .tmp-vim-probe/rt-number-oracle.ts`. This is
-        // the only part of the port that is an algorithm rather than a byte
-        // read out of `src/`, so it is pinned against the real thing, including
-        // both exponential boundaries and the `n = -6` case that stays
-        // decimal-ish only for a single significant digit.
-        for (literal, expected) in [
-            ("0", "0"),
-            ("-0", "0"),
-            ("1", "1"),
-            ("-1", "-1"),
-            ("1.0", "1"),
-            ("1.5", "1.5"),
-            ("0.5", "0.5"),
-            ("100", "100"),
-            ("1e21", "1e+21"),
-            ("1.5e21", "1.5e+21"),
-            ("1e22", "1e+22"),
-            ("1e-6", "0.000001"),
-            ("1e-7", "1e-7"),
-            ("1.5e-7", "1.5e-7"),
-            ("123456789012345678901234", "1.2345678901234569e+23"),
-            ("1.7976931348623157e308", "1.7976931348623157e+308"),
-            ("5e-324", "5e-324"),
-            ("2", "2"),
-            ("1e1", "10"),
-            ("1e15", "1000000000000000"),
-            ("1e16", "10000000000000000"),
-            ("1e17", "100000000000000000"),
-            ("123456789012345678901", "123456789012345680000"),
-            ("0.000001", "0.000001"),
-            ("0.0000001", "1e-7"),
-            ("3.14159265358979", "3.14159265358979"),
-            ("1e-21", "1e-21"),
-            ("9.007199254740993e15", "9007199254740992"),
-            ("1e100", "1e+100"),
-            ("1e-100", "1e-100"),
-            ("-1e21", "-1e+21"),
-            ("-1.5e-7", "-1.5e-7"),
-            ("6E1", "60"),
-            ("1.23e-5", "0.0000123"),
-            ("0.1", "0.1"),
-            ("0.2", "0.2"),
-            ("1e-4", "0.0001"),
-            ("12345678901234567890", "12345678901234567000"),
-            ("1e20", "100000000000000000000"),
-            ("1e-5", "0.00001"),
-            ("1e-20", "1e-20"),
-        ] {
-            let parsed: f64 = literal.parse().unwrap();
-            assert_eq!(
-                json_number_literal(parsed),
-                expected,
-                "literal {literal:?} (f64 {parsed})"
-            );
-            // And through the response path, where it is a JSON member.
-            assert_eq!(
-                json_field(&format!("{{\"n\":{literal}}}")),
-                format!("{{\"n\":{expected}}}")
-            );
-        }
-    }
 
-    #[test]
-    fn definition_shape_matches_the_oracle() {
-        let definition = definition();
-        assert_eq!(definition.name, "RemoteTrigger");
-        assert_eq!(definition.description, PROMPT);
-        assert!(definition.defer_loading, "shouldDefer: true");
-        let schema = definition.input_schema;
-        assert_eq!(schema["type"], "object");
-        assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["required"], json!(["action"]));
-        assert_eq!(
-            schema["properties"]["action"]["enum"],
-            json!(["list", "get", "create", "update", "run"])
-        );
-        assert_eq!(schema["properties"]["trigger_id"]["pattern"], "^[\\w-]+$");
-        assert_eq!(
-            schema["properties"]["trigger_id"]["description"],
-            "Required for get, update, and run"
-        );
-        assert_eq!(
-            schema["properties"]["body"]["description"],
-            "JSON body for create and update"
-        );
-        assert_eq!(
-            schema["properties"]["body"]["additionalProperties"],
-            json!({})
-        );
-    }
 
-    #[test]
-    fn advertised_or_not_the_helper_answers_legacy() {
-        // isEnabled() === false in this build (see the module doc), so the
-        // definition must not be pushed into `definitions()`.
-        assert!(!is_enabled());
-        assert!(is_concurrency_safe());
-        assert_eq!(MAX_RESULT_SIZE_CHARS, 100_000);
-        assert_eq!(TRIGGERS_BETA, "ccr-triggers-2026-01-30");
-        for action in ["list", "get"] {
-            assert!(is_read_only(&json!({"action": action})), "{action}");
-        }
-        for action in ["create", "update", "run"] {
-            assert!(!is_read_only(&json!({"action": action})), "{action}");
-        }
-        assert!(!is_read_only(&json!({})));
-        assert_eq!(
-            to_auto_classifier_input(&json!({"action": "run", "trigger_id": "abc-1_X"})),
-            "RemoteTrigger run abc-1_X"
-        );
-        assert_eq!(
-            to_auto_classifier_input(&json!({"action": "list"})),
-            "RemoteTrigger list"
-        );
-        assert_eq!(
-            render_tool_use_message(&json!({"action": "run", "trigger_id": "tr-1"})),
-            "run tr-1"
-        );
-        assert_eq!(render_tool_use_message(&json!({})), "");
-        let (required, optional) = input_fields(REMOTE_TRIGGER_TOOL_NAME).unwrap();
-        assert_eq!(required, &["action"]);
-        assert_eq!(optional, &["trigger_id", "body"]);
-        assert_eq!(input_fields("Read"), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

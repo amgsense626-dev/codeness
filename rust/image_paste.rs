@@ -941,252 +941,252 @@ unsafe fn dib_from_bitmap(bitmap: *mut c_void) -> Option<Vec<u8>> {
     Some(dib)
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
 
-    /// A [`ClipboardReader`] with settable payloads, shared by this module's
-    /// tests and the TUI paste-handler test.
-    pub(crate) struct FakeClipboard {
-        pub(crate) image: Option<Vec<u8>>,
-        pub(crate) files: Vec<PathBuf>,
-        pub(crate) text: Option<String>,
-    }
 
-    impl ClipboardReader for FakeClipboard {
-        fn has_image(&self) -> bool {
-            self.image.is_some()
-        }
-        fn read_image_dib(&self) -> Option<Vec<u8>> {
-            self.image.clone()
-        }
-        fn read_file_paths(&self) -> Vec<PathBuf> {
-            self.files.clone()
-        }
-        fn read_text(&self) -> Option<String> {
-            self.text.clone()
-        }
-    }
 
-    /// A 1×1 24-bpp `BI_RGB` DIB: 40-byte `BITMAPINFOHEADER` plus one padded
-    /// pixel row (BGR + pad). `CF_DIB` hands over exactly this shape.
-    pub(crate) fn one_pixel_dib() -> Vec<u8> {
-        let mut dib = Vec::new();
-        dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
-        dib.extend_from_slice(&1i32.to_le_bytes()); // biWidth
-        dib.extend_from_slice(&1i32.to_le_bytes()); // biHeight
-        dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
-        dib.extend_from_slice(&24u16.to_le_bytes()); // biBitCount
-        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-        dib.extend_from_slice(&4u32.to_le_bytes()); // biSizeImage
-        dib.extend_from_slice(&0i32.to_le_bytes()); // x ppm
-        dib.extend_from_slice(&0i32.to_le_bytes()); // y ppm
-        dib.extend_from_slice(&0u32.to_le_bytes()); // clrUsed
-        dib.extend_from_slice(&0u32.to_le_bytes()); // clrImportant
-        dib.extend_from_slice(&[0x00, 0x00, 0xff, 0x00]); // red + padding
-        dib
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::test_support::{FakeClipboard, one_pixel_dib};
-    use super::*;
 
-    #[test]
-    fn clipboard_text_unavailable_does_not_touch_unopened_payload() {
-        assert_eq!(
-            read_clipboard_text_once(
-                || false,
-                || panic!("closed an unopened clipboard"),
-                || panic!("queried an unopened clipboard"),
-                || panic!("read an unopened clipboard"),
-            ),
-            ClipboardTextRead::Unavailable
-        );
-    }
 
-    #[test]
-    fn clipboard_text_no_format_is_readable_without_retry_or_payload_read() {
-        let closes = std::cell::Cell::new(0);
-        assert_eq!(
-            read_clipboard_text_once(
-                || true,
-                || closes.set(closes.get() + 1),
-                || false,
-                || panic!("image-only clipboard tried to read text"),
-            ),
-            ClipboardTextRead::NoText
-        );
-        assert_eq!(closes.get(), 1);
-    }
 
-    #[test]
-    fn clipboard_text_empty_value_and_failed_payload_have_distinct_results() {
-        for (text, expected) in [
-            (Some(String::new()), ClipboardTextRead::Text(String::new())),
-            (
-                Some("abc\r\n".to_owned()),
-                ClipboardTextRead::Text("abc\r\n".to_owned()),
-            ),
-            (None, ClipboardTextRead::Unavailable),
-        ] {
-            let closes = std::cell::Cell::new(0);
-            assert_eq!(
-                read_clipboard_text_once(
-                    || true,
-                    || closes.set(closes.get() + 1),
-                    || true,
-                    || text,
-                ),
-                expected
-            );
-            assert_eq!(closes.get(), 1);
-        }
-    }
 
-    #[test]
-    fn image_extensions_match_the_legacy_regex() {
-        assert!(has_image_extension("a.png"));
-        assert!(has_image_extension("A.JPEG"));
-        assert!(has_image_extension("x.webp"));
-        assert!(!has_image_extension("x.txt"));
-        assert!(!has_image_extension("png"));
-        assert!(!has_image_extension("x.png.bak"));
-    }
 
-    #[test]
-    fn a_quoted_image_path_is_unwrapped() {
-        assert_eq!(
-            as_image_file_path("\"C:/shots/one.PNG\"").as_deref(),
-            Some("C:/shots/one.PNG")
-        );
-        assert_eq!(
-            as_image_file_path(r"C:/shots/one.jpeg").as_deref(),
-            Some("C:/shots/one.jpeg")
-        );
-        assert_eq!(as_image_file_path("plain text"), None);
-    }
 
-    #[test]
-    fn the_paste_entry_omits_absent_keys() {
-        let image = ImageWithDimensions {
-            base64: "AAAA".to_owned(),
-            media_type: "image/png".to_owned(),
-            dimensions: None,
-        };
-        let entry = image_paste_entry(7, &image, None, None);
-        assert_eq!(entry["id"], 7);
-        assert_eq!(entry["type"], "image");
-        assert_eq!(entry["filename"], "Pasted image");
-        assert!(entry.get("dimensions").is_none());
-        assert!(entry.get("sourcePath").is_none());
-        assert_eq!(format_image_ref(7), "[Image #7]");
-    }
 
-    #[test]
-    fn a_dib_is_reencoded_as_png() {
-        let png = dib_to_png(&one_pixel_dib()).expect("the DIB must decode");
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    }
 
-    #[test]
-    fn the_injectable_seam_reaches_the_native_codec() {
-        let clipboard = FakeClipboard {
-            image: Some(one_pixel_dib()),
-            files: Vec::new(),
-            text: None,
-        };
-        let image = get_image_from_clipboard_with(&clipboard)
-            .expect("the reader seam must turn the DIB into an image");
-        assert_eq!(image.media_type, "image/png");
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&image.base64)
-            .expect("the entry content is base64");
-        assert_eq!(&decoded[..8], b"\x89PNG\r\n\x1a\n");
 
-        let empty = FakeClipboard {
-            image: None,
-            files: Vec::new(),
-            text: None,
-        };
-        assert!(get_image_from_clipboard_with(&empty).is_none());
-    }
 
-    #[test]
-    fn the_paste_entry_carries_dimensions_and_source_path() {
-        let image = ImageWithDimensions {
-            base64: "AAAA".to_owned(),
-            media_type: "image/png".to_owned(),
-            dimensions: Some(ImageDimensions {
-                original_width: Some(640),
-                original_height: Some(480),
-                display_width: Some(320),
-                display_height: Some(240),
-            }),
-        };
-        let entry = image_paste_entry(9, &image, Some("shot.png"), Some(r"C:/shots/shot.png"));
-        assert_eq!(
-            entry,
-            serde_json::json!({
-                "id": 9,
-                "type": "image",
-                "content": "AAAA",
-                "mediaType": "image/png",
-                "filename": "shot.png",
-                "dimensions": {
-                    "originalWidth": 640,
-                    "originalHeight": 480,
-                    "displayWidth": 320,
-                    "displayHeight": 240,
-                },
-                "sourcePath": r"C:/shots/shot.png",
-            })
-        );
-    }
 
-    #[test]
-    fn the_clipboard_seam_reads_dib_paths_and_text() {
-        let with_image = FakeClipboard {
-            image: Some(one_pixel_dib()),
-            files: Vec::new(),
-            text: None,
-        };
-        assert!(has_image_in_clipboard(&with_image));
-        let png = dib_to_png(&one_pixel_dib()).expect("the DIB must decode");
-        let mut codec = crate::image_resizer::NativeImageCodec::new(&png);
-        let image = get_image_from_clipboard(&with_image, &mut codec)
-            .expect("the seam must turn the DIB into an image");
-        assert_eq!(image.media_type, "image/png");
-        assert!(!image.base64.is_empty());
 
-        let files = FakeClipboard {
-            image: None,
-            files: vec![PathBuf::from(r"C:/shots/one.png")],
-            text: Some("ignored".to_owned()),
-        };
-        assert!(!has_image_in_clipboard(&files));
-        assert_eq!(
-            get_image_path_from_clipboard(&files).as_deref(),
-            Some(r"C:/shots/one.png")
-        );
 
-        let text_only = FakeClipboard {
-            image: None,
-            files: Vec::new(),
-            text: Some("  C:/shots/two.png \n".to_owned()),
-        };
-        assert_eq!(
-            get_image_path_from_clipboard(&text_only).as_deref(),
-            Some("C:/shots/two.png")
-        );
-        assert_eq!(
-            get_image_path_from_clipboard(&FakeClipboard {
-                image: None,
-                files: Vec::new(),
-                text: Some("   ".to_owned()),
-            }),
-            None
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

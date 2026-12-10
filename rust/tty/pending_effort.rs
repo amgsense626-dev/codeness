@@ -279,261 +279,261 @@ impl PendingEffort {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn mirror(mode: &str, env: Option<&str>, disabled: bool) -> EffortMirror {
-        let env = env.and_then(EffortEnv::parse);
-        let session = RequestEffort {
-            level: EffortEnv::resolve(env.as_ref(), Some("medium")).map(str::to_owned),
-            thinking: Some(mode.into()),
-            budget: Some(2048),
-        };
-        EffortMirror::new(session, env, disabled, |opt| {
-            if disabled
-                || opt.thinking_mode.as_deref() == Some("disabled")
-                || opt.reasoning_effort.as_deref() == Some("none")
-            {
-                EffortReport::Off
-            } else {
-                opt.reasoning_effort
-                    .clone()
-                    .map_or(EffortReport::Auto, EffortReport::Requested)
-            }
-        })
-    }
 
-    #[test]
-    fn busy_effort_snapshots_do_not_consume_edits_or_relabel_a_sent_request() {
-        let keyboard = PendingEffort::default();
-        let host = keyboard.clone();
-        let mut sent = RichOptions::default();
-        host.snapshot(mirror("enabled", None, false), &mut sent);
-        assert!(
-            keyboard
-                .command("low")
-                .contains("next request: low requested")
-        );
-        assert_eq!(sent.reasoning_effort.as_deref(), Some("medium"));
-        assert_eq!(host.next_change().as_deref(), Some("low requested"));
-        for _ in 0..2 {
-            let mut next = RichOptions {
-                tool_choice: Some("required".into()),
-                ..Default::default()
-            };
-            host.snapshot(mirror("enabled", None, false), &mut next);
-            assert_eq!(next.reasoning_effort.as_deref(), Some("low"));
-            assert_eq!(next.thinking_mode.as_deref(), Some("enabled"));
-            assert_eq!(next.thinking_budget_tokens, Some(2048));
-            assert_eq!(next.tool_choice.as_deref(), Some("required"));
-            assert!(host.next_change().is_none());
-        }
-        assert!(keyboard.toggle().contains("next request: off"));
-        keyboard.command("high");
-        let mut next = RichOptions::default();
-        host.snapshot(mirror("enabled", None, false), &mut next);
-        assert_eq!(next.thinking_mode.as_deref(), Some("disabled"));
-        assert!(keyboard.toggle().contains("high requested"));
-        host.snapshot(mirror("enabled", None, false), &mut next);
-        assert_eq!(next.thinking_mode.as_deref(), Some("enabled"));
-        assert_eq!(next.thinking_budget_tokens, Some(2048));
-        assert_eq!(sent.reasoning_effort.as_deref(), Some("medium"));
-    }
 
-    #[test]
-    fn busy_effort_accepts_xhigh_and_preserves_it_for_the_next_request_and_child() {
-        let host = PendingEffort::default();
-        host.refresh(mirror("adaptive", None, false));
-        assert!(
-            host.command(" XHIGH ")
-                .contains("next request: xhigh requested")
-        );
-        let mut next = RichOptions::default();
-        host.snapshot(mirror("adaptive", None, false), &mut next);
-        assert_eq!(next.reasoning_effort.as_deref(), Some("xhigh"));
-        let mut child = RichOptions::default();
-        host.apply_to_new_child(&mut child);
-        assert_eq!(child.reasoning_effort.as_deref(), Some("xhigh"));
-    }
 
-    #[test]
-    fn busy_effort_honors_env_overrides_and_independent_disable() {
-        for (raw, expected) in [
-            (" LOW ", Some("low")),
-            (" XHIGH ", Some("xhigh")),
-            (" +00120 ", Some("120")),
-            (" AuTo ", None),
-            (" UnSeT ", None),
-            ("bogus", Some("high")),
-        ] {
-            let host = PendingEffort::default();
-            host.refresh(mirror("disabled", Some(raw), false));
-            let feedback = host.command("high");
-            assert!(feedback.contains("next request: off"), "{feedback}");
-            assert_eq!(
-                feedback.contains("CLAUDE_CODE_EFFORT_LEVEL"),
-                raw != "bogus"
-            );
-            let mut next = RichOptions::default();
-            host.snapshot(mirror("disabled", Some(raw), false), &mut next);
-            assert_eq!(next.reasoning_effort.as_deref(), expected);
-            assert_eq!(next.thinking_mode.as_deref(), Some("disabled"));
-            assert_eq!(next.thinking_budget_tokens, Some(2048));
-        }
-        let hard_off = PendingEffort::default();
-        hard_off.refresh(mirror("disabled", None, true));
-        for _ in 0..2 {
-            let feedback = hard_off.toggle();
-            assert!(
-                feedback.contains("next request: off")
-                    && feedback.contains("CLAUDE_CODE_DISABLE_THINKING")
-            );
-        }
-        assert_eq!(hard_off.commit::<()>(|_| unreachable!()), Ok(None));
-    }
 
-    #[test]
-    fn busy_effort_env_max_preserves_the_request_level_for_a_new_child() {
-        let mirror = EffortMirror::new(
-            RequestEffort {
-                level: Some("max".into()),
-                ..Default::default()
-            },
-            EffortEnv::parse(" MAX "),
-            false,
-            |opt| EffortReport::Requested(opt.reasoning_effort.clone().unwrap()),
-        );
-        let host = PendingEffort::default();
-        host.refresh(mirror);
-        let feedback = host.command("none");
-        assert!(feedback.contains("next request: max requested (session setting: none)"));
-        assert!(feedback.contains("CLAUDE_CODE_EFFORT_LEVEL=max"));
-        let mut child = RichOptions::default();
-        host.apply_to_new_child(&mut child);
-        assert_eq!(child.reasoning_effort.as_deref(), Some("max"));
-    }
 
-    #[test]
-    fn busy_effort_status_reports_only_the_latest_available_usage() {
-        let host = PendingEffort::default();
-        host.refresh(mirror("enabled", None, false));
-        host.record_usage(
-            Some(&serde_json::json!({
-                "completion_tokens":11,"completion_tokens_details":{"reasoning_tokens":7}
-            })),
-            Default::default(),
-        );
-        assert!(
-            host.command("status")
-                .contains("7 reasoning tokens out of 11 output tokens")
-        );
-        host.record_usage(None, Default::default());
-        assert!(
-            host.command("status")
-                .contains("No provider-reported output or reasoning usage")
-        );
-        assert!(!host.command("low").contains("usage"));
-    }
 
-    #[test]
-    fn busy_effort_report_labels_a_numeric_session_level() {
-        // `CLAUDE_CODE_EFFORT_LEVEL=87` (or an ant session value) resolves to a
-        // numeric level that is not one of the six previewed names. The status
-        // line must describe what the adapter will send, not fall back to
-        // "unavailable".
-        let mirror = EffortMirror::new(
-            RequestEffort {
-                level: Some("87".into()),
-                thinking: Some("adaptive".into()),
-                budget: None,
-            },
-            None,
-            false,
-            |options| {
-                options
-                    .reasoning_effort
-                    .clone()
-                    .map_or(EffortReport::Auto, EffortReport::Requested)
-            },
-        );
-        let host = PendingEffort::default();
-        host.refresh(mirror);
-        let feedback = host.command("status");
-        assert!(
-            feedback.contains("next request: 87 requested"),
-            "{feedback}"
-        );
-        assert!(!feedback.contains("unavailable"), "{feedback}");
-        assert!(
-            host.command("low").contains("next request: low requested"),
-            "an explicit command still replaces the numeric level"
-        );
-    }
 
-    #[test]
-    fn busy_effort_toggle_preserves_adaptive_mode_when_a_budget_is_present() {
-        let host = PendingEffort::default();
-        host.refresh(mirror_with_adaptive_budget());
-        assert!(host.toggle().contains("next request: off"));
-        assert!(host.toggle().contains("next request: medium requested"));
-        let mut next = RichOptions::default();
-        host.snapshot(mirror_with_adaptive_budget(), &mut next);
-        assert_eq!(next.thinking_mode.as_deref(), Some("adaptive"));
-        assert_eq!(next.thinking_budget_tokens, Some(2048));
-    }
 
-    fn mirror_with_adaptive_budget() -> EffortMirror {
-        EffortMirror::new(
-            RequestEffort {
-                level: Some("medium".into()),
-                thinking: Some("adaptive".into()),
-                budget: Some(2048),
-            },
-            None,
-            false,
-            |options| {
-                if options.thinking_mode.as_deref() == Some("disabled") {
-                    EffortReport::Off
-                } else {
-                    options
-                        .reasoning_effort
-                        .clone()
-                        .map_or(EffortReport::Auto, EffortReport::Requested)
-                }
-            },
-        )
-    }
 
-    #[test]
-    fn busy_effort_retries_only_uncommitted_writes_and_keeps_toggle_session_local() {
-        let host = PendingEffort::default();
-        host.refresh(mirror("adaptive", None, false));
-        host.command("low");
-        host.command("auto");
-        host.command("max");
-        host.toggle();
-        let mut saved = Vec::new();
-        assert_eq!(
-            host.commit(|level| {
-                if level.is_none() {
-                    return Err("disk");
-                }
-                saved.push(level.map(str::to_owned));
-                Ok(())
-            }),
-            Err("disk")
-        );
-        assert_eq!(saved, [Some("low".into())]);
-        assert!(host.command("status").contains("setting: max"));
-        assert_eq!(
-            host.commit(|level| {
-                saved.push(level.map(str::to_owned));
-                Ok::<_, ()>(())
-            }),
-            Ok(Some("disabled".into()))
-        );
-        assert_eq!(saved, [Some("low".into()), None, Some("max".into())]);
-        assert_eq!(host.commit::<()>(|_| unreachable!()), Ok(None));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

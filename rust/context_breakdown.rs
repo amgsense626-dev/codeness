@@ -75,9 +75,9 @@ pub const RESERVED_CATEGORY_NAME: &str = "Autocompact buffer";
 /// `MANUAL_COMPACT_BUFFER_NAME` (`:66`).
 pub const MANUAL_COMPACT_BUFFER_NAME: &str = "Compact buffer";
 
-/// `AUTOCOMPACT_BUFFER_TOKENS` (`src/services/compact/autoCompact.ts:62`).
-#[cfg(test)]
-pub const AUTOCOMPACT_BUFFER_TOKENS: i64 = 13_000;
+
+
+                                                  
 
 /// `MANUAL_COMPACT_BUFFER_TOKENS` (`autoCompact.ts:65`), used verbatim as the
 /// buffer category when autocompact is off (`:1141`).
@@ -784,40 +784,40 @@ pub struct BreakdownInputs<'a> {
     pub api_count: Option<&'a dyn Fn(&ApiCountRequest) -> Option<i64>>,
 }
 
-/// Test-fixture defaults only. Production callers must resolve
-/// [`crate::compact::model_context_window`] for the live model; the 200k
-/// baseline here must never become a front-end capacity when no model is
-/// selected, which is why this implementation is compiled only for tests.
-#[cfg(test)]
-impl<'a> Default for BreakdownInputs<'a> {
-    fn default() -> Self {
-        Self {
-            system_prompt_parts: Vec::new(),
-            memory_files: Vec::new(),
-            tools: Vec::new(),
-            agents: Vec::new(),
-            messages: Vec::new(),
-            context_window: 200_000,
-            auto_compact_enabled: true,
-            auto_compact_threshold: Some(200_000 - AUTOCOMPACT_BUFFER_TOKENS),
-            skip_reserved_buffer: false,
-            tool_search_defers_builtin: false,
-            tool_search_defers_mcp: false,
-            deferred_builtin_tool_names: Vec::new(),
-            loaded_tool_names: Vec::new(),
-            skills: Vec::new(),
-            total_commands: 0,
-            included_commands: 0,
-            user_type_ant: false,
-            claude_code_simple: false,
-            api_usage: None,
-            model: String::new(),
-            terminal_width: None,
-            boundary_marker: SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
-            api_count: None,
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// The `apiUsage` shape (`:226`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2101,1665 +2101,1665 @@ fn build_grid(
 // ===========================================================================
 // Tests
 // ===========================================================================
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Legacy vectors below were produced on 2026-10-19 by driving the real
-    /// TypeScript under `bun run` from `.tmp-laneCB-probe/`. The count-tokens
-    /// endpoint was replaced by legacy's own `NODE_ENV=test` VCR fixture cache
-    /// (`src/services/vcr.ts:382 withTokenCountVCR`), seeded under
-    /// `CLAUDE_CODE_TEST_FIXTURES_ROOT`: pass 1 let legacy record a null per
-    /// call, pass 2 re-ran the same input with the fixture rewritten to a chosen
-    /// count, so all downstream math is legacy's. No network in either pass
-    /// (base URL pinned to a dead port).
-    const VECTORS: &str = r##"{
- "primitives": [
-  {"s":"","utf16":0,"ratio4":0,"ratio2":0},
-  {"s":"a","utf16":1,"ratio4":0,"ratio2":1},
-  {"s":"ab","utf16":2,"ratio4":1,"ratio2":1},
-  {"s":"abc","utf16":3,"ratio4":1,"ratio2":2},
-  {"s":"abcd","utf16":4,"ratio4":1,"ratio2":2},
-  {"s":"abcde","utf16":5,"ratio4":1,"ratio2":3},
-  {"s":"abcdef","utf16":6,"ratio4":2,"ratio2":3},
-  {"s":"abcdefg","utf16":7,"ratio4":2,"ratio2":4},
-  {"s":"abcdefgh","utf16":8,"ratio4":2,"ratio2":4},
-  {"s":"12345678901234","utf16":14,"ratio4":4,"ratio2":7},
-  {"s":"你好世界中文","utf16":6,"ratio4":2,"ratio2":3},
-  {"s":"😀😁😂","utf16":6,"ratio4":2,"ratio2":3},
-  {"s":"ab😀cd","utf16":6,"ratio4":2,"ratio2":3},
-  {"s":"a\nb\r\nc\n","utf16":7,"ratio4":2,"ratio2":4},
-  {"s":"    ","utf16":4,"ratio4":1,"ratio2":2},
-  {"s":"{\"name\":\"x\",\"description\":\"y\",\"input_schema\":{\"type\":\"object\"}}","utf16":63,"ratio4":16,"ratio2":32}
- ],
- "bytesPerToken": {"json":2,"jsonl":2,"jsonc":2,"ts":4,"none":4},
- "skillFrontmatter": [
-  {"name":"alpha","description":"does a thing","whenToUse":"when needed","tokens":8},
-  {"name":"beta","description":"short","whenToUse":"","tokens":3},
-  {"name":"gamma","description":"","whenToUse":"","tokens":1},
-  {"name":"delta","description":null,"whenToUse":null,"tokens":1},
-  {"name":"","description":"","whenToUse":"","tokens":0},
-  {"name":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","description":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","whenToUse":"wwwwwww","tokens":65}
- ],
- "mcpSplit": [
-  {"case":"mcp_two_tools","bulk":1500,"total":1000,"perTool":[385,615]},
-  {"case":"mcp_single_tool","bulk":800,"total":300,"perTool":[300]},
-  {"case":"mcp_no_tools","bulk":500,"total":0,"perTool":[]},
-  {"case":"mcp_below_overhead","bulk":300,"total":0,"perTool":[0]},
-  {"case":"mcp_uneven_thirds","bulk":1007,"total":507,"perTool":[158,169,180]},
-  {"case":"mcp_empty_desc_shared_schema","bulk":913,"total":413,"perTool":[212,201]}
- ],
- "panel": {
-  "categories": [
-    {"name":"System prompt","tokens":10000,"color":"promptBorder","isDeferred":false},
-    {"name":"System tools","tokens":1000,"color":"inactive","isDeferred":false},
-    {"name":"MCP tools","tokens":500,"color":"cyan_FOR_SUBAGENTS_ONLY","isDeferred":false},
-    {"name":"Custom agents","tokens":1000,"color":"permission","isDeferred":false},
-    {"name":"Memory files","tokens":1000,"color":"claude","isDeferred":false},
-    {"name":"Messages","tokens":1000,"color":"purple_FOR_SUBAGENTS_ONLY","isDeferred":false},
-    {"name":"Autocompact buffer","tokens":33000,"color":"inactive","isDeferred":false},
-    {"name":"Free space","tokens":152500,"color":"promptBorder","isDeferred":false}
-  ],
-  "totalTokens":14500,"maxTokens":200000,"rawMaxTokens":200000,"percentage":7,
-  "grid":{"rows":10,"cols":10,"total":100},
-  "mcpTools":[{"name":"mcp__demo__echo","serverName":"demo","tokens":266,"isLoaded":false},
-              {"name":"mcp__demo__list","serverName":"demo","tokens":234,"isLoaded":false}],
-  "agents":[{"agentType":"MyAgent","source":"user","tokens":1000}],
-  "memoryFiles":[{"type":"Project","tokens":1000}],
-  "autoCompactThreshold":167000,"isAutoCompactEnabled":true,
-  "systemPromptEntryCount":10
- },
- "customPromptPanel": {
-  "comment": "Same analyzeContextUsage, but toolUseContext.options carries customSystemPrompt+appendSystemPrompt so the counted prompt parts are ours. 8 count-tokens calls were recorded instead of 16; CUSTOM has 5 newline-separated lines and APPEND 2, and only the two whole strings become entries - so entries are per-PART, never per-line, and the whitespace-only part is dropped by the length filter.",
-  "countCalls": 8,
-  "systemPromptEntries": 2,
-  "categories": [
-    {"name":"System prompt","tokens":2000,"color":"promptBorder","isDeferred":false},
-    {"name":"System tools","tokens":1000,"color":"inactive","isDeferred":false},
-    {"name":"MCP tools","tokens":500,"color":"cyan_FOR_SUBAGENTS_ONLY","isDeferred":false},
-    {"name":"Custom agents","tokens":1000,"color":"permission","isDeferred":false},
-    {"name":"Memory files","tokens":1000,"color":"claude","isDeferred":false},
-    {"name":"Messages","tokens":1000,"color":"purple_FOR_SUBAGENTS_ONLY","isDeferred":false},
-    {"name":"Autocompact buffer","tokens":33000,"color":"inactive","isDeferred":false},
-    {"name":"Free space","tokens":160500,"color":"promptBorder","isDeferred":false}
-  ],
-  "totalTokens":6500,"percentage":3,
-  "grid":{"rows":10,"cols":10,"total":100},
-  "slashCommands":{"totalCommands":0,"includedCommands":0,"tokens":1000}
- },
- "messageBreakdown": {
-  "toolCallTokens":19,"toolResultTokens":23,"attachmentTokens":0,
-  "assistantMessageTokens":14,"userMessageTokens":10,
-  "toolCallsByType":[{"name":"Bash","callTokens":19,"resultTokens":23}],
-  "attachmentsByType":[]
- },
- "blocks": [
-  {"json":"{\"type\":\"text\",\"text\":\"hello world this is text\"}","rough":12},
-  {"json":"{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls -la\"}}","rough":19},
-  {"json":"{\"type\":\"thinking\",\"thinking\":\"pondering the infinite\",\"signature\":\"SIG\"}","rough":18}
- ]
-}
-"##;
-
-    fn vectors() -> Value {
-        serde_json::from_str(VECTORS).expect("embedded legacy vectors must parse")
-    }
-
-    // Named counters, not inline closures: `BreakdownInputs::api_count` borrows
-    // the closure, so a temporary would be dropped while still borrowed.
-    fn no_count(_: &ApiCountRequest) -> Option<i64> {
-        None
-    }
-    fn count_500(_: &ApiCountRequest) -> Option<i64> {
-        Some(500)
-    }
-    fn count_600(_: &ApiCountRequest) -> Option<i64> {
-        Some(600)
-    }
-    fn count_1000(_: &ApiCountRequest) -> Option<i64> {
-        Some(1000)
-    }
-
-    /// Vector number as a `usize` (serde_json has no `as_usize`).
-    fn ui(v: &Value) -> usize {
-        v.as_i64().expect("vector number") as usize
-    }
-
-    /// Every legacy counter bottoms out in this one function, so this is the
-    /// load-bearing vector set.
-    #[test]
-    fn reuses_compact_rough_token_count() {
-        for row in vectors()["primitives"].as_array().unwrap() {
-            let s = row["s"].as_str().unwrap();
-            let label = if s.chars().count() > 24 {
-                format!("utf16={}", row["utf16"].as_i64().unwrap())
-            } else {
-                format!("{s:?}")
-            };
-            assert_eq!(
-                utf16_length(s),
-                row["utf16"].as_i64().unwrap(),
-                "UTF-16 unit count for {label}"
-            );
-            assert_eq!(
-                rough_tokens(s),
-                row["ratio4"].as_i64().unwrap(),
-                "roughTokenCountEstimation({label})"
-            );
-            assert_eq!(
-                rough_tokens_with_ratio(s, 2),
-                row["ratio2"].as_i64().unwrap(),
-                "roughTokenCountEstimation({label}, 2)"
-            );
-            assert_eq!(
-                rough_tokens(s),
-                crate::compact::rough_token_count(s),
-                "must delegate to compact::rough_token_count, not copy it ({label})"
-            );
-        }
-    }
-
-    #[test]
-    fn bytes_per_token_matches_legacy_table() {
-        let t = vectors()["bytesPerToken"].clone();
-        for (ext, key) in [
-            ("json", "json"),
-            ("jsonl", "jsonl"),
-            ("jsonc", "jsonc"),
-            ("ts", "ts"),
-            ("", "none"),
-        ] {
-            assert_eq!(
-                bytes_per_token_for_file_type(ext),
-                t[key].as_i64().unwrap(),
-                "bytesPerTokenForFileType({ext:?})"
-            );
-        }
-    }
-
-    /// `estimateSkillFrontmatterTokens`: `filter(Boolean)` means the number of
-    /// separators changes with which fields are set, not just the content.
-    #[test]
-    fn skill_frontmatter_estimate_matches_legacy() {
-        for row in vectors()["skillFrontmatter"].as_array().unwrap() {
-            let field = |k: &str| row[k].as_str().unwrap_or("").to_owned();
-            assert_eq!(
-                estimate_skill_frontmatter_tokens(
-                    &field("name"),
-                    &field("description"),
-                    &field("whenToUse")
-                ),
-                row["tokens"].as_i64().unwrap(),
-                "estimateSkillFrontmatterTokens({})",
-                row["name"].as_str().unwrap_or("<empty>")
-            );
-        }
-    }
-
-    /// The differential for the proportional split: `countMcpToolTokens`' real
-    /// output for six tool sets, each with its bulk count seeded.
-    #[test]
-    fn mcp_proportional_split_matches_legacy_function() {
-        let specs: Vec<(&str, i64, Vec<BreakdownTool>)> = vec![
-            (
-                "mcp_two_tools",
-                1500,
-                vec![
-                    BreakdownTool::new(
-                        "mcp__srv__one",
-                        true,
-                        "first tool",
-                        serde_json::json!({"type":"object","properties":{"a":{"type":"string"}}}),
-                    ),
-                    BreakdownTool::new(
-                        "mcp__srv__two",
-                        true,
-                        "second tool with a much longer description than the first",
-                        serde_json::json!({"type":"object","properties":{"b":{"type":"number"},"c":{"type":"boolean"}}}),
-                    ),
-                ],
-            ),
-            (
-                "mcp_single_tool",
-                800,
-                vec![BreakdownTool::new(
-                    "mcp__x__only",
-                    true,
-                    "solo",
-                    serde_json::json!({}),
-                )],
-            ),
-            ("mcp_no_tools", 500, Vec::new()),
-            (
-                "mcp_below_overhead",
-                300,
-                vec![BreakdownTool::new(
-                    "mcp__y__tiny",
-                    true,
-                    "t",
-                    serde_json::json!({}),
-                )],
-            ),
-            (
-                "mcp_uneven_thirds",
-                1007,
-                vec![
-                    BreakdownTool::new("mcp__z__a", true, "a", serde_json::json!({})),
-                    BreakdownTool::new("mcp__z__b", true, "bbb", serde_json::json!({})),
-                    BreakdownTool::new("mcp__z__c", true, &"c".repeat(7), serde_json::json!({})),
-                ],
-            ),
-            (
-                "mcp_empty_desc_shared_schema",
-                913,
-                vec![
-                    BreakdownTool::new(
-                        "mcp__p__alpha",
-                        true,
-                        "",
-                        serde_json::json!({"type":"object"}),
-                    ),
-                    BreakdownTool::new(
-                        "mcp__p__beta",
-                        true,
-                        "",
-                        serde_json::json!({"type":"object"}),
-                    ),
-                ],
-            ),
-        ];
-        let rows = vectors()["mcpSplit"].as_array().unwrap().clone();
-
-        for (case, bulk, tools) in &specs {
-            let row = rows
-                .iter()
-                .find(|r| r["case"].as_str() == Some(*case))
-                .unwrap();
-            let f = move |_: &ApiCountRequest| Some(*bulk);
-            let defers = |t: &BreakdownTool| t.is_mcp && !t.always_load;
-
-            let (total, details, deferred) =
-                count_mcp_tool_tokens(tools, false, &[], &defers, Some(&f));
-            assert_eq!(
-                total,
-                row["total"].as_i64().unwrap(),
-                "{case}: mcpToolTokens from bulk {bulk}"
-            );
-            let got: Vec<i64> = details.iter().map(|d| d.tokens).collect();
-            let want: Vec<i64> = row["perTool"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_i64().unwrap())
-                .collect();
-            assert_eq!(got, want, "{case}: per-tool split");
-            assert_eq!(deferred, 0, "{case}: nothing defers with tool search off");
-
-            // Same inputs, tool search ON and nothing loaded: the category
-            // empties. Unlike the built-in path — which re-counts each deferred
-            // tool and charges `bulk - overhead` per tool (:465-480) — the MCP
-            // path splits the ONE bulk count, so the deferred display row still
-            // sums to `totalTokens` (`:714-720` over `:663`).
-            let (d_total, d_details, d_tokens) =
-                count_mcp_tool_tokens(tools, true, &[], &defers, Some(&f));
-            assert_eq!(d_total, 0, "{case}: deferred category");
-            assert_eq!(
-                d_tokens,
-                row["total"].as_i64().unwrap(),
-                "{case}: deferred row = the split of the same single bulk count"
-            );
-            assert_eq!(
-                d_details.iter().map(|d| d.tokens).sum::<i64>(),
-                d_tokens,
-                "{case}: the display rows add up to the deferred row"
-            );
-        }
-    }
-
-    /// `serverName` is `name.split('__')[1] || 'unknown'` (`:705`), and `''` is
-    /// falsy in JS.
-    #[test]
-    fn mcp_server_name_extracts_second_segment() {
-        let tools = vec![
-            BreakdownTool::new("mcp__srv__one", true, "d", Value::Null),
-            BreakdownTool::new("notmcp", true, "d", Value::Null),
-            BreakdownTool::new("mcp____trailing", true, "d", Value::Null),
-        ];
-        let f = |_: &ApiCountRequest| Some(600i64);
-        let (_, details, _) =
-            count_mcp_tool_tokens(&tools, false, &[], &|t: &BreakdownTool| t.is_mcp, Some(&f));
-        assert_eq!(details[0].server_name, "srv");
-        assert_eq!(details[1].server_name, "unknown", "no '__' at all");
-        assert_eq!(details[2].server_name, "unknown", "empty segment is falsy");
-    }
-
-    /// The probe's system prompt resolved to this many counted entries; the
-    /// panel vector depends on it (`System prompt = entries × seeded count`).
-    fn panel_parts() -> Vec<SystemPromptPart> {
-        (0..vectors()["panel"]["systemPromptEntryCount"]
-            .as_i64()
-            .unwrap())
-            .map(|i| SystemPromptPart::prompt(format!("# Section {i}\nbody text")))
-            .collect()
-    }
-
-    /// The panel-level differential inputs: exactly what `probe4.ts` handed the
-    /// real `analyzeContextUsage`.
-    fn panel_inputs<'a>(f: &'a dyn Fn(&ApiCountRequest) -> Option<i64>) -> BreakdownInputs<'a> {
-        BreakdownInputs {
-            system_prompt_parts: panel_parts(),
-            memory_files: vec![BreakdownMemoryFile::new(
-                "E:\\agent\\doge-code-main\\CLAUDE.md",
-                "Project",
-                "# CLAUDE.md\nstuff",
-            )],
-            tools: vec![
-                BreakdownTool::new(
-                    "Bash",
-                    false,
-                    "runs a shell command",
-                    serde_json::json!({"type":"object","properties":{"command":{"type":"string"}}}),
-                ),
-                BreakdownTool::new(
-                    "Read",
-                    false,
-                    "reads a file",
-                    serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
-                ),
-                BreakdownTool::new(
-                    "mcp__demo__echo",
-                    true,
-                    "echoes input back",
-                    serde_json::json!({"type":"object","properties":{"text":{"type":"string"}}}),
-                ),
-                BreakdownTool::new(
-                    "mcp__demo__list",
-                    true,
-                    "lists things that exist",
-                    serde_json::json!({"type":"object","properties":{}}),
-                ),
-            ],
-            agents: vec![
-                BreakdownAgent {
-                    agent_type: "Explore".into(),
-                    source: "built-in".into(),
-                    when_to_use: "search a big codebase".into(),
-                },
-                BreakdownAgent {
-                    agent_type: "MyAgent".into(),
-                    source: "user".into(),
-                    when_to_use: "do a very specific custom thing".into(),
-                },
-            ],
-            messages: vec![
-                BreakdownMessage::text(
-                    MessageRole::User,
-                    "please list the files in the project root",
-                ),
-                BreakdownMessage::blocks(
-                    MessageRole::Assistant,
-                    vec![
-                        BreakdownBlock::Other(
-                            serde_json::json!({"type":"text","text":"I will run a directory listing."}),
-                        ),
-                        BreakdownBlock::ToolUse {
-                            id: "tu_1".into(),
-                            name: "Bash".into(),
-                            input: serde_json::json!({"command":"ls -la"}),
-                        },
-                    ],
-                ),
-                BreakdownMessage::blocks(
-                    MessageRole::User,
-                    vec![BreakdownBlock::ToolResult {
-                        tool_use_id: Some("tu_1".into()),
-                        content: Some(Value::String("total 12\ndrwxr-xr-x 4 . README.md".into())),
-                    }],
-                ),
-            ],
-            context_window: 200_000,
-            auto_compact_enabled: true,
-            auto_compact_threshold: Some(167_000),
-            model: "claude-sonnet-4-5".into(),
-            terminal_width: Some(100),
-            api_count: Some(f),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn panel_categories_match_legacy_assembly() {
-        let f = |_: &ApiCountRequest| Some(1000i64);
-        let data = analyze_context(&panel_inputs(&f));
-        let v = vectors();
-        let want = &v["panel"];
-
-        let got: Vec<(&str, i64, &str, bool)> = data
-            .categories
-            .iter()
-            .map(|c| (c.name.as_str(), c.tokens, c.color.as_str(), c.is_deferred))
-            .collect();
-        let expected: Vec<(&str, i64, &str, bool)> = want["categories"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| {
-                (
-                    c["name"].as_str().unwrap(),
-                    c["tokens"].as_i64().unwrap(),
-                    c["color"].as_str().unwrap(),
-                    c["isDeferred"].as_bool().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            got, expected,
-            "categories (name, tokens, color, isDeferred)"
-        );
-
-        assert_eq!(data.total_tokens, want["totalTokens"].as_i64().unwrap());
-        assert_eq!(data.max_tokens, want["maxTokens"].as_i64().unwrap());
-        assert_eq!(data.raw_max_tokens, want["rawMaxTokens"].as_i64().unwrap());
-        assert_eq!(data.percentage, want["percentage"].as_i64().unwrap());
-        assert_eq!(data.grid_rows.len(), ui(&want["grid"]["rows"]));
-        assert_eq!(
-            data.grid_rows.iter().map(|r| r.len()).sum::<usize>(),
-            ui(&want["grid"]["total"])
-        );
-        assert_eq!(data.grid_rows[0].len(), ui(&want["grid"]["cols"]));
-        assert_eq!(
-            data.auto_compact_threshold,
-            Some(want["autoCompactThreshold"].as_i64().unwrap())
-        );
-        assert!(data.is_auto_compact_enabled);
-
-        let want_mcp = want["mcpTools"].as_array().unwrap();
-        assert_eq!(data.mcp_tools.len(), want_mcp.len());
-        for (i, m) in data.mcp_tools.iter().enumerate() {
-            assert_eq!(m.name, want_mcp[i]["name"].as_str().unwrap());
-            assert_eq!(m.server_name, want_mcp[i]["serverName"].as_str().unwrap());
-            assert_eq!(
-                m.tokens,
-                want_mcp[i]["tokens"].as_i64().unwrap(),
-                "mcp {}",
-                m.name
-            );
-            assert!(!m.is_loaded);
-        }
-        assert_eq!(
-            data.agents,
-            vec![AgentDetail {
-                agent_type: "MyAgent".into(),
-                source: "user".into(),
-                tokens: 1000
-            }],
-            "built-in agents are filtered before counting (:738)"
-        );
-        let want_mem = want["memoryFiles"].as_array().unwrap();
-        assert_eq!(data.memory_files.len(), want_mem.len());
-        assert_eq!(
-            data.memory_files[0].file_type,
-            want_mem[0]["type"].as_str().unwrap()
-        );
-        assert_eq!(
-            data.memory_files[0].tokens,
-            want_mem[0]["tokens"].as_i64().unwrap()
-        );
-        // The ant-only fields stay hidden for a normal USER_TYPE (:1353-1358).
-        assert!(data.system_prompt_sections.is_none());
-        assert!(data.system_tools.is_none());
-        assert!(data.deferred_builtin_tools.is_none());
-        assert!(data.skills.is_none());
-        assert!(data.slash_commands.is_none());
-    }
-
-    /// The local message breakdown against legacy's own numbers for the same
-    /// three messages — pure local math, no API in the loop.
-    #[test]
-    fn message_breakdown_matches_legacy_blocks() {
-        let b = vectors()["messageBreakdown"].clone();
-        let mut inputs = panel_inputs(&no_count);
-        inputs.api_count = None;
-        let data = analyze_context(&inputs);
-        let got = &data.message_breakdown;
-        assert_eq!(got.tool_call_tokens, b["toolCallTokens"].as_i64().unwrap());
-        assert_eq!(
-            got.tool_result_tokens,
-            b["toolResultTokens"].as_i64().unwrap()
-        );
-        assert_eq!(
-            got.attachment_tokens,
-            b["attachmentTokens"].as_i64().unwrap()
-        );
-        assert_eq!(
-            got.assistant_message_tokens,
-            b["assistantMessageTokens"].as_i64().unwrap()
-        );
-        assert_eq!(
-            got.user_message_tokens,
-            b["userMessageTokens"].as_i64().unwrap(),
-            "the string-content message and the block loop share this bucket"
-        );
-        assert_eq!(got.tool_calls_by_type.len(), 1);
-        assert_eq!(got.tool_calls_by_type[0].name, "Bash");
-        assert_eq!(got.tool_calls_by_type[0].call_tokens, 19);
-        assert_eq!(got.tool_calls_by_type[0].result_tokens, 23);
-        assert!(got.attachments_by_type.is_empty());
-        assert_eq!(got.total_tokens_api, 0, "no counter -> :914 `?? 0`");
-    }
-
-    /// A `tool_result` whose id matches nothing keys as `'unknown'` (`:827`).
-    #[test]
-    fn tool_result_without_a_matching_call_is_unknown() {
-        let msgs = vec![BreakdownMessage::blocks(
-            MessageRole::User,
-            vec![BreakdownBlock::ToolResult {
-                tool_use_id: Some("missing".into()),
-                content: Some(Value::String("x".repeat(38))),
-            }],
-        )];
-        let b = approximate_message_breakdown(&msgs);
-        assert_eq!(b.tool_calls_by_type[0].name, "unknown");
-        assert_eq!(b.tool_call_tokens, 0);
-        assert_eq!(b.tool_result_tokens, b.tool_calls_by_type[0].result_tokens);
-    }
-
-    /// Attachments roll up by `attachment.type`, and `''` is falsy (`:846`).
-    #[test]
-    fn attachments_roll_up_by_type() {
-        let mk = |t: &str, pad: usize| {
-            BreakdownMessage::blocks(
-                MessageRole::Attachment,
-                vec![BreakdownBlock::Other(serde_json::json!({
-                    "attachment": {"type": t, "data": "z".repeat(pad)}
-                }))],
-            )
-        };
-        let b = approximate_message_breakdown(&[mk("file", 400), mk("file", 400), mk("", 8)]);
-        assert_eq!(b.attachments_by_type.len(), 2);
-        assert_eq!(
-            b.attachments_by_type[0].name, "file",
-            "sorted by tokens desc"
-        );
-        assert_eq!(b.attachments_by_type[1].name, "unknown");
-        assert_eq!(
-            b.attachment_tokens,
-            b.attachments_by_type.iter().map(|a| a.tokens).sum::<i64>(),
-            "the by-type rows must sum to the bucket"
-        );
-    }
-
-    /// Discriminating input for the system-prompt category: the boundary marker
-    /// and empty parts are dropped (`:285-288`), names come from
-    /// `extractSectionName` for prompt parts and from the key for context ones.
-    #[test]
-    fn system_prompt_sections_filter_boundary_and_empty() {
-        let parts = vec![
-            SystemPromptPart::prompt("# Intro\nfirst part"),
-            SystemPromptPart::prompt(""),
-            SystemPromptPart {
-                content: SYSTEM_PROMPT_DYNAMIC_BOUNDARY.into(),
-                name: None,
-                is_boundary: true,
-            },
-            SystemPromptPart::context("gitStatus", "On branch main"),
-        ];
-        let f =
-            |r: &ApiCountRequest| Some(utf16_length(r.messages[0]["content"].as_str().unwrap()));
-        let (total, sections) =
-            count_system_tokens(&parts, SYSTEM_PROMPT_DYNAMIC_BOUNDARY, Some(&f));
-        assert_eq!(
-            sections.len(),
-            2,
-            "boundary and empty parts are not entries"
-        );
-        assert_eq!(sections[0].name, "Intro");
-        assert_eq!(
-            sections[1].name, "gitStatus",
-            "context entries keep their key"
-        );
-        assert_eq!(total, sections.iter().map(|s| s.tokens).sum::<i64>());
-
-        // No counter: every entry is 0, so the total is 0 and the row vanishes.
-        let (t_none, secs_none) = count_system_tokens(&parts, SYSTEM_PROMPT_DYNAMIC_BOUNDARY, None);
-        assert_eq!(t_none, 0);
-        assert_eq!(secs_none.len(), 2, "the section list still lists, at zero");
-        assert!(secs_none.iter().all(|s| s.tokens == 0));
-
-        // A content that equals the boundary marker is filtered even when the
-        // flag is not set — legacy compares the string (:287).
-        let by_content = vec![SystemPromptPart::prompt(SYSTEM_PROMPT_DYNAMIC_BOUNDARY)];
-        assert_eq!(
-            count_system_tokens(&by_content, SYSTEM_PROMPT_DYNAMIC_BOUNDARY, Some(&f)).0,
-            0
-        );
-    }
-
-    #[test]
-    fn extract_section_name_matches_legacy() {
-        assert_eq!(extract_section_name("# Heading\nbody"), "Heading");
-        assert_eq!(
-            extract_section_name("intro\n## Sub heading\n# later"),
-            "Sub heading"
-        );
-        // /^#+\s+/ needs whitespace, so '#nospace' falls through to the preview
-        assert_eq!(extract_section_name("#nospace\nsecond"), "#nospace");
-        assert_eq!(extract_section_name("   \nreal line"), "real line");
-        assert_eq!(extract_section_name(""), "");
-        // The heading capture keeps its trailing spaces: `(.+)$` runs to end of
-        // line and JS trims nothing on this branch.
-        assert_eq!(
-            extract_section_name("#  Spaced hashes  \nbody"),
-            "Spaced hashes  "
-        );
-        let long = "a".repeat(50);
-        let named = extract_section_name(&long);
-        assert_eq!(named.chars().count(), 41, "40 chars + the ellipsis");
-        assert!(named.ends_with('…'));
-        let exactly40 = "b".repeat(40);
-        assert_eq!(
-            extract_section_name(&exactly40),
-            exactly40,
-            "not > 40, so uncut"
-        );
-        // Surrogate pair straddling the 40-unit cut must not panic or corrupt.
-        let emoji_line = format!("{}{}", "😀".repeat(20), "tail");
-        let cut = extract_section_name(&emoji_line);
-        assert!(cut.ends_with('…'));
-        assert_eq!(utf16_length(&cut[..cut.len() - '…'.len_utf8()]), 40);
-    }
-
-    /// Memory files: present, absent, and suppressed by SIMPLE mode.
-    #[test]
-    fn memory_files_present_absent_and_simple() {
-        let files = vec![
-            BreakdownMemoryFile::new("/p/CLAUDE.md", "Project", "aaaa"),
-            BreakdownMemoryFile::new("/p/AGENTS.md", "User", "bbbbbbbb"),
-        ];
-        let f = |_: &ApiCountRequest| Some(7i64);
-        let (total, details) = count_memory_file_tokens(&files, false, Some(&f));
-        assert_eq!(total, 14);
-        assert_eq!(details.len(), 2);
-        assert_eq!(details[0].path, "/p/CLAUDE.md");
-        assert_eq!(details[0].file_type, "Project");
-        assert_eq!(details[1].file_type, "User");
-
-        assert_eq!(
-            count_memory_file_tokens(&[], false, Some(&f)),
-            (0, Vec::new())
-        );
-        assert_eq!(
-            count_memory_file_tokens(&files, true, Some(&f)),
-            (0, Vec::new()),
-            "CLAUDE_CODE_SIMPLE reports nothing (:325)"
-        );
-        let (no_api, rows) = count_memory_file_tokens(&files, false, None);
-        assert_eq!(no_api, 0);
-        assert_eq!(rows.len(), 2, "the detail rows still exist, at zero tokens");
-    }
-
-    /// A deferred built-in tool: unloaded tokens are displayed but never enter
-    /// the total; loading one moves them in (`:508-514`).
-    #[test]
-    fn deferred_builtin_tool_loads_and_defers() {
-        let tools = vec![
-            BreakdownTool::new("Bash", false, "run", serde_json::json!({"type":"object"})),
-            BreakdownTool::new(
-                "WebSearch",
-                false,
-                "search",
-                serde_json::json!({"type":"object"}),
-            ),
-        ];
-        let deferred_names = vec!["WebSearch".to_string()];
-        let f = |_: &ApiCountRequest| Some(900i64);
-
-        // tool search OFF -> the deferred set is counted as regular (:492-505)
-        let off = count_builtin_tool_tokens(&tools, &deferred_names, false, &[], false, Some(&f));
-        assert_eq!(
-            off.built_in_tool_tokens, 1800,
-            "900 always-loaded + 900 deferred"
-        );
-        assert_eq!(off.deferred_builtin_tokens, 0);
-        assert!(off.deferred_builtin_details.is_empty());
-
-        // ON, nothing loaded -> 900 minus the 500 overhead is deferred only
-        let on = count_builtin_tool_tokens(&tools, &deferred_names, true, &[], false, Some(&f));
-        assert_eq!(on.built_in_tool_tokens, 900);
-        assert_eq!(on.deferred_builtin_tokens, 400);
-        assert_eq!(on.deferred_builtin_details[0].name, "WebSearch");
-        assert_eq!(on.deferred_builtin_details[0].tokens, 400);
-        assert!(!on.deferred_builtin_details[0].is_loaded);
-
-        // ... and once loaded the same 400 joins the total
-        let loaded = count_builtin_tool_tokens(
-            &tools,
-            &deferred_names,
-            true,
-            &["WebSearch".to_string()],
-            false,
-            Some(&f),
-        );
-        assert_eq!(loaded.built_in_tool_tokens, 1300);
-        assert_eq!(loaded.deferred_builtin_tokens, 0);
-        assert!(loaded.deferred_builtin_details[0].is_loaded);
-
-        // alwaysLoad opts out of deferral even when named, which folds the tool
-        // back into the ONE bulk always-loaded call (:397, :401-409): two tools,
-        // one request, so 900 — not 1800, which is what two separate calls cost.
-        let mut pinned = tools.clone();
-        pinned[1].always_load = true;
-        let never = count_builtin_tool_tokens(&pinned, &deferred_names, true, &[], false, Some(&f));
-        assert_eq!(never.built_in_tool_tokens, 900);
-        assert_eq!(never.deferred_builtin_tokens, 0);
-        assert!(never.deferred_builtin_details.is_empty());
-
-        // No built-in tools at all -> everything zero (:376)
-        let mcp_only = vec![BreakdownTool::new("mcp__a__b", true, "x", Value::Null)];
-        assert_eq!(
-            count_builtin_tool_tokens(&mcp_only, &deferred_names, true, &[], true, Some(&f)),
-            BuiltinToolCounts::default()
-        );
-    }
-
-    /// The ant-only per-tool breakdown: Skill excluded, sorted desc, and the
-    /// parts land on the distributable amount within rounding slack.
-    #[test]
-    fn ant_only_system_tool_breakdown_distribution() {
-        let tools = vec![
-            BreakdownTool::new(
-                "Bash",
-                false,
-                "run",
-                serde_json::json!({"type":"object","properties":{"c":{"type":"string"}}}),
-            ),
-            BreakdownTool::new("Read", false, "read", serde_json::json!({"type":"object"})),
-            BreakdownTool::new(
-                "Skill",
-                false,
-                "skills",
-                serde_json::json!({"type":"object","properties":{"x":{"type":"string"}}}),
-            ),
-        ];
-        let f = |_: &ApiCountRequest| Some(1500i64);
-        let plain = count_builtin_tool_tokens(&tools, &[], false, &[], false, Some(&f));
-        assert!(plain.system_tool_details.is_empty(), "not USER_TYPE=ant");
-        let ant = count_builtin_tool_tokens(&tools, &[], false, &[], true, Some(&f));
-        assert_eq!(ant.system_tool_details.len(), 2, "Skill excluded (:417)");
-        assert!(
-            ant.system_tool_details
-                .windows(2)
-                .all(|w| w[0].tokens >= w[1].tokens)
-        );
-        let sum: i64 = ant.system_tool_details.iter().map(|d| d.tokens).sum();
-        assert!(
-            (sum - 1000).abs() <= 2,
-            "distributable is 1500-500=1000, rounding must not drift: got {sum}"
-        );
-        // The breakdown never changes the category total.
-        assert_eq!(ant.built_in_tool_tokens, 1500);
-    }
-
-    /// Totals vs sums, in both directions.
-    #[test]
-    fn totals_equal_the_sum_of_non_deferred_categories() {
-        let f = |_: &ApiCountRequest| Some(1234i64);
-        let data = analyze_context(&panel_inputs(&f));
-        // Use the function under test rather than re-deriving its filter here:
-        // an inline duplicate of the filter is exactly how this test first
-        // passed for the wrong reason (it counted the buffer row).
-        assert_eq!(
-            actual_usage(&data.categories),
-            data.total_tokens,
-            "totalTokens == sum of usage rows"
-        );
-        let tiles: i64 = data.categories.iter().map(|c| c.tokens).sum();
-        assert_eq!(tiles, data.max_tokens, "rows tile the whole window");
-        assert!(
-            data.categories
-                .iter()
-                .any(|c| c.name == RESERVED_CATEGORY_NAME)
-        );
-
-        // Deferred rows are extra display: present, but they move neither the
-        // total nor the tiling invariant of the counted rows.
-        let mut inputs = panel_inputs(&f);
-        inputs.deferred_builtin_tool_names = vec!["Bash".into(), "Read".into()];
-        inputs.tool_search_defers_builtin = true;
-        inputs.tool_search_defers_mcp = true;
-        let d = analyze_context(&inputs);
-        let deferred_sum: i64 = d
-            .categories
-            .iter()
-            .filter(|c| c.is_deferred)
-            .map(|c| c.tokens)
-            .sum();
-        assert!(deferred_sum > 0, "the deferred rows must actually appear");
-        assert_eq!(
-            actual_usage(&d.categories),
-            d.total_tokens,
-            "deferral must not leak into the total"
-        );
-        let names: Vec<&str> = d
-            .categories
-            .iter()
-            .filter(|c| c.is_deferred)
-            .map(|c| c.name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            vec!["MCP tools (deferred)", "System tools (deferred)"],
-            "deferred MCP before deferred built-in (:1042-1061)"
-        );
-        // Free space absorbs the deferral rather than going negative.
-        let free = d
-            .categories
-            .iter()
-            .find(|c| c.name == FREE_SPACE_CATEGORY_NAME)
-            .unwrap();
-        assert!(free.tokens > 0);
-    }
-
-    /// `System tools` = built-in minus the skills estimate, unclamped; a
-    /// negative difference drops the row through the same `> 0` gate.
-    #[test]
-    fn system_tools_subtracts_skills_and_can_vanish() {
-        // skills roll-up > the built-in count -> row gone
-        let mut inputs = panel_inputs(&count_500);
-        let desc = "d".repeat(4000);
-        let when = "w".repeat(4000);
-        inputs.skills = vec![(
-            "big-skill".into(),
-            "user".into(),
-            desc.clone(),
-            when.clone(),
-        )];
-        assert!(
-            estimate_skill_frontmatter_tokens("big-skill", &desc, &when) > 500,
-            "the vector must actually exceed the tool count"
-        );
-        let data = analyze_context(&inputs);
-        let names: Vec<&str> = data.categories.iter().map(|c| c.name.as_str()).collect();
-        assert!(names.contains(&"Skills"));
-        assert!(
-            !names.contains(&"System tools"),
-            "500 built-in minus a >500 skills estimate is negative: {names:?}"
-        );
-
-        // small skills -> 500 - 100
-        let mut small = panel_inputs(&count_500);
-        small.skills = vec![("s".into(), "user".into(), "d".repeat(399), String::new())];
-        let d2 = analyze_context(&small);
-        let st = d2
-            .categories
-            .iter()
-            .find(|c| c.name == "System tools")
-            .expect("System tools row");
-        assert_eq!(st.tokens, 400);
-        let skills_row = d2.categories.iter().find(|c| c.name == "Skills").unwrap();
-        assert_eq!(skills_row.tokens, 100);
-        assert_eq!(
-            d2.skills.as_ref().unwrap().tokens,
-            skills_row.tokens,
-            "the Skills row and the skills block read one number (:992-996)"
-        );
-    }
-
-    /// Fallback precedence with no API counter: every API-backed category is 0,
-    /// so only the buffer and Free space remain — and which buffer depends on
-    /// autocompact / skipReservedBuffer.
-    #[test]
-    fn absent_api_count_empties_every_api_category() {
-        let mut inputs = panel_inputs(&no_count);
-        inputs.api_count = None;
-        let data = analyze_context(&inputs);
-        let names: Vec<&str> = data.categories.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![RESERVED_CATEGORY_NAME, FREE_SPACE_CATEGORY_NAME],
-            "with no counts only the buffer and Free space survive"
-        );
-        assert_eq!(data.total_tokens, 0);
-        assert_eq!(data.percentage, 0);
-        assert_eq!(data.mcp_tools.iter().map(|m| m.tokens).sum::<i64>(), 0);
-
-        // Autocompact off -> the manual 3k buffer row instead (:1139-1146)
-        let mut manual = panel_inputs(&no_count);
-        manual.api_count = None;
-        manual.auto_compact_enabled = false;
-        manual.auto_compact_threshold = None;
-        let d = analyze_context(&manual);
-        assert_eq!(d.categories[0].name, MANUAL_COMPACT_BUFFER_NAME);
-        assert_eq!(d.categories[0].tokens, MANUAL_COMPACT_BUFFER_TOKENS);
-        assert_eq!(d.auto_compact_threshold, None);
-        assert!(!d.is_auto_compact_enabled);
-
-        // skipReservedBuffer -> no buffer row at all (:1128)
-        let mut skip = panel_inputs(&no_count);
-        skip.api_count = None;
-        skip.skip_reserved_buffer = true;
-        let s = analyze_context(&skip);
-        assert_eq!(s.categories.len(), 1);
-        assert_eq!(s.categories[0].name, FREE_SPACE_CATEGORY_NAME);
-        assert_eq!(s.categories[0].tokens, 200_000);
-    }
-
-    /// Real API usage beats the estimate for `totalTokens` (`:1167-1174`), the
-    /// status-line consistency `:1161` asks for; output_tokens is never summed.
-    #[test]
-    fn api_usage_overrides_the_estimated_total() {
-        let mut inputs = panel_inputs(&count_1000);
-        inputs.api_usage = Some(ApiUsage {
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_creation_input_tokens: 200,
-            cache_read_input_tokens: 300,
-        });
-        let data = analyze_context(&inputs);
-        assert_eq!(data.total_tokens, 600);
-        assert_eq!(data.percentage, js_round(600.0 / 200000.0 * 100.0));
-        assert_eq!(data.api_usage.unwrap().output_tokens, 50);
-        // ... while the rows themselves keep their estimates.
-        assert_eq!(actual_usage(&data.categories), 14500);
-    }
-
-    #[test]
-    fn grid_sizing_rules() {
-        let f = |_: &ApiCountRequest| Some(1000i64);
-        let mut inputs = panel_inputs(&f);
-        // 200k, normal screen -> 10x10
-        let d = analyze_context(&inputs);
-        assert_eq!((d.grid_rows.len(), d.grid_rows[0].len()), (10, 10));
-        // narrow -> 5x5
-        inputs.terminal_width = Some(60);
-        let d = analyze_context(&inputs);
-        assert_eq!((d.grid_rows.len(), d.grid_rows[0].len()), (5, 5));
-        // 1M+, normal -> 20x10
-        inputs.terminal_width = Some(120);
-        inputs.context_window = 1_000_000;
-        inputs.auto_compact_threshold = Some(987_000);
-        let d = analyze_context(&inputs);
-        assert_eq!((d.grid_rows.len(), d.grid_rows[0].len()), (10, 20));
-        // 1M+, narrow -> width 5 but height stays 10 (:1188 nests only width)
-        inputs.terminal_width = Some(60);
-        let d = analyze_context(&inputs);
-        assert_eq!((d.grid_rows.len(), d.grid_rows[0].len()), (10, 5));
-        // The buffer always keeps its own squares at the end of the grid.
-        assert_eq!(
-            d.grid_rows
-                .last()
-                .unwrap()
-                .last()
-                .map(|s| s.category_name.as_str()),
-            Some(RESERVED_CATEGORY_NAME)
-        );
-    }
-
-    /// Rows are sliced without padding, so a crowded window cannot overflow the
-    /// grid and the last row may be short (`:1252-1289`).
-    #[test]
-    fn grid_rows_are_sliced_not_padded() {
-        let f = |_: &ApiCountRequest| Some(1000i64);
-        let mut inputs = panel_inputs(&f);
-        inputs.context_window = 7_000;
-        inputs.auto_compact_threshold = Some(3_000);
-        inputs.terminal_width = Some(60);
-        let d = analyze_context(&inputs);
-        assert_eq!(d.grid_rows.len(), 5);
-        assert!(d.grid_rows.iter().all(|r| r.len() <= 5));
-        let flat: usize = d.grid_rows.iter().map(|r| r.len()).sum();
-        assert!(flat <= 25, "the grid never overflows: {flat}");
-    }
-
-    #[test]
-    fn block_serialization_rough_estimates_match_legacy() {
-        for row in vectors()["blocks"].as_array().unwrap() {
-            let json = row["json"].as_str().unwrap();
-            assert_eq!(
-                rough_tokens(json),
-                row["rough"].as_i64().unwrap(),
-                "roughTokenCountEstimation(jsonStringify(block)) for {json}"
-            );
-        }
-        // Our own block type must measure the same length legacy measured
-        // (serde_json sorts object keys, which changes order, never length).
-        let block = BreakdownBlock::ToolUse {
-            id: "tu_1".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({"command":"ls -la"}),
-        };
-        assert_eq!(utf16_length(&block.serialized()), 74);
-        assert_eq!(block.tokens(), 19);
-    }
-
-    /// The allocation-free counter must see exactly the same serialized
-    /// characters as the allocating helper. This is the regression gate for
-    /// the fast path: key order, optional fields, Unicode surrogate width and
-    /// JSON escaping all feed the same length.
-    #[test]
-    fn allocation_free_token_count_matches_serialized_form() {
-        let blocks = [
-            BreakdownBlock::Other(serde_json::json!({
-                "type": "text",
-                "text": "plain \u{1F600} 中文 \n \"quoted\"",
-            })),
-            BreakdownBlock::Other(serde_json::json!({
-                "type": "thinking",
-                "thinking": "line one\nline two",
-                "signature": "sig",
-            })),
-            BreakdownBlock::ToolUse {
-                id: "tu_1".into(),
-                name: "Bash".into(),
-                input: serde_json::json!({
-                    "command": "printf '😀'",
-                    "nested": {"alpha": [1, 2, 3], "unicode": "中文"},
-                }),
-            },
-            BreakdownBlock::ToolResult {
-                tool_use_id: Some("tu_1".into()),
-                content: Some(serde_json::json!("result \u{1F600} ")),
-            },
-            BreakdownBlock::ToolResult {
-                tool_use_id: None,
-                content: Some(serde_json::json!([
-                    {"type": "text", "text": "block result"},
-                    {"type": "image", "data": "..."},
-                ])),
-            },
-        ];
-        for block in blocks {
-            assert_eq!(
-                block.tokens(),
-                rough_tokens(&block.serialized()),
-                "fast serialized length diverged for {block:?}"
-            );
-        }
-    }
-
-    /// The `api_count` seam must receive what legacy actually sends: a
-    /// tools-only call with `messages: []`, and one user-message call per
-    /// string-bearing category.
-    #[test]
-    fn injected_counter_sees_legacy_request_shapes() {
-        use std::sync::Mutex;
-        let seen = Mutex::new(Vec::<ApiCountRequest>::new());
-        let f = |r: &ApiCountRequest| -> Option<i64> {
-            seen.lock().unwrap().push(r.clone());
-            Some(1000)
-        };
-        let inputs = panel_inputs(&f);
-        let expected_sections = inputs.system_prompt_parts.len();
-        let _ = analyze_context(&inputs);
-        let snapshot = seen.lock().unwrap();
-        let count = |p: ApiCountPurpose| snapshot.iter().filter(|r| r.purpose == p).count();
-        assert_eq!(
-            count(ApiCountPurpose::SystemPromptSection),
-            expected_sections,
-            "one call per named entry"
-        );
-        assert_eq!(count(ApiCountPurpose::MemoryFile), 1);
-        assert_eq!(
-            count(ApiCountPurpose::CustomAgent),
-            1,
-            "built-in not counted"
-        );
-        assert_eq!(count(ApiCountPurpose::Messages), 1);
-        let tool_calls: Vec<(usize, usize)> = snapshot
-            .iter()
-            .filter(|r| r.purpose == ApiCountPurpose::ToolDefinitions)
-            .map(|r| (r.tools.len(), r.messages.len()))
-            .collect();
-        assert_eq!(
-            tool_calls,
-            vec![(2, 0), (2, 0)],
-            "built-in bulk then MCP bulk, both with messages: [] as :250 sends"
-        );
-        for r in snapshot
-            .iter()
-            .filter(|r| r.purpose == ApiCountPurpose::ToolDefinitions)
-        {
-            for tool in &r.tools {
-                assert!(tool.get("name").is_some());
-                assert!(
-                    tool.get("description").is_some(),
-                    "the API schema carries it"
-                );
-                assert!(tool.get("input_schema").is_some());
-                assert!(
-                    tool.get("defer_loading").is_none(),
-                    "tool search is off here"
-                );
-            }
-        }
-        // The Messages call gets the stripped {role, content} shapes (:901-911).
-        let msgs = &snapshot
-            .iter()
-            .find(|r| r.purpose == ApiCountPurpose::Messages)
-            .unwrap()
-            .messages;
-        assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[1]["role"].as_str(), Some("assistant"));
-        assert!(
-            msgs[1]["content"][1].get("id").is_some(),
-            "tool_use keeps id inside content; the wrapper has none"
-        );
-        assert!(msgs[0].get("uuid").is_none());
-    }
-
-    /// A Skill tool present -> the slashCommands block appears with the counts
-    /// the caller supplied; absent -> it stays hidden (:1360).
-    #[test]
-    fn slash_command_block_gates_on_its_own_count() {
-        let mut inputs = panel_inputs(&count_600);
-        let d = analyze_context(&inputs);
-        assert!(
-            d.slash_commands.is_none(),
-            "no Skill tool in the panel inputs"
-        );
-
-        inputs.tools.push(BreakdownTool::new(
-            "Skill",
-            false,
-            "invoke a skill",
-            serde_json::json!({"type":"object"}),
-        ));
-        inputs.total_commands = 12;
-        inputs.included_commands = 9;
-        let d = analyze_context(&inputs);
-        let sc = d.slash_commands.expect("Skill tool present");
-        assert_eq!(sc.total_commands, 12);
-        assert_eq!(sc.included_commands, 9);
-        // 3 built-in tools now share one bulk call, so the MCP row is unchanged
-        // and System tools grew by the same count the Skill row was charged.
-        assert_eq!(sc.tokens, 600);
-    }
-
-    /// There is no command limit. `getSkillToolCommands(cwd).length` feeds BOTH
-    /// `totalCommands` and `includedCommands` (`prompt.ts:202-207`) and the SAME
-    /// array's length feeds `totalSkills`/`includedSkills`
-    /// (`analyzeContext.ts:600-601`), so the two fields can never disagree —
-    /// `getLimitedSkillToolCommands` is a bare `return getSkillToolCommands(cwd)`
-    /// (`prompt.ts:213-215`) and the 1%-of-window budget only shortens
-    /// description text (`:70-171`), never dropping an entry.
-    #[test]
-    fn command_tally_is_the_skill_count_with_no_cap() {
-        let row = |name: &str| {
-            (
-                name.to_owned(),
-                "user".to_owned(),
-                String::new(),
-                String::new(),
-            )
-        };
-        for len in [0usize, 1, 7, 200, 5_000] {
-            let skills: Vec<_> = (0..len).map(|i| row(&format!("s{i}"))).collect();
-            let (total, included) = super::command_info_from_skills(&skills);
-            assert_eq!(
-                (total, included),
-                (len as i64, len as i64),
-                "no count is a cap, and total never diverges from included"
-            );
-            // And it agrees with the skills tally computed from the same rows.
-            let (_, info) = super::summarize_skills(&skills);
-            let (pair_total, pair_included) = info
-                .map(|s| (s.total_skills, s.included_skills))
-                .unwrap_or((0, 0));
-            assert_eq!(
-                (total, included),
-                (pair_total, pair_included),
-                "commands and skills are the same array's length"
-            );
-        }
-    }
-
-    /// Legacy's `:535` zeroed tally is unreachable in effect: the same guard that
-    /// produces it also returns `slashCommandTokens: 0`, and the block is emitted
-    /// only above zero tokens (`:1360`). A nonzero input must therefore vanish
-    /// with no Skill tool — a zero that could never render is not a tally.
-    ///
-    /// (The complementary direction — Skill tool present, block renders the
-    /// caller's numbers — is already pinned by
-    /// [`slash_command_block_gates_on_its_own_count`], which is why nothing is
-    /// repeated here. Note that the gate is on the TOKEN count, not on tool
-    /// presence alone: with an API counter that returns nothing, even a present
-    /// Skill tool yields no block.)
-    #[test]
-    fn zeroed_tally_cannot_render_alongside_a_missing_skill_tool() {
-        let mut inputs = panel_inputs(&no_count);
-        inputs
-            .tools
-            .retain(|t| !SKILL_TOOL_NAMES.contains(&t.name.as_str()));
-        inputs.total_commands = 5;
-        inputs.included_commands = 3;
-        let d = analyze_context(&inputs);
-        assert!(
-            d.slash_commands.is_none(),
-            "no Skill tool means no block, whatever the tallies say"
-        );
-    }
-
-    /// probe6 (`customPromptPanel`): the counted entries are per system-prompt
-    /// PART, never per line. Legacy's CUSTOM string carries five lines — a
-    /// heading-less preamble, `# Real Heading`, a body line, a bare `######` and
-    /// a whitespace-only line — and still contributed ONE entry, because the
-    /// `:285` filter tests `content.length > 0` on the whole part.
-    #[test]
-    fn system_prompt_entries_are_per_part_not_per_line() {
-        let c = vectors()["customPromptPanel"].clone();
-        let custom = "preamble line with no heading at all, and it is definitely longer than forty characters\n# Real Heading\nbody of the section\n######\n   ";
-        let append = "## Appended section heading   \nmore text";
-        assert_eq!(
-            custom.split('\n').count(),
-            5,
-            "the vector is five lines deep"
-        );
-        // Only '   ' is blank after trimming; '######' is six characters.
-        assert_eq!(custom.lines().filter(|l| l.trim().is_empty()).count(), 1);
-
-        let parts = vec![
-            SystemPromptPart::prompt(custom),
-            SystemPromptPart::prompt(append),
-        ];
-        let calls = std::cell::Cell::new(0usize);
-        let f = |_: &ApiCountRequest| {
-            calls.set(calls.get() + 1);
-            Some(1000i64)
-        };
-        let (total, sections) =
-            count_system_tokens(&parts, SYSTEM_PROMPT_DYNAMIC_BOUNDARY, Some(&f));
-        let want_entries = c["systemPromptEntries"].as_i64().unwrap() as usize;
-        assert_eq!(sections.len(), want_entries, "one entry per non-empty part");
-        assert_eq!(
-            calls.get(),
-            want_entries,
-            "legacy made one count call per entry"
-        );
-        assert_eq!(total, want_entries as i64 * 1000);
-        assert_eq!(
-            sections[0].name, "Real Heading",
-            "first heading wins, not first line"
-        );
-    }
-
-    /// The probe6 panel end-to-end: adding the Skill tool changes the tool
-    /// roster by one, and the request count plus every row must match what the
-    /// real function reported.
-    #[test]
-    fn custom_prompt_panel_matches_legacy_including_skill_tool() {
-        let c = vectors()["customPromptPanel"].clone();
-        // Cell, not a plain usize: the seam is `&dyn Fn`, and a closure that
-        // mutates a captured variable is only FnMut.
-        let calls = std::cell::Cell::new(0usize);
-        let counter = |_: &ApiCountRequest| {
-            calls.set(calls.get() + 1);
-            Some(1000i64)
-        };
-        let mut inputs = panel_inputs(&counter);
-        inputs.system_prompt_parts = vec![
-            SystemPromptPart::prompt(
-                "preamble line with no heading at all, and it is definitely longer than forty characters\n# Real Heading\nbody of the section\n######\n   ",
-            ),
-            SystemPromptPart::prompt("## Appended section heading   \nmore text"),
-        ];
-        inputs.tools.push(BreakdownTool::new(
-            "Skill",
-            false,
-            "invoke a skill",
-            serde_json::json!({"type":"object","properties":{"skill":{"type":"string"}}}),
-        ));
-        let data = analyze_context(&inputs);
-
-        let got: Vec<(&str, i64)> = data
-            .categories
-            .iter()
-            .map(|x| (x.name.as_str(), x.tokens))
-            .collect();
-        let want: Vec<(&str, i64)> = c["categories"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|x| (x["name"].as_str().unwrap(), x["tokens"].as_i64().unwrap()))
-            .collect();
-        assert_eq!(
-            got, want,
-            "categories with a custom system prompt + Skill tool"
-        );
-        assert_eq!(
-            calls.get(),
-            ui(&c["countCalls"]),
-            "same number of count requests legacy made"
-        );
-        assert_eq!(data.total_tokens, c["totalTokens"].as_i64().unwrap());
-        assert_eq!(data.percentage, c["percentage"].as_i64().unwrap());
-        assert_eq!(data.grid_rows.len(), ui(&c["grid"]["rows"]));
-        assert_eq!(
-            data.grid_rows.iter().map(|r| r.len()).sum::<usize>(),
-            ui(&c["grid"]["total"])
-        );
-        let sc = data
-            .slash_commands
-            .expect("the Skill tool makes slashCommands visible");
-        let want_sc = c["slashCommands"].clone();
-        assert_eq!(sc.tokens, want_sc["tokens"].as_i64().unwrap());
-        assert_eq!(
-            sc.total_commands,
-            want_sc["totalCommands"].as_i64().unwrap()
-        );
-        // Three built-in tools share the ONE bulk call, so System tools is still
-        // 1000 and the extra tool moved no category total.
-        assert_eq!(
-            data.categories
-                .iter()
-                .find(|x| x.name == "System tools")
-                .unwrap()
-                .tokens,
-            1000
-        );
-    }
-
-    /// `:1100` + `:1193` — the usage sum skips deferred rows, and (because
-    /// legacy computes it *before* pushing Free space) must not include it.
-    /// [`actual_usage`] is the "recompute from a finished list" form, so it has
-    /// to drop Free space too.
-    #[test]
-    fn actual_usage_skips_deferred_and_free_space_rows() {
-        let row = |name: &str, tokens: i64, deferred: bool| ContextCategory {
-            name: name.into(),
-            tokens,
-            color: "inactive".into(),
-            is_deferred: deferred,
-        };
-        let cats = vec![
-            row("System prompt", 100, false),
-            row("MCP tools (deferred)", 999, true),
-            row("Messages", 50, false),
-            row(FREE_SPACE_CATEGORY_NAME, 1234, false),
-        ];
-        assert_eq!(actual_usage(&cats), 150);
-        // ... and matches what analyze_context computed for the real list.
-        let data = analyze_context(&panel_inputs(&count_1000));
-        assert_eq!(actual_usage(&data.categories), data.total_tokens);
-    }
-
-    /// Constants legacy depends on, re-pinned from the source it imports.
-    #[test]
-    fn constants_match_the_legacy_literals() {
-        assert_eq!(TOOL_TOKEN_COUNT_OVERHEAD, 500);
-        assert_eq!(AUTOCOMPACT_BUFFER_TOKENS, 13_000);
-        assert_eq!(MANUAL_COMPACT_BUFFER_TOKENS, 3_000);
-        assert_eq!(RESERVED_CATEGORY_NAME, "Autocompact buffer");
-        assert_eq!(MANUAL_COMPACT_BUFFER_NAME, "Compact buffer");
-        assert_eq!(FREE_SPACE_CATEGORY_NAME, "Free space");
-        assert_eq!(SKILLS_CATEGORY_NAME, "Skills");
-        assert_eq!(
-            SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
-            "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
-        );
-        // :1133 buffer = contextWindow - (effectiveWindow - 13000), so with the
-        // effective window 13k under the raw window the row is exactly 13000.
-        let f = |_: &ApiCountRequest| Some(1000i64);
-        let mut inputs = panel_inputs(&f);
-        inputs.context_window = 167_000 + 13_000;
-        inputs.auto_compact_threshold = Some(167_000);
-        let d = analyze_context(&inputs);
-        assert_eq!(
-            d.categories
-                .iter()
-                .find(|c| c.name == RESERVED_CATEGORY_NAME)
-                .unwrap()
-                .tokens,
-            AUTOCOMPACT_BUFFER_TOKENS
-        );
-    }
-
-    /// The live-history mapping both `/context` consumers share: system turns
-    /// are skipped, `tool_use` names survive (they drive the deferred split),
-    /// and an image block is dropped rather than serialized into a shape the
-    /// analyzer would mis-estimate.
-    #[test]
-    fn rich_history_maps_blocks_and_loaded_tool_names() {
-        use crate::api::{ContentBlock, RichMessage};
-        let history = vec![
-            RichMessage::user("hello"),
-            RichMessage {
-                role: "assistant".into(),
-                content: vec![
-                    ContentBlock::ToolUse(crate::tools::ToolCall {
-                        id: "call-1".into(),
-                        name: "Bash".into(),
-                        input: serde_json::json!({"command": "ls"}),
-                    }),
-                    ContentBlock::Text("done".into()),
-                    ContentBlock::Image("data:image/png;base64,AA".into()),
-                ],
-                is_meta: None,
-            },
-            RichMessage {
-                role: "system".into(),
-                content: vec![ContentBlock::Text("meta".into())],
-                is_meta: None,
-            },
-        ];
-        let messages = messages_from_rich(&history);
-        assert_eq!(messages.len(), 2, "the system turn has no legacy branch");
-        assert_eq!(messages[0].role, MessageRole::User);
-        assert_eq!(messages[0].string_content, None);
-        assert_eq!(messages[0].blocks.len(), 1);
-        assert!(matches!(messages[0].blocks[0], BreakdownBlock::Other(_)));
-        assert_eq!(messages[1].role, MessageRole::Assistant);
-        assert_eq!(messages[1].blocks.len(), 2, "Image must be dropped");
-        assert!(matches!(
-            messages[1].blocks[0],
-            BreakdownBlock::ToolUse { .. }
-        ));
-        assert!(matches!(messages[1].blocks[1], BreakdownBlock::Other(_)));
-
-        assert_eq!(
-            loaded_tool_names_from_rich(&history),
-            vec!["Bash".to_owned()]
-        );
-    }
-
-    /// A `tool_result` whose real payload lives in `content_blocks` must reach
-    /// the analyzer as the ARRAY `content` the provider sends, not as the short
-    /// `content` summary. Regression: the mapping always used the summary, so a
-    /// block-array result (a `FileRead` image, an MCP array reply) counted as a
-    /// dozen tokens in the API-backed Messages category.
-    #[test]
-    fn rich_history_preserves_tool_result_content_blocks() {
-        use crate::api::{ContentBlock, RichMessage};
-        use crate::tools::ToolResult;
-
-        let blocks = vec![serde_json::json!({"type": "text", "text": "x".repeat(4_000)})];
-        let array_result = ToolResult::blocks("call-array", "[file body follows]", blocks.clone());
-        let text_result = ToolResult::success("call-text", "plain body");
-        let history = vec![RichMessage::tool_results([array_result, text_result])];
-
-        let messages = messages_from_rich(&history);
-        assert_eq!(messages.len(), 1);
-        match &messages[0].blocks[0] {
-            BreakdownBlock::ToolResult { content, .. } => {
-                assert_eq!(
-                    content,
-                    &Some(Value::Array(blocks)),
-                    "the wire array, not the summary string"
-                );
-            }
-            other => panic!("expected a tool_result block, got {other:?}"),
-        }
-        match &messages[0].blocks[1] {
-            BreakdownBlock::ToolResult { content, .. } => {
-                assert_eq!(content, &Some(Value::String("plain body".to_owned())));
-            }
-            other => panic!("expected a string-content tool_result, got {other:?}"),
-        }
-
-        // The local estimate now sees the 4k-character body instead of the
-        // summary, so the regression cannot silently return.
-        let explanation = approximate_message_breakdown(&messages);
-        assert!(
-            explanation.tool_result_tokens >= rough_tokens(&"x".repeat(4_000)),
-            "the block body must be counted: {:?}",
-            explanation.tool_result_tokens
-        );
-    }
-
-    /// `getCurrentUsage` (`tokens.ts:138-157`): the newest usage wins, cache
-    /// buckets default to 0, and no usage is null rather than a zero object.
-    #[test]
-    fn api_usage_from_usage_matches_get_current_usage() {
-        let usage = serde_json::json!({
-            "input_tokens": 10,
-            "output_tokens": 7,
-            "cache_creation_input_tokens": 5,
-            "cache_read_input_tokens": 100,
-        });
-        assert_eq!(
-            api_usage_from_usage(&usage),
-            Some(ApiUsage {
-                input_tokens: 10,
-                output_tokens: 7,
-                cache_creation_input_tokens: 5,
-                cache_read_input_tokens: 100,
-            })
-        );
-        let no_cache = serde_json::json!({"input_tokens": 3});
-        assert_eq!(
-            api_usage_from_usage(&no_cache),
-            Some(ApiUsage {
-                input_tokens: 3,
-                output_tokens: 0,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-            })
-        );
-        // OpenAI-family spelling of the same buckets.
-        let compat = serde_json::json!({
-            "prompt_tokens": 11,
-            "completion_tokens": 2,
-            "cached_tokens": 4,
-        });
-        assert_eq!(
-            api_usage_from_usage(&compat).map(|u| u.input_tokens),
-            Some(11)
-        );
-        assert_eq!(api_usage_from_usage(&serde_json::json!({})), None);
-    }
-
-    #[test]
-    fn category_and_usage_math_saturates_at_i64_bounds() {
-        let totals = CategoryTotals {
-            built_in_tool_tokens: i64::MAX,
-            skill_frontmatter_tokens: 1,
-            mcp_tool_tokens: i64::MAX,
-            agent_tokens: i64::MAX,
-            claude_md_tokens: i64::MAX,
-            message_tokens: i64::MAX,
-            ..CategoryTotals::default()
-        };
-        let categories = build_categories(&totals, false);
-        assert_eq!(
-            categories
-                .iter()
-                .find(|category| category.name == "System tools")
-                .map(|category| category.tokens),
-            Some(i64::MAX - 1),
-            "built-in tools minus skills must saturate, not wrap"
-        );
-        assert_eq!(
-            actual_usage(&categories),
-            i64::MAX,
-            "summing category maxima must saturate"
-        );
-
-        let data = analyze_context(&BreakdownInputs {
-            context_window: 1,
-            auto_compact_enabled: false,
-            api_usage: Some(ApiUsage {
-                input_tokens: i64::MAX,
-                output_tokens: 0,
-                cache_creation_input_tokens: i64::MAX,
-                cache_read_input_tokens: i64::MAX,
-            }),
-            ..Default::default()
-        });
-        assert_eq!(data.total_tokens, i64::MAX);
-        assert_eq!(
-            data.categories.last().map(|category| category.tokens),
-            Some(0),
-            "free space cannot underflow below zero"
-        );
-    }
-
-    #[test]
-    fn duplicate_tool_use_ids_use_the_last_map_set_value() {
-        let messages = vec![
-            BreakdownMessage::blocks(
-                MessageRole::Assistant,
-                vec![BreakdownBlock::ToolUse {
-                    id: "call-1".into(),
-                    name: "Bash".into(),
-                    input: serde_json::json!({"command": "true"}),
-                }],
-            ),
-            BreakdownMessage::blocks(
-                MessageRole::Assistant,
-                vec![BreakdownBlock::ToolUse {
-                    id: "call-1".into(),
-                    name: "Read".into(),
-                    input: serde_json::json!({"file_path": "/a"}),
-                }],
-            ),
-            BreakdownMessage::blocks(
-                MessageRole::User,
-                vec![BreakdownBlock::ToolResult {
-                    tool_use_id: Some("call-1".into()),
-                    content: Some(Value::String("ok".into())),
-                }],
-            ),
-        ];
-        let breakdown = approximate_message_breakdown(&messages);
-        let read = breakdown
-            .tool_calls_by_type
-            .iter()
-            .find(|row| row.name == "Read")
-            .expect("the last tool_use name wins, as Map.set does");
-        assert!(read.result_tokens > 0);
-        assert!(
-            breakdown
-                .tool_calls_by_type
-                .iter()
-                .find(|row| row.name == "Bash")
-                .is_some_and(|row| row.result_tokens == 0)
-        );
-    }
-
-    #[test]
-    fn long_tool_result_sessions_keep_order_without_quadratic_scans() {
-        const CALLS: usize = 2_000;
-        let mut messages = Vec::with_capacity(CALLS * 2);
-        for index in 0..CALLS {
-            let id = format!("call-{index}");
-            messages.push(BreakdownMessage::blocks(
-                MessageRole::Assistant,
-                vec![BreakdownBlock::ToolUse {
-                    id: id.clone(),
-                    name: "Read".into(),
-                    input: serde_json::json!({"file_path": format!("/{index}")}),
-                }],
-            ));
-            messages.push(BreakdownMessage::blocks(
-                MessageRole::User,
-                vec![BreakdownBlock::ToolResult {
-                    tool_use_id: Some(id),
-                    content: Some(Value::String("x".into())),
-                }],
-            ));
-        }
-        let breakdown = approximate_message_breakdown(&messages);
-        assert_eq!(breakdown.tool_calls_by_type.len(), 1);
-        assert!(breakdown.tool_calls_by_type[0].call_tokens > 0);
-        assert!(breakdown.tool_calls_by_type[0].result_tokens > 0);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

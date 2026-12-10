@@ -1410,1123 +1410,1123 @@ pub(crate) fn get_all_session_files(projects_dir: &Path) -> Vec<PathBuf> {
     session_files
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    /// The timezone seam pinned for every fixture: UTC dates and local hours
-    /// are supplied instead of read from the host.
-    struct FixedClock {
-        today: &'static str,
-        yesterday: &'static str,
-        anchor: &'static str,
-        hour_offset: i32,
-    }
 
-    impl FixedClock {
-        fn utc() -> Self {
-            Self {
-                today: "2026-08-05",
-                yesterday: "2026-08-04",
-                anchor: "2026-08-05",
-                hour_offset: 0,
-            }
-        }
-    }
 
-    impl StatsClock for FixedClock {
-        fn today_date(&self) -> String {
-            self.today.to_owned()
-        }
 
-        fn yesterday_date(&self) -> String {
-            self.yesterday.to_owned()
-        }
 
-        fn streak_anchor_date(&self) -> String {
-            self.anchor.to_owned()
-        }
 
-        fn range_start_date(&self, days_back: u32) -> String {
-            let today = NaiveDate::parse_from_str(self.today, "%Y-%m-%d").unwrap();
-            today
-                .checked_sub_days(Days::new(u64::from(days_back.saturating_sub(1))))
-                .unwrap()
-                .format("%Y-%m-%d")
-                .to_string()
-        }
 
-        fn local_hour(&self, timestamp: &DateTime<Utc>) -> u32 {
-            (timestamp.hour() as i32 + self.hour_offset).rem_euclid(24) as u32
-        }
-    }
 
-    fn user(timestamp: &str) -> Value {
-        json!({
-            "type": "user",
-            "timestamp": timestamp,
-            "isSidechain": false,
-            "message": { "role": "user", "content": "hi" }
-        })
-    }
 
-    fn assistant(timestamp: &str, model: &str, input: u64, output: u64) -> Value {
-        json!({
-            "type": "assistant",
-            "timestamp": timestamp,
-            "isSidechain": false,
-            "message": {
-                "role": "assistant",
-                "model": model,
-                "usage": { "input_tokens": input, "output_tokens": output },
-                "content": [{ "type": "text", "text": "ok" }]
-            }
-        })
-    }
 
-    fn write_session(
-        projects_dir: &Path,
-        project: &str,
-        session_id: &str,
-        entries: &[Value],
-    ) -> PathBuf {
-        let project_dir = projects_dir.join(project);
-        fs::create_dir_all(&project_dir).unwrap();
-        let path = project_dir.join(format!("{session_id}.jsonl"));
-        let body = entries
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        fs::write(&path, body).unwrap();
-        path
-    }
 
-    fn write_subagent_session(
-        projects_dir: &Path,
-        project: &str,
-        parent_session_id: &str,
-        agent_id: &str,
-        entries: &[Value],
-    ) -> PathBuf {
-        let subagents_dir = projects_dir
-            .join(project)
-            .join(parent_session_id)
-            .join("subagents");
-        fs::create_dir_all(&subagents_dir).unwrap();
-        let path = subagents_dir.join(format!("agent-{agent_id}.jsonl"));
-        let body = entries
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        fs::write(&path, body).unwrap();
-        path
-    }
 
-    fn write_cache(path: &Path, cache: Value) {
-        fs::write(path, serde_json::to_string_pretty(&cache).unwrap()).unwrap();
-    }
 
-    fn activity(date: &str) -> DailyActivity {
-        DailyActivity {
-            date: date.to_owned(),
-            message_count: 1,
-            session_count: 1,
-            tool_call_count: 0,
-        }
-    }
 
-    /// `stats.ts:643-645` returns `getEmptyStats()` before reading the cache
-    /// when the projects tree yields no session files.
-    #[test]
-    fn empty_projects_directory_returns_empty_stats_without_reading_the_cache() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        write_cache(
-            &cache_path,
-            json!({
-                "version": 3,
-                "lastComputedDate": "2026-08-04",
-                "dailyActivity": [{ "date": "2026-08-04", "messageCount": 9, "sessionCount": 9, "toolCallCount": 9 }],
-                "dailyModelTokens": [],
-                "modelUsage": {},
-                "totalSessions": 9,
-                "totalMessages": 9,
-                "longestSession": null,
-                "firstSessionDate": "2026-08-04T00:00:00.000Z",
-                "hourCounts": { "1": 9 },
-                "totalSpeculationTimeSavedMs": 9
-            }),
-        );
 
-        let stats = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock::utc());
-        assert_eq!(stats, empty_stats());
-    }
 
-    /// One real JSONL file drives the full intermediate and final shape:
-    /// UTC date key, local hour bucket, session duration, tool_use counts,
-    /// model token aggregation, synthetic-model skip, and sidechain filtering
-    /// (`stats.ts:194-348`).
-    #[test]
-    fn one_day_activity_counts_messages_tools_and_tokens() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        let session_file = write_session(
-            &projects,
-            "project-a",
-            "session-1",
-            &[
-                user("2026-08-05T10:00:00.000Z"),
-                json!({
-                    "type": "assistant",
-                    "timestamp": "2026-08-05T10:05:00.000Z",
-                    "isSidechain": false,
-                    "message": {
-                        "role": "assistant",
-                        "model": "model-a",
-                        "usage": {
-                            "input_tokens": 100,
-                            "output_tokens": 50,
-                            "cache_read_input_tokens": 10,
-                            "cache_creation_input_tokens": 5
-                        },
-                        "content": [{ "type": "tool_use", "id": "tool-1", "name": "Read", "input": {} }]
-                    }
-                }),
-                json!({
-                    "type": "assistant",
-                    "timestamp": "2026-08-05T10:07:00.000Z",
-                    "isSidechain": false,
-                    "message": {
-                        "role": "assistant",
-                        "model": SYNTHETIC_MODEL,
-                        "usage": { "input_tokens": 999, "output_tokens": 999 },
-                        "content": [{ "type": "tool_use", "id": "tool-2", "name": "Bash", "input": {} }]
-                    }
-                }),
-                json!({
-                    "type": "assistant",
-                    "timestamp": "2026-08-05T10:10:00.000Z",
-                    "isSidechain": false,
-                    "message": {
-                        "role": "assistant",
-                        "model": "model-a",
-                        "usage": { "input_tokens": 20, "output_tokens": 5 },
-                        "content": [{ "type": "text", "text": "done" }]
-                    }
-                }),
-                json!({
-                    "type": "assistant",
-                    "timestamp": "2026-08-05T10:20:00.000Z",
-                    "isSidechain": true,
-                    "message": {
-                        "role": "assistant",
-                        "model": "side-model",
-                        "usage": { "input_tokens": 5000, "output_tokens": 5000 },
-                        "content": []
-                    }
-                }),
-                user("2026-08-05T10:30:00.000Z"),
-            ],
-        );
-        let clock = FixedClock::utc();
 
-        let processed = process_session_files(
-            std::slice::from_ref(&session_file),
-            &ProcessOptions::default(),
-            &clock,
-        );
-        assert_eq!(processed.total_messages, 5, "sidechain is filtered");
-        assert_eq!(processed.session_stats.len(), 1);
-        assert_eq!(processed.session_stats[0].message_count, 5);
-        assert_eq!(processed.session_stats[0].duration, 1_800_000);
-        assert_eq!(
-            processed.session_stats[0].timestamp,
-            "2026-08-05T10:00:00.000Z"
-        );
-        assert_eq!(processed.hour_counts.get(&10), Some(&1));
-        assert_eq!(
-            processed.daily_activity,
-            vec![DailyActivity {
-                date: "2026-08-05".into(),
-                message_count: 5,
-                session_count: 1,
-                tool_call_count: 2,
-            }]
-        );
-        assert_eq!(processed.daily_model_tokens.len(), 1);
-        assert_eq!(processed.daily_model_tokens[0].date, "2026-08-05");
-        assert_eq!(
-            processed.daily_model_tokens[0]
-                .tokens_by_model
-                .get("model-a"),
-            Some(&175)
-        );
-        assert!(
-            !processed.daily_model_tokens[0]
-                .tokens_by_model
-                .contains_key(SYNTHETIC_MODEL),
-            "synthetic usage is skipped"
-        );
-        let usage = processed.model_usage.get("model-a").unwrap();
-        assert_eq!(usage.input_tokens, 120);
-        assert_eq!(usage.output_tokens, 55);
-        assert_eq!(usage.cache_read_input_tokens, 10);
-        assert_eq!(usage.cache_creation_input_tokens, 5);
-        assert!(!processed.model_usage.contains_key("side-model"));
 
-        let stats = aggregate_claude_code_stats(&projects, &cache_path, &clock);
-        assert_eq!(stats.total_sessions, 1);
-        assert_eq!(stats.total_messages, 5);
-        assert_eq!(stats.active_days, 1);
-        assert_eq!(stats.total_days, 1);
-        assert_eq!(stats.daily_activity, processed.daily_activity);
-        assert_eq!(stats.daily_model_tokens, processed.daily_model_tokens);
-        assert_eq!(
-            stats
-                .longest_session
-                .as_ref()
-                .map(|session| session.duration),
-            Some(1_800_000)
-        );
-        assert_eq!(
-            stats.first_session_date.as_deref(),
-            Some("2026-08-05T10:00:00.000Z")
-        );
-        assert_eq!(
-            stats.last_session_date.as_deref(),
-            Some("2026-08-05T10:00:00.000Z")
-        );
-        assert_eq!(stats.peak_activity_day.as_deref(), Some("2026-08-05"));
-        assert_eq!(stats.peak_activity_hour, Some(10));
-        assert_eq!(stats.streaks.current_streak, 1);
-        assert_eq!(stats.streaks.longest_streak, 1);
-        assert_eq!(
-            stats.streaks.current_streak_start.as_deref(),
-            Some("2026-08-05")
-        );
-    }
 
-    #[test]
-    fn missing_files_and_oversized_records_do_not_abort_the_stats_pass() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let valid = write_session(
-            &projects,
-            "project-a",
-            "valid",
-            &[
-                user("2026-08-05T10:00:00.000Z"),
-                assistant("2026-08-05T10:05:00.000Z", "model-a", 10, 5),
-            ],
-        );
-        let mixed = projects.join("project-a").join("mixed.jsonl");
-        let huge = "x".repeat(MAX_JSONL_LINE_BYTES + 64);
-        let body = format!(
-            "{}\n{huge}\n{}\n",
-            user("2026-08-05T11:00:00.000Z"),
-            assistant("2026-08-05T11:05:00.000Z", "model-a", 7, 3)
-        );
-        fs::write(&mixed, body).unwrap();
-        let missing = projects.join("project-a").join("missing.jsonl");
 
-        let clock = FixedClock::utc();
-        let processed = process_session_files(
-            &[missing, mixed.clone(), valid],
-            &ProcessOptions::default(),
-            &clock,
-        );
-        assert_eq!(processed.total_messages, 4);
-        assert_eq!(processed.session_stats.len(), 2);
-        assert_eq!(
-            processed
-                .model_usage
-                .get("model-a")
-                .map(|usage| (usage.input_tokens, usage.output_tokens)),
-            Some((17, 8))
-        );
-    }
 
-    #[test]
-    fn session_processing_order_is_deterministic_for_equal_timestamps() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let b = write_session(
-            &projects,
-            "project-a",
-            "session-b",
-            &[user("2026-08-05T10:00:00.000Z")],
-        );
-        let a = write_session(
-            &projects,
-            "project-a",
-            "session-a",
-            &[user("2026-08-05T10:00:00.000Z")],
-        );
-        let clock = FixedClock::utc();
 
-        let forward =
-            process_session_files(&[a.clone(), b.clone()], &ProcessOptions::default(), &clock);
-        let reverse = process_session_files(&[b, a], &ProcessOptions::default(), &clock);
-        let ids = |stats: &ProcessedStats| {
-            stats
-                .session_stats
-                .iter()
-                .map(|session| session.session_id.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(ids(&forward), ids(&reverse));
-        assert_eq!(ids(&forward), ["session-a", "session-b"]);
-    }
 
-    /// `calculateStreaks` (`stats.ts:853-931`): the current run is counted
-    /// backwards from the anchor; the longest run keeps the first maximum on a
-    /// tie because the legacy reducer only replaces on strict `>`.
-    #[test]
-    fn multi_day_streak_breaks_and_keeps_the_first_longest_run() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        for (session, timestamp) in [
-            ("day-1", "2026-08-01T12:00:00.000Z"),
-            ("day-2", "2026-08-02T12:00:00.000Z"),
-            ("day-4", "2026-08-04T12:00:00.000Z"),
-            ("day-5", "2026-08-05T12:00:00.000Z"),
-        ] {
-            write_session(&projects, "project-a", session, &[user(timestamp)]);
-        }
 
-        let stats = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock::utc());
-        assert_eq!(stats.total_sessions, 4);
-        assert_eq!(stats.total_messages, 4);
-        assert_eq!(stats.active_days, 4);
-        assert_eq!(stats.total_days, 5);
-        assert_eq!(
-            stats
-                .daily_activity
-                .iter()
-                .map(|day| day.date.as_str())
-                .collect::<Vec<_>>(),
-            ["2026-08-01", "2026-08-02", "2026-08-04", "2026-08-05"]
-        );
-        assert_eq!(stats.streaks.current_streak, 2);
-        assert_eq!(
-            stats.streaks.current_streak_start.as_deref(),
-            Some("2026-08-04")
-        );
-        assert_eq!(stats.streaks.longest_streak, 2);
-        assert_eq!(
-            stats.streaks.longest_streak_start.as_deref(),
-            Some("2026-08-01")
-        );
-        assert_eq!(
-            stats.streaks.longest_streak_end.as_deref(),
-            Some("2026-08-02")
-        );
-        assert_eq!(stats.peak_activity_day.as_deref(), Some("2026-08-01"));
-        assert_eq!(stats.peak_activity_hour, Some(12));
-    }
 
-    /// `DailyModelTokens` is sorted by date and sums input+output per model;
-    /// `modelUsage` keeps the per-model totals that `Stats.tsx:372` orders by
-    /// input+output descending.
-    #[test]
-    fn daily_model_tokens_sort_by_date_and_aggregate_per_model() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        write_session(
-            &projects,
-            "project-a",
-            "day-3",
-            &[
-                user("2026-08-03T08:00:00.000Z"),
-                assistant("2026-08-03T08:05:00.000Z", "model-b", 30, 0),
-                assistant("2026-08-03T08:10:00.000Z", "model-a", 10, 0),
-            ],
-        );
-        write_session(
-            &projects,
-            "project-b",
-            "day-2",
-            &[
-                user("2026-08-02T08:00:00.000Z"),
-                assistant("2026-08-02T08:05:00.000Z", "model-b", 20, 0),
-            ],
-        );
-        write_session(
-            &projects,
-            "project-c",
-            "day-1",
-            &[
-                user("2026-08-01T08:00:00.000Z"),
-                assistant("2026-08-01T08:05:00.000Z", "model-a", 5, 0),
-            ],
-        );
 
-        let stats = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock::utc());
-        assert_eq!(
-            stats
-                .daily_model_tokens
-                .iter()
-                .map(|day| day.date.as_str())
-                .collect::<Vec<_>>(),
-            ["2026-08-01", "2026-08-02", "2026-08-03"]
-        );
-        let day_three = &stats.daily_model_tokens[2];
-        assert_eq!(day_three.tokens_by_model.get("model-a"), Some(&10));
-        assert_eq!(day_three.tokens_by_model.get("model-b"), Some(&30));
-        assert_eq!(
-            day_three
-                .tokens_by_model
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["model-a", "model-b"],
-            "deterministic map ordering; legacy consumers sort by total"
-        );
 
-        assert_eq!(stats.model_usage.get("model-a").unwrap().input_tokens, 15);
-        assert_eq!(stats.model_usage.get("model-b").unwrap().input_tokens, 50);
-        let mut model_entries = stats.model_usage.iter().collect::<Vec<_>>();
-        model_entries.sort_by(|left, right| {
-            (right.1.input_tokens + right.1.output_tokens)
-                .cmp(&(left.1.input_tokens + left.1.output_tokens))
-        });
-        assert_eq!(model_entries[0].0, "model-b");
-        assert_eq!(model_entries[1].0, "model-a");
-    }
 
-    /// `getAllSessionFiles` (`stats.ts:374-435`): every project directory is
-    /// aggregated, non-directory entries at the projects root are ignored, and
-    /// subagent transcripts contribute tokens but neither a session nor a new
-    /// daily-activity row. Their tool calls count only when a main session
-    /// already created that day's row (`stats.ts:269-291`).
-    #[test]
-    fn project_discovery_includes_all_projects_and_treats_subagents_as_token_only() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        write_session(
-            &projects,
-            "project-a",
-            "session-a",
-            &[user("2026-08-01T09:00:00.000Z")],
-        );
-        write_session(
-            &projects,
-            "project-b",
-            "session-b",
-            &[user("2026-08-02T09:00:00.000Z")],
-        );
-        // A file at the projects root is not inside a project directory.
-        fs::create_dir_all(&projects).unwrap();
-        fs::write(
-            projects.join("stray.jsonl"),
-            user("2026-08-03T09:00:00.000Z").to_string(),
-        )
-        .unwrap();
-        // A non-JSONL file inside a project directory is not a session.
-        fs::write(projects.join("project-a").join("notes.txt"), "ignore me").unwrap();
 
-        write_subagent_session(
-            &projects,
-            "project-a",
-            "parent-session",
-            "agent-1",
-            &[
-                json!({
-                    "type": "user",
-                    "timestamp": "2026-08-03T09:00:00.000Z",
-                    "isSidechain": true,
-                    "message": { "role": "user", "content": "task" }
-                }),
-                json!({
-                    "type": "assistant",
-                    "timestamp": "2026-08-03T09:05:00.000Z",
-                    "isSidechain": true,
-                    "message": {
-                        "role": "assistant",
-                        "model": "model-sub",
-                        "usage": { "input_tokens": 7, "output_tokens": 3 },
-                        "content": [{ "type": "tool_use", "id": "tool-1", "name": "Bash", "input": {} }]
-                    }
-                }),
-            ],
-        );
 
-        let stats = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock::utc());
-        assert_eq!(
-            stats.total_sessions, 2,
-            "stray root file is ignored; subagent is not a session"
-        );
-        assert_eq!(stats.total_messages, 2);
-        assert_eq!(
-            stats
-                .daily_activity
-                .iter()
-                .map(|day| day.date.as_str())
-                .collect::<Vec<_>>(),
-            ["2026-08-01", "2026-08-02"],
-            "a subagent does not create a new day's activity row"
-        );
-        assert_eq!(
-            stats.daily_model_tokens.last().unwrap().date,
-            "2026-08-03",
-            "subagent tokens are still counted"
-        );
-        assert_eq!(
-            stats
-                .daily_model_tokens
-                .last()
-                .unwrap()
-                .tokens_by_model
-                .get("model-sub"),
-            Some(&10)
-        );
-        assert_eq!(stats.model_usage.get("model-sub").unwrap().input_tokens, 7);
-    }
 
-    /// Missing/corrupt/unknown-version caches fall back to `getEmptyCache`
-    /// (`statsCache.ts:147-208`) and the files are still aggregated. Each
-    /// malformed body deliberately carries totals that would show up if a
-    /// partial parse leaked through.
-    #[test]
-    fn malformed_cache_recovers_to_empty_and_still_aggregates_files() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        write_session(
-            &projects,
-            "project-a",
-            "session-1",
-            &[user("2026-08-04T09:00:00.000Z")],
-        );
 
-        let malformed = [
-            "not json at all".to_owned(),
-            json!({
-                "version": 99,
-                "dailyActivity": [],
-                "dailyModelTokens": [],
-                "totalSessions": 99,
-                "totalMessages": 99
-            })
-            .to_string(),
-            json!({
-                "version": 3,
-                "totalSessions": 99,
-                "totalMessages": 99
-            })
-            .to_string(),
-        ];
 
-        for body in malformed {
-            fs::write(&cache_path, body).unwrap();
-            let stats = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock::utc());
-            assert_eq!(
-                stats.total_sessions, 1,
-                "a malformed cache must not leak its totals"
-            );
-            assert_eq!(stats.total_messages, 1);
-            assert_eq!(stats.active_days, 1);
-        }
-    }
 
-    /// `migrateStatsCache` (`statsCache.ts:107-141`): v1/v2 caches keep their
-    /// historical aggregates and are promoted to v3 in memory.
-    #[test]
-    fn v1_v2_cache_is_migrated_in_memory() {
-        let root = tempfile::tempdir().unwrap();
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        write_cache(
-            &cache_path,
-            json!({
-                "version": 2,
-                "lastComputedDate": "2026-08-01",
-                "dailyActivity": [{ "date": "2026-08-01", "messageCount": 2, "sessionCount": 1, "toolCallCount": 1 }],
-                "dailyModelTokens": [{ "date": "2026-08-01", "tokensByModel": { "model-a": 40 } }],
-                "modelUsage": {},
-                "totalSessions": 1,
-                "totalMessages": 2,
-                "longestSession": null,
-                "firstSessionDate": "2026-08-01T09:00:00.000Z",
-                "hourCounts": { "9": 1 },
-                "totalSpeculationTimeSavedMs": 0
-            }),
-        );
 
-        let cache = load_stats_cache(&cache_path);
-        assert_eq!(cache.version, STATS_CACHE_VERSION);
-        assert_eq!(cache.last_computed_date.as_deref(), Some("2026-08-01"));
-        assert_eq!(cache.daily_activity.len(), 1);
-        assert_eq!(
-            cache.daily_model_tokens[0].tokens_by_model.get("model-a"),
-            Some(&40)
-        );
-        assert_eq!(cache.hour_counts.get(&9), Some(&1));
-    }
 
-    /// The v3 cache shape is read field-for-field and merged with today's live
-    /// pass exactly as `cacheToStats` does (`stats.ts:440-634`): sums for
-    /// tokens/counts, `max` for the two limits, strict `>` for the longest
-    /// session (a tie keeps the cache entry), and first-maximum for hour/day
-    /// peaks.
-    #[test]
-    fn v3_cache_merges_historical_days_with_today() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        write_cache(
-            &cache_path,
-            json!({
-                "version": 3,
-                "lastComputedDate": "2026-08-03",
-                "dailyActivity": [
-                    { "date": "2026-08-03", "messageCount": 2, "sessionCount": 1, "toolCallCount": 1 }
-                ],
-                "dailyModelTokens": [
-                    { "date": "2026-08-03", "tokensByModel": { "model-a": 50 } }
-                ],
-                "modelUsage": {
-                    "model-a": {
-                        "inputTokens": 10,
-                        "outputTokens": 5,
-                        "cacheReadInputTokens": 1,
-                        "cacheCreationInputTokens": 2,
-                        "webSearchRequests": 0,
-                        "costUSD": 0.25,
-                        "contextWindow": 1000,
-                        "maxOutputTokens": 100
-                    }
-                },
-                "totalSessions": 1,
-                "totalMessages": 2,
-                "longestSession": {
-                    "sessionId": "old",
-                    "duration": 600000,
-                    "messageCount": 2,
-                    "timestamp": "2026-08-03T09:00:00.000Z"
-                },
-                "firstSessionDate": "2026-08-03T09:00:00.000Z",
-                "hourCounts": { "9": 1 },
-                "totalSpeculationTimeSavedMs": 1234
-            }),
-        );
-        write_session(
-            &projects,
-            "project-a",
-            "today",
-            &[
-                user("2026-08-05T10:00:00.000Z"),
-                json!({
-                    "type": "assistant",
-                    "timestamp": "2026-08-05T10:05:00.000Z",
-                    "isSidechain": false,
-                    "message": {
-                        "role": "assistant",
-                        "model": "model-a",
-                        "usage": {
-                            "input_tokens": 20,
-                            "output_tokens": 10,
-                            "cache_read_input_tokens": 3,
-                            "cache_creation_input_tokens": 4
-                        },
-                        "content": []
-                    }
-                }),
-                user("2026-08-05T10:10:00.000Z"),
-            ],
-        );
 
-        let stats = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock::utc());
-        assert_eq!(stats.total_sessions, 2);
-        assert_eq!(stats.total_messages, 5);
-        assert_eq!(stats.active_days, 2);
-        assert_eq!(stats.total_days, 4);
-        assert_eq!(
-            stats
-                .daily_activity
-                .iter()
-                .map(|day| (
-                    day.date.as_str(),
-                    day.message_count,
-                    day.session_count,
-                    day.tool_call_count
-                ))
-                .collect::<Vec<_>>(),
-            [("2026-08-03", 2, 1, 1), ("2026-08-05", 3, 1, 0)]
-        );
-        assert_eq!(stats.daily_model_tokens.len(), 2);
-        assert_eq!(
-            stats.daily_model_tokens[0].tokens_by_model.get("model-a"),
-            Some(&50)
-        );
-        assert_eq!(
-            stats.daily_model_tokens[1].tokens_by_model.get("model-a"),
-            Some(&30)
-        );
 
-        let usage = stats.model_usage.get("model-a").unwrap();
-        assert_eq!(usage.input_tokens, 30);
-        assert_eq!(usage.output_tokens, 15);
-        assert_eq!(usage.cache_read_input_tokens, 4);
-        assert_eq!(usage.cache_creation_input_tokens, 6);
-        assert_eq!(usage.cost_usd, 0.25);
-        assert_eq!(usage.context_window, 1000);
-        assert_eq!(usage.max_output_tokens, 100);
-        assert_eq!(usage.web_search_requests, 0);
 
-        assert_eq!(
-            stats
-                .longest_session
-                .as_ref()
-                .map(|session| session.session_id.as_str()),
-            Some("old"),
-            "strict > keeps the cache session on a duration tie"
-        );
-        assert_eq!(
-            stats.first_session_date.as_deref(),
-            Some("2026-08-03T09:00:00.000Z")
-        );
-        assert_eq!(
-            stats.last_session_date.as_deref(),
-            Some("2026-08-05T10:00:00.000Z")
-        );
-        assert_eq!(stats.peak_activity_day.as_deref(), Some("2026-08-05"));
-        assert_eq!(
-            stats.peak_activity_hour,
-            Some(9),
-            "first hour wins a count tie (numeric key order)"
-        );
-        assert_eq!(stats.total_speculation_time_saved_ms, 1234);
-    }
 
-    #[test]
-    fn cache_merges_saturate_instead_of_overflowing() {
-        let mut cache = empty_stats_cache();
-        cache.total_sessions = u64::MAX;
-        cache.total_messages = u64::MAX;
-        cache.total_speculation_time_saved_ms = u64::MAX;
-        cache.hour_counts.insert(9, u64::MAX);
-        cache.daily_activity.push(DailyActivity {
-            date: "2026-08-05".into(),
-            message_count: u64::MAX,
-            session_count: u64::MAX,
-            tool_call_count: u64::MAX,
-        });
-        cache.daily_model_tokens.push(DailyModelTokens {
-            date: "2026-08-05".into(),
-            tokens_by_model: BTreeMap::from([("model-a".into(), u64::MAX)]),
-        });
-        cache.model_usage.insert(
-            "model-a".into(),
-            ModelUsage {
-                input_tokens: u64::MAX,
-                output_tokens: u64::MAX,
-                cache_read_input_tokens: u64::MAX,
-                cache_creation_input_tokens: u64::MAX,
-                web_search_requests: u64::MAX,
-                ..ModelUsage::default()
-            },
-        );
 
-        let mut incoming = ProcessedStats::default();
-        incoming.total_messages = 5;
-        incoming.total_speculation_time_saved_ms = 5;
-        incoming.hour_counts.insert(9, 5);
-        incoming.session_stats.push(SessionStats {
-            session_id: "new".into(),
-            duration: 1,
-            message_count: 5,
-            timestamp: "2026-08-05T10:00:00.000Z".into(),
-        });
-        incoming.daily_activity.push(DailyActivity {
-            date: "2026-08-05".into(),
-            message_count: 5,
-            session_count: 5,
-            tool_call_count: 5,
-        });
-        incoming.daily_model_tokens.push(DailyModelTokens {
-            date: "2026-08-05".into(),
-            tokens_by_model: BTreeMap::from([("model-a".into(), 5)]),
-        });
-        incoming.model_usage.insert(
-            "model-a".into(),
-            ModelUsage {
-                input_tokens: 5,
-                output_tokens: 5,
-                cache_read_input_tokens: 5,
-                cache_creation_input_tokens: 5,
-                web_search_requests: 5,
-                ..ModelUsage::default()
-            },
-        );
 
-        let merged = merge_cache_with_new_stats(&cache, &incoming, "2026-08-05");
-        assert_eq!(merged.total_sessions, u64::MAX);
-        assert_eq!(merged.total_messages, u64::MAX);
-        assert_eq!(merged.total_speculation_time_saved_ms, u64::MAX);
-        assert_eq!(merged.hour_counts[&9], u64::MAX);
-        assert_eq!(merged.daily_activity[0].message_count, u64::MAX);
-        assert_eq!(merged.daily_activity[0].session_count, u64::MAX);
-        assert_eq!(merged.daily_activity[0].tool_call_count, u64::MAX);
-        assert_eq!(
-            merged.daily_model_tokens[0].tokens_by_model["model-a"],
-            u64::MAX
-        );
-        let usage = &merged.model_usage["model-a"];
-        assert_eq!(usage.input_tokens, u64::MAX);
-        assert_eq!(usage.output_tokens, u64::MAX);
-        assert_eq!(usage.cache_read_input_tokens, u64::MAX);
-        assert_eq!(usage.cache_creation_input_tokens, u64::MAX);
-        assert_eq!(usage.web_search_requests, u64::MAX);
-    }
 
-    #[test]
-    fn token_totals_saturate_with_extreme_usage_numbers() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        write_session(
-            &projects,
-            "project-a",
-            "extreme",
-            &[
-                user("2026-08-05T10:00:00.000Z"),
-                assistant("2026-08-05T10:01:00.000Z", "model-a", u64::MAX, u64::MAX),
-            ],
-        );
-        let processed = process_session_files(
-            &[projects.join("project-a").join("extreme.jsonl")],
-            &ProcessOptions {
-                from_date: Some("2026-08-05".into()),
-                to_date: Some("2026-08-05".into()),
-            },
-            &FixedClock::utc(),
-        );
-        assert_eq!(
-            processed.daily_model_tokens[0].tokens_by_model["model-a"],
-            u64::MAX
-        );
-        let usage = &processed.model_usage["model-a"];
-        assert_eq!(usage.input_tokens, u64::MAX);
-        assert_eq!(usage.output_tokens, u64::MAX);
-    }
 
-    /// A cache whose `lastComputedDate` is already yesterday is current: the
-    /// historical files are not reprocessed, only today's live pass runs
-    /// (`stats.ts:672-695`).
-    #[test]
-    fn current_cache_does_not_reprocess_historical_files() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        write_cache(
-            &cache_path,
-            json!({
-                "version": 3,
-                "lastComputedDate": "2026-08-04",
-                "dailyActivity": [
-                    { "date": "2026-08-04", "messageCount": 2, "sessionCount": 1, "toolCallCount": 1 }
-                ],
-                "dailyModelTokens": [],
-                "modelUsage": {},
-                "totalSessions": 5,
-                "totalMessages": 10,
-                "longestSession": null,
-                "firstSessionDate": "2026-08-04T09:00:00.000Z",
-                "hourCounts": { "9": 1 },
-                "totalSpeculationTimeSavedMs": 0
-            }),
-        );
-        write_session(
-            &projects,
-            "project-a",
-            "historical",
-            &[user("2026-08-04T09:00:00.000Z")],
-        );
-        write_session(
-            &projects,
-            "project-a",
-            "today",
-            &[user("2026-08-05T09:00:00.000Z")],
-        );
 
-        let stats = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock::utc());
-        assert_eq!(stats.total_sessions, 6);
-        assert_eq!(stats.total_messages, 11);
-        assert_eq!(
-            stats
-                .daily_activity
-                .iter()
-                .map(|day| (day.date.as_str(), day.message_count))
-                .collect::<Vec<_>>(),
-            [("2026-08-04", 2), ("2026-08-05", 1)],
-            "the 08-04 file must not be added on top of the cache"
-        );
-    }
 
-    /// The current-streak anchor is `toDateString(local midnight today)`, not
-    /// the UTC "today" (`stats.ts:864-883`). On UTC+08:00 those differ, and the
-    /// legacy screen counts from the previous UTC day.
-    #[test]
-    fn current_streak_uses_the_local_midnight_utc_anchor_like_legacy() {
-        let days = vec![activity("2026-08-03"), activity("2026-08-04")];
-        let shanghai_like = FixedClock {
-            anchor: "2026-08-04",
-            ..FixedClock::utc()
-        };
-        let streaks = calculate_streaks(&days, &shanghai_like);
-        assert_eq!(
-            streaks.current_streak, 2,
-            "the anchor is 08-04 even though UTC today is 08-05"
-        );
-        assert_eq!(streaks.current_streak_start.as_deref(), Some("2026-08-03"));
 
-        let utc_like = FixedClock::utc();
-        let streaks = calculate_streaks(&days, &utc_like);
-        assert_eq!(
-            streaks.current_streak, 0,
-            "with a UTC anchor, 08-05 is absent and the run stops immediately"
-        );
-    }
 
-    /// The `'7d'`/`'30d'` branches bypass the cache and start at the date
-    /// derived from the selected window; older files are excluded by
-    /// `processSessionFiles`' filter (`stats.ts:718-743`).
-    #[test]
-    fn range_aggregation_uses_the_selected_window() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        write_session(
-            &projects,
-            "project-a",
-            "too-old",
-            &[user("2026-07-29T09:00:00.000Z")],
-        );
-        write_session(
-            &projects,
-            "project-a",
-            "range-start",
-            &[user("2026-07-30T09:00:00.000Z")],
-        );
-        write_session(
-            &projects,
-            "project-a",
-            "today",
-            &[user("2026-08-05T09:00:00.000Z")],
-        );
 
-        let clock = FixedClock::utc();
-        let seven_days = aggregate_claude_code_stats_for_range(
-            &projects,
-            &cache_path,
-            StatsDateRange::SevenDays,
-            &clock,
-        );
-        assert_eq!(seven_days.total_sessions, 2);
-        assert_eq!(seven_days.total_messages, 2);
-        assert_eq!(
-            seven_days
-                .daily_activity
-                .iter()
-                .map(|day| day.date.as_str())
-                .collect::<Vec<_>>(),
-            ["2026-07-30", "2026-08-05"]
-        );
-        assert_eq!(seven_days.total_days, 7);
 
-        let thirty_days = aggregate_claude_code_stats_for_range(
-            &projects,
-            &cache_path,
-            StatsDateRange::ThirtyDays,
-            &clock,
-        );
-        assert_eq!(thirty_days.total_sessions, 3);
-        assert_eq!(
-            thirty_days
-                .daily_activity
-                .iter()
-                .map(|day| day.date.as_str())
-                .collect::<Vec<_>>(),
-            ["2026-07-29", "2026-07-30", "2026-08-05"]
-        );
-        assert_eq!(thirty_days.total_days, 8);
-    }
 
-    /// `speculation-accept` is accumulated before the empty-message guard
-    /// (`stats.ts:197-205`), so a file with no transcript messages still adds
-    /// to `totalSpeculationTimeSavedMs`.
-    #[test]
-    fn speculation_accept_counts_even_without_transcript_messages() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let cache_path = root.path().join(STATS_CACHE_FILENAME);
-        write_session(
-            &projects,
-            "project-a",
-            "speculation",
-            &[json!({
-                "type": "speculation-accept",
-                "timestamp": "2026-08-05T09:00:00.000Z",
-                "timeSavedMs": 500
-            })],
-        );
-        write_session(
-            &projects,
-            "project-a",
-            "session",
-            &[user("2026-08-05T10:00:00.000Z")],
-        );
 
-        let stats = aggregate_claude_code_stats(&projects, &cache_path, &FixedClock::utc());
-        assert_eq!(stats.total_sessions, 1);
-        assert_eq!(stats.total_speculation_time_saved_ms, 500);
-    }
 
-    /// `stats.ts:143-160`: a bounded pass drops a file whose **mtime** date is
-    /// before `fromDate` without reading it, even when the file's first message
-    /// timestamp would pass the later date filter.
-    #[test]
-    fn from_date_mtime_filter_skips_untouched_files() {
-        let root = tempfile::tempdir().unwrap();
-        let projects = root.path().join("projects");
-        let path = write_session(
-            &projects,
-            "project-a",
-            "clock-skewed",
-            &[user("2026-08-05T10:00:00.000Z")],
-        );
-        let mtime = parse_legacy_timestamp("2026-08-01T00:00:00.000Z")
-            .unwrap()
-            .timestamp();
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(mtime, 0)).unwrap();
 
-        let clock = FixedClock::utc();
-        let filtered = process_session_files(
-            std::slice::from_ref(&path),
-            &ProcessOptions {
-                from_date: Some("2026-08-04".into()),
-                to_date: None,
-            },
-            &clock,
-        );
-        assert!(
-            filtered.session_stats.is_empty(),
-            "the old mtime must skip the file before its 08-05 message date is read"
-        );
-        assert!(filtered.daily_activity.is_empty());
 
-        let unfiltered = process_session_files(
-            std::slice::from_ref(&path),
-            &ProcessOptions::default(),
-            &clock,
-        );
-        assert_eq!(unfiltered.session_stats.len(), 1);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

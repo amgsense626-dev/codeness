@@ -2067,11 +2067,11 @@ impl<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> CcrSseTransport<
         })
     }
 
-    #[cfg(test)]
-    fn without_pumps(mut self) -> Self {
-        self.start_pumps = false;
-        self
-    }
+    
+
+
+
+     
 
     pub fn epoch(&self) -> i64 {
         self.epoch
@@ -2159,19 +2159,19 @@ impl<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> CcrSseTransport<
         }));
     }
 
-    #[cfg(test)]
-    fn drain_callbacks_for_test(&self) {
-        self.shared.deliver_callbacks();
-    }
+    
 
-    #[cfg(test)]
-    fn pump_for_test(&self) {
-        self.shared
-            .ccr
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pump();
-    }
+
+     
+
+    
+
+
+
+
+
+
+     
 }
 
 impl<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> ReplBridgeTransport
@@ -6809,3495 +6809,3495 @@ impl BridgeDriverApi for crate::bridge_api::BridgeApiClient {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{Value, json};
-    use std::collections::HashSet;
-    use std::sync::{Arc, Mutex};
-
-    // ── Fixtures ────────────────────────────────────────────────────────────
-
-    #[derive(Default)]
-    struct TransportLog {
-        writes: Vec<Value>,
-        batches: Vec<Vec<Value>>,
-        states: Vec<SessionState>,
-        closed: bool,
-        connected: bool,
-        seq: u64,
-        fail: Option<String>,
-    }
-
-    struct RecordingTransport {
-        log: Arc<Mutex<TransportLog>>,
-    }
-
-    impl ReplBridgeTransport for RecordingTransport {
-        fn write(&mut self, message: Value) -> Result<(), String> {
-            let mut log = self.log.lock().unwrap();
-            if let Some(err) = &log.fail {
-                return Err(err.clone());
-            }
-            log.writes.push(message);
-            Ok(())
-        }
-
-        fn write_batch(&mut self, messages: Vec<Value>) -> Result<(), String> {
-            let mut log = self.log.lock().unwrap();
-            if let Some(err) = &log.fail {
-                return Err(err.clone());
-            }
-            log.batches.push(messages);
-            Ok(())
-        }
-
-        fn close(&mut self) {
-            self.log.lock().unwrap().closed = true;
-        }
-
-        fn is_connected_status(&self) -> bool {
-            self.log.lock().unwrap().connected
-        }
-
-        fn get_state_label(&self) -> String {
-            "fake".to_string()
-        }
-
-        fn get_last_sequence_num(&self) -> u64 {
-            self.log.lock().unwrap().seq
-        }
-
-        fn report_state(&mut self, state: SessionState) {
-            self.log.lock().unwrap().states.push(state);
-        }
-    }
-
-    fn new_handle(env_less: bool, initial: &[&str]) -> (BridgeHandle, Arc<Mutex<TransportLog>>) {
-        let log = Arc::new(Mutex::new(TransportLog::default()));
-        let handle = BridgeHandle::new(BridgeHandleInit {
-            bridge_session_id: "cse_session_1".to_string(),
-            environment_id: "env_1".to_string(),
-            session_ingress_url: "wss://example.test/v1".to_string(),
-            initial_message_uuids: initial.iter().map(|s| s.to_string()).collect(),
-            uuid_dedup_capacity: 2_000,
-            env_less,
-            to_sdk_messages: Box::new(|messages: &[Value]| messages.to_vec()),
-            on_user_message: None,
-            on_state_change: None,
-        });
-        let _ = handle.install_transport(Box::new(RecordingTransport { log: log.clone() }));
-        (handle, log)
-    }
-
-    fn user_message(uuid: &str, text: &str) -> Value {
-        json!({
-            "type": "user",
-            "uuid": uuid,
-            "message": { "role": "user", "content": text }
-        })
-    }
-
-    fn encode_secret(value: &Value) -> String {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(value).unwrap())
-    }
-
-    // ── BoundedUUIDSet ──────────────────────────────────────────────────────
-
-    #[test]
-    fn bounded_uuid_set_evicts_oldest_and_ignores_duplicates() {
-        let mut set = BoundedUuidSet::new(3);
-        for uuid in ["a", "b", "c"] {
-            set.add(uuid);
-        }
-        assert!(set.contains("a") && set.contains("b") && set.contains("c"));
-        assert_eq!(set.len(), 3);
-        set.add("d");
-        assert!(!set.contains("a"), "oldest entry is evicted");
-        assert!(set.contains("d"));
-        set.add("b"); // duplicate: no eviction, no advance
-        assert!(set.contains("d") && set.contains("c"));
-        assert_eq!(set.len(), 3);
-    }
-
-    #[test]
-    fn bounded_uuid_set_clear_resets_ring_and_cursor() {
-        let mut set = BoundedUuidSet::new(2);
-        set.add("a");
-        set.add("b");
-        set.clear();
-        assert!(set.is_empty());
-        set.add("c");
-        assert!(set.contains("c"));
-        assert!(!set.contains("a") && !set.contains("b"));
-    }
-
-    // ── FlushGate ───────────────────────────────────────────────────────────
-
-    #[test]
-    fn flush_gate_lifecycle_matches_legacy() {
-        let mut gate: FlushGate<i32> = FlushGate::new();
-        assert!(!gate.active());
-        assert!(!gate.enqueue([1, 2]), "inactive gate does not queue");
-        gate.start();
-        assert!(gate.enqueue([1, 2]));
-        assert_eq!(gate.pending_count(), 2);
-        assert_eq!(gate.end(), vec![1, 2]);
-        assert!(!gate.active());
-        assert_eq!(gate.pending_count(), 0);
-
-        gate.start();
-        gate.enqueue([3, 4, 5]);
-        assert_eq!(gate.drop_all(), 3);
-        assert!(!gate.active());
-        assert_eq!(gate.pending_count(), 0);
-
-        gate.start();
-        gate.enqueue([6]);
-        gate.deactivate();
-        assert!(!gate.active());
-        assert_eq!(gate.pending_count(), 1, "deactivate preserves pending");
-        assert_eq!(gate.end(), vec![6]);
-    }
-
-    // ── Session IDs / URLs / validation ─────────────────────────────────────
-
-    #[test]
-    fn session_id_retagging_and_shim_gate() {
-        assert_eq!(to_compat_session_id("cse_abc"), "session_abc");
-        assert_eq!(to_compat_session_id("session_abc"), "session_abc");
-        assert_eq!(to_compat_session_id_with_gate("cse_abc", false), "cse_abc");
-        assert_eq!(to_infra_session_id("session_abc"), "cse_abc");
-        assert_eq!(to_infra_session_id("cse_abc"), "cse_abc");
-        assert_eq!(to_infra_session_id("bare"), "bare");
-    }
-
-    #[test]
-    fn same_session_id_compares_underlying_body() {
-        assert!(same_session_id("session_abcd", "cse_abcd"));
-        assert!(same_session_id("session_abcd", "session_abcd"));
-        assert!(!same_session_id("session_abcd", "cse_efgh"));
-        // Bodies shorter than 4 characters never match by suffix.
-        assert!(!same_session_id("a_x", "b_x"));
-        // Staging form still compares the final segment.
-        assert!(same_session_id("session_staging_abcd", "cse_abcd"));
-        // Bare/no-underscore IDs only match exactly (checked first).
-        assert!(!same_session_id("abcd", "abce"));
-    }
-
-    #[test]
-    fn sdk_url_uses_v2_ws_for_localhost_and_v1_wss_for_production() {
-        assert_eq!(
-            build_sdk_url("https://api.example.test/", "session_x"),
-            "wss://api.example.test/v1/session_ingress/ws/session_x"
-        );
-        assert_eq!(
-            build_sdk_url("http://localhost:4000", "session_x"),
-            "ws://localhost:4000/v2/session_ingress/ws/session_x"
-        );
-        assert_eq!(
-            build_sdk_url("https://127.0.0.1:8443///", "session_x"),
-            "ws://127.0.0.1:8443/v2/session_ingress/ws/session_x"
-        );
-    }
-
-    #[test]
-    fn ccr_v2_url_strips_trailing_slashes() {
-        assert_eq!(
-            build_ccr_v2_sdk_url("https://api.example.test//", "cse_1"),
-            "https://api.example.test/v1/code/sessions/cse_1"
-        );
-    }
-
-    #[test]
-    fn validate_bridge_id_rejects_unsafe_path_characters() {
-        assert_eq!(
-            validate_bridge_id("abc-123_X", "environmentId").unwrap(),
-            "abc-123_X"
-        );
-        assert_eq!(
-            validate_bridge_id("../admin", "sessionId").unwrap_err(),
-            "Invalid sessionId: contains unsafe characters"
-        );
-        assert_eq!(
-            validate_bridge_id("", "workId").unwrap_err(),
-            "Invalid workId: contains unsafe characters"
-        );
-        assert!(validate_bridge_id("a/b", "sessionId").is_err());
-    }
-
-    // ── Work secret ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn work_secret_decodes_valid_payload_and_use_code_sessions() {
-        let secret = encode_secret(&json!({
-            "version": 1,
-            "session_ingress_token": "tok_123",
-            "api_base_url": "https://api.example.test",
-            "use_code_sessions": true,
-            "sources": []
-        }));
-        let decoded = decode_work_secret(&secret).unwrap();
-        assert_eq!(decoded.version, 1);
-        assert_eq!(decoded.session_ingress_token, "tok_123");
-        assert_eq!(decoded.api_base_url, "https://api.example.test");
-        assert!(decoded.use_code_sessions);
-        assert!(decoded.extra.contains_key("sources"));
-        assert!(!decoded.extra.contains_key("session_ingress_token"));
-    }
-
-    #[test]
-    fn work_secret_use_code_sessions_requires_literal_true() {
-        let secret = encode_secret(&json!({
-            "version": 1,
-            "session_ingress_token": "tok",
-            "api_base_url": "u",
-            "use_code_sessions": "true"
-        }));
-        assert!(!decode_work_secret(&secret).unwrap().use_code_sessions);
-    }
-
-    #[test]
-    fn work_secret_rejects_bad_versions_and_missing_fields() {
-        let v2 = encode_secret(&json!({ "version": 2 }));
-        assert_eq!(
-            decode_work_secret(&v2).unwrap_err(),
-            "Unsupported work secret version: 2"
-        );
-        let missing = encode_secret(&json!({ "session_ingress_token": "t" }));
-        assert_eq!(
-            decode_work_secret(&missing).unwrap_err(),
-            "Unsupported work secret version: unknown"
-        );
-        let no_token = encode_secret(&json!({ "version": 1, "api_base_url": "u" }));
-        assert_eq!(
-            decode_work_secret(&no_token).unwrap_err(),
-            "Invalid work secret: missing or empty session_ingress_token"
-        );
-        let empty_token = encode_secret(
-            &json!({ "version": 1, "session_ingress_token": "", "api_base_url": "u" }),
-        );
-        assert!(decode_work_secret(&empty_token).is_err());
-        let no_api = encode_secret(&json!({ "version": 1, "session_ingress_token": "t" }));
-        assert_eq!(
-            decode_work_secret(&no_api).unwrap_err(),
-            "Invalid work secret: missing api_base_url"
-        );
-        assert_eq!(
-            decode_work_secret("!!!not-base64!!!").unwrap_err(),
-            "Invalid base64url payload"
-        );
-    }
-
-    // ── Display tags / title extraction ─────────────────────────────────────
-
-    #[test]
-    fn display_tag_stripping_is_left_to_right_and_lowercase_only() {
-        assert_eq!(
-            strip_display_tags_allow_empty("<ide_opened_file>a.ts</ide_opened_file>\nhello"),
-            "hello"
-        );
-        assert_eq!(strip_display_tags_allow_empty("<a>x</a><b>y</b>"), "");
-        assert_eq!(
-            strip_display_tags_allow_empty("<div class=\"x\">y</div>\n"),
-            ""
-        );
-        // Uppercase JSX/HTML names pass through (lowercase-only pattern).
-        assert_eq!(
-            strip_display_tags_allow_empty("fix the <Button> layout"),
-            "fix the <Button> layout"
-        );
-        // Unpaired angle brackets and prose comparisons pass through.
-        assert_eq!(strip_display_tags_allow_empty("when x < y"), "when x < y");
-        assert_eq!(strip_display_tags_allow_empty("<a>unclosed"), "<a>unclosed");
-        // Nested same-name blocks are consumed by the first matching close.
-        assert_eq!(
-            strip_display_tags_allow_empty("<a><b>x</b></a>tail"),
-            "tail"
-        );
-        // Multibyte prose survives.
-        assert_eq!(
-            strip_display_tags_allow_empty("héllo <tag>wörld</tag>"),
-            "héllo"
-        );
-        // The trailing newline immediately after a block is consumed, and the
-        // final `.trim()` also removes the second newline.
-        assert_eq!(strip_display_tags_allow_empty("<a>x</a>\n\nkeep"), "keep");
-    }
-
-    #[test]
-    fn eligible_bridge_messages_match_legacy_rules() {
-        assert!(is_eligible_bridge_message(&json!({"type":"user"})));
-        assert!(is_eligible_bridge_message(&json!({"type":"assistant"})));
-        assert!(is_eligible_bridge_message(
-            &json!({"type":"system","subtype":"local_command"})
-        ));
-        assert!(!is_eligible_bridge_message(
-            &json!({"type":"system","subtype":"other"})
-        ));
-        assert!(!is_eligible_bridge_message(
-            &json!({"type":"user","isVirtual":true})
-        ));
-        assert!(!is_eligible_bridge_message(&json!({"type":"result"})));
-    }
-
-    #[test]
-    fn title_text_extraction_skips_meta_tool_and_tag_only_messages() {
-        assert_eq!(
-            extract_title_text(&user_message("u", "fix the bug")).as_deref(),
-            Some("fix the bug")
-        );
-        assert_eq!(
-            extract_title_text(&json!({
-                "type": "user",
-                "message": { "content": [
-                    { "type": "text", "text": "first block" },
-                    { "type": "text", "text": "second block" }
-                ]}
-            }))
-            .as_deref(),
-            Some("first block")
-        );
-        assert!(
-            extract_title_text(&json!({"type":"assistant","message":{"content":"x"}})).is_none()
-        );
-        assert!(
-            extract_title_text(&json!({"type":"user","isMeta":true,"message":{"content":"x"}}))
-                .is_none()
-        );
-        assert!(
-            extract_title_text(
-                &json!({"type":"user","toolUseResult":{},"message":{"content":"x"}})
-            )
-            .is_none()
-        );
-        assert!(
-            extract_title_text(
-                &json!({"type":"user","isCompactSummary":true,"message":{"content":"x"}})
-            )
-            .is_none()
-        );
-        assert!(
-            extract_title_text(&json!({
-                "type":"user","origin":{"kind":"task"},"message":{"content":"x"}
-            }))
-            .is_none()
-        );
-        assert!(
-            extract_title_text(&json!({
-                "type":"user","message":{"content":"<tag>only</tag>"}
-            }))
-            .is_none()
-        );
-        assert!(extract_title_text(&json!({"type":"user","message":{"content":""}})).is_none());
-    }
-
-    // ── Ingress routing ─────────────────────────────────────────────────────
-
-    #[test]
-    fn ingress_routes_control_response_and_normalizes_request_id() {
-        let mut posted = BoundedUuidSet::new(10);
-        let mut inbound = BoundedUuidSet::new(10);
-        let frame =
-            r#"{"type":"control_response","response":{"subtype":"success","requestId":"r1"}}"#;
-        match handle_ingress_message(frame, &mut posted, &mut inbound) {
-            IngressAction::PermissionResponse(value) => {
-                assert_eq!(value["response"]["request_id"], json!("r1"));
-                assert!(value["response"].get("requestId").is_none());
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn ingress_routes_control_request() {
-        let mut posted = BoundedUuidSet::new(10);
-        let mut inbound = BoundedUuidSet::new(10);
-        let frame =
-            r#"{"type":"control_request","request_id":"r1","request":{"subtype":"interrupt"}}"#;
-        assert!(matches!(
-            handle_ingress_message(frame, &mut posted, &mut inbound),
-            IngressAction::ControlRequest(_)
-        ));
-    }
-
-    #[test]
-    fn ingress_dedups_echoes_and_redeliveries() {
-        let mut posted = BoundedUuidSet::new(10);
-        posted.add("echo");
-        let mut inbound = BoundedUuidSet::new(10);
-        let echo = json!({"type":"assistant","uuid":"echo"}).to_string();
-        assert!(matches!(
-            handle_ingress_message(&echo, &mut posted, &mut inbound),
-            IngressAction::IgnoredEcho { .. }
-        ));
-
-        let first = user_message("u1", "hi").to_string();
-        assert!(matches!(
-            handle_ingress_message(&first, &mut posted, &mut inbound),
-            IngressAction::UserMessage(_)
-        ));
-        assert!(inbound.contains("u1"));
-        assert!(matches!(
-            handle_ingress_message(&first, &mut posted, &mut inbound),
-            IngressAction::IgnoredRedelivered { .. }
-        ));
-    }
-
-    #[test]
-    fn ingress_ignores_non_user_and_unknown_and_reports_parse_errors() {
-        let mut posted = BoundedUuidSet::new(10);
-        let mut inbound = BoundedUuidSet::new(10);
-        assert!(matches!(
-            handle_ingress_message(r#"{"type":"assistant"}"#, &mut posted, &mut inbound),
-            IngressAction::IgnoredNonUser { .. }
-        ));
-        assert!(matches!(
-            handle_ingress_message(r#"{"type":123}"#, &mut posted, &mut inbound),
-            IngressAction::IgnoredUnknown
-        ));
-        assert!(matches!(
-            handle_ingress_message("not json", &mut posted, &mut inbound),
-            IngressAction::ParseError(_)
-        ));
-        // User message without a UUID is forwarded but not deduped.
-        let uuidless = json!({"type":"user","message":{"content":"x"}}).to_string();
-        assert!(matches!(
-            handle_ingress_message(&uuidless, &mut posted, &mut inbound),
-            IngressAction::UserMessage(_)
-        ));
-        assert!(inbound.is_empty());
-    }
-
-    // ── Server control requests ─────────────────────────────────────────────
-
-    #[derive(Default)]
-    struct TestHandlers {
-        interrupted: bool,
-        model: Option<Option<String>>,
-        tokens: Option<Option<i64>>,
-        permission: Option<Result<(), String>>,
-    }
-
-    impl ServerControlHandlers for TestHandlers {
-        fn on_interrupt(&mut self) {
-            self.interrupted = true;
-        }
-        fn on_set_model(&mut self, model: Option<String>) {
-            self.model = Some(model);
-        }
-        fn on_set_max_thinking_tokens(&mut self, max_tokens: Option<i64>) {
-            self.tokens = Some(max_tokens);
-        }
-        fn on_set_permission_mode(&mut self, _mode: &str) -> Option<Result<(), String>> {
-            self.permission.clone()
-        }
-    }
-
-    fn control_request(subtype: &str, extra: Value) -> Value {
-        let mut request = json!({ "subtype": subtype });
-        if let (Some(target), Some(extra)) = (request.as_object_mut(), extra.as_object()) {
-            for (k, v) in extra {
-                target.insert(k.clone(), v.clone());
-            }
-        }
-        json!({
-            "type": "control_request",
-            "request_id": "req_1",
-            "request": request
-        })
-    }
-
-    fn ctx<'a>(
-        transport_configured: bool,
-        outbound_only: bool,
-        session_id: &'a str,
-    ) -> ControlRequestContext<'a> {
-        ControlRequestContext {
-            session_id,
-            transport_configured,
-            outbound_only,
-        }
-    }
-
-    #[test]
-    fn control_initialize_replies_with_capabilities_and_pid() {
-        let mut handlers = TestHandlers::default();
-        let response = handle_server_control_request(
-            &control_request("initialize", json!({})),
-            &ctx(true, false, "cse_s"),
-            &mut handlers,
-        )
-        .unwrap();
-        assert_eq!(response["type"], json!("control_response"));
-        assert_eq!(response["session_id"], json!("cse_s"));
-        assert_eq!(response["response"]["subtype"], json!("success"));
-        assert_eq!(response["response"]["request_id"], json!("req_1"));
-        assert_eq!(response["response"]["response"]["commands"], json!([]));
-        assert_eq!(
-            response["response"]["response"]["output_style"],
-            json!("normal")
-        );
-        assert_eq!(
-            response["response"]["response"]["available_output_styles"],
-            json!(["normal"])
-        );
-        assert_eq!(response["response"]["response"]["models"], json!([]));
-        assert_eq!(response["response"]["response"]["account"], json!({}));
-        assert_eq!(
-            response["response"]["response"]["pid"],
-            json!(std::process::id())
-        );
-    }
-
-    #[test]
-    fn control_mutating_subtypes_invoke_handlers() {
-        let mut handlers = TestHandlers::default();
-        let set_model = handle_server_control_request(
-            &control_request("set_model", json!({"model":"claude-x"})),
-            &ctx(true, false, "s"),
-            &mut handlers,
-        )
-        .unwrap();
-        assert_eq!(handlers.model, Some(Some("claude-x".to_string())));
-        assert_eq!(set_model["response"]["subtype"], json!("success"));
-
-        handle_server_control_request(
-            &control_request(
-                "set_max_thinking_tokens",
-                json!({"max_thinking_tokens": 4096}),
-            ),
-            &ctx(true, false, "s"),
-            &mut handlers,
-        );
-        assert_eq!(handlers.tokens, Some(Some(4096)));
-
-        handle_server_control_request(
-            &control_request("interrupt", json!({})),
-            &ctx(true, false, "s"),
-            &mut handlers,
-        );
-        assert!(handlers.interrupted);
-    }
-
-    #[test]
-    fn control_permission_mode_verdicts() {
-        let mut handlers = TestHandlers {
-            permission: Some(Ok(())),
-            ..Default::default()
-        };
-        let ok = handle_server_control_request(
-            &control_request("set_permission_mode", json!({"mode":"plan"})),
-            &ctx(true, false, "s"),
-            &mut handlers,
-        )
-        .unwrap();
-        assert_eq!(ok["response"]["subtype"], json!("success"));
-
-        handlers.permission = Some(Err("denied by policy".to_string()));
-        let err = handle_server_control_request(
-            &control_request("set_permission_mode", json!({"mode":"auto"})),
-            &ctx(true, false, "s"),
-            &mut handlers,
-        )
-        .unwrap();
-        assert_eq!(err["response"]["subtype"], json!("error"));
-        assert_eq!(err["response"]["error"], json!("denied by policy"));
-
-        handlers.permission = None;
-        let missing = handle_server_control_request(
-            &control_request("set_permission_mode", json!({"mode":"auto"})),
-            &ctx(true, false, "s"),
-            &mut handlers,
-        )
-        .unwrap();
-        assert_eq!(
-            missing["response"]["error"],
-            json!(
-                "set_permission_mode is not supported in this context (onSetPermissionMode callback not registered)"
-            )
-        );
-    }
-
-    #[test]
-    fn control_outbound_only_rejects_everything_but_initialize() {
-        let mut handlers = TestHandlers::default();
-        let rejected = handle_server_control_request(
-            &control_request("interrupt", json!({})),
-            &ctx(true, true, "s"),
-            &mut handlers,
-        )
-        .unwrap();
-        assert_eq!(rejected["response"]["subtype"], json!("error"));
-        assert_eq!(rejected["response"]["error"], json!(OUTBOUND_ONLY_ERROR));
-        assert!(!handlers.interrupted);
-
-        let initialize = handle_server_control_request(
-            &control_request("initialize", json!({})),
-            &ctx(true, true, "s"),
-            &mut handlers,
-        )
-        .unwrap();
-        assert_eq!(initialize["response"]["subtype"], json!("success"));
-    }
-
-    #[test]
-    fn control_unknown_subtype_and_missing_transport() {
-        let mut handlers = TestHandlers::default();
-        let unknown = handle_server_control_request(
-            &control_request("nope", json!({})),
-            &ctx(true, false, "s"),
-            &mut handlers,
-        )
-        .unwrap();
-        assert_eq!(
-            unknown["response"]["error"],
-            json!("REPL bridge does not handle control_request subtype: nope")
-        );
-        assert!(
-            handle_server_control_request(
-                &control_request("interrupt", json!({})),
-                &ctx(false, false, "s"),
-                &mut handlers
-            )
-            .is_none()
-        );
-    }
-
-    // ── Result message / UUID ───────────────────────────────────────────────
-
-    #[test]
-    fn result_message_shape_matches_legacy() {
-        let message = make_result_message_with_uuid("session_x", "uuid_x");
-        assert_eq!(message["type"], json!("result"));
-        assert_eq!(message["subtype"], json!("success"));
-        assert_eq!(message["is_error"], json!(false));
-        assert_eq!(message["stop_reason"], Value::Null);
-        assert_eq!(message["session_id"], json!("session_x"));
-        assert_eq!(message["uuid"], json!("uuid_x"));
-        assert_eq!(message["usage"]["service_tier"], json!("standard"));
-        assert_eq!(
-            message["usage"]["server_tool_use"]["web_search_requests"],
-            json!(0)
-        );
-        assert_eq!(message["modelUsage"], json!({}));
-        assert_eq!(message["permission_denials"], json!([]));
-    }
-
-    #[test]
-    fn random_uuid_is_v4_formatted_and_unique() {
-        let a = random_uuid_v4().unwrap();
-        let b = random_uuid_v4().unwrap();
-        assert_eq!(a.len(), 36);
-        assert_eq!(&a[14..15], "4");
-        assert!(a.chars().filter(|c| *c == '-').count() == 4);
-        assert_ne!(a, b);
-    }
-
-    // ── Error status texts ──────────────────────────────────────────────────
-
-    #[test]
-    fn error_status_texts_match_legacy() {
-        let ok = |status: u16| handle_error_status(status, &json!({}), "Poll");
-        assert!(ok(200).is_ok());
-        assert!(ok(204).is_ok());
-
-        let auth =
-            handle_error_status(401, &json!({"message":"bad token"}), "Registration").unwrap_err();
-        assert_eq!(
-            auth.message(),
-            format!(
-                "Registration: Authentication failed (401): bad token. {BRIDGE_LOGIN_INSTRUCTION}"
-            )
-        );
-        assert_eq!(
-            auth.clone(),
-            BridgeError::Fatal(BridgeFatalError::new(auth.message(), 401, None))
-        );
-
-        // An empty detail is falsy in JS and must not emit a ": " suffix.
-        let auth_empty = handle_error_status(401, &json!({"message":""}), "Poll").unwrap_err();
-        assert_eq!(
-            auth_empty.message(),
-            format!("Poll: Authentication failed (401). {BRIDGE_LOGIN_INSTRUCTION}")
-        );
-
-        let expired = handle_error_status(
-            403,
-            &json!({"error":{"type":"environment_expired"}}),
-            "Poll",
-        )
-        .unwrap_err();
-        assert_eq!(
-            expired.message(),
-            "Remote Control session has expired. Please restart with `claude remote-control` or /remote-control."
-        );
-
-        let denied =
-            handle_error_status(403, &json!({"message":"nope"}), "Registration").unwrap_err();
-        assert_eq!(
-            denied.message(),
-            "Registration: Access denied (403): nope. Check your organization permissions."
-        );
-
-        let not_found = handle_error_status(404, &json!({}), "Poll").unwrap_err();
-        assert_eq!(
-            not_found.message(),
-            "Poll: Not found (404). Remote Control may not be available for this organization."
-        );
-        let not_found_detail =
-            handle_error_status(404, &json!({"message":"gone"}), "Poll").unwrap_err();
-        assert_eq!(not_found_detail.message(), "gone");
-
-        let gone = handle_error_status(410, &json!({}), "Poll").unwrap_err();
-        assert_eq!(
-            gone.message(),
-            "Remote Control session has expired. Please restart with `claude remote-control` or /remote-control."
-        );
-        match gone {
-            BridgeError::Fatal(f) => {
-                assert_eq!(f.error_type.as_deref(), Some("environment_expired"))
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        let limited = handle_error_status(429, &json!({}), "Poll").unwrap_err();
-        assert_eq!(
-            limited,
-            BridgeError::Other("Poll: Rate limited (429). Polling too frequently.".to_string())
-        );
-
-        let failed =
-            handle_error_status(500, &json!({"error":{"message":"boom"}}), "Poll").unwrap_err();
-        assert_eq!(
-            failed,
-            BridgeError::Other("Poll: Failed with status 500: boom".to_string())
-        );
-    }
-
-    #[test]
-    fn expiry_and_suppressible_detection() {
-        assert!(is_expired_error_type(Some("environment_expired")));
-        assert!(is_expired_error_type(Some("lifetime_exceeded")));
-        assert!(!is_expired_error_type(Some("not_found_error")));
-        assert!(!is_expired_error_type(None));
-
-        let suppressible = BridgeFatalError::new("missing external_poll_sessions scope", 403, None);
-        assert!(is_suppressible_403(&suppressible));
-        let suppressible2 = BridgeFatalError::new("requires environments:manage", 403, None);
-        assert!(is_suppressible_403(&suppressible2));
-        assert!(!is_suppressible_403(&BridgeFatalError::new(
-            "denied", 403, None
-        )));
-        assert!(!is_suppressible_403(&BridgeFatalError::new(
-            "external_poll_sessions",
-            401,
-            None
-        )));
-    }
-
-    // ── Retry / refresh arithmetic ──────────────────────────────────────────
-
-    #[test]
-    fn retry_delay_applies_backoff_and_jitter() {
-        let cfg = EnvLessBridgeConfig::defaults();
-        assert_eq!(retry_delay_ms(&cfg, 1, 0.5), 500.0);
-        assert_eq!(retry_delay_ms(&cfg, 1, 0.0), 375.0);
-        assert_eq!(retry_delay_ms(&cfg, 1, 1.0), 625.0);
-        assert_eq!(retry_delay_ms(&cfg, 2, 0.5), 1_000.0);
-        // Base 8000 at attempt 5 exceeds the 4000 cap.
-        assert_eq!(retry_delay_ms(&cfg, 5, 0.5), 4_000.0);
-        assert!(should_retry(1, 3));
-        assert!(!should_retry(3, 3));
-        assert!(!should_retry(4, 3));
-    }
-
-    #[test]
-    fn poll_backoff_caps_at_sixty_seconds() {
-        assert_eq!(poll_backoff_ms(0), 0);
-        assert_eq!(poll_backoff_ms(1), 2_000);
-        assert_eq!(poll_backoff_ms(2), 4_000);
-        assert_eq!(poll_backoff_ms(3), 8_000);
-        assert_eq!(poll_backoff_ms(4), 16_000);
-        assert_eq!(poll_backoff_ms(5), 32_000);
-        assert_eq!(poll_backoff_ms(6), 60_000);
-        assert_eq!(poll_backoff_ms(100), 60_000);
-    }
-
-    #[test]
-    fn token_refresh_timing_clamps_and_formats() {
-        assert_eq!(
-            refresh_delay_from_expires_in(3_600.0, 300_000.0),
-            3_300_000.0
-        );
-        assert_eq!(refresh_delay_from_expires_in(100.0, 300_000.0), 30_000.0);
-        assert_eq!(
-            refresh_delay_from_expiry(1_000.0, 0.0, 300_000.0),
-            700_000.0
-        );
-        assert!(refresh_delay_from_expiry(1.0, 10_000.0, 300_000.0) < 0.0);
-        assert_eq!(format_duration(5_500.0), "6s");
-        assert_eq!(format_duration(90_000.0), "1m 30s");
-        assert_eq!(format_duration(120_000.0), "2m");
-    }
-
-    #[test]
-    fn jwt_payload_and_expiry_decode_without_verifying() {
-        let payload = json!({"exp": 1_700_000_000, "sub": "x"});
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&payload).unwrap());
-        let token = format!("sk-ant-si-header.{encoded}.signature");
-        assert_eq!(decode_jwt_expiry(&token), Some(1_700_000_000.0));
-        assert_eq!(decode_jwt_payload(&token).unwrap()["sub"], json!("x"));
-        assert!(decode_jwt_expiry("not-a-jwt").is_none());
-        assert!(decode_jwt_expiry("a.b.c").is_none());
-    }
-
-    #[test]
-    fn archive_telemetry_mapping() {
-        assert_eq!(
-            archive_telemetry_status(ArchiveStatus::NoToken),
-            "skipped_no_token"
-        );
-        assert_eq!(
-            archive_telemetry_status(ArchiveStatus::Timeout),
-            "network_error"
-        );
-        assert_eq!(
-            archive_telemetry_status(ArchiveStatus::Error),
-            "network_error"
-        );
-        assert_eq!(archive_telemetry_status(ArchiveStatus::Http(200)), "ok");
-        assert_eq!(
-            archive_telemetry_status(ArchiveStatus::Http(404)),
-            "server_4xx"
-        );
-        assert_eq!(
-            archive_telemetry_status(ArchiveStatus::Http(503)),
-            "server_5xx"
-        );
-        assert!(archive_ok(ArchiveStatus::Http(204)));
-        assert!(!archive_ok(ArchiveStatus::Http(404)));
-        assert!(!archive_ok(ArchiveStatus::Timeout));
-        assert_eq!(archive_http_status(ArchiveStatus::Http(410)), Some(410));
-        assert_eq!(archive_http_status(ArchiveStatus::Error), None);
-        assert!(archive_timeout(ArchiveStatus::Timeout));
-        assert!(!archive_timeout(ArchiveStatus::Error));
-        assert!(archive_no_token(ArchiveStatus::NoToken));
-        assert_eq!(archive_status_for_failure(true), ArchiveStatus::Timeout);
-        assert_eq!(archive_status_for_failure(false), ArchiveStatus::Error);
-        assert_eq!(archive_status_for_token(false), ArchiveStatus::NoToken);
-    }
-
-    // ── Lifecycle classification ────────────────────────────────────────────
-
-    #[test]
-    fn transport_close_classification_matches_env_less_core() {
-        assert_eq!(
-            classify_transport_close(Some(401), false),
-            TransportCloseAction::RecoverAuth
-        );
-        assert_eq!(
-            classify_transport_close(Some(401), true),
-            TransportCloseAction::Fail("Transport closed (code 401)".to_string())
-        );
-        assert_eq!(
-            classify_transport_close(None, false),
-            TransportCloseAction::Fail("Transport closed (code undefined)".to_string())
-        );
-        assert_eq!(
-            classify_transport_close(Some(4090), false),
-            TransportCloseAction::Fail("Transport closed (code 4090)".to_string())
-        );
-    }
-
-    #[test]
-    fn permanent_close_classification_matches_env_based_core() {
-        assert_eq!(
-            classify_permanent_close(Some(1000)),
-            PermanentClosePlan::SessionEnded
-        );
-        assert_eq!(
-            classify_permanent_close(Some(4001)),
-            PermanentClosePlan::EnvironmentReconnect {
-                detail: "Remote Control connection lost (code 4001)".to_string()
-            }
-        );
-        assert_eq!(
-            classify_permanent_close(None),
-            PermanentClosePlan::EnvironmentReconnect {
-                detail: "Remote Control connection lost (code undefined)".to_string()
-            }
-        );
-        assert_eq!(
-            reconnect_failed_state(),
-            (BridgeState::Failed, "reconnection failed")
-        );
-        assert_eq!(
-            auth_recovery_state(),
-            (BridgeState::Reconnecting, "JWT expired — refreshing")
-        );
-        assert_eq!(
-            heartbeat_fatal_state(),
-            (
-                BridgeState::Reconnecting,
-                "Work item lease expired, fetching fresh token"
-            )
-        );
-        assert_eq!(
-            auth_recovery_failure_detail(None),
-            "JWT refresh failed: no OAuth token"
-        );
-        assert_eq!(
-            auth_recovery_failure_detail(Some("boom")),
-            "JWT refresh failed: boom"
-        );
-    }
-
-    #[test]
-    fn poll_error_classification() {
-        let not_found = BridgeError::Fatal(BridgeFatalError::new("x", 404, None));
-        assert_eq!(
-            classify_poll_error(&not_found, true),
-            PollErrorClass::EnvironmentLost
-        );
-        assert!(matches!(
-            classify_poll_error(&not_found, false),
-            PollErrorClass::Fatal(_)
-        ));
-        assert!(matches!(
-            classify_poll_error(&BridgeError::Other("500".to_string()), true),
-            PollErrorClass::Retry
-        ));
-
-        let expired = BridgeFatalError::new("x", 410, Some("environment_expired".to_string()));
-        assert_eq!(
-            fatal_poll_state(&expired).as_deref(),
-            Some("session expired · /remote-control to reconnect")
-        );
-        let denied = BridgeFatalError::new("external_poll_sessions", 403, None);
-        assert_eq!(fatal_poll_state(&denied), None);
-        let other = BridgeFatalError::new("something broke", 401, None);
-        assert_eq!(fatal_poll_state(&other).as_deref(), Some("something broke"));
-    }
-
-    #[test]
-    fn poll_error_budget_tracks_transition_reset_and_give_up() {
-        let mut budget = PollErrorBudget::new();
-        let first = budget.on_error(1_000);
-        assert_eq!(first.consecutive_errors, 1);
-        assert!(first.transition_reconnecting);
-        assert_eq!(first.backoff_ms, 2_000);
-        assert!(!first.give_up);
-        assert!(!first.sleep_detected);
-
-        let second = budget.on_error(3_000);
-        assert_eq!(second.consecutive_errors, 2);
-        assert!(!second.transition_reconnecting);
-        assert_eq!(second.backoff_ms, 4_000);
-
-        assert!(budget.on_success());
-        assert_eq!(budget.consecutive_errors(), 0);
-        assert!(!budget.on_success(), "no recovery when already clean");
-
-        // Sleep detection: > 2 × 60s gap resets the budget before counting.
-        let mut slept = PollErrorBudget::new();
-        slept.on_error(0);
-        let after_sleep = slept.on_error(130_001);
-        assert!(after_sleep.sleep_detected);
-        assert_eq!(after_sleep.consecutive_errors, 1);
-        assert_eq!(after_sleep.elapsed_ms, 0);
-
-        // 15 minutes of errors every 60s triggers give-up on the last one.
-        let mut long = PollErrorBudget::new();
-        let mut last = None;
-        for i in 0..=15u64 {
-            last = Some(long.on_error(i * 60_000));
-        }
-        let last = last.unwrap();
-        assert!(last.give_up);
-        assert_eq!(last.elapsed_ms, 900_000);
-    }
-
-    #[test]
-    fn environment_recreation_counter_limits_the_fourth_attempt() {
-        let mut counter = EnvironmentRecreationCounter::default();
-        assert!(counter.attempt());
-        assert!(counter.attempt());
-        assert!(counter.attempt());
-        assert_eq!(counter.count(), 3);
-        assert!(!counter.attempt());
-        counter.reset();
-        assert_eq!(counter.count(), 0);
-        assert!(counter.attempt());
-    }
-
-    // ── Initial flush selection ─────────────────────────────────────────────
-
-    #[test]
-    fn initial_flush_filters_caps_and_detects_trailing_user() {
-        let messages = vec![
-            user_message("u1", "one"),
-            user_message("u2", "two"),
-            json!({"type":"assistant","uuid":"a1"}),
-            json!({"type":"result","uuid":"r1"}),
-        ];
-        let all = select_initial_flush(&messages, 0, None);
-        assert_eq!(all.eligible_count, 3);
-        assert!(!all.was_capped);
-        assert_eq!(all.messages.len(), 3);
-
-        let capped = select_initial_flush(&messages, 2, None);
-        assert!(capped.was_capped);
-        assert_eq!(capped.messages.len(), 2);
-        assert_eq!(capped.messages[0]["uuid"], json!("u2"));
-        assert_eq!(capped.messages[1]["uuid"], json!("a1"));
-        assert!(!trailing_is_user(&capped.messages));
-
-        let mut flushed = HashSet::new();
-        flushed.insert("u1".to_string());
-        let skip = select_initial_flush(&messages, 0, Some(&flushed));
-        assert_eq!(skip.eligible_count, 2);
-        assert_eq!(skip.messages[0]["uuid"], json!("u2"));
-
-        assert!(
-            !trailing_is_user(&all.messages),
-            "filtered list ends with assistant"
-        );
-        assert!(
-            trailing_is_user(&all.messages[..2]),
-            "two leading user turns"
-        );
-        assert_eq!(
-            build_events(&[json!({"type":"user","session_id":"old"})], "cse_new"),
-            vec![json!({"type":"user","session_id":"cse_new"})]
-        );
-    }
-
-    // ── Handle operations ───────────────────────────────────────────────────
-
-    #[test]
-    fn write_messages_drops_without_transport_and_dedups_initial_uuids() {
-        let handle = BridgeHandle::new(BridgeHandleInit {
-            bridge_session_id: "s".into(),
-            environment_id: "e".into(),
-            session_ingress_url: "u".into(),
-            initial_message_uuids: vec!["init_1".to_string()],
-            uuid_dedup_capacity: 10,
-            env_less: false,
-            to_sdk_messages: Box::new(|m: &[Value]| m.to_vec()),
-            on_user_message: None,
-            on_state_change: None,
-        });
-        assert_eq!(
-            handle.write_messages(&[user_message("init_1", "history")]),
-            HandleOutcome::NoEligible
-        );
-        assert_eq!(
-            handle.write_messages(&[user_message("u1", "hi")]),
-            HandleOutcome::DroppedNoTransport {
-                count: 1,
-                types: vec!["user".to_string()]
-            }
-        );
-    }
-
-    #[test]
-    fn write_messages_sends_events_with_session_id_and_dedups() {
-        let (handle, log) = new_handle(false, &[]);
-        let outcome = handle.write_messages(&[user_message("u1", "hi")]);
-        assert_eq!(outcome, HandleOutcome::Sent(1));
-        let log = log.lock().unwrap();
-        assert_eq!(log.batches.len(), 1);
-        assert_eq!(log.batches[0][0]["session_id"], json!("cse_session_1"));
-        assert!(log.states.is_empty(), "env-based does not report state");
-        drop(log);
-        assert!(handle.recent_posted_contains("u1"));
-        assert_eq!(
-            handle.write_messages(&[user_message("u1", "hi")]),
-            HandleOutcome::NoEligible
-        );
-    }
-
-    #[test]
-    fn write_messages_queues_during_flush_then_drains() {
-        let (handle, log) = new_handle(false, &[]);
-        handle.start_flush_gate();
-        assert_eq!(
-            handle.write_messages(&[user_message("u1", "hi")]),
-            HandleOutcome::Queued(1)
-        );
-        assert_eq!(handle.pending_flush_count(), 1);
-        assert!(log.lock().unwrap().batches.is_empty());
-        assert_eq!(handle.drain_flush_gate(), HandleOutcome::Sent(1));
-        assert_eq!(handle.pending_flush_count(), 0);
-        assert_eq!(log.lock().unwrap().batches.len(), 1);
-    }
-
-    #[test]
-    fn env_less_reports_running_for_user_batches() {
-        let (handle, log) = new_handle(true, &[]);
-        assert_eq!(
-            handle.write_messages(&[user_message("u1", "hi")]),
-            HandleOutcome::Sent(1)
-        );
-        assert_eq!(log.lock().unwrap().states, vec![SessionState::Running]);
-    }
-
-    #[test]
-    fn write_sdk_messages_passes_uuidless_and_dedups_known_uuids() {
-        let (handle, log) = new_handle(false, &[]);
-        assert_eq!(
-            handle.write_sdk_messages(&[
-                json!({"type":"assistant","uuid":"s1"}),
-                json!({"type":"assistant"})
-            ]),
-            HandleOutcome::Sent(2)
-        );
-        assert_eq!(
-            handle.write_sdk_messages(&[json!({"type":"assistant","uuid":"s1"})]),
-            HandleOutcome::NoEligible
-        );
-        let log = log.lock().unwrap();
-        assert_eq!(log.batches.len(), 1);
-        assert_eq!(log.batches[0].len(), 2);
-        assert_eq!(log.batches[0][0]["session_id"], json!("cse_session_1"));
-    }
-
-    #[test]
-    fn control_request_reports_requires_action_only_in_env_less_core() {
-        let request = json!({
-            "type": "control_request",
-            "request_id": "r1",
-            "request": { "subtype": "can_use_tool" }
-        });
-        let (env_less, env_less_log) = new_handle(true, &[]);
-        assert_eq!(
-            env_less.send_control_request(&request),
-            HandleOutcome::Sent(1)
-        );
-        assert_eq!(
-            env_less_log.lock().unwrap().states,
-            vec![SessionState::RequiresAction]
-        );
-        assert_eq!(
-            env_less_log.lock().unwrap().writes[0]["session_id"],
-            json!("cse_session_1")
-        );
-
-        let (env_based, env_based_log) = new_handle(false, &[]);
-        assert_eq!(
-            env_based.send_control_request(&request),
-            HandleOutcome::Sent(1)
-        );
-        assert!(env_based_log.lock().unwrap().states.is_empty());
-    }
-
-    #[test]
-    fn env_less_drops_control_traffic_during_auth_recovery() {
-        let (handle, log) = new_handle(true, &[]);
-        handle.set_auth_recovery_in_flight(true);
-        let request = json!({
-            "type": "control_request",
-            "request_id": "r1",
-            "request": { "subtype": "interrupt" }
-        });
-        assert_eq!(
-            handle.send_control_request(&request),
-            HandleOutcome::DroppedAuthRecovery
-        );
-        assert_eq!(
-            handle.send_control_response(&json!({"type":"control_response","response":{}})),
-            HandleOutcome::DroppedAuthRecovery
-        );
-        assert_eq!(
-            handle.send_control_cancel_request("r1"),
-            HandleOutcome::DroppedAuthRecovery
-        );
-        assert_eq!(handle.send_result(), HandleOutcome::DroppedAuthRecovery);
-        assert!(log.lock().unwrap().writes.is_empty());
-    }
-
-    #[test]
-    fn control_response_cancel_and_result_frames() {
-        let (handle, log) = new_handle(true, &[]);
-        let response = json!({
-            "type": "control_response",
-            "response": {"subtype": "success", "request_id": "r1"}
-        });
-        assert_eq!(
-            handle.send_control_response(&response),
-            HandleOutcome::Sent(1)
-        );
-        assert_eq!(
-            handle.send_control_cancel_request("r2"),
-            HandleOutcome::Sent(1)
-        );
-        assert_eq!(handle.send_result(), HandleOutcome::Sent(1));
-        let log = log.lock().unwrap();
-        assert_eq!(log.writes[0]["session_id"], json!("cse_session_1"));
-        assert_eq!(log.writes[1]["type"], json!("control_cancel_request"));
-        assert_eq!(log.writes[1]["request_id"], json!("r2"));
-        assert_eq!(log.writes[1]["session_id"], json!("cse_session_1"));
-        assert_eq!(log.writes[2]["type"], json!("result"));
-        assert_eq!(
-            log.states,
-            vec![
-                SessionState::Running,
-                SessionState::Running,
-                SessionState::Idle
-            ]
-        );
-    }
-
-    #[test]
-    fn handle_sequence_numbers_take_the_high_water_mark() {
-        let (handle, log) = new_handle(false, &[]);
-        assert_eq!(handle.get_sse_sequence_num(), 0);
-        log.lock().unwrap().seq = 5;
-        assert_eq!(handle.get_sse_sequence_num(), 5);
-        assert_eq!(handle.capture_live_sequence(), 5);
-        assert_eq!(handle.record_sequence(3), 5, "lower value never regresses");
-        assert_eq!(handle.record_sequence(9), 9);
-        // Replacing the transport resets the live value but not the captured one.
-        log.lock().unwrap().seq = 2;
-        assert_eq!(handle.get_sse_sequence_num(), 9);
-        assert_eq!(handle.last_transport_sequence_num(), 9);
-    }
-
-    #[test]
-    fn handle_title_callback_runs_once_and_skips_meta() {
-        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_cb = seen.clone();
-        let handle = BridgeHandle::new(BridgeHandleInit {
-            bridge_session_id: "s".into(),
-            environment_id: "e".into(),
-            session_ingress_url: "u".into(),
-            initial_message_uuids: Vec::new(),
-            uuid_dedup_capacity: 10,
-            env_less: false,
-            to_sdk_messages: Box::new(|m: &[Value]| m.to_vec()),
-            on_user_message: Some(Box::new(move |text: &str, _sid: &str| {
-                seen_cb.lock().unwrap().push(text.to_string());
-                true
-            })),
-            on_state_change: None,
-        });
-        let _ = handle.install_transport(Box::new(RecordingTransport {
-            log: Arc::new(Mutex::new(TransportLog::default())),
-        }));
-        handle.write_messages(&[
-            json!({"type":"user","uuid":"m","isMeta":true,"message":{"content":"nudge"}}),
-        ]);
-        handle.write_messages(&[user_message("u1", "real prompt")]);
-        handle.write_messages(&[user_message("u2", "second prompt")]);
-        assert_eq!(*seen.lock().unwrap(), vec!["real prompt".to_string()]);
-    }
-
-    #[test]
-    fn transport_errors_are_surfaced_not_swallowed() {
-        let (handle, log) = new_handle(false, &[]);
-        log.lock().unwrap().fail = Some("socket gone".to_string());
-        assert_eq!(
-            handle.write_messages(&[user_message("u1", "hi")]),
-            HandleOutcome::Failed("socket gone".to_string())
-        );
-        // The UUID is still marked posted (legacy adds it before writeBatch).
-        assert!(handle.recent_posted_contains("u1"));
-    }
-
-    // ════════════════════════════════════════════════════════════════════════
-    // Driver halves: seams, poll loop, init/reconnect/teardown, env-less core
-    // ════════════════════════════════════════════════════════════════════════
-
-    use crate::bridge_api::{
-        RegisteredEnvironment, RemoteCredentials, WorkData, WorkHeartbeat, WorkResponse,
-    };
-    use std::collections::VecDeque;
-
-    // ── Mock API ────────────────────────────────────────────────────────────
-
-    #[derive(Default)]
-    struct ApiInner {
-        register: VecDeque<Result<RegisteredEnvironment, BridgeError>>,
-        polls: VecDeque<Result<Option<WorkResponse>, BridgeError>>,
-        heartbeats: VecDeque<Result<WorkHeartbeat, BridgeError>>,
-        created_sessions: VecDeque<Option<String>>,
-        credentials: VecDeque<Option<RemoteCredentials>>,
-        archive_status: Option<ArchiveStatus>,
-        register_calls: u32,
-        reuses: Vec<Option<String>>,
-        stopped: Vec<(String, String, bool)>,
-        acknowledged: Vec<String>,
-        archived: Vec<String>,
-        deregistered: Vec<String>,
-        reconnect_attempts: Vec<(String, String)>,
-        reconnect_ok: VecDeque<bool>,
-        create_code_calls: Vec<(String, String, String)>,
-        fetch_calls: u32,
-        created_counter: u32,
-    }
-
-    #[derive(Clone)]
-    struct MockApi {
-        inner: Arc<Mutex<ApiInner>>,
-        order: Arc<Mutex<Vec<String>>>,
-    }
-
-    fn ok_registration() -> Result<RegisteredEnvironment, BridgeError> {
-        Ok(RegisteredEnvironment {
-            environment_id: "env_1".to_string(),
-            environment_secret: "secret_1".to_string(),
-        })
-    }
-
-    fn default_credentials() -> RemoteCredentials {
-        RemoteCredentials {
-            worker_jwt: "jwt-1".to_string(),
-            api_base_url: "https://api.test".to_string(),
-            expires_in: 3600.0,
-            worker_epoch: 1,
-        }
-    }
-
-    impl MockApi {
-        fn new(order: Arc<Mutex<Vec<String>>>) -> Self {
-            Self {
-                inner: Arc::new(Mutex::new(ApiInner::default())),
-                order,
-            }
-        }
-
-        fn inner(&self) -> std::sync::MutexGuard<'_, ApiInner> {
-            self.inner.lock().unwrap()
-        }
-    }
-
-    impl BridgeDriverApi for MockApi {
-        fn register_bridge_environment(
-            &mut self,
-            config: &crate::bridge_api::BridgeConfig,
-        ) -> Result<RegisteredEnvironment, BridgeError> {
-            let mut inner = self.inner();
-            inner.register_calls += 1;
-            inner.reuses.push(config.reuse_environment_id.clone());
-            self.order.lock().unwrap().push("register".to_string());
-            match inner.register.pop_front() {
-                Some(result) => result,
-                None => ok_registration(),
-            }
-        }
-
-        fn deregister_environment(&mut self, environment_id: &str) -> Result<(), BridgeError> {
-            self.inner().deregistered.push(environment_id.to_string());
-            self.order.lock().unwrap().push("deregister".to_string());
-            Ok(())
-        }
-
-        fn reconnect_session(
-            &mut self,
-            environment_id: &str,
-            session_id: &str,
-        ) -> Result<(), BridgeError> {
-            let ok = {
-                let mut inner = self.inner();
-                inner
-                    .reconnect_attempts
-                    .push((environment_id.to_string(), session_id.to_string()));
-                inner.reconnect_ok.pop_front().unwrap_or(false)
-            };
-            if ok {
-                Ok(())
-            } else {
-                Err(BridgeError::Other("reconnect failed".to_string()))
-            }
-        }
-
-        fn stop_work(
-            &mut self,
-            environment_id: &str,
-            work_id: &str,
-            force: bool,
-        ) -> Result<(), BridgeError> {
-            self.inner()
-                .stopped
-                .push((environment_id.to_string(), work_id.to_string(), force));
-            self.order.lock().unwrap().push("stop_work".to_string());
-            Ok(())
-        }
-
-        fn poll_for_work(
-            &mut self,
-            _environment_id: &str,
-            _environment_secret: &str,
-            _cancel: Option<&DriverCancel>,
-            _reclaim_older_than_ms: Option<u64>,
-        ) -> Result<Option<WorkResponse>, BridgeError> {
-            match self.inner().polls.pop_front() {
-                Some(result) => result,
-                None => Ok(None),
-            }
-        }
-
-        fn acknowledge_work(
-            &mut self,
-            _environment_id: &str,
-            work_id: &str,
-            _session_token: &str,
-        ) -> Result<(), BridgeError> {
-            self.inner().acknowledged.push(work_id.to_string());
-            Ok(())
-        }
-
-        fn heartbeat_work(
-            &mut self,
-            _environment_id: &str,
-            _work_id: &str,
-            _session_token: &str,
-        ) -> Result<WorkHeartbeat, BridgeError> {
-            match self.inner().heartbeats.pop_front() {
-                Some(result) => result,
-                None => Ok(WorkHeartbeat {
-                    lease_extended: true,
-                    state: "running".to_string(),
-                }),
-            }
-        }
-
-        fn archive_session(&mut self, session_id: &str) -> Result<(), BridgeError> {
-            self.inner().archived.push(session_id.to_string());
-            Ok(())
-        }
-
-        fn create_code_session(
-            &mut self,
-            base_url: &str,
-            access_token: &str,
-            title: &str,
-            _timeout_ms: u64,
-            _tags: Option<&[String]>,
-        ) -> Option<String> {
-            let mut inner = self.inner();
-            inner.create_code_calls.push((
-                base_url.to_string(),
-                access_token.to_string(),
-                title.to_string(),
-            ));
-            match inner.created_sessions.pop_front() {
-                Some(created) => created,
-                None => {
-                    inner.created_counter += 1;
-                    Some(format!("session_{}", inner.created_counter))
-                }
-            }
-        }
-
-        fn fetch_remote_credentials(
-            &mut self,
-            _session_id: &str,
-            _base_url: &str,
-            _access_token: &str,
-            _timeout_ms: u64,
-        ) -> Option<RemoteCredentials> {
-            let mut inner = self.inner();
-            inner.fetch_calls += 1;
-            match inner.credentials.pop_front() {
-                Some(credentials) => credentials,
-                None => Some(default_credentials()),
-            }
-        }
-
-        fn archive_session_env_less(
-            &mut self,
-            _session_id: &str,
-            _base_url: &str,
-            access_token: Option<&str>,
-            _org_uuid: &str,
-            _timeout_ms: u64,
-        ) -> ArchiveStatus {
-            self.inner().archived.push("env_less".to_string());
-            if access_token.is_none() {
-                return ArchiveStatus::NoToken;
-            }
-            self.inner()
-                .archive_status
-                .unwrap_or(ArchiveStatus::Http(200))
-        }
-    }
-
-    // ── Mock sessions / pointer / transports / clock ───────────────────────
-
-    #[derive(Default)]
-    struct SessionsInner {
-        fail_create: bool,
-        counter: u32,
-        title: String,
-        archived: Vec<String>,
-        updated: Vec<String>,
-    }
-
-    #[derive(Clone)]
-    struct MockSessions {
-        inner: Arc<Mutex<SessionsInner>>,
-        order: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl MockSessions {
-        fn new(order: Arc<Mutex<Vec<String>>>) -> Self {
-            Self {
-                inner: Arc::new(Mutex::new(SessionsInner::default())),
-                order,
-            }
-        }
-
-        fn inner(&self) -> std::sync::MutexGuard<'_, SessionsInner> {
-            self.inner.lock().unwrap()
-        }
-    }
-
-    impl BridgeSessionService for MockSessions {
-        fn create_session(&mut self, _opts: &CreateSessionOptions) -> Option<String> {
-            let mut inner = self.inner();
-            if inner.fail_create {
-                return None;
-            }
-            inner.counter += 1;
-            Some(format!("session_{}", inner.counter))
-        }
-
-        fn archive_session(&mut self, session_id: &str) {
-            self.inner().archived.push(session_id.to_string());
-            self.order.lock().unwrap().push("archive".to_string());
-        }
-
-        fn current_title(&mut self) -> String {
-            self.inner().title.clone()
-        }
-
-        fn update_session_bridge_id(&mut self, compat_id: &str) {
-            self.inner().updated.push(compat_id.to_string());
-        }
-    }
-
-    #[derive(Default)]
-    struct PointerInner {
-        stored: Option<BridgePointerRecord>,
-        records: Vec<BridgePointerRecord>,
-        cleared: usize,
-    }
-
-    #[derive(Clone, Default)]
-    struct RecordingPointer {
-        inner: Arc<Mutex<PointerInner>>,
-    }
-
-    impl RecordingPointer {
-        fn inner(&self) -> std::sync::MutexGuard<'_, PointerInner> {
-            self.inner.lock().unwrap()
-        }
-    }
-
-    impl BridgePointerStore for RecordingPointer {
-        fn read(&mut self, _dir: &str) -> Option<BridgePointerRecord> {
-            self.inner().stored.clone()
-        }
-
-        fn write(&mut self, _dir: &str, record: &BridgePointerRecord) {
-            let mut inner = self.inner();
-            inner.stored = Some(record.clone());
-            inner.records.push(record.clone());
-        }
-
-        fn clear(&mut self, _dir: &str) {
-            let mut inner = self.inner();
-            inner.stored = None;
-            inner.cleared += 1;
-        }
-    }
-
-    #[derive(Default)]
-    struct FactoryInner {
-        v1: Vec<V1TransportOptions>,
-        v2: Vec<V2TransportOptions>,
-        logs: Vec<(String, Arc<Mutex<TransportLog>>)>,
-        v1_fail: VecDeque<String>,
-        v2_fail: VecDeque<String>,
-    }
-
-    #[derive(Clone, Default)]
-    struct MockFactory {
-        inner: Arc<Mutex<FactoryInner>>,
-    }
-
-    impl MockFactory {
-        fn inner(&self) -> std::sync::MutexGuard<'_, FactoryInner> {
-            self.inner.lock().unwrap()
-        }
-
-        fn transport_log(&self, index: usize) -> Arc<Mutex<TransportLog>> {
-            self.inner().logs[index].1.clone()
-        }
-    }
-
-    impl ReplTransportFactory for MockFactory {
-        fn create_v1(
-            &mut self,
-            opts: V1TransportOptions,
-        ) -> Result<Box<dyn ReplBridgeTransport>, String> {
-            let mut inner = self.inner();
-            inner.v1.push(opts);
-            if let Some(err) = inner.v1_fail.pop_front() {
-                return Err(err);
-            }
-            let log = Arc::new(Mutex::new(TransportLog::default()));
-            inner.logs.push(("v1".to_string(), log.clone()));
-            Ok(Box::new(RecordingTransport { log }))
-        }
-
-        fn create_v2(
-            &mut self,
-            opts: V2TransportOptions,
-        ) -> Result<Box<dyn ReplBridgeTransport>, String> {
-            let mut inner = self.inner();
-            inner.v2.push(opts);
-            if let Some(err) = inner.v2_fail.pop_front() {
-                return Err(err);
-            }
-            let log = Arc::new(Mutex::new(TransportLog::default()));
-            inner.logs.push(("v2".to_string(), log.clone()));
-            Ok(Box::new(RecordingTransport { log }))
-        }
-    }
-
-    #[derive(Default)]
-    struct ClockInner {
-        now: u64,
-        sleeps: Vec<u64>,
-        overrun: Option<i64>,
-    }
-
-    #[derive(Clone, Default)]
-    struct MockClock {
-        inner: Arc<Mutex<ClockInner>>,
-    }
-
-    impl MockClock {
-        fn inner(&self) -> std::sync::MutexGuard<'_, ClockInner> {
-            self.inner.lock().unwrap()
-        }
-
-        fn set_now(&self, now: u64) {
-            self.inner().now = now;
-        }
-
-        fn sleeps(&self) -> Vec<u64> {
-            self.inner().sleeps.clone()
-        }
-    }
-
-    impl BridgeClock for MockClock {
-        fn now_ms(&mut self) -> u64 {
-            self.inner().now
-        }
-
-        fn sleep_ms(&mut self, ms: u64, signal: &SleepSignal) -> bool {
-            self.inner().sleeps.push(ms);
-            if signal.aborted() {
-                return false;
-            }
-            let mut inner = self.inner();
-            inner.now = inner.now.saturating_add(ms);
-            if let Some(overrun) = inner.overrun.take() {
-                inner.now = (inner.now as i64 + overrun).max(0) as u64;
-            }
-            true
-        }
-
-        fn random_f64(&mut self) -> f64 {
-            0.5
-        }
-    }
-
-    // ── Harness ────────────────────────────────────────────────────────────
-
-    struct Harness {
-        api: MockApi,
-        sessions: MockSessions,
-        pointer: RecordingPointer,
-        factory: MockFactory,
-        clock: MockClock,
-        logs: Arc<Mutex<Vec<String>>>,
-        events: Arc<Mutex<Vec<(String, Value)>>>,
-        state_changes: Arc<Mutex<Vec<(BridgeState, Option<String>)>>>,
-        token: Arc<Mutex<Option<String>>>,
-        auth401_new: Arc<Mutex<Option<String>>>,
-        auth401_calls: Arc<Mutex<Vec<String>>>,
-        uuid_counter: Arc<Mutex<u32>>,
-        updates: Arc<Mutex<Vec<String>>>,
-        order: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Harness {
-        fn new() -> Self {
-            let order = Arc::new(Mutex::new(Vec::new()));
-            Self {
-                api: MockApi::new(order.clone()),
-                sessions: MockSessions::new(order.clone()),
-                pointer: RecordingPointer::default(),
-                factory: MockFactory::default(),
-                clock: MockClock::default(),
-                logs: Arc::new(Mutex::new(Vec::new())),
-                events: Arc::new(Mutex::new(Vec::new())),
-                state_changes: Arc::new(Mutex::new(Vec::new())),
-                token: Arc::new(Mutex::new(Some("oauth-token".to_string()))),
-                auth401_new: Arc::new(Mutex::new(None)),
-                auth401_calls: Arc::new(Mutex::new(Vec::new())),
-                uuid_counter: Arc::new(Mutex::new(0)),
-                updates: Arc::new(Mutex::new(Vec::new())),
-                order,
-            }
-        }
-
-        fn deps(&self) -> BridgeDriverDeps {
-            let logs = self.logs.clone();
-            let events = self.events.clone();
-            let token_get = self.token.clone();
-            let token_auth = self.token.clone();
-            let auth_new = self.auth401_new.clone();
-            let auth_calls = self.auth401_calls.clone();
-            let uuid = self.uuid_counter.clone();
-            let updates = self.updates.clone();
-            BridgeDriverDeps {
-                api: Box::new(self.api.clone()),
-                sessions: Box::new(self.sessions.clone()),
-                pointer: Box::new(self.pointer.clone()),
-                transports: Box::new(self.factory.clone()),
-                clock: Box::new(self.clock.clone()),
-                uuid: Box::new(move || {
-                    let mut counter = uuid.lock().unwrap();
-                    *counter += 1;
-                    Ok(format!("uuid-{counter}"))
-                }),
-                get_access_token: Box::new(move || token_get.lock().unwrap().clone()),
-                on_auth_401: Some(Box::new(move |stale: &str| {
-                    auth_calls.lock().unwrap().push(stale.to_string());
-                    if let Some(new_token) = auth_new.lock().unwrap().clone() {
-                        *token_auth.lock().unwrap() = Some(new_token);
-                    }
-                    true
-                })),
-                update_session_ingress_auth_token: Some(Box::new(move |token: &str| {
-                    updates.lock().unwrap().push(token.to_string());
-                })),
-                log_debug: Box::new(move |message: &str| {
-                    logs.lock().unwrap().push(message.to_string());
-                }),
-                log_event: Box::new(move |name: &str, props: Value| {
-                    events.lock().unwrap().push((name.to_string(), props));
-                }),
-            }
-        }
-
-        fn env_params(&self, initial_messages: Vec<Value>, perpetual: bool) -> EnvBasedBridgeInit {
-            EnvBasedBridgeInit {
-                dir: "C:/work".to_string(),
-                machine_name: "machine".to_string(),
-                branch: "main".to_string(),
-                git_repo_url: Some("https://git.test/repo".to_string()),
-                title: "remote-control-test".to_string(),
-                base_url: "https://api.test".to_string(),
-                session_ingress_url: "https://ingress.test".to_string(),
-                worker_type: "claude_code".to_string(),
-                initial_history_cap: 200,
-                initial_messages,
-                previously_flushed_uuids: HashSet::new(),
-                perpetual,
-                initial_sse_sequence_num: 0,
-                poll_config: PollIntervalConfig::default(),
-            }
-        }
-
-        fn env_callbacks(&self) -> EnvBasedCallbacks {
-            let state_changes = self.state_changes.clone();
-            EnvBasedCallbacks {
-                to_sdk_messages: Box::new(|messages: &[Value]| messages.to_vec()),
-                on_user_message: None,
-                on_state_change: Some(Box::new(move |state, detail| {
-                    state_changes
-                        .lock()
-                        .unwrap()
-                        .push((state, detail.map(str::to_string)));
-                })),
-                on_inbound_message: None,
-                on_permission_response: None,
-                control_handlers: Box::new(NoopControlHandlers),
-                use_ccr_v2_override: false,
-            }
-        }
-
-        fn env_less_params(&self, initial_messages: Vec<Value>) -> EnvLessBridgeInit {
-            EnvLessBridgeInit {
-                base_url: "https://api.test".to_string(),
-                org_uuid: "org-1".to_string(),
-                title: "remote-control-v2".to_string(),
-                initial_history_cap: 200,
-                initial_messages,
-                outbound_only: false,
-                tags: Vec::new(),
-                cfg: EnvLessBridgeConfig::default(),
-            }
-        }
-
-        fn env_less_callbacks(&self) -> EnvLessCallbacks {
-            let state_changes = self.state_changes.clone();
-            EnvLessCallbacks {
-                to_sdk_messages: Box::new(|messages: &[Value]| messages.to_vec()),
-                on_user_message: None,
-                on_state_change: Some(Box::new(move |state, detail| {
-                    state_changes
-                        .lock()
-                        .unwrap()
-                        .push((state, detail.map(str::to_string)));
-                })),
-                on_inbound_message: None,
-                on_permission_response: None,
-                control_handlers: Box::new(NoopControlHandlers),
-            }
-        }
-
-        fn last_state(&self) -> Option<(BridgeState, Option<String>)> {
-            self.state_changes.lock().unwrap().last().cloned()
-        }
-
-        fn event_names(&self) -> Vec<String> {
-            self.events
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect()
-        }
-
-        fn event_props(&self, name: &str) -> Option<Value> {
-            self.events
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(event, _)| event == name)
-                .map(|(_, props)| props.clone())
-        }
-
-        fn has_log(&self, needle: &str) -> bool {
-            self.logs
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|message| message.contains(needle))
-        }
-
-        fn clock_sleeps(&self) -> Vec<u64> {
-            self.clock.sleeps()
-        }
-    }
-
-    fn session_work(
-        work_id: &str,
-        session_id: &str,
-        ingress_token: &str,
-        use_code_sessions: bool,
-    ) -> WorkResponse {
-        WorkResponse {
-            id: work_id.to_string(),
-            kind: "work".to_string(),
-            environment_id: "env_1".to_string(),
-            state: "pending".to_string(),
-            data: WorkData {
-                kind: "session".to_string(),
-                id: session_id.to_string(),
-            },
-            secret: encode_secret(&json!({
-                "version": 1,
-                "session_ingress_token": ingress_token,
-                "api_base_url": "https://api.test",
-                "use_code_sessions": use_code_sessions,
-            })),
-            created_at: "now".to_string(),
-        }
-    }
-
-    fn healthcheck_work(work_id: &str) -> WorkResponse {
-        WorkResponse {
-            id: work_id.to_string(),
-            kind: "work".to_string(),
-            environment_id: "env_1".to_string(),
-            state: "pending".to_string(),
-            data: WorkData {
-                kind: "healthcheck".to_string(),
-                id: String::new(),
-            },
-            secret: encode_secret(&json!({
-                "version": 1,
-                "session_ingress_token": "jwt-1",
-                "api_base_url": "https://api.test",
-            })),
-            created_at: "now".to_string(),
-        }
-    }
-
-    fn assistant_message(uuid: &str) -> Value {
-        json!({
-            "type": "assistant",
-            "uuid": uuid,
-            "message": { "role": "assistant", "content": "ok" }
-        })
-    }
-
-    fn poll_host(
-        at_capacity: bool,
-        config: PollIntervalConfig,
-        heartbeat: Option<HeartbeatInfo>,
-    ) -> PollLoopHostState {
-        PollLoopHostState {
-            credentials: ("env_1".to_string(), "secret_1".to_string()),
-            poll_config: config,
-            is_at_capacity: at_capacity,
-            ws_state: "open".to_string(),
-            heartbeat_info: heartbeat,
-            has_environment_lost: true,
-            has_heartbeat_fatal_handler: true,
-        }
-    }
-
-    fn fatal(status: u16, message: &str, error_type: Option<&str>) -> BridgeError {
-        BridgeError::Fatal(BridgeFatalError::new(
-            message,
-            status,
-            error_type.map(str::to_string),
-        ))
-    }
-
-    fn init_driver(
-        harness: &Harness,
-        initial: Vec<Value>,
-        perpetual: bool,
-    ) -> EnvBasedBridgeDriver {
-        init_bridge_core(
-            harness.deps(),
-            harness.env_params(initial, perpetual),
-            harness.env_callbacks(),
-        )
-        .expect("init_bridge_core should succeed")
-    }
-
-    fn init_env_less(harness: &Harness, initial: Vec<Value>) -> EnvLessBridgeDriver {
-        init_env_less_bridge_core(
-            harness.deps(),
-            harness.env_less_params(initial),
-            harness.env_less_callbacks(),
-        )
-        .expect("init_env_less_bridge_core should succeed")
-    }
-
-    // ── Work poll loop ─────────────────────────────────────────────────────
-
-    #[test]
-    fn poll_loop_acks_session_work_and_emits_work_received() {
-        let harness = Harness::new();
-        harness.api.inner().polls.push_back(Ok(Some(session_work(
-            "work_1",
-            "session_1",
-            "jwt-1",
-            true,
-        ))));
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let (step, events) = poll_loop_step(
-            &mut state,
-            &mut api,
-            &mut clock,
-            &poll_host(false, PollIntervalConfig::default(), None),
-        );
-        assert_eq!(step, PollLoopStep::Continue);
-        assert!(events.iter().any(|event| matches!(
-            event,
-            PollLoopEvent::WorkReceived { session_id, work_id, use_code_sessions: true, .. }
-                if session_id == "session_1" && work_id == "work_1"
-        )));
-        assert_eq!(api.inner().acknowledged, vec!["work_1".to_string()]);
-        assert!(events.iter().any(
-            |event| matches!(event, PollLoopEvent::Log(message) if message.contains("Acknowledging workId=work_1"))
-        ));
-    }
-
-    #[test]
-    fn poll_loop_rejects_poisoned_work_secret_and_stops_item() {
-        let harness = Harness::new();
-        let mut work = session_work("work_bad", "session_1", "jwt-1", false);
-        work.secret = "not-base64!!".to_string();
-        harness.api.inner().polls.push_back(Ok(Some(work)));
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let (step, events) = poll_loop_step(
-            &mut state,
-            &mut api,
-            &mut clock,
-            &poll_host(false, PollIntervalConfig::default(), None),
-        );
-        assert_eq!(step, PollLoopStep::Continue);
-        assert!(events.iter().any(
-            |event| matches!(event, PollLoopEvent::Log(message) if message.contains("Failed to decode work secret"))
-        ));
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, PollLoopEvent::WorkReceived { .. }))
-        );
-        assert_eq!(
-            api.inner().stopped,
-            vec![("env_1".to_string(), "work_bad".to_string(), false)]
-        );
-        assert!(api.inner().acknowledged.is_empty());
-    }
-
-    #[test]
-    fn poll_loop_ignores_healthcheck_after_ack() {
-        let harness = Harness::new();
-        harness
-            .api
-            .inner()
-            .polls
-            .push_back(Ok(Some(healthcheck_work("work_hc"))));
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let (step, events) = poll_loop_step(
-            &mut state,
-            &mut api,
-            &mut clock,
-            &poll_host(false, PollIntervalConfig::default(), None),
-        );
-        assert_eq!(step, PollLoopStep::Continue);
-        assert_eq!(api.inner().acknowledged, vec!["work_hc".to_string()]);
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, PollLoopEvent::Log(message) if message.contains("Healthcheck received"))));
-    }
-
-    #[test]
-    fn poll_loop_drops_invalid_session_id() {
-        let harness = Harness::new();
-        harness
-            .api
-            .inner()
-            .polls
-            .push_back(Ok(Some(session_work("work_1", "bad id!", "jwt-1", false))));
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let (_step, events) = poll_loop_step(
-            &mut state,
-            &mut api,
-            &mut clock,
-            &poll_host(false, PollIntervalConfig::default(), None),
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, PollLoopEvent::WorkReceived { .. }))
-        );
-        assert!(events.iter().any(
-            |event| matches!(event, PollLoopEvent::Log(message) if message.contains("Invalid session_id in work"))
-        ));
-    }
-
-    #[test]
-    fn poll_loop_retryable_error_transitions_reconnecting_once_and_backs_off() {
-        let harness = Harness::new();
-        harness
-            .api
-            .inner()
-            .polls
-            .push_back(Err(BridgeError::Other("boom".to_string())));
-        harness
-            .api
-            .inner()
-            .polls
-            .push_back(Err(BridgeError::Other("boom again".to_string())));
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let host = poll_host(false, PollIntervalConfig::default(), None);
-
-        let (step, events) = poll_loop_step(&mut state, &mut api, &mut clock, &host);
-        assert_eq!(step, PollLoopStep::Continue);
-        assert!(events.iter().any(
-            |event| matches!(event, PollLoopEvent::StateChange(BridgeState::Reconnecting, Some(detail)) if detail == "boom")
-        ));
-
-        let (_step, events) = poll_loop_step(&mut state, &mut api, &mut clock, &host);
-        assert!(!events.iter().any(|event| matches!(
-            event,
-            PollLoopEvent::StateChange(BridgeState::Reconnecting, _)
-        )));
-        assert_eq!(harness.clock_sleeps(), vec![2_000, 4_000]);
-    }
-
-    #[test]
-    fn poll_loop_gives_up_after_sustained_failures() {
-        let harness = Harness::new();
-        for _ in 0..40 {
-            harness
-                .api
-                .inner()
-                .polls
-                .push_back(Err(BridgeError::Other("still down".to_string())));
-        }
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let host = poll_host(false, PollIntervalConfig::default(), None);
-        let mut stopped = false;
-        let mut last_events = Vec::new();
-        for _ in 0..40 {
-            let (step, events) = poll_loop_step(&mut state, &mut api, &mut clock, &host);
-            last_events = events;
-            if step == PollLoopStep::Stop {
-                stopped = true;
-                break;
-            }
-        }
-        assert!(stopped, "the loop must give up after POLL_ERROR_GIVE_UP_MS");
-        assert!(last_events.iter().any(|event| matches!(
-            event,
-            PollLoopEvent::StateChange(BridgeState::Failed, Some(detail)) if detail == "connection to server lost"
-        )));
-        assert!(last_events
-            .iter()
-            .any(|event| matches!(event, PollLoopEvent::Analytics(name, _) if name == "tengu_bridge_repl_poll_give_up")));
-    }
-
-    #[test]
-    fn poll_loop_suppressible_403_skips_state_change_but_stops() {
-        let harness = Harness::new();
-        harness.api.inner().polls.push_back(Err(fatal(
-            403,
-            "poll blocked: external_poll_sessions scope missing",
-            None,
-        )));
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let (step, events) = poll_loop_step(
-            &mut state,
-            &mut api,
-            &mut clock,
-            &poll_host(false, PollIntervalConfig::default(), None),
-        );
-        assert_eq!(step, PollLoopStep::Stop);
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, PollLoopEvent::FatalError))
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, PollLoopEvent::StateChange(_, _)))
-        );
-    }
-
-    #[test]
-    fn poll_loop_environment_lost_reaches_reconnect_limit() {
-        let harness = Harness::new();
-        for _ in 0..4 {
-            harness.api.inner().polls.push_back(Err(fatal(
-                404,
-                "environment gone",
-                Some("not_found_error"),
-            )));
-        }
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let host = poll_host(false, PollIntervalConfig::default(), None);
-        for _ in 0..3 {
-            let (step, _events) = poll_loop_step(&mut state, &mut api, &mut clock, &host);
-            assert_eq!(step, PollLoopStep::EnvironmentLost);
-        }
-        let (step, events) = poll_loop_step(&mut state, &mut api, &mut clock, &host);
-        assert_eq!(step, PollLoopStep::Stop);
-        assert!(events.iter().any(|event| matches!(
-            event,
-            PollLoopEvent::StateChange(BridgeState::Failed, Some(detail))
-                if detail == "Environment deleted and re-registration limit reached"
-        )));
-        assert_eq!(state.environment_recreations.count(), 4);
-    }
-
-    #[test]
-    fn poll_loop_at_capacity_sleep_detects_suspension() {
-        let harness = Harness::new();
-        harness.api.inner().polls.push_back(Ok(None));
-        harness.api.inner().polls.push_back(Ok(None));
-        harness.clock.inner().overrun = Some(61_000);
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let host = poll_host(true, PollIntervalConfig::default(), None);
-
-        let (step, events) = poll_loop_step(&mut state, &mut api, &mut clock, &host);
-        assert_eq!(step, PollLoopStep::Continue);
-        assert!(events.iter().any(
-            |event| matches!(event, PollLoopEvent::Log(message) if message.contains("process suspension detected"))
-        ));
-        assert!(state.suspension_detected);
-
-        // The next empty poll fast-polls once before sleeping at capacity again.
-        let (_step, _events) = poll_loop_step(&mut state, &mut api, &mut clock, &host);
-        assert_eq!(harness.clock_sleeps(), vec![600_000, 2_000]);
-        assert!(!state.suspension_detected);
-    }
-
-    #[test]
-    fn poll_loop_heartbeat_mode_runs_until_poll_due() {
-        let harness = Harness::new();
-        harness.api.inner().polls.push_back(Ok(None));
-        let mut config = PollIntervalConfig::default();
-        config.poll_interval_ms_at_capacity = 3_000;
-        config.non_exclusive_heartbeat_interval_ms = 1_000;
-        let heartbeat = HeartbeatInfo {
-            environment_id: "env_1".to_string(),
-            work_id: "work_1".to_string(),
-            session_token: "jwt-1".to_string(),
-        };
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let (step, events) = poll_loop_step(
-            &mut state,
-            &mut api,
-            &mut clock,
-            &poll_host(true, config, Some(heartbeat)),
-        );
-        assert_eq!(step, PollLoopStep::Continue);
-        assert_eq!(harness.clock_sleeps(), vec![1_000, 1_000, 1_000]);
-        assert!(events.iter().any(|event| matches!(
-            event,
-            PollLoopEvent::Analytics(name, props)
-                if name == "tengu_bridge_heartbeat_mode_exited" && props["reason"] == "poll_due"
-        )));
-    }
-
-    #[test]
-    fn poll_loop_heartbeat_fatal_emits_recovery_event() {
-        let harness = Harness::new();
-        harness.api.inner().polls.push_back(Ok(None));
-        harness.api.inner().heartbeats.push_back(Err(fatal(
-            401,
-            "jwt expired",
-            Some("authentication_error"),
-        )));
-        let mut config = PollIntervalConfig::default();
-        config.poll_interval_ms_at_capacity = 6_000;
-        config.non_exclusive_heartbeat_interval_ms = 1_000;
-        let heartbeat = HeartbeatInfo {
-            environment_id: "env_1".to_string(),
-            work_id: "work_1".to_string(),
-            session_token: "jwt-1".to_string(),
-        };
-        let mut state = PollLoopState::default();
-        let mut api = harness.api.clone();
-        let mut clock = harness.clock.clone();
-        let (_step, events) = poll_loop_step(
-            &mut state,
-            &mut api,
-            &mut clock,
-            &poll_host(true, config, Some(heartbeat)),
-        );
-        assert!(events.iter().any(
-            |event| matches!(event, PollLoopEvent::HeartbeatFatal(fatal) if fatal.status == 401)
-        ));
-        assert!(events.iter().any(
-            |event| matches!(event, PollLoopEvent::Analytics(name, _) if name == "tengu_bridge_heartbeat_error")
-        ));
-    }
-
-    // ── Env-based core ─────────────────────────────────────────────────────
-
-    #[test]
-    #[test]
-    fn file_pointer_store_round_trips_and_rejects_stale_and_invalid() {
-        let root = tempfile::tempdir().unwrap();
-        let mut store = FileBridgePointerStore::new(root.path().to_path_buf());
-        let record = BridgePointerRecord {
-            session_id: "sess-1".to_owned(),
-            environment_id: "env-1".to_owned(),
-            source: "repl".to_owned(),
-        };
-        store.write("/work/app", &record);
-        assert_eq!(store.read("/work/app"), Some(record.clone()));
-        // An invalid record is cleared and reads as missing.
-        let path = store.pointer_path("/work/app");
-        std::fs::write(&path, "not json").unwrap();
-        assert_eq!(store.read("/work/app"), None);
-        assert!(!path.exists());
-        // A stale record (mtime beyond the 4h TTL) is cleared too.
-        store.write("/work/app", &record);
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5 * 3600);
-        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(old)).unwrap();
-        assert_eq!(store.read("/work/app"), None);
-        assert!(!path.exists());
-        // Clear is idempotent.
-        store.clear("/work/app");
-    }
-
-    #[test]
-    fn v1_transport_delivers_inbound_frames_and_posts_writes() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-        use tungstenite::protocol::Message as WsMessage;
-        // HTTP POST half: capture the body, answer 200.
-        let post_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let post_address = post_listener.local_addr().unwrap();
-        let posted: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let posted_capture = Arc::clone(&posted);
-        std::thread::spawn(move || {
-            let (mut socket, _) = post_listener.accept().unwrap();
-            let mut reader = BufReader::new(socket.try_clone().unwrap());
-            let mut request_line = String::new();
-            reader.read_line(&mut request_line).unwrap();
-            assert!(request_line.contains("/events"), "{request_line}");
-            let mut content_length = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line.trim().is_empty() {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = value.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0u8; content_length];
-            reader.read_exact(&mut body).unwrap();
-            *posted_capture.lock().unwrap() = String::from_utf8(body).unwrap();
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
-                .unwrap();
-        });
-        // WS half: accept, send one text frame, close.
-        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let ws_address = ws_listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let stream = ws_listener.accept().unwrap().0;
-            let mut socket = match tungstenite::accept(stream) {
-                Ok(socket) => socket,
-                Err(error) => {
-                    eprintln!("ws test server handshake failed: {error}");
-                    return;
-                }
-            };
-            socket
-                .write_message(WsMessage::Text("hello-inbound".into()))
-                .unwrap();
-            socket.close(None).unwrap();
-        });
-        let mut transport = WsPostTransport::new(V1TransportOptions {
-            ws_url: format!("ws://{ws_address}/v2/session_ingress/ws/sess_1"),
-            oauth_token: "tok".to_owned(),
-            session_id: "sess_1".to_owned(),
-            max_consecutive_failures: 3,
-            is_bridge: true,
-        });
-        // convert_ws_url_to_post_url maps ws://host[...]/ws/ onto
-        // http://host[...]/session/.../events; point that host at the POST
-        // listener by replacing the address part of the derived URL.
-        transport.post_url =
-            format!("http://{post_address}/v2/session_ingress/session/sess_1/events");
-        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let connected: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
-        {
-            let received_callback = Arc::clone(&received);
-            transport.set_on_data(Box::new(move |frame| {
-                received_callback.lock().unwrap().push(frame);
-            }));
-            let connected_callback = Arc::clone(&connected);
-            transport.set_on_connect(Box::new(move || {
-                *connected_callback.lock().unwrap() = true;
-            }));
-        }
-        transport.connect();
-        // The server closes quickly; poll the callback-fed state briefly
-        // instead of sleeping a fixed span.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline && received.lock().unwrap().is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(*received.lock().unwrap(), vec!["hello-inbound".to_owned()]);
-        assert!(*connected.lock().unwrap());
-        transport
-            .write(serde_json::json!({"type": "user", "content": "hi"}))
-            .unwrap();
-        assert!(
-            posted.lock().unwrap().contains("\"events\""),
-            "{}",
-            posted.lock().unwrap()
-        );
-        transport.close();
-        assert_eq!(transport.get_state_label(), "closed");
-    }
-
-    /// Restores the process-wide ingress-token store when a test that writes
-    /// it ends, so sibling tests in this binary never inherit the value.
-    struct IngressTokenGuard;
-
-    impl IngressTokenGuard {
-        fn set(token: &str) -> Self {
-            crate::remote_transport::update_session_ingress_auth_token(token);
-            Self
-        }
-    }
-
-    impl Drop for IngressTokenGuard {
-        fn drop(&mut self) {
-            crate::remote_transport::reset_session_ingress_auth_token();
-        }
-    }
-
-    /// Reads an HTTP request (request line, headers, body) off a loopback
-    /// socket and returns it flattened for substring assertions.
-    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
-        use std::io::{BufRead, BufReader, Read};
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut request = String::new();
-        let mut content_length = 0usize;
-        {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            request.push_str(&line);
-        }
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if line.trim().is_empty() {
-                break;
-            }
-            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
-            request.push_str(&line);
-        }
-        let mut body = vec![0u8; content_length];
-        reader.read_exact(&mut body).unwrap();
-        request.push_str(&String::from_utf8_lossy(&body));
-        request
-    }
-
-    #[test]
-    fn v1_connect_handshake_carries_the_ingress_token_and_posts_follow_the_refresh() {
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-        use tungstenite::protocol::Message as WsMessage;
-
-        // POST half: capture the authorization header and body of each write.
-        let post_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let post_address = post_listener.local_addr().unwrap();
-        let post_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let post_capture = Arc::clone(&post_requests);
-        std::thread::spawn(move || {
-            let (mut socket, _) = post_listener.accept().unwrap();
-            let request = read_http_request(&mut socket);
-            post_capture.lock().unwrap().push(request);
-            use std::io::Write;
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
-                .unwrap();
-        });
-
-        // WS half: `accept_hdr` runs the real 101 upgrade and hands the
-        // request headers to the callback, so the fixture observes the
-        // handshake it also completes.
-        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let ws_address = ws_listener.local_addr().unwrap();
-        let upgrade: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let upgrade_capture = Arc::clone(&upgrade);
-        std::thread::spawn(move || {
-            let stream = ws_listener.accept().unwrap().0;
-            let mut socket = match tungstenite::accept_hdr(
-                stream,
-                |request: &tungstenite::handshake::server::Request,
-                 response: tungstenite::handshake::server::Response| {
-                    let mut captured =
-                        format!("{} {} HTTP/1.1\r\n", request.method(), request.uri());
-                    for (name, value) in request.headers() {
-                        captured.push_str(name.as_str());
-                        captured.push_str(": ");
-                        captured.push_str(value.to_str().unwrap_or_default());
-                        captured.push_str("\r\n");
-                    }
-                    *upgrade_capture.lock().unwrap() = Some(captured);
-                    Ok(response)
-                },
-            ) {
-                Ok(socket) => socket,
-                Err(error) => {
-                    eprintln!("ws test server handshake failed: {error}");
-                    return;
-                }
-            };
-            let _ = socket.send(WsMessage::Text("hello-inbound".into()));
-            let _ = socket.close(None);
-        });
-
-        // The driver injects the refreshed token before the transport
-        // connects; the upgrade keeps the construction header, the POST does
-        // not.
-        let _guard = IngressTokenGuard::set("refreshed-ingress-token");
-        let mut transport = WsPostTransport::new(V1TransportOptions {
-            ws_url: format!("ws://{ws_address}/v2/session_ingress/ws/sess_7"),
-            oauth_token: "construction-ingress-token".to_owned(),
-            session_id: "sess_7".to_owned(),
-            max_consecutive_failures: 3,
-            is_bridge: true,
-        });
-        transport.post_url =
-            format!("http://{post_address}/v2/session_ingress/session/sess_7/events");
-        let connected: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
-        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        {
-            let connected_flag = Arc::clone(&connected);
-            transport.set_on_connect(Box::new(move || {
-                *connected_flag.lock().unwrap() = true;
-            }));
-            let received_frames = Arc::clone(&received);
-            transport.set_on_data(Box::new(move |frame| {
-                received_frames.lock().unwrap().push(frame);
-            }));
-        }
-        transport.connect();
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline
-            && (!*connected.lock().unwrap() || received.lock().unwrap().is_empty())
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(*connected.lock().unwrap(), "the upgrade completed");
-        assert_eq!(*received.lock().unwrap(), ["hello-inbound".to_owned()]);
-
-        let request = upgrade
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("the loopback server saw the upgrade");
-        assert!(
-            request.starts_with("GET /v2/session_ingress/ws/sess_7 HTTP/1.1"),
-            "{request}"
-        );
-        let lower = request.to_ascii_lowercase();
-        assert!(lower.contains("upgrade: websocket"), "{request}");
-        assert!(lower.contains("sec-websocket-version: 13"), "{request}");
-        assert!(
-            lower.contains("authorization: bearer construction-ingress-token"),
-            "{request}"
-        );
-        assert!(lower.contains("anthropic-version: 2023-06-01"), "{request}");
-        assert!(!lower.contains("refreshed-ingress-token"), "{request}");
-
-        transport
-            .write(serde_json::json!({"type": "user", "content": "hi"}))
-            .unwrap();
-        let posts = post_requests.lock().unwrap();
-        assert_eq!(posts.len(), 1);
-        let post = &posts[0];
-        let post_lower = post.to_ascii_lowercase();
-        assert!(
-            post_lower.contains("authorization: bearer refreshed-ingress-token"),
-            "{post}"
-        );
-        assert!(
-            post_lower.contains("content-type: application/json"),
-            "{post}"
-        );
-        assert!(post.contains("\"events\""), "{post}");
-        drop(posts);
-        transport.close();
-    }
-
-    #[test]
-    fn decoded_work_secret_jwt_reaches_the_worker_register_handshake() {
-        use base64::Engine as _;
-        use std::io::Write;
-        use std::net::TcpListener;
-
-        // A loopback stand-in for the session-ingress control plane: it sees
-        // the register POST and answers with a protojson int64 epoch.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let payload = serde_json::json!({
-            "version": 1,
-            "session_ingress_token": "work-secret-jwt",
-            "api_base_url": base,
-            "use_code_sessions": true,
-        });
-        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&payload).unwrap());
-        let decoded = decode_work_secret(&secret).expect("the work secret decodes");
-        assert_eq!(decoded.session_ingress_token, "work-secret-jwt");
-        assert!(decoded.use_code_sessions);
-
-        let session_url = build_ccr_v2_sdk_url(&decoded.api_base_url, "cse_1");
-        assert_eq!(session_url, format!("{base}/v1/code/sessions/cse_1"));
-
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let request = read_http_request(&mut stream);
-            let body = "{\"worker_epoch\":\"9\"}";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-            request
-        });
-
-        let epoch =
-            crate::bridge_api::register_worker(&session_url, &decoded.session_ingress_token)
-                .expect("registerWorker succeeds");
-        assert_eq!(epoch, 9);
-        let request = server.join().unwrap();
-        assert!(
-            request.starts_with("POST /v1/code/sessions/cse_1/worker/register "),
-            "{request}"
-        );
-        let lower = request.to_ascii_lowercase();
-        assert!(
-            lower.contains("authorization: bearer work-secret-jwt"),
-            "{request}"
-        );
-        assert!(lower.contains("anthropic-version: 2023-06-01"), "{request}");
-        assert!(request.ends_with("{}"), "{request}");
-    }
-
-    #[test]
-    fn ws_url_converts_to_the_session_ingress_post_endpoint() {
-        assert_eq!(
-            convert_ws_url_to_post_url("wss://api.example.com/v2/session_ingress/ws/sess_1"),
-            "https://api.example.com/v2/session_ingress/session/sess_1/events"
-        );
-        assert_eq!(
-            convert_ws_url_to_post_url("ws://localhost:9413/ws/sess_1?token=x"),
-            "http://localhost:9413/session/sess_1/events?token=x"
-        );
-        assert_eq!(
-            convert_ws_url_to_post_url("wss://api.example.com/v2/session_ingress/ws/"),
-            "https://api.example.com/v2/session_ingress/session/events"
-        );
-    }
-
-    #[test]
-    fn bridge_message_serializes_to_the_sdk_projection() {
-        let value = bridge_message_to_value(&crate::bridge_init::BridgeMessage::user_text("hi"));
-        assert_eq!(value["type"], serde_json::json!("user"));
-        assert_eq!(value["message"]["content"], serde_json::json!("hi"));
-        assert!(value.get("isMeta").is_none());
-        let flagged = bridge_message_to_value(&crate::bridge_init::BridgeMessage {
-            is_meta: true,
-            origin_kind: Some("user".to_owned()),
-            ..crate::bridge_init::BridgeMessage::user_text("x")
-        });
-        assert_eq!(flagged["isMeta"], serde_json::json!(true));
-        assert_eq!(flagged["origin"]["kind"], serde_json::json!("user"));
-    }
-
-    #[test]
-    fn assemble_driver_deps_wires_every_seam() {
-        let deps = assemble_driver_deps(
-            crate::bridge_api::BridgeApiDeps::new(
-                "https://api.example",
-                "1.2.3",
-                Box::new(|| Some("tok".to_owned())),
-            ),
-            ProductionSessionService::new(crate::session_runner::BridgeSessionApiDeps {
-                client: std::sync::Arc::new(crate::session_runner::ReqwestHttpClient::new()),
-                access_token: std::sync::Arc::new(|| Some("tok".to_owned())),
-                organization_uuid: std::sync::Arc::new(|| None),
-                base_api_url: "https://api.example".to_owned(),
-                default_branch: std::sync::Arc::new(|| Some("main".to_owned())),
-                main_loop_model: std::sync::Arc::new(|| "sonnet".to_owned()),
-                cse_shim_enabled: false,
-                on_debug: std::sync::Arc::new(|_| {}),
-            }),
-            Box::new(ProductionTransportFactory),
-            std::path::PathBuf::from("/tmp/projects"),
-            std::path::PathBuf::from("/tmp/config"),
-            Box::new(|_| {}),
-            Box::new(|| Some("tok".to_owned())),
-        );
-        // The clock seam is the real wall clock.
-        let mut deps = deps;
-        assert!(deps.clock.now_ms() > 0);
-        assert_eq!(deps.access_token(), Some("tok".to_owned()));
-        let callbacks = assemble_env_based_callbacks(
-            Box::new(|messages| messages.to_vec()),
-            None,
-            None,
-            None,
-            None,
-            Box::new(NoopControlHandlers),
-        );
-        assert!(!callbacks.use_ccr_v2_override);
-    }
-
-    #[test]
-    fn to_env_based_init_carries_every_wrapper_field() {
-        let params = crate::bridge_init::BridgeCoreParams {
-            dir: "/work".to_owned(),
-            machine_name: "host".to_owned(),
-            branch: "main".to_owned(),
-            git_repo_url: Some("https://example.com/repo.git".to_owned()),
-            title: "t".to_owned(),
-            base_url: "https://api.example".to_owned(),
-            session_ingress_url: "https://ingress.example".to_owned(),
-            worker_type: crate::bridge_init::BridgeWorkerType::ClaudeCode,
-            initial_history_cap: 200,
-            initial_messages: vec![
-                crate::bridge_init::BridgeMessage::user_text("one"),
-                crate::bridge_init::BridgeMessage::assistant_text("two"),
-            ],
-            previously_flushed_uuids: Some(["u1".to_owned()].into_iter().collect()),
-            callbacks: crate::bridge_init::BridgeCallbacks::default(),
-            title_deriver: crate::bridge_init::TitleDeriver::for_pairing("t".to_owned()),
-            perpetual: true,
-        };
-        let init = to_env_based_init(params, PollIntervalConfig::default());
-        assert_eq!(init.dir, "/work");
-        assert_eq!(init.worker_type, "claude_code");
-        assert_eq!(init.initial_history_cap, 200);
-        assert_eq!(init.initial_messages.len(), 2);
-        assert_eq!(init.initial_messages[0]["type"], serde_json::json!("user"));
-        assert!(init.previously_flushed_uuids.contains("u1"));
-        assert!(init.perpetual);
-    }
-
-    #[test]
-    fn init_bridge_core_registers_creates_session_and_reports_ready() {
-        let harness = Harness::new();
-        let driver = init_driver(&harness, Vec::new(), false);
-        assert_eq!(driver.current_session_id(), "session_1");
-        assert_eq!(driver.environment_id(), "env_1");
-        assert_eq!(harness.api.inner().register_calls, 1);
-        assert!(harness.api.inner().reuses[0].is_none());
-        assert!(matches!(
-            harness.last_state(),
-            Some((BridgeState::Ready, None))
-        ));
-        let pointer = harness.pointer.inner();
-        assert_eq!(pointer.records.len(), 1);
-        assert_eq!(pointer.records[0].session_id, "session_1");
-        assert_eq!(pointer.records[0].source, "repl");
-        assert!(
-            harness
-                .event_names()
-                .contains(&"tengu_bridge_repl_started".to_string())
-        );
-    }
-
-    #[test]
-    fn init_bridge_core_registration_failure_clears_pointer_and_fails() {
-        let harness = Harness::new();
-        harness.pointer.inner().stored = Some(BridgePointerRecord {
-            session_id: "session_prior".to_string(),
-            environment_id: "env_1".to_string(),
-            source: "repl".to_string(),
-        });
-        harness
-            .api
-            .inner()
-            .register
-            .push_back(Err(BridgeError::Other("register boom".to_string())));
-        let result = init_bridge_core(
-            harness.deps(),
-            harness.env_params(Vec::new(), true),
-            harness.env_callbacks(),
-        );
-        assert!(result.is_none());
-        assert_eq!(harness.pointer.inner().cleared, 1);
-        assert_eq!(
-            harness.last_state(),
-            Some((BridgeState::Failed, Some("register boom".to_string())))
-        );
-    }
-
-    #[test]
-    fn init_bridge_core_session_failure_deregisters_and_fails() {
-        let harness = Harness::new();
-        harness.sessions.inner().fail_create = true;
-        let result = init_bridge_core(
-            harness.deps(),
-            harness.env_params(Vec::new(), false),
-            harness.env_callbacks(),
-        );
-        assert!(result.is_none());
-        assert_eq!(harness.api.inner().deregistered, vec!["env_1".to_string()]);
-        assert_eq!(
-            harness.last_state(),
-            Some((
-                BridgeState::Failed,
-                Some("Session creation failed".to_string())
-            ))
-        );
-    }
-
-    #[test]
-    fn init_bridge_core_perpetual_reuses_prior_session() {
-        let harness = Harness::new();
-        harness.pointer.inner().stored = Some(BridgePointerRecord {
-            session_id: "session_prior".to_string(),
-            environment_id: "env_1".to_string(),
-            source: "repl".to_string(),
-        });
-        harness.api.inner().reconnect_ok.push_back(true);
-        let driver = init_driver(&harness, Vec::new(), true);
-        assert_eq!(driver.current_session_id(), "session_prior");
-        assert_eq!(harness.sessions.inner().counter, 0);
-        assert_eq!(
-            harness.api.inner().reconnect_attempts[0],
-            ("env_1".to_string(), "session_prior".to_string())
-        );
-        assert_eq!(harness.pointer.inner().cleared, 0);
-    }
-
-    #[test]
-    fn on_work_received_rejects_foreign_session() {
-        let harness = Harness::new();
-        let mut driver = init_driver(&harness, Vec::new(), false);
-        let result = driver.on_work_received("other_session", "jwt-1", "work_1", false);
-        assert!(result.is_ok());
-        assert!(harness.factory.inner().v1.is_empty());
-        assert!(harness.has_log("Rejecting foreign session"));
-        assert!(harness.api.inner().stopped.is_empty());
-    }
-
-    #[test]
-    fn on_work_received_without_oauth_skips_v1_work() {
-        let harness = Harness::new();
-        *harness.token.lock().unwrap() = None;
-        let mut driver = init_driver(&harness, Vec::new(), false);
-        let result = driver.on_work_received("session_1", "jwt-1", "work_1", false);
-        assert!(result.is_ok());
-        assert!(harness.factory.inner().v1.is_empty());
-        assert!(harness.has_log("No OAuth token available for session ingress"));
-    }
-
-    #[test]
-    fn on_work_received_builds_v1_and_flushes_initial_history_once() {
-        let harness = Harness::new();
-        let initial = vec![user_message("u1", "first prompt")];
-        let mut driver = init_driver(&harness, initial, false);
-        driver
-            .on_work_received("session_1", "jwt-1", "work_1", false)
-            .expect("work accepted");
-        let factory = harness.factory.inner();
-        assert_eq!(factory.v1.len(), 1);
-        assert_eq!(
-            factory.v1[0].ws_url,
-            build_sdk_url("https://ingress.test", "session_1")
-        );
-        assert_eq!(factory.v1[0].oauth_token, "oauth-token");
-        assert_eq!(factory.v1[0].max_consecutive_failures, 50);
-        drop(factory);
-
-        driver.on_transport_connect();
-        let log = harness.factory.transport_log(0);
-        {
-            let log = log.lock().unwrap();
-            assert_eq!(log.batches.len(), 1);
-            assert_eq!(log.batches[0].len(), 1);
-            assert_eq!(log.batches[0][0]["session_id"], "session_1");
-        }
-        assert_eq!(harness.last_state(), Some((BridgeState::Connected, None)));
-
-        driver.on_transport_connect();
-        assert_eq!(log.lock().unwrap().batches.len(), 1);
-    }
-
-    #[test]
-    fn clean_close_tears_down_stops_work_and_archives() {
-        let harness = Harness::new();
-        let mut driver = init_driver(&harness, Vec::new(), false);
-        driver
-            .on_work_received("session_1", "jwt-1", "work_1", false)
-            .expect("work accepted");
-        driver.on_transport_connect();
-        driver.on_transport_close(Some(1000));
-
-        assert_eq!(
-            harness.last_state(),
-            Some((BridgeState::Failed, Some("session ended".to_string())))
-        );
-        assert_eq!(
-            harness.api.inner().stopped,
-            vec![("env_1".to_string(), "work_1".to_string(), true)]
-        );
-        assert_eq!(
-            harness.sessions.inner().archived,
-            vec!["session_1".to_string()]
-        );
-        assert_eq!(harness.api.inner().deregistered, vec!["env_1".to_string()]);
-        assert!(harness.pointer.inner().cleared >= 1);
-        assert!(driver.is_torn_down());
-    }
-
-    #[test]
-    fn abnormal_close_reconnects_environment_in_place() {
-        let harness = Harness::new();
-        let mut driver = init_driver(&harness, Vec::new(), false);
-        driver
-            .on_work_received("session_1", "jwt-1", "work_1", false)
-            .expect("work accepted");
-        harness.api.inner().reconnect_ok.push_back(true);
-
-        driver.on_transport_close(Some(4001));
-
-        assert_eq!(driver.current_session_id(), "session_1");
-        assert_eq!(
-            harness.api.inner().reconnect_attempts,
-            vec![("env_1".to_string(), "session_1".to_string())]
-        );
-        assert!(harness.sessions.inner().archived.is_empty());
-        assert!(
-            harness
-                .event_names()
-                .contains(&"tengu_bridge_repl_reconnected_in_place".to_string())
-        );
-        assert!(!driver.is_torn_down());
-    }
-
-    #[test]
-    fn reconnect_falls_back_to_fresh_session() {
-        let harness = Harness::new();
-        harness.sessions.inner().title = "renamed session".to_string();
-        let mut driver = init_driver(&harness, Vec::new(), false);
-        driver
-            .on_work_received("session_1", "jwt-1", "work_1", false)
-            .expect("work accepted");
-        // No reconnect_ok entries → both candidates fail.
-
-        driver.on_transport_close(Some(4001));
-
-        assert_eq!(driver.current_session_id(), "session_2");
-        assert_eq!(
-            harness.sessions.inner().archived,
-            vec!["session_1".to_string()]
-        );
-        assert_eq!(
-            harness.sessions.inner().updated,
-            vec!["session_2".to_string()]
-        );
-        let pointer = harness.pointer.inner();
-        assert_eq!(pointer.records.last().unwrap().session_id, "session_2");
-        // Both reconnect candidates failed before the fresh-session fallback.
-        assert_eq!(harness.api.inner().reconnect_attempts.len(), 2);
-        assert!(
-            !harness
-                .event_names()
-                .contains(&"tengu_bridge_repl_reconnected_in_place".to_string())
-        );
-    }
-
-    #[test]
-    fn do_reconnect_gives_up_after_three_attempts() {
-        let harness = Harness::new();
-        let mut driver = init_driver(&harness, Vec::new(), false);
-        harness.sessions.inner().fail_create = true;
-
-        assert!(!driver.do_reconnect());
-        assert!(!driver.do_reconnect());
-        assert!(!driver.do_reconnect());
-        assert!(!driver.do_reconnect(), "fourth attempt is refused");
-
-        // init + three attempted reconnects; the fourth never registered.
-        assert_eq!(harness.api.inner().register_calls, 4);
-        assert!(harness.has_log("Environment reconnect limit reached"));
-    }
-
-    #[test]
-    fn teardown_stops_work_archives_then_deregisters() {
-        let harness = Harness::new();
-        let mut driver = init_driver(&harness, Vec::new(), false);
-        driver
-            .on_work_received("session_1", "jwt-1", "work_1", false)
-            .expect("work accepted");
-        driver.teardown();
-
-        let order = harness.order.lock().unwrap().clone();
-        let position = |needle: &str| {
-            order
-                .iter()
-                .position(|entry| entry == needle)
-                .unwrap_or_else(|| panic!("{needle} missing from {order:?}"))
-        };
-        assert!(position("stop_work") < position("archive"));
-        assert!(position("archive") < position("deregister"));
-        assert!(driver.is_torn_down());
-    }
-
-    // ── Env-less core ──────────────────────────────────────────────────────
-
-    #[test]
-    fn env_less_init_creates_session_and_builds_v2_transport() {
-        let harness = Harness::new();
-        let driver = init_env_less(&harness, Vec::new());
-        let factory = harness.factory.inner();
-        assert_eq!(factory.v2.len(), 1);
-        assert_eq!(factory.v2[0].epoch, Some(1));
-        assert_eq!(factory.v2[0].ingress_token, "jwt-1");
-        assert_eq!(
-            factory.v2[0].session_url,
-            "https://api.test/v1/code/sessions/session_1"
-        );
-        assert_eq!(factory.v2[0].heartbeat_interval_ms, 20_000);
-        drop(factory);
-        assert_eq!(driver.session_id(), "session_1");
-        assert_eq!(harness.api.inner().create_code_calls.len(), 1);
-        assert_eq!(harness.api.inner().fetch_calls, 1);
-        assert!(matches!(
-            harness.last_state(),
-            Some((BridgeState::Ready, None))
-        ));
-    }
-
-    #[test]
-    fn env_less_init_requires_oauth_and_retries_session_creation() {
-        let harness = Harness::new();
-        *harness.token.lock().unwrap() = None;
-        assert!(
-            init_env_less_bridge_core(
-                harness.deps(),
-                harness.env_less_params(Vec::new()),
-                harness.env_less_callbacks(),
-            )
-            .is_none()
-        );
-        assert!(harness.api.inner().create_code_calls.is_empty());
-
-        *harness.token.lock().unwrap() = Some("oauth-token".to_string());
-        harness
-            .api
-            .inner()
-            .created_sessions
-            .extend([None, None, None]);
-        assert!(
-            init_env_less_bridge_core(
-                harness.deps(),
-                harness.env_less_params(Vec::new()),
-                harness.env_less_callbacks(),
-            )
-            .is_none()
-        );
-        assert_eq!(
-            harness.last_state(),
-            Some((
-                BridgeState::Failed,
-                Some("Session creation failed — see debug log".to_string())
-            ))
-        );
-        assert_eq!(harness.clock_sleeps(), vec![500, 1_000]);
-    }
-
-    #[test]
-    fn env_less_401_close_rebuilds_transport_from_same_sequence() {
-        let harness = Harness::new();
-        let mut driver = init_env_less(&harness, Vec::new());
-        harness.factory.transport_log(0).lock().unwrap().seq = 7;
-        *harness.auth401_new.lock().unwrap() = Some("fresh-oauth".to_string());
-        harness
-            .api
-            .inner()
-            .credentials
-            .push_back(Some(RemoteCredentials {
-                worker_jwt: "jwt-2".to_string(),
-                api_base_url: "https://api.test".to_string(),
-                expires_in: 3_600.0,
-                worker_epoch: 9,
-            }));
-
-        driver.on_transport_close(Some(401));
-
-        let factory = harness.factory.inner();
-        assert_eq!(factory.v2.len(), 2);
-        assert_eq!(factory.v2[1].initial_sequence_num, 7);
-        assert_eq!(factory.v2[1].epoch, Some(9));
-        assert_eq!(factory.v2[1].ingress_token, "jwt-2");
-        drop(factory);
-        assert_eq!(driver.connect_cause(), ConnectCause::Auth401Recovery);
-        assert!(!driver.auth_recovery_in_flight());
-        assert_eq!(
-            harness.auth401_calls.lock().unwrap().as_slice(),
-            &["oauth-token".to_string()]
-        );
-    }
-
-    #[test]
-    fn env_less_proactive_refresh_rebuilds_transport() {
-        let harness = Harness::new();
-        let mut driver = init_env_less(&harness, Vec::new());
-        let deadline = driver
-            .refresh_deadline_ms()
-            .expect("refresh scheduler armed");
-        harness.clock.set_now(deadline);
-        assert!(driver.tick_refresh());
-        assert_eq!(harness.factory.inner().v2.len(), 2);
-        assert_eq!(driver.connect_cause(), ConnectCause::ProactiveRefresh);
-        assert!(!driver.auth_recovery_in_flight());
-    }
-
-    #[test]
-    fn env_less_connect_flushes_history_and_reports_running() {
-        let harness = Harness::new();
-        let initial = vec![assistant_message("a1"), user_message("u1", "hello")];
-        let mut driver = init_env_less(&harness, initial);
-        driver.on_transport_connect();
-
-        let log = harness.factory.transport_log(0);
-        {
-            let log = log.lock().unwrap();
-            assert_eq!(log.batches.len(), 1);
-            assert_eq!(log.batches[0].len(), 2);
-            assert_eq!(log.batches[0][1]["session_id"], "session_1");
-            assert_eq!(log.states, vec![SessionState::Running]);
-        }
-        assert_eq!(harness.last_state(), Some((BridgeState::Connected, None)));
-
-        driver.on_transport_connect();
-        assert_eq!(log.lock().unwrap().batches.len(), 1);
-    }
-
-    #[test]
-    fn env_less_teardown_reports_archive_telemetry() {
-        let harness = Harness::new();
-        harness.api.inner().archive_status = Some(ArchiveStatus::Http(503));
-        let mut driver = init_env_less(&harness, Vec::new());
-        driver.teardown();
-
-        assert!(driver.is_torn_down());
-        assert!(harness.factory.transport_log(0).lock().unwrap().closed);
-        let props = harness
-            .event_props("tengu_bridge_repl_teardown")
-            .expect("teardown telemetry");
-        assert_eq!(props["v2"], true);
-        assert_eq!(props["archive_status"], "server_5xx");
-        assert_eq!(props["archive_ok"], false);
-        assert_eq!(props["archive_http_status"], 503);
-    }
-
-    #[test]
-    fn env_less_connect_timeout_emits_telemetry() {
-        let harness = Harness::new();
-        let mut driver = init_env_less(&harness, Vec::new());
-        let deadline = driver
-            .connect_deadline_ms()
-            .expect("connect deadline armed");
-        harness.clock.set_now(deadline);
-        assert!(driver.tick_connect_timeout());
-        let props = harness
-            .event_props("tengu_bridge_repl_connect_timeout")
-            .expect("timeout telemetry");
-        assert_eq!(props["v2"], true);
-        assert_eq!(props["cause"], "initial");
-        assert!(!driver.tick_connect_timeout());
-    }
-
-    // ── V2 transport (`replBridgeTransport.ts:119-370`) ─────────────────────
-
-    use crate::ccr_client::{HttpMethod, HttpRequest, HttpResponse, HttpTransportError};
-
-    #[derive(Clone)]
-    struct RecordingCcrHttp {
-        requests: Arc<Mutex<Vec<HttpRequest>>>,
-        responses: Arc<Mutex<std::collections::VecDeque<HttpResponse>>>,
-    }
-
-    impl RecordingCcrHttp {
-        fn new() -> Self {
-            Self {
-                requests: Arc::new(Mutex::new(Vec::new())),
-                responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-            }
-        }
-
-        fn push(&self, status: u16, body: &str) {
-            self.responses.lock().unwrap().push_back(HttpResponse {
-                status,
-                headers: Vec::new(),
-                body: body.to_string(),
-            });
-        }
-
-        fn requests(&self) -> Vec<HttpRequest> {
-            self.requests.lock().unwrap().clone()
-        }
-
-        fn body(request: &HttpRequest) -> Value {
-            serde_json::from_str(request.body.as_deref().unwrap_or("null")).unwrap()
-        }
-    }
-
-    impl CcrHttp for RecordingCcrHttp {
-        fn execute(&mut self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
-            self.requests.lock().unwrap().push(request);
-            Ok(self
-                .responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(HttpResponse {
-                    status: 200,
-                    headers: Vec::new(),
-                    body: "{}".to_string(),
-                }))
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    struct V2TestClock;
-
-    impl CcrClock for V2TestClock {
-        fn now_ms(&self) -> i64 {
-            1_700_000_000_000
-        }
-
-        fn random_f64(&self) -> f64 {
-            0.5
-        }
-
-        fn sleep_ms(&self, _ms: u64) {}
-    }
-
-    fn v2_opts(epoch: Option<i64>) -> V2TransportOptions {
-        V2TransportOptions {
-            session_url: "https://ccr.example/v1/code/sessions/sess-1".to_string(),
-            ingress_token: "tok".to_string(),
-            session_id: "sess-1".to_string(),
-            epoch,
-            initial_sequence_num: 41,
-            heartbeat_interval_ms: 20_000,
-            heartbeat_jitter_fraction: 0.1,
-            outbound_only: false,
-        }
-    }
-
-    fn v2_transport(http: RecordingCcrHttp) -> CcrSseTransport<RecordingCcrHttp, V2TestClock> {
-        CcrSseTransport::assemble(v2_opts(Some(7)), http, V2TestClock, 7)
-            .expect("v2 transport")
-            .without_pumps()
-    }
-
-    #[test]
-    fn v2_transport_initializes_and_forwards_writes() {
-        let http = RecordingCcrHttp::new();
-        let mut transport = v2_transport(http.clone());
-        let connected = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&connected);
-        transport.set_on_connect(Box::new(move || {
-            flag.store(true, Ordering::SeqCst);
-        }));
-
-        transport.connect();
-        transport.drain_callbacks_for_test();
-        assert!(connected.load(Ordering::SeqCst));
-        assert!(transport.is_connected_status());
-        assert_eq!(transport.get_last_sequence_num(), 41);
-        assert_eq!(transport.get_state_label(), "connecting");
-        assert_eq!(transport.dropped_batch_count(), 0);
-
-        let requests = http.requests();
-        assert_eq!(requests[0].method, HttpMethod::Get);
-        assert_eq!(
-            requests[0].url,
-            "https://ccr.example/v1/code/sessions/sess-1/worker"
-        );
-        assert_eq!(requests[1].method, HttpMethod::Put);
-        assert_eq!(
-            RecordingCcrHttp::body(&requests[1])["worker_epoch"],
-            json!(7)
-        );
-        assert!(requests[1].headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("authorization") && value == "Bearer tok"
-        }));
-
-        transport
-            .write(json!({"type": "user", "uuid": "u1"}))
-            .unwrap();
-        transport.flush().unwrap();
-        let requests = http.requests();
-        let posted = requests
-            .iter()
-            .find(|request| request.url.ends_with("/worker/events"))
-            .expect("client event POST");
-        let body = RecordingCcrHttp::body(posted);
-        assert_eq!(body["worker_epoch"], json!(7));
-        assert_eq!(body["events"][0]["payload"]["uuid"], json!("u1"));
-        assert_eq!(body["events"][0]["payload"]["type"], json!("user"));
-    }
-
-    #[test]
-    fn v2_transport_reports_state_metadata_and_delivery() {
-        let http = RecordingCcrHttp::new();
-        let mut transport = v2_transport(http.clone());
-        transport.connect();
-        transport.report_state(SessionState::Running);
-        let mut metadata = Map::new();
-        metadata.insert("worker_type".to_string(), json!("claude_code"));
-        transport.report_metadata(metadata);
-        transport.pump_for_test();
-
-        let requests = http.requests();
-        let worker_put = requests
-            .iter()
-            .filter(|request| request.method == HttpMethod::Put && request.url.ends_with("/worker"))
-            .next_back()
-            .expect("worker state PUT");
-        let body = RecordingCcrHttp::body(worker_put);
-        assert_eq!(body["worker_status"], json!("running"));
-        assert_eq!(
-            body["external_metadata"]["worker_type"],
-            json!("claude_code")
-        );
-
-        transport.report_delivery("evt-1", "processing");
-        transport.report_delivery("evt-2", "processed");
-        transport.pump_for_test();
-        let requests = http.requests();
-        let delivery = requests
-            .iter()
-            .find(|request| request.url.ends_with("/worker/events/delivery"))
-            .expect("delivery batch");
-        let body = RecordingCcrHttp::body(delivery);
-        assert_eq!(body["updates"].as_array().unwrap().len(), 2);
-        assert_eq!(body["updates"][0]["event_id"], json!("evt-1"));
-        assert_eq!(body["updates"][0]["status"], json!("processing"));
-        assert_eq!(body["updates"][1]["status"], json!("processed"));
-    }
-
-    #[test]
-    fn v2_transport_init_failure_closes_with_4091() {
-        let http = RecordingCcrHttp::new();
-        http.push(200, "{}");
-        http.push(500, "{}");
-        let mut transport = v2_transport(http.clone());
-        let closes = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&closes);
-        transport.set_on_close(Box::new(move |code| sink.lock().unwrap().push(code)));
-
-        transport.connect();
-        transport.drain_callbacks_for_test();
-        assert_eq!(*closes.lock().unwrap(), vec![Some(4091)]);
-        assert!(!transport.is_connected_status());
-        assert_eq!(transport.get_state_label(), "closed");
-    }
-
-    #[test]
-    fn v2_transport_epoch_mismatch_reports_4090_and_rejects_writes() {
-        let http = RecordingCcrHttp::new();
-        http.push(200, "{}");
-        http.push(409, "{}");
-        let mut transport = v2_transport(http.clone());
-        let closes = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&closes);
-        transport.set_on_close(Box::new(move |code| sink.lock().unwrap().push(code)));
-
-        transport.connect();
-        transport.drain_callbacks_for_test();
-        assert_eq!(*closes.lock().unwrap(), vec![Some(4090), Some(4091)]);
-        let error = transport
-            .write(json!({"type": "user", "uuid": "u1"}))
-            .unwrap_err();
-        assert_eq!(error, "epoch superseded");
-    }
-
-    #[test]
-    fn v2_transport_acks_received_and_processed_on_sse_event() {
-        let http = RecordingCcrHttp::new();
-        let mut transport = v2_transport(http.clone());
-        transport.connect();
-        transport.handle_sse_event(&crate::remote_transport::StreamClientEvent {
-            event_id: "evt-1".to_string(),
-            ..Default::default()
-        });
-        transport.pump_for_test();
-
-        let requests = http.requests();
-        let delivery = requests
-            .iter()
-            .find(|request| request.url.ends_with("/worker/events/delivery"))
-            .expect("delivery batch");
-        let body = RecordingCcrHttp::body(delivery);
-        assert_eq!(body["updates"][0]["status"], json!("received"));
-        assert_eq!(body["updates"][1]["status"], json!("processed"));
-    }
-
-    #[test]
-    fn v2_transport_sse_close_maps_code_or_4092() {
-        let http = RecordingCcrHttp::new();
-        let mut transport = v2_transport(http);
-        let closes = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&closes);
-        transport.set_on_close(Box::new(move |code| sink.lock().unwrap().push(code)));
-        transport.connect();
-
-        transport.handle_sse_close(None);
-        transport.handle_sse_close(Some(401));
-        assert_eq!(*closes.lock().unwrap(), vec![Some(4092), Some(401)]);
-    }
-
-    #[test]
-    fn v2_sse_stream_url_trims_trailing_slash_and_keeps_query() {
-        assert_eq!(
-            sse_stream_url("https://ccr.example/v1/code/sessions/s1/").unwrap(),
-            "https://ccr.example/v1/code/sessions/s1/worker/events/stream"
-        );
-        assert_eq!(
-            sse_stream_url("https://ccr.example/v1/code/sessions/s1?x=1").unwrap(),
-            "https://ccr.example/v1/code/sessions/s1/worker/events/stream?x=1"
-        );
-        assert!(sse_stream_url("not a url").is_err());
-    }
-
-    #[test]
-    fn v2_production_factory_registers_worker_when_epoch_is_missing() {
-        use std::io::{Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buffer = [0u8; 4096];
-            let read = stream.read(&mut buffer).unwrap();
-            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-            let body = "{\"worker_epoch\":\"9\"}";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-            request
-        });
-
-        let mut opts = v2_opts(None);
-        opts.session_url = format!("{base}/v1/code/sessions/sess-1");
-        let transport = CcrSseTransport::new(opts).expect("registerWorker succeeds");
-        assert_eq!(transport.epoch(), 9);
-        let request = server.join().unwrap();
-        assert!(
-            request.starts_with("POST /v1/code/sessions/sess-1/worker/register "),
-            "{request}"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

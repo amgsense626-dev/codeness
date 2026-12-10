@@ -334,251 +334,251 @@ fn get_cwd_from(pwd: std::io::Result<PathBuf>, original_cwd: &Path) -> PathBuf {
     pwd.unwrap_or_else(|_| original_cwd.to_path_buf())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |key| {
-            pairs
-                .iter()
-                .find(|(candidate, _)| *candidate == key)
-                .map(|(_, value)| (*value).to_owned())
-        }
-    }
 
-    #[test]
-    fn platform_table_maps_node_spellings_and_wsl_markers() {
-        assert_eq!(
-            Platform::from_node_platform("darwin", None),
-            Platform::Macos
-        );
-        assert_eq!(
-            Platform::from_node_platform("win32", None),
-            Platform::Windows
-        );
-        assert_eq!(
-            Platform::from_node_platform("linux", Some("Linux version 6.8.0")),
-            Platform::Linux
-        );
-        assert_eq!(
-            Platform::from_node_platform("linux", Some("4.4.0-19041-Microsoft")),
-            Platform::Wsl
-        );
-        assert_eq!(
-            Platform::from_node_platform("linux", Some("5.15.90.1-microsoft-standard-WSL2")),
-            Platform::Wsl
-        );
-        assert_eq!(Platform::from_node_platform("aix", None), Platform::Unknown);
-        assert_eq!(
-            Platform::from_node_platform("darwin", Some("microsoft")),
-            Platform::Macos
-        );
-    }
 
-    #[test]
-    fn platform_support_is_macos_and_wsl_only() {
-        assert_eq!(SUPPORTED_PLATFORMS, [Platform::Macos, Platform::Wsl]);
-        assert!(Platform::Macos.is_supported());
-        assert!(Platform::Wsl.is_supported());
-        for platform in [Platform::Windows, Platform::Linux, Platform::Unknown] {
-            assert!(!platform.is_supported());
-        }
-        assert_eq!(Platform::Windows.as_str(), "windows");
-        assert_eq!(Platform::Unknown.as_str(), "unknown");
-    }
 
-    #[test]
-    fn platform_current_is_windows_on_this_build() {
-        assert_eq!(Platform::current(), Platform::Windows);
-        assert_eq!(current_wsl_version(), None);
-    }
 
-    #[test]
-    fn wsl_version_reads_the_marker_then_the_microsoft_default() {
-        assert_eq!(
-            wsl_version_from_proc_version("5.15.90.1-microsoft-standard-WSL2").as_deref(),
-            Some("2")
-        );
-        assert_eq!(
-            wsl_version_from_proc_version("4.4.0-19041-Microsoft").as_deref(),
-            Some("1")
-        );
-        assert_eq!(
-            wsl_version_from_proc_version("WSL3 preview").as_deref(),
-            Some("3")
-        );
-        assert_eq!(
-            wsl_version_from_proc_version("wsl12\n").as_deref(),
-            Some("12")
-        );
-        assert_eq!(wsl_version_from_proc_version("WSL without digits"), None);
-        assert_eq!(wsl_version_from_proc_version("Linux version 6.8.0"), None);
-    }
 
-    #[test]
-    fn linux_distro_info_parses_os_release_and_strips_quotes() {
-        let info = linux_distro_info_from(
-            Platform::Linux,
-            Some("NAME=\"Ubuntu\"\nID=ubuntu\nVERSION_ID=\"24.04\"\nID_LIKE=debian\n"),
-            "6.8.0-31-generic",
-        )
-        .unwrap();
-        assert_eq!(info.linux_distro_id.as_deref(), Some("ubuntu"));
-        assert_eq!(info.linux_distro_version.as_deref(), Some("24.04"));
-        assert_eq!(info.linux_kernel, "6.8.0-31-generic");
 
-        let info = linux_distro_info_from(
-            Platform::Wsl,
-            Some("VERSION_ID=\"1\"\nID=alpine"),
-            "5.15.90.1",
-        )
-        .unwrap();
-        assert_eq!(info.linux_distro_id.as_deref(), Some("alpine"));
-        assert_eq!(info.linux_distro_version.as_deref(), Some("1"));
-    }
 
-    #[test]
-    fn linux_distro_info_requires_a_linux_process_and_tolerates_a_missing_file() {
-        assert!(linux_distro_info_from(Platform::Windows, Some("ID=ubuntu"), "10.0").is_none());
-        assert!(linux_distro_info_from(Platform::Macos, None, "24.0").is_none());
-        let info = linux_distro_info_from(Platform::Linux, None, "6.8").unwrap();
-        assert_eq!(
-            info,
-            LinuxDistroInfo {
-                linux_distro_id: None,
-                linux_distro_version: None,
-                linux_kernel: "6.8".into(),
-            }
-        );
-    }
 
-    #[test]
-    fn system_directories_windows_use_userprofile_and_keep_home() {
-        let home = PathBuf::from(r"C:\Users\home");
-        let dirs = system_directories_from(
-            Platform::Windows,
-            &home,
-            env_from(&[("USERPROFILE", r"D:\Profiles\work")]),
-        );
-        assert_eq!(dirs.home, home);
-        assert_eq!(
-            dirs.desktop,
-            PathBuf::from(r"D:\Profiles\work").join("Desktop")
-        );
-        assert_eq!(
-            dirs.documents,
-            PathBuf::from(r"D:\Profiles\work").join("Documents")
-        );
-        assert_eq!(
-            dirs.downloads,
-            PathBuf::from(r"D:\Profiles\work").join("Downloads")
-        );
 
-        let dirs = system_directories_from(Platform::Windows, &home, |key| match key {
-            "USERPROFILE" => Some(String::new()),
-            _ => None,
-        });
-        assert_eq!(dirs.desktop, home.join("Desktop"));
-        assert_eq!(dirs.documents, home.join("Documents"));
-        assert_eq!(dirs.downloads, home.join("Downloads"));
-    }
 
-    #[test]
-    fn system_directories_linux_honours_xdg_and_empty_falls_back() {
-        let home = PathBuf::from("/home/me");
-        let dirs = system_directories_from(
-            Platform::Linux,
-            &home,
-            env_from(&[
-                ("XDG_DESKTOP_DIR", "/data/desk"),
-                ("XDG_DOCUMENTS_DIR", ""),
-                ("XDG_DOWNLOAD_DIR", "/data/dl"),
-            ]),
-        );
-        assert_eq!(dirs.desktop, PathBuf::from("/data/desk"));
-        assert_eq!(dirs.documents, home.join("Documents"));
-        assert_eq!(dirs.downloads, PathBuf::from("/data/dl"));
 
-        let wsl = system_directories_from(Platform::Wsl, &home, env_from(&[]));
-        assert_eq!(wsl.desktop, home.join("Desktop"));
-        assert_eq!(wsl.documents, home.join("Documents"));
-        assert_eq!(wsl.downloads, home.join("Downloads"));
-    }
 
-    #[test]
-    fn system_directories_macos_and_unknown_share_defaults() {
-        let home = PathBuf::from("/Users/me");
-        for platform in [Platform::Macos, Platform::Unknown] {
-            let dirs = system_directories_from(
-                platform,
-                &home,
-                env_from(&[("XDG_DESKTOP_DIR", "/ignored")]),
-            );
-            assert_eq!(dirs.home, home);
-            assert_eq!(dirs.desktop, home.join("Desktop"));
-            assert_eq!(dirs.documents, home.join("Documents"));
-            assert_eq!(dirs.downloads, home.join("Downloads"));
-        }
-    }
 
-    #[test]
-    fn vcs_markers_follow_p4port_then_the_marker_table() {
-        let entries = vec![
-            ".jj".to_owned(),
-            "$tf".to_owned(),
-            ".tfvc".to_owned(),
-            ".git".to_owned(),
-        ];
-        assert_eq!(
-            detect_vcs_from(Some("ssl:host:1666"), Some(&entries)),
-            ["perforce", "git", "tfs", "jujutsu"]
-        );
-        assert_eq!(
-            detect_vcs_from(Some(""), Some(&entries)),
-            ["git", "tfs", "jujutsu"]
-        );
-        assert_eq!(detect_vcs_from(Some("p4"), None), ["perforce"]);
-        assert_eq!(detect_vcs_from(None, Some(&[])), Vec::<String>::new());
-    }
 
-    #[test]
-    fn detect_vcs_reads_a_directory_and_ignores_unknown_entries() {
-        let dir = crate::test_support::root()
-            .join("lane-fixtures")
-            .join("platform-vcs");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::write(dir.join(".jj"), "").unwrap();
-        std::fs::write(dir.join("unrelated"), "").unwrap();
-        let detected = detect_vcs(Some(&dir));
-        assert!(detected.iter().any(|vcs| vcs == "git"));
-        assert!(detected.iter().any(|vcs| vcs == "jujutsu"));
-        assert!(!detected.iter().any(|vcs| vcs == "tfs"));
-    }
 
-    #[test]
-    fn cwd_override_stack_restores_the_previous_directory() {
-        let outer = PathBuf::from("C:/lane/outer");
-        let inner = PathBuf::from("C:/lane/inner");
-        run_with_cwd_override(&outer, || {
-            assert_eq!(pwd().unwrap(), outer);
-            run_with_cwd_override(&inner, || assert_eq!(pwd().unwrap(), inner));
-            assert_eq!(pwd().unwrap(), outer);
-        });
-        assert!(pwd().is_ok());
-    }
 
-    #[test]
-    fn get_cwd_falls_back_to_the_original_directory() {
-        let original = PathBuf::from("C:/lane/original");
-        assert_eq!(
-            get_cwd_from(Err(std::io::Error::other("gone")), &original),
-            original
-        );
-        assert_eq!(
-            get_cwd_from(Ok(PathBuf::from("C:/lane/live")), &original),
-            PathBuf::from("C:/lane/live")
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

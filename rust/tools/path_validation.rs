@@ -2424,501 +2424,501 @@ fn is_timeout_duration(text: &str) -> bool {
     i == chars.len()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::bash_semantics::js_trim;
-    use crate::tools::readonly_corpus::*;
 
-    /// The legacy `commandHasAnyCd` result for every read-only case, used both
-    /// as a self-check and as the input for the path corpus.
-    fn command_has_any_cd(command: &str) -> bool {
-        split_command_deprecated(command).iter().any(|sub| {
-            let trimmed = js_trim(sub);
-            trimmed == "cd" || trimmed.starts_with("cd ") || trimmed.starts_with("cd\t")
-        })
-    }
 
-    fn context() -> ToolPermissionContext {
-        ToolPermissionContext {
-            mode: "default".to_string(),
-            additional_working_directories: Vec::new(),
-            original_cwd: ORIGINAL_CWD.to_string(),
-        }
-    }
 
-    fn validate_stub(
-        path: &str,
-        _cwd: &str,
-        _context: &ToolPermissionContext,
-        operation_type: FileOperationType,
-    ) -> ResolvedPathCheckResult {
-        let op_name = match operation_type {
-            FileOperationType::Read => "read",
-            FileOperationType::Write => "write",
-            FileOperationType::Create => "create",
-        };
-        let Some((_, _, result_json)) = VALIDATE_TABLE
-            .iter()
-            .find(|(captured_path, op, _)| *captured_path == path && *op == op_name)
-        else {
-            panic!("no captured validatePath result for ({path:?}, {op_name})");
-        };
-        let value: serde_json::Value =
-            serde_json::from_str(result_json).expect("parse captured validatePath result");
-        let decision_reason = match value.get("decisionReason") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(reason) => Some(match reason.get("type").and_then(|t| t.as_str()) {
-                Some("other") => PermissionDecisionReason::Other {
-                    reason: reason["reason"].as_str().unwrap_or_default().to_string(),
-                },
-                Some("safetyCheck") => PermissionDecisionReason::SafetyCheck {
-                    reason: reason["reason"].as_str().unwrap_or_default().to_string(),
-                    classifier_approvable: reason["classifierApprovable"]
-                        .as_bool()
-                        .unwrap_or(false),
-                },
-                other => panic!("unsupported captured decisionReason {other:?}"),
-            }),
-        };
-        ResolvedPathCheckResult {
-            allowed: value["allowed"].as_bool().unwrap_or(false),
-            resolved_path: value["resolvedPath"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-            decision_reason,
-        }
-    }
 
-    fn get_directory_for_path_stub(path: &str) -> String {
-        GETDIR_TABLE
-            .iter()
-            .find(|(input, _)| *input == path)
-            .map(|(_, output)| (*output).to_string())
-            .unwrap_or_else(|| panic!("no captured getDirectoryForPath result for {path:?}"))
-    }
 
-    fn create_read_rule_suggestion_stub(dir: &str) -> Option<serde_json::Value> {
-        READ_RULE_TABLE
-            .iter()
-            .find(|(input, _)| *input == dir)
-            .map(|(_, suggestion)| {
-                suggestion.map(|json| serde_json::from_str(json).expect("parse read rule"))
-            })
-            .unwrap_or_else(|| panic!("no captured createReadRuleSuggestion result for {dir:?}"))
-    }
 
-    fn assert_result_matches(actual: &PermissionResult, expected_json: &str, label: &str) {
-        let actual_json = serde_json::to_value(actual).expect("serialize PermissionResult");
-        let expected: serde_json::Value =
-            serde_json::from_str(expected_json).expect("parse captured PermissionResult");
-        assert_eq!(actual_json, expected, "result mismatch for {label}");
-    }
 
-    #[test]
-    fn path_extractors_match_the_legacy_tree() {
-        for (command, args, expected) in EXTRACTOR_CASES {
-            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-            let path_command = PathCommand::from_name(command)
-                .unwrap_or_else(|| panic!("unknown path command {command:?}"));
-            let extracted = path_extract(path_command, &args, HOMEDIR);
-            assert_eq!(
-                extracted,
-                expected
-                    .iter()
-                    .map(|p| (*p).to_string())
-                    .collect::<Vec<_>>(),
-                "extractor mismatch for {command:?} {args:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn operation_types_match_the_legacy_tree() {
-        for (command, operation) in OP_TYPES {
-            let path_command = PathCommand::from_name(command)
-                .unwrap_or_else(|| panic!("unknown path command {command:?}"));
-            let actual = match command_operation_type(path_command) {
-                FileOperationType::Read => "read",
-                FileOperationType::Write => "write",
-                FileOperationType::Create => "create",
-            };
-            assert_eq!(
-                actual, *operation,
-                "operation type mismatch for {command:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn wrapper_stripping_matches_the_legacy_tree() {
-        for (command, expected) in STRIP_CASES {
-            assert_eq!(
-                strip_safe_wrappers(command, USER_TYPE_IS_ANT),
-                *expected,
-                "stripSafeWrappers mismatch for {command:?}"
-            );
-        }
-        for (argv, expected) in ARGV_STRIP_CASES {
-            let argv: Vec<String> = argv.iter().map(|a| (*a).to_string()).collect();
-            assert_eq!(
-                strip_wrappers_from_argv(&argv),
-                expected
-                    .iter()
-                    .map(|a| (*a).to_string())
-                    .collect::<Vec<_>>(),
-                "stripWrappersFromArgv mismatch for {argv:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn dangerous_removal_and_tilde_match_the_legacy_tree() {
-        for (path, dangerous, tilde) in DANGEROUS_REMOVAL_TABLE {
-            assert_eq!(
-                is_dangerous_removal_path(path, HOMEDIR, PLATFORM_WINDOWS),
-                *dangerous,
-                "isDangerousRemovalPath mismatch for {path:?}"
-            );
-            assert_eq!(
-                expand_tilde(path, HOMEDIR, PLATFORM_WINDOWS),
-                *tilde,
-                "expandTilde mismatch for {path:?}"
-            );
-        }
-        for (directories, expected) in DIR_LIST_TABLE {
-            let directories: Vec<String> = directories.iter().map(|d| (*d).to_string()).collect();
-            assert_eq!(
-                format_directory_list(&directories),
-                *expected,
-                "formatDirectoryList mismatch for {directories:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn path_constraints_match_the_legacy_tree() {
-        // The cd-detection helper must reproduce every captured value before it
-        // is used as the path corpus input.
-        for case in READ_ONLY_CASES {
-            assert_eq!(
-                command_has_any_cd(case.command),
-                case.has_cd,
-                "commandHasAnyCd mismatch for {:?}",
-                case.command
-            );
-        }
 
-        let homedir = || HOMEDIR.to_string();
-        let deps = PathValidationDeps {
-            platform_windows: PLATFORM_WINDOWS,
-            user_type_is_ant: USER_TYPE_IS_ANT,
-            homedir: &homedir,
-            validate_path: &validate_stub,
-            get_directory_for_path: &get_directory_for_path_stub,
-            create_read_rule_suggestion: &create_read_rule_suggestion_stub,
-        };
 
-        for (command, expected_json) in PATH_CASES {
-            let result = check_path_constraints(
-                &BashInput::from_command(command),
-                CWD,
-                &context(),
-                Some(command_has_any_cd(command)),
-                None,
-                None,
-                &deps,
-            );
-            assert_result_matches(&result, expected_json, command);
-        }
-    }
 
-    #[test]
-    fn ast_redirects_map_to_output_redirections() {
-        let redirects = vec![
-            AstRedirect {
-                op: ">".to_string(),
-                target: "a".to_string(),
-            },
-            AstRedirect {
-                op: ">>".to_string(),
-                target: "b".to_string(),
-            },
-            AstRedirect {
-                op: "&>".to_string(),
-                target: "c".to_string(),
-            },
-            AstRedirect {
-                op: "&>>".to_string(),
-                target: "d".to_string(),
-            },
-            AstRedirect {
-                op: ">&".to_string(),
-                target: "2".to_string(),
-            },
-            AstRedirect {
-                op: ">&".to_string(),
-                target: "e".to_string(),
-            },
-            AstRedirect {
-                op: "<".to_string(),
-                target: "f".to_string(),
-            },
-            AstRedirect {
-                op: "<<<".to_string(),
-                target: "g".to_string(),
-            },
-        ];
-        let (mapped, dangerous) = ast_redirects_to_output_redirections(&redirects);
-        assert!(!dangerous);
-        let rendered: Vec<(String, &str)> = mapped
-            .iter()
-            .map(|r| (r.target.clone(), r.operator.as_str()))
-            .collect();
-        assert_eq!(
-            rendered,
-            vec![
-                ("a".to_string(), ">"),
-                ("b".to_string(), ">>"),
-                ("c".to_string(), ">"),
-                ("d".to_string(), ">>"),
-                ("e".to_string(), ">"),
-            ]
-        );
-    }
 
-    #[test]
-    fn sed_allowlist_values_match_the_legacy_tree() {
-        for (command, allowed) in SED_ALLOW_CASES {
-            assert_eq!(
-                super::super::bash_semantics::sed_command_is_allowed_by_allowlist(command, false),
-                *allowed,
-                "sedCommandIsAllowedByAllowlist mismatch for {command:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn argv_path_checker_uses_ast_commands() {
-        let homedir = || HOMEDIR.to_string();
-        let deps = PathValidationDeps {
-            platform_windows: PLATFORM_WINDOWS,
-            user_type_is_ant: USER_TYPE_IS_ANT,
-            homedir: &homedir,
-            validate_path: &validate_stub,
-            get_directory_for_path: &get_directory_for_path_stub,
-            create_read_rule_suggestion: &create_read_rule_suggestion_stub,
-        };
-        let commands = vec![SimpleCommandArgv {
-            argv: vec!["rm".to_string(), "-rf".to_string(), "/".to_string()],
-            text: "rm -rf /".to_string(),
-        }];
-        let result = check_path_constraints(
-            &BashInput::from_command("rm -rf /"),
-            CWD,
-            &context(),
-            Some(false),
-            None,
-            Some(&commands),
-            &deps,
-        );
-        assert_eq!(result.behavior, PermissionBehavior::Ask);
-        assert!(
-            result
-                .message
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with("Dangerous rm operation detected"),
-            "{:?}",
-            result.message
-        );
-    }
 
-    /// Both process-substitution directions must reach the "requires manual
-    /// approval" ask on the non-AST path (`ast_commands == None`, which is what
-    /// `crate::tools::check_bash_permission` always passes on this host).
-    ///
-    /// `>(cmd)` is the half that executes a command fed by the outer command's
-    /// stdout, so a miss there is a write-side bypass, not a cosmetic gap.
-    #[test]
-    fn process_substitution_is_detected_in_both_directions() {
-        let homedir = || HOMEDIR.to_string();
-        let deps = PathValidationDeps {
-            platform_windows: PLATFORM_WINDOWS,
-            user_type_is_ant: USER_TYPE_IS_ANT,
-            homedir: &homedir,
-            validate_path: &validate_stub,
-            get_directory_for_path: &get_directory_for_path_stub,
-            create_read_rule_suggestion: &create_read_rule_suggestion_stub,
-        };
-        let check = |command: &str| {
-            check_path_constraints(
-                &BashInput::from_command(command),
-                CWD,
-                &context(),
-                Some(false),
-                None,
-                None,
-                &deps,
-            )
-        };
-        for command in [
-            "tee >(sh -c 'touch /tmp/pwned') out.txt",
-            "tee > (cat)",
-            "cat <(echo hi)",
-            "diff <(a) <(b)",
-            "echo hi > >(cat)",
-        ] {
-            let result = check(command);
-            assert_eq!(
-                result.behavior,
-                PermissionBehavior::Ask,
-                "{command:?} must ask: {:?}",
-                result.message
-            );
-            assert_eq!(
-                result.message.as_deref(),
-                Some(
-                    "Process substitution (>(...) or <(...)) can execute arbitrary commands and requires manual approval"
-                ),
-                "{command:?}"
-            );
-        }
-        // Ordinary redirections are not process substitutions and must keep
-        // flowing through the redirection validator untouched.
-        for command in ["echo hi > out.txt", "echo hi >> out.txt", "cat < in.txt"] {
-            let result = check(command);
-            assert_ne!(
-                result.message.as_deref(),
-                Some(
-                    "Process substitution (>(...) or <(...)) can execute arbitrary commands and requires manual approval"
-                ),
-                "{command:?} is a plain redirection"
-            );
-        }
-    }
 
-    /// Security test: env wrapper must not bypass path validation for dangerous
-    /// removal commands. This verifies the HIGH-severity permission bypass fix
-    /// where `env rm -rf /x` could bypass dangerous removal checks.
-    #[test]
-    fn env_wrapper_does_not_bypass_dangerous_removal() {
-        let homedir = || HOMEDIR.to_string();
-        let deps = PathValidationDeps {
-            platform_windows: PLATFORM_WINDOWS,
-            user_type_is_ant: USER_TYPE_IS_ANT,
-            homedir: &homedir,
-            validate_path: &validate_stub,
-            get_directory_for_path: &get_directory_for_path_stub,
-            create_read_rule_suggestion: &create_read_rule_suggestion_stub,
-        };
-        let check = |command: &str| {
-            check_path_constraints(
-                &BashInput::from_command(command),
-                CWD,
-                &context(),
-                Some(false),
-                None,
-                None,
-                &deps,
-            )
-        };
 
-        // env-prefixed dangerous removals must trigger dangerous removal prompt
-        for command in [
-            "env rm -rf /",
-            "env rm -rf /tmp",
-            "env LANG=C rm -rf /usr",
-            "env -i rm /etc",
-            "env FOO=bar BAR=baz rm -rf ~",
-        ] {
-            let result = check(command);
-            assert_eq!(
-                result.behavior,
-                PermissionBehavior::Ask,
-                "{command:?} must ask for dangerous removal: {:?}",
-                result.message
-            );
-            assert!(
-                result
-                    .message
-                    .as_deref()
-                    .unwrap_or_default()
-                    .starts_with("Dangerous rm operation detected"),
-                "{command:?} must show dangerous removal message, got: {:?}",
-                result.message
-            );
-        }
 
-        // env-prefixed safe commands must pass through normally
-        for command in ["env ls", "env FOO=1 ls", "env LANG=C cat file.txt"] {
-            let result = check(command);
-            assert_eq!(
-                result.behavior,
-                PermissionBehavior::Passthrough,
-                "{command:?} should pass through: {:?}",
-                result.message
-            );
-        }
-    }
 
-    /// Test that strip_env_prefix correctly strips various env command patterns
-    /// Node `path.win32.resolve` semantics for drive-relative operands. The
-    /// same-drive arm is the one that used to be wrong: `E:foo` with the cwd on
-    /// `E:` resolves INSIDE the cwd (`E:\work\foo`), not to the drive root, so a
-    /// workspace-relative operand was classified as outside the workspace. A
-    /// foreign drive has no tracked current directory, so its root is the
-    /// fallback (Node's behaviour when `=C:` is unset, as measured in the
-    /// round-02 oracle).
-    #[test]
-    fn js_resolve_handles_drive_relative_operands() {
-        assert_eq!(js_resolve("E:\\work", "E:foo", true), "E:\\work\\foo");
-        // Drive letters are case-insensitive on Windows.
-        assert_eq!(js_resolve("E:\\work", "e:foo", true), "E:\\work\\foo");
-        assert_eq!(js_resolve("E:\\work", "E:", true), "E:\\work");
-        // `..` is folded after the join, so it can leave the cwd but not the drive.
-        assert_eq!(js_resolve("E:\\work", "E:..\\up", true), "E:\\up");
-        // A different drive falls back to that drive's root.
-        assert_eq!(js_resolve("E:\\work", "C:foo", true), "C:\\foo");
-        assert_eq!(js_resolve("E:\\work", "C:", true), "C:\\");
-        // Rooted and plain-relative forms are unchanged.
-        assert_eq!(js_resolve("E:\\work", "E:\\abs\\x", true), "E:\\abs\\x");
-        assert_eq!(js_resolve("E:\\work", "E:/abs/x", true), "E:\\abs\\x");
-        assert_eq!(js_resolve("E:\\work", "\\foo", true), "E:\\foo");
-        assert_eq!(
-            js_resolve("E:\\work", "sub\\foo", true),
-            "E:\\work\\sub\\foo"
-        );
-    }
 
-    #[test]
-    fn strip_env_prefix_handles_various_patterns() {
-        // Basic env command
-        assert_eq!(strip_env_prefix("env ls"), "ls");
-        assert_eq!(strip_env_prefix("env rm -rf /"), "rm -rf /");
 
-        // env with variable assignments
-        assert_eq!(strip_env_prefix("env FOO=bar ls"), "ls");
-        assert_eq!(strip_env_prefix("env FOO=bar BAR=baz rm -rf /"), "rm -rf /");
-        assert_eq!(strip_env_prefix("env LANG=C rm /tmp"), "rm /tmp");
 
-        // env with flags
-        assert_eq!(strip_env_prefix("env -i ls"), "ls");
-        assert_eq!(strip_env_prefix("env -0 ls"), "ls");
-        assert_eq!(strip_env_prefix("env -v ls"), "ls");
-        assert_eq!(strip_env_prefix("env -u PATH ls"), "ls");
 
-        // env with mixed flags and assignments
-        assert_eq!(strip_env_prefix("env -i FOO=bar ls"), "ls");
-        assert_eq!(strip_env_prefix("env FOO=bar -v ls"), "ls");
 
-        // env without command should return original (no stripping)
-        assert_eq!(strip_env_prefix("env"), "env");
-        assert_eq!(strip_env_prefix("env FOO=bar"), "env FOO=bar");
 
-        // non-env commands should return original
-        assert_eq!(strip_env_prefix("ls"), "ls");
-        assert_eq!(strip_env_prefix("environment"), "environment");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

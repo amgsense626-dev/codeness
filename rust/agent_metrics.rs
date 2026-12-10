@@ -602,216 +602,216 @@ impl AgentSystemSummary {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_tool_metrics() {
-        let mut metrics = ToolCallMetrics::new("read".to_string());
 
-        metrics.record_call(true, Duration::from_millis(100), None);
-        metrics.record_call(false, Duration::from_millis(200), Some("error".to_string()));
-        metrics.record_call(true, Duration::from_millis(150), None);
 
-        assert_eq!(metrics.call_count, 3);
-        assert_eq!(metrics.success_count, 2);
-        assert_eq!(metrics.failure_count, 1);
-        assert!((metrics.success_rate() - 66.666).abs() < 1.0);
-    }
 
-    /// Provider usage is summed for the lifetime of the run. Saturating arithmetic
-    /// keeps a corrupt or pathological seed (a huge counter) from panicking a debug
-    /// build on `+=`, and the per-tool error ring must not grow past its cap even if
-    /// it was restored already over it.
-    #[test]
-    fn token_and_error_totals_saturate_instead_of_overflowing() {
-        let mut metrics = AgentMetrics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
-        metrics.record_turn(true, u64::MAX, u64::MAX);
-        metrics.record_turn(true, u64::MAX, u64::MAX);
-        assert_eq!(metrics.snapshot.input_tokens, u64::MAX);
-        assert_eq!(metrics.snapshot.output_tokens, u64::MAX);
-        assert_eq!(metrics.snapshot.total_tokens, u64::MAX);
 
-        let mut tool = ToolCallMetrics::new("bash".to_string());
-        tool.call_count = u32::MAX;
-        tool.record_call(true, Duration::from_secs(1), None);
-        assert_eq!(tool.call_count, u32::MAX, "counter saturates");
 
-        tool.error_messages = vec!["old".to_owned(); MAX_TOOL_ERROR_MESSAGES + 5];
-        tool.record_call(
-            false,
-            Duration::from_secs(1),
-            Some("new failure".to_owned()),
-        );
-        assert_eq!(tool.error_messages.len(), MAX_TOOL_ERROR_MESSAGES);
-        assert_eq!(
-            tool.error_messages.last().map(String::as_str),
-            Some("new failure")
-        );
-    }
 
-    #[test]
-    fn test_agent_metrics() {
-        let mut metrics = AgentMetrics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
 
-        metrics.record_turn(true, 100, 50);
-        metrics.record_turn(false, 150, 60);
 
-        assert_eq!(metrics.snapshot.total_turns, 2);
-        assert_eq!(metrics.snapshot.successful_turns, 1);
-        assert_eq!(metrics.snapshot.input_tokens, 250);
-        assert_eq!(metrics.snapshot.total_tokens, 360);
-    }
 
-    #[test]
-    fn test_tool_call_metrics() {
-        let mut metrics = AgentMetrics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
 
-        metrics.record_tool_call("bash", true, Duration::from_millis(500), None);
-        metrics.record_tool_call("bash", true, Duration::from_millis(300), None);
-        metrics.record_tool_call(
-            "bash",
-            false,
-            Duration::from_millis(100),
-            Some("error".into()),
-        );
-        metrics.record_tool_call("read", true, Duration::from_millis(50), None);
 
-        assert_eq!(metrics.snapshot.total_tool_calls, 4);
-        assert_eq!(metrics.snapshot.successful_tool_calls, 3);
-        assert_eq!(metrics.snapshot.failed_tool_calls, 1);
 
-        let bash_metrics = &metrics.snapshot.tool_metrics["bash"];
-        assert_eq!(bash_metrics.call_count, 3);
-        assert_eq!(bash_metrics.success_count, 2);
-    }
 
-    #[test]
-    fn test_error_tracking() {
-        let mut metrics = AgentMetrics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
 
-        let mut context = BTreeMap::new();
-        context.insert("file".to_string(), "test.txt".to_string());
 
-        metrics.record_error(
-            1,
-            "FileNotFound".to_string(),
-            "File not found".to_string(),
-            context,
-        );
 
-        assert_eq!(metrics.snapshot.error_count, 1);
-        assert!(metrics.snapshot.has_errors);
-        assert_eq!(metrics.snapshot.recent_errors.len(), 1);
-    }
 
-    #[test]
-    fn test_recovery_tracking() {
-        let mut metrics = AgentMetrics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
 
-        metrics.record_recovery_attempt(true);
-        metrics.record_recovery_attempt(true);
-        metrics.record_recovery_attempt(false);
 
-        assert_eq!(metrics.snapshot.recovery_attempts, 3);
-        assert_eq!(metrics.snapshot.successful_recoveries, 2);
-        assert!((metrics.snapshot.recovery_rate - 66.666).abs() < 1.0);
-    }
 
-    #[test]
-    fn test_efficiency_score() {
-        let mut metrics = AgentMetrics::new(
-            "agent1".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-        );
 
-        // Perfect run
-        metrics.record_turn(true, 100, 50);
-        metrics.record_turn(true, 100, 50);
 
-        let score = metrics.efficiency_score();
-        assert!(score > 90);
-    }
 
-    #[test]
-    fn test_metrics_collector() {
-        let mut collector = MetricsCollector::new();
 
-        let metrics1 = collector
-            .start_agent(
-                "agent1".to_string(),
-                "type1".to_string(),
-                "sess1".to_string(),
-            )
-            .unwrap();
-        let _metrics2 = collector
-            .start_agent(
-                "agent2".to_string(),
-                "type2".to_string(),
-                "sess2".to_string(),
-            )
-            .unwrap();
 
-        assert_eq!(collector.active_agents().len(), 2);
 
-        {
-            let mut m = metrics1.lock().unwrap();
-            m.record_turn(true, 100, 50);
-        }
 
-        let summary = collector.summary();
-        assert_eq!(summary.total_agents, 2);
-    }
 
-    /// A panic while an agent's metrics lock was held must not erase that agent
-    /// from the system summary: the old `if let Ok` skipped it entirely.
-    #[test]
-    fn a_poisoned_agent_metrics_lock_still_counts_in_the_summary() {
-        let mut collector = MetricsCollector::new();
-        let metrics = collector
-            .start_agent(
-                "agent1".to_string(),
-                "type1".to_string(),
-                "sess1".to_string(),
-            )
-            .unwrap();
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = metrics.lock().expect("first metrics lock");
-            panic!("poison the metrics while holding them");
-        }));
-        assert!(poisoned.is_err());
 
-        let summary = collector.summary();
-        assert_eq!(summary.total_agents, 1);
-        assert_eq!(summary.active_agents, 1);
-    }
 
-    #[test]
-    fn empty_system_summary_is_healthy_not_half_health() {
-        let summary = AgentSystemSummary::default();
-        assert_eq!(summary.total_agents, 0);
-        assert_eq!(summary.system_health_score(), 100);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

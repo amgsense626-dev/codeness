@@ -2220,1561 +2220,1561 @@ fn git_remote_url() -> Option<String> {
     let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     (!url.is_empty()).then_some(url)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-
-    // ─── fixtures ───────────────────────────────────────────
-
-    fn eligible() -> TeamMemoryEligibility {
-        TeamMemoryEligibility {
-            api_provider_first_party: true,
-            base_url_first_party: true,
-            oauth_access_token: Some("token".to_owned()),
-            oauth_scopes: vec![
-                crate::policy_limits::CLAUDE_AI_INFERENCE_SCOPE.to_owned(),
-                CLAUDE_AI_PROFILE_SCOPE.to_owned(),
-            ],
-        }
-    }
-
-    fn request() -> TeamMemorySyncRequest {
-        TeamMemorySyncRequest {
-            base_api_url: "https://api.anthropic.com".to_owned(),
-            repo_slug: "owner/repo".to_owned(),
-            access_token: "token".to_owned(),
-            user_agent: "claude-code/test".to_owned(),
-        }
-    }
-
-    /// One scripted response, plus whether the request carried `If-Match` /
-    /// `If-None-Match` — the conditional-request assertions read those.
-    #[derive(Clone, Debug)]
-    struct Scripted {
-        status: u16,
-        etag: Option<String>,
-        body: String,
-    }
-
-    impl Scripted {
-        fn json(status: u16, body: Value) -> Self {
-            Self {
-                status,
-                etag: None,
-                body: crate::json::stringify_js(&body),
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeTransport {
-        responses: RefCell<Vec<Scripted>>,
-        requests: RefCell<Vec<TeamMemoryHttpRequest>>,
-    }
-
-    impl FakeTransport {
-        fn new(responses: Vec<Scripted>) -> Self {
-            Self {
-                responses: RefCell::new(responses),
-                requests: RefCell::new(Vec::new()),
-            }
-        }
-
-        fn requests(&self) -> Vec<TeamMemoryHttpRequest> {
-            self.requests.borrow().clone()
-        }
-
-        fn urls(&self) -> Vec<String> {
-            self.requests
-                .borrow()
-                .iter()
-                .map(|request| request.url.clone())
-                .collect()
-        }
-    }
-
-    impl TeamMemoryTransport for FakeTransport {
-        fn send(
-            &self,
-            request: &TeamMemoryHttpRequest,
-        ) -> Result<TeamMemoryHttpResponse, TeamMemoryTransportError> {
-            self.requests.borrow_mut().push(request.clone());
-            let mut responses = self.responses.borrow_mut();
-            if responses.is_empty() {
-                panic!("FakeTransport ran out of scripted responses; got {request:?}");
-            }
-            let scripted = responses.remove(0);
-            Ok(TeamMemoryHttpResponse {
-                status: scripted.status,
-                etag: scripted.etag,
-                body: scripted.body,
-            })
-        }
-    }
-
-    fn no_sleep(_: Duration) {}
-    fn no_delay(_: usize) -> Duration {
-        Duration::from_millis(0)
-    }
-
-    fn team_dir() -> tempfile::TempDir {
-        tempfile::tempdir().expect("a temp dir")
-    }
-
-    fn envelope(entries: &[(&str, &str)], checksums: &[(&str, &str)]) -> Value {
-        let entries: serde_json::Map<String, Value> = entries
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), Value::String((*value).to_owned())))
-            .collect();
-        let checksums: serde_json::Map<String, Value> = checksums
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), Value::String((*value).to_owned())))
-            .collect();
-        serde_json::json!({
-            "organizationId": "org_1",
-            "repo": "owner/repo",
-            "version": 3,
-            "lastModified": "2026-01-01T00:00:00Z",
-            "checksum": "abc123",
-            "content": { "entries": entries, "entryChecksums": checksums },
-        })
-    }
-
-    fn push_context<'a>(
-        eligibility: &'a TeamMemoryEligibility,
-        request: &'a TeamMemorySyncRequest,
-        team_dir: &'a Path,
-    ) -> PushContext<'a> {
-        PushContext {
-            eligibility,
-            repo_slug: Some("owner/repo"),
-            request,
-            team_dir,
-            max_file_size_bytes: MAX_FILE_SIZE_BYTES,
-        }
-    }
-
-    // ─── hashContent (`index.ts:129-136`) ───────────────────
-
-    /// The format is the wire contract: `sha256:` + lowercase hex over the
-    /// UTF-8 bytes, no prefix, no trailing newline. Both halves matter — a hash
-    /// of the escaped JSON string, or of UTF-16 code units, would silently make
-    /// every push a full snapshot.
-    #[test]
-    fn hash_content_is_sha256_of_utf8_bytes_with_the_server_prefix() {
-        // The well-known SHA-256 of the empty string.
-        assert_eq!(
-            hash_content(""),
-            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        // ASCII: hash of the bytes "abc" is well-known too.
-        assert_eq!(
-            hash_content("abc"),
-            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        // Non-ASCII must hash its UTF-8 bytes (2 bytes for é), not UTF-16 units
-        // and not an escaped "\\u00e9".
-        assert_eq!(
-            hash_content("é"),
-            format!(
-                "sha256:{}",
-                crate::policy_limits::hex_sha256("é".as_bytes())
-            )
-        );
-        assert_ne!(
-            hash_content("é"),
-            format!("sha256:{}", crate::policy_limits::hex_sha256(br"\u00e9"))
-        );
-        // Stable across calls, and content-sensitive.
-        assert_eq!(hash_content("same"), hash_content("same"));
-        assert_ne!(hash_content("same"), hash_content("same\n"));
-    }
-
-    // ─── batchDeltaByBytes (`index.ts:415-460`) ────────────
-
-    #[test]
-    fn batching_is_empty_for_an_empty_delta_and_one_batch_for_a_small_one() {
-        assert!(batch_delta_by_bytes(&BTreeMap::new()).is_empty());
-        let mut delta = BTreeMap::new();
-        delta.insert("MEMORY.md".to_owned(), "hello".to_owned());
-        delta.insert("patterns.md".to_owned(), "world".to_owned());
-        let batches = batch_delta_by_bytes(&delta);
-        assert_eq!(batches.len(), 1, "a tiny delta must not split");
-        assert_eq!(batches[0], delta);
-    }
-
-    /// Keys are consumed in sorted order, so batches are deterministic — the
-    /// property the ETag chain depends on when a partial commit is retried.
-    #[test]
-    fn batching_sorts_keys_and_splits_on_the_byte_cap() {
-        let mut delta = BTreeMap::new();
-        // Inserted out of order on purpose.
-        delta.insert("zzz.md".to_owned(), "z".repeat(120_000));
-        delta.insert("aaa.md".to_owned(), "a".repeat(120_000));
-        let batches = batch_delta_by_bytes(&delta);
-        assert_eq!(
-            batches.len(),
-            2,
-            "two 120KB entries cannot share a 200KB body"
-        );
-        let first: Vec<&String> = batches[0].keys().collect();
-        assert_eq!(
-            first,
-            vec!["aaa.md"],
-            "the alphabetically-first key goes first"
-        );
-        let second: Vec<&String> = batches[1].keys().collect();
-        assert_eq!(second, vec!["zzz.md"]);
-    }
-
-    /// A single entry over the cap goes into its own solo batch rather than
-    /// being dropped: `MAX_FILE_SIZE_BYTES` already caps a file at 250K, and a
-    /// solo 250K body is under the gateway's real threshold.
-    #[test]
-    fn batching_gives_an_oversized_entry_its_own_batch() {
-        let mut delta = BTreeMap::new();
-        delta.insert("big.md".to_owned(), "x".repeat(MAX_PUT_BODY_BYTES + 1_000));
-        delta.insert("small.md".to_owned(), "y".to_owned());
-        let batches = batch_delta_by_bytes(&delta);
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].keys().collect::<Vec<_>>(), vec!["big.md"]);
-        assert_eq!(batches[1].keys().collect::<Vec<_>>(), vec!["small.md"]);
-    }
-
-    // ─── eligibility / endpoint ─────────────────────────────
-
-    /// `isUsingOAuth` needs the profile scope *and* the inference scope, unlike
-    /// `settings_sync::is_using_oauth`. Dropping either leg must close the gate.
-    #[test]
-    fn oauth_requires_both_scopes_and_a_first_party_base() {
-        assert!(is_team_memory_sync_available(&eligible()));
-
-        let mut no_profile = eligible();
-        no_profile.oauth_scopes = vec![crate::policy_limits::CLAUDE_AI_INFERENCE_SCOPE.to_owned()];
-        assert!(!is_team_memory_sync_available(&no_profile));
-
-        let mut no_inference = eligible();
-        no_inference.oauth_scopes = vec![CLAUDE_AI_PROFILE_SCOPE.to_owned()];
-        assert!(!is_team_memory_sync_available(&no_inference));
-
-        let mut third_party = eligible();
-        third_party.api_provider_first_party = false;
-        assert!(!is_team_memory_sync_available(&third_party));
-
-        let mut relayed = eligible();
-        relayed.base_url_first_party = false;
-        assert!(!is_team_memory_sync_available(&relayed));
-
-        let mut no_token = eligible();
-        no_token.oauth_access_token = Some("  ".to_owned());
-        assert!(!is_team_memory_sync_available(&no_token));
-    }
-
-    #[test]
-    fn endpoint_encodes_the_repo_slug_and_the_hashes_probe_appends_a_query() {
-        assert_eq!(
-            endpoint("https://api.anthropic.com", "owner/repo"),
-            "https://api.anthropic.com/api/claude_code/team_memory?repo=owner%2Frepo"
-        );
-        // A trailing slash on the base must not double up.
-        assert_eq!(
-            endpoint("https://api.anthropic.com/", "owner/repo"),
-            "https://api.anthropic.com/api/claude_code/team_memory?repo=owner%2Frepo"
-        );
-        assert_eq!(
-            request().hashes_url(),
-            "https://api.anthropic.com/api/claude_code/team_memory?repo=owner%2Frepo&view=hashes"
-        );
-    }
-
-    #[test]
-    fn auth_headers_are_bearer_beta_and_user_agent_in_that_order() {
-        let headers = request().auth_headers().expect("a token is present");
-        assert_eq!(headers[0].0, "Authorization");
-        assert_eq!(headers[0].1, "Bearer token");
-        assert_eq!(headers[1].0, "anthropic-beta");
-        assert_eq!(headers[1].1, crate::policy_limits::OAUTH_BETA_HEADER);
-        assert_eq!(headers[2].0, "User-Agent");
-
-        let mut empty = request();
-        empty.access_token = "  ".to_owned();
-        assert_eq!(
-            empty.auth_headers().unwrap_err(),
-            "No OAuth token available for team memory sync"
-        );
-    }
-
-    /// `TEAM_MEMORY_SYNC_URL` wins over the configured base; blank reads as
-    /// unset so an empty env var cannot produce a URL like `/api/...`.
-    #[test]
-    fn sync_url_env_override_ignores_blank_values() {
-        assert_eq!(
-            configured_sync_base_url(
-                |name| (name == TEAM_MEMORY_SYNC_URL_ENV).then(|| "http://127.0.0.1:9/".to_owned())
-            ),
-            Some("http://127.0.0.1:9/".to_owned())
-        );
-        assert_eq!(configured_sync_base_url(|_| Some("   ".to_owned())), None);
-        assert_eq!(configured_sync_base_url(|_| None), None);
-    }
-
-    // ─── fetch: 404 is empty, 304 is not-modified ──────────
-
-    /// 404 means "the server has nothing yet" and is a **success**, not an
-    /// error. It also clears the ETag so the next GET is unconditional — a
-    /// stale checksum would otherwise keep producing 304 against content that
-    /// no longer exists.
-    #[test]
-    fn a_404_is_empty_not_an_error_and_clears_the_etag() {
-        let dir = team_dir();
-        let mut state = create_sync_state();
-        state.last_known_checksum = Some("stale".to_owned());
-        state
-            .server_checksums
-            .insert("MEMORY.md".to_owned(), "sha256:x".to_owned());
-
-        let transport = FakeTransport::new(vec![Scripted {
-            status: 404,
-            etag: None,
-            body: String::new(),
-        }]);
-        let outcome = pull_team_memory(
-            &mut state,
-            &eligible(),
-            Some("owner/repo"),
-            &request(),
-            dir.path(),
-            false,
-            &transport,
-            0,
-            &no_delay,
-            &no_sleep,
-        );
-        assert!(outcome.success, "404 is a success with no data");
-        assert_eq!(outcome.entry_count, 0);
-        assert_eq!(outcome.files_written, 0);
-        assert!(!outcome.not_modified);
-        assert_eq!(outcome.error, None);
-        assert_eq!(state.last_known_checksum, None, "the ETag is dropped");
-        assert!(
-            state.server_checksums.is_empty(),
-            "stale per-key checksums must be cleared so the next push is not a no-op"
-        );
-    }
-
-    /// 304 short-circuits the pull: no writes, `not_modified: true`, and the
-    /// ETag is carried through unchanged.
-    #[test]
-    fn a_304_is_not_modified_and_writes_nothing() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "local").unwrap();
-        let mut state = create_sync_state();
-        state.last_known_checksum = Some("etag-1".to_owned());
-
-        let transport = FakeTransport::new(vec![Scripted {
-            status: 304,
-            etag: Some("\"etag-1\"".to_owned()),
-            body: String::new(),
-        }]);
-        let outcome = pull_team_memory(
-            &mut state,
-            &eligible(),
-            Some("owner/repo"),
-            &request(),
-            dir.path(),
-            false,
-            &transport,
-            0,
-            &no_delay,
-            &no_sleep,
-        );
-        assert!(outcome.success);
-        assert!(outcome.not_modified);
-        assert_eq!(outcome.files_written, 0);
-        // The conditional header went out.
-        let sent = transport.requests();
-        assert_eq!(sent.len(), 1);
-        assert!(
-            sent[0]
-                .headers
-                .iter()
-                .any(|(name, value)| name == "If-None-Match" && value == "\"etag-1\""),
-            "a cached ETag must produce If-None-Match, got {:?}",
-            sent[0].headers
-        );
-        // …and the local file was left alone.
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap(),
-            "local"
-        );
-    }
-
-    /// `skipEtagCache` is what `syncTeamMemory` passes: the GET must go out
-    /// unconditionally even with a known checksum.
-    #[test]
-    fn skip_etag_cache_sends_no_if_none_match() {
-        let dir = team_dir();
-        let mut state = create_sync_state();
-        state.last_known_checksum = Some("etag-1".to_owned());
-        let transport = FakeTransport::new(vec![Scripted::json(404, Value::Null)]);
-        let _ = pull_team_memory(
-            &mut state,
-            &eligible(),
-            Some("owner/repo"),
-            &request(),
-            dir.path(),
-            true,
-            &transport,
-            0,
-            &no_delay,
-            &no_sleep,
-        );
-        let sent = transport.requests();
-        assert!(
-            sent[0]
-                .headers
-                .iter()
-                .all(|(name, _)| name != "If-None-Match"),
-            "skip_etag_cache must not send If-None-Match"
-        );
-    }
-
-    // ─── pull: server wins, deletions do not propagate ─────
-
-    /// The documented asymmetry: pull overwrites local bytes with server bytes,
-    /// **and** restores a file the user deleted locally. That second half is the
-    /// whole of "deletions do not propagate".
-    #[test]
-    fn pull_overwrites_and_restores_a_locally_deleted_file() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "stale local").unwrap();
-        // `patterns.md` exists only on the server (the user deleted it locally).
-        let transport = FakeTransport::new(vec![Scripted::json(
-            200,
-            envelope(
-                &[("MEMORY.md", "server truth"), ("patterns.md", "restored")],
-                &[("MEMORY.md", "sha256:aaa"), ("patterns.md", "sha256:bbb")],
-            ),
-        )]);
-        let mut state = create_sync_state();
-        let outcome = pull_team_memory(
-            &mut state,
-            &eligible(),
-            Some("owner/repo"),
-            &request(),
-            dir.path(),
-            true,
-            &transport,
-            0,
-            &no_delay,
-            &no_sleep,
-        );
-
-        assert!(outcome.success);
-        assert!(!outcome.not_modified);
-        assert_eq!(
-            outcome.entry_count, 2,
-            "the count is what the SERVER returned"
-        );
-        assert_eq!(
-            outcome.files_written, 2,
-            "both files actually changed on disk"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap(),
-            "server truth",
-            "pull must overwrite a stale local copy (server wins per key)"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("patterns.md")).unwrap(),
-            "restored",
-            "a locally deleted file comes back on the next pull"
-        );
-        // serverChecksums was refreshed from the envelope.
-        assert_eq!(
-            state.server_checksums.get("MEMORY.md"),
-            Some(&"sha256:aaa".to_owned())
-        );
-        assert_eq!(state.last_known_checksum, Some("abc123".to_owned()));
-    }
-
-    /// An unchanged file keeps its bytes and is not rewritten (the mtime feeds
-    /// the memory-file caches, so a spurious write would look like an edit).
-    #[test]
-    fn pull_skips_files_whose_bytes_already_match() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "identical").unwrap();
-        let transport = FakeTransport::new(vec![Scripted::json(
-            200,
-            envelope(&[("MEMORY.md", "identical")], &[("MEMORY.md", "sha256:a")]),
-        )]);
-        let mut state = create_sync_state();
-        let outcome = pull_team_memory(
-            &mut state,
-            &eligible(),
-            Some("owner/repo"),
-            &request(),
-            dir.path(),
-            true,
-            &transport,
-            0,
-            &no_delay,
-            &no_sleep,
-        );
-        assert!(outcome.success);
-        assert_eq!(outcome.entry_count, 1);
-        assert_eq!(outcome.files_written, 0, "identical bytes are not a write");
-    }
-
-    /// A server key that tries to escape the team directory is skipped, and it
-    /// does not abort the batch.
-    #[test]
-    fn pull_refuses_traversal_keys_and_keeps_the_rest() {
-        // The team directory is a child of the temp dir, so an escaping key has
-        // a fully controlled destination to prove itself absent from.
-        let outer = team_dir();
-        let dir = outer.path().join("team");
-        std::fs::create_dir_all(&dir).unwrap();
-        let transport = FakeTransport::new(vec![Scripted::json(
-            200,
-            envelope(
-                &[
-                    ("../escaped.md", "nope"),
-                    ("nested/ok.md", "yes"),
-                    ("/absolute.md", "nope"),
-                ],
-                &[],
-            ),
-        )]);
-        let mut state = create_sync_state();
-        let outcome = pull_team_memory(
-            &mut state,
-            &eligible(),
-            Some("owner/repo"),
-            &request(),
-            &dir,
-            true,
-            &transport,
-            0,
-            &no_delay,
-            &no_sleep,
-        );
-        assert!(outcome.success);
-        assert_eq!(outcome.entry_count, 3);
-        assert_eq!(outcome.files_written, 1, "only the safe key is written");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("nested/ok.md")).unwrap(),
-            "yes"
-        );
-        assert!(
-            !outer.path().join("escaped.md").exists(),
-            "../escaped.md must not escape the team directory"
-        );
-    }
-
-    /// A pull with no OAuth never issues a request, and reports the legacy
-    /// sentence.
-    #[test]
-    fn pull_without_oauth_never_sends_a_request() {
-        let dir = team_dir();
-        let transport = FakeTransport::new(vec![]);
-        let mut state = create_sync_state();
-        let mut ineligible = eligible();
-        ineligible.oauth_access_token = None;
-        let outcome = pull_team_memory(
-            &mut state,
-            &ineligible,
-            Some("owner/repo"),
-            &request(),
-            dir.path(),
-            true,
-            &transport,
-            0,
-            &no_delay,
-            &no_sleep,
-        );
-        assert!(!outcome.success);
-        assert_eq!(outcome.error.as_deref(), Some("OAuth not available"));
-        assert!(transport.requests().is_empty());
-    }
-
-    // ─── push: the delta ───────────────────────────────────
-
-    /// The delta rule: a key whose local hash equals `serverChecksums` is not
-    /// uploaded. This is the fast path after a pull with no edits, and it is
-    /// what keeps a warm session from re-uploading the whole directory.
-    #[test]
-    fn push_skips_keys_whose_hash_matches_the_server() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "same content").unwrap();
-        std::fs::write(dir.path().join("patterns.md"), "edited").unwrap();
-
-        let mut state = create_sync_state();
-        state
-            .server_checksums
-            .insert("MEMORY.md".to_owned(), hash_content("same content"));
-        state
-            .server_checksums
-            .insert("patterns.md".to_owned(), hash_content("the old content"));
-
-        let transport = FakeTransport::new(vec![Scripted::json(
-            200,
-            serde_json::json!({"checksum": "new-etag"}),
-        )]);
-        let eligibility = eligible();
-        let request = request();
-        let outcome = push_team_memory(
-            &mut state,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-        );
-
-        assert!(outcome.success, "got {outcome:?}");
-        assert_eq!(outcome.files_uploaded, 1, "only the edited key goes up");
-        let sent = transport.requests();
-        assert_eq!(sent.len(), 1);
-        let body: Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
-        let entries = body.get("entries").unwrap().as_object().unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(
-            entries.get("patterns.md").and_then(Value::as_str),
-            Some("edited")
-        );
-        assert!(
-            entries.get("MEMORY.md").is_none(),
-            "the unchanged key must not be uploaded"
-        );
-        // The successful upload recorded the new hash, so a second push is a
-        // no-op — this is what makes the loop converge.
-        assert_eq!(
-            state.server_checksums.get("patterns.md"),
-            Some(&hash_content("edited"))
-        );
-    }
-
-    /// Nothing changed at all ⇒ zero PUTs and `success: true`.
-    #[test]
-    fn push_with_no_delta_sends_no_put() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "content").unwrap();
-        let mut state = create_sync_state();
-        state
-            .server_checksums
-            .insert("MEMORY.md".to_owned(), hash_content("content"));
-        let transport = FakeTransport::new(vec![]);
-        let eligibility = eligible();
-        let request = request();
-        let outcome = push_team_memory(
-            &mut state,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-        );
-        assert!(outcome.success);
-        assert_eq!(outcome.files_uploaded, 0);
-        assert!(!outcome.conflict);
-        assert!(transport.requests().is_empty(), "no PUT for an empty delta");
-    }
-
-    /// The first batch commits, the second conflicts: the reported
-    /// `files_uploaded` counts the committed one, and its keys are not resent.
-    #[test]
-    fn a_partial_commit_reports_the_uploaded_batches_and_resumes_from_the_tail() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("aaa.md"), "a".repeat(120_000)).unwrap();
-        std::fs::write(dir.path().join("zzz.md"), "z".repeat(120_000)).unwrap();
-        let mut state = create_sync_state();
-
-        let transport = FakeTransport::new(vec![
-            // batch 1 (aaa.md) commits
-            Scripted::json(200, serde_json::json!({"checksum": "etag-1"})),
-            // batch 2 (zzz.md) conflicts
-            Scripted::json(412, Value::Null),
-            // hashes probe: aaa.md is on the server, zzz.md is not
-            Scripted::json(
-                200,
-                serde_json::json!({
-                    "version": 4,
-                    "checksum": "etag-1",
-                    "entryChecksums": {"aaa.md": hash_content(&"a".repeat(120_000))},
-                }),
-            ),
-            // the retry's sole batch (zzz.md) succeeds
-            Scripted::json(200, serde_json::json!({"checksum": "etag-2"})),
-        ]);
-        let eligibility = eligible();
-        let request = request();
-        let outcome = push_team_memory(
-            &mut state,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-        );
-
-        assert!(outcome.success, "got {outcome:?}");
-        assert!(outcome.conflict, "a conflict happened before convergence");
-        assert_eq!(outcome.conflict_retries, 1);
-        // `filesUploaded` is re-zeroed at the top of every conflict-loop
-        // iteration (`index.ts:1000`), so the converged retry reports only what
-        // IT uploaded — the first batch's key is already recorded in
-        // `server_checksums` and is not resent. Likewise `put_batches` describes
-        // the converging iteration, which had one batch.
-        assert_eq!(outcome.files_uploaded, 1);
-        assert_eq!(outcome.put_batches, None);
-        // Both keys are on the server now.
-        assert_eq!(state.server_checksums.len(), 2);
-
-        let urls = transport.urls();
-        assert_eq!(urls.len(), 4);
-        assert!(
-            urls[2].ends_with("&view=hashes"),
-            "the probe URL: {}",
-            urls[2]
-        );
-        // The retry's body carries zzz.md only — aaa.md already matched.
-        let retry_body: Value =
-            serde_json::from_str(transport.requests()[3].body.as_deref().unwrap()).unwrap();
-        let retry_entries = retry_body.get("entries").unwrap().as_object().unwrap();
-        assert_eq!(retry_entries.len(), 1);
-        assert!(retry_entries.contains_key("zzz.md"));
-    }
-
-    /// 412 triggers exactly one `?view=hashes` probe, and the retry that follows
-    /// carries `If-Match` with the checksum the probe returned. Two conflicts in
-    /// a row exhausts the budget (`MAX_CONFLICT_RETRIES = 2`: attempts 0 and 1).
-    #[test]
-    fn a_412_probes_hashes_then_retries_once() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "mine").unwrap();
-        let mut state = create_sync_state();
-        state.last_known_checksum = Some("etag-old".to_owned());
-
-        let transport = FakeTransport::new(vec![
-            Scripted::json(412, Value::Null),
-            Scripted::json(
-                200,
-                serde_json::json!({
-                    "version": 2,
-                    "checksum": "etag-new",
-                    "entryChecksums": {"MEMORY.md": "sha256:teammate"},
-                }),
-            ),
-            Scripted::json(200, serde_json::json!({"checksum": "etag-final"})),
-        ]);
-        let eligibility = eligible();
-        let request = request();
-        let outcome = push_team_memory(
-            &mut state,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-        );
-
-        assert!(
-            outcome.success,
-            "local wins, so the retry must succeed: {outcome:?}"
-        );
-        assert!(outcome.conflict);
-        assert_eq!(outcome.conflict_retries, 1);
-        assert_eq!(outcome.files_uploaded, 1);
-
-        let sent = transport.requests();
-        assert_eq!(sent.len(), 3, "412 → probe → retry");
-        assert!(sent[1].url.ends_with("&view=hashes"));
-        // First PUT used the stale ETag; the retry uses the probed one.
-        let if_match = |request: &TeamMemoryHttpRequest| {
-            request
-                .headers
-                .iter()
-                .find(|(name, _)| name == "If-Match")
-                .map(|(_, value)| value.clone())
-        };
-        assert_eq!(if_match(&sent[0]).as_deref(), Some("\"etag-old\""));
-        assert_eq!(if_match(&sent[2]).as_deref(), Some("\"etag-new\""));
-        // The probe first refreshed serverChecksums to the teammate's value — which
-        // is why the retry's delta still contained our key (our hash differs) —
-        // and the retry's success then recorded OUR hash, exactly as
-        // `index.ts:1012-1014` does after a committed batch. That overwrite is
-        // what makes the next push a no-op, so assert the final value, not the
-        // intermediate one.
-        assert_eq!(
-            state.server_checksums.get("MEMORY.md"),
-            Some(&hash_content("mine")),
-            "a committed batch records the local hash it uploaded"
-        );
-        assert_ne!(
-            state.server_checksums.get("MEMORY.md").map(String::as_str),
-            Some("sha256:teammate"),
-            "the teammate's probed value must not survive our committed upload"
-        );
-    }
-
-    /// Two consecutive 412s exhaust `MAX_CONFLICT_RETRIES` and fail with the
-    /// legacy sentence.
-    ///
-    /// The loop runs `0..=MAX_CONFLICT_RETRIES` inclusive (`index.ts:956-960`),
-    /// so attempt 2 *does* issue one more PUT, sees its 412, and only then gives
-    /// up: PUT, probe, PUT, probe, PUT.
-    #[test]
-    fn repeated_conflicts_give_up_after_the_retry_budget() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "mine").unwrap();
-        let mut state = create_sync_state();
-        let transport = FakeTransport::new(vec![
-            Scripted::json(412, Value::Null),
-            Scripted::json(
-                200,
-                serde_json::json!({"version": 1, "checksum": "e1", "entryChecksums": {}}),
-            ),
-            Scripted::json(412, Value::Null),
-            Scripted::json(
-                200,
-                serde_json::json!({"version": 2, "checksum": "e2", "entryChecksums": {}}),
-            ),
-            Scripted::json(412, Value::Null),
-        ]);
-        let eligibility = eligible();
-        let request = request();
-        let outcome = push_team_memory(
-            &mut state,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-        );
-        assert!(!outcome.success);
-        assert!(outcome.conflict);
-        assert_eq!(outcome.conflict_retries, 2);
-        assert_eq!(
-            outcome.error.as_deref(),
-            Some("Conflict resolution failed after retries")
-        );
-        let urls = transport.urls();
-        assert_eq!(urls.len(), 5, "PUT, probe, PUT, probe, PUT — got {urls:?}");
-        assert!(urls[1].ends_with("&view=hashes"));
-        assert!(urls[3].ends_with("&view=hashes"));
-    }
-
-    /// A probe that fails (a pre-#283027 deploy, or a transient error) fails the
-    /// push with the legacy sentence rather than silently sending a full
-    /// snapshot mid-conflict.
-    #[test]
-    fn a_failed_hashes_probe_fails_the_push() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "mine").unwrap();
-        let mut state = create_sync_state();
-        let transport = FakeTransport::new(vec![
-            Scripted::json(412, Value::Null),
-            // 200 without entryChecksums: the deploy predates #283027.
-            Scripted::json(200, serde_json::json!({"version": 1, "checksum": "e1"})),
-        ]);
-        let eligibility = eligible();
-        let request = request();
-        let outcome = push_team_memory(
-            &mut state,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-        );
-        assert!(!outcome.success);
-        assert!(outcome.conflict);
-        assert_eq!(
-            outcome.error.as_deref(),
-            Some(
-                "Conflict resolution hashes probe failed: Server did not return entryChecksums \
-(?view=hashes unsupported)"
-            )
-        );
-    }
-
-    // ─── 413: the structured entry-limit feedback ──────────
-
-    /// A structured 413 carries the *effective* per-org `max_entries`. All three
-    /// fields must reach the result (the Datadog facet reads them), and the value
-    /// must be cached on the state so the next push truncates to it.
-    #[test]
-    fn a_structured_413_reports_and_caches_the_entry_limit() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "mine").unwrap();
-        let mut state = create_sync_state();
-        let transport = FakeTransport::new(vec![Scripted::json(
-            413,
-            serde_json::json!({
-                "error": {
-                    "details": {
-                        "error_code": "team_memory_too_many_entries",
-                        "max_entries": 40,
-                        "received_entries": 57,
-                    }
-                }
-            }),
-        )]);
-        let eligibility = eligible();
-        let request = request();
-        let outcome = push_team_memory(
-            &mut state,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-        );
-
-        assert!(!outcome.success, "a rejected push is a failure");
-        assert!(!outcome.conflict, "413 is not a conflict — do not retry");
-        assert_eq!(outcome.http_status, Some(413));
-        assert_eq!(
-            outcome.server_error_code.as_deref(),
-            Some("team_memory_too_many_entries")
-        );
-        assert_eq!(outcome.server_max_entries, Some(40));
-        assert_eq!(outcome.server_received_entries, Some(57));
-        assert_eq!(
-            state.server_max_entries,
-            Some(40),
-            "the learned cap must be cached for the next push"
-        );
-        assert_eq!(
-            transport.urls().len(),
-            1,
-            "a 413 must not trigger the hashes probe"
-        );
-    }
-
-    /// The next push after a learned 413 truncates the local read to the cap,
-    /// alphabetically, so the same keys are compared every time.
-    #[test]
-    fn a_learned_cap_truncates_the_next_read_alphabetically() {
-        let dir = team_dir();
-        for name in ["aaa.md", "bbb.md", "ccc.md"] {
-            std::fs::write(dir.path().join(name), name).unwrap();
-        }
-        let read = read_local_team_memory(dir.path(), Some(2), MAX_FILE_SIZE_BYTES);
-        assert_eq!(read.entries.len(), 2);
-        assert_eq!(
-            read.entries.keys().cloned().collect::<Vec<_>>(),
-            vec!["aaa.md".to_owned(), "bbb.md".to_owned()],
-            "the alphabetically-last file is the one that stops syncing"
-        );
-        // With no learned cap, everything is sent and the server decides.
-        let read = read_local_team_memory(dir.path(), None, MAX_FILE_SIZE_BYTES);
-        assert_eq!(read.entries.len(), 3);
-    }
-
-    /// An *unstructured* 413 (the gateway's HTML page) has no `error.details`, so
-    /// all three structured fields stay empty — the distinction the telemetry
-    /// uses to tell gateway rejections from server ones.
-    #[test]
-    fn an_unstructured_413_leaves_the_structured_fields_empty() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "mine").unwrap();
-        let mut state = create_sync_state();
-        let transport = FakeTransport::new(vec![Scripted {
-            status: 413,
-            etag: None,
-            body: "<html><body>413 Request Entity Too Large</body></html>".to_owned(),
-        }]);
-        let eligibility = eligible();
-        let request = request();
-        let outcome = push_team_memory(
-            &mut state,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-        );
-        assert!(!outcome.success);
-        assert_eq!(outcome.http_status, Some(413));
-        assert_eq!(outcome.server_error_code, None);
-        assert_eq!(outcome.server_max_entries, None);
-        assert_eq!(outcome.server_received_entries, None);
-        assert_eq!(state.server_max_entries, None, "nothing was learned");
-    }
-
-    /// A 404 on the PUT is a client error, not a retryable one, and it becomes a
-    /// permanent-failure suppression at the watcher.
-    #[test]
-    fn a_push_404_is_a_permanent_failure() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "mine").unwrap();
-        let mut state = create_sync_state();
-        let transport = FakeTransport::new(vec![Scripted::json(
-            404,
-            serde_json::json!({"error": "repo not found"}),
-        )]);
-        let eligibility = eligible();
-        let request = request();
-        let outcome = push_team_memory(
-            &mut state,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-        );
-        assert!(!outcome.success);
-        assert_eq!(outcome.http_status, Some(404));
-        assert_eq!(outcome.error_type, Some(PushErrorType::Unknown));
-        assert!(is_permanent_failure(&outcome));
-    }
-
-    // ─── the secret refusal (PSR M22174) ───────────────────
-
-    /// A file containing a credential is excluded from the PUT and reported by
-    /// path + rule id + label. The *value* — and the secret itself, in any form
-    /// — must appear nowhere in the result.
-    #[test]
-    fn a_secret_bearing_file_is_skipped_and_never_leaves_the_machine() {
-        let dir = team_dir();
-        // A github-PAT-shaped token, assembled at runtime so this test file is
-        // not itself a greppable credential.
-        let secret = format!("ghp_{}", "a".repeat(36));
-        std::fs::write(
-            dir.path().join("leaky.md"),
-            format!("# notes\ntoken: {secret}\n"),
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("clean.md"), "# fine\n").unwrap();
-
-        let mut state = create_sync_state();
-        let transport = FakeTransport::new(vec![Scripted::json(
-            200,
-            serde_json::json!({"checksum": "etag-1"}),
-        )]);
-        let eligibility = eligible();
-        let request = request();
-        let outcome = push_team_memory(
-            &mut state,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-        );
-
-        assert!(outcome.success, "a skipped file must not block the push");
-        assert_eq!(outcome.files_uploaded, 1, "only the clean file is uploaded");
-        assert_eq!(outcome.skipped_secrets.len(), 1);
-        let skipped = &outcome.skipped_secrets[0];
-        assert_eq!(skipped.path, "leaky.md");
-        assert_eq!(skipped.rule_id, "github-pat");
-        assert_eq!(skipped.label, "GitHub PAT");
-        assert!(
-            !skipped.path.contains(&secret)
-                && !skipped.rule_id.contains(&secret)
-                && !skipped.label.contains(&secret),
-            "the report must not carry the secret"
-        );
-
-        // The wire body carries the clean file only, and no secret anywhere.
-        let body = transport.requests()[0].body.clone().unwrap();
-        assert!(body.contains("clean.md"));
-        assert!(
-            !body.contains(&secret),
-            "the secret value reached the upload payload"
-        );
-        assert!(!body.contains("leaky.md"));
-        // Nor does the debug-facing result text.
-        let rendered = format!("{:?}", outcome);
-        assert!(
-            !rendered.contains(&secret),
-            "the secret leaked into the result's Debug form"
-        );
-    }
-
-    /// The size cap is checked before the secret scan (legacy's order), so an
-    /// oversized secret-bearing file is silently dropped rather than reported.
-    #[test]
-    fn the_size_cap_is_checked_before_the_secret_scan() {
-        let dir = team_dir();
-        let secret = format!("ghp_{}", "b".repeat(36));
-        let body = format!("{secret}\n{}", "x".repeat(300));
-        std::fs::write(dir.path().join("big.md"), &body).unwrap();
-        let read = read_local_team_memory(dir.path(), None, 100);
-        assert!(read.entries.is_empty());
-        assert!(
-            read.skipped_secrets.is_empty(),
-            "an oversized file is dropped without a credential report"
-        );
-
-        // Under the cap the same content IS reported.
-        let read = read_local_team_memory(dir.path(), None, 10_000);
-        assert!(read.entries.is_empty());
-        assert_eq!(read.skipped_secrets.len(), 1);
-        assert_eq!(read.skipped_secrets[0].rule_id, "github-pat");
-    }
-
-    /// Keys are forward-slashed and relative, on every platform.
-    #[test]
-    fn local_keys_are_relative_forward_slashed_paths() {
-        let dir = team_dir();
-        std::fs::create_dir_all(dir.path().join("nested/deep")).unwrap();
-        std::fs::write(dir.path().join("nested/deep/notes.md"), "x").unwrap();
-        std::fs::write(dir.path().join("top.md"), "y").unwrap();
-        let read = read_local_team_memory(dir.path(), None, MAX_FILE_SIZE_BYTES);
-        assert_eq!(
-            read.entries.keys().cloned().collect::<Vec<_>>(),
-            vec!["nested/deep/notes.md".to_owned(), "top.md".to_owned()]
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn local_walk_does_not_follow_junctions_outside_team_memory() {
-        let team = team_dir();
-        let outside = tempfile::tempdir().expect("outside fixture");
-        std::fs::write(outside.path().join("private.md"), "outside content").unwrap();
-        std::fs::write(team.path().join("MEMORY.md"), "inside content").unwrap();
-        let link = team.path().join("escape");
-        let output = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(outside.path())
-            .output()
-            .expect("junction fixture command runs");
-        assert!(
-            output.status.success(),
-            "junction fixture creation failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let read = read_local_team_memory(team.path(), None, MAX_FILE_SIZE_BYTES);
-        assert!(
-            read.entries.contains_key("MEMORY.md"),
-            "regular team files still upload: {:?}",
-            read.entries.keys().collect::<Vec<_>>()
-        );
-        assert!(
-            !read.entries.keys().any(|key| key.starts_with("escape/")),
-            "a junction escaped the team directory: {:?}",
-            read.entries.keys().collect::<Vec<_>>()
-        );
-    }
-
-    // ─── syncTeamMemory (`index.ts:1153-1191`) ─────────────
-
-    /// Pull-then-push: the pull restores what the server has, so a push right
-    /// after it finds no delta for restored files. That is why a deletion never
-    /// propagates as a delete.
-    #[test]
-    fn sync_pulls_first_so_a_restored_file_is_not_pushed_back() {
-        let dir = team_dir();
-        std::fs::write(dir.path().join("MEMORY.md"), "server copy").unwrap();
-        let mut state = create_sync_state();
-        let eligibility = eligible();
-        let request = request();
-        let server_entry = envelope(
-            &[("MEMORY.md", "server copy")],
-            &[("MEMORY.md", hash_content("server copy").as_str())],
-        );
-        let transport = FakeTransport::new(vec![
-            Scripted::json(200, server_entry),
-            // The push then has an empty delta, so there is no PUT at all.
-        ]);
-        let outcome = sync_team_memory(
-            &mut state,
-            &eligibility,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-            0,
-            &no_delay,
-            &no_sleep,
-        );
-        assert!(outcome.success, "got {outcome:?}");
-        assert_eq!(outcome.files_pulled, 0, "the bytes already matched");
-        assert_eq!(outcome.files_pushed, 0, "nothing differs after the pull");
-        assert_eq!(transport.urls().len(), 1, "one GET, no PUT");
-
-        // Now the local file is edited, but the sync path pulls FIRST: the
-        // server's copy overwrites the edit before the push runs, so nothing is
-        // uploaded. That is `syncTeamMemory`'s documented server-wins order, and
-        // it is why a full sync is not the right entry point for a local edit —
-        // `pushTeamMemory` alone is (`index.ts:879-887`).
-        std::fs::write(dir.path().join("MEMORY.md"), "my edit").unwrap();
-        let transport = FakeTransport::new(vec![
-            Scripted::json(
-                200,
-                envelope(
-                    &[("MEMORY.md", "server copy")],
-                    &[("MEMORY.md", hash_content("server copy").as_str())],
-                ),
-            ),
-            Scripted::json(200, serde_json::json!({"checksum": "etag-2"})),
-        ]);
-        let outcome = sync_team_memory(
-            &mut state,
-            &eligibility,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-            0,
-            &no_delay,
-            &no_sleep,
-        );
-        assert!(outcome.success, "got {outcome:?}");
-        assert_eq!(
-            outcome.files_pulled, 1,
-            "the pull overwrote the local edit (server wins), so it counts as a write"
-        );
-        assert_eq!(outcome.files_pushed, 0);
-    }
-
-    #[test]
-    fn sync_reports_a_pull_failure_without_pushing() {
-        let dir = team_dir();
-        let mut state = create_sync_state();
-        let eligibility = eligible();
-        let request = request();
-        let transport = FakeTransport::new(vec![Scripted::json(
-            500,
-            serde_json::json!({"error": "boom"}),
-        )]);
-        let outcome = sync_team_memory(
-            &mut state,
-            &eligibility,
-            &push_context(&eligibility, &request, dir.path()),
-            &transport,
-            0,
-            &no_delay,
-            &no_sleep,
-        );
-        assert!(!outcome.success);
-        assert_eq!(outcome.files_pushed, 0);
-        assert_eq!(
-            outcome.error.as_deref(),
-            Some("Request failed with status code 500")
-        );
-        assert_eq!(transport.urls().len(), 1, "no PUT after a failed pull");
-    }
-
-    // ─── watcher (`watcher.ts`) ────────────────────────────
-
-    /// 4xx except 409/429 is permanent; `no_oauth`/`no_repo` are permanent with
-    /// no status; 409 and 429 are not.
-    #[test]
-    fn permanent_failure_classification_matches_the_watcher_table() {
-        let base = PushOutcome::default();
-
-        let mut no_oauth = base.clone();
-        no_oauth.error_type = Some(PushErrorType::NoOauth);
-        assert!(is_permanent_failure(&no_oauth));
-
-        let mut no_repo = base.clone();
-        no_repo.error_type = Some(PushErrorType::NoRepo);
-        assert!(is_permanent_failure(&no_repo));
-
-        for status in [400u16, 403, 404, 413] {
-            let mut outcome = base.clone();
-            outcome.http_status = Some(status);
-            assert!(is_permanent_failure(&outcome), "{status} is permanent");
-        }
-        for status in [409u16, 429, 500, 503] {
-            let mut outcome = base.clone();
-            outcome.http_status = Some(status);
-            assert!(!is_permanent_failure(&outcome), "{status} is retryable");
-        }
-        // No status and no typed reason is not a permanent failure.
-        assert!(!is_permanent_failure(&base));
-        // A 401 (auth) with a status is permanent, which is the same answer the
-        // status rule gives.
-        let mut auth = base.clone();
-        auth.http_status = Some(401);
-        auth.error_type = Some(PushErrorType::Auth);
-        assert!(is_permanent_failure(&auth));
-    }
-
-    /// A permanent failure suppresses pushes until an unlink; a retryable one
-    /// does not. This is the 167K-event incident's regression test.
-    #[test]
-    fn a_permanent_failure_suppresses_until_an_unlink() {
-        let mut watcher = TeamMemoryWatcher::new();
-
-        // A retryable failure leaves the watcher free.
-        watcher.record_push_result(&PushOutcome {
-            http_status: Some(503),
-            error: Some("boom".to_owned()),
-            ..PushOutcome::default()
-        });
-        assert_eq!(watcher.suppressed_reason, None);
-        assert_eq!(
-            watcher.on_watch_event(&WatcherEvent::Changed {
-                path: "MEMORY.md".to_owned()
-            }),
-            WatcherDecision::SchedulePush
-        );
-
-        // A permanent one suppresses, once, with the status spelling.
-        watcher.record_push_result(&PushOutcome {
-            http_status: Some(413),
-            error: Some("too many".to_owned()),
-            ..PushOutcome::default()
-        });
-        assert_eq!(watcher.suppressed_reason.as_deref(), Some("http_413"));
-        // Further events are dropped, so other sessions' writes cannot drive a
-        // retry loop.
-        assert_eq!(
-            watcher.on_watch_event(&WatcherEvent::Changed {
-                path: "MEMORY.md".to_owned()
-            }),
-            WatcherDecision::Idle
-        );
-        // A second failure does not overwrite the first reason.
-        watcher.record_push_result(&PushOutcome {
-            http_status: Some(403),
-            ..PushOutcome::default()
-        });
-        assert_eq!(watcher.suppressed_reason.as_deref(), Some("http_413"));
-
-        // An unlink is the recovery action: it clears suppression and schedules.
-        assert_eq!(
-            watcher.on_watch_event(&WatcherEvent::Unlinked {
-                path: "MEMORY.md".to_owned()
-            }),
-            WatcherDecision::ClearedSuppression {
-                reason: "http_413".to_owned()
-            }
-        );
-        assert_eq!(watcher.suppressed_reason, None);
-        assert_eq!(
-            watcher.on_watch_event(&WatcherEvent::Changed {
-                path: "MEMORY.md".to_owned()
-            }),
-            WatcherDecision::SchedulePush
-        );
-    }
-
-    /// `no_oauth`/`no_repo` have no status, so the reason is the `errorType`.
-    #[test]
-    fn suppression_reason_falls_back_to_the_error_type() {
-        let mut watcher = TeamMemoryWatcher::new();
-        watcher.record_push_result(&PushOutcome {
-            error_type: Some(PushErrorType::NoOauth),
-            error: Some("OAuth not available".to_owned()),
-            ..PushOutcome::default()
-        });
-        assert_eq!(watcher.suppressed_reason.as_deref(), Some("no_oauth"));
-    }
-
-    /// `filename === null` cannot be stat'd, so it cannot clear suppression.
-    #[test]
-    fn an_unnamed_event_never_clears_suppression() {
-        let mut watcher = TeamMemoryWatcher::new();
-        watcher.suppressed_reason = Some("no_oauth".to_owned());
-        assert_eq!(
-            watcher.on_watch_event(&WatcherEvent::Unnamed),
-            WatcherDecision::Idle
-        );
-        assert_eq!(watcher.suppressed_reason.as_deref(), Some("no_oauth"));
-    }
-
-    /// A successful push clears the pending flag; a debounce that fires while a
-    /// push is running re-arms instead of dropping the edit.
-    #[test]
-    fn the_debounce_rearms_while_a_push_is_in_flight() {
-        let mut watcher = TeamMemoryWatcher::new();
-        assert_eq!(
-            watcher.on_watch_event(&WatcherEvent::Changed {
-                path: "a.md".to_owned()
-            }),
-            WatcherDecision::SchedulePush
-        );
-        assert!(watcher.has_pending_changes);
-        assert_eq!(watcher.ready_to_push(), WatcherDecision::SchedulePush);
-        assert!(watcher.push_in_progress);
-        // A second timer expiry during the push re-arms.
-        assert_eq!(watcher.ready_to_push(), WatcherDecision::SchedulePush);
-
-        watcher.record_push_result(&PushOutcome {
-            success: true,
-            ..PushOutcome::default()
-        });
-        assert!(!watcher.has_pending_changes);
-        watcher.finish_push();
-        assert!(!watcher.push_in_progress);
-    }
-
-    /// `stopTeamMemoryWatcher`'s flush condition: pending, unsuppressed, idle.
-    #[test]
-    fn shutdown_flushes_only_pending_unsuppressed_changes() {
-        let mut watcher = TeamMemoryWatcher::new();
-        assert!(!watcher.should_flush_on_stop());
-
-        watcher.has_pending_changes = true;
-        assert!(watcher.should_flush_on_stop());
-
-        watcher.suppressed_reason = Some("http_413".to_owned());
-        assert!(
-            !watcher.should_flush_on_stop(),
-            "suppression wins over the flush"
-        );
-
-        watcher.suppressed_reason = None;
-        watcher.push_in_progress = true;
-        assert!(
-            !watcher.should_flush_on_stop(),
-            "an in-flight push owns the flush"
-        );
-    }
-
-    // ─── key validation (`teamMemPaths.ts:22-284`) ─────────
-
-    #[test]
-    fn key_validation_refuses_every_traversal_vector() {
-        let dir = team_dir();
-        let root = dir.path();
-        let refuse = |key: &str| {
-            assert!(
-                validate_team_mem_key(root, key).is_err(),
-                "expected {key:?} to be refused"
-            );
-        };
-        refuse("../escape.md");
-        refuse("nested/../../escape.md");
-        refuse("/absolute.md");
-        refuse("back\\slash.md");
-        refuse("null\0byte.md");
-        // Percent-encoded traversal: `%2e%2e%2f` decodes to `../`.
-        refuse("%2e%2e%2fescape.md");
-        // Fullwidth dots/slash fold to ASCII separators under NFKC.
-        refuse("．．／escape.md");
-
-        // The safe keys are accepted.
-        assert!(validate_team_mem_key(root, "MEMORY.md").is_ok());
-        assert!(validate_team_mem_key(root, "nested/deep/notes.md").is_ok());
-        // A sibling that merely shares the prefix is outside the directory.
-        assert!(
-            validate_team_mem_key(root, "MEMORY.md")
-                .unwrap()
-                .starts_with(root),
-            "a validated key must stay under the team directory"
-        );
-    }
-
-    /// `TeamMemoryTooManyEntriesSchema` refuses a body whose numbers are not
-    /// positive, and ignores a different `error_code`.
-    #[test]
-    fn the_too_many_entries_parser_is_strict() {
-        let good = serde_json::json!({
-            "error": {"details": {
-                "error_code": "team_memory_too_many_entries",
-                "max_entries": 5,
-                "received_entries": 9
-            }}
-        });
-        assert_eq!(
-            parse_too_many_entries(&good),
-            Some(("team_memory_too_many_entries".to_owned(), 5, 9))
-        );
-        let zero_max = serde_json::json!({
-            "error": {"details": {
-                "error_code": "team_memory_too_many_entries",
-                "max_entries": 0,
-                "received_entries": 9
-            }}
-        });
-        assert_eq!(parse_too_many_entries(&zero_max), None);
-        let other_code = serde_json::json!({
-            "error": {"details": {
-                "error_code": "team_memory_entry_too_large",
-                "max_entries": 5,
-                "received_entries": 9
-            }}
-        });
-        assert_eq!(parse_too_many_entries(&other_code), None);
-        assert_eq!(parse_too_many_entries(&serde_json::json!({})), None);
-    }
-
-    // ─── envelope parsing (`types.ts:16-38`) ───────────────
-
-    #[test]
-    fn the_envelope_parser_requires_the_documented_fields() {
-        let full = envelope(&[("a.md", "x")], &[("a.md", "sha256:1")]);
-        let parsed = parse_team_memory_data(&full).expect("the fixture is valid");
-        assert_eq!(parsed.version, 3);
-        assert_eq!(parsed.entries.get("a.md").map(String::as_str), Some("x"));
-        assert_eq!(
-            parsed.entry_checksums.get("a.md").map(String::as_str),
-            Some("sha256:1")
-        );
-
-        for missing in [
-            "organizationId",
-            "repo",
-            "version",
-            "lastModified",
-            "checksum",
-            "content",
-        ] {
-            let mut broken = full.clone();
-            broken.as_object_mut().unwrap().remove(missing);
-            assert!(
-                parse_team_memory_data(&broken).is_err(),
-                "a body without {missing} must fail the parse"
-            );
-        }
-        // `entryChecksums` is optional (pre-#283027) and defaults to empty.
-        let mut no_checksums = full.clone();
-        no_checksums["content"]
-            .as_object_mut()
-            .unwrap()
-            .remove("entryChecksums");
-        let parsed = parse_team_memory_data(&no_checksums).expect("optional field");
-        assert!(parsed.entry_checksums.is_empty());
-    }
-
-    // ─── repo slug (`detectRepository.ts`) ─────────────────
-
-    #[test]
-    fn github_repo_accepts_the_url_forms_git_writes() {
-        for remote in [
-            "git@github.com:owner/repo.git",
-            "git@github.com:owner/repo",
-            "https://github.com/owner/repo.git",
-            "https://github.com/owner/repo",
-            "https://user@github.com/owner/repo.git",
-            "ssh://git@github.com/owner/repo.git",
-            "git://github.com/owner/repo",
-        ] {
-            assert_eq!(
-                github_repo(remote).as_deref(),
-                Some("owner/repo"),
-                "failed on {remote}"
-            );
-        }
-        // A dot in the repo name is fine.
-        assert_eq!(
-            github_repo("https://github.com/owner/cc.kurs.web.git").as_deref(),
-            Some("owner/cc.kurs.web")
-        );
-        // A GHE host is refused: every caller assumes github.com.
-        assert_eq!(github_repo("https://ghe.example.test/owner/repo.git"), None);
-        // An SSH config alias (`github.com-work`) is not a real hostname.
-        assert_eq!(github_repo("git@github.com-work:owner/repo.git"), None);
-        assert_eq!(github_repo("not a url"), None);
-        assert_eq!(github_repo(""), None);
-    }
-
-    // ─── the transport seam itself ─────────────────────────
-
-    /// The transport records what the code asked for, so header and URL
-    /// assertions can be precise; this pins the fake's own contract.
-    #[test]
-    fn the_fake_transport_records_requests_and_drains_scripts() {
-        let transport = FakeTransport::new(vec![Scripted::json(200, Value::Null)]);
-        let response = transport
-            .send(&TeamMemoryHttpRequest {
-                method: TeamMemoryHttpMethod::Get,
-                url: "http://example.test/x".to_owned(),
-                headers: vec![("A".to_owned(), "b".to_owned())],
-                body: None,
-            })
-            .unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(transport.urls(), vec!["http://example.test/x".to_owned()]);
-        assert_eq!(transport.requests()[0].method, TeamMemoryHttpMethod::Get);
-    }
-
-    /// `classifyAxiosError`'s split: 401/403 is `auth`, 413 keeps its body so
-    /// the structured parser can still read it, and neither is a network error.
-    #[test]
-    fn status_classification_keeps_the_body_for_a_413() {
-        let auth = classify_status(401, "");
-        assert!(matches!(
-            auth,
-            TeamMemoryTransportError::Auth { status: 401, .. }
-        ));
-        let too_large = classify_status(413, "{\"error\":{}}");
-        assert_eq!(too_large.status(), Some(413));
-        assert_eq!(too_large.body(), "{\"error\":{}}");
-        assert!(too_large.has_response());
-        let timeout = TeamMemoryTransportError::Timeout {
-            message: "timeout".to_owned(),
-        };
-        assert_eq!(timeout.status(), None);
-        assert!(!timeout.has_response());
-        assert_eq!(timeout.body(), "");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

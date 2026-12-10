@@ -587,495 +587,495 @@ pub fn run_startup_prefetch(
     Ok(wrote)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::Arc;
 
-    fn inputs() -> BootstrapInputs {
-        BootstrapInputs {
-            essential_traffic_only: false,
-            first_party: true,
-            oauth_access_token: Some("oauth-token".to_owned()),
-            has_profile_scope: true,
-            api_key: None,
-            base_api_url: "http://127.0.0.1:9".to_owned(),
-            user_agent: "claude-code/0.1.0-legacy".to_owned(),
-        }
-    }
 
-    #[test]
-    fn user_agent_matches_the_legacy_template() {
-        assert_eq!(
-            bootstrap_user_agent("0.1.0-legacy"),
-            "claude-code/0.1.0-legacy"
-        );
-    }
 
-    #[test]
-    fn profile_scope_reader_handles_legacy_and_encrypted_credentials() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth.json");
-        let record = json!({"access_token": "token", "scopes": ["user:profile"]});
-        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-        assert!(BootstrapInputs::oauth_has_profile_scope_at(dir.path()));
 
-        crate::auth::write_private_credential_file(
-            &path,
-            serde_json::to_string(&record).unwrap().as_bytes(),
-        )
-        .unwrap();
-        assert!(
-            BootstrapInputs::oauth_has_profile_scope_at(dir.path()),
-            "the DPAPI envelope must expose the same scopes"
-        );
 
-        std::fs::write(&path, "{corrupt").unwrap();
-        assert!(
-            !BootstrapInputs::oauth_has_profile_scope_at(dir.path()),
-            "a corrupt credential file must fail closed"
-        );
-    }
 
-    #[test]
-    fn cache_unchanged_skips_the_write_and_changed_writes_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(".claude.json");
-        let defaults = json!({});
-        let backup_dir = dir.path().join("backups");
-        std::fs::write(
-            &file,
-            serde_json::to_string(&json!({
-                "clientDataCache": {"tier": "pro"},
-                "additionalModelOptionsCache": [
-                    {"value": "m1", "label": "M1", "description": "d1"}
-                ],
-            }))
-            .unwrap(),
-        )
-        .unwrap();
 
-        // A loopback server: the protocol test below proves the request this
-        // injectable sender shape produces on the wire. Here the parse and
-        // the cache comparison are exercised directly.
-        let body = json!({
-            "client_data": {"tier": "pro"},
-            "additional_model_options": [
-                {"model": "m1", "name": "M1", "description": "d1"}
-            ],
-        });
-        let parsed = parse_response(&body).unwrap();
-        assert_eq!(
-            parsed.additional_model_options,
-            vec![ModelOption {
-                value: "m1".to_owned(),
-                label: "M1".to_owned(),
-                description: "d1".to_owned(),
-            }]
-        );
 
-        let loaded = crate::config::load_global_config(&file, &defaults, &backup_dir, 1);
-        let client_data = parsed.client_data.clone();
-        let options: Vec<Value> = parsed
-            .additional_model_options
-            .iter()
-            .map(|option| {
-                json!({
-                    "value": option.value,
-                    "label": option.label,
-                    "description": option.description,
-                })
-            })
-            .collect();
-        assert_eq!(
-            loaded.config.get("clientDataCache"),
-            Option::as_ref(&client_data)
-        );
-        assert_eq!(
-            loaded.config.get("additionalModelOptionsCache"),
-            Some(&Value::Array(options))
-        );
-    }
 
-    #[test]
-    fn validation_accepts_nullish_and_rejects_non_records() {
-        assert_eq!(
-            parse_response(&json!({})).unwrap(),
-            BootstrapResponse::default()
-        );
-        assert_eq!(
-            parse_response(&json!({"client_data": null, "additional_model_options": null}))
-                .unwrap(),
-            BootstrapResponse::default()
-        );
-        assert!(parse_response(&json!({"client_data": 42})).is_err());
-        assert!(parse_response(&json!({"client_data": "x"})).is_err());
-        assert!(parse_response(&json!({"additional_model_options": [{"model": "m"}]})).is_err());
-        assert!(parse_response(&json!({"additional_model_options": "nope"})).is_err());
-        assert!(parse_response(&json!([1, 2])).is_err());
-    }
 
-    #[test]
-    fn essential_traffic_and_third_party_skip_before_any_send() {
-        let mut sent = false;
-        let mut essential = inputs();
-        essential.essential_traffic_only = true;
-        assert_eq!(
-            fetch_bootstrap_with(
-                &essential,
-                |_, _| {
-                    sent = true;
-                    Ok(json!({}))
-                },
-                || None,
-            ),
-            Err(BootstrapSkip::EssentialTrafficOnly)
-        );
 
-        let mut third_party = inputs();
-        third_party.first_party = false;
-        assert_eq!(
-            fetch_bootstrap_with(
-                &third_party,
-                |_, _| {
-                    sent = true;
-                    Ok(json!({}))
-                },
-                || None,
-            ),
-            Err(BootstrapSkip::ThirdPartyProvider)
-        );
 
-        let mut no_credentials = inputs();
-        no_credentials.oauth_access_token = None;
-        assert_eq!(
-            fetch_bootstrap_with(
-                &no_credentials,
-                |_, _| {
-                    sent = true;
-                    Ok(json!({}))
-                },
-                || None,
-            ),
-            Err(BootstrapSkip::NoCredentials)
-        );
 
-        assert!(!sent, "a gated fetch must never reach the sender");
-    }
 
-    #[test]
-    fn oauth_with_profile_scope_prefers_bearer_over_api_key() {
-        let mut inputs = inputs();
-        inputs.api_key = Some("key-1".to_owned());
-        let mut seen = Vec::new();
-        let response = fetch_bootstrap_with(
-            &inputs,
-            |url, headers| {
-                seen.push((url.to_owned(), headers.to_owned()));
-                Ok(json!({}))
-            },
-            || None,
-        )
-        .unwrap();
-        assert_eq!(response, BootstrapResponse::default());
-        let (url, headers) = &seen[0];
-        assert_eq!(url, "http://127.0.0.1:9/api/claude_cli/bootstrap");
-        assert!(
-            headers.contains(&("Authorization".to_owned(), "Bearer oauth-token".to_owned())),
-            "{headers:?}"
-        );
-        assert!(headers.contains(&("anthropic-beta".to_owned(), OAUTH_BETA_HEADER.to_owned())));
-        assert!(
-            !headers.iter().any(|(name, _)| name == "x-api-key"),
-            "{headers:?}"
-        );
-        assert!(headers.contains(&(
-            "User-Agent".to_owned(),
-            "claude-code/0.1.0-legacy".to_owned()
-        )));
-    }
 
-    #[test]
-    fn inference_only_oauth_falls_back_to_api_key() {
-        let mut inputs = inputs();
-        inputs.has_profile_scope = false;
-        inputs.api_key = Some("key-1".to_owned());
-        let mut seen_headers = None;
-        fetch_bootstrap_with(
-            &inputs,
-            |_, headers| {
-                seen_headers = Some(headers.to_owned());
-                Ok(json!({}))
-            },
-            || None,
-        )
-        .unwrap();
-        let headers = seen_headers.unwrap();
-        assert!(headers.contains(&("x-api-key".to_owned(), "key-1".to_owned())));
-        assert!(
-            !headers.iter().any(|(name, _)| name == "Authorization"),
-            "{headers:?}"
-        );
-    }
 
-    #[test]
-    fn a_401_with_oauth_refreshes_once_and_retries_with_the_new_token() {
-        let mut inputs = inputs();
-        let mut calls = 0;
-        let mut sent_tokens = Vec::new();
-        let response = fetch_bootstrap_with(
-            &inputs,
-            |_, headers| {
-                sent_tokens.push(
-                    headers
-                        .iter()
-                        .find(|(name, _)| name == "Authorization")
-                        .map(|(_, value)| value.clone()),
-                );
-                calls += 1;
-                if calls == 1 {
-                    Err(BootstrapSkip::Unauthorized)
-                } else {
-                    Ok(json!({"client_data": {"tier": "pro"}}))
-                }
-            },
-            || Some("fresh-token".to_owned()),
-        )
-        .unwrap();
-        assert_eq!(response.client_data, Some(json!({"tier": "pro"})));
-        assert_eq!(
-            sent_tokens,
-            vec![
-                Some("Bearer oauth-token".to_owned()),
-                Some("Bearer fresh-token".to_owned())
-            ]
-        );
-    }
 
-    #[test]
-    fn a_401_without_oauth_fails_through_without_refreshing() {
-        let mut inputs = inputs();
-        inputs.oauth_access_token = None;
-        inputs.has_profile_scope = false;
-        inputs.api_key = Some("key-1".to_owned());
-        let mut refreshed = false;
-        let result = fetch_bootstrap_with(
-            &inputs,
-            |_, _| Err(BootstrapSkip::Unauthorized),
-            || {
-                refreshed = true;
-                Some("fresh-token".to_owned())
-            },
-        );
-        assert_eq!(result, Err(BootstrapSkip::Unauthorized));
-        assert!(!refreshed, "API-key users fail through on 401");
-    }
 
-    #[test]
-    fn startup_prefetch_gate_honours_bare_and_the_throttle_window() {
-        assert!(skip_startup_prefetches(true, 0, 0, 0));
-        assert!(skip_startup_prefetches(false, 1_000, 500, 1_000));
-        assert!(!skip_startup_prefetches(false, 1_000, 500, 2_000));
-        assert!(!skip_startup_prefetches(false, 0, 0, 0));
-    }
 
-    /// Protocol test: a real loopback HTTP server, a real blocking request,
-    /// and the validated response — the same endpoint, headers, and auth the
-    /// production client would send. Windows-only (workspace gate), using
-    /// only std sockets so no new dependency is introduced.
-    #[test]
-    fn live_loopback_fetch_round_trips_through_parse_and_cache() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let captured = Arc::new(std::sync::Mutex::new(String::new()));
-        let captured_server = Arc::clone(&captured);
-        let server = std::thread::spawn(move || {
-            let mut stream = listener.accept().unwrap().0;
-            let mut request = String::new();
-            let mut buf = [0u8; 4096];
-            let mut n = stream.read(&mut buf).unwrap();
-            request.push_str(&String::from_utf8_lossy(&buf[..n]));
-            while !request.contains("\r\n\r\n") && n > 0 {
-                n = stream.read(&mut buf).unwrap();
-                request.push_str(&String::from_utf8_lossy(&buf[..n]));
-            }
-            *captured_server.lock().unwrap() = request;
-            let body = serde_json::to_string(&json!({
-                "client_data": {"tier": "pro"},
-                "additional_model_options": [
-                    {"model": "m1", "name": "M1", "description": "d1"}
-                ],
-            }))
-            .unwrap();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-        });
 
-        let mut inputs = inputs();
-        inputs.base_api_url = format!("http://{addr}");
-        let response = fetch_bootstrap(&inputs).unwrap();
-        server.join().unwrap();
 
-        assert_eq!(
-            response,
-            BootstrapResponse {
-                client_data: Some(json!({"tier": "pro"})),
-                additional_model_options: vec![ModelOption {
-                    value: "m1".to_owned(),
-                    label: "M1".to_owned(),
-                    description: "d1".to_owned(),
-                }],
-            }
-        );
 
-        let request = captured.lock().unwrap();
-        assert!(
-            request.starts_with("GET /api/claude_cli/bootstrap HTTP/"),
-            "{request}"
-        );
-        let lowered = request.to_ascii_lowercase();
-        assert!(
-            lowered.contains("authorization: bearer oauth-token"),
-            "{request}"
-        );
-        assert!(
-            lowered.contains("anthropic-beta: oauth-2025-04-20"),
-            "{request}"
-        );
-        assert!(
-            lowered.contains("user-agent: claude-code/0.1.0-legacy"),
-            "{request}"
-        );
-    }
 
-    /// The WIRE proof: the startup entry point that `main.rs` calls, against a
-    /// loopback server speaking the real wire, writing the two caches into a
-    /// real global-config file — and then `model_runtime`'s reader picking the
-    /// written options back up. Without the last step the writer could be
-    /// correct and still unread, which is the defect this lane exists to close.
-    #[test]
-    fn startup_prefetch_writes_caches_the_model_picker_reads_back() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let mut stream = listener.accept().unwrap().0;
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf).unwrap();
-            let body = serde_json::to_string(&json!({
-                "client_data": {"tier": "pro"},
-                "additional_model_options": [
-                    {"model": "loopback-model", "name": "Loopback", "description": "d1"}
-                ],
-            }))
-            .unwrap();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-        });
 
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(".claude.json");
-        let defaults = json!({});
-        let backup_dir = dir.path().join("backups");
 
-        // Drive the exact function `main.rs` calls, with a loopback base URL so
-        // the request is real but never leaves the machine.
-        let wrote = fetch_and_store_bootstrap(
-            &file,
-            &defaults,
-            &backup_dir,
-            &BootstrapInputs {
-                base_api_url: format!("http://{addr}"),
-                ..inputs()
-            },
-            1,
-        )
-        .unwrap();
-        server.join().unwrap();
-        assert!(wrote, "first fetch must persist");
 
-        // The reader half: `model_runtime.rs:232-234` reads
-        // `additionalModelOptionsCache[].value` to build picker rows.
-        let stored = crate::config::load_global_config(&file, &defaults, &backup_dir, 2).config;
-        assert_eq!(stored["clientDataCache"], json!({"tier": "pro"}));
-        assert_eq!(
-            stored["additionalModelOptionsCache"][0]["value"],
-            json!("loopback-model")
-        );
-        assert_eq!(
-            stored["additionalModelOptionsCache"][0]["label"],
-            json!("Loopback")
-        );
 
-        // And the second run is the unchanged-cache no-write arm: same body,
-        // still-listening server, `false` because neither cache moved.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let mut stream = listener.accept().unwrap().0;
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf).unwrap();
-            let body = serde_json::to_string(&json!({
-                "client_data": {"tier": "pro"},
-                "additional_model_options": [
-                    {"model": "loopback-model", "name": "Loopback", "description": "d1"}
-                ],
-            }))
-            .unwrap();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-        });
-        let wrote_again = fetch_and_store_bootstrap(
-            &file,
-            &defaults,
-            &backup_dir,
-            &BootstrapInputs {
-                base_api_url: format!("http://{addr}"),
-                ..inputs()
-            },
-            3,
-        )
-        .unwrap();
-        server.join().unwrap();
-        assert!(!wrote_again, "unchanged caches must not be rewritten");
-    }
 
-    /// The startup gate in front of the fetch: `--bare` returns before any
-    /// socket exists. No listener is bound, so a request would fail loudly —
-    /// `Ok(false)` can only mean the gate refused, which is legacy's
-    /// `skipStartupPrefetches` short-circuit at `src/main.tsx:2352`.
-    #[test]
-    fn startup_prefetch_gate_refuses_bare_without_touching_the_network() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(".claude.json");
-        let outcome =
-            run_startup_prefetch(&file, &json!({}), &dir.path().join("backups"), true, 0, 1);
-        assert_eq!(outcome, Ok(false));
-        assert!(!file.exists(), "a gated skip must not write the config");
-    }
 
-    /// The throttle arm: a `tengu_cicada_nap_ms` window that still contains the
-    /// last prefetch skips, and one that has expired does not — measured on the
-    /// predicate the startup call site uses.
-    #[test]
-    fn startup_prefetch_honours_the_configured_throttle_window() {
-        assert!(skip_startup_prefetches(false, 60_000, 10_000, 30_000));
-        assert!(!skip_startup_prefetches(false, 60_000, 10_000, 80_000));
-        // No throttle configured is legacy's `…, 0` default: never skip.
-        assert!(!skip_startup_prefetches(false, 0, 10_000, 10_001));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

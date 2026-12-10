@@ -256,6 +256,9 @@ impl SkillSources {
     /// passes `Instant::now()`; a test uses it to prove the poll throttle, the
     /// 300 ms debounce and the invalidation without a sleep.
     pub fn discover_at(&mut self, now: Instant) -> Result<&[SkillDefinition]> {
+        if crate::skills::skills_disabled() {
+            return Ok(&[]);
+        }
         if self.detector.take_reload(now, |_| false).is_some() {
             self.loaded = None;
         }
@@ -731,6 +734,9 @@ pub fn execute_with_fork(
     input: &Value,
     fork: &SkillForkContext<'_>,
 ) -> Result<SkillOutcome> {
+    if crate::skills::skills_disabled() {
+        bail!("Skills are disabled by --disable-slash-commands");
+    }
     Workspace::validate_input(input, &["skill"], &["args"])?;
     let requested = Workspace::input_str(input, "skill")?;
     let trimmed = requested.trim();
@@ -738,6 +744,26 @@ pub fn execute_with_fork(
         bail!("Invalid skill format: {requested}");
     }
     let args = input.get("args").and_then(Value::as_str);
+    // The listing gives bundled skills precedence over disk skills. Resolve
+    // the same name/aliases here before consulting the disk-only cache.
+    if let Some(skill) = crate::skills::bundled_skill(trimmed.trim_start_matches('/'))
+        .filter(crate::skills::BundledSkill::is_enabled_now)
+    {
+        let invocation = skill.invoke_for_model(args.unwrap_or_default())?;
+        return Ok(SkillOutcome {
+            message: format!("Launching skill: {}", invocation.name),
+            invocation: SkillInvocation {
+                command_name: invocation.name,
+                prompt: invocation.prompt,
+                allowed_tools: invocation.allowed_tools,
+                model: None,
+                status: SkillStatus::Inline,
+                base_dir: invocation.skill_root.unwrap_or_default(),
+                agent_id: None,
+                result: None,
+            },
+        });
+    }
     let Some(skill) = sources.resolve(trimmed)? else {
         bail!("Unknown skill: {trimmed}");
     };
@@ -881,620 +907,709 @@ pub(crate) fn definition() -> super::ToolDefinition {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
 
-    fn write_skill(root: &Path, name: &str, document: &str) -> PathBuf {
-        let dir = root.join(name);
-        fs::create_dir_all(&dir).unwrap();
-        let manifest = dir.join("SKILL.md");
-        fs::write(&manifest, document).unwrap();
-        manifest
-    }
 
-    #[test]
-    fn parses_frontmatter_and_body() {
-        let dir = tempfile::tempdir().unwrap();
-        let manifest = write_skill(
-            dir.path(),
-            "commit",
-            "---\nname: commit\ndescription: Create a commit\nallowed-tools: Bash, Read\narguments: message\neffort: high\n---\n\nCommit the changes with $ARGUMENTS\n",
-        );
-        let document = fs::read_to_string(&manifest).unwrap();
-        let skill = parse_skill(&manifest, &document).unwrap();
-        assert_eq!(skill.name, "commit");
-        assert_eq!(skill.description, "Create a commit");
-        assert_eq!(skill.allowed_tools, vec!["Bash", "Read"]);
-        assert_eq!(skill.argument_names, vec!["message"]);
-        assert_eq!(skill.context, SkillContext::Inline);
-        assert!(skill.user_invocable);
-        assert_eq!(skill.content.trim(), "Commit the changes with $ARGUMENTS");
-    }
 
-    #[test]
-    fn inline_and_block_lists_parse() {
-        let entries = parse_frontmatter(
-            "allowed-tools: [Bash, Read]\narguments:\n  - one\n  - two\nmodel: sonnet\n",
-        );
-        assert_eq!(
-            entries
-                .iter()
-                .find(|(key, _)| key == "allowed-tools")
-                .unwrap()
-                .1,
-            json!(["Bash", "Read"])
-        );
-        assert_eq!(
-            entries
-                .iter()
-                .find(|(key, _)| key == "arguments")
-                .unwrap()
-                .1,
-            json!(["one", "two"])
-        );
-        assert_eq!(
-            entries.iter().find(|(key, _)| key == "model").unwrap().1,
-            json!("sonnet")
-        );
-    }
 
-    #[test]
-    fn substitution_matches_the_legacy_rules() {
-        assert_eq!(
-            substitute_arguments("a $ARGUMENTS b", Some("x y"), true, &[]),
-            "a x y b"
-        );
-        assert_eq!(
-            substitute_arguments("$0-$1", Some("one two"), true, &[]),
-            "one-two"
-        );
-        assert_eq!(
-            substitute_arguments("$ARGUMENTS[1]", Some("one two"), true, &[]),
-            "two"
-        );
-        // Named arguments map to positional arguments, matching the legacy
-        // `argumentNames[i] -> parsedArgs[i]` rule; `$ARGUMENTS` carries the
-        // whole string.
-        assert_eq!(
-            substitute_arguments(
-                "$message",
-                Some("hello world"),
-                true,
-                &["message".to_string()]
-            ),
-            "hello"
-        );
-        assert_eq!(
-            substitute_arguments(
-                "$message|$ARGUMENTS",
-                Some("hello world"),
-                true,
-                &["message".to_string()]
-            ),
-            "hello|hello world"
-        );
-        // No placeholder: args are appended.
-        assert_eq!(
-            substitute_arguments("body", Some("tail"), true, &[]),
-            "body\n\nARGUMENTS: tail"
-        );
-        // Empty args still clear placeholders, and do not append.
-        assert_eq!(
-            substitute_arguments("[$ARGUMENTS]", Some(""), true, &[]),
-            "[]"
-        );
-        assert_eq!(substitute_arguments("body", Some(""), true, &[]), "body");
-        // No args at all leaves the content untouched.
-        assert_eq!(
-            substitute_arguments("$ARGUMENTS", None, true, &[]),
-            "$ARGUMENTS"
-        );
-        // A placeholder followed by a word character (or `[`) is not a match.
-        assert_eq!(
-            substitute_arguments("$messageX", Some("a b"), true, &["message".to_string()]),
-            "$messageX\n\nARGUMENTS: a b"
-        );
-        assert_eq!(
-            substitute_arguments("$1a", Some("one"), true, &[]),
-            "$1a\n\nARGUMENTS: one"
-        );
-        // A malformed index is left to the plain `$ARGUMENTS` pass, exactly as
-        // the legacy `replaceAll('$ARGUMENTS', args)` would treat it.
-        assert_eq!(
-            substitute_arguments("$ARGUMENTS[x]", Some("one"), true, &[]),
-            "one[x]"
-        );
-        // An unset index expands to nothing.
-        assert_eq!(substitute_arguments("[$5]", Some("one"), true, &[]), "[]");
-    }
 
-    #[test]
-    fn argument_parsing_handles_quotes_and_falls_back() {
-        assert_eq!(parse_arguments("a b c"), vec!["a", "b", "c"]);
-        assert_eq!(
-            parse_arguments("a \"hello world\" c"),
-            vec!["a", "hello world", "c"]
-        );
-        assert_eq!(parse_arguments("a 'x y'"), vec!["a", "x y"]);
-        assert!(parse_arguments("   ").is_empty());
-    }
 
-    #[test]
-    fn discovery_expands_skills_and_reports_launch_message() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(
-            dir.path(),
-            "commit",
-            "---\ndescription: Create a commit\n---\nCommit $ARGUMENTS now\n",
-        );
-        write_skill(dir.path(), "empty", "---\ndescription: Nothing\n---\n");
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        let outcome =
-            execute(&mut sources, &json!({"skill": "commit", "args": "the fix"})).unwrap();
-        assert_eq!(outcome.message, "Launching skill: commit");
-        assert!(outcome.invocation.prompt.contains("Commit the fix now"));
-        assert!(
-            outcome
-                .invocation
-                .prompt
-                .starts_with("Base directory for this skill: ")
-        );
-        assert!(
-            outcome
-                .invocation
-                .prompt
-                .contains(&dir.path().join("commit").display().to_string())
-        );
-        assert_eq!(outcome.to_json()["status"], "inline");
-        assert_eq!(outcome.to_json()["commandName"], "commit");
 
-        // A leading slash and a plugin-qualified name both resolve.
-        assert!(sources.resolve("/commit").unwrap().is_some());
-        assert!(sources.resolve("plug:commit").unwrap().is_some());
-        let error = execute(&mut sources, &json!({"skill": "nope"})).unwrap_err();
-        assert!(error.to_string().contains("Unknown skill: nope"), "{error}");
-    }
 
-    #[test]
-    fn skill_dir_and_session_placeholders_are_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(
-            dir.path(),
-            "paths",
-            "---\ndescription: d\n---\nRun ${CLAUDE_SKILL_DIR}/run.sh for ${CLAUDE_SESSION_ID}\n",
-        );
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        let without = execute(&mut sources, &json!({"skill": "paths"})).unwrap();
-        assert!(without.invocation.prompt.contains("${CLAUDE_SESSION_ID}"));
-        sources.set_session_id(Some("session-1".into()));
-        let with = execute(&mut sources, &json!({"skill": "paths"})).unwrap();
-        assert!(with.invocation.prompt.contains("for session-1"));
-        assert!(!with.invocation.prompt.contains("${CLAUDE_SKILL_DIR}"));
-    }
 
-    #[test]
-    fn forked_skills_are_reported_as_unavailable() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(
-            dir.path(),
-            "forked",
-            "---\ndescription: d\ncontext: fork\n---\nbody\n",
-        );
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        let error = execute(&mut sources, &json!({"skill": "forked"})).unwrap_err();
-        assert!(
-            error.to_string().contains("requires forked execution"),
-            "{error}"
-        );
-    }
 
-    #[derive(Default)]
-    struct RecordingForkRunner {
-        seen: std::cell::RefCell<Vec<(crate::agents::SubagentRequest, Vec<String>)>>,
-        reply: std::cell::RefCell<Option<String>>,
-    }
 
-    impl RecordingForkRunner {
-        fn replying(text: Option<&str>) -> Self {
-            Self {
-                reply: std::cell::RefCell::new(text.map(str::to_owned)),
-                ..Self::default()
-            }
-        }
 
-        fn requests(&self) -> Vec<(crate::agents::SubagentRequest, Vec<String>)> {
-            self.seen.borrow().clone()
-        }
-    }
 
-    impl crate::agents::SubagentRunner for RecordingForkRunner {
-        fn run(
-            &self,
-            _request: &crate::agents::SubagentRequest,
-        ) -> Result<crate::agents::SubagentOutcome> {
-            panic!("a forked skill must dispatch through run_with_grants");
-        }
 
-        fn run_with_grants(
-            &self,
-            request: &crate::agents::SubagentRequest,
-            granted_tools: &[String],
-        ) -> Result<crate::agents::SubagentOutcome> {
-            self.seen
-                .borrow_mut()
-                .push((request.clone(), granted_tools.to_vec()));
-            Ok(crate::agents::SubagentOutcome {
-                last_assistant_message: self.reply.borrow().clone(),
-                ..Default::default()
-            })
-        }
-    }
 
-    fn fork_context<'a>(
-        runner: &'a dyn crate::agents::SubagentRunner,
-        definitions: &'a [AgentDefinition],
-        available_tools: &'a [String],
-    ) -> SkillForkContext<'a> {
-        SkillForkContext {
-            runner: Some(runner),
-            definitions: Some(definitions),
-            available_tools,
-            cwd: PathBuf::from("C:/work"),
-            parent_session_id: "session-fork".into(),
-            parent_transcript_path: "parent.jsonl".into(),
-            permission_mode: Some("acceptEdits".into()),
-            parent_model: None,
-            hooks: None,
-        }
-    }
 
-    #[test]
-    fn forked_skill_dispatches_the_legacy_prompt_and_settings_to_the_runner() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(
-            dir.path(),
-            "forked",
-            "---\ndescription: d\ncontext: fork\nagent: missing\nallowed-tools: [Bash, Read]\nmodel: haiku\n---\nDo $ARGUMENTS\n",
-        );
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        let runner = RecordingForkRunner::replying(Some("the child report"));
-        // A definition-level `background` must not promote the run: legacy's
-        // forked skill calls `runAgent` with `isAsync: false`.
-        let mut definitions = crate::agents::built_in_agents();
-        definitions
-            .iter_mut()
-            .find(|agent| agent.agent_type == "general-purpose")
-            .unwrap()
-            .background = true;
-        let available = vec!["Read".to_owned(), "Write".to_owned(), "Bash".to_owned()];
-        let context = fork_context(&runner, &definitions, &available);
 
-        let outcome = execute_with_fork(
-            &mut sources,
-            &json!({"skill": "forked", "args": "the thing"}),
-            &context,
-        )
-        .unwrap();
 
-        let seen = runner.requests();
-        assert_eq!(seen.len(), 1, "exactly one child run");
-        let (request, grants) = &seen[0];
-        // `getPromptForCommand` -> base-directory header + argument
-        // substitution, the exact text `runAgent` receives as its user message.
-        assert_eq!(
-            request.prompt,
-            format!(
-                "Base directory for this skill: {}\n\nDo the thing\n",
-                dir.path().join("forked").display()
-            )
-        );
-        // `command.agent` names nothing here, so legacy's first fallback wins.
-        assert_eq!(request.agent_type, "general-purpose");
-        // `getAgentModel` prioritises the skill's model over the definition's.
-        assert_eq!(request.model.as_deref(), Some("haiku"));
-        assert_eq!(request.tools, available, "a wildcard agent gets the pool");
-        assert!(!request.is_async && !request.background);
-        assert_eq!(grants, &vec!["Bash".to_owned(), "Read".to_owned()]);
-        assert_eq!(request.cwd, PathBuf::from("C:/work"));
-        assert_eq!(request.permission_mode.as_deref(), Some("acceptEdits"));
-        assert_eq!(
-            request.parent_advertised_tools.as_deref(),
-            Some(available.as_slice())
-        );
 
-        assert_eq!(outcome.invocation.status, SkillStatus::Forked);
-        assert_eq!(
-            outcome.invocation.agent_id.as_deref(),
-            Some(request.agent_id.as_str())
-        );
-        assert_eq!(
-            outcome.invocation.result.as_deref(),
-            Some("the child report")
-        );
-        assert_eq!(
-            outcome.message,
-            "Skill \"forked\" completed (forked execution).\n\nResult:\nthe child report"
-        );
-        assert_eq!(
-            outcome.invocation.prompt, request.prompt,
-            "the invocation carries the prompt the child ran"
-        );
 
-        // `forkedOutputSchema` has exactly these five members.
-        let value = outcome.to_json();
-        let mut keys: Vec<&str> = value
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            ["agentId", "commandName", "result", "status", "success"]
-        );
-        assert_eq!(value["success"], true);
-        assert_eq!(value["commandName"], "forked");
-        assert_eq!(value["status"], "forked");
-        assert_eq!(value["agentId"], request.agent_id);
-        assert_eq!(value["result"], "the child report");
-    }
 
-    #[test]
-    fn forked_skill_defers_model_selection_until_the_provider_is_known() {
-        let _guard = crate::env_guard::EnvGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(
-            dir.path(),
-            "forked",
-            "---\ndescription: d\ncontext: fork\nmodel: haiku\n---\nbody\n",
-        );
-        let definitions = crate::agents::built_in_agents();
-        let available = vec!["Read".to_owned()];
 
-        let runner = RecordingForkRunner::replying(Some("ok"));
-        let mut context = fork_context(&runner, &definitions, &available);
-        context.parent_model = Some("eu.anthropic.claude-opus-4-6-v1".to_owned());
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        execute_with_fork(&mut sources, &json!({"skill": "forked"}), &context).unwrap();
-        assert_eq!(runner.requests()[0].0.model.as_deref(), Some("haiku"));
 
-        let runner = RecordingForkRunner::replying(Some("ok"));
-        let context = fork_context(&runner, &definitions, &available);
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        execute_with_fork(&mut sources, &json!({"skill": "forked"}), &context).unwrap();
-        assert_eq!(runner.requests()[0].0.model.as_deref(), Some("haiku"));
-    }
 
-    #[test]
-    fn forked_skill_agent_resolution_matches_the_legacy_fallbacks() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(
-            dir.path(),
-            "forked",
-            "---\ndescription: d\ncontext: fork\nagent: missing\n---\nbody\n",
-        );
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        let available: Vec<String> = Vec::new();
-        let runner = RecordingForkRunner::replying(Some("ok"));
 
-        // No `general-purpose` in the roster: `agents[0]` wins. `active_agents`
-        // sorts by type, so the Plan-only roster resolves to Plan.
-        let plan_only: Vec<AgentDefinition> = crate::agents::built_in_agents()
-            .into_iter()
-            .filter(|agent| agent.agent_type == "Plan")
-            .collect();
-        execute_with_fork(
-            &mut sources,
-            &json!({"skill": "forked"}),
-            &fork_context(&runner, &plan_only, &available),
-        )
-        .unwrap();
-        assert_eq!(runner.requests()[0].0.agent_type, "Plan");
 
-        // An empty roster is legacy's explicit throw.
-        let error = execute_with_fork(
-            &mut sources,
-            &json!({"skill": "forked"}),
-            &fork_context(&runner, &[], &available),
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), "No agent available for forked execution");
-    }
 
-    #[test]
-    fn forked_skill_result_falls_back_to_the_legacy_default_text() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(
-            dir.path(),
-            "forked",
-            "---\ndescription: d\ncontext: fork\n---\nbody\n",
-        );
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        let runner = RecordingForkRunner::replying(None);
-        let available = Vec::new();
-        let outcome = execute_with_fork(
-            &mut sources,
-            &json!({"skill": "forked"}),
-            &fork_context(&runner, &crate::agents::built_in_agents(), &available),
-        )
-        .unwrap();
-        assert_eq!(
-            outcome.invocation.result.as_deref(),
-            Some("Skill execution completed")
-        );
-        assert_eq!(
-            outcome.message,
-            "Skill \"forked\" completed (forked execution).\n\nResult:\nSkill execution completed"
-        );
-    }
 
-    #[test]
-    fn inline_skills_do_not_dispatch_a_forked_run() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(dir.path(), "inline", "---\ndescription: d\n---\nbody\n");
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        let runner = RecordingForkRunner::replying(Some("must not run"));
-        let available = vec!["Read".to_owned()];
-        let outcome = execute_with_fork(
-            &mut sources,
-            &json!({"skill": "inline"}),
-            &fork_context(&runner, &crate::agents::built_in_agents(), &available),
-        )
-        .unwrap();
-        assert!(runner.requests().is_empty());
-        assert_eq!(outcome.invocation.status, SkillStatus::Inline);
-        assert_eq!(outcome.message, "Launching skill: inline");
-        assert_eq!(outcome.to_json()["status"], "inline");
-    }
 
-    #[test]
-    fn validate_input_gates_match_legacy() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(
-            dir.path(),
-            "useronly",
-            "---\ndescription: d\ndisable-model-invocation: true\n---\nbody\n",
-        );
-        write_skill(dir.path(), "ok", "---\ndescription: d\n---\nbody\n");
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        // Blank name: legacy errorCode 1.
-        let blank = execute(&mut sources, &json!({"skill": "  "})).unwrap_err();
-        assert!(
-            blank.to_string().contains("Invalid skill format"),
-            "{blank}"
-        );
-        // Unknown name: legacy errorCode 2.
-        let unknown = execute(&mut sources, &json!({"skill": "nope"})).unwrap_err();
-        assert!(
-            unknown.to_string().contains("Unknown skill: nope"),
-            "{unknown}"
-        );
-        // disable-model-invocation: legacy errorCode 4.
-        let blocked = execute(&mut sources, &json!({"skill": "useronly"})).unwrap_err();
-        assert!(
-            blocked
-                .to_string()
-                .contains("cannot be used with Skill tool due to disable-model-invocation"),
-            "{blocked}"
-        );
-        // A normal skill still launches.
-        assert!(execute(&mut sources, &json!({"skill": "ok"})).is_ok());
-    }
 
-    #[test]
-    fn discovery_keeps_frontmatterless_skills_and_skips_missing_manifests() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(dir.path(), "good", "---\ndescription: ok\n---\nbody\n");
-        let bad = dir.path().join("bad");
-        fs::create_dir_all(&bad).unwrap();
-        fs::write(bad.join("SKILL.md"), "no frontmatter at all").unwrap();
-        // A directory without a SKILL.md is not a skill.
-        fs::create_dir_all(dir.path().join("not-a-skill")).unwrap();
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        let skills = sources.list().unwrap();
-        let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
-        assert!(names.contains(&"good"));
-        assert!(names.contains(&"bad"));
-        assert!(!names.contains(&"not-a-skill"));
-    }
 
-    /// The cache is legacy's `clearSkillCaches()` and the detector is its
-    /// watcher. A skill created after the list was read must be visible on the
-    /// next allowed poll, and a removed one must disappear — without restarting
-    /// the process. The clock is explicit so the throttle is proven, not slept.
-    #[test]
-    fn a_disk_change_invalidates_the_discovered_skill_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(dir.path(), "alpha", "---\ndescription: a\n---\nA\n");
-        let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
-        let start = Instant::now();
-        let names = |sources: &mut SkillSources, now: Instant| -> Vec<String> {
-            sources
-                .discover_at(now)
-                .unwrap()
-                .iter()
-                .map(|skill| skill.name.clone())
-                .collect()
-        };
 
-        assert_eq!(names(&mut sources, start), ["alpha"]);
 
-        write_skill(dir.path(), "beta", "---\ndescription: b\n---\nB\n");
-        // Inside the 2s polling interval the memoized list is still served.
-        assert_eq!(
-            names(&mut sources, start + Duration::from_millis(1_999)),
-            ["alpha"],
-            "the detector must not stat on every call"
-        );
-        // At the interval the tree is compared and the add is seen, but the
-        // 300 ms reload debounce has not elapsed; the batch is not settled yet.
-        let poll = start + crate::skills::SKILL_POLLING_INTERVAL;
-        assert_eq!(names(&mut sources, poll), ["alpha"]);
-        // At the debounce boundary the batch is taken and the cache is dropped
-        // before the list is rebuilt.
-        assert_eq!(
-            names(&mut sources, poll + crate::skills::RELOAD_DEBOUNCE),
-            ["alpha", "beta"]
-        );
 
-        fs::remove_dir_all(dir.path().join("alpha")).unwrap();
-        let next = poll + crate::skills::SKILL_POLLING_INTERVAL;
-        // The removal is observed at this poll; the batch still needs its
-        // 300 ms to settle, so the cached list is served once more.
-        assert_eq!(names(&mut sources, next), ["alpha", "beta"]);
-        assert_eq!(
-            names(&mut sources, next + crate::skills::RELOAD_DEBOUNCE),
-            ["beta"]
-        );
-    }
 
-    #[test]
-    fn definition_matches_the_legacy_schema_shape() {
-        let definition = definition();
-        assert_eq!(definition.name, "Skill");
-        assert_eq!(definition.input_schema["required"][0], "skill");
-        assert_eq!(definition.input_schema["additionalProperties"], false);
-        assert_eq!(
-            definition.input_schema["properties"]["args"]["type"],
-            "string"
-        );
-    }
 
-    /// The tool must not keep its own copy of the root list. Before this was
-    /// unified, `default_for` hardcoded `.codeness|.claude|.doge/skills` plus two
-    /// home roots while `/` saw only two — so a skill the model could name was
-    /// invisible to `slash.rs`, and the two lists drifted independently.
-    #[test]
-    fn default_roots_come_from_the_shared_resolver() {
-        let dir = tempfile::tempdir().unwrap();
-        let sources = SkillSources::default_for(dir.path());
-        assert_eq!(
-            sources.dirs(),
-            crate::skills::skill_roots(dir.path()).as_slice(),
-            "`default_for` must derive from `skills::skill_roots`, not a second list"
-        );
-        // Both project generations are present, `.codeness` first, and nothing
-        // else is read out of the project tree — which also proves the
-        // project-level `.doge` generation stayed out. Legacy reads project
-        // skills only from `<ancestor>/.claude/skills`
-        // (`markdownConfigLoader.ts:253`, called at `loadSkillsDir.ts:642`);
-        // `getSkillsPath('projectSettings')`'s literal `.doge/skills`
-        // (`loadSkillsDir.ts:88`) feeds just the `/skills` menu label and the
-        // file watcher, never a loader.
-        let project_roots: Vec<&std::path::PathBuf> = sources
-            .dirs()
-            .iter()
-            .filter(|root| root.starts_with(dir.path()))
-            .collect();
-        assert_eq!(
-            project_roots,
-            vec![
-                &dir.path().join(".codeness").join("skills"),
-                &dir.path().join(".claude").join("skills"),
-            ]
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

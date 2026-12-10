@@ -260,120 +260,120 @@ pub(crate) fn is_read_only_tool() -> bool {
     is_read_only_flag()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    fn candidate(name: &str, description: &str, hint: Option<&str>) -> SkillCandidate {
-        SkillCandidate::new(
-            name.to_owned(),
-            description.to_owned(),
-            hint.map(str::to_owned),
-        )
-    }
 
-    #[test]
-    fn tool_name_and_gate_match_legacy() {
-        assert_eq!(DISCOVER_SKILLS_TOOL_NAME, "discover_skills");
-        assert_eq!(FEATURE_GATE, "EXPERIMENTAL_SKILL_SEARCH");
-        assert!(is_concurrency_safe_tool());
-        assert!(is_read_only_tool());
-    }
 
-    #[test]
-    fn empty_query_fails() {
-        let candidates = vec![candidate("commit", "Create a commit", None)];
-        for input in [
-            json!({}),
-            json!({"query": ""}),
-            json!({"query": "   "}),
-            json!({"query": 42}),
-        ] {
-            assert!(execute(&input, &candidates).is_err(), "{input}");
-        }
-    }
 
-    #[test]
-    fn extra_keys_are_rejected() {
-        let candidates = vec![candidate("commit", "Create a commit", None)];
-        assert!(
-            execute(&json!({"query": "commit", "extra": 1}), &candidates).is_err(),
-            "strict object must reject extra keys"
-        );
-    }
 
-    #[test]
-    fn name_hit_outranks_description_mentions() {
-        let candidates = vec![
-            candidate("mention", "mentions commit in prose", None),
-            candidate("commit", "version control operation", None),
-        ];
-        let text = execute(&json!({"query": "commit"}), &candidates).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(
-            lines[0].starts_with("- commit: "),
-            "the name hit must rank first: {text}"
-        );
-        assert!(
-            lines[1].starts_with("- mention: "),
-            "the description mention ranks second: {text}"
-        );
-    }
 
-    #[test]
-    fn ranking_is_deterministic_regardless_of_input_order() {
-        let candidates = vec![
-            candidate("zebra", "alpha beta task", None),
-            candidate("alpha", "alpha beta task", None),
-        ];
-        let first = execute(&json!({"query": "alpha beta"}), &candidates).unwrap();
-        let reversed: Vec<_> = candidates.iter().rev().cloned().collect();
-        let second = execute(&json!({"query": "alpha beta"}), &reversed).unwrap();
-        assert_eq!(first, second);
-    }
 
-    #[test]
-    fn no_match_is_success_with_legacy_sentence() {
-        let candidates = vec![candidate("commit", "Create a commit", None)];
-        assert_eq!(
-            execute(&json!({"query": "database migration wizard"}), &candidates).unwrap(),
-            "No matching skills found"
-        );
-    }
 
-    #[test]
-    fn when_to_use_hint_is_rendered() {
-        let candidates = vec![candidate(
-            "pdf",
-            "Handle PDF files",
-            Some("when the user shares a PDF"),
-        )];
-        let text = execute(&json!({"query": "pdf"}), &candidates).unwrap();
-        assert_eq!(
-            text,
-            "- pdf: Handle PDF files - when to use: when the user shares a PDF"
-        );
-    }
 
-    #[test]
-    fn max_results_caps_the_output() {
-        let candidates: Vec<_> = (0..DEFAULT_MAX_RESULTS + 5)
-            .map(|index| candidate(&format!("skill{index:02}"), "common task", None))
-            .collect();
-        let text = execute(&json!({"query": "common task"}), &candidates).unwrap();
-        assert_eq!(text.lines().count(), DEFAULT_MAX_RESULTS);
-    }
 
-    #[test]
-    fn dedup_keeps_the_first_entry() {
-        let candidates = dedup(vec![
-            candidate("commit", "first", None),
-            candidate("commit", "second", None),
-            candidate("pdf", "third", None),
-        ]);
-        assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0].description, "first");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

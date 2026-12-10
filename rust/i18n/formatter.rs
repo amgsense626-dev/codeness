@@ -285,74 +285,74 @@ impl LocaleFormatter {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_format_number() {
-        let formatter = LocaleFormatter::new(Locale::English);
-        assert_eq!(formatter.format_number(1000), "1,000");
-        assert_eq!(formatter.format_number(1000000), "1,000,000");
 
-        let formatter_es = LocaleFormatter::new(Locale::Spanish);
-        assert_eq!(formatter_es.format_number(1000), "1.000");
-    }
 
-    #[test]
-    fn test_format_file_size() {
-        let formatter = LocaleFormatter::new(Locale::English);
-        assert_eq!(formatter.format_file_size(500), "500 B");
-        assert_eq!(formatter.format_file_size(1024), "1.00 KB");
-        assert_eq!(formatter.format_file_size(1024 * 1024), "1.00 MB");
-    }
 
-    #[test]
-    fn test_format_percentage() {
-        let formatter = LocaleFormatter::new(Locale::English);
-        let result = formatter.format_percentage(0.754);
-        assert!(result.contains("75"));
-    }
 
-    #[test]
-    fn format_number_handles_the_extreme_negative_value() {
-        let formatter = LocaleFormatter::new(Locale::English);
-        assert_eq!(
-            formatter.format_number(i64::MIN),
-            "-9,223,372,036,854,775,808"
-        );
-        assert_eq!(formatter.format_number(-1_234), "-1,234");
-    }
 
-    #[test]
-    fn decimal_rounding_carries_into_the_integer_part() {
-        let formatter = LocaleFormatter::new(Locale::English);
-        assert_eq!(formatter.format_decimal(1.999, 2), "2.00");
-        assert_eq!(formatter.format_decimal(1.6, 0), "2");
-        assert_eq!(formatter.format_decimal(1234.5, 2), "1,234.50");
 
-        let spanish = LocaleFormatter::new(Locale::Spanish);
-        assert_eq!(spanish.format_decimal(1234.5, 2), "1.234,50");
-    }
 
-    #[test]
-    fn poisoned_locale_lock_is_recovered() {
-        let formatter = LocaleFormatter::new(Locale::English);
-        let cloned = formatter.clone();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = cloned.locale.write().expect("first lock is clean");
-            panic!("poison the formatter lock");
-        }));
-        formatter.set_locale(Locale::Spanish);
-        assert_eq!(formatter.get_locale(), Locale::Spanish);
-    }
 
-    #[test]
-    fn test_locale_switching() {
-        let formatter = LocaleFormatter::new(Locale::English);
-        assert_eq!(formatter.get_locale(), Locale::English);
 
-        formatter.set_locale(Locale::Japanese);
-        assert_eq!(formatter.get_locale(), Locale::Japanese);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

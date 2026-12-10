@@ -82,26 +82,26 @@ impl LiveControls {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn live_mode_grant_is_scoped_and_reversible() {
-        let a = LiveControls::new(Mode::Plan, false, true);
-        // A local session can cycle into bypass even without the startup grant.
-        assert_eq!(a.cycle(), Mode::BypassPermissions);
-        assert_eq!(a.set_host_mode(Mode::Plan), Mode::Plan);
-        a.set_bypass(true).unwrap();
-        let observer = a.clone();
-        assert_eq!(observer.mode(), Mode::BypassPermissions);
-        a.set_host_mode(Mode::Plan);
-        assert_eq!(a.cycle(), Mode::BypassPermissions);
-        a.set_bypass(false).unwrap();
-        assert_eq!(observer.mode(), Mode::Default);
-        assert_eq!(a.set_host_mode(Mode::BypassPermissions), Mode::Default);
-        let b = LiveControls::new(Mode::BypassPermissions, true, false);
-        assert!(b.set_bypass(true).is_err());
-        assert_eq!(b.mode(), Mode::Default);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

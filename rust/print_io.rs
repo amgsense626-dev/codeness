@@ -1059,1170 +1059,1170 @@ impl<T: IoTransport> PrintIo<T> {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::{Cell as StdCell, RefCell};
-    use std::io::Cursor;
-    use std::rc::Rc;
-
-    use clap::Parser;
-    use serde_json::json;
-
-    use crate::Options;
-    use crate::structured_io::{
-        RemoteTransportFactory, StructuredIoError, TransportKind, TransportSelection,
-    };
-
-    fn print_options() -> PrintIoOptions<'static> {
-        PrintIoOptions {
-            print: true,
-            ..PrintIoOptions::default()
-        }
-    }
-
-    fn assert_refused(decision: PrintIoDecision, expected: PrintIoRefusal) {
-        match decision {
-            PrintIoDecision::Refused(refusal) => {
-                assert_eq!(refusal, expected);
-                assert_eq!(refusal.stderr_bytes(), expected.stderr.as_bytes());
-                assert_eq!(refusal.exit_code, 1);
-            }
-            PrintIoDecision::Ready(plan) => panic!("expected a refusal, got {plan:?}"),
-        }
-    }
-
-    fn assert_plan(decision: PrintIoDecision, expected: PrintIoPlan) {
-        match decision {
-            PrintIoDecision::Ready(plan) => assert_eq!(plan, expected),
-            PrintIoDecision::Refused(refusal) => {
-                panic!("expected {expected:?}, refused with {:?}", refusal.stderr)
-            }
-        }
-    }
-
-    // -- Refusals -----------------------------------------------------------
-
-    #[test]
-    fn missing_input_is_the_exact_legacy_stderr() {
-        // `src/cli/print.ts:780-784`.
-        assert_eq!(
-            PrintIoRefusal::MISSING_INPUT.stderr,
-            "Error: Input must be provided either through stdin or as a prompt argument when using --print\n"
-        );
-        assert_eq!(PrintIoRefusal::MISSING_INPUT.exit_code, 1);
-        assert_refused(
-            PrintIoPlan::decide(&print_options()),
-            PrintIoRefusal::MISSING_INPUT,
-        );
-    }
-
-    #[test]
-    fn stream_json_without_verbose_is_the_exact_legacy_stderr() {
-        // `src/cli/print.ts:788-791`.
-        assert_eq!(
-            PrintIoRefusal::STREAM_JSON_REQUIRES_VERBOSE.stderr,
-            "Error: When using --print, --output-format=stream-json requires --verbose\n"
-        );
-        let mut options = print_options();
-        options.prompt = Some("hi");
-        options.output_format = Some(OutputFormat::StreamJson);
-        options.verbose = Some(false);
-        assert_refused(
-            PrintIoPlan::decide(&options),
-            PrintIoRefusal::STREAM_JSON_REQUIRES_VERBOSE,
-        );
-    }
-
-    #[test]
-    fn stream_json_with_verbose_unset_refuses() {
-        let mut options = print_options();
-        options.prompt = Some("hi");
-        options.output_format = Some(OutputFormat::StreamJson);
-        assert_refused(
-            PrintIoPlan::decide(&options),
-            PrintIoRefusal::STREAM_JSON_REQUIRES_VERBOSE,
-        );
-    }
-
-    #[test]
-    fn sdk_url_format_refusal_is_the_exact_main_tsx_stderr() {
-        // `src/main.tsx:1837-1841`.
-        assert_eq!(
-            PrintIoRefusal::SDK_URL_REQUIRES_STREAM_JSON.stderr,
-            "Error: --sdk-url requires both --input-format=stream-json and --output-format=stream-json.\n"
-        );
-        let mut options = print_options();
-        options.sdk_url = Some("wss://example.test/session");
-        options.input_format = Some(InputFormat::Text);
-        assert_refused(
-            PrintIoPlan::decide(&options),
-            PrintIoRefusal::SDK_URL_REQUIRES_STREAM_JSON,
-        );
-    }
-
-    #[test]
-    fn sdk_url_with_explicit_json_output_refuses() {
-        let mut options = print_options();
-        options.sdk_url = Some("wss://example.test/session");
-        options.output_format = Some(OutputFormat::Json);
-        assert_refused(
-            PrintIoPlan::decide(&options),
-            PrintIoRefusal::SDK_URL_REQUIRES_STREAM_JSON,
-        );
-    }
-
-    #[test]
-    fn sdk_url_format_refusal_precedes_the_input_requirement() {
-        // main.tsx's option checks run before runHeadless's gates.
-        let mut options = print_options();
-        options.sdk_url = Some("wss://example.test/session");
-        options.input_format = Some(InputFormat::Text);
-        // No prompt at all: the missing-input rule would also fire, but the
-        // format rule wins in legacy's order.
-        assert_refused(
-            PrintIoPlan::decide(&options),
-            PrintIoRefusal::SDK_URL_REQUIRES_STREAM_JSON,
-        );
-    }
-
-    #[test]
-    fn missing_prompt_with_invalid_resume_refuses() {
-        let mut options = print_options();
-        options.resume = ResumeValue::Id("not-a-uuid");
-        assert_refused(PrintIoPlan::decide(&options), PrintIoRefusal::MISSING_INPUT);
-    }
-
-    #[test]
-    fn resume_flag_without_value_does_not_satisfy_the_gate() {
-        // `typeof options.resume === 'string'` is false for `true`.
-        let mut options = print_options();
-        options.resume = ResumeValue::FlagOnly;
-        assert_refused(PrintIoPlan::decide(&options), PrintIoRefusal::MISSING_INPUT);
-    }
-
-    #[test]
-    fn uppercase_resume_uuid_is_valid() {
-        let mut options = print_options();
-        options.resume = ResumeValue::Id("01234567-89AB-CDEF-0123-456789ABCDEF");
-        assert_plan(PrintIoPlan::decide(&options), PrintIoPlan::Structured);
-    }
-
-    #[test]
-    fn resume_jsonl_path_is_valid_but_suffix_is_case_sensitive() {
-        let mut options = print_options();
-        options.resume = ResumeValue::Id("/tmp/session.jsonl");
-        assert_plan(PrintIoPlan::decide(&options), PrintIoPlan::Structured);
-
-        options.resume = ResumeValue::Id("/tmp/session.JSONL");
-        assert_refused(PrintIoPlan::decide(&options), PrintIoRefusal::MISSING_INPUT);
-    }
-
-    // -- Input presence / plan matrix ---------------------------------------
-
-    #[test]
-    fn non_print_mode_is_plain_and_skips_the_print_gates() {
-        let mut options = PrintIoOptions::default();
-        options.output_format = Some(OutputFormat::StreamJson);
-        options.verbose = Some(false);
-        assert_plan(PrintIoPlan::decide(&options), PrintIoPlan::Plain);
-    }
-
-    #[test]
-    fn prompt_selects_structured() {
-        let mut options = print_options();
-        options.prompt = Some("hello");
-        assert_plan(PrintIoPlan::decide(&options), PrintIoPlan::Structured);
-    }
-
-    #[test]
-    fn whitespace_prompt_is_truthy_like_javascript() {
-        let mut options = print_options();
-        options.prompt = Some(" ");
-        assert_plan(PrintIoPlan::decide(&options), PrintIoPlan::Structured);
-    }
-
-    #[test]
-    fn empty_prompt_string_is_falsy() {
-        let mut options = print_options();
-        options.prompt = Some("");
-        assert_refused(PrintIoPlan::decide(&options), PrintIoRefusal::MISSING_INPUT);
-    }
-
-    #[test]
-    fn piped_stdin_data_satisfies_the_input_requirement_without_a_prompt() {
-        let mut options = print_options();
-        options.stdin = StdinInput::PipeData;
-        assert_plan(PrintIoPlan::decide(&options), PrintIoPlan::Structured);
-    }
-
-    #[test]
-    fn empty_text_pipe_does_not_satisfy_the_input_requirement() {
-        let mut options = print_options();
-        options.stdin = StdinInput::PipeEmpty;
-        assert_refused(PrintIoPlan::decide(&options), PrintIoRefusal::MISSING_INPUT);
-    }
-
-    #[test]
-    fn stream_json_input_is_an_always_truthy_stdin_stream() {
-        // `src/main.tsx:867-869`: even an empty pipe returns process.stdin.
-        let mut options = print_options();
-        options.stdin = StdinInput::PipeEmpty;
-        options.input_format = Some(InputFormat::StreamJson);
-        options.output_format = Some(OutputFormat::StreamJson);
-        options.verbose = Some(true);
-        assert_plan(PrintIoPlan::decide(&options), PrintIoPlan::Structured);
-    }
-
-    #[test]
-    fn stream_json_input_on_a_tty_still_needs_a_prompt() {
-        // A TTY short-circuits getInputPrompt (`src/main.tsx:886`), so the
-        // stdin stream does not exist there.
-        let mut options = print_options();
-        options.stdin = StdinInput::Tty;
-        options.input_format = Some(InputFormat::StreamJson);
-        options.output_format = Some(OutputFormat::StreamJson);
-        options.verbose = Some(true);
-        assert_refused(PrintIoPlan::decide(&options), PrintIoRefusal::MISSING_INPUT);
-    }
-
-    #[test]
-    fn sdk_url_skips_the_input_requirement_and_selects_remote() {
-        let mut options = print_options();
-        options.sdk_url = Some("wss://example.test/session");
-        assert_plan(
-            PrintIoPlan::decide(&options),
-            PrintIoPlan::Remote {
-                url: "wss://example.test/session".to_string(),
-            },
-        );
-    }
-
-    #[test]
-    fn sdk_url_promotion_supplies_verbose_so_the_verbose_gate_never_fires() {
-        // `src/main.tsx:1243-1252`: formats default to stream-json and verbose
-        // defaults to true. This is the revisit condition
-        // `rust/validation.rs:187-199` records for this rule.
-        let mut options = print_options();
-        options.sdk_url = Some("wss://example.test/session");
-        options.verbose = None;
-        let decision = PrintIoPlan::decide(&options);
-        assert_eq!(
-            decision.plan(),
-            Some(&PrintIoPlan::Remote {
-                url: "wss://example.test/session".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn sdk_url_also_turns_on_print_mode() {
-        // `src/main.tsx:1255-1257`: `if (!options.print) print = true`.
-        let mut options = PrintIoOptions::default();
-        options.sdk_url = Some("wss://example.test/session");
-        assert_plan(
-            PrintIoPlan::decide(&options),
-            PrintIoPlan::Remote {
-                url: "wss://example.test/session".to_string(),
-            },
-        );
-    }
-
-    #[test]
-    fn explicit_verbose_false_with_sdk_url_still_refuses() {
-        // Config (or `--no-verbose`) can make verbose false before the
-        // promotion, and main.tsx only defaults it when the *flag* is unset.
-        let mut options = print_options();
-        options.sdk_url = Some("wss://example.test/session");
-        options.verbose = Some(false);
-        assert_refused(
-            PrintIoPlan::decide(&options),
-            PrintIoRefusal::STREAM_JSON_REQUIRES_VERBOSE,
-        );
-    }
-
-    #[test]
-    fn empty_sdk_url_is_falsy_and_does_not_select_remote() {
-        // `Boolean(options.sdkUrl)` (`src/cli/print.ts:774`).
-        let mut options = print_options();
-        options.sdk_url = Some("");
-        assert_refused(PrintIoPlan::decide(&options), PrintIoRefusal::MISSING_INPUT);
-
-        options.prompt = Some("hello");
-        assert_plan(PrintIoPlan::decide(&options), PrintIoPlan::Structured);
-    }
-
-    #[test]
-    fn sdk_url_with_explicit_stream_json_formats_is_remote() {
-        let mut options = print_options();
-        options.sdk_url = Some("https://example.test/session");
-        options.input_format = Some(InputFormat::StreamJson);
-        options.output_format = Some(OutputFormat::StreamJson);
-        options.verbose = Some(true);
-        assert_plan(
-            PrintIoPlan::decide(&options),
-            PrintIoPlan::Remote {
-                url: "https://example.test/session".to_string(),
-            },
-        );
-    }
-
-    #[test]
-    fn decision_helpers_expose_plan_and_refusal() {
-        let ready = PrintIoPlan::decide(&{
-            let mut options = print_options();
-            options.prompt = Some("hi");
-            options
-        });
-        assert!(ready.plan().is_some());
-        assert!(ready.refusal().is_none());
-        assert!(ready.into_result().is_ok());
-
-        let refused = PrintIoDecision::Refused(PrintIoRefusal::MISSING_INPUT);
-        assert!(refused.plan().is_none());
-        assert_eq!(refused.refusal(), Some(&PrintIoRefusal::MISSING_INPUT));
-        assert_eq!(refused.into_result(), Err(PrintIoRefusal::MISSING_INPUT));
-    }
-
-    // -- Permission prompt tool override ------------------------------------
-
-    #[test]
-    fn permission_prompt_tool_defaults_to_the_flag_without_sdk_url() {
-        assert_eq!(
-            effective_permission_prompt_tool_name(None, Some("my_tool")),
-            Some("my_tool")
-        );
-        assert_eq!(effective_permission_prompt_tool_name(None, None), None);
-    }
-
-    #[test]
-    fn permission_prompt_tool_is_stdio_with_sdk_url() {
-        assert_eq!(
-            effective_permission_prompt_tool_name(Some("wss://example.test"), Some("my_tool")),
-            Some("stdio")
-        );
-        assert_eq!(
-            effective_permission_prompt_tool_name(Some("wss://example.test"), None),
-            Some("stdio")
-        );
-    }
-
-    #[test]
-    fn empty_sdk_url_is_falsy_for_the_permission_prompt_override() {
-        assert_eq!(
-            effective_permission_prompt_tool_name(Some(""), Some("my_tool")),
-            Some("my_tool")
-        );
-    }
-
-    // -- StdioIoTransport ---------------------------------------------------
-
-    fn read_all<R: BufRead, W: Write>(
-        transport: &mut StdioIoTransport<R, W>,
-    ) -> Vec<Option<String>> {
-        let mut frames = Vec::new();
-        loop {
-            let frame = transport.read_line().expect("read succeeds");
-            let done = frame.is_none();
-            frames.push(frame);
-            if done {
-                break;
-            }
-        }
-        frames
-    }
-
-    #[test]
-    fn reads_one_frame_per_line() {
-        let mut transport = StdioIoTransport::new(&b"{\"a\":1}\n{\"b\":2}\n"[..], Vec::<u8>::new());
-        assert_eq!(
-            read_all(&mut transport),
-            vec![
-                Some("{\"a\":1}\n".to_string()),
-                Some("{\"b\":2}\n".to_string()),
-                None
-            ]
-        );
-    }
-
-    #[test]
-    fn normalizes_crlf_delimiters() {
-        let mut transport =
-            StdioIoTransport::new(&b"{\"a\":1}\r\n{\"b\":2}\r\n"[..], Vec::<u8>::new());
-        assert_eq!(
-            read_all(&mut transport),
-            vec![
-                Some("{\"a\":1}\n".to_string()),
-                Some("{\"b\":2}\n".to_string()),
-                None
-            ]
-        );
-    }
-
-    #[test]
-    fn returns_a_final_unterminated_frame_once() {
-        let mut transport = StdioIoTransport::new(&b"{\"a\":1}"[..], Vec::<u8>::new());
-        assert_eq!(
-            read_all(&mut transport),
-            vec![Some("{\"a\":1}".to_string()), None]
-        );
-    }
-
-    #[test]
-    fn does_not_strip_a_stray_cr_from_an_unterminated_frame() {
-        // Only a `\r` that directly precedes `\n` is a CRLF delimiter.
-        let mut transport = StdioIoTransport::new(&b"{\"a\":1}\r"[..], Vec::<u8>::new());
-        assert_eq!(
-            read_all(&mut transport),
-            vec![Some("{\"a\":1}\r".to_string()), None]
-        );
-    }
-
-    #[test]
-    fn empty_lines_are_returned_as_delimiter_only_frames() {
-        // StructuredIo skips them (`structuredIO.ts:336-339`); the transport
-        // only normalizes the delimiter.
-        let mut transport = StdioIoTransport::new(&b"\n\r\n[1]\n"[..], Vec::<u8>::new());
-        assert_eq!(
-            read_all(&mut transport),
-            vec![
-                Some("\n".to_string()),
-                Some("\n".to_string()),
-                Some("[1]\n".to_string()),
-                None
-            ]
-        );
-    }
-
-    #[test]
-    fn immediate_eof_is_ok_none() {
-        let mut transport = StdioIoTransport::new(&b""[..], Vec::<u8>::new());
-        assert_eq!(transport.read_line().expect("eof is not an error"), None);
-    }
-
-    #[test]
-    fn invalid_utf8_is_replaced_like_node_set_encoding() {
-        let mut transport = StdioIoTransport::new(&b"{\"a\":\"\xff\"}\n"[..], Vec::<u8>::new());
-        assert_eq!(
-            transport.read_line().expect("decodes"),
-            Some("{\"a\":\"\u{fffd}\"}\n".to_string())
-        );
-    }
-
-    #[test]
-    fn read_errors_are_propagated_not_panicked() {
-        struct BrokenReader;
-        impl io::Read for BrokenReader {
-            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("boom"))
-            }
-        }
-        impl BufRead for BrokenReader {
-            fn fill_buf(&mut self) -> io::Result<&[u8]> {
-                Err(io::Error::other("boom"))
-            }
-            fn consume(&mut self, _amount: usize) {}
-        }
-        let mut transport = StdioIoTransport::new(BrokenReader, Vec::<u8>::new());
-        let error = transport.read_line().expect_err("read error surfaces");
-        assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert_eq!(error.to_string(), "boom");
-    }
-
-    #[test]
-    fn tagged_read_errors_keep_their_kind() {
-        struct BrokenReader;
-        impl io::Read for BrokenReader {
-            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::new(io::ErrorKind::BrokenPipe, "gone"))
-            }
-        }
-        impl BufRead for BrokenReader {
-            fn fill_buf(&mut self) -> io::Result<&[u8]> {
-                Err(io::Error::new(io::ErrorKind::BrokenPipe, "gone"))
-            }
-            fn consume(&mut self, _amount: usize) {}
-        }
-        let mut transport = StdioIoTransport::new(BrokenReader, Vec::<u8>::new());
-        assert_eq!(
-            transport
-                .read_line()
-                .expect_err("read error surfaces")
-                .kind(),
-            io::ErrorKind::BrokenPipe
-        );
-    }
-
-    /// A writer whose bytes are inspectable after the transport is consumed.
-    #[derive(Clone, Default)]
-    struct SharedWriter {
-        bytes: Rc<RefCell<Vec<u8>>>,
-        fail: Rc<StdCell<bool>>,
-        fail_flush: Rc<StdCell<bool>>,
-    }
-
-    impl SharedWriter {
-        fn text(&self) -> String {
-            String::from_utf8(self.bytes.borrow().clone()).expect("utf8")
-        }
-    }
-
-    impl Write for SharedWriter {
-        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            if self.fail.get() {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"));
-            }
-            self.bytes.borrow_mut().extend_from_slice(buffer);
-            Ok(buffer.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            if self.fail.get() || self.fail_flush.get() {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"));
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn write_line_appends_exactly_one_newline() {
-        let writer = SharedWriter::default();
-        let mut transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), writer.clone());
-        transport.write_line("{\"type\":\"user\"}").expect("write");
-        assert_eq!(writer.text(), "{\"type\":\"user\"}\n");
-        assert!(!transport.write_failed());
-    }
-
-    #[test]
-    fn a_failed_write_is_reported_and_sticky() {
-        let writer = SharedWriter::default();
-        writer.fail.set(true);
-        let mut transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), writer);
-        let first = transport.write_line("{}").expect_err("write fails");
-        assert_eq!(first.kind(), io::ErrorKind::BrokenPipe);
-        assert!(transport.write_failed());
-        // The second write reports the closed pipe without touching the writer.
-        let second = transport.write_line("{}").expect_err("write still fails");
-        assert_eq!(second.kind(), io::ErrorKind::BrokenPipe);
-    }
-
-    #[test]
-    fn close_flushes_and_makes_writes_fail_without_panicking() {
-        let writer = SharedWriter::default();
-        let mut transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), writer.clone());
-        transport.close().expect("close");
-        assert!(transport.is_closed());
-        assert_eq!(
-            transport.write_line("{}").expect_err("closed").kind(),
-            io::ErrorKind::BrokenPipe
-        );
-        // Reads after close are a clean EOF, and close is idempotent.
-        assert_eq!(transport.read_line().expect("eof"), None);
-        transport.close().expect("second close");
-        assert!(writer.text().is_empty());
-    }
-
-    #[test]
-    fn close_reports_a_flush_error() {
-        let writer = SharedWriter::default();
-        writer.fail_flush.set(true);
-        let mut transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), writer);
-        assert_eq!(
-            transport.close().expect_err("flush fails").kind(),
-            io::ErrorKind::BrokenPipe
-        );
-    }
-
-    #[test]
-    fn structured_io_reads_ndjson_frames_over_the_stdio_transport() {
-        let input = concat!(
-            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"one\"}}\r\n",
-            "{\"type\":\"assistant\"}\n",
-            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"two\"}}"
-        );
-        let mut io = StructuredIo::new(
-            StdioIoTransport::new(
-                Cursor::new(input.as_bytes().to_vec()),
-                SharedWriter::default(),
-            ),
-            false,
-        );
-        let first = io.next_message().expect("frame 1").expect("message");
-        assert_eq!(first["message"]["content"], json!("one"));
-        let second = io.next_message().expect("frame 2").expect("message");
-        assert_eq!(second["type"], json!("assistant"));
-        let third = io.next_message().expect("frame 3").expect("message");
-        assert_eq!(third["message"]["content"], json!("two"));
-        assert!(io.next_message().expect("eof").is_none());
-    }
-
-    #[test]
-    fn structured_io_writes_frames_through_the_stdio_transport() {
-        let writer = SharedWriter::default();
-        let mut io = StructuredIo::new(
-            StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), writer.clone()),
-            false,
-        );
-        io.write(&json!({"type": "assistant"})).expect("write");
-        assert_eq!(writer.text(), "{\"type\":\"assistant\"}\n");
-    }
-
-    // -- Facade -------------------------------------------------------------
-
-    #[derive(Default)]
-    struct FakeTransportState {
-        writes: Vec<String>,
-        on_data: Option<Box<dyn FnMut(&str) + Send>>,
-        on_close: Option<Box<dyn FnMut() + Send>>,
-        connected: bool,
-        closed: bool,
-    }
-
-    #[derive(Clone, Default)]
-    struct FakeTransport {
-        state: Rc<RefCell<FakeTransportState>>,
-    }
-
-    impl IoTransport for FakeTransport {
-        fn read_line(&mut self) -> io::Result<Option<String>> {
-            Ok(None)
-        }
-
-        fn write_line(&mut self, line: &str) -> io::Result<()> {
-            self.state.borrow_mut().writes.push(line.to_string());
-            Ok(())
-        }
-
-        fn close(&mut self) -> io::Result<()> {
-            self.state.borrow_mut().closed = true;
-            Ok(())
-        }
-    }
-
-    impl RemoteTransport for FakeTransport {
-        fn set_on_data(&mut self, handler: Box<dyn FnMut(&str) + Send>) {
-            self.state.borrow_mut().on_data = Some(handler);
-        }
-
-        fn set_on_close(&mut self, handler: Box<dyn FnMut() + Send>) {
-            self.state.borrow_mut().on_close = Some(handler);
-        }
-
-        fn connect(&mut self) -> io::Result<()> {
-            self.state.borrow_mut().connected = true;
-            Ok(())
-        }
-    }
-
-    struct FakeFactory {
-        state: Rc<RefCell<FakeTransportState>>,
-        selected: Option<String>,
-        selected_kind: Option<TransportKind>,
-    }
-
-    impl FakeFactory {
-        fn new() -> Self {
-            Self {
-                state: Rc::new(RefCell::new(FakeTransportState::default())),
-                selected: None,
-                selected_kind: None,
-            }
-        }
-    }
-
-    impl RemoteTransportFactory for FakeFactory {
-        type Transport = FakeTransport;
-
-        fn create_transport(
-            &mut self,
-            selection: &TransportSelection,
-        ) -> Result<FakeTransport, RemoteIoError> {
-            self.selected = Some(selection.href());
-            self.selected_kind = Some(selection.kind());
-            Ok(FakeTransport {
-                state: Rc::clone(&self.state),
-            })
-        }
-    }
-
-    fn remote_env() -> Arc<dyn RemoteIoEnvironment> {
-        Arc::new(crate::structured_io::StaticRemoteIoEnvironment::default())
-    }
-
-    fn build_structured(
-        input: &'static str,
-        writer: &SharedWriter,
-    ) -> StructuredIo<StdioIoTransport<Cursor<&'static [u8]>, SharedWriter>> {
-        let transport = StdioIoTransport::new(Cursor::new(input.as_bytes()), writer.clone());
-        let io = PrintIo::new(transport, PrintIoPlan::Structured);
-        let mut factory = FakeFactory::new();
-        let built = io
-            .build(&mut factory, remote_env(), &PollIntervalConfig::default())
-            .expect("structured build cannot fail");
-        match built {
-            PrintIoBuilt::Structured(structured) => structured,
-            _ => panic!("expected the structured arm"),
-        }
-    }
-
-    #[test]
-    fn facade_builds_structured_over_the_stdio_transport() {
-        let writer = SharedWriter::default();
-        let mut io = build_structured("{\"type\":\"assistant\"}\n", &writer);
-        let frame = io.next_message().expect("frame").expect("message");
-        assert_eq!(frame["type"], json!("assistant"));
-        io.write(&json!({"type": "user"})).expect("write");
-        assert_eq!(writer.text(), "{\"type\":\"user\"}\n");
-    }
-
-    #[test]
-    fn facade_plain_returns_the_transport_unwrapped() {
-        let transport = StdioIoTransport::new(Cursor::new(b"hello\n".to_vec()), Vec::<u8>::new());
-        let io = PrintIo::new(transport, PrintIoPlan::Plain);
-        let mut factory = FakeFactory::new();
-        let built = io
-            .build(&mut factory, remote_env(), &PollIntervalConfig::default())
-            .expect("plain build");
-        match built {
-            PrintIoBuilt::Plain { mut transport } => {
-                assert_eq!(
-                    transport.read_line().expect("read"),
-                    Some("hello\n".to_string())
-                );
-            }
-            _ => panic!("expected the plain arm"),
-        }
-        assert!(
-            factory.selected.is_none(),
-            "plain must not build a transport"
-        );
-    }
-
-    #[test]
-    fn facade_builds_remote_with_the_caller_factory() {
-        let transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
-        let plan = PrintIoPlan::Remote {
-            url: "wss://example.test/session".to_string(),
-        };
-        let io = PrintIo::new(transport, plan)
-            .replay_user_messages(true)
-            .session_id(Some("session_1".to_string()))
-            .initial_prompt(Some(vec![
-                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n"
-                    .to_string(),
-            ]));
-        let mut factory = FakeFactory::new();
-        let mut built = io
-            .build(&mut factory, remote_env(), &PollIntervalConfig::default())
-            .expect("remote build");
-        assert_eq!(
-            factory.selected.as_deref(),
-            Some("wss://example.test/session")
-        );
-        assert_eq!(factory.selected_kind, Some(TransportKind::WebSocket));
-        assert!(factory.state.borrow().connected, "connect() fires");
-
-        let PrintIoBuilt::Remote(ref mut remote) = built else {
-            panic!("expected the remote arm");
-        };
-        let seeded = remote
-            .next_message()
-            .expect("initial prompt")
-            .expect("message");
-        assert_eq!(seeded["message"]["content"], json!("hi"));
-        assert_eq!(remote.stdout_writes(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn facade_remote_rejects_an_invalid_url() {
-        let transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
-        let plan = PrintIoPlan::Remote {
-            url: "not a url".to_string(),
-        };
-        let mut factory = FakeFactory::new();
-        let error = PrintIo::new(transport, plan)
-            .build(&mut factory, remote_env(), &PollIntervalConfig::default())
-            .err()
-            .expect("invalid url");
-        assert_eq!(
-            error,
-            PrintIoBuildError::Remote(RemoteIoError::InvalidUrl("not a url".to_string()))
-        );
-        assert!(factory.selected.is_none());
-    }
-
-    #[test]
-    fn facade_remote_rejects_an_unsupported_protocol() {
-        // Without CCR v2, a non-ws(s) URL is `Unsupported protocol: https:`
-        // (`transportUtils.ts:50`).
-        let transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
-        let plan = PrintIoPlan::Remote {
-            url: "https://example.test/session".to_string(),
-        };
-        let mut factory = FakeFactory::new();
-        let error = PrintIo::new(transport, plan)
-            .build(&mut factory, remote_env(), &PollIntervalConfig::default())
-            .err()
-            .expect("unsupported protocol");
-        assert_eq!(
-            error,
-            PrintIoBuildError::Remote(RemoteIoError::UnsupportedProtocol("https:".to_string()))
-        );
-    }
-
-    #[test]
-    fn facade_from_decision_propagates_a_refusal() {
-        let transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
-        let error = PrintIo::from_decision(
-            transport,
-            PrintIoDecision::Refused(PrintIoRefusal::MISSING_INPUT),
-        )
-        .err()
-        .expect("refused");
-        assert_eq!(error, PrintIoRefusal::MISSING_INPUT);
-    }
-
-    #[test]
-    fn facade_from_decision_accepts_a_ready_plan() {
-        let transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
-        let io = PrintIo::from_decision(transport, PrintIoDecision::Ready(PrintIoPlan::Structured))
-            .expect("ready");
-        assert_eq!(io.plan(), &PrintIoPlan::Structured);
-    }
-
-    #[test]
-    fn facade_derives_the_permission_prompt_tool_from_the_plan() {
-        let structured = PrintIo::new(
-            StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new()),
-            PrintIoPlan::Structured,
-        );
-        assert_eq!(structured.permission_prompt_tool_name(Some("x")), Some("x"));
-
-        let remote = PrintIo::new(
-            StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new()),
-            PrintIoPlan::Remote {
-                url: "wss://example.test".to_string(),
-            },
-        );
-        assert_eq!(remote.permission_prompt_tool_name(Some("x")), Some("stdio"));
-    }
-
-    /// Decision and parser agree after the r143 graduation: the CLI declares
-    /// `--sdk-url`, the promotion selects the remote plan, and the parser
-    /// yields the raw spelling verbatim. The runtime refusal that remains is
-    /// narrower than the old flag park: it fires on the forced `'stdio'`
-    /// permission-prompt path, not on the flag itself.
-    #[test]
-    fn sdk_url_decides_remote_and_the_cli_declares_it() {
-        let mut options = print_options();
-        options.sdk_url = Some("ws://127.0.0.1:4000/session");
-        assert_plan(
-            PrintIoPlan::decide(&options),
-            PrintIoPlan::Remote {
-                url: "ws://127.0.0.1:4000/session".to_string(),
-            },
-        );
-
-        let parsed = crate::cli_args::Options::try_parse_from([
-            "codeness",
-            "--sdk-url",
-            "ws://127.0.0.1:4000/session",
-        ])
-        .expect("the graduated flag must parse");
-        assert_eq!(
-            parsed.sdk_url.as_deref(),
-            Some("ws://127.0.0.1:4000/session")
-        );
-        assert!(parsed.sdk_url_enabled());
-    }
-
-    /// The production sink is not a bypass: a complete NDJSON line written to
-    /// it lands on the remote transport's wire, and a partial frame is
-    /// rejected at flush instead of being silently dropped.
-    #[test]
-    fn remote_message_sink_forwards_complete_frames_and_rejects_partial_ones() {
-        let transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
-        let plan = PrintIoPlan::Remote {
-            url: "ws://127.0.0.1:4000/session".to_string(),
-        };
-        let mut factory = FakeFactory::new();
-        let built = PrintIo::new(transport, plan)
-            .build(&mut factory, remote_env(), &PollIntervalConfig::default())
-            .expect("remote build");
-        let PrintIoBuilt::Remote(remote) = built else {
-            panic!("expected the remote arm");
-        };
-        let state = std::rc::Rc::clone(&factory.state);
-        let remote = std::sync::Arc::new(std::sync::Mutex::new(remote));
-        let mut sink = RemoteMessageSink::new(std::sync::Arc::clone(&remote));
-
-        sink.write_all(b"{\"type\":\"assistant\"}\n")
-            .expect("frame");
-        assert_eq!(
-            state.borrow().writes,
-            vec!["{\"type\":\"assistant\"}".to_string()]
-        );
-
-        sink.write_all(b"{\"type\":\"user\"}")
-            .expect("partial write");
-        assert!(sink.flush().is_err(), "a partial frame must not be dropped");
-    }
-
-    #[test]
-    fn remote_message_sink_rejects_an_unterminated_frame_over_the_limit() {
-        let transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
-        let plan = PrintIoPlan::Remote {
-            url: "ws://127.0.0.1:4000/session".to_string(),
-        };
-        let mut factory = FakeFactory::new();
-        let PrintIoBuilt::Remote(remote) = PrintIo::new(transport, plan)
-            .build(&mut factory, remote_env(), &PollIntervalConfig::default())
-            .expect("remote build")
-        else {
-            panic!("expected the remote arm");
-        };
-        let state = std::rc::Rc::clone(&factory.state);
-        let remote = std::sync::Arc::new(std::sync::Mutex::new(remote));
-        let mut sink = RemoteMessageSink::new(remote);
-
-        let error = sink
-            .write_all(&vec![b'x'; MAX_SDK_OUTPUT_FRAME_BYTES + 1])
-            .expect_err("oversized partial frame must be rejected");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("exceeds"));
-        assert!(state.borrow().writes.is_empty(), "nothing reached the wire");
-        assert!(sink.flush().is_ok(), "the rejected tail was discarded");
-    }
-
-    // -- End-to-end: decide -> facade ---------------------------------------
-
-    #[test]
-    fn decide_then_build_structured_end_to_end() {
-        let mut options = print_options();
-        options.prompt = Some("hi");
-        options.stdin = StdinInput::PipeEmpty;
-        let plan = PrintIoPlan::decide(&options).into_result().expect("plan");
-        assert_eq!(plan, PrintIoPlan::Structured);
-
-        let transport = StdioIoTransport::new(
-            Cursor::new(b"{\"type\":\"assistant\"}\n{\"type\":\"assistant\"}\n".to_vec()),
-            Vec::<u8>::new(),
-        );
-        let io = PrintIo::new(transport, plan);
-        let mut factory = FakeFactory::new();
-        match io
-            .build(&mut factory, remote_env(), &PollIntervalConfig::default())
-            .expect("build")
-        {
-            PrintIoBuilt::Structured(mut structured) => {
-                assert!(structured.next_message().expect("1").is_some());
-                assert!(structured.next_message().expect("2").is_some());
-                assert!(structured.next_message().expect("eof").is_none());
-            }
-            _ => panic!("expected structured"),
-        }
-    }
-
-    #[test]
-    fn decide_then_build_remote_end_to_end() {
-        let mut options = print_options();
-        options.sdk_url = Some("ws://localhost:4000/session");
-        let plan = PrintIoPlan::decide(&options).into_result().expect("plan");
-        assert_eq!(
-            plan,
-            PrintIoPlan::Remote {
-                url: "ws://localhost:4000/session".to_string()
-            }
-        );
-
-        let transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
-        let mut factory = FakeFactory::new();
-        let built = PrintIo::new(transport, plan)
-            .build(&mut factory, remote_env(), &PollIntervalConfig::default())
-            .expect("build");
-        match built {
-            PrintIoBuilt::Remote(remote) => {
-                assert_eq!(remote.selection().kind(), TransportKind::WebSocket);
-                assert_eq!(remote.url().href(), "ws://localhost:4000/session");
-            }
-            _ => panic!("expected remote"),
-        }
-    }
-
-    #[test]
-    fn structured_eof_error_type_stays_available_to_callers() {
-        // Sanity check that the facade's structured arm reports read failures
-        // through `StructuredIoError` rather than swallowing them.
-        let mut io = StructuredIo::new(
-            StdioIoTransport::new(Cursor::new(b"not json\n".to_vec()), Vec::<u8>::new()),
-            false,
-        );
-        assert!(matches!(
-            io.next_message(),
-            Err(StructuredIoError::Fatal(_))
-        ));
-    }
-
-    #[test]
-    fn is_uuid_matches_the_portable_validator() {
-        assert!(is_uuid("01234567-89ab-cdef-0123-456789abcdef"));
-        assert!(is_uuid("01234567-89AB-CDEF-0123-456789ABCDEF"));
-        assert!(!is_uuid("01234567-89ab-cdef-0123-456789abcde"));
-        assert!(!is_uuid("01234567-89ab-cdef-0123-456789abcdeg"));
-        assert!(!is_uuid("0123456789abcdef0123456789abcdef"));
-        assert!(!is_uuid(""));
-    }
-
-    // -- The early missing-input gate --------------------------------------
-
-    /// Parse argv through the real parser, then run the gate exactly as
-    /// `main.rs` will after it has the stdin outcome. `prompt_text()` collapses
-    /// "no argument" and "empty argument" to `""`, both falsy in legacy.
-    fn gate(args: &[&str], stdin: StdinInput) -> Option<PrintIoRefusal> {
-        use clap::Parser;
-        let options = Options::try_parse_from(args).expect("argv parses");
-        let prompt = options.prompt_text();
-        missing_input_gate(
-            options.print,
-            Some(prompt.as_str()),
-            options.input_format,
-            options.resume.as_deref(),
-            stdin,
-        )
-    }
-
-    /// The sentence this gate prints is legacy's, byte-for-byte. It is
-    /// SPEC-derived: legacy's own `-p` startup cannot be reached on this host
-    /// (see `.loop/r100-missinginput/LANE-NOTE.md`), so the oracle is the source
-    /// string at `src/cli/print.ts:781`, not a captured byte stream.
-    #[test]
-    fn early_missing_input_gate_refuses_bare_print_with_legacy_bytes() {
-        for stdin in [StdinInput::PipeEmpty, StdinInput::Tty] {
-            let refusal = gate(&["codeness", "-p"], stdin).expect("`-p` with no input must refuse");
-            assert_eq!(refusal, PrintIoRefusal::MISSING_INPUT);
-            assert_eq!(refusal.exit_code, 1);
-            assert_eq!(
-                refusal.stderr,
-                "Error: Input must be provided either through stdin or as a prompt argument when using --print\n"
-            );
-        }
-        // The long spelling and an EMPTY argument (falsy in legacy, so `-p ''`
-        // is still a missing-input case) take the same path.
-        assert_eq!(
-            gate(&["codeness", "--print"], StdinInput::PipeEmpty),
-            Some(PrintIoRefusal::MISSING_INPUT)
-        );
-        assert_eq!(
-            gate(&["codeness", "-p", ""], StdinInput::PipeEmpty),
-            Some(PrintIoRefusal::MISSING_INPUT)
-        );
-    }
-
-    /// The gate fires only where legacy's `!inputPrompt && !hasValidResumeSessionId`
-    /// would; every case that supplies input must stand down, so wiring the gate
-    /// cannot introduce a double-print (a second, different message) alongside
-    /// the run that legacy accepts.
-    #[test]
-    fn early_missing_input_gate_stands_down_whenever_input_is_present() {
-        // Text piped with bytes: `[prompt, data].filter(Boolean)` is non-empty.
-        assert!(gate(&["codeness", "-p"], StdinInput::PipeData).is_none());
-        // A non-empty prompt argument makes `inputPrompt` truthy.
-        assert!(gate(&["codeness", "-p", "hi"], StdinInput::PipeEmpty).is_none());
-        // Whitespace is TRUTHY in legacy (`!!'   '`), so it must NOT refuse —
-        // a `.trim()`-based gate would wrongly exempt it.
-        assert!(gate(&["codeness", "-p", "   "], StdinInput::PipeEmpty).is_none());
-        // A valid resume supplies the session (`hasValidResumeSessionId`).
-        assert!(
-            gate(
-                &[
-                    "codeness",
-                    "-p",
-                    "--resume",
-                    "01234567-89ab-cdef-0123-456789abcdef"
-                ],
-                StdinInput::PipeEmpty
-            )
-            .is_none()
-        );
-        assert!(
-            gate(
-                &["codeness", "-p", "--resume", "saved-session.jsonl"],
-                StdinInput::PipeEmpty
-            )
-            .is_none()
-        );
-        // An INVALID resume (a search term) is NOT a valid resume, so the case
-        // stays a missing-input refusal.
-        assert_eq!(
-            gate(
-                &["codeness", "-p", "--resume", "some search term"],
-                StdinInput::PipeEmpty
-            ),
-            Some(PrintIoRefusal::MISSING_INPUT)
-        );
-        // Not print mode: interactive / one-shot never reach the gate.
-        assert!(gate(&["codeness"], StdinInput::PipeEmpty).is_none());
-        assert!(gate(&["codeness", "hello"], StdinInput::PipeEmpty).is_none());
-    }
-
-    /// `--input-format=stream-json` hands back `process.stdin` itself for a pipe,
-    /// which is truthy regardless of bytes, so the gate stands down there; under
-    /// a TTY the prompt is used verbatim, so the same argv with no prompt refuses.
-    #[test]
-    fn early_missing_input_gate_handles_stream_json_by_stdin_kind() {
-        let argv = [
-            "codeness",
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-        ];
-        assert!(gate(&argv, StdinInput::PipeEmpty).is_none());
-        assert!(gate(&argv, StdinInput::PipeData).is_none());
-        assert_eq!(
-            gate(&argv, StdinInput::Tty),
-            Some(PrintIoRefusal::MISSING_INPUT)
-        );
-    }
-
-    /// The early gate and the full `PrintIoPlan::decide` reach the SAME refusal
-    /// for the bare `-p` / empty-pipe case. That equality is what keeps `main.rs`
-    /// from being able to print two different sentences for one invocation.
-    #[test]
-    fn early_gate_and_decide_name_the_same_sentence() {
-        let gate = gate(&["codeness", "-p"], StdinInput::PipeEmpty).expect("gate refuses");
-        let decide = PrintIoPlan::decide(&PrintIoOptions {
-            print: true,
-            ..PrintIoOptions::default()
-        });
-        assert_eq!(Some(gate), decide.refusal().copied());
-        assert_eq!(
-            gate.stderr,
-            "Error: Input must be provided either through stdin or as a prompt argument when using --print\n"
-        );
-    }
-
-    /// The two forms are byte-consistent: `ValidationError(refusal.validation_message())`
-    /// prints (`Error: {text}\n`) exactly the bytes of `refusal.stderr`, so the
-    /// `main.rs` hunk that routes the sentence through the validation path emits
-    /// the same string as the direct `stderr` write.
-    #[test]
-    fn validation_message_reconstructs_the_full_stderr_line() {
-        let refusal = PrintIoRefusal::MISSING_INPUT;
-        assert_eq!(
-            refusal.validation_message(),
-            "Input must be provided either through stdin or as a prompt argument when using --print"
-        );
-        let printed = format!("Error: {}\n", refusal.validation_message());
-        assert_eq!(printed, refusal.stderr);
-        assert_eq!(printed.as_bytes(), refusal.stderr_bytes());
-    }
-}
-
-#[cfg(test)]
-const _: fn() = || {
-    fn assert_send<T: Send>() {}
-    assert_send::<SharedSdkRemoteIo>();
-};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+  

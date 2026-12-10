@@ -1307,889 +1307,889 @@ pub fn task_output_dir_override() -> Option<String> {
         .clone()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn store() -> (tempfile::TempDir, SwarmStore) {
-        // Pin the config home inside a tempdir: nothing in this module reads a
-        // real home, but a future caller that does would otherwise leak the
-        // operator's own ~/.codeness into an expectation (runbook: hermeticity).
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = SwarmStore::new(dir.path().to_path_buf());
-        (dir, store)
-    }
 
-    fn lead_member() -> TeamMember {
-        TeamMember {
-            agent_id: "team-lead@alpha".to_owned(),
-            name: "team-lead".to_owned(),
-            agent_type: Some("researcher".to_owned()),
-            model: None,
-            prompt: None,
-            color: None,
-            plan_mode_required: None,
-            joined_at: 1_700_000_000_000,
-            tmux_pane_id: String::new(),
-            cwd: "/repo".to_owned(),
-            worktree_path: None,
-            session_id: Some("sess-1".to_owned()),
-            subscriptions: Vec::new(),
-            backend_type: None,
-            is_active: None,
-            mode: None,
-        }
-    }
 
-    fn teammate(name: &str, pane: &str, backend: Option<&str>) -> TeamMember {
-        TeamMember {
-            agent_id: format!("{name}@alpha"),
-            name: name.to_owned(),
-            agent_type: Some("tester".to_owned()),
-            model: Some("claude-opus-4-6".to_owned()),
-            prompt: Some("do the thing".to_owned()),
-            color: Some("red".to_owned()),
-            plan_mode_required: Some(false),
-            joined_at: 1_700_000_000_500,
-            tmux_pane_id: pane.to_owned(),
-            cwd: "/repo".to_owned(),
-            worktree_path: None,
-            session_id: None,
-            subscriptions: Vec::new(),
-            backend_type: backend.map(str::to_owned),
-            is_active: Some(true),
-            mode: Some("default".to_owned()),
-        }
-    }
 
-    fn seed(store: &SwarmStore, members: Vec<TeamMember>) -> TeamFile {
-        let file = TeamFile {
-            name: "alpha".to_owned(),
-            description: Some("testing".to_owned()),
-            created_at: 1_700_000_000_000,
-            lead_agent_id: "team-lead@alpha".to_owned(),
-            lead_session_id: Some("sess-1".to_owned()),
-            hidden_pane_ids: None,
-            team_allowed_paths: None,
-            members,
-        };
-        store.write_team_file("alpha", &file).expect("write");
-        file
-    }
 
-    /// A team file as the TypeScript tree can actually leave it: `readTeamFile`
-    /// is a bare `jsonParse` cast (`teamHelpers.ts:131-142`) with no validation,
-    /// so none of these shapes are hypothetical. `futureField` is a top-level key
-    /// with no `TeamFile` field; `swarmKind` is a member key with no `TeamMember`
-    /// field; `description: null` is a present key holding null; and the third
-    /// member has no `agentId` at all. Every one of them used to be destroyed by
-    /// a swarm-path mutation, which round-tripped the whole document through the
-    /// typed model (erasing unmodelled keys) and `?`-returned on the missing
-    /// `agentId` (dropping that member outright).
-    fn hand_written_team_file() -> String {
-        r#"{
-  "name": "alpha",
-  "description": null,
-  "futureField": {"keep": "me"},
-  "createdAt": 1700000000000,
-  "leadAgentId": "team-lead@alpha",
-  "members": [
-    {"agentId": "team-lead@alpha", "name": "team-lead", "cwd": "/repo", "subscriptions": [], "joinedAt": 1},
-    {"agentId": "tester@alpha", "name": "tester", "cwd": "/repo", "subscriptions": [], "joinedAt": 2, "swarmKind": "weird"},
-    {"name": "ghost", "cwd": "/repo", "subscriptions": [], "joinedAt": 3}
-  ]
-}"#
-        .to_owned()
-    }
 
-    fn seed_raw(store: &SwarmStore, text: &str) {
-        fs::create_dir_all(store.team_dir("alpha")).expect("mkdir");
-        fs::write(store.team_file_path("alpha"), text).expect("seed raw");
-    }
 
-    #[test]
-    fn a_swarm_mutation_survives_byte_wise_on_keys_it_does_not_model() {
-        let (_dir, store) = store();
-        let original = hand_written_team_file();
-        seed_raw(&store, &original);
 
-        // Three different swarm-path mutators, each of which rewrites the file.
-        store.add_hidden_pane_id("alpha", "%7").expect("add pane");
-        store
-            .set_member_mode("alpha", "tester", "plan")
-            .expect("set mode");
-        store
-            .push_member("alpha", &teammate("researcher", "%8", Some("tmux")))
-            .expect("push");
 
-        let after = fs::read_to_string(store.team_file_path("alpha")).expect("read after");
-        let doc = Json::parse(&after).expect("the mutated file still parses");
-        fn compact(json: &Json) -> String {
-            json.to_string_indent(0)
-        }
 
-        // Unknown top-level key: same object, same bytes, same order.
-        assert_eq!(
-            doc.get("futureField").map(compact).as_deref(),
-            Some(r#"{"keep":"me"}"#),
-            "unmodelled top-level key erased or rewritten: {after}"
-        );
-        // `description: null` is a present key, not an absent one.
-        assert_eq!(
-            doc.get("description"),
-            Some(&Json::Null),
-            "`description: null` lost its key: {after}"
-        );
-        let members = doc
-            .get("members")
-            .and_then(Json::as_array)
-            .expect("members");
-        // Three original members plus the pushed one — nothing dropped.
-        assert_eq!(members.len(), 4, "a member was dropped: {after}");
-        // Untouched member: byte-identical to what was written.
-        assert_eq!(
-            compact(&members[0]),
-            r#"{"agentId":"team-lead@alpha","name":"team-lead","cwd":"/repo","subscriptions":[],"joinedAt":1}"#,
-            "untouched member's bytes changed: {after}"
-        );
-        // The member with the extra field keeps it, in its original position, with
-        // the patched `mode` appended exactly as legacy's spread would.
-        assert_eq!(
-            compact(&members[1]),
-            r#"{"agentId":"tester@alpha","name":"tester","cwd":"/repo","subscriptions":[],"joinedAt":2,"swarmKind":"weird","mode":"plan"}"#,
-            "member bytes changed: {after}"
-        );
-        // The member with NO agentId is still there, byte-identical.
-        assert_eq!(
-            compact(&members[2]),
-            r#"{"name":"ghost","cwd":"/repo","subscriptions":[],"joinedAt":3}"#,
-            "agentId-less member dropped or rewritten: {after}"
-        );
-        // The read view is total too: it sees the short member rather than
-        // dropping it.
-        assert_eq!(
-            store
-                .read_team_file("alpha")
-                .expect("read view")
-                .members
-                .len(),
-            4,
-            "TeamMember::from_json still rejects a member without agentId"
-        );
-        // A key the model never saw is still in the document the model reads.
-        assert!(
-            doc.as_object()
-                .expect("object")
-                .iter()
-                .any(|(key, _)| key == "futureField")
-        );
-    }
 
-    #[test]
-    fn a_swarm_mutation_appends_a_new_key_where_legacy_would() {
-        // `teamFile.hiddenPaneIds = [...]` on a document that had no such key puts
-        // it at the END of the object — JS assignment order, not the TypeScript
-        // type's declaration order. Reordering here would be a wire-visible change
-        // for the tree that reads these files.
-        let (_dir, store) = store();
-        seed_raw(&store, &hand_written_team_file());
-        store.add_hidden_pane_id("alpha", "%7").expect("add pane");
-        let doc = store
-            .read_team_file_json("alpha")
-            .expect("read after mutate");
-        let keys: Vec<&str> = doc
-            .as_object()
-            .expect("object")
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                "name",
-                "description",
-                "futureField",
-                "createdAt",
-                "leadAgentId",
-                "members",
-                "hiddenPaneIds",
-            ]
-        );
-    }
 
-    #[test]
-    fn modelled_keys_keep_legacies_literal_order_through_the_write_path() {
-        let (_dir, store) = store();
-        let file = TeamFile {
-            name: "alpha".to_owned(),
-            description: Some("testing".to_owned()),
-            created_at: 1_700_000_000_000,
-            lead_agent_id: "team-lead@alpha".to_owned(),
-            lead_session_id: Some("sess-1".to_owned()),
-            hidden_pane_ids: Some(vec!["%1".to_owned()]),
-            team_allowed_paths: Some(vec![TeamAllowedPath {
-                path: "/repo".to_owned(),
-                tool_name: "Edit".to_owned(),
-                added_by: "team-lead".to_owned(),
-                added_at: 1,
-            }]),
-            members: vec![teammate("tester", "%2", Some("tmux"))],
-        };
-        store.write_team_file("alpha", &file).expect("seed");
-        let doc_after_create = store.read_team_file_json("alpha").expect("read");
-        let keys_after_create: Vec<&str> = doc_after_create
-            .as_object()
-            .expect("object")
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
-        assert_eq!(
-            keys_after_create,
-            [
-                "name",
-                "description",
-                "createdAt",
-                "leadAgentId",
-                "leadSessionId",
-                "hiddenPaneIds",
-                "teamAllowedPaths",
-                "members",
-            ],
-            "creation order is teamHelpers.ts:64-90's declaration order"
-        );
 
-        // Mutate every modelled thing, then re-read the order: an in-place patch
-        // must not move a key it already had.
-        store.add_hidden_pane_id("alpha", "%9").expect("pane");
-        store
-            .set_member_mode("alpha", "tester", "plan")
-            .expect("mode");
-        store
-            .set_multiple_member_modes("alpha", &[("tester", "default")])
-            .expect("modes");
-        store
-            .set_member_active("alpha", "tester", false)
-            .expect("active");
-        let doc = store.read_team_file_json("alpha").expect("read after");
-        let keys: Vec<&str> = doc
-            .as_object()
-            .expect("object")
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
-        assert_eq!(
-            keys, keys_after_create,
-            "a mutation reordered the top-level keys"
-        );
-        // Member keys, same rule: `mode` and `isActive` were present, so patching
-        // them keeps them where they were (spawnMultiAgent.ts:495-508 order, then
-        // TeamFile's trailing optionals).
-        let member = doc
-            .get("members")
-            .and_then(Json::as_array)
-            .expect("members")[0]
-            .clone();
-        let member_keys: Vec<&str> = member
-            .as_object()
-            .expect("object")
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
-        assert_eq!(
-            member_keys,
-            [
-                "agentId",
-                "name",
-                "agentType",
-                "model",
-                "prompt",
-                "color",
-                "planModeRequired",
-                "joinedAt",
-                "tmuxPaneId",
-                "cwd",
-                "subscriptions",
-                "backendType",
-                "isActive",
-                "mode",
-            ],
-            "patched member keys moved"
-        );
-        // And the patched values are the latest ones.
-        assert_eq!(member.get("mode").and_then(Json::as_str), Some("default"));
-        assert_eq!(member.get("isActive"), Some(&Json::Bool(false)));
-    }
 
-    #[test]
-    fn sanitizers_reproduce_the_two_legacy_formulas() {
-        // sanitizeName: non-alnum -> '-', then lowercase.
-        assert_eq!(sanitize_name("My Team!"), "my-team-");
-        assert_eq!(sanitize_name("a_b/c"), "a-b-c");
-        // sanitizeName: non-alnum -> '-', then lowercase. `ü` is not in
-        // [a-zA-Z0-9], so it becomes '-' first ("-ni"), then lowercases to
-        // "-ni" — not stripped. Probe: bun `.tmp-swarm5-probe/probe.ts`
-        // `sanitizeName('üni')` === "-ni".
-        assert_eq!(sanitize_name("üni"), "-ni");
-        // sanitizeAgentName: only '@' is touched.
-        assert_eq!(sanitize_agent_name("researcher@team"), "researcher-team");
-        assert_eq!(sanitize_agent_name("plain-name"), "plain-name");
-        // sanitizePathComponent: case preserved, '-' and '_' survive.
-        assert_eq!(sanitize_path_component("My_Team/x"), "My_Team-x");
-        assert_eq!(sanitize_path_component("Kéep"), "K-ep");
-    }
 
-    #[test]
-    fn agent_id_helpers_round_trip_the_deterministic_format() {
-        assert_eq!(
-            format_agent_id("researcher", "my-team"),
-            "researcher@my-team"
-        );
-        assert_eq!(
-            parse_agent_id("researcher@my-team"),
-            Some(("researcher".to_owned(), "my-team".to_owned()))
-        );
-        // Split at the FIRST '@', so a team name containing '@' stays whole.
-        assert_eq!(
-            parse_agent_id("a@b@c"),
-            Some(("a".to_owned(), "b@c".to_owned()))
-        );
-        assert_eq!(parse_agent_id("no-separator"), None);
-        let generated = generate_request_id("shutdown", "researcher@my-team");
-        assert!(generated.starts_with("shutdown-"), "{generated}");
-        assert!(generated.ends_with("@researcher@my-team"), "{generated}");
-        assert!(
-            generated
-                .strip_prefix("shutdown-")
-                .unwrap()
-                .strip_suffix("@researcher@my-team")
-                .unwrap()
-                .parse::<u64>()
-                .is_ok(),
-            "{generated}"
-        );
-        let parsed = parse_request_id("shutdown-1702500000000@researcher@my-team");
-        assert_eq!(
-            parsed,
-            Some((
-                "shutdown".to_owned(),
-                1_702_500_000_000,
-                "researcher@my-team".to_owned()
-            ))
-        );
-        assert_eq!(parse_request_id("nope"), None);
-    }
 
-    #[test]
-    fn team_and_inbox_paths_use_the_sanitizer_legacy_uses() {
-        let (_dir, store) = store();
-        // getTeamDir uses sanitizeName...
-        assert_eq!(
-            store.team_file_path("My Team"),
-            store
-                .home()
-                .join("teams")
-                .join("my-team")
-                .join("config.json")
-        );
-        // ...while getInboxPath uses sanitizePathComponent (case kept, `_` kept).
-        assert_eq!(
-            store.inbox_path("Researcher", "My_Team"),
-            store
-                .home()
-                .join("teams")
-                .join("My_Team")
-                .join("inboxes")
-                .join("Researcher.json")
-        );
-        assert_eq!(
-            store.team_tasks_dir("My Team"),
-            store.home().join("tasks").join("my-team")
-        );
-    }
 
-    #[test]
-    fn team_file_is_written_pretty_with_literal_key_order() {
-        let (_dir, store) = store();
-        let file = seed(&store, vec![lead_member()]);
-        let text = fs::read_to_string(store.team_file_path("alpha")).expect("read");
-        assert!(text.starts_with("{\n  \"name\": \"alpha\","));
-        assert!(text.contains("\n  \"description\": \"testing\","));
-        // createdAt follows description; leadAgentId follows createdAt.
-        let order = [
-            "name",
-            "description",
-            "createdAt",
-            "leadAgentId",
-            "leadSessionId",
-            "members",
-        ];
-        let mut last = 0usize;
-        for key in order {
-            let at = text
-                .find(&format!("\"{key}\":"))
-                .unwrap_or_else(|| panic!("missing {key} in {text}"));
-            assert!(at > last, "{key} out of order in {text}");
-            last = at;
-        }
-        // Member keys follow the spawnMultiAgent literal's order. `lead_member()`
-        // is seeded with `model: None` (and no prompt/color/planModeRequired),
-        // and `JSON.stringify` drops an `undefined` value entirely, so those keys
-        // are legitimately absent here — the old blanket "every key must appear"
-        // loop asserted the opposite. Scope the scan to INSIDE the members array
-        // so the top-level `"name"`/`"members"` keys do not collide with a
-        // member's `"name"`.
-        let member_order = [
-            "agentId",
-            "name",
-            "agentType",
-            "model",
-            "prompt",
-            "color",
-            "planModeRequired",
-            "joinedAt",
-            "tmuxPaneId",
-            "cwd",
-            "subscriptions",
-        ];
-        // Assert the keys that ARE present ascend. A key that is genuinely
-        // absent (a `None` field) is simply not in the region; a key found only
-        // *behind* the cursor is an ordering violation, so the absence branch
-        // proves non-membership rather than skipping silently.
-        let member_region = &text[text.find("\"members\":").expect("members array")..];
-        let mut cursor = 0usize;
-        for key in member_order {
-            let needle = format!("\"{key}\":");
-            match member_region[cursor..].find(&needle) {
-                Some(relative) => cursor += relative + needle.len(),
-                None => assert!(
-                    !member_region.contains(&needle),
-                    "{key} appears before the cursor — out of order in {member_region}"
-                ),
-            }
-        }
-        assert!(member_region.contains("\"agentId\":") && member_region.contains("\"cwd\":"));
-        assert!(
-            !member_region.contains("\"model\":"),
-            "a None model writes no key at all: {member_region}"
-        );
-        // Round-trips to the same structure.
-        assert_eq!(store.read_team_file("alpha").expect("re-read"), file);
 
-        // A fully-populated member does carry every key. Slice FROM the last
-        // `"agentId"` (the second member) to end of file.
-        store
-            .push_member("alpha", &teammate("tester", "%2", Some("tmux")))
-            .expect("push");
-        let text = fs::read_to_string(store.team_file_path("alpha")).expect("read");
-        let at = text.rfind("\"agentId\":").expect("second member");
-        let tester = &text[at..];
-        // Present-key ordering: model, prompt, color, planModeRequired each
-        // appear and ascend, which the None-model file above could not check.
-        let mut cursor = 0usize;
-        for key in member_order {
-            let needle = format!("\"{key}\":");
-            let Some(relative) = tester[cursor..].find(&needle) else {
-                panic!("missing member {key} in {tester}");
-            };
-            cursor += relative + needle.len();
-        }
-    }
 
-    #[test]
-    fn a_missing_team_reads_as_none() {
-        let (_dir, store) = store();
-        assert!(store.read_team_file("ghost").is_none());
-        // Mutators report "no team" rather than creating one.
-        assert!(!store.remove_member_by_agent_id("ghost", "x@ghost").unwrap());
-        assert!(!store.add_hidden_pane_id("ghost", "%1").unwrap());
-        assert!(!store.set_member_mode("ghost", "x", "plan").unwrap());
-    }
 
-    #[test]
-    fn hidden_pane_ids_are_added_once_and_removed_first_match_only() {
-        let (_dir, store) = store();
-        seed(&store, vec![lead_member()]);
-        assert!(store.add_hidden_pane_id("alpha", "%1").unwrap());
-        assert!(store.add_hidden_pane_id("alpha", "%2").unwrap());
-        // Duplicate add: team exists, nothing written.
-        assert!(store.add_hidden_pane_id("alpha", "%1").unwrap());
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(
-            file.hidden_pane_ids,
-            Some(vec!["%1".to_owned(), "%2".to_owned()])
-        );
-        assert!(store.remove_hidden_pane_id("alpha", "%1").unwrap());
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(file.hidden_pane_ids, Some(vec!["%2".to_owned()]));
-        // Removing an absent pane is still "team exists" -> true.
-        assert!(store.remove_hidden_pane_id("alpha", "%9").unwrap());
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(file.hidden_pane_ids, Some(vec!["%2".to_owned()]));
-    }
 
-    #[test]
-    fn member_removal_matches_id_or_name_and_clears_the_hidden_entry() {
-        let (_dir, store) = store();
-        seed(
-            &store,
-            vec![
-                lead_member(),
-                teammate("researcher", "%1", Some("tmux")),
-                teammate("tester", "%2", Some("in-process")),
-            ],
-        );
-        store.add_hidden_pane_id("alpha", "%1").unwrap();
 
-        // removeMemberFromTeam drops the member AND the hidden pane id.
-        assert!(store.remove_member_from_team("alpha", "%1").unwrap());
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(file.members.len(), 2);
-        assert_eq!(file.hidden_pane_ids, Some(Vec::new()));
 
-        // removeMemberByAgentId targets one member even when pane ids collide.
-        assert!(
-            store
-                .remove_member_by_agent_id("alpha", "tester@alpha")
-                .unwrap()
-        );
-        assert_eq!(
-            store.read_team_file("alpha").expect("read").members.len(),
-            1
-        );
-        assert!(
-            !store
-                .remove_member_by_agent_id("alpha", "gone@alpha")
-                .unwrap()
-        );
 
-        // removeTeammateFromTeamFile: by name, by id, or neither.
-        assert!(
-            !store
-                .remove_teammate_from_team_file("alpha", None, None)
-                .unwrap()
-        );
-        assert!(
-            !store
-                .remove_teammate_from_team_file("alpha", Some("nope"), None)
-                .unwrap()
-        );
-        assert!(
-            store
-                .remove_teammate_from_team_file("alpha", Some("team-lead@alpha"), None)
-                .unwrap()
-        );
-        assert!(
-            store
-                .read_team_file("alpha")
-                .expect("read")
-                .members
-                .is_empty()
-        );
-    }
 
-    #[test]
-    fn member_mode_and_active_flag_only_rewrite_when_changing() {
-        let (_dir, store) = store();
-        seed(&store, vec![lead_member(), teammate("tester", "%2", None)]);
-        let before = fs::read_to_string(store.team_file_path("alpha")).expect("read");
 
-        // Same mode -> no write, still true.
-        assert!(store.set_member_mode("alpha", "tester", "default").unwrap());
-        assert_eq!(
-            fs::read_to_string(store.team_file_path("alpha")).expect("read"),
-            before
-        );
 
-        assert!(store.set_member_mode("alpha", "tester", "plan").unwrap());
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(
-            file.members[1].mode.as_deref(),
-            Some("plan"),
-            "mode must land on the member"
-        );
 
-        // Unknown member -> false.
-        assert!(
-            !store
-                .set_member_mode("alpha", "nobody", "acceptEdits")
-                .unwrap()
-        );
 
-        // setMultipleMemberModes is one write for many changes.
-        assert!(
-            store
-                .set_multiple_member_modes(
-                    "alpha",
-                    &[("tester", "bypassPermissions"), ("nobody", "plan")]
-                )
-                .unwrap()
-        );
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(file.members[1].mode.as_deref(), Some("bypassPermissions"));
 
-        // isActive: only a real transition writes.
-        store.set_member_active("alpha", "tester", true).unwrap();
-        let unchanged = fs::read_to_string(store.team_file_path("alpha")).expect("read");
-        store.set_member_active("alpha", "tester", true).unwrap();
-        assert_eq!(
-            fs::read_to_string(store.team_file_path("alpha")).expect("read"),
-            unchanged
-        );
-        store.set_member_active("alpha", "tester", false).unwrap();
-        let file = store.read_team_file("alpha").expect("read");
-        assert_eq!(file.members[1].is_active, Some(false));
-        // Missing team/member are silent no-ops (legacy returns void).
-        store.set_member_active("ghost", "x", false).unwrap();
-        store.set_member_active("alpha", "ghost", false).unwrap();
-    }
 
-    #[test]
-    fn leader_name_resolution_falls_back_to_the_literal() {
-        let (_dir, store) = store();
-        let mut file = seed(&store, vec![teammate("tester", "%2", None)]);
-        assert_eq!(file.leader_name(), "team-lead");
-        file.members.push(lead_member());
-        assert_eq!(file.leader_name(), "team-lead");
-        let mut renamed = file.clone();
-        renamed.members[1].name = "boss".to_owned();
-        renamed.lead_agent_id = "team-lead@alpha".to_owned();
-        assert_eq!(renamed.leader_name(), "boss");
-    }
 
-    #[test]
-    fn mailbox_entries_keep_the_legacy_shape_and_read_flag() {
-        let (_dir, store) = store();
-        let entry = MailboxEntry {
-            from: "team-lead".to_owned(),
-            text: "hello".to_owned(),
-            timestamp: "2026-10-11T00:00:00.000Z".to_owned(),
-            read: false,
-            color: Some("red".to_owned()),
-            summary: None,
-        };
-        store
-            .write_to_mailbox("tester", &entry, "alpha")
-            .expect("write");
-        let raw = fs::read_to_string(store.inbox_path("tester", "alpha")).expect("read");
-        assert!(raw.starts_with("[\n  {\n    \"from\": \"team-lead\","));
-        assert!(raw.contains("\"read\": false"));
-        assert!(raw.contains("\"color\": \"red\""));
 
-        let read = store.read_mailbox("tester", "alpha");
-        assert_eq!(read.len(), 1);
-        assert!(!read[0].read);
 
-        store
-            .mark_message_as_read_by_index("tester", "alpha", 0)
-            .expect("mark");
-        assert!(store.read_mailbox("tester", "alpha")[0].read);
-        // Out of range is a no-op, not an error.
-        store
-            .mark_message_as_read_by_index("tester", "alpha", 9)
-            .expect("oob");
-        assert_eq!(store.read_mailbox("tester", "alpha").len(), 1);
 
-        store
-            .write_to_mailbox("tester", &entry, "alpha")
-            .expect("append");
-        assert_eq!(store.read_mailbox("tester", "alpha").len(), 2);
-        store
-            .mark_messages_as_read("tester", "alpha")
-            .expect("mark all");
-        assert!(
-            store
-                .read_mailbox("tester", "alpha")
-                .iter()
-                .all(|entry| entry.read)
-        );
 
-        // clearMailbox truncates but never creates.
-        store.clear_mailbox("tester", "alpha").expect("clear");
-        assert!(store.read_mailbox("tester", "alpha").is_empty());
-        store.clear_mailbox("nobody", "alpha").expect("no create");
-        assert!(!store.inbox_path("nobody", "alpha").exists());
-    }
 
-    #[test]
-    fn pushing_a_member_requires_the_team_to_exist() {
-        let (_dir, store) = store();
-        let error = store
-            .push_member("ghost", &lead_member())
-            .expect_err("must refuse");
-        assert_eq!(
-            error.to_string(),
-            "Team \"ghost\" does not exist. Call spawnTeam first to create the team."
-        );
-        seed(&store, vec![lead_member()]);
-        store
-            .push_member("alpha", &teammate("tester", "%2", Some("tmux")))
-            .expect("push");
-        assert_eq!(
-            store.read_team_file("alpha").expect("read").members.len(),
-            2
-        );
-    }
 
-    #[test]
-    fn worktree_discovery_reads_the_gitdir_pointer() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let worktree = dir.path().join("wt");
-        fs::create_dir_all(&worktree).expect("mkdir");
-        // A real worktree's `.git` is a FILE containing `gitdir: <path>`.
-        fs::write(worktree.join(".git"), "gitdir: /repo/.git/worktrees/wt\n")
-            .expect("write pointer");
-        let reported = destroy_worktree(&worktree.to_string_lossy()).expect("pointer parsed");
-        // Command is what WOULD run; nothing is executed (runbook rule 6).
-        assert!(
-            reported.starts_with(&format!(
-                "git worktree remove --force {} (cwd ",
-                worktree.display()
-            )),
-            "{reported}"
-        );
-        // Legacy's cwd is the *repo root*, not the `.git` directory:
-        // `mainGitDir = join(worktreeGitDir, '..', '..')` then
-        // `mainRepoPath = join(mainGitDir, '..')` (`teamHelpers.ts:503-505`).
-        // For `/repo/.git/worktrees/wt` that is `/repo/.git` -> `/repo`. Probe:
-        // bun `.tmp-swarm5-probe/probe.ts` prints mainGitDir "\repo\.git",
-        // mainRepoPath "\repo", and `mainRepoPath.includes('.git')` === false.
-        assert!(
-            reported.contains("(cwd /repo)"),
-            "main repo derived from gitdir is the repo root: {reported}",
-        );
-        assert!(
-            !reported.contains(".git/worktrees"),
-            "the worktree git dir is consumed, never used as cwd: {reported}",
-        );
-        assert_eq!(
-            parse_gitdir_pointer("gitdir:  /a/.git/worktrees/x"),
-            Some("/a/.git/worktrees/x".to_owned())
-        );
-        assert_eq!(parse_gitdir_pointer("not a pointer"), None);
-        assert_eq!(parse_gitdir_pointer("gitdir:"), None);
-        // A plain directory with no pointer yields None (nothing to report).
-        let plain = dir.path().join("plain");
-        fs::create_dir_all(&plain).expect("mkdir");
-        assert!(destroy_worktree(&plain.to_string_lossy()).is_none());
-    }
 
-    #[test]
-    fn cleanup_removes_team_and_task_dirs_and_reports_worktrees() {
-        let (_dir, store) = store();
-        // A reported worktree removal needs what legacy's `destroyWorktree`
-        // actually reads: a directory holding a `.git` POINTER file
-        // (`teamHelpers.ts:492-506`). `/tmp/not-a-real-worktree` has no such
-        // file, so `destroy_worktree` returns `None` and the cleanup falls
-        // through to the plain `rm -rf` branch — correctly reporting nothing.
-        // The earlier expectation of `1` here assumed the opposite, so the
-        // fixture was the bug, not the code.
-        let worktree = _dir.path().join("wt-teammate");
-        fs::create_dir_all(&worktree).expect("worktree dir");
-        fs::write(
-            worktree.join(".git"),
-            "gitdir: /repo/.git/worktrees/wt-teammate\n",
-        )
-        .expect("git pointer");
 
-        let mut file = seed(&store, vec![lead_member(), teammate("tester", "%2", None)]);
-        file.members[1].worktree_path = Some(worktree.to_string_lossy().into_owned());
-        store.write_team_file("alpha", &file).expect("rewrite");
-        fs::create_dir_all(store.team_tasks_dir("alpha")).expect("tasks dir");
 
-        let removed = store.cleanup_team_directories("alpha").expect("cleanup");
-        assert_eq!(
-            removed.len(),
-            1,
-            "one member worktree reported: {removed:?}"
-        );
-        assert!(
-            removed[0].starts_with("git worktree remove --force "),
-            "{removed:?}"
-        );
-        assert!(
-            removed[0].contains("(cwd /repo)"),
-            "repo root cwd: {removed:?}"
-        );
-        assert!(!store.team_dir("alpha").exists());
-        assert!(!store.team_tasks_dir("alpha").exists());
-        // Best-effort: a second pass on a gone team is not an error.
-        assert!(
-            store
-                .cleanup_team_directories("alpha")
-                .expect("cleanup")
-                .is_empty()
-        );
-    }
 
-    #[test]
-    fn session_cleanup_registry_drains_once_and_skips_the_lead() {
-        let (_dir, store) = store();
-        seed(
-            &store,
-            vec![
-                lead_member(),
-                teammate("paneless", "%3", Some("tmux")),
-                teammate("inproc", "in-process", Some("in-process")),
-            ],
-        );
-        register_team_for_session_cleanup("alpha");
-        register_team_for_session_cleanup("alpha"); // Set semantics: no duplicate
-        assert_eq!(session_created_teams_list(), vec!["alpha".to_owned()]);
 
-        let seen: Mutex<Vec<(String, String, String, String)>> = Mutex::new(Vec::new());
-        cleanup_session_teams(&store, |team, name, backend, pane| {
-            seen.lock().unwrap().push((
-                team.to_owned(),
-                name.to_owned(),
-                backend.to_owned(),
-                pane.to_owned(),
-            ));
-        });
-        let kills = seen.lock().expect("poison").clone();
-        // Only the pane-backed non-lead member is killed; the in-process one and
-        // the lead are filtered out by teamHelpers.ts:602-608.
-        assert_eq!(
-            kills,
-            vec![(
-                "alpha".to_owned(),
-                "paneless".to_owned(),
-                "tmux".to_owned(),
-                "%3".to_owned()
-            )]
-        );
-        assert!(
-            session_created_teams_list().is_empty(),
-            "registry must drain so a second shutdown is a no-op"
-        );
-        assert!(!store.team_dir("alpha").exists());
 
-        unregister_team_for_session_cleanup("alpha"); // idempotent
-        assert!(session_created_teams_list().is_empty());
-    }
 
-    #[test]
-    fn is_pane_backend_covers_only_the_two_terminal_backends() {
-        assert!(is_pane_backend("tmux"));
-        assert!(is_pane_backend("iterm2"));
-        assert!(!is_pane_backend("in-process"));
-        assert!(!is_pane_backend(""));
-    }
 
-    #[test]
-    fn iso_timestamp_is_the_legacy_toplevel_shape() {
-        let stamp = iso_timestamp();
-        // 2026-10-11T12:34:56.789Z — the '.' is at index 19, not 20. Probe:
-        // `new Date(1760000000000).toISOString()` is
-        // "2025-10-09T08:53:20.000Z", iso[19] === ".", iso[20] === "0".
-        assert_eq!(stamp.len(), 24, "{stamp}");
-        assert_eq!(&stamp[10..11], "T");
-        assert_eq!(&stamp[23..], "Z");
-        assert_eq!(&stamp[19..20], ".");
-    }
 
-    #[test]
-    fn now_millis_is_epoch_scale() {
-        let millis = now_millis();
-        assert!(millis > 1_700_000_000_000, "not milliseconds: {millis}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -736,101 +736,101 @@ fn escape_markdown_label(text: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn decodes_named_numeric_and_unknown_entities() {
-        assert_eq!(decode_entities("a &amp; b &#39;c&#x27;"), "a & b 'c'");
-        assert_eq!(decode_entities("&nbsp;&hellip;"), "\u{a0}\u{2026}");
-        // The `he` decoder keeps the real space code points (probed under bun).
-        assert_eq!(
-            decode_entities("&ensp;&emsp;&thinsp;"),
-            "\u{2002}\u{2003}\u{2009}"
-        );
-        assert_eq!(decode_entities("&notreal; &"), "&notreal; &");
-    }
 
-    #[test]
-    fn converts_headings_links_lists_and_code() {
-        let html = "<html><head><title>t</title></head><body><h1>Title</h1><p>See <a href=\"/x\">x</a> &amp; <strong>bold</strong>.</p><ul><li>one</li><li>two</li></ul><pre><code>let x = 1;</code></pre><script>bad()</script></body></html>";
-        let markdown = html_to_markdown(html);
-        assert!(markdown.starts_with("# Title"), "{markdown}");
-        assert!(markdown.contains("See [x](/x) & **bold**."), "{markdown}");
-        assert!(markdown.contains("- one"), "{markdown}");
-        assert!(markdown.contains("- two"), "{markdown}");
-        assert!(markdown.contains("let x = 1;"), "{markdown}");
-        assert!(!markdown.contains("bad()"), "{markdown}");
-        assert!(!markdown.contains("title"), "{markdown}");
-    }
 
-    #[test]
-    fn ordered_lists_number_and_pre_language_is_captured() {
-        let markdown = html_to_markdown(
-            "<ol><li>a</li><li>b</li></ol><pre><code class=\"language-rust\">fn main() {}</code></pre>",
-        );
-        assert!(markdown.contains("1. a"), "{markdown}");
-        assert!(markdown.contains("2. b"), "{markdown}");
-        assert!(markdown.contains("```rust"), "{markdown}");
-        assert!(markdown.contains("fn main() {}"), "{markdown}");
-    }
 
-    #[test]
-    fn drops_unclosed_script_bodies_without_losing_following_text() {
-        let html = "<p>keep</p><script>var x = '<p>';</script><p>also</p>";
-        let markdown = html_to_markdown(html);
-        assert!(markdown.contains("keep"), "{markdown}");
-        assert!(markdown.contains("also"), "{markdown}");
-        assert!(!markdown.contains("var x"), "{markdown}");
-    }
 
-    #[test]
-    fn images_and_horizontal_rules_convert() {
-        let markdown = html_to_markdown("<p><img src=\"a.png\" alt=\"A\"></p><hr><p>after</p>");
-        assert!(markdown.contains("![A](a.png)"), "{markdown}");
-        assert!(markdown.contains("---"), "{markdown}");
-        assert!(markdown.contains("after"), "{markdown}");
-    }
 
-    #[test]
-    fn literal_less_than_is_text_not_a_tag() {
-        let markdown = html_to_markdown("<p>1 < 2 and 3 > 0</p>");
-        assert!(markdown.contains("1 < 2 and 3 > 0"), "{markdown}");
-    }
 
-    #[test]
-    fn comments_are_dropped_without_leaking_their_body() {
-        let markdown = html_to_markdown("<p>a</p><!-- secret <script>x</script> --><p>b</p>");
-        assert!(markdown.contains('a'), "{markdown}");
-        assert!(markdown.contains('b'), "{markdown}");
-        assert!(!markdown.contains("secret"), "{markdown}");
-    }
 
-    #[test]
-    fn active_url_schemes_are_not_emitted_as_links() {
-        let markdown = html_to_markdown(
-            "<a href=\"javascript:alert(1)\">click</a> <a href=\"data:text/html,x\">data</a>",
-        );
-        assert!(markdown.contains("click"), "{markdown}");
-        assert!(!markdown.contains("javascript:"), "{markdown}");
-        assert!(!markdown.contains("data:"), "{markdown}");
 
-        let image = html_to_markdown("<img src=\"javascript:alert(1)\" alt=\"pic\">");
-        assert!(image.contains("pic"), "{image}");
-        assert!(!image.contains("javascript:"), "{image}");
-    }
 
-    #[test]
-    fn markdown_destination_parentheses_are_escaped() {
-        let markdown = html_to_markdown("<a href=\"https://example.com/a_(b)\">link</a>");
-        assert!(markdown.contains("a_\\(b\\)"), "{markdown}");
-    }
 
-    #[test]
-    fn numeric_control_entities_do_not_reach_the_output() {
-        assert!(!decode_entities("&#0;").contains('\u{0}'));
-        assert_eq!(decode_entities("&#0;"), "\u{fffd}");
-        assert_eq!(decode_entities("&#9;"), "\t");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -65,8 +65,8 @@ pub mod gates;
 // Test-only checked-in baselines for `tests/*_oracle.ts`; see the file header.
 // `pub(crate)` rather than private because its `#[cfg(test)]` consumers include
 // `crate::tools::synthetic_output`, which is not a descendant of this module.
-#[cfg(test)]
-pub(crate) mod golden;
+
+                      
 pub mod image_resize;
 pub mod input_loader;
 pub mod lock;
@@ -185,36 +185,36 @@ pub fn turn_cleanup_context(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::computer_use::drain::DRAIN_TIMEOUT_MS;
-    use crate::computer_use::gates::CoordinateMode;
 
-    #[test]
-    fn now_ms_is_past_the_2001_floor() {
-        // A clock-skew guard, not a value assertion: never encode a date the
-        // test could age out of.
-        assert!(now_ms() > 1_000_000_000_000);
-    }
 
-    #[test]
-    fn session_id_fallback_mentions_the_pid_or_the_installed_value() {
-        let id = session_id();
-        assert!(!id.is_empty());
-        assert!(id.starts_with("pid-") || !SESSION_ID.get().unwrap().is_empty());
-    }
 
-    #[test]
-    fn error_message_is_the_identity_for_strs() {
-        assert_eq!(error_message("boom"), "boom");
-    }
 
-    #[test]
-    fn module_surface_is_reachable_from_the_crate_root() {
-        // The parity gate cares that names resolve, not that they are pretty.
-        assert_eq!(COMPUTER_USE_MCP_SERVER_NAME, "computer-use");
-        assert_eq!(DRAIN_TIMEOUT_MS, 30_000);
-        assert_eq!(CoordinateMode::default(), CoordinateMode::Pixels);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

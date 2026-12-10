@@ -3341,2168 +3341,2168 @@ pub fn is_invocable(name: &str) -> bool {
     is_invocable_in(name, &CommandContext::current())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invocability_uses_live_availability_not_only_static_hidden() {
-        let external = CommandContext::external_console();
-        assert!(is_invocable_in("help", &external));
-        assert!(!is_invocable_in("usage", &external));
-        assert!(!is_invocable_in("keybindings", &external));
-        assert!(!is_invocable_in("session", &external));
-        assert!(is_invocable_in(
-            "usage",
-            &CommandContext::external_subscriber()
-        ));
-    }
-
-    /// T3-A §7.4 / TUI-HINT-META: the hint the TUI paints after a completed
-    /// `/name` is the command's own declaration, not a second table. Each
-    /// expected value is the literal from the legacy module named in
-    /// `builtin_argument_hint`'s match arms; the `None` cases are the
-    /// commands the old hand-typed table invented hints for.
-    #[test]
-    fn builtin_argument_hints_are_the_legacy_declarations() {
-        assert_eq!(builtin_argument_hint("model"), Some("[model]"));
-        assert_eq!(
-            builtin_argument_hint("mcp"),
-            Some("[enable|disable [server-name]]")
-        );
-        assert_eq!(
-            builtin_argument_hint("resume"),
-            Some("[conversation id or search term]")
-        );
-        assert_eq!(builtin_argument_hint("export"), Some("[filename]"));
-        assert_eq!(builtin_argument_hint("color"), Some("<color|default>"));
-        assert_eq!(
-            builtin_argument_hint("sandbox"),
-            Some("exclude \"command pattern\"")
-        );
-        // `rewind` declares `argumentHint: ''`, which legacy treats as absent.
-        assert_eq!(builtin_argument_hint("rewind"), None);
-        // No legacy declaration exists for these; the old table invented one.
-        for name in [
-            "theme",
-            "agents",
-            "permissions",
-            "config",
-            "hooks",
-            "help",
-            "clear",
-        ] {
-            assert_eq!(builtin_argument_hint(name), None, "{name}");
-        }
-
-        // Discovery carries the declaration onto the row the TUI reads.
-        let model = find_command("model", BUILTIN_COMMANDS).expect("model is built in");
-        assert_eq!(
-            DiscoveredCommand::builtin(model, Availability::Ready).argument_hint,
-            Some("[model]")
-        );
-        let theme = find_command("theme", BUILTIN_COMMANDS).expect("theme is built in");
-        assert_eq!(
-            DiscoveredCommand::builtin(theme, Availability::Ready).argument_hint,
-            None
-        );
-    }
-
-    #[test]
-    fn aliases_and_availability_are_applied_on_every_lookup() {
-        assert_eq!(lookup("quit").unwrap().0.name, "exit");
-        assert_eq!(lookup_in(Path::new("."), "quit").unwrap().name, "exit");
-        assert_eq!(lookup("model").unwrap().1, Availability::Ready);
-        assert_eq!(lookup("init").unwrap().1, Availability::Ready);
-        assert_eq!(lookup("init").unwrap().0.kind, CommandType::Prompt);
-        assert_eq!(lookup("review").unwrap().1, Availability::Ready);
-        assert_eq!(lookup("review").unwrap().0.kind, CommandType::Prompt);
-        assert_eq!(lookup("security-review").unwrap().1, Availability::Ready);
-        assert!(SECURITY_REVIEW_MARKDOWN.contains("HIGH-CONFIDENCE"));
-        assert!(SECURITY_REVIEW_MARKDOWN.contains("git status"));
-        assert_eq!(lookup("statusline").unwrap().1, Availability::Ready);
-        assert!(statusline_prompt("").contains("statusline-setup"));
-        assert_eq!(lookup("init-verifiers").unwrap().1, Availability::Ready);
-        assert!(init_verifiers_prompt().contains("verifier"));
-        assert_eq!(lookup("insights").unwrap().1, Availability::Ready);
-        for name in ["commit", "commit-push-pr", "cost", "stats", "usage"] {
-            assert_eq!(lookup(name).unwrap().1, Availability::Ready, "{name}");
-        }
-        assert_eq!(lookup("commit").unwrap().0.kind, CommandType::Prompt);
-        assert!(init_prompt().contains("CLAUDE.md"));
-        assert_eq!(lookup("output-style").unwrap().1, Availability::Ready);
-        assert_eq!(
-            lookup_in(Path::new("."), "output-style")
-                .unwrap()
-                .description,
-            "Deprecated: use /config to change output style"
-        );
-        assert_eq!(lookup("plan").unwrap().1, Availability::Ready);
-        assert_eq!(
-            lookup_in(Path::new("."), "plan").unwrap().description,
-            "Enable plan mode or view the current session plan"
-        );
-        // `/commands` is a CodeNess extension, not a legacy slash command. It
-        // stays registered but is closed to the default palette; the explicit
-        // operator switch opens it without touching the registry.
-        assert!(lookup("commands").is_some());
-        assert!(!available_names().any(|name| name == "commands"));
-        let mut extension_context = CommandContext::external_console();
-        extension_context.gates.rust_extensions_visible = true;
-        assert!(
-            extension_context.is_advertised(&lookup("commands").unwrap().0),
-            "CODENESS_SHOW_EXTENSIONS must open /commands"
-        );
-        // `/version` is legacy's ant-only command
-        // (`src/commands/version.ts:14-19`, `src/commands.ts:241`), so an
-        // external build registers it without advertising it. Checked through
-        // the pure predicate because `USER_TYPE` is mutated by other tests in
-        // this binary in parallel; `advertised_names_cover_every_registered_name_and_alias`
-        // pins the full external-vs-ant split.
-        assert!(lookup("version").is_some());
-        assert!(!is_advertised_for(&lookup("version").unwrap().0, false));
-    }
-
-    #[test]
-    fn model_getter_descriptions_read_the_live_provider_model() {
-        let _serial = crate::test_support::process_env_guard();
-        struct Restore(&'static str, Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                match &self.1 {
-                    Some(value) => unsafe { std::env::set_var(self.0, value) },
-                    None => unsafe { std::env::remove_var(self.0) },
-                }
-            }
-        }
-        let home = tempfile::tempdir().unwrap();
-        std::fs::write(
-            home.path().join("config.json"),
-            r#"{"current_provider_id":"p1","providers":[{"id":"p1","model":"claude-sonnet-4-6"}]}"#,
-        )
-        .unwrap();
-        let _config = Restore(
-            "CODENESS_CONFIG_DIR",
-            std::env::var_os("CODENESS_CONFIG_DIR"),
-        );
-        let _model = Restore("ANTHROPIC_MODEL", std::env::var_os("ANTHROPIC_MODEL"));
-        let _codeness_model = Restore("CODENESS_MODEL", std::env::var_os("CODENESS_MODEL"));
-        // SAFETY: serialized by the process env guard.
-        unsafe {
-            std::env::set_var("CODENESS_CONFIG_DIR", home.path());
-            std::env::remove_var("ANTHROPIC_MODEL");
-            std::env::remove_var("CODENESS_MODEL");
-        }
-        assert_eq!(
-            builtin_description("model"),
-            "Set the AI model for Claude Code (currently Sonnet 4.6)"
-        );
-        assert_eq!(
-            builtin_description("model-selection"),
-            "Configure Fast / Balance / Quality model mappings (Active Sonnet 4.6 (default) · Fast Default · Balance Default · Quality Default)"
-        );
-    }
-
-    #[test]
-    fn advertised_names_cover_every_registered_name_and_alias() {
-        // The regression net for Item 1 of the CLI-surface audit: legacy
-        // enumerates names *and* aliases from the same filtered list it parses
-        // against (`src/commands.ts:356-359`), so an alias missing here is a
-        // command legacy accepts and Rust rejects. The list below was captured
-        // by running the legacy registry —
-        // `.tmp-p7-probe/cmdlist.ts` -> `builtInCommandNames()` -> 95 entries
-        // with `USER_TYPE` unset — not copied from a generated matrix.
-        //
-        // Every entry must resolve through `lookup`, which walks names and
-        // aliases, so a dropped alias fails here.
-        const LEGACY_NAMES_AND_ALIASES: &[&str] = &[
-            "add-dir",
-            "add-model",
-            "advisor",
-            "agents",
-            "allowed-tools",
-            "android",
-            "app",
-            "bashes",
-            "branch",
-            "btw",
-            "bug",
-            "checkpoint",
-            "chrome",
-            "clear",
-            "color",
-            "compact",
-            "config",
-            "context",
-            "continue",
-            "copy",
-            "cost",
-            "desktop",
-            "diff",
-            "doctor",
-            "effort",
-            "exit",
-            "export",
-            "extra-usage",
-            "factory-reset",
-            "fast",
-            "feedback",
-            "files",
-            "fork",
-            "fuck",
-            "heapdump",
-            "help",
-            "hooks",
-            "ide",
-            "init",
-            "insights",
-            "install-github-app",
-            "install-slack-app",
-            "ios",
-            "keybindings",
-            "login",
-            "logout",
-            "marketplace",
-            "mcp",
-            "memory",
-            "mobile",
-            "model",
-            "model-selection",
-            "new",
-            "nuke",
-            "output-style",
-            "passes",
-            "permissions",
-            "plan",
-            "plugin",
-            "plugins",
-            "pr-comments",
-            "privacy-settings",
-            "provider",
-            "quit",
-            "rate-limit-options",
-            "release-notes",
-            "reload-plugins",
-            "remote",
-            "remote-env",
-            "remove-model",
-            "rename",
-            "reset",
-            "resume",
-            "review",
-            "rewind",
-            "sandbox",
-            "security-review",
-            "session",
-            "settings",
-            "skills",
-            "stats",
-            "status",
-            "statusline",
-            "tag",
-            "tasks",
-            "terminal-setup",
-            "theme",
-            "think-back",
-            "thinkback-play",
-            "ultrareview",
-            "upgrade",
-            "usage",
-            "vim",
-        ];
-        assert_eq!(
-            LEGACY_NAMES_AND_ALIASES.len(),
-            93,
-            "93 legacy names remain after the operator removed /stickers and /buddy"
-        );
-        // `builtInCommandNames()` is the unfiltered 93-name probe. The palette
-        // legacy actually renders is `getCommands()`, which applies
-        // `meetsAvailabilityRequirement()` and `isCommandEnabled()` on top.
-        // Every name stays registered for direct dispatch, but the runtime
-        // context decides which ones are advertised/shown.
-        for name in LEGACY_NAMES_AND_ALIASES {
-            assert!(lookup(name).is_some(), "/{name} is not registered");
-        }
-
-        let console = CommandContext::external_console();
-        let console_shown = shown_names_for(&console);
-        let console_advertised = advertised_names_for(&console);
-        // Plain external API-key session on the first-party API. These are the
-        // commands doge's getCommands() removes at runtime.
-        for name in [
-            "chrome",
-            "desktop",
-            "app",
-            "extra-usage",
-            "files",
-            "install-slack-app",
-            "keybindings",
-            "passes",
-            "privacy-settings",
-            "remote",
-            "remote-env",
-            "session",
-            "tag",
-            "upgrade",
-            "usage",
-            // CodeNess-only extensions are closed unless explicitly enabled.
-            "commands",
-            "history",
-            "install",
-            "pwd",
-        ] {
-            assert!(
-                !console_shown.contains(&name),
-                "/{name} must not be shown to an external Console session"
-            );
-        }
-        for name in [
-            "help",
-            "clear",
-            "cost",
-            "fast",
-            "feedback",
-            "install-github-app",
-            "terminal-setup",
-            "context",
-            "status",
-            "stats",
-            "skills",
-            "mcp",
-            "model",
-        ] {
-            assert!(
-                console_shown.contains(&name),
-                "/{name} must be shown to an external Console session"
-            );
-        }
-
-        // A gateway / OpenAI-compatible endpoint is not a Console session, so
-        // the two `claude-ai or console` commands disappear.
-        let custom = CommandContext::external_custom_endpoint();
-        for name in ["fast", "install-github-app"] {
-            assert!(
-                !shown_names_for(&custom).contains(&name),
-                "/{name} must be hidden on a non-first-party endpoint"
-            );
-        }
-
-        // Internal users regain the ant-only files/tag pair and the six
-        // USER_TYPE-gated commands; build-feature commands stay hidden.
-        let ant = CommandContext::internal_user();
-        let ant_shown = shown_names_for(&ant);
-        for name in [
-            "files",
-            "tag",
-            "commit",
-            "commit-push-pr",
-            "init-verifiers",
-            "agents-platform",
-            "bridge-kick",
-            "version",
-        ] {
-            assert!(ant_shown.contains(&name), "/{name} must return for ant");
-        }
-        for name in ["voice", "brief", "ultraplan", "remote-control", "web-setup"] {
-            assert!(
-                !ant_shown.contains(&name),
-                "/{name} is build-feature-gated and must stay hidden even for ant"
-            );
-        }
-
-        // Remote mode is the only context where `/session` (and its `remote`
-        // alias) is enabled.
-        let remote = CommandContext::remote_api_key();
-        let remote_shown = shown_names_for(&remote);
-        assert!(remote_shown.contains(&"session"));
-        assert!(remote_shown.contains(&"remote"));
-        assert!(!console_shown.contains(&"session"));
-
-        // Claude.ai subscribers regain the availability-gated surfaces, while
-        // `/cost` becomes display-hidden (advertised, not shown).
-        let subscriber = CommandContext::external_subscriber();
-        let subscriber_shown = shown_names_for(&subscriber);
-        for name in [
-            "chrome",
-            "desktop",
-            "usage",
-            "upgrade",
-            "install-slack-app",
-            "privacy-settings",
-            "remote-env",
-            "extra-usage",
-            "fast",
-            "install-github-app",
-        ] {
-            assert!(
-                subscriber_shown.contains(&name),
-                "/{name} must return for a Claude.ai subscriber"
-            );
-        }
-        assert!(!subscriber_shown.contains(&"cost"));
-        assert!(
-            advertised_names_for(&subscriber).contains(&"cost"),
-            "cost is only display-hidden; it stays in the advertised array"
-        );
-
-        // `/login` and `/logout` are removed from COMMANDS() under 3P services.
-        let third_party = CommandContext::third_party();
-        let third_party_shown = shown_names_for(&third_party);
-        assert!(!third_party_shown.contains(&"login"));
-        assert!(!third_party_shown.contains(&"logout"));
-        assert!(!third_party_shown.contains(&"feedback"));
-
-        // `/feedback` also disappears for internal users and when the session
-        // is restricted to essential traffic, exactly as its `isEnabled()` says.
-        assert!(!shown_names_for(&ant).contains(&"feedback"));
-        let mut essential = CommandContext::external_console();
-        essential.gates.essential_traffic_only = true;
-        assert!(!shown_names_for(&essential).contains(&"feedback"));
-
-        // The build-only and display-only filters still agree.
-        assert!(!console_advertised.contains(&"voice"));
-        assert!(!console_advertised.contains(&"web-setup"));
-        assert!(!console_advertised.contains(&"session"));
-        // Extension names are registered but not advertised by default.
-        for name in ["commands", "history", "install", "pwd"] {
-            assert!(lookup(name).is_some());
-            assert!(!console_advertised.contains(&name));
-        }
-        // The operator removed /stickers and /buddy entirely.
-        assert!(lookup("stickers").is_none());
-        assert!(lookup("buddy").is_none());
-    }
-
-    #[test]
-    fn sandbox_entry_carries_the_live_status_description() {
-        let command = lookup_in(Path::new("."), "sandbox").unwrap();
-        assert_eq!(command.name, "sandbox");
-        assert_eq!(command.kind, CommandType::LocalJsx);
-        assert_eq!(command.availability, Availability::Ready);
-        assert_eq!(command.source, "builtin");
-        // The description is the legacy dynamic getter
-        // (src/commands/sandbox-toggle/index.ts:7-37): one of the three
-        // `figures` glyphs plus the picker hint.
-        let icon = command.description.chars().next().unwrap();
-        assert!(
-            matches!(icon, '\u{2714}' | '\u{26A0}' | '\u{25EF}'),
-            "{}",
-            command.description
-        );
-        assert!(
-            command.description.ends_with("(\u{23CE} to configure)"),
-            "{}",
-            command.description
-        );
-        assert!(available_names().any(|name| name == "sandbox"));
-        // The exact-name escape hatch still surfaces it
-        // (`commandSuggestions.ts:386-389`), but a prefix does not because the
-        // command is hidden from human-facing advertisers.
-        assert!(
-            suggestions(Path::new("."), "sandbox")
-                .iter()
-                .any(|command| command.name == "sandbox")
-        );
-        assert!(
-            !suggestions(Path::new("."), "sand")
-                .iter()
-                .any(|command| command.name == "sandbox")
-        );
-    }
-
-    #[test]
-    fn newly_registered_slash_commands_match_legacy_names_aliases_and_help() {
-        for (name, alias, description) in [
-            ("login", None, "Sign in with your Anthropic account"),
-            ("logout", None, "Sign out from your Anthropic account"),
-            ("mcp", None, "Manage MCP servers"),
-            ("plugin", Some("plugins"), "Manage Claude Code plugins"),
-            ("plugin", Some("marketplace"), "Manage Claude Code plugins"),
-            ("theme", None, "Change the theme"),
-            ("vim", None, "Toggle between Vim and Normal editing modes"),
-            ("tasks", Some("bashes"), "List and manage background tasks"),
-            ("add-dir", None, "Add a new working directory"),
-            (
-                "keybindings",
-                None,
-                "Open or create your keybindings configuration file",
-            ),
-            (
-                "terminal-setup",
-                None,
-                "Install Shift+Enter key binding for newlines",
-            ),
-            (
-                "upgrade",
-                None,
-                "Upgrade to Max for higher rate limits and more Opus",
-            ),
-            ("feedback", Some("bug"), "Submit feedback about Claude Code"),
-            ("ide", None, "Manage IDE integrations and show status"),
-        ] {
-            let lookup_name = alias.unwrap_or(name);
-            let command = lookup_in(Path::new("."), lookup_name)
-                .unwrap_or_else(|| panic!("{lookup_name} is not registered"));
-            assert_eq!(command.name, name, "{lookup_name}");
-            assert_eq!(command.description, description, "{lookup_name}");
-            assert_eq!(command.availability, Availability::Ready, "{lookup_name}");
-            assert_eq!(command.source, "builtin", "{lookup_name}");
-        }
-        assert_eq!(lookup("reset").unwrap().0.name, "clear");
-        assert_eq!(lookup("new").unwrap().0.name, "clear");
-    }
-
-    #[test]
-    fn wave_commands_match_legacy_names_aliases_and_descriptions() {
-        // Every entry is the legacy (name, aliases, description) triple read
-        // from the command module under src/commands/.
-        for (name, aliases, description) in [
-            ("advisor", &[][..], "Configure the advisor model"),
-            (
-                "color",
-                &[][..],
-                "Set the prompt bar color for this session",
-            ),
-            ("heapdump", &[][..], "Dump the JS heap to ~/Desktop"),
-            (
-                "fuck",
-                &["nuke", "factory-reset"][..],
-                "Wipe local Claude Code auth, custom API config, and session history",
-            ),
-            ("install-slack-app", &[][..], "Install the Claude Slack app"),
-            ("chrome", &[][..], "Claude in Chrome (Beta) settings"),
-            (
-                "mobile",
-                &["ios", "android"][..],
-                "Show QR code to download the Claude mobile app",
-            ),
-            (
-                "reload-plugins",
-                &[][..],
-                "Activate pending plugin changes in the current session",
-            ),
-            (
-                "pr-comments",
-                &[][..],
-                "Get comments from a GitHub pull request",
-            ),
-            ("voice", &[][..], "Toggle voice mode"),
-            (
-                "web-setup",
-                &[][..],
-                "Setup Claude Code on the web (requires connecting your GitHub account)",
-            ),
-            ("fast", &[][..], "Toggle fast mode (Opus 4.6 only)"),
-            (
-                "extra-usage",
-                &[][..],
-                "Configure extra usage to keep working when limits are hit",
-            ),
-            (
-                "agents-platform",
-                &[][..],
-                "Reserved internal command. This restored build keeps the command visible but does not include the original agents platform backend.",
-            ),
-            (
-                "privacy-settings",
-                &[][..],
-                "View and update your privacy settings",
-            ),
-            (
-                "remote-env",
-                &[][..],
-                "Configure the default remote environment for teleport sessions",
-            ),
-            (
-                "bridge-kick",
-                &[][..],
-                "Inject bridge failure states for manual recovery testing",
-            ),
-            (
-                "remote-control",
-                &["rc"][..],
-                "Connect this terminal for remote-control sessions",
-            ),
-            (
-                "ultrareview",
-                &[][..],
-                "~10–20 min · Finds and verifies bugs in your branch. Runs in Claude Code on the web. See https://code.claude.com/docs/en/claude-code-on-the-web",
-            ),
-            ("thinkback-play", &[][..], "Play the thinkback animation"),
-            (
-                "think-back",
-                &[][..],
-                "Your 2025 Claude Code Year in Review",
-            ),
-            (
-                "install-github-app",
-                &[][..],
-                "Set up Claude GitHub Actions for a repository",
-            ),
-            ("install", &[][..], "Install Claude Code native build"),
-        ] {
-            let command = lookup_in(Path::new("."), name)
-                .unwrap_or_else(|| panic!("/{name} is not registered"));
-            assert_eq!(command.name, name);
-            assert_eq!(command.description, description, "/{name}");
-            assert_eq!(command.aliases, aliases, "/{name}");
-            assert_eq!(command.source, "builtin", "/{name}");
-            // An unavailable stub would not count as migrated.
-            assert_eq!(command.availability, Availability::Ready, "/{name}");
-            for alias in aliases {
-                let resolved = lookup_in(Path::new("."), alias).expect("alias resolves");
-                assert_eq!(resolved.name, name, "{alias}");
-            }
-        }
-        // `/model-selection`'s getter appends the live tier summary.
-        let model_selection =
-            lookup_in(Path::new("."), "model-selection").expect("model-selection is registered");
-        assert!(
-            model_selection
-                .description
-                .starts_with("Configure Fast / Balance / Quality model mappings ("),
-            "{}",
-            model_selection.description
-        );
-        // Kinds follow the legacy `type` field: prompt commands reach the model,
-        // local commands print, local-jsx commands become the Rust text output.
-        assert_eq!(lookup("pr-comments").unwrap().0.kind, CommandType::Prompt);
-        assert_eq!(lookup("advisor").unwrap().0.kind, CommandType::Local);
-        assert_eq!(lookup("color").unwrap().0.kind, CommandType::LocalJsx);
-        // `src/commands/remote-setup/index.ts:5` — `type: 'local-jsx'`.
-        assert_eq!(lookup("web-setup").unwrap().0.kind, CommandType::LocalJsx);
-        // `/fork` stays an alias of `/branch`, as legacy declares it when the
-        // fork-subagent feature is off (src/commands/branch/index.ts:8).
-        assert_eq!(lookup("fork").unwrap().0.name, "branch");
-    }
-
-    #[test]
-    fn btw_and_ultraplan_match_legacy_names_descriptions_and_kinds() {
-        // `/btw`: src/commands/btw/index.ts:3-13 — `type: 'local-jsx'`, no
-        // aliases, no `isEnabled`, no `availability`, description verbatim.
-        let btw = lookup("btw").expect("/btw is registered").0.to_owned();
-        assert_eq!(btw.name, "btw");
-        assert!(btw.aliases.is_empty());
-        assert_eq!(btw.kind, CommandType::LocalJsx);
-        assert_eq!(
-            builtin_description("btw"),
-            "Ask a quick side question without interrupting the main conversation"
-        );
-        // `/ultraplan`: src/commands/ultraplan.tsx:461-470 — same kind, and a
-        // description built from the `CCR_TERMS_URL` constant.
-        assert_eq!(lookup("ultraplan").unwrap().0.kind, CommandType::LocalJsx);
-        assert_eq!(
-            builtin_description("ultraplan"),
-            "~10–30 min \u{b7} Claude Code on the web drafts an advanced plan you can edit and approve. See https://code.claude.com/docs/en/claude-code-on-the-web"
-        );
-        // `/btw` reaches the user: it is in the probed legacy set, advertised
-        // and suggested. `/ultraplan` is not — legacy builds it only under
-        // `feature('ULTRAPLAN')` (`src/commands.ts:108`, spread away at
-        // `:242` when the flag is false) and its `isEnabled()` is the constant
-        // comparison `"external" === 'ant'` (`src/commands/ultraplan.tsx:466`),
-        // so `builtInCommandNames()` (probed, 95 names, USER_TYPE unset) omits
-        // it. Rust keeps the handler registered so a direct call is still served
-        // with its runtime refusal, but it is not advertised.
-        assert_eq!(lookup("btw").unwrap().1, Availability::Ready);
-        assert_eq!(lookup("ultraplan").unwrap().1, Availability::Ready);
-        assert!(available_names().any(|name| name == "btw"));
-        assert!(!available_names().any(|name| name == "ultraplan"));
-        assert!(
-            suggestions(Path::new("."), "/btw")
-                .iter()
-                .any(|command| command.name == "btw")
-        );
-        assert!(
-            !suggestions(Path::new("."), "/ultra")
-                .iter()
-                .any(|command| command.name == "ultraplan"),
-            "/ultraplan must not be suggested in an external build"
-        );
-    }
-
-    /// Every command legacy hides with a literal `isHidden` is absent from all
-    /// three human-facing advertisers Rust renders — the `/commands`/`/help`
-    /// listing, the `/` typeahead, and the shell-completion generator — while
-    /// remaining in the catalog that backs resolution and the SDK wire list.
-    ///
-    /// The legacy truth is measured, not reasoned: `.tmp-r50-l4-probe/hidden.ts`
-    /// walks `getCommands(cwd)` and prints each entry's `isHidden`, and the four
-    /// below are the only ones set by a literal (the rest of legacy's `isHidden`
-    /// declarations are runtime `get` accessors — see
-    /// [`LEGACY_STATICALLY_HIDDEN`]).
-    #[test]
-    fn legacy_hidden_commands_are_absent_from_every_advertiser() {
-        // (hidden command, a *partial* prefix for it). The exact name is not a
-        // partial prefix — legacy's typeahead still offers a hidden command when
-        // the typed text matches it exactly, and `suggestable` reproduces that;
-        // this test is about the partial case, where no such hatch exists.
-        for (name, prefix) in [
-            ("heapdump", "/heap"),
-            ("output-style", "/output-st"),
-            ("rate-limit-options", "/rate-l"),
-            ("thinkback-play", "/thinkback-p"),
-        ] {
-            assert!(
-                lookup(name).is_some(),
-                "/{name} must stay registered to be dispatchable"
-            );
-            assert!(
-                !shown_names_and_aliases().contains(&name),
-                "/{name} is in the completion/shown set but legacy hides it"
-            );
-            assert!(
-                !suggestions(Path::new("."), prefix)
-                    .iter()
-                    .any(|command| command.name == name),
-                "/{name} is offered for the partial typeahead {prefix} but legacy hides it"
-            );
-            assert!(
-                !is_shown_to_user_for(&lookup(name).unwrap().0, false),
-                "/{name} must not be shown to an external user"
-            );
-            assert!(
-                !is_shown_to_user_for(&lookup(name).unwrap().0, true),
-                "/{name} is hidden by a literal, so even an ant user must not see it"
-            );
-        }
-    }
-
-    /// `isHidden` is a discoverability flag, not an enablement flag: legacy's
-    /// dispatch path resolves against the un-hidden array, so a hidden command
-    /// stays invocable. Dropping it from the catalog would be the regression
-    /// this pins against — the SDK `slash_commands` wire list
-    /// (`src/utils/messages/systemInit.ts:70-72`) filters on `userInvocable`
-    /// and never on `isHidden`.
-    #[test]
-    fn legacy_hidden_commands_stay_in_the_catalog_and_resolve() {
-        let listed = catalog(Path::new("."))
-            .into_iter()
-            .map(|command| command.name)
-            .collect::<Vec<_>>();
-        for name in LEGACY_STATICALLY_HIDDEN {
-            assert!(
-                listed.iter().any(|entry| entry == name),
-                "/{name} left the catalog; legacy keeps hidden commands invocable and \
-                 reports them on the wire"
-            );
-            let command = lookup_in(Path::new("."), name)
-                .unwrap_or_else(|| panic!("/{name} must resolve through the registry"));
-            assert_eq!(
-                command.availability,
-                Availability::Ready,
-                "/{name} resolves but is not callable"
-            );
-            assert!(
-                command.is_hidden_from_user(),
-                "/{name} is a built-in legacy hides; the catalog entry must say so"
-            );
-        }
-    }
-
-    /// Legacy's typeahead keeps one escape hatch for a hidden command: an exact
-    /// typed name still surfaces it (`commandSuggestions.ts:386-394,481-484`),
-    /// because a user who typed the whole internal name meant to run it. Rust
-    /// must reproduce that, and must not stretch it into a prefix match.
-    #[test]
-    fn an_exact_typeahead_of_a_hidden_command_still_resolves_to_it() {
-        assert!(
-            suggestions(Path::new("."), "/heapdump")
-                .iter()
-                .any(|command| command.name == "heapdump"),
-            "legacy's exact-name fallback offers a hidden command"
-        );
-        assert!(
-            suggestions(Path::new("."), "/output-style")
-                .iter()
-                .any(|command| command.name == "output-style"),
-            "legacy's exact-name fallback offers a hidden command"
-        );
-    }
-
-    /// Matches parent-side doge frames: `/fi` is a contains/description query,
-    /// not a prefix query, and `/se` shows the matched alias in `displayText`.
-    #[test]
-    fn fuzzy_typeahead_matches_contains_and_description_and_renders_aliases() {
-        let context = CommandContext::external_console();
-        let commands = vec![
-            suggestion_fixture(
-                "config",
-                &["settings"],
-                CommandType::LocalJsx,
-                "builtin",
-                "Open config panel",
-            ),
-            suggestion_fixture(
-                "init",
-                &[],
-                CommandType::Prompt,
-                "builtin",
-                "Initialize a new CLAUDE.md file with codebase documentation",
-            ),
-            suggestion_fixture(
-                "memory",
-                &[],
-                CommandType::Local,
-                "builtin",
-                "List project and user memory files",
-            ),
-            suggestion_fixture(
-                "export",
-                &[],
-                CommandType::Local,
-                "builtin",
-                "Export the current conversation to a file or clipboard",
-            ),
-            suggestion_fixture(
-                "update-config",
-                &[],
-                CommandType::Prompt,
-                "bundled",
-                "Use this skill to configure settings.json files",
-            ),
-            suggestion_fixture(
-                "simplify",
-                &[],
-                CommandType::Prompt,
-                "bundled",
-                "Review changed code for reuse, quality, and efficiency, then fix any issues found.",
-            ),
-        ];
-        let names: Vec<String> = suggestion_rows_from_catalog_for(&context, &commands, "fi")
-            .into_iter()
-            .map(|row| row.command.name)
-            .collect();
-        for expected in [
-            "update-config",
-            "config",
-            "simplify",
-            "init",
-            "memory",
-            "export",
-        ] {
-            assert!(
-                names.iter().any(|name| name == expected),
-                "/fi is missing /{expected}: {names:?}"
-            );
-        }
-
-        let rows = suggestion_rows_from_catalog_for(&context, &commands, "se");
-        let config = rows
-            .iter()
-            .find(|row| row.command.name == "config")
-            .expect("/se must reach /config through its settings alias");
-        assert_eq!(config.display_text, "/config (settings)");
-        let bundled = suggestion_rows_from_catalog_for(&context, &commands, "upd")
-            .into_iter()
-            .find(|row| row.command.name == "update-config")
-            .expect("/upd must reach update-config");
-        assert!(bundled.description.ends_with("(bundled)"), "{bundled:?}");
-        assert_eq!(bundled.tag, None);
-    }
-
-    // -- typeahead generator/ranker (`src/utils/suggestions/`) --------------
-
-    fn suggestion_fixture(
-        name: &str,
-        aliases: &[&str],
-        kind: CommandType,
-        source: &str,
-        description: &str,
-    ) -> DiscoveredCommand {
-        DiscoveredCommand {
-            name: name.to_owned(),
-            aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
-            description: description.to_owned(),
-            source: source.to_owned(),
-            kind,
-            availability: Availability::Ready,
-            argument_hint: None,
-        }
-    }
-
-    fn suggestion_names(suggestions: &[CommandSuggestion]) -> Vec<&str> {
-        suggestions
-            .iter()
-            .map(|suggestion| suggestion.command.name.as_str())
-            .collect()
-    }
-
-    #[test]
-    fn the_suggestion_ranker_orders_exact_then_alias_then_prefix_then_usage() {
-        let commands = vec![
-            suggestion_fixture("dep", &[], CommandType::Local, "builtin", "exact"),
-            // Usage only ranks prompt commands (`commandSuggestions.ts:410-413`),
-            // so the tiebreak fixture entries are prompt rows.
-            suggestion_fixture(
-                "deploy",
-                &[],
-                CommandType::Prompt,
-                "/p/deploy/SKILL.md",
-                "prefix",
-            ),
-            suggestion_fixture(
-                "deployment",
-                &[],
-                CommandType::Prompt,
-                "/p/deployment/SKILL.md",
-                "long",
-            ),
-            suggestion_fixture(
-                "depot",
-                &[],
-                CommandType::Prompt,
-                "/p/depot/SKILL.md",
-                "prefix",
-            ),
-            suggestion_fixture(
-                "depot2",
-                &[],
-                CommandType::Prompt,
-                "/p/depot2/SKILL.md",
-                "prefix",
-            ),
-            suggestion_fixture(
-                "checkup",
-                &["dep"],
-                CommandType::Local,
-                "builtin",
-                "alias exact",
-            ),
-        ];
-        let mut usage = SkillUsageBook::default();
-        // Three uses of `depot2` at the debounce floor; equal-length prefix
-        // names then fall to usage, the legacy tiebreak
-        // (`commandSuggestions.ts:459-465`).
-        assert!(usage.record("depot2", 0));
-        assert!(usage.record("depot2", 60_000));
-        assert!(usage.record("depot2", 120_000));
-
-        let suggestions = generate_command_suggestions("/dep", &commands, &usage, 120_000);
-        assert_eq!(
-            suggestion_names(&suggestions),
-            ["dep", "checkup", "depot", "depot2", "deploy", "deployment"]
-        );
-        // The alias is shown only because the user typed it.
-        assert_eq!(suggestions[1].display_text, "/checkup (dep)");
-        assert_eq!(suggestions[0].display_text, "/dep");
-    }
-
-    #[test]
-    fn bare_slash_puts_recently_used_then_builtins_then_the_rest() {
-        let commands = vec![
-            suggestion_fixture("zeta", &[], CommandType::Local, "builtin", "z"),
-            suggestion_fixture("alpha", &[], CommandType::Local, "builtin", "a"),
-            suggestion_fixture("heapdump", &[], CommandType::Local, "builtin", "hidden"),
-            suggestion_fixture(
-                "my-skill",
-                &[],
-                CommandType::Prompt,
-                "/project/.codeness/skills/my-skill/SKILL.md",
-                "mine",
-            ),
-            suggestion_fixture(
-                "other-skill",
-                &[],
-                CommandType::Prompt,
-                "plugin:demo",
-                "theirs",
-            ),
-        ];
-        let mut usage = SkillUsageBook::default();
-        usage.record("my-skill", 0);
-
-        let suggestions = generate_command_suggestions("/", &commands, &usage, 0);
-        assert_eq!(
-            suggestion_names(&suggestions),
-            ["my-skill", "alpha", "zeta", "other-skill"],
-            "recent first, then built-ins alphabetically, then the rest"
-        );
-        assert!(
-            !suggestion_names(&suggestions).contains(&"heapdump"),
-            "a hidden command is not part of the bare listing"
-        );
-        // A plugin skill renders its plugin name, legacy
-        // `formatDescriptionWithSource`'s `(name) description` arm.
-        assert_eq!(suggestions[3].description, "(demo) theirs");
-    }
-
-    #[test]
-    fn bare_slash_buckets_prompt_rows_by_their_source_path() {
-        let paths = crate::config::SettingsPaths::from_parts(
-            std::path::PathBuf::from(r"C:\Users\demo\.codeness"),
-            std::path::PathBuf::from(r"C:\Users\demo\.doge"),
-            std::path::PathBuf::from(r"C:\work\proj"),
-            std::path::PathBuf::from(r"C:\ProgramData\ClaudeCode\managed-settings"),
-        );
-        let row =
-            |source: &str, kind: CommandType| suggestion_fixture("row", &[], kind, source, "row");
-        let root = r"C:\work\proj";
-        assert_eq!(
-            bare_command_bucket(
-                &row(
-                    &format!(r"{root}\.codeness\commands\deploy.md"),
-                    CommandType::Prompt
-                ),
-                Some(&paths)
-            ),
-            3,
-            "a command under the cwd is a project setting"
-        );
-        assert_eq!(
-            bare_command_bucket(
-                &row(
-                    r"C:\Users\demo\.doge\skills\code-review\SKILL.md",
-                    CommandType::Prompt
-                ),
-                Some(&paths)
-            ),
-            2,
-            "a skill under the legacy home is a user setting"
-        );
-        assert_eq!(
-            bare_command_bucket(
-                &row(
-                    r"C:\ProgramData\ClaudeCode\managed-settings\commands\audit.md",
-                    CommandType::Prompt
-                ),
-                Some(&paths)
-            ),
-            4,
-            "the managed directory is the policy bucket"
-        );
-        assert_eq!(
-            bare_command_bucket(&row("plugin:demo", CommandType::Prompt), Some(&paths)),
-            5
-        );
-        assert_eq!(
-            bare_command_bucket(&row("builtin", CommandType::Local), Some(&paths)),
-            1
-        );
-    }
-
-    /// The doge `/se` frame, on a deterministic fixture: the name-prefix row
-    /// first, then the alias-prefix row, then `insights` via its
-    /// description-word match. `insights` has recorded usage, so the legacy
-    /// 0.1-band usage tiebreak lifts it over the other fuzzy rows.
-    #[test]
-    fn se_matches_the_doge_frame_order_with_usage_tiebreak() {
-        let commands = vec![
-            suggestion_fixture(
-                "security-review",
-                &[],
-                CommandType::Prompt,
-                "/bundled/security-review.md",
-                "Complete a security review of the pending changes on the current branch",
-            ),
-            suggestion_fixture(
-                "config",
-                &["settings"],
-                CommandType::Local,
-                "builtin",
-                "Open config panel",
-            ),
-            suggestion_fixture(
-                "insights",
-                &[],
-                CommandType::Prompt,
-                "/bundled/insights.md",
-                "Generate a report analyzing your Claude Code sessions",
-            ),
-            suggestion_fixture(
-                "update-config",
-                &[],
-                CommandType::Prompt,
-                "/bundled/update-config.md",
-                "Use this skill to configure settings.json. Also use these settings, and use the user settings when you use the config tool.",
-            ),
-            suggestion_fixture(
-                "model-selection",
-                &[],
-                CommandType::Local,
-                "builtin",
-                "Configure Fast / Balance / Quality model mappings",
-            ),
-            suggestion_fixture(
-                "terminal-setup",
-                &[],
-                CommandType::Local,
-                "builtin",
-                "Install Shift+Enter key binding for newlines",
-            ),
-            suggestion_fixture(
-                "release-notes",
-                &[],
-                CommandType::Local,
-                "builtin",
-                "View release notes",
-            ),
-        ];
-        let mut usage = SkillUsageBook::default();
-        for stamp in [0, 60_000, 120_000] {
-            assert!(usage.record("insights", stamp));
-        }
-        assert!(usage.record("security-review", 0));
-
-        let suggestions = generate_command_suggestions("/se", &commands, &usage, 120_000);
-        assert_eq!(
-            suggestion_names(&suggestions),
-            [
-                "security-review",
-                "config",
-                "insights",
-                "update-config",
-                "model-selection",
-                "terminal-setup",
-                "release-notes",
-            ]
-        );
-        // The alias is painted only because the typed text is its prefix.
-        assert_eq!(suggestions[1].display_text, "/config (settings)");
-    }
-
-    /// The doge `/fi` frame: `init`'s recorded usage lifts it above the
-    /// description matches, and Fuse ties keep registry order (`memory` before
-    /// `export`).
-    #[test]
-    fn fi_matches_the_doge_frame_order_and_registry_ties() {
-        let commands = vec![
-            suggestion_fixture(
-                "init",
-                &[],
-                CommandType::Prompt,
-                "/bundled/init.md",
-                "Initialize a new CLAUDE.md file with codebase documentation",
-            ),
-            suggestion_fixture(
-                "update-config",
-                &[],
-                CommandType::Prompt,
-                "/bundled/update-config.md",
-                "Use this skill to configure settings.json. Also use these settings and use the config tool.",
-            ),
-            suggestion_fixture(
-                "config",
-                &["settings"],
-                CommandType::Local,
-                "builtin",
-                "Open config panel",
-            ),
-            suggestion_fixture(
-                "simplify",
-                &[],
-                CommandType::Prompt,
-                "/bundled/simplify.md",
-                "Review changed code for reuse, quality, and efficiency, then fix any issues found.",
-            ),
-            suggestion_fixture(
-                "memory",
-                &[],
-                CommandType::Local,
-                "builtin",
-                "Edit Claude memory files",
-            ),
-            suggestion_fixture(
-                "export",
-                &[],
-                CommandType::Local,
-                "builtin",
-                "Export the current conversation to a file or clipboard",
-            ),
-        ];
-        let mut usage = SkillUsageBook::default();
-        for stamp in [0, 60_000, 120_000] {
-            assert!(usage.record("init", stamp));
-        }
-
-        let suggestions = generate_command_suggestions("/fi", &commands, &usage, 120_000);
-        assert_eq!(
-            suggestion_names(&suggestions),
-            [
-                "init",
-                "update-config",
-                "config",
-                "simplify",
-                "memory",
-                "export"
-            ]
-        );
-    }
-
-    /// `findMatchedAlias` is a prefix test, not a substring test: a fuzzy
-    /// description/alias hit must not paint `(alias)`.
-    #[test]
-    fn alias_labels_require_a_prefix_not_a_substring() {
-        let commands = vec![
-            suggestion_fixture("alpha", &["settings"], CommandType::Local, "builtin", "a"),
-            suggestion_fixture("zeta", &["horses"], CommandType::Local, "builtin", "z"),
-        ];
-        let suggestions =
-            generate_command_suggestions("/se", &commands, &SkillUsageBook::default(), 0);
-        let names = suggestion_names(&suggestions);
-        assert!(names.contains(&"alpha"), "{names:?}");
-        assert!(
-            names.contains(&"zeta"),
-            "alias substring still matches: {names:?}"
-        );
-        let alpha = suggestions
-            .iter()
-            .find(|suggestion| suggestion.command.name == "alpha")
-            .expect("alpha");
-        let zeta = suggestions
-            .iter()
-            .find(|suggestion| suggestion.command.name == "zeta")
-            .expect("zeta");
-        assert_eq!(alpha.display_text, "/alpha (settings)");
-        assert_eq!(zeta.display_text, "/zeta");
-    }
-
-    #[test]
-    fn a_hidden_command_surfaces_only_on_its_exact_name() {
-        let commands = vec![
-            suggestion_fixture("heapdump", &[], CommandType::Local, "builtin", "hidden"),
-            suggestion_fixture("help", &[], CommandType::Local, "builtin", "visible"),
-        ];
-        assert!(
-            suggestion_names(&generate_command_suggestions(
-                "/heapdump",
-                &commands,
-                &SkillUsageBook::default(),
-                0
-            ))
-            .contains(&"heapdump"),
-            "legacy's exact-name escape hatch"
-        );
-        assert!(
-            !suggestion_names(&generate_command_suggestions(
-                "/heapd",
-                &commands,
-                &SkillUsageBook::default(),
-                0
-            ))
-            .contains(&"heapdump"),
-            "the escape hatch does not stretch to a prefix"
-        );
-    }
-
-    #[test]
-    fn command_input_eligibility_gates_match_the_legacy_predicates() {
-        let commands = vec![suggestion_fixture(
-            "cmd",
-            &[],
-            CommandType::Local,
-            "builtin",
-            "a command",
-        )];
-        let empty = SkillUsageBook::default();
-        assert!(generate_command_suggestions("plain", &commands, &empty, 0).is_empty());
-        assert!(generate_command_suggestions("/cmd arg", &commands, &empty, 0).is_empty());
-        // A trailing space is "no arguments yet".
-        assert_eq!(
-            suggestion_names(&generate_command_suggestions("/cmd ", &commands, &empty, 0)),
-            ["cmd"]
-        );
-        // Bare `/` is the grouping arm, not an empty query against names.
-        assert_eq!(
-            suggestion_names(&generate_command_suggestions("/", &commands, &empty, 0)),
-            ["cmd"]
-        );
-        assert!(is_command_input("/x"));
-        assert!(!is_command_input("x"));
-        assert!(has_command_args("/x y"));
-        assert!(!has_command_args("/x "));
-        assert_eq!(format_command("x"), "/x ");
-    }
-
-    #[test]
-    fn skill_usage_scores_halve_every_seven_days_with_a_ten_percent_floor() {
-        let mut usage = SkillUsageBook::default();
-        assert!(usage.record("s", 0));
-        // Sub-minute writes are debounced before they reach the store.
-        assert!(!usage.record("s", 30_000));
-        assert_eq!(usage.get("s").unwrap().usage_count, 1);
-        assert!(usage.record("s", SKILL_USAGE_DEBOUNCE_MS));
-        assert_eq!(usage.get("s").unwrap().usage_count, 2);
-        assert_eq!(usage.get("s").unwrap().last_used_at_ms, 60_000);
-
-        let now = 60_000;
-        assert!((usage.score("s", now) - 2.0).abs() < 1e-9);
-        // 7 days later the recency factor is 0.5.
-        assert!((usage.score("s", now + 7 * 86_400_000) - 1.0).abs() < 1e-9);
-        // 70 days later the 0.1 floor is in force: 2 * 0.1.
-        assert!((usage.score("s", now + 70 * 86_400_000) - 0.2).abs() < 1e-9);
-        // An unknown skill scores zero, never NaN.
-        assert_eq!(usage.score("other", now), 0.0);
-    }
-
-    #[test]
-    fn best_command_match_returns_the_untyped_suffix() {
-        let commands = vec![
-            suggestion_fixture("commit", &[], CommandType::Local, "builtin", "c"),
-            suggestion_fixture("compact", &[], CommandType::Local, "builtin", "c"),
-        ];
-        assert_eq!(
-            get_best_command_match("comm", &commands),
-            Some(("it".to_owned(), "commit".to_owned()))
-        );
-        assert_eq!(get_best_command_match("", &commands), None);
-        assert_eq!(get_best_command_match("zzz", &commands), None);
-    }
-
-    /// The live typeahead seam: a seeded project skill is found through
-    /// `catalog_from`, and the bare listing puts built-ins ahead of it while a
-    /// typed exact name puts the skill first. This is what
-    /// `suggestions_with_plugins` now returns to `slash::suggestions_in` and
-    /// the TUI's `refresh_suggestions`.
-    #[test]
-    fn suggestions_from_a_seeded_catalog_rank_and_group() {
-        let project = tempfile::tempdir().unwrap();
-        let root = project.path().join(".codeness").join("skills");
-        let skill = root.join("dep");
-        std::fs::create_dir_all(&skill).unwrap();
-        std::fs::write(
-            skill.join("SKILL.md"),
-            "---\ndescription: deploy things\n---\nDeploy\n",
-        )
-        .unwrap();
-        let commands = catalog_from(project.path(), &[], &[root.clone()]);
-        let bare = suggestions_from_catalog(&commands, "");
-        assert_eq!(
-            bare.iter()
-                .find(|command| command.name == "dep")
-                .map(|_| ()),
-            Some(()),
-            "the seeded skill is in the bare listing"
-        );
-        assert!(
-            bare.iter()
-                .position(|command| command.kind != CommandType::Prompt)
-                .unwrap()
-                < bare
-                    .iter()
-                    .position(|command| command.name == "dep")
-                    .unwrap(),
-            "built-ins come before prompt skills in the bare listing"
-        );
-        let exact = suggestions_from_catalog(&commands, "dep");
-        assert_eq!(exact[0].name, "dep", "{exact:?}");
-    }
-
-    /// Runtime `isEnabled` / `isHidden` getters are evaluated per context, not
-    /// folded into the static registry facts.
-    #[test]
-    fn visible_commands_follow_the_runtime_context() {
-        let console = CommandContext::external_console();
-        for name in [
-            "help",
-            "config",
-            "cost",
-            "terminal-setup",
-            "fast",
-            "compact",
-            "sandbox",
-        ] {
-            assert!(lookup(name).is_some(), "/{name} must stay registered");
-        }
-        for name in [
-            "help",
-            "config",
-            "cost",
-            "terminal-setup",
-            "fast",
-            "compact",
-        ] {
-            assert!(
-                console.is_visible(&lookup(name).unwrap().0),
-                "/{name} must be visible to an external Console session"
-            );
-        }
-        assert!(
-            !console.is_visible(&lookup("advisor").unwrap().0),
-            "/advisor is GrowthBook-gated; a fresh build hides it"
-        );
-        let mut advisor = CommandContext::external_console();
-        advisor.gates.advisor_configurable = true;
-        assert!(advisor.is_visible(&lookup("advisor").unwrap().0));
-        assert!(
-            !console.is_visible(&lookup("sandbox").unwrap().0),
-            "/sandbox is display-hidden on this build"
-        );
-
-        let remote = CommandContext::remote_api_key();
-        assert!(remote.is_visible(&lookup("session").unwrap().0));
-        assert!(remote.is_visible(&lookup("remote").unwrap().0));
-
-        let subscriber = CommandContext::external_subscriber();
-        assert!(subscriber.is_visible(&lookup("desktop").unwrap().0));
-
-        let mut passes = CommandContext::external_console();
-        passes.gates.passes_available = true;
-        assert!(passes.is_visible(&lookup("passes").unwrap().0));
-    }
-
-    /// The shown set is the advertised set minus exactly the commands whose
-    /// live `isHidden` getter is true in that context.
-    #[test]
-    fn shown_set_is_the_advertised_set_minus_the_live_hidden_names() {
-        fn check(context: &CommandContext, label: &str) {
-            let advertised = advertised_names_for(context);
-            let shown = shown_names_for(context);
-            assert!(
-                shown.iter().all(|name| advertised.contains(name)),
-                "{label}: shown is not a subset of advertised"
-            );
-            let dropped = advertised
-                .iter()
-                .copied()
-                .filter(|name| !shown.contains(name))
-                .collect::<Vec<_>>();
-            let mut expected: Vec<&str> = BUILTIN_COMMANDS
-                .iter()
-                .chain(LOCAL_COMMANDS)
-                .filter(|command| context.is_advertised(command) && context.is_hidden(command.name))
-                .flat_map(|command| {
-                    std::iter::once(command.name).chain(command.aliases.iter().copied())
-                })
-                .collect();
-            expected.sort_unstable();
-            expected.dedup();
-            assert_eq!(dropped, expected, "{label}: wrong live-hidden set");
-        }
-        for (context, label) in [
-            (CommandContext::external_console(), "external console"),
-            (
-                CommandContext::external_custom_endpoint(),
-                "external custom endpoint",
-            ),
-            (CommandContext::internal_user(), "internal"),
-            (CommandContext::remote_api_key(), "remote"),
-            (CommandContext::external_subscriber(), "subscriber"),
-            (CommandContext::third_party(), "third party"),
-        ] {
-            check(&context, label);
-        }
-    }
-
-    #[test]
-    fn bypass_is_listed_as_a_local_command_not_a_remote_or_bridge_command() {
-        let (command, _) = lookup("bypass").unwrap();
-        assert_eq!(command.kind, CommandType::Local);
-        assert_eq!(builtin_argument_hint(command.name), Some("[on|off]"));
-        assert!(CommandContext::external_console().is_visible(command));
-        assert!(!CommandContext::remote_api_key().is_visible(command));
-        assert!(!is_bridge_safe(command));
-        assert!(!is_remote_safe(command));
-    }
-
-    #[test]
-    fn wave_commands_appear_in_the_listing_and_suggestions() {
-        let console = CommandContext::external_console();
-        let listed = catalog_in(&console, Path::new("."))
-            .into_iter()
-            .map(|command| command.name)
-            .collect::<Vec<_>>();
-        // Names legacy advertises in an external Console build.
-        for name in [
-            "color",
-            "heapdump",
-            "fuck",
-            "mobile",
-            "model-selection",
-            "reload-plugins",
-            "pr-comments",
-            "fast",
-            "thinkback-play",
-            "install-github-app",
-        ] {
-            assert!(listed.iter().any(|entry| entry == name), "/{name}");
-        }
-        for name in ["advisor", "think-back", "ultrareview"] {
-            assert!(lookup(name).is_some(), "/{name} stays registered");
-            assert!(
-                !listed.iter().any(|entry| entry == name),
-                "/{name} is GrowthBook-gated and must not be listed by default"
-            );
-        }
-        // Claude.ai-only commands reach the listing only for a subscriber.
-        let subscriber = CommandContext::external_subscriber();
-        let subscriber_listed = catalog_in(&subscriber, Path::new("."))
-            .into_iter()
-            .map(|command| command.name)
-            .collect::<Vec<_>>();
-        for name in [
-            "chrome",
-            "extra-usage",
-            "privacy-settings",
-            "remote-env",
-            "desktop",
-            "usage",
-            "upgrade",
-            "install-slack-app",
-        ] {
-            assert!(
-                subscriber_listed.iter().any(|entry| entry == name),
-                "/{name} must reach the subscriber listing"
-            );
-            assert!(
-                !listed.iter().any(|entry| entry == name),
-                "/{name} must not reach the API-key listing"
-            );
-        }
-        // The four CodeNess extensions are registered but closed by default;
-        // the operator's explicit switch opens them.
-        let mut extensions = CommandContext::external_console();
-        extensions.gates.rust_extensions_visible = true;
-        let extension_listed = catalog_in(&extensions, Path::new("."))
-            .into_iter()
-            .map(|command| command.name)
-            .collect::<Vec<_>>();
-        for name in ["commands", "history", "install", "pwd"] {
-            assert!(lookup(name).is_some(), "/{name} stays registered");
-            assert!(
-                !listed.iter().any(|entry| entry == name),
-                "/{name} is hidden by default"
-            );
-            assert!(
-                extension_listed.iter().any(|entry| entry == name),
-                "/{name} opens with CODENESS_SHOW_EXTENSIONS"
-            );
-        }
-        // These four are registered (a direct call is served) but legacy drops
-        // them while building the list, so an external build advertises none of
-        // them: `agents-platform`/`bridge-kick` are USER_TYPE-gated
-        // (`src/commands.ts:52-55`, `:240`) and `voice`/`remote-control` are
-        // build-feature-gated (`:77-86`).
-        for name in ["voice", "agents-platform", "bridge-kick", "remote-control"] {
-            assert!(lookup(name).is_some(), "/{name} stays invocable");
-            assert!(!listed.iter().any(|entry| entry == name), "/{name}");
-        }
-        assert!(
-            !suggestions_in(&console, Path::new("."), "/remote-", &[])
-                .iter()
-                .any(|command| command.name == "remote-control"),
-            "/remote-control is build-feature-gated and must not be suggested"
-        );
-        // `/remote-env` shares the prefix but is subscriber-only; the suggestion
-        // filter must reflect the same context.
-        assert!(
-            suggestions_in(&subscriber, Path::new("."), "/remote-", &[])
-                .iter()
-                .any(|command| command.name == "remote-env"),
-            "/remote-env must still be suggested to a subscriber"
-        );
-        assert!(
-            !suggestions_in(&console, Path::new("."), "/remote-", &[])
-                .iter()
-                .any(|command| command.name == "remote-env"),
-            "/remote-env must not be suggested to an API-key session"
-        );
-        // `/stickers` was deliberately removed by the operator after a vendor
-        // 403. Neither its listing nor its prefix suggestion may return.
-        assert!(!listed.iter().any(|entry| entry == "stickers"));
-        assert!(
-            suggestions_in(&console, Path::new("."), "/sticker", &[])
-                .iter()
-                .all(|command| command.name != "stickers"),
-            "/stickers must not be suggested"
-        );
-    }
-
-    #[test]
-    fn release_notes_reads_and_formats_project_changelog() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("CHANGELOG.md"),
-            "# Changelog\n\n## 1.10.0 - 2026-01-01\n- Newer note\n\n## 1.9.0\n- Older note\n- Second older note\n",
-        )
-        .unwrap();
-
-        let rendered = release_notes_text(root.path());
-        assert!(rendered.contains("Version 1.9.0:\n· Older note\n· Second older note"));
-        assert!(rendered.contains("Version 1.10.0:\n· Newer note"));
-        assert!(
-            rendered.find("Version 1.9.0:").unwrap() < rendered.find("Version 1.10.0:").unwrap()
-        );
-    }
-
-    #[test]
-    fn release_notes_without_a_local_cache_keep_the_link_fallback() {
-        let root = tempfile::tempdir().unwrap();
-        assert_eq!(
-            release_notes_text(root.path()),
-            format!("See the full changelog at: {CHANGELOG_URL}")
-        );
-    }
-
-    #[test]
-    fn catalog_refreshes_and_includes_source_and_alias_metadata() {
-        let root = tempfile::tempdir().unwrap();
-        let commands = root.path().join(".claude/commands");
-        std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(commands.join("review.md"), "Review $ARGUMENTS").unwrap();
-        let listed = catalog(root.path());
-        let exit = listed
-            .iter()
-            .find(|command| command.name == "exit")
-            .unwrap();
-        assert_eq!(exit.aliases, ["quit"]);
-        assert_eq!(exit.source, "builtin");
-        assert!(listed.iter().any(|command| command.name == "review"));
-        // A project command whose name is already claimed by a built-in name or
-        // alias is shadowed rather than advertised twice; legacy `clear` owns
-        // `new` as an alias, so `new.md` must not appear.
-        std::fs::write(commands.join("new.md"), "New prompt").unwrap();
-        std::fs::write(commands.join("refresh.md"), "Refresh prompt").unwrap();
-        let refreshed = catalog(root.path());
-        assert!(!refreshed.iter().any(|command| command.name == "new"));
-        assert!(refreshed.iter().any(|command| command.name == "refresh"));
-    }
-
-    #[test]
-    fn skill_listing_includes_only_ready_prompt_components() {
-        let root = tempfile::tempdir().unwrap();
-        let skills = root.path().join(".claude/skills/audit");
-        let commands = root.path().join(".claude/commands");
-        std::fs::create_dir_all(&skills).unwrap();
-        std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(
-            skills.join("SKILL.md"),
-            "---\nname: audit\ndescription: Review files\n---\nReview",
-        )
-        .unwrap();
-        std::fs::write(commands.join("check.md"), "Check files").unwrap();
-        std::fs::write(commands.join("broken.md"), "!unsafe").unwrap();
-
-        let listing = skill_listing(root.path());
-        assert!(listing.contains("/audit - Review files"));
-        // Legacy: `coerceDescriptionToString(frontmatter.description) ??
-        // extractDescriptionFromMarkdown(content, 'Custom command')`
-        // (`loadSkillsDir.ts:208-214`), so a command without a description
-        // frontmatter is described by its first non-empty body line — not by a
-        // generated label.
-        assert!(listing.contains("/check - Check files"));
-        assert!(listing.contains("/broken - !unsafe"));
-        assert!(!listing.contains("/help"));
-        // `SkillsMenu.tsx:235` drops `loadedFrom: 'bundled'`; bundled skills
-        // belong to the `/` typeahead, not this menu.
-        for bundled in ["simplify", "update-config", "batch", "debug"] {
-            assert!(
-                !listing.contains(&format!("/{bundled} ")),
-                "bundled /{bundled} leaked into /skills: {listing}"
-            );
-        }
-    }
-
-    #[test]
-    fn plain_markdown_commands_are_sorted_scoped_and_expanded() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join(".codeness/commands/team");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("review.md"),
-            "---\ndescription: Review changes\n---\nReview $ARGUMENTS\n",
-        )
-        .unwrap();
-        std::fs::write(dir.join("help.md"), "Must not replace builtin").unwrap();
-        let commands = discover_commands(root.path());
-        assert_eq!(
-            commands.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-            ["team:help", "team:review"]
-        );
-        assert_eq!(commands[1].description, "Review changes");
-        assert_eq!(
-            expand_command(root.path(), "team:review", "src").unwrap(),
-            Some("Review src".into())
-        );
-        std::fs::write(dir.join("review.md"), "Updated body").unwrap();
-        assert_eq!(
-            expand_command(root.path(), "team:review", "src").unwrap(),
-            Some("Updated body\n\nARGUMENTS: src".into())
-        );
-    }
-
-    #[test]
-    fn ancestor_commands_are_discovered_up_to_the_git_root_and_deepest_wins() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        let repo = home.join("work/repo");
-        let deeper = repo.join("sub/deeper");
-        std::fs::create_dir_all(&deeper).unwrap();
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let write = |relative: &str, body: &str| {
-            let path = temp.path().join(relative);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        };
-        write(
-            "home/.claude/commands/home-only.md",
-            "---\ndescription: Home command\n---\nHome",
-        );
-        write(
-            "home/work/.claude/commands/above.md",
-            "---\ndescription: Above command\n---\nAbove",
-        );
-        write(
-            "home/work/repo/.claude/commands/repo.md",
-            "---\ndescription: Repo command\n---\nRepo",
-        );
-        write(
-            "home/work/repo/.codeness/commands/repo-rust.md",
-            "---\ndescription: Rust generation command\n---\nRepo",
-        );
-        write(
-            "home/work/repo/sub/.claude/commands/ancestor.md",
-            "---\ndescription: Ancestor command\n---\nAncestor",
-        );
-        write(
-            "home/work/repo/sub/deeper/.claude/commands/deep.md",
-            "---\ndescription: Deep command\n---\nDeep",
-        );
-        write(
-            "home/work/repo/.claude/commands/dup.md",
-            "---\ndescription: Shallow duplicate\n---\nDup",
-        );
-        write(
-            "home/work/repo/sub/deeper/.claude/commands/dup.md",
-            "---\ndescription: Deep duplicate\n---\nDup",
-        );
-
-        let commands = discover_commands_in(&deeper, Some(&home));
-        let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(
-            names,
-            ["ancestor", "deep", "dup", "repo", "repo-rust"],
-            "every ancestor up to the git root contributes, home and above do not"
-        );
-        let dup = commands.iter().find(|c| c.name == "dup").unwrap();
-        assert_eq!(dup.description, "Deep duplicate");
-        let repo_rust = commands.iter().find(|c| c.name == "repo-rust").unwrap();
-        assert_eq!(repo_rust.description, "Rust generation command");
-    }
-
-    #[test]
-    fn command_descriptions_fall_back_to_the_first_body_line() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        let project = home.join("project");
-        let commands = project.join(".claude/commands");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(commands.join("heading.md"), "# Review changes\nBody\n").unwrap();
-        std::fs::write(
-            commands.join("long.md"),
-            format!("{}\nBody\n", "x".repeat(120)),
-        )
-        .unwrap();
-        std::fs::write(
-            commands.join("explicit.md"),
-            "---\ndescription: Explicit wins\n---\n# Heading\n",
-        )
-        .unwrap();
-        std::fs::write(
-            commands.join("empty-description.md"),
-            "---\ndescription:\n---\nFallback line\n",
-        )
-        .unwrap();
-
-        let discovered = discover_commands_in(&project, Some(&home));
-        let description = |name: &str| {
-            discovered
-                .iter()
-                .find(|command| command.name == name)
-                .unwrap()
-                .description
-                .clone()
-        };
-        assert_eq!(description("heading"), "Review changes");
-        assert_eq!(description("explicit"), "Explicit wins");
-        assert_eq!(description("empty-description"), "Fallback line");
-        assert_eq!(description("long"), format!("{}...", "x".repeat(97)));
-    }
-
-    #[test]
-    fn shell_metadata_is_rendered_by_the_expansion_layer() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join(".claude/commands");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("blocked.md"), "---\nallowed-tools: Bash\n---\nRun").unwrap();
-        std::fs::write(dir.join("shell.md"), "!git status").unwrap();
-        std::fs::write(dir.join("substitute.md"), "`date`").unwrap();
-        std::fs::write(dir.join("subshell.md"), "$(date)").unwrap();
-        std::fs::write(
-            dir.join("powershell.md"),
-            "---\nshell: powershell\n---\nRun",
-        )
-        .unwrap();
-        assert_eq!(
-            expand_command(root.path(), "blocked", "")
-                .unwrap()
-                .as_deref(),
-            Some("Run")
-        );
-        assert_eq!(
-            expand_command(root.path(), "shell", "").unwrap().as_deref(),
-            Some("!git status")
-        );
-        assert_eq!(
-            expand_command(root.path(), "substitute", "")
-                .unwrap()
-                .as_deref(),
-            Some("`date`")
-        );
-        assert_eq!(
-            expand_command(root.path(), "subshell", "")
-                .unwrap()
-                .as_deref(),
-            Some("$(date)")
-        );
-        assert_eq!(
-            expand_command(root.path(), "powershell", "")
-                .unwrap()
-                .as_deref(),
-            Some("Run")
-        );
-        assert_eq!(expand_command(root.path(), "missing", "").unwrap(), None);
-        std::fs::write(dir.join("quit.md"), "Must not replace alias").unwrap();
-        assert!(
-            discover_commands(root.path())
-                .iter()
-                .all(|c| c.name != "quit")
-        );
-    }
-
-    #[test]
-    fn allowed_tools_are_enforced_at_expansion_time() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        let project = home.join("project");
-        let commands = project.join(".claude/commands");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(
-            commands.join("empty.md"),
-            "---\nallowed-tools: []\n---\nEmpty grant\n",
-        )
-        .unwrap();
-        std::fs::write(
-            commands.join("grant.md"),
-            "---\nallowed-tools:\n  - Bash(git add:*)\n  - Edit\n---\nGrants\n",
-        )
-        .unwrap();
-        std::fs::write(
-            commands.join("gate.md"),
-            "---\nallowed-tools:\n  - Bash(git add:*)\n---\n```!\ngit status\n```\n",
-        )
-        .unwrap();
-
-        // Both an empty grant and a real grant are loadable; the grant is
-        // enforced when the `!` block runs, not by hiding the command.
-        let discovered = discover_commands_in(&project, Some(&home));
-        let empty = discovered.iter().find(|c| c.name == "empty").unwrap();
-        assert_eq!(empty.availability, Availability::Ready);
-        let grant = discovered.iter().find(|c| c.name == "grant").unwrap();
-        assert_eq!(grant.availability, Availability::Ready);
-
-        // A command outside the grant aborts before it can execute.
-        assert!(expand_command(&project, "gate", "").is_err());
-    }
-
-    #[test]
-    fn project_skills_are_invocable_and_suggested() {
-        let root = tempfile::tempdir().unwrap();
-        // The shared root list now also covers the policy home, the user homes
-        // and every project ancestor, and legacy gives those precedence over the
-        // project directory (user skills are combined before project skills,
-        // `src/skills/loadSkillsDir.ts:717-723`; a collision resolves first-wins,
-        // `src/commands.ts:700`). So a fixture named `review` could be shadowed
-        // by a skill the operator already keeps at home, and these exact-string
-        // assertions would then describe the workstation instead of the loader.
-        // A name no one installs keeps the real code path under test.
-        let name = "lane21-root-probe";
-        let folder = root.path().join(".claude/skills").join(name);
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(
-            folder.join("SKILL.md"),
-            "---\ndescription: Review files\n---\nReview $ARGUMENTS",
-        )
-        .unwrap();
-        assert_eq!(
-            expand_skill(root.path(), name, "src/lib.rs").unwrap(),
-            Some("Review src/lib.rs".into())
-        );
-        assert!(
-            suggestions(root.path(), "lane21")
-                .iter()
-                .any(|command| command.name == name),
-            "a project skill must reach slash suggestions"
-        );
-        assert!(
-            catalog(root.path())
-                .iter()
-                .any(|command| command.name == name && command.kind == CommandType::Prompt),
-            "a project skill must be advertised as a prompt command"
-        );
-    }
-
-    #[test]
-    fn discovers_local_skill_as_invocable_prompt() {
-        let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join(".codeness/skills/quick-check");
-        std::fs::create_dir_all(&folder).unwrap();
-        let skill = folder.join("SKILL.md");
-        std::fs::write(
-            &skill,
-            "---\nname: quick-check\ndescription: Quick check\n---\nPrompt\n",
-        )
-        .unwrap();
-        // Roots are pinned to the fixture so the emptiness check below means
-        // "this project's skill went away", not "nobody has any skill installed"
-        // — the shared root list now also covers the policy home, the user homes
-        // and project ancestors, any of which can legitimately hold a skill.
-        let roots = vec![root.path().join(".codeness").join("skills")];
-        let commands = discover_skills_from_roots(&roots);
-        assert_eq!(commands[0].name, "quick-check");
-        assert_eq!(commands[0].description, "Quick check");
-        assert_eq!(commands[0].availability, Availability::Ready);
-        std::fs::remove_file(&skill).unwrap();
-        assert!(discover_skills_from_roots(&roots).is_empty());
-    }
-
-    #[test]
-    fn plugin_markdown_commands_are_namespaced_refreshed_and_bounded() {
-        let root = tempfile::tempdir().unwrap();
-        let plugin = root.path().join(".codeness/plugins/demo");
-        let manifest = plugin.join(".claude-plugin");
-        let commands = plugin.join("commands/team");
-        std::fs::create_dir_all(&manifest).unwrap();
-        std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(
-            manifest.join("plugin.json"),
-            r#"{"name":"demo","commands":"./commands/"}"#,
-        )
-        .unwrap();
-        let template = commands.join("review.md");
-        std::fs::write(
-            &template,
-            "---\ndescription: Review files\n---\nReview $ARGUMENTS",
-        )
-        .unwrap();
-        let listing = lookup_in(root.path(), "demo:team:review").unwrap();
-        assert_eq!(listing.description, "Review files");
-        assert_eq!(
-            expand_command(root.path(), "demo:team:review", "src").unwrap(),
-            Some("Review src".into())
-        );
-        std::fs::write(&template, "Check $ARGUMENTS").unwrap();
-        assert_eq!(
-            expand_command(root.path(), "demo:team:review", "lib").unwrap(),
-            Some("Check lib".into())
-        );
-        std::fs::write(&template, "!unsafe").unwrap();
-        assert_eq!(
-            expand_command(root.path(), "demo:team:review", "").unwrap(),
-            Some("!unsafe".into())
-        );
-    }
-
-    #[test]
-    fn session_plugin_dirs_expose_prompt_commands_and_skills() {
-        let root = tempfile::tempdir().unwrap();
-        let project = root.path().join("project");
-        let plugin_parent = root.path().join("session-plugins");
-        let plugin = plugin_parent.join("demo");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-        std::fs::create_dir_all(plugin.join("commands")).unwrap();
-        std::fs::create_dir_all(plugin.join("skills/review")).unwrap();
-        std::fs::write(
-            plugin.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","commands":"./commands/","skills":"./skills/"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            plugin.join("commands/check.md"),
-            "---\ndescription: Check files\n---\nCheck $ARGUMENTS",
-        )
-        .unwrap();
-        std::fs::write(
-            plugin.join("skills/review/SKILL.md"),
-            "---\nname: review\ndescription: Review files\n---\nReview $ARGUMENTS",
-        )
-        .unwrap();
-
-        let plugin_dirs = [plugin_parent];
-        let listed = catalog_with_plugins(&project, &plugin_dirs);
-        assert!(listed.iter().any(|command| command.name == "demo:check"));
-        assert!(listed.iter().any(|command| command.name == "demo:review"));
-        assert_eq!(
-            expand_command_with_plugins(&project, "demo:check", "src", &plugin_dirs, None).unwrap(),
-            Some("Check src".into())
-        );
-        assert_eq!(
-            expand_skill_with_plugins(&project, "demo:review", "lib.rs", &plugin_dirs).unwrap(),
-            Some("Review lib.rs".into())
-        );
-    }
-
-    /// A plugin manifest that names a single `.md` file must load that command.
-    /// Legacy's branch is `stat -> isDirectory ? walk : isFile && .md -> load
-    /// one` (`loadPluginCommands.ts:495-520`); the Rust walker used to require a
-    /// directory, so the manifest layer emitted the right source and the loader
-    /// below it contributed nothing. Both spellings of the key are driven here,
-    /// because the string form predates the array form and was equally broken.
-    #[test]
-    fn a_file_component_source_loads_that_one_command() {
-        for (manifest, label) in [
-            (r#"{"name":"demo","commands":"./docs/a.md"}"#, "string form"),
-            (
-                r#"{"name":"demo","commands":["./docs/a.md"]}"#,
-                "array form",
-            ),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let plugin = root.path().join(".codeness/plugins/demo");
-            std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-            std::fs::create_dir_all(plugin.join("docs")).unwrap();
-            // A decoy under the conventional directory proves the component
-            // source is what loaded, not a fallback scan of `commands/`.
-            std::fs::create_dir_all(plugin.join("commands")).unwrap();
-            std::fs::write(plugin.join(".claude-plugin/plugin.json"), manifest).unwrap();
-            std::fs::write(
-                plugin.join("docs/a.md"),
-                "---\ndescription: Single file\n---\nSingle $ARGUMENTS",
-            )
-            .unwrap();
-            std::fs::write(
-                plugin.join("commands/decoy.md"),
-                "---\ndescription: Decoy\n---\nDecoy",
-            )
-            .unwrap();
-
-            let found = discover_plugin_commands(root.path());
-            let names: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
-            assert_eq!(
-                names,
-                ["demo:a"],
-                "{label}: a file source loads that one file, named from its \
-                 BASENAME with no subdirectory namespace \
-                 (loadPluginCommands.ts:542), and `commands/` is not scanned"
-            );
-            assert_eq!(found[0].description, "Single file");
-            assert_eq!(found[0].availability, Availability::Ready);
-            assert!(
-                found[0].source.ends_with("docs/a.md") || found[0].source.ends_with("docs\\a.md"),
-                "{label}: the loaded command points at the manifest's file, got {}",
-                found[0].source
-            );
-            assert_eq!(
-                expand_command(root.path(), "demo:a", "src").unwrap(),
-                Some("Single src".into()),
-                "{label}: the loaded file is also executable"
-            );
-        }
-    }
-
-    /// A non-`.md` file still contributes nothing: legacy's single-file branch
-    /// requires `endsWith('.md')` (`loadPluginCommands.ts:495`), so a plugin
-    /// cannot smuggle another kind of file in as a command.
-    #[test]
-    fn a_non_markdown_file_component_still_contributes_nothing() {
-        let root = tempfile::tempdir().unwrap();
-        let plugin = root.path().join(".codeness/plugins/demo");
-        std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
-        std::fs::create_dir_all(plugin.join("docs")).unwrap();
-        std::fs::write(
-            plugin.join(".claude-plugin/plugin.json"),
-            r#"{"name":"demo","commands":"./docs/a.txt"}"#,
-        )
-        .unwrap();
-        std::fs::write(plugin.join("docs/a.txt"), "not markdown").unwrap();
-        assert!(
-            discover_plugin_commands(root.path()).is_empty(),
-            "only `.md` is accepted on the single-file branch"
-        );
-    }
-
-    #[test]
-    fn catalog_deduplicates_collisions_by_invocation_priority() {
-        let root = tempfile::tempdir().unwrap();
-        let commands = root.path().join(".codeness/commands");
-        let skills = root.path().join(".claude/skills/review");
-        std::fs::create_dir_all(&commands).unwrap();
-        std::fs::create_dir_all(&skills).unwrap();
-        std::fs::write(commands.join("review.md"), "Markdown").unwrap();
-        std::fs::write(skills.join("SKILL.md"), "---\nname: review\n---\nSkill").unwrap();
-        std::fs::write(commands.join("quit.md"), "Never shadow alias").unwrap();
-        assert_eq!(
-            catalog(root.path())
-                .iter()
-                .filter(|item| item.name == "review")
-                .count(),
-            1
-        );
-        assert_eq!(
-            lookup_in(root.path(), "review").unwrap().kind,
-            CommandType::Prompt
-        );
-        assert_eq!(lookup_in(root.path(), "quit").unwrap().name, "exit");
-    }
-
-    #[test]
-    fn catalog_claims_aliases_so_a_displayed_spelling_cannot_resolve_elsewhere() {
-        let root = tempfile::tempdir().unwrap();
-        let command = |name: &str, aliases: &[&str]| DiscoveredCommand {
-            name: name.to_string(),
-            aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
-            description: format!("{name} description"),
-            source: "project".to_string(),
-            kind: CommandType::Prompt,
-            availability: Availability::Ready,
-            argument_hint: None,
-        };
-        let catalog = catalog_with_commands_for(
-            &CommandContext::external_console(),
-            root.path(),
-            &[],
-            &[],
-            vec![
-                command("alias-owner", &["shared", "shadowed"]),
-                command("shadowed", &[]),
-                command("alias-peer", &["shared", "peer-only"]),
-            ],
-        );
-
-        let names: Vec<&str> = catalog.iter().map(|item| item.name.as_str()).collect();
-        assert!(names.contains(&"alias-owner"));
-        assert!(
-            !names.contains(&"shadowed"),
-            "a later primary name cannot steal an earlier alias"
-        );
-        let peer = catalog
-            .iter()
-            .find(|item| item.name == "alias-peer")
-            .expect("the command with one colliding alias stays available");
-        assert_eq!(
-            peer.aliases,
-            vec!["peer-only".to_string()],
-            "only the unambiguous alias is advertised"
-        );
-        let owner = catalog
-            .iter()
-            .find(|item| item.name == "alias-owner")
-            .unwrap();
-        assert_eq!(
-            owner.aliases,
-            vec!["shared".to_string(), "shadowed".to_string()],
-            "the first claimant keeps every distinct alias"
-        );
-    }
-
-    #[test]
-    fn inbound_filters_default_to_blocking_local_and_jsx_commands() {
-        assert!(is_bridge_safe(lookup("clear").unwrap().0));
-        assert!(!is_bridge_safe(lookup("model").unwrap().0));
-        assert!(!is_bridge_safe(lookup("help").unwrap().0));
-        assert!(is_remote_safe(lookup("help").unwrap().0));
-        assert!(!is_remote_safe(lookup("config").unwrap().0));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

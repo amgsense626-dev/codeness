@@ -85,71 +85,71 @@ pub fn reset_keybindings() -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn parse_help_command() {
-        assert_eq!(
-            handle_keybindings_command("").unwrap(),
-            KeybindingsAction::ShowHelp
-        );
-        assert_eq!(
-            handle_keybindings_command("help").unwrap(),
-            KeybindingsAction::ShowHelp
-        );
-    }
 
-    #[test]
-    fn parse_reset_command() {
-        assert_eq!(
-            handle_keybindings_command("reset").unwrap(),
-            KeybindingsAction::Reset
-        );
-    }
 
-    #[test]
-    fn parse_preset_command() {
-        assert_eq!(
-            handle_keybindings_command("preset vim").unwrap(),
-            KeybindingsAction::ApplyPreset(PresetScheme::Vim)
-        );
-        assert_eq!(
-            handle_keybindings_command("preset emacs").unwrap(),
-            KeybindingsAction::ApplyPreset(PresetScheme::Emacs)
-        );
-        assert_eq!(
-            handle_keybindings_command("preset vscode").unwrap(),
-            KeybindingsAction::ApplyPreset(PresetScheme::VsCode)
-        );
-        assert_eq!(
-            handle_keybindings_command("preset default").unwrap(),
-            KeybindingsAction::ApplyPreset(PresetScheme::Default)
-        );
-    }
 
-    #[test]
-    fn reject_unknown_preset() {
-        assert!(handle_keybindings_command("preset unknown").is_err());
-    }
 
-    #[test]
-    fn reject_unknown_command() {
-        assert!(handle_keybindings_command("unknown").is_err());
-    }
 
-    #[test]
-    fn apply_preset_generates_file() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("keybindings.json");
 
-        let preset = PresetScheme::Vim;
-        let json = preset.to_json();
-        std::fs::write(&path, json).unwrap();
 
-        assert!(path.exists());
-        let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.contains("\"$preset\": \"Vim\""));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

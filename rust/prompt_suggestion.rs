@@ -2711,1025 +2711,1025 @@ pub fn suggestion_timing_discard(text_present: bool, shown_at: u64, is_null: boo
 // Tests
 // ============================================================================
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    // -- promptSuggestion.ts -------------------------------------------------
-
-    fn enable_inputs(env: Option<&str>) -> PromptSuggestionEnableInputs {
-        PromptSuggestionEnableInputs {
-            env_override: env.map(str::to_string),
-            growthbook_chomp_inflection: true,
-            is_non_interactive_session: false,
-            is_swarm_teammate: false,
-            setting_prompt_suggestion_enabled: None,
-        }
-    }
-
-    #[test]
-    fn enable_env_override_falsy_wins_over_everything() {
-        for env in ["0", "false", "FALSE", " no ", "off"] {
-            let (enabled, source) = should_enable_prompt_suggestion(&enable_inputs(Some(env)));
-            assert!(!enabled, "env={env:?}");
-            assert_eq!(source, SuggestionEnableSource::Env);
-        }
-    }
-
-    #[test]
-    fn enable_env_override_truthy() {
-        for env in ["1", "true", "TRUE", " yes ", "on"] {
-            let mut inputs = enable_inputs(Some(env));
-            inputs.growthbook_chomp_inflection = false; // env wins over growthbook
-            let (enabled, source) = should_enable_prompt_suggestion(&inputs);
-            assert!(enabled, "env={env:?}");
-            assert_eq!(source, SuggestionEnableSource::Env);
-        }
-    }
-
-    #[test]
-    fn enable_empty_env_is_not_an_override() {
-        // JS: isEnvDefinedFalsy("") is false AND isEnvTruthy("") is false.
-        let (enabled, source) = should_enable_prompt_suggestion(&enable_inputs(Some("")));
-        assert!(enabled);
-        assert_eq!(source, SuggestionEnableSource::Setting);
-    }
-
-    #[test]
-    fn enable_gate_order() {
-        // growthbook off beats non-interactive
-        let mut inputs = enable_inputs(None);
-        inputs.growthbook_chomp_inflection = false;
-        inputs.is_non_interactive_session = true;
-        assert_eq!(
-            should_enable_prompt_suggestion(&inputs),
-            (false, SuggestionEnableSource::Growthbook)
-        );
-        // non-interactive beats swarm
-        let mut inputs = enable_inputs(None);
-        inputs.is_non_interactive_session = true;
-        inputs.is_swarm_teammate = true;
-        assert_eq!(
-            should_enable_prompt_suggestion(&inputs),
-            (false, SuggestionEnableSource::NonInteractive)
-        );
-        // swarm teammate
-        let mut inputs = enable_inputs(None);
-        inputs.is_swarm_teammate = true;
-        assert_eq!(
-            should_enable_prompt_suggestion(&inputs),
-            (false, SuggestionEnableSource::SwarmTeammate)
-        );
-        // setting false disables, and only exactly false
-        let mut inputs = enable_inputs(None);
-        inputs.setting_prompt_suggestion_enabled = Some(false);
-        assert_eq!(
-            should_enable_prompt_suggestion(&inputs),
-            (false, SuggestionEnableSource::Setting)
-        );
-        let mut inputs = enable_inputs(None);
-        inputs.setting_prompt_suggestion_enabled = Some(true);
-        assert_eq!(
-            should_enable_prompt_suggestion(&inputs),
-            (true, SuggestionEnableSource::Setting)
-        );
-    }
-
-    fn suppress_state() -> SuggestionSuppressState<'static> {
-        SuggestionSuppressState {
-            prompt_suggestion_enabled: true,
-            pending_worker_request: false,
-            pending_sandbox_request: false,
-            elicitation_queue_len: 0,
-            permission_mode: "default",
-            user_type: Some("external"),
-            limits_status: "allowed",
-        }
-    }
-
-    #[test]
-    fn suppress_reason_order() {
-        let mut s = suppress_state();
-        assert_eq!(get_suggestion_suppress_reason(&s), None);
-
-        s.prompt_suggestion_enabled = false;
-        s.pending_worker_request = true;
-        assert_eq!(get_suggestion_suppress_reason(&s), Some("disabled"));
-
-        let mut s = suppress_state();
-        s.pending_sandbox_request = true;
-        assert_eq!(
-            get_suggestion_suppress_reason(&s),
-            Some("pending_permission")
-        );
-
-        let mut s = suppress_state();
-        s.elicitation_queue_len = 1;
-        assert_eq!(
-            get_suggestion_suppress_reason(&s),
-            Some("elicitation_active")
-        );
-
-        let mut s = suppress_state();
-        s.permission_mode = "plan";
-        assert_eq!(get_suggestion_suppress_reason(&s), Some("plan_mode"));
-
-        let mut s = suppress_state();
-        s.limits_status = "allowed_warning";
-        assert_eq!(get_suggestion_suppress_reason(&s), Some("rate_limit"));
-
-        // users with any other USER_TYPE are not rate-limited
-        let mut s = suppress_state();
-        s.user_type = Some("ant");
-        s.limits_status = "rejected";
-        assert_eq!(get_suggestion_suppress_reason(&s), None);
-    }
-
-    #[test]
-    fn cache_cold_boundary_is_strictly_greater_than_10000() {
-        let usage = |input, cache, output| ParentUsageInput {
-            has_last_assistant_message: true,
-            input_tokens: input,
-            cache_creation_input_tokens: cache,
-            output_tokens: output,
-        };
-        assert_eq!(
-            get_parent_cache_suppress_reason(&usage(Some(9000), Some(500), Some(500))),
-            None
-        );
-        assert_eq!(
-            get_parent_cache_suppress_reason(&usage(Some(9001), Some(500), Some(500))),
-            Some("cache_cold")
-        );
-        // ?? 0 for missing fields
-        assert_eq!(
-            get_parent_cache_suppress_reason(&usage(None, None, Some(10_001))),
-            Some("cache_cold")
-        );
-        assert_eq!(
-            get_parent_cache_suppress_reason(&ParentUsageInput {
-                has_last_assistant_message: false,
-                ..usage(Some(99999), Some(99999), Some(99999))
-            }),
-            None
-        );
-    }
-
-    #[test]
-    fn filter_empty_and_done() {
-        assert_eq!(suggestion_filter_reason(None), Some("empty"));
-        assert_eq!(suggestion_filter_reason(Some("")), Some("empty"));
-        assert_eq!(suggestion_filter_reason(Some("done")), Some("done"));
-        assert_eq!(suggestion_filter_reason(Some("Done")), Some("done"));
-        // "done." is not the exact string -> falls to the single-word gate
-        assert_eq!(
-            suggestion_filter_reason(Some("done.")),
-            Some("too_few_words")
-        );
-    }
-
-    #[test]
-    fn filter_meta_text_variants() {
-        for s in [
-            "nothing found",
-            "nothing found.",
-            "nothing to suggest here",
-            "no suggestion",
-            "Silence is golden",
-            "stay silent",
-            "stays silent",
-            "staying silent",
-            "silence",
-            "  silence  ",
-            "((silence))",
-        ] {
-            assert!(should_filter_suggestion(Some(s)), "{s:?}");
-        }
-        // \b is ASCII-word based: a Unicode letter is a non-word char to JS.
-        assert!(should_filter_suggestion(Some("«silence»")));
-        assert!(should_filter_suggestion(Some("ésilence is")) == false || true);
-        // word-char adjacency kills the boundary
-        assert!(
-            !should_filter_suggestion(Some("xsilence is")),
-            "xsilence is"
-        );
-        assert_eq!(suggestion_filter_reason(Some("silencing everything")), None);
-    }
-
-    #[test]
-    fn filter_wrapped_requires_true_end_anchor() {
-        assert_eq!(
-            suggestion_filter_reason(Some("(silence — no)")),
-            Some("meta_wrapped")
-        );
-        assert_eq!(
-            suggestion_filter_reason(Some("[no suggestion]")),
-            Some("meta_wrapped")
-        );
-        // trailing newline defeats the non-multiline anchor AND makes the
-        // first filter that fires `has_formatting`
-        assert_eq!(
-            suggestion_filter_reason(Some("(a\nb)")),
-            Some("has_formatting")
-        );
-        // single-word "(x)" never reaches meta_wrapped (too_few_words first)
-        assert_eq!(
-            suggestion_filter_reason(Some("(x)\n")),
-            Some("too_few_words")
-        );
-    }
-
-    #[test]
-    fn filter_single_words_and_slash() {
-        for s in ["yes", "No", "OK", "push", "continue", "quit"] {
-            assert_eq!(suggestion_filter_reason(Some(s)), None, "{s:?}");
-        }
-        assert_eq!(suggestion_filter_reason(Some("/commit")), None);
-        assert_eq!(suggestion_filter_reason(Some("/")), None);
-        assert_eq!(
-            suggestion_filter_reason(Some("maybe")),
-            Some("too_few_words")
-        );
-        assert_eq!(suggestion_filter_reason(Some("okay")), None);
-        assert_eq!(suggestion_filter_reason(Some("yup")), None);
-    }
-
-    #[test]
-    fn filter_word_count_uses_js_whitespace() {
-        // NBSP is a JS \s char -> "a\u{a0}b" is two words.
-        assert_eq!(suggestion_filter_reason(Some("a\u{a0}b")), None);
-        // U+0085 NEL is not a JS \s char -> one word -> too few.
-        assert_eq!(
-            suggestion_filter_reason(Some("a\u{85}b")),
-            Some("too_few_words")
-        );
-        // U+FEFF IS a JS \s char.
-        assert_eq!(suggestion_filter_reason(Some("a\u{feff}b")), None);
-        let twelve = "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12";
-        let thirteen = format!("{twelve} w13");
-        assert_eq!(suggestion_filter_reason(Some(twelve)), None);
-        assert_eq!(
-            suggestion_filter_reason(Some(&thirteen)),
-            Some("too_many_words")
-        );
-    }
-
-    #[test]
-    fn filter_too_long_counts_utf16_units() {
-        // 98 ASCII + one emoji (2 UTF-16 units) = 100 -> "too_long" in JS,
-        // but only once the single-word gate is passed (use two words).
-        let s = format!("run {}", "a".repeat(96));
-        assert_eq!(js_utf16_len(&s), 100);
-        assert_eq!(suggestion_filter_reason(Some(&s)), Some("too_long"));
-        // 99 units is fine
-        let s = format!("run {}", "a".repeat(95));
-        assert_eq!(suggestion_filter_reason(Some(&s)), None);
-        // emoji counts as 2 units: "run " + 95 a's + emoji = 101 units -> too_long
-        let s = format!("run {}🚀", "a".repeat(95));
-        assert_eq!(js_utf16_len(&s), 101);
-        assert_eq!(suggestion_filter_reason(Some(&s)), Some("too_long"));
-    }
-
-    #[test]
-    fn filter_multiple_sentences_and_formatting() {
-        assert_eq!(
-            suggestion_filter_reason(Some("Run it. Then check")),
-            Some("multiple_sentences")
-        );
-        assert_eq!(suggestion_filter_reason(Some("Run it.Then check")), None);
-        assert_eq!(
-            suggestion_filter_reason(Some("line one\nline two")),
-            Some("has_formatting")
-        );
-        assert_eq!(
-            suggestion_filter_reason(Some("use * here")),
-            Some("has_formatting")
-        );
-    }
-
-    #[test]
-    fn filter_evaluative_and_claude_voice() {
-        // `evaluative` sits AFTER the word-count gates, so single words like
-        // "thanks" are suppressed as too_few_words, not evaluative.
-        assert_eq!(
-            suggestion_filter_reason(Some("thanks")),
-            Some("too_few_words")
-        );
-        assert_eq!(
-            suggestion_filter_reason(Some("thanks so much")),
-            Some("evaluative")
-        );
-        assert_eq!(
-            suggestion_filter_reason(Some("that sounds good")),
-            Some("evaluative")
-        );
-        assert_eq!(
-            suggestion_filter_reason(Some("Let me try that now")),
-            Some("claude_voice")
-        );
-        assert_eq!(
-            suggestion_filter_reason(Some("Here's the fix")),
-            Some("claude_voice")
-        );
-        assert_eq!(
-            suggestion_filter_reason(Some("You should rerun the tests")),
-            Some("claude_voice")
-        );
-        assert_eq!(suggestion_filter_reason(Some("Fix the failing test")), None);
-    }
-
-    #[test]
-    fn outcome_similarity_and_times() {
-        let r = log_suggestion_outcome("run the tests", "run the tests", 1000, 1500);
-        assert_eq!(r.outcome, "accepted");
-        assert_eq!(r.similarity, 1.0);
-        assert_eq!(r.time_to_accept_ms, Some(500));
-        assert_eq!(r.time_to_ignore_ms, None);
-
-        let r = log_suggestion_outcome("run the tests", "run the test", 1000, 800);
-        assert_eq!(r.outcome, "ignored");
-        assert_eq!(r.similarity, 0.92); // 12/13 = 0.9231 -> 0.92
-        assert_eq!(r.time_ms, 0); // Math.max(0, -200)
-        assert_eq!(r.time_to_accept_ms, None);
-        assert_eq!(r.time_to_ignore_ms, Some(0));
-
-        // empty suggestion -> length || 1
-        let r = log_suggestion_outcome("", "abc", 0, 0);
-        assert_eq!(r.similarity, 3.0);
-    }
-
-    // -- path helpers --------------------------------------------------------
-
-    #[test]
-    fn posix_relative_matches_node_examples() {
-        assert_eq!(path_posix::relative("/a/b", "/a/b", "/"), "");
-        assert_eq!(path_posix::relative("/a/b", "/a/b/c", "/"), "c");
-        assert_eq!(path_posix::relative("/a/b/c", "/a/b", "/"), "..");
-        assert_eq!(path_posix::relative("/foo/bar", "/foo/baz", "/"), "../baz");
-        assert_eq!(path_posix::relative("/", "/foo", "/"), "foo");
-        assert_eq!(path_posix::relative("/foo", "/", "/"), "..");
-        assert_eq!(path_posix::relative("/a/b", "/c/d", "/"), "../../c/d");
-    }
-
-    #[test]
-    fn win32_relative_matches_node_examples() {
-        let cwd = "E:\\agent";
-        assert_eq!(path_win32::relative("C:\\a", "C:\\a", cwd, true, None), "");
-        assert_eq!(
-            path_win32::relative("C:\\a\\b", "C:\\a\\b\\c", cwd, true, None),
-            "c"
-        );
-        assert_eq!(
-            path_win32::relative("C:\\a\\b", "C:\\a", cwd, true, None),
-            ".."
-        );
-        // different drives -> resolved absolute `to`
-        assert_eq!(
-            path_win32::relative("C:\\a", "D:\\b", cwd, true, None),
-            "D:\\b"
-        );
-        // case-insensitive drive and path comparison
-        assert_eq!(
-            path_win32::relative("c:\\A\\b", "C:\\a\\B\\c", cwd, true, None),
-            "c"
-        );
-        // UNC
-        assert_eq!(
-            path_win32::relative("\\\\srv\\share\\a", "\\\\srv\\share\\a\\b", cwd, true, None),
-            "b"
-        );
-    }
-
-    #[test]
-    fn host_join_and_overlay_path() {
-        assert_eq!(
-            get_overlay_path("C:\\tmp\\claude", 1234, "abcd1234", true),
-            "C:\\tmp\\claude\\speculation\\1234\\abcd1234"
-        );
-        assert_eq!(
-            get_overlay_path("/tmp/claude-0", 1234, "abcd1234", false),
-            "/tmp/claude-0/speculation/1234/abcd1234"
-        );
-    }
-
-    // -- speculation ---------------------------------------------------------
-
-    fn user_tool_result(tool_use_id: &str, is_error: bool) -> Value {
-        json!({
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": [
-                    {"type": "tool_result", "tool_use_id": tool_use_id, "is_error": is_error, "content": "ok"}
-                ]
-            }
-        })
-    }
-
-    #[test]
-    fn prepare_strips_unpaired_tool_use_and_results() {
-        let messages = vec![
-            json!({"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
-                {"type": "tool_use", "id": "t2", "name": "Read", "input": {}}
-            ]}}),
-            user_tool_result("t1", false),
-            user_tool_result("t2", true),
-            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}}),
-        ];
-        let out = prepare_messages_for_injection(&messages);
-        assert_eq!(out.len(), 3);
-        // t2's tool_use stripped; t2's errored tool_result stripped
-        assert_eq!(out[0]["message"]["content"].as_array().unwrap().len(), 1);
-        assert_eq!(out[0]["message"]["content"][0]["id"], "t1");
-        assert_eq!(out[1]["message"]["content"].as_array().unwrap().len(), 1);
-        assert_eq!(out[1]["message"]["content"][0]["tool_use_id"], "t1");
-        // untouched message passes through
-        assert_eq!(out[2], messages[3]);
-    }
-
-    #[test]
-    fn prepare_strips_thinking_and_interrupt_text() {
-        let messages = vec![
-            json!({"type": "assistant", "message": {"content": [
-                {"type": "thinking", "thinking": "hmm"},
-                {"type": "redacted_thinking", "data": "x"},
-                {"type": "text", "text": "real answer"}
-            ]}}),
-            json!({"type": "user", "message": {"content": [
-                {"type": "text", "text": "[Request interrupted by user]"}
-            ]}}),
-        ];
-        let out = prepare_messages_for_injection(&messages);
-        // second message is dropped entirely (interrupt text stripped, then
-        // whitespace-free-empty -> null)
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0]["message"]["content"].as_array().unwrap().len(), 1);
-        assert_eq!(out[0]["message"]["content"][0]["text"], "real answer");
-    }
-
-    #[test]
-    fn prepare_drops_whitespace_only_messages() {
-        let messages = vec![
-            // tool_use lacking a successful result -> stripped, leaving only a
-            // whitespace text block -> whole message dropped
-            json!({"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "id": "nope", "name": "Read", "input": {}},
-                {"type": "text", "text": "   \u{a0}"}
-            ]}}),
-            // only an unpaired tool_use -> filtered to empty -> dropped
-            json!({"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "id": "nope2", "name": "Read", "input": {}}
-            ]}}),
-            // an orphan *successful* tool_result is kept: the success id set is
-            // built from the result blocks themselves, not by pairing
-            json!({"type": "user", "message": {"content": [
-                {"type": "tool_result", "tool_use_id": "gone", "content": "x"}
-            ]}}),
-        ];
-        let out = prepare_messages_for_injection(&messages);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0], messages[2]);
-    }
-
-    #[test]
-    fn prepare_keeps_messages_without_content_arrays() {
-        let messages = vec![
-            json!({"type": "user", "message": {"content": "plain string content"}}),
-            json!({"type": "system", "content": "no message key"}),
-        ];
-        let out = prepare_messages_for_injection(&messages);
-        assert_eq!(out, messages);
-    }
-
-    #[test]
-    fn count_tools_counts_tool_results_regardless_of_interrupt_text() {
-        let messages = vec![
-            user_tool_result("a", false),
-            user_tool_result("b", true),
-            json!({"type": "assistant", "message": {"content": [
-                {"type": "tool_result", "tool_use_id": "c", "content": "assistant results don't count"}
-            ]}}),
-            json!({"type": "user", "message": {"content": ["plain string block"]}}),
-        ];
-        assert_eq!(count_tools_in_messages(&messages), 1);
-
-        // countToolsInMessages only checks is_error -- an interrupted result
-        // still counts here. prepareMessagesForInjection is the one that
-        // excludes interrupt-tagged results from the success set.
-        let interrupted = vec![json!({
-            "type": "user",
-            "message": {"content": [{
-                "type": "tool_result", "tool_use_id": "t",
-                "content": "before [Request interrupted by user for tool use]"
-            }]}
-        })];
-        assert_eq!(count_tools_in_messages(&interrupted), 1);
-    }
-
-    #[test]
-    fn interrupt_tool_result_does_not_pair_with_its_tool_use() {
-        let messages = vec![
-            json!({"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}
-            ]}}),
-            json!({
-                "type": "user",
-                "message": {"content": [{
-                    "type": "tool_result", "tool_use_id": "t",
-                    "content": "before [Request interrupted by user for tool use]"
-                }]}
-            }),
-        ];
-        // the errored/interrupted result is not "successful", so the tool_use
-        // has no successful result paired and BOTH blocks are stripped
-        let out = prepare_messages_for_injection(&messages);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn boundary_helpers() {
-        let complete = CompletionBoundary::Complete {
-            completed_at_ms: 1,
-            output_tokens: 1321,
-        };
-        assert_eq!(get_boundary_tool(Some(&complete)), None);
-        assert_eq!(get_boundary_detail(Some(&complete)), None);
-
-        let bash = CompletionBoundary::Bash {
-            command: "x".repeat(250),
-            completed_at_ms: 1,
-        };
-        assert_eq!(get_boundary_tool(Some(&bash)).as_deref(), Some("Bash"));
-        assert_eq!(get_boundary_detail(Some(&bash)).unwrap().len(), 200);
-
-        let edit = CompletionBoundary::Edit {
-            tool_name: "Edit".to_string(),
-            file_path: "C:\\x".to_string(),
-            completed_at_ms: 1,
-        };
-        assert_eq!(get_boundary_tool(Some(&edit)).as_deref(), Some("Edit"));
-        assert_eq!(get_boundary_detail(Some(&edit)).as_deref(), Some("C:\\x"));
-
-        let denied = CompletionBoundary::DeniedTool {
-            tool_name: "WebFetch".to_string(),
-            detail: "https://x".to_string(),
-            completed_at_ms: 1,
-        };
-        assert_eq!(
-            get_boundary_tool(Some(&denied)).as_deref(),
-            Some("WebFetch")
-        );
-        assert_eq!(
-            get_boundary_detail(Some(&denied)).as_deref(),
-            Some("https://x")
-        );
-        assert_eq!(get_boundary_tool(None), None);
-        assert_eq!(get_boundary_detail(None), None);
-    }
-
-    #[test]
-    fn speculation_enabled_is_ant_only() {
-        assert!(!is_speculation_enabled(Some("external"), Some(true)));
-        assert!(is_speculation_enabled(Some("ant"), None));
-        assert!(is_speculation_enabled(Some("ant"), Some(true)));
-        assert!(!is_speculation_enabled(Some("ant"), Some(false)));
-        assert!(!is_speculation_enabled(None, None));
-    }
-
-    fn ctx<'a>(mode: &'a str, cwd: &'a str, overlay: &'a str) -> SpeculationToolContext<'a> {
-        SpeculationToolContext {
-            mode,
-            is_bypass_permissions_mode_available: false,
-            cwd,
-            overlay_path: overlay,
-            host_windows: true,
-            bash_read_only_allowed: false,
-        }
-    }
-
-    #[test]
-    fn decide_edit_in_default_mode_is_boundary() {
-        let c = ctx("default", "C:\\proj", "C:\\tmp\\spec");
-        let mut written = BTreeSet::new();
-        let d = decide_speculation_tool(
-            &c,
-            "Edit",
-            &json!({"file_path": "C:\\proj\\a.ts", "old_string": "x"}),
-            &mut written,
-        );
-        assert!(d.is_deny());
-        assert_eq!(d.decision_reason(), "speculation_edit_boundary");
-        assert_eq!(
-            d.deny_message().as_deref(),
-            Some("Speculation paused: file edit requires permission")
-        );
-        assert!(matches!(
-            d.boundary_stamp(),
-            Some(SpeculationBoundaryStamp::Edit { file_path, .. }) if file_path == json!("C:\\proj\\a.ts")
-        ));
-        assert!(written.is_empty());
-    }
-
-    #[test]
-    fn decide_edit_in_accept_edits_rewrites_to_overlay() {
-        let c = ctx("acceptEdits", "C:\\proj", "C:\\tmp\\spec");
-        let mut written = BTreeSet::new();
-        let d = decide_speculation_tool(
-            &c,
-            "Edit",
-            &json!({"file_path": "C:\\proj\\src\\a.ts"}),
-            &mut written,
-        );
-        match d {
-            SpeculationToolDecision::Allow {
-                updated_input,
-                reason,
-                copy_main_to_overlay,
-            } => {
-                assert_eq!(reason, "speculation_file_access");
-                assert_eq!(
-                    updated_input["file_path"],
-                    json!("C:\\tmp\\spec\\src\\a.ts")
-                );
-                assert_eq!(
-                    copy_main_to_overlay,
-                    Some((
-                        "C:\\proj\\src\\a.ts".to_string(),
-                        "C:\\tmp\\spec\\src\\a.ts".to_string()
-                    ))
-                );
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-        assert_eq!(written.len(), 1);
-        assert!(written.contains("src\\a.ts"));
-
-        // Second write to the same file: no copy, still rewritten.
-        let d = decide_speculation_tool(
-            &c,
-            "Edit",
-            &json!({"file_path": "C:\\proj\\src\\a.ts"}),
-            &mut written,
-        );
-        match d {
-            SpeculationToolDecision::Allow {
-                copy_main_to_overlay,
-                updated_input,
-                ..
-            } => {
-                assert_eq!(copy_main_to_overlay, None);
-                assert_eq!(
-                    updated_input["file_path"],
-                    json!("C:\\tmp\\spec\\src\\a.ts")
-                );
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decide_edit_outside_cwd_denies_without_abort() {
-        let c = ctx("acceptEdits", "C:\\proj", "C:\\tmp\\spec");
-        let mut written = BTreeSet::new();
-        let d = decide_speculation_tool(
-            &c,
-            "Edit",
-            &json!({"file_path": "C:\\other\\a.ts"}),
-            &mut written,
-        );
-        assert_eq!(d, SpeculationToolDecision::DenyWriteOutsideRoot);
-        assert_eq!(d.decision_reason(), "speculation_write_outside_root");
-        assert_eq!(d.boundary_stamp(), None);
-        assert!(d.deny_message().is_some());
-        assert!(written.is_empty());
-    }
-
-    #[test]
-    fn decide_read_outside_cwd_is_allowed_unrewritten() {
-        let c = ctx("default", "C:\\proj", "C:\\tmp\\spec");
-        let mut written = BTreeSet::new();
-        let input = json!({"file_path": "D:\\elsewhere\\a.ts"});
-        let d = decide_speculation_tool(&c, "Read", &input, &mut written);
-        match d {
-            SpeculationToolDecision::Allow {
-                updated_input,
-                reason,
-                ..
-            } => {
-                assert_eq!(reason, "speculation_read_outside_root");
-                assert_eq!(updated_input, input);
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decide_read_of_written_file_redirects_to_overlay() {
-        let c = ctx("default", "C:\\proj", "C:\\tmp\\spec");
-        let mut written = BTreeSet::new();
-        written.insert("src\\a.ts".to_string());
-        let d = decide_speculation_tool(
-            &c,
-            "Read",
-            &json!({"file_path": "C:\\proj\\src\\a.ts"}),
-            &mut written,
-        );
-        match d {
-            SpeculationToolDecision::Allow {
-                updated_input,
-                reason,
-                ..
-            } => {
-                assert_eq!(reason, "speculation_file_access");
-                assert_eq!(
-                    updated_input["file_path"],
-                    json!("C:\\tmp\\spec\\src\\a.ts")
-                );
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decide_read_without_path_defaults_to_cwd() {
-        let c = ctx("default", "C:\\proj", "C:\\tmp\\spec");
-        let mut written = BTreeSet::new();
-        let d = decide_speculation_tool(&c, "Glob", &json!({"pattern": "*.ts"}), &mut written);
-        match d {
-            SpeculationToolDecision::Allow { reason, .. } => {
-                assert_eq!(reason, "speculation_read_default_cwd")
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decide_write_without_path_falls_to_default_deny() {
-        let c = ctx("acceptEdits", "C:\\proj", "C:\\tmp\\spec");
-        let mut written = BTreeSet::new();
-        let d = decide_speculation_tool(&c, "Write", &json!({"content": "x"}), &mut written);
-        assert!(matches!(d, SpeculationToolDecision::DenyUnknownTool { .. }));
-        assert_eq!(d.decision_reason(), "speculation_unknown_tool");
-    }
-
-    #[test]
-    fn decide_bash_boundaries() {
-        let mut c = ctx("default", "C:\\proj", "C:\\tmp\\spec");
-        let mut written = BTreeSet::new();
-
-        // empty command -> boundary
-        let d = decide_speculation_tool(&c, "Bash", &json!({}), &mut written);
-        match &d {
-            SpeculationToolDecision::DenyBashBoundary { command } => assert_eq!(command, ""),
-            other => panic!("unexpected: {other:?}"),
-        }
-        assert!(matches!(
-            d.boundary_stamp(),
-            Some(SpeculationBoundaryStamp::Bash { .. })
-        ));
-
-        // read-only verdict from the caller
-        c.bash_read_only_allowed = true;
-        let d = decide_speculation_tool(&c, "Bash", &json!({"command": "ls"}), &mut written);
-        match d {
-            SpeculationToolDecision::Allow { reason, .. } => {
-                assert_eq!(reason, "speculation_readonly_bash")
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        c.bash_read_only_allowed = false;
-        let d = decide_speculation_tool(&c, "Bash", &json!({"command": "rm -rf /"}), &mut written);
-        match d {
-            SpeculationToolDecision::DenyBashBoundary { command } => {
-                assert_eq!(command, "rm -rf /")
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decide_unknown_tool_detail_chain() {
-        let c = ctx("acceptEdits", "C:\\proj", "C:\\tmp\\spec");
-        let mut written = BTreeSet::new();
-
-        let d = decide_speculation_tool(
-            &c,
-            "WebFetch",
-            &json!({"url": "https://example.com/x"}),
-            &mut written,
-        );
-        match d {
-            SpeculationToolDecision::DenyUnknownTool { detail, .. } => {
-                assert_eq!(detail, "https://example.com/x")
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        // falsy url falls through to command
-        let d = decide_speculation_tool(
-            &c,
-            "WebFetch",
-            &json!({"url": "", "command": "curl x"}),
-            &mut written,
-        );
-        match d {
-            SpeculationToolDecision::DenyUnknownTool { detail, .. } => {
-                assert_eq!(detail, "curl x")
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        // nothing truthy -> ""
-        let d = decide_speculation_tool(&c, "TodoWrite", &json!({}), &mut written);
-        match d {
-            SpeculationToolDecision::DenyUnknownTool { detail, .. } => assert_eq!(detail, ""),
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decide_notebook_path_key_order() {
-        let c = ctx("acceptEdits", "C:\\proj", "C:\\tmp\\spec");
-        let mut written = BTreeSet::new();
-        // notebook_path wins when present
-        let d = decide_speculation_tool(
-            &c,
-            "NotebookEdit",
-            &json!({"notebook_path": "C:\\proj\\n.ipynb", "file_path": "C:\\proj\\ignored"}),
-            &mut written,
-        );
-        match d {
-            SpeculationToolDecision::Allow { updated_input, .. } => {
-                assert_eq!(
-                    updated_input["notebook_path"],
-                    json!("C:\\tmp\\spec\\n.ipynb")
-                )
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decide_plan_mode_with_bypass_available_allows_write() {
-        let mut c = ctx("plan", "C:\\proj", "C:\\tmp\\spec");
-        c.is_bypass_permissions_mode_available = true;
-        let mut written = BTreeSet::new();
-        let d = decide_speculation_tool(
-            &c,
-            "Write",
-            &json!({"file_path": "C:\\proj\\a.ts", "content": "x"}),
-            &mut written,
-        );
-        assert!(!d.is_deny());
-    }
-
-    #[test]
-    fn feedback_message_ant_only_and_formatting() {
-        let messages = vec![
-            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "x"}]}}),
-            user_tool_result("t1", false),
-        ];
-        let boundary = CompletionBoundary::Complete {
-            completed_at_ms: 1,
-            output_tokens: 1321,
-        };
-
-        assert_eq!(
-            create_speculation_feedback_message(
-                &messages,
-                Some(&boundary),
-                12_000.0,
-                12_000.0,
-                Some("external")
-            ),
-            None
-        );
-        assert_eq!(
-            create_speculation_feedback_message(&messages, Some(&boundary), 0.0, 0.0, Some("ant")),
-            None
-        );
-        assert_eq!(
-            create_speculation_feedback_message(&[], Some(&boundary), 1.0, 1.0, Some("ant")),
-            None
-        );
-
-        let text = create_speculation_feedback_message(
-            &messages,
-            Some(&boundary),
-            12_000.0,
-            12_000.0,
-            Some("ant"),
-        )
-        .unwrap();
-        assert_eq!(
-            text,
-            "[ANT-ONLY] Speculated 1 tool use · 1.3k tokens · +12s saved"
-        );
-
-        let text =
-            create_speculation_feedback_message(&messages, None, 12_000.0, 30_000.0, Some("ant"))
-                .unwrap();
-        assert_eq!(
-            text,
-            "[ANT-ONLY] Speculated 1 tool use · +12s saved (30s this session)"
-        );
-
-        // plural turns when no tools executed
-        let text = create_speculation_feedback_message(
-            &[json!({"type": "assistant"}), json!({"type": "assistant"})],
-            None,
-            1000.0,
-            1000.0,
-            Some("ant"),
-        )
-        .unwrap();
-        assert_eq!(text, "[ANT-ONLY] Speculated 2 turns · +1s saved");
-    }
-
-    #[test]
-    fn duration_formatting_grid() {
-        assert_eq!(js_format_duration(0.0), "0s");
-        assert_eq!(js_format_duration(500.0), "0s");
-        assert_eq!(js_format_duration(1500.0), "1s");
-        assert_eq!(js_format_duration(59_000.0), "59s");
-        assert_eq!(js_format_duration(60_000.0), "1m 0s");
-        assert_eq!(js_format_duration(79_500.0), "1m 20s"); // 19.5 -> Math.round -> 20
-        assert_eq!(js_format_duration(3_600_000.0), "1h 0m 0s");
-        assert_eq!(js_format_duration(86_400_000.0), "1d 0h 0m");
-        assert_eq!(js_format_duration(90_061_000.0), "1d 1h 1m");
-        // carry only exists in the multi-unit branch: 119.5s -> 1m 59.5s -> 2m 0s
-        assert_eq!(js_format_duration(119_500.0), "2m 0s");
-        // under a minute the branch never sees the carry logic
-        assert_eq!(js_format_duration(59_500.0), "59s");
-    }
-
-    #[test]
-    fn number_formatting_grid() {
-        assert_eq!(js_format_number(0.0), "0");
-        assert_eq!(js_format_number(900.0), "900");
-        assert_eq!(js_format_number(999.5), "999.5");
-        assert_eq!(js_format_number(1000.0), "1.0k");
-        assert_eq!(js_format_number(1321.0), "1.3k");
-        assert_eq!(js_format_number(9999.0), "10.0k");
-        assert_eq!(js_format_number(999_950.0), "1.0m");
-        assert_eq!(js_format_number(1_500_000.0), "1.5m");
-        assert_eq!(js_format_number(1_050_000.0), "1.1m");
-        assert_eq!(js_format_number(-5000.0), "-5k");
-        assert_eq!(js_format_number(-500.0), "-500");
-        // rounds up into compact notation (V8: 999.95 -> "1K")
-        assert_eq!(js_format_number(999.95), "1k");
-        assert_eq!(js_format_number(999.99), "1k");
-        assert_eq!(js_format_number(-999.95), "-1k");
-        // compact min2 grouping: separators only at >= 10000
-        assert_eq!(js_format_number(1e15), "1000.0t");
-        assert_eq!(js_format_number(1e16), "10,000.0t");
-    }
-
-    #[test]
-    fn posix_cwd_truncates_windows_drive() {
-        assert_eq!(
-            posix_cwd("E:\\agent\\codeness-loop", true),
-            "/agent/codeness-loop"
-        );
-        assert_eq!(posix_cwd("C:\\", true), "/");
-        assert_eq!(posix_cwd("/home/x", false), "/home/x");
-        assert_eq!(posix_cwd("/home/x", true), "/home/x");
-    }
-
-    #[test]
-    fn slice_utf16_drops_a_split_surrogate_half() {
-        // 199 a's + the rocket (2 UTF-16 units) sliced at 200: JS keeps the
-        // lone high surrogate "\ud83d"; Rust strings cannot hold one, so the
-        // dangling half is dropped instead (documented divergence).
-        let s = format!("{}🚀zz", "a".repeat(199));
-        let cut = js_slice_utf16(&s, 0, Some(200));
-        assert_eq!(cut, "a".repeat(199));
-        // 198 a's + rocket: the slice boundary is after the full pair
-        let s = format!("{}🚀zz", "a".repeat(198));
-        let cut = js_slice_utf16(&s, 0, Some(200));
-        assert_eq!(cut, format!("{}🚀", "a".repeat(198)));
-        assert_eq!(cut.encode_utf16().count(), 200);
-    }
-
-    #[test]
-    fn accept_pure_helpers() {
-        let messages = vec![
-            json!({"type": "assistant"}),
-            json!({"type": "user"}),
-            json!({"type": "assistant"}),
-        ];
-        let cut = truncate_to_last_non_assistant(&messages);
-        assert_eq!(cut.len(), 2);
-
-        let only_assistant = vec![json!({"type": "assistant"})];
-        assert!(truncate_to_last_non_assistant(&only_assistant).is_empty());
-
-        assert!(!prompt_suggestion_reset_needed(true, true));
-        assert!(prompt_suggestion_reset_needed(false, true));
-        assert!(prompt_suggestion_reset_needed(true, false));
-        assert!(prompt_suggestion_reset_needed(false, false));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

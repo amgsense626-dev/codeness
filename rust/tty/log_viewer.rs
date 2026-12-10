@@ -377,98 +377,98 @@ fn build_rows(entries: &[crate::error_log::ErrorLogEntry]) -> (Vec<Line<'static>
     (rows, texts)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error_log::ErrorLogEntry;
 
-    fn entry(error: &str) -> ErrorLogEntry {
-        // `for_display(error, timestamp)` — the argument order here used to be
-        // reversed, which put the row text in the timestamp column and made the
-        // ordering assertions compare the wrong field.
-        ErrorLogEntry::for_display(error, "12:00:00")
-    }
 
-    #[test]
-    fn opens_on_the_newest_entry_and_filters_case_insensitively() {
-        let entries = [entry("alpha"), entry("Beta"), entry("gamma")];
-        let mut state = LogPickerState::open(&entries, None);
-        assert_eq!(state.focused_text().unwrap(), "12:00:00\tgamma");
-        assert!(!state.handle(LogPickerKey::Filter));
-        for character in "beta".chars() {
-            state.handle(LogPickerKey::Char(character));
-        }
-        assert_eq!(state.visible.len(), 1);
-        assert_eq!(state.focused_text().unwrap(), "12:00:00\tBeta");
-        assert!(!state.handle(LogPickerKey::Cancel));
-        assert!(!state.filter.is_active());
-        assert!(state.handle(LogPickerKey::Cancel));
-    }
 
-    #[test]
-    fn an_empty_ring_renders_a_placeholder_with_the_debug_log_path() {
-        let state = LogPickerState::open(&[], Some("C:/x/debug.log".into()));
-        let lines = state.render(80, 8, &Theme::default());
-        assert_eq!(lines.len(), 8);
-        let text = lines
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("No log entries"), "{text}");
-        assert!(text.contains("C:/x/debug.log"), "{text}");
-    }
 
-    #[test]
-    fn the_viewport_follows_the_caret_and_reload_is_a_one_shot_request() {
-        let entries: Vec<_> = (0..40).map(|i| entry(&format!("row {i}"))).collect();
-        let mut state = LogPickerState::open(&entries, None);
-        // Opens at the bottom, on the newest row.
-        assert_eq!(state.focused_text().unwrap(), "12:00:00\trow 39");
-        state.handle(LogPickerKey::Top);
-        assert_eq!(state.focused_text().unwrap(), "12:00:00\trow 0");
-        assert_eq!(state.visible_window(5), 0..4);
-        for _ in 0..20 {
-            state.handle(LogPickerKey::Down);
-        }
-        let window = state.visible_window(5);
-        assert!(window.contains(&20), "{window:?}");
-        assert!(!state.take_reload());
-        state.handle(LogPickerKey::Reload);
-        assert!(state.take_reload());
-        assert!(!state.take_reload());
-    }
 
-    #[test]
-    fn wide_glyph_rows_are_clipped_by_display_cells_not_characters() {
-        let entries = [entry("测试错误🚀测试错误🚀测试错误🚀")];
-        let state = LogPickerState::open(&entries, None);
-        for width in [1u16, 4, 8, 12, 20] {
-            let lines = state.render(width, 6, &Theme::default());
-            assert!(
-                lines.iter().all(|line| line.width() <= usize::from(width)),
-                "{width}: {lines:?}"
-            );
-            // `fit` promises the modal shell exactly `height` rows; a wide
-            // glyph counted by chars would have reflowed a row and broken it.
-            assert_eq!(lines.len(), 6);
-        }
-    }
 
-    #[test]
-    fn a_filter_with_no_match_says_so_instead_of_painting_a_blank_body() {
-        let entries = [entry("alpha")];
-        let mut state = LogPickerState::open(&entries, None);
-        state.handle(LogPickerKey::Filter);
-        for character in "zzz".chars() {
-            state.handle(LogPickerKey::Char(character));
-        }
-        let text = state
-            .render(60, 6, &Theme::default())
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("No entry matches \"zzz\""), "{text}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

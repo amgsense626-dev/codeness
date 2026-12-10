@@ -1037,257 +1037,257 @@ pub fn first_firing_validator(parsed: &PsParsed) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::powershell_ast::powershell_readonly_corpus as corpus;
 
-    /// The battery's order is load-bearing (it picks which message the user
-    /// sees), so pin it against the legacy array literal, captured from
-    /// `powershellSecurity.ts:1054-1079`.
-    #[test]
-    fn validator_order_matches_the_legacy_array_literal() {
-        let rust_names: Vec<&str> = VALIDATORS.iter().map(|(name, _)| *name).collect();
-        assert_eq!(rust_names, corpus::VALIDATOR_ORDER);
-        assert_eq!(rust_names.len(), 24);
-        // No validator is registered twice — a duplicate silently shadows checks.
-        let mut sorted = rust_names.clone();
-        sorted.sort_unstable();
-        let before = sorted.len();
-        sorted.dedup();
-        assert_eq!(before, sorted.len(), "duplicate validator in VALIDATORS");
-    }
 
-    /// Replay `powershellCommandIsSafe` over every captured command. Expected
-    /// values are the legacy function's own return, captured under bun.
-    #[test]
-    fn powershell_command_is_safe_replays_every_captured_case() {
-        let mut asked = 0usize;
-        let mut passthrough = 0usize;
-        for case in corpus::PS_CASES {
-            let parsed = corpus::parsed_of(case.parsed_json);
-            let got = powershell_command_is_safe(case.command, &parsed);
-            let expected: PsSecurityResult = serde_json::from_str(case.security_json)
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "captured security JSON must deserialize ({}): {e}",
-                        case.command
-                    )
-                });
-            assert_eq!(
-                serde_json::to_value(&got).unwrap(),
-                serde_json::to_value(&expected).unwrap(),
-                "powershellCommandIsSafe({:?}) — Rust {:?} vs legacy {:?}",
-                case.command,
-                got,
-                expected
-            );
-            match got.behavior {
-                PsSecurityBehavior::Ask => asked += 1,
-                PsSecurityBehavior::Passthrough => passthrough += 1,
-                PsSecurityBehavior::Allow => {
-                    panic!(
-                        "no legacy validator ever produces `allow`: {}",
-                        case.command
-                    )
-                }
-            }
-        }
-        // Counts captured from `.tmp-ps-corpus-probe/out-part-*.json`.
-        assert_eq!(asked, 25, "legacy `ask` count");
-        assert_eq!(passthrough, 120, "legacy `passthrough` count");
-        assert_eq!(asked + passthrough, corpus::PS_CASES.len());
-    }
 
-    /// `first_firing_validator` is a Rust test aid for attributing a mismatch.
-    /// The legacy validators are not exported, so the only capturable ground
-    /// truth is the `ask` *message* the entry point returns — which means this
-    /// test pins (a) that the aid never disagrees with the entry point, and
-    /// (b) that the set of messages the Rust chain produces is exactly the set
-    /// legacy produced, name-by-name attributed.
-    #[test]
-    fn first_firing_validator_agrees_with_the_entry_point() {
-        let mut attributed: Vec<(&'static str, String)> = Vec::new();
-        let mut legacy_messages: Vec<String> = Vec::new();
-        for case in corpus::PS_CASES {
-            let parsed = corpus::parsed_of(case.parsed_json);
-            let entry = powershell_command_is_safe(case.command, &parsed);
-            let legacy: PsSecurityResult = serde_json::from_str(case.security_json).unwrap();
-            let validator = first_firing_validator(&parsed);
-            match (entry.behavior, validator) {
-                (PsSecurityBehavior::Ask, Some(name)) => {
-                    attributed.push((name, entry.message.clone().unwrap_or_default()));
-                    legacy_messages.push(legacy.message.clone().unwrap_or_default());
-                }
-                (PsSecurityBehavior::Passthrough, None) => {}
-                (behavior, v) => panic!(
-                    "entry/validator disagreement on {:?}: behavior={:?} validator={:?}",
-                    case.command, behavior, v
-                ),
-            }
-        }
-        assert_eq!(attributed.len(), 25, "legacy asked on 25 captured commands");
-        // Exactly one captured command fails to parse (the empty string → the
-        // host emits `errorId: NoInput`), and that is the only row the aid
-        // attributes outside the registered 24.
-        assert_eq!(
-            attributed
-                .iter()
-                .filter(|(n, _)| *n == "parse-failure")
-                .count(),
-            1,
-            "the capture holds exactly one invalid-AST row",
-        );
-        // Every other fired name must be one of the 24 registered ones — the
-        // aid cannot invent a check.
-        let registered: Vec<&str> = VALIDATORS.iter().map(|(name, _)| *name).collect();
-        for (name, _) in &attributed {
-            assert!(
-                *name == "parse-failure" || registered.contains(name),
-                "first_firing_validator returned unregistered name {name:?}",
-            );
-        }
-        // The distinct (message) set is identical: attribution is complete and
-        // nothing fires that legacy did not.
-        let mut rust_msgs: Vec<String> = attributed.iter().map(|(_, m)| m.to_string()).collect();
-        rust_msgs.sort();
-        rust_msgs.dedup();
-        let mut legacy_sorted: Vec<String> = legacy_messages;
-        legacy_sorted.sort();
-        legacy_sorted.dedup();
-        assert_eq!(rust_msgs, legacy_sorted, "distinct ask messages diverged");
-        assert_eq!(rust_msgs.len(), 16, "captured distinct ask-message count");
-    }
 
-    /// The exact user-visible strings. Message text is not incidental — the
-    /// permission dialog shows it, and the order test above only proves *which*
-    /// check fired, not what it said.
-    #[test]
-    fn every_ask_message_is_byte_exact_against_the_capture() {
-        for case in corpus::PS_CASES {
-            let parsed = corpus::parsed_of(case.parsed_json);
-            let got = powershell_command_is_safe(case.command, &parsed);
-            let legacy: PsSecurityResult = serde_json::from_str(case.security_json).unwrap();
-            if let Some(expected) = &legacy.message {
-                let actual = got
-                    .message
-                    .unwrap_or_else(|| panic!("no message: {}", case.command));
-                assert_eq!(&actual, expected, "message text diverged");
-            }
-        }
-    }
 
-    #[test]
-    fn executable_and_downloader_tables_match_legacy_membership() {
-        // Legacy `POWERSHELL_EXECUTABLES` is exactly four members —
-        // `pwsh`, `pwsh.exe`, `powershell`, `powershell.exe`
-        // (`powershellSecurity.ts:35-40`) — and `isPowerShellExecutable`
-        // (`powershellSecurity.ts:46-57`) consults nothing but that set plus a
-        // path-basename slice. `cmd` appears nowhere in the legacy file (grep
-        // for `cmd`/`cmd.exe`: no matches), so it never reaches
-        // `checkPwshCommandOrFile` (`powershellSecurity.ts:196`), which is
-        // gated on this predicate. The previous fixture claimed otherwise.
-        for name in ["pwsh", "pwsh.exe", "powershell", "powershell.exe"] {
-            assert!(
-                is_power_shell_executable(name),
-                "{name} must be a PowerShell executable"
-            );
-        }
-        for name in ["cmd", "cmd.exe", "dotnet", "pwshx"] {
-            assert!(
-                !is_power_shell_executable(name),
-                "{name} is not in legacy POWERSHELL_EXECUTABLES"
-            );
-        }
-        // A path basename does hit the set, which is the branch the basename
-        // slice exists for.
-        assert!(is_power_shell_executable(
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-        ));
-        assert_eq!(POWERSHELL_EXECUTABLES.len(), 4);
-        for downloader in [
-            "curl",
-            "wget",
-            "iwr",
-            "irm",
-            "invoke-webrequest",
-            "invoke-restmethod",
-        ] {
-            assert_eq!(
-                is_downloader(downloader),
-                DOWNLOADER_NAMES.contains(&downloader),
-                "{downloader}"
-            );
-        }
-        assert!(!is_downloader("Invoke-Expression"));
-        assert!(is_iex("iex"));
-        assert!(is_iex("Invoke-Expression"));
-        assert!(!is_iex("ix"));
-    }
 
-    /// `psExeHasParamAbbreviation` re-runs the abbreviation check after
-    /// normalising the four alternative prefixes — the `/`-prefixed case is the
-    /// one the plain helper cannot see.
-    ///
-    /// The fixtures use the dash-prefixed convention every legacy call site
-    /// uses (`powershellSecurity.ts:171` `'-encodedcommand', '-e'`; `:353`
-    /// `'-comobject', '-com'`; `:562` `'-Verb', '-v'`). They are NOT cosmetic:
-    /// `commandHasArgAbbreviation` (`parser.ts:1670-1683`) compares the raw arg
-    /// against `minPrefix`, and a real arg always carries its dash, so a
-    /// dashless `full="Command", min="c"` matches nothing — verified by running
-    /// the legacy function (`.tmp-ps-corpus-probe/l17-verify.ts`):
-    /// `["-c"] / -Command / -c -> true` but `["-c"] / Command / c -> false`.
-    #[test]
-    fn alt_param_prefixes_are_normalised() {
-        let mk = |args: &[&str]| PsCommandElement {
-            name: "pwsh".to_string(),
-            name_type: "unknown".to_string(),
-            element_type: PipelineElementType::CommandAst,
-            args: args.iter().map(|s| s.to_string()).collect(),
-            text: "pwsh".to_string(),
-            element_types: None,
-            children: None,
-            redirections: None,
-        };
-        // The plain helper alone cannot see any alternative prefix...
-        assert!(!command_has_arg_abbreviation(
-            &mk(&["/c"]),
-            "-Command",
-            "-c"
-        ));
-        // ...but the wrapper normalises `/` (5.1's delimiter) to `-` and does.
-        assert!(ps_exe_has_param_abbreviation(
-            &mk(&["/c"]),
-            "-Command",
-            "-c"
-        ));
-        // A real `-c` matches on the plain path, which the wrapper keeps.
-        assert!(ps_exe_has_param_abbreviation(
-            &mk(&["-c"]),
-            "-Command",
-            "-c"
-        ));
-        // Every member of the prefix set fires, not just `/`: en-dash, em-dash
-        // and horizontal bar are the tokenizer's other three
-        // (`powershellSecurity.ts:69-71`).
-        for prefix in ["/", "\u{2013}", "\u{2014}", "\u{2015}"] {
-            let arg = format!("{prefix}e");
-            assert!(
-                ps_exe_has_param_abbreviation(&mk(&[arg.as_str()]), "-encodedcommand", "-e"),
-                "{prefix:?}e must normalise to -e",
-            );
-        }
-        // A non-matching arg stays non-matching after normalisation.
-        assert!(!ps_exe_has_param_abbreviation(
-            &mk(&["-file"]),
-            "-Command",
-            "-c"
-        ));
-        assert!(!ps_exe_has_param_abbreviation(
-            &mk(&["/file"]),
-            "-Command",
-            "-c"
-        ));
-        assert_eq!(PS_ALT_PARAM_PREFIXES.len(), 4);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

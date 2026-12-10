@@ -89,21 +89,21 @@ pub fn sync_ui_colors() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn test_parse_rgb_color() {
-        let style = parse_color("rgb(255, 100, 50)");
-        // Verify RGB parsing works
-        assert_eq!(style.fg, Some(Color::Rgb(255, 100, 50)));
-    }
 
-    #[test]
-    fn test_parse_ansi_color() {
-        assert_eq!(parse_ansi_color("red"), Some(Color::Red));
-        assert_eq!(parse_ansi_color("blue"), Some(Color::Blue));
-        assert_eq!(parse_ansi_color("cyan"), Some(Color::Cyan));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

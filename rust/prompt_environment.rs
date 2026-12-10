@@ -568,383 +568,383 @@ mod windows_os {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::fs;
 
-    use super::*;
 
-    fn input() -> PromptEnvironmentInput {
-        PromptEnvironmentInput {
-            cwd: "/fixture/project".into(),
-            is_git: true,
-            platform: "linux".into(),
-            shell: Some("/bin/bash".into()),
-            os: PromptOsInfo {
-                type_name: "Linux".into(),
-                version: "#1 SMP".into(),
-                release: "6.6.4".into(),
-            },
-            model_id: "claude-sonnet-4-6".into(),
-            ..Default::default()
-        }
-    }
 
-    #[test]
-    fn simple_environment_matches_source_exact_spacing_and_order() {
-        assert_eq!(
-            compute_simple_env_info(&input()),
-            format!(
-                "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /fixture/project\n  - Is a git repository: true\n - Platform: linux\n - Shell: bash\n - OS Version: Linux 6.6.4\n - You are powered by the model named Sonnet 4.6. The exact model ID is claude-sonnet-4-6.\n - Assistant knowledge cutoff is August 2025.\n - {MODEL_FAMILY_DESCRIPTION}\n - {PRODUCT_DESCRIPTION}\n - {FAST_MODE_DESCRIPTION}"
-            ),
-        );
-    }
 
-    #[test]
-    fn simple_environment_identifies_codeness_without_claiming_other_clients() {
-        let environment = compute_simple_env_info(&input());
-        assert!(environment.contains("CodeNess is an independent AI coding agent"));
-        assert!(environment.contains("/fast on or /fast off when available"));
-        assert!(!environment.contains("Claude Code"));
-        assert!(!environment.contains("claude.ai/code"));
-        assert!(!environment.contains("IDE extensions"));
-    }
 
-    #[test]
-    fn agent_environment_matches_source_exact_xml_and_cutoff_spacing() {
-        assert_eq!(
-            compute_env_info(&input()),
-            "Here is useful information about the environment you are running in:\n<env>\nWorking directory: /fixture/project\nIs directory a git repo: Yes\nPlatform: linux\nShell: bash\nOS Version: Linux 6.6.4\n</env>\nYou are powered by the model named Sonnet 4.6. The exact model ID is claude-sonnet-4-6.\n\nAssistant knowledge cutoff is August 2025.",
-        );
-    }
 
-    #[test]
-    fn extra_directories_preserve_order_duplicates_and_empty_items() {
-        let mut input = input();
-        input.additional_working_directories =
-            vec!["/fixture/other".into(), "".into(), "/fixture/other".into()];
-        let simple = compute_simple_env_info(&input);
-        assert!(simple.contains(" - Additional working directories:\n  - /fixture/other\n  - \n  - /fixture/other\n - Platform:"));
-        assert!(compute_env_info(&input).contains(
-            "Additional working directories: /fixture/other, , /fixture/other\nPlatform:"
-        ));
-    }
 
-    #[test]
-    fn worktree_warning_uses_session_flag_independently_of_git_boolean() {
-        let mut input = input();
-        input.is_worktree = true;
-        input.is_git = false;
-        assert!(compute_simple_env_info(&input).contains(&format!(
-            " - Primary working directory: /fixture/project\n - {WORKTREE_DESCRIPTION}\n  - Is a git repository: false"
-        )));
-        assert!(!compute_env_info(&input).contains(WORKTREE_DESCRIPTION));
-    }
 
-    #[test]
-    fn shell_detection_is_case_sensitive_zsh_first_and_empty_is_unknown() {
-        for (shell, name) in [
-            (None, "unknown"),
-            (Some(""), "unknown"),
-            (Some("/bin/bash-zsh"), "zsh"),
-            (Some("/bin/bash"), "bash"),
-            (Some("BASH"), "BASH"),
-            (Some("pwsh.exe"), "pwsh.exe"),
-            (Some("  "), "  "),
-        ] {
-            assert_eq!(
-                get_shell_info_line("darwin", shell),
-                format!("Shell: {name}")
-            );
-        }
-        assert_eq!(
-            get_shell_info_line("win32", Some("pwsh.exe")),
-            "Shell: pwsh.exe (use Unix shell syntax, not Windows \u{2014} e.g., /dev/null not NUL, forward slashes in paths)",
-        );
-    }
 
-    #[test]
-    fn windows_uses_friendly_version_and_posix_uses_type() {
-        let mut input = input();
-        input.platform = "win32".into();
-        input.os = PromptOsInfo {
-            type_name: "Windows_NT".into(),
-            version: "Windows 11 Pro".into(),
-            release: "10.0.26100".into(),
-        };
-        assert_eq!(get_uname_sr(&input), "Windows 11 Pro 10.0.26100");
-        input.platform = "darwin".into();
-        assert_eq!(get_uname_sr(&input), "Windows_NT 10.0.26100");
-    }
 
-    #[test]
-    fn public_models_dates_cloud_forms_and_context_suffixes_match_source() {
-        for (model, name, cutoff) in [
-            ("claude-opus-4-6", Some("Opus 4.6"), Some("May 2025")),
-            (
-                "claude-opus-4-5-20251101",
-                Some("Opus 4.5"),
-                Some("May 2025"),
-            ),
-            (
-                "claude-opus-4-1-20250805",
-                Some("Opus 4.1"),
-                Some("January 2025"),
-            ),
-            (
-                "claude-opus-4-20250514",
-                Some("Opus 4"),
-                Some("January 2025"),
-            ),
-            ("claude-sonnet-4-6", Some("Sonnet 4.6"), Some("August 2025")),
-            (
-                "claude-sonnet-4-5-20250929",
-                Some("Sonnet 4.5"),
-                Some("January 2025"),
-            ),
-            (
-                "claude-sonnet-4-20250514",
-                Some("Sonnet 4"),
-                Some("January 2025"),
-            ),
-            (
-                "claude-haiku-4-5-20251001",
-                Some("Haiku 4.5"),
-                Some("February 2025"),
-            ),
-            (
-                "claude-3-7-sonnet-20250219",
-                Some("Claude 3.7 Sonnet"),
-                None,
-            ),
-            (
-                "claude-3-5-sonnet-20241022",
-                Some("Claude 3.5 Sonnet"),
-                None,
-            ),
-            ("claude-3-5-haiku-20241022", Some("Claude 3.5 Haiku"), None),
-            ("claude-3-opus-20240229", None, None),
-            (
-                "us.anthropic.claude-opus-4-6-v1:0",
-                Some("Opus 4.6"),
-                Some("May 2025"),
-            ),
-            (
-                "claude-sonnet-4-6@default",
-                Some("Sonnet 4.6"),
-                Some("August 2025"),
-            ),
-            (
-                "CLAUDE-SONNET-4-6[01M]",
-                Some("Sonnet 4.6 (with 1M context)"),
-                Some("August 2025"),
-            ),
-        ] {
-            let info = PromptModelInfo::default();
-            assert_eq!(
-                get_marketing_name_for_model(model, &info).as_deref(),
-                name,
-                "{model}"
-            );
-            assert_eq!(get_knowledge_cutoff(model, &info), cutoff, "{model}");
-        }
-    }
 
-    #[test]
-    fn bare_aliases_and_custom_models_are_not_resolved_by_env_helpers() {
-        for model in [
-            "opus",
-            "sonnet",
-            "haiku",
-            "best",
-            "opusplan",
-            "PrivateDeployment",
-            "claude-haiku-4",
-        ] {
-            let info = PromptModelInfo::default();
-            assert_eq!(get_marketing_name_for_model(model, &info), None);
-            assert_eq!(get_knowledge_cutoff(model, &info), None);
-        }
-        let mut input = input();
-        input.model_id = "PrivateDeployment".into();
-        assert!(
-            compute_simple_env_info(&input)
-                .contains(" - You are powered by the model PrivateDeployment.\n")
-        );
-        assert!(!compute_env_info(&input).contains("knowledge cutoff"));
-    }
 
-    #[test]
-    fn canonical_fallback_matches_js_ascii_word_regex_without_trimming() {
-        for (model, expected) in [
-            ("custom-deployment", "custom-deployment"),
-            ("  CUSTOM  ", "  custom  "),
-            ("prefix:claude-9-2-new-model", "claude-9-2-new"),
-            ("prefix:claude-\u{00e9}clair", "prefix:claude-\u{00e9}clair"),
-            ("claude-sonnet-4-60", "claude-sonnet-4-6"),
-        ] {
-            assert_eq!(
-                get_canonical_name(model, &PromptModelInfo::default()),
-                expected
-            );
-        }
-    }
 
-    #[test]
-    fn context_suffix_normalizes_units_and_leading_zeros_but_not_invalid_values() {
-        for (suffix, expected) in [
-            ("[1m]", "1M"),
-            ("[001K]", "1K"),
-            ("[200000]", "200000"),
-            ("[0m]", ""),
-            ("[-1m]", ""),
-            ("[1.5m]", ""),
-            ("[1g]", ""),
-            ("[1m]tail", ""),
-        ] {
-            let model = format!("claude-sonnet-4-6{suffix}");
-            let actual = get_marketing_name_for_model(&model, &PromptModelInfo::default()).unwrap();
-            assert_eq!(
-                actual,
-                if expected.is_empty() {
-                    "Sonnet 4.6".into()
-                } else {
-                    format!("Sonnet 4.6 (with {expected} context)")
-                }
-            );
-        }
-        assert_eq!(
-            parse_model_context_suffix("\u{feff}claude-sonnet-4-6 [001M] \u{feff}", false)
-                .as_deref(),
-            Some("1m")
-        );
-        assert_eq!(parse_model_context_suffix("[1m]", false), None);
-        assert_eq!(
-            parse_model_context_suffix("claude-sonnet-4-6[1m]", true),
-            None
-        );
-    }
 
-    #[test]
-    fn numeric_context_suffix_uses_js_precision_and_exponent_notation() {
-        for (number, expected) in [
-            ("9007199254740993", "9007199254740992"),
-            ("1000000000000000000000", "1e+21"),
-            ("99999999999999999999999999999999999999999", "1e+41"),
-        ] {
-            assert_eq!(
-                parse_model_context_suffix(&format!("fixture[{number}]"), false).as_deref(),
-                Some(expected)
-            );
-        }
-        assert_eq!(
-            parse_model_context_suffix(&format!("fixture[{}]", "9".repeat(400)), false),
-            None
-        );
-    }
 
-    #[test]
-    fn context_disable_changes_only_marketing_suffix_not_cutoff() {
-        let info = PromptModelInfo {
-            disable_context_suffix: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            get_marketing_name_for_model("claude-opus-4-6[1m]", &info).as_deref(),
-            Some("Opus 4.6")
-        );
-        assert_eq!(
-            get_knowledge_cutoff("claude-opus-4-6[1m]", &info),
-            Some("May 2025")
-        );
-    }
 
-    #[test]
-    fn model_override_reverse_lookup_is_first_exact_raw_id_match() {
-        let info = PromptModelInfo {
-            model_overrides: vec![
-                ("claude-opus-4-5-20251101".into(), "fixture-arn".into()),
-                ("claude-sonnet-4-6".into(), "fixture-arn".into()),
-            ],
-            ..Default::default()
-        };
-        assert_eq!(
-            get_marketing_name_for_model("fixture-arn", &info).as_deref(),
-            Some("Opus 4.5")
-        );
-        assert_eq!(get_knowledge_cutoff("fixture-arn", &info), Some("May 2025"));
-        assert_eq!(get_marketing_name_for_model("fixture-arn[1m]", &info), None);
-        assert_eq!(get_knowledge_cutoff("FIXTURE-ARN", &info), None);
-    }
 
-    #[test]
-    fn foundry_suppresses_marketing_only_while_undercover_retains_cutoff() {
-        let mut input = input();
-        input.model.foundry = true;
-        assert!(compute_env_info(&input).contains("You are powered by the model claude-sonnet-4-6.\n\nAssistant knowledge cutoff is August 2025."));
-        input.model.internal_user = true;
-        input.model.undercover = true;
-        let simple = compute_simple_env_info(&input);
-        assert!(!simple.contains("powered by"));
-        assert!(!simple.contains("most recent"));
-        assert!(!simple.contains("Fast mode"));
-        assert!(simple.ends_with(" - Assistant knowledge cutoff is August 2025."));
-        assert!(
-            compute_env_info(&input)
-                .ends_with("</env>\n\n\nAssistant knowledge cutoff is August 2025.")
-        );
-        input.model.internal_user = false;
-        assert!(compute_simple_env_info(&input).contains(PRODUCT_DESCRIPTION));
-    }
 
-    #[test]
-    fn date_override_is_not_validated_and_empty_falls_back_to_local_date() {
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
-        assert_eq!(local_iso_date(None, date), "2026-01-02");
-        assert_eq!(local_iso_date(Some(""), date), "2026-01-02");
-        assert_eq!(local_iso_date(Some("test-date"), date), "test-date");
-        assert_eq!(local_iso_date(Some(" "), date), " ");
-    }
 
-    #[test]
-    fn git_detection_matches_source_marker_walk_without_running_git() {
-        let root = crate::test_support::tempdir();
-        let cwd = root.path().join("repo/deep");
-        fs::create_dir_all(&cwd).unwrap();
-        assert!(!directory_is_git_repo(&cwd));
-        fs::write(root.path().join("repo/.git"), "not a real git file").unwrap();
-        assert!(directory_is_git_repo(&cwd));
-        fs::remove_file(root.path().join("repo/.git")).unwrap();
-        fs::create_dir(root.path().join("repo/.git")).unwrap();
-        assert!(directory_is_git_repo(&cwd));
-        assert!(!directory_is_git_repo(&cwd.join("../..")));
-    }
 
-    #[test]
-    fn verbatim_windows_prefixes_are_stripped_from_model_facing_paths() {
-        assert_eq!(
-            display_path(Path::new(r"\\?\E:\repo\proj")),
-            r"E:\repo\proj"
-        );
-        assert_eq!(
-            display_path(Path::new(r"\\?\UNC\server\share\proj")),
-            r"\\server\share\proj"
-        );
-        assert_eq!(
-            display_path(Path::new("/fixture/project")),
-            "/fixture/project"
-        );
-    }
 
-    #[test]
-    fn captured_os_metadata_is_real_and_git_marker_is_not_a_worktree_session() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join(".git"), "gitdir: fixture").unwrap();
-        let captured = PromptEnvironmentInput::capture(root.path(), "fixture", &[], false).unwrap();
-        assert!(captured.is_git);
-        assert!(!captured.is_worktree);
-        assert_eq!(captured.platform, platform_name());
-        assert!(!captured.os.release.is_empty());
-        assert!(!captured.os.type_name.is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

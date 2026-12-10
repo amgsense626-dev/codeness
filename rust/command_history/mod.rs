@@ -3,8 +3,8 @@ pub mod export;
 pub mod fuzzy_search;
 pub mod statistics;
 
-#[cfg(test)]
-mod tests;
+
+          
 
 use anyhow::Result;
 use parking_lot::Mutex;

@@ -3530,3064 +3530,3064 @@ fn legacy_model_supports_adaptive_thinking(model: &str, kind: crate::api::Provid
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    // -- Test transports ----------------------------------------------------
-
-    #[derive(Default)]
-    struct MemoryTransport {
-        reads: VecDeque<Option<String>>,
-        writes: Vec<String>,
-        fail_writes: bool,
-        closed: bool,
-    }
-
-    impl MemoryTransport {
-        fn with_input(chunks: &[&str]) -> Self {
-            let mut reads = VecDeque::new();
-            for chunk in chunks {
-                reads.push_back(Some((*chunk).to_string()));
-            }
-            reads.push_back(None);
-            Self {
-                reads,
-                ..Self::default()
-            }
-        }
-
-        fn wire(&self) -> String {
-            self.writes.iter().map(|line| format!("{line}\n")).collect()
-        }
-    }
-
-    impl IoTransport for MemoryTransport {
-        fn read_line(&mut self) -> io::Result<Option<String>> {
-            Ok(self.reads.pop_front().unwrap_or(None))
-        }
-
-        fn write_line(&mut self, line: &str) -> io::Result<()> {
-            if self.fail_writes {
-                return Err(io::Error::other("write failed"));
-            }
-            self.writes.push(line.to_string());
-            Ok(())
-        }
-
-        fn close(&mut self) -> io::Result<()> {
-            self.closed = true;
-            Ok(())
-        }
-    }
-
-    /// Answers every written `control_request` with a canned response. Used
-    /// for the helpers whose request id is generated internally.
-    struct AutoReplyTransport {
-        reads: VecDeque<Option<String>>,
-        writes: Vec<String>,
-        reply: Value,
-        closed: bool,
-    }
-
-    impl AutoReplyTransport {
-        fn new(reply: Value) -> Self {
-            Self {
-                reads: VecDeque::new(),
-                writes: Vec::new(),
-                reply,
-                closed: false,
-            }
-        }
-    }
-
-    impl IoTransport for AutoReplyTransport {
-        fn read_line(&mut self) -> io::Result<Option<String>> {
-            Ok(self.reads.pop_front().unwrap_or(None))
-        }
-
-        fn write_line(&mut self, line: &str) -> io::Result<()> {
-            self.writes.push(line.to_string());
-            let Ok(frame) = serde_json::from_str::<Value>(line) else {
-                return Ok(());
-            };
-            if frame.get("type").and_then(Value::as_str) != Some("control_request") {
-                return Ok(());
-            }
-            let request_id = frame.get("request_id").cloned().unwrap_or(Value::Null);
-            let mut response = self.reply.clone();
-            if let Some(inner) = response.get_mut("response").and_then(Value::as_object_mut) {
-                inner.insert("request_id".to_string(), request_id);
-            }
-            self.reads.push_back(Some(format!(
-                "{}\n",
-                serde_json::to_string(&response).expect("reply serializes")
-            )));
-            Ok(())
-        }
-
-        fn close(&mut self) -> io::Result<()> {
-            self.closed = true;
-            Ok(())
-        }
-    }
-
-    // -- Helpers ------------------------------------------------------------
-
-    fn io_with(chunks: &[&str]) -> StructuredIo<MemoryTransport> {
-        StructuredIo::new(MemoryTransport::with_input(chunks), false)
-    }
-
-    fn user_line(content: &str) -> String {
-        format!(
-            "{}\n",
-            serde_json::to_string(&json!({
-                "type": "user",
-                "message": {"role": "user", "content": content},
-            }))
-            .unwrap()
-        )
-    }
-
-    fn response_line(subtype: &str, request_id: &str, body: Option<Value>) -> String {
-        let mut response = Map::new();
-        response.insert("subtype".to_string(), json!(subtype));
-        response.insert("request_id".to_string(), json!(request_id));
-        if let Some(body) = body {
-            response.insert("response".to_string(), body);
-        }
-        format!(
-            "{}\n",
-            serde_json::to_string(&json!({
-                "type": "control_response",
-                "response": Value::Object(response),
-            }))
-            .unwrap()
-        )
-    }
-
-    fn drain(io: &mut StructuredIo<MemoryTransport>) {
-        while io.next_message().expect("no fatal line").is_some() {}
-    }
-
-    fn can_use_request(request_id: &'static str, tool_use_id: &str) -> (Value, &'static str) {
-        (
-            json!({
-                "subtype": "can_use_tool",
-                "tool_name": "Bash",
-                "input": {"command": "ls"},
-                "tool_use_id": tool_use_id,
-            }),
-            request_id,
-        )
-    }
-
-    fn written_frames(io: &StructuredIo<MemoryTransport>) -> Vec<Value> {
-        io.transport
-            .writes
-            .iter()
-            .map(|line| serde_json::from_str(line).expect("written frame is JSON"))
-            .collect()
-    }
-
-    // -- NDJSON read loop ---------------------------------------------------
-
-    #[test]
-    fn ndjson_safe_stringify_escapes_line_separators() {
-        let value = json!({ "text": "a\u{2028}b\u{2029}c" });
-        let line = ndjson_safe_stringify(&value);
-        assert!(line.contains("\\u2028"), "U+2028 must be escaped: {line}");
-        assert!(line.contains("\\u2029"), "U+2029 must be escaped: {line}");
-        assert!(!line.contains('\u{2028}'));
-        assert!(!line.contains('\u{2029}'));
-        // The escaped spelling is still the same value.
-        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
-    }
-
-    #[test]
-    fn empty_lines_are_skipped() {
-        let mut io = io_with(&["\n\n", &user_line("hi")]);
-        assert_eq!(io.next_message().unwrap().unwrap()["type"], json!("user"));
-        assert_eq!(io.next_message().unwrap(), None);
-    }
-
-    #[test]
-    fn chunks_are_reassembled_into_lines() {
-        let mut io = io_with(&[
-            "{\"type\":\"user\",\"mess",
-            "age\":{\"role\":\"user\",\"content\":\"split\"}}\n",
-        ]);
-        let message = io.next_message().unwrap().unwrap();
-        assert_eq!(message["message"]["content"], json!("split"));
-    }
-
-    #[test]
-    fn one_chunk_can_hold_several_lines() {
-        let mut io = io_with(&[&format!("{}{}", user_line("one"), user_line("two"))]);
-        assert_eq!(
-            io.next_message().unwrap().unwrap()["message"]["content"],
-            json!("one")
-        );
-        assert_eq!(
-            io.next_message().unwrap().unwrap()["message"]["content"],
-            json!("two")
-        );
-        assert_eq!(io.next_message().unwrap(), None);
-    }
-
-    #[test]
-    fn final_unterminated_frame_is_processed_at_eof() {
-        let mut io =
-            io_with(&["{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"tail\"}}"]);
-        assert_eq!(
-            io.next_message().unwrap().unwrap()["message"]["content"],
-            json!("tail")
-        );
-        assert_eq!(io.next_message().unwrap(), None);
-        assert!(io.is_input_closed());
-    }
-
-    #[test]
-    fn malformed_line_is_fatal_after_earlier_messages() {
-        let mut io = io_with(&[&format!("{}{}\n", user_line("first"), "{not json")]);
-        assert_eq!(
-            io.next_message().unwrap().unwrap()["message"]["content"],
-            json!("first")
-        );
-        let error = io.next_message().unwrap_err();
-        match error {
-            StructuredIoError::Fatal(FatalError::ParseLine { line, .. }) => {
-                assert_eq!(line, "{not json")
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unknown_top_level_type_is_ignored() {
-        let mut io = io_with(&["{\"type\":\"bogus\"}\n"]);
-        assert_eq!(io.next_message().unwrap(), None);
-        assert!(
-            io.debug_log()
-                .iter()
-                .any(|line| line.contains("Ignoring unknown message type: bogus"))
-        );
-    }
-
-    #[test]
-    fn keep_alive_is_ignored() {
-        let mut io = io_with(&["{\"type\":\"keep_alive\"}\n"]);
-        assert_eq!(io.next_message().unwrap(), None);
-    }
-
-    #[test]
-    fn update_environment_variables_are_recorded_and_skipped() {
-        let mut io = io_with(&[
-            "{\"type\":\"update_environment_variables\",\"variables\":{\"A\":\"1\",\"B\":2}}\n",
-        ]);
-        assert_eq!(io.next_message().unwrap(), None);
-        let updates = io.environment_updates();
-        assert!(updates.contains(&("A".to_string(), "1".to_string())));
-        assert!(updates.contains(&("B".to_string(), "2".to_string())));
-    }
-
-    #[test]
-    fn update_environment_variables_without_object_is_fatal() {
-        let mut io = io_with(&["{\"type\":\"update_environment_variables\"}\n"]);
-        assert!(matches!(
-            io.next_message().unwrap_err(),
-            StructuredIoError::Fatal(FatalError::ParseLine { .. })
-        ));
-    }
-
-    #[test]
-    fn user_assistant_and_system_messages_are_yielded() {
-        let mut io = io_with(&[
-            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\"}}\n",
-            "{\"type\":\"system\",\"subtype\":\"init\"}\n",
-            &user_line("go"),
-        ]);
-        assert_eq!(
-            io.next_message().unwrap().unwrap()["type"],
-            json!("assistant")
-        );
-        assert_eq!(io.next_message().unwrap().unwrap()["type"], json!("system"));
-        assert_eq!(io.next_message().unwrap().unwrap()["type"], json!("user"));
-        assert_eq!(io.next_message().unwrap(), None);
-    }
-
-    #[test]
-    fn user_message_with_wrong_role_is_fatal() {
-        let mut io = io_with(&["{\"type\":\"user\",\"message\":{\"role\":\"assistant\"}}\n"]);
-        match io.next_message().unwrap_err() {
-            StructuredIoError::Fatal(FatalError::ExpectedUserRole { role }) => {
-                assert_eq!(role, "assistant")
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn user_message_without_message_object_is_fatal() {
-        let mut io = io_with(&["{\"type\":\"user\"}\n"]);
-        assert!(matches!(
-            io.next_message().unwrap_err(),
-            StructuredIoError::Fatal(FatalError::ParseLine { .. })
-        ));
-    }
-
-    #[test]
-    fn control_request_without_request_is_fatal() {
-        let mut io = io_with(&["{\"type\":\"control_request\",\"request_id\":\"r1\"}\n"]);
-        assert!(matches!(
-            io.next_message().unwrap_err(),
-            StructuredIoError::Fatal(FatalError::MissingRequest)
-        ));
-    }
-
-    #[test]
-    fn control_request_is_yielded() {
-        let mut io = io_with(&[
-            "{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"interrupt\"}}\n",
-        ]);
-        let message = io.next_message().unwrap().unwrap();
-        assert_eq!(message["type"], json!("control_request"));
-        assert_eq!(message["request_id"], json!("r1"));
-    }
-
-    #[test]
-    fn control_response_without_response_object_is_fatal() {
-        let mut io = io_with(&["{\"type\":\"control_response\"}\n"]);
-        assert!(matches!(
-            io.next_message().unwrap_err(),
-            StructuredIoError::Fatal(FatalError::ParseLine { .. })
-        ));
-    }
-
-    // -- Prepends -----------------------------------------------------------
-
-    #[test]
-    fn prepended_message_comes_before_stdin() {
-        let mut io = io_with(&[&user_line("stdin")]);
-        io.prepend_user_message("prepended");
-        let first = io.next_message().unwrap().unwrap();
-        assert_eq!(first["message"]["content"], json!("prepended"));
-        assert_eq!(first["session_id"], json!(""));
-        assert_eq!(first["parent_tool_use_id"], Value::Null);
-        assert_eq!(
-            io.next_message().unwrap().unwrap()["message"]["content"],
-            json!("stdin")
-        );
-    }
-
-    #[test]
-    fn prepend_between_messages_in_one_chunk_lands_first() {
-        let mut io = io_with(&[&format!("{}{}", user_line("one"), user_line("two"))]);
-        assert_eq!(
-            io.next_message().unwrap().unwrap()["message"]["content"],
-            json!("one")
-        );
-        io.prepend_user_message("mid");
-        assert_eq!(
-            io.next_message().unwrap().unwrap()["message"]["content"],
-            json!("mid")
-        );
-        assert_eq!(
-            io.next_message().unwrap().unwrap()["message"]["content"],
-            json!("two")
-        );
-    }
-
-    // -- Correlation --------------------------------------------------------
-
-    #[test]
-    fn response_correlates_by_request_id() {
-        let mut io = io_with(&[&format!(
-            "{}",
-            response_line("success", "r1", Some(json!({"mcp_response": {"id": 1}})))
-        )]);
-        io.send_control_request(
-            json!({"subtype": "mcp_message", "server_name": "s", "message": {}}),
-            Expectation::McpMessage,
-            Some("r1"),
-        )
-        .unwrap();
-        drain(&mut io);
-        assert_eq!(
-            io.take_resolution("r1"),
-            Some(Ok(json!({"mcp_response": {"id": 1}})))
-        );
-    }
-
-    #[test]
-    fn out_of_order_responses_resolve_the_right_requests() {
-        let mut io = io_with(&[&format!(
-            "{}{}",
-            response_line("success", "r2", None),
-            response_line("success", "r1", Some(json!({"mcp_response": {"id": 7}}))),
-        )]);
-        io.send_control_request(
-            json!({"subtype": "mcp_message"}),
-            Expectation::McpMessage,
-            Some("r1"),
-        )
-        .unwrap();
-        io.send_control_request(json!({"subtype": "other"}), Expectation::Any, Some("r2"))
-            .unwrap();
-        drain(&mut io);
-        assert_eq!(
-            io.take_resolution("r1"),
-            Some(Ok(json!({"mcp_response": {"id": 7}})))
-        );
-        assert_eq!(io.take_resolution("r2"), Some(Ok(json!({}))));
-    }
-
-    #[test]
-    fn error_response_rejects_the_pending_request() {
-        let mut io = io_with(&[&format!(
-            "{}",
-            response_line("error", "r1", None).replace(
-                "\"subtype\":\"error\"",
-                "\"subtype\":\"error\",\"error\":\"boom\""
-            )
-        )]);
-        io.send_control_request(json!({"subtype": "other"}), Expectation::Any, Some("r1"))
-            .unwrap();
-        drain(&mut io);
-        assert_eq!(
-            io.take_resolution("r1"),
-            Some(Err(RequestFailure::Rejected("boom".to_string())))
-        );
-    }
-
-    #[test]
-    fn unknown_response_id_calls_unexpected_callback() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut io = io_with(&[&response_line("success", "ghost", None)]);
-        let recorded = std::sync::Arc::clone(&seen);
-        io.set_unexpected_response_callback(move |message| {
-            recorded
-                .lock()
-                .unwrap()
-                .push(message["response"]["request_id"].clone());
-        });
-        drain(&mut io);
-        assert_eq!(*seen.lock().unwrap(), vec![json!("ghost")]);
-    }
-
-    #[test]
-    fn duplicate_response_for_resolved_tool_use_id_is_ignored() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-        let duplicate = format!(
-            "{}{}",
-            response_line(
-                "success",
-                "r1",
-                Some(json!({"behavior": "allow", "updatedInput": {}}))
-            ),
-            response_line(
-                "success",
-                "r2",
-                Some(json!({"behavior": "allow", "updatedInput": {}, "toolUseID": "tu1"}))
-            ),
-        );
-        let mut io = io_with(&[&duplicate]);
-        let recorded = std::sync::Arc::clone(&seen);
-        io.set_unexpected_response_callback(move |_| {
-            *recorded.lock().unwrap() += 1;
-        });
-        io.send_control_request(
-            json!({"subtype": "can_use_tool", "tool_use_id": "tu1"}),
-            Expectation::Permission,
-            Some("r1"),
-        )
-        .unwrap();
-        drain(&mut io);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            0,
-            "duplicate must not reach the orphan handler"
-        );
-        assert!(
-            io.debug_log()
-                .iter()
-                .any(|line| line.contains("Ignoring duplicate control_response"))
-        );
-    }
-
-    #[test]
-    fn control_response_replayed_when_enabled() {
-        let mut io = StructuredIo::new(
-            MemoryTransport::with_input(&[&response_line("success", "r1", None)]),
-            true,
-        );
-        io.send_control_request(json!({"subtype": "other"}), Expectation::Any, Some("r1"))
-            .unwrap();
-        let message = io.next_message().unwrap().unwrap();
-        assert_eq!(message["type"], json!("control_response"));
-        assert_eq!(io.take_resolution("r1"), Some(Ok(json!({}))));
-    }
-
-    #[test]
-    fn control_response_not_replayed_by_default() {
-        let mut io = io_with(&[&response_line("success", "r1", None)]);
-        io.send_control_request(json!({"subtype": "other"}), Expectation::Any, Some("r1"))
-            .unwrap();
-        assert_eq!(io.next_message().unwrap(), None);
-    }
-
-    #[test]
-    fn error_response_is_not_replayed() {
-        let mut io = StructuredIo::new(
-            MemoryTransport::with_input(&[&response_line("error", "r1", None)]),
-            true,
-        );
-        io.send_control_request(json!({"subtype": "other"}), Expectation::Any, Some("r1"))
-            .unwrap();
-        // `structuredIO.ts:411-414` returns before the replay branch.
-        assert_eq!(io.next_message().unwrap(), None);
-        assert!(matches!(
-            io.take_resolution("r1"),
-            Some(Err(RequestFailure::Rejected(_)))
-        ));
-    }
-
-    // -- Cancel / EOF / close ----------------------------------------------
-
-    #[test]
-    fn cancel_before_response_aborts_and_writes_cancel_frame() {
-        let (request, id) = can_use_request("r1", "tu1");
-        let mut io = io_with(&[]);
-        io.send_control_request(request, Expectation::Permission, Some(id))
-            .unwrap();
-        io.cancel_request("r1").unwrap();
-        assert_eq!(io.take_resolution("r1"), Some(Err(RequestFailure::Aborted)));
-        assert!(!io.has_pending("r1"));
-        let frames = written_frames(&io);
-        assert_eq!(
-            frames.last().unwrap()["type"],
-            json!("control_cancel_request")
-        );
-        assert_eq!(frames.last().unwrap()["request_id"], json!("r1"));
-    }
-
-    #[test]
-    fn late_response_after_cancel_does_not_overwrite_resolution() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-        let (request, id) = can_use_request("r1", "tu1");
-        let mut io = io_with(&[&response_line(
-            "success",
-            "r1",
-            Some(json!({"behavior": "allow", "updatedInput": {}, "toolUseID": "tu1"})),
-        )]);
-        let recorded = std::sync::Arc::clone(&seen);
-        io.set_unexpected_response_callback(move |_| {
-            *recorded.lock().unwrap() += 1;
-        });
-        io.send_control_request(request, Expectation::Permission, Some(id))
-            .unwrap();
-        io.cancel_request("r1").unwrap();
-        drain(&mut io);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            0,
-            "late response is orphan-suppressed"
-        );
-        assert_eq!(
-            io.peek_resolution("r1"),
-            Some(&Err(RequestFailure::Aborted))
-        );
-    }
-
-    #[test]
-    fn pending_permission_requests_are_listed_and_filtered() {
-        let (request, id) = can_use_request("r1", "tu1");
-        let mut io = io_with(&[]);
-        io.send_control_request(request, Expectation::Permission, Some(id))
-            .unwrap();
-        io.send_control_request(json!({"subtype": "other"}), Expectation::Any, Some("r2"))
-            .unwrap();
-        let pending = io.get_pending_permission_requests();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0]["request_id"], json!("r1"));
-        assert_eq!(pending[0]["request"]["subtype"], json!("can_use_tool"));
-        assert_eq!(io.pending_len(), 2);
-    }
-
-    #[test]
-    fn eof_rejects_pending_requests() {
-        let (request, id) = can_use_request("r1", "tu1");
-        let mut io = io_with(&[]);
-        io.send_control_request(request, Expectation::Permission, Some(id))
-            .unwrap();
-        assert_eq!(io.next_message().unwrap(), None);
-        assert_eq!(
-            io.take_resolution("r1"),
-            Some(Err(RequestFailure::StreamClosed(
-                CLOSED_MESSAGE.to_string()
-            )))
-        );
-        assert!(io.is_input_closed());
-    }
-
-    #[test]
-    fn send_request_after_close_fails() {
-        let mut io = io_with(&[]);
-        assert_eq!(io.next_message().unwrap(), None);
-        let error = io
-            .send_control_request(json!({"subtype": "other"}), Expectation::Any, Some("r1"))
-            .unwrap_err();
-        assert_eq!(error, RequestError::StreamClosed);
-    }
-
-    #[test]
-    fn write_error_is_propagated_and_request_not_registered() {
-        let mut transport = MemoryTransport::with_input(&[]);
-        transport.fail_writes = true;
-        let mut io = StructuredIo::new(transport, false);
-        let error = io
-            .send_control_request(json!({"subtype": "other"}), Expectation::Any, Some("r1"))
-            .unwrap_err();
-        assert!(matches!(error, RequestError::Write(_)));
-        assert!(!io.has_pending("r1"));
-    }
-
-    #[test]
-    fn close_rejects_pending_and_closes_transport() {
-        let (request, id) = can_use_request("r1", "tu1");
-        let mut io = io_with(&[]);
-        io.send_control_request(request, Expectation::Permission, Some(id))
-            .unwrap();
-        io.close().unwrap();
-        assert!(io.transport.closed);
-        assert_eq!(
-            io.take_resolution("r1"),
-            Some(Err(RequestFailure::StreamClosed(
-                CLOSED_MESSAGE.to_string()
-            )))
-        );
-    }
-
-    #[test]
-    fn inject_control_response_resolves_and_cancels() {
-        let (request, id) = can_use_request("r1", "tu1");
-        let mut io = io_with(&[]);
-        io.send_control_request(request, Expectation::Permission, Some(id))
-            .unwrap();
-        io.inject_control_response(&json!({
-            "type": "control_response",
-            "response": {"subtype": "error", "request_id": "r1", "error": "bridge won"},
-        }))
-        .unwrap();
-        assert_eq!(
-            io.take_resolution("r1"),
-            Some(Err(RequestFailure::Rejected("bridge won".to_string())))
-        );
-        let frames = written_frames(&io);
-        assert_eq!(
-            frames.last().unwrap()["type"],
-            json!("control_cancel_request")
-        );
-    }
-
-    // -- Permission plumbing ------------------------------------------------
-
-    #[test]
-    fn permission_request_round_trip_allow() {
-        let mut io = io_with(&[&response_line(
-            "success",
-            "r1",
-            Some(json!({"behavior": "allow", "updatedInput": {"command": "ls -la"}})),
-        )]);
-        let request = CanUseToolRequest::new("Bash", json!({"command": "ls"}), "tu1");
-        let result = io.request_can_use_tool(&request, Some("r1")).unwrap();
-        let PermissionPromptResult::Allow { updated_input, .. } = result else {
-            panic!("expected allow");
-        };
-        assert_eq!(updated_input.get("command"), Some(&json!("ls -la")));
-        let frames = written_frames(&io);
-        assert_eq!(frames[0]["request"]["subtype"], json!("can_use_tool"));
-        assert_eq!(frames[0]["request"]["tool_use_id"], json!("tu1"));
-    }
-
-    #[test]
-    fn permission_request_round_trip_deny() {
-        let mut io = io_with(&[&response_line(
-            "success",
-            "r1",
-            Some(json!({"behavior": "deny", "message": "no", "interrupt": true})),
-        )]);
-        let request = CanUseToolRequest::new("Bash", json!({}), "tu1");
-        let result = io.request_can_use_tool(&request, Some("r1")).unwrap();
-        assert_eq!(
-            result,
-            PermissionPromptResult::Deny {
-                message: "no".to_string(),
-                interrupt: true,
-            }
-        );
-    }
-
-    #[test]
-    fn invalid_permission_response_rejects() {
-        let mut io = io_with(&[&response_line(
-            "success",
-            "r1",
-            Some(json!({"behavior": "maybe"})),
-        )]);
-        let request = CanUseToolRequest::new("Bash", json!({}), "tu1");
-        let error = io.request_can_use_tool(&request, Some("r1")).unwrap_err();
-        assert!(matches!(error, RequestFailure::InvalidResponse(_)));
-    }
-
-    #[test]
-    fn on_control_request_sent_fires_only_for_can_use_tool() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut io = io_with(&[]);
-        let recorded = std::sync::Arc::clone(&seen);
-        io.set_on_control_request_sent(move |frame| {
-            recorded
-                .lock()
-                .unwrap()
-                .push(frame["request"]["subtype"].clone());
-        });
-        io.send_control_request(json!({"subtype": "other"}), Expectation::Any, Some("r1"))
-            .unwrap();
-        let (request, id) = can_use_request("r2", "tu1");
-        io.send_control_request(request, Expectation::Permission, Some(id))
-            .unwrap();
-        assert_eq!(*seen.lock().unwrap(), vec![json!("can_use_tool")]);
-    }
-
-    #[test]
-    fn on_control_request_resolved_fires_for_can_use_tool() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (request, id) = can_use_request("r1", "tu1");
-        let mut io = io_with(&[&response_line(
-            "success",
-            "r1",
-            Some(json!({"behavior": "allow", "updatedInput": {}})),
-        )]);
-        let recorded = std::sync::Arc::clone(&seen);
-        io.set_on_control_request_resolved(move |request_id| {
-            recorded.lock().unwrap().push(request_id.to_string());
-        });
-        io.send_control_request(request, Expectation::Permission, Some(id))
-            .unwrap();
-        drain(&mut io);
-        assert_eq!(*seen.lock().unwrap(), vec!["r1".to_string()]);
-    }
-
-    #[test]
-    fn on_permission_prompt_fires_before_write() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut io = io_with(&[]);
-        let recorded = std::sync::Arc::clone(&seen);
-        io.set_on_permission_prompt(move |details| {
-            recorded.lock().unwrap().push(details.to_value());
-        });
-        let request = CanUseToolRequest::new("Bash", json!({"command": "ls"}), "tu1");
-        io.send_can_use_tool_request(&request, Some("r1")).unwrap();
-        let details = seen.lock().unwrap();
-        assert_eq!(details.len(), 1);
-        assert_eq!(details[0]["request_id"], json!("r1"));
-        assert_eq!(details[0]["action_description"], json!("Bash"));
-    }
-
-    // -- Helpers ------------------------------------------------------------
-
-    #[test]
-    fn serialize_decision_reason_matches_the_legacy_switch() {
-        // feature('BASH_CLASSIFIER')/feature('TRANSCRIPT_CLASSIFIER') are both
-        // build-time false in this tree, so a classifier reason falls through.
-        assert_eq!(
-            serialize_decision_reason(&json!({"type": "classifier", "reason": "why"})),
-            None
-        );
-        assert_eq!(
-            serialize_decision_reason(&json!({"type": "rule", "reason": "why"})),
-            None
-        );
-        assert_eq!(
-            serialize_decision_reason(&json!({"type": "hook", "reason": "why"})),
-            Some("why".to_string())
-        );
-        assert_eq!(serialize_decision_reason(&json!({"type": "other"})), None);
-        assert_eq!(serialize_decision_reason(&json!({})), None);
-    }
-
-    #[test]
-    fn resolved_tool_use_ids_are_bounded_and_do_not_reorder() {
-        let mut ids = ResolvedToolUseIds::new(2);
-        ids.insert("a");
-        ids.insert("b");
-        ids.insert("b"); // re-add must not move it
-        ids.insert("c");
-        assert!(!ids.contains("a"), "oldest entry evicted");
-        assert!(ids.contains("b"));
-        assert!(ids.contains("c"));
-        assert_eq!(ids.len(), 2);
-    }
-
-    #[test]
-    fn prepend_after_close_is_not_yielded() {
-        let mut io = io_with(&[]);
-        assert_eq!(io.next_message().unwrap(), None);
-        io.prepend_user_message("late");
-        assert_eq!(io.next_message().unwrap(), None);
-    }
-
-    #[test]
-    fn control_request_with_falsy_request_value_is_fatal() {
-        let mut io = io_with(&["{\"type\":\"control_request\",\"request\":false}\n"]);
-        assert!(matches!(
-            io.next_message().unwrap_err(),
-            StructuredIoError::Fatal(FatalError::MissingRequest)
-        ));
-    }
-
-    // -- Dispatch -----------------------------------------------------------
-
-    #[test]
-    fn dispatch_interrupt_calls_callback_and_replies() {
-        let called = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-        let mut io = io_with(&[]);
-        let recorded = std::sync::Arc::clone(&called);
-        io.set_on_interrupt(move || *recorded.lock().unwrap() += 1);
-        let route = io
-            .dispatch_control_request(&json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "interrupt"},
-            }))
-            .unwrap();
-        assert_eq!(route, ControlRoute::Handled("interrupt"));
-        assert_eq!(*called.lock().unwrap(), 1);
-        assert!(io.take_interrupted());
-        let frames = written_frames(&io);
-        assert_eq!(frames[0]["response"]["subtype"], json!("success"));
-        assert_eq!(frames[0]["response"]["request_id"], json!("r1"));
-    }
-
-    #[test]
-    fn dispatch_end_session_sets_flag_and_replies() {
-        let mut io = io_with(&[]);
-        let route = io
-            .dispatch_control_request(&json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "end_session"},
-            }))
-            .unwrap();
-        assert_eq!(route, ControlRoute::Handled("end_session"));
-        assert!(io.end_session_requested());
-        assert_eq!(written_frames(&io).len(), 1);
-    }
-
-    #[test]
-    fn dispatch_initialize_uses_the_callback_body() {
-        let mut io = io_with(&[]);
-        io.set_on_initialize(|request| {
-            Some(Ok(json!({
-                "commands": [],
-                "agentProgressSummaries": request.get("agentProgressSummaries").cloned(),
-            })))
-        });
-        let route = io
-            .dispatch_control_request(&json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "initialize", "agentProgressSummaries": true},
-            }))
-            .unwrap();
-        assert_eq!(route, ControlRoute::Handled("initialize"));
-        let frames = written_frames(&io);
-        assert_eq!(frames[0]["response"]["subtype"], json!("success"));
-        assert_eq!(
-            frames[0]["response"]["response"]["agentProgressSummaries"],
-            json!(true)
-        );
-    }
-
-    // -- SDK initialize response body (`print.ts:4453-4490`) ----------------
-
-    fn discovered(
-        name: &str,
-        description: &str,
-        source: &str,
-        kind: crate::commands::CommandType,
-    ) -> crate::command_registry::DiscoveredCommand {
-        crate::command_registry::DiscoveredCommand {
-            name: name.to_owned(),
-            aliases: Vec::new(),
-            description: description.to_owned(),
-            source: source.to_owned(),
-            kind,
-            availability: crate::command_registry::Availability::Ready,
-            argument_hint: None,
-        }
-    }
-
-    fn picker_option(
-        model: Option<&str>,
-        label: &str,
-        description: &str,
-        supported: bool,
-        supports_max: bool,
-    ) -> crate::tty::model_picker::ModelPickerOption {
-        crate::tty::model_picker::ModelPickerOption {
-            model: model.map(str::to_owned),
-            provider_id: None,
-            label: label.to_owned(),
-            description: description.to_owned(),
-            effort: crate::tty::model_picker::ModelEffort {
-                supported,
-                supports_max,
-                supports_none: false,
-                default: crate::tty::model_picker::EffortLevel::High,
-            },
-        }
-    }
-
-    #[test]
-    fn sdk_headless_commands_match_the_legacy_probe_rows() {
-        // `legacy-control-out.jsonl`: 14 rows in the print-mode order, the four
-        // bundled skills first with `(bundled)` and their declared hints.
-        use crate::commands::CommandType;
-        let catalog = vec![
-            discovered(
-                "compact",
-                "Clear conversation history but keep a summary in context. Optional: /compact [instructions for summarization]",
-                "builtin",
-                CommandType::Local,
-            ),
-            discovered(
-                "context",
-                "Visualize current context usage as a colored grid",
-                "builtin",
-                CommandType::Local,
-            ),
-            discovered(
-                "cost",
-                "Show the total cost and duration of the current session",
-                "builtin",
-                CommandType::Local,
-            ),
-            discovered(
-                "heapdump",
-                "Dump the JS heap to ~/Desktop",
-                "builtin",
-                CommandType::Local,
-            ),
-            discovered(
-                "init",
-                "Initialize a new CLAUDE.md file with codebase documentation",
-                "builtin",
-                CommandType::Local,
-            ),
-            discovered(
-                "pr-comments",
-                "Get comments from a GitHub pull request",
-                "builtin",
-                CommandType::Local,
-            ),
-            discovered(
-                "release-notes",
-                "View release notes",
-                "builtin",
-                CommandType::Local,
-            ),
-            discovered(
-                "review",
-                "Review a pull request",
-                "builtin",
-                CommandType::Local,
-            ),
-            discovered(
-                "security-review",
-                "Complete a security review of the pending changes on the current branch",
-                "builtin",
-                CommandType::Local,
-            ),
-            discovered(
-                "insights",
-                "Generate a report analyzing your Claude Code sessions",
-                "builtin",
-                CommandType::Local,
-            ),
-        ];
-        let rows = sdk_headless_commands(&catalog);
-        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "update-config",
-                "debug",
-                "simplify",
-                "batch",
-                "compact",
-                "context",
-                "cost",
-                "heapdump",
-                "init",
-                "pr-comments",
-                "release-notes",
-                "review",
-                "security-review",
-                "insights",
-            ],
-            "legacy's print-mode initialize order"
-        );
-        assert!(
-            rows[0]
-                .description
-                .starts_with("Use this skill to configure the CodeNess client")
-        );
-        assert!(rows[0].description.ends_with(" (bundled)"));
-        assert_eq!(rows[0].argument_hint, "");
-        assert_eq!(
-            rows[1].description,
-            "Enable debug logging for this session and help diagnose issues (bundled)"
-        );
-        assert_eq!(rows[1].argument_hint, "[issue description]");
-        assert_eq!(
-            rows[2].description,
-            "Review changed code for reuse, quality, and efficiency, then fix any issues found. (bundled)"
-        );
-        assert_eq!(rows[2].argument_hint, "");
-        assert_eq!(
-            rows[3].description,
-            "Research and plan a large-scale change, then execute it in parallel across 5\u{2013}30 isolated worktree agents that each open a PR. (bundled)"
-        );
-        assert_eq!(rows[3].argument_hint, "<instruction>");
-        assert_eq!(
-            rows[4].argument_hint,
-            "<optional custom summarization instructions>"
-        );
-        assert_eq!(rows[5].description, "Show current context usage");
-        assert_eq!(
-            rows[6].description,
-            "Show the total cost and duration of the current session"
-        );
-    }
-
-    #[test]
-    fn adaptive_thinking_prefers_catalog_and_falls_back_for_unknown_ids() {
-        use crate::provider_types::ProviderKind;
-        let catalog = crate::model_catalog::ModelCatalog::builtin();
-        let claude_ids = [
-            "claude-opus-4-6",
-            "claude-sonnet-4-6",
-            "claude-opus-4-5",
-            "claude-sonnet-4-5",
-            "claude-haiku-4-5",
-            "claude-3-7-sonnet-20250219",
-            "claude-3-5-sonnet-20241022",
-            "us.anthropic.claude-opus-4-6-v1:0",
-            "claude-sonnet-4-6@20250929",
-        ];
-        for provider in [
-            ProviderKind::Anthropic,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-        ] {
-            for id in claude_ids {
-                let descriptor = catalog
-                    .lookup_known(id, provider)
-                    .unwrap_or_else(|| panic!("{id} must resolve for {provider:?}"));
-                let legacy = legacy_model_supports_adaptive_thinking(id, provider);
-                assert_eq!(
-                    descriptor.capabilities.adaptive_thinking, legacy,
-                    "descriptor {id} {provider:?}"
-                );
-                assert_eq!(
-                    model_supports_adaptive_thinking(id, provider),
-                    legacy,
-                    "{id} {provider:?}"
-                );
-            }
-        }
-        for provider in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
-            for id in ["gpt-4o", "gpt-5.4", "o3", "o1-mini"] {
-                let descriptor = catalog.lookup_known(id, provider).unwrap();
-                assert_eq!(
-                    model_supports_adaptive_thinking(id, provider),
-                    legacy_model_supports_adaptive_thinking(id, provider),
-                    "{id} {provider:?}"
-                );
-                assert_eq!(
-                    descriptor.capabilities.adaptive_thinking,
-                    legacy_model_supports_adaptive_thinking(id, provider),
-                    "descriptor {id} {provider:?}"
-                );
-            }
-        }
-
-        // Unknown ids keep the legacy heuristic, not the catalog's conservative
-        // default: first-party stays `true`, Bedrock/Vertex is `false`.
-        for (id, provider, expected) in [
-            ("custom-pinned-model", ProviderKind::Anthropic, true),
-            ("custom-pinned-model", ProviderKind::Bedrock, false),
-            ("my-opus-4-6-clone", ProviderKind::Anthropic, true),
-            ("claude-opus-4-6-preview", ProviderKind::Anthropic, true),
-            ("gpt-4o-clone", ProviderKind::OpenAiChat, true),
-        ] {
-            assert!(
-                catalog.lookup_known(id, provider).is_none(),
-                "{id} {provider:?} must be unknown"
-            );
-            assert!(
-                !catalog
-                    .default_descriptor(provider)
-                    .capabilities
-                    .adaptive_thinking
-            );
-            assert_eq!(
-                model_supports_adaptive_thinking(id, provider),
-                expected,
-                "{id} {provider:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn adaptive_thinking_matches_legacy_allowlist() {
-        use crate::provider_types::ProviderKind;
-        assert!(model_supports_adaptive_thinking(
-            "claude-sonnet-4-6",
-            ProviderKind::Anthropic
-        ));
-        assert!(model_supports_adaptive_thinking(
-            "claude-opus-4-6",
-            ProviderKind::Anthropic
-        ));
-        assert!(!model_supports_adaptive_thinking(
-            "claude-haiku-4-5",
-            ProviderKind::Anthropic
-        ));
-        assert!(!model_supports_adaptive_thinking(
-            "claude-3-5-sonnet-latest",
-            ProviderKind::Anthropic
-        ));
-        // Unknown model strings default to true on the first-party wire and
-        // false on Bedrock/Vertex (`thinking.ts:130-140`).
-        assert!(model_supports_adaptive_thinking(
-            "custom-pinned-model",
-            ProviderKind::Anthropic
-        ));
-        assert!(!model_supports_adaptive_thinking(
-            "custom-pinned-model",
-            ProviderKind::Bedrock
-        ));
-        // A `with_adaptive_thinking` row serializes the key only when true.
-        let row = SdkModelInfo::from_picker_option(&picker_option(
-            Some("claude-sonnet-4-6"),
-            "claude-sonnet-4-6",
-            "Anthropic-compatible",
-            true,
-            false,
-        ))
-        .with_adaptive_thinking(true);
-        let body = sdk_initialize_body(&SdkInitializeData {
-            models: vec![row],
-            ..Default::default()
-        });
-        assert_eq!(body["models"][0]["supportsAdaptiveThinking"], json!(true));
-    }
-
-    #[test]
-    fn sdk_initialize_body_has_exactly_the_schema_keys() {
-        use std::collections::BTreeSet;
-
-        let data = SdkInitializeData {
-            commands: vec![SdkCommandInfo {
-                name: "help".to_owned(),
-                description: "Show help and available commands".to_owned(),
-                argument_hint: String::new(),
-            }],
-            agents: vec![SdkAgentInfo {
-                name: "Explore".to_owned(),
-                description: "Read-only search".to_owned(),
-                model: Some("haiku".to_owned()),
-            }],
-            output_style: "Explanatory".to_owned(),
-            available_output_styles: vec!["default".to_owned(), "Explanatory".to_owned()],
-            models: vec![SdkModelInfo::from_picker_option(&picker_option(
-                None,
-                "Default (recommended)",
-                "Use the default model",
-                true,
-                false,
-            ))],
-            account: crate::auth::SdkAccountInformation {
-                token_source: Some("none".to_owned()),
-                api_provider: Some("firstParty"),
-                ..Default::default()
-            },
-            pid: 4242,
-            fast_mode_state: None,
-        };
-        let body = sdk_initialize_body(&data);
-        let object = body.as_object().expect("body is an object");
-        let keys: BTreeSet<&str> = object.keys().map(String::as_str).collect();
-        assert_eq!(
-            keys,
-            BTreeSet::from([
-                "account",
-                "agents",
-                "available_output_styles",
-                "commands",
-                "models",
-                "output_style",
-                "pid",
-            ]),
-            "no invented keys and no missing required key"
-        );
-
-        let command_keys: BTreeSet<&str> = object["commands"][0]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            command_keys,
-            BTreeSet::from(["argumentHint", "description", "name"])
-        );
-        let agent_keys: BTreeSet<&str> = object["agents"][0]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(agent_keys, BTreeSet::from(["description", "model", "name"]));
-        let model_keys: BTreeSet<&str> = object["models"][0]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            model_keys,
-            BTreeSet::from([
-                "description",
-                "displayName",
-                "supportedEffortLevels",
-                "supportsEffort",
-                "value",
-            ]),
-            "picker rows cannot answer adaptive/fast/auto mode, so those keys stay absent"
-        );
-        let account_keys: BTreeSet<&str> = object["account"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(account_keys, BTreeSet::from(["apiProvider", "tokenSource"]));
-        assert_eq!(object["pid"], json!(4242));
-        assert!(object.get("fast_mode_state").is_none());
-    }
-
-    #[test]
-    fn sdk_command_mapping_follows_format_description_with_source() {
-        use crate::commands::CommandType;
-
-        let builtin = SdkCommandInfo::from_discovered(&discovered(
-            "help",
-            "Show help",
-            "builtin",
-            CommandType::Local,
-        ));
-        assert_eq!(builtin.name, "help");
-        assert_eq!(builtin.description, "Show help");
-        assert_eq!(builtin.argument_hint, "", "legacy's `argumentHint || ''`");
-
-        let plugin = SdkCommandInfo::from_discovered(&discovered(
-            "demo:review",
-            "Review code",
-            "plugin:demo",
-            CommandType::Prompt,
-        ));
-        assert_eq!(plugin.description, "(demo) Review code");
-
-        let unnamed_plugin = SdkCommandInfo::from_discovered(&discovered(
-            "x",
-            "Do x",
-            "plugin:",
-            CommandType::Prompt,
-        ));
-        assert_eq!(unnamed_plugin.description, "Do x (plugin)");
-
-        let mcp = SdkCommandInfo::from_discovered(&discovered(
-            "srv:prompt (MCP)",
-            "Prompt",
-            "mcp",
-            CommandType::Prompt,
-        ));
-        assert_eq!(
-            mcp.description, "Prompt",
-            "mcp keeps the description verbatim"
-        );
-
-        let bundled = SdkCommandInfo::from_discovered(&discovered(
-            "x",
-            "Do x",
-            "bundled",
-            CommandType::Prompt,
-        ));
-        assert_eq!(bundled.description, "Do x (bundled)");
-
-        // A Markdown/skill source is a file path in this catalog; legacy's
-        // setting-source suffix cannot be reconstructed, so it is not invented.
-        let markdown = SdkCommandInfo::from_discovered(&discovered(
-            "x",
-            "Do x",
-            "C:\\repo\\.claude\\commands\\x.md",
-            CommandType::Prompt,
-        ));
-        assert_eq!(markdown.description, "Do x");
-    }
-
-    #[test]
-    fn sdk_agent_mapping_normalizes_inherit_model() {
-        let mut agent = crate::agents::built_in_agents()
-            .into_iter()
-            .next()
-            .expect("at least one built-in agent");
-        let info = SdkAgentInfo::from_definition(&agent);
-        assert_eq!(info.name, agent.agent_type);
-        assert_eq!(info.description, agent.when_to_use);
-        assert_eq!(info.model, agent.model);
-
-        agent.model = Some("inherit".to_owned());
-        assert_eq!(
-            SdkAgentInfo::from_definition(&agent).model,
-            None,
-            "'inherit' is an internal sentinel and must become an absent key"
-        );
-        agent.model = Some("opus".to_owned());
-        assert_eq!(
-            SdkAgentInfo::from_definition(&agent).model.as_deref(),
-            Some("opus")
-        );
-    }
-
-    #[test]
-    fn sdk_model_mapping_uses_picker_effort_caps() {
-        let unsupported = SdkModelInfo::from_picker_option(&picker_option(
-            None,
-            "Default (recommended)",
-            "Use the default model",
-            false,
-            false,
-        ));
-        assert_eq!(
-            unsupported.value, "default",
-            "a null picker value is 'default'"
-        );
-        assert_eq!(unsupported.display_name, "Default (recommended)");
-        assert_eq!(unsupported.description, "Use the default model");
-        assert!(!unsupported.supports_effort);
-        assert_eq!(unsupported.supported_effort_levels, None);
-
-        let no_max = SdkModelInfo::from_picker_option(&picker_option(
-            Some("sonnet"),
-            "Sonnet",
-            "Sonnet 4.6",
-            true,
-            false,
-        ));
-        assert_eq!(
-            no_max.supported_effort_levels,
-            Some(
-                ["none", "low", "medium", "high"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect()
-            )
-        );
-
-        let with_max = SdkModelInfo::from_picker_option(&picker_option(
-            Some("opus"),
-            "Opus",
-            "Opus 4.6",
-            true,
-            true,
-        ));
-        assert_eq!(
-            with_max.supported_effort_levels,
-            Some(
-                ["none", "low", "medium", "high", "max"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect()
-            )
-        );
-
-        let body = sdk_initialize_body(&SdkInitializeData {
-            models: vec![unsupported, no_max, with_max],
-            ..Default::default()
-        });
-        let rows = body["models"].as_array().unwrap();
-        assert!(rows[0].get("supportsEffort").is_none());
-        assert!(rows[0].get("supportedEffortLevels").is_none());
-        assert_eq!(rows[1]["supportsEffort"], json!(true));
-        assert_eq!(
-            rows[1]["supportedEffortLevels"],
-            json!(["none", "low", "medium", "high"])
-        );
-        assert_eq!(
-            rows[2]["supportedEffortLevels"],
-            json!(["none", "low", "medium", "high", "max"])
-        );
-        for row in rows {
-            for key in [
-                "supportsAdaptiveThinking",
-                "supportsFastMode",
-                "supportsAutoMode",
-            ] {
-                assert!(
-                    row.get(key).is_none(),
-                    "the picker row has no {key} fact, so the key must stay absent"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn sdk_initialize_empty_and_partial_arms_omit_optional_keys() {
-        let body = sdk_initialize_body(&SdkInitializeData::default());
-        assert_eq!(body["commands"], json!([]));
-        assert_eq!(body["agents"], json!([]));
-        assert_eq!(body["models"], json!([]));
-        assert_eq!(body["output_style"], json!("default"));
-        assert_eq!(body["available_output_styles"], json!([]));
-        assert_eq!(body["account"], json!({}));
-        assert_eq!(body["pid"], json!(std::process::id()));
-        assert!(body.get("fast_mode_state").is_none());
-
-        let partial = sdk_initialize_body(&SdkInitializeData {
-            output_style: "Explanatory".to_owned(),
-            available_output_styles: vec!["default".to_owned(), "Explanatory".to_owned()],
-            fast_mode_state: Some("cooldown".to_owned()),
-            account: crate::auth::SdkAccountInformation {
-                email: Some("user@example.test".to_owned()),
-                api_provider: Some("bedrock"),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        assert_eq!(partial["output_style"], json!("Explanatory"));
-        assert_eq!(
-            partial["available_output_styles"],
-            json!(["default", "Explanatory"]),
-            "the caller's style list passes through in order"
-        );
-        assert_eq!(partial["fast_mode_state"], json!("cooldown"));
-        assert_eq!(
-            partial["account"],
-            json!({"email": "user@example.test", "apiProvider": "bedrock"}),
-            "unset account fields are absent, not empty strings"
-        );
-    }
-
-    #[test]
-    fn dispatch_initialize_installs_the_full_response_body() {
-        let data = SdkInitializeData {
-            commands: vec![SdkCommandInfo {
-                name: "help".to_owned(),
-                description: "Show help".to_owned(),
-                argument_hint: String::new(),
-            }],
-            output_style: "Learning".to_owned(),
-            available_output_styles: vec!["default".to_owned(), "Learning".to_owned()],
-            pid: 7,
-            ..Default::default()
-        };
-        let expected = sdk_initialize_body(&data);
-        let mut io = io_with(&[]);
-        io.set_on_initialize(move |_request| Some(Ok(sdk_initialize_body(&data))));
-        let route = io
-            .dispatch_control_request(&json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "initialize"},
-            }))
-            .unwrap();
-        assert_eq!(route, ControlRoute::Handled("initialize"));
-        let frames = written_frames(&io);
-        assert_eq!(frames[0]["response"]["response"], expected);
-        assert_eq!(
-            frames[0]["response"]["response"]["output_style"],
-            json!("Learning")
-        );
-    }
-
-    #[test]
-    fn dispatch_forwards_consumer_owned_subtypes() {
-        let mut io = io_with(&[]);
-        let route = io
-            .dispatch_control_request(&json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "mcp_status"},
-            }))
-            .unwrap();
-        assert_eq!(route, ControlRoute::Forwarded("mcp_status"));
-        assert!(
-            written_frames(&io).is_empty(),
-            "forwarded requests are unanswered"
-        );
-    }
-
-    #[test]
-    fn unknown_control_subtype_replies_with_error() {
-        let mut io = io_with(&[]);
-        let route = io
-            .dispatch_control_request(&json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "no_such_subtype"},
-            }))
-            .unwrap();
-        assert_eq!(route, ControlRoute::Unsupported);
-        let frames = written_frames(&io);
-        assert_eq!(frames[0]["response"]["subtype"], json!("error"));
-        assert_eq!(
-            frames[0]["response"]["error"],
-            json!("Unsupported control request subtype: no_such_subtype")
-        );
-    }
-
-    // -- Remaining request helpers -----------------------------------------
-
-    #[test]
-    fn sandbox_network_access_allow_and_deny() {
-        let allow = json!({
-            "type": "control_response",
-            "response": {
-                "subtype": "success",
-                "response": {"behavior": "allow", "updatedInput": {}},
-            },
-        });
-        let mut io = StructuredIo::new(AutoReplyTransport::new(allow), false);
-        assert!(io.request_sandbox_network_access("example.com", Some("s1")));
-
-        let deny = json!({
-            "type": "control_response",
-            "response": {"subtype": "error", "error": "blocked"},
-        });
-        let mut io = StructuredIo::new(AutoReplyTransport::new(deny), false);
-        assert!(!io.request_sandbox_network_access("example.com", Some("s2")));
-    }
-
-    #[test]
-    fn elicitation_success_returns_the_value() {
-        let reply = json!({
-            "type": "control_response",
-            "response": {
-                "subtype": "success",
-                "response": {"action": "accept", "content": {"name": "x"}},
-            },
-        });
-        let mut io = StructuredIo::new(AutoReplyTransport::new(reply), false);
-        let result = io.handle_elicitation("srv", "pick", None, None, None, None);
-        assert_eq!(result["action"], json!("accept"));
-        assert_eq!(result["content"]["name"], json!("x"));
-    }
-
-    #[test]
-    fn elicitation_failure_returns_cancel() {
-        let reply = json!({
-            "type": "control_response",
-            "response": {"subtype": "error", "error": "nope"},
-        });
-        let mut io = StructuredIo::new(AutoReplyTransport::new(reply), false);
-        assert_eq!(
-            io.handle_elicitation("srv", "pick", None, None, None, None),
-            json!({"action": "cancel"})
-        );
-    }
-
-    #[test]
-    fn hook_callback_failure_returns_empty_object() {
-        let reply = json!({
-            "type": "control_response",
-            "response": {"subtype": "error", "error": "nope"},
-        });
-        let mut io = StructuredIo::new(AutoReplyTransport::new(reply), false);
-        assert_eq!(
-            io.call_hook_callback("cb", json!({}), Some("tu1"), None),
-            json!({})
-        );
-    }
-
-    #[test]
-    fn mcp_message_unwraps_the_response() {
-        let reply = json!({
-            "type": "control_response",
-            "response": {
-                "subtype": "success",
-                "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {}}},
-            },
-        });
-        let mut io = StructuredIo::new(AutoReplyTransport::new(reply), false);
-        let result = io
-            .send_mcp_message("srv", json!({"jsonrpc": "2.0"}))
-            .unwrap();
-        assert_eq!(result["id"], json!(1));
-    }
-
-    #[test]
-    fn base_class_remote_hooks_are_inert() {
-        let mut io = io_with(&[]);
-        assert!(io.flush_internal_events().is_ok());
-        assert_eq!(io.internal_events_pending(), 0);
-        assert_eq!(io.restored_worker_state(), None);
-    }
-
-    // -- RemoteIO (`src/cli/remoteIO.ts`) -----------------------------------
-
-    use std::sync::Mutex;
-
-    #[derive(Clone, Default)]
-    struct TestEnv {
-        token: Arc<Mutex<Option<String>>>,
-        runner_version: Option<String>,
-        bridge: bool,
-        debug: bool,
-        ccr_v2: bool,
-        post_ingress: bool,
-    }
-
-    impl TestEnv {
-        fn with_token(value: Option<&str>) -> Self {
-            let env = Self::default();
-            env.set_token(value);
-            env
-        }
-
-        fn set_token(&self, value: Option<&str>) {
-            *self.token.lock().unwrap() = value.map(str::to_string);
-        }
-
-        fn bridge(mut self) -> Self {
-            self.bridge = true;
-            self
-        }
-
-        fn debug(mut self) -> Self {
-            self.debug = true;
-            self
-        }
-
-        fn ccr_v2(mut self) -> Self {
-            self.ccr_v2 = true;
-            self
-        }
-
-        fn post_ingress(mut self) -> Self {
-            self.post_ingress = true;
-            self
-        }
-
-        fn runner(mut self, version: &str) -> Self {
-            self.runner_version = Some(version.to_string());
-            self
-        }
-    }
-
-    impl RemoteIoEnvironment for TestEnv {
-        fn session_ingress_token(&self) -> Option<String> {
-            self.token.lock().unwrap().clone()
-        }
-        fn environment_runner_version(&self) -> Option<String> {
-            self.runner_version.clone()
-        }
-        fn environment_kind_is_bridge(&self) -> bool {
-            self.bridge
-        }
-        fn debug_mode(&self) -> bool {
-            self.debug
-        }
-        fn use_ccr_v2(&self) -> bool {
-            self.ccr_v2
-        }
-        fn post_for_session_ingress_v2(&self) -> bool {
-            self.post_ingress
-        }
-    }
-
-    #[derive(Default)]
-    struct TestTransportState {
-        trace: Rc<RefCell<Vec<String>>>,
-        writes: Vec<String>,
-        reads: VecDeque<io::Result<Option<String>>>,
-        on_data: Option<Box<dyn FnMut(&str) + Send>>,
-        on_close: Option<Box<dyn FnMut() + Send>>,
-        closed: bool,
-        connect_error: Option<String>,
-        selection_kind: Option<TransportKind>,
-        selection_url: Option<String>,
-        selection_headers: Vec<(String, String)>,
-        selection_session_id: Option<String>,
-    }
-
-    struct RecordingTransport {
-        state: Rc<RefCell<TestTransportState>>,
-    }
-
-    impl IoTransport for RecordingTransport {
-        fn read_line(&mut self) -> io::Result<Option<String>> {
-            let mut state = self.state.borrow_mut();
-            match state.reads.pop_front() {
-                Some(result) => result,
-                None => Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "no inbound block",
-                )),
-            }
-        }
-
-        fn write_line(&mut self, line: &str) -> io::Result<()> {
-            self.state.borrow_mut().writes.push(line.to_string());
-            Ok(())
-        }
-
-        fn close(&mut self) -> io::Result<()> {
-            self.state.borrow_mut().closed = true;
-            Ok(())
-        }
-    }
-
-    impl RemoteTransport for RecordingTransport {
-        fn set_on_data(&mut self, handler: Box<dyn FnMut(&str) + Send>) {
-            let mut state = self.state.borrow_mut();
-            state.trace.borrow_mut().push("set_on_data".to_string());
-            state.on_data = Some(handler);
-        }
-
-        fn set_on_close(&mut self, handler: Box<dyn FnMut() + Send>) {
-            let mut state = self.state.borrow_mut();
-            state.trace.borrow_mut().push("set_on_close".to_string());
-            state.on_close = Some(handler);
-        }
-
-        fn connect(&mut self) -> io::Result<()> {
-            let state = self.state.borrow();
-            state.trace.borrow_mut().push("connect".to_string());
-            match &state.connect_error {
-                Some(error) => Err(io::Error::other(error.clone())),
-                None => Ok(()),
-            }
-        }
-    }
-
-    fn emit_data(state: &Rc<RefCell<TestTransportState>>, data: &str) {
-        let mut state = state.borrow_mut();
-        let handler = state.on_data.as_mut().expect("set_on_data was wired");
-        handler(data);
-    }
-
-    fn emit_close(state: &Rc<RefCell<TestTransportState>>) {
-        let mut state = state.borrow_mut();
-        let handler = state.on_close.as_mut().expect("set_on_close was wired");
-        handler();
-    }
-
-    #[derive(Default)]
-    struct MockCcrState {
-        trace: Rc<RefCell<Vec<String>>>,
-        initialize_result: Option<Result<Option<Value>, CcrInitError>>,
-        events: Vec<Value>,
-        internal_events: Vec<(String, Value, InternalEventOptions)>,
-        deliveries: Vec<(String, DeliveryStatus)>,
-        states: Vec<(SessionState, Option<RequiresActionDetails>)>,
-        metadata: Vec<Value>,
-        flush_calls: usize,
-        pending: usize,
-        read_foreground_calls: usize,
-        read_subagent_calls: usize,
-        foreground_events: Option<Vec<Value>>,
-        subagent_events: Option<Vec<Value>>,
-        closed: bool,
-        write_error: Option<String>,
-    }
-
-    struct MockCcr {
-        state: Rc<RefCell<MockCcrState>>,
-    }
-
-    // SAFETY: the fixture never leaves the test thread; `CcrClient: Send` is
-    // required by the production `RemoteIo` handle, not exercised here.
-    unsafe impl Send for MockCcr {}
-
-    impl CcrClient for MockCcr {
-        fn initialize(&mut self) -> Result<Option<Value>, CcrInitError> {
-            let state = self.state.borrow_mut();
-            state.trace.borrow_mut().push("initialize".to_string());
-            state.initialize_result.clone().unwrap_or(Ok(None))
-        }
-
-        fn write_event(&mut self, message: &Value) -> Result<(), String> {
-            let mut state = self.state.borrow_mut();
-            let kind = message
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("?")
-                .to_string();
-            state.trace.borrow_mut().push(format!("write_event:{kind}"));
-            if let Some(error) = &state.write_error {
-                return Err(error.clone());
-            }
-            state.events.push(message.clone());
-            Ok(())
-        }
-
-        fn write_internal_event(
-            &mut self,
-            event_type: &str,
-            payload: Value,
-            options: InternalEventOptions,
-        ) -> Result<(), String> {
-            self.state.borrow_mut().internal_events.push((
-                event_type.to_string(),
-                payload,
-                options,
-            ));
-            Ok(())
-        }
-
-        fn flush_internal_events(&mut self) -> Result<(), String> {
-            self.state.borrow_mut().flush_calls += 1;
-            Ok(())
-        }
-
-        fn internal_events_pending(&self) -> usize {
-            self.state.borrow().pending
-        }
-
-        fn read_internal_events(&mut self) -> Result<Option<Vec<Value>>, String> {
-            let mut state = self.state.borrow_mut();
-            state.read_foreground_calls += 1;
-            Ok(state.foreground_events.clone())
-        }
-
-        fn read_subagent_internal_events(&mut self) -> Result<Option<Vec<Value>>, String> {
-            let mut state = self.state.borrow_mut();
-            state.read_subagent_calls += 1;
-            Ok(state.subagent_events.clone())
-        }
-
-        fn report_delivery(&mut self, event_id: &str, status: DeliveryStatus) {
-            self.state
-                .borrow_mut()
-                .deliveries
-                .push((event_id.to_string(), status));
-        }
-
-        fn report_state(&mut self, state: SessionState, details: Option<&RequiresActionDetails>) {
-            self.state
-                .borrow_mut()
-                .states
-                .push((state, details.cloned()));
-        }
-
-        fn report_metadata(&mut self, metadata: &Value) {
-            self.state.borrow_mut().metadata.push(metadata.clone());
-        }
-
-        fn close(&mut self) {
-            self.state.borrow_mut().closed = true;
-        }
-    }
-
-    struct TestFactory {
-        transport_state: Rc<RefCell<TestTransportState>>,
-        ccr_state: Rc<RefCell<MockCcrState>>,
-    }
-
-    impl RemoteTransportFactory for TestFactory {
-        type Transport = RecordingTransport;
-
-        fn create_transport(
-            &mut self,
-            selection: &TransportSelection,
-        ) -> Result<RecordingTransport, RemoteIoError> {
-            let mut state = self.transport_state.borrow_mut();
-            state
-                .trace
-                .borrow_mut()
-                .push("create_transport".to_string());
-            state.selection_kind = Some(selection.kind());
-            state.selection_url = Some(selection.href());
-            state.selection_headers = selection.headers().to_vec();
-            state.selection_session_id = selection.session_id().map(str::to_string);
-            Ok(RecordingTransport {
-                state: Rc::clone(&self.transport_state),
-            })
-        }
-
-        fn create_ccr(
-            &mut self,
-            _selection: &TransportSelection,
-            _transport: &RecordingTransport,
-        ) -> Result<Box<dyn CcrClient>, RemoteIoError> {
-            self.ccr_state
-                .borrow_mut()
-                .trace
-                .borrow_mut()
-                .push("create_ccr".to_string());
-            Ok(Box::new(MockCcr {
-                state: Rc::clone(&self.ccr_state),
-            }))
-        }
-    }
-
-    struct Harness {
-        remote: RemoteIo<RecordingTransport>,
-        transport: Rc<RefCell<TestTransportState>>,
-        ccr: Rc<RefCell<MockCcrState>>,
-        trace: Rc<RefCell<Vec<String>>>,
-    }
-
-    fn new_remote_states() -> (
-        Rc<RefCell<TestTransportState>>,
-        Rc<RefCell<MockCcrState>>,
-        Rc<RefCell<Vec<String>>>,
-    ) {
-        let trace: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-        let mut transport = TestTransportState::default();
-        transport.trace = Rc::clone(&trace);
-        let mut ccr = MockCcrState::default();
-        ccr.trace = Rc::clone(&trace);
-        (
-            Rc::new(RefCell::new(transport)),
-            Rc::new(RefCell::new(ccr)),
-            trace,
-        )
-    }
-
-    fn build_remote(
-        url: &str,
-        env: TestEnv,
-        poll: &PollIntervalConfig,
-        initial: Option<Vec<String>>,
-        transport_state: Rc<RefCell<TestTransportState>>,
-        ccr_state: Rc<RefCell<MockCcrState>>,
-    ) -> Result<RemoteIo<RecordingTransport>, RemoteIoError> {
-        let mut factory = TestFactory {
-            transport_state: Rc::clone(&transport_state),
-            ccr_state: Rc::clone(&ccr_state),
-        };
-        RemoteIo::new(
-            &mut factory,
-            url,
-            Arc::new(env),
-            Some("session-1".to_string()),
-            poll,
-            initial,
-            false,
-        )
-    }
-
-    fn harness_poll(
-        url: &str,
-        env: TestEnv,
-        poll: PollIntervalConfig,
-        initial: Option<Vec<String>>,
-    ) -> Harness {
-        let (transport, ccr, trace) = new_remote_states();
-        let remote = build_remote(
-            url,
-            env,
-            &poll,
-            initial,
-            Rc::clone(&transport),
-            Rc::clone(&ccr),
-        )
-        .expect("RemoteIo::new succeeds");
-        Harness {
-            remote,
-            transport,
-            ccr,
-            trace,
-        }
-    }
-
-    fn harness(url: &str, env: TestEnv) -> Harness {
-        harness_poll(url, env, PollIntervalConfig::default(), None)
-    }
-
-    fn keepalive_poll(interval_ms: u64) -> PollIntervalConfig {
-        let mut config = PollIntervalConfig::default();
-        config.session_keepalive_interval_v2_ms = interval_ms;
-        config
-    }
-
-    fn parse_written(frame: &str) -> Value {
-        serde_json::from_str(frame).expect("written frame is JSON")
-    }
-
-    // -- RemoteURL / transport selection ------------------------------------
-
-    #[test]
-    fn remote_url_parses_scheme_host_port_path_query() {
-        let url = RemoteUrl::parse("wss://Example.Test:8443/v1/code/sessions/abc?x=1#frag")
-            .expect("url parses");
-        assert_eq!(url.scheme(), "wss");
-        assert_eq!(url.host(), "example.test");
-        assert_eq!(url.port(), Some(8443));
-        assert_eq!(url.path(), "/v1/code/sessions/abc");
-        assert_eq!(url.query(), Some("x=1"));
-        assert_eq!(
-            url.href(),
-            "wss://example.test:8443/v1/code/sessions/abc?x=1#frag"
-        );
-    }
-
-    #[test]
-    fn remote_url_rejects_invalid_urls() {
-        for raw in ["not a url", "://host/x", "wss:///path"] {
-            assert!(
-                matches!(RemoteUrl::parse(raw), Err(RemoteIoError::InvalidUrl(_))),
-                "{raw} must be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn remote_url_errors_and_debug_output_never_echo_credentials() {
-        // A malformed authority forces the InvalidUrl arm while the raw input
-        // still carries both a query token and URL user-info.
-        let raw = "wss://alice:password@:443/session?token=query-secret#fragment-secret";
-        let error = RemoteUrl::parse(raw).expect_err("empty host is invalid");
-        let rendered = format!("{error} {error:?}");
-        for secret in ["alice", "password", "query-secret", "fragment-secret"] {
-            assert!(
-                !rendered.contains(secret),
-                "credential {secret:?} escaped in {rendered}"
-            );
-        }
-
-        // Debug output on a successfully parsed URL is a diagnostics surface;
-        // it must omit the query/fragment while href() keeps them for I/O.
-        let url = RemoteUrl::parse("wss://api.example.test/s?token=debug-secret#frag-secret")
-            .expect("url parses");
-        let debug = format!("{url:?}");
-        assert!(!debug.contains("debug-secret"), "{debug}");
-        assert!(!debug.contains("frag-secret"), "{debug}");
-        assert!(debug.contains("api.example.test"), "{debug}");
-        assert!(url.href().contains("token=debug-secret"));
-    }
-
-    #[test]
-    fn transport_selection_debug_redacts_url_and_header_credentials() {
-        let url = RemoteUrl::parse("wss://api.example.test/s?token=url-secret").unwrap();
-        let env: Arc<dyn RemoteIoEnvironment> =
-            Arc::new(TestEnv::with_token(Some("header-secret")));
-        let selection =
-            select_transport(&url, env, Some("session-1".to_owned())).expect("websocket selection");
-        let debug = format!("{selection:?}");
-        assert!(!debug.contains("url-secret"), "{debug}");
-        assert!(!debug.contains("header-secret"), "{debug}");
-        assert!(debug.contains("api.example.test"), "{debug}");
-        assert!(debug.contains("Authorization"), "{debug}");
-    }
-
-    #[test]
-    fn sse_stream_url_converts_ws_schemes_and_appends_worker_stream() {
-        let wss = RemoteUrl::parse("wss://api.example.test/v1/code/sessions/s1").unwrap();
-        let sse = wss.sse_stream_url();
-        assert_eq!(sse.scheme(), "https");
-        assert_eq!(
-            sse.href(),
-            "https://api.example.test/v1/code/sessions/s1/worker/events/stream"
-        );
-
-        let ws = RemoteUrl::parse("ws://api.example.test/sessions/s1/").unwrap();
-        let sse = ws.sse_stream_url();
-        assert_eq!(sse.scheme(), "http");
-        assert_eq!(
-            sse.href(),
-            "http://api.example.test/sessions/s1/worker/events/stream"
-        );
-
-        let with_query = RemoteUrl::parse("wss://h.test/s/1?token=t").unwrap();
-        assert_eq!(
-            with_query.sse_stream_url().href(),
-            "https://h.test/s/1/worker/events/stream?token=t"
-        );
-    }
-
-    #[test]
-    fn select_transport_sse_under_ccr_v2() {
-        let url = RemoteUrl::parse("wss://api.example.test/sessions/s1").unwrap();
-        let env: Arc<dyn RemoteIoEnvironment> = Arc::new(TestEnv::default().ccr_v2());
-        let selection = select_transport(&url, env, Some("s1".to_string())).unwrap();
-        assert_eq!(selection.kind(), TransportKind::Sse);
-        assert_eq!(
-            selection.href(),
-            "https://api.example.test/sessions/s1/worker/events/stream"
-        );
-        assert_eq!(selection.session_id(), Some("s1"));
-    }
-
-    #[test]
-    fn select_transport_websocket_is_the_default_for_ws_urls() {
-        let url = RemoteUrl::parse("wss://api.example.test/s").unwrap();
-        let env: Arc<dyn RemoteIoEnvironment> = Arc::new(TestEnv::default());
-        let selection = select_transport(&url, env, None).unwrap();
-        assert_eq!(selection.kind(), TransportKind::WebSocket);
-        assert_eq!(selection.href(), "wss://api.example.test/s");
-        assert_eq!(selection.session_id(), None);
-
-        let url = RemoteUrl::parse("ws://api.example.test/s").unwrap();
-        let env: Arc<dyn RemoteIoEnvironment> = Arc::new(TestEnv::default());
-        assert_eq!(
-            select_transport(&url, env, None).unwrap().kind(),
-            TransportKind::WebSocket
-        );
-    }
-
-    #[test]
-    fn select_transport_hybrid_when_post_ingress_v2() {
-        let url = RemoteUrl::parse("wss://api.example.test/s").unwrap();
-        let env: Arc<dyn RemoteIoEnvironment> = Arc::new(TestEnv::default().post_ingress());
-        assert_eq!(
-            select_transport(&url, env, None).unwrap().kind(),
-            TransportKind::Hybrid
-        );
-    }
-
-    #[test]
-    fn select_transport_rejects_http_urls() {
-        let url = RemoteUrl::parse("https://api.example.test/s").unwrap();
-        let env: Arc<dyn RemoteIoEnvironment> = Arc::new(TestEnv::default());
-        let error = select_transport(&url, env, None).unwrap_err();
-        assert_eq!(
-            error,
-            RemoteIoError::UnsupportedProtocol("https:".to_string())
-        );
-        assert_eq!(error.to_string(), "Unsupported protocol: https:");
-    }
-
-    #[test]
-    fn select_headers_include_bearer_token_and_runner_version() {
-        let url = RemoteUrl::parse("wss://api.example.test/s").unwrap();
-        let env = TestEnv::with_token(Some("tok-123")).runner("1.2.3");
-        let selection = select_transport(&url, Arc::new(env), None).expect("selection succeeds");
-        assert_eq!(selection.header("Authorization"), Some("Bearer tok-123"));
-        assert_eq!(selection.header("authorization"), Some("Bearer tok-123"));
-        assert_eq!(
-            selection.header("x-environment-runner-version"),
-            Some("1.2.3")
-        );
-    }
-
-    #[test]
-    fn select_headers_omit_missing_token_and_empty_values() {
-        let url = RemoteUrl::parse("wss://api.example.test/s").unwrap();
-        let selection = select_transport(&url, Arc::new(TestEnv::with_token(None)), None)
-            .expect("selection succeeds");
-        assert_eq!(selection.header("Authorization"), None);
-
-        // An empty token is falsy in legacy (`if (sessionToken)`).
-        let selection = select_transport(&url, Arc::new(TestEnv::with_token(Some(""))), None)
-            .expect("selection succeeds");
-        assert_eq!(selection.header("Authorization"), None);
-    }
-
-    #[test]
-    fn transport_selection_refresh_headers_reads_fresh_token() {
-        let url = RemoteUrl::parse("wss://api.example.test/s").unwrap();
-        let env = TestEnv::with_token(Some("old-token"));
-        let selection =
-            select_transport(&url, Arc::new(env.clone()), None).expect("selection succeeds");
-        assert_eq!(
-            selection.refresh_headers(),
-            vec![("Authorization".to_string(), "Bearer old-token".to_string())]
-        );
-
-        env.set_token(Some("new-token"));
-        assert_eq!(
-            selection.refresh_headers(),
-            vec![("Authorization".to_string(), "Bearer new-token".to_string())]
-        );
-
-        env.set_token(None);
-        assert!(selection.refresh_headers().is_empty());
-    }
-
-    /// The adapter seam `WebSocketRemoteTransportFactory` now consumes: the
-    /// closure must re-read the environment on every call, not replay the
-    /// construction-time snapshot.
-    #[test]
-    fn transport_selection_refresh_source_is_live() {
-        let url = RemoteUrl::parse("wss://api.example.test/s").unwrap();
-        let env = TestEnv::with_token(Some("old-token"));
-        let selection =
-            select_transport(&url, Arc::new(env.clone()), None).expect("selection succeeds");
-        let refresh = selection.refresh_source();
-        assert_eq!(
-            refresh(),
-            vec![("Authorization".to_string(), "Bearer old-token".to_string())]
-        );
-
-        env.set_token(Some("rotated"));
-        assert_eq!(
-            refresh(),
-            vec![("Authorization".to_string(), "Bearer rotated".to_string())]
-        );
-        // The snapshot the headers were built from stays put.
-        assert_eq!(selection.header("Authorization"), Some("Bearer old-token"));
-    }
-
-    // -- RemoteIO construction ---------------------------------------------
-
-    /// RemoteIo's `can_use_tool` round-trip must drain the `set_on_data` queue;
-    /// the transport itself never serves blocks through `read_line` once the
-    /// handler is installed, so a pre-queued response is only visible after a
-    /// `WouldBlock` retry.
-    #[test]
-    fn remote_io_can_use_tool_round_trip_drains_the_inbound_queue() {
-        let mut h = harness("ws://example.test/s", TestEnv::with_token(Some("tok")));
-        h.transport.borrow_mut().reads.push_back(Ok(Some(format!(
-            "{}\n",
-            json!({
-                "type": "control_response",
-                "response": {
-                    "subtype": "success",
-                    "request_id": "perm-1",
-                    "response": {"behavior": "allow", "updatedInput": {}},
-                },
-            })
-        ))));
-        let request = CanUseToolRequest::new("Write", json!({"file_path": "x"}), "toolu-1");
-        let answer = h
-            .remote
-            .request_can_use_tool(&request, Some("perm-1"))
-            .expect("the host answered");
-        assert_eq!(
-            answer,
-            PermissionPromptResult::Allow {
-                updated_input: Map::new(),
-                updated_permissions: None,
-            }
-        );
-        let writes = &h.transport.borrow().writes;
-        let frame = parse_written(writes.last().expect("the request was written"));
-        assert_eq!(frame["type"], json!("control_request"));
-        assert_eq!(frame["request"]["subtype"], json!("can_use_tool"));
-        assert_eq!(frame["request"]["tool_name"], json!("Write"));
-        assert_eq!(frame["request"]["tool_use_id"], json!("toolu-1"));
-    }
-
-    /// `createHookCallback` over the remote transport: the request carries
-    /// legacy's `hook_callback` shape and the host's answer is the result; a
-    /// closed stream is legacy's `catch` → `{}`.
-    #[test]
-    fn remote_io_hook_callback_round_trip_returns_the_host_answer() {
-        let mut h = harness("ws://example.test/s", TestEnv::with_token(Some("tok")));
-        h.transport.borrow_mut().reads.push_back(Ok(Some(format!(
-            "{}
-",
-            json!({
-                "type": "control_response",
-                "response": {
-                    "subtype": "success",
-                    "request_id": "hook-1",
-                    "response": {"hookSpecificOutput": {
-                        "hookEventName": "WorktreeCreate",
-                        "worktreePath": "/w/tree"
-                    }},
-                },
-            })
-        ))));
-        let answer = h.remote.call_hook_callback(
-            "cb-7",
-            json!({"hook_event_name": "WorktreeCreate", "name": "x"}),
-            None,
-            Some("hook-1"),
-        );
-        assert_eq!(
-            answer["hookSpecificOutput"]["worktreePath"],
-            json!("/w/tree")
-        );
-        let writes = &h.transport.borrow().writes;
-        let frame = parse_written(writes.last().expect("the request was written"));
-        assert_eq!(frame["request"]["subtype"], json!("hook_callback"));
-        assert_eq!(frame["request"]["callback_id"], json!("cb-7"));
-        assert_eq!(frame["request"]["input"]["name"], json!("x"));
-        assert!(frame["request"].get("tool_use_id").is_none());
-    }
-
-    #[test]
-    fn remote_io_logs_missing_ingress_token() {
-        let h = harness("wss://api.example.test/s", TestEnv::default());
-        assert!(
-            h.remote
-                .debug_log()
-                .iter()
-                .any(|line| line == "[remote-io] No session ingress token available")
-        );
-    }
-
-    #[test]
-    fn remote_io_does_not_log_when_token_present() {
-        let h = harness("wss://api.example.test/s", TestEnv::with_token(Some("tok")));
-        assert!(
-            !h.remote
-                .debug_log()
-                .iter()
-                .any(|line| line == "[remote-io] No session ingress token available")
-        );
-    }
-
-    #[test]
-    fn remote_io_reads_bridge_and_debug_flags() {
-        let h = harness(
-            "wss://api.example.test/s",
-            TestEnv::default().bridge().debug(),
-        );
-        assert!(h.remote.is_bridge());
-        assert!(h.remote.is_debug());
-        assert!(!h.remote.has_ccr_client());
-
-        let h = harness("wss://api.example.test/s", TestEnv::default());
-        assert!(!h.remote.is_bridge());
-        assert!(!h.remote.is_debug());
-    }
-
-    #[test]
-    fn remote_io_wires_callbacks_and_connects_in_order() {
-        let h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        assert_eq!(
-            *h.trace.borrow(),
-            vec![
-                "create_transport",
-                "set_on_data",
-                "set_on_close",
-                "create_ccr",
-                "initialize",
-                "connect",
-            ]
-        );
-
-        let h = harness("wss://api.example.test/s", TestEnv::default());
-        assert_eq!(
-            *h.trace.borrow(),
-            vec!["create_transport", "set_on_data", "set_on_close", "connect"]
-        );
-    }
-
-    #[test]
-    fn remote_io_connection_selection_reaches_the_factory() {
-        let h = harness(
-            "wss://api.example.test/v1/code/sessions/s1",
-            TestEnv::with_token(Some("tok")).runner("9.9.9"),
-        );
-        let transport = h.transport.borrow();
-        assert_eq!(transport.selection_kind, Some(TransportKind::WebSocket));
-        assert_eq!(
-            transport.selection_url.as_deref(),
-            Some("wss://api.example.test/v1/code/sessions/s1")
-        );
-        assert_eq!(
-            transport.selection_headers,
-            vec![
-                ("Authorization".to_string(), "Bearer tok".to_string()),
-                (
-                    "x-environment-runner-version".to_string(),
-                    "9.9.9".to_string()
-                ),
-            ]
-        );
-        assert_eq!(transport.selection_session_id.as_deref(), Some("session-1"));
-    }
-
-    #[test]
-    fn remote_io_connect_failure_is_logged() {
-        let (transport_state, ccr_state, _trace) = new_remote_states();
-        transport_state.borrow_mut().connect_error = Some("boom".to_string());
-        let remote = build_remote(
-            "wss://api.example.test/s",
-            TestEnv::default(),
-            &PollIntervalConfig::default(),
-            None,
-            Rc::clone(&transport_state),
-            ccr_state,
-        )
-        .expect("constructor succeeds");
-        assert!(
-            remote
-                .debug_log()
-                .iter()
-                .any(|line| line == "[remote-io] transport connect failed: boom")
-        );
-    }
-
-    #[test]
-    fn ccr_init_success_stores_restored_worker_state() {
-        let (transport_state, ccr_state, _trace) = new_remote_states();
-        ccr_state.borrow_mut().initialize_result = Some(Ok(Some(json!({"model": "claude-test"}))));
-        let remote = build_remote(
-            "wss://api.example.test/s",
-            TestEnv::default().ccr_v2(),
-            &PollIntervalConfig::default(),
-            None,
-            transport_state,
-            ccr_state,
-        )
-        .expect("constructor succeeds");
-        assert!(remote.has_ccr_client());
-        assert_eq!(
-            remote.restored_worker_state(),
-            Some(&json!({"model": "claude-test"}))
-        );
-    }
-
-    #[test]
-    fn ccr_init_failure_reports_diagnostic_and_shutdown() {
-        let (transport_state, ccr_state, _trace) = new_remote_states();
-        ccr_state.borrow_mut().initialize_result = Some(Err(CcrInitError::new("missing_epoch")));
-        let remote = build_remote(
-            "wss://api.example.test/s",
-            TestEnv::default().ccr_v2(),
-            &PollIntervalConfig::default(),
-            None,
-            transport_state,
-            ccr_state,
-        )
-        .expect("constructor still succeeds");
-
-        assert_eq!(
-            remote.effects().diagnostics,
-            vec![RemoteIoDiagnostic {
-                level: "error",
-                event: "cli_worker_lifecycle_init_failed",
-                reason: Some("missing_epoch".to_string()),
-            }]
-        );
-        assert!(
-            remote.effects().error_log.iter().any(|line| line
-                == "CCRClient initialization failed: CCRClient init failed: missing_epoch")
-        );
-        assert_eq!(
-            remote.effects().shutdown_requests,
-            vec![ShutdownRequest {
-                code: 1,
-                reason: "other",
-            }]
-        );
-        assert_eq!(remote.restored_worker_state(), None);
-    }
-
-    // -- write routing and echo --------------------------------------------
-
-    #[test]
-    fn non_ccr_write_goes_to_transport() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default());
-        let message = json!({"type": "assistant", "message": {"role": "assistant"}});
-        h.remote.write(&message).unwrap();
-        let writes = h.transport.borrow().writes.clone();
-        assert_eq!(writes.len(), 1);
-        assert_eq!(parse_written(&writes[0]), message);
-        assert!(h.ccr.borrow().events.is_empty());
-    }
-
-    #[test]
-    fn ccr_v2_write_goes_to_ccr_not_transport() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        let message = json!({"type": "assistant", "message": {"role": "assistant"}});
-        h.remote.write(&message).unwrap();
-        assert_eq!(h.ccr.borrow().events, vec![message]);
-        assert!(h.transport.borrow().writes.is_empty());
-    }
-
-    #[test]
-    fn bridge_echoes_control_request_to_stdout() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().bridge());
-        h.remote
-            .write(&json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "can_use_tool"},
-            }))
-            .unwrap();
-        let stdout = h.remote.stdout_writes();
-        assert_eq!(stdout.len(), 1);
-        assert!(stdout[0].ends_with('\n'));
-        assert_eq!(
-            parse_written(stdout[0].trim_end()),
-            json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "can_use_tool"},
-            })
-        );
-    }
-
-    #[test]
-    fn bridge_does_not_echo_other_types_without_debug() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().bridge());
-        h.remote.write(&json!({"type": "assistant"})).unwrap();
-        assert!(h.remote.stdout_writes().is_empty());
-    }
-
-    #[test]
-    fn bridge_debug_echoes_every_outbound_type() {
-        let mut h = harness(
-            "wss://api.example.test/s",
-            TestEnv::default().bridge().debug(),
-        );
-        h.remote.write(&json!({"type": "assistant"})).unwrap();
-        h.remote
-            .write(&json!({"type": "result", "subtype": "success"}))
-            .unwrap();
-        let stdout = h.remote.stdout_writes();
-        assert_eq!(stdout.len(), 2);
-        assert_eq!(
-            parse_written(stdout[0].trim_end())["type"],
-            json!("assistant")
-        );
-        assert_eq!(parse_written(stdout[1].trim_end())["type"], json!("result"));
-    }
-
-    #[test]
-    fn non_bridge_never_echoes_outbound() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().debug());
-        h.remote
-            .write(&json!({"type": "control_request", "request": {"subtype": "x"}}))
-            .unwrap();
-        assert!(h.remote.stdout_writes().is_empty());
-    }
-
-    #[test]
-    fn bridge_debug_echoes_inbound_data_with_newline() {
-        let h = harness(
-            "wss://api.example.test/s",
-            TestEnv::default().bridge().debug(),
-        );
-        emit_data(&h.transport, "{\"a\":1}");
-        emit_data(&h.transport, "line\n");
-        assert_eq!(
-            h.remote.stdout_writes(),
-            vec!["{\"a\":1}\n".to_string(), "line\n".to_string()]
-        );
-    }
-
-    #[test]
-    fn bridge_without_debug_does_not_echo_inbound_data() {
-        let h = harness("wss://api.example.test/s", TestEnv::default().bridge());
-        emit_data(&h.transport, "{\"a\":1}");
-        assert!(h.remote.stdout_writes().is_empty());
-    }
-
-    // -- Input stream -------------------------------------------------------
-
-    #[test]
-    fn inbound_data_produces_structured_messages() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default());
-        emit_data(&h.transport, &user_line("hello"));
-        let message = h.remote.next_message().unwrap().expect("a user message");
-        assert_eq!(message["type"], json!("user"));
-        assert_eq!(message["message"]["content"], json!("hello"));
-    }
-
-    #[test]
-    fn initial_prompt_chunks_are_normalized_and_fed_first() {
-        let first = serde_json::to_string(&json!({
-            "type": "user",
-            "message": {"role": "user", "content": "first"},
-        }))
-        .unwrap();
-        let second = serde_json::to_string(&json!({
-            "type": "user",
-            "message": {"role": "user", "content": "second"},
-        }))
-        .unwrap();
-        let mut h = harness_poll(
-            "wss://api.example.test/s",
-            TestEnv::default().bridge().debug(),
-            PollIntervalConfig::default(),
-            Some(vec![format!("{first}\n"), second]),
-        );
-        let message = h.remote.next_message().unwrap().expect("first prompt");
-        assert_eq!(message["message"]["content"], json!("first"));
-        let message = h.remote.next_message().unwrap().expect("second prompt");
-        assert_eq!(message["message"]["content"], json!("second"));
-        // Initial prompt chunks bypass setOnData, so nothing is echoed.
-        assert!(h.remote.stdout_writes().is_empty());
-    }
-
-    #[test]
-    fn on_close_ends_input_and_rejects_pending() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default());
-        h.remote
-            .structured()
-            .send_control_request(
-                json!({"subtype": "hook_callback", "callback_id": "cb"}),
-                Expectation::Any,
-                Some("r1"),
-            )
-            .unwrap();
-        assert_eq!(h.remote.structured().pending_len(), 1);
-        emit_close(&h.transport);
-        assert_eq!(h.remote.next_message().unwrap(), None);
-        let resolution = h
-            .remote
-            .structured()
-            .take_resolution("r1")
-            .expect("pending request resolved");
-        assert!(matches!(
-            resolution,
-            Err(RequestFailure::StreamClosed(message)) if message == CLOSED_MESSAGE
-        ));
-    }
-
-    // -- CCR delegation -----------------------------------------------------
-
-    #[test]
-    fn flush_internal_events_delegates_to_ccr() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        h.remote.flush_internal_events().unwrap();
-        assert_eq!(h.ccr.borrow().flush_calls, 1);
-
-        let mut h = harness("wss://api.example.test/s", TestEnv::default());
-        assert!(h.remote.flush_internal_events().is_ok());
-        h.remote.flush_internal_events().unwrap();
-    }
-
-    #[test]
-    fn internal_events_pending_delegates_to_ccr() {
-        let h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        h.ccr.borrow_mut().pending = 7;
-        assert_eq!(h.remote.internal_events_pending(), 7);
-
-        let h = harness("wss://api.example.test/s", TestEnv::default());
-        assert_eq!(h.remote.internal_events_pending(), 0);
-    }
-
-    #[test]
-    fn write_internal_event_uses_registered_writer_and_options() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        h.remote
-            .write_internal_event(
-                "assistant",
-                json!({"uuid": "u1"}),
-                InternalEventOptions {
-                    is_compaction: true,
-                    agent_id: Some("agent-1".to_string()),
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            h.ccr.borrow().internal_events,
-            vec![(
-                "assistant".to_string(),
-                json!({"uuid": "u1"}),
-                InternalEventOptions {
-                    is_compaction: true,
-                    agent_id: Some("agent-1".to_string()),
-                },
-            )]
-        );
-
-        let mut h = harness("wss://api.example.test/s", TestEnv::default());
-        assert_eq!(
-            h.remote
-                .write_internal_event("assistant", json!({}), InternalEventOptions::default()),
-            Err("no CCR client".to_string())
-        );
-    }
-
-    #[test]
-    fn internal_event_readers_delegate_to_ccr() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        {
-            let mut state = h.ccr.borrow_mut();
-            state.foreground_events = Some(vec![json!({"payload": {"type": "user"}})]);
-            state.subagent_events = Some(vec![json!({"agent_id": "a", "payload": {}})]);
-        }
-        assert_eq!(
-            h.remote.read_internal_events().unwrap(),
-            Some(vec![json!({"payload": {"type": "user"}})])
-        );
-        assert_eq!(
-            h.remote.read_subagent_internal_events().unwrap(),
-            Some(vec![json!({"agent_id": "a", "payload": {}})])
-        );
-        let state = h.ccr.borrow();
-        assert_eq!(state.read_foreground_calls, 1);
-        assert_eq!(state.read_subagent_calls, 1);
-    }
-
-    // -- Registered listeners ----------------------------------------------
-
-    #[test]
-    fn command_lifecycle_started_and_completed_map_to_delivery_status() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        h.remote
-            .notify_command_lifecycle("u1", CommandLifecycleState::Started);
-        h.remote
-            .notify_command_lifecycle("u1", CommandLifecycleState::Completed);
-        assert_eq!(
-            h.ccr.borrow().deliveries,
-            vec![
-                ("u1".to_string(), DeliveryStatus::Processing),
-                ("u1".to_string(), DeliveryStatus::Processed),
-            ]
-        );
-    }
-
-    #[test]
-    fn session_state_listener_reports_state_with_details() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        let details = RequiresActionDetails {
-            tool_name: "Bash".to_string(),
-            action_description: "Running ls".to_string(),
-            tool_use_id: "tu1".to_string(),
-            request_id: "r1".to_string(),
-            input: json!({"command": "ls"}),
-        };
-        h.remote
-            .notify_session_state_changed(SessionState::RequiresAction, Some(&details));
-        h.remote
-            .notify_session_state_changed(SessionState::Idle, None);
-        assert_eq!(
-            h.ccr.borrow().states,
-            vec![
-                (SessionState::RequiresAction, Some(details)),
-                (SessionState::Idle, None),
-            ]
-        );
-    }
-
-    #[test]
-    fn session_metadata_listener_reports_metadata() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        h.remote
-            .notify_session_metadata_changed(&json!({"model": "claude-test"}));
-        h.remote
-            .notify_session_metadata_changed(&json!({"pending_action": null}));
-        assert_eq!(
-            h.ccr.borrow().metadata,
-            vec![
-                json!({"model": "claude-test"}),
-                json!({"pending_action": null}),
-            ]
-        );
-    }
-
-    #[test]
-    fn listeners_are_inert_without_ccr() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default());
-        assert!(!h.remote.has_ccr_client());
-        h.remote
-            .notify_command_lifecycle("u1", CommandLifecycleState::Started);
-        h.remote
-            .notify_session_state_changed(SessionState::Idle, None);
-        h.remote
-            .notify_session_metadata_changed(&json!({"model": "x"}));
-        let ccr = h.ccr.borrow();
-        assert!(ccr.deliveries.is_empty());
-        assert!(ccr.states.is_empty());
-        assert!(ccr.metadata.is_empty());
-    }
-
-    // -- Keep-alive ---------------------------------------------------------
-
-    #[test]
-    fn keepalive_disabled_outside_bridge_mode() {
-        let mut h = harness_poll(
-            "wss://api.example.test/s",
-            TestEnv::default(),
-            keepalive_poll(100),
-            None,
-        );
-        assert!(!h.remote.keepalive_active());
-        assert!(!h.remote.tick(10_000));
-        assert!(h.transport.borrow().writes.is_empty());
-    }
-
-    #[test]
-    fn keepalive_disabled_when_interval_is_zero() {
-        let h = harness_poll(
-            "wss://api.example.test/s",
-            TestEnv::default().bridge(),
-            keepalive_poll(0),
-            None,
-        );
-        assert!(!h.remote.keepalive_active());
-        assert_eq!(h.remote.keepalive_interval_ms(), 0);
-    }
-
-    #[test]
-    fn keepalive_fires_at_the_configured_interval() {
-        let mut h = harness_poll(
-            "wss://api.example.test/s",
-            TestEnv::default().bridge(),
-            keepalive_poll(100),
-            None,
-        );
-        assert!(h.remote.keepalive_active());
-        assert_eq!(h.remote.next_keepalive_due_ms(), Some(100));
-        assert!(!h.remote.tick(99));
-        assert!(h.remote.tick(100));
-        assert_eq!(
-            parse_written(&h.transport.borrow().writes[0]),
-            json!({"type": "keep_alive"})
-        );
-        assert!(!h.remote.tick(150));
-        assert!(h.remote.tick(200));
-        assert_eq!(h.transport.borrow().writes.len(), 2);
-        assert!(
-            h.remote
-                .debug_log()
-                .iter()
-                .any(|line| line == "[remote-io] keep_alive sent")
-        );
-    }
-
-    #[test]
-    fn keepalive_routes_through_ccr_when_present() {
-        let mut h = harness_poll(
-            "wss://api.example.test/s",
-            TestEnv::default().bridge().ccr_v2(),
-            keepalive_poll(100),
-            None,
-        );
-        assert!(h.remote.tick(100));
-        assert_eq!(h.ccr.borrow().events, vec![json!({"type": "keep_alive"})]);
-        assert!(h.transport.borrow().writes.is_empty());
-    }
-
-    #[test]
-    fn keepalive_is_echoed_in_bridge_debug_mode() {
-        let mut h = harness_poll(
-            "wss://api.example.test/s",
-            TestEnv::default().bridge().debug(),
-            keepalive_poll(100),
-            None,
-        );
-        assert!(h.remote.tick(100));
-        let stdout = h.remote.stdout_writes();
-        assert_eq!(stdout.len(), 1);
-        assert_eq!(
-            parse_written(stdout[0].trim_end())["type"],
-            json!("keep_alive")
-        );
-    }
-
-    #[test]
-    fn keepalive_write_failure_is_logged() {
-        let mut h = harness_poll(
-            "wss://api.example.test/s",
-            TestEnv::default().bridge().ccr_v2(),
-            keepalive_poll(100),
-            None,
-        );
-        h.ccr.borrow_mut().write_error = Some("nope".to_string());
-        assert!(!h.remote.tick(100));
-        assert!(
-            h.remote
-                .debug_log()
-                .iter()
-                .any(|line| line == "[remote-io] keep_alive write failed: nope")
-        );
-    }
-
-    #[test]
-    fn close_disables_keepalive_and_closes_transport() {
-        let mut h = harness_poll(
-            "wss://api.example.test/s",
-            TestEnv::default().bridge(),
-            keepalive_poll(100),
-            None,
-        );
-        assert!(h.remote.tick(100));
-        h.remote.close().unwrap();
-        assert!(h.remote.is_closed());
-        assert!(!h.remote.keepalive_active());
-        assert!(h.transport.borrow().closed);
-        assert!(!h.remote.tick(200));
-        assert_eq!(h.transport.borrow().writes.len(), 1);
-        h.remote.close().unwrap();
-    }
-
-    // -- Cleanup registration ----------------------------------------------
-
-    #[test]
-    fn cleanup_registration_order_with_and_without_ccr() {
-        let h = harness("wss://api.example.test/s", TestEnv::default());
-        assert_eq!(h.remote.cleanup_actions(), &[RemoteCleanup::RemoteIoClose]);
-
-        let h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        assert_eq!(
-            h.remote.cleanup_actions(),
-            &[RemoteCleanup::CcrClose, RemoteCleanup::RemoteIoClose]
-        );
-    }
-
-    #[test]
-    fn run_cleanups_closes_ccr_then_remote_io() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default().ccr_v2());
-        h.remote.run_cleanups();
-        assert!(h.ccr.borrow().closed);
-        assert!(h.transport.borrow().closed);
-        assert!(h.remote.cleanup_actions().is_empty());
-    }
-
-    // -- Control subtypes ---------------------------------------------------
-
-    #[test]
-    fn remote_io_forwards_every_consumer_control_subtype() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default());
-        for &subtype in CONSUMER_CONTROL_SUBTYPES {
-            let route = h
-                .remote
-                .dispatch_control_request(&json!({
-                    "type": "control_request",
-                    "request_id": "r1",
-                    "request": {"subtype": subtype},
-                }))
-                .unwrap();
-            assert_eq!(
-                route,
-                ControlRoute::Forwarded(subtype),
-                "subtype {subtype} must be forwarded"
-            );
-        }
-        assert!(h.transport.borrow().writes.is_empty());
-    }
-
-    #[test]
-    fn remote_io_answers_interrupt_end_session_and_initialize_like_the_base() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default());
-
-        let route = h
-            .remote
-            .dispatch_control_request(&json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "interrupt"},
-            }))
-            .unwrap();
-        assert_eq!(route, ControlRoute::Handled("interrupt"));
-        assert!(h.remote.structured().take_interrupted());
-
-        let route = h
-            .remote
-            .dispatch_control_request(&json!({
-                "type": "control_request",
-                "request_id": "r2",
-                "request": {"subtype": "end_session"},
-            }))
-            .unwrap();
-        assert_eq!(route, ControlRoute::Handled("end_session"));
-        assert!(h.remote.structured().end_session_requested());
-
-        h.remote
-            .structured()
-            .set_on_initialize(|_| Some(Ok(json!({"commands": []}))));
-        let route = h
-            .remote
-            .dispatch_control_request(&json!({
-                "type": "control_request",
-                "request_id": "r3",
-                "request": {"subtype": "initialize"},
-            }))
-            .unwrap();
-        assert_eq!(route, ControlRoute::Handled("initialize"));
-        let writes = h.transport.borrow().writes.clone();
-        assert_eq!(writes.len(), 3);
-        assert_eq!(
-            parse_written(&writes[2])["response"]["response"],
-            json!({"commands": []})
-        );
-    }
-
-    #[test]
-    fn remote_io_has_no_extra_answered_control_subtype() {
-        // remoteIO.ts overrides only flushInternalEvents, internalEventsPending,
-        // write and close; it adds no dispatch arm. An otherwise-unhandled
-        // subtype (not even a consumer one) still gets print.ts's error.
-        let mut h = harness("wss://api.example.test/s", TestEnv::default());
-        assert_eq!(
-            control_disposition("keep_alive"),
-            ControlDisposition::Unknown
-        );
-        let route = h
-            .remote
-            .dispatch_control_request(&json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "keep_alive"},
-            }))
-            .unwrap();
-        assert_eq!(route, ControlRoute::Unsupported);
-        let writes = h.transport.borrow().writes.clone();
-        assert_eq!(writes.len(), 1);
-        assert_eq!(
-            parse_written(&writes[0])["response"]["error"],
-            json!("Unsupported control request subtype: keep_alive")
-        );
-    }
-
-    #[test]
-    fn remote_io_drains_deferred_control_requests_in_arrival_order_exactly_once() {
-        let mut h = harness("wss://api.example.test/s", TestEnv::default());
-        // A blocking wait (`RemoteIo::request_can_use_tool`) parks every frame
-        // that is not its own resolution in `deferred`; the parked frames are
-        // injected directly here so the drain is isolated from the transport.
-        for frame in [
-            json!({"type": "assistant", "message": {"role": "assistant", "content": []}}),
-            json!({
-                "type": "control_request",
-                "request_id": "r1",
-                "request": {"subtype": "interrupt"},
-            }),
-            json!({
-                "type": "control_request",
-                "request_id": "r2",
-                "request": {"subtype": "initialize"},
-            }),
-            json!({
-                "type": "control_request",
-                "request_id": "r3",
-                "request": {"subtype": "end_session"},
-            }),
-        ] {
-            h.remote.structured().deferred.push(frame);
-        }
-
-        assert!(h.remote.drain_deferred_control_requests().unwrap());
-        let writes = h.transport.borrow().writes.clone();
-        assert_eq!(writes.len(), 3, "one answer per parked control request");
-        let answered: Vec<Value> = writes.iter().map(|line| parse_written(line)).collect();
-        let ids: Vec<&str> = answered
-            .iter()
-            .map(|frame| frame["response"]["request_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, ["r1", "r2", "r3"], "arrival order is preserved");
-        assert_eq!(answered[0]["response"]["subtype"], json!("success"));
-        assert_eq!(
-            answered[1]["response"]["response"],
-            json!({}),
-            "initialize without a handler answers an empty body"
-        );
-        assert_eq!(answered[2]["response"]["subtype"], json!("success"));
-        assert!(h.remote.structured().is_interrupted());
-        assert!(h.remote.structured().end_session_requested());
-
-        // `take_deferred` emptied the queue: the same frames are not answered
-        // twice, and a non-control frame produces no write.
-        assert_eq!(h.remote.structured().deferred_len(), 0);
-        assert!(!h.remote.drain_deferred_control_requests().unwrap());
-        assert_eq!(h.transport.borrow().writes.len(), 3);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -459,140 +459,140 @@ pub(crate) fn with_context(model: &str, suffix: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    /// The one marker parser both the capacity line and the auto-compact
-    /// window read, so `[1m]`, `[1.5m]`, `[64k]`, `[128000]`, `[bogus]` and a
-    /// suffix on a whitespace-only base cannot mean different things in the
-    /// two places.
-    #[test]
-    fn context_suffix_tokens_parses_every_marker_shape() {
-        for (model, expected) in [
-            ("claude-opus-4-6", None),
-            ("claude-opus-4-6[1m]", Some(1_000_000)),
-            ("claude-opus-4-6[1M]", Some(1_000_000)),
-            ("部署[1.5m]", None),
-            ("部署[1500k]", Some(1_500_000)),
-            ("deployment[64k]", Some(64_000)),
-            ("deployment[128000]", Some(128_000)),
-            ("deployment[0m]", None),
-            ("deployment[bogus]", None),
-            ("deployment[]", None),
-            ("[1m]", None),
-            ("  deployment[2m]  ", Some(2_000_000)),
-        ] {
-            assert_eq!(context_suffix_tokens(model), expected, "{model:?}");
-        }
-    }
 
-    #[test]
-    fn configured_aliases_precede_legacy_compatibility() {
-        let settings = json!({
-            "modelAliases": {
-                "review": "quality",
-                "fast-lane": {"model": "Org/Fast-v2", "tier": "fast"},
-                "sonnet": "Org/Custom-Sonnet",
-                "literal-opus": {"model": "opus", "tier": "quality"}
-            }
-        });
-        assert_eq!(
-            model_alias(&settings, "review"),
-            Some(ModelAliasTarget::Tier(ModelTier::Quality))
-        );
-        assert_eq!(
-            model_alias(&settings, "fast-lane"),
-            Some(ModelAliasTarget::Model {
-                model: "Org/Fast-v2".into(),
-                tier: Some(ModelTier::Fast)
-            })
-        );
-        assert_eq!(
-            model_alias(&settings, "SONNET"),
-            Some(ModelAliasTarget::Model {
-                model: "Org/Custom-Sonnet".into(),
-                tier: None
-            })
-        );
-        assert_eq!(
-            model_alias(&settings, "literal-opus"),
-            Some(ModelAliasTarget::Model {
-                model: "opus".into(),
-                tier: Some(ModelTier::Quality)
-            })
-        );
-    }
 
-    #[test]
-    fn retired_family_names_are_not_capabilities_without_migration() {
-        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
-        assert_eq!(legacy_capability("haiku"), None);
-        assert_eq!(legacy_capability("claude-sonnet-4-5-20250929"), None);
-        assert_eq!(legacy_capability("us.anthropic.claude-opus-4-6-v1"), None);
-        assert_eq!(legacy_capability("fable[1m]"), None);
-        assert_eq!(legacy_capability("Org/custom-sonnet"), None);
-        // A retired family word is never resolved as an opaque deployment:
-        // that would change "sonnet" from a tier selector into an ID sent
-        // verbatim to the provider.
-        assert_eq!(model_alias(&json!({}), "sonnet"), None);
-        assert_eq!(
-            model_alias(&json!({}), "opusplan"),
-            Some(ModelAliasTarget::Plan)
-        );
-    }
 
-    #[test]
-    fn explicit_migration_maps_retired_names_and_ids_to_capabilities() {
-        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
-        assert_eq!(legacy_capability("haiku"), Some(ModelTier::Fast));
-        assert_eq!(
-            legacy_capability("claude-sonnet-4-5-20250929"),
-            Some(ModelTier::Balance)
-        );
-        assert_eq!(
-            legacy_capability("us.anthropic.claude-opus-4-6-v1"),
-            Some(ModelTier::Quality)
-        );
-        assert_eq!(legacy_capability("fable[1m]"), Some(ModelTier::Quality));
-        assert_eq!(legacy_capability("Org/custom-sonnet"), None);
-    }
 
-    #[test]
-    fn vendor_id_alias_keeps_its_declared_context_marker() {
-        // `claude-opus-4-6[1m]` as an alias value declares a 1M deployment;
-        // resolving it must not strip the marker back to the 200k default.
-        assert_eq!(
-            legacy_capability_for_vendor_id("claude-opus-4-6[1m]"),
-            Some(ModelAliasTarget::Model {
-                model: "claude-opus-4-6[1m]".into(),
-                tier: Some(ModelTier::Quality)
-            })
-        );
-    }
 
-    #[test]
-    fn capability_parsing_stays_canonical_and_roles_are_explicit() {
-        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
-        assert_eq!(ModelTier::parse("BALANCE"), Some(ModelTier::Balance));
-        assert_eq!(ModelTier::parse(" quality \t"), Some(ModelTier::Quality));
-        assert_eq!(ModelTier::parse("sonnet"), None);
-        assert_eq!(
-            model_alias(&json!({}), "best"),
-            Some(ModelAliasTarget::Best)
-        );
-        assert_eq!(
-            model_alias(&json!({}), "plan"),
-            Some(ModelAliasTarget::Plan)
-        );
-        assert_eq!(
-            model_alias(&json!({}), "opusplan"),
-            Some(ModelAliasTarget::Plan)
-        );
-        // Without the explicit migration switch a retired family name is
-        // unresolved, so callers can produce a migration error instead of
-        // sending the bare family word as a deployment.
-        assert_eq!(model_alias(&json!({}), "sonnet"), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

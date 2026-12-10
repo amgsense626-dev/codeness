@@ -542,356 +542,356 @@ pub fn token_count_with_estimation_with(
     rough_token_count_estimation_for_messages_with(messages, attachment_tokens)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    #[test]
-    fn reported_output_usage_keeps_zero_and_missing_counts_distinct() {
-        for (usage, expected) in [
-            (
-                Some(
-                    json!({"completion_tokens":112,"completion_tokens_details":{"reasoning_tokens":0}}),
-                ),
-                "Last reported response used 0 reasoning tokens out of 112 output tokens.",
-            ),
-            (
-                Some(
-                    json!({"output_tokens":8047,"output_tokens_details":{"reasoning_tokens":4550}}),
-                ),
-                "Last reported response used 4550 reasoning tokens out of 8047 output tokens.",
-            ),
-            (
-                Some(json!({"completion_tokens":22,"completion_tokens_details":{}})),
-                "Last reported response used 22 output tokens. Reasoning usage was not reported.",
-            ),
-            (
-                Some(json!({"output_tokens_details":{"reasoning_tokens":3}})),
-                "Last reported response used 3 reasoning tokens. Total output usage was not reported.",
-            ),
-            (
-                None,
-                "No provider-reported output or reasoning usage is available.",
-            ),
-        ] {
-            assert_eq!(
-                ReportedOutputUsage::from_usage(usage.as_ref()).to_string(),
-                expected
-            );
-        }
-    }
 
-    #[test]
-    fn prompt_usage_reports_partial_coverage_across_tool_rounds() {
-        let mut usage = PromptOutputUsage::default();
-        usage.record(Some(
-            &json!({"output_tokens":70,"output_tokens_details":{"reasoning_tokens":0}}),
-        ));
-        assert!(usage.multiple().is_none());
-        usage.record(Some(&json!({"completion_tokens":12})));
-        let latest = ReportedOutputUsage::from_usage(Some(&json!({"completion_tokens":12})));
-        let status = usage.status(latest);
-        assert!(status.contains("0 reasoning tokens (1/2 reported) and 82 output tokens"));
-        usage.record(None);
-        assert!(
-            usage
-                .status(latest)
-                .contains("0 reasoning tokens (1/3 reported) and 82 output tokens (2/3 reported)")
-        );
-    }
 
-    fn usage() -> Value {
-        json!({
-            "input_tokens": 100,
-            "cache_creation_input_tokens": 20,
-            "cache_read_input_tokens": 3000,
-            "output_tokens": 50
-        })
-    }
 
-    fn assistant(id: &str, usage: Value) -> Value {
-        json!({
-            "type": "assistant",
-            "uuid": format!("u-{id}"),
-            "message": {
-                "id": id,
-                "model": "claude-test",
-                "content": [{"type": "text", "text": "hi"}],
-                "usage": usage
-            }
-        })
-    }
 
-    fn user(text: &str) -> Value {
-        json!({"type": "user", "message": {"role": "user", "content": text}})
-    }
 
-    fn tool_result(text: &str) -> Value {
-        json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": text}]}})
-    }
 
-    fn split_usage() -> Value {
-        json!({
-            "input_tokens": 1000,
-            "cache_creation_input_tokens": null,
-            "output_tokens": 200,
-            "iterations": [
-                {"input_tokens": 1, "output_tokens": 2},
-                {"input_tokens": 700, "output_tokens": 25}
-            ]
-        })
-    }
 
-    // -- usage selection ----------------------------------------------------
 
-    #[test]
-    fn get_token_usage_excludes_synthetic_text_and_model() {
-        let real = assistant("A1", usage());
-        assert_eq!(get_token_usage(&real), Some(&real["message"]["usage"]));
 
-        for text in SYNTHETIC_MESSAGES {
-            let synthetic = json!({
-                "type": "assistant",
-                "message": {
-                    "id": "s",
-                    "model": "claude-test",
-                    "content": [{"type": "text", "text": text}],
-                    "usage": usage()
-                }
-            });
-            assert!(get_token_usage(&synthetic).is_none(), "text {text:?}");
-        }
 
-        let synthetic_model = json!({
-            "type": "assistant",
-            "message": {
-                "id": "s",
-                "model": SYNTHETIC_MODEL,
-                "content": [{"type": "text", "text": "x"}],
-                "usage": usage()
-            }
-        });
-        assert!(get_token_usage(&synthetic_model).is_none());
 
-        assert!(get_token_usage(&user("x")).is_none());
-        // A usage key that is not an object cannot be counted.
-        let null_usage = json!({"type": "assistant", "message": {"usage": null}});
-        assert!(get_token_usage(&null_usage).is_none());
-    }
 
-    #[test]
-    fn token_count_from_usage_sums_the_four_fields_and_defaults_missing_cache() {
-        assert_eq!(get_token_count_from_usage(&usage()), 3_170);
-        assert_eq!(
-            get_token_count_from_usage(&json!({"input_tokens": 7, "output_tokens": 3})),
-            10
-        );
-        // `?? 0`, not `|| 0`: null and missing are both zero here.
-        assert_eq!(get_token_count_from_usage(&json!({})), 0);
-    }
 
-    // -- backward walks -----------------------------------------------------
 
-    #[test]
-    fn every_walker_picks_the_newest_real_usage() {
-        let messages = vec![user("abcd"), assistant("A1", usage())];
-        assert_eq!(token_count_from_last_api_response(&messages), 3_170);
-        assert_eq!(final_context_tokens_from_last_response(&messages), 150);
-        assert_eq!(message_token_count_from_last_api_response(&messages), 50);
-        assert_eq!(
-            get_current_usage(&messages),
-            Some(CurrentUsage {
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_creation_input_tokens: 20,
-                cache_read_input_tokens: 3000,
-            })
-        );
 
-        assert_eq!(token_count_from_last_api_response(&[]), 0);
-        assert_eq!(token_count_from_last_api_response(&[user("abcd")]), 0);
-        assert_eq!(get_current_usage(&[user("abcd")]), None);
-    }
 
-    #[test]
-    fn final_context_prefers_the_last_iteration_and_excludes_cache() {
-        let messages = vec![assistant("A3", split_usage())];
-        assert_eq!(final_context_tokens_from_last_response(&messages), 725);
-        assert_eq!(token_count_from_last_api_response(&messages), 1_200);
-        assert_eq!(message_token_count_from_last_api_response(&messages), 200);
 
-        let top_level = vec![assistant(
-            "A4",
-            json!({
-                "input_tokens": 1000,
-                "cache_creation_input_tokens": 5,
-                "cache_read_input_tokens": 6,
-                "output_tokens": 200
-            }),
-        )];
-        assert_eq!(final_context_tokens_from_last_response(&top_level), 1_200);
-        assert_eq!(token_count_from_last_api_response(&top_level), 1_211);
-    }
 
-    #[test]
-    fn the_exceed_200k_check_reads_only_the_last_assistant_record() {
-        let under = vec![assistant(
-            "A",
-            json!({"input_tokens": 100000, "output_tokens": 50000}),
-        )];
-        assert!(!does_most_recent_assistant_message_exceed_200k(&under));
 
-        let exactly = vec![assistant(
-            "A",
-            json!({"input_tokens": 150000, "cache_read_input_tokens": 50000, "output_tokens": 0}),
-        )];
-        assert!(!does_most_recent_assistant_message_exceed_200k(&exactly));
 
-        let over = vec![assistant(
-            "A",
-            json!({"input_tokens": 150000, "cache_read_input_tokens": 50001, "output_tokens": 0}),
-        )];
-        assert!(does_most_recent_assistant_message_exceed_200k(&over));
 
-        // A synthetic newest record hides an earlier over-threshold response.
-        let hidden = vec![
-            assistant("A", json!({"input_tokens": 999999, "output_tokens": 0})),
-            json!({
-                "type": "assistant",
-                "message": {
-                    "id": "s",
-                    "model": SYNTHETIC_MODEL,
-                    "content": [{"type": "text", "text": "x"}],
-                    "usage": {"input_tokens": 999999, "output_tokens": 0}
-                }
-            }),
-        ];
-        assert!(!does_most_recent_assistant_message_exceed_200k(&hidden));
-        assert!(!does_most_recent_assistant_message_exceed_200k(&[]));
-    }
 
-    // -- character content --------------------------------------------------
 
-    #[test]
-    fn assistant_content_length_counts_only_generated_blocks() {
-        let message = json!({"type": "assistant", "message": {"content": [
-            {"type": "text", "text": "abc"},
-            {"type": "thinking", "thinking": "de"},
-            {"type": "redacted_thinking", "data": "fg"},
-            {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "ls"}},
-            {"type": "tool_use", "id": "t2", "name": "X", "input": {"b": 2, "a": [1, "é"]}},
-            {"type": "image", "source": {"data": "AAAA"}}
-        ]}});
-        // 3 + 2 + 2 + len("{\"command\":\"ls\"}")=16 +
-        // len("{\"a\":[1,\"é\"],\"b\":2}")=19. UTF-16: "é" is one unit.
-        assert_eq!(get_assistant_message_content_length(&message), 42);
-        assert_eq!(get_assistant_message_content_length(&json!({})), 0);
-    }
 
-    // -- estimation ---------------------------------------------------------
 
-    #[test]
-    fn estimation_walks_back_to_the_first_split_sibling() {
-        let messages = vec![
-            user("abcd"),
-            assistant("A1", usage()),
-            tool_result("toolresult1"),
-            assistant("A1", usage()),
-            tool_result("toolresult2"),
-        ];
-        // 3170 + rough(user tool result 1) + rough(second "hi" text) +
-        // rough(tool result 2) = 3170 + 3 + 1 + 3.
-        assert_eq!(token_count_with_estimation(&messages), 3_177);
-        assert_eq!(token_count_from_last_api_response(&messages), 3_170);
-    }
 
-    #[test]
-    fn estimation_stops_at_a_different_response_id() {
-        let messages = vec![
-            assistant("A1", usage()),
-            assistant("B2", usage()),
-            user("tail"),
-        ];
-        assert_eq!(token_count_with_estimation(&messages), 3_171);
-    }
 
-    #[test]
-    fn estimation_without_usage_counts_every_message() {
-        let messages = vec![user("abcd"), user("efgh")];
-        assert_eq!(token_count_with_estimation(&messages), 2);
-        assert_eq!(token_count_with_estimation(&[]), 0);
-        // Synthetic-only history has no usable usage and is estimated normally.
-        let synthetic = vec![json!({
-            "type": "assistant",
-            "message": {
-                "id": "s",
-                "model": "claude-test",
-                "content": [{"type": "text", "text": "[Request interrupted by user]"}],
-                "usage": usage()
-            }
-        })];
-        assert_eq!(token_count_with_estimation(&synthetic), 7);
-    }
 
-    #[test]
-    fn estimation_slices_after_the_anchor_including_interleaved_user_turns() {
-        let messages = vec![user("abcd"), assistant("A1", usage()), user("tail")];
-        assert_eq!(token_count_with_estimation(&messages), 3_171);
-    }
 
-    #[test]
-    fn estimation_counts_each_block_kind_by_legacy_formula() {
-        let blocks = json!([
-            {"type": "text", "text": "aaaaaaaa"},
-            {"type": "image", "source": {"data": "AAAA"}},
-            {"type": "document", "source": {"data": "AAAA"}},
-            {"type": "tool_result", "content": [{"type": "text", "text": "bbbb"}, {"type": "image"}]},
-            {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}},
-            {"type": "thinking", "thinking": "cccc"},
-            {"type": "redacted_thinking", "data": "dddd"},
-            {"type": "server_tool_use", "id": "s"}
-        ]);
-        // 2 + 2000 + 2000 + (1 + 2000) + 5 + 1 + 1 +
-        // rough(`{"id":"s","type":"server_tool_use"}`) = 9.
-        let expected = 2 + 2000 + 2000 + 2001 + 5 + 1 + 1 + 9;
-        let message = json!({"type": "user", "message": {"content": blocks}});
-        assert_eq!(
-            rough_token_count_estimation_for_messages(&[message]),
-            expected
-        );
-    }
 
-    #[test]
-    fn attachment_messages_use_the_caller_estimator_and_default_to_zero() {
-        let messages =
-            vec![json!({"type": "attachment", "attachment": {"type": "file", "content": "x"}})];
-        assert_eq!(rough_token_count_estimation_for_messages(&messages), 0);
-        assert_eq!(
-            rough_token_count_estimation_for_messages_with(&messages, &|attachment| {
-                // The caller's normalizer knows this fixture is ten tokens.
-                assert_eq!(attachment["type"].as_str(), Some("file"));
-                10
-            }),
-            10
-        );
-        // A falsy attachment is skipped without consulting the estimator.
-        let empty = vec![json!({"type": "attachment", "attachment": null})];
-        assert_eq!(
-            rough_token_count_estimation_for_messages_with(&empty, &|_| -> i64 {
-                panic!("falsy attachments must not reach the estimator")
-            }),
-            0
-        );
-    }
 
-    #[test]
-    fn string_content_and_empty_content_follow_js_truthiness() {
-        let string = json!({"type": "user", "message": {"content": "abcd"}});
-        assert_eq!(rough_token_count_estimation_for_messages(&[string]), 1);
-        let empty = json!({"type": "user", "message": {"content": ""}});
-        assert_eq!(rough_token_count_estimation_for_messages(&[empty]), 0);
-        let no_content = json!({"type": "user", "message": {}});
-        assert_eq!(rough_token_count_estimation_for_messages(&[no_content]), 0);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

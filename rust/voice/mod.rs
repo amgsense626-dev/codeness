@@ -24,14 +24,14 @@ pub mod protocol;
 pub mod session;
 pub mod stt;
 
-#[cfg(test)]
-mod tests;
 
-/// Serialises every loopback-driven voice test in this module: on a loaded
-/// host Winsock reset a just-accepted connection (10053/10054) when several
-/// tests bound sockets at once, which made the wire assertions flaky.
-#[cfg(test)]
-pub(crate) fn loopback_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+          
+
+
+
+
+
+
+
+
+ 

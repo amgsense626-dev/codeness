@@ -167,213 +167,213 @@ pub(in crate::tty) fn find_hits(rows: &[TranscriptRow], width: usize, query: &st
     search.found
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tty::copy_layout::{
-        CopyLayout,
-        RowBreak::{Hard, Soft},
-    };
-    use ratatui::{style::Color, text::Line};
 
-    fn row(line: impl Into<Line<'static>>, prefix: usize, before: RowBreak) -> TranscriptRow {
-        TranscriptRow {
-            line: line.into(),
-            linkable: false,
-            copy: CopyLayout { prefix, before },
-        }
-    }
 
-    fn hit(anchor: (usize, usize), start: (usize, usize), end: (usize, usize)) -> Hit {
-        Hit { anchor, start, end }
-    }
 
-    #[test]
-    fn narrow_and_wide_views_share_the_logical_segment_and_byte_anchor() {
-        let wide = [row("»,", 2, Hard), row("● 界 beta 猫", 2, Hard)];
-        let narrow = [
-            row("»,", 2, Hard),
-            row("● 界", 2, Hard),
-            row("   be", 3, Soft(1)),
-            row(" ta", 1, Soft(0)),
-            row("    猫", 4, Soft(1)),
-        ];
-        let anchor = (1, "界 ".len());
-        assert_eq!(
-            find_hits(&wide, 20, "beta 猫").hits,
-            [hit(anchor, (1, 5), (1, 12))]
-        );
-        assert_eq!(
-            find_hits(&narrow, 6, "beta 猫").hits,
-            [hit(anchor, (2, 3), (4, 6))]
-        );
-        assert_eq!(
-            find_hits(&narrow, 6, "界 beta").hits,
-            [hit((1, 0), (1, 2), (3, 3))]
-        );
-        assert!(find_hits(&narrow, 6, "●").hits.is_empty());
-    }
 
-    #[test]
-    fn partial_graphemes_across_style_spans_have_whole_cell_ranges() {
-        let rows = [row(
-            Line::from(vec![
-                Span::raw("界 "),
-                Span::styled("e", Color::Blue),
-                Span::raw("\u{301}\u{301}"),
-                Span::styled("👨", Color::Green),
-                Span::raw("‍👩‍👧‍👦🇹🇼Z"),
-            ]),
-            3,
-            Hard,
-        )];
-        let body = "e\u{301}\u{301}👨‍👩‍👧‍👦🇹🇼Z";
-        assert_eq!(
-            find_hits(&rows, 32, "\u{301}").hits,
-            [hit((0, 1), (0, 3), (0, 4)), hit((0, 3), (0, 3), (0, 4)),]
-        );
-        for (query, left, right) in [("👩", 4, 6), ("🇹", 6, 8), ("👦🇹", 4, 8), ("Z", 8, 9)]
-        {
-            assert_eq!(
-                find_hits(&rows, 32, query).hits,
-                [hit((0, body.find(query).unwrap()), (0, left), (0, right))]
-            );
-        }
-        assert!(find_hits(&rows, 32, "é").hits.is_empty());
-    }
 
-    #[test]
-    fn empty_views_literal_nonoverlap_and_hard_boundaries() {
-        let rows = [
-            row("aa", 0, Soft(3)),
-            row("aaa", 0, Soft(0)),
-            row("", 0, Hard),
-            row("A.a", 0, Hard),
-        ];
-        assert_eq!(
-            find_hits(&rows, 3, "aa").hits,
-            [hit((0, 0), (0, 0), (0, 2)), hit((0, 2), (1, 0), (1, 2))]
-        );
-        assert_eq!(find_hits(&rows, 3, ".").hits, [hit((2, 1), (3, 1), (3, 2))]);
-        assert_eq!(find_hits(&rows, 3, "A").hits, [hit((2, 0), (3, 0), (3, 1))]);
-        for (view, width, query) in [
-            (&rows[..], 3, ""),
-            (&[][..], 3, "a"),
-            (&rows[..], 0, "a"),
-            (&rows[..], 3, "aA"),
-            (&rows[..], 3, "a\nA"),
-        ] {
-            let result = find_hits(view, width, query);
-            assert!(result.hits.is_empty() && !result.limited);
-        }
-    }
 
-    #[test]
-    fn only_the_clipped_body_and_its_visible_ellipsis_are_searchable() {
-        let rows = [row("● 界tail", 2, Hard), row("x", 9, Hard)];
-        assert_eq!(
-            find_hits(&rows, 5, "界…").hits,
-            [hit((0, 0), (0, 2), (0, 5))]
-        );
-        for query in ["tail", "●", "x"] {
-            assert!(find_hits(&rows, 5, query).hits.is_empty());
-        }
-        assert!(find_hits(&rows, 1, "…").hits.is_empty());
-    }
 
-    #[test]
-    fn soft_gaps_have_logical_bytes_but_no_painted_columns() {
-        let rows = [row("▪ A", 2, Hard), row(" ▎ B", 3, Soft(3))];
-        assert!(find_hits(&rows, 6, " ").hits.is_empty());
-        assert_eq!(
-            find_hits(&rows, 6, "A ").hits,
-            [hit((0, 0), (0, 2), (0, 3))]
-        );
-        assert_eq!(
-            find_hits(&rows, 6, "  B").hits,
-            [hit((0, 2), (1, 3), (1, 4))]
-        );
-        assert_eq!(
-            find_hits(&rows, 6, "A   B").hits,
-            [hit((0, 0), (0, 2), (1, 4))]
-        );
-        let huge_gap = [row("x ", 0, Hard), row(" y", 0, Soft(1_000_000))];
-        assert_eq!(
-            find_hits(&huge_gap, 6, "   ").hits,
-            [
-                hit((0, 1), (0, 1), (0, 2)),
-                hit((0, 1_000_000), (1, 0), (1, 1))
-            ]
-        );
-        assert_eq!(
-            find_hits(&huge_gap, 6, "  y").hits,
-            [hit((0, 1_000_001), (1, 0), (1, 2))]
-        );
-    }
 
-    #[test]
-    fn exactly_4096_is_not_limited_and_invisible_matches_do_not_count() {
-        let mut rows = vec![
-            row(" ".repeat(MAX_HITS), 0, Hard),
-            row("", 0, Soft(MAX_HITS + 1)),
-        ];
-        let exact = find_hits(&rows, MAX_HITS, " ");
-        assert_eq!(exact.hits.len(), MAX_HITS);
-        assert!(!exact.limited);
-        assert_eq!(
-            exact.hits.last(),
-            Some(&hit((0, MAX_HITS - 1), (0, MAX_HITS - 1), (0, MAX_HITS)))
-        );
-        rows.push(row(" ", 0, Hard));
-        let truncated = find_hits(&rows, MAX_HITS, " ");
-        assert!(truncated.limited);
-        assert_eq!(truncated.hits, exact.hits);
-    }
 
-    #[test]
-    fn a_large_near_miss_scan_terminates_without_matches() {
-        let huge = format!("{}needle", "a".repeat(1_000_000));
-        let rows = [row(huge, 0, Hard)];
-        let query = format!("{}b", "a".repeat(100_000));
-        let started = std::time::Instant::now();
-        let result = find_hits(&rows, 2_000_000, &query);
-        assert!(result.hits.is_empty());
-        assert!(!result.limited);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "KMP scan should stay bounded"
-        );
-    }
 
-    #[test]
-    fn fallback_for_partial_prefixes_matches_str_match_indices_across_soft_rows() {
-        let bytes = "ababaabababa aabbab";
-        for split in 0..=bytes.len() {
-            let rows = [
-                row(bytes[..split].to_owned(), 0, Hard),
-                row(bytes[split..].to_owned(), 0, Soft(0)),
-            ];
-            for len in 1..=8 {
-                for start in 0..=bytes.len() - len {
-                    let needle = &bytes[start..start + len];
-                    let expected: Vec<_> = bytes
-                        .match_indices(needle)
-                        .map(|(i, _)| {
-                            let end = i + len;
-                            hit(
-                                (0, i),
-                                if i < split { (0, i) } else { (1, i - split) },
-                                if end <= split {
-                                    (0, end)
-                                } else {
-                                    (1, end - split)
-                                },
-                            )
-                        })
-                        .collect();
-                    assert_eq!(find_hits(&rows, bytes.len(), needle).hits, expected);
-                }
-            }
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

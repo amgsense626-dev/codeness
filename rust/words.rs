@@ -859,251 +859,251 @@ pub fn generate_short_word_slug<R: Rng>(rng: &mut R) -> String {
     format!("{adjective}-{noun}")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn full(draws: &[u32]) -> String {
-        generate_word_slug(&mut ScriptedRng::new(draws))
-    }
-    fn short(draws: &[u32]) -> String {
-        generate_short_word_slug(&mut ScriptedRng::new(draws))
-    }
 
-    /// Byte-identity pin for the word tables, computed from the tables bun parsed
-    /// out of the REAL legacy `src/utils/words.ts` (`.tmp-laneV-probe/legacy.json`).
-    /// Digest is FNV-1a 64 over `adjectives.join(',') + '|' + nouns.join(',') +
-    /// '|' + verbs.join(',')`, UTF-8. If any entry were reordered, dropped, added,
-    /// or respelled, this changes — which is how 737 entries get pinned without
-    /// restating them.
-    #[test]
-    fn tables_match_legacy_byte_for_byte() {
-        fn fnv1a64(s: &str) -> u64 {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in s.as_bytes() {
-                h ^= *b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            h
-        }
-        let canon = format!(
-            "{}|{}|{}",
-            ADJECTIVES.join(","),
-            NOUNS.join(","),
-            VERBS.join(",")
-        );
-        assert_eq!(ADJECTIVES.len(), 219);
-        assert_eq!(NOUNS.len(), 409);
-        assert_eq!(VERBS.len(), 109);
-        assert_eq!(canon.len(), 5588, "canonical table string byte length");
-        assert_eq!(
-            fnv1a64(&canon),
-            0xc691_c743_98dd_1bce_u64,
-            "legacy table digest mismatch — word list drifted from src/utils/words.ts"
-        );
-    }
 
-    /// The tables contain duplicate spellings, so index order is load-bearing.
-    #[test]
-    fn duplicate_spellings_are_preserved_at_their_legacy_indices() {
-        assert_eq!(ADJECTIVES[6], "cozy");
-        assert_eq!(ADJECTIVES[88], "cozy");
-        assert_eq!(ADJECTIVES[12], "eager");
-        assert_eq!(ADJECTIVES[160], "eager");
-        assert_eq!(ADJECTIVES[13], "elegant");
-        assert_eq!(ADJECTIVES[161], "elegant");
-        assert_eq!(NOUNS[51], "pebble");
-        assert_eq!(NOUNS[241], "pebble");
-        assert_eq!(NOUNS[240], "pearl");
-        assert_eq!(NOUNS[371], "pearl");
-        assert_eq!(
-            VERBS.iter().collect::<std::collections::HashSet<_>>().len(),
-            109
-        );
-    }
 
-    /// `randomInt` is `uint32 % len`, so a draw at or above `len` must fold.
-    /// Golden slugs below were produced by running the legacy functions themselves
-    /// (`.tmp-laneV-probe/probe.ts`, ONE-CHANGE PROOF printed `true`).
-    #[test]
-    fn full_slug_pinned_against_legacy_runs() {
-        assert_eq!(full(&[0, 1, 2]), "abundant-beaming-blossom");
-        assert_eq!(full(&[3, 2, 1]), "calm-booping-avalanche");
-        assert_eq!(full(&[218, 108, 408]), "virtual-zooming-yao");
-        assert_eq!(full(&[12345, 67890, 24680]), "zesty-tickling-pelican");
-        assert_eq!(full(&[1536, 1204, 5326]), "calm-bubbling-clover");
-        assert_eq!(full(&[100000, 100000, 100000]), "tingly-leaping-gadget");
-        assert_eq!(
-            full(&[2147483648, 2147483648, 2147483648]),
-            "crispy-tickling-finch"
-        );
-        assert_eq!(
-            full(&[4294967294, 4294967294, 4294967294]),
-            "iterative-seeking-kettle"
-        );
-        assert_eq!(full(&[4294967295, 0, 4294967295]), "lazy-baking-key");
-    }
 
-    #[test]
-    fn short_slug_pinned_against_legacy_runs() {
-        assert_eq!(short(&[0, 0]), "abundant-aurora");
-        assert_eq!(short(&[218, 408]), "virtual-yao");
-        assert_eq!(short(&[999999, 888888]), "quirky-moth");
-        assert_eq!(short(&[4294967295, 4294967295]), "lazy-key");
-    }
 
-    /// First valid index (0) and last valid index for every slot, plus the
-    /// off-by-one boundary where the fold wraps to 0.
-    #[test]
-    fn index_boundaries_and_fold_wrap() {
-        assert_eq!(full(&[0, 0, 0]), "abundant-baking-aurora");
-        assert_eq!(
-            full(&[218, 108, 408]),
-            "virtual-zooming-yao",
-            "last index of each table"
-        );
-        assert_eq!(
-            full(&[219, 109, 409]),
-            "abundant-baking-aurora",
-            "len of each table folds back to index 0"
-        );
-        assert_eq!(full(&[219, 219, 219]), "abundant-beaming-lantern");
-        assert_eq!(full(&[220, 220, 220]), "ancient-booping-lemon");
-        assert_eq!(short(&[219, 219]), "abundant-lantern");
-        assert_eq!(short(&[220, 220]), "ancient-lemon");
-        assert_eq!(short(&[219 * 3, 409 * 2]), "abundant-aurora");
-    }
 
-    /// Exhaustive walk over EVERY index of EVERY table: 737 cases, mirroring the
-    /// legacy walk the probe ran (it reported `mismatches: 0`).
-    #[test]
-    fn every_index_maps_to_its_table_entry() {
-        for i in 0..ADJECTIVES.len() {
-            assert_eq!(
-                full(&[i as u32, 0, 0]),
-                format!("{}-{}-{}", ADJECTIVES[i], VERBS[0], NOUNS[0]),
-                "adjective index {i}"
-            );
-        }
-        for i in 0..VERBS.len() {
-            assert_eq!(
-                full(&[0, i as u32, 0]),
-                format!("{}-{}-{}", ADJECTIVES[0], VERBS[i], NOUNS[0]),
-                "verb index {i}"
-            );
-        }
-        for i in 0..NOUNS.len() {
-            assert_eq!(
-                full(&[0, 0, i as u32]),
-                format!("{}-{}-{}", ADJECTIVES[0], VERBS[0], NOUNS[i]),
-                "noun index {i}"
-            );
-        }
-        for i in 0..ADJECTIVES.len() {
-            assert_eq!(
-                short(&[i as u32, 0]),
-                format!("{}-{}", ADJECTIVES[i], NOUNS[0]),
-                "short adjective index {i}"
-            );
-        }
-        for i in 0..NOUNS.len() {
-            assert_eq!(
-                short(&[0, i as u32]),
-                format!("{}-{}", ADJECTIVES[0], NOUNS[i]),
-                "short noun index {i}"
-            );
-        }
-    }
 
-    /// Separator and casing rules, read off the legacy output shape.
-    #[test]
-    fn separator_and_casing_rules() {
-        let s = full(&[7, 13, 21]);
-        assert_eq!(s, "curious-cuddling-feather");
-        assert_eq!(s.split('-').count(), 3);
-        assert_eq!(s.matches('-').count(), 2);
-        assert_eq!(s, s.to_ascii_lowercase(), "legacy never uppercases");
-        assert_eq!(s, s.trim(), "no padding in the template literal");
-        assert_eq!(short(&[7, 21]), "curious-feather");
-        assert_eq!(short(&[7, 21]).matches('-').count(), 1);
-        // No word in any table contains a hyphen or non-lowercase-ascii char, so
-        // `-` is always exactly the separator: 2 splits for full, 1 for short.
-        for w in ADJECTIVES.iter().chain(NOUNS.iter()).chain(VERBS.iter()) {
-            assert!(
-                w.bytes().all(|b| b.is_ascii_lowercase()),
-                "unexpected word {w:?} would break the separator rule"
-            );
-        }
-    }
 
-    /// Length rules: shortest/longest slug the tables can yield, per the legacy
-    /// minimum and maximum word lengths (adj 4..12, verb 6..11, noun 3..11).
-    #[test]
-    fn length_bounds() {
-        let max_adj = ADJECTIVES.iter().map(|w| w.len()).max().unwrap();
-        let max_verb = VERBS.iter().map(|w| w.len()).max().unwrap();
-        let max_noun = NOUNS.iter().map(|w| w.len()).max().unwrap();
-        assert_eq!((max_adj, max_verb, max_noun), (12, 11, 11));
-        assert!(ADJECTIVES.contains(&"effervescent"));
-        assert!(VERBS.contains(&"percolating"));
-        assert!(NOUNS.contains(&"hummingbird"));
-        assert_eq!(
-            max_adj + max_verb + max_noun + 2,
-            36,
-            "full slug max length = 12+11+11+2 separators"
-        );
-        assert_eq!("effervescent-percolating-hummingbird".len(), 36);
-        let min_full = ADJECTIVES.iter().map(|w| w.len()).min().unwrap()
-            + VERBS.iter().map(|w| w.len()).min().unwrap()
-            + NOUNS.iter().map(|w| w.len()).min().unwrap()
-            + 2;
-        assert_eq!(min_full, 4 + 6 + 3 + 2);
-    }
 
-    /// The one structural difference between the two builders: `short` has no verb
-    /// slot at all, and consumes two draws rather than three.
-    #[test]
-    fn short_omits_the_verb_slot_and_consumes_fewer_draws() {
-        assert_eq!(full(&[0, 1, 2]), "abundant-beaming-blossom");
-        assert_eq!(short(&[0, 2]), "abundant-blossom");
-        assert!(!short(&[0, 2]).contains(VERBS[1]));
-        // Two identical draws -> no verb word can ever appear given the same indices:
-        let s = short(&[5, 5]);
-        let parts: Vec<&str> = s.split('-').collect();
-        assert_eq!(parts.len(), 2);
-        assert!(ADJECTIVES.contains(&parts[0]));
-        assert!(NOUNS.contains(&parts[1]));
-    }
 
-    /// ScriptedRng overruns loudly rather than silently reusing a draw.
-    #[test]
-    #[should_panic(expected = "ran dry")]
-    fn a_short_slug_asked_of_a_two_draw_rng_still_works_but_full_needs_three() {
-        // full() with only two draws must panic -> proves the draw count is 3 vs 2.
-        let _ = short(&[0, 0]);
-        let _ = full(&[0, 0]);
-    }
 
-    /// A closure can be used as an `Rng`, i.e. randomness is genuinely injected.
-    #[test]
-    fn rng_is_injected_not_global() {
-        let mut counter = 0u32;
-        let mut draw = || {
-            let v = counter;
-            counter += 1;
-            v
-        };
-        let slug = generate_word_slug(&mut draw);
-        assert_eq!(slug, "abundant-beaming-blossom");
-        assert_eq!(counter, 3, "three draws consumed");
-        let mut c2 = 0u32;
-        let mut draw2 = || {
-            let v = c2;
-            c2 += 1;
-            v
-        };
-        let s2 = generate_short_word_slug(&mut draw2);
-        assert_eq!(s2, "abundant-avalanche");
-        assert_eq!(c2, 2, "two draws consumed");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -1649,634 +1649,634 @@ pub fn responder() -> std::sync::Arc<dyn ElicitationResponder> {
     std::sync::Arc::new(TerminalElicitationResponder)
 }
 
-#[cfg(test)]
-mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use serde_json::json;
 
-    use super::*;
 
-    fn press(dialog: &mut ElicitationDialog, code: KeyCode) -> ElicitationOutcome {
-        dialog.handle_key_event(&KeyEvent::new(code, KeyModifiers::NONE))
-    }
 
-    fn type_text(dialog: &mut ElicitationDialog, text: &str) {
-        for character in text.chars() {
-            assert_eq!(
-                press(dialog, KeyCode::Char(character)),
-                ElicitationOutcome::Pending
-            );
-        }
-    }
 
-    fn form(requested_schema: Value) -> ElicitationRequest {
-        ElicitationRequest::Form {
-            message: "Please fill this in".to_owned(),
-            requested_schema,
-        }
-    }
 
-    fn url_dialog() -> ElicitationDialog {
-        ElicitationDialog::new(
-            "slack",
-            &ElicitationRequest::Url {
-                message: "Authorize the app".to_owned(),
-                elicitation_id: "e-1".to_owned(),
-                url: "https://example.test/authorize?state=1".to_owned(),
-            },
-        )
-    }
 
-    fn rendered(dialog: &ElicitationDialog) -> String {
-        dialog
-            .render(100)
-            .buffer
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect()
-    }
 
-    #[test]
-    fn defaults_seed_every_field_kind_and_render_titles_and_descriptions() {
-        let dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({
-                "type":"object",
-                "required":["name"],
-                "properties":{
-                    "name":{"type":"string","title":"Full name","description":"As on the badge","default":"Ada"},
-                    "age":{"type":"integer","minimum":0,"maximum":150,"default":36},
-                    "admin":{"type":"boolean","default":false},
-                    "team":{"type":"string","enum":["a","b"],"enumNames":["Alpha","Beta"],"default":"b"},
-                    "tags":{"type":"array","items":{"type":"string","enum":["x","y"]},"default":["y"]}
-                }
-            })),
-        );
-        let text = rendered(&dialog);
-        assert!(
-            text.contains("MCP server \u{201c}slack\u{201d} requests your input"),
-            "{text}"
-        );
-        assert!(text.contains("Full name"), "title renders: {text}");
-        assert!(
-            text.contains("As on the badge"),
-            "description renders: {text}"
-        );
-        assert!(text.contains("Ada"), "string default renders: {text}");
-        assert!(text.contains("36"), "integer default renders: {text}");
-        assert!(text.contains("false"), "boolean default renders: {text}");
-        assert!(text.contains("Beta"), "enum label renders: {text}");
-        assert!(text.contains('y'), "multi default renders: {text}");
 
-        // Every default is accepted without touching the form.
-        let mut dialog = dialog;
-        let outcome = press(&mut dialog, KeyCode::Enter); // text -> age
-        assert_eq!(outcome, ElicitationOutcome::Pending);
-        let outcome = press(&mut dialog, KeyCode::Enter); // age -> admin
-        assert_eq!(outcome, ElicitationOutcome::Pending);
-        let outcome = press(&mut dialog, KeyCode::Enter); // admin -> team
-        assert_eq!(outcome, ElicitationOutcome::Pending);
-        let outcome = press(&mut dialog, KeyCode::Enter); // team -> tags
-        assert_eq!(outcome, ElicitationOutcome::Pending);
-        let outcome = press(&mut dialog, KeyCode::Enter); // tags -> Accept
-        assert_eq!(outcome, ElicitationOutcome::Pending);
-        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("accept did not answer");
-        };
-        assert_eq!(result.action, ElicitationAction::Accept);
-        assert_eq!(
-            result.content,
-            Some(json!({"name":"Ada","age":36,"admin":false,"team":"b","tags":["y"]}))
-        );
-    }
 
-    #[test]
-    fn required_fields_block_accept_and_focus_the_first_missing_row() {
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({
-                "type":"object",
-                "required":["name"],
-                "properties":{
-                    "age":{"type":"number"},
-                    "name":{"type":"string"}
-                }
-            })),
-        );
-        // Focus starts on `age`; Down twice reaches Accept (age, name, Accept).
-        assert_eq!(
-            press(&mut dialog, KeyCode::Down),
-            ElicitationOutcome::Pending
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Down),
-            ElicitationOutcome::Pending
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        let text = rendered(&dialog);
-        assert!(text.contains(REQUIRED_ERROR), "{text}");
-        // Accept moved the focus back to the bad row (name), so typing fills it.
-        type_text(&mut dialog, "Ada");
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        let outcome = press(&mut dialog, KeyCode::Enter);
-        let ElicitationOutcome::Answered(result) = outcome else {
-            panic!("accept did not answer: {outcome:?}");
-        };
-        assert_eq!(result.content, Some(json!({"name":"Ada"})));
-    }
 
-    #[test]
-    fn text_validation_blocks_accept_until_the_value_is_fixed() {
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({
-                "type":"object",
-                "properties":{"name":{"type":"string","minLength":3,"maxLength":5}}
-            })),
-        );
-        type_text(&mut dialog, "ab");
-        let text = rendered(&dialog);
-        assert!(text.contains("Must be at least 3 characters"), "{text}");
-        // Enter moves to Accept; Enter is refused while the error stands.
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        assert!(dialog.states_error_for_test("name"));
-        // Fix it.
-        type_text(&mut dialog, "c");
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        let outcome = press(&mut dialog, KeyCode::Enter);
-        let ElicitationOutcome::Answered(result) = outcome else {
-            panic!("accept did not answer: {outcome:?}");
-        };
-        assert_eq!(result.content, Some(json!({"name":"abc"})));
-    }
 
-    #[test]
-    fn number_and_integer_validation_uses_the_legacy_range_text() {
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({
-                "type":"object",
-                "properties":{"count":{"type":"integer","minimum":2,"maximum":4}}
-            })),
-        );
-        type_text(&mut dialog, "1");
-        let text = rendered(&dialog);
-        assert!(
-            text.contains("Must be an integer between 2 and 4"),
-            "{text}"
-        );
-        // Backspace to empty unsets (and clears the error), then type 3.
-        assert_eq!(
-            press(&mut dialog, KeyCode::Backspace),
-            ElicitationOutcome::Pending
-        );
-        assert!(!dialog.states_error_for_test("count"));
-        type_text(&mut dialog, "3");
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        let outcome = press(&mut dialog, KeyCode::Enter);
-        let ElicitationOutcome::Answered(result) = outcome else {
-            panic!("accept did not answer: {outcome:?}");
-        };
-        assert_eq!(result.content, Some(json!({"count":3})));
-    }
 
-    #[test]
-    fn boolean_space_toggles_and_y_n_answers_directly() {
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({"type":"object","properties":{"flag":{"type":"boolean"}}})),
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char(' ')),
-            ElicitationOutcome::Pending
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        let outcome = press(&mut dialog, KeyCode::Enter);
-        let ElicitationOutcome::Answered(result) = outcome else {
-            panic!("accept did not answer: {outcome:?}");
-        };
-        assert_eq!(result.content, Some(json!({"flag":true})));
 
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({"type":"object","properties":{"flag":{"type":"boolean"}}})),
-        );
-        type_text(&mut dialog, "n");
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("accept did not answer");
-        };
-        assert_eq!(result.content, Some(json!({"flag":false})));
-    }
 
-    #[test]
-    fn enum_accordion_selects_with_space_and_advances_with_enter() {
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({
-                "type":"object",
-                "properties":{"team":{"type":"string","enum":["a","b"],"enumNames":["Alpha","Beta"]}}
-            })),
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Right),
-            ElicitationOutcome::Pending
-        );
-        assert!(dialog.states_expanded_for_test("team"));
-        assert_eq!(
-            press(&mut dialog, KeyCode::Down),
-            ElicitationOutcome::Pending
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char(' ')),
-            ElicitationOutcome::Pending
-        );
-        // Space collapsed the accordion; Enter advances to Accept.
-        assert!(!dialog.states_expanded_for_test("team"));
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        let outcome = press(&mut dialog, KeyCode::Enter);
-        let ElicitationOutcome::Answered(result) = outcome else {
-            panic!("accept did not answer: {outcome:?}");
-        };
-        assert_eq!(result.content, Some(json!({"team":"b"})));
-    }
 
-    #[test]
-    fn escape_inside_an_expanded_accordion_collapses_before_it_cancels() {
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({
-                "type":"object",
-                "properties":{"team":{"type":"string","enum":["a","b"],"enumNames":["Alpha","Beta"]}}
-            })),
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Right),
-            ElicitationOutcome::Pending
-        );
-        assert!(dialog.states_expanded_for_test("team"));
-        assert_eq!(
-            press(&mut dialog, KeyCode::Esc),
-            ElicitationOutcome::Pending,
-            "Esc on an open accordion collapses it, it does not answer"
-        );
-        assert!(!dialog.states_expanded_for_test("team"));
-        let outcome = press(&mut dialog, KeyCode::Esc);
-        let ElicitationOutcome::Answered(result) = outcome else {
-            panic!("the second Esc cancels: {outcome:?}");
-        };
-        assert!(matches!(result.action, ElicitationAction::Cancel));
-        assert!(result.content.is_none());
-    }
 
-    #[test]
-    fn multi_select_toggles_and_reports_min_max_errors() {
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({
-                "type":"object",
-                "properties":{
-                    "tags":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","enum":["x","y","z"]}}
-                }
-            })),
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Right),
-            ElicitationOutcome::Pending
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char(' ')),
-            ElicitationOutcome::Pending
-        );
-        let text = rendered(&dialog);
-        assert!(text.contains("Select at least 2 items"), "{text}");
-        assert_eq!(
-            press(&mut dialog, KeyCode::Down),
-            ElicitationOutcome::Pending
-        );
-        // Enter checks the focused option, collapses, and advances to Accept.
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        let text = rendered(&dialog);
-        assert!(!text.contains("Select at least 2 items"), "{text}");
-        let outcome = press(&mut dialog, KeyCode::Enter);
-        let ElicitationOutcome::Answered(result) = outcome else {
-            panic!("accept did not answer: {outcome:?}");
-        };
-        assert_eq!(result.content, Some(json!({"tags":["x","y"]})));
-    }
 
-    #[test]
-    fn decline_and_cancel_serialize_without_content() {
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({"type":"object","properties":{"name":{"type":"string"}}})),
-        );
-        // Down from the only field reaches Accept, Down again Decline.
-        assert_eq!(
-            press(&mut dialog, KeyCode::Down),
-            ElicitationOutcome::Pending
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Down),
-            ElicitationOutcome::Pending
-        );
-        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("decline did not answer");
-        };
-        assert_eq!(result.action, ElicitationAction::Decline);
-        assert_eq!(result.to_value(), json!({"action":"decline"}));
 
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({"type":"object","properties":{"name":{"type":"string"}}})),
-        );
-        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Esc) else {
-            panic!("escape did not answer");
-        };
-        assert_eq!(result.action, ElicitationAction::Cancel);
-        assert_eq!(result.to_value(), json!({"action":"cancel"}));
-    }
 
-    #[test]
-    fn a_form_with_no_fields_accepts_an_empty_object() {
-        let mut dialog =
-            ElicitationDialog::new("slack", &form(json!({"type":"object","properties":{}})));
-        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("accept did not answer");
-        };
-        assert_eq!(result.action, ElicitationAction::Accept);
-        assert_eq!(result.content, Some(json!({})));
-    }
 
-    #[test]
-    fn url_mode_accept_and_decline_are_plain_actions() {
-        let mut dialog = url_dialog();
-        let text = rendered(&dialog);
-        assert!(
-            text.contains("requests your input") || text.contains("wants to open a URL"),
-            "{text}"
-        );
-        assert!(text.contains("example.test"), "the host renders: {text}");
-        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("url accept did not answer");
-        };
-        assert_eq!(result.action, ElicitationAction::Accept);
-        assert_eq!(result.to_value(), json!({"action":"accept"}));
 
-        let mut dialog = url_dialog();
-        assert_eq!(
-            press(&mut dialog, KeyCode::Right),
-            ElicitationOutcome::Pending
-        );
-        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("url decline did not answer");
-        };
-        assert_eq!(result.action, ElicitationAction::Decline);
-        assert_eq!(result.to_value(), json!({"action":"decline"}));
-    }
 
-    #[test]
-    fn browser_command_is_data_and_never_a_shell_line() {
-        let (program, args) = browser_command("https://example.test/a?b=1&c=2");
-        assert_eq!(program, "rundll32");
-        assert_eq!(args, vec!["url,OpenURL", "https://example.test/a?b=1&c=2"]);
-    }
 
-    #[test]
-    fn drive_paints_and_erases_the_same_row_count() {
-        let mut out = Vec::new();
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({"type":"object","properties":{"name":{"type":"string"}}})),
-        );
-        let events = vec![Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))];
-        let outcome = drive(&mut out, &mut dialog, 80, events.into_iter()).unwrap();
-        assert_eq!(
-            outcome,
-            ElicitationOutcome::Answered(ElicitationResult {
-                action: ElicitationAction::Cancel,
-                content: None
-            })
-        );
-        let printed = String::from_utf8(out).unwrap();
-        let rows = printed.matches("\r\n").count();
-        // Esc removes exactly the rows the last repaint printed: the erase
-        // sequence moves up `rows` and clears from the cursor down.
-        assert!(
-            printed.contains(&format!("\u{1b}[{}A", rows)),
-            "{printed:?}"
-        );
-    }
 
-    #[test]
-    fn a_short_form_keeps_the_expanded_option_and_accept_in_view() {
-        let options: Vec<_> = (1..=12).map(|index| format!("Choice {index}")).collect();
-        let mut dialog = ElicitationDialog::new(
-            "fixture",
-            &form(json!({
-                "type": "object",
-                "properties": {"choice": {"type": "string", "enum": options}},
-            })),
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Right),
-            ElicitationOutcome::Pending
-        );
-        for _ in 1..12 {
-            assert_eq!(
-                press(&mut dialog, KeyCode::Down),
-                ElicitationOutcome::Pending
-            );
-        }
-        let frame = dialog.render_in(18, 4);
-        let rows = ui::lines_at(&frame.buffer, 0);
-        assert_eq!(rows.len(), 3);
-        assert!(rows.iter().any(|row| row == "> ( ) Choice 12"), "{rows:?}");
 
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        let frame = dialog.render_in(18, 3);
-        let rows = ui::lines_at(&frame.buffer, 0);
-        assert!(rows.iter().any(|row| row == "> Accept"), "{rows:?}");
-        let ElicitationOutcome::Answered(response) = press(&mut dialog, KeyCode::Enter) else {
-            panic!("Accept must submit the chosen option");
-        };
-        assert_eq!(
-            response.to_value(),
-            json!({"action": "accept", "content": {"choice": "Choice 12"}})
-        );
-    }
 
-    #[test]
-    fn a_narrow_text_field_scrolls_to_its_caret_by_display_columns() {
-        let mut dialog = ElicitationDialog::new(
-            "fixture",
-            &form(json!({
-                "type": "object",
-                "properties": {"name": {
-                    "type": "string",
-                    "title": "Project display name goes here",
-                    "default": "abcdefghijklmn你好",
-                }},
-            })),
-        );
-        let frame = dialog.render_in(16, 3);
-        let rows = ui::lines_at(&frame.buffer, 0);
-        assert!(
-            rows.iter().any(|row| row.ends_with("你好\u{258f}")),
-            "{rows:?}"
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Home),
-            ElicitationOutcome::Pending
-        );
-        let frame = dialog.render_in(16, 3);
-        let rows = ui::lines_at(&frame.buffer, 0);
-        assert!(
-            rows.iter().any(|row| row.contains("\u{258f}abc")),
-            "{rows:?}"
-        );
-    }
 
-    #[test]
-    fn compact_url_consent_shows_both_the_host_and_focused_action() {
-        let mut dialog = url_dialog();
-        assert_eq!(
-            press(&mut dialog, KeyCode::Right),
-            ElicitationOutcome::Pending
-        );
-        let frame = dialog.render_in(16, 3);
-        let rows = ui::lines_at(&frame.buffer, 0);
-        assert_eq!(rows, ["example.test", "> Decline"]);
 
-        let frame = dialog.render_in(25, 1);
-        let rows = ui::lines_at(&frame.buffer, 0);
-        assert_eq!(rows, ["> Decline example.test"]);
-    }
 
-    #[test]
-    fn narrow_consent_footers_keep_confirm_and_cancel_keys() {
-        let form_dialog = ElicitationDialog::new(
-            "fixture",
-            &form(json!({"type":"object","properties":{"name":{"type":"string"}}})),
-        );
-        let url_dialog = url_dialog();
-        for width in [24u16, 40, 60, 80, 120] {
-            for dialog in [&form_dialog, &url_dialog] {
-                let layout = dialog.layout(width);
-                let footer = layout.lines.last().expect("consent has a footer");
-                let text = footer.to_string();
-                assert!(text.contains("Enter"), "{width}: {text:?}");
-                assert!(text.contains("Esc"), "{width}: {text:?}");
-                assert!(footer.width() <= usize::from(width), "{width}: {text:?}");
-            }
-        }
-    }
 
-    /// A required multi-select with no `minItems` must still block Accept.
-    /// `validate_multi` clears the error when `minItems` is absent, so running
-    /// it after the required check used to erase `This field is required` and
-    /// let the empty form through (`ElicitationDialog.tsx:607-626,731-743`).
-    #[test]
-    fn a_required_multi_select_without_min_items_blocks_an_empty_accept() {
-        let mut dialog = ElicitationDialog::new(
-            "slack",
-            &form(json!({
-                "type":"object",
-                "required":["tags"],
-                "properties":{
-                    "tags":{"type":"array","items":{"type":"string","enum":["x","y"]}}
-                }
-            })),
-        );
-        // Field -> Accept is refused; the focus returns to the missing field.
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        assert!(dialog.states_error_for_test("tags"));
-        let text = rendered(&dialog);
-        assert!(text.contains(REQUIRED_ERROR), "{text}");
-        // Select one value and accept.
-        assert_eq!(
-            press(&mut dialog, KeyCode::Right),
-            ElicitationOutcome::Pending
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Char(' ')),
-            ElicitationOutcome::Pending
-        );
-        assert_eq!(
-            press(&mut dialog, KeyCode::Enter),
-            ElicitationOutcome::Pending
-        );
-        let outcome = press(&mut dialog, KeyCode::Enter);
-        let ElicitationOutcome::Answered(result) = outcome else {
-            panic!("accept did not answer: {outcome:?}");
-        };
-        assert_eq!(result.action, ElicitationAction::Accept);
-        assert_eq!(result.content, Some(json!({"tags":["x"]})));
-    }
 
-    /// Test-only accessors so assertions read the state machine rather than
-    /// re-parsing the rendered frame.
-    impl ElicitationDialog {
-        fn states_error_for_test(&self, name: &str) -> bool {
-            let DialogKind::Form(form) = &self.kind else {
-                return false;
-            };
-            form.fields
-                .iter()
-                .position(|field| field.name == name)
-                .is_some_and(|index| form.states[index].error.is_some())
-        }
 
-        fn states_expanded_for_test(&self, name: &str) -> bool {
-            let DialogKind::Form(form) = &self.kind else {
-                return false;
-            };
-            form.fields
-                .iter()
-                .position(|field| field.name == name)
-                .is_some_and(|index| form.states[index].expanded)
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

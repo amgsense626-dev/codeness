@@ -592,127 +592,127 @@ impl HealthMonitor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent_execution::ResourceLimits;
 
-    fn test_context() -> AgentExecutionContext {
-        AgentExecutionContext::new(
-            "test-agent".to_string(),
-            "general-purpose".to_string(),
-            "session1".to_string(),
-            ResourceLimits::default(),
-        )
-    }
 
-    #[test]
-    fn test_health_check_result() {
-        let result = HealthCheckResult::ok("test", "All good");
-        assert!(result.passed);
-        assert_eq!(result.severity, Severity::Info);
 
-        let result = HealthCheckResult::critical("test", "Bad");
-        assert!(!result.passed);
-        assert_eq!(result.severity, Severity::Critical);
-    }
 
-    #[test]
-    fn test_health_status_score() {
-        let checks = vec![
-            HealthCheckResult::ok("check1", "ok"),
-            HealthCheckResult::warning("check2", "warning"),
-            HealthCheckResult::error("check3", "error"),
-        ];
 
-        let status = HealthStatus::new(checks);
-        assert!(!status.healthy);
-        assert!(status.overall_score < 100.0);
-        assert!(status.overall_score > 0.0);
-    }
 
-    #[test]
-    fn test_resource_health_check() {
-        let mut context = test_context();
-        context.limits.max_turns = Some(10);
-        context.usage.turns = 5;
 
-        let mut check = ResourceHealthCheck;
-        let result = check.check(&mut context);
-        assert!(result.passed);
 
-        context.usage.turns = 15;
-        let result = check.check(&mut context);
-        assert!(!result.passed);
-        assert_eq!(result.severity, Severity::Critical);
-    }
 
-    /// Above 80% `check_limits` emits a warning; the health message must say
-    /// "approaching", not "exceeded", or a healthy run reads as a hard stop.
-    #[test]
-    fn resource_warning_text_does_not_claim_the_limit_was_exceeded() {
-        let mut context = test_context();
-        context.limits.max_turns = Some(10);
-        context.limits.max_memory_mb = None;
-        context.usage.turns = 9;
-        let result = ResourceHealthCheck.check(&mut context);
-        assert!(!result.passed);
-        assert_eq!(result.severity, Severity::Warning);
-        assert!(result.message.contains("Approaching"), "{}", result.message);
-        assert!(!result.message.contains("exceeded"), "{}", result.message);
-    }
 
-    /// `max_memory_mb = 0` can be produced by a hand-built limit even though
-    /// `validate` warns about zero durations; the percentage maths below it
-    /// would be NaN. It must be a clear critical state, not a silent "ok".
-    #[test]
-    fn zero_memory_limit_is_reported_instead_of_dividing_by_zero() {
-        let mut context = test_context();
-        context.limits.max_memory_mb = Some(0);
-        context.usage.peak_memory_mb = 12;
-        let mut check = MemoryHealthCheck::default();
-        let result = check.check(&mut context);
-        assert!(!result.passed);
-        assert_eq!(result.severity, Severity::Critical);
-        assert!(!result.message.contains("NaN"), "{}", result.message);
-        assert!(result.message.contains("zero"), "{}", result.message);
-    }
 
-    #[test]
-    fn test_timeout_health_check() {
-        let mut context = test_context();
-        context.limits.max_duration = Some(Duration::from_secs(100));
-        context.set_timeout(Duration::from_secs(80));
 
-        let mut check = TimeoutHealthCheck::new(20.0);
-        let result = check.check(&mut context);
-        assert!(result.passed);
 
-        context.set_timeout(Duration::from_secs(10));
-        let result = check.check(&mut context);
-        assert!(!result.passed);
-        assert_eq!(result.severity, Severity::Warning);
-    }
 
-    #[test]
-    fn test_composite_check() {
-        let mut context = test_context();
-        let mut checker = CompositeHealthCheck::with_defaults();
-        let status = checker.check_all(&mut context);
 
-        assert!(!status.checks.is_empty());
-    }
 
-    #[test]
-    fn test_health_monitor() {
-        let mut context = test_context();
-        let checker = CompositeHealthCheck::with_defaults();
-        let mut monitor = HealthMonitor::new(checker);
 
-        let status1 = monitor.check(&mut context);
-        let status2 = monitor.check(&mut context);
 
-        assert_eq!(monitor.history.len(), 2);
-        assert!(monitor.latest_status().is_some());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

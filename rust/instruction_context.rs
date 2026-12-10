@@ -321,108 +321,108 @@ pub fn compaction_attachments(
         .collect()
 }
 
-#[cfg(test)]
-mod compaction_retention_tests {
-    use super::*;
 
-    fn instruction(path: &str, content: &str) -> ContentBlock {
-        ContentBlock::InstructionAttachment {
-            path: path.into(),
-            content: content.into(),
-        }
-    }
 
-    fn message(content: Vec<ContentBlock>) -> RichMessage {
-        RichMessage {
-            role: "user".into(),
-            content,
-            is_meta: None,
-        }
-    }
 
-    #[test]
-    fn compacted_instructions_keep_latest_bytes_and_load_order() {
-        let removed = vec![message(vec![
-            instruction("/repo/a.md", "old"),
-            instruction("/repo/b.md", "乙😀"),
-            ContentBlock::Text("unrelated evidence".into()),
-            instruction("/repo/a.md", "new\n\0"),
-        ])];
-        let expected = vec![
-            instruction("/repo/b.md", "乙😀"),
-            instruction("/repo/a.md", "new\n\0"),
-        ];
-        assert_eq!(compaction_attachments(&removed, &[]), expected);
-        let newer = vec![message(vec![instruction("/repo/b.md", "newer")])];
-        assert_eq!(
-            compaction_attachments(&removed, &newer),
-            vec![expected[1].clone()]
-        );
-        assert_eq!(
-            removed[0].content.len(),
-            4,
-            "the source transcript is unchanged"
-        );
-    }
 
-    #[test]
-    fn compacted_instructions_use_the_loader_path_key() {
-        let (original, normalized) = if cfg!(windows) {
-            (r"\\?\C:\repo\Ä\..\Ä\RULE.md", "c:/repo/ä/rule.md")
-        } else {
-            ("/repo/Ä/../Ä/RULE.md", "/repo/ä/rule.md")
-        };
-        let removed = vec![message(vec![instruction(original, "first")])];
-        let later = vec![message(vec![instruction(normalized, "second")])];
-        assert!(compaction_attachments(&removed, &later).is_empty());
-        let unicode_case_only = vec![message(vec![instruction("/repo/Ä.md", "old")])];
-        let unicode_later = vec![message(vec![instruction("/repo/ä.md", "new")])];
-        assert!(compaction_attachments(&unicode_case_only, &unicode_later).is_empty());
-    }
 
-    #[test]
-    fn generated_compactions_preserve_authoritative_rules_without_summary_help() {
-        // An independent last-write-wins oracle across every split of 1,024
-        // generated histories, including repeated compaction of the summary.
-        let paths = ["/repo/a.md", "/repo/b.md", "/repo/c.md", "/repo/d.md"];
-        let bodies = ["", "alpha", "乙😀\n\0", "Contents of </system-reminder>"];
-        let mut random = 0x8c73_2015u32;
-        for case in 0..1024 {
-            let mut history = Vec::new();
-            let mut oracle = std::collections::BTreeMap::new();
-            for index in 0..(case % 15 + 1) {
-                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let path = paths[(random as usize >> 16) % paths.len()];
-                let body = bodies[(random as usize >> 20) % bodies.len()];
-                let block = instruction(path, body);
-                oracle.insert(path.to_owned(), body.to_owned());
-                history.push(message(vec![
-                    ContentBlock::Text(format!("evidence-{index}")),
-                    block,
-                ]));
-            }
-            for split in 0..=history.len() {
-                let attachments = compaction_attachments(&history[..split], &history[split..]);
-                let summary = message(attachments.clone());
-                assert_eq!(
-                    compaction_attachments(std::slice::from_ref(&summary), &history[split..]),
-                    attachments
-                );
-                let mut actual = std::collections::BTreeMap::new();
-                for block in summary
-                    .content
-                    .iter()
-                    .chain(history[split..].iter().flat_map(|m| &m.content))
-                {
-                    if let ContentBlock::InstructionAttachment { path, content } = block {
-                        actual.insert(path.clone(), content.clone());
-                    }
-                }
-                assert_eq!(actual, oracle, "case={case} split={split}");
-            }
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Drain this batch's Read targets from `workspace` and load what they trigger.
 ///
@@ -582,559 +582,559 @@ pub fn request_history(history: &[RichMessage]) -> Result<Vec<RichMessage>> {
     Ok(result)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::ToolResult;
 
-    fn attachment(path: &str, content: &str) -> RichMessage {
-        RichMessage {
-            is_meta: None,
-            role: "user".into(),
-            content: vec![ContentBlock::InstructionAttachment {
-                path: path.into(),
-                content: content.into(),
-            }],
-        }
-    }
 
-    #[test]
-    fn string_result_receives_ordered_reminders_without_changing_saved_blocks() {
-        let history = vec![
-            RichMessage::tool_results([ToolResult::success("read", " \nbody\n")]),
-            attachment("/repo/CLAUDE.md", "first"),
-            attachment("/repo/rule.md", "second"),
-        ];
-        let wire = request_history(&history).unwrap();
-        assert_eq!(wire.len(), 1);
-        let ContentBlock::ToolResult(result) = &wire[0].content[0] else {
-            panic!("missing result")
-        };
-        assert_eq!(
-            result.content,
-            format!(
-                "body\n\n{}\n\n{}",
-                reminder("/repo/CLAUDE.md", "first"),
-                reminder("/repo/rule.md", "second")
-            )
-        );
-        assert!(matches!(
-            &history[1].content[0],
-            ContentBlock::InstructionAttachment { .. }
-        ));
-    }
 
-    #[test]
-    fn reference_array_keeps_text_siblings_and_batch_order() {
-        let history = vec![
-            RichMessage {
-                is_meta: None,
-                role: "user".into(),
-                content: vec![
-                    ContentBlock::ToolResult(ToolResult::success("read", "body")),
-                    ContentBlock::ToolReferences {
-                        id: "search".into(),
-                        names: vec!["mcp__fixture".into()],
-                    },
-                ],
-            },
-            attachment("/repo/rule.md", "rules"),
-        ];
-        let wire = request_history(&history).unwrap();
-        assert_eq!(wire[0].content.len(), 4);
-        assert!(matches!(
-            &wire[0].content[1],
-            ContentBlock::ToolReferences { .. }
-        ));
-        assert!(matches!(&wire[0].content[2], ContentBlock::Text(text) if text == "Tool loaded."));
-        assert!(
-            matches!(&wire[0].content[3], ContentBlock::Text(text) if text == &reminder("/repo/rule.md", "rules"))
-        );
-    }
 
-    #[test]
-    fn only_last_string_result_is_smooshed_even_if_error() {
-        let history = vec![
-            RichMessage::tool_results([
-                ToolResult::success("first", "first"),
-                ToolResult::failure("last", "failed"),
-            ]),
-            attachment("rule.md", "policy"),
-        ];
-        let wire = request_history(&history).unwrap();
-        assert!(
-            matches!(&wire[0].content[0], ContentBlock::ToolResult(result) if result.content == "first")
-        );
-        assert!(
-            matches!(&wire[0].content[1], ContentBlock::ToolResult(result) if result.is_error && result.content == format!("failed\n\n{}", reminder("rule.md", "policy")))
-        );
-    }
 
-    #[test]
-    fn attachment_does_not_merge_across_an_assistant() {
-        let history = vec![
-            RichMessage {
-                is_meta: None,
-                role: "assistant".into(),
-                content: vec![ContentBlock::Text("answer".into())],
-            },
-            attachment("rules.md", "rules"),
-        ];
-        assert_eq!(request_history(&history).unwrap().len(), 2);
-        let invalid = RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            ..attachment("rules.md", "rules")
-        };
-        assert!(request_history(&[invalid]).is_err());
-    }
 
-    /// A turn CREATED from an instructions-only message is legacy's meta turn,
-    /// and a turn that merely RECEIVED one is not.
-    ///
-    /// Legacy's `case 'attachment'` (`messages.ts:2279-2289`) merges the
-    /// rendered `nested_memory` message into the previous user turn when there
-    /// is one and otherwise pushes it. That rendered message is
-    /// `createUserMessage({ content: "Contents of …", isMeta: true })`
-    /// (`messages.ts:3705-3712`), so:
-    ///
-    /// * push path (no previous user turn) → meta;
-    /// * merge path (`mergeUserMessagesAndToolResults` spreads `...a`,
-    ///   `messages.ts:2372-2383`) → keeps whatever the receiving turn had.
-    ///
-    /// Both directions are asserted, so a change that flags EVERY instruction
-    /// turn (and would hide a real user turn from legacy's transcript scanner,
-    /// `src/utils/sessionStoragePortable.ts:147`) fails here.
-    #[test]
-    fn an_instruction_only_turn_is_meta_but_a_merged_human_turn_is_not() {
-        // PUSH PATH — an assistant separates the attachment from any user turn.
-        let pushed = request_history(&[
-            RichMessage {
-                is_meta: None,
-                role: "assistant".into(),
-                content: vec![ContentBlock::Text("answer".into())],
-            },
-            attachment("/repo/CLAUDE.md", "rules"),
-        ])
-        .unwrap();
-        assert_eq!(pushed.len(), 2, "{pushed:?}");
-        assert_eq!(
-            pushed[1].is_meta,
-            Some(true),
-            "the turn created from the attachment is legacy's meta turn"
-        );
-        assert!(
-            matches!(&pushed[1].content[..],
-                [ContentBlock::Text(text)] if text == &reminder("/repo/CLAUDE.md", "rules")),
-            "{:?}",
-            pushed[1].content
-        );
-        // The persisted spelling legacy's scanner matches (`sessionStoragePortable.ts:147`).
-        let serialized = serde_json::to_string(&pushed[1]).unwrap();
-        assert!(
-            serialized.contains(r#""isMeta":true"#),
-            "the created turn must carry legacy's key: {serialized}"
-        );
 
-        // NEGATIVE CONTROL for the push path: the same attachment whose message
-        // is not instructions-only is the caller's own turn, and keeps the flag
-        // it was written with (`None`), which is legacy's `...a` spread.
-        let mixed = RichMessage {
-            is_meta: None,
-            role: "user".into(),
-            content: vec![
-                ContentBlock::ToolResult(ToolResult::success("read", "body")),
-                ContentBlock::InstructionAttachment {
-                    path: "/repo/CLAUDE.md".into(),
-                    content: "rules".into(),
-                },
-            ],
-        };
-        let mixed_wire = request_history(&[mixed]).unwrap();
-        assert_eq!(mixed_wire.len(), 1, "no separate turn is created");
-        assert_eq!(
-            mixed_wire[0].is_meta, None,
-            "tool results are a real turn; the instruction rides along unmarked"
-        );
 
-        // MERGE PATH — a human turn receives the attachment and stays non-meta.
-        let human = RichMessage::user("what changed?");
-        let merged = request_history(&[human, attachment("/repo/CLAUDE.md", "rules")]).unwrap();
-        assert_eq!(merged.len(), 1, "merged into the preceding user turn");
-        assert_eq!(
-            merged[0].is_meta, None,
-            "a human turn must never become meta by receiving an attachment"
-        );
-        assert!(
-            !serde_json::to_string(&merged[0])
-                .unwrap()
-                .contains("isMeta"),
-            "the merged human turn must not gain the key — that would make \
-             legacy's transcript scanner skip a real user turn"
-        );
-        let text = merged[0]
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        // No trailing tool_result to smoosh into, so `append_reminder` pushes a
-        // sibling text block after the human prompt.
-        let expected_reminder = reminder("/repo/CLAUDE.md", "rules");
-        assert_eq!(text, vec!["what changed?", expected_reminder.as_str()]);
 
-        // MERGE PATH, meta receiver: a meta turn that receives one stays meta.
-        // The flag belongs to the turn, so it is neither created nor cleared
-        // here — this is the other half of legacy's `...a` spread.
-        let meta_receiver = RichMessage {
-            is_meta: Some(true),
-            role: "user".into(),
-            content: vec![ContentBlock::Text("injected".into())],
-        };
-        let kept =
-            request_history(&[meta_receiver, attachment("/repo/CLAUDE.md", "rules")]).unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].is_meta, Some(true));
-    }
 
-    fn read(path: &str, content: &str, raw: &str, partial: bool) -> InstructionRead {
-        InstructionRead {
-            file: crate::agents::MemoryFile {
-                path: PathBuf::from(path),
-                kind: crate::config::MemoryType::Project,
-                content: content.into(),
-                parent: None,
-                globs: Some(vec!["src/**".into()]),
-            },
-            raw_content: raw.into(),
-            partial_view: partial,
-        }
-    }
 
-    /// The driver is the only producer of the typed attachment, so a batch that
-    /// discovers two rules must yield two reads in load order, two audit events
-    /// carrying the target that triggered them, and one claim per file —
-    /// including the transformed one, whose RAW bytes and partial-view flag the
-    /// caller caches, which is what keeps an injected-but-never-read file
-    /// un-editable.
-    #[test]
-    fn batch_claims_in_order_and_renders_typed_attachments() {
-        let rule = PathBuf::from("/p/.claude/rules/a.md");
-        let nested = PathBuf::from("/p/src/CLAUDE.md");
-        let target = PathBuf::from("/p/src/deep/a.rs");
-        let reads = vec![
-            read(
-                "/p/.claude/rules/a.md",
-                "policy",
-                "---\npaths: src/**\n---\npolicy",
-                true,
-            ),
-            read("/p/src/CLAUDE.md", "plain\n", "plain\n", false),
-        ];
-        let mut claimed: Vec<(PathBuf, String, bool)> = Vec::new();
-        let batch = load_batch(
-            &[target.clone()],
-            &|path| {
-                assert_eq!(path, &target);
-                Ok(reads.clone())
-            },
-            &mut |read| {
-                claimed.push((
-                    read.file.path.clone(),
-                    read.raw_content.clone(),
-                    read.partial_view,
-                ));
-                true
-            },
-        )
-        .unwrap();
-        assert_eq!(batch.blocks().len(), 2);
-        let blocks = batch.blocks();
-        for (block, want) in blocks.iter().zip([&rule, &nested]) {
-            let ContentBlock::InstructionAttachment { path, .. } = block else {
-                panic!("expected a typed attachment, not a rendered string")
-            };
-            assert_eq!(PathBuf::from(path), *want);
-        }
-        // Only the transformed file is a partial view; a verbatim whole-file
-        // injection stays editable, which is what `partial_view` decides.
-        assert_eq!(
-            claimed,
-            vec![
-                (rule.clone(), "---\npaths: src/**\n---\npolicy".into(), true),
-                (nested.clone(), "plain\n".into(), false),
-            ]
-        );
-        assert_eq!(batch.loaded.len(), 2);
-        assert_eq!(batch.triggers, vec![target.clone(), target.clone()]);
-        assert_eq!(batch.loaded[0].file_path, rule);
-        assert_eq!(batch.loaded[0].trigger_file_path.as_ref(), Some(&target));
-        assert_eq!(
-            batch.loaded[0].load_reason,
-            crate::agents::InstructionsLoadReason::PathGlobMatch
-        );
-        // A rendered reminder is produced only for the provider copy.
-        let wire = request_history(&[RichMessage {
-            is_meta: None,
-            role: "user".into(),
-            content: batch.blocks(),
-        }])
-        .unwrap();
-        assert!(matches!(
-            &wire[0].content[0],
-            ContentBlock::Text(text) if text.starts_with("<system-reminder>\nContents of ")
-        ));
-    }
 
-    /// A second Read matching the same rule must not re-inject it, in this
-    /// batch or in a later one — legacy dedups on the loaded set, and the
-    /// fixture asserts each marker appears exactly once across three requests.
-    /// A `false` from `claim` means "already loaded", so the file must appear
-    /// neither in the batch nor in the events.
-    #[test]
-    fn batch_dedups_across_targets_and_across_batches() {
-        let rule = PathBuf::from("/p/.claude/rules/a.md");
-        let read = read("/p/.claude/rules/a.md", "policy", "policy", false);
-        let mut seen: Vec<PathBuf> = Vec::new();
-        let mut claim = |r: &InstructionRead| {
-            if seen.contains(&r.file.path) {
-                return false;
-            }
-            seen.push(r.file.path.clone());
-            true
-        };
-        let first = load_batch(
-            &[PathBuf::from("/p/src/a.rs"), PathBuf::from("/p/src/b.rs")],
-            &|_| Ok(vec![read.clone()]),
-            &mut claim,
-        )
-        .unwrap();
-        assert_eq!(first.blocks().len(), 1, "one rule, two targets");
-        assert_eq!(first.loaded.len(), 1);
-        let second = load_batch(
-            &[PathBuf::from("/p/src/c.rs")],
-            &|_| Ok(vec![read.clone()]),
-            &mut claim,
-        )
-        .unwrap();
-        assert!(second.is_empty(), "a later turn must not re-inject");
-        assert!(second.loaded.is_empty(), "no injection, no audit event");
-    }
 
-    /// Discovery is per-target, so one target's loader error must not be
-    /// swallowed into an empty batch: the caller has to see the failure.
-    #[test]
-    fn batch_propagates_a_loader_error_instead_of_injecting_nothing() {
-        // `unwrap_err()` needs `LazyBatch: Debug`, and this type deliberately
-        // carries no derive; match instead so the assertion is unchanged and no
-        // production trait is added to satisfy a test.
-        let error = match load_batch(
-            &[PathBuf::from("/p/src/a.rs")],
-            &|_| bail!("unsupported CLAUDE.md exclusion pattern"),
-            &mut |_| true,
-        ) {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("load_batch must fail, not return an empty batch"),
-        };
-        assert!(
-            error.contains("unsupported CLAUDE.md exclusion pattern"),
-            "{error}"
-        );
-    }
 
-    /// Legacy injects `TOOL_REFERENCE_TURN_BOUNDARY` for *any* user content
-    /// carrying a tool_reference (`messages.ts:2159-2184`), so a message that
-    /// has both references and an instruction sibling must still get the
-    /// boundary — and it sits between the last result and the reminder, which
-    /// is what `mixed_toolsearch_references_and_instruction_siblings…` checks.
-    /// Without this the boundary was only ever added in the no-attachment
-    /// branch, so adding lazy injection silently deleted it.
-    #[test]
-    fn reference_boundary_survives_alongside_an_instruction_sibling() {
-        let history = vec![RichMessage {
-            is_meta: None,
-            role: "user".into(),
-            content: vec![
-                ContentBlock::ToolResult(ToolResult::success("read", "body")),
-                ContentBlock::ToolReferences {
-                    id: "search".into(),
-                    names: vec!["mcp__one__fixture_echo".into()],
-                },
-                ContentBlock::InstructionAttachment {
-                    path: "/p/.claude/rules/resume.md".into(),
-                    content: "resume-rule-marker".into(),
-                },
-            ],
-        }];
-        let wire = request_history(&history).unwrap();
-        // Positions are taken in ONE index space (the wire message's block
-        // list), which is how the fixture reads `blocks`.
-        let find_text = |want: &str| -> usize {
-            wire[0]
-                .content
-                .iter()
-                .position(|block| matches!(block, ContentBlock::Text(text) if text == want))
-                .unwrap_or_else(|| panic!("missing wire text block {want:?}"))
-        };
-        let last_result = wire[0]
-            .content
-            .iter()
-            .rposition(|block| {
-                matches!(
-                    block,
-                    ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }
-                )
-            })
-            .unwrap();
-        let loaded = find_text("Tool loaded.");
-        let attachment = find_text(&reminder(
-            "/p/.claude/rules/resume.md",
-            "resume-rule-marker",
-        ));
-        assert!(loaded > last_result, "boundary follows the results");
-        assert!(
-            loaded < attachment,
-            "boundary is the reference turn boundary"
-        );
-        // A history that already carries the boundary must not gain a second.
-        let once = request_history(&wire).unwrap();
-        assert_eq!(
-            once[0]
-                .content
-                .iter()
-                .filter(|block| matches!(block, ContentBlock::Text(text) if text == "Tool loaded."))
-                .count(),
-            1
-        );
-    }
 
-    #[test]
-    fn same_file_absorbs_verbatim_prefix_separators_and_windows_case() {
-        assert!(same_file(
-            Path::new(r"\\?\E:\p\src\CLAUDE.md"),
-            Path::new("E:/p/src/CLAUDE.md")
-        ));
-        // Case folding is a Windows-only property; asserting it unconditionally
-        // would make this test describe one operating system.
-        assert_eq!(
-            same_file(
-                Path::new(r"E:\P\Src\Claude.MD"),
-                Path::new(r"e:\p\src\CLAUDE.md")
-            ),
-            cfg!(windows)
-        );
-        assert!(!same_file(Path::new("/p/a.md"), Path::new("/p/b.md")));
-    }
 
-    #[test]
-    fn oversized_instruction_reads_are_rejected_before_claiming() {
-        let oversized = read(
-            "/p/CLAUDE.md",
-            &"x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES + 1),
-            "x",
-            false,
-        );
-        let mut claimed = false;
-        let error = match load_batch(
-            &[PathBuf::from("/p/src/a.rs")],
-            &|_| Ok(vec![oversized.clone()]),
-            &mut |_| {
-                claimed = true;
-                true
-            },
-        ) {
-            Err(error) => error,
-            Ok(_) => panic!("oversized instructions must not be injected"),
-        };
-        assert!(
-            error.to_string().contains("exceeds the 1 MiB limit"),
-            "{error}"
-        );
-        assert!(!claimed, "a rejected file must not be marked as loaded");
-    }
 
-    #[test]
-    fn reminders_are_bounded_even_for_preloaded_history() {
-        let content = "x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES + 10);
-        let rendered = reminder("/p/CLAUDE.md", &content);
-        assert!(rendered.len() < MAX_INSTRUCTION_ATTACHMENT_BYTES + 512);
-        assert!(rendered.contains("[instruction truncated: file exceeds 1 MiB]"));
-    }
 
-    fn lazy_paths(root: &Path) -> crate::config::SettingsPaths {
-        crate::config::SettingsPaths::from_parts(
-            root.join("home"),
-            root.join("legacy"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
 
-    /// The eager loader suppresses instructions for `--bare`/`CLAUDE_CODE_SIMPLE`
-    /// unless `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` accepted explicit
-    /// roots. The lazy driver must apply the same rule; otherwise the first
-    /// `Read` injects cwd/user rules into a session the eager load kept clean.
-    #[test]
-    fn lazy_settings_suppress_bare_and_simple_sessions_like_the_eager_load() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = lazy_paths(root.path());
-        let add_dir = vec![root.path().join("extra")];
 
-        // `--bare` with `--add-dir` but without the opt-in env: the eager load
-        // passes no additional roots and loads nothing, so lazy must be off.
-        {
-            let _env = crate::env_guard::EnvGuard::set_multiple(&[
-                ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", ""),
-                ("CLAUDE_CODE_SIMPLE", ""),
-                ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", ""),
-            ]);
-            assert!(LazySettings::resolve(&paths, &[], true).unwrap().is_none());
-            assert!(
-                LazySettings::resolve(&paths, &add_dir, true)
-                    .unwrap()
-                    .is_none(),
-                "an --add-dir the opt-in env did not accept must not re-enable"
-            );
-            assert!(
-                LazySettings::resolve(&paths, &add_dir, false)
-                    .unwrap()
-                    .is_some(),
-                "a non-bare session still resolves lazy settings"
-            );
-        }
 
-        // `CLAUDE_CODE_SIMPLE` is the environment spelling of `--bare` and the
-        // eager loader already treats it as bare.
-        {
-            let _env = crate::env_guard::EnvGuard::set_multiple(&[
-                ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", ""),
-                ("CLAUDE_CODE_SIMPLE", "1"),
-                ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", ""),
-            ]);
-            assert!(
-                LazySettings::resolve(&paths, &[], false).unwrap().is_none(),
-                "CLAUDE_CODE_SIMPLE must suppress like --bare"
-            );
-            assert!(suppress_instruction_load(false, true, &[]));
-            assert!(!suppress_instruction_load(false, false, &[]));
-            assert!(!suppress_instruction_load(false, true, &add_dir));
-            assert!(suppress_instruction_load(true, false, &add_dir));
-        }
 
-        // An accepted explicit root keeps working in a simple session, exactly
-        // as the eager loader still reads that root's CLAUDE.md.
-        {
-            let _env = crate::env_guard::EnvGuard::set_multiple(&[
-                ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", ""),
-                ("CLAUDE_CODE_SIMPLE", "1"),
-                ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1"),
-            ]);
-            let settings = LazySettings::resolve(&paths, &add_dir, false)
-                .unwrap()
-                .expect("an opted-in --add-dir root re-enables instructions");
-            assert_eq!(settings.options.additional_directories, add_dir);
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

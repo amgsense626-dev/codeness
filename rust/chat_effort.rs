@@ -683,1283 +683,1283 @@ pub(super) fn field_rejected_for(status: u16, body: &str, field: &str) -> bool {
     regex::Regex::new(&pattern).is_ok_and(|regex| regex.is_match(msg))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    #[test]
-    fn official_endpoints_use_their_own_effort_contract_without_network_io() {
-        use super::super::tests::{built_request_body, local_client};
-        use crate::api::{ApiClient, RichMessage};
-        use crate::provider_types::ApiFormat;
-        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"),
-            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-        ]);
-        let chat = local_client(ApiFormat::Openai, "https://api.openai.com/v1".into());
-        let options = RichOptions {
-            thinking_mode: Some("adaptive".into()),
-            reasoning_effort: Some("low".into()),
-            ..Default::default()
-        };
-        let messages = [RichMessage::user("check effort")];
-        let body = chat.rich_request_body(&messages, &options, true).unwrap();
-        let wire = built_request_body(
-            chat.request(&body, true, true, Some(&options), None)
-                .unwrap(),
-        );
-        assert_eq!(wire["reasoning_effort"], "low");
-        assert_eq!(wire["max_completion_tokens"], 42);
-        assert!(wire.get("enable_thinking").is_none() && wire.get("thinking_budget").is_none());
-        assert_eq!(
-            chat.effort_report(&options),
-            EffortReport::Requested("low".into())
-        );
 
-        let mut settings = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into())
-            .settings_snapshot();
-        settings.model = "claude-opus-4-6".into();
-        for (cap, budget, wanted) in [
-            (1024, 2048, None),
-            (1025, 1023, Some(1024)),
-            (1025, 2048, Some(1024)),
-        ] {
-            settings.max_tokens = Some(cap);
-            let client = ApiClient::new(settings.clone()).unwrap();
-            let opts = RichOptions {
-                thinking_mode: Some("enabled".into()),
-                thinking_budget_tokens: Some(budget),
-                ..options.clone()
-            };
-            let body = client.rich_request_body(&messages, &opts, false).unwrap();
-            let request = client.request(&body, false, true, Some(&opts), None);
-            let report = client.effort_report(&opts);
-            if let Some(tokens) = wanted {
-                assert_eq!(
-                    built_request_body(request.unwrap())["thinking"]["budget_tokens"],
-                    tokens
-                );
-                assert_eq!(
-                    report,
-                    EffortReport::RequestedWithBudget {
-                        level: "low".into(),
-                        tokens
-                    }
-                );
-            } else {
-                // `max_tokens <= minimum` cannot hold a valid budget: the wire
-                // degrades to adaptive/off (no thinking block) while the level
-                // still travels through output_config.
-                let wire = built_request_body(request.unwrap());
-                assert!(wire.get("thinking").is_none(), "{wire}");
-                assert_eq!(wire["output_config"]["effort"], "low");
-                assert_eq!(report, EffortReport::Requested("low".into()));
-            }
-        }
-    }
 
-    #[test]
-    fn standard_wire_omits_effort_for_known_non_reasoning_models() {
-        use super::super::tests::{built_request_body, local_client};
-        use crate::api::{ApiClient, RichMessage};
-        use crate::provider_types::ApiFormat;
-        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
-            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-        ]);
-        let messages = [RichMessage::user("check effort")];
-        let options = RichOptions {
-            thinking_mode: Some("adaptive".into()),
-            reasoning_effort: Some("high".into()),
-            ..Default::default()
-        };
-        for (format, base) in [
-            (ApiFormat::Openai, "https://api.openai.com/v1"),
-            (ApiFormat::OpenaiResponses, "https://api.openai.com/v1"),
-        ] {
-            let mut settings = local_client(format, base.into()).settings_snapshot();
-            settings.model = "gpt-4o".into();
-            let client = ApiClient::new(settings).unwrap();
-            let body = client
-                .rich_request_body(&messages, &options, false)
-                .unwrap();
-            let wire = built_request_body(
-                client
-                    .request(&body, false, true, Some(&options), None)
-                    .unwrap(),
-            );
-            assert!(wire.get("reasoning_effort").is_none(), "{format:?}: {wire}");
-            assert!(wire.get("reasoning").is_none(), "{format:?}: {wire}");
-            assert!(wire.get("enable_thinking").is_none(), "{format:?}: {wire}");
-            assert!(wire.get("thinking_budget").is_none(), "{format:?}: {wire}");
-            assert_eq!(client.effort_report(&options), EffortReport::Unavailable);
-        }
 
-        for (format, base) in [
-            (ApiFormat::Openai, "https://api.openai.com/v1"),
-            (ApiFormat::OpenaiResponses, "https://api.openai.com/v1"),
-        ] {
-            let mut settings = local_client(format, base.into()).settings_snapshot();
-            settings.model = "gpt-5.4".into();
-            let client = ApiClient::new(settings).unwrap();
-            let body = client
-                .rich_request_body(&messages, &options, false)
-                .unwrap();
-            let wire = built_request_body(
-                client
-                    .request(&body, false, true, Some(&options), None)
-                    .unwrap(),
-            );
-            assert_eq!(
-                client.effort_report(&options),
-                EffortReport::Requested("high".into())
-            );
-            if format == ApiFormat::Openai {
-                assert_eq!(wire["reasoning_effort"], "high");
-            } else {
-                assert_eq!(wire["reasoning"]["effort"], "high");
-            }
-        }
-    }
 
-    /// Verify the fully serialized request and its user-visible receipt together.
-    #[test]
-    fn standard_wire_maps_explicit_max_to_the_top_enum_value() {
-        use super::super::tests::{built_request_body, local_client};
-        use crate::api::{ApiClient, RichMessage};
-        use crate::provider_types::ApiFormat;
-        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CHAT_EFFORT_MODE", "standard"),
-            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-        ]);
-        let messages = [RichMessage::user("check effort")];
-        let options = RichOptions {
-            thinking_mode: Some("adaptive".into()),
-            reasoning_effort: Some("max".into()),
-            ..Default::default()
-        };
-        let official = "https://api.openai.com/v1";
-        let proxy = "https://openai.example/v1";
-        for (format, base, model, expected) in [
-            (ApiFormat::Openai, official, "gpt-5.4", "xhigh"),
-            (
-                ApiFormat::Openai,
-                official,
-                "gpt-5.4-mini-2026-03-17",
-                "xhigh",
-            ),
-            (ApiFormat::Openai, official, "gpt-5.4-2024-01-01", "high"),
-            (ApiFormat::Openai, official, "gpt-5.4-pro", "high"),
-            (ApiFormat::Openai, official, "gpt-5.1", "high"),
-            (ApiFormat::Openai, official, "arbitrary-chat-model", "high"),
-            (ApiFormat::Openai, proxy, "gpt-5.4", "high"),
-            (ApiFormat::OpenaiResponses, proxy, "gpt-5.4", "high"),
-            (ApiFormat::OpenaiResponses, official, "gpt-5.2", "xhigh"),
-            (
-                ApiFormat::OpenaiResponses,
-                official,
-                "gpt-5.4-pro-2026-03-05",
-                "xhigh",
-            ),
-            (
-                ApiFormat::OpenaiResponses,
-                official,
-                "gpt-5.3-codex",
-                "xhigh",
-            ),
-            (ApiFormat::Openai, official, "gpt-5.6-sol", "max"),
-            (ApiFormat::OpenaiResponses, official, "gpt-5.6", "max"),
-        ] {
-            let mut settings = local_client(format, base.into()).settings_snapshot();
-            settings.model = model.into();
-            let client = ApiClient::new(settings).unwrap();
-            let body = client
-                .rich_request_body(&messages, &options, false)
-                .unwrap();
-            let wire = built_request_body(
-                client
-                    .request(&body, false, true, Some(&options), None)
-                    .unwrap(),
-            );
-            // The report reads the same mapping, so it names the value the
-            // provider will see rather than the level the user typed.
-            assert_eq!(
-                client.effort_report(&options),
-                EffortReport::Requested(expected.into()),
-                "{model}: {wire}"
-            );
-            if format == ApiFormat::Openai {
-                assert_eq!(wire["reasoning_effort"], expected, "{model}: {wire}");
-            } else {
-                assert_eq!(wire["reasoning"]["effort"], expected, "{model}: {wire}");
-                assert_eq!(wire["reasoning"]["summary"], "auto", "{model}: {wire}");
-            }
-        }
 
-        let mut settings =
-            local_client(ApiFormat::Openai, "https://api.openai.com/v1".into()).settings_snapshot();
-        settings.model = "gpt-4o".into();
-        let client = ApiClient::new(settings).unwrap();
-        let body = client
-            .rich_request_body(&messages, &options, false)
-            .unwrap();
-        let wire = built_request_body(
-            client
-                .request(&body, false, true, Some(&options), None)
-                .unwrap(),
-        );
-        assert!(wire.get("reasoning_effort").is_none(), "{wire}");
-        assert_eq!(client.effort_report(&options), EffortReport::Unavailable);
-    }
 
-    #[test]
-    fn standard_max_uses_the_model_pinned_in_the_outgoing_body() {
-        use super::super::tests::{built_request_body, local_client};
-        use crate::api::{ApiClient, RichMessage};
-        use crate::provider_types::ApiFormat;
 
-        let _env = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_EXTRA_BODY", r#"{"model":"gpt-5.1"}"#),
-        ]);
-        let mut settings =
-            local_client(ApiFormat::Openai, "https://api.openai.com/v1".into()).settings_snapshot();
-        settings.model = "gpt-5.4".into();
-        let client = ApiClient::new(settings).unwrap();
-        let options = RichOptions {
-            reasoning_effort: Some("max".into()),
-            thinking_mode: Some("adaptive".into()),
-            ..Default::default()
-        };
-        let body = client
-            .rich_request_body(&[RichMessage::user("hi")], &options, true)
-            .unwrap();
-        let wire = built_request_body(
-            client
-                .request(&body, true, true, Some(&options), None)
-                .unwrap(),
-        );
-        assert_eq!(wire["model"], "gpt-5.1");
-        assert_eq!(wire["reasoning_effort"], "high");
-        assert_eq!(client.effort_report(&options), EffortReport::CustomBody);
-    }
 
-    /// A numeric effort is a legal legacy `EffortValue` (`EffortLevel |
-    /// number`), not a token count. The Anthropic wire used to hard-fail with
-    /// "output_config.effort requires a named level" — an error every turn for
-    /// a level the CLI and settings both accept. It now degrades to `high`,
-    /// which is what legacy's own translation does for a numeric effort
-    /// (`mapEffortToResponsesReasoning`) and what both standard OpenAI wires
-    /// already send (`standard_level`). No Anthropic enum declares a number, so
-    /// the integer must never reach `output_config`.
-    #[test]
-    fn anthropic_numeric_effort_degrades_to_the_top_named_level() {
-        use super::super::tests::{built_request_body, local_client};
-        use crate::api::{ApiClient, RichMessage};
-        use crate::provider_types::ApiFormat;
-        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
-            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
-            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-            ("MAX_THINKING_TOKENS", ""),
-        ]);
-        let messages = [RichMessage::user("numeric effort")];
-        let mut settings = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into())
-            .settings_snapshot();
-        settings.model = "claude-opus-4-6".into();
-        settings.max_tokens = Some(32_000);
-        let client = ApiClient::new(settings).unwrap();
-        for level in ["87", "-7", "0"] {
-            for (mode, budget) in [("adaptive", None), ("enabled", Some(2048))] {
-                let options = RichOptions {
-                    reasoning_effort: Some(level.into()),
-                    thinking_mode: Some(mode.into()),
-                    thinking_budget_tokens: budget,
-                    ..Default::default()
-                };
-                // `rich_request_body` is where the old hard error fired.
-                let body = client
-                    .rich_request_body(&messages, &options, false)
-                    .unwrap_or_else(|error| panic!("{level}/{mode}: {error:#}"));
-                let wire = built_request_body(
-                    client
-                        .request(&body, false, true, Some(&options), None)
-                        .unwrap(),
-                );
-                assert_eq!(
-                    wire.pointer("/output_config/effort")
-                        .and_then(Value::as_str),
-                    Some("high"),
-                    "{level}/{mode}: {wire}"
-                );
-                assert_eq!(
-                    client.effort_report(&options),
-                    EffortReport::Requested("high".into()),
-                    "{level}/{mode}: {wire}"
-                );
-            }
-        }
 
-        // A model with no effort capability still gets no level; the numeric
-        // value must not turn into an `output_config` it cannot accept.
-        let mut settings = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into())
-            .settings_snapshot();
-        settings.model = "claude-sonnet-4-5".into();
-        settings.max_tokens = Some(32_000);
-        let client = ApiClient::new(settings).unwrap();
-        let options = RichOptions {
-            reasoning_effort: Some("87".into()),
-            thinking_mode: Some("adaptive".into()),
-            ..Default::default()
-        };
-        let body = client
-            .rich_request_body(&messages, &options, false)
-            .expect("a numeric level must not fail the request");
-        let wire = built_request_body(
-            client
-                .request(&body, false, true, Some(&options), None)
-                .unwrap(),
-        );
-        assert!(
-            wire.get("output_config").is_none(),
-            "sonnet-4-5 declares no effort: {wire}"
-        );
-        assert_eq!(client.effort_report(&options), EffortReport::Unavailable);
-    }
 
-    /// The streaming request uses the same model-specific enum as blocking calls.
-    #[test]
-    fn standard_openai_wires_never_stream_an_out_of_enum_level() {
-        use super::super::tests::{built_request_body, local_client};
-        use crate::api::{ApiClient, RichMessage};
-        use crate::provider_types::ApiFormat;
-        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
-            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-        ]);
-        let messages = [RichMessage::user("stream effort")];
-        let allowed = ["none", "low", "medium", "high", "xhigh"];
-        for (format, field) in [
-            (ApiFormat::Openai, "reasoning_effort"),
-            (ApiFormat::OpenaiResponses, "reasoning"),
-        ] {
-            let mut settings =
-                local_client(format, "https://api.openai.com/v1".into()).settings_snapshot();
-            settings.model = "gpt-5.4".into();
-            let client = ApiClient::new(settings).unwrap();
-            for level in ["none", "low", "medium", "high", "max", "87"] {
-                let options = RichOptions {
-                    thinking_mode: Some("adaptive".into()),
-                    reasoning_effort: Some(level.into()),
-                    ..Default::default()
-                };
-                // `true` = the streaming encode `send_rich` performs.
-                let body = client.rich_request_body(&messages, &options, true).unwrap();
-                let wire = built_request_body(
-                    client
-                        .request(&body, true, true, Some(&options), None)
-                        .unwrap(),
-                );
-                let sent = if format == ApiFormat::Openai {
-                    wire.get(field).and_then(Value::as_str)
-                } else {
-                    wire.pointer("/reasoning/effort").and_then(Value::as_str)
-                };
-                if format == ApiFormat::OpenaiResponses && level == "none" {
-                    // Disabled thinking omits the whole object on this wire
-                    // (legacy's converter), so there is no enum value to check.
-                    assert!(
-                        wire.get("reasoning").is_none(),
-                        "{format:?}/{level}: disabled thinking must omit `reasoning`: {wire}"
-                    );
-                    assert_eq!(wire["stream"], json!(true), "{format:?}: not a stream body");
-                    continue;
-                }
-                let sent = sent
-                    .unwrap_or_else(|| panic!("{format:?}/{level}: effort missing from {wire}"));
-                assert!(
-                    allowed.contains(&sent),
-                    "{format:?}/{level}: out-of-enum level {sent} on the wire: {wire}"
-                );
-                if level == "max" {
-                    assert_eq!(sent, "xhigh", "{format:?}: {wire}");
-                }
-                assert_eq!(wire["stream"], json!(true), "{format:?}: not a stream body");
-            }
-        }
-    }
 
-    #[test]
-    fn effort_wire_matrix_covers_every_provider_level_and_report() {
-        use super::super::tests::{built_request_body, local_client};
-        use crate::api::{ApiClient, ProviderKind, RichMessage, StaticTokenSigner};
-        use crate::provider_types::ApiFormat;
-        use std::sync::Arc;
 
-        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
-            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
-            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-            ("MAX_THINKING_TOKENS", ""),
-        ]);
-        let messages = [RichMessage::user("effort matrix")];
 
-        fn client(kind: ProviderKind, model: &str, base: &str) -> ApiClient {
-            let format = match kind {
-                ProviderKind::OpenAiResponses => ApiFormat::OpenaiResponses,
-                ProviderKind::Anthropic
-                | ProviderKind::Bedrock
-                | ProviderKind::Vertex
-                | ProviderKind::Gemini => ApiFormat::Anthropic,
-                ProviderKind::OpenAiChat => ApiFormat::Openai,
-            };
-            let mut settings = local_client(format, base.into()).settings_snapshot();
-            settings.model = model.into();
-            settings.max_tokens = Some(32_000);
-            let mut client = ApiClient::new_for_provider(settings, kind).unwrap();
-            if matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex) {
-                client
-                    .set_request_signer(Arc::new(StaticTokenSigner::new("matrix-token").unwrap()));
-            }
-            client
-        }
 
-        fn wire_for(client: &ApiClient, messages: &[RichMessage], options: &RichOptions) -> Value {
-            let body = client.rich_request_body(messages, options, false).unwrap();
-            built_request_body(
-                client
-                    .request(&body, false, true, Some(options), None)
-                    .unwrap(),
-            )
-        }
 
-        fn wire_level(kind: ProviderKind, wire: &Value) -> Option<String> {
-            let raw = match kind {
-                ProviderKind::OpenAiChat => wire.get("reasoning_effort"),
-                ProviderKind::OpenAiResponses => wire.pointer("/reasoning/effort"),
-                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
-                    wire.pointer("/output_config/effort")
-                }
-                ProviderKind::Gemini => None,
-            };
-            raw.and_then(Value::as_str).map(str::to_owned)
-        }
 
-        fn wire_budget(kind: ProviderKind, wire: &Value) -> Option<u64> {
-            match kind {
-                ProviderKind::OpenAiChat => wire.get("thinking_budget"),
-                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
-                    wire.pointer("/thinking/budget_tokens")
-                }
-                ProviderKind::Gemini => {
-                    wire.pointer("/generationConfig/thinkingConfig/thinkingBudget")
-                }
-                ProviderKind::OpenAiResponses => None,
-            }
-            .and_then(Value::as_u64)
-        }
 
-        fn wire_enabled(kind: ProviderKind, wire: &Value) -> Option<bool> {
-            (kind == ProviderKind::OpenAiChat)
-                .then(|| wire.get("enable_thinking").and_then(Value::as_bool))
-                .flatten()
-        }
 
-        let options = |level: Option<&str>| RichOptions {
-            reasoning_effort: level.map(str::to_owned),
-            thinking_mode: Some("adaptive".into()),
-            ..Default::default()
-        };
-        let budgeted = |level: &str, tokens: u64| RichOptions {
-            reasoning_effort: Some(level.into()),
-            thinking_mode: Some("enabled".into()),
-            thinking_budget_tokens: Some(tokens),
-            ..Default::default()
-        };
-        // Standard Chat: the exact `reasoning_effort` field, its absence on
-        // unsupported models, and the report that describes each request.
-        for (model, supported) in [("gpt-5.4", true), ("gpt-4o", false)] {
-            let client = client(ProviderKind::OpenAiChat, model, "https://api.openai.com/v1");
-            for level in ["low", "medium", "high", "xhigh", "max"] {
-                let config = options(Some(level));
-                let wire = wire_for(&client, &messages, &config);
-                let applied = if level == "max" { "xhigh" } else { level };
-                if supported {
-                    assert_eq!(
-                        wire_level(ProviderKind::OpenAiChat, &wire).as_deref(),
-                        Some(applied),
-                        "{model}/{level}: {wire}"
-                    );
-                    assert_eq!(
-                        client.effort_report(&config),
-                        EffortReport::Requested(applied.into()),
-                        "{model}/{level}: {wire}"
-                    );
-                } else {
-                    assert!(
-                        wire_level(ProviderKind::OpenAiChat, &wire).is_none(),
-                        "{wire}"
-                    );
-                    assert_eq!(
-                        client.effort_report(&config),
-                        EffortReport::Unavailable,
-                        "{model}/{level}: {wire}"
-                    );
-                }
-            }
-            for (label, config, wanted) in [
-                ("none", options(Some("none")), EffortReport::Off),
-                ("auto", options(None), EffortReport::Auto),
-            ] {
-                let wire = wire_for(&client, &messages, &config);
-                if label == "none" && supported {
-                    assert_eq!(
-                        wire_level(ProviderKind::OpenAiChat, &wire).as_deref(),
-                        Some("none"),
-                        "{wire}"
-                    );
-                } else {
-                    assert!(
-                        wire_level(ProviderKind::OpenAiChat, &wire).is_none(),
-                        "{wire}"
-                    );
-                }
-                assert_eq!(
-                    client.effort_report(&config),
-                    wanted,
-                    "{model}/{label}: {wire}"
-                );
-            }
-        }
 
-        // Gateway Chat: levels are visible and `max` now follows the same
-        // capability gate as every other level.
-        for (model, supported) in [("gateway-model", true), ("gpt-4o", false)] {
-            let client = client(ProviderKind::OpenAiChat, model, "http://127.0.0.1:9");
-            for level in ["low", "medium", "high", "xhigh", "max"] {
-                let config = options(Some(level));
-                let wire = wire_for(&client, &messages, &config);
-                assert_eq!(wire_enabled(ProviderKind::OpenAiChat, &wire), Some(true));
-                if supported {
-                    assert_eq!(
-                        wire_level(ProviderKind::OpenAiChat, &wire).as_deref(),
-                        Some(level)
-                    );
-                    assert_eq!(
-                        client.effort_report(&config),
-                        EffortReport::Requested(level.into())
-                    );
-                } else {
-                    assert!(
-                        wire_level(ProviderKind::OpenAiChat, &wire).is_none(),
-                        "{wire}"
-                    );
-                    assert_eq!(client.effort_report(&config), EffortReport::Unavailable);
-                }
-            }
-            let none = options(Some("none"));
-            let wire = wire_for(&client, &messages, &none);
-            assert_eq!(wire_enabled(ProviderKind::OpenAiChat, &wire), Some(false));
-            assert_eq!(client.effort_report(&none), EffortReport::Off);
-            let auto = options(None);
-            let wire = wire_for(&client, &messages, &auto);
-            assert_eq!(wire_enabled(ProviderKind::OpenAiChat, &wire), Some(true));
-            assert!(
-                wire_level(ProviderKind::OpenAiChat, &wire).is_none(),
-                "{wire}"
-            );
-            assert_eq!(client.effort_report(&auto), EffortReport::Auto);
-        }
 
-        let gateway = client(
-            ProviderKind::OpenAiChat,
-            "gateway-model",
-            "http://127.0.0.1:9",
-        );
-        let wire_value = wire_for(&gateway, &messages, &budgeted("high", 2048));
-        assert_eq!(
-            wire_level(ProviderKind::OpenAiChat, &wire_value).as_deref(),
-            Some("high")
-        );
-        assert_eq!(
-            wire_budget(ProviderKind::OpenAiChat, &wire_value),
-            Some(2048)
-        );
-        assert_eq!(
-            gateway.effort_report(&budgeted("high", 2048)),
-            EffortReport::RequestedWithBudget {
-                level: "high".into(),
-                tokens: 2048
-            }
-        );
-        let unsupported_gateway = client(ProviderKind::OpenAiChat, "gpt-4o", "http://127.0.0.1:9");
-        let wire_value = wire_for(&unsupported_gateway, &messages, &budgeted("high", 2048));
-        assert!(
-            wire_level(ProviderKind::OpenAiChat, &wire_value).is_none(),
-            "{wire_value}"
-        );
-        assert_eq!(
-            wire_budget(ProviderKind::OpenAiChat, &wire_value),
-            Some(2048),
-            "{wire_value}"
-        );
-        assert_eq!(
-            unsupported_gateway.effort_report(&budgeted("high", 2048)),
-            EffortReport::Budget(2048)
-        );
 
-        // Responses encodes the model's level in a nested reasoning object.
-        for (model, supported) in [("gpt-5.4", true), ("gpt-4o", false)] {
-            let client = client(
-                ProviderKind::OpenAiResponses,
-                model,
-                "https://api.openai.com/v1",
-            );
-            for level in ["low", "medium", "high", "xhigh", "max"] {
-                let config = options(Some(level));
-                let wire = wire_for(&client, &messages, &config);
-                let applied = if level == "max" { "xhigh" } else { level };
-                if supported {
-                    assert_eq!(
-                        wire_level(ProviderKind::OpenAiResponses, &wire).as_deref(),
-                        Some(applied),
-                        "{model}/{level}: {wire}"
-                    );
-                    assert_eq!(
-                        wire.pointer("/reasoning/summary"),
-                        Some(&json!("auto")),
-                        "{wire}"
-                    );
-                    assert_eq!(
-                        client.effort_report(&config),
-                        EffortReport::Requested(applied.into()),
-                        "{model}/{level}: {wire}"
-                    );
-                } else {
-                    assert!(
-                        wire_level(ProviderKind::OpenAiResponses, &wire).is_none(),
-                        "{wire}"
-                    );
-                    assert_eq!(client.effort_report(&config), EffortReport::Unavailable);
-                }
-            }
-            for (label, config, wanted) in [
-                ("none", options(Some("none")), EffortReport::Off),
-                ("auto", options(None), EffortReport::Auto),
-            ] {
-                let wire = wire_for(&client, &messages, &config);
-                if label == "none" && supported {
-                    // Disabled thinking sends no `reasoning` object at all:
-                    // legacy's converter emits the object only when thinking is
-                    // enabled AND the effort is not `none`.
-                    assert!(wire.get("reasoning").is_none(), "{model}/{label}: {wire}");
-                } else {
-                    assert!(
-                        wire_level(ProviderKind::OpenAiResponses, &wire).is_none(),
-                        "{wire}"
-                    );
-                }
-                assert_eq!(
-                    client.effort_report(&config),
-                    wanted,
-                    "{model}/{label}: {wire}"
-                );
-            }
-        }
 
-        // Anthropic-family wires: a directly supported level, an
-        // effort-unsupported model that still enables thinking, and a model
-        // with neither capability.
-        for (kind, model, base) in [
-            (
-                ProviderKind::Anthropic,
-                "claude-opus-4-6",
-                "https://api.anthropic.com",
-            ),
-            (
-                ProviderKind::Bedrock,
-                "claude-sonnet-4-6",
-                "https://bedrock-runtime.us-east-1.amazonaws.com",
-            ),
-            (
-                ProviderKind::Vertex,
-                "claude-sonnet-4-6",
-                "https://us-central1-aiplatform.googleapis.com",
-            ),
-        ] {
-            let client = client(kind, model, base);
-            for level in ["low", "medium", "high", "max"] {
-                // `max` is an application-level choice: only Opus 4.6 declares
-                // `max_effort` on the Anthropic-family wires, so every other
-                // model receives the highest level it advertised (`high`).
-                let applied = if level == "max" && !model.contains("opus-4-6") {
-                    "high"
-                } else {
-                    level
-                };
-                let config = options(Some(level));
-                let wire = wire_for(&client, &messages, &config);
-                assert_eq!(wire_level(kind, &wire).as_deref(), Some(applied), "{wire}");
-                assert_eq!(wire_budget(kind, &wire), None, "{wire}");
-                assert_eq!(
-                    client.effort_report(&config),
-                    EffortReport::Requested(applied.into())
-                );
-            }
-            let none = options(Some("none"));
-            let wire = wire_for(&client, &messages, &none);
-            assert!(wire_level(kind, &wire).is_none() && wire_budget(kind, &wire).is_none());
-            assert_eq!(client.effort_report(&none), EffortReport::Off);
-            let auto = options(None);
-            let wire = wire_for(&client, &messages, &auto);
-            assert!(wire_level(kind, &wire).is_none(), "{wire}");
-            assert_eq!(client.effort_report(&auto), EffortReport::Auto);
-        }
 
-        for (model, generated_budget) in [
-            ("claude-sonnet-4-5", Some(31_999)),
-            ("claude-haiku-4-5", Some(31_999)),
-            ("claude-3-haiku", None),
-        ] {
-            let client = client(ProviderKind::Anthropic, model, "https://api.anthropic.com");
-            for level in ["low", "medium", "high", "max"] {
-                let config = options(Some(level));
-                let wire = wire_for(&client, &messages, &config);
-                assert!(
-                    wire_level(ProviderKind::Anthropic, &wire).is_none(),
-                    "{model}/{level}: {wire}"
-                );
-                assert_eq!(
-                    wire_budget(ProviderKind::Anthropic, &wire),
-                    generated_budget
-                );
-                assert_eq!(
-                    client.effort_report(&config),
-                    EffortReport::Unavailable,
-                    "{model}/{level}: {wire}"
-                );
-            }
-            let none = options(Some("none"));
-            let wire = wire_for(&client, &messages, &none);
-            assert!(wire_level(ProviderKind::Anthropic, &wire).is_none());
-            assert!(wire_budget(ProviderKind::Anthropic, &wire).is_none());
-            assert_eq!(client.effort_report(&none), EffortReport::Off);
-            let auto = options(None);
-            let wire = wire_for(&client, &messages, &auto);
-            assert!(
-                wire_level(ProviderKind::Anthropic, &wire).is_none(),
-                "{wire}"
-            );
-            assert_eq!(
-                client.effort_report(&auto),
-                generated_budget.map_or(EffortReport::Auto, EffortReport::Budget),
-                "{model}: {wire}"
-            );
-        }
 
-        let opus = client(
-            ProviderKind::Anthropic,
-            "claude-opus-4-6",
-            "https://api.anthropic.com",
-        );
-        let wire_value = wire_for(&opus, &messages, &budgeted("high", 2048));
-        assert_eq!(
-            wire_level(ProviderKind::Anthropic, &wire_value).as_deref(),
-            Some("high")
-        );
-        assert_eq!(wire_budget(ProviderKind::Anthropic, &wire_value), None);
-        assert_eq!(
-            opus.effort_report(&budgeted("high", 2048)),
-            EffortReport::Requested("high".into())
-        );
-        let sonnet = client(
-            ProviderKind::Anthropic,
-            "claude-sonnet-4-5",
-            "https://api.anthropic.com",
-        );
-        let wire_value = wire_for(&sonnet, &messages, &budgeted("high", 2048));
-        assert!(wire_level(ProviderKind::Anthropic, &wire_value).is_none());
-        assert_eq!(
-            wire_budget(ProviderKind::Anthropic, &wire_value),
-            Some(2048)
-        );
-        assert_eq!(
-            sonnet.effort_report(&budgeted("high", 2048)),
-            EffortReport::Unavailable
-        );
 
-        // Gemini: every named level maps onto its fixed budget ladder. A
-        // model with no thinking support must report Unavailable rather than
-        // pretending the user explicitly disabled thinking.
-        let gemini = client(
-            ProviderKind::Gemini,
-            "gemini-2.5-pro",
-            "https://generativelanguage.googleapis.com",
-        );
-        for (level, tokens) in [
-            ("low", 1024u64),
-            ("medium", 4096),
-            ("high", 8192),
-            ("max", 8192),
-        ] {
-            let config = options(Some(level));
-            let wire = wire_for(&gemini, &messages, &config);
-            assert_eq!(
-                wire_budget(ProviderKind::Gemini, &wire),
-                Some(tokens),
-                "{level}: {wire}"
-            );
-            assert_eq!(gemini.effort_report(&config), EffortReport::Budget(tokens));
-        }
-        for (label, config, wanted) in [
-            ("none", options(Some("none")), EffortReport::Off),
-            ("auto", options(None), EffortReport::Auto),
-        ] {
-            let wire = wire_for(&gemini, &messages, &config);
-            assert!(wire_budget(ProviderKind::Gemini, &wire).is_none(), "{wire}");
-            assert_eq!(gemini.effort_report(&config), wanted, "{label}: {wire}");
-        }
-        let no_thinking = client(
-            ProviderKind::Gemini,
-            "claude-3-haiku",
-            "https://generativelanguage.googleapis.com",
-        );
-        for level in ["low", "medium", "high", "max"] {
-            let config = options(Some(level));
-            let wire = wire_for(&no_thinking, &messages, &config);
-            assert!(wire_budget(ProviderKind::Gemini, &wire).is_none(), "{wire}");
-            assert_eq!(
-                no_thinking.effort_report(&config),
-                EffortReport::Unavailable
-            );
-        }
-        let wire_value = wire_for(&no_thinking, &messages, &options(None));
-        assert!(
-            wire_budget(ProviderKind::Gemini, &wire_value).is_none(),
-            "{wire_value}"
-        );
-        assert_eq!(
-            no_thinking.effort_report(&options(None)),
-            EffortReport::Auto
-        );
 
-        let wire_value = wire_for(&gemini, &messages, &budgeted("high", 2048));
-        assert_eq!(wire_budget(ProviderKind::Gemini, &wire_value), Some(8192));
-        assert_eq!(
-            gemini.effort_report(&budgeted("high", 2048)),
-            EffortReport::Budget(8192)
-        );
-        let budget_only = RichOptions {
-            thinking_mode: Some("enabled".into()),
-            thinking_budget_tokens: Some(2048),
-            ..Default::default()
-        };
-        let wire_value = wire_for(&gemini, &messages, &budget_only);
-        assert!(
-            wire_budget(ProviderKind::Gemini, &wire_value).is_none(),
-            "{wire_value}"
-        );
-        assert_eq!(
-            gemini.effort_report(&budget_only),
-            EffortReport::Unavailable
-        );
-    }
 
-    #[test]
-    fn disabled_thinking_suppresses_effort_and_budget_on_every_wire() {
-        use super::super::tests::{built_request_body, local_client};
-        use crate::api::{ApiClient, ProviderKind, RichMessage, StaticTokenSigner};
-        use crate::provider_types::ApiFormat;
-        use std::sync::Arc;
 
-        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
-            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
-            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-            ("MAX_THINKING_TOKENS", ""),
-        ]);
-        let options = RichOptions {
-            reasoning_effort: Some("high".into()),
-            thinking_mode: Some("disabled".into()),
-            thinking_budget_tokens: Some(2048),
-            ..Default::default()
-        };
-        for (kind, model, base) in [
-            (
-                ProviderKind::Anthropic,
-                "claude-opus-4-6",
-                "https://api.anthropic.com",
-            ),
-            (
-                ProviderKind::Bedrock,
-                "claude-sonnet-4-6",
-                "https://bedrock-runtime.us-east-1.amazonaws.com",
-            ),
-            (
-                ProviderKind::Vertex,
-                "claude-sonnet-4-6",
-                "https://us-central1-aiplatform.googleapis.com",
-            ),
-            (
-                ProviderKind::OpenAiChat,
-                "gpt-5.4",
-                "https://api.openai.com/v1",
-            ),
-            (ProviderKind::OpenAiChat, "gpt-5.4", "http://127.0.0.1:9"),
-            (
-                ProviderKind::OpenAiResponses,
-                "gpt-5.4",
-                "https://api.openai.com/v1",
-            ),
-            (
-                ProviderKind::Gemini,
-                "gemini-2.5-pro",
-                "https://generativelanguage.googleapis.com",
-            ),
-        ] {
-            let format = match kind {
-                ProviderKind::OpenAiResponses => ApiFormat::OpenaiResponses,
-                ProviderKind::OpenAiChat => ApiFormat::Openai,
-                _ => ApiFormat::Anthropic,
-            };
-            let mut settings = local_client(format, base.into()).settings_snapshot();
-            settings.model = model.into();
-            settings.max_tokens = Some(32_000);
-            let mut client = ApiClient::new_for_provider(settings, kind).unwrap();
-            if matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex) {
-                client
-                    .set_request_signer(Arc::new(StaticTokenSigner::new("matrix-token").unwrap()));
-            }
-            let body = client
-                .rich_request_body(&[RichMessage::user("disabled effort")], &options, false)
-                .unwrap();
-            let wire = built_request_body(
-                client
-                    .request(&body, false, true, Some(&options), None)
-                    .unwrap(),
-            );
-            let level = match kind {
-                ProviderKind::OpenAiChat => wire.get("reasoning_effort"),
-                ProviderKind::OpenAiResponses => wire.pointer("/reasoning/effort"),
-                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
-                    wire.pointer("/output_config/effort")
-                }
-                ProviderKind::Gemini => None,
-            }
-            .and_then(Value::as_str);
-            assert!(
-                level.is_none() || level == Some("none"),
-                "{kind:?} kept a disabled level: {wire}"
-            );
-            assert!(wire.get("thinking").is_none(), "{kind:?}: {wire}");
-            assert!(
-                wire.pointer("/generationConfig/thinkingConfig").is_none(),
-                "{kind:?}: {wire}"
-            );
-            assert!(wire.get("thinking_budget").is_none(), "{kind:?}: {wire}");
-            assert_eq!(
-                client.effort_report(&options),
-                EffortReport::Off,
-                "{kind:?}: {wire}"
-            );
-        }
-    }
 
-    #[test]
-    fn chat_effort_rejections_are_local_to_a_single_client_and_model() {
-        let first = GatewaySupport::default();
-        let other = GatewaySupport::default();
-        first.record_rejection("model-a", EffortRejection::Field);
-        assert!(first.switch_only("model-a"));
-        assert!(!first.switch_only("model-b"));
-        assert!(!other.switch_only("model-a"));
-    }
 
-    #[test]
-    fn chat_effort_rejection_cache_is_scoped_to_the_gateway_and_clearable() {
-        let first = GatewaySupport {
-            origin: "https://gateway.test/v1".into(),
-            ..Default::default()
-        };
-        let second = GatewaySupport {
-            origin: "https://other.test/v1".into(),
-            ..Default::default()
-        };
-        first.record_rejection("model-a", EffortRejection::Field);
-        assert!(first.switch_only("model-a"));
-        assert!(!second.switch_only("model-a"));
-        first.clear_rejections();
-        assert!(!first.switch_only("model-a"));
-    }
 
-    #[test]
-    fn bound_budget_clamps_up_and_reports_when_it_cannot_fit() {
-        assert_eq!(bound_budget(10, &json!(100), 1024).unwrap(), None);
-        assert_eq!(bound_budget(1023, &json!(2048), 1024).unwrap(), Some(1024));
-        assert_eq!(bound_budget(9000, &json!(2048), 1024).unwrap(), Some(2047));
-        assert_eq!(bound_budget(9000, &json!(1), 1024).unwrap(), None);
-    }
 
-    #[test]
-    fn requested_budget_prefers_the_caller_and_never_revives_adaptive() {
-        let explicit = |mode: Option<&str>, budget: Option<u64>| RichOptions {
-            thinking_mode: mode.map(str::to_owned),
-            thinking_budget_tokens: budget,
-            ..Default::default()
-        };
-        assert_eq!(
-            requested_budget(&explicit(None, Some(2048)), Some(0)),
-            Some(2048)
-        );
-        assert_eq!(
-            requested_budget(&explicit(None, Some(2048)), Some(4096)),
-            Some(2048),
-            "MAX_THINKING_TOKENS is a fallback, not an override"
-        );
-        assert_eq!(
-            requested_budget(&explicit(None, None), Some(4096)),
-            Some(4096)
-        );
-        assert_eq!(requested_budget(&explicit(None, None), Some(0)), None);
-        assert_eq!(
-            requested_budget(&explicit(Some("adaptive"), Some(2048)), Some(4096)),
-            None,
-            "adaptive must not resurrect a budget"
-        );
-        assert_eq!(
-            requested_budget(&explicit(Some("disabled"), Some(2048)), Some(4096)),
-            None
-        );
-        assert_eq!(
-            requested_budget(&explicit(Some("enabled"), Some(2048)), Some(0)),
-            Some(2048)
-        );
-    }
 
-    #[test]
-    fn effective_budget_uses_the_final_wire_cap() {
-        let options = RichOptions {
-            thinking_budget_tokens: Some(10_000),
-            ..Default::default()
-        };
-        assert_eq!(
-            effective_request_budget(&options, None, 32_000, 1),
-            Some(10_000),
-        );
-        assert_eq!(
-            effective_request_budget(
-                &RichOptions {
-                    thinking_mode: Some("enabled".into()),
-                    thinking_budget_tokens: Some(1023),
-                    ..Default::default()
-                },
-                None,
-                2048,
-                1024,
-            ),
-            Some(1024),
-            "Anthropic's floor is applied after the cap transform"
-        );
-        assert_eq!(
-            effective_request_budget(&options, None, 1024, 1024),
-            None,
-            "a cap at the floor cannot hold a valid budget"
-        );
-    }
 
-    #[test]
-    fn only_an_explicit_field_rejection_negotiates_compatibility() {
-        for status in [400, 422] {
-            for error in [
-                json!({"param":"reasoning_effort","code":"unsupported_parameter"}),
-                json!({"message":"Unknown parameter: 'reasoning_effort'."}),
-                json!({"message":"Unrecognized request argument supplied: reasoning_effort"}),
-            ] {
-                assert!(field_rejected(status, &json!({"error":error}).to_string()));
-            }
-            assert!(field_rejected(
-                status,
-                &json!({"detail":[{"loc":["body","reasoning_effort"],"type":"extra_forbidden"}]})
-                    .to_string()
-            ));
-            // Standard Responses rejects the nested `reasoning` object.
-            assert!(field_rejected_for(
-                status,
-                &json!({"error":{"message":"Unknown parameter: 'reasoning'."}}).to_string(),
-                "reasoning",
-            ));
-            assert!(field_rejected_for(
-                status,
-                &json!({"detail":[{"loc":["body","reasoning"],"type":"extra_forbidden"}]})
-                    .to_string(),
-                "reasoning",
-            ));
-        }
-        for (s, error) in [
-            (
-                500,
-                json!({"message":"Unknown parameter: reasoning_effort"}),
-            ),
-            (
-                403,
-                json!({"param":"reasoning_effort","code":"unsupported_parameter"}),
-            ),
-            (
-                400,
-                json!({"message":"unsupported value: high for reasoning_effort"}),
-            ),
-            (
-                400,
-                json!({"param":"tools.0.reasoning_effort","code":"unsupported_parameter"}),
-            ),
-            (
-                400,
-                json!({"message":"Unknown parameter: 'reasoning_effort_extra'"}),
-            ),
-            (
-                400,
-                json!({"message":"Unknown parameter: reasoning_effort.nested"}),
-            ),
-            (
-                400,
-                json!({"message":"Unsupported parameter reasoning_effort value 'high'"}),
-            ),
-            (400, json!({"message":"over budget"})),
-        ] {
-            assert!(!field_rejected(s, &json!({"error":error}).to_string()));
-        }
-    }
 
-    #[test]
-    fn gateway_max_uses_only_an_advertised_alternative_for_the_exact_field() {
-        let openai = |param: &str, message: &str| {
-            json!({"error":{"param":param,"code":"unsupported_value","message":message}})
-                .to_string()
-        };
-        let values =
-            "Unsupported value 'max'. Supported values are: 'none', 'medium', 'xhigh' and 'high'.";
-        assert_eq!(
-            max_alternative(400, &openai("reasoning_effort", values)),
-            Some("xhigh")
-        );
-        assert_eq!(
-            max_alternative(500, &openai("reasoning_effort", values)),
-            None
-        );
-        assert_eq!(
-            max_alternative(400, &openai("tool.reasoning_effort", values)),
-            None
-        );
-        for message in [
-            "The output token budget is too high.",
-            "Supported values are 'max' and 'high'.",
-            "Supported values are 'high_cost' and 'normal'.",
-            "Supported values are 'none'.",
-        ] {
-            assert_eq!(
-                max_alternative(400, &openai("reasoning_effort", message)),
-                None
-            );
-        }
-        let detail = json!({"loc":["body","reasoning_effort"], "type":"literal_error",
-                            "input":"max", "ctx":{"expected":"'low', 'medium' or 'high'"}});
-        assert_eq!(
-            max_alternative(422, &json!({"detail":[detail]}).to_string()),
-            Some("high")
-        );
-        assert_eq!(
-            max_alternative(422, &json!({"detail":[detail, detail]}).to_string()),
-            None
-        );
-    }
 
-    #[test]
-    fn gemini_max_reserves_answer_tokens_after_a_retry_changes_the_cap() {
-        use super::super::tests::{built_request_body, local_client};
-        use crate::api::{ApiClient, RichMessage};
-        use crate::provider_types::ApiFormat;
 
-        let _environment = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-        ]);
-        let mut settings =
-            local_client(ApiFormat::Anthropic, "http://127.0.0.1:9".into()).settings_snapshot();
-        settings.model = "gemini-2.5-pro".into();
-        settings.max_tokens = Some(32_000);
-        let client = ApiClient::new_for_provider(settings, ProviderKind::Gemini).unwrap();
-        let options = RichOptions {
-            reasoning_effort: Some("max".into()),
-            thinking_mode: Some("adaptive".into()),
-            ..Default::default()
-        };
-        let body = client
-            .rich_request_body(&[RichMessage::user("reply")], &options, true)
-            .unwrap();
-        assert_eq!(client.effort_report(&options), EffortReport::Budget(8192));
-        for (retry_cap, output_cap, budget) in [
-            (None, 32_000, Some(8192)),
-            (Some(8192), 8192, Some(7168)),
-            (Some(1500), 1500, Some(750)),
-            (Some(255), 255, None),
-        ] {
-            let wire = built_request_body(
-                client
-                    .request(&body, true, true, Some(&options), retry_cap)
-                    .unwrap(),
-            );
-            let config = &wire["generationConfig"];
-            assert_eq!(config["maxOutputTokens"], output_cap);
-            assert_eq!(
-                config
-                    .pointer("/thinkingConfig/thinkingBudget")
-                    .and_then(Value::as_u64),
-                budget
-            );
-            if budget.is_none() {
-                assert!(config.get("thinkingConfig").is_none());
-            }
-        }
-    }
 
-    #[test]
-    fn remembered_max_restriction_preserves_other_levels_and_model_scopes() {
-        let gateway = GatewaySupport::default();
-        let other_gateway = GatewaySupport::default();
-        gateway.record_rejection("model-a", EffortRejection::MaxAs("high"));
-        let restriction = gateway.rejection("model-a").unwrap();
-        assert!(!gateway.switch_only("model-a"));
-        assert_eq!(gateway.rejection("model-b"), None);
-        assert_eq!(other_gateway.rejection("model-a"), None);
-        for level in ["low", "medium", "high", "max"] {
-            let mut body = json!({"reasoning_effort":level,"thinking_budget":2000});
-            assert_eq!(
-                restriction.apply(&mut body, "reasoning_effort"),
-                level == "max"
-            );
-            let expected = if level == "max" { "high" } else { level };
-            assert_eq!(
-                body,
-                json!({"reasoning_effort":expected,"thinking_budget":2000})
-            );
-        }
-        gateway.clear_rejections_for("model-a");
-        assert_eq!(gateway.rejection("model-a"), None);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

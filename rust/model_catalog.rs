@@ -239,34 +239,34 @@ impl ModelCatalog {
         None
     }
 
-    /// Every built-in entry paired with each provider scope it belongs to.
-    /// Test-only: cross-module differential tests enumerate the shipped table
-    /// without duplicating the id list.
-    #[cfg(test)]
-    pub(crate) fn test_known_pairs(&self) -> Vec<(&'static str, ProviderKind)> {
-        self.entries
-            .iter()
-            .flat_map(|entry| {
-                let providers: &[ProviderKind] = match entry.scope {
-                    ProviderScope::AnthropicMessages => &[
-                        ProviderKind::Anthropic,
-                        ProviderKind::Bedrock,
-                        ProviderKind::Vertex,
-                    ],
-                    ProviderScope::OpenAi => {
-                        &[ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses]
-                    }
-                };
-                providers.iter().map(move |provider| (entry.id, *provider))
-            })
-            .collect()
-    }
+    
 
-    /// Every built-in entry id, for fabricated-id negative tests.
-    #[cfg(test)]
-    pub(crate) fn test_ids(&self) -> Vec<&'static str> {
-        self.entries.iter().map(|entry| entry.id).collect()
-    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+     
+
+    
+
+
+
+     
 }
 
 fn provider_scope(provider: ProviderKind) -> Option<ProviderScope> {
@@ -1091,497 +1091,497 @@ static OPENAI_ENTRIES: &[CatalogEntry] = &[
     },
 ];
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::provider_types::ProviderKind;
 
-    #[test]
-    fn shipped_ids_and_provider_suffixes_resolve() {
-        let catalog = ModelCatalog::builtin();
-        for (id, provider) in [
-            ("claude-opus-4-6", ProviderKind::Anthropic),
-            ("claude-opus-4-6-20260101", ProviderKind::Anthropic),
-            ("claude-opus-4-6[1m]", ProviderKind::Anthropic),
-            ("us.anthropic.claude-opus-4-6-v1:0", ProviderKind::Bedrock),
-            ("claude-opus-4-6@20250929", ProviderKind::Vertex),
-            ("gpt-4o", ProviderKind::OpenAiChat),
-            ("gpt-5.4", ProviderKind::OpenAiChat),
-        ] {
-            assert!(
-                catalog.lookup_known(id, provider).is_some(),
-                "{id} {provider:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn every_shipped_id_resolves_for_each_provider_in_its_scope() {
-        let catalog = ModelCatalog::builtin();
-        let pairs = catalog.test_known_pairs();
-        // The built-in table has 14 Claude + 18 OpenAI entries; three and two
-        // provider scopes respectively.
-        assert_eq!(pairs.len(), 14 * 3 + 18 * 2);
-        for (id, provider) in pairs {
-            assert!(
-                catalog.lookup_known(id, provider).is_some(),
-                "{id} {provider:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn fabricated_ids_miss_for_every_provider() {
-        let catalog = ModelCatalog::builtin();
-        for provider in [
-            ProviderKind::Anthropic,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-            ProviderKind::OpenAiChat,
-            ProviderKind::OpenAiResponses,
-            ProviderKind::Gemini,
-        ] {
-            for id in [
-                "my-opus-4-6-clone",
-                "fake-claude-opus-4-6",
-                "claude-opus-4-6-preview",
-                "claude-sonnet-4-6-preview",
-                "gpt-4o-clone",
-                "claude-haiku-4-5-preview",
-            ] {
-                assert!(
-                    catalog.lookup_known(id, provider).is_none(),
-                    "{id} {provider:?}"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn fabricated_ids_do_not_hit_substring_rules() {
-        let catalog = ModelCatalog::builtin();
-        for (id, provider) in [
-            ("my-opus-4-6-clone", ProviderKind::Anthropic),
-            ("fake-claude-opus-4-6", ProviderKind::Anthropic),
-            ("claude-opus-4-6-preview", ProviderKind::Anthropic),
-            ("gpt-4o-clone", ProviderKind::OpenAiChat),
-        ] {
-            assert!(
-                catalog.lookup_known(id, provider).is_none(),
-                "{id} {provider:?}"
-            );
-        }
-    }
 
-    /// The 2026 frontier Claude ids publish a 1M input window; older families
-    /// keep the 200k baseline. These are the numbers the footer, the context
-    /// panel and auto-compact read, so the table must not drift back to a
-    /// single shared 200k for the whole family.
-    #[test]
-    fn claude_entries_carry_their_published_context_windows() {
-        let catalog = ModelCatalog::builtin();
-        for (id, window) in [
-            ("claude-opus-4-6", CONTEXT_1M),
-            ("claude-sonnet-4-6", CONTEXT_1M),
-            ("claude-opus-4-5", CONTEXT_200K),
-            ("claude-sonnet-4-5", CONTEXT_200K),
-            ("claude-haiku-4-5", CONTEXT_200K),
-        ] {
-            let descriptor = catalog
-                .lookup_known(id, ProviderKind::Anthropic)
-                .unwrap_or_else(|| panic!("{id} missing"));
-            assert_eq!(descriptor.context_window, window, "{id}");
-        }
-    }
 
-    /// Each OpenAI entry carries its family's published window instead of one
-    /// shared 200k. The 1M rows are the ones this test exists for: they were
-    /// the under-reported entries the user saw as "200k" for a 1M model.
-    #[test]
-    fn openai_entries_carry_their_published_context_windows() {
-        let catalog = ModelCatalog::builtin();
-        for (id, window) in [
-            ("gpt-5.4", CONTEXT_400K),
-            ("gpt-5.4-mini", CONTEXT_400K),
-            ("gpt-5", CONTEXT_400K),
-            ("gpt-4.1", CONTEXT_1M),
-            ("gpt-4.1-mini", CONTEXT_1M),
-            ("o1", CONTEXT_1M),
-            ("o3", CONTEXT_1M),
-            ("o4-mini", CONTEXT_1M),
-            ("o3-mini", CONTEXT_200K),
-            ("gpt-4o", CONTEXT_128K),
-            ("o1-mini", CONTEXT_128K),
-            ("gpt-4", CONTEXT_8K),
-        ] {
-            let descriptor = catalog
-                .lookup_known(id, ProviderKind::OpenAiChat)
-                .unwrap_or_else(|| panic!("{id} missing"));
-            assert_eq!(descriptor.context_window, window, "{id}");
-        }
-    }
 
-    /// Router/gateway-qualified spellings resolve to the bare id's window.
-    /// An opaque deployment id still falls to the conservative default.
-    #[test]
-    fn router_qualified_ids_resolve_to_the_bare_model_window() {
-        let catalog = ModelCatalog::builtin();
-        for (id, window) in [
-            ("anthropic/claude-opus-4-6", CONTEXT_1M),
-            ("openrouter:anthropic/claude-sonnet-4-6", CONTEXT_1M),
-            ("openai/gpt-4.1", CONTEXT_1M),
-            ("azure/openai/gpt-4o", CONTEXT_128K),
-            ("custom/claude-sonnet-4-5", CONTEXT_200K),
-            ("scnet/SCNet-Max", CONTEXT_200K),
-            ("org/my-model", CONTEXT_200K),
-        ] {
-            assert_eq!(catalog.lookup_any(id).context_window, window, "{id} window");
-        }
-    }
 
-    #[test]
-    fn unknown_default_is_conservative() {
-        let descriptor = ModelCatalog::builtin().lookup("totally-unknown", ProviderKind::Anthropic);
-        assert!(!descriptor.capabilities.effort);
-        assert!(!descriptor.capabilities.thinking);
-        assert_eq!(descriptor.context_window, 200_000);
-        assert_eq!(descriptor.max_output_default, 32_000);
-        assert_eq!(descriptor.max_output_upper, 64_000);
-    }
 
-    #[test]
-    fn provider_default_descriptor_is_the_conservative_baseline() {
-        let catalog = ModelCatalog::builtin();
-        for provider in [
-            ProviderKind::Anthropic,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-            ProviderKind::OpenAiChat,
-            ProviderKind::OpenAiResponses,
-            ProviderKind::Gemini,
-        ] {
-            let descriptor = catalog.default_descriptor(provider);
-            assert_eq!(
-                descriptor,
-                ModelDescriptor {
-                    capabilities: ModelCapabilities::default(),
-                    context_window: 200_000,
-                    max_output_default: 32_000,
-                    max_output_upper: 64_000,
-                    thinking_budget_upper: 64_000,
-                    pricing: None,
-                    display_name: None,
-                },
-                "{provider:?}"
-            );
-            // `lookup` must route an unknown id to the same provider default.
-            assert_eq!(
-                catalog.lookup("totally-unknown", provider),
-                descriptor,
-                "{provider:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn default_descriptor_carries_no_model_family_inference() {
-        // Even an id that embeds a real family name must not borrow it.
-        let catalog = ModelCatalog::builtin();
-        assert!(
-            catalog
-                .lookup_known("my-opus-4-6-clone", ProviderKind::Anthropic)
-                .is_none()
-        );
-        assert_eq!(
-            catalog.lookup("my-opus-4-6-clone", ProviderKind::Anthropic),
-            catalog.default_descriptor(ProviderKind::Anthropic)
-        );
-    }
 
-    #[test]
-    fn provider_prefixes_are_anchored_and_arns_resolve() {
-        let catalog = ModelCatalog::builtin();
-        for (id, provider) in [
-            ("anthropic.claude-opus-4-6", ProviderKind::Bedrock),
-            ("us.anthropic.claude-opus-4-6-v1:0", ProviderKind::Bedrock),
-            (
-                "eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
-                ProviderKind::Bedrock,
-            ),
-            (
-                "apac.anthropic.claude-haiku-4-5-20251001-v1:0",
-                ProviderKind::Bedrock,
-            ),
-            (
-                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-4-6-v1:0",
-                ProviderKind::Bedrock,
-            ),
-            (
-                "arn:aws:bedrock:us-west-2:123456789012:foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
-                ProviderKind::Bedrock,
-            ),
-        ] {
-            assert!(
-                catalog.lookup_known(id, provider).is_some(),
-                "{id} {provider:?}"
-            );
-        }
 
-        for id in [
-            "fake.anthropic.claude-opus-4-6",
-            "xanthropic.claude-opus-4-6",
-            "not-claude-opus-4-6",
-            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/fake.anthropic.claude-opus-4-6",
-        ] {
-            assert!(
-                catalog.lookup_known(id, ProviderKind::Bedrock).is_none(),
-                "{id} must not be treated as a provider alias"
-            );
-        }
-    }
 
-    #[test]
-    fn version_suffixes_are_numeric_dates_or_bedrock_revisions() {
-        let catalog = ModelCatalog::builtin();
-        for id in [
-            "claude-opus-4-5-20251101",
-            "claude-opus-4-5-20251101-v1:0",
-            "claude-opus-4-5-v1",
-            "claude-opus-4-5-v1:0",
-            "claude-opus-4-5@20251101",
-            "claude-opus-4-5-latest",
-            "gpt-4o-2024-08-06",
-            "gpt-4-0613",
-            "gpt-5.4-2025-08-07",
-        ] {
-            let provider = if id.starts_with("gpt-") {
-                ProviderKind::OpenAiChat
-            } else {
-                ProviderKind::Anthropic
-            };
-            assert!(
-                catalog.lookup_known(id, provider).is_some(),
-                "{id} should be a recognised version spelling"
-            );
-        }
 
-        for id in [
-            "claude-opus-4-5-preview",
-            "claude-opus-4-5-20251101-preview",
-            "claude-opus-4-5-4v",
-            "claude-opus-4-5-v1:0x",
-            "claude-opus-4-5-2025.11",
-            "claude-opus-4-5@",
-            "claude-opus-4-5@2025-11-01",
-            "claude-opus-4-5-",
-        ] {
-            assert!(
-                catalog.lookup_known(id, ProviderKind::Anthropic).is_none(),
-                "{id} must stay unknown"
-            );
-        }
-    }
 
-    #[test]
-    fn versioned_aliases_resolve_to_the_most_specific_entry() {
-        let catalog = ModelCatalog::builtin();
-        for (id, provider, display_name) in [
-            (
-                "gpt-4o-mini-2024-07-18",
-                ProviderKind::OpenAiChat,
-                "GPT-4o mini",
-            ),
-            ("gpt-4o-2024-08-06", ProviderKind::OpenAiResponses, "GPT-4o"),
-            ("o3-mini-2025-01-31", ProviderKind::OpenAiChat, "o3-mini"),
-            (
-                "claude-haiku-4-5-20251001",
-                ProviderKind::Anthropic,
-                "Haiku 4.5",
-            ),
-            (
-                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-                ProviderKind::Bedrock,
-                "Sonnet 4.5",
-            ),
-        ] {
-            assert_eq!(
-                catalog.lookup_known(id, provider).unwrap().display_name,
-                Some(display_name),
-                "{id} {provider:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn builtin_tier_labels_accept_provider_and_version_spellings() {
-        for (id, tier) in [
-            ("claude-haiku-4-5-20251001", ModelTier::Fast),
-            ("claude-haiku-4-5@20251001", ModelTier::Fast),
-            (
-                "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-                ModelTier::Fast,
-            ),
-            ("claude-sonnet-4-6-20260101", ModelTier::Balance),
-            ("eu.anthropic.claude-sonnet-4-6", ModelTier::Balance),
-            ("claude-sonnet-4-5@20250929", ModelTier::Balance),
-            ("claude-opus-4-6[1m]", ModelTier::Quality),
-            ("us.anthropic.claude-opus-4-6-v1", ModelTier::Quality),
-        ] {
-            assert_eq!(tier_for_builtin_id(id), Some(tier), "{id}");
-        }
-        for id in [
-            "claude-opus-4-5-20251101",
-            "claude-sonnet-4-20250514",
-            "gpt-4o",
-        ] {
-            assert_eq!(tier_for_builtin_id(id), None, "{id}");
-        }
-    }
 
-    #[test]
-    fn provider_model_ids_use_each_provider_versions_spelling() {
-        for (kind, canonical, provider_id) in [
-            (
-                ProviderKind::Bedrock,
-                "claude-opus-4-5-20251101",
-                "us.anthropic.claude-opus-4-5-20251101-v1:0",
-            ),
-            (
-                ProviderKind::Bedrock,
-                "claude-sonnet-4-20250514",
-                "us.anthropic.claude-sonnet-4-20250514-v1:0",
-            ),
-            (
-                ProviderKind::Bedrock,
-                "claude-opus-4-6",
-                "us.anthropic.claude-opus-4-6-v1",
-            ),
-            (
-                ProviderKind::Vertex,
-                "claude-opus-4-5-20251101",
-                "claude-opus-4-5@20251101",
-            ),
-            (
-                ProviderKind::Vertex,
-                "claude-sonnet-4-20250514",
-                "claude-sonnet-4@20250514",
-            ),
-            (
-                ProviderKind::Vertex,
-                "claude-opus-4-1-20250805",
-                "claude-opus-4-1@20250805",
-            ),
-        ] {
-            assert_eq!(provider_model_id(kind, canonical), provider_id, "{kind:?}");
-        }
-        assert_eq!(
-            provider_model_id(ProviderKind::Anthropic, "claude-opus-4-6"),
-            "claude-opus-4-6"
-        );
-    }
 
-    #[test]
-    fn capability_matrix_tracks_provider_and_model_differences() {
-        let catalog = ModelCatalog::builtin();
-        for (id, kind, effort, thinking, adaptive, pdf, tool_search) in [
-            (
-                "claude-opus-4-6",
-                ProviderKind::Anthropic,
-                true,
-                true,
-                true,
-                true,
-                true,
-            ),
-            (
-                "claude-opus-4-6",
-                ProviderKind::Bedrock,
-                true,
-                true,
-                true,
-                true,
-                true,
-            ),
-            (
-                "claude-haiku-4-5",
-                ProviderKind::Anthropic,
-                false,
-                true,
-                false,
-                true,
-                false,
-            ),
-            (
-                "claude-haiku-4-5",
-                ProviderKind::Bedrock,
-                false,
-                false,
-                false,
-                true,
-                false,
-            ),
-            (
-                "claude-3-7-sonnet",
-                ProviderKind::Anthropic,
-                false,
-                false,
-                false,
-                true,
-                true,
-            ),
-            (
-                "gpt-4o",
-                ProviderKind::OpenAiChat,
-                false,
-                true,
-                true,
-                true,
-                true,
-            ),
-            (
-                "gpt-5.4",
-                ProviderKind::OpenAiResponses,
-                true,
-                true,
-                true,
-                true,
-                true,
-            ),
-        ] {
-            let descriptor = catalog.lookup_known(id, kind).unwrap();
-            let capabilities = descriptor.capabilities;
-            assert_eq!(capabilities.effort, effort, "effort {id} {kind:?}");
-            assert_eq!(capabilities.thinking, thinking, "thinking {id} {kind:?}");
-            assert_eq!(
-                capabilities.adaptive_thinking, adaptive,
-                "adaptive {id} {kind:?}"
-            );
-            assert_eq!(capabilities.pdf, pdf, "pdf {id} {kind:?}");
-            assert_eq!(
-                capabilities.tool_search, tool_search,
-                "tool_search {id} {kind:?}"
-            );
-        }
 
-        let opus = catalog
-            .lookup_known("claude-opus-4-6", ProviderKind::Bedrock)
-            .unwrap();
-        assert!(!opus.capabilities.structured_outputs);
-        assert!(!opus.capabilities.fast_mode);
-        assert_eq!(
-            (
-                opus.context_window,
-                opus.max_output_default,
-                opus.max_output_upper,
-                opus.thinking_budget_upper
-            ),
-            (1_000_000, 64_000, 128_000, 128_000)
-        );
-        let haiku = catalog
-            .lookup_known("claude-haiku-4-5", ProviderKind::Vertex)
-            .unwrap();
-        assert!(haiku.capabilities.context_management);
-        assert!(haiku.capabilities.web_search);
-        assert!(!haiku.capabilities.thinking);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

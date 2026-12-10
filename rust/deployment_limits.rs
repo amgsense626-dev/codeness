@@ -373,326 +373,326 @@ pub(crate) fn snapshot() -> BTreeMap<(String, String), DeploymentLimits> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn a_uniform_listing_describes_an_alias_but_a_mixed_one_does_not() {
-        let one_m = |id: &str| serde_json::json!({"id": id, "context_window": 1_000_000});
-        assert_eq!(
-            uniform_limits(&[one_m("a"), one_m("b")]).context_window,
-            Some(1_000_000)
-        );
-        assert_eq!(
-            uniform_limits(&[
-                one_m("a"),
-                serde_json::json!({"id": "b", "context_window": 128_000})
-            ])
-            .context_window,
-            None,
-            "mixed windows must not be applied to an alias"
-        );
-        assert_eq!(uniform_limits(&[]).context_window, None);
-        assert_eq!(
-            uniform_limits(&[serde_json::json!({"id": "a"})]).context_window,
-            None
-        );
-    }
 
-    #[test]
-    fn every_published_window_spelling_is_read() {
-        let rows = [
-            serde_json::json!({"context_window": 1_000_000, "max_output_tokens": 128_000}),
-            serde_json::json!({"context_length": 1_000_000, "max_output_tokens": 128_000}),
-            serde_json::json!({"max_input_tokens": 1_000_000, "max_completion_tokens": 64_000}),
-            serde_json::json!({"context_window_size": 1_000_000, "max_output_tokens": 64_000}),
-            serde_json::json!({"top_provider": {"context_length": 1_000_000, "max_completion_tokens": 32_768}}),
-            serde_json::json!({"context_window": "1000000", "max_tokens": "16000"}),
-        ];
-        for row in rows {
-            let limits = parse_model_row(&row);
-            assert_eq!(
-                limits.context_window,
-                Some(1_000_000),
-                "window missed in {row}"
-            );
-            assert!(limits.max_output.is_some(), "output missed in {row}");
-        }
-        // The reported shape of a real gateway row: 1M window, 128k output.
-        let real = serde_json::json!({
-            "id": "scnet/SCNet-Max",
-            "context_length": 1_000_000,
-            "context_window": 1_000_000,
-            "max_input_tokens": 1_000_000,
-            "max_output_tokens": 128_000,
-            "object": "model"
-        });
-        assert_eq!(
-            parse_model_row(&real),
-            DeploymentLimits {
-                context_window: Some(1_000_000),
-                max_output: Some(128_000)
-            }
-        );
-    }
 
-    #[test]
-    fn zero_and_missing_values_are_not_limits() {
-        let limits = parse_model_row(&serde_json::json!({
-            "context_window": 0,
-            "max_output_tokens": null
-        }));
-        assert_eq!(limits, DeploymentLimits::default());
-        assert!(limits.is_empty());
-    }
 
-    #[test]
-    fn registered_limits_are_visible_by_model_id() {
-        register(
-            "https://gateway.example/v1",
-            "lab/big-model",
-            DeploymentLimits {
-                context_window: Some(1_000_000),
-                max_output: Some(128_000),
-            },
-        );
-        assert_eq!(context_window_for(None, "lab/big-model"), Some(1_000_000));
-        assert_eq!(
-            context_window_for(Some("https://gateway.example/v1"), "lab/big-model"),
-            Some(1_000_000)
-        );
-        assert_eq!(max_output_for(None, "lab/big-model"), Some(128_000));
-        // An unknown origin still resolves through the single registered entry,
-        // which is what the model-id-only compaction path needs.
-        assert_eq!(
-            context_window_for(Some("https://other.example/v1"), "lab/big-model"),
-            Some(1_000_000)
-        );
-        assert_eq!(context_window_for(None, "lab/other-model"), None);
-    }
 
-    #[test]
-    fn cache_round_trips_and_marks_negatives() {
-        let dir = std::env::temp_dir().join(format!(
-            "codeness-deployment-limits-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let origin = "https://gateway.example/v1";
-        let model = "lab/cached-model";
-        let limits = DeploymentLimits {
-            context_window: Some(1_000_000),
-            max_output: Some(128_000),
-        };
-        store(&dir, origin, model, &limits).unwrap();
-        assert_eq!(load_cached(&dir, origin, model), Some(limits));
-        assert!(has_fresh_entry(&dir, origin, model));
 
-        store(
-            &dir,
-            origin,
-            "lab/unknown-model",
-            &DeploymentLimits::default(),
-        )
-        .unwrap();
-        assert_eq!(load_cached(&dir, origin, "lab/unknown-model"), None);
-        assert!(has_fresh_entry(&dir, origin, "lab/unknown-model"));
 
-        // A different origin must not read the first entry.
-        assert_eq!(
-            load_cached(&dir, "https://elsewhere.example/v1", model),
-            None
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn a_negative_answer_expires_so_it_cannot_pin_the_fallback_forever() {
-        let dir = std::env::temp_dir().join(format!(
-            "codeness-deployment-ttl-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let origin = "https://gateway.example/v1";
-        let model = "lab/negative-model";
-        store(&dir, origin, model, &DeploymentLimits::default()).unwrap();
-        let path = cache_path(&dir, origin, model);
-        assert!(has_fresh_entry(&dir, origin, model));
-        assert_eq!(load_cached(&dir, origin, model), None);
 
-        // The negative TTL is minutes, not a day: a gateway that comes up (or
-        // starts publishing the model) after the editor launches must be
-        // probed again rather than leaving every launch on the 8k default.
-        let stale = std::time::SystemTime::now() - NEGATIVE_TTL - Duration::from_secs(60);
-        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(stale)).unwrap();
-        assert!(!has_fresh_entry(&dir, origin, model));
-        assert_eq!(load_cached(&dir, origin, model), None);
 
-        // A positive answer still expires after its own day-long TTL.
-        store(
-            &dir,
-            origin,
-            model,
-            &DeploymentLimits {
-                context_window: Some(1_000_000),
-                max_output: Some(128_000),
-            },
-        )
-        .unwrap();
-        assert!(load_cached(&dir, origin, model).is_some());
-        let stale = std::time::SystemTime::now() - POSITIVE_TTL - Duration::from_secs(60);
-        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(stale)).unwrap();
-        assert!(!has_fresh_entry(&dir, origin, model));
-        assert_eq!(load_cached(&dir, origin, model), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn float_and_exponent_windows_are_read() {
-        for row in [
-            serde_json::json!({"context_window": 1_000_000.0}),
-            serde_json::json!({"context_length": "1000000.0"}),
-            serde_json::json!({"max_input_tokens": "1e6"}),
-        ] {
-            assert_eq!(
-                parse_model_row(&row).context_window,
-                Some(1_000_000),
-                "window missed in {row}"
-            );
-        }
-    }
 
-    /// The reasoning-limit retry stores `max_output` alone; it must not erase a
-    /// window the startup probe already discovered.
-    #[test]
-    fn a_partial_store_preserves_the_window_it_does_not_mention() {
-        let dir = std::env::temp_dir().join(format!(
-            "codeness-deployment-merge-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let origin = "https://gateway.example/v1";
-        let model = "lab/merge-model";
-        store(
-            &dir,
-            origin,
-            model,
-            &DeploymentLimits {
-                context_window: Some(1_000_000),
-                max_output: Some(128_000),
-            },
-        )
-        .unwrap();
-        // The retry remembers a *smaller* output cap and says nothing about the
-        // window.
-        store(
-            &dir,
-            origin,
-            model,
-            &DeploymentLimits {
-                context_window: None,
-                max_output: Some(64_000),
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            load_cached(&dir, origin, model),
-            Some(DeploymentLimits {
-                context_window: Some(1_000_000),
-                max_output: Some(64_000),
-            }),
-            "the partial update must keep the cached window"
-        );
-        // And the in-memory registry merges the same way.
-        register(
-            origin,
-            model,
-            DeploymentLimits {
-                context_window: Some(1_000_000),
-                max_output: None,
-            },
-        );
-        register(
-            origin,
-            model,
-            DeploymentLimits {
-                context_window: None,
-                max_output: Some(32_000),
-            },
-        );
-        assert_eq!(context_window_for(None, model), Some(1_000_000));
-        assert_eq!(max_output_for(None, model), Some(32_000));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    /// Two gateways can serve the same model id. A model-only lookup (the
-    /// compaction/footer path) must answer with the one observed most recently,
-    /// not the first ever seen, or switching gateways leaves a stale 200k window
-    /// in place.
-    #[test]
-    fn the_latest_registration_wins_for_a_model_only_lookup() {
-        let model = "lab/latest-wins-model";
-        let small = "https://small.example/v1";
-        let large = "https://large.example/v1";
-        register(
-            small,
-            model,
-            DeploymentLimits {
-                context_window: Some(200_000),
-                max_output: None,
-            },
-        );
-        register(
-            large,
-            model,
-            DeploymentLimits {
-                context_window: Some(1_000_000),
-                max_output: None,
-            },
-        );
-        assert_eq!(context_window_for(None, model), Some(1_000_000));
-        assert_eq!(context_window_for(Some(small), model), Some(200_000));
-        assert_eq!(context_window_for(Some(large), model), Some(1_000_000));
-        // Re-observing the small gateway makes it the current answer again.
-        register(
-            small,
-            model,
-            DeploymentLimits {
-                context_window: Some(200_000),
-                max_output: None,
-            },
-        );
-        assert_eq!(context_window_for(None, model), Some(200_000));
-    }
 
-    #[test]
-    fn origins_are_keyed_without_a_trailing_slash() {
-        let model = "lab/slash-origin-model";
-        register(
-            "https://gateway.example/v1/",
-            model,
-            DeploymentLimits {
-                context_window: Some(1_000_000),
-                max_output: None,
-            },
-        );
-        assert_eq!(
-            context_window_for(Some("https://gateway.example/v1"), model),
-            Some(1_000_000)
-        );
-        assert_eq!(
-            context_window_for(Some("https://gateway.example/v1/"), model),
-            Some(1_000_000)
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

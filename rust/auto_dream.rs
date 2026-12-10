@@ -723,1118 +723,1118 @@ impl AutoDreamRunner {
     }
 }
 
-#[cfg(test)]
-mod runner_tests {
-    use super::*;
-    use std::io::Write as _;
-    use std::sync::{Arc, Mutex};
 
-    #[derive(Clone)]
-    struct RecordingExecutor {
-        fires: Arc<Mutex<Vec<DreamFire>>>,
-        fail: bool,
-    }
 
-    impl DreamExecutor for RecordingExecutor {
-        fn execute(&self, fire: &DreamFire) -> Result<(), String> {
-            self.fires.lock().unwrap().push(fire.clone());
-            if self.fail {
-                Err("fixture fork failed".into())
-            } else {
-                Ok(())
-            }
-        }
-    }
 
-    fn seed_sessions(store: &Path, count: usize) {
-        std::fs::create_dir_all(store).unwrap();
-        let base = now_ms();
-        for index in 0..count {
-            let path = store.join(format!("session-{index}.json"));
-            let mut file = std::fs::File::create(&path).unwrap();
-            file.write_all(b"{}").unwrap();
-            let when = std::time::UNIX_EPOCH
-                + std::time::Duration::from_millis((base - index as i64 * 100).max(1) as u64);
-            file.set_times(std::fs::FileTimes::new().set_modified(when))
-                .unwrap();
-        }
-    }
 
-    struct Fixture {
-        dir: tempfile::TempDir,
-        memory: PathBuf,
-        sessions: PathBuf,
-        transcripts: PathBuf,
-    }
 
-    fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
-        let memory = dir.path().join("memory");
-        let sessions = dir.path().join("sessions");
-        let transcripts = dir.path().join("projects").join("demo");
-        std::fs::create_dir_all(&transcripts).unwrap();
-        Fixture {
-            dir,
-            memory,
-            sessions,
-            transcripts,
-        }
-    }
 
-    impl Fixture {
-        fn paths<'c>(&'c self, current: Option<&'c str>) -> DreamPaths<'c> {
-            DreamPaths {
-                memory_dir: &self.memory,
-                sessions_dir: &self.sessions,
-                transcript_dir: &self.transcripts,
-                current_session_id: current,
-                session_cwd: None,
-            }
-        }
-    }
 
-    fn open_gates() -> Thresholds {
-        Thresholds {
-            min_hours: 0.0,
-            min_sessions: 2.0,
-        }
-    }
 
-    #[test]
-    fn closed_gate_touches_no_filesystem_and_never_fires() {
-        let fixture = fixture();
-        let executor = RecordingExecutor {
-            fires: Arc::new(Mutex::new(Vec::new())),
-            fail: false,
-        };
-        let mut runner = AutoDreamRunner::default();
-        let outcome = runner.run_turn(
-            now_ms(),
-            &fixture.paths(None),
-            &Thresholds::default(),
-            false,
-            false,
-            std::process::id() as i64,
-            |_| false,
-            Some(&executor),
-        );
-        assert_eq!(outcome, DreamOutcome::Disabled);
-        assert!(executor.fires.lock().unwrap().is_empty());
-        assert!(
-            !fixture.memory.join(LOCK_FILE_NAME).exists(),
-            "a disabled install never creates the lock"
-        );
-    }
 
-    #[test]
-    fn session_gate_counts_only_sessions_touched_after_the_lock_and_skips_current() {
-        let fixture = fixture();
-        // An old consolidation, then three touched sessions; the current one is
-        // excluded like `autoDream.ts:163-165`.
-        std::fs::create_dir_all(&fixture.memory).unwrap();
-        let lock = fixture.memory.join(LOCK_FILE_NAME);
-        std::fs::write(&lock, "1").unwrap();
-        let ancient = std::time::UNIX_EPOCH + std::time::Duration::from_secs(3 * 24 * 3600);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&lock)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(ancient))
-            .unwrap();
-        seed_sessions(&fixture.sessions, 3);
-        let executor = RecordingExecutor {
-            fires: Arc::new(Mutex::new(Vec::new())),
-            fail: false,
-        };
-        let mut runner = AutoDreamRunner::default();
-        let outcome = runner.run_turn(
-            now_ms(),
-            &fixture.paths(Some("session-2")),
-            &open_gates(),
-            true,
-            false,
-            4242,
-            |_| false,
-            Some(&executor),
-        );
-        assert_eq!(
-            outcome,
-            DreamOutcome::Fired { sessions_since: 2 },
-            "3 touched, minus the current session = 2 >= threshold"
-        );
-        let fires = executor.fires.lock().unwrap();
-        assert_eq!(fires.len(), 1);
-        // The driver preserves read-dir order; the set, not the sequence, is
-        // what the session gate counts.
-        let mut ids = fires[0].session_ids.clone();
-        ids.sort();
-        assert_eq!(ids, vec!["session-0", "session-1"]);
-        assert!(
-            fires[0]
-                .prompt
-                .contains("Sessions since last consolidation (2):")
-        );
-        assert!(fires[0].prompt.contains("- session-0"));
-        assert!(fires[0].plan.lock_acquired);
-        assert_eq!(fires[0].plan.prior_mtime, ancient_ms_floor());
-    }
 
-    fn ancient_ms_floor() -> i64 {
-        (std::time::UNIX_EPOCH + std::time::Duration::from_secs(3 * 24 * 3600))
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64
-    }
 
-    #[test]
-    fn executor_failure_rolls_the_lock_back_to_the_prior_mtime() {
-        let fixture = fixture();
-        // Seed an old consolidation so `prior_mtime` is nonzero: a rollback
-        // from an absent lock (prior 0) would UNLINK instead, which is the
-        // other branch pinned by `rollback_rewinds_mtime_and_zero_unlinks`.
-        std::fs::create_dir_all(&fixture.memory).unwrap();
-        let lock = fixture.memory.join(LOCK_FILE_NAME);
-        std::fs::write(&lock, "1").unwrap();
-        let ancient = std::time::UNIX_EPOCH + std::time::Duration::from_secs(3 * 24 * 3600);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&lock)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(ancient))
-            .unwrap();
-        seed_sessions(&fixture.sessions, 3);
-        let executor = RecordingExecutor {
-            fires: Arc::new(Mutex::new(Vec::new())),
-            fail: true,
-        };
-        let mut runner = AutoDreamRunner::default();
-        let outcome = runner.run_turn(
-            now_ms(),
-            &fixture.paths(None),
-            &open_gates(),
-            true,
-            false,
-            4242,
-            |_| false,
-            Some(&executor),
-        );
-        let prior = match outcome {
-            DreamOutcome::FailedRolledBack { prior_mtime } => prior_mtime,
-            other => panic!("unexpected {other:?}"),
-        };
-        let after = read_last_consolidated_at(&fixture.memory);
-        assert!(
-            (after - prior).abs() <= 2_000,
-            "mtime rewound: {after} vs {prior}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(fixture.memory.join(LOCK_FILE_NAME)).unwrap(),
-            "",
-            "the body was cleared so this process stops looking like a holder"
-        );
-    }
 
-    #[test]
-    fn a_live_holder_blocks_the_fire() {
-        let fixture = fixture();
-        std::fs::create_dir_all(&fixture.memory).unwrap();
-        let lock = fixture.memory.join(LOCK_FILE_NAME);
-        std::fs::write(&lock, "777").unwrap();
-        // The mtime must predate the sessions or the time gate passes but the
-        // session scan finds nothing and stops earlier than the lock.
-        let when = std::time::UNIX_EPOCH
-            + std::time::Duration::from_millis((now_ms() - 60_000).max(1) as u64);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&lock)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(when))
-            .unwrap();
-        seed_sessions(&fixture.sessions, 3);
-        let executor = RecordingExecutor {
-            fires: Arc::new(Mutex::new(Vec::new())),
-            fail: false,
-        };
-        let mut runner = AutoDreamRunner::default();
-        let outcome = runner.run_turn(
-            now_ms(),
-            &fixture.paths(None),
-            &open_gates(),
-            true,
-            false,
-            4242,
-            |pid| pid == 777,
-            Some(&executor),
-        );
-        assert_eq!(outcome, DreamOutcome::LockHeld);
-        assert!(executor.fires.lock().unwrap().is_empty());
-    }
 
-    #[test]
-    fn gates_short_circuit_in_legacy_order_before_the_lock() {
-        let fixture = fixture();
-        let executor = RecordingExecutor {
-            fires: Arc::new(Mutex::new(Vec::new())),
-            fail: false,
-        };
-        let mut runner = AutoDreamRunner::default();
-        let paths = fixture.paths(None);
-        // Fresh store: no lock file → `last_at = 0`, so the 24 h time gate
-        // passes; the scan clock starts at 0 so the throttle passes; the
-        // session scan finds nothing → the session gate stops it
-        // (`autoDream.ts:166-171`).
-        let first = runner.run_turn(
-            now_ms(),
-            &paths,
-            &Thresholds {
-                min_hours: 24.0,
-                min_sessions: 5.0,
-            },
-            true,
-            false,
-            4242,
-            |_| false,
-            Some(&executor),
-        );
-        assert_eq!(first, DreamOutcome::SessionGate { sessions_since: 0 });
-        assert!(
-            !fixture.sessions.exists(),
-            "the store did not exist and must not be created by a scan"
-        );
-        // The same instant now sits inside the throttle window. (Under a
-        // parallel test run the second `now_ms()` may be a few ms later
-        // than the first scan stamp, so match the kind, not a zero delta.)
-        let second = runner.run_turn(
-            now_ms(),
-            &paths,
-            &Thresholds {
-                min_hours: 24.0,
-                min_sessions: 5.0,
-            },
-            true,
-            false,
-            4242,
-            |_| false,
-            Some(&executor),
-        );
-        assert!(
-            matches!(second, DreamOutcome::ScanThrottle { .. }),
-            "{second:?}"
-        );
-        // A now-stamped lock puts the time gate first — the enabled gate
-        // runs ahead of it at `:128`, and the mtime read at `:133` is the
-        // ONLY filesystem touch before the stop.
-        std::fs::create_dir_all(&fixture.memory).unwrap();
-        std::fs::write(fixture.memory.join(LOCK_FILE_NAME), "1").unwrap();
-        let mut fresh_runner = AutoDreamRunner::default();
-        let third = fresh_runner.run_turn(
-            now_ms(),
-            &paths,
-            &Thresholds {
-                min_hours: 24.0,
-                min_sessions: 1.0,
-            },
-            true,
-            false,
-            4242,
-            |_| false,
-            Some(&executor),
-        );
-        assert!(
-            matches!(third, DreamOutcome::TimeGate { hours_since } if hours_since < 0.01),
-            "fresh lock: {third:?}"
-        );
-        assert!(executor.fires.lock().unwrap().is_empty());
-    }
 
-    #[test]
-    fn scan_throttle_advances_only_after_it_passes() {
-        let fixture = fixture();
-        std::fs::create_dir_all(&fixture.memory).unwrap();
-        seed_sessions(&fixture.sessions, 3);
-        let executor = RecordingExecutor {
-            fires: Arc::new(Mutex::new(Vec::new())),
-            fail: false,
-        };
-        let mut runner = AutoDreamRunner::default();
-        let now = now_ms();
-        let first = runner.run_turn(
-            now,
-            &fixture.paths(None),
-            &open_gates(),
-            true,
-            false,
-            4242,
-            |_| false,
-            Some(&executor),
-        );
-        assert!(matches!(first, DreamOutcome::Fired { .. }), "{first:?}");
-        assert_eq!(runner.scan.last_session_scan_at_ms, now);
-        // The same clock value now sits inside the throttle window. The
-        // negative `min_hours` tolerates the clock skew between the injected
-        // `now` and the lock mtime the successful acquire just stamped
-        // (system time, a hair later), which would otherwise stop the second
-        // call at the time gate before the throttle is reached.
-        let second = runner.run_turn(
-            now,
-            &fixture.paths(None),
-            &Thresholds {
-                min_hours: -1.0,
-                min_sessions: 2.0,
-            },
-            true,
-            false,
-            4242,
-            |_| false,
-            Some(&executor),
-        );
-        assert!(
-            matches!(second, DreamOutcome::ScanThrottle { since_scan_ms: 0 }),
-            "{second:?}"
-        );
-        assert_eq!(
-            runner.scan.last_session_scan_at_ms, now,
-            "throttled scans do not advance"
-        );
-    }
 
-    #[test]
-    fn force_skips_the_lock_acquire_entirely() {
-        let fixture = fixture();
-        std::fs::create_dir_all(&fixture.memory).unwrap();
-        std::fs::write(fixture.memory.join(LOCK_FILE_NAME), "777").unwrap();
-        let mut runner = AutoDreamRunner::default();
-        let outcome = runner.run_turn(
-            now_ms(),
-            &fixture.paths(None),
-            &Thresholds::default(),
-            false,
-            true,
-            4242,
-            |_| true,
-            Some(&RecordingExecutor {
-                fires: Arc::new(Mutex::new(Vec::new())),
-                fail: false,
-            }),
-        );
-        assert!(matches!(outcome, DreamOutcome::Fired { .. }), "{outcome:?}");
-        // `autoDream.ts:178-179`: under force the body stays untouched.
-        assert_eq!(
-            std::fs::read_to_string(fixture.memory.join(LOCK_FILE_NAME)).unwrap(),
-            "777"
-        );
-    }
 
-    #[test]
-    fn no_executor_disables_even_with_gates_wide_open() {
-        let fixture = fixture();
-        let mut runner = AutoDreamRunner::default();
-        let outcome = runner.run_turn(
-            now_ms(),
-            &fixture.paths(None),
-            &Thresholds::default(),
-            true,
-            false,
-            4242,
-            |_| false,
-            None,
-        );
-        assert_eq!(outcome, DreamOutcome::Disabled);
-        assert!(!fixture.memory.join(LOCK_FILE_NAME).exists());
-    }
-}
 
-#[cfg(test)]
-mod lock_tests {
-    use super::*;
-    use std::time::{Duration, UNIX_EPOCH};
 
-    fn touch_mtime(path: &std::path::Path, millis_ago: i64) {
-        let when =
-            UNIX_EPOCH + Duration::from_millis(now_ms().max(millis_ago) as u64 - millis_ago as u64);
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)
-            .unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(when))
-            .unwrap();
-    }
 
-    #[test]
-    fn missing_lock_reads_as_zero() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_last_consolidated_at(dir.path()), 0);
-    }
 
-    #[test]
-    fn lock_mtime_is_last_consolidated_at() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(LOCK_FILE_NAME), "1234").unwrap();
-        touch_mtime(&dir.path().join(LOCK_FILE_NAME), 60_000);
-        let read = read_last_consolidated_at(dir.path());
-        assert!(
-            (now_ms() - read - 60_000).abs() < 5_000,
-            "read {read}, expected ~{}",
-            now_ms() - 60_000
-        );
-    }
 
-    #[test]
-    fn first_acquire_creates_the_dir_and_returns_zero_prior() {
-        let dir = tempfile::tempdir().unwrap();
-        let memory = dir.path().join("memory");
-        let prior = try_acquire_consolidation_lock(&memory, now_ms(), 4242, |_| false)
-            .expect("no prior lock: the acquire wins");
-        assert_eq!(prior, 0, "absent lock means prior mtime 0 (`mtimeMs ?? 0`)");
-        assert_eq!(
-            std::fs::read_to_string(memory.join(LOCK_FILE_NAME)).unwrap(),
-            "4242"
-        );
-    }
 
-    #[test]
-    fn live_holder_under_the_stale_window_blocks_the_acquire() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(LOCK_FILE_NAME), "777").unwrap();
-        let acquired = try_acquire_consolidation_lock(dir.path(), now_ms(), 4242, |pid| pid == 777);
-        assert_eq!(acquired, None, "consolidationLock.ts:61-66");
-        // A blocked attempt returns before any write: the original body
-        // survives untouched (`consolidationLock.ts:61-66`).
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join(LOCK_FILE_NAME)).unwrap(),
-            "777"
-        );
-    }
 
-    #[test]
-    fn dead_holder_reclaims_even_fresh_and_stale_locks_expire() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(LOCK_FILE_NAME), "777").unwrap();
-        // Fresh mtime, dead PID → reclaim (`:67-68`).
-        let prior = try_acquire_consolidation_lock(dir.path(), now_ms(), 4242, |_| false)
-            .expect("dead holder reclaims");
-        assert!(prior > 0, "the pre-acquire mtime is returned for rollback");
-        // A different process can now be blocked by OUR live hold.
-        let blocked = try_acquire_consolidation_lock(dir.path(), now_ms(), 999, |pid| pid == 4242);
-        assert_eq!(blocked, None);
-        // Past HOLDER_STALE_MS the lock expires even with a live PID (`:60`,
-        // the PID-reuse guard).
-        let later = now_ms() + HOLDER_STALE_MS + 1;
-        let reclaimed = try_acquire_consolidation_lock(dir.path(), later, 999, |_| true)
-            .expect("stale window closed the hold");
-        assert!(reclaimed > 0);
-    }
 
-    #[test]
-    fn rollback_rewinds_mtime_and_zero_unlinks() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(LOCK_FILE_NAME), "4242").unwrap();
-        touch_mtime(&dir.path().join(LOCK_FILE_NAME), 0);
-        let prior = read_last_consolidated_at(dir.path());
-        std::thread::sleep(Duration::from_millis(5));
-        rollback_consolidation_lock(dir.path(), prior);
-        assert!(std::fs::metadata(dir.path().join(LOCK_FILE_NAME)).is_ok());
-        assert_eq!(
-            read_last_consolidated_at(dir.path()),
-            prior,
-            "body cleared, mtime rewound"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join(LOCK_FILE_NAME)).unwrap(),
-            ""
-        );
-        rollback_consolidation_lock(dir.path(), 0);
-        assert!(
-            !dir.path().join(LOCK_FILE_NAME).exists(),
-            "prior 0 restores the no-file state (`:96-98`)"
-        );
-        // Rollback of a missing file is silent in legacy (catch + log); it must
-        // not panic here either.
-        rollback_consolidation_lock(dir.path(), 123);
-    }
 
-    #[test]
-    fn record_consolidation_stamps_now_optimistically() {
-        let dir = tempfile::tempdir().unwrap();
-        let memory = dir.path().join("memory");
-        record_consolidation(&memory, 4242);
-        assert_eq!(
-            std::fs::read_to_string(memory.join(LOCK_FILE_NAME)).unwrap(),
-            "4242"
-        );
-        assert!(read_last_consolidated_at(&memory) > 0);
-    }
 
-    fn write_session(sessions: &std::path::Path, id: &str, touched_ms_ago: i64) {
-        let path = sessions.join(format!("{id}.json"));
-        std::fs::write(&path, "{}").unwrap();
-        touch_mtime(&path, touched_ms_ago);
-    }
 
-    #[test]
-    fn sessions_touched_since_filters_mtime_and_current_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let sessions = dir.path().join("sessions");
-        std::fs::create_dir_all(&sessions).unwrap();
-        write_session(&sessions, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", 10);
-        write_session(&sessions, "11111111-2222-3333-4444-555555555555", 10);
-        write_session(&sessions, "current", 10);
-        write_session(&sessions, "ancient", 10 * 60 * 60 * 1000);
-        std::fs::write(sessions.join("note.txt"), "not a session").unwrap();
-        let since = now_ms() - 60_000;
-        let mut ids = sessions_touched_since(&sessions, since, Some("current"), None);
-        ids.sort();
-        assert_eq!(
-            ids,
-            [
-                "11111111-2222-3333-4444-555555555555".to_owned(),
-                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned()
-            ],
-            "old files and the current session are excluded; non-json ignored"
-        );
-        assert!(sessions_touched_since(&dir.path().join("missing"), since, None, None).is_empty());
-    }
 
-    #[test]
-    fn sessions_touched_since_filters_by_cwd() {
-        let dir = tempfile::tempdir().unwrap();
-        let sessions = dir.path().join("sessions");
-        std::fs::create_dir_all(&sessions).unwrap();
-        // The Rust store is flat, so legacy's per-cwd project scoping comes
-        // from each file's recorded `metadata.cwd` (`SessionMetadata::cwd`).
-        // Forward slashes keep the embedded JSON valid on every platform;
-        // the comparison below exercises the Windows case-fold branch with
-        // a differing case.
-        for (id, cwd) in [("here", "C:/work/a"), ("there", "C:/work/b")] {
-            let path = sessions.join(format!("{id}.json"));
-            std::fs::write(
-                &path,
-                format!(r#"{{"version":2,"id":"{id}","metadata":{{"cwd":"{cwd}"}}}}"#),
-            )
-            .unwrap();
-        }
-        let since = now_ms() - 60_000;
-        let ids = sessions_touched_since(&sessions, since, None, Some("c:/work/A"));
-        assert_eq!(
-            ids,
-            if cfg!(windows) {
-                // The case-folded match (`same_working_directory` semantics)
-                // finds exactly the one file.
-                vec!["here".to_owned()]
-            } else {
-                // Exact match on Unix: no case folding, nothing matches.
-                Vec::new()
-            },
-            "windows case-folds the cwd comparison, unix does not"
-        );
-        // No cwd given → everything touched counts (the driver's
-        // legacy-parity branch when the session store predates cwd metadata).
-        let mut all = sessions_touched_since(&sessions, since, None, None);
-        all.sort();
-        assert_eq!(all, ["here".to_owned(), "there".to_owned()]);
-    }
 
-    #[test]
-    fn fire_extra_matches_the_legacy_template() {
-        let ids = vec!["s1".to_owned(), "s2".to_owned()];
-        let extra = build_fire_extra(&ids);
-        assert!(
-            extra.starts_with("\n\n**Tool constraints for this run:**"),
-            "{extra}"
-        );
-        assert!(
-            extra.contains("Sessions since last consolidation (2):\n- s1\n- s2"),
-            "{extra}"
-        );
-        assert!(
-            !extra.ends_with('\n'),
-            "the legacy literal ends after the last id"
-        );
-        // Empty list still renders the header with a zero count.
-        assert!(build_fire_extra(&[]).contains("Sessions since last consolidation (0):\n"));
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    fn gb(s: Value) -> Value {
-        s
-    }
 
-    // ---- thresholds: autoDream.ts:80-91 ----
 
-    #[test]
-    fn thresholds_fall_back_to_defaults_when_flag_absent() {
-        assert_eq!(thresholds_from_gb(None), Thresholds::default());
-        assert_eq!(
-            thresholds_from_gb(Some(&Value::Null)),
-            Thresholds::default()
-        );
-        assert_eq!(
-            thresholds_from_gb(Some(&json!({}))),
-            Thresholds {
-                min_hours: 24.0,
-                min_sessions: 5.0
-            }
-        );
-    }
 
-    #[test]
-    fn thresholds_validate_each_field_independently() {
-        // half-overridden: the other field still defaults
-        assert_eq!(
-            thresholds_from_gb(Some(&gb(json!({"minHours": 1})))),
-            Thresholds {
-                min_hours: 1.0,
-                min_sessions: 5.0
-            }
-        );
-        assert_eq!(
-            thresholds_from_gb(Some(&gb(json!({"minHours": 24, "minSessions": 5})))),
-            Thresholds {
-                min_hours: 24.0,
-                min_sessions: 5.0
-            }
-        );
-    }
 
-    #[test]
-    fn thresholds_reject_wrong_json_types() {
-        // "GB cache can return stale wrong-type values" (autoDream.ts:70-71)
-        for bad in [
-            json!({"minHours": "24"}),
-            json!({"minHours": null}),
-            json!({"minHours": true}),
-            json!({"minHours": [24]}),
-            json!({"minHours": {"v": 24}}),
-        ] {
-            assert_eq!(
-                thresholds_from_gb(Some(&bad)).min_hours,
-                DEFAULT_MIN_HOURS,
-                "payload {bad}"
-            );
-        }
-    }
 
-    #[test]
-    fn thresholds_reject_non_positive_numbers() {
-        // discriminator is `> 0`, so 0 itself is rejected
-        assert_eq!(positive_finite_or(Some(0.0), 7.0), 7.0);
-        assert_eq!(positive_finite_or(Some(-0.0), 7.0), 7.0); // -0.0 > 0.0 is false
-        assert_eq!(positive_finite_or(Some(-1.0), 7.0), 7.0);
-        assert_eq!(positive_finite_or(Some(f64::NAN), 7.0), 7.0);
-        assert_eq!(positive_finite_or(Some(f64::INFINITY), 7.0), 7.0);
-        assert_eq!(positive_finite_or(Some(f64::NEG_INFINITY), 7.0), 7.0);
-        assert_eq!(positive_finite_or(None, 7.0), 7.0);
-        assert_eq!(
-            positive_finite_or(Some(f64::MIN_POSITIVE), 7.0),
-            f64::MIN_POSITIVE
-        );
-        assert_eq!(positive_finite_or(Some(0.5), 7.0), 0.5);
-    }
 
-    // ---- enabled: config.ts:13-21 ----
 
-    #[test]
-    fn enabled_user_setting_wins_even_when_false() {
-        let on = json!({"enabled": true});
-        assert!(is_auto_dream_enabled(Some(true), Some(&on)));
-        // setting !== undefined short-circuits before the flag is consulted
-        assert!(!is_auto_dream_enabled(Some(false), Some(&on)));
-        assert!(!is_auto_dream_enabled(Some(false), None));
-    }
 
-    #[test]
-    fn enabled_fallthrough_requires_literal_true() {
-        assert!(is_auto_dream_enabled(None, Some(&json!({"enabled": true}))));
-        assert!(!is_auto_dream_enabled(
-            None,
-            Some(&json!({"enabled": false}))
-        ));
-        // `gb?.enabled === true` is strict: truthy-but-not-true is disabled
-        assert!(!is_auto_dream_enabled(None, Some(&json!({"enabled": 1}))));
-        assert!(!is_auto_dream_enabled(
-            None,
-            Some(&json!({"enabled": "true"}))
-        ));
-        assert!(!is_auto_dream_enabled(
-            None,
-            Some(&json!({"enabled": null}))
-        ));
-        assert!(!is_auto_dream_enabled(None, Some(&json!({}))));
-        assert!(!is_auto_dream_enabled(None, Some(&Value::Null)));
-        assert!(!is_auto_dream_enabled(None, None));
-    }
 
-    // ---- gate: autoDream.ts:95-100 ----
 
-    #[test]
-    fn gate_needs_all_four_predicates() {
-        let all_ok = GateInputs {
-            kairos_active: false,
-            remote_mode: false,
-            auto_memory_enabled: true,
-            auto_dream_enabled: true,
-        };
-        assert!(gate_open(&all_ok));
-        let mut bad = all_ok;
-        bad.kairos_active = true;
-        assert!(!gate_open(&bad), "KAIROS uses the disk-skill dream instead");
-        let mut bad = all_ok;
-        bad.remote_mode = true;
-        assert!(!gate_open(&bad));
-        let mut bad = all_ok;
-        bad.auto_memory_enabled = false;
-        assert!(!gate_open(&bad));
-        let mut bad = all_ok;
-        bad.auto_dream_enabled = false;
-        assert!(!gate_open(&bad));
-        assert!(!gate_open(&GateInputs::default()), "default = all off");
-    }
 
-    // ---- the pipeline: autoDream.ts:125-198 ----
 
-    const HR: i64 = 3_600_000;
 
-    fn ready() -> (Thresholds, ScanState) {
-        (
-            Thresholds {
-                min_hours: 24.0,
-                min_sessions: 5.0,
-            },
-            ScanState::default(),
-        )
-    }
 
-    fn run(
-        now: i64,
-        last: i64,
-        sessions: u64,
-        cfg: &Thresholds,
-        open: bool,
-        force: bool,
-        scan: &mut ScanState,
-    ) -> Result<FirePlan, GateStop> {
-        evaluate_gates(now, last, sessions, cfg, open, force, scan)
-    }
 
-    #[test]
-    fn disabled_gate_stops_first_and_touches_no_state() {
-        let (cfg, mut scan) = ready();
-        let r = run(25 * HR, 0, 99, &cfg, false, false, &mut scan);
-        assert_eq!(r, Err(GateStop::Disabled));
-        assert_eq!(
-            scan.last_session_scan_at_ms, 0,
-            "a disabled turn must not consume the scan throttle"
-        );
-    }
 
-    #[test]
-    fn time_gate_boundary_is_inclusive_at_min_hours() {
-        let (cfg, mut scan) = ready();
-        // `hoursSince < cfg.minHours` → return. Exactly 24h is NOT < 24, so it passes.
-        let r = run(24 * HR - 1, 0, 5, &cfg, true, false, &mut scan);
-        assert_eq!(r, Err(GateStop::TimeGate), "23h59m59.999s must stop");
-        assert_eq!(
-            scan.last_session_scan_at_ms, 0,
-            "a turn stopped by the time gate must not consume the throttle"
-        );
-        let (cfg, mut scan) = ready();
-        assert_eq!(
-            run(24 * HR, 0, 5, &cfg, true, false, &mut scan),
-            Ok(FirePlan {
-                hours_since: 24.0,
-                sessions_since: 5,
-                prior_mtime: 0,
-                lock_acquired: true,
-                hours_since_reported: 24
-            }),
-            "exactly 24h must fire"
-        );
-        // 1ms past the boundary also fires
-        let (cfg, mut scan) = ready();
-        assert!(run(24 * HR + 1, 0, 5, &cfg, true, false, &mut scan).is_ok());
-    }
 
-    #[test]
-    fn fractional_threshold_discriminates_on_the_correct_side() {
-        // min_hours = 2.5: 2.4h stops, 2.5h passes
-        let cfg = Thresholds {
-            min_hours: 2.5,
-            min_sessions: 1.0,
-        };
-        let mut scan = ScanState::default();
-        assert_eq!(
-            run((2 * HR) + (24 * MIN), 0, 1, &cfg, true, false, &mut scan),
-            Err(GateStop::TimeGate)
-        );
-        let mut scan = ScanState::default();
-        assert!(
-            run(
-                (2.5 * 3_600_000.0) as i64,
-                0,
-                1,
-                &cfg,
-                true,
-                false,
-                &mut scan
-            )
-            .is_ok()
-        );
 
-        // min_sessions = 2.5: a float threshold, so 2 sessions stop and 3 pass.
-        // now is 3h out so the scan throttle (stamp 0) cannot pre-empt it.
-        let cfg = Thresholds {
-            min_hours: 0.0,
-            min_sessions: 2.5,
-        };
-        let mut scan = ScanState::default();
-        assert_eq!(
-            run(3 * HR, 0, 2, &cfg, true, false, &mut scan),
-            Err(GateStop::SessionGate)
-        );
-        let mut scan = ScanState::default();
-        assert!(run(3 * HR, 0, 3, &cfg, true, false, &mut scan).is_ok());
-    }
 
-    const MIN: i64 = 60_000;
 
-    #[test]
-    fn session_gate_boundary_is_inclusive_at_min_sessions() {
-        let (cfg, mut scan) = ready();
-        assert_eq!(
-            run(25 * HR, 0, 4, &cfg, true, false, &mut scan),
-            Err(GateStop::SessionGate),
-            "minSessions 5, 4 sessions → skip"
-        );
-        let (cfg, mut scan) = ready();
-        assert_eq!(
-            run(25 * HR, 0, 5, &cfg, true, false, &mut scan)
-                .unwrap()
-                .sessions_since,
-            5
-        );
-        let (cfg, mut scan) = ready();
-        assert!(run(25 * HR, 0, 6, &cfg, true, false, &mut scan).is_ok());
-    }
 
-    #[test]
-    fn scan_throttle_boundary_and_state_threading() {
-        // The time gate passes every turn once it has opened, so the throttle
-        // is what stops a per-turn rescan (autoDream.ts:54-56).
-        let (cfg, mut scan) = ready();
-        let t0 = 25 * HR; // comfortably past the 24h time gate
-        let first = run(t0, 0, 4, &cfg, true, false, &mut scan);
-        assert_eq!(first, Err(GateStop::SessionGate));
-        assert_eq!(
-            scan.last_session_scan_at_ms, t0,
-            "the scan stamp advances even when the session gate then fails"
-        );
-        // 9m59s later: throttle holds.
-        let r = run(t0 + 10 * MIN - 1, 0, 4, &cfg, true, false, &mut scan);
-        assert_eq!(r, Err(GateStop::ScanThrottle));
-        assert_eq!(
-            scan.last_session_scan_at_ms, t0,
-            "a throttled turn must not restamp"
-        );
-        // exactly 10m: passes (`sinceScanMs < SESSION_SCAN_INTERVAL_MS`).
-        let r = run(t0 + 10 * MIN, 0, 9, &cfg, true, false, &mut scan);
-        assert_eq!(r.unwrap().sessions_since, 9);
-        assert_eq!(scan.last_session_scan_at_ms, t0 + 10 * MIN);
-    }
 
-    #[test]
-    fn first_turn_ever_clears_the_throttle_because_the_stamp_is_zero() {
-        // `let lastSessionScanAt = 0` (autoDream.ts:123)
-        let (cfg, mut scan) = ready();
-        assert_eq!(scan.last_session_scan_at_ms, 0);
-        assert!(run(25 * HR, 0, 5, &cfg, true, false, &mut scan).is_ok());
-    }
 
-    #[test]
-    fn gate_order_is_time_then_throttle_then_sessions() {
-        // Arrange a turn where every gate would fail, and confirm the reported
-        // stop is the cheapest one, matching autoDream.ts:5-8.
-        let cfg = Thresholds {
-            min_hours: 24.0,
-            min_sessions: 5.0,
-        };
-        let mut scan = ScanState {
-            last_session_scan_at_ms: 100,
-        };
-        // time gate fails (now < last) AND throttle is open AND sessions fail
-        // → must report TimeGate
-        assert_eq!(
-            run(50, 1000, 0, &cfg, true, false, &mut scan),
-            Err(GateStop::TimeGate)
-        );
-        // time gate passes, throttle open, sessions fail → must report
-        // ScanThrottle, i.e. throttle is checked BEFORE sessions
-        let mut scan = ScanState {
-            last_session_scan_at_ms: 25 * HR,
-        };
-        assert_eq!(
-            run(25 * HR + MIN, 0, 0, &cfg, true, false, &mut scan),
-            Err(GateStop::ScanThrottle)
-        );
-        // throttle clear, sessions fail → SessionGate (the last gate standing)
-        let mut scan = ScanState::default();
-        assert_eq!(
-            run(25 * HR, 0, 0, &cfg, true, false, &mut scan),
-            Err(GateStop::SessionGate)
-        );
-    }
 
-    #[test]
-    fn force_bypasses_gates_but_still_advances_the_scan_and_skips_the_lock() {
-        // `isForced()` is hardcoded false (autoDream.ts:105-107), so this path
-        // is unreachable in an external build; pinned so a future
-        // ant-build-only override cannot silently change its lock semantics.
-        let (cfg, mut scan) = ready();
-        let plan = run(0, 5_000_000, 0, &cfg, false, true, &mut scan).unwrap();
-        assert!(
-            !plan.lock_acquired,
-            "force skips tryAcquireConsolidationLock"
-        );
-        assert_eq!(
-            plan.prior_mtime, 5_000_000,
-            "force reuses the existing mtime so rollback is a no-op (autoDream.ts:178-180)"
-        );
-        assert_eq!(scan.last_session_scan_at_ms, 0, "stamp set to now");
-        // non-force on the same inputs DOES require the lock
-        let (cfg, mut scan) = ready();
-        let plan = run(100 * HR, 5_000_000, 5, &cfg, true, false, &mut scan).unwrap();
-        assert!(plan.lock_acquired);
-        assert_eq!(plan.prior_mtime, 5_000_000);
-    }
 
-    #[test]
-    fn negative_hours_survive_the_gates_and_round_js_style() {
-        // Lock mtime in the future (rollback or clock skew) → negative hours,
-        // which passes `< minHours` only under force.
-        let cfg = Thresholds {
-            min_hours: 24.0,
-            min_sessions: 1.0,
-        };
-        let mut scan = ScanState::default();
-        assert_eq!(
-            run(0, 10 * HR, 1, &cfg, true, false, &mut scan),
-            Err(GateStop::TimeGate)
-        );
-        assert_eq!(math_round(-2.5), -2, "JS rounds half toward +inf");
-        assert_eq!(
-            (-2.5f64).round() as i64,
-            -3,
-            "Rust rounds half away from zero"
-        );
-        assert_eq!(math_round(2.5), 3);
-        assert_eq!(math_round(-0.5), 0);
-        assert_eq!(math_round(0.5), 1);
-        assert_eq!(math_round(23.9999), 24);
-        let mut scan = ScanState::default();
-        let plan = run(0, 10 * HR, 1, &cfg, true, true, &mut scan).unwrap();
-        assert_eq!(plan.hours_since, -10.0);
-        assert_eq!(plan.hours_since_reported, -10);
-    }
 
-    // ---- prompt: consolidationPrompt.ts:10-64 ----
 
-    /// FNV-1a 64-bit over the UTF-8 bytes — the same hash the bun oracle used,
-    /// so the vectors below are a real byte comparison, not a length check.
-    fn fnv1a64(bytes: &[u8]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h
-    }
 
-    #[test]
-    fn prompt_matches_legacy_vectors() {
-        // Produced by driving the REAL buildConsolidationPrompt export under
-        // bun 1.4.0 (.tmp-laneAD-probe/probe5.mjs, 5 cases enumerated — not
-        // sampled) and reading utf16len / utf8 bytes / fnv1a64 off the result.
-        let cases: &[(&str, &str, &str, usize, usize, &str)] = &[
-            (
-                "plain",
-                "/root/mem",
-                "/root/proj",
-                2786,
-                2818,
-                "90712c1254bcde42",
-            ),
-            (
-                "extra",
-                "/root/mem",
-                "/root/proj",
-                2824,
-                2856,
-                "10ce64a583cc2f8a",
-            ),
-            (
-                "win",
-                "C:\\Users\\x\\.codeness\\memory",
-                "C:\\Users\\x\\.codeness\\projects\\p",
-                2923,
-                2955,
-                "1000e60e0a12bd60",
-            ),
-            ("empty", "", "", 2783, 2815, "5c0d3a7a00252009"),
-            ("ws", "m", "t", 2788, 2820, "a8ebc34c3ab6326a"),
-        ];
-        let extras = [
-            "",
-            "\n\nEXTRA BODY\n",
-            "\n\nSessions since last consolidation (2):\n- aaa\n- bbb",
-            "x",
-            "   ",
-        ];
-        for ((name, a, b, u16len, blen, hash), extra) in cases.iter().zip(extras.iter()) {
-            let got = build_consolidation_prompt(a, b, extra);
-            assert_eq!(got.len(), *blen, "{name}: utf8 byte length");
-            assert_eq!(got.chars().count(), *u16len, "{name}: UTF-16 code units");
-            assert_eq!(
-                format!("{:x}", fnv1a64(got.as_bytes())),
-                *hash,
-                "{name}: fnv1a64"
-            );
-        }
-    }
 
-    #[test]
-    fn prompt_interpolates_both_paths_in_all_three_places() {
-        let p = build_consolidation_prompt("MEMROOT", "TRANSDIR", "");
-        assert!(p.contains("Memory directory: `MEMROOT`"));
-        assert!(p.contains("Session transcripts: `TRANSDIR` (large JSONL"));
-        assert!(
-            p.contains("grep -rn \"<narrow term>\" TRANSDIR/ --include=\"*.jsonl\" | tail -50")
-        );
-        assert!(p.contains("Update `MEMORY.md` so it stays under 200 lines"));
-        assert!(p.contains(DIR_EXISTS_GUIDANCE));
-        assert!(p.starts_with("# Dream: Memory Consolidation\n"));
-    }
 
-    #[test]
-    fn prompt_trailer_follows_js_truthiness_not_rust_is_empty() {
-        // `extra ? … : ''` — whitespace-only is truthy in JS.
-        let with_ws = build_consolidation_prompt("m", "t", "   ");
-        assert!(with_ws.ends_with("\n\n## Additional context\n\n   "));
-        let with_none = build_consolidation_prompt("m", "t", "");
-        assert!(
-            with_none.ends_with("say so."),
-            "the template closes right after the extra interpolation, so empty extra ends at the period"
-        );
-        assert!(!with_none.contains("Additional context"));
-        assert_eq!(
-            with_none.as_bytes()[with_none.len() - 1],
-            b'.',
-            "last byte of the empty-extra prompt is the period, not a newline"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -182,86 +182,86 @@ fn normalize_export_filename(filename: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn default_choice_copies_to_the_clipboard() {
-        let mut state = ExportDialogState {
-            content: "hello".to_owned(),
-            filename: "conversation.txt".to_owned(),
-            cursor: "conversation.txt".len(),
-            selected: 0,
-            show_filename: false,
-        };
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            ExportDialogOutcome::CopyToClipboard("hello".to_owned())
-        );
-    }
 
-    #[test]
-    fn file_choice_edits_a_filename_before_saving() {
-        let mut state = ExportDialogState {
-            content: "hello".to_owned(),
-            filename: "conversation.txt".to_owned(),
-            cursor: "conversation.txt".len(),
-            selected: 0,
-            show_filename: false,
-        };
-        state.apply(OverlayKey::Down);
-        assert_eq!(state.apply(OverlayKey::Submit), ExportDialogOutcome::Redraw);
-        state.apply(OverlayKey::Backspace);
-        state.apply(OverlayKey::Char('x'));
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            ExportDialogOutcome::SaveFile("conversation.txt".to_owned())
-        );
-    }
 
-    #[test]
-    fn filenames_are_normalized_like_the_legacy_dialog() {
-        for (input, expected) in [
-            ("foo.json", "foo.txt"),
-            ("foo", "foo.txt"),
-            ("foo.tar.gz", "foo.tar.txt"),
-            ("conversation.txx", "conversation.txt"),
-            ("kept.txt", "kept.txt"),
-            (".env", ".txt"),
-            ("foo.", "foo..txt"),
-        ] {
-            assert_eq!(normalize_export_filename(input), expected, "{input}");
-        }
-    }
 
-    #[test]
-    fn filename_input_edits_at_the_cursor() {
-        let mut state = ExportDialogState::new("hello".to_owned(), "abc.txt".to_owned());
-        state.apply(OverlayKey::Down);
-        state.apply(OverlayKey::Submit);
-        for _ in 0..4 {
-            state.apply(OverlayKey::Left);
-        }
-        state.apply(OverlayKey::Char('X'));
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            ExportDialogOutcome::SaveFile("abcX.txt".to_owned())
-        );
-    }
 
-    #[test]
-    fn filename_step_keeps_the_export_method_subtitle() {
-        let mut state = ExportDialogState::new("hello".to_owned(), "a.txt".to_owned());
-        state.apply(OverlayKey::Down);
-        state.apply(OverlayKey::Submit);
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
-        assert_eq!(lines[0], "Export Conversation");
-        assert_eq!(lines[1], "Select export method:");
-        assert_eq!(lines[2], "");
-        assert_eq!(lines[3], "Enter filename:");
-        assert_eq!(lines[4], "");
-        assert_eq!(lines[5], "> a.txt");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

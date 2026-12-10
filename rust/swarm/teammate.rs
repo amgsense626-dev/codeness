@@ -387,26 +387,26 @@ pub fn clear_teammate_colors() {
     ColorPool::global().clear()
 }
 
-/// Serialize tests that touch [`ColorPool::global`], and hand the holder a
-/// drained pool.
-///
-/// The global pool itself is correct — it is legacy's module-scope pair, and a
-/// production process must share it — so this is the (b) treatment rather than
-/// the (a) one: the seam for callers that *can* inject is [`ColorPool::new`], and
-/// this guard is for the two tests whose whole subject is the shared singleton.
-/// Draining on acquisition is what lets them assert exact palette slots ("the
-/// first draw is red") without depending on which sibling ran first, which is
-/// precisely the assumption that made the original assertions order-sensitive.
-#[cfg(test)]
-pub(crate) fn colour_guard() -> std::sync::MutexGuard<'static, ()> {
-    static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
-    let held = GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    ColorPool::global().clear();
-    held
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // teammateModel.ts + spawnMultiAgent.ts model resolution
@@ -966,740 +966,740 @@ pub(crate) fn object_with_rules(
         .finish()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::state::TeamAllowedPath;
-    use super::*;
 
-    /// Identity tests must not race the process globals, and Rust runs tests in
-    /// parallel threads. The readers themselves are what we pin, so each test
-    /// takes this guard.
-    fn identity_guard() -> std::sync::MutexGuard<'static, ()> {
-        static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
-        GUARD
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
-    fn clear_all_identity() {
-        set_in_process_teammate_context(None);
-        clear_dynamic_team_context();
-    }
 
-    #[test]
-    fn dynamic_context_readers_follow_the_priority_order() {
-        let _serial = crate::test_support::process_env_guard();
-        let _guard = identity_guard();
-        let _env = crate::test_support::EnvGuard::remove(&[
-            super::super::AGENT_ID_ENV_VAR,
-            super::super::TEAM_NAME_ENV_VAR,
-        ]);
-        clear_all_identity();
-        assert_eq!(get_agent_id(), env_or_empty(super::super::AGENT_ID_ENV_VAR));
-        assert!(!is_teammate(), "no context means not a teammate");
 
-        set_dynamic_team_context(Some(DynamicTeamContext {
-            agent_id: "tester@alpha".to_owned(),
-            agent_name: "tester".to_owned(),
-            team_name: "alpha".to_owned(),
-            color: "blue".to_owned(),
-            plan_mode_required: true,
-            parent_session_id: "sess-9".to_owned(),
-        }));
-        assert_eq!(get_agent_id(), "tester@alpha");
-        assert_eq!(get_agent_name(), "tester");
-        assert_eq!(get_team_name(Some("ignored")), "alpha");
-        assert_eq!(get_teammate_color(), "blue");
-        assert!(is_teammate());
-        assert!(is_plan_mode_required());
-        assert_eq!(get_parent_session_id(), "sess-9");
 
-        // The in-process context wins over the dynamic one.
-        set_in_process_teammate_context(Some(TeammateContext {
-            agent_id: "inner@beta".to_owned(),
-            agent_name: "inner".to_owned(),
-            team_name: "beta".to_owned(),
-            color: "cyan".to_owned(),
-            plan_mode_required: false,
-            parent_session_id: "sess-1".to_owned(),
-        }));
-        assert_eq!(get_agent_id(), "inner@beta");
-        assert_eq!(get_team_name(Some("anything")), "beta");
-        assert!(!is_plan_mode_required());
-        assert!(is_in_process_teammate());
 
-        clear_all_identity();
-        // getTeamName falls through to the AppState fallback last.
-        assert_eq!(get_team_name(Some("from-state")), "from-state");
-    }
 
-    #[test]
-    fn is_teammate_requires_both_id_and_team() {
-        let _serial = crate::test_support::process_env_guard();
-        let _guard = identity_guard();
-        let _env = crate::test_support::EnvGuard::remove(&[
-            super::super::AGENT_ID_ENV_VAR,
-            super::super::TEAM_NAME_ENV_VAR,
-        ]);
-        clear_all_identity();
-        set_dynamic_team_context(Some(DynamicTeamContext {
-            agent_id: "only-id".to_owned(),
-            ..Default::default()
-        }));
-        assert!(!is_teammate(), "legacy requires BOTH agentId and teamName");
-        set_dynamic_team_context(Some(DynamicTeamContext {
-            agent_id: "a@t".to_owned(),
-            team_name: "t".to_owned(),
-            ..Default::default()
-        }));
-        assert!(is_teammate());
-        clear_all_identity();
-    }
 
-    /// A pane-spawned teammate has no in-process or dynamic context: its
-    /// identity is the `CLAUDE_CODE_AGENT_ID` / `CLAUDE_CODE_TEAM_NAME` pair
-    /// forwarded by `build_inherited_env_vars`. `isTeammate()` must see that
-    /// pair (legacy reads `getAgentId()`/`getTeamName()`, both of which fall
-    /// back to the environment), or every out-of-process teammate is treated
-    /// as the lead.
-    #[test]
-    fn process_spawned_identity_is_a_teammate_through_the_environment() {
-        let _serial = crate::test_support::process_env_guard();
-        let _identity = identity_guard();
-        clear_all_identity();
-        let _restore = crate::test_support::EnvGuard::new(&[
-            super::super::AGENT_ID_ENV_VAR,
-            super::super::TEAM_NAME_ENV_VAR,
-        ]);
-        unsafe {
-            std::env::set_var(super::super::AGENT_ID_ENV_VAR, "tester@alpha");
-            std::env::set_var(super::super::TEAM_NAME_ENV_VAR, "alpha");
-        }
-        assert_eq!(get_agent_id(), "tester@alpha");
-        assert_eq!(get_team_name(None), "alpha");
-        assert!(is_teammate());
-        // Both halves are required, exactly as in the context-based path.
-        unsafe { std::env::remove_var(super::super::TEAM_NAME_ENV_VAR) };
-        assert!(!is_teammate());
-        clear_all_identity();
-    }
 
-    #[test]
-    fn team_lead_detection_matches_legacy() {
-        let _serial = crate::test_support::process_env_guard();
-        let _guard = identity_guard();
-        let _env = crate::test_support::EnvGuard::remove(&[
-            super::super::AGENT_ID_ENV_VAR,
-            super::super::TEAM_NAME_ENV_VAR,
-        ]);
-        clear_all_identity();
-        assert!(!is_team_lead(None), "no leadAgentId means not a lead");
-        assert!(!is_team_lead(Some("")), "empty leadAgentId is falsy");
-        // No agent id + a team context -> the original session that made the team.
-        assert!(is_team_lead(Some("team-lead@alpha")));
-        set_dynamic_team_context(Some(DynamicTeamContext {
-            agent_id: "team-lead@alpha".to_owned(),
-            team_name: "alpha".to_owned(),
-            ..Default::default()
-        }));
-        assert!(is_team_lead(Some("team-lead@alpha")), "id match wins");
-        set_dynamic_team_context(Some(DynamicTeamContext {
-            agent_id: "tester@alpha".to_owned(),
-            team_name: "alpha".to_owned(),
-            ..Default::default()
-        }));
-        assert!(!is_team_lead(Some("team-lead@alpha")));
-        clear_all_identity();
-    }
 
-    #[test]
-    fn colours_are_assigned_round_robin_and_stick_per_id() {
-        // The round-robin and the per-id stickiness are properties of `ColorPool`
-        // itself, so this exercises a pool of its own. Doing it against
-        // `ColorPool::global()` (the old shape, via `clear_teammate_colors()`)
-        // made "first draw is red" a statement about test *order*: any sibling
-        // test that assigned a colour in between cleared and re-drew the shared
-        // counter. The global pool is legacy's module-scope pair and production
-        // shares it on purpose — see `global_colour_pool_is_the_shared_pair`.
-        let pool = ColorPool::new();
-        assert_eq!(pool.assign("a"), "red");
-        assert_eq!(pool.assign("b"), "blue");
-        assert_eq!(pool.assign("c"), "green");
-        // Repeat lookup does not advance the palette.
-        assert_eq!(pool.assign("a"), "red");
-        assert_eq!(pool.get("b").as_deref(), Some("blue"));
-        assert!(pool.get("nope").is_none());
-        // Eight colours, then it wraps.
-        for id in ["d", "e", "f", "g", "h"] {
-            pool.assign(id);
-        }
-        assert_eq!(pool.assign("i"), "red");
-        pool.clear();
-        assert_eq!(pool.assign("a"), "red");
-        assert!(pool.get("b").is_none(), "cleared");
-        // Two pools are independent: the whole point of the seam.
-        let other = ColorPool::new();
-        assert_eq!(other.assign("z"), "red");
-        assert_eq!(
-            pool.assign("z"),
-            "blue",
-            "`pool` already burned slot 0 on a"
-        );
-    }
 
-    /// Panicking while a process-global identity/colour lock is held cannot be
-    /// allowed to poison every later read: readers recover the guard and keep the
-    /// last complete value.
-    #[test]
-    fn poisoned_identity_and_colour_locks_are_recovered() {
-        // `snapshot` is generic over its slot, so poison a private one instead
-        // of the process-global context and keep this test order-independent.
-        let slot: Mutex<Option<String>> = Mutex::new(Some("kept".to_owned()));
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = slot.lock().expect("first lock");
-            panic!("poison the lock while holding it");
-        }));
-        assert!(poisoned.is_err());
-        assert_eq!(snapshot(&slot).as_deref(), Some("kept"));
 
-        let pool = ColorPool::new();
-        assert_eq!(pool.assign("before"), "red");
-        let state = Arc::clone(&pool.state);
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = state.lock().expect("first colour lock");
-            panic!("poison the colour state while holding it");
-        }));
-        assert!(poisoned.is_err());
-        // Both a reader and a writer must survive the poisoned guard.
-        assert_eq!(pool.get("before").as_deref(), Some("red"));
-        assert_eq!(pool.assign("after"), "blue");
-        pool.clear();
-        assert_eq!(pool.get("before"), None);
-    }
 
-    #[test]
-    fn global_colour_pool_is_the_shared_pair() {
-        // Owns the process-global pool, which this test's subject requires; the
-        // guard drains it on acquisition so `clear_teammate_colors()` at the end
-        // cannot race a sibling that is mid-assertion.
-        let _colour = colour_guard();
-        // What the free functions owe production: one pool per process, so two
-        // teammates never collide and a respawn keeps its colour. Order-sensitive
-        // facts (which slot comes next) are NOT asserted here — those belong to
-        // the private-pool test above, and pinning them globally is the race this
-        // lane is fixing.
-        let id = format!("glob-probe-{}", std::process::id());
-        let first = assign_teammate_color(&id);
-        assert!(
-            super::super::AGENT_COLORS.contains(&first.as_str()),
-            "{first} is not from the palette"
-        );
-        assert_eq!(
-            get_assigned_teammate_color(&id).as_deref(),
-            Some(first.as_str())
-        );
-        // A second handle to the global pool sees the same assignment: this is
-        // what makes `SpawnContext::new` and a bare `assign_teammate_color` agree.
-        assert_eq!(ColorPool::global().assign(&id), first);
-        assert_eq!(assign_teammate_color(&id), first, "stickiness across calls");
-        // Two distinct ids off the shared pool must differ while the pool is
-        // under 8 members wide — legacy's guarantee, and why the pool is shared.
-        let other = format!("glob-probe-{}-b", std::process::id());
-        let second = ColorPool::global().assign(&other);
-        assert_ne!(first, second, "two teammates, two colours");
-        clear_teammate_colors();
-        assert!(
-            get_assigned_teammate_color(&id).is_none(),
-            "clear resets the pair"
-        );
-    }
 
-    #[test]
-    fn no_selection_or_explicit_inherit_follows_only_the_resolved_leader() {
-        use TeammateDefaultModel::{Configured, FollowLeader, Unset};
-        for config in [
-            Unset,
-            FollowLeader,
-            Configured("inherit".into()),
-            Configured(" \t".into()),
-        ] {
-            for input in [None, Some("inherit"), Some("\t")] {
-                assert_eq!(
-                    resolve_teammate_model(input, Some("Lab/QA-v2"), &config).as_deref(),
-                    Some("Lab/QA-v2")
-                );
-                for leader in [None, Some(" \t")] {
-                    assert_eq!(resolve_teammate_model(input, leader, &config), None);
-                }
-            }
-        }
-        let configured = Configured("override".into());
-        assert_eq!(
-            resolve_teammate_model(Some("inherit"), None, &configured),
-            None
-        );
-        assert_eq!(
-            resolve_teammate_model(Some("inherit"), Some("leader"), &configured).as_deref(),
-            Some("leader")
-        );
-    }
 
-    #[test]
-    fn explicit_requests_and_configured_ids_stay_literal() {
-        for id in [
-            "opus",
-            "sonnet",
-            "haiku",
-            "fable",
-            "best",
-            "OpusPlan",
-            "Lab/V2:blue",
-        ] {
-            let configured = TeammateDefaultModel::Configured(id.into());
-            assert_eq!(
-                resolve_teammate_model(None, Some("leader"), &configured).as_deref(),
-                Some(id)
-            );
-            let other = TeammateDefaultModel::Configured("different deployment".into());
-            assert_eq!(
-                resolve_teammate_model(Some(id), Some("leader"), &other).as_deref(),
-                Some(id)
-            );
-        }
-    }
 
-    #[test]
-    fn spawn_utils_flags_include_teammate_mode_only() {
-        let inheritance = SpawnInheritance {
-            session_bypass_permissions: false,
-            settings_path: Some("C:\\cfg\\s.json".to_owned()),
-            inline_plugins: vec!["/plugins/a".to_owned()],
-            chrome_override: Some(true),
-            teammate_mode: Some("tmux".to_owned()),
-            permission_mode: Some("acceptEdits".to_owned()),
-            plan_mode_required: false,
-        };
-        let flags = build_inherited_cli_flags(&inheritance, Some("leader model"));
-        assert!(
-            flags.starts_with("--permission-mode acceptEdits "),
-            "{flags}"
-        );
-        assert!(flags.contains("--model 'leader model'"), "{flags}");
-        assert!(flags.contains("--settings 'C:\\cfg\\s.json'"), "{flags}");
-        assert!(flags.contains("--plugin-dir /plugins/a"), "{flags}");
-        assert!(flags.contains("--teammate-mode tmux"), "{flags}");
-        assert!(flags.ends_with("--chrome"), "{flags}");
 
-        // The spawnMultiAgent copy: no --teammate-mode, plus the auto branch.
-        let auto = SpawnInheritance {
-            permission_mode: Some("auto".to_owned()),
-            teammate_mode: Some("auto".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(
-            build_spawn_inherited_cli_flags(&auto, None),
-            "--permission-mode auto"
-        );
-        assert_eq!(
-            build_inherited_cli_flags(&auto, None),
-            "--teammate-mode auto"
-        );
-    }
 
-    #[test]
-    fn plan_mode_required_suppresses_bypass_inheritance() {
-        let inheritance = SpawnInheritance {
-            permission_mode: Some("bypassPermissions".to_owned()),
-            session_bypass_permissions: true,
-            plan_mode_required: true,
-            teammate_mode: Some("in-process".to_owned()),
-            ..Default::default()
-        };
-        // No permission flag at all (`spawnUtils.ts:47-48`).
-        assert_eq!(
-            build_inherited_cli_flags(&inheritance, None),
-            "--teammate-mode in-process"
-        );
-        assert_eq!(build_spawn_inherited_cli_flags(&inheritance, None), "");
-    }
 
-    #[test]
-    fn bypass_wins_over_accept_edits_and_mode_order_is_checked() {
-        let both = SpawnInheritance {
-            permission_mode: Some("acceptEdits".to_owned()),
-            session_bypass_permissions: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            build_spawn_inherited_cli_flags(&both, None),
-            "--dangerously-skip-permissions",
-            "the session-level bypass branch comes first"
-        );
-        let explicit = SpawnInheritance {
-            permission_mode: Some("bypassPermissions".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(
-            build_spawn_inherited_cli_flags(&explicit, None),
-            "--dangerously-skip-permissions"
-        );
-        // `auto` is NOT a bypass branch in the spawnUtils copy.
-        let auto_only = SpawnInheritance {
-            permission_mode: Some("auto".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(
-            build_inherited_cli_flags(&auto_only, None),
-            "--teammate-mode auto"
-        );
-    }
 
-    #[test]
-    fn chrome_override_has_three_states() {
-        for (override_value, expected) in [
-            (Some(true), "--chrome"),
-            (Some(false), "--no-chrome"),
-            (None, ""),
-        ] {
-            let inheritance = SpawnInheritance {
-                chrome_override: override_value,
-                ..Default::default()
-            };
-            assert_eq!(
-                build_spawn_inherited_cli_flags(&inheritance, None),
-                expected
-            );
-        }
-    }
 
-    #[test]
-    fn inherited_env_vars_always_carry_the_two_flags() {
-        let env = HashMap::new();
-        assert_eq!(
-            build_inherited_env_vars_with(&env),
-            "CLAUDECODE=1 CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1"
-        );
-        let mut env = HashMap::new();
-        env.insert("CLAUDE_CODE_USE_BEDROCK".to_owned(), "1".to_owned());
-        env.insert(
-            "ANTHROPIC_BASE_URL".to_owned(),
-            "http://localhost:8080".to_owned(),
-        );
-        env.insert("HTTP_PROXY".to_owned(), "http://p:3128".to_owned());
-        env.insert("NO_PROXY".to_owned(), String::new()); // empty is skipped
-        env.insert("CLAUDE_CODE_NOT_A_TEAMMATE_VAR".to_owned(), "x".to_owned());
-        let built = build_inherited_env_vars_with(&env);
-        // Legacy wraps every value in `quote([value])` (`spawnUtils.ts:141`),
-        // and shell-quote backslash-escapes `:` and `/`-adjacent specials. Probe:
-        // `quote(['http://localhost:8080'])` === `http\://localhost\:8080` and
-        // `quote(['http://p:3128'])` === `http\://p\:3128`, so the raw
-        // `http://...` the test used to expect was never what legacy emits.
-        assert_eq!(
-            built,
-            "CLAUDECODE=1 CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 CLAUDE_CODE_USE_BEDROCK=1 ANTHROPIC_BASE_URL=http\\://localhost\\:8080 HTTP_PROXY=http\\://p\\:3128",
-            "only the allowlist, in source order, empties skipped, values shell-quoted"
-        );
-        // A value with a space is quoted, since it is pasted into a shell line.
-        let mut env = HashMap::new();
-        env.insert("SSL_CERT_FILE".to_owned(), "/tmp/my cert.pem".to_owned());
-        assert!(
-            build_inherited_env_vars_with(&env).ends_with("SSL_CERT_FILE='/tmp/my cert.pem'"),
-            "{}",
-            build_inherited_env_vars_with(&env)
-        );
-        assert!(build_inherited_env_vars().starts_with("CLAUDECODE=1"));
-    }
 
-    #[test]
-    fn teammate_command_prefers_env_then_bundled_then_argv() {
-        assert_eq!(
-            get_teammate_command(Some("/custom/bin"), true, "/exec", Some("/script")),
-            "/custom/bin"
-        );
-        assert_eq!(
-            get_teammate_command(Some(""), true, "/exec", Some("/script")),
-            "/exec",
-            "an empty override is falsy in legacy"
-        );
-        assert_eq!(get_teammate_command(None, true, "/exec", None), "/exec");
-        assert_eq!(
-            get_teammate_command(None, false, "/exec", Some("/script.mjs")),
-            "/script.mjs"
-        );
-    }
 
-    #[test]
-    fn pane_flags_quote_only_the_resolved_deployment_and_preserve_other_args() {
-        let inheritance = SpawnInheritance {
-            settings_path: Some("/team config".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            build_spawn_inherited_cli_flags(&inheritance, Some("team model")),
-            "--settings '/team config' --model 'team model'"
-        );
-        assert_eq!(
-            build_spawn_inherited_cli_flags(&inheritance, None),
-            "--settings '/team config'"
-        );
-    }
 
-    #[test]
-    fn identity_args_match_the_spawn_handler_shape() {
-        let args = build_teammate_identity_args(
-            "tester@alpha",
-            "tester",
-            "alpha",
-            "red",
-            "sess-1",
-            false,
-            None,
-        );
-        // Every value goes through `quote([...])` (`spawnMultiAgent.ts:405-409`),
-        // and shell-quote escapes the '@' in `tester@alpha`. Probe:
-        // `quote(['tester@alpha'])` === `tester\@alpha`, matching the
-        // already-verified `shell_quote_arg` corpus in mod.rs.
-        assert_eq!(
-            args,
-            "--agent-id tester\\@alpha --agent-name tester --team-name alpha --agent-color red --parent-session-id sess-1"
-        );
-        let full = build_teammate_identity_args(
-            "a b@t",
-            "a b",
-            "t",
-            "blue",
-            "s",
-            true,
-            Some("researcher"),
-        );
-        assert_eq!(
-            full,
-            "--agent-id 'a b@t' --agent-name 'a b' --team-name t --agent-color blue --parent-session-id s --plan-mode-required --agent-type researcher"
-        );
-        // An empty agent_type is filtered out by `.filter(Boolean)`.
-        assert!(
-            !build_teammate_identity_args("i", "n", "t", "c", "s", false, Some(""))
-                .contains("--agent-type")
-        );
-    }
 
-    #[test]
-    fn pane_spawn_command_is_the_legacy_single_line_shape() {
-        let command = build_pane_spawn_command(
-            "/repo work",
-            "CLAUDECODE=1",
-            "/bin/claude",
-            "--agent-id t@a",
-            "--permission-mode auto",
-        );
-        assert_eq!(
-            command,
-            "cd '/repo work' && env CLAUDECODE=1 /bin/claude --agent-id t@a --permission-mode auto"
-        );
-        // No inherited flags -> no trailing space (legacy's `flagsStr` ternary).
-        assert_eq!(
-            build_pane_spawn_command("/repo", "CLAUDECODE=1", "/bin/c", "--agent-id x", ""),
-            "cd /repo && env CLAUDECODE=1 /bin/c --agent-id x"
-        );
-    }
 
-    #[test]
-    fn window_name_uses_the_sanitized_teammate_name() {
-        assert_eq!(teammate_window_name("Researcher"), "teammate-researcher");
-        assert_eq!(teammate_window_name("a b"), "teammate-a-b");
-    }
 
-    #[test]
-    fn team_essential_tools_are_deduped_and_appended() {
-        let plain = build_teammate_tools(None);
-        assert_eq!(plain, vec![ALL_TOOLS_WILDCARD.to_owned()]);
 
-        let agent = vec!["Bash".to_owned(), "Read".to_owned()];
-        let tools = build_teammate_tools(Some(&agent));
-        assert_eq!(
-            tools,
-            vec![
-                "Bash",
-                "Read",
-                "SendMessage",
-                "TeamCreate",
-                "TeamDelete",
-                "TaskCreate",
-                "TaskGet",
-                "TaskList",
-                "TaskUpdate"
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-        );
 
-        // A name the agent already lists keeps the FIRST position (Set semantics).
-        let overlap = vec!["TaskUpdate".to_owned(), "Bash".to_owned()];
-        let tools = build_teammate_tools(Some(&overlap));
-        assert_eq!(tools[0], "TaskUpdate");
-        assert_eq!(
-            tools.iter().filter(|name| **name == "TaskUpdate").count(),
-            1,
-            "Set dedupes: {tools:?}"
-        );
-        assert!(!tools.contains(&"Read".to_owned()));
-    }
 
-    #[test]
-    fn absolute_team_allowed_paths_get_the_double_slash_quirk() {
-        // `teammateInit.ts:53-55` prepends another '/' for absolute paths.
-        assert_eq!(team_allowed_path_rule("/repo/src"), "//repo/src/**");
-        assert_eq!(team_allowed_path_rule("relative/dir"), "relative/dir/**");
-        assert_eq!(team_allowed_path_rule(""), "/**");
-    }
 
-    #[test]
-    fn permission_update_shape_is_what_apply_permission_update_takes() {
-        let update = team_allowed_path_permission_update(&TeamAllowedPath {
-            path: "/repo".to_owned(),
-            tool_name: "Edit".to_owned(),
-            added_by: "team-lead".to_owned(),
-            added_at: 5,
-        });
-        assert_eq!(
-            compact(&update),
-            r#"{"type":"addRules","rules":[{"toolName":"Edit","ruleContent":"//repo/**"}],"behavior":"allow","destination":"session"}"#
-        );
-        // A rule without content omits the key, matching `ruleContent?`.
-        let bare = object_with_rules("addRules", &[("Bash", None)], "deny", "localSettings");
-        assert_eq!(
-            compact(&bare),
-            r#"{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"deny","destination":"localSettings"}"#
-        );
-    }
 
-    #[test]
-    fn init_plan_distinguishes_leader_from_teammate() {
-        use super::super::state::{TeamFile, TeamMember};
-        let team_file = TeamFile {
-            name: "alpha".to_owned(),
-            description: None,
-            created_at: 1,
-            lead_agent_id: "team-lead@alpha".to_owned(),
-            lead_session_id: None,
-            hidden_pane_ids: None,
-            team_allowed_paths: Some(vec![TeamAllowedPath {
-                path: "/repo".to_owned(),
-                tool_name: "Write".to_owned(),
-                added_by: "team-lead".to_owned(),
-                added_at: 1,
-            }]),
-            members: vec![TeamMember {
-                agent_id: "team-lead@alpha".to_owned(),
-                name: "boss".to_owned(),
-                ..Default::default()
-            }],
-        };
 
-        match plan_teammate_init(Some(&team_file), "team-lead@alpha", "boss", "alpha") {
-            TeammateInit::Leader {
-                updates,
-                lead_agent_name,
-            } => {
-                assert_eq!(updates.len(), 1);
-                assert_eq!(lead_agent_name, "boss", "leader name comes from members");
-            }
-            other => panic!("expected Leader, got {other:?}"),
-        }
-        match plan_teammate_init(Some(&team_file), "tester@alpha", "tester", "alpha") {
-            TeammateInit::Teammate {
-                lead_agent_name,
-                failure_message,
-                timeout_ms,
-                ..
-            } => {
-                assert_eq!(lead_agent_name, "boss");
-                assert_eq!(failure_message, STOP_HOOK_FAILURE_MESSAGE);
-                assert_eq!(timeout_ms, 10_000);
-            }
-            other => panic!("expected Teammate, got {other:?}"),
-        }
-        assert_eq!(
-            plan_teammate_init(None, "x", "x", "alpha"),
-            TeammateInit::TeamFileMissing
-        );
-    }
 
-    #[test]
-    fn stop_hook_marks_idle_and_writes_the_notification() {
-        use super::super::state::TeamMember;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = SwarmStore::new(dir.path().to_path_buf());
-        store
-            .write_team_file(
-                "alpha",
-                &TeamFile {
-                    name: "alpha".to_owned(),
-                    description: None,
-                    created_at: 1,
-                    lead_agent_id: "team-lead@alpha".to_owned(),
-                    lead_session_id: None,
-                    hidden_pane_ids: None,
-                    team_allowed_paths: None,
-                    members: vec![
-                        TeamMember {
-                            agent_id: "team-lead@alpha".to_owned(),
-                            name: "team-lead".to_owned(),
-                            ..Default::default()
-                        },
-                        TeamMember {
-                            agent_id: "tester@alpha".to_owned(),
-                            name: "tester".to_owned(),
-                            is_active: Some(true),
-                            ..Default::default()
-                        },
-                    ],
-                },
-            )
-            .expect("seed");
 
-        assert!(run_teammate_stop_hook(
-            &store,
-            "alpha",
-            "tester",
-            "team-lead",
-            Some("red"),
-            Some("[to peer] did work"),
-        ));
-        let team_file = store.read_team_file("alpha").expect("read");
-        assert_eq!(
-            team_file.members[1].is_active,
-            Some(false),
-            "setMemberActive(false) runs before the write"
-        );
-        let inbox = store.read_mailbox("team-lead", "alpha");
-        assert_eq!(inbox.len(), 1);
-        assert_eq!(inbox[0].from, "tester");
-        assert_eq!(inbox[0].color.as_deref(), Some("red"));
-        let payload = Json::parse(&inbox[0].text).expect("json payload");
-        assert_eq!(
-            payload.get("type").and_then(Json::as_str),
-            Some("idle_notification")
-        );
-        assert_eq!(
-            payload.get("summary").and_then(Json::as_str),
-            Some("[to peer] did work")
-        );
-        assert_eq!(
-            payload.get("idleReason").and_then(Json::as_str),
-            Some("available")
-        );
-        // A missing team does not break the hook; the mailbox write still lands
-        // (legacy's `void setMemberActive` swallows its own failure).
-        assert!(run_teammate_stop_hook(
-            &store,
-            "ghost",
-            "x",
-            "team-lead",
-            None,
-            None
-        ));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -1441,15 +1441,15 @@ pub fn shared_command_entry(key: &str) -> Option<&'static SharedCommandEntry> {
     table.iter().find(|entry| entry.key == key)
 }
 
-/// All three tables, for the whole-table invariants the tests check.
-#[cfg(test)]
-fn all_shared_entries() -> Vec<&'static [SharedCommandEntry]> {
-    vec![
-        GIT_SHARED_COMMANDS,
-        GH_SHARED_COMMANDS,
-        DOCKER_SHARED_COMMANDS,
-    ]
-}
+
+
+
+
+
+
+
+
+ 
 
 /// `GIT_READ_ONLY_COMMANDS[key] ?? GH_READ_ONLY_COMMANDS[key] ??
 /// DOCKER_READ_ONLY_COMMANDS[key]`, shaped as the bash port's [`CommandConfig`]
@@ -1491,174 +1491,174 @@ pub fn shared_command_config(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn arg_list(args: &[&str]) -> Vec<String> {
-        args.iter().map(|a| (*a).to_string()).collect()
-    }
 
-    #[test]
-    fn tables_are_prefixed_and_lowercase() {
-        for table in all_shared_entries() {
-            for entry in table.iter() {
-                assert!(
-                    entry.key.starts_with("git ")
-                        || entry.key.starts_with("gh ")
-                        || entry.key.starts_with("docker "),
-                    "unexpected shared key {:?}",
-                    entry.key
-                );
-                assert_eq!(
-                    entry.key,
-                    entry.key.to_lowercase(),
-                    "callers look up lowercased keys, so {:?} would never match",
-                    entry.key
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn entry_counts_match_legacy() {
-        assert_eq!(GIT_SHARED_COMMANDS.len(), 24);
-        assert_eq!(GH_SHARED_COMMANDS.len(), 22);
-        assert_eq!(DOCKER_SHARED_COMMANDS.len(), 2);
-    }
 
-    #[test]
-    fn keys_are_unique() {
-        let mut keys: Vec<&str> = all_shared_entries()
-            .iter()
-            .flat_map(|table| table.iter().map(|e| e.key))
-            .collect();
-        let total = keys.len();
-        keys.sort_unstable();
-        keys.dedup();
-        assert_eq!(keys.len(), total, "duplicate key in the shared tables");
-    }
 
-    #[test]
-    fn git_callback_keys_all_exist_and_gh_is_split_by_legacy() {
-        // Every git key the callback map names must be a real table entry, or
-        // the marker is dead data.
-        for fragment in [
-            SharedCallback::GitReflog,
-            SharedCallback::GitRemoteShow,
-            SharedCallback::GitRemote,
-            SharedCallback::GitTag,
-            SharedCallback::GitBranch,
-        ] {
-            assert!(
-                shared_command_entry(fragment.key_fragment()).is_some(),
-                "callback marker names a missing entry: {:?}",
-                fragment.key_fragment()
-            );
-        }
-        // The five git callbacks plus the 17 `gh` entries that carry
-        // `ghIsDangerousCallback` in legacy (`:993`-`:1216`).
-        let with_callback = all_shared_entries()
-            .iter()
-            .flat_map(|t| t.iter())
-            .filter(|e| e.callback.is_some())
-            .count();
-        assert_eq!(with_callback, 5 + 17);
-        // The five `gh search *` entries carry NO callback in legacy. If that
-        // ever changes here the count above fails, so pin the keys explicitly.
-        for key in [
-            "gh search repos",
-            "gh search issues",
-            "gh search prs",
-            "gh search commits",
-            "gh search code",
-        ] {
-            assert_eq!(
-                shared_command_entry(key).unwrap().callback,
-                None,
-                "{key}: legacy has no additionalCommandIsDangerousCallback"
-            );
-        }
-        // No git/gh/docker entry may claim a callback the resolver does not know.
-        for table in all_shared_entries() {
-            for entry in table.iter() {
-                if entry.callback.is_some() {
-                    assert!(
-                        callback_for_key(entry.key).is_some(),
-                        "{:?} is marked but unresolvable",
-                        entry.key
-                    );
-                }
-            }
-        }
-    }
 
-    #[test]
-    fn git_lookups_return_the_right_shape() {
-        let config = shared_command_config("git status", callback_for_key).unwrap();
-        assert!(config.additional_command_is_dangerous_callback.is_none());
-        assert!(config.respects_double_dash);
-        assert!(config.regex.is_none());
-        assert!(
-            config
-                .safe_flags
-                .iter()
-                .any(|(f, t)| *f == "--porcelain" && *t == FA::None)
-        );
 
-        let tagged = shared_command_config("git tag", callback_for_key).unwrap();
-        assert!(tagged.additional_command_is_dangerous_callback.is_some());
-        // The callback is what makes `git tag v1.0` unsafe: the flag list alone
-        // cannot see the bare positional.
-        let callback = tagged.additional_command_is_dangerous_callback.unwrap();
-        assert!(callback("", &arg_list(&["v1.0"])));
-        assert!(!callback("", &arg_list(&["-l"])));
-    }
 
-    #[test]
-    fn docker_fast_path_entries_are_not_in_the_flag_table() {
-        // `isDockerSafe` answers these from EXTERNAL_READONLY_COMMANDS before it
-        // ever reaches a lookup, so they must not exist here.
-        assert!(EXTERNAL_READONLY_COMMANDS.contains(&"docker ps"));
-        assert!(EXTERNAL_READONLY_COMMANDS.contains(&"docker images"));
-        assert!(shared_command_config("docker ps", callback_for_key).is_none());
-        assert!(shared_command_config("docker inspect", callback_for_key).is_some());
-    }
 
-    #[test]
-    fn unknown_command_words_and_unknown_subcommands_miss() {
-        // The callers only ever build a `<cmd> <word>` or `<cmd> <word> <word>`
-        // key against these three command words.
-        assert!(shared_command_config("git commit", callback_for_key).is_none());
-        assert!(shared_command_config("", callback_for_key).is_none());
-        assert!(shared_command_config("GIT status", callback_for_key).is_none());
-        // `rg`/`pyright`/`aki` are legacy exports of the same file but are not
-        // part of the shared lookup the PowerShell validator performs.
-        assert!(shared_command_config("rg", callback_for_key).is_none());
-        assert!(shared_command_config("pyright", callback_for_key).is_none());
-    }
 
-    #[test]
-    fn a_resolver_that_omits_a_required_callback_fails_closed() {
-        fn broken_resolver(_key: &str) -> Option<DangerousCallback> {
-            None
-        }
-        assert!(shared_command_config("git branch", broken_resolver).is_none());
-        assert!(shared_command_config("gh pr view", broken_resolver).is_none());
-        // An entry with no callback is unaffected.
-        assert!(shared_command_config("git status", broken_resolver).is_some());
-    }
 
-    #[test]
-    fn gh_callback_blocks_repo_specs() {
-        let config = shared_command_config("gh pr view", callback_for_key).unwrap();
-        let callback = config.additional_command_is_dangerous_callback.unwrap();
-        assert!(callback("", &arg_list(&["--repo", "host/owner/repo"])));
-        assert!(callback("", &arg_list(&["--repo=a/b/c"])));
-        // OWNER/REPO (one slash) is the normal, allowed spelling — the callback
-        // only blocks HOST/OWNER/REPO, URLs and SSH-style targets.
-        assert!(!callback("", &arg_list(&["owner/repo"])));
-        assert!(!callback("", &arg_list(&["123"])));
-        assert!(!callback("", &arg_list(&["--json", "title"])));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

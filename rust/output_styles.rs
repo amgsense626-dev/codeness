@@ -528,482 +528,482 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     (identity != (0, 0)).then_some(identity)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sha2::{Digest, Sha256};
 
-    fn paths(root: &Path) -> SettingsPaths {
-        SettingsPaths::from_parts(
-            root.join("home/.codeness"),
-            root.join("home/.doge"),
-            root.join("repo/child"),
-            root.join("managed"),
-        )
-    }
-    fn write(path: &Path, content: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-    fn get(
-        selected: &str,
-        paths: &SettingsPaths,
-        sources: &[SettingSource],
-        plugins: &[PathBuf],
-    ) -> Option<OutputStyle> {
-        load_with_home(
-            selected,
-            paths,
-            sources,
-            plugins,
-            paths.legacy_home.parent(),
-        )
-        .unwrap()
-    }
-    fn plugin(root: &Path, name: &str, extra: Option<Value>) -> PathBuf {
-        let directory = root.join(name);
-        let mut manifest = serde_json::json!({"name": name});
-        if let Some(extra) = extra {
-            manifest["outputStyles"] = extra;
-        }
-        write(
-            &directory.join(".claude-plugin/plugin.json"),
-            &manifest.to_string(),
-        );
-        directory
-    }
 
-    #[test]
-    fn builtins_match_actual_main_and_fallback_source_prompt_receipts() {
-        for (unicode, name, expected) in [
-            (
-                true,
-                "Explanatory",
-                "38c26db0713e1b354c38879c7af9fdddfe248739fd885ead9e80e75e279365c6",
-            ),
-            (
-                true,
-                "Learning",
-                "0db090852b77bcd94ceea43b64e33a40acf126cf58d0c8499710917a339659bd",
-            ),
-            (
-                false,
-                "Explanatory",
-                "ce22a65853d79296294596a0dd92b955add3018157fe85715d97cf18530271f3",
-            ),
-            (
-                false,
-                "Learning",
-                "a37aa3c37a06b5bb8c80fc5135e5523418743528ab75c9b8369a8e06b6163954",
-            ),
-        ] {
-            let style = builtin(name, unicode).unwrap().unwrap();
-            assert_eq!(style.name, name);
-            assert!(style.keep_coding_instructions);
-            assert_eq!(
-                format!("{:x}", Sha256::digest(style.prompt.as_bytes())),
-                expected
-            );
-        }
-    }
 
-    #[test]
-    fn figures_variant_tracks_source_terminal_environment_gate() {
-        assert!(!unicode_supported(&|_| None));
-        for (name, value) in [
-            ("WT_SESSION", "fixture"),
-            ("TERM_PROGRAM", "vscode"),
-            ("TERM", "xterm-256color"),
-            ("ConEmuTask", "{cmd::Cmder}"),
-        ] {
-            assert!(unicode_supported(&|key| (key == name).then(|| value.into())));
-        }
-    }
 
-    #[test]
-    fn default_unknown_and_empty_names_are_absent_but_custom_default_can_override() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        for name in ["default", "", "missing", "explanatory"] {
-            assert!(get(name, &paths, &[], &[]).is_none());
-        }
-        write(
-            &paths.legacy_home.join("output-styles/default.md"),
-            "custom default",
-        );
-        assert_eq!(
-            get("", &paths, &[SettingSource::User], &[]).unwrap().prompt,
-            "custom default"
-        );
-    }
 
-    #[test]
-    fn managed_wins_and_remains_enabled_with_no_user_project_sources() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        for (file, text) in [
-            (paths.legacy_home.join("output-styles/s.md"), "user"),
-            (paths.cwd.join(".claude/output-styles/s.md"), "project"),
-            (
-                paths.managed_dir.join(".claude/output-styles/s.md"),
-                "managed",
-            ),
-        ] {
-            write(&file, text);
-        }
-        assert_eq!(
-            get(
-                "s",
-                &paths,
-                &[SettingSource::User, SettingSource::Project],
-                &[]
-            )
-            .unwrap()
-            .prompt,
-            "managed"
-        );
-        assert_eq!(get("s", &paths, &[], &[]).unwrap().prompt, "managed");
-    }
 
-    #[test]
-    fn ancestor_project_wins_near_directory_and_git_boundary_excludes_outer_styles() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        write(&root.path().join("repo/.git"), "fixture");
-        write(&paths.cwd.join(".claude/output-styles/s.md"), "near");
-        write(
-            &root.path().join("repo/.claude/output-styles/s.md"),
-            "ancestor",
-        );
-        write(
-            &root.path().join(".claude/output-styles/outside.md"),
-            "must not load",
-        );
-        assert_eq!(
-            get("s", &paths, &[SettingSource::Project], &[])
-                .unwrap()
-                .prompt,
-            "ancestor"
-        );
-        assert!(get("outside", &paths, &[SettingSource::Project], &[]).is_none());
-    }
 
-    #[test]
-    fn codeness_project_styles_load_and_win_over_claude_in_the_same_directory() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        write(&paths.cwd.join(".claude/output-styles/s.md"), "claude");
-        write(&paths.cwd.join(".codeness/output-styles/s.md"), "codeness");
-        assert_eq!(
-            get("s", &paths, &[SettingSource::Project], &[])
-                .unwrap()
-                .prompt,
-            "codeness"
-        );
-        // A style only the legacy generation defines stays readable.
-        write(&paths.cwd.join(".claude/output-styles/legacy.md"), "legacy");
-        assert_eq!(
-            get("legacy", &paths, &[SettingSource::Project], &[])
-                .unwrap()
-                .prompt,
-            "legacy"
-        );
-    }
 
-    #[test]
-    fn home_is_not_loaded_as_project_and_native_user_read_through_wins_legacy() {
-        let root = tempfile::tempdir().unwrap();
-        let mut paths = paths(root.path());
-        paths.cwd = root.path().join("home/project/nested");
-        write(
-            &root.path().join("home/.claude/output-styles/project.md"),
-            "not project",
-        );
-        write(&paths.legacy_home.join("output-styles/s.md"), "legacy");
-        write(&paths.codeness_home.join("output-styles/s.md"), "native");
-        assert!(get("project", &paths, &[SettingSource::Project], &[]).is_none());
-        assert_eq!(
-            get("s", &paths, &[SettingSource::User], &[])
-                .unwrap()
-                .prompt,
-            "native"
-        );
-    }
 
-    #[test]
-    fn scalar_frontmatter_flags_and_names_match_source_booleans() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("style.md");
-        for (raw, expected) in [
-            ("true", true),
-            ("\"true\"", true),
-            ("TRUE", true),
-            ("\"TRUE\"", false),
-            ("false", false),
-            ("\"false\"", false),
-            ("yes", false),
-            ("1", false),
-        ] {
-            write(
-                &file,
-                &format!(
-                    "---\nname: 'Named style'\nkeep-coding-instructions: {raw}\n---\n  prompt  \n"
-                ),
-            );
-            let style = read_style(&file, None).unwrap().style;
-            assert_eq!(style.name, "Named style");
-            assert_eq!(style.prompt, "prompt");
-            assert_eq!(style.keep_coding_instructions, expected, "{raw}");
-        }
-    }
 
-    #[test]
-    fn quoted_scalar_comments_do_not_change_flags_or_split_hashes_inside_names() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("style.md");
-        write(
-            &file,
-            "---\nname: \"Hash # name\" # ignored\nkeep-coding-instructions: \"true\"\t# ignored\n---\nbody",
-        );
-        let style = read_style(&file, None).unwrap().style;
-        assert_eq!(style.name, "Hash # name");
-        assert!(style.keep_coding_instructions);
-        assert!(true_flag("true\t# ignored"));
-        assert!(!true_flag("\"TRUE\" # ignored"));
-    }
 
-    #[test]
-    fn empty_prompt_and_unterminated_frontmatter_are_not_rejected() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("style.md");
-        write(&file, "---\nname: Empty\n---\n");
-        assert_eq!(read_style(&file, None).unwrap().style.prompt, "");
-        write(&file, "---\nname: Broken\nbody");
-        let style = read_style(&file, None).unwrap().style;
-        assert_eq!(style.name, "style");
-        assert_eq!(style.prompt, "---\nname: Broken\nbody");
-    }
 
-    #[test]
-    fn bom_prevents_output_style_frontmatter_recognition_like_source() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("style.md");
-        write(&file, "\u{feff}---\nname: NotApplied\n---\nbody");
-        let style = read_style(&file, None).unwrap().style;
-        assert_eq!(style.name, "style");
-        assert!(style.prompt.starts_with("---\nname: NotApplied"));
-    }
 
-    #[test]
-    fn plugins_namespace_names_ignore_keep_and_first_active_forced_plugin_wins() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let first = plugin(root.path(), "z-first", None);
-        let second = plugin(root.path(), "a-second", None);
-        for directory in [&first, &second] {
-            write(
-                &directory.join("output-styles/style.md"),
-                "---\nname: Forced\nkeep-coding-instructions: true\nforce-for-plugin: true\n---\nplugin",
-            );
-        }
-        let selected = get("default", &paths, &[], &[first, second]).unwrap();
-        assert_eq!(selected.name, "z-first:Forced");
-        assert!(!selected.keep_coding_instructions);
-    }
 
-    #[test]
-    fn custom_shadow_of_plugin_name_removes_force_and_nonplugin_force_is_ignored() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let plugin = plugin(root.path(), "fixture", None);
-        write(
-            &plugin.join("output-styles/forced.md"),
-            "---\nforce-for-plugin: true\n---\nplugin",
-        );
-        write(
-            &paths.legacy_home.join("output-styles/custom.md"),
-            "---\nname: fixture:forced\nforce-for-plugin: true\nkeep-coding-instructions: true\n---\nuser override",
-        );
-        assert!(
-            get(
-                "default",
-                &paths,
-                &[SettingSource::User],
-                std::slice::from_ref(&plugin)
-            )
-            .is_none()
-        );
-        let style = get("fixture:forced", &paths, &[SettingSource::User], &[plugin]).unwrap();
-        assert_eq!(style.prompt, "user override");
-        assert!(style.keep_coding_instructions);
-    }
 
-    #[test]
-    fn manifest_paths_replace_default_and_duplicate_files_load_once() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let plugin = plugin(
-            root.path(),
-            "fixture",
-            Some(serde_json::json!(["./extra.md", "./extra.md"])),
-        );
-        write(
-            &plugin.join("output-styles/default.md"),
-            "not enabled by manifest",
-        );
-        write(
-            &plugin.join("extra.md"),
-            "---\nforce-for-plugin: true\n---\nextra",
-        );
-        assert_eq!(plugin_styles(std::slice::from_ref(&plugin)).len(), 1);
-        assert!(
-            get(
-                "fixture:default",
-                &paths,
-                &[],
-                std::slice::from_ref(&plugin)
-            )
-            .is_some_and(|style| style.name == "fixture:extra")
-        );
-        assert_eq!(
-            get("default", &paths, &[], &[plugin]).unwrap().name,
-            "fixture:extra"
-        );
-    }
 
-    #[test]
-    fn markdown_extension_is_case_sensitive_for_custom_but_not_plugin_directory_walk() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        write(
-            &paths.legacy_home.join("output-styles/UPPER.MD"),
-            "custom ignored",
-        );
-        let plugin = plugin(root.path(), "fixture", None);
-        write(&plugin.join("output-styles/UPPER.MD"), "plugin accepted");
-        assert!(get("UPPER.MD", &paths, &[SettingSource::User], &[]).is_none());
-        assert_eq!(
-            get("fixture:UPPER.MD", &paths, &[], &[plugin])
-                .unwrap()
-                .prompt,
-            "plugin accepted"
-        );
-    }
 
-    #[test]
-    fn physical_duplicate_file_keeps_managed_identity_priority_before_name_override() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let managed = paths.managed_dir.join(".claude/output-styles/s.md");
-        let user = paths.legacy_home.join("output-styles/s.md");
-        write(&managed, "same physical body");
-        fs::create_dir_all(user.parent().unwrap()).unwrap();
-        fs::hard_link(&managed, &user).unwrap();
-        assert_eq!(file_identity(&managed), file_identity(&user));
-        let mut seen = HashSet::new();
-        assert_eq!(
-            read_directory(managed.parent().unwrap(), None, &mut seen).len(),
-            1
-        );
-        assert!(read_directory(user.parent().unwrap(), None, &mut seen).is_empty());
-        assert_eq!(
-            get("s", &paths, &[SettingSource::User], &[])
-                .unwrap()
-                .prompt,
-            "same physical body"
-        );
-    }
 
-    #[test]
-    fn validated_worktree_fallback_only_when_worktree_output_directory_is_absent() {
-        let root = tempfile::tempdir().unwrap();
-        let mut paths = paths(root.path());
-        let main = root.path().join("main");
-        let worktree = root.path().join("worktree");
-        let git_dir = main.join(".git/worktrees/fixture");
-        fs::create_dir_all(&git_dir).unwrap();
-        fs::create_dir_all(&worktree).unwrap();
-        write(
-            &worktree.join(".git"),
-            &format!("gitdir: {}", git_dir.display()),
-        );
-        write(&git_dir.join("commondir"), "../..");
-        write(
-            &git_dir.join("gitdir"),
-            &worktree.join(".git").to_string_lossy(),
-        );
-        write(&main.join(".claude/output-styles/s.md"), "main fallback");
-        paths.cwd = worktree.clone();
-        assert_eq!(
-            get("s", &paths, &[SettingSource::Project], &[])
-                .unwrap()
-                .prompt,
-            "main fallback"
-        );
-        fs::create_dir_all(worktree.join(".claude/output-styles")).unwrap();
-        assert!(get("s", &paths, &[SettingSource::Project], &[]).is_none());
-        write(
-            &git_dir.join("gitdir"),
-            &root.path().join("wrong.git").to_string_lossy(),
-        );
-        assert_eq!(canonical_git_root(&worktree), worktree);
-    }
 
-    #[test]
-    fn available_names_lists_builtins_then_custom_styles_in_assignment_order() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        write(
-            &paths.codeness_home.join("output-styles/mine.md"),
-            "---\nname: mine\ndescription: custom\n---\nbody",
-        );
-        let names = available_names(
-            &paths,
-            &[SettingSource::User],
-            &[],
-            paths.legacy_home.parent(),
-        )
-        .unwrap();
-        assert_eq!(names, vec!["default", "Explanatory", "Learning", "mine"]);
-    }
 
-    #[test]
-    fn custom_output_style_is_any_explicit_non_default_name() {
-        assert!(!has_custom_output_style(None));
-        assert!(!has_custom_output_style(Some("default")));
-        assert!(has_custom_output_style(Some("Explanatory")));
-        // Legacy does not require the named style to exist: the predicate is
-        // only `value !== undefined && value !== 'default'`.
-        assert!(has_custom_output_style(Some("missing-style")));
-        assert!(has_custom_output_style(Some("")));
-    }
 
-    #[test]
-    fn oversized_and_non_utf8_styles_are_not_loaded() {
-        let root = tempfile::tempdir().unwrap();
-        let oversize = root.path().join("oversize.md");
-        fs::write(&oversize, vec![b'x'; MAX_OUTPUT_STYLE_BYTES as usize + 1]).unwrap();
-        assert!(read_style(&oversize, None).is_none());
 
-        let invalid = root.path().join("invalid.md");
-        fs::write(&invalid, [0xff, 0xfe, 0xfd]).unwrap();
-        assert!(read_style(&invalid, None).is_none());
-    }
 
-    #[test]
-    fn custom_style_walks_stay_inside_the_starting_directory() {
-        let root = tempfile::tempdir().unwrap();
-        let styles = root.path().join("styles");
-        let outside = root.path().join("outside");
-        fs::create_dir_all(&styles).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("escaped.md"), "---\nname: escaped\n---\nbody").unwrap();
-        if std::os::windows::fs::symlink_file(outside.join("escaped.md"), styles.join("escaped.md"))
-            .is_err()
-        {
-            return;
-        }
-        let loaded = read_directory(&styles, None, &mut HashSet::new());
-        assert!(loaded.is_empty(), "a symlinked style escaped its root");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

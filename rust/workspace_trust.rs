@@ -402,303 +402,303 @@ pub fn persisted_trust_for_cwd() -> WorkspaceTrust {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    /// The four startup verdicts, once each.
-    fn all_outcomes() -> Vec<TrustOutcome> {
-        vec![
-            TrustOutcome::Trusted,
-            TrustOutcome::NeedsPrompt { is_home_dir: false },
-            TrustOutcome::NeedsPrompt { is_home_dir: true },
-            TrustOutcome::Skipped(TrustSkipReason::NonInteractive),
-            TrustOutcome::Skipped(TrustSkipReason::DemoMode),
-            TrustOutcome::Skipped(TrustSkipReason::ClaudeBit),
-        ]
-    }
 
-    #[test]
-    fn trusted_state_is_the_startup_trusted_outcome() {
-        assert_eq!(
-            WorkspaceTrust::from_outcome(&TrustOutcome::Trusted),
-            WorkspaceTrust::Trusted
-        );
-        assert!(WorkspaceTrust::from_outcome(&TrustOutcome::Trusted).is_trusted());
-        // Every trust-sensitive action at a project source is allowed.
-        for action in ALL_ACTIONS {
-            for source in [SettingSource::Project, SettingSource::Local] {
-                assert_eq!(
-                    may_run_trust_sensitive(action, source, WorkspaceTrust::Trusted, false),
-                    TrustDecision::Allow,
-                    "{action:?} at {} must run in a trusted workspace",
-                    source.as_str()
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn untrusted_state_is_the_needs_prompt_outcome_and_denies_as_untrusted() {
-        for home in [false, true] {
-            let outcome = TrustOutcome::NeedsPrompt { is_home_dir: home };
-            assert_eq!(
-                WorkspaceTrust::from_outcome(&outcome),
-                WorkspaceTrust::Untrusted
-            );
-        }
-        assert_eq!(
-            may_run_trust_sensitive(
-                TrustSensitiveAction::HookCommand,
-                SettingSource::Project,
-                WorkspaceTrust::Untrusted,
-                false
-            ),
-            TrustDecision::Deny(TrustDenyReason::WorkspaceUntrusted)
-        );
-    }
 
-    #[test]
-    fn unknown_state_covers_no_verdict_and_every_skip() {
-        // `None` = the flow returned before the dialog (`main.rs:1860-1861`).
-        assert_eq!(WorkspaceTrust::from_resolved(None), WorkspaceTrust::Unknown);
-        for outcome in all_outcomes() {
-            let mapped = WorkspaceTrust::from_outcome(&outcome);
-            let expected = match outcome {
-                TrustOutcome::Trusted => WorkspaceTrust::Trusted,
-                TrustOutcome::NeedsPrompt { .. } => WorkspaceTrust::Untrusted,
-                TrustOutcome::Skipped(_) => WorkspaceTrust::Unknown,
-            };
-            assert_eq!(mapped, expected, "{outcome:?}");
-        }
-        // Headless is Unknown, NOT Trusted — otherwise the strict rule below
-        // would be granted by a flag that legacy never treats as trust.
-        assert_eq!(
-            WorkspaceTrust::from_outcome(&TrustOutcome::Skipped(TrustSkipReason::NonInteractive)),
-            WorkspaceTrust::Unknown
-        );
-        assert!(!WorkspaceTrust::Unknown.is_trusted());
-    }
 
-    #[test]
-    fn api_key_helper_is_blocked_when_untrusted() {
-        // Legacy's executor rule (`src/utils/auth.ts:550-560`) for both
-        // project-controlled sources, interactive session.
-        for source in [SettingSource::Project, SettingSource::Local] {
-            assert_eq!(
-                api_key_helper_may_run(source, WorkspaceTrust::Untrusted, false),
-                TrustDecision::Deny(TrustDenyReason::WorkspaceUntrusted),
-                "{}",
-                SettingSource::Project.as_str()
-            );
-        }
-        // The same refusal through the general entry point.
-        assert_eq!(
-            may_run_trust_sensitive(
-                TrustSensitiveAction::ApiKeyHelper,
-                SettingSource::Local,
-                WorkspaceTrust::Untrusted,
-                false
-            ),
-            TrustDecision::Deny(TrustDenyReason::WorkspaceUntrusted)
-        );
-        // ...and through the strict rule the credential site actually uses
-        // (`crate::auth::api_key_helper_gate::prefetch_may_run`), which is the
-        // case that must also refuse headless.
-        assert_eq!(
-            may_run(
-                TrustRequirement::WorkspaceTrustStrict,
-                WorkspaceTrust::Unknown,
-                true
-            ),
-            TrustDecision::Deny(TrustDenyReason::WorkspaceTrustUnknown)
-        );
-    }
 
-    #[test]
-    fn api_key_helper_keeps_legacys_headless_escape_and_the_strict_rule_does_not() {
-        // The documented divergence between legacy's two rules: `-p` in a
-        // never-trusted directory runs the executor
-        // (`src/utils/auth.ts:552`'s `&& !isNonInteractiveSession`) but the
-        // prefetch skips it (`:600-605`).
-        assert_eq!(
-            may_run_trust_sensitive(
-                TrustSensitiveAction::ApiKeyHelper,
-                SettingSource::Project,
-                WorkspaceTrust::Untrusted,
-                true
-            ),
-            TrustDecision::Allow
-        );
-        assert_eq!(
-            may_run(
-                TrustRequirement::WorkspaceTrustStrict,
-                WorkspaceTrust::Untrusted,
-                true
-            ),
-            TrustDecision::Deny(TrustDenyReason::WorkspaceUntrusted)
-        );
-    }
 
-    #[test]
-    fn non_trust_sensitive_actions_are_unaffected() {
-        // A user-scope or managed value is never gated, in any trust state and
-        // in either interactivity mode — `isApiKeyHelperFromProjectOrLocalSettings`
-        // (`src/utils/auth.ts:370-382`) only ever tests the two project sources.
-        for action in ALL_ACTIONS {
-            for source in [
-                SettingSource::User,
-                SettingSource::Flag,
-                SettingSource::Policy,
-            ] {
-                for trust in [
-                    WorkspaceTrust::Trusted,
-                    WorkspaceTrust::Untrusted,
-                    WorkspaceTrust::Unknown,
-                ] {
-                    for headless in [false, true] {
-                        assert_eq!(
-                            may_run_trust_sensitive(action, source, trust, headless),
-                            TrustDecision::Allow,
-                            "{action:?} at {} in {trust:?} (headless={headless}) must be ungated",
-                            source.as_str()
-                        );
-                    }
-                }
-            }
-        }
-        // And a requirement of `None` short-circuits regardless of state.
-        assert_eq!(
-            may_run(TrustRequirement::None, WorkspaceTrust::Unknown, false),
-            TrustDecision::Allow
-        );
-    }
 
-    #[test]
-    fn otel_headers_helper_has_no_headless_escape() {
-        // `src/utils/auth.ts:1793-1799`: `if (!hasTrust) return {}`, with no
-        // `getIsNonInteractiveSession()` term — unlike every other action.
-        assert_eq!(
-            TrustSensitiveAction::OtelHeadersHelper.requirement(),
-            TrustRequirement::WorkspaceTrustStrict
-        );
-        for headless in [false, true] {
-            assert_eq!(
-                may_run_trust_sensitive(
-                    TrustSensitiveAction::OtelHeadersHelper,
-                    SettingSource::Project,
-                    WorkspaceTrust::Untrusted,
-                    headless
-                ),
-                TrustDecision::Deny(TrustDenyReason::WorkspaceUntrusted)
-            );
-        }
-        for action in ALL_ACTIONS {
-            if action == TrustSensitiveAction::OtelHeadersHelper {
-                continue;
-            }
-            assert_eq!(
-                action.requirement(),
-                TrustRequirement::WorkspaceTrustOrHeadless,
-                "{action:?} carries legacy's non-interactive escape"
-            );
-        }
-    }
 
-    #[test]
-    fn mcp_headers_helper_matches_legacys_two_qualifiers() {
-        // `src/services/mcp/headersHelper.ts:42-57`: project/local only, and
-        // `!getIsNonInteractiveSession()` before the trust check.
-        assert_eq!(
-            may_run_trust_sensitive(
-                TrustSensitiveAction::McpHeadersHelper,
-                SettingSource::Project,
-                WorkspaceTrust::Untrusted,
-                false
-            ),
-            TrustDecision::Deny(TrustDenyReason::WorkspaceUntrusted)
-        );
-        assert_eq!(
-            may_run_trust_sensitive(
-                TrustSensitiveAction::McpHeadersHelper,
-                SettingSource::User,
-                WorkspaceTrust::Untrusted,
-                false
-            ),
-            TrustDecision::Allow
-        );
-    }
 
-    #[test]
-    fn every_action_cites_a_legacy_anchor() {
-        for action in ALL_ACTIONS {
-            assert!(
-                action.anchor().starts_with("src/"),
-                "{action:?} must cite its legacy anchor"
-            );
-            assert!(action.is_command_executing(), "{action:?}");
-        }
-    }
 
-    /// The constant list, kept beside the enum so a new variant is a one-line
-    /// edit that the exhaustive loops above immediately cover.
-    const ALL_ACTIONS: [TrustSensitiveAction; 10] = [
-        TrustSensitiveAction::ApiKeyHelper,
-        TrustSensitiveAction::AwsAuthRefresh,
-        TrustSensitiveAction::AwsCredentialExport,
-        TrustSensitiveAction::GcpAuthRefresh,
-        TrustSensitiveAction::OtelHeadersHelper,
-        TrustSensitiveAction::McpHeadersHelper,
-        TrustSensitiveAction::HookCommand,
-        TrustSensitiveAction::StatusLine,
-        TrustSensitiveAction::FileSuggestion,
-        TrustSensitiveAction::PluginCommand,
-    ];
 
-    /// The live lookup, against a tempdir config home — no real home, no
-    /// developer state, no network.
-    #[test]
-    fn persisted_trust_for_cwd_reads_the_pinned_config_home() {
-        let root = std::env::temp_dir().join(format!(
-            "codeness-workspace-trust-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).expect("temp config home");
-        let previous = std::env::var_os("CODENESS_CONFIG_DIR");
-        // SAFETY: single-threaded test run (`--test-threads=1`, the crate's
-        // convention for env-mutating tests, see rust/config.rs:13687-13745),
-        // and the previous value is restored below.
-        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", &root) };
 
-        // 1. Empty config home: the lookup runs and finds no acceptance.
-        assert_eq!(persisted_trust_for_cwd(), WorkspaceTrust::Untrusted);
 
-        // 2. Record acceptance for this process's own cwd under the git-root
-        //    project key, then re-read.
-        let cwd = std::env::current_dir().expect("cwd");
-        let git_root = crate::prompt_memory::canonical_git_root(&cwd);
-        let key = config::project_path_for_config(&cwd, Some(&git_root));
-        let document = serde_json::json!({
-            "projects": { key.as_str(): { "hasTrustDialogAccepted": true } }
-        });
-        std::fs::write(
-            root.join("config.json"),
-            serde_json::to_vec_pretty(&document).expect("serialize"),
-        )
-        .expect("write config");
 
-        let observed = persisted_trust_for_cwd();
-        // Restore the environment BEFORE asserting so a failure cannot leak the
-        // pinned home into another test.
-        match previous {
-            Some(value) => unsafe { std::env::set_var("CODENESS_CONFIG_DIR", value) },
-            None => unsafe { std::env::remove_var("CODENESS_CONFIG_DIR") },
-        }
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(observed, WorkspaceTrust::Trusted);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

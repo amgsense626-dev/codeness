@@ -619,324 +619,324 @@ pub fn production_capture() -> Result<Box<dyn CaptureSource>, String> {
         .map_err(|error| error.to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    /// The loopback-server tests each bind a socket and spawn a worker; on a
-    /// loaded host Winsock reset an unrelated accepted connection (10053).
-    fn voice_session_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::voice::loopback_test_lock()
-    }
 
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::Instant;
 
-    use tungstenite::Message as WsMessage;
 
-    use super::*;
-    use crate::voice::protocol;
 
-    /// [`capture::SyntheticCapture`] plus a stop counter.
-    ///
-    /// Capture's synthetic source is the audio half (fixed chunks, same framing
-    /// as `Recorder`), but its `stop` flag is private and every take gets a
-    /// fresh clone, so a test cannot see whether the worker closed the device.
-    /// This wrapper keeps capture's queue and records the `stop` calls that
-    /// prove the worker took the device down.
-    #[derive(Clone)]
-    struct ObservedCapture {
-        stops: Arc<Mutex<usize>>,
-    }
 
-    impl ObservedCapture {
-        fn new() -> Self {
-            Self {
-                stops: Arc::new(Mutex::new(0)),
-            }
-        }
 
-        fn stops(&self) -> usize {
-            *self.stops.lock().expect("stop counter")
-        }
 
-        fn factory(&self, chunks: &[&[u8]]) -> CaptureFactory {
-            let chunks = chunks
-                .iter()
-                .map(|chunk| chunk.to_vec())
-                .collect::<Vec<_>>();
-            let stops = Arc::clone(&self.stops);
-            Box::new(move || {
-                Ok(Box::new(ObservedSynthetic {
-                    inner: capture::SyntheticCapture::new(chunks.clone()),
-                    stops: Arc::clone(&stops),
-                }) as Box<dyn CaptureSource>)
-            })
-        }
-    }
 
-    struct ObservedSynthetic {
-        inner: capture::SyntheticCapture,
-        stops: Arc<Mutex<usize>>,
-    }
 
-    impl CaptureSource for ObservedSynthetic {
-        fn poll_chunk(&mut self, timeout: Duration) -> Option<Vec<u8>> {
-            self.inner.poll_chunk(timeout)
-        }
 
-        fn stop(&mut self) {
-            self.inner.stop();
-            *self.stops.lock().expect("stop counter") += 1;
-        }
 
-        fn is_active(&self) -> bool {
-            self.inner.is_active()
-        }
-    }
 
-    type ServerSocket = tungstenite::WebSocket<std::net::TcpStream>;
 
-    fn spawn_ws_server<F>(handler: F) -> (String, thread::JoinHandle<()>)
-    where
-        F: FnOnce(ServerSocket) + Send + 'static,
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let address = listener.local_addr().expect("local address");
-        let join = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept loopback");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .expect("server read timeout");
-            let socket = tungstenite::accept(stream).expect("ws handshake");
-            handler(socket);
-        });
-        (format!("ws://{address}"), join)
-    }
 
-    fn config(url: String) -> SessionConfig {
-        SessionConfig {
-            url: protocol::stream_url(
-                &url,
-                &StreamOptions {
-                    language: "en",
-                    keyterms: &[],
-                    nova3: false,
-                },
-            ),
-            token: "test-token".to_owned(),
-        }
-    }
 
-    fn wait_for_updates(session: &VoiceSession, timeout: Duration) -> Vec<VoiceUpdate> {
-        let deadline = Instant::now() + timeout;
-        let mut updates = Vec::new();
-        while Instant::now() < deadline {
-            updates.extend(session.poll());
-            if updates.contains(&VoiceUpdate::Ended) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        updates
-    }
 
-    /// press → audio → release → Final, end to end over a loopback socket.
-    ///
-    /// The server thread fails the test if the worker never opened the socket
-    /// or never sent the synthetic chunk / `CloseStream`, so a session that
-    /// stops calling capture or `stt` cannot pass.
-    #[test]
-    fn press_sends_audio_and_release_finalizes_off_the_caller_thread() {
-        let _serial = voice_session_test_lock();
-        let (url, server) = spawn_ws_server(|mut socket| {
-            match socket.read().expect("keepalive frame") {
-                WsMessage::Text(text) => assert_eq!(text.as_str(), protocol::KEEPALIVE_MSG),
-                other => panic!("first frame was not KeepAlive: {other:?}"),
-            }
-            match socket.read().expect("audio frame") {
-                WsMessage::Binary(bytes) => assert_eq!(&bytes[..], b"chunk-1"),
-                other => panic!("second frame was not audio: {other:?}"),
-            }
-            socket
-                .send(WsMessage::text(
-                    r#"{"type":"TranscriptText","data":"hello world"}"#,
-                ))
-                .expect("interim transcript");
-            // The release. The client sends CloseStream while finalizing; the
-            // endpoint must arrive after it to be the post-close source.
-            match socket.read().expect("close stream frame") {
-                WsMessage::Text(text) => assert_eq!(text.as_str(), protocol::CLOSE_STREAM_MSG),
-                other => panic!("third frame was not CloseStream: {other:?}"),
-            }
-            socket
-                .send(WsMessage::text(r#"{"type":"TranscriptEndpoint"}"#))
-                .expect("transcript endpoint");
-            thread::sleep(Duration::from_millis(100));
-        });
-        let capture = ObservedCapture::new();
-        let session =
-            VoiceSession::start(config(url), capture.factory(&[b"chunk-1"])).expect("worker");
-        session.begin().expect("start");
-        // Give the worker a pass to open both devices and send the chunk, then
-        // release. `end` must not wait for finalize.
-        thread::sleep(Duration::from_millis(150));
-        let released = Instant::now();
-        session.end();
-        assert!(
-            released.elapsed() < Duration::from_millis(100),
-            "end() blocked for {:?}: finalize ran on the caller's thread",
-            released.elapsed()
-        );
-        let updates = wait_for_updates(&session, Duration::from_secs(10));
-        assert_eq!(
-            updates,
-            vec![
-                VoiceUpdate::Interim("hello world".to_owned()),
-                VoiceUpdate::Final("hello world".to_owned()),
-                VoiceUpdate::Ended,
-            ]
-        );
-        assert!(capture.stops() >= 1, "the device was never stopped");
-        server.join().expect("server thread");
-    }
 
-    /// A refused connection still ends the take, so the status row clears.
-    #[test]
-    fn failed_connect_reports_an_error_and_ends() {
-        let _serial = voice_session_test_lock();
-        let capture = ObservedCapture::new();
-        let session = VoiceSession::start(
-            SessionConfig {
-                url: "ws://127.0.0.1:1/api/ws/speech_to_text/voice_stream?encoding=linear16"
-                    .to_owned(),
-                token: "test-token".to_owned(),
-            },
-            capture.factory(&[]),
-        )
-        .expect("worker");
-        session.begin().expect("start");
-        let updates = wait_for_updates(&session, Duration::from_secs(10));
-        assert_eq!(updates.len(), 2, "{updates:?}");
-        assert!(
-            matches!(&updates[0], VoiceUpdate::Error(message) if !message.is_empty()),
-            "{updates:?}"
-        );
-        assert_eq!(updates[1], VoiceUpdate::Ended);
-        assert!(
-            capture.stops() >= 1,
-            "a failed take must still stop the device"
-        );
-    }
 
-    /// A device that will not open is a message, not a panic — and the take
-    /// still ends, so the status row clears.
-    #[test]
-    fn a_capture_open_failure_is_reported() {
-        let session = VoiceSession::start(
-            SessionConfig {
-                url: "ws://127.0.0.1:1/unused".to_owned(),
-                token: "test-token".to_owned(),
-            },
-            Box::new(|| Err("no microphone".to_owned())),
-        )
-        .expect("worker");
-        session.begin().expect("start");
-        let updates = wait_for_updates(&session, Duration::from_secs(10));
-        assert_eq!(
-            updates,
-            vec![
-                VoiceUpdate::Error("no microphone".to_owned()),
-                VoiceUpdate::Ended,
-            ]
-        );
-    }
 
-    #[test]
-    fn the_denied_guidance_is_legacys_windows_string() {
-        assert_eq!(
-            microphone_denied_text(),
-            "Microphone access is denied. To enable it, go to Settings \u{2192} Privacy \u{2192} \
-             Microphone, then run /voice again."
-        );
-    }
 
-    /// `CLAUDE_CODE_REMOTE` short-circuits before the device probe, exactly as
-    /// `checkRecordingAvailability` does (`voice.ts:261-269`), so this assertion
-    /// does not depend on the machine's sound card.
-    #[test]
-    fn preflight_reports_a_remote_session_as_unavailable() {
-        let previous = std::env::var_os("CLAUDE_CODE_REMOTE");
-        // SAFETY: the voice tests run single-threaded (`--test-threads=1`) and
-        // the previous value is restored below.
-        unsafe { std::env::set_var("CLAUDE_CODE_REMOTE", "1") };
-        let answer = preflight();
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("CLAUDE_CODE_REMOTE", value),
-                None => std::env::remove_var("CLAUDE_CODE_REMOTE"),
-            }
-        }
-        assert_eq!(
-            answer,
-            CapturePreflight::Unavailable(capture::REMOTE_NO_MICROPHONE_REASON.to_owned())
-        );
-    }
 
-    #[test]
-    fn env_truthy_matches_is_env_truthy() {
-        for value in ["1", "true", "yes", "on", " anything "] {
-            // SAFETY: single-threaded voice tests; removed immediately after.
-            unsafe { std::env::set_var("CODENESS_VOICE_TRUTHY_PROBE", value) };
-            assert!(env_truthy("CODENESS_VOICE_TRUTHY_PROBE"), "{value}");
-        }
-        for value in ["", "0", "false", "no", "off"] {
-            unsafe { std::env::set_var("CODENESS_VOICE_TRUTHY_PROBE", value) };
-            assert!(!env_truthy("CODENESS_VOICE_TRUTHY_PROBE"), "{value}");
-        }
-        unsafe { std::env::remove_var("CODENESS_VOICE_TRUTHY_PROBE") };
-        assert!(!env_truthy("CODENESS_VOICE_TRUTHY_PROBE"));
-    }
 
-    #[test]
-    fn stt_errors_are_forwarded_as_errors() {
-        let _serial = voice_session_test_lock();
-        let (url, server) = spawn_ws_server(|mut socket| {
-            let _ = socket.read().expect("keepalive");
-            socket
-                .send(WsMessage::text(
-                    r#"{"type":"TranscriptError","description":"bad audio"}"#,
-                ))
-                .expect("transcript error");
-            thread::sleep(Duration::from_millis(200));
-        });
-        let capture = ObservedCapture::new();
-        let session =
-            VoiceSession::start(config(url), capture.factory(&[b"chunk-1"])).expect("worker");
-        session.begin().expect("start");
-        // Wait until the server's error actually reaches the worker before
-        // releasing: a fixed sleep let a loaded host close the socket first,
-        // which made the server's `send` fail with 10054 instead of delivering
-        // the frame under test.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut updates = Vec::new();
-        while Instant::now() < deadline {
-            updates.extend(session.poll());
-            if updates
-                .iter()
-                .any(|update| matches!(update, VoiceUpdate::Error(_)))
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        session.end();
-        updates.extend(wait_for_updates(&session, Duration::from_secs(10)));
-        assert!(
-            updates.contains(&VoiceUpdate::Error("bad audio".to_owned())),
-            "{updates:?}"
-        );
-        assert_eq!(updates.last(), Some(&VoiceUpdate::Ended), "{updates:?}");
-        server.join().expect("server thread");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

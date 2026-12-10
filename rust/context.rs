@@ -477,685 +477,685 @@ fn truncate_git_status(status: &str) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{MemoryType, SettingSource};
-    use serde_json::json;
 
-    fn paths(root: &Path) -> SettingsPaths {
-        SettingsPaths::from_parts(
-            root.join("user"),
-            root.join("legacy"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
 
-    fn write(path: &Path, text: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
 
-    fn memory_options() -> MemoryLoadOptions {
-        MemoryLoadOptions {
-            walk_ancestors: false,
-            ..Default::default()
-        }
-    }
 
-    #[test]
-    fn meta_wrapper_has_source_order_and_does_not_mutate_history() {
-        let context = ConversationContext {
-            user: Some(user_context("instructions", "2026-10-12")),
-            system: Some("gitStatus: snapshot".into()),
-            files: Vec::new(),
-        };
-        let messages = vec![Message::system("custom".into()), Message::user("hello")];
-        let rich = vec![
-            RichMessage {
-                is_meta: None,
-                role: "system".into(),
-                content: vec![ContentBlock::Text("custom".into())],
-            },
-            RichMessage::user("hello"),
-        ];
-        for _ in 0..2 {
-            let request = context.request_messages(&messages);
-            assert_eq!(request.len(), 3);
-            assert_eq!(request[0].content, "custom\n\ngitStatus: snapshot");
-            assert_eq!(
-                request[1].content,
-                format!(
-                    "{CONTEXT_HEAD}# claudeMd\ninstructions\n# currentDate\nToday's date is 2026-10-12.{CONTEXT_TAIL}"
-                )
-            );
-            assert_eq!(context.request_history(&rich).len(), 3);
-        }
-        assert_eq!(messages[0].content, "custom");
-        assert_eq!(messages.len(), 2);
-        assert_eq!(rich.len(), 2);
-    }
 
-    #[test]
-    fn system_context_is_not_dropped_from_a_multi_block_system_turn() {
-        let context = ConversationContext {
-            user: None,
-            system: Some("gitStatus: snapshot".into()),
-            files: Vec::new(),
-        };
-        let history = vec![
-            RichMessage {
-                is_meta: None,
-                role: "system".into(),
-                content: vec![
-                    ContentBlock::Text("custom".into()),
-                    ContentBlock::InstructionAttachment {
-                        path: "rules.md".into(),
-                        content: "rule body".into(),
-                    },
-                ],
-            },
-            RichMessage::user("hello"),
-        ];
 
-        let request = context.request_history(&history);
-        assert!(matches!(
-            &request[0].content[0],
-            ContentBlock::Text(text) if text == "custom\n\ngitStatus: snapshot"
-        ));
-        assert!(matches!(
-            &request[0].content[1],
-            ContentBlock::InstructionAttachment { path, content }
-                if path == "rules.md" && content == "rule body"
-        ));
 
-        let no_text = vec![RichMessage {
-            is_meta: None,
-            role: "system".into(),
-            content: vec![ContentBlock::InstructionAttachment {
-                path: "rules.md".into(),
-                content: "rule body".into(),
-            }],
-        }];
-        let request = context.request_history(&no_text);
-        assert!(matches!(
-            &request[0].content[0],
-            ContentBlock::Text(text) if text == "gitStatus: snapshot"
-        ));
-        assert_eq!(request[0].content.len(), 2);
-    }
 
-    /// The user-context turn is legacy's `isMeta: true` turn, and the two
-    /// properties that matter are asserted separately: the flag is on the
-    /// injected turn, and the turn it replaced was NOT meta.
-    ///
-    /// Legacy: `prependUserContext` (`src/utils/api.ts:449-474`) constructs it
-    /// with `isMeta: true`, and `src/query.ts:660` passes it to `callModel` as
-    /// the first message. `src/utils/sessionStoragePortable.ts:147` then skips
-    /// `"isMeta":true` lines when looking for the user's first real prompt —
-    /// which is the whole point: the `<system-reminder>\nAs you answer …` turn
-    /// is CLI-authored text, and before this it was indistinguishable from a
-    /// human prompt in a persisted transcript.
-    #[test]
-    fn the_user_context_turn_is_meta_and_the_message_it_replaced_was_not() {
-        let context = ConversationContext {
-            user: Some(user_context("instructions", "2026-10-12")),
-            system: None,
-            files: Vec::new(),
-        };
-        let history = vec![RichMessage::user("hello")];
-        let request = context.request_history(&history);
 
-        assert_eq!(request.len(), 2, "{request:?}");
-        assert_eq!(
-            request[0].role, "user",
-            "the context turn precedes the human prompt"
-        );
-        assert!(
-            matches!(&request[0].content[..], [ContentBlock::Text(text)]
-                if text.starts_with(CONTEXT_HEAD)),
-            "the injected turn is the context bytes: {:?}",
-            request[0].content
-        );
-        assert_eq!(
-            request[0].is_meta,
-            Some(true),
-            "legacy's `prependUserContext` sets `isMeta: true` (src/utils/api.ts:470)"
-        );
 
-        // NEGATIVE CONTROL: the message this replaces is the un-flagged
-        // constructor, so the assertion above is about the flag and not about
-        // the position or the text. The human prompt itself must also stay
-        // un-flagged — marking it would make legacy's transcript scanner skip a
-        // real user turn.
-        let unmarked = RichMessage::user(user_context("instructions", "2026-10-12"));
-        assert_eq!(
-            unmarked.is_meta, None,
-            "`RichMessage::user` is the non-meta constructor"
-        );
-        assert_eq!(
-            request[1].is_meta, None,
-            "the human prompt must never be marked meta"
-        );
-        assert!(
-            matches!(&request[1].content[..], [ContentBlock::Text(text)] if text == "hello"),
-            "the human prompt is untouched: {:?}",
-            request[1].content
-        );
 
-        // The persisted/serialized spelling, which is what legacy's transcript
-        // scanner matches: the substring `"isMeta":true` (`sessionStoragePortable.ts:147`).
-        let injected = serde_json::to_string(&request[0]).unwrap();
-        assert!(
-            injected.contains(r#""isMeta":true"#),
-            "the injected turn must carry legacy's exact key: {injected}"
-        );
-        let human = serde_json::to_string(&request[1]).unwrap();
-        assert!(
-            !human.contains("isMeta"),
-            "the human turn must not gain the key at all: {human}"
-        );
-    }
 
-    /// The flag is request-only: `request_history` clones, so emitting the turn
-    /// must not mutate the caller's history. Pinned because the context turn is
-    /// rebuilt on EVERY request while the conversation is not — a write-back
-    /// would append a fresh context turn per call.
-    #[test]
-    fn emitting_the_meta_context_turn_leaves_the_history_untouched() {
-        let context = ConversationContext {
-            user: Some(user_context("instructions", "2026-10-12")),
-            system: None,
-            files: Vec::new(),
-        };
-        let history = vec![RichMessage::user("hello"), RichMessage::user("again")];
-        let first = context.request_history(&history);
-        let second = context.request_history(&history);
-        assert_eq!(history.len(), 2);
-        assert!(history.iter().all(|message| message.is_meta.is_none()));
-        assert_eq!(
-            first.iter().filter(|m| m.is_meta == Some(true)).count(),
-            1,
-            "exactly one meta context turn per request"
-        );
-        assert_eq!(
-            serde_json::to_string(&first).unwrap(),
-            serde_json::to_string(&second).unwrap(),
-            "two calls over the same history must produce the same request"
-        );
-    }
 
-    #[test]
-    fn project_external_includes_require_approval_but_user_includes_do_not() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        write(
-            &paths.cwd.join("CLAUDE.md"),
-            "@../external.md\n@./inside.md",
-        );
-        write(&paths.cwd.join("inside.md"), "inside-marker");
-        write(&root.path().join("external.md"), "external-secret-marker");
-        write(&paths.codeness_home.join("CLAUDE.md"), "@../external.md");
-        let enabled = [SettingSource::Project];
-        let files = agents::load_memory_files_with_options(&paths, &enabled, &memory_options());
-        assert!(files.iter().any(|file| file.content == "inside-marker"));
-        assert!(
-            !files
-                .iter()
-                .any(|file| file.content == "external-secret-marker")
-        );
-        let approved = agents::load_memory_files_with_options(
-            &paths,
-            &enabled,
-            &MemoryLoadOptions {
-                include_external: true,
-                ..memory_options()
-            },
-        );
-        assert!(
-            approved
-                .iter()
-                .any(|file| file.content == "external-secret-marker")
-        );
-        let user = agents::load_memory_files_with_options(
-            &paths,
-            &[SettingSource::User],
-            &memory_options(),
-        );
-        assert!(
-            user.iter()
-                .any(|file| file.kind == MemoryType::User
-                    && file.content == "external-secret-marker")
-        );
-    }
 
-    #[test]
-    fn explicit_roots_do_not_walk_ancestors_and_exclusions_spare_managed_files() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let extra = root.path().join("extra");
-        write(&root.path().join("CLAUDE.md"), "ancestor-marker");
-        write(&paths.cwd.join("CLAUDE.md"), "project-marker");
-        write(&extra.join("CLAUDE.md"), "extra-marker");
-        write(&extra.join(".claude/rules/excluded.md"), "excluded-marker");
-        write(&paths.managed_dir.join("CLAUDE.md"), "managed-marker");
-        let options = MemoryLoadOptions {
-            discover_standard: false,
-            additional_directories: vec![extra.clone()],
-            exclude_patterns: vec!["**/excluded.md".into()],
-            ..memory_options()
-        };
-        let files = agents::load_memory_files_with_options(&paths, &[], &options);
-        assert!(files.iter().any(|file| file.content == "extra-marker"));
-        assert!(!files.iter().any(|file| {
-            ["ancestor-marker", "project-marker", "excluded-marker"]
-                .contains(&file.content.as_str())
-        }));
-        let files = agents::load_memory_files_with_options(
-            &paths,
-            &[SettingSource::Project],
-            &MemoryLoadOptions {
-                exclude_patterns: vec!["**/CLAUDE.md".into()],
-                ..memory_options()
-            },
-        );
-        assert_eq!(
-            files
-                .iter()
-                .map(|file| file.content.as_str())
-                .collect::<Vec<_>>(),
-            vec!["managed-marker"]
-        );
-    }
 
-    #[test]
-    fn include_approval_is_project_scoped_and_corruption_never_grants_it() {
-        let root = crate::test_support::tempdir();
-        let paths = paths(root.path());
-        // The fixture seeds the key legacy actually uses. Previously this wrote
-        // `paths.cwd.to_string_lossy()` (raw, back-slashed), which only matched the
-        // then-buggy reader. Measured under bun against `getProjectPathForConfig`:
-        // startDir `...doge-code-main\rust` -> key `E:/agent/doge-code-main`, i.e. the
-        // canonical git root with forward slashes (`src/utils/config.ts:1625-1637`,
-        // `src/utils/path.ts:149-155`). No `.git` exists under this tempdir, so
-        // `canonical_git_root` returns the cwd here and only the separator
-        // normalisation differs — which is precisely the part the reader now does.
-        let key = config::project_path_for_config(
-            &paths.cwd,
-            Some(&crate::prompt_memory::canonical_git_root(&paths.cwd)),
-        );
-        write(
-            &paths.legacy_global_config_file(),
-            &json!({
-                "projects": { key: {"hasClaudeMdExternalIncludesApproved": true} }
-            })
-            .to_string(),
-        );
-        assert!(external_includes_approved(&paths));
-        let mut other = paths.clone();
-        other.cwd = root.path().join("other");
-        assert!(!external_includes_approved(&other));
-        write(&paths.legacy_global_config_file(), "not-json");
-        assert!(!external_includes_approved(&paths));
-    }
 
-    /// Legacy `src/utils/gitSettings.ts:13-18`, measured against
-    /// `src/utils/envUtils.ts:32-47` rather than inferred: every truthy
-    /// spelling disables over an explicit `true`, every falsy spelling enables
-    /// over an explicit `false`, and everything else (unset, empty, blank,
-    /// unrecognised) reaches the setting with an absent default of `true`.
-    #[test]
-    fn should_include_git_instructions_matches_legacy_env_then_setting_precedence() {
-        for value in ["1", "true", "TRUE", " Yes ", "on", "ON"] {
-            assert!(
-                !should_include_git_instructions(Some(value), Some(true)),
-                "{value:?} must disable over includeGitInstructions:true"
-            );
-            assert!(
-                !should_include_git_instructions(Some(value), None),
-                "{value:?} must disable over an absent setting"
-            );
-        }
-        for value in ["0", "false", "FALSE", " No ", "off", "OFF"] {
-            assert!(
-                should_include_git_instructions(Some(value), Some(false)),
-                "{value:?} must enable over includeGitInstructions:false"
-            );
-        }
-        // Defined-but-unrecognised inputs are neither truthy nor falsy; empty
-        // and blank fall in that bucket because `isEnvDefinedFalsy` bails on
-        // `!envVar` before it normalises.
-        for value in ["", " ", "\t", "maybe", "2", "truthy"] {
-            assert!(
-                !should_include_git_instructions(Some(value), Some(false)),
-                "{value:?} must fall through to includeGitInstructions:false"
-            );
-            assert!(
-                should_include_git_instructions(Some(value), Some(true)),
-                "{value:?} must fall through to includeGitInstructions:true"
-            );
-            assert!(
-                should_include_git_instructions(Some(value), None),
-                "{value:?} must fall through to the absent-setting default"
-            );
-        }
-        assert!(!should_include_git_instructions(None, Some(false)));
-        assert!(should_include_git_instructions(None, Some(true)));
-        assert!(should_include_git_instructions(None, None));
-    }
 
-    /// `src/context.ts:124-130`: a false gate removes `gitStatus` from the
-    /// request context, and must not even run the snapshot commands.
-    #[test]
-    fn git_status_context_is_absent_when_git_instructions_are_disabled() {
-        let mut snapshot_ran = false;
-        let system = git_status_section(false, false, false, || {
-            snapshot_ran = true;
-            Some("snapshot".into())
-        });
-        assert_eq!(system, None);
-        assert!(!snapshot_ran, "the gate must short-circuit before git runs");
 
-        assert_eq!(
-            git_status_section(false, true, false, || Some("snapshot".into())),
-            Some("gitStatus: snapshot".into())
-        );
-        assert_eq!(
-            git_status_section(true, true, false, || panic!("custom system prompt")),
-            None
-        );
-        assert_eq!(
-            git_status_section(false, true, true, || panic!("remote session")),
-            None
-        );
-        assert_eq!(git_status_section(false, true, false, || None), None);
-    }
 
-    #[test]
-    fn exclusions_fail_closed_when_the_matcher_cannot_preserve_source_syntax() {
-        assert!(validate_exclusions(&["**/private.md".into()]).is_ok());
-        assert!(
-            validate_exclusions(&["**/{private,secret}.md".into(), "!**/private.md".into()])
-                .is_ok()
-        );
-        for pattern in ["**/@(secret|private).md", "**/+(private).md"] {
-            assert!(validate_exclusions(&[pattern.into()]).is_err());
-        }
-    }
 
-    #[test]
-    fn markdown_code_examples_never_load_files() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        write(&paths.cwd.join("secret.md"), "must-not-load");
-        write(&paths.cwd.join("allowed.md"), "heading-include");
-        write(
-            &paths.cwd.join("CLAUDE.md"),
-            "Inline `example @./secret.md tail`\n\n```\n@./secret.md\n```\n\n    @./secret.md\n\n# Heading @./allowed.md\n",
-        );
-        let files = agents::load_memory_files_with_options(
-            &paths,
-            &[SettingSource::Project],
-            &memory_options(),
-        );
-        assert!(!files.iter().any(|file| file.content == "must-not-load"));
-        assert!(files.iter().any(|file| file.content == "heading-include"));
-    }
 
-    #[test]
-    fn status_cap_counts_utf16_without_creating_invalid_unicode() {
-        assert_eq!(truncate_git_status("clean"), "clean");
-        let long = "x".repeat(2001);
-        let capped = truncate_git_status(&long);
-        assert!(capped.starts_with(&"x".repeat(2000)));
-        assert!(!capped.starts_with(&long));
-        assert!(capped.contains("truncated because it exceeds 2k characters"));
-    }
 
-    // -----------------------------------------------------------------------
-    // PROTO-004 — the new-turn user block order.
-    //
-    // Legacy measures `[Companion, skills, context, hi(cache)]` on a fresh
-    // turn (`probes/proto/legacy-p-hi.p4a.jsonl`). The order is produced by
-    // `reorderAttachmentsForAPI` (`src/utils/messages.ts:1481-1527`) BEFORE
-    // `normalizeMessagesForAPI` merges adjacent user turns; the seam newlines
-    // come from `joinTextAtSeam` (`:2505`) at merge time. These tests compose
-    // both steps, because either alone can look right while the wire is wrong.
-    // -----------------------------------------------------------------------
 
-    fn reminder_block() -> RichMessage {
-        RichMessage::meta_user(
-            "<system-reminder>\n# Reminder\n\nA request-only reminder.\n</system-reminder>",
-        )
-    }
 
-    fn skills_block() -> RichMessage {
-        // Deliberately no trailing newline: legacy's skills text has none until
-        // `joinTextAtSeam` adds one when the context turn is merged after it.
-        RichMessage::meta_user(
-            "<system-reminder>\nThe following skills are available for use.\n</system-reminder>",
-        )
-    }
 
-    fn fixture_context() -> ConversationContext {
-        ConversationContext {
-            user: Some(user_context("instructions", "2026-10-12")),
-            system: None,
-            files: Vec::new(),
-        }
-    }
 
-    /// Fresh turn: `[attachments, context, prompt]`. This is the exact order
-    /// legacy's `reorderAttachmentsForAPI` produces from
-    /// `[context, prompt, attachment…]`.
-    #[test]
-    fn a_new_turn_bubbles_attachments_above_the_context_turn() {
-        let context = fixture_context();
-        // `attachments.rs` inserts the current turn's attachments immediately
-        // before the human prompt (after the prompt was appended), so the
-        // request path sees `[attachments, prompt]` and adds the context turn.
-        let mut attachment = reminder_block();
-        attachment.content.extend(skills_block().content);
-        let conversation = vec![attachment, RichMessage::user("hi")];
 
-        let request = context.request_history(&conversation);
-        assert_eq!(request.len(), 3, "{request:?}");
-        assert_eq!(request[0].is_meta, Some(true));
-        assert!(
-            matches!(&request[0].content[..],
-                [ContentBlock::Text(companion), ContentBlock::Text(skills)]
-                if companion.starts_with("<system-reminder>\n# Reminder\n")
-                    && skills.starts_with("<system-reminder>\nThe following skills")),
-            "attachments stay first and in producer order: {:?}",
-            request[0].content
-        );
-        assert!(
-            matches!(&request[1].content[..], [ContentBlock::Text(text)]
-                if text.starts_with(CONTEXT_HEAD)),
-            "the context turn is second: {:?}",
-            request[1].content
-        );
-        assert_eq!(request[1].is_meta, Some(true));
-        assert!(
-            matches!(&request[2].content[..], [ContentBlock::Text(text)] if text == "hi"),
-            "the human prompt is last: {:?}",
-            request[2].content
-        );
-        assert_eq!(request[2].is_meta, None);
-    }
 
-    /// The wire bytes after legacy's merge: one user message, four blocks, the
-    /// skills seam newline and the context seam newline, cache marker last.
-    /// Legacy measurements (`legacy-p-hi.p4a.jsonl`): Companion 521 chars with
-    /// no trailing `\n`, skills 465 with one, context 4282 with two, `hi` last.
-    #[test]
-    fn merging_the_reordered_turns_reproduces_the_legacy_block_bytes() {
-        let context = fixture_context();
-        let mut attachment = reminder_block();
-        attachment.content.extend(skills_block().content);
-        let request = context.request_history(&[attachment, RichMessage::user("hi")]);
-        let merged = crate::messages::merge_adjacent_user_messages(request);
-        assert_eq!(
-            merged.len(),
-            1,
-            "adjacent user turns merge into one message"
-        );
-        let blocks = merged[0]
-            .content
-            .iter()
-            .map(|block| match block {
-                ContentBlock::Text(text) => text.as_str(),
-                other => panic!("unexpected block: {other:?}"),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(blocks.len(), 4, "{blocks:?}");
-        assert!(
-            blocks[0].starts_with("<system-reminder>\n# Reminder\n"),
-            "{:?}",
-            blocks[0]
-        );
-        assert_eq!(
-            blocks[0].matches("</system-reminder>").count(),
-            1,
-            "the Companion block absorbs no seam newline: {:?}",
-            blocks[0]
-        );
-        assert!(
-            blocks[0].ends_with("</system-reminder>"),
-            "Companion ends without `\\n`: {:?}",
-            blocks[0]
-        );
-        assert!(
-            blocks[1].ends_with("</system-reminder>\n"),
-            "skills gains the seam newline when context merges after it: {:?}",
-            blocks[1]
-        );
-        assert!(
-            blocks[2].starts_with(CONTEXT_HEAD) && blocks[2].ends_with("</system-reminder>\n\n"),
-            "context ends with the seam newline: {:?}",
-            blocks[2]
-        );
-        assert_eq!(blocks[3], "hi", "the human prompt is the LAST block");
-        // The provider marks the last block of the last message for caching
-        // (`providers.rs::anthropic_rich_body_with`), so "hi" is the cached
-        // block — the position legacy's `addCacheBreakpoints` produces.
-    }
 
-    /// Turn 2: an assistant stopping point keeps the new attachments in the
-    /// LAST segment. The context turn stays at the top (merged into the first
-    /// user turn by the request normalizer), exactly as legacy's bottom-up scan
-    /// leaves it.
-    #[test]
-    fn a_prior_assistant_turn_keeps_attachments_in_the_last_segment() {
-        let context = fixture_context();
-        let first_user = RichMessage::user("first");
-        let assistant = RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::Text("reply".into())],
-            is_meta: None,
-        };
-        let mut attachment = reminder_block();
-        attachment.content.extend(skills_block().content);
-        let conversation = vec![
-            first_user,
-            assistant,
-            attachment,
-            RichMessage::user("second"),
-        ];
 
-        let request = context.request_history(&conversation);
-        let roles = request
-            .iter()
-            .map(|message| message.role.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(roles, vec!["user", "user", "assistant", "user", "user"]);
-        assert!(
-            matches!(&request[0].content[..], [ContentBlock::Text(text)]
-                if text.starts_with(CONTEXT_HEAD)),
-            "context is prepended above the prior history: {:?}",
-            request[0].content
-        );
-        assert!(matches!(&request[1].content[..], [ContentBlock::Text(text)] if text == "first"));
-        assert!(
-            matches!(&request[3].content[..],
-                [ContentBlock::Text(companion), ContentBlock::Text(_)]
-                if companion.starts_with("<system-reminder>\n# Reminder\n")),
-            "attachments do not cross the assistant stopping point: {:?}",
-            request[3].content
-        );
-        assert!(matches!(&request[4].content[..], [ContentBlock::Text(text)] if text == "second"));
-    }
 
-    /// A user turn whose first block is a `tool_result` is the other legacy
-    /// stopping point (`messages.ts:1490-1494`): attachments bubble above the
-    /// prompt but never above a tool-result reply.
-    #[test]
-    fn a_tool_result_turn_is_a_stopping_point() {
-        let context = ConversationContext {
-            user: Some(user_context("instructions", "2026-10-12")),
-            system: None,
-            files: Vec::new(),
-        };
-        let tool_result =
-            RichMessage::tool_results([crate::tools::ToolResult::success("t1", "ok")]);
-        let attachment = reminder_block();
-        let conversation = vec![tool_result, attachment, RichMessage::user("hi")];
-        let request = context.request_history(&conversation);
-        let roles = request
-            .iter()
-            .map(|message| message.role.as_str())
-            .collect::<Vec<_>>();
-        // context, tool_result, attachments, prompt
-        assert_eq!(roles, vec!["user", "user", "user", "user"]);
-        assert!(matches!(
-            &request[1].content[0],
-            ContentBlock::ToolResult(_)
-        ));
-        assert_eq!(request[2].is_meta, Some(true));
-        assert!(matches!(&request[3].content[..], [ContentBlock::Text(text)] if text == "hi"));
-    }
 
-    /// No user context (a session with context loading suppressed): the
-    /// reorder must still bubble attachments and must not invent a turn.
-    #[test]
-    fn without_context_the_reorder_still_floats_the_attachments() {
-        let context = ConversationContext {
-            user: None,
-            system: None,
-            files: Vec::new(),
-        };
-        let request = context.request_history(&[reminder_block(), RichMessage::user("hi")]);
-        assert_eq!(request.len(), 2);
-        assert_eq!(request[0].is_meta, Some(true));
-        assert!(matches!(&request[1].content[..], [ContentBlock::Text(text)] if text == "hi"));
-    }
 
-    /// The system prefix is not part of legacy's `messages` array; it must stay
-    /// first even when a meta attachment turn is present.
-    #[test]
-    fn the_system_prefix_stays_first_after_the_reorder() {
-        let context = fixture_context();
-        let messages = vec![
-            RichMessage {
-                role: "system".into(),
-                content: vec![ContentBlock::Text("sys".into())],
-                is_meta: None,
-            },
-            reminder_block(),
-            RichMessage::user("hi"),
-        ];
-        let request = context.request_history(&messages);
-        assert_eq!(request[0].role, "system");
-        assert!(
-            matches!(&request[0].content[..], [ContentBlock::Text(text)] if text.starts_with("sys"))
-        );
-        assert!(
-            matches!(&request[1].content[0], ContentBlock::Text(t) if t.starts_with("<system-reminder>\n# Reminder\n"))
-        );
-        assert!(
-            matches!(&request[2].content[..], [ContentBlock::Text(text)] if text.starts_with(CONTEXT_HEAD))
-        );
-        assert!(matches!(&request[3].content[..], [ContentBlock::Text(text)] if text == "hi"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

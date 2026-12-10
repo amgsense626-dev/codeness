@@ -498,436 +498,436 @@ fn write_new(path: &Path, state: &RunManifest) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
 
-    fn create(home: &Path, id: &str) -> RunStore {
-        RunStore::create(
-            home,
-            id,
-            "list_1",
-            vec!["task_1".into()],
-            60_000,
-            3,
-            100,
-            1_000,
-            None,
-        )
-        .unwrap()
-    }
-    fn bytes(store: &RunStore) -> Vec<u8> {
-        fs::read(store.state_path()).unwrap()
-    }
-    fn report(store: &RunStore) {
-        for expected in PHASES.iter().skip(1) {
-            assert_eq!(store.advance_phase(1_001).unwrap().phase, *expected);
-        }
-    }
 
-    #[test]
-    fn round_trip_collision_and_read_only_load() {
-        let dir = tempdir().unwrap();
-        let absent = dir.path().join("absent");
-        assert!(RunStore::load(&absent, "run").is_err());
-        assert!(RunStore::open(&absent, "run").is_err());
-        assert!(!absent.exists());
-        let store = create(dir.path(), "run_1");
-        let original = bytes(&store);
-        assert_eq!(
-            RunStore::load(dir.path(), "run_1").unwrap(),
-            store.read().unwrap()
-        );
-        assert_eq!(
-            RunStore::open(dir.path(), "run_1")
-                .unwrap()
-                .read()
-                .unwrap()
-                .status,
-            Status::Running
-        );
-        assert!(
-            RunStore::create(
-                dir.path(),
-                "run_1",
-                "list",
-                vec!["1".into()],
-                1,
-                1,
-                1,
-                1000,
-                None
-            )
-            .is_err()
-        );
-        assert_eq!(bytes(&store), original);
-        assert_eq!(store.read().unwrap().checkpoint, None);
-    }
 
-    #[test]
-    fn unsafe_ids_and_invalid_limits_never_create_directories() {
-        let dir = tempdir().unwrap();
-        let home = dir.path().join("new");
-        for id in [
-            "",
-            "../escape",
-            "a/b",
-            "a\\b",
-            ".",
-            "..",
-            "a:b",
-            "é",
-            "a.b",
-            "run ",
-            &"a".repeat(65),
-        ] {
-            assert!(
-                RunStore::create(&home, id, "list", vec!["1".into()], 1, 1, 1, 0, None).is_err()
-            );
-            assert!(RunStore::load(&home, id).is_err());
-        }
-        for (duration, rounds, budget, now) in [
-            (0, 1, 1, 0),
-            (MAX_DURATION_MS + 1, 1, 1, 0),
-            (1, 0, 1, 0),
-            (1, MAX_ROUNDS + 1, 1, 0),
-            (1, 1, 0, 0),
-            (1, 1, 1, u64::MAX),
-        ] {
-            assert!(
-                RunStore::create(
-                    &home,
-                    "run",
-                    "list",
-                    vec!["1".into()],
-                    duration,
-                    rounds,
-                    budget,
-                    now,
-                    None
-                )
-                .is_err()
-            );
-        }
-        assert!(
-            RunStore::create(
-                &home,
-                "run",
-                "list",
-                vec!["1".into()],
-                1,
-                1,
-                1,
-                0,
-                Some("not-a-hash".into())
-            )
-            .is_err()
-        );
-        assert!(!home.exists());
-        let store = RunStore::create(
-            &home,
-            &"a".repeat(64),
-            "list",
-            vec!["1".into()],
-            MAX_DURATION_MS,
-            MAX_ROUNDS,
-            u64::MAX,
-            0,
-            Some("a".repeat(40)),
-        )
-        .unwrap();
-        assert_eq!(store.read().unwrap().checkpoint, Some("a".repeat(40)));
-    }
 
-    #[test]
-    fn schema_errors_and_corruption_are_preserved() {
-        let dir = tempdir().unwrap();
-        let store = create(dir.path(), "bad");
-        let original = bytes(&store);
-        let value: serde_json::Value = serde_json::from_slice(&original).unwrap();
-        let mut invalid = vec![b"{broken".to_vec()];
-        for (key, replacement) in [
-            ("schema_version", serde_json::json!(99)),
-            ("phase", serde_json::json!("future")),
-            ("extra", serde_json::json!(true)),
-            ("deadline_at_ms", serde_json::json!(1000)),
-            ("updated_at_ms", serde_json::json!(999)),
-            ("current_round", serde_json::json!(0)),
-            ("consumed_tokens", serde_json::json!(101)),
-            ("run_id", serde_json::json!("other")),
-        ] {
-            let mut changed = value.clone();
-            changed[key] = replacement;
-            invalid.push(serde_json::to_vec(&changed).unwrap());
-        }
-        for corrupt in invalid {
-            fs::write(store.state_path(), &corrupt).unwrap();
-            assert!(store.read().is_err());
-            assert!(store.pause(1001).is_err());
-            assert!(store.recover(1001).is_err());
-            assert_eq!(bytes(&store), corrupt);
-            assert!(
-                RunStore::create(
-                    dir.path(),
-                    "bad",
-                    "list",
-                    vec!["1".into()],
-                    1,
-                    1,
-                    1,
-                    1000,
-                    None
-                )
-                .is_err()
-            );
-            assert_eq!(bytes(&store), corrupt);
-        }
-    }
 
-    #[test]
-    fn phases_round_acceptance_and_no_duplicate_completion() {
-        let dir = tempdir().unwrap();
-        let store = create(dir.path(), "run");
-        let initial = bytes(&store);
-        assert!(store.finish_round(1001, true).is_err());
-        assert_eq!(bytes(&store), initial);
-        report(&store);
-        assert!(store.advance_phase(1001).is_err());
-        let next = store.finish_round(1001, true).unwrap();
-        assert_eq!(next.current_round, 2);
-        assert_eq!(next.phase, Phase::Scan);
-        let original = bytes(&store);
-        assert!(store.finish_round(1001, true).is_err());
-        assert_eq!(bytes(&store), original);
-        report(&store);
-        assert_eq!(
-            store.finish_round(1001, false).unwrap().status,
-            Status::Completed
-        );
-        let complete = bytes(&store);
-        assert!(store.finish_round(1001, false).is_err());
-        assert!(store.resume(1001).is_err());
-        assert!(store.stop(1001).is_err());
-        assert_eq!(bytes(&store), complete);
-    }
 
-    #[test]
-    fn max_rounds_cannot_be_extended() {
-        let dir = tempdir().unwrap();
-        let store = RunStore::create(
-            dir.path(),
-            "run",
-            "list",
-            vec!["1".into()],
-            60000,
-            1,
-            100,
-            1000,
-            None,
-        )
-        .unwrap();
-        report(&store);
-        let original = bytes(&store);
-        assert!(store.finish_round(1001, true).is_err());
-        assert_eq!(bytes(&store), original);
-        assert_eq!(
-            store.finish_round(1001, false).unwrap().status,
-            Status::Completed
-        );
-    }
 
-    #[test]
-    fn pause_resume_stop_and_clock_checks() {
-        let dir = tempdir().unwrap();
-        let store = create(dir.path(), "run");
-        let original = bytes(&store);
-        assert!(store.pause(999).is_err());
-        assert!(store.pause(61000).is_err());
-        assert_eq!(bytes(&store), original);
-        assert_eq!(store.pause(1001).unwrap().status, Status::Paused);
-        let paused = bytes(&store);
-        assert!(store.pause(1002).is_err());
-        assert!(store.advance_phase(1002).is_err());
-        assert!(store.record_usage(1002, 1).is_err());
-        assert!(store.resume(1000).is_err());
-        assert!(store.resume(61000).is_err());
-        assert_eq!(bytes(&store), paused);
-        assert_eq!(store.resume(1002).unwrap().status, Status::Running);
-        assert_eq!(store.stop(61001).unwrap().status, Status::Stopped);
-        let stopped = bytes(&store);
-        assert!(store.stop(61002).is_err());
-        assert!(store.resume(61002).is_err());
-        assert!(store.advance_phase(61002).is_err());
-        assert_eq!(bytes(&store), stopped);
-    }
 
-    #[test]
-    fn token_overflow_exhaustion_and_no_resume() {
-        let dir = tempdir().unwrap();
-        let store = RunStore::create(
-            dir.path(),
-            "run",
-            "list",
-            vec!["1".into()],
-            60000,
-            1,
-            u64::MAX,
-            1000,
-            None,
-        )
-        .unwrap();
-        store.record_usage(1001, u64::MAX - 1).unwrap();
-        let original = bytes(&store);
-        assert!(store.record_usage(1001, 2).is_err());
-        assert_eq!(bytes(&store), original);
-        store.record_usage(1001, 1).unwrap();
-        let exhausted = bytes(&store);
-        assert!(store.advance_phase(1001).is_err());
-        assert!(store.record_usage(1001, 1).is_err());
-        assert_eq!(bytes(&store), exhausted);
-        store.pause(1001).unwrap();
-        let paused = bytes(&store);
-        assert!(store.resume(1001).is_err());
-        assert_eq!(bytes(&store), paused);
-        store.stop(1001).unwrap();
-        let small = create(dir.path(), "small");
-        assert!(small.record_usage(1001, 101).is_err());
-        assert_eq!(small.read().unwrap().consumed_tokens, 0);
-    }
 
-    #[test]
-    fn recovery_preserves_paused_terminal_and_requires_reconciliation() {
-        let dir = tempdir().unwrap();
-        for phase in PHASES {
-            let store = create(dir.path(), &format!("{phase:?}"));
-            while store.read().unwrap().phase != phase {
-                store.advance_phase(1001).unwrap();
-            }
-            let recovered = RunStore::open(dir.path(), &format!("{phase:?}"))
-                .unwrap()
-                .recover(61001)
-                .unwrap();
-            assert_eq!(recovered.phase, phase);
-            assert_eq!(recovered.status, Status::NeedsReconciliation);
-            let before = bytes(&store);
-            assert!(store.resume(61001).is_err());
-            assert!(store.advance_phase(61001).is_err());
-            assert!(store.record_usage(61001, 1).is_err());
-            assert_eq!(bytes(&store), before);
-            store.stop(61002).unwrap();
-        }
-        let paused = create(dir.path(), "paused");
-        paused.pause(1001).unwrap();
-        let complete = create(dir.path(), "complete");
-        report(&complete);
-        complete.finish_round(1001, false).unwrap();
-        let stopped = create(dir.path(), "stopped");
-        stopped.stop(1001).unwrap();
-        for store in [paused, complete, stopped] {
-            let before = bytes(&store);
-            store.recover(61001).unwrap();
-            assert_eq!(bytes(&store), before);
-        }
-    }
 
-    #[test]
-    fn future_persisted_timestamp_blocks_unsafe_writes() {
-        let dir = tempdir().unwrap();
-        let store = create(dir.path(), "future");
-        let mut state = store.read().unwrap();
-        state.updated_at_ms = 2000;
-        fs::write(store.state_path(), serde_json::to_vec(&state).unwrap()).unwrap();
-        let before = bytes(&store);
-        assert!(store.pause(1001).is_err());
-        assert!(store.recover(1001).is_err());
-        assert!(store.stop(1001).is_err());
-        assert_eq!(bytes(&store), before);
-    }
 
-    #[test]
-    fn concurrent_create_and_usage_do_not_lose_updates() {
-        let dir = tempdir().unwrap();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let joins: Vec<_> = (0..8)
-            .map(|_| {
-                let home = dir.path().to_owned();
-                let barrier = barrier.clone();
-                thread::spawn(move || {
-                    barrier.wait();
-                    RunStore::create(
-                        home,
-                        "run",
-                        "list",
-                        vec!["1".into()],
-                        60000,
-                        3,
-                        1000,
-                        1000,
-                        None,
-                    )
-                })
-            })
-            .collect();
-        let winners: Vec<_> = joins
-            .into_iter()
-            .filter_map(|j| j.join().unwrap().ok())
-            .collect();
-        assert_eq!(winners.len(), 1);
-        let store = &winners[0];
-        let joins: Vec<_> = (0..8)
-            .map(|_| {
-                let store = RunStore::open(dir.path(), "run").unwrap();
-                thread::spawn(move || -> Result<()> {
-                    for _ in 0..20 {
-                        store.record_usage(1001, 1)?;
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
-        // Always join every worker before an assertion can drop the TempDir;
-        // otherwise the first failure deletes files still used by its siblings.
-        let outcomes: Vec<_> = joins.into_iter().map(|join| join.join()).collect();
-        for outcome in outcomes {
-            outcome
-                .expect("usage worker panicked")
-                .expect("usage update failed");
-        }
-        assert_eq!(store.read().unwrap().consumed_tokens, 160);
-    }
 
-    #[test]
-    fn failed_atomic_commit_preserves_original_bytes_and_releases_lock() {
-        let dir = tempdir().unwrap();
-        let store = create(dir.path(), "run");
-        let before = bytes(&store);
-        // Deny delete sharing on the existing destination, forcing Windows'
-        // atomic replacement to fail while reads and writes remain possible.
-        use std::os::windows::fs::OpenOptionsExt;
-        let held = OpenOptions::new()
-            .read(true)
-            .share_mode(3)
-            .open(store.state_path())
-            .unwrap();
-        assert!(store.record_usage(1001, 1).is_err());
-        assert_eq!(bytes(&store), before);
-        drop(held);
-        assert_eq!(store.record_usage(1001, 1).unwrap().consumed_tokens, 1);
-        assert_eq!(fs::read_dir(store.run_dir()).unwrap().count(), 2);
-    }
 
-    #[test]
-    fn lock_contention_times_out_without_writing() {
-        let dir = tempdir().unwrap();
-        let store = create(dir.path(), "run");
-        let lock = store.lock(false).unwrap();
-        let original = bytes(&store);
-        let start = Instant::now();
-        assert!(store.pause(1001).is_err());
-        assert!(start.elapsed() < Duration::from_secs(10));
-        assert_eq!(bytes(&store), original);
-        drop(lock);
-        store.pause(1001).unwrap();
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

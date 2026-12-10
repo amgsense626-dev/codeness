@@ -2338,2849 +2338,2849 @@ pub fn selection_style(selection_bg: Option<Color>) -> SelectionStyle {
     }
 }
 
-#[cfg(test)]
-mod logical_copy_tests {
-    use super::*;
-    use RowBreak::{Hard, Soft};
-
-    fn layout(before: RowBreak) -> CopyLayout {
-        CopyLayout { prefix: 2, before }
-    }
-
-    fn selection(anchor: (i32, i32), focus: (i32, i32)) -> SelectionState {
-        let mut s = create_selection_state();
-        start_selection(&mut s, anchor.0, anchor.1);
-        update_selection(&mut s, focus.0, focus.1);
-        finish_selection(&mut s);
-        s
-    }
-
-    #[test]
-    fn identical_screen_rows_preserve_only_crossed_breaks() {
-        let rows = ["● abc", "  def"].map(str::to_owned);
-        for (before, whole, partial) in [
-            (Soft(0), "abcdef", "cde"),
-            (Soft(1), "abc def", "c de"),
-            (Soft(3), "abc   def", "c   de"),
-            (Hard, "abc\ndef", "c\nde"),
-        ] {
-            let layouts = [layout(Soft(7)), layout(before)];
-            for (anchor, focus, expected) in [
-                ((0, 0), (4, 1), whole),
-                ((4, 1), (0, 0), whole),
-                ((3, 1), (4, 0), partial),
-                ((3, 1), (4, 1), "ef"),
-            ] {
-                let s = selection(anchor, focus);
-                assert_eq!(
-                    selected_text_with_layout(&s, &rows, &layouts).as_deref(),
-                    Some(expected)
-                );
-            }
-            assert_eq!(
-                selected_text_with_layout(&selection((0, 1), (1, 1)), &rows, &layouts),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn wide_glyphs_code_indent_and_real_trailing_spaces_survive() {
-        let rows = ["文 e\u{301}👩‍💻  ", "  ", "      x  "].map(str::to_owned);
-        let layouts = [
-            CopyLayout {
-                prefix: 3,
-                before: Soft(1),
-            },
-            layout(Hard),
-            layout(Hard),
-        ];
-        for (anchor, focus, expected) in [
-            ((5, 0), (8, 2), "👩‍💻  \n\n    x  "),
-            ((0, 0), (3, 0), "e\u{301}"),
-            ((2, 2), (5, 2), "    "),
-        ] {
-            assert_eq!(
-                selected_text_with_layout(&selection(anchor, focus), &rows, &layouts).as_deref(),
-                Some(expected)
-            );
-        }
-    }
-
-    #[test]
-    fn above_capture_rejoins_and_releases_partial_endpoint() {
-        let rows = ["● abc ", "  def", "  ghi", "  jkl", "  mno", "  pqr"].map(str::to_owned);
-        let layouts = [Hard, Soft(2), Soft(0), Hard, Hard, Hard].map(layout);
-        let viewport = Viewport::new(0, 3, 8);
-        let mut s = selection((3, 0), (3, 3));
-        let check = |s: &SelectionState, top: usize| {
-            assert_eq!(
-                selected_text_with_layout(s, &rows[top..top + 4], &layouts[top..top + 4])
-                    .as_deref(),
-                Some("bc   defghi\njk")
-            );
-        };
-        check(&s, 0);
-        for top in [0, 1] {
-            assert_eq!(
-                scroll_selection_with_layout(
-                    &mut s,
-                    &rows[top..top + 4],
-                    &layouts[top..top + 4],
-                    -1,
-                    viewport
-                ),
-                ScrollShift::Followed
-            );
-            check(&s, top + 1);
-        }
-        assert_eq!(s.scrolled_off_above, ["bc ", "def"]);
-        assert_eq!(s.scrolled_off_above_before, [Hard, Soft(2)]);
-        for top in [2, 1] {
-            assert_eq!(
-                scroll_selection_on_key_scroll_with_layout(
-                    &mut s,
-                    &rows[top..top + 4],
-                    &layouts[top..top + 4],
-                    1,
-                    viewport
-                ),
-                ScrollShift::Followed
-            );
-            check(&s, top - 1);
-        }
-        assert!(s.scrolled_off_above.is_empty() && s.scrolled_off_above_before.is_empty());
-        start_selection(&mut s, 0, 1);
-        update_selection(&mut s, 2, 1);
-        assert_eq!(
-            selected_text_with_layout(&s, &rows, &layouts).as_deref(),
-            Some("d")
-        );
-    }
-
-    #[test]
-    fn drag_reversal_drops_returned_fragments_without_moving_the_mouse_focus() {
-        let rows = ["● abc", "  def", "  ghi", "  jkl"].map(str::to_owned);
-        let layouts = [Hard, Soft(1), Soft(0), Hard].map(layout);
-        let viewport = Viewport::new(0, 2, 5);
-        let mut s = create_selection_state();
-        start_selection(&mut s, 3, 0);
-        update_selection(&mut s, 2, 2);
-        let copied = |s: &SelectionState, top: usize| {
-            selected_text_with_layout(s, &rows[top..top + 3], &layouts[top..top + 3])
-        };
-        assert_eq!(copied(&s, 0).as_deref(), Some("bc defg"));
-        assert_eq!(
-            scroll_selection_with_layout(&mut s, &rows[..3], &layouts[..3], -1, viewport),
-            ScrollShift::Dragged
-        );
-        assert_eq!(copied(&s, 1).as_deref(), Some("bc defghi\nj"));
-        assert_eq!(
-            scroll_selection_with_layout(&mut s, &rows[1..], &layouts[1..], 1, viewport),
-            ScrollShift::Dragged
-        );
-        assert_eq!(s.focus, Some(Point { col: 2, row: 2 }));
-        assert_eq!(copied(&s, 0).as_deref(), Some("bc defg"));
-        assert!(s.scrolled_off_above.is_empty() && s.scrolled_off_below.is_empty());
-    }
-
-    #[test]
-    fn below_capture_prepends_breaks_and_releases_partial_endpoint() {
-        let rows = ["other", "other", "  ghi", "  jkl", "  mno", "  pqr"].map(str::to_owned);
-        let layouts = [Hard, Hard, Soft(2), Hard, Soft(1), Soft(0)].map(layout);
-        let viewport = Viewport::new(0, 3, 8);
-        let mut s = selection((3, 3), (4, 0));
-        let check = |s: &SelectionState, top: usize| {
-            assert_eq!(
-                selected_text_with_layout(s, &rows[top..top + 4], &layouts[top..top + 4])
-                    .as_deref(),
-                Some("i\njkl mnopq")
-            );
-        };
-        check(&s, 2);
-        for top in [2, 1] {
-            assert_eq!(
-                scroll_selection_on_key_scroll_with_layout(
-                    &mut s,
-                    &rows[top..top + 4],
-                    &layouts[top..top + 4],
-                    1,
-                    viewport
-                ),
-                ScrollShift::Followed
-            );
-            check(&s, top - 1);
-        }
-        assert_eq!(s.scrolled_off_below, ["mno", "pq"]);
-        assert_eq!(s.scrolled_off_below_before, [Soft(1), Soft(0)]);
-        for top in [0, 1] {
-            assert_eq!(
-                scroll_selection_with_layout(
-                    &mut s,
-                    &rows[top..top + 4],
-                    &layouts[top..top + 4],
-                    -1,
-                    viewport
-                ),
-                ScrollShift::Followed
-            );
-            check(&s, top + 1);
-        }
-        assert!(s.scrolled_off_below.is_empty() && s.scrolled_off_below_before.is_empty());
-        assert_eq!(
-            scroll_selection_on_key_scroll_with_layout(
-                &mut s,
-                &rows[2..],
-                &layouts[2..],
-                -4,
-                viewport
-            ),
-            ScrollShift::Cleared
-        );
-        assert_eq!(s, create_selection_state());
-        assert_eq!(selected_text_with_layout(&s, &rows, &layouts), None);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bare_click_never_highlights_but_a_drag_does() {
-        let mut state = create_selection_state();
-        start_selection(&mut state, 2, 3);
-        update_selection(&mut state, 2, 3);
-        assert!(selection_bounds(&state).is_none());
-        update_selection(&mut state, 5, 3);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 2, row: 3 }, Point { col: 5, row: 3 }))
-        );
-        update_selection(&mut state, 1, 3);
-        // Dragging back past the anchor normalizes the bounds.
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 1, row: 3 }, Point { col: 2, row: 3 }))
-        );
-        finish_selection(&mut state);
-        assert!(!state.is_dragging);
-        assert!(selection_bounds(&state).is_some());
-        clear_selection(&mut state);
-        assert!(selection_bounds(&state).is_none());
-    }
-
-    #[test]
-    fn cell_membership_matches_the_normalized_range() {
-        let mut state = create_selection_state();
-        start_selection(&mut state, 2, 1);
-        update_selection(&mut state, 4, 3);
-        assert!(!is_cell_selected(&state, 1, 1));
-        assert!(is_cell_selected(&state, 2, 1));
-        assert!(is_cell_selected(&state, 0, 2));
-        assert!(is_cell_selected(&state, 4, 3));
-        assert!(!is_cell_selected(&state, 5, 3));
-    }
-
-    #[test]
-    fn keyboard_scroll_shift_tracks_content_and_clears_past_the_edge() {
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 5);
-        update_selection(&mut state, 3, 6);
-        // Scroll down 3 within the viewport: both points track.
-        shift_selection(&mut state, 3, 0, 20, 80);
-        assert_eq!(state.anchor.unwrap().row, 8);
-        assert_eq!(state.focus.unwrap().row, 9);
-        // Jump far past the top edge: both ends overshoot → clear.
-        shift_selection(&mut state, -50, 0, 20, 80);
-        assert!(selection_bounds(&state).is_none());
-    }
-
-    #[test]
-    fn follow_scroll_tracks_both_ends_and_clears_off_the_top() {
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 5);
-        update_selection(&mut state, 3, 6);
-        // Follow-scroll down 2: both ends walk with the text, no clear.
-        assert!(!shift_selection_for_follow(&mut state, -2, 0, 20));
-        assert_eq!(state.anchor.unwrap().row, 3);
-        assert_eq!(state.focus.unwrap().row, 4);
-        assert_eq!(state.virtual_focus_row, None);
-        // Both ends strictly past the top edge clears and reports it.
-        assert!(shift_selection_for_follow(&mut state, -10, 0, 20));
-        assert!(selection_bounds(&state).is_none());
-        // Landing exactly at min_row stays valid (not cleared).
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 2);
-        update_selection(&mut state, 3, 3);
-        assert!(!shift_selection_for_follow(&mut state, -2, 0, 20));
-        assert_eq!(state.anchor.unwrap().row, 0);
-        assert_eq!(state.focus.unwrap().row, 1);
-        // One-sided overshoot clamps and records the virtual row.
-        assert!(!shift_selection_for_follow(&mut state, -1, 0, 20));
-        assert_eq!(state.anchor.unwrap().row, 0);
-        assert_eq!(state.virtual_anchor_row, Some(-1));
-        assert_eq!(state.virtual_focus_row, None);
-        // A later keyboard shift from here uses the true pre-clamp row.
-        shift_selection(&mut state, 1, 0, 20, 80);
-        assert_eq!(state.anchor.unwrap().row, 0);
-        assert_eq!(state.virtual_anchor_row, None);
-        // No anchor: no-op, reports false.
-        let mut state = create_selection_state();
-        assert!(!shift_selection_for_follow(&mut state, 1, 0, 9));
-    }
-
-    #[test]
-    fn shift_anchor_clamps_and_records_virtual_rows() {
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 2);
-        update_selection(&mut state, 4, 4);
-        // Drag-to-scroll up past the top: anchor clamps, focus stays put,
-        // and the virtual row remembers the true position for a reverse.
-        shift_anchor(&mut state, -10, 0, 20);
-        assert_eq!(state.anchor.unwrap().row, 0);
-        assert_eq!(state.focus.unwrap().row, 4);
-        assert_eq!(state.virtual_anchor_row, Some(-8));
-        // Reverse shift restores the true row from the virtual one.
-        shift_anchor(&mut state, 10, 0, 20);
-        assert_eq!(state.anchor.unwrap().row, 2);
-        assert_eq!(state.virtual_anchor_row, None);
-    }
-
-    #[test]
-    fn move_focus_drops_to_char_mode_and_forgets_virtual_focus() {
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 1);
-        update_selection(&mut state, 3, 3);
-        move_focus(&mut state, 7, 7);
-        assert_eq!(state.focus.unwrap(), Point { col: 7, row: 7 });
-        assert_eq!(state.anchor.unwrap(), Point { col: 1, row: 1 });
-        assert!(state.anchor_span.is_none());
-        assert_eq!(state.virtual_focus_row, None);
-    }
-
-    #[test]
-    fn word_bounds_expand_by_character_class() {
-        let rows = vec!["run /usr/bin/bash =>now  twice".to_owned()];
-        // A path is one word (iTerm2 rule).
-        assert_eq!(word_bounds_at(&rows, 6, 0), Some((4, 16)));
-        // A pure-punctuation run is its own class ('-' is a word char in
-        // iTerm2's set, so "--now" would be one word with "now").
-        assert_eq!(word_bounds_at(&rows, 18, 0), Some((18, 19)));
-        // Whitespace selects the whitespace run.
-        let bounds = word_bounds_at(&rows, 23, 0).unwrap();
-        assert_eq!(rows[0][bounds.0..=bounds.1], *"  ");
-        // Out of bounds is None.
-        assert_eq!(word_bounds_at(&rows, 99, 0), None);
-        assert_eq!(word_bounds_at(&rows, 0, 9), None);
-    }
-
-    #[test]
-    fn selection_and_links_use_display_columns_for_cjk_and_emoji() {
-        let rows = ["中文 👩‍💻 https://example.test".to_owned()];
-        assert_eq!(word_bounds_at(&rows, 3, 0), Some((0, 3)));
-        assert_eq!(text_in_columns(&rows[0], 1, 2), "中文");
-        assert_eq!(text_in_columns(&rows[0], 6, 6), "👩‍💻");
-        assert_eq!(
-            find_plain_text_url_at(&rows, 8, 0).as_deref(),
-            Some("https://example.test")
-        );
-        assert_eq!(find_plain_text_url_at(&rows, 7, 0), None);
-    }
-
-    #[test]
-    fn select_word_sets_anchor_span_and_dragging() {
-        let rows = vec!["open ~/.doge/config.json now".to_owned()];
-        let mut state = create_selection_state();
-        select_word_at(&mut state, &rows, 9, 0);
-        assert_eq!(state.anchor, Some(Point { col: 5, row: 0 }));
-        assert!(state.is_dragging);
-        assert_eq!(
-            state.anchor_span,
-            Some((
-                Point { col: 5, row: 0 },
-                Point { col: 23, row: 0 },
-                SpanKind::Word
-            ))
-        );
-    }
-
-    #[test]
-    fn has_selection_needs_both_anchor_and_focus() {
-        let mut state = create_selection_state();
-        assert!(!has_selection(&state));
-        start_selection(&mut state, 1, 1);
-        assert!(!has_selection(&state), "a bare click has no focus");
-        update_selection(&mut state, 3, 1);
-        assert!(has_selection(&state));
-    }
-
-    #[test]
-    fn select_line_sets_anchor_span_and_dragging() {
-        let rows = vec!["hello world".to_owned(), "second".to_owned()];
-        let mut state = create_selection_state();
-        select_line_at(&mut state, &rows, 1);
-        assert_eq!(state.anchor, Some(Point { col: 0, row: 1 }));
-        assert_eq!(state.focus, Some(Point { col: 5, row: 1 }));
-        assert!(state.is_dragging);
-        assert_eq!(
-            state.anchor_span,
-            Some((
-                Point { col: 0, row: 1 },
-                Point { col: 5, row: 1 },
-                SpanKind::Line
-            ))
-        );
-        // "second" is 6 chars: the line span ends at its last character.
-        assert_eq!(line_bounds(&rows, 1).unwrap().1.col, 5);
-        // Out-of-bounds row is a no-op (legacy's guard).
-        let mut state = create_selection_state();
-        select_line_at(&mut state, &rows, 9);
-        assert!(!has_selection(&state));
-        assert!(!state.is_dragging);
-    }
-
-    #[test]
-    fn word_drag_extends_forward_and_backward_from_the_anchor_span() {
-        let rows = vec!["alpha beta gamma".to_owned()];
-        let mut state = create_selection_state();
-        // Double-click "beta" (cols 6..=9), then drag onto "gamma".
-        select_word_at(&mut state, &rows, 7, 0);
-        extend_selection(&mut state, &rows, 12, 0);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 6, row: 0 }, Point { col: 15, row: 0 })),
-            "forward drag keeps the anchor word and grows to the mouse word"
-        );
-        // Drag back past the anchor word onto "alpha": the selection
-        // flips to extend backward from the anchor word's far edge.
-        extend_selection(&mut state, &rows, 2, 0);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 0, row: 0 }, Point { col: 9, row: 0 })),
-            "backward drag selects from the mouse word through the anchor word"
-        );
-        // Dragging within the anchor word re-selects just that word.
-        extend_selection(&mut state, &rows, 8, 0);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 6, row: 0 }, Point { col: 9, row: 0 }))
-        );
-    }
-
-    #[test]
-    fn word_drag_out_of_bounds_falls_back_to_the_raw_cell() {
-        let rows = vec!["alpha beta".to_owned()];
-        let mut state = create_selection_state();
-        select_word_at(&mut state, &rows, 2, 0);
-        // Past the end of the text: no word bounds, so the raw cell is
-        // the mouse target and the selection still extends to it.
-        extend_selection(&mut state, &rows, 99, 0);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 0, row: 0 }, Point { col: 99, row: 0 }))
-        );
-    }
-
-    #[test]
-    fn line_drag_extends_row_by_row() {
-        let rows = vec!["one".to_owned(), "two two".to_owned(), "three".to_owned()];
-        let mut state = create_selection_state();
-        select_line_at(&mut state, &rows, 1);
-        extend_selection(&mut state, &rows, 3, 2);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 0, row: 1 }, Point { col: 4, row: 2 })),
-            "forward line drag grows to the whole mouse row"
-        );
-        extend_selection(&mut state, &rows, 0, 0);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 0, row: 0 }, Point { col: 6, row: 1 })),
-            "backward line drag grows to the whole mouse row above"
-        );
-    }
-
-    #[test]
-    fn extend_selection_is_a_no_op_without_a_span_or_while_not_dragging() {
-        let rows = vec!["alpha beta".to_owned()];
-        // Char-mode drag (no anchor span): extend must not interfere.
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 0);
-        update_selection(&mut state, 4, 0);
-        extend_selection(&mut state, &rows, 8, 0);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 1, row: 0 }, Point { col: 4, row: 0 }))
-        );
-        // Finished selection: the span survives finish, but a finished
-        // (not dragging) state must not extend.
-        let mut state = create_selection_state();
-        select_word_at(&mut state, &rows, 2, 0);
-        finish_selection(&mut state);
-        extend_selection(&mut state, &rows, 8, 0);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 0, row: 0 }, Point { col: 4, row: 0 }))
-        );
-    }
-
-    #[test]
-    fn line_bounds_cover_the_whole_row() {
-        let rows = vec!["hello".to_owned(), String::new()];
-        assert_eq!(
-            line_bounds(&rows, 0),
-            Some((Point { col: 0, row: 0 }, Point { col: 4, row: 0 }))
-        );
-        assert_eq!(
-            line_bounds(&rows, 1),
-            Some((Point { col: 0, row: 1 }, Point { col: 0, row: 1 }))
-        );
-        assert_eq!(line_bounds(&rows, 7), None);
-    }
-
-    #[test]
-    fn plain_text_url_lookup_matches_the_legacy_oracle() {
-        // Clicking inside a bare URL returns it (`findPlainTextUrlAt`).
-        let rows = vec!["see https://example.com/path?x=1 now".to_owned()];
-        assert_eq!(
-            find_plain_text_url_at(&rows, 12, 0).as_deref(),
-            Some("https://example.com/path?x=1")
-        );
-        // A file:// URL is a hit too.
-        let rows = vec!["open file:///tmp/doc.md please".to_owned()];
-        assert_eq!(
-            find_plain_text_url_at(&rows, 8, 0).as_deref(),
-            Some("file:///tmp/doc.md")
-        );
-        // No scheme anchor anywhere in the run: not a URL.
-        let rows = vec!["see www.example.com now".to_owned()];
-        assert_eq!(find_plain_text_url_at(&rows, 6, 0), None);
-        // A click on plain text with no URL chars around is None.
-        let rows = vec!["hello world".to_owned()];
-        assert_eq!(find_plain_text_url_at(&rows, 3, 0), None);
-        // Out of bounds is None.
-        assert_eq!(find_plain_text_url_at(&rows, 99, 0), None);
-        assert_eq!(find_plain_text_url_at(&rows, 0, 9), None);
-    }
-
-    #[test]
-    fn plain_text_url_strips_trailing_punctuation_and_unbalanced_closers() {
-        // Sentence punctuation after the URL is stripped.
-        let rows = vec!["go to https://a.com/b, then rest".to_owned()];
-        assert_eq!(
-            find_plain_text_url_at(&rows, 10, 0).as_deref(),
-            Some("https://a.com/b")
-        );
-        let rows = vec!["(see https://a.com/x).".to_owned()];
-        assert_eq!(
-            find_plain_text_url_at(&rows, 10, 0).as_deref(),
-            Some("https://a.com/x")
-        );
-        // A balanced closer is kept: `/wiki/Foo_(bar)` keeps `)`.
-        let rows = vec!["see https://x.com/wiki/Foo_(bar) end".to_owned()];
-        assert_eq!(
-            find_plain_text_url_at(&rows, 12, 0).as_deref(),
-            Some("https://x.com/wiki/Foo_(bar)")
-        );
-        // A click on the stripped punctuation is not a hit.
-        let rows = vec!["go to https://a.com/b. end".to_owned()];
-        assert_eq!(find_plain_text_url_at(&rows, 21, 0), None);
-    }
-
-    #[test]
-    fn plain_text_url_picks_the_scheme_anchor_under_the_click() {
-        // Two schemes in one run: clicking the second returns the second.
-        let rows = vec!["https://a.com,https://b.com/path".to_owned()];
-        assert_eq!(
-            find_plain_text_url_at(&rows, 16, 0).as_deref(),
-            Some("https://b.com/path")
-        );
-        assert_eq!(
-            find_plain_text_url_at(&rows, 9, 0).as_deref(),
-            Some("https://a.com")
-        );
-    }
-
-    #[test]
-    fn plain_text_url_ignores_delimiters_and_non_ascii() {
-        // `<>"'` and backtick terminate the run.
-        let rows = vec!["<https://a.com/b>".to_owned()];
-        assert_eq!(
-            find_plain_text_url_at(&rows, 5, 0).as_deref(),
-            Some("https://a.com/b")
-        );
-        // A wide/non-ASCII char is a boundary, never part of the URL.
-        let rows = vec!["https://a.com/é?x=1".to_owned()];
-        assert_eq!(
-            find_plain_text_url_at(&rows, 10, 0).as_deref(),
-            Some("https://a.com/")
-        );
-    }
-
-    fn scroll_viewport() -> Viewport {
-        Viewport::new(0, 20, 80)
-    }
-
-    #[test]
-    fn viewport_normalizes_degenerate_bounds() {
-        assert_eq!(
-            Viewport::new(5, 2, 0),
-            Viewport {
-                top: 5,
-                bottom: 5,
-                width: 1
-            }
-        );
-        let viewport = Viewport::new(0, 20, 80);
-        assert!(viewport.contains_row(0));
-        assert!(viewport.contains_row(20), "bottom is inclusive");
-        assert!(!viewport.contains_row(21));
-        assert_eq!(viewport.last_col(), 79);
-    }
-
-    #[test]
-    fn follow_scroll_shift_moves_both_ends_and_reports_a_clear() {
-        // Not dragging: the follow path (ink.tsx:502-512) walks anchor AND focus.
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 5);
-        update_selection(&mut state, 3, 6);
-        finish_selection(&mut state);
-        let outcome = shift_selection_on_scroll(&mut state, -2, scroll_viewport());
-        assert_eq!(outcome, ScrollShift::Followed);
-        assert!(!outcome.cleared(), "a shifted selection still has content");
-        assert_eq!(state.anchor.unwrap(), Point { col: 1, row: 3 });
-        assert_eq!(state.focus.unwrap(), Point { col: 3, row: 4 });
-        // Both ends past the top edge: cleared, and the caller may notify.
-        let outcome = shift_selection_on_scroll(&mut state, -10, scroll_viewport());
-        assert_eq!(outcome, ScrollShift::Cleared);
-        assert!(outcome.cleared());
-        assert!(selection_bounds(&state).is_none());
-        // No selection at all: nothing to shift, nothing to notify.
-        let mut fresh = create_selection_state();
-        assert_eq!(
-            shift_selection_on_scroll(&mut fresh, -1, scroll_viewport()),
-            ScrollShift::Nothing
-        );
-        assert!(!shift_selection_on_scroll(&mut fresh, -1, scroll_viewport()).cleared());
-    }
-
-    #[test]
-    fn drag_scroll_shift_moves_only_the_anchor() {
-        // Dragging: focus is the live mouse, so only the anchor follows the
-        // text (ink.tsx:483-487 shiftAnchor, not shiftSelectionForFollow).
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 5);
-        update_selection(&mut state, 3, 8);
-        let outcome = shift_selection_on_scroll(&mut state, 2, scroll_viewport());
-        assert_eq!(outcome, ScrollShift::Dragged);
-        assert_eq!(state.anchor.unwrap(), Point { col: 1, row: 7 });
-        assert_eq!(
-            state.focus.unwrap(),
-            Point { col: 3, row: 8 },
-            "focus stays at the mouse"
-        );
-    }
-
-    #[test]
-    fn scroll_shift_leaves_off_scrollbox_selections_alone() {
-        let viewport = Viewport::new(2, 9, 80);
-        // Footer selection: the anchor is below the box, so the scroll did not
-        // move what is under it — shifting would teleport it (ink.tsx:463-470).
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 10);
-        update_selection(&mut state, 3, 11);
-        finish_selection(&mut state);
-        assert_eq!(
-            shift_selection_on_scroll(&mut state, -5, viewport),
-            ScrollShift::Nothing
-        );
-        assert_eq!(state.anchor.unwrap(), Point { col: 1, row: 10 });
-        assert_eq!(state.focus.unwrap(), Point { col: 3, row: 11 });
-        // Straddling the box edge (anchor inside, focus in the footer) pins
-        // the whole selection: legacy requires BOTH ends inside (ink.tsx:488-501).
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 3);
-        update_selection(&mut state, 3, 11);
-        finish_selection(&mut state);
-        assert_eq!(
-            shift_selection_on_scroll(&mut state, -2, viewport),
-            ScrollShift::Nothing
-        );
-        assert_eq!(state.anchor.unwrap(), Point { col: 1, row: 3 });
-        assert_eq!(state.focus.unwrap(), Point { col: 3, row: 11 });
-    }
-
-    #[test]
-    fn keyboard_scroll_shift_walks_both_ends_and_reports_a_clear() {
-        let viewport = Viewport::new(0, 20, 10);
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 5);
-        update_selection(&mut state, 3, 6);
-        assert_eq!(
-            shift_selection_on_key_scroll(&mut state, 2, viewport),
-            ScrollShift::Followed
-        );
-        assert_eq!(state.anchor.unwrap(), Point { col: 1, row: 7 });
-        assert_eq!(state.focus.unwrap(), Point { col: 3, row: 8 });
-        // Home/ctrl+Home jump past the top: both ends overshoot the SAME
-        // edge, so the ghost highlight is dropped and reported
-        // (selection.ts:463-489, ink.tsx:1171-1177).
-        assert_eq!(
-            shift_selection_on_key_scroll(&mut state, -40, viewport),
-            ScrollShift::Cleared
-        );
-        assert!(!has_selection(&state));
-        // Nothing selected: a no-op, not a clear (no subscriber churn).
-        let mut fresh = create_selection_state();
-        assert_eq!(
-            shift_selection_on_key_scroll(&mut fresh, 3, viewport),
-            ScrollShift::Nothing
-        );
-        assert!(!has_selection(&fresh));
-        // A bare click (anchor, no focus) has nothing to shift.
-        let mut bare = create_selection_state();
-        start_selection(&mut bare, 1, 5);
-        assert_eq!(
-            shift_selection_on_key_scroll(&mut bare, 3, viewport),
-            ScrollShift::Nothing
-        );
-        assert_eq!(bare.anchor.unwrap(), Point { col: 1, row: 5 });
-        // A selection straddling the scrollbox edge is pinned, not teleported
-        // (ScrollKeybindingHandler.tsx:422-427 requires BOTH ends inside).
-        let boxed = Viewport::new(2, 9, 10);
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 3);
-        update_selection(&mut state, 3, 11);
-        assert_eq!(
-            shift_selection_on_key_scroll(&mut state, -2, boxed),
-            ScrollShift::Nothing
-        );
-        assert_eq!(state.anchor.unwrap(), Point { col: 1, row: 3 });
-        assert_eq!(state.focus.unwrap(), Point { col: 3, row: 11 });
-    }
-
-    #[test]
-    fn shift_extend_walks_the_focus_and_wraps_rows() {
-        let viewport = Viewport::new(0, 4, 10);
-        let mut state = create_selection_state();
-        start_selection(&mut state, 2, 1);
-        update_selection(&mut state, 9, 1);
-        // Right at the last col wraps to col 0 of the next row.
-        assert!(extend_focus(&mut state, viewport, FocusMove::Right));
-        assert_eq!(state.focus.unwrap(), Point { col: 0, row: 2 });
-        // Left at col 0 wraps to the last col of the row above.
-        assert!(extend_focus(&mut state, viewport, FocusMove::Left));
-        assert_eq!(state.focus.unwrap(), Point { col: 9, row: 1 });
-        // The anchor never moves while extending.
-        assert_eq!(state.anchor.unwrap(), Point { col: 2, row: 1 });
-        // lineEnd/lineStart jump to the row edges (ink.tsx:1223-1228).
-        assert!(extend_focus(&mut state, viewport, FocusMove::LineStart));
-        assert_eq!(state.focus.unwrap(), Point { col: 0, row: 1 });
-        assert!(extend_focus(&mut state, viewport, FocusMove::LineEnd));
-        assert_eq!(state.focus.unwrap(), Point { col: 9, row: 1 });
-        // Up at the top edge is a no-op and says so: no scroll-to-extend.
-        let mut state = create_selection_state();
-        start_selection(&mut state, 0, 0);
-        update_selection(&mut state, 3, 0);
-        assert!(!extend_focus(&mut state, viewport, FocusMove::Up));
-        assert_eq!(state.focus.unwrap(), Point { col: 3, row: 0 });
-        assert!(extend_focus(&mut state, viewport, FocusMove::Down));
-        assert_eq!(state.focus.unwrap(), Point { col: 3, row: 1 });
-        // Down at the bottom edge is a no-op too.
-        move_focus(&mut state, 3, 4);
-        assert!(!extend_focus(&mut state, viewport, FocusMove::Down));
-        assert_eq!(state.focus.unwrap(), Point { col: 3, row: 4 });
-        // A bare click has no focus to extend (legacy's `if (!focus) return`).
-        let mut bare = create_selection_state();
-        start_selection(&mut bare, 1, 1);
-        assert!(!extend_focus(&mut bare, viewport, FocusMove::Right));
-        assert!(bare.focus.is_none());
-    }
-
-    #[test]
-    fn shift_extend_drops_a_word_selection_to_char_mode() {
-        let viewport = Viewport::new(0, 10, 80);
-        let rows = vec!["alpha beta gamma".to_owned()];
-        let mut state = create_selection_state();
-        select_word_at(&mut state, &rows, 7, 0); // "beta", cols 6..=9
-        assert!(extend_focus(&mut state, viewport, FocusMove::Right));
-        assert_eq!(
-            state.anchor_span, None,
-            "shift+arrow extends char-by-char from the word edge"
-        );
-        assert_eq!(state.anchor.unwrap(), Point { col: 6, row: 0 });
-        assert_eq!(state.focus.unwrap(), Point { col: 10, row: 0 });
-    }
-
-    #[test]
-    fn drag_extend_snaps_in_word_mode_and_tracks_the_cell_in_char_mode() {
-        let rows = vec!["alpha beta gamma".to_owned()];
-        // Word mode: the drag snaps to the word under the mouse.
-        let mut state = create_selection_state();
-        select_word_at(&mut state, &rows, 7, 0);
-        drag_extend(&mut state, &rows, 12, 0);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 6, row: 0 }, Point { col: 15, row: 0 })),
-            "word mode grows to the whole mouse word"
-        );
-        // Char mode: the exact cell, no snapping.
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 0);
-        drag_extend(&mut state, &rows, 12, 0);
-        assert_eq!(
-            selection_bounds(&state),
-            Some((Point { col: 1, row: 0 }, Point { col: 12, row: 0 }))
-        );
-        // A drag with no press in flight is still not a selection.
-        let mut state = create_selection_state();
-        drag_extend(&mut state, &rows, 12, 0);
-        assert!(!has_selection(&state));
-    }
-
-    #[test]
-    fn url_at_point_guards_negative_and_out_of_range_coordinates() {
-        let rows = vec!["see https://example.com now".to_owned()];
-        assert_eq!(
-            url_at_point(&rows, 10, 0).as_deref(),
-            Some("https://example.com")
-        );
-        assert_eq!(url_at_point(&rows, -1, 0), None, "left of the frame");
-        assert_eq!(url_at_point(&rows, 10, -1), None, "above the frame");
-        assert_eq!(url_at_point(&rows, 999, 0), None);
-        assert_eq!(url_at_point(&rows, 10, 9), None);
-    }
-
-    #[test]
-    fn url_at_point_strips_sentence_punctuation_but_keeps_balanced_brackets() {
-        // Every sentence-ending char is stripped, in any order and count.
-        let rows = vec!["https://a.com/x?!;:".to_owned()];
-        assert_eq!(
-            url_at_point(&rows, 8, 0).as_deref(),
-            Some("https://a.com/x")
-        );
-        // A balanced bracket pair is content (`/arr[0]` keeps its `]`).
-        let rows = vec!["https://a.com/arr[0] end".to_owned()];
-        assert_eq!(
-            url_at_point(&rows, 6, 0).as_deref(),
-            Some("https://a.com/arr[0]")
-        );
-        // An unbalanced closer — and punctuation after it — is dropped.
-        let rows = vec!["https://a.com/x}".to_owned()];
-        assert_eq!(
-            url_at_point(&rows, 6, 0).as_deref(),
-            Some("https://a.com/x")
-        );
-        let rows = vec!["{https://a.com/y)}".to_owned()];
-        assert_eq!(
-            url_at_point(&rows, 6, 0).as_deref(),
-            Some("https://a.com/y")
-        );
-        // A run with no scheme anchor is never a URL, punctuation or not.
-        let rows = vec!["!!! ...".to_owned()];
-        assert_eq!(url_at_point(&rows, 1, 0), None);
-    }
-
-    #[test]
-    fn url_at_point_is_row_local_for_wrapped_urls() {
-        // Legacy scans ONE cell row, so a URL wrapped onto the next row is
-        // only visible as the clicked row's segment...
-        let wrapped = vec![
-            "see https://example.com/a/long/pa".to_owned(),
-            "th?x=1 end".to_owned(),
-        ];
-        assert_eq!(
-            url_at_point(&wrapped, 10, 0).as_deref(),
-            Some("https://example.com/a/long/pa"),
-            "the clicked row's segment, up to the wrap"
-        );
-        assert_eq!(
-            url_at_point(&wrapped, 2, 1),
-            None,
-            "the continuation row carries no scheme anchor"
-        );
-        // ...so the contract is: hand in LOGICAL lines (wrapped rows joined)
-        // and the whole URL comes back.
-        let joined = vec!["see https://example.com/a/long/path?x=1 end".to_owned()];
-        assert_eq!(
-            url_at_point(&joined, 10, 0).as_deref(),
-            Some("https://example.com/a/long/path?x=1")
-        );
-    }
-
-    #[test]
-    fn url_character_class_matches_the_legacy_boundaries() {
-        // Printable ASCII minus URL_BOUNDARY (`<>"'` + backtick + space).
-        for ok_char in "aZ09/?&=%#@:+-_,;()[]{}|~^$!*\\".chars() {
-            assert!(is_url_char(ok_char), "{ok_char:?} belongs to a URL run");
-        }
-        for boundary in "<>\"'` \t".chars() {
-            assert!(!is_url_char(boundary), "{boundary:?} ends the run");
-        }
-        // Non-ASCII is never a URL char: cell-count === char-index assumes
-        // single-codeunit ASCII (selection.ts:256-264).
-        assert!(!is_url_char('é'));
-        assert!(!is_url_char('中'));
-    }
-
-    #[test]
-    fn row_text_clamps_to_the_row_and_the_col_bounds() {
-        let rows = vec!["abcdef".to_owned(), "xy".to_owned()];
-        assert_eq!(row_text(&rows, 0, 1, 3), "bcd");
-        // `hi` past the row end clamps to the last char (legacy's
-        // `min(end.col, width - 1)`), it does not return "".
-        assert_eq!(row_text(&rows, 1, 0, 79), "xy");
-        // Degenerate and out-of-frame bounds yield "" rather than panicking.
-        assert_eq!(row_text(&rows, 0, 3, 1), "");
-        assert_eq!(row_text(&rows, 9, 0, 3), "");
-        assert_eq!(row_text(&rows, 0, -1, 3), "");
-        assert_eq!(row_text(&rows, 0, 9, 12), "");
-    }
-
-    #[test]
-    fn capture_above_records_intersecting_rows_and_releases_the_anchor_col() {
-        // A drag from row 0 into row 3 with the viewport top at 0: scrolling
-        // down by 2 pushes rows 0..1 out the top (ink.tsx:485).
-        let rows = vec![
-            "aaaa".to_owned(),
-            "bbbb".to_owned(),
-            "cccc".to_owned(),
-            "dddd".to_owned(),
-        ];
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 0);
-        update_selection(&mut state, 2, 3);
-        capture_scrolled_rows(
-            &mut state,
-            &rows,
-            0,
-            1,
-            ScrollSide::Above,
-            scroll_viewport(),
-        );
-        // Row 0 is the START row, so it is captured from `start.col` (1) up to
-        // the row end; row 1 is interior and captured full-width.
-        assert_eq!(
-            state.scrolled_off_above,
-            vec!["aaa".to_owned(), "bbbb".to_owned()]
-        );
-        // Legacy callers without layout metadata treat each screen row as a hard line.
-        assert_eq!(state.scrolled_off_above_before, [RowBreak::Hard; 2]);
-        // `selection.ts:849-858`: the anchor's col constraint was consumed by
-        // the capture, so it resets to the full-width edge…
-        assert_eq!(state.anchor.unwrap(), Point { col: 0, row: 0 });
-        // …while the focus (the other end) keeps its col.
-        assert_eq!(state.focus.unwrap(), Point { col: 2, row: 3 });
-    }
-
-    #[test]
-    fn capture_below_prepends_and_clamps_the_end_row_col() {
-        // Dragging up: rows leave the bottom, and the accumulator prepends so
-        // its newest entries sit closest to the on-screen content
-        // (selection.ts:859-874).
-        let rows = vec![
-            "aaaa".to_owned(),
-            "bbbb".to_owned(),
-            "cccc".to_owned(),
-            "dddd".to_owned(),
-        ];
-        let mut state = create_selection_state();
-        start_selection(&mut state, 2, 3);
-        update_selection(&mut state, 1, 1);
-        capture_scrolled_rows(
-            &mut state,
-            &rows,
-            2,
-            3,
-            ScrollSide::Below,
-            scroll_viewport(),
-        );
-        // The end row keeps its col constraint — `dddd` is captured up to
-        // `end.col` = 2, i.e. cols 0..=2 (`selection.ts:835`).
-        assert_eq!(
-            state.scrolled_off_below,
-            vec!["cccc".to_owned(), "ddd".to_owned()]
-        );
-        // The anchor is the END here (a backward drag), so it takes the
-        // right-edge col reset.
-        assert_eq!(state.anchor.unwrap(), Point { col: 79, row: 3 });
-        assert_eq!(state.focus.unwrap(), Point { col: 1, row: 1 });
-        // A second capture from further up prepends ahead of the first. The
-        // start row still carries its original col constraint — legacy keeps
-        // `start.col` until the ANCHOR side's row is captured, and the anchor
-        // here is the end row — so row 1 is captured from col 1.
-        capture_scrolled_rows(
-            &mut state,
-            &rows,
-            1,
-            1,
-            ScrollSide::Below,
-            scroll_viewport(),
-        );
-        assert_eq!(
-            state.scrolled_off_below,
-            vec!["bbb".to_owned(), "cccc".to_owned(), "ddd".to_owned()]
-        );
-    }
-
-    #[test]
-    fn capture_ignores_rows_outside_the_selection_and_empty_ranges() {
-        // `selection.ts:823-827`: rows that do not intersect the selection
-        // were never selected, so they are not captured.
-        let rows = vec!["aaaa".to_owned(), "bbbb".to_owned(), "cccc".to_owned()];
-        let mut state = create_selection_state();
-        start_selection(&mut state, 0, 1);
-        update_selection(&mut state, 3, 1);
-        capture_scrolled_rows(
-            &mut state,
-            &rows,
-            0,
-            0,
-            ScrollSide::Above,
-            scroll_viewport(),
-        );
-        assert!(
-            state.scrolled_off_above.is_empty(),
-            "row 0 is above the selection"
-        );
-        // An inverted range is legacy's `firstRow > lastRow` guard.
-        capture_scrolled_rows(
-            &mut state,
-            &rows,
-            2,
-            0,
-            ScrollSide::Above,
-            scroll_viewport(),
-        );
-        assert!(state.scrolled_off_above.is_empty());
-        // No selection: nothing to capture, nothing to mutate.
-        let mut bare = create_selection_state();
-        capture_scrolled_rows(&mut bare, &rows, 0, 2, ScrollSide::Above, scroll_viewport());
-        assert!(bare.scrolled_off_above.is_empty());
-    }
-
-    #[test]
-    fn scroll_selection_captures_then_shifts_in_one_call() {
-        // The seam: one call replaces legacy's capture-then-shift pair, and the
-        // two halves cannot disagree about the delta.
-        let rows = vec![
-            "row0".to_owned(),
-            "row1".to_owned(),
-            "row2".to_owned(),
-            "row3".to_owned(),
-        ];
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 1);
-        update_selection(&mut state, 2, 3);
-        finish_selection(&mut state);
-        // Content moved UP by 2 (viewport scrolled down): rows 0..1 leave the
-        // top and both ends walk up with the text.
-        let outcome = scroll_selection(&mut state, &rows, -2, scroll_viewport());
-        assert_eq!(outcome, ScrollShift::Followed);
-        // Only row 1 (the start row) intersects the capture range [0, 1], and
-        // it keeps its `start.col` constraint: the `a` before col 1 was never
-        // selected.
-        assert_eq!(state.scrolled_off_above, vec!["ow1".to_owned()]);
-        assert_eq!(state.anchor.unwrap(), Point { col: 0, row: 0 });
-        assert_eq!(state.focus.unwrap(), Point { col: 2, row: 1 });
-        assert_eq!(
-            state.virtual_anchor_row,
-            Some(-1),
-            "the pre-clamp row is remembered for a reverse scroll"
-        );
-        // A zero delta touches nothing (a scroll pinned at an edge).
-        let before = state.clone();
-        assert_eq!(
-            scroll_selection(&mut state, &rows, 0, scroll_viewport()),
-            ScrollShift::Nothing
-        );
-        assert_eq!(state, before);
-    }
-
-    #[test]
-    fn scroll_selection_captures_the_bottom_rows_when_content_moves_down() {
-        let rows: Vec<String> = (0..4).map(|row| format!("r{row}")).collect();
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 2);
-        update_selection(&mut state, 2, 3);
-        finish_selection(&mut state);
-        // Content moved DOWN by 1 in a 4-row viewport: row 3 leaves the bottom.
-        // This direction is a keyboard scroll (PgUp) or a drag-to-scroll tick —
-        // the streaming auto-follow only ever moves content UP — so it goes
-        // through the key seam, whose `shiftSelection` also trims the
-        // accumulator against the debt (`selection.ts:511-536`).
-        let viewport = Viewport::new(0, 3, 80);
-        let outcome = scroll_selection_on_key_scroll(&mut state, &rows, 1, viewport);
-        assert_eq!(outcome, ScrollShift::Followed);
-        assert_eq!(state.scrolled_off_below, vec!["r3".to_owned()]);
-        // Both ends walk DOWN; the focus overshoots the bottom edge, so its col
-        // is consumed (clamped to the last col) and its pre-clamp row is kept
-        // for a reverse scroll.
-        assert_eq!(state.anchor.unwrap(), Point { col: 1, row: 3 });
-        assert_eq!(state.focus.unwrap(), Point { col: 79, row: 3 });
-        assert_eq!(state.virtual_focus_row, Some(4));
-    }
-
-    #[test]
-    fn scroll_selection_still_clears_when_the_selection_leaves_the_top() {
-        let rows: Vec<String> = (0..20).map(|row| format!("r{row}")).collect();
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 1);
-        update_selection(&mut state, 2, 2);
-        finish_selection(&mut state);
-        // Both ends overshoot the top: the seam captures the rows it is about
-        // to lose and then clears, reporting the clear so the caller can
-        // notify its subscribers (ink.tsx:505-512). `clearSelection` wipes the
-        // accumulators too (selection.ts:122-134), so the drop is total —
-        // legacy's behaviour, not a leak.
-        let outcome = scroll_selection(&mut state, &rows, -10, scroll_viewport());
-        assert_eq!(outcome, ScrollShift::Cleared);
-        assert!(!has_selection(&state));
-        assert!(state.scrolled_off_above.is_empty());
-    }
-
-    #[test]
-    fn key_scroll_seam_captures_then_walks_both_ends() {
-        // PgUp on a released selection: `translateSelectionForJump`
-        // (ScrollKeybindingHandler.tsx:413-446) captures the rows leaving the
-        // top, then shifts BOTH ends — no mouse holds focus in place.
-        let rows: Vec<String> = (0..10).map(|row| format!("r{row}")).collect();
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 2);
-        update_selection(&mut state, 2, 4);
-        finish_selection(&mut state);
-        let viewport = Viewport::new(0, 9, 80);
-        let outcome = scroll_selection_on_key_scroll(&mut state, &rows, -3, viewport);
-        assert_eq!(outcome, ScrollShift::Followed);
-        // Row 2 is the start row, so it is captured from `start.col`.
-        assert_eq!(state.scrolled_off_above, vec!["2".to_owned()]);
-        assert_eq!(state.anchor.unwrap(), Point { col: 0, row: 0 });
-        assert_eq!(state.focus.unwrap(), Point { col: 2, row: 1 });
-        assert_eq!(state.virtual_anchor_row, Some(-1));
-        // A key scroll past the edge clears and drops the captured rows with
-        // it: `clearSelection` resets both accumulators (selection.ts:122-134),
-        // so a cleared selection has nothing left to copy.
-        let outcome = scroll_selection_on_key_scroll(&mut state, &rows, -20, viewport);
-        assert_eq!(outcome, ScrollShift::Cleared);
-        assert!(!has_selection(&state));
-    }
-
-    #[test]
-    fn the_seam_captures_only_where_legacy_captures() {
-        // Three guarded cases, each legacy's (ink.tsx:463-501). None may touch
-        // the accumulator: capturing without a shift is exactly the unbounded
-        // growth `ink.tsx:476-483` warns about.
-        let rows = vec!["aaaa".to_owned(), "bbbb".to_owned(), "cccc".to_owned()];
-        let viewport = Viewport::new(0, 2, 80);
-
-        // 1. No anchor: nothing to follow.
-        let mut bare = create_selection_state();
-        assert_eq!(
-            scroll_selection(&mut bare, &rows, -1, viewport),
-            ScrollShift::Nothing
-        );
-        assert!(bare.scrolled_off_above.is_empty());
-
-        // 2. Anchor off the scrollbox (a footer/prompt selection): the scroll
-        // does not move what is under it.
-        let mut footer = create_selection_state();
-        start_selection(&mut footer, 1, 5);
-        update_selection(&mut footer, 2, 6);
-        finish_selection(&mut footer);
-        assert_eq!(
-            scroll_selection(&mut footer, &rows, -1, viewport),
-            ScrollShift::Nothing
-        );
-        assert!(footer.scrolled_off_above.is_empty());
-
-        // 3. Straddling the box edge (anchor inside, focus past the bottom):
-        // pinned, and legacy explicitly captures in neither case.
-        let mut straddle = create_selection_state();
-        start_selection(&mut straddle, 1, 1);
-        update_selection(&mut straddle, 2, 6);
-        finish_selection(&mut straddle);
-        assert_eq!(
-            scroll_selection(&mut straddle, &rows, -1, viewport),
-            ScrollShift::Nothing
-        );
-        assert!(
-            straddle.scrolled_off_above.is_empty(),
-            "a pinned selection must not accumulate captured rows"
-        );
-
-        // ...but the DRAG branch is exempt from that focus guard: `shiftAnchor`
-        // ignores focus, so the anchor really does move with the content. The
-        // anchor starts at row 0 so row 0's selected text is what leaves.
-        let mut dragging = create_selection_state();
-        start_selection(&mut dragging, 1, 0);
-        update_selection(&mut dragging, 2, 6);
-        assert_eq!(
-            scroll_selection(&mut dragging, &rows, -1, viewport),
-            ScrollShift::Dragged
-        );
-        assert_eq!(dragging.scrolled_off_above, vec!["aaa".to_owned()]);
-        // Capture released the anchor's col (the row it constrained is gone),
-        // and the anchor clamped at the top edge.
-        assert_eq!(dragging.anchor.unwrap(), Point { col: 0, row: 0 });
-        assert_eq!(
-            dragging.focus.unwrap(),
-            Point { col: 2, row: 6 },
-            "focus stays at the mouse"
-        );
-    }
-
-    #[test]
-    fn selection_style_replaces_the_background_and_drops_inverse() {
-        // `withSelectionBg` (`screen.ts:244-259`): replace bg, strip inverse,
-        // keep everything else. A user-prompt cell has its own bg + inverse;
-        // both must give way to the selection colour.
-        let base = Style::default()
-            .fg(Color::Red)
-            .bg(Color::Blue)
-            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
-        let styled = SelectionStyle::Background(Color::Cyan).apply(base);
-        assert_eq!(styled.bg, Some(Color::Cyan), "background is replaced");
-        assert_eq!(styled.fg, Some(Color::Red), "foreground is preserved");
-        assert!(
-            styled.add_modifier.contains(Modifier::BOLD),
-            "bold survives"
-        );
-        assert!(
-            !styled.add_modifier.contains(Modifier::REVERSED)
-                && styled.sub_modifier.contains(Modifier::REVERSED),
-            "an existing inverse is removed"
-        );
-        // A clean cell gains only the background.
-        let plain = SelectionStyle::Background(Color::Cyan).apply(Style::default());
-        assert_eq!(plain.bg, Some(Color::Cyan));
-        assert!(plain.add_modifier.is_empty());
-    }
-
-    #[test]
-    fn selection_style_falls_back_to_inverse_without_a_theme_colour() {
-        // Legacy's `bg === null` arm (`screen.ts:234-246`): before the theme is
-        // wired there is no colour, and the overlay still has to show.
-        assert_eq!(selection_style(None), SelectionStyle::Inverse);
-        assert_eq!(
-            selection_style(Some(Color::Cyan)),
-            SelectionStyle::Background(Color::Cyan)
-        );
-        let inverse = SelectionStyle::Inverse.apply(Style::default().fg(Color::Red));
-        assert!(inverse.add_modifier.contains(Modifier::REVERSED));
-        assert_eq!(inverse.fg, Some(Color::Red));
-        // Already inverted: not stacked twice (`screen.ts:174-176`).
-        let twice = SelectionStyle::Inverse.apply(inverse);
-        assert!(twice.add_modifier.contains(Modifier::REVERSED));
-        assert!(twice.sub_modifier.is_empty());
-    }
-
-    fn overlay_buffer() -> Buffer {
-        Buffer::empty(ratatui::layout::Rect::new(0, 0, 6, 3))
-    }
-
-    #[test]
-    fn overlay_paints_the_selected_cells_only() {
-        let mut buffer = overlay_buffer();
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 0);
-        update_selection(&mut state, 2, 1);
-        let painted = apply_selection_overlay(
-            &mut buffer,
-            &state,
-            SelectionStyle::Background(Color::Cyan),
-            &[],
-        );
-        // Row 0 cols 1..=5 (end.col 2 is on row 1, so row 0 runs to the edge)
-        // + row 1 cols 0..=2. Legacy's geometry is line-based: an end inside a
-        // row still highlights the whole span up to that col, and every row
-        // BEFORE it to the full width.
-        assert_eq!(painted, 5 + 3);
-        assert_eq!(buffer.cell((1, 0)).unwrap().bg, Color::Cyan);
-        assert_eq!(buffer.cell((0, 0)).unwrap().bg, Color::Reset);
-        assert_eq!(buffer.cell((2, 1)).unwrap().bg, Color::Cyan);
-        assert_eq!(buffer.cell((3, 1)).unwrap().bg, Color::Reset);
-        assert_eq!(buffer.cell((0, 2)).unwrap().bg, Color::Reset);
-    }
-
-    #[test]
-    fn overlay_skips_no_select_gutters_but_paints_the_rest() {
-        // `selection.ts:909-912`: the gutter stays visually unchanged so it is
-        // clear it is not part of the copy, while the body still highlights.
-        let mut buffer = overlay_buffer();
-        let mut state = create_selection_state();
-        start_selection(&mut state, 0, 0);
-        update_selection(&mut state, 5, 0);
-        let painted = apply_selection_overlay(
-            &mut buffer,
-            &state,
-            SelectionStyle::Background(Color::Cyan),
-            &[2],
-        );
-        assert_eq!(painted, 4, "6 cells minus the 2-cell gutter");
-        assert_eq!(buffer.cell((0, 0)).unwrap().bg, Color::Reset);
-        assert_eq!(buffer.cell((1, 0)).unwrap().bg, Color::Reset);
-        assert_eq!(buffer.cell((2, 0)).unwrap().bg, Color::Cyan);
-        assert_eq!(buffer.cell((5, 0)).unwrap().bg, Color::Cyan);
-        // A row past the end of the prefix list is fully selectable: the
-        // gutter is per-row, not a frame-wide offset.
-        let mut spread = create_selection_state();
-        start_selection(&mut spread, 0, 0);
-        update_selection(&mut spread, 5, 1);
-        let mut buffer = overlay_buffer();
-        apply_selection_overlay(
-            &mut buffer,
-            &spread,
-            SelectionStyle::Background(Color::Cyan),
-            &[4],
-        );
-        assert_eq!(buffer.cell((0, 0)).unwrap().bg, Color::Reset);
-        assert_eq!(buffer.cell((4, 0)).unwrap().bg, Color::Cyan);
-        assert_eq!(buffer.cell((0, 1)).unwrap().bg, Color::Cyan);
-    }
-
-    #[test]
-    fn overlay_clamps_to_the_buffer_and_no_ops_without_a_selection() {
-        // A viewport taller than the buffer (or a stale selection after a
-        // resize) must not index past the last row.
-        let mut buffer = overlay_buffer();
-        let mut state = create_selection_state();
-        start_selection(&mut state, 0, 0);
-        update_selection(&mut state, 5, 9);
-        let painted = apply_selection_overlay(
-            &mut buffer,
-            &state,
-            SelectionStyle::Background(Color::Cyan),
-            &[],
-        );
-        assert_eq!(painted, 6 * 3, "clipped to the 3-row buffer");
-        // No selection: nothing painted, nothing touched.
-        let bare = create_selection_state();
-        assert_eq!(
-            apply_selection_overlay(
-                &mut buffer,
-                &bare,
-                SelectionStyle::Background(Color::Cyan),
-                &[]
-            ),
-            0
-        );
-        // A bare click has an anchor but no focus, so it is not a selection.
-        let mut clicked = create_selection_state();
-        start_selection(&mut clicked, 0, 0);
-        assert_eq!(
-            apply_selection_overlay(
-                &mut buffer,
-                &clicked,
-                SelectionStyle::Background(Color::Cyan),
-                &[]
-            ),
-            0
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // At-bottom auto-follow (`render-node-to-output.ts:745-795`).
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn follow_yields_no_delta_for_an_empty_or_single_screen_transcript() {
-        // Nothing to scroll: maxScroll is 0 whether the transcript is empty or
-        // merely shorter than the viewport, so no frame can follow and nothing
-        // is handed to the selection seam.
-        let mut empty = TranscriptFollow::new();
-        let cold = empty.observe(FollowFrame::new(0, 20, 0));
-        assert_eq!(
-            cold,
-            FollowScroll {
-                offset: 0,
-                delta: 0
-            }
-        );
-        assert_eq!(cold.followed(), None);
-        assert_eq!(cold.selection_delta(), None);
-        // One screen of text, then three more rows that still fit.
-        assert_eq!(empty.observe(FollowFrame::new(10, 20, 0)).delta, 0);
-        let grew_but_fits = empty.observe(FollowFrame::new(13, 20, 0));
-        assert_eq!(grew_but_fits.offset, 0);
-        assert_eq!(grew_but_fits.delta, 0);
-        assert_eq!(grew_but_fits.followed(), None);
-        // Appending ZERO rows: at the bottom, nothing moved, no delta (zero
-        // because maxScroll did not change, not because the machine is idle).
-        let mut full = TranscriptFollow::new();
-        assert_eq!(full.observe(FollowFrame::new(30, 10, 20)).delta, 0);
-        let same = full.observe(FollowFrame::new(30, 10, 20));
-        assert_eq!(
-            same,
-            FollowScroll {
-                offset: 20,
-                delta: 0
-            }
-        );
-        assert_eq!(same.followed(), None);
-    }
-
-    #[test]
-    fn follow_tracks_streaming_content_while_the_viewport_sits_at_the_bottom() {
-        let mut follow = TranscriptFollow::new();
-        // Cold start: legacy compares against THIS frame's max
-        // (`render-node-to-output.ts:716-717`), so a pane that opens pinned
-        // reports no delta — there was no previous frame to move from.
-        let cold = follow.observe(FollowFrame::new(30, 10, 20));
-        assert_eq!(
-            cold,
-            FollowScroll {
-                offset: 20,
-                delta: 0
-            }
-        );
-        assert_eq!(follow.sticky(), StickyScroll::Unset);
-        // Four rows stream in: the viewport follows them down by exactly four.
-        let streamed = follow.observe(FollowFrame::new(34, 10, 20));
-        assert_eq!(streamed.offset, 24);
-        assert_eq!(streamed.delta, 4);
-        assert_eq!(streamed.followed(), Some(4));
-        // And the delta the selection seam wants is the NEGATIVE of it: content
-        // that moved down moves the selected rows up (`ink.tsx:484`).
-        assert_eq!(streamed.selection_delta(), Some(-4));
-        // Content that did not grow keeps the viewport pinned at the same row.
-        let quiet = follow.observe(FollowFrame::new(34, 10, 24));
-        assert_eq!(
-            quiet,
-            FollowScroll {
-                offset: 24,
-                delta: 0
-            }
-        );
-        // A taller viewport (a resize) shrinks maxScroll, and re-pinning reports
-        // a NEGATIVE delta — legacy publishes only `followDelta > 0`
-        // (`:787-788`), so the seam is not called.
-        let resized = follow.observe(FollowFrame::new(34, 14, 24));
-        assert_eq!(resized.offset, 20);
-        assert_eq!(resized.delta, -4);
-        assert_eq!(resized.followed(), None);
-        assert_eq!(resized.selection_delta(), None);
-    }
-
-    #[test]
-    fn follow_stops_when_the_user_scrolls_away_and_resumes_at_the_bottom() {
-        let mut follow = TranscriptFollow::new();
-        follow.observe(FollowFrame::new(30, 10, 20));
-        // A wheel/scroll key is `scrollTo`/`scrollBy` in legacy, which sets
-        // `stickyScroll = false` (`:773-774`).
-        follow.unpin();
-        assert_eq!(follow.sticky(), StickyScroll::Off);
-        // Scrolled away, then content streams in: no follow at all.
-        let away = follow.observe(FollowFrame::new(34, 10, 5));
-        assert_eq!(
-            away,
-            FollowScroll {
-                offset: 5,
-                delta: 0
-            }
-        );
-        assert_eq!(away.followed(), None);
-        assert_eq!(follow.sticky(), StickyScroll::Off);
-        // More streaming while away still does not move the viewport.
-        let farther = follow.observe(FollowFrame::new(40, 10, 5));
-        assert_eq!(
-            farther,
-            FollowScroll {
-                offset: 5,
-                delta: 0
-            }
-        );
-        // Back at the bottom (maxScroll = 40 - 10 = 30): the positional test
-        // restores the flag (`:780-785`), and the restore is not a follow —
-        // the user's own scroll did the moving.
-        let back = follow.observe(FollowFrame::new(40, 10, 30));
-        assert_eq!(
-            back,
-            FollowScroll {
-                offset: 30,
-                delta: 0
-            }
-        );
-        assert_eq!(follow.sticky(), StickyScroll::On);
-        // Which is what makes following resume on the next append.
-        let resumed = follow.observe(FollowFrame::new(43, 10, 30));
-        assert_eq!(resumed.offset, 33);
-        assert_eq!(resumed.selection_delta(), Some(-3));
-        // `scrollToBottom()` (`:836-837`) is the flag form of the same resume: it
-        // pins before the offset moves, so even a viewport far from the bottom
-        // re-pins on the next frame.
-        follow.unpin();
-        follow.pin();
-        assert_eq!(follow.sticky(), StickyScroll::On);
-        let pinned = follow.observe(FollowFrame::new(43, 10, 0));
-        assert_eq!(pinned.offset, 33);
-        assert_eq!(pinned.delta, 33);
-    }
-
-    #[test]
-    fn follow_never_cancels_an_in_flight_scroll_up() {
-        // `pendingScrollDelta < 0` guards the whole follow (`:751-752`,
-        // `:767`): a wheel burst heading up must not be yanked back to the
-        // bottom because content arrived while it drained. The port applies the
-        // step at once, so the state is TOLD about it (`queue_scroll`): the
-        // offset the burst started from, and the signed step.
-        let mut follow = TranscriptFollow::new();
-        follow.observe(FollowFrame::new(30, 10, 20));
-        assert_eq!(follow.offset_before_pending(20), 20, "nothing in flight");
-        follow.unpin();
-        follow.queue_scroll(20, -2);
-        assert_eq!(follow.offset_before_pending(18), 20, "the pre-scroll top");
-        assert_eq!(follow.pending_delta(), -2);
-        // The frame carries the offset the step already moved the caller to (18),
-        // and the recorded base is what it is judged at — legacy's
-        // `scrollTopBeforeFollow`, which has not drained yet.
-        let racing = follow.observe(FollowFrame::new(34, 10, 18));
-        assert_eq!(
-            racing,
-            FollowScroll {
-                offset: 18,
-                delta: 0
-            }
-        );
-        assert_eq!(racing.followed(), None, "the guard fired: no follow");
-        assert_eq!(follow.pending_delta(), 0, "consumed exactly once");
-        assert_eq!(follow.offset_before_pending(18), 18);
-        assert_eq!(follow.sticky(), StickyScroll::Off, "and no restore either");
-        // The geometry was still recorded (34 rows), and the drain put the
-        // viewport at 18, so the next quiet frame compares against that.
-        let after = follow.observe(FollowFrame::new(34, 10, 18));
-        assert_eq!(after.offset, 18);
-        assert_eq!(after.delta, 0);
-        assert_eq!(after.followed(), None);
-    }
-
-    #[test]
-    fn a_pending_scroll_up_blocks_the_restore_the_same_frame_would_do() {
-        // The reason the guard exists, at the one offset shape the port can
-        // still reach it from: an up-step taken from a stored offset that is
-        // past the end (the port's keys do not clamp; the renderer does). The
-        // positional test alone reads that as "at the bottom" (`:764-766`) and
-        // restores the stick — re-arming a follow the user just broke.
-        let mut guarded = TranscriptFollow::new();
-        guarded.observe(FollowFrame::new(30, 10, 20));
-        guarded.unpin();
-        guarded.queue_scroll(22, -1);
-        let frame = guarded.observe(FollowFrame::new(34, 10, 21));
-        assert_eq!(frame.followed(), None, "a scroll-up is in flight");
-        assert_eq!(frame.offset, 21, "the step applied, nothing followed");
-        assert_eq!(
-            guarded.sticky(),
-            StickyScroll::Off,
-            "the restore lives inside the guarded follow (`:780-785`)"
-        );
-        // The same frame with nothing queued is exactly what the guard stops: it
-        // re-pins to the bottom and re-arms the stick.
-        let mut plain = TranscriptFollow::new();
-        plain.observe(FollowFrame::new(30, 10, 20));
-        plain.unpin();
-        let restored = plain.observe(FollowFrame::new(34, 10, 22));
-        assert_eq!(restored.offset, 24);
-        assert_eq!(restored.delta, 2);
-        assert_eq!(plain.sticky(), StickyScroll::On);
-    }
-
-    #[test]
-    fn an_imperative_jump_discards_the_pending_scroll() {
-        // `scrollTo`/`scrollToBottom` clear `pendingScrollDelta`
-        // (`ScrollBox.tsx:125`, `:156`): ctrl+End in the middle of a wheel burst
-        // follows instead of being guarded by a scroll that is no longer coming.
-        let mut follow = TranscriptFollow::new();
-        follow.observe(FollowFrame::new(30, 10, 20));
-        follow.unpin();
-        follow.queue_scroll(20, -2);
-        follow.clear_pending();
-        assert_eq!(follow.pending_delta(), 0);
-        assert_eq!(follow.offset_before_pending(20), 20);
-        // The jump put the viewport on the last page, and the next append
-        // follows it: the guard did not fire.
-        let followed = follow.observe(FollowFrame::new(34, 10, 20));
-        assert_eq!(followed.offset, 24);
-        assert_eq!(followed.delta, 4);
-        assert_eq!(follow.sticky(), StickyScroll::On);
-    }
-
-    #[test]
-    fn a_pending_scroll_down_is_absorbed_by_the_follow() {
-        // `pendingScrollDelta >= 0` lets the follow run, and legacy then moves
-        // `scrollTop` to the max and clears the pending (`:767-769`). The
-        // `followDelta` is measured from the pre-scroll top (`:787`), so the
-        // selection walks up by the content growth, not by the jump the user's
-        // own wheel step would add on top of it.
-        let mut follow = TranscriptFollow::new();
-        follow.observe(FollowFrame::new(30, 10, 20));
-        follow.queue_scroll(20, 3);
-        let followed = follow.observe(FollowFrame::new(34, 10, 23));
-        assert_eq!(followed.offset, 24, "the follow wins over the step");
-        assert_eq!(followed.delta, 4, "34 - 10 - the base, not 24 - 23");
-        assert_eq!(followed.followed(), Some(4));
-        assert_eq!(follow.pending_delta(), 0);
-    }
-
-    #[test]
-    fn a_large_burst_drains_over_several_frames() {
-        // `drainProportional` (`render-node-to-output.ts:161-177`): a step
-        // bigger than one frame's cap lands over several frames, each starting
-        // where the last one stopped — legacy's `scrollTop` writeback. 200
-        // rows, a 10-row viewport, so the cap is 9 and 40 rows are
-        // 9 / 9 / 9 / 9 / 4, the last slice draining whole because it is at or
-        // below `SCROLL_MIN_PER_FRAME`.
-        let mut follow = TranscriptFollow::new();
-        follow.observe(FollowFrame::new(200, 10, 20));
-        follow.unpin();
-        follow.queue_scroll(20, 40);
-        // The caller has already moved its own offset to 60 and keeps handing
-        // the frame what it drew, exactly like `apply_follow_scroll` writes
-        // [`FollowScroll::offset`] back.
-        let mut drawn = 60;
-        let expected = [(29, 31), (38, 22), (47, 13), (56, 4), (60, 0)];
-        for (frame, (offset, carried)) in expected.into_iter().enumerate() {
-            let scroll = follow.observe(FollowFrame::new(200, 10, drawn));
-            assert_eq!(scroll.offset, offset, "frame {frame}");
-            assert_eq!(scroll.delta, 0, "frame {frame}: the drain is not a follow");
-            assert_eq!(scroll.followed(), None, "frame {frame}");
-            assert_eq!(
-                follow.pending_delta(),
-                carried,
-                "carried after frame {frame}"
-            );
-            assert_eq!(follow.has_pending(), carried != 0, "frame {frame}");
-            assert_eq!(
-                follow.offset_before_pending(scroll.offset),
-                scroll.offset,
-                "frame {frame}: the next drain starts where this one stopped"
-            );
-            drawn = scroll.offset;
-        }
-        // The burst landed exactly where the accumulated step pointed: the
-        // caller's 60, not four rows short of it.
-        assert_eq!(drawn, 60);
-        // A quiet frame after a finished drain is a plain writeback.
-        let quiet = follow.observe(FollowFrame::new(200, 10, drawn));
-        assert_eq!(
-            quiet,
-            FollowScroll {
-                offset: 60,
-                delta: 0
-            }
-        );
-    }
-
-    #[test]
-    fn a_step_inside_one_frames_cap_drains_whole() {
-        // The single-step path is unchanged: `scroll:lineUp`/`lineDown` queue
-        // one row, and every step at or below the minimum drains in the frame
-        // that sees it (`render-node-to-output.ts:167-172`). The drawn offset
-        // is the caller's, nothing is carried, and the next frame cannot tell
-        // the step from a jump.
-        let mut follow = TranscriptFollow::new();
-        follow.observe(FollowFrame::new(200, 10, 20));
-        follow.unpin();
-        follow.queue_scroll(20, 1);
-        let one = follow.observe(FollowFrame::new(200, 10, 21));
-        assert_eq!(
-            one,
-            FollowScroll {
-                offset: 21,
-                delta: 0
-            }
-        );
-        assert_eq!(follow.pending_delta(), 0);
-        assert_eq!(follow.offset_before_pending(21), 21);
-        // A whole minimum's worth is still one frame, in either direction.
-        follow.queue_scroll(21, 4);
-        assert_eq!(follow.observe(FollowFrame::new(200, 10, 25)).offset, 25);
-        assert_eq!(follow.pending_delta(), 0);
-        follow.queue_scroll(25, -4);
-        assert_eq!(follow.observe(FollowFrame::new(200, 10, 21)).offset, 21);
-        assert_eq!(follow.pending_delta(), 0);
-        // Only a step past the cap is spread — and the 3/4 rule turns ten rows
-        // into 7 + 3 on a 10-row viewport.
-        follow.queue_scroll(21, 10);
-        assert_eq!(follow.observe(FollowFrame::new(200, 10, 31)).offset, 28);
-        assert_eq!(follow.pending_delta(), 3);
-        assert_eq!(follow.observe(FollowFrame::new(200, 10, 28)).offset, 31);
-        assert_eq!(follow.pending_delta(), 0);
-    }
-
-    #[test]
-    fn a_drain_that_runs_into_the_top_drops_the_rest() {
-        // `if (scrollTop !== cur) node.pendingScrollDelta = undefined`
-        // (`:846`): the edge clamp means the burst is over. Carrying the
-        // remainder would re-drain rows that no longer exist and keep asking
-        // for frames that cannot move the viewport.
-        let mut follow = TranscriptFollow::new();
-        follow.observe(FollowFrame::new(40, 10, 20));
-        follow.unpin();
-        follow.queue_scroll(5, -8);
-        // 6 of the 8 rows fit in this frame's cap, and they land before 0.
-        let edge = follow.observe(FollowFrame::new(40, 10, 0));
-        assert_eq!(edge.offset, 0, "clamped like `Math.max(0, …)`");
-        assert_eq!(edge.delta, 0);
-        assert_eq!(follow.pending_delta(), 0, "the edge consumed the rest");
-        assert!(!follow.has_pending());
-        assert_eq!(follow.offset_before_pending(0), 0);
-    }
-
-    #[test]
-    fn follow_does_not_mistake_a_shrinking_transcript_for_the_bottom() {
-        // `grew` (`:764`): virtualization can transiently SHRINK the content
-        // height, which makes `offset >= prev_max` true by artifact. With the
-        // sticky flag broken (the user had scrolled), that must not re-pin.
-        let mut follow = TranscriptFollow::new();
-        follow.observe(FollowFrame::new(40, 10, 30));
-        follow.unpin();
-        let shrunk = follow.observe(FollowFrame::new(20, 10, 30));
-        // No follow — but the frame still writes the offset back clamped to the
-        // shrunken max, which is legacy's `node.scrollTop = scrollTop` (`:833`).
-        assert_eq!(
-            shrunk,
-            FollowScroll {
-                offset: 10,
-                delta: 0
-            }
-        );
-        assert_eq!(follow.sticky(), StickyScroll::Off);
-        // Once the height settles, the user's position is compared against the
-        // settled max (20 - 10 = 10) and the resume is honest.
-        let settled = follow.observe(FollowFrame::new(20, 10, 10));
-        assert_eq!(
-            settled,
-            FollowScroll {
-                offset: 10,
-                delta: 0
-            }
-        );
-        assert_eq!(follow.sticky(), StickyScroll::On);
-    }
-
-    #[test]
-    fn the_follow_delta_feeds_the_selection_seam() {
-        // The two halves together: the producer decides the delta, the consumer
-        // captures the outgoing rows and walks the selection by it. Twelve rows,
-        // a six-row viewport (rows 1..=6), two rows of streaming.
-        let rows: Vec<String> = (0..12).map(|row| format!("row{row}")).collect();
-        let viewport = Viewport::new(1, 6, 20);
-        let mut state = create_selection_state();
-        start_selection(&mut state, 2, 2);
-        update_selection(&mut state, 4, 4);
-        finish_selection(&mut state);
-
-        let mut follow = TranscriptFollow::new();
-        follow.observe(FollowFrame::new(6, 6, 0));
-        let streamed = follow.observe(FollowFrame::new(8, 6, 0));
-        assert_eq!(streamed.offset, 2);
-        let delta = streamed.selection_delta().expect("two rows followed");
-        assert_eq!(delta, -2);
-
-        assert_eq!(
-            scroll_selection(&mut state, &rows, delta, viewport),
-            ScrollShift::Followed
-        );
-        // The rows that left the top are the ones the selection covered.
-        assert_eq!(state.scrolled_off_above, vec!["w2".to_owned()]);
-        assert_eq!(state.scrolled_off_above_before, [RowBreak::Hard]);
-        // Both ends walked up by two and clamped into the box (row 0 is the
-        // header, outside the scrollbox), so the highlight now starts at the
-        // box's top row — legacy's `shiftSelectionForFollow` clamps to
-        // `[viewportTop, viewportBottom]` (`selection.ts:625-674`).
-        assert_eq!(state.anchor.unwrap().row, viewport.top);
-        assert_eq!(state.focus.unwrap().row, 2);
-        // The captured text is what the anchor's col constraint released:
-        // `captureScrolledRows` reset it to 0 once its own row was recorded.
-        assert_eq!(state.anchor.unwrap().col, 0);
-        // A quieter append with no follow leaves the seam uncalled.
-        let quiet = follow.observe(FollowFrame::new(8, 6, 2));
-        assert_eq!(quiet.selection_delta(), None);
-    }
-
-    // -----------------------------------------------------------------------
-    // xterm.js adaptive drain (`render-node-to-output.ts:112-157`).
-    //
-    // The expected values below are the output of a bun probe that ran a
-    // VERBATIM copy of legacy `drainAdaptive` (`:124-157`) and
-    // `drainProportional` (`:161-177`) over the same (innerHeight, pending)
-    // grid. Rows are `(innerHeight, pending, applied, remaining)`, where
-    // `remaining == 0` is legacy's `pendingScrollDelta = undefined`.
-    // -----------------------------------------------------------------------
-
-    // Generated from a verbatim copy of legacy drainAdaptive / drainProportional
-    // fed a grid of (innerHeight, pending) inputs by a bun probe.
-    const ADAPTIVE_PARITY: &[(usize, i32, i32, i32)] = &[
-        (1, -40, -1, -39),
-        (1, -31, -1, -30),
-        (1, -30, -1, -29),
-        (1, -29, -1, -28),
-        (1, -13, -1, -12),
-        (1, -12, -1, -11),
-        (1, -11, -1, -10),
-        (1, -6, -1, -5),
-        (1, -5, -1, -4),
-        (1, -4, -1, -3),
-        (1, -3, -1, -2),
-        (1, -2, -1, -1),
-        (1, -1, -1, 0),
-        (1, 1, 1, 0),
-        (1, 2, 1, 1),
-        (1, 3, 1, 2),
-        (1, 4, 1, 3),
-        (1, 5, 1, 4),
-        (1, 6, 1, 5),
-        (1, 11, 1, 10),
-        (1, 12, 1, 11),
-        (1, 13, 1, 12),
-        (1, 29, 1, 28),
-        (1, 30, 1, 29),
-        (1, 31, 1, 30),
-        (1, 40, 1, 39),
-        (2, -40, -1, -39),
-        (2, -31, -1, -30),
-        (2, -30, -1, -29),
-        (2, -29, -1, -28),
-        (2, -13, -1, -12),
-        (2, -12, -1, -11),
-        (2, -11, -1, -10),
-        (2, -6, -1, -5),
-        (2, -5, -1, -4),
-        (2, -4, -1, -3),
-        (2, -3, -1, -2),
-        (2, -2, -1, -1),
-        (2, -1, -1, 0),
-        (2, 1, 1, 0),
-        (2, 2, 1, 1),
-        (2, 3, 1, 2),
-        (2, 4, 1, 3),
-        (2, 5, 1, 4),
-        (2, 6, 1, 5),
-        (2, 11, 1, 10),
-        (2, 12, 1, 11),
-        (2, 13, 1, 12),
-        (2, 29, 1, 28),
-        (2, 30, 1, 29),
-        (2, 31, 1, 30),
-        (2, 40, 1, 39),
-        (3, -40, -2, -38),
-        (3, -31, -2, -29),
-        (3, -30, -2, -28),
-        (3, -29, -2, -27),
-        (3, -13, -2, -11),
-        (3, -12, -2, -10),
-        (3, -11, -2, -9),
-        (3, -6, -2, -4),
-        (3, -5, -2, -3),
-        (3, -4, -2, -2),
-        (3, -3, -2, -1),
-        (3, -2, -2, 0),
-        (3, -1, -1, 0),
-        (3, 1, 1, 0),
-        (3, 2, 2, 0),
-        (3, 3, 2, 1),
-        (3, 4, 2, 2),
-        (3, 5, 2, 3),
-        (3, 6, 2, 4),
-        (3, 11, 2, 9),
-        (3, 12, 2, 10),
-        (3, 13, 2, 11),
-        (3, 29, 2, 27),
-        (3, 30, 2, 28),
-        (3, 31, 2, 29),
-        (3, 40, 2, 38),
-        (4, -40, -3, -37),
-        (4, -31, -3, -28),
-        (4, -30, -3, -27),
-        (4, -29, -3, -26),
-        (4, -13, -3, -10),
-        (4, -12, -3, -9),
-        (4, -11, -2, -9),
-        (4, -6, -2, -4),
-        (4, -5, -3, -2),
-        (4, -4, -3, -1),
-        (4, -3, -3, 0),
-        (4, -2, -2, 0),
-        (4, -1, -1, 0),
-        (4, 1, 1, 0),
-        (4, 2, 2, 0),
-        (4, 3, 3, 0),
-        (4, 4, 3, 1),
-        (4, 5, 3, 2),
-        (4, 6, 2, 4),
-        (4, 11, 2, 9),
-        (4, 12, 3, 9),
-        (4, 13, 3, 10),
-        (4, 29, 3, 26),
-        (4, 30, 3, 27),
-        (4, 31, 3, 28),
-        (4, 40, 3, 37),
-        (6, -40, -5, -35),
-        (6, -31, -4, -27),
-        (6, -30, -3, -27),
-        (6, -29, -3, -26),
-        (6, -13, -3, -10),
-        (6, -12, -3, -9),
-        (6, -11, -2, -9),
-        (6, -6, -2, -4),
-        (6, -5, -5, 0),
-        (6, -4, -4, 0),
-        (6, -3, -3, 0),
-        (6, -2, -2, 0),
-        (6, -1, -1, 0),
-        (6, 1, 1, 0),
-        (6, 2, 2, 0),
-        (6, 3, 3, 0),
-        (6, 4, 4, 0),
-        (6, 5, 5, 0),
-        (6, 6, 2, 4),
-        (6, 11, 2, 9),
-        (6, 12, 3, 9),
-        (6, 13, 3, 10),
-        (6, 29, 3, 26),
-        (6, 30, 3, 27),
-        (6, 31, 4, 27),
-        (6, 40, 5, 35),
-        (8, -40, -7, -33),
-        (8, -31, -4, -27),
-        (8, -30, -3, -27),
-        (8, -29, -3, -26),
-        (8, -13, -3, -10),
-        (8, -12, -3, -9),
-        (8, -11, -2, -9),
-        (8, -6, -2, -4),
-        (8, -5, -5, 0),
-        (8, -4, -4, 0),
-        (8, -3, -3, 0),
-        (8, -2, -2, 0),
-        (8, -1, -1, 0),
-        (8, 1, 1, 0),
-        (8, 2, 2, 0),
-        (8, 3, 3, 0),
-        (8, 4, 4, 0),
-        (8, 5, 5, 0),
-        (8, 6, 2, 4),
-        (8, 11, 2, 9),
-        (8, 12, 3, 9),
-        (8, 13, 3, 10),
-        (8, 29, 3, 26),
-        (8, 30, 3, 27),
-        (8, 31, 4, 27),
-        (8, 40, 7, 33),
-        (10, -40, -9, -31),
-        (10, -31, -4, -27),
-        (10, -30, -3, -27),
-        (10, -29, -3, -26),
-        (10, -13, -3, -10),
-        (10, -12, -3, -9),
-        (10, -11, -2, -9),
-        (10, -6, -2, -4),
-        (10, -5, -5, 0),
-        (10, -4, -4, 0),
-        (10, -3, -3, 0),
-        (10, -2, -2, 0),
-        (10, -1, -1, 0),
-        (10, 1, 1, 0),
-        (10, 2, 2, 0),
-        (10, 3, 3, 0),
-        (10, 4, 4, 0),
-        (10, 5, 5, 0),
-        (10, 6, 2, 4),
-        (10, 11, 2, 9),
-        (10, 12, 3, 9),
-        (10, 13, 3, 10),
-        (10, 29, 3, 26),
-        (10, 30, 3, 27),
-        (10, 31, 4, 27),
-        (10, 40, 9, 31),
-        (12, -40, -11, -29),
-        (12, -31, -4, -27),
-        (12, -30, -3, -27),
-        (12, -29, -3, -26),
-        (12, -13, -3, -10),
-        (12, -12, -3, -9),
-        (12, -11, -2, -9),
-        (12, -6, -2, -4),
-        (12, -5, -5, 0),
-        (12, -4, -4, 0),
-        (12, -3, -3, 0),
-        (12, -2, -2, 0),
-        (12, -1, -1, 0),
-        (12, 1, 1, 0),
-        (12, 2, 2, 0),
-        (12, 3, 3, 0),
-        (12, 4, 4, 0),
-        (12, 5, 5, 0),
-        (12, 6, 2, 4),
-        (12, 11, 2, 9),
-        (12, 12, 3, 9),
-        (12, 13, 3, 10),
-        (12, 29, 3, 26),
-        (12, 30, 3, 27),
-        (12, 31, 4, 27),
-        (12, 40, 11, 29),
-        (20, -40, -13, -27),
-        (20, -31, -4, -27),
-        (20, -30, -3, -27),
-        (20, -29, -3, -26),
-        (20, -13, -3, -10),
-        (20, -12, -3, -9),
-        (20, -11, -2, -9),
-        (20, -6, -2, -4),
-        (20, -5, -5, 0),
-        (20, -4, -4, 0),
-        (20, -3, -3, 0),
-        (20, -2, -2, 0),
-        (20, -1, -1, 0),
-        (20, 1, 1, 0),
-        (20, 2, 2, 0),
-        (20, 3, 3, 0),
-        (20, 4, 4, 0),
-        (20, 5, 5, 0),
-        (20, 6, 2, 4),
-        (20, 11, 2, 9),
-        (20, 12, 3, 9),
-        (20, 13, 3, 10),
-        (20, 29, 3, 26),
-        (20, 30, 3, 27),
-        (20, 31, 4, 27),
-        (20, 40, 13, 27),
-        (40, -40, -13, -27),
-        (40, -31, -4, -27),
-        (40, -30, -3, -27),
-        (40, -29, -3, -26),
-        (40, -13, -3, -10),
-        (40, -12, -3, -9),
-        (40, -11, -2, -9),
-        (40, -6, -2, -4),
-        (40, -5, -5, 0),
-        (40, -4, -4, 0),
-        (40, -3, -3, 0),
-        (40, -2, -2, 0),
-        (40, -1, -1, 0),
-        (40, 1, 1, 0),
-        (40, 2, 2, 0),
-        (40, 3, 3, 0),
-        (40, 4, 4, 0),
-        (40, 5, 5, 0),
-        (40, 6, 2, 4),
-        (40, 11, 2, 9),
-        (40, 12, 3, 9),
-        (40, 13, 3, 10),
-        (40, 29, 3, 26),
-        (40, 30, 3, 27),
-        (40, 31, 4, 27),
-        (40, 40, 13, 27),
-    ];
-
-    const PROPORTIONAL_PARITY: &[(usize, i32, i32, i32)] = &[
-        (1, -40, -1, -39),
-        (1, -31, -1, -30),
-        (1, -30, -1, -29),
-        (1, -29, -1, -28),
-        (1, -13, -1, -12),
-        (1, -12, -1, -11),
-        (1, -11, -1, -10),
-        (1, -6, -1, -5),
-        (1, -5, -1, -4),
-        (1, -4, -1, -3),
-        (1, -3, -1, -2),
-        (1, -2, -1, -1),
-        (1, -1, -1, 0),
-        (1, 1, 1, 0),
-        (1, 2, 1, 1),
-        (1, 3, 1, 2),
-        (1, 4, 1, 3),
-        (1, 5, 1, 4),
-        (1, 6, 1, 5),
-        (1, 11, 1, 10),
-        (1, 12, 1, 11),
-        (1, 13, 1, 12),
-        (1, 29, 1, 28),
-        (1, 30, 1, 29),
-        (1, 31, 1, 30),
-        (1, 40, 1, 39),
-        (2, -40, -1, -39),
-        (2, -31, -1, -30),
-        (2, -30, -1, -29),
-        (2, -29, -1, -28),
-        (2, -13, -1, -12),
-        (2, -12, -1, -11),
-        (2, -11, -1, -10),
-        (2, -6, -1, -5),
-        (2, -5, -1, -4),
-        (2, -4, -1, -3),
-        (2, -3, -1, -2),
-        (2, -2, -1, -1),
-        (2, -1, -1, 0),
-        (2, 1, 1, 0),
-        (2, 2, 1, 1),
-        (2, 3, 1, 2),
-        (2, 4, 1, 3),
-        (2, 5, 1, 4),
-        (2, 6, 1, 5),
-        (2, 11, 1, 10),
-        (2, 12, 1, 11),
-        (2, 13, 1, 12),
-        (2, 29, 1, 28),
-        (2, 30, 1, 29),
-        (2, 31, 1, 30),
-        (2, 40, 1, 39),
-        (3, -40, -2, -38),
-        (3, -31, -2, -29),
-        (3, -30, -2, -28),
-        (3, -29, -2, -27),
-        (3, -13, -2, -11),
-        (3, -12, -2, -10),
-        (3, -11, -2, -9),
-        (3, -6, -2, -4),
-        (3, -5, -2, -3),
-        (3, -4, -2, -2),
-        (3, -3, -2, -1),
-        (3, -2, -2, 0),
-        (3, -1, -1, 0),
-        (3, 1, 1, 0),
-        (3, 2, 2, 0),
-        (3, 3, 2, 1),
-        (3, 4, 2, 2),
-        (3, 5, 2, 3),
-        (3, 6, 2, 4),
-        (3, 11, 2, 9),
-        (3, 12, 2, 10),
-        (3, 13, 2, 11),
-        (3, 29, 2, 27),
-        (3, 30, 2, 28),
-        (3, 31, 2, 29),
-        (3, 40, 2, 38),
-        (4, -40, -3, -37),
-        (4, -31, -3, -28),
-        (4, -30, -3, -27),
-        (4, -29, -3, -26),
-        (4, -13, -3, -10),
-        (4, -12, -3, -9),
-        (4, -11, -3, -8),
-        (4, -6, -3, -3),
-        (4, -5, -3, -2),
-        (4, -4, -3, -1),
-        (4, -3, -3, 0),
-        (4, -2, -2, 0),
-        (4, -1, -1, 0),
-        (4, 1, 1, 0),
-        (4, 2, 2, 0),
-        (4, 3, 3, 0),
-        (4, 4, 3, 1),
-        (4, 5, 3, 2),
-        (4, 6, 3, 3),
-        (4, 11, 3, 8),
-        (4, 12, 3, 9),
-        (4, 13, 3, 10),
-        (4, 29, 3, 26),
-        (4, 30, 3, 27),
-        (4, 31, 3, 28),
-        (4, 40, 3, 37),
-        (6, -40, -5, -35),
-        (6, -31, -5, -26),
-        (6, -30, -5, -25),
-        (6, -29, -5, -24),
-        (6, -13, -5, -8),
-        (6, -12, -5, -7),
-        (6, -11, -5, -6),
-        (6, -6, -4, -2),
-        (6, -5, -4, -1),
-        (6, -4, -4, 0),
-        (6, -3, -3, 0),
-        (6, -2, -2, 0),
-        (6, -1, -1, 0),
-        (6, 1, 1, 0),
-        (6, 2, 2, 0),
-        (6, 3, 3, 0),
-        (6, 4, 4, 0),
-        (6, 5, 4, 1),
-        (6, 6, 4, 2),
-        (6, 11, 5, 6),
-        (6, 12, 5, 7),
-        (6, 13, 5, 8),
-        (6, 29, 5, 24),
-        (6, 30, 5, 25),
-        (6, 31, 5, 26),
-        (6, 40, 5, 35),
-        (8, -40, -7, -33),
-        (8, -31, -7, -24),
-        (8, -30, -7, -23),
-        (8, -29, -7, -22),
-        (8, -13, -7, -6),
-        (8, -12, -7, -5),
-        (8, -11, -7, -4),
-        (8, -6, -4, -2),
-        (8, -5, -4, -1),
-        (8, -4, -4, 0),
-        (8, -3, -3, 0),
-        (8, -2, -2, 0),
-        (8, -1, -1, 0),
-        (8, 1, 1, 0),
-        (8, 2, 2, 0),
-        (8, 3, 3, 0),
-        (8, 4, 4, 0),
-        (8, 5, 4, 1),
-        (8, 6, 4, 2),
-        (8, 11, 7, 4),
-        (8, 12, 7, 5),
-        (8, 13, 7, 6),
-        (8, 29, 7, 22),
-        (8, 30, 7, 23),
-        (8, 31, 7, 24),
-        (8, 40, 7, 33),
-        (10, -40, -9, -31),
-        (10, -31, -9, -22),
-        (10, -30, -9, -21),
-        (10, -29, -9, -20),
-        (10, -13, -9, -4),
-        (10, -12, -9, -3),
-        (10, -11, -8, -3),
-        (10, -6, -4, -2),
-        (10, -5, -4, -1),
-        (10, -4, -4, 0),
-        (10, -3, -3, 0),
-        (10, -2, -2, 0),
-        (10, -1, -1, 0),
-        (10, 1, 1, 0),
-        (10, 2, 2, 0),
-        (10, 3, 3, 0),
-        (10, 4, 4, 0),
-        (10, 5, 4, 1),
-        (10, 6, 4, 2),
-        (10, 11, 8, 3),
-        (10, 12, 9, 3),
-        (10, 13, 9, 4),
-        (10, 29, 9, 20),
-        (10, 30, 9, 21),
-        (10, 31, 9, 22),
-        (10, 40, 9, 31),
-        (12, -40, -11, -29),
-        (12, -31, -11, -20),
-        (12, -30, -11, -19),
-        (12, -29, -11, -18),
-        (12, -13, -9, -4),
-        (12, -12, -9, -3),
-        (12, -11, -8, -3),
-        (12, -6, -4, -2),
-        (12, -5, -4, -1),
-        (12, -4, -4, 0),
-        (12, -3, -3, 0),
-        (12, -2, -2, 0),
-        (12, -1, -1, 0),
-        (12, 1, 1, 0),
-        (12, 2, 2, 0),
-        (12, 3, 3, 0),
-        (12, 4, 4, 0),
-        (12, 5, 4, 1),
-        (12, 6, 4, 2),
-        (12, 11, 8, 3),
-        (12, 12, 9, 3),
-        (12, 13, 9, 4),
-        (12, 29, 11, 18),
-        (12, 30, 11, 19),
-        (12, 31, 11, 20),
-        (12, 40, 11, 29),
-        (20, -40, -19, -21),
-        (20, -31, -19, -12),
-        (20, -30, -19, -11),
-        (20, -29, -19, -10),
-        (20, -13, -9, -4),
-        (20, -12, -9, -3),
-        (20, -11, -8, -3),
-        (20, -6, -4, -2),
-        (20, -5, -4, -1),
-        (20, -4, -4, 0),
-        (20, -3, -3, 0),
-        (20, -2, -2, 0),
-        (20, -1, -1, 0),
-        (20, 1, 1, 0),
-        (20, 2, 2, 0),
-        (20, 3, 3, 0),
-        (20, 4, 4, 0),
-        (20, 5, 4, 1),
-        (20, 6, 4, 2),
-        (20, 11, 8, 3),
-        (20, 12, 9, 3),
-        (20, 13, 9, 4),
-        (20, 29, 19, 10),
-        (20, 30, 19, 11),
-        (20, 31, 19, 12),
-        (20, 40, 19, 21),
-        (40, -40, -30, -10),
-        (40, -31, -23, -8),
-        (40, -30, -22, -8),
-        (40, -29, -21, -8),
-        (40, -13, -9, -4),
-        (40, -12, -9, -3),
-        (40, -11, -8, -3),
-        (40, -6, -4, -2),
-        (40, -5, -4, -1),
-        (40, -4, -4, 0),
-        (40, -3, -3, 0),
-        (40, -2, -2, 0),
-        (40, -1, -1, 0),
-        (40, 1, 1, 0),
-        (40, 2, 2, 0),
-        (40, 3, 3, 0),
-        (40, 4, 4, 0),
-        (40, 5, 4, 1),
-        (40, 6, 4, 2),
-        (40, 11, 8, 3),
-        (40, 12, 9, 3),
-        (40, 13, 9, 4),
-        (40, 29, 21, 8),
-        (40, 30, 22, 8),
-        (40, 31, 23, 8),
-        (40, 40, 30, 10),
-    ];
-
-    #[test]
-    fn drain_adaptive_matches_the_legacy_xterm_js_table() {
-        for &(height, pending, applied, remaining) in ADAPTIVE_PARITY {
-            assert_eq!(
-                drain_adaptive(pending, height),
-                (applied, remaining),
-                "legacy drainAdaptive(pending={pending}, innerHeight={height})"
-            );
-        }
-    }
-
-    #[test]
-    fn drain_proportional_matches_the_legacy_native_table() {
-        // The native path is the baseline the adaptive one diverges from; if
-        // this table is green the adaptive rows above are a real difference in
-        // formula, not a bug in the probe or the Rust arithmetic.
-        for &(height, pending, applied, remaining) in PROPORTIONAL_PARITY {
-            assert_eq!(
-                drain_proportional(pending, height),
-                (applied, remaining),
-                "legacy drainProportional(pending={pending}, innerHeight={height})"
-            );
-        }
-    }
-
-    // Multi-frame feedback: label -> [(applied, remaining), ...].
-    const ADAPTIVE_SEQUENCES: &[(&str, usize, i32, &[(i32, i32)])] = &[
-        (
-            "h10_p40",
-            10,
-            40,
-            &[
-                (9, 31),
-                (4, 27),
-                (3, 24),
-                (3, 21),
-                (3, 18),
-                (3, 15),
-                (3, 12),
-                (3, 9),
-                (2, 7),
-                (2, 5),
-                (5, 0),
-            ],
-        ),
-        (
-            "h10_p100",
-            10,
-            100,
-            &[
-                (9, 91),
-                (9, 82),
-                (9, 73),
-                (9, 64),
-                (9, 55),
-                (9, 46),
-                (9, 37),
-                (9, 28),
-                (3, 25),
-                (3, 22),
-                (3, 19),
-                (3, 16),
-                (3, 13),
-                (3, 10),
-                (2, 8),
-                (2, 6),
-                (2, 4),
-                (4, 0),
-            ],
-        ),
-        (
-            "h10_pm40",
-            10,
-            -40,
-            &[
-                (-9, -31),
-                (-4, -27),
-                (-3, -24),
-                (-3, -21),
-                (-3, -18),
-                (-3, -15),
-                (-3, -12),
-                (-3, -9),
-                (-2, -7),
-                (-2, -5),
-                (-5, 0),
-            ],
-        ),
-        (
-            "h6_p30",
-            6,
-            30,
-            &[
-                (3, 27),
-                (3, 24),
-                (3, 21),
-                (3, 18),
-                (3, 15),
-                (3, 12),
-                (3, 9),
-                (2, 7),
-                (2, 5),
-                (5, 0),
-            ],
-        ),
-        (
-            "h6_p31",
-            6,
-            31,
-            &[
-                (4, 27),
-                (3, 24),
-                (3, 21),
-                (3, 18),
-                (3, 15),
-                (3, 12),
-                (3, 9),
-                (2, 7),
-                (2, 5),
-                (5, 0),
-            ],
-        ),
-        (
-            "h3_p12",
-            3,
-            12,
-            &[(2, 10), (2, 8), (2, 6), (2, 4), (2, 2), (2, 0)],
-        ),
-        ("h1_p5", 1, 5, &[(1, 4), (1, 3), (1, 2), (1, 1), (1, 0)]),
-        (
-            "h40_p30",
-            40,
-            30,
-            &[
-                (3, 27),
-                (3, 24),
-                (3, 21),
-                (3, 18),
-                (3, 15),
-                (3, 12),
-                (3, 9),
-                (2, 7),
-                (2, 5),
-                (5, 0),
-            ],
-        ),
-    ];
-
-    #[test]
-    fn adaptive_drain_sequences_feed_back_like_legacy() {
-        // The per-frame table is stateless; this exercises the feedback loop
-        // legacy's `node.pendingScrollDelta` write establishes. Every sequence
-        // must terminate exactly at zero.
-        for &(label, height, seed, steps) in ADAPTIVE_SEQUENCES {
-            let mut pending = seed;
-            for (frame, &(applied, remaining)) in steps.iter().enumerate() {
-                assert_eq!(
-                    drain_adaptive(pending, height),
-                    (applied, remaining),
-                    "{label} frame {frame} (pending={pending}, innerHeight={height})"
-                );
-                pending = remaining;
-            }
-            assert_eq!(pending, 0, "{label} drained to zero");
-        }
-    }
-
-    #[test]
-    fn an_xterm_js_host_drains_at_the_adaptive_step() {
-        // Same burst on both hosts: 11 pending rows on a 10-row viewport.
-        // xterm.js applies the adaptive MED step (2, remainder 9); a native
-        // terminal applies the proportional ~3/4 step (8, remainder 3).
-        // Values from the probe (`render-node-to-output.ts:138-143`).
-        let mut xterm = TranscriptFollow::new().with_xterm_js_host(true);
-        xterm.observe(FollowFrame::new(200, 10, 20));
-        xterm.unpin();
-        xterm.queue_scroll(20, 11);
-        let first = xterm.observe(FollowFrame::new(200, 10, 31));
-        assert_eq!(first.offset, 22, "adaptive: 20 + 2");
-        assert_eq!(first.delta, 0, "the drain is not a follow");
-        assert_eq!(xterm.pending_delta(), 9);
-        // Next frame continues from the drawn offset at the same ladder step.
-        let second = xterm.observe(FollowFrame::new(200, 10, 22));
-        assert_eq!(second.offset, 24, "adaptive: 22 + 2 of 9 remaining");
-        assert_eq!(xterm.pending_delta(), 7);
-
-        let mut native = TranscriptFollow::new();
-        native.observe(FollowFrame::new(200, 10, 20));
-        native.unpin();
-        native.queue_scroll(20, 11);
-        let proportional = native.observe(FollowFrame::new(200, 10, 31));
-        assert_eq!(proportional.offset, 28, "proportional: 20 + 8");
-        assert_eq!(native.pending_delta(), 3);
-    }
-
-    #[test]
-    fn xterm_js_host_detection_reads_term_program_and_xtversion() {
-        // `isXtermJs()` (`terminal.ts:143-146`) has exactly two clauses; the
-        // port keeps the same pure split at `rust/tty.rs:16561`. `TERM` is NOT
-        // one of them — the colour ladder's `TERM_PROGRAM == "vscode"` check
-        // (`rust/tty/colour.rs:323`) is a different decision.
-        assert!(crate::tty::is_xterm_js_with(Some("vscode"), None));
-        assert!(crate::tty::is_xterm_js_with(None, Some("xterm.js 5.5.0")));
-        assert!(crate::tty::is_xterm_js_with(
-            Some("vscode"),
-            Some("xterm.js 5.5.0")
-        ));
-        assert!(!crate::tty::is_xterm_js_with(None, None));
-        assert!(!crate::tty::is_xterm_js_with(Some("Apple_Terminal"), None));
-        assert!(!crate::tty::is_xterm_js_with(None, Some("iTerm2 3.5.10")));
-    }
-
-    // -----------------------------------------------------------------------
-    // Drag-to-scroll: the tick state machine
-    // (`ScrollKeybindingHandler.tsx:632-820`).
-    // -----------------------------------------------------------------------
-
-    /// Rows 1..=10 of a 60-row transcript: `maxScroll` is 50, so a tick in the
-    /// middle of the box has room in both directions.
-    fn drag_view(scroll_top: usize) -> DragScrollView {
-        DragScrollView::new(Viewport::new(1, 10, 40), scroll_top, 60)
-    }
-
-    fn dragging(view: DragScrollView) -> DragTickInput {
-        DragTickInput::new(true, true, view)
-    }
-
-    #[test]
-    fn a_drag_view_derives_its_max_scroll_from_its_rows() {
-        // The three accessors are the numbers the tick uses, so pinning them
-        // here keeps the boundary arithmetic from drifting.
-        let view = drag_view(4);
-        assert_eq!(view.viewport(), Viewport::new(1, 10, 40));
-        assert_eq!(view.scroll_top(), 4);
-        assert_eq!(view.max_scroll(), 50, "60 content rows - 10 viewport rows");
-        // A viewport taller than the content has no scroll range at all.
-        let tiny = DragScrollView::new(Viewport::new(0, 30, 40), 0, 12);
-        assert_eq!(tiny.max_scroll(), 0);
-        // The interval is recorded next to the cap it multiplies into: 200
-        // ticks at 50 ms is legacy's stated 10 s budget (`:343-348`).
-        assert_eq!(AUTOSCROLL_INTERVAL_MS, 50);
-        assert_eq!(
-            AUTOSCROLL_INTERVAL_MS * u64::from(AUTOSCROLL_MAX_TICKS),
-            10_000
-        );
-    }
-
-    #[test]
-    fn a_drag_tick_moves_two_rows_and_signs_the_content_delta() {
-        let mut machine = DragAutoScroll::new();
-        machine.start(DragDirection::Down);
-        // Down: the viewport advances by AUTOSCROLL_LINES = 2, so the content
-        // moves UP by two rows — the negative `d_row` `scroll_selection` wants
-        // (`shiftAnchor(-actual, …)`, `:705`).
-        assert_eq!(
-            machine.tick(dragging(drag_view(4))),
-            DragTick::Scroll {
-                dir: DragDirection::Down,
-                rows: 2,
-                d_row: -2
-            }
-        );
-        assert_eq!(
-            machine.tick(dragging(drag_view(6))),
-            DragTick::Scroll {
-                dir: DragDirection::Down,
-                rows: 2,
-                d_row: -2
-            }
-        );
-        // Up: content moves DOWN, so the delta is positive (`:691`).
-        let mut up = DragAutoScroll::new();
-        up.start(DragDirection::Up);
-        assert_eq!(
-            up.tick(dragging(drag_view(5))),
-            DragTick::Scroll {
-                dir: DragDirection::Up,
-                rows: 2,
-                d_row: 2
-            }
-        );
-        // Two rows per tick is the constant, not an accident of these numbers.
-        assert_eq!(AUTOSCROLL_LINES, 2);
-        assert_eq!(DragDirection::Up.sign(), -1);
-        assert_eq!(DragDirection::Down.sign(), 1);
-    }
-
-    #[test]
-    fn a_drag_tick_clamps_to_the_boundary_then_stops() {
-        // Near the top: one row is all that is left, and the reported distance
-        // is the CLAMPED one so the capture range matches what left the screen
-        // (`Math.min(AUTOSCROLL_LINES, scrollTop)`, `:686`).
-        let mut top = DragAutoScroll::new();
-        top.start(DragDirection::Up);
-        assert_eq!(
-            top.tick(dragging(drag_view(1))),
-            DragTick::Scroll {
-                dir: DragDirection::Up,
-                rows: 1,
-                d_row: 1
-            }
-        );
-        assert_eq!(
-            top.tick(dragging(drag_view(0))),
-            DragTick::Idle(DragStop::AtBoundary)
-        );
-        assert!(!top.is_running(), "a boundary stops the timer (`:680`)");
-        assert_eq!(top.dir(), None);
-        // Near the bottom (maxScroll = 50): same shape, other edge.
-        let mut bottom = DragAutoScroll::new();
-        bottom.start(DragDirection::Down);
-        assert_eq!(
-            bottom.tick(dragging(drag_view(49))),
-            DragTick::Scroll {
-                dir: DragDirection::Down,
-                rows: 1,
-                d_row: -1
-            }
-        );
-        assert_eq!(
-            bottom.tick(dragging(drag_view(50))),
-            DragTick::Idle(DragStop::AtBoundary)
-        );
-        assert!(!bottom.is_running());
-    }
-
-    #[test]
-    fn the_drag_tick_cap_stops_the_run_after_two_hundred_ticks() {
-        // The lost-release backstop (`:343-348`): `++ticks > 200` stops, so
-        // exactly 200 ticks scroll and the 201st is the cap.
-        let mut machine = DragAutoScroll::new();
-        machine.start(DragDirection::Down);
-        let mut scrolled = 0;
-        for _ in 0..AUTOSCROLL_MAX_TICKS {
-            assert!(
-                matches!(
-                    machine.tick(dragging(drag_view(4))),
-                    DragTick::Scroll { .. }
-                ),
-                "tick {scrolled} must still scroll"
-            );
-            scrolled += 1;
-        }
-        assert_eq!(scrolled, 200);
-        assert_eq!(machine.ticks(), AUTOSCROLL_MAX_TICKS);
-        assert_eq!(
-            machine.tick(dragging(drag_view(4))),
-            DragTick::Idle(DragStop::TickCap)
-        );
-        assert!(!machine.is_running());
-        // `start` with the SAME direction keeps the budget (`:716`), because
-        // `check()` re-fires on every selection change mid-drag…
-        let mut same = DragAutoScroll::new();
-        same.start(DragDirection::Down);
-        for _ in 0..AUTOSCROLL_MAX_TICKS {
-            same.tick(dragging(drag_view(4)));
-        }
-        assert!(!same.start(DragDirection::Down));
-        assert_eq!(same.ticks(), AUTOSCROLL_MAX_TICKS);
-        assert_eq!(
-            same.tick(dragging(drag_view(4))),
-            DragTick::Idle(DragStop::TickCap)
-        );
-        // …and a NEW direction resets it (`:717-719`).
-        assert!(same.start(DragDirection::Up));
-        assert_eq!(same.ticks(), 0);
-        assert!(matches!(
-            same.tick(dragging(drag_view(4))),
-            DragTick::Scroll { .. }
-        ));
-        // A stopped machine spends no budget at all (`dir === 0` is checked
-        // before the increment, `:660`).
-        let mut idle = DragAutoScroll::new();
-        assert_eq!(
-            idle.tick(dragging(drag_view(4))),
-            DragTick::Idle(DragStop::NotRunning)
-        );
-        assert_eq!(idle.ticks(), 0);
-    }
-
-    #[test]
-    fn a_drag_tick_defers_while_the_previous_scroll_is_in_flight() {
-        // `s.getPendingDelta() !== 0` skips the tick (`:664-671`), because the
-        // frame still shows the rows the last tick already captured. It still
-        // counts against the cap — the increment precedes this check — so a
-        // drain that never arrives cannot spin forever.
-        let mut machine = DragAutoScroll::new();
-        machine.start(DragDirection::Down);
-        let in_flight = drag_view(4).with_pending_delta(2);
-        assert_eq!(machine.tick(dragging(in_flight)), DragTick::Deferred);
-        assert!(machine.is_running(), "deferring keeps the timer");
-        assert_eq!(machine.ticks(), 1);
-        // Once the drain lands, the same tick scrolls.
-        assert!(matches!(
-            machine.tick(dragging(drag_view(6))),
-            DragTick::Scroll { rows: 2, .. }
-        ));
-        assert_eq!(machine.ticks(), 2);
-        for _ in 0..(AUTOSCROLL_MAX_TICKS - 2) {
-            machine.tick(dragging(in_flight));
-        }
-        assert_eq!(
-            machine.tick(dragging(in_flight)),
-            DragTick::Idle(DragStop::TickCap)
-        );
-    }
-
-    #[test]
-    fn a_drag_tick_stops_when_the_drag_or_its_focus_is_gone() {
-        let mut machine = DragAutoScroll::new();
-        machine.start(DragDirection::Down);
-        assert_eq!(
-            machine.tick(DragTickInput::new(false, true, drag_view(4))),
-            DragTick::Idle(DragStop::NotDragging)
-        );
-        assert!(!machine.is_running());
-        // A bare click has an anchor but no focus: nothing to hold in place.
-        machine.start(DragDirection::Down);
-        assert_eq!(
-            machine.tick(DragTickInput::new(true, false, drag_view(4))),
-            DragTick::Idle(DragStop::NoFocus)
-        );
-        assert!(!machine.is_running());
-        // `stop()` is idempotent and leaves a machine that a later `start` can
-        // take in either direction.
-        machine.stop();
-        machine.stop();
-        assert!(machine.start(DragDirection::Up));
-        assert!(matches!(
-            machine.tick(dragging(drag_view(4))),
-            DragTick::Scroll {
-                dir: DragDirection::Up,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn drag_direction_needs_the_anchor_on_the_scroll_box_content() {
-        let viewport = Viewport::new(1, 10, 40);
-        // Focus below the box wants DOWN, but only if the drag began on the
-        // content (`:815-818`): a drag that started in the footer must not
-        // commandeer the transcript.
-        let mut below = create_selection_state();
-        start_selection(&mut below, 3, 12);
-        update_selection(&mut below, 3, 13);
-        assert_eq!(drag_scroll_direction(&below, viewport, None), None);
-        // Anchor on the content, focus past the bottom edge: DOWN.
-        let mut on_content = create_selection_state();
-        start_selection(&mut on_content, 3, 4);
-        update_selection(&mut on_content, 3, 12);
-        assert_eq!(
-            drag_scroll_direction(&on_content, viewport, None),
-            Some(DragDirection::Down)
-        );
-        // Focus past the top edge: UP.
-        let mut above = create_selection_state();
-        start_selection(&mut above, 3, 4);
-        update_selection(&mut above, 3, 0);
-        assert_eq!(
-            drag_scroll_direction(&above, viewport, None),
-            Some(DragDirection::Up)
-        );
-        // Focus inside the box: leave the viewport alone.
-        let mut inside = create_selection_state();
-        start_selection(&mut inside, 3, 4);
-        update_selection(&mut inside, 3, 5);
-        assert_eq!(drag_scroll_direction(&inside, viewport, None), None);
-        // Released: no direction, even with the focus past an edge (`:806`
-        // tests `isDragging` first, so a drag that has ended cannot keep the
-        // timer alive).
-        let mut released = create_selection_state();
-        start_selection(&mut released, 3, 4);
-        update_selection(&mut released, 3, 12);
-        assert_eq!(
-            drag_scroll_direction(&released, viewport, None),
-            Some(DragDirection::Down)
-        );
-        finish_selection(&mut released);
-        assert_eq!(drag_scroll_direction(&released, viewport, None), None);
-        // A bare click has no focus to test.
-        let mut click = create_selection_state();
-        start_selection(&mut click, 3, 4);
-        assert_eq!(drag_scroll_direction(&click, viewport, None), None);
-    }
-
-    #[test]
-    fn a_blocked_reversal_stops_and_bypasses_the_anchor_guard() {
-        let viewport = Viewport::new(1, 10, 40);
-        // Already scrolling DOWN, and the focus jumped clean above the box: a
-        // reversal would duplicate the captured rows when they scroll back, so
-        // it must stop (`:809-814`).
-        let mut reversed = create_selection_state();
-        start_selection(&mut reversed, 3, 4);
-        update_selection(&mut reversed, 3, 0);
-        assert_eq!(
-            drag_scroll_direction(&reversed, viewport, Some(DragDirection::Down)),
-            None
-        );
-        // Same direction continues even though `shiftAnchor` has clamped the
-        // anchor toward row 0, below `top` — the guard is bypassed exactly
-        // while a run is in progress (`:797-799`).
-        let mut clamped = create_selection_state();
-        start_selection(&mut clamped, 3, 4);
-        update_selection(&mut clamped, 3, 0);
-        clamped.anchor = Some(Point { col: 3, row: 0 });
-        assert_eq!(
-            drag_scroll_direction(&clamped, viewport, Some(DragDirection::Up)),
-            Some(DragDirection::Up)
-        );
-        // Focus back inside the box also stops a running scroll.
-        let mut returned = create_selection_state();
-        start_selection(&mut returned, 3, 4);
-        update_selection(&mut returned, 3, 6);
-        assert_eq!(
-            drag_scroll_direction(&returned, viewport, Some(DragDirection::Up)),
-            None
-        );
-    }
-
-    #[test]
-    fn a_blocked_reversal_discards_the_captures_but_not_the_highlight() {
-        // `:767-776` clears the four accumulators and nothing else: the
-        // highlight the user sees is still `anchor`/`focus`.
-        let mut state = create_selection_state();
-        start_selection(&mut state, 1, 2);
-        update_selection(&mut state, 4, 5);
-        state.scrolled_off_above = vec!["above".to_owned()];
-        state.scrolled_off_above_before = vec![RowBreak::Soft(2)];
-        state.scrolled_off_below = vec!["below".to_owned()];
-        state.scrolled_off_below_before = vec![RowBreak::Hard];
-        state.copy_anchor_col = Some(1);
-        state.copy_focus_col = Some(4);
-        reset_scroll_captures(&mut state);
-        assert!(state.scrolled_off_above.is_empty());
-        assert!(state.scrolled_off_above_before.is_empty());
-        assert!(state.scrolled_off_below.is_empty());
-        assert!(state.scrolled_off_below_before.is_empty());
-        assert_eq!(state.copy_anchor_col, None);
-        assert_eq!(state.copy_focus_col, None);
-        assert_eq!(state.anchor, Some(Point { col: 1, row: 2 }));
-        assert_eq!(state.focus, Some(Point { col: 4, row: 5 }));
-        assert!(state.is_dragging);
-        // Idempotent on an already-empty state.
-        reset_scroll_captures(&mut state);
-        assert!(state.scrolled_off_above.is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

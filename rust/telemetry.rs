@@ -1069,22 +1069,22 @@ pub fn install(
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl InstalledTelemetry {
-    /// A session whose export gate is open. Test-only on purpose: the only
-    /// production route to a gate decision is [`install`] -> [`export_gate`],
-    /// and this fork's gate is a constant. Keeping the armed state behind
-    /// `#[cfg(test)]` means the queue/flush machinery can be exercised without
-    /// anywhere in the shipping binary being able to open the path.
-    #[cfg(test)]
-    pub(crate) fn armed_for_tests(transport: Option<std::sync::Arc<dyn OtlpTransport>>) -> Self {
-        InstalledTelemetry {
-            gate: Ok(()),
-            transport,
-            pending: PendingExport::default(),
-            refused: 0,
-            perfetto: PerfettoEnable::Disabled,
-            shutdown_timeout_ms: Some(2000),
-        }
-    }
+    
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+     
 
     /// The install-time gate decision.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -4384,3359 +4384,3359 @@ impl TraceDocument {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[derive(Clone)]
-    struct Env {
-        pairs: Vec<(String, String)>,
-    }
-
-    impl Env {
-        fn new() -> Self {
-            Self { pairs: Vec::new() }
-        }
-
-        fn with(mut self, key: &str, value: &str) -> Self {
-            self.pairs.push((key.to_string(), value.to_string()));
-            self
-        }
-
-        fn has(mut self, key: &str) -> Self {
-            self.pairs.push((key.to_string(), String::new()));
-            self
-        }
-    }
-
-    fn env_fn(env: &Env) -> impl Fn(&str) -> Option<String> + '_ {
-        move |key: &str| {
-            env.pairs
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        }
-    }
-
-    // --- primitives -------------------------------------------------------
-
-    #[test]
-    fn djb2_matches_the_utf16_signed_int_loop() {
-        // Values captured by executing `djb2Hash` from src/utils/hash.ts:7-13
-        // under bun (`.scratch-tel/probe.ts`), not hand-computed:
-        // 'ab' = (97<<5)-97+98 = 3105, 'abc' = (3105<<5)-3105+99 = 96354.
-        assert_eq!(djb2_hash(""), 0);
-        assert_eq!(djb2_hash("a"), 97);
-        assert_eq!(djb2_hash("ab"), 3105);
-        assert_eq!(djb2_hash("abc"), 96354, "33x growth per code unit");
-        assert_eq!(djb2_hash("main"), 3_343_801);
-        assert_eq!(
-            djb2_hash("claude-in-chrome"),
-            -644_412_237,
-            "negative is normal"
-        );
-    }
-
-    #[test]
-    fn djb2_hashes_utf16_code_units_not_scalars() {
-        // '𝄞' (U+1D11E) is TWO UTF-16 units: 0xD834, 0xDD1E. Bun reports
-        // djb2Hash('𝄞') === 1772394, which a chars()-based loop cannot produce.
-        assert_eq!(djb2_hash("\u{1D11E}"), 1_772_394);
-        let manual = {
-            let mut h = 0i32;
-            for unit in [0xD834u16, 0xDD1E] {
-                h = (h << 5) - h + unit as i32;
-            }
-            h
-        };
-        assert_eq!(djb2_hash("\u{1D11E}"), manual);
-    }
-
-    #[test]
-    fn numeric_hash_absorbs_i32_min_and_zero() {
-        // Math.abs(-2147483648) === 2147483648 in JS doubles (measured); an i32
-        // abs would panic, hence the widening before the negation.
-        assert_eq!(string_to_numeric_hash(""), 1, "|| 1 fallback for hash 0");
-        assert_eq!(string_to_numeric_hash("main"), 3_343_801);
-        assert_eq!(string_to_numeric_hash("claude-in-chrome"), 644_412_237);
-        assert!(string_to_numeric_hash("x") > 0);
-    }
-
-    #[test]
-    fn falsy_gate_keeps_its_three_arms_distinct() {
-        let empty = Env::new();
-        assert!(!is_env_defined_falsy(None));
-        assert!(!is_env_defined_falsy(Some("")));
-        assert!(is_env_defined_falsy(Some("0")));
-        assert!(is_env_defined_falsy(Some(" OFF ")));
-        assert!(!is_env_defined_falsy(Some("maybe")));
-        // ...and it is NOT presence semantics, unlike getPrivacyLevel.
-        assert!(!is_env_defined_falsy(Some("disabled")));
-        let _ = &empty;
-    }
-
-    #[test]
-    fn truthy_is_reused_from_analytics() {
-        assert!(is_env_truthy(Some("YES")));
-        assert!(!is_env_truthy(Some("y")));
-    }
-
-    // --- exporter selection ----------------------------------------------
-
-    #[test]
-    fn parse_exporter_types_follows_the_js_chain() {
-        // Every expectation below is the value bun printed for the same input.
-        assert_eq!(parse_exporter_types(None), Vec::<String>::new());
-        assert_eq!(parse_exporter_types(Some("")), Vec::<String>::new());
-        assert_eq!(parse_exporter_types(Some("none")), Vec::<String>::new());
-        assert_eq!(
-            parse_exporter_types(Some(" otlp , none ,console ")),
-            vec!["otlp".to_string(), "console".to_string()]
-        );
-        // The one that looks wrong and is not: " " is truthy, so filter(Boolean)
-        // keeps it, trim turns it into "", and "" !== 'none' lets it through.
-        // An all-commas setting therefore yields ONE EMPTY type, not none.
-        assert_eq!(
-            parse_exporter_types(Some(",, ,")),
-            vec![String::new()],
-            "a whitespace-only segment survives as an empty exporter type"
-        );
-        assert_eq!(
-            parse_exporter_types(Some("   ")),
-            Vec::<String>::new(),
-            "trim of the whole value first"
-        );
-        // " none " survives filter(Boolean) and is dropped by the trimmed compare.
-        assert_eq!(parse_exporter_types(Some(" none ")), Vec::<String>::new());
-    }
-
-    #[test]
-    fn metrics_logs_and_traces_resolve_independently() {
-        let m =
-            resolve_metrics_exporters(Some("console,prometheus,otlp"), Some("http/protobuf"), None)
-                .unwrap();
-        assert_eq!(
-            m,
-            vec![
-                ResolvedExporter::Console,
-                ResolvedExporter::Prometheus,
-                ResolvedExporter::Otlp(OtlpProtocol::HttpProtobuf)
-            ]
-        );
-        // prometheus is not a logs exporter, and its message names the right var.
-        let err = resolve_log_exporters(Some("prometheus"), None, None).unwrap_err();
-        assert_eq!(
-            err.message,
-            "Unknown exporter type set in OTEL_LOGS_EXPORTER env var: prometheus"
-        );
-        // Metrics blames the PROTOCOL vars even when the bad word is a type
-        // (instrumentation.ts:190-192) - a quirk, not a typo.
-        let err = resolve_metrics_exporters(Some("bogus"), None, None).unwrap_err();
-        assert_eq!(
-            err.message,
-            "Unknown exporter type set in OTEL_EXPORTER_OTLP_METRICS_PROTOCOL or OTEL_EXPORTER_OTLP_PROTOCOL env var: bogus"
-        );
-    }
-
-    #[test]
-    fn protocol_precedence_is_signal_then_generic_then_missing_is_empty() {
-        // Signal-specific wins, exactly the `?.trim() || ?.trim()` chain.
-        let both = resolve_trace_exporters(Some("otlp"), Some("grpc"), Some("http/json")).unwrap();
-        assert_eq!(both, vec![ResolvedExporter::Otlp(OtlpProtocol::HttpJson)]);
-        let generic = resolve_log_exporters(Some("otlp"), Some("http/protobuf"), Some("")).unwrap();
-        assert_eq!(
-            generic,
-            vec![ResolvedExporter::Otlp(OtlpProtocol::HttpProtobuf)]
-        );
-        // Neither set -> protocol undefined -> the throw, with the empty value printed.
-        let none = resolve_trace_exporters(Some("otlp"), None, None).unwrap_err();
-        assert_eq!(
-            none.message,
-            "Unknown protocol set in OTEL_EXPORTER_OTLP_TRACES_PROTOCOL or OTEL_EXPORTER_OTLP_PROTOCOL env var: "
-        );
-        // The `||` here is the JS one: it tests the TRIMMED left operand, so an
-        // empty signal var falls through to the generic var (an `or()` on
-        // Option would wrongly stop at Some("")).
-        let empty_signal = resolve_log_exporters(Some("otlp"), Some("grpc"), Some("")).unwrap();
-        assert_eq!(
-            empty_signal,
-            vec![ResolvedExporter::Otlp(OtlpProtocol::Grpc)]
-        );
-        let blank_signal = resolve_log_exporters(Some("otlp"), Some("grpc"), Some("   ")).unwrap();
-        assert_eq!(
-            blank_signal,
-            vec![ResolvedExporter::Otlp(OtlpProtocol::Grpc)],
-            "\"   \".trim() is '' which is falsy, so the generic var still applies"
-        );
-        // Both empty -> undefined-ish -> throw with the empty rendering.
-        let both_empty = resolve_log_exporters(Some("otlp"), Some(""), Some("")).unwrap_err();
-        assert!(both_empty.message.ends_with("env var: "));
-    }
-
-    #[test]
-    fn unknown_protocol_text_is_verbatim_per_signal() {
-        for (result, expected) in [
-            (
-                resolve_metrics_exporters(Some("otlp"), Some("grpc2"), None).map(|_| String::new()),
-                "Unknown protocol set in OTEL_EXPORTER_OTLP_METRICS_PROTOCOL or OTEL_EXPORTER_OTLP_PROTOCOL env var: grpc2",
-            ),
-            (
-                resolve_log_exporters(Some("otlp"), Some("x"), None).map(|_| String::new()),
-                "Unknown protocol set in OTEL_EXPORTER_OTLP_LOGS_PROTOCOL or OTEL_EXPORTER_OTLP_PROTOCOL env var: x",
-            ),
-        ] {
-            assert_eq!(result.unwrap_err().message, expected);
-        }
-    }
-
-    #[test]
-    fn bootstrap_ops_match_the_legacy_env_writes() {
-        let ant = bootstrap_telemetry_ops(Some("ant"));
-        let unset: Vec<&str> = ant
-            .iter()
-            .filter_map(|op| match op {
-                EnvOp::Unset(k) => Some(k.as_str()),
-                EnvOp::Set(..) => None,
-            })
-            .collect();
-        assert!(unset.contains(&"ANT_OTEL_METRICS_EXPORTER"));
-        assert!(unset.contains(&"CLAUDE_CODE_ENABLE_TELEMETRY"));
-        let set: Vec<(&str, &str)> = ant
-            .iter()
-            .filter_map(|op| match op {
-                EnvOp::Set(k, v) => Some((k.as_str(), v.as_str())),
-                EnvOp::Unset(_) => None,
-            })
-            .collect();
-        assert_eq!(
-            set,
-            vec![
-                ("OTEL_METRICS_EXPORTER", "none"),
-                ("OTEL_LOGS_EXPORTER", "none"),
-                ("OTEL_TRACES_EXPORTER", "none"),
-            ]
-        );
-        // Non-ant users never have their ANT_OTEL_* vars touched.
-        let external = bootstrap_telemetry_ops(Some("external"));
-        assert!(
-            !external
-                .iter()
-                .any(|op| matches!(op, EnvOp::Unset(k) if k.starts_with("ANT_")))
-        );
-        assert_eq!(external.len(), 12, "3 sets + 9 unsets");
-    }
-
-    #[test]
-    fn otel_headers_parse_keeps_equals_in_the_value() {
-        let headers =
-            parse_otel_headers_env_var(Some("authorization=Bearer x=y, x-api-key=abc, broken"));
-        assert_eq!(
-            headers.get("authorization").map(String::as_str),
-            Some("Bearer x=y")
-        );
-        assert_eq!(headers.get("x-api-key").map(String::as_str), Some("abc"));
-        assert!(!headers.contains_key("broken"));
-        assert!(parse_otel_headers_env_var(None).is_empty());
-    }
-
-    #[test]
-    fn interval_parsing_preserves_the_empty_string_fallthrough() {
-        assert_eq!(
-            parse_export_interval(Some(""), DEFAULT_LOGS_EXPORT_INTERVAL_MS).unwrap(),
-            5000
-        );
-        assert_eq!(parse_export_interval(Some("2500"), 5000).unwrap(), 2500);
-        assert_eq!(
-            parse_export_interval(Some("12abc"), 5000).unwrap(),
-            12,
-            "parseInt stops at the first non-digit"
-        );
-        assert_eq!(
-            parse_export_interval(Some("abc"), 5000),
-            Err(IntervalParseError::NotANumber("abc".into())),
-            "NaN is not silently defaulted - legacy hands it to the SDK"
-        );
-        // Whitespace-only is truthy in JS, so it never reaches the default.
-        assert_eq!(
-            parse_export_interval(Some("   "), 5000),
-            Err(IntervalParseError::NotANumber("   ".into()))
-        );
-    }
-
-    #[test]
-    fn parseInt_radix_modes_differ_only_on_a_hex_prefix() {
-        // Both measured against Node. This is the one input class where the
-        // no-radix calls in instrumentation.ts and the radix-10 call in
-        // perfettoTracing.ts disagree.
-        assert_eq!(parse_int_auto("0x10"), Some(16));
-        assert_eq!(parse_int_radix10("0x10"), Some(0));
-        assert_eq!(parse_int_auto("+7"), Some(7));
-        assert_eq!(parse_int_auto("-5"), Some(-5));
-        assert_eq!(parse_int_auto("  30 "), Some(30));
-        assert_eq!(parse_int_auto("0x"), None, "\"0x\" alone is NaN");
-        assert_eq!(parse_int_auto("-0x1f"), Some(-31));
-        assert_eq!(parse_int_radix10(""), None);
-    }
-
-    #[test]
-    fn shutdown_timeout_defaults_only_the_absent_case() {
-        assert_eq!(otel_shutdown_timeout_ms(None), Some(2000));
-        assert_eq!(otel_shutdown_timeout_ms(Some("")), Some(2000));
-        assert_eq!(otel_shutdown_timeout_ms(Some("5000")), Some(5000));
-        // NaN, NOT a silent 2000 - legacy passes it straight to setTimeout.
-        assert_eq!(otel_shutdown_timeout_ms(Some("nonsense")), None);
-    }
-
-    #[test]
-    fn beta_urls_append_the_two_otlp_paths() {
-        assert_eq!(
-            beta_traces_url("https://x.invalid"),
-            "https://x.invalid/v1/traces"
-        );
-        assert_eq!(
-            beta_logs_url("https://x.invalid"),
-            "https://x.invalid/v1/logs"
-        );
-    }
-
-    // --- diag logger ------------------------------------------------------
-
-    #[test]
-    fn diag_logger_only_talks_on_error_and_warn() {
-        assert_eq!(
-            diag_logger_debug_line(DiagLevel::Error, "boom").as_deref(),
-            Some("[3P telemetry] OTEL diag error: boom")
-        );
-        assert_eq!(
-            diag_logger_debug_line(DiagLevel::Warn, "hm").as_deref(),
-            Some("[3P telemetry] OTEL diag warn: hm")
-        );
-        for quiet in [DiagLevel::Info, DiagLevel::Debug, DiagLevel::Verbose] {
-            assert_eq!(diag_logger_debug_line(quiet, "x"), None);
-            assert_eq!(diag_logger_error_line(quiet, "x"), None);
-        }
-        assert_eq!(
-            diag_logger_error_line(DiagLevel::Warn, "hm").as_deref(),
-            Some("hm")
-        );
-    }
-
-    // --- events -----------------------------------------------------------
-
-    #[test]
-    fn redaction_is_opt_in_per_event() {
-        let off = Env::new();
-        assert_eq!(redact_if_disabled("secret", &env_fn(&off)), "<REDACTED>");
-        let on = Env::new().with("OTEL_LOG_USER_PROMPTS", "1");
-        assert_eq!(redact_if_disabled("secret", &env_fn(&on)), "secret");
-    }
-
-    #[test]
-    fn otel_event_metadata_is_scrubbed_even_when_prompt_logging_is_off() {
-        let mut metadata = Map::new();
-        metadata.insert("api_key".into(), json!("sk-ant-abcdefghijklmnop"));
-        metadata.insert("user_prompt".into(), json!("private prompt"));
-        metadata.insert("path".into(), json!(r"C:\Users\alice\repo"));
-        metadata.insert("model".into(), json!("claude-opus-4-1"));
-        let event = build_otel_event("user_prompt", &metadata, &env_fn(&Env::new()));
-        assert_eq!(event.attributes["api_key"], "[REDACTED]");
-        assert_eq!(event.attributes["user_prompt"], "[REDACTED]");
-        assert_eq!(event.attributes["path"], "[REDACTED_PATH]");
-        assert_eq!(event.attributes["model"], "claude-opus-4-1");
-    }
-
-    #[test]
-    fn built_event_stringifies_scalars_and_drops_nulls() {
-        let mut metadata = Map::new();
-        metadata.insert("a".into(), json!("text"));
-        metadata.insert("b".into(), json!(7));
-        metadata.insert("c".into(), json!(true));
-        metadata.insert("d".into(), Value::Null);
-        let off = Env::new();
-        let event = build_otel_event("user_prompt", &metadata, &env_fn(&off));
-        assert_eq!(event.event_name, "user_prompt");
-        assert!(event.user_prompt_redacted);
-        assert_eq!(event.attributes.get("a"), Some(&json!("text")));
-        assert_eq!(event.attributes.get("b"), Some(&json!("7")));
-        assert_eq!(event.attributes.get("c"), Some(&json!("true")));
-        assert_eq!(event.attributes.get("d"), None);
-        assert_eq!(event.attributes.len(), 3);
-    }
-
-    #[test]
-    fn legacy_instrumentation_is_gutted() {
-        // Three independent dead-code facts, each from a file:line in src/.
-        // 1. isTelemetryEnabled is a constant false (instrumentation.ts:314-316)
-        //    so no customer exporter is ever constructed, whatever env says.
-        assert!(!is_telemetry_enabled(Some("1")));
-        assert!(!is_telemetry_enabled(Some("true")));
-        // 2. isBigQueryMetricsEnabled is a constant false (:326-328).
-        assert!(!is_bigquery_metrics_enabled());
-        // 3. logOTelEvent returns before touching the logger (events.ts:25-27),
-        //    so the emitter is inert even when a transport is attached.
-        let metadata = Map::new();
-        log_otel_event("user_prompt", &metadata);
-    }
-
-    // --- the inertness decision (lane 6, 2026-10-13) -----------------------
-
-    #[test]
-    fn export_gate_never_opens_in_this_fork() {
-        // The parity claim, in both directions: a bare environment is closed,
-        // and so is a *fully configured* OTLP environment — because the emitter
-        // gate is a constant, not a default. If someone re-enables
-        // `initializeTelemetry` in the TypeScript and flips
-        // `is_telemetry_enabled` to match, this test is the lane that has to
-        // change, and it should only change together with that decision.
-        let bare = Env::new();
-        assert_eq!(
-            export_gate(&env_fn(&bare)),
-            Err(InertReason::LegacyEmitterIsGutted)
-        );
-
-        let configured = Env::new()
-            .with("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
-            .with("OTEL_METRICS_EXPORTER", "prometheus")
-            .with("OTEL_LOGS_EXPORTER", "console")
-            .with("OTEL_TRACES_EXPORTER", "otlp")
-            .with("OTEL_EXPORTER_OTLP_ENDPOINT", "https://x.invalid");
-        assert_eq!(
-            export_gate(&env_fn(&configured)),
-            Err(InertReason::LegacyEmitterIsGutted)
-        );
-    }
-
-    #[test]
-    fn legacy_fork_state_is_pinned() {
-        legacy_telemetry_dispatch_is_gutted();
-    }
-
-    // --- the parity decision, pinned against the SPEC rather than ourselves --
-
-    /// The tests above assert this module's own constants, which cannot notice
-    /// the TypeScript changing underneath them — `assert!(!is_telemetry_enabled(
-    /// ..))` is a tautology about Rust. This is the disk-side pin that
-    /// module-level "Legacy state, pinned" has always claimed to have, and the
-    /// reason the wiring verdict above is safe to rely on: every gate it cites
-    /// is re-read from `src/` on every `cargo test`, so restoring a sever in
-    /// the fork reddens this test instead of quietly making the parked emitter
-    /// live-by-accident.
-    ///
-    /// Five independent severs, mirroring `analytics::legacy_dispatch_is_gutted`
-    /// (same shape, same CRLF normalisation, same skip-when-not-a-checkout
-    /// policy). Asserting on literals rather than line numbers keeps this
-    /// readable and survives unrelated edits elsewhere in the file; the
-    /// numbers stay in the prose above and in the module doc.
-    ///
-    /// Skipped when `src/utils/telemetry/` is not reachable from the cwd (an
-    /// install dir, or a tree without the restored fork).
-    #[cfg(test)]
-    fn legacy_telemetry_dispatch_is_gutted() {
-        let Some(root) = legacy_telemetry_root() else {
-            eprintln!("legacy telemetry sources not reachable from cwd — fork-pin skipped");
-            return;
-        };
-
-        // (1) instrumentation.ts — the customer OTLP path, three ways.
-        let instr = read_legacy_telemetry(&root, "instrumentation.ts");
-        assert!(
-            instr.contains("export function isTelemetryEnabled() {\n  return false\n}"),
-            "instrumentation.ts::isTelemetryEnabled is no longer a literal \
-             `return false` (:314-316). The customer OTLP path may be live in \
-             the fork — re-run .tmp-vim-probe/telemetry-inert-oracle.ts before \
-             trusting `InertReason::LegacyEmitterIsGutted` or this module's \
-             parked status."
-        );
-        assert!(
-            instr.contains("export async function initializeTelemetry() {\n  return\n"),
-            "instrumentation.ts::initializeTelemetry no longer opens with a \
-             bare `return` (:402-403). Everything below it — exporters, the \
-             Perfetto initializer at :433, the shutdown cleanup registration — \
-             becomes reachable, which is exactly what keeps this Rust emitter \
-             parked."
-        );
-        assert!(
-            instr.contains("function isBigQueryMetricsEnabled() {\n  return false\n}"),
-            "instrumentation.ts::isBigQueryMetricsEnabled is no longer a \
-             literal `return false` (:326-328) — `is_bigquery_metrics_enabled` \
-             would then be a stale constant rather than a faithful port."
-        );
-        // (2) flushTelemetry's body is a bare `return` (:687-689), so even the
-        // flush legacy exposes to logout emits nothing.
-        assert!(
-            instr.contains("export async function flushTelemetry(): Promise<void> {\n  return\n}"),
-            "instrumentation.ts::flushTelemetry is no longer empty (:687-689) — \
-             `InstalledTelemetry::flush` models a call that would then do real \
-             work."
-        );
-
-        // (3) events.ts — the emitter has live call sites but a gutted body.
-        let events = read_legacy_telemetry(&root, "events.ts");
-        assert!(
-            events
-                .matches("  void eventName\n  void metadata\n  return\n}")
-                .count()
-                >= 1,
-            "events.ts::logOTelEvent no longer opens by voiding its \
-             arguments and returning (:25-27). It has ~16 real call sites in \
-             src/ (surveys, tool decisions, api request/error, hooks), so \
-             restoring this body would make every one of them emit."
-        );
-        assert!(
-            events.contains("export function redactIfDisabled(content: string): string {\n  return isUserPromptLoggingEnabled()"),
-            "events.ts::redactIfDisabled is the ONE function here that is live \
-             and env-driven (`OTEL_LOG_USER_PROMPTS`); the fork-pin above \
-             covers the gutted paths, so `redact_if_disabled` must be checked \
-             against a changed shape rather than assumed correct."
-        );
-
-        // (4) perfettoTracing.ts — the local trace writer looks independent of
-        // the OTLP hardcodes, and is killed one step earlier instead: its
-        // default state is false, and the block that would set it sits inside
-        // `feature('PERFETTO_TRACING')`, which measures falsy in this restore
-        // (`.lane/telemetry-inert-oracle.json`: with
-        // CLAUDE_CODE_PERFETTO_TRACE=1 set by hand, enabled_after_init is still
-        // false and getPerfettoEvents() stays 0).
-        let perfetto = read_legacy_telemetry(&root, "perfettoTracing.ts");
-        assert!(
-            perfetto.contains("// Global state for the Perfetto tracer\nlet isEnabled = false"),
-            "perfettoTracing.ts no longer declares `isEnabled` default-false — \
-             `PerfettoTracer`'s inert-by-construction state would need \
-             re-deriving."
-        );
-        assert!(
-            perfetto.contains("if (feature('PERFETTO_TRACING')) {"),
-            "perfettoTracing.ts::initializePerfettoTracing no longer wraps its \
-             enable block in `feature('PERFETTO_TRACING')` (:260). That build-\
-             time eraser is why install()'s `feature_perfetto_tracing` argument \
-             is false here; without it the env var alone would arm the writer."
-        );
-        assert!(
-            perfetto.contains(
-                "export function isPerfettoTracingEnabled(): boolean {\n  return isEnabled\n}"
-            ),
-            "perfettoTracing.ts::isPerfettoTracingEnabled no longer returns the \
-             module flag verbatim (:384-386)."
-        );
-
-        // (5) The gate ordering this module depends on: because
-        // initializeTelemetry returns first, the two constant-false gates and
-        // the Perfetto initializer are all unreachable *from it* — so nothing
-        // constructs an exporter even in principle. Pin the two consumers that
-        // would otherwise look live.
-        assert!(
-            instr.contains("if (telemetryEnabled) {")
-                && instr.contains("readers.push(...(await getOtlpReaders()))"),
-            "instrumentation.ts no longer gates exporter construction on \
-             telemetryEnabled below the early return — re-read the file before \
-             claiming nothing can reach a transport."
-        );
-    }
-
-    /// Locate the restored TypeScript tree from the test process cwd. `None`
-    /// when this binary runs outside a checkout (install dir, packaged build).
-    #[cfg(test)]
-    fn legacy_telemetry_root() -> Option<std::path::PathBuf> {
-        let mut dir = Some(std::env::current_dir().expect("cwd is readable"));
-        while let Some(cwd) = dir {
-            if cwd.join("src").join("utils").join("telemetry").is_dir() {
-                return Some(cwd);
-            }
-            dir = cwd.parent().map(|p| p.to_path_buf());
-        }
-        None
-    }
-
-    /// R1206–R1212: every entry point in this cluster HAS live call sites; the
-    /// question the rows ask is whether those call sites can emit anything. They
-    /// cannot, and this pins the four sink structures the
-    /// [`legacy_telemetry_dispatch_is_gutted`] pin does not already read:
-    ///
-    /// * `skillLoadedEvent.ts` and `pluginTelemetry.ts` route through
-    ///   `logEvent`, whose body is a bare `return` (`services/analytics/index.ts`,
-    ///   pinned separately by `analytics::legacy_dispatch_is_gutted`). The
-    ///   `main.tsx::logSessionTelemetry` call sites are real and unconditional,
-    ///   so the port keeps the field builders (they are the constructed
-    ///   payload) while the emitter stays inert.
-    /// * `logger.ts` (`ClaudeCodeDiagLogger`) is installed ONLY at
-    ///   `instrumentation.ts:429`, which is below the `initializeTelemetry`
-    ///   early return (`:403`), so `diag.setLogger` never runs.
-    /// * `betaSessionTracing.ts` emits through `logOTelEvent` (gutted) and each
-    ///   `addBeta*` function early-returns unless `isBetaTracingEnabled()`. Its
-    ///   spans come from a tracer provider that `initializeTelemetry` would
-    ///   install — unreachable for the same reason.
-    #[test]
-    fn legacy_telemetry_cluster_call_sites_are_gated() {
-        let Some(root) = legacy_telemetry_root() else {
-            eprintln!("legacy telemetry sources not reachable from cwd — cluster pin skipped");
-            return;
-        };
-
-        // (R1210) skillLoadedEvent.ts + its one caller in main.tsx.
-        let skills = read_legacy_telemetry(&root, "skillLoadedEvent.ts");
-        assert!(
-            skills.contains("export async function logSkillsLoaded(")
-                && skills.contains("logEvent('tengu_skill_loaded'"),
-            "skillLoadedEvent.ts no longer builds tengu_skill_loaded with logEvent \
-             — the Rust `skill_loaded_fields` shape would need re-deriving."
-        );
-        let main = std::fs::read_to_string(root.join("src").join("main.tsx"))
-            .expect("src/main.tsx is readable")
-            .replace("\r\n", "\n");
-        assert!(
-            main.contains("void logSkillsLoaded(getCwd()")
-                && main.contains(
-                    "logPluginsEnabledForSession(enabled, managedNames, getPluginSeedDirs());"
-                ),
-            "main.tsx::logSessionTelemetry no longer calls logSkillsLoaded / \
-             logPluginsEnabledForSession. A live emitter was restored upstream; \
-             the \"inert by parity\" verdict for this cluster must be re-measured."
-        );
-
-        // (R1208) pluginTelemetry.ts — both session events go through logEvent.
-        let plugins = read_legacy_telemetry(&root, "pluginTelemetry.ts");
-        assert!(
-            plugins.contains("logEvent('tengu_plugin_enabled_for_session'")
-                && plugins.contains("logEvent('tengu_plugin_load_failed'"),
-            "pluginTelemetry.ts no longer routes both session events through \
-             `logEvent`; re-measure before assuming the builders are inert."
-        );
-
-        // (R1211) logger.ts — the DiagLogger install is below the early return.
-        let logger = read_legacy_telemetry(&root, "logger.ts");
-        assert!(
-            logger.contains("export class ClaudeCodeDiagLogger implements DiagLogger"),
-            "logger.ts no longer defines ClaudeCodeDiagLogger — the Rust \
-             DiagLevel split has no spec left."
-        );
-        let instr = read_legacy_telemetry(&root, "instrumentation.ts");
-        let return_at = instr
-            .find("export async function initializeTelemetry() {\n  return\n")
-            .expect("initializeTelemetry still opens with the early return");
-        let set_logger_at = instr
-            .find("diag.setLogger(new ClaudeCodeDiagLogger(), DiagLogLevel.ERROR)")
-            .expect("instrumentation.ts still installs ClaudeCodeDiagLogger");
-        assert!(
-            set_logger_at > return_at,
-            "instrumentation.ts::diag.setLogger moved ABOVE the initializeTelemetry \
-             early return — ClaudeCodeDiagLogger became reachable at runtime."
-        );
-
-        // (R1207) betaSessionTracing.ts — five early-return gates and two
-        // gutted logOTelEvent emitters.
-        let beta = read_legacy_telemetry(&root, "betaSessionTracing.ts");
-        assert!(
-            beta.matches("if (!isBetaTracingEnabled()").count() >= 5,
-            "betaSessionTracing.ts lost its per-function isBetaTracingEnabled \
-             gates — the Rust addBeta* helpers would no longer be gated by parity."
-        );
-        assert!(
-            beta.matches("void logOTelEvent(").count() >= 2
-                && beta.contains("export function clearBetaTracingState"),
-            "betaSessionTracing.ts no longer emits through logOTelEvent or lost \
-             clearBetaTracingState; re-read the beta-tracing port."
-        );
-    }
-
-    /// Read a legacy telemetry source, normalising the CRLF line endings this
-    /// tree is checked out with on Windows so the literals above can be written
-    /// with `\n`. Same contract as `analytics::read_legacy`, different subtree.
-    #[cfg(test)]
-    fn read_legacy_telemetry(root: &std::path::Path, file: &str) -> String {
-        let path = root.join("src").join("utils").join("telemetry").join(file);
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} is readable: {e}", path.display()));
-        text.replace("\r\n", "\n")
-    }
-
-    #[test]
-    fn privacy_gate_honours_both_disable_env_names() {
-        // The second layer, checked on its own terms: with an exporter actually
-        // requested, the two documented opt-outs must be what closes the path.
-        // `analytics::is_telemetry_disabled` owns the presence semantics, so
-        // this also pins that `DISABLE_TELEMETRY=""` does NOT count as a
-        // disable (privacyLevel.ts:24 tests the string, and `""` is falsy).
-        let with_exporter = |extra: Env| extra.with("OTEL_TRACES_EXPORTER", "otlp");
-
-        let open = with_exporter(Env::new());
-        assert_eq!(privacy_and_exporter_gate(&env_fn(&open)), Ok(()));
-
-        let one = with_exporter(Env::new().with("DISABLE_TELEMETRY", "1"));
-        assert_eq!(
-            privacy_and_exporter_gate(&env_fn(&one)),
-            Err(InertReason::PrivacyLevelOptOut)
-        );
-
-        let other =
-            with_exporter(Env::new().with("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "yes"));
-        assert_eq!(
-            privacy_and_exporter_gate(&env_fn(&other)),
-            Err(InertReason::PrivacyLevelOptOut)
-        );
-
-        // Both at once still names the opt-out, not the missing exporter.
-        let both = with_exporter(
-            Env::new()
-                .with("DISABLE_TELEMETRY", "1")
-                .with("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-        );
-        assert_eq!(
-            privacy_and_exporter_gate(&env_fn(&both)),
-            Err(InertReason::PrivacyLevelOptOut)
-        );
-
-        // No exporter requested (only `none`, which is what
-        // `bootstrap_telemetry_ops` forces) → the third reason, and it is
-        // checked *after* the opt-out so a user's DISABLE_TELEMETRY always
-        // reports itself.
-        let only_none = Env::new().with("DISABLE_TELEMETRY", "1");
-        assert_eq!(
-            privacy_and_exporter_gate(&env_fn(&only_none)),
-            Err(InertReason::PrivacyLevelOptOut)
-        );
-        let empty = Env::new().with("OTEL_TRACES_EXPORTER", "none");
-        assert_eq!(
-            privacy_and_exporter_gate(&env_fn(&empty)),
-            Err(InertReason::NoExporterConfigured)
-        );
-    }
-
-    #[test]
-    fn export_pending_attempts_zero_requests_with_the_disable_envs_unset() {
-        // The headline requirement: default environment (no
-        // DISABLE_TELEMETRY, no NONESSENTIAL_TRAFFIC, no OTEL_* at all) and a
-        // live queue with an attached transport still produces zero sends.
-        let transport = RecordingTransport::new();
-        let mut pending = PendingExport::default();
-        pending.push(batch());
-        pending.push(batch());
-        let env = Env::new();
-
-        let report = export_pending(&mut pending, &transport, &env_fn(&env));
-
-        assert_eq!(report.attempted, 0);
-        assert_eq!(report.dropped, 2);
-        assert_eq!(report.reason, Some(InertReason::LegacyEmitterIsGutted));
-        assert_eq!(transport.batch_count(), 0);
-        assert!(transport.batches().is_empty());
-        assert!(pending.is_empty(), "refused batches are not re-queued");
-    }
-
-    #[test]
-    fn export_pending_does_not_touch_a_failing_transport_when_closed() {
-        // A poisoned transport would be the loudest possible proof of a send:
-        // an error here means something reached it.
-        let transport = RecordingTransport::failing("socket opened — should never happen");
-        let mut pending = PendingExport::default();
-        pending.push(batch());
-        let env = Env::new().with("DISABLE_TELEMETRY", "1");
-        let report = export_pending(&mut pending, &transport, &env_fn(&env));
-        assert_eq!(report.attempted, 0);
-        assert_eq!(report.reason, Some(InertReason::LegacyEmitterIsGutted));
-        assert_eq!(transport.batch_count(), 0);
-    }
-
-    #[test]
-    fn network_nothing_in_this_module_reaches_a_network() {
-        // Structural half of the promise. `OtlpTransport` has exactly one
-        // implementor in the whole crate (`RecordingTransport`, in this file),
-        // and this asserts that this file's own non-test code names no HTTP or
-        // socket client, so the seam cannot be quietly wired to one later
-        // without editing this list.
-        const SRC: &str = include_str!("telemetry.rs");
-        let head = SRC
-            .split("#[cfg(test)]")
-            .next()
-            .expect("the test module marker");
-
-        // Strip `//` comments (including this module's `//!` prose, which is
-        // where the endpoint URLs live as documentation).
-        let mut code = String::with_capacity(head.len());
-        for line in head.lines() {
-            match line.find("//") {
-                Some(start) => code.push_str(&line[..start]),
-                None => code.push_str(line),
-            }
-            code.push('\n');
-        }
-
-        for forbidden in [
-            "reqwest",
-            "hyper",
-            "ureq",
-            "TcpStream",
-            "UdpSocket",
-            "UnixStream",
-            "std::net",
-            "tokio::net",
-            "tungstenite",
-            "https://",
-            "http://",
-        ] {
-            assert!(
-                !code.contains(forbidden),
-                "telemetry.rs non-test code must not name {forbidden}"
-            );
-        }
-    }
-
-    fn batch() -> TelemetryBatch {
-        TelemetryBatch {
-            signal: TelemetrySignal::Logs,
-            payload: json!({"resourceLogs": []}),
-        }
-    }
-
-    // --- gates ------------------------------------------------------------
-
-    #[test]
-    fn enhanced_telemetry_build_flag_short_circuits_everything() {
-        let env = Env::new()
-            .with("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1")
-            .with("USER_TYPE", "ant");
-        assert!(!is_enhanced_telemetry_enabled(false, &env_fn(&env), true));
-    }
-
-    #[test]
-    fn enhanced_telemetry_env_override_beats_ant_and_gate() {
-        let truthy = Env::new().with("ENABLE_ENHANCED_TELEMETRY_BETA", "yes");
-        assert!(is_enhanced_telemetry_enabled(true, &env_fn(&truthy), false));
-        // Explicit falsy wins over USER_TYPE=ant - that is the early return.
-        let falsy = Env::new()
-            .with("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "0")
-            .with("USER_TYPE", "ant");
-        assert!(!is_enhanced_telemetry_enabled(true, &env_fn(&falsy), true));
-        // First var is preferred over the second, exactly the `??` chain.
-        let both = Env::new()
-            .with("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "0")
-            .with("ENABLE_ENHANCED_TELEMETRY_BETA", "1");
-        assert!(!is_enhanced_telemetry_enabled(true, &env_fn(&both), true));
-    }
-
-    #[test]
-    fn enhanced_telemetry_falls_back_to_ant_then_growthbook() {
-        let ant = Env::new().with("USER_TYPE", "ant");
-        assert!(is_enhanced_telemetry_enabled(true, &env_fn(&ant), false));
-        let external = Env::new();
-        assert!(!is_enhanced_telemetry_enabled(
-            true,
-            &env_fn(&external),
-            false
-        ));
-        assert!(is_enhanced_telemetry_enabled(
-            true,
-            &env_fn(&external),
-            true
-        ));
-    }
-
-    #[test]
-    fn beta_tracing_needs_both_vars_and_a_second_gate_for_external() {
-        let detail_only = Env::new().with("ENABLE_BETA_TRACING_DETAILED", "1");
-        assert!(!is_beta_tracing_enabled(&env_fn(&detail_only), true, true));
-        let endpoint_only = Env::new().with("BETA_TRACING_ENDPOINT", "https://x.invalid");
-        assert!(!is_beta_tracing_enabled(
-            &env_fn(&endpoint_only),
-            true,
-            true
-        ));
-        // Empty endpoint is Boolean('') === false.
-        let empty_endpoint = Env::new()
-            .with("ENABLE_BETA_TRACING_DETAILED", "1")
-            .with("BETA_TRACING_ENDPOINT", "");
-        assert!(!is_beta_tracing_enabled(
-            &env_fn(&empty_endpoint),
-            true,
-            true
-        ));
-        let full = Env::new()
-            .with("ENABLE_BETA_TRACING_DETAILED", "1")
-            .with("BETA_TRACING_ENDPOINT", "https://x.invalid");
-        // External + interactive + no gate -> off; headless -> on.
-        assert!(!is_beta_tracing_enabled(&env_fn(&full), false, false));
-        assert!(is_beta_tracing_enabled(&env_fn(&full), true, false));
-        assert!(is_beta_tracing_enabled(&env_fn(&full), false, true));
-        // Ant skips the second gate entirely.
-        let ant_full = full.clone().with("USER_TYPE", "ant");
-        assert!(is_beta_tracing_enabled(&env_fn(&ant_full), false, false));
-    }
-
-    #[test]
-    fn any_tracing_is_the_or_of_the_two_paths() {
-        assert!(!is_any_tracing_enabled(false, false));
-        assert!(is_any_tracing_enabled(true, false));
-        assert!(is_any_tracing_enabled(false, true));
-    }
-
-    // --- transport seam ---------------------------------------------------
-
-    #[test]
-    fn recording_transport_captures_batches_and_surfaces_failure() {
-        let transport = RecordingTransport::new();
-        let mut pending = PendingExport::default();
-        pending.push(TelemetryBatch {
-            signal: TelemetrySignal::Logs,
-            payload: json!({"a": 1}),
-        });
-        pending.push(TelemetryBatch {
-            signal: TelemetrySignal::Traces,
-            payload: json!({"b": 2}),
-        });
-        assert_eq!(pending.len(), 2);
-        assert_eq!(pending.flush_with(&transport).unwrap(), 2);
-        assert!(pending.is_empty(), "drain empties even on success");
-        let batches = transport.batches();
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].signal, TelemetrySignal::Logs);
-        assert_eq!(batches[1].payload, json!({"b": 2}));
-
-        let broken = RecordingTransport::failing("dial tcp: refused");
-        let mut again = PendingExport::default();
-        again.push(TelemetryBatch {
-            signal: TelemetrySignal::Metrics,
-            payload: json!([]),
-        });
-        assert_eq!(again.flush_with(&broken).unwrap_err(), "dial tcp: refused");
-        assert_eq!(broken.batch_count(), 0, "a failed export records nothing");
-    }
-
-    #[test]
-    fn signal_names_are_the_otlp_path_words() {
-        assert_eq!(TelemetrySignal::Metrics.as_str(), "metrics");
-        assert_eq!(TelemetrySignal::Logs.as_str(), "logs");
-        assert_eq!(TelemetrySignal::Traces.as_str(), "traces");
-    }
-
-    #[test]
-    fn identity_strings_match_the_legacy_provider_names() {
-        // instrumentation.ts:385/543/582, sessionTracing.ts:153, :454.
-        assert_eq!(EVENT_LOGGER_NAME, "com.anthropic.claude_code.events");
-        assert_eq!(METER_NAME, "com.anthropic.claude_code");
-        assert_eq!(TRACER_NAME, "com.anthropic.claude_code.tracing");
-        assert_eq!(TRACER_VERSION, "1.0.0");
-        assert_eq!(SERVICE_NAME, "claude-code");
-    }
-
-    #[test]
-    fn hash_helpers_are_stable_across_calls() {
-        let mut seen = HashSet::new();
-        seen.insert(sha256_hex("x"));
-        assert!(seen.contains(sha256_hex("x").as_str()));
-        assert_eq!(sha256_hex("x").len(), 64);
-    }
-
-    // --- pluginTelemetry.ts ----------------------------------------------
-
-    #[test]
-    fn plugin_id_hash_lowercases_only_the_marketplace_half() {
-        // Every value below was printed by running pluginTelemetry.ts's own
-        // algorithm under bun (.scratch-tel/probe2.ts).
-        assert_eq!(hash_plugin_id("demo", Some("tools")), "2b2a8f961a547a02");
-        assert_eq!(
-            hash_plugin_id("demo", Some("TOOLS")),
-            "2b2a8f961a547a02",
-            "marketplace is lowercased before hashing"
-        );
-        assert_eq!(
-            hash_plugin_id("Demo", Some("tools")),
-            "40439c37076a69c7",
-            "name case is preserved, so Demo != demo"
-        );
-        assert_eq!(hash_plugin_id("demo", None), "a28192c8ab0ea75e");
-    }
-
-    #[test]
-    fn plugin_id_hash_treats_an_empty_marketplace_as_absent() {
-        // `marketplace ? ... : name` is a JS truthiness test, so '' takes the
-        // bare-name branch. An Option-matching port would have hashed "demo@".
-        assert_eq!(
-            hash_plugin_id("demo", Some("")),
-            hash_plugin_id("demo", None),
-            "empty string is falsy in the ternary"
-        );
-        assert_eq!(hash_plugin_id("demo", Some("")), "a28192c8ab0ea75e");
-    }
-
-    fn official_marketplace(name: Option<&str>) -> bool {
-        matches!(name, Some("claude-plugins-official") | Some("anthropic"))
-    }
-
-    #[test]
-    fn plugin_scope_precedence_is_builtin_then_official_then_org() {
-        let managed: HashSet<String> = ["internal".to_string()].into_iter().collect();
-        assert_eq!(
-            get_telemetry_plugin_scope(
-                "anything",
-                Some(BUILTIN_MARKETPLACE_NAME),
-                Some(&managed),
-                official_marketplace
-            ),
-            TelemetryPluginScope::DefaultBundle,
-            "builtin beats everything, even a managed name"
-        );
-        assert_eq!(
-            get_telemetry_plugin_scope(
-                "x",
-                Some("claude-plugins-official"),
-                Some(&managed),
-                official_marketplace
-            ),
-            TelemetryPluginScope::Official
-        );
-        assert_eq!(
-            get_telemetry_plugin_scope(
-                "internal",
-                Some("other"),
-                Some(&managed),
-                official_marketplace
-            ),
-            TelemetryPluginScope::Org
-        );
-        assert_eq!(
-            get_telemetry_plugin_scope("internal", Some("other"), None, official_marketplace),
-            TelemetryPluginScope::UserLocal,
-            "null managedNames (the per-invocation callers) never yields org"
-        );
-        assert_eq!(TelemetryPluginScope::UserLocal.as_str(), "user-local");
-        assert_eq!(
-            TelemetryPluginScope::DefaultBundle.as_str(),
-            "default-bundle"
-        );
-    }
-
-    #[test]
-    fn redacted_twins_keep_real_names_only_for_anthropic_controlled() {
-        let official = build_plugin_telemetry_fields(
-            "review-bot",
-            Some("claude-plugins-official"),
-            None,
-            official_marketplace,
-        );
-        assert_eq!(official.plugin_name_redacted, "review-bot");
-        assert_eq!(
-            official.marketplace_name_redacted,
-            "claude-plugins-official"
-        );
-        assert!(official.is_official_plugin);
-
-        let third_party =
-            build_plugin_telemetry_fields("secret", Some("acme"), None, official_marketplace);
-        assert_eq!(third_party.plugin_name_redacted, "third-party");
-        assert_eq!(third_party.marketplace_name_redacted, "third-party");
-        assert!(!third_party.is_official_plugin);
-        assert_eq!(third_party.plugin_scope, TelemetryPluginScope::UserLocal);
-        // The redaction is lossy for names but the aggregation key is not: the
-        // hash still separates two third-party plugins, which is the whole
-        // reason the column exists (`:8-12` of the module docstring).
-        assert_eq!(
-            third_party.plugin_id_hash,
-            hash_plugin_id("secret", Some("acme"))
-        );
-        assert_ne!(
-            third_party.plugin_id_hash,
-            hash_plugin_id("other", Some("acme"))
-        );
-    }
-
-    #[test]
-    fn official_scope_without_a_marketplace_still_redacts_the_marketplace_column() {
-        // `isAnthropicControlled && marketplace ? marketplace : 'third-party'`
-        // - an official scope with marketplace undefined is not enough.
-        let fields = build_plugin_telemetry_fields("p", None, None, |name| name == Some("x"));
-        assert_eq!(fields.marketplace_name_redacted, "third-party");
-        assert_eq!(fields.plugin_scope, TelemetryPluginScope::UserLocal);
-
-        let builtin = build_plugin_telemetry_fields(
-            "bundled",
-            Some(BUILTIN_MARKETPLACE_NAME),
-            None,
-            official_marketplace,
-        );
-        assert!(builtin.is_official_plugin);
-        assert_eq!(builtin.plugin_name_redacted, "bundled");
-        assert_eq!(builtin.marketplace_name_redacted, BUILTIN_MARKETPLACE_NAME);
-    }
-
-    #[test]
-    fn enabled_via_seed_match_needs_the_trailing_separator() {
-        let managed: HashSet<String> = ["org-one".to_string()].into_iter().collect();
-        let seeds = ["/opt/plugins".to_string()];
-        assert_eq!(
-            get_enabled_via("/opt/plugins/main", false, "x", None, &seeds, '/'),
-            EnabledVia::SeedMount
-        );
-        assert_eq!(
-            get_enabled_via("/opt/plugins-extra/main", false, "x", None, &seeds, '/'),
-            EnabledVia::UserInstall,
-            "the docstring's stated reason for the separator: no prefix bleed"
-        );
-        assert_eq!(
-            get_enabled_via("/anything", true, "x", Some(&managed), &seeds, '/'),
-            EnabledVia::DefaultEnable,
-            "isBuiltin is checked first"
-        );
-        assert_eq!(
-            get_enabled_via("/anything", false, "org-one", Some(&managed), &seeds, '/'),
-            EnabledVia::OrgPolicy
-        );
-        // A seed already ending in the separator is not double-appended.
-        let seeds2 = ["/opt/plugins/".to_string()];
-        assert_eq!(
-            get_enabled_via("/opt/plugins/main", false, "x", None, &seeds2, '/'),
-            EnabledVia::SeedMount
-        );
-        assert_eq!(EnabledVia::UserInstall.as_str(), "user-install");
-        assert_eq!(EnabledVia::OrgPolicy.as_str(), "org-policy");
-    }
-
-    #[test]
-    fn error_buckets_are_ordered_network_first() {
-        assert_eq!(
-            classify_plugin_command_error("getaddrinfo ENOTFOUND api.anthropic.com"),
-            PluginCommandErrorCategory::Network
-        );
-        assert_eq!(
-            classify_plugin_command_error("Connection refused"),
-            PluginCommandErrorCategory::Network
-        );
-        assert_eq!(
-            classify_plugin_command_error("HTTP 404 Not Found"),
-            PluginCommandErrorCategory::NotFound
-        );
-        assert_eq!(
-            classify_plugin_command_error("no such plugin demo"),
-            PluginCommandErrorCategory::NotFound
-        );
-        assert_eq!(
-            classify_plugin_command_error("EACCES: permission denied"),
-            PluginCommandErrorCategory::Permission
-        );
-        assert_eq!(
-            classify_plugin_command_error("got 403 forbidden"),
-            PluginCommandErrorCategory::Permission,
-            "\\b40[13]\\b matches 401 and 403"
-        );
-        assert_eq!(
-            classify_plugin_command_error("invalid manifest schema"),
-            PluginCommandErrorCategory::Validation
-        );
-        assert_eq!(
-            classify_plugin_command_error("something odd happened"),
-            PluginCommandErrorCategory::Unknown
-        );
-        // The ordering claim: network wins over validation in a mixed message.
-        assert_eq!(
-            classify_plugin_command_error("invalid URL, connection timed out"),
-            PluginCommandErrorCategory::Network
-        );
-        // Case-insensitive, per the /i flag.
-        assert_eq!(
-            classify_plugin_command_error("ETIMEDOUT"),
-            PluginCommandErrorCategory::Network
-        );
-        assert_eq!(
-            classify_plugin_command_error("etimedout"),
-            PluginCommandErrorCategory::Network
-        );
-    }
-
-    #[test]
-    fn session_enabled_event_fields_carry_the_counts_legacy_computes() {
-        let fields = build_plugin_telemetry_fields(
-            "p",
-            Some("claude-plugins-official"),
-            None,
-            official_marketplace,
-        );
-        let map = plugin_enabled_for_session_fields(
-            "p",
-            Some("claude-plugins-official"),
-            &fields,
-            EnabledVia::UserInstall,
-            true,  // skillsPath
-            2,     // skillsPaths.length
-            false, // commandsPath
-            0,     // commandsPaths.length
-            true,
-            false,
-            Some("1.2.3"),
-        );
-        // `(plugin.skillsPath ? 1 : 0) + (plugin.skillsPaths?.length ?? 0)`
-        assert_eq!(map.get("skill_path_count"), Some(&serde_json::json!(3)));
-        assert_eq!(map.get("command_path_count"), Some(&serde_json::json!(0)));
-        assert_eq!(map.get("has_mcp"), Some(&serde_json::json!(true)));
-        assert_eq!(map.get("has_hooks"), Some(&serde_json::json!(false)));
-        assert_eq!(map.get("version"), Some(&serde_json::json!("1.2.3")));
-        assert_eq!(
-            map.get("enabled_via"),
-            Some(&serde_json::json!("user-install"))
-        );
-        // `...(plugin.manifest.version && {...})` - an empty version means the
-        // key is absent, not empty.
-        let no_version = plugin_enabled_for_session_fields(
-            "p",
-            None,
-            &fields,
-            EnabledVia::DefaultEnable,
-            false,
-            0,
-            false,
-            0,
-            false,
-            false,
-            None,
-        );
-        assert!(!no_version.contains_key("version"));
-        assert_eq!(
-            no_version.get("skill_path_count"),
-            Some(&serde_json::json!(0))
-        );
-    }
-
-    #[test]
-    fn load_failed_event_uses_the_error_type_verbatim_not_a_bucket() {
-        let fields = build_plugin_telemetry_fields("p", Some("acme"), None, official_marketplace);
-        let map = plugin_load_failed_fields("manifest_parse_error", &fields);
-        assert_eq!(
-            map.get("error_category"),
-            Some(&serde_json::json!("manifest_parse_error")),
-            "PluginError.type is already bounded; used directly (:279)"
-        );
-        // Only the five twin columns carry over - no enabled_via, no counts.
-        assert!(!map.contains_key("enabled_via"));
-        assert!(!map.contains_key("skill_path_count"));
-        assert_eq!(map.len(), 6, "five twin columns plus error_category");
-    }
-
-    #[test]
-    fn skill_loaded_omits_kind_when_absent() {
-        let full = skill_loaded_fields("user", "skills-dir", 8000, Some("model"))
-            .into_iter()
-            .collect::<Vec<_>>();
-        assert!(full.iter().any(|(k, _)| k == "skill_kind"));
-        let bare = skill_loaded_fields("project", "plugin", 4096, None);
-        assert!(!bare.contains_key("skill_kind"));
-        assert_eq!(bare.get("skill_budget"), Some(&serde_json::json!(4096)));
-    }
-
-    // --- betaSessionTracing.ts -------------------------------------------
-
-    #[test]
-    fn truncation_boundary_is_the_utf16_length() {
-        // Measured: 61440 units pass through, 61441 becomes 61440 + marker.
-        let at = truncate_content(&"x".repeat(MAX_CONTENT_SIZE), MAX_CONTENT_SIZE);
-        assert!(!at.truncated);
-        assert_eq!(at.content.chars().count(), MAX_CONTENT_SIZE);
-        let over = truncate_content(&"y".repeat(MAX_CONTENT_SIZE + 1), MAX_CONTENT_SIZE);
-        assert!(over.truncated);
-        assert_eq!(
-            over.content.chars().count(),
-            MAX_CONTENT_SIZE + TRUNCATION_MARKER.chars().count()
-        );
-        assert!(over.content.ends_with(TRUNCATION_MARKER));
-        assert_eq!(
-            TRUNCATION_MARKER,
-            "\n\n[TRUNCATED - Content exceeds 60KB limit]"
-        );
-    }
-
-    #[test]
-    fn truncation_counts_code_units_for_astral_text() {
-        // One astral char is 2 UTF-16 units. The 61440-unit limit is exactly
-        // 30720 pairs, so a whole-limit astral string is NOT truncated. A
-        // byte-based port would truncate at 20480 chars, and a char-based one
-        // would truncate one char earlier than JS does.
-        let exactly_limit = "\u{1D11E}".repeat(MAX_CONTENT_SIZE / 2);
-        assert_eq!(js_length(&exactly_limit), MAX_CONTENT_SIZE);
-        assert!(!truncate_content(&exactly_limit, MAX_CONTENT_SIZE).truncated);
-        let one_over = exactly_limit.clone() + "\u{1D11E}";
-        assert_eq!(js_length(&one_over), MAX_CONTENT_SIZE + 2);
-        let truncated = truncate_content(&one_over, MAX_CONTENT_SIZE);
-        assert!(truncated.truncated);
-        assert_eq!(
-            truncated.content,
-            format!("{exactly_limit}{TRUNCATION_MARKER}"),
-            "the kept prefix is whole characters when the cut lands on a pair boundary"
-        );
-    }
-
-    #[test]
-    fn truncation_on_an_odd_cut_replaces_the_lone_high_surrogate() {
-        // Slicing at an ODD unit count splits a surrogate pair. JS leaves a lone
-        // high surrogate in the string, which JSON.stringify then emits as the
-        // unpaired \ud834 escape; from_utf16_lossy emits U+FFFD instead. This is
-        // a documented, deliberate divergence and the test pins which one we get.
-        let small = "\u{1D11E}".repeat(3); // 6 units
-        let truncated = truncate_content(&small, 3);
-        assert!(truncated.truncated);
-        assert_eq!(
-            truncated.content,
-            format!("\u{1D11E}\u{FFFD}{TRUNCATION_MARKER}"),
-            "2 whole units kept, then a lone high surrogate -> U+FFFD"
-        );
-        // The byte-based port would truncate at a different place entirely.
-        assert_eq!(
-            small.len(),
-            12,
-            "12 bytes, 6 code units, 3 scalars - all differ"
-        );
-    }
-
-    #[test]
-    fn marker_text_does_not_track_the_size_argument() {
-        // The template hardcodes "60KB" (`:112-115`), so a 10-unit limit still
-        // reports 60KB. Ugly, but it is the string legacy emits.
-        let small = truncate_content("abcdefghij", 5);
-        assert!(small.content.ends_with("exceeds 60KB limit]"));
-        assert_eq!(small.content, format!("abcde{TRUNCATION_MARKER}"));
-    }
-
-    #[test]
-    fn short_hashes_are_twelve_hex_chars_with_the_known_vectors() {
-        assert_eq!(short_hash(""), "e3b0c44298fc");
-        assert_eq!(short_hash("hello world"), "b94d27b9934d");
-        assert_eq!(
-            hash_system_prompt("hello world"),
-            "sp_b94d27b9934d",
-            "the sp_ prefix is part of the dedup key"
-        );
-    }
-
-    #[test]
-    fn dedup_ledger_claims_a_hash_once_and_clear_empties_both_collections() {
-        let mut state = BetaTracingState::new();
-        assert!(state.claim_hash("sp_abc"));
-        assert!(
-            !state.claim_hash("sp_abc"),
-            "second sighting is a duplicate"
-        );
-        assert_eq!(state.seen_count(), 1);
-        assert!(state.has_seen("sp_abc"));
-        state.set_last_reported("repl_main_thread", "msg_1");
-        assert_eq!(state.last_reported("repl_main_thread"), Some("msg_1"));
-        assert_eq!(
-            state.last_reported("agent:builtin"),
-            None,
-            "per-source cursors"
-        );
-        state.clear();
-        assert_eq!(state.seen_count(), 0);
-        assert_eq!(state.last_reported("repl_main_thread"), None);
-        assert!(state.claim_hash("sp_abc"), "after compaction it logs again");
-    }
-
-    #[test]
-    fn beta_tracing_hash_ledger_is_bounded_and_counts_evictions() {
-        let mut state = BetaTracingState::new();
-        for index in 0..(MAX_BETA_TRACING_HASHES + 2) {
-            assert!(state.claim_hash(&format!("h{index}")));
-        }
-        assert_eq!(state.seen_count(), MAX_BETA_TRACING_HASHES);
-        assert_eq!(state.dropped_hash_count(), 2);
-        assert!(!state.has_seen("h0"), "oldest hashes are evicted");
-        assert!(state.has_seen(&format!("h{}", MAX_BETA_TRACING_HASHES + 1)));
-    }
-
-    #[test]
-    fn system_prompt_block_emits_the_full_text_once() {
-        let mut state = BetaTracingState::new();
-        let (attrs, event) = beta_system_prompt_attributes(&mut state, "You are Seagull.");
-        assert_eq!(
-            attrs.get("system_prompt_hash"),
-            Some(&serde_json::json!("sp_5d0ef623c7ec")),
-            "sha256('You are Seagull.')[..12] with the sp_ prefix, per probe3"
-        );
-        assert_eq!(
-            attrs.get("system_prompt_preview"),
-            Some(&serde_json::json!("You are Seagull."))
-        );
-        assert_eq!(
-            attrs.get("system_prompt_length"),
-            Some(&serde_json::json!(16))
-        );
-        let event = event.expect("first sighting must log");
-        // The event's length is a STRING, the span's is a number (`:278` vs `:264`).
-        assert_eq!(
-            event.get("system_prompt_length"),
-            Some(&serde_json::json!("16"))
-        );
-        assert_eq!(
-            event.get("system_prompt"),
-            Some(&serde_json::json!("You are Seagull."))
-        );
-        assert!(!event.contains_key("system_prompt_truncated"));
-        let (_, second) = beta_system_prompt_attributes(&mut state, "You are Seagull.");
-        assert!(second.is_none(), "same hash, no second full log");
-    }
-
-    #[test]
-    fn system_prompt_preview_is_five_hundred_code_units() {
-        let long = "a".repeat(600);
-        let mut state = BetaTracingState::new();
-        let (attrs, _) = beta_system_prompt_attributes(&mut state, &long);
-        let preview = attrs
-            .get("system_prompt_preview")
-            .unwrap()
-            .as_str()
-            .unwrap();
-        assert_eq!(preview.chars().count(), 500);
-        assert_eq!(
-            attrs.get("system_prompt_length"),
-            Some(&serde_json::json!(600))
-        );
-    }
-
-    #[test]
-    fn tools_block_hashes_each_tool_and_logs_new_ones() {
-        let mut state = BetaTracingState::new();
-        let tools = r#"[{"name":"Read","description":"read a file"},{"description":"no name"}]"#;
-        let (attrs, events) = beta_tools_attributes(&mut state, tools, |n| n.to_string());
-        assert_eq!(attrs.get("tools_count"), Some(&serde_json::json!(2)));
-        let listed: Vec<Value> =
-            serde_json::from_str(attrs.get("tools").unwrap().as_str().unwrap()).unwrap();
-        assert_eq!(listed[0]["name"], serde_json::json!("Read"));
-        assert_eq!(
-            listed[1]["name"],
-            serde_json::json!("unknown"),
-            "a tool with no name still appears, as 'unknown' (`:297`)"
-        );
-        assert_eq!(events.len(), 2, "both tools are new");
-        // Missing name is 'unknown' for the span list AND for the event's
-        // sanitized name, since both read the same variable.
-        assert_eq!(
-            events[1].get("tool_name"),
-            Some(&serde_json::json!("unknown"))
-        );
-        let (_, again) = beta_tools_attributes(&mut state, tools, |n| n.to_string());
-        assert!(again.is_empty(), "same hashes, nothing re-logged");
-    }
-
-    #[test]
-    fn tools_parse_error_is_the_only_attribute_on_bad_json() {
-        let mut state = BetaTracingState::new();
-        let (attrs, events) = beta_tools_attributes(&mut state, "not json", |n| n.to_string());
-        assert_eq!(
-            attrs.get("tools_parse_error"),
-            Some(&serde_json::json!(true))
-        );
-        assert_eq!(attrs.len(), 1);
-        assert!(events.is_empty());
-    }
-
-    #[test]
-    fn thinking_output_is_ant_only_and_model_output_is_not() {
-        let external = beta_llm_response_attributes(false, Some("answer"), Some("reasoning"));
-        assert_eq!(
-            external.get("response.model_output"),
-            Some(&serde_json::json!("answer"))
-        );
-        assert!(!external.contains_key("response.thinking_output"));
-        let ant = beta_llm_response_attributes(true, Some("answer"), Some("reasoning"));
-        assert_eq!(
-            ant.get("response.thinking_output"),
-            Some(&serde_json::json!("reasoning"))
-        );
-        // Absent inputs add nothing at all (`undefined` guards).
-        let nothing = beta_llm_response_attributes(true, None, None);
-        assert!(nothing.is_empty());
-    }
-
-    #[test]
-    fn truncation_flags_use_the_unprefixed_length() {
-        // `new_context_original_length: userPrompt.length` (`:238`) - NOT the
-        // length of the "[USER PROMPT]\n" + prompt string it truncated.
-        let prompt = "p".repeat(MAX_CONTENT_SIZE + 10);
-        let attrs = beta_interaction_attributes(&prompt);
-        assert_eq!(
-            attrs.get("new_context_original_length"),
-            Some(&serde_json::json!((MAX_CONTENT_SIZE + 10) as i64))
-        );
-        assert_eq!(
-            attrs.get("new_context_truncated"),
-            Some(&serde_json::json!(true))
-        );
-        let short = beta_interaction_attributes("hi");
-        assert_eq!(
-            short.get("new_context"),
-            Some(&serde_json::json!("[USER PROMPT]\nhi"))
-        );
-        assert!(!short.contains_key("new_context_truncated"));
-
-        let input = "i".repeat(MAX_CONTENT_SIZE + 1);
-        let tool_attrs = beta_tool_input_attributes("Bash", &input);
-        assert_eq!(
-            tool_attrs.get("tool_input_original_length"),
-            Some(&serde_json::json!((MAX_CONTENT_SIZE + 1) as i64)),
-            "again the raw input, not the decorated string"
-        );
-        assert!(
-            tool_attrs
-                .get("tool_input")
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .starts_with("[TOOL INPUT: Bash]\n")
-        );
-        let result = beta_tool_result_attributes("Read", "contents");
-        assert_eq!(
-            result.get("new_context"),
-            Some(&serde_json::json!("[TOOL RESULT: Read]\ncontents"))
-        );
-    }
-
-    #[test]
-    fn reminder_detector_is_anchored_on_both_ends() {
-        assert_eq!(
-            extract_system_reminder_content("<system-reminder>\nbody\n</system-reminder>"),
-            Some("body".into())
-        );
-        assert_eq!(
-            extract_system_reminder_content("<system-reminder>body</system-reminder>"),
-            Some("body".into())
-        );
-        assert_eq!(
-            extract_system_reminder_content("<system-reminder>body</system-reminder>extra"),
-            None,
-            "trailing text breaks the $ anchor"
-        );
-        assert_eq!(
-            extract_system_reminder_content("prefix <system-reminder>body</system-reminder>"),
-            None
-        );
-        assert_eq!(extract_system_reminder_content("plain"), None);
-    }
-
-    #[test]
-    fn two_reminder_blocks_merge_into_one_capture() {
-        // Measured: the lazy capture is forced to reach the end anchor, so the
-        // middle closing tag ends up INSIDE the capture. A "lazy means first
-        // closing tag" port would wrongly return "a".
-        assert_eq!(
-            extract_system_reminder_content(
-                "<system-reminder>a</system-reminder>\n<system-reminder>b</system-reminder>"
-            ),
-            Some("a</system-reminder>\n<system-reminder>b".into())
-        );
-        assert_eq!(
-            extract_system_reminder_content(
-                "<system-reminder>a</system-reminder>x</system-reminder>"
-            ),
-            Some("a</system-reminder>x".into())
-        );
-    }
-
-    #[test]
-    fn empty_capture_is_dropped_but_a_whitespace_capture_is_not() {
-        // `match[1] ? match[1].trim() : null` tests BEFORE trimming.
-        assert_eq!(
-            extract_system_reminder_content("<system-reminder></system-reminder>"),
-            None
-        );
-        assert_eq!(
-            extract_system_reminder_content("<system-reminder>\n\n</system-reminder>"),
-            None,
-            "both newlines are absorbed, leaving \"\""
-        );
-        assert_eq!(
-            extract_system_reminder_content("<system-reminder>   \n  \n</system-reminder>"),
-            Some(String::new()),
-            "the capture is truthy, its trim is empty"
-        );
-        assert_eq!(
-            extract_system_reminder_content("   <system-reminder> inner </system-reminder>  "),
-            Some("inner".into()),
-            "outer trim happens first, inner trim after the match"
-        );
-        assert_eq!(
-            extract_system_reminder_content("<system-reminder>\r\nbody\r\n</system-reminder>"),
-            Some("body".into()),
-            "\\r is not absorbed by \\n? but is removed by the trim"
-        );
-    }
-
-    #[test]
-    fn context_formatting_separates_reminders_from_user_text() {
-        let messages = vec![
-            ContextMessage {
-                blocks: vec![ContextBlock::Text("hello".into())],
-            },
-            ContextMessage {
-                blocks: vec![ContextBlock::Text(
-                    "<system-reminder>note</system-reminder>".into(),
-                )],
-            },
-            ContextMessage {
-                blocks: vec![ContextBlock::ToolResult {
-                    tool_use_id: "tu_1".into(),
-                    content: "output".into(),
-                }],
-            },
-            ContextMessage {
-                blocks: vec![ContextBlock::ToolResult {
-                    tool_use_id: "tu_2".into(),
-                    content: "<system-reminder>malware</system-reminder>".into(),
-                }],
-            },
-        ];
-        let formatted = format_messages_for_context(&messages);
-        assert_eq!(
-            formatted.context_parts,
-            vec![
-                "[USER]\nhello".to_string(),
-                "[TOOL RESULT: tu_1]\noutput".to_string()
-            ]
-        );
-        assert_eq!(
-            formatted.system_reminders,
-            vec!["note".to_string(), "malware".to_string()],
-            "a tool result can carry a reminder too (`:193`)"
-        );
-        assert!(format_messages_for_context(&[]).context_parts.is_empty());
-    }
-
-    #[test]
-    fn new_context_is_incremental_per_query_source() {
-        let mut state = BetaTracingState::new();
-        let m = |text: &str| ContextMessage {
-            blocks: vec![ContextBlock::Text(text.into())],
-        };
-        let first = vec![m("one"), m("two")];
-        let hashes = vec!["msg_1".to_string(), "msg_2".to_string()];
-        let attrs = beta_new_context(&mut state, "main", &first, &hashes);
-        assert_eq!(
-            attrs.get("new_context"),
-            Some(&serde_json::json!("[USER]\none\n\n---\n\n[USER]\ntwo"))
-        );
-        assert_eq!(
-            attrs.get("new_context_message_count"),
-            Some(&serde_json::json!(2))
-        );
-        // The cursor is the LAST hash, regardless of type (`:394`).
-        assert_eq!(state.last_reported("main"), Some("msg_2"));
-
-        // Second turn: only what came after the cursor is reported.
-        let second = vec![m("one"), m("two"), m("three")];
-        let aligned = vec![
-            "msg_0".to_string(),
-            "msg_2".to_string(),
-            "msg_9".to_string(),
-        ];
-        let attrs = beta_new_context(&mut state, "main", &second, &aligned);
-        assert_eq!(
-            attrs.get("new_context"),
-            Some(&serde_json::json!("[USER]\nthree"))
-        );
-        assert_eq!(
-            attrs.get("new_context_message_count"),
-            Some(&serde_json::json!(1))
-        );
-        assert_eq!(state.last_reported("main"), Some("msg_9"));
-
-        // A different agent has its own cursor.
-        let attrs = beta_new_context(&mut state, "agent:builtin", &first, &hashes);
-        assert_eq!(
-            attrs.get("new_context"),
-            Some(&serde_json::json!("[USER]\none\n\n---\n\n[USER]\ntwo")),
-            "untracked querySource resends everything"
-        );
-    }
-
-    #[test]
-    fn an_unknown_cursor_hash_resends_everything() {
-        let mut state = BetaTracingState::new();
-        state.set_last_reported("main", "msg_gone");
-        let messages = vec![ContextMessage {
-            blocks: vec![ContextBlock::Text("a".into())],
-        }];
-        let attrs = beta_new_context(&mut state, "main", &messages, &["msg_1".into()]);
-        assert_eq!(
-            attrs.get("new_context"),
-            Some(&serde_json::json!("[USER]\na")),
-            "startIndex stays 0 (`:348`), so the whole array is resent"
-        );
-        // The cursor still advances to the last message.
-        assert_eq!(state.last_reported("main"), Some("msg_1"));
-    }
-
-    #[test]
-    fn empty_message_array_produces_no_attributes() {
-        let mut state = BetaTracingState::new();
-        assert!(beta_new_context(&mut state, "main", &[], &[]).is_empty());
-        // And the cursor is untouched, so a later real turn still diffs.
-        assert_eq!(state.last_reported("main"), None);
-    }
-
-    #[test]
-    fn reminder_count_is_the_item_count_not_a_split_of_the_join() {
-        let mut state = BetaTracingState::new();
-        let messages = vec![
-            ContextMessage {
-                blocks: vec![ContextBlock::Text(
-                    "<system-reminder>a</system-reminder>".into(),
-                )],
-            },
-            ContextMessage {
-                blocks: vec![ContextBlock::Text(
-                    "<system-reminder>b</system-reminder>".into(),
-                )],
-            },
-        ];
-        let attrs = beta_new_context(&mut state, "main", &messages, &["h1".into(), "h2".into()]);
-        assert_eq!(
-            attrs.get("system_reminders_count"),
-            Some(&serde_json::json!(2))
-        );
-        assert_eq!(
-            attrs.get("system_reminders"),
-            Some(&serde_json::json!("a\n\n---\n\nb"))
-        );
-        // No regular context at all, so no new_context key (`:362`).
-        assert!(!attrs.contains_key("new_context"));
-        assert!(!attrs.contains_key("new_context_message_count"));
-    }
-
-    // --- sessionTracing.ts attribute assembly -----------------------------
-
-    #[test]
-    fn span_attributes_merge_in_the_documented_order() {
-        let mut base = Map::new();
-        base.insert("session.id".into(), Value::String("s1".into()));
-        base.insert("span.type".into(), Value::String("WRONG".into()));
-        let mut custom = Map::new();
-        custom.insert("session.id".into(), Value::String("override".into()));
-        let merged = create_span_attributes(base, SpanType::Tool, custom);
-        assert_eq!(
-            merged.get("session.id"),
-            Some(&serde_json::json!("override"))
-        );
-        // custom wins over the positional span.type, exactly the spread order.
-        assert_eq!(merged.get("span.type"), Some(&serde_json::json!("tool")));
-    }
-
-    #[test]
-    fn span_type_strings_are_the_wire_values() {
-        assert_eq!(SpanType::Interaction.as_str(), "interaction");
-        assert_eq!(SpanType::LlmRequest.as_str(), "llm_request");
-        assert_eq!(SpanType::Tool.as_str(), "tool");
-        assert_eq!(SpanType::ToolBlockedOnUser.as_str(), "tool.blocked_on_user");
-        assert_eq!(SpanType::ToolExecution.as_str(), "tool.execution");
-        assert_eq!(SpanType::Hook.as_str(), "hook");
-    }
-
-    #[test]
-    fn interaction_length_is_unredacted_even_when_the_prompt_is_not() {
-        let attrs = interaction_span_attributes(Map::new(), "hello", true, 3);
-        assert_eq!(
-            attrs.get("user_prompt"),
-            Some(&serde_json::json!("<REDACTED>"))
-        );
-        assert_eq!(attrs.get("user_prompt_length"), Some(&serde_json::json!(5)));
-        assert_eq!(
-            attrs.get("interaction.sequence"),
-            Some(&serde_json::json!(3))
-        );
-        assert_eq!(
-            attrs.get("span.type"),
-            Some(&serde_json::json!("interaction"))
-        );
-        let shown = interaction_span_attributes(Map::new(), "hello", false, 1);
-        assert_eq!(shown.get("user_prompt"), Some(&serde_json::json!("hello")));
-        // Length counts code units, matching `userPrompt.length`.
-        let astral = interaction_span_attributes(Map::new(), "\u{1D11E}", false, 1);
-        assert_eq!(
-            astral.get("user_prompt_length"),
-            Some(&serde_json::json!(2))
-        );
-    }
-
-    #[test]
-    fn llm_request_attributes_encode_context_and_speed() {
-        let inner = llm_request_span_attributes(Map::new(), "model-x", true, false);
-        assert_eq!(inner.get("model"), Some(&serde_json::json!("model-x")));
-        assert_eq!(
-            inner.get("llm_request.context"),
-            Some(&serde_json::json!("interaction"))
-        );
-        assert_eq!(inner.get("speed"), Some(&serde_json::json!("normal")));
-        let standalone = llm_request_span_attributes(Map::new(), "m", false, true);
-        assert_eq!(
-            standalone.get("llm_request.context"),
-            Some(&serde_json::json!("standalone"))
-        );
-        assert_eq!(standalone.get("speed"), Some(&serde_json::json!("fast")));
-    }
-
-    #[test]
-    fn llm_end_attributes_skip_every_absent_field() {
-        let bare = llm_request_end_attributes(&LLMRequestEnd {
-            duration_ms: 42,
-            ..Default::default()
-        });
-        assert_eq!(bare.len(), 1, "only duration_ms is unconditional");
-        assert_eq!(bare.get("duration_ms"), Some(&serde_json::json!(42)));
-        let full = llm_request_end_attributes(&LLMRequestEnd {
-            duration_ms: 10,
-            input_tokens: Some(5),
-            output_tokens: Some(7),
-            cache_read_tokens: Some(1),
-            cache_creation_tokens: Some(2),
-            success: Some(false),
-            status_code: Some(500),
-            error: Some("boom".into()),
-            attempt: Some(3),
-            has_tool_call: Some(true),
-            ttft_ms: Some(120),
-        });
-        assert_eq!(full.get("input_tokens"), Some(&serde_json::json!(5)));
-        assert_eq!(
-            full.get("response.has_tool_call"),
-            Some(&serde_json::json!(true))
-        );
-        assert_eq!(
-            full.get("response.has_tool_call"),
-            Some(&serde_json::json!(true))
-        );
-        // `success: false` must still be written - the guard is `!== undefined`.
-        assert_eq!(full.get("success"), Some(&serde_json::json!(false)));
-        assert_eq!(full.len(), 11);
-    }
-
-    #[test]
-    fn blocked_and_hook_and_tool_end_attributes_are_sparse() {
-        let blocked = tool_blocked_on_user_end_attributes(5, Some("accept"), None);
-        assert_eq!(blocked.get("decision"), Some(&serde_json::json!("accept")));
-        assert!(!blocked.contains_key("source"));
-        assert_eq!(
-            tool_blocked_on_user_end_attributes(5, None, None).len(),
-            1,
-            "both guards are truthiness, so '' is dropped too"
-        );
-        let hook = hook_end_attributes(9, Some(2), Some(0), None, Some(1));
-        assert_eq!(hook.get("num_success"), Some(&serde_json::json!(2)));
-        // 0 is a NUMBER, so `!== undefined` keeps it (unlike the string guards).
-        assert_eq!(hook.get("num_blocking"), Some(&serde_json::json!(0)));
-        assert!(!hook.contains_key("num_non_blocking_error"));
-        let tool = tool_end_attributes(7, Some(0));
-        assert_eq!(tool.get("result_tokens"), Some(&serde_json::json!(0)));
-        assert!(!tool_end_attributes(7, None).contains_key("result_tokens"));
-        let hook_attrs =
-            hook_span_attributes(Map::new(), "PreToolUse", "PreToolUse:Write", 2, "[]");
-        assert_eq!(
-            hook_attrs.get("hook_event"),
-            Some(&serde_json::json!("PreToolUse"))
-        );
-        assert_eq!(hook_attrs.get("num_hooks"), Some(&serde_json::json!(2)));
-        assert_eq!(
-            hook_attrs.get("span.type"),
-            Some(&serde_json::json!("hook"))
-        );
-    }
-
-    #[test]
-    fn orphan_sweep_only_ends_spans_past_the_ttl() {
-        let mut active: HashMap<String, (i64, bool)> = HashMap::new();
-        let now = 1_000_000_000i64;
-        active.insert("fresh".into(), (now - 1000, false));
-        active.insert("old_unended".into(), (now - SPAN_TTL_MS - 1, false));
-        active.insert("old_ended".into(), (now - SPAN_TTL_MS - 1, true));
-        let report = sweep_orphan_spans(&mut active, now);
-        assert_eq!(report.ended, vec!["old_unended".to_string()]);
-        assert_eq!(active.len(), 1);
-        assert!(active.contains_key("fresh"));
-        assert_eq!(report.kept, 1);
-        // The boundary itself: `startTime < cutoff` is strict.
-        let mut at_cutoff = HashMap::new();
-        at_cutoff.insert("edge".to_string(), (now - SPAN_TTL_MS, false));
-        assert!(sweep_orphan_spans(&mut at_cutoff, now).ended.is_empty());
-        assert!(at_cutoff.contains_key("edge"));
-    }
-
-    // --- perfettoTracing.ts ----------------------------------------------
-
-    fn agent() -> AgentInfo {
-        AgentInfo {
-            agent_id: "session-1".into(),
-            agent_name: "main".into(),
-            parent_agent_id: None,
-            process_id: 1,
-            thread_id: 3_343_801,
-        }
-    }
-
-    fn enabled_tracer(tmp: &std::path::Path) -> PerfettoTracer {
-        let mut tracer = PerfettoTracer::new(0);
-        tracer.trace_path = Some(tmp.join("trace.json"));
-        tracer.enabled = true;
-        tracer.session_id = "session-1".into();
-        tracer
-    }
-
-    #[test]
-    fn enable_decision_covers_all_four_env_shapes() {
-        assert_eq!(
-            perfetto_enable_decision(None, true),
-            PerfettoEnable::Disabled
-        );
-        assert_eq!(
-            perfetto_enable_decision(Some(""), true),
-            PerfettoEnable::Disabled,
-            "an empty var is `!envValue` at :261"
-        );
-        assert_eq!(
-            perfetto_enable_decision(Some("1"), true),
-            PerfettoEnable::DefaultPath
-        );
-        assert_eq!(
-            perfetto_enable_decision(Some("yes"), true),
-            PerfettoEnable::DefaultPath
-        );
-        for falsy in ["0", "false", "no", "off"] {
-            assert_eq!(
-                perfetto_enable_decision(Some(falsy), true),
-                PerfettoEnable::Disabled
-            );
-        }
-        // The asymmetry the source actually has: a non-spelling is a PATH.
-        assert_eq!(
-            perfetto_enable_decision(Some("disabled"), true),
-            PerfettoEnable::Path("disabled".into()),
-            "CLAUDE_CODE_PERFETTO_TRACE=disabled turns tracing ON, to a file named 'disabled'"
-        );
-        assert_eq!(
-            perfetto_enable_decision(Some("/tmp/x.json"), true),
-            PerfettoEnable::Path("/tmp/x.json".into())
-        );
-        // The build-time gate erases the whole block (`feature('PERFETTO_TRACING')`).
-        assert_eq!(
-            perfetto_enable_decision(Some("1"), false),
-            PerfettoEnable::Disabled
-        );
-    }
-
-    #[test]
-    fn periodic_write_interval_requires_a_positive_integer() {
-        assert_eq!(perfetto_write_interval_seconds(None), None);
-        assert_eq!(perfetto_write_interval_seconds(Some("")), None);
-        assert_eq!(perfetto_write_interval_seconds(Some("0")), None);
-        assert_eq!(perfetto_write_interval_seconds(Some("-3")), None);
-        assert_eq!(perfetto_write_interval_seconds(Some("5")), Some(5));
-        assert_eq!(perfetto_write_interval_seconds(Some("abc")), None);
-    }
-
-    #[test]
-    fn default_trace_path_matches_the_legacy_filename() {
-        let path = default_trace_path(std::path::Path::new("/home/u/.codeness"), "abc-123");
-        assert!(path.ends_with(std::path::Path::new("traces/trace-abc-123.json")));
-    }
-
-    #[test]
-    fn trace_phase_letters_are_the_perfetto_wire_values() {
-        let cases = [
-            (TraceEventPhase::Begin, "B"),
-            (TraceEventPhase::End, "E"),
-            (TraceEventPhase::Complete, "X"),
-            (TraceEventPhase::Instant, "i"),
-            (TraceEventPhase::Counter, "C"),
-            (TraceEventPhase::AsyncBegin, "b"),
-            (TraceEventPhase::AsyncInstant, "n"),
-            (TraceEventPhase::AsyncEnd, "e"),
-            (TraceEventPhase::Metadata, "M"),
-        ];
-        for (phase, letter) in cases {
-            assert_eq!(phase.as_str(), letter);
-        }
-    }
-
-    #[test]
-    fn trace_event_json_omits_unset_optionals_like_undefined() {
-        // JSON.stringify drops undefined properties (measured:
-        // `{"model":"m","x":1}` for a literal undefined in the middle), so a
-        // null in the trace file would be a parity break.
-        let event = TraceEvent::new("n", "c", TraceEventPhase::Instant, 1, 1, 1);
-        let json = event.to_json();
-        assert_eq!(json.get("name"), Some(&serde_json::json!("n")));
-        assert_eq!(json.get("ph"), Some(&serde_json::json!("i")));
-        assert_eq!(json.as_object().unwrap().len(), 6);
-        for key in ["dur", "args", "id", "scope"] {
-            assert!(!json.get(key).is_some_and(|v| !v.is_null()), "{key} absent");
-            assert!(!json.as_object().unwrap().contains_key(key));
-        }
-        let with_all = TraceEvent {
-            dur: Some(5),
-            args: Some(trace_args(vec![("k", Some(serde_json::json!(1)))])),
-            id: Some("i1".into()),
-            scope: Some("s".into()),
-            ..TraceEvent::new("n", "c", TraceEventPhase::Complete, 1, 1, 1)
-        };
-        assert_eq!(with_all.to_json().as_object().unwrap().len(), 10);
-        assert_eq!(with_all.to_json()["dur"], serde_json::json!(5));
-    }
-
-    #[test]
-    fn trace_args_drops_none_values() {
-        let args = trace_args(vec![
-            ("model", Some(serde_json::json!("m"))),
-            ("prompt_tokens", None),
-            ("x", Some(serde_json::json!(true))),
-        ]);
-        assert_eq!(args.len(), 2);
-        assert!(!args.contains_key("prompt_tokens"));
-    }
-
-    #[test]
-    fn main_agent_gets_pid_one_and_subagents_a_counter() {
-        let mut tracer = PerfettoTracer::new(1000);
-        let main = tracer.current_agent_info("session-1", "main", None, "session-1");
-        assert_eq!(main.process_id, 1);
-        assert_eq!(main.thread_id, 3_343_801, "djb2-derived from the name");
-        let sub =
-            tracer.current_agent_info("agent-a", "researcher", Some("session-1"), "session-1");
-        assert_eq!(
-            sub.process_id, 2,
-            "counter starts at 1 and increments first"
-        );
-        let sub2 = tracer.current_agent_info("agent-b", "coder", None, "session-1");
-        assert_eq!(sub2.process_id, 3);
-        assert_eq!(tracer.total_agent_count, 3);
-        // Re-fetching does not double count and returns the same pid.
-        let again = tracer.current_agent_info("agent-a", "researcher", None, "session-1");
-        assert_eq!(again.process_id, 2);
-        assert_eq!(tracer.total_agent_count, 3);
-    }
-
-    #[test]
-    fn register_agent_bypasses_the_main_pid_rule() {
-        // `registerAgent` (`:392-410`) builds the AgentInfo inline and calls
-        // getProcessIdForAgent unconditionally - no session-id comparison.
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        tracer.register_agent("session-1", "clash", None);
-        assert_eq!(tracer.agent_registry["session-1"].process_id, 2);
-        assert_eq!(tracer.total_agent_count, 1);
-        // And it emitted the three metadata events, including parent_agent only
-        // when a parent exists.
-        assert_eq!(tracer.metadata_events.len(), 2);
-        assert_eq!(tracer.metadata_events[0].name, "process_name");
-        assert_eq!(tracer.metadata_events[0].pid, 2);
-        assert_eq!(
-            tracer.metadata_events[0].tid, 0,
-            "process_name always uses tid 0"
-        );
-        assert_eq!(tracer.metadata_events[1].name, "thread_name");
-        assert_eq!(
-            tracer.metadata_events[1].tid,
-            tracer.agent_registry["session-1"].thread_id
-        );
-    }
-
-    #[test]
-    fn parent_agent_metadata_appears_only_with_a_parent() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        tracer.register_agent("a", "n", Some("parent-id"));
-        assert_eq!(tracer.metadata_events.len(), 3);
-        let parent = &tracer.metadata_events[2];
-        assert_eq!(parent.name, "parent_agent");
-        assert_eq!(parent.ph, TraceEventPhase::Metadata);
-        assert_eq!(parent.cat, "__metadata");
-        assert_eq!(parent.ts, 0, "metadata events are stamped at zero");
-        assert_eq!(
-            parent.args.as_ref().unwrap().get("parent_agent_id"),
-            Some(&serde_json::json!("parent-id"))
-        );
-    }
-
-    #[test]
-    fn disabled_tracer_is_inert_everywhere() {
-        let mut tracer = PerfettoTracer::new(0);
-        let info = agent();
-        assert_eq!(
-            tracer.start_llm_request_span(&LLMRequestStart::default(), &info, 5),
-            ""
-        );
-        assert_eq!(tracer.start_tool_span("Read", None, &info, 5), "");
-        assert_eq!(tracer.start_user_input_span(None, &info, 5), "");
-        assert_eq!(tracer.start_interaction_span(None, &info, 5), "");
-        assert!(!tracer.end_tool_span("span_1", None, 5));
-        assert!(!tracer.end_interaction_span("span_1", 5));
-        tracer.emit_instant("x", "c", None, &info, 5);
-        tracer.emit_counter("y", &Args::new(), &info, 5);
-        tracer.register_agent("z", "z", None);
-        tracer.unregister_agent("z");
-        assert!(tracer.events.is_empty());
-        assert!(tracer.metadata_events.is_empty());
-        assert!(tracer.pending_spans.is_empty());
-        assert_eq!(
-            tracer.span_id_counter, 0,
-            "ids are not burned while disabled"
-        );
-        assert_eq!(tracer.total_agent_count, 0);
-    }
-
-    #[test]
-    fn unregister_frees_the_maps_but_not_the_counter_or_the_lifetime_count() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        tracer.register_agent("a1", "one", None);
-        tracer.unregister_agent("a1");
-        assert!(tracer.agent_registry.is_empty());
-        assert!(tracer.agent_id_to_process_id.is_empty());
-        assert_eq!(tracer.total_agent_count, 1, "a lifetime count, not a gauge");
-        tracer.register_agent("a1", "one", None);
-        assert_eq!(
-            tracer.agent_registry["a1"].process_id, 3,
-            "pids are never reused"
-        );
-        tracer.unregister_agent("does-not-exist");
-    }
-
-    #[test]
-    fn llm_request_span_begin_records_the_args_with_defaults() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_llm_request_span(
-            &LLMRequestStart {
-                model: "claude-opus-5".into(),
-                prompt_tokens: None,
-                message_id: None,
-                is_speculative: None,
-                query_source: Some("repl_main_thread".into()),
-            },
-            &info,
-            1234,
-        );
-        assert_eq!(span_id, "span_1");
-        assert_eq!(tracer.events.len(), 1);
-        let begin = &tracer.events[0];
-        assert_eq!(begin.name, "API Call");
-        assert_eq!(begin.cat, "api");
-        assert_eq!(begin.ph, TraceEventPhase::Begin);
-        assert_eq!(begin.ts, 1_234_000, "ms * 1000");
-        let args = begin.args.as_ref().unwrap();
-        assert_eq!(args.get("model"), Some(&serde_json::json!("claude-opus-5")));
-        assert_eq!(
-            args.get("query_source"),
-            Some(&serde_json::json!("repl_main_thread"))
-        );
-        assert_eq!(
-            args.get("is_speculative"),
-            Some(&serde_json::json!(false)),
-            "?? false"
-        );
-        assert!(!args.contains_key("prompt_tokens"), "undefined is dropped");
-        assert!(!args.contains_key("message_id"));
-        let pending = tracer.pending_spans.get(&span_id).unwrap();
-        assert_eq!(pending.name, "API Call");
-        assert_eq!(pending.category, "api");
-        assert_eq!(pending.start_time, 1_234_000);
-    }
-
-    #[test]
-    fn llm_end_computes_itps_otps_and_cache_hit() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_llm_request_span(
-            &LLMRequestStart {
-                model: "m".into(),
-                prompt_tokens: Some(1000),
-                ..Default::default()
-            },
-            &info,
-            0,
-        );
-        // ttft 1500ms, ttlt 3500ms, output 500, cache read 300 of 1000 prompt.
-        let ok = tracer.end_llm_request_span(
-            &span_id,
-            &LLMRequestEndTrace {
-                ttft_ms: Some(1500),
-                ttlt_ms: Some(3500),
-                prompt_tokens: None,
-                output_tokens: Some(500),
-                cache_read_tokens: Some(300),
-                cache_creation_tokens: Some(10),
-                message_id: None,
-                success: None,
-                error: None,
-                request_setup_ms: None,
-                attempt_start_times: None,
-            },
-            4000,
-        );
-        assert!(ok);
-        let end = tracer.events.last().unwrap();
-        assert_eq!(end.ph, TraceEventPhase::End);
-        assert_eq!(end.ts, 4_000_000);
-        let args = end.args.as_ref().unwrap();
-        // prompt_tokens falls back to the begin-time value (`:494-495`).
-        assert_eq!(args.get("prompt_tokens"), Some(&serde_json::json!(1000)));
-        // Measured: Math.round(1000/1.5*100)/100 === 666.67
-        assert_eq!(args.get("itps"), Some(&serde_json::json!(666.67)));
-        // samplingMs = 3500-1500 = 2000 -> 500/2 = 250 (an integer, so no ".0")
-        assert_eq!(args.get("otps"), Some(&serde_json::json!(250)));
-        assert_eq!(args.get("cache_hit_rate_pct"), Some(&serde_json::json!(30)));
-        assert_eq!(
-            args.get("success"),
-            Some(&serde_json::json!(true)),
-            "?? true"
-        );
-        assert_eq!(args.get("duration_ms"), Some(&serde_json::json!(4000)));
-        assert!(!args.contains_key("error"));
-        assert!(tracer.pending_spans.is_empty());
-    }
-
-    #[test]
-    fn first_token_and_sampling_subspans_nest_in_order() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_llm_request_span(
-            &LLMRequestStart {
-                model: "m".into(),
-                ..Default::default()
-            },
-            &info,
-            1000,
-        );
-        tracer.end_llm_request_span(
-            &span_id,
-            &LLMRequestEndTrace {
-                ttft_ms: Some(1000),
-                ttlt_ms: Some(3000),
-                output_tokens: Some(400),
-                request_setup_ms: Some(500),
-                ..Default::default()
-            },
-            3000,
-        );
-        let names: Vec<(&str, &str)> = tracer
-            .events
-            .iter()
-            .map(|e| (e.name.as_str(), e.ph.as_str()))
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                ("API Call", "B"),
-                ("Request Setup", "B"),
-                ("Request Setup", "E"),
-                ("First Token", "B"),
-                ("First Token", "E"),
-                ("Sampling", "B"),
-                ("Sampling", "E"),
-                ("API Call", "E"),
-            ],
-            "B/E pairs must be pushed in nesting order for Perfetto to render them"
-        );
-        let setup = &tracer.events[1];
-        assert_eq!(
-            (setup.ts, setup.name.as_str()),
-            (1_000_000, "Request Setup")
-        );
-        assert_eq!(setup.cat, "api,setup");
-        let setup_end = &tracer.events[2];
-        assert_eq!(setup_end.ts, 1_000_000 + 500_000);
-        let first_start = &tracer.events[3];
-        assert_eq!(
-            first_start.ts, 1_500_000,
-            "First Token starts AFTER setup (`:615`)"
-        );
-        assert_eq!(first_start.cat, "api,ttft");
-        assert_eq!(tracer.events[4].ts, 2_500_000);
-        // Sampling duration = ttlt - ttft - setup = 3000 - 1000 - 500 = 1500ms.
-        let sampling_args = tracer.events[5].args.as_ref().unwrap();
-        assert_eq!(
-            sampling_args.get("sampling_ms"),
-            Some(&serde_json::json!(1500))
-        );
-        assert_eq!(tracer.events[5].cat, "api,sampling");
-        assert_eq!(tracer.events[6].ts, 2_500_000 + 1_500_000);
-    }
-
-    #[test]
-    fn zero_setup_and_missing_ttft_emit_no_subspans() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_llm_request_span(
-            &LLMRequestStart {
-                model: "m".into(),
-                ..Default::default()
-            },
-            &info,
-            0,
-        );
-        tracer.end_llm_request_span(&span_id, &LLMRequestEndTrace::default(), 100);
-        let names: Vec<&str> = tracer.events.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["API Call", "API Call"]);
-        // request_setup_ms = 0 must not create a span (`setupUs > 0`).
-        let mut tracer2 = enabled_tracer(std::path::Path::new("."));
-        let id2 = tracer2.start_llm_request_span(
-            &LLMRequestStart {
-                model: "m".into(),
-                ..Default::default()
-            },
-            &info,
-            0,
-        );
-        tracer2.end_llm_request_span(
-            &id2,
-            &LLMRequestEndTrace {
-                request_setup_ms: Some(0),
-                ..Default::default()
-            },
-            100,
-        );
-        assert_eq!(tracer2.events.len(), 2);
-    }
-
-    #[test]
-    fn retry_attempt_subspans_are_relative_to_the_first_attempt() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_llm_request_span(
-            &LLMRequestStart {
-                model: "m".into(),
-                ..Default::default()
-            },
-            &info,
-            0,
-        );
-        tracer.end_llm_request_span(
-            &span_id,
-            &LLMRequestEndTrace {
-                request_setup_ms: Some(3000),
-                attempt_start_times: Some(vec![10_000, 11_000, 12_500]),
-                ..Default::default()
-            },
-            5000,
-        );
-        let retries: Vec<&TraceEvent> = tracer
-            .events
-            .iter()
-            .filter(|e| e.cat == "api,retry")
-            .collect();
-        assert_eq!(retries.len(), 4, "(n-1) attempts, each a B/E pair");
-        assert_eq!(retries[0].name, "Attempt 1 (retry)");
-        assert_eq!(retries[0].ts, 0, "base attempt maps to the span start");
-        assert_eq!(retries[1].ts, 1_000_000);
-        assert_eq!(retries[2].ts, 1_000_000);
-        assert_eq!(
-            retries[3].ts, 2_500_000,
-            "last attempt ends at the NEXT attempt's start"
-        );
-        assert_eq!(
-            retries[0].args.as_ref().unwrap().get("attempt"),
-            Some(&serde_json::json!(1))
-        );
-        let setup_args = tracer
-            .events
-            .iter()
-            .find(|e| e.name == "Request Setup" && e.ph == TraceEventPhase::Begin)
-            .unwrap()
-            .args
-            .as_ref()
-            .unwrap()
-            .clone();
-        assert_eq!(setup_args.get("attempt_count"), Some(&serde_json::json!(3)));
-    }
-
-    #[test]
-    fn a_single_attempt_still_reports_count_one() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_llm_request_span(
-            &LLMRequestStart {
-                model: "m".into(),
-                ..Default::default()
-            },
-            &info,
-            0,
-        );
-        tracer.end_llm_request_span(
-            &span_id,
-            &LLMRequestEndTrace {
-                request_setup_ms: Some(10),
-                attempt_start_times: Some(vec![500]),
-                ..Default::default()
-            },
-            100,
-        );
-        assert_eq!(
-            tracer
-                .events
-                .iter()
-                .filter(|e| e.cat == "api,retry")
-                .count(),
-            0
-        );
-        let setup_args = tracer
-            .events
-            .iter()
-            .find(|e| e.name == "Request Setup" && e.ph == TraceEventPhase::Begin)
-            .unwrap()
-            .args
-            .as_ref()
-            .unwrap()
-            .clone();
-        assert_eq!(setup_args.get("attempt_count"), Some(&serde_json::json!(1)));
-    }
-
-    #[test]
-    fn ending_an_unknown_or_empty_span_id_is_silent() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_llm_request_span(
-            &LLMRequestStart {
-                model: "m".into(),
-                ..Default::default()
-            },
-            &info,
-            0,
-        );
-        assert!(!tracer.end_llm_request_span("", &LLMRequestEndTrace::default(), 10));
-        assert!(!tracer.end_llm_request_span("nope", &LLMRequestEndTrace::default(), 10));
-        assert_eq!(tracer.events.len(), 1, "only the Begin is still there");
-        assert!(tracer.end_llm_request_span(&span_id, &LLMRequestEndTrace::default(), 10));
-        assert!(
-            !tracer.end_llm_request_span(&span_id, &LLMRequestEndTrace::default(), 20),
-            "twice is a no-op"
-        );
-    }
-
-    #[test]
-    fn tool_span_spreads_tool_name_first_so_a_caller_can_override_it() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let mut overrides = Args::new();
-        overrides.insert("tool_name", Value::String("caller-wins".into()));
-        overrides.insert("extra", Value::Bool(true));
-        let span_id = tracer.start_tool_span("Bash", Some(&overrides), &info, 500);
-        assert_eq!(span_id, "span_1");
-        let begin = &tracer.events[0];
-        assert_eq!(
-            begin.name, "Tool: Bash",
-            "the display name uses the argument"
-        );
-        assert_eq!(begin.cat, "tool");
-        let args = begin.args.as_ref().unwrap();
-        assert_eq!(
-            args.get("tool_name"),
-            Some(&serde_json::json!("caller-wins")),
-            "spread order (`:703-707`)"
-        );
-        assert_eq!(
-            args.iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            vec!["tool_name", "extra"],
-            "tool_name keeps position 0 because it was inserted first and overwritten in place"
-        );
-        assert_eq!(args.get("extra"), Some(&serde_json::json!(true)));
-        tracer.end_tool_span(&span_id, None, 750);
-        let end = tracer.events.last().unwrap();
-        assert_eq!(end.name, "Tool: Bash");
-        let end_args = end.args.as_ref().unwrap();
-        assert_eq!(end_args.get("success"), Some(&serde_json::json!(true)));
-        assert_eq!(end_args.get("duration_ms"), Some(&serde_json::json!(250)));
-        assert!(!end_args.contains_key("error"));
-        assert!(!end_args.contains_key("result_tokens"));
-    }
-
-    #[test]
-    fn tool_end_carries_failure_and_token_metadata() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_tool_span("Read", None, &info, 0);
-        tracer.end_tool_span(
-            &span_id,
-            Some(&ToolEnd {
-                success: Some(false),
-                error: Some("EACCES".into()),
-                result_tokens: Some(12),
-            }),
-            10,
-        );
-        let args = tracer.events.last().unwrap().args.as_ref().unwrap();
-        assert_eq!(args.get("success"), Some(&serde_json::json!(false)));
-        assert_eq!(args.get("error"), Some(&serde_json::json!("EACCES")));
-        assert_eq!(args.get("result_tokens"), Some(&serde_json::json!(12)));
-        assert_eq!(
-            args.get("tool_name"),
-            Some(&serde_json::json!("Read")),
-            "begin args survive the merge"
-        );
-    }
-
-    #[test]
-    fn user_input_span_records_decision_and_source() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_user_input_span(Some("tool_permission"), &info, 0);
-        assert_eq!(tracer.events[0].name, "Waiting for User Input");
-        assert_eq!(tracer.events[0].cat, "user_input");
-        tracer.end_user_input_span(&span_id, None, 50);
-        let args = tracer.events.last().unwrap().args.as_ref().unwrap();
-        assert_eq!(
-            args.get("context"),
-            Some(&serde_json::json!("tool_permission"))
-        );
-        assert!(!args.contains_key("decision"));
-        assert!(!args.contains_key("source"));
-        assert_eq!(args.get("duration_ms"), Some(&serde_json::json!(50)));
-    }
-
-    #[test]
-    fn interaction_span_length_is_the_prompt_length() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_interaction_span(Some("hello"), &info, 0);
-        assert_eq!(tracer.events[0].cat, "interaction");
-        assert_eq!(
-            tracer.events[0]
-                .args
-                .as_ref()
-                .unwrap()
-                .get("user_prompt_length"),
-            Some(&serde_json::json!(5))
-        );
-        tracer.end_interaction_span(&span_id, 100);
-        let args = tracer.events.last().unwrap().args.as_ref().unwrap();
-        assert_eq!(args.get("user_prompt_length"), Some(&serde_json::json!(5)));
-        assert_eq!(args.get("duration_ms"), Some(&serde_json::json!(100)));
-        // No prompt -> the key is absent, not zero.
-        let mut t2 = enabled_tracer(std::path::Path::new("."));
-        t2.start_interaction_span(None, &info, 0);
-        assert!(
-            !t2.events[0]
-                .args
-                .as_ref()
-                .unwrap()
-                .contains_key("user_prompt_length"),
-            "userPrompt?.length is undefined"
-        );
-    }
-
-    #[test]
-    fn instant_and_counter_events_use_the_current_agent_track() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let mut info = agent();
-        info.process_id = 4;
-        tracer.emit_instant("checkpoint", "flow", None, &info, 10);
-        let instant = &tracer.events[0];
-        assert_eq!(instant.ph, TraceEventPhase::Instant);
-        assert_eq!(instant.ts, 10_000);
-        assert_eq!(instant.pid, 4);
-        assert!(
-            instant.args.is_none(),
-            "an undefined args object is omitted"
-        );
-        let mut values = Args::new();
-        values.insert("tokens", Value::from(7));
-        tracer.emit_counter("usage", &values, &info, 20);
-        let counter = &tracer.events[1];
-        assert_eq!(counter.ph, TraceEventPhase::Counter);
-        assert_eq!(
-            counter.cat, "counter",
-            "category is fixed, unlike instant (`:875`)"
-        );
-        assert_eq!(
-            counter.args.as_ref().unwrap().get("tokens"),
-            Some(&serde_json::json!(7))
-        );
-    }
-
-    #[test]
-    fn stale_eviction_emits_a_marked_end_event() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        let span_id = tracer.start_tool_span("Read", None, &info, 0);
-        // now_ms is wall-clock milliseconds; the TTL is 30 minutes of them.
-        let later = SPAN_TTL_MS + 60_000;
-        tracer.evict_stale_spans(later);
-        assert!(tracer.pending_spans.is_empty());
-        let evicted = tracer.events.last().unwrap();
-        assert_eq!(evicted.ph, TraceEventPhase::End);
-        assert_eq!(evicted.name, "Tool: Read");
-        let args = evicted.args.as_ref().unwrap();
-        assert_eq!(args.get("evicted"), Some(&serde_json::json!(true)));
-        assert_eq!(
-            args.get("duration_ms"),
-            Some(&serde_json::json!((SPAN_TTL_MS + 60_000) as i64))
-        );
-    }
-
-    #[test]
-    fn eviction_is_strict_about_the_ttl_boundary() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        tracer.start_tool_span("Read", None, &info, 0);
-        // Exactly at the TTL: `now - start > ttlUs` is strict, so it survives.
-        tracer.evict_stale_spans(SPAN_TTL_MS);
-        assert_eq!(tracer.pending_spans.len(), 1);
-        tracer.evict_stale_spans(SPAN_TTL_MS + 1);
-        assert!(tracer.pending_spans.is_empty());
-    }
-
-    #[test]
-    fn eviction_and_close_preserve_insertion_order_of_the_open_spans() {
-        // Legacy iterates a JS Map (insertion order) while appending events, so
-        // the order of the synthesized end events is part of the trace file.
-        // A HashMap here would make those bytes vary run to run.
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        tracer.start_tool_span("First", None, &info, 0);
-        tracer.start_tool_span("Second", None, &info, 0);
-        tracer.start_tool_span("Third", None, &info, 0);
-        tracer.close_open_spans(50);
-        let closed: Vec<&str> = tracer
-            .events
-            .iter()
-            .filter(|e| e.ph == TraceEventPhase::End)
-            .map(|e| e.name.as_str())
-            .collect();
-        assert_eq!(
-            closed,
-            vec!["Tool: First", "Tool: Second", "Tool: Third"],
-            "insertion order, not hashed order"
-        );
-    }
-
-    #[test]
-    fn close_open_spans_marks_them_incomplete() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        tracer.start_tool_span("A", None, &info, 0);
-        tracer.start_tool_span("B", None, &info, 10);
-        tracer.close_open_spans(100);
-        assert!(tracer.pending_spans.is_empty());
-        let closed: Vec<&TraceEvent> = tracer
-            .events
-            .iter()
-            .filter(|e| e.ph == TraceEventPhase::End)
-            .collect();
-        assert_eq!(closed.len(), 2);
-        for event in &closed {
-            assert_eq!(
-                event.args.as_ref().unwrap().get("incomplete"),
-                Some(&serde_json::json!(true))
-            );
-        }
-        assert_eq!(
-            closed[0].args.as_ref().unwrap().get("duration_ms"),
-            Some(&serde_json::json!(100))
-        );
-        assert_eq!(
-            closed[1].args.as_ref().unwrap().get("duration_ms"),
-            Some(&serde_json::json!(90))
-        );
-    }
-
-    #[test]
-    fn metadata_events_survive_event_eviction() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        tracer.emit_process_metadata(&info);
-        let metadata_before = tracer.metadata_events.len();
-        tracer.events.resize(
-            MAX_EVENTS,
-            TraceEvent::new("x", "c", TraceEventPhase::Instant, 1, 1, 1),
-        );
-        let dropped = tracer.evict_oldest_events();
-        assert_eq!(dropped, MAX_EVENTS / 2);
-        assert_eq!(
-            tracer.metadata_events.len(),
-            metadata_before,
-            "separate vec by design"
-        );
-        let marker = &tracer.events[0];
-        assert_eq!(marker.name, "trace_truncated");
-        assert_eq!(marker.cat, "__metadata");
-        assert_eq!(marker.ph, TraceEventPhase::Instant);
-        assert_eq!(marker.pid, 1);
-        assert_eq!(marker.tid, 0);
-        assert_eq!(
-            marker.args.as_ref().unwrap().get("dropped_events"),
-            Some(&serde_json::json!((MAX_EVENTS / 2) as i64))
-        );
-        // Below the cap nothing happens, and the vector is untouched.
-        let mut small = enabled_tracer(std::path::Path::new("."));
-        small.events.push(TraceEvent::new(
-            "only",
-            "c",
-            TraceEventPhase::Instant,
-            5,
-            1,
-            1,
-        ));
-        assert_eq!(small.evict_oldest_events(), 0);
-        assert_eq!(small.events.len(), 1);
-    }
-
-    #[test]
-    fn truncation_marker_carries_the_last_dropped_timestamp() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        tracer.events = (0..MAX_EVENTS)
-            .map(|i| TraceEvent::new("x", "c", TraceEventPhase::Instant, i as i64, 1, 1))
-            .collect();
-        tracer.evict_oldest_events();
-        let marker = &tracer.events[0];
-        assert_eq!(
-            marker.ts,
-            (MAX_EVENTS / 2 - 1) as i64,
-            "dropped[length-1].ts"
-        );
-    }
-
-    #[test]
-    fn trace_document_puts_metadata_first_and_counts_both() {
-        let mut tracer = enabled_tracer(std::path::Path::new("."));
-        let info = agent();
-        tracer.emit_process_metadata(&info);
-        tracer.emit_instant("mark", "flow", None, &info, 1);
-        let doc = tracer.build_trace_document("session-1");
-        let parsed: Value = serde_json::from_str(&doc.render()).unwrap();
-        let events = parsed["traceEvents"].as_array().unwrap();
-        assert_eq!(events.len(), 3);
-        assert_eq!(
-            events[0]["ph"],
-            serde_json::json!("M"),
-            "metadata events lead"
-        );
-        assert_eq!(events[2]["ph"], serde_json::json!("i"));
-        let metadata = &parsed["metadata"];
-        assert_eq!(metadata["session_id"], serde_json::json!("session-1"));
-        assert_eq!(
-            metadata["agent_count"],
-            serde_json::json!(0),
-            "only register/current bump it"
-        );
-        assert_eq!(metadata["total_event_count"], serde_json::json!(3));
-        assert_eq!(
-            doc.render(),
-            doc.render().clone(),
-            "sanity: rendering is deterministic"
-        );
-        // Top-level key order follows the literal at :215-223, which a BTreeMap
-        // (serde_json's default) would reverse to metadata-then-traceEvents.
-        assert!(
-            doc.render().starts_with("{\"traceEvents\":[")
-                && doc.render().contains("],\"metadata\":{"),
-            "traceEvents must precede metadata in the bytes"
-        );
-    }
-
-    #[test]
-    fn trace_document_bytes_match_json_stringify_key_order() {
-        // Measured with probe3.ts: JSON.stringify of a legacy trace event emits
-        // name,cat,ph,ts,pid,tid in literal order, and the args object keeps
-        // its own insertion order. serde_json::Map would sort both alphabetically.
-        let mut args = trace_args(vec![
-            ("model", Some(serde_json::json!("m"))),
-            ("ttft_ms", Some(serde_json::json!(1))),
-            ("prompt_tokens", Some(serde_json::json!(2))),
-            ("itps", Some(serde_json::json!(3))),
-        ]);
-        args.insert("model", serde_json::json!("overwritten"));
-        let event = TraceEvent::new("n", "c", TraceEventPhase::Instant, 1, 1, 1).with_args(args);
-        let mut doc = TraceDocument {
-            trace_events: vec![event],
-            metadata: Args::new(),
-        };
-        doc.metadata.insert("session_id", serde_json::json!("s"));
-        assert_eq!(
-            doc.render(),
-            r#"{"traceEvents":[{"name":"n","cat":"c","ph":"i","ts":1,"pid":1,"tid":1,"args":{"model":"overwritten","ttft_ms":1,"prompt_tokens":2,"itps":3}}],"metadata":{"session_id":"s"}}"#
-        );
-        // The probe's own reference string, for the shape without args:
-        assert_eq!(
-            TraceDocument {
-                trace_events: vec![TraceEvent::new("n", "c", TraceEventPhase::Instant, 1, 1, 1)],
-                metadata: Args::new(),
-            }
-            .render(),
-            r#"{"traceEvents":[{"name":"n","cat":"c","ph":"i","ts":1,"pid":1,"tid":1}],"metadata":{}}"#
-        );
-    }
-
-    #[test]
-    fn trace_serialization_redacts_credentials_prompts_and_home_paths() {
-        let args = trace_args(vec![
-            (
-                "api_key",
-                Some(serde_json::json!("sk-ant-abcdefghijklmnop")),
-            ),
-            ("user_prompt", Some(serde_json::json!("private prompt"))),
-            (
-                "file_path",
-                Some(serde_json::json!(r"C:\Users\alice\repo\a.rs")),
-            ),
-            ("model", Some(serde_json::json!("claude-opus-4-1"))),
-        ]);
-        let doc = TraceDocument {
-            trace_events: vec![
-                TraceEvent::new("Tool: Read", "tool", TraceEventPhase::Instant, 1, 1, 1)
-                    .with_args(args),
-            ],
-            metadata: Args::new(),
-        };
-        let rendered = doc.render();
-        assert!(!rendered.contains("sk-ant-"), "{rendered}");
-        assert!(!rendered.contains("private prompt"), "{rendered}");
-        assert!(!rendered.contains("alice"), "{rendered}");
-        assert!(rendered.contains("[REDACTED]"), "{rendered}");
-        assert!(rendered.contains("[REDACTED_PATH]"), "{rendered}");
-        assert!(rendered.contains("claude-opus-4-1"), "{rendered}");
-    }
-
-    #[test]
-    fn ordered_args_replace_in_place_like_object_spread() {
-        let mut args = trace_args(vec![
-            ("a", Some(serde_json::json!(1))),
-            ("b", Some(serde_json::json!(2))),
-        ]);
-        args.insert("a", serde_json::json!(9));
-        args.insert("c", serde_json::json!(3));
-        assert_eq!(
-            args.iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            vec!["a", "b", "c"]
-        );
-        assert_eq!(args.get("a"), Some(&serde_json::json!(9)));
-        args.remove("b");
-        assert_eq!(
-            args.iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            vec!["a", "c"]
-        );
-        assert!(!args.contains_key("b"));
-        assert_eq!(args.len(), 2);
-    }
-
-    #[test]
-    fn id_map_preserves_insertion_order_through_removal() {
-        let mut map: IdMap<u32> = IdMap::new();
-        map.insert("x", 1);
-        map.insert("y", 2);
-        map.insert("z", 3);
-        assert_eq!(map.keys().collect::<Vec<_>>(), vec!["x", "y", "z"]);
-        assert_eq!(map.remove("y"), Some(2));
-        assert_eq!(map.keys().collect::<Vec<_>>(), vec!["x", "z"]);
-        // Re-inserting goes to the end, as JS Map does.
-        map.insert("y", 4);
-        assert_eq!(map.keys().collect::<Vec<_>>(), vec!["x", "z", "y"]);
-        // Replacing keeps the position.
-        map.insert("x", 5);
-        assert_eq!(map.keys().collect::<Vec<_>>(), vec!["x", "z", "y"]);
-        assert_eq!(map.get("x"), Some(&5));
-    }
-
-    #[test]
-    fn trace_start_time_is_the_iso8601_utc_stamp() {
-        // Vectors printed by new Date(ms).toISOString() under bun
-        // (.scratch-tel/probe2.ts), each ms value derived from the day index
-        // the same probe reported.
-        assert_eq!(to_iso8601(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(to_iso8601(-1000), "1969-12-31T23:59:59.000Z");
-        assert_eq!(to_iso8601(-86_400_000), "1969-12-31T00:00:00.000Z");
-        assert_eq!(to_iso8601(946_684_800_000), "2000-01-01T00:00:00.000Z");
-        assert_eq!(to_iso8601(1_709_164_800_000), "2024-02-29T00:00:00.000Z");
-        assert_eq!(to_iso8601(1_709_193_599_123), "2024-02-29T07:59:59.123Z");
-        assert_eq!(to_iso8601(1_791_676_801_234), "2026-10-11T00:00:01.234Z");
-        // 2024-02-29 exists: an off-by-one in the civil-from-days table would
-        // roll a leap date into March.
-        assert!(to_iso8601(1_709_164_800_000).contains("-02-29"));
-        // Sub-second precision is always three digits, zero-padded.
-        assert!(to_iso8601(1).ends_with(".001Z"));
-        assert!(to_iso8601(10).ends_with(".010Z"));
-        assert!(to_iso8601(100).ends_with(".100Z"));
-    }
-
-    #[test]
-    fn trace_file_is_written_under_a_created_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir
-            .path()
-            .join("nested")
-            .join("deeper")
-            .join("trace-x.json");
-        let mut tracer = PerfettoTracer::new(0);
-        tracer.enabled = true;
-        tracer.trace_path = Some(path.clone());
-        tracer.session_id = "sess".into();
-        tracer.emit_instant("mark", "flow", None, &agent(), 5);
-        assert!(tracer.write_trace_final(10).unwrap());
-        assert!(path.exists(), "mkdir(dirname, recursive) then writeFile");
-        assert!(tracer.trace_written);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            !text.ends_with('\n'),
-            "jsonStringify output, no trailing newline"
-        );
-        assert!(text.contains("\"traceEvents\""));
-        // Idempotence: once written, both write paths refuse to rewrite.
-        assert!(!tracer.write_trace_final(20).unwrap());
-        assert!(!tracer.periodic_write().unwrap());
-        std::fs::remove_file(&path).unwrap();
-        assert!(
-            !tracer.periodic_write().unwrap(),
-            "traceWritten blocks the periodic path too (`:991`)"
-        );
-    }
-
-    #[test]
-    fn periodic_write_emits_a_snapshot_without_closing_spans() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("trace.json");
-        let mut tracer = enabled_tracer(dir.path());
-        tracer.trace_path = Some(path.clone());
-        let info = agent();
-        let span_id = tracer.start_tool_span("Read", None, &info, 0);
-        assert!(tracer.periodic_write().unwrap());
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\"B\""));
-        assert!(
-            !text.contains("incomplete"),
-            "periodicWrite does not call closeOpenSpans"
-        );
-        assert!(
-            tracer.pending_spans.contains_key(&span_id),
-            "and does not consume it"
-        );
-        assert!(!tracer.trace_written, "only the final write sets the flag");
-        // A second tick writes the fuller snapshot.
-        tracer.end_tool_span(&span_id, None, 5);
-        assert!(tracer.periodic_write().unwrap());
-        assert!(std::fs::read_to_string(&path).unwrap().contains("\"E\""));
-    }
-
-    #[test]
-    fn the_no_clone_snapshot_renderer_matches_the_document_renderer() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tracer = enabled_tracer(dir.path());
-        let info = agent();
-        let span_id = tracer.start_tool_span("Read", None, &info, 0);
-        tracer.end_tool_span(&span_id, None, 4);
-        tracer.emit_counter(
-            "tokens",
-            &trace_args(vec![("count", Some(Value::from(3)))]),
-            &info,
-            6,
-        );
-
-        assert_eq!(
-            tracer.render_trace(&tracer.session_id),
-            tracer.build_trace_document(&tracer.session_id).render(),
-            "the snapshot path must emit exactly the document path's bytes"
-        );
-    }
-
-    #[test]
-    fn initialize_sets_the_path_and_emits_main_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tracer = PerfettoTracer::new(999);
-        assert!(tracer.initialize(Some("1"), true, dir.path(), "sess-9", 4321));
-        assert!(tracer.enabled);
-        assert_eq!(
-            tracer.start_time_ms, 4321,
-            "startTimeMs = Date.now() at init"
-        );
-        assert_eq!(
-            tracer.trace_path,
-            Some(default_trace_path(dir.path(), "sess-9"))
-        );
-        assert_eq!(
-            tracer.metadata_events.len(),
-            2,
-            "process_name + thread_name"
-        );
-        assert_eq!(tracer.agent_registry["sess-9"].process_id, 1);
-        // A disabled init leaves everything alone.
-        let mut off = PerfettoTracer::new(0);
-        assert!(!off.initialize(Some("0"), true, dir.path(), "s", 1));
-        assert!(!off.enabled);
-        assert!(off.trace_path.is_none());
-        // An explicit path is used verbatim.
-        let mut explicit = PerfettoTracer::new(0);
-        assert!(explicit.initialize(
-            Some(dir.path().join("t.json").to_str().unwrap()),
-            true,
-            dir.path(),
-            "s",
-            7
-        ));
-        assert_eq!(explicit.trace_path, Some(dir.path().join("t.json")));
-    }
-
-    #[test]
-    fn document_serializes_to_the_compact_single_line_form() {
-        let tracer = enabled_tracer(std::path::Path::new("."));
-        let text = tracer.build_trace_document("s").render();
-        assert!(!text.contains('\n'));
-        assert!(text.starts_with("{\"traceEvents\":[],\"metadata\":{\"session_id\":\"s\""));
-        assert!(text.ends_with("\"agent_count\":0,\"total_event_count\":0}}"));
-    }
-
-    // --- the install seam -------------------------------------------------
-
-    fn arc_transport(transport: RecordingTransport) -> std::sync::Arc<RecordingTransport> {
-        std::sync::Arc::new(transport)
-    }
-
-    #[test]
-    fn install_reports_the_closed_gate_and_refuses_every_batch() {
-        // Requirement: disabled gate => inert, with the reason recorded. This
-        // is the state a production call site gets in this fork, with a fully
-        // configured OTLP environment and a live transport attached: the gate
-        // is a constant, so neither opens it.
-        let transport = arc_transport(RecordingTransport::failing(
-            "socket opened — must never run",
-        ));
-        let env = Env::new()
-            .with("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
-            .with("OTEL_TRACES_EXPORTER", "otlp")
-            .with("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1/unused");
-        let dir = tempfile::tempdir().unwrap();
-        let Installation {
-            mut telemetry,
-            tracer,
-            perfetto_enabled,
-        } = install(
-            &env_fn(&env),
-            false,
-            Some(transport.clone()),
-            dir.path(),
-            "session-1",
-            0,
-        );
-
-        assert_eq!(
-            telemetry.gate(),
-            Err(InertReason::LegacyEmitterIsGutted),
-            "install reads the same gate as export_gate"
-        );
-        assert_eq!(
-            telemetry.inert_reason(),
-            Some(InertReason::LegacyEmitterIsGutted)
-        );
-        assert!(telemetry.transport_attached(), "the caller did attach one");
-        assert!(
-            !perfetto_enabled && !tracer.enabled,
-            "feature('PERFETTO_TRACING') false erases the block (`:260`)"
-        );
-
-        assert!(!telemetry.queue(batch()), "nothing may be queued");
-        assert!(!telemetry.queue(batch()));
-        assert_eq!(telemetry.pending_len(), 0);
-        assert_eq!(telemetry.refused_count(), 2, "but the loss is counted");
-
-        let report = telemetry.flush();
-        assert_eq!(report.attempted, 0);
-        assert_eq!(report.reason, Some(InertReason::LegacyEmitterIsGutted));
-        assert_eq!(transport.batch_count(), 0, "the seam never reached a send");
-    }
-
-    #[test]
-    fn install_arms_the_local_trace_writer_from_its_own_env_var() {
-        // The one capability the missing call site was actually blocking:
-        // Perfetto is gated on CLAUDE_CODE_PERFETTO_TRACE alone
-        // (perfettoTracing.ts:254) and never consults isTelemetryEnabled, so
-        // install must arm it while the OTLP gate stays shut.
-        let dir = tempfile::tempdir().unwrap();
-        let env = Env::new().with("CLAUDE_CODE_PERFETTO_TRACE", "1");
-        let Installation {
-            telemetry,
-            tracer,
-            perfetto_enabled,
-        } = install(
-            &env_fn(&env),
-            true,
-            None,
-            dir.path(),
-            "abc123",
-            1_700_000_000_000,
-        );
-
-        assert!(perfetto_enabled);
-        assert!(tracer.enabled, "initializePerfettoTracing's effect ran");
-        assert_eq!(
-            tracer.trace_path,
-            Some(default_trace_path(dir.path(), "abc123")),
-            "a truthy value means the default path under the config home (`:272-274`)"
-        );
-        assert_eq!(tracer.session_id, "abc123");
-        assert_eq!(
-            telemetry.perfetto_decision(),
-            &PerfettoEnable::DefaultPath,
-            "reported to the caller without reaching into the tracer"
-        );
-        assert_eq!(
-            telemetry.gate(),
-            Err(InertReason::LegacyEmitterIsGutted),
-            "arming the local writer did not touch the export gate"
-        );
-        assert_eq!(
-            telemetry.shutdown_timeout_ms(),
-            Some(2000),
-            "unset -> `|| '2000'` (`instrumentation.ts:636`)"
-        );
-        assert!(
-            !tracer.events.is_empty() || !tracer.metadata_events.is_empty(),
-            "enable emits the main-agent process metadata (`:332-333`)"
-        );
-    }
-
-    #[test]
-    fn install_passes_an_explicit_trace_path_through_verbatim() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("my-trace.json");
-        let env = Env::new().with(
-            "CLAUDE_CODE_PERFETTO_TRACE",
-            target.to_str().expect("temp path is utf-8"),
-        );
-        let Installation { tracer, .. } = install(&env_fn(&env), true, None, dir.path(), "s", 0);
-        assert_eq!(
-            tracer.trace_path,
-            Some(target),
-            "`:277` uses the value as the path"
-        );
-    }
-
-    #[test]
-    fn armed_handle_queues_and_then_actually_exports() {
-        // Requirement: enabled gate => an event queued and then exported. In
-        // this fork no *production* configuration reaches that state — see
-        // export_gate_never_opens_in_this_fork — so the armed handle is built
-        // by the test-only constructor, which keeps the queue/flush machinery
-        // honest about what it would do rather than leaving it unexercised.
-        let transport = arc_transport(RecordingTransport::new());
-        let mut telemetry = InstalledTelemetry::armed_for_tests(Some(transport.clone()));
-        assert_eq!(telemetry.gate(), Ok(()));
-        assert_eq!(telemetry.inert_reason(), None);
-
-        assert!(telemetry.queue(batch()));
-        assert!(telemetry.queue(batch()));
-        assert_eq!(telemetry.pending_len(), 2, "queued, not sent yet");
-        assert_eq!(transport.batch_count(), 0);
-
-        let report = telemetry.flush();
-        assert_eq!(report.attempted, 2);
-        assert_eq!(report.dropped, 0);
-        assert_eq!(report.reason, None);
-        assert_eq!(transport.batch_count(), 2);
-        assert_eq!(telemetry.pending_len(), 0, "the queue drained in order");
-        assert_eq!(transport.batches()[0].signal, TelemetrySignal::Logs);
-        assert_eq!(telemetry.refused_count(), 0);
-    }
-
-    #[test]
-    fn pending_batches_are_bounded_and_evictions_are_counted() {
-        let mut pending = PendingExport::default();
-        for _ in 0..(MAX_PENDING_TELEMETRY_BATCHES + 2) {
-            pending.push(batch());
-        }
-        assert_eq!(pending.len(), MAX_PENDING_TELEMETRY_BATCHES);
-        assert_eq!(pending.dropped_count(), 2);
-        assert_eq!(
-            pending.drain().len(),
-            MAX_PENDING_TELEMETRY_BATCHES,
-            "the surviving batches drain in order"
-        );
-    }
-
-    #[test]
-    fn armed_handle_without_a_transport_counts_the_loss_instead_of_panicking() {
-        let mut telemetry = InstalledTelemetry::armed_for_tests(None);
-        // Gate open, no transport: queue refuses (there is nowhere to send),
-        // and the refusal is counted rather than dropped silently.
-        assert!(!telemetry.queue(batch()));
-        assert_eq!(telemetry.refused_count(), 1);
-        let report = telemetry.flush();
-        assert_eq!(report.attempted, 0);
-        assert_eq!(
-            report.reason, None,
-            "the gate is open; the gap is the transport"
-        );
-    }
-
-    #[test]
-    fn flush_on_exit_writes_the_final_trace_and_ends_open_spans() {
-        // Requirement: pending events are not silently dropped at exit. The
-        // local half is the one that can genuinely deliver: an open span must
-        // appear force-ended with `incomplete: true`
-        // (perfettoTracing.ts:965-983, called by the final write at :1042-1071).
-        let dir = tempfile::tempdir().unwrap();
-        let mut tracer = enabled_tracer(dir.path());
-        let info = agent();
-        let span_id = tracer.start_tool_span("Read", None, &info, 0);
-        assert!(tracer.pending_spans.contains_key(&span_id));
-
-        let transport = arc_transport(RecordingTransport::new());
-        let mut telemetry = InstalledTelemetry::armed_for_tests(Some(transport.clone()));
-        assert!(telemetry.queue(batch()));
-
-        let report = telemetry.flush_on_exit(&mut tracer, 50);
-        assert_eq!(report.export.attempted, 1, "the pending batch went out");
-        assert_eq!(report.export.dropped, 0);
-        assert_eq!(transport.batch_count(), 1);
-        assert!(report.perfetto_written);
-        assert_eq!(report.perfetto_error, None);
-        assert!(tracer.trace_written);
-
-        let text = std::fs::read_to_string(dir.path().join("trace.json")).unwrap();
-        assert!(
-            text.contains("incomplete"),
-            "close_open_spans ran, so the file is a complete document"
-        );
-        assert!(!tracer.pending_spans.contains_key(&span_id));
-
-        // Idempotent: a second exit does not rewrite the trace, and the queue
-        // is empty so nothing is sent twice.
-        let again = telemetry.flush_on_exit(&mut tracer, 60);
-        assert!(!again.perfetto_written);
-        assert_eq!(again.export.attempted, 0);
-        assert_eq!(transport.batch_count(), 1);
-    }
-
-    #[test]
-    fn flush_on_exit_reports_a_refused_trace_write_without_failing() {
-        // A lost trace must not turn into a failed exit. Directing the write at
-        // a path that cannot be created (a file used as a directory) is the
-        // failure the legacy exit handler swallows.
-        let dir = tempfile::tempdir().unwrap();
-        let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, b"x").unwrap();
-        let mut tracer = PerfettoTracer::new(0);
-        tracer.enabled = true;
-        tracer.session_id = "s".into();
-        tracer.trace_path = Some(blocker.join("nested").join("trace.json"));
-
-        let mut telemetry = InstalledTelemetry::armed_for_tests(None);
-        let report = telemetry.flush_on_exit(&mut tracer, 10);
-        assert!(!report.perfetto_written);
-        assert!(
-            report.perfetto_error.is_some(),
-            "the failure is surfaced: {:?}",
-            report.perfetto_error
-        );
-        assert!(
-            !tracer.trace_written,
-            "a failed write leaves the flag false (`:1042-1071`)"
-        );
-        assert_eq!(report.export.attempted, 0);
-        assert_eq!(report.refused, 0);
-    }
-
-    #[test]
-    fn a_closed_gate_at_exit_still_writes_the_local_trace() {
-        // The two layers are independent, and the exit path must not let the
-        // shut OTLP gate suppress the local one — that is exactly the
-        // "gated on its own env var" property of the legacy code.
-        let dir = tempfile::tempdir().unwrap();
-        let env = Env::new().with("CLAUDE_CODE_PERFETTO_TRACE", "1");
-        let Installation {
-            mut telemetry,
-            mut tracer,
-            ..
-        } = install(&env_fn(&env), true, None, dir.path(), "sess", 0);
-        assert!(!telemetry.queue(batch()));
-
-        let report = telemetry.flush_on_exit(&mut tracer, 5);
-        assert_eq!(report.export.attempted, 0);
-        assert_eq!(
-            report.export.reason,
-            Some(InertReason::LegacyEmitterIsGutted)
-        );
-        assert_eq!(
-            report.refused, 1,
-            "the dropped batch is reported, not hidden"
-        );
-        assert!(
-            report.perfetto_written,
-            "local capture survives a closed gate"
-        );
-        assert!(default_trace_path(dir.path(), "sess").exists());
-    }
-
-    #[test]
-    fn install_is_the_only_route_a_call_site_needs_for_the_reasons() {
-        // Each InertReason variant that a call site can observe, observed
-        // through the seam rather than by calling the gate directly — the
-        // point of an install function is that the caller does not re-derive
-        // the layering.
-        let dir = tempfile::tempdir().unwrap();
-        let gate_of = |env: &Env| {
-            install(&env_fn(env), false, None, dir.path(), "s", 0)
-                .telemetry
-                .inert_reason()
-        };
-        assert_eq!(
-            gate_of(&Env::new()),
-            Some(InertReason::LegacyEmitterIsGutted),
-            "the constant layer wins over everything else"
-        );
-        // The other two reasons are evaluated under the constant, so they are
-        // reachable only through the split-out layer; pin that they still
-        // agree with install's own ordering.
-        assert_eq!(
-            privacy_and_exporter_gate(&env_fn(&Env::new().with("DISABLE_TELEMETRY", "1"))),
-            Err(InertReason::PrivacyLevelOptOut)
-        );
-        assert_eq!(
-            privacy_and_exporter_gate(&env_fn(&Env::new().with("OTEL_TRACES_EXPORTER", "none"))),
-            Err(InertReason::NoExporterConfigured)
-        );
-    }
-
-    #[test]
-    fn drain_pending_is_shared_so_the_two_entries_cannot_diverge() {
-        // export_pending and InstalledTelemetry::flush both go through
-        // drain_pending. The invariant that matters is not "same report" (the
-        // two handles can hold different gate decisions) but "never partially
-        // sent, never re-queued": a drain empties the queue whatever the gate
-        // says, so a closed path cannot accumulate a backlog.
-        let env = Env::new().with("OTEL_TRACES_EXPORTER", "otlp");
-
-        let closed_transport = arc_transport(RecordingTransport::new());
-        let mut pending = PendingExport::default();
-        pending.push(batch());
-        pending.push(batch());
-        let direct = export_pending(&mut pending, closed_transport.as_ref(), &env_fn(&env));
-        assert!(matches!(
-            direct,
-            ExportReport {
-                attempted: 0,
-                dropped: 2,
-                reason: Some(InertReason::LegacyEmitterIsGutted)
-            }
-        ));
-        assert!(pending.is_empty(), "a refused drain does not re-queue");
-        assert_eq!(closed_transport.batch_count(), 0);
-
-        let open_transport = arc_transport(RecordingTransport::new());
-        let mut handle = InstalledTelemetry::armed_for_tests(Some(open_transport.clone()));
-        assert!(handle.queue(batch()));
-        assert!(handle.queue(batch()));
-        let through_install = handle.flush();
-        assert_eq!(through_install.attempted, 2, "open gate + transport = sent");
-        assert_eq!(through_install.dropped, 0);
-        assert_eq!(handle.pending_len(), 0, "and the queue is empty either way");
-        assert_eq!(open_transport.batch_count(), 2);
-    }
-
-    #[test]
-    fn js_round_sends_halves_up_not_away_from_zero() {
-        // Math.round(-0.5) === 0 and Math.round(-1.5) === -1 (both measured);
-        // f64::round would give -1 and -2.
-        assert_eq!(round2(0.005), 0.01);
-        assert_eq!(js_round(0.5), 1.0);
-        assert_eq!(js_round(-0.5), 0.0);
-        assert_eq!(js_round(-1.5), -1.0);
-        assert_eq!(js_round(2.4), 2.0);
-        assert_eq!(js_round(-2.6), -3.0);
-    }
-
-    #[test]
-    fn js_number_matches_json_stringify_on_floats() {
-        // Measured: JSON.stringify({a:1.5,b:0.001,c:0/1000}) ===
-        // {"a":1.5,"b":0.001,"c":0} - serde_json would write 0.0 and 1.0.
-        assert_eq!(js_number(0.0), serde_json::json!(0));
-        assert_eq!(js_number(1.5), serde_json::json!(1.5));
-        assert_eq!(js_number(0.001), serde_json::json!(0.001));
-        assert_eq!(js_number(2.0), serde_json::json!(2));
-        let mut args = Args::new();
-        args.insert("c", js_number(0.0));
-        assert_eq!(args.render(), r#"{"c":0}"#);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

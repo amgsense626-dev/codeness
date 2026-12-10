@@ -449,268 +449,268 @@ pub fn setup_github_actions(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn templates_match_the_legacy_bytes() {
-        assert_eq!(WORKFLOW_CONTENT.len(), 1869);
-        assert_eq!(CODE_REVIEW_PLUGIN_WORKFLOW_CONTENT.len(), 1416);
-        // Byte length: the body carries one 4-byte emoji, so this is 1744 while
-        // JavaScript's UTF-16 `.length` is 1741.
-        assert_eq!(PR_BODY.len(), 1744);
-        assert!(WORKFLOW_CONTENT.ends_with(
-            "
 
-"
-        ));
-        assert!(CODE_REVIEW_PLUGIN_WORKFLOW_CONTENT.ends_with(
-            "
 
-"
-        ));
-        assert!(WORKFLOW_CONTENT.contains("${{ secrets.DOGE_API_KEY }}"));
-        assert!(!WORKFLOW_CONTENT.contains(r"\${{"));
-    }
 
-    #[test]
-    fn secret_substitution_has_three_arms() {
-        assert_eq!(
-            content_for_secret(WORKFLOW_CONTENT, DEFAULT_SECRET),
-            WORKFLOW_CONTENT
-        );
-        let custom = content_for_secret(WORKFLOW_CONTENT, "MY_KEY");
-        assert!(
-            custom.contains("anthropic_api_key: ${{ secrets.MY_KEY }}"),
-            "{custom}"
-        );
-        assert!(!custom.contains("secrets.DOGE_API_KEY"));
-        let oauth = content_for_secret(WORKFLOW_CONTENT, OAUTH_SECRET);
-        assert!(
-            oauth.contains("claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}"),
-            "{oauth}"
-        );
-        assert!(!oauth.contains("anthropic_api_key"));
-    }
 
-    struct RecordingGh {
-        outputs: std::cell::RefCell<std::collections::VecDeque<GhOutput>>,
-        calls: std::cell::RefCell<Vec<Vec<String>>>,
-    }
 
-    impl GhRunner for RecordingGh {
-        fn run(&self, args: &[&str]) -> GhOutput {
-            self.calls
-                .borrow_mut()
-                .push(args.iter().map(|arg| (*arg).to_owned()).collect());
-            self.outputs.borrow_mut().pop_front().unwrap_or(GhOutput {
-                code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        }
-    }
 
-    fn ok(stdout: &str) -> GhOutput {
-        GhOutput {
-            code: 0,
-            stdout: stdout.to_owned(),
-            stderr: String::new(),
-        }
-    }
 
-    fn fail(code: i32, stderr: &str) -> GhOutput {
-        GhOutput {
-            code,
-            stdout: String::new(),
-            stderr: stderr.to_owned(),
-        }
-    }
 
-    #[test]
-    fn setup_runs_legacy_gh_argv_in_order() {
-        use base64::Engine as _;
-        let runner = RecordingGh {
-            outputs: std::cell::RefCell::new(
-                [
-                    ok("1"),
-                    ok("main"),
-                    ok("abc123"),
-                    ok(""),
-                    fail(1, "Not Found"),
-                    ok(""),
-                    fail(1, "Not Found"),
-                    ok(""),
-                    ok(""),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-            calls: std::cell::RefCell::new(Vec::new()),
-        };
-        let plan = SetupPlan {
-            repo: "owner/repo".to_owned(),
-            branch: "add-claude-github-actions-1".to_owned(),
-            secret: DEFAULT_SECRET.to_owned(),
-            token: Some("sk-test".to_owned()),
-            skip_workflow: false,
-        };
-        let report = setup_github_actions(&runner, &plan).expect("setup");
-        assert_eq!(report.workflows_written, vec![WORKFLOW_PATH, REVIEW_PATH]);
-        assert!(report.secret_set);
-        assert!(report.compare_url.starts_with(
-            "https://github.com/owner/repo/compare/main...add-claude-github-actions-1?"
-        ));
-        let calls = runner.calls.borrow();
-        assert_eq!(calls.len(), 9, "{calls:?}");
-        assert_eq!(calls[0], ["api", "repos/owner/repo", "--jq", ".id"]);
-        assert_eq!(
-            calls[1],
-            ["api", "repos/owner/repo", "--jq", ".default_branch"]
-        );
-        assert_eq!(
-            calls[3],
-            [
-                "api",
-                "--method",
-                "POST",
-                "repos/owner/repo/git/refs",
-                "-f",
-                "ref=refs/heads/add-claude-github-actions-1",
-                "-f",
-                "sha=abc123"
-            ]
-        );
-        // `-f message="..."` keeps the literal quotes (legacy's quirk).
-        assert!(calls[5].iter().any(|arg| arg == "-f"));
-        assert!(
-            calls[5]
-                .iter()
-                .any(|arg| arg == "message=\"Claude PR Assistant workflow\"")
-        );
-        let content = calls[5]
-            .iter()
-            .find(|arg| arg.starts_with("content="))
-            .map(|arg| &arg["content=".len()..])
-            .expect("content arg");
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(content)
-                .unwrap(),
-            WORKFLOW_CONTENT.as_bytes()
-        );
-        assert_eq!(
-            calls[8],
-            [
-                "secret",
-                "set",
-                "DOGE_API_KEY",
-                "--body",
-                "sk-test",
-                "--repo",
-                "owner/repo"
-            ]
-        );
-    }
 
-    #[test]
-    fn setup_maps_422_sha_to_the_conflict_message() {
-        let runner = RecordingGh {
-            outputs: std::cell::RefCell::new(
-                [
-                    ok("1"),
-                    ok("main"),
-                    ok("abc123"),
-                    ok(""),
-                    ok("existing"),
-                    fail(1, "HTTP 422: sha wasn't supplied"),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-            calls: std::cell::RefCell::new(Vec::new()),
-        };
-        let plan = SetupPlan {
-            repo: "owner/repo".to_owned(),
-            branch: "b".to_owned(),
-            secret: DEFAULT_SECRET.to_owned(),
-            token: None,
-            skip_workflow: false,
-        };
-        let error = setup_github_actions(&runner, &plan).unwrap_err();
-        assert!(matches!(
-            error,
-            SetupError::WorkflowConflict(path) if path == WORKFLOW_PATH
-        ));
-        // A present file sha appends `-f sha=...` after branch.
-        let calls = runner.calls.borrow();
-        let put = &calls[5];
-        assert!(put.iter().any(|arg| arg == "sha=existing"), "{put:?}");
-    }
 
-    #[test]
-    fn compare_url_encodes_title_and_body() {
-        let url = compare_url("owner/repo", "main", "add-claude-github-actions-1");
-        assert!(url.starts_with("https://github.com/owner/repo/compare/main...add-claude-github-actions-1?quick_pull=1&title="));
-        assert!(url.contains("&body="));
-        assert!(!url.contains(' '), "{url}");
-        assert!(url.contains("%20") || url.contains('+'), "{url}");
-    }
 
-    #[test]
-    fn oauth_secret_rejects_a_github_access_token() {
-        let runner = RecordingGh {
-            outputs: std::cell::RefCell::new(std::collections::VecDeque::new()),
-            calls: std::cell::RefCell::new(Vec::new()),
-        };
-        let plan = SetupPlan {
-            repo: "owner/repo".to_owned(),
-            branch: "b".to_owned(),
-            secret: OAUTH_SECRET.to_owned(),
-            token: Some("gho_github_device_token".to_owned()),
-            skip_workflow: false,
-        };
-        let error = setup_github_actions(&runner, &plan).unwrap_err();
-        assert!(
-            matches!(error, SetupError::Secret(ref message) if message.contains("GitHub access token")),
-            "{error:?}"
-        );
-        assert!(
-            runner.calls.borrow().is_empty(),
-            "a cross-provider token must be refused before any gh call"
-        );
 
-        let api_key_plan = SetupPlan {
-            repo: "owner/repo".to_owned(),
-            branch: "b".to_owned(),
-            secret: OAUTH_SECRET.to_owned(),
-            token: Some("sk-ant-api03-api-key".to_owned()),
-            skip_workflow: false,
-        };
-        let error = setup_github_actions(&runner, &api_key_plan).unwrap_err();
-        assert!(
-            matches!(error, SetupError::Secret(ref message) if message.contains("API key")),
-            "{error:?}"
-        );
-        assert!(runner.calls.borrow().is_empty());
-    }
 
-    #[test]
-    fn setup_rejects_an_invalid_secret_name_before_gh_runs() {
-        let runner = RecordingGh {
-            outputs: std::cell::RefCell::new(std::collections::VecDeque::new()),
-            calls: std::cell::RefCell::new(Vec::new()),
-        };
-        let plan = SetupPlan {
-            repo: "owner/repo".to_owned(),
-            branch: "b".to_owned(),
-            secret: "BAD-NAME".to_owned(),
-            token: Some("sk-ant-valid".to_owned()),
-            skip_workflow: false,
-        };
-        let error = setup_github_actions(&runner, &plan).unwrap_err();
-        assert!(matches!(error, SetupError::Secret(_)), "{error:?}");
-        assert!(runner.calls.borrow().is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

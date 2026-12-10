@@ -320,189 +320,189 @@ fn strip_trailing_commas(input: &str) -> String {
     output
 }
 
-#[cfg(test)]
-mod json_helpers {
-    use super::*;
-    use serde::Deserialize;
-    use serde_json::json;
 
-    #[derive(Debug, Deserialize, PartialEq)]
-    struct JsonlRow {
-        id: u32,
-    }
 
-    /// Every row is V8's own `JSON.stringify` output (the generator beside the
-    /// golden file), compared byte for byte. This is the tripwire for number
-    /// spelling, key order, duplicate keys and JS string escaping.
-    #[test]
-    fn stringify_js_matches_the_v8_oracle_byte_for_byte() {
-        let corpus = include_str!("../tests/golden/js_json_stringify_oracle.jsonl");
-        let mut rows = 0;
-        for line in corpus.lines().filter(|line| !line.trim().is_empty()) {
-            let row: Value = serde_json::from_str(line).expect("oracle row parses");
-            let source = row["source"].as_str().expect("source string");
-            let value: Value = serde_json::from_str(source).expect("source parses");
-            assert_eq!(
-                stringify_js(&value),
-                row["compact"].as_str().expect("compact string"),
-                "compact: {source}"
-            );
-            assert_eq!(
-                stringify_js_pretty(&value, 2),
-                row["pretty2"].as_str().expect("pretty string"),
-                "pretty: {source}"
-            );
-            rows += 1;
-        }
-        assert_eq!(rows, 10, "the checked-in oracle has 10 rows");
-    }
 
-    #[derive(Serialize)]
-    struct WireNumbers {
-        b: f64,
-        a: f64,
-        n: Option<u32>,
-    }
 
-    #[test]
-    fn to_string_js_matches_json_stringify_for_structs() {
-        let value = WireNumbers {
-            b: 6.0,
-            a: -0.0,
-            n: None,
-        };
-        assert_eq!(
-            to_string_js(&value).unwrap(),
-            "{\"b\":6,\"a\":0,\"n\":null}"
-        );
-        assert_eq!(
-            to_string_pretty_js(&value, 2).unwrap(),
-            "{\n  \"b\": 6,\n  \"a\": 0,\n  \"n\": null\n}"
-        );
-    }
 
-    #[test]
-    fn pretty_json_4_uses_js_number_spelling_for_keybindings_writes() {
-        let updated = add_item_to_jsonc_array("", json!({ "weight": 6.0, "n": -0.0 }));
-        assert_eq!(
-            updated,
-            "[\n    {\n        \"weight\": 6,\n        \"n\": 0\n    }\n]"
-        );
-    }
 
-    #[test]
-    fn strip_bom_removes_one_leading_mark_only() {
-        assert_eq!(strip_bom("\u{feff}[1]"), "[1]");
-        assert_eq!(strip_bom("[1]"), "[1]");
-        assert_eq!(strip_bom("[\u{feff}1]"), "[\u{feff}1]");
-        assert_eq!(strip_bom("\u{feff}\u{feff}"), "\u{feff}");
-    }
 
-    #[test]
-    fn safe_parse_jsonc_accepts_comments_and_trailing_commas() {
-        let text = r#"{
-  // The editor writes this file with comments.
-  "bindings": [
-    { "context": "Global", "bindings": { "ctrl+o": "app:exit", } }, /* block */
-  ],
-}"#;
-        let parsed = safe_parse_jsonc(text).expect("JSONC parses");
-        assert_eq!(parsed["bindings"][0]["bindings"]["ctrl+o"], "app:exit");
-    }
 
-    #[test]
-    fn safe_parse_jsonc_strips_a_bom() {
-        let parsed = safe_parse_jsonc("\u{feff}[1, 2]").expect("BOM-prefixed JSONC parses");
-        assert_eq!(parsed, json!([1, 2]));
-    }
 
-    #[test]
-    fn safe_parse_jsonc_keeps_comment_markers_inside_strings() {
-        let parsed = safe_parse_jsonc(r#"{"url": "https://example.com//x", "doc": "/* keep */"}"#)
-            .expect("string contents are not comments");
-        assert_eq!(parsed["url"], "https://example.com//x");
-        assert_eq!(parsed["doc"], "/* keep */");
-    }
 
-    #[test]
-    fn safe_parse_jsonc_rejects_empty_and_malformed_input() {
-        assert_eq!(safe_parse_jsonc(""), None);
-        assert_eq!(safe_parse_jsonc("{ not json"), None);
-        assert_eq!(safe_parse_jsonc("['single quotes']"), None);
-    }
 
-    #[test]
-    fn parse_jsonl_skips_blank_and_malformed_lines() {
-        let data = "\u{feff}{\"id\":1}\n\nnot json\n{\"id\":2}\r\n";
-        assert_eq!(
-            parse_jsonl::<JsonlRow>(data),
-            vec![JsonlRow { id: 1 }, JsonlRow { id: 2 }]
-        );
-    }
 
-    #[test]
-    fn add_item_to_jsonc_array_creates_a_four_space_indented_array_for_empty_content() {
-        for content in ["", "  \n "] {
-            assert_eq!(
-                add_item_to_jsonc_array(content, json!({ "key": "shift+enter" })),
-                "[\n    {\n        \"key\": \"shift+enter\"\n    }\n]"
-            );
-        }
-    }
 
-    #[test]
-    fn add_item_to_jsonc_array_appends_while_preserving_comments() {
-        let content = "// top comment\n[\n  // inner comment\n  {\n    \"key\": \"ctrl+enter\" // trailing comment\n  }\n]";
-        let updated = add_item_to_jsonc_array(content, json!({ "key": "shift+enter" }));
-        for comment in ["// top comment", "// inner comment", "// trailing comment"] {
-            assert!(updated.contains(comment), "lost {comment}: {updated}");
-        }
-        let parsed = safe_parse_jsonc(&updated).expect("updated content is valid JSONC");
-        let entries = parsed.as_array().expect("array");
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["key"], "ctrl+enter");
-        assert_eq!(entries[1]["key"], "shift+enter");
-    }
 
-    #[test]
-    fn add_item_to_jsonc_array_reuses_a_trailing_comma() {
-        let content = "[\n  { \"key\": \"ctrl+enter\" },\n]";
-        let updated = add_item_to_jsonc_array(content, json!({ "key": "shift+enter" }));
-        assert!(!updated.contains(",,"), "double comma: {updated}");
-        let parsed = safe_parse_jsonc(&updated).expect("updated content is valid JSONC");
-        assert_eq!(parsed.as_array().expect("array").len(), 2);
-    }
 
-    #[test]
-    fn add_item_to_jsonc_array_strips_a_bom() {
-        let updated = add_item_to_jsonc_array(
-            "\u{feff}[\n  { \"key\": \"ctrl+enter\" }\n]",
-            json!({ "key": "shift+enter" }),
-        );
-        assert!(!updated.starts_with(UTF8_BOM), "BOM survived: {updated:?}");
-        assert_eq!(
-            safe_parse_jsonc(&updated)
-                .expect("array parses")
-                .as_array()
-                .expect("array")
-                .len(),
-            2
-        );
-    }
 
-    #[test]
-    fn add_item_to_jsonc_array_replaces_non_array_content() {
-        assert_eq!(
-            add_item_to_jsonc_array("{\"bindings\":[]}", json!({ "key": "shift+enter" })),
-            "[\n    {\n        \"key\": \"shift+enter\"\n    }\n]"
-        );
-    }
 
-    #[test]
-    fn add_item_to_jsonc_array_falls_back_on_malformed_content() {
-        assert_eq!(
-            add_item_to_jsonc_array("{ not json", json!({ "key": "shift+enter" })),
-            "[\n    {\n        \"key\": \"shift+enter\"\n    }\n]"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

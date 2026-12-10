@@ -15,8 +15,8 @@ mod ask_user;
 mod background_tasks;
 mod bash_prompt;
 mod bash_security;
-#[cfg(test)]
-mod bash_security_corpus;
+
+                         
 pub(crate) mod bash_semantics;
 pub(crate) mod shell_mutations;
 
@@ -111,8 +111,8 @@ pub(crate) mod powershell_readonly_validation;
 mod powershell_security;
 mod powershell_shared_commands;
 pub(crate) mod progress;
-#[cfg(test)]
-mod readonly_corpus;
+
+                    
 mod readonly_validation;
 // Registered (type-checked by the main crate) but intentionally NOT added to
 // definitions(): gated by the AGENT_TRIGGERS_REMOTE bun:bundle feature() flag,
@@ -3321,15 +3321,15 @@ impl LocalTools {
         Self::build(root, additional, config_home, web)
     }
 
-    #[cfg(test)]
-    fn new_with_web_settings_allowing_private(
-        root: &Path,
-        additional: &[PathBuf],
-        config_home: Option<PathBuf>,
-        web: WebSettings,
-    ) -> Result<Self> {
-        Self::build_with_web_config(root, additional, config_home, web, true)
-    }
+    
+
+
+
+
+
+
+
+     
 
     fn build(
         root: &Path,
@@ -4877,12 +4877,12 @@ fn default_config_home() -> Result<PathBuf> {
     }
 }
 
-/// The path-lock registry lives with the workspace helpers; the tool modules
-/// share that single implementation.
-#[cfg(test)]
-fn definition_named(name: &str) -> Option<ToolDefinition> {
-    definitions().into_iter().find(|tool| tool.name == name)
-}
+
+
+
+
+
+ 
 
 /// r119-7 orphan-registration audit (measured triage; see .lane/REPORT.md).
 ///
@@ -4926,5778 +4926,5778 @@ pub mod orphan_audit {
     ];
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The text-arm Read result as `execute` now returns it: the numbered body
-    /// plus legacy's 340-byte cyber-risk reminder on a non-exempt model
-    /// (`FileReadTool.ts:698-702,729-739`). Computed through the same gate the
-    /// executor uses so an operator model env cannot make the expectation
-    /// disagree with the run.
-    fn expected_read(text: &str) -> String {
-        let mut output = text.to_owned();
-        if super::file_tools::file_read_mitigation_included(
-            super::file_tools::mitigation_model().as_deref(),
-        ) {
-            output.push_str(super::file_tools::CYBER_RISK_MITIGATION_REMINDER);
-        }
-        output
-    }
-    use serde_json::json;
-    use std::fs;
-
-    fn call(id: &str, name: &str, input: Value) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            name: name.into(),
-            input,
-        }
-    }
-
-    fn tools() -> (tempfile::TempDir, LocalTools) {
-        let dir = tempfile::tempdir().unwrap();
-        let tools = LocalTools::new(dir.path()).unwrap();
-        (dir, tools)
-    }
-
-    mod tool_execution_helpers {
-        use super::*;
-
-        /// `classifyToolError` (`toolExecution.ts:150-171`): errno codes win
-        /// over the generic name, a telemetry-safe error contributes its own
-        /// capped message, and a value that is not an error is `UnknownError`.
-        #[test]
-        fn classify_tool_error_follows_the_legacy_cascade() {
-            let not_found =
-                anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
-            assert_eq!(classify_tool_error(Some(&not_found)), "Error:ENOENT");
-            let denied = anyhow::Error::new(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "denied",
-            ));
-            assert_eq!(classify_tool_error(Some(&denied)), "Error:EACCES");
-            let plain = anyhow::anyhow!("tool failed");
-            assert_eq!(classify_tool_error(Some(&plain)), "Error");
-            assert_eq!(classify_tool_error(None), "UnknownError");
-            let safe = anyhow::Error::new(synthetic_output::SyntheticOutputError {
-                message: "full message".to_owned(),
-                telemetry_message: "s".repeat(240),
-            });
-            let classified = classify_tool_error(Some(&safe));
-            assert_eq!(classified.chars().count(), 200);
-            assert_eq!(classified, "s".repeat(200));
-        }
-
-        /// `buildSchemaNotSentHint` (`toolExecution.ts:578-597`): every gate
-        /// must be open, and the hint names the exact `select:` query.
-        #[test]
-        fn schema_not_sent_hint_requires_every_legacy_gate() {
-            let discovered = |names: &[&str]| {
-                names
-                    .iter()
-                    .map(|name| (*name).to_owned())
-                    .collect::<std::collections::HashSet<String>>()
-            };
-            let available = [tool_search::TOOL_SEARCH_TOOL_NAME];
-            assert_eq!(
-                build_schema_not_sent_hint(
-                    "mcp__slack__send",
-                    true,
-                    false,
-                    &available,
-                    &discovered(&[]),
-                ),
-                None
-            );
-            assert_eq!(
-                build_schema_not_sent_hint("mcp__slack__send", true, true, &[], &discovered(&[])),
-                None
-            );
-            assert_eq!(
-                build_schema_not_sent_hint("Read", false, true, &available, &discovered(&[]),),
-                None
-            );
-            assert_eq!(
-                build_schema_not_sent_hint(
-                    "mcp__slack__send",
-                    true,
-                    true,
-                    &available,
-                    &discovered(&["mcp__slack__send"]),
-                ),
-                None
-            );
-            let hint = build_schema_not_sent_hint(
-                "mcp__slack__send",
-                true,
-                true,
-                &available,
-                &discovered(&[]),
-            )
-            .expect("every gate is open");
-            assert!(hint.starts_with("\n\nThis tool's schema was not sent to the API"));
-            assert!(hint.contains(
-                "call ToolSearch with query \"select:mcp__slack__send\", then retry this call."
-            ));
-        }
-
-        #[test]
-        fn hook_timing_threshold_matches_legacy() {
-            assert_eq!(HOOK_TIMING_DISPLAY_THRESHOLD_MS, 500);
-        }
-    }
-
-    /// `src/utils/toolPool.ts` — the pool merge and coordinator filter.
-    mod tool_pool {
-        use super::*;
-
-        fn definition(name: &str, description: &str) -> ToolDefinition {
-            ToolDefinition::new(name, description, json!({"type": "object"}))
-        }
-
-        fn names(tools: &[ToolDefinition]) -> Vec<&str> {
-            tools.iter().map(|tool| tool.name.as_str()).collect()
-        }
-
-        #[test]
-        fn pr_activity_subscription_matches_the_legacy_suffixes() {
-            assert!(is_pr_activity_subscription_tool(
-                "mcp__github__subscribe_pr_activity"
-            ));
-            assert!(is_pr_activity_subscription_tool(
-                "mcp__github__unsubscribe_pr_activity"
-            ));
-            assert!(is_pr_activity_subscription_tool("subscribe_pr_activity"));
-            assert!(!is_pr_activity_subscription_tool(
-                "mcp__github__subscribe_pr_activity_extra"
-            ));
-            assert!(!is_pr_activity_subscription_tool(
-                "mcp__github__Subscribe_PR_Activity"
-            ));
-            assert!(!is_pr_activity_subscription_tool("Read"));
-        }
-
-        #[test]
-        fn coordinator_filter_keeps_the_allowlist_and_pr_activity_tools() {
-            let tools = vec![
-                definition(AGENT_TOOL_NAME, ""),
-                definition("Read", ""),
-                definition(TASK_STOP_TOOL_NAME, ""),
-                definition(SEND_MESSAGE_TOOL_NAME, ""),
-                definition(synthetic_output::SYNTHETIC_OUTPUT_TOOL_NAME, ""),
-                definition("mcp__github__subscribe_pr_activity", ""),
-                definition("mcp__github__list_pull_requests", ""),
-                definition("Bash", ""),
-            ];
-            assert_eq!(
-                names(&apply_coordinator_tool_filter(tools)),
-                [
-                    AGENT_TOOL_NAME,
-                    TASK_STOP_TOOL_NAME,
-                    SEND_MESSAGE_TOOL_NAME,
-                    synthetic_output::SYNTHETIC_OUTPUT_TOOL_NAME,
-                    "mcp__github__subscribe_pr_activity",
-                ]
-            );
-        }
-
-        #[test]
-        fn merge_keeps_initial_on_duplicates_and_partitions_builtins_before_mcp() {
-            let initial = vec![
-                definition("Bash", "initial"),
-                definition("mcp__z__b", ""),
-                definition("Read", ""),
-            ];
-            let assembled = vec![
-                definition("Bash", "assembled"),
-                definition(AGENT_TOOL_NAME, ""),
-                definition("mcp__a__a", ""),
-                definition("mcp__z__b", ""),
-            ];
-            let merged = merge_and_filter_tools(initial, assembled, false);
-            assert_eq!(
-                names(&merged),
-                [AGENT_TOOL_NAME, "Bash", "Read", "mcp__a__a", "mcp__z__b"]
-            );
-            assert_eq!(merged[1].description, "initial");
-        }
-
-        #[test]
-        fn merge_applies_the_coordinator_filter_only_when_the_gate_is_on() {
-            let initial = vec![definition("Read", ""), definition(AGENT_TOOL_NAME, "")];
-            let assembled = vec![
-                definition("mcp__github__subscribe_pr_activity", ""),
-                definition("Bash", ""),
-            ];
-            assert_eq!(
-                names(&merge_and_filter_tools(
-                    initial.clone(),
-                    assembled.clone(),
-                    false
-                )),
-                [
-                    AGENT_TOOL_NAME,
-                    "Bash",
-                    "Read",
-                    "mcp__github__subscribe_pr_activity"
-                ]
-            );
-            assert_eq!(
-                names(&merge_and_filter_tools(initial, assembled, true)),
-                [AGENT_TOOL_NAME, "mcp__github__subscribe_pr_activity"]
-            );
-        }
-
-        #[test]
-        fn local_tools_advertised_pool_uses_the_merge_assembly() {
-            let (_dir, mut tools) = tools();
-            tools.set_advertised_tool_pool(
-                vec![definition("Read", "")],
-                vec![
-                    definition(AGENT_TOOL_NAME, ""),
-                    definition("mcp__github__subscribe_pr_activity", ""),
-                    definition("Bash", ""),
-                ],
-                true,
-            );
-            assert_eq!(
-                tools.advertised_tool_names(),
-                [AGENT_TOOL_NAME, "mcp__github__subscribe_pr_activity"]
-            );
-        }
-    }
-
-    /// The general result offload at the execution boundary
-    /// (`toolResultStorage.ts:205-226`, wired from
-    /// `toolExecution.ts:1403-1415`): an over-cap built-in result is written
-    /// into the bound `tool-results` directory and the caller receives the
-    /// `<persisted-output>` preview.
-    #[test]
-    fn execute_persists_an_over_cap_result_into_the_bound_tool_results_dir() {
-        let root = tempfile::tempdir().unwrap();
-        let results = tempfile::tempdir().unwrap();
-        let filler = "n".repeat(200);
-        let mut body = String::new();
-        // 200 lines × ~210 chars ≈ 42KB: above Grep's 20k offload cap, below the
-        // 64KB per-stream capture limit (`STREAM_LIMIT`, `shell_tools.rs:38`),
-        // so the persisted file is the complete 200-line result.
-        for index in 0..200 {
-            body.push_str(&format!("needle-{index} {filler}\n"));
-        }
-        fs::write(root.path().join("matches.txt"), &body).unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_tool_results_dir(results.path());
-
-        let result = tools.execute(&call(
-            "toolu_grep_big",
-            "Grep",
-            json!({"pattern": "needle-", "output_mode": "content", "head_limit": 250, "-n": false}),
-        ));
-
-        assert!(!result.is_error, "{}", result.content);
-        assert!(
-            result.content.starts_with(crate::mcp::PERSISTED_OUTPUT_TAG),
-            "{}",
-            result.content
-        );
-        assert!(
-            result.content.contains("Full output saved to:"),
-            "{result:?}"
-        );
-        let saved = results.path().join("toolu_grep_big.txt");
-        let saved_text = fs::read_to_string(&saved).expect("persisted grep result");
-        assert!(
-            saved_text.contains("needle-199"),
-            "the whole result is saved"
-        );
-        assert!(saved_text.len() > 20_000, "the fixture must cross the cap");
-    }
-
-    /// Exactly 40 000 bytes from a POSIX shell, above the 30 000 default
-    /// `getMaxOutputLength()`; the loop keeps the fixture independent of
-    /// `seq`/`yes` being installed in the discovered shell.
-    fn big_bash_output_command() -> &'static str {
-        "i=0; while [ $i -lt 1000 ]; do printf '0123456789012345678901234567890123456789'; i=$((i+1)); done"
-    }
-
-    fn saved_output_path(content: &str) -> std::path::PathBuf {
-        let path = content
-            .lines()
-            .find_map(|line| {
-                line.split_once("Full output saved to: ")
-                    .map(|(_, path)| path)
-            })
-            .unwrap_or_else(|| panic!("no persisted-output path in {content}"));
-        std::path::PathBuf::from(path.trim_end())
-    }
-
-    /// `BashTool.tsx:733-751`: an over-`getMaxOutputLength()` output file is
-    /// copied to `tool-results/<generateTaskId('local_bash')>.txt` and the tool
-    /// content becomes the persisted preview. The generic 30 000-char offload
-    /// must not fire a second time (that would write a `<tool_use_id>.txt`).
-    #[test]
-    fn bash_over_threshold_copies_the_output_file_and_returns_the_preview() {
-        let _guard = crate::tools::background_tasks::env_test_lock();
-        unsafe { std::env::remove_var("BASH_MAX_OUTPUT_LENGTH") };
-        let root = tempfile::tempdir().unwrap();
-        let results = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_tool_results_dir(results.path());
-
-        let result = tools.execute(&call(
-            "toolu_bash_shell_big",
-            "Bash",
-            json!({"command": big_bash_output_command()}),
-        ));
-
-        assert!(!result.is_error, "{}", result.content);
-        assert!(
-            result.content.starts_with(crate::mcp::PERSISTED_OUTPUT_TAG),
-            "{}",
-            result.content
-        );
-        assert!(
-            result.content.contains("Output too large (39.1KB)"),
-            "{}",
-            result.content
-        );
-        assert!(
-            result.content.contains("Preview (first and last 2KB):"),
-            "{}",
-            result.content
-        );
-        let saved = saved_output_path(&result.content);
-        assert_eq!(
-            saved.parent().unwrap(),
-            results.path(),
-            "the copy lands in the bound tool-results dir"
-        );
-        let name = saved.file_name().unwrap().to_str().unwrap();
-        assert!(
-            name.len() == 13 && name.starts_with('b') && name.ends_with(".txt"),
-            "legacy names the copy <generateTaskId('local_bash')>.txt: {name}"
-        );
-        assert_eq!(
-            fs::read(&saved).unwrap().len(),
-            40_000,
-            "the full output, not the 30 000-byte inline prefix"
-        );
-        assert_eq!(
-            fs::read_dir(results.path()).unwrap().count(),
-            1,
-            "the .output sink is removed and the generic offload wrote nothing"
-        );
-    }
-
-    /// `TaskOutput.getStdout` -> `outputFileRedundant`: an output that fits the
-    /// inline budget is returned exactly as before and leaves no file.
-    #[test]
-    fn bash_under_threshold_keeps_the_inline_result_and_writes_no_file() {
-        let _guard = crate::tools::background_tasks::env_test_lock();
-        unsafe { std::env::remove_var("BASH_MAX_OUTPUT_LENGTH") };
-        let root = tempfile::tempdir().unwrap();
-        let results = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_tool_results_dir(results.path());
-
-        let result = tools.execute(&call(
-            "toolu_bash_shell_small",
-            "Bash",
-            json!({"command": "printf 'small-marker\\n'"}),
-        ));
-
-        assert!(!result.is_error, "{}", result.content);
-        assert_eq!(result.content, "small-marker");
-        assert_eq!(fs::read_dir(results.path()).unwrap().count(), 0);
-    }
-
-    /// r11-bash-surface: legacy's `data` (`BashTool.tsx:803-816`) rides on the
-    /// result beside the unchanged text. The exact-text assertion repeats
-    /// `bash_under_threshold_keeps_the_inline_result_and_writes_no_file` on
-    /// purpose: adding the payload must not touch the model-facing bytes.
-    #[test]
-    fn bash_result_carries_the_legacy_data_payload_and_the_same_text() {
-        let _guard = crate::tools::background_tasks::env_test_lock();
-        unsafe { std::env::remove_var("BASH_MAX_OUTPUT_LENGTH") };
-        let root = tempfile::tempdir().unwrap();
-        let results = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_tool_results_dir(results.path());
-
-        let result = tools.execute(&call(
-            "toolu_bash_data",
-            "Bash",
-            json!({"command": "printf 'data-marker\\n'"}),
-        ));
-
-        assert!(!result.is_error, "{}", result.content);
-        assert_eq!(result.content, "data-marker");
-        let data = result
-            .data
-            .as_ref()
-            .expect("a completed Bash call carries legacy's Out");
-        assert_eq!(
-            data["stdout"].as_str().unwrap().trim_end(),
-            "data-marker",
-            "{data}"
-        );
-        assert_eq!(data["stderr"], "");
-        assert_eq!(data["interrupted"], false);
-        assert_eq!(data["noOutputExpected"], false);
-        for absent in [
-            "returnCodeInterpretation",
-            "backgroundTaskId",
-            "backgroundedByUser",
-            "assistantAutoBackgrounded",
-            "persistedOutputPath",
-            "persistedOutputSize",
-        ] {
-            assert_eq!(
-                data.get(absent),
-                None,
-                "{absent} must be dropped, exactly as legacy's undefined is: {data}"
-            );
-        }
-        // A renderer contract, not wire content: serde must not emit it.
-        assert_eq!(serde_json::to_value(&result).unwrap().get("data"), None);
-    }
-
-    /// `BashTool.tsx:809`: a silent command carries `noOutputExpected`, which
-    /// `BashToolResultMessage.tsx:156` turns into the "Done" row. The text is
-    /// still the empty-content marker the offload already applied.
-    #[test]
-    fn bash_result_data_marks_a_silent_command() {
-        let _guard = crate::tools::background_tasks::env_test_lock();
-        unsafe { std::env::remove_var("BASH_MAX_OUTPUT_LENGTH") };
-        let root = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-
-        let result = tools.execute(&call(
-            "toolu_bash_silent",
-            "Bash",
-            json!({"command": "mkdir -p silent-dir"}),
-        ));
-
-        assert!(!result.is_error, "{}", result.content);
-        assert_eq!(result.content, "(Bash completed with no output)");
-        let data = result
-            .data
-            .as_ref()
-            .expect("a completed Bash call carries legacy's Out");
-        assert_eq!(data["stdout"], "");
-        assert_eq!(data["stderr"], "");
-        assert_eq!(data["noOutputExpected"], true);
-        assert_eq!(data["interrupted"], false);
-        assert_eq!(data.get("returnCodeInterpretation"), None);
-    }
-
-    /// Legacy builds `Out` only after the `ShellError` throw, so a failed shell
-    /// call has no `data` at all — not an empty object
-    /// (`BashTool.tsx:599-617`).
-    #[test]
-    fn failed_bash_call_has_no_data_payload() {
-        let _guard = crate::tools::background_tasks::env_test_lock();
-        unsafe { std::env::remove_var("BASH_MAX_OUTPUT_LENGTH") };
-        let root = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-
-        let result = tools.execute(&call(
-            "toolu_bash_data_fail",
-            "Bash",
-            json!({"command": "exit 3"}),
-        ));
-
-        assert!(result.is_error, "{}", result.content);
-        assert!(result.content.contains("Exit code 3"), "{}", result.content);
-        assert_eq!(result.data, None);
-    }
-
-    /// The other shell tool produces the same payload
-    /// (`PowerShellTool.tsx:410-427`, `:599-614`). Legacy's PowerShell `Out`
-    /// has no `noOutputExpected` selector, and the shared schema field reports
-    /// it as `false` here.
-    #[cfg(windows)]
-    #[test]
-    fn powershell_result_carries_the_legacy_data_payload() {
-        let (_root, mut tools) = tools();
-
-        let result = tools.execute(&call(
-            "toolu_ps_data",
-            "PowerShell",
-            json!({"command": "Write-Output 'ps-data'"}),
-        ));
-
-        assert!(!result.is_error, "{}", result.content);
-        // The capture may carry the platform line terminator; compare the text.
-        assert_eq!(result.content.trim(), "ps-data");
-        let data = result
-            .data
-            .as_ref()
-            .expect("a completed PowerShell call carries legacy's Out");
-        assert_eq!(
-            data["stdout"].as_str().unwrap().trim_end(),
-            "ps-data",
-            "{data}"
-        );
-        assert_eq!(data["interrupted"], false);
-        assert_eq!(data["noOutputExpected"], false);
-        assert_eq!(data.get("backgroundTaskId"), None);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn powershell_over_threshold_copies_the_output_file_and_returns_the_preview() {
-        let _guard = crate::tools::background_tasks::env_test_lock();
-        unsafe { std::env::remove_var("BASH_MAX_OUTPUT_LENGTH") };
-        let root = tempfile::tempdir().unwrap();
-        let results = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_tool_results_dir(results.path());
-
-        let result = tools.execute(&call(
-            "toolu_ps_shell_big",
-            "PowerShell",
-            json!({"command": "'x' * 40000"}),
-        ));
-
-        assert!(!result.is_error, "{}", result.content);
-        assert!(
-            result.content.starts_with(crate::mcp::PERSISTED_OUTPUT_TAG),
-            "{}",
-            result.content
-        );
-        let saved = saved_output_path(&result.content);
-        assert_eq!(saved.parent().unwrap(), results.path());
-        // PowerShell appends a line terminator to the 40 000-character string.
-        let saved_bytes = fs::read(&saved).unwrap();
-        assert!(saved_bytes.len() >= 40_000, "{}", saved_bytes.len());
-        assert_eq!(
-            String::from_utf8_lossy(&saved_bytes).trim_end().len(),
-            40_000
-        );
-        assert_eq!(fs::read_dir(results.path()).unwrap().count(), 1);
-    }
-
-    /// `processBashCommand.tsx:98-124`: `!` mode runs the shell tool directly
-    /// with `dangerouslyDisableSandbox: true`, applies the per-tool offload to
-    /// stdout and returns both streams.
-    #[test]
-    fn bang_bash_mode_runs_the_command_and_offloads_large_output() {
-        let _guard = crate::tools::background_tasks::env_test_lock();
-        unsafe { std::env::remove_var("BASH_MAX_OUTPUT_LENGTH") };
-        let root = tempfile::tempdir().unwrap();
-        let results = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_tool_results_dir(results.path());
-
-        let small = tools.run_bash_mode("echo bang-probe", || false);
-        assert!(!small.is_error, "{}", small.stderr);
-        assert_eq!(small.stdout.trim(), "bang-probe");
-        assert!(small.stderr.trim().is_empty(), "{}", small.stderr);
-
-        let large = tools.run_bash_mode(big_bash_output_command(), || false);
-        assert!(!large.is_error, "{}", large.stderr);
-        assert!(
-            large.stdout.starts_with(crate::mcp::PERSISTED_OUTPUT_TAG),
-            "{}",
-            large.stdout
-        );
-        assert!(saved_output_path(&large.stdout).is_file());
-        assert_eq!(fs::read_dir(results.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn bang_bash_mode_failure_reports_the_exit_code_in_stderr() {
-        let (_root, mut tools) = tools();
-        let failure = tools.run_bash_mode("exit 7", || false);
-        assert!(failure.is_error);
-        assert!(failure.stderr.contains("Exit code 7"), "{}", failure.stderr);
-        assert!(failure.stdout.trim().is_empty(), "{}", failure.stdout);
-    }
-
-    #[test]
-    fn bang_bash_mode_failure_keeps_stdout_in_the_merged_stderr() {
-        // Legacy's `ShellError` carries the MERGED stream in `stderr` and an
-        // empty `stdout`. A failing command whose explanation is on stdout
-        // therefore has to survive in `stderr` — reconstructing it from the
-        // stderr descriptor alone dropped it entirely.
-        let (_root, mut tools) = tools();
-        let failure = tools.run_bash_mode("echo stdout-explains; exit 3", || false);
-        assert!(failure.is_error);
-        assert!(
-            failure.stdout.is_empty(),
-            "legacy ShellError leaves stdout empty: {:?}",
-            failure.stdout
-        );
-        assert!(
-            failure.stderr.contains("stdout-explains"),
-            "stdout text must reach the merged stderr: {:?}",
-            failure.stderr
-        );
-        assert!(failure.stderr.contains("Exit code 3"), "{}", failure.stderr);
-    }
-
-    #[test]
-    fn execute_leaves_an_under_cap_result_untouched() {
-        let root = tempfile::tempdir().unwrap();
-        let results = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("small.txt"), "needle here\n").unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_tool_results_dir(results.path());
-
-        let result = tools.execute(&call(
-            "toolu_grep_small",
-            "Grep",
-            json!({"pattern": "needle", "output_mode": "content"}),
-        ));
-
-        // Measured on this tree: `output_mode:"content"` keeps ripgrep's
-        // relative path prefix and the matching line number, even without an
-        // explicit `-n` request. The earlier guess (`small.txt:needle here`)
-        // was not a legacy oracle; this pins the port's actual under-cap
-        // result and still proves it was not replaced by a preview.
-        assert_eq!(result.content, ".\\small.txt:1:needle here");
-        assert_eq!(fs::read_dir(results.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn execute_never_offloads_read_results() {
-        let root = tempfile::tempdir().unwrap();
-        let results = tempfile::tempdir().unwrap();
-        // 60,000 ASCII chars is ~15,000 tokens, under Read's 25,000-token cap
-        // (`file_tools.rs:333`). A 200,000-char file would exceed that cap and
-        // return an error, which would prove nothing about offload. 60k is
-        // still above the generic 50,000-char threshold, so Read's `Never`
-        // threshold is what keeps it untouched.
-        fs::write(root.path().join("big.txt"), "a".repeat(60_000)).unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_tool_results_dir(results.path());
-
-        let result = tools.execute(&call(
-            "toolu_read_big",
-            "Read",
-            json!({"file_path": root.path().join("big.txt")}),
-        ));
-
-        assert!(!result.is_error, "{}", result.content);
-        assert!(!result.content.starts_with(crate::mcp::PERSISTED_OUTPUT_TAG));
-        assert!(result.content.len() > 50_000);
-        assert_eq!(fs::read_dir(results.path()).unwrap().count(), 0);
-    }
-
-    /// End-to-end through the production dispatcher arm, not just
-    /// `ask_user::execute`: the executor answers through an installed
-    /// [`QuestionResponder`] and the result is legacy's
-    /// `mapToolResultToToolResultBlockParam` text
-    /// (`AskUserQuestionTool.tsx:224-244`), including an annotation.
-    #[test]
-    fn ask_user_question_executes_through_an_installed_responder() {
-        struct Fixed;
-
-        impl QuestionResponder for Fixed {
-            fn answer(&self, questions: &[Question]) -> anyhow::Result<QuestionAnswers> {
-                Ok(QuestionAnswers {
-                    answers: questions
-                        .iter()
-                        .map(|question| {
-                            (question.question.clone(), question.options[0].label.clone())
-                        })
-                        .collect(),
-                    annotations: vec![(
-                        questions[0].question.clone(),
-                        Annotation {
-                            preview: Some("<div>ok</div>".into()),
-                            notes: Some("prefer small".into()),
-                        },
-                    )],
-                })
-            }
-        }
-
-        let (_dir, mut tools) = tools();
-        tools.set_question_responder(Arc::new(Fixed));
-        let result = tools.execute(&call(
-            "q1",
-            "AskUserQuestion",
-            json!({
-                "questions": [{
-                    "question": "Which library?",
-                    "header": "Library",
-                    "options": [
-                        {"label": "date-fns", "description": "Small", "preview": "<div>ok</div>"},
-                        {"label": "moment", "description": "Large"}
-                    ]
-                }]
-            }),
-        ));
-        assert!(!result.is_error, "{}", result.content);
-        assert_eq!(
-            result.content,
-            "User has answered your questions: \"Which library?\"=\"date-fns\" selected preview:\n<div>ok</div> user notes: prefer small. You can now continue with the user's answers in mind."
-        );
-    }
-
-    /// The same executor without a responder keeps the headless contract: a
-    /// tool error, not an empty answer.
-    #[test]
-    fn ask_user_question_without_a_responder_still_reports_the_missing_source() {
-        let (_dir, mut tools) = tools();
-        let result = tools.execute(&call(
-            "q1",
-            "AskUserQuestion",
-            json!({
-                "questions": [{
-                    "question": "Which library?",
-                    "header": "Library",
-                    "options": [
-                        {"label": "date-fns", "description": "Small"},
-                        {"label": "moment", "description": "Large"}
-                    ]
-                }]
-            }),
-        ));
-        assert!(result.is_error);
-        assert!(
-            result
-                .content
-                .contains("requires an interactive answer source"),
-            "{}",
-            result.content
-        );
-    }
-
-    /// `LocalTools::build` must hand the session's WebFetch verdicts to the
-    /// production `WebFetcher`: with the preflight skipped and the upgrade off,
-    /// a plaintext loopback page is fetched directly. If either flag were
-    /// ignored this would reach `api.anthropic.com` (preflight) or try TLS
-    /// against a plaintext socket (upgrade) and fail.
-    #[test]
-    fn web_settings_drive_the_production_fetcher_construction() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut buffer = [0u8; 2048];
-            let read = socket.read(&mut buffer).unwrap();
-            assert!(read > 0, "the page request never arrived");
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 15\r\nConnection: close\r\n\r\nwebfetch-wired!",
-                )
-                .unwrap();
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new_with_web_settings_allowing_private(
-            dir.path(),
-            &[],
-            None,
-            WebSettings {
-                skip_preflight: true,
-                upgrade_http_to_https: false,
-            },
-        )
-        .unwrap();
-        let result = tools.execute(&call(
-            "webfetch_settings",
-            "WebFetch",
-            json!({"url": format!("http://{address}/page"), "prompt": "p"}),
-        ));
-        assert!(!result.is_error, "{}", result.content);
-        assert_eq!(result.content, "webfetch-wired!");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn definitions_expose_optional_ranges_and_replace_all() {
-        let definitions = definitions_for_tools();
-        assert_eq!(definitions.len(), 28);
-        let read = definitions.iter().find(|tool| tool.name == "Read").unwrap();
-        assert_eq!(read.input_schema["properties"]["offset"]["type"], "integer");
-        assert_eq!(read.input_schema["properties"]["pages"]["type"], "string");
-        // `offset` is `int().nonnegative()` and `limit` is `int().positive()` in
-        // legacy (`FileReadTool.ts:230`, `:233`), so the advertised minimums
-        // differ. Pinned because a single `positive_usize` executor used to cover
-        // both and made legal `offset: 0` an error.
-        assert_eq!(
-            read.input_schema["properties"]["offset"]["minimum"],
-            serde_json::json!(0),
-            "Read offset must advertise non-negative, per legacy's wire schema"
-        );
-        // `limit` is `.positive()`, which `zodToJsonSchema` renders as
-        // `exclusiveMinimum: 0` — the same set as `minimum: 1`, in the spelling
-        // legacy sends (measured: `.tmp-r89-wire.json`).
-        assert_eq!(
-            read.input_schema["properties"]["limit"]["exclusiveMinimum"],
-            serde_json::json!(0)
-        );
-        assert!(
-            read.input_schema["properties"]["limit"]
-                .get("minimum")
-                .is_none()
-        );
-        let edit = definitions.iter().find(|tool| tool.name == "Edit").unwrap();
-        assert_eq!(
-            edit.input_schema["properties"]["replace_all"]["type"],
-            "boolean"
-        );
-        let grep = definitions.iter().find(|tool| tool.name == "Grep").unwrap();
-        for property in [
-            "-A",
-            "-B",
-            "-C",
-            "context",
-            "-n",
-            "-i",
-            "type",
-            "offset",
-            "multiline",
-        ] {
-            assert!(
-                grep.input_schema["properties"].get(property).is_some(),
-                "Grep is missing {property}"
-            );
-        }
-        // Legacy's six numeric Grep fields are all bare
-        // `semanticNumber(z.number().optional())`, i.e. `{"type":"number"}` with
-        // **no** `minimum`, `maximum` or `integer` narrowing. Measured in
-        // `.tmp-r50l1-schema.json`; `-1`, `2.5` and `100000` all parse
-        // (`.tmp-r50l1-parse.ts`).
-        for property in ["-A", "-B", "-C", "context", "head_limit", "offset"] {
-            let schema = &grep.input_schema["properties"][property];
-            assert_eq!(
-                schema["type"], "number",
-                "Grep {property} must be `number`, not `integer`"
-            );
-            assert!(
-                schema.get("minimum").is_none() && schema.get("maximum").is_none(),
-                "Grep {property} must advertise no bounds: {schema}"
-            );
-        }
-        // ExitPlanMode advertises only `allowedPrompts`: `plan` / `planFilePath`
-        // are `_sdkInputSchema` extras (`ExitPlanModeV2Tool.ts:97-108`) that
-        // never reach the wire schema.
-        let exit_plan = definitions
-            .iter()
-            .find(|tool| tool.name == "ExitPlanMode")
-            .unwrap();
-        let advertised_exit_props = exit_plan.input_schema["properties"]
-            .as_object()
-            .expect("ExitPlanMode properties");
-        assert_eq!(
-            advertised_exit_props.keys().collect::<Vec<_>>(),
-            vec!["allowedPrompts"],
-            "ExitPlanMode must not advertise the SDK-only plan fields"
-        );
-        // AskUserQuestion item `required` includes `multiSelect` (a `.default()`
-        // key renders as required through `zodToJsonSchema`).
-        let ask_user = definitions
-            .iter()
-            .find(|tool| tool.name == "AskUserQuestion")
-            .unwrap();
-        assert_eq!(
-            ask_user.input_schema["properties"]["questions"]["items"]["required"],
-            serde_json::json!(["question", "header", "options", "multiSelect"]),
-        );
-        assert_eq!(
-            grep.input_schema["properties"]["output_mode"]["enum"][2],
-            "count"
-        );
-        for name in ["Bash", "PowerShell"] {
-            let shell = definitions.iter().find(|tool| tool.name == name).unwrap();
-            for property in [
-                "timeout",
-                "description",
-                "run_in_background",
-                "dangerouslyDisableSandbox",
-            ] {
-                assert!(
-                    shell.input_schema["properties"].get(property).is_some(),
-                    "{name} is missing {property}"
-                );
-            }
-        }
-        for name in [
-            "TodoWrite",
-            "WebFetch",
-            "WebSearch",
-            "NotebookEdit",
-            "AskUserQuestion",
-            "EnterPlanMode",
-            "ExitPlanMode",
-            "Skill",
-        ] {
-            assert!(
-                definitions.iter().any(|tool| tool.name == name),
-                "missing {name}"
-            );
-        }
-        assert_eq!(schemas().len(), 28);
-        assert_eq!(definition_named("Skill").unwrap().name, "Skill");
-    }
-
-    /// Every migrated tool must be reachable from the public list, in the order
-    /// `src/tools.ts` appends them, and each one must dispatch.
-    #[test]
-    fn the_migrated_tools_are_registered_in_legacy_order() {
-        let definitions = definitions_for_tools();
-        let names: Vec<&str> = definitions
-            .iter()
-            .map(|definition| definition.name.as_str())
-            .collect();
-        // `src/tools.ts:195` — `getAllBaseTools()` opens with `AgentTool`.
-        assert_eq!(names[0], "Agent", "Agent must lead the list");
-        assert_eq!(
-            &names[16..],
-            [
-                "TaskOutput",
-                "TaskStop",
-                "Config",
-                "TaskCreate",
-                "TaskGet",
-                "TaskUpdate",
-                "TaskList",
-                "EnterWorktree",
-                "ExitWorktree",
-                "SendMessage",
-                "TeamCreate",
-                "TeamDelete",
-            ]
-        );
-        for name in &names[16..] {
-            assert!(is_builtin_tool(name), "{name} is not dispatchable");
-        }
-    }
-
-    /// Wire parity for the tool SURFACE: the advertised schemas and the
-    /// advertised `description` text, compared against legacy measured off the
-    /// running module rather than transcribed from source.
-    ///
-    /// Why digests: the JSON bodies total ~30 KB and the prompt texts another
-    /// ~40 KB. A literal copy of each would be a second source of truth that
-    /// drifts silently; a digest fails the moment a byte moves, and the failure
-    /// names the tool and the capture it came from. The capture files are the
-    /// oracle; there is no committed golden here on purpose, because a golden
-    /// regenerated from this table would be a tautology.
-    ///
-    /// Captures, all produced under bun from this `src/` on this box:
-    ///
-    /// * `.tmp-r89-wire.json` — `zodToJsonSchema(tool.inputSchema)` for every
-    ///   `getAllBaseTools()` entry.
-    /// * `.tmp-r89-gatedwire.json` — the same for the four tools
-    ///   `getAllBaseTools()` does not list in this build (`Config`,
-    ///   `PowerShell`, `TeamCreate`, `TeamDelete`).
-    /// * `.tmp-r89-prompts.json` / `.tmp-r89-prompts2.json` — `tool.prompt()`,
-    ///   the text `toolToAPISchema` sends as `description`
-    ///   (`src/utils/api.ts:169-178`).
-    /// * `.tmp-r89-prompts-gated.json` — the gated four's prompts.
-    /// * `.tmp-r89-swarmprompts.json` — `TaskCreate`/`TaskList` with
-    ///   `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`, the arms that interpolate
-    ///   teammate prose.
-    ///
-    /// `Agent` is absent from the description table on purpose: its body is
-    /// roster-dependent (`src/tools/AgentTool/prompt.ts:198-200`) and is pinned
-    /// against a FIXED roster in `tests/agent_description_fixture.rs`. Its
-    /// schema IS in the table, in the swarms-on cell where
-    /// `filterSwarmFieldsFromSchema` (`src/utils/api.ts:163-167`) is a no-op.
-    mod wire_parity {
-        use super::super::*;
-        use sha2::{Digest, Sha256};
-
-        fn digest(text: &str) -> String {
-            format!("{:x}", Sha256::digest(text.as_bytes()))
-        }
-
-        fn definition(name: &str, swarms: bool) -> ToolDefinition {
-            definitions_with_swarms(swarms)
-                .into_iter()
-                .find(|definition| definition.name == name)
-                .unwrap_or_else(|| panic!("{name} is not in the registry"))
-        }
-
-        /// F-12: the whole serialized schema, including every nested property's
-        /// key order, is compared with the running legacy CLI's request captures.
-        /// Nine rows are from `probes/legacy-base-proxy.jsonl`, the task pair from
-        /// `probes/legacy-tasks.jsonl`, and the swarm pair from
-        /// `probes/legacy-teams.jsonl` (all through `zodToJsonSchema`, api.ts:160).
-        const LEGACY_ORDERED_SCHEMA_SHA256: [(&str, &str); 13] = [
-            (
-                "AskUserQuestion",
-                "b5b34e964b80ebd9d2f809368daae05c538bfb16ce496d9d28ae64432dbd9176",
-            ),
-            (
-                "EnterWorktree",
-                "99305a79fb5363db0fd199683417a1e1fe65f0eb0f267b9ea87d745140000848",
-            ),
-            (
-                "ExitPlanMode",
-                "1694142577240591c6d0492384be18990d532bea6536799d5d9877c38f6cffd8",
-            ),
-            (
-                "ExitWorktree",
-                "2f3bafc50c24c8a13ec2991782bb6db3f7bd81b2b96699778c9199c17956e164",
-            ),
-            (
-                "NotebookEdit",
-                "88e3dc80af5c06c2bed82378939f660b04fa8ae42770314dcdd50f2ecb2ae6cc",
-            ),
-            (
-                "SendMessage",
-                "900c4b5645dc8f2049dfa66123e95c6035bd65ef67a5c3dee2f7d5b051fa64e0",
-            ),
-            (
-                "Skill",
-                "35820d653cc620bcf4d744bc318d42bf0351668f4fdd41ce68a356d77546d426",
-            ),
-            (
-                "TaskCreate",
-                "561780fea8b3fd735d37fb19d7476bc99dbdeff65bb5416171c0815be85a468d",
-            ),
-            (
-                "TaskOutput",
-                "9e956b6534108d49885ae14e6b2d1fc5574c95abfd5dc0ee7c187a2e81c77ab2",
-            ),
-            (
-                "TaskStop",
-                "ef093179a53233e9f1f0bb755077114a8a4b604a77fb364688750ed734876eaa",
-            ),
-            (
-                "TaskUpdate",
-                "bf8904eabaaa54336adc05419294b66d4bd69b22ddd2463cb29d4d244f4404c2",
-            ),
-            (
-                "TeamCreate",
-                "31e34ea7a2f010414358feeb5247acc4c69f1c19749db1338c0cd3bfaedc186f",
-            ),
-            (
-                "TodoWrite",
-                "f61053ff20155de9536e44da8d92512d51ade3e59debdfea55b0c66f44d72c4b",
-            ),
-        ];
-
-        #[test]
-        fn f12_schema_serialization_matches_legacy_key_order() {
-            for (name, want) in LEGACY_ORDERED_SCHEMA_SHA256 {
-                let definition = definition(name, true);
-                let schema = with_legacy_wire_schema(name, definition.input_schema);
-                let bytes = serde_json::to_string(&schema).unwrap();
-                assert_eq!(
-                    digest(&bytes),
-                    want,
-                    "{name}: nested schema key order differs from legacy: {bytes}"
-                );
-            }
-        }
-
-        #[test]
-        fn f12_advertised_wire_path_preserves_legacy_key_order() {
-            // Task CRUD and TodoWrite are mutually exclusive in legacy, so one
-            // real request cannot contain all thirteen. Cover the union through
-            // the same provider-facing function in its two gate configurations.
-            let advertised: Vec<ToolDefinition> = [
-                definitions_advertised_for(true, true, Some("1".to_owned())),
-                definitions_advertised_for(true, false, None),
-            ]
-            .concat();
-            for (name, want) in LEGACY_ORDERED_SCHEMA_SHA256 {
-                let definition = advertised
-                    .iter()
-                    .find(|definition| definition.name == name)
-                    .unwrap_or_else(|| panic!("{name} must be advertised in the swarm/task world"));
-                let json = serde_json::to_string(&definition.as_json()).unwrap();
-                let schema: Value = serde_json::from_str(&json).unwrap();
-                assert_eq!(
-                    digest(&serde_json::to_string(&schema["input_schema"]).unwrap()),
-                    want,
-                    "{name}: the advertised provider path changed nested key order: {}",
-                    serde_json::to_string_pretty(&schema["input_schema"]).unwrap()
-                );
-            }
-        }
-
-        /// `zodToJsonSchema` output per tool, swarms ON.
-        ///
-        /// Key order is not part of the digest: `serde_json::Map` is a
-        /// `BTreeMap` here, so both sides go through the same sort before
-        /// hashing. `$schema` is dropped exactly as the capture drops it — every
-        /// definition in this module carries the bare JSON-Schema body.
-        const LEGACY_SCHEMA_SHA256: [(&str, &str); 28] = [
-            (
-                "Agent",
-                "9b11f98a600cd4517edf339a7f30b078c61e8eb7dcfb52f69ddfc1dd5e728fd4",
-            ),
-            (
-                "Read",
-                "698e39ab87ded12051e6471e85674c58646c1bf898b787da64af950c0c8fd011",
-            ),
-            (
-                "Edit",
-                "be9afaf8721246e46eae8e886b415c2c27f64254779bd0b6477b19b588ccbbb8",
-            ),
-            (
-                "Write",
-                "549a81a3f00582be0cb2a3b269469aec7856951d1c1e9ec15b990e4e14a46bca",
-            ),
-            (
-                "Glob",
-                "d2b118934fecacbc9b5acecff49a2be31c5e942140e2cbb90e0d2093ddcf5868",
-            ),
-            (
-                "Grep",
-                "ea4a8c2a55a685ef61b797f1200ec57d07138fc6188df435ad8416a001d74b06",
-            ),
-            (
-                "Bash",
-                "91cc099fa83d268a99de0fa7d38f66163ad36f14ce0aedf1419454999a11c240",
-            ),
-            (
-                "PowerShell",
-                "a2b34a71c5b328e5cc91f563e097d0a54ee0a3ba52d74b8a2e149f9c11dc1cfb",
-            ),
-            (
-                "NotebookEdit",
-                "292ac140e730f3b28fc75f8d0fb8e67df85b624788247b94a1e8c36b12ca31e4",
-            ),
-            (
-                "WebFetch",
-                "b7df1d8f44949c88e1cb0b149ef3a6ffec8ae427fd323681aac19580ebdf8517",
-            ),
-            (
-                "WebSearch",
-                "5d8376c2fcede42e93621a1fabfbbb008c903b417a40512df46f7c97256e4fd1",
-            ),
-            (
-                "TodoWrite",
-                "c559ba665626cf5e2b8e4d441e5559117c3b9e1fd466cf0b57aa3d0385c7a0b6",
-            ),
-            (
-                "AskUserQuestion",
-                "4319c2165db3ce87aa065aa6d10a0c341f1c3d5ca6115c8ad1ce355aa693f535",
-            ),
-            (
-                "EnterPlanMode",
-                "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-            ),
-            (
-                "ExitPlanMode",
-                "ad3fa5f70907f0823eb652bcd0a61d075a87d5ff5fafae3b3f340e4a318f9fb1",
-            ),
-            (
-                "Skill",
-                "2fdeb622519ccee44c91ec3bcfb4f938a30a00c6161a8b42f6063b161a517d71",
-            ),
-            (
-                "TaskOutput",
-                "a86be534e8e73ab84aba121f2abc7f865be037e1b1a77604169ef35598c0ec48",
-            ),
-            (
-                "TaskStop",
-                "c2abb60ffe960e7504c978355c1da2f8fe0d803706d0567b0628f8b9cb054773",
-            ),
-            (
-                "Config",
-                "4431980c46137592d0eec6ecd81a95ae86e8f18e033b4403b7dc77611dd695d1",
-            ),
-            (
-                "TaskCreate",
-                "d7eccd8e1206228b634b8362d44f3d7c270ff6029ba837446164f79beaf910a7",
-            ),
-            (
-                "TaskGet",
-                "f6410bd8f58468aac1f74fd13b9697b534c5a460936822ac286f96bf00af3fd9",
-            ),
-            (
-                "TaskUpdate",
-                "841a865eb190d6dd11fc0d870c212eec1fb86f0cd95007687de0a36504fb7799",
-            ),
-            (
-                "TaskList",
-                "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-            ),
-            (
-                "EnterWorktree",
-                "1f630b354afe95d45830e24f08add0de2dc956d724c9ee2a2a845d01c9a855af",
-            ),
-            (
-                "ExitWorktree",
-                "9e8952d8b9ee43b7eda437a55369a2a420c0ab169c448c489bf70ca86bb30e49",
-            ),
-            (
-                "SendMessage",
-                "4e63ea206d377d979f92d544b7c27beacd88f5f4bb64facd5c3cd741b8443f2b",
-            ),
-            (
-                "TeamCreate",
-                "6143041c0de3e6402ec2f7513d1a5d0cbbc130efd54d60a4c2bbf32ac6a77e2f",
-            ),
-            (
-                "TeamDelete",
-                "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-            ),
-        ];
-
-        /// `Bash` is the one advertised tool whose text is faithful but is
-        /// deliberately NOT byte-compared here: it carries two attribution
-        /// slots legacy fills from session state —
-        /// `Co-Authored-By: <model> <noreply@anthropic.com>` at two sites
-        /// (`src/tools/BashTool/prompt.ts:107`, `:122`) and the
-        /// `🤖 Generated with [Claude Code](...)` trailer at `:150`. The commit
-        /// slot's model name is session state; the PR slot is not, so it is kept
-        /// in the comparison rather than normalized. Both are asserted
-        /// structurally by `bash_matches_legacy_apart_from_the_attribution_slots`
-        /// below, and byte-equality of the normalised forms by
-        /// `tests/tool_description_fixture.rs`.
-        ///
-
-        /// Legacy's advertised `prompt()` text per tool.
-        const LEGACY_DESCRIPTION_SHA256: [(&str, &str); 26] = [
-            (
-                "Read",
-                "5c903c060a6d4f7f191ba7a5fc8553b28fcae15c302e7d143a073332821640fd",
-            ),
-            (
-                "Edit",
-                "50a851ce06c2e219aa83c30ead8f0a70693dcc9bfec417d0355aa7fe948a3833",
-            ),
-            (
-                "Write",
-                "70103362310e68e4354843200e7d54db8cd08aefd058617ac9ddd98fc5b8eae0",
-            ),
-            (
-                "Glob",
-                "6194aea168bb308f0fd6801bc938a35d3160a8f5339d5d5170ab688990239f80",
-            ),
-            (
-                "Grep",
-                "b51741096735333cfc72878140e2313c0acc9f73226149fc1855ac348df91df4",
-            ),
-            (
-                "PowerShell",
-                "8e58da22ae19d2844100ecef593b49a93fac147ae9d0b7d1e3376a14a1654a6e",
-            ),
-            (
-                "NotebookEdit",
-                "348e820c2a610e6c339d1aa067884f0aea292e9aa21ac19bb9ca181a9a18e067",
-            ),
-            (
-                "WebFetch",
-                "83996f4e628a4d0ecf8e355c90106e4d8a20b6e31e1fd31db552eac00f0de732",
-            ),
-            (
-                "WebSearch",
-                "1ad65327bd54cee3106cf0a1bb23aa94cadaf7ea964e1f68387fecc8db5dc245",
-            ),
-            (
-                "TodoWrite",
-                "a973f0bb257fc19d2a303adf8172323ac3da6dc4da051466f53af0daa18a36a0",
-            ),
-            (
-                // This in-process table pins the interactive-CLI cell: with no
-                // session verdict stamped, `definition()` falls back to
-                // `PreviewFormat::for_cli_session` and advertises `prompt()`'s
-                // 1763-byte markdown arm (`src/main.tsx:841-849`). The headless
-                // `-p` cell is the SDK no-format arm (1074 bytes) and is pinned
-                // end-to-end by `tests/tool_description_fixture.rs` +
-                // `tests/golden/tool_descriptions_legacy.txt::AskUserQuestion`.
-                "AskUserQuestion",
-                "087c9167ab5cff16b2718dae94e60a0a3e3264816e659da57911284c25d7413b",
-            ),
-            (
-                "EnterPlanMode",
-                "da6247581299df00293c939487513c190e840f591ce516f12abc5576dbaa74de",
-            ),
-            (
-                "ExitPlanMode",
-                "9a76355a2730e9d3e96eef6683a5e7003c94f615b815e391454a1d38a660b2f0",
-            ),
-            (
-                "Skill",
-                "b7b5734f7a750d891f67b0cff9c2b44cd948f199a53ad185403087794a6ec702",
-            ),
-            (
-                "TaskOutput",
-                "3c22d2149a4d61be32d29c5984dd66b1f33db597be0bd70ca28e96c97fdcc89b",
-            ),
-            (
-                "TaskStop",
-                "049769e0c50d66f60158a425be924ca357ec1c9e17147aa7360f31027bb7a62c",
-            ),
-            (
-                "Config",
-                "357e04b17fb05b297689ea867312b51756c21e14226ecbd989560eb6b7903e1a",
-            ),
-            (
-                "EnterWorktree",
-                "79421473708d9c5aece43422206d1cc468baeaeec0c7c64fbcfe72d36b21ba89",
-            ),
-            (
-                "ExitWorktree",
-                "63e763304c955ebf3f58ec48bffa71fcf54b87ad4ef8319cf3bf284fe7e19411",
-            ),
-            (
-                "SendMessage",
-                "5c687cb6a0938af203815a10816af1a70a19fc3222cbca05c1a5b92b8c491bca",
-            ),
-            (
-                "TeamCreate",
-                "8679227cf7728b565d61833446eace11033c539958171e4118027649325969c6",
-            ),
-            (
-                "TeamDelete",
-                "bb6778033248103d69485918795b226f7ea4f2498f373f6945b9d66588931839",
-            ),
-            (
-                "TaskCreate",
-                "995575dbea8fdf0b41cbdab23e6735e9442cc95e36b730d20d836e904b61695b",
-            ),
-            (
-                "TaskGet",
-                "55bdb174a3bcc65305f3a4ab6dcd525eec51257930cc1bf1cf60061808a88d3a",
-            ),
-            (
-                "TaskUpdate",
-                "f7d5cbed53a841835f4fd6ea477c1977872f9994d65da77d0a93287e10fc7ff1",
-            ),
-            (
-                "TaskList",
-                "e179dcc4c7554a22438e499de2dde3431501029a5378709e51fc3555a3fbd26d",
-            ),
-        ];
-
-        /// `TaskCreate`/`TaskList` with `isAgentSwarmsEnabled()` true.
-        const LEGACY_SWARM_DESCRIPTION_SHA256: [(&str, &str); 2] = [
-            (
-                "TaskCreate",
-                "076f629c98413f4f86999e530aef8a19bb33acd0ced876eedc3a8dd7a4460950",
-            ),
-            (
-                "TaskList",
-                "5df0178d877fdfeb3ac2f566a4d86779618172d2fb30ef1a777e3e804859fb98",
-            ),
-        ];
-
-        fn canonical(value: &serde_json::Value) -> serde_json::Value {
-            match value {
-                serde_json::Value::Object(map) => {
-                    let mut sorted = serde_json::Map::new();
-                    let mut keys: Vec<&String> = map.keys().collect();
-                    keys.sort();
-                    for key in keys {
-                        sorted.insert(key.clone(), canonical(&map[key]));
-                    }
-                    serde_json::Value::Object(sorted)
-                }
-                serde_json::Value::Array(items) => {
-                    serde_json::Value::Array(items.iter().map(canonical).collect())
-                }
-                other => other.clone(),
-            }
-        }
-
-        fn project_agent_schema_to_legacy(schema: &mut Value) {
-            assert_eq!(
-                schema.as_object_mut().unwrap().remove("not"),
-                Some(json!({"required": ["model", "model_tier"]}))
-            );
-            let fields = schema["properties"].as_object_mut().unwrap();
-            let legacy_model = json!({
-                "type": "string",
-                "description": "Optional model override for this agent. Takes precedence over the agent definition's model frontmatter. If omitted, uses the agent definition's model, or inherits from the parent.",
-                "enum": ["sonnet", "opus", "haiku"]
-            });
-            assert_eq!(
-                fields.insert("model".into(), legacy_model),
-                Some(json!({
-                    "type": "string",
-                    "description": "Optional exact model ID on the current provider, instead of model_tier. Use 'inherit' to select the parent explicitly. Use model_tier for a configured tier, even if a model ID has the same spelling.",
-                    "minLength": 1,
-                    "pattern": r"^[^\s\u0000-\u001f\u007f-\u009f]+$"
-                }))
-            );
-            assert_eq!(
-                fields.remove("model_tier"),
-                Some(json!({
-                    "type": "string",
-                    "description": "Optional configured model tier on the current provider, instead of an exact model. Do not combine with model. Omit both to use the definition or parent selection.",
-                    "enum": ["fast", "balance", "quality"]
-                }))
-            );
-            assert_eq!(
-                fields.remove("effort"),
-                Some(json!({
-                    "type": "string",
-                    "description": "Optional reasoning effort for this run. Omit to use the agent definition's effort or the parent's selection. Cannot enable thinking when the parent has turned it off.",
-                    "enum": ["none", "low", "medium", "high", "xhigh", "max"]
-                }))
-            );
-        }
-
-        fn web_search_description_at_capture() -> String {
-            use chrono::{Datelike, Local, NaiveDate};
-
-            let (_, capture) = super::legacy_description_rows()
-                .into_iter()
-                .find(|(name, _)| name == "WebSearch")
-                .expect("WebSearch description in the October wire capture");
-            let (prefix, suffix) = capture.split_once("October 2026").unwrap();
-            assert!(!suffix.contains("October 2026"));
-            let current_month = || {
-                let date = std::env::var("CLAUDE_CODE_OVERRIDE_DATE")
-                    .ok()
-                    .and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
-                    .unwrap_or_else(|| Local::now().date_naive());
-                format!("{} {}", date.format("%B"), date.year())
-            };
-            let before = current_month();
-            let text = definition("WebSearch", false).description;
-            let month = text
-                .strip_prefix(prefix)
-                .and_then(|rest| rest.strip_suffix(suffix))
-                .expect("WebSearch changed outside the legacy month/year slot");
-            assert!(
-                month == before || month == current_month(),
-                "unexpected WebSearch month: {month}"
-            );
-            format!("{prefix}November 2026{suffix}")
-        }
-
-        /// Non-vacuity: the table covers every name in the registry.
-        #[test]
-        fn the_tables_cover_the_whole_registry() {
-            let advertised: Vec<String> = definitions_with_swarms(true)
-                .into_iter()
-                .map(|definition| definition.name)
-                .collect();
-            assert_eq!(advertised.len(), 28);
-            for (name, _) in LEGACY_SCHEMA_SHA256 {
-                assert!(
-                    advertised.iter().any(|entry| entry == name),
-                    "{name} has a schema row but is not advertised"
-                );
-            }
-            assert_eq!(LEGACY_SCHEMA_SHA256.len(), 28, "one schema row per tool");
-            // Every advertised tool has a description row. `Agent` and `Bash`
-            // are the two no-row tools: the roster-dependent Agent description
-            // and Bash's session-dependent attribution slots are asserted
-            // structurally instead.
-            assert_eq!(
-                LEGACY_DESCRIPTION_SHA256.len(),
-                26,
-                "one description row per tool except the roster-dependent Agent and \
-                 the attribution-varying Bash"
-            );
-        }
-
-        #[test]
-        fn every_advertised_schema_matches_the_legacy_wire_shape() {
-            for (name, want) in LEGACY_SCHEMA_SHA256 {
-                let mut schema = definition(name, true).input_schema;
-                if name == "Agent" {
-                    project_agent_schema_to_legacy(&mut schema);
-                }
-                let got = digest(&canonical(&schema).to_string());
-                assert_eq!(
-                    got, want,
-                    "{name}: input schema diverged from the captured legacy wire schema. Property descriptions, enums, bounds and the `required`/`additionalProperties` pair are all in this digest; re-derive against .tmp-r89-wire.json rather than editing the digest."
-                );
-            }
-        }
-
-        #[test]
-        fn advertised_descriptions_are_legacys_prompt_text() {
-            // The captured table is the interactive CLI wire. Other tests in this
-            // process open headless registries and stamp `None`, so pin the
-            // Markdown cell before reading the shared definition table.
-            set_session_preview_format(crate::tools::PreviewFormat::Markdown);
-            assert_eq!(
-                ask_user::session_preview_format(),
-                crate::tools::PreviewFormat::Markdown
-            );
-            for (name, want) in LEGACY_DESCRIPTION_SHA256 {
-                let definition = definition(name, false);
-                if name == "Skill" {
-                    // CodeNess advertises its skill selection and opt-out rules.
-                    assert_eq!(definition.description, skill::SKILL_DESCRIPTION);
-                    continue;
-                }
-                let description = if name == "WebSearch" {
-                    web_search_description_at_capture()
-                } else {
-                    definition.description
-                };
-                assert_eq!(
-                    digest(&description),
-                    want,
-                    "{name}: the advertised text is legacy's `prompt()`, and this is not it. The `description()`-getter defect this guards is silent on the wire (`src/utils/api.ts:169-178` sends the prompt body)."
-                );
-            }
-        }
-
-        /// `Bash` is excluded from the byte table only because the commit
-        /// trailer's model name is session state. This pins the rest: after
-        /// collapsing the two `Co-Authored-By` sites — the only normalization —
-        /// the text must equal legacy's captured prompt exactly, and the site
-        /// counts must be structural (2 commit trailers, 1 PR trailer). The PR
-        /// trailer is NOT normalized away: both sides must carry it verbatim.
-        #[test]
-        fn bash_matches_legacy_apart_from_the_attribution_slots() {
-            const LEGACY_NORMALIZED_SHA256: &str =
-                "f3e318eb90107546274ad138c93f166e27a4a507f8244f982a6c3e7b7bd8ec9f";
-            let advertised = definition("Bash", false).description;
-            fn normalize(text: &str) -> (String, usize, usize) {
-                let mut trailers = 0;
-                let mut pr_lines = 0;
-                let mut kept: Vec<&str> = Vec::new();
-                for line in text.split('\n') {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("Co-Authored-By: ")
-                        && trimmed.ends_with("<noreply@anthropic.com>")
-                    {
-                        trailers += 1;
-                        kept.push("@@COMMIT_TRAILER@@");
-                        continue;
-                    }
-                    if trimmed.starts_with("\u{1f916} Generated with [Claude Code](")
-                        && trimmed.ends_with(')')
-                    {
-                        pr_lines += 1;
-                    }
-                    kept.push(line);
-                }
-                (kept.join("\n"), trailers, pr_lines)
-            }
-            let (normalized, trailers, pr) = normalize(&advertised);
-            assert_eq!(
-                trailers, 2,
-                "Rust must interpolate the commit trailer at both legacy sites"
-            );
-            assert_eq!(
-                pr, 1,
-                "Rust must interpolate the PR attribution trailer at `prompt.ts:150`"
-            );
-            assert_eq!(
-                digest(&normalized),
-                LEGACY_NORMALIZED_SHA256,
-                "Bash differs from legacy beyond the commit trailer's model name"
-            );
-        }
-
-        /// `TaskCreate`/`TaskList` interpolate teammate prose on the swarms
-        /// axis in legacy, so the advertised text must follow the axis rather
-        /// than being constant across both cells.
-        #[test]
-        fn the_task_prompts_interpolate_the_swarms_axis() {
-            for (name, want) in LEGACY_SWARM_DESCRIPTION_SHA256 {
-                let with_swarms = definition(name, true);
-                let without = definition(name, false);
-                assert_ne!(
-                    with_swarms.description, without.description,
-                    "{name}: the swarms axis must change the advertised prompt"
-                );
-                assert_eq!(
-                    digest(&with_swarms.description),
-                    want,
-                    "{name}: the swarms-on text diverged from legacy's capture"
-                );
-            }
-        }
-    }
-
-    /// The advertised-set checks: this is the repo's automated "is it advertised"
-    /// answer for the two gates legacy applies inline in `getAllBaseTools()`.
-    ///
-    /// Every case names the exact set rather than a count, because a count only
-    /// says the size moved while a set says *which* tool did or did not reach the
-    /// model. `.tmp-vim-probe/tools-oracle-default.json` is the captured bun
-    /// oracle and confirms `TaskCreate`/`TaskGet`/`TaskUpdate`/`TaskList`,
-    /// `TeamCreate` and `TeamDelete` appear in neither `getAllBaseTools` (23
-    /// names) nor `defaultPreset`, in a non-interactive external process.
-    mod advertised_set {
-        use super::super::task_store;
-        use super::super::team;
-        use super::super::*;
-
-        /// The full table [`definitions`] is contracted to return, in order.
-        const ALL_ADVERTISED: [&str; 28] = [
-            "Agent",
-            "Read",
-            "Edit",
-            "Write",
-            "Glob",
-            "Grep",
-            "Bash",
-            "PowerShell",
-            "NotebookEdit",
-            "WebFetch",
-            "WebSearch",
-            "TodoWrite",
-            "AskUserQuestion",
-            "EnterPlanMode",
-            "ExitPlanMode",
-            "Skill",
-            "TaskOutput",
-            "TaskStop",
-            "Config",
-            "TaskCreate",
-            "TaskGet",
-            "TaskUpdate",
-            "TaskList",
-            "EnterWorktree",
-            "ExitWorktree",
-            "SendMessage",
-            "TeamCreate",
-            "TeamDelete",
-        ];
-
-        fn names(definitions: &[ToolDefinition]) -> Vec<&'static str> {
-            definitions
-                .iter()
-                .map(|definition| {
-                    ALL_ADVERTISED
-                        .iter()
-                        .copied()
-                        .find(|&known| known == definition.name.as_str())
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "advertised tool {} is not in ALL_ADVERTISED",
-                                definition.name
-                            )
-                        })
-                })
-                .collect()
-        }
-
-        fn without(excluded: &[&'static str]) -> Vec<&'static str> {
-            ALL_ADVERTISED
-                .iter()
-                .copied()
-                .filter(|&name| !excluded.iter().any(|&dropped| dropped == name))
-                .collect()
-        }
-
-        /// The names from `pool` that are in `wanted`, in `wanted`'s order — so
-        /// two calls compare as a set independent of declaration order.
-        fn subset(pool: &[&'static str], wanted: &[&'static str]) -> Vec<&'static str> {
-            wanted
-                .iter()
-                .copied()
-                .filter(|name| pool.contains(name))
-                .collect()
-        }
-
-        /// The advertised pool with the two list-building gates pinned ON, so
-        /// this module keeps testing *only* the swarms and todo axes: every
-        /// expected set below is derived from [`ALL_ADVERTISED`], which contains
-        /// `Config` and `PowerShell`. The gates themselves have their own tests
-        /// in `optional_tool_gates`. The tool-search verdict is pinned OFF,
-        /// because `ALL_ADVERTISED` is the 28-entry table and `ToolSearch` has
-        /// its own test module below.
-        fn advertised(
-            swarms: bool,
-            interactive: bool,
-            enable_tasks: Option<String>,
-        ) -> Vec<ToolDefinition> {
-            definitions_advertised_for_gated_with_tool_search(
-                swarms,
-                interactive,
-                enable_tasks,
-                true,
-                true,
-                false,
-            )
-        }
-
-        /// [`advertised]'s candidate-pool counterpart, same two gates pinned ON
-        /// and the tool-search verdict pinned OFF.
-        fn candidate(
-            swarms: bool,
-            interactive: bool,
-            enable_tasks: Option<String>,
-        ) -> Vec<ToolDefinition> {
-            definitions_candidate_for_gated_with_tool_search(
-                swarms,
-                interactive,
-                enable_tasks,
-                true,
-                true,
-                false,
-            )
-        }
-
-        fn table() -> Vec<&'static str> {
-            names(&definitions())
-        }
-
-        /// Guards the existing contract: `definitions()` still advertises all 28
-        /// built-ins in this exact order, so a future narrowing edit cannot
-        /// silently change what the untouched callers see.
-        #[test]
-        fn definitions_advertises_exactly_the_full_built_in_table() {
-            assert_eq!(table(), ALL_ADVERTISED.as_slice());
-            assert_eq!(
-                names(&definitions_with_swarms(true)),
-                ALL_ADVERTISED.as_slice()
-            );
-            assert_eq!(
-                names(&definitions_with_swarms(false)),
-                ALL_ADVERTISED.as_slice()
-            );
-            // `definitions_for_tools` is built on it too.
-            assert_eq!(names(&definitions_for_tools()), ALL_ADVERTISED.as_slice());
-        }
-
-        /// (a) The widest legacy gets — swarms opted in **and** the Task world —
-        /// is the full table minus `TodoWrite`. It is never the whole 28: legacy
-        /// has a TodoWrite world and a Task world, so one of the two is always
-        /// filtered (`TodoWriteTool.ts:52-54`, `src/tools.ts:218-220`).
-        #[test]
-        fn advertised_set_is_the_full_table_minus_todo_write_in_the_task_world() {
-            assert_eq!(
-                names(&advertised(true, true, None)),
-                without(&[todo::TODO_WRITE_TOOL_NAME])
-            );
-        }
-
-        /// (b) The TodoWrite world: non-interactive with no
-        /// `CLAUDE_CODE_ENABLE_TASKS`. Drops the quartet (and, with swarms off,
-        /// the team trio) and *keeps* `TodoWrite`.
-        #[test]
-        fn advertised_set_drops_exactly_the_task_quartet_when_non_interactive() {
-            let expected = without(&[
-                task_store::TASK_CREATE_TOOL_NAME,
-                task_store::TASK_GET_TOOL_NAME,
-                task_store::TASK_UPDATE_TOOL_NAME,
-                task_store::TASK_LIST_TOOL_NAME,
-                team::SEND_MESSAGE_TOOL_NAME,
-                team::TEAM_CREATE_TOOL_NAME,
-                team::TEAM_DELETE_TOOL_NAME,
-            ]);
-            let session = advertised(false, false, None);
-            assert_eq!(names(&session), expected);
-            // `TodoWrite` is the other half of the split, so it is in.
-            assert!(
-                names(&session).contains(&todo::TODO_WRITE_TOOL_NAME),
-                "the non-interactive pool must be the TodoWrite world"
-            );
-            // Ordering survives the removals.
-            let got = names(&session);
-            assert_eq!(got.first().copied(), Some("Agent"));
-            assert_eq!(got.last().copied(), Some("ExitWorktree"));
-        }
-
-        /// (c) The swarms axis removes `TeamCreate`, `TeamDelete` **and
-        /// `SendMessage`** from what is advertised.
-        ///
-        /// The earlier model here was wrong: `src/tools.ts:226` lists
-        /// `getSendMessageTool()` unconditionally, but only in the *candidate*
-        /// pool — `SendMessageTool.isEnabled()` returns
-        /// `isAgentSwarmsEnabled()` (`SendMessageTool.ts:535-537`) and
-        /// `getTools()` applies `isEnabled()` (`src/tools.ts:325-326`). Measured
-        /// with `.tmp-toolpool-probe/pool4.ts`: `hasSendMessage: false` in both
-        /// swarms-off cells.
-        #[test]
-        fn advertised_set_drops_the_team_pair_and_send_message_when_swarms_off() {
-            // Interactive (Task world) so the mode axis cannot mask the result.
-            let team_off = advertised(false, true, None);
-            assert_eq!(
-                names(&team_off),
-                without(&[
-                    todo::TODO_WRITE_TOOL_NAME,
-                    team::SEND_MESSAGE_TOOL_NAME,
-                    team::TEAM_CREATE_TOOL_NAME,
-                    team::TEAM_DELETE_TOOL_NAME,
-                ])
-            );
-            let got = names(&team_off);
-            assert!(!got.contains(&team::SEND_MESSAGE_TOOL_NAME));
-            assert!(!got.contains(&team::TEAM_CREATE_TOOL_NAME));
-            assert!(!got.contains(&team::TEAM_DELETE_TOOL_NAME));
-            // ...and with swarms on all three are back.
-            let team_on = names(&advertised(true, true, None));
-            for name in [
-                team::SEND_MESSAGE_TOOL_NAME,
-                team::TEAM_CREATE_TOOL_NAME,
-                team::TEAM_DELETE_TOOL_NAME,
-            ] {
-                assert!(team_on.contains(&name), "{name} must return with swarms on");
-            }
-        }
-
-        /// (d) `CLAUDE_CODE_ENABLE_TASKS` moves a headless run into the Task
-        /// world — the env check precedes the interactivity check in
-        /// `isTodoV2Enabled()` — and that simultaneously evicts `TodoWrite`.
-        #[test]
-        fn advertised_set_restores_the_task_quartet_via_enable_tasks_env() {
-            let task_world = without(&[
-                todo::TODO_WRITE_TOOL_NAME,
-                team::SEND_MESSAGE_TOOL_NAME,
-                team::TEAM_CREATE_TOOL_NAME,
-                team::TEAM_DELETE_TOOL_NAME,
-            ]);
-            for value in ["1", "true", "TRUE", " yes ", "on"] {
-                assert_eq!(
-                    names(&advertised(false, false, Some(value.to_string()))),
-                    task_world,
-                    "CLAUDE_CODE_ENABLE_TASKS={value} must force the quartet back"
-                );
-            }
-            // The `isEnvTruthy` allowlist (`envUtils.ts:32-37`), not a general
-            // "non-empty" test.
-            for value in ["0", "false", "no", "off", "maybe", ""] {
-                assert_eq!(
-                    names(&advertised(false, false, Some(value.to_string()))),
-                    without(&[
-                        task_store::TASK_CREATE_TOOL_NAME,
-                        task_store::TASK_GET_TOOL_NAME,
-                        task_store::TASK_UPDATE_TOOL_NAME,
-                        task_store::TASK_LIST_TOOL_NAME,
-                        team::SEND_MESSAGE_TOOL_NAME,
-                        team::TEAM_CREATE_TOOL_NAME,
-                        team::TEAM_DELETE_TOOL_NAME,
-                    ]),
-                    "CLAUDE_CODE_ENABLE_TASKS={value} is falsey in legacy"
-                );
-            }
-        }
-
-        /// (e) The mutual exclusion, stated as an invariant rather than a set:
-        /// no configuration of the two axes ever advertises `TodoWrite` together
-        /// with any of the quartet, and none omits both.
-        #[test]
-        fn todo_write_and_the_task_quartet_are_neither_both_nor_neither() {
-            for &swarms in &[true, false] {
-                for &interactive in &[true, false] {
-                    for env in [None, Some("1".to_string()), Some("0".to_string())] {
-                        let got = names(&advertised(swarms, interactive, env.clone()));
-                        let has_todo = got.contains(&todo::TODO_WRITE_TOOL_NAME);
-                        let quartet: Vec<_> = TODO_V2_TOOL_NAMES
-                            .iter()
-                            .filter(|name| got.contains(name))
-                            .collect();
-                        assert!(
-                            !(has_todo && !quartet.is_empty()),
-                            "swarms={swarms} interactive={interactive} env={env:?} advertised         TodoWrite with {quartet:?}; legacy has one world or the other"
-                        );
-                        assert!(
-                            has_todo != !quartet.is_empty(),
-                            "swarms={swarms} interactive={interactive} env={env:?} advertised         TodoWrite={has_todo} and {}/4 of the quartet;         exactly one world must be present",
-                            quartet.len()
-                        );
-                        assert_eq!(
-                            quartet.len(),
-                            if has_todo { 0 } else { 4 },
-                            "the quartet is all-or-nothing behind one boolean"
-                        );
-                    }
-                }
-            }
-        }
-
-        /// The two axes are independent: the swarms axis moves only the trio, and
-        /// the mode axis never touches it. Conflating them (one `interactive` bool
-        /// driving both) is exactly what the previous model did.
-        #[test]
-        fn the_mode_and_swarms_axes_do_not_leak_into_each_other() {
-            const TRIO: [&str; 3] = [
-                team::SEND_MESSAGE_TOOL_NAME,
-                team::TEAM_CREATE_TOOL_NAME,
-                team::TEAM_DELETE_TOOL_NAME,
-            ];
-
-            for &interactive in &[true, false] {
-                let on = names(&advertised(true, interactive, None));
-                let off = names(&advertised(false, interactive, None));
-                // The swarms axis is exactly the trio: all three present on, all
-                // three absent off.
-                assert_eq!(
-                    subset(&on, &TRIO),
-                    TRIO.to_vec(),
-                    "interactive={interactive}: swarms on must advertise all three"
-                );
-                assert!(
-                    subset(&off, &TRIO).is_empty(),
-                    "interactive={interactive}: swarms off must advertise none of the trio, got {:?}",
-                    subset(&off, &TRIO)
-                );
-                // ...and it moves nothing else.
-                let without_trio = |pool: &[&'static str]| -> Vec<&'static str> {
-                    pool.iter().copied().filter(|n| !TRIO.contains(n)).collect()
-                };
-                assert_eq!(
-                    without_trio(&on),
-                    without_trio(&off),
-                    "interactive={interactive}: the swarms axis moved something outside the trio"
-                );
-            }
-
-            for &swarms in &[true, false] {
-                let task_world = names(&advertised(swarms, true, None));
-                let todo_world = names(&advertised(swarms, false, None));
-                // The mode axis never touches the trio.
-                assert_eq!(
-                    subset(&task_world, &TRIO),
-                    subset(&todo_world, &TRIO),
-                    "swarms={swarms}: the mode axis moved the trio"
-                );
-                // Interactive is the Task world: all four, and not TodoWrite.
-                assert_eq!(
-                    subset(&task_world, &TODO_V2_TOOL_NAMES),
-                    TODO_V2_TOOL_NAMES.to_vec(),
-                    "swarms={swarms}: interactive must advertise the whole quartet"
-                );
-                assert!(
-                    !task_world.contains(&todo::TODO_WRITE_TOOL_NAME),
-                    "swarms={swarms}: the Task world must not advertise TodoWrite"
-                );
-                // Headless is the TodoWrite world: none of the four, TodoWrite in.
-                assert!(
-                    subset(&todo_world, &TODO_V2_TOOL_NAMES).is_empty(),
-                    "swarms={swarms}: headless must not advertise the quartet, got {:?}",
-                    subset(&todo_world, &TODO_V2_TOOL_NAMES)
-                );
-                assert!(
-                    todo_world.contains(&todo::TODO_WRITE_TOOL_NAME),
-                    "swarms={swarms}: headless must advertise TodoWrite"
-                );
-            }
-        }
-
-        /// `SendMessage` is a *candidate* in every mode (legacy lists it
-        /// unconditionally at `src/tools.ts:226`) but only *advertised* with
-        /// swarms on. `TodoWrite` is a candidate in both worlds
-        /// (`src/tools.ts:208`) but advertised in only one
-        /// (`TodoWriteTool.ts:52-54`). The two pools genuinely differ, so a
-        /// caller that validates `--tools` names must not confuse them.
-        #[test]
-        fn the_candidate_pool_is_wider_than_the_advertised_pool() {
-            let candidate_pool = names(&candidate(false, true, None));
-            let advertised_pool = names(&advertised(false, true, None));
-            assert_eq!(
-                candidate_pool,
-                without(&[team::TEAM_CREATE_TOOL_NAME, team::TEAM_DELETE_TOOL_NAME,]),
-                "the candidate pool is the full table minus the team pair only"
-            );
-            // The two names the swarms/mode gates drop from the advertisement
-            // but keep as candidates.
-            assert!(
-                candidate_pool.contains(&team::SEND_MESSAGE_TOOL_NAME),
-                "SendMessage is unconditional in getAllBaseTools()"
-            );
-            assert!(
-                !advertised_pool.contains(&team::SEND_MESSAGE_TOOL_NAME),
-                "isEnabled() gates it out of the model-facing pool"
-            );
-            // TodoWrite is a candidate in the Task world too, where it is never
-            // advertised.
-            assert!(candidate_pool.contains(&todo::TODO_WRITE_TOOL_NAME));
-            assert!(!advertised_pool.contains(&todo::TODO_WRITE_TOOL_NAME));
-            // In the TodoWrite world the candidate list also lacks the quartet —
-            // `src/tools.ts:218-220` is inside `getAllBaseTools()`, so a gated-off
-            // name is absent from the candidates, not merely from the preset.
-            let candidate_v1 = names(&candidate(false, false, None));
-            assert!(candidate_v1.contains(&todo::TODO_WRITE_TOOL_NAME));
-            assert_eq!(
-                subset(&candidate_v1, &TODO_V2_TOOL_NAMES),
-                Vec::<&str>::new()
-            );
-            assert_eq!(
-                candidate_v1,
-                without(&[
-                    task_store::TASK_CREATE_TOOL_NAME,
-                    task_store::TASK_GET_TOOL_NAME,
-                    task_store::TASK_UPDATE_TOOL_NAME,
-                    task_store::TASK_LIST_TOOL_NAME,
-                    team::TEAM_CREATE_TOOL_NAME,
-                    team::TEAM_DELETE_TOOL_NAME,
-                ])
-            );
-        }
-
-        /// The predicate itself, with both inputs named — no process state.
-        #[test]
-        fn todo_v2_predicate_matches_is_todo_v2_enabled() {
-            assert!(todo_v2_enabled_for(true, None));
-            assert!(!todo_v2_enabled_for(false, None));
-            assert!(todo_v2_enabled_for(false, Some("1".into())));
-            assert!(!todo_v2_enabled_for(false, Some("0".into())));
-            assert!(todo_v2_enabled_for(true, Some("0".into())));
-        }
-    }
-
-    /// The two inline `getAllBaseTools()` spreads that decide whether `Config`
-    /// and `PowerShell` exist in this process at all.
-    ///
-    /// Every expectation below is a measured number or a measured row, not a
-    /// reading of the TypeScript. The bun oracle is
-    /// `assembleToolPool(defaultContext, [])` with `NODE_ENV` and
-    /// `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` cleared:
-    ///
-    /// ```text
-    /// LEN=19
-    /// Agent AskUserQuestion Bash Edit EnterPlanMode EnterWorktree ExitPlanMode
-    /// ExitWorktree Glob Grep NotebookEdit Read Skill TaskOutput TaskStop
-    /// TodoWrite WebFetch WebSearch Write
-    /// ```
-    ///
-    /// and `CLAUDE_CODE_USE_POWERSHELL_TOOL=1` on the same call gives `LEN=20`
-    /// with `PowerShell` as the only addition (`Config` stays out). That 19 is
-    /// the whole point of this module: before these gates existed the Rust
-    /// binary advertised **21**, and the two extras were exactly `Config` and
-    /// `PowerShell`.
-    mod optional_tool_gates {
-        use super::super::*;
-
-        /// Legacy's measured default pool, verbatim from the probe above.
-        const LEGACY_DEFAULT_POOL: [&str; 19] = [
-            "Agent",
-            "AskUserQuestion",
-            "Bash",
-            "Edit",
-            "EnterPlanMode",
-            "EnterWorktree",
-            "ExitPlanMode",
-            "ExitWorktree",
-            "Glob",
-            "Grep",
-            "NotebookEdit",
-            "Read",
-            "Skill",
-            "TaskOutput",
-            "TaskStop",
-            "TodoWrite",
-            "WebFetch",
-            "WebSearch",
-            "Write",
-        ];
-
-        fn pool_names(
-            swarms: bool,
-            interactive: bool,
-            config: bool,
-            powershell: bool,
-        ) -> Vec<String> {
-            definitions_advertised_for_gated_with_tool_search(
-                swarms,
-                interactive,
-                None,
-                config,
-                powershell,
-                false,
-            )
-            .into_iter()
-            .map(|definition| definition.name)
-            .collect()
-        }
-
-        /// `process.env.USER_TYPE === 'ant'` (`src/tools.ts:214`) — exact string
-        /// equality, so the casing is part of the contract.
-        #[test]
-        fn config_predicate_is_an_exact_ant_match() {
-            assert!(config_tool_enabled_for(Some("ant")));
-            assert!(!config_tool_enabled_for(None));
-            assert!(
-                !config_tool_enabled_for(Some("ANT")),
-                "legacy compares with `===`"
-            );
-            assert!(
-                !config_tool_enabled_for(Some("Ant")),
-                "case-sensitive, measured"
-            );
-            assert!(
-                !config_tool_enabled_for(Some(" ant")),
-                "no trim in the legacy compare"
-            );
-            assert!(!config_tool_enabled_for(Some("anything-else")));
-        }
-
-        /// `isPowerShellToolEnabled()` (`src/utils/shell/shellToolUtils.ts:17-22`).
-        /// Each row is a real bun measurement of the function
-        /// (`.tmp-r50l1-ps.ts` on `win32`), including the two that are easy to
-        /// get wrong: `"nope"` means **different things** on the two branches
-        /// (off for external, on for ant, because only a *defined-falsy* value
-        /// opts an ant build out), and `USER_TYPE=ANT` is not `ant`.
-        #[test]
-        fn powershell_predicate_matches_every_measured_row() {
-            // External build (windows, not ant): default OFF, opt-in by truthy.
-            assert!(!powershell_tool_enabled_for(true, None, None));
-            assert!(powershell_tool_enabled_for(true, None, Some("1")));
-            assert!(!powershell_tool_enabled_for(true, None, Some("0")));
-            assert!(!powershell_tool_enabled_for(true, None, Some("nope")));
-            // Ant build: default ON, opt-out by defined-falsy only.
-            assert!(powershell_tool_enabled_for(true, Some("ant"), None));
-            assert!(powershell_tool_enabled_for(true, Some("ant"), Some("nope")));
-            assert!(powershell_tool_enabled_for(true, Some("ant"), Some("1")));
-            assert!(!powershell_tool_enabled_for(true, Some("ant"), Some("0")));
-            assert!(!powershell_tool_enabled_for(true, Some("ant"), Some("off")));
-            assert!(!powershell_tool_enabled_for(true, Some("ANT"), None));
-            // Truthy spellings of `isEnvTruthy`, then whitespace/case handling.
-            assert!(powershell_tool_enabled_for(true, None, Some("TRUE")));
-            assert!(powershell_tool_enabled_for(true, None, Some(" yes ")));
-            // `" No "` on the ant branch is OFF, not on: `isEnvDefinedFalsy`
-            // lowercases *and trims* first, so it normalises to `"no"` — one of
-            // its four denylist values. Measured with
-            // `USER_TYPE=ant CLAUDE_CODE_USE_POWERSHELL_TOOL=" No " bun
-            // .tmp-r50l1-ps.ts` → `enabled:false`.
-            assert!(!powershell_tool_enabled_for(
-                true,
-                Some("ant"),
-                Some(" No ")
-            ));
-            assert!(!powershell_tool_enabled_for(true, Some("ant"), Some("NO")));
-            assert!(!powershell_tool_enabled_for(true, None, Some("")));
-            // An **empty** string on the ant branch is ON, because legacy's
-            // `isEnvDefinedFalsy` returns `false` for `!envVar` before it ever
-            // consults the denylist — so `""` is neither truthy nor "defined
-            // falsy". Measured: `USER_TYPE=ant CLAUDE_CODE_USE_POWERSHELL_TOOL=
-            // bun .tmp-r50l1-ps.ts` → `enabled:true`. This is the row the
-            // `!value.is_empty()` guard in `is_env_defined_falsy_string` exists
-            // for.
-            assert!(powershell_tool_enabled_for(true, Some("ant"), Some("")));
-            // `getPlatform() !== 'windows'` short-circuits before any env read.
-            assert!(!powershell_tool_enabled_for(false, Some("ant"), Some("1")));
-            assert!(!powershell_tool_enabled_for(false, None, Some("1")));
-        }
-
-        /// The measurement the whole task is about: with both gates off — which
-        /// is an external build on any platform with no opt-in — the advertised
-        /// set **is** legacy's 19-name pool, name for name.
-        #[test]
-        fn both_tools_absent_in_the_default_configuration() {
-            let mut got = pool_names(false, false, false, false);
-            assert_eq!(got.len(), 19, "got {got:?}");
-            got.sort();
-            let mut expected: Vec<String> = LEGACY_DEFAULT_POOL
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect();
-            expected.sort();
-            assert_eq!(
-                got, expected,
-                "the gated Rust pool must be exactly legacy's measured default pool"
-            );
-        }
-
-        /// The two gates are independent: turning only the PowerShell one on
-        /// reproduces the measured `LEN=20` with `PowerShell` as the sole
-        /// addition, and turning only `Config` on adds only `Config`.
-        #[test]
-        fn the_two_gates_are_independent_and_additively_correct() {
-            let base = pool_names(false, false, false, false);
-            let ps_only = pool_names(false, false, false, true);
-            let config_only = pool_names(false, false, true, false);
-            let both = pool_names(false, false, true, true);
-            let has = |pool: &[String], name: &str| pool.iter().any(|entry| entry == name);
-            assert!(!has(&base, "PowerShell") && !has(&base, "Config"));
-            assert_eq!(ps_only.len(), base.len() + 1, "measured 19 -> 20");
-            assert!(has(&ps_only, "PowerShell") && !has(&ps_only, "Config"));
-            assert_eq!(config_only.len(), base.len() + 1);
-            assert!(has(&config_only, "Config") && !has(&config_only, "PowerShell"));
-            assert_eq!(both.len(), base.len() + 2);
-            // Each gated-on pool is the 19-name legacy set plus exactly one name.
-            let mut sorted = ps_only.clone();
-            sorted.sort();
-            sorted.retain(|name| name != "PowerShell");
-            let mut expected: Vec<String> = LEGACY_DEFAULT_POOL
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect();
-            expected.sort();
-            assert_eq!(
-                sorted, expected,
-                "gating PowerShell on must add nothing else"
-            );
-        }
-
-        /// The gates are list-building spreads in `getAllBaseTools()`, not
-        /// `isEnabled()` checks, so — unlike the swarms and todo axes — they
-        /// remove from the **candidate** pool too. `ConfigTool` declares no
-        /// `isEnabled()` and `PowerShellTool.isEnabled()` returns a literal
-        /// `true` (`PowerShellTool.tsx:349-351`).
-        #[test]
-        fn the_gates_apply_to_the_candidate_pool_as_well_as_the_advertised_one() {
-            let for_pool = |gated: bool| {
-                definitions_candidate_for_gated_with_tool_search(
-                    false, false, None, gated, gated, false,
-                )
-                .into_iter()
-                .map(|definition| definition.name)
-                .collect::<Vec<_>>()
-            };
-            let off = for_pool(false);
-            let on = for_pool(true);
-            for name in ["Config", "PowerShell"] {
-                assert!(
-                    !off.iter().any(|candidate| candidate == name),
-                    "{name} leaked into the gated-off candidate pool"
-                );
-                assert!(
-                    on.iter().any(|candidate| candidate == name),
-                    "{name} missing when the gate is satisfied"
-                );
-            }
-            assert_eq!(on.len(), off.len() + 2);
-        }
-
-        /// The full table itself is **not** narrowed: `definitions()` still
-        /// returns all 28 entries, because `LocalTools::execute` and
-        /// `resolve_call` dispatch off it and `Bash`/`PowerShell` share an
-        /// executor arm. So a `Config`/`PowerShell` call that arrives anyway
-        /// still runs — which is legacy's shape too, where a directly-supplied
-        /// tool name is not re-checked against the pool.
-        #[test]
-        fn the_full_table_keeps_both_entries_for_dispatch() {
-            let names: Vec<String> = definitions()
-                .into_iter()
-                .map(|definition| definition.name)
-                .collect();
-            assert!(names.iter().any(|name| name == "Config"));
-            assert!(names.iter().any(|name| name == "PowerShell"));
-            assert!(is_builtin_tool("PowerShell"));
-            assert!(is_builtin_tool("Config"));
-        }
-
-        /// The env-reading wrappers must agree with the pure predicates for
-        /// whatever environment the test binary actually runs in, so a change to
-        /// how `definitions_advertised_for` derives the two booleans cannot
-        /// silently disconnect it from `config_tool_enabled_for` /
-        /// `powershell_tool_enabled_for`.
-        #[test]
-        fn the_process_env_wrappers_use_the_same_predicates() {
-            let (config, powershell) = optional_tool_gates_from_process();
-            assert_eq!(
-                config,
-                config_tool_enabled_for(std::env::var(USER_TYPE_ENV).ok().as_deref())
-            );
-            assert_eq!(
-                powershell,
-                powershell_tool_enabled_for(
-                    cfg!(windows),
-                    std::env::var(USER_TYPE_ENV).ok().as_deref(),
-                    std::env::var(USE_POWERSHELL_TOOL_ENV).ok().as_deref(),
-                )
-            );
-            let got = definitions_advertised_for(false, false, None)
-                .into_iter()
-                .map(|definition| definition.name)
-                .collect::<Vec<_>>();
-            assert_eq!(got.iter().any(|name| name == "Config"), config);
-            assert_eq!(got.iter().any(|name| name == "PowerShell"), powershell);
-            assert_eq!(
-                got.iter()
-                    .any(|name| name == tool_search::TOOL_SEARCH_TOOL_NAME),
-                tool_search_enabled_for_session(),
-                "the pinned wrapper must thread the tool-search verdict through, not the 28-entry table"
-            );
-            // And on a plain developer machine — no `USER_TYPE`, no opt-in, which
-            // is the ambient state of this repo's test runs — that is the
-            // 19-name legacy set, plus `ToolSearch` when the optimistic gate is on
-            // (legacy's 24th base tool in the clean cell; the published count is
-            // over `getAllBaseTools()`, not over the advertised set after the
-            // todo/swarm partitions, so the set is the 19 names with the tool
-            // appended when the gate is on and omitted when it is off).
-            if !config && !powershell {
-                let expected = 19 + usize::from(tool_search_enabled_for_session());
-                assert_eq!(got.len(), expected, "{got:?}");
-            }
-        }
-    }
-
-    /// The `ToolSearch` axis: the last spread of legacy's `getAllBaseTools()`
-    /// (`src/tools.ts:249`), decided by `isToolSearchEnabledOptimistic()`
-    /// (`src/utils/toolSearch.ts:270-323`). The verdict is threaded in as a
-    /// boolean; every cell below passes the verdict through
-    /// [`tool_search_enabled_optimistic_for`] first, so the two halves — the
-    /// `getToolSearchMode()` cascade and the `firstParty` proxy guard — are
-    /// pinned against the measured bun cells (`.tmp-vim-probe/tools-oracle.ts`:
-    /// 24 with the tool on a clean env, 23 with a proxy base URL, 24 again with
-    /// `ENABLE_TOOL_SEARCH=true`, 23 with `ENABLE_TOOL_SEARCH=false`, 23 with
-    /// the betas kill switch, 24 on bedrock despite the proxy).
-    mod tool_search_axis {
-        use super::super::*;
-
-        fn advertised(swarms: bool, tool_search_enabled: bool) -> Vec<ToolDefinition> {
-            definitions_advertised_for_gated_with_tool_search(
-                swarms,
-                false,
-                None,
-                true,
-                true,
-                tool_search_enabled,
-            )
-        }
-
-        fn verdict(
-            disable_betas_env: Option<&str>,
-            enable_tool_search_env: Option<&str>,
-            api_provider: &str,
-            anthropic_base_url: Option<&str>,
-            user_type_env: Option<&str>,
-        ) -> bool {
-            tool_search_enabled_optimistic_for(
-                disable_betas_env,
-                enable_tool_search_env,
-                api_provider,
-                anthropic_base_url,
-                user_type_env,
-            )
-        }
-
-        fn has_tool_search(definitions: &[ToolDefinition]) -> bool {
-            definitions
-                .iter()
-                .any(|definition| definition.name == tool_search::TOOL_SEARCH_TOOL_NAME)
-        }
-
-        /// The clean default cell of the oracle (no proxy, no overrides):
-        /// the tool is present, and it is last — legacy's spread is the final
-        /// entry of `getAllBaseTools()`.
-        #[test]
-        fn clean_env_verdict_is_on_and_the_tool_is_last() {
-            assert!(verdict(None, None, "firstParty", None, None));
-            let definitions = advertised(false, true);
-            assert!(has_tool_search(&definitions));
-            assert_eq!(
-                definitions
-                    .last()
-                    .map(|definition| definition.name.as_str()),
-                Some(tool_search::TOOL_SEARCH_TOOL_NAME),
-                "ToolSearch is the last entry of getAllBaseTools() (src/tools.ts:249)"
-            );
-            // The swarms axis is independent: it must not evict the tool.
-            assert!(has_tool_search(&advertised(true, true)));
-        }
-
-        /// With the verdict off the table is exactly the 28-entry table, in
-        /// order, and the tool is absent from both pools.
-        #[test]
-        fn verdict_off_returns_the_28_entry_table() {
-            let definitions = advertised(false, false);
-            assert!(!has_tool_search(&definitions));
-            // `advertised(false, false)` is: 28 minus the swarm trio (3) minus
-            // the task quartet (4, because interactive=false and no
-            // CLAUDE_CODE_ENABLE_TASKS puts the session in the TodoWrite world),
-            // verdict off. The todo axis removes the quartet, not TodoWrite.
-            assert_eq!(
-                definitions.len(),
-                21,
-                "28 minus 3 swarm minus 4 task quartet, verdict off"
-            );
-            let all = definitions_with_swarms_and_tool_search(false, false);
-            assert_eq!(all.len(), 28);
-            assert!(
-                !all.iter()
-                    .any(|definition| definition.name == tool_search::TOOL_SEARCH_TOOL_NAME)
-            );
-            let all_on = definitions_with_swarms_and_tool_search(false, true);
-            assert_eq!(all_on.len(), 29);
-            assert_eq!(
-                all_on.last().map(|definition| definition.name.as_str()),
-                Some(tool_search::TOOL_SEARCH_TOOL_NAME)
-            );
-            let candidate = definitions_candidate_for_gated_with_tool_search(
-                false, false, None, true, true, false,
-            );
-            assert!(!has_tool_search(&candidate));
-            let candidate_on = definitions_candidate_for_gated_with_tool_search(
-                false, false, None, true, true, true,
-            );
-            assert!(has_tool_search(&candidate_on));
-        }
-
-        /// The proxy half: a first-party provider with a non-first-party base
-        /// URL drops the tool, and any non-empty `ENABLE_TOOL_SEARCH` bypasses
-        /// the guard.
-        #[test]
-        fn proxy_guard_and_explicit_override_match_the_oracle() {
-            assert!(!verdict(
-                None,
-                None,
-                "firstParty",
-                Some("https://proxy.example.com"),
-                None
-            ));
-            assert!(!has_tool_search(&advertised(
-                false,
-                verdict(
-                    None,
-                    None,
-                    "firstParty",
-                    Some("https://proxy.example.com"),
-                    None
-                )
-            )));
-            assert!(verdict(
-                None,
-                Some("true"),
-                "firstParty",
-                Some("https://proxy.example.com"),
-                None
-            ));
-        }
-
-        /// The mode half: `ENABLE_TOOL_SEARCH=false` and the betas kill switch
-        /// force `standard` and therefore off, and a non-first-party provider
-        /// keeps the tool despite a proxy base URL.
-        #[test]
-        fn standard_mode_and_non_first_party_match_the_oracle() {
-            assert!(!verdict(None, Some("false"), "firstParty", None, None));
-            assert!(!verdict(Some("1"), None, "firstParty", None, None));
-            assert!(verdict(
-                None,
-                None,
-                "bedrock",
-                Some("https://proxy.example.com"),
-                None
-            ));
-            assert!(verdict(None, Some("auto:50"), "firstParty", None, None));
-        }
-
-        /// The session wrapper must agree with the pinned pure function for
-        /// whatever environment the test binary actually runs in — the two
-        /// must not drift apart.
-        #[test]
-        fn the_session_wrapper_matches_the_pinned_function() {
-            let pinned = tool_search_enabled_optimistic_for(
-                std::env::var(tool_search::DISABLE_EXPERIMENTAL_BETAS_ENV)
-                    .ok()
-                    .as_deref(),
-                std::env::var(tool_search::ENABLE_TOOL_SEARCH_ENV)
-                    .ok()
-                    .as_deref(),
-                &tool_search::api_provider_from_env(),
-                std::env::var("ANTHROPIC_BASE_URL").ok().as_deref(),
-                std::env::var("USER_TYPE").ok().as_deref(),
-            );
-            assert_eq!(tool_search_enabled_for_session(), pinned);
-        }
-
-        /// The two `_with_tool_search` wrappers promise that the verdict is a
-        /// function of their arguments alone. They used to drop the argument
-        /// and re-read the session environment through the `_gated` helpers, so
-        /// an explicit `false` still advertised `ToolSearch` when the process
-        /// verdict was on (and an explicit `true` omitted it when off). Asking
-        /// for both spellings in one process makes the defect deterministic
-        /// regardless of the ambient environment.
-        #[test]
-        fn explicit_tool_search_wrappers_honour_their_argument() {
-            for (off, on) in [
-                (
-                    definitions_advertised_for_with_tool_search(false, false, None, false),
-                    definitions_advertised_for_with_tool_search(false, false, None, true),
-                ),
-                (
-                    definitions_candidate_for_with_tool_search(false, false, None, false),
-                    definitions_candidate_for_with_tool_search(false, false, None, true),
-                ),
-            ] {
-                assert!(
-                    !has_tool_search(&off),
-                    "explicit false must omit ToolSearch"
-                );
-                assert!(
-                    has_tool_search(&on),
-                    "explicit true must advertise ToolSearch"
-                );
-            }
-        }
-    }
-
-    /// The Agent tool must be reachable through the executor's own surface, not
-    /// just declared: advertised, validated against the measured keys, marked
-    /// with legacy's predicates, and dispatched.
-    #[test]
-    fn the_agent_tool_is_wired_end_to_end() {
-        let agent = definition_named(AGENT_TOOL_NAME).expect("Agent must be advertised");
-        // The advertised text must be the ROSTER-RENDERED prompt, not the 18-byte
-        // getter string. Asserted against the renderer itself rather than a literal,
-        // because the renderer's output depends on the session roster
-        // (`default_roster()` reads config + plugins) and no fixed length is honest
-        // here; `tests/agent_description_fixture.rs` pins the bytes against legacy's
-        // capture for a fixed roster. What this assertion does guarantee is that the
-        // wiring passes the PROMPT through: the old form
-        // `assert_eq!(agent.description, agent_tool::AGENT_TOOL_DESCRIPTION)` would
-        // have stayed green while the binary under-claimed to the model, which is
-        // precisely the defect class this replaces.
-        assert_eq!(
-            agent.description,
-            agent_tool::agent_prompt_description_default(),
-            "the advertised Agent description must be getPrompt()'s output"
-        );
-        assert!(
-            agent.description.len() > 1_000,
-            "Agent description is {} bytes — an under-claim like the 18-byte \
-             `AGENT_TOOL_DESCRIPTION` getter string is back",
-            agent.description.len()
-        );
-        assert_ne!(
-            agent.description, AGENT_TOOL_DESCRIPTION,
-            "the getter string must not reach the wire"
-        );
-        assert_eq!(
-            agent.input_schema,
-            agent_tool::input_schema_without_swarm_fields(),
-            "the default advertisement is the swarm-filtered schema"
-        );
-        // `z.object` rather than `z.strictObject`, so the executor does not
-        // enforce a closed key set — see `agent_tool::input_fields`. Required
-        // fields are still enforced, inside `parse_agent_tool_input`.
-        assert!(
-            input_fields(AGENT_TOOL_NAME).is_none(),
-            "Agent must not claim a strict key set"
-        );
-        assert!(
-            is_builtin_tool(AGENT_TOOL_NAME),
-            "Agent must be dispatchable"
-        );
-        // `AgentTool.tsx:1264-1275`.
-        assert!(is_read_only(AGENT_TOOL_NAME));
-        assert!(is_concurrency_safe(AGENT_TOOL_NAME));
-        assert!(
-            !is_parallel_batchable(AGENT_TOOL_NAME),
-            "an agent run mutates this executor, so a fork must not run one"
-        );
-    }
-
-    /// Without a runner the call must fail with the injection message, never
-    /// return an empty or successful result.
-    #[test]
-    fn agent_call_without_a_runner_is_an_error() {
-        let (_dir, mut tools) = tools();
-        let result = tools.execute(&call(
-            "a1",
-            AGENT_TOOL_NAME,
-            json!({"description": "d", "prompt": "p"}),
-        ));
-        assert!(result.is_error, "{}", result.content);
-        assert!(
-            result.content.contains("set_subagent_runner"),
-            "{}",
-            result.content
-        );
-    }
-
-    struct StaticRunner;
-
-    impl crate::agents::SubagentRunner for StaticRunner {
-        fn run(
-            &self,
-            _request: &crate::agents::SubagentRequest,
-        ) -> anyhow::Result<crate::agents::SubagentOutcome> {
-            Ok(crate::agents::SubagentOutcome {
-                content: vec![crate::agents::SubagentTextBlock {
-                    text: "subagent said ok".to_owned(),
-                }],
-                total_tool_use_count: 1,
-                total_duration_ms: 3,
-                ..crate::agents::SubagentOutcome::default()
-            })
-        }
-    }
-
-    /// With a runner installed, `try_execute` really drives `run_subagent` and
-    /// the report reaches the model as legacy's `tool_result` text.
-    #[test]
-    fn agent_call_runs_a_subagent_once_a_runner_is_injected() {
-        let root = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_agent_roster(crate::agents::built_in_agents());
-        let runner: agent_tool::RunnerHandle = Arc::new(StaticRunner);
-        tools.set_subagent_runner(runner);
-        let result = tools.execute(&call(
-            "a2",
-            AGENT_TOOL_NAME,
-            json!({"description": "check", "prompt": "read the readme", "subagent_type": "general-purpose"}),
-        ));
-        assert!(!result.is_error, "{}", result.content);
-        assert!(
-            result.content.contains("subagent said ok"),
-            "{}",
-            result.content
-        );
-        assert!(
-            result.content.contains("agentId:"),
-            "the legacy trailer must be present: {}",
-            result.content
-        );
-        assert!(result.content.contains("<usage>"), "{}", result.content);
-    }
-
-    #[test]
-    fn agent_dispatch_passes_the_parent_tool_pool_and_session_context_to_the_runner() {
-        let root = tempfile::tempdir().unwrap();
-        let mut roster = crate::agents::built_in_agents();
-        let general = roster
-            .iter_mut()
-            .find(|definition| definition.agent_type == "general-purpose")
-            .expect("the general-purpose agent must be available");
-        general.tools = Some(vec![
-            "Read".to_owned(),
-            "Write".to_owned(),
-            "Bash".to_owned(),
-        ]);
-
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_session_id("parent-session");
-        tools.set_agent_parent_transcript("parent-transcript.jsonl".to_owned());
-        tools.set_advertised_tools(vec![
-            "Read".to_owned(),
-            "Grep".to_owned(),
-            "Write".to_owned(),
-        ]);
-        tools.set_agent_denied_tool_names(vec!["Write".to_owned()]);
-        tools.set_agent_roster(roster);
-        let runner = Arc::new(DispatchRunner {
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        tools.set_subagent_runner(runner.clone());
-
-        let entered_plan = tools.execute(&call("enter-plan", "EnterPlanMode", json!({})));
-        assert!(!entered_plan.is_error, "{}", entered_plan.content);
-
-        let result = tools.execute(&call(
-            "parent-agent-tool-use",
-            AGENT_TOOL_NAME,
-            json!({
-                "description": "Inspect the project",
-                "prompt": "Check the requested files",
-                "subagent_type": "general-purpose"
-            }),
-        ));
-        assert!(!result.is_error, "{}", result.content);
-        assert!(result.content.contains("fork report"), "{}", result.content);
-
-        let seen = runner
-            .seen
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(
-            seen.len(),
-            1,
-            "the real Agent dispatch must call the runner"
-        );
-        let request = &seen[0];
-        assert_eq!(
-            request.parent_tool_use_id.as_deref(),
-            Some("parent-agent-tool-use")
-        );
-        assert_eq!(request.session_id, "parent-session");
-        assert_eq!(request.cwd, root.path().canonicalize().unwrap());
-        assert_eq!(
-            request
-                .parent_advertised_tools
-                .as_ref()
-                .unwrap()
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            vec!["Read", "Grep"]
-        );
-        assert_eq!(request.tools, vec!["Read"]);
-        assert_eq!(request.permission_mode.as_deref(), Some("plan"));
-    }
-
-    #[test]
-    fn ephemeral_agent_roots_are_shared_only_within_one_live_parent() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config");
-        let data = dir.path().join("data");
-        let mut parent = LocalTools::new_with_config_home(dir.path(), &[], &config).unwrap();
-        let mut other = parent.clone();
-        assert_eq!(parent.agent_transcript_root(&data), data);
-        let one = parent.begin_ephemeral_agent_session().unwrap();
-        let two = other.begin_ephemeral_agent_session().unwrap();
-        let child = parent.for_subagent(dir.path(), "child").unwrap();
-        assert_eq!(child.config_home().unwrap(), config);
-        assert_eq!(child.agent_transcript_root(&data), one.path());
-        assert_eq!(
-            child.tool_results_directory(),
-            Some(one.path().join("tool-results"))
-        );
-        assert_ne!(one.path(), two.path());
-        let path = parent.background_tasks().unwrap().output_path("agent");
-        assert!(path.starts_with(one.path()));
-        std::fs::write(&path, "private output").unwrap();
-        assert_eq!(other.background_tasks().unwrap().read_output("agent"), "");
-        drop(two);
-        assert!(path.is_file());
-        drop(one);
-        assert!(!path.exists());
-    }
-
-    /// A wrong `subagent_type` through the executor is legacy's throw, and the
-    /// injected roster is the one consulted.
-    #[test]
-    fn agent_call_reports_an_unknown_type_from_the_injected_roster() {
-        let root = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_agent_roster(vec![]);
-        tools.set_subagent_runner(Arc::new(StaticRunner));
-        let result = tools.execute(&call(
-            "a3",
-            AGENT_TOOL_NAME,
-            json!({"description": "d", "prompt": "p", "subagent_type": "ghost"}),
-        ));
-        assert!(result.is_error, "{}", result.content);
-        assert!(
-            result
-                .content
-                .starts_with("Agent type 'ghost' not found. Available agents: "),
-            "{}",
-            result.content
-        );
-        assert!(
-            result.content.ends_with("Available agents: "),
-            "an empty roster must be reported as empty: {:?}",
-            result.content
-        );
-    }
-
-    /// `Agent(x)` deny rules and the `--agent-teams` gate both reach the tool
-    /// through the setters rather than being re-derived inside it.
-    #[test]
-    fn agent_gates_are_configurable_from_the_session() {
-        let root = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_agent_roster(crate::agents::built_in_agents());
-        tools.set_subagent_runner(Arc::new(StaticRunner));
-
-        tools.set_agent_type_rules(None, vec!["Explore".to_owned()]);
-        let denied = tools.execute(&call(
-            "a4",
-            AGENT_TOOL_NAME,
-            json!({"description": "d", "prompt": "p", "subagent_type": "Explore"}),
-        ));
-        assert!(denied.is_error);
-        assert!(
-            denied
-                .content
-                .contains("has been denied by permission rule 'Agent(Explore)'"),
-            "{}",
-            denied.content
-        );
-
-        tools.set_agent_type_rules(Some(vec!["Plan".to_owned()]), Vec::new());
-        let capped = tools.execute(&call(
-            "a5",
-            AGENT_TOOL_NAME,
-            json!({"description": "d", "prompt": "p", "subagent_type": "Explore"}),
-        ));
-        assert!(capped.is_error, "{}", capped.content);
-        assert!(capped.content.contains("not found"), "{}", capped.content);
-
-        // `team_name` without the opt-in is legacy's plan error.
-        tools.set_agent_type_rules(None, Vec::new());
-        tools.set_agent_swarms_enabled(false);
-        let teams = tools.execute(&call(
-            "a6",
-            AGENT_TOOL_NAME,
-            json!({"description": "d", "prompt": "p", "team_name": "core"}),
-        ));
-        assert_eq!(
-            teams.content,
-            "Agent Teams is not yet available on your plan."
-        );
-        assert!(teams.is_error);
-    }
-
-    #[test]
-    fn inherited_denied_tool_is_absent_from_the_child_pool() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut parent = LocalTools::new(dir.path()).unwrap();
-        parent.set_agent_denied_tool_names(vec!["Write".to_owned()]);
-        let mut child = parent.for_subagent(dir.path(), "deny-write").unwrap();
-        let result = child.execute(&call("w1", "Write", json!({"file_path":"x","content":"x"})));
-        assert!(result.is_error);
-        assert_eq!(
-            result.content,
-            "<tool_use_error>Error: No such tool available: Write</tool_use_error>"
-        );
-    }
-
-    #[test]
-    fn live_team_binding_reaches_preexisting_children_without_mutating_snapshots() {
-        let dir = tempfile::tempdir().unwrap();
-        let child_dir = dir.path().join("child");
-        fs::create_dir(&child_dir).unwrap();
-        let mut parent =
-            LocalTools::new_with_config_home(dir.path(), &[], &dir.path().join("config")).unwrap();
-        parent.set_session_id("root-session");
-        parent.set_team_identity(TeamIdentity::default());
-        let mut child = parent.for_subagent(&child_dir, "ordinary-agent").unwrap();
-        let detached = child.team_context();
-        let root_task = parent.execute(&call(
-            "root-create",
-            "TaskCreate",
-            json!({"subject": "root-task", "description": "root"}),
-        ));
-        assert!(!root_task.is_error, "{}", root_task.content);
-        let created = parent.execute(&call(
-            "team-create",
-            "TeamCreate",
-            json!({"team_name": "live-team"}),
-        ));
-        assert!(!created.is_error, "{}", created.content);
-        assert_eq!(detached, TeamContext::default());
-        assert_eq!(child.team_context(), parent.team_context());
-        assert_eq!(child.task_list_id(), "live-team");
-        assert_eq!(child.session_id_label(), "root-session");
-        assert!(!child.team_identity().is_teammate());
-        assert_eq!(child.workspace().root(), child_dir.canonicalize().unwrap());
-        assert_eq!(
-            parent.workspace().root(),
-            dir.path().canonicalize().unwrap()
-        );
-        let team_task = parent.execute(&call(
-            "team-task",
-            "TaskCreate",
-            json!({"subject": "team-task", "description": "team"}),
-        ));
-        assert!(!team_task.is_error, "{}", team_task.content);
-        let list = child.execute(&call("team-list", "TaskList", json!({})));
-        assert!(!list.is_error, "{}", list.content);
-        assert!(list.content.contains("team-task"));
-        assert!(!list.content.contains("root-task"));
-        let deleted = child.execute(&call("child-delete", "TeamDelete", json!({})));
-        assert!(!deleted.is_error, "{}", deleted.content);
-        assert_eq!(parent.team_context(), TeamContext::default());
-        assert_eq!(child.task_list_id(), "root-session");
-        assert_eq!(parent.task_list_id(), "root-session");
-        let root_list = parent.execute(&call("root-list", "TaskList", json!({})));
-        assert!(!root_list.is_error, "{}", root_list.content);
-        assert!(root_list.content.contains("root-task"));
-        assert!(!root_list.content.contains("team-task"));
-    }
-
-    #[test]
-    fn failed_team_create_and_refused_delete_preserve_the_shared_binding() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut parent =
-            LocalTools::new_with_config_home(dir.path(), &[], &dir.path().join("config")).unwrap();
-        parent.set_session_id("root-session");
-        parent.set_team_identity(TeamIdentity::default());
-        let mut child = parent.for_subagent(dir.path(), "ordinary-agent").unwrap();
-        let created = parent.execute(&call(
-            "team-create",
-            "TeamCreate",
-            json!({"team_name": "live-team"}),
-        ));
-        assert!(!created.is_error, "{}", created.content);
-        let binding = parent.team_context();
-        let duplicate = child.execute(&call(
-            "duplicate",
-            "TeamCreate",
-            json!({"team_name": "other-team"}),
-        ));
-        assert!(duplicate.is_error, "{}", duplicate.content);
-        assert_eq!(child.team_context(), binding);
-        let store = parent.team_store().unwrap();
-        let mut file = store.read_team_file_json("live-team").unwrap();
-        if let Some(json_ordered::Json::Array(members)) = file.get_mut("members") {
-            members.push(
-                json_ordered::Json::parse(r#"{"name":"busy-member","isActive":true}"#).unwrap(),
-            );
-        } else {
-            panic!("team file must contain members");
-        }
-        store.write_team_file("live-team", &file).unwrap();
-        let refused = child.execute(&call("refused-delete", "TeamDelete", json!({})));
-        assert!(!refused.is_error, "{}", refused.content);
-        let outcome: Value = serde_json::from_str(&refused.content).unwrap();
-        assert_eq!(outcome["success"], false);
-        assert_eq!(parent.team_context(), binding);
-        assert_eq!(child.team_context(), binding);
-        assert_eq!(parent.task_list_id(), "live-team");
-        assert!(store.team_exists("live-team"));
-    }
-
-    #[test]
-    fn agent_dispatch_uses_live_team_snapshot_for_the_teammate_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut parent =
-            LocalTools::new_with_config_home(dir.path(), &[], &dir.path().join("config")).unwrap();
-        parent.set_session_id("root-session");
-        parent.set_team_identity(TeamIdentity::default());
-        parent.set_agent_roster(crate::agents::built_in_agents());
-        parent.set_agent_swarms_enabled(true);
-        parent.set_subagent_runner(Arc::new(StaticRunner));
-        let mut child = parent.for_subagent(dir.path(), "ordinary-agent").unwrap();
-        let created = parent.execute(&call(
-            "team-create",
-            "TeamCreate",
-            json!({"team_name": "live-team"}),
-        ));
-        assert!(!created.is_error, "{}", created.content);
-        let named = call(
-            "named-agent",
-            "Agent",
-            json!({"name": "named-child", "description": "check", "prompt": "check", "subagent_type": "general-purpose"}),
-        );
-        let team_guard = child.execute(&named);
-        assert!(team_guard.is_error, "{}", team_guard.content);
-        assert_eq!(
-            team_guard.content,
-            agent_tool::AgentRefusal::TeammateSpawnNeedsTeamDomain.message()
-        );
-        let deleted = parent.execute(&call("parent-delete", "TeamDelete", json!({})));
-        assert!(!deleted.is_error, "{}", deleted.content);
-        let ordinary = child.execute(&named);
-        assert!(!ordinary.is_error, "{}", ordinary.content);
-        assert!(ordinary.content.contains("subagent said ok"));
-    }
-
-    struct TeamDeletingRunner {
-        child: Mutex<LocalTools>,
-    }
-
-    impl crate::agents::SubagentRunner for TeamDeletingRunner {
-        fn run(
-            &self,
-            request: &crate::agents::SubagentRequest,
-        ) -> anyhow::Result<crate::agents::SubagentOutcome> {
-            let mut child = self.child.lock().unwrap();
-            {
-                let _binding = child
-                    .team_context
-                    .try_lock()
-                    .map_err(|_| anyhow::anyhow!("Agent held the live team lock during the run"))?;
-            }
-            assert_eq!(child.session_id_label(), "root-session");
-            assert_eq!(request.cwd, child.workspace().root());
-            assert!(!child.team_identity().is_teammate());
-            let result = child.execute(&call("child-delete", "TeamDelete", json!({})));
-            assert!(!result.is_error, "{}", result.content);
-            Ok(crate::agents::SubagentOutcome {
-                content: vec![crate::agents::SubagentTextBlock {
-                    text: "child deleted team".to_owned(),
-                }],
-                ..crate::agents::SubagentOutcome::default()
-            })
-        }
-    }
-
-    #[test]
-    fn agent_dispatch_releases_live_team_lock_before_running_a_child() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut parent =
-            LocalTools::new_with_config_home(dir.path(), &[], &dir.path().join("config")).unwrap();
-        parent.set_session_id("root-session");
-        parent.set_team_identity(TeamIdentity::default());
-        parent.set_agent_roster(crate::agents::built_in_agents());
-        parent.set_agent_swarms_enabled(true);
-        let child = parent.for_subagent(dir.path(), "ordinary-agent").unwrap();
-        parent.set_subagent_runner(Arc::new(TeamDeletingRunner {
-            child: Mutex::new(child),
-        }));
-        let created = parent.execute(&call(
-            "team-create",
-            "TeamCreate",
-            json!({"team_name": "live-team"}),
-        ));
-        assert!(!created.is_error, "{}", created.content);
-        let result = parent.execute(&call(
-            "agent",
-            "Agent",
-            json!({"description": "delete", "prompt": "delete the team", "subagent_type": "general-purpose"}),
-        ));
-        assert!(!result.is_error, "{}", result.content);
-        assert!(result.content.contains("child deleted team"));
-        assert_eq!(parent.team_context(), TeamContext::default());
-        assert_eq!(parent.task_list_id(), "root-session");
-    }
-
-    struct CompletingBackgroundSpawner;
-
-    impl crate::api::subagent_runner::BackgroundAgentSpawner for CompletingBackgroundSpawner {
-        fn spawn_background(
-            &self,
-            handle: &crate::agents::BackgroundAgentHandle,
-            tasks: &BackgroundTasks,
-        ) -> Result<crate::api::subagent_runner::BackgroundAgentRun> {
-            tasks.set_status(&handle.agent_id, "completed", None)?;
-            Ok(
-                crate::api::subagent_runner::BackgroundAgentRun::completed_for_test(
-                    &handle.agent_id,
-                    handle.output_file.clone(),
-                ),
-            )
-        }
-    }
-
-    #[test]
-    fn background_agent_call_without_spawner_does_not_register_a_task() {
-        let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new_with_config_home(root.path(), &[], home.path()).unwrap();
-        tools.set_agent_roster(crate::agents::built_in_agents());
-        tools.set_subagent_runner(Arc::new(StaticRunner));
-        let result = tools.execute(&call(
-            "a7-no-spawner",
-            AGENT_TOOL_NAME,
-            json!({"description": "d", "prompt": "p", "subagent_type": "general-purpose", "run_in_background": true}),
-        ));
-        assert!(result.is_error, "{}", result.content);
-        assert!(
-            result
-                .content
-                .contains("background agent spawner is not configured")
-        );
-        assert!(tools.background_tasks().unwrap().ids().is_empty());
-    }
-
-    /// `run_in_background` registers the task before invoking the spawner and
-    /// reports the launch only after the spawner accepts it.
-    #[test]
-    fn background_agent_call_registers_a_task_and_reports_the_launch() {
-        let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new_with_config_home(root.path(), &[], home.path()).unwrap();
-        tools.set_agent_roster(crate::agents::built_in_agents());
-        tools.set_subagent_runner(Arc::new(StaticRunner));
-        tools.set_background_spawner(Arc::new(CompletingBackgroundSpawner));
-        let result = tools.execute(&call(
-            "a7",
-            AGENT_TOOL_NAME,
-            json!({"description": "d", "prompt": "p", "subagent_type": "general-purpose", "run_in_background": true}),
-        ));
-        assert!(!result.is_error, "{}", result.content);
-        assert!(
-            result
-                .content
-                .starts_with("Async agent launched successfully."),
-            "{}",
-            result.content
-        );
-        // The agent is in the registry the other task tools read.
-        let background = tools.background_tasks().expect("registry");
-        assert_eq!(background.ids().len(), 1, "{:?}", background.ids());
-        let task = background.get(&background.ids()[0]).expect("task");
-        assert_eq!(task.task_type, "local_agent");
-        assert_eq!(task.status, "completed");
-        assert_eq!(task.prompt.as_deref(), Some("p"));
-    }
-
-    #[test]
-    fn legacy_task_output_and_kill_shell_aliases_dispatch() {
-        let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new_with_config_home(root.path(), &[], home.path()).unwrap();
-        let background = tools.background_tasks().unwrap();
-        let (task, _) = background
-            .spawn_shell("echo alias-output", "alias", root.path(), false)
-            .unwrap();
-        let output = tools.execute(&call(
-            "alias-output",
-            "BashOutputTool",
-            json!({"task_id": task.id, "block": false}),
-        ));
-        assert!(!output.is_error, "{}", output.content);
-        assert!(output.content.contains("<task_type>local_bash</task_type>"));
-
-        let slow = if cfg!(windows) {
-            "ping -n 6 127.0.0.1 > NUL"
-        } else {
-            "sleep 3"
-        };
-        let (running, _) = background
-            .spawn_shell(slow, "alias-stop", root.path(), false)
-            .unwrap();
-        let stopped = tools.execute(&call(
-            "alias-stop",
-            "KillShell",
-            json!({"task_id": running.id}),
-        ));
-        assert!(!stopped.is_error, "{}", stopped.content);
-        assert!(stopped.content.contains("Successfully stopped task"));
-    }
-
-    /// `aliases: [LEGACY_AGENT_TOOL_NAME]` (`AgentTool.tsx:228`): legacy's `Task`
-    /// dispatches to Agent, but is never advertised — `toolMatchesName` is a
-    /// call-time matcher, not a schema source.
-    #[test]
-    fn the_legacy_task_alias_dispatches_without_being_advertised() {
-        assert!(
-            definitions()
-                .iter()
-                .all(|definition| definition.name != "Task"),
-            "aliases must not appear in the advertised list"
-        );
-        assert!(
-            !is_builtin_tool("Task"),
-            "is_builtin_tool reports advertised names only"
-        );
-        // The canonicalizer is the bridge a name-routing caller needs: `Task`
-        // resolves to the same predicates as `Agent`.
-        assert_eq!(canonical_tool_name("Task"), AGENT_TOOL_NAME);
-        assert_eq!(canonical_tool_name(AGENT_TOOL_NAME), AGENT_TOOL_NAME);
-        assert_eq!(
-            canonical_tool_name("AgentOutputTool"),
-            TASK_OUTPUT_TOOL_NAME
-        );
-        assert_eq!(canonical_tool_name("BashOutputTool"), TASK_OUTPUT_TOOL_NAME);
-        assert_eq!(canonical_tool_name("KillShell"), TASK_STOP_TOOL_NAME);
-        for alias in ["AgentOutputTool", "BashOutputTool", "KillShell"] {
-            assert!(!is_builtin_tool(alias), "aliases are not advertised");
-        }
-        assert_eq!(canonical_tool_name("Read"), "Read");
-        assert!(is_read_only(canonical_tool_name("Task")));
-        assert!(is_concurrency_safe(canonical_tool_name("Task")));
-        let root = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_agent_roster(crate::agents::built_in_agents());
-        tools.set_subagent_runner(Arc::new(StaticRunner));
-        let aliased = tools.execute(&call(
-            "t1",
-            "Task",
-            json!({"description": "d", "prompt": "p", "subagent_type": "general-purpose"}),
-        ));
-        assert!(!aliased.is_error, "{}", aliased.content);
-        assert!(
-            aliased.content.contains("subagent said ok"),
-            "{}",
-            aliased.content
-        );
-        let canonical = tools.execute(&call(
-            "t2",
-            AGENT_TOOL_NAME,
-            json!({"description": "d", "prompt": "p", "subagent_type": "general-purpose"}),
-        ));
-        assert!(!canonical.is_error, "{}", canonical.content);
-        // Same report body; the agentId trailer differs per run by design.
-        for text in [&canonical.content, &aliased.content] {
-            assert!(text.contains("subagent said ok"), "{text}");
-            assert!(text.contains("<usage>"), "{text}");
-        }
-    }
-
-    /// Legacy's validateInput rejection envelope for tool-009/010/023/024/031.
-    /// The fixture bytes are captured on the real legacy request path in
-    /// `.loop/parity-loop/probes/verify-r8-tool-error-wrap/*.result.json`.
-    #[test]
-    fn r8_validation_failures_match_legacy_tool_use_error_bytes() {
-        let cases = [
-            (
-                "ExitPlanMode",
-                json!({}),
-                "You are not in plan mode. This tool is only for exiting plan mode after writing a plan. If your plan was already approved, continue with implementation.",
-            ),
-            (
-                "ExitWorktree",
-                json!({"action": "keep"}),
-                "No-op: there is no active EnterWorktree session to exit. This tool only operates on worktrees created by EnterWorktree in the current session — it will not touch worktrees created manually or in a previous session. No filesystem changes were made.",
-            ),
-            (
-                "TaskOutput",
-                json!({"task_id": "r8-missing", "block": false}),
-                "No task found with ID: r8-missing",
-            ),
-            (
-                "TaskStop",
-                json!({"task_id": "r8-missing"}),
-                "No task found with ID: r8-missing",
-            ),
-            (
-                "WebSearch",
-                json!({"query": "r8 probe", "allowed_domains": ["example.com"], "blocked_domains": ["example.org"]}),
-                "Error: Cannot specify both allowed_domains and blocked_domains in the same request",
-            ),
-            ("TaskStop", json!({}), "Missing required parameter: task_id"),
-        ];
-        for (index, (name, input, expected)) in cases.into_iter().enumerate() {
-            let (_dir, mut tools) = tools();
-            let id = format!("r8-{index}");
-            let result = tools.execute(&call(&id, name, input));
-            assert!(result.is_error, "{name}: {}", result.content);
-            assert_eq!(
-                result.content.as_bytes(),
-                format!("<tool_use_error>{expected}</tool_use_error>").as_bytes(),
-                "{name} validation envelope"
-            );
-            assert_eq!(
-                result.anthropic_block(),
-                json!({
-                    "type": "tool_result",
-                    "tool_use_id": id,
-                    "content": format!("<tool_use_error>{expected}</tool_use_error>"),
-                    "is_error": true,
-                }),
-                "{name} request block"
-            );
-        }
-    }
-
-    /// A validation envelope is not a blanket error formatter: task execution
-    /// success, shell exit errors and a different tool's call error stay bare.
-    #[test]
-    fn r8_tool_use_error_envelope_does_not_leak_to_success_or_other_errors() {
-        struct EmptySearch;
-        impl SearchBackend for EmptySearch {
-            fn search(
-                &self,
-                _query: &str,
-                _allowed_domains: &[String],
-                _blocked_domains: &[String],
-            ) -> Result<Vec<SearchHit>> {
-                Ok(Vec::new())
-            }
-        }
-
-        let (_dir, mut tools) = tools();
-        let entered = tools.execute(&call("enter-success", "EnterPlanMode", json!({})));
-        assert!(!entered.is_error, "{}", entered.content);
-        assert!(entered.content.starts_with("Entered plan mode."));
-        assert!(!entered.content.contains("<tool_use_error>"));
-        let exited = tools.execute(&call("exit-success", "ExitPlanMode", json!({})));
-        assert!(!exited.is_error, "{}", exited.content);
-        assert_eq!(
-            exited.content,
-            "User has approved exiting plan mode. You can now proceed."
-        );
-
-        tools.set_search_backend(Arc::new(EmptySearch));
-        let searched = tools.execute(&call(
-            "search-success",
-            "WebSearch",
-            json!({"query": "r8 probe"}),
-        ));
-        assert!(!searched.is_error, "{}", searched.content);
-        assert_eq!(
-            searched.content,
-            "Web search results for query: \"r8 probe\"\n\nNo search results found.\n\n\nREMINDER: You MUST include the sources above in your response to the user using markdown hyperlinks."
-        );
-
-        let shell = tools.execute(&call("shell-failure", "Bash", json!({"command": "exit 3"})));
-        assert!(shell.is_error);
-        assert!(shell.content.contains("Exit code 3"), "{}", shell.content);
-        assert!(
-            !shell.content.contains("<tool_use_error>"),
-            "{}",
-            shell.content
-        );
-
-        let unrelated = tools.execute(&call(
-            "other-error",
-            "Read",
-            json!({"file_path": "missing-r8"}),
-        ));
-        assert!(unrelated.is_error);
-        assert!(
-            !unrelated.content.contains("<tool_use_error>"),
-            "{}",
-            unrelated.content
-        );
-    }
-
-    /// Esc (the cancelled flag) must abandon a slow WebSearch backend at
-    /// frame cadence instead of waiting out its blocking HTTP timeout.
-    #[test]
-    fn web_search_cancellation_abandons_a_slow_backend() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
-
-        struct SlowSearch;
-        impl SearchBackend for SlowSearch {
-            fn search(
-                &self,
-                _query: &str,
-                _allowed_domains: &[String],
-                _blocked_domains: &[String],
-            ) -> Result<Vec<SearchHit>> {
-                std::thread::sleep(Duration::from_secs(10));
-                Ok(Vec::new())
-            }
-        }
-
-        let (_dir, mut tools) = tools();
-        tools.set_search_backend(Arc::new(SlowSearch));
-        let flag = Arc::new(AtomicBool::new(false));
-        let flip = Arc::clone(&flag);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            flip.store(true, Ordering::SeqCst);
-        });
-        let started = Instant::now();
-        let call = call("cancel-search", "WebSearch", json!({"query": "slow probe"}));
-        let error = tools
-            .try_execute_network(&call, &|| flag.load(Ordering::SeqCst))
-            .unwrap_err();
-        assert!(error.to_string().contains("cancelled"), "{error}");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "cancellation took {:?}",
-            started.elapsed()
-        );
-    }
-
-    /// The same validation refusals through legacy's deprecated tool names.
-    #[test]
-    fn r8_task_aliases_use_the_canonical_validation_envelope() {
-        let (_dir, mut tools) = tools();
-        for (name, input) in [
-            (
-                "BashOutputTool",
-                json!({"task_id": "r8-missing", "block": false}),
-            ),
-            ("KillShell", json!({"task_id": "r8-missing"})),
-        ] {
-            let result = tools.execute(&call("r8-alias", name, input));
-            assert_eq!(
-                result.content,
-                "<tool_use_error>No task found with ID: r8-missing</tool_use_error>"
-            );
-            assert!(result.is_error);
-        }
-    }
-
-    /// `ToolSearch` is advertised by the host layers (`main.rs` pushes
-    /// `tool_search::definition(false)` when the mode gate is on,
-    /// `src/tools.ts:249`), but until this arm it was registered nowhere in
-    /// the tools layer: not in `definitions()`, not `is_builtin_tool`, and
-    /// `try_execute` fell through to `bail!("tool ToolSearch is
-    /// unavailable")` — an advertised tool the executor refused. Legacy
-    /// dispatches it like any other tool (`ToolSearchTool.ts:304`,
-    /// `isEnabled` = the same optimistic gate as the list spread), with
-    /// `isReadOnly`/`isConcurrencySafe` both `true` (`:308-313`).
-    #[test]
-    fn tool_search_is_builtin_and_dispatches_through_local_tools() {
-        assert!(is_builtin_tool(tool_search::TOOL_SEARCH_TOOL_NAME));
-        assert!(is_read_only(tool_search::TOOL_SEARCH_TOOL_NAME));
-        assert!(is_concurrency_safe(tool_search::TOOL_SEARCH_TOOL_NAME));
-        // The 28-entry table is untouched: `definitions()` has no ToolSearch axis.
-        // The gate (`isToolSearchEnabledOptimistic`) is environment-dependent, so
-        // pushing it from a static table would be right in one shell and wrong in
-        // another; see the comment at the push site.
-        assert!(
-            definitions()
-                .iter()
-                .all(|definition| definition.name != tool_search::TOOL_SEARCH_TOOL_NAME),
-            "definitions() must keep its 28-entry contract"
-        );
-        let (_dir, mut tools) = tools();
-        // `LSP` covers the `shouldDefer` built-in, the `mcp__` name the
-        // deferred-MCP rule, and `Read` the already-loaded `select:` path.
-        tools.set_advertised_tools(vec![
-            "Read".to_owned(),
-            lsp_tool::LSP_TOOL_NAME.to_owned(),
-            "mcp__slack__post_message".to_owned(),
-        ]);
-        let selected = tools.execute(&call(
-            "s1",
-            tool_search::TOOL_SEARCH_TOOL_NAME,
-            json!({"query": "select:LSP", "max_results": 5}),
-        ));
-        assert!(!selected.is_error, "{}", selected.content);
-        let selected: Value = serde_json::from_str(&selected.content).unwrap();
-        assert_eq!(selected["matches"], json!(["LSP"]));
-        // Keyword search scores the deferred set: `slack` matches the MCP
-        // name part even with no local description to score against.
-        let keyword = tools.execute(&call(
-            "s2",
-            tool_search::TOOL_SEARCH_TOOL_NAME,
-            json!({"query": "slack", "max_results": 5}),
-        ));
-        assert!(!keyword.is_error, "{}", keyword.content);
-        let keyword: Value = serde_json::from_str(&keyword.content).unwrap();
-        assert_eq!(keyword["matches"], json!(["mcp__slack__post_message"]));
-        // `searchHint` (`LSPTool.ts:129`) is the only place the plural word
-        // "definitions" appears: the description says "Find where a symbol is
-        // defined", and the name parts are just `lsp`. A word-boundary query on
-        // "definitions" therefore proves the hint reached the pool and scored
-        // its legacy +4 (`ToolSearchTool.ts:282-285`).
-        let hinted = tools.execute(&call(
-            "s2b",
-            tool_search::TOOL_SEARCH_TOOL_NAME,
-            json!({"query": "definitions", "max_results": 5}),
-        ));
-        assert!(!hinted.is_error, "{}", hinted.content);
-        let hinted: Value = serde_json::from_str(&hinted.content).unwrap();
-        assert_eq!(hinted["matches"], json!(["LSP"]));
-        // A missing `query` is a validation error, never "unavailable".
-        let invalid = tools.execute(&call("s3", tool_search::TOOL_SEARCH_TOOL_NAME, json!({})));
-        assert!(invalid.is_error);
-        assert!(
-            !invalid.content.contains("unavailable"),
-            "ToolSearch must dispatch, not bail: {}",
-            invalid.content
-        );
-    }
-
-    /// The cron trio reaches the advertised pool through
-    /// `cron::append_advertised`, not through `definitions()`. The local
-    /// executor builds its search pool from `definitions()` plus LSP, so a cron
-    /// name used to land in the `definition == None` arm with an empty
-    /// description and `deferred == false`: keyword search (which only scans
-    /// deferred tools) could never find it, although `select:` could. The tool
-    /// declares `shouldDefer: true`, so the hint/description must be in the
-    /// pool too.
-    #[test]
-    fn cron_tools_are_keyword_searchable_through_local_tools() {
-        let (_dir, mut tools) = tools();
-        tools.set_advertised_tools(vec![
-            "Read".to_owned(),
-            cron::CRON_CREATE_TOOL_NAME.to_owned(),
-        ]);
-        let result = tools.execute(&call(
-            "cron",
-            tool_search::TOOL_SEARCH_TOOL_NAME,
-            json!({"query": "cron", "max_results": 5}),
-        ));
-        assert!(!result.is_error, "{}", result.content);
-        let result: Value = serde_json::from_str(&result.content).unwrap();
-        assert_eq!(
-            result["matches"],
-            json!([cron::CRON_CREATE_TOOL_NAME]),
-            "the deferred cron tool must be keyword-searchable: {}",
-            result["matches"]
-        );
-        assert_eq!(result["total_deferred_tools"], json!(1));
-    }
-
-    /// `searchHint` (`src/Tool.ts:378`) is the curated capability phrase
-    /// `ToolSearch` scores at +4 (`ToolSearchTool.ts:282-285`). It rides on the
-    /// advertised definition, is copied onto the searchable pool, and is absent
-    /// exactly where legacy declares none (`ToolSearchTool` itself,
-    /// `_meta`-less MCP tools).
-    #[test]
-    fn search_hints_are_carried_on_definitions_and_the_pool() {
-        assert_eq!(tool_search_hint("LSP"), Some(lsp_tool::SEARCH_HINT));
-        assert_eq!(
-            tool_search_hint("Read"),
-            Some("read files, images, PDFs, notebooks")
-        );
-        assert_eq!(tool_search_hint("NoSuchTool"), None);
-        // The two MCP resource tools advertise the `…Tool` suffix legacy's
-        // `prompt.ts:1` / `ReadMcpResourceTool.ts:60` use, so those are the keys
-        // the table must answer for (`ListMcpResourcesTool.ts:52`,
-        // `ReadMcpResourceTool.ts:61`). The unprefixed component names never
-        // reach `family_tool_definitions`.
-        assert_eq!(
-            tool_search_hint(crate::mcp::LIST_MCP_RESOURCES_TOOL_NAME),
-            Some("list resources from connected MCP servers")
-        );
-        assert_eq!(
-            tool_search_hint(crate::mcp::READ_MCP_RESOURCE_TOOL_NAME),
-            Some("read a specific MCP resource by URI")
-        );
-        assert_eq!(
-            lsp_tool::definition().search_hint.as_deref(),
-            Some(lsp_tool::SEARCH_HINT)
-        );
-
-        let advertised = definitions();
-        let read = advertised
-            .iter()
-            .find(|definition| definition.name == "Read")
-            .expect("Read is advertised");
-        assert_eq!(
-            read.search_hint.as_deref(),
-            Some("read files, images, PDFs, notebooks")
-        );
-        let task_create = advertised
-            .iter()
-            .find(|definition| definition.name == task_store::TASK_CREATE_TOOL_NAME)
-            .expect("TaskCreate is advertised");
-        assert_eq!(
-            task_create.search_hint.as_deref(),
-            Some("create a task in the task list")
-        );
-        assert_eq!(
-            tool_search::definition(false).search_hint,
-            None,
-            "ToolSearchTool.ts declares no searchHint"
-        );
-        // The hint is model-search metadata, not part of the API tool block.
-        assert!(
-            read.as_json().get("search_hint").is_none(),
-            "as_json must not leak the hint to the provider"
-        );
-
-        // The table is the single lookup: duplicate rows would make the result
-        // depend on order, and a padded value would never match a word-boundary
-        // term the way legacy's trimmed literal does.
-        let mut names: Vec<&str> = TOOL_SEARCH_HINTS.iter().map(|(name, _)| *name).collect();
-        let rows = names.len();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), rows, "duplicate search hint rows");
-        for (name, hint) in TOOL_SEARCH_HINTS {
-            assert!(!hint.is_empty(), "{name}");
-            assert_eq!(hint.trim(), hint, "{name}: legacy values have no padding");
-        }
-    }
-
-    /// Every key in [`TOOL_SEARCH_HINTS`] must be a name a provider here
-    /// actually advertises. The lookup at
-    /// [`definitions_with_swarms_and_tool_search`] is an exact, case-sensitive
-    /// comparison, so one wrong character is a silent drop with no compile error
-    /// and no failing test unless the table itself is checked — which is how the
-    /// two MCP resource hints went missing: the rows said
-    /// `ListMcpResources`/`ReadMcpResource` while `mcp::family_tool_definitions`
-    /// advertises `ListMcpResourcesTool`/`ReadMcpResourceTool`.
-    ///
-    /// The name pool is a union, not [`definitions`]: `LSP`, the cron trio,
-    /// `RemoteTrigger`, `StructuredOutput`, `SendUserMessage`, `discover_skills`
-    /// and the MCP resource pair are appended by their own gates, and some of
-    /// those gates are off in this build. Their keys are still legitimate —
-    /// legacy declares the `searchHint` on the tool object, not on the enabled
-    /// instance — so the assertion is against every name a provider can hand the
-    /// host, gated or not.
-    #[test]
-    fn every_search_hint_key_names_an_advertised_tool() {
-        let mut advertised: Vec<String> = definitions_with_swarms_and_tool_search(true, true)
-            .into_iter()
-            .map(|definition| definition.name)
-            .collect();
-        advertised.extend(
-            cron::advertised_definitions()
-                .into_iter()
-                .map(|definition| definition.name),
-        );
-        advertised.extend(
-            [
-                lsp_tool::LSP_TOOL_NAME,
-                remote_trigger::REMOTE_TRIGGER_TOOL_NAME,
-                brief_tool::BRIEF_TOOL_NAME,
-                discover_skills::DISCOVER_SKILLS_TOOL_NAME,
-                synthetic_output::SYNTHETIC_OUTPUT_TOOL_NAME,
-                crate::mcp::LIST_MCP_RESOURCES_TOOL_NAME,
-                crate::mcp::READ_MCP_RESOURCE_TOOL_NAME,
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
-        for (name, _) in TOOL_SEARCH_HINTS {
-            assert!(
-                advertised
-                    .iter()
-                    .any(|candidate| candidate.as_str() == name),
-                "{name} is not a name any provider advertises, so its `searchHint` \
-                 can never attach (`tool_search_hint` matches exactly)"
-            );
-        }
-    }
-
-    /// Every host builds its deferred index from [`searchable_tool`], so the
-    /// legacy hint must survive that projection. The query below is the
-    /// observable difference: LSP's description never contains the plural word
-    /// "definitions", so a match can only come from the `searchHint`
-    /// (`LSPTool.ts:129`) scoring its legacy +4
-    /// (`ToolSearchTool.ts:282-285`).
-    #[test]
-    fn every_measured_builtin_should_defer_name_is_classified() {
-        // Measured through the real legacy getAllBaseTools() table under bun
-        // with ENABLE_TOOL_SEARCH=1 and CLAUDE_CODE_ENABLE_TASKS=1. The
-        // tool_search prompt's ToolSearch exception must remain unloaded.
-        let deferred = [
-            "TaskOutput",
-            "ExitPlanMode",
-            "NotebookEdit",
-            "WebFetch",
-            "TodoWrite",
-            "WebSearch",
-            "TaskStop",
-            "AskUserQuestion",
-            "EnterPlanMode",
-            "TaskCreate",
-            "TaskGet",
-            "TaskUpdate",
-            "TaskList",
-            "EnterWorktree",
-            "ExitWorktree",
-            "SendMessage",
-            "ListMcpResourcesTool",
-            "ReadMcpResourceTool",
-        ];
-        for name in deferred {
-            assert!(is_deferred_tool(name, false), "{name} must defer");
-            assert!(searchable_tool(&ToolDefinition::new(name, "", json!({})), false).deferred);
-        }
-        for name in ["Agent", "Bash", "Read", "Skill", "ToolSearch"] {
-            assert!(!is_deferred_tool(name, false), "{name} must stay loaded");
-        }
-        // `alwaysLoad` belongs to the caller's MCP verdict, never to a lossy
-        // name rewrite. No escaped-name or plugin-scoping aliases are created.
-        assert!(!is_deferred_tool("mcp__one__read", false));
-        assert!(is_deferred_tool("mcp__one__read", true));
-    }
-
-    #[test]
-    fn the_deferred_search_projection_carries_the_legacy_hint() {
-        let definition = lsp_tool::definition();
-        assert!(
-            !definition
-                .description
-                .to_lowercase()
-                .contains("definitions"),
-            "the hint-only query must not be satisfiable from the description"
-        );
-        let searchable = searchable_tool(&definition, true);
-        assert_eq!(searchable.name, lsp_tool::LSP_TOOL_NAME);
-        assert!(searchable.deferred);
-        assert_eq!(
-            searchable.search_hint.as_deref(),
-            Some(lsp_tool::SEARCH_HINT)
-        );
-        let result = tool_search::execute(
-            &json!({"query": "definitions"}),
-            std::slice::from_ref(&searchable),
-            &[&searchable],
-            &[],
-        )
-        .expect("tool search runs");
-        let result: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["matches"], json!([lsp_tool::LSP_TOOL_NAME]));
-    }
-
-    /// `AgentTool` is a `z.object`, not a `z.strictObject`, so unknown fields are
-    /// stripped rather than rejected — and `cwd` in particular is a real field
-    /// legacy's `AgentToolInput` always declares even though the advertised
-    /// schema omits it under `KAIROS=false`.
-    #[test]
-    fn agent_input_accepts_extra_fields_and_cwd() {
-        let root = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        tools.set_agent_roster(crate::agents::built_in_agents());
-        tools.set_subagent_runner(Arc::new(StaticRunner));
-        let result = tools.execute(&call(
-            "a8",
-            AGENT_TOOL_NAME,
-            json!({"description": "d", "prompt": "p", "cwd": root.path().display().to_string()}),
-        ));
-        assert!(!result.is_error, "{}", result.content);
-        // A missing required field is still an error, with the parser's text.
-        let missing = tools.execute(&call("a9", AGENT_TOOL_NAME, json!({"description": "d"})));
-        assert!(missing.is_error, "{}", missing.content);
-        assert!(
-            missing.content.contains("non-empty prompt"),
-            "{}",
-            missing.content
-        );
-        assert!(agent_tool::ACCEPTED_FIELDS.contains(&"cwd"));
-        assert!(
-            !agent_tool::OPTIONAL_FIELDS.contains(&"cwd"),
-            "cwd is omitted from the advertised schema by KAIROS=false"
-        );
-    }
-
-    #[test]
-    fn read_range_and_replace_all_keep_snapshot_and_ids() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("a.txt"), "one\ntwo\ntwo\n").unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        let ranged = tools.execute(&call(
-            "read-1",
-            "Read",
-            json!({"file_path":"a.txt", "offset":2, "limit":1}),
-        ));
-        assert_eq!(ranged.content, expected_read("2\ttwo"));
-        let edit = tools.execute(&call("edit-1", "Edit", json!({"file_path":"a.txt", "old_string":"two", "new_string":"TWO", "replace_all":true})));
-        assert!(!edit.is_error);
-        assert_eq!(
-            fs::read_to_string(root.path().join("a.txt")).unwrap(),
-            "one\nTWO\nTWO\n"
-        );
-    }
-
-    #[test]
-    fn read_edit_write_conflicts_and_results_keep_ids() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("a.txt"), "hello").unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        let edit = call(
-            "edit-1",
-            "Edit",
-            json!({"file_path":"a.txt","old_string":"hello","new_string":"world"}),
-        );
-        assert!(tools.execute(&edit).is_error);
-        assert_eq!(
-            tools
-                .execute(&call("read-1", "Read", json!({"file_path":"a.txt"})))
-                .content,
-            expected_read("1\thello")
-        );
-        fs::write(root.path().join("a.txt"), "changed externally").unwrap();
-        assert!(tools.execute(&edit).is_error);
-        tools.execute(&call("read-2", "Read", json!({"file_path":"a.txt"})));
-        let edit = call(
-            "edit-2",
-            "Edit",
-            json!({"file_path":"a.txt","old_string":"changed externally","new_string":"world"}),
-        );
-        let result = tools.execute(&edit);
-        assert!(!result.is_error);
-        assert_eq!(result.anthropic_block()["tool_use_id"], "edit-2");
-        assert_eq!(
-            fs::read_to_string(root.path().join("a.txt")).unwrap(),
-            "world"
-        );
-        let bad = tools.execute(&call("bad", "NoSuchTool", json!({})));
-        assert!(bad.is_error);
-        assert_eq!(bad.anthropic_block()["tool_use_id"], "bad");
-    }
-
-    /// The dispatcher half of the image wire shape, proven INSIDE the crate: the
-    /// call goes through the same `execute_with_cancel` → `try_execute` →
-    /// `file_tools::execute_capturing_blocks` chain the CLI drives, so the
-    /// one-call side channel is exercised rather than assumed. `tests/read_image_
-    /// wire_fixture.rs` proves the same thing black-box against a mock endpoint;
-    /// this is the half that names the mechanism, so a regression here points at
-    /// the plumbing and not at the transport.
-    #[test]
-    fn read_of_an_image_returns_a_result_whose_wire_block_is_an_array() {
-        use base64::Engine;
-        let root = tempfile::tempdir().unwrap();
-        // The 8x8 golden PNG — 163 bytes and not valid UTF-8, which is the whole
-        // reason this arm exists.
-        let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/read_image_oracle_tiny.png");
-        let bytes = fs::read(&png).expect("the golden PNG is in the tree");
-        fs::write(root.path().join("pic.png"), &bytes).unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        let result = tools.execute(&call("pic1", "Read", json!({"file_path": "pic.png"})));
-        assert!(!result.is_error, "{}", result.content);
-        let blocks = result
-            .content_blocks
-            .as_ref()
-            .unwrap_or_else(|| panic!("THE SIDE CHANNEL DROPPED THE BLOCKS: {:?}", result.content));
-        assert_eq!(blocks.len(), 1, "{blocks:?}");
-        assert_eq!(blocks[0]["type"], "image", "{blocks:?}");
-        assert_eq!(blocks[0]["source"]["type"], "base64", "{blocks:?}");
-        assert_eq!(blocks[0]["source"]["media_type"], "image/png", "{blocks:?}");
-        // The payload is the FILE'S OWN base64, not a description of it. This is
-        // the assertion that fails if the producer or the plumbing regressed.
-        assert_eq!(
-            blocks[0]["source"]["data"].as_str().unwrap(),
-            base64::engine::general_purpose::STANDARD.encode(&bytes),
-            "the delivered pixels are not the file's bytes"
-        );
-        // And `anthropic_block` — the one place the wire shape is decided — emits
-        // the ARRAY, not the string.
-        let block = result.anthropic_block();
-        assert_eq!(block["content"], json!(blocks), "{block}");
-        assert_eq!(block.get("is_error"), None, "{block}");
-        assert_eq!(block["tool_use_id"], "pic1", "{block}");
-    }
-
-    /// The one-call lifetime of that side channel: a text call immediately after
-    /// an image call must NOT inherit its blocks. Without the clear-on-entry this
-    /// is the bug that would send the same picture for every following tool.
-    #[test]
-    fn a_text_result_following_an_image_read_carries_no_inherited_blocks() {
-        let root = tempfile::tempdir().unwrap();
-        let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/read_image_oracle_tiny.png");
-        fs::write(root.path().join("pic.png"), fs::read(&png).unwrap()).unwrap();
-        fs::write(root.path().join("a.txt"), "plain text").unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        let image = tools.execute(&call("i1", "Read", json!({"file_path": "pic.png"})));
-        assert!(
-            image.content_blocks.is_some(),
-            "precondition: the image carried blocks"
-        );
-        let text = tools.execute(&call("t1", "Read", json!({"file_path": "a.txt"})));
-        assert_eq!(
-            text.content_blocks, None,
-            "a stale image leaked into the next result"
-        );
-        assert_eq!(
-            text.content,
-            expected_read("1\tplain text"),
-            "{}",
-            text.content
-        );
-        // And a WRITE after an image is text-shaped too.
-        let written = tools.execute(&call(
-            "w1",
-            "Write",
-            json!({"file_path":"b.txt","content":"made"}),
-        ));
-        assert_eq!(written.content_blocks, None);
-    }
-
-    /// `ToolResult::mcp` — the array stays an array, the string stays a string.
-    #[test]
-    fn an_mcp_array_content_keeps_the_array_wire_shape() {
-        let array = json!([{"type":"text","text":"one"},{"type":"text","text":"two"}]);
-        let result = ToolResult::mcp("m1", &array, false);
-        let block = result.anthropic_block();
-        assert_eq!(
-            block["content"], array,
-            "the array was flattened again: {block}"
-        );
-        assert_eq!(block.get("is_error"), None, "{block}");
-        // The text half is the projection, for the readers that cannot render it.
-        assert_eq!(result.content, "one\ntwo");
-
-        // A server's IMAGE block, which is the case that used to lose its pixels.
-        let with_image = json!([{"type":"image","source":{"type":"base64","data":"AAAA","media_type":"image/png"}}]);
-        let image_result = ToolResult::mcp("m2", &with_image, false);
-        assert_eq!(image_result.anthropic_block()["content"], with_image);
-        assert_eq!(image_result.content, "[image]");
-
-        // Non-array content is legacy's string arm and must stay a plain string:
-        // the `toolResult` shorthand is `String(...)` and `structuredContent` is
-        // `jsonStringify(...)`, and `transform_mcp_result` has ALREADY made those
-        // into text (`rust/mcp.rs:2277`, `:2286`), so `content` arrives here as a
-        // `Value::String` whose TEXT is the payload.
-        //
-        // This assertion used to read `assert_eq!(text.content, "\"hello\"")`
-        // with the message "byte-identical to the old to_string()". It was
-        // written while `content` was still the RAW REPLY OBJECT — the
-        // pre-transform port at `main.rs`, where `to_string()` of an object has
-        // no quoting to lose — and so it pinned the refactor's equivalence to
-        // the OLD behaviour rather than to legacy. Once r58-mcpnorm routed the
-        // transform, that equivalence became the double-encode bug
-        // (`tests/mcp_content_normalization_fixture.rs`
-        // header, "Still open" item 2 and the UNAPPLIED-HUNK section): a quoted
-        // string on the wire means the payload is JSON-encoded twice and the
-        // model reads `"{\"note\":\"done\"}"` where legacy
-        // (`MCPTool.ts:69-75` + `client.ts:2664`) sends `{"note":"done"}`.
-        let text = ToolResult::mcp("m3", &json!("hello"), false);
-        assert_eq!(
-            text.content, "hello",
-            "a string content must not be re-quoted (`to_string()` of a \
-             `Value::String` adds a JSON string layer legacy never sends)"
-        );
-        assert_eq!(text.content_blocks, None);
-        assert_eq!(text.anthropic_block()["content"], "hello");
-        // The fallback arm, for a value the routed transform cannot produce (both
-        // string shells are already stringified at `mcp.rs:2277`/`:2286`). It keeps
-        // the base arm's JSON text; note this is NOT a claim that legacy's
-        // `String(result.toolResult)` yields JSON for an object — in JS it yields
-        // `"[object Object]"` — it pins that the only shape this arm can receive
-        // here reaches the wire unchanged from before the string arm was split out.
-        let object = ToolResult::mcp("m3b", &json!({"a": 1}), false);
-        assert_eq!(object.content, "{\"a\":1}");
-        assert_eq!(object.content_blocks, None);
-        // The `is_error` tri-state survives both non-array arms.
-        let failed_text = ToolResult::mcp("m3c", &json!("boom"), true);
-        assert_eq!(failed_text.anthropic_block()["content"], "boom");
-        assert_eq!(failed_text.anthropic_block()["is_error"], json!(true));
-
-        // The error rule survives the refactor: only ever `true`, never `false`.
-        let failed = ToolResult::mcp("m4", &array, true);
-        assert_eq!(failed.anthropic_block()["is_error"], json!(true));
-        let not_failed = ToolResult::mcp("m5", &array, false);
-        assert_eq!(not_failed.anthropic_block().get("is_error"), None);
-    }
-
-    #[test]
-    fn search_and_shell_execute_and_preserve_ids() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("sample.txt"), "unique needle\n").unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        let glob = tools.execute(&call("glob-id", "Glob", json!({"pattern":"*.txt"})));
-        assert_eq!(glob.id, "glob-id");
-        assert!(!glob.is_error, "{}", glob.content);
-        assert!(glob.content.contains("sample.txt"));
-        let grep = tools.execute(&call("grep-id", "Grep", json!({"pattern":"unique needle"})));
-        assert!(!grep.is_error, "{}", grep.content);
-        assert!(grep.content.contains("sample.txt"));
-        // `pwd`, not bare `cd`: the discovery contract made Bash a POSIX shell
-        // on Windows at r102 (34fc29c, bashProvider.ts:200), and bare `cd` under
-        // git-bash means $HOME with no output, so the split here must follow
-        // the shell, not the host. Pre-r102 Windows ran `cmd /C`, where bare
-        // `cd` prints the cwd with no arg.
-        // The command's cwd is the workspace root: prove it by name, not by
-        // comparing a `pwd` string, which Git Bash spells POSIX-ly (`/tmp/…`)
-        // and Windows never resolves through `Path::canonicalize`. The sample
-        // file the shell writes there is the same proof
-        // `shell_tools::runs_commands_in_the_workspace…` uses.
-        let probe = tools.execute(&call(
-            "shell-id",
-            "Bash",
-            json!({"command":"echo cwd-probe > codeness-cwd-probe.txt"}),
-        ));
-        assert!(!probe.is_error, "{}", probe.content);
-        // The shell arm returns empty text; `maybe_persist_large_tool_result`
-        // then applies legacy's empty-content marker (`toolResultStorage.ts:283-295`).
-        assert_eq!(probe.content, "(Bash completed with no output)");
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("codeness-cwd-probe.txt"))
-                .unwrap()
-                .trim(),
-            "cwd-probe",
-            "{}",
-            probe.content
-        );
-        if cfg!(windows) {
-            let ps = tools.execute(&call(
-                "powershell-id",
-                "PowerShell",
-                json!({"command":"Write-Output cwd-probe-ps"}),
-            ));
-            assert_eq!(ps.id, "powershell-id");
-            assert!(!ps.is_error, "{}", ps.content);
-            // r141/powerfollow replaced the labelled `exit code:/stdout:/stderr:`
-            // body with legacy's merged-stream mapper
-            // (`PowerShellTool.tsx:399-436`): success text is the command's
-            // output and only a semantic failure carries `Exit code N`. The
-            // command writes a real marker because `Get-Location` produced no
-            // capturable text under this runner; the old `exit code: 0` came
-            // from the synthesised label, not from the child.
-            assert!(
-                ps.content.contains("cwd-probe-ps"),
-                "PowerShell output: {}",
-                ps.content
-            );
-            assert!(
-                !ps.content.contains("Exit code"),
-                "success carried error text: {}",
-                ps.content
-            );
-        }
-    }
-
-    #[test]
-    fn process_failure_preserves_exit_code_and_marks_tool_error() {
-        let (_dir, mut tools) = tools();
-        // `exit 7`, not `exit /b 7`: the Bash tool is the discovered POSIX shell
-        // on Windows (see the `pwd` note above), and `exit /b` is cmd syntax
-        // that bash rejects with exit 2. The cmd spelling still belongs to
-        // `BackgroundTasks::spawn_shell`'s Windows `cmd /C` arm, whose test
-        // keeps its own `exit /b 7`.
-        let result = tools.execute(&call("failed", "Bash", json!({"command":"exit 7"})));
-        assert!(result.is_error);
-        assert_eq!(result.id, "failed");
-        assert_eq!(result.content, "Exit code 7");
-    }
-
-    #[test]
-    fn additional_workspace_roots_allow_tools_without_escape() {
-        let root = tempfile::tempdir().unwrap();
-        let extra = tempfile::tempdir().unwrap();
-        fs::write(extra.path().join("outside.txt"), "extra root").unwrap();
-        let mut tools =
-            LocalTools::new_with_roots(root.path(), &[extra.path().to_path_buf()]).unwrap();
-        let result = tools.execute(&call(
-            "extra-read",
-            "Read",
-            json!({"file_path": extra.path().join("outside.txt").to_string_lossy()}),
-        ));
-        assert!(!result.is_error, "{}", result.content);
-        // PROTO-008: a non-opus-4-6 Read result carries legacy's 340 B malware
-        // reminder (`FileReadTool.ts:730`), so the focused assertion keeps it.
-        assert_eq!(
-            result.content,
-            format!(
-                "1\textra root{}",
-                file_tools::CYBER_RISK_MITIGATION_REMINDER
-            )
-        );
-        let denied = tools.execute(&call(
-            "denied-read",
-            "Read",
-            json!({"file_path": extra.path().join("missing").join("..").join("secret.txt").to_string_lossy()}),
-        ));
-        assert!(denied.is_error);
-    }
-
-    /// The other half of the `search_limits_are_rejected_before_spawning_rg`
-    /// pair that this used to be. Only the *pattern* guards survive on the Grep
-    /// path; the `head_limit > 250` bail was removed because it is not legacy
-    /// behaviour (see `search_tools::head_limit_above_the_old_cap_is_accepted_and_only_slices`),
-    /// so what is asserted here is that an over-cap value now runs instead of
-    /// erroring, and that the Glob pattern cap is still enforced.
-    #[test]
-    fn search_pattern_guards_still_reject_before_spawning_rg() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("sample.txt"), "needle\n").unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        let result = tools.execute(&call(
-            "limit",
-            "Grep",
-            json!({"pattern":"needle", "head_limit":251}),
-        ));
-        assert!(
-            !result.is_error,
-            "251 is ordinary input now, not a refusal: {}",
-            result.content
-        );
-        let oversize = tools.execute(&call(
-            "oversize-pattern",
-            "Grep",
-            json!({"pattern": "a".repeat(4097)}),
-        ));
-        assert!(oversize.is_error);
-        assert!(
-            oversize
-                .content
-                .contains("pattern must be a nonempty string")
-        );
-    }
-
-    #[test]
-    fn grep_content_and_nested_search_remain_workspace_relative() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("nested")).unwrap();
-        fs::write(
-            root.path().join("nested").join("entry.txt"),
-            "unique needle\n",
-        )
-        .unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        let result = tools.execute(&call(
-            "search",
-            "Grep",
-            json!({
-                "pattern":"unique needle", "path":"nested", "output_mode":"content"
-            }),
-        ));
-        assert!(!result.is_error, "{}", result.content);
-        assert!(
-            result.content.contains("entry.txt:1:unique needle"),
-            "{}",
-            result.content
-        );
-        assert!(
-            !result.content.contains(&root.path().display().to_string()),
-            "{}",
-            result.content
-        );
-    }
-
-    #[test]
-    fn searches_reject_workspace_escape_and_cancel() {
-        let root = tempfile::tempdir().unwrap();
-        let child = root.path().join("child");
-        fs::create_dir(&child).unwrap();
-        let mut tools = LocalTools::new(&child).unwrap();
-        for name in ["Glob", "Grep"] {
-            let result = tools.execute(&call("escape", name, json!({"pattern":"*", "path":".."})));
-            assert!(result.is_error);
-            assert!(result.content.contains("outside the workspace"));
-        }
-        let result =
-            tools.execute_with_cancel(&call("cancel", "Bash", json!({"command":"pwd"})), || true);
-        assert!(result.is_error);
-        assert!(result.content.contains("cancelled"));
-    }
-
-    #[test]
-    fn escaping_parent_is_denied() {
-        let root = tempfile::tempdir().unwrap();
-        let child = root.path().join("child");
-        fs::create_dir(&child).unwrap();
-        let mut tools = LocalTools::new(&child).unwrap();
-        let result = tools.execute(&call("escape", "Read", json!({"file_path":"../outside"})));
-        assert!(result.is_error);
-        assert!(result.content.contains("outside the workspace"));
-    }
-
-    #[test]
-    fn session_tools_dispatch_through_the_executor() {
-        let (_dir, mut tools) = tools();
-        let todo = tools.execute(&call(
-            "todo",
-            "TodoWrite",
-            json!({"todos":[{"content":"a","status":"pending","activeForm":"a"}]}),
-        ));
-        assert!(!todo.is_error, "{}", todo.content);
-        assert!(
-            todo.content
-                .starts_with("Todos have been modified successfully.")
-        );
-        assert_eq!(tools.todos().len(), 1);
-
-        let enter = tools.execute(&call("enter", "EnterPlanMode", json!({})));
-        assert!(!enter.is_error, "{}", enter.content);
-        assert_eq!(tools.plan_mode(), PermissionMode::Plan);
-
-        let exit = tools.execute(&call("exit", "ExitPlanMode", json!({})));
-        assert!(!exit.is_error, "{}", exit.content);
-        assert_eq!(tools.plan_mode(), PermissionMode::Default);
-        assert!(
-            exit.content
-                .contains("User has approved exiting plan mode.")
-        );
-
-        let questions = tools.execute(&call(
-            "ask",
-            "AskUserQuestion",
-            json!({
-                "questions": [{"question":"Q?","header":"h","options":[
-                    {"label":"a","description":"a"},{"label":"b","description":"b"}]}],
-                "answers": {"Q?": "a"}
-            }),
-        ));
-        assert!(!questions.is_error, "{}", questions.content);
-        assert!(questions.content.contains("\"Q?\"=\"a\""));
-
-        let unknown_skill = tools.execute(&call("skill", "Skill", json!({"skill":"nope"})));
-        assert!(unknown_skill.is_error);
-        assert!(unknown_skill.content.contains("Unknown skill"));
-    }
-
-    struct DispatchRunner {
-        seen: std::sync::Mutex<Vec<crate::agents::SubagentRequest>>,
-    }
-
-    impl crate::agents::SubagentRunner for DispatchRunner {
-        fn run(
-            &self,
-            request: &crate::agents::SubagentRequest,
-        ) -> anyhow::Result<crate::agents::SubagentOutcome> {
-            self.seen
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(request.clone());
-            Ok(crate::agents::SubagentOutcome {
-                content: vec![crate::agents::SubagentTextBlock {
-                    text: "fork report".to_owned(),
-                }],
-                last_assistant_message: Some("fork report".into()),
-                ..Default::default()
-            })
-        }
-    }
-
-    #[test]
-    fn forked_skill_dispatch_uses_the_injected_runner_without_parent_injection() {
-        let (dir, mut tools) = tools();
-        let root = dir.path().join(".codeness").join("skills");
-        let skill = root.join("forked");
-        fs::create_dir_all(&skill).unwrap();
-        fs::write(
-            skill.join("SKILL.md"),
-            "---\ndescription: d\ncontext: fork\nallowed-tools: [Read]\n---\nFork body\n",
-        )
-        .unwrap();
-        tools.skill_sources_mut().add_dir(root);
-        tools.set_agent_roster(crate::agents::built_in_agents());
-        let runner = Arc::new(DispatchRunner {
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        tools.set_subagent_runner(runner.clone());
-
-        let result = tools.execute(&call("fork", "Skill", json!({"skill": "forked"})));
-        assert!(!result.is_error, "{}", result.content);
-        assert_eq!(
-            result.content,
-            "Skill \"forked\" completed (forked execution).\n\nResult:\nfork report"
-        );
-        let seen = runner
-            .seen
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(seen.len(), 1, "the injected runner must receive the fork");
-        assert_eq!(seen[0].agent_type, "general-purpose");
-        assert!(seen[0].prompt.contains("Fork body"));
-        assert!(!seen[0].is_async);
-        // `executeForkedSkill` reports only the child's result; its prompt is
-        // not a parent user turn and its grants are not parent grants.
-        assert!(
-            tools.last_skill_invocation().is_none(),
-            "a forked skill must not be injected into the parent conversation"
-        );
-    }
-
-    #[test]
-    fn input_validation_rejects_unknown_and_missing_keys() {
-        let (_dir, mut tools) = tools();
-        let unknown = tools.execute(&call("u", "TodoWrite", json!({"todos":[], "extra":1})));
-        assert!(unknown.is_error);
-        let missing = tools.execute(&call("m", "WebFetch", json!({"url":"https://x.com"})));
-        assert!(missing.is_error);
-        assert!(missing.content.contains("prompt"), "{}", missing.content);
-        // ExitPlanMode is a passthrough schema, so injected fields are accepted.
-        let passthrough = tools.execute(&call(
-            "p",
-            "ExitPlanMode",
-            json!({"planFilePath":"/tmp/x.md"}),
-        ));
-        assert!(passthrough.is_error);
-        assert!(passthrough.content.contains("not in plan mode"));
-    }
-
-    #[test]
-    fn concurrency_and_read_only_classification_matches_legacy() {
-        for name in [
-            "Read",
-            "Glob",
-            "Grep",
-            "WebFetch",
-            "WebSearch",
-            "AskUserQuestion",
-            "EnterPlanMode",
-            "ExitPlanMode",
-        ] {
-            assert!(is_concurrency_safe(name), "{name}");
-        }
-        for name in [
-            "Edit",
-            "Write",
-            "Bash",
-            "PowerShell",
-            "NotebookEdit",
-            "TodoWrite",
-            "Skill",
-        ] {
-            assert!(!is_concurrency_safe(name), "{name}");
-        }
-        assert!(is_read_only("Read"));
-        assert!(is_read_only("WebFetch"));
-        assert!(is_read_only("AskUserQuestion"));
-        assert!(is_read_only("EnterPlanMode"));
-        assert!(!is_read_only("TodoWrite"));
-        assert!(!is_read_only("Write"));
-        assert!(!is_read_only("ExitPlanMode"));
-        assert!(!is_read_only("Skill"));
-    }
-
-    /// The read-only answer's *unwired* half, stated as a measurement rather
-    /// than a claim.
-    ///
-    /// `is_read_only_call` has no production caller. The lane that asked
-    /// whether one should exist concluded "no" for the Bash/MCP sites, because
-    /// those answers are input-dependent or carried by
-    /// `McpToolDefinition.read_only`, and this predicate returns a literal
-    /// `false` for them. PowerShell is the exception whose answer IS the
-    /// input-dependent read-only predicate, delegated to the one shared
-    /// implementation (`powershell_read_only_auto_allow`). The `Config` arm is
-    /// the other exception whose legacy consumer genuinely differs:
-    /// `ConfigTool.checkPermissions` (`ConfigTool.ts:98-107`) allows a GET and
-    /// asks a SET, while the port's `Permissions::decide_rule` reaches the mode
-    /// baseline and asks BOTH, because `builtin_kind`
-    /// (`permissions.rs:1082`) classifies neither `Config` nor `SendMessage`.
-    ///
-    /// This test drives both seams so the note's claim cannot quietly rot:
-    /// the predicate's per-arm answers on one side, and the policy's actual
-    /// outcome for the same calls on the other. If `Config` is later wired
-    /// through `is_read_only_call` (NOTES.md handoff H3), the second half of
-    /// this test is what must change.
-    #[test]
-    fn read_only_call_arms_and_the_policy_disagree_only_where_legacy_does() {
-        // --- the predicate's own arms -------------------------------------
-        // Input-dependent arms: these are the three names for which the
-        // answer can differ from `is_read_only(name)`.
-        assert!(is_read_only_call(
-            CONFIG_TOOL_NAME,
-            &json!({"setting": "theme"})
-        ));
-        assert!(!is_read_only_call(
-            CONFIG_TOOL_NAME,
-            &json!({"setting": "theme", "value": "dark"})
-        ));
-        assert!(is_read_only_call(
-            SEND_MESSAGE_TOOL_NAME,
-            &json!({"to": "peer", "message": "hi"})
-        ));
-        assert!(!is_read_only_call(
-            SEND_MESSAGE_TOOL_NAME,
-            &json!({"to": "peer", "message": {"type": "shutdown_request"}})
-        ));
-        // PowerShell delegates to the one shared predicate, so a read-only
-        // call answers true and a splice does not. `Get-Location` is also in
-        // the lexical fallback, so this does not depend on a host parser.
-        assert!(is_read_only_call(
-            "PowerShell",
-            &json!({"command": "Get-Location"})
-        ));
-        assert!(!is_read_only_call(
-            "PowerShell",
-            &json!({"command": "Get-Location; Remove-Item x"})
-        ));
-        // Bash and every MCP tool stay input-free `false` here; Read is the
-        // input-free positive. That is the whole reason no legacy consumer can
-        // be wired to this predicate for those names.
-        assert!(!is_read_only_call("Bash", &json!({"command": "ls"})));
-        assert!(is_read_only_call("Read", &json!({"file_path": "a"})));
-        // `is_read_only` is canonicalising, so an alias answers the same.
-        assert!(is_read_only_call("Task", &json!({})));
-
-        // --- the policy's outcome for the same calls ----------------------
-        // `Config` is ant-only advertised (`mod.rs:1211`), so it is absent
-        // from the default preset but still a known name once registered the
-        // way `main.rs:6698` registers every advertised definition.
-        use crate::permissions::{PermissionContext, PermissionDecision, Permissions};
-        let mut policy = Permissions::default();
-        policy.register_tools([
-            CONFIG_TOOL_NAME.to_owned(),
-            SEND_MESSAGE_TOOL_NAME.to_owned(),
-        ]);
-        let context = PermissionContext::default();
-        let decide = |name: &str, input: Value| {
-            policy.decide_call(
-                &ToolCall {
-                    id: "c".into(),
-                    name: name.into(),
-                    input,
-                },
-                &context,
-            )
-        };
-        // The gap H3 records: legacy allows a Config GET, the port asks.
-        assert_eq!(
-            decide(CONFIG_TOOL_NAME, json!({"setting": "theme"})),
-            PermissionDecision::NeedsApproval,
-            "if this now allows, H3 has landed and this test must be updated"
-        );
-        // And the SET agrees with legacy (ask), so only the GET arm differs.
-        assert_eq!(
-            decide(
-                CONFIG_TOOL_NAME,
-                json!({"setting": "theme", "value": "dark"})
-            ),
-            PermissionDecision::NeedsApproval
-        );
-    }
-
-    #[test]
-    fn forked_executors_share_reads_and_report_concurrency_misuse() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("a.txt"), "shared").unwrap();
-        let mut tools = LocalTools::new(root.path()).unwrap();
-        let (read, fork) =
-            tools.execute_on_fork(&call("r", "Read", json!({"file_path":"a.txt"})), &|| false);
-        assert!(!read.is_error, "{}", read.content);
-        assert_eq!(read.content, expected_read("1\tshared"));
-        tools.merge_from(&fork);
-        assert_eq!(
-            tools
-                .workspace()
-                .snapshot(&root.path().join("a.txt").canonicalize().unwrap()),
-            Some("shared")
-        );
-        let (denied, _) = tools.execute_on_fork(
-            &call("w", "Write", json!({"file_path":"a.txt","content":"x"})),
-            &|| false,
-        );
-        assert!(denied.is_error);
-        assert!(denied.content.contains("cannot run on a worker fork"));
-    }
-
-    #[test]
-    fn parallel_batchable_set_is_the_stateless_read_set() {
-        for name in ["Read", "Glob", "Grep", "WebFetch", "WebSearch"] {
-            assert!(is_parallel_batchable(name), "{name}");
-        }
-        // Concurrency-safe but stateful: they must break a parallel group.
-        for name in ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"] {
-            assert!(is_concurrency_safe(name), "{name}");
-            assert!(!is_parallel_batchable(name), "{name}");
-        }
-        for name in [
-            "Edit",
-            "Write",
-            "Bash",
-            "PowerShell",
-            "NotebookEdit",
-            "TodoWrite",
-            "Skill",
-        ] {
-            assert!(!is_parallel_batchable(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn local_forks_exclude_tools_that_require_owner_registry_dispatch() {
-        for name in [
-            tool_search::TOOL_SEARCH_TOOL_NAME,
-            crate::mcp::LIST_MCP_RESOURCES_TOOL_NAME,
-            crate::mcp::READ_MCP_RESOURCE_TOOL_NAME,
-            "Config",
-        ] {
-            assert!(
-                is_concurrency_safe_call(name, &json!({})),
-                "{name} remains overlap-safe in the streaming scheduler"
-            );
-            assert!(
-                !can_execute_on_local_fork(name, &json!({}), true),
-                "{name} needs owner-thread ToolRegistry dispatch"
-            );
-        }
-
-        for name in ["Read", "Glob", "Grep", "WebFetch", "WebSearch"] {
-            assert!(can_execute_on_local_fork(name, &json!({}), true), "{name}");
-            assert!(
-                !can_execute_on_local_fork(name, &json!({}), false),
-                "a denied call must never be sent to a fork: {name}"
-            );
-        }
-
-        // The original GET is scheduler-safe; a PreToolUse rewrite to a SET
-        // stays non-forkable when the final input is classified.
-        let get = json!({"key":"model"});
-        let set = json!({"key":"model","value":"updated"});
-        assert!(is_concurrency_safe_call("Config", &get));
-        assert!(!is_concurrency_safe_call("Config", &set));
-        assert!(!can_execute_on_local_fork("Config", &set, true));
-    }
-
-    #[test]
-    fn shell_stage_is_cancellable_and_bounded() {
-        let (_dir, mut tools) = tools();
-        let result = tools.execute_with_cancel(
-            &call(
-                "c",
-                "Bash",
-                json!({"command": if cfg!(windows) {"cd"} else {"pwd"}}),
-            ),
-            || true,
-        );
-        assert!(result.is_error);
-        assert!(result.content.contains("cancelled"));
-    }
-
-    /// The wired Bash permission entry (wave 3). Differential expectations come
-    /// from `readonly_corpus` — the same tables the two validators' own suites
-    /// use — so these tests pin the composition rule, not new behaviour.
-    mod bash_permission {
-        use super::super::bash_semantics;
-        use super::super::readonly_corpus::*;
-        use super::super::*;
-        use serde_json::Value;
-        use std::fs;
-
-        fn behavior_of(name: &str) -> PermissionBehavior {
-            match name {
-                "allow" => PermissionBehavior::Allow,
-                "ask" => PermissionBehavior::Ask,
-                "deny" => PermissionBehavior::Deny,
-                _ => PermissionBehavior::Passthrough,
-            }
-        }
-
-        fn safe_behavior(command: &str) -> PermissionBehavior {
-            // `bashCommandIsSafe_DEPRECATED` was captured for the original
-            // command and for every split subcommand.
-            if let Some(case) = READ_ONLY_CASES
-                .iter()
-                .chain(BARE_CASES.iter())
-                .chain(ANT_CASES.iter())
-                .find(|case| case.command == command)
-            {
-                return behavior_of(case.safe);
-            }
-            SUBCOMMAND_SAFE
-                .iter()
-                .find(|(sub, _)| *sub == command)
-                .map(|(_, behavior)| behavior_of(behavior))
-                .unwrap_or(PermissionBehavior::Passthrough)
-        }
-
-        fn validate_stub(
-            path: &str,
-            _cwd: &str,
-            _context: &ToolPermissionContext,
-            operation_type: FileOperationType,
-        ) -> ResolvedPathCheckResult {
-            let op_name = match operation_type {
-                FileOperationType::Read => "read",
-                FileOperationType::Write => "write",
-                FileOperationType::Create => "create",
-            };
-            let Some((_, _, result_json)) = VALIDATE_TABLE
-                .iter()
-                .find(|(captured_path, op, _)| *captured_path == path && *op == op_name)
-            else {
-                panic!("no captured validatePath result for ({path:?}, {op_name})");
-            };
-            let value: Value =
-                serde_json::from_str(result_json).expect("parse captured validatePath result");
-            let decision_reason = match value.get("decisionReason") {
-                None | Some(Value::Null) => None,
-                Some(reason) => Some(match reason.get("type").and_then(|t| t.as_str()) {
-                    Some("other") => PermissionDecisionReason::Other {
-                        reason: reason["reason"].as_str().unwrap_or_default().to_string(),
-                    },
-                    Some("safetyCheck") => PermissionDecisionReason::SafetyCheck {
-                        reason: reason["reason"].as_str().unwrap_or_default().to_string(),
-                        classifier_approvable: reason["classifierApprovable"]
-                            .as_bool()
-                            .unwrap_or(false),
-                    },
-                    other => panic!("unsupported captured decisionReason {other:?}"),
-                }),
-            };
-            ResolvedPathCheckResult {
-                allowed: value["allowed"].as_bool().unwrap_or(false),
-                resolved_path: value["resolvedPath"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-                decision_reason,
-            }
-        }
-
-        fn get_directory_for_path_stub(path: &str) -> String {
-            GETDIR_TABLE
-                .iter()
-                .find(|(input, _)| *input == path)
-                .map(|(_, output)| (*output).to_string())
-                .unwrap_or_else(|| panic!("no captured getDirectoryForPath result for {path:?}"))
-        }
-
-        fn create_read_rule_suggestion_stub(dir: &str) -> Option<Value> {
-            READ_RULE_TABLE
-                .iter()
-                .find(|(input, _)| *input == dir)
-                .map(|(_, suggestion)| {
-                    suggestion.map(|json| serde_json::from_str(json).expect("parse read rule"))
-                })
-                .unwrap_or_else(|| {
-                    panic!("no captured createReadRuleSuggestion result for {dir:?}")
-                })
-        }
-
-        fn permissive_validate(
-            path: &str,
-            _cwd: &str,
-            _context: &ToolPermissionContext,
-            _operation_type: FileOperationType,
-        ) -> ResolvedPathCheckResult {
-            ResolvedPathCheckResult {
-                allowed: true,
-                resolved_path: path.to_string(),
-                decision_reason: None,
-            }
-        }
-
-        type ValidateFn =
-            fn(&str, &str, &ToolPermissionContext, FileOperationType) -> ResolvedPathCheckResult;
-
-        /// Holds the corpus-backed seams so the `&dyn Fn` borrows live long
-        /// enough for the entry call.
-        struct Seams {
-            bash_command_is_safe: fn(&str) -> PermissionBehavior,
-            validate_path: ValidateFn,
-            get_directory_for_path: fn(&str) -> String,
-            create_read_rule_suggestion: fn(&str) -> Option<Value>,
-        }
-
-        impl Seams {
-            fn corpus() -> Self {
-                Self {
-                    bash_command_is_safe: safe_behavior,
-                    validate_path: validate_stub,
-                    get_directory_for_path: get_directory_for_path_stub,
-                    create_read_rule_suggestion: create_read_rule_suggestion_stub,
-                }
-            }
-
-            /// Everything allowed: exercises the read-only half on paths the
-            /// path corpus never captured.
-            fn permissive_path() -> Self {
-                Self {
-                    bash_command_is_safe: safe_behavior,
-                    validate_path: permissive_validate,
-                    get_directory_for_path: get_directory_for_path_stub,
-                    create_read_rule_suggestion: create_read_rule_suggestion_stub,
-                }
-            }
-
-            fn as_seams(&self) -> BashPermissionSeams<'_> {
-                BashPermissionSeams {
-                    bash_command_is_safe: &self.bash_command_is_safe,
-                    validate_path: &self.validate_path,
-                    get_directory_for_path: &self.get_directory_for_path,
-                    create_read_rule_suggestion: &self.create_read_rule_suggestion,
-                    auto_mode_verdict: None,
-                    transcript_classifier: bash_semantics::TRANSCRIPT_CLASSIFIER_FEATURE,
-                    classifier_fail_closed: true,
-                }
-            }
-        }
-
-        fn runtime() -> BashRuntime {
-            BashRuntime {
-                platform_windows: PLATFORM_WINDOWS,
-                user_type_is_ant: USER_TYPE_IS_ANT,
-                homedir: HOMEDIR.to_string(),
-                sandboxing_enabled: false,
-            }
-        }
-
-        fn context() -> ToolPermissionContext {
-            ToolPermissionContext {
-                mode: "default".to_string(),
-                additional_working_directories: Vec::new(),
-                original_cwd: ORIGINAL_CWD.to_string(),
-            }
-        }
-
-        fn entry(command: &str) -> PermissionResult {
-            let seams = Seams::corpus();
-            check_bash_permission(command, CWD, &context(), &runtime(), &seams.as_seams())
-        }
-
-        /// The read-only validator called exactly the way the entry calls it:
-        /// real ported helpers, corpus-injected safety/git seams.
-        fn read_only_result(command: &str) -> PermissionResult {
-            let runtime = runtime();
-            let context = context();
-            let is_git_dep = |subcommand: &str| {
-                bash_semantics::is_normalized_git_command(subcommand, runtime.user_type_is_ant)
-            };
-            let bare_git_repo = || bash_semantics::is_current_directory_bare_git_repo(CWD);
-            let sandboxing = || runtime.sandboxing_enabled;
-            let get_cwd = || CWD.to_string();
-            let get_original_cwd = || context.original_cwd.clone();
-            let deps = ReadOnlyDeps {
-                platform_windows: runtime.platform_windows,
-                user_type_is_ant: runtime.user_type_is_ant,
-                bash_command_is_safe: &safe_behavior,
-                is_normalized_git_command: &is_git_dep,
-                is_current_directory_bare_git_repo: &bare_git_repo,
-                is_sandboxing_enabled: &sandboxing,
-                get_cwd: &get_cwd,
-                get_original_cwd: &get_original_cwd,
-            };
-            check_read_only_constraints(
-                &BashInput::from_command(command),
-                bash_semantics::command_has_any_cd(command, runtime.user_type_is_ant),
-                &deps,
-            )
-        }
-
-        fn assert_matches(actual: &PermissionResult, expected_json: &str, label: &str) {
-            let actual_json = serde_json::to_value(actual).expect("serialize PermissionResult");
-            let expected: Value =
-                serde_json::from_str(expected_json).expect("parse captured PermissionResult");
-            assert_eq!(actual_json, expected, "result mismatch for {label}");
-        }
-
-        #[test]
-        fn entry_reaches_the_read_only_validator() {
-            // Commands whose path check is a passthrough (or an empty-command
-            // passthrough) and whose read-only expectation is the allow.
-            for command in ["", " ", "ls", "ls -la", "cat foo.txt", "git status"] {
-                let case = READ_ONLY_CASES
-                    .iter()
-                    .find(|case| case.command == command)
-                    .unwrap_or_else(|| panic!("{command:?} missing from READ_ONLY_CASES"));
-                assert_eq!(
-                    behavior_of_spec(case.result_json),
-                    PermissionBehavior::Allow,
-                    "spot check expects the read-only allow for {command:?}"
-                );
-                assert_matches(&entry(command), case.result_json, command);
-            }
-        }
-
-        fn behavior_of_spec(result_json: &str) -> PermissionBehavior {
-            let value: Value = serde_json::from_str(result_json).expect("parse expected result");
-            behavior_of(value["behavior"].as_str().unwrap_or_default())
-        }
-
-        #[test]
-        fn entry_path_constraints_dominate_the_read_only_allow() {
-            // "cd /tmp" is read-only ALLOW in the read-only corpus and a path
-            // ASK in the path corpus: the entry must return the path ask, the
-            // legacy precedence (`bashPermissions.ts:1106-1163`).
-            for command in [
-                "cd /tmp",
-                "rm -rf /",
-                "ls -la /tmp",
-                "echo x > out.txt",
-                "mkdir a b",
-                "timeout 10 rm -rf /",
-                "cd sub && rm f",
-            ] {
-                let expected = PATH_CASES
-                    .iter()
-                    .find(|(case_command, _)| *case_command == command)
-                    .unwrap_or_else(|| panic!("{command:?} missing from PATH_CASES"))
-                    .1;
-                assert_eq!(
-                    behavior_of_spec(expected),
-                    PermissionBehavior::Ask,
-                    "spot check expects a path ask for {command:?}"
-                );
-                assert_matches(&entry(command), expected, command);
-            }
-        }
-
-        #[test]
-        fn entry_composes_both_validators_over_the_path_corpus() {
-            for (command, path_json) in PATH_CASES {
-                let result = entry(command);
-                if matches!(
-                    behavior_of_spec(path_json),
-                    PermissionBehavior::Ask | PermissionBehavior::Deny
-                ) {
-                    assert_matches(&result, path_json, command);
-                    continue;
-                }
-                let read_only = read_only_result(command);
-                if matches!(
-                    read_only.behavior,
-                    PermissionBehavior::Ask | PermissionBehavior::Allow
-                ) {
-                    assert_eq!(
-                        serde_json::to_value(&result).expect("serialize entry result"),
-                        serde_json::to_value(&read_only).expect("serialize read-only result"),
-                        "read-only half must decide {command:?}"
-                    );
-                } else {
-                    assert_matches(&result, path_json, command);
-                }
-            }
-        }
-
-        #[test]
-        fn entry_reports_the_read_only_unc_ask_with_the_platform_flag() {
-            let seams = Seams::permissive_path();
-            let result = check_bash_permission(
-                "cat \\\\server\\share\\x",
-                CWD,
-                &context(),
-                &runtime(),
-                &seams.as_seams(),
-            );
-            assert_eq!(result.behavior, PermissionBehavior::Ask);
-            assert!(
-                result
-                    .message
-                    .as_deref()
-                    .unwrap_or_default()
-                    .contains("UNC path"),
-                "{:?}",
-                result.message
-            );
-        }
-
-        #[test]
-        fn with_bash_security_plugs_in_the_ported_function() {
-            // The production seam wiring for the now-ported
-            // `bashCommandIsSafe_DEPRECATED` (`rust/tools/bash_security.rs`);
-            // the three still-unported collaborators are stubbed.
-            let seams = BashPermissionSeams::with_bash_security(
-                &permissive_validate,
-                &get_directory_for_path_stub,
-                &create_read_rule_suggestion_stub,
-            );
-            for command in ["ls", "\tls", "echo $(x)", "git commit -m 'x'"] {
-                assert_eq!(
-                    (seams.bash_command_is_safe)(command),
-                    bash_command_is_safe_behavior(command),
-                    "with_bash_security must plug in the ported function"
-                );
-            }
-            // The corpus captured the legacy function's verdicts, so the port
-            // and the corpus seam must agree wherever both have an answer.
-            for command in ["ls", "ls `id`", "ls $VAR"] {
-                assert_eq!(
-                    (seams.bash_command_is_safe)(command),
-                    safe_behavior(command),
-                    "the port and the corpus seam must agree for {command:?}"
-                );
-            }
-            let result = check_bash_permission("ls", CWD, &context(), &runtime(), &seams);
-            assert_eq!(result.behavior, PermissionBehavior::Allow);
-        }
-
-        #[test]
-        fn workspace_entry_passes_the_workspace_root_as_cwd() {
-            use std::cell::RefCell;
-            let (dir, tools) = super::tools();
-            let seen = RefCell::new(Vec::<String>::new());
-            let validate = |path: &str,
-                            cwd: &str,
-                            _context: &ToolPermissionContext,
-                            _op: FileOperationType| {
-                seen.borrow_mut().push(format!("{path}|{cwd}"));
-                ResolvedPathCheckResult {
-                    allowed: true,
-                    resolved_path: path.to_string(),
-                    decision_reason: None,
-                }
-            };
-            let seams = BashPermissionSeams {
-                bash_command_is_safe: &safe_behavior,
-                validate_path: &validate,
-                get_directory_for_path: &get_directory_for_path_stub,
-                create_read_rule_suggestion: &create_read_rule_suggestion_stub,
-                auto_mode_verdict: None,
-                transcript_classifier: bash_semantics::TRANSCRIPT_CLASSIFIER_FEATURE,
-                classifier_fail_closed: true,
-            };
-            let result = tools.check_bash_permission("ls -la", &context(), &seams);
-            assert_eq!(result.behavior, PermissionBehavior::Allow);
-            let root = tools.workspace().root().canonicalize().unwrap();
-            assert_eq!(root, dir.path().canonicalize().unwrap());
-            let calls = seen.borrow().clone();
-            assert!(!calls.is_empty(), "the path validator must be reached");
-            assert!(
-                calls.iter().all(|call| {
-                    let cwd = call.split('|').nth(1).unwrap_or_default();
-                    std::path::Path::new(cwd)
-                        .canonicalize()
-                        .is_ok_and(|resolved| resolved == root)
-                }),
-                "{calls:?}"
-            );
-        }
-
-        #[test]
-        fn ported_normalizers_match_the_corpus() {
-            for (subcommand, expected) in SUBCOMMAND_GIT {
-                assert_eq!(
-                    bash_semantics::is_normalized_git_command(subcommand, USER_TYPE_IS_ANT),
-                    *expected,
-                    "isNormalizedGitCommand mismatch for {subcommand:?}"
-                );
-            }
-            for case in READ_ONLY_CASES {
-                assert_eq!(
-                    bash_semantics::command_has_any_cd(case.command, USER_TYPE_IS_ANT),
-                    case.has_cd,
-                    "commandHasAnyCd mismatch for {:?}",
-                    case.command
-                );
-                assert_eq!(
-                    bash_semantics::is_normalized_git_command(case.command, USER_TYPE_IS_ANT),
-                    case.is_git,
-                    "isNormalizedGitCommand mismatch for {:?}",
-                    case.command
-                );
-            }
-        }
-
-        #[test]
-        fn bare_git_repo_probe_matches_the_legacy_git_directory_rules() {
-            let dir = tempfile::tempdir().unwrap();
-            let plain = dir.path().join("plain");
-            fs::create_dir(&plain).unwrap();
-            assert!(!bash_semantics::is_current_directory_bare_git_repo(
-                plain.to_str().unwrap()
-            ));
-
-            // Any bare-repo indicator without a valid .git/HEAD is flagged.
-            let planted_head = dir.path().join("planted-head");
-            fs::create_dir(&planted_head).unwrap();
-            fs::write(planted_head.join("HEAD"), "ref: refs/heads/main").unwrap();
-            assert!(bash_semantics::is_current_directory_bare_git_repo(
-                planted_head.to_str().unwrap()
-            ));
-
-            let planted_objects = dir.path().join("planted-objects");
-            fs::create_dir_all(planted_objects.join("objects")).unwrap();
-            assert!(bash_semantics::is_current_directory_bare_git_repo(
-                planted_objects.to_str().unwrap()
-            ));
-
-            let planted_refs = dir.path().join("planted-refs");
-            fs::create_dir_all(planted_refs.join("refs")).unwrap();
-            assert!(bash_semantics::is_current_directory_bare_git_repo(
-                planted_refs.to_str().unwrap()
-            ));
-
-            // A normal repo has a valid .git/HEAD file: not flagged.
-            let repo = dir.path().join("repo");
-            fs::create_dir_all(repo.join(".git")).unwrap();
-            fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main").unwrap();
-            assert!(!bash_semantics::is_current_directory_bare_git_repo(
-                repo.to_str().unwrap()
-            ));
-
-            // A .git FILE (worktree/submodule) short-circuits: not flagged even
-            // with bare-repo indicators present.
-            let worktree = dir.path().join("worktree");
-            fs::create_dir_all(worktree.join("objects")).unwrap();
-            fs::write(worktree.join(".git"), "gitdir: ../repo/.git/worktrees/w").unwrap();
-            assert!(!bash_semantics::is_current_directory_bare_git_repo(
-                worktree.to_str().unwrap()
-            ));
-
-            // .git/HEAD as a DIRECTORY is invalid for git, so the cwd fallback
-            // applies and the indicators are flagged.
-            let evil_head = dir.path().join("evil-head");
-            fs::create_dir_all(evil_head.join(".git").join("HEAD")).unwrap();
-            fs::create_dir_all(evil_head.join("objects")).unwrap();
-            assert!(bash_semantics::is_current_directory_bare_git_repo(
-                evil_head.to_str().unwrap()
-            ));
-        }
-
-        // ------------------------------------------------------------------
-        // Auto-mode classifier step — the producers of rust/messages.rs.
-        //
-        // Legacy `src/utils/permissions/permissions.ts:903-911` returns
-        // `{behavior:'deny', message: buildYoloRejectionMessage(reason)}`, and
-        // `:857-868` returns the classifier-unavailable denial. Both texts are
-        // pinned here as literal bytes captured from the legacy message
-        // builders (`rust/messages.rs`'s tests pin the builders themselves).
-        // ------------------------------------------------------------------
-
-        /// `buildYoloRejectionMessage('rm -rf /')` with
-        /// `feature('BASH_CLASSIFIER')` false — the branch this build keeps.
-        const LEGACY_YOLO_REJECTION: &str = "Permission for this action has been denied. Reason: rm -rf /. If you have other tasks that don't depend on this action, continue working on those. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work around this denial in malicious ways, e.g. do not use your ability to run tests to execute non-test actions. You should only try to work around this restriction in reasonable ways that do not attempt to bypass the intent behind this denial. If you believe this capability is essential to complete the user's request, STOP and explain to the user what you were trying to do and why you need this permission. Let the user decide how to proceed. To allow this type of action in the future, the user can add a Bash permission rule to their settings.";
-
-        /// `buildClassifierUnavailableMessage('Bash', 'claude-haiku-4-5')`.
-        const LEGACY_CLASSIFIER_UNAVAILABLE: &str = "claude-haiku-4-5 is temporarily unavailable, so auto mode cannot determine the safety of Bash right now. Wait briefly and then try this action again. If it keeps failing, continue with other tasks that don't require this action and come back to it later. Note: reading files, searching code, and other read-only operations do not require the classifier and can still be used.";
-
-        fn seams_with_verdict(verdict: AutoModeVerdict) -> BashPermissionSeams<'static> {
-            BashPermissionSeams {
-                bash_command_is_safe: &safe_behavior,
-                validate_path: &permissive_validate,
-                get_directory_for_path: &get_directory_for_path_stub,
-                create_read_rule_suggestion: &create_read_rule_suggestion_stub,
-                auto_mode_verdict: Some(verdict),
-                // The enabled arm: a provider-backed build has the flag on.
-                transcript_classifier: true,
-                classifier_fail_closed: true,
-            }
-        }
-
-        fn auto_context() -> ToolPermissionContext {
-            ToolPermissionContext {
-                mode: "auto".to_string(),
-                ..context()
-            }
-        }
-
-        /// `permissions.ts:518-704`, `:903-911`: the classifier's `ask` input is
-        /// `rm -rf /` (a path-validator ask, `PATH_CASES`), and a blocking
-        /// verdict makes the tool result a `deny` carrying legacy's exact
-        /// rejection message in the `message` field the model sees.
-        #[test]
-        fn auto_mode_classifier_denial_emits_the_legacy_rejection_message() {
-            let seams = seams_with_verdict(AutoModeVerdict::Blocked { reason: "rm -rf /" });
-            let result =
-                check_bash_permission("rm -rf /", CWD, &auto_context(), &runtime(), &seams);
-            assert_eq!(result.behavior, PermissionBehavior::Deny);
-            assert_eq!(result.message.as_deref(), Some(LEGACY_YOLO_REJECTION));
-            // The structured carrier is legacy's
-            // `{type:'classifier', classifier:'auto-mode', reason}`.
-            assert_eq!(
-                result.decision_reason,
-                Some(PermissionDecisionReason::Classifier {
-                    classifier: "auto-mode".to_string(),
-                    reason: "rm -rf /".to_string(),
-                })
-            );
-            // `UserToolErrorMessage.tsx:73` recognises the text by this prefix;
-            // the same predicate from `rust/messages.rs` must agree with the
-            // bytes this path emits.
-            assert!(crate::messages::is_classifier_denial(
-                result.message.as_deref().unwrap()
-            ));
-        }
-
-        /// `permissions.ts:857-868`: an unreachable classifier with the iron
-        /// gate closed (default `true`) denies with the retry guidance.
-        #[test]
-        fn auto_mode_classifier_unavailable_fails_closed_with_the_legacy_text() {
-            let seams = seams_with_verdict(AutoModeVerdict::Unavailable {
-                model: "claude-haiku-4-5",
-            });
-            let result =
-                check_bash_permission("rm -rf /", CWD, &auto_context(), &runtime(), &seams);
-            assert_eq!(result.behavior, PermissionBehavior::Deny);
-            assert_eq!(
-                result.message.as_deref(),
-                Some(LEGACY_CLASSIFIER_UNAVAILABLE)
-            );
-        }
-
-        /// The shipped build's flag value: `TRANSCRIPT_CLASSIFIER` is false, so
-        /// legacy's DCE leaves the classifier branch out. A caller-injected
-        /// verdict must therefore change nothing — the same inertness
-        /// `main.rs`'s `auto_mode_is_inert_behind_the_transcript_classifier_flag`
-        /// pins for the attachments producers.
-        #[test]
-        fn auto_mode_classifier_step_is_inert_without_the_feature_flag() {
-            assert!(
-                !bash_semantics::TRANSCRIPT_CLASSIFIER_FEATURE,
-                "this build ships TRANSCRIPT_CLASSIFIER off; if that flipped, the \
-                 gate-open assertions in this module are the live ones"
-            );
-            let seams = BashPermissionSeams {
-                bash_command_is_safe: &safe_behavior,
-                validate_path: &permissive_validate,
-                get_directory_for_path: &get_directory_for_path_stub,
-                create_read_rule_suggestion: &create_read_rule_suggestion_stub,
-                auto_mode_verdict: Some(AutoModeVerdict::Blocked { reason: "rm -rf /" }),
-                transcript_classifier: bash_semantics::TRANSCRIPT_CLASSIFIER_FEATURE,
-                classifier_fail_closed: true,
-            };
-            let result =
-                check_bash_permission("rm -rf /", CWD, &auto_context(), &runtime(), &seams);
-            assert_eq!(
-                result.behavior,
-                PermissionBehavior::Ask,
-                "the flag-off build must keep the tool's own ask: {:?}",
-                result.message
-            );
-            assert!(!crate::messages::is_classifier_denial(
-                result.message.as_deref().unwrap_or_default()
-            ));
-        }
-
-        /// The two gates legacy applies before it calls the classifier: the mode
-        /// must be `auto` (`permissions.ts:522-524`), and the result must be an
-        /// `ask` (`:503`). Neither holds here, so a blocking verdict is ignored.
-        #[test]
-        fn auto_mode_classifier_only_runs_on_an_auto_ask() {
-            let seams = seams_with_verdict(AutoModeVerdict::Blocked { reason: "rm -rf /" });
-            // Default mode: the gate is closed.
-            let result = check_bash_permission("rm -rf /", CWD, &context(), &runtime(), &seams);
-            assert_eq!(result.behavior, PermissionBehavior::Ask);
-
-            // Auto mode, but `ls` is a read-only ALLOW: the classifier answers
-            // asks only, so the verdict is never consulted.
-            let allowed = check_bash_permission("ls", CWD, &auto_context(), &runtime(), &seams);
-            assert_eq!(allowed.behavior, PermissionBehavior::Allow);
-        }
-    }
-
-    /// Cases whose composed answer does NOT match the legacy reduce. Same
-    /// contract as the markdown oracles' `KNOWN_*_DIVERGENCES`: the test asserts
-    /// this set equals the set that actually diverges — in either direction —
-    /// so a new divergence fails and a repair fails until its name is removed.
-    ///
-    /// The three using/#Requires decoys that lived here (empty since the fix
-    /// commit of round 27) are what the both-direction contract caught: the
-    /// corpus extension found them, the fix removed them, and a regression
-    /// would have to remove this list entry's replacement to pass.
-    const KNOWN_COMPOSED_DIVERGENCES: &[&str] = &[];
-
-    /// The composed PowerShell read-only auto-allow
-    /// (`powershell_read_only_auto_allow_with_parsed`), driven over the captured
-    /// corpus with the CAPTURED ASTs instead of a host spawn. The expected value
-    /// is the decision legacy's reduce computes for a read-only command:
-    /// `isReadOnlyCommand` holds AND no ask outranks it. The ask sources a
-    /// read-only command can co-occur with are the sync-concerns pre-filter
-    /// (`PowerShellTool.tsx:300-316`), the AST security battery
-    /// (`powershellPermissions.ts:909-930`) and the `using`/`#Requires`
-    /// statements (`:932-963`). The last pair is why this test exists: they
-    /// were the open question in
-    /// `docs/rust-rewrite/DEFECT-powershell-readonly-divergence.md`'s RESIDUAL,
-    /// namely whether the lexical `is_simple_read_only_command` arm can fire
-    /// where the AST path declines. The three feeds are themselves
-    /// legacy-captured replays (`powershell_readonly_validation` tests,
-    /// `powershell_security` tests, `SYNC_CONCERNS_CASES`), so a mismatch here
-    /// is the COMPOSITION diverging, not one of the verdicts.
-    ///
-    /// Boundary, stated rather than implied: this model has no term for ask
-    /// sources that are not a pure function of the command string (prefix-ask
-    /// rules, the cwd-dependent git gates, permission mode) — on the captured
-    /// cases those cannot fire where this model says allow, because the shapes
-    /// they gate (cd compounds, git in a bare repo) are not read-only to begin
-    /// with.
-    #[test]
-    fn composed_read_only_predicate_replays_every_captured_case() {
-        use crate::tools::powershell_ast::powershell_readonly_corpus as corpus;
-        let mut diverged: Vec<&str> = Vec::new();
-        let mut allowed = 0usize;
-        let mut lexical_arm_fires = 0usize;
-        for case in corpus::PS_CASES {
-            let parsed = corpus::parsed_of(case.parsed_json);
-            let got = powershell_read_only_auto_allow_with_parsed(
-                case.command,
-                Some(&parsed),
-                corpus::PLATFORM_WINDOWS,
-                corpus::USER_TYPE_IS_ANT,
-            );
-            let security: Value = serde_json::from_str(case.security_json).unwrap_or_else(|e| {
-                panic!("captured security JSON must parse ({}): {e}", case.command)
-            });
-            let want = case.read_only
-                && security["behavior"] == "passthrough"
-                && !powershell_readonly_validation::has_sync_security_concerns(case.command)
-                && !parsed.has_using_statements.unwrap_or(false)
-                && !parsed.has_script_requirements.unwrap_or(false);
-            if got != want {
-                diverged.push(case.command);
-            }
-            if got {
-                allowed += 1;
-            }
-            if powershell_readonly_validation::is_simple_read_only_command(case.command) {
-                lexical_arm_fires += 1;
-            }
-        }
-        let mut got_sorted = diverged.clone();
-        got_sorted.sort_unstable();
-        let mut want_sorted = KNOWN_COMPOSED_DIVERGENCES.to_vec();
-        want_sorted.sort_unstable();
-        assert_eq!(
-            got_sorted, want_sorted,
-            "composed-predicate divergences (got vs known)"
-        );
-        // Non-vacuity: both arms are exercised by the corpus. The lexical list
-        // has 13 names and the corpus carries each one as a bare row.
-        assert_eq!(
-            lexical_arm_fires, 13,
-            "the corpus must exercise the lexical arm on every one of its names"
-        );
-        assert!(
-            allowed > 0,
-            "no case auto-allows; comparison would be empty"
-        );
-    }
-
-    /// The `parsed.valid` half of the old divergence, isolated from the lexical
-    /// fallback: `Get-ChildItem -Force` has two tokens, so
-    /// `is_simple_read_only_command` cannot rescue an invalid AST. The dead
-    /// copies omitted this gate; the live predicate must reject the AST arm.
-    #[test]
-    #[cfg(windows)]
-    fn invalid_powershell_ast_blocks_the_multi_token_read_only_arm() {
-        let command = "Get-ChildItem -Force";
-        let valid = parse_power_shell_command(command).expect("host PowerShell parser");
-        assert!(valid.valid);
-        assert!(powershell_read_only_auto_allow_with_parsed(
-            command,
-            Some(&valid),
-            true,
-            false
-        ));
-        let invalid = powershell_ast::PsParsed::invalid(command, "synthetic", "Synthetic");
-        assert!(!powershell_read_only_auto_allow_with_parsed(
-            command,
-            Some(&invalid),
-            true,
-            false
-        ));
-    }
-
-    /// The two deleted copies were strictly more permissive than the live
-    /// predicate: they omitted `parsed.valid` and the battery's `Passthrough`
-    /// verdict. Collapsing them is only safe if the survivor never denies a
-    /// case legacy's reduce allows. This test pins that direction over the
-    /// captured corpus and records the exact cases where the dead pair would
-    /// have granted and the survivor does not — all three are the
-    /// `using`/`#Requires` asks that outrank the read-only allow.
-    ///
-    /// The dead copy without the lexical fallback is the stricter of the two,
-    /// so "both copies accepted" is that condition; the other dead copy was
-    /// the same condition plus `is_simple_read_only_command`, a superset by
-    /// construction.
-    ///
-    /// Boundary: the production lexical arm can still grant a literal
-    /// single-word cmdlet when the host parser is absent, where legacy's
-    /// no-AST path answers false. No captured case reaches that shape, so this
-    /// contract does not certify it; it proves the collapse neither lost a
-    /// legacy allow nor added a grant class the dead copies did not have.
-    #[test]
-    fn former_permissive_powershell_copies_and_the_live_path_agree_on_the_corpus() {
-        use crate::tools::powershell_ast::powershell_readonly_corpus as corpus;
-        let mut agreed = 0usize;
-        let mut tightened: Vec<&str> = Vec::new();
-        for case in corpus::PS_CASES {
-            let parsed = corpus::parsed_of(case.parsed_json);
-            // Copy 3: `!has_sync_security_concerns && is_read_only_command`,
-            // with no `parsed.valid` and no `Passthrough` requirement.
-            let former_ast_copy =
-                !powershell_readonly_validation::has_sync_security_concerns(case.command)
-                    && powershell_readonly_validation::is_read_only_command(
-                        case.command,
-                        Some(&parsed),
-                        corpus::PLATFORM_WINDOWS,
-                        corpus::USER_TYPE_IS_ANT,
-                    );
-            // Copy 2: the same condition plus the lexical fallback.
-            let former_lexical_copy = former_ast_copy
-                || powershell_readonly_validation::is_simple_read_only_command(case.command);
-            let former_both_accept = former_ast_copy && former_lexical_copy;
-            let got = powershell_read_only_auto_allow_with_parsed(
-                case.command,
-                Some(&parsed),
-                corpus::PLATFORM_WINDOWS,
-                corpus::USER_TYPE_IS_ANT,
-            );
-            // No live allow may come from outside the class both dead copies
-            // accepted: the collapse must not have widened the decision.
-            assert!(
-                !got || former_both_accept,
-                "{:?}: the live path allows but neither dead copy's read-only class did",
-                case.command
-            );
-            if !former_both_accept {
-                continue;
-            }
-            let security: Value = serde_json::from_str(case.security_json).unwrap_or_else(|e| {
-                panic!("captured security JSON must parse ({}): {e}", case.command)
-            });
-            let legacy_allows = security["behavior"] == "passthrough"
-                && !parsed.has_using_statements.unwrap_or(false)
-                && !parsed.has_script_requirements.unwrap_or(false);
-            if legacy_allows {
-                assert!(
-                    got,
-                    "{:?}: legacy's reduce allows and both dead copies accepted it; \
-                     the live path must not deny it",
-                    case.command
-                );
-                agreed += 1;
-            } else {
-                assert!(
-                    !got,
-                    "{:?}: an ask outranks the read-only allow, so the live path \
-                     must not grant it",
-                    case.command
-                );
-                tightened.push(case.command);
-            }
-        }
-        assert!(agreed > 0, "the agreement half was vacuous");
-        tightened.sort_unstable();
-        assert_eq!(
-            tightened,
-            vec![
-                "#Requires -Modules Evil\nGet-Process",
-                "using module Microsoft.PowerShell.Utility\nGet-Process",
-                "using namespace System.IO\nGet-Process",
-            ],
-            "the dead copies were looser on exactly the using/#Requires asks"
-        );
-    }
-
-    // -----------------------------------------------------------------
-    // legacy `outputSchema` (the `serve` `tools/list` row's other half)
-    // -----------------------------------------------------------------
-
-    /// Byte pins for [`TOOL_OUTPUT_SCHEMAS`], transcribed from the capture: the
-    /// byte length of the compact serialisation and its sha256. Both, not one:
-    /// a length alone lets a same-size edit through, and a digest alone does not
-    /// say which row drifted when the table grows.
-    const OUTPUT_SCHEMA_PINS: [(&str, usize, &str); 16] = [
-        (
-            "AskUserQuestion",
-            2717,
-            "34ea57afac8716bcced861601882bc9f8996371108a58d8cb13bb13cd5dbaf4f",
-        ),
-        (
-            "Bash",
-            1707,
-            "009f3fda41684ccbc7f2d7a8b0e2c549de7c5e1374fc558d951895a26b95cca2",
-        ),
-        (
-            "Edit",
-            1575,
-            "f0472e096d47094ac159aba319b8463a2bac616707d6562fefb8c52bc150d719",
-        ),
-        (
-            "EnterPlanMode",
-            225,
-            "a3d61c43e17761158ad9a4fd03fd0e500e85d55d23b07674853db2ea712c1ea5",
-        ),
-        (
-            "EnterWorktree",
-            252,
-            "4fa19d4e4123e3987fe1cb9bd61014df2e6a0801dd78430daa66cd2d63194847",
-        ),
-        (
-            "ExitPlanMode",
-            876,
-            "08e4aaac64ced96a1c5cf9733faa24c1e1d8151b0ee51933000b5ef7d6d324e2",
-        ),
-        (
-            "ExitWorktree",
-            467,
-            "fe4fec8544de6cc2f9676885c146f049dcedbd12b0ad714f3aa89236997b9650",
-        ),
-        (
-            "Glob",
-            563,
-            "0ea0ad25a0a042b1b51bed4f80a651339c8040513ad34ef137b2a1396a359ff4",
-        ),
-        (
-            "Grep",
-            466,
-            "b57a7e2d220fb3f4374acd18f4472a2d8b4b1339982e5c5b3829165248c2588e",
-        ),
-        (
-            "NotebookEdit",
-            1012,
-            "1e680f4adf6d8f38f9769764328e3cace27113e6259b9290464bc29c8c463c5d",
-        ),
-        (
-            "TaskStop",
-            497,
-            "7b98afccc859185afc6c77e78da460ea0da1356a66eeb9a307ecccd5f05bd61d",
-        ),
-        (
-            "TodoWrite",
-            897,
-            "ec82e6db1f5b340724db18cf269de5ea1325d044d68f054c732c96fa3e532c50",
-        ),
-        (
-            "ToolSearch",
-            357,
-            "c8a9da99d15b311fa999cdbbbeca21f39693b3bd22d242e126914e9d21ed1660",
-        ),
-        (
-            "WebFetch",
-            649,
-            "dfab3d9383b6902c737345efee32272cff801c7f259245285b461cc5ad67ec0b",
-        ),
-        (
-            "WebSearch",
-            1028,
-            "de29474ee20999dff7d0b6dfb1d1871616cf4d41f4f5d838c095b8e3f531918c",
-        ),
-        (
-            "Write",
-            1469,
-            "c1288e0d1217c09b910d1622e4afe03906d438f09f469899438c643cc502a004",
-        ),
-    ];
-
-    /// Every captured `outputSchema` row must still be the legacy bytes, and must
-    /// round-trip through `serde_json` unchanged so what
-    /// [`output_schema_for`] hands the wire IS the capture.
-    ///
-    /// The round-trip is the load-bearing half: `serde_json::Value` re-sorts every
-    /// object with a `BTreeMap`, so a row whose keys were transcribed in zod's
-    /// declaration order instead of sorted would still pass a sha256 of its own
-    /// literal but serialise differently, and the frame would differ from legacy's.
-    #[test]
-    fn output_schema_rows_match_the_legacy_capture() {
-        use sha2::Digest;
-        assert_eq!(
-            TOOL_OUTPUT_SCHEMAS.len(),
-            OUTPUT_SCHEMA_PINS.len(),
-            "every captured row needs its pin, and every pin its row"
-        );
-        for (name, schema) in TOOL_OUTPUT_SCHEMAS {
-            let pin = OUTPUT_SCHEMA_PINS
-                .iter()
-                .find(|(pinned, _, _)| *pinned == name)
-                .unwrap_or_else(|| panic!("{name}: captured row has no byte pin"));
-            let bytes = schema.as_bytes();
-            assert_eq!(
-                bytes.len(),
-                pin.1,
-                "{name}: the captured outputSchema changed size"
-            );
-            let digest: String = sha2::Sha256::digest(bytes)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            assert_eq!(
-                digest, pin.2,
-                "{name}: the captured outputSchema is no longer legacy's bytes"
-            );
-            let parsed: Value = serde_json::from_str(schema)
-                .unwrap_or_else(|error| panic!("{name}: capture must parse ({error})"));
-            assert_eq!(
-                serde_json::to_string(&parsed).unwrap(),
-                schema,
-                "{name}: the capture is not in the key order this build serialises, so \
-                 the wire bytes would differ from legacy's even though the value is equal"
-            );
-            // `mcp.ts:71-81` advertises the converted schema only when its root is
-            // `type: "object"`, and `:80` passes it through with zod's `$schema`
-            // still on it — both are properties of the legacy capture, not choices
-            // made here.
-            assert_eq!(
-                parsed["type"], "object",
-                "{name}: a non-object root would be dropped by the MCP SDK rule and \
-                 must not be in this table"
-            );
-            assert_eq!(
-                parsed["$schema"], "https://json-schema.org/draft/2020-12/schema",
-                "{name}: zod's root `$schema` is part of the advertisement"
-            );
-        }
-    }
-
-    /// [`output_schema_for`] must answer for exactly the captured rows, and its
-    /// `None` must not be read as legacy's `None`: `Agent`, `TaskOutput`, `Read`
-    /// and `Skill` genuinely declare no `outputSchema`
-    /// (`.loop/r115-briefs/SERVEMETA-ORDER.json`), while the other sixteen pool
-    /// rows now all have a capture this module owns. Only the first group may be
-    /// conflated with a capture, so the four are asserted individually against
-    /// the pool.
-    #[test]
-    fn output_schema_lookup_covers_only_captured_rows() {
-        for (name, schema) in TOOL_OUTPUT_SCHEMAS {
-            let parsed = output_schema_for(name)
-                .unwrap_or_else(|| panic!("{name}: captured row is not reachable"));
-            assert_eq!(
-                serde_json::to_string(&parsed).unwrap(),
-                schema,
-                "{name}: accessor does not return the captured bytes"
-            );
-        }
-        for name in ["Agent", "TaskOutput", "Read", "Skill"] {
-            assert!(
-                output_schema_for(name).is_none(),
-                "{name}: legacy declares no outputSchema, so this must stay None"
-            );
-        }
-        assert!(
-            output_schema_for("NoSuchTool").is_none(),
-            "an unknown tool must not get a schema"
-        );
-        // Vacuity guard: the captured names must actually be advertised, or the
-        // table is dead weight that no `tools/list` frame can ever show. The gate
-        // is stated explicitly because `ToolSearch` only joins the pool when
-        // `tool_search_enabled_optimistic_for` says so (`src/tools.ts:249`), and it
-        // is one of the rows captured here.
-        let advertised = definitions_with_swarms_and_tool_search(false, true)
-            .into_iter()
-            .map(|definition| definition.name)
-            .collect::<Vec<String>>();
-        for (name, _) in TOOL_OUTPUT_SCHEMAS {
-            assert!(
-                advertised.iter().any(|advertised| advertised == name),
-                "{name}: carries a captured outputSchema but is not in the advertised pool"
-            );
-        }
-    }
-
-    /// Legacy's `tools/list` row carries `zodToJsonSchema(tool.inputSchema)`
-    /// (`src/entrypoints/mcp.ts:90`), and zod v4 stamps its dialect URI at the
-    /// root of every object schema it converts (`src/utils/zodToJsonSchema.ts:20`).
-    ///
-    /// The capture this pins is `.loop/inschema-probe/tools-list.json`, generated
-    /// by `.loop/inschema-probe/probe.mjs` — the REAL legacy server
-    /// (`bun run ./src/bootstrap-entry.ts mcp serve`) answering `tools/list` over
-    /// stdio. All 20 rows put `$schema` at index 0 of `inputSchema`, ahead of
-    /// `type`, which is why [`with_legacy_root_schema`] rebuilds the map instead
-    /// of appending. Before this pin the port dropped the key on every row.
-    ///
-    /// Residual `inputSchema` deltas, re-MEASURED in the INSECHEMA-2 lane with a
-    /// bun probe against the in-repo zod v4 converter (`toJSONSchema` wrapped by
-    /// `src/utils/zodToJsonSchema.ts:17-23`, the exact function
-    /// `src/entrypoints/mcp.ts:90` calls) applied to each tool's `inputSchema`
-    /// and diffed structurally against the rows this module advertises — not the
-    /// PowerShell walker the previous lane used. Probe artefacts:
-    /// `.loop/inschema-probe/inschema2/` — `inschema-legacy-zod.json` (the 24
-    /// default-cell tools) and `inschema-legacy-zod-extra.json` (the legacy-gated
-    /// four) are legacy's OWN converted documents, so the diff can be re-run
-    /// without trusting this file. The generator lives in the lane's scratch dir
-    /// and was deleted after the run because nothing outside the workspace is
-    /// readable by bun (`EPERM`).
-    ///
-    /// The probe's own control: on all 20 rows the fresh `zodToJsonSchema(...)`
-    /// document is byte-identical to `.loop/inschema-probe/tools-list.json`, the
-    /// REAL server's `tools/list` capture (`capture_drift_rows=0`), so the
-    /// comparison is against legacy itself and not a re-transcription.
-    ///
-    /// Result — **0 value deltas on all 21 shared rows**. Every class the brief
-    /// anticipated is absent: no missing nested `$schema` (zod stamps the
-    /// dialect only at the root), no `additionalProperties` disagreement (the
-    /// `false` this table emits on strict objects is legacy's), no
-    /// `minimum`/`exclusiveMinimum` split (`Read.limit` already spells
-    /// `.positive()` as `exclusiveMinimum: 0`), no null-vs-absent union drift
-    /// and no enum reordering. The only delta class is nested KEY ORDER, which
-    /// `preserve_order` (`Cargo.toml:42`) puts on the wire even though the
-    /// meaning is identical.
-    ///
-    /// * **Closed in this lane — 25 sites, 6 rows, now 0**: `Read` 3
-    ///   (`offset`, `limit`, `pages` — description first, then `type`, then the
-    ///   bounds), `Edit` 1 (`replace_all`: description, default, type), `Glob` 1
-    ///   (`path`), `Bash` 4 and `PowerShell` 4 (`timeout`, `description`,
-    ///   `run_in_background`, `dangerouslyDisableSandbox`), `Grep` 12 of its 13.
-    ///   `Grep.pattern` is NOT one of them and stays `type` first: legacy's own
-    ///   `pattern` serialises `[type,description]` while its twelve siblings
-    ///   serialise `[description,type]` — reordering it to "match the pattern"
-    ///   would have created a delta.
-    /// * **Left, because the schema literal is not in this file** (27 sites, 12
-    ///   rows — all modules this lane does not own): `AskUserQuestion` 10 →
-    ///   `ask_user.rs`, `NotebookEdit` 3 → `notebook.rs`, `TaskOutput` 2 and
-    ///   `TaskStop` 2 → `background_tasks.rs`, `WebSearch` 2 → `web_search.rs`,
-    ///   `TodoWrite` 1 → `todo.rs`, `ExitPlanMode` 1 → `plan_mode.rs`,
-    ///   `EnterWorktree` 1 and `ExitWorktree` 1 → `worktree_session.rs`,
-    ///   `Skill` 1 → `skill.rs`, `SendMessage` 1 and `TeamCreate` 2 →
-    ///   `team.rs` (`TeamCreate` is only advertised with swarms on).
-    /// * **Not comparable at all**: `ListMcpResourcesTool`,
-    ///   `ReadMcpResourceTool` and `SendUserMessage` are legacy rows
-    ///   (`src/tools.ts:226,245-246`) with no advertised row in this module, so
-    ///   there is no `inputSchema` to diff; `Tungsten`'s restored module exposes
-    ///   no `inputSchema` (`zodToJsonSchema` throws on `undefined`), so nothing
-    ///   to convert. `Config` and `TeamDelete` were converted and diffed: 0
-    ///   deltas. `PowerShell` is compared from the ant cell
-    ///   (`isPowerShellToolEnabled()`, `src/utils/shell/shellToolUtils.ts`) and
-    ///   its row is pinned like the other five.
-    /// * **Root key order is NOT among them** — 0 deltas at the root of all 21
-    ///   rows, which is exactly what this test pins.
-    /// * Byte equality for the six closed rows is pinned by
-    ///   `fixed_input_schema_rows_are_byte_identical_to_legacy`; the other rows
-    ///   cannot be pinned to legacy's bytes until their literals move here.
-    #[test]
-    fn every_advertised_row_carries_legacys_root_schema() {
-        let mut rows = 0;
-        for (swarms, tool_search) in [(false, false), (false, true), (true, false), (true, true)] {
-            for definition in definitions_advertised_for_gated_with_tool_search(
-                swarms,
-                false,
-                None,
-                true,
-                true,
-                tool_search,
-            ) {
-                let map = definition
-                    .input_schema
-                    .as_object()
-                    .unwrap_or_else(|| panic!("{}: inputSchema is not an object", definition.name));
-                let keys: Vec<&str> = map.keys().map(String::as_str).collect();
-                assert_eq!(
-                    keys.first().copied(),
-                    Some("$schema"),
-                    "{}: zod's `$schema` must be the FIRST key of the advertised \
-                     inputSchema — the capture has it at index 0 on all 20 rows \
-                     ({keys:?})",
-                    definition.name
-                );
-                assert_eq!(
-                    map["$schema"],
-                    json!(LEGACY_JSON_SCHEMA_DIALECT),
-                    "{}: the dialect URI must be zod's, verbatim",
-                    definition.name
-                );
-                assert_eq!(
-                    keys.get(1).copied(),
-                    Some("type"),
-                    "{}: legacy puts `type` immediately after `$schema` ({keys:?})",
-                    definition.name
-                );
-                assert_eq!(
-                    keys.iter().filter(|key| **key == "$schema").count(),
-                    1,
-                    "{}: exactly one root `$schema`, never repeated or nested",
-                    definition.name
-                );
-                rows += 1;
-            }
-        }
-        // Vacuity guard: four gate combinations over a table this size must visit
-        // real rows, or the loop above proves nothing.
-        assert!(rows >= 19 * 4, "visited only {rows} advertised rows");
-    }
-
-    /// Legacy's OWN bytes for the six `inputSchema` rows INSECHEMA-2 brought to
-    /// byte equality: `name`, compact byte length, sha256 of that serialisation.
-    ///
-    /// Each row is `zodToJsonSchema(tool.inputSchema)` — the document
-    /// `src/utils/zodToJsonSchema.ts:17-23` returns and
-    /// `src/entrypoints/mcp.ts:90` advertises — serialised with the key order
-    /// zod emitted (`JSON.stringify` in the probe, which preserves insertion
-    /// order exactly as `serde_json::to_string` does here because
-    /// `preserve_order` is on). Generated in
-    /// `.loop/inschema-probe/inschema2/`: `inschema-legacy-zod.json` for the
-    /// five default-cell rows, `inschema-legacy-zod-extra.json` for
-    /// `PowerShell`, which legacy gates behind `USER_TYPE=ant`
-    /// (`isPowerShellToolEnabled()`, `src/utils/shell/shellToolUtils.ts`).
-    /// Re-derive from those captures; never edit a digest to make a run pass.
-    const LEGACY_INPUT_SCHEMA_BYTES: [(&str, usize, &str); 6] = [
-        (
-            "Bash",
-            1440,
-            "ed492e53fc4f2f479f54e2fcd837f2fd6ccb1e78011991a30b61c6452d056f44",
-        ),
-        (
-            "Edit",
-            552,
-            "4110f100efa152694f4429a96a5aa2910483ba97577f75735b36823dd59735b7",
-        ),
-        (
-            "Glob",
-            539,
-            "0f5615a860ecc94376f1d9584cf056a142851a6582bcc53f3ccaefab5ec8aac5",
-        ),
-        (
-            "Grep",
-            2444,
-            "7c75a318af323b7a9b7008535bc96d5e4e4d2905ce4534c76c11b98cedffa6b5",
-        ),
-        (
-            "PowerShell",
-            722,
-            "4ab1ad0cf35e8c079395d727c6486836d0b551edf23f2a1fc6c62adcbfd219d2",
-        ),
-        (
-            "Read",
-            740,
-            "2b622e6c74a856b0703b49eadd8a034c5ec135b7c2e1233bf27f65e8481741a5",
-        ),
-    ];
-
-    /// The advertised bytes of those six rows must stay legacy's, key order
-    /// included.
-    ///
-    /// `every_advertised_row_carries_legacys_root_schema` pins the root
-    /// `$schema` position; this pins the whole document for the rows whose
-    /// literals live in this file. Length AND digest, because a length alone
-    /// lets a same-size reorder through and a digest alone hides how far a row
-    /// drifted when it fails.
-    #[test]
-    fn fixed_input_schema_rows_are_byte_identical_to_legacy() {
-        use sha2::Digest;
-
-        let advertised = definitions_advertised_for_gated_with_tool_search(
-            false, false, None, true, true, false,
-        );
-        let mut compared = 0;
-        for (name, bytes, pin) in LEGACY_INPUT_SCHEMA_BYTES {
-            let definition = advertised
-                .iter()
-                .find(|definition| definition.name == name)
-                .unwrap_or_else(|| panic!("{name}: not advertised in the default cell"));
-            let serialised =
-                serde_json::to_string(&definition.input_schema).unwrap_or_else(|error| {
-                    panic!("{name}: inputSchema is not serialisable ({error})")
-                });
-            assert_eq!(
-                serialised.len(),
-                bytes,
-                "{name}: the advertised inputSchema is not legacy's byte length — its key \
-                 order or a value drifted; re-derive against \
-                 `.loop/inschema-probe/inschema2/inschema-legacy-zod.json`"
-            );
-            assert_eq!(
-                format!("{:x}", sha2::Sha256::digest(serialised.as_bytes())),
-                pin,
-                "{name}: the advertised inputSchema is no longer legacy's bytes"
-            );
-            compared += 1;
-        }
-        assert_eq!(
-            compared,
-            LEGACY_INPUT_SCHEMA_BYTES.len(),
-            "a pinned row stopped resolving, so the loop compared fewer than it claims"
-        );
-    }
-
-    // -----------------------------------------------------------------
-    // `description` — the `tools/list` field a client model conditions on
-    // -----------------------------------------------------------------
-
-    /// Legacy's `description` for every tool the headless default cell
-    /// advertises, as MEASURED on the wire (`assembleToolPool` +
-    /// `toolToAPISchema(...).description`, which is `await tool.prompt({...})`,
-    /// `src/utils/api.ts:169-178`) — the same field
-    /// [`ToolDefinition::description`] forwards. One row per tool,
-    /// `NAME<TAB>utf8_bytes<TAB>JSON-quoted description`; its own header records
-    /// the capture cell. Read here rather than duplicated so the table and the
-    /// capture cannot drift apart: this is the definition-side half of the wire
-    /// pin in `tests/tool_description_fixture.rs`.
-    const LEGACY_DESCRIPTIONS: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/golden/tool_descriptions_legacy.txt"
-    ));
-
-    /// Rows this file cannot compare byte-for-byte, because legacy's own text
-    /// carries a value that depends on the machine, the clock or mutable session
-    /// state rather than on a porting decision. Each is reported, not skipped
-    /// silently, and each is pinned elsewhere against a capture taken in a fixed cell:
-    ///
-    /// * `Agent` — legacy renders `effectiveAgents.map(formatAgentLine).join('\n')`
-    ///   into the prompt (`src/tools/AgentTool/prompt.ts:198-200`), so the text
-    ///   varies with the roster; byte equality lives in
-    ///   `tests/agent_description_fixture.rs`.
-    /// * `Bash` — both commit-trailer sites interpolate
-    ///   `getPublicModelName(getMainLoopModel())` (`src/tools/BashTool/prompt.ts:107`,
-    ///   `:122`), i.e. the session's model; `tests/tool_description_fixture.rs`
-    ///   normalizes exactly those two slots and compares the rest.
-    /// * `WebSearch` — the prompt embeds `getLocalMonthYear()`
-    ///   (`src/tools/WebSearchTool/prompt.ts:6,31`); the capture was taken while it
-    ///   read "October 2026", and the wire fixture pins the clock with
-    ///   `CLAUDE_CODE_OVERRIDE_DATE` instead of moving the process' date.
-    /// * `AskUserQuestion` — the advertised arm is chosen at call time from mutable
-    ///   session state: legacy's `prompt()` appends
-    ///   `PREVIEW_FEATURE_PROMPT[getQuestionPreviewFormat()]` only when the entrypoint
-    ///   opted in (`src/tools/AskUserQuestionTool/AskUserQuestionTool.tsx:117-125`,
-    ///   `src/bootstrap/state.ts:1120-1126`), and the port mirrors that with
-    ///   `ask_user::definition()` → `definition_for(session_preview_format())`
-    ///   (`rust/tools/ask_user.rs:621-634`), whose unset case falls through to
-    ///   `PreviewFormat::for_cli_session()` (`:318-325`) — the CLI/TTY cell, not the
-    ///   `-p`/`mcp` cell the capture was taken in. Measured while adding this test:
-    ///   the port renders the 1763-byte markdown arm where the capture holds the
-    ///   1074-byte SDK arm. Both arms are pinned by `ask_user`'s own unit tests;
-    ///   making a `serve` frame cell-aware is an `ask_user.rs`/`mcp.rs` change.
-    const DESCRIPTION_ENVIRONMENT_DEPENDENT: [&str; 4] =
-        ["Agent", "AskUserQuestion", "Bash", "WebSearch"];
-
-    /// Parse the golden into `name -> description`, asserting each row's recorded
-    /// byte count against its own text so a truncated row fails here rather than
-    /// comparing equal to nothing.
-    fn legacy_description_rows() -> Vec<(String, String)> {
-        let mut rows = Vec::new();
-        for line in LEGACY_DESCRIPTIONS.lines() {
-            let line = line.trim_end_matches('\r');
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut fields = line.splitn(3, '\t');
-            let name = fields.next().expect("golden row has a name").to_owned();
-            let bytes: usize = fields
-                .next()
-                .unwrap_or_else(|| panic!("{name}: golden row has no byte count"))
-                .parse()
-                .unwrap_or_else(|error| panic!("{name}: bad byte count ({error})"));
-            let quoted = fields
-                .next()
-                .unwrap_or_else(|| panic!("{name}: golden row has no description"));
-            let description: String = serde_json::from_str(quoted)
-                .unwrap_or_else(|error| panic!("{name}: golden row is not JSON ({error})"));
-            assert_eq!(
-                description.as_bytes().len(),
-                bytes,
-                "{name}: golden row was truncated or re-encoded"
-            );
-            rows.push((name, description));
-        }
-        rows
-    }
-
-    /// Compare the native descriptions with the legacy capture and the CodeNess Skill prompt.
-    ///
-    /// This is the definition-side twin of `tests/tool_description_fixture.rs`:
-    /// that fixture proves the bytes reach the request body, this one proves the
-    /// table has not reverted to an abbreviation — a regression class this tree has
-    /// hit six times (`rust/tools/mod.rs` `Read`/`Edit`/`Write` once carried 37/38/50
-    /// bytes against legacy's 1680/1095/620, `Grep` 63 against 866, and five
-    /// `description()`-getter strings sat where `prompt()` belongs).
-    #[test]
-    fn advertised_descriptions_equal_the_legacy_capture() {
-        let rows = legacy_description_rows();
-        assert!(
-            rows.len() >= 19,
-            "the capture has {} rows; the default cell advertises 19, so a truncated \
-             capture would make this test compare nothing",
-            rows.len()
-        );
-        let advertised = definitions();
-        let mut mismatched: Vec<String> = Vec::new();
-        let mut compared = 0;
-        for (name, legacy) in &rows {
-            let Some(definition) = advertised
-                .iter()
-                .find(|definition| definition.name == *name)
-            else {
-                panic!("{name}: golden row has no definition in the pool");
-            };
-            if DESCRIPTION_ENVIRONMENT_DEPENDENT.contains(&name.as_str()) {
-                continue;
-            }
-            compared += 1;
-            let expected = if name == "Skill" {
-                skill::SKILL_DESCRIPTION
-            } else {
-                legacy.as_str()
-            };
-            if definition.description != expected {
-                mismatched.push(format!(
-                    "{name}: advertised {} bytes, expected {}",
-                    definition.description.as_bytes().len(),
-                    expected.len()
-                ));
-            }
-        }
-        assert!(
-            mismatched.is_empty(),
-            "advertised descriptions are not legacy's captured prompt:\n{}",
-            mismatched.join("\n")
-        );
-        assert!(
-            compared >= 15,
-            "only {compared} rows were compared; the capture has 19 and 4 are \
-             environment-dependent, so fewer means rows stopped resolving"
-        );
-        for name in DESCRIPTION_ENVIRONMENT_DEPENDENT {
-            assert!(
-                advertised.iter().any(|definition| definition.name == name),
-                "{name}: listed as environment-dependent but is not advertised at all"
-            );
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

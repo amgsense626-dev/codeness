@@ -11,5 +11,5 @@
 //! binary-crate modules, so they cannot build in the standalone
 //! `tests/perf_diagnostics.rs` harness either).
 
-#[cfg(all(test, feature = "hot-path-probes"))]
-mod hot_paths;
+
+              

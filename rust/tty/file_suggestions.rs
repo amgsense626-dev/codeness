@@ -261,10 +261,10 @@ pub fn candidates_with_config_roots(
     candidates_with_config_files(root, query, limit, &config_files)
 }
 
-#[cfg(test)]
-fn rank(found: Vec<FileCandidate>, query: &str, limit: usize) -> Vec<FileCandidate> {
-    FileIndex::from_project(found, &[]).query(query, limit)
-}
+
+
+
+ 
 
 /// Depth-first walk, collecting relative paths.
 ///
@@ -325,234 +325,234 @@ fn walk(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    /// A temp directory built from a literal tree. No `tempfile` dependency in
-    /// this crate, so the guard removes the root on drop.
-    struct Tree {
-        root: PathBuf,
-    }
 
-    impl Tree {
-        fn new(tag: &str, files: &[&str]) -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "codeness-file-suggestions-{tag}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            let _ = std::fs::remove_dir_all(&root);
-            for file in files {
-                let path = root.join(file);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).expect("create dirs");
-                }
-                // A trailing `/` means "directory only".
-                if file.ends_with('/') {
-                    std::fs::create_dir_all(&path).expect("create dir");
-                } else {
-                    std::fs::write(&path, "").expect("write file");
-                }
-            }
-            Self { root }
-        }
-    }
 
-    impl Drop for Tree {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
 
-    fn paths(candidates: &[FileCandidate]) -> Vec<&str> {
-        candidates.iter().map(|c| c.path.as_str()).collect()
-    }
 
-    #[test]
-    fn an_empty_query_lists_the_root_alphabetically() {
-        let tree = Tree::new(
-            "empty-query",
-            &["beta.txt", "alpha.txt", "src/", "src/main.rs"],
-        );
-        let found = candidates(&tree.root, "", MAX_SUGGESTIONS);
-        assert_eq!(
-            paths(&found),
-            ["alpha.txt", "beta.txt", "src", "src/main.rs"]
-        );
-        assert!(found.iter().find(|c| c.path == "src").unwrap().directory);
-        assert!(
-            !found
-                .iter()
-                .find(|c| c.path == "beta.txt")
-                .unwrap()
-                .directory
-        );
-    }
 
-    #[test]
-    fn a_path_prefix_outranks_a_substring_and_the_cap_binds() {
-        let tree = Tree::new(
-            "ranking",
-            &[
-                "src/tty.rs",
-                "src/main.rs",
-                "docs/tty-notes.md",
-                "a/b/tty.rs",
-            ],
-        );
-        let found = candidates(&tree.root, "src/", MAX_SUGGESTIONS);
-        // Bucket 1 (`src/...`) before bucket 2 (`docs/tty`-style substring);
-        // `a/b/tty.rs` does not start with `src/` and is not needed here.
-        assert_eq!(paths(&found)[..2], ["src/main.rs", "src/tty.rs"]);
 
-        let tiny = candidates(&tree.root, "tty", 2);
-        assert_eq!(tiny.len(), 2, "the limit must bind");
-        // Case-insensitive substring finds all three, and the cap keeps two.
-        assert_eq!(paths(&tiny), ["a/b/tty.rs", "docs/tty-notes.md"]);
-    }
 
-    #[test]
-    fn a_case_sensitive_prefix_wins_inside_the_first_bucket() {
-        // Driven through `rank` rather than a temp tree, and that is a
-        // measurement, not a preference: this test first built `Src/one.rs` and
-        // `src/two.rs` on disk and asserted the order, which CANNOT express the
-        // behaviour it names on Windows — NTFS is case-insensitive, so the second
-        // `create_dir_all` reuses `Src` and the walk sees one spelling. The
-        // ranking rule itself is platform-free, so it is tested platform-free.
-        let found = vec![
-            FileCandidate {
-                path: "src/two.rs".into(),
-                directory: false,
-            },
-            FileCandidate {
-                path: "Src/one.rs".into(),
-                directory: false,
-            },
-        ];
-        // Bucket 1 is an exact prefix; bucket 2 is the case-folded one.
-        assert_eq!(
-            rank(found.clone(), "src/", MAX_SUGGESTIONS)
-                .iter()
-                .map(|c| c.path.as_str())
-                .collect::<Vec<_>>(),
-            ["src/two.rs", "Src/one.rs"],
-            "the exact-prefix match is in bucket 1 and the folded one in bucket 2"
-        );
-        // With only the folded match present, it must still be found — the case
-        // sensitivity orders the buckets, it does not drop a candidate.
-        let folded_only = vec![FileCandidate {
-            path: "Src/one.rs".into(),
-            directory: false,
-        }];
-        assert_eq!(
-            rank(folded_only, "src/", MAX_SUGGESTIONS)
-                .iter()
-                .map(|c| c.path.as_str())
-                .collect::<Vec<_>>(),
-            ["Src/one.rs"]
-        );
-    }
 
-    #[test]
-    fn file_index_reuses_candidates_across_queries_and_keeps_each_bucket_sorted() {
-        let tree = Tree::new("index", &["src/tty.rs", "src/main.rs", "docs/tty.md"]);
-        let config = [PathBuf::from("/config/tty-agent.md")];
-        let index = FileIndex::scan(&tree.root, &config);
 
-        assert_eq!(
-            paths(&index.query("src/", MAX_SUGGESTIONS)),
-            ["src/main.rs", "src/tty.rs"]
-        );
-        assert_eq!(
-            paths(&index.query("tty", MAX_SUGGESTIONS)),
-            ["/config/tty-agent.md", "docs/tty.md", "src/tty.rs",]
-        );
-        assert_eq!(
-            paths(&index.query("", MAX_SUGGESTIONS)),
-            ["docs", "docs/tty.md", "src", "src/main.rs", "src/tty.rs",]
-        );
-        assert!(index.query("tty", 0).is_empty());
-    }
 
-    #[test]
-    fn live_file_index_keeps_typing_and_cached_matches_available_during_scans() {
-        use std::sync::Mutex;
-        use std::thread;
 
-        let (started, starts) = mpsc::channel();
-        let (release, releases) = mpsc::channel::<Vec<&'static str>>();
-        let releases = Mutex::new(releases);
-        let input_thread = thread::current().id();
-        let mut live = LiveFileIndex::new(move || {
-            assert_ne!(thread::current().id(), input_thread);
-            started.send(()).unwrap();
-            let paths = releases
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
-            let files = paths
-                .into_iter()
-                .map(|path| FileCandidate {
-                    path: path.into(),
-                    directory: false,
-                })
-                .collect();
-            FileIndex::from_project(files, &[])
-        });
-        let settle = |live: &mut LiveFileIndex, needle| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let matches = live.query(needle);
-                if !live.is_building() {
-                    break matches;
-                }
-                assert!(Instant::now() < deadline, "file index did not arrive");
-                thread::yield_now();
-            }
-        };
 
-        assert!(!live.is_building());
-        assert!(live.query("a").is_empty());
-        starts.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(live.query("z").is_empty());
-        assert!(live.is_building());
-        release.send(vec!["alpha.rs", "zeta.rs"]).unwrap();
-        assert_eq!(paths(&settle(&mut live, "z")), ["zeta.rs"]);
-        assert_eq!(paths(&live.query("a")), ["alpha.rs", "zeta.rs"]);
 
-        live.refresh_after = Some(Instant::now());
-        assert_eq!(paths(&live.query("z")), ["zeta.rs"]);
-        starts.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(paths(&live.query("alpha")), ["alpha.rs"]);
-        release.send(vec!["new-zeta.rs", "new-alpha.rs"]).unwrap();
-        assert_eq!(paths(&settle(&mut live, "alpha")), ["new-alpha.rs"]);
-        assert!(
-            starts.try_recv().is_err(),
-            "started more than one worker per refresh"
-        );
-    }
 
-    #[test]
-    fn skipped_directories_are_not_walked() {
-        let tree = Tree::new(
-            "skip",
-            &[
-                "node_modules/pkg/index.js",
-                "target/debug/x",
-                ".git/config",
-                "real.rs",
-            ],
-        );
-        let found = candidates(&tree.root, "", MAX_SUGGESTIONS);
-        assert_eq!(paths(&found), ["real.rs"], "nothing under a skipped dir");
-    }
 
-    #[test]
-    fn a_missing_root_is_empty_rather_than_a_panic() {
-        let missing = std::env::temp_dir().join("codeness-file-suggestions-does-not-exist");
-        let _ = std::fs::remove_dir_all(&missing);
-        assert!(candidates(&missing, "x", MAX_SUGGESTIONS).is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

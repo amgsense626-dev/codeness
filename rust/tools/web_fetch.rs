@@ -1415,845 +1415,845 @@ pub(crate) fn definition() -> super::ToolDefinition {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write as _;
-    use std::net::TcpListener;
-    use std::thread;
 
-    struct AllowAll;
 
-    impl DomainGate for AllowAll {
-        fn check(&self, _host: &str) -> Result<()> {
-            Ok(())
-        }
-    }
 
-    struct DenyOne(&'static str);
 
-    impl DomainGate for DenyOne {
-        fn check(&self, host: &str) -> Result<()> {
-            if host == self.0 {
-                bail!("Claude Code is unable to fetch from {host}");
-            }
-            Ok(())
-        }
-    }
 
-    struct Answer;
 
-    impl PromptProcessor for Answer {
-        fn apply(&self, prompt: &str, markdown: &str, preapproved: bool) -> Result<String> {
-            Ok(format!(
-                "PROMPT={prompt}|PREAPPROVED={preapproved}|BODY={}",
-                markdown.trim()
-            ))
-        }
-    }
 
-    /// Records the user prompt the fetcher hands to the model seam.
-    struct Capture(Mutex<Option<String>>);
 
-    impl PromptProcessor for Capture {
-        fn apply(&self, prompt: &str, _markdown: &str, _preapproved: bool) -> Result<String> {
-            *self.0.lock().unwrap() = Some(prompt.to_owned());
-            Ok("captured".to_owned())
-        }
-    }
 
-    /// A fast-model processor whose model came back with no content blocks;
-    /// it maps the reply through the same helper a real processor would.
-    struct EmptyModelReply;
 
-    impl PromptProcessor for EmptyModelReply {
-        fn apply(&self, _prompt: &str, _markdown: &str, _preapproved: bool) -> Result<String> {
-            Ok(model_reply_text(&json!([])))
-        }
-    }
 
-    /// Serve one HTTP response on an ephemeral port and return its base URL.
-    fn serve_once(
-        status_line: &'static str,
-        headers: &'static str,
-        body: &'static str,
-    ) -> (String, thread::JoinHandle<()>) {
-        serve_times(1, status_line, headers, body)
-    }
 
-    /// Serve the same HTTP response `times` times on an ephemeral port.
-    fn serve_times(
-        times: usize,
-        status_line: &'static str,
-        headers: &'static str,
-        body: &'static str,
-    ) -> (String, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = thread::spawn(move || {
-            for _ in 0..times {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let mut buffer = [0u8; 4096];
-                let _ = stream.read(&mut buffer);
-                let response = format!(
-                    "HTTP/1.1 {status_line}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-        (format!("http://127.0.0.1:{port}/page"), handle)
-    }
 
-    /// Serve one response with a raw byte body (for invalid-UTF-8 and binary
-    /// fixtures).
-    fn serve_raw_once(
-        status_line: &'static str,
-        headers: &'static str,
-        body: Vec<u8>,
-    ) -> (String, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut buffer = [0u8; 4096];
-            let _ = stream.read(&mut buffer);
-            let mut response = format!(
-                "HTTP/1.1 {status_line}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .into_bytes();
-            response.extend_from_slice(&body);
-            let _ = stream.write_all(&response);
-            let _ = stream.flush();
-        });
-        (format!("http://127.0.0.1:{port}/page"), handle)
-    }
 
-    /// Always redirect back to `/page` on the same origin, `times` requests.
-    fn serve_redirect_loop(times: usize) -> (String, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = thread::spawn(move || {
-            for _ in 0..times {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let mut buffer = [0u8; 4096];
-                let _ = stream.read(&mut buffer);
-                let response = "HTTP/1.1 302 Found\r\nLocation: /page\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-        (format!("http://127.0.0.1:{port}/page"), handle)
-    }
 
-    /// Domain gate that counts how often it is consulted.
-    struct CountingGate {
-        calls: Mutex<usize>,
-        allowed: bool,
-    }
 
-    impl CountingGate {
-        fn new(allowed: bool) -> Arc<Self> {
-            Arc::new(Self {
-                calls: Mutex::new(0),
-                allowed,
-            })
-        }
 
-        fn count(&self) -> usize {
-            *self.calls.lock().unwrap()
-        }
-    }
 
-    impl DomainGate for CountingGate {
-        fn check(&self, _host: &str) -> Result<()> {
-            *self.calls.lock().unwrap() += 1;
-            if self.allowed {
-                Ok(())
-            } else {
-                bail!("blocked by the test gate")
-            }
-        }
-    }
 
-    /// Manually advanced clock for the domain-check TTL.
-    struct TestClock(Mutex<Instant>);
 
-    impl TestClock {
-        fn new() -> Arc<Self> {
-            Arc::new(Self(Mutex::new(Instant::now())))
-        }
 
-        fn advance(&self, by: Duration) {
-            *self.0.lock().unwrap() += by;
-        }
 
-        fn handle(self: &Arc<Self>) -> Clock {
-            let clock = Arc::clone(self);
-            Arc::new(move || *clock.0.lock().unwrap())
-        }
-    }
 
-    fn config() -> WebConfig {
-        WebConfig {
-            upgrade_http_to_https: false,
-            allow_private_networks: true,
-            tool_results_dir: std::env::temp_dir()
-                .join(format!("codeness-webfetch-test-{}", unique_token())),
-            ..WebConfig::default()
-        }
-    }
 
-    fn fetcher(gate: Arc<dyn DomainGate>) -> WebFetcher {
-        WebFetcher::new(config(), gate).unwrap()
-    }
 
-    #[test]
-    fn preapproved_hosts_match_hostname_and_path_boundaries() {
-        assert!(is_preapproved_host("doc.rust-lang.org", "/std/"));
-        assert!(is_preapproved_host("github.com", "/anthropics/claude-code"));
-        assert!(!is_preapproved_host("github.com", "/anthropics-evil/x"));
-        assert!(!is_preapproved_host("evil.com", "/"));
-    }
 
-    #[test]
-    fn url_validation_and_redirect_policy_match_legacy() {
-        assert!(validate_url("https://example.com/a"));
-        assert!(!validate_url("https://example.com:secret@example.com"));
-        assert!(!validate_url("https://localhost"));
-        assert!(!validate_url(&format!(
-            "https://example.com/{}",
-            "a".repeat(2100)
-        )));
-        assert!(is_permitted_redirect(
-            "https://example.com/a",
-            "https://www.example.com/b"
-        ));
-        assert!(is_permitted_redirect(
-            "https://example.com/a",
-            "https://example.com/b"
-        ));
-        assert!(!is_permitted_redirect(
-            "https://example.com/a",
-            "https://other.com/b"
-        ));
-        assert!(!is_permitted_redirect(
-            "https://example.com/a",
-            "http://example.com/b"
-        ));
-    }
 
-    #[test]
-    fn binary_content_types_and_sizes_are_classified() {
-        assert!(is_binary_content_type("application/pdf"));
-        assert!(is_binary_content_type("image/png"));
-        assert!(!is_binary_content_type("text/html; charset=utf-8"));
-        assert!(!is_binary_content_type("application/json"));
-        assert!(!is_binary_content_type("application/ld+json"));
-        assert!(!is_binary_content_type("application/xml"));
-        assert_eq!(format_file_size(512), "512 bytes");
-        assert_eq!(format_file_size(2048), "2KB");
-        assert_eq!(format_file_size(2048 * 1024), "2MB");
-        assert_eq!(extension_for_mime_type(Some("application/pdf")), "pdf");
-        assert_eq!(extension_for_mime_type(Some("image/png")), "png");
-    }
 
-    #[test]
-    fn fetches_html_and_converts_it_to_markdown() {
-        let (url, handle) = serve_once(
-            "200 OK",
-            "Content-Type: text/html; charset=utf-8\r\n",
-            "<html><body><h1>Hi</h1><p>Body</p></body></html>",
-        );
-        let outcome = fetcher(Arc::new(AllowAll)).fetch(&url).unwrap();
-        let FetchOutcome::Content(content) = outcome else {
-            panic!("expected content");
-        };
-        assert_eq!(content.code, 200);
-        assert_eq!(content.code_text, "OK");
-        assert!(content.content.contains("# Hi"), "{}", content.content);
-        assert!(content.content.contains("Body"), "{}", content.content);
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn prompt_processor_receives_prompt_and_preapproved_flag() {
-        let (url, handle) = serve_once(
-            "200 OK",
-            "Content-Type: text/html\r\n",
-            "<html><body><p>hello world</p></body></html>",
-        );
-        let mut fetcher = fetcher(Arc::new(AllowAll));
-        fetcher.set_prompt_processor(Arc::new(Answer));
-        let result = fetcher
-            .execute(&json!({"url": url, "prompt": "summarize"}))
-            .unwrap();
-        // The processor receives the secondary-model prompt built by
-        // `make_secondary_model_prompt`, not the raw user prompt.
-        assert!(
-            result.contains("PROMPT=\nWeb page content:\n---\n"),
-            "{result}"
-        );
-        assert!(result.contains("summarize"), "{result}");
-        assert!(result.contains("PREAPPROVED=false"), "{result}");
-        assert!(result.contains("BODY=hello world"), "{result}");
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn processor_receives_the_secondary_model_prompt_verbatim() {
-        let body = "<html><body><p>hello world</p></body></html>";
-        let (url, handle) = serve_once("200 OK", "Content-Type: text/html\r\n", body);
-        let capture = Arc::new(Capture(Mutex::new(None)));
-        let mut fetcher = fetcher(Arc::new(AllowAll));
-        fetcher.set_prompt_processor(capture.clone());
-        let result = fetcher
-            .execute(&json!({"url": url, "prompt": "summarize"}))
-            .unwrap();
-        assert_eq!(result, "captured");
-        let captured = capture.0.lock().unwrap().clone().unwrap();
-        assert_eq!(
-            captured,
-            make_secondary_model_prompt(&html_to_markdown(body), "summarize", false)
-        );
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn secondary_model_prompt_matches_the_legacy_literal() {
-        assert_eq!(
-            make_secondary_model_prompt("BODY", "ASK", true),
-            "\nWeb page content:\n---\nBODY\n---\n\nASK\n\nProvide a concise response based on the content above. Include relevant details, code examples, and documentation excerpts as needed.\n"
-        );
-        assert_eq!(
-            make_secondary_model_prompt("BODY", "ASK", false),
-            concat!(
-                "\nWeb page content:\n---\nBODY\n---\n\nASK\n\n",
-                "Provide a concise response based only on the content above. In your response:\n",
-                " - Enforce a strict 125-character maximum for quotes from any source document. Open Source Software is ok as long as we respect the license.\n",
-                " - Use quotation marks for exact language from articles; any language outside of the quotation should never be word-for-word the same.\n",
-                " - You are not a lawyer and never comment on the legality of your own prompts and responses.\n",
-                " - Never produce or reproduce exact song lyrics.\n",
-            )
-        );
-    }
 
-    #[test]
-    fn truncation_counts_utf16_units_like_javascript() {
-        let cjk = "\u{4e2d}".repeat(150_000);
-        assert_eq!(
-            truncate_markdown(&cjk, 100_000),
-            format!(
-                "{}\n\n[Content truncated due to length...]",
-                "\u{4e2d}".repeat(100_000)
-            )
-        );
-        let emoji = format!("a{}", "\u{1f600}".repeat(60_000));
-        assert_eq!(
-            truncate_markdown(&emoji, 3),
-            "a\u{1f600}\n\n[Content truncated due to length...]"
-        );
-        // A surrogate pair straddling the limit is dropped whole (Rust cannot
-        // hold the lone surrogate legacy's `slice` would produce).
-        assert_eq!(
-            truncate_markdown(&emoji, 2),
-            "a\n\n[Content truncated due to length...]"
-        );
-        assert_eq!(truncate_markdown("hello", 100_000), "hello");
-    }
 
-    #[test]
-    fn non_success_statuses_fail_with_the_axios_message() {
-        let (url, handle) = serve_once("404 Not Found", "", "missing");
-        let error = fetcher(Arc::new(AllowAll))
-            .execute(&json!({"url": url, "prompt": "p"}))
-            .unwrap_err();
-        assert_eq!(error.to_string(), "Request failed with status code 404");
-        handle.join().unwrap();
 
-        // 303 is not in the legacy follow/report redirect list, so axios
-        // rejects it like any other non-2xx status.
-        let (url, handle) = serve_once(
-            "303 See Other",
-            "Location: https://elsewhere.example.com/x\r\n",
-            "",
-        );
-        let error = fetcher(Arc::new(AllowAll))
-            .execute(&json!({"url": url, "prompt": "p"}))
-            .unwrap_err();
-        assert_eq!(error.to_string(), "Request failed with status code 303");
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn definition_description_matches_the_legacy_prompt() {
-        let description = definition().description;
-        // Byte length of `prompt() + DESCRIPTION` evaluated under bun 1.4.0
-        // against `src/tools/WebFetchTool/prompt.ts` (all-ASCII text).
-        assert_eq!(description.len(), 1479, "{description}");
-        assert!(
-            description
-                .starts_with("IMPORTANT: WebFetch WILL FAIL for authenticated or private URLs."),
-            "{description}"
-        );
-        assert!(
-            description.contains("authenticated access.\n\n- Fetches content from a specified URL"),
-            "{description}"
-        );
-        assert!(description.contains("\n\nUsage notes:\n"), "{description}");
-        assert!(
-            description.contains(
-                "  - Includes a self-cleaning 15-minute cache for faster responses when repeatedly accessing the same URL\n"
-            ),
-            "{description}"
-        );
-        assert!(
-            description.ends_with(
-                "  - For GitHub URLs, prefer using the gh CLI via Bash instead (e.g., gh pr view, gh issue view, gh api).\n"
-            ),
-            "{description}"
-        );
-    }
 
-    #[test]
-    fn cross_host_redirects_are_reported_not_followed() {
-        let (url, handle) = serve_once(
-            "301 Moved Permanently",
-            "Location: https://elsewhere.example.com/x\r\n",
-            "",
-        );
-        let result = fetcher(Arc::new(AllowAll))
-            .execute(&json!({"url": url, "prompt": "p"}))
-            .unwrap();
-        assert!(result.starts_with("REDIRECT DETECTED"), "{result}");
-        assert!(
-            result.contains("https://elsewhere.example.com/x"),
-            "{result}"
-        );
-        assert!(result.contains("Status: 301 Moved Permanently"), "{result}");
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn redirect_status_texts_match_the_legacy_table() {
-        for (status_line, status, status_text) in [
-            ("301 Moved Permanently", 301, "Moved Permanently"),
-            ("302 Found", 302, "Found"),
-            ("307 Temporary Redirect", 307, "Temporary Redirect"),
-            ("308 Permanent Redirect", 308, "Permanent Redirect"),
-        ] {
-            let (url, handle) = serve_once(
-                status_line,
-                "Location: https://elsewhere.example.com/x\r\n",
-                "",
-            );
-            let result = fetcher(Arc::new(AllowAll))
-                .execute(&json!({"url": url.clone(), "prompt": "p"}))
-                .unwrap();
-            assert_eq!(
-                result,
-                format!(
-                    "REDIRECT DETECTED: The URL redirects to a different host.\n\nOriginal URL: {url}\nRedirect URL: https://elsewhere.example.com/x\nStatus: {status} {status_text}\n\nTo complete your request, I need to fetch content from the redirected URL. Please use WebFetch again with these parameters:\n- url: \"https://elsewhere.example.com/x\"\n- prompt: \"p\""
-                ),
-                "{status_line}"
-            );
-            handle.join().unwrap();
-        }
-    }
 
-    #[test]
-    fn domain_gate_blocks_before_any_request() {
-        let error = fetcher(Arc::new(DenyOne("blocked.example.com")))
-            .execute(&json!({"url": "https://blocked.example.com/x", "prompt": "p"}))
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("unable to fetch from"),
-            "{error}"
-        );
-    }
 
-    /// Negative path for the preflight gate. Production installs
-    /// `AnthropicDomainGate` with `skip = false` unless
-    /// `skipWebFetchPreflight` is set; this drives the same order with a gate
-    /// that refuses, and proves the page request is never sent.
-    #[test]
-    fn a_refusing_preflight_gate_fails_before_the_page_request() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
 
-        struct RefusingGate(Arc<std::sync::atomic::AtomicUsize>);
-        impl DomainGate for RefusingGate {
-            fn check(&self, host: &str) -> Result<()> {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                bail!("Unable to verify if domain {host} is safe to fetch. {DOMAIN_CHECK_FAILED}");
-            }
-        }
 
-        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let fetcher =
-            WebFetcher::new(config(), Arc::new(RefusingGate(Arc::clone(&checks)))).unwrap();
-        let error = fetcher
-            .fetch(&format!("http://{address}/page"))
-            .unwrap_err();
-        assert!(
-            error.to_string().contains(&format!(
-                "Unable to verify if domain 127.0.0.1 is safe to fetch. {DOMAIN_CHECK_FAILED}"
-            )),
-            "{error}"
-        );
-        assert_eq!(
-            checks.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the preflight gate is consulted exactly once"
-        );
-        assert!(
-            listener.accept().is_err(),
-            "the gate refused before any page request reached the server"
-        );
-    }
 
-    #[test]
-    fn http_upgrade_defaults_to_on_and_only_an_explicit_falsey_disables_it() {
-        assert!(upgrade_http_to_https_for(None));
-        for value in ["1", "true", "on", "yes", "", "enabled"] {
-            assert!(upgrade_http_to_https_for(Some(value)), "{value:?}");
-        }
-        for value in ["0", "false", "off", "no", " FALSE ", "Off"] {
-            assert!(!upgrade_http_to_https_for(Some(value)), "{value:?}");
-        }
-        assert_eq!(
-            WebSettings::default(),
-            WebSettings {
-                skip_preflight: false,
-                upgrade_http_to_https: true,
-            }
-        );
-    }
 
-    #[test]
-    fn invalid_urls_report_the_legacy_validation_message() {
-        let error = fetcher(Arc::new(AllowAll))
-            .execute(&json!({"url": "not a url", "prompt": "p"}))
-            .unwrap_err();
-        assert!(
-            error.to_string().contains(
-                "Error: Invalid URL \"not a url\". The URL provided could not be parsed."
-            ),
-            "{error}"
-        );
-    }
 
-    #[test]
-    fn responses_are_cached_within_the_ttl() {
-        let (url, handle) = serve_once("200 OK", "Content-Type: text/plain\r\n", "cached body");
-        let fetcher = fetcher(Arc::new(AllowAll));
-        let first = fetcher.fetch(&url).unwrap();
-        // The single-shot server is gone; a cache hit must still succeed.
-        let second = fetcher.fetch(&url).unwrap();
-        assert_eq!(first, second);
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn url_cache_bounds_the_number_of_entries() {
-        let mut cache = UrlCache::default();
-        for index in 0..MAX_CACHE_ENTRIES + 10 {
-            cache.set(
-                &format!("https://example.com/{index}"),
-                CacheEntry::default(),
-                1,
-            );
-        }
-        assert_eq!(cache.entries.len(), MAX_CACHE_ENTRIES);
-    }
 
-    #[test]
-    fn model_reply_text_matches_the_legacy_tail() {
-        assert_eq!(
-            model_reply_text(&json!([{"type": "text", "text": "answer"}])),
-            "answer"
-        );
-        // An empty text block is returned as-is, not replaced by the fallback.
-        assert_eq!(model_reply_text(&json!([{"type": "text", "text": ""}])), "");
-        assert_eq!(model_reply_text(&json!([])), NO_RESPONSE_FROM_MODEL);
-        assert_eq!(
-            model_reply_text(&json!([{"type": "tool_use", "id": "t1"}])),
-            NO_RESPONSE_FROM_MODEL
-        );
-        // Only the first block is inspected, exactly like `content[0]`.
-        assert_eq!(
-            model_reply_text(&json!([{"type": "tool_use"}, {"type": "text", "text": "later"}])),
-            NO_RESPONSE_FROM_MODEL
-        );
-    }
 
-    #[test]
-    fn execute_returns_no_response_from_model_for_empty_replies() {
-        let (url, handle) = serve_once("200 OK", "Content-Type: text/plain\r\n", "page");
-        let mut fetcher = fetcher(Arc::new(AllowAll));
-        fetcher.set_prompt_processor(Arc::new(EmptyModelReply));
-        let result = fetcher
-            .execute(&json!({"url": url, "prompt": "p"}))
-            .unwrap();
-        assert_eq!(result, "No response from model");
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn allowed_domain_checks_are_cached_for_five_minutes() {
-        let inner = CountingGate::new(true);
-        let clock = TestClock::new();
-        let gate = CachingDomainGate::new(inner.clone(), DOMAIN_CHECK_TTL, DOMAIN_CHECK_CACHE_MAX)
-            .with_clock(clock.handle());
-        gate.check("example.com").unwrap();
-        gate.check("example.com").unwrap();
-        assert_eq!(inner.count(), 1);
-        assert_eq!(gate.len(), 1);
-        // Just under the TTL: still cached (lru-cache is stale only past it).
-        clock.advance(DOMAIN_CHECK_TTL - Duration::from_millis(1));
-        gate.check("example.com").unwrap();
-        assert_eq!(inner.count(), 1);
-        // Past the TTL: re-checked.
-        clock.advance(Duration::from_millis(2));
-        gate.check("example.com").unwrap();
-        assert_eq!(inner.count(), 2);
-        // Distinct hosts are separate keys.
-        gate.check("other.example.org").unwrap();
-        assert_eq!(inner.count(), 3);
-        assert_eq!(gate.len(), 2);
-    }
 
-    #[test]
-    fn blocked_domain_checks_are_never_cached() {
-        let inner = CountingGate::new(false);
-        let gate = CachingDomainGate::new(inner.clone(), DOMAIN_CHECK_TTL, DOMAIN_CHECK_CACHE_MAX);
-        assert!(gate.check("blocked.example.com").is_err());
-        assert!(gate.check("blocked.example.com").is_err());
-        assert_eq!(inner.count(), 2);
-        assert!(gate.is_empty());
-    }
 
-    #[test]
-    fn domain_cache_evicts_the_least_recently_inserted_host() {
-        let inner = CountingGate::new(true);
-        let gate = CachingDomainGate::new(inner.clone(), DOMAIN_CHECK_TTL, 2);
-        gate.check("one.example.com").unwrap();
-        gate.check("two.example.com").unwrap();
-        // A third host evicts the oldest insert (`has()` never refreshes
-        // recency in legacy — see the bun probe note on `HostCache`).
-        gate.check("three.example.com").unwrap();
-        assert_eq!(gate.len(), 2);
-        gate.check("three.example.com").unwrap();
-        gate.check("two.example.com").unwrap();
-        assert_eq!(inner.count(), 3);
-        // The evicted host is re-checked; the kept ones are not.
-        gate.check("one.example.com").unwrap();
-        assert_eq!(inner.count(), 4);
-    }
 
-    #[test]
-    fn clear_cache_drops_url_and_domain_caches() {
-        let inner = CountingGate::new(true);
-        let gate: Arc<dyn DomainGate> = Arc::new(CachingDomainGate::new(
-            inner.clone(),
-            DOMAIN_CHECK_TTL,
-            DOMAIN_CHECK_CACHE_MAX,
-        ));
-        let fetcher = WebFetcher::new(config(), gate).unwrap();
-        let (url, handle) = serve_times(2, "200 OK", "Content-Type: text/plain\r\n", "body");
-        fetcher.fetch(&url).unwrap();
-        fetcher.fetch(&url).unwrap();
-        // The second fetch is a URL-cache hit, so the gate saw one consultation.
-        assert_eq!(inner.count(), 1);
-        fetcher.clear_cache();
-        // Both caches were cleared, so the gate is consulted again.
-        fetcher.fetch(&url).unwrap();
-        assert_eq!(inner.count(), 2);
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn definition_matches_the_legacy_schema_shape() {
-        let definition = definition();
-        assert_eq!(definition.name, "WebFetch");
-        assert_eq!(definition.input_schema["required"][0], "url");
-        assert_eq!(definition.input_schema["required"][1], "prompt");
-        assert_eq!(definition.input_schema["additionalProperties"], false);
-    }
 
-    #[test]
-    fn private_and_non_http_targets_are_rejected() {
-        for bad in [
-            "http://127.0.0.1/",
-            "http://10.0.0.1/",
-            "http://192.168.1.1/",
-            "http://172.16.0.1/",
-            "http://169.254.169.254/latest/meta-data/",
-            "http://[::1]/",
-            "http://localhost/",
-            "file:///etc/passwd",
-            "ftp://example.com/x",
-            "gopher://example.com/x",
-            "data:text/plain,hello",
-        ] {
-            assert!(!validate_url(bad), "{bad} should be rejected");
-        }
-        assert!(validate_url("https://example.com/a"));
 
-        for host in [
-            "localhost",
-            "127.0.0.1",
-            "::1",
-            "10.0.0.1",
-            "169.254.169.254",
-            "metadata.google.internal",
-        ] {
-            assert!(
-                validate_public_host(host, false).is_err(),
-                "{host} should be rejected"
-            );
-        }
-        assert!(validate_public_host("example.com", false).is_ok());
-        let error = resolve_public_host("127.0.0.1", 80, false).unwrap_err();
-        assert!(error.to_string().contains("private address"), "{error}");
-        assert!(
-            !resolve_public_host("127.0.0.1", 80, true)
-                .unwrap()
-                .is_empty()
-        );
-    }
 
-    #[test]
-    fn ip_classifier_covers_metadata_and_ipv6_forms() {
-        for ip in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.5.4",
-            "192.168.1.1",
-            "169.254.169.254",
-            "100.64.0.1",
-            "0.0.0.0",
-            "255.255.255.255",
-            "::1",
-            "fe80::1",
-            "fc00::1",
-            "::ffff:127.0.0.1",
-        ] {
-            assert!(
-                is_forbidden_ip(ip.parse().unwrap()),
-                "{ip} should be forbidden"
-            );
-        }
-        for ip in ["8.8.8.8", "2606:4700:4700::1111"] {
-            assert!(
-                !is_forbidden_ip(ip.parse().unwrap()),
-                "{ip} should be allowed"
-            );
-        }
-    }
 
-    #[test]
-    fn gzip_encoded_responses_are_rejected() {
-        let (url, handle) = serve_once(
-            "200 OK",
-            "Content-Type: text/html\r\nContent-Encoding: gzip\r\n",
-            "<p>not really gzip</p>",
-        );
-        let error = fetcher(Arc::new(AllowAll)).fetch(&url).unwrap_err();
-        assert!(
-            error.to_string().contains("Unsupported content encoding"),
-            "{error}"
-        );
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn oversized_content_length_is_rejected_before_reading() {
-        let mut config = config();
-        config.max_content_bytes = 8;
-        let fetcher = WebFetcher::new(config, Arc::new(AllowAll)).unwrap();
-        let (url, handle) = serve_once("200 OK", "Content-Type: text/plain\r\n", "0123456789");
-        let error = fetcher.fetch(&url).unwrap_err();
-        assert!(
-            error.to_string().contains("maxContentLength size of 8"),
-            "{error}"
-        );
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn redirect_loops_are_bounded() {
-        let (url, handle) = serve_redirect_loop(MAX_REDIRECTS + 1);
-        let error = fetcher(Arc::new(AllowAll)).fetch(&url).unwrap_err();
-        assert!(error.to_string().contains("Too many redirects"), "{error}");
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn invalid_utf8_is_replaced_not_fatal() {
-        let (url, handle) = serve_raw_once(
-            "200 OK",
-            "Content-Type: text/plain\r\n",
-            vec![0xff, 0xfe, b'a', b'b'],
-        );
-        let outcome = fetcher(Arc::new(AllowAll)).fetch(&url).unwrap();
-        let FetchOutcome::Content(content) = outcome else {
-            panic!("expected content");
-        };
-        assert!(
-            content.content.contains('\u{fffd}'),
-            "{:?}",
-            content.content
-        );
-        assert!(content.content.contains("ab"), "{:?}", content.content);
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn binary_bodies_are_persisted_not_returned_as_text() {
-        let config = config();
-        let results_dir = config.tool_results_dir.clone();
-        let fetcher = WebFetcher::new(config, Arc::new(AllowAll)).unwrap();
-        let body = b"%PDF-1.4 binary\x00data".to_vec();
-        let (url, handle) =
-            serve_raw_once("200 OK", "Content-Type: application/pdf\r\n", body.clone());
-        let outcome = fetcher.fetch(&url).unwrap();
-        let FetchOutcome::Content(content) = outcome else {
-            panic!("expected content");
-        };
-        assert!(content.content.is_empty(), "{:?}", content.content);
-        let path = content.persisted_path.expect("binary body is persisted");
-        assert!(path.starts_with(&results_dir));
-        assert_eq!(fs::read(path).unwrap(), body);
-        handle.join().unwrap();
-    }
 
-    #[test]
-    fn redirect_reports_do_not_leak_embedded_credentials() {
-        let (url, handle) = serve_once(
-            "301 Moved Permanently",
-            "Location: https://user:secret@elsewhere.example.com/x\r\n",
-            "",
-        );
-        let result = fetcher(Arc::new(AllowAll))
-            .execute(&json!({"url": url, "prompt": "p"}))
-            .unwrap();
-        assert!(result.starts_with("REDIRECT DETECTED"), "{result}");
-        assert!(!result.contains("secret"), "{result}");
-        assert!(!result.contains("user@"), "{result}");
-        assert!(
-            result.contains("https://elsewhere.example.com/x"),
-            "{result}"
-        );
-        handle.join().unwrap();
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

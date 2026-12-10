@@ -989,1249 +989,1249 @@ pub fn deduplicate_entries(entries: Vec<LogSessionEntry>) -> Vec<LogSessionEntry
     kept
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn entry(
-        id: &str,
-        modified_ms: u64,
-        title: &str,
-        git_branch: Option<&str>,
-        tag: Option<&str>,
-        pr_number: Option<i64>,
-    ) -> LogSessionEntry {
-        LogSessionEntry {
-            session_id: id.to_owned(),
-            path: std::path::PathBuf::from(format!("{id}.jsonl")),
-            modified_ms,
-            created_ms: modified_ms.saturating_sub(1_000),
-            message_count: 3,
-            file_size: 512,
-            is_sidechain: false,
-            display_title: title.to_owned(),
-            first_prompt: title.to_owned(),
-            git_branch: git_branch.map(|value| value.to_owned()),
-            tag: tag.map(|value| value.to_owned()),
-            pr_number,
-            pr_repository: pr_number.map(|_| "owner/repo".to_owned()),
-            project_path: Some("/repo".to_owned()),
-        }
-    }
 
-    // --- sort: `sortLogs` (`src/types/logs.ts:319-330`) -------------
 
-    #[test]
-    fn sort_is_modified_desc_then_created_desc() {
-        let files = vec![
-            (
-                LegacySessionFile {
-                    path: std::path::PathBuf::from("a.jsonl"),
-                    session_id: "a".to_owned(),
-                    project_dir: std::path::PathBuf::new(),
-                    modified_ms: Some(100),
-                    created_ms: Some(90),
-                    size: 0,
-                },
-                LiteSessionMetadata {
-                    first_prompt: "alpha".to_owned(),
-                    custom_title: None,
-                    ..LiteSessionMetadata::default()
-                },
-            ),
-            (
-                LegacySessionFile {
-                    path: std::path::PathBuf::from("b.jsonl"),
-                    session_id: "b".to_owned(),
-                    project_dir: std::path::PathBuf::new(),
-                    modified_ms: Some(200),
-                    created_ms: Some(10),
-                    size: 0,
-                },
-                LiteSessionMetadata {
-                    first_prompt: "beta".to_owned(),
-                    custom_title: None,
-                    ..LiteSessionMetadata::default()
-                },
-            ),
-            (
-                LegacySessionFile {
-                    path: std::path::PathBuf::from("c.jsonl"),
-                    session_id: "c".to_owned(),
-                    project_dir: std::path::PathBuf::new(),
-                    modified_ms: Some(200),
-                    created_ms: Some(80),
-                    size: 0,
-                },
-                LiteSessionMetadata {
-                    first_prompt: "gamma".to_owned(),
-                    custom_title: None,
-                    ..LiteSessionMetadata::default()
-                },
-            ),
-        ];
-        let list = build_session_list(&files);
-        assert_eq!(list.len(), 3);
-        // modified desc: b and c (200) before a (100); tie broken
-        // by created desc: c (80) before b (10).
-        assert_eq!(list[0].session_id, "c");
-        assert_eq!(list[1].session_id, "b");
-        assert_eq!(list[2].session_id, "a");
-    }
 
-    #[test]
-    fn sort_puts_missing_mtime_at_the_epoch() {
-        let files = vec![
-            (
-                LegacySessionFile {
-                    path: std::path::PathBuf::from("a.jsonl"),
-                    session_id: "a".to_owned(),
-                    project_dir: std::path::PathBuf::new(),
-                    modified_ms: None,
-                    created_ms: None,
-                    size: 0,
-                },
-                LiteSessionMetadata {
-                    first_prompt: "old".to_owned(),
-                    ..LiteSessionMetadata::default()
-                },
-            ),
-            (
-                LegacySessionFile {
-                    path: std::path::PathBuf::from("b.jsonl"),
-                    session_id: "b".to_owned(),
-                    project_dir: std::path::PathBuf::new(),
-                    modified_ms: Some(1),
-                    created_ms: Some(1),
-                    size: 0,
-                },
-                LiteSessionMetadata {
-                    first_prompt: "new".to_owned(),
-                    ..LiteSessionMetadata::default()
-                },
-            ),
-        ];
-        let list = build_session_list(&files);
-        assert_eq!(list[0].session_id, "b");
-        assert_eq!(list[1].session_id, "a");
-    }
 
-    #[test]
-    fn list_drops_sidechain_and_team_sessions() {
-        let files = vec![
-            (
-                LegacySessionFile {
-                    path: std::path::PathBuf::from("a.jsonl"),
-                    session_id: "keep".to_owned(),
-                    project_dir: std::path::PathBuf::new(),
-                    modified_ms: Some(300),
-                    created_ms: Some(1),
-                    size: 0,
-                },
-                LiteSessionMetadata {
-                    first_prompt: "kept".to_owned(),
-                    ..LiteSessionMetadata::default()
-                },
-            ),
-            (
-                LegacySessionFile {
-                    path: std::path::PathBuf::from("b.jsonl"),
-                    session_id: "drop-side".to_owned(),
-                    project_dir: std::path::PathBuf::new(),
-                    modified_ms: Some(400),
-                    created_ms: Some(1),
-                    size: 0,
-                },
-                LiteSessionMetadata {
-                    first_prompt: "dropped".to_owned(),
-                    is_sidechain: true,
-                    ..LiteSessionMetadata::default()
-                },
-            ),
-            (
-                LegacySessionFile {
-                    path: std::path::PathBuf::from("c.jsonl"),
-                    session_id: "drop-team".to_owned(),
-                    project_dir: std::path::PathBuf::new(),
-                    modified_ms: Some(500),
-                    created_ms: Some(1),
-                    size: 0,
-                },
-                LiteSessionMetadata {
-                    first_prompt: "dropped".to_owned(),
-                    team_name: Some("teammate".to_owned()),
-                    ..LiteSessionMetadata::default()
-                },
-            ),
-        ];
-        let list = build_session_list(&files);
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].session_id, "keep");
-    }
 
-    // --- title chain: `getLogDisplayTitle` --------------------------
 
-    #[test]
-    fn title_chain_is_a_falsy_or_chain() {
-        // agentName is falsy when empty, so customTitle wins.
-        assert_eq!(
-            get_log_display_title(
-                Some(""),
-                Some("my title"),
-                Some("summary"),
-                false,
-                "prompt",
-                None,
-                Some("abcdef123456")
-            ),
-            "my title"
-        );
-        // An empty customTitle would also fall through in JS; the
-        // port matches: `Some("")` is dropped by the find.
-        assert_eq!(
-            get_log_display_title(None, Some(""), Some("summary"), false, "prompt", None, None),
-            "summary"
-        );
-        // A command-only prompt (`/clear`, whole content tag-wrapped)
-        // strips to "", so the chain falls to the truncated id.
-        assert_eq!(
-            get_log_display_title(None, None, None, false, "", None, Some("abcdef123456")),
-            "abcdef12"
-        );
-    }
 
-    #[test]
-    fn session_id_title_prefix_counts_utf16_units_without_panicking() {
-        // A byte slice at offset 8 landed inside a CJK character and
-        // panicked; `slice(0, 8)` counts UTF-16 units.
-        assert_eq!(
-            get_log_display_title(None, None, None, false, "", None, Some("会话abcdefgh")),
-            "会话abcdef"
-        );
-        assert_eq!(
-            get_log_display_title(None, None, None, false, "", None, Some("12345678")),
-            "12345678"
-        );
-        assert_eq!(
-            get_log_display_title(None, None, None, false, "", None, Some("abc")),
-            "abc"
-        );
-        // A surrogate pair that would straddle the cut is dropped whole: a
-        // Rust String cannot hold the lone surrogate JS would produce.
-        assert_eq!(
-            get_log_display_title(None, None, None, false, "", None, Some("1234567\u{1f600}")),
-            "1234567"
-        );
-    }
 
-    #[test]
-    fn autonomous_prompt_title_is_exact() {
-        // `<tick>` prompt with no other title renders the exact
-        // literal; a summary (earlier in the chain) still wins.
-        assert_eq!(
-            get_log_display_title(None, None, None, true, "", None, None),
-            "Autonomous session"
-        );
-        assert_eq!(
-            get_log_display_title(None, None, Some("real summary"), true, "", None, None),
-            "real summary"
-        );
-    }
 
-    // --- search: `LogSelector.tsx:428-434` --------------------------
 
-    #[test]
-    fn title_search_matches_all_four_fields_case_insensitively() {
-        let base = entry(
-            "id1",
-            100,
-            "Hello World",
-            Some("main"),
-            Some("infra"),
-            Some(12),
-        );
-        // Title arm.
-        assert!(title_search_matches(
-            "hello",
-            &base.display_title,
-            base.git_branch.as_deref(),
-            base.tag.as_deref(),
-            base.pr_number,
-            base.pr_repository.as_deref()
-        ));
-        // Branch arm.
-        assert!(title_search_matches(
-            "main",
-            &base.display_title,
-            base.git_branch.as_deref(),
-            base.tag.as_deref(),
-            base.pr_number,
-            base.pr_repository.as_deref()
-        ));
-        // Tag arm.
-        assert!(title_search_matches(
-            "infra",
-            &base.display_title,
-            base.git_branch.as_deref(),
-            base.tag.as_deref(),
-            base.pr_number,
-            base.pr_repository.as_deref()
-        ));
-        // PR arm: `pr #12 owner/repo`.
-        assert!(title_search_matches(
-            "pr #12",
-            &base.display_title,
-            base.git_branch.as_deref(),
-            base.tag.as_deref(),
-            base.pr_number,
-            base.pr_repository.as_deref()
-        ));
-        assert!(!title_search_matches(
-            "nope",
-            &base.display_title,
-            base.git_branch.as_deref(),
-            base.tag.as_deref(),
-            base.pr_number,
-            base.pr_repository.as_deref()
-        ));
-    }
 
-    #[test]
-    fn pr_info_formats_without_repository() {
-        let base = entry("id1", 100, "Title", None, None, Some(7));
-        let base_no_repo = LogSessionEntry {
-            pr_repository: None,
-            ..base
-        };
-        // `pr #7 ` with trailing space — the legacy
-        // `` `pr #${prNumber} ${prRepository ?? ""}` `` form.
-        assert!(title_search_matches(
-            "pr #7",
-            &base_no_repo.display_title,
-            None,
-            None,
-            base_no_repo.pr_number,
-            None
-        ));
-    }
 
-    #[test]
-    fn pr_number_uses_js_truthiness() {
-        // `log.prNumber ? … : ""` (LogSelector.tsx:432, format.ts:228,
-        // :1531): zero is falsy and hidden, a negative number is truthy.
-        assert!(!title_search_matches(
-            "pr #0",
-            "Title",
-            None,
-            None,
-            Some(0),
-            Some("owner/repo")
-        ));
-        assert!(title_search_matches(
-            "pr #-3",
-            "Title",
-            None,
-            None,
-            Some(-3),
-            Some("owner/repo")
-        ));
 
-        let now = 1_000_000u64;
-        assert_eq!(
-            format_log_metadata(
-                now,
-                now,
-                None,
-                None,
-                1,
-                None,
-                None,
-                Some(0),
-                Some("owner/repo")
-            ),
-            "0 sec. ago · 1 messages"
-        );
-        assert!(
-            format_log_metadata(
-                now,
-                now,
-                None,
-                None,
-                1,
-                None,
-                None,
-                Some(-3),
-                Some("owner/repo")
-            )
-            .ends_with("owner/repo#-3")
-        );
 
-        assert_eq!(
-            build_searchable_text(
-                &[],
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(0),
-                Some("owner/repo")
-            ),
-            "owner/repo"
-        );
-        assert_eq!(
-            build_searchable_text(&[], None, None, None, None, None, Some(-3), None),
-            "PR #-3"
-        );
-    }
 
-    #[test]
-    fn empty_query_returns_the_same_slice_in_order() {
-        let sessions = vec![
-            entry("a", 300, "first", None, None, None),
-            entry("b", 200, "second", None, None, None),
-        ];
-        let filtered = filter_sessions_by_title_query(&sessions, "");
-        assert_eq!(filtered.len(), 2);
-        assert_eq!(filtered[0].session_id, "a");
-    }
 
-    #[test]
-    fn filter_preserves_list_order() {
-        let sessions = vec![
-            entry("a", 300, "alpha", None, None, None),
-            entry("b", 200, "beta", None, None, None),
-            entry("c", 100, "alphabetic", None, None, None),
-        ];
-        let filtered = filter_sessions_by_title_query(&sessions, "ALPH");
-        assert_eq!(filtered.len(), 2);
-        assert_eq!(filtered[0].session_id, "a");
-        assert_eq!(filtered[1].session_id, "c");
-    }
 
-    // --- grouping / tags --------------------------------------------
 
-    #[test]
-    fn group_preserves_first_seen_order_and_sorts_within_group() {
-        let sessions = vec![
-            entry("s1", 100, "old s1", None, None, None),
-            entry("s2", 400, "s2", None, None, None),
-            entry("s1", 300, "new s1", None, None, None),
-            // Legacy drops rows without a session id (`if (sessionId)`).
-            entry("", 500, "no id", None, None, None),
-        ];
-        let groups = group_indices_by_session_id(&sessions);
-        // First-seen order: s1 (index 0) then s2 (index 1); the empty id
-        // never becomes a group.
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].0, "s1");
-        assert_eq!(groups[1].0, "s2");
-        // `logs.sort((a, b) => b.modified - a.modified)`: newest first.
-        assert_eq!(groups[0].1, vec![2, 0]);
-        assert_eq!(groups[1].1, vec![1]);
-    }
 
-    #[test]
-    fn group_sort_is_stable_for_equal_timestamps() {
-        let sessions = vec![
-            entry("s", 100, "first", None, None, None),
-            entry("s", 100, "second", None, None, None),
-        ];
-        assert_eq!(group_indices_by_session_id(&sessions)[0].1, vec![0, 1]);
-    }
 
-    #[test]
-    fn unique_tags_sort_locale_compare_not_byte_order() {
-        let sessions = vec![
-            entry("a", 100, "x", None, Some("apple"), None),
-            entry("b", 90, "y", None, Some("Zebra"), None),
-            entry("c", 80, "z", None, Some("apple"), None),
-        ];
-        // "Zebra" precedes "apple": localeCompare's
-        // case-insensitive primary ordering, not `str::Ord`.
-        assert_eq!(unique_tags_sorted(&sessions), vec!["apple", "Zebra"]);
-    }
 
-    #[test]
-    fn tag_tabs_prepends_all_only_when_tags_exist() {
-        let plain = vec![entry("a", 100, "x", None, None, None)];
-        assert!(tag_tabs(&plain).is_empty());
-        let tagged = vec![entry("a", 100, "x", None, Some("infra"), None)];
-        assert_eq!(tag_tabs(&tagged), vec!["All", "infra"]);
-    }
 
-    // --- relative time / metadata -----------------------------------
 
-    #[test]
-    fn relative_time_short_matches_the_bun_probe() {
-        assert_eq!(format_relative_time_short(-5), "5 seconds ago");
-        assert_eq!(format_relative_time_short(-65), "1 minute ago");
-        assert_eq!(format_relative_time_short(-7_200), "2 hours ago");
-        assert_eq!(format_relative_time_short(-259_200), "3 days ago");
-        assert_eq!(format_relative_time_short(-1_209_600), "2 weeks ago");
-        assert_eq!(format_relative_time_short(-2_592_000), "1 month ago");
-        assert_eq!(format_relative_time_short(-31_536_000), "1 year ago");
-        assert_eq!(format_relative_time_short(0), "0 sec. ago");
-        assert_eq!(format_relative_time_short(60), "in 1 minute");
-    }
 
-    #[test]
-    fn metadata_join_matches_legacy_order() {
-        let now_ms = 1_000_000_000_000u64;
-        let modified_ms = now_ms - 3_600_000; // 1h ago
-        let out = format_log_metadata(
-            modified_ms,
-            now_ms,
-            Some("main"),
-            None,
-            42,
-            Some("infra"),
-            Some("planner"),
-            Some(12),
-            Some("owner/repo"),
-        );
-        assert_eq!(
-            out,
-            "1 hour ago · main · 42 messages · #infra · @planner · owner/repo#12"
-        );
-        // Without file size and without options, just count.
-        let bare = format_log_metadata(modified_ms, now_ms, None, None, 1, None, None, None, None);
-        assert_eq!(bare, "1 hour ago · 1 messages");
-    }
 
-    // --- searchable text / snippets ---------------------------------
 
-    #[test]
-    fn searchable_text_crops_and_caps() {
-        let long_messages: Vec<String> = (0..3000).map(|i| format!("m{i}")).collect();
-        let text = build_searchable_text(
-            &long_messages,
-            Some("title"),
-            None,
-            None,
-            None,
-            None,
-            Some(3),
-            Some("owner/repo"),
-        );
-        // Metadata prefix first, then the cropped messages, capped.
-        assert!(text.starts_with("title PR #3 owner/repo"));
-        assert!(text.len() <= DEEP_SEARCH_MAX_TEXT_LENGTH);
-        // Crop kept the last message (`m2999`).
-        assert!(text.contains("m2999"));
-    }
 
-    #[test]
-    fn extract_snippet_window_and_ellipsis() {
-        let text = "the quick brown fox jumps over the lazy dog";
-        let snippet = extract_snippet(text, "fox", 5).expect("fox snippet");
-        assert_eq!(snippet.match_text, "fox");
-        // "fox" at index 16, window [11, 24): before_raw = "rown "
-        // (window starts mid-word), after_raw = " jump".
-        assert_eq!(snippet.before.trim_start_matches('…'), "rown");
-        assert!(snippet.after.starts_with("jump"));
-        // No match at the start: no leading ellipsis. With the query
-        // at offset 0, `snippetStart == 0` so no `…` prefix.
-        let head = extract_snippet("hello world", "hello", 5).expect("head");
-        assert!(!head.before.starts_with('…'));
-        // Query longer than the text: no match.
-        assert!(extract_snippet("short", "a longer query", 5).is_none());
-    }
 
-    // --- the Rust-native summary adapter ---------------------------
 
-    fn summary(
-        id: &str,
-        name: Option<&str>,
-        first_prompt: Option<&str>,
-        updated_at: u64,
-        created_at: u64,
-        tag: Option<&str>,
-        message_count: usize,
-        cwd: Option<&str>,
-    ) -> crate::session::SessionSummary {
-        crate::session::SessionSummary {
-            id: id.to_owned(),
-            name: name.map(str::to_owned),
-            created_at,
-            updated_at,
-            tag: tag.map(str::to_owned),
-            first_prompt: first_prompt.map(str::to_owned),
-            git_branch: None,
-            message_count,
-            rich_message_count: 0,
-            working_directory: cwd.map(str::to_owned),
-            worktree: None,
-            checkpoint_count: 0,
-            migration_warning_count: 0,
-            transcript_entry_count: 0,
-            has_compact_boundary: false,
-        }
-    }
 
-    #[test]
-    fn deduped_resume_rows_make_legacy_groups_singletons() {
-        // `deduplicateLogsBySessionId` (`sessionStorage.ts:5001-5014`) runs
-        // before LogSelector in both resume loaders, so the grouping pass
-        // sees one row per id and can never paint a fork group. The Rust
-        // store has one file per id; `deduplicate_entries` is that same
-        // guard for any merged list.
-        let summaries = vec![
-            summary("same-id", Some("newer"), None, 300, 100, None, 1, None),
-            summary("same-id", Some("older"), None, 200, 50, None, 1, None),
-            summary("other-id", Some("other"), None, 100, 25, None, 1, None),
-        ];
-        let entries = deduplicate_entries(entries_from_session_summaries(&summaries, None));
-        assert_eq!(entries.len(), 2);
-        assert_eq!(
-            entries
-                .iter()
-                .find(|entry| entry.session_id == "same-id")
-                .map(|entry| entry.display_title.as_str()),
-            Some("newer")
-        );
-        assert!(
-            group_indices_by_session_id(&entries)
-                .iter()
-                .all(|(_, indices)| indices.len() == 1),
-            "legacy's TreeSelect fork groups cannot render a group row here"
-        );
-    }
 
-    #[test]
-    fn summary_adapter_projects_title_tag_count_and_cwd() {
-        let summaries = vec![
-            summary(
-                "abcdef1234567890",
-                Some("My named session"),
-                None,
-                300,
-                100,
-                Some("infra"),
-                42,
-                Some("E:/repo"),
-            ),
-            // The resume-with-rename filter keeps this row because the
-            // raw prompt is non-empty, but the command-only prompt strips
-            // to empty, so the title still falls back to the id.
-            summary(
-                "fedcba9876543210",
-                None,
-                Some("<command-name>/clear</command-name>"),
-                200,
-                50,
-                None,
-                3,
-                None,
-            ),
-        ];
-        let entries = entries_from_session_summaries(&summaries, None);
-        assert_eq!(entries.len(), 2);
-        // newest first
-        assert_eq!(entries[0].session_id, "abcdef1234567890");
-        assert_eq!(entries[0].display_title, "My named session");
-        assert_eq!(entries[0].message_count, 42);
-        assert_eq!(entries[0].tag.as_deref(), Some("infra"));
-        assert_eq!(entries[0].project_path.as_deref(), Some("E:/repo"));
-        // a command-only prompt falls back to the first eight id characters
-        assert_eq!(entries[1].display_title, "fedcba98");
-        assert_eq!(entries[1].first_prompt, "");
-        assert_eq!(entries[1].tag, None);
-    }
 
-    // --- the legacy JSONL walker adapter ---------------------------
 
-    fn session_info(
-        id: &str,
-        summary: &str,
-        custom_title: Option<&str>,
-        first_prompt: Option<&str>,
-        modified_ms: u64,
-        created_at: Option<u64>,
-        tag: Option<&str>,
-        cwd: Option<&str>,
-    ) -> crate::list_sessions::SessionInfo {
-        crate::list_sessions::SessionInfo {
-            session_id: id.to_owned(),
-            summary: summary.to_owned(),
-            last_modified: modified_ms,
-            file_size: 1_024,
-            custom_title: custom_title.map(str::to_owned),
-            first_prompt: first_prompt.map(str::to_owned),
-            git_branch: None,
-            cwd: cwd.map(str::to_owned),
-            tag: tag.map(str::to_owned),
-            created_at,
-            file_path: std::path::PathBuf::from(format!("{id}.jsonl")),
-        }
-    }
 
-    #[test]
-    fn walker_adapter_carries_path_title_and_size() {
-        let infos = vec![
-            session_info(
-                "aaaaaaaa-1111-4111-8111-111111111111",
-                "user title",
-                Some("user title"),
-                Some("first prompt"),
-                300,
-                Some(250),
-                Some("infra"),
-                Some("E:/repo"),
-            ),
-            session_info(
-                "bbbbbbbb-2222-4222-8222-222222222222",
-                "summary only",
-                None,
-                None,
-                200,
-                None,
-                None,
-                None,
-            ),
-        ];
-        let entries = entries_from_session_infos(&infos, None);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].display_title, "user title");
-        assert_eq!(entries[0].first_prompt, "first prompt");
-        assert_eq!(entries[0].file_size, 1_024);
-        assert_eq!(
-            entries[0].path,
-            std::path::PathBuf::from("aaaaaaaa-1111-4111-8111-111111111111.jsonl")
-        );
-        assert_eq!(entries[0].created_ms, 250);
-        assert_eq!(entries[0].tag.as_deref(), Some("infra"));
-        assert_eq!(entries[0].project_path.as_deref(), Some("E:/repo"));
-        // A summary-only row still renders its summary as the title, and a
-        // missing `createdAt` reads as the epoch.
-        assert_eq!(entries[1].display_title, "summary only");
-        assert_eq!(entries[1].first_prompt, "");
-        assert_eq!(entries[1].created_ms, 0);
-    }
 
-    #[test]
-    fn walker_adapter_excludes_the_running_session() {
-        let infos = vec![
-            session_info(
-                "current",
-                "current",
-                None,
-                Some("current"),
-                300,
-                None,
-                None,
-                None,
-            ),
-            session_info("other", "other", None, Some("other"), 200, None, None, None),
-        ];
-        let entries = entries_from_session_infos(&infos, Some("current"));
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].session_id, "other");
-    }
 
-    #[test]
-    fn merge_entries_keeps_the_native_row_on_an_id_collision() {
-        let native = vec![entry("shared", 100, "native title", None, None, None)];
-        let legacy = vec![
-            entry("shared", 900, "legacy title", None, None, None),
-            entry("legacy-only", 800, "legacy only", None, None, None),
-        ];
-        let merged = merge_entries(native, legacy);
-        assert_eq!(merged.len(), 2);
-        // `sortLogs` interleaves the stores: the legacy-only row is newer.
-        assert_eq!(merged[0].session_id, "legacy-only");
-        assert_eq!(merged[1].session_id, "shared");
-        assert_eq!(merged[1].display_title, "native title");
-    }
 
-    #[test]
-    fn summary_adapter_excludes_the_running_session() {
-        let summaries = vec![
-            summary(
-                "current-session",
-                Some("current"),
-                None,
-                300,
-                100,
-                None,
-                1,
-                None,
-            ),
-            summary("other-session", Some("other"), None, 200, 50, None, 1, None),
-        ];
-        let entries = entries_from_session_summaries(&summaries, Some("current-session"));
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].session_id, "other-session");
-        // the adapter's rows are searchable by the same title predicate —
-        // `name` is the display title, so a query matches it.
-        let filtered = filter_sessions_by_title_query(&entries, "OTH");
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].session_id, "other-session");
-    }
 
-    #[test]
-    fn summary_adapter_metadata_uses_the_same_formatter() {
-        let summaries = vec![summary(
-            "abcdef1234567890",
-            Some("named"),
-            None,
-            1_000_000,
-            900_000,
-            Some("infra"),
-            7,
-            None,
-        )];
-        let entries = entries_from_session_summaries(&summaries, None);
-        assert_eq!(
-            format_log_metadata(
-                entries[0].modified_ms,
-                1_000_000 + 3_600_000,
-                entries[0].git_branch.as_deref(),
-                None,
-                entries[0].message_count,
-                entries[0].tag.as_deref(),
-                None,
-                None,
-                None,
-            ),
-            "1 hour ago · 7 messages · #infra"
-        );
-    }
 
-    #[test]
-    fn summary_adapter_titles_from_the_first_prompt_and_drops_empty_rows() {
-        let summaries = vec![
-            summary(
-                "prompt-title",
-                None,
-                Some("Fix the parser"),
-                300,
-                100,
-                None,
-                2,
-                None,
-            ),
-            // `_temp2` (`LogSelector.tsx:1485-1503`): no custom title and
-            // no first prompt means there is nothing to show.
-            summary("empty-session", None, None, 200, 50, None, 0, None),
-            // A title keeps a session even before its first turn.
-            summary("named-empty", Some("Named"), None, 100, 25, None, 0, None),
-        ];
-        let entries = entries_from_session_summaries(&summaries, None);
-        assert_eq!(entries.len(), 2);
-        assert!(
-            entries
-                .iter()
-                .all(|entry| entry.session_id != "empty-session")
-        );
-        let prompt = entries
-            .iter()
-            .find(|entry| entry.session_id == "prompt-title")
-            .expect("prompt-titled row kept");
-        assert_eq!(prompt.display_title, "Fix the parser");
-        assert_eq!(prompt.first_prompt, "Fix the parser");
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.session_id == "named-empty")
-        );
-    }
 
-    #[test]
-    fn summary_adapter_titles_an_autonomous_tick_prompt() {
-        let summaries = vec![summary(
-            "tick-id",
-            None,
-            Some("<tick>2026-01-01</tick>"),
-            300,
-            100,
-            None,
-            1,
-            None,
-        )];
-        let entries = entries_from_session_summaries(&summaries, None);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].display_title, "Autonomous session");
-    }
 
-    #[test]
-    fn summary_adapter_carries_the_recorded_branch() {
-        let mut summaries = vec![summary(
-            "on-branch",
-            None,
-            Some("prompt"),
-            300,
-            100,
-            None,
-            1,
-            None,
-        )];
-        summaries[0].git_branch = Some("main".to_owned());
-        let entries = entries_from_session_summaries(&summaries, None);
-        assert_eq!(entries[0].git_branch.as_deref(), Some("main"));
-        assert_eq!(filter_sessions_by_branch(&entries, "main").len(), 1);
-        assert!(filter_sessions_by_branch(&entries, "feature").is_empty());
-    }
 
-    #[test]
-    fn branch_filter_is_a_strict_equality() {
-        let sessions = vec![
-            entry("a", 300, "a", Some("main"), None, None),
-            entry("b", 200, "b", Some("Main"), None, None),
-            entry("c", 100, "c", None, None, None),
-        ];
-        // `log.gitBranch === currentBranch` (`LogSelector.tsx:380-399`)
-        // is case-sensitive and never matches an absent branch.
-        let filtered = filter_sessions_by_branch(&sessions, "main");
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].session_id, "a");
-        assert_eq!(
-            filter_sessions_by_branch(&sessions, "Main")[0].session_id,
-            "b"
-        );
-        assert!(filter_sessions_by_branch(&sessions, "").is_empty());
-    }
 
-    #[test]
-    fn branch_filter_keeps_merged_legacy_rows_by_their_recorded_branch() {
-        // `/resume` lists both the native store and the legacy JSONL walker
-        // (`tty::load_session_picker` -> `merge_entries`). A legacy row keeps
-        // the `gitBranch` the walker read; a transcript written without one
-        // stays branchless and never matches, exactly like legacy's strict
-        // `log.gitBranch === currentBranch` (`LogSelector.tsx:380-399`).
-        let native = vec![entry(
-            "native-on-branch",
-            400,
-            "native on branch",
-            Some("r139-picker-branch"),
-            None,
-            None,
-        )];
-        let mut legacy_on_branch = session_info(
-            "legacy-on-branch",
-            "legacy on branch",
-            None,
-            Some("legacy on-branch prompt"),
-            300,
-            Some(250),
-            None,
-            None,
-        );
-        legacy_on_branch.git_branch = Some("r139-picker-branch".to_owned());
-        let mut legacy_off_branch = session_info(
-            "legacy-off-branch",
-            "legacy off branch",
-            None,
-            Some("legacy off-branch prompt"),
-            200,
-            None,
-            None,
-            None,
-        );
-        legacy_off_branch.git_branch = Some("other-branch".to_owned());
-        // The walker leaves `git_branch` unset when the transcript has no
-        // `gitBranch` line; this is legacy data, not a projection loss.
-        let legacy_branchless = session_info(
-            "legacy-branchless",
-            "legacy branchless",
-            None,
-            Some("legacy branchless prompt"),
-            100,
-            None,
-            None,
-            None,
-        );
-        let legacy = entries_from_session_infos(
-            &[legacy_off_branch, legacy_on_branch, legacy_branchless],
-            None,
-        );
 
-        let filtered =
-            filter_sessions_by_branch(&merge_entries(native, legacy), "r139-picker-branch");
-        assert_eq!(filtered.len(), 2);
-        assert_eq!(filtered[0].session_id, "native-on-branch");
-        assert_eq!(filtered[1].session_id, "legacy-on-branch");
-        assert_eq!(
-            filtered[1].git_branch.as_deref(),
-            Some("r139-picker-branch")
-        );
-        assert!(
-            filtered
-                .iter()
-                .all(|entry| entry.git_branch.as_deref() == Some("r139-picker-branch")),
-            "the off-branch and branchless legacy rows must be filtered out"
-        );
-    }
 
-    #[test]
-    fn worktree_filter_matches_the_rows_recorded_project_path() {
-        let mut current = entry("current", 300, "current", None, None, None);
-        current.project_path = Some("E:/repo".to_owned());
-        let mut linked = entry("linked", 200, "linked", None, None, None);
-        linked.project_path = Some("E:/repo-worktree".to_owned());
-        let mut child = entry("child", 150, "child", None, None, None);
-        // A trailing separator still names the same directory.
-        child.project_path = Some("E:/repo/".to_owned());
-        let mut missing = entry("missing", 100, "missing", None, None, None);
-        missing.project_path = None;
-        let sessions = vec![current, linked, child, missing];
 
-        // `filter(log => log.projectPath === currentCwd)`
-        // (`LogSelector.tsx:400-417`).
-        let filtered = filter_sessions_by_worktree(&sessions, "E:/repo");
-        let ids: Vec<&str> = filtered
-            .iter()
-            .map(|entry| entry.session_id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["current", "child"]);
-        assert!(
-            filter_sessions_by_worktree(&sessions, "E:/other").is_empty(),
-            "a row from another worktree never matches"
-        );
-        assert!(
-            filter_sessions_by_worktree(&sessions, "E:/repo-").is_empty(),
-            "the equality must not degrade to a prefix match"
-        );
-    }
 
-    #[test]
-    fn worktree_filter_ignores_drive_letter_case_on_windows() {
-        let mut row = entry("row", 300, "row", None, None, None);
-        row.project_path = Some("E:/Repo".to_owned());
-        let filtered = filter_sessions_by_worktree(&[row], "e:/repo");
-        if cfg!(windows) {
-            assert_eq!(filtered.len(), 1);
-            assert_eq!(filtered[0].session_id, "row");
-        } else {
-            assert!(
-                filtered.is_empty(),
-                "legacy's string equality is case-sensitive on POSIX"
-            );
-        }
-    }
 
-    #[test]
-    fn worktree_filter_unifies_git_and_native_separators_on_windows() {
-        let mut git_path = entry("git", 300, "git path", None, None, None);
-        git_path.project_path =
-            Some("E:/codeness/codeness rust/target/lane-r120-tuipty/resume-worktree-linked".into());
-        let mut native_path = entry("native", 200, "native path", None, None, None);
-        native_path.project_path = Some(
-            r"E:\codeness\codeness rust\target\lane-r120-tuipty\resume-worktree-linked".into(),
-        );
-        let sessions = [git_path, native_path];
-        let cwd = r"E:\codeness\codeness rust\target\lane-r120-tuipty\resume-worktree-linked";
-        let filtered = filter_sessions_by_worktree(&sessions, cwd);
 
-        if cfg!(windows) {
-            assert_eq!(
-                filtered
-                    .iter()
-                    .map(|entry| entry.session_id.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["git", "native"]
-            );
-        } else {
-            assert_eq!(
-                filtered
-                    .iter()
-                    .map(|entry| entry.session_id.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["native"],
-                "POSIX keeps the legacy separator-sensitive equality"
-            );
-        }
-    }
 
-    #[test]
-    fn worktree_filter_keeps_legacy_walker_rows_by_their_recorded_cwd() {
-        // A legacy row's project path is the transcript's own `cwd`, with the
-        // walker's project directory as the fallback (`parse_session_info_from_lite`:
-        // `cwd || projectPath`). Both stores therefore feed the same predicate.
-        let native = entries_from_session_summaries(
-            &[
-                summary(
-                    "native-here",
-                    Some("native here"),
-                    None,
-                    300,
-                    100,
-                    None,
-                    1,
-                    Some("E:/repo"),
-                ),
-                summary(
-                    "native-elsewhere",
-                    Some("native elsewhere"),
-                    None,
-                    200,
-                    50,
-                    None,
-                    1,
-                    Some("E:/other"),
-                ),
-            ],
-            None,
-        );
-        let legacy = entries_from_session_infos(
-            &[
-                session_info(
-                    "legacy-here",
-                    "legacy here",
-                    None,
-                    Some("legacy prompt"),
-                    250,
-                    None,
-                    None,
-                    Some("E:/repo"),
-                ),
-                session_info(
-                    "legacy-elsewhere",
-                    "legacy elsewhere",
-                    None,
-                    Some("legacy prompt"),
-                    150,
-                    None,
-                    None,
-                    Some("E:/other"),
-                ),
-            ],
-            None,
-        );
-        let merged = merge_entries(native, legacy);
-        let filtered = filter_sessions_by_worktree(&merged, "E:/repo");
-        let ids: Vec<&str> = filtered
-            .iter()
-            .map(|entry| entry.session_id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["native-here", "legacy-here"]);
-    }
 
-    #[test]
-    fn deduplicate_keeps_newest_per_session() {
-        let entries = vec![
-            entry("s1", 100, "old", None, None, None),
-            entry("s1", 300, "new", None, None, None),
-            entry("s2", 200, "s2", None, None, None),
-        ];
-        let kept = deduplicate_entries(entries);
-        assert_eq!(kept.len(), 2);
-        // Newest-first overall: s1 (300), then s2 (200).
-        assert_eq!(kept[0].session_id, "s1");
-        assert_eq!(kept[0].display_title, "new");
-        assert_eq!(kept[1].session_id, "s2");
-    }
 
-    // --- empty / oversized lists -----------------------------------------
 
-    #[test]
-    fn empty_list_survives_every_filter_and_builder() {
-        assert!(build_session_list(&[]).is_empty());
-        let mut empty: Vec<LogSessionEntry> = Vec::new();
-        sort_entries_newest_first(&mut empty);
-        assert!(empty.is_empty());
-        assert!(tag_tabs(&empty).is_empty());
-        assert!(unique_tags_sorted(&empty).is_empty());
-        assert!(group_indices_by_session_id(&empty).is_empty());
-        assert!(deduplicate_entries(empty.clone()).is_empty());
-        assert!(filter_sessions_by_title_query(&empty, "x").is_empty());
-        assert!(filter_sessions_by_branch(&empty, "main").is_empty());
-        assert!(filter_sessions_by_worktree(&empty, "E:/repo").is_empty());
-        // The metadata formatter still answers for a zero-row list.
-        assert_eq!(
-            format_log_metadata(0, 0, None, None, 0, None, None, None, None),
-            "0 sec. ago · 0 messages"
-        );
-    }
 
-    #[test]
-    fn two_thousand_rows_sort_filter_and_dedupe_without_panicking() {
-        let many: Vec<LogSessionEntry> = (0..2_000u64)
-            .map(|index| {
-                entry(
-                    &format!("s{}", index % 500),
-                    index,
-                    &format!("title {index}"),
-                    (index % 2 == 0).then_some("main"),
-                    (index % 3 == 0).then_some("infra"),
-                    None,
-                )
-            })
-            .collect();
-        let mut sorted = many.clone();
-        sort_entries_newest_first(&mut sorted);
-        assert_eq!(sorted.first().unwrap().modified_ms, 1_999);
-        assert_eq!(sorted.last().unwrap().modified_ms, 0);
-        assert_eq!(deduplicate_entries(many.clone()).len(), 500);
-        assert_eq!(filter_sessions_by_title_query(&many, "title 1999").len(), 1);
-        assert_eq!(filter_sessions_by_branch(&many, "main").len(), 1_000);
-        assert_eq!(tag_tabs(&many), vec!["All".to_owned(), "infra".to_owned()]);
-        // Every row keeps its own id while grouping; no index is reused.
-        let groups = group_indices_by_session_id(&many);
-        assert_eq!(groups.len(), 500);
-        assert_eq!(
-            groups.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
-            2_000
-        );
-    }
 
-    #[test]
-    fn metadata_survives_extreme_timestamps() {
-        // The old i64 subtraction overflowed for a u64 stamp above i64::MAX
-        // against a small `now`.
-        let out = format_log_metadata(u64::MAX, 0, None, None, 0, None, None, None, None);
-        assert!(out.ends_with("0 messages"), "{out}");
-        let out = format_log_metadata(0, u64::MAX, None, None, 0, None, None, None, None);
-        assert!(out.ends_with("0 messages"), "{out}");
-        // `i64::MIN.abs()` panicked; both formatters must answer instead.
-        assert!(format_relative_time_short(i64::MIN).ends_with(" ago"));
-        assert!(format_relative_time_short(i64::MAX).starts_with("in "));
-    }
 
-    #[test]
-    fn snippet_window_snaps_to_char_boundaries() {
-        // ASCII query inside CJK text, one-byte context: `match_start - 1`
-        // lands inside `語`, which the old byte slice panicked on.
-        let text = "日本語abc英語";
-        let snippet = extract_snippet(text, "abc", 1).expect("abc snippet");
-        assert_eq!(snippet.match_text, "abc");
-        assert!(snippet.before.starts_with('…'), "{snippet:?}");
-        assert!(snippet.after.ends_with('…'), "{snippet:?}");
 
-        // CJK query, no context: the match is exact and both sides mark
-        // the cut with the ellipsis.
-        let snippet = extract_snippet("前後テスト後", "テスト", 0).expect("cjk snippet");
-        assert_eq!(snippet.match_text, "テスト");
-        assert_eq!(snippet.before, "…");
-        assert_eq!(snippet.after, "…");
-    }
 
-    #[test]
-    fn snippet_maps_lowercased_offsets_back_to_the_original() {
-        // `İ` (2 bytes) lowercases to `i` + combining dot (3 bytes); a raw
-        // lowered offset of 1 used to slice inside the character.
-        let snippet = extract_snippet("İstanbul", "i", 0).expect("dotted i");
-        assert_eq!(snippet.match_text, "İ");
-        // `ẞ` (3 bytes) lowercases to `ß` (2 bytes): the query is *shorter*
-        // than its match, so `match_start + query.len()` was also wrong.
-        let snippet = extract_snippet("ẞ", "ß", 0).expect("sharp s");
-        assert_eq!(snippet.match_text, "ẞ");
-    }
 
-    #[test]
-    fn searchable_text_cap_never_splits_a_character() {
-        // 60,000 bytes of 3-byte CJK; 50,000 is not a char boundary.
-        let full = build_searchable_text(
-            &["日".repeat(20_000)],
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-        assert_eq!(full.len(), 49_998);
-        assert!(full.is_char_boundary(full.len()));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

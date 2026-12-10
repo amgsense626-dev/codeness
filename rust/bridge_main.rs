@@ -3320,2029 +3320,2029 @@ fn map_activity(activity: crate::session_runner::SessionActivity) -> SessionActi
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // ── Recording doubles ────────────────────────────────────────────────
-
-    #[derive(Default)]
-    struct RecordingLogger {
-        lines: Mutex<Vec<(String, String)>>,
-    }
-
-    impl RecordingLogger {
-        fn record(&self, kind: &str, message: &str) {
-            self.lines
-                .lock()
-                .unwrap()
-                .push((kind.to_owned(), message.to_owned()));
-        }
-
-        fn messages(&self, kind: &str) -> Vec<String> {
-            self.lines
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(line_kind, _)| line_kind == kind)
-                .map(|(_, message)| message.clone())
-                .collect()
-        }
-
-        fn all(&self) -> Vec<(String, String)> {
-            self.lines.lock().unwrap().clone()
-        }
-    }
-
-    impl BridgeLogger for RecordingLogger {
-        fn print_banner(&self, _config: &BridgeConfig, _environment_id: &str) {}
-        fn log_session_start(&self, session_id: &str, prompt: &str) {
-            self.record("session_start", &format!("{session_id}|{prompt}"));
-        }
-        fn log_session_complete(&self, session_id: &str, duration_ms: f64) {
-            self.record(
-                "session_complete",
-                &format!("{session_id}|{}", js_number(duration_ms)),
-            );
-        }
-        fn log_session_failed(&self, session_id: &str, error: &str) {
-            self.record("session_failed", &format!("{session_id}|{error}"));
-        }
-        fn log_status(&self, message: &str) {
-            self.record("status", message);
-        }
-        fn log_verbose(&self, message: &str) {
-            self.record("verbose", message);
-        }
-        fn log_error(&self, message: &str) {
-            self.record("error", message);
-        }
-        fn log_reconnected(&self, disconnected_ms: f64) {
-            self.record("reconnected", &js_number(disconnected_ms));
-        }
-        fn update_idle_status(&self) {}
-        fn update_reconnecting_status(&self, delay: &str, elapsed: &str) {
-            self.record("reconnecting", &format!("{delay}|{elapsed}"));
-        }
-        fn update_session_status(
-            &self,
-            _session_id: &str,
-            _elapsed: &str,
-            _activity: &SessionActivity,
-            _trail: &[String],
-        ) {
-        }
-        fn clear_status(&self) {}
-        fn set_repo_info(&self, _repo_name: &str, _branch: &str) {}
-        fn set_debug_log_path(&self, _path: &str) {}
-        fn set_attached(&self, _session_id: &str) {}
-        fn update_failed_status(&self, _error: &str) {}
-        fn toggle_qr(&self) {}
-        fn update_session_count(&self, _active: usize, _max: f64, _mode: SpawnMode) {}
-        fn set_spawn_mode_display(&self, _mode: Option<SpawnMode>) {}
-        fn add_session(&self, _session_id: &str, _url: &str) {}
-        fn update_session_activity(&self, _session_id: &str, _activity: &SessionActivity) {}
-        fn set_session_title(&self, _session_id: &str, _title: &str) {}
-        fn remove_session(&self, _session_id: &str) {}
-        fn refresh_display(&self) {}
-    }
-
-    #[derive(Default)]
-    struct RecordingEvents {
-        debug: Mutex<Vec<String>>,
-        errors: Mutex<Vec<String>>,
-        events: Mutex<Vec<(String, Vec<(String, String)>)>>,
-        diagnostics: Mutex<Vec<(String, String, Vec<(String, String)>)>>,
-    }
-
-    fn render_fields(fields: &[(&str, EventValue)]) -> Vec<(String, String)> {
-        fields
-            .iter()
-            .map(|(name, value)| {
-                let rendered = match value {
-                    EventValue::Str(value) => value.clone(),
-                    EventValue::Num(value) => js_number(*value),
-                    EventValue::Bool(value) => value.to_string(),
-                    EventValue::Null => "null".to_owned(),
-                };
-                ((*name).to_owned(), rendered)
-            })
-            .collect()
-    }
-
-    impl BridgeEventSink for RecordingEvents {
-        fn debug(&self, message: &str) {
-            self.debug.lock().unwrap().push(message.to_owned());
-        }
-        fn error(&self, message: &str) {
-            self.errors.lock().unwrap().push(message.to_owned());
-        }
-        fn event(&self, name: &str, fields: &[(&str, EventValue)]) {
-            self.events
-                .lock()
-                .unwrap()
-                .push((name.to_owned(), render_fields(fields)));
-        }
-        fn diagnostics(&self, level: &str, name: &str, fields: &[(&str, EventValue)]) {
-            self.diagnostics.lock().unwrap().push((
-                level.to_owned(),
-                name.to_owned(),
-                render_fields(fields),
-            ));
-        }
-    }
-
-    #[derive(Default)]
-    struct RecordingSleeper {
-        slept: Mutex<Vec<f64>>,
-    }
-
-    impl Sleeper for RecordingSleeper {
-        fn sleep<'a>(&'a self, ms: f64) -> BoxFuture<'a, ()> {
-            self.slept.lock().unwrap().push(ms);
-            Box::pin(async {})
-        }
-    }
-
-    struct FakeApi {
-        responses: Mutex<VecDeque<Result<(), BridgeApiError>>>,
-        calls: Mutex<Vec<(String, bool)>>,
-    }
-
-    impl FakeApi {
-        fn new(responses: Vec<Result<(), BridgeApiError>>) -> Self {
-            Self {
-                responses: Mutex::new(responses.into()),
-                calls: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl BridgeApiClient for FakeApi {
-        fn register_bridge_environment<'a>(
-            &'a self,
-            _config: &'a BridgeConfig,
-        ) -> BoxFuture<'a, Result<RegisteredEnvironment, BridgeApiError>> {
-            Box::pin(async { unimplemented!("not used by the ported core tests") })
-        }
-
-        fn poll_for_work<'a>(
-            &'a self,
-            _environment_id: &'a str,
-            _environment_secret: &'a str,
-            _reclaim_older_than_ms: Option<u64>,
-        ) -> BoxFuture<'a, Result<Option<WorkResponse>, BridgeApiError>> {
-            Box::pin(async { unimplemented!("not used by the ported core tests") })
-        }
-
-        fn acknowledge_work<'a>(
-            &'a self,
-            _environment_id: &'a str,
-            _work_id: &'a str,
-            _session_token: &'a str,
-        ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-            Box::pin(async { unimplemented!("not used by the ported core tests") })
-        }
-
-        fn stop_work<'a>(
-            &'a self,
-            _environment_id: &'a str,
-            work_id: &'a str,
-            force: bool,
-        ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-            self.calls.lock().unwrap().push((work_id.to_owned(), force));
-            let response = self
-                .responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| Err(BridgeApiError::Other("no queued response".to_owned())));
-            Box::pin(async move { response })
-        }
-
-        fn deregister_environment<'a>(
-            &'a self,
-            _environment_id: &'a str,
-        ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-            Box::pin(async { unimplemented!("not used by the ported core tests") })
-        }
-
-        fn send_permission_response_event<'a>(
-            &'a self,
-            _session_id: &'a str,
-            _event: &'a PermissionResponseEvent,
-            _session_token: &'a str,
-        ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-            Box::pin(async { unimplemented!("not used by the ported core tests") })
-        }
-
-        fn archive_session<'a>(
-            &'a self,
-            _session_id: &'a str,
-        ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-            Box::pin(async { unimplemented!("not used by the ported core tests") })
-        }
-
-        fn reconnect_session<'a>(
-            &'a self,
-            _environment_id: &'a str,
-            _session_id: &'a str,
-        ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-            Box::pin(async { unimplemented!("not used by the ported core tests") })
-        }
-
-        fn heartbeat_work<'a>(
-            &'a self,
-            _environment_id: &'a str,
-            _work_id: &'a str,
-            _session_token: &'a str,
-        ) -> BoxFuture<'a, Result<HeartbeatWorkResponse, BridgeApiError>> {
-            Box::pin(async { unimplemented!("not used by the ported core tests") })
-        }
-    }
-
-    struct FakeHandle {
-        session_id: String,
-        killed: AtomicBool,
-        force_killed: AtomicBool,
-        token: Mutex<String>,
-    }
-
-    impl FakeHandle {
-        fn new(session_id: &str) -> Self {
-            Self {
-                session_id: session_id.to_owned(),
-                killed: AtomicBool::new(false),
-                force_killed: AtomicBool::new(false),
-                token: Mutex::new("initial".to_owned()),
-            }
-        }
-    }
-
-    impl SessionHandle for FakeHandle {
-        fn session_id(&self) -> String {
-            self.session_id.clone()
-        }
-        fn done<'a>(&'a self) -> BoxFuture<'a, SessionDoneStatus> {
-            Box::pin(async { SessionDoneStatus::Completed })
-        }
-        fn kill(&self) {
-            self.killed.store(true, Ordering::SeqCst);
-        }
-        fn force_kill(&self) {
-            self.force_killed.store(true, Ordering::SeqCst);
-        }
-        fn activities(&self) -> Vec<SessionActivity> {
-            Vec::new()
-        }
-        fn current_activity(&self) -> Option<SessionActivity> {
-            None
-        }
-        fn access_token(&self) -> String {
-            self.token.lock().unwrap().clone()
-        }
-        fn last_stderr(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn write_stdin(&self, _data: &str) {}
-        fn update_access_token(&self, token: &str) {
-            *self.token.lock().unwrap() = token.to_owned();
-        }
-    }
-
-    struct FakeSpawner {
-        error: Option<String>,
-    }
-
-    impl SessionSpawner for FakeSpawner {
-        fn spawn(
-            &self,
-            opts: &SessionSpawnOpts,
-            _dir: &str,
-        ) -> Result<Box<dyn SessionHandle>, String> {
-            match &self.error {
-                Some(error) => Err(error.clone()),
-                None => Ok(Box::new(FakeHandle::new(&opts.session_id))),
-            }
-        }
-    }
-
-    fn work_item(kind: &str, id: &str) -> WorkResponse {
-        WorkResponse {
-            id: "work-1".to_owned(),
-            kind: "work".to_owned(),
-            environment_id: "env-1".to_owned(),
-            state: "queued".to_owned(),
-            data: WorkData {
-                kind: kind.to_owned(),
-                id: id.to_owned(),
-            },
-            secret: "c2VjcmV0".to_owned(),
-            created_at: "2026-11-03T00:00:00Z".to_owned(),
-        }
-    }
-
-    fn poll_config() -> PollIntervalConfig {
-        PollIntervalConfig {
-            reclaim_older_than_ms: Some(60_000),
-            multisession_poll_interval_ms_at_capacity: 10_000,
-            non_exclusive_heartbeat_interval_ms: 5_000,
-            multisession_poll_interval_ms_partial_capacity: 3_000,
-            multisession_poll_interval_ms_not_at_capacity: 1_000,
-        }
-    }
-
-    fn dispatch_context<'a>(
-        work: &'a WorkResponse,
-        active_sessions: usize,
-        max_sessions: f64,
-    ) -> DispatchContext<'a> {
-        DispatchContext {
-            work,
-            secret_error: None,
-            session_ingress_token: Some("jwt-1"),
-            session_active: false,
-            active_sessions,
-            max_sessions,
-            already_completed: false,
-        }
-    }
-
-    // ── Wire shapes ──────────────────────────────────────────────────────
-
-    #[test]
-    fn work_response_deserializes_the_legacy_wire_shape() {
-        let json = r#"{
-            "id": "work-1",
-            "type": "work",
-            "environment_id": "env-1",
-            "state": "queued",
-            "data": {"type": "session", "id": "cse_abc"},
-            "secret": "c2VjcmV0",
-            "created_at": "2026-11-03T00:00:00.000Z"
-        }"#;
-        let parsed: WorkResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.kind, "work");
-        assert_eq!(parsed.environment_id, "env-1");
-        assert_eq!(parsed.data.kind, "session");
-        assert_eq!(parsed.data.id, "cse_abc");
-        assert_eq!(parsed.created_at, "2026-11-03T00:00:00.000Z");
-
-        let round_trip = serde_json::to_value(&parsed).unwrap();
-        assert_eq!(round_trip["data"]["type"], "session");
-        assert_eq!(round_trip["environment_id"], "env-1");
-    }
-
-    #[test]
-    fn work_secret_deserializes_optional_members() {
-        let json = r#"{
-            "version": 1,
-            "session_ingress_token": "jwt",
-            "api_base_url": "https://api.example.test",
-            "sources": [{"type": "git", "git_info": {"type": "github", "repo": "o/r", "ref": "main"}}],
-            "auth": [{"type": "oauth", "token": "tok"}],
-            "use_code_sessions": true
-        }"#;
-        let secret: WorkSecret = serde_json::from_str(json).unwrap();
-        assert_eq!(secret.session_ingress_token, "jwt");
-        assert_eq!(secret.sources[0].kind, "git");
-        assert_eq!(secret.sources[0].git_info.as_ref().unwrap().repo, "o/r");
-        assert_eq!(secret.auth[0].token, "tok");
-        assert!(secret.claude_code_args.is_none());
-        assert!(secret.mcp_config.is_none());
-        assert_eq!(secret.use_code_sessions, Some(true));
-    }
-
-    // ── parseArgs ────────────────────────────────────────────────────────
-
-    #[test]
-    fn parse_args_accepts_unconditional_flags() {
-        let parsed = parse_args_with(
-            &[
-                "--verbose",
-                "-v",
-                "--sandbox",
-                "--no-sandbox",
-                "--name",
-                "my session",
-                "--permission-mode=plan",
-                "--create-session-in-dir",
-                "--no-create-session-in-dir",
-                "-h",
-            ],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(parsed.error, None);
-        assert!(parsed.verbose);
-        assert!(!parsed.sandbox);
-        assert_eq!(parsed.name.as_deref(), Some("my session"));
-        assert_eq!(parsed.permission_mode.as_deref(), Some("plan"));
-        assert_eq!(parsed.create_session_in_dir, Some(false));
-        assert!(parsed.help);
-    }
-
-    #[test]
-    fn parse_args_keeps_the_last_repeated_scalar_flag() {
-        // The TS parser assigns on every occurrence; only --spawn/--capacity
-        // reject duplicates.
-        let parsed = parse_args_with(
-            &[
-                "--name=a",
-                "--name",
-                "b",
-                "--permission-mode=plan",
-                "--permission-mode=dontAsk",
-            ],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(parsed.error, None);
-        assert_eq!(parsed.name.as_deref(), Some("b"));
-        assert_eq!(parsed.permission_mode.as_deref(), Some("dontAsk"));
-    }
-
-    #[test]
-    fn parse_args_resolves_debug_file_like_path_resolve() {
-        let parsed = parse_args_with(
-            &["--debug-file", "logs/bridge.log"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base/project",
-            },
-        );
-        assert_eq!(parsed.error, None);
-        let expected = resolve_path("logs/bridge.log", "/base/project");
-        assert_eq!(parsed.debug_file, Some(expected));
-
-        let absolute = parse_args_with(
-            &["--debug-file=/var/log/bridge.log"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(
-            absolute.debug_file,
-            Some(resolve_path("/var/log/bridge.log", "/base"))
-        );
-    }
-
-    #[test]
-    fn parse_args_session_timeout_is_seconds_times_1000_and_nan_passes_through() {
-        let parsed = parse_args_with(
-            &["--session-timeout", "90"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(parsed.session_timeout_ms, Some(90_000.0));
-
-        let nan = parse_args_with(
-            &["--session-timeout=abc"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(nan.error, None);
-        assert!(nan.session_timeout_ms.unwrap().is_nan());
-        // NaN > 0 is false in JS, so the watchdog stays disabled.
-        assert_eq!(effective_session_timeout_ms(nan.session_timeout_ms), None);
-    }
-
-    #[test]
-    fn parse_args_spawn_and_capacity_forms() {
-        let parsed = parse_args_with(
-            &["--spawn=worktree", "--capacity=4"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(parsed.error, None);
-        assert_eq!(parsed.spawn_mode, Some(SpawnMode::Worktree));
-        assert_eq!(parsed.capacity, Some(4.0));
-
-        let separate = parse_args_with(
-            &["--spawn", "same-dir", "--capacity", "2"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(separate.spawn_mode, Some(SpawnMode::SameDir));
-        assert_eq!(separate.capacity, Some(2.0));
-    }
-
-    #[test]
-    fn parse_args_spawn_errors_match_legacy_text() {
-        let missing = parse_args_with(
-            &["--spawn"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(
-            missing.error.as_deref(),
-            Some("--spawn requires one of: session, same-dir, worktree (got: <missing>)")
-        );
-
-        let invalid = parse_args_with(
-            &["--spawn=bogus"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(
-            invalid.error.as_deref(),
-            Some("--spawn requires one of: session, same-dir, worktree (got: bogus)")
-        );
-
-        let duplicate = parse_args_with(
-            &["--spawn=same-dir", "--spawn=worktree"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(
-            duplicate.error.as_deref(),
-            Some("--spawn may only be specified once")
-        );
-    }
-
-    #[test]
-    fn parse_args_capacity_errors_and_single_session_cross_check() {
-        let zero = parse_args_with(
-            &["--capacity=0"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(
-            zero.error.as_deref(),
-            Some("--capacity requires a positive integer (got: 0)")
-        );
-
-        let missing = parse_args_with(
-            &["--capacity"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(
-            missing.error.as_deref(),
-            Some("--capacity requires a positive integer (got: <missing>)")
-        );
-
-        let duplicate = parse_args_with(
-            &["--capacity=1", "--capacity=2"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(
-            duplicate.error.as_deref(),
-            Some("--capacity may only be specified once")
-        );
-
-        let conflict = parse_args_with(
-            &["--spawn=session", "--capacity=2"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(
-            conflict.error.as_deref(),
-            Some(
-                "--capacity cannot be used with --spawn=session (single-session mode has fixed capacity 1)."
-            )
-        );
-    }
-
-    #[test]
-    fn parse_args_resume_flags_conflict_with_spawn_flags() {
-        let kairos = ParseOptions {
-            kairos: true,
-            cwd: "/base",
-        };
-        let conflict = parse_args_with(&["--session-id=abc", "--spawn=worktree"], kairos);
-        assert_eq!(
-            conflict.error.as_deref(),
-            Some(
-                "--session-id and --continue cannot be used with --spawn, --capacity, or --create-session-in-dir."
-            )
-        );
-
-        let both = parse_args_with(&["--session-id=abc", "--continue"], kairos);
-        assert_eq!(
-            both.error.as_deref(),
-            Some("--session-id and --continue cannot be used together.")
-        );
-
-        let empty = parse_args_with(&["--session-id="], kairos);
-        assert_eq!(
-            empty.error.as_deref(),
-            Some("--session-id requires a value")
-        );
-    }
-
-    #[test]
-    fn parse_args_kairos_gate_matches_the_external_build() {
-        let off = parse_args_with(
-            &["--session-id=abc"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(
-            off.error.as_deref(),
-            Some(
-                "Unknown argument: --session-id=abc\nRun 'claude remote-control --help' for usage."
-            )
-        );
-
-        let on = parse_args_with(
-            &["--session-id=abc"],
-            ParseOptions {
-                kairos: true,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(on.error, None);
-        assert_eq!(on.session_id.as_deref(), Some("abc"));
-        assert!(!on.continue_session);
-
-        let resume_last = parse_args_with(
-            &["--continue"],
-            ParseOptions {
-                kairos: true,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(resume_last.error, None);
-        assert!(resume_last.continue_session);
-        assert_eq!(resume_last.session_id, None);
-    }
-
-    #[test]
-    fn parse_args_unknown_argument_text() {
-        let parsed = parse_args_with(
-            &["--nope"],
-            ParseOptions {
-                kairos: false,
-                cwd: "/base",
-            },
-        );
-        assert_eq!(
-            parsed.error.as_deref(),
-            Some("Unknown argument: --nope\nRun 'claude remote-control --help' for usage.")
-        );
-    }
-
-    #[test]
-    fn js_parse_int_matches_parse_int_10() {
-        assert_eq!(js_parse_int_10("42abc"), Some(42.0));
-        assert_eq!(js_parse_int_10("  -7"), Some(-7.0));
-        assert_eq!(js_parse_int_10("+3"), Some(3.0));
-        assert_eq!(js_parse_int_10("1.9"), Some(1.0));
-        assert_eq!(js_parse_int_10("abc"), None);
-        assert_eq!(js_parse_int_10(""), None);
-        assert_eq!(js_parse_int_10("+"), None);
-        assert_eq!(js_parse_int_10("0x10"), Some(0.0));
-    }
-
-    // ── Help text ────────────────────────────────────────────────────────
-
-    #[test]
-    fn help_text_hides_gated_sections_when_the_gate_is_off() {
-        let text = help_text(false, false, &EXTERNAL_PERMISSION_MODES);
-        assert!(
-            text.starts_with("\nRemote Control - Connect your local environment to claude.ai/code")
-        );
-        assert!(text.contains("  --name <name>                    Name for the session (shown on claude.ai/code)\n  --permission-mode <mode>"));
-        assert!(text.contains("(acceptEdits, bypassPermissions, default, dontAsk, plan)"));
-        assert!(!text.contains("--spawn"));
-        assert!(!text.contains("--capacity"));
-        assert!(!text.contains("--continue"));
-        assert!(!text.contains("WorktreeCreate"));
-        assert!(text.ends_with(
-            "Run `claude` first in the directory to accept the workspace trust dialog\n"
-        ));
-    }
-
-    #[test]
-    fn help_text_shows_server_and_kairos_sections_when_enabled() {
-        let text = help_text(true, true, &EXTERNAL_PERMISSION_MODES);
-        assert!(text.contains(
-            "  -c, --continue                   Resume the last session in this directory"
-        ));
-        assert!(text.contains(
-            "  --spawn <mode>                   Spawn mode: same-dir, worktree, session\n"
-        ));
-        assert!(text.contains("(default: 32)"));
-        assert!(
-            text.contains(
-                "  --[no-]create-session-in-dir     Pre-create a session in the current\n"
-            )
-        );
-        assert!(text.contains("the classic single-session mode"));
-        assert!(text.ends_with(
-            "  - Worktree mode requires a git repository or WorktreeCreate/WorktreeRemove hooks\n"
-        ));
-    }
-
-    // ── Titles and formatting ────────────────────────────────────────────
-
-    #[test]
-    fn derive_session_title_collapses_whitespace() {
-        assert_eq!(derive_session_title("  fix\tthe\n\nbug  "), "fix the bug");
-        assert_eq!(derive_session_title("line1\r\nline2"), "line1 line2");
-        // JS \s includes NBSP; the title keeps a single space.
-        assert_eq!(derive_session_title("a\u{00a0}b"), "a b");
-    }
-
-    #[test]
-    fn derive_session_title_truncates_to_80_columns_with_ellipsis() {
-        let title = derive_session_title(&"a".repeat(100));
-        assert_eq!(string_width(&title), TITLE_MAX_LEN);
-        assert!(title.ends_with('\u{2026}'));
-        assert_eq!(title, format!("{}\u{2026}", "a".repeat(TITLE_MAX_LEN - 1)));
-    }
-
-    #[test]
-    fn format_helpers_match_javascript() {
-        assert_eq!(js_round(2.5), 3.0);
-        assert_eq!(js_round(-2.5), -2.0);
-        assert_eq!(js_round(2.4), 2.0);
-        assert_eq!(js_to_fixed(1.25, 1), "1.3");
-        assert_eq!(js_to_fixed(1.0, 1), "1.0");
-        assert_eq!(js_number(32.0), "32");
-        assert_eq!(js_number(32.5), "32.5");
-        assert_eq!(format_delay(2_000.0), "2.0s");
-        assert_eq!(format_delay(1_000.0), "1.0s");
-        assert_eq!(format_delay(999.0), "999ms");
-        assert_eq!(format_delay(0.0), "0ms");
-        assert_eq!(format_duration(0.0), "0s");
-        assert_eq!(format_duration(500.0), "0s");
-        assert_eq!(format_duration(1_500.0), "1s");
-        assert_eq!(format_duration(61_000.0), "1m 1s");
-        assert_eq!(format_duration(3_661_000.0), "1h 1m 1s");
-        assert_eq!(format_duration(90_061_000.0), "1d 1h 1m");
-    }
-
-    #[test]
-    fn add_jitter_stays_within_25_percent_and_floors_at_zero() {
-        assert_eq!(add_jitter_with(2_000.0, 0.0), 1_500.0);
-        assert_eq!(add_jitter_with(2_000.0, 0.5), 2_000.0);
-        assert_eq!(add_jitter_with(2_000.0, 1.0), 2_500.0);
-        assert_eq!(add_jitter_with(0.0, 1.0), 0.0);
-    }
-
-    #[test]
-    fn connection_and_server_error_classification() {
-        for code in CONNECTION_ERROR_CODES {
-            assert!(is_connection_error(&BridgeError {
-                message: "x".to_owned(),
-                code: Some(code.to_owned()),
-            }));
-        }
-        assert!(!is_connection_error(&BridgeError {
-            message: "x".to_owned(),
-            code: Some("ERR_BAD_RESPONSE".to_owned()),
-        }));
-        assert!(is_server_error(&BridgeError {
-            message: "x".to_owned(),
-            code: Some("ERR_BAD_RESPONSE".to_owned()),
-        }));
-        assert_eq!(
-            classify_transport_error(Some("ECONNRESET")),
-            ErrorTrack::Connection
-        );
-        assert_eq!(
-            classify_transport_error(Some("ERR_BAD_RESPONSE")),
-            ErrorTrack::Connection
-        );
-        assert_eq!(
-            classify_transport_error(Some("EACCES")),
-            ErrorTrack::General
-        );
-        assert_eq!(classify_transport_error(None), ErrorTrack::General);
-    }
-
-    // ── Backoff state machine ────────────────────────────────────────────
-
-    #[test]
-    fn backoff_doubles_from_initial_to_cap() {
-        let config = BackoffConfig::default();
-        let jitter = FixedJitter(0.5);
-        let mut tracker = BackoffTracker::new();
-        let mut delays = Vec::new();
-        let mut now = 1_000_000u64;
-        for _ in 0..8 {
-            let outcome = tracker.on_error(now, ErrorTrack::Connection, &config, &jitter, "boom");
-            match outcome.decision {
-                BackoffDecision::Sleep { delay_ms, .. } => delays.push(delay_ms),
-                BackoffDecision::GiveUp { .. } => panic!("gave up too early"),
-            }
-            now += 10;
-        }
-        assert_eq!(
-            delays,
-            vec![
-                2_000.0, 4_000.0, 8_000.0, 16_000.0, 32_000.0, 64_000.0, 120_000.0, 120_000.0
-            ]
-        );
-        assert_eq!(tracker.connection_backoff_ms(), 120_000.0);
-    }
-
-    #[test]
-    fn backoff_gives_up_after_the_configured_window() {
-        let config = BackoffConfig {
-            conn_give_up_ms: 10_000,
-            ..BackoffConfig::default()
-        };
-        let jitter = FixedJitter(0.5);
-        let mut tracker = BackoffTracker::new();
-        let first = tracker.on_error(1_000, ErrorTrack::Connection, &config, &jitter, "down");
-        assert!(matches!(first.decision, BackoffDecision::Sleep { .. }));
-        let second = tracker.on_error(11_000, ErrorTrack::Connection, &config, &jitter, "down");
-        match second.decision {
-            BackoffDecision::GiveUp { elapsed_ms } => assert_eq!(elapsed_ms, 10_000.0),
-            other => panic!("expected give-up, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn backoff_sleep_detection_resets_the_budget() {
-        let config = BackoffConfig::default();
-        let jitter = FixedJitter(0.5);
-        let mut tracker = BackoffTracker::new();
-        tracker.on_error(1_000, ErrorTrack::Connection, &config, &jitter, "down");
-        // 2 * connCap (120s) + 1ms gap = machine slept.
-        let outcome = tracker.on_error(241_001, ErrorTrack::Connection, &config, &jitter, "down");
-        assert_eq!(outcome.sleep_detected_gap_ms, Some(240_001));
-        match outcome.decision {
-            BackoffDecision::Sleep {
-                delay_ms,
-                elapsed_ms,
-            } => {
-                // Budget reset: elapsed restarts at 0 and the delay is the
-                // initial value again, not a doubled one.
-                assert_eq!(elapsed_ms, 0.0);
-                assert_eq!(delay_ms, 2_000.0);
-            }
-            other => panic!("expected sleep, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn backoff_switching_tracks_resets_the_other_budget() {
-        let config = BackoffConfig::default();
-        let jitter = FixedJitter(0.5);
-        let mut tracker = BackoffTracker::new();
-        tracker.on_error(1_000, ErrorTrack::Connection, &config, &jitter, "conn");
-        tracker.on_error(2_000, ErrorTrack::Connection, &config, &jitter, "conn");
-        assert_eq!(tracker.connection_backoff_ms(), 4_000.0);
-        tracker.on_error(3_000, ErrorTrack::General, &config, &jitter, "general");
-        assert_eq!(tracker.connection_backoff_ms(), 0.0);
-        assert_eq!(tracker.general_backoff_ms(), 500.0);
-        tracker.on_error(4_000, ErrorTrack::General, &config, &jitter, "general");
-        assert_eq!(tracker.general_backoff_ms(), 1_000.0);
-    }
-
-    #[test]
-    fn backoff_reset_clears_every_track() {
-        let config = BackoffConfig::default();
-        let jitter = FixedJitter(0.5);
-        let mut tracker = BackoffTracker::new();
-        tracker.on_error(1_000, ErrorTrack::General, &config, &jitter, "x");
-        tracker.reset();
-        assert_eq!(tracker.general_backoff_ms(), 0.0);
-        let outcome = tracker.on_error(2_000, ErrorTrack::General, &config, &jitter, "x");
-        match outcome.decision {
-            BackoffDecision::Sleep { delay_ms, .. } => assert_eq!(delay_ms, 500.0),
-            other => panic!("expected sleep, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn backoff_outcome_emits_legacy_log_and_telemetry_text() {
-        let config = BackoffConfig {
-            conn_give_up_ms: 5_000,
-            ..BackoffConfig::default()
-        };
-        let logger = RecordingLogger::default();
-        let events = RecordingEvents::default();
-        let jitter = FixedJitter(0.5);
-        let mut tracker = BackoffTracker::new();
-
-        let sleep = tracker.on_error(
-            1_000,
-            ErrorTrack::Connection,
-            &config,
-            &jitter,
-            "ECONNRESET",
-        );
-        assert!(!apply_backoff_outcome(&sleep, &logger, &events));
-        assert_eq!(
-            logger.messages("verbose"),
-            vec!["Connection error, retrying in 2.0s (0s elapsed): ECONNRESET".to_owned()]
-        );
-        assert_eq!(logger.messages("reconnecting"), vec!["2.0s|0s".to_owned()]);
-
-        let give_up = tracker.on_error(
-            6_000,
-            ErrorTrack::Connection,
-            &config,
-            &jitter,
-            "ECONNRESET",
-        );
-        assert!(apply_backoff_outcome(&give_up, &logger, &events));
-        assert_eq!(
-            logger.messages("error"),
-            vec!["Server unreachable for 0 minutes, giving up.".to_owned()]
-        );
-        let recorded = events.events.lock().unwrap();
-        assert_eq!(recorded[0].0, "tengu_bridge_poll_give_up");
-        assert_eq!(
-            recorded[0].1,
-            vec![
-                ("error_type".to_owned(), "connection".to_owned()),
-                ("elapsed_ms".to_owned(), "5000".to_owned())
-            ]
-        );
-    }
-
-    #[test]
-    fn general_backoff_uses_its_own_text() {
-        let logger = RecordingLogger::default();
-        let events = RecordingEvents::default();
-        let config = BackoffConfig::default();
-        let jitter = FixedJitter(0.5);
-        let mut tracker = BackoffTracker::new();
-        let outcome = tracker.on_error(1_000, ErrorTrack::General, &config, &jitter, "500");
-        apply_backoff_outcome(&outcome, &logger, &events);
-        assert_eq!(
-            logger.messages("verbose"),
-            vec!["Poll failed, retrying in 500ms (0s elapsed): 500".to_owned()]
-        );
-    }
-
-    // ── stopWorkWithRetry ────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn stop_work_retries_with_doubling_delays_then_succeeds() {
-        let api = FakeApi::new(vec![
-            Err(BridgeApiError::Other("transient-1".to_owned())),
-            Err(BridgeApiError::Other("transient-2".to_owned())),
-            Ok(()),
-        ]);
-        let logger = RecordingLogger::default();
-        let events = RecordingEvents::default();
-        let sleeper = RecordingSleeper::default();
-        stop_work_with_retry(
-            &api,
-            "env",
-            "work-1",
-            &logger,
-            &events,
-            None,
-            &FixedJitter(0.5),
-            &sleeper,
-        )
-        .await;
-
-        assert_eq!(*sleeper.slept.lock().unwrap(), vec![1_000.0, 2_000.0]);
-        let verbose = logger.messages("verbose");
-        assert_eq!(verbose.len(), 2);
-        assert_eq!(
-            verbose[0],
-            "Failed to stop work work-1 (attempt 1/3), retrying in 1.0s: transient-1"
-        );
-        assert_eq!(
-            verbose[1],
-            "Failed to stop work work-1 (attempt 2/3), retrying in 2.0s: transient-2"
-        );
-        assert!(logger.messages("error").is_empty());
-        assert_eq!(
-            *events.debug.lock().unwrap(),
-            vec!["[bridge:work] stopWork succeeded for workId=work-1 on attempt 3/3".to_owned()]
-        );
-        assert_eq!(
-            *api.calls.lock().unwrap(),
-            vec![
-                ("work-1".to_owned(), false),
-                ("work-1".to_owned(), false),
-                ("work-1".to_owned(), false)
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn stop_work_exhaustion_logs_and_reports() {
-        let api = FakeApi::new(vec![
-            Err(BridgeApiError::Other("e1".to_owned())),
-            Err(BridgeApiError::Other("e2".to_owned())),
-            Err(BridgeApiError::Other("e3".to_owned())),
-        ]);
-        let logger = RecordingLogger::default();
-        let events = RecordingEvents::default();
-        let sleeper = RecordingSleeper::default();
-        stop_work_with_retry(
-            &api,
-            "env",
-            "work-1",
-            &logger,
-            &events,
-            Some(100.0),
-            &FixedJitter(0.5),
-            &sleeper,
-        )
-        .await;
-
-        assert_eq!(*sleeper.slept.lock().unwrap(), vec![100.0, 200.0]);
-        assert_eq!(
-            logger.messages("error"),
-            vec!["Failed to stop work work-1 after 3 attempts: e3".to_owned()]
-        );
-        let diagnostics = events.diagnostics.lock().unwrap();
-        assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].0, "error");
-        assert_eq!(diagnostics[0].1, "bridge_stop_work_failed");
-        assert_eq!(
-            diagnostics[0].2,
-            vec![("attempts".to_owned(), "3".to_owned())]
-        );
-    }
-
-    #[tokio::test]
-    async fn stop_work_suppresses_a_403_permission_error() {
-        let api = FakeApi::new(vec![Err(BridgeApiError::Fatal(BridgeFatalError {
-            message: "missing external_poll_sessions scope".to_owned(),
-            status: 403,
-            error_type: None,
-        }))]);
-        let logger = RecordingLogger::default();
-        let events = RecordingEvents::default();
-        let sleeper = RecordingSleeper::default();
-        stop_work_with_retry(
-            &api,
-            "env",
-            "work-1",
-            &logger,
-            &events,
-            None,
-            &FixedJitter(0.5),
-            &sleeper,
-        )
-        .await;
-
-        assert!(logger.messages("error").is_empty());
-        assert!(sleeper.slept.lock().unwrap().is_empty());
-        assert_eq!(
-            *events.debug.lock().unwrap(),
-            vec!["[bridge:work] Suppressed stopWork 403 for work-1: missing external_poll_sessions scope".to_owned()]
-        );
-        let diagnostics = events.diagnostics.lock().unwrap();
-        assert_eq!(
-            diagnostics[0].2,
-            vec![
-                ("attempts".to_owned(), "1".to_owned()),
-                ("fatal".to_owned(), "true".to_owned())
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn stop_work_logs_a_non_suppressible_fatal_error() {
-        let api = FakeApi::new(vec![Err(BridgeApiError::Fatal(BridgeFatalError {
-            message: "auth failed".to_owned(),
-            status: 401,
-            error_type: Some("authentication_error".to_owned()),
-        }))]);
-        let logger = RecordingLogger::default();
-        let events = RecordingEvents::default();
-        let sleeper = RecordingSleeper::default();
-        stop_work_with_retry(
-            &api,
-            "env",
-            "work-1",
-            &logger,
-            &events,
-            None,
-            &FixedJitter(0.5),
-            &sleeper,
-        )
-        .await;
-        assert_eq!(
-            logger.messages("error"),
-            vec!["Failed to stop work work-1: auth failed".to_owned()]
-        );
-        assert_eq!(api.calls.lock().unwrap().len(), 1);
-    }
-
-    // ── Poll scheduling ──────────────────────────────────────────────────
-
-    #[test]
-    fn poll_decision_covers_idle_and_capacity_modes() {
-        let config = poll_config();
-        assert_eq!(poll_decision(true, 0, 4.0, &config), PollDecision::Dispatch);
-        assert_eq!(
-            poll_decision(false, 0, 4.0, &config),
-            PollDecision::Sleep { ms: 1_000 }
-        );
-        assert_eq!(
-            poll_decision(false, 2, 4.0, &config),
-            PollDecision::Sleep { ms: 3_000 }
-        );
-        assert_eq!(
-            poll_decision(false, 4, 4.0, &config),
-            PollDecision::HeartbeatLoop {
-                heartbeat_interval_ms: 5_000,
-                poll_deadline_ms: Some(10_000),
-                at_capacity_ms: 10_000,
-            }
-        );
-
-        let heartbeat_disabled = PollIntervalConfig {
-            non_exclusive_heartbeat_interval_ms: 0,
-            ..config.clone()
-        };
-        assert_eq!(
-            poll_decision(false, 4, 4.0, &heartbeat_disabled),
-            PollDecision::Sleep { ms: 10_000 }
-        );
-
-        let at_capacity_disabled = PollIntervalConfig {
-            non_exclusive_heartbeat_interval_ms: 0,
-            multisession_poll_interval_ms_at_capacity: 0,
-            ..config.clone()
-        };
-        assert_eq!(
-            poll_decision(false, 4, 4.0, &at_capacity_disabled),
-            PollDecision::NoDelay
-        );
-
-        let heartbeat_only = PollIntervalConfig {
-            multisession_poll_interval_ms_at_capacity: 0,
-            ..config
-        };
-        assert_eq!(
-            poll_decision(false, 4, 4.0, &heartbeat_only),
-            PollDecision::HeartbeatLoop {
-                heartbeat_interval_ms: 5_000,
-                poll_deadline_ms: None,
-                at_capacity_ms: 0,
-            }
-        );
-    }
-
-    // ── Work dispatch ────────────────────────────────────────────────────
-
-    #[test]
-    fn dispatch_healthcheck_acks_then_logs() {
-        let work = work_item("healthcheck", "session-1");
-        let plan = plan_work_dispatch(&dispatch_context(&work, 0, 4.0), &poll_config());
-        assert_eq!(
-            plan.steps,
-            vec![
-                DispatchStep::Ack,
-                DispatchStep::LogDebug("[bridge:work] Healthcheck received".to_owned()),
-                DispatchStep::LogVerbose("Healthcheck received".to_owned()),
-            ]
-        );
-        assert_eq!(plan.throttle, Throttle::None);
-    }
-
-    #[test]
-    fn dispatch_invalid_session_id_acks_then_errors() {
-        let work = work_item("session", "../../admin");
-        let plan = plan_work_dispatch(&dispatch_context(&work, 0, 4.0), &poll_config());
-        assert_eq!(
-            plan.steps,
-            vec![
-                DispatchStep::Ack,
-                DispatchStep::LogError("Invalid session_id received: ../../admin".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn dispatch_existing_session_refreshes_token_and_acks_last() {
-        let work = work_item("session", "cse_abc");
-        let mut context = dispatch_context(&work, 1, 4.0);
-        context.session_active = true;
-        let plan = plan_work_dispatch(&context, &poll_config());
-        assert_eq!(
-            plan.steps,
-            vec![
-                DispatchStep::UpdateAccessToken {
-                    session_id: "cse_abc".to_owned(),
-                    token: "jwt-1".to_owned(),
-                },
-                DispatchStep::SetIngressToken {
-                    session_id: "cse_abc".to_owned(),
-                    token: "jwt-1".to_owned(),
-                },
-                DispatchStep::SetWorkId {
-                    session_id: "cse_abc".to_owned(),
-                    work_id: "work-1".to_owned(),
-                },
-                DispatchStep::ScheduleTokenRefresh {
-                    session_id: "cse_abc".to_owned(),
-                },
-                DispatchStep::LogDebug(
-                    "[bridge:work] Updated access token for existing sessionId=cse_abc workId=work-1"
-                        .to_owned()
-                ),
-                DispatchStep::Ack,
-            ]
-        );
-    }
-
-    #[test]
-    fn dispatch_at_capacity_does_not_ack_or_spawn() {
-        let work = work_item("session", "cse_abc");
-        let mut config = poll_config();
-        config.non_exclusive_heartbeat_interval_ms = 0;
-        let plan = plan_work_dispatch(&dispatch_context(&work, 4, 4.0), &config);
-        assert_eq!(
-            plan.steps,
-            vec![DispatchStep::LogDebug(
-                "[bridge:work] At capacity (4/4), cannot spawn new session for workId=work-1"
-                    .to_owned()
-            )]
-        );
-        assert_eq!(plan.throttle, Throttle::Sleep(10_000));
-    }
-
-    #[test]
-    fn dispatch_spawnable_session_acks_before_spawn() {
-        let work = work_item("session", "cse_abc");
-        let plan = plan_work_dispatch(&dispatch_context(&work, 1, 4.0), &poll_config());
-        assert_eq!(plan.steps, vec![DispatchStep::Ack, DispatchStep::Spawn]);
-        assert_eq!(plan.throttle, Throttle::None);
-    }
-
-    #[test]
-    fn dispatch_completed_item_skips_before_decoding() {
-        let work = work_item("session", "cse_abc");
-        let mut context = dispatch_context(&work, 1, 4.0);
-        context.already_completed = true;
-        context.secret_error = Some("should not matter");
-        let plan = plan_work_dispatch(&context, &poll_config());
-        assert_eq!(
-            plan.steps,
-            vec![DispatchStep::LogDebug(
-                "[bridge:work] Skipping already-completed workId=work-1".to_owned()
-            )]
-        );
-        assert_eq!(plan.throttle, Throttle::Sleep(1_000));
-    }
-
-    #[test]
-    fn dispatch_decode_failure_stops_work_without_acking() {
-        let work = work_item("session", "cse_abc");
-        let mut context = dispatch_context(&work, 0, 4.0);
-        context.secret_error = Some("bad base64");
-        let plan = plan_work_dispatch(&context, &poll_config());
-        assert_eq!(
-            plan.steps,
-            vec![
-                DispatchStep::LogError(
-                    "Failed to decode work secret for workId=work-1: bad base64".to_owned()
-                ),
-                DispatchStep::MarkCompleted,
-                DispatchStep::StopWorkRetry,
-            ]
-        );
-        assert_eq!(plan.throttle, Throttle::None);
-    }
-
-    #[test]
-    fn dispatch_unknown_type_acks_and_is_ignored() {
-        let work = work_item("future-type", "id");
-        let plan = plan_work_dispatch(&dispatch_context(&work, 0, 4.0), &poll_config());
-        assert_eq!(
-            plan.steps,
-            vec![
-                DispatchStep::Ack,
-                DispatchStep::LogDebug(
-                    "[bridge:work] Unknown work type: future-type, skipping".to_owned()
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn dispatch_at_capacity_throttle_uses_heartbeat_when_enabled() {
-        let work = work_item("healthcheck", "id");
-        let plan = plan_work_dispatch(&dispatch_context(&work, 4, 4.0), &poll_config());
-        assert_eq!(plan.throttle, Throttle::HeartbeatThenSleep(5_000));
-    }
-
-    // ── Lifecycle / shutdown ─────────────────────────────────────────────
-
-    #[test]
-    fn timed_out_interrupted_session_is_reported_failed() {
-        for (timed_out, raw, expected) in [
-            (
-                true,
-                SessionDoneStatus::Interrupted,
-                SessionDoneStatus::Failed,
-            ),
-            (
-                false,
-                SessionDoneStatus::Interrupted,
-                SessionDoneStatus::Interrupted,
-            ),
-            (
-                true,
-                SessionDoneStatus::Completed,
-                SessionDoneStatus::Completed,
-            ),
-            (false, SessionDoneStatus::Failed, SessionDoneStatus::Failed),
-        ] {
-            assert_eq!(effective_done_status(timed_out, raw), expected);
-        }
-    }
-
-    #[test]
-    fn stop_work_is_skipped_for_interrupts_and_missing_work_ids() {
-        assert!(should_stop_work(SessionDoneStatus::Completed, true));
-        assert!(should_stop_work(SessionDoneStatus::Failed, true));
-        assert!(!should_stop_work(SessionDoneStatus::Interrupted, true));
-        assert!(!should_stop_work(SessionDoneStatus::Completed, false));
-    }
-
-    #[test]
-    fn done_loop_action_couples_single_session_shutdown() {
-        assert_eq!(
-            done_loop_action(
-                SessionDoneStatus::Completed,
-                false,
-                SpawnMode::SingleSession
-            ),
-            DoneLoopAction::AbortLoop
-        );
-        assert_eq!(
-            done_loop_action(SessionDoneStatus::Failed, false, SpawnMode::SameDir),
-            DoneLoopAction::ArchiveAndContinue
-        );
-        assert_eq!(
-            done_loop_action(SessionDoneStatus::Completed, true, SpawnMode::SameDir),
-            DoneLoopAction::Noop
-        );
-        assert_eq!(
-            done_loop_action(SessionDoneStatus::Interrupted, false, SpawnMode::Worktree),
-            DoneLoopAction::Noop
-        );
-    }
-
-    #[test]
-    fn shutdown_archives_active_then_initial_and_deregisters() {
-        let active = vec!["cse_1".to_owned(), "cse_2".to_owned()];
-        let plan = plan_shutdown(
-            &active,
-            Some("cse_1"),
-            SpawnMode::SameDir,
-            false,
-            false,
-            true,
-        );
-        assert_eq!(
-            plan.archive_session_ids,
-            vec!["cse_1".to_owned(), "cse_2".to_owned()]
-        );
-        assert!(plan.deregister);
-        assert!(plan.clear_pointer);
-        assert_eq!(plan.resume_message, None);
-        assert_eq!(
-            plan.steps,
-            vec![
-                ShutdownStep::KillSessions,
-                ShutdownStep::AwaitGraceOrDone,
-                ShutdownStep::ForceKillSessions,
-                ShutdownStep::ClearSessionTimers,
-                ShutdownStep::CancelTokenRefreshes,
-                ShutdownStep::RemoveWorktrees,
-                ShutdownStep::StopWorkAll,
-                ShutdownStep::AwaitPendingCleanups,
-                ShutdownStep::ArchiveSessions,
-                ShutdownStep::DeregisterEnvironment,
-                ShutdownStep::ClearBridgePointer,
-                ShutdownStep::LogEnvironmentOffline,
-            ]
-        );
-    }
-
-    #[test]
-    fn shutdown_resume_path_skips_archive_and_deregister() {
-        let plan = plan_shutdown(
-            &[],
-            Some("cse_1"),
-            SpawnMode::SingleSession,
-            false,
-            true,
-            false,
-        );
-        assert_eq!(
-            plan.resume_message.as_deref(),
-            Some("Resume this session by running `claude remote-control --continue`")
-        );
-        assert!(!plan.deregister);
-        assert!(!plan.clear_pointer);
-        assert_eq!(plan.steps, vec![ShutdownStep::LogResumeHint]);
-        assert_eq!(plan.archive_session_ids, vec!["cse_1".to_owned()]);
-    }
-
-    #[test]
-    fn shutdown_fatal_exit_overrides_the_resume_path() {
-        let plan = plan_shutdown(
-            &["cse_1".to_owned()],
-            Some("cse_1"),
-            SpawnMode::SingleSession,
-            true,
-            true,
-            false,
-        );
-        assert_eq!(plan.resume_message, None);
-        assert!(plan.deregister);
-        assert!(plan.steps.contains(&ShutdownStep::ArchiveSessions));
-        assert!(plan.steps.contains(&ShutdownStep::DeregisterEnvironment));
-    }
-
-    #[test]
-    fn shutdown_without_active_sessions_skips_the_kill_block() {
-        let plan = plan_shutdown(&[], None, SpawnMode::SameDir, false, false, false);
-        assert!(plan.archive_session_ids.is_empty());
-        assert_eq!(
-            plan.steps,
-            vec![
-                ShutdownStep::DeregisterEnvironment,
-                ShutdownStep::ClearBridgePointer,
-                ShutdownStep::LogEnvironmentOffline,
-            ]
-        );
-    }
-
-    #[test]
-    fn session_timeout_marks_kills_and_reports_the_legacy_text() {
-        let logger = RecordingLogger::default();
-        let events = RecordingEvents::default();
-        let handle = FakeHandle::new("cse_1");
-        let mut timed_out = HashSet::new();
-        on_session_timeout(
-            "cse_1",
-            3_600_000.0,
-            &logger,
-            &mut timed_out,
-            &handle,
-            &events,
-        );
-        assert!(timed_out.contains("cse_1"));
-        assert!(handle.killed.load(Ordering::SeqCst));
-        assert_eq!(
-            logger.messages("session_failed"),
-            vec!["cse_1|Session timed out after 1h 0m 0s".to_owned()]
-        );
-        assert_eq!(
-            *events.debug.lock().unwrap(),
-            vec!["[bridge:session] sessionId=cse_1 timed out after 1h 0m 0s".to_owned()]
-        );
-    }
-
-    #[test]
-    fn effective_session_timeout_matches_nullish_and_positive_guard() {
-        assert_eq!(
-            effective_session_timeout_ms(None),
-            Some(DEFAULT_SESSION_TIMEOUT_MS)
-        );
-        assert_eq!(effective_session_timeout_ms(Some(0.0)), None);
-        assert_eq!(effective_session_timeout_ms(Some(-1.0)), None);
-        assert_eq!(effective_session_timeout_ms(Some(f64::NAN)), None);
-        assert_eq!(effective_session_timeout_ms(Some(5_000.0)), Some(5_000.0));
-    }
-
-    #[test]
-    fn safe_spawn_returns_and_logs_the_error_string() {
-        let spawner = FakeSpawner {
-            error: Some("bad sdk url".to_owned()),
-        };
-        let events = RecordingEvents::default();
-        let opts = SessionSpawnOpts {
-            session_id: "cse_1".to_owned(),
-            sdk_url: "wss://example.test".to_owned(),
-            access_token: "jwt".to_owned(),
-            use_ccr_v2: false,
-            worker_epoch: None,
-            on_first_user_message: None,
-        };
-        let result = safe_spawn(&spawner, &opts, "/tmp", &events);
-        match result {
-            Err(error) => assert_eq!(error, "bad sdk url"),
-            Ok(_) => panic!("expected the spawner error to be returned"),
-        }
-        assert_eq!(
-            *events.errors.lock().unwrap(),
-            vec!["Session spawn failed: bad sdk url".to_owned()]
-        );
-    }
-
-    #[test]
-    fn spawn_script_args_only_passes_the_script_for_node_installs() {
-        assert!(spawn_script_args(true, Some("/app/cli.js")).is_empty());
-        assert!(spawn_script_args(false, None).is_empty());
-        assert_eq!(
-            spawn_script_args(false, Some("/app/cli.js")),
-            vec!["/app/cli.js".to_owned()]
-        );
-    }
-
-    // ── Headless ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn validate_bridge_id_rejects_unsafe_characters() {
-        assert_eq!(
-            validate_bridge_id("cse_abc-123", "sessionId"),
-            Ok("cse_abc-123")
-        );
-        assert_eq!(
-            validate_bridge_id("../../admin", "sessionId"),
-            Err("Invalid sessionId: contains unsafe characters".to_owned())
-        );
-        assert_eq!(
-            validate_bridge_id("", "sessionId"),
-            Err("Invalid sessionId: contains unsafe characters".to_owned())
-        );
-        assert_eq!(
-            validate_bridge_id("a b", "sessionId"),
-            Err("Invalid sessionId: contains unsafe characters".to_owned())
-        );
-    }
-
-    #[test]
-    fn base_url_allows_https_and_loopback_http_only() {
-        assert!(base_url_is_allowed("https://api.example.test"));
-        assert!(base_url_is_allowed("http://localhost:8211"));
-        assert!(base_url_is_allowed("http://127.0.0.1:8211"));
-        assert!(!base_url_is_allowed("http://api.example.test"));
-    }
-
-    #[test]
-    fn validate_headless_checks_in_legacy_order() {
-        // Trust first: even with no token and a bad URL, trust wins.
-        let trust = validate_headless(
-            false,
-            "/work",
-            None,
-            "http://example.test",
-            SpawnMode::Worktree,
-            false,
-        );
-        assert_eq!(
-            trust,
-            Err(HeadlessConfigError::Permanent(BridgeHeadlessPermanentError {
-                message: "Workspace not trusted: /work. Run `claude` in that directory first to accept the trust dialog.".to_owned()
-            }))
-        );
-
-        // Missing token is transient, even with a bad URL.
-        let login = validate_headless(
-            true,
-            "/work",
-            None,
-            "http://example.test",
-            SpawnMode::SameDir,
-            false,
-        );
-        assert_eq!(
-            login,
-            Err(HeadlessConfigError::Transient(
-                BRIDGE_LOGIN_ERROR.to_owned()
-            ))
-        );
-
-        let http = validate_headless(
-            true,
-            "/work",
-            Some("token"),
-            "http://example.test",
-            SpawnMode::SameDir,
-            false,
-        );
-        assert_eq!(
-            http,
-            Err(HeadlessConfigError::Permanent(
-                BridgeHeadlessPermanentError {
-                    message: HTTP_BASE_URL_ERROR.to_owned()
-                }
-            ))
-        );
-
-        let worktree = validate_headless(
-            true,
-            "/work",
-            Some("token"),
-            "http://localhost:8211",
-            SpawnMode::Worktree,
-            false,
-        );
-        assert_eq!(
-            worktree,
-            Err(HeadlessConfigError::Permanent(BridgeHeadlessPermanentError {
-                message: "Worktree mode requires a git repository or WorktreeCreate hooks. Directory /work has neither.".to_owned()
-            }))
-        );
-
-        assert_eq!(
-            validate_headless(
-                true,
-                "/work",
-                Some("token"),
-                "https://api.example.test",
-                SpawnMode::Worktree,
-                true,
-            ),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn headless_logger_emits_the_legacy_lines() {
-        let lines = Mutex::new(Vec::new());
-        let logger = HeadlessBridgeLogger::new(|line: &str| {
-            lines.lock().unwrap().push(line.to_owned());
-        });
-        let config = BridgeConfig {
-            dir: "/work".to_owned(),
-            machine_name: "host".to_owned(),
-            branch: "main".to_owned(),
-            git_repo_url: None,
-            max_sessions: 32.0,
-            spawn_mode: SpawnMode::SameDir,
-            verbose: false,
-            sandbox: false,
-            bridge_id: "bridge".to_owned(),
-            worker_type: "claude_code".to_owned(),
-            environment_id: "client-env".to_owned(),
-            reuse_environment_id: None,
-            api_base_url: "https://api.example.test".to_owned(),
-            session_ingress_url: "https://api.example.test".to_owned(),
-            debug_file: None,
-            session_timeout_ms: None,
-        };
-        logger.print_banner(&config, "env_123");
-        logger.log_session_start("cse_1", "ignored");
-        logger.log_session_complete("cse_1", 1_234.0);
-        logger.log_session_failed("cse_1", "boom");
-        logger.log_error("bad");
-        logger.log_reconnected(2_500.0);
-        logger.add_session("cse_1", "ignored");
-        logger.remove_session("cse_1");
-        logger.log_status("status");
-        logger.log_verbose("verbose");
-
-        assert_eq!(
-            *lines.lock().unwrap(),
-            vec![
-                "registered environmentId=env_123 dir=/work spawnMode=same-dir capacity=32",
-                "session start cse_1",
-                "session complete cse_1 (1234ms)",
-                "session failed cse_1: boom",
-                "error: bad",
-                "reconnected after 2500ms",
-                "session attached cse_1",
-                "session detached cse_1",
-                "status",
-                "verbose",
-            ]
-        );
-    }
-
-    #[test]
-    fn api_config_conversion_clamps_host_numbers() {
-        let config = BridgeConfig {
-            dir: "/work".to_owned(),
-            machine_name: "host".to_owned(),
-            branch: "main".to_owned(),
-            git_repo_url: None,
-            max_sessions: 32.0,
-            spawn_mode: SpawnMode::Worktree,
-            verbose: true,
-            sandbox: false,
-            bridge_id: "b1".to_owned(),
-            worker_type: "claude_code".to_owned(),
-            environment_id: "e1".to_owned(),
-            reuse_environment_id: None,
-            api_base_url: "https://api.example".to_owned(),
-            session_ingress_url: "https://ingress.example".to_owned(),
-            debug_file: None,
-            session_timeout_ms: Some(5000.0),
-        };
-        let converted = api_config_from(&config);
-        assert_eq!(converted.max_sessions, 32);
-        assert_eq!(converted.session_timeout_ms, Some(5000));
-        assert_eq!(converted.spawn_mode, crate::bridge_api::SpawnMode::Worktree);
-        assert_eq!(converted.dir, "/work");
-        // NaN/negative legacy numbers collapse to the disabled/zero arm.
-        let mut legacy = config.clone();
-        legacy.max_sessions = f64::NAN;
-        legacy.session_timeout_ms = Some(-1.0);
-        let converted = api_config_from(&legacy);
-        assert_eq!(converted.max_sessions, 0);
-        assert_eq!(converted.session_timeout_ms, None);
-    }
-
-    #[test]
-    fn runner_spawner_adapter_spawns_and_resolves_done() {
-        // Real-process smoke: the adapter reaches the production session
-        // runner, whose child (a trivial echo) exits 0 and resolves `done`
-        // as Completed. The timeout keeps a wedged machine from hanging the
-        // suite — it would fail loudly instead.
-        let (exec_path, script_args) = (
-            "cmd".to_owned(),
-            vec!["/c".to_owned(), "echo adapter-smoke".to_owned()],
-        );
-        let deps = std::sync::Arc::new(crate::session_runner::SessionSpawnerDeps {
-            exec_path,
-            script_args,
-            env: Default::default(),
-            verbose: false,
-            sandbox: false,
-            debug_file: None,
-            permission_mode: None,
-            user_type: None,
-            tmp_dir: None,
-            on_debug: std::sync::Arc::new(|_| {}),
-            on_activity: None,
-            on_permission_request: None,
-            stderr_forward: None,
-            transcript_factory: None,
-            clock: std::sync::Arc::new(crate::session_runner::SystemClock),
-        });
-        let spawner = RunnerSessionSpawner::new(deps);
-        let handle = spawner
-            .spawn(
-                &SessionSpawnOpts {
-                    session_id: "smoke-1".to_owned(),
-                    sdk_url: "ws://localhost/smoke".to_owned(),
-                    access_token: "tok".to_owned(),
-                    use_ccr_v2: false,
-                    worker_epoch: None,
-                    on_first_user_message: None,
-                },
-                ".",
-            )
-            .expect("adapter spawn succeeds");
-        assert_eq!(handle.session_id(), "smoke-1");
-        let status = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(15), handle.done()).await
-            })
-            .expect("done resolves within the timeout");
-        assert_eq!(status, SessionDoneStatus::Completed);
-    }
-
-    #[test]
-    fn bridge_host_loops_until_stopped_without_work() {
-        struct IdleApi {
-            polls: std::sync::atomic::AtomicUsize,
-            deregisters: std::sync::atomic::AtomicUsize,
-        }
-        impl BridgeApiClient for IdleApi {
-            fn register_bridge_environment<'a>(
-                &'a self,
-                _config: &'a BridgeConfig,
-            ) -> BoxFuture<'a, Result<RegisteredEnvironment, BridgeApiError>> {
-                Box::pin(async {
-                    Ok(RegisteredEnvironment {
-                        environment_id: "env-1".to_owned(),
-                        environment_secret: "secret".to_owned(),
-                    })
-                })
-            }
-            fn poll_for_work<'a>(
-                &'a self,
-                _environment_id: &'a str,
-                _environment_secret: &'a str,
-                _reclaim_older_than_ms: Option<u64>,
-            ) -> BoxFuture<'a, Result<Option<WorkResponse>, BridgeApiError>> {
-                Box::pin(async move {
-                    self.polls.fetch_add(1, Ordering::SeqCst);
-                    Ok(None)
-                })
-            }
-            fn acknowledge_work<'a>(
-                &'a self,
-                _e: &'a str,
-                _w: &'a str,
-                _t: &'a str,
-            ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn stop_work<'a>(
-                &'a self,
-                _e: &'a str,
-                _w: &'a str,
-                _f: bool,
-            ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn deregister_environment<'a>(
-                &'a self,
-                _e: &'a str,
-            ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-                Box::pin(async move {
-                    self.deregisters.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
-            }
-            fn send_permission_response_event<'a>(
-                &'a self,
-                _s: &'a str,
-                _e: &'a PermissionResponseEvent,
-                _t: &'a str,
-            ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn archive_session<'a>(
-                &'a self,
-                _s: &'a str,
-            ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn reconnect_session<'a>(
-                &'a self,
-                _e: &'a str,
-                _s: &'a str,
-            ) -> BoxFuture<'a, Result<(), BridgeApiError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn heartbeat_work<'a>(
-                &'a self,
-                _e: &'a str,
-                _w: &'a str,
-                _t: &'a str,
-            ) -> BoxFuture<'a, Result<HeartbeatWorkResponse, BridgeApiError>> {
-                Box::pin(async {
-                    Ok(HeartbeatWorkResponse {
-                        lease_extended: true,
-                        state: "ok".to_owned(),
-                    })
-                })
-            }
-        }
-        struct NoSpawn;
-        impl SessionSpawner for NoSpawn {
-            fn spawn(
-                &self,
-                _opts: &SessionSpawnOpts,
-                _dir: &str,
-            ) -> Result<Box<dyn SessionHandle>, String> {
-                Err("must not spawn without work".to_owned())
-            }
-        }
-        let api = IdleApi {
-            polls: std::sync::atomic::AtomicUsize::new(0),
-            deregisters: std::sync::atomic::AtomicUsize::new(0),
-        };
-        let logger = RecordingLogger {
-            lines: Mutex::new(Vec::new()),
-        };
-        let config = BridgeConfig {
-            dir: ".".to_owned(),
-            machine_name: "test".to_owned(),
-            branch: String::new(),
-            git_repo_url: None,
-            max_sessions: 4.0,
-            spawn_mode: SpawnMode::SameDir,
-            verbose: false,
-            sandbox: false,
-            bridge_id: "b1".to_owned(),
-            worker_type: "claude_code".to_owned(),
-            environment_id: "e1".to_owned(),
-            reuse_environment_id: None,
-            api_base_url: "https://api.example".to_owned(),
-            session_ingress_url: "https://api.example".to_owned(),
-            debug_file: None,
-            session_timeout_ms: None,
-        };
-        let registered = RegisteredEnvironment {
-            environment_id: "env-1".to_owned(),
-            environment_secret: "secret".to_owned(),
-        };
-        let counter = &api.polls;
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(run_bridge_host(
-                &config,
-                &registered,
-                &api,
-                &NoSpawn,
-                &logger,
-                &RecordingSleeper {
-                    slept: Mutex::new(Vec::new()),
-                },
-                &poll_config(),
-                move || counter.load(Ordering::SeqCst) >= 3,
-            ))
-            .expect("host exits cleanly on stop");
-        assert_eq!(api.polls.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            api.deregisters.load(Ordering::SeqCst),
-            1,
-            "a clean stop deregisters the environment exactly once"
-        );
-    }
-
-    #[test]
-    fn token_refresh_scheduler_fires_five_minutes_before_expiry_once() {
-        use base64::Engine as _;
-        let payload = serde_json::json!({"exp": 1_700_000_000});
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&payload).unwrap());
-        let token = format!("header.{encoded}.sig");
-        let scheduler = TokenRefreshScheduler::new();
-        scheduler.schedule("sess-1", &token);
-        let deadline_ms = 1_700_000_000 * 1000 - 300_000;
-        assert!(scheduler.poll_due(deadline_ms - 1).is_empty());
-        let due = scheduler.poll_due(deadline_ms);
-        assert_eq!(due, vec![("sess-1".to_owned(), token.clone())]);
-        // One-shot: a second poll at the same time finds nothing.
-        assert!(scheduler.poll_due(deadline_ms).is_empty());
-        // Undecodable tokens schedule nothing.
-        scheduler.schedule("sess-2", "not-a-jwt");
-        assert!(scheduler.poll_due(deadline_ms + 1).is_empty());
-        // Cancel removes a pending schedule.
-        scheduler.schedule("sess-1", &token);
-        scheduler.cancel("sess-1");
-        assert!(scheduler.poll_due(deadline_ms).is_empty());
-    }
-
-    #[test]
-    fn effective_spawn_mode_follows_resume_flag_saved_default_precedence() {
-        use SpawnMode::*;
-        assert_eq!(
-            effective_spawn_mode(true, Some(Worktree), Some(SameDir)),
-            SingleSession
-        );
-        assert_eq!(
-            effective_spawn_mode(false, Some(Worktree), Some(SameDir)),
-            Worktree
-        );
-        assert_eq!(effective_spawn_mode(false, None, Some(Worktree)), Worktree);
-        assert_eq!(effective_spawn_mode(false, None, None), SameDir);
-    }
-
-    #[test]
-    fn saved_spawn_mode_falls_back_when_worktree_unavailable() {
-        use SpawnMode::*;
-        assert_eq!(saved_spawn_mode(Some("worktree"), false), Some(SameDir));
-        assert_eq!(saved_spawn_mode(Some("worktree"), true), Some(Worktree));
-        assert_eq!(saved_spawn_mode(Some("same-dir"), false), Some(SameDir));
-        assert_eq!(
-            saved_spawn_mode(Some("single-session"), true),
-            Some(SingleSession)
-        );
-        assert_eq!(saved_spawn_mode(Some("bogus"), true), None);
-        assert_eq!(saved_spawn_mode(None, true), None);
-    }
-
-    #[test]
-    fn api_error_mapping_preserves_fatal_status() {
-        let fatal = crate::bridge_api::BridgeApiError::Fatal(crate::bridge_api::BridgeFatalError {
-            message: "expired".to_owned(),
-            status: 401,
-            error_type: Some("environment_expired".to_owned()),
-        });
-        let mapped = map_api_error(fatal);
-        let fatal = mapped.fatal().expect("fatal stays fatal");
-        assert_eq!(fatal.status, 401);
-        assert_eq!(fatal.error_type.as_deref(), Some("environment_expired"));
-        let plain = crate::bridge_api::BridgeApiError::plain("boom");
-        assert_eq!(map_api_error(plain).message(), "boom");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

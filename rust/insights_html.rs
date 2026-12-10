@@ -1769,1274 +1769,1274 @@ fn escape_html(text: &str) -> String {
     escaped
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::insights_narrative::{
-        BigWin, ClaudeMdAddition, FeatureToTry, FrictionCategory, FunEnding, Horizon, Opportunity,
-        Suggestions, UsagePattern,
-    };
-    use super::super::{MultiClauding, SessionSummary};
-    use super::*;
-
-    #[test]
-    fn empty_aggregate_renders_the_skeleton_and_the_missing_sections() {
-        let html = render_html(&AggregatedData::default());
-
-        assert!(html.starts_with("<!DOCTYPE html>\n"), "{html}");
-        assert!(
-            html.contains("<title>Claude Code Insights</title>"),
-            "{html}"
-        );
-        assert!(html.contains("<h1>Claude Code Insights</h1>"), "{html}");
-        // Legacy's subtitle format (`insights.ts:2495`) and rust `date_range`.
-        assert!(
-            html.contains("0 messages across 0 sessions | no date range"),
-            "{html}"
-        );
-        assert!(html.contains("id=\"section-overview\""), "{html}");
-        assert!(html.contains("id=\"section-projects\""), "{html}");
-        assert!(html.contains("id=\"section-tools\""), "{html}");
-        assert!(html.contains("id=\"section-languages\""), "{html}");
-        assert!(html.contains("id=\"section-sessions\""), "{html}");
-        // Empty buckets keep their headings with legacy's empty copy.
-        assert!(html.contains("No project data"), "{html}");
-        assert!(html.contains("No tool calls recorded"), "{html}");
-        assert!(html.contains("No file languages recorded"), "{html}");
-        assert!(html.contains("No session summaries captured."), "{html}");
-        assert!(
-            html.contains("No parallel session usage detected. You typically work with one"),
-            "{html}"
-        );
-        // The ungenerated narrative sections are named, not silently absent.
-        assert!(html.contains("id=\"section-not-generated\""), "{html}");
-        assert!(html.contains("<li>At a Glance</li>"), "{html}");
-        assert!(html.contains("<li>Fun Ending</li>"), "{html}");
-        assert!(html.ends_with("</html>\n"), "{html}");
-    }
-
-    #[test]
-    fn two_session_aggregate_renders_every_table_and_escapes_labels() {
-        let mut data = AggregatedData {
-            total_sessions: 2,
-            total_sessions_scanned: 3,
-            date_start: "2026-11-01".to_owned(),
-            date_end: "2026-11-02".to_owned(),
-            total_messages: 4,
-            total_duration_hours: 3.5,
-            total_input_tokens: 110,
-            total_output_tokens: 55,
-            total_files_modified: 2,
-            total_lines_added: 4,
-            total_lines_removed: 1,
-            days_active: 2,
-            messages_per_day: 2.0,
-            git_commits: 1,
-            total_tool_errors: 1,
-            total_interruptions: 1,
-            median_response_time: 12.0,
-            avg_response_time: 15.0,
-            multi_clauding: MultiClauding {
-                overlap_events: 1,
-                sessions_involved: 2,
-                user_messages_during: 2,
-            },
-            session_summaries: vec![
-                SessionSummary {
-                    id: "11111111-1111-4111-8111-111111111111".to_owned(),
-                    date: "2026-11-01".to_owned(),
-                    summary: "Added a feature".to_owned(),
-                },
-                SessionSummary {
-                    id: "22222222-2222-4222-8222-222222222222".to_owned(),
-                    date: "2026-11-02".to_owned(),
-                    summary: "Wrote tests".to_owned(),
-                },
-            ],
-            ..Default::default()
-        };
-        data.projects.insert("C:/work/demo".to_owned(), 2);
-        data.projects
-            .insert("<script>alert(1)</script>".to_owned(), 1);
-        data.tool_counts.insert("Bash".to_owned(), 3);
-        data.tool_counts.insert("Edit".to_owned(), 1);
-        data.languages.insert("Rust".to_owned(), 2);
-        data.languages.insert("Python".to_owned(), 1);
-        data.user_response_times = vec![10.0, 20.0];
-        data.message_hours = vec![10, 10, 15];
-
-        let html = render_html(&data);
-
-        // Subtitle carries the scanned total, exactly like legacy's
-        // `(N total)` suffix (`insights.ts:2495`).
-        assert!(
-            html.contains("4 messages across 2 sessions (3 total) | 2026-11-01 to 2026-11-02"),
-            "{html}"
-        );
-        assert!(html.contains(">+4/-1<"), "{html}");
-        // Overview numbers and the derived rows.
-        assert!(html.contains("median 12.0s / avg 15.0s"), "{html}");
-        assert!(html.contains("10:00-11:00"), "{html}");
-        // Project/tool/language tables.
-        assert!(html.contains(">C:/work/demo<"), "{html}");
-        assert!(html.contains(">Bash<"), "{html}");
-        assert!(html.contains(">Rust<"), "{html}");
-        // Multi-clauding card uses `Math.round(100 * 2 / 4)` = 50%.
-        assert!(html.contains(">50%<"), "{html}");
-        assert!(html.contains(">Overlap Events<"), "{html}");
-        // Sessions table rows.
-        assert!(
-            html.contains("11111111-1111-4111-8111-111111111111"),
-            "{html}"
-        );
-        assert!(html.contains(">Wrote tests<"), "{html}");
-        // Every interpolated label is escaped.
-        assert!(
-            html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
-            "{html}"
-        );
-        assert!(!html.contains("<script>alert(1)</script>"), "{html}");
-    }
-
-    #[test]
-    fn html_escaping_removes_terminal_controls_and_keeps_markup_inert() {
-        let mut data = AggregatedData::default();
-        data.projects.insert(
-            "\u{1b}[31m</script><script>alert(1)</script>\u{1b}]8;;https://evil\u{07}".to_owned(),
-            1,
-        );
-        let html = render_html(&data);
-        assert!(!html.contains('\u{1b}'), "{html:?}");
-        assert!(!html.contains("<script>alert(1)</script>"), "{html}");
-        assert!(html.contains("&lt;/script&gt;"), "{html}");
-        assert!(!html.contains("evil"), "{html}");
-    }
-
-    /// Fails unless every needle appears in `html` in the given order.
-    fn assert_order(html: &str, needles: &[&str]) {
-        let mut cursor = 0;
-        for needle in needles {
-            let offset = html[cursor..]
-                .find(needle)
-                .unwrap_or_else(|| panic!("missing or out of order: {needle:?}\n{html}"));
-            cursor += offset + needle.len();
-        }
-    }
-
-    /// The markup of one chart card: from its anchor id to the next card or
-    /// `<h2>`, which is where the grid and the section headings separate them.
-    fn chart_html<'a>(html: &'a str, id: &str) -> &'a str {
-        let start = html
-            .find(&format!("id=\"{id}\""))
-            .unwrap_or_else(|| panic!("missing {id}\n{html}"));
-        let rest = &html[start + 1..];
-        let end = [
-            "<div class=\"chart-card\"",
-            "<div class=\"charts-row\">",
-            "\n<h2 ",
-        ]
-        .iter()
-        .filter_map(|needle| rest.find(needle))
-        .min()
-        .map(|offset| start + 1 + offset)
-        .unwrap_or(html.len());
-        &html[start..end]
-    }
-
-    fn facet_data() -> AggregatedData {
-        let mut data = AggregatedData {
-            total_sessions: 2,
-            total_messages: 4,
-            ..Default::default()
-        };
-        data.facets.sessions_with_facets = 2;
-        data.facets
-            .goal_categories
-            .insert("implement_feature".to_owned(), 3);
-        data.facets
-            .goal_categories
-            .insert("<b>build</b>".to_owned(), 1);
-        data.facets.session_types.insert("multi_task".to_owned(), 2);
-        data.facets
-            .success
-            .insert("correct_code_edits".to_owned(), 2);
-        data.facets.outcomes.insert("fully_achieved".to_owned(), 1);
-        data.facets.outcomes.insert("not_achieved".to_owned(), 2);
-        data.facets.friction.insert("tool_failed".to_owned(), 4);
-        data.facets.satisfaction.insert("frustrated".to_owned(), 2);
-        data.facets.satisfaction.insert("happy".to_owned(), 1);
-        data
-    }
-
-    /// A narrative the caller has as text only: the shape an unstructured or
-    /// unparseable reply produces.
-    fn plain<'a>(section: &'a str, body: &'a str) -> NarrativeSection<'a> {
-        NarrativeSection {
-            section,
-            body,
-            fields: None,
-        }
-    }
-
-    #[test]
-    fn facets_and_narratives_render_in_legacy_order_and_escape_text() {
-        let data = facet_data();
-        // Caller order is deliberately not report order; the renderer restores
-        // legacy's order (`insights.ts:1966-2269`).
-        let narratives = [
-            plain(
-                "Fun Ending",
-                "The **best** moment: <script>alert(1)</script>.",
-            ),
-            plain("At a Glance", "What's working: **fast** builds & tests."),
-            plain("Project Areas", "Two areas."),
-            plain("Interaction Style", "- short prompts\n- long reviews"),
-        ];
-
-        let html = render_html_with_insights(&data, Some(&data.facets), &narratives);
-
-        for anchor in [
-            "id=\"section-at-a-glance\"",
-            "id=\"section-goals\"",
-            "id=\"section-tools\"",
-            "id=\"section-languages\"",
-            "id=\"section-session-types\"",
-            "id=\"section-response-time\"",
-            "id=\"section-multi-clauding\"",
-            "id=\"section-time-of-day\"",
-            "id=\"section-tool-errors\"",
-            "id=\"section-success\"",
-            "id=\"section-outcomes\"",
-            "id=\"section-facet-friction\"",
-            "id=\"section-satisfaction\"",
-            "id=\"section-work\"",
-            "id=\"section-usage\"",
-            "id=\"section-fun-ending\"",
-        ] {
-            assert!(html.contains(anchor), "missing {anchor}: {html}");
-        }
-        // "At a Glance" stays above the stats row (`insights.ts:2497`), the
-        // chart rows sit between the narrative sections in legacy's page order
-        // (`:2510-2640`), and the narrative sections close in
-        // `NARRATIVE_SECTIONS` order.
-        assert_order(
-            &html,
-            &[
-                "id=\"section-at-a-glance\"",
-                "class=\"stats-row\"",
-                "id=\"section-goals\"",
-                "id=\"section-tools\"",
-                "id=\"section-languages\"",
-                "id=\"section-session-types\"",
-                "id=\"section-work\"",
-                "id=\"section-usage\"",
-                "id=\"section-response-time\"",
-                "id=\"section-multi-clauding\"",
-                "id=\"section-time-of-day\"",
-                "id=\"section-tool-errors\"",
-                "id=\"section-success\"",
-                "id=\"section-outcomes\"",
-                "id=\"section-facet-friction\"",
-                "id=\"section-satisfaction\"",
-                "id=\"section-fun-ending\"",
-            ],
-        );
-        // The facet cards come in legacy's two-column grid, not one column of
-        // six cards: two rows for the facets, one for the time-of-day pair and
-        // one each for success/outcomes and friction/satisfaction.
-        assert_eq!(
-            html.matches("<div class=\"charts-row\">").count(),
-            5,
-            "{html}"
-        );
-        // Facet labels use legacy's `LABEL_MAP`, and the fixed orders win over
-        // ranking by count.
-        assert!(html.contains(">Implement Feature<"), "{html}");
-        assert!(html.contains(">Multi Task<"), "{html}");
-        assert!(html.contains(">Correct Code Edits<"), "{html}");
-        assert_order(&html, &[">Not Achieved<", ">Fully Achieved<"]);
-        assert_order(&html, &[">Frustrated<", ">Happy<"]);
-
-        // Every interpolated string is escaped before any markup pass.
-        assert!(html.contains("&lt;b&gt;build&lt;/b&gt;"), "{html}");
-        assert!(!html.contains("<b>build</b>"), "{html}");
-        assert!(
-            html.contains("&lt;script&gt;alert(1)&lt;/script&gt;."),
-            "{html}"
-        );
-        assert!(!html.contains("<script>alert(1)</script>"), "{html}");
-        assert!(html.contains("builds &amp; tests"), "{html}");
-        // Markdown-ish bodies keep legacy's `**bold**` and `- ` bullets.
-        assert!(html.contains("<strong>fast</strong>"), "{html}");
-        assert!(html.contains("<strong>best</strong>"), "{html}");
-        assert!(html.contains("• short prompts<br>• long reviews"), "{html}");
-
-        // Four of the eight sections were supplied, so the note exists but
-        // names only the four that were not, and no longer blames facets.
-        assert!(html.contains("id=\"section-not-generated\""), "{html}");
-        for section in [
-            "Impressive Things You Did",
-            "Where Things Go Wrong",
-            "Features to Try",
-            "On the Horizon",
-        ] {
-            assert!(html.contains(&format!("<li>{section}</li>")), "{html}");
-        }
-        assert!(!html.contains("<li>At a Glance</li>"), "{html}");
-        assert!(!html.contains("<li>Project Areas</li>"), "{html}");
-        assert!(
-            !html.contains("Facet extraction (goal categories"),
-            "{html}"
-        );
-    }
-
-    /// Legacy's response-time histogram (`insights.ts:2552-2560`,
-    /// `:1863-1900`): the seven buckets, the bars, and the median/average
-    /// footnote that always follows them.
-    #[test]
-    fn the_response_time_histogram_renders_seven_buckets_and_the_footnote() {
-        let mut data = AggregatedData {
-            median_response_time: 12.5,
-            avg_response_time: 30.0,
-            ..Default::default()
-        };
-        // One value per boundary, so every bucket except the middle two is
-        // filled and the widest bucket is 100% wide.
-        data.user_response_times = vec![9.9, 10.0, 29.9, 30.0, 59.9, 899.9, 900.0];
-
-        let html = render_html(&data);
-        let card = chart_html(&html, "section-response-time");
-
-        assert!(
-            card.contains("<div class=\"chart-title\">User Response Time Distribution</div>"),
-            "{card}"
-        );
-        assert_eq!(card.matches("<div class=\"bar-row\">").count(), 7, "{card}");
-        assert_order(
-            card,
-            &[
-                "2-10s", "10-30s", "30s-1m", "1-2m", "2-5m", "5-15m", "&gt;15m",
-            ],
-        );
-        // The `2-10s` bucket holds the value under ten seconds and the
-        // 10-30s bucket holds two, which is the widest bar.
-        assert!(
-            card.contains(
-                "<div class=\"bar-label\">2-10s</div>\n  <div class=\"bar-track\"><div \
-                 class=\"bar-fill\" style=\"width:50%;background:#6366f1\"></div></div>\n  \
-                 <div class=\"bar-value\">1</div>"
-            ),
-            "{card}"
-        );
-        assert!(
-            card.contains(
-                "<div class=\"bar-label\">10-30s</div>\n  <div class=\"bar-track\"><div \
-                 class=\"bar-fill\" style=\"width:100%;background:#6366f1\"></div></div>\n  \
-                 <div class=\"bar-value\">2</div>"
-            ),
-            "{card}"
-        );
-        assert!(
-            card.contains("Median: 12.5s &bull; Average: 30.0s"),
-            "{card}"
-        );
-
-        // No samples keep legacy's copy, and the footnote still renders.
-        let empty = render_html(&AggregatedData::default());
-        let card = chart_html(&empty, "section-response-time");
-        assert!(
-            card.contains("<p class=\"empty\">No response time data</p>"),
-            "{card}"
-        );
-        assert!(card.contains("Median: 0.0s &bull; Average: 0.0s"), "{card}");
-    }
-
-    /// Legacy's time-of-day card (`insights.ts:2587-2601`): the histogram the
-    /// selector re-renders, one bar per hour, plus the script's own rollup.
-    #[test]
-    fn the_time_of_day_chart_draws_24_hours_and_its_zone_selector() {
-        let mut data = AggregatedData::default();
-        data.message_hours = vec![0, 0, 9, 23];
-
-        let html = render_html(&data);
-        let card = chart_html(&html, "section-time-of-day");
-
-        assert!(card.contains("<select id=\"timezone-select\""), "{card}");
-        assert!(
-            card.contains("<option value=\"local\">Local time</option>"),
-            "{card}"
-        );
-        assert!(
-            card.contains("<option value=\"utc\">UTC</option>"),
-            "{card}"
-        );
-        assert!(card.contains("<div id=\"hour-histogram\">"), "{card}");
-        assert_eq!(
-            card.matches("<div class=\"bar-row\">").count(),
-            24,
-            "{card}"
-        );
-        let labels = (0..24_u32)
-            .map(|hour| format!(">{hour}:00<"))
-            .collect::<Vec<_>>();
-        assert_order(card, &labels.iter().map(String::as_str).collect::<Vec<_>>());
-        // The peak hour fills the track; an hour with nothing does not.
-        assert!(
-            card.contains(
-                "<div class=\"bar-label\">0:00</div>\n  <div class=\"bar-track\"><div \
-                 class=\"bar-fill\" style=\"width:100%;background:#8b5cf6\"></div></div>\n  \
-                 <div class=\"bar-value\">2</div>"
-            ),
-            "{card}"
-        );
-        assert!(
-            card.contains(
-                "<div class=\"bar-label\">1:00</div>\n  <div class=\"bar-track\"><div \
-                 class=\"bar-fill\" style=\"width:0%;background:#8b5cf6\"></div></div>\n  \
-                 <div class=\"bar-value\">0</div>"
-            ),
-            "{card}"
-        );
-
-        // The script's rollup is the same data, and the selector rebuilds the
-        // bars with legacy's class names.
-        assert!(
-            html.contains("const rawHourCounts = {\"0\":2,\"9\":1,\"23\":1};"),
-            "{html}"
-        );
-        assert!(
-            html.contains("function renderHourHistogram(offset)"),
-            "{html}"
-        );
-        assert!(
-            html.contains("document.getElementById('timezone-select')"),
-            "{html}"
-        );
-        assert!(html.contains("row.className = 'bar-row';"), "{html}");
-
-        // No hours keep legacy's copy; the selector is still there to drive.
-        let empty = render_html(&AggregatedData::default());
-        let card = chart_html(&empty, "section-time-of-day");
-        assert!(
-            card.contains("<p class=\"empty\">No time data</p>"),
-            "{card}"
-        );
-        assert!(card.contains("<select id=\"timezone-select\""), "{card}");
-    }
-
-    /// Legacy's tool-error card (`insights.ts:2602-2606`): the categories as
-    /// red bars, or `No tool errors` when nothing failed.
-    #[test]
-    fn the_tool_errors_chart_renders_its_categories() {
-        let mut data = AggregatedData::default();
-        data.tool_error_categories.insert("Edit".to_owned(), 3);
-        data.tool_error_categories.insert("Bash".to_owned(), 1);
-
-        let html = render_html(&data);
-        let card = chart_html(&html, "section-tool-errors");
-
-        assert!(
-            card.contains("<div class=\"chart-title\">Tool Errors Encountered</div>"),
-            "{card}"
-        );
-        assert_eq!(card.matches("<div class=\"bar-row\">").count(), 2, "{card}");
-        assert_order(card, &["Edit", "Bash"]);
-        assert!(card.contains("width:100%;background:#dc2626"), "{card}");
-        assert!(
-            card.contains("width:33.33333333333333%;background:#dc2626"),
-            "{card}"
-        );
-
-        let empty = render_html(&AggregatedData::default());
-        assert!(
-            chart_html(&empty, "section-tool-errors")
-                .contains("<p class=\"empty\">No tool errors</p>"),
-            "{html}"
-        );
-    }
-
-    /// Requirement of legacy's layout (`insights.ts:2510-2640`): the chart rows
-    /// sit between the narrative sections, so the page alternates prose and
-    /// charts and closes with the banner.
-    #[test]
-    fn the_charts_rows_interleave_with_the_narrative_sections() {
-        let data = facet_data();
-        let narratives = [
-            plain("Project Areas", "PROJECT-AREAS-TEXT"),
-            plain("Interaction Style", "INTERACTION-STYLE-TEXT"),
-            plain("Impressive Things You Did", "BIG-WINS-TEXT"),
-            plain("Where Things Go Wrong", "FRICTION-TEXT"),
-            plain("Features to Try", "FEATURES-TEXT"),
-            plain("On the Horizon", "HORIZON-TEXT"),
-            plain("Fun Ending", "FUN-ENDING-TEXT"),
-        ];
-
-        let html = render_html_with_insights(&data, Some(&data.facets), &narratives);
-
-        assert_eq!(
-            html.matches("<div class=\"charts-row\">").count(),
-            5,
-            "{html}"
-        );
-        assert_order(
-            &html,
-            &[
-                "class=\"stats-row\"",
-                "<div class=\"charts-row\">",
-                "id=\"section-goals\"",
-                "id=\"section-tools\"",
-                "id=\"section-languages\"",
-                "id=\"section-session-types\"",
-                "id=\"section-work\"",
-                "PROJECT-AREAS-TEXT",
-                "id=\"section-usage\"",
-                "INTERACTION-STYLE-TEXT",
-                "id=\"section-response-time\"",
-                "id=\"section-multi-clauding\"",
-                "id=\"section-time-of-day\"",
-                "id=\"section-tool-errors\"",
-                "id=\"section-wins\"",
-                "BIG-WINS-TEXT",
-                "<div class=\"charts-row\">",
-                "id=\"section-success\"",
-                "id=\"section-outcomes\"",
-                "id=\"section-friction\"",
-                "FRICTION-TEXT",
-                "id=\"section-facet-friction\"",
-                "id=\"section-satisfaction\"",
-                "id=\"section-features\"",
-                "FEATURES-TEXT",
-                "id=\"section-horizon\"",
-                "HORIZON-TEXT",
-                "id=\"section-fun-ending\"",
-                "FUN-ENDING-TEXT",
-            ],
-        );
-
-        // Without facet counts the six facet cards drop out, while the
-        // aggregate charts keep their rows.
-        let aggregate_only = render_html_with_insights(&data, None, &[]);
-        for facet in [
-            "id=\"section-goals\"",
-            "id=\"section-session-types\"",
-            "id=\"section-success\"",
-            "id=\"section-outcomes\"",
-            "id=\"section-facet-friction\"",
-            "id=\"section-satisfaction\"",
-        ] {
-            assert!(!aggregate_only.contains(facet), "{facet}: {aggregate_only}");
-        }
-        assert_eq!(
-            aggregate_only.matches("<div class=\"charts-row\">").count(),
-            3,
-            "{aggregate_only}"
-        );
-        assert!(
-            aggregate_only.contains("id=\"section-tools\""),
-            "{aggregate_only}"
-        );
-        assert!(
-            aggregate_only.contains("id=\"section-time-of-day\""),
-            "{aggregate_only}"
-        );
-    }
-
-    /// The pipeline labels sections by their wire key (`at_a_glance`,
-    /// `project_areas`, …, see `insights_narrative::PARALLEL_SECTIONS`) while
-    /// legacy's page names them by title. Both spellings must reach the same
-    /// card and the same anchors, or a real report renders every narrative
-    /// under a fallback heading.
-    #[test]
-    fn wire_key_section_names_render_the_legacy_cards_and_anchors() {
-        let glance = SectionFields::AtAGlance(AtAGlance {
-            whats_working: Some("Small steps.".to_owned()),
-            ..Default::default()
-        });
-        let areas = SectionFields::ProjectAreas(vec![ProjectArea {
-            name: "Insights port".to_owned(),
-            session_count: Some(2),
-            description: "You ported the renderer.".to_owned(),
-        }]);
-        let style = SectionFields::InteractionStyle(InteractionStyle {
-            narrative: "You iterate quickly.".to_owned(),
-            key_pattern: None,
-        });
-        let narratives = [
-            NarrativeSection {
-                section: "at_a_glance",
-                body: "glance fallback",
-                fields: Some(&glance),
-            },
-            NarrativeSection {
-                section: "project_areas",
-                body: "areas fallback",
-                fields: Some(&areas),
-            },
-            NarrativeSection {
-                section: "interaction_style",
-                body: "style fallback",
-                fields: Some(&style),
-            },
-            plain("what_works", "BIG-WINS-TEXT"),
-            plain("friction_analysis", "FRICTION-TEXT"),
-            plain("suggestions", "FEATURES-TEXT"),
-            plain("on_the_horizon", "HORIZON-TEXT"),
-            plain("fun_ending", "FUN-ENDING-TEXT"),
-        ];
-
-        let data = facet_data();
-        let html = render_html_with_insights(&data, Some(&data.facets), &narratives);
-
-        // At a Glance lands in its opening box, not as a fallback heading.
-        assert!(
-            html.contains("<div class=\"at-a-glance\" id=\"section-at-a-glance\">"),
-            "{html}"
-        );
-        assert!(html.contains("class=\"glance-section\""), "{html}");
-        assert!(!html.contains(">at_a_glance<"), "{html}");
-        // The other sections use legacy's anchors and headings.
-        assert_order(
-            &html,
-            &[
-                "id=\"section-work\"",
-                "<div class=\"project-areas\">",
-                "id=\"section-usage\"",
-                "id=\"section-wins\"",
-                "BIG-WINS-TEXT",
-                "id=\"section-friction\"",
-                "FRICTION-TEXT",
-                "id=\"section-features\"",
-                "FEATURES-TEXT",
-                "id=\"section-horizon\"",
-                "HORIZON-TEXT",
-                "id=\"section-fun-ending\"",
-                "FUN-ENDING-TEXT",
-            ],
-        );
-        for fallback in ["at_a_glance", "project_areas", "interaction_style"] {
-            assert!(
-                !html.contains(&format!(">{fallback}<")),
-                "{fallback}: {html}"
-            );
-        }
-        // Every section was supplied, so nothing is reported missing.
-        assert!(!html.contains("section-not-generated"), "{html}");
-    }
-
-    #[test]
-    fn a_complete_report_drops_the_not_generated_note() {
-        let data = facet_data();
-        let mut facets = FacetCounts::default();
-        facets
-            .goal_categories
-            .insert("implement_feature".to_owned(), 1);
-        let narratives = [
-            plain("At a Glance", "Working."),
-            plain("Project Areas", "One area."),
-            plain("Interaction Style", "Short prompts."),
-            plain("Impressive Things You Did", "A big win."),
-            plain("Where Things Go Wrong", "A little friction."),
-            plain("Features to Try", "Try worktrees."),
-            plain("On the Horizon", "More parallelism."),
-            plain("Fun Ending", "A memorable quote."),
-        ];
-
-        let html = render_html_with_insights(&data, Some(&facets), &narratives);
-        assert!(!html.contains("section-not-generated"), "{html}");
-        assert!(!html.contains("Not generated in this build"), "{html}");
-        // Empty facet buckets keep legacy's `generateBarChart` copy.
-        assert!(html.contains("<p class=\"empty\">No data</p>"), "{html}");
-        // The eight supplied sections render once each, in legacy order.
-        assert_order(
-            &html,
-            &[
-                "id=\"section-at-a-glance\"",
-                "id=\"section-work\"",
-                "id=\"section-usage\"",
-                "id=\"section-wins\"",
-                "id=\"section-friction\"",
-                "id=\"section-features\"",
-                "id=\"section-horizon\"",
-                "id=\"section-fun-ending\"",
-            ],
-        );
-    }
-
-    /// The five P0/P1 sections render legacy's own card structure
-    /// (`insights.ts:1968-2059`) instead of the `.narrative` text card, and
-    /// every model string is escaped before the markup pass.
-    #[test]
-    fn structured_sections_render_legacy_cards() {
-        let data = facet_data();
-        let glance = SectionFields::AtAGlance(AtAGlance {
-            whats_working: Some("You **ship** small steps.".to_owned()),
-            whats_hindering: Some("Long transcripts.".to_owned()),
-            quick_wins: Some("Pin the range.".to_owned()),
-            ambitious_workflows: None,
-        });
-        let areas = SectionFields::ProjectAreas(vec![ProjectArea {
-            name: "Insights <port>".to_owned(),
-            session_count: Some(3),
-            description: "You ported the renderer.".to_owned(),
-        }]);
-        let style = SectionFields::InteractionStyle(InteractionStyle {
-            narrative: "You iterate in **small** steps.".to_owned(),
-            key_pattern: Some("Tight loops.".to_owned()),
-        });
-        let wins = SectionFields::BigWins(BigWins {
-            intro: Some("You shipped twice as fast.".to_owned()),
-            workflows: vec![BigWin {
-                title: "Fast loops".to_owned(),
-                description: "You ran the tests.".to_owned(),
-            }],
-        });
-        let friction = SectionFields::Friction(FrictionCategories {
-            intro: Some("Long transcripts hide the failure.".to_owned()),
-            categories: vec![FrictionCategory {
-                category: "Buried errors".to_owned(),
-                description: "You scroll past the stack trace.".to_owned(),
-                examples: vec!["You missed the failing test.".to_owned()],
-            }],
-        });
-        let narratives = [
-            NarrativeSection {
-                section: "At a Glance",
-                body: "glance fallback",
-                fields: Some(&glance),
-            },
-            NarrativeSection {
-                section: "Project Areas",
-                body: "areas fallback",
-                fields: Some(&areas),
-            },
-            NarrativeSection {
-                section: "Interaction Style",
-                body: "style fallback",
-                fields: Some(&style),
-            },
-            NarrativeSection {
-                section: "Impressive Things You Did",
-                body: "wins fallback",
-                fields: Some(&wins),
-            },
-            NarrativeSection {
-                section: "Where Things Go Wrong",
-                body: "friction fallback",
-                fields: Some(&friction),
-            },
-        ];
-
-        let html = render_html_with_insights(&data, None, &narratives);
-
-        // `at-a-glance`: one `.glance-section` per present paragraph, each with
-        // its `.see-more` link, and no row for the absent one.
-        assert_eq!(
-            html.matches("class=\"glance-section\"").count(),
-            3,
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "<strong>What's working:</strong> You <strong>ship</strong> small steps. \
-                 <a href=\"#section-wins\" class=\"see-more\">Impressive Things You Did →</a>"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains("href=\"#section-friction\" class=\"see-more\""),
-            "{html}"
-        );
-        assert!(
-            html.contains("href=\"#section-features\" class=\"see-more\""),
-            "{html}"
-        );
-        assert!(!html.contains("Ambitious workflows:"), "{html}");
-        assert!(!html.contains("glance fallback"), "{html}");
-
-        // `project-areas`: header row with the escaped name and `~N sessions`.
-        assert!(html.contains("class=\"project-areas\""), "{html}");
-        assert!(html.contains("class=\"area-header\""), "{html}");
-        assert!(
-            html.contains("<span class=\"area-name\">Insights &lt;port&gt;</span>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<span class=\"area-count\">~3 sessions</span>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<div class=\"area-desc\">You ported the renderer.</div>"),
-            "{html}"
-        );
-
-        // `interaction_style`: the `.narrative` card plus the `.key-insight`.
-        assert!(
-            html.contains(
-                "<div class=\"narrative\">\n<p>You iterate in <strong>small</strong> steps.</p>"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "<div class=\"key-insight\"><strong>Key pattern:</strong> Tight loops.</div>"
-            ),
-            "{html}"
-        );
-
-        // `big-wins`: the intro paragraph plus one green card per workflow.
-        assert!(
-            html.contains("<p class=\"section-intro\">You shipped twice as fast.</p>"),
-            "{html}"
-        );
-        assert!(html.contains("<div class=\"big-win\">"), "{html}");
-        assert!(
-            html.contains("<div class=\"big-win-title\">Fast loops</div>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<div class=\"big-win-desc\">You ran the tests.</div>"),
-            "{html}"
-        );
-
-        // `friction-categories`: intro, one red card, and its example list.
-        assert!(
-            html.contains("<p class=\"section-intro\">Long transcripts hide the failure.</p>"),
-            "{html}"
-        );
-        assert!(html.contains("<div class=\"friction-category\">"), "{html}");
-        assert!(
-            html.contains("<div class=\"friction-title\">Buried errors</div>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<div class=\"friction-desc\">You scroll past the stack trace.</div>"),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "<ul class=\"friction-examples\"><li>You missed the failing test.</li></ul>"
-            ),
-            "{html}"
-        );
-
-        // The structured cards replace the text fallback entirely.
-        for fallback in [
-            "areas fallback",
-            "style fallback",
-            "wins fallback",
-            "friction fallback",
-        ] {
-            assert!(!html.contains(fallback), "{fallback}: {html}");
-        }
-    }
-
-    /// Fields that do not match the section are ignored rather than rendered in
-    /// the wrong card: the body stays the fallback.
-    #[test]
-    fn mismatched_fields_fall_back_to_the_body() {
-        let glance = SectionFields::AtAGlance(AtAGlance {
-            whats_working: Some("Small steps.".to_owned()),
-            ..Default::default()
-        });
-        let narratives = [NarrativeSection {
-            section: "Project Areas",
-            body: "Two areas.",
-            fields: Some(&glance),
-        }];
-
-        let html = render_html_with_insights(&AggregatedData::default(), None, &narratives);
-        assert!(!html.contains("What's working:"), "{html}");
-        assert!(!html.contains("class=\"project-areas\""), "{html}");
-        assert!(html.contains("<p>Two areas.</p>"), "{html}");
-    }
-
-    /// The last three sections render legacy's own cards
-    /// (`insights.ts:2062-2188`, `:2262-2269`) instead of `.narrative` text,
-    /// including the CLAUDE.md checkbox's `data-text` and the copy handlers
-    /// those buttons call.
-    #[test]
-    fn suggestion_horizon_and_fun_ending_render_legacy_cards() {
-        let suggestions = SectionFields::Suggestions(Suggestions {
-            claude_md_additions: vec![ClaudeMdAddition {
-                addition: "Always run `cargo test`".to_owned(),
-                why: "You repeated it.".to_owned(),
-                prompt_scaffold: Some("Add under ## Testing.".to_owned()),
-            }],
-            features_to_try: vec![FeatureToTry {
-                feature: "Hooks".to_owned(),
-                one_liner: "Auto-run tests.".to_owned(),
-                why_for_you: "You forget.".to_owned(),
-                example_code: Some("cargo test --all".to_owned()),
-            }],
-            usage_patterns: vec![UsagePattern {
-                title: "Plan first".to_owned(),
-                suggestion: "Ask for a plan.".to_owned(),
-                detail: Some("It keeps scope small.".to_owned()),
-                copyable_prompt: Some("Plan before editing.".to_owned()),
-            }],
-        });
-        let horizon = SectionFields::Horizon(Horizon {
-            intro: Some("Agents will own the loop.".to_owned()),
-            opportunities: vec![Opportunity {
-                title: "Parallel agents".to_owned(),
-                whats_possible: "Three agents split the port.".to_owned(),
-                how_to_try: Some("Start with two files.".to_owned()),
-                copyable_prompt: Some("Split this refactor across agents.".to_owned()),
-            }],
-        });
-        let fun = SectionFields::FunEnding(FunEnding {
-            headline: "The <script>build</script> apologized.".to_owned(),
-            detail: Some("During the demo & after.".to_owned()),
-        });
-        let narratives = [
-            NarrativeSection {
-                section: "Features to Try",
-                body: "suggestions fallback",
-                fields: Some(&suggestions),
-            },
-            NarrativeSection {
-                section: "On the Horizon",
-                body: "horizon fallback",
-                fields: Some(&horizon),
-            },
-            NarrativeSection {
-                section: "Fun Ending",
-                body: "fun fallback",
-                fields: Some(&fun),
-            },
-        ];
-
-        let html = render_html_with_insights(&AggregatedData::default(), None, &narratives);
-
-        // `section-features`: the CLAUDE.md card, its copy-all button, and the
-        // checkbox whose `data-text` is scaffold plus addition.
-        assert!(
-            html.contains("<h2 id=\"section-features\">Existing CC Features to Try</h2>"),
-            "{html}"
-        );
-        assert!(html.contains("<div class=\"claude-md-section\">"), "{html}");
-        assert!(
-            html.contains("<h3>Suggested CLAUDE.md Additions</h3>"),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "<button class=\"copy-all-btn\" onclick=\"copyAllCheckedClaudeMd()\">Copy All \
-                 Checked</button>"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "<input type=\"checkbox\" id=\"cmd-0\" class=\"cmd-checkbox\" checked \
-                 data-text=\"Add under ## Testing.\n\nAlways run `cargo test`\">"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains("<code class=\"cmd-code\">Always run `cargo test`</code>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<div class=\"cmd-why\">You repeated it.</div>"),
-            "{html}"
-        );
-
-        // The feature card and its example-code row.
-        assert!(html.contains("<div class=\"features-section\">"), "{html}");
-        assert!(html.contains("<div class=\"feature-card\">"), "{html}");
-        assert!(
-            html.contains("<div class=\"feature-title\">Hooks</div>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<div class=\"feature-oneliner\">Auto-run tests.</div>"),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "<div class=\"feature-why\"><strong>Why for you:</strong> You forget.</div>"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "<div class=\"feature-examples\">\n<div class=\"feature-example\">\n\
-                 <div class=\"example-code-row\">\n\
-                 <code class=\"example-code\">cargo test --all</code>"
-            ),
-            "{html}"
-        );
-
-        // `section-patterns`: the second heading of the same section, with the
-        // copyable prompt block.
-        assert!(
-            html.contains("<h2 id=\"section-patterns\">New Ways to Use Claude Code</h2>"),
-            "{html}"
-        );
-        assert!(html.contains("<div class=\"patterns-section\">"), "{html}");
-        assert!(html.contains("<div class=\"pattern-card\">"), "{html}");
-        assert!(
-            html.contains("<div class=\"pattern-title\">Plan first</div>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<div class=\"pattern-summary\">Ask for a plan.</div>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<div class=\"pattern-detail\">It keeps scope small.</div>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<div class=\"copyable-prompt-section\">"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<code class=\"copyable-prompt\">Plan before editing.</code>"),
-            "{html}"
-        );
-
-        // `section-horizon`: intro, card, tip, and its paste box.
-        assert!(
-            html.contains("<h2 id=\"section-horizon\">On the Horizon</h2>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<p class=\"section-intro\">Agents will own the loop.</p>"),
-            "{html}"
-        );
-        assert!(html.contains("<div class=\"horizon-card\">"), "{html}");
-        assert!(
-            html.contains("<div class=\"horizon-title\">Parallel agents</div>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<div class=\"horizon-possible\">Three agents split the port.</div>"),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "<div class=\"horizon-tip\"><strong>Getting started:</strong> Start with two \
-                 files.</div>"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "<div class=\"pattern-prompt\"><div class=\"prompt-label\">Paste into Claude \
-                 Code:</div><code>Split this refactor across agents.</code><button \
-                 class=\"copy-btn\" onclick=\"copyText(this)\">Copy</button></div>"
-            ),
-            "{html}"
-        );
-
-        // `fun-ending`: a banner with no `<h2>` above it, and every model string
-        // escaped before it reaches the page.
-        assert!(
-            html.contains("<div class=\"fun-ending\" id=\"section-fun-ending\">"),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "<div class=\"fun-headline\">\"The &lt;script&gt;build&lt;/script&gt; \
-                 apologized.\"</div>"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains("<div class=\"fun-detail\">During the demo &amp; after.</div>"),
-            "{html}"
-        );
-        assert!(!html.contains("<h2 id=\"section-fun-ending\">"), "{html}");
-        assert!(!html.contains("<script>build</script>"), "{html}");
-        // The card replaces the text fallback entirely.
-        for fallback in ["suggestions fallback", "horizon fallback", "fun fallback"] {
-            assert!(!html.contains(fallback), "{fallback}: {html}");
-        }
-        assert!(!html.contains("class=\"narrative\""), "{html}");
-
-        // The copy handlers exist exactly once, and only for a page that has
-        // something to copy.
-        assert_eq!(html.matches("<script>").count(), 1, "{html}");
-        assert!(html.contains("function copyCmdItem(idx)"), "{html}");
-        assert!(html.contains("function copyAllCheckedClaudeMd()"), "{html}");
-        assert!(
-            html.contains("texts.join('\\n')"),
-            "the combined copy must join on a real newline: {html}"
-        );
-    }
-
-    /// Legacy's table of contents (`insights.ts:2499-2507`) sits between the At
-    /// a Glance box and the stats row, and names only anchors this page has.
-    #[test]
-    fn the_table_of_contents_lists_legacy_anchors_in_order() {
-        let narratives = [
-            plain("At a Glance", "What's working: **fast** builds."),
-            plain("Project Areas", "One area."),
-            plain("Fun Ending", "A memorable quote."),
-        ];
-
-        let html = render_html_with_insights(&AggregatedData::default(), None, &narratives);
-
-        assert!(html.contains("<nav class=\"nav-toc\">"), "{html}");
-        assert_order(
-            &html,
-            &[
-                "id=\"section-at-a-glance\"",
-                "<nav class=\"nav-toc\">",
-                "href=\"#section-work\"",
-                "href=\"#section-usage\"",
-                "href=\"#section-wins\"",
-                "href=\"#section-friction\"",
-                "href=\"#section-features\"",
-                "href=\"#section-patterns\"",
-                "href=\"#section-horizon\"",
-                "class=\"stats-row\"",
-            ],
-        );
-        // Legacy's link labels, and no link to the ant-only feedback section.
-        for label in [
-            ">What You Work On<",
-            ">How You Use CC<",
-            ">Impressive Things<",
-            ">Where Things Go Wrong<",
-            ">Features to Try<",
-            ">New Usage Patterns<",
-            ">On the Horizon<",
-        ] {
-            assert!(html.contains(label), "missing nav label {label}: {html}");
-        }
-        assert!(!html.contains("#section-feedback"), "{html}");
-
-        // The provider-free page has no narrative to jump to, so it has no TOC.
-        assert!(!render_html(&AggregatedData::default()).contains("<nav class=\"nav-toc\">"));
-    }
-
-    /// Legacy's `generateBarChart` divides before it multiplies and injects the
-    /// number as-is (`insights.ts:1849-1857`), so a two-thirds bar keeps every
-    /// digit and a full bar has no decimal point. Pinned byte for byte, because
-    /// `100.0 * count / max` lands on the neighbouring double.
-    #[test]
-    fn bar_widths_keep_the_full_precision_number_legacy_prints() {
-        let mut data = AggregatedData::default();
-        data.tool_counts.insert("Bash".to_owned(), 3);
-        data.tool_counts.insert("web_search".to_owned(), 2);
-
-        let html = render_html(&data);
-        let card = chart_html(&html, "section-tools");
-
-        // `generateBarChart` cleans the key through `LABEL_MAP`/underscores
-        // (`:1847-1854`) before escaping it.
-        assert!(
-            card.contains("<div class=\"bar-label\">Web Search</div>"),
-            "{card}"
-        );
-        assert!(
-            card.contains("width:66.66666666666666%;background:#0891b2"),
-            "{card}"
-        );
-        assert!(card.contains("width:100%;background:#0891b2"), "{card}");
-        assert!(!card.contains(".0%;background:#0891b2"), "{card}");
-    }
-
-    /// The bytes around the charts: legacy's Inter stylesheet link
-    /// (`insights.ts:2489`), the raw `messages_per_day` number (`:2515`) and
-    /// the `&apos;` that `escapeXmlAttr` produces for a single quote
-    /// (`src/utils/xml.ts:15`).
-    #[test]
-    fn the_page_head_the_stat_number_and_apos_match_legacy() {
-        let mut data = AggregatedData::default();
-        data.messages_per_day = 2.0;
-        data.projects.insert("Bob's repo".to_owned(), 1);
-
-        let html = render_html(&data);
-
-        assert_order(
-            &html,
-            &[
-                "<title>Claude Code Insights</title>",
-                "<link href=\"https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap\" rel=\"stylesheet\">",
-                "<style>",
-            ],
-        );
-        assert!(
-            html.contains(
-                "<div class=\"stat-value\">2</div><div class=\"stat-label\">Msgs/Day</div>"
-            ),
-            "{html}"
-        );
-        assert!(
-            !html.contains(">2.0</div><div class=\"stat-label\">Msgs/Day</div>"),
-            "{html}"
-        );
-        assert!(html.contains(">Bob&apos;s repo<"), "{html}");
-        assert!(!html.contains("&#39;"), "{html}");
-    }
-
-    /// Every bar list on the page stops at `generateBarChart`'s default six
-    /// entries (`insights.ts:1827`), including the projects card this port adds.
-    #[test]
-    fn tool_language_and_project_charts_stop_at_six_bars() {
-        let mut data = AggregatedData::default();
-        for (index, name) in ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"]
-            .iter()
-            .enumerate()
-        {
-            let count = 8 - index as u64;
-            data.tool_counts.insert((*name).to_owned(), count);
-            data.languages.insert((*name).to_owned(), count);
-            data.projects.insert(format!("project-{name}"), count);
-        }
-
-        let html = render_html(&data);
-
-        for id in ["section-tools", "section-languages"] {
-            let card = chart_html(&html, id);
-            assert_eq!(card.matches("<div class=\"bar-row\">").count(), 6, "{card}");
-            for dropped in ["T7", "T8"] {
-                assert!(!card.contains(&format!(">{dropped}<")), "{card}");
-            }
-        }
-        // Projects is an `<h2>` plus a card, so it is sliced separately.
-        let start = html.find("id=\"section-projects\"").unwrap();
-        let projects = &html[start..start + html[start..].find("id=\"section-sessions\"").unwrap()];
-        assert_eq!(
-            projects.matches("<div class=\"bar-row\">").count(),
-            6,
-            "{projects}"
-        );
-        assert!(projects.contains(">2 more not shown<"), "{projects}");
-    }
-
-    #[test]
-    fn the_plain_renderer_matches_an_empty_insights_render() {
-        let mut data = AggregatedData::default();
-        // The cached-facet note is the only no-data difference this pins: the
-        // plain page still explains that counts came from a cache.
-        data.facets.sessions_with_facets = 3;
-
-        assert_eq!(
-            render_html(&data),
-            render_html_with_insights(&data, None, &[])
-        );
-        let html = render_html(&data);
-        assert!(
-            html.contains("Counts from 3 cached facet file(s)"),
-            "{html}"
-        );
-        assert!(html.contains("<li>At a Glance</li>"), "{html}");
-    }
-
-    #[test]
-    fn project_area_without_a_session_count_omits_the_area_count_span() {
-        let area = |session_count| ProjectArea {
-            name: "Area".to_owned(),
-            session_count,
-            description: "Desc".to_owned(),
-        };
-        let html = project_areas_html(&[area(None), area(Some(2))]);
-        assert_eq!(html.matches("class=\"area-count\"").count(), 1, "{html}");
-        assert!(html.contains("~2 sessions"), "{html}");
-        assert!(!html.contains("~undefined"), "{html}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

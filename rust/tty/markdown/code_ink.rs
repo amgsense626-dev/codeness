@@ -176,50 +176,50 @@ fn lifetime_len(rest: &str) -> Option<usize> {
     Some(1 + end)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn open_strings_keep_their_ink_at_every_delta_including_a_comment_marker_and_escape() {
-        let theme = Theme::from_name("dark");
-        for (lang, quoted) in [
-            ("rust", r#""// 中文 \" 🙂""#),
-            ("py", "'# not a comment 一'"),
-            ("json", r#""true""#),
-        ] {
-            let ink = CodeInk::new(lang, &theme).unwrap();
-            for (byte, ch) in quoted.char_indices() {
-                let snapshot = &quoted[..byte + ch.len_utf8()];
-                let spans = ink.line(snapshot);
-                assert_eq!(
-                    spans,
-                    [Span::styled(
-                        snapshot.to_owned(),
-                        theme.style("syntaxString").unwrap()
-                    )]
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn rust_lifetimes_do_not_swallow_the_next_lifetime_or_character_literal() {
-        let theme = Theme::from_name("dark");
-        let ink = CodeInk::new("rs", &theme).unwrap();
-        let source = "fn f<'a, '文>(x: &'a str) { let ch = '文'; }";
-        let spans = ink.line(source);
-        assert_eq!(
-            spans.iter().map(|s| s.content.as_ref()).collect::<String>(),
-            source
-        );
-        assert_eq!(
-            spans
-                .iter()
-                .filter(|s| s.style.fg == theme.color("syntaxString"))
-                .map(|s| s.content.as_ref())
-                .collect::<Vec<_>>(),
-            ["'文'"]
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

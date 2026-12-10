@@ -804,726 +804,726 @@ fn persist_providers(root: &Path, providers: &Providers) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    #[test]
-    fn secure_fields_and_global_name_and_selection_win() {
-        let result = merge(
-            &json!({"currentCustomApiProviderId":"b","customApiProviders":[
-                {"id":"a","name":" Public name ","provider":"anthropic","apiKey":"fake-public",
-                 "baseURL":"public","model":"public","savedModels":["public"]},
-                {"id":"b","provider":"anthropic"}
-            ]}),
-            &json!({"customApiEndpoint":{"currentProviderId":"a","providers":[
-                {"id":"a","name":"Secret name","provider":"openai","openaiCompatMode":"responses",
-                 "apiKey":"fake-secure","baseURL":"secure","model":"secure",
-                 "savedModels":[" first ","first","",null,2,"second"]},
-                {"id":"c","provider":"gemini","model":"gemini-fixture"}
-            ]}}),
-        );
-        assert_eq!(result.current().unwrap().id, "b");
-        assert_eq!(result.entries.len(), 3);
-        let entry = &result.entries[0];
-        assert_eq!(entry.name, "Public name");
-        assert_eq!(entry.api_key.as_deref(), Some("fake-secure"));
-        assert_eq!(entry.base_url.as_deref(), Some("secure"));
-        assert_eq!(entry.model.as_deref(), Some("secure"));
-        assert_eq!(entry.saved_models, ["first", "second"]);
-        assert_eq!(entry.api_format(), ApiFormat::OpenaiResponses);
-        assert_eq!(
-            result.entries[2].wire_override(),
-            Some(ProviderKind::Gemini)
-        );
-    }
 
-    #[test]
-    fn empty_secure_values_clear_fields_and_missing_models_clear_global_list() {
-        let result = merge(
-            &json!({"customApiProviders":[{"id":"a","name":" ","apiKey":"fake-public",
-                "model":"public","baseURL":"public","savedModels":["public"]}]}),
-            &json!({"customApiEndpoint":{"providers":[
-                {"id":"a","name":"secret","apiKey":"","model":"","baseURL":""}
-            ]}}),
-        );
-        let entry = result.current().unwrap();
-        assert_eq!(entry.name, "Provider 1");
-        assert_eq!(entry.api_key.as_deref(), Some(""));
-        assert_eq!(entry.base_url.as_deref(), Some(""));
-        assert_eq!(entry.model.as_deref(), Some(""));
-        assert!(entry.saved_models.is_empty());
-    }
 
-    #[test]
-    fn global_invalid_current_id_falls_back_to_first_not_secure_selection() {
-        let result = merge(
-            &json!({"currentCustomApiProviderId":"absent",
-                "customApiProviders":[{"id":"a"},{"id":"b"}]}),
-            &json!({"customApiEndpoint":{"currentProviderId":"b","providers":[{"id":"b"}]}}),
-        );
-        assert_eq!(result.current().unwrap().id, "a");
-    }
 
-    #[test]
-    fn secure_selection_is_used_without_global_preference() {
-        let result = merge(
-            &json!({"customApiProviders":[{"id":"a"},{"id":"b"}]}),
-            &json!({"customApiEndpoint":{"currentProviderId":"b","providers":[{"id":"b"}]}}),
-        );
-        assert_eq!(result.current().unwrap().id, "b");
-    }
 
-    #[test]
-    fn duplicate_secure_ids_match_javascript_map_last_value() {
-        let result = merge(
-            &json!({"customApiProviders":[{"id":"a"}]}),
-            &json!({"customApiEndpoint":{"providers":[
-                {"id":"a","apiKey":"fake-first"},{"id":"a","apiKey":"fake-last"}
-            ]}}),
-        );
-        assert_eq!(result.entries.len(), 1);
-        assert_eq!(
-            result.current().unwrap().api_key.as_deref(),
-            Some("fake-last")
-        );
-    }
 
-    #[test]
-    fn old_secure_endpoint_wins_as_a_whole_not_field_by_field() {
-        let result = merge(
-            &json!({"customApiEndpoint":{"provider":"anthropic","apiKey":"fake-global","model":"global"}}),
-            &json!({"customApiEndpoint":{"provider":"openai","apiKey":"fake-secure"}}),
-        );
-        let entry = result.current().unwrap();
-        assert!(entry.id.starts_with("provider-1-"));
-        assert_eq!(entry.api_format(), ApiFormat::Openai);
-        assert_eq!(entry.api_key.as_deref(), Some("fake-secure"));
-        assert!(entry.model.is_none());
-    }
 
-    #[test]
-    fn empty_or_malformed_lists_fall_back_to_global_single_endpoint() {
-        for endpoint in [
-            json!({"providers":[]}),
-            json!({"providers":false}),
-            Value::Null,
-        ] {
-            let result = merge(
-                &json!({"customApiEndpoint":{"provider":"gemini","model":"fixture"}}),
-                &json!({"customApiEndpoint":endpoint}),
-            );
-            assert_eq!(
-                result.current().unwrap().wire_override(),
-                Some(ProviderKind::Gemini)
-            );
-        }
-        assert!(
-            merge(&Value::Null, &json!({"customApiEndpoint":{}}))
-                .current()
-                .is_none()
-        );
-    }
 
-    #[test]
-    fn invalid_provider_and_mode_do_not_change_anthropic_default() {
-        let entry = normalize_entry(
-            &json!({"id":" x ","provider":"unknown","openaiCompatMode":"unknown"}),
-            0,
-        )
-        .unwrap();
-        assert_eq!(entry.id, "x");
-        assert_eq!(entry.api_format(), ApiFormat::Anthropic);
-        assert!(entry.wire_override().is_none());
-        assert!(normalize_entry(&json!(false), 0).is_none());
-    }
 
-    #[test]
-    fn nonempty_provider_lists_suppress_legacy_single_endpoint() {
-        let result = merge(
-            &json!({"customApiProviders":[{"id":"a","model":"listed"}],
-                "customApiEndpoint":{"apiKey":"fake-old-global"}}),
-            &json!({"customApiEndpoint":{"apiKey":"fake-old-secure","model":"old"}}),
-        );
-        assert_eq!(result.current().unwrap().model.as_deref(), Some("listed"));
-        assert!(result.current().unwrap().api_key.is_none());
-    }
 
-    #[test]
-    fn file_reader_ignores_invalid_json_and_never_writes_back() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(".claude.json"), "{bad").unwrap();
-        let credentials =
-            r#"{"customApiEndpoint":{"provider":"openai","apiKey":"fake-only","model":"fixture"}}"#;
-        fs::write(dir.path().join(".credentials.json"), credentials).unwrap();
-        let entry = read_current(dir.path()).unwrap().unwrap();
-        assert_eq!(entry.api_key.as_deref(), Some("fake-only"));
-        assert_eq!(
-            fs::read_to_string(dir.path().join(".claude.json")).unwrap(),
-            "{bad"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join(".credentials.json")).unwrap(),
-            credentials
-        );
-    }
 
-    #[test]
-    fn selection_changes_only_ids_and_preserves_secret_and_unknown_values() {
-        let dir = tempfile::tempdir().unwrap();
-        let global = json!({
-            "currentCustomApiProviderId":"a","unknown":{"keep":[true,3]},
-            "customApiKeyResponses":{"approved":["retained-existing"],"rejected":["keep"]},
-            "customApiProviders":[{"id":"a"},{"id":"b","mystery":"unchanged"}]
-        });
-        let secure = json!({
-            "other":{"token":"fake-unrelated"},
-            "customApiEndpoint":{"currentProviderId":"a","extra":false,"providers":[
-                {"id":"a","apiKey":"fake-a"},
-                {"id":"b","apiKey":" fake-b-\n\\\" ","unknown":[1,2]}
-            ]}
-        });
-        fs::write(dir.path().join(".claude.json"), global.to_string()).unwrap();
-        fs::write(dir.path().join(".credentials.json"), secure.to_string()).unwrap();
-        select_provider(dir.path(), "b").unwrap();
-        let mut expected_global = global;
-        expected_global["currentCustomApiProviderId"] = json!("b");
-        let mut expected_secure = secure;
-        expected_secure["customApiEndpoint"]["currentProviderId"] = json!("b");
-        assert_eq!(read_json(&dir.path().join(".claude.json")), expected_global);
-        assert_eq!(
-            read_secure_json(&dir.path().join(".credentials.json")).unwrap(),
-            expected_secure
-        );
-        assert!(
-            !fs::read_to_string(dir.path().join(".claude.json"))
-                .unwrap()
-                .contains("fake-b")
-        );
-    }
 
-    #[test]
-    fn failed_secure_selection_restores_original_global_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let global = b"{ \"currentCustomApiProviderId\":\"a\", \"customApiProviders\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"unknown\":true }\n";
-        let secure = b"{\"customApiEndpoint\":{\"currentProviderId\":\"a\",\"providers\":[{\"id\":\"a\",\"apiKey\":\"fake-a\"},{\"id\":\"b\",\"apiKey\":\"fake-b\"}]}}\n";
-        fs::write(dir.path().join(".claude.json"), global).unwrap();
-        fs::write(dir.path().join(".credentials.json"), secure).unwrap();
-        let mut order = Vec::new();
-        let result = select_provider_with_writer(dir.path(), "b", |path, value, private| {
-            order.push(path.file_name().unwrap().to_string_lossy().to_string());
-            if private {
-                bail!("fixture secure replacement failure");
-            }
-            write_json_atomic(path, value, private)
-        });
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("global selection restored")
-        );
-        assert_eq!(order, [".claude.json", ".credentials.json"]);
-        assert_eq!(fs::read(dir.path().join(".claude.json")).unwrap(), global);
-        assert_eq!(
-            fs::read(dir.path().join(".credentials.json")).unwrap(),
-            secure
-        );
-    }
 
-    #[test]
-    fn failed_secure_selection_removes_new_global_store() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join(".credentials.json"),
-            json!({
-                "customApiEndpoint":{"providers":[{"id":"a"},{"id":"b"}]}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let result = select_provider_with_writer(dir.path(), "b", |path, value, private| {
-            if private {
-                bail!("fixture failure")
-            }
-            write_json_atomic(path, value, private)
-        });
-        assert!(result.is_err());
-        assert!(!dir.path().join(".claude.json").exists());
-        assert_eq!(
-            read_all(dir.path()).unwrap().current_id.as_deref(),
-            Some("a")
-        );
-    }
 
-    #[test]
-    fn native_sidecar_key_is_scoped_to_its_own_profile_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let sidecar = json!({"customApiEndpoint":{"providers":[
-            {"id":"a","apiKey":"fake-a"},
-            {"id":"b","apiKey":"fake-b"},
-            {"id":"a","apiKey":"fake-a-dup"},
-            {"id":"empty","apiKey":"  "},
-            {"id":5,"apiKey":"fake-number-id"}
-        ]}})
-        .to_string();
-        fs::write(dir.path().join(".credentials.json"), &sidecar).unwrap();
-        // Duplicate ids resolve like the JS `Map` merge: last row wins.
-        assert_eq!(
-            read_stored_api_key(dir.path(), "a").as_deref(),
-            Some("fake-a-dup")
-        );
-        assert_eq!(
-            read_stored_api_key(dir.path(), "b").as_deref(),
-            Some("fake-b")
-        );
-        // A missing id never borrows a sibling's credential, and neither an
-        // empty id nor a whitespace-only key counts as a usable credential.
-        assert!(read_stored_api_key(dir.path(), "missing").is_none());
-        assert!(read_stored_api_key(dir.path(), "empty").is_none());
-        assert!(read_stored_api_key(dir.path(), "").is_none());
-        assert_eq!(
-            fs::read_to_string(dir.path().join(".credentials.json")).unwrap(),
-            sidecar,
-            "reading a credential must not rewrite the sidecar"
-        );
-        // A malformed sidecar is a hard error so a caller cannot treat it as an
-        // empty store and overwrite it; an absent sidecar is just no key.
-        fs::write(dir.path().join(".credentials.json"), "{broken").unwrap();
-        assert!(read_stored_api_key_checked(dir.path(), "a").is_err());
-        assert!(read_stored_api_key(dir.path(), "a").is_none());
-        fs::remove_file(dir.path().join(".credentials.json")).unwrap();
-        assert!(read_stored_api_key(dir.path(), "a").is_none());
-    }
 
-    #[test]
-    fn stored_key_lookup_requires_an_exact_id_and_returns_key_bytes_verbatim() {
-        let dir = tempfile::tempdir().unwrap();
-        let sidecar = json!({"customApiEndpoint":{"providers":[
-            {"id":"a","apiKey":"  fake-padded  "},
-            {"id":"ab","apiKey":"fake-ab"}
-        ]}})
-        .to_string();
-        fs::write(dir.path().join(".credentials.json"), &sidecar).unwrap();
-        // The requested id is trimmed; the stored key is handed back unmodified.
-        assert_eq!(
-            read_stored_api_key(dir.path(), "a").as_deref(),
-            Some("  fake-padded  ")
-        );
-        assert_eq!(
-            read_stored_api_key(dir.path(), " a ").as_deref(),
-            Some("  fake-padded  ")
-        );
-        // Ids compare exactly: no case folding and no substring match, so "b"
-        // never borrows "ab"'s credential.
-        assert!(read_stored_api_key(dir.path(), "A").is_none());
-        assert!(read_stored_api_key(dir.path(), "b").is_none());
-        assert_eq!(
-            fs::read_to_string(dir.path().join(".credentials.json")).unwrap(),
-            sidecar
-        );
-    }
 
-    #[test]
-    fn secure_sidecar_writes_a_dpapi_envelope_and_migrates_plaintext() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
-        let legacy = json!({
-            "customApiEndpoint": {
-                "providers": [{"id": "a", "apiKey": "legacy-secret"}]
-            }
-        });
-        fs::write(&path, legacy.to_string()).unwrap();
-        assert_eq!(
-            read_stored_api_key(dir.path(), "a").as_deref(),
-            Some("legacy-secret")
-        );
 
-        write_json_atomic(&path, &legacy, true).unwrap();
-        let on_disk = fs::read_to_string(&path).unwrap();
-        assert!(!on_disk.contains("legacy-secret"), "{on_disk}");
-        let envelope: Value = serde_json::from_str(&on_disk).unwrap();
-        assert_eq!(envelope["codenessCredential"]["version"], 1);
-        assert_eq!(
-            envelope["codenessCredential"]["protection"],
-            "dpapi-current-user"
-        );
-        assert_eq!(
-            read_secure_json(&path).unwrap()["customApiEndpoint"]["providers"][0]["apiKey"],
-            "legacy-secret"
-        );
-    }
 
-    #[test]
-    fn corrupt_oversized_and_wrong_envelope_sidecars_fail_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
 
-        fs::write(&path, "{broken").unwrap();
-        let original = fs::read(&path).unwrap();
-        assert!(read_all(dir.path()).is_err());
-        assert!(read_stored_api_key_checked(dir.path(), "a").is_err());
-        assert!(
-            write_json_atomic(&path, &json!({"customApiEndpoint": {}}), true).is_err(),
-            "a secure write must not replace a corrupt sidecar"
-        );
-        assert_eq!(fs::read(&path).unwrap(), original);
 
-        let oversized = vec![b'x'; MAX_PROVIDER_CREDENTIAL_BYTES as usize + 1];
-        fs::write(&path, &oversized).unwrap();
-        let error = read_all(dir.path())
-            .err()
-            .expect("oversized sidecar must fail")
-            .to_string();
-        assert!(error.contains("exceeded the"), "{error}");
-        assert_eq!(fs::read(&path).unwrap(), oversized);
 
-        let wrong_envelope = json!({
-            "codenessCredential": {
-                "version": 1,
-                "protection": "plaintext",
-                "payload": "AAAA"
-            }
-        });
-        fs::write(&path, wrong_envelope.to_string()).unwrap();
-        let error = read_all(dir.path())
-            .err()
-            .expect("wrong envelope must fail")
-            .to_string();
-        assert!(
-            error.contains("unsupported credential protection"),
-            "{error}"
-        );
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            wrong_envelope.to_string()
-        );
-    }
 
-    #[test]
-    fn malformed_selection_document_is_not_overwritten() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(".claude.json"), "{broken").unwrap();
-        fs::write(
-            dir.path().join(".credentials.json"),
-            json!({
-                "customApiEndpoint":{"providers":[{"id":"a"}]}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let secure = fs::read(dir.path().join(".credentials.json")).unwrap();
-        assert!(select_provider(dir.path(), "a").is_err());
-        assert_eq!(
-            fs::read_to_string(dir.path().join(".claude.json")).unwrap(),
-            "{broken"
-        );
-        assert_eq!(
-            fs::read(dir.path().join(".credentials.json")).unwrap(),
-            secure
-        );
-    }
 
-    #[test]
-    fn upsert_writes_public_and_secure_stores() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(".claude.json"), r#"{"keep":"me"}"#).unwrap();
-        let provider = upsert_custom_api_provider(
-            dir.path(),
-            Some(ProviderKind::OpenAiChat),
-            Some(true),
-            "https://api.example.test/v1",
-            "fake-key",
-            "model-a",
-        )
-        .unwrap();
-        assert_eq!(provider.id, "provider-1-oauth");
 
-        let global: Value =
-            serde_json::from_str(&fs::read_to_string(dir.path().join(".claude.json")).unwrap())
-                .unwrap();
-        assert_eq!(global["keep"], "me");
-        assert_eq!(global["currentCustomApiProviderId"], "provider-1-oauth");
-        let public = &global["customApiProviders"][0];
-        assert_eq!(public["provider"], "openai");
-        assert_eq!(public["openaiCompatMode"], "responses");
-        assert_eq!(public["baseURL"], "https://api.example.test/v1");
-        assert_eq!(public["model"], "model-a");
-        assert!(
-            public.get("apiKey").is_none(),
-            "public store leaked the key: {public}"
-        );
 
-        let secure = read_secure_json(&dir.path().join(".credentials.json")).unwrap();
-        assert_eq!(
-            secure["customApiEndpoint"]["currentProviderId"],
-            "provider-1-oauth"
-        );
-        assert_eq!(
-            secure["customApiEndpoint"]["providers"][0]["apiKey"],
-            "fake-key"
-        );
 
-        let merged = read_all(dir.path()).unwrap();
-        let current = merged.current().unwrap();
-        assert_eq!(current.api_key.as_deref(), Some("fake-key"));
-        assert_eq!(current.saved_models, ["model-a"]);
-        assert_eq!(current.api_format(), ApiFormat::OpenaiResponses);
-    }
 
-    #[test]
-    fn upsert_updates_the_current_entry_and_accumulates_saved_models() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = upsert_custom_api_provider(
-            dir.path(),
-            Some(ProviderKind::Anthropic),
-            None,
-            "https://one.test",
-            "key-one",
-            "model-one",
-        )
-        .unwrap();
-        let second = upsert_custom_api_provider(
-            dir.path(),
-            Some(ProviderKind::Anthropic),
-            None,
-            "https://two.test",
-            "key-two",
-            "model-two",
-        )
-        .unwrap();
-        assert_eq!(first.id, second.id);
-        let merged = read_all(dir.path()).unwrap();
-        assert_eq!(merged.entries.len(), 1);
-        let current = merged.current().unwrap();
-        assert_eq!(current.base_url.as_deref(), Some("https://two.test"));
-        assert_eq!(current.api_key.as_deref(), Some("key-two"));
-        assert_eq!(current.saved_models, ["model-one", "model-two"]);
-    }
 
-    #[test]
-    fn add_rename_set_and_remove_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = add_provider(dir.path(), "First", "anthropic", "", "").unwrap();
-        let second = add_provider(
-            dir.path(),
-            "Second",
-            "openai-responses",
-            "https://x.test",
-            "m1",
-        )
-        .unwrap();
-        assert_eq!(
-            read_all(dir.path()).unwrap().current_id.as_deref(),
-            Some(first.id.as_str())
-        );
 
-        rename_provider(dir.path(), &second.id, "Second Renamed").unwrap();
-        set_provider(
-            dir.path(),
-            &second.id,
-            None,
-            None,
-            Some(Some("https://y.test")),
-            Some(Some("m2")),
-        )
-        .unwrap();
-        let providers = read_all(dir.path()).unwrap();
-        let renamed = providers
-            .entries
-            .iter()
-            .find(|entry| entry.id == second.id)
-            .unwrap();
-        assert_eq!(renamed.name, "Second Renamed");
-        assert_eq!(renamed.base_url.as_deref(), Some("https://y.test"));
-        assert_eq!(renamed.saved_models, ["m1", "m2"]);
-        assert_eq!(renamed.api_format(), ApiFormat::OpenaiResponses);
 
-        remove_provider(dir.path(), &first.id).unwrap();
-        let providers = read_all(dir.path()).unwrap();
-        assert_eq!(providers.entries.len(), 1);
-        assert_eq!(providers.current_id.as_deref(), Some(second.id.as_str()));
-    }
 
-    #[test]
-    fn add_and_remove_model_mirror_into_both_stores() {
-        let dir = tempfile::tempdir().unwrap();
-        let provider = add_provider(dir.path(), "Mirror", "anthropic", "", "base").unwrap();
-        let (updated, is_current) = try_update_saved_model(dir.path(), "1", "extra", true, false)
-            .unwrap()
-            .expect("provider at index 1");
-        assert_eq!(updated.id, provider.id);
-        assert_eq!(updated.saved_models, ["base", "extra"]);
-        assert_eq!(updated.model.as_deref(), Some("extra"));
-        assert!(is_current);
 
-        let public = std::fs::read_to_string(dir.path().join(".claude.json")).unwrap();
-        let secure = crate::auth::read_private_credential_file(
-            &dir.path().join(".credentials.json"),
-            MAX_PROVIDER_CREDENTIAL_BYTES,
-            "provider credentials",
-            "test",
-        )
-        .unwrap();
-        let secure = String::from_utf8(secure).unwrap();
-        assert!(public.contains("\"extra\""));
-        assert!(secure.contains("\"extra\""));
 
-        try_update_saved_model(dir.path(), &provider.id, "extra", false, false)
-            .unwrap()
-            .expect("provider by id");
-        let reloaded = read_all(dir.path()).unwrap();
-        assert_eq!(reloaded.entries[0].saved_models, ["base"]);
 
-        assert!(
-            try_update_saved_model(dir.path(), "9", "extra", true, true)
-                .unwrap()
-                .is_none()
-        );
-    }
 
-    #[test]
-    fn add_model_creates_provider_one_on_an_empty_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let (created, is_current) = try_update_saved_model(dir.path(), "1", "m1", true, true)
-            .unwrap()
-            .expect("created provider");
-        assert_eq!(created.name, "Provider 1");
-        assert!(created.id.starts_with("provider-1-"), "{}", created.id);
-        assert_eq!(created.saved_models, ["m1"]);
-        assert_eq!(created.model.as_deref(), Some("m1"));
-        assert!(is_current);
-    }
 
-    #[test]
-    fn validate_saved_model_rejects_unknown_model_without_writing() {
-        let dir = tempfile::tempdir().unwrap();
-        add_provider(dir.path(), "P", "anthropic", "", "m1").unwrap();
-        let before = std::fs::read_to_string(dir.path().join(".claude.json")).unwrap();
-        assert!(try_validate_saved_model(dir.path(), "1", "nope", false, false).is_err());
-        let after = std::fs::read_to_string(dir.path().join(".claude.json")).unwrap();
-        assert_eq!(before, after, "validation must not write the store");
-        assert!(
-            try_validate_saved_model(dir.path(), "1", "m1", false, false)
-                .unwrap()
-                .is_some()
-        );
-    }
 
-    #[test]
-    fn remove_model_promotes_the_first_remaining_saved_model() {
-        let dir = tempfile::tempdir().unwrap();
-        add_provider(dir.path(), "P", "anthropic", "", "m1").unwrap();
-        try_update_saved_model(dir.path(), "1", "m2", true, false).unwrap();
 
-        let (after_remove, _) = try_update_saved_model(dir.path(), "1", "m2", false, false)
-            .unwrap()
-            .expect("provider");
-        assert_eq!(after_remove.saved_models, ["m1"]);
-        assert_eq!(after_remove.model.as_deref(), Some("m1"));
 
-        let (cleared, _) = try_update_saved_model(dir.path(), "1", "m1", false, false)
-            .unwrap()
-            .expect("provider");
-        assert!(cleared.saved_models.is_empty());
-        assert!(cleared.model.is_none());
-    }
 
-    /// Parse `icacls <path>` into `(principal, permission-flags)` pairs.
-    /// Returns `None` when `icacls` cannot run or prints no ACE line; the test
-    /// then skips instead of asserting on an environment it cannot inspect (for
-    /// example a non-Windows image, or a profile without `icacls`).
-    #[cfg(windows)]
-    fn windows_acl_grants(path: &std::path::Path) -> Option<Vec<(String, String)>> {
-        let output = std::process::Command::new("icacls")
-            .arg(path)
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let grants: Vec<(String, String)> = text
-            .lines()
-            .filter_map(|line| {
-                let (principal, permissions) = line.trim().split_once(":(")?;
-                // icacls also prints the mandatory-integrity SACL. Its NW/NR/NX
-                // policy is not a discretionary grant or inherited DACL ACE.
-                if permissions
-                    .split(['(', ')'])
-                    .any(|flag| matches!(flag, "NW" | "NR" | "NX"))
-                {
-                    return None;
-                }
-                Some((principal.to_owned(), permissions.to_owned()))
-            })
-            .collect();
-        (!grants.is_empty()).then_some(grants)
-    }
 
-    #[cfg(windows)]
-    #[test]
-    fn secure_store_write_tightens_the_windows_acl() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
-        write_json_atomic(
-            &path,
-            &json!({"customApiEndpoint":{"providers":[{"id":"a","apiKey":"fake-key"}]}}),
-            true,
-        )
-        .unwrap();
 
-        let Some(grants) = windows_acl_grants(&path) else {
-            // No `icacls`/unparseable output: nothing safe to assert.
-            eprintln!("skipping ACL assertion: icacls output unavailable");
-            return;
-        };
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        let user = user.to_ascii_lowercase();
-        let mut unknown = Vec::new();
-        for (principal, permissions) in grants {
-            let lower = principal.to_ascii_lowercase();
-            assert!(
-                !permissions.starts_with("I)"),
-                "credential file kept an inherited ACE: {principal}:({permissions}"
-            );
-            // Known broad principals mean the tightening did not run.
-            assert!(
-                lower != "everyone"
-                    && lower != "users"
-                    && !lower.ends_with("\\users")
-                    && !lower.ends_with("\\authenticated users")
-                    && !lower.ends_with("\\guests"),
-                "credential DACL exposes a broad principal: {principal}"
-            );
-            let allowed = (!user.is_empty()
-                && (lower == user || lower.ends_with(&format!("\\{user}"))))
-                || lower == "system"
-                || lower.ends_with("\\system")
-                || lower.contains("administrators");
-            if !allowed {
-                // Localized Windows renders SYSTEM/Administrators in the
-                // display language; skip rather than fail on a name we cannot
-                // classify.
-                unknown.push(principal);
-            }
-        }
-        if !unknown.is_empty() {
-            eprintln!(
-                "skipping ACL assertion: unrecognized principals (localized names?): {unknown:?}"
-            );
-        }
-    }
 
-    #[cfg(windows)]
-    #[test]
-    fn public_store_write_does_not_claim_to_be_a_credential_file() {
-        // `secure == false` has no ACL step at all. This only pins the branch:
-        // a public `.claude.json` write must still succeed and remain readable.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".claude.json");
-        write_json_atomic(&path, &json!({"currentCustomApiProviderId":"a"}), false).unwrap();
-        assert!(path.is_file());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

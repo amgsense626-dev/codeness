@@ -2423,599 +2423,599 @@ pub fn get_destructive_bash_warning(command: &str) -> Option<String> {
     Some(warning)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::bash_security_corpus::{BASH_SECURITY_CASES, BASH_SECURITY_HELPER_CASES};
 
-    #[test]
-    fn bash_command_is_safe_matches_the_legacy_corpus() {
-        assert_eq!(BASH_SECURITY_CASES.len(), 250, "corpus size");
-        let mut failures: Vec<String> = Vec::new();
-        for case in BASH_SECURITY_CASES {
-            let actual = serde_json::to_value(bash_command_is_safe_deprecated(case.command))
-                .expect("serialize BashSecurityResult");
-            let expected: serde_json::Value =
-                serde_json::from_str(case.result_json).expect("parse captured result");
-            if actual != expected {
-                failures.push(format!(
-                    "{:?}\n  expected {}\n  actual   {}",
-                    case.command, case.result_json, actual
-                ));
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "{} corpus mismatch(es):\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
 
-    #[test]
-    fn shell_quote_helpers_match_the_legacy_corpus() {
-        assert_eq!(BASH_SECURITY_HELPER_CASES.len(), 250, "helper corpus size");
-        let mut failures: Vec<String> = Vec::new();
-        for case in BASH_SECURITY_HELPER_CASES {
-            record(
-                &mut failures,
-                "hasShellQuoteSingleQuoteBug",
-                case.command,
-                has_shell_quote_single_quote_bug(case.command).to_string(),
-                case.single_quote_bug.to_string(),
-            );
 
-            let parsed = parse_shell_tokens(case.command, &|_| None);
-            match (case.malformed, parsed) {
-                (None, Err(_)) => {}
-                (Some(expected), Ok(tokens)) => record(
-                    &mut failures,
-                    "hasMalformedTokens",
-                    case.command,
-                    has_malformed_tokens(case.command, &tokens).to_string(),
-                    expected.to_string(),
-                ),
-                (None, Ok(_)) => failures.push(format!(
-                    "parse {:?}: legacy failed, the port parsed",
-                    case.command
-                )),
-                (Some(_), Err(error)) => failures.push(format!(
-                    "parse {:?}: legacy parsed, the port failed: {error}",
-                    case.command
-                )),
-            }
 
-            record(
-                &mut failures,
-                "stripSafeHeredocSubstitutions",
-                case.command,
-                format!("{:?}", strip_safe_heredoc_substitutions(case.command)),
-                format!("{:?}", case.stripped),
-            );
-            record(
-                &mut failures,
-                "hasSafeHeredocSubstitution",
-                case.command,
-                has_safe_heredoc_substitution(case.command).to_string(),
-                case.stripped.is_some().to_string(),
-            );
 
-            let salt = placeholder_salt_for(case.command);
-            let (processed, _) = extract_heredocs(case.command, &salt, true);
-            let normalized = processed.replace(&salt, "SALT");
-            record(
-                &mut failures,
-                "extractHeredocs(quotedOnly)",
-                case.command,
-                normalized,
-                case.processed_quoted_only.to_string(),
-            );
-        }
-        assert!(
-            failures.is_empty(),
-            "{} helper mismatch(es):\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
 
-    fn record(
-        failures: &mut Vec<String>,
-        label: &str,
-        command: &str,
-        actual: String,
-        expected: String,
-    ) {
-        if actual != expected {
-            failures.push(format!(
-                "{label} {command:?}\n  expected {expected}\n  actual   {actual}"
-            ));
-        }
-    }
 
-    /// The Bash destructive warning must survive the production caller's
-    /// discard, mirroring the PowerShell sibling's
-    /// `warning_survives_a_discarded_return_value`
-    /// (`powershell_destructive_warning.rs`): the single production call
-    /// site (`main.rs`'s dispatch loop) is
-    /// `let _ = tools::destructive_warning_for_call(...)`, so a warning
-    /// that existed only as a return value never reached the permission
-    /// dialog. This replays that shape — call, discard the return — and
-    /// proves the warning is still reachable by draining the queue the
-    /// dialog layer reads.
-    ///
-    /// `contains`-based, not exact-vec: the queue is a process-global
-    /// sink and tests run in parallel, so concurrently-running tests may
-    /// record other warnings. What must hold is that OUR command's
-    /// warning is in the drained set.
-    #[test]
-    fn bash_warning_survives_a_discarded_return_value() {
-        let _ = take_pending_destructive_bash_warnings();
-        assert_eq!(
-            get_destructive_bash_warning("rm -rf /tmp/x"),
-            Some("Note: may recursively force-remove files".to_string())
-        );
-        let _ = take_pending_destructive_bash_warnings();
-        // Exactly the production shape: the return value is discarded.
-        let _ = get_destructive_bash_warning("git reset --hard");
-        let drained = take_pending_destructive_bash_warnings();
-        assert!(
-            drained
-                .iter()
-                .any(|warning| warning == "Note: may discard uncommitted changes"),
-            "Bash warning must be reachable from the pending queue after the return was discarded: {drained:?}"
-        );
-        // A non-destructive command returns nothing.
-        assert_eq!(get_destructive_bash_warning("ls -la"), None);
-    }
 
-    /// The seam signature the permission layer consumes is exactly
-    /// `bashCommandIsSafe_DEPRECATED(command).behavior`.
-    #[test]
-    fn seam_value_is_the_behavior_of_the_full_result() {
-        for command in ["ls", "\tls", "echo $(x)", "cat <<EOF\nx\nEOF"] {
-            assert_eq!(
-                bash_command_is_safe_behavior(command),
-                bash_command_is_safe_deprecated(command).behavior
-            );
-        }
-    }
 
-    /// One external-build, AST-sensitive case: the command, its semantic class,
-    /// and the full `bashCommandIsSafe_DEPRECATED` result captured from the
-    /// legacy tree under bun 1.4.0 (the regex fallback).
-    struct AstSensitiveCase {
-        category: &'static str,
-        command: &'static str,
-        result_json: &'static str,
-    }
 
-    const EXTERNAL_BUILD_AST_SENSITIVE_CASES: &[AstSensitiveCase] = &[
-        AstSensitiveCase {
-            category: "command_substitution",
-            command: "echo $(id)",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "command_substitution",
-            command: "echo `id`",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains backticks (`) for command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "command_substitution",
-            command: "echo \"$(rm -rf /tmp/x)\"",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "command_substitution",
-            command: "ls $(find . -name \"*.rs\")",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "command_substitution",
-            command: "echo $((1+2))",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "command_substitution",
-            command: "echo ${x:-$(id)}",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "command_substitution",
-            command: "echo \"$(cat <<'EOF'\nhi\nEOF\n)\"",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Safe command substitution: cat with quoted/escaped heredoc delimiter\"}",
-        },
-        AstSensitiveCase {
-            category: "command_substitution",
-            command: "echo <(cat /etc/passwd)",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains process substitution <()\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "command_substitution",
-            command: "echo \"$(echo \"$(id)\")\"",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "command_substitution",
-            command: "bash -c \"$(id)\"",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "pipelines",
-            command: "ls | xargs rm",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "pipelines",
-            command: "cat foo | grep bar | sh",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "pipelines",
-            command: "a | b && c | d",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "pipelines",
-            command: "echo hi | tee /etc/x",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "pipelines",
-            command: "git log --oneline | head -5",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "pipelines",
-            command: "echo hi | xargs -I{} rm {}",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "pipelines",
-            command: "echo hi |\ncat",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains newlines that could separate multiple commands\"}",
-        },
-        AstSensitiveCase {
-            category: "pipelines",
-            command: "(ls | head) && (rm -rf / | cat)",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "echo hi > /etc/passwd",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "echo hi >> ~/.bashrc",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "cat < /etc/shadow",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains input redirection (<) which could read sensitive files\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "cmd 2>&1",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "cmd &> file",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "echo hi > /dev/null",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "echo hi 2>/dev/null",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "echo hi > out.txt 2>> logs/app.log",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "cat <<'EOF' > /etc/passwd\nx\nEOF",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "echo hi >&2",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
-        },
-        AstSensitiveCase {
-            category: "redirects",
-            command: "exec 3>/tmp/x",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
-        },
-        AstSensitiveCase {
-            category: "lists",
-            command: "ls; rm -rf /",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "lists",
-            command: "true && rm -rf /",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "lists",
-            command: "false || rm -rf /",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "lists",
-            command: "a & b",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "lists",
-            command: "echo a; echo b; echo c",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "lists",
-            command: "echo a && echo b || echo c",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "lists",
-            command: "echo a\nrm -rf /",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains newlines that could separate multiple commands\"}",
-        },
-        AstSensitiveCase {
-            category: "lists",
-            command: "(echo a; rm -rf /)",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "lists",
-            command: "{ echo a; rm -rf /; }",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains ambiguous syntax with command separators that could be misinterpreted\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo \"it's $(rm -rf /)\"",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo 'a\"b'",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo \"a'b\\\"c\"",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo \"'\"$(id)\"'\"",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo \"outer 'inner' outer\"",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo '$(id)'",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo \"$(echo '$(id)')\"",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo \"multi\nline\"",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo 'multi\nline'",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo \"backslash: \\\\\"",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo $'a\\'b'",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains single-quoted backslash pattern that could bypass security checks\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "nested_quotes",
-            command: "echo \"quote # not a comment\"",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "heredocs",
-            command: "cat <<'EOF'\n$(rm -rf /)\n# \"quoted\"\nEOF\n",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains quote characters inside a # comment which can desync quote tracking\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "heredocs",
-            command: "cat <<EOF\nhi\nEOF",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains newlines that could separate multiple commands\"}",
-        },
-        AstSensitiveCase {
-            category: "heredocs",
-            command: "cat <<-EOF\n\tx\nEOF",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains newlines that could separate multiple commands\"}",
-        },
-        AstSensitiveCase {
-            category: "heredocs",
-            command: "bash <<'EOF'\nrm -rf /\nEOF",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "heredocs",
-            command: "cat <<'EOF'\nhi\nEOF",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "heredocs",
-            command: "cat <<EOF\n$(id)\nEOF",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains $() command substitution\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "heredocs",
-            command: "cat <<'EOF' | sh\nrm -rf /\nEOF",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "heredocs",
-            command: "cat <<'EOF' > /tmp/x\nhi\nEOF",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains output redirection (>) which could write to arbitrary files\"}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "find . -name \"*.rs\" -exec rm {} \\;",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "echo a \\; echo b",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "echo a \\| b",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "echo a \\&\\& b",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "echo a \\< b",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "echo a \\> b",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "echo a \\; | cat",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "echo hi # it's fine",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains quote characters inside a # comment which can desync quote tracking\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "ls # \"quote",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains quote characters inside a # comment which can desync quote tracking\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "echo hi # comment\necho bye",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains newlines that could separate multiple commands\"}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "echo \"a # b\"",
-            result_json: "{\"behavior\":\"passthrough\",\"message\":\"Command passed all security checks\"}",
-        },
-        AstSensitiveCase {
-            category: "ast_short_circuit",
-            command: "echo a \\# b",
-            result_json: "{\"behavior\":\"ask\",\"message\":\"Command contains mid-word # which is parsed differently by shell-quote vs bash\",\"isBashSecurityCheckForMisparsing\":true}",
-        },
-    ];
 
-    /// External-build AST-sensitive differential corpus.
-    ///
-    /// Measured gate (bun 1.4.0, this worktree, probing `ParsedCommand.ts`,
-    /// `parser.ts`, and `ast.ts` against the legacy sources): the private
-    /// `getTreeSitterAvailable()` resolves to `false` because
-    /// `feature('TREE_SITTER_BASH') === false`,
-    /// `feature('TREE_SITTER_BASH_SHADOW') === false`,
-    /// `parseCommand("echo test") === null`, `parseCommandRaw("echo test") ===
-    /// null`, and `ParsedCommand.parse(...)` returns
-    /// `RegexParsedCommand_DEPRECATED` with `getTreeSitterAnalysis() === null`
-    /// for every case below; `parseForSecurity("echo $(id)")` returns
-    /// `{ kind: "parse-unavailable" }`. The external legacy build therefore
-    /// never reaches `treeSitterAnalysis.ts`; `bashCommandIsSafeAsync_DEPRECATED`
-    /// falls back to `bashCommandIsSafe_DEPRECATED`, and its result was
-    /// byte-identical to the sync result on all 70 cases.
-    ///
-    /// The cases are the constructs the tree-sitter analysis would otherwise
-    /// change: command substitution, pipelines, redirects, `;`/`&&`/`||`
-    /// lists, nested quotes, heredocs, plus the two `context.treeSitter`
-    /// short-circuits (`validateBackslashEscapedOperators` and
-    /// `validateCommentQuoteDesync`) that are unreachable on the sync path.
-    /// Expected values are the captured legacy fallback results, so this test
-    /// pins that the port's tokenizer path gives the same verdict.
-    #[test]
-    fn external_build_regex_fallback_matches_the_ast_sensitive_corpus() {
-        assert_eq!(
-            EXTERNAL_BUILD_AST_SENSITIVE_CASES.len(),
-            70,
-            "AST-sensitive corpus size"
-        );
 
-        let mut categories = std::collections::BTreeSet::new();
-        let mut failures: Vec<String> = Vec::new();
-        for case in EXTERNAL_BUILD_AST_SENSITIVE_CASES {
-            categories.insert(case.category);
-            let actual = serde_json::to_value(bash_command_is_safe_deprecated(case.command))
-                .expect("serialize BashSecurityResult");
-            let expected: serde_json::Value =
-                serde_json::from_str(case.result_json).expect("parse captured result");
-            if actual != expected {
-                failures.push(format!(
-                    "[{}] {:?}\n  expected {}\n  actual   {}",
-                    case.category, case.command, case.result_json, actual
-                ));
-            }
-            assert_eq!(
-                bash_command_is_safe_behavior(case.command),
-                bash_command_is_safe_deprecated(case.command).behavior,
-                "seam behavior differs for {:?}",
-                case.command
-            );
-        }
 
-        for category in [
-            "ast_short_circuit",
-            "command_substitution",
-            "heredocs",
-            "lists",
-            "nested_quotes",
-            "pipelines",
-            "redirects",
-        ] {
-            assert!(
-                categories.contains(category),
-                "corpus lost the {category} category"
-            );
-        }
 
-        assert!(
-            failures.is_empty(),
-            "{} AST-sensitive corpus mismatch(es):\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

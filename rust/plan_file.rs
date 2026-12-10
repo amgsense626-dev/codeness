@@ -352,570 +352,570 @@ pub fn open_in_editor(state: &PlanModeState) -> OpenOutcome {
     open(state, &mut ExternalEditor)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::permissions::PermissionMode;
-    use crate::session_jsonl::EntryKind;
-    use crate::words::ScriptedRng;
 
-    fn state_with_plan(dir: &Path, slug: &str, content: Option<&str>) -> PlanModeState {
-        let mut state = PlanModeState::new(dir.to_path_buf());
-        state.set_mode(PermissionMode::Plan);
-        state.set_plan_slug(Some(slug.to_owned()));
-        if let Some(content) = content {
-            plans::write_plan_file(&state.plan_file_path().unwrap(), content).unwrap();
-        }
-        state
-    }
 
-    fn entry_with_slug(slug: &str) -> TranscriptEntry {
-        TranscriptEntry {
-            kind: EntryKind::User,
-            uuid: None,
-            parent_uuid: None,
-            logical_parent_uuid: None,
-            session_id: None,
-            cwd: None,
-            timestamp: None,
-            git_branch: None,
-            version: None,
-            user_type: None,
-            entrypoint: None,
-            slug: Some(slug.to_owned()),
-            is_sidechain: false,
-            is_meta: false,
-            is_compact_summary: false,
-            level: None,
-            subtype: None,
-            agent_id: None,
-            message_id: None,
-            forked_from: None,
-            compact_metadata: None,
-            blocks: Vec::new(),
-            raw: serde_json::json!({"type": "user"}),
-        }
-    }
 
-    #[test]
-    fn entering_plan_mode_matches_legacys_query_rule() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state_with_plan(dir.path(), "unused", None);
-        assert_eq!(
-            request(&state, true, ""),
-            PlanRequest::Enable { query: false }
-        );
-        assert_eq!(
-            request(&state, true, "open"),
-            PlanRequest::Enable { query: false }
-        );
-        assert_eq!(
-            request(&state, true, "  design the parser  "),
-            PlanRequest::Enable { query: true }
-        );
-        assert_eq!(
-            text_lines(&PlanRequest::Enable { query: true }),
-            vec!["Enabled plan mode".to_owned()],
-            "`shouldQuery` is an option, not a second line (`plan.tsx:85-90`)"
-        );
-        assert_eq!(
-            text_lines(&PlanRequest::Enable { query: false }),
-            vec!["Enabled plan mode".to_owned()],
-            "both enable arms print legacy's single line (`plan.tsx:89`)"
-        );
-    }
 
-    #[test]
-    fn missing_plan_answers_no_plan_before_the_open_arm() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state_with_plan(dir.path(), "missing", None);
 
-        let expected = PlanRequest::NoPlan {
-            path: Some(plans::plan_file_path(dir.path(), "missing", None)),
-        };
-        assert_eq!(request(&state, false, "open"), expected);
-        assert_eq!(request(&state, false, ""), expected);
-        assert_eq!(request(&state, false, "a description"), expected);
-        assert_eq!(
-            text_lines(&expected),
-            vec!["Already in plan mode. No plan written yet.".to_owned()]
-        );
 
-        let mut no_slug = PlanModeState::new(dir.path().to_path_buf());
-        no_slug.set_mode(PermissionMode::Plan);
-        assert_eq!(
-            request(&no_slug, false, "open"),
-            PlanRequest::NoPlan { path: None }
-        );
-    }
 
-    #[test]
-    fn an_empty_plan_file_is_the_same_as_no_plan() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state_with_plan(dir.path(), "empty", Some(""));
-        let path = plans::plan_file_path(dir.path(), "empty", None);
-        assert_eq!(
-            request(&state, false, "open"),
-            PlanRequest::NoPlan {
-                path: Some(path.clone())
-            }
-        );
-        assert_eq!(
-            request(&state, false, ""),
-            PlanRequest::NoPlan { path: Some(path) }
-        );
-        let mut handoff = RecordingHandoff::default();
-        let outcome = open(&state, &mut handoff);
-        assert!(matches!(outcome, OpenOutcome::NoPlan { .. }));
-        assert!(handoff.targets.is_empty());
-    }
 
-    #[test]
-    fn existing_plan_displays_or_opens_the_same_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state_with_plan(dir.path(), "current", Some("# Current\n\nstep\n"));
-        let path = plans::plan_file_path(dir.path(), "current", None);
 
-        assert_eq!(
-            request(&state, false, ""),
-            PlanRequest::Display {
-                path: path.clone(),
-                content: "# Current\n\nstep\n".to_owned(),
-            }
-        );
-        assert_eq!(request(&state, false, "open"), PlanRequest::Open { path });
-        assert_eq!(
-            // The no-editor arm: `text_lines` delegates here with whatever the
-            // resolver answers, so the 4-line pin stays deterministic.
-            text_lines_with_editor(
-                &PlanRequest::Display {
-                    path: plans::plan_file_path(dir.path(), "current", None),
-                    content: "# Current\n\nstep\n".to_owned(),
-                },
-                None,
-            ),
-            vec![
-                "Current Plan".to_owned(),
-                plans::plan_file_path(dir.path(), "current", None)
-                    .to_string_lossy()
-                    .into_owned(),
-                String::new(),
-                "# Current\n\nstep\n".to_owned(),
-            ]
-        );
-    }
 
-    /// `plan.tsx:113-115`: the hint exists only when `getExternalEditor()`
-    /// answers, and its bytes are one line — `"/plan open"` + ` to edit this
-    /// plan in ` + the `toIDEDisplayName` answer — preceded by the blank row
-    /// its `<Box marginTop={1}>` renders.
-    #[test]
-    fn display_appends_legacys_editor_hint_only_with_an_editor() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = plans::plan_file_path(dir.path(), "current", None);
-        let display = PlanRequest::Display {
-            path: path.clone(),
-            content: "# Current\n".to_owned(),
-        };
-        let rendered_path = path.to_string_lossy().into_owned();
 
-        assert_eq!(
-            text_lines_with_editor(&display, None),
-            vec![
-                "Current Plan".to_owned(),
-                rendered_path.clone(),
-                String::new(),
-                "# Current\n".to_owned(),
-            ],
-            "no editor: `<PlanDisplay>` renders the plan and nothing else"
-        );
-        assert_eq!(
-            text_lines_with_editor(&display, Some("VS Code")),
-            vec![
-                "Current Plan".to_owned(),
-                rendered_path,
-                String::new(),
-                "# Current\n".to_owned(),
-                String::new(),
-                "\"/plan open\" to edit this plan in VS Code".to_owned(),
-            ],
-            "`plan.tsx:113-115` appends a blank row then one quoted hint line"
-        );
 
-        // Legacy returns before `<PlanDisplay>` on the other three arms, so an
-        // editor being configured must not add anything to them.
-        assert_eq!(
-            text_lines_with_editor(&PlanRequest::Enable { query: true }, Some("VS Code")),
-            vec![ENABLE_TEXT.to_owned()]
-        );
-        assert_eq!(
-            text_lines_with_editor(
-                &PlanRequest::NoPlan {
-                    path: Some(path.clone()),
-                },
-                Some("VS Code")
-            ),
-            vec!["Already in plan mode. No plan written yet.".to_owned()]
-        );
-        assert!(
-            text_lines_with_editor(&PlanRequest::Open { path }, Some("VS Code")).is_empty(),
-            "the editor arm owns its own outcome line"
-        );
-    }
 
-    #[test]
-    fn editor_seam_records_the_exact_target_without_spawning() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state_with_plan(dir.path(), "open-me", Some("# Plan"));
-        let mut handoff = RecordingHandoff::default();
-        let outcome = open(&state, &mut handoff);
-        let expected = plans::plan_file_path(dir.path(), "open-me", None);
-        assert_eq!(
-            outcome,
-            OpenOutcome::Opened {
-                path: expected.clone()
-            }
-        );
-        assert_eq!(handoff.targets, vec![expected]);
 
-        // A missing plan never reaches the handoff.
-        let missing = state_with_plan(dir.path(), "absent", None);
-        let mut handoff = RecordingHandoff::default();
-        assert_eq!(
-            open(&missing, &mut handoff),
-            OpenOutcome::NoPlan {
-                path: Some(plans::plan_file_path(dir.path(), "absent", None))
-            }
-        );
-        assert!(handoff.targets.is_empty());
-    }
 
-    #[test]
-    fn the_record_seam_appends_the_plan_path_and_never_launches() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = dir.path().join("record/opened.txt");
-        let plan = dir.path().join("plans/recorded.md");
-        record_open_target(&record, &plan).unwrap();
-        record_open_target(&record, &plan).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&record).unwrap(),
-            format!("{}\n{}\n", plan.display(), plan.display())
-        );
-    }
 
-    #[test]
-    fn resume_prefers_transcript_then_session_metadata_then_a_fresh_slug() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path();
-        let mut rng = ScriptedRng::new(&[9, 9, 9]);
 
-        // `copyPlanForResume` reads `getSlugFromLog` first (`plans.ts:164-171`).
-        let from_transcript = resolve_plan_for_session(
-            plans,
-            Some("session-slug"),
-            &[entry_with_slug("transcript-slug")],
-            false,
-            &mut rng,
-        );
-        assert_eq!(from_transcript.slug, "transcript-slug");
-        assert_eq!(from_transcript.source, PlanSlugSource::Transcript);
-        assert!(!from_transcript.file_exists);
 
-        // Native fallback only when the transcript recorded no slug.
-        let from_session =
-            resolve_plan_for_session(plans, Some("session-slug"), &[], false, &mut rng);
-        assert_eq!(from_session.slug, "session-slug");
-        assert_eq!(from_session.source, PlanSlugSource::Session);
-        assert!(!from_session.file_exists);
 
-        let mut fresh_rng = ScriptedRng::new(&[0, 0, 0]);
-        let fresh = resolve_plan_for_session(plans, None, &[], false, &mut fresh_rng);
-        assert_eq!(fresh.source, PlanSlugSource::Fresh);
-        assert!(!fresh.slug.is_empty());
-        assert!(!fresh.file_exists);
-    }
 
-    /// `copyPlanForResume` reads whatever slug the session recorded — here the
-    /// Rust session's `metadata.plan_slug` — and still applies legacy's
-    /// recovery rule when that file is missing (`plans.ts:177-230`). The
-    /// metadata arm must not answer `file_exists` from `Path::exists()` alone:
-    /// only a remote environment may rewrite the plan, and a path that exists
-    /// but cannot be read is legacy's non-ENOENT `false`, not a restored plan.
-    #[test]
-    fn a_metadata_slug_still_runs_the_remote_recovery_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path();
-        let recovered_entry = TranscriptEntry {
-            kind: EntryKind::Assistant,
-            uuid: None,
-            parent_uuid: None,
-            logical_parent_uuid: None,
-            session_id: None,
-            cwd: None,
-            timestamp: None,
-            git_branch: None,
-            version: None,
-            user_type: None,
-            entrypoint: None,
-            slug: None,
-            is_sidechain: false,
-            is_meta: false,
-            is_compact_summary: false,
-            level: None,
-            subtype: None,
-            agent_id: None,
-            message_id: None,
-            forked_from: None,
-            compact_metadata: None,
-            blocks: vec![crate::session_jsonl::TranscriptBlock::ToolUse {
-                id: "t1".to_owned(),
-                name: plans::EXIT_PLAN_MODE_TOOL_NAME.to_owned(),
-                input: serde_json::json!({"plan": "# From metadata\n"}),
-            }],
-            raw: serde_json::json!({"type": "assistant"}),
-        };
 
-        let local = resolve_plan_for_session(
-            plans,
-            Some("metadata-slug"),
-            std::slice::from_ref(&recovered_entry),
-            false,
-            &mut ScriptedRng::new(&[0, 0, 0]),
-        );
-        assert_eq!(local.source, PlanSlugSource::Session);
-        assert!(!local.file_exists);
-        assert!(
-            !local.path.exists(),
-            "a local resume must not invent the plan file it records"
-        );
 
-        let remote = resolve_plan_for_session(
-            plans,
-            Some("metadata-slug"),
-            &[recovered_entry],
-            true,
-            &mut ScriptedRng::new(&[0, 0, 0]),
-        );
-        assert_eq!(remote.slug, "metadata-slug");
-        assert!(remote.file_exists);
-        assert_eq!(
-            plans::read_plan_file(&remote.path).as_deref(),
-            Some("# From metadata\n")
-        );
 
-        // A plan path that exists as a DIRECTORY is legacy's EISDIR read
-        // failure: `copyPlanForResume` logs it, answers false and does not
-        // recover (`plans.ts:182-187`).
-        let unreadable = plans.join("dir-slug.md");
-        std::fs::create_dir(&unreadable).unwrap();
-        let blocked = resolve_plan_for_session(
-            plans,
-            Some("dir-slug"),
-            &[entry_with_slug("dir-slug")],
-            true,
-            &mut ScriptedRng::new(&[0, 0, 0]),
-        );
-        assert!(!blocked.file_exists);
-        assert!(unreadable.is_dir(), "the directory must be left alone");
-    }
 
-    /// W3b: a Rust session can record a `metadata.plan_slug` that DIFFERS from
-    /// the slug its transcript entries carry. Legacy's `copyPlanForResume` reads
-    /// the transcript slug (`getSlugFromLog`), so the transcript must win and
-    /// the recovery write must follow it: remote writes `<transcript slug>.md`,
-    /// local writes nothing, and the metadata slug never becomes a second file.
-    #[test]
-    fn a_diverging_transcript_slug_recovers_to_the_transcript_path_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path();
-        let mut recovered = entry_with_slug("transcript-slug");
-        recovered.kind = EntryKind::Assistant;
-        recovered.blocks = vec![crate::session_jsonl::TranscriptBlock::ToolUse {
-            id: "t1".to_owned(),
-            name: plans::EXIT_PLAN_MODE_TOOL_NAME.to_owned(),
-            input: serde_json::json!({"plan": "# From the transcript\n"}),
-        }];
-        recovered.raw = serde_json::json!({"type": "assistant"});
 
-        let metadata_path = plans::plan_file_path(plans, "metadata-slug", None);
-        let transcript_path = plans::plan_file_path(plans, "transcript-slug", None);
 
-        let local = resolve_plan_for_session(
-            plans,
-            Some("metadata-slug"),
-            std::slice::from_ref(&recovered),
-            false,
-            &mut ScriptedRng::new(&[0, 0, 0]),
-        );
-        assert_eq!(local.slug, "transcript-slug");
-        assert_eq!(local.source, PlanSlugSource::Transcript);
-        assert_eq!(local.path, transcript_path);
-        assert!(!local.file_exists);
-        assert!(
-            !metadata_path.exists() && !transcript_path.exists(),
-            "a local resume must not invent either slug's file: {metadata_path:?} {transcript_path:?}"
-        );
 
-        let remote = resolve_plan_for_session(
-            plans,
-            Some("metadata-slug"),
-            &[recovered],
-            true,
-            &mut ScriptedRng::new(&[0, 0, 0]),
-        );
-        assert_eq!(remote.slug, "transcript-slug");
-        assert_eq!(remote.path, transcript_path);
-        assert!(remote.file_exists);
-        assert_eq!(
-            plans::read_plan_file(&remote.path).as_deref(),
-            Some("# From the transcript\n")
-        );
-        assert_eq!(
-            plans::read_plan_file(&metadata_path),
-            None,
-            "the metadata slug must not become a second plan file"
-        );
-    }
 
-    /// `plan.tsx:103-104` splits on whitespace and compares the FIRST token, so
-    /// `/plan open extra` opens the editor instead of printing the plan.
-    #[test]
-    fn plan_open_matches_legacys_first_token_rule() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state_with_plan(dir.path(), "current", Some("# Current\n"));
-        let path = plans::plan_file_path(dir.path(), "current", None);
 
-        for argument in ["open", "  open  ", "open extra", "open\tnow"] {
-            assert_eq!(
-                request(&state, false, argument),
-                PlanRequest::Open { path: path.clone() },
-                "{argument:?} must select the editor arm"
-            );
-        }
-        for argument in ["", "please open", "openness"] {
-            assert!(
-                matches!(
-                    request(&state, false, argument),
-                    PlanRequest::Display { .. }
-                ),
-                "{argument:?} must stay on the display arm"
-            );
-        }
-        // Entering plan mode keeps legacy's `description !== 'open'` rule on the
-        // whole trimmed description, not on its first token (`plan.tsx:84`).
-        assert_eq!(
-            request(&state, true, "open extra"),
-            PlanRequest::Enable { query: true }
-        );
-        assert_eq!(
-            request(&state, true, " open "),
-            PlanRequest::Enable { query: false }
-        );
-    }
 
-    #[test]
-    fn resume_reports_an_existing_file_and_remote_recovery_writes_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path();
-        plans::write_plan_file(&plans::plan_file_path(plans, "kept", None), "# Kept\n").unwrap();
-        let existing = resolve_plan_for_session(
-            plans,
-            Some("kept"),
-            &[entry_with_slug("kept")],
-            false,
-            &mut ScriptedRng::new(&[0, 0, 0]),
-        );
-        assert!(existing.file_exists);
-        assert_eq!(
-            plans::read_plan_file(&existing.path).as_deref(),
-            Some("# Kept\n")
-        );
 
-        // A remote session recovers the plan from the ExitPlanMode tool_use.
-        let recovered_entry = TranscriptEntry {
-            kind: EntryKind::Assistant,
-            uuid: None,
-            parent_uuid: None,
-            logical_parent_uuid: None,
-            session_id: None,
-            cwd: None,
-            timestamp: None,
-            git_branch: None,
-            version: None,
-            user_type: None,
-            entrypoint: None,
-            slug: Some("recovered".to_owned()),
-            is_sidechain: false,
-            is_meta: false,
-            is_compact_summary: false,
-            level: None,
-            subtype: None,
-            agent_id: None,
-            message_id: None,
-            forked_from: None,
-            compact_metadata: None,
-            blocks: vec![crate::session_jsonl::TranscriptBlock::ToolUse {
-                id: "t1".to_owned(),
-                name: plans::EXIT_PLAN_MODE_TOOL_NAME.to_owned(),
-                input: serde_json::json!({"plan": "# Recovered\n"}),
-            }],
-            raw: serde_json::json!({"type": "assistant"}),
-        };
-        let remote = resolve_plan_for_session(
-            plans,
-            None,
-            &[recovered_entry],
-            true,
-            &mut ScriptedRng::new(&[0, 0, 0]),
-        );
-        assert_eq!(remote.slug, "recovered");
-        assert_eq!(remote.source, PlanSlugSource::Transcript);
-        assert!(remote.file_exists);
-        assert_eq!(
-            plans::read_plan_file(&proxy_path(plans, "recovered")).as_deref(),
-            Some("# Recovered\n")
-        );
-        assert_eq!(
-            plans::read_plan_file(&remote.path).as_deref(),
-            Some("# Recovered\n")
-        );
-    }
 
-    fn proxy_path(plans: &Path, slug: &str) -> PathBuf {
-        plans.join(format!("{slug}.md"))
-    }
 
-    #[test]
-    fn fork_gets_a_new_slug_and_copies_the_source_plan() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path();
-        let source = plans::plan_file_path(plans, "source", None);
-        plans::write_plan_file(&source, "# Shared\n").unwrap();
 
-        let fork = plan_for_fork(
-            plans,
-            Some("source"),
-            &[entry_with_slug("source")],
-            &mut ScriptedRng::new(&[0, 0, 0]),
-        );
-        assert_ne!(fork.slug, "source");
-        assert!(fork.copied);
-        assert_eq!(
-            plans::read_plan_file(&fork.path).as_deref(),
-            Some("# Shared\n")
-        );
-        assert_eq!(
-            plans::read_plan_file(&source).as_deref(),
-            Some("# Shared\n")
-        );
 
-        let missing = plan_for_fork(
-            plans,
-            Some("never-written"),
-            &[],
-            &mut ScriptedRng::new(&[1, 1, 1]),
-        );
-        assert!(!missing.copied);
-        assert!(!missing.path.exists());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

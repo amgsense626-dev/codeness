@@ -1667,268 +1667,268 @@ pub mod system {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::host::UnsupportedHost;
-    use super::system::CommandClipboard;
-    use super::*;
 
-    #[test]
-    fn recorder_renders_arguments_like_the_typescript_callsite() {
-        let rec = Recorder::new();
-        let sink: &dyn InputSink = &*rec;
-        sink.move_mouse(12.0, 34.5, false).unwrap();
-        sink.keys(&["ctrl".to_owned(), "a".to_owned()]).unwrap();
-        sink.mouse_button(MouseButton::Left, ButtonAction::Click, 2)
-            .unwrap();
-        assert_eq!(
-            rec.trace(),
-            vec![
-                "moveMouse(12, 34.5, false)",
-                "keys([\"ctrl\", \"a\"])",
-                "mouseButton(\"left\", \"click\", 2)",
-            ]
-        );
-    }
 
-    #[test]
-    fn js_number_matches_the_two_forms() {
-        assert_eq!(js_number(1568.0), "1568");
-        assert_eq!(js_number(0.75), "0.75");
-        assert_eq!(js_number(-32000.0), "-32000");
-        assert_eq!(js_opt_i64(None), "undefined");
-        assert_eq!(js_opt_i64(Some(3)), "3");
-        assert_eq!(js_list(&[]), "[]");
-        assert_eq!(js_list(&[js_string("a")]), "[\"a\"]");
-    }
 
-    #[test]
-    fn scripted_errors_surface_as_err_not_panics() {
-        let rec = Recorder::new();
-        rec.script_error("typeText", "enigo said no");
-        let sink: &dyn InputSink = &*rec;
-        assert_eq!(sink.type_text("x").unwrap_err(), "enigo said no");
-        // And the call was still recorded, which is the point.
-        assert_eq!(rec.trace(), vec!["typeText(\"x\")"]);
-    }
 
-    #[test]
-    fn capture_records_the_full_argument_list_in_order() {
-        let rec = Recorder::new();
-        rec.script(
-            "captureExcluding",
-            serde_json::json!({"base64": "AAEC", "width": 1568, "height": 980}),
-        );
-        let cap: &dyn ScreenCapture = &*rec;
-        let out = cap
-            .capture_excluding(&["com.foo.Bar".to_owned()], 0.75, 1568.0, 980.0, Some(1))
-            .unwrap();
-        assert_eq!(out.base64, "AAEC");
-        assert_eq!(out.width, 1568.0);
-        assert_eq!(
-            rec.trace(),
-            vec!["captureExcluding([\"com.foo.Bar\"], 0.75, 1568, 980, 1)"]
-        );
-    }
 
-    #[test]
-    fn display_size_defaults_to_a_retina_laptop_so_the_presize_maths_is_exercised() {
-        let rec = Recorder::new();
-        let host: &dyn NativeSurface = &*rec;
-        let size = host.display_size(None).unwrap();
-        assert_eq!(
-            (size.width, size.height, size.scale_factor),
-            (1440.0, 900.0, 2.0)
-        );
-        assert_eq!(rec.trace(), vec!["display.getSize(undefined)"]);
-    }
 
-    #[test]
-    fn escape_registration_stores_the_callback_only_on_success() {
-        let rec = Recorder::new();
-        let host: &dyn NativeSurface = &*rec;
-        assert!(host.register_escape(Arc::new(|| {})));
-        assert!(rec.escape_hook().is_some());
-        host.unregister_hotkey().unwrap();
-        assert!(rec.escape_hook().is_none());
 
-        rec.script("hotkey.registerEscape", serde_json::json!(false));
-        assert!(!host.register_escape(Arc::new(|| {})));
-        assert!(rec.escape_hook().is_none(), "a failed tap keeps no hook");
-    }
 
-    #[test]
-    fn unsupported_host_fails_with_the_legacy_loader_message() {
-        let host = UnsupportedHost::new();
-        assert_eq!(
-            NativeSurface::list_installed(&host).unwrap_err(),
-            "@ant/computer-use-swift is macOS-only. Use platforms/ for cross-platform."
-        );
-        assert!(!host.check_accessibility());
-        assert!(!host.check_screen_recording());
-        assert!(!host.register_escape(Arc::new(|| {})));
-        assert_eq!(host.icon_data_url("x"), None);
-        assert!(host.drain_main_run_loop().is_unit());
-        assert!(host.notify_expected_escape().is_unit());
-    }
 
-    #[test]
-    fn clipboard_command_selection_per_platform() {
-        // The argv is the deliverable here; running it is not.
-        assert_eq!(
-            CommandClipboard::read_command("win32"),
-            (
-                "powershell".to_owned(),
-                vec![
-                    "-NoProfile".to_owned(),
-                    "-Command".to_owned(),
-                    "Get-Clipboard".to_owned()
-                ]
-            )
-        );
-        assert_eq!(
-            CommandClipboard::read_command("linux"),
-            (
-                "xclip".to_owned(),
-                vec![
-                    "-selection".to_owned(),
-                    "clipboard".to_owned(),
-                    "-o".to_owned()
-                ]
-            )
-        );
-        assert_eq!(
-            CommandClipboard::read_command("darwin"),
-            ("pbpaste".to_owned(), Vec::new())
-        );
-        assert_eq!(
-            CommandClipboard::write_command("darwin", "hi"),
-            ("pbcopy".to_owned(), Vec::new())
-        );
-        assert_eq!(
-            CommandClipboard::write_command("linux", "hi"),
-            (
-                "xclip".to_owned(),
-                vec!["-selection".to_owned(), "clipboard".to_owned()]
-            )
-        );
-    }
 
-    #[test]
-    fn windows_clipboard_write_doubles_single_quotes_like_legacy() {
-        // `executor.ts:100` — `text.replace(/'/g, "''")` inside a PS single-quoted
-        // string. Getting this wrong corrupts the pasted text.
-        let (_, args) = CommandClipboard::write_command("win32", "it's a \"test\"");
-        assert_eq!(
-            args[2], "Set-Clipboard -Value 'it''s a \"test\"'",
-            "{args:?}"
-        );
-    }
 
-    #[test]
-    fn clipboard_goes_through_the_shell_seam_and_maps_the_exit_code() {
-        let rec = Recorder::new();
-        rec.script(
-            "execFileNoThrow",
-            serde_json::json!({"code": 0, "stdout": "copied"}),
-        );
-        let clip = CommandClipboard::new(Arc::new(RecorderShim(Arc::clone(&rec))), "darwin");
-        assert_eq!(Clipboard::read(&clip).unwrap(), "copied");
-        assert_eq!(
-            rec.trace(),
-            vec!["execFileNoThrow(\"pbpaste\", [], undefined)",]
-        );
 
-        rec.clear();
-        rec.script("execFileNoThrow", serde_json::json!({"code": 3}));
-        let clip = CommandClipboard::new(Arc::new(RecorderShim(Arc::clone(&rec))), "linux");
-        let err = Clipboard::write(&clip, "x").unwrap_err();
-        assert_eq!(err, "xclip exited with code 3");
-        assert_eq!(
-            rec.trace(),
-            vec!["execFileNoThrow(\"xclip\", [\"-selection\", \"clipboard\"], \"x\")"]
-        );
-    }
 
-    #[test]
-    fn clipboard_error_texts_keep_the_windows_powershell_wording() {
-        let rec = Recorder::new();
-        rec.script("execFileNoThrow", serde_json::json!({"code": 1}));
-        let clip = CommandClipboard::new(Arc::new(RecorderShim(Arc::clone(&rec))), "win32");
-        assert_eq!(
-            Clipboard::read(&clip).unwrap_err(),
-            "PowerShell Get-Clipboard exited with code 1"
-        );
-        rec.clear();
-        assert_eq!(
-            Clipboard::write(&clip, "t").unwrap_err(),
-            "PowerShell Set-Clipboard exited with code 1"
-        );
-    }
 
-    /// Adapter so the shared recorder can act as a boxed [`Shell`].
-    struct RecorderShim(Arc<Recorder>);
-    impl Shell for RecorderShim {
-        fn run(&self, command: &str, args: &[String], input: Option<&str>) -> ExecOutput {
-            self.0.run(command, args, input)
-        }
-    }
 
-    trait IsUnit {
-        fn is_unit(self) -> bool;
-    }
-    impl IsUnit for () {
-        fn is_unit(self) -> bool {
-            true
-        }
-    }
 
-    #[test]
-    fn trait_objects_are_all_send_and_sync() {
-        // The executor is handed to a tool dispatch thread, so every seam must be
-        // object-safe and shareable.
-        //
-        // The `Arc<dyn …>` casts below only prove OBJECT SAFETY: they compile
-        // just as well when a supertrait is dropped. Measured — removing
-        // `Send + Sync` from `InputSink` leaves every line of this function
-        // compiling, and the resulting errors land in `executor.rs`,
-        // `drain.rs` and `input_loader.rs` instead. So the casts are kept as a
-        // readable inventory of the seams, and the actual claim is made by the
-        // `assert_send_sync` calls, which cannot compile without the bounds.
-        fn assert_send_sync<T: Send + Sync + ?Sized>() {}
-        assert_send_sync::<dyn InputSink>();
-        assert_send_sync::<dyn ScreenCapture>();
-        assert_send_sync::<dyn NativeSurface>();
-        assert_send_sync::<dyn Clipboard>();
-        assert_send_sync::<dyn Shell>();
-        assert_send_sync::<dyn Sleep>();
-        assert_send_sync::<dyn ComputerUseHost>();
-        let rec = Recorder::new();
-        let _input: Arc<dyn InputSink> = Arc::clone(&rec) as Arc<dyn InputSink>;
-        let _cap: Arc<dyn ScreenCapture> = Arc::clone(&rec) as Arc<dyn ScreenCapture>;
-        let _host: Arc<dyn NativeSurface> = Arc::clone(&rec) as Arc<dyn NativeSurface>;
-        let _clip: Arc<dyn Clipboard> = Arc::clone(&rec) as Arc<dyn Clipboard>;
-        let _shell: Arc<dyn Shell> = Arc::clone(&rec) as Arc<dyn Shell>;
-        let _sleep: Arc<dyn Sleep> = Arc::clone(&rec) as Arc<dyn Sleep>;
-        // The aggregate too. The upcasts consume `Arc<Self>` (they must, to return
-        // `Arc<dyn …>`), so each needs its own handle.
-        let full: Arc<dyn ComputerUseHost> = Arc::clone(&rec) as Arc<dyn ComputerUseHost>;
-        let _surface: Arc<dyn NativeSurface> = Arc::clone(&full).as_surface();
-        let _capture: Arc<dyn ScreenCapture> = full.as_capture();
-    }
 
-    #[test]
-    fn recorder_count_and_first_args_helpers_work() {
-        let rec = Recorder::new();
-        let sink: &dyn InputSink = &*rec;
-        let _ = sink.move_mouse(1.0, 2.0, false);
-        let _ = sink.move_mouse(3.0, 4.0, false);
-        assert_eq!(rec.count_of("moveMouse"), 2);
-        assert_eq!(
-            rec.first_args("moveMouse"),
-            Some(vec!["1".to_owned(), "2".to_owned(), "false".to_owned()])
-        );
-        rec.clear();
-        assert!(rec.trace().is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

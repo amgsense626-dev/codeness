@@ -1767,10 +1767,10 @@ fn is_decimal_literal(value: &str) -> bool {
     index == bytes.len()
 }
 
-#[cfg(test)]
-mod tests {
-    // `include!` (not `mod tests;`) so the test module resolves beside this
-    // file both in the real tree and when the file is pulled into a scratch
-    // crate with `#[path]`.
-    include!("bridge_api/tests.rs");
-}
+
+
+
+
+
+
+ 

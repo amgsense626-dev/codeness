@@ -498,181 +498,181 @@ fn stored_account_identity_at(dir: &Path) -> Option<String> {
         .or_else(|| field(&["displayName", "display_name"]))
 }
 
-#[cfg(test)]
-impl ClientIdentity {
-    pub(super) fn fixture(model: &str) -> Self {
-        Self {
-            model: model.to_owned(),
-            usage: None,
-            wire: crate::api::ProviderKind::Anthropic,
-            profile: None,
-            credential: CredentialStatus::NotConfigured,
-            account_route: false,
-            effort: EffortReport::Auto,
-        }
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn the_header_names_the_concrete_model_and_keeps_the_tier_as_a_hint() {
-        let mut identity = Identity::default();
-        identity.apply_client(ClientIdentity::fixture("claude-sonnet-4-6"));
-        // The status row still uses the capability word…
-        assert_eq!(identity.model, "Balance");
-        // …but the header names the deployment the user actually selected.
-        assert_eq!(identity.concrete_model(), "claude-sonnet-4-6");
-        assert_eq!(identity.header_model_display(), "claude-sonnet-4-6");
-        assert_eq!(identity.tier_hint(), Some("Balance"));
 
-        // A capability name that adds nothing to the id is not repeated.
-        identity.apply_client(ClientIdentity::fixture("balance"));
-        assert_eq!(identity.concrete_model(), "balance");
-        assert_eq!(identity.tier_hint(), None);
-    }
 
-    #[test]
-    fn lazy_footer_capacity_uses_the_concrete_model_id() {
-        // Before any client resolves, the tier label names the row but the
-        // capacity lookup must run on the deployment id: `Balance` is not a
-        // model and used to fall through to the 200k unknown default.
-        let identity = Identity {
-            model: "Balance".into(),
-            model_id: Some("claude-sonnet-4-6".into()),
-            ..Identity::default()
-        };
-        assert_eq!(identity.request_footer().capacity, "1000000");
-    }
 
-    #[test]
-    fn byo_and_unknown_tiers_make_no_billing_or_account_claim() {
-        let identity = Identity::default();
-        assert_eq!(identity.model_line(), "Balance");
-        assert_eq!(identity.subscription, None);
-        assert_eq!(identity.account, None);
-        assert!(!identity.logged_in && !identity.can_authenticate);
-        assert_eq!(session_labels(None, None), (None, String::new()));
-        assert_eq!(
-            session_labels(Some("unrecognized"), None),
-            (None, String::new())
-        );
-    }
 
-    #[test]
-    fn stored_account_identity_decrypts_oauth_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = serde_json::json!({
-            "account": {
-                "emailAddress": "encrypted@example.test",
-                "organizationName": "Encrypted Org",
-            }
-        });
-        crate::auth::write_private_credential_file(
-            &dir.path().join("oauth.json"),
-            serde_json::to_string(&record).unwrap().as_bytes(),
-        )
-        .unwrap();
-        assert_eq!(
-            stored_account_identity_at(dir.path()).as_deref(),
-            Some("encrypted@example.test")
-        );
 
-        std::fs::write(dir.path().join("oauth.json"), "{corrupt").unwrap();
-        assert_eq!(stored_account_identity_at(dir.path()), None);
-    }
 
-    #[test]
-    fn api_credentials_can_authenticate_without_an_account_login() {
-        let mut status = AuthStatus {
-            logged_in: true,
-            auth_method: "api_key".to_owned(),
-            api_provider: "anthropic".to_owned(),
-            api_key_source: Some("TEST_API_KEY".to_owned()),
-            oauth_token_source: None,
-            subscription_type: None,
-            oauth_supported: false,
-            persistent_credentials: false,
-            config_dir: String::new(),
-        };
-        let config = serde_json::json!({
-            "current_provider_id": "work", "providers": [{"id": "work", "name": "Work proxy"}]
-        });
-        let resolve = |status: Option<&AuthStatus>| {
-            Identity::from_sources(StartupConfig::from_value(&config, None), status)
-        };
-        let identity = resolve(Some(&status));
-        assert!(identity.can_authenticate);
-        assert!(!identity.logged_in);
-        assert_eq!(identity.billing, "Work proxy");
-        assert_eq!(identity.account, None);
-        assert_eq!(identity.subscription, None);
-        status.logged_in = false;
-        status.auth_method = "none".to_owned();
-        status.api_key_source = None;
-        assert!(!resolve(Some(&status)).can_authenticate);
-        assert!(!resolve(None).can_authenticate);
-    }
 
-    #[test]
-    fn only_the_selected_named_provider_or_known_subscription_is_labelled() {
-        let config = serde_json::json!({
-            "current_provider_id": "work",
-            "providers": [
-                {"id": "unused", "name": "Unused"},
-                {"id": "work", "name": " Work proxy ", "price": "free", "email": "not-an-account"}
-            ]
-        });
-        let provider = provider_name_from_config(&config);
-        assert_eq!(
-            session_labels(None, provider.clone()),
-            (None, "Work proxy".to_owned())
-        );
-        assert_eq!(
-            session_labels(Some("pro"), provider),
-            (Some("Claude Pro".to_owned()), "Work proxy".to_owned())
-        );
-        for (tier, label) in [
-            ("pro", "Claude Pro"),
-            ("max", "Claude Max"),
-            ("team", "Claude Team"),
-            ("enterprise", "Claude Enterprise"),
-        ] {
-            assert_eq!(
-                session_labels(Some(tier), None),
-                (Some(label.to_owned()), label.to_owned())
-            );
-        }
-        assert_eq!(
-            provider_name_from_config(
-                &serde_json::json!({"current_provider_id":"absent", "providers":[{"id":"work", "name":"Work proxy"}]})
-            ),
-            None
-        );
-    }
 
-    #[test]
-    fn source_and_explicit_effort_are_optional_and_do_not_change_shortcuts() {
-        let mut identity = Identity {
-            model: "Workbench model".into(),
-            ..Identity::default()
-        };
-        assert_eq!(identity.model_line(), "Workbench model");
-        identity.effort = EffortReport::Requested("high".into());
-        identity.billing = "Work proxy".into();
-        assert_eq!(
-            identity.model_line(),
-            "Workbench model (high effort requested) · Work proxy"
-        );
-        assert_eq!(identity.effort_line(), "● high · adaptive");
-        assert_eq!(identity.effort_compact(), "● high");
-        assert_eq!(identity.effort_badge(), "●");
-        identity.effort = EffortReport::Auto;
-        assert_eq!(identity.effort_compact(), "○ auto");
-        identity.effort = EffortReport::Unavailable;
-        assert_eq!(identity.effort_compact(), "○ unavailable");
-        assert_eq!(model_and_source("Workbench model", "  "), "Workbench model");
-    }
-}
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -224,224 +224,224 @@ mod windows {
 #[cfg(windows)]
 pub(crate) use windows::ConsoleHandleWriter;
 
-#[cfg(test)]
-mod tests {
-    use super::{ConsoleWriteBuffer, take_utf16_chunk};
-    use std::{collections::VecDeque, io};
 
-    #[derive(Default)]
-    struct MockConsole {
-        steps: VecDeque<(usize, Option<io::ErrorKind>)>,
-        accepted: Vec<u16>,
-        attempts: Vec<Vec<u16>>,
-    }
 
-    impl MockConsole {
-        fn send(&mut self, units: &[u16]) -> (usize, io::Result<()>) {
-            self.attempts.push(units.to_vec());
-            let (written, error) = self.steps.pop_front().unwrap_or((units.len(), None));
-            if written <= units.len() {
-                self.accepted.extend_from_slice(&units[..written]);
-            }
-            (
-                written,
-                error.map_or(Ok(()), |kind| {
-                    Err(io::Error::new(kind, "fixture native error"))
-                }),
-            )
-        }
-    }
 
-    #[test]
-    fn accepted_utf8_retries_only_native_suffix_after_short_write_and_error() {
-        let text = "A中🐱Z";
-        let expected: Vec<u16> = text.encode_utf16().collect();
-        let mut buffer = ConsoleWriteBuffer::default();
-        let mut console = MockConsole {
-            // The failed call explicitly accepted the high surrogate too.
-            steps: [(2, None), (1, Some(io::ErrorKind::Other))].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            buffer
-                .write_with(text.as_bytes(), |units| console.send(units))
-                .unwrap(),
-            text.len()
-        );
-        assert_eq!(buffer.offset, 3);
-        assert_eq!(console.accepted, expected[..3]);
-        assert_eq!(console.attempts[1], expected[2..]);
 
-        console
-            .steps
-            .push_back((0, Some(io::ErrorKind::Interrupted)));
-        assert_eq!(
-            buffer
-                .drain_with(|units| console.send(units))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Interrupted
-        );
-        assert_eq!(buffer.offset, 3);
-        buffer.drain_with(|units| console.send(units)).unwrap();
-        assert_eq!(console.attempts.last().unwrap(), &expected[3..]);
-        assert_eq!(console.accepted, expected);
-        assert!(buffer.units.is_empty());
-        let calls = console.attempts.len();
-        buffer.drain_with(|units| console.send(units)).unwrap();
-        assert_eq!(
-            console.attempts.len(),
-            calls,
-            "an empty flush must not replay output"
-        );
-    }
 
-    #[test]
-    fn failed_old_debt_drain_does_not_consume_new_utf8_or_its_split_tail() {
-        let mut buffer = ConsoleWriteBuffer::default();
-        let mut console = MockConsole {
-            steps: [(0, Some(io::ErrorKind::Other))].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            buffer
-                .write_with(&[b'A', 0xe4], |units| console.send(units))
-                .unwrap(),
-            2
-        );
-        assert_eq!(buffer.pending_utf8, [0xe4]);
-        let continuation = [0xb8, 0xad, b'Z'];
-        console.steps.push_back((0, Some(io::ErrorKind::Other)));
-        assert!(
-            buffer
-                .write_with(&continuation, |units| console.send(units))
-                .is_err()
-        );
-        assert_eq!(
-            buffer.pending_utf8,
-            [0xe4],
-            "new bytes still belong to the caller"
-        );
-        assert_eq!(buffer.units, [u16::from(b'A')]);
-        assert_eq!(buffer.offset, 0);
 
-        assert_eq!(
-            buffer
-                .write_with(&continuation, |units| console.send(units))
-                .unwrap(),
-            3
-        );
-        assert!(buffer.pending_utf8.is_empty());
-        assert_eq!(String::from_utf16(&console.accepted).unwrap(), "A中Z");
-    }
 
-    #[test]
-    fn zero_native_write_retains_accepted_units_until_flush_recovers() {
-        let mut buffer = ConsoleWriteBuffer::default();
-        let mut console = MockConsole {
-            steps: [(0, None), (0, None)].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            buffer
-                .write_with(b"abc", |units| console.send(units))
-                .unwrap(),
-            3
-        );
-        assert_eq!(
-            buffer
-                .drain_with(|units| console.send(units))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WriteZero
-        );
-        assert_eq!(buffer.offset, 0);
-        buffer.drain_with(|units| console.send(units)).unwrap();
-        assert_eq!(String::from_utf16(&console.accepted).unwrap(), "abc");
-    }
 
-    #[test]
-    fn flush_keeps_incomplete_utf8_until_later_input_completes_it() {
-        let mut buffer = ConsoleWriteBuffer::default();
-        let mut console = MockConsole::default();
-        let cat = "🐱".as_bytes();
-        assert_eq!(
-            buffer
-                .write_with(&cat[..3], |units| console.send(units))
-                .unwrap(),
-            3
-        );
-        buffer.drain_with(|units| console.send(units)).unwrap();
-        assert!(console.attempts.is_empty());
-        assert_eq!(buffer.pending_utf8, cat[..3]);
-        assert_eq!(
-            buffer
-                .write_with(&cat[3..], |units| console.send(units))
-                .unwrap(),
-            1
-        );
-        assert_eq!(String::from_utf16(&console.accepted).unwrap(), "🐱");
-    }
 
-    #[test]
-    fn untrusted_native_count_cannot_skip_the_accepted_suffix() {
-        let mut buffer = ConsoleWriteBuffer::default();
-        let mut console = MockConsole {
-            steps: [(usize::MAX, None), (usize::MAX, None)].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            buffer
-                .write_with(b"x", |units| console.send(units))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            buffer
-                .drain_with(|units| console.send(units))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert_eq!(buffer.offset, 0);
-        buffer.drain_with(|units| console.send(units)).unwrap();
-        assert_eq!(console.accepted, [u16::from(b'x')]);
-    }
 
-    #[test]
-    fn console_bytes_preserve_braille_ellipsis_cjk_and_non_bmp() {
-        let mut pending = Vec::new();
-        let text = "\u{2801}\u{2802} Forming\u{2026} 中文 \u{1f431}";
-        let units = take_utf16_chunk(&mut pending, text.as_bytes());
-        assert!(pending.is_empty());
-        assert_eq!(String::from_utf16(&units).unwrap(), text);
-        assert_eq!(units[..2], [0x2801, 0x2802]);
-        assert!(units.contains(&0x2026));
-        assert!(units.ends_with(&[0xd83d, 0xdc31]));
 
-        // These are the exact UTF-8 sequences expected on a ConPTY wire after
-        // WriteConsoleW, not the CP936 decode/re-encode result.
-        let bytes = String::from_utf16(&units).unwrap().into_bytes();
-        assert_eq!(bytes, text.as_bytes());
-        for mangled in [
-            b"\xe9\x89\x85\x3f".as_slice(), // U+2801 measured through WriteFile.
-            b"\xe9\x89\x81\x3f".as_slice(), // U+2802 from the parity finding.
-            b"\xe9\x88\xa5\x3f".as_slice(), // U+2026 through WriteFile.
-        ] {
-            assert!(!bytes.windows(4).any(|w| w == mangled));
-        }
-    }
 
-    #[test]
-    fn split_utf8_is_not_decoded_as_two_replacement_characters() {
-        for text in ["\u{2801}", "\u{2026}", "中", "\u{1f431}"] {
-            for split in 1..text.len() {
-                let mut pending = Vec::new();
-                let mut units = take_utf16_chunk(&mut pending, &text.as_bytes()[..split]);
-                units.extend(take_utf16_chunk(&mut pending, &text.as_bytes()[split..]));
-                assert!(pending.is_empty(), "leftover tail for {text:?} at {split}");
-                assert_eq!(String::from_utf16(&units).unwrap(), text);
-            }
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

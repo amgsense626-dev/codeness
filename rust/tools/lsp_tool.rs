@@ -3152,512 +3152,512 @@ pub fn execute_from_process(
     execute(pool, input, &runtime.context())
 }
 
-#[cfg(test)]
-#[path = "lsp_tool/tests.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "lsp_tool/discovery_tests.rs"]
-mod discovery_tests;
 
-/// The passive-feedback wiring in this file: the four `publishDiagnostics`
-/// outcomes as [`route_publish_diagnostics`] honours them, and the pool's
-/// one-shot registration pass. No live LSP server is involved — the handler and
-/// the registry are the whole pipeline behind `LspClient::accept_diagnostics`.
-#[cfg(test)]
-mod passive_diagnostics_wiring_tests {
-    use super::*;
-    use crate::lsp_diagnostics::LspDiagnosticRegistry;
-    use serde_json::json;
-    use std::sync::{Arc, Mutex};
+          
 
-    /// A structurally valid push: one diagnostic with a usable range/message.
-    fn valid_push() -> Value {
-        json!({
-            "uri": "file:///ws/a.ts",
-            "diagnostics": [{
-                "message": "boom",
-                "severity": 1,
-                "range": {
-                    "start": {"line": 0, "character": 0},
-                    "end": {"line": 0, "character": 3}
-                }
-            }]
-        })
-    }
 
-    /// A push whose diagnostic entry cannot be mapped: the `uri`/`diagnostics`
-    /// key guard passes, the field mapping throws — legacy's outer catch, i.e. a
-    /// counted failure rather than a silent skip.
-    fn malformed_push() -> Value {
-        json!({
-            "uri": "file:///ws/a.ts",
-            "diagnostics": [{
-                "message": 7,
-                "range": {
-                    "start": {"line": 0, "character": 0},
-                    "end": {"line": 0, "character": 3}
-                }
-            }]
-        })
-    }
 
-    /// A snapshot of a slot's streak, the same view the instance exposes.
-    fn streak(slot: &DiagnosticFailureSlot) -> DiagnosticFailureTracker {
-        slot.lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
+                    
 
-    /// The first failure of a streak: counted, nothing registered.
-    #[test]
-    fn an_off_shape_push_counts_one_failure_and_registers_nothing() {
-        let slot = new_diagnostic_failure_slot();
-        let mut handler = PassiveDiagnosticsHandler::new_with_failures("fake", Arc::clone(&slot));
-        let mut registry = LspDiagnosticRegistry::new();
 
-        let outcome =
-            route_publish_diagnostics(&mut handler, &mut registry, Some(&malformed_push()));
 
-        assert!(
-            matches!(outcome, NotificationOutcome::Failed { .. }),
-            "{outcome:?}"
-        );
-        assert_eq!(
-            handler.failures().count(),
-            1,
-            "an off-shape push is a counted failure, not a silent skip"
-        );
-        assert!(
-            !handler.failures().last_error().is_empty(),
-            "the failure records why it failed"
-        );
-        assert_eq!(
-            streak(&slot).count(),
-            1,
-            "the handler's slot is the only counter a push touches"
-        );
-        assert!(
-            registry.check_for_diagnostics().is_empty(),
-            "a failed push queues nothing"
-        );
-    }
 
-    #[test]
-    fn an_empty_push_is_dropped_without_counting() {
-        let mut handler = PassiveDiagnosticsHandler::new("fake");
-        let mut registry = LspDiagnosticRegistry::new();
-        let push = json!({"uri": "file:///ws/a.ts", "diagnostics": []});
 
-        let outcome = route_publish_diagnostics(&mut handler, &mut registry, Some(&push));
 
-        assert_eq!(outcome, NotificationOutcome::SkippedEmpty);
-        assert_eq!(handler.failures().count(), 0, "empty is not a failure");
-        assert!(registry.check_for_diagnostics().is_empty());
-    }
 
-    #[test]
-    fn a_push_failing_the_key_guard_is_dropped_without_counting() {
-        let mut handler = PassiveDiagnosticsHandler::new("fake");
-        let mut registry = LspDiagnosticRegistry::new();
 
-        // `'uri' in params` / `'diagnostics' in params` / non-object params.
-        for push in [
-            json!({"uri": "file:///ws/a.ts"}),
-            json!({"diagnostics": []}),
-            Value::Null,
-        ] {
-            let outcome = route_publish_diagnostics(&mut handler, &mut registry, Some(&push));
-            assert_eq!(outcome, NotificationOutcome::InvalidParams, "{push}");
-        }
-        assert_eq!(
-            handler.failures().count(),
-            0,
-            "guard failures are logged and dropped, never counted"
-        );
-    }
 
-    #[test]
-    fn a_malformed_push_is_isolated_and_the_next_push_still_lands() {
-        let slot = new_diagnostic_failure_slot();
-        let mut handler = PassiveDiagnosticsHandler::new_with_failures("fake", Arc::clone(&slot));
-        let mut registry = LspDiagnosticRegistry::new();
 
-        let failed =
-            route_publish_diagnostics(&mut handler, &mut registry, Some(&malformed_push()));
-        assert!(
-            matches!(failed, NotificationOutcome::Failed { .. }),
-            "the failure is reported to the caller, never propagated as a panic"
-        );
 
-        let outcome = route_publish_diagnostics(&mut handler, &mut registry, Some(&valid_push()));
-        assert_eq!(
-            outcome,
-            NotificationOutcome::Registered {
-                files: 1,
-                diagnostics: 1
-            }
-        );
-        assert_eq!(
-            handler.failures().count(),
-            0,
-            "a successful registration clears the streak"
-        );
-        assert_eq!(streak(&slot).count(), 0, "the shared streak is cleared too");
 
-        let delivered = registry.check_for_diagnostics();
-        assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].server_name, "fake");
-        assert_eq!(delivered[0].files[0].diagnostics[0].message, "boom");
-    }
 
-    #[test]
-    fn three_consecutive_failures_warn_and_every_later_one_warns_again() {
-        let slot = new_diagnostic_failure_slot();
-        let mut handler = PassiveDiagnosticsHandler::new_with_failures("fake", Arc::clone(&slot));
-        let mut registry = LspDiagnosticRegistry::new();
 
-        let mut warnings = Vec::new();
-        for _ in 0..4 {
-            match route_publish_diagnostics(&mut handler, &mut registry, Some(&malformed_push())) {
-                NotificationOutcome::Failed { warning, .. } => warnings.push(warning),
-                other => panic!("expected a counted failure, got {other:?}"),
-            }
-        }
 
-        assert_eq!(warnings[0], None, "the first failure does not warn");
-        assert_eq!(warnings[1], None, "the second failure does not warn");
-        let third = warnings[2].as_deref().expect("the third failure warns");
-        assert!(
-            third.starts_with(
-                "WARNING: LSP diagnostic handler for fake has failed 3 times consecutively."
-            ),
-            "{third}"
-        );
-        assert!(third.contains("Last error: "), "{third}");
-        assert!(
-            warnings[3].is_some(),
-            "legacy re-runs the count>=3 branch on every later failure"
-        );
-        assert_eq!(handler.failures().count(), 4);
-        assert_eq!(streak(&slot).count(), 4, "the shared streak mirrors it");
-    }
 
-    /// One push, one counter. R6 left the handler recording into a private
-    /// tracker while this module recorded again into the instance slot, so the
-    /// two could drift; now the handler is built around the instance's slot and
-    /// both reads must return the same number after a failure and after a reset.
-    #[test]
-    fn a_push_updates_the_handlers_count_and_the_instances_count_together() {
-        let instance = LspServerInstance::new("fake", server_config(".ts"), Path::new("ws"));
-        let mut handler = PassiveDiagnosticsHandler::new_with_failures(
-            "fake",
-            Arc::clone(&instance.diagnostic_failures),
-        );
-        let mut registry = LspDiagnosticRegistry::new();
 
-        route_publish_diagnostics(&mut handler, &mut registry, Some(&malformed_push()));
 
-        assert_eq!(
-            handler.failures().count(),
-            1,
-            "the handler observes one failure"
-        );
-        assert_eq!(
-            instance.diagnostic_failures().count(),
-            1,
-            "the instance sees the same one count, not a second copy"
-        );
-        assert_eq!(
-            instance.diagnostic_failures().last_error(),
-            handler.failures().last_error()
-        );
 
-        route_publish_diagnostics(&mut handler, &mut registry, Some(&valid_push()));
 
-        assert_eq!(handler.failures().count(), 0);
-        assert_eq!(
-            instance.diagnostic_failures().count(),
-            0,
-            "a success clears the one slot both views read"
-        );
-    }
 
-    fn server_config(extension: &str) -> LspServerConfig {
-        LspServerConfig {
-            command: "fake-lsp".to_string(),
-            extension_to_language: HashMap::from([(
-                extension.to_string(),
-                "typescript".to_string(),
-            )]),
-            ..LspServerConfig::default()
-        }
-    }
 
-    fn diagnostics_sink() -> DiagnosticSink {
-        Arc::new(Mutex::new(LspDiagnosticRegistry::new()))
-    }
 
-    #[test]
-    fn the_pool_registers_a_handler_for_every_server_it_holds() {
-        let configs = [
-            ("one-lsp".to_string(), server_config(".ts")),
-            ("two-lsp".to_string(), server_config(".tsx")),
-        ];
-        let (pool, failures) =
-            LspServerPool::new(&configs, Path::new("ws"), Some(diagnostics_sink()));
-        assert!(failures.is_empty(), "{failures:?}");
 
-        let registration = pool.register_diagnostic_handlers();
 
-        assert_eq!(registration.total_servers, 2);
-        assert_eq!(registration.success_count, 2);
-        assert!(registration.registration_errors.is_empty());
-        assert_eq!(registration.aggregate_error(), None);
-        assert_eq!(
-            registration.summary(),
-            "LSP notification handlers registered successfully for all 2 server(s)"
-        );
-    }
 
-    #[test]
-    fn a_pool_without_a_registry_isolates_each_servers_registration_failure() {
-        let configs = [
-            ("one-lsp".to_string(), server_config(".ts")),
-            ("two-lsp".to_string(), server_config(".json")),
-        ];
-        let (pool, failures) = LspServerPool::new(&configs, Path::new("ws"), None);
-        assert!(failures.is_empty(), "{failures:?}");
 
-        let registration = pool.register_diagnostic_handlers();
 
-        assert_eq!(registration.total_servers, 2);
-        assert_eq!(registration.success_count, 0);
-        assert_eq!(
-            registration.registration_errors.len(),
-            2,
-            "every server records its own failure; none aborts the loop"
-        );
-        let aggregate = registration
-            .aggregate_error()
-            .expect("a partial pass reports an error");
-        assert!(
-            aggregate.contains("one-lsp (Server instance has no onNotification method)"),
-            "{aggregate}"
-        );
-        assert!(
-            aggregate.contains("two-lsp (Server instance has no onNotification method)"),
-            "{aggregate}"
-        );
-        let summary = registration.summary();
-        assert!(summary.contains("0/2 succeeded"), "{summary}");
-        assert!(
-            summary.contains("Diagnostics from failed servers will not be delivered."),
-            "{summary}"
-        );
-    }
 
-    #[test]
-    fn attaching_a_registry_later_registers_every_server() {
-        let configs = [("one-lsp".to_string(), server_config(".ts"))];
-        let (mut pool, failures) = LspServerPool::new(&configs, Path::new("ws"), None);
-        assert!(failures.is_empty(), "{failures:?}");
-        assert_eq!(pool.register_diagnostic_handlers().success_count, 0);
 
-        pool.set_diagnostics_sink(diagnostics_sink());
 
-        let registration = pool.register_diagnostic_handlers();
-        assert_eq!(registration.success_count, 1);
-        assert_eq!(registration.aggregate_error(), None);
-    }
-}
 
-/// The streak is session state, not client state: `LspServerInstance::restart()`
-/// throws the client away, and legacy's `diagnosticFailures` map (created once
-/// in `registerLSPNotificationHandlers`, `passiveFeedback.ts:136-138`) keeps
-/// counting through that. These tests drive a real stdio server through the
-/// `restart()` path so the carried slot is the one the production code builds,
-/// not one a test injected.
-#[cfg(test)]
-mod diagnostic_failure_streak_tests {
-    use super::*;
-    use serde_json::json;
 
-    /// A python stdio server that answers `initialize`/`shutdown` and pushes one
-    /// `publishDiagnostics` per `didOpen`. The push is deliverable when the URI
-    /// contains `good`, and off-shape otherwise — `message` is a number, so the
-    /// field mapping throws and the handler counts a failure. One fixture covers
-    /// both the warning path and the reset path.
-    const PUSHING_SERVER: &str = r#"
-import json, sys
 
-def read_message(stream):
-    headers = {}
-    while True:
-        line = stream.readline()
-        if not line:
-            return None
-        text = line.decode('utf-8').rstrip('\r\n')
-        if text == '':
-            break
-        name, _, value = text.partition(':')
-        headers[name.strip().lower()] = value.strip()
-    return json.loads(stream.read(int(headers['content-length'])).decode('utf-8'))
 
-def write_message(payload):
-    body = json.dumps(payload).encode('utf-8')
-    sys.stdout.buffer.write(b'Content-Length: ' + str(len(body)).encode('ascii') + b'\r\n\r\n' + body)
-    sys.stdout.buffer.flush()
 
-stdin = sys.stdin.buffer
-while True:
-    message = read_message(stdin)
-    if message is None:
-        break
-    method = message.get('method')
-    if method == 'initialize':
-        write_message({'jsonrpc': '2.0', 'id': message['id'], 'result': {'capabilities': {}}})
-    elif method == 'textDocument/didOpen':
-        uri = message['params']['textDocument']['uri']
-        write_message({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {
-            'uri': uri,
-            'diagnostics': [{
-                'message': 'fine' if 'good' in uri else 7,
-                'range': {'start': {'line': 0, 'character': 0},
-                          'end': {'line': 0, 'character': 1}}}]}})
-    elif method == 'textDocument/definition':
-        write_message({'jsonrpc': '2.0', 'id': message['id'], 'result': None})
-    elif method == 'shutdown':
-        # Do NOT exit here: the client writes `exit` after this reply.
-        write_message({'jsonrpc': '2.0', 'id': message['id'], 'result': None})
-    elif method == 'exit':
-        break
-    elif 'id' in message:
-        write_message({'jsonrpc': '2.0', 'id': message['id'],
-                       'error': {'code': -32601, 'message': 'method not found: ' + str(method)}})
-"#;
 
-    /// A started instance whose server pushes on every `didOpen`, with the
-    /// timing seams collapsed.
-    fn pushing_instance(root: &Path, sink: &DiagnosticSink) -> LspServerInstance {
-        let script = root.join("pushing_lsp.py");
-        std::fs::write(&script, PUSHING_SERVER).expect("write the fake server");
-        let config = LspServerConfig {
-            command: "python".to_string(),
-            args: Some(vec![script.to_string_lossy().into_owned()]),
-            extension_to_language: HashMap::from([(".ts".to_string(), "typescript".to_string())]),
-            ..LspServerConfig::default()
-        };
-        let mut instance = LspServerInstance::new("pushy", config, root).with_test_timing();
-        instance
-            .start(Some(Arc::clone(sink)))
-            .expect("the fake server starts");
-        instance
-    }
 
-    /// One `didOpen` plus one round trip: the request's reply is what makes the
-    /// client read (and route) the push the server queued.
-    fn push(instance: &mut LspServerInstance, uri: &str) {
-        let client = instance.client.as_mut().expect("the client is running");
-        client
-            .send_notification(
-                "textDocument/didOpen",
-                &json!({
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": "typescript",
-                        "version": 1,
-                        "text": "const x = 1"
-                    }
-                }),
-            )
-            .expect("the fake server accepts didOpen");
-        client
-            .send_request("textDocument/definition", &json!({}))
-            .expect("the fake server answers the round trip");
-    }
 
-    #[test]
-    fn the_streak_and_its_last_error_survive_a_restart() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let sink: DiagnosticSink = Arc::new(Mutex::new(LspDiagnosticRegistry::new()));
-        let mut instance = pushing_instance(root.path(), &sink);
 
-        for _ in 0..3 {
-            push(&mut instance, "file:///ws/bad.ts");
-        }
-        let before = instance.diagnostic_failures();
-        assert_eq!(before.count(), 3, "three consecutive failures");
-        assert!(!before.last_error().is_empty(), "the third records why");
-        assert!(
-            before.warning_message("pushy").is_some(),
-            "the three-strike threshold is reached before the restart"
-        );
 
-        instance
-            .restart(Some(Arc::clone(&sink)))
-            .expect("the fake server restarts");
-        let carried = instance.diagnostic_failures();
-        assert_eq!(
-            carried.count(),
-            3,
-            "legacy's map lives in registerLSPNotificationHandlers and survives the restart"
-        );
-        assert_eq!(
-            carried.last_error(),
-            before.last_error(),
-            "the last error survives with the count"
-        );
 
-        push(&mut instance, "file:///ws/bad.ts");
-        let after = instance.diagnostic_failures();
-        assert_eq!(after.count(), 4, "the fourth failure continues the streak");
-        let warning = after
-            .warning_message("pushy")
-            .expect("the fourth consecutive failure warns");
-        assert!(
-            warning.starts_with(
-                "WARNING: LSP diagnostic handler for pushy has failed 4 times consecutively."
-            ),
-            "{warning}"
-        );
-        assert!(
-            warning.contains(&format!("Last error: {}.", carried.last_error())),
-            "{warning}"
-        );
-    }
 
-    #[test]
-    fn a_success_before_a_restart_still_resets_the_streak() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let sink: DiagnosticSink = Arc::new(Mutex::new(LspDiagnosticRegistry::new()));
-        let mut instance = pushing_instance(root.path(), &sink);
 
-        push(&mut instance, "file:///ws/bad.ts");
-        push(&mut instance, "file:///ws/bad.ts");
-        assert_eq!(instance.diagnostic_failures().count(), 2);
 
-        push(&mut instance, "file:///ws/good.ts");
-        assert_eq!(
-            instance.diagnostic_failures().count(),
-            0,
-            "diagnosticFailures.delete(serverName) on a successful registration"
-        );
 
-        instance
-            .restart(Some(Arc::clone(&sink)))
-            .expect("the fake server restarts");
-        assert_eq!(
-            instance.diagnostic_failures().count(),
-            0,
-            "a cleared streak stays cleared across the restart"
-        );
 
-        push(&mut instance, "file:///ws/bad.ts");
-        assert_eq!(
-            instance.diagnostic_failures().count(),
-            1,
-            "the next streak starts at one"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

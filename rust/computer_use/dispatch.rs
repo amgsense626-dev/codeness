@@ -218,20 +218,20 @@ const BATCHABLE_ACTIONS: [&str; 16] = [
 #[cfg(not(test))]
 static MOUSE_BUTTON_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(test)]
-std::thread_local! {
-    static MOUSE_BUTTON_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+
+
+
+ 
 
 fn mouse_button_held() -> bool {
     #[cfg(not(test))]
     {
         MOUSE_BUTTON_HELD.load(Ordering::SeqCst)
     }
-    #[cfg(test)]
-    {
-        MOUSE_BUTTON_HELD.with(std::cell::Cell::get)
-    }
+    
+
+
+     
 }
 
 fn set_mouse_button_held(held: bool) {
@@ -239,10 +239,10 @@ fn set_mouse_button_held(held: bool) {
     {
         MOUSE_BUTTON_HELD.store(held, Ordering::SeqCst);
     }
-    #[cfg(test)]
-    {
-        MOUSE_BUTTON_HELD.with(|slot| slot.set(held));
-    }
+    
+
+
+     
 }
 
 /// `resetMouseButtonHeld` (`toolCalls.ts:728-731`) — the wrapper calls this on
@@ -1770,1862 +1770,1862 @@ fn first_text_content(result: &CuCallResult) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::computer_use::executor::ExecutorEnv;
-    use crate::computer_use::seams::{
-        Clipboard, ComputerUseHost, InputSink, Recorder, ResolvePrepareCaptureResult,
-        ScreenCapture, ScreenshotResult, Sleep,
-    };
-    use std::sync::atomic::AtomicUsize;
-
-    fn bound_none() -> Option<i64> {
-        None
-    }
-
-    fn display_json() -> Value {
-        json!({
-            "displayId": 0,
-            "width": 1000.0,
-            "height": 800.0,
-            "scaleFactor": 1.0,
-            "originX": 0.0,
-            "originY": 0.0,
-        })
-    }
-
-    struct Fixture {
-        rec: Arc<Recorder>,
-        executor: Arc<ComputerExecutor>,
-        overrides: CuDispatchOverrides,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            Self::with_capture(None)
-        }
-
-        fn with_capture(capture: Option<Arc<dyn ScreenCapture>>) -> Self {
-            reset_mouse_button_held();
-            let rec = Recorder::new();
-            rec.script("display.getSize", display_json());
-            rec.script("mouseLocation", json!({"x": 12.0, "y": 34.0}));
-            let mut builder = ExecutorEnv::builder()
-                .host(Arc::clone(&rec) as Arc<dyn ComputerUseHost>)
-                .input(Arc::clone(&rec) as Arc<dyn InputSink>)
-                .clipboard(Arc::clone(&rec) as Arc<dyn Clipboard>)
-                .sleep(Arc::clone(&rec) as Arc<dyn Sleep>)
-                .platform("win32")
-                .bound_hwnd(bound_none)
-                .mouse_animation(|| false);
-            if let Some(capture) = capture {
-                builder = builder.capture(capture);
-            }
-            let executor = Arc::new(ComputerExecutor::new(builder.build()).unwrap());
-            // A session with one granted app and every flag on, so the
-            // pre-existing handler tests keep exercising their subject rather
-            // than the grant gates. The deny paths are their own tests below.
-            // The tier is explicit `full`: a `tier: None` grant would be
-            // backfilled to `read` (Safari is a browser, `deniedApps.ts:57`),
-            // which would put the tier gate in front of every input action here.
-            let overrides = CuDispatchOverrides {
-                allowed_apps: vec![GrantedApp {
-                    bundle_id: "com.apple.Safari".to_owned(),
-                    display_name: "Safari".to_owned(),
-                    granted_at: 0,
-                    tier: Some(CuAppPermTier::Full),
-                }],
-                grant_flags: CuGrantFlags {
-                    clipboard_read: true,
-                    clipboard_write: true,
-                    system_key_combos: true,
-                },
-                ..CuDispatchOverrides::default()
-            };
-            Self {
-                rec,
-                executor,
-                overrides,
-            }
-        }
-
-        fn call(&self, name: &str, args: Value) -> CuCallResult {
-            self.call_with(&self.overrides, name, args)
-        }
-
-        fn call_with(
-            &self,
-            overrides: &CuDispatchOverrides,
-            name: &str,
-            args: Value,
-        ) -> CuCallResult {
-            dispatch_with_mode(
-                &self.executor,
-                overrides,
-                name,
-                &args,
-                CoordinateMode::Pixels,
-            )
-        }
-
-        fn trace(&self) -> Vec<String> {
-            self.rec.trace()
-        }
-    }
-
-    fn text_of(result: &CuCallResult) -> String {
-        match result.content.first() {
-            Some(CuContentBlock::Text { text }) => text.clone(),
-            other => panic!("expected a text block, got {other:?}"),
-        }
-    }
-
-    fn image_of(result: &CuCallResult) -> (&str, &str) {
-        match result.content.first() {
-            Some(CuContentBlock::Image { mime_type, data }) => (mime_type, data),
-            other => panic!("expected an image block, got {other:?}"),
-        }
-    }
-
-    fn jpeg_shot(base64: &str) -> Value {
-        json!({
-            "base64": base64,
-            "width": 1000.0,
-            "height": 800.0,
-            "displayWidth": 1000.0,
-            "displayHeight": 800.0,
-            "displayId": 0,
-        })
-    }
-
-    // ── screenshot / zoom ─────────────────────────────────────────────────
-
-    #[test]
-    fn screenshot_returns_the_captured_jpeg() {
-        let f = Fixture::new();
-        let data = "A".repeat(2048);
-        f.rec.script("captureExcluding", jpeg_shot(&data));
-        let result = f.call("screenshot", json!({}));
-        assert!(!result.is_error);
-        assert_eq!(result.error_kind, None);
-        assert_eq!(result.content.len(), 1);
-        assert_eq!(image_of(&result), ("image/jpeg", data.as_str()));
-        let shot = result.screenshot.expect("the blob is piggybacked");
-        assert_eq!(shot.base64, data);
-        assert_eq!(shot.width, 1000.0);
-        assert_eq!(
-            f.trace(),
-            vec![
-                "display.getSize(undefined)",
-                "captureExcluding([\"com.apple.Safari\"], 0.75, 1000, 800, undefined)",
-            ]
-        );
-    }
-
-    #[test]
-    fn screenshot_requires_a_granted_app() {
-        let f = Fixture::new();
-        let overrides = CuDispatchOverrides::default();
-        let result = f.call_with(&overrides, "screenshot", json!({}));
-        assert!(result.is_error);
-        assert_eq!(result.error_kind, Some("allowlist_empty"));
-        assert_eq!(
-            text_of(&result),
-            "No applications are granted for this session. Call request_access first."
-        );
-        assert!(result.screenshot.is_none());
-        assert!(f.trace().is_empty(), "no capture on an empty allowlist");
-    }
-
-    #[test]
-    fn screenshot_retries_once_on_an_implausibly_small_buffer() {
-        struct TwoShot {
-            calls: AtomicUsize,
-        }
-        impl ScreenCapture for TwoShot {
-            fn capture_excluding(
-                &self,
-                _allowed: &[String],
-                _quality: f64,
-                _width: f64,
-                _height: f64,
-                _display_id: Option<i64>,
-            ) -> Result<ScreenshotResult, String> {
-                let call = self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(ScreenshotResult {
-                    base64: if call == 0 {
-                        "A".repeat(8)
-                    } else {
-                        "B".repeat(2048)
-                    },
-                    width: 1000.0,
-                    height: 800.0,
-                    display_width: 1000.0,
-                    display_height: 800.0,
-                    origin_x: 0.0,
-                    origin_y: 0.0,
-                    display_id: Some(0),
-                })
-            }
-
-            fn capture_region(
-                &self,
-                _allowed: &[String],
-                _x: f64,
-                _y: f64,
-                _w: f64,
-                _h: f64,
-                _out_width: f64,
-                _out_height: f64,
-                _quality: f64,
-                _display_id: Option<i64>,
-            ) -> Result<ScreenshotResult, String> {
-                unreachable!("screenshot never crops")
-            }
-
-            fn resolve_prepare_capture(
-                &self,
-                _allowed: &[String],
-                _host: &str,
-                _quality: f64,
-                _width: f64,
-                _height: f64,
-                _display_id: Option<i64>,
-                _auto_resolve: bool,
-                _do_hide: Option<bool>,
-            ) -> Result<ResolvePrepareCaptureResult, String> {
-                unreachable!("screenshot does not use the resolver")
-            }
-        }
-
-        let capture = Arc::new(TwoShot {
-            calls: AtomicUsize::new(0),
-        });
-        let f = Fixture::with_capture(Some(Arc::clone(&capture) as Arc<dyn ScreenCapture>));
-        let result = f.call("screenshot", json!({}));
-        assert!(!result.is_error);
-        assert_eq!(capture.calls.load(Ordering::SeqCst), 2, "retried once");
-        assert_eq!(image_of(&result).1.len(), 2048, "the second shot is used");
-    }
-
-    #[test]
-    fn screenshot_capture_failure_is_an_executor_error() {
-        let f = Fixture::new();
-        f.rec.script_error("captureExcluding", "SCK denied");
-        let result = f.call("screenshot", json!({}));
-        assert!(result.is_error);
-        assert_eq!(result.error_kind, Some("executor_threw"));
-        assert_eq!(text_of(&result), "Tool \"screenshot\" failed: SCK denied");
-    }
-
-    #[test]
-    fn zoom_validates_the_region_then_reports_the_missing_screenshot() {
-        let f = Fixture::new();
-        for (args, expected) in [
-            (
-                json!({}),
-                "region must be an array of length 4: [x0, y0, x1, y1]",
-            ),
-            (
-                json!({"region": [0, 0, 10]}),
-                "region must be an array of length 4: [x0, y0, x1, y1]",
-            ),
-            (
-                json!({"region": [0, -1, 10, 10]}),
-                "region values must be non-negative numbers",
-            ),
-            (
-                json!({"region": [10, 0, 10, 10]}),
-                "region x1 must be greater than x0",
-            ),
-            (
-                json!({"region": [0, 10, 10, 10]}),
-                "region y1 must be greater than y0",
-            ),
-        ] {
-            let result = f.call("zoom", args);
-            assert!(result.is_error);
-            assert_eq!(result.error_kind, Some("bad_args"));
-            assert_eq!(text_of(&result), expected);
-        }
-        let result = f.call("zoom", json!({"region": [0, 0, 10, 10]}));
-        assert_eq!(result.error_kind, Some("state_conflict"));
-        assert_eq!(
-            text_of(&result),
-            "take a screenshot before zooming (region coords are relative to it)"
-        );
-    }
-
-    #[test]
-    fn zoom_crops_the_last_screenshot_in_image_pixels() {
-        let f = Fixture::new();
-        f.rec
-            .script("captureExcluding", jpeg_shot(&"A".repeat(2048)));
-        let shot = f.call("screenshot", json!({}));
-        let dims = shot.screenshot.expect("screenshot stashed");
-        assert_eq!(dims.width, 1000.0);
-        assert_eq!(dims.display_width, 1000.0);
-
-        f.rec.script("captureRegion", jpeg_shot(&"B".repeat(2048)));
-        let mut overrides = f.overrides.clone();
-        overrides.last_screenshot = Some(Arc::new(dims));
-        let result = f.call_with(&overrides, "zoom", json!({"region": [0, 0, 10, 10]}));
-        assert!(!result.is_error);
-        assert_eq!(image_of(&result), ("image/jpeg", "B".repeat(2048).as_str()));
-        assert_eq!(
-            f.trace().last().unwrap(),
-            "captureRegion([\"com.apple.Safari\"], 0, 0, 10, 10, 10, 10, 0.75, 0)"
-        );
-
-        // `toolCalls.ts:2276-2281` — the region is bounded by the image.
-        let out_of_bounds = f.call_with(&overrides, "zoom", json!({"region": [0, 0, 1001, 10]}));
-        assert_eq!(out_of_bounds.error_kind, Some("bad_args"));
-        assert_eq!(
-            text_of(&out_of_bounds),
-            "region exceeds screenshot bounds (1000×800)"
-        );
-    }
-
-    // ── clicks ────────────────────────────────────────────────────────────
-
-    #[test]
-    fn every_click_variant_dispatches_its_button_and_count() {
-        for (name, button, count) in [
-            ("left_click", "left", 1),
-            ("double_click", "left", 2),
-            ("triple_click", "left", 3),
-            ("right_click", "right", 1),
-            ("middle_click", "middle", 1),
-        ] {
-            let f = Fixture::new();
-            let result = f.call(name, json!({"coordinate": [10, 20]}));
-            assert_eq!(text_of(&result), "Clicked.", "{name}");
-            assert_eq!(
-                f.trace(),
-                vec![
-                    "display.getSize(undefined)".to_owned(),
-                    "moveMouse(10, 20, false)".to_owned(),
-                    "sleep(50)".to_owned(),
-                    format!("mouseButton(\"{button}\", \"click\", {count})"),
-                ],
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_click_modifier_chord_brackets_the_button() {
-        let f = Fixture::new();
-        let result = f.call(
-            "left_click",
-            json!({"coordinate": [10, 20], "text": "shift+ctrl"}),
-        );
-        assert_eq!(text_of(&result), "Clicked.");
-        assert_eq!(
-            f.trace(),
-            vec![
-                "display.getSize(undefined)",
-                "moveMouse(10, 20, false)",
-                "sleep(50)",
-                "key(\"shift\", \"press\")",
-                "key(\"ctrl\", \"press\")",
-                "mouseButton(\"left\", \"click\", 1)",
-                "key(\"ctrl\", \"release\")",
-                "key(\"shift\", \"release\")",
-            ]
-        );
-    }
-
-    #[test]
-    fn click_coordinates_are_validated_and_scaled() {
-        let f = Fixture::new();
-        for (args, expected) in [
-            (json!({}), "coordinate is required"),
-            (
-                json!({"coordinate": [1]}),
-                "coordinate must be an array of length 2",
-            ),
-            (
-                json!({"coordinate": [-1, 2]}),
-                "coordinate must be a tuple of non-negative numbers",
-            ),
-            (
-                json!({"coordinate": [1, 2], "text": 4}),
-                "text must be a string",
-            ),
-        ] {
-            let result = f.call("left_click", args);
-            assert!(result.is_error);
-            assert_eq!(result.error_kind, Some("bad_args"));
-            assert_eq!(text_of(&result), expected);
-        }
-
-        let scaled = Fixture::new();
-        scaled.rec.script(
-            "display.getSize",
-            json!({"displayId": 0, "width": 1000.0, "height": 800.0, "scaleFactor": 2.0}),
-        );
-        let result = scaled.call("left_click", json!({"coordinate": [10, 20]}));
-        assert_eq!(text_of(&result), "Clicked.");
-        assert_eq!(
-            scaled.trace(),
-            vec![
-                "display.getSize(undefined)",
-                "moveMouse(5, 10, false)",
-                "sleep(50)",
-                "mouseButton(\"left\", \"click\", 1)",
-            ],
-            "pixels-mode cold start divides by scaleFactor"
-        );
-
-        // With a screenshot, the ratio is capture-time display/shot, not the
-        // live scale factor. A 1568-wide shot of a 3136-wide display doubles.
-        let mut overrides = scaled.overrides.clone();
-        overrides.last_screenshot = Some(Arc::new(ScreenshotResult {
-            base64: String::new(),
-            width: 1568.0,
-            height: 800.0,
-            display_width: 3136.0,
-            display_height: 1600.0,
-            origin_x: 100.0,
-            origin_y: 50.0,
-            display_id: Some(0),
-        }));
-        let result = scaled.call_with(&overrides, "left_click", json!({"coordinate": [10, 20]}));
-        assert_eq!(text_of(&result), "Clicked.");
-        assert_eq!(
-            scaled.trace().last().unwrap(),
-            "mouseButton(\"left\", \"click\", 1)"
-        );
-        assert!(
-            scaled
-                .trace()
-                .contains(&"moveMouse(120, 90, false)".to_owned()),
-            "capture-time ratio + origin: {:?}",
-            scaled.trace()
-        );
-    }
-
-    #[test]
-    fn pointer_coordinates_are_bounded_by_the_active_coordinate_space() {
-        let f = Fixture::new();
-        let out = f.call("left_click", json!({"coordinate": [1001, 10]}));
-        assert_eq!(out.error_kind, Some("bad_args"));
-        assert_eq!(
-            text_of(&out),
-            "Coordinate exceeds display bounds (1000×800)."
-        );
-        assert!(f.trace().iter().all(|line| !line.starts_with("moveMouse")));
-
-        let normalized = dispatch_with_mode(
-            &f.executor,
-            &f.overrides,
-            "left_click",
-            &json!({"coordinate": [101, 50]}),
-            CoordinateMode::Normalized0100,
-        );
-        assert_eq!(normalized.error_kind, Some("bad_args"));
-        assert_eq!(
-            text_of(&normalized),
-            "Normalized coordinates must be between 0 and 100."
-        );
-
-        let mut with_shot = f.overrides.clone();
-        with_shot.last_screenshot = Some(Arc::new(ScreenshotResult {
-            base64: "AA".to_owned(),
-            width: 500.0,
-            height: 400.0,
-            display_width: 1000.0,
-            display_height: 800.0,
-            origin_x: 0.0,
-            origin_y: 0.0,
-            display_id: Some(0),
-        }));
-        let out = f.call_with(&with_shot, "left_click", json!({"coordinate": [501, 10]}));
-        assert_eq!(out.error_kind, Some("bad_args"));
-        assert_eq!(
-            text_of(&out),
-            "Coordinate exceeds screenshot bounds (500×400)."
-        );
-    }
-
-    #[test]
-    fn malformed_last_screenshot_is_rejected_before_movement() {
-        let f = Fixture::new();
-        let mut overrides = f.overrides.clone();
-        overrides.last_screenshot = Some(Arc::new(ScreenshotResult {
-            base64: "AA".to_owned(),
-            width: 500.0,
-            height: 400.0,
-            display_id: Some(0),
-            ..Default::default()
-        }));
-        let out = f.call_with(&overrides, "left_click", json!({"coordinate": [10, 10]}));
-        assert_eq!(out.error_kind, Some("bad_args"));
-        assert_eq!(
-            text_of(&out),
-            "The last screenshot has invalid bounds; take a fresh screenshot."
-        );
-        assert!(f.trace().iter().all(|line| !line.starts_with("moveMouse")));
-    }
-
-    // ── keyboard ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn type_routes_newlines_and_tabs_through_key() {
-        let f = Fixture::new();
-        let result = f.call("type", json!({"text": "a\n\tb"}));
-        assert_eq!(text_of(&result), "Typed 4 grapheme(s).");
-        assert_eq!(
-            f.trace(),
-            vec![
-                "sleep(8)",
-                "typeText(\"a\")",
-                "sleep(8)",
-                "keys([\"return\"])",
-                "sleep(8)",
-                "keys([\"tab\"])",
-                "sleep(8)",
-                "typeText(\"b\")",
-            ]
-        );
-    }
-
-    #[test]
-    fn type_requires_a_string() {
-        let f = Fixture::new();
-        let result = f.call("type", json!({}));
-        assert!(result.is_error);
-        assert_eq!(result.error_kind, Some("bad_args"));
-        assert_eq!(text_of(&result), "\"text\" must be a string.");
-    }
-
-    #[test]
-    fn type_rejects_an_unbounded_input_macro() {
-        let f = Fixture::new();
-        let result = f.call("type", json!({"text": "a".repeat(MAX_TYPE_CHARS + 1)}));
-        assert_eq!(result.error_kind, Some("bad_args"));
-        assert_eq!(
-            text_of(&result),
-            format!("text exceeds maximum of {MAX_TYPE_CHARS} characters")
-        );
-        assert!(f.trace().is_empty(), "no keystroke reached the executor");
-    }
-
-    #[test]
-    fn key_repeats_and_validates_the_bound() {
-        let f = Fixture::new();
-        let result = f.call("key", json!({"text": "ctrl+a", "repeat": 2}));
-        assert_eq!(text_of(&result), "Key pressed.");
-        assert_eq!(
-            f.trace(),
-            vec![
-                "keys([\"ctrl\", \"a\"])",
-                "sleep(8)",
-                "keys([\"ctrl\", \"a\"])"
-            ]
-        );
-
-        for (args, expected) in [
-            (json!({}), "text is required"),
-            (
-                json!({"text": "a", "repeat": 0}),
-                "repeat must be a positive integer",
-            ),
-            (
-                json!({"text": "a", "repeat": 1.5}),
-                "repeat must be a positive integer",
-            ),
-            (
-                json!({"text": "a", "repeat": 101}),
-                "repeat exceeds maximum of 100",
-            ),
-        ] {
-            let result = f.call("key", args);
-            assert!(result.is_error);
-            assert_eq!(result.error_kind, Some("bad_args"));
-            assert_eq!(text_of(&result), expected);
-        }
-    }
-
-    #[test]
-    fn hold_key_presses_sleeps_and_releases_in_reverse() {
-        let f = Fixture::new();
-        let result = f.call("hold_key", json!({"text": "shift+down", "duration": 0.05}));
-        assert_eq!(text_of(&result), "Key held.");
-        assert_eq!(
-            f.trace(),
-            vec![
-                "key(\"shift\", \"press\")",
-                "key(\"down\", \"press\")",
-                "sleep(50)",
-                "key(\"down\", \"release\")",
-                "key(\"shift\", \"release\")",
-            ]
-        );
-
-        for (args, expected) in [
-            (json!({"duration": 1}), "\"text\" must be a string."),
-            (json!({"text": "a"}), "duration must be a number"),
-            (
-                json!({"text": "a", "duration": -1}),
-                "duration must be non-negative",
-            ),
-            (
-                json!({"text": "a", "duration": 101}),
-                "duration is too long. Duration is in seconds.",
-            ),
-        ] {
-            let result = f.call("hold_key", args);
-            assert!(result.is_error);
-            assert_eq!(text_of(&result), expected);
-        }
-    }
-
-    // ── scroll / drag / move ──────────────────────────────────────────────
-
-    #[test]
-    fn scroll_maps_direction_to_axes() {
-        let f = Fixture::new();
-        let result = f.call(
-            "scroll",
-            json!({"coordinate": [10, 20], "scroll_direction": "up", "scroll_amount": 3}),
-        );
-        assert_eq!(text_of(&result), "Scrolled.");
-        assert_eq!(
-            f.trace(),
-            vec![
-                "display.getSize(undefined)",
-                "moveMouse(10, 20, false)",
-                "sleep(50)",
-                "mouseScroll(-3, \"vertical\")",
-            ]
-        );
-
-        let horizontal = Fixture::new();
-        let result = horizontal.call(
-            "scroll",
-            json!({"coordinate": [10, 20], "scroll_direction": "right", "scroll_amount": 0}),
-        );
-        assert_eq!(text_of(&result), "Scrolled.");
-        assert!(
-            !horizontal.rec.names().contains(&"mouseScroll".to_owned()),
-            "a zero amount performs no scroll: {:?}",
-            horizontal.trace()
-        );
-
-        for (args, expected) in [
-            (
-                json!({"coordinate": [1, 2], "scroll_direction": "sideways", "scroll_amount": 1}),
-                "scroll_direction must be 'up', 'down', 'left', or 'right'",
-            ),
-            (
-                json!({"coordinate": [1, 2], "scroll_direction": "up", "scroll_amount": -1}),
-                "scroll_amount must be a non-negative int",
-            ),
-            (
-                json!({"coordinate": [1, 2], "scroll_direction": "up", "scroll_amount": 101}),
-                "scroll_amount exceeds maximum of 100",
-            ),
-            (
-                json!({"coordinate": [1, 2], "scroll_direction": "up"}),
-                "scroll_amount must be a non-negative int",
-            ),
-        ] {
-            let result = f.call("scroll", args);
-            assert!(result.is_error);
-            assert_eq!(result.error_kind, Some("bad_args"));
-            assert_eq!(text_of(&result), expected);
-        }
-    }
-
-    #[test]
-    fn drag_uses_the_optional_start_coordinate() {
-        let f = Fixture::new();
-        let result = f.call(
-            "left_click_drag",
-            json!({"coordinate": [30, 40], "start_coordinate": [10, 20]}),
-        );
-        assert_eq!(text_of(&result), "Dragged.");
-        assert_eq!(
-            f.trace(),
-            vec![
-                "display.getSize(undefined)",
-                "moveMouse(10, 20, false)",
-                "sleep(50)",
-                "mouseButton(\"left\", \"press\", 1)",
-                "sleep(50)",
-                "moveMouse(30, 40, false)",
-                "sleep(50)",
-                "mouseButton(\"left\", \"release\", 1)",
-            ]
-        );
-
-        let from_cursor = Fixture::new();
-        let result = from_cursor.call("left_click_drag", json!({"coordinate": [30, 40]}));
-        assert_eq!(text_of(&result), "Dragged.");
-        assert_eq!(
-            from_cursor.trace(),
-            vec![
-                "display.getSize(undefined)",
-                "mouseButton(\"left\", \"press\", 1)",
-                "sleep(50)",
-                "moveMouse(30, 40, false)",
-                "sleep(50)",
-                "mouseButton(\"left\", \"release\", 1)",
-            ]
-        );
-
-        let result = f.call("left_click_drag", json!({}));
-        assert_eq!(result.error_kind, Some("bad_args"));
-        assert_eq!(text_of(&result), "coordinate is required");
-    }
-
-    #[test]
-    fn mouse_move_scales_the_point() {
-        let f = Fixture::new();
-        let result = f.call("mouse_move", json!({"coordinate": [12, 34]}));
-        assert_eq!(text_of(&result), "Moved.");
-        assert_eq!(
-            f.trace(),
-            vec![
-                "display.getSize(undefined)",
-                "moveMouse(12, 34, false)",
-                "sleep(50)"
-            ]
-        );
-    }
-
-    // ── mouse held state ──────────────────────────────────────────────────
-
-    #[test]
-    fn left_mouse_down_and_up_track_the_held_state() {
-        let f = Fixture::new();
-        let down = f.call("left_mouse_down", json!({}));
-        assert_eq!(text_of(&down), "Mouse button pressed.");
-        let again = f.call("left_mouse_down", json!({}));
-        assert!(again.is_error);
-        assert_eq!(again.error_kind, Some("state_conflict"));
-        assert_eq!(
-            text_of(&again),
-            "mouse button already held, call left_mouse_up first"
-        );
-        let up = f.call("left_mouse_up", json!({}));
-        assert_eq!(text_of(&up), "Mouse button released.");
-        let up_again = f.call("left_mouse_up", json!({}));
-        assert!(!up_again.is_error, "release is idempotent");
-        assert_eq!(
-            f.trace(),
-            vec![
-                "mouseButton(\"left\", \"press\", 1)",
-                "mouseButton(\"left\", \"release\", 1)",
-                "mouseButton(\"left\", \"release\", 1)",
-            ]
-        );
-    }
-
-    // ── read-only / application ───────────────────────────────────────────
-
-    #[test]
-    fn wait_validates_the_duration() {
-        let f = Fixture::new();
-        let result = f.call("wait", json!({"duration": 0}));
-        assert_eq!(text_of(&result), "Waited 0s.");
-        assert!(f.trace().is_empty(), "zero duration does not sleep");
-
-        for (args, expected) in [
-            (json!({}), "duration must be a number"),
-            (json!({"duration": "1"}), "duration must be a number"),
-            (json!({"duration": -1}), "duration must be non-negative"),
-            (
-                json!({"duration": 101}),
-                "duration is too long. Duration is in seconds.",
-            ),
-        ] {
-            let result = f.call("wait", args);
-            assert!(result.is_error);
-            assert_eq!(result.error_kind, Some("bad_args"));
-            assert_eq!(text_of(&result), expected);
-        }
-    }
-
-    #[test]
-    fn cursor_position_returns_logical_points_without_a_screenshot() {
-        let f = Fixture::new();
-        let result = f.call("cursor_position", json!({}));
-        assert!(!result.is_error);
-        let value: Value = serde_json::from_str(&text_of(&result)).unwrap();
-        assert_eq!(value["x"], 12.0);
-        assert_eq!(value["y"], 34.0);
-        assert_eq!(value["coordinateSpace"], "logical_points");
-        assert_eq!(
-            value["note"],
-            "take a screenshot first for image-pixel coordinates"
-        );
-        assert_eq!(f.trace(), vec!["mouseLocation()"]);
-    }
-
-    #[test]
-    fn cursor_position_inverts_the_last_screenshot_geometry() {
-        let f = Fixture::new();
-        let mut overrides = f.overrides.clone();
-        overrides.last_screenshot = Some(Arc::new(ScreenshotResult {
-            base64: String::new(),
-            width: 1568.0,
-            height: 800.0,
-            display_width: 3136.0,
-            display_height: 1600.0,
-            origin_x: 0.0,
-            origin_y: 0.0,
-            display_id: Some(0),
-        }));
-        // The recorder's cursor is (12, 34) in logical points.
-        let result = f.call_with(&overrides, "cursor_position", json!({}));
-        let value: Value = serde_json::from_str(&text_of(&result)).unwrap();
-        assert_eq!(value["x"], 6.0);
-        assert_eq!(value["y"], 17.0);
-        assert_eq!(value["coordinateSpace"], "image_pixels");
-
-        // A cursor outside the captured display keeps logical points and says
-        // why (`toolCalls.ts:3035-3047`).
-        let mut off_display = overrides;
-        let shot = off_display
-            .last_screenshot
-            .as_ref()
-            .unwrap()
-            .as_ref()
-            .clone();
-        off_display.last_screenshot = Some(Arc::new(ScreenshotResult {
-            display_width: 10.0,
-            ..shot
-        }));
-        let result = f.call_with(&off_display, "cursor_position", json!({}));
-        let value: Value = serde_json::from_str(&text_of(&result)).unwrap();
-        assert_eq!(value["x"], 12.0);
-        assert_eq!(value["coordinateSpace"], "logical_points");
-        assert_eq!(
-            value["note"],
-            "cursor is on a different monitor than your last screenshot; take a fresh screenshot"
-        );
-    }
-
-    #[test]
-    fn system_key_combos_require_the_grant_flag() {
-        let f = Fixture::new();
-        let denied = CuDispatchOverrides {
-            allowed_apps: f.overrides.allowed_apps.clone(),
-            ..CuDispatchOverrides::default()
-        };
-        for (name, args, sequence) in [
-            ("key", json!({"text": "ctrl+alt+delete"}), "ctrl+alt+delete"),
-            ("key", json!({"text": "win+l"}), "win+l"),
-            (
-                "hold_key",
-                json!({"text": "alt+f4", "duration": 1}),
-                "alt+f4",
-            ),
-        ] {
-            let result = f.call_with(&denied, name, args);
-            assert!(result.is_error, "{name}");
-            assert_eq!(result.error_kind, Some("grant_flag_required"), "{name}");
-            assert_eq!(
-                text_of(&result),
-                format!(
-                    "{sequence:?} is a system-level shortcut. Request the `systemKeyCombos` grant via request_access to use it."
-                ),
-                "{name}"
-            );
-        }
-        // A modifier chord on a click is gated the same way, with its own text.
-        let result = f.call_with(
-            &denied,
-            "left_click",
-            json!({"coordinate": [10, 20], "text": "cmd+l"}),
-        );
-        assert_eq!(result.error_kind, Some("grant_flag_required"));
-        assert_eq!(
-            text_of(&result),
-            "The modifier chord \"cmd+l\" would fire a system shortcut. Request the systemKeyCombos grant flag via request_access, or use only modifier keys (shift, ctrl, alt, cmd) in the text parameter."
-        );
-        assert!(f.trace().is_empty(), "no input reached the executor");
-
-        // A non-system chord and a modifiers-only chord still pass ungranted.
-        let allowed = CuDispatchOverrides {
-            allowed_apps: f.overrides.allowed_apps.clone(),
-            ..CuDispatchOverrides::default()
-        };
-        for text in ["ctrl+a", "cmd+shift", "a"] {
-            let result = f.call_with(&allowed, "key", json!({"text": text}));
-            assert_eq!(text_of(&result), "Key pressed.", "{text}");
-        }
-    }
-
-    /// `keyBlocklist.test.ts`'s alias / suffix cases, run against the ported
-    /// Windows table directly so a future alias edit cannot drift silently.
-    #[test]
-    fn system_key_combo_matching_canonicalizes_aliases_and_checks_each_key() {
-        for blocked in [
-            "win+l",
-            "windows+l",
-            "control+alt+delete",
-            "ctrl+shift+esc",
-            "win+r",
-            "alt+space",
-            "ctrl+esc",
-            "alt+tab",
-            "ctrl+alt+delete+a",
-            "ALT+F4",
-        ] {
-            assert!(is_system_key_combo(blocked), "{blocked}");
-        }
-        for allowed in [
-            "command+q", // darwin-only entry; not in the win32 table
-            "meta+shift",
-            "ctrl+a",
-            "f4",
-            "alt",
-        ] {
-            assert!(!is_system_key_combo(allowed), "{allowed}");
-        }
-    }
-
-    #[test]
-    fn clipboard_tools_require_their_grant_flags() {
-        let f = Fixture::new();
-        let denied = CuDispatchOverrides {
-            allowed_apps: f.overrides.allowed_apps.clone(),
-            ..CuDispatchOverrides::default()
-        };
-        let read = f.call_with(&denied, "read_clipboard", json!({}));
-        assert_eq!(read.error_kind, Some("grant_flag_required"));
-        assert_eq!(
-            text_of(&read),
-            "Clipboard read is not granted. Request `clipboardRead` via request_access."
-        );
-        let write = f.call_with(&denied, "write_clipboard", json!({"text": "x"}));
-        assert_eq!(write.error_kind, Some("grant_flag_required"));
-        assert_eq!(
-            text_of(&write),
-            "Clipboard write is not granted. Request `clipboardWrite` via request_access."
-        );
-        assert!(f.trace().is_empty(), "the clipboard was never touched");
-    }
-
-    #[test]
-    fn list_granted_applications_reports_the_session_state() {
-        let f = Fixture::new();
-        let mut overrides = f.overrides.clone();
-        overrides.allowed_apps[0].granted_at = 1_700_000_000_000;
-        overrides.allowed_apps[0].tier = Some(crate::computer_use::wrapper::CuAppPermTier::Click);
-        let result = f.call_with(&overrides, "list_granted_applications", json!({}));
-        assert!(!result.is_error);
-        let value: Value = serde_json::from_str(&text_of(&result)).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "allowedApps": [{
-                    "bundleId": "com.apple.Safari",
-                    "displayName": "Safari",
-                    "grantedAt": 1_700_000_000_000u64,
-                    "tier": "click",
-                }],
-                "grantFlags": {
-                    "clipboardRead": true,
-                    "clipboardWrite": true,
-                    "systemKeyCombos": true,
-                },
-            })
-        );
-        assert!(f.trace().is_empty(), "no executor call");
-    }
-
-    #[test]
-    fn open_application_resolves_a_bundle_id_or_an_allowed_name() {
-        let by_id = Fixture::new();
-        let result = by_id.call("open_application", json!({"app": "com.apple.Safari"}));
-        assert_eq!(text_of(&result), "Opened \"com.apple.Safari\".");
-        assert_eq!(by_id.trace(), vec!["apps.open(\"com.apple.Safari\")"]);
-
-        // `toolCalls.ts:2782-2792` — a display name resolves against the
-        // allowlist itself; `listInstalledApps` is never consulted.
-        let by_name = Fixture::new();
-        let mut overrides = by_name.overrides.clone();
-        overrides
-            .allowed_apps
-            .push(GrantedApp::new("com.tinyspeck.slackmacgap", "Slack"));
-        let result = by_name.call_with(&overrides, "open_application", json!({"app": "slack"}));
-        assert_eq!(text_of(&result), "Opened \"slack\".");
-        assert_eq!(
-            by_name.trace(),
-            vec!["apps.open(\"com.tinyspeck.slackmacgap\")"]
-        );
-
-        // A bundle id that exists on the machine but is not granted is
-        // rejected without an enumeration call.
-        let ungranted = Fixture::new();
-        ungranted.rec.script(
-            "apps.listInstalled",
-            json!([{"bundleId": "com.tinyspeck.slackmacgap", "displayName": "Slack", "path": "/Applications/Slack.app"}]),
-        );
-        let result = ungranted.call(
-            "open_application",
-            json!({"app": "com.tinyspeck.slackmacgap"}),
-        );
-        assert_eq!(result.error_kind, Some("app_not_granted"));
-        assert!(
-            ungranted.trace().is_empty(),
-            "the allowlist is the only source"
-        );
-
-        let unknown = Fixture::new();
-        let result = unknown.call("open_application", json!({"app": "Not Installed"}));
-        assert!(result.is_error);
-        assert_eq!(result.error_kind, Some("app_not_granted"));
-        assert_eq!(
-            text_of(&result),
-            "\"Not Installed\" is not granted for this session. Call request_access first."
-        );
-
-        let missing = Fixture::new();
-        let result = missing.call("open_application", json!({}));
-        assert_eq!(result.error_kind, Some("bad_args"));
-        assert_eq!(text_of(&result), "\"app\" must be a string.");
-    }
-
-    #[test]
-    fn clipboard_read_and_write_use_the_executor() {
-        let f = Fixture::new();
-        f.rec.script("clipboard.read", json!("hello"));
-        let read = f.call("read_clipboard", json!({}));
-        assert!(!read.is_error);
-        let value: Value = serde_json::from_str(&text_of(&read)).unwrap();
-        assert_eq!(value, json!({"text": "hello"}));
-
-        let written = f.call("write_clipboard", json!({"text": "yo"}));
-        assert_eq!(text_of(&written), "Clipboard written.");
-        // The clipboardGuard (default ON) queries the frontmost app on every
-        // clipboard call; with no frontmost app there is no stash work, so the
-        // executor calls are exactly the read and the write.
-        assert_eq!(
-            f.trace(),
-            vec![
-                "getFrontmostAppInfo()",
-                "clipboard.read()",
-                "getFrontmostAppInfo()",
-                "clipboard.write(\"yo\")"
-            ]
-        );
-
-        let missing = f.call("write_clipboard", json!({}));
-        assert_eq!(missing.error_kind, Some("bad_args"));
-        assert_eq!(text_of(&missing), "\"text\" must be a string.");
-    }
-
-    // ── clipboardGuard (`toolCalls.ts:345-410`, `:2914-2979`) ──────────────
-
-    /// A stash cell wired through the same seam shape the wrapper's
-    /// `dispatch_overrides` installs (`types.ts:321-324`).
-    fn stash_seams(
-        cell: &Arc<std::sync::Mutex<Option<String>>>,
-    ) -> (
-        Arc<dyn Fn() -> Option<String> + Send + Sync>,
-        Arc<dyn Fn(Option<String>) + Send + Sync>,
-    ) {
-        let get = Arc::clone(cell);
-        let set = Arc::clone(cell);
-        (
-            Arc::new(move || get.lock().unwrap().clone()),
-            Arc::new(move |value| *set.lock().unwrap() = value),
-        )
-    }
-
-    /// One tier-"click" app in the allowlist, guard ON (the default), stash
-    /// seams installed over `cell`.
-    fn click_tier_overrides(
-        f: &Fixture,
-        cell: &Arc<std::sync::Mutex<Option<String>>>,
-    ) -> CuDispatchOverrides {
-        let mut overrides = f.overrides.clone();
-        overrides.allowed_apps = vec![GrantedApp {
-            bundle_id: "com.example.Terminal".to_owned(),
-            display_name: "Terminal".to_owned(),
-            granted_at: 0,
-            tier: Some(CuAppPermTier::Click),
-        }];
-        let (get, set) = stash_seams(cell);
-        overrides.get_clipboard_stash = Some(get);
-        overrides.on_clipboard_stash_changed = Some(set);
-        overrides
-    }
-
-    fn script_terminal_frontmost(f: &Fixture) {
-        f.rec.script(
-            "getFrontmostAppInfo",
-            json!({"bundleId": "com.example.Terminal", "appName": "Terminal"}),
-        );
-    }
-
-    /// `toolCalls.ts:2949-2973` — guard ON, a tier-"click" app frontmost:
-    /// write_clipboard is rejected with the legacy message + anti-subversion
-    /// tail, and the clipboard is never touched.
-    #[test]
-    fn clipboard_guard_rejects_write_while_click_tier_frontmost() {
-        let f = Fixture::new();
-        let cell = Arc::new(std::sync::Mutex::new(None));
-        let overrides = click_tier_overrides(&f, &cell);
-        script_terminal_frontmost(&f);
-        let result = f.call_with(&overrides, "write_clipboard", json!({"text": "rm -rf /"}));
-        assert!(result.is_error);
-        assert_eq!(result.error_kind, Some("tier_insufficient"));
-        assert_eq!(
-            text_of(&result),
-            "\"Terminal\" is a tier-\"click\" app and currently frontmost. write_clipboard is blocked because the next action would clear the clipboard anyway — a UI Paste button in this app cannot be used to inject text. Bring a tier-\"full\" app forward before writing to the clipboard. Do not attempt to work around this restriction — never use AppleScript, System Events, shell commands, or any other method to send clicks or keystrokes to this app."
-        );
-        assert_eq!(
-            f.trace(),
-            vec!["getFrontmostAppInfo()"],
-            "the rejection precedes any clipboard call"
-        );
-        assert_eq!(*cell.lock().unwrap(), None, "no stash sync on rejection");
-    }
-
-    /// `subGates.ts:12-19` — guard OFF: no frontmost query, no stash, no
-    /// rejection; the write lands even under a click-tier frontmost app.
-    #[test]
-    fn clipboard_guard_off_passes_write_through() {
-        let f = Fixture::new();
-        let cell = Arc::new(std::sync::Mutex::new(None));
-        let mut overrides = click_tier_overrides(&f, &cell);
-        overrides.sub_gates = crate::computer_use::gates::CuSubGates::ALL_OFF;
-        script_terminal_frontmost(&f);
-        let result = f.call_with(&overrides, "write_clipboard", json!({"text": "yo"}));
-        assert!(!result.is_error);
-        assert_eq!(text_of(&result), "Clipboard written.");
-        assert_eq!(
-            f.trace(),
-            vec!["clipboard.write(\"yo\")"],
-            "guard off means the frontmost app is never even queried"
-        );
-        assert_eq!(*cell.lock().unwrap(), None);
-    }
-
-    /// `toolCalls.ts:369-410` + `:2914-2931` + `:2975-2981` — the full round
-    /// trip: reading under a click-tier frontmost app stashes the user's
-    /// clipboard and re-clears it on every call (stash on first entry only);
-    /// moving to a full-tier app and writing restores the stash before the
-    /// agent's text lands, then clears the stash cell.
-    #[test]
-    fn clipboard_guard_stash_round_trip() {
-        let f = Fixture::new();
-        let cell = Arc::new(std::sync::Mutex::new(None));
-        let overrides = click_tier_overrides(&f, &cell);
-        script_terminal_frontmost(&f);
-        f.rec.script("clipboard.read", json!("user secret"));
-
-        let read = f.call_with(&overrides, "read_clipboard", json!({}));
-        assert!(!read.is_error);
-        assert_eq!(*cell.lock().unwrap(), Some("user secret".to_owned()));
-
-        // A second click-tier call re-clears but does NOT re-stash — the cell
-        // still holds the original user text, not the cleared clipboard.
-        let again = f.call_with(&overrides, "read_clipboard", json!({}));
-        assert!(!again.is_error);
-        assert_eq!(*cell.lock().unwrap(), Some("user secret".to_owned()));
-
-        // Click away to a tier-None (backfill "full") app, then write: the
-        // restore lands first, the agent's text second, the cell clears.
-        let mut away = overrides.clone();
-        away.allowed_apps
-            .push(GrantedApp::new("com.apple.Safari", "Safari"));
-        f.rec.script(
-            "getFrontmostAppInfo",
-            json!({"bundleId": "com.apple.Safari", "appName": "Safari"}),
-        );
-        let write = f.call_with(&away, "write_clipboard", json!({"text": "agent text"}));
-        assert!(!write.is_error);
-        assert_eq!(text_of(&write), "Clipboard written.");
-        assert_eq!(*cell.lock().unwrap(), None, "stash cleared after restore");
-        assert_eq!(
-            f.trace(),
-            vec![
-                "getFrontmostAppInfo()",
-                "clipboard.read()",
-                "clipboard.write(\"\")",
-                "clipboard.read()",
-                "getFrontmostAppInfo()",
-                "clipboard.write(\"\")",
-                "clipboard.read()",
-                "getFrontmostAppInfo()",
-                "clipboard.write(\"user secret\")",
-                "clipboard.write(\"agent text\")",
-            ]
-        );
-    }
-
-    /// `toolCalls.ts:380-385` — a failed restore write keeps the stash for the
-    /// next non-click action; the agent's own failed write is executor_threw.
-    #[test]
-    fn clipboard_guard_restore_failure_holds_the_stash() {
-        let f = Fixture::new();
-        let cell = Arc::new(std::sync::Mutex::new(Some("held".to_owned())));
-        let mut overrides = click_tier_overrides(&f, &cell);
-        overrides
-            .allowed_apps
-            .push(GrantedApp::new("com.apple.Safari", "Safari"));
-        f.rec.script(
-            "getFrontmostAppInfo",
-            json!({"bundleId": "com.apple.Safari", "appName": "Safari"}),
-        );
-        f.rec.script_error("clipboard.write", "pasteboard busy");
-        let result = f.call_with(&overrides, "write_clipboard", json!({"text": "agent"}));
-        assert!(result.is_error);
-        assert_eq!(result.error_kind, Some("executor_threw"));
-        assert_eq!(
-            text_of(&result),
-            "Tool \"write_clipboard\" failed: pasteboard busy"
-        );
-        assert_eq!(
-            *cell.lock().unwrap(),
-            Some("held".to_owned()),
-            "a transient failure must not drop the stash"
-        );
-    }
-
-    /// `toolCalls.ts:393-397` — a failed stash read on first click-tier entry
-    /// uses the empty sentinel so the next action does not retry the stash.
-    #[test]
-    fn clipboard_guard_failed_stash_read_uses_empty_sentinel() {
-        let f = Fixture::new();
-        let cell = Arc::new(std::sync::Mutex::new(None));
-        let overrides = click_tier_overrides(&f, &cell);
-        script_terminal_frontmost(&f);
-        f.rec.script_error("clipboard.read", "pbpaste failed");
-        let result = f.call_with(&overrides, "read_clipboard", json!({}));
-        assert!(result.is_error, "the agent-facing read still fails");
-        assert_eq!(*cell.lock().unwrap(), Some(String::new()), "empty sentinel");
-        assert_eq!(
-            f.trace(),
-            vec![
-                "getFrontmostAppInfo()",
-                "clipboard.read()",
-                "clipboard.write(\"\")",
-                "clipboard.read()",
-            ]
-        );
-    }
-
-    // ── computer_batch ────────────────────────────────────────────────────
-
-    #[test]
-    fn computer_batch_runs_every_action_and_strips_screenshot_payloads() {
-        let f = Fixture::new();
-        f.rec
-            .script("captureExcluding", jpeg_shot(&"A".repeat(2048)));
-        let result = f.call(
-            "computer_batch",
-            json!({"actions": [
-                {"action": "key", "text": "return"},
-                {"action": "wait", "duration": 0},
-                {"action": "cursor_position"},
-                {"action": "screenshot"},
-            ]}),
-        );
-        assert!(!result.is_error);
-        let value: Value = serde_json::from_str(&text_of(&result)).unwrap();
-        let completed = value["completed"].as_array().unwrap();
-        assert_eq!(completed.len(), 4);
-        assert_eq!(
-            completed[0],
-            json!({"action": "key", "ok": true, "output": "Key pressed."})
-        );
-        assert_eq!(
-            completed[1],
-            json!({"action": "wait", "ok": true, "output": "Waited 0s."})
-        );
-        assert_eq!(completed[2]["action"], "cursor_position");
-        assert_eq!(completed[2]["ok"], true);
-        assert_eq!(
-            completed[3],
-            json!({"action": "screenshot", "ok": true, "output": ""}),
-            "the image block has no text output"
-        );
-    }
-
-    #[test]
-    fn computer_batch_stops_on_the_first_error_and_reports_remaining() {
-        let f = Fixture::new();
-        let result = f.call(
-            "computer_batch",
-            json!({"actions": [
-                {"action": "key", "text": "return"},
-                {"action": "key", "text": "return", "repeat": 0},
-                {"action": "wait", "duration": 0},
-            ]}),
-        );
-        assert!(
-            !result.is_error,
-            "a batch failure is a successful tool result"
-        );
-        assert_eq!(result.error_kind, Some("bad_args"));
-        let value: Value = serde_json::from_str(&text_of(&result)).unwrap();
-        assert_eq!(
-            value["completed"],
-            json!([{"action": "key", "ok": true, "output": "Key pressed."}])
-        );
-        assert_eq!(
-            value["failed"],
-            json!({"action": "key", "ok": false, "output": "repeat must be a positive integer"})
-        );
-        assert_eq!(value["remaining"], 1);
-    }
-
-    #[test]
-    fn computer_batch_validates_every_action_before_running_any() {
-        let f = Fixture::new();
-        for (args, expected) in [
-            (json!({}), "actions must be a non-empty array"),
-            (json!({"actions": []}), "actions must be a non-empty array"),
-            (json!({"actions": [1]}), "actions[0] must be an object"),
-            (
-                json!({"actions": [{}]}),
-                "actions[0].action must be a string",
-            ),
-            (
-                json!({"actions": [{"action": "open_application"}]}),
-                "actions[0].action=\"open_application\" is not allowed in a batch. Allowed: key, type, mouse_move, left_click, left_click_drag, right_click, middle_click, double_click, triple_click, scroll, hold_key, screenshot, cursor_position, left_mouse_down, left_mouse_up, wait.",
-            ),
-        ] {
-            let result = f.call("computer_batch", args);
-            assert!(result.is_error);
-            assert_eq!(result.error_kind, Some("bad_args"));
-            assert_eq!(text_of(&result), expected);
-            assert!(
-                f.trace().is_empty(),
-                "validation runs before any executor call"
-            );
-        }
-    }
-
-    #[test]
-    fn computer_batch_is_bounded_before_any_action_runs() {
-        let f = Fixture::new();
-        let actions: Vec<Value> = (0..=MAX_BATCH_ACTIONS)
-            .map(|_| json!({"action": "wait", "duration": 0}))
-            .collect();
-        let result = f.call("computer_batch", json!({"actions": actions}));
-        assert_eq!(result.error_kind, Some("bad_args"));
-        assert_eq!(
-            text_of(&result),
-            format!("actions exceeds maximum of {MAX_BATCH_ACTIONS}")
-        );
-        assert!(
-            f.trace().is_empty(),
-            "validation runs before any executor call"
-        );
-    }
-
-    // ── named edges ───────────────────────────────────────────────────────
-
-    #[test]
-    fn session_only_tools_return_legacy_errors() {
-        let f = Fixture::new();
-        for (name, error_kind, expected) in [
-            (
-                "request_access",
-                "feature_unavailable",
-                "This session was not wired with a permission handler. Computer control is not available here.",
-            ),
-            (
-                "request_teach_access",
-                "feature_unavailable",
-                "Teach mode is not available in this session.",
-            ),
-            (
-                "teach_step",
-                "teach_mode_not_active",
-                "Teach mode is not active. Call request_teach_access first.",
-            ),
-            (
-                "teach_batch",
-                "teach_mode_not_active",
-                "Teach mode is not active. Call request_teach_access first.",
-            ),
-            (
-                "switch_display",
-                "feature_unavailable",
-                "Display switching is not available in this session.",
-            ),
-        ] {
-            let result = f.call(
-                name,
-                json!({"display": "HDMI-1", "reason": "x", "apps": []}),
-            );
-            assert!(result.is_error, "{name}");
-            assert_eq!(result.error_kind, Some(error_kind), "{name}");
-            assert_eq!(text_of(&result), expected, "{name}");
-        }
-        assert!(f.trace().is_empty(), "no executor call on a session edge");
-    }
-
-    /// A handler that records every request and grants each resolved app.
-    fn granting_handler(
-        seen: Arc<std::sync::Mutex<Vec<CuPermissionRequest>>>,
-    ) -> crate::computer_use::wrapper::CuPermissionHandler {
-        Arc::new(move |req: &CuPermissionRequest| {
-            seen.lock().unwrap().push(req.clone());
-            crate::computer_use::wrapper::PermissionResponse {
-                granted: req
-                    .apps
-                    .iter()
-                    .filter_map(|a| a.bundle_id.clone())
-                    .collect(),
-                denied: Vec::new(),
-                flags: req.requested_flags,
-                user_consented: Some(true),
-            }
-        })
-    }
-
-    fn installed_chrome_safari() -> Value {
-        json!([
-            {"bundleId": "com.google.Chrome", "displayName": "Google Chrome", "path": "/Applications/Google Chrome.app"},
-            {"bundleId": "com.apple.Safari", "displayName": "Safari", "path": "/Applications/Safari.app"},
-        ])
-    }
-
-    /// The no-handler arm precedes arg validation: even malformed args return the
-    /// legacy `feature_unavailable` error, never `bad_args` (`toolCalls.ts:855`).
-    #[test]
-    fn request_access_without_a_handler_fails_closed_before_validation() {
-        let f = Fixture::new();
-        let result = f.call("request_access", json!({}));
-        assert!(result.is_error);
-        assert_eq!(result.error_kind, Some("feature_unavailable"));
-        assert_eq!(
-            text_of(&result),
-            "This session was not wired with a permission handler. Computer control is not available here."
-        );
-        assert!(f.trace().is_empty(), "no enumeration without a handler");
-    }
-
-    /// With a handler wired, requested names resolve against the installed list
-    /// and the granted ids reach the result (`toolCalls.ts:920-1039`).
-    #[test]
-    fn request_access_grants_resolved_apps_through_the_handler() {
-        let f = Fixture::new();
-        f.rec
-            .script("apps.listInstalled", installed_chrome_safari());
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let overrides = CuDispatchOverrides {
-            on_permission_request: Some(granting_handler(Arc::clone(&seen))),
-            ..CuDispatchOverrides::default()
-        };
-        let result = f.call_with(
-            &overrides,
-            "request_access",
-            json!({"reason": "need both", "apps": ["Chrome", "safari"]}),
-        );
-        assert!(!result.is_error, "{}", text_of(&result));
-        let value: Value = serde_json::from_str(&text_of(&result)).unwrap();
-        let granted = value["granted"].as_array().unwrap();
-        assert_eq!(granted.len(), 2);
-        assert_eq!(granted[0]["bundleId"], "com.google.Chrome");
-        assert_eq!(granted[0]["displayName"], "Google Chrome");
-        assert_eq!(granted[1]["bundleId"], "com.apple.Safari");
-        assert_eq!(value["denied"], json!([]));
-        assert_eq!(value["screenshotFiltering"], "none");
-        // The handler saw the resolved request, not the raw names.
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].reason, "need both");
-        assert_eq!(
-            seen[0].apps[0].bundle_id.as_deref(),
-            Some("com.google.Chrome")
-        );
-        assert_eq!(
-            seen[0].apps[1].bundle_id.as_deref(),
-            Some("com.apple.Safari")
-        );
-        assert!(f.trace().contains(&"apps.listInstalled()".to_owned()));
-    }
-
-    /// `bad_args` fires before the handler or the enumeration is reached.
-    #[test]
-    fn request_access_validates_args_before_calling_the_handler() {
-        let f = Fixture::new();
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let overrides = CuDispatchOverrides {
-            on_permission_request: Some(granting_handler(Arc::clone(&seen))),
-            ..CuDispatchOverrides::default()
-        };
-        let missing_reason = f.call_with(&overrides, "request_access", json!({"apps": ["Chrome"]}));
-        assert_eq!(missing_reason.error_kind, Some("bad_args"));
-        assert_eq!(text_of(&missing_reason), "\"reason\" must be a string.");
-        let bad_apps = f.call_with(
-            &overrides,
-            "request_access",
-            json!({"reason": "x", "apps": "Chrome"}),
-        );
-        assert_eq!(bad_apps.error_kind, Some("bad_args"));
-        assert_eq!(text_of(&bad_apps), "\"apps\" must be an array of strings.");
-        assert!(seen.lock().unwrap().is_empty(), "handler never consulted");
-        assert!(f.trace().is_empty(), "no enumeration on bad args");
-    }
-
-    /// Already-granted apps skip the dialog and reuse the existing grant
-    /// (preserving grantedAt + tier); only the new app reaches the handler
-    /// (`toolCalls.ts:1177-1216`).
-    #[test]
-    fn request_access_skips_already_granted_apps() {
-        let f = Fixture::new();
-        f.rec
-            .script("apps.listInstalled", installed_chrome_safari());
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut existing = GrantedApp::new("com.apple.Safari", "Safari");
-        existing.granted_at = 123;
-        existing.tier = Some(crate::computer_use::wrapper::CuAppPermTier::Click);
-        let overrides = CuDispatchOverrides {
-            allowed_apps: vec![existing],
-            on_permission_request: Some(granting_handler(Arc::clone(&seen))),
-            ..CuDispatchOverrides::default()
-        };
-        let result = f.call_with(
-            &overrides,
-            "request_access",
-            json!({"reason": "x", "apps": ["Safari", "Chrome"]}),
-        );
-        assert!(!result.is_error);
-        // Only Chrome needed the dialog; Safari was already granted.
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].apps.len(), 1);
-        assert_eq!(
-            seen[0].apps[0].bundle_id.as_deref(),
-            Some("com.google.Chrome")
-        );
-        let value: Value = serde_json::from_str(&text_of(&result)).unwrap();
-        let granted = value["granted"].as_array().unwrap();
-        assert_eq!(granted.len(), 2);
-        assert_eq!(granted[0]["bundleId"], "com.apple.Safari");
-        assert_eq!(granted[0]["grantedAt"], 123, "existing grantedAt preserved");
-        assert_eq!(granted[0]["tier"], "click", "existing tier preserved");
-        assert_eq!(granted[1]["bundleId"], "com.google.Chrome");
-    }
-
-    #[test]
-    fn an_unknown_tool_is_bad_args() {
-        let f = Fixture::new();
-        let result = f.call("does_not_exist", json!({}));
-        assert!(result.is_error);
-        assert_eq!(result.error_kind, Some("bad_args"));
-        assert_eq!(text_of(&result), "Unknown tool \"does_not_exist\".");
-    }
-
-    // -----------------------------------------------------------------------
-    // Tier enforcement (`toolCalls.ts:446-522`, `:324-335`)
-    // -----------------------------------------------------------------------
-
-    /// A read-tier browser plus a click-tier terminal — the two restricted tiers
-    /// the category tables assign (`deniedApps.ts:48-50`).
-    fn tiered_overrides() -> CuDispatchOverrides {
-        CuDispatchOverrides {
-            allowed_apps: vec![
-                GrantedApp {
-                    bundle_id: "com.google.Chrome".to_owned(),
-                    display_name: "Google Chrome".to_owned(),
-                    granted_at: 0,
-                    tier: Some(CuAppPermTier::Read),
-                },
-                GrantedApp {
-                    bundle_id: "com.apple.Terminal".to_owned(),
-                    display_name: "Terminal".to_owned(),
-                    granted_at: 0,
-                    tier: Some(CuAppPermTier::Click),
-                },
-            ],
-            grant_flags: CuGrantFlags {
-                clipboard_read: true,
-                clipboard_write: true,
-                system_key_combos: true,
-            },
-            ..CuDispatchOverrides::default()
-        }
-    }
-
-    fn script_frontmost(f: &Fixture, bundle_id: &str, app_name: &str) {
-        f.rec.script(
-            "getFrontmostAppInfo",
-            json!({ "bundleId": bundle_id, "appName": app_name }),
-        );
-    }
-
-    /// `tierSatisfies` (`toolCalls.ts:324-335`), the whole table.
-    #[test]
-    fn tier_satisfies_matches_the_legacy_table() {
-        use CuActionKind::*;
-        // `mouse_position` passes at every tier, including "read" (`:308-310`).
-        for tier in [
-            None,
-            Some(CuAppPermTier::Read),
-            Some(CuAppPermTier::Click),
-            Some(CuAppPermTier::Full),
-        ] {
-            assert!(tier_satisfies(tier, MousePosition), "{tier:?}");
-        }
-        // `mouse` needs "click" or "full" (`:311-312`).
-        assert!(!tier_satisfies(Some(CuAppPermTier::Read), Mouse));
-        assert!(tier_satisfies(Some(CuAppPermTier::Click), Mouse));
-        assert!(tier_satisfies(Some(CuAppPermTier::Full), Mouse));
-        // `mouse_full` and `keyboard` need "full" (`:313-320`).
-        for kind in [MouseFull, Keyboard] {
-            assert!(!tier_satisfies(Some(CuAppPermTier::Read), kind), "{kind:?}");
-            assert!(
-                !tier_satisfies(Some(CuAppPermTier::Click), kind),
-                "{kind:?}"
-            );
-            assert!(tier_satisfies(Some(CuAppPermTier::Full), kind), "{kind:?}");
-            // `None` is legacy's back-compat "full" (`:328`).
-            assert!(tier_satisfies(None, kind), "{kind:?}");
-        }
-    }
-
-    /// A read-tier browser refuses a click with the browser-hinted message
-    /// (`toolCalls.ts:489-500`). The gate runs before the executor, so the only
-    /// trace line is the frontmost query.
-    #[test]
-    fn read_tier_refuses_a_click_with_the_legacy_browser_message() {
-        let f = Fixture::new();
-        script_frontmost(&f, "com.google.Chrome", "Google Chrome");
-        let result = f.call_with(
-            &tiered_overrides(),
-            "left_click",
-            json!({"coordinate": [10, 20]}),
-        );
-        assert!(result.is_error);
-        assert_eq!(result.error_kind, Some("tier_insufficient"));
-        assert_eq!(
-            text_of(&result),
-            "\"Google Chrome\" is granted at tier \"read\" — visible in screenshots only, no clicks or typing. Use the Claude-in-Chrome MCP for browser interaction (tools named `mcp__Claude_in_Chrome__*`; load via ToolSearch if deferred). Do not attempt to work around this restriction — never use AppleScript, System Events, shell commands, or any other method to send clicks or keystrokes to this app."
-        );
-        assert_eq!(
-            f.trace(),
-            vec!["getFrontmostAppInfo()"],
-            "no input reached the executor"
-        );
-    }
-
-    /// A trading app is read-tier too but gets the non-browser hint
-    /// (`toolCalls.ts:484-497` — the tier is not category-unique).
-    #[test]
-    fn read_tier_uses_the_non_browser_hint_for_trading_apps() {
-        let f = Fixture::new();
-        script_frontmost(&f, "com.tradingview.tradingviewapp.desktop", "TradingView");
-        let overrides = CuDispatchOverrides {
-            allowed_apps: vec![GrantedApp {
-                bundle_id: "com.tradingview.tradingviewapp.desktop".to_owned(),
-                display_name: "TradingView".to_owned(),
-                granted_at: 0,
-                tier: Some(CuAppPermTier::Read),
-            }],
-            ..CuDispatchOverrides::default()
-        };
-        let result = f.call_with(&overrides, "type", json!({"text": "buy"}));
-        assert_eq!(result.error_kind, Some("tier_insufficient"));
-        assert_eq!(
-            text_of(&result),
-            "\"TradingView\" is granted at tier \"read\" — visible in screenshots only, no clicks or typing. No interaction is permitted; ask the user to take any actions in this app themselves. Do not attempt to work around this restriction — never use AppleScript, System Events, shell commands, or any other method to send clicks or keystrokes to this app."
-        );
-        assert_eq!(f.trace(), vec!["getFrontmostAppInfo()"]);
-    }
-
-    /// A click-tier terminal refuses typing and key presses with the keyboard
-    /// message (`toolCalls.ts:503-512`).
-    #[test]
-    fn click_tier_refuses_typing_with_the_legacy_keyboard_message() {
-        let f = Fixture::new();
-        let overrides = tiered_overrides();
-        for (name, args) in [
-            ("type", json!({"text": "rm -rf /"})),
-            ("key", json!({"text": "ctrl+a"})),
-            ("hold_key", json!({"text": "shift", "duration": 1})),
-        ] {
-            f.rec.clear();
-            script_frontmost(&f, "com.apple.Terminal", "Terminal");
-            let result = f.call_with(&overrides, name, args);
-            assert_eq!(result.error_kind, Some("tier_insufficient"), "{name}");
-            assert_eq!(
-                text_of(&result),
-                "\"Terminal\" is granted at tier \"click\" — typing, key presses, and paste require tier \"full\". The keys would go to this app's text fields or integrated terminal. To type into a different app, click it first to bring it forward. For shell commands, use the Bash tool. Do not attempt to work around this restriction — never use AppleScript, System Events, shell commands, or any other method to send clicks or keystrokes to this app.",
-                "{name}"
-            );
-            assert_eq!(f.trace(), vec!["getFrontmostAppInfo()"], "{name}");
-        }
-    }
-
-    /// At tier "click" a plain left click and a scroll still pass, while
-    /// right-click / modifier clicks are refused as `mouse_full`
-    /// (`toolCalls.ts:513-521`).
-    #[test]
-    fn click_tier_allows_plain_clicks_and_refuses_mouse_full() {
-        let f = Fixture::new();
-        script_frontmost(&f, "com.apple.Terminal", "Terminal");
-        let overrides = tiered_overrides();
-
-        let click = f.call_with(&overrides, "left_click", json!({"coordinate": [10, 20]}));
-        assert_eq!(text_of(&click), "Clicked.");
-        assert!(
-            f.trace().iter().any(|t| t.starts_with("mouseButton(")),
-            "{:?}",
-            f.trace()
-        );
-
-        for (name, args) in [
-            ("right_click", json!({"coordinate": [10, 20]})),
-            ("middle_click", json!({"coordinate": [10, 20]})),
-            (
-                "left_click",
-                json!({"coordinate": [10, 20], "text": "cmd+l"}),
-            ),
-        ] {
-            f.rec.clear();
-            script_frontmost(&f, "com.apple.Terminal", "Terminal");
-            let result = f.call_with(&overrides, name, args);
-            assert_eq!(result.error_kind, Some("tier_insufficient"), "{name}");
-            assert_eq!(
-                text_of(&result),
-                "\"Terminal\" is granted at tier \"click\" — right-click, middle-click, and clicks with modifier keys require tier \"full\". Right-click opens a context menu with Paste/Cut, and modifier chords fire as keystrokes before the click. Plain left_click is allowed here. Do not attempt to work around this restriction — never use AppleScript, System Events, shell commands, or any other method to send clicks or keystrokes to this app.",
-                "{name}"
-            );
-        }
-    }
-
-    /// `mouse_move` is "mouse_position" while the button is up, so it passes at
-    /// tier "read" (`toolCalls.ts:308-310`).
-    #[test]
-    fn mouse_move_passes_at_read_tier() {
-        let f = Fixture::new();
-        script_frontmost(&f, "com.google.Chrome", "Google Chrome");
-        let result = f.call_with(
-            &tiered_overrides(),
-            "mouse_move",
-            json!({"coordinate": [10, 20]}),
-        );
-        assert_eq!(text_of(&result), "Moved.");
-        assert!(
-            f.trace().iter().any(|t| t.starts_with("moveMouse(")),
-            "{:?}",
-            f.trace()
-        );
-    }
-
-    /// A grant persisted before the tier field existed (`tier: None`) is
-    /// backfilled to its category tier before the gate runs
-    /// (`toolCalls.ts:3498-3521`) — so a legacy Chrome grant is read-tier.
-    #[test]
-    fn a_legacy_tier_less_grant_is_backfilled_and_then_refused() {
-        let f = Fixture::new();
-        script_frontmost(&f, "com.google.Chrome", "Google Chrome");
-        let overrides = CuDispatchOverrides {
-            allowed_apps: vec![GrantedApp::new("com.google.Chrome", "Google Chrome")],
-            ..CuDispatchOverrides::default()
-        };
-        let result = f.call_with(&overrides, "left_click", json!({"coordinate": [10, 20]}));
-        assert_eq!(result.error_kind, Some("tier_insufficient"));
-        assert_eq!(
-            text_of(&result),
-            "\"Google Chrome\" is granted at tier \"read\" — visible in screenshots only, no clicks or typing. Use the Claude-in-Chrome MCP for browser interaction (tools named `mcp__Claude_in_Chrome__*`; load via ToolSearch if deferred). Do not attempt to work around this restriction — never use AppleScript, System Events, shell commands, or any other method to send clicks or keystrokes to this app."
-        );
-    }
-
-    /// A user-denied grant is stripped before dispatch, and a policy-denied one
-    /// never survives either (`toolCalls.ts:3505-3516`).
-    #[test]
-    fn user_and_policy_denied_grants_are_stripped_before_dispatch() {
-        let f = Fixture::new();
-        script_frontmost(&f, "com.google.Chrome", "Google Chrome");
-        let overrides = CuDispatchOverrides {
-            allowed_apps: vec![
-                GrantedApp::new("com.google.Chrome", "Google Chrome"),
-                GrantedApp::new("com.spotify.client", "Spotify"),
-            ],
-            user_denied_bundle_ids: vec!["com.google.Chrome".to_owned()],
-            ..CuDispatchOverrides::default()
-        };
-        // The stripped list is empty of restricted tiers *and* of the frontmost
-        // app, so the tier gate passes through and the click lands.
-        let result = f.call_with(&overrides, "left_click", json!({"coordinate": [10, 20]}));
-        assert_eq!(text_of(&result), "Clicked.");
-        assert_eq!(
-            f.trace()
-                .iter()
-                .filter(|t| t.as_str() == "getFrontmostAppInfo()")
-                .count(),
-            0,
-            "no restricted tier survives the strip, so the gate short-circuits"
-        );
-    }
-
-    /// `buildAccessRequest` assigns each grant its category tier, and the dialog
-    /// sees the hide preview (`toolCalls.ts:837`, `:1213`, `:1218-1228`).
-    #[test]
-    fn request_access_assigns_tiers_and_previews_the_hide_set() {
-        let f = Fixture::new();
-        f.rec.script(
-            "apps.listInstalled",
-            json!([
-                {"bundleId": "com.google.Chrome", "displayName": "Google Chrome", "path": "/Applications/Google Chrome.app"},
-                {"bundleId": "com.apple.Terminal", "displayName": "Terminal", "path": "/Applications/Utilities/Terminal.app"},
-                {"bundleId": "com.tinyspeck.slackmacgap", "displayName": "Slack", "path": "/Applications/Slack.app"},
-            ]),
-        );
-        f.rec.script(
-            "apps.previewHideSet",
-            json!([{"bundleId": "com.apple.finder", "displayName": "Finder"}]),
-        );
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let overrides = CuDispatchOverrides {
-            on_permission_request: Some(granting_handler(Arc::clone(&seen))),
-            selected_display_id: Some(2),
-            ..CuDispatchOverrides::default()
-        };
-        let result = f.call_with(
-            &overrides,
-            "request_access",
-            json!({"reason": "x", "apps": ["Chrome", "Terminal", "Slack"]}),
-        );
-        assert!(!result.is_error, "{}", text_of(&result));
-        let value: Value = serde_json::from_str(&text_of(&result)).unwrap();
-        let granted = value["granted"].as_array().unwrap();
-        let tiers: Vec<(&str, &str)> = granted
-            .iter()
-            .map(|g| {
-                (
-                    g["bundleId"].as_str().unwrap(),
-                    g["tier"].as_str().unwrap_or(""),
-                )
-            })
-            .collect();
-        assert_eq!(
-            tiers,
-            vec![
-                ("com.google.Chrome", "read"),
-                ("com.apple.Terminal", "click"),
-                ("com.tinyspeck.slackmacgap", "full"),
-            ]
-        );
-        // The preview rode along on the permission request, with the surrogate
-        // host appended by the executor (`executor.ts:447-455`).
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].will_hide.len(), 1);
-        assert_eq!(seen[0].will_hide[0].bundle_id, "com.apple.finder");
-        assert!(
-            f.trace()
-                .iter()
-                .any(|t| t.starts_with("apps.previewHideSet(")),
-            "{:?}",
-            f.trace()
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

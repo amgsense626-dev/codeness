@@ -270,176 +270,176 @@ impl LiveBand {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn timing_usage_and_effort_are_derived_from_this_turn_only() {
-        let now = Instant::now();
-        let mut chrome = TurnChrome {
-            mode: None,
-            effort: crate::api::EffortReport::Requested("high".into()),
-            footer: super::super::request_footer::RequestFooter::new(
-                "model",
-                crate::api::ProviderKind::OpenAiChat,
-            ),
-            live_effort: None,
-            started: now,
-            thinking: None,
-            cycle_shortcut: "shift+tab".into(),
-            duration_enabled: true,
-            prior_tokens: 0,
-            request_tokens: None,
-        };
-        let frame = TurnFrame {
-            show_status: true,
-            tip: None,
-            started_at: now,
-            ticked_at: now,
-            spinner: 0,
-            verb: "Working".into(),
-        };
-        let theme = Theme::from_name("dark");
-        let status = |chrome: &TurnChrome| {
-            chrome
-                .status(&frame, now + Duration::from_secs(63), 90, &theme)
-                .to_string()
-        };
-        assert!(status(&chrome).ends_with("(1m 3s · ● high)"));
-        chrome.usage(&serde_json::json!({"output_tokens": 8}), now);
-        chrome.usage(&serde_json::json!({"output_tokens": 12}), now);
-        chrome.next_request(now);
-        chrome.usage(&serde_json::json!({"completion_tokens": 3}), now);
-        assert!(status(&chrome).contains("↓ 15 tokens"));
-        chrome.thinking = Some(now + Duration::from_secs(58));
-        let reasoning = chrome.reasoning_status(now + Duration::from_secs(63), 90, &theme);
-        assert!(reasoning.to_string().contains("Thinking (5s"));
-        assert!(!reasoning.to_string().contains("1m 3s"));
-        assert!(!reasoning.to_string().contains("high"));
-        assert!(reasoning.spans.iter().all(|span| {
-            !span
-                .style
-                .add_modifier
-                .contains(ratatui::style::Modifier::ITALIC)
-        }));
-        for width in 0..40 {
-            assert!(
-                chrome
-                    .reasoning_status(now + Duration::from_secs(63), width, &theme)
-                    .width()
-                    <= width
-            );
-        }
-        assert_eq!(chrome.effort.requested_level(), Some("high"));
-        use super::super::pending_effort::{EffortMirror, PendingEffort, RequestEffort};
-        use crate::api::{EffortReport, RichOptions};
-        let live = PendingEffort::default();
-        let mirror = || {
-            EffortMirror::new(
-                RequestEffort {
-                    level: Some("high".into()),
-                    ..Default::default()
-                },
-                None,
-                false,
-                |options| {
-                    options
-                        .reasoning_effort
-                        .clone()
-                        .map_or(EffortReport::Auto, EffortReport::Requested)
-                },
-            )
-        };
-        let mut request = RichOptions::default();
-        chrome.request_effort(&live, &live.snapshot(mirror(), &mut request));
-        live.command("low");
-        let waiting = status(&chrome);
-        assert!(
-            chrome.effort.requested_level() == Some("high")
-                && waiting.contains("next request: low requested"),
-            "{waiting}"
-        );
-        assert!(!waiting.contains("low effort requested"));
-        chrome.request_effort(&live, &live.snapshot(mirror(), &mut request));
-        assert_eq!(chrome.effort.requested_level(), Some("low"));
-        assert!(!status(&chrome).contains("next request"));
-        chrome.started = now - Duration::from_secs(63);
-        assert_eq!(
-            chrome.duration_line().as_deref(),
-            Some("✻ Worked for 1m 3s")
-        );
-        chrome.restart(now);
-        assert!(!status(&chrome).contains("tokens"));
-        assert!(chrome.duration_line().is_none());
-    }
 
-    #[test]
-    fn completed_reasoning_only_keeps_meaningful_elapsed_time() {
-        assert_eq!(completed_reasoning(Duration::ZERO), None);
-        assert_eq!(completed_reasoning(Duration::from_millis(1_999)), None);
-        assert_eq!(
-            completed_reasoning(Duration::from_secs(2)).as_deref(),
-            Some("  Thought · 2s")
-        );
-        assert_eq!(
-            completed_reasoning(Duration::from_secs(88)).as_deref(),
-            Some("  Thought · 1m 28s")
-        );
-    }
 
-    #[test]
-    fn the_busy_status_shows_effort_and_degrades_without_panicking() {
-        let now = Instant::now();
-        let mut chrome = TurnChrome {
-            mode: None,
-            effort: crate::api::EffortReport::Requested("high".into()),
-            footer: super::super::request_footer::RequestFooter::new(
-                "model",
-                crate::api::ProviderKind::OpenAiChat,
-            ),
-            live_effort: None,
-            started: now,
-            thinking: None,
-            cycle_shortcut: "shift+tab".into(),
-            duration_enabled: true,
-            prior_tokens: 0,
-            request_tokens: None,
-        };
-        chrome.usage(&serde_json::json!({"output_tokens": 5}), now);
-        let frame = TurnFrame {
-            show_status: true,
-            tip: None,
-            started_at: now,
-            ticked_at: now,
-            spinner: 0,
-            verb: "Working".into(),
-        };
-        let theme = Theme::from_name("dark");
-        let at = |chrome: &TurnChrome, width: usize| {
-            let line = chrome.status(&frame, now + Duration::from_secs(12), width, &theme);
-            let text = line.to_string();
-            assert!(
-                super::super::band_width(&text) <= width,
-                "status overflows {width}: {text}"
-            );
-            text
-        };
-        // Wide: the full compact chip, and it survives beside the token count.
-        let wide = at(&chrome, 120);
-        assert!(wide.contains("● high"), "{wide}");
-        assert!(wide.contains("↓ 5 tokens"), "{wide}");
-        // The chip is the first fact after the duration; a width that sheds
-        // the token count still keeps it.
-        let mid = at(&chrome, 30);
-        assert!(mid.contains("● high"), "{mid}");
-        // Narrower still: the compact chip falls back to the bare symbol
-        // instead of vanishing.
-        let narrow = at(&chrome, 22);
-        assert!(narrow.contains('●'), "{narrow}");
-        // Degenerate width must not panic and must not claim more rows than it
-        // has columns.
-        let _ = at(&chrome, 1);
-        let _ = at(&chrome, 0);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

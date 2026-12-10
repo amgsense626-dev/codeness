@@ -610,285 +610,285 @@ fn provider_format(entry: &ProviderCatalogEntry) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::ProviderCatalogBackend;
 
-    fn plain_rows(rendered: &ui::Rendered) -> Vec<String> {
-        ui::lines(&rendered.buffer)
-            .iter()
-            .map(|row| crate::tty::strip_ansi_sequences(row))
-            .collect()
-    }
 
-    fn catalog() -> ProviderCatalog {
-        ProviderCatalog {
-            backend: ProviderCatalogBackend::Native,
-            current_provider_id: Some("one".to_owned()),
-            providers: vec![ProviderCatalogEntry {
-                id: "one".to_owned(),
-                name: "Provider 1".to_owned(),
-                api_format: ApiFormat::Openai,
-                provider: Some(ProviderKind::OpenAiChat),
-                base_url: Some("http://127.0.0.1:9/v1".to_owned()),
-                model: Some("demo".to_owned()),
-                saved_models: vec!["demo".to_owned()],
-                has_api_key: true,
-            }],
-        }
-    }
 
-    #[test]
-    fn list_formats_openai_by_api_format_when_the_kind_field_is_absent() {
-        let mut catalog = catalog();
-        let mut entry = catalog.providers.remove(0);
-        entry.provider = None;
-        entry.api_format = ApiFormat::Openai;
-        assert_eq!(provider_list_format(&entry), "OpenAI-compatible");
-        assert_eq!(provider_format(&entry), "OpenAI Chat Completions");
-        entry.api_format = ApiFormat::OpenaiResponses;
-        assert_eq!(provider_list_format(&entry), "OpenAI-compatible");
-    }
 
-    #[test]
-    fn list_enters_detail_and_exposes_every_legacy_field() {
-        let mut state = ProviderManagerState::new(catalog());
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            ProviderManagerOutcome::Redraw
-        );
-        assert!(matches!(state.screen, ProviderManagerScreen::Detail(_)));
-        let rendered = state.render(100, &crate::tty::theme::Theme::from_name("dark"));
-        let rows = plain_rows(&rendered);
-        let text = rows.join("\n");
-        for expected in [
-            "Name: Provider 1",
-            "API format:",
-            "Base URL:",
-            "API Key: Configured",
-            "Default model: demo",
-            "Delete provider",
-            "Enter to confirm · Esc to cancel",
-        ] {
-            assert!(text.contains(expected), "{expected} missing from {text}");
-        }
-        assert_eq!(rows[0], "", "Pane's paddingTop");
-        assert!(
-            rows[1].chars().all(|character| character == '─'),
-            "{rows:?}"
-        );
-        assert!(rows[2].starts_with("  Provider 1"), "{rows:?}");
-    }
 
-    #[test]
-    fn list_and_confirm_pages_use_doge_indexes_and_delete_copy() {
-        let mut state = ProviderManagerState::new(catalog());
-        let rendered = state.render(100, &crate::tty::theme::Theme::from_name("dark"));
-        let text = plain_rows(&rendered).join("\n");
-        assert!(text.contains("❯ 1. Provider 1 *"), "{text}");
-        assert!(text.contains("#001 · OpenAI-compatible"), "{text}");
-        assert!(text.contains("2. Add Provider..."), "{text}");
 
-        state.show_detail("one");
-        for _ in 0..5 {
-            state.apply(OverlayKey::Down);
-        }
-        state.apply(OverlayKey::Submit);
-        let text =
-            plain_rows(&state.render(100, &crate::tty::theme::Theme::from_name("dark"))).join("\n");
-        assert!(text.contains("Delete Provider 1?"), "{text}");
-        assert!(text.contains("Delete provider"), "{text}");
-        assert!(text.contains("Remove this provider permanently"), "{text}");
-    }
 
-    #[test]
-    fn add_and_delete_are_actions_not_fake_local_writes() {
-        let mut state = ProviderManagerState::new(catalog());
-        state.apply(OverlayKey::Down);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            ProviderManagerOutcome::Action(ProviderManagerAction::Add)
-        );
-        state.show_detail("one");
-        for _ in 0..5 {
-            state.apply(OverlayKey::Down);
-        }
-        state.apply(OverlayKey::Submit);
-        state.apply(OverlayKey::Down);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            ProviderManagerOutcome::Action(ProviderManagerAction::Delete {
-                provider_id: "one".to_owned()
-            })
-        );
-    }
 
-    #[test]
-    fn text_edit_preserves_the_typed_value_and_cancel_returns_to_detail() {
-        let mut state = ProviderManagerState::new(catalog());
-        state.show_detail("one");
-        state.apply(OverlayKey::Down);
-        state.apply(OverlayKey::Down);
-        state.apply(OverlayKey::Submit);
-        for _ in 0..64 {
-            state.apply(OverlayKey::Backspace);
-        }
-        for character in "new-url".chars() {
-            state.apply(OverlayKey::Char(character));
-        }
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            ProviderManagerOutcome::Action(ProviderManagerAction::Edit {
-                provider_id: "one".to_owned(),
-                field: ProviderManagerField::BaseUrl,
-                value: "new-url".to_owned(),
-            })
-        );
-        state.apply(OverlayKey::Cancel);
-        assert!(matches!(state.screen, ProviderManagerScreen::Detail(_)));
-    }
 
-    #[test]
-    fn provider_text_editor_accepts_pasted_text_and_treats_jk_as_text() {
-        let mut state = ProviderManagerState::new(catalog());
-        assert_eq!(state.insert_text("ignored"), ProviderManagerOutcome::Ignore);
-        state.show_detail("one");
-        state.apply(OverlayKey::Down);
-        state.apply(OverlayKey::Down);
-        state.apply(OverlayKey::Submit);
-        state.input.set_text("/v1/");
-        state.input.end();
-        state.input.move_left();
-        assert_eq!(state.insert_text("界jk"), ProviderManagerOutcome::Redraw);
-        assert_eq!(state.input.text(), "/v1界jk/");
-        assert_eq!(
-            state.apply(OverlayKey::Char('k')),
-            ProviderManagerOutcome::Redraw
-        );
-        assert_eq!(state.input.text(), "/v1界jkk/");
-        assert_eq!(
-            state.apply(OverlayKey::Char('j')),
-            ProviderManagerOutcome::Redraw
-        );
-        assert_eq!(state.input.text(), "/v1界jkkj/");
-    }
 
-    #[test]
-    fn host_routes_paste_only_to_the_active_provider_text_editor() {
-        use super::super::{HistoryStore, InputEvent, InteractiveOutcome, InteractiveState};
 
-        let now = std::time::Instant::now();
-        let mut catalog = catalog();
-        catalog.providers[0].base_url = None;
-        let mut state = InteractiveState::with_history(
-            HistoryStore::in_memory("project", Some("s".into())),
-            (100, 24),
-        );
-        state.provider_manager = Some(ProviderManagerState::new(catalog));
-        assert_eq!(
-            state.apply(InputEvent::Paste("ignored".into()), now),
-            InteractiveOutcome::Ignore
-        );
-        for event in [
-            InputEvent::Submit,
-            InputEvent::Down,
-            InputEvent::Down,
-            InputEvent::Submit,
-        ] {
-            state.apply(event, now);
-        }
-        assert_eq!(
-            state.apply(InputEvent::Paste("one\ntwo".into()), now),
-            InteractiveOutcome::Ignore
-        );
-        let url = "http://127.0.0.1:9/v1";
-        assert_eq!(
-            state.apply(InputEvent::Paste(url.into()), now),
-            InteractiveOutcome::Redraw
-        );
-        assert_eq!(
-            state.apply(InputEvent::Submit, now),
-            InteractiveOutcome::ProviderManager(ProviderManagerAction::Edit {
-                provider_id: "one".into(),
-                field: ProviderManagerField::BaseUrl,
-                value: url.into(),
-            })
-        );
-    }
 
-    #[test]
-    fn edit_card_closes_its_right_border_and_indents_its_footer() {
-        let mut state = ProviderManagerState::new(catalog());
-        state.show_detail("one");
-        state.apply(OverlayKey::Submit);
-        let rendered = state.render(100, &crate::tty::theme::Theme::from_name("dark"));
-        let rows = plain_rows(&rendered);
-        let top = rows
-            .iter()
-            .position(|row| row.trim_start().starts_with('╭'))
-            .expect("edit card top border");
-        assert!(rows[top].ends_with('╮'), "{rows:?}");
-        assert_eq!(rows[top].chars().count(), 98, "{rows:?}");
-        assert!(rows[top + 1].ends_with('│'), "{rows:?}");
-        assert_eq!(rows[top + 1].chars().count(), 98, "{rows:?}");
-        assert!(rows[top + 2].ends_with('╯'), "{rows:?}");
-        assert_eq!(rows[top + 3], "");
-        assert_eq!(rows[top + 4], "  Enter to save · Esc to cancel");
-    }
 
-    #[test]
-    fn api_key_edit_prefills_the_stored_value_and_masks_it() {
-        struct EnvRestore(Option<std::ffi::OsString>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                unsafe {
-                    match &self.0 {
-                        Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
-                        None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
-                    }
-                }
-            }
-        }
 
-        let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore(std::env::var_os("CLAUDE_CONFIG_DIR"));
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(".credentials.json"),
-            serde_json::json!({
-                "customApiEndpoint": {
-                    "providers": [{"id": "one", "apiKey": "stored-secret-key"}]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        unsafe {
-            std::env::set_var("CLAUDE_CONFIG_DIR", dir.path());
-        }
 
-        let mut catalog = catalog();
-        catalog.backend = ProviderCatalogBackend::Doge;
-        let mut state = ProviderManagerState::new(catalog);
-        state.show_detail("one");
-        for _ in 0..3 {
-            state.apply(OverlayKey::Down);
-        }
-        state.apply(OverlayKey::Submit);
 
-        assert_eq!(state.input.text(), "stored-secret-key");
-        let text =
-            plain_rows(&state.render(100, &crate::tty::theme::Theme::from_name("dark"))).join("\n");
-        assert!(!text.contains("stored-secret-key"), "{text}");
-        assert!(text.contains("••••••••••••••••"), "{text}");
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            ProviderManagerOutcome::Action(ProviderManagerAction::Edit {
-                provider_id: "one".to_owned(),
-                field: ProviderManagerField::ApiKey,
-                value: "stored-secret-key".to_owned(),
-            })
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

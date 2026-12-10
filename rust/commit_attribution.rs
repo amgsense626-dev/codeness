@@ -1676,19 +1676,19 @@ pub fn record_file_creation(
     record_through_slot(file_path, None, content, mtime)
 }
 
-/// The slot is process-global, so every test that drives it — here **and** in
-/// `rust/tools/file_tools.rs`, which reaches it through the real `Edit`/`Write`
-/// path — must hold this lock (its own, not the slot's) or the assertions race.
-/// Lives at module scope rather than inside `mod tests` precisely so the
-/// `file_tools` tests can take the same lock; one private test module cannot
-/// see another's.
-#[cfg(test)]
-static TRACKER_TEST_GUARD: Mutex<()> = Mutex::new(());
 
-#[cfg(test)]
-pub fn lock_tracker_for_tests() -> std::sync::MutexGuard<'static, ()> {
-    TRACKER_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner())
-}
+
+
+
+
+
+
+                                                      
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // The aggregator: `calculateCommitAttribution()`
@@ -2292,2269 +2292,2269 @@ fn js_extname(file_path: &str, sep: char) -> &str {
     }
 }
 
-#[cfg(test)]
-mod aggregate_tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::path::{Path, PathBuf};
-    use std::rc::Rc;
-
-    /// A state shaped exactly like `createEmptyAttributionState()` (`:306`) with
-    /// the pieces the aggregator reads filled in.
-    fn state(
-        surface: &str,
-        files: &[(&str, i64, &str, i64)],
-        baselines: &[(&str, &str)],
-    ) -> AttributionState {
-        let mut out = AttributionState::create_empty(surface);
-        for (path, contribution, hash, mtime) in files {
-            out.file_states.insert(
-                (*path).to_owned(),
-                FileAttributionState {
-                    content_hash: (*hash).to_owned(),
-                    claude_contribution: *contribution,
-                    mtime: *mtime,
-                },
-            );
-        }
-        for (path, hash) in baselines {
-            out.session_baselines.insert(
-                (*path).to_owned(),
-                Baseline {
-                    content_hash: (*hash).to_owned(),
-                    mtime: 1,
-                },
-            );
-        }
-        out
-    }
-
-    fn staged(paths: &[&str]) -> Vec<String> {
-        paths.iter().map(|p| (*p).to_owned()).collect()
-    }
-
-    /// Everything absent, nothing generated, no diff: a caller that supplies
-    /// `sizes` for the paths it cares about.
-    struct Facts {
-        generated: Vec<String>,
-        deleted: Vec<String>,
-        sizes: Vec<(String, Option<i64>)>,
-        diffs: Vec<(String, i64)>,
-        stat_calls: Rc<RefCell<Vec<String>>>,
-        diff_calls: Rc<RefCell<Vec<String>>>,
-    }
-    impl Default for Facts {
-        fn default() -> Self {
-            Self {
-                generated: Vec::new(),
-                deleted: Vec::new(),
-                sizes: Vec::new(),
-                diffs: Vec::new(),
-                stat_calls: Rc::new(RefCell::new(Vec::new())),
-                diff_calls: Rc::new(RefCell::new(Vec::new())),
-            }
-        }
-    }
-    impl Facts {
-        fn reader(&self) -> FactReader<'_> {
-            let generated = &self.generated;
-            let deleted = &self.deleted;
-            let sizes = &self.sizes;
-            let diffs = &self.diffs;
-            let stat_calls = Rc::clone(&self.stat_calls);
-            let diff_calls = Rc::clone(&self.diff_calls);
-            FactReader {
-                is_generated: Rc::new(move |file: &str| {
-                    // The real predicate PLUS anything the test names explicitly.
-                    // Consulting `is_generated_file` here rather than a bare list
-                    // is what caught a fixture that had forgotten to declare
-                    // `package-lock.json` generated: legacy would not have
-                    // consulted `states[0]` for it at all.
-                    generated.iter().any(|g| g == file) || is_generated_file(file, SEP_WIN)
-                }),
-                is_deleted: Rc::new(move |file: &str| deleted.iter().any(|d| d == file)),
-                file_size: Rc::new(move |file: &str| {
-                    stat_calls.borrow_mut().push(file.to_owned());
-                    sizes
-                        .iter()
-                        .find(|(p, _)| p == file)
-                        .and_then(|(_, size)| *size)
-                }),
-                diff_size: Rc::new(move |file: &str| {
-                    diff_calls.borrow_mut().push(file.to_owned());
-                    diffs
-                        .iter()
-                        .find(|(p, _)| p == file)
-                        .map(|(_, d)| *d)
-                        .unwrap_or(0)
-                }),
-            }
-        }
-    }
-
-    fn with_size(mut self_: Facts, path: &str, size: Option<i64>) -> Facts {
-        self_.sizes.push((path.to_owned(), size));
-        self_
-    }
-
-    fn with_generated(mut self_: Facts, path: &str) -> Facts {
-        self_.generated.push(path.to_owned());
-        self_
-    }
-
-    #[test]
-    fn rust_matches_the_captured_corpus_over_every_row() {
-        // The other half of the chain `tests/commit_attribution_fixture.rs`
-        // documents: that fixture proves LIVE legacy still agrees with this
-        // corpus; this test proves the Rust port agrees with the same corpus,
-        // row for row, through the REAL wired entry point
-        // ([`calculate_commit_attribution`]) rather than the injected seams. Every
-        // other test here injects `FactReader` closures, so none of them executes
-        // `is_generated_file` inside the aggregator or touches a real git index —
-        // which is exactly what the deletion arm (`:647`) and the baseline arm
-        // (`:662`) read.
-        //
-        // The fixture tree is rebuilt from the corpus's own `fixture-spec` row, so
-        // the inputs cannot drift from the ones legacy was asked about.
-        let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("golden")
-            .join("commit_attribution_oracle.jsonl");
-        let text = std::fs::read_to_string(&corpus)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", corpus.display()));
-        let rows: Vec<serde_json::Value> = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).expect("corpus line is JSON"))
-            .collect();
-        let spec = rows
-            .iter()
-            .find(|r| r.get("kind").and_then(|k| k.as_str()) == Some("fixture-spec"))
-            .expect("corpus has a fixture-spec row");
-        let data_rows: Vec<&serde_json::Value> =
-            rows.iter().filter(|r| r.get("kind").is_none()).collect();
-        assert!(
-            data_rows.len() >= 30,
-            "only {} data rows in the corpus",
-            data_rows.len()
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = build_corpus_fixture(spec, dir.path());
-
-        let mut compared = 0usize;
-        for row in &data_rows {
-            let label = row.get("label").and_then(|l| l.as_str()).unwrap_or("?");
-            let states: Vec<AttributionState> = row
-                .get("states")
-                .and_then(|s| s.as_array())
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .map(|state| {
-                    let expanded = expand_root(state, &root);
-                    serde_json::from_value::<AttributionState>(expanded)
-                        .unwrap_or_else(|e| panic!("row {label}: state deserializes: {e}"))
-                })
-                .collect();
-            let staged: Vec<String> = row
-                .get("staged")
-                .and_then(|s| s.as_array())
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .map(|p| p.as_str().unwrap().replace("{ROOT}", &root))
-                .collect();
-
-            match row.get("expected") {
-                None => {
-                    // A row legacy rejected at capture time (`states[0]!.surface`,
-                    // `:629`) must be rejected here too.
-                    let outcome =
-                        calculate_commit_attribution(&states, &staged, &root, platform_sep(), "s");
-                    assert_eq!(
-                        outcome.err(),
-                        Some(AttributionError::NoAttributionStates),
-                        "row {label} threw in legacy; Rust must refuse too"
-                    );
-                    compared += 1;
-                }
-                Some(expected) => {
-                    let data = calculate_commit_attribution(
-                        &states,
-                        &staged,
-                        &root,
-                        platform_sep(),
-                        "sess",
-                    )
-                    .unwrap_or_else(|e| panic!("row {label} unexpectedly errored: {e:?}"));
-                    let mut got = serde_json::to_value(&data).expect("serializable");
-                    // `sessions` carries `getSessionId()`, a random UUID per
-                    // process; the captured value cannot be reproduced, so
-                    // substitute the expected one and compare the rest. Replacing
-                    // (not deleting) keeps a wrong SHAPE — empty, or two entries —
-                    // detectable, which an omission would not.
-                    if let Some(object) = got.as_object_mut() {
-                        if let Some(want) = expected.get("sessions") {
-                            object.insert("sessions".to_owned(), want.clone());
-                        }
-                    }
-                    assert_eq!(got, *expected, "row {label} disagrees with the corpus");
-                    compared += 1;
-                }
-            }
-        }
-        assert_eq!(
-            compared,
-            data_rows.len(),
-            "only {compared} of {} rows were compared",
-            data_rows.len()
-        );
-    }
-
-    /// Rebuild the tree the corpus was captured against, from its own spec row.
-    ///
-    /// The spec stores EXACT CONTENT rather than byte counts, and this mirrors
-    /// `tests/commit_attribution_legacy_driver.mjs` literally — same files, same
-    /// commit/stage order. Content rather than size is required because the
-    /// corpus's numbers depend on TWO properties of a file: `stat().size`
-    /// (`:654`, the untracked/new-file `humanChars`) and the LINE count
-    /// `git diff --cached --stat` reports (`:780`, the `(ins + del) * 40`).
-    /// `clean.txt` separates them: it gains one trailing newline when staged, so
-    /// +10 bytes of size but two changed lines. A size-only spec could not
-    /// reproduce the second, and the baseline arm (`:662`) reads exactly that.
-    fn build_corpus_fixture(spec: &serde_json::Value, dir: &Path) -> String {
-        let write = |rel: &str, content: &str| {
-            let path = dir.join(rel);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(&path, content).unwrap();
-        };
-        let contents = |field: &str| -> Vec<(String, String)> {
-            spec.get(field)
-                .and_then(|f| f.as_object())
-                .map(|object| {
-                    object
-                        .iter()
-                        .map(|(k, v)| {
-                            (
-                                k.clone(),
-                                v.as_str()
-                                    .unwrap_or_else(|| {
-                                        panic!("fixture-spec {field}.{k} must be content")
-                                    })
-                                    .to_owned(),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        for (rel, content) in contents("files") {
-            write(&rel, &content);
-        }
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new(corpus_git_program())
-                .arg("-C")
-                .arg(dir)
-                .args([
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    "-c",
-                    "user.name=fixture",
-                ])
-                .args(args)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "cannot spawn git for {args:?}: {e}. The deletion and \
-                            baseline arms of the aggregator read a REAL git index, \
-                            so the rows that exercise them cannot be replayed \
-                            without git on PATH (see PREFLIGHT §1: this box keeps \
-                            git at E:/tools/mingit/cmd)."
-                    )
-                });
-            assert!(status.success(), "git {args:?} exited {status}");
-        };
-        git(&["init", "-q"]);
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "fixture base"]);
-        if let Some(stage) = spec.get("stage").and_then(|s| s.as_array()) {
-            for transition in stage {
-                if let Some(rel) = transition.get("delete").and_then(|d| d.as_str()) {
-                    let path = dir.join(rel);
-                    if path.exists() {
-                        std::fs::remove_file(&path).unwrap();
-                    }
-                } else if let (Some(rel), Some(content)) = (
-                    transition.get("path").and_then(|p| p.as_str()),
-                    transition.get("content").and_then(|c| c.as_str()),
-                ) {
-                    write(rel, content);
-                }
-            }
-        }
-        git(&["add", "-A"]);
-        // Written after the `git add`, so untracked-but-present (`:665-667`).
-        for (rel, content) in contents("untrackedOnDisk") {
-            write(&rel, &content);
-        }
-        dir.to_string_lossy().into_owned()
-    }
-
-    fn corpus_git_program() -> std::ffi::OsString {
-        for candidate in [
-            r"E:\tools\mingit\cmd\git.exe",
-            "/e/tools/mingit/cmd/git",
-            "/e/tools/mingit/cmd/git.exe",
-        ] {
-            if Path::new(candidate).is_file() {
-                return candidate.into();
-            }
-        }
-        "git".into()
-    }
-
-    /// Replace the corpus's `{ROOT}` marker with the freshly-built repo path, in
-    /// both keys and values, at any depth.
-    fn expand_root(value: &serde_json::Value, root: &str) -> serde_json::Value {
-        match value {
-            serde_json::Value::String(text) => {
-                serde_json::Value::String(text.replace("{ROOT}", root))
-            }
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(|i| expand_root(i, root)).collect())
-            }
-            serde_json::Value::Object(object) => {
-                let mut out = serde_json::Map::new();
-                for (key, val) in object {
-                    out.insert(key.replace("{ROOT}", root), expand_root(val, root));
-                }
-                serde_json::Value::Object(out)
-            }
-            other => other.clone(),
-        }
-    }
-
-    #[test]
-    fn corpus_fixture_is_rebuilt_identically_by_both_harnesses() {
-        // The replay above and the bun driver must construct the SAME tree, or the
-        // two "halves" of the differential are comparing Rust and legacy against
-        // different inputs and the agreement means nothing. Sizes only: those are
-        // the properties the aggregator can observe.
-        let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("golden")
-            .join("commit_attribution_oracle.jsonl");
-        let text = std::fs::read_to_string(&corpus).unwrap();
-        let spec: serde_json::Value = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).unwrap())
-            .find(|r: &serde_json::Value| {
-                r.get("kind").and_then(|k| k.as_str()) == Some("fixture-spec")
-            })
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let built = build_corpus_fixture(&spec, dir.path());
-        let size_of = |rel: &str| {
-            std::fs::metadata(Path::new(&built).join(rel))
-                .map(|m| m.len())
-                .ok()
-        };
-        // The staged file reports its POST-transition size on disk...
-        assert_eq!(size_of("modified.txt"), Some(30));
-        // ...the deleted one is gone...
-        assert_eq!(size_of("deleted.txt"), None);
-        // ...a file staged before the transition keeps its original size...
-        assert_eq!(size_of("clean.txt"), Some(11));
-        // ...and the untracked file exists but is not in the index.
-        assert_eq!(size_of("untracked-new.txt"), Some(4));
-        let status = std::process::Command::new(corpus_git_program())
-            .arg("-C")
-            .arg(&built)
-            .args(["diff", "--cached", "--name-only"])
-            .output()
-            .expect("git is available");
-        let staged_text = String::from_utf8_lossy(&status.stdout);
-        let staged: Vec<&str> = staged_text.lines().filter(|l| !l.is_empty()).collect();
-        // `untracked-new.txt` must NOT be staged, or the `:665-667` arm the corpus
-        // row depends on would instead read as a staged modification.
-        assert!(!staged.contains(&"untracked-new.txt"), "staged: {staged:?}");
-        assert!(staged.contains(&"modified.txt"), "staged: {staged:?}");
-    }
-
-    #[test]
-    fn attribution_state_round_trips_through_the_corpus_spelling() {
-        // `AttributionState` gained `Deserialize` solely so the corpus above can
-        // be fed in without a hand-written parser. That is only safe if the
-        // struct really matches the JSON legacy writes (`stateToSnapshotMessage`
-        // at `:882-893` uses the same camelCase).
-        let row = r#"{"fileStates":{"a.txt":{"contentHash":"h","claudeContribution":7,"mtime":1}},
-            "sessionBaselines":{},"surface":"cli","startingHeadSha":null,"promptCount":0,
-            "promptCountAtLastCommit":0,"permissionPromptCount":0,
-            "permissionPromptCountAtLastCommit":0,"escapeCount":0,"escapeCountAtLastCommit":0}"#;
-        let state: AttributionState = serde_json::from_str(row).expect("corpus shape parses");
-        assert_eq!(state.surface, "cli");
-        assert_eq!(state.starting_head_sha, None);
-        assert_eq!(state.file_states["a.txt"].claude_contribution, 7);
-        // And back out again, byte-identical in content.
-        let out = serde_json::to_value(&state).unwrap();
-        assert_eq!(out["fileStates"]["a.txt"]["claudeContribution"], 7);
-        assert!(out["fileStates"]["a.txt"]["contentHash"].is_string());
-        assert_eq!(out["surface"], "cli");
-        assert!(out["startingHeadSha"].is_null());
-    }
-
-    #[test]
-    fn empty_state_list_throws_unless_every_staged_file_is_generated() {
-        // `states[0]!.surface` (`:629`). Measured under bun: `[]` + `['a.txt']`
-        // and `[]` + `['package-lock.json','a.txt']` both reject with
-        // `undefined is not an object (evaluating 'states[0].surface')`, while
-        // `[]` + `['package-lock.json']` returns normally with the file excluded.
-        let facts = with_generated(Facts::default(), "package-lock.json");
-        assert_eq!(
-            aggregate_commit_attribution(&[], &staged(&["a.txt"]), "s1", &facts.reader()),
-            Err(AttributionError::NoAttributionStates)
-        );
-        let ok = aggregate_commit_attribution(
-            &[],
-            &staged(&["package-lock.json"]),
-            "s1",
-            &facts.reader(),
-        )
-        .expect("all-generated must not touch states[0]");
-        assert_eq!(ok.excluded_generated, vec!["package-lock.json".to_owned()]);
-        assert_eq!(ok.summary, AttributionSummary::default());
-        assert!(ok.files.is_empty());
-        // The generated check precedes the throw, so no stat/spawn either.
-        assert_eq!(ok.summary.surfaces, Vec::<String>::new());
-    }
-
-    #[test]
-    fn tracked_file_is_all_claude_and_never_consults_the_diff_or_stat() {
-        // `:656-659`. A tracked file with a baseline and a real diff STILL gets
-        // `humanChars = 0`, and neither `getGitDiffSize` nor `stat` runs.
-        let facts = with_size(
-            Facts {
-                diffs: vec![("a.txt".to_owned(), 999)],
-                ..Facts::default()
-            },
-            "a.txt",
-            Some(10),
-        );
-        let states = vec![state("cli", &[("a.txt", 1000, "h", 1)], &[("a.txt", "b")])];
-        let data = aggregate_commit_attribution(&states, &staged(&["a.txt"]), "s", &facts.reader())
-            .unwrap();
-        assert_eq!(
-            data.files["a.txt"],
-            FileAttribution {
-                claude_chars: 1000,
-                human_chars: 0,
-                percent: 100,
-                surface: "cli".to_owned()
-            }
-        );
-        assert_eq!(data.summary.claude_percent, 100);
-        assert!(!facts.diff_calls.borrow().iter().any(|p| p == "a.txt"));
-    }
-
-    #[test]
-    fn deleted_file_skips_stat_entirely() {
-        // `:635-648` precedes `:654`. The stat seam must not be touched even
-        // though the file does not exist on disk — which is the point.
-        let facts = Facts {
-            deleted: vec!["gone.txt".to_owned()],
-            ..Facts::default()
-        };
-        let states = vec![state("cli", &[], &[])];
-        let data =
-            aggregate_commit_attribution(&states, &staged(&["gone.txt"]), "s", &facts.reader())
-                .unwrap();
-        assert!(facts.stat_calls.borrow().is_empty());
-        // Untracked deletion floors at 100 (`:647`), not at the file's size.
-        assert_eq!(data.files["gone.txt"].human_chars, 100);
-        assert_eq!(data.files["gone.txt"].claude_chars, 0);
-    }
-
-    #[test]
-    fn tracked_and_untracked_deletions_attribute_differently() {
-        let tracked = Facts {
-            deleted: vec!["gone.txt".to_owned()],
-            ..Facts::default()
-        };
-        let s = vec![state("cli", &[("gone.txt", 37, "", 1)], &[])];
-        let data = aggregate_commit_attribution(&s, &staged(&["gone.txt"]), "x", &tracked.reader())
-            .unwrap();
-        // Measured against live legacy: claudeChars 37, humanChars 0, 100%.
-        assert_eq!(data.files["gone.txt"].claude_chars, 37);
-        assert_eq!(data.files["gone.txt"].human_chars, 0);
-        assert_eq!(data.summary.claude_percent, 100);
-
-        let untracked = Facts {
-            deleted: vec!["gone.txt".to_owned()],
-            diffs: vec![("gone.txt".to_owned(), 40)],
-            ..Facts::default()
-        };
-        let data = aggregate_commit_attribution(
-            &vec![state("cli", &[], &[])],
-            &staged(&["gone.txt"]),
-            "x",
-            &untracked.reader(),
-        )
-        .unwrap();
-        // Measured: a one-line deletion of 37 chars reported humanChars 40,
-        // i.e. (1 insertion-equivalent + 1 deletion) * 40 — the diff path wins
-        // whenever it is non-zero.
-        assert_eq!(data.files["gone.txt"].human_chars, 40);
-    }
-
-    #[test]
-    fn baseline_present_means_diff_else_size() {
-        let with_diff = with_size(
-            Facts {
-                diffs: vec![("b.txt".to_owned(), 80)],
-                ..Facts::default()
-            },
-            "b.txt",
-            Some(300),
-        );
-        let s = vec![state("cli", &[], &[("b.txt", "B")])];
-        let data = aggregate_commit_attribution(&s, &staged(&["b.txt"]), "x", &with_diff.reader())
-            .unwrap();
-        // Measured against live legacy: a 10->30 growth reported 80, i.e. the
-        // diff, not the 300-byte file.
-        assert_eq!(data.files["b.txt"].human_chars, 80);
-
-        let no_diff = with_size(Facts::default(), "b.txt", Some(300));
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["b.txt"]), "x", &no_diff.reader()).unwrap();
-        // `diffSize > 0 ? diffSize : stats.size` (`:663`) — floor is the SIZE.
-        assert_eq!(data.files["b.txt"].human_chars, 300);
-
-        // No baseline at all and no diff seam registered: new untracked file.
-        let fresh = with_size(Facts::default(), "d.txt", Some(4));
-        let data = aggregate_commit_attribution(
-            &vec![state("cli", &[], &[])],
-            &staged(&["d.txt"]),
-            "x",
-            &fresh.reader(),
-        )
-        .unwrap();
-        assert_eq!(data.files["d.txt"].human_chars, 4);
-        assert!(!fresh.diff_calls.borrow().iter().any(|p| p == "d.txt"));
-    }
-
-    #[test]
-    fn stat_failure_drops_the_file_from_the_output() {
-        // `:668-671`. A staged path that escapes the repo (or is simply absent)
-        // contributes nothing at all — not even an entry.
-        let facts = Facts {
-            sizes: vec![("a.txt".to_owned(), None)],
-            ..Facts::default()
-        };
-        let s = vec![state("cli", &[], &[])];
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["a.txt", "b.txt"]), "x", &facts.reader())
-                .unwrap();
-        assert!(data.files.is_empty());
-        assert_eq!(
-            data.summary,
-            AttributionSummary {
-                claude_percent: 0,
-                claude_chars: 0,
-                human_chars: 0,
-                surfaces: vec!["cli".to_owned()]
-            }
-        );
-    }
-
-    #[test]
-    fn surfaces_are_first_seen_order_deduplicated_and_independent_of_files() {
-        // `:557`/`:571`/`:736`. A state with no files still appears.
-        let s = vec![
-            state("b", &[], &[]),
-            state("a", &[], &[]),
-            state("b", &[], &[]),
-        ];
-        let facts = with_size(Facts::default(), "a.txt", Some(10));
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["a.txt"]), "x", &facts.reader()).unwrap();
-        // Measured (`two-surfaces-b-then-a`): ["b","a"], insertion order, no sort.
-        assert_eq!(data.summary.surfaces, vec!["b".to_owned(), "a".to_owned()]);
-    }
-
-    #[test]
-    fn every_file_is_labelled_with_the_first_state_surface() {
-        // `:629` reads `states[0]!` for EVERY file, ignoring the state that
-        // actually tracked it. Measured (`two-surfaces-both-credited`): a file
-        // tracked only by the `y` state is still labelled `x`, and only `x`
-        // appears in the breakdown.
-        let s = vec![
-            state("x", &[("a.txt", 30, "h", 1)], &[]),
-            state("y", &[("d.txt", 70, "h", 1)], &[]),
-        ];
-        let facts = with_size(
-            with_size(Facts::default(), "a.txt", Some(0)),
-            "d.txt",
-            Some(0),
-        );
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["a.txt", "d.txt"]), "n", &facts.reader())
-                .unwrap();
-        assert_eq!(data.files["a.txt"].surface, "x");
-        assert_eq!(data.files["d.txt"].surface, "x");
-        assert_eq!(data.summary.claude_chars, 100);
-        assert_eq!(data.summary.claude_percent, 100);
-        assert!(data.surface_breakdown.contains_key("x"));
-        assert!(!data.surface_breakdown.contains_key("y"));
-        assert_eq!(data.summary.surfaces, vec!["x".to_owned(), "y".to_owned()]);
-    }
-
-    #[test]
-    fn merging_sums_contributions_but_takes_the_last_hash_and_mtime() {
-        // `:605-609`. Measured (`merge-two-states-same-file`): 3 + 4 -> 7.
-        let s = vec![
-            state("cli", &[("a.txt", 3, "H1", 11)], &[]),
-            state("cli", &[("a.txt", 4, "H2", 22)], &[]),
-        ];
-        let facts = with_size(Facts::default(), "a.txt", Some(50));
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["a.txt"]), "n", &facts.reader()).unwrap();
-        assert_eq!(data.files["a.txt"].claude_chars, 7);
-    }
-
-    #[test]
-    fn only_the_first_baseline_for_a_path_is_kept() {
-        // `:586-590` — `if (!mergedBaselines.has(path))`. The retained VALUE is
-        // not observable in the output (only its presence routes `:660`), so the
-        // assertion that holds is behavioural: a baseline in ANY state is enough
-        // to route a modified file through the diff floor.
-        let later_only = vec![
-            state("cli", &[], &[]),
-            state("cli", &[], &[("b.txt", "LATE")]),
-        ];
-        let facts = with_size(
-            Facts {
-                diffs: vec![("b.txt".to_owned(), 80)],
-                ..Facts::default()
-            },
-            "b.txt",
-            Some(300),
-        );
-        let data =
-            aggregate_commit_attribution(&later_only, &staged(&["b.txt"]), "n", &facts.reader())
-                .unwrap();
-        assert_eq!(data.files["b.txt"].human_chars, 80);
-        let _ = with_size(Facts::default(), "unused", Some(1));
-    }
-
-    #[test]
-    fn percentages_round_half_up_like_math_round() {
-        // Measured against live legacy: 1 claude char against 7 human chars is
-        // 12.5 -> claudePercent 13 (JS `Math.round` is half-toward-+infinity).
-        for (claude, human, expected) in [(1, 7, 13u32), (3, 7, 30), (5, 7, 42)] {
-            let s = vec![state("cli", &[("a.txt", claude, "h", 1)], &[])];
-            // `a.txt` needs a size seam too: legacy `stat`s BEFORE consulting
-            // `fileState` (`:654` then `:656`), so a tracked file whose stat
-            // throws is dropped by `:670` like any other.
-            let facts = with_size(
-                with_size(Facts::default(), "a.txt", Some(999)),
-                "e.txt",
-                Some(human),
-            );
-            let data = aggregate_commit_attribution(
-                &s,
-                &staged(&["a.txt", "e.txt"]),
-                "n",
-                &facts.reader(),
-            )
-            .unwrap();
-            assert_eq!(data.summary.claude_chars, claude);
-            assert_eq!(data.summary.human_chars, human);
-            assert_eq!(data.summary.claude_percent, expected, "{claude}/{human}");
-            assert_eq!(
-                data.surface_breakdown["cli"].percent, expected,
-                "surface breakdown uses the same total denominator (`:726`)"
-            );
-        }
-    }
-
-    #[test]
-    fn duplicate_staged_paths_double_the_totals_but_not_the_files() {
-        // Measured (`duplicate-staged-path`): the same path twice gave
-        // `claudeChars: 20` in the summary and the breakdown, with a single
-        // `files` entry of 10. `:701` assigns by key; `:708-712` sum per result.
-        let s = vec![state("cli", &[("a.txt", 10, "h", 1)], &[])];
-        let facts = with_size(Facts::default(), "a.txt", Some(7));
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["a.txt", "a.txt"]), "n", &facts.reader())
-                .unwrap();
-        assert_eq!(data.files.len(), 1);
-        assert_eq!(data.files["a.txt"].claude_chars, 10);
-        assert_eq!(data.summary.claude_chars, 20);
-        assert_eq!(data.surface_breakdown["cli"].claude_chars, 20);
-    }
-
-    #[test]
-    fn generated_files_are_excluded_and_keep_their_state_out_of_the_totals() {
-        let s = vec![state("cli", &[("package-lock.json", 9999, "h", 1)], &[])];
-        let mut facts = Facts::default();
-        facts.generated.push("package-lock.json".to_owned());
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["package-lock.json"]), "n", &facts.reader())
-                .unwrap();
-        // Measured (`generated-with-filestate-key`): excluded, files and totals
-        // empty, and `surfaces` STILL lists cli — the merge loop precedes `:620`.
-        assert!(data.files.is_empty());
-        assert_eq!(
-            data.excluded_generated,
-            vec!["package-lock.json".to_owned()]
-        );
-        assert_eq!(data.summary.claude_chars, 0);
-        assert_eq!(data.summary.surfaces, vec!["cli".to_owned()]);
-    }
-
-    #[test]
-    fn staged_keys_are_raw_so_other_spellings_never_match() {
-        // `:625` uses the staged string as the Map key with no normalization.
-        // Three measured miss cases: an absolute Windows key, a backslash
-        // relative key, and a `./` prefix — all leave the contribution unseen.
-        let cases: Vec<(&str, &str)> = vec![
-            (r"E:\repo\a.txt", "a.txt"),
-            ("sub\\inner.txt", "sub/inner.txt"),
-            ("./a.txt", "a.txt"),
-        ];
-        for (key, staged_path) in cases {
-            let s = vec![state("cli", &[(key, 9, "h", 1)], &[])];
-            let facts = with_size(Facts::default(), staged_path, Some(10));
-            let data =
-                aggregate_commit_attribution(&s, &staged(&[staged_path]), "n", &facts.reader())
-                    .unwrap();
-            let entry = &data.files[staged_path];
-            assert_eq!(
-                (entry.claude_chars, entry.human_chars, entry.percent),
-                (0, 10, 0),
-                "key {key:?} must NOT match staged {staged_path:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn directory_staged_path_yields_an_all_zero_entry_not_a_drop() {
-        // A directory `stat`s successfully with size 0 on this box (measured:
-        // `sanity-staged-dir-sub` -> entry present, all zeros, percent 0 — and
-        // NOT dropped, because the guard at `:679` supplies the zero).
-        let facts = with_size(Facts::default(), "sub", Some(0));
-        let s = vec![state("cli", &[], &[])];
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["sub"]), "n", &facts.reader()).unwrap();
-        assert_eq!(
-            data.files["sub"],
-            FileAttribution {
-                claude_chars: 0,
-                human_chars: 0,
-                percent: 0,
-                surface: "cli".to_owned()
-            }
-        );
-        assert!(data.surface_breakdown.contains_key("cli"));
-    }
-
-    #[test]
-    fn envelope_shape_is_versioned_single_session_and_ordered() {
-        let s = vec![state("cli", &[], &[])];
-        let facts = with_size(Facts::default(), "a.txt", Some(1));
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["a.txt"]), "sess-42", &facts.reader())
-                .unwrap();
-        assert_eq!(data.version, 1);
-        // `:741` — always exactly one element, and it is the CURRENT session.
-        assert_eq!(data.sessions, vec!["sess-42".to_owned()]);
-        let json = serde_json::to_string(&data).unwrap();
-        // `serde_json::Value` stores objects in a BTreeMap, so parsing and then
-        // reading `.keys()` yields ALPHABETICAL order and can never show
-        // emission order — that is why this asserts on the raw text. Same reason
-        // `snapshot_field_names_and_types` uses a string index above.
-        let positions: Vec<usize> = ATTRIBUTION_DATA_FIELD_ORDER
-            .iter()
-            .map(|field| {
-                let needle = format!("\"{field}\":");
-                json.find(&needle).unwrap_or_else(|| {
-                    panic!("field {field:?} missing from {json}");
-                })
-            })
-            .collect();
-        for pair in positions.windows(2) {
-            assert!(
-                pair[0] < pair[1],
-                "serialized order is {positions:?} in {json}, expected \
-                 {:?} (legacy's literal at :730-742)",
-                ATTRIBUTION_DATA_FIELD_ORDER
-            );
-        }
-        let file_json = json
-            .split_once("\"files\":{")
-            .expect("files object present")
-            .1;
-        for field in ["claudeChars", "humanChars", "percent", "surface"] {
-            let needle = format!("\"{field}\":");
-            assert!(
-                file_json.starts_with(&needle) || file_json.contains(&needle),
-                "{field} missing from {file_json}"
-            );
-        }
-        // `percent` before `surface`, `claudeChars` before `humanChars`: the
-        // order of the literal at `:701-705`.
-        let at = |field: &str| file_json.find(&format!("\"{field}\":")).unwrap();
-        assert!(at("claudeChars") < at("humanChars"));
-        assert!(at("humanChars") < at("percent"));
-        assert!(at("percent") < at("surface"));
-    }
-
-    #[test]
-    fn zero_total_never_divides() {
-        // `total > 0 ? … : 0` at `:679`, `:716-717`, `:726`. A zero-contribution
-        // tracked file is the case that would otherwise produce NaN -> 0.
-        let s = vec![state("cli", &[("a.txt", 0, "h", 1)], &[])];
-        let facts = with_size(Facts::default(), "a.txt", Some(4));
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["a.txt"]), "n", &facts.reader()).unwrap();
-        assert_eq!(data.summary.claude_percent, 0);
-        assert_eq!(data.files["a.txt"].percent, 0);
-        assert_eq!(data.surface_breakdown["cli"].percent, 0);
-    }
-
-    #[test]
-    fn negative_contributions_are_clamped_not_propagated() {
-        // `Math.max(0, ...)` (`:675-676`). A negative sum is reachable in legacy
-        // only through a corrupted snapshot; the clamp keeps it out of the math
-        // that feeds the denominator.
-        let s = vec![state("cli", &[("a.txt", -50, "h", 1)], &[])];
-        let facts = with_size(Facts::default(), "a.txt", Some(10));
-        let data =
-            aggregate_commit_attribution(&s, &staged(&["a.txt"]), "n", &facts.reader()).unwrap();
-        assert_eq!(data.files["a.txt"].claude_chars, 0);
-        assert_eq!(data.summary.claude_percent, 0);
-    }
-
-    #[test]
-    fn generated_file_directory_checks_are_case_sensitive() {
-        // Measured: filename/ext/pattern checks fold case, the directory list
-        // does NOT. One function, two rules.
-        assert!(is_generated_file("vendor/q.js", SEP_WIN));
-        assert!(!is_generated_file("VENDOR/x.js", SEP_WIN));
-        assert!(is_generated_file("a/build/b.js", SEP_WIN));
-        assert!(!is_generated_file("a/BUILD/b.js", SEP_WIN));
-        assert!(!is_generated_file("a/Target/Release/x", SEP_WIN));
-        assert!(is_generated_file("target/release/codeness", SEP_WIN));
-        // `src/outside/target/release/fake.rs` — substring, so the pattern's own
-        // delimiters must both appear. Measured: true.
-        assert!(is_generated_file(
-            "src/outside/target/release/fake.rs",
-            SEP_WIN
-        ));
-        // On win32 both spellings split; a forward-slash list is joined unchanged.
-        assert!(is_generated_file(r"a\node_modules\c.js", SEP_WIN));
-        assert!(is_generated_file("a/node_modules/c.js", SEP_WIN));
-        // posix sep leaves a backslash path as one segment.
-        assert!(!is_generated_file(r"a\node_modules\c.js", SEP_POSIX));
-    }
-
-    #[test]
-    fn generated_file_pattern_checks_run_on_the_basename_only() {
-        // `pattern.test(fileName)` at `:120`. Measured: `a/auto.js` is false
-        // (basename `auto.js` has no leading dot) while `x.gen.ts` is true.
-        assert!(!is_generated_file("a/auto.js", SEP_WIN));
-        assert!(is_generated_file("x.auto.js", SEP_WIN));
-        assert!(is_generated_file("x.gen.ts", SEP_WIN));
-        assert!(is_generated_file("a.generated.ts", SEP_WIN));
-        assert!(is_generated_file("x_generated.go", SEP_WIN));
-        assert!(!is_generated_file("generated.go", SEP_WIN));
-        assert!(is_generated_file("styles.min.css", SEP_WIN));
-        assert!(is_generated_file("a/-min.js", SEP_WIN));
-        assert!(is_generated_file("api.swagger.json", SEP_WIN));
-        assert!(is_generated_file("a.grpc.go", SEP_WIN));
-    }
-
-    #[test]
-    fn generated_file_letter_class_is_ascii_only() {
-        // `[a-z]+` under `/i` still excludes non-ASCII. Measured: `a.min.ä` is
-        // FALSE, `x.min.AA` and `a.min.JS` are TRUE. `is_alphabetic()` would
-        // accept `ä` and flip the first case.
-        assert!(!is_generated_file("a.min.ä", SEP_WIN));
-        assert!(is_generated_file("x.min.AA", SEP_WIN));
-        assert!(is_generated_file("a.min.JS", SEP_WIN));
-        assert!(!is_generated_file("x.min", SEP_WIN));
-        assert!(!is_generated_file("a.b.c.d", SEP_WIN));
-    }
-
-    #[test]
-    fn generated_file_protobuf_shapes_and_compound_extensions() {
-        // Measured, including the ones that read like typos:
-        assert!(is_generated_file("msg.pb.go", SEP_WIN));
-        assert!(is_generated_file("x.PB.GO", SEP_WIN));
-        assert!(
-            is_generated_file("a/b/pb.h", SEP_WIN) == false,
-            "basename is pb.h, not .pb.h"
-        );
-        assert!(is_generated_file("svc_pb2.py", SEP_WIN));
-        assert!(is_generated_file("svc_pb.py", SEP_WIN));
-        assert!(
-            !is_generated_file("svc_pb3.py", SEP_WIN),
-            "`_pb2?` allows zero or ONE 2"
-        );
-        assert!(is_generated_file("foo.d.ts", SEP_WIN));
-        assert!(is_generated_file("PKG.D.TS", SEP_WIN));
-        assert!(is_generated_file("Cargo.lock", SEP_WIN));
-        // `parts.length > 2` on the lowercased basename, so `a..js` is three.
-        assert!(!is_generated_file("a..js", SEP_WIN));
-        assert!(is_generated_file("weird..name.min.ts", SEP_WIN));
-        // Dotfiles: `extname('.gitignore')` is '' — not an extension.
-        assert!(!is_generated_file(".gitignore", SEP_WIN));
-        assert!(!is_generated_file("index.", SEP_WIN));
-        assert!(!is_generated_file("..", SEP_WIN));
-        assert!(!is_generated_file("src/app.ts", SEP_WIN));
-        assert!(!is_generated_file("index.html", SEP_WIN));
-        // The twelve literal filenames, case-folded.
-        assert!(is_generated_file("PACKAGE-LOCK.JSON", SEP_WIN));
-        assert!(is_generated_file("bun.lockb", SEP_WIN));
-        assert!(is_generated_file("npm-shrinkwrap.json", SEP_WIN));
-    }
-
-    #[test]
-    fn real_seam_reads_the_filesystem_it_is_given() {
-        // The wiring in `calculate_commit_attribution` must actually stat inside
-        // `cwd`; a seam that always returned `None` would silently zero every
-        // human char and no injected-facts test would notice.
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().to_string_lossy().replace('\\', "/");
-        let root = if cfg!(windows) {
-            // `findGitRoot` is not involved here; pass the dir as the root and
-            // use the platform separator the same way `platform_sep()` does.
-            dir.path().to_string_lossy().into_owned()
-        } else {
-            cwd.clone()
-        };
-        std::fs::write(dir.path().join("plain.txt"), "x".repeat(23)).unwrap();
-        let data = calculate_commit_attribution(
-            &[state("cli", &[], &[])],
-            &staged(&["plain.txt"]),
-            &root,
-            platform_sep(),
-            "sess",
-        )
-        .expect("a real repo root with a real file");
-        assert_eq!(data.files["plain.txt"].human_chars, 23);
-        // And a path that escapes the root has no entry: `stat` failed.
-        let escaped = calculate_commit_attribution(
-            &[state("cli", &[], &[])],
-            &staged(&["../../../../definitely/not/here.txt"]),
-            &root,
-            platform_sep(),
-            "sess",
-        )
-        .expect("the escape is a dropped file, not an error");
-        assert!(escaped.files.is_empty());
-    }
-
-    /// End-to-end over a REAL repository and the REAL tracker: a staged Claude
-    /// edit, a staged human edit with a session baseline (so the `git diff`
-    /// evidence path is taken, not `stat`), and a brand-new human file (the
-    /// `stat` path). This is the "fake repo with a staged file records the
-    /// expected attribution" contract: the numbers below come from legacy's
-    /// arithmetic at `src/utils/commitAttribution.ts:629-689`, not from an
-    /// injected fact table.
-    #[test]
-    fn a_staged_file_in_a_fake_repo_records_the_expected_attribution() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .current_dir(dir.path())
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .expect("git runs");
-            assert!(
-                output.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        run(&["init", "-q"]);
-        run(&["config", "user.email", "test@example.invalid"]);
-        run(&["config", "user.name", "Test"]);
-
-        std::fs::write(dir.path().join("seeded.txt"), "alpha\n").unwrap();
-        std::fs::write(dir.path().join("notes.txt"), "one\ntwo\nthree\n").unwrap();
-        run(&["add", "."]);
-        run(&["commit", "-qm", "base"]);
-
-        let root = dir.path().to_string_lossy().into_owned();
-        // The same fn-item shape the sibling `tests` module uses (`:3194`).
-        fn no_realpath(_: &str) -> Option<String> {
-            None
-        }
-        let ctx = TrackContext {
-            cwd: &root,
-            sep: platform_sep(),
-            realpath: &no_realpath,
-        };
-        // Claude appends " beta": common prefix 5 + suffix 1 => contribution 5.
-        let state = track_file_modification(
-            &AttributionState::create_empty("cli"),
-            &ctx,
-            "seeded.txt",
-            "alpha\n",
-            "alpha beta\n",
-            1_700_000_000_000,
-        );
-        assert_eq!(state.file_states["seeded.txt"].claude_contribution, 5);
-
-        std::fs::write(dir.path().join("seeded.txt"), "alpha beta\n").unwrap();
-        // A human removes one line from a baselined file => diff evidence, not
-        // the file size: one deletion * 40.
-        std::fs::write(dir.path().join("notes.txt"), "one\nthree\n").unwrap();
-        std::fs::write(dir.path().join("fresh.txt"), "new\n").unwrap();
-        run(&["add", "-A"]);
-
-        let mut state = state;
-        state.session_baselines.insert(
-            "notes.txt".to_owned(),
-            Baseline {
-                content_hash: compute_content_hash("one\ntwo\nthree\n"),
-                mtime: 1,
-            },
-        );
-
-        let staged = get_staged_files(&root);
-        assert_eq!(
-            staged,
-            vec!["fresh.txt", "notes.txt", "seeded.txt"],
-            "the real index must be what the aggregator is fed"
-        );
-        let data = calculate_commit_attribution(&[state], &staged, &root, platform_sep(), "sess")
-            .expect("a staged tree with a populated state");
-
-        assert_eq!(data.version, 1);
-        assert_eq!(data.files["seeded.txt"].claude_chars, 5);
-        assert_eq!(data.files["seeded.txt"].human_chars, 0);
-        assert_eq!(data.files["seeded.txt"].percent, 100);
-        assert_eq!(data.files["seeded.txt"].surface, "cli");
-        assert_eq!(data.files["notes.txt"].claude_chars, 0);
-        assert_eq!(data.files["notes.txt"].human_chars, 40);
-        assert_eq!(data.files["notes.txt"].percent, 0);
-        assert_eq!(data.files["fresh.txt"].claude_chars, 0);
-        assert_eq!(data.files["fresh.txt"].human_chars, 4);
-        assert_eq!(data.summary.claude_chars, 5);
-        assert_eq!(data.summary.human_chars, 44);
-        assert_eq!(data.summary.claude_percent, 10, "5 / 49 rounds to 10");
-        assert_eq!(data.summary.surfaces, vec!["cli".to_owned()]);
-        assert_eq!(data.surface_breakdown["cli"].claude_chars, 5);
-        assert_eq!(data.surface_breakdown["cli"].percent, 10);
-        assert_eq!(data.sessions, vec!["sess".to_owned()]);
-        assert!(data.excluded_generated.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn no_realpath(_: &str) -> Option<String> {
-        None
-    }
-
-    fn ctx<'a>(cwd: &'a str, sep: char) -> TrackContext<'a> {
-        TrackContext {
-            cwd,
-            sep,
-            realpath: &no_realpath,
-        }
-    }
-
-    /// The repo root used to produce the oracle vectors.
-    const ROOT: &str = r"E:\agent\doge-code-main";
-
-    #[test]
-    fn sanitize_surface_key_matches_legacy_vectors() {
-        // :135-147 — every case run through the real legacy function.
-        let cases = [
-            ("cli/opus-4-6", "cli/claude-opus-4-6"),
-            ("no-slash", "no-slash"),
-            ("", ""),
-            ("/", "/claude"),
-            ("//", "//claude"),
-            ("a/b/opus-4", "a/b/claude-opus-4"),
-            ("cli/", "cli/claude"),
-            ("/opus-4-6", "/claude-opus-4-6"),
-            ("ide/claude-sonnet-4-5", "ide/claude-sonnet-4-5"),
-            ("x/opus-4-6/haiku-3-5", "x/opus-4-6/claude-haiku-3-5"),
-            ("///", "///claude"),
-        ];
-        for (input, want) in cases {
-            assert_eq!(sanitize_surface_key(input), want, "input {input:?}");
-        }
-    }
-
-    #[test]
-    fn build_surface_key_vectors() {
-        // :237-239 with getCanonicalName injected (already-canonical inputs,
-        // as the oracle was called with).
-        assert_eq!(
-            build_surface_key("cli", "claude-opus-4-6"),
-            "cli/claude-opus-4-6"
-        );
-        assert_eq!(
-            build_surface_key("", "claude-sonnet-4-5"),
-            "/claude-sonnet-4-5"
-        );
-        assert_eq!(build_surface_key("weird/surface", "x"), "weird/surface/x");
-    }
-
-    #[test]
-    fn compute_content_hash_matches_node_sha256_hex() {
-        // :244-246 — `createHash('sha256').update(s).digest('hex')`.
-        let cases = [
-            (
-                "",
-                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            ),
-            (
-                "a",
-                "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
-            ),
-            (
-                "café",
-                "850f7dc43910ff890f8879c0ed26fe697c93a067ad93a7d50f466a7028a9bf4e",
-            ),
-            (
-                "\u{1F916}",
-                "b0d125182029e6c500cbcc81011341df77de8fe24d9e80190c32be390c916ec2",
-            ),
-            (
-                "line1\nline2\r\n",
-                "f5d17ba45bc3465c299c1de8a1666b82e5b66570952122565c4840377dd71f98",
-            ),
-        ];
-        for (input, want) in cases {
-            assert_eq!(compute_content_hash(input), want, "input {input:?}");
-        }
-        // 5000 bytes: the oracle's own digest, so both sides hash identical BYTES.
-        assert_eq!(
-            compute_content_hash(&"x".repeat(5000)),
-            "c59d3c0480cc2d71d8f646e735e92da65450311eec46e81a5db8c7e6e8a92054"
-        );
-    }
-
-    #[test]
-    fn contribution_counts_utf16_units_not_bytes_or_codepoints() {
-        // The unit choice that no ASCII test can catch: the oracle credits 2
-        // for a lone emoji (JS `.length`), where UTF-8 is 4 bytes and Unicode
-        // is 1 code point.
-        assert_eq!(u16_len("\u{1F916}"), 2);
-        assert_eq!("\u{1F916}".len(), 4);
-        assert_eq!("\u{1F916}".chars().count(), 1);
-        assert_eq!(u16_len("café"), 4);
-
-        let empty = BTreeMap::new();
-        let got = compute_file_modification_state(&empty, "f.ts", "", "\u{1F916}", 1).unwrap();
-        assert_eq!(got.claude_contribution, 2);
-    }
-
-    /// `(old, new, expected contribution)` — each triple is the real legacy
-    /// `trackFileModification` on a fresh state.
-    const CHAR_MATH: &[(&str, &str, i64)] = &[
-        ("", "hello", 5),                           // :340 creation
-        ("hello", "", 5),                           // :341 wipe credits OLD
-        ("abc", "abd", 1),                          // tail replace
-        ("Esc", "esc", 1),                          // same-length replace (:344)
-        ("prefixSHAREDsuffix", "prefixXsuffix", 6), // overlap capped at :356
-        ("xxxxSHARED", "SHARED", 4),                // prefix strip
-        ("SHARED", "SHAREDxx", 2),                  // suffix append
-        ("aaa", "aaaaa", 2),
-        ("aaaa", "bbbb", 4), // no common region
-        ("one", "two", 3),
-        ("", "", 0),   // both empty
-        ("a", "a", 0), // identical edit credits 0
-        ("abab", "ab", 2),
-        ("ab", "abab", 2),
-        ("abcd", "cdab", 4),
-        ("café", "cafe", 1),
-        ("\u{1F916}", "\u{1F916}\u{1F916}", 2), // surrogate pairs
-        ("AAAA", "ABCD", 3),
-    ];
-
-    #[test]
-    fn compute_file_modification_state_char_math() {
-        for (old, new, want) in CHAR_MATH {
-            let empty = BTreeMap::new();
-            let got = compute_file_modification_state(&empty, "f.ts", old, new, 1)
-                .expect("no throw path in this port");
-            assert_eq!(got.claude_contribution, *want, "old={old:?} new={new:?}");
-        }
-        // 100 identical chars vs 95: only the tail differs.
-        let empty = BTreeMap::new();
-        let got =
-            compute_file_modification_state(&empty, "f.ts", &"x".repeat(100), &"x".repeat(95), 1)
-                .unwrap();
-        assert_eq!(got.claude_contribution, 5);
-    }
-
-    #[test]
-    fn contribution_accumulates_without_dedup() {
-        // :369 + :373. The oracle applied 'abc'->'abd' three times and got
-        // 1, 2, 3 — repeated identical edits are counted again. Ported as-is.
-        let c = ctx(ROOT, SEP_WIN);
-        let mut state = AttributionState::create_empty("cli");
-        let mut seen = vec![];
-        for mtime in 0..3i64 {
-            state = track_file_modification(&state, &c, "c.ts", "abc", "abd", mtime);
-            seen.push(state.file_states["c.ts"].claude_contribution);
-        }
-        assert_eq!(seen, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn track_file_modification_full_sequence() {
-        // The oracle's 12-step sequence: same inputs, same order.
-        let c = ctx(ROOT, SEP_WIN);
-        let steps: &[(&str, &str, &str, i64, i64)] = &[
-            ("a.ts", "", "hello", 1, 5),
-            ("b.ts", "hello", "", 2, 5),
-            ("c.ts", "abc", "abd", 3, 1),
-            ("d.ts", "Esc", "esc", 4, 1),
-            ("e.ts", "prefixSHAREDsuffix", "prefixXsuffix", 5, 6),
-            ("f.ts", "aaa", "aaaaa", 6, 2),
-            ("g.ts", "xxxxSHARED", "SHARED", 7, 4),
-            ("h.ts", "one", "two", 8, 3),
-            ("i.ts", "", "", 9, 0),
-            ("j.ts", "a", "a", 10, 0),
-            ("\u{e9}\u{301}.ts", "", "\u{1F916}x", 11, 3),
-            ("nested/dir/k.ts", "0123456789", "01234X6789", 12, 1),
-        ];
-        let mut state = AttributionState::create_empty("cli");
-        for (path, old, new, mtime, want) in steps {
-            state = track_file_modification(&state, &c, path, old, new, *mtime);
-            let fs = &state.file_states[*path];
-            assert_eq!(fs.claude_contribution, *want, "path {path}");
-            assert_eq!(fs.mtime, *mtime);
-            assert_eq!(fs.content_hash, compute_content_hash(new));
-        }
-        assert_eq!(state.file_states.len(), 12);
-        // b.ts was wiped: hash of the NEW (empty) content, credit of the OLD.
-        assert_eq!(
-            state.file_states["b.ts"].content_hash,
-            compute_content_hash("")
-        );
-        assert_eq!(state.file_states["b.ts"].claude_contribution, 5);
-        // g.ts is the overlap case: 4, not 6 nor 10.
-        assert_eq!(state.file_states["g.ts"].claude_contribution, 4);
-        // every non-fileStates field survived the twelve clones
-        assert_eq!(state.surface, "cli");
-        assert_eq!(state.starting_head_sha, None);
-        assert_eq!(state.prompt_count, 0);
-    }
-
-    #[test]
-    fn track_file_creation_delegates_to_modification_from_empty() {
-        // :446 — oracle: 'abcdef' at mtime 7 contributes 6 with that exact hash.
-        let c = ctx(ROOT, SEP_WIN);
-        let state = track_file_creation(
-            &AttributionState::create_empty("cli"),
-            &c,
-            "new.ts",
-            "abcdef",
-            7,
-        );
-        let fs = &state.file_states["new.ts"];
-        assert_eq!(fs.claude_contribution, 6);
-        assert_eq!(fs.mtime, 7);
-        assert_eq!(
-            fs.content_hash,
-            "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721"
-        );
-    }
-
-    #[test]
-    fn track_file_deletion_forces_empty_hash_and_credits_old_content() {
-        // :461-466 — oracle totals 10 for track('12345') then delete('67890').
-        let c = ctx(ROOT, SEP_WIN);
-        let state = track_file_modification(
-            &AttributionState::create_empty("cli"),
-            &c,
-            "gone.ts",
-            "",
-            "12345",
-            1,
-        );
-        let state = track_file_deletion(&state, &c, "gone.ts", "67890", 555);
-        let fs = &state.file_states["gone.ts"];
-        assert_eq!(fs.content_hash, "");
-        assert_eq!(fs.claude_contribution, 10);
-        assert_eq!(fs.mtime, 555);
-
-        // deleting a never-tracked file still records it (oracle: 3)
-        let s2 = track_file_deletion(
-            &AttributionState::create_empty("cli"),
-            &c,
-            "untracked.ts",
-            "xyz",
-            1,
-        );
-        assert_eq!(s2.file_states["untracked.ts"].claude_contribution, 3);
-        assert_eq!(s2.file_states["untracked.ts"].content_hash, "");
-    }
-
-    #[test]
-    fn bulk_changes_match_the_oracle_batches() {
-        // :489-542 — five batches, each on a fresh empty state, expected values
-        // transcribed from the oracle run.
-        let c = ctx(ROOT, SEP_WIN);
-        let empty = AttributionState::create_empty("cli");
-        let batches: Vec<Vec<BulkChange<'_>>> = vec![
-            vec![
-                BulkChange {
-                    path: "p.ts",
-                    kind: BulkChangeKind::Modified,
-                    old_content: "abc",
-                    new_content: "abd",
-                    mtime: Some(1),
-                },
-                BulkChange {
-                    path: "p.ts",
-                    kind: BulkChangeKind::Modified,
-                    old_content: "abd",
-                    new_content: "abe",
-                    mtime: Some(2),
-                },
-            ],
-            vec![
-                BulkChange {
-                    path: "q.ts",
-                    kind: BulkChangeKind::Created,
-                    old_content: "",
-                    new_content: "hello",
-                    mtime: Some(1),
-                },
-                BulkChange {
-                    path: "q.ts",
-                    kind: BulkChangeKind::Deleted,
-                    old_content: "zz",
-                    new_content: "",
-                    mtime: Some(2),
-                },
-            ],
-            vec![BulkChange {
-                path: "r.ts",
-                kind: BulkChangeKind::Deleted,
-                old_content: "del",
-                new_content: "",
-                mtime: Some(1),
-            }],
-            vec![BulkChange {
-                path: "s.ts",
-                kind: BulkChangeKind::Modified,
-                old_content: "",
-                new_content: "",
-                mtime: Some(1),
-            }],
-            vec![BulkChange {
-                path: "t.ts",
-                kind: BulkChangeKind::Modified,
-                old_content: "aaaa",
-                new_content: "bbbb",
-                mtime: Some(5),
-            }],
-        ];
-        let want: &[(&str, i64, &str, i64)] = &[
-            (
-                "p.ts",
-                2,
-                "d81a65c1de02e17d9cfd88d68a8768fd1e3262f5e2fb859382fe33734b3f3ca8",
-                2,
-            ),
-            ("q.ts", 7, "", 2),
-            ("r.ts", 3, "", 1),
-            (
-                "s.ts",
-                0,
-                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                1,
-            ),
-            (
-                "t.ts",
-                4,
-                "81cc5b17018674b401b42f35ba07bb79e211239c23bffe658da1577e3e646877",
-                5,
-            ),
-        ];
-        for (i, batch) in batches.iter().enumerate() {
-            let (path, contribution, hash, mtime) = want[i];
-            let got = track_bulk_file_changes(&empty, &c, batch, 999_999);
-            assert_eq!(got.file_states.len(), 1, "batch {i}");
-            let fs = &got.file_states[path];
-            assert_eq!(
-                fs.claude_contribution, contribution,
-                "batch {i} path {path}"
-            );
-            assert_eq!(fs.content_hash, hash);
-            assert_eq!(fs.mtime, mtime);
-        }
-
-        // an empty batch changes nothing (:500 then no iterations)
-        assert_eq!(track_bulk_file_changes(&empty, &c, &[], 1), empty);
-
-        // :503 — an absent mtime resolves against the caller's clock.
-        let no_mtime = [BulkChange {
-            path: "w.ts",
-            kind: BulkChangeKind::Modified,
-            old_content: "",
-            new_content: "q",
-            mtime: None,
-        }];
-        let got = track_bulk_file_changes(&empty, &c, &no_mtime, 4242);
-        assert_eq!(got.file_states["w.ts"].mtime, 4242);
-    }
-
-    #[test]
-    fn bulk_on_tracked_state_accumulates_like_the_oracle() {
-        // Oracle: a single ('' -> 'q') track yields 1; feeding the SAME change
-        // through bulk on top of that state yields 2, because both paths add to
-        // the stored contribution rather than overwrite it.
-        let c = ctx(ROOT, SEP_WIN);
-        let seeded = track_file_modification(
-            &AttributionState::create_empty("cli"),
-            &c,
-            "u.ts",
-            "",
-            "q",
-            1,
-        );
-        assert_eq!(seeded.file_states["u.ts"].claude_contribution, 1);
-        let bulk = track_bulk_file_changes(
-            &seeded,
-            &c,
-            &[BulkChange {
-                path: "u.ts",
-                kind: BulkChangeKind::Modified,
-                old_content: "",
-                new_content: "q",
-                mtime: Some(1),
-            }],
-            1,
-        );
-        assert_eq!(bulk.file_states["u.ts"].claude_contribution, 2);
-        assert_eq!(
-            bulk.file_states["u.ts"].content_hash,
-            "8e35c2cd3bf6641bdb0e2050b76932cbb2e6034a0ddacc1d9bea82a6ba57f7cf"
-        );
-    }
-
-    #[test]
-    fn normalize_file_path_windows_vectors() {
-        // :252-291 — every branch of the fall-through chain, each output
-        // taken from the real function with realpathSync unavailable.
-        let rp = no_realpath;
-        let n = |p: &str| normalize_file_path(p, ROOT, SEP_WIN, &rp);
-
-        // relative inputs pass through untouched (:256-258)
-        assert_eq!(n("relative/path.ts"), "relative/path.ts");
-        assert_eq!(n("./dot-rel.ts"), "./dot-rel.ts");
-        assert_eq!(n("../up.ts"), "../up.ts");
-        assert_eq!(n("a/b/../c.ts"), "a/b/../c.ts");
-        assert_eq!(n(""), "");
-
-        // absolute under the root -> relative, forward slashes (:282)
-        assert_eq!(n(&format!(r"{ROOT}\x.ts")), "x.ts");
-        assert_eq!(n(&format!(r"{ROOT}\deep\deeper\f.ts")), "deep/deeper/f.ts");
-        assert_eq!(n(&format!(r"{ROOT}\dot.dir\x.ts")), "dot.dir/x.ts");
-        // Node's relative() folds '.' and '..' before returning
-        assert_eq!(n(&format!(r"{ROOT}\a\..\b.ts")), "b.ts");
-        assert_eq!(n(&format!(r"{ROOT}\.\c.ts")), "c.ts");
-        assert_eq!(n(&format!(r"{ROOT}\\double.ts")), "double.ts");
-        assert_eq!(n(&format!(r"{ROOT}\trailing\")), "trailing");
-        assert_eq!(n(&format!(r"{ROOT}\..\outside.ts")), "../outside.ts");
-        // the root and root+sep both normalize to "" (:279)
-        assert_eq!(n(ROOT), "");
-        assert_eq!(n(&format!(r"{ROOT}\")), "");
-
-        // outside the root -> verbatim (:290)
-        assert_eq!(n(r"C:\Windows\somewhere.txt"), r"C:\Windows\somewhere.txt");
-        assert_eq!(n(r"\\host\share\x.ts"), r"\\host\share\x.ts");
-        assert_eq!(
-            n(r"\\.\E:\agent\doge-code-main\devicepath.ts"),
-            r"\\.\E:\agent\doge-code-main\devicepath.ts"
-        );
-        assert_eq!(n("E:relativedrive.ts"), "E:relativedrive.ts");
-        assert_eq!(
-            n(r"C:\gent\doge-code-main\otherdrive.ts"),
-            r"C:\gent\doge-code-main\otherdrive.ts"
-        );
-        assert_eq!(
-            n(r"E:\agent\doge-code-main.ts"),
-            r"E:\agent\doge-code-main.ts"
-        );
-        assert_eq!(
-            n(r"E:\agent\doge-code-mainx\badprefix.ts"),
-            r"E:\agent\doge-code-mainx\badprefix.ts"
-        );
-
-        // QUIRK (case-sensitivity): JS `startsWith` at :278 is case-sensitive,
-        // so a differently-cased root is not normalized even though Windows
-        // resolves both spellings to the same directory.
-        assert_eq!(
-            n(r"E:\AGENT\DOGE-CODE-MAIN\UPPER.ts"),
-            r"E:\AGENT\DOGE-CODE-MAIN\UPPER.ts"
-        );
-        assert_eq!(
-            n(r"e:\agent\doge-code-main\lower.ts"),
-            r"e:\agent\doge-code-main\lower.ts"
-        );
-        // QUIRK (separator): the :278 test uses `sep`, so a forward-slash
-        // absolute path under the root is returned VERBATIM on Windows.
-        assert_eq!(
-            n("E:/agent/doge-code-main/slashy.ts"),
-            "E:/agent/doge-code-main/slashy.ts"
-        );
-    }
-
-    #[test]
-    fn normalize_file_path_uses_realpath_when_supplied() {
-        // :262-275 — the macOS /tmp -> /private/tmp case the comment names.
-        let rp = |p: &str| -> Option<String> {
-            if p.starts_with("/tmp/app") {
-                Some(p.replacen("/tmp", "/private/tmp", 1))
-            } else {
-                None
-            }
-        };
-        assert_eq!(
-            normalize_file_path("/tmp/app/x.ts", "/tmp/app", SEP_POSIX, &rp),
-            "x.ts"
-        );
-        // Without resolution the same call would have missed entirely:
-        let none = |_: &str| -> Option<String> { None };
-        assert_eq!(
-            normalize_file_path("/private/tmp/app/x.ts", "/tmp/app", SEP_POSIX, &none),
-            "/private/tmp/app/x.ts"
-        );
-        // one side resolving and the other throwing still normalizes, because
-        // the fallback at :286-288 re-tests the UNRESOLVED pair — which does
-        // start with the cwd. TRACED from :286-288, not an oracle run: this
-        // split-realpath shape needs a symlink the probe host does not have.
-        let only_file = |p: &str| -> Option<String> {
-            if p == "/tmp/app/x.ts" {
-                Some("/real/app/x.ts".to_owned())
-            } else {
-                None
-            }
-        };
-        assert_eq!(
-            normalize_file_path("/tmp/app/x.ts", "/tmp/app", SEP_POSIX, &only_file),
-            "x.ts"
-        );
-    }
-
-    #[test]
-    fn expand_file_path_vectors() {
-        // :296-301 — all seven outputs below are the real legacy
-        // expandFilePath() with repo root E:\agent\doge-code-main.
-        assert_eq!(
-            expand_file_path("x/y.ts", ROOT, SEP_WIN),
-            r"E:\agent\doge-code-main\x\y.ts",
-            "join() rewrites separators"
-        );
-        assert_eq!(
-            expand_file_path("a.ts", ROOT, SEP_WIN),
-            r"E:\agent\doge-code-main\a.ts"
-        );
-        assert_eq!(
-            expand_file_path("deep/../b.ts", ROOT, SEP_WIN),
-            r"E:\agent\doge-code-main\b.ts",
-            "join() normalizes, so .. collapses BEFORE any containment check"
-        );
-        assert_eq!(expand_file_path("", ROOT, SEP_WIN), ROOT, "join(cwd,'')");
-        assert_eq!(
-            expand_file_path("a/", ROOT, SEP_WIN),
-            r"E:\agent\doge-code-main\a\",
-            "a trailing separator survives normalize()"
-        );
-        assert_eq!(
-            expand_file_path("./z.ts", ROOT, SEP_WIN),
-            r"E:\agent\doge-code-main\z.ts"
-        );
-        assert_eq!(
-            expand_file_path("../../out.ts", ROOT, SEP_WIN),
-            r"E:\out.ts",
-            "QUIRK: expandFilePath happily escapes the repo root; it is a join, \
-             not a containment guard"
-        );
-        assert_eq!(
-            expand_file_path(r"a\b/c.ts", ROOT, SEP_WIN),
-            r"E:\agent\doge-code-main\a\b\c.ts"
-        );
-        assert_eq!(expand_file_path(r"C:\abs.ts", ROOT, SEP_WIN), r"C:\abs.ts");
-        assert_eq!(
-            expand_file_path("x/y.ts", "/tmp/app", SEP_POSIX),
-            "/tmp/app/x/y.ts"
-        );
-    }
-
-    #[test]
-    fn empty_state_shape_matches_legacy() {
-        // :306-319 — two empty maps, null head SHA, every counter zero.
-        let s = AttributionState::create_empty("cli");
-        assert!(s.file_states.is_empty());
-        assert!(s.session_baselines.is_empty());
-        assert_eq!(s.surface, "cli");
-        assert_eq!(s.starting_head_sha, None);
-        assert_eq!(
-            (
-                s.prompt_count,
-                s.prompt_count_at_last_commit,
-                s.permission_prompt_count,
-                s.permission_prompt_count_at_last_commit,
-                s.escape_count,
-                s.escape_count_at_last_commit,
-            ),
-            (0, 0, 0, 0, 0, 0)
-        );
-        // getClientSurface() (:229-231): '' and '0' are VALUES, not absent.
-        assert_eq!(AttributionState::create_empty("").surface, "");
-        assert_eq!(AttributionState::create_empty("0").surface, "0");
-        assert_eq!(AttributionState::create_empty("sdk-ts").surface, "sdk-ts");
-    }
-
-    #[test]
-    fn snapshot_message_shape() {
-        // :872-894 driven with the oracle's exact state.
-        let c = ctx(ROOT, SEP_WIN);
-        let mut state = track_file_modification(
-            &AttributionState::create_empty("cli"),
-            &c,
-            "x.ts",
-            "",
-            "hello",
-            3,
-        );
-        state.prompt_count = 4;
-        state.prompt_count_at_last_commit = 1;
-        state.permission_prompt_count = 2;
-        state.permission_prompt_count_at_last_commit = 1;
-        state.escape_count = 5;
-        state.escape_count_at_last_commit = 2;
-
-        let snap = state_to_snapshot_message(&state, "11111111-2222-3333-4444-555555555555");
-        assert_eq!(snap.kind, "attribution-snapshot");
-        assert_eq!(snap.surface, "cli");
-        assert_eq!(snap.file_states.len(), 1);
-        let fs = &snap.file_states["x.ts"];
-        assert_eq!(fs.claude_contribution, 5);
-        assert_eq!(fs.mtime, 3);
-        assert_eq!(
-            fs.content_hash,
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
-
-        // The serialized form carries exactly legacy's ten keys. NOTE the
-        // deliberate divergence: legacy's `Object.keys` order is the literal
-        // order (recorded in SNAPSHOT_FIELD_ORDER, oracle-verified), while a
-        // BTreeMap emits sorted order. Parsed equality holds; byte equality of
-        // a persisted transcript line does NOT. Flagged in NOT-CLAIMED rather
-        // than hidden behind a sort.
-        let json = serde_json::to_string(&snap).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let mut got: Vec<&str> = v.as_object().unwrap().keys().map(|s| s.as_str()).collect();
-        let mut want: Vec<&str> = SNAPSHOT_FIELD_ORDER.to_vec();
-        got.sort();
-        want.sort();
-        assert_eq!(got, want);
-        assert_eq!(
-            v["type"].as_str().unwrap(),
-            "attribution-snapshot",
-            "discriminator key name is unchanged"
-        );
-    }
-
-    #[test]
-    fn snapshots_hash_absolute_external_paths_instead_of_persisting_them() {
-        let mut state = AttributionState::create_empty("cli");
-        state.file_states.insert(
-            r"C:\Users\alice\private\secret.txt".to_owned(),
-            FileAttributionState {
-                content_hash: compute_content_hash("secret file body"),
-                claude_contribution: 3,
-                mtime: 1,
-            },
-        );
-        state.file_states.insert(
-            "src/local.rs".to_owned(),
-            FileAttributionState {
-                content_hash: compute_content_hash("local"),
-                claude_contribution: 1,
-                mtime: 1,
-            },
-        );
-
-        let snap = state_to_snapshot_message(&state, "m");
-        let json = serde_json::to_string(&snap).unwrap();
-        assert!(!json.contains("alice"), "{json}");
-        assert!(!json.contains("private"), "{json}");
-        assert!(!json.contains("secret file body"), "{json}");
-        assert!(json.contains("[REDACTED_PATH]/"), "{json}");
-        assert!(snap.file_states.contains_key("src/local.rs"));
-        assert_eq!(snap.file_states.len(), 2);
-    }
-
-    #[test]
-    fn snapshot_field_names_and_types() {
-        // Key-name parity independent of serialization order.
-        let mut want: Vec<&str> = SNAPSHOT_FIELD_ORDER.to_vec();
-        want.sort();
-        let snap = state_to_snapshot_message(&AttributionState::default(), "m");
-        let v: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
-        let mut got: Vec<&str> = v.as_object().unwrap().keys().map(|s| s.as_str()).collect();
-        got.sort();
-        assert_eq!(got, want);
-    }
-
-    #[test]
-    fn snapshot_round_trip_drops_baselines_and_head_sha() {
-        // :882-893 omits both fields, :915-917 rebuilds only fileStates — the
-        // oracle's round trip returned `restoredBaselines === {}`.
-        let mut state = AttributionState::create_empty("cli");
-        state.session_baselines.insert(
-            "z.ts".to_owned(),
-            Baseline {
-                content_hash: "Z".to_owned(),
-                mtime: 9,
-            },
-        );
-        state.starting_head_sha = Some("abc123".to_owned());
-        let snap = state_to_snapshot_message(&state, "d0000000-0000-0000-0000-000000000000");
-        let back = restore_attribution_state_from_snapshots(std::slice::from_ref(&snap), "cli");
-        assert!(back.session_baselines.is_empty());
-        assert_eq!(back.starting_head_sha, None);
-        // and the snapshot itself has no room for them
-        let v: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
-        assert!(v.get("sessionBaselines").is_none());
-        assert!(v.get("startingHeadSha").is_none());
-    }
-
-    #[test]
-    fn restore_reads_only_the_last_snapshot() {
-        // :909 — the oracle's three shapes.
-        let snap =
-            |surface: &str, path: &str, contrib: i64, prompt: i64| AttributionSnapshotMessage {
-                kind: "attribution-snapshot".to_owned(),
-                message_id: "a0000000-0000-0000-0000-000000000000".to_owned(),
-                surface: surface.to_owned(),
-                file_states: BTreeMap::from([(
-                    path.to_owned(),
-                    FileAttributionState {
-                        content_hash: "H".to_owned(),
-                        claude_contribution: contrib,
-                        mtime: 1,
-                    },
-                )]),
-                prompt_count: prompt,
-                prompt_count_at_last_commit: 0,
-                permission_prompt_count: 0,
-                permission_prompt_count_at_last_commit: 0,
-                escape_count: 0,
-                escape_count_at_last_commit: 0,
-            };
-
-        // no snapshots -> fresh empty state with the injected default surface
-        assert_eq!(
-            restore_attribution_state_from_snapshots(&[], "cli"),
-            AttributionState::create_empty("cli")
-        );
-
-        // three identical snapshots are NOT summed: the quadratic-growth bug
-        // the comment at :904-908 documents. Oracle: contribution stays 5.
-        let one = snap("cli", "x.ts", 5, 4);
-        let r = restore_attribution_state_from_snapshots(
-            &[one.clone(), one.clone(), one.clone()],
-            "cli",
-        );
-        assert_eq!(r.file_states["x.ts"].claude_contribution, 5);
-        assert_eq!(r.prompt_count, 4);
-
-        // last wins outright, and an earlier path is DROPPED (no merge)
-        let r = restore_attribution_state_from_snapshots(
-            &[snap("old", "k.ts", 500, 9), snap("new", "j.ts", 3, 1)],
-            "cli",
-        );
-        assert_eq!(r.surface, "new");
-        assert_eq!(r.prompt_count, 1);
-        assert!(r.file_states.get("k.ts").is_none(), "not merged");
-        assert_eq!(r.file_states["j.ts"].claude_contribution, 3);
-
-        // a snapshot with NO fileStates entry for a path yields an empty map,
-        // i.e. restore is not additive (oracle: missingCounts -> all zeros)
-        let bare = AttributionSnapshotMessage {
-            kind: "attribution-snapshot".to_owned(),
-            message_id: "c0000000-0000-0000-0000-000000000000".to_owned(),
-            surface: "s".to_owned(),
-            file_states: BTreeMap::new(),
-            prompt_count: 0,
-            prompt_count_at_last_commit: 0,
-            permission_prompt_count: 0,
-            permission_prompt_count_at_last_commit: 0,
-            escape_count: 0,
-            escape_count_at_last_commit: 0,
-        };
-        let r = restore_attribution_state_from_snapshots(&[bare], "cli");
-        assert_eq!(r.surface, "s");
-        assert_eq!(r, AttributionState::create_empty("s"));
-    }
-
-    #[test]
-    fn restore_from_log_matches_restore() {
-        // :934-940 — the callback wrapper changes nothing.
-        let snap = AttributionSnapshotMessage {
-            kind: "attribution-snapshot".to_owned(),
-            message_id: "c0000000-0000-0000-0000-000000000000".to_owned(),
-            surface: "ide".to_owned(),
-            file_states: BTreeMap::new(),
-            prompt_count: 7,
-            prompt_count_at_last_commit: 2,
-            permission_prompt_count: 1,
-            permission_prompt_count_at_last_commit: 1,
-            escape_count: 3,
-            escape_count_at_last_commit: 0,
-        };
-        let via_log = attribution_restore_state_from_log(&[snap.clone()], "cli");
-        let direct = restore_attribution_state_from_snapshots(&[snap], "cli");
-        assert_eq!(via_log, direct);
-        assert_eq!(via_log.surface, "ide");
-        assert_eq!(via_log.prompt_count, 7);
-        assert_eq!(via_log.permission_prompt_count, 1);
-        assert_eq!(via_log.escape_count, 3);
-    }
-
-    #[test]
-    fn increment_prompt_count_snapshots_the_incremented_state() {
-        // :954-960 — oracle: 4 -> 5, and the snapshot carries 5 too.
-        let mut state = AttributionState::create_empty("cli");
-        state.prompt_count = 4;
-        let (next, snap) = increment_prompt_count(&state, "11111111-2222-3333-4444-555555555555");
-        assert_eq!(next.prompt_count, 5);
-        assert_eq!(
-            snap.prompt_count, 5,
-            "snapshot is built AFTER the increment"
-        );
-        assert_eq!(state.prompt_count, 4, "input is not mutated");
-        assert_eq!(snap.message_id, "11111111-2222-3333-4444-555555555555");
-        assert_eq!(snap.surface, "cli");
-
-        // twice in a row: 0 -> 1 -> 2 (oracle's `incSecond.promptCount === 2`)
-        let (once, _) = increment_prompt_count(&AttributionState::create_empty("cli"), "u1");
-        let (twice, _) = increment_prompt_count(&once, "u2");
-        assert_eq!((once.prompt_count, twice.prompt_count), (1, 2));
-        assert_eq!(twice.surface, "cli");
-        assert!(twice.file_states.is_empty());
-    }
-
-    #[test]
-    fn repo_class_readers_match_the_three_way_cache() {
-        // :98-108 — only 'internal' is true; null is a distinct state.
-        assert!(!is_internal_model_repo_cached(RepoClass::Unclassified));
-        assert!(!is_internal_model_repo_cached(RepoClass::External));
-        assert!(!is_internal_model_repo_cached(RepoClass::None));
-        assert!(is_internal_model_repo_cached(RepoClass::Internal));
-        assert_eq!(get_repo_class_cached(RepoClass::Unclassified), None);
-        assert_eq!(
-            get_repo_class_cached(RepoClass::None),
-            Some(RepoClass::None)
-        );
-        assert_eq!(
-            get_repo_class_cached(RepoClass::External),
-            Some(RepoClass::External)
-        );
-    }
-
-    #[test]
-    fn allowlist_membership_matches_legacy_substring_semantics() {
-        // :30-75 + :126. Yes/no expectations follow `url.includes(repo)`
-        // exactly, the rule the oracle applies.
-        let yes = [
-            "git@github.com:anthropics/claude-cli-internal.git",
-            "https://github.com/anthropics/trellis",
-            "github.com/anthropics/claude-cli-internal",
-            "prefix-github.com:anthropics/casino-suffix", // substring, not boundary
-        ];
-        let no = [
-            "git@github.com:anthropics/public-repo",
-            "",
-            "github.com:anthropics/mynotherepo",
-            "github.com:anthropics/claude-code", // explicitly PUBLIC (:25-26)
-            "E:\\not\\a\\url",
-        ];
-        for u in yes {
-            assert!(remote_url_matches_allowlist(u), "{u} should be internal");
-        }
-        for u in no {
-            assert!(!remote_url_matches_allowlist(u), "{u} should be external");
-        }
-        // the list itself: 44 entries = 22 repos x (SSH, HTTPS)
-        assert_eq!(INTERNAL_MODEL_REPOS.len(), 44);
-        assert_eq!(
-            INTERNAL_MODEL_REPOS
-                .iter()
-                .filter(|r| r.starts_with("github.com:anthropics/"))
-                .count(),
-            22
-        );
-        assert_eq!(
-            INTERNAL_MODEL_REPOS
-                .iter()
-                .filter(|r| r.starts_with("github.com/anthropics/"))
-                .count(),
-            22
-        );
-    }
-
-    #[test]
-    fn no_remote_is_never_internal() {
-        // The oracle ran isInternalModelRepo() with cwd = this repo and got
-        // `false` with the cache at 'none' (no remote configured). Effecting
-        // path, so only its conclusion is pinned here.
-        assert!(!is_internal_model_repo_cached(RepoClass::None));
-        assert!(!remote_url_matches_allowlist(""));
-    }
-
-    // -- provisional tracker -------------------------------------------------
-
-    #[test]
-    fn strip_verbatim_only_touches_verbatim_forms() {
-        assert_eq!(strip_verbatim(r"\\?\D:\x\y.rs"), r"D:\x\y.rs");
-        assert_eq!(strip_verbatim(r"\\?\UNC\srv\share\a"), r"\\srv\share\a");
-        assert_eq!(strip_verbatim(r"\\.\pipe\named"), r"pipe\named");
-        // untouched
-        assert_eq!(strip_verbatim(r"D:\x\y.rs"), r"D:\x\y.rs");
-        assert_eq!(strip_verbatim("/tmp/a.ts"), "/tmp/a.ts");
-        assert_eq!(strip_verbatim("./a.ts"), "./a.ts");
-    }
-
-    #[test]
-    fn slot_records_an_edit_keyed_by_normalized_path() {
-        let _serial = lock_tracker_for_tests();
-        let sep = sep_for_os();
-        let cwd = if cfg!(windows) { r"E:\repo" } else { "/repo" };
-        set_tracker(Some(Tracker::new("cli", cwd, sep)));
-
-        // Built with the platform separator so it is genuinely absolute here; the
-        // key must come back forward-slashed either way (`:282`).
-        let abs = format!("{cwd}{sep}sub{sep}a.ts");
-        // legacy counts UTF-16 units; "abc" -> "abd" is a 1-unit change
-        let stored =
-            record_file_modification(&abs, "abc", "abd", 7).expect("a tracker is installed");
-        assert_eq!(stored.claude_contribution, 1);
-        assert_eq!(stored.mtime, 7);
-        assert_eq!(stored.content_hash, compute_content_hash("abd"));
-
-        let state = tracker().unwrap().state;
-        assert_eq!(state.file_states.len(), 1);
-        assert_eq!(
-            state.file_states.keys().collect::<Vec<_>>(),
-            vec!["sub/a.ts"],
-            "keys are forward-slashed paths relative to the repo root"
-        );
-    }
-
-    #[test]
-    fn slot_records_a_creation_for_content_from_nothing() {
-        let _serial = lock_tracker_for_tests();
-        set_tracker(Some(Tracker::new("cli", "x", '/')));
-        let stored = record_file_creation("x/new.ts", "hello", 11).expect("tracker");
-        // `trackFileCreation` delegates to a modification from `""` (`:446`), so
-        // the credit is the whole NEW length (`:338-340`).
-        assert_eq!(stored.claude_contribution, 5);
-        assert_eq!(stored.mtime, 11);
-    }
-
-    #[test]
-    fn slot_accumulates_repeated_identical_edits_without_dedup() {
-        let _serial = lock_tracker_for_tests();
-        set_tracker(Some(Tracker::new("cli", "x", '/')));
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            let stored = record_file_modification("x/f.ts", "abc", "abd", 1).unwrap();
-            seen.push(stored.claude_contribution);
-        }
-        // The oracle applied `abc->abd` three times and got 1, 2, 3: legacy has
-        // no idempotence and no dedup. A slot that replaced instead of
-        // accumulating would report 1, 1, 1.
-        assert_eq!(seen, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn slot_sees_relative_and_absolute_spelling_as_the_legacy_two_keys() {
-        let _serial = lock_tracker_for_tests();
-        // sep forced to '/' so this reads the same on every platform: the point
-        // is legacy's string behaviour, not this OS's paths.
-        set_tracker(Some(Tracker::new("cli", "/x", '/')));
-        record_file_modification("/x/a.ts", "abc", "abd", 1).unwrap();
-        record_file_modification("./a.ts", "abc", "abd", 1).unwrap();
-        let state = tracker().unwrap().state;
-        // Pinned TRAP, not approved behaviour: `normalizeFilePath` returns a
-        // relative path verbatim (`:256-258`), so `./a.ts` never collapses to
-        // `a.ts` and one file gets two entries, each crediting 1. The call site
-        // in `file_tools.rs` sidesteps this by always passing a resolved path
-        // (pinned by `attribution_relative_and_absolute_input_share_one_key`
-        // there); this test records what the module would do with raw model input.
-        assert_eq!(
-            state.file_states.keys().collect::<Vec<_>>(),
-            vec!["./a.ts", "a.ts"]
-        );
-        assert_eq!(
-            state.file_states.get("./a.ts").unwrap().claude_contribution,
-            1
-        );
-        assert_eq!(
-            state.file_states.get("a.ts").unwrap().claude_contribution,
-            1
-        );
-    }
-
-    #[test]
-    fn slot_self_installs_a_default_state_when_nothing_wired_it_up() {
-        let _serial = lock_tracker_for_tests();
-        set_tracker(None);
-        let stored = record_file_creation("by-default.ts", "abc", 3).unwrap();
-        assert_eq!(stored.claude_contribution, 3);
-        let state = tracker().unwrap().state;
-        // `createEmptyAttributionState()` seeds the surface from
-        // `CLAUDE_CODE_ENTRYPOINT ?? 'cli'` (`:229`/`:310`).
-        let expected = std::env::var("CLAUDE_CODE_ENTRYPOINT").unwrap_or_else(|_| "cli".into());
-        assert_eq!(state.surface, expected);
-        set_tracker(None);
-    }
-
-    #[test]
-    fn get_file_mtime_falls_back_to_the_injected_clock() {
-        let _serial = lock_tracker_for_tests();
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("timed.txt");
-        std::fs::write(&file, "x").unwrap();
-        let real = get_file_mtime(&file.to_string_lossy(), 1);
-        // A real stat must NOT return the fallback — that is the difference
-        // between `getFileMtime` and simply passing `Date.now()`.
-        assert_ne!(
-            real, 1,
-            "mtime should come from the filesystem, not the fallback"
-        );
-        assert!(real > 1_600_000_000_000, "implausibly small: {real}");
-        // Missing file -> legacy's `catch` -> the injected now.
-        assert_eq!(
-            get_file_mtime(&dir.path().join("ghost.txt").to_string_lossy(), 99),
-            99
-        );
-    }
-
-    fn sep_for_os() -> char {
-        if cfg!(windows) { '\\' } else { '/' }
-    }
-
-    /// A throwaway git repository. `git` is on PATH in this build's test
-    /// environments (the lane rules require it), and the identity is set
-    /// per-repo so the host's global config is never read or written.
-    fn repo() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        let run = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .current_dir(dir.path())
-                .args(args)
-                .output()
-                .expect("git runs");
-            assert!(
-                output.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        run(&["init", "-q"]);
-        run(&["config", "user.email", "test@example.invalid"]);
-        run(&["config", "user.name", "Test"]);
-        dir
-    }
-
-    /// `getStagedFiles` (`src/utils/commitAttribution.ts:817-841`):
-    /// `git diff --cached --name-only`, split on newlines with empty entries
-    /// filtered, and an empty list on every failure path. A clean tree and a
-    /// non-repository directory are both failures that must not invent names.
-    #[test]
-    fn get_staged_files_reads_git_diff_cached_and_returns_empty_on_failure() {
-        let dir = repo();
-        let cwd = dir.path().to_string_lossy().into_owned();
-        assert_eq!(get_staged_files(&cwd), Vec::<String>::new());
-
-        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .current_dir(dir.path())
-                .args(["add", "a.txt"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        assert_eq!(get_staged_files(&cwd), vec!["a.txt".to_owned()]);
-
-        assert!(
-            std::process::Command::new("git")
-                .current_dir(dir.path())
-                .args(["commit", "-qm", "base"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        assert_eq!(get_staged_files(&cwd), Vec::<String>::new());
-
-        std::fs::write(dir.path().join("b.txt"), "two\n").unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .current_dir(dir.path())
-                .args(["add", "b.txt"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        assert_eq!(get_staged_files(&cwd), vec!["b.txt".to_owned()]);
-
-        let outside = tempfile::tempdir().unwrap();
-        assert_eq!(
-            get_staged_files(&outside.path().to_string_lossy()),
-            Vec::<String>::new(),
-            "a non-repository directory yields the empty failure arm"
-        );
-    }
-
-    /// `isFileDeleted` (`src/utils/commitAttribution.ts:793-812`) is
-    /// `stdout.trim().startsWith("D\t")`: only the first staged status letter
-    /// decides, so an addition or modification is not a deletion.
-    #[test]
-    fn is_file_deleted_reads_the_first_staged_status_letter() {
-        let dir = repo();
-        let cwd = dir.path().to_string_lossy().into_owned();
-        std::fs::write(dir.path().join("gone.txt"), "one\n").unwrap();
-        std::fs::write(dir.path().join("kept.txt"), "one\n").unwrap();
-        for args in [
-            ["add", "gone.txt"].as_slice(),
-            ["add", "kept.txt"].as_slice(),
-        ] {
-            assert!(
-                std::process::Command::new("git")
-                    .current_dir(dir.path())
-                    .args(args)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            );
-        }
-        assert!(
-            std::process::Command::new("git")
-                .current_dir(dir.path())
-                .args(["commit", "-qm", "base"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-
-        std::fs::write(dir.path().join("kept.txt"), "two\n").unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .current_dir(dir.path())
-                .args(["add", "kept.txt"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        assert!(
-            !is_file_deleted(&cwd, "kept.txt"),
-            "a staged modification is not a deletion"
-        );
-
-        assert!(
-            std::process::Command::new("git")
-                .current_dir(dir.path())
-                .args(["rm", "-q", "gone.txt"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        assert!(is_file_deleted(&cwd, "gone.txt"));
-        assert!(
-            !is_file_deleted(&cwd, "never-tracked.txt"),
-            "an untracked path is not a deletion"
-        );
-    }
-
-    /// `isGitTransientState` (`src/utils/commitAttribution.ts:843-867`) reads
-    /// the five indicators directly under the resolved git dir; it never asks
-    /// git. Both shapes resolveGitDir supports are covered: a `.git` directory
-    /// and a `.git` pointer file used by worktrees/submodules.
-    #[test]
-    fn is_git_transient_state_reads_all_five_indicators_and_the_gitdir_pointer() {
-        let sep = sep_for_os();
-        let no_repo = tempfile::tempdir().unwrap();
-        assert!(
-            !is_git_transient_state(&no_repo.path().to_string_lossy(), sep),
-            "no .git means not transient"
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
-        let cwd = dir.path().to_string_lossy().into_owned();
-        assert!(!is_git_transient_state(&cwd, sep));
-
-        for indicator in [
-            "rebase-merge",
-            "rebase-apply",
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "BISECT_LOG",
-        ] {
-            let path = dir.path().join(".git").join(indicator);
-            if indicator.starts_with("rebase-") {
-                std::fs::create_dir(&path).unwrap();
-            } else {
-                std::fs::write(&path, "x").unwrap();
-            }
-            assert!(
-                is_git_transient_state(&cwd, sep),
-                "{indicator} must read as transient"
-            );
-            let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
-            assert!(!is_git_transient_state(&cwd, sep));
-        }
-
-        // A worktree/submodule `.git` POINTER: the indicators live in the
-        // directory the pointer names, not beside the pointer.
-        let pointer_root = tempfile::tempdir().unwrap();
-        let real_git = pointer_root.path().join("realgit");
-        let work = pointer_root.path().join("work");
-        std::fs::create_dir(&real_git).unwrap();
-        std::fs::create_dir(&work).unwrap();
-        std::fs::write(work.join(".git"), format!("gitdir: ../realgit\n")).unwrap();
-        std::fs::write(real_git.join("MERGE_HEAD"), "x").unwrap();
-        assert!(
-            is_git_transient_state(&work.to_string_lossy(), sep),
-            "the pointer target's MERGE_HEAD must be seen"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

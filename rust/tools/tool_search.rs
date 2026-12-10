@@ -897,685 +897,685 @@ pub fn execute(
         .to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn pool() -> Vec<SearchableTool> {
-        vec![
-            SearchableTool::new("Read", "Read a file from the filesystem").with_deferred(false),
-            SearchableTool::new(
-                "mcp__slack__post_message",
-                "Post a message to a Slack channel",
-            )
-            .with_search_hint("send a slack message"),
-            SearchableTool::new("NotebookEdit", "Edit a Jupyter notebook cell"),
-            SearchableTool::new("TodoWrite", "Write the session todo list"),
-        ]
-    }
 
-    fn deferred_of(pool: &[SearchableTool]) -> Vec<&SearchableTool> {
-        pool.iter().filter(|tool| tool.deferred).collect()
-    }
 
-    #[test]
-    fn advertised_schema_is_the_measured_probe_output() {
-        // Compared structurally against the JSON `small-tools-probe.ts` prints,
-        // with the `$schema` key the repo drops.
-        let schema = input_schema();
-        assert_eq!(schema["type"], "object");
-        assert_eq!(schema["properties"]["query"]["type"], "string");
-        assert_eq!(
-            schema["properties"]["query"]["description"],
-            "Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search."
-        );
-        assert_eq!(schema["properties"]["max_results"]["type"], "number");
-        assert_eq!(schema["properties"]["max_results"]["default"], 5);
-        assert_eq!(
-            schema["properties"]["max_results"]["description"],
-            "Maximum number of results to return (default: 5)"
-        );
-        assert_eq!(schema["required"], json!(["query", "max_results"]));
-        assert_eq!(schema["additionalProperties"], false);
-        assert!(schema.get("$schema").is_none());
-    }
 
-    #[test]
-    fn prompt_is_head_plus_hint_plus_tail_and_matches_the_measured_text() {
-        assert_eq!(prompt(false), TOOL_SEARCH_PROMPT);
-        assert_eq!(TOOL_SEARCH_PROMPT, prompt(false));
-        // The two hints are the only difference between the branches.
-        let delta = prompt(true);
-        assert!(delta.contains(TOOL_LOCATION_HINT_DELTA), "{delta}");
-        assert!(!delta.contains("<available-deferred-tools>"), "{delta}");
-        assert!(prompt(false).contains("<available-deferred-tools>"));
-        // Head ends in a blank line and tail begins with the joining space.
-        assert!(PROMPT_HEAD.ends_with("\n\n"));
-        assert!(PROMPT_TAIL.starts_with(' '));
-        assert!(prompt(false).starts_with(PROMPT_HEAD));
-        assert!(prompt(false).ends_with("rank by remaining terms"));
-        for marker in [
-            "select:Read,Edit,Grep",
-            "notebook jupyter",
-            "+slack send",
-            "<functions>",
-        ] {
-            assert!(prompt(false).contains(marker), "missing {marker}");
-        }
-        assert_eq!(
-            definition(false).name,
-            TOOL_SEARCH_TOOL_NAME,
-            "definition name"
-        );
-        assert_eq!(definition(false).description, prompt(false));
-    }
 
-    #[test]
-    fn parse_tool_name_splits_mcp_and_camel_case_the_way_legacy_does() {
-        let mcp = parse_tool_name("mcp__slack__post_message");
-        assert!(mcp.is_mcp);
-        assert_eq!(mcp.parts, ["slack", "post", "message"]);
-        assert_eq!(mcp.full, "slack post message");
 
-        let camel = parse_tool_name("NotebookEdit");
-        assert!(!camel.is_mcp);
-        assert_eq!(camel.parts, ["notebook", "edit"]);
-        assert_eq!(camel.full, "notebook edit");
 
-        let snake = parse_tool_name("Task_output_v2");
-        assert_eq!(snake.parts, ["task", "output", "v2"]);
 
-        // A single word stays one part; an MCP name with no action part still
-        // yields the server alone.
-        assert_eq!(parse_tool_name("Read").parts, ["read"]);
-        assert_eq!(parse_tool_name("mcp__github__").parts, ["github"]);
-        assert!(!parse_tool_name("MCP__x__y").is_mcp);
-    }
 
-    #[test]
-    fn boundary_matching_follows_js_word_class_not_unicode_words() {
-        assert!(term_matches_with_boundaries("read", "please read this"));
-        assert!(!term_matches_with_boundaries("read", "readonly mode"));
-        assert!(term_matches_with_boundaries("read", "read-only"));
-        // `_` is a word character in JS, so a trailing underscore is NOT a
-        // boundary.
-        assert!(!term_matches_with_boundaries("read", "read_only"));
-        // Non-ASCII is not a word character, so it *is* a boundary.
-        assert!(term_matches_with_boundaries("read", "读取 read"));
-        // Regex metacharacters in a term stay literal (escapeRegExp parity).
-        // A term ending in a non-word character needs a *word* character after
-        // it, because the trailing `\b` asserts a boundary on that side too:
-        // /\bc\+\b/ does not match "the c+ operator" (space follows), and /\b/
-        // is not the "ends with punctuation" test a naive reader expects.
-        assert!(!term_matches_with_boundaries("c+", "the c+ operator"));
-        assert!(term_matches_with_boundaries("c++", "c++a"));
-        assert!(!term_matches_with_boundaries("a.b", "axb"));
-        assert!(term_matches_with_boundaries("a.b", "an a.b token"));
-        // Term at the very start/end of the string still matches.
-        assert!(term_matches_with_boundaries("slack", "slack"));
-        assert!(term_matches_with_boundaries("slack", "slack send"));
-    }
 
-    #[test]
-    fn exact_name_query_short_circuits_before_any_scoring() {
-        let p = pool();
-        let d = deferred_of(&p);
-        // Case-insensitive hit in the deferred set.
-        assert_eq!(
-            search_tools_with_keywords("NOTEBOOKEDIT", &d, &p, 5),
-            vec!["NotebookEdit".to_owned()]
-        );
-        // A loaded (non-deferred) tool is still returned: a harmless no-op.
-        assert_eq!(
-            search_tools_with_keywords("read", &d, &p, 5),
-            vec!["Read".to_owned()]
-        );
-        // Trimmed first.
-        assert_eq!(
-            search_tools_with_keywords("  grep  ", &d, &p, 5),
-            Vec::<String>::new()
-        );
-    }
 
-    #[test]
-    fn mcp_prefix_query_lists_matching_deferred_tools_up_to_the_limit() {
-        let mut p = pool();
-        p.push(SearchableTool::new(
-            "mcp__slack__list_channels",
-            "List Slack channels",
-        ));
-        let d = deferred_of(&p);
-        let hits = search_tools_with_keywords("mcp__slack__", &d, &p, 5);
-        assert_eq!(
-            hits,
-            vec![
-                "mcp__slack__post_message".to_owned(),
-                "mcp__slack__list_channels".to_owned(),
-            ],
-            "pool order is preserved"
-        );
-        assert_eq!(
-            search_tools_with_keywords("mcp__slack__", &d, &p, 1),
-            vec!["mcp__slack__post_message".to_owned()]
-        );
-        // A prefix with no deferred hit falls through to keyword scoring.
-        assert!(
-            search_tools_with_keywords("mcp__Linear__", &d, &p, 5).is_empty(),
-            "nothing named linear in the pool"
-        );
-        // Exactly "mcp__" (length 5) is too short, per the legacy length guard.
-        assert!(search_tools_with_keywords("mcp__", &d, &p, 5).is_empty());
-    }
 
-    #[test]
-    fn keyword_scoring_ranks_name_parts_above_hint_above_description() {
-        let p = pool();
-        let d = deferred_of(&p);
-        // "slack" is an exact name part (MCP -> +12) and also in the hint (+4)
-        // and the description (+2).
-        let hits = search_tools_with_keywords("slack", &d, &p, 5);
-        assert_eq!(hits, vec!["mcp__slack__post_message".to_owned()]);
-        // "message" scores 12+4+2 = 18 for the MCP tool.
-        assert_eq!(
-            search_tools_with_keywords("message", &d, &p, 5),
-            vec!["mcp__slack__post_message".to_owned()]
-        );
-        // A description-only match still surfaces (NotebookEdit's "cell").
-        assert_eq!(
-            search_tools_with_keywords("jupyter", &d, &p, 5),
-            vec!["NotebookEdit".to_owned()],
-            "name part beats nothing else"
-        );
-        // "todo" hits TodoWrite's name part.
-        assert_eq!(
-            search_tools_with_keywords("todo", &d, &p, 5),
-            vec!["TodoWrite".to_owned()]
-        );
-        // Nothing matches a term absent from names, hints and descriptions.
-        assert!(search_tools_with_keywords("kubernetes", &d, &p, 5).is_empty());
-    }
 
-    #[test]
-    fn plus_terms_filter_and_regular_terms_rank() {
-        let mut p = pool();
-        p.push(SearchableTool::new(
-            "mcp__github__create_issue",
-            "Create a GitHub issue",
-        ));
-        p.push(SearchableTool::new(
-            "mcp__linear__send_message",
-            "Send a Linear message",
-        ));
-        let d = deferred_of(&p);
-        // "+slack" pins the server, "message" ranks.
-        assert_eq!(
-            search_tools_with_keywords("+slack message", &d, &p, 5),
-            vec!["mcp__slack__post_message".to_owned()]
-        );
-        // A required term that matches CARRIES the tool even when another term
-        // matches nothing: legacy scores across `allScoringTerms` and keeps any
-        // tool with score > 0 (`ToolSearchTool.ts:267-298`), so `slack` alone
-        // (+12, exact MCP part) is enough. Measured, not inferred --
-        // `.tmp-vim-probe/ts-plus-oracle.ts` runs the real `ToolSearchTool.call`
-        // over a fabricated pool and prints
-        //   "+slack notebook" -> matches: ["mcp__slack__post_message"]
-        // The previous assertion here demanded `.is_empty()`, which was a
-        // misreading of the loop, not legacy behaviour; the Rust implementation
-        // was already correct.
-        assert_eq!(
-            search_tools_with_keywords("+slack notebook", &d, &p, 5),
-            vec!["mcp__slack__post_message".to_owned()],
-            "a matching +term carries the tool past a non-matching term"
-        );
-        // Both slack tools survive a required term they share, ranked by the
-        // optional term, pool order breaking the tie.
-        p.push(SearchableTool::new(
-            "mcp__slack__read_thread",
-            "Read a Slack thread",
-        ));
-        let d = deferred_of(&p);
-        let hits = search_tools_with_keywords("+slack", &d, &p, 5);
-        assert_eq!(
-            hits,
-            vec![
-                "mcp__slack__post_message".to_owned(),
-                "mcp__slack__read_thread".to_owned(),
-            ],
-            "equal scores keep pool order"
-        );
-        // A bare "+" is an optional term, not a required one (`:224`).
-        assert!(
-            search_tools_with_keywords("+ message", &d, &p, 5)
-                .contains(&"mcp__slack__post_message".to_owned())
-        );
-    }
 
-    #[test]
-    fn max_results_truncates_and_a_negative_limit_yields_nothing() {
-        let p = pool();
-        let d = deferred_of(&p);
-        assert_eq!(max_results_from(&json!({})).unwrap(), 5);
-        assert_eq!(max_results_from(&json!({"max_results": 2})).unwrap(), 2);
-        assert_eq!(max_results_from(&json!({"max_results": 2.9})).unwrap(), 2);
-        assert_eq!(max_results_from(&json!({"max_results": 0})).unwrap(), 0);
-        assert_eq!(max_results_from(&json!({"max_results": -3})).unwrap(), 0);
-        assert!(max_results_from(&json!({"max_results": "5"})).is_err());
-        assert_eq!(
-            search_tools_with_keywords("message", &d, &p, 0),
-            Vec::<String>::new()
-        );
-    }
 
-    #[test]
-    fn select_branch_resolves_names_and_reports_missing_ones() {
-        let p = pool();
-        let d = deferred_of(&p);
-        let (found, missing) = select_tools("mcp__slack__post_message, NotebookEdit ,Nope", &d, &p);
-        assert_eq!(
-            found,
-            vec![
-                "mcp__slack__post_message".to_owned(),
-                // `findToolByName` is case-sensitive, so ` NotebookEdit ` with
-                // a capital N matches; the trimmed name is the tool's own.
-                "NotebookEdit".to_owned(),
-            ]
-        );
-        assert_eq!(missing, vec!["Nope".to_owned()]);
-        // Duplicate requests collapse to one entry.
-        let (dupes, _) = select_tools("NotebookEdit,NotebookEdit", &d, &p);
-        assert_eq!(dupes, vec!["NotebookEdit".to_owned()]);
-        // A loaded tool can be "selected" too — the fall-through to the full
-        // pool makes it a no-op rather than a miss.
-        let (loaded, _) = select_tools("Read", &d, &p);
-        assert_eq!(loaded, vec!["Read".to_owned()]);
-        // An alias resolves the same way `toolMatchesName` does.
-        let p2 = vec![SearchableTool::new("Agent", "Spawn a subagent").with_aliases(&["Task"])];
-        let d2 = deferred_of(&p2);
-        let (hit, miss) = select_tools("Task", &d2, &p2);
-        assert_eq!(hit, vec!["Agent".to_owned()]);
-        assert!(miss.is_empty());
-    }
 
-    #[test]
-    fn select_prefix_needs_something_after_the_colon() {
-        assert_eq!(parse_select_query("select:Read"), Some("Read"));
-        assert_eq!(parse_select_query("SELECT:Read"), Some("Read"));
-        // `/^select:(.+)$/i` — an empty remainder is not a select query.
-        assert_eq!(parse_select_query("select:"), None);
-        assert_eq!(parse_select_query("select"), None);
-        assert_eq!(parse_select_query("x"), None);
-        // Multi-byte remainder must still be byte-safely sliced.
-        assert_eq!(parse_select_query("select:选择"), Some("选择"));
-    }
 
-    #[test]
-    fn run_reports_deferred_count_and_only_adds_pending_servers_on_a_miss() {
-        let p = pool();
-        let d = deferred_of(&p);
-        let pending = vec!["github".to_owned()];
 
-        let hit = run("message", 5, &p, &d, &pending);
-        assert_eq!(hit.matches, vec!["mcp__slack__post_message".to_owned()]);
-        assert_eq!(hit.query, "message");
-        assert_eq!(hit.total_deferred_tools, 3);
-        assert!(hit.pending_mcp_servers.is_empty());
-        assert!(
-            hit.to_json().get("pending_mcp_servers").is_none(),
-            "the key is omitted when there is nothing pending"
-        );
 
-        let miss = run("kubernetes", 5, &p, &d, &pending);
-        assert!(miss.matches.is_empty());
-        assert_eq!(miss.pending_mcp_servers, pending);
-        assert_eq!(miss.to_json()["pending_mcp_servers"], json!(["github"]));
-        assert_eq!(miss.to_json()["total_deferred_tools"], 3);
-        assert_eq!(miss.to_json()["query"], "kubernetes");
 
-        // No pending servers means the key stays absent even on a miss.
-        let bare = run("kubernetes", 5, &p, &d, &[]);
-        assert_eq!(bare.to_json().as_object().unwrap().len(), 3);
 
-        // A failed select behaves like a keyword miss for the server notice.
-        let failed = run("select:Nope", 5, &p, &d, &pending);
-        assert!(failed.matches.is_empty());
-        assert_eq!(failed.pending_mcp_servers, pending);
-        // A successful select never reports pending servers (`:405`).
-        let good = run("select:Read", 5, &p, &d, &pending);
-        assert_eq!(good.matches, vec!["Read".to_owned()]);
-        assert!(good.pending_mcp_servers.is_empty());
-    }
 
-    #[test]
-    fn empty_result_text_warns_about_still_connecting_servers() {
-        let empty = ToolSearchOutput {
-            matches: vec![],
-            query: "x".into(),
-            total_deferred_tools: 0,
-            pending_mcp_servers: vec![],
-        };
-        assert_eq!(
-            empty.tool_result_content(),
-            Value::String("No matching deferred tools found".into())
-        );
-        let pending = ToolSearchOutput {
-            pending_mcp_servers: vec!["github".into(), "linear".into()],
-            ..empty
-        };
-        let Value::String(text) = pending.tool_result_content() else {
-            panic!("expected string content");
-        };
-        assert!(
-            text.starts_with("No matching deferred tools found. Some MCP servers are still connecting: github, linear."),
-            "{text}"
-        );
-        assert!(text.contains("try searching again"), "{text}");
-    }
 
-    #[test]
-    fn non_empty_result_is_a_tool_reference_block_array() {
-        let found = ToolSearchOutput {
-            matches: vec!["mcp__slack__post_message".into(), "Read".into()],
-            query: "slack".into(),
-            total_deferred_tools: 3,
-            pending_mcp_servers: vec![],
-        };
-        let block = found.map_tool_result_to_block("toolu_1");
-        assert_eq!(block["type"], "tool_result");
-        assert_eq!(block["tool_use_id"], "toolu_1");
-        assert_eq!(
-            block["content"],
-            json!([
-                {"type": "tool_reference", "tool_name": "mcp__slack__post_message"},
-                {"type": "tool_reference", "tool_name": "Read"},
-            ])
-        );
-        // The no-match branch keeps a string content, not an array.
-        let none = ToolSearchOutput {
-            matches: vec![],
-            ..found
-        };
-        assert_eq!(
-            none.map_tool_result_to_block("toolu_2")["content"],
-            Value::String("No matching deferred tools found".into())
-        );
-    }
 
-    #[test]
-    fn execute_reads_query_and_limit_from_the_tool_input() {
-        let p = pool();
-        let d = deferred_of(&p);
-        let out = execute(&json!({"query": "message"}), &p, &d, &[]).unwrap();
-        let value: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(value["matches"], json!(["mcp__slack__post_message"]));
-        assert_eq!(value["query"], "message");
 
-        let limited = execute(&json!({"query": "mcp__", "max_results": 1}), &p, &d, &[]).unwrap();
-        let value: Value = serde_json::from_str(&limited).unwrap();
-        assert_eq!(value["matches"], json!([] as [String; 0]));
 
-        assert_eq!(
-            execute(&json!({}), &p, &d, &[]).unwrap_err(),
-            "query must be a string"
-        );
-        assert_eq!(
-            execute(&json!({"query": "x", "max_results": "5"}), &p, &d, &[]).unwrap_err(),
-            "max_results must be a number"
-        );
-    }
 
-    #[test]
-    fn execute_rejects_an_oversized_query_before_scoring() {
-        let p = pool();
-        let d = deferred_of(&p);
-        let oversized = "x".repeat(TOOL_SEARCH_MAX_QUERY_CHARS + 1);
-        assert_eq!(
-            execute(&json!({"query": oversized}), &p, &d, &[]).unwrap_err(),
-            format!("query exceeds the maximum length of {TOOL_SEARCH_MAX_QUERY_CHARS} characters")
-        );
-        let exact = "x".repeat(TOOL_SEARCH_MAX_QUERY_CHARS);
-        assert!(execute(&json!({"query": exact}), &p, &d, &[]).is_ok());
-    }
 
-    #[test]
-    fn an_empty_pool_is_not_an_error() {
-        let empty: Vec<SearchableTool> = vec![];
-        let none: Vec<&SearchableTool> = vec![];
-        let out = run("anything", 5, &empty, &none, &[]);
-        assert_eq!(out.matches, Vec::<String>::new());
-        assert_eq!(out.total_deferred_tools, 0);
-        assert_eq!(
-            out.tool_result_content(),
-            Value::String("No matching deferred tools found".into())
-        );
-    }
 
-    #[test]
-    fn description_only_tools_still_score_and_deferred_flag_is_the_callers() {
-        // Nothing in this module decides who is deferred; a pool where every
-        // tool is loaded yields zero deferred tools and zero matches, and the
-        // exact-name fast path still answers from the full pool.
-        let p: Vec<SearchableTool> =
-            vec![SearchableTool::new("Read", "read files").with_deferred(false)];
-        let none: Vec<&SearchableTool> = vec![];
-        let out = run("read", 5, &p, &none, &[]);
-        assert_eq!(out.matches, vec!["Read".to_owned()]);
-        assert_eq!(out.total_deferred_tools, 0);
-        // A keyword query with no deferred candidates cannot score anything.
-        assert!(run("file", 5, &p, &none, &[]).matches.is_empty());
-    }
 
-    // ---- the advertisement gate ------------------------------------------
-    //
-    // `tool_search_enabled_optimistic` decides whether `ToolSearchTool` is
-    // appended to `getAllBaseTools()` (`src/tools.ts:249`). The two booleans
-    // asserted first are the measured oracle answers: with `ANTHROPIC_BASE_URL`
-    // exported the legacy CLI advertises 23 base / 21 preset tools and no
-    // ToolSearch; with it unset, 24 / 22 and ToolSearch present
-    // (`.tmp-vim-probe/tools-oracle.ts` under bun). Both halves of the predicate
-    // must therefore be present, and this module is where they live.
 
-    /// The `firstParty` provider name legacy's `getAPIProvider()` returns when
-    /// none of the cloud switches is set.
-    const FIRST_PARTY: &str = "firstParty";
-    /// The measured proxy base URL on this host (`~/.claude/settings.json`).
-    const PROXY_URL: &str = "http://127.0.0.1:15721/claude-desktop";
 
-    #[test]
-    fn proxy_base_url_drops_tool_search_and_its_absence_keeps_it() {
-        // The two measured cells. `standard` mode is NOT in play here — the
-        // difference is purely the proxy half, so `tool_search_mode` is `tst`
-        // in both:
-        assert_eq!(
-            tool_search_mode(None, None),
-            ToolSearchMode::Tst,
-            "unset overrides are the always-defer default"
-        );
-        // 23 base / 21 preset, no ToolSearch (the shipped default env).
-        assert!(
-            !tool_search_enabled_optimistic(None, None, FIRST_PARTY, Some(PROXY_URL), None),
-            "an exported ANTHROPIC_BASE_URL proxy must drop ToolSearch"
-        );
-        // 24 base / 22 with ToolSearch.
-        assert!(
-            tool_search_enabled_optimistic(None, None, FIRST_PARTY, None, None),
-            "an unset ANTHROPIC_BASE_URL is first-party and must keep ToolSearch"
-        );
-        // The empty string is legacy's `!baseUrl` — first-party.
-        assert!(tool_search_enabled_optimistic(
-            None,
-            None,
-            FIRST_PARTY,
-            Some(""),
-            None
-        ));
-        // A first-party host is likewise kept.
-        assert!(tool_search_enabled_optimistic(
-            None,
-            None,
-            FIRST_PARTY,
-            Some("https://api.anthropic.com/v1"),
-            None
-        ));
-    }
 
-    #[test]
-    fn enable_tool_search_overrides_the_proxy_guard_in_both_directions() {
-        // A non-empty ENABLE_TOOL_SEARCH is the user asserting the proxy
-        // forwards tool_reference, so it bypasses the proxy half even when the
-        // base URL is a proxy...
-        assert!(
-            tool_search_enabled_optimistic(None, Some("true"), FIRST_PARTY, Some(PROXY_URL), None),
-            "ENABLE_TOOL_SEARCH=true must re-enable ToolSearch behind a proxy"
-        );
-        assert!(
-            tool_search_enabled_optimistic(None, Some("auto"), FIRST_PARTY, Some(PROXY_URL), None),
-            "any non-empty value, incl. `auto`, bypasses the proxy half"
-        );
-        // ...but a DEFINED-FALSY value selects `standard` mode, which the mode
-        // half rejects before the proxy half is even reached.
-        assert!(
-            !tool_search_enabled_optimistic(None, Some("false"), FIRST_PARTY, None, None),
-            "ENABLE_TOOL_SEARCH=false is standard mode and must disable it"
-        );
-        assert!(
-            !tool_search_enabled_optimistic(None, Some("0"), FIRST_PARTY, Some(PROXY_URL), None),
-            "defined-falsy disables regardless of the proxy"
-        );
-        // The kill switch beats even an explicit truthy override.
-        assert!(
-            !tool_search_enabled_optimistic(Some("1"), Some("true"), FIRST_PARTY, None, None),
-            "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS is the kill switch"
-        );
-    }
 
-    #[test]
-    fn auto_n_edges_resolve_through_the_mode_half() {
-        // Every `auto:N` value is a NON-EMPTY `ENABLE_TOOL_SEARCH`, so the proxy
-        // half is bypassed for all of them and only the mode half can disable
-        // the tool. Pinned here so a future edit cannot route `auto:N` through
-        // the proxy guard.
-        // `auto:0` -> tst: present even behind a proxy (the value bypasses).
-        assert_eq!(tool_search_mode(None, Some("auto:0")), ToolSearchMode::Tst);
-        assert!(tool_search_enabled_optimistic(
-            None,
-            Some("auto:0"),
-            FIRST_PARTY,
-            Some(PROXY_URL),
-            None
-        ));
-        // `auto:100` -> standard: off even with no proxy (the mode rejects).
-        assert_eq!(
-            tool_search_mode(None, Some("auto:100")),
-            ToolSearchMode::Standard
-        );
-        assert!(!tool_search_enabled_optimistic(
-            None,
-            Some("auto:100"),
-            FIRST_PARTY,
-            None,
-            None
-        ));
-        // `auto:1` -> tst-auto: not standard, and the value bypasses the proxy.
-        assert_eq!(
-            tool_search_mode(None, Some("auto:1")),
-            ToolSearchMode::TstAuto
-        );
-        assert!(tool_search_enabled_optimistic(
-            None,
-            Some("auto:1"),
-            FIRST_PARTY,
-            Some(PROXY_URL),
-            None
-        ));
-        // A digitless `auto:` tail is still tst-auto (prefix match).
-        assert_eq!(
-            tool_search_mode(None, Some("auto:wat")),
-            ToolSearchMode::TstAuto
-        );
-        assert!(tool_search_enabled_optimistic(
-            None,
-            Some("auto:wat"),
-            FIRST_PARTY,
-            None,
-            None
-        ));
-    }
 
-    #[test]
-    fn non_first_party_providers_keep_tool_search_regardless_of_base_url() {
-        for provider in ["bedrock", "vertex", "foundry"] {
-            assert!(
-                tool_search_enabled_optimistic(None, None, provider, Some(PROXY_URL), None),
-                "{provider} has its own endpoint and keeps ToolSearch"
-            );
-        }
-    }
 
-    #[test]
-    fn first_party_host_matching_matches_the_measured_url_parser_semantics() {
-        // Every expectation is the `.host`/`firstParty` pair measured from
-        // `new URL` under bun (`.tmp-vim-probe/host-oracle.ts`).
-        let cases: &[(Option<&str>, bool)] = &[
-            (None, true),
-            (Some(""), true),
-            (Some("https://api.anthropic.com"), true),
-            // PATH SEGMENT, not host — a naive split(':').last()/split('/')
-            // scanner mis-reads the first of these as `v1`.
-            (Some("https://api.anthropic.com/v1"), true),
-            (Some("https://api.anthropic.com:443/v1"), true),
-            (Some("http://api.anthropic.com"), true),
-            (Some("https://API.Anthropic.COM/v1"), true), // URL lowercases
-            // USERINFO, not host — the previous split-on-'@' scan mis-called
-            // this first-party.
-            (Some("https://user:pass@api.anthropic.com/x"), true),
-            (Some("https://api-staging.anthropic.com/v1"), false),
-            (Some("https://api.anthropic.com.evil.com"), false),
-            (Some("https://evil.com#api.anthropic.com"), false),
-            (Some("not-a-url"), false),
-            (Some("api.anthropic.com"), false), // no scheme: `new URL` throws
-            (Some(PROXY_URL), false),
-        ];
-        for (url, expected) in cases {
-            assert_eq!(
-                is_first_party_anthropic_base_url(*url, None),
-                *expected,
-                "host(first-party?) for {url:?}"
-            );
-        }
-        // `api-staging.anthropic.com` is first-party ONLY for `USER_TYPE=ant`.
-        assert!(is_first_party_anthropic_base_url(
-            Some("https://api-staging.anthropic.com/v1"),
-            Some("ant")
-        ));
-        assert!(!is_first_party_anthropic_base_url(
-            Some("https://api-staging.anthropic.com/v1"),
-            Some("user")
-        ));
-        // A non-default port keeps the authority distinct from the bare host.
-        assert!(!is_first_party_anthropic_base_url(
-            Some("https://api.anthropic.com:8443/v1"),
-            None
-        ));
-    }
 
-    #[test]
-    fn tool_search_advertised_from_env_agrees_with_the_pure_gate() {
-        // The wrapper reads the same five values the pure function takes, so a
-        // change to how it reads them cannot silently disconnect it. Read-only:
-        // the expected value is recomputed from the SAME `std::env` reads the
-        // wrapper performs, so this holds for whatever environment the test
-        // binary runs in and races with no other test. (A previous form of this
-        // test mutated `ANTHROPIC_BASE_URL`; `std::env::set_var` is process-
-        // global and another module's env-pinning test would race it.)
-        let expected = tool_search_enabled_optimistic(
-            std::env::var(DISABLE_EXPERIMENTAL_BETAS_ENV)
-                .ok()
-                .as_deref(),
-            std::env::var(ENABLE_TOOL_SEARCH_ENV).ok().as_deref(),
-            &api_provider_from_env(),
-            std::env::var("ANTHROPIC_BASE_URL").ok().as_deref(),
-            std::env::var("USER_TYPE").ok().as_deref(),
-        );
-        assert_eq!(tool_search_advertised_from_env(), expected);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

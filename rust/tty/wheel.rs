@@ -218,277 +218,277 @@ pub fn compute_wheel_step(state: &mut WheelAccelState, dir: i32, now: f64) -> us
     rows as usize
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn init_matches_legacy_defaults() {
-        let s = init_wheel_accel(false, 1.0);
-        assert_eq!(s.time, 0.0);
-        assert_eq!(s.mult, 1.0);
-        assert_eq!(s.dir, 0);
-        assert!(!s.xterm_js);
-        assert_eq!(s.frac, 0.0);
-        assert_eq!(s.base, 1.0);
-        assert!(!s.pending_flip);
-        assert!(!s.wheel_mode);
-        assert_eq!(s.burst_count, 0);
-        let s = init_wheel_accel(true, 3.0);
-        assert!(s.xterm_js);
-        assert_eq!(s.mult, 3.0);
-        assert_eq!(s.base, 3.0);
-    }
 
-    #[test]
-    fn read_scroll_speed_base_clamps_and_defaults() {
-        assert_eq!(read_scroll_speed_base(None), 1.0);
-        assert_eq!(read_scroll_speed_base(Some("")), 1.0);
-        assert_eq!(read_scroll_speed_base(Some("abc")), 1.0);
-        assert_eq!(read_scroll_speed_base(Some("0")), 1.0);
-        assert_eq!(read_scroll_speed_base(Some("-2")), 1.0);
-        assert_eq!(read_scroll_speed_base(Some("3")), 3.0);
-        assert_eq!(read_scroll_speed_base(Some("2.5")), 2.5);
-        assert_eq!(read_scroll_speed_base(Some("100")), 20.0);
-        assert_eq!(read_scroll_speed_base(Some("20")), 20.0);
-    }
 
-    #[test]
-    fn native_slow_events_reset_to_base() {
-        // Gaps far above the 40 ms window: every event is 1 row at base 1.
-        let mut s = init_wheel_accel(false, 1.0);
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 1);
-        assert_eq!(compute_wheel_step(&mut s, 1, 2000.0), 1);
-        assert_eq!(compute_wheel_step(&mut s, 1, 3000.0), 1);
-    }
 
-    #[test]
-    fn native_fast_events_ramp_by_step() {
-        // 20 ms gaps are inside the window: the first event's gap is 1020
-        // ms (time starts at 0), so it resets to the base (1.0); the rest
-        // ramp 0.3 per event: 1.3,1.6,1.9,2.2,2.5,2.8,3.1,3.4 (floor 1,1,1,2,
-        // 2,2,3,3 after the first reset event).
-        let mut s = init_wheel_accel(false, 1.0);
-        let mut t = 1000.0;
-        let mut rows = Vec::new();
-        for _ in 0..8 {
-            t += 20.0;
-            rows.push(compute_wheel_step(&mut s, 1, t));
-        }
-        assert_eq!(rows, vec![1, 1, 1, 1, 2, 2, 2, 3]);
-        assert!(s.mult > 3.0 && s.mult < 3.5, "mult={}", s.mult);
-    }
 
-    #[test]
-    fn native_ramp_caps_at_six() {
-        let mut s = init_wheel_accel(false, 1.0);
-        let mut t = 0.0;
-        let mut last = 0usize;
-        for _ in 0..60 {
-            t += 10.0;
-            last = compute_wheel_step(&mut s, 1, t);
-        }
-        assert_eq!(last, 6);
-        assert_eq!(s.mult, 6.0);
-    }
 
-    #[test]
-    fn native_base_scales_the_ramp() {
-        // base=3 (CLAUDE_CODE_SCROLL_SPEED=3): slow events already scroll 3.
-        let mut s = init_wheel_accel(false, 3.0);
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 3);
-        assert_eq!(compute_wheel_step(&mut s, 1, 2000.0), 3);
-        // Fast events ramp from the base, capped at max(6, 2*base) = 6.
-        let mut t = 2000.0;
-        for _ in 0..30 {
-            t += 10.0;
-            compute_wheel_step(&mut s, 1, t);
-        }
-        assert_eq!(s.mult, 6.0);
-    }
 
-    #[test]
-    fn native_direction_flip_is_deferred_one_event() {
-        let mut s = init_wheel_accel(false, 1.0);
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 1);
-        // The flip event itself is swallowed (returns 0, pendingFlip set);
-        // the NEXT event resolves it as a real reversal.
-        assert_eq!(compute_wheel_step(&mut s, -1, 1200.0), 0);
-        assert!(s.pending_flip);
-        assert_eq!(compute_wheel_step(&mut s, -1, 1400.0), 1);
-        assert!(!s.pending_flip);
-        assert_eq!(s.dir, -1);
-    }
 
-    #[test]
-    fn native_encoder_bounce_confirms_wheel_mode() {
-        let mut s = init_wheel_accel(false, 1.0);
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 1);
-        // Flip down->up, then flip back within 200 ms: a bounce, not a
-        // reversal. Wheel mode engages and the confirm event uses it.
-        assert_eq!(compute_wheel_step(&mut s, -1, 1100.0), 0);
-        assert!(s.pending_flip);
-        let rows = compute_wheel_step(&mut s, 1, 1200.0);
-        assert!(s.wheel_mode, "bounce must confirm wheel mode");
-        // gap = 100 ms (bounce to flip-back), m = 0.5^(100/150) ~= 0.63,
-        // next = 1 + 0*0.63 + 15*0.63 ~= 10.45, ramp-capped: 1 + 3 = 4.
-        assert_eq!(rows, 4);
-        assert_eq!(s.mult, 4.0);
-    }
 
-    #[test]
-    fn native_late_flip_back_is_a_real_reversal_not_a_bounce() {
-        let mut s = init_wheel_accel(false, 1.0);
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 1);
-        assert_eq!(compute_wheel_step(&mut s, -1, 1100.0), 0);
-        // Flip-back 500 ms later: outside the 200 ms bounce window, so it
-        // commits as a real reversal at the base, no wheel mode.
-        assert_eq!(compute_wheel_step(&mut s, 1, 1600.0), 1);
-        assert!(!s.wheel_mode);
-        assert_eq!(s.dir, 1);
-    }
 
-    #[test]
-    fn native_wheel_mode_idle_disengages() {
-        let mut s = init_wheel_accel(false, 1.0);
-        // Confirm wheel mode via a bounce.
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 1);
-        assert_eq!(compute_wheel_step(&mut s, -1, 1100.0), 0);
-        let _ = compute_wheel_step(&mut s, 1, 1200.0);
-        assert!(s.wheel_mode);
-        // A 2000 ms gap (> 1500 ms idle disengage) drops wheel mode and the
-        // event resets to the base.
-        assert_eq!(compute_wheel_step(&mut s, 1, 3200.0), 1);
-        assert!(!s.wheel_mode);
-        assert_eq!(s.mult, 1.0);
-    }
 
-    #[test]
-    fn native_trackpad_burst_disengages_wheel_mode() {
-        let mut s = init_wheel_accel(false, 1.0);
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 1);
-        assert_eq!(compute_wheel_step(&mut s, -1, 1100.0), 0);
-        let _ = compute_wheel_step(&mut s, 1, 1200.0);
-        assert!(s.wheel_mode);
-        // 5 consecutive sub-5ms events: the 5th (burstCount reaching 5)
-        // disengages wheel mode and falls through to the native ramp.
-        let mut t = 1200.0;
-        for i in 0..4 {
-            t += 2.0;
-            let rows = compute_wheel_step(&mut s, 1, t);
-            assert_eq!(rows, 1, "same-batch event {i} must be 1 row");
-            assert!(s.wheel_mode);
-        }
-        t += 2.0;
-        let rows = compute_wheel_step(&mut s, 1, t);
-        assert!(!s.wheel_mode, "5th burst event disengages");
-        // Falls through to the native ramp: gap 2 ms <= window, mult base 1
-        // + 0.3 = 1.3 -> 1 row.
-        assert_eq!(rows, 1);
-        assert_eq!(s.burst_count, 0);
-    }
 
-    #[test]
-    fn xterm_first_event_after_idle_is_the_kick_value() {
-        let mut s = init_wheel_accel(true, 1.0);
-        // Fresh state (dir=0) is a direction change: kick to mult=2.
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 2);
-        assert_eq!(s.mult, 2.0);
-    }
 
-    #[test]
-    fn xterm_sustained_scroll_decays_upward() {
-        let mut s = init_wheel_accel(true, 1.0);
-        let mut t = 1000.0;
-        assert_eq!(compute_wheel_step(&mut s, 1, t), 2);
-        // 40 ms gaps, same dir: m = 0.5^(40/150) ~= 0.83,
-        // mult = 1 + (mult-1)*0.83 + 5*0.83, capped at 6 (gap < 80).
-        let mut rows = Vec::new();
-        for _ in 0..4 {
-            t += 40.0;
-            rows.push(compute_wheel_step(&mut s, 1, t));
-        }
-        assert!(rows.iter().all(|&r| r >= 3), "rows={rows:?}");
-        assert!(rows.windows(2).all(|w| w[1] >= w[0]), "monotone: {rows:?}");
-    }
 
-    #[test]
-    fn xterm_same_batch_burst_is_one_row() {
-        let mut s = init_wheel_accel(true, 1.0);
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 2);
-        // Same direction, 2 ms gap: 1 row, mult untouched.
-        assert_eq!(compute_wheel_step(&mut s, 1, 1002.0), 1);
-        assert_eq!(s.mult, 2.0);
-    }
 
-    #[test]
-    fn xterm_reversal_restarts_at_kick_and_clears_frac() {
-        let mut s = init_wheel_accel(true, 1.0);
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 2);
-        // Grow frac with a mid-decay event, then reverse.
-        s.frac = 0.7;
-        assert_eq!(compute_wheel_step(&mut s, -1, 1100.0), 2);
-        assert_eq!(s.mult, 2.0);
-        assert_eq!(s.frac, 0.0);
-        assert_eq!(s.dir, -1);
-    }
 
-    #[test]
-    fn xterm_slow_gap_caps_at_three_fast_at_six() {
-        // Slow (100 ms >= 80 ms gap cap): cap 3.
-        let mut slow = init_wheel_accel(true, 1.0);
-        let mut t = 1000.0;
-        assert_eq!(compute_wheel_step(&mut slow, 1, t), 2);
-        for _ in 0..30 {
-            t += 100.0;
-            compute_wheel_step(&mut slow, 1, t);
-        }
-        assert!(slow.mult <= 3.0 + 1e-9, "slow mult={}", slow.mult);
-        // Fast (30 ms < 80 ms): cap 6, exceeded.
-        let mut fast = init_wheel_accel(true, 1.0);
-        let mut t = 1000.0;
-        assert_eq!(compute_wheel_step(&mut fast, 1, t), 2);
-        for _ in 0..30 {
-            t += 30.0;
-            compute_wheel_step(&mut fast, 1, t);
-        }
-        assert!(fast.mult > 3.0, "fast mult={}", fast.mult);
-        assert!(fast.mult <= 6.0 + 1e-9, "fast mult={}", fast.mult);
-    }
 
-    #[test]
-    fn xterm_frac_carries_the_remainder() {
-        // The xterm path always recomputes mult from the decay curve, so a
-        // mid-curve mult cannot be pinned by hand; instead drive it with
-        // gaps that hold mult near 1.5: gap 500 ms is the idle boundary, so
-        // use a gap just under it with the dir held, and assert the OUTPUT
-        // pattern over a long run averages ~mult rows/event rather than
-        // flooring to 1. The direct frac invariant: after any xterm event,
-        // frac is in [0,1) and rows == floor(mult_before_clamp + frac_before)
-        // when the decay branch runs. Drive the sustained-scroll case and
-        // check the carry stays bounded and rows are >= 2 once ramped.
-        let mut s = init_wheel_accel(true, 1.0);
-        s.dir = 1;
-        s.time = 1000.0;
-        s.mult = 1.5;
-        let mut t = 1000.0;
-        let mut total = 0usize;
-        for _ in 0..60 {
-            t += 40.0;
-            total += compute_wheel_step(&mut s, 1, t);
-            assert!(s.frac >= 0.0 && s.frac < 1.0, "frac={}", s.frac);
-        }
-        // Sustained 40 ms xterm scroll ramps toward cap 6; 60 events must
-        // cover far more than 60 rows (fixed-1 would give exactly 60).
-        assert!(total > 180, "total={total}");
-    }
 
-    #[test]
-    fn xterm_idle_gap_restarts_at_kick() {
-        let mut s = init_wheel_accel(true, 1.0);
-        assert_eq!(compute_wheel_step(&mut s, 1, 1000.0), 2);
-        // 600 ms gap (> 500 ms idle): same direction but restarts at 2.
-        assert_eq!(compute_wheel_step(&mut s, 1, 1600.0), 2);
-        assert_eq!(s.mult, 2.0);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

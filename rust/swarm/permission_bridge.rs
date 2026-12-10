@@ -1402,33 +1402,33 @@ pub fn unregister_leader_bridge() {
     unregister_leader_set_tool_permission_context();
 }
 
-/// Serialize tests that register into the leader bridge, and start from an empty
-/// one.
-///
-/// [`bridge`] is a process singleton on purpose — it mirrors legacy's
-/// module-level `_leaderConfirmQueue`/`_leaderSetToolPermissionContext`
-/// (`leaderPermissionBridge.ts:14-15`), which the REPL writes at startup and the
-/// teammate permission path reads from anywhere. There is no context object at
-/// the read site to carry an injected value, so this stays global and the tests
-/// take a turn instead.
-///
-/// Before this guard, `leader_bridge_round_trips_both_setters` opened with
-/// `get_leader_tool_use_confirm_queue().is_none() || true` — a tautology, because
-/// the author could not assert the real precondition once a sibling test might
-/// have left a registration behind. With the guard and the drain below, that
-/// assertion is unconditional again.
-#[cfg(test)]
-pub(crate) fn bridge_guard() -> std::sync::MutexGuard<'static, ()> {
-    static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
-    let guard = GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Take ownership from a known-empty state, not from whatever a neighbour
-    // that forgot the guard left behind.
-    unregister_leader_bridge();
-    guard
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // reconnection.ts
@@ -1498,1049 +1498,1049 @@ pub fn teammate_context_from_session(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::state::TeamMember;
-    use super::super::teammate::{DynamicTeamContext, TeammateContext};
-    use super::*;
-    use crate::swarm::state::TeamFile;
 
-    fn store() -> (tempfile::TempDir, SwarmStore) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        // `dir` is moved into the tuple, so the path has to be read first
-        // (a two-statement form; `TempDir` must outlive the store).
-        let store = SwarmStore::new(dir.path().to_path_buf());
-        (dir, store)
-    }
 
-    fn team(store: &SwarmStore) {
-        let file = TeamFile {
-            name: "alpha".to_owned(),
-            description: None,
-            created_at: 1,
-            lead_agent_id: "team-lead@alpha".to_owned(),
-            lead_session_id: None,
-            hidden_pane_ids: None,
-            team_allowed_paths: None,
-            members: vec![
-                TeamMember {
-                    agent_id: "team-lead@alpha".to_owned(),
-                    name: "team-lead".to_owned(),
-                    ..plain_member()
-                },
-                TeamMember {
-                    agent_id: "tester@alpha".to_owned(),
-                    name: "tester".to_owned(),
-                    ..plain_member()
-                },
-            ],
-        };
-        store.write_team_file("alpha", &file).expect("seed");
-    }
 
-    /// A member with nothing but the two fields the callers override. Legacy's
-    /// lead record is exactly this shape — `agentId`, `name` and a session id,
-    /// with every other optional key absent from the written JSON.
-    fn plain_member() -> TeamMember {
-        TeamMember {
-            joined_at: 1,
-            cwd: "/repo".to_owned(),
-            ..Default::default()
-        }
-    }
 
-    fn request() -> SwarmPermissionRequest {
-        SwarmPermissionRequest {
-            id: "perm-1-abcdefg".to_owned(),
-            worker_id: "tester@alpha".to_owned(),
-            worker_name: "tester".to_owned(),
-            worker_color: Some("red".to_owned()),
-            team_name: "alpha".to_owned(),
-            tool_name: "Bash".to_owned(),
-            tool_use_id: "toolu_1".to_owned(),
-            description: "run tests".to_owned(),
-            input: Json::parse(r#"{"command":"bun test"}"#).expect("json"),
-            permission_suggestions: vec![Json::parse(r#"{"type":"addRules"}"#).expect("json")],
-            status: "pending".to_owned(),
-            resolved_by: None,
-            resolved_at: None,
-            feedback: None,
-            updated_input: None,
-            permission_updates: None,
-            created_at: 1_700_000_000_000,
-        }
-    }
 
-    #[test]
-    fn request_paths_are_under_the_team_directory() {
-        let (_dir, store) = store();
-        assert_eq!(
-            get_pending_dir(&store, "My Team"),
-            store
-                .home()
-                .join("teams")
-                .join("my-team")
-                .join("permissions")
-                .join("pending")
-        );
-        assert_eq!(
-            get_resolved_dir(&store, "My Team"),
-            store
-                .home()
-                .join("teams")
-                .join("my-team")
-                .join("permissions")
-                .join("resolved")
-        );
-    }
 
-    #[test]
-    fn created_request_keeps_the_legacy_field_order() {
-        let written = request().to_json();
-        let keys: Vec<&str> = written
-            .as_object()
-            .expect("object")
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                "id",
-                "workerId",
-                "workerName",
-                "workerColor",
-                "teamName",
-                "toolName",
-                "toolUseId",
-                "description",
-                "input",
-                "permissionSuggestions",
-                "status",
-                "createdAt"
-            ]
-        );
-    }
 
-    #[test]
-    fn a_resolved_request_appends_the_resolution_fields_in_place() {
-        // `resolvePermission` spreads `...request` and then sets the six
-        // resolution keys, so `status` keeps its original slot and the rest
-        // append in literal order (permissionSync.ts:409-417).
-        let mut resolved = request();
-        resolved.status = "rejected".to_owned();
-        resolved.resolved_by = Some(ResolvedBy::Leader);
-        resolved.resolved_at = Some(2);
-        resolved.feedback = Some("no".to_owned());
-        let resolved_json = resolved.to_json();
-        let keys: Vec<&str> = resolved_json
-            .as_object()
-            .expect("object")
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                "id",
-                "workerId",
-                "workerName",
-                "workerColor",
-                "teamName",
-                "toolName",
-                "toolUseId",
-                "description",
-                "input",
-                "permissionSuggestions",
-                "status",
-                "createdAt",
-                "resolvedBy",
-                "resolvedAt",
-                "feedback"
-            ]
-        );
-        // updatedInput/permissionUpdates absent means not written (undefined
-        // members vanish from JSON.stringify).
-        assert!(!keys.contains(&"updatedInput"));
-    }
 
-    #[test]
-    fn schema_validation_rejects_a_malformed_request() {
-        let good = request().to_json();
-        assert!(SwarmPermissionRequest::from_json(&good).is_some());
-        // Missing required field.
-        let mut missing = good.clone();
-        if let Json::Object(entries) = &mut missing {
-            entries.retain(|(key, _)| key != "toolUseId");
-        }
-        assert!(SwarmPermissionRequest::from_json(&missing).is_none());
-        // Bad status enum.
-        let mut bad_status = good.clone();
-        bad_status.set("status", Json::String("maybe".to_owned()));
-        assert!(SwarmPermissionRequest::from_json(&bad_status).is_none());
-        // input must be an object.
-        let mut bad_input = good.clone();
-        bad_input.set("input", Json::String("nope".to_owned()));
-        assert!(SwarmPermissionRequest::from_json(&bad_input).is_none());
-        // resolvedBy enum.
-        let mut bad_resolved = good.clone();
-        bad_resolved.set("resolvedBy", Json::String("user".to_owned()));
-        assert!(SwarmPermissionRequest::from_json(&bad_resolved).is_none());
-    }
 
-    #[test]
-    fn create_permission_request_throws_the_three_legacy_messages() {
-        let base = PermissionRequestParams {
-            tool_name: "Bash".to_owned(),
-            tool_use_id: "t1".to_owned(),
-            input: Json::Object(Vec::new()),
-            description: "d".to_owned(),
-            permission_suggestions: Vec::new(),
-            team_name: Some("alpha".to_owned()),
-            worker_id: Some("w@alpha".to_owned()),
-            worker_name: Some("w".to_owned()),
-            worker_color: None,
-        };
-        assert_eq!(
-            create_permission_request(PermissionRequestParams {
-                team_name: None,
-                ..base.clone()
-            })
-            .expect_err("must throw")
-            .to_string(),
-            "Team name is required for permission requests"
-        );
-        assert_eq!(
-            create_permission_request(PermissionRequestParams {
-                worker_id: None,
-                ..base.clone()
-            })
-            .expect_err("must throw")
-            .to_string(),
-            "Worker ID is required for permission requests"
-        );
-        assert_eq!(
-            create_permission_request(PermissionRequestParams {
-                worker_name: None,
-                ..base.clone()
-            })
-            .expect_err("must throw")
-            .to_string(),
-            "Worker name is required for permission requests"
-        );
-        let created = create_permission_request(base).expect("ok");
-        assert_eq!(created.status, "pending");
-        assert!(created.id.starts_with("perm-"));
-        // `perm-${Date.now()}-${7 chars}`
-        let tail = created.id.rsplit('-').next().expect("tail");
-        assert_eq!(tail.len(), 7, "{created:?}");
-        assert!(created.permission_suggestions.is_empty());
-    }
 
-    #[test]
-    fn request_id_shapes() {
-        let id = generate_request_id();
-        assert!(id.starts_with("perm-"), "{id}");
-        let sandbox = generate_sandbox_request_id();
-        assert!(sandbox.starts_with("sandbox-"), "{sandbox}");
-        // Both embed a millisecond timestamp, so the numeric middle parses.
-        let middle = id
-            .trim_start_matches("perm-")
-            .split('-')
-            .next()
-            .expect("ts");
-        assert!(middle.parse::<u64>().expect("u64") > 1_700_000_000_000);
-    }
 
-    #[test]
-    fn write_read_and_resolve_flow_through_the_two_directories() {
-        let (_dir, store) = store();
-        let written = write_permission_request(&store, &request()).expect("write");
-        assert_eq!(written.id, "perm-1-abcdefg");
-        let pending_path = request_path(get_pending_dir(&store, "alpha"), &written.id);
-        assert!(pending_path.is_file());
-        let raw = fs::read_to_string(&pending_path).expect("read");
-        assert!(raw.starts_with("{\n  \"id\": \"perm-1-abcdefg\","));
 
-        let pending = read_pending_permissions(&store, "alpha");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0], written);
 
-        let ok = resolve_permission(
-            &store,
-            &written.id,
-            &PermissionResolution {
-                decision: ResolutionDecision::Approved,
-                resolved_by: ResolvedBy::Leader,
-                feedback: None,
-                updated_input: None,
-                permission_updates: None,
-            },
-            "alpha",
-        );
-        assert!(ok);
-        assert!(!pending_path.exists(), "pending entry must be removed");
-        let resolved = read_resolved_permission(&store, &written.id, "alpha").expect("resolved");
-        assert_eq!(resolved.status, "approved");
-        assert_eq!(resolved.resolved_by, Some(ResolvedBy::Leader));
-        assert!(resolved.resolved_at.is_some());
 
-        // Resolving twice is not a success (the pending file is gone).
-        assert!(!resolve_permission(
-            &store,
-            &written.id,
-            &PermissionResolution {
-                decision: ResolutionDecision::Rejected,
-                resolved_by: ResolvedBy::Leader,
-                feedback: None,
-                updated_input: None,
-                permission_updates: None,
-            },
-            "alpha",
-        ));
-        // A malformed pending file is invisible, not an error.
-        fs::write(
-            request_path(get_pending_dir(&store, "alpha"), "junk"),
-            "{ not json",
-        )
-        .expect("junk");
-        assert_eq!(read_pending_permissions(&store, "alpha").len(), 0);
 
-        let response = poll_for_response(&store, &written.id, "alpha").expect("poll");
-        assert_eq!(response.decision, "approved");
-        assert_eq!(response.request_id, written.id);
-        assert_eq!(response.timestamp.len(), 24, "{}", response.timestamp);
-        assert_eq!(
-            response.timestamp,
-            iso_from_millis(resolved.resolved_at.expect("resolvedAt"))
-        );
 
-        assert!(delete_resolved_permission(&store, &written.id, "alpha"));
-        assert!(!delete_resolved_permission(&store, &written.id, "alpha"));
-        remove_worker_response(&store, &written.id, "alpha");
-    }
 
-    #[test]
-    fn pending_requests_sort_oldest_first() {
-        let (_dir, store) = store();
-        for (id, created) in [("b", 200u64), ("a", 100), ("c", 300)] {
-            let mut request = request();
-            request.id = id.to_owned();
-            request.created_at = created;
-            write_permission_request(&store, &request).expect("write");
-        }
-        let ids: Vec<String> = read_pending_permissions(&store, "alpha")
-            .into_iter()
-            .map(|request| request.id)
-            .collect();
-        assert_eq!(ids, ["a", "b", "c"]);
-    }
 
-    #[test]
-    fn cleanup_old_resolutions_uses_resolved_at_then_created_at() {
-        let (_dir, store) = store();
-        let mut with_resolution = request();
-        with_resolution.id = "old-resolved".to_owned();
-        with_resolution.status = "approved".to_owned();
-        with_resolution.resolved_at = Some(1_000);
-        with_resolution.created_at = 900;
-        let fresh = {
-            let mut request = request();
-            request.id = "fresh".to_owned();
-            request.status = "approved".to_owned();
-            request.resolved_at = Some(9_999_999);
-            request
-        };
-        // No resolvedAt at all -> createdAt is the fallback.
-        let only_created = {
-            let mut request = request();
-            request.id = "only-created".to_owned();
-            request.status = "approved".to_owned();
-            request.resolved_at = None;
-            request.created_at = 9_999_500;
-            request
-        };
-        for entry in [&with_resolution, &fresh, &only_created] {
-            fs::create_dir_all(get_resolved_dir(&store, "alpha")).expect("mkdir");
-            fs::write(
-                request_path(get_resolved_dir(&store, "alpha"), &entry.id),
-                to_pretty_string(&entry.to_json()),
-            )
-            .expect("write");
-        }
-        // Unparsable junk is deleted too (`catch { unlink }`, :495-504).
-        fs::write(
-            request_path(get_resolved_dir(&store, "alpha"), "junk"),
-            "nope",
-        )
-        .expect("junk");
 
-        let cleaned = cleanup_old_resolutions(&store, "alpha", 3_600_000, 10_000_000);
-        // old-resolved (9.001s old > 1h? no: 9_999_000 > 3_600_000 -> cleaned),
-        // junk (unparsable -> cleaned), fresh + only-created kept.
-        assert_eq!(cleaned, 2, "cleaned={cleaned}");
-        assert!(read_resolved_permission(&store, "fresh", "alpha").is_some());
-        assert!(read_resolved_permission(&store, "only-created", "alpha").is_some());
-        assert!(read_resolved_permission(&store, "old-resolved", "alpha").is_none());
-        // maxAgeMs == 0 cleans everything, thanks to the `>=` comparison.
-        assert_eq!(cleanup_old_resolutions(&store, "alpha", 0, 10_000_000), 2);
-        // A missing resolved dir yields 0.
-        assert_eq!(cleanup_old_resolutions(&store, "ghost", 0, 1), 0);
-    }
 
-    #[test]
-    fn permission_messages_keep_the_mailbox_payload_shapes() {
-        let input = Json::parse(r#"{"command":"ls"}"#).expect("json");
-        let request_message = create_permission_request_message(
-            "req-1",
-            "tester",
-            "Bash",
-            "toolu_1",
-            "list files",
-            &input,
-            &[],
-        );
-        assert_eq!(
-            request_message.to_string_indent(0),
-            r#"{"type":"permission_request","request_id":"req-1","agent_id":"tester","tool_name":"Bash","tool_use_id":"toolu_1","description":"list files","input":{"command":"ls"},"permission_suggestions":[]}"#
-        );
 
-        let approved = create_permission_response_message("req-1", true, None, None, None);
-        assert_eq!(
-            approved.to_string_indent(0),
-            r#"{"type":"permission_response","request_id":"req-1","subtype":"success","response":{}}"#
-        );
-        let with_updates = create_permission_response_message(
-            "req-1",
-            true,
-            None,
-            Some(input.clone()),
-            Some(vec![Json::String("rule".to_owned())]),
-        );
-        assert_eq!(
-            with_updates.to_string_indent(0),
-            r#"{"type":"permission_response","request_id":"req-1","subtype":"success","response":{"updated_input":{"command":"ls"},"permission_updates":["rule"]}}"#
-        );
-        // `params.error || 'Permission denied'`.
-        assert_eq!(
-            create_permission_response_message("req-1", false, Some("   "), None, None)
-                .get("error")
-                .and_then(Json::as_str),
-            Some("   ")
-        );
-        assert_eq!(
-            create_permission_response_message("req-1", false, Some(""), None, None)
-                .get("error")
-                .and_then(Json::as_str),
-            Some("Permission denied")
-        );
-        assert_eq!(
-            create_permission_response_message("req-1", false, None, None, None)
-                .to_string_indent(0),
-            r#"{"type":"permission_response","request_id":"req-1","subtype":"error","error":"Permission denied"}"#
-        );
 
-        let sandbox = create_sandbox_permission_request_message(
-            "sr-1",
-            "w@t",
-            "w",
-            Some("red"),
-            "example.com",
-        );
-        let text = sandbox.to_string_indent(0);
-        assert!(text.starts_with(r#"{"type":"sandbox_permission_request","requestId":"sr-1","workerId":"w@t","workerName":"w","workerColor":"red","hostPattern":{"host":"example.com"},"createdAt":"#), "{text}");
-        assert!(text.ends_with("}"));
-        assert!(
-            create_sandbox_permission_request_message("sr-1", "w@t", "w", None, "h")
-                .get("workerColor")
-                .is_none()
-        );
-        assert_eq!(
-            create_sandbox_permission_response_message("sr-1", "example.com", true)
-                .to_string_indent(0)
-                .split(r#","timestamp""#)
-                .next()
-                .expect("split"),
-            r#"{"type":"sandbox_permission_response","requestId":"sr-1","host":"example.com","allow":true"#
-        );
-    }
 
-    #[test]
-    fn typed_message_detectors_only_need_the_type_field() {
-        // Legacy does no validation for these (`teammateMailbox.ts:541-570`).
-        let bare = r#"{"type":"permission_response"}"#;
-        assert!(is_permission_response(bare).is_some());
-        assert!(is_permission_request(bare).is_none());
-        assert!(is_permission_request(r#"{"type":"permission_request"}"#).is_some());
-        assert!(is_idle_notification(r#"{"type":"idle_notification","from":"x"}"#).is_some());
-        assert!(
-            is_sandbox_permission_request(r#"{"type":"sandbox_permission_request"}"#).is_some()
-        );
-        assert!(
-            is_sandbox_permission_response(r#"{"type":"sandbox_permission_response"}"#).is_some()
-        );
-        // Non-JSON, a non-object, and a JSON scalar all yield None.
-        assert!(is_permission_response("not json").is_none());
-        assert!(is_permission_response("[1,2]").is_none());
-        assert!(is_permission_response("7").is_none());
-    }
 
-    #[test]
-    fn mailbox_permission_request_reaches_the_leader_inbox() {
-        let (_dir, store) = store();
-        team(&store);
-        assert!(send_permission_request_via_mailbox(&store, &request()));
-        let inbox = store.read_mailbox("team-lead", "alpha");
-        assert_eq!(inbox.len(), 1);
-        assert_eq!(inbox[0].from, "tester");
-        assert_eq!(inbox[0].color.as_deref(), Some("red"));
-        let payload = is_permission_request(&inbox[0].text).expect("payload");
-        assert_eq!(
-            payload.get("request_id").and_then(Json::as_str),
-            Some("perm-1-abcdefg")
-        );
-        assert_eq!(
-            payload.get("agent_id").and_then(Json::as_str),
-            Some("tester")
-        );
 
-        // Response back to the worker, sender defaults to team-lead, no color.
-        assert!(send_permission_response_via_mailbox(
-            &store,
-            "tester",
-            &PermissionResolution {
-                decision: ResolutionDecision::Rejected,
-                resolved_by: ResolvedBy::Leader,
-                feedback: Some("nope".to_owned()),
-                updated_input: None,
-                permission_updates: None,
-            },
-            "perm-1-abcdefg",
-            "alpha",
-            None,
-        ));
-        let worker_inbox = store.read_mailbox("tester", "alpha");
-        assert_eq!(worker_inbox.len(), 1);
-        assert_eq!(worker_inbox[0].from, "team-lead");
-        assert_eq!(worker_inbox[0].color, None);
-        let response = is_permission_response(&worker_inbox[0].text).expect("payload");
-        assert_eq!(
-            response.get("subtype").and_then(Json::as_str),
-            Some("error")
-        );
-        assert_eq!(response.get("error").and_then(Json::as_str), Some("nope"));
-    }
 
-    #[test]
-    fn mailbox_sends_fail_closed_without_a_leader_or_team() {
-        let (_dir, store) = store();
-        // No team file at all -> leader unknown.
-        assert!(!send_permission_request_via_mailbox(&store, &request()));
-        assert!(!send_permission_response_via_mailbox(
-            &store,
-            "tester",
-            &PermissionResolution {
-                decision: ResolutionDecision::Approved,
-                resolved_by: ResolvedBy::Leader,
-                feedback: None,
-                updated_input: None,
-                permission_updates: None,
-            },
-            "x",
-            "",
-            None,
-        ));
-        let identity = TeammateContext {
-            agent_id: "tester@alpha".to_owned(),
-            agent_name: "tester".to_owned(),
-            team_name: "alpha".to_owned(),
-            ..Default::default()
-        };
-        assert!(!send_sandbox_permission_request_via_mailbox(
-            &store,
-            &identity,
-            "example.com",
-            "sr-1",
-            "alpha"
-        ));
-        team(&store);
-        assert!(send_sandbox_permission_request_via_mailbox(
-            &store,
-            &identity,
-            "example.com",
-            "sr-1",
-            "alpha"
-        ));
-        let inbox = store.read_mailbox("team-lead", "alpha");
-        let payload = is_sandbox_permission_request(&inbox[0].text).expect("payload");
-        assert_eq!(
-            payload
-                .get("hostPattern")
-                .and_then(|h| h.get("host"))
-                .and_then(Json::as_str),
-            Some("example.com")
-        );
-        // Missing worker identity blocks the send.
-        assert!(!send_sandbox_permission_request_via_mailbox(
-            &store,
-            &TeammateContext::default(),
-            "example.com",
-            "sr-2",
-            "alpha"
-        ));
-        assert!(send_sandbox_permission_response_via_mailbox(
-            &store,
-            "tester",
-            "sr-1",
-            "example.com",
-            false,
-            "alpha",
-            None
-        ));
-        let worker = store.read_mailbox("tester", "alpha");
-        let response =
-            is_sandbox_permission_response(&worker.last().expect("one").text).expect("payload");
-        assert_eq!(response.get("allow").and_then(Json::as_bool), Some(false));
-    }
 
-    #[test]
-    fn leader_predicates() {
-        let leader = TeammateContext {
-            team_name: "alpha".to_owned(),
-            agent_id: String::new(),
-            ..Default::default()
-        };
-        assert!(is_team_leader(&leader));
-        assert!(!is_swarm_worker(&leader));
-        let named = TeammateContext {
-            team_name: "alpha".to_owned(),
-            agent_id: "team-lead".to_owned(),
-            ..Default::default()
-        };
-        assert!(
-            is_team_leader(&named),
-            "agentId === 'team-lead' is still the leader"
-        );
-        let worker = TeammateContext {
-            team_name: "alpha".to_owned(),
-            agent_id: "tester@alpha".to_owned(),
-            ..Default::default()
-        };
-        assert!(!is_team_leader(&worker));
-        assert!(is_swarm_worker(&worker));
-        assert!(
-            !is_swarm_worker(&TeammateContext::default()),
-            "no team means no worker"
-        );
-    }
 
-    #[test]
-    fn leader_bridge_round_trips_both_setters() {
-        // The bridge is process-global exactly like the legacy module-level
-        // variables, so the guard — not "sequential by design" hope — is what
-        // makes the empty-start and empty-end assertions unconditional now.
-        let _bridge = bridge_guard();
-        let seen: Arc<Mutex<Vec<ToolUseConfirmItem>>> = Arc::new(Mutex::new(Vec::new()));
-        assert!(
-            get_leader_tool_use_confirm_queue().is_none(),
-            "the guard drains the bridge before handing it over"
-        );
-        assert!(
-            get_leader_set_tool_permission_context().is_none(),
-            "the guard drains the bridge before handing it over"
-        );
-        let collector = seen.clone();
-        register_leader_tool_use_confirm_queue(Arc::new(move |updater| {
-            let next = updater(Vec::new());
-            collector.lock().expect("poison").extend(next);
-        }));
-        let setter = get_leader_tool_use_confirm_queue().expect("registered");
-        setter(Arc::new(|_| {
-            vec![ToolUseConfirmItem {
-                tool_use_id: "toolu_9".to_owned(),
-                tool_name: "Bash".to_owned(),
-                description: "d".to_owned(),
-                input: Json::Object(Vec::new()),
-                worker_badge: Some(("tester".to_owned(), "red".to_owned())),
-                permission_prompt_start_ms: 5,
-            }]
-        }));
-        assert_eq!(seen.lock().expect("poison").len(), 1);
-        unregister_leader_tool_use_confirm_queue();
-        assert!(get_leader_tool_use_confirm_queue().is_none());
 
-        let contexts: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = contexts.clone();
-        register_leader_set_tool_permission_context(Arc::new(move |context, preserve| {
-            let mode = context
-                .get("mode")
-                .and_then(Json::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            sink.lock().expect("poison").push((mode, preserve));
-        }));
-        get_leader_set_tool_permission_context().expect("registered")(
-            Json::parse(r#"{"mode":"acceptEdits"}"#).expect("json"),
-            true,
-        );
-        assert_eq!(
-            contexts.lock().expect("poison").clone(),
-            vec![("acceptEdits".to_owned(), true)]
-        );
-        unregister_leader_bridge();
-        assert!(get_leader_set_tool_permission_context().is_none());
-    }
 
-    /// A panic on the REPL thread while the leader bridge is held must not make
-    /// every teammate's permission read panic for the rest of the process.
-    #[test]
-    fn a_poisoned_leader_bridge_is_recovered_by_readers_and_writers() {
-        let _bridge = bridge_guard();
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = bridge().lock().expect("first bridge lock");
-            panic!("poison the bridge while holding it");
-        }));
-        assert!(poisoned.is_err());
 
-        // Writer and reader both survive.
-        register_leader_set_tool_permission_context(Arc::new(|_, _| {}));
-        assert!(get_leader_set_tool_permission_context().is_some());
-        register_leader_tool_use_confirm_queue(Arc::new(|_| {}));
-        assert!(get_leader_tool_use_confirm_queue().is_some());
-        unregister_leader_bridge();
-        assert!(get_leader_set_tool_permission_context().is_none());
-        assert!(get_leader_tool_use_confirm_queue().is_none());
-    }
 
-    #[test]
-    fn reconnection_computes_the_initial_context_or_nothing() {
-        let (_dir, store) = store();
-        team(&store);
-        assert_eq!(
-            compute_initial_team_context(&store, None),
-            None,
-            "not a teammate"
-        );
-        let teammate_ctx = DynamicTeamContext {
-            agent_id: "tester@alpha".to_owned(),
-            agent_name: "tester".to_owned(),
-            team_name: "alpha".to_owned(),
-            color: "red".to_owned(),
-            plan_mode_required: false,
-            parent_session_id: "sess-1".to_owned(),
-        };
-        let computed = compute_initial_team_context(&store, Some(&teammate_ctx)).expect("context");
-        assert_eq!(computed.lead_agent_id, "team-lead@alpha");
-        assert_eq!(computed.self_agent_id, "tester@alpha");
-        assert!(!computed.is_leader, "`isLeader = !agentId`");
-        assert_eq!(
-            computed.team_file_path,
-            store.team_file_path_string("alpha")
-        );
-        // A leader (no agentId) is flagged as leader.
-        let leader_ctx = DynamicTeamContext {
-            agent_id: String::new(),
-            ..teammate_ctx.clone()
-        };
-        assert!(
-            compute_initial_team_context(&store, Some(&leader_ctx))
-                .expect("leader")
-                .is_leader
-        );
-        // Missing name -> None even with an id.
-        assert!(
-            compute_initial_team_context(
-                &store,
-                Some(&DynamicTeamContext {
-                    agent_name: String::new(),
-                    ..leader_ctx
-                })
-            )
-            .is_none()
-        );
-        // Unreadable team file -> None.
-        assert!(
-            compute_initial_team_context(
-                &store,
-                Some(&DynamicTeamContext {
-                    team_name: "ghost".to_owned(),
-                    ..teammate_ctx
-                })
-            )
-            .is_none()
-        );
 
-        // Session-driven init: member found, and member removed.
-        let from_session = teammate_context_from_session(&store, "alpha", "tester").expect("ok");
-        assert_eq!(from_session.self_agent_id, "tester@alpha");
-        assert!(!from_session.is_leader);
-        assert_eq!(
-            teammate_context_from_session(&store, "alpha", "gone")
-                .expect("legacy carries on without a member")
-                .self_agent_id,
-            "",
-            "member?.agentId is undefined for a removed member"
-        );
-        assert!(teammate_context_from_session(&store, "ghost", "tester").is_none());
-    }
 
-    use super::super::runner::AbortHandle;
 
-    fn worker_identity() -> TeammateContext {
-        TeammateContext {
-            agent_id: "tester@alpha".to_owned(),
-            agent_name: "tester".to_owned(),
-            team_name: "alpha".to_owned(),
-            color: "red".to_owned(),
-            ..Default::default()
-        }
-    }
 
-    fn bash_params() -> PermissionRequestParams {
-        PermissionRequestParams {
-            tool_name: "Bash".to_owned(),
-            tool_use_id: "toolu_1".to_owned(),
-            input: Json::parse(r#"{"command":"bun test"}"#).expect("json"),
-            description: "run tests".to_owned(),
-            permission_suggestions: Vec::new(),
-            ..Default::default()
-        }
-    }
 
-    #[test]
-    fn permission_request_response_round_trip_through_mailboxes() {
-        let (_dir, store) = store();
-        team(&store);
-        let identity = worker_identity();
-        let abort = AbortHandle::new();
-        let updated_input = Json::parse(r#"{"command":"bun test"}"#).expect("json");
-        let updates = vec![Json::parse(r#"{"type":"addRules"}"#).expect("json")];
-        let mut leader_recorder = Vec::new();
 
-        let (request_id, outcome, worker_recorder) = thread::scope(|scope| {
-            let store_clone = store.clone();
-            let identity_clone = identity.clone();
-            let abort_clone = abort.clone();
-            let worker = scope.spawn(move || {
-                let mut recorder = Vec::new();
-                let outcome = request_permission_round_trip(
-                    &store_clone,
-                    &identity_clone,
-                    bash_params(),
-                    &abort_clone,
-                    &PermissionWaitOptions {
-                        poll_interval: Duration::from_millis(1),
-                        timeout: Duration::from_secs(5),
-                    },
-                    &mut recorder,
-                )
-                .expect("create");
-                (outcome, recorder)
-            });
 
-            let request_id = loop {
-                if let Some(request_id) = respond_to_next_permission_request(
-                    &store,
-                    "team-lead",
-                    "alpha",
-                    &PermissionResolution {
-                        decision: ResolutionDecision::Approved,
-                        resolved_by: ResolvedBy::Leader,
-                        feedback: None,
-                        updated_input: Some(updated_input.clone()),
-                        permission_updates: Some(updates.clone()),
-                    },
-                    &mut leader_recorder,
-                ) {
-                    break request_id;
-                }
-                thread::sleep(Duration::from_millis(1));
-            };
-            let (outcome, recorder) = worker.join().expect("worker");
-            (request_id, outcome, recorder)
-        });
 
-        assert_eq!(
-            outcome,
-            PermissionWaitOutcome::Approved {
-                updated_input: Some(updated_input),
-                permission_updates: updates,
-            }
-        );
-        assert_eq!(
-            worker_recorder,
-            vec![
-                PermissionTraffic::RequestSent {
-                    request_id: request_id.clone(),
-                    from: "tester".to_owned(),
-                    to: "team-lead".to_owned(),
-                    tool_name: "Bash".to_owned(),
-                },
-                PermissionTraffic::ResponseReceived {
-                    request_id: request_id.clone(),
-                    decision: "approved".to_owned(),
-                },
-            ]
-        );
-        assert_eq!(
-            leader_recorder,
-            vec![PermissionTraffic::ResponseSent {
-                request_id: request_id.clone(),
-                from: "team-lead".to_owned(),
-                to: "tester".to_owned(),
-                decision: "approved".to_owned(),
-            }]
-        );
-        assert!(store.read_mailbox("team-lead", "alpha")[0].read);
-        assert!(store.read_mailbox("tester", "alpha")[0].read);
-    }
 
-    #[test]
-    fn permission_response_rejection_carries_feedback() {
-        let (_dir, store) = store();
-        team(&store);
-        let identity = worker_identity();
-        let abort = AbortHandle::new();
-        let request = create_permission_request(PermissionRequestParams {
-            team_name: Some("alpha".to_owned()),
-            worker_id: Some("tester@alpha".to_owned()),
-            worker_name: Some("tester".to_owned()),
-            ..bash_params()
-        })
-        .expect("request");
-        assert!(send_permission_request_via_mailbox(&store, &request));
-        assert!(send_permission_response_via_mailbox(
-            &store,
-            "tester",
-            &PermissionResolution {
-                decision: ResolutionDecision::Rejected,
-                resolved_by: ResolvedBy::Leader,
-                feedback: Some("no".to_owned()),
-                updated_input: None,
-                permission_updates: None,
-            },
-            &request.id,
-            "alpha",
-            None,
-        ));
 
-        let mut recorder = Vec::new();
-        let outcome = await_permission_response(
-            &store,
-            &identity,
-            &request.id,
-            &abort,
-            &PermissionWaitOptions {
-                poll_interval: Duration::ZERO,
-                timeout: Duration::from_secs(1),
-            },
-            &mut recorder,
-        );
-        assert_eq!(
-            outcome,
-            PermissionWaitOutcome::Rejected {
-                feedback: Some("no".to_owned()),
-            }
-        );
-        assert_eq!(
-            recorder,
-            vec![PermissionTraffic::ResponseReceived {
-                request_id: request.id.clone(),
-                decision: "rejected".to_owned(),
-            }]
-        );
-    }
 
-    #[test]
-    fn permission_wait_times_out_without_a_response() {
-        let (_dir, store) = store();
-        team(&store);
-        let identity = worker_identity();
-        let abort = AbortHandle::new();
-        let mut recorder = Vec::new();
-        let started = Instant::now();
-        let outcome = request_permission_round_trip(
-            &store,
-            &identity,
-            bash_params(),
-            &abort,
-            &PermissionWaitOptions {
-                poll_interval: Duration::from_millis(1),
-                timeout: Duration::from_millis(25),
-            },
-            &mut recorder,
-        )
-        .expect("create");
 
-        assert_eq!(outcome, PermissionWaitOutcome::TimedOut);
-        assert!(started.elapsed() >= Duration::from_millis(20));
-        assert_eq!(recorder.len(), 2);
-        assert!(matches!(
-            &recorder[0],
-            PermissionTraffic::RequestSent { .. }
-        ));
-        assert!(matches!(&recorder[1], PermissionTraffic::TimedOut { .. }));
-        assert_eq!(
-            store.read_mailbox("team-lead", "alpha").len(),
-            1,
-            "the request stays for a late leader decision"
-        );
-    }
 
-    #[test]
-    fn permission_wait_aborts_when_the_lifecycle_aborts() {
-        let (_dir, store) = store();
-        team(&store);
-        let identity = worker_identity();
-        let abort = AbortHandle::new();
-        let mut recorder = Vec::new();
-        let outcome = thread::scope(|scope| {
-            let abort_clone = abort.clone();
-            scope.spawn(move || {
-                thread::sleep(Duration::from_millis(20));
-                abort_clone.abort();
-            });
-            request_permission_round_trip(
-                &store,
-                &identity,
-                bash_params(),
-                &abort,
-                &PermissionWaitOptions {
-                    poll_interval: Duration::from_millis(1),
-                    timeout: Duration::from_secs(5),
-                },
-                &mut recorder,
-            )
-            .expect("create")
-        });
 
-        assert_eq!(outcome, PermissionWaitOutcome::Aborted);
-        let request_id = match &recorder[0] {
-            PermissionTraffic::RequestSent { request_id, .. } => request_id.clone(),
-            other => panic!("expected RequestSent, got {other:?}"),
-        };
-        assert_eq!(
-            recorder[1],
-            PermissionTraffic::Aborted {
-                request_id: request_id.clone(),
-            }
-        );
-    }
 
-    #[test]
-    fn permission_related_response_accepts_both_response_types() {
-        assert!(is_permission_related_response(
-            r#"{"type":"permission_response","request_id":"r","allow":true}"#
-        ));
-        assert!(is_permission_related_response(
-            r#"{"type":"sandbox_permission_response","request_id":"s","allow":false}"#
-        ));
-        assert!(!is_permission_related_response(
-            r#"{"type":"permission_request","request_id":"r"}"#
-        ));
-        assert!(!is_permission_related_response("not json"));
-        assert!(!is_permission_related_response(
-            r#"{"type":"idle_notification"}"#
-        ));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

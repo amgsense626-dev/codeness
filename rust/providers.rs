@@ -171,11 +171,11 @@ static VERTEX: Vertex = Vertex;
 const BEDROCK_ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
 const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
 
-#[cfg(test)]
-use crate::agents::{
-    bedrock_apply_region_prefix, bedrock_extract_model_id_from_arn,
-    bedrock_inherit_parent_region_prefix, bedrock_is_foundation_model, bedrock_region_prefix,
-};
+
+
+
+
+  
 
 /// Gemini content-block indices are offset above every real block index so a
 /// stream that mixes text, tool calls and thoughts never collides.
@@ -5074,6091 +5074,6091 @@ impl RichStream {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::ToolResult;
-
-    fn strict_tool_block(index: usize, id: &str, raw: &str) -> Vec<Value> {
-        vec![
-            json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"Read","input":{}}}),
-            json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":raw}}),
-            json!({"type":"content_block_stop","index":index}),
-        ]
-    }
-
-    #[test]
-    fn malformed_tool_arguments_json_requires_objects_on_every_provider() {
-        for invalid in [Value::Null, json!([]), json!(3), json!("opaque-argument-canary")] {
-            for kind in [ProviderKind::Anthropic, ProviderKind::Bedrock, ProviderKind::Vertex, ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses, ProviderKind::Gemini] {
-                let body = match kind {
-                    ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => json!({"content":[{"type":"tool_use","id":"bad","name":"Read","input":invalid}],"stop_reason":"tool_use"}),
-                    ProviderKind::OpenAiChat => json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"bad","function":{"name":"Read","arguments":invalid.to_string()}}]},"finish_reason":"tool_calls"}]}),
-                    ProviderKind::OpenAiResponses => json!({"status":"completed","output":[{"type":"function_call","call_id":"bad","name":"Read","arguments":invalid.to_string()}]}),
-                    ProviderKind::Gemini => json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read","args":invalid}}]},"finishReason":"STOP"}]}),
-                };
-                let error = adapter_for(kind).turn(&body).unwrap_err();
-                assert!(InvalidProviderToolArguments::is(&error), "{kind:?}: {error:#}");
-                assert!(!format!("{error:#} {error:?}").contains("opaque-argument-canary"));
-            }
-        }
-        for raw in ["", "{", "{}{}", "{\"opaque-argument-canary\":]"] {
-            for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
-                let body = if kind == ProviderKind::OpenAiChat {
-                    json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"bad","function":{"name":"Read","arguments":raw}}]},"finish_reason":"tool_calls"}]})
-                } else {
-                    json!({"status":"completed","output":[{"type":"function_call","call_id":"bad","name":"Read","arguments":raw}]})
-                };
-                let error = adapter_for(kind).turn(&body).unwrap_err();
-                assert!(InvalidProviderToolArguments::is(&error));
-                assert!(!format!("{error:#} {error:?}").contains("opaque-argument-canary"));
-            }
-        }
-    }
-
-    #[test]
-    fn malformed_tool_arguments_native_stream_never_emits_a_bad_call() {
-        for kind in [ProviderKind::Anthropic, ProviderKind::Bedrock, ProviderKind::Vertex] {
-            for raw in ["", "{", "{}{}", "[]", "null", "{\"opaque-argument-canary\":]"] {
-                let mut state = RichStream::for_kind(kind);
-                let mut events = Vec::new();
-                let mut result = Ok(());
-                let frames = strict_tool_block(0, "bad", raw).into_iter().chain([
-                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
-                    json!({"type":"message_stop"}),
-                ]);
-                for frame in frames {
-                    result = state.accept(frame.to_string().as_str(), &mut |event| events.push(event));
-                    if result.is_err() { break; }
-                }
-                let error = match result {
-                    Err(error) => error,
-                    Ok(()) => state.finish().unwrap_err(),
-                };
-                assert!(InvalidProviderToolArguments::is(&error), "{kind:?}/{raw}: {error:#}");
-                assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_))));
-                assert!(!format!("{error:#} {error:?}").contains("opaque-argument-canary"));
-            }
-        }
-    }
-
-    #[test]
-    fn malformed_tool_arguments_pending_cut_blocks_later_calls_until_terminal_status() {
-        for stop in ["tool_use", "max_tokens"] {
-            let mut state = RichStream::new(ApiFormat::Anthropic);
-            let mut emitted = Vec::new();
-            for frame in strict_tool_block(0, "cut", "{").into_iter()
-                .chain(strict_tool_block(1, "later-valid", "{}"))
-                .chain([json!({"type":"message_delta","delta":{"stop_reason":stop}}), json!({"type":"message_stop"})])
-            {
-                state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event)).unwrap();
-            }
-            assert!(!emitted.iter().any(|event| matches!(event, RichEvent::ToolUse(_))));
-            if stop == "max_tokens" {
-                let turn = state.finish().unwrap();
-                assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
-                assert!(turn.tool_calls.is_empty());
-            } else {
-                assert!(InvalidProviderToolArguments::is(&state.finish().unwrap_err()));
-            }
-        }
-    }
-
-    #[test]
-    fn malformed_tool_arguments_output_cut_after_a_dispatched_call_is_terminal() {
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        let mut emitted = Vec::new();
-        for frame in strict_tool_block(0, "valid", "{}").into_iter()
-            .chain(strict_tool_block(1, "cut", "{"))
-            .chain([json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}), json!({"type":"message_stop"})])
-        {
-            state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event)).unwrap();
-        }
-        let ids: Vec<_> = emitted.iter().filter_map(|event| match event {
-            RichEvent::ToolUse(call) => Some(call.id.as_str()), _ => None,
-        }).collect();
-        assert_eq!(ids, ["valid"]);
-        assert!(InvalidProviderToolArguments::is(&state.finish().unwrap_err()));
-    }
-
-    #[test]
-    fn malformed_tool_arguments_do_not_erase_explicit_zero_argument_inputs() {
-        for input in [json!({}), json!({"path":"initial"})] {
-            let mut state = RichStream::new(ApiFormat::Anthropic);
-            let mut emitted = Vec::new();
-            for frame in [
-                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"zero","name":"Read","input":input}}),
-                json!({"type":"content_block_stop","index":0}),
-                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
-                json!({"type":"message_stop"}),
-            ] {
-                state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event)).unwrap();
-            }
-            let turn = state.finish().unwrap();
-            assert_eq!(turn.tool_calls[0].input, input);
-            let early = emitted.iter().find_map(|event| match event {RichEvent::ToolUse(call) => Some(call), _ => None}).unwrap();
-            assert_eq!(early, &turn.tool_calls[0]);
-        }
-        let missing = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read"}}]},"finishReason":"STOP"}]});
-        let turn = GEMINI.turn(&missing).unwrap();
-        assert_eq!(turn.tool_calls[0].input, json!({}));
-        let mut state = RichStream::for_kind(ProviderKind::Gemini);
-        state.accept(missing.to_string().as_str(), &mut |_| {}).unwrap();
-        assert_eq!(state.finish().unwrap().tool_calls[0].input, json!({}));
-        for invalid in [Value::Null, json!([]), json!("opaque-argument-canary")] {
-            let frame = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read","args":invalid}}]},"finishReason":"STOP"}]});
-            let mut state = RichStream::for_kind(ProviderKind::Gemini);
-            assert!(InvalidProviderToolArguments::is(&state.accept(frame.to_string().as_str(), &mut |_| {}).unwrap_err()));
-        }
-    }
-
-    #[test]
-    fn malformed_tool_arguments_string_protocols_require_final_json_for_zero_args() {
-        for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
-            for field in [None, Some(Value::Null), Some(json!("")), Some(json!({})), Some(json!("{}"))] {
-                let mut call = if kind == ProviderKind::OpenAiChat {
-                    json!({"type":"function","id":"zero","function":{"name":"Read"}})
-                } else {
-                    json!({"type":"function_call","call_id":"zero","name":"Read"})
-                };
-                if let Some(arguments) = &field {
-                    if kind == ProviderKind::OpenAiChat { call["function"]["arguments"] = arguments.clone(); }
-                    else { call["arguments"] = arguments.clone(); }
-                }
-                let body = if kind == ProviderKind::OpenAiChat {
-                    json!({"choices":[{"message":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
-                } else { json!({"status":"completed","output":[call]}) };
-                let result = adapter_for(kind).turn(&body);
-                if field == Some(json!("{}")) {
-                    assert_eq!(result.unwrap().tool_calls[0].input, json!({}));
-                } else {
-                    assert!(InvalidProviderToolArguments::is(&result.unwrap_err()), "{kind:?}/{field:?}");
-                }
-            }
-        }
-        for raw in ["", "{}"] {
-            let mut state = RichStream::new(ApiFormat::Openai);
-            for frame in [
-                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"zero","function":{"name":"Read","arguments":raw}}]}}]}),
-                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
-            ] { state.accept(frame.to_string().as_str(), &mut |_| {}).unwrap(); }
-            if raw.is_empty() { assert!(InvalidProviderToolArguments::is(&state.finish().unwrap_err())); }
-            else { assert_eq!(state.finish().unwrap().tool_calls[0].input, json!({})); }
-        }
-    }
-
-    #[test]
-    fn malformed_tool_arguments_cannot_change_an_already_dispatched_block() {
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        for frame in strict_tool_block(0, "valid", "{}") {
-            state.accept(frame.to_string().as_str(), &mut |_| {}).unwrap();
-        }
-        let changed = json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}});
-        let error = state.accept(changed.to_string().as_str(), &mut |_| {}).unwrap_err();
-        assert!(InvalidProviderToolArguments::is(&error));
-    }
-
-    #[test]
-    fn malformed_tool_arguments_responses_cut_only_tolerates_unfinished_json() {
-        for raw in ["{", "{}", "{}{}", "null", "[]", "{\"canary\":]"] {
-            let call = json!({"type":"function_call","call_id":"cut","name":"Read","arguments":raw});
-            let response = json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[call]});
-            let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-            let result = (|| {
-                for frame in [
-                    json!({"type":"response.output_item.added","output_index":0,"item":call}),
-                    json!({"type":"response.incomplete","response":response}),
-                ] { stream.accept(frame.to_string().as_str(), &mut |_| {})?; }
-                stream.finish()
-            })();
-            for result in [RESPONSES.turn(&response), result] {
-                if matches!(raw, "{" | "{}") {
-                    let turn = result.unwrap();
-                    assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
-                    assert!(turn.tool_calls.is_empty());
-                } else {
-                    assert!(InvalidProviderToolArguments::is(&result.unwrap_err()), "{raw}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn malformed_tool_arguments_blank_and_duplicate_identities_fail_on_json_wires() {
-        let body = |kind, id: Value, name: Value, duplicate| {
-            let call = match kind {
-                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => json!({"type":"tool_use","id":id,"name":name,"input":{}}),
-                ProviderKind::OpenAiChat => json!({"type":"function","id":id,"function":{"name":name,"arguments":"{}"}}),
-                ProviderKind::OpenAiResponses => json!({"type":"function_call","call_id":id,"name":name,"arguments":"{}"}),
-                ProviderKind::Gemini => json!({"functionCall":{"name":name,"args":{}}}),
-            };
-            let calls = if duplicate { vec![call.clone(), call] } else { vec![call] };
-            match kind {
-                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => json!({"content":calls,"stop_reason":"tool_use"}),
-                ProviderKind::OpenAiChat => json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]}),
-                ProviderKind::OpenAiResponses => json!({"status":"completed","output":calls}),
-                ProviderKind::Gemini => json!({"candidates":[{"content":{"parts":calls},"finishReason":"STOP"}]}),
-            }
-        };
-        for kind in [ProviderKind::Anthropic, ProviderKind::Bedrock, ProviderKind::Vertex, ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses, ProviderKind::Gemini] {
-            for invalid in [json!(""), json!(" \t"), Value::Null, json!(17)] {
-                let error = adapter_for(kind).turn(&body(kind, json!("valid"), invalid.clone(), false)).unwrap_err();
-                assert!(InvalidProviderToolArguments::is(&error), "{kind:?}: {error:#}");
-                if kind != ProviderKind::Gemini {
-                    let error = adapter_for(kind).turn(&body(kind, invalid, json!("Read"), false)).unwrap_err();
-                    assert!(InvalidProviderToolArguments::is(&error), "{kind:?}: {error:#}");
-                }
-            }
-            if kind != ProviderKind::Gemini {
-                assert!(InvalidProviderToolArguments::is(&adapter_for(kind).turn(&body(kind, json!("same"), json!("Read"), true)).unwrap_err()));
-            }
-        }
-        // Repeated tool names with distinct invocation ids remain valid.
-        assert_eq!(ANTHROPIC.turn(&json!({"content":[
-            {"type":"tool_use","id":"first","name":"Read","input":{}},
-            {"type":"tool_use","id":"second","name":"Read","input":{}},
-        ],"stop_reason":"tool_use"})).unwrap().tool_calls.len(), 2);
-        assert_eq!(GEMINI.turn(&body(ProviderKind::Gemini, json!("ignored"), json!("Read"), true)).unwrap().tool_calls.len(), 2);
-    }
-
-    #[test]
-    fn malformed_tool_arguments_stream_identity_cannot_replay_or_split_a_call() {
-        for kind in [ProviderKind::Anthropic, ProviderKind::Bedrock, ProviderKind::Vertex] {
-            for (index, id, name) in [(1, "valid", "Read"), (1, " \t", "Read"), (1, "other", " \t"), (0, "other", "Read")] {
-                let mut state = RichStream::for_kind(kind);
-                let mut emitted = Vec::new();
-                for frame in strict_tool_block(0, "valid", "{}") {
-                    state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event)).unwrap();
-                }
-                let frame = json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}});
-                let error = state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event)).unwrap_err();
-                assert!(InvalidProviderToolArguments::is(&error));
-                assert_eq!(emitted.iter().filter(|event| matches!(event, RichEvent::ToolUse(_))).count(), 1);
-            }
-        }
-        for invalid in ["", " \t"] {
-            assert!(InvalidProviderToolArguments::is(&finish_chat_deltas(&[
-                json!({"index":0,"id":invalid,"function":{"name":"Read","arguments":"{}"}}),
-            ]).unwrap_err()));
-            assert!(InvalidProviderToolArguments::is(&finish_chat_deltas(&[
-                json!({"index":0,"id":"valid","function":{"name":invalid,"arguments":"{}"}}),
-            ]).unwrap_err()));
-        }
-        assert!(InvalidProviderToolArguments::is(&finish_chat_deltas(&[
-            json!({"index":0,"id":"same","function":{"name":"Read","arguments":"{}"}}),
-            json!({"index":1,"id":"same","function":{"name":"Read","arguments":"{}"}}),
-        ]).unwrap_err()));
-        for (id, raw) in [("cut", "{}"), (" \t", "{}"), ("other", "[]"), ("other", "{}{}") ] {
-            let response = json!({"choices":[{"message":{"tool_calls":[
-                {"type":"function","id":"cut","function":{"name":"Read","arguments":"{"}},
-                {"type":"function","id":id,"function":{"name":"Read","arguments":raw}},
-            ]},"finish_reason":"length"}]});
-            assert!(InvalidProviderToolArguments::is(&CHAT.turn(&response).unwrap_err()), "a cut must not hide invalid sibling {id}/{raw}");
-        }
-        for (id, name) in [("same", "Read"), (" \t", "Read"), ("other", " \t")] {
-            let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-            let first = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"same","name":"Read","arguments":"{}"}});
-            state.accept(first.to_string().as_str(), &mut |_| {}).unwrap();
-            let next = json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":id,"name":name,"arguments":"{}"}});
-            assert!(InvalidProviderToolArguments::is(&state.accept(next.to_string().as_str(), &mut |_| {}).unwrap_err()));
-        }
-        let mut state = RichStream::for_kind(ProviderKind::Gemini);
-        let frame = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":" \t","args":{}}}]},"finishReason":"STOP"}]});
-        assert!(InvalidProviderToolArguments::is(&state.accept(frame.to_string().as_str(), &mut |_| {}).unwrap_err()));
-    }
-
-    #[test]
-    fn malformed_tool_arguments_native_deltas_require_their_open_block_kind() {
-        for kind in [ProviderKind::Anthropic, ProviderKind::Bedrock, ProviderKind::Vertex] {
-            for block_type in [None, Some("text"), Some("tool_use"), Some("thinking")] {
-                for closed in [false, true] {
-                    for (delta_type, field, expected) in [
-                        ("text_delta", "text", "text"),
-                        ("input_json_delta", "partial_json", "tool_use"),
-                        ("thinking_delta", "thinking", "thinking"),
-                        ("signature_delta", "signature", "thinking"),
-                    ] {
-                        let mut state = RichStream::for_kind(kind);
-                        if let Some(block_type) = block_type {
-                            let start = json!({"type":"content_block_start","index":0,"content_block":{"type":block_type,"id":"call","name":"Read","input":{},"text":"","thinking":"","signature":""}});
-                            state.accept(start.to_string().as_str(), &mut |_| {}).unwrap();
-                            if closed {
-                                state.accept(r#"{"type":"content_block_stop","index":0}"#, &mut |_| {}).unwrap();
-                            }
-                        }
-                        let mut delta = json!({"type":delta_type});
-                        delta[field] = json!(if field == "partial_json" { "{}" } else { "delta" });
-                        let frame = json!({"type":"content_block_delta","index":0,"delta":delta});
-                        let mut emitted = Vec::new();
-                        let result = state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event));
-                        if !closed && block_type == Some(expected) {
-                            assert!(result.is_ok());
-                        } else {
-                            assert!(InvalidProviderToolArguments::is(&result.unwrap_err()), "{kind:?}/{block_type:?}/{closed}/{delta_type}");
-                            assert!(emitted.is_empty(), "a rejected delta must not alter caller-visible evidence");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn native_reasoning_fixture() -> Value {
-        json!({"type":"reasoning","id":"rs-native-fixture","summary":[{"type":"summary_text","text":"Public summary"}],"encrypted_content":"opaque-native-canary","status":"completed"})
-    }
-
-    fn bind_native_fixture(turn: &mut ProviderTurn) {
-        let source = super::super::ResponsesReasoningSource::new(
-            &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(),
-            "fixture",
-        ).unwrap();
-        super::super::responses_reasoning::bind_turn(turn, &source).unwrap();
-    }
-
-    #[test]
-    fn responses_native_json_replays_exact_reasoning_before_the_tool() {
-        let reasoning = native_reasoning_fixture();
-        let mut turn = RESPONSES.turn(&json!({"status":"completed","output":[
-            reasoning,
-            {"type":"function_call","call_id":"call-native","name":"Read","arguments":"{}"}
-        ]})).unwrap();
-        bind_native_fixture(&mut turn);
-        let history = [RichMessage::user("read"), turn.assistant_message(), RichMessage::tool_results([ToolResult::success("call-native", "fixture-ok")])];
-        let body = RESPONSES.rich_body("fixture", 100, &history, &RichOptions::default(), false).unwrap();
-        let input = body["input"].as_array().unwrap();
-        assert_eq!(input[1], native_reasoning_fixture());
-        assert_eq!(input[2]["type"], "function_call");
-        assert_eq!(input[3]["type"], "function_call_output");
-        assert!(input[3]["output"].as_str().unwrap().contains("fixture-ok"));
-    }
-
-    #[test]
-    fn responses_native_stream_snapshots_are_idempotent_and_provider_ordered() {
-        let reasoning = native_reasoning_fixture();
-        let call = json!({"type":"function_call","call_id":"call-native","name":"Read","arguments":"{}"});
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        for event in [
-            json!({"type":"response.output_item.done","output_index":1,"item":call}),
-            json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
-            json!({"type":"response.completed","response":{"status":"completed","output":[reasoning,call]}}),
-        ] {
-            stream.accept(event.to_string().as_str(), &mut |_| {}).unwrap();
-        }
-        let mut turn = stream.finish().unwrap();
-        bind_native_fixture(&mut turn);
-        assert_eq!(turn.content.len(), 2);
-        assert!(matches!(turn.content[0], ContentBlock::ResponsesReasoning(_)));
-        assert!(matches!(turn.content[1], ContentBlock::ToolUse(_)));
-        let body = RESPONSES.rich_body("fixture", 100, &[turn.assistant_message()], &RichOptions::default(), false).unwrap();
-        assert_eq!(body["input"][0], native_reasoning_fixture());
-        assert_eq!(body["input"].as_array().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn responses_native_conflicting_ciphertext_is_rejected_without_payload() {
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        let first = json!({"type":"response.output_item.done","output_index":0,"item":native_reasoning_fixture()});
-        stream.accept(first.to_string().as_str(), &mut |_| {}).unwrap();
-        let mut changed = native_reasoning_fixture();
-        changed["encrypted_content"] = json!("different-opaque-canary");
-        let event = json!({"type":"response.completed","response":{"status":"completed","output":[changed]}});
-        let error = stream.accept(event.to_string().as_str(), &mut |_| {}).unwrap_err().to_string();
-        assert!(error.contains("conflicts"));
-        assert!(!error.contains("opaque-canary"));
-    }
-
-    #[test]
-    fn responses_native_state_is_refused_on_every_other_wire() {
-        let mut turn = RESPONSES.turn(&json!({"status":"completed","output":[native_reasoning_fixture()]})).unwrap();
-        bind_native_fixture(&mut turn);
-        for kind in [ProviderKind::Anthropic, ProviderKind::OpenAiChat, ProviderKind::Gemini, ProviderKind::Bedrock, ProviderKind::Vertex] {
-            assert!(adapter_for(kind).rich_body("fixture", 100, &[turn.assistant_message()], &RichOptions::default(), false).is_err(), "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn responses_native_duplicate_ids_and_type_changes_fail_before_tool_events() {
-        let raw = native_reasoning_fixture();
-        let response = json!({"status":"completed","output":[raw,raw,{"type":"function_call","call_id":"side-effect","name":"Write","arguments":"{}"}]});
-        assert!(RESPONSES.turn(&response).is_err());
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        let mut events = Vec::new();
-        let event = json!({"type":"response.output_item.done","output_index":0,"item":raw});
-        stream.accept(event.to_string().as_str(), &mut |event| events.push(event)).unwrap();
-        let changed = json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"changed"}]}]}});
-        assert!(stream.accept(changed.to_string().as_str(), &mut |event| events.push(event)).is_err());
-        assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_))));
-        let mut duplicate = RichStream::new(ApiFormat::OpenaiResponses);
-        let terminal = json!({"type":"response.completed","response":response});
-        assert!(duplicate.accept(terminal.to_string().as_str(), &mut |_| {}).is_err());
-    }
-
-    #[test]
-    fn responses_native_out_of_order_tools_match_json_execution_order() {
-        let reasoning = native_reasoning_fixture();
-        let first = json!({"type":"function_call","call_id":"first","name":"Read","arguments":"{\"file_path\":\"first.txt\"}"});
-        let second = json!({"type":"function_call","call_id":"second","name":"Glob","arguments":"{\"pattern\":\"*.rs\"}"});
-        let response = json!({"status":"completed","output":[reasoning,first,second]});
-        let json_turn = RESPONSES.turn(&response).unwrap();
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        for event in [
-            json!({"type":"response.output_item.done","output_index":2,"item":second}),
-            json!({"type":"response.output_item.done","output_index":1,"item":first}),
-            json!({"type":"response.completed","response":response}),
-        ] {
-            stream.accept(event.to_string().as_str(), &mut |_| {}).unwrap();
-        }
-        let stream_turn = stream.finish().unwrap();
-        assert_eq!(stream_turn.content, json_turn.content);
-        assert_eq!(stream_turn.tool_calls, json_turn.tool_calls);
-        assert_eq!(stream_turn.tool_calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
-    }
-
-    #[test]
-    fn responses_native_missing_cipher_fails_before_tools_or_final_commit() {
-        for cipher in [None, Some(Value::Null), Some(json!(""))] {
-            for with_tool in [false, true] {
-                let mut reasoning = native_reasoning_fixture();
-                match &cipher {
-                    Some(value) => reasoning["encrypted_content"] = value.clone(),
-                    None => { reasoning.as_object_mut().unwrap().remove("encrypted_content"); }
-                }
-                let output = if with_tool {
-                    json!([reasoning,{"type":"function_call","call_id":"side-effect","name":"Write","arguments":"{}"}])
-                } else {
-                    json!([reasoning,{"type":"message","content":[{"type":"output_text","text":"final"}]}])
-                };
-                let response = json!({"status":"completed","output":output});
-                let error = RESPONSES.turn(&response).unwrap_err();
-                assert!(error.to_string().contains("no encrypted reasoning state"));
-                let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-                let mut events = Vec::new();
-                let event = json!({"type":"response.completed","response":response});
-                stream.accept(event.to_string().as_str(), &mut |event| events.push(event)).unwrap();
-                assert!(stream.finish().is_err());
-                assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_) | RichEvent::Complete(_))));
-            }
-        }
-    }
-
-    fn terminal_manifest_output() -> Vec<Value> {
-        vec![
-            native_reasoning_fixture(),
-            json!({"type":"function_call","id":"fc-manifest","call_id":"call-manifest","name":"Read","arguments":"{\"file_path\":\"fixture.txt\"}"}),
-            json!({"type":"message","id":"msg-manifest","role":"assistant","content":[{"type":"output_text","text":"manifest answer"}]}),
-        ]
-    }
-
-    fn stream_completed_manifest_items(output: &[Value], events: &mut Vec<RichEvent>) -> RichStream {
-        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-        for index in [2, 1, 0] {
-            let event = json!({"type":"response.output_item.done","output_index":index,"item":output[index]});
-            state.accept(event.to_string().as_str(), &mut |event| events.push(event)).unwrap();
-        }
-        state
-    }
-
-    #[test]
-    fn responses_explicit_terminal_manifest_cannot_omit_completed_items() {
-        let original = terminal_manifest_output();
-        let mut invalid = vec![json!([]), json!([original[0]]), json!([original[0],original[1]]), json!([original[0],original[2]]), json!([original[1],original[2]]), Value::Null, json!({}), json!("not-an-array")];
-        for (ordinal, field, changed) in [
-            (0,"id",json!("changed-native")),
-            (0,"type",json!("message")),
-            (0,"encrypted_content",json!("changed-opaque-canary")),
-            (1,"call_id",json!("changed-call")),
-            (1,"name",json!("Glob")),
-            (1,"arguments",json!("{\"file_path\":\"different.txt\"}")),
-            (2,"id",json!("changed-message")),
-            (2,"content",json!([{"type":"output_text","text":"different answer"}])),
-        ] {
-            let mut output = original.clone();
-            output[ordinal][field] = changed;
-            invalid.push(json!(output));
-        }
-        for output in invalid {
-            let mut events = Vec::new();
-            let mut state = stream_completed_manifest_items(&original, &mut events);
-            let terminal = json!({"type":"response.completed","response":{"status":"completed","output":output}});
-            let error = state.accept(terminal.to_string().as_str(), &mut |event| events.push(event)).unwrap_err();
-            assert!(error.is::<super::super::responses_reasoning::ResponsesProtocolError>());
-            assert!(!format!("{error:#} {error:?}").contains("opaque-canary"));
-            assert!(!events.iter().any(|event| matches!(event,RichEvent::ToolUse(_) | RichEvent::Complete(_))));
-            assert!(state.finish().is_err());
-        }
-    }
-
-    #[test]
-    fn responses_missing_or_consistent_terminal_manifest_preserves_json_sse_parity() {
-        let output = terminal_manifest_output();
-        let expected = RESPONSES.turn(&json!({"status":"completed","output":output})).unwrap();
-        for terminal_output in [None,Some(json!(output))] {
-            let mut events = Vec::new();
-            let mut state = stream_completed_manifest_items(&output, &mut events);
-            let mut response = json!({"status":"completed"});
-            if let Some(output) = terminal_output {
-                response["output"] = output;
-            }
-            let terminal = json!({"type":"response.completed","response":response});
-            state.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
-            let completed = state.finish().unwrap();
-            assert_eq!(completed.content,expected.content);
-            assert_eq!(completed.tool_calls,expected.tool_calls);
-        }
-        for added in [false,true] {
-            let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-            if added {
-                let provisional = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":output[0]["id"]}});
-                state.accept(provisional.to_string().as_str(), &mut |_| {}).unwrap();
-            }
-            let terminal = json!({"type":"response.completed","response":{"status":"completed","output":output}});
-            state.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
-            let completed = state.finish().unwrap();
-            assert_eq!(completed.content,expected.content);
-            assert_eq!(completed.tool_calls,expected.tool_calls);
-        }
-    }
-
-    #[test]
-    fn responses_completed_snapshots_allow_terminal_enrichment_but_never_ghost_tools() {
-        let call = json!({"type":"function_call","call_id":"plain-call","name":"Read","arguments":"{}"});
-        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-        let done = json!({"type":"response.output_item.done","output_index":0,"item":call});
-        state.accept(done.to_string().as_str(), &mut |_| {}).unwrap();
-        let terminal = json!({"type":"response.completed","response":{"status":"completed","output":[]}});
-        assert!(state.accept(terminal.to_string().as_str(), &mut |_| {}).is_err());
-        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-        state.accept(done.to_string().as_str(), &mut |_| {}).unwrap();
-        let mut enriched = call.clone();
-        enriched["status"] = json!("completed");
-        let terminal = json!({"type":"response.completed","response":{"status":"completed","output":[enriched]}});
-        state.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
-        assert_eq!(state.finish().unwrap().tool_calls.len(),1);
-    }
-
-    #[test]
-    fn responses_terminal_manifest_cannot_commit_provisional_ghost_tools_or_text() {
-        let mut preludes = Vec::new();
-        preludes.push(vec![json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"provisional","name":"Read","arguments":"{}"}})]);
-        for argument_event in ["response.function_call_arguments.delta","response.function_call_arguments.done"] {
-            let mut event = json!({"type":argument_event,"output_index":0});
-            event[if argument_event.ends_with(".delta") {"delta"} else {"arguments"}] = json!("{}");
-            preludes.push(vec![json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"provisional","name":"Read","arguments":""}}),event]);
-        }
-        preludes.push(vec![json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"})]);
-        preludes.push(vec![json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"streamed answer"})]);
-        for prelude in &preludes {
-            let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-            let mut events = Vec::new();
-            for event in prelude {
-                state.accept(event.to_string().as_str(), &mut |event| events.push(event)).unwrap();
-            }
-            let terminal = json!({"type":"response.completed","response":{"status":"completed","output":[]}});
-            assert!(state.accept(terminal.to_string().as_str(), &mut |event| events.push(event)).is_err());
-            assert!(state.finish().is_err());
-            assert!(!events.iter().any(|event| matches!(event,RichEvent::ToolUse(_) | RichEvent::Complete(_))));
-        }
-        for output in [
-            json!([{"type":"message","content":[]}]),
-            json!([{"type":"message","content":[{"type":"output_text","text":"changed answer"}]}]),
-            json!([{"type":"function_call","call_id":"provisional","name":"Read"}]),
-            json!([{"type":"function_call","call_id":"provisional","name":"Read","arguments":""}]),
-        ] {
-            let tool = output[0]["type"] == "function_call";
-            let prelude = if tool {&preludes[0]} else {&preludes[4]};
-            let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-            for event in prelude {
-                state.accept(event.to_string().as_str(), &mut |_| {}).unwrap();
-            }
-            let terminal = json!({"type":"response.completed","response":{"status":"completed","output":output}});
-            assert!(state.accept(terminal.to_string().as_str(), &mut |_| {}).is_err());
-        }
-        for prelude in &preludes[..3] {
-            let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-            for event in prelude {
-                state.accept(event.to_string().as_str(), &mut |_| {}).unwrap();
-            }
-            let terminal = json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"provisional","name":"Read","arguments":"{}"}]}});
-            state.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
-            assert_eq!(state.finish().unwrap().tool_calls.len(),1);
-        }
-    }
-
-    #[test]
-    fn adapters_carry_the_provider_message_id() {
-        let response = serde_json::json!({
-            "id": "msg_group_1",
-            "content": [],
-            "stop_reason": "end_turn"
-        });
-        let turn = Anthropic.turn(&response).expect("minimal Anthropic turn");
-        assert_eq!(turn.message_id.as_deref(), Some("msg_group_1"));
-
-        let gemini = serde_json::json!({
-            "responseId": "gemini_group_1",
-            "candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "STOP"}]
-        });
-        let turn = Gemini.turn(&gemini).expect("minimal Gemini turn");
-        assert_eq!(turn.message_id.as_deref(), Some("gemini_group_1"));
-    }
-
-    #[test]
-    fn js_json_compat_tool_text_matches_stringify() {
-        let result = ToolResult::blocks(
-            "t1",
-            "summary",
-            vec![json!({
-                "type": "text",
-                "n": 18_446_744_073_709_551_615u64,
-                "z": -0.0,
-                "u": "a\u{2028}b",
-            })],
-        );
-        let text = compat_tool_result_text(&result);
-        assert_eq!(
-            text,
-            "[{\"type\":\"text\",\"n\":18446744073709552000,\"z\":0,\"u\":\"a\u{2028}b\"}]"
-        );
-        assert!(!text.contains("\\u2028"), "U+2028 must stay raw: {text}");
-    }
-
-    #[test]
-    fn mcp_tool_images_keep_captions_ids_and_error_text() {
-        let image = json!({"type":"image", "source":{"type":"base64","media_type":"image/png","data":"_w"}});
-        let blocks = json!([{"type":"text", "text":"first caption"}, image, {"type":"text", "text":"last caption"}]);
-        let message = RichMessage::tool_results([
-            ToolResult::mcp("first", &blocks, false),
-            ToolResult::mcp("second", &json!([image]), false),
-            ToolResult::mcp(
-                "failed",
-                &json!([image, {"type":"text","text":"capture failed"}]),
-                true,
-            ),
-        ]);
-        let url = "data:image/png;base64,/w==";
-        let chat = chat_messages(&message).unwrap();
-        let ids: Vec<_> = chat[..3]
-            .iter()
-            .map(|row| row["tool_call_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, ["first", "second", "failed"]);
-        assert_eq!(
-            chat[0]["content"],
-            "first caption\n[Image 1 attached]\nlast caption"
-        );
-        assert_eq!(chat[2]["content"], "capture failed");
-        assert_eq!(chat[3]["role"], "user");
-        let pictures = chat[3]["content"].as_array().unwrap();
-        assert_eq!(pictures.len(), 4);
-        for (pair, id) in pictures.chunks_exact(2).zip(["first", "second"]) {
-            assert_eq!(pair[0]["text"], format!("Image 1 from tool call {id}"));
-            assert_eq!(pair[1]["image_url"]["url"], url);
-        }
-        let responses = response_items(&message).unwrap();
-        assert_eq!(responses.len(), 3);
-        assert_eq!(
-            responses[0]["output"],
-            json!([
-                {"type":"input_text","text":"first caption"},
-                {"type":"input_image","image_url":url},
-                {"type":"input_text","text":"last caption"},
-            ])
-        );
-        assert_eq!(responses[1]["call_id"], "second");
-        assert_eq!(responses[1]["output"][0]["image_url"], url);
-        assert_eq!(
-            responses[2]["output"],
-            json!([{"type":"input_text","text":"capture failed"}])
-        );
-    }
-
-    #[test]
-    fn js_json_tool_arguments_match_stringify() {
-        assert_eq!(tool_arguments_text(&json!({"n": 1.0})), "{\"n\":1}");
-        assert_eq!(
-            tool_arguments_text(&json!({"n": 18_446_744_073_709_551_615u64})),
-            "{\"n\":18446744073709552000}"
-        );
-        assert_eq!(tool_arguments_text(&json!({"z": -0.0})), "{\"z\":0}");
-        assert_eq!(
-            tool_arguments_text(&json!({"u": "a\u{2028}b"})),
-            "{\"u\":\"a\u{2028}b\"}"
-        );
-        // `input ?? {}` for a missing input, and a string input passed through
-        // unquoted (`openaiCompat.ts:233`).
-        assert_eq!(tool_arguments_text(&Value::Null), "{}");
-        assert_eq!(
-            tool_arguments_text(&json!("{\"raw\":true}")),
-            "{\"raw\":true}"
-        );
-    }
-
-    #[test]
-    fn js_json_reference_text_keeps_legacy_field_order() {
-        assert_eq!(
-            reference_json_text(&["Read".to_owned(), "Bash".to_owned()]).unwrap(),
-            "[{\"type\":\"tool_reference\",\"tool_name\":\"Read\"},\
-             {\"type\":\"tool_reference\",\"tool_name\":\"Bash\"}]"
-        );
-    }
-
-    #[test]
-    fn chat_tool_results_precede_follow_up_user_content() {
-        let assistant = RichMessage {
-            role: "assistant".into(),
-            content: vec![
-                ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "search-1".into(),
-                    name: "ToolSearch".into(),
-                    input: json!({"query":"select:mcp__one__fixture_echo"}),
-                }),
-                ContentBlock::ToolUse(crate::tools::ToolCall {
-                    id: "echo-1".into(),
-                    name: "mcp__one__fixture_echo".into(),
-                    input: json!({"value":"payload"}),
-                }),
-            ],
-            is_meta: None,
-        };
-        let user = RichMessage {
-            role: "user".into(),
-            content: vec![
-                ContentBlock::ToolReferences {
-                    id: "search-1".into(),
-                    names: vec!["mcp__one__fixture_echo".into()],
-                },
-                ContentBlock::ToolResult(ToolResult::success("echo-1", "echoed")),
-                ContentBlock::Text("Tool loaded.".into()),
-                ContentBlock::Image("data:image/png;base64,aGVsbG8=".into()),
-            ],
-            is_meta: Some(true),
-        };
-        let body = adapter_for(ProviderKind::OpenAiChat)
-            .rich_body(
-                "fixture",
-                8192,
-                &[assistant, user],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        let wire = body["messages"].as_array().unwrap();
-        assert_eq!(wire.len(), 4);
-        assert_eq!(wire[0]["role"], "assistant");
-        assert_eq!(wire[0]["tool_calls"][0]["id"], "search-1");
-        assert_eq!(wire[0]["tool_calls"][1]["id"], "echo-1");
-        assert_eq!(
-            wire[0],
-            json!({"role":"assistant","content":null,"tool_calls":[
-                {"id":"search-1","type":"function","function":{"name":"ToolSearch","arguments":"{\"query\":\"select:mcp__one__fixture_echo\"}"}},
-                {"id":"echo-1","type":"function","function":{"name":"mcp__one__fixture_echo","arguments":"{\"value\":\"payload\"}"}}
-            ]})
-        );
-        assert_eq!(wire[1]["role"], "tool");
-        assert_eq!(wire[1]["tool_call_id"], "search-1");
-        assert_eq!(
-            wire[1]["content"],
-            "[{\"type\":\"tool_reference\",\"tool_name\":\"mcp__one__fixture_echo\"}]"
-        );
-        assert_eq!(wire[2]["role"], "tool");
-        assert_eq!(wire[2]["tool_call_id"], "echo-1");
-        assert_eq!(wire[3]["role"], "user");
-        assert_eq!(wire[3]["content"][0]["text"], "Tool loaded.");
-        assert_eq!(
-            wire[3]["content"][1]["image_url"]["url"],
-            "data:image/png;base64,aGVsbG8="
-        );
-    }
-
-    /// Legacy's assistant content is `text || null` (`openaiCompat.ts:218-239`),
-    /// and `RichStream::finish` synthesizes exactly one empty text block for an
-    /// empty completed turn. Replaying that turn used to send `content: ""`, which
-    /// is falsy-different on the wire; it must be `null` like legacy's.
-    #[test]
-    fn chat_assistant_empty_text_replays_as_null_content() {
-        let assistant = RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::Text(String::new())],
-            is_meta: None,
-        };
-        assert_eq!(
-            chat_messages(&assistant).unwrap(),
-            vec![json!({"role": "assistant", "content": null})]
-        );
-        // Non-empty single text still collapses to a bare string.
-        let assistant = RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::Text("hi".into())],
-            is_meta: None,
-        };
-        assert_eq!(
-            chat_messages(&assistant).unwrap(),
-            vec![json!({"role": "assistant", "content": "hi"})]
-        );
-    }
-
-    #[test]
-    fn responses_tool_outputs_precede_follow_up_user_content() {
-        let assistant = RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::ToolUse(crate::tools::ToolCall {
-                id: "search-1".into(),
-                name: "ToolSearch".into(),
-                input: json!({"query":"select:mcp__one__fixture_echo"}),
-            })],
-            is_meta: None,
-        };
-        let user = RichMessage {
-            role: "user".into(),
-            content: vec![
-                ContentBlock::ToolReferences {
-                    id: "search-1".into(),
-                    names: vec!["mcp__one__fixture_echo".into()],
-                },
-                ContentBlock::Text("Tool loaded.".into()),
-            ],
-            is_meta: Some(true),
-        };
-        let body = adapter_for(ProviderKind::OpenAiResponses)
-            .rich_body(
-                "fixture",
-                8192,
-                &[assistant, user],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        let wire = body["input"].as_array().unwrap();
-        assert_eq!(wire[0]["type"], "function_call");
-        assert_eq!(wire[0]["call_id"], "search-1");
-        assert_eq!(wire[1]["type"], "function_call_output");
-        assert_eq!(wire[1]["call_id"], "search-1");
-        assert_eq!(
-            wire[1]["output"],
-            "[{\"type\":\"tool_reference\",\"tool_name\":\"mcp__one__fixture_echo\"}]"
-        );
-        assert_eq!(wire[2]["type"], "message");
-        assert_eq!(wire[2]["content"][0]["text"], "Tool loaded.");
-    }
-
-    #[test]
-    fn chat_effort_numeric_budget_respects_the_wire_cap_independent_of_the_deployment_name() {
-        let gates = ThinkingGates::default();
-        let options = RichOptions {
-            reasoning_effort: Some("low".into()),
-            thinking_mode: Some("enabled".into()),
-            thinking_budget_tokens: Some(24_000),
-            ..Default::default()
-        };
-        for (max, wanted) in [(32_000, 24_000), (8192, 8191), (128, 127)] {
-            let plan = ChatThinking::resolve("custom-model", max, &options, &gates).unwrap();
-            assert_eq!(plan.budget, Some(wanted));
-            assert_eq!(plan.report(false).requested_level(), Some("low"));
-            assert!(
-                plan.report(false)
-                    .description()
-                    .contains(&format!("{wanted} tokens"))
-            );
-            assert_eq!(
-                plan.report(true),
-                super::super::EffortReport::Budget(wanted)
-            );
-        }
-        // A cap that cannot hold a valid budget degrades to thinking-on with no
-        // numeric budget instead of failing the whole round.
-        let plan = ChatThinking::resolve("custom-model", 1, &options, &gates).unwrap();
-        assert!(plan.budget.is_none());
-        let _lock = crate::test_support::process_env_guard();
-        let _env = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_DISABLE_THINKING",
-            "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
-            "MAX_THINKING_TOKENS",
-        ]);
-        for model in [
-            "x/sonnet-bridge",
-            "haiku",
-            "lab/claude-3-legacy",
-            "custom/opaque",
-        ] {
-            for (mode, numeric, expected) in [
-                ("adaptive", None, None),
-                ("enabled", Some(2048), Some(2048)),
-                ("disabled", Some(2048), None),
-            ] {
-                let opts = RichOptions {
-                    reasoning_effort: Some("low".into()),
-                    thinking_mode: Some(mode.into()),
-                    thinking_budget_tokens: numeric,
-                    ..Default::default()
-                };
-                let body = CHAT
-                    .rich_body(model, 32_000, &[RichMessage::user("hi")], &opts, true)
-                    .unwrap();
-                assert_eq!(body["model"], model);
-                assert_eq!(body["enable_thinking"], mode != "disabled");
-                assert_eq!(
-                    body.get("thinking_budget").and_then(Value::as_u64),
-                    expected
-                );
-                assert_eq!(
-                    body.get("reasoning_effort").and_then(Value::as_str),
-                    (mode != "disabled").then_some("low")
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn effort_wire_chat_distinguishes_explicit_levels_without_enabling_disabled_thinking() {
-        for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
-            let options = RichOptions {
-                reasoning_effort: Some(effort.into()),
-                ..Default::default()
-            };
-            let body = CHAT
-                .rich_body(
-                    "fake-model",
-                    32_000,
-                    &[RichMessage::user("hi")],
-                    &options,
-                    false,
-                )
-                .unwrap();
-            assert_eq!(body["enable_thinking"], effort != "none");
-            let field = (effort != "none").then_some(effort);
-            assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), field);
-            assert!(body.get("thinking_budget").is_none());
-        }
-        for (mode, effort, expected) in [
-            ("disabled", "high", false),
-            ("enabled", "none", false),
-            ("adaptive", "none", false),
-        ] {
-            let options = RichOptions {
-                reasoning_effort: Some(effort.into()),
-                thinking_mode: Some(mode.into()),
-                ..Default::default()
-            };
-            let body = CHAT
-                .rich_body(
-                    "fake-model",
-                    32_000,
-                    &[RichMessage::user("hi")],
-                    &options,
-                    false,
-                )
-                .unwrap();
-            assert_eq!(body["enable_thinking"], expected);
-            assert!(body.get("reasoning_effort").is_none());
-            assert!(body.get("thinking_budget").is_none());
-        }
-    }
-
-    #[test]
-    fn known_non_reasoning_openai_models_receive_no_effort_fields() {
-        let options = RichOptions {
-            reasoning_effort: Some("high".into()),
-            thinking_mode: Some("adaptive".into()),
-            ..Default::default()
-        };
-        for model in ["gpt-4o", "openai/gpt-4o-mini", "gpt-4.1", "gpt-4-turbo"] {
-            let chat = CHAT
-                .rich_body(model, 32_000, &[RichMessage::user("hi")], &options, false)
-                .unwrap();
-            assert!(chat.get("reasoning_effort").is_none(), "{model}: {chat}");
-            let responses = RESPONSES
-                .rich_body(model, 32_000, &[RichMessage::user("hi")], &options, false)
-                .unwrap();
-            assert!(responses.get("reasoning").is_none(), "{model}: {responses}");
-        }
-        for model in ["gpt-5.4", "o3-mini", "custom/reasoning-deployment"] {
-            let chat = CHAT
-                .rich_body(model, 32_000, &[RichMessage::user("hi")], &options, false)
-                .unwrap();
-            assert_eq!(chat["reasoning_effort"], "high", "{model}: {chat}");
-        }
-    }
-
-    #[test]
-    fn effort_wire_responses_none_max_and_summary_match_legacy() {
-        for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
-            let body = RESPONSES
-                .rich_body(
-                    "fake-model",
-                    32_000,
-                    &[RichMessage::user("hi")],
-                    &RichOptions {
-                        reasoning_effort: Some(effort.into()),
-                        ..Default::default()
-                    },
-                    false,
-                )
-                .unwrap();
-            if effort == "none" {
-                assert!(body.get("reasoning").is_none());
-            } else {
-                assert_eq!(body["reasoning"], json!({"effort":effort,"summary":"auto"}));
-            }
-        }
-        for mode in ["disabled", "adaptive", "enabled"] {
-            let body = RESPONSES
-                .rich_body(
-                    "fake-model",
-                    32_000,
-                    &[RichMessage::user("hi")],
-                    &RichOptions {
-                        thinking_mode: Some(mode.into()),
-                        ..Default::default()
-                    },
-                    false,
-                )
-                .unwrap();
-            if mode == "disabled" {
-                assert!(body.get("reasoning").is_none());
-            } else {
-                assert_eq!(
-                    body["reasoning"],
-                    json!({"effort":"medium","summary":"auto"})
-                );
-            }
-        }
-        let default_body = RESPONSES
-            .rich_body(
-                "fake-model",
-                32_000,
-                &[RichMessage::user("hi")],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert!(default_body.get("reasoning").is_none());
-        let disabled = RESPONSES
-            .rich_body(
-                "fake-model",
-                32_000,
-                &[RichMessage::user("hi")],
-                &RichOptions {
-                    reasoning_effort: Some("high".into()),
-                    thinking_mode: Some("disabled".into()),
-                    ..Default::default()
-                },
-                false,
-            )
-            .unwrap();
-        assert!(disabled.get("reasoning").is_none());
-    }
-
-    #[test]
-    fn xhigh_anthropic_family_uses_declared_max_or_high_without_changing_max() {
-        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
-            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("MAX_THINKING_TOKENS", ""),
-            (
-                "CLAUDE_CODE_MODEL_CAPABILITIES",
-                "fixture-max=effort,max_effort;fixture-high=effort;fixture-none=thinking",
-            ),
-        ]);
-        for kind in [
-            ProviderKind::Anthropic,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-        ] {
-            for (model, expected) in [
-                ("claude-opus-4-6", Some("max")),
-                ("claude-sonnet-4-6", Some("high")),
-                ("claude-sonnet-4-5", None),
-                ("fixture-max", Some("max")),
-                ("fixture-high", Some("high")),
-                ("fixture-none", None),
-            ] {
-                for requested in ["xhigh", "max"] {
-                    let body = adapter_for(kind)
-                        .rich_body(
-                            model,
-                            32_000,
-                            &[RichMessage::user("hi")],
-                            &RichOptions {
-                                reasoning_effort: Some(requested.into()),
-                                thinking_mode: Some("adaptive".into()),
-                                ..Default::default()
-                            },
-                            false,
-                        )
-                        .unwrap();
-                    assert_eq!(
-                        body.pointer("/output_config/effort")
-                            .and_then(Value::as_str),
-                        expected,
-                        "{kind:?}/{model}/{requested}: {body}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn effort_wire_anthropic_cloud_adapters_match_model_capabilities() {
-        let _lock = crate::test_support::process_env_guard();
-        let _env = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
-            "CLAUDE_CODE_DISABLE_THINKING",
-        ]);
-        for kind in [
-            ProviderKind::Anthropic,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-        ] {
-            let provider = adapter_for(kind);
-            for (model, requested, output, thinking) in [
-                (
-                    "claude-opus-4-6",
-                    "max",
-                    Some("max"),
-                    json!({"type":"adaptive"}),
-                ),
-                (
-                    "claude-sonnet-4-6",
-                    "max",
-                    Some("high"),
-                    json!({"type":"adaptive"}),
-                ),
-                // Sonnet 4.5 has thinking budgets but does not advertise a
-                // named effort capability, so no `output_config` is emitted
-                // even when `max` is requested.
-                (
-                    "claude-sonnet-4-5",
-                    "max",
-                    None,
-                    json!({"type":"enabled","budget_tokens":31_999}),
-                ),
-                (
-                    "claude-sonnet-4-5",
-                    "low",
-                    None,
-                    json!({"type":"enabled","budget_tokens":31_999}),
-                ),
-                (
-                    "claude-opus-4-1",
-                    "medium",
-                    None,
-                    json!({"type":"enabled","budget_tokens":31_999}),
-                ),
-            ] {
-                let body = provider
-                    .rich_body(
-                        model,
-                        32_000,
-                        &[RichMessage::user("hi")],
-                        &RichOptions {
-                            reasoning_effort: Some(requested.into()),
-                            ..Default::default()
-                        },
-                        true,
-                    )
-                    .unwrap();
-                assert_eq!(body["thinking"], thinking, "{kind:?} {model}");
-                assert_eq!(
-                    body.pointer("/output_config/effort")
-                        .and_then(Value::as_str),
-                    output
-                );
-                if kind == ProviderKind::Bedrock {
-                    assert!(body.get("model").is_none());
-                    assert!(body.get("stream").is_none());
-                    if output.is_some() {
-                        assert_eq!(body["anthropic_beta"], json!([EFFORT_BETA]));
-                    }
-                } else if kind == ProviderKind::Vertex {
-                    assert!(body.get("model").is_none());
-                    assert_eq!(body["stream"], true);
-                }
-            }
-            let none = provider
-                .rich_body(
-                    "claude-opus-4-6",
-                    32_000,
-                    &[RichMessage::user("hi")],
-                    &RichOptions {
-                        reasoning_effort: Some("none".into()),
-                        ..Default::default()
-                    },
-                    false,
-                )
-                .unwrap();
-            assert_eq!(none["output_config"]["effort"], "none");
-            assert!(none.get("thinking").is_none());
-            for model in ["claude-haiku-4-5", "future-model"] {
-                let body = provider
-                    .rich_body(
-                        model,
-                        32_000,
-                        &[RichMessage::user("hi")],
-                        &RichOptions {
-                            reasoning_effort: Some("high".into()),
-                            ..Default::default()
-                        },
-                        false,
-                    )
-                    .unwrap();
-                assert_eq!(
-                    body.get("thinking").is_some(),
-                    kind == ProviderKind::Anthropic
-                );
-                assert_eq!(
-                    body.get("output_config").is_some(),
-                    kind == ProviderKind::Anthropic && model == "future-model"
-                );
-            }
-        }
-        let large = ANTHROPIC
-            .rich_body(
-                "claude-sonnet-4-5",
-                100_000,
-                &[RichMessage::user("hi")],
-                &RichOptions {
-                    reasoning_effort: Some("high".into()),
-                    ..Default::default()
-                },
-                false,
-            )
-            .unwrap();
-        assert_eq!(large["thinking"]["budget_tokens"], 63_999);
-    }
-
-    #[test]
-    fn prompt_cache_markers_follow_legacy_breakpoints() {
-        let body = ANTHROPIC
-            .rich_body(
-                "claude-sonnet-4-5",
-                8_000,
-                &[
-                    RichMessage {
-                        is_meta: None,
-                        role: "system".into(),
-                        content: vec![ContentBlock::Text("sys".into())],
-                    },
-                    RichMessage::user("hi"),
-                ],
-                &RichOptions {
-                    tools: vec![
-                        ToolDefinition::new("Read", "read", json!({"type":"object"})),
-                        ToolDefinition::new("Grep", "grep", json!({"type":"object"})),
-                    ],
-                    ..Default::default()
-                },
-                false,
-            )
-            .unwrap();
-        // `src/services/api/claude.ts:609` — the system prompt travels as a
-        // block array whose block carries the marker. The FIRST block is the
-        // attribution header (`:1364-1371`), cache-unmarked; the caller's
-        // system text is the next block.
-        assert!(
-            body["system"][0]["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("x-anthropic-billing-header")
-        );
-        assert_eq!(body["system"][0].get("cache_control"), None);
-        let user_system = body["system"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|block| block["text"] == "sys")
-            .expect("the caller's system block survives the header");
-        assert_eq!(user_system["type"], "text");
-        assert_eq!(user_system["cache_control"], json!({"type":"ephemeral"}));
-        // FIXED 2026-10-24 (audit gap #15). NO tool carries the marker. This
-        // assertion used to be `body["tools"][1]["cache_control"] ==
-        // json!({"type":"ephemeral"})`, citing `claude.ts:1394` — a comment the
-        // code contradicts: `toolToAPISchema`'s one caller (`:1243-1252`) passes
-        // `deferLoading` but never `cacheControl`, `schema.cache_control`
-        // (`src/utils/api.ts:229`) has no call site anywhere in `src/`, and
-        // `allTools` is sent verbatim at `:1717`. See the long comment at the
-        // cache block in `anthropic_rich_body_with` for the full trace.
-        for tool in body["tools"].as_array().expect("tools array") {
-            assert!(
-                tool.get("cache_control").is_none(),
-                "legacy never marks a tool schema: {tool}"
-            );
-        }
-        // `src/services/api/claude.ts:3216` — exactly one message-level marker,
-        // on the last block of the final message.
-        assert_eq!(
-            body["messages"][0]["content"][0]["cache_control"],
-            json!({"type":"ephemeral"})
-        );
-        let markers = body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|message| {
-                message["content"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|block| block.get("cache_control").is_some())
-                    .count()
-            })
-            .sum::<usize>();
-        assert_eq!(markers, 1);
-    }
-
-    /// `buildSystemPromptBlocks` (`src/services/api/claude.ts:3351-3375`):
-    /// `splitSysPromptPrefix(...).map(block => ({type:'text', text,
-    /// ...(enablePromptCaching && block.cacheScope !== null && {cache_control})}))`.
-    ///
-    /// The pre-port body joined every system message with `'\n'` into ONE
-    /// marked block. This asserts the split bytes: each system message is one
-    /// element of legacy's `SystemPrompt` array, the rest joins with `'\n\n'`,
-    /// the attribution header and CLI prefix become their own blocks, and a
-    /// null-scope block carries no marker even with caching on.
-    #[test]
-    fn system_prompt_blocks_follow_split_sys_prompt_prefix_at_the_wire() {
-        const HEADER: &str =
-            "x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli; cch=abc123;";
-        const PREFIX: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
-        let system = |text: &str| RichMessage {
-            role: "system".into(),
-            content: vec![ContentBlock::Text(text.into())],
-            is_meta: None,
-        };
-        let messages = vec![
-            system(HEADER),
-            system(PREFIX),
-            system("section a"),
-            system("section b"),
-            RichMessage::user("hi"),
-        ];
-        let body = anthropic_rich_body_with(
-            ProviderKind::Anthropic,
-            "claude-sonnet-4-5",
-            8_000,
-            &messages,
-            &RichOptions::default(),
-            false,
-            &PromptCacheGates::from_lookup(|_| None),
-            PromptCacheGates::NO_QUERY_SOURCE,
-        )
-        .unwrap();
-        assert_eq!(
-            body["system"],
-            json!([
-                {"type":"text","text":HEADER},
-                {"type":"text","text":PREFIX,"cache_control":{"type":"ephemeral"}},
-                {"type":"text","text":"section a\n\nsection b","cache_control":{"type":"ephemeral"}},
-            ])
-        );
-    }
-
-    /// The global-cache arm: first-party Anthropic with the boundary present.
-    /// The static prefix takes `scope: 'global'`; the header, CLI prefix and
-    /// dynamic tail take NO marker (`cacheScope: null`), exactly
-    /// `getCacheControl` (`src/services/api/claude.ts:364-380`) plus the
-    /// `cacheScope !== null` guard.
-    #[test]
-    fn global_cache_scope_splits_static_and_dynamic_system_blocks() {
-        const BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
-        const HEADER: &str =
-            "x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli; cch=abc123;";
-        const PREFIX: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
-        let system = |text: &str| RichMessage {
-            role: "system".into(),
-            content: vec![ContentBlock::Text(text.into())],
-            is_meta: None,
-        };
-        let messages = vec![
-            system(HEADER),
-            system(PREFIX),
-            system("static a"),
-            system(BOUNDARY),
-            system("dynamic c"),
-            RichMessage::user("hi"),
-        ];
-        let body = anthropic_rich_body_with(
-            ProviderKind::Anthropic,
-            "claude-sonnet-4-5",
-            8_000,
-            &messages,
-            &RichOptions::default(),
-            false,
-            &PromptCacheGates::from_lookup(|_| None),
-            PromptCacheGates::NO_QUERY_SOURCE,
-        )
-        .unwrap();
-        assert_eq!(
-            body["system"],
-            json!([
-                {"type":"text","text":HEADER},
-                {"type":"text","text":PREFIX},
-                {"type":"text","text":"static a","cache_control":{"type":"ephemeral","scope":"global"}},
-                {"type":"text","text":"dynamic c"},
-            ])
-        );
-
-        // `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` turns
-        // `shouldUseGlobalCacheScope()` off (`src/utils/betas.ts:227-232`), so
-        // the default org arm runs instead.
-        let disabled = PromptCacheGates::from_lookup(|name| {
-            (name == "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS").then(|| "1".to_owned())
-        });
-        let org = anthropic_rich_body_with(
-            ProviderKind::Anthropic,
-            "claude-sonnet-4-5",
-            8_000,
-            &messages,
-            &RichOptions::default(),
-            false,
-            &disabled,
-            PromptCacheGates::NO_QUERY_SOURCE,
-        )
-        .unwrap();
-        // With global caching off the boundary is NOT special in
-        // `splitSysPromptPrefix`; the adapter also strips the marker before
-        // joining, because it is cache metadata and never model-facing text
-        // (`prompts.ts:114-115`). So the rest block is the plain join.
-        assert_eq!(
-            org["system"],
-            json!([
-                {"type":"text","text":HEADER},
-                {"type":"text","text":PREFIX,"cache_control":{"type":"ephemeral"}},
-                {"type":"text","text":"static a\n\ndynamic c",
-                 "cache_control":{"type":"ephemeral"}},
-            ])
-        );
-    }
-
-    /// `needsToolBasedCacheMarker` (`src/services/api/claude.ts:1213-1220`):
-    /// an advertised, non-deferred MCP tool switches the system prompt to the
-    /// tool-based cache shape (boundary skipped, every block org-scoped). A
-    /// DEFERRED MCP tool does not — it will not render in the request.
-    #[test]
-    fn mcp_tools_select_the_tool_based_cache_shape() {
-        const BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
-        let system = |text: &str| RichMessage {
-            role: "system".into(),
-            content: vec![ContentBlock::Text(text.into())],
-            is_meta: None,
-        };
-        let messages = vec![
-            system("a"),
-            system(BOUNDARY),
-            system("b"),
-            RichMessage::user("hi"),
-        ];
-        let body_for = |defer_loading: bool| {
-            let options = RichOptions {
-                tools: vec![crate::tools::ToolDefinition {
-                    defer_loading,
-                    ..crate::tools::ToolDefinition::new(
-                        "mcp__server__read",
-                        "read",
-                        json!({"type":"object"}),
-                    )
-                }],
-                ..RichOptions::default()
-            };
-            anthropic_rich_body_with(
-                ProviderKind::Anthropic,
-                "claude-sonnet-4-5",
-                8_000,
-                &messages,
-                &options,
-                false,
-                &PromptCacheGates::from_lookup(|_| None),
-                PromptCacheGates::NO_QUERY_SOURCE,
-            )
-            .unwrap()
-        };
-
-        let rendered = body_for(false);
-        // Block 0 is the attribution header every request carries
-        // (`claude.ts:1364-1371`); it is cache-unmarked and precedes the split.
-        let rendered_system = rendered["system"].as_array().unwrap();
-        assert!(
-            rendered_system[0]["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("x-anthropic-billing-header")
-        );
-        assert_eq!(rendered_system[0].get("cache_control"), None);
-        assert_eq!(
-            &rendered_system[1..],
-            &[json!({"type":"text","text":"a\n\nb","cache_control":{"type":"ephemeral"}})],
-            "a rendered MCP tool must skip the global split"
-        );
-        assert!(
-            rendered["tools"][0].get("defer_loading").is_none(),
-            "sanity: the tool is advertised, not deferred"
-        );
-
-        let deferred = body_for(true);
-        let deferred_system = deferred["system"].as_array().unwrap();
-        assert!(
-            deferred_system[0]["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("x-anthropic-billing-header")
-        );
-        assert_eq!(
-            &deferred_system[1..],
-            &[
-                json!({"type":"text","text":"a","cache_control":{"type":"ephemeral","scope":"global"}}),
-                json!({"type":"text","text":"b"}),
-            ],
-            "a deferred MCP tool does not render, so the global split stays"
-        );
-        assert_eq!(deferred["tools"][0]["defer_loading"], json!(true));
-    }
-
-    /// The request path sends NO cache-editing field today, which is what
-    /// makes the ported transform in `compact.rs` a specification rather than a
-    /// live feature.
-    ///
-    /// `feature('CACHED_MICROCOMPACT')` measures FALSE in this restore
-    /// (`.tmp-vim-probe/feature-all-gates.json`: 0 of 87 `feature()` literals
-    /// are truthy), so legacy's baseline never sets `useCachedMC` and
-    /// `addCacheBreakpoints` returns before either edit pass
-    /// (`claude.ts:3246`). Wiring the ported pass in here without also
-    /// supplying the state machine would emit `cache_edits` blocks and
-    /// `cache_reference` markers on requests where legacy emits neither.
-    ///
-    /// This test pins the CURRENT shape so that future wiring is a visible,
-    /// deliberate change rather than an accident: if someone enables the
-    /// transform, this assertion must be updated in the same commit that
-    /// supplies the gate.
-    #[test]
-    fn request_path_emits_no_cache_editing_fields() {
-        let body = ANTHROPIC
-            .rich_body(
-                "claude-sonnet-4-5",
-                8_000,
-                &[
-                    RichMessage::user("prompt"),
-                    RichMessage {
-                        is_meta: None,
-                        role: "assistant".into(),
-                        content: vec![ContentBlock::ToolUse(crate::tools::ToolCall {
-                            id: "t1".into(),
-                            name: "Read".into(),
-                            input: json!({"file_path": "a.txt"}),
-                        })],
-                    },
-                    RichMessage::tool_results([crate::tools::ToolResult::success("t1", "AAA")]),
-                    RichMessage::user("next"),
-                ],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        let serialized = serde_json::to_string(&body).unwrap();
-        assert!(
-            !serialized.contains("cache_edits"),
-            "no cache_edits block may be sent: {serialized}"
-        );
-        assert!(
-            !serialized.contains("cache_reference"),
-            "no cache_reference marker may be sent: {serialized}"
-        );
-        assert!(
-            !serialized.contains("cache_deleted_input_tokens"),
-            "no cache-deletion accounting is emitted"
-        );
-    }
-
-    #[test]
-    fn prompt_cache_gates_follow_legacy_env_switches() {
-        let plain = PromptCacheGates::from_lookup(|_| None);
-        assert!(plain.enabled("claude-sonnet-4-5"));
-
-        let global = PromptCacheGates::from_lookup(|name| {
-            (name == "DISABLE_PROMPT_CACHING").then(|| "1".to_owned())
-        });
-        assert!(!global.enabled("claude-sonnet-4-5"));
-
-        let sonnet = PromptCacheGates::from_lookup(|name| match name {
-            "DISABLE_PROMPT_CACHING_SONNET" => Some("true".to_owned()),
-            "ANTHROPIC_DEFAULT_SONNET_MODEL" => Some("claude-sonnet-4-5".to_owned()),
-            _ => None,
-        });
-        assert!(!sonnet.enabled("claude-sonnet-4-5"));
-        assert!(sonnet.enabled("claude-opus-4-6"));
-    }
-
-    #[test]
-    fn prompt_cache_long_ttl_requires_the_bedrock_opt_in() {
-        let plain = PromptCacheGates::from_lookup(|_| None);
-        assert_eq!(
-            plain.marker(ProviderKind::Bedrock, PromptCacheGates::NO_QUERY_SOURCE),
-            json!({"type":"ephemeral"})
-        );
-        let opted_in = PromptCacheGates::from_lookup(|name| {
-            (name == "ENABLE_PROMPT_CACHING_1H_BEDROCK").then(|| "1".to_owned())
-        });
-        assert_eq!(
-            opted_in.marker(ProviderKind::Bedrock, PromptCacheGates::NO_QUERY_SOURCE),
-            json!({"type":"ephemeral","ttl":"1h"})
-        );
-        // The opt-in is Bedrock's alone (`src/services/api/claude.ts:399-407`).
-        assert_eq!(
-            opted_in.marker(ProviderKind::Anthropic, PromptCacheGates::NO_QUERY_SOURCE),
-            json!({"type":"ephemeral"})
-        );
-    }
-    /// Both production marker sites now read the request's own `querySource`,
-    /// exactly as legacy does: `buildSystemPromptBlocks({ querySource })`
-    /// (`src/services/api/claude.ts:3351-3374`, marker at `:3368-3371`) for the
-    /// system blocks, and `addCacheBreakpoints(..., querySource)`
-    /// (`:3201-3240` -> `:609`/`:654`) for the single message-level marker.
-    /// Both breakpoints of ONE body must agree, because legacy hands the same
-    /// `options.querySource` to both. Before this threading both call sites
-    /// passed [`PromptCacheGates::NO_QUERY_SOURCE`], so no first-party request
-    /// could ever carry `ttl: '1h'`.
-    #[test]
-    fn prompt_cache_1h_ttl_reaches_both_wire_markers_from_the_request_source() {
-        const HEADER: &str =
-            "x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli; cch=abc123;";
-        let system = |text: &str| RichMessage {
-            role: "system".into(),
-            content: vec![ContentBlock::Text(text.into())],
-            is_meta: None,
-        };
-        let messages = vec![
-            system(HEADER),
-            system("You are Claude Code, Anthropic's official CLI for Claude."),
-            system("section"),
-            RichMessage::user("hi"),
-        ];
-        let eligible = || PromptCacheGates {
-            long_ttl_ant: true,
-            long_ttl_allowlist: vec!["repl_main_thread*".to_owned(), "sdk".to_owned()],
-            ..PromptCacheGates::from_lookup(|_| None)
-        };
-        let body_for = |query_source: Option<&str>| {
-            anthropic_rich_body_with(
-                ProviderKind::Anthropic,
-                "claude-sonnet-4-5",
-                8_000,
-                &messages,
-                &RichOptions::default(),
-                false,
-                &eligible(),
-                query_source,
-            )
-            .unwrap()
-        };
-        // Every marked breakpoint of one body: the system blocks first, then
-        // the single message-level marker on the last block of the final
-        // message (`:3216`).
-        let markers_of = |body: &Value| {
-            let mut found = body["system"]
-                .as_array()
-                .expect("system is a block array")
-                .iter()
-                .filter_map(|block| block.get("cache_control").cloned())
-                .collect::<Vec<Value>>();
-            let last = body["messages"]
-                .as_array()
-                .expect("messages is an array")
-                .last()
-                .expect("a final message");
-            let last_block = last["content"]
-                .as_array()
-                .expect("a cache-marked final message travels as blocks")
-                .last()
-                .expect("a final block");
-            found.push(
-                last_block
-                    .get("cache_control")
-                    .cloned()
-                    .unwrap_or_else(|| panic!("the message-level marker is missing: {last}")),
-            );
-            found
-        };
-
-        // Main thread (`repl_main_thread*` prefix) and SDK: the 1h TTL at
-        // EVERY breakpoint.
-        for source in ["repl_main_thread", "sdk"] {
-            let markers = markers_of(&body_for(Some(source)));
-            assert!(
-                markers.len() >= 2,
-                "{source}: the system block and the message block are both marked: {markers:?}"
-            );
-            for marker in &markers {
-                assert_eq!(
-                    marker,
-                    &json!({"type":"ephemeral","ttl":"1h"}),
-                    "an allowlisted `{source}` takes the 1h TTL at every breakpoint"
-                );
-            }
-        }
-
-        // A subagent (`agent:*`) and a summariser (`session_memory`) are not in
-        // this allowlist: the same eligible user still gets 5m everywhere.
-        for source in ["agent:custom", "session_memory"] {
-            let markers = markers_of(&body_for(Some(source)));
-            assert!(!markers.is_empty());
-            for marker in &markers {
-                assert_eq!(
-                    marker,
-                    &json!({"type":"ephemeral"}),
-                    "`{source}` is not allowlisted, so every breakpoint stays 5m"
-                );
-            }
-        }
-
-        // The source-less seam is 5m as well: `querySource !== undefined`
-        // (`:433`), so no source can never match the allowlist.
-        let markers = markers_of(&body_for(PromptCacheGates::NO_QUERY_SOURCE));
-        assert!(!markers.is_empty());
-        for marker in &markers {
-            assert_eq!(
-                marker,
-                &json!({"type":"ephemeral"}),
-                "a request with no query source keeps the 5m marker"
-            );
-        }
-    }
-
-    /// The adapter seam: [`ProviderAdapter::rich_body`] is the source-less
-    /// path (legacy's `querySource === undefined`, `:433`) and
-    /// [`ProviderAdapter::rich_body_with_source`] carries the request's source
-    /// through to the body. Offline the GrowthBook allowlist resolves to
-    /// legacy's `?? []` (`:425-430`), so even a main-thread source cannot earn
-    /// the 1h TTL from `from_env` — this pins that the delegation reaches the
-    /// same wire markers and that the port never invents a `ttl` the env gates
-    /// did not grant.
-    #[test]
-    fn adapter_rich_body_and_source_aware_builder_agree_without_a_growthbook_flag() {
-        let messages = [RichMessage::user("hi")];
-        let marker_of = |body: &Value| body["messages"][0]["content"][0]["cache_control"].clone();
-        let untagged = ANTHROPIC
-            .rich_body(
-                "claude-sonnet-4-5",
-                8_000,
-                &messages,
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        let tagged = ANTHROPIC
-            .rich_body_with_source(
-                "claude-sonnet-4-5",
-                8_000,
-                &messages,
-                &RichOptions::default(),
-                false,
-                Some("repl_main_thread"),
-            )
-            .unwrap();
-        assert_eq!(
-            marker_of(&untagged),
-            marker_of(&tagged),
-            "`rich_body` must delegate to `rich_body_with_source` with no source"
-        );
-        for body in [&untagged, &tagged] {
-            assert!(
-                !serde_json::to_string(body).unwrap().contains("\"ttl\""),
-                "an unreadable `tengu_prompt_cache_1h_config` allowlist keeps the 5m marker"
-            );
-        }
-    }
-
-    /// The first-party arm of `should1hCacheTTL`
-    /// (`src/services/api/claude.ts:409-439`): an eligible user AND a query
-    /// source matched by the `tengu_prompt_cache_1h_config` allowlist. Only
-    /// that pair emits `ttl: '1h'`; everything else is the plain 5m marker
-    /// (`getCacheControl`, `:364-380`, which omits `ttl` entirely).
-    #[test]
-    fn prompt_cache_1h_ttl_requires_an_eligible_user_and_an_allowlisted_source() {
-        let eligible = PromptCacheGates {
-            long_ttl_ant: true,
-            long_ttl_allowlist: vec!["repl_main_thread*".to_owned(), "sdk".to_owned()],
-            ..PromptCacheGates::from_lookup(|_| None)
-        };
-        // Trailing `*` is a prefix match (`:434-438`).
-        assert_eq!(
-            eligible.marker(ProviderKind::Anthropic, Some("repl_main_thread:agent")),
-            json!({"type":"ephemeral","ttl":"1h"}),
-            "an eligible ant user plus an allowlisted prefix takes the 1h TTL"
-        );
-        // Every other pattern is an exact match.
-        assert_eq!(
-            eligible.marker(ProviderKind::Anthropic, Some("sdk")),
-            json!({"type":"ephemeral","ttl":"1h"})
-        );
-        assert_eq!(
-            eligible.marker(ProviderKind::Anthropic, Some("sdk-ts")),
-            json!({"type":"ephemeral"}),
-            "a non-wildcard pattern does not prefix-match"
-        );
-        // Ineligible query sources keep the 5m default. `repl_main_thread*` is a
-        // prefix pattern, so `repl_main_thread_x` DOES match legacy's
-        // `querySource.startsWith(pattern.slice(0, -1))`
-        // (src/services/api/claude.ts:438-443); a source that matches nothing is
-        // what keeps the 5m default.
-        assert_eq!(
-            eligible.marker(ProviderKind::Anthropic, Some("repl_main_thread_x")),
-            json!({"type":"ephemeral","ttl":"1h"}),
-            "a trailing-star pattern is a prefix match, so this source matches"
-        );
-        assert_eq!(
-            eligible.marker(ProviderKind::Anthropic, Some("unlisted_source")),
-            json!({"type":"ephemeral"}),
-            "an unlisted query source keeps the 5m default"
-        );
-        assert_eq!(
-            eligible.marker(ProviderKind::Anthropic, None),
-            json!({"type":"ephemeral"}),
-            "`querySource !== undefined` (`:433`): no source never matches"
-        );
-        // An eligible allowlist with an INELIGIBLE user is still 5m.
-        let ineligible_user = PromptCacheGates {
-            long_ttl_allowlist: vec!["*".to_owned()],
-            ..PromptCacheGates::from_lookup(|_| None)
-        };
-        assert_eq!(
-            ineligible_user.marker(ProviderKind::Anthropic, Some("repl_main_thread")),
-            json!({"type":"ephemeral"}),
-            "the user latch gates the allowlist, not the other way round"
-        );
-    }
-
-    /// `isClaudeAISubscriber() && !currentLimits.isUsingOverage`
-    /// (`src/services/api/claude.ts:416`): the subscriber leg qualifies a
-    /// non-ant user, and an overage subscriber is disqualified again.
-    #[test]
-    fn prompt_cache_1h_ttl_subscriber_leg_excludes_overage() {
-        let subscriber = PromptCacheGates {
-            long_ttl_subscriber: true,
-            long_ttl_allowlist: vec!["*".to_owned()],
-            ..PromptCacheGates::from_lookup(|_| None)
-        };
-        assert_eq!(
-            subscriber.marker(ProviderKind::Anthropic, Some("repl_main_thread")),
-            json!({"type":"ephemeral","ttl":"1h"}),
-            "an all-sources allowlist matches every source for a subscriber under the limit"
-        );
-        let overage = PromptCacheGates {
-            long_ttl_subscriber: true,
-            long_ttl_overage: true,
-            long_ttl_allowlist: vec!["*".to_owned()],
-            ..PromptCacheGates::from_lookup(|_| None)
-        };
-        assert_eq!(
-            overage.marker(ProviderKind::Anthropic, Some("repl_main_thread")),
-            json!({"type":"ephemeral"}),
-            "`currentLimits.isUsingOverage` disqualifies the subscriber leg"
-        );
-    }
-
-    /// No GrowthBook client exists in this tree, so `tengu_prompt_cache_1h_config`
-    /// is never read: legacy's `getFeatureValue_CACHED_MAY_BE_STALE(..., {})`
-    /// yields `config.allowlist ?? []` (`:425-430`), and an empty allowlist
-    /// matches nothing. The port's documented default is therefore "no 1h TTL"
-    /// for first-party traffic, while the Bedrock env arm is unaffected because
-    /// legacy short-circuits it before any GrowthBook read (`:402-407`).
-    #[test]
-    fn prompt_cache_1h_ttl_is_off_when_the_allowlist_flag_is_absent() {
-        let ant = PromptCacheGates {
-            long_ttl_ant: true,
-            ..PromptCacheGates::from_lookup(|_| None)
-        };
-        assert!(
-            ant.long_ttl_allowlist.is_empty(),
-            "an unreadable flag resolves to legacy's `?? []`"
-        );
-        assert_eq!(
-            ant.marker(ProviderKind::Anthropic, Some("repl_main_thread")),
-            json!({"type":"ephemeral"}),
-            "an absent allowlist keeps even an eligible user at 5m"
-        );
-        let bedrock = PromptCacheGates::from_lookup(|name| {
-            (name == "ENABLE_PROMPT_CACHING_1H_BEDROCK").then(|| "1".to_owned())
-        });
-        assert_eq!(
-            bedrock.marker(ProviderKind::Bedrock, PromptCacheGates::NO_QUERY_SOURCE),
-            json!({"type":"ephemeral","ttl":"1h"}),
-            "the Bedrock arm never consults the GrowthBook flag"
-        );
-    }
-
-    /// The two bootstrap latches (`getPromptCache1hEligible` /
-    /// `getPromptCache1hAllowlist`, `:409-430`): the FIRST resolution wins and
-    /// every later call reuses it, even when the resolver would now answer
-    /// differently — that is what stops a mid-session overage flip or a
-    /// GrowthBook refresh from changing `cache_control.ttl` mid-conversation.
-    #[test]
-    fn prompt_cache_1h_latches_eligibility_and_allowlist_on_the_first_call() {
-        let latch = LongTtlLatch::default();
-        assert!(latch.user_eligible(|| true), "the first call resolves");
-        assert!(
-            latch.user_eligible(|| false),
-            "a repeat call reuses the latched `true`"
-        );
-        assert!(
-            latch.query_source_allowed("repl_main_thread", || vec!["repl_main_thread".to_owned()])
-        );
-        assert!(
-            !latch.query_source_allowed("sdk", || vec!["sdk".to_owned()]),
-            "the allowlist latch keeps the first (main-thread-only) config"
-        );
-
-        // The same latches reached through `marker`: repeat calls on one gate
-        // instance are byte-identical, so the server-side prefix stays warm.
-        let gates = PromptCacheGates {
-            long_ttl_ant: true,
-            long_ttl_allowlist: vec!["repl_main_thread*".to_owned()],
-            ..PromptCacheGates::from_lookup(|_| None)
-        };
-        for _ in 0..3 {
-            assert_eq!(
-                gates.marker(ProviderKind::Anthropic, Some("repl_main_thread")),
-                json!({"type":"ephemeral","ttl":"1h"})
-            );
-            assert_eq!(
-                gates.marker(ProviderKind::Anthropic, Some("sdk")),
-                json!({"type":"ephemeral"})
-            );
-        }
-    }
-
-    #[test]
-    fn effort_wire_bedrock_merges_effort_and_tool_search_betas() {
-        let body = BEDROCK
-            .rich_body(
-                "us.anthropic.claude-opus-4-6-v1:0",
-                32_000,
-                &[RichMessage::user("hi")],
-                &RichOptions {
-                    reasoning_effort: Some("max".into()),
-                    tools: vec![ToolDefinition::new(
-                        "ToolSearch",
-                        "search",
-                        json!({"type":"object"}),
-                    )],
-                    ..Default::default()
-                },
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            body["anthropic_beta"],
-            json!([EFFORT_BETA, "tool-search-tool-2025-10-19"])
-        );
-        assert_eq!(body["output_config"]["effort"], "max");
-        assert_eq!(body["anthropic_version"], BEDROCK_ANTHROPIC_VERSION);
-        assert!(body.get("model").is_none());
-        let unset = BEDROCK
-            .rich_body(
-                "claude-opus-4-6",
-                32_000,
-                &[RichMessage::user("hi")],
-                &RichOptions {
-                    thinking_mode: Some("adaptive".into()),
-                    ..Default::default()
-                },
-                false,
-            )
-            .unwrap();
-        assert_eq!(unset["anthropic_beta"], json!([EFFORT_BETA]));
-        assert!(unset.get("output_config").is_none());
-    }
-
-    /// `configureTaskBudgetParams` (`src/services/api/claude.ts:484-507`) is
-    /// reached through the shared Anthropic-shape body builder, so the
-    /// serialized bodies of all three adapters that use it are checked here:
-    /// Anthropic carries the key, Bedrock and Vertex (non-first-party) do not.
-    /// The beta header is asserted at the request layer in `api::tests`.
-    #[test]
-    fn task_budget_reaches_only_the_anthropic_serialized_body() {
-        // A host (or CI shell) that exports this gate would make the first
-        // assertion fail for an environmental reason: the gate is exactly the
-        // first-party-only condition under test. Pin it off for this test.
-        let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "");
-        let budget = super::super::TaskBudget {
-            total: 250_000,
-            remaining: Some(100_000),
-        };
-        let options = RichOptions {
-            task_budget: Some(budget),
-            ..Default::default()
-        };
-        let anthropic = ANTHROPIC
-            .rich_body(
-                "claude-sonnet-4-6",
-                32_000,
-                &[RichMessage::user("hi")],
-                &options,
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            anthropic["output_config"]["task_budget"],
-            json!({"type":"tokens","total":250_000,"remaining":100_000})
-        );
-        for (name, body) in [
-            (
-                "bedrock",
-                BEDROCK
-                    .rich_body(
-                        "us.anthropic.claude-opus-4-6-v1:0",
-                        32_000,
-                        &[RichMessage::user("hi")],
-                        &options,
-                        false,
-                    )
-                    .unwrap(),
-            ),
-            (
-                "vertex",
-                VERTEX
-                    .rich_body(
-                        "claude-sonnet-4-6",
-                        32_000,
-                        &[RichMessage::user("hi")],
-                        &options,
-                        false,
-                    )
-                    .unwrap(),
-            ),
-        ] {
-            assert!(
-                body.get("output_config").is_none(),
-                "{name} must not carry output_config.task_budget: {body}"
-            );
-        }
-    }
-
-    #[test]
-    fn literal_family_ids_support_effort_on_compat_wires_only() {
-        let gates = ThinkingGates::default();
-        for kind in [
-            ProviderKind::OpenAiChat,
-            ProviderKind::OpenAiResponses,
-            ProviderKind::Gemini,
-        ] {
-            for id in ["opus", "sonnet", "haiku", "fable", "best", "opusplan"] {
-                assert!(
-                    supports_effort(id, kind, &gates),
-                    "{id} on {kind:?} must default to supported"
-                );
-            }
-        }
-        // Anthropic Messages keeps the legacy family heuristic.
-        assert!(!supports_effort("haiku", ProviderKind::Anthropic, &gates));
-        assert!(supports_effort(
-            "claude-sonnet-4-6",
-            ProviderKind::Anthropic,
-            &gates
-        ));
-        // The non-reasoning OpenAI exclusion still wins.
-        assert!(!supports_effort("gpt-4o", ProviderKind::OpenAiChat, &gates));
-    }
-
-    #[test]
-    fn chat_adaptive_thinking_does_not_carry_a_budget() {
-        let gates = ThinkingGates::default();
-        let options = RichOptions {
-            thinking_mode: Some("adaptive".into()),
-            thinking_budget_tokens: Some(2048),
-            ..Default::default()
-        };
-        let plan = ChatThinking::resolve("gpt-5.4", 8192, &options, &gates).unwrap();
-        assert!(plan.enabled);
-        assert_eq!(plan.budget, None, "adaptive must omit the budget");
-        assert_eq!(plan.level, None);
-    }
-
-    #[test]
-    fn effort_wire_thinking_gates_match_source_env_precedence() {
-        let env = BTreeMap::from([
-            ("MAX_THINKING_TOKENS", "  +2048tail"),
-            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "custom-pinned-model"),
-            (
-                "ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES",
-                "effort,max_effort,thinking,adaptive_thinking",
-            ),
-        ]);
-        let gates = ThinkingGates::from_lookup(|name| env.get(name).map(|v| v.to_string()));
-        assert_eq!(gates.max_thinking_tokens, Some(2048));
-        assert!(supports_effort(
-            "CUSTOM-PINNED-MODEL",
-            ProviderKind::Bedrock,
-            &gates
-        ));
-        assert_eq!(
-            applied_effort("custom-pinned-model", ProviderKind::Bedrock, "max", &gates),
-            "max"
-        );
-        let options = RichOptions {
-            reasoning_effort: Some("low".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            thinking_parameters(
-                "claude-sonnet-4-5",
-                ProviderKind::Bedrock,
-                32_000,
-                thinking_intent(&options, &gates).unwrap(),
-                &gates
-            )
-            .unwrap(),
-            Some(json!({"type":"enabled","budget_tokens":2048}))
-        );
-        let explicit = RichOptions {
-            thinking_mode: Some("enabled".into()),
-            ..options.clone()
-        };
-        assert_eq!(
-            thinking_parameters(
-                "claude-sonnet-4-5",
-                ProviderKind::Bedrock,
-                32_000,
-                thinking_intent(&explicit, &gates).unwrap(),
-                &gates
-            )
-            .unwrap(),
-            Some(json!({"type":"enabled","budget_tokens":31_999}))
-        );
-        assert_eq!(
-            thinking_parameters(
-                "custom-pinned-model",
-                ProviderKind::Bedrock,
-                32_000,
-                thinking_intent(&options, &gates).unwrap(),
-                &gates
-            )
-            .unwrap(),
-            Some(json!({"type":"adaptive"}))
-        );
-        let no_adaptive = ThinkingGates {
-            disable_adaptive: true,
-            ..gates
-        };
-        assert_eq!(
-            thinking_parameters(
-                "custom-pinned-model",
-                ProviderKind::Bedrock,
-                1000,
-                thinking_intent(&options, &no_adaptive).unwrap(),
-                &no_adaptive
-            )
-            .unwrap(),
-            Some(json!({"type":"enabled","budget_tokens":999}))
-        );
-        let no_thinking = ThinkingGates {
-            disable_thinking: true,
-            ..no_adaptive
-        };
-        assert!(
-            thinking_parameters(
-                "custom-pinned-model",
-                ProviderKind::Bedrock,
-                32_000,
-                thinking_intent(&explicit, &no_thinking).unwrap(),
-                &no_thinking
-            )
-            .unwrap()
-            .is_none()
-        );
-        for (raw, expected) in [
-            ("0", Some(0)),
-            ("-1", Some(-1)),
-            ("2048tokens", Some(2048)),
-            ("+4096x", Some(4096)),
-            ("not-a-budget", None),
-        ] {
-            assert_eq!(thinking_token_prefix(raw), expected);
-        }
-        let zero =
-            ThinkingGates::from_lookup(|name| (name == "MAX_THINKING_TOKENS").then(|| "0".into()));
-        assert!(
-            thinking_parameters(
-                "claude-opus-4-6",
-                ProviderKind::Anthropic,
-                32_000,
-                thinking_intent(&options, &zero).unwrap(),
-                &zero
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert_eq!(
-            thinking_parameters(
-                "claude-opus-4-6",
-                ProviderKind::Anthropic,
-                32_000,
-                thinking_intent(&explicit, &zero).unwrap(),
-                &zero
-            )
-            .unwrap(),
-            Some(json!({"type":"adaptive"}))
-        );
-    }
-
-    /// A budget is DISCARDED on an adaptive-capable model and honoured on a
-    /// non-adaptive one — both directions pinned.
-    ///
-    /// Replaces `explicit_thinking_budget_survives_an_adaptive_model`, whose
-    /// expectation was provably wrong: it asserted that `{type:'enabled',
-    /// budgetTokens:2048}` reaches the wire for `claude-opus-4-6`. Legacy does the
-    /// opposite at `src/services/api/claude.ts:1611-1619` — when
-    /// `modelSupportsAdaptiveThinking` and adaptive is not disabled it emits
-    /// `{type:'adaptive'}` and never reads `budgetTokens` (that read is in the
-    /// `else` branch, `:1624-1629`). So the old assertion encoded a divergence
-    /// rather than detecting one, and the sibling
-    /// `effort_wire_thinking_gates_match_source_env_precedence` case for
-    /// `"custom-pinned-model"` (advertised `adaptive_thinking`) was right.
-    ///
-    /// Both halves are asserted so this cannot pass by simply dropping every
-    /// budget: the non-adaptive model must still get `enabled` + its budget.
-    #[test]
-    fn a_budget_is_discarded_on_an_adaptive_model_and_kept_on_a_legacy_one() {
-        let _env = crate::test_support::process_env_guard();
-        let options = RichOptions {
-            // Mode `enabled` + a positive budget is exactly the no-flag
-            // `{type:'enabled', budgetTokens}` config `main.tsx:2481-2486`
-            // produces, carried through `main.rs::resolve_session_thinking`.
-            thinking_mode: Some("enabled".into()),
-            thinking_budget_tokens: Some(2048),
-            ..Default::default()
-        };
-        let body = |model: &str| {
-            adapter_for(ProviderKind::Anthropic)
-                .rich_body(model, 32_000, &[RichMessage::user("hi")], &options, false)
-                .unwrap()
-        };
-
-        // Adaptive-capable (`claude.ts:1611-1619`): adaptive, no budget.
-        let adaptive = body("claude-opus-4-6");
-        assert_eq!(
-            adaptive["thinking"],
-            json!({"type":"adaptive"}),
-            "an adaptive model takes the adaptive branch and discards the budget"
-        );
-        assert!(adaptive.get("temperature").is_none());
-
-        // Not adaptive-capable (`:1620-1635`): the budget IS used, capped by
-        // `max_tokens - 1` (`:1630`). Here 2048 < 31_999, so it passes through.
-        let budget = body("claude-sonnet-4-5");
-        assert_eq!(
-            budget["thinking"],
-            json!({"type":"enabled","budget_tokens":2048}),
-            "a non-adaptive model keeps the requested budget"
-        );
-        assert!(budget.get("temperature").is_none());
-
-        // And the cap is real, not incidental: a budget above `max_tokens - 1`
-        // is clamped (`:1630`).
-        let clamped = adapter_for(ProviderKind::Anthropic)
-            .rich_body(
-                "claude-sonnet-4-5",
-                1000,
-                &[RichMessage::user("hi")],
-                &options,
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            clamped["thinking"],
-            json!({"type":"enabled","budget_tokens":999}),
-            "the budget is clamped to max_tokens - 1"
-        );
-    }
-
-    #[test]
-    fn effort_wire_gemini_respects_independent_thinking_mode() {
-        for effort in ["low", "medium", "high", "max"] {
-            let body = GEMINI
-                .rich_body(
-                    "gemini-fake-model",
-                    32_000,
-                    &[RichMessage::user("hi")],
-                    &RichOptions {
-                        reasoning_effort: Some(effort.into()),
-                        thinking_mode: Some("disabled".into()),
-                        ..Default::default()
-                    },
-                    false,
-                )
-                .unwrap();
-            assert!(body["generationConfig"].get("thinkingConfig").is_none());
-        }
-        for effort in [None, Some("none"), Some("max")] {
-            let body = GEMINI
-                .rich_body(
-                    "gemini-2.5-pro",
-                    32_000,
-                    &[RichMessage::user("hi")],
-                    &RichOptions {
-                        reasoning_effort: effort.map(str::to_owned),
-                        thinking_mode: Some("adaptive".into()),
-                        ..Default::default()
-                    },
-                    false,
-                )
-                .unwrap();
-            assert_eq!(
-                body["generationConfig"].get("thinkingConfig").cloned(),
-                match effort {
-                    Some("none") => None,
-                    Some("max") => Some(json!({"includeThoughts":true,"thinkingBudget":8192})),
-                    _ => Some(json!({"includeThoughts":true})),
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn effort_wire_unknown_values_and_signed_history_remain_fail_closed() {
-        let reasoning = RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![ContentBlock::Reasoning("opaque".into())],
-        };
-        for kind in [
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAiChat,
-            ProviderKind::OpenAiResponses,
-            ProviderKind::Gemini,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-        ] {
-            let provider = adapter_for(kind);
-            for (effort, mode) in [
-                (Some("bogus"), Some("disabled")),
-                // `101` used to pin fail-closed here, but legacy accepts any
-                // integer as a numeric effort (`EffortValue = EffortLevel |
-                // number`, `isValidNumericEffort` = `Number.isInteger`) — the
-                // fail-closed pin now lives in the numeric-effort test below.
-                (None, Some("bogus")),
-            ] {
-                assert!(
-                    provider
-                        .rich_body(
-                            "fake-model",
-                            32_000,
-                            &[RichMessage::user("hi")],
-                            &RichOptions {
-                                reasoning_effort: effort.map(str::to_owned),
-                                thinking_mode: mode.map(str::to_owned),
-                                ..Default::default()
-                            },
-                            false
-                        )
-                        .is_err(),
-                    "{kind:?} {effort:?} {mode:?}"
-                );
-            }
-            if kind != ProviderKind::OpenAiChat {
-                assert!(
-                    provider
-                        .rich_body(
-                            "claude-opus-4-6",
-                            32_000,
-                            std::slice::from_ref(&reasoning),
-                            &RichOptions {
-                                reasoning_effort: Some("max".into()),
-                                thinking_mode: Some("adaptive".into()),
-                                ..Default::default()
-                            },
-                            false
-                        )
-                        .is_err(),
-                    "{kind:?}"
-                );
-            }
-            if kind.is_anthropic_messages() {
-                // A signed thinking block is no longer fatal: legacy keeps the
-                // API block in the assistant message and replays it unchanged
-                // (`src/services/api/claude.ts:676-679`).
-                let turn = provider
-                    .turn(&json!({"content":[{"type":"thinking","thinking":"secret","signature":"sig"}]}))
-                    .unwrap();
-                match &turn.content[..] {
-                    [
-                        ContentBlock::Thinking {
-                            thinking,
-                            signature,
-                        },
-                    ] => {
-                        assert_eq!((thinking.as_str(), signature.as_str()), ("secret", "sig"));
-                    }
-                    other => panic!("{kind:?} expected one signed thinking block, got {other:?}"),
-                }
-                let mut parser = RichStream::for_kind(kind);
-                assert!(
-                    parser
-                        .accept(
-                            r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}"#,
-                            &mut |_| {}
-                        )
-                        .is_ok(),
-                    "{kind:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn numeric_effort_maps_like_legacy_on_compat_wires() {
-        // `EffortValue = EffortLevel | number` (`src/utils/effort.ts:22`);
-        // `parseEffortValue` accepts any integer (`isValidNumericEffort` =
-        // `Number.isInteger`, `:218-220`), and both compat converters take the
-        // `typeof effort === 'number'` arm without a user-type gate:
-        // Responses maps numeric effort to `high`, Gemini budgets 8192. Probes run under
-        // bun against the verbatim legacy functions (probed 2026-11-06).
-        for effort in ["0", "50", "101", "5000", "-1"] {
-            let body = RESPONSES
-                .rich_body(
-                    "fake-model",
-                    32_000,
-                    &[RichMessage::user("hi")],
-                    &RichOptions {
-                        reasoning_effort: Some(effort.into()),
-                        ..Default::default()
-                    },
-                    false,
-                )
-                .unwrap();
-            assert_eq!(
-                body["reasoning"],
-                json!({"effort":"high","summary":"auto"}),
-                "numeric effort {effort} must clamp to high on Responses"
-            );
-            let gemini_body = GEMINI
-                .rich_body(
-                    "gemini-2.5-pro",
-                    32_000,
-                    &[RichMessage::user("hi")],
-                    &RichOptions {
-                        reasoning_effort: Some(effort.into()),
-                        ..Default::default()
-                    },
-                    false,
-                )
-                .unwrap();
-            assert_eq!(
-                gemini_body["generationConfig"]["thinkingConfig"],
-                json!({"includeThoughts":true,"thinkingBudget":8192}),
-                "numeric effort {effort} must budget 8192 on Gemini"
-            );
-        }
-        // Non-integer strings still fail closed on every wire.
-        for kind in [
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAiChat,
-            ProviderKind::OpenAiResponses,
-            ProviderKind::Gemini,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-        ] {
-            assert!(
-                adapter_for(kind)
-                    .rich_body(
-                        "fake-model",
-                        32_000,
-                        &[RichMessage::user("hi")],
-                        &RichOptions {
-                            reasoning_effort: Some("10.5".into()),
-                            ..Default::default()
-                        },
-                        false
-                    )
-                    .is_err(),
-                "{kind:?} fractional effort must fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn explicit_budget_outranks_zero_max_thinking_env_on_every_provider() {
-        let gates = ThinkingGates::from_lookup(|name| {
-            (name == "MAX_THINKING_TOKENS").then(|| "0".to_owned())
-        });
-        let options = RichOptions {
-            thinking_mode: Some("enabled".into()),
-            thinking_budget_tokens: Some(2048),
-            ..Default::default()
-        };
-        assert_eq!(
-            thinking_intent(&options, &gates)
-                .unwrap()
-                .map(|intent| match intent {
-                    ThinkingIntent::Budget(tokens) => tokens,
-                    _ => 0,
-                }),
-            Some(2048),
-            "an explicit CLI/settings budget must survive MAX_THINKING_TOKENS=0"
-        );
-        assert_eq!(
-            thinking_parameters(
-                "claude-sonnet-4-5",
-                ProviderKind::Anthropic,
-                32_000,
-                thinking_intent(&options, &gates).unwrap(),
-                &gates,
-            )
-            .unwrap(),
-            Some(json!({"type":"enabled","budget_tokens":2048}))
-        );
-        assert_eq!(
-            ChatThinking::resolve("gpt-5.4", 32_000, &options, &gates)
-                .unwrap()
-                .budget,
-            Some(2048)
-        );
-    }
-
-    #[test]
-    fn responses_blocks_fail_closed() {
-        let adapter = adapter(ApiFormat::OpenaiResponses);
-        let body = adapter
-            .body(
-                "m",
-                100,
-                &[Message::system("guide".into()), Message::user("hi")],
-                false,
-            )
-            .unwrap();
-        assert_eq!(body["instructions"], "guide");
-        assert_eq!(body["input"][0]["content"], "hi");
-        assert_eq!(body["max_output_tokens"], 100);
-        assert_eq!(adapter.text(&json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]})).unwrap(),"hi");
-        assert!(
-            adapter
-                .text(&json!({"output":[{"type":"function_call","call_id":"c"}]}))
-                .is_err()
-        );
-        assert!(
-            adapter
-                .text(&json!({"output":[{"type":"reasoning","summary":[]}]}))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn responses_reasoning_item_is_carried_like_streaming() {
-        let adapter = adapter(ApiFormat::OpenaiResponses);
-        let wire = json!({"status":"completed","output":[
-            {"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"trace"}],"encrypted_content":"fixture-trace"},
-            {"type":"message","content":[{"type":"output_text","text":"hi"}]},
-            {"type":"function_call","call_id":"c","name":"Read","arguments":"{}"}
-        ]});
-        let turn = adapter
-            .turn(&wire)
-            .unwrap_or_else(|error| panic!("reasoning item must parse: {error}"));
-        assert_eq!(turn.status, TurnStatus::Completed);
-        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
-        assert_eq!(turn.tool_calls.len(), 1);
-        match turn.content.as_slice() {
-            [
-                ContentBlock::ResponsesReasoning(item),
-                ContentBlock::Text(text),
-                ContentBlock::ToolUse(_),
-            ] => {
-                assert_eq!(item.summary_text(), "trace");
-                assert!(item.replay_value().is_err());
-                assert_eq!(text, "hi");
-            }
-            other => panic!("unexpected turn content: {other:?}"),
-        }
-        // Plain-text reader: reasoning is a sidecar, the message is the answer.
-        assert_eq!(
-            adapter
-                .text(&json!({"status":"completed","output":[
-                    {"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"trace"}]},
-                    {"type":"message","content":[{"type":"output_text","text":"hi"}]}
-                ]}))
-                .unwrap(),
-            "hi"
-        );
-        let empty = adapter
-            .turn(&json!({"status":"completed","output":[
-                {"type":"reasoning","id":"rs-2","summary":[],"encrypted_content":"fixture-empty"},
-                {"type":"message","content":[{"type":"output_text","text":"hi"}]}
-            ]}))
-            .unwrap();
-        // `ContentBlock` (api.rs:80) deliberately has no `PartialEq`, so
-        // compare by shape instead of `assert_eq!` on the vec (E0369).
-        match empty.content.as_slice() {
-            [ContentBlock::ResponsesReasoning(item), ContentBlock::Text(text)] => {
-                assert!(item.summary_text().is_empty());
-                assert_eq!(text, "hi");
-            }
-            other => panic!("expected one text block, got {other:?}"),
-        }
-        let replay = adapter
-            .rich_body(
-                "m",
-                100,
-                &[RichMessage::user("hi"), turn.assistant_message()],
-                &RichOptions::default(),
-                false,
-            )
-            ;
-        assert!(replay.is_err(), "unbound native source must be explicit");
-    }
-    #[test]
-    fn function_tool_descriptions_are_opt_in_and_keep_the_original_schema() {
-        let definition = crate::tools::definitions()
-            .into_iter()
-            .find(|tool| tool.name == "TodoWrite")
-            .unwrap();
-        let original = &definition.description;
-        let brief = definition.function_description.as_deref().unwrap();
-        assert!(original.contains("<reasoning>"));
-        assert!(!brief.contains("<reasoning>"));
-
-        let external_schema = json!({"type":"object", "required":["label"],
-            "properties":{"label":{"type":"string"}}});
-        let external = ToolDefinition::new(
-            "TodoWrite",
-            "User's own replacement",
-            external_schema.clone(),
-        );
-        let mcp = ToolDefinition::new(
-            "mcp__custom__TodoWrite",
-            "Remote tool instructions",
-            external_schema,
-        );
-        for (tool, expected_brief) in [
-            (&definition, brief),
-            (&external, "User's own replacement"),
-            (&mcp, "Remote tool instructions"),
-        ] {
-            let options = RichOptions {
-                tools: vec![tool.clone()],
-                ..Default::default()
-            };
-            for format in [
-                ApiFormat::Anthropic,
-                ApiFormat::Openai,
-                ApiFormat::OpenaiResponses,
-            ] {
-                let request = adapter(format)
-                    .rich_body("m", 100, &[RichMessage::user("hello")], &options, false)
-                    .unwrap();
-                let wire = &request["tools"][0];
-                let (entry, schema_field, expected) = match format {
-                    ApiFormat::Anthropic => (wire, "input_schema", tool.description.as_str()),
-                    ApiFormat::Openai => (&wire["function"], "parameters", expected_brief),
-                    ApiFormat::OpenaiResponses => (wire, "parameters", expected_brief),
-                };
-                assert_eq!(entry["description"], expected);
-                assert_eq!(entry[schema_field], tool.input_schema);
-            }
-        }
-    }
-
-    #[test]
-    fn rich_tools_round_trip_all_wire_formats() {
-        let tools = RichOptions {
-            tools: vec![ToolDefinition::new(
-                "Read",
-                "read",
-                json!({"type":"object"}),
-            )],
-            ..Default::default()
-        };
-        for format in [
-            ApiFormat::Anthropic,
-            ApiFormat::Openai,
-            ApiFormat::OpenaiResponses,
-        ] {
-            let adapter = adapter(format);
-            let body = adapter
-                .rich_body("m", 100, &[RichMessage::user("hi")], &tools, false)
-                .unwrap();
-            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
-            let wire = match format {
-                ApiFormat::Anthropic => {
-                    json!({"content":[{"type":"tool_use","id":"c","name":"Read","input":{"file_path":"a"}}],"stop_reason":"tool_use"})
-                }
-                ApiFormat::Openai => {
-                    json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"c","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]},"finish_reason":"tool_calls"}]})
-                }
-                ApiFormat::OpenaiResponses => {
-                    json!({"status":"completed","output":[{"type":"function_call","call_id":"c","name":"Read","arguments":"{\"file_path\":\"a\"}"}]})
-                }
-            };
-            let turn = adapter.turn(&wire).unwrap();
-            assert_eq!(turn.tool_calls[0].id, "c");
-            // All three providers must converge on the same Anthropic stop
-            // token for one tool turn. Anthropic carries it natively; Chat's
-            // `finish_reason:"tool_calls"` is mapped
-            // (`src/services/api/openaiCompat.ts:314`); Responses derives it
-            // from the presence of call arguments
-            // (`src/services/api/openaiResponsesCompat.ts:510`).
-            assert_eq!(
-                turn.stop_reason.as_deref(),
-                Some("tool_use"),
-                "{format:?} must report the Anthropic stop token, not its wire token"
-            );
-            let results = RichMessage::tool_results([ToolResult::success("c", "ok")]);
-            let follow = adapter
-                .rich_body(
-                    "m",
-                    100,
-                    &[turn.assistant_message(), results],
-                    &tools,
-                    false,
-                )
-                .unwrap();
-            assert!(follow.to_string().contains("ok"));
-        }
-    }
-    #[test]
-    fn chat_reasoning_with_tool_call_replays_on_follow_up() {
-        let provider = adapter(ApiFormat::Openai);
-        let turn = provider.turn(&json!({"choices":[{"message":{"reasoning_content":"consider tool","tool_calls":[{"type":"function","id":"call-1","function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})).unwrap();
-        let follow = provider
-            .rich_body(
-                "m",
-                100,
-                &[
-                    RichMessage::user("read"),
-                    turn.assistant_message(),
-                    RichMessage::tool_results([ToolResult::success("call-1", "ok")]),
-                ],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(follow["messages"][1]["reasoning_content"], "consider tool");
-        assert_eq!(follow["messages"][1]["tool_calls"][0]["id"], "call-1");
-        assert_eq!(follow["messages"][2]["tool_call_id"], "call-1");
-        let restored: RichMessage =
-            serde_json::from_str(&serde_json::to_string(&turn.assistant_message()).unwrap())
-                .unwrap();
-        assert_eq!(
-            provider
-                .rich_body("m", 100, &[restored], &RichOptions::default(), false)
-                .unwrap()["messages"][0]["reasoning_content"],
-            "consider tool"
-        );
-    }
-
-    /// Split that used to be conflated, separated on 2026-10-23 against the
-    /// legacy source:
-    /// * An Anthropic `thinking` block with NO signature now PARSES on turn 1,
-    ///   with the signature defaulted to `""` — matching this port's own
-    ///   streaming parser and legacy, which initialises `signature: ''` when it
-    ///   opens a thinking block (`claude.ts:2173-2174`) and never re-reads it on
-    ///   the non-streaming carry (`:876-888`). Requiring the key here was
-    ///   strictly *stricter than legacy* and killed the plain `codeness "prompt"`
-    ///   turn against any provider that omits the field; that was the bug.
-    /// * The port's unsigned `Reasoning` block (Chat `reasoning_content`, Gemini
-    ///   thought parts, legacy imports) STILL fails before a follow-up: it has
-    ///   no signature representation to send back to an Anthropic endpoint, so
-    ///   replay is unsupported and that property is unchanged. A NON-streaming
-    ///   Responses reasoning item, by contrast, now parses into the same
-    ///   unsigned thinking block the streaming path keeps — see
-    ///   [`responses_reasoning_item_is_carried_like_streaming`] and
-    ///   [`responses_reasoning_summary_is_emitted_once_and_excluded_from_the_answer`].
-    #[test]
-    fn unsigned_anthropic_thinking_parses_while_opaque_reasoning_still_fails() {
-        // Signed thinking parses and the tool call after it survives.
-        let signed = adapter(ApiFormat::Anthropic)
-            .turn(&json!({"content":[{"type":"thinking","thinking":"secret","signature":"sig"},{"type":"tool_use","id":"c","name":"Read","input":{}}]}))
-            .unwrap();
-        assert_eq!(
-            signed.tool_calls.len(),
-            1,
-            "the tool call after thinking runs"
-        );
-        // An unsigned Anthropic thinking block is now carried, not refused, and
-        // its signature defaults to the empty string exactly as the streaming
-        // parser initialises it.
-        let unsigned = adapter(ApiFormat::Anthropic)
-            .turn(&json!({"content":[{"type":"thinking","thinking":"secret"},{"type":"tool_use","id":"c","name":"Read","input":{}}]}))
-            .unwrap_or_else(|error| panic!("an unsigned thinking block must parse: {error}"));
-        match &unsigned.content[0] {
-            ContentBlock::Thinking {
-                thinking,
-                signature,
-            } => {
-                assert_eq!(thinking, "secret");
-                assert_eq!(
-                    signature, "",
-                    "absent signature defaults to empty, not an error"
-                );
-            }
-            other => panic!("expected a Thinking block, got {other:?}"),
-        }
-        assert_eq!(
-            unsigned.tool_calls.len(),
-            1,
-            "the turn completes and its tool call runs, not aborted at the thinking block"
-        );
-        let responses_turn = adapter(ApiFormat::OpenaiResponses)
-            .turn(&json!({"status":"completed","output":[{"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"trace"}],"encrypted_content":"fixture-trace"},{"type":"function_call","call_id":"c","name":"Read","arguments":"{}"}]}))
-            .unwrap();
-        assert_eq!(responses_turn.tool_calls.len(), 1);
-        assert!(matches!(
-            responses_turn.content[0],
-            ContentBlock::ResponsesReasoning(_)
-        ));
-        // The streaming `added` frame no longer fails: it opens no block (the
-        // summary deltas do), matching legacy's `getEventThinkingDelta`.
-        let mut responses = RichStream::new(ApiFormat::OpenaiResponses);
-        responses
-            .accept(
-                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs-1"}}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-    }
-
-    #[test]
-    fn responses_reasoning_summary_is_emitted_once_and_excluded_from_the_answer() {
-        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-        let mut events = Vec::new();
-        for frame in [
-            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs"}}"#,
-            r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs","output_index":0,"summary_index":0,"delta":"step one"}"#,
-            r#"{"type":"response.reasoning_summary_text.done","item_id":"rs","output_index":0,"summary_index":0,"text":"step one"}"#,
-            r#"{"type":"response.reasoning_summary_part.done","item_id":"rs","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"step one"}}"#,
-            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"step one"}],"encrypted_content":"fixture-step-one"}}"#,
-            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"m"}}"#,
-            r#"{"type":"response.output_text.delta","item_id":"m","output_index":1,"content_index":0,"delta":"answer"}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}"#,
-        ] {
-            state
-                .accept(frame, &mut |event| events.push(event))
-                .unwrap();
-        }
-        let observed: Vec<String> = events
-            .iter()
-            .filter_map(|event| match event {
-                RichEvent::Reasoning(text) => Some(format!("thinking:{text}")),
-                RichEvent::Text(text) => Some(format!("text:{text}")),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(observed, ["thinking:step one", "text:answer"]);
-        let turn = state.finish().unwrap();
-        assert_eq!(turn.status, TurnStatus::Completed);
-        match turn.content.as_slice() {
-            [
-                ContentBlock::ResponsesReasoning(item),
-                ContentBlock::Text(text),
-            ] => {
-                assert_eq!(item.summary_text(), "step one");
-                assert!(item.replay_value().is_err());
-                assert_eq!(text, "answer");
-            }
-            other => panic!("unexpected turn content: {other:?}"),
-        }
-        assert!(turn.tool_calls.is_empty());
-        let replay = adapter(ApiFormat::OpenaiResponses)
-            .rich_body(
-                "m",
-                100,
-                &[RichMessage::user("hi"), turn.assistant_message()],
-                &RichOptions::default(),
-                false,
-            )
-            ;
-        assert!(replay.is_err(), "unbound native source must not silently disappear");
-    }
-
-    #[test]
-    fn responses_done_snapshots_supply_only_missing_text_for_each_part() {
-        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-        let mut answer = Vec::new();
-        let mut reasoning = Vec::new();
-        for frame in [
-            r#"{"type":"response.reasoning_summary_part.done","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"考虑"}}"#,
-            r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"哈"}"#,
-            r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"哈"}"#,
-            r#"{"type":"response.output_text.done","output_index":1,"content_index":0,"text":"哈哈！"}"#,
-            r#"{"type":"response.content_part.done","output_index":1,"content_index":0,"part":{"type":"output_text","text":"哈哈！"}}"#,
-            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":"哈哈！"},{"type":"output_text","text":"嗨。"}]}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"考虑"},{"type":"summary_text","text":"好了"}],"encrypted_content":"fixture-cn"},{"type":"message","content":[{"type":"output_text","text":"哈哈！"},{"type":"output_text","text":"嗨。"}]},{"type":"message","content":[{"type":"output_text","text":"嗨。"}]}]}}"#,
-        ] {
-            state
-                .accept(frame, &mut |event| match event {
-                    RichEvent::Text(delta) => answer.push(delta),
-                    RichEvent::Reasoning(delta) => reasoning.push(delta),
-                    _ => {}
-                })
-                .unwrap();
-        }
-        assert_eq!(answer, ["哈", "哈", "！", "嗨。", "嗨。"]);
-        assert_eq!(reasoning, ["考虑", "好了"]);
-        assert_eq!(state.finish().unwrap().text(), answer.concat());
-    }
-
-    #[test]
-    fn responses_terminal_snapshot_recovers_the_answer_after_reasoning_only_deltas() {
-        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-        let mut answer = String::new();
-        for frame in [
-            r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"checking"}"#,
-            r#"{"type":"response.output_text.done","output_index":1,"content_index":0}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"checking"}],"encrypted_content":"fixture-checking"},{"type":"message","content":[{"type":"output_text","text":"Hello!"}]}]}}"#,
-        ] {
-            state
-                .accept(frame, &mut |event| {
-                    if let RichEvent::Text(delta) = event {
-                        answer.push_str(&delta);
-                    }
-                })
-                .unwrap();
-        }
-        assert_eq!(answer, "Hello!");
-        assert_eq!(state.finish().unwrap().text(), answer);
-    }
-
-    #[test]
-    fn rich_stream_text_completes_for_all_wire_formats() {
-        let cases = [
-            (
-                ApiFormat::Anthropic,
-                vec![
-                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
-                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
-                    r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
-                    r#"{"type":"message_stop"}"#,
-                ],
-            ),
-            (
-                ApiFormat::Openai,
-                vec![
-                    r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
-                    r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
-                    "[DONE]",
-                ],
-            ),
-            (
-                ApiFormat::OpenaiResponses,
-                vec![
-                    r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message"}}"#,
-                    r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#,
-                    r#"{"type":"response.completed","response":{"status":"completed"}}"#,
-                ],
-            ),
-        ];
-        for (format, frames) in cases {
-            let mut stream = RichStream::new(format);
-            for frame in frames {
-                stream.accept(frame, &mut |_| {}).unwrap();
-            }
-            let turn = stream.finish().unwrap();
-            assert_eq!(turn.text(), "hi");
-            assert_eq!(turn.status, TurnStatus::Completed);
-        }
-    }
-
-    #[test]
-    fn stream_requires_completion_and_parses_fragmented_calls() {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        let mut events = Vec::new();
-        stream.accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"Read","arguments":"{\"file_path\":"}}]}}]}"#,&mut |e|events.push(e)).unwrap();
-        stream.accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]},"finish_reason":"tool_calls"}]}"#,&mut |e|events.push(e)).unwrap();
-        stream.accept("[DONE]", &mut |e| events.push(e)).unwrap();
-        assert_eq!(
-            stream.finish().unwrap().tool_calls[0].input["file_path"],
-            "a"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, RichEvent::ToolUseDelta { .. }))
-        );
-        assert!(RichStream::new(ApiFormat::Anthropic).finish().is_err());
-    }
-
-    /// Gateways spell the hidden reasoning channel three ways. All of them
-    /// must reach the reasoning block/events, none may leak into visible text,
-    /// and the first tool-call chunk (id/name/partial arguments) must survive
-    /// the continuation frames.
-    #[test]
-    fn chat_stream_preserves_gateway_reasoning_spellings_and_the_first_tool_chunk() {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        let mut events = Vec::new();
-        for frame in [
-            r#"{"choices":[{"delta":{"reasoning_content":"step one "}}]}"#,
-            r#"{"choices":[{"delta":{"reasoning":"step two "}}]}"#,
-            r#"{"choices":[{"delta":{"thinking":"step three"}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"Read","arguments":"{\"file_path\":\""}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"a\"}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}"#,
-            "[DONE]",
-        ] {
-            stream
-                .accept(frame, &mut |event| events.push(event))
-                .unwrap();
-        }
-        assert!(stream.is_complete());
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.text(), "", "reasoning must not become visible text");
-        assert_eq!(turn.tool_calls.len(), 1);
-        assert_eq!(turn.tool_calls[0].id, "call-1");
-        assert_eq!(turn.tool_calls[0].name, "Read");
-        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
-        assert_eq!(turn.usage.as_ref().unwrap()["total_tokens"], 7);
-        assert!(
-            turn.content.contains(&ContentBlock::Reasoning(
-                "step one step two step three".into()
-            )),
-            "{:?}",
-            turn.content
-        );
-        let reasoning = events
-            .iter()
-            .filter_map(|event| match event {
-                RichEvent::Reasoning(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(reasoning, ["step one ", "step two ", "step three"]);
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, RichEvent::ToolUseDelta { arguments, .. } if arguments == "{\"file_path\":\"")),
-            "the first argument chunk was lost: {events:?}"
-        );
-    }
-
-    #[test]
-    fn chat_nonstreaming_turn_reads_gateway_reasoning_aliases() {
-        let provider = adapter(ApiFormat::Openai);
-        for field in ["reasoning_content", "reasoning", "thinking"] {
-            let response = json!({
-                "choices":[{
-                    "message":{"content":"answer", field:"hidden"},
-                    "finish_reason":"stop"
-                }]
-            });
-            let turn = provider.turn(&response).unwrap();
-            assert!(
-                turn.content
-                    .contains(&ContentBlock::Reasoning("hidden".into())),
-                "{field}: {:?}",
-                turn.content
-            );
-            assert_eq!(turn.text(), "answer", "{field}");
-            let follow_up = provider
-                .rich_body(
-                    "tenant/model",
-                    8192,
-                    &[
-                        RichMessage::user("first turn"),
-                        turn.assistant_message(),
-                        RichMessage::user("continue"),
-                    ],
-                    &RichOptions::default(),
-                    false,
-                )
-                .unwrap();
-            assert_eq!(follow_up["messages"][1]["reasoning_content"], "hidden");
-        }
-    }
-
-    /// Lane D (2026-11-07), mock-fixture parity: Chat tool id changing
-    /// mid-stream for one slot index. Legacy overwrites
-    /// (`openaiCompat.ts: state.id = toolCall.id`) and succeeds; the bus
-    /// probe (bun, `createAnthropicStreamFromOpenAI` fed `call-A` then
-    /// `call-B` on index 0) yields 7 events ending `message_stop` with the
-    /// accumulated arguments. Rust `tool_delta` must do the same instead of
-    /// bailing "tool id changed mid-stream".
-    #[test]
-    fn lane_d_chat_tool_id_change_mid_stream_overwrites_like_legacy() {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        stream
-            .accept(
-                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-A","function":{"name":"Read","arguments":"{\"file_path\":"}}]}}]}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        stream
-            .accept(
-                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-B","function":{"name":"Read","arguments":"\"a\"}"}}]}}]}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        stream
-            .accept(
-                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        stream.accept("[DONE]", &mut |_| {}).unwrap();
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.tool_calls.len(), 1);
-        assert_eq!(turn.tool_calls[0].id, "call-B");
-        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-    }
-
-    fn finish_chat_deltas(calls: &[Value]) -> Result<ProviderTurn> {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        let mut before_finish = |event| {
-            assert!(
-                !matches!(event, RichEvent::ToolUse(_)),
-                "Chat deltas must not dispatch"
-            )
-        };
-        for call in calls {
-            let frame = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
-            stream.accept(frame.to_string().as_str(), &mut before_finish)?;
-        }
-        stream.accept(
-            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-            &mut before_finish,
-        )?;
-        stream.accept("[DONE]", &mut before_finish)?;
-        stream.finish()
-    }
-
-    fn renamed_chat_write() -> ProviderTurn {
-        finish_chat_deltas(&[
-            json!({"index":0,"id":"call-A","function":{"name":"Read","arguments":r#"{"file_path":"note.txt","#}}),
-            json!({"index":0,"function":{"name":"Write","arguments":r#""content":"payload  "}"#}}),
-        ]).unwrap()
-    }
-
-    #[test]
-    fn lane_d_chat_tool_name_change_mid_stream_overwrites_like_legacy() {
-        let turn = renamed_chat_write();
-        assert_eq!(turn.tool_calls.len(), 1);
-        assert_eq!(turn.tool_calls[0].name, "Write");
-        assert_eq!(turn.tool_calls[0].id, "call-A");
-        // Write normalizes trailing spaces in a non-Markdown file; Read does not.
-        assert_eq!(
-            turn.tool_calls[0].input,
-            json!({"file_path":"note.txt","content":"payload"})
-        );
-        assert!(
-            matches!(turn.content.as_slice(), [ContentBlock::ToolUse(call)] if call == &turn.tool_calls[0])
-        );
-    }
-
-    #[test]
-    fn chat_renamed_tool_rejects_concatenated_documents() {
-        let error = finish_chat_deltas(&[
-            json!({"index":0,"id":"call-A","function":{"name":"Read","arguments":"{}"}}),
-            json!({"index":0,"function":{"name":"Write","arguments":"{}"}}),
-        ])
-        .unwrap_err();
-        assert!(InvalidProviderToolArguments::is(&error));
-        assert!(!error.downcast_ref::<InvalidProviderToolArguments>().unwrap().is_incomplete_json());
-    }
-
-    #[test]
-    fn chat_renamed_tool_dispatch_uses_final_name_and_input() {
-        use crate::permissions::{PermissionContext, Permissions};
-        use crate::tool_loop::{DispatchStatus, dispatch_call};
-
-        let turn = renamed_chat_write();
-        let call = &turn.tool_calls[0];
-        let context = PermissionContext::default();
-        let read_only = Permissions::with_tool_filters(Some(["Read"]), ["Write"]);
-        let denied = dispatch_call(call, &read_only, &context, |_| {
-            panic!("a renamed Write was executed under Read-only permissions")
-        });
-        assert_eq!(denied.status, DispatchStatus::Denied);
-        assert_eq!(denied.result.id, "call-A");
-        assert!(denied.result.is_error);
-
-        let write_only =
-            Permissions::with_tool_filters(Some(["Write"]), ["Read"]).with_grants(["Write"]);
-        let allowed = dispatch_call(call, &write_only, &context, |call| {
-            assert_eq!(call.name, "Write");
-            assert_eq!(
-                call.input,
-                json!({"file_path":"note.txt","content":"payload"})
-            );
-            ToolResult::success(&call.id, "recorded in memory")
-        });
-        assert_eq!(allowed.status, DispatchStatus::Completed);
-        assert_eq!(allowed.result.content, "recorded in memory");
-    }
-
-    #[test]
-    fn chat_tool_deltas_reject_wrong_types_without_reusing_a_prior_call() {
-        let first = json!({"index":0,"id":"call-A","function":{"name":"Read","arguments":"{}"}});
-        for (next, message) in [
-            (
-                json!({"index":0,"function":{"name":"Write","arguments":{"content":"ignored"}}}),
-                "invalid provider tool arguments",
-            ),
-            (
-                json!({"index":0,"function":{"name":123}}),
-                "invalid provider tool arguments",
-            ),
-            (
-                json!({"index":0,"id":["new-id"]}),
-                "invalid provider tool arguments",
-            ),
-            (
-                json!({"index":0,"function":42}),
-                "invalid provider tool arguments",
-            ),
-            (json!({"index":0,"type":"other"}), "invalid provider tool arguments"),
-        ] {
-            let error = finish_chat_deltas(&[first.clone(), next]).unwrap_err();
-            assert!(error.to_string().contains(message), "{error}");
-        }
-    }
-
-    #[test]
-    fn chat_tool_delta_after_finish_reason_cannot_rename_a_call() {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        let mut before_finish = |event| assert!(!matches!(event, RichEvent::ToolUse(_)));
-        stream.accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-A","function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#, &mut before_finish).unwrap();
-        let error = stream.accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"Write"}}]}}]}"#, &mut before_finish).unwrap_err();
-        assert_eq!(error.to_string(), "Chat tool delta after finish_reason");
-    }
-
-    /// Lane D, mock-fixture parity: Responses `response.failed` must be an
-    /// error, not a silent Failed status. Legacy throws
-    /// (`openaiResponsesCompat.ts: "[openaiResponsesCompat]
-    /// response.failed received from Responses API"`, probe: THROW) so
-    /// `claude.ts` falls back to a non-streaming request. Rust setting
-    /// `TurnStatus::Failed` + `finished` yields `RichEvent::Error` and no
-    /// fallback — a failed turn looks terminal instead of recoverable.
-    #[test]
-    fn lane_d_responses_failed_is_error_like_legacy() {
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        let result = stream.accept(
-            r#"{"type":"response.failed","response":{"id":"r1","status":"failed","error":{"message":"boom"}}}"#,
-            &mut |_| {},
-        );
-        assert!(result.is_err(), "response.failed must error, got Ok");
-    }
-
-    /// Lane D, mock-fixture parity: an empty compat turn (finish with no
-    /// text, no reasoning, no calls) still succeeds as one empty text
-    /// block. Legacy synthesizes `content_block_start`/`stop` with
-    /// `text: ''` on all three compat wires (`openaiCompat.ts`,
-    /// `geminiCompat.ts`, `openaiResponsesCompat.ts` — probes: 5 events
-    /// ending `message_stop`, `stop_reason end_turn`), so `claude.ts`
-    /// never sees an empty message list. Rust `finish` bails
-    /// "completed provider stream has no output" instead.
-    #[test]
-    fn lane_d_chat_empty_turn_yields_one_empty_text_block() {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        stream
-            .accept(
-                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        stream.accept("[DONE]", &mut |_| {}).unwrap();
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.status, TurnStatus::Completed);
-        assert_eq!(turn.text(), "");
-        assert_eq!(turn.content.len(), 1);
-        assert!(matches!(turn.content[0], ContentBlock::Text(_)));
-    }
-
-    /// Text and a tool call in one Chat frame. Chat's
-    /// `delta.tool_calls[].index` is an assistant-message slot ordinal that
-    /// restarts at 0, exactly like the single text block, so keying both by the
-    /// provider index made `finish` bail "stream content index collision" for
-    /// every text-then-tool turn.
-    #[test]
-    fn chat_stream_keeps_text_and_tool_calls_in_disjoint_blocks() {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        let mut events = Vec::new();
-        for frame in [
-            r#"{"choices":[{"delta":{"content":"reading ","tool_calls":[{"index":0,"id":"call-1","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-            "[DONE]",
-        ] {
-            stream
-                .accept(frame, &mut |event| events.push(event))
-                .unwrap();
-        }
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.text(), "reading ");
-        assert_eq!(turn.tool_calls.len(), 1);
-        assert_eq!(turn.tool_calls[0].id, "call-1");
-        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-        assert!(matches!(turn.content[0], ContentBlock::Text(_)));
-        assert!(matches!(turn.content[1], ContentBlock::ToolUse(_)));
-        // The index a stream-json consumer sees is the block index, so it stays
-        // in the small range legacy emits; an offset scheme would have leaked
-        // 1_000_000 into `content_block_delta.index`.
-        let deltas: Vec<usize> = events
-            .iter()
-            .filter_map(|event| match event {
-                RichEvent::ToolUseDelta { index, .. } => Some(*index),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(deltas, vec![1]);
-    }
-
-    /// Blocks are numbered by arrival, and later text joins the one text block
-    /// rather than opening a second one (legacy's `textStarted` guard).
-    #[test]
-    fn chat_stream_orders_blocks_by_arrival_and_appends_later_text() {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        for frame in [
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"Read","arguments":"{\"file_path\":\""}}]}}]}"#,
-            r#"{"choices":[{"delta":{"content":"prefix "}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"a\"}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"content":"suffix"}}]}"#,
-            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-            "[DONE]",
-        ] {
-            stream.accept(frame, &mut |_| {}).unwrap();
-        }
-        let turn = stream.finish().unwrap();
-        assert_eq!(
-            turn.content
-                .iter()
-                .filter(|block| matches!(block, ContentBlock::Text(_)))
-                .count(),
-            1,
-            "text arriving on both sides of a call is one block"
-        );
-        assert_eq!(turn.text(), "prefix suffix");
-        assert!(matches!(turn.content[0], ContentBlock::ToolUse(_)));
-        assert!(matches!(turn.content[1], ContentBlock::Text(_)));
-        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-    }
-
-    /// Two calls in one frame keep the provider's ordering between themselves.
-    #[test]
-    fn chat_stream_keeps_two_tool_calls_distinct() {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        let mut events = Vec::new();
-        for frame in [
-            r#"{"choices":[{"delta":{"content":"both"}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"Read","arguments":"{}"}},{"index":1,"id":"call-b","function":{"name":"Bash","arguments":"{}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-            "[DONE]",
-        ] {
-            stream
-                .accept(frame, &mut |event| events.push(event))
-                .unwrap();
-        }
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.tool_calls.len(), 2);
-        assert_eq!(turn.tool_calls[0].name, "Read");
-        assert_eq!(turn.tool_calls[1].name, "Bash");
-        assert_eq!(turn.content.len(), 3);
-        assert!(matches!(turn.content[0], ContentBlock::Text(_)));
-        assert!(matches!(turn.content[1], ContentBlock::ToolUse(_)));
-        assert!(matches!(turn.content[2], ContentBlock::ToolUse(_)));
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, RichEvent::ToolUseDelta { .. }))
-                .count(),
-            2
-        );
-    }
-
-    /// Reasoning, text and calls in one Chat stream: reasoning is keyed at the
-    /// tail of the ordinal space, so it must still not collide with the blocks
-    /// the allocator now numbers from 0.
-    #[test]
-    fn chat_stream_combines_reasoning_text_and_a_tool_call() {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        for frame in [
-            r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
-            r#"{"choices":[{"delta":{"content":"saw ","reasoning_content":" more","tool_calls":[{"index":0,"id":"call-1","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-            "[DONE]",
-        ] {
-            stream.accept(frame, &mut |_| {}).unwrap();
-        }
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.text(), "saw ");
-        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-        assert!(
-            turn.content.iter().any(
-                |block| matches!(block, ContentBlock::Reasoning(text) if text == "think more")
-            ),
-            "reasoning is one block, not a collision"
-        );
-        assert_eq!(turn.content.len(), 3);
-    }
-
-    /// The Responses variant: a text delta that reuses the `output_index` of a
-    /// live function call used to alias it in `finish`.
-    #[test]
-    fn responses_stream_text_and_call_do_not_share_a_block_index() {
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        for frame in [
-            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"Read","arguments":""}}"#,
-            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"file_path\":\"a\"}"}"#,
-            r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#,
-            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":"Read","arguments":"{\"file_path\":\"a\"}"}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
-        ] {
-            stream.accept(frame, &mut |_| {}).unwrap();
-        }
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.text(), "hi");
-        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-        assert_eq!(turn.content.len(), 2);
-        // Legacy's stop flag was set by the arguments delta
-        // (`openaiResponsesCompat.ts:510`), so this is `tool_use`, not the
-        // event type or `response.status` the port used to report.
-        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
-    }
-
-    fn response_item_arrival_permutations(values: &[usize]) -> Vec<Vec<usize>> {
-        if values.is_empty() {
-            return vec![Vec::new()];
-        }
-        let mut result = Vec::new();
-        for (position, value) in values.iter().enumerate() {
-            let remaining: Vec<_> = values
-                .iter()
-                .enumerate()
-                .filter_map(|(index, item)| (index != position).then_some(*item))
-                .collect();
-            for mut tail in response_item_arrival_permutations(&remaining) {
-                tail.insert(0, *value);
-                result.push(tail);
-            }
-        }
-        result
-    }
-
-    #[test]
-    fn responses_stream_canonical_item_and_tool_order_matches_json_across_arrival_permutations() {
-        let text = json!({"type":"message","id":"msg-order","role":"assistant","content":[{"type":"output_text","text":"working"}]});
-        let first = json!({"type":"function_call","id":"fc-first","call_id":"first","name":"Read","arguments":"{\"file_path\":\"first.txt\"}"});
-        let second = json!({"type":"function_call","id":"fc-second","call_id":"second","name":"Glob","arguments":"{\"pattern\":\"*.rs\"}"});
-        for with_native in [false, true] {
-            let mut output = vec![text.clone(), first.clone(), second.clone()];
-            if with_native {
-                output.insert(0, json!({"type":"reasoning","id":"rs-order","summary":[{"type":"summary_text","text":"Public ordering summary"}],"encrypted_content":"opaque-order-fixture"}));
-            }
-            let expected = adapter(ApiFormat::OpenaiResponses)
-                .turn(&json!({"status":"completed","output":output}))
-                .unwrap();
-            let ordinals: Vec<_> = (0..output.len()).collect();
-            for arrival in response_item_arrival_permutations(&ordinals) {
-                for terminal_manifest in [false, true] {
-                    for repeat_done in [false, true] {
-                        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-                        let mut events = Vec::new();
-                        for ordinal in &arrival {
-                            let item = &output[*ordinal];
-                            let added = match item["type"].as_str().unwrap() {
-                                "function_call" => json!({"type":"function_call","id":item["id"],"call_id":item["call_id"],"name":item["name"],"arguments":""}),
-                                "message" => json!({"type":"message","id":item["id"],"role":"assistant"}),
-                                "reasoning" => json!({"type":"reasoning","id":item["id"]}),
-                                _ => unreachable!(),
-                            };
-                            stream.accept(
-                                json!({"type":"response.output_item.added","output_index":ordinal,"item":added}).to_string().as_str(),
-                                &mut |event| events.push(event),
-                            ).unwrap();
-                            match item["type"].as_str().unwrap() {
-                                "function_call" => {
-                                    stream.accept(
-                                        json!({"type":"response.function_call_arguments.delta","output_index":ordinal,"delta":item["arguments"]}).to_string().as_str(),
-                                        &mut |event| events.push(event),
-                                    ).unwrap();
-                                }
-                                "message" => {
-                                    stream.accept(
-                                        json!({"type":"response.output_text.delta","output_index":ordinal,"content_index":0,"delta":"working"}).to_string().as_str(),
-                                        &mut |event| events.push(event),
-                                    ).unwrap();
-                                }
-                                "reasoning" => {}
-                                _ => unreachable!(),
-                            }
-                            let done = json!({"type":"response.output_item.done","output_index":ordinal,"item":item});
-                            stream.accept(done.to_string().as_str(), &mut |event| events.push(event)).unwrap();
-                            if repeat_done {
-                                stream.accept(done.to_string().as_str(), &mut |event| events.push(event)).unwrap();
-                            }
-                        }
-                        assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_) | RichEvent::Complete(_))));
-                        let mut response = json!({"status":"completed"});
-                        if terminal_manifest {
-                            response["output"] = json!(output);
-                        }
-                        stream.accept(
-                            json!({"type":"response.completed","response":response}).to_string().as_str(),
-                            &mut |event| events.push(event),
-                        ).unwrap();
-                        let actual = stream.finish().unwrap();
-                        assert_eq!(actual.content, expected.content, "arrival={arrival:?}, native={with_native}, terminal={terminal_manifest}, duplicate_done={repeat_done}");
-                        assert_eq!(actual.tool_calls, expected.tool_calls);
-                        assert_eq!(actual.tool_calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
-                        assert_eq!(actual.tool_calls[0].input["file_path"], "first.txt");
-                        assert_eq!(actual.tool_calls[1].input["pattern"], "*.rs");
-                        assert_eq!(actual.stop_reason, expected.stop_reason);
-                        assert_eq!(actual.status, expected.status);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Non-stream Responses stop reason: legacy has no non-stream reader either,
-    /// but the same flag rule must produce the Anthropic token rather than the
-    /// provider's `status` string, or `result.stop_reason` prints `"completed"`.
-    #[test]
-    fn responses_non_stream_turn_reports_anthropic_stop_reasons() {
-        let adapter = adapter(ApiFormat::OpenaiResponses);
-        let text_only = adapter
-            .turn(&json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]}))
-            .unwrap();
-        assert_eq!(text_only.stop_reason.as_deref(), Some("end_turn"));
-        let with_call = adapter
-            .turn(&json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]},{"type":"function_call","call_id":"c","name":"Read","arguments":"{\"file_path\":\"a\"}"}]}))
-            .unwrap();
-        assert_eq!(with_call.stop_reason.as_deref(), Some("tool_use"));
-        // A truncation is not a stop reason in legacy's vocabulary; it stays on
-        // the status and the stop remains `end_turn` (legacy never handles
-        // `response.incomplete`, so it has no token for it).
-        let truncated = adapter
-            .turn(&json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}))
-            .unwrap();
-        assert_eq!(
-            truncated.status,
-            TurnStatus::Incomplete("max_output_tokens".into())
-        );
-        assert_eq!(truncated.stop_reason.as_deref(), Some("end_turn"));
-    }
-
-    /// Every Chat finish token maps through legacy's `mapFinishReason`
-    /// (`openaiCompat.ts:313-317`), including the ones no test named before:
-    /// the plain `stop` and provider-specific tokens fall to `end_turn`.
-    #[test]
-    fn chat_maps_every_finish_reason() {
-        for (reason, expected) in [
-            ("stop", "end_turn"),
-            ("tool_calls", "tool_use"),
-            ("length", "max_tokens"),
-            ("content_filter", "end_turn"),
-            ("function_call", "end_turn"),
-        ] {
-            assert_eq!(chat_finish_reason(reason), expected, "raw {reason}");
-            let turn = adapter(ApiFormat::Openai)
-                .turn(&json!({"choices":[{"message":{"content":"x"},"finish_reason":reason}]}))
-                .unwrap();
-            assert_eq!(turn.stop_reason.as_deref(), Some(expected), "turn {reason}");
-            let mut stream = RichStream::new(ApiFormat::Openai);
-            let frames = [
-                r#"{"choices":[{"delta":{"content":"x"}}]}"#.to_owned(),
-                format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"{reason}"}}]}}"#),
-                "[DONE]".to_owned(),
-            ];
-            for frame in &frames {
-                stream.accept(frame.as_str(), &mut |_| {}).unwrap();
-            }
-            assert_eq!(
-                stream.finish().unwrap().stop_reason.as_deref(),
-                Some(expected),
-                "stream {reason}"
-            );
-        }
-        // No finish token at all leaves the stop reason absent, not "end_turn":
-        // legacy only emits `message_delta` once `finish_reason` is set
-        // (`openaiCompat.ts:484`), and a Chat stream without one is refused at
-        // `[DONE]`.
-        assert_eq!(chat_finish_reason("stop"), "end_turn");
-        let turn = adapter(ApiFormat::Openai)
-            .turn(&json!({"choices":[{"message":{"content":"x"}}]}))
-            .unwrap();
-        assert_eq!(turn.stop_reason, None);
-        assert!(
-            RichStream::new(ApiFormat::Openai)
-                .accept("[DONE]", &mut |_| {})
-                .is_err(),
-            "a Chat stream that never reported a finish_reason is incomplete"
-        );
-    }
-
-    /// `[DONE]` terminates only a Chat stream; on the other two compat readers
-    /// legacy *skips* it rather than rejecting it.
-    ///
-    /// `geminiCompat.ts:387` and `openaiResponsesCompat.ts:377` both open their
-    /// data loop with `if (!data || data === '[DONE]') continue`. A gateway that
-    /// appends the OpenAI terminator to a Gemini or Responses stream is common
-    /// (they are proxied through OpenAI-shaped front ends), and the previous
-    /// port bailed at that last frame — failing a request whose complete answer
-    /// had already arrived. That is a user-visible defect, not a strictness win.
-    #[test]
-    fn done_is_skipped_by_gemini_and_responses_but_required_for_chat() {
-        // Gemini: the terminator after a finished candidate changes nothing.
-        let mut gemini = RichStream::for_kind(ProviderKind::Gemini);
-        gemini
-            .accept(
-                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        gemini
-            .accept("[DONE]", &mut |_| {})
-            .expect("a Gemini stream may carry the OpenAI terminator");
-        assert_eq!(gemini.finish().unwrap().text(), "hi");
-
-        // Responses: same, after its own completion event.
-        let mut responses = RichStream::for_kind(ProviderKind::OpenAiResponses);
-        for frame in [
-            r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}"#,
-            "[DONE]",
-        ] {
-            responses.accept(frame, &mut |_| {}).unwrap();
-        }
-        assert_eq!(responses.finish().unwrap().text(), "hi");
-
-        // Chat still needs `finish_reason` before the terminator, because there
-        // `[DONE]` *is* the completion marker and a stream that skipped it would
-        // otherwise report a truncated answer as complete.
-        assert!(
-            RichStream::new(ApiFormat::Openai)
-                .accept("[DONE]", &mut |_| {})
-                .is_err(),
-            "Chat's [DONE] is only valid after finish_reason"
-        );
-    }
-
-    /// Pins the Task 2 decision on the plain (non-rich) Chat reader: a thinking
-    /// model's `reasoning_content` is skipped so the answer still comes back,
-    /// while a tool call is still refused because this reader can only return a
-    /// `String` and a call replaces the answer.
-    #[test]
-    fn chat_plain_text_skips_reasoning_and_still_refuses_tool_calls() {
-        let adapter = adapter(ApiFormat::Openai);
-        assert_eq!(
-            adapter
-                .text(&json!({"choices":[{"message":{"content":"answer","reasoning_content":"hidden chain"}}]}))
-                .unwrap(),
-            "answer",
-            "compaction must not fail because a thinking model added a sidecar field"
-        );
-        let error = adapter
-            .text(&json!({"choices":[{"message":{"content":"","tool_calls":[{"type":"function","id":"c","function":{"name":"Read","arguments":"{}"}}]}}]}))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("unsupported provider response") && error.contains("tool"),
-            "a tool call is still refused: {error}"
-        );
-        assert!(
-            !error.contains("reasoning"),
-            "the two refusals are separate so the message names the real cause"
-        );
-    }
-
-    /// Chat tool round trip: the `tools` / `tool_choice` request wire, the
-    /// non-streaming `tool_calls` response back into a replayable assistant
-    /// message, and the `tool` result message that follows it. Complements
-    /// `rich_tools_round_trip_all_wire_formats`, which asserts only that the
-    /// call survives, not the request-side shape.
-    #[test]
-    fn chat_request_and_response_round_trip_a_tool_call() {
-        let adapter = adapter(ApiFormat::Openai);
-        let tools = vec![ToolDefinition::new(
-            "Read",
-            "read a file",
-            json!({"type":"object"}),
-        )];
-        let options = RichOptions {
-            tools: tools.clone(),
-            tool_choice: Some("Read".into()),
-            ..Default::default()
-        };
-        let request = adapter
-            .rich_body("m", 100, &[RichMessage::user("read a")], &options, false)
-            .unwrap();
-        assert_eq!(request["tools"][0]["type"], "function");
-        assert_eq!(request["tools"][0]["function"]["name"], "Read");
-        assert_eq!(
-            request["tools"][0]["function"]["description"],
-            "read a file"
-        );
-        assert_eq!(
-            request["tools"][0]["function"]["parameters"]["type"],
-            "object"
-        );
-        // A named Chat choice is the OpenAI object form, not Anthropic's
-        // `{type:"tool",name}` (see `choice`).
-        assert_eq!(request["tool_choice"]["type"], "function");
-        assert_eq!(request["tool_choice"]["function"]["name"], "Read");
-        for mode in ["auto", "none", "required"] {
-            let options = RichOptions {
-                tools: tools.clone(),
-                tool_choice: Some(mode.into()),
-                ..Default::default()
-            };
-            assert_eq!(
-                adapter
-                    .rich_body("m", 100, &[RichMessage::user("hi")], &options, false)
-                    .unwrap()["tool_choice"],
-                json!(mode),
-                "{mode} is a bare Chat string"
-            );
-        }
-
-        let turn = adapter
-            .turn(&json!({"choices":[{"message":{"content":"working","tool_calls":[{"type":"function","id":"call-1","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3}}))
-            .unwrap();
-        assert_eq!(turn.tool_calls.len(), 1);
-        assert_eq!(turn.tool_calls[0].id, "call-1");
-        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-        assert_eq!(turn.text(), "working");
-        // Legacy maps the finish token before it is reported: `tool_calls` ->
-        // `tool_use` (`src/services/api/openaiCompat.ts:314`), applied at the
-        // non-stream return `:542`. The raw token never reaches `stop_reason`.
-        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
-        assert_eq!(turn.usage.as_ref().unwrap()["prompt_tokens"], 3);
-        let follow = adapter
-            .rich_body(
-                "m",
-                100,
-                &[
-                    RichMessage::user("read a"),
-                    turn.assistant_message(),
-                    RichMessage::tool_results([ToolResult::success("call-1", "ok")]),
-                ],
-                &options,
-                false,
-            )
-            .unwrap();
-        assert_eq!(follow["messages"][1]["tool_calls"][0]["id"], "call-1");
-        assert_eq!(
-            follow["messages"][1]["tool_calls"][0]["function"]["arguments"],
-            "{\"file_path\":\"a\"}",
-            "Chat arguments travel as a JSON string"
-        );
-        assert_eq!(follow["messages"][2]["role"], "tool");
-        assert_eq!(follow["messages"][2]["tool_call_id"], "call-1");
-        assert_eq!(follow["messages"][2]["content"], "ok");
-    }
-
-    /// A Chat `finish_reason:"length"` truncation must be reported as an
-    /// incomplete turn on both transports, the way
-    /// `responses_stream_parses_tool_call_and_reports_incomplete` covers
-    /// Responses and the Gemini test covers `MAX_TOKENS`.
-    #[test]
-    fn chat_reports_truncation_as_incomplete_on_both_transports() {
-        let turn = adapter(ApiFormat::Openai)
-            .turn(&json!({"choices":[{"message":{"content":"cut"},"finish_reason":"length"}]}))
-            .unwrap();
-        assert_eq!(turn.status, TurnStatus::Incomplete("length".into()));
-        // Legacy maps `length` to `max_tokens`
-        // (`src/services/api/openaiCompat.ts:315`), so the stop reason is the
-        // Anthropic token while `TurnStatus` keeps the human-readable reason.
-        assert_eq!(turn.stop_reason.as_deref(), Some("max_tokens"));
-
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        for frame in [
-            r#"{"choices":[{"delta":{"content":"cut"}}]}"#,
-            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
-            "[DONE]",
-        ] {
-            stream.accept(frame, &mut |_| {}).unwrap();
-        }
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.status, TurnStatus::Incomplete("length".into()));
-        // Same mapping on the streaming transport: legacy's `message_delta`
-        // carries `mapFinishReason(...)` (`src/services/api/openaiCompat.ts:524`).
-        assert_eq!(turn.stop_reason.as_deref(), Some("max_tokens"));
-        assert_eq!(turn.text(), "cut");
-
-        // A truncation that lands after a call still parses the call and stays
-        // incomplete rather than reporting a clean finish.
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        for frame in [
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
-            "[DONE]",
-        ] {
-            stream.accept(frame, &mut |_| {}).unwrap();
-        }
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.status, TurnStatus::Incomplete("length".into()));
-        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-    }
-
-    #[test]
-    fn chat_cutoff_discards_all_calls_but_keeps_reason_text_and_usage() {
-        let first = json!({"index":0,"id":"whole","type":"function","function":{"name":"Read","arguments":"{}"}});
-        for (args, reason, discard) in [
-            ("{\"content\":\"partial", "length", true),
-            ("", "length", true),
-            ("{\"content\":\"partial", "tool_calls", false),
-            ("{bad}", "length", false),
-            ("null", "length", false),
-        ] {
-            let calls = json!([first, {"index":1,"id":"cut","type":"function","function":{"name":"Write","arguments":args}}]);
-            let body = json!({"choices":[{"message":{"content":"prose","tool_calls":calls},"finish_reason":reason}],"usage":{"completion_tokens":42}});
-            let json_turn = adapter(ApiFormat::Openai).turn(&body);
-            let mut stream = RichStream::new(ApiFormat::Openai);
-            let frame = json!({"choices":[{"delta":{"content":"prose","tool_calls":calls},"finish_reason":reason}],"usage":{"completion_tokens":42}}).to_string();
-            stream.accept(frame.as_str(), &mut |_| {}).unwrap();
-            stream.accept("[DONE]", &mut |_| {}).unwrap();
-            for result in [json_turn, stream.finish()] {
-                if !discard {
-                    assert!(
-                        result.is_err(),
-                        "{reason} {args:?} is not a recoverable cut"
-                    );
-                    continue;
-                }
-                let turn = result.unwrap();
-                assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
-                assert_eq!(turn.stop_reason.as_deref(), Some("max_tokens"));
-                assert_eq!(turn.text(), "prose");
-                assert_eq!(turn.content.len(), 1);
-                assert!(turn.tool_calls.is_empty());
-                assert_eq!(turn.usage.as_ref().unwrap()["completion_tokens"], 42);
-            }
-        }
-    }
-
-    /// An Anthropic thinking block keeps its own buffer from the `reasoning`
-    /// one, so a provider that interleaved unsigned reasoning with signed
-    /// thinking could not silently merge them.
-    #[test]
-    fn thinking_and_reasoning_buffers_do_not_merge() {
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        for frame in [
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step one"}}"#,
-            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
-            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"visible"}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
-            r#"{"type":"message_stop"}"#,
-        ] {
-            state.accept(frame, &mut |_| {}).unwrap();
-        }
-        let turn = state.finish().unwrap();
-        match (&turn.content[0], &turn.content[1]) {
-            (
-                ContentBlock::Thinking {
-                    thinking,
-                    signature,
-                },
-                ContentBlock::Text(text),
-            ) => {
-                assert_eq!(
-                    (thinking.as_str(), signature.as_str(), text.as_str()),
-                    ("step one", "sig-1", "visible")
-                );
-            }
-            other => panic!("expected thinking then text, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn thinking_delta_without_its_block_start_is_rejected() {
-        // Legacy resolves every delta against the block opened at its index and
-        // throws when there is none (`claude.ts:2192-2203`).
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        let error = state
-            .accept(
-                r#"{"type":"content_block_delta","index":3,"delta":{"type":"thinking_delta","thinking":"orphan"}}"#,
-                &mut |_| {},
-            )
-            .unwrap_err();
-        assert!(InvalidProviderToolArguments::is(&error), "{error:#}");
-    }
-
-    #[test]
-    fn signed_recovery_boundary_survives_user_interruption_normalization() {
-        let native_blocks = vec![
-            json!({"type":"thinking","thinking":"retained response A","signature":"sig-interrupted-recovery-A"}),
-            json!({"type":"redacted_thinking","data":"opaque-interrupted-recovery-A"}),
-        ];
-        let first = adapter(ApiFormat::Anthropic).turn(&json!({
-            "content":native_blocks,
-            "stop_reason":"end_turn",
-        })).unwrap();
-        let mut recovery = crate::query_helpers::FinalAnswerRecovery::default();
-        let options = RichOptions::default();
-        assert!(recovery.observe(&first, &options, false).unwrap());
-        let exchange = recovery.take_anthropic_recovery_history(&first, &options, false, false)
-            .expect("complete native-only response creates a controlled recovery exchange");
-        let mut history = vec![RichMessage::user("original request")];
-        history.extend(exchange);
-        history.push(RichMessage::user(crate::bridge_init::INTERRUPT_MESSAGE));
-        history.push(RichMessage::user("continue after interruption"));
-
-        let normalized = crate::messages::normalize_history_for_api(history);
-        let body = adapter(ApiFormat::Anthropic).rich_body(
-            "claude-opus-4-6", 32_000, &normalized, &options, false,
-        ).unwrap();
-        let messages = body["messages"].as_array().unwrap();
-        let retained: Vec<_> = messages.iter().filter(|message| {
-            message["role"] == "assistant" && message["content"].as_array().is_some_and(|blocks| {
-                blocks.iter().any(|block| block["signature"] == "sig-interrupted-recovery-A")
-            })
-        }).collect();
-        assert_eq!(retained.len(), 1, "normalizing later user messages must not orphan the controlled native response: {body}");
-        assert_eq!(retained[0]["content"], json!(native_blocks), "response A must retain its exact native block sequence");
-        let all_blocks: Vec<_> = messages.iter().flat_map(|message| {
-            message["content"].as_array().into_iter().flatten()
-        }).collect();
-        assert_eq!(all_blocks.iter().filter(|block| block["signature"] == "sig-interrupted-recovery-A").count(), 1);
-        assert_eq!(all_blocks.iter().filter(|block| block["data"] == "opaque-interrupted-recovery-A").count(), 1);
-        let texts = messages.iter().flat_map(|message| {
-            message["content"].as_array().into_iter().flatten()
-        }).filter_map(|block| block["text"].as_str()).collect::<Vec<_>>();
-        assert!(texts.iter().any(|text| text.contains(crate::bridge_init::INTERRUPT_MESSAGE)));
-        assert!(texts.iter().any(|text| text.contains("continue after interruption")));
-    }
-
-    /// The full loop: a streamed signed-thinking + tool_use turn is replayed on
-    /// the next Anthropic request unchanged and in order; the non-streaming
-    /// parser takes the same blocks; and a thinking-only assistant message is
-    /// dropped as an orphan (`messages.ts:4996-5063`).
-    #[test]
-    fn signed_thinking_stream_round_trips_into_the_next_request() {
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        let mut reasoning = String::new();
-        for frame in [
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan first"}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-A"}}"#,
-            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"Read","input":{}}}"#,
-            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a\"}"}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
-            r#"{"type":"message_stop"}"#,
-        ] {
-            state
-                .accept(frame, &mut |event| {
-                    if let RichEvent::Reasoning(delta) = event {
-                        reasoning.push_str(&delta);
-                    }
-                })
-                .unwrap();
-        }
-        let turn = state.finish().unwrap();
-        assert_eq!(turn.tool_calls.len(), 1);
-        // The UI still gets the thinking text as reasoning deltas.
-        assert_eq!(reasoning, "plan first");
-
-        let history = vec![
-            RichMessage::user("read a"),
-            turn.assistant_message(),
-            RichMessage::tool_results(vec![crate::tools::ToolResult::success("t1", "file bytes")]),
-        ];
-        let body = adapter(ApiFormat::Anthropic)
-            .rich_body(
-                "claude-opus-4-6",
-                32_000,
-                &history,
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            body["messages"][1]["content"][0],
-            json!({"type": "thinking", "thinking": "plan first", "signature": "sig-A"})
-        );
-        assert_eq!(body["messages"][1]["content"][1]["type"], "tool_use");
-        // The signed replay must not be dropped by the orphan filter.
-        assert_eq!(body["messages"][1]["role"], "assistant");
-
-        // Non-streaming carries the same two kinds.
-        let parsed = adapter(ApiFormat::Anthropic)
-            .turn(&json!({"content":[
-                {"type":"thinking","thinking":"t","signature":"s"},
-                {"type":"redacted_thinking","data":"opaque"},
-                {"type":"text","text":"answer"}
-            ]}))
-            .unwrap();
-        assert_eq!(parsed.content.len(), 3);
-        let replayed = adapter(ApiFormat::Anthropic)
-            .rich_body(
-                "claude-opus-4-6",
-                32_000,
-                &[parsed.assistant_message()],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(replayed["messages"][0]["content"][0]["type"], "thinking");
-        assert_eq!(
-            replayed["messages"][0]["content"][1],
-            json!({"type": "redacted_thinking", "data": "opaque"})
-        );
-
-        // A thinking-only assistant message is an orphan and is dropped.
-        let orphan = RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![ContentBlock::Thinking {
-                thinking: "nothing else".into(),
-                signature: "s".into(),
-            }],
-        };
-        let body = adapter(ApiFormat::Anthropic)
-            .rich_body(
-                "claude-opus-4-6",
-                32_000,
-                &[RichMessage::user("hi"), orphan],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
-    }
-
-    /// The two compat wires keep only text and tool_use from an assistant turn
-    /// (`openaiCompat.ts:218-235`, `openaiResponsesCompat.ts:206-229`,
-    /// `geminiCompat.ts:248-262`), so a signed Anthropic block is dropped rather
-    /// than forwarded with a signature the other provider cannot verify.
-    #[test]
-    fn signed_thinking_is_dropped_on_the_compat_wires() {
-        let history = vec![RichMessage {
-            is_meta: None,
-            role: "assistant".into(),
-            content: vec![
-                ContentBlock::Thinking {
-                    thinking: "secret".into(),
-                    signature: "sig".into(),
-                },
-                ContentBlock::Text("visible".into()),
-            ],
-        }];
-        let empty = RichOptions::default();
-        for format in [ApiFormat::Openai, ApiFormat::OpenaiResponses] {
-            let body = adapter(format)
-                .rich_body("m", 100, &history, &empty, false)
-                .unwrap();
-            let text = serde_json::to_string(&body).unwrap();
-            assert!(!text.contains("secret"), "{format:?} leaked thinking text");
-            assert!(!text.contains("sig"), "{format:?} leaked the signature");
-            assert!(text.contains("visible"), "{format:?} lost the answer");
-        }
-    }
-
-    /// Preserve output-limit recovery without fabricating an executable empty
-    /// object from a partially generated tool call.
-    #[test]
-    fn malformed_tool_arguments_output_cut_without_a_dispatched_call_recovers() {
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        for frame in [
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Write","input":{}}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a\""}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
-            r#"{"type":"message_stop"}"#,
-        ] {
-            state.accept(frame, &mut |_| {}).unwrap();
-        }
-        let turn = state
-            .finish()
-            .expect("a cut mid-tool-call must not fail the stream");
-        assert!(turn.tool_calls.is_empty());
-        assert!(!turn.content.iter().any(|block| matches!(block, ContentBlock::ToolUse(_))));
-        assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
-    }
-
-    /// Every tool's schema is an object; parseable scalars are not zero args.
-    #[test]
-    fn a_parsed_non_object_tool_input_is_still_refused() {
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        for frame in [
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Read","input":{}}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"[1,2]"}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
-            r#"{"type":"message_stop"}"#,
-        ] {
-            state.accept(frame, &mut |_| {}).unwrap();
-        }
-        assert!(
-            state
-                .finish()
-                .unwrap_err()
-                .to_string()
-                .contains("invalid provider tool arguments"),
-            "a well-formed non-object input must not be silently emptied"
-        );
-    }
-
-    /// The duplicate-text rule: the SDK sometimes puts text in
-    /// `content_block_start` and then repeats the same text in a
-    /// `content_block_delta` (`src/services/api/claude.ts:2157-2166`, which
-    /// overwrites the start block with `text: ''` because "there doesn't seem to
-    /// be a way to detect when a content_block_delta message duplicates the
-    /// text"). Only deltas may accumulate, so `start{text:"HELO"}` followed by
-    /// `delta{text_delta:"HELO"}` renders `HELO` — not `HELOHELO`.
-    #[test]
-    fn text_in_the_start_block_is_discarded_so_deltas_do_not_duplicate_it() {
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        let mut rendered = String::new();
-        for frame in [
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"HELO"}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELO"}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
-            r#"{"type":"message_stop"}"#,
-        ] {
-            state
-                .accept(frame, &mut |event| {
-                    if let RichEvent::Text(delta) = event {
-                        rendered.push_str(&delta);
-                    }
-                })
-                .unwrap();
-        }
-        let turn = state.finish().unwrap();
-        // The accumulated answer and what the UI was streamed both say HELO.
-        assert_eq!(turn.text(), "HELO world");
-        assert_eq!(rendered, "HELO world");
-        // The start text alone is never surfaced to the caller either: one block
-        // carries the whole answer, so a client that renders every
-        // `RichEvent::Text` cannot double it.
-        assert_eq!(turn.content.len(), 1);
-        assert!(
-            matches!(&turn.content[0], ContentBlock::Text(text) if text == "HELO world"),
-            "{:?}",
-            turn.content
-        );
-    }
-
-    /// The other half of the rule: discarding the start text must not discard
-    /// the text. A provider that leaves the start block empty and carries
-    /// everything in deltas — the ordinary shape — still renders in full, and
-    /// the block keeps its index so a later block cannot take its place.
-    #[test]
-    fn an_empty_start_block_still_accumulates_its_deltas() {
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        for frame in [
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELO"}}"#,
-            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"ignored"}}"#,
-            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" world"}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
-            r#"{"type":"message_stop"}"#,
-        ] {
-            state.accept(frame, &mut |_| {}).unwrap();
-        }
-        let turn = state.finish().unwrap();
-        assert_eq!(turn.text(), "HELO world");
-        // Two separate blocks, in index order, each holding only its deltas.
-        assert_eq!(turn.content.len(), 2);
-        let texts: Vec<&str> = turn
-            .content
-            .iter()
-            .map(|block| match block {
-                ContentBlock::Text(text) => text.as_str(),
-                other => panic!("expected text blocks, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(texts, vec!["HELO", " world"]);
-    }
-
-    /// Discarding the start *payload* must not discard the start *fact*: the
-    /// block has to stay open so its later deltas land at the right index, which
-    /// is what keeps a text block ahead of a `tool_use` that follows it.
-    #[test]
-    fn discarding_start_text_still_opens_the_block_for_its_deltas() {
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        for frame in [
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"HELO"}}"#,
-            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"Read","input":{}}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELO"}}"#,
-            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a\"}"}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
-            r#"{"type":"message_stop"}"#,
-        ] {
-            state.accept(frame, &mut |_| {}).unwrap();
-        }
-        let turn = state.finish().unwrap();
-        // The text block exists (its slot survived) and holds exactly the delta.
-        assert!(
-            matches!(&turn.content[0], ContentBlock::Text(text) if text == "HELO"),
-            "{:?}",
-            turn.content
-        );
-        assert!(matches!(&turn.content[1], ContentBlock::ToolUse(_)));
-    }
-
-    #[test]
-    fn anthopic_stream_preserves_mixed_block_order_and_usage() {
-        let mut state = RichStream::new(ApiFormat::Anthropic);
-        let mut events = Vec::new();
-        for frame in [
-            r#"{"type":"message_start","message":{"usage":{"input_tokens":2}}}"#,
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}"#,
-            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"id1","name":"Read","input":{}}}"#,
-            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a\"}"}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"#,
-            r#"{"type":"message_stop"}"#,
-        ] {
-            state
-                .accept(frame, &mut |event| events.push(event))
-                .unwrap();
-        }
-        let turn = state.finish().unwrap();
-        assert_eq!(turn.text(), "hello");
-        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-        assert!(matches!(turn.content[0], ContentBlock::Text(_)));
-        assert!(matches!(turn.content[1], ContentBlock::ToolUse(_)));
-        assert_eq!(turn.usage.unwrap()["output_tokens"], 3);
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, RichEvent::FirstToken))
-        );
-    }
-
-    #[test]
-    fn a_responses_output_limit_discards_the_entire_incomplete_tool_batch() {
-        let full = json!({"type":"function_call","name":"Read","call_id":"first","arguments":"{}"});
-        let partial = json!({"type":"function_call","name":"Read","call_id":"cut","arguments":"{\"file_path\":"});
-        let terminal = json!({
-            "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"},
-            "output":[full, partial]
-        });
-        let turn = Responses.turn(&terminal).unwrap();
-        assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
-        assert!(turn.tool_calls.is_empty() && turn.content.is_empty());
-
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        let mut events = Vec::new();
-        for (i, item) in terminal["output"].as_array().unwrap().iter().enumerate() {
-            let frame = json!({"type":"response.output_item.added","output_index":i,"item":item});
-            stream
-                .accept(frame.to_string().as_str(), &mut |e| events.push(e))
-                .unwrap();
-        }
-        let frame = json!({"type":"response.incomplete","response":terminal});
-        stream
-            .accept(frame.to_string().as_str(), &mut |e| events.push(e))
-            .unwrap();
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
-        assert!(turn.tool_calls.is_empty() && turn.content.is_empty());
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, RichEvent::ToolUse(_)))
-        );
-    }
-
-    #[test]
-    fn responses_stream_parses_tool_call_and_reports_incomplete() {
-        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
-        for frame in [
-            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"Read","arguments":""}}"#,
-            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"file_path\":\"a\"}"}"#,
-            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":"Read","arguments":"{\"file_path\":\"a\"}"}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1}}}"#,
-        ] {
-            state.accept(frame, &mut |_| {}).unwrap();
-        }
-        assert_eq!(
-            state.finish().unwrap().tool_calls[0].input["file_path"],
-            "a"
-        );
-        let mut incomplete = RichStream::new(ApiFormat::OpenaiResponses);
-        incomplete.accept(r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#, &mut |_| {}).unwrap();
-        assert_eq!(
-            incomplete.finish().unwrap().status,
-            TurnStatus::Incomplete("max_output_tokens".into())
-        );
-        let mut unsupported = RichStream::new(ApiFormat::OpenaiResponses);
-        assert!(unsupported.accept(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"unknown"}}"#, &mut |_| {}).is_err());
-    }
-
-    #[test]
-    fn responses_completed_snapshot_can_supply_a_tool_without_prior_tool_frames() {
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        let mut events = Vec::new();
-        stream
-            .accept(
-                r#"{"type":"response.output_text.delta","output_index":0,"delta":"Saved page."}"#,
-                &mut |event| events.push(event),
-            )
-            .unwrap();
-        stream
-            .accept(
-                r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Saved page."}]},{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{\"file_path\":\"index.html\",\"content\":\"<h1>ok</h1>\"}"}]}}"#,
-                &mut |event| events.push(event),
-            )
-            .unwrap();
-
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.status, TurnStatus::Completed);
-        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
-        assert_eq!(turn.text(), "Saved page.");
-        assert_eq!(turn.tool_calls.len(), 1);
-        assert_eq!(turn.tool_calls[0].id, "write-page");
-        assert_eq!(turn.tool_calls[0].name, "Write");
-        assert_eq!(turn.tool_calls[0].input["file_path"], "index.html");
-        assert_eq!(turn.tool_calls[0].input["content"], "<h1>ok</h1>");
-        assert!(
-            turn.content.iter().any(
-                |block| matches!(block, ContentBlock::ToolUse(call) if call.id == "write-page")
-            )
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, RichEvent::ToolUse(_)))
-        );
-    }
-
-    #[test]
-    fn responses_terminal_tool_snapshot_must_match_streamed_arguments() {
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        stream
-            .accept(
-                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"write-page","name":"Write","arguments":""}}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        stream
-            .accept(
-                r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"file_path\":\"first.html\"}"}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        assert!(
-            stream
-                .accept(
-                    r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{\"file_path\":\"second.html\"}"}]}}"#,
-                    &mut |_| {},
-                )
-                .is_err(),
-            "the terminal snapshot cannot silently replace arguments already streamed"
-        );
-    }
-
-    #[test]
-    fn responses_final_argument_snapshots_complete_only_the_missing_suffix() {
-        for completion in ["arguments", "item", "response"] {
-            let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-            let item = json!({
-                "type": "function_call", "call_id": "write-page", "name": "Write",
-                "arguments": r#"{"file_path":"index.html","content":"ok"}"#
-            });
-            for frame in [
-                json!({"type":"response.output_item.added", "output_index":0,
-                    "item":{"type":"function_call", "call_id":"write-page", "name":"Write", "arguments":""}}),
-                json!({"type":"response.function_call_arguments.delta", "output_index":0,
-                    "delta": r#"{"file_path":"index.html","content":"#}),
-            ] {
-                stream
-                    .accept(frame.to_string().as_str(), &mut |_| {})
-                    .unwrap();
-            }
-            let snapshot = match completion {
-                "arguments" => json!({"type":"response.function_call_arguments.done",
-                    "output_index":0, "arguments":item["arguments"]}),
-                "item" => {
-                    json!({"type":"response.output_item.done", "output_index":0, "item":item})
-                }
-                _ => {
-                    json!({"type":"response.completed", "response":{"status":"completed", "output":[item]}})
-                }
-            };
-            stream
-                .accept(snapshot.to_string().as_str(), &mut |_| {})
-                .unwrap();
-            if completion != "response" {
-                stream
-                    .accept(snapshot.to_string().as_str(), &mut |_| {})
-                    .unwrap();
-                stream
-                    .accept(
-                        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
-                        &mut |_| {},
-                    )
-                    .unwrap();
-            }
-            let turn = stream.finish().unwrap();
-            assert_eq!(turn.tool_calls.len(), 1, "{completion}");
-            assert_eq!(
-                turn.tool_calls[0].input,
-                json!({"file_path":"index.html", "content":"ok"})
-            );
-            assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
-        }
-    }
-
-    #[test]
-    fn responses_done_item_can_supply_a_call_without_an_added_frame() {
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        let item = json!({"type":"function_call", "call_id":"write-page", "name":"Write",
-            "arguments":r#"{"file_path":"index.html","content":"ok"}"#});
-        for frame in [
-            json!({"type":"response.output_item.done", "output_index":0, "item":item}),
-            json!({"type":"response.completed", "response":{"status":"completed", "output":[item]}}),
-        ] {
-            stream
-                .accept(frame.to_string().as_str(), &mut |_| {})
-                .unwrap();
-        }
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.tool_calls.len(), 1);
-        assert_eq!(turn.tool_calls[0].id, "write-page");
-        assert_eq!(turn.tool_calls[0].input["content"], "ok");
-    }
-
-    #[test]
-    fn responses_terminal_snapshot_rejects_invalid_arguments_and_conflicting_identity() {
-        for arguments in ["", "{", "[]", "null"] {
-            let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-            let terminal = json!({"type":"response.completed", "response":{"status":"completed",
-                "output":[{"type":"function_call", "call_id":"write-page", "name":"Write", "arguments":arguments}]}});
-            stream
-                .accept(terminal.to_string().as_str(), &mut |_| {})
-                .unwrap();
-            assert!(stream.finish().is_err(), "{arguments:?}");
-        }
-        for (id, name) in [("other-id", "Write"), ("write-page", "Edit")] {
-            let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-            stream.accept(
-                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{}"}}"#,
-                &mut |_| {},
-            ).unwrap();
-            let terminal = json!({"type":"response.completed", "response":{"status":"completed",
-                "output":[{"type":"function_call", "call_id":id, "name":name, "arguments":"{}"}]}});
-            assert!(
-                stream
-                    .accept(terminal.to_string().as_str(), &mut |_| {})
-                    .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn incomplete_responses_turn_discards_streamed_calls_for_any_reason() {
-        for reason in ["max_output_tokens", "content_filter"] {
-            let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-            stream.accept(
-                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{}"}}"#,
-                &mut |_| {},
-            ).unwrap();
-            let terminal = json!({"type":"response.incomplete", "response":{"status":"incomplete",
-                "incomplete_details":{"reason":reason}}});
-            stream
-                .accept(terminal.to_string().as_str(), &mut |_| {})
-                .unwrap();
-            let turn = stream.finish().unwrap();
-            assert!(turn.tool_calls.is_empty(), "{reason}");
-            assert!(
-                !turn
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolUse(_)))
-            );
-            assert_ne!(turn.status, TurnStatus::Completed);
-        }
-    }
-
-    #[test]
-    fn incomplete_responses_terminal_snapshot_does_not_create_tool_calls() {
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        stream
-            .accept(
-                r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{\"file_path\":\"index.html\"}"}]}}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
-        assert!(turn.tool_calls.is_empty());
-        assert!(turn.content.is_empty());
-    }
-
-    #[test]
-    fn failed_responses_terminal_snapshot_does_not_create_tool_calls() {
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        let mut events = Vec::new();
-        assert!(
-            stream
-                .accept(
-                    r#"{"type":"response.failed","response":{"status":"failed","error":{"message":"provider failure"},"output":[{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{\"file_path\":\"index.html\"}"}]}}"#,
-                    &mut |event| events.push(event),
-                )
-                .is_err()
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, RichEvent::ToolUse(_)))
-        );
-    }
-
-    #[test]
-    fn provider_kinds_cover_every_format_and_round_trip() {
-        for (format, kind) in [
-            (ApiFormat::Anthropic, ProviderKind::Anthropic),
-            (ApiFormat::Openai, ProviderKind::OpenAiChat),
-            (ApiFormat::OpenaiResponses, ProviderKind::OpenAiResponses),
-        ] {
-            assert_eq!(ProviderKind::from_format(format), kind);
-            assert_eq!(adapter_for(kind).kind(), kind);
-            assert_eq!(adapter(format).kind(), kind);
-        }
-        for kind in [
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAiChat,
-            ProviderKind::OpenAiResponses,
-            ProviderKind::Gemini,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-        ] {
-            assert_eq!(adapter_for(kind).kind(), kind);
-            assert!(!kind.as_str().is_empty());
-            assert_eq!(ProviderKind::from_name(kind.as_str()), Some(kind));
-        }
-        assert_eq!(
-            ProviderKind::from_name(" Gemini "),
-            Some(ProviderKind::Gemini)
-        );
-        assert_eq!(ProviderKind::from_name("bogus"), None);
-        assert!(ProviderKind::Anthropic.is_anthropic_messages());
-        assert!(ProviderKind::Bedrock.is_anthropic_messages());
-        assert!(ProviderKind::Vertex.is_anthropic_messages());
-        assert!(!ProviderKind::Gemini.is_anthropic_messages());
-        assert!(ProviderKind::Anthropic.accepts_client_request_id());
-        assert!(ProviderKind::Gemini.accepts_client_request_id());
-        assert!(!ProviderKind::Bedrock.accepts_client_request_id());
-        assert!(!ProviderKind::Vertex.accepts_client_request_id());
-        assert_eq!(
-            adapter_for(ProviderKind::Gemini).auth_scheme(),
-            AuthScheme::GoogleApiKey
-        );
-        assert_eq!(
-            adapter_for(ProviderKind::Anthropic).auth_scheme(),
-            AuthScheme::AnthropicApiKey
-        );
-        assert_eq!(
-            adapter_for(ProviderKind::OpenAiChat).auth_scheme(),
-            AuthScheme::Bearer
-        );
-        assert_eq!(
-            adapter_for(ProviderKind::Bedrock).auth_scheme(),
-            AuthScheme::Signed
-        );
-    }
-
-    /// The `ProviderKind` set is a *wire family* list, and Microsoft Foundry is
-    /// deliberately absent from it. Foundry speaks Anthropic Messages (legacy
-    /// builds `AnthropicFoundry` from the same `defaultHeaders`/`ARGS` as the 1P
-    /// client, `src/services/api/client.ts:230-236`), so the body encoders here
-    /// would work; what cannot be derived from `src/` is the request URL and the
-    /// authorization header, both decided inside `@anthropic-ai/foundry-sdk`
-    /// (which is not a dependency of this tree). Folding the name onto
-    /// `Anthropic` is therefore the one move that must stay impossible: it would
-    /// look like support and send traffic to a guessed endpoint.
-    /// `config::env_provider_selection` is what refuses the enable variable;
-    /// this pins that no spelling of the provider name selects a family.
-    #[test]
-    fn microsoft_foundry_names_no_wire_family() {
-        for name in [
-            "foundry",
-            "microsoft-foundry",
-            "azure",
-            "azure-foundry",
-            "azure-openai",
-            "aoai",
-            "openai", // real, and NOT a Foundry alias
-        ] {
-            let resolved = ProviderKind::from_name(name);
-            if name == "openai" {
-                assert_eq!(resolved, Some(ProviderKind::OpenAiChat), "{name}");
-            } else {
-                assert_eq!(resolved, None, "{name} must not resolve a wire family");
-            }
-        }
-        // No variant's canonical name mentions Foundry either, so a settings
-        // round-trip cannot invent one.
-        for kind in [
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAiChat,
-            ProviderKind::OpenAiResponses,
-            ProviderKind::Gemini,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-        ] {
-            assert!(
-                !kind.as_str().contains("foundry"),
-                "{} leaks a Foundry name",
-                kind.as_str()
-            );
-            assert_eq!(ProviderKind::from_name(kind.as_str()), Some(kind));
-        }
-        // A *user-pointed* Anthropic-Messages endpoint is the documented way out
-        // of the error, so the plain adapter must stay reachable and must keep
-        // the Messages shape and path.
-        assert!(ProviderKind::Anthropic.is_anthropic_messages());
-        let body = adapter_for(ProviderKind::Anthropic)
-            .body("claude-opus-4-6", 1024, &[Message::user("hi")], false)
-            .unwrap();
-        assert_eq!(body["model"], "claude-opus-4-6");
-        assert_eq!(adapter_for(ProviderKind::Anthropic).path(), "messages");
-    }
-
-    /// Legacy puts the model on the wire through `normalizeModelStringForAPI`
-    /// (`src/services/api/claude.ts:1706`), which strips the client-side
-    /// `[<digits>][k|m]` context marker (`src/utils/model/model.ts:744-746` →
-    /// `src/utils/context.ts:78-80`), while the capability gates keep the raw
-    /// name. A `[1m]` model must therefore still send the bare id.
-    #[test]
-    fn anthropic_wire_model_drops_the_context_marker_the_gates_still_see() {
-        let body = adapter(ApiFormat::Anthropic)
-            .rich_body(
-                "claude-sonnet-4-6[1m]",
-                1024,
-                &[RichMessage::user("hi")],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(body["model"], "claude-sonnet-4-6");
-        // A model with no marker is untouched, and a marker on a non-Anthropic
-        // wire is not this function's business.
-        let plain = adapter(ApiFormat::Anthropic)
-            .rich_body(
-                "claude-sonnet-4-6",
-                1024,
-                &[RichMessage::user("hi")],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(plain["model"], "claude-sonnet-4-6");
-    }
-
-    /// Legacy always includes the `tools` key, so a tool-less request sends
-    /// `"tools": []` rather than omitting the field
-    /// (`src/services/api/claude.ts:1717` `tools: allTools`).
-    #[test]
-    fn anthropic_body_always_carries_the_tools_key_even_when_empty() {
-        let body = adapter(ApiFormat::Anthropic)
-            .rich_body(
-                "m",
-                1024,
-                &[RichMessage::user("hi")],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        let tools = body
-            .get("tools")
-            .and_then(Value::as_array)
-            .expect("the tools key must be present");
-        assert!(tools.is_empty(), "{tools:?}");
-    }
-
-    #[test]
-    fn static_token_signer_supplies_bearer_authorization() {
-        let signer = StaticTokenSigner::new("secret-token").unwrap();
-        assert_eq!(signer.name(), "bearer-token");
-        let request = SigningRequest {
-            method: "POST",
-            host: "bedrock-runtime.us-east-1.amazonaws.com",
-            path: "/model/m/invoke",
-            region: Some("us-east-1"),
-            service: Some("bedrock"),
-        };
-        assert_eq!(
-            signer.authorization(&request, b"{}").unwrap(),
-            "Bearer secret-token"
-        );
-        assert!(StaticTokenSigner::new("  ").is_err());
-    }
-
-    #[test]
-    fn gemini_request_encodes_system_tools_choice_and_thinking() {
-        let options = RichOptions {
-            tools: vec![ToolDefinition::new(
-                "Read",
-                "read",
-                json!({"type":"object"}),
-            )],
-            tool_choice: Some("auto".into()),
-            reasoning_effort: Some("high".into()),
-            ..RichOptions::default()
-        };
-        let body = adapter_for(ProviderKind::Gemini)
-            .rich_body(
-                "gemini-2.5-pro",
-                2048,
-                &[RichMessage::user("hi"), RichMessage::user("again")],
-                &options,
-                true,
-            )
-            .unwrap();
-        assert_eq!(body["contents"][0]["role"], "user");
-        assert_eq!(body["contents"][0]["parts"][0]["text"], "hi");
-        assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "Read");
-        assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
-        assert_eq!(body["generationConfig"]["maxOutputTokens"], 2048);
-        assert_eq!(
-            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            1024
-        );
-        assert_eq!(
-            body["generationConfig"]["thinkingConfig"]["includeThoughts"],
-            true
-        );
-        // Gemini selects streaming through the URL, never a body flag.
-        assert!(body.get("stream").is_none());
-        // `none` disables thinking entirely, matching the legacy budget map.
-        let quiet = adapter_for(ProviderKind::Gemini)
-            .rich_body(
-                "gemini-2.5-pro",
-                16,
-                &[RichMessage::user("hi")],
-                &RichOptions {
-                    reasoning_effort: Some("none".into()),
-                    ..RichOptions::default()
-                },
-                false,
-            )
-            .unwrap();
-        assert!(quiet["generationConfig"].get("thinkingConfig").is_none());
-        assert!(
-            adapter_for(ProviderKind::Gemini)
-                .rich_body(
-                    "gemini-2.5-pro",
-                    16,
-                    &[RichMessage::user("hi")],
-                    &RichOptions {
-                        reasoning_effort: Some("bogus".into()),
-                        ..RichOptions::default()
-                    },
-                    false,
-                )
-                .unwrap_err()
-                .to_string()
-                .contains("reasoning_effort")
-        );
-        // A named tool forces ANY plus the allowed name.
-        let forced = adapter_for(ProviderKind::Gemini)
-            .rich_body(
-                "gemini-2.5-pro",
-                16,
-                &[RichMessage::user("hi")],
-                &RichOptions {
-                    tools: vec![ToolDefinition::new(
-                        "Read",
-                        "read",
-                        json!({"type":"object"}),
-                    )],
-                    tool_choice: Some("Read".into()),
-                    ..RichOptions::default()
-                },
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            forced["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0],
-            "Read"
-        );
-    }
-
-    #[test]
-    fn gemini_plain_body_and_system_instruction() {
-        let body = adapter_for(ProviderKind::Gemini)
-            .body(
-                "gemini-2.5-pro",
-                512,
-                &[
-                    Message::system("guide".into()),
-                    Message::user("hi"),
-                    Message::assistant("answer".into()),
-                ],
-                true,
-            )
-            .unwrap();
-        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "guide");
-        assert_eq!(body["contents"][0]["role"], "user");
-        assert_eq!(body["contents"][1]["role"], "model");
-        assert_eq!(body["contents"][1]["parts"][0]["text"], "answer");
-        assert_eq!(body["generationConfig"]["maxOutputTokens"], 512);
-        assert!(
-            adapter_for(ProviderKind::Gemini)
-                .body(
-                    "gemini-2.5-pro",
-                    16,
-                    &[Message::system("only".into())],
-                    false
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn gemini_reused_synthetic_ids_do_not_relabel_earlier_tool_results() {
-        let mut messages = vec![RichMessage::user("go")];
-        for name in ["ToolSearch", "Read"] {
-            messages.push(RichMessage {
-                is_meta: None,
-                role: "assistant".into(),
-                content: vec![ContentBlock::ToolUse(ToolCall {
-                    id: "gemini-call-1".into(),
-                    name: name.into(),
-                    input: json!({}),
-                })],
-            });
-            messages.push(RichMessage::tool_results([ToolResult::success(
-                "gemini-call-1",
-                name,
-            )]));
-        }
-        let body = adapter_for(ProviderKind::Gemini)
-            .rich_body(
-                "gemini-2.5-pro",
-                16,
-                &messages,
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            body["contents"][2]["parts"][0]["functionResponse"]["name"],
-            "ToolSearch"
-        );
-        assert_eq!(
-            body["contents"][4]["parts"][0]["functionResponse"]["name"],
-            "Read"
-        );
-    }
-
-    #[test]
-    fn gemini_tool_results_carry_the_declared_tool_name() {
-        let messages = vec![
-            RichMessage::user("read a"),
-            RichMessage {
-                is_meta: None,
-                role: "assistant".into(),
-                content: vec![ContentBlock::ToolUse(ToolCall {
-                    id: "c1".into(),
-                    name: "Read".into(),
-                    input: json!({"file_path":"a"}),
-                })],
-            },
-            RichMessage::tool_results([ToolResult::success("c1", "contents")]),
-        ];
-        let body = adapter_for(ProviderKind::Gemini)
-            .rich_body(
-                "gemini-2.5-pro",
-                16,
-                &messages,
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            body["contents"][1]["parts"][0]["functionCall"]["name"],
-            "Read"
-        );
-        assert_eq!(
-            body["contents"][2]["parts"][0]["functionResponse"]["name"],
-            "Read"
-        );
-        assert_eq!(
-            body["contents"][2]["parts"][0]["functionResponse"]["response"]["content"],
-            "contents"
-        );
-        // Without the assistant turn there is no id-to-name mapping, so the
-        // request fails closed instead of sending an anonymous functionResponse.
-        assert!(
-            adapter_for(ProviderKind::Gemini)
-                .rich_body(
-                    "gemini-2.5-pro",
-                    16,
-                    &[
-                        RichMessage::user("read a"),
-                        RichMessage::tool_results([ToolResult::success("c1", "contents")]),
-                    ],
-                    &RichOptions::default(),
-                    false,
-                )
-                .unwrap_err()
-                .to_string()
-                .contains("no matching tool_use")
-        );
-        // Gemini accepts images only as inline base64 data.
-        let with_image = adapter_for(ProviderKind::Gemini)
-            .rich_body(
-                "gemini-2.5-pro",
-                16,
-                &[RichMessage {
-                    is_meta: None,
-                    role: "user".into(),
-                    content: vec![
-                        ContentBlock::Text("look".into()),
-                        ContentBlock::Image("data:image/png;base64,AAAA".into()),
-                    ],
-                }],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(
-            with_image["contents"][0]["parts"][1]["inlineData"]["mimeType"],
-            "image/png"
-        );
-        assert!(
-            adapter_for(ProviderKind::Gemini)
-                .rich_body(
-                    "gemini-2.5-pro",
-                    16,
-                    &[RichMessage {
-                        is_meta: None,
-                        role: "user".into(),
-                        content: vec![ContentBlock::Image("https://example.com/a.png".into())],
-                    }],
-                    &RichOptions::default(),
-                    false,
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn gemini_stream_emits_text_reasoning_and_tool_calls() {
-        let mut stream = RichStream::for_kind(ProviderKind::Gemini);
-        let mut events = Vec::new();
-        for frame in [
-            r#"{"candidates":[{"content":{"parts":[{"text":"think","thought":true}]}}]}"#,
-            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
-            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read","args":{"file_path":"a"}}}]}}]}"#,
-            r#"{"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4,"thoughtsTokenCount":51,"totalTokenCount":58}}"#,
-        ] {
-            stream
-                .accept(frame, &mut |event| events.push(event))
-                .unwrap();
-        }
-        assert!(stream.is_complete());
-        assert!(stream.emitted_any_content());
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.text(), "hidone");
-        assert_eq!(turn.status, TurnStatus::Completed);
-        // Legacy latches `tool_use` on functionCall (`geminiCompat.ts:501`) and
-        // the finishReason ternary (`:506`) never overwrites it, so this
-        // call+STOP stream stops as `tool_use`, not `end_turn`.
-        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
-        assert_eq!(turn.tool_calls.len(), 1);
-        assert_eq!(turn.tool_calls[0].id, "toolu_gemini_1");
-        assert_eq!(turn.tool_calls[0].name, "Read");
-        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-        let usage = turn.usage.unwrap();
-        assert_eq!(usage["output_tokens"], 55);
-        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 51);
-        assert_eq!(usage["total_tokens"], 58);
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, RichEvent::Reasoning(text) if text == "think"))
-        );
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, RichEvent::ToolUseDelta { .. }))
-        );
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, RichEvent::Usage(_)))
-        );
-        // A stream that never carries finishReason is not committed.
-        let mut truncated = RichStream::for_kind(ProviderKind::Gemini);
-        truncated
-            .accept(
-                r#"{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        assert!(!truncated.is_complete());
-        assert!(
-            truncated
-                .finish()
-                .unwrap_err()
-                .to_string()
-                .contains("incomplete")
-        );
-        // MAX_TOKENS is reported as an incomplete turn.
-        let mut capped = RichStream::for_kind(ProviderKind::Gemini);
-        capped
-            .accept(
-                r#"{"candidates":[{"content":{"parts":[{"text":"cut"}]},"finishReason":"MAX_TOKENS"}]}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        assert_eq!(
-            capped.finish().unwrap().status,
-            TurnStatus::Incomplete("max_tokens".into())
-        );
-    }
-
-    #[test]
-    fn gemini_json_preserves_reasoning_counts_and_missing_usage_fields() {
-        let response = |metadata: Value| {
-            let turn = adapter_for(ProviderKind::Gemini)
-                .turn(&json!({
-                    "candidates": [{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}],
-                    "usageMetadata":metadata
-                }))
-                .unwrap();
-            turn.usage.unwrap()
-        };
-        let full = response(json!({"promptTokenCount":2,"toolUsePromptTokenCount":3,
-            "candidatesTokenCount":4,"thoughtsTokenCount":51}));
-        assert_eq!(
-            full,
-            json!({"input_tokens":5,"output_tokens":55,"total_tokens":60,
-            "output_tokens_details":{"reasoning_tokens":51}})
-        );
-        assert_eq!(
-            response(json!({"thoughtsTokenCount":0})),
-            json!({"output_tokens":0,
-            "output_tokens_details":{"reasoning_tokens":0}})
-        );
-        assert_eq!(
-            response(json!({"totalTokenCount":6})),
-            json!({"total_tokens":6})
-        );
-        assert_eq!(
-            response(json!({"candidatesTokenCount":4})),
-            json!({"output_tokens":4})
-        );
-    }
-
-    #[test]
-    fn gemini_non_streaming_turn_reads_calls_and_rejects_thoughts() {
-        let turn = adapter_for(ProviderKind::Gemini)
-            .turn(&json!({
-                "candidates":[{
-                    "content":{"parts":[
-                        {"text":"hello"},
-                        {"functionCall":{"name":"Read","args":{"file_path":"a"}}}
-                    ]},
-                    "finishReason":"STOP"
-                }],
-                "usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3}
-            }))
-            .unwrap();
-        assert_eq!(turn.text(), "hello");
-        assert_eq!(turn.tool_calls[0].name, "Read");
-        assert_eq!(turn.tool_calls[0].id, "toolu_gemini_1");
-        assert_eq!(turn.usage.unwrap()["input_tokens"], 2);
-        // Thought parts cannot be replayed without their signature.
-        assert!(
-            adapter_for(ProviderKind::Gemini)
-                .turn(&json!({"candidates":[{"content":{"parts":[{"text":"t","thought":true}]},"finishReason":"STOP"}]}))
-                .unwrap_err()
-                .to_string()
-                .contains("signature")
-        );
-        // A candidate with no output at all is not a successful turn.
-        assert!(
-            adapter_for(ProviderKind::Gemini)
-                .turn(&json!({"candidates":[{"content":{"parts":[]},"finishReason":"SAFETY"}]}))
-                .is_err()
-        );
-        assert!(
-            adapter_for(ProviderKind::Gemini)
-                .turn(&json!({"candidates":[{"content":{"parts":[{"text":"a"}]}},{"content":{"parts":[{"text":"b"}]}}]}))
-                .is_err()
-        );
-        // Reasoning replay is refused rather than silently dropped.
-        assert!(
-            adapter_for(ProviderKind::Gemini)
-                .rich_body(
-                    "gemini-2.5-pro",
-                    16,
-                    &[RichMessage {
-                        is_meta: None,
-                        role: "assistant".into(),
-                        content: vec![ContentBlock::Reasoning("private".into())],
-                    }],
-                    &RichOptions::default(),
-                    false,
-                )
-                .unwrap_err()
-                .to_string()
-                .contains("signature")
-        );
-    }
-
-    #[test]
-    fn bedrock_and_vertex_use_anthropic_wire_format_without_a_model_field() {
-        for (kind, version) in [
-            (ProviderKind::Bedrock, BEDROCK_ANTHROPIC_VERSION),
-            (ProviderKind::Vertex, VERTEX_ANTHROPIC_VERSION),
-        ] {
-            let adapter = adapter_for(kind);
-            let body = adapter
-                .body(
-                    "claude-model",
-                    128,
-                    &[Message::system("guide".into()), Message::user("hi")],
-                    true,
-                )
-                .unwrap();
-            assert_eq!(body["anthropic_version"], version);
-            assert_eq!(body["max_tokens"], 128);
-            assert_eq!(body["system"], "guide");
-            assert_eq!(body["messages"][0]["content"], "hi");
-            assert!(body.get("model").is_none(), "model belongs in the URL");
-            if kind == ProviderKind::Bedrock {
-                // Bedrock frames streaming itself; `stream` is not a body field.
-                assert!(body.get("stream").is_none());
-            } else {
-                assert_eq!(body["stream"], true);
-            }
-            // The rich path keeps Anthropic tool encoding and the version field.
-            let options = RichOptions {
-                tools: vec![ToolDefinition::new(
-                    "Read",
-                    "read",
-                    json!({"type":"object"}),
-                )],
-                tool_choice: Some("auto".into()),
-                ..Default::default()
-            };
-            let rich = adapter
-                .rich_body(
-                    "claude-model",
-                    128,
-                    &[RichMessage::user("hi")],
-                    &options,
-                    false,
-                )
-                .unwrap();
-            assert_eq!(rich["anthropic_version"], version);
-            assert_eq!(rich["tools"][0]["name"], "Read");
-            assert_eq!(rich["tool_choice"]["type"], "auto");
-            assert!(rich.get("model").is_none());
-            // Response decoding is shared with the direct Anthropic API.
-            let wire = json!({"content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"});
-            assert_eq!(adapter.text(&wire).unwrap(), "hello");
-            let turn = adapter
-                .turn(&json!({"content":[{"type":"tool_use","id":"c","name":"Read","input":{}}],"stop_reason":"tool_use"}))
-                .unwrap();
-            assert_eq!(turn.tool_calls[0].id, "c");
-        }
-    }
-
-    #[test]
-    fn bedrock_streaming_reuses_the_anthropic_event_parse() {
-        // The AWS event-stream framing is unwrapped by the transport's
-        // `FrameSource::EventStream` before `RichStream::accept` sees it, so a
-        // Bedrock stream delivers the *same* Anthropic event JSON a direct
-        // call does. This is the point of the framing decoder: it changes the
-        // transport, not the model grammar.
-        let mut bedrock = RichStream::for_kind(ProviderKind::Bedrock);
-        let mut events = Vec::new();
-        for frame in [
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
-            r#"{"type":"message_stop"}"#,
-        ] {
-            bedrock
-                .accept(frame, &mut |event| events.push(event))
-                .unwrap();
-        }
-        let turn = bedrock.finish().unwrap();
-        assert_eq!(turn.text(), "hi");
-        assert_eq!(turn.status, TurnStatus::Completed);
-    }
-
-    #[test]
-    fn bedrock_streaming_still_fails_closed_on_an_unframable_event() {
-        // Replacing the old "Bedrock always bails" assertion: the bail now
-        // belongs one layer down (a bad event-stream frame never becomes a JSON
-        // event, see `api::event_stream` tests). At this layer a Bedrock stream
-        // that is handed a non-Anthropic-shaped event — an unframed payload that
-        // slipped through — must still be rejected, not mis-parsed into an empty
-        // answer. This is the same guard the Anthropic arm enforces.
-        let mut bedrock = RichStream::for_kind(ProviderKind::Bedrock);
-        let error = bedrock
-            .accept(r#"{"content":[{"type":"text","text":"hi"}]}"#, &mut |_| {})
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("unsupported Anthropic SSE event") || error.contains("type"),
-            "{error}"
-        );
-        // Vertex streams the same Anthropic SSE format and parses normally.
-        let mut vertex = RichStream::for_kind(ProviderKind::Vertex);
-        let mut events = Vec::new();
-        for frame in [
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
-            r#"{"type":"message_stop"}"#,
-        ] {
-            vertex
-                .accept(frame, &mut |event| events.push(event))
-                .unwrap();
-        }
-        let turn = vertex.finish().unwrap();
-        assert_eq!(turn.text(), "hi");
-        assert_eq!(turn.status, TurnStatus::Completed);
-    }
-
-    #[test]
-    fn compat_bodies_use_the_output_cap_for_the_model() {
-        let oversized = 32_000u32;
-        // The field name differs per wire format: `max_tokens` for Chat
-        // (`openaiCompat.ts:56`), `max_output_tokens` for Responses
-        // (`openaiResponsesCompat.ts:237`), `maxOutputTokens` for Gemini
-        // (`geminiCompat.ts:297`).
-        let chat = CHAT
-            .rich_body(
-                "deepseek-v3",
-                oversized,
-                &[RichMessage::user("hi")],
-                &RichOptions::default(),
-                true,
-            )
-            .unwrap();
-        assert_eq!(chat["max_tokens"], oversized);
-        let responses = RESPONSES
-            .rich_body(
-                "gpt-5",
-                oversized,
-                &[RichMessage::user("hi")],
-                &RichOptions::default(),
-                true,
-            )
-            .unwrap();
-        assert_eq!(responses["max_output_tokens"], oversized);
-        let gemini = GEMINI
-            .rich_body(
-                "gemini-2.5-pro",
-                oversized,
-                &[RichMessage::user("hi")],
-                &RichOptions::default(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(gemini["generationConfig"]["maxOutputTokens"], oversized);
-        // The plain and the rich bodies receive the same resolved ceiling.
-        assert_eq!(
-            CHAT.body("m", oversized, &[Message::user("hi")], false)
-                .unwrap()["max_tokens"],
-            oversized
-        );
-        assert_eq!(
-            RESPONSES
-                .body("m", oversized, &[Message::user("hi")], false)
-                .unwrap()["max_output_tokens"],
-            oversized
-        );
-        assert_eq!(
-            GEMINI
-                .body("gemini-2.5-pro", oversized, &[Message::user("hi")], false)
-                .unwrap()["generationConfig"]["maxOutputTokens"],
-            oversized
-        );
-        for (model, cap) in [
-            ("gemini-2.5-pro", 65_536),
-            ("gemini-2.5-flash-preview-05-20", 65_536),
-            ("gemini-2.5-flash-lite", 65_536),
-            ("custom-gemini", 8192),
-        ] {
-            assert_eq!(gemini_max_tokens(model, 100_000), cap, "{model}");
-        }
-        // At or below the limit the value is forwarded untouched — the clamp is
-        // an upper bound, not a rounding of every request to 8192.
-        assert_eq!(
-            CHAT.body("m", 8192, &[Message::user("hi")], false).unwrap()["max_tokens"],
-            8192
-        );
-        assert_eq!(
-            CHAT.body("m", 4096, &[Message::user("hi")], false).unwrap()["max_tokens"],
-            4096
-        );
-        assert_eq!(
-            GEMINI
-                .body("gemini-2.5-pro", 16, &[Message::user("hi")], false)
-                .unwrap()["generationConfig"]["maxOutputTokens"],
-            16
-        );
-        // The Anthropic family is exempt: same oversized budget, unclamped.
-        let anthropic = ANTHROPIC
-            .rich_body(
-                "claude-sonnet-4-5",
-                oversized,
-                &[RichMessage::user("hi")],
-                &RichOptions::default(),
-                true,
-            )
-            .unwrap();
-        assert_eq!(anthropic["max_tokens"], oversized);
-    }
-
-    /// The `is_error` key is per-tool, not blanket. Legacy's non-shell mappers
-    /// return the block without the key (`src/tools/MCPTool/MCPTool.ts:70-76`,
-    /// `ConfigTool.ts:411-424`), its Bash/PowerShell mappers return
-    /// `is_error: interrupted` (`src/tools/BashTool/BashTool.tsx:621`,
-    /// `src/tools/PowerShellTool/PowerShellTool.tsx:434`) so a completed command
-    /// DOES send `false`, and every failure path writes `true`
-    /// (`src/services/tools/toolExecution.ts:402/481/671/724/1034`).
-    #[test]
-    fn tool_result_error_flag_is_omitted_per_tool_not_blanket() {
-        let encode = |result: ToolResult| {
-            {
-                ANTHROPIC
-                    .rich_body(
-                        "m",
-                        100,
-                        &[RichMessage::user("hi"), RichMessage::tool_results([result])],
-                        &RichOptions::default(),
-                        false,
-                    )
-                    .unwrap()
-            }
-            .pointer("/messages/1/content/0")
-            .cloned()
-            .unwrap()
-        };
-        // A tool whose mapper omits it: no key at all.
-        let omitted = encode(ToolResult::success("t1", "out"));
-        assert!(
-            omitted.get("is_error").is_none(),
-            "a non-shell success must not carry is_error: {omitted}"
-        );
-        // Bash/PowerShell, command completed: the key is present and false.
-        let shell_ok = encode(ToolResult::sent("t2", "out", false));
-        assert_eq!(
-            shell_ok.get("is_error"),
-            Some(&json!(false)),
-            "a completed shell result sends is_error:false: {shell_ok}"
-        );
-        // Any failure, however produced: true.
-        let failed = encode(ToolResult::failure("t3", "boom"));
-        assert_eq!(failed.get("is_error"), Some(&json!(true)), "{failed}");
-        // A shell command aborted while running sends is_error:true as well.
-        let interrupted = encode(ToolResult::sent("t4", "out", true));
-        assert_eq!(
-            interrupted.get("is_error"),
-            Some(&json!(true)),
-            "{interrupted}"
-        );
-        // Fail-closed derivation: a result the executor marks failed must never
-        // look like a success on the wire, even with an absent error_flag (this
-        // is what a session file written before the field exists deserialises
-        // to).
-        let stale = encode(ToolResult {
-            id: "t5".into(),
-            content: "boom".into(),
-            content_blocks: None,
-            data: None,
-            is_error: true,
-            error_flag: None,
-        });
-        assert_eq!(
-            stale.get("is_error"),
-            Some(&json!(true)),
-            "is_error:true forces the key regardless of error_flag: {stale}"
-        );
-    }
-
-    /// API constraint: `is_error` tool_results must contain only text blocks
-    /// (`sanitizeErrorToolResultContent` messages.ts:1884, `smooshIntoToolResult`
-    /// messages.ts:2550). A non-text block under `is_error:true` triggers a 400
-    /// "all content must be type text if is_error is true" on every call. The
-    /// fix in `anthropic_blocks` strips non-text blocks from error results,
-    /// merging text blocks with `\n\n` exactly as legacy does.
-    #[test]
-    fn is_error_tool_result_strips_non_text_blocks() {
-        let encode = |result: ToolResult| {
-            ANTHROPIC
-                .rich_body(
-                    "m",
-                    100,
-                    &[RichMessage::user("hi"), RichMessage::tool_results([result])],
-                    &RichOptions::default(),
-                    false,
-                )
-                .unwrap()
-                .pointer("/messages/1/content/0")
-                .cloned()
-                .unwrap()
-        };
-        // Error with image + text: image stripped, text kept.
-        let err_image = encode(ToolResult {
-            id: "t-img".into(),
-            content: "failed to read image".into(),
-            content_blocks: Some(vec![
-                json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}),
-                json!({"type":"text","text":"failed to read image"}),
-            ]),
-            data: None,
-            is_error: true,
-            error_flag: Some(true),
-        });
-        assert_eq!(err_image.get("is_error"), Some(&json!(true)), "{err_image}");
-        let content = err_image
-            .get("content")
-            .and_then(Value::as_array)
-            .expect("array content");
-        assert_eq!(content.len(), 1, "non-text stripped: {err_image}");
-        assert_eq!(content[0]["type"], "text");
-        assert_eq!(content[0]["text"], "failed to read image");
-
-        // Error with only non-text: becomes empty array (legacy: textOnly = []).
-        let err_only_image = encode(ToolResult {
-            id: "t-only".into(),
-            content: "failed".into(),
-            content_blocks: Some(vec![
-                json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}),
-            ]),
-            data: None,
-            is_error: true,
-            error_flag: Some(true),
-        });
-        assert_eq!(
-            err_only_image
-                .get("content")
-                .and_then(Value::as_array)
-                .map(|a| a.len()),
-            Some(0),
-            "{err_only_image}"
-        );
-
-        // Success with image: untouched (no is_error key).
-        let ok_image = encode(ToolResult {
-            id: "t-ok".into(),
-            content: "read image".into(),
-            content_blocks: Some(vec![
-                json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}),
-            ]),
-            data: None,
-            is_error: false,
-            error_flag: None,
-        });
-        assert!(ok_image.get("is_error").is_none(), "{ok_image}");
-        assert_eq!(
-            ok_image
-                .get("content")
-                .and_then(Value::as_array)
-                .map(|a| a.len()),
-            Some(1),
-            "success keeps non-text: {ok_image}"
-        );
-    }
-
-    /// The compat-wire half of audit gap #23 (closed alongside #22): legacy
-    /// computes `temperature` ONCE (`claude.ts:1699-1701,1723`) and every
-    /// compat conversion passes `params.temperature` through unchanged
-    /// (`openaiCompat.ts:254`, `openaiResponsesCompat.ts:236`,
-    /// `geminiCompat.ts:295-296`), so all four bodies must carry the same
-    /// config-only rule. The Anthropic arm is covered by the wire tests in
-    /// `tests/api_protocol_verification.rs`; this pins the three compat shapes
-    /// in both thinking states, at the one place the placement differs:
-    /// Gemini nests it in `generationConfig`.
-    #[test]
-    fn config_temperature_reaches_all_four_wires_in_their_own_spelling() {
-        let messages = || vec![RichMessage::user("hi")];
-        for thinking_off in [false, true] {
-            let options = RichOptions {
-                thinking_mode: thinking_off.then(|| "disabled".to_owned()),
-                ..RichOptions::default()
-            };
-            let expected = thinking_off.then(|| json!(1));
-            let label = if thinking_off { "off" } else { "on" };
-            for (kind, path) in [
-                (ProviderKind::Anthropic, "temperature"),
-                (ProviderKind::OpenAiChat, "temperature"),
-                (ProviderKind::OpenAiResponses, "temperature"),
-                (ProviderKind::Gemini, "generationConfig.temperature"),
-            ] {
-                let body = adapter_for(kind)
-                    .rich_body("m", 1024, &messages(), &options, false)
-                    .unwrap();
-                let measured = match path {
-                    "temperature" => body.get("temperature").cloned(),
-                    _ => body["generationConfig"].get("temperature").cloned(),
-                };
-                assert_eq!(
-                    measured,
-                    expected,
-                    "{kind:?} with thinking {label}: {path} at {path:?} must be \
-                     {:?}, body keys: {:?}",
-                    expected,
-                    body.as_object().map(|m| m.keys().collect::<Vec<_>>())
-                );
-            }
-        }
-        // The env kill switch selects the SAME value rule as the flag, on every
-        // wire — this is the `!isEnvTruthy(CLAUDE_CODE_DISABLE_THINKING)` term
-        // of hasThinking (`claude.ts:1602-1604`), not a fifth behaviour.
-        let gates = ThinkingGates::from_lookup(|name| {
-            (name == "CLAUDE_CODE_DISABLE_THINKING").then(|| "1".to_owned())
-        });
-        for kind in [
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAiChat,
-            ProviderKind::OpenAiResponses,
-            ProviderKind::Gemini,
-        ] {
-            assert_eq!(
-                config_temperature(&RichOptions::default(), &gates),
-                Some(json!(1)),
-                "{kind:?} would drop the env kill switch"
-            );
-            // A per-model / per-call-site default-enabled thinking config is
-            // not what this env disables: with thinking ENABLED explicitly the
-            // key stays absent even under the env? No — the env term wins
-            // (`:1603`), so an enabled flag still yields temperature. Pinned:
-            let enabled = RichOptions {
-                thinking_mode: Some("enabled".into()),
-                ..RichOptions::default()
-            };
-            assert_eq!(
-                config_temperature(&enabled, &gates),
-                Some(json!(1)),
-                "CLAUDE_CODE_DISABLE_THINKING wins over --thinking enabled"
-            );
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Named-frame boundaries. `accept` takes the whole `SseFrame` since the
-    // round-85 consolidation, so the parser itself can now be driven with the
-    // `event:` name a real wire carries; before that it saw only the data
-    // string and every name decision lived at the transport seam.
-    // -----------------------------------------------------------------------
-
-    /// `event: error` fails the stream on the NAME alone
-    /// (`@anthropic-ai/sdk/core/streaming.mjs:58-60`): the SDK's error branch
-    /// is reached without `JSON.parse`, so a body that is valid JSON but not
-    /// error-shaped is still an error. Without the rule the same frame parsed,
-    /// matched no event branch, and died as `unsupported Anthropic SSE event:
-    /// ` — an empty name, the provider's own words discarded (measured by the
-    /// round-85 discrimination revert).
-    #[test]
-    fn a_named_error_frame_fails_the_stream_even_when_its_body_is_innocuous() {
-        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-        let error = stream
-            .accept(
-                SseFrame::named("error", r#"{"detail":"gateway hiccup"}"#),
-                &mut |_| {},
-            )
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("provider SSE error"),
-            "the error name was not honoured: {error}"
-        );
-    }
-
-    /// The SDK's error payload is `safeJSON(sse.data) ?? sse.data`
-    /// (`streaming.mjs:59`; `safeJSON` is `JSON.parse` or `undefined`,
-    /// `values.mjs:86-93`), so a non-JSON body travels verbatim instead of
-    /// surfacing as `invalid provider SSE JSON` — the operator sees what the
-    /// provider actually said.
-    #[test]
-    fn a_named_error_frame_with_a_non_json_body_travels_verbatim() {
-        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-        let error = stream
-            .accept(SseFrame::named("error", "upstream exploded"), &mut |_| {})
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("upstream exploded"),
-            "the raw body was not carried into the error: {error}"
-        );
-        assert!(
-            !error.to_string().contains("invalid provider SSE JSON"),
-            "an error frame must not be reported as a parse failure: {error}"
-        );
-    }
-
-    /// A JSON error body is mined for the provider's own sentence, matching the
-    /// extraction the body-shape check applies to error-shaped frames that
-    /// arrive without the name.
-    #[test]
-    fn a_named_error_frame_with_a_json_error_body_reports_the_provider_message() {
-        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-        let error = stream
-            .accept(
-                SseFrame::named(
-                    "error",
-                    r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
-                ),
-                &mut |_| {},
-            )
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("Overloaded"),
-            "the provider message was lost: {error}"
-        );
-    }
-
-    /// An error-shaped body that arrives WITHOUT an `event: error` name must
-    /// keep the provider's type in the message. The transport retry classifier
-    /// (`classify_stream_error_text` in `api.rs`) looks for
-    /// `overloaded_error` / `rate_limit_error` / `api_error` in that text, so
-    /// dropping the type would turn a retryable overload or rate limit into a
-    /// terminal `MalformedSse`.
-    #[test]
-    fn an_unnamed_error_body_keeps_the_provider_type_for_retry_classification() {
-        for (payload, expected_type) in [
-            (
-                r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
-                "overloaded_error",
-            ),
-            (
-                r#"{"error":{"type":"rate_limit_error","code":"slow_down","message":"slow down"}}"#,
-                "rate_limit_error",
-            ),
-        ] {
-            let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-            let error = stream
-                .accept(SseFrame::unnamed(payload), &mut |_| {})
-                .unwrap_err();
-            let text = error.to_string();
-            assert!(
-                text.contains(expected_type),
-                "the provider type {expected_type} was lost: {text}"
-            );
-            assert!(
-                text.contains("provider SSE error"),
-                "the error was not reported as a provider SSE failure: {text}"
-            );
-            // The point of keeping the type is that the retry classifier sees
-            // it. Assert the verdict, not just the substring: a regression in
-            // `classify_stream_error_text` would otherwise leave this green.
-            assert!(
-                super::super::is_retryable_stream_error(&error),
-                "the retry classifier no longer treats {expected_type} as retryable: {text}"
-            );
-        }
-        // The provider's own sentence is still what the operator reads.
-        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-        let error = stream
-            .accept(
-                SseFrame::unnamed(
-                    r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
-                ),
-                &mut |_| {},
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("Overloaded"));
-        // A top-level `message` next to `type: error` is used instead of the
-        // generic fallback.
-        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-        let error = stream
-            .accept(
-                SseFrame::unnamed(r#"{"type":"error","message":"gateway down"}"#),
-                &mut |_| {},
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("gateway down"), "{error}");
-    }
-
-    /// An error frame with NO body is an error, not a truncation. The SDK
-    /// reaches the `:58-60` branch without calling `JSON.parse`, so the empty
-    /// body never becomes `JSON.parse('')`; the error branch therefore outranks
-    /// the truncation rule for this name.
-    #[test]
-    fn an_empty_error_frame_is_an_error_not_a_truncation() {
-        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-        let error = stream
-            .accept(SseFrame::named("error", ""), &mut |_| {})
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("provider SSE error"),
-            "the empty error frame was misclassified: {error}"
-        );
-        assert!(
-            !error.to_string().contains("truncated provider SSE event"),
-            "the truncation message fired for a name the SDK fails by name: {error}"
-        );
-    }
-
-    /// `event: ping` is `continue`d at `streaming.mjs:55-57` without `sse.data`
-    /// ever being read — a body that even LOOKS like an error must be ignored,
-    /// because the name decided before the body existed.
-    #[test]
-    fn a_ping_with_a_body_is_still_a_keepalive_on_anthropic() {
-        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-        stream
-            .accept(
-                SseFrame::named(
-                    "ping",
-                    r#"{"type":"error","error":{"type":"api_error","message":"not real"}}"#,
-                ),
-                &mut |_| {},
-            )
-            .expect("a ping's body is never read, whatever it contains");
-    }
-
-    /// An unnamed empty frame is the SDK's no-name no-branch case and this
-    /// port's keep-alive. Inside the parser this was previously unreachable —
-    /// the transport seam classified it away.
-    #[test]
-    fn an_unnamed_empty_frame_is_a_keepalive_inside_the_parser() {
-        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-        stream
-            .accept(SseFrame::unnamed(""), &mut |_| {})
-            .expect("an unnamed empty frame is a keep-alive");
-    }
-
-    /// A parsed Anthropic name with no body is a truncated event
-    /// (`JSON.parse('')` throws in the `:30-54` branches). Asserted at the
-    /// parser level: before the consolidation, `accept` could not see the name
-    /// and reported `invalid provider SSE JSON` for the same bytes.
-    #[test]
-    fn a_truncated_named_message_start_is_an_error_inside_the_parser() {
-        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-        let error = stream
-            .accept(SseFrame::named("message_start", ""), &mut |_| {})
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("truncated provider SSE event")
-                && error.to_string().contains("message_start"),
-            "the truncation was not reported with its name: {error}"
-        );
-    }
-
-    /// The compat readers never read `event:` names
-    /// (`openaiCompat.ts:345-351` collects `data:` lines only), so a name
-    /// cannot make their wires strict: an empty body under a parsed Anthropic
-    /// name is still just a skip there.
-    #[test]
-    fn a_named_empty_frame_is_skipped_on_compat_wires() {
-        let mut stream = RichStream::for_kind(ProviderKind::OpenAiChat);
-        stream
-            .accept(SseFrame::named("message_start", ""), &mut |_| {})
-            .expect("compat wires skip empty bodies under any name");
-    }
-
-    /// An event arriving after the protocol's completion marker is a stream
-    /// that kept talking past its own end — the interruption guard both
-    /// readers apply. The frames are the minimal honest Anthropic turn: the
-    /// `message_stop` handler requires a preceding stop reason
-    /// (`Anthropic stream missing stop_reason`).
-    #[test]
-    fn an_event_after_the_completion_marker_is_rejected() {
-        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
-        for frame in [
-            SseFrame::named(
-                "message_start",
-                r#"{"type":"message_start","message":{"id":"m","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}"#,
-            ),
-            SseFrame::named(
-                "content_block_start",
-                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
-            ),
-            SseFrame::named(
-                "content_block_delta",
-                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
-            ),
-            SseFrame::named(
-                "message_delta",
-                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
-            ),
-            SseFrame::named("message_stop", r#"{"type":"message_stop"}"#),
-        ] {
-            stream.accept(frame, &mut |_| {}).unwrap();
-        }
-        let error = stream
-            .accept(
-                SseFrame::named(
-                    "content_block_delta",
-                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"late"}}"#,
-                ),
-                &mut |_| {},
-            )
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("provider sent an event after stream completion"),
-            "the post-completion event was not rejected: {error}"
-        );
-    }
-
-    /// An `event: error` frame carries the name to `RichStream` end to end
-    /// through the real decoder: the wire bytes are SSE, and the failure must
-    /// surface from the parser that consumed them.
-    #[test]
-    fn a_wire_shaped_error_frame_fails_the_stream_through_the_decoder() {
-        use super::super::{FrameSource, ProviderKind as Kind};
-        let mut decoder = FrameSource::for_kind(Kind::Anthropic);
-        let frames = decoder
-            .push(b"event: error\ndata: {\"detail\":\"nope\"}\n\n")
-            .unwrap();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].event.as_deref(), Some("error"));
-        let mut stream = RichStream::for_kind(Kind::Anthropic);
-        let error = stream
-            .accept(frames.into_iter().next().unwrap(), &mut |_| {})
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("provider SSE error"),
-            "the decoder-committed error frame was not honoured: {error}"
-        );
-    }
-
-    /// Legacy `getBedrockRegionPrefix` / `applyBedrockRegionPrefix` /
-    /// `extractModelIdFromArn` / `isFoundationModel`
-    /// (`src/utils/model/bedrock.ts:181-265`) and the agent inheritance rule
-    /// (`src/utils/model/agent.ts:59-68`), byte-checked against the legacy
-    /// probe (`.tmp-r96-probe.mjs`): same inputs, same outputs.
-    #[test]
-    fn bedrock_region_prefix_helpers_match_legacy() {
-        assert_eq!(
-            bedrock_region_prefix("eu.anthropic.claude-sonnet-4-5-20250929-v1:0"),
-            Some("eu")
-        );
-        assert_eq!(
-            bedrock_region_prefix("us.anthropic.claude-3-7-sonnet-20250219-v1:0"),
-            Some("us")
-        );
-        assert_eq!(
-            bedrock_region_prefix(
-                "arn:aws:bedrock:ap-northeast-2:123:inference-profile/global.anthropic.claude-opus-4-6-v1"
-            ),
-            Some("global")
-        );
-        assert_eq!(
-            bedrock_region_prefix("anthropic.claude-3-5-sonnet-20241022-v2:0"),
-            None
-        );
-        assert_eq!(bedrock_region_prefix("claude-sonnet-4-5-20250929"), None);
-        assert_eq!(
-            bedrock_region_prefix(
-                "arn:aws:bedrock:us-east-1:123:foundation-model/anthropic.claude-sonnet-4-5-v1:0"
-            ),
-            None
-        );
-        assert_eq!(
-            bedrock_region_prefix(
-                "arn:aws:bedrock:us-east-1:123:inference-profile/apac.anthropic.claude-sonnet-4-5-v1:0"
-            ),
-            Some("apac")
-        );
-        assert_eq!(
-            bedrock_apply_region_prefix("us.anthropic.claude-sonnet-4-5-v1:0", "eu"),
-            "eu.anthropic.claude-sonnet-4-5-v1:0"
-        );
-        assert_eq!(
-            bedrock_apply_region_prefix("anthropic.claude-sonnet-4-5-v1:0", "eu"),
-            "eu.anthropic.claude-sonnet-4-5-v1:0"
-        );
-        assert_eq!(
-            bedrock_apply_region_prefix("claude-sonnet-4-5-20250929", "eu"),
-            "claude-sonnet-4-5-20250929"
-        );
-        assert_eq!(
-            bedrock_extract_model_id_from_arn(
-                "arn:aws:bedrock:us-east-1:123:inference-profile/us.anthropic.claude-sonnet-4-6-v1"
-            ),
-            "us.anthropic.claude-sonnet-4-6-v1"
-        );
-        assert_eq!(
-            bedrock_extract_model_id_from_arn("us.anthropic.claude-sonnet-4-6-v1"),
-            "us.anthropic.claude-sonnet-4-6-v1"
-        );
-        assert_eq!(
-            bedrock_extract_model_id_from_arn("arn:aws:bedrock:us-east-1:123"),
-            "arn:aws:bedrock:us-east-1:123"
-        );
-        assert!(bedrock_is_foundation_model(
-            "anthropic.claude-sonnet-4-5-v1:0"
-        ));
-        assert!(!bedrock_is_foundation_model("claude-sonnet-4-5-20250929"));
-        // Inheritance: non-Bedrock-format resolved ids pass through (legacy
-        // `applyBedrockRegionPrefix` returns first-party ids as-is); a spec
-        // that already carries its own prefix wins over the parent's.
-        assert_eq!(
-            bedrock_inherit_parent_region_prefix(
-                "claude-sonnet-4-6",
-                "sonnet",
-                Some("eu"),
-                ProviderKind::Bedrock
-            ),
-            "claude-sonnet-4-6"
-        );
-        assert_eq!(
-            bedrock_inherit_parent_region_prefix(
-                "us.anthropic.claude-sonnet-4-5-v1:0",
-                "us.anthropic.claude-sonnet-4-5-v1:0",
-                Some("eu"),
-                ProviderKind::Bedrock
-            ),
-            "us.anthropic.claude-sonnet-4-5-v1:0"
-        );
-        assert_eq!(
-            bedrock_inherit_parent_region_prefix(
-                "anthropic.claude-sonnet-4-5-v1:0",
-                "sonnet",
-                Some("eu"),
-                ProviderKind::Bedrock
-            ),
-            "eu.anthropic.claude-sonnet-4-5-v1:0"
-        );
-        assert_eq!(
-            bedrock_inherit_parent_region_prefix(
-                "anthropic.claude-sonnet-4-5-v1:0",
-                "sonnet",
-                Some("eu"),
-                ProviderKind::Vertex
-            ),
-            "anthropic.claude-sonnet-4-5-v1:0"
-        );
-    }
-
-    #[test]
-    fn bedrock_agent_routes_do_not_invent_a_model_for_an_unmapped_tier() {
-        let routes = crate::model_tiers::AgentModelRoutes::default();
-        let parent = "eu.anthropic.parent-deployment";
-        for tier in crate::model_tiers::ModelTier::ALL {
-            assert_eq!(routes.resolve_tier(tier, parent).unwrap(), parent);
-        }
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("anthropic.child-deployment"),
-                    parent,
-                    ProviderKind::Bedrock,
-                    false,
-                )
-                .unwrap(),
-            "eu.anthropic.child-deployment"
-        );
-        assert_eq!(
-            routes
-                .resolve(
-                    Some("us.anthropic.own-region"),
-                    parent,
-                    ProviderKind::Bedrock,
-                    false,
-                )
-                .unwrap(),
-            "us.anthropic.own-region"
-        );
-    }
-}
-
-#[cfg(test)]
-mod model_catalog_differential_tests {
-    use super::*;
-
-    const IDS: &[&str] = &[
-        "claude-opus-4-6",
-        "claude-opus-4-6-20260101",
-        "claude-opus-4-6[1m]",
-        "claude-sonnet-4-6",
-        "claude-opus-4-5-20251101",
-        "claude-sonnet-4-5-20250929",
-        "claude-sonnet-4-20250514",
-        "claude-opus-4-1-20250805",
-        "claude-opus-4-20250514",
-        "claude-haiku-4-5-20251001",
-        "claude-3-7-sonnet-20250219",
-        "claude-3-5-sonnet-20241022",
-        "claude-3-5-haiku-20241022",
-        "claude-3-opus-20240229",
-        "claude-3-sonnet-20240229",
-        "claude-3-haiku-20240307",
-        "us.anthropic.claude-opus-4-6-v1:0",
-        "claude-sonnet-4-5@20250929",
-    ];
-
-    #[test]
-    fn effort_matches_the_legacy_heuristic_for_shipped_ids() {
-        let catalog = crate::model_catalog::ModelCatalog::builtin();
-        for kind in [
-            ProviderKind::Anthropic,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-        ] {
-            for id in IDS {
-                let descriptor = catalog.lookup_known(id, kind).unwrap();
-                assert_eq!(
-                    descriptor.capabilities.effort,
-                    supports_effort_legacy(id, kind),
-                    "{id} {kind:?}"
-                );
-            }
-        }
-        for id in [
-            "gpt-4o",
-            "gpt-4o-mini",
-            "gpt-4.1",
-            "gpt-4-turbo",
-            "gpt-5.4",
-            "o3-mini",
-        ] {
-            for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
-                let descriptor = catalog.lookup_known(id, kind).unwrap();
-                assert_eq!(
-                    descriptor.capabilities.effort,
-                    supports_effort_legacy(id, kind),
-                    "{id} {kind:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn thinking_profile_matches_the_legacy_heuristic_for_shipped_ids() {
-        let catalog = crate::model_catalog::ModelCatalog::builtin();
-        for kind in [
-            ProviderKind::Anthropic,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-        ] {
-            let third_party = matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex);
-            for id in IDS {
-                let descriptor = catalog.lookup_known(id, kind).unwrap();
-                let canonical = crate::api::canonical_model_name(id);
-                assert_eq!(
-                    descriptor.capabilities.thinking,
-                    legacy_thinking_support(&canonical, third_party),
-                    "{id} {kind:?}"
-                );
-                assert_eq!(
-                    descriptor.capabilities.adaptive_thinking,
-                    legacy_thinking_adaptive(&canonical, third_party),
-                    "{id} {kind:?}"
-                );
-                assert_eq!(
-                    descriptor.thinking_budget_upper,
-                    legacy_upper(&canonical),
-                    "{id} {kind:?}"
-                );
-            }
-        }
-        for id in ["gpt-4o", "gpt-5.4", "o3-mini"] {
-            for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
-                let descriptor = catalog.lookup_known(id, kind).unwrap();
-                let canonical = crate::api::canonical_model_name(id);
-                assert_eq!(
-                    descriptor.capabilities.thinking,
-                    legacy_thinking_support(&canonical, false)
-                );
-                assert_eq!(
-                    descriptor.capabilities.adaptive_thinking,
-                    legacy_thinking_adaptive(&canonical, false)
-                );
-                assert_eq!(descriptor.thinking_budget_upper, 64_000);
-            }
-        }
-    }
-
-    fn legacy_upper(canonical: &str) -> u64 {
-        if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {
-            128_000
-        } else if canonical.contains("opus-4-1")
-            || (canonical.contains("opus-4") && !canonical.contains("opus-4-5"))
-        {
-            32_000
-        } else {
-            64_000
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

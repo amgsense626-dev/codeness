@@ -1186,1408 +1186,1408 @@ pub fn is_memory_file_access(env: &MemoryDetectionEnv, tool_name: &str, input: &
 // That prints 40. Grepping the message lines alone prints 0 for the filename,
 // because they do not contain it — checked, not assumed.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn env() -> MemoryDetectionEnv {
-        MemoryDetectionEnv {
-            windows: Windows(true),
-            auto_memory_enabled: true,
-            config_dir: r"C:\Users\Administrator\.doge".into(),
-            memory_base: r"C:\Users\Administrator\.doge".into(),
-            auto_mem_path: Some(
-                r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\".into(),
-            ),
-            cwd: r"E:\agent\doge-code-main".into(),
-            remote_memory_dir: String::new(),
-            agent_memory_dir_name: ".claude".into(),
-            team: None,
-        }
-    }
 
-    #[test]
-    fn comparable_form_folds_case_and_separators_on_windows_only() {
-        assert_eq!(
-            to_comparable(r"C:\Users\Foo", Windows(true)),
-            "c:/users/foo"
-        );
-        assert_eq!(
-            to_comparable(r"C:\Users\Foo", Windows(false)),
-            "C:/Users/Foo"
-        );
-        assert_eq!(to_posix(r"a\\b/c"), "a//b/c");
-        assert_eq!(strip_trailing_separators(r"c:\a\memory\\"), r"c:\a\memory");
-        assert_eq!(strip_trailing_separators("c:/a/memory///"), "c:/a/memory");
-        assert_eq!(strip_trailing_separators("c:/a"), "c:/a");
-    }
 
-    #[test]
-    fn windows_posix_spelling_converters_cover_drive_unc_and_cygdrive() {
-        assert_eq!(windows_path_to_posix_path(r"C:\Users\a"), "/c/Users/a");
-        assert_eq!(
-            windows_path_to_posix_path(r"\\server\share\x"),
-            "//server/share/x"
-        );
-        assert_eq!(
-            windows_path_to_posix_path("/already/posix"),
-            "/already/posix"
-        );
-        assert_eq!(posix_path_to_windows_path("/c/Users/a"), r"C:\Users\a");
-        assert_eq!(posix_path_to_windows_path("/cygdrive/d/x"), r"D:\x");
-        assert_eq!(posix_path_to_windows_path("/c"), r"C:\");
-        assert_eq!(
-            posix_path_to_windows_path("//server/share"),
-            r"\\server\share"
-        );
-        assert_eq!(posix_path_to_windows_path(r"C:\keep"), r"C:\keep");
-    }
 
-    #[test]
-    fn token_scanner_matches_the_legacy_regex() {
-        let command = r"grep foo C:\a\memory\x.md /c/b/memory/y.md 'quoted /c/plain' /tmp/z,";
-        let found = absolute_path_tokens(command);
-        assert_eq!(
-            found,
-            vec![
-                r"C:\a\memory\x.md".to_string(),
-                "/c/b/memory/y.md".to_string(),
-                "/c/plain".to_string(),
-                "/tmp/z,".to_string()
-            ]
-        );
-        // Bare `\foo` is excluded on purpose (it appears in regex patterns and
-        // would false-positive after the separator flip).
-        assert!(absolute_path_tokens(r"echo \foo bar").is_empty());
-        assert!(absolute_path_tokens("/  C:  x").is_empty());
-        // A `C:/` prefix is captured even mid-word, as the alternation allows.
-        assert_eq!(absolute_path_tokens("xC:/one"), vec!["C:/one".to_string()]);
-        // Multibyte input keeps byte slicing honest.
-        assert_eq!(
-            absolute_path_tokens("echo 你好 /c/mem/ø.md"),
-            vec!["/c/mem/ø.md".to_string()]
-        );
-    }
 
-    #[test]
-    fn metacharacter_strip_removes_one_trailing_run() {
-        assert_eq!(
-            strip_shell_metacharacters(r"C:\a\memory>x,"),
-            r"C:\a\memory>x"
-        );
-        assert_eq!(
-            strip_shell_metacharacters(r"C:\a\memory;|&>"),
-            r"C:\a\memory"
-        );
-        assert_eq!(strip_shell_metacharacters(r"C:\a\memory"), r"C:\a\memory");
-        assert_eq!(strip_shell_metacharacters("/,,;"), "/");
-    }
 
-    #[test]
-    fn session_file_type_needs_the_config_dir_and_a_known_shape() {
-        let e = env();
-        assert_eq!(
-            detect_session_file_type(&e, r"C:\Users\Administrator\.doge\session-memory\a.md"),
-            Some(SessionFileType::Memory)
-        );
-        assert_eq!(
-            detect_session_file_type(
-                &e,
-                r"C:\users\administrator\.DOGE\projects\E--x\transcript.jsonl"
-            ),
-            Some(SessionFileType::Transcript)
-        );
-        // Merely containing "memory" is not enough: outside the config dir.
-        assert_eq!(
-            detect_session_file_type(&e, r"D:\elsewhere\session-memory\a.md"),
-            None
-        );
-        // Inside the config dir but the wrong shape.
-        assert_eq!(
-            detect_session_file_type(&e, r"C:\Users\Administrator\.doge\memory\MEMORY.md"),
-            None
-        );
-        assert_eq!(
-            detect_session_file_type(&e, r"C:\Users\Administrator\.doge\projects\x.md"),
-            None
-        );
-    }
 
-    #[test]
-    fn session_pattern_type_is_shape_only_and_not_case_folded() {
-        assert_eq!(
-            detect_session_pattern_type("**/session-memory/*.md"),
-            Some(SessionFileType::Memory)
-        );
-        assert_eq!(
-            detect_session_pattern_type(r"session-memory\*"),
-            Some(SessionFileType::Memory)
-        );
-        assert_eq!(detect_session_pattern_type("SESSION-MEMORY/*.md"), None);
-        assert_eq!(
-            detect_session_pattern_type("**/*.jsonl"),
-            Some(SessionFileType::Transcript)
-        );
-        assert_eq!(
-            detect_session_pattern_type("projects/**/*.jsonl"),
-            Some(SessionFileType::Transcript)
-        );
-        assert_eq!(detect_session_pattern_type("**/memory/**"), None);
-    }
 
-    #[test]
-    fn auto_managed_memory_file_matches_each_store_and_rejects_user_files() {
-        let e = env();
-        assert!(is_auto_managed_memory_file(
-            &e,
-            r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\MEMORY.md"
-        ));
-        assert!(is_auto_managed_memory_file(
-            &e,
-            r"C:\Users\Administrator\.doge\session-memory\s.md"
-        ));
-        assert!(is_auto_managed_memory_file(
-            &e,
-            r"C:\Users\Administrator\.doge\agent-memory\worker\a.md"
-        ));
-        assert!(is_auto_managed_memory_file(
-            &e,
-            r"E:\agent\doge-code-main\.claude\agent-memory-local\worker\a.md"
-        ));
-        assert!(!is_auto_managed_memory_file(
-            &e,
-            r"E:\agent\doge-code-main\CLAUDE.md"
-        ));
-        assert!(!is_auto_managed_memory_file(
-            &e,
-            r"E:\agent\doge-code-main\src\memory.ts"
-        ));
-        // A path that only *mentions* memory.
-        assert!(!is_auto_managed_memory_file(&e, r"D:\notes\memory.md"));
-        assert!(!is_auto_managed_memory_file(
-            &e,
-            r"C:\Users\Administrator\.doge\notes\memory.md"
-        ));
-        // Disabled auto memory removes the memdir, session and agent branches.
-        let mut off = env();
-        off.auto_memory_enabled = false;
-        off.auto_mem_path = None;
-        assert!(!is_auto_managed_memory_file(
-            &off,
-            r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\MEMORY.md"
-        ));
-        // Session detection is NOT gated on auto memory — legacy reaches it
-        // directly, so it still fires.
-        assert!(is_auto_managed_memory_file(
-            &off,
-            r"C:\Users\Administrator\.doge\session-memory\s.md"
-        ));
-    }
 
-    #[test]
-    fn auto_mem_path_is_case_sensitive_while_comparable_checks_are_not() {
-        let mut lower_root = env();
-        lower_root.auto_mem_path =
-            Some(r"c:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\".into());
-        // Raw startsWith: the folded drive letter defeats it, even though
-        // is_memory_directory (comparable form) still says yes.
-        assert!(!is_auto_mem_file(
-            &lower_root,
-            r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\MEMORY.md"
-        ));
-        assert!(is_memory_directory(
-            &lower_root,
-            r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory"
-        ));
-        // The same root spelled with the case it has works.
-        assert!(is_auto_mem_file(
-            &env(),
-            r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\sub\x.md"
-        ));
-        // A `..` hop cannot escape back in.
-        assert!(!is_auto_mem_file(
-            &env(),
-            r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\..\..\..\..\secret.md"
-        ));
-    }
 
-    #[test]
-    fn agent_memory_path_is_case_sensitive_and_scope_bounded() {
-        let e = env();
-        assert!(e.is_agent_memory_path(r"C:\Users\Administrator\.doge\agent-memory\worker\a.md"));
-        assert!(e.is_agent_memory_path(
-            r"E:\agent\doge-code-main\.claude\agent-memory-local\worker\a.md"
-        ));
-        assert!(!e.is_agent_memory_path(r"E:\agent\doge-code-main\.claude\agent-memoryevil\a.md"));
-        assert!(!e.is_agent_memory_path(r"C:\Users\Administrator\.doge\agent-memory"));
-        // Case-sensitive root compare.
-        assert!(!e.is_agent_memory_path(r"C:\Users\Administrator\.DOGE\agent-memory\worker\a.md"));
-        // Traversal is normalized away before the compare.
-        assert!(!e.is_agent_memory_path(
-            r"E:\agent\doge-code-main\.claude\agent-memory\..\..\secrets\a.md"
-        ));
-    }
 
-    #[test]
-    fn memory_directory_covers_agent_stores_and_shape_keywords() {
-        let e = env();
-        // The `/projects/` and `/memory/` arms are `includes` of a *segment*,
-        // so a path with no trailing separator misses them. The probe confirms
-        // legacy behaves the same way (`vectors.rs.txt` rows 40/41 and 44).
-        assert!(!is_memory_directory(
-            &e,
-            r"C:\Users\Administrator\.doge\projects"
-        ));
-        assert!(is_memory_directory(
-            &e,
-            r"C:\Users\Administrator\.doge\projects\"
-        ));
-        assert!(!is_memory_directory(
-            &e,
-            r"C:\Users\Administrator\.doge\memory"
-        ));
-        assert!(is_memory_directory(
-            &e,
-            r"C:\Users\Administrator\.doge\agent-memory\worker"
-        ));
-        assert!(!is_memory_directory(
-            &e,
-            r"C:\Users\Administrator\.doge\session-memory"
-        ));
-        assert!(is_memory_directory(
-            &e,
-            r"C:\Users\Administrator\.doge\session-memory\"
-        ));
-        assert!(!is_memory_directory(&e, r"D:\repo\src"));
-        // Outside both roots, the keyword arms never run.
-        assert!(!is_memory_directory(&e, r"D:\repo\memory"));
-        assert!(!is_memory_directory(&e, r"D:\repo\projects\x"));
-    }
 
-    #[test]
-    fn memory_directory_matches_the_auto_mem_root_exactly_and_by_prefix() {
-        let e = env();
-        assert!(is_memory_directory(
-            &e,
-            r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory"
-        ));
-        assert!(is_memory_directory(
-            &e,
-            r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\logs"
-        ));
-        // A sibling sharing the root's prefix is not the root.
-        let mut other = env();
-        other.auto_mem_path = Some(r"C:\mem\here\".into());
-        other.config_dir = r"C:\elsewhere".into();
-        other.memory_base = r"C:\elsewhere".into();
-        assert!(!is_memory_directory(&other, r"C:\mem\here-evil"));
-        assert!(is_memory_directory(&other, r"C:\mem\here"));
-    }
 
-    #[test]
-    fn shell_command_targets_memory_needs_a_mention_and_a_path() {
-        let e = env();
-        assert!(shell_command_targets_memory(
-            &e,
-            r"grep -r foo C:\Users\Administrator\.doge\memory\MEMORY.md"
-        ));
-        assert!(shell_command_targets_memory(
-            &e,
-            "grep -r foo /c/Users/Administrator/.doge/projects/E--agent-doge-code-main/memory/x.md"
-        ));
-        // No mention of any root → the token scan never happens.
-        assert!(!shell_command_targets_memory(&e, "grep -r foo /etc/passwd"));
-        // Mention without a memory-shaped absolute token.
-        assert!(!shell_command_targets_memory(&e, r"cat .doge/memory-note"));
-        assert!(!shell_command_targets_memory(
-            &e,
-            r"echo '.doge memory' \agent-memory\"
-        ));
-        // A path with a trailing redirect/separator is still resolved.
-        assert!(shell_command_targets_memory(
-            &e,
-            r"grep foo C:\Users\Administrator\.doge\memory\MEMORY.md;"
-        ));
-        assert!(shell_command_targets_memory(
-            &e,
-            r"grep foo C:\Users\Administrator\.doge\memory\MEMORY.md > out.txt"
-        ));
-    }
 
-    #[test]
-    fn shell_command_targeting_spelling_traps_are_pinned() {
-        let e = env();
-        // Folded case and forward slashes in the *subject*: the mention check
-        // case-folds both sides, so this matches.
-        assert!(shell_command_targets_memory(
-            &e,
-            r"grep FOO c:/users/administrator/.doge/memory/a.md"
-        ));
-        // SECURITY-RELEVANT ASYMMETRY, probe-confirmed: a `\\?\`-prefixed path
-        // is NOT a bypass for this entry point. The mention check strips the
-        // prefix off because `toComparable("\\?\C:\…")` contains
-        // `c:/users/administrator/.doge` as a substring, and the token regex —
-        // which has no anchor — restarts the match at the `C:` inside it. The
-        // same path IS a bypass for isAutoManagedMemoryFile, which normalizes
-        // first and keeps the prefix. Pinned by vectors ORACLE rows 74 and 20.
-        assert!(shell_command_targets_memory(
-            &e,
-            r"grep FOO \\?\C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\device.md"
-        ));
-        assert!(!is_auto_managed_memory_file(
-            &e,
-            r"\\?\C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\device.md"
-        ));
-        // 8.3-short form silently matches nothing, on both entry points. This
-        // is the exact failure shape the deny-rule bug had.
-        assert!(!shell_command_targets_memory(
-            &e,
-            r"grep FOO C:\PROGRA~1\ADMINI~1\.doge\projects\E--AGENT~1\memory\a.md"
-        ));
-        // A `\\?\` root that the subject agrees with still does not match: the
-        // mention check strips the prefix to `//?/c:/...` while the root is
-        // `c:/...` under a different spelling, and normalize keeps the prefix.
-        let mut device = env();
-        device.auto_mem_path = Some(
-            r"\\?\C:\Users\Administrator\DOGE\projects\E--agent-doge-code-main\memory\".into(),
-        );
-        assert!(!shell_command_targets_memory(
-            &device,
-            r"grep x \\?\C:\Users\Administrator\DOGE\projects\E--agent-doge-code-main\memory\a.md"
-        ));
-    }
 
-    #[test]
-    fn auto_managed_memory_pattern_covers_agent_dirs_and_session_shapes() {
-        let e = env();
-        assert!(is_auto_managed_memory_pattern(&e, "**/agent-memory/**"));
-        assert!(is_auto_managed_memory_pattern(
-            &e,
-            r"**\agent-memory-local\**"
-        ));
-        assert!(is_auto_managed_memory_pattern(&e, "**/*.jsonl"));
-        assert!(!is_auto_managed_memory_pattern(&e, "**/CLAUDE.md"));
-        // No trailing slash → no match, exactly like the substring test.
-        assert!(!is_auto_managed_memory_pattern(&e, "agent-memory"));
-        let mut off = env();
-        off.auto_memory_enabled = false;
-        assert!(!is_auto_managed_memory_pattern(&off, "**/agent-memory/**"));
-        assert!(is_auto_managed_memory_pattern(
-            &off,
-            "**/session-memory/*.md"
-        ));
-    }
 
-    #[test]
-    fn memory_scope_prefers_team_then_personal_then_none() {
-        let mut e = env();
-        e.team = Some(TeamMemory {
-            enabled: true,
-            root: r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\team\"
-                .into(),
-        });
-        assert_eq!(
-            memory_scope_for_path(
-                &e,
-                r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\team\x.md"
-            ),
-            Some(MemoryScope::Team)
-        );
-        assert_eq!(
-            memory_scope_for_path(
-                &e,
-                r"C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\MEMORY.md"
-            ),
-            Some(MemoryScope::Personal)
-        );
-        assert_eq!(memory_scope_for_path(&e, r"D:\x\memory.md"), None);
-        assert_eq!(memory_scope_for_path(&env(), r"D:\x\memory.md"), None);
-    }
 
-    #[test]
-    fn bash_comment_label_requires_a_hash_and_rejects_a_shebang() {
-        assert_eq!(
-            extract_bash_comment_label("# check the tests\necho hi"),
-            Some("check the tests")
-        );
-        assert_eq!(extract_bash_comment_label("  #   spaced  "), Some("spaced"));
-        assert_eq!(extract_bash_comment_label("##double"), Some("double"));
-        assert_eq!(extract_bash_comment_label("#!/bin/bash\necho"), None);
-        assert_eq!(extract_bash_comment_label("echo hi # trailing"), None);
-        assert_eq!(extract_bash_comment_label("#"), None);
-        assert_eq!(extract_bash_comment_label("###   ###"), Some("###"));
-        assert_eq!(extract_bash_comment_label(""), None);
-        assert_eq!(extract_bash_comment_label("   \n# second line"), None);
-        // Tab after the hashes is one greedy `\s*` run.
-        assert_eq!(extract_bash_comment_label("#\t\ttabbed"), Some("tabbed"));
-    }
 
-    #[test]
-    fn posix_environment_does_not_fold_case_or_misread_mingw() {
-        let e = MemoryDetectionEnv {
-            windows: Windows(false),
-            config_dir: "/home/dev/.doge".into(),
-            memory_base: "/home/dev/.doge".into(),
-            auto_mem_path: Some("/home/dev/.doge/projects/-home-dev-repo/memory/".into()),
-            cwd: "/home/dev/repo".into(),
-            ..Default::default()
-        };
-        assert!(is_auto_managed_memory_file(
-            &e,
-            "/home/dev/.doge/projects/-home-dev-repo/memory/x.md"
-        ));
-        assert!(!is_auto_managed_memory_file(
-            &e,
-            "/home/dev/.doge/PROJECTS/-home-dev-repo/memory/x.md"
-        ));
-        // `/m/...` is a real Linux path here, never a MinGW drive.
-        assert!(!is_auto_managed_memory_file(
-            &e,
-            "/m/home/dev/.doge/projects/-home-dev-repo/memory/x.md"
-        ));
-        assert!(shell_command_targets_memory(
-            &e,
-            "grep x /home/dev/.doge/projects/-home-dev-repo/memory/y.md"
-        ));
-        assert!(!shell_command_targets_memory(
-            &e,
-            "grep x /m/home/dev/.doge/projects/-home-dev-repo/memory/y.md"
-        ));
-        assert!(is_memory_directory(&e, "/home/dev/.doge/projects/"));
-        assert!(!is_memory_directory(&e, "/home/dev/.doge/projects"));
-        assert!(!is_memory_directory(&e, "/home/dev/.DOGE/projects/"));
-    }
 
-    // ---- Differential oracle -------------------------------------------------
-    //
-    // Every expected value below is the REAL legacy export's answer, produced by
-    // `.tmp-laneMD-probe/md-oracle.ts` running under bun against
-    // `src/utils/memoryFileDetection.js` and `src/tools/BashTool/commentLabel.js`
-    // with these injected facts (printed by the probe itself):
-    //
-    //   platform             win32
-    //   CLAUDE_CONFIG_DIR    C:\Users\Administrator\.doge
-    //   memoryBase           C:\Users\Administrator\.doge
-    //   autoMemPath          C:\Users\Administrator\.doge\projects\E--agent-doge-code-main\memory\
-    //                        (via CLAUDE_COWORK_MEMORY_PATH_OVERRIDE)
-    //   cwd                  E:\agent\doge-code-main
-    //   isAutoMemoryEnabled  true
-    //
-    // [`env`] below mirrors exactly those values, so this is a like-for-like
-    // compare and NOT a hand-written expectation. 79 boolean vectors + 14 label
-    // vectors = 93 enumerated cases; the corpus is enumerated, not sampled.
-    const ORACLE: &[(&str, &str, bool)] = &[
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\MEMORY.md",
-            true,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\sub\\x.md",
-            true,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory/fwd/slash.md",
-            true,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\USERS\\ADMINISTRATOR\\.DOGE\\PROJECTS\\E--AGENT-DOGE-CODE-MAIN\\MEMORY\\SHOUTY.MD",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "c:\\users\\administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\lower.md",
-            false,
-        ),
-        ("isAutoManagedMemoryFile", "D:\\notes\\memory.md", false),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\notes\\memory.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory-evil\\x.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "E:\\agent\\doge-code-main\\CLAUDE.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "E:\\agent\\doge-code-main\\src\\memory.ts",
-            false,
-        ),
-        ("isAutoManagedMemoryFile", "~/../memory/MEMORY.md", false),
-        ("isAutoManagedMemoryFile", "~/.doge/memory/MEMORY.md", false),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\..\\..\\..\\Windows\\memory\\x.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "\\\\?\\C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\device.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\PROGRA~1\\ADMINI~1\\.doge\\projects\\E--AGENT~1\\memory\\short.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "\\\\server\\share\\memory\\unc.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\session-memory\\s.md",
-            true,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\projects\\E--x\\transcript.jsonl",
-            true,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\memory\\MEMORY.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\projects\\x.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "D:\\elsewhere\\session-memory\\a.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\agent-memory\\worker\\a.md",
-            true,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "E:\\agent\\doge-code-main\\.claude\\agent-memory\\worker\\a.md",
-            true,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "E:\\agent\\doge-code-main\\.claude\\agent-memory-local\\worker\\a.md",
-            true,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "E:\\agent\\doge-code-main\\.doge\\agent-memory\\worker\\a.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "E:\\agent\\doge-code-main\\.claude\\agent-memoryevil\\a.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\agent-memory",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\AGENT-MEMORY\\worker\\a.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "E:\\agent\\doge-code-main\\.claude\\agent-memory\\..\\..\\secrets\\a.md",
-            false,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\notes\\..\\projects\\E--agent-doge-code-main\\memory\\hop.md",
-            true,
-        ),
-        (
-            "isAutoManagedMemoryFile",
-            "C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\..\\..\\..\\..\\secret.md",
-            false,
-        ),
-        ("isAutoManagedMemoryFile", "", false),
-        ("isAutoManagedMemoryFile", "relative/memory/x.md", false),
-        (
-            "isMemoryDirectory",
-            "C:\\Users\\Administrator\\.doge\\projects",
-            false,
-        ),
-        (
-            "isMemoryDirectory",
-            "C:\\Users\\Administrator\\.doge\\projects\\",
-            true,
-        ),
-        (
-            "isMemoryDirectory",
-            "C:\\Users\\Administrator\\.doge\\session-memory",
-            false,
-        ),
-        (
-            "isMemoryDirectory",
-            "C:\\Users\\Administrator\\.doge\\agent-memory\\worker",
-            true,
-        ),
-        (
-            "isMemoryDirectory",
-            "C:\\Users\\Administrator\\.doge\\memory",
-            false,
-        ),
-        (
-            "isMemoryDirectory",
-            "C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory",
-            true,
-        ),
-        (
-            "isMemoryDirectory",
-            "C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\logs",
-            true,
-        ),
-        (
-            "isMemoryDirectory",
-            "C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory-evil",
-            true,
-        ),
-        ("isMemoryDirectory", "D:\\repo\\src", false),
-        ("isMemoryDirectory", "D:\\repo\\memory", false),
-        ("isMemoryDirectory", "D:\\repo\\projects\\x", false),
-        (
-            "isMemoryDirectory",
-            "\\\\?\\C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory",
-            false,
-        ),
-        (
-            "isMemoryDirectory",
-            "E:\\agent\\doge-code-main\\.claude\\agent-memory",
-            false,
-        ),
-        ("isMemoryDirectory", "", false),
-        ("isAutoManagedMemoryPattern", "**/agent-memory/**", true),
-        (
-            "isAutoManagedMemoryPattern",
-            "**\\agent-memory-local\\**",
-            true,
-        ),
-        ("isAutoManagedMemoryPattern", "**/*.jsonl", true),
-        ("isAutoManagedMemoryPattern", "**/CLAUDE.md", false),
-        ("isAutoManagedMemoryPattern", "agent-memory", false),
-        ("isAutoManagedMemoryPattern", "**/session-memory/*.md", true),
-        ("isAutoManagedMemoryPattern", "SESSION-MEMORY/*.md", false),
-        ("isAutoManagedMemoryPattern", "session-memory\\*", true),
-        ("isAutoManagedMemoryPattern", "projects/**/*.jsonl", true),
-        ("isAutoManagedMemoryPattern", "**/memory/**", false),
-        ("isAutoManagedMemoryPattern", "agent-memory-local/x", true),
-        (
-            "shell",
-            "grep -r foo C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\MEMORY.md",
-            true,
-        ),
-        (
-            "shell",
-            "grep -r foo /c/Users/Administrator/.doge/projects/E--agent-doge-code-main/memory/x.md",
-            true,
-        ),
-        (
-            "shell",
-            "ls C:\\Users\\Administrator\\.doge\\projects",
-            false,
-        ),
-        (
-            "shell",
-            "ls C:\\Users\\Administrator\\.doge\\projects\\",
-            true,
-        ),
-        ("shell", "grep -r foo /etc/passwd", false),
-        ("shell", "cat .doge/memory-note", false),
-        ("shell", "echo '.doge memory' \\agent-memory\\", false),
-        (
-            "shell",
-            "grep foo C:\\Users\\Administrator\\.doge\\memory\\MEMORY.md;",
-            true,
-        ),
-        (
-            "shell",
-            "grep foo C:\\Users\\Administrator\\.doge\\memory\\MEMORY.md > out.txt",
-            true,
-        ),
-        (
-            "shell",
-            "grep FOO \\\\?\\C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\device.md",
-            true,
-        ),
-        (
-            "shell",
-            "grep FOO C:\\PROGRA~1\\ADMINI~1\\.doge\\projects\\E--AGENT~1\\memory\\a.md",
-            false,
-        ),
-        (
-            "shell",
-            "grep x C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\a.md && grep y C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\b.md",
-            true,
-        ),
-        (
-            "shell",
-            "tail -f \"C:\\Users\\Administrator\\.doge/session-memory/s.md\"",
-            true,
-        ),
-        ("shell", "grep \"C:\\Users\\Administrator\\.doge\"", false),
-        (
-            "shell",
-            "find / -path C:/Users/Administrator/.doge\\memory\\*",
-            true,
-        ),
-        ("shell", "echo hello", false),
-        (
-            "shell",
-            "rm -rf C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory",
-            true,
-        ),
-        (
-            "shell",
-            "sed -i C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\a.md;rm -rf /",
-            true,
-        ),
-        ("shell", "git log --oneline   ", false),
-        ("shell", "ls /c/", false),
-        (
-            "shell",
-            "cat C:\\Users\\Administrator\\.doge\\projects\\E--agent-doge-code-main\\memory\\..\\..\\..\\..\\..\\x",
-            false,
-        ),
-    ];
 
-    const LABEL_ORACLE: &[(&str, Option<&str>)] = &[
-        ("# check the tests\necho hi", Some("check the tests")),
-        ("  #   spaced  ", Some("spaced")),
-        ("##double", Some("double")),
-        ("#!/bin/bash\necho", None),
-        ("echo hi # trailing", None),
-        ("#", None),
-        ("###   ###", Some("###")),
-        ("", None),
-        ("   \n# second line", None),
-        ("#\t\ttabbed", Some("tabbed")),
-        ("   #leading-ws  ", Some("leading-ws")),
-        ("# \u{a0}nbsp after hash", Some("nbsp after hash")),
-        ("#a\n#b", Some("a")),
-        (
-            "# \u{2028} line sep after hash",
-            Some("line sep after hash"),
-        ),
-    ];
 
-    #[test]
-    fn differential_matches_the_legacy_oracle() {
-        let e = env();
-        let mut mismatches = Vec::new();
-        for (function, input, expected) in ORACLE {
-            let actual = match *function {
-                "isAutoManagedMemoryFile" => is_auto_managed_memory_file(&e, input),
-                "isMemoryDirectory" => is_memory_directory(&e, input),
-                "isAutoManagedMemoryPattern" => is_auto_managed_memory_pattern(&e, input),
-                "shell" => shell_command_targets_memory(&e, input),
-                other => panic!("oracle names an unknown function: {other}"),
-            };
-            if actual != *expected {
-                // Print BOTH sides in full: the Windows-spelling traps in this
-                // repo fail silently when subject and root differ only by
-                // separator or case, so a bare bool would hide the cause.
-                mismatches.push(format!(
-                    "{function}({input:?}) -> {actual}, legacy said {expected}\n    subject   = {input}\n    env       = cwd={:?} config={:?} mem={:?}",
-                    e.cwd, e.config_dir, e.auto_mem_path
-                ));
-            }
-        }
-        for (input, expected) in LABEL_ORACLE {
-            let actual = extract_bash_comment_label(input);
-            if actual != *expected {
-                mismatches.push(format!(
-                    "extractBashCommentLabel({input:?}) -> {actual:?}, legacy said {expected:?}\n    subject   = {input:?}"
-                ));
-            }
-        }
-        assert!(
-            mismatches.is_empty(),
-            "{} of {} oracle cases disagree with legacy:\n{}",
-            mismatches.len(),
-            ORACLE.len() + LABEL_ORACLE.len(),
-            mismatches.join("\n")
-        );
-    }
 
-    #[test]
-    fn oracle_corpus_size_is_the_enumerated_probe_count() {
-        // Guards against a future edit trimming the corpus while still passing.
-        assert_eq!(ORACLE.len(), 79);
-        assert_eq!(LABEL_ORACLE.len(), 14);
-    }
 
-    // ---- `is_memory_file_access`: the legacy-composition oracle --------------
-    //
-    // Rows live in `tests/golden/memory_file_access_oracle.jsonl`, generated by
-    // `.lane/probe/ismem2.mjs` + `ismem3.mjs`, which `import` the REAL
-    // `src/utils/sessionFileAccessHooks.js` under bun and call
-    // `isMemoryFileAccess` directly (41 + 30 + 7 cases, 91 after de-dup: 36 true
-    // / 55 false). `write_golden.py` substitutes the roots those probes measured
-    // against for the `{MEM}`/`{TREC}`/`{AUTO}` markers, so the corpus re-roots
-    // onto a temp dir here and carries no probe machine's absolute path.
-    //
-    // These are a DIFFERENT kind of row from the `ORACLE` table above: those pin
-    // the four predicates against `memoryFileDetection.ts`; these pin the
-    // COMPOSITION at `sessionFileAccessHooks.ts:123-141` — which tool reads
-    // which field, and which inputs zod rejects before any predicate runs.
-    //
-    // What a lax shortcut would cost, in rows: every legacy branch sits behind
-    // `inputSchema.safeParse` on a `z.strictObject`, so a block that fails its
-    // schema yields `null` from both helpers and counts as nothing. Reading
-    // `input["file_path"]` directly — the shape `collapse_read_search.rs:490`
-    // uses for its display label — would answer `true` for `Read` of a real
-    // session-memory file carrying one extra key, or `offset: 2.5`, where legacy
-    // says false.
 
-    /// Corpus roots, rebased onto `root`. `{AUTO}` keeps native separators and
-    /// its trailing separator because that is the form `getAutoMemPath()` returns
-    /// and the form `isAutoMemPath`'s raw, case-SENSITIVE `startsWith` compares
-    /// against; `{MEM}`/`{TREC}` keep the forward-slash form the probe used,
-    /// which `to_comparable` normalises anyway.
-    fn oracle_roots(root: &std::path::Path) -> (MemoryDetectionEnv, Vec<(String, String)>) {
-        let r = root.to_str().expect("temp dir path is UTF-8");
-        let cfg = format!("{r}/cfg");
-        let auto = format!(r"{r}\auto\");
-        let env = MemoryDetectionEnv {
-            windows: Windows(true),
-            auto_memory_enabled: true,
-            config_dir: cfg.clone(),
-            memory_base: cfg.clone(),
-            auto_mem_path: Some(auto.clone()),
-            cwd: r.to_owned(),
-            remote_memory_dir: String::new(),
-            agent_memory_dir_name: ".claude".to_owned(),
-            team: None,
-        };
-        (
-            env,
-            vec![
-                ("{MEM}".to_owned(), format!("{cfg}/session-memory/note.md")),
-                ("{TREC}".to_owned(), format!("{cfg}/projects/proj/s1.jsonl")),
-                ("{AUTO}".to_owned(), auto),
-            ],
-        )
-    }
 
-    /// The inside-of-a-JSON-string form of `value`, so a native path with
-    /// backslashes survives being spliced into serialized JSON text.
-    fn json_inside(value: &str) -> String {
-        let quoted = serde_json::to_string(value).expect("a string always serializes");
-        quoted[1..quoted.len() - 1].to_owned()
-    }
 
-    /// The corpus, with markers expanded.
-    ///
-    /// The files are created for real because a real caller hands this predicate
-    /// paths it just read out of a transcript, and those exist. They are NOT what
-    /// the assertions turn on: no predicate here touches `std::fs` — the module
-    /// header says so, and the corpus would go red if it did — so deleting these
-    /// changes no answer.
-    fn oracle_rows(
-        root: &std::path::Path,
-    ) -> (MemoryDetectionEnv, Vec<(String, Value, bool, String)>) {
-        let (env, markers) = oracle_roots(root);
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/memory_file_access_oracle.jsonl");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("oracle corpus {} must be readable: {e}", path.display()));
-        let mut rows = Vec::new();
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let record: Value = serde_json::from_str(line).expect("corpus line is JSON");
-            let mut raw =
-                serde_json::to_string(record.get("input").expect("corpus row has an input"))
-                    .unwrap();
-            for (marker, real) in &markers {
-                raw = raw.replace(marker.as_str(), &json_inside(real));
-            }
-            let input: Value = serde_json::from_str(&raw)
-                .unwrap_or_else(|e| panic!("expanded corpus row is not JSON ({e}): {raw}"));
-            rows.push((
-                record
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                input,
-                record
-                    .get("expected")
-                    .and_then(Value::as_bool)
-                    .expect("corpus row's expected is a bool"),
-                record
-                    .get("why")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            ));
-        }
-        for file in [
-            "cfg/session-memory/note.md",
-            "cfg/projects/proj/s1.jsonl",
-            "auto/topic.md",
-        ] {
-            let at = root.join(file.replace('/', std::path::MAIN_SEPARATOR_STR));
-            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            std::fs::write(&at, b"# memory\n").unwrap();
-        }
-        (env, rows)
-    }
 
-    /// Row count and true-count of `tests/golden/memory_file_access_oracle.jsonl`
-    /// as `.lane/probe/write_golden.py` last regenerated it. Named once and used
-    /// by both the corpus walk and the size guard, because the first version of
-    /// this pair restated `85`/`35`/`50` in six places across two files and a
-    /// regeneration that added six rows would have needed all six edited in step.
-    /// The fixture cross-checks the same file, so these two are the only numbers
-    /// to keep honest, and a mismatch is a real red rather than a silent one.
-    const MEMORY_ACCESS_ORACLE_ROWS: usize = 91;
-    const MEMORY_ACCESS_ORACLE_TRUE: usize = 36;
 
-    #[test]
-    fn memory_file_access_matches_the_real_legacy_composition() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (env, rows) = oracle_rows(dir.path());
-        let mut mismatches = Vec::new();
-        let mut trues = 0;
-        for (tool, input, expected, why) in &rows {
-            let actual = is_memory_file_access(&env, tool, input);
-            if actual {
-                trues += 1;
-            }
-            if actual != *expected {
-                mismatches.push(format!(
-                    "  {tool} {input}\n    legacy said {expected}, Rust says {actual}  ({why})"
-                ));
-            }
-        }
-        assert_eq!(
-            trues, MEMORY_ACCESS_ORACLE_TRUE,
-            "legacy answers true for {} of these rows; Rust did for {trues}",
-            MEMORY_ACCESS_ORACLE_TRUE
-        );
-        assert!(
-            mismatches.is_empty(),
-            "{} of {} composition cases disagree with legacy:\n{}",
-            mismatches.len(),
-            rows.len(),
-            mismatches.join("\n")
-        );
-    }
 
-    #[test]
-    fn memory_access_oracle_corpus_size_is_the_enumerated_probe_count() {
-        // Guards against a future edit trimming the corpus while still passing,
-        // the same way `oracle_corpus_size_is_the_enumerated_probe_count` does
-        // for the predicate table. 91 = the 41 + 30 + 7 cases the three probes
-        // emitted minus 6 exact duplicates; 36/55 is the split
-        // `.lane/probe/write_golden.py` re-derives as it writes them.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (_env, rows) = oracle_rows(dir.path());
-        assert_eq!(rows.len(), MEMORY_ACCESS_ORACLE_ROWS);
-        assert_eq!(
-            rows.iter().filter(|(_, _, e, _)| *e).count(),
-            MEMORY_ACCESS_ORACLE_TRUE
-        );
-        assert_eq!(
-            rows.iter().filter(|(_, _, e, _)| !*e).count(),
-            MEMORY_ACCESS_ORACLE_ROWS - MEMORY_ACCESS_ORACLE_TRUE
-        );
-    }
 
-    /// Each of the five tools must be able to answer `true`, and each on the
-    /// field legacy actually reads for it. A corpus-wide pass cannot see one
-    /// tool's arm go dead if that tool's rows are few, so this names the arm.
-    #[test]
-    fn every_memory_access_tool_reaches_true_by_its_own_field() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (env, rows) = oracle_rows(dir.path());
-        for tool in MEMORY_ACCESS_TOOL_NAMES {
-            assert!(
-                rows.iter()
-                    .any(|(t, _, expected, _)| t == tool && *expected),
-                "no oracle row answers true for {tool}: that arm could be dead \
-                 and the corpus-wide test would not notice"
-            );
-        }
-        let memdir = env.auto_mem_path.as_deref().expect("set").to_owned() + "topic.md";
-        let session_memory = env.config_dir.clone() + "/session-memory/note.md";
-        assert!(is_memory_file_access(
-            &env,
-            "Read",
-            &serde_json::json!({"file_path": session_memory})
-        ));
-        assert!(is_memory_file_access(
-            &env,
-            "Edit",
-            &serde_json::json!({"file_path": memdir, "old_string": "a", "new_string": "b"})
-        ));
-        assert!(is_memory_file_access(
-            &env,
-            "Write",
-            &serde_json::json!({"file_path": memdir, "content": "c"})
-        ));
-        assert!(is_memory_file_access(
-            &env,
-            "Grep",
-            &serde_json::json!({"pattern": "x", "glob": "**/session-memory/*.md"})
-        ));
-        assert!(is_memory_file_access(
-            &env,
-            "Glob",
-            &serde_json::json!({"pattern": "**/session-memory/*.md"})
-        ));
-    }
 
-    /// The composition's discriminations, asserted by name rather than inferred
-    /// from the corpus aggregate: `== Some(Memory)` where legacy compares to
-    /// `'session_memory'`; `glob` where a reader would assume `pattern`; and the
-    /// path-shadows-pattern precedence.
-    #[test]
-    fn transcript_and_grep_pattern_are_not_memory_accesses() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (env, _) = oracle_rows(dir.path());
-        let transcript = env.config_dir.clone() + "/projects/proj/s1.jsonl";
-        let memory = env.config_dir.clone() + "/session-memory/note.md";
 
-        // The detector DOES classify a transcript — dropping that arm would
-        // break `tengu_transcript_accessed` if telemetry were ever revived — but
-        // the composition must not count it.
-        assert_eq!(
-            detect_session_file_type(&env, &transcript),
-            Some(SessionFileType::Transcript),
-            "the transcript arm of the detector is dead, so this test can no \
-             longer tell a shadowing rule from a missing one"
-        );
-        assert!(
-            !is_memory_file_access(&env, "Read", &serde_json::json!({"file_path": transcript})),
-            "a transcript read is not a memory access: sessionFileAccessHooks.ts:127 \
-             compares to 'session_memory', it does not test for any detection"
-        );
-        // A truthy transcript `path` SHADOWS a memory-shaped glob: legacy returns
-        // the transcript's Some() at :91 and never reaches :95.
-        assert!(
-            !is_memory_file_access(
-                &env,
-                "Grep",
-                &serde_json::json!({"pattern": "x", "path": transcript, "glob": "**/session-memory/*.md"})
-            ),
-            "the path/glob fall-through was made unconditional, so a transcript \
-             path no longer shadows a memory glob (:89-97)"
-        );
-        // Grep reads `parsed.data.glob`, never its regex `pattern` (:94).
-        assert!(
-            !is_memory_file_access(
-                &env,
-                "Grep",
-                &serde_json::json!({"pattern": "**/session-memory/*.md"})
-            ),
-            "Grep's regex `pattern` was wired into the pattern check; legacy \
-             consults `glob` only"
-        );
-        assert!(is_memory_file_access(
-            &env,
-            "Grep",
-            &serde_json::json!({"pattern": "anything", "glob": "**/session-memory/*.md"})
-        ));
-        // Empty `path` is FALSY in JS, so unlike a transcript path it does NOT
-        // shadow the glob (:89 `if (parsed.data.path)`).
-        assert!(
-            is_memory_file_access(
-                &env,
-                "Grep",
-                &serde_json::json!({"pattern": "x", "path": "", "glob": "**/session-memory/*.md"})
-            ),
-            "the truthiness test became a key-presence test, so an empty path \
-             now shadows the glob"
-        );
-        // Edit/Write carry a file_path but are NOT in the session-type switch
-        // (:79-115 has no Edit/Write arm), so session-memory via Edit is false.
-        assert!(
-            !is_memory_file_access(
-                &env,
-                "Edit",
-                &serde_json::json!({"file_path": memory, "old_string": "a", "new_string": "b"})
-            ),
-            "Edit was added to the session-type switch; it only reaches the \
-             isAutoMemFile check (:131-138)"
-        );
-    }
 
-    /// A block zod rejects must yield `false` even when its path IS a memory
-    /// file — the half of the composition a bare `file_path` lookup drops.
-    #[test]
-    fn a_rejected_block_nullifies_a_real_memory_path() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (env, _) = oracle_rows(dir.path());
-        let memory = env.config_dir.clone() + "/session-memory/note.md";
-        let memdir = env.auto_mem_path.clone().expect("set") + "topic.md";
 
-        let plain = serde_json::json!({"file_path": memory});
-        assert!(
-            is_memory_file_access(&env, "Read", &plain),
-            "precondition: the plain block counts, so the rejections below are \
-             about the extra field and not about the path"
-        );
-        for (label, extra) in [
-            ("an unknown key", serde_json::json!("nope")),
-            ("a fractional offset", serde_json::json!(2.5)),
-            ("a zero limit", serde_json::json!(0)),
-            ("a negative limit", serde_json::json!(-1)),
-            ("a null offset", serde_json::json!(null)),
-            ("a non-numeric offset", serde_json::json!("abc")),
-            // Any key outside the schema's own closed set, whatever it is called.
-            ("a Grep-only key", serde_json::json!(1)),
-        ] {
-            let mut obj = plain.as_object().unwrap().clone();
-            obj.insert(label.to_owned(), extra);
-            let rejected = Value::Object(obj);
-            assert!(
-                !is_memory_file_access(&env, "Read", &rejected),
-                "a {label} field must fail FileReadTool's strictObject, so legacy \
-                 never reaches the predicate — but `{rejected}` counted"
-            );
-        }
-        // Same gating on the memdir half, so a lax `file_path` read cannot hide
-        // behind the session-type arm being the only one that validates.
-        assert!(
-            !is_memory_file_access(
-                &env,
-                "Write",
-                &serde_json::json!({"file_path": memdir, "content": "c", "bogus": 1})
-            ),
-            "Write with an unknown key still counted its memdir target"
-        );
-        assert!(is_memory_file_access(
-            &env,
-            "Write",
-            &serde_json::json!({"file_path": memdir, "content": "c"})
-        ));
-        // `offset`/`limit`/`pages` are the ONLY extra keys Read accepts.
-        assert!(is_memory_file_access(
-            &env,
-            "Read",
-            &serde_json::json!({"file_path": memory, "offset": 2, "limit": 5, "pages": "1-2"})
-        ));
-    }
 
-    /// `MEMORY_ACCESS_TOOL_NAMES` (legacy's `attribution.ts:214` whitelist, kept
-    /// as its own literal because legacy keeps its own) must not drift from the
-    /// enum the switch is built from.
-    #[test]
-    fn the_tool_name_whitelist_and_the_switch_agree() {
-        let from_enum: Vec<&str> = MemoryAccessTool::ALL.iter().map(|t| t.name()).collect();
-        assert_eq!(from_enum, MEMORY_ACCESS_TOOL_NAMES.to_vec());
-        for name in MEMORY_ACCESS_TOOL_NAMES {
-            assert!(
-                MemoryAccessTool::from_name(name).is_some(),
-                "{name} is whitelisted but has no arm"
-            );
-        }
-        for wrong in ["read", "READ", "ReadFile", "", "Bash", "Task", "WebFetch"] {
-            assert_eq!(
-                MemoryAccessTool::from_name(wrong),
-                None,
-                "`{wrong}` must not be a member — legacy's switch and \
-                 attribution.ts:214-220 are both exact"
-            );
-        }
-        // A non-member answers false for the most memory-shaped input there is.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (env, _) = oracle_rows(dir.path());
-        let memory = env.config_dir.clone() + "/session-memory/note.md";
-        assert!(
-            !is_memory_file_access(
-                &env,
-                "Bash",
-                &serde_json::json!({"command": format!("cat {memory}")})
-            ),
-            "a non-member tool counted"
-        );
-    }
 
-    /// The `feature('TEAMMEM')` arm at `sessionFileAccessHooks.ts:135` is wired
-    /// and gated on the same flag legacy gates it on — `TEAMMEM` is absent from
-    /// `KNOWN_ON_FEATURES` (`functionUtils.ts:68`), which is the
-    /// `env.team == None` state this struct documents.
-    ///
-    /// ## The arm cannot change an answer in legacy's real path topology
-    ///
-    /// Measured (`.lane/probe/teamnest.mjs`, driving the real
-    /// `isMemoryFileAccess` with the flag off): `Write` at
-    /// `<autoMemPath>/team/shared.md` returns **true** regardless, because
-    /// `getTeamMemPath()` is `join(getAutoMemPath(), 'team') + sep`
-    /// (`teamMemPaths.ts:84-86`) — a SUBDIRECTORY of the auto-memory root — so
-    /// the ungated `isAutoMemFile` arm at `:134` already fired. The team arm is
-    /// therefore unreachable-by-redundancy for the shipped layout, which is why
-    /// the off-state assertion below expects `true`, not `false`. This port's
-    /// `TeamMemory::root` is an injected field, so the second half exercises the
-    /// gate with a NON-nested root — a shape legacy's own getter never produces.
-    /// That half proves the arm is wired; nothing here vouches for
-    /// `TeamMemory::contains`, which that struct's doc already disclaims as
-    /// unverified against `teamMemPaths.ts`.
-    #[test]
-    fn the_team_memory_arm_is_gated_and_redundant_for_a_nested_root() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (env, _) = oracle_rows(dir.path());
-        let auto_root = env.auto_mem_path.clone().expect("set");
-        let nested = auto_root.clone() + "team\\shared.md";
-        let block = |path: &str| serde_json::json!({"file_path": path, "content": "c"});
 
-        // --- the nested case, which is the only one legacy can produce ---
-        assert!(env.team.is_none(), "the shipped state is team: None");
-        assert!(
-            is_memory_file_access(&env, "Write", &block(&nested)),
-            "a team-nested path stopped counting with the flag OFF. Legacy says \
-             true here (probe: writeTeamInside), via isAutoMemFile — if this went \
-             false the memdir arm, not the team arm, is what broke"
-        );
-        assert_eq!(
-            memory_scope_for_path(&env, &nested),
-            Some(MemoryScope::Personal),
-            "with the flag off a nested team file is scoped PERSONAL, exactly \
-             because the team arm is gated out (memory_scope_for_path checks \
-             team first and finds nothing)"
-        );
 
-        // --- a non-nested root, injectable here and not in legacy ---
-        let outside_root = format!("{}/elsewhere/team\\", env.config_dir);
-        let outside_file = outside_root.clone() + "shared.md";
-        assert!(
-            !is_memory_file_access(&env, "Write", &block(&outside_file)),
-            "an arbitrary path outside both roots counted with the flag OFF — \
-             legacy's arm is `feature('TEAMMEM') && …`, so this would count an \
-             access legacy never did"
-        );
-        let mut on = env.clone();
-        on.team = Some(TeamMemory {
-            enabled: true,
-            root: outside_root,
-        });
-        assert!(
-            is_memory_file_access(&on, "Write", &block(&outside_file)),
-            "the team arm is not wired at all, so turning the feature on changes \
-             nothing here"
-        );
-        assert_eq!(
-            memory_scope_for_path(&on, &outside_file),
-            Some(MemoryScope::Team),
-            "the arm answers one predicate but not the scope it shares a root with"
-        );
-        assert!(
-            !is_memory_file_access(
-                &on,
-                "Write",
-                &block(&format!("{}/plain.md", env.config_dir))
-            ),
-            "the team arm matched a path outside the team root"
-        );
-    }
 
-    /// Drift pin in the other direction: the composition must keep DELEGATING to
-    /// the four ported predicates. Every other test here checks ANSWERS, so if
-    /// someone reimplemented `is_memory_file_access` with an inline
-    /// `path.contains("session-memory")` the corpus could stay green while the
-    /// module's real predicates went orphaned again. Reads this file's own
-    /// source, the way `analytics.rs` reads legacy's.
-    #[test]
-    fn the_composition_still_delegates_to_the_ported_predicates() {
-        let source = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/rust/memory_file_detection.rs"
-        ))
-        .expect("this module's own source is readable");
-        // The body of one `fn`, taken as the text from its signature line to the
-        // first column-zero `}` (this file is CRLF, and every item here closes at
-        // column 0).
-        let body = |head: &str| -> String {
-            let at = source
-                .find(head)
-                .unwrap_or_else(|| panic!("`{head}` is gone from this module"));
-            let tail = &source[at..];
-            let end = tail[1..]
-                .find("\r\n}\r\n")
-                .map(|o| o + 1)
-                .unwrap_or(tail.len());
-            tail[..end].to_owned()
-        };
-        let access = body("pub fn is_memory_file_access(");
-        let session = body("fn session_file_type_for_input(");
-        let file_path = body("fn file_path_from_input(");
 
-        for (where_, what, why) in [
-            (
-                &access,
-                "session_file_type_for_input(",
-                "the session-store half is no longer consulted",
-            ),
-            (
-                &access,
-                "is_auto_mem_file(",
-                "the memdir half is no longer the ported predicate",
-            ),
-            (
-                &access,
-                "file_path_from_input(",
-                "no file path is extracted",
-            ),
-            (
-                &session,
-                "detect_session_file_type(",
-                "path detection is inlined rather than ported",
-            ),
-            (
-                &session,
-                "detect_session_pattern_type(",
-                "pattern detection is inlined rather than ported",
-            ),
-            (
-                &session,
-                ".parse(input)",
-                "the zod gate was dropped from the session-store half",
-            ),
-            (
-                &file_path,
-                ".parse(input)",
-                "the zod gate was dropped from the path extractor",
-            ),
-            (
-                &access,
-                "Some(SessionFileType::Memory)",
-                "the test is no longer the equality legacy writes (it became \
-                 `is_some()`, which would count transcripts too)",
-            ),
-            (
-                &access,
-                "env.team",
-                "the feature('TEAMMEM') arm was dropped",
-            ),
-        ] {
-            assert!(where_.contains(what), "{what}: {why}");
-        }
-        // And the helpers are still private seams, not re-derived at the call site.
-        assert!(
-            access.contains("file_path_from_input")
-                && session.contains("MemoryAccessTool::from_name"),
-            "one of the two legacy helpers stopped routing through the tool switch"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

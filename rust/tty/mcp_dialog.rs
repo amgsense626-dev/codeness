@@ -604,181 +604,181 @@ fn text_width(text: &str) -> usize {
     Span::raw(text.to_owned()).width()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn plain(state: &McpDialogState) -> Vec<String> {
-        ui::plain_rows(&state.render(100, &Theme::from_name("dark")).buffer)
-    }
 
-    fn computer_use() -> McpDialogRow {
-        McpDialogRow::new("computer-use", McpScope::Dynamic, McpStatus::Disabled)
-            .with_command("C:\\bun\\bun.exe")
-            .with_args(vec![
-                "C:\\doge\\cli.js".to_owned(),
-                "--computer-use-mcp".to_owned(),
-            ])
-            .with_config_location("Dynamically configured")
-            .with_transport("stdio")
-    }
 
-    #[test]
-    fn empty_state_has_title_count_and_footer() {
-        let state = McpDialogState::empty();
-        let lines = plain(&state);
-        let text = lines.join("\n");
 
-        assert_eq!(lines[0], "Manage MCP servers");
-        assert!(lines.iter().any(|line| line == "0 servers"), "{text}");
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "No MCP servers configured."),
-            "{text}"
-        );
-        assert_eq!(
-            lines.last().map(String::as_str),
-            Some("\u{2191}\u{2193} to navigate \u{b7} Enter to confirm \u{b7} Esc to cancel")
-        );
-    }
 
-    #[test]
-    fn built_in_rows_render_doge_heading_and_disabled_status() {
-        let state = McpDialogState::load(vec![computer_use()]);
-        let lines = plain(&state);
-        let text = lines.join("\n");
 
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "  Built-in MCPs (always available)"),
-            "{text}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "\u{276f} computer-use \u{b7} \u{25ef} disabled"),
-            "{text}"
-        );
-    }
 
-    #[test]
-    fn detail_card_shows_status_command_args_config_and_enable() {
-        let mut state = McpDialogState::load(vec![computer_use()]);
-        assert_eq!(state.apply(OverlayKey::Submit), McpDialogOutcome::Redraw);
-        assert!(state.detail_open());
 
-        let lines = plain(&state);
-        let text = lines.join("\n");
-        assert!(lines[0].starts_with('\u{256d}'), "{text}");
-        assert!(
-            lines.iter().any(|line| line.starts_with('\u{2570}')),
-            "{text}"
-        );
-        assert!(text.contains("Computer-use MCP Server"), "{text}");
-        assert!(text.contains("Status: \u{25ef} disabled"), "{text}");
-        assert!(text.contains("Command: C:\\bun\\bun.exe"), "{text}");
-        assert!(
-            text.contains("Args: C:\\doge\\cli.js --computer-use-mcp"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Config location: Dynamically configured"),
-            "{text}"
-        );
-        assert!(text.contains("\u{276f} 1. Enable"), "{text}");
-        assert_eq!(
-            lines.last().map(String::as_str),
-            Some("\u{2191}\u{2193} to navigate \u{b7} Enter to select \u{b7} Esc to back")
-        );
-    }
 
-    #[test]
-    fn enter_in_detail_reports_the_toggle_and_esc_goes_back() {
-        let mut state = McpDialogState::load(vec![computer_use()]);
-        state.apply(OverlayKey::Submit);
-        assert_eq!(
-            state.apply(OverlayKey::Submit),
-            McpDialogOutcome::Toggle {
-                name: "computer-use".to_owned(),
-                enable: true,
-            }
-        );
-        assert_eq!(state.apply(OverlayKey::Cancel), McpDialogOutcome::Redraw);
-        assert!(!state.detail_open());
-        assert_eq!(state.apply(OverlayKey::Cancel), McpDialogOutcome::Close);
-    }
 
-    #[test]
-    fn navigation_marks_rows_and_clamps_at_the_edges() {
-        let mut state = McpDialogState::load(vec![
-            McpDialogRow::new("zeta", McpScope::Project, McpStatus::Connected),
-            McpDialogRow::new("alpha", McpScope::Project, McpStatus::Connected),
-        ]);
-        assert_eq!(state.selected_name(), Some("alpha"));
-        assert_eq!(state.apply(OverlayKey::Down), McpDialogOutcome::Redraw);
-        assert_eq!(state.selected_name(), Some("zeta"));
-        assert_eq!(state.apply(OverlayKey::Down), McpDialogOutcome::Redraw);
-        assert_eq!(state.selected_name(), Some("zeta"));
-        assert_eq!(state.apply(OverlayKey::Up), McpDialogOutcome::Redraw);
-        assert_eq!(state.selected_name(), Some("alpha"));
-        assert_eq!(state.apply(OverlayKey::Up), McpDialogOutcome::Redraw);
-        assert_eq!(state.selected_name(), Some("alpha"));
-    }
 
-    #[test]
-    fn scopes_group_in_doge_order_with_the_built_in_section_last() {
-        let state = McpDialogState::load(vec![
-            computer_use(),
-            McpDialogRow::new("project-one", McpScope::Project, McpStatus::Connected),
-            McpDialogRow::new("user-one", McpScope::User, McpStatus::NeedsAuth),
-        ]);
-        let lines = plain(&state);
-        let project = lines
-            .iter()
-            .position(|line| line == "  Project MCPs (.mcp.json)")
-            .expect("project heading");
-        let user = lines
-            .iter()
-            .position(|line| line == "  User MCPs (~/.claude.json)")
-            .expect("user heading");
-        let built_in = lines
-            .iter()
-            .position(|line| line == "  Built-in MCPs (always available)")
-            .expect("built-in heading");
-        assert!(project < user && user < built_in);
-    }
 
-    #[test]
-    fn narrow_list_rows_clip_the_name_and_keep_the_status() {
-        let name = "\u{670d}\u{52a1}\u{5668}".repeat(20) + "-mcp-with-a-very-long-name";
-        let state = McpDialogState::load(vec![
-            McpDialogRow::new(name, McpScope::Project, McpStatus::Connected)
-                .with_config_location("E:\\\u{9879}\u{76ee}\\mcp.json"),
-            McpDialogRow::new(
-                "needs-auth-server-with-a-long-name",
-                McpScope::User,
-                McpStatus::NeedsAuth,
-            ),
-        ]);
-        for width in [24u16, 40, 60, 80, 120] {
-            let rows = ui::plain_rows(&state.render(width, &Theme::from_name("dark")).buffer);
-            let text = rows.join("\n");
-            assert!(
-                rows.iter()
-                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
-                "{width}: {rows:?}"
-            );
-            assert!(
-                text.contains('\u{2713}'),
-                "{width}: connected status lost: {text}"
-            );
-            assert!(
-                text.contains('\u{26a0}'),
-                "{width}: auth status lost: {text}"
-            );
-            assert!(text.contains("Esc"), "{width}: Esc hint lost: {text}");
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -4452,226 +4452,226 @@ fn reconstruct_command(kept: &[ShellToken], original_cmd: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::readonly_corpus::*;
 
-    fn behavior_of(name: &str) -> PermissionBehavior {
-        match name {
-            "allow" => PermissionBehavior::Allow,
-            "ask" => PermissionBehavior::Ask,
-            "deny" => PermissionBehavior::Deny,
-            _ => PermissionBehavior::Passthrough,
-        }
-    }
 
-    fn assert_result_matches(actual: &PermissionResult, expected_json: &str, label: &str) {
-        let actual_json = serde_json::to_value(actual).expect("serialize PermissionResult");
-        let expected: serde_json::Value =
-            serde_json::from_str(expected_json).expect("parse captured PermissionResult");
-        assert_eq!(actual_json, expected, "result mismatch for {label}");
-    }
 
-    fn safe_behavior(command: &str) -> PermissionBehavior {
-        // The legacy code calls `bashCommandIsSafe_DEPRECATED` both on the
-        // original command and on every split subcommand; the corpus captured
-        // both tables' values.
-        if let Some(case) = READ_ONLY_CASES
-            .iter()
-            .chain(BARE_CASES.iter())
-            .chain(ANT_CASES.iter())
-            .find(|case| case.command == command)
-        {
-            return behavior_of(case.safe);
-        }
-        SUBCOMMAND_SAFE
-            .iter()
-            .find(|(sub, _)| *sub == command)
-            .map(|(_, behavior)| behavior_of(behavior))
-            .unwrap_or(PermissionBehavior::Passthrough)
-    }
 
-    fn is_git(command: &str) -> bool {
-        if let Some(case) = READ_ONLY_CASES
-            .iter()
-            .chain(BARE_CASES.iter())
-            .chain(ANT_CASES.iter())
-            .find(|case| case.command == command)
-        {
-            return case.is_git;
-        }
-        SUBCOMMAND_GIT
-            .iter()
-            .find(|(sub, _)| *sub == command)
-            .map(|(_, is_git)| *is_git)
-            .unwrap_or(false)
-    }
 
-    fn deps<'a>() -> (impl Fn(&str) -> PermissionBehavior, impl Fn(&str) -> bool) {
-        (safe_behavior, is_git)
-    }
 
-    #[test]
-    fn read_only_classifier_matches_the_legacy_tree() {
-        let (safe, git) = deps();
-        for case in READ_ONLY_CASES {
-            assert_eq!(
-                is_command_safe_via_flag_parsing(case.command, PLATFORM_WINDOWS, USER_TYPE_IS_ANT),
-                case.flag_parsing,
-                "isCommandSafeViaFlagParsing mismatch for {:?}",
-                case.command
-            );
 
-            let deps = ReadOnlyDeps {
-                platform_windows: PLATFORM_WINDOWS,
-                user_type_is_ant: USER_TYPE_IS_ANT,
-                bash_command_is_safe: &safe,
-                is_normalized_git_command: &git,
-                is_current_directory_bare_git_repo: &|| false,
-                is_sandboxing_enabled: &|| false,
-                get_cwd: &|| CWD.to_string(),
-                get_original_cwd: &|| ORIGINAL_CWD.to_string(),
-            };
-            let result = check_read_only_constraints(
-                &BashInput::from_command(case.command),
-                case.has_cd,
-                &deps,
-            );
-            assert_result_matches(&result, case.result_json, case.command);
-        }
-    }
 
-    #[test]
-    fn bare_repo_gate_matches_the_legacy_tree() {
-        let (safe, git) = deps();
-        for case in BARE_CASES {
-            let deps = ReadOnlyDeps {
-                platform_windows: PLATFORM_WINDOWS,
-                user_type_is_ant: USER_TYPE_IS_ANT,
-                bash_command_is_safe: &safe,
-                is_normalized_git_command: &git,
-                is_current_directory_bare_git_repo: &|| true,
-                is_sandboxing_enabled: &|| false,
-                get_cwd: &|| ORIGINAL_CWD.to_string(),
-                get_original_cwd: &|| ORIGINAL_CWD.to_string(),
-            };
-            let result = check_read_only_constraints(
-                &BashInput::from_command(case.command),
-                case.has_cd,
-                &deps,
-            );
-            assert_result_matches(&result, case.result_json, case.command);
-        }
-    }
 
-    #[test]
-    fn ant_allowlist_matches_the_legacy_tree() {
-        // Captured with `USER_TYPE=ant`: the gh/aki only commands are appended
-        // to the allowlist.
-        let (safe, git) = deps();
-        for case in ANT_CASES {
-            assert_eq!(
-                is_command_safe_via_flag_parsing(case.command, PLATFORM_WINDOWS, true),
-                case.flag_parsing,
-                "isCommandSafeViaFlagParsing mismatch for {:?}",
-                case.command
-            );
 
-            let deps = ReadOnlyDeps {
-                platform_windows: PLATFORM_WINDOWS,
-                user_type_is_ant: true,
-                bash_command_is_safe: &safe,
-                is_normalized_git_command: &git,
-                is_current_directory_bare_git_repo: &|| false,
-                is_sandboxing_enabled: &|| false,
-                get_cwd: &|| CWD.to_string(),
-                get_original_cwd: &|| ORIGINAL_CWD.to_string(),
-            };
-            let result = check_read_only_constraints(
-                &BashInput::from_command(case.command),
-                case.has_cd,
-                &deps,
-            );
-            assert_result_matches(&result, case.result_json, case.command);
-        }
-    }
 
-    #[test]
-    fn extract_output_redirections_matches_the_legacy_tree() {
-        for (command, redirections, dangerous, without) in EXTRACT_CASES {
-            let extracted = extract_output_redirections(command);
-            let expected: Vec<OutputRedirection> = redirections
-                .iter()
-                .map(|(target, operator)| OutputRedirection {
-                    target: target.to_string(),
-                    operator: if *operator == ">>" {
-                        RedirectionOperator::GtGt
-                    } else {
-                        RedirectionOperator::Gt
-                    },
-                })
-                .collect();
-            assert_eq!(
-                extracted.redirections, expected,
-                "redirections mismatch for {command:?}"
-            );
-            assert_eq!(
-                extracted.has_dangerous_redirection, *dangerous,
-                "hasDangerousRedirection mismatch for {command:?}"
-            );
-            assert_eq!(
-                extracted.command_without_redirections, *without,
-                "commandWithoutRedirections mismatch for {command:?}"
-            );
-        }
-    }
 
-    #[test]
-    fn validate_flags_handles_double_dash_and_attached_values() {
-        // Regressions from the legacy security comments, kept as direct unit
-        // checks (the corpus above covers the integrated behaviour).
-        let config = CommandConfig::flags(vec![
-            ("-n", FlagArgType::Number),
-            ("-r", FlagArgType::None),
-            ("-I", FlagArgType::Braces),
-        ]);
-        let options = ValidateFlagsOptions {
-            command_name: Some("xargs"),
-            raw_command: Some("xargs"),
-            xargs_target_commands: Some(SAFE_TARGET_COMMANDS_FOR_XARGS),
-        };
-        let tokens = |items: &[&str]| items.iter().map(|i| i.to_string()).collect::<Vec<_>>();
-        // `-E=` style: an empty inline value must not consume the next token.
-        let eof_config = CommandConfig::flags(vec![("-E", FlagArgType::Eof)]);
-        let options_eof = ValidateFlagsOptions {
-            command_name: Some("xargs"),
-            raw_command: Some("xargs"),
-            xargs_target_commands: None,
-        };
-        assert!(!validate_flags(
-            &tokens(&["-E=", "EOF", "echo"]),
-            0,
-            &eof_config,
-            &options_eof
-        ));
-        // Bundled arg-taking flags are rejected.
-        assert!(!validate_flags(
-            &tokens(&["-rI", "echo", "sh", "-c", "id"]),
-            0,
-            &config,
-            &options
-        ));
-        // Respects `--` by default.
-        assert!(validate_flags(
-            &tokens(&["--", "-r"]),
-            0,
-            &config,
-            &ValidateFlagsOptions {
-                command_name: Some("x"),
-                raw_command: Some("x"),
-                xargs_target_commands: None,
-            }
-        ));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

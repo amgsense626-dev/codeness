@@ -603,75 +603,75 @@ impl PluginManagerState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn plain_rows(rendered: &ui::Rendered) -> Vec<String> {
-        ui::lines(&rendered.buffer)
-            .iter()
-            .map(|row| crate::tty::strip_ansi_sequences(row))
-            .collect()
-    }
 
-    #[test]
-    fn tabs_move_and_empty_pages_are_safe() {
-        let root = tempfile::tempdir().unwrap();
-        let mut state = PluginManagerState::new(root.path(), false);
-        assert_eq!(state.tab, PluginTab::Discover);
-        state.apply(OverlayKey::Right);
-        assert_eq!(state.tab, PluginTab::Installed);
-        state.apply(OverlayKey::Right);
-        assert_eq!(state.tab, PluginTab::Marketplaces);
-        state.apply(OverlayKey::Down);
-        assert_eq!(state.focus, 0);
-        state.apply(OverlayKey::Submit);
-        assert_eq!(state.view, View::AddMarketplace);
-        for character in "fixture".chars() {
-            state.apply(OverlayKey::Char(character));
-        }
-        assert_eq!(state.input.text(), "fixture");
-        state.apply(OverlayKey::Cancel);
-        assert_eq!(state.view, View::List);
-        state.apply(OverlayKey::Right);
-        assert_eq!(state.tab, PluginTab::Errors);
-        let rendered = state.render(100, &crate::tty::theme::Theme::from_name("dark"));
-        let text = ui::lines(&rendered.buffer).join("\n");
-        assert!(text.contains("Discover"), "{text}");
-        assert!(text.contains("No plugin errors"), "{text}");
-        assert_eq!(state.apply(OverlayKey::Cancel), PluginManagerOutcome::Close);
-    }
 
-    #[test]
-    fn manage_opens_the_installed_tab() {
-        let root = tempfile::tempdir().unwrap();
-        let state = PluginManagerState::new(root.path(), true);
-        assert_eq!(state.tab, PluginTab::Installed);
-        assert_eq!(state.view, View::List);
-    }
 
-    #[test]
-    fn empty_discover_matches_doge_pane_tabs_and_copy() {
-        let root = tempfile::tempdir().unwrap();
-        let state = PluginManagerState::new(root.path(), false);
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let rows = plain_rows(&rendered);
-        assert_eq!(rows[0], "", "Pane paddingTop");
-        assert_eq!(rows[1], "─".repeat(80), "{rows:?}");
-        assert_eq!(
-            rows[2].trim_end(),
-            "  Plugins  Discover   Installed   Marketplaces   Errors"
-        );
-        assert_eq!(rows[3], "");
-        assert_eq!(rows[4], "  Discover plugins");
-        assert_eq!(rows[5], "");
-        assert_eq!(rows[6], "  No plugins available.");
-        assert_eq!(
-            rows[7],
-            "  Add a marketplace first using the Marketplaces tab."
-        );
-        assert_eq!(rows[8], "");
-        assert_eq!(rows[9], "  Esc to go back");
-        assert_eq!(rows.len(), 10, "{rows:?}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

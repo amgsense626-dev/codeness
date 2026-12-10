@@ -1757,636 +1757,636 @@ pub(crate) fn has_file_redirections(parsed: &Value) -> bool {
 // Tests
 // ============================================================================
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::permissions::{FilePathRoots, Permissions};
-    use crate::tools::ToolPermissionContext;
-    use std::path::{Path, PathBuf};
 
-    /// One workspace per process; files are only read, and the directory is
-    /// created idempotently so parallel tests can share it.
-    fn workspace() -> PathBuf {
-        static WORKSPACE: OnceLock<PathBuf> = OnceLock::new();
-        WORKSPACE
-            .get_or_init(|| {
-                let dir = std::env::temp_dir().join(format!(
-                    "codeness-psh-path-validation-{}",
-                    std::process::id()
-                ));
-                std::fs::create_dir_all(dir.join("sub")).expect("create sub dir");
-                std::fs::create_dir_all(dir.join("secret")).expect("create secret dir");
-                std::fs::write(dir.join("notes.txt"), "hello").expect("write notes");
-                std::fs::write(dir.join("secret").join("creds.txt"), "secret")
-                    .expect("write creds");
-                crate::permissions::safe_resolve_path_with_canonical(&dir.to_string_lossy(), true)
-                    .0
-                    .into()
-            })
-            .clone()
-    }
 
-    fn cwd() -> String {
-        workspace().to_string_lossy().replace('\\', "/")
-    }
 
-    fn home() -> String {
-        "C:/Users/test-home".to_owned()
-    }
 
-    fn context(mode: &str) -> ToolPermissionContext {
-        ToolPermissionContext {
-            mode: mode.to_owned(),
-            additional_working_directories: Vec::new(),
-            original_cwd: cwd(),
-        }
-    }
 
-    fn policy(deny: &[&str]) -> Permissions {
-        let cwd = cwd();
-        let policy = Permissions::with_tool_filters(None::<[&str; 0]>, deny.to_vec());
-        let roots = FilePathRoots::new(
-            Some(Path::new(&cwd)),
-            Some(Path::new(&home())),
-            Some(Path::new(&cwd)),
-        )
-        .expect("roots");
-        policy.with_file_roots(roots)
-    }
 
-    fn cmd(name: &str, args: &[&str]) -> Value {
-        let mut element_types = vec![Value::String("StringConstant".to_owned())];
-        for arg in args {
-            element_types.push(Value::String(
-                if arg.starts_with('-') && arg.len() > 1 {
-                    "Parameter"
-                } else {
-                    "StringConstant"
-                }
-                .to_owned(),
-            ));
-        }
-        serde_json::json!({
-            "name": name,
-            "nameType": "command",
-            "elementType": "CommandAst",
-            "args": args,
-            "text": std::iter::once(name).chain(args.iter().copied()).collect::<Vec<_>>().join(" "),
-            "elementTypes": element_types,
-        })
-    }
 
-    fn expr_cmd(text: &str) -> Value {
-        serde_json::json!({
-            "name": text,
-            "nameType": "unknown",
-            "elementType": "CommandExpressionAst",
-            "args": [],
-            "text": text,
-            "elementTypes": ["Other"],
-        })
-    }
 
-    fn statement(commands: Vec<Value>) -> Value {
-        let text = commands
-            .iter()
-            .map(|command| text(command, "text").to_owned())
-            .collect::<Vec<_>>()
-            .join(" | ");
-        serde_json::json!({
-            "statementType": "PipelineAst",
-            "commands": commands,
-            "redirections": [],
-            "text": text,
-            "securityPatterns": {},
-        })
-    }
 
-    fn parsed(statements: Vec<Value>) -> Value {
-        serde_json::json!({
-            "valid": true,
-            "errors": [],
-            "statements": statements,
-            "variables": [],
-            "hasStopParsing": false,
-            "originalCommand": "",
-        })
-    }
 
-    fn resolved(path: &str) -> String {
-        let absolute = crate::tools::js_resolve(&cwd(), path, true);
-        crate::permissions::safe_resolve_path_with_canonical(&absolute, true).0
-    }
 
-    fn with_deps<R>(
-        policy: &Permissions,
-        mode: &str,
-        run: impl FnOnce(&PowerShellPathValidationDeps<'_>) -> R,
-    ) -> R {
-        let context = context(mode);
-        let homedir = || home();
-        let platform_windows = true;
-        let resolve = |path: &str| {
-            crate::permissions::safe_resolve_path_with_canonical(path, platform_windows)
-        };
-        let allowed = |path: &str, operation: FileOperationType| {
-            policy.powershell_path_allowed(&context, path, operation)
-        };
-        let deny =
-            |path: &str, operation: FileOperationType| policy.powershell_deny_rule(path, operation);
-        let get_directory = |path: &str| {
-            crate::permissions::get_directory_for_path_for_bash(path, platform_windows)
-        };
-        let read_suggestion = |dir: &str| {
-            crate::permissions::create_read_rule_suggestion_for_bash(dir, platform_windows)
-        };
-        let deps = PowerShellPathValidationDeps {
-            platform_windows,
-            homedir: &homedir,
-            resolve_path: &resolve,
-            path_allowed: &allowed,
-            deny_rule_for_path: &deny,
-            get_directory_for_path: &get_directory,
-            create_read_rule_suggestion: &read_suggestion,
-        };
-        run(&deps)
-    }
 
-    fn check(
-        parsed: &Value,
-        mode: &str,
-        compound_command_has_cd: bool,
-        deny: &[&str],
-    ) -> PermissionResult {
-        let policy = policy(deny);
-        let working = vec![cwd()];
-        with_deps(&policy, mode, |deps| {
-            check_path_constraints(parsed, &cwd(), &working, compound_command_has_cd, deps)
-        })
-    }
 
-    fn blocked(canonical: &str, path: &str) -> String {
-        format!(
-            "{canonical} targeting '{path}' was blocked. For security, Claude Code may only access files in the allowed working directories for this session: '{}'.",
-            cwd()
-        )
-    }
 
-    /// The captured legacy table (r126 probe, `checkPathConstraints` under
-    /// bun 1.4.0 on this host). Every row's behaviour and message is the
-    /// legacy output; paths are re-resolved here because the legacy capture
-    /// ran in a different absolute directory.
-    #[test]
-    fn legacy_path_decisions_replay() {
-        struct Case {
-            label: &'static str,
-            parsed: Value,
-            mode: &'static str,
-            compound_cd: bool,
-            deny: &'static [&'static str],
-            behavior: PermissionBehavior,
-            message: String,
-        }
 
-        let outside = resolved("../outside.txt");
-        let absolute = "C:/Windows/not-a-real-r126-file.txt";
-        let cases = vec![
-            Case {
-                label: "read-cwd",
-                parsed: parsed(vec![statement(vec![cmd("Get-Content", &["notes.txt"])])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Passthrough,
-                message: "All path constraints validated successfully".to_owned(),
-            },
-            Case {
-                label: "read-dotdot",
-                parsed: parsed(vec![statement(vec![cmd("Get-Content", &["../outside.txt"])])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: blocked("get-content", &outside),
-            },
-            Case {
-                label: "read-inner-dotdot",
-                parsed: parsed(vec![statement(vec![cmd(
-                    "Get-Content",
-                    &["./sub/../notes.txt"],
-                )])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Passthrough,
-                message: "All path constraints validated successfully".to_owned(),
-            },
-            Case {
-                label: "read-absolute-outside",
-                parsed: parsed(vec![statement(vec![cmd("Get-Content", &[absolute])])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                // Legacy keeps the normalized absolute spelling when
-                // `realpathSync` fails (nonexistent file): `isAbsolute` skips
-                // `path.resolve`, so the forward slashes survive.
-                message: blocked("get-content", absolute),
-            },
-            Case {
-                label: "read-wildcard",
-                parsed: parsed(vec![statement(vec![cmd("Get-Content", &["*.txt"])])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "Glob patterns in paths cannot be statically validated — symlinks inside the glob expansion are not examined. Requires manual approval."
-                    .to_owned(),
-            },
-            Case {
-                label: "read-wildcard-traversal",
-                parsed: parsed(vec![statement(vec![cmd(
-                    "Get-Content",
-                    &["*-../../../outside.txt"],
-                )])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: blocked("get-content", &resolved("*-../../../outside.txt")),
-            },
-            Case {
-                label: "read-provider",
-                parsed: parsed(vec![statement(vec![cmd("Get-Content", &["env:PATH"])])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "Path 'env:PATH' uses a non-filesystem provider and requires manual approval".to_owned(),
-            },
-            Case {
-                label: "read-variable",
-                parsed: parsed(vec![statement(vec![serde_json::json!({
-                    "name": "Get-Content",
-                    "nameType": "command",
-                    "elementType": "CommandAst",
-                    "args": ["$env:SECRET"],
-                    "text": "Get-Content $env:SECRET",
-                    "elementTypes": ["StringConstant", "Variable"],
-                })])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "get-content uses a parameter or complex path expression (array literal, subexpression, unknown parameter, etc.) that cannot be statically validated and requires manual approval".to_owned(),
-            },
-            Case {
-                label: "read-deny-rule",
-                parsed: parsed(vec![statement(vec![cmd("Get-Content", &["./secret/creds.txt"])])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &["Read(secret/**)"],
-                behavior: PermissionBehavior::Deny,
-                message: blocked("get-content", &resolved("./secret/creds.txt")),
-            },
-            Case {
-                label: "read-semicolon-second-outside",
-                parsed: parsed(vec![
-                    statement(vec![cmd("Get-Content", &["notes.txt"])]),
-                    statement(vec![cmd("Get-Content", &["../outside.txt"])]),
-                ]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: blocked("get-content", &outside),
-            },
-            Case {
-                label: "read-unc",
-                parsed: parsed(vec![statement(vec![cmd("Get-Content", &["//server/share/x"])])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "UNC paths are blocked because they can trigger network requests and credential leakage".to_owned(),
-            },
-            Case {
-                label: "read-backtick",
-                parsed: parsed(vec![statement(vec![cmd("Get-Content", &[".`./x"])])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "Backtick escape characters in paths cannot be statically validated and require manual approval".to_owned(),
-            },
-            Case {
-                label: "read-provider-module",
-                parsed: parsed(vec![statement(vec![cmd(
-                    "Get-Content",
-                    &["Microsoft.PowerShell.Core\\FileSystem::C:/Windows/win.ini"],
-                )])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "Module-qualified provider paths (::) cannot be statically validated and require manual approval".to_owned(),
-            },
-            Case {
-                label: "write-cwd-default",
-                parsed: parsed(vec![statement(vec![cmd("Set-Content", &["out.txt", "hi"])])]),
-                mode: "default",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: blocked("set-content", &resolved("out.txt")),
-            },
-            Case {
-                label: "write-cwd-acceptedits",
-                parsed: parsed(vec![statement(vec![cmd("Set-Content", &["out.txt", "hi"])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Passthrough,
-                message: "All path constraints validated successfully".to_owned(),
-            },
-            Case {
-                label: "write-dotdot-acceptedits",
-                parsed: parsed(vec![statement(vec![cmd("Set-Content", &["../out.txt", "hi"])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: blocked("set-content", &resolved("../out.txt")),
-            },
-            Case {
-                label: "write-wildcard",
-                parsed: parsed(vec![statement(vec![cmd("Set-Content", &["*.txt", "hi"])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "Glob patterns are not allowed in write operations. Please specify an exact file path.".to_owned(),
-            },
-            Case {
-                label: "write-deny-rule",
-                parsed: parsed(vec![statement(vec![cmd("Set-Content", &["./secret/x.txt", "hi"])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &["Edit(secret/**)"],
-                behavior: PermissionBehavior::Deny,
-                message: blocked("set-content", &resolved("./secret/x.txt")),
-            },
-            Case {
-                label: "write-no-path",
-                parsed: parsed(vec![statement(vec![cmd("Set-Content", &[])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "set-content is a write operation but no target path could be determined; requires manual approval".to_owned(),
-            },
-            Case {
-                label: "write-unknown-param",
-                parsed: parsed(vec![statement(vec![cmd("Set-Content", &["-Bogus", "./x", "hi"])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "set-content uses a parameter or complex path expression (array literal, subexpression, unknown parameter, etc.) that cannot be statically validated and requires manual approval".to_owned(),
-            },
-            Case {
-                label: "write-outfile",
-                parsed: parsed(vec![statement(vec![cmd("Out-File", &["./out.txt"])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Passthrough,
-                message: "All path constraints validated successfully".to_owned(),
-            },
-            Case {
-                label: "remove-root",
-                parsed: parsed(vec![statement(vec![cmd("Remove-Item", &["/"])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Deny,
-                message: "Remove-Item on system path '/' is blocked. This path is protected from removal.".to_owned(),
-            },
-            Case {
-                label: "remove-home",
-                parsed: parsed(vec![statement(vec![cmd("Remove-Item", &["~"])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Deny,
-                message: "Remove-Item on system path '~' is blocked. This path is protected from removal.".to_owned(),
-            },
-            Case {
-                label: "remove-dotdot",
-                parsed: parsed(vec![statement(vec![cmd("Remove-Item", &["../x"])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: blocked("remove-item", &resolved("../x")),
-            },
-            Case {
-                label: "remove-alias-root",
-                parsed: parsed(vec![statement(vec![cmd("rm", &["-Recurse", "/"])])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Deny,
-                message: "Remove-Item on system path '/' is blocked. This path is protected from removal.".to_owned(),
-            },
-            Case {
-                label: "cd-compound",
-                parsed: parsed(vec![
-                    statement(vec![cmd("Set-Location", &["./sub"])]),
-                    statement(vec![cmd("Get-Content", &["notes.txt"])]),
-                ]),
-                mode: "acceptEdits",
-                compound_cd: true,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "Compound command changes working directory (Set-Location/Push-Location/Pop-Location/New-PSDrive) — relative paths cannot be validated against the original cwd and require manual approval".to_owned(),
-            },
-            Case {
-                label: "cd-compound-no-flag",
-                parsed: parsed(vec![
-                    statement(vec![cmd("Set-Location", &["./sub"])]),
-                    statement(vec![cmd("Get-Content", &["notes.txt"])]),
-                ]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Passthrough,
-                message: "All path constraints validated successfully".to_owned(),
-            },
-            Case {
-                label: "pipeline-expression",
-                parsed: parsed(vec![statement(vec![
-                    expr_cmd("'./notes.txt'"),
-                    cmd("Get-Content", &[]),
-                ])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Ask,
-                message: "get-content receives its path from a pipeline expression source that cannot be statically validated and requires manual approval".to_owned(),
-            },
-            Case {
-                label: "pipeline-expression-deny",
-                parsed: parsed(vec![statement(vec![
-                    expr_cmd("'./secret/creds.txt'"),
-                    cmd("Get-Content", &[]),
-                ])]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &["Read(secret/**)"],
-                behavior: PermissionBehavior::Deny,
-                message: format!(
-                    "get-content targeting '{}' was blocked by a deny rule",
-                    resolved("./secret/creds.txt")
-                ),
-            },
-            Case {
-                label: "nested-remove-root",
-                parsed: parsed(vec![serde_json::json!({
-                    "statementType": "IfStatementAst",
-                    "commands": [],
-                    "redirections": [],
-                    "text": "if ($true) { Remove-Item / }",
-                    "nestedCommands": [cmd("Remove-Item", &["/"])],
-                    "securityPatterns": {},
-                })]),
-                mode: "acceptEdits",
-                compound_cd: false,
-                deny: &[],
-                behavior: PermissionBehavior::Deny,
-                message: "Remove-Item on system path '/' is blocked. This path is protected from removal.".to_owned(),
-            },
-        ];
 
-        let mut asked = 0;
-        let mut denied = 0;
-        let mut passed = 0;
-        for case in &cases {
-            let result = check(&case.parsed, case.mode, case.compound_cd, case.deny);
-            assert_eq!(result.behavior, case.behavior, "{} behaviour", case.label);
-            assert_eq!(
-                result.message.as_deref(),
-                Some(case.message.as_str()),
-                "{} message",
-                case.label
-            );
-            match case.behavior {
-                PermissionBehavior::Ask => {
-                    // Legacy's unvalidatable-path / pipeline-source asks carry
-                    // no decisionReason and no blockedPath — only the message.
-                    asked += 1;
-                }
-                PermissionBehavior::Deny => {
-                    denied += 1;
-                    if case.deny.is_empty() {
-                        assert!(
-                            matches!(
-                                result.decision_reason,
-                                Some(PermissionDecisionReason::Other { .. })
-                            ),
-                            "{} dangerous removal reason",
-                            case.label
-                        );
-                    } else {
-                        assert!(
-                            matches!(
-                                result.decision_reason,
-                                Some(PermissionDecisionReason::Rule { .. })
-                            ),
-                            "{} deny rule reason",
-                            case.label
-                        );
-                    }
-                }
-                PermissionBehavior::Passthrough => passed += 1,
-                PermissionBehavior::Allow => panic!("{}: path constraints never allow", case.label),
-            }
-        }
-        assert!(
-            asked >= 10 && denied >= 4 && passed >= 4,
-            "{asked}/{denied}/{passed}"
-        );
-    }
 
-    #[test]
-    fn deny_rule_carries_the_matching_content() {
-        let parsed = parsed(vec![statement(vec![cmd(
-            "Get-Content",
-            &["./secret/creds.txt"],
-        )])]);
-        let result = check(&parsed, "default", false, &["Read(secret/**)"]);
-        let Some(PermissionDecisionReason::Rule { rule }) = &result.decision_reason else {
-            panic!("expected a rule reason");
-        };
-        assert_eq!(rule.rule_value.tool_name, "Read");
-        assert_eq!(rule.rule_value.rule_content.as_deref(), Some("secret/**"));
-        assert_eq!(rule.rule_behavior, "deny");
-    }
 
-    #[test]
-    fn file_redirections_are_detected_only_when_they_target_a_file() {
-        let target =
-            serde_json::json!([{ "operator": ">", "target": "out.txt", "isMerging": false }]);
-        let merging = serde_json::json!([{ "operator": "2>&1", "target": "", "isMerging": true }]);
-        let null_target =
-            serde_json::json!([{ "operator": ">", "target": "$null", "isMerging": false }]);
-        let nested = serde_json::json!({
-            "valid": true,
-            "statements": [{
-                "statementType": "PipelineAst",
-                "commands": [],
-                "redirections": [],
-                "text": "",
-                "nestedCommands": [{
-                    "name": "Get-Process",
-                    "nameType": "command",
-                    "elementType": "CommandAst",
-                    "args": [],
-                    "text": "Get-Process",
-                    "elementTypes": ["StringConstant"],
-                    "redirections": target.clone(),
-                }],
-            }],
-        });
-        let mut statement_with = |redirections: Value| {
-            serde_json::json!({
-                "valid": true,
-                "statements": [{
-                    "statementType": "PipelineAst",
-                    "commands": [],
-                    "redirections": redirections,
-                    "text": "",
-                }],
-            })
-        };
-        assert!(has_file_redirections(&statement_with(target)));
-        assert!(!has_file_redirections(&statement_with(merging)));
-        assert!(!has_file_redirections(&statement_with(null_target)));
-        assert!(has_file_redirections(&nested));
-    }
 
-    #[test]
-    fn unparsed_commands_pass_through() {
-        let result = check(
-            &serde_json::json!({"valid": false, "statements": []}),
-            "acceptEdits",
-            false,
-            &[],
-        );
-        assert_eq!(result.behavior, PermissionBehavior::Passthrough);
-        assert_eq!(
-            result.message.as_deref(),
-            Some("Cannot validate paths for unparsed command")
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

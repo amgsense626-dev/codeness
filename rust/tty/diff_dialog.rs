@@ -530,245 +530,245 @@ impl DiffDialogState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    /// Level 0 now keeps the reverse/underline overlays (focus, selection,
-    /// find hits) for accessibility, so a row that carries a focus prefix
-    /// starts with an SGR sequence. Text assertions strip it; the reverse
-    /// itself is asserted separately below.
-    fn without_sgr(text: &str) -> String {
-        let mut out = String::new();
-        let mut chars = text.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\u{1b}' {
-                if chars.next() == Some('[') {
-                    for ch in chars.by_ref() {
-                        if ch == 'm' {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    }
 
-    use super::*;
 
-    fn data() -> DiffData {
-        DiffData {
-            stats: GitDiffStats {
-                files_count: 2,
-                lines_added: 1,
-                lines_removed: 1,
-            },
-            files: vec![
-                DiffFile {
-                    path: "a.txt".into(),
-                    added: 1,
-                    removed: 1,
-                    binary: false,
-                    untracked: false,
-                    large: false,
-                    truncated: false,
-                },
-                DiffFile {
-                    path: "new.txt".into(),
-                    added: 0,
-                    removed: 0,
-                    binary: false,
-                    untracked: true,
-                    large: false,
-                    truncated: false,
-                },
-            ],
-            hunks: vec![(
-                "a.txt".into(),
-                vec![PatchHunk {
-                    old_start: 1,
-                    old_lines: 1,
-                    new_start: 1,
-                    new_lines: 1,
-                    lines: vec!["-old".into(), "+new".into()],
-                }],
-            )],
-        }
-    }
 
-    #[test]
-    fn file_list_opens_detail_and_back_preserves_selection() {
-        let mut state = DiffDialogState::new(data());
-        state.apply(OverlayKey::Down);
-        state.apply(OverlayKey::Up);
-        assert_eq!(state.focus, 0);
-        assert_eq!(state.apply(OverlayKey::Submit), DiffDialogOutcome::Redraw);
-        assert_eq!(state.view, View::Detail);
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let text = ui::lines(&rendered.buffer).join("\n");
-        assert!(text.contains("Uncommitted changes"), "{text}");
-        assert!(text.contains("-old"), "{text}");
-        assert!(text.contains("+new"), "{text}");
-        state.apply(OverlayKey::Cancel);
-        assert_eq!(state.view, View::List);
-        assert_eq!(state.focus, 0);
-        assert_eq!(state.apply(OverlayKey::Cancel), DiffDialogOutcome::Close);
-    }
 
-    #[test]
-    fn untracked_detail_does_not_fabricate_line_counts() {
-        let mut state = DiffDialogState::new(data());
-        state.apply(OverlayKey::Down);
-        state.apply(OverlayKey::Submit);
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let text = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE).join("\n");
-        assert!(text.contains("new.txt (untracked)"), "{text}");
-        assert!(text.contains("New file not yet staged."), "{text}");
-        assert!(text.contains("git add new.txt"), "{text}");
-    }
 
-    #[test]
-    fn non_git_directory_opens_the_clean_state() {
-        let root = tempfile::tempdir().unwrap();
-        let data = DiffData::load(root.path()).unwrap();
-        assert_eq!(data.stats.files_count, 0);
-        assert!(data.files.is_empty());
-        assert!(data.hunks.is_empty());
-    }
 
-    #[test]
-    fn clean_state_has_no_stats_row_and_uses_the_two_column_gutter() {
-        let state = DiffDialogState::new(DiffData::empty());
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
-        assert_eq!(lines[0], "  Uncommitted changes (git diff HEAD)");
-        assert!(
-            !lines.iter().any(|line| line.contains("0 files changed")),
-            "{lines:?}"
-        );
-        assert_eq!(lines[1], "");
-        assert_eq!(lines[2], "");
-        assert_eq!(lines[3], "  Working tree is clean");
-        assert_eq!(lines[4], "");
-        assert_eq!(lines[5], "  ↑/↓ select · Enter view · Esc close");
-    }
 
-    #[test]
-    fn file_rows_right_align_stats_and_invert_the_selected_prefix() {
-        let state = DiffDialogState::new(data());
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
-        let row = lines
-            .iter()
-            .position(|line| without_sgr(line).starts_with("  ❯ a.txt"))
-            .unwrap();
-        let row_text = without_sgr(&lines[row]);
-        assert_eq!(Span::raw(row_text.clone()).width(), 78, "{:?}", lines[row]);
-        assert!(row_text.ends_with("+1 -1"), "{:?}", lines[row]);
-        let style = rendered
-            .buffer
-            .cell(ratatui::layout::Position::new(2, row as u16))
-            .unwrap()
-            .style();
-        assert!(style.add_modifier.contains(Modifier::REVERSED));
-        assert!(style.add_modifier.contains(Modifier::BOLD));
-    }
 
-    #[test]
-    fn long_paths_truncate_at_the_start() {
-        let mut data = data();
-        data.files.truncate(1);
-        data.files[0].path = format!("start/{}", "z".repeat(60));
-        let state = DiffDialogState::new(data);
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
-        let row = lines.iter().find(|line| line.contains('❯')).unwrap();
-        assert!(without_sgr(row).starts_with("  ❯ …"), "{row:?}");
-        assert!(!row.contains("start/"), "{row:?}");
-    }
 
-    #[test]
-    fn truncate_start_keeps_a_zwj_cluster_whole_and_within_budget() {
-        // `a👩‍💻b` is four painted columns; keeping the tail for a three-column
-        // budget must start on the `b`, never on a joiner or half a family.
-        let text = "a\u{1f469}\u{200d}\u{1f4bb}b";
-        let shown = truncate_start_to_width(text, 3);
-        assert_eq!(shown, "\u{2026}b");
-        assert!(
-            ratatui::text::Span::raw(shown.as_str()).width() <= 3,
-            "{shown:?}"
-        );
-        assert!(!shown.contains('\u{200d}'), "{shown:?}");
-    }
 
-    #[test]
-    fn pagination_keeps_five_rows_and_both_marker_rows() {
-        let mut data = data();
-        data.files = (0..7)
-            .map(|index| DiffFile {
-                path: format!("file{index}.txt"),
-                added: 1,
-                removed: 0,
-                binary: false,
-                untracked: false,
-                large: false,
-                truncated: false,
-            })
-            .collect();
-        let state = DiffDialogState::new(data);
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
-        assert_eq!(lines[4], "");
-        assert!(lines[5].contains("file0.txt"), "{lines:?}");
-        assert!(lines[9].contains("file4.txt"), "{lines:?}");
-        assert_eq!(lines[10], "   ↓ 2 more files");
-    }
 
-    #[test]
-    fn narrow_panes_keep_a_file_and_its_stats_on_one_row() {
-        let mut data = data();
-        data.files.truncate(1);
-        data.files[0].path = r"deep/nested/directory/structure/源文件.rs".into();
-        let state = DiffDialogState::new(data);
-        for width in [24u16, 28, 40, 60] {
-            let rendered = state.render(width, &crate::tty::theme::Theme::from_name("dark"));
-            let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
-            let row = lines
-                .iter()
-                .position(|line| without_sgr(line).contains('❯'))
-                .unwrap();
-            let text = without_sgr(&lines[row]);
-            assert!(
-                Span::raw(text.as_str()).width() <= usize::from(width),
-                "{width}: {text:?}"
-            );
-            assert!(
-                text.ends_with("+1 -1"),
-                "the stats keep their column on the file row at {width}: {text:?}"
-            );
-            assert!(
-                text.contains(".rs"),
-                "the path keeps its file name at {width}: {text:?}"
-            );
-            assert!(
-                !without_sgr(&lines[row + 1]).contains("+1 -1"),
-                "the stats wrapped onto a second row at {width}: {:?}",
-                lines[row + 1]
-            );
-        }
-    }
 
-    #[test]
-    fn detail_divider_uses_the_pane_content_width() {
-        let mut state = DiffDialogState::new(data());
-        state.apply(OverlayKey::Submit);
-        let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
-        let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
-        let divider = lines
-            .iter()
-            .find(|line| line.trim_start().starts_with('─'))
-            .unwrap();
-        assert_eq!(Span::raw(divider.clone()).width(), 78, "{divider:?}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

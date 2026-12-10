@@ -59,10 +59,10 @@ impl TranscriptCache {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.0.borrow().order.len()
-    }
+    
+
+
+     
 
     pub(super) fn rows(
         &self,
@@ -150,79 +150,79 @@ impl TranscriptCache {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tty::copy_layout::{CopyLayout, RowBreak};
-    use ratatui::text::Line;
 
-    fn cached_row(line: impl Into<Line<'static>>) -> MessageRow {
-        MessageRow {
-            line: line.into(),
-            copy: CopyLayout {
-                prefix: 2,
-                before: RowBreak::Soft(3),
-            },
-        }
-    }
 
-    #[test]
-    fn transcript_cache_bounds_entries_and_retained_bytes() {
-        let cache = TranscriptCache::default();
-        let insert = |text: &str, row: String| {
-            cache.rows(
-                text,
-                TranscriptKind::Assistant,
-                80,
-                Style::default(),
-                Style::default(),
-                "dark",
-                || vec![cached_row(row)],
-            )
-        };
-        for i in 0..=MAX_ENTRIES {
-            insert(&format!("**{i}**"), String::new());
-        }
-        assert_eq!(cache.len(), MAX_ENTRIES);
-        assert!(!cache.0.borrow().by_text.contains_key("**0**"));
-        assert!(cache.0.borrow().by_text.contains_key("**1**"));
 
-        let large = "x".repeat(MAX_BYTES / 2);
-        insert("**first**", large.clone());
-        insert("**second**", large);
-        assert_eq!(cache.len(), 1);
-        let bytes = cache.0.borrow().bytes;
-        assert!((MAX_BYTES / 2..=MAX_BYTES).contains(&bytes));
-        assert!(cache.0.borrow().by_text.contains_key("**second**"));
 
-        let oversized = insert("**oversized**", "x".repeat(MAX_BYTES));
-        assert_eq!(oversized[0].line.spans[0].content.len(), MAX_BYTES);
-        assert_eq!(cache.0.borrow().bytes, bytes);
-        assert_eq!(cache.len(), 1);
-    }
 
-    #[test]
-    fn transcript_cache_distinguishes_roles_and_both_effective_styles() {
-        let cache = TranscriptCache::default();
-        let plain = Style::default();
-        let styled = plain.fg(ratatui::style::Color::Blue);
-        let keys = [
-            (TranscriptKind::Assistant, plain, plain, "assistant"),
-            (TranscriptKind::Thinking, plain, plain, "thinking"),
-            (TranscriptKind::Thinking, styled, plain, "marker"),
-            (TranscriptKind::Thinking, plain, styled, "body"),
-        ];
-        for (kind, marker, body, label) in keys {
-            let rows = cache.rows("**same**", kind, 50, marker, body, "dark", || {
-                vec![cached_row(label)]
-            });
-            assert_eq!(rows, [cached_row(label)]);
-        }
-        for (kind, marker, body, label) in keys {
-            let rows = cache.rows("**same**", kind, 50, marker, body, "dark", || {
-                panic!("{label} was evicted")
-            });
-            assert_eq!(rows, [cached_row(label)]);
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

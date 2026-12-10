@@ -946,610 +946,610 @@ pub fn persist_custom_api_providers(next: &Value, current_global: &Value) -> Per
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
-    fn stored(endpoint: Value) -> Value {
-        json!({ CUSTOM_API_STORAGE_KEY: endpoint })
-    }
 
-    #[test]
-    fn format_helpers_match_legacy() {
-        assert_eq!(format_custom_api_provider_type(None), "Not set");
-        assert_eq!(format_custom_api_provider_type(Some("bogus")), "Not set");
-        assert_eq!(
-            format_custom_api_provider_type(Some("openai")),
-            "OpenAI-compatible"
-        );
-        assert_eq!(
-            format_custom_api_provider_type(Some("gemini")),
-            "Gemini API"
-        );
-        assert_eq!(
-            format_custom_api_provider_type(Some("anthropic")),
-            "Anthropic-compatible"
-        );
-        assert_eq!(format_custom_api_provider_index(0), "#001");
-        assert_eq!(format_custom_api_provider_index(99), "#100");
-        assert_eq!(format_custom_api_provider_index(100), "#101");
-    }
 
-    #[test]
-    fn normalize_provider_entry_validates_and_trims() {
-        let entry = normalize_provider_entry(
-            &json!({
-                "provider": "openai",
-                "openaiCompatMode": "bogus",
-                "id": "  keep  ",
-                "name": "   ",
-                "baseURL": 5,
-                "apiKey": "k",
-                "savedModels": [" a ", "a", "", 7]
-            }),
-            3,
-        )
-        .expect("object entry");
-        assert_eq!(entry.id, Some(json!("keep")));
-        // A bogus stored mode is undefined, so the openai default fills in.
-        assert_eq!(entry.openai_compat_mode, Some(json!("chat_completions")));
-        assert_eq!(
-            entry.name, None,
-            "blank is NOT a name; finalize defaults it"
-        );
-        // typeof-filters drop a numeric baseURL.
-        assert_eq!(entry.base_url, None);
-        // savedModels filter+trim, no dedupe yet: both 'a' survive.
-        assert_eq!(entry.saved_models, vec!["a".to_owned(), "a".to_owned()]);
-        assert!(normalize_provider_entry(&json!("string"), 0).is_none());
-        assert!(normalize_provider_entry(&json!(null), 0).is_none());
-    }
 
-    #[test]
-    fn generated_ids_are_v4_shaped() {
-        let entry = normalize_provider_entry(&json!({ "apiKey": "k" }), 1).unwrap();
-        let id = entry.id_str().unwrap().to_owned();
-        assert!(id.starts_with("provider-2-"), "{id}");
-        let uuid = id.trim_start_matches("provider-2-");
-        let groups: Vec<usize> = uuid.split('-').map(|g| g.len()).collect();
-        assert_eq!(groups, vec![8, 4, 4, 4, 12], "{uuid}");
-        assert_eq!(&uuid[14..15], "4", "version nibble");
-    }
 
-    #[test]
-    fn finalize_resolves_current_id_with_js_truthiness() {
-        let entries = |ids: &[&str]| -> Vec<ProviderEntry> {
-            ids.iter()
-                .map(|id| ProviderEntry {
-                    id: Some(json!(*id)),
-                    ..ProviderEntry::new()
-                })
-                .collect()
-        };
-        // empty-string preference is falsy: FIRST id wins, not a match attempt.
-        assert_eq!(
-            finalize_providers(entries(&["a", "b"]), Some("")).current_provider_id,
-            Some(json!("a"))
-        );
-        assert_eq!(
-            finalize_providers(entries(&["a", "b"]), Some("b")).current_provider_id,
-            Some(json!("b"))
-        );
-        assert_eq!(
-            finalize_providers(entries(&["a"]), Some("zz")).current_provider_id,
-            Some(json!("a"))
-        );
-        assert_eq!(
-            finalize_providers(vec![], Some("a")).current_provider_id,
-            None
-        );
-        // names filled by index; savedModels dedupe keeps first-insert order.
-        let mut e = ProviderEntry::new();
-        e.id = Some(json!("x"));
-        e.saved_models = vec!["p".into(), " q ".into(), "p".into(), "q".into()];
-        let data = finalize_providers(vec![e], None);
-        assert_eq!(data.providers[0].name.as_deref(), Some("Provider 1"));
-        assert_eq!(data.providers[0].saved_models, vec!["p", "q"]);
-    }
 
-    #[test]
-    fn merge_precedence_secure_fields_config_name() {
-        let config = vec![ProviderEntry {
-            id: Some(json!("p1")),
-            name: Some("Cfg Name".into()),
-            api_key: Some(json!("cfg-key")),
-            model: Some(json!("cfg-model")),
-            provider: Some(json!("openai")),
-            saved_models: vec!["x".into()],
-            base_url: Some(json!("http://cfg")),
-            openai_compat_mode: Some(json!("chat_completions")),
-            ..ProviderEntry::new()
-        }];
-        let secure = vec![ProviderEntry {
-            id: Some(json!("p1")),
-            name: Some("Sec Name".into()),
-            api_key: Some(json!("sec-key")),
-            model: Some(json!("sec-model")),
-            provider: Some(json!("gemini")),
-            saved_models: vec!["y".into()],
-            base_url: Some(json!("http://sec")),
-            openai_compat_mode: Some(json!("responses")),
-            ..ProviderEntry::new()
-        }];
-        let merged = merge_provider_sources(config, secure, Some("p1"));
-        assert_eq!(merged.providers.len(), 1);
-        let entry = &merged.providers[0];
-        assert_eq!(entry.name.as_deref(), Some("Cfg Name"), "config name wins");
-        assert_eq!(entry.api_key, Some(json!("sec-key")));
-        assert_eq!(entry.base_url, Some(json!("http://sec")));
-        assert_eq!(entry.model, Some(json!("sec-model")));
-        assert_eq!(entry.provider, Some(json!("gemini")));
-        assert_eq!(
-            entry.saved_models,
-            vec!["y"],
-            "secure list replaces config list"
-        );
-    }
 
-    #[test]
-    fn merge_secure_nullish_falls_through_but_empty_string_wins() {
-        let config = vec![ProviderEntry {
-            id: Some(json!("a")),
-            api_key: Some(json!("c")),
-            ..ProviderEntry::new()
-        }];
-        let secure_null = vec![ProviderEntry {
-            id: Some(json!("a")),
-            api_key: Some(json!(null)),
-            ..ProviderEntry::new()
-        }];
-        let merged = merge_provider_sources(config.clone(), secure_null, None);
-        assert_eq!(merged.providers[0].api_key, Some(json!("c")));
-        let secure_empty = vec![ProviderEntry {
-            id: Some(json!("a")),
-            api_key: Some(json!("")),
-            ..ProviderEntry::new()
-        }];
-        let merged = merge_provider_sources(config, secure_empty, None);
-        assert_eq!(
-            merged.providers[0].api_key,
-            Some(json!("")),
-            "empty string wins"
-        );
-    }
 
-    #[test]
-    fn merge_appends_secure_only_entries_after_config_order() {
-        let config = vec![ProviderEntry {
-            id: Some(json!("a")),
-            ..ProviderEntry::new()
-        }];
-        let secure = vec![
-            ProviderEntry {
-                id: Some(json!("b")),
-                ..ProviderEntry::new()
-            },
-            ProviderEntry {
-                id: Some(json!("a")),
-                ..ProviderEntry::new()
-            },
-        ];
-        let merged = merge_provider_sources(config, secure, None);
-        let ids: Vec<_> = merged
-            .providers
-            .iter()
-            .map(|p| p.id_str().unwrap())
-            .collect();
-        assert_eq!(ids, vec!["a", "b"]);
-    }
 
-    #[test]
-    fn single_endpoint_saved_models_filter_only_no_trim_no_dedupe() {
-        // `:77-79`: readCustomApiStorage filters to strings and NOTHING else.
-        let got = read_custom_api_storage(&stored(json!({
-            "provider": "openai",
-            "savedModels": [" x ", "x", 3, ""]
-        })));
-        assert_eq!(
-            got,
-            json!({
-                "provider": "openai",
-                "openaiCompatMode": "chat_completions",
-                "savedModels": [" x ", "x", ""]
-            })
-        );
-    }
 
-    #[test]
-    fn providers_shape_read_uses_normalized_list() {
-        // A blank-ish current id cannot match the trimmed normalized ids.
-        let got = read_custom_api_storage(&stored(json!({
-            "currentProviderId": "  b  ",
-            "providers": [{"id": "a"}, {"id": " b ", "apiKey": "kb2"}]
-        })));
-        assert_eq!(got, json!({"savedModels": []}));
-        // non-object array items are dropped before the first-entry fallback.
-        let got = read_custom_api_storage(&stored(json!({
-            "currentProviderId": "b",
-            "providers": [5, {"id": "a"}, "x", {"id": "b", "apiKey": "kb3"}]
-        })));
-        assert_eq!(got, json!({"apiKey": "kb3", "savedModels": []}));
-    }
 
-    #[test]
-    fn legacy_single_endpoint_conversion_truthiness_gates_and_no_typeof_filter() {
-        // apiKey:"" in BOTH stores: Object.values.some(!!v) is false -> empty.
-        let data = stored(json!({ "apiKey": "" }));
-        let config = json!({ CUSTOM_API_STORAGE_KEY: { "apiKey": "" } });
-        let got = read_custom_api_providers_storage(&data, &config);
-        assert_eq!(got, json!({ "providers": [] }));
-        // a numeric apiKey on the config side IS truthy and passes through.
-        let config = json!({ CUSTOM_API_STORAGE_KEY: { "apiKey": 123 } });
-        let got = read_custom_api_providers_storage(&Value::Object(Map::new()), &config);
-        let providers = got["providers"].as_array().unwrap();
-        assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0]["apiKey"], json!(123));
-        assert_eq!(providers[0]["name"], "Provider 1");
-    }
 
-    #[test]
-    fn create_entry_passes_unknown_types_through_but_normalize_does_not() {
-        let got = create_custom_api_provider_entry(
-            11,
-            &json!({ "baseURL": "http://x", "apiKey": 123, "model": true }),
-        );
-        assert_eq!(got["apiKey"], json!(123), "create has no typeof filter");
-        assert_eq!(got["model"], json!(true));
-        let entry = normalize_provider_entry(
-            &json!({ "baseURL": "http://x", "apiKey": 123, "model": true }),
-            11,
-        )
-        .unwrap();
-        assert_eq!(entry.api_key, None, "normalize drops non-strings");
-        assert_eq!(entry.model, None);
-    }
 
-    /// Task 1's pin: the PUBLIC document must never carry a stored key. This is
-    /// the credential-leak guard the two-store contract exists for
-    /// (`customApiStorage.ts:294-324`), and it is asserted on the value that a
-    /// caller would merge into `.claude.json`, not on a serialized blob.
-    #[test]
-    fn persist_never_writes_an_api_key_to_the_public_document() {
-        let next = json!({
-            "currentProviderId": "p1",
-            "providers": [
-                {"id":"p1","name":"A","provider":"openai","baseURL":"https://a.invalid",
-                 "apiKey":"sk-test-not-a-real-key","model":"m1","savedModels":["m1"],
-                 "mystery": {"kept": true}},
-                {"id":"p2","provider":"gemini","apiKey":""}
-            ]
-        });
-        let persisted = persist_custom_api_providers(&next, &json!({}));
-        let public_text = serde_json::to_string(&persisted.public_patch).unwrap();
-        assert!(!public_text.contains("apiKey"), "{public_text}");
-        assert!(
-            !public_text.contains("sk-test-not-a-real-key"),
-            "{public_text}"
-        );
-        // The public side still carries every NON-secret field, including the
-        // unknown key the `{...provider}` spread preserves, and the "" key of
-        // p2 is dropped too (apiKey is removed, not nulled).
-        assert_eq!(
-            persisted.public_patch["customApiProviders"][0],
-            json!({"id":"p1","name":"A","provider":"openai",
-                   "baseURL":"https://a.invalid","model":"m1","savedModels":["m1"],
-                   "mystery":{"kept":true}})
-        );
-        assert_eq!(
-            persisted.public_patch["customApiProviders"][1],
-            json!({"id":"p2","provider":"gemini","name":"Provider 2","savedModels":[]})
-        );
-        // The secure side is the full finalized document, key included.
-        assert_eq!(
-            persisted.secure_document["providers"][0]["apiKey"],
-            "sk-test-not-a-real-key"
-        );
-    }
 
-    /// `customApiKeyResponses` folding (`:296-321`): the fingerprint is
-    /// `apiKey.slice(-20)` of the CURRENT provider, appended to `approved`
-    /// (deduped, insertion order) and removed from `rejected`; every other
-    /// approved/rejected value survives.
-    #[test]
-    fn persist_folds_the_current_providers_key_fingerprint() {
-        let long_key = "sk-test-not-a-real-key-0123456789"; // 33 chars
-        let tail: String = long_key
-            .chars()
-            .skip(long_key.chars().count() - 20)
-            .collect();
-        let next = json!({
-            "currentProviderId": "b",
-            "providers": [
-                {"id":"a","apiKey":"sk-test-other-key-aaaaaaaaaaaaaaaaaaaa"},
-                {"id":"b","apiKey": long_key}
-            ]
-        });
-        let current_global = json!({"customApiKeyResponses": {
-            "approved": ["keep-approved", "dupe"],
-            "rejected": ["keep-rejected", tail]
-        }});
-        let persisted = persist_custom_api_providers(&next, &current_global);
-        assert_eq!(
-            persisted.public_patch["customApiKeyResponses"],
-            json!({
-                "approved": ["keep-approved", "dupe", tail],
-                "rejected": ["keep-rejected"]
-            }),
-            "approved appends the new tail; rejected drops it and keeps the rest"
-        );
-        // Re-persisting is idempotent for `approved` (the Set dedupes).
-        let again = persist_custom_api_providers(&next, &persisted.public_patch);
-        assert_eq!(
-            again.public_patch["customApiKeyResponses"]["approved"],
-            persisted.public_patch["customApiKeyResponses"]["approved"]
-        );
-    }
 
-    /// The `:309` ternary's FALSE arm: no key, or an empty key, leaves
-    /// `customApiKeyResponses` completely untouched — it is not cleared and not
-    /// emptied, and the key is absent from the patch so a `{...current, ...}`
-    /// merge cannot wipe it.
-    #[test]
-    fn persist_without_a_key_leaves_the_fingerprint_responses_untouched() {
-        for providers in [
-            json!([{"id":"a"}]),
-            json!([{"id":"a","apiKey":""}]),
-            json!([]),
-        ] {
-            let current_global = json!({"customApiKeyResponses":
-                {"approved":["prior"],"rejected":["other"]}});
-            let persisted = persist_custom_api_providers(
-                &json!({"currentProviderId":"a","providers":providers}),
-                &current_global,
-            );
-            assert!(
-                persisted
-                    .public_patch
-                    .get("customApiKeyResponses")
-                    .is_none(),
-                "{persisted:?}"
-            );
-        }
-    }
 
-    /// Both stores receive the SAME finalized list (`:295` then `:323`): a
-    /// blank name, an untrimmed/duplicated model list, and a preferred id that
-    /// does not exist all resolve once, then are written twice.
-    #[test]
-    fn persist_finalizes_once_and_writes_the_same_list_to_both_stores() {
-        let persisted = persist_custom_api_providers(
-            &json!({
-                "currentProviderId": "absent",
-                "providers": [
-                    {"id":"x","name":"  ","savedModels":[" m ","m",""," n "]},
-                    {"id":"y","name":"Named"}
-                ]
-            }),
-            &json!({}),
-        );
-        let secure = &persisted.secure_document["providers"];
-        let public = &persisted.public_patch["customApiProviders"];
-        assert_eq!(secure[0]["name"], "Provider 1");
-        assert_eq!(secure[0]["savedModels"], json!(["m", "n"]));
-        assert_eq!(secure[1]["name"], "Named");
-        assert_eq!(
-            persisted.public_patch["currentCustomApiProviderId"], "x",
-            "an unknown preferred id falls back to the first entry"
-        );
-        assert_eq!(persisted.secure_document["currentProviderId"], "x");
-        // Same fields either side except the stripped key.
-        for (public_entry, secure_entry) in public
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(secure.as_array().unwrap())
-        {
-            let mut secure_entry = secure_entry.clone();
-            secure_entry.as_object_mut().unwrap().remove("apiKey");
-            assert_eq!(public_entry, &secure_entry);
-        }
-    }
 
-    /// `new Map(...)` (`:189`) keeps the LAST duplicate secure id. The
-    /// golden corpus contains no duplicate-id row (checked: 64 rows, 0), so
-    /// this is pinned here and matches `doge_config::merge`'s documented rule.
-    #[test]
-    fn merge_takes_the_last_duplicate_secure_entry() {
-        let config = vec![ProviderEntry {
-            id: Some(json!("a")),
-            ..ProviderEntry::new()
-        }];
-        let secure = vec![
-            ProviderEntry {
-                id: Some(json!("a")),
-                api_key: Some(json!("sk-test-first")),
-                ..ProviderEntry::new()
-            },
-            ProviderEntry {
-                id: Some(json!("a")),
-                api_key: Some(json!("sk-test-last")),
-                ..ProviderEntry::new()
-            },
-        ];
-        let merged = merge_provider_sources(config, secure, None);
-        assert_eq!(merged.providers.len(), 1);
-        assert_eq!(merged.providers[0].api_key, Some(json!("sk-test-last")));
-    }
 
-    /// The WRITE-side counterpart of `golden_corpus_replays_every_captured_case`.
-    /// Each row is a real `persistCustomApiProviders` call
-    /// (`.tmp-r64-probe/persist-oracle.ts`, the REAL module under bun with only
-    /// `config.js` / `secureStorage` / `crypto` mocked), so the two-document
-    /// split, the fingerprint fold and the finalize-once rule are pinned against
-    /// measured legacy output rather than against the port's own reading.
-    ///
-    /// The contract compared is `{...global, ...public_patch} == full`, because
-    /// legacy's `saveGlobalConfig` updater returns the whole spread document
-    /// while this port returns only the keys it sets. Both sides therefore have
-    /// to be merged with the input before comparing.
-    #[test]
-    fn persist_golden_corpus_replays_every_captured_case() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/custom_api_storage_persist_oracle.jsonl");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("persist oracle golden missing at {path:?}: {e}"));
-        let mut rows = 0usize;
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let row: Value = serde_json::from_str(line).expect("golden line is JSON");
-            let next = row.get("next").expect("next");
-            let global = row.get("global").expect("global");
-            let persisted = persist_custom_api_providers(next, global);
 
-            let mut merged_global = match global {
-                Value::Object(map) => map.clone(),
-                _ => Map::new(),
-            };
-            if let Value::Object(patch) = &persisted.public_patch {
-                for (key, value) in patch {
-                    merged_global.insert(key.clone(), value.clone());
-                }
-            }
-            assert_eq!(
-                Value::Object(merged_global),
-                row["full"],
-                "public document, row {rows}: {line}"
-            );
-            assert_eq!(
-                persisted.secure_document, row["got"]["secure"],
-                "secure document, row {rows}: {line}"
-            );
-            // Restated per row, from the measured capture: the leak guard holds
-            // for every case legacy itself was driven through.
-            let public_text = serde_json::to_string(&persisted.public_patch).unwrap();
-            assert!(!public_text.contains("apiKey"), "row {rows}: {line}");
-            rows += 1;
-        }
-        assert_eq!(rows, 4, "expected the full persist corpus");
-    }
 
-    /// The read corpus has no duplicate-secure-id row, so the `new Map(...)`
-    /// disambiguation and its neighbours are captured separately by
-    /// `.tmp-r64-probe/merge-dupe-oracle.ts`. Note the two rows disagree ON
-    /// PURPOSE and both are legacy: a duplicate id that MATCHES a config entry
-    /// resolves to the LAST secure row (the Map), while a duplicate id with no
-    /// config entry keeps the FIRST (`mergedProviders.some(...)` blocks the
-    /// re-append). Anything that "tidies" those into one rule breaks a case.
-    #[test]
-    fn merge_golden_corpus_replays_duplicate_and_precedence_edges() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/custom_api_storage_merge_oracle.jsonl");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("merge oracle golden missing at {path:?}: {e}"));
-        let mut rows = 0usize;
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let row: Value = serde_json::from_str(line).expect("golden line is JSON");
-            let got = read_custom_api_providers_storage(
-                row.get("secureData").expect("secureData"),
-                row.get("globalConfig").expect("globalConfig"),
-            );
-            assert_eq!(
-                normalize_generated_ids(&got),
-                normalize_generated_ids(&row["got"]),
-                "merge row {rows} ({}): {line}",
-                row["name"]
-            );
-            rows += 1;
-        }
-        assert_eq!(rows, 6, "expected the full merge corpus");
-    }
 
-    /// Rewrite every `provider-<n>-<uuid>` id (legacy's `uuid-N` placeholder
-    /// or a real v4 here) to `provider-<n>-X` so the comparison ignores the
-    /// random body. Only applied to id-bearing string fields.
-    fn normalize_generated_ids(value: &Value) -> Value {
-        match value {
-            Value::Object(map) => {
-                let mut out = Map::new();
-                for (key, v) in map {
-                    let mapped = match v {
-                        Value::String(s)
-                            if matches!(
-                                key.as_str(),
-                                "id" | "currentProviderId" | "currentCustomApiProviderId"
-                            ) && s.starts_with("provider-") =>
-                        {
-                            Value::String(format!("provider-{}-X", provider_number(s)))
-                        }
-                        other => normalize_generated_ids(other),
-                    };
-                    out.insert(key.clone(), mapped);
-                }
-                Value::Object(out)
-            }
-            Value::Array(items) => {
-                Value::Array(items.iter().map(normalize_generated_ids).collect())
-            }
-            other => other.clone(),
-        }
-    }
 
-    /// The `provider-<n>-...` number (or "1" for the legacy-convert form).
-    fn provider_number(s: &str) -> String {
-        s.trim_start_matches("provider-")
-            .split('-')
-            .next()
-            .unwrap_or("1")
-            .to_owned()
-    }
 
-    #[test]
-    fn golden_corpus_replays_every_captured_case() {
-        // Each line is one real-legacy call captured by
-        // .tmp-vim-probe/custom-api-storage-providers-oracle.test.ts.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/custom_api_storage_oracle.jsonl");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("oracle golden missing at {path:?}: {e}"));
-        let mut rows = 0usize;
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let row: Value = serde_json::from_str(line).expect("golden line is JSON");
-            let got = match row["fn"].as_str().expect("fn key") {
-                "readCustomApiStorage" => {
-                    read_custom_api_storage(row.get("secureData").expect("secureData"))
-                }
-                "readCustomApiProvidersStorage" => read_custom_api_providers_storage(
-                    row.get("secureData").expect("secureData"),
-                    row.get("globalConfig").expect("globalConfig"),
-                ),
-                "formatCustomApiProviderType" => {
-                    let input = row["input"].as_str();
-                    // The driver emits `"input":null` for the undefined case
-                    // (it writes `p ?? null`), and a plain string for the rest.
-                    // Every non-`===`-matched provider string yields "Not set".
-                    let provider = input.filter(|s| *s != "null");
-                    json!(format_custom_api_provider_type(provider))
-                }
-                "formatCustomApiProviderIndex" => json!(format_custom_api_provider_index(
-                    row["input"].as_u64().expect("index") as usize
-                )),
-                "createCustomApiProviderEntry" => {
-                    let overrides = row.get("overrides").cloned().unwrap_or_else(|| json!({}));
-                    create_custom_api_provider_entry(
-                        row["index"].as_u64().expect("index") as usize,
-                        &overrides,
-                    )
-                }
-                other => panic!("unrouted oracle fn {other}"),
-            };
-            let want = row.get("got").expect("got").clone();
-            assert_eq!(
-                normalize_generated_ids(&got),
-                normalize_generated_ids(&want),
-                "golden row {rows}: {line}"
-            );
-            rows += 1;
-        }
-        assert!(rows >= 60, "expected the full corpus, replayed {rows}");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

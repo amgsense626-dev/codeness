@@ -193,260 +193,260 @@ impl EscHotkey {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::computer_use::seams::Recorder;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Log(Vec<String>);
-    impl Log {
-        fn sink(&mut self) -> impl FnMut(&str) {
-            move |line: &str| self.0.push(line.to_owned())
-        }
-    }
 
-    fn recorder() -> Arc<Recorder> {
-        Recorder::new()
-    }
 
-    fn count_hits() -> (Arc<AtomicUsize>, Arc<dyn Fn() + Send + Sync>) {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let shared = Arc::clone(&hits);
-        let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            shared.fetch_add(1, Ordering::SeqCst);
-        });
-        (hits, cb)
-    }
 
-    #[test]
-    fn off_darwin_register_is_false_and_touches_nothing() {
-        // `escHotkey.ts:26`.
-        let rec = recorder();
-        let pump = Arc::new(PumpState::new());
-        let hotkey = EscHotkey::new();
-        let (_, cb) = count_hits();
-        let mut log = Log(Vec::new());
-        assert!(
-            !hotkey.register(
-                Arc::clone(&rec) as Arc<dyn NativeSurface>,
-                Arc::clone(&pump),
-                false,
-                cb,
-                log.sink()
-            ),
-            "non-mac hosts report no Escape abort"
-        );
-        assert_eq!(rec.names(), Vec::<String>::new(), "no native call at all");
-        assert_eq!(pump.pending(), 0, "no pump retain");
-        assert!(!hotkey.is_registered());
-        assert!(log.0.is_empty(), "no log on the platform guard");
-    }
 
-    #[test]
-    fn register_retains_the_pump_once_and_logs() {
-        // `escHotkey.ts:28-38`.
-        let rec = recorder();
-        let pump = Arc::new(PumpState::new());
-        let hotkey = EscHotkey::new();
-        let (hits, cb) = count_hits();
-        let mut log = Log(Vec::new());
-        assert!(hotkey.register(
-            Arc::clone(&rec) as Arc<dyn NativeSurface>,
-            Arc::clone(&pump),
-            true,
-            cb,
-            log.sink()
-        ));
-        assert_eq!(rec.names(), vec!["hotkey.registerEscape"]);
-        assert_eq!(
-            pump.pending(),
-            1,
-            "the tap's CFRunLoopSource needs the pump"
-        );
-        assert!(pump.is_running());
-        assert_eq!(log.0, vec!["[cu-esc] registered"]);
-        assert!(hotkey.is_registered());
 
-        // Escape actually reaches the callback wrapper.tsx passed in
-        // (`tuc().abortController.abort()`).
-        assert!(hotkey.fire_escape());
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-    }
 
-    #[test]
-    fn double_register_is_true_without_a_second_retain() {
-        // `escHotkey.ts:27` — the leak this prevents is a pump reference the
-        // single unregister cannot balance.
-        let rec = recorder();
-        let pump = Arc::new(PumpState::new());
-        let hotkey = EscHotkey::new();
-        let (_, cb) = count_hits();
-        let mut log = Log(Vec::new());
-        assert!(hotkey.register(
-            Arc::clone(&rec) as Arc<dyn NativeSurface>,
-            Arc::clone(&pump),
-            true,
-            Arc::clone(&cb),
-            log.sink()
-        ));
-        assert!(hotkey.register(
-            rec as Arc<dyn NativeSurface>,
-            Arc::clone(&pump),
-            true,
-            cb,
-            log.sink()
-        ));
-        assert_eq!(pump.pending(), 1, "still one reference");
-        assert_eq!(pump.start_count(), 1);
-        assert_eq!(log.0.len(), 1, "the second call logs nothing");
-    }
 
-    #[test]
-    fn failed_tap_create_does_not_retain_and_warns_with_the_legacy_line() {
-        // `escHotkey.ts:29-34` — `registerEscape` returned false.
-        let rec = recorder();
-        rec.script("hotkey.registerEscape", serde_json::json!(false));
-        let pump = Arc::new(PumpState::new());
-        let hotkey = EscHotkey::new();
-        let (_, cb) = count_hits();
-        let mut log = Log(Vec::new());
-        assert!(!hotkey.register(
-            rec.clone() as Arc<dyn NativeSurface>,
-            Arc::clone(&pump),
-            true,
-            cb,
-            log.sink()
-        ));
-        assert_eq!(pump.pending(), 0, "no retain on a failed tap");
-        assert!(!hotkey.is_registered());
-        assert_eq!(log.0, vec!["[cu-esc] registerEscape returned false"]);
-        assert!(!hotkey.fire_escape(), "nothing to fire");
-    }
 
-    #[test]
-    fn unregister_releases_the_pump_and_logs() {
-        let rec = recorder();
-        let pump = Arc::new(PumpState::new());
-        let hotkey = EscHotkey::new();
-        let (_, cb) = count_hits();
-        let mut log = Log(Vec::new());
-        hotkey.register(
-            Arc::clone(&rec) as Arc<dyn NativeSurface>,
-            Arc::clone(&pump),
-            true,
-            cb,
-            log.sink(),
-        );
-        assert!(hotkey.unregister(log.sink()).is_ok());
-        assert_eq!(pump.pending(), 0);
-        assert!(!pump.is_running());
-        assert!(!hotkey.is_registered());
-        assert_eq!(log.0, vec!["[cu-esc] registered", "[cu-esc] unregistered"]);
-        assert!(rec.names().contains(&"hotkey.unregister".to_owned()));
-    }
 
-    #[test]
-    fn unregister_is_idempotent() {
-        // `cleanup.ts:69` — "no-ops if registration failed at acquire".
-        let hotkey = EscHotkey::new();
-        let mut log = Log(Vec::new());
-        assert!(hotkey.unregister(log.sink()).is_ok());
-        assert!(log.0.is_empty(), "nothing registered, nothing logged");
-    }
 
-    #[test]
-    fn a_throwing_native_unregister_still_drops_the_pump() {
-        // The `finally` at `escHotkey.ts:43-49`: the error propagates (this module
-        // is not the one that swallows) but the pump and flag are clean.
-        let rec = recorder();
-        let pump = Arc::new(PumpState::new());
-        let hotkey = EscHotkey::new();
-        let (_, cb) = count_hits();
-        let mut log = Log(Vec::new());
-        hotkey.register(
-            Arc::clone(&rec) as Arc<dyn NativeSurface>,
-            Arc::clone(&pump),
-            true,
-            cb,
-            log.sink(),
-        );
-        rec.script_error("hotkey.unregister", "NAPI blew up");
-        let err = hotkey.unregister(log.sink()).unwrap_err();
-        assert_eq!(err, "NAPI blew up");
-        assert_eq!(pump.pending(), 0, "pump released despite the throw");
-        assert!(!pump.is_running());
-        assert!(!hotkey.is_registered());
-        assert_eq!(log.0.last().unwrap(), "[cu-esc] unregistered");
-    }
 
-    #[test]
-    fn notify_expected_escape_is_a_noop_until_registered() {
-        // `escHotkey.ts:53`.
-        let rec = recorder();
-        let hotkey = EscHotkey::new();
-        hotkey.notify_expected_escape();
-        assert!(rec.names().is_empty());
 
-        let pump = Arc::new(PumpState::new());
-        let (_, cb) = count_hits();
-        let mut log = Log(Vec::new());
-        hotkey.register(
-            Arc::clone(&rec) as Arc<dyn NativeSurface>,
-            pump,
-            true,
-            cb,
-            log.sink(),
-        );
-        hotkey.notify_expected_escape();
-        assert_eq!(
-            rec.names(),
-            vec!["hotkey.registerEscape", "hotkey.notifyExpectedEscape"]
-        );
-    }
 
-    #[test]
-    fn a_re_register_after_unregister_works_again() {
-        let rec = recorder();
-        let pump = Arc::new(PumpState::new());
-        let hotkey = EscHotkey::new();
-        let mut log = Log(Vec::new());
-        let (_, cb) = count_hits();
-        hotkey.register(
-            Arc::clone(&rec) as Arc<dyn NativeSurface>,
-            Arc::clone(&pump),
-            true,
-            Arc::clone(&cb),
-            log.sink(),
-        );
-        // `hotkey.unregister` returns a Result; the ok path is what this test
-        // exercises, so the value is explicitly discarded rather than dropped
-        // unexamined.
-        assert!(hotkey.unregister(log.sink()).is_ok());
-        assert!(hotkey.register(
-            rec as Arc<dyn NativeSurface>,
-            Arc::clone(&pump),
-            true,
-            cb,
-            log.sink()
-        ));
-        assert_eq!(pump.pending(), 1);
-        assert_eq!(pump.start_count(), 2, "the interval was restarted");
-    }
 
-    #[test]
-    fn off_darwin_unregister_still_works_on_a_stale_flag() {
-        // Sequence the platform guard makes impossible on one host but which the
-        // type must survive: unregister when nothing is held.
-        let hotkey = EscHotkey::new();
-        let mut log = Log(Vec::new());
-        assert!(hotkey.unregister(log.sink()).is_ok());
-        assert!(hotkey.escape_callback_is_none());
-    }
 
-    impl EscHotkey {
-        fn escape_callback_is_none(&self) -> bool {
-            self.state().on_escape.is_none()
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

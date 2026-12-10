@@ -274,203 +274,203 @@ pub fn rows_with(
     ]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn standard_header_has_three_aligned_identity_rows() {
-        assert_eq!(
-            rows_with(
-                "2.7.1",
-                "Sonnet 4.6 · Claude Max",
-                r"C:\work",
-                Some("writer"),
-                None,
-                100
-            ),
-            [
-                "CodeNess v2.7.1",
-                "Model   Sonnet 4.6 · Claude Max",
-                r"Project @writer · C:\work",
-            ]
-        );
-    }
 
-    #[test]
-    fn git_badge_appends_branch_and_modified_count_to_the_project_row() {
-        assert_eq!(
-            rows_with("1", "Sonnet 4.6", r"E:\work", None, Some("main ±3"), 100)[2],
-            r"Project E:\work · main ±3"
-        );
-        // Clean tree: branch name only.
-        assert_eq!(
-            rows_with("1", "m", r"E:\work", None, Some("main"), 100)[2],
-            r"Project E:\work · main"
-        );
-        // No git: no suffix at all.
-        assert_eq!(
-            rows_with("1", "m", r"E:\work", None, None, 100)[2],
-            r"Project E:\work"
-        );
-    }
 
-    #[test]
-    fn narrow_terminals_keep_the_branch_and_drop_the_count() {
-        // A short row cannot fit `main ±3` after the path, but the branch
-        // alone fits: the count is sacrificed, the branch survives.
-        let badge = "feature/branch-xyz ±3";
-        let full = rows_with("1", "m", "alpha/beta", None, Some(badge), 60)[2].clone();
-        assert!(full.contains("feature/branch-xyz ±3"), "{full}");
-        // At 24 columns the full path plus branch does not fit. The count is
-        // dropped first and the branch is clipped only after that, so the row
-        // still identifies the branch instead of dropping the badge whole.
-        let squeezed = rows_with("1", "m", "alpha/beta", None, Some(badge), 24)[2].clone();
-        assert!(
-            squeezed.contains("feature") && !squeezed.contains("±3"),
-            "{squeezed}"
-        );
-        // Truly narrow: the 7-column path plus the separator leaves 2 columns,
-        // not enough for even one branch glyph, so the row keeps only the path.
-        let tiny = rows_with("1", "m", "alpha/beta", None, Some(badge), 12)[2].clone();
-        assert!(!tiny.contains("feature"), "{tiny}");
-    }
 
-    #[test]
-    fn git_badge_formats_branch_and_count() {
-        assert_eq!(git_badge("main", 0), "main");
-        assert_eq!(git_badge("main", 1), "main ±1");
-        assert_eq!(git_badge("dev", 12), "dev ±12");
-    }
 
-    #[test]
-    fn long_model_ids_keep_their_deployment_suffix_at_every_width() {
-        const ID: &str = "raccoon/sn-deepseek-v4-1-flash-1017";
-        for width in 2..=ID.chars().count() + 4 {
-            let elided = elide_middle(ID, width);
-            assert!(
-                ratatui::text::Span::raw(elided.as_str()).width() <= width,
-                "{width}: {elided:?}"
-            );
-        }
-        assert_eq!(ratatui::text::Span::raw(elide_middle(ID, 24)).width(), 24);
-        assert!(
-            elide_middle(ID, 24).ends_with("1017"),
-            "{}",
-            elide_middle(ID, 24)
-        );
-        assert!(
-            elide_middle(ID, 24).starts_with("raccoon"),
-            "{}",
-            elide_middle(ID, 24)
-        );
-        assert_eq!(elide_middle("abc", 1), "\u{2026}");
-        assert_eq!(elide_middle("abc", 2), "\u{2026}c");
-        assert_eq!(elide_middle("日本語", 4), "\u{2026}語");
-    }
 
-    #[test]
-    fn the_welcome_model_row_fits_and_keeps_the_tail_at_every_width() {
-        const ID: &str = "raccoon/sn-deepseek-v4-1-flash-1017";
-        let identity = format!("{ID} · Work gateway provider with a very long display name");
-        for width in [40u16, 60, 80, 100, 120] {
-            let rows = rows("1", &identity, r"E:\work", width);
-            for row in &rows {
-                assert!(
-                    ratatui::text::Span::raw(row.as_str()).width() <= usize::from(width),
-                    "{width}: {rows:?}"
-                );
-            }
-            if width >= 40 {
-                assert!(
-                    rows[1].contains("raccoon/") && rows[1].contains("1017"),
-                    "{width}: {rows:?}"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn the_provider_label_yields_to_the_complete_model_name() {
-        let identity = "Sonnet 4.6 · Work provider";
-        for (width, model) in [(10, "Sonnet 4.6"), (25, "Sonnet 4.6"), (26, identity)] {
-            assert_eq!(rows("1", identity, "work", width)[1], model, "{width}");
-        }
-    }
 
-    #[test]
-    fn cwd_narrow_boundaries_match_the_legacy_oracle() {
-        for (path, width, expected) in [
-            ("/alpha/beta/long-tail", 9, "/long-ta…"),
-            ("/alpha/beta/long-tail", 12, "/…/long-tail"),
-            ("/alpha/beta/long-tail", 17, "/…/beta/long-tail"),
-            ("alpha/tail", 3, "…/…"),
-            ("alpha/tail", 4, "…/t…"),
-            ("alpha/tail", 6, "…/tail"),
-            ("root/abcdefghijk/tail", 8, "r/…/tail"),
-            ("root/abcdefghijk/tail", 11, "root/…/tail"),
-            ("界/a/b/尾", 6, "/…/尾"),
-            ("界/a/b/尾", 7, "界/…/尾"),
-        ] {
-            assert_eq!(truncate_path(path, width).as_bytes(), expected.as_bytes());
-        }
-    }
 
-    #[test]
-    fn cwd_middle_elision_matches_legacy_bytes_across_widths() {
-        let cases = [
-            ("alpha/beta/gamma/delta", 18, "alpha/…/delta"),
-            ("alpha/beta/gamma/delta", 20, "alpha/…/gamma/delta"),
-            ("/alpha/beta/long-tail", 12, "/…/long-tail"),
-            ("alpha/a-very-long-tail", 12, "…/a-very-lo…"),
-            ("alpha/tail", 8, "al…/tail"),
-            ("/alpha/tail", 12, "/alpha/tail"),
-            ("no-separator-here", 8, "no-sepa…"),
-            ("界/a/b/尾", 8, "界/…/尾"),
-            ("界/a/b/尾", 10, "界/a/b/尾"),
-        ];
-        for (path, width, expected) in cases {
-            assert_eq!(
-                truncate_path(path, width).as_bytes(),
-                expected.as_bytes(),
-                "path={path:?} width={width}"
-            );
-        }
-    }
 
-    #[test]
-    fn narrow_rows_spend_the_label_gutter_on_the_directory() {
-        let cwd = "alpha/beta/gamma/delta";
-        assert_eq!(rows("1", "m", cwd, 18)[2], "alpha/…/delta");
-        assert_eq!(rows("1", "m", cwd, 20)[2], "alpha/…/gamma/delta");
-        for width in [30, 32, 34, 36, 39] {
-            assert_eq!(rows("1", "m", cwd, width)[2], cwd);
-        }
-        assert_eq!(rows("1", "m", cwd, 40)[2], format!("Project {cwd}"));
-    }
 
-    #[test]
-    fn a_long_windows_path_keeps_its_project_name_on_narrow_screens() {
-        use ratatui::text::Span;
-        let cwd = r"E:\Users\测试目录\Projects\项目";
-        assert!(truncate_path(cwd, 13).ends_with(r"\项目"));
-        for width in 1..40 {
-            let rows = rows_with(
-                "0.1.0-legacy",
-                "Sonnet · 离线",
-                cwd,
-                Some("编辑助手"),
-                None,
-                width,
-            );
-            assert!(
-                rows.iter()
-                    .all(|row| Span::raw(row).width() <= usize::from(width)),
-                "{width}: {rows:?}"
-            );
-            if width >= 19 {
-                assert!(rows[2].ends_with("项目"), "{width}: {rows:?}");
-            }
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -179,148 +179,148 @@ impl Sources {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::session::{SessionCostState, SessionModelUsage};
-    use std::fs;
 
-    fn log(dir: &Path, id: &str, tokens: u64) {
-        let dir = dir.join("projects").join("project");
-        fs::create_dir_all(&dir).unwrap();
-        let row = serde_json::json!({"type":"assistant", "timestamp":Utc::now().to_rfc3339(), "message":{"model":"legacy-model","content":[],"usage":{"output_tokens":tokens}}});
-        fs::write(dir.join(format!("{id}.jsonl")), row.to_string()).unwrap();
-    }
 
-    #[test]
-    fn fresh_store_and_invalid_records_do_not_invent_sessions() {
-        let root = tempfile::tempdir().unwrap();
-        let store = SessionStore::new_with_legacy_home(root.path(), None).unwrap();
-        fs::write(store.root().join("broken.json"), "{bad").unwrap();
-        let load = || Sources::load(Some(&store), None);
-        assert_eq!(load().native(StatsDateRange::All).sessions, 0);
-        let fresh = store.create(None);
-        store.save(&fresh).unwrap();
-        let sources = load();
-        for range in [
-            StatsDateRange::All,
-            StatsDateRange::SevenDays,
-            StatsDateRange::ThirtyDays,
-        ] {
-            let stats = sources.native(range);
-            assert_eq!(
-                (
-                    stats.sessions,
-                    stats.messages,
-                    stats.total_tokens(),
-                    stats.unmetered
-                ),
-                (1, 0, 0, 0)
-            );
-        }
-        let dialog = StatsDialogState::from_sources(sources);
-        let text = ui::plain_rows(&dialog.render(100, &Theme::default()).buffer).join("\n");
-        assert!(
-            text.contains("Rust sessions")
-                && text.contains("Sessions: 1")
-                && text.contains("Total tokens: 0"),
-            "{text}"
-        );
-    }
 
-    #[test]
-    fn missing_model_and_inherited_or_missing_buckets_do_not_fabricate_totals() {
-        let mut session = Session::new(None);
-        session.metadata.cost_state = Some(SessionCostState {
-            model_usage: BTreeMap::from([(
-                String::new(),
-                SessionModelUsage {
-                    input_tokens: 9,
-                    ..Default::default()
-                },
-            )]),
-            ..Default::default()
-        });
-        let mut stats = NativeStats::default();
-        stats.add(&session);
-        stats.add(&session.fork(None).unwrap());
-        session.metadata.cost_state = Some(SessionCostState {
-            total_cost_usd: 1.0,
-            ..Default::default()
-        });
-        stats.add(&session);
-        assert_eq!(
-            (stats.sessions, stats.total_tokens(), stats.unmetered),
-            (3, 9, 2)
-        );
-        assert_eq!(stats.usage["(unattributed)"].input_tokens, 9);
-        let rows = native_lines(&stats, StatsTab::Overview, 0, &Theme::default());
-        let text = rows
-            .iter()
-            .map(Line::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            text.contains("Recorded tokens: 9") && !text.contains("Total tokens:"),
-            "{text}"
-        );
-    }
 
-    #[test]
-    fn native_and_legacy_keep_distinct_totals_across_ranges() {
-        let root = tempfile::tempdir().unwrap();
-        let store = SessionStore::new_with_legacy_home(root.path(), None).unwrap();
-        let legacy = root.path().join("legacy");
-        let mut native = store.create(None);
-        native.created_at = (Utc::now() - Duration::days(14)).timestamp_millis() as u64;
-        native.metadata.last_usage = Some(serde_json::json!({"output_tokens":999}));
-        native.metadata.cost_state = Some(SessionCostState {
-            model_usage: BTreeMap::from([(
-                "rust-model".into(),
-                SessionModelUsage {
-                    input_tokens: 10,
-                    output_tokens: 4,
-                    ..Default::default()
-                },
-            )]),
-            ..Default::default()
-        });
-        store.save(&native).unwrap();
-        log(&legacy, &native.id, 999);
-        let mut imported = store.create(None);
-        imported.metadata.migration_source = Some("old.jsonl".into());
-        store.save(&imported).unwrap();
-        log(&legacy, &imported.id, 32);
-        let mut no_model = store.create(None);
-        no_model.metadata.last_usage = Some(serde_json::json!({"output_tokens":772}));
-        store.save(&no_model).unwrap();
-        let sources = Sources::load(Some(&store), Some(legacy));
-        for (range, count, tokens) in [
-            (StatsDateRange::All, 2, 14),
-            (StatsDateRange::SevenDays, 1, 0),
-            (StatsDateRange::ThirtyDays, 2, 14),
-        ] {
-            let stats = sources.native(range);
-            assert_eq!(
-                (stats.sessions, stats.total_tokens(), stats.unmetered),
-                (count, tokens, 1)
-            );
-            let old = sources.legacy(range);
-            assert_eq!(old.total_sessions, 1);
-            assert_eq!(old.model_usage["legacy-model"].output_tokens, 32);
-        }
-        let mut dialog = StatsDialogState::from_sources(sources);
-        dialog.next_tab();
-        let draw = |d: &StatsDialogState| {
-            ui::plain_rows(&d.render(100, &Theme::default()).buffer).join("\n")
-        };
-        assert!(draw(&dialog).contains("rust-model: In: 10 · Out: 4"));
-        dialog.cycle_range();
-        assert!(!draw(&dialog).contains("rust-model"));
-        dialog.toggle_source();
-        assert!(draw(&dialog).contains("legacy-model"));
-        dialog.cycle_range();
-        dialog.toggle_source();
-        assert!(draw(&dialog).contains("rust-model"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

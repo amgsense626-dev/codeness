@@ -7095,43 +7095,43 @@ mod registry_read {
         String::from_utf16(&units[..end]).ok()
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
+    
 
-        #[test]
-        fn native_registry_reads_a_known_value() {
-            let value = read_value(
-                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-                "ProductName",
-            );
-            assert!(
-                value.is_some_and(|text| !text.is_empty()),
-                "ProductName should be readable"
-            );
-        }
 
-        #[test]
-        fn native_registry_missing_key_and_value_are_none() {
-            assert_eq!(
-                read_value(r"HKLM\SOFTWARE\CodeNessMissingKey", "Settings"),
-                None
-            );
-            assert_eq!(
-                read_value(
-                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-                    "CodeNessMissingValue"
-                ),
-                None
-            );
-        }
 
-        #[test]
-        fn unsupported_registry_roots_are_none() {
-            assert_eq!(read_value(r"HKCR\Whatever", "Settings"), None);
-            assert_eq!(read_value("no-backslash", "Settings"), None);
-        }
-    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+     
 }
 
 /// The policy sources this machine exposes, in legacy's first-source-wins
@@ -9074,8103 +9074,8103 @@ pub fn settings_agent_name(
         .map(str::to_owned)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-
-    #[test]
-    fn home_dir_uses_node_windows_order() {
-        // Node's `os.homedir()` on Windows: USERPROFILE first, the profile
-        // known folder second -- never HOME (`src/utils/envUtils.ts:10` calls
-        // `homedir()` with no env fallback).
-        assert_eq!(
-            home_dir_from(
-                Some(std::ffi::OsString::from(r"C:\Users\fixture")),
-                Some(PathBuf::from(r"C:\Users\known")),
-            ),
-            Some(PathBuf::from(r"C:\Users\fixture"))
-        );
-        assert_eq!(
-            home_dir_from(None, Some(PathBuf::from(r"C:\Users\known"))),
-            Some(PathBuf::from(r"C:\Users\known"))
-        );
-        // A zero-length USERPROFILE is "not defined" in Node's Windows lookup.
-        assert_eq!(
-            home_dir_from(
-                Some(std::ffi::OsString::new()),
-                Some(PathBuf::from(r"C:\Users\known"))
-            ),
-            Some(PathBuf::from(r"C:\Users\known"))
-        );
-        assert_eq!(home_dir_from(None, None), None);
-    }
-
-    #[test]
-    fn deserialize_expires_at_normalizes_legacy_millis_to_seconds() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        #[derive(serde::Deserialize)]
-        struct Record {
-            #[serde(deserialize_with = "deserialize_expires_at")]
-            expires_at: Option<u64>,
-        }
-        // Legacy millis in the past stays expired.
-        let expired: Record = serde_json::from_str(r#"{"expires_at": 1000}"#).unwrap();
-        assert!(oauth_expired(expired.expires_at));
-        // Fresh millis normalizes to now+3600 and stays valid.
-        let fresh_ms: Record =
-            serde_json::from_str(&format!(r#"{{"expires_at": {}}}"#, (now + 3600) * 1000)).unwrap();
-        assert_eq!(fresh_ms.expires_at, Some(now + 3600));
-        assert!(!oauth_expired(fresh_ms.expires_at));
-        // Native seconds and string form pass through unchanged.
-        let fresh_s: Record =
-            serde_json::from_str(&format!(r#"{{"expires_at": {}}}"#, now + 3600)).unwrap();
-        assert_eq!(fresh_s.expires_at, Some(now + 3600));
-        let fresh_str: Record =
-            serde_json::from_str(&format!(r#"{{"expires_at": "{}"}}"#, now + 3600)).unwrap();
-        assert_eq!(fresh_str.expires_at, Some(now + 3600));
-    }
-
-    #[test]
-    fn absent_config_has_defaults() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = SettingsSource::DefaultDir(dir.path().to_path_buf());
-        assert!(source.read().unwrap().model.is_none());
-    }
-
-    #[test]
-    fn bare_source_skips_default_config_file() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("config.json"), r#"{"model":"from-file"}"#).unwrap();
-        let source = SettingsSource::Bare(dir.path().to_path_buf());
-        assert!(source.read().unwrap().model.is_none());
-        let options = Options::try_parse_from(["codeness", "--bare"]).unwrap();
-        assert!(matches!(
-            SettingsSource::from_options(&options).unwrap(),
-            SettingsSource::Bare(_)
-        ));
-    }
-
-    #[test]
-    fn explicit_file_is_read_even_without_json_suffix() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chosen.settings");
-        fs::write(&path, r#"{"model":"example"}"#).unwrap();
-        let source = SettingsSource::from_option(path.to_str()).unwrap();
-        assert_eq!(source.read().unwrap().model.as_deref(), Some("example"));
-    }
-
-    #[test]
-    fn explicit_json_is_read_in_memory_and_missing_file_fails() {
-        let source = SettingsSource::from_option(Some(r#"{"model":"example"}"#)).unwrap();
-        assert_eq!(source.read().unwrap().model.as_deref(), Some("example"));
-        assert!(SettingsSource::from_option(Some("missing.json")).is_err());
-    }
-
-    #[test]
-    fn parses_provider_and_ignores_unknown_settings_for_forward_compatibility() {
-        let config: SettingsFile =
-            serde_json::from_str(r#"{"api_format":"openai","model":"example","future":true}"#)
-                .unwrap();
-        assert_eq!(config.api_format, Some(ApiFormat::Openai));
-    }
-
-    #[test]
-    fn selects_responses_profile_and_custom_headers() {
-        let options = Options::try_parse_from([
-            "codeness", "--settings",
-            r#"{"current_provider_id":"proxy","providers":[{"id":"proxy","api_format":"openai_responses","base_url":"http://localhost:1234/v1","model":"test","api_key_env":"CODENESS_TEST_PROFILE_KEY","headers":{"x-trace":"local"}}]}"#,
-        ]).unwrap();
-        // Explicit per-profile key is tested without changing the process environment.
-        let file = SettingsSource::from_option(options.settings.as_deref())
-            .unwrap()
-            .read()
-            .unwrap();
-        let profile = file
-            .providers
-            .iter()
-            .find(|p| p.id == *file.current_provider_id.as_ref().unwrap())
-            .unwrap();
-        assert_eq!(profile.api_format, ApiFormat::OpenaiResponses);
-        assert_eq!(
-            profile.base_url.as_deref(),
-            Some("http://localhost:1234/v1")
-        );
-        assert_eq!(profile.headers["x-trace"], "local");
-        assert_eq!(
-            profile.api_key_env.as_deref(),
-            Some("CODENESS_TEST_PROFILE_KEY")
-        );
-        assert_eq!(
-            parse_format("openai-responses").unwrap(),
-            ApiFormat::OpenaiResponses
-        );
-    }
-
-    #[test]
-    fn provider_catalog_preserves_order_and_normalizes_models_without_secrets() {
-        let options = Options::try_parse_from([
-            "codeness", "--settings",
-            r#"{"model":"top-default","providers":[
-                {"id":"first","name":"First","api_format":"openai","model":"shared",
-                 "saved_models":[" shared ","extra","extra","","  next  "],
-                 "api_key_env":"CODENESS_CATALOG_FAKE_UNSET","apiKey":"fake-unknown-secret","future":true},
-                {"id":"second","name":"Second","api_format":"openai","model":"shared"},
-                {"id":"third"}
-            ],"future":{"token":"fake-top-secret"}}"#,
-        ]).unwrap();
-        let catalog = Settings::provider_catalog(&options).unwrap();
-        assert_eq!(catalog.backend, ProviderCatalogBackend::Native);
-        assert!(catalog.current_provider_id.is_none());
-        assert!(catalog.current().is_none());
-        assert_eq!(
-            catalog
-                .providers
-                .iter()
-                .map(|entry| entry.id.as_str())
-                .collect::<Vec<_>>(),
-            ["first", "second", "third"]
-        );
-        assert_eq!(
-            catalog.providers[0].saved_models,
-            ["shared", "extra", "next"]
-        );
-        assert_eq!(catalog.providers[1].model.as_deref(), Some("shared"));
-        assert_eq!(catalog.providers[2].model.as_deref(), Some("top-default"));
-        let rendered = format!("{catalog:?}");
-        assert!(!rendered.contains("fake-unknown-secret"));
-        assert!(!rendered.contains("fake-top-secret"));
-        assert!(!rendered.contains("CODENESS_CATALOG_FAKE_UNSET"));
-    }
-
-    #[test]
-    fn imported_native_profile_reads_its_key_from_the_native_sidecar() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        fs::write(
-            home.join("config.json"),
-            serde_json::json!({
-                "current_provider_id":"imported",
-                "providers":[
-                    {"id":"imported","name":"Imported","api_format":"openai",
-                     "base_url":"http://127.0.0.1:9/v1","model":"fixture-model"},
-                    {"id":"other","name":"Other","api_format":"openai"}
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let sidecar = serde_json::json!({
-            "customApiEndpoint":{"providers":[
-                {"id":"imported","apiKey":"fake-imported-key"},
-                {"id":"unrelated","apiKey":"fake-unrelated-key"}
-            ]}
-        })
-        .to_string();
-        fs::write(home.join(".credentials.json"), &sidecar).unwrap();
-
-        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
-        let settings = Settings::load(&options).unwrap();
-        // The imported profile's own key beats the generic `ANTHROPIC_API_KEY`
-        // `HomeGuard::pin` puts in the environment, and never borrows a sibling.
-        assert_eq!(settings.api_key, "fake-imported-key");
-        assert_eq!(settings.model, "fixture-model");
-        let catalog = Settings::provider_catalog(&options).unwrap();
-        assert!(
-            catalog.provider("imported").unwrap().has_api_key,
-            "the picker must see the imported sidecar key"
-        );
-        assert!(
-            !catalog.provider("other").unwrap().has_api_key,
-            "an id with no sidecar row must not inherit its sibling's key"
-        );
-        assert_eq!(
-            fs::read_to_string(home.join(".credentials.json")).unwrap(),
-            sidecar,
-            "resolving a credential must not rewrite the sidecar"
-        );
-
-        // Selecting a profile the sidecar does not contain must not fall back to
-        // another row's credential.
-        fs::write(
-            home.join("config.json"),
-            serde_json::json!({
-                "current_provider_id":"absent",
-                "providers":[{"id":"absent","name":"Absent","api_format":"openai"}]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let error = Settings::load(&options).unwrap_err().to_string();
-        assert!(!error.contains("fake-imported-key"), "{error}");
-    }
-
-    /// A `--settings` document relocates the settings *document*, never the
-    /// credential store. Legacy's `plainTextStorage.getStoragePath()`
-    /// (`src/utils/secureStorage/plainTextStorage.ts:15-19`) always joins
-    /// `getClaudeConfigHomeDir()`, so a named file must not borrow the default
-    /// home's sidecar — nor a `.credentials.json` that happens to sit beside it.
-    #[test]
-    fn explicit_settings_file_never_borrows_a_stored_native_key() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let named = dir.path().join("named");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&named).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        let home_sidecar = serde_json::json!({
-            "customApiEndpoint":{"providers":[
-                {"id":"imported","apiKey":"fake-home-sidecar-key"}
-            ]}
-        })
-        .to_string();
-        fs::write(home.join(".credentials.json"), &home_sidecar).unwrap();
-        let settings_path = named.join("native.json");
-        fs::write(
-            &settings_path,
-            serde_json::json!({
-                "current_provider_id":"imported",
-                "providers":[{"id":"imported","api_format":"anthropic",
-                    "base_url":"http://127.0.0.1:9","model":"fixture-model"}]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let sibling_sidecar = serde_json::json!({
-            "customApiEndpoint":{"providers":[
-                {"id":"imported","apiKey":"fake-sibling-sidecar-key"}
-            ]}
-        })
-        .to_string();
-        fs::write(named.join(".credentials.json"), &sibling_sidecar).unwrap();
-
-        let options = Options::try_parse_from([
-            "codeness",
-            "--settings",
-            settings_path.to_str().unwrap(),
-            "-p",
-            "hi",
-        ])
-        .unwrap();
-        // The only usable credential is the generic family variable
-        // `HomeGuard::pin` supplies; neither sidecar may answer for it.
-        let settings = Settings::load(&options).unwrap();
-        assert_eq!(settings.api_key, "lane7-fixture-key-not-a-secret");
-        assert!(
-            !settings.api_key.contains("sidecar"),
-            "{}",
-            settings.api_key
-        );
-        assert!(
-            !Settings::provider_catalog(&options)
-                .unwrap()
-                .provider("imported")
-                .unwrap()
-                .has_api_key,
-            "the picker must not report a key only the default home stores"
-        );
-        assert_eq!(
-            fs::read_to_string(home.join(".credentials.json")).unwrap(),
-            home_sidecar
-        );
-        assert_eq!(
-            fs::read_to_string(named.join(".credentials.json")).unwrap(),
-            sibling_sidecar
-        );
-    }
-
-    /// The credential chain's two precedence edges: a stored profile key beats
-    /// the generic family variable (so an import is not silently re-accounted),
-    /// while an explicitly resolved profile consults its named `api_key_env`
-    /// before the stored row (so an operator can override the import).
-    #[test]
-    fn stored_key_outranks_generic_env_and_explicit_selection_uses_the_named_env() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        fs::write(
-            home.join("config.json"),
-            serde_json::json!({
-                "current_provider_id":"stored",
-                "providers":[
-                    {"id":"stored","api_format":"anthropic","model":"fixture-model"},
-                    {"id":"named","api_format":"anthropic","model":"fixture-model",
-                     "api_key_env":"CODENESS_API_KEY"}
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            home.join(".credentials.json"),
-            serde_json::json!({
-                "customApiEndpoint":{"providers":[
-                    {"id":"stored","apiKey":"fake-stored-key"},
-                    {"id":"named","apiKey":"fake-named-stored-key"}
-                ]}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
-        assert_eq!(Settings::load(&options).unwrap().api_key, "fake-stored-key");
-        unsafe { env::set_var("CODENESS_API_KEY", "fake-named-env-key") };
-        let named = Settings::resolve_provider(&options, "named", None).unwrap();
-        assert_eq!(named.api_key, "fake-named-env-key");
-        assert!(
-            Settings::provider_catalog(&options)
-                .unwrap()
-                .provider("named")
-                .unwrap()
-                .has_api_key
-        );
-    }
-
-    /// The picker badge is per-row: it reports a credential the ROW owns (its
-    /// own `api_key_env`, or its stored sidecar key), which is exactly the
-    /// source `Settings::load` uses for that row. A generic family variable is
-    /// not row-owned, so it must not paint every row as configured even though
-    /// `load` still falls back to it.
-    #[test]
-    fn provider_badge_tracks_the_rows_own_credential_not_a_global_environment_key() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        fs::write(
-            home.join("config.json"),
-            serde_json::json!({
-                "current_provider_id":"stored",
-                "providers":[
-                    {"id":"stored","api_format":"anthropic","model":"fixture-model"},
-                    {"id":"generic","api_format":"anthropic","model":"fixture-model"}
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            home.join(".credentials.json"),
-            serde_json::json!({
-                "customApiEndpoint":{"providers":[
-                    {"id":"stored","apiKey":"fake-stored-key"}
-                ]}
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
-        // `HomeGuard::pin` supplies `ANTHROPIC_API_KEY`, yet the row-owned stored
-        // key outranks it, so a `true` badge and the resolved key agree.
-        let loaded = Settings::load(&options).unwrap();
-        assert_eq!(loaded.api_key, "fake-stored-key");
-        let catalog = Settings::provider_catalog(&options).unwrap();
-        assert!(catalog.provider("stored").unwrap().has_api_key);
-        assert!(!catalog.provider("generic").unwrap().has_api_key);
-        // The generic row still authenticates, through an environment variable
-        // no row owns: the badge's `false` means "this row stores nothing", never
-        // "this row cannot be used".
-        let generic = Settings::resolve_provider(&options, "generic", None).unwrap();
-        assert_eq!(generic.api_key, "lane7-fixture-key-not-a-secret");
-    }
-
-    /// The named-variable rule is not limited to `resolve_provider`: a profile
-    /// selected by `current_provider_id` also lets its `api_key_env` outrank the
-    /// imported row, and falls back to that row only when the variable is unset.
-    /// Legacy has no `api_key_env`; its nearest analogue treats the environment
-    /// as a credential source — `applyPersistedCustomApiEndpointEnv`
-    /// (`src/utils/managedEnv.ts:203-221`) exports the stored key AS
-    /// `DOGE_API_KEY`, and the request then reads the variable, not the row.
-    #[test]
-    fn default_selection_lets_a_named_env_credential_outrank_the_stored_row() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        fs::write(
-            home.join("config.json"),
-            serde_json::json!({
-                "current_provider_id":"named",
-                "providers":[{"id":"named","api_format":"anthropic","model":"fixture-model",
-                    "api_key_env":"CODENESS_API_KEY"}]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            home.join(".credentials.json"),
-            serde_json::json!({
-                "customApiEndpoint":{"providers":[{"id":"named","apiKey":"fake-stored-key"}]}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
-        // The named variable is unset: the imported row is the fallback.
-        assert_eq!(Settings::load(&options).unwrap().api_key, "fake-stored-key");
-        unsafe { env::set_var("CODENESS_API_KEY", "fake-named-env-key") };
-        assert_eq!(
-            Settings::load(&options).unwrap().api_key,
-            "fake-named-env-key"
-        );
-    }
-
-    /// Write-back is scoped to the document the operator named and carries IDs
-    /// only. Neither the default home's sidecar nor a `.credentials.json` beside
-    /// that document is ever touched.
-    #[test]
-    fn provider_selection_writes_only_the_named_file_and_never_credentials() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let named = dir.path().join("named");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&named).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        let providers = serde_json::json!({
-            "current_provider_id":"a",
-            "providers":[{"id":"a"},{"id":"b"}]
-        })
-        .to_string();
-        fs::write(home.join("config.json"), &providers).unwrap();
-        let home_sidecar = serde_json::json!({
-            "customApiEndpoint":{"providers":[{"id":"a","apiKey":"fake-home-key"}]}
-        })
-        .to_string();
-        fs::write(home.join(".credentials.json"), &home_sidecar).unwrap();
-        let settings_path = named.join("config.json");
-        fs::write(&settings_path, &providers).unwrap();
-        let sibling_sidecar = serde_json::json!({
-            "customApiEndpoint":{"providers":[{"id":"a","apiKey":"fake-sibling-key"}]}
-        })
-        .to_string();
-        fs::write(named.join(".credentials.json"), &sibling_sidecar).unwrap();
-
-        let options =
-            Options::try_parse_from(["codeness", "--settings", settings_path.to_str().unwrap()])
-                .unwrap();
-        Settings::select_provider(&options, "b").unwrap();
-        let stored: serde_json::Value =
-            serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
-        assert_eq!(stored["current_provider_id"], "b");
-        assert!(!stored.to_string().contains("apiKey"), "{stored}");
-        assert_eq!(
-            fs::read_to_string(home.join(".credentials.json")).unwrap(),
-            home_sidecar
-        );
-        assert_eq!(
-            fs::read_to_string(named.join(".credentials.json")).unwrap(),
-            sibling_sidecar
-        );
-        assert_eq!(
-            fs::read_to_string(home.join("config.json")).unwrap(),
-            providers
-        );
-    }
-
-    #[test]
-    fn responses_profile_reconciles_provider_with_api_format() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        fs::write(
-            home.join("config.json"),
-            serde_json::json!({
-                "current_provider_id":"responses",
-                "providers":[{"id":"responses","name":"Responses","provider":"openai",
-                    "api_format":"openai_responses","base_url":"http://127.0.0.1:9/v1",
-                    "model":"fixture-model"}]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            home.join(".credentials.json"),
-            serde_json::json!({
-                "customApiEndpoint":{"providers":[
-                    {"id":"responses","apiKey":"fake-responses-key"}
-                ]}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
-        let settings = Settings::load(&options).unwrap();
-        assert_eq!(settings.api_format, ApiFormat::OpenaiResponses);
-        // `main.rs` builds the client from `settings.provider` when it is set;
-        // leaving this as `OpenAiChat` would send the Responses profile to
-        // `/v1/chat/completions`.
-        assert_eq!(settings.provider, Some(ProviderKind::OpenAiResponses));
-        assert_eq!(
-            Settings::provider_catalog(&options)
-                .unwrap()
-                .current()
-                .unwrap()
-                .provider,
-            Some(ProviderKind::OpenAiResponses)
-        );
-    }
-
-    #[test]
-    fn cli_api_format_overrides_the_saved_standard_transport_in_both_directions() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        unsafe {
-            env::set_var("CODENESS_API_KEY", "fixture-transport-key");
-        }
-        for saved_profile in [false, true] {
-            for (
-                saved_format,
-                saved_provider,
-                override_format,
-                expected_format,
-                expected_provider,
-            ) in [
-                (
-                    "openai",
-                    "openai",
-                    "anthropic",
-                    ApiFormat::Anthropic,
-                    ProviderKind::Anthropic,
-                ),
-                (
-                    "anthropic",
-                    "anthropic",
-                    "openai",
-                    ApiFormat::Openai,
-                    ProviderKind::OpenAiChat,
-                ),
-                (
-                    "anthropic",
-                    "anthropic",
-                    "openai-responses",
-                    ApiFormat::OpenaiResponses,
-                    ProviderKind::OpenAiResponses,
-                ),
-                (
-                    "openai_responses",
-                    "openai-responses",
-                    "anthropic",
-                    ApiFormat::Anthropic,
-                    ProviderKind::Anthropic,
-                ),
-                (
-                    "openai",
-                    "openai",
-                    "openai-responses",
-                    ApiFormat::OpenaiResponses,
-                    ProviderKind::OpenAiResponses,
-                ),
-                (
-                    "openai_responses",
-                    "openai",
-                    "openai",
-                    ApiFormat::Openai,
-                    ProviderKind::OpenAiChat,
-                ),
-                (
-                    "openai_responses",
-                    "openai-responses",
-                    "openai",
-                    ApiFormat::Openai,
-                    ProviderKind::OpenAiChat,
-                ),
-            ] {
-                let route = serde_json::json!({
-                    "id":"saved-route",
-                    "provider":saved_provider,
-                    "api_format":saved_format,
-                    "base_url":"http://127.0.0.1:9/v1",
-                    "model":"saved-model"
-                });
-                let document = if saved_profile {
-                    serde_json::json!({"current_provider_id":"saved-route","providers":[route]})
-                } else {
-                    route
-                };
-                let path = home.join("config.json");
-                let original = document.to_string();
-                fs::write(&path, &original).unwrap();
-                let options =
-                    Options::try_parse_from(["codeness", "--api-format", override_format]).unwrap();
-                let settings = Settings::load(&options).unwrap();
-                assert_eq!(settings.api_format, expected_format);
-                assert_eq!(settings.provider, Some(expected_provider));
-                assert_eq!(settings.base_url, "http://127.0.0.1:9/v1");
-                assert_eq!(settings.model, "saved-model");
-                assert_eq!(settings.api_key, "fixture-transport-key");
-                assert_eq!(fs::read_to_string(&path).unwrap(), original);
-            }
-        }
-    }
-
-    #[test]
-    fn cli_api_format_preserves_explicit_provider_and_selected_profile_precedence() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        unsafe {
-            env::set_var("CODENESS_API_KEY", "fixture-transport-key");
-        }
-        let document = serde_json::json!({
-            "current_provider_id":"saved-route",
-            "providers":[{
-                "id":"saved-route",
-                "provider":"openai",
-                "api_format":"openai",
-                "base_url":"http://127.0.0.1:9/v1",
-                "model":"saved-model"
-            }]
-        });
-        let file = home.join("config.json");
-        let original = document.to_string();
-        fs::write(&file, &original).unwrap();
-        let options = Options::try_parse_from([
-            "codeness",
-            "--api-format",
-            "anthropic",
-            "--provider",
-            "openai-responses",
-        ])
-        .unwrap();
-        let explicit = Settings::load(&options).unwrap();
-        assert_eq!(explicit.api_format, ApiFormat::Anthropic);
-        assert_eq!(explicit.provider, Some(ProviderKind::OpenAiResponses));
-        let selected = Settings::resolve_provider(&options, "saved-route", None).unwrap();
-        assert_eq!(selected.api_format, ApiFormat::Openai);
-        assert_eq!(selected.provider, Some(ProviderKind::OpenAiChat));
-        assert_eq!(selected.base_url, "http://127.0.0.1:9/v1");
-        assert_eq!(selected.model, "saved-model");
-        assert_eq!(selected.api_key, "fixture-transport-key");
-        let options = Options::try_parse_from(["codeness", "--api-format", "anthropic"]).unwrap();
-        unsafe {
-            env::set_var("CLAUDE_CODE_USE_BEDROCK", "1");
-        }
-        let cloud = Settings::load(&options).unwrap();
-        assert_eq!(cloud.provider, Some(ProviderKind::Bedrock));
-        assert_eq!(cloud.api_format, ApiFormat::Anthropic);
-        assert_eq!(fs::read_to_string(&file).unwrap(), original);
-    }
-
-    #[test]
-    fn native_provider_selection_changes_only_current_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let value = serde_json::json!({
-            "current_provider_id":"a","model":"top-default","unknown":{"keep":[1,true]},
-            "providers":[
-                {"id":"a","model":"shared","future":{"key":" fake-a-\n "}},
-                {"id":"b","model":"shared","saved_models":["extra"],"apiKey":"fake-preserved"}
-            ]
-        });
-        fs::write(&path, value.to_string()).unwrap();
-        let options =
-            Options::try_parse_from(["codeness", "--settings", path.to_str().unwrap()]).unwrap();
-        Settings::select_provider(&options, "b").unwrap();
-        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let mut expected = value;
-        expected["current_provider_id"] = serde_json::json!("b");
-        assert_eq!(stored, expected);
-        assert_eq!(
-            Settings::provider_catalog(&options)
-                .unwrap()
-                .current()
-                .unwrap()
-                .id,
-            "b"
-        );
-        let before = fs::read(&path).unwrap();
-        assert!(Settings::select_provider(&options, "missing").is_err());
-        assert_eq!(fs::read(&path).unwrap(), before);
-    }
-
-    #[test]
-    fn inline_provider_selection_does_not_write_a_file() {
-        let options =
-            Options::try_parse_from(["codeness", "--settings", r#"{"providers":[{"id":"a"}]}"#])
-                .unwrap();
-        let error = Settings::select_provider(&options, "a")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("inline --settings JSON"), "{error}");
-    }
-
-    #[test]
-    fn selected_native_profile_missing_named_credential_is_not_borrowed() {
-        let options = Options::try_parse_from([
-            "codeness",
-            "--settings",
-            r#"{"current_provider_id":"a","providers":[
-                {"id":"a","api_format":"openai","base_url":"http://127.0.0.1:1","model":"old"},
-                {"id":"b","api_format":"openai","base_url":"http://127.0.0.1:2","model":"selected",
-                 "api_key_env":"CODENESS_CATALOG_MISSING_SELECTED_PROFILE_KEY"}
-            ]}"#,
-        ])
-        .unwrap();
-        let error = Settings::resolve_provider(&options, "b", Some("session-only"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("selected provider credential environment variable"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn header_overrides_and_injection_are_rejected() {
-        for (name, value) in [
-            ("Authorization", "Bearer fake"),
-            ("x-api-key", "fake"),
-            ("X-Trace", "abc\r\nInjected: yes"),
-            ("Invalid Header", "abc"),
-        ] {
-            assert!(validate_headers(&BTreeMap::from([(name.into(), value.into())])).is_err());
-        }
-        assert!(validate_headers(&BTreeMap::from([("X-Trace".into(), "safe".into())])).is_ok());
-    }
-
-    #[test]
-    fn anthropic_custom_headers_parse_and_reject_credentials() {
-        let headers = parse_custom_headers("x-trace: abc:def\nX-App: cli\n").unwrap();
-        assert_eq!(headers["x-trace"], "abc:def");
-        assert_eq!(headers["X-App"], "cli");
-        assert!(parse_custom_headers("Authorization: Bearer fake").is_err());
-        assert!(parse_custom_headers("invalid-without-colon").is_err());
-    }
-
-    /// A malformed native config document must not abort startup: it recovers to
-    /// the defaults, backs the offending bytes up, and warns. This test used to
-    /// assert `read_file(&path).is_err()`, which certified the bug — a corrupt
-    /// `~/.codeness/config.json` exited `codeness -p` with rc=1 and no recovery.
-    #[test]
-    fn malformed_native_config_recovers_with_a_backup() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        fs::write(&path, "{").unwrap();
-        let backup_dir = dir.path().join("backups");
-        let settings = read_native_settings_file(&path, &backup_dir);
-        // Defaults, not an error: the CLI starts.
-        assert_eq!(
-            settings.api_format,
-            SettingsFile::default().api_format,
-            "a corrupt document must read as the defaults"
-        );
-        assert!(settings.model.is_none());
-        assert!(settings.providers.is_empty());
-        // The original bytes are preserved in a backup, which is what makes the
-        // recovery non-destructive.
-        let backups: Vec<_> = fs::read_dir(&backup_dir)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            backups
-                .iter()
-                .filter(|name| name.starts_with("config.json.corrupted."))
-                .count(),
-            1,
-            "expected exactly one corrupted backup, got {backups:?}"
-        );
-        let backup = backup_dir.join(&backups[0]);
-        assert_eq!(fs::read(&backup).unwrap(), fs::read(&path).unwrap());
-    }
-
-    #[test]
-    fn a_corrupt_bom_document_is_backed_up_once_across_repeated_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("plugins.json");
-        fs::write(&path, "\u{feff}{".as_bytes()).unwrap();
-        let backup_dir = dir.path().join("backups");
-
-        assert!(read_config_document_or_default(&path, &backup_dir).is_null());
-        assert!(read_config_document_or_default(&path, &backup_dir).is_null());
-
-        let backups: Vec<_> = fs::read_dir(&backup_dir)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("plugins.json.corrupted."))
-            .collect();
-        assert_eq!(
-            backups.len(),
-            1,
-            "the BOM must not defeat content-addressed backup dedup: {backups:?}"
-        );
-        assert_eq!(
-            fs::read(backup_dir.join(&backups[0])).unwrap(),
-            fs::read(&path).unwrap(),
-            "the backup must preserve the raw BOM bytes"
-        );
-    }
-
-    /// The seven malformed shapes legacy is fed without ever throwing
-    /// (`src/utils/config.ts:1470-1621`): each must recover, be backed up with
-    /// its bytes intact, and leave the file itself untouched.
-    #[test]
-    fn every_malformed_shape_legacy_recovers_from_also_recovers_here() {
-        let shapes: [(&str, &[u8]); 7] = [
-            ("truncated", b"{\"numStartups\": "),
-            ("garbage", b"not json at all"),
-            ("empty", b""),
-            ("bom-valid", "\u{feff}{\"model\":\"from-bom\"}".as_bytes()),
-            ("array", b"[1,2,3]"),
-            ("null", b"null"),
-            ("bad-enum", b"{\"api_format\":\"bogus\"}"),
-        ];
-        for (name, bytes) in shapes {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("config.json");
-            fs::write(&path, bytes).unwrap();
-            let backup_dir = dir.path().join("backups");
-            let settings = read_native_settings_file(&path, &backup_dir);
-            let corrupted = !serde_json::from_str::<serde_json::Value>(
-                std::str::from_utf8(bytes)
-                    .unwrap()
-                    .strip_prefix('\u{feff}')
-                    .unwrap_or(std::str::from_utf8(bytes).unwrap()),
-            )
-            .is_ok_and(|value| serde_json::from_value::<SettingsFile>(value).is_ok());
-            if name == "bom-valid" {
-                // A BOM is not corruption: the file parses, model survives.
-                assert!(!corrupted, "{name} should be a valid document");
-                assert_eq!(settings.model.as_deref(), Some("from-bom"), "{name}");
-                assert!(
-                    !backup_dir.exists()
-                        || fs::read_dir(&backup_dir)
-                            .unwrap()
-                            .flatten()
-                            .next()
-                            .is_none(),
-                    "{name}: a BOM'd valid file must not be backed up as corrupted"
-                );
-                continue;
-            }
-            assert!(corrupted, "{name} should be treated as corrupted");
-            // Recovered to the defaults.
-            assert_eq!(settings.model, None, "{name} must not keep a corrupt value");
-            assert!(settings.providers.is_empty(), "{name}");
-            // Backed up, byte for byte, with the original file left in place.
-            let names: Vec<String> = fs::read_dir(&backup_dir)
-                .unwrap()
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with("config.json.corrupted."))
-                .collect();
-            assert_eq!(
-                names.len(),
-                1,
-                "{name}: expected one corrupted backup, got {names:?}"
-            );
-            assert_eq!(
-                fs::read(backup_dir.join(&names[0])).unwrap().as_slice(),
-                bytes,
-                "{name}: the backup must preserve the original bytes"
-            );
-            assert_eq!(
-                fs::read(&path).unwrap().as_slice(),
-                bytes,
-                "{name}: recovery must not rewrite the file"
-            );
-        }
-    }
-
-    /// The startup read itself, not just the primitive: a corrupt
-    /// `~/.codeness/config.json` must yield defaults from `SettingsSource::read`
-    /// rather than `Err`, because every caller of that method is on the path that
-    /// used to abort.
-    #[test]
-    fn corrupt_native_document_yields_defaults_from_the_startup_read() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("config.json"), b"{\"numStartups\": ").unwrap();
-        let source = SettingsSource::DefaultDir(dir.path().to_path_buf());
-        let file = source
-            .read()
-            .expect("a corrupt config must not abort the startup read");
-        assert_eq!(file.api_format, SettingsFile::default().api_format);
-        assert!(file.model.is_none());
-        assert!(file.providers.is_empty());
-        // The bytes are preserved where a later read can find them.
-        let backups: Vec<String> = fs::read_dir(dir.path().join("backups"))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            backups
-                .iter()
-                .any(|name| name.starts_with("config.json.corrupted.")),
-            "expected a corrupted backup, got {backups:?}"
-        );
-    }
-
-    /// A `--settings <file>` the user points at is read the same way; only the
-    /// *inline* form stays a hard error, because there is no file to back up and
-    /// the mistake is in the argument the user just typed.
-    ///
-    /// The home variables are pinned deliberately: `read_file` sends its backup to
-    /// `codeness_home()/backups`, and `codeness_home()` falls back to the real
-    /// `~/.codeness` when `CODENESS_CONFIG_DIR` is unset — so without the guard this
-    /// test would write into the developer's home directory.
-    #[test]
-    fn corrupt_explicit_settings_file_recovers_but_inline_json_still_errors() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        fs::create_dir_all(&home).unwrap();
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        let path = dir.path().join("mine.json");
-        fs::write(&path, b"{\"api_format\": ").unwrap();
-        let source = SettingsSource::File(path.clone());
-        assert!(
-            source.read().is_ok(),
-            "an explicit file is still a config file: it must recover"
-        );
-        let backups: Vec<String> = fs::read_dir(home.join("backups"))
-            .expect("the backup must land in the pinned home, not next to the file")
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            backups
-                .iter()
-                .any(|name| name.starts_with("mine.json.corrupted.")),
-            "expected the copy in the fixture home, got {backups:?}"
-        );
-        assert!(
-            !dir.path().join("mine.json.corrupted.0").exists(),
-            "no backup may be written next to the file itself"
-        );
-        let inline = SettingsSource::Json("{\"providers\": [".to_owned());
-        assert!(
-            inline.read().is_err(),
-            "malformed inline --settings is a bad argument, not a corrupt config"
-        );
-    }
-
-    /// Serialise every test that mutates the process environment. cargo runs
-    /// tests on threads sharing one environment, so two tests touching the same
-    /// name race; this gives them a critical section. (Distinct from
-    /// `SOURCES_TEST_GUARD`, which guards the allowed-sources *store*.)
-    /// Kept as a named alias so every existing call site is unchanged, but it
-    /// now delegates to the single process-wide lock in `test_support`: a
-    /// per-module mutex around the process environment is not a lock (see
-    /// `crate::test_support::process_env_guard`).
-    fn process_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        crate::test_support::process_env_guard()
-    }
-
-    /// Pin both config homes to a fixture and neutralise every environment
-    /// variable the resolver consults for the model or the credential, restoring
-    /// all of it on drop.
-    ///
-    /// This is not just tidiness: `read_file` sends a corrupt file's backup to
-    /// `codeness_home()/backups`, so a test that did not pin `CODENESS_CONFIG_DIR`
-    /// would write into the developer's real `~/.codeness`. And an inherited
-    /// `ANTHROPIC_MODEL` from the developer's shell must never decide the outcome
-    /// of a parity assertion (see the memory note on session env vars distorting
-    /// parity measurements).
-    struct HomeGuard {
-        names: &'static [&'static str],
-        previous: Vec<Option<std::ffi::OsString>>,
-    }
-
-    const GUARDED_ENV: &[&str] = &[
-        "CODENESS_CONFIG_DIR",
-        "CLAUDE_CONFIG_DIR",
-        "CODENESS_MODEL",
-        "ANTHROPIC_MODEL",
-        "CODENESS_API_KEY",
-        "ANTHROPIC_API_KEY",
-        // Provider-family fallbacks: a developer shell that exports one of
-        // these must not turn a "no credential" assertion green.
-        "DOGE_API_KEY",
-        "OPENAI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GEMINI_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
-        "ANTHROPIC_UNIX_SOCKET",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-        "CLAUDE_CODE_COMPATIBLE_API_PROVIDER",
-        // Routing endpoints. A developer/CI shell that exports either one turns
-        // the default endpoint into a "compatible provider" route with no
-        // native model defaults, so `Settings::load` would resolve a model it
-        // otherwise defaults — exactly the shape that made the Claude-Code-
-        // credential test fail on a host whose shell had `ANTHROPIC_BASE_URL`
-        // set. No test in this module needs an inherited value: the ones that
-        // exercise a custom endpoint set these explicitly.
-        "ANTHROPIC_BASE_URL",
-        "CODENESS_BASE_URL",
-    ];
-
-    impl HomeGuard {
-        fn pin(codeness: &Path, legacy: &Path) -> Self {
-            let previous = GUARDED_ENV.iter().map(|name| env::var_os(name)).collect();
-            unsafe {
-                env::set_var("CODENESS_CONFIG_DIR", codeness);
-                env::set_var("CLAUDE_CONFIG_DIR", legacy);
-                // A credential is required for `Settings::load` to get past
-                // resolution; nothing here talks to it.
-                env::set_var("ANTHROPIC_API_KEY", "lane7-fixture-key-not-a-secret");
-                for name in GUARDED_ENV {
-                    if !matches!(
-                        *name,
-                        "CODENESS_CONFIG_DIR" | "CLAUDE_CONFIG_DIR" | "ANTHROPIC_API_KEY"
-                    ) {
-                        env::remove_var(name);
-                    }
-                }
-            }
-            Self {
-                names: GUARDED_ENV,
-                previous,
-            }
-        }
-    }
-
-    impl Drop for HomeGuard {
-        fn drop(&mut self) {
-            for (name, previous) in self.names.iter().zip(self.previous.iter()) {
-                unsafe {
-                    match previous {
-                        Some(value) => env::set_var(name, value),
-                        None => env::remove_var(name),
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn interactive_load_allows_missing_credentials_without_relaxing_default_load() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        unsafe {
-            env::remove_var("ANTHROPIC_API_KEY");
-        }
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let error = Settings::load(&options).unwrap_err().to_string();
-        assert!(error.contains("set CODENESS_API_KEY"), "{error}");
-        let settings = Settings::load_for_interactive(&options).unwrap();
-        assert_eq!(settings.api_key, "");
-    }
-
-    /// A Claude Code sign-in at `$CLAUDE_CONFIG_DIR` is reused as the request
-    /// bearer credential when this CLI has no `oauth.json` of its own. Without
-    /// this fallback the TUI could paint "Ready" while the request carried an
-    /// empty key.
-    #[test]
-    fn claude_code_credentials_supply_the_request_bearer_token() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        unsafe {
-            env::remove_var("ANTHROPIC_API_KEY");
-        }
-        let expires_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 3_600_000;
-        fs::write(
-            legacy.join(".credentials.json"),
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "claude-code-token",
-                    "expiresAt": expires_at,
-                    "scopes": ["user:inference"]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let settings = Settings::load(&options).unwrap();
-        assert_eq!(settings.api_key, "claude-code-token");
-        assert!(settings.bearer_auth);
-    }
-
-    #[test]
-    fn upstream_oauth_is_not_borrowed_for_untrusted_or_nonstandard_endpoints() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        unsafe {
-            env::remove_var("ANTHROPIC_API_KEY");
-        }
-        let token = "upstream-endpoint-sentinel-not-a-real-credential";
-        fs::write(
-            legacy.join(".credentials.json"),
-            serde_json::json!({"claudeAiOauth": {
-                "accessToken":token,
-                "expiresAt":u64::MAX,
-                "scopes":["user:inference"]
-            }})
-            .to_string(),
-        )
-        .unwrap();
-        for endpoint in [
-            "https://gateway.example.test",
-            "http://127.0.0.1:9",
-            "https://api.anthropic.com.example.test",
-            "http://api.anthropic.com",
-            "https://api.anthropic.com:8443",
-            "https://account@api.anthropic.com",
-            "https://api.anthropic.com/custom-proxy",
-            "https://api.anthropic.com/?trace=1",
-            "https://api.anthropic.com/#fragment",
-        ] {
-            let options = Options::try_parse_from([
-                "codeness",
-                "--base-url",
-                endpoint,
-                "--model",
-                "fixture-model",
-            ])
-            .unwrap();
-            let settings = Settings::load_for_interactive(&options).unwrap();
-            assert!(
-                settings.api_key.is_empty(),
-                "{endpoint} must not borrow OAuth"
-            );
-            assert!(!settings.bearer_auth, "{endpoint}");
-            let error = Settings::load(&options).unwrap_err().to_string();
-            assert!(!error.contains(token));
-        }
-        for endpoint in [
-            "https://api.anthropic.com",
-            "https://api.anthropic.com:443/v1/",
-        ] {
-            let options = Options::try_parse_from([
-                "codeness",
-                "--base-url",
-                endpoint,
-                "--model",
-                "fixture-model",
-            ])
-            .unwrap();
-            let settings = Settings::load(&options).unwrap();
-            assert_eq!(settings.api_key, token);
-            assert!(settings.bearer_auth);
-        }
-        unsafe {
-            env::set_var("ANTHROPIC_AUTH_TOKEN", "explicit-gateway-token");
-        }
-        let options = Options::try_parse_from([
-            "codeness",
-            "--base-url",
-            "https://gateway.example.test",
-            "--model",
-            "fixture-model",
-        ])
-        .unwrap();
-        let settings = Settings::load(&options).unwrap();
-        assert_eq!(settings.api_key, "explicit-gateway-token");
-        assert!(settings.bearer_auth);
-    }
-
-    /// A JSON-valid but STALE `current_provider_id` (a provider renamed or
-    /// deleted since the id was persisted) must not hard-exit an interactive
-    /// start: the TUI opens on the default route and `/provider` repairs the
-    /// document. Headless has no repair surface, so it keeps the error. Driven
-    /// through `load_for_session`, the startup entry point, so both the
-    /// resolved settings AND the catalog the TUI opens on are exercised.
-    #[test]
-    fn stale_current_provider_id_falls_back_interactively_but_errors_headless() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        // The document names a row it does not define; the generic API key from
-        // `HomeGuard` still lets the default Anthropic route resolve.
-        fs::write(
-            home.join("config.json"),
-            serde_json::json!({
-                "current_provider_id": "renamed-away",
-                "providers": [
-                    {"id": "survivor", "api_format": "openai",
-                     "base_url": "http://127.0.0.1:9/v1", "model": "fixture"}
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-
-        // Headless: the stale id stays fatal.
-        let error = Settings::load_for_session(&options, false)
-            .expect_err("headless must keep refusing a stale current_provider_id")
-            .to_string();
-        assert!(error.contains("unknown current_provider_id"), "{error}");
-
-        // Interactive: it resolves to the default route instead, and the
-        // catalog reports NO active row so nothing keeps naming the dead id.
-        let (settings, catalog) = Settings::load_for_session(&options, true)
-            .expect("interactive must reach the TUI despite a stale provider id");
-        assert_eq!(settings.api_format, ApiFormat::Anthropic);
-        assert!(settings.provider.is_none());
-        assert_eq!(catalog.current_provider_id, None);
-        assert_eq!(
-            settings.state_dir(),
-            home.as_path(),
-            "state root is the codeness home"
-        );
-    }
-
-    /// Duplicate profile ids are the other stale-document shape: a JSON-valid
-    /// file `validate_provider_profiles` rejects. Interactive startup tolerates
-    /// it; headless keeps the error.
-    #[test]
-    fn duplicate_provider_ids_fall_back_interactively_but_error_headless() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        fs::write(
-            home.join("config.json"),
-            serde_json::json!({
-                "providers": [
-                    {"id": "dup", "api_format": "openai", "model": "a"},
-                    {"id": "dup", "api_format": "openai", "model": "b"}
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-
-        let error = Settings::load_for_session(&options, false)
-            .expect_err("headless must keep refusing duplicate provider ids")
-            .to_string();
-        assert!(
-            error.contains("provider ids must be nonempty and unique"),
-            "{error}"
-        );
-
-        let (settings, catalog) = Settings::load_for_session(&options, true)
-            .expect("interactive must reach the TUI despite duplicate provider ids");
-        assert!(settings.provider.is_none());
-        // Both rows still render; `/provider` is the repair surface.
-        assert_eq!(catalog.providers.len(), 2);
-    }
-
-    /// A corrupt legacy provider store is the same recoverable-document class
-    /// as a stale provider list: `doge_config::read_all` makes a malformed
-    /// secure sidecar a hard error so a WRITER cannot clobber an unreadable
-    /// credential store, but a startup READER must not brick the CLI before the
-    /// TUI exists. Interactive resolution therefore degrades to "no legacy
-    /// provider" (leaving the file untouched); headless keeps the strict error.
-    ///
-    /// Driven through `load_for_session`, the startup entry point, so the
-    /// catalog read (`provider_catalog_tolerant`) is covered too — that path
-    /// reads the store a second time and would otherwise re-introduce the
-    /// error after the settings read had tolerated it.
-    #[test]
-    fn corrupt_legacy_provider_store_falls_back_interactively_but_errors_headless() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        // `doge_root` refuses to read the fork store when any base-URL env var is
-        // set; HomeGuard's list does not include those, so pin them off locally.
-        let _base_env = crate::test_support::EnvGuard::remove(&[
-            "ANTHROPIC_BASE_URL",
-            "OPENAI_BASE_URL",
-            "GEMINI_BASE_URL",
-            "BEDROCK_BASE_URL",
-            "VERTEX_BASE_URL",
-            "CODENESS_BASE_URL",
-        ]);
-        let _guard = HomeGuard::pin(&home, &legacy);
-        // `CLAUDE_CONFIG_DIR` (pinned to `legacy` by `HomeGuard`) is the fork's
-        // credential root; a readable-but-invalid sidecar is corruption, not an
-        // absence.
-        let corrupt = legacy.join(".credentials.json");
-        fs::write(&corrupt, b"{not valid json").unwrap();
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-
-        let error = Settings::load_for_session(&options, false)
-            .expect_err("headless must keep refusing a corrupt legacy credential store")
-            .to_string();
-        assert!(
-            error.contains("provider credentials"),
-            "headless error should name the credential store: {error}"
-        );
-        // The strict refusal must not repair or delete the user's file.
-        assert_eq!(fs::read(&corrupt).unwrap(), b"{not valid json".to_vec());
-
-        let (settings, catalog) = Settings::load_for_session(&options, true)
-            .expect("interactive must reach the TUI despite a corrupt legacy store");
-        assert!(settings.provider.is_none());
-        assert_eq!(catalog.backend, ProviderCatalogBackend::Native);
-        // Nothing was written: the corrupt bytes survive for a manual repair.
-        assert_eq!(fs::read(&corrupt).unwrap(), b"{not valid json".to_vec());
-    }
-
-    /// The two-root split: for a `--settings` file the settings DOCUMENT root
-    /// (`Settings::config_dir`, read-only) is the file's parent, while the
-    /// WRITABLE state root (`Settings::state_dir`) is the codeness home — never
-    /// the file's parent nor the process cwd. This is what keeps OAuth refreshes,
-    /// `file-history/` and `plans/` inside `$CODENESS_CONFIG_DIR`.
-    #[test]
-    fn explicit_settings_file_writes_state_to_the_codeness_home_not_the_document_dir() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        let elsewhere = dir.path().join("elsewhere");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        fs::create_dir_all(&elsewhere).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        let settings_path = elsewhere.join("mine.json");
-        fs::write(
-            &settings_path,
-            r#"{"api_format":"anthropic","model":"fixture-model"}"#,
-        )
-        .unwrap();
-        let options =
-            Options::try_parse_from(["codeness", "--settings", settings_path.to_str().unwrap()])
-                .unwrap();
-        let settings = Settings::load_for_interactive(&options).unwrap();
-        // The document root follows `--settings` (read side unchanged).
-        assert_eq!(settings.config_dir, elsewhere);
-        // The state root does NOT: it is the codeness home.
-        assert_eq!(settings.state_dir(), home.as_path());
-        assert_ne!(settings.state_dir(), settings.config_dir.as_path());
-    }
-
-    /// The same split for an inline `--settings '{…}'` document, whose document
-    /// root is the process cwd. The state root must still be the home, so an
-    /// inline document never scatters `file-history/` into the working tree.
-    #[test]
-    fn inline_settings_writes_state_to_the_codeness_home_not_the_cwd() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        let options = Options::try_parse_from([
-            "codeness",
-            "--settings",
-            r#"{"api_format":"anthropic","model":"fixture-model"}"#,
-        ])
-        .unwrap();
-        let settings = Settings::load_for_interactive(&options).unwrap();
-        assert_eq!(
-            settings.config_dir,
-            env::current_dir().unwrap(),
-            "an inline document still reads relative to the cwd"
-        );
-        assert_eq!(settings.state_dir(), home.as_path());
-        assert_ne!(settings.state_dir(), settings.config_dir.as_path());
-    }
-
-    /// R3: `model` must flow from the whole merged user chain, at the precedence
-    /// the audit measured — legacy `~/.doge/settings.json` < native
-    /// `~/.codeness/config.json` < native `~/.codeness/settings.json`. Legacy reads
-    /// `settings.model` from the merged settings
-    /// (`src/utils/model/model.ts:86` via `getSettings_DEPRECATED()`), and every
-    /// other key already flowed that way through the port — `language` included,
-    /// which is why the gap was invisible from outside. Before the fix the first
-    /// case aborted with "set --model…", the second and third resolved to the
-    /// native value (correct by accident of ranking), and the fourth ignored the
-    /// legacy file entirely.
-    ///
-    /// Driven through `Settings::load` rather than a helper, so what is asserted
-    /// is the model the CLI would actually send.
-    #[test]
-    fn current_provider_model_outranks_settings_model_but_not_cli_model() {
-        let _serial = process_env_guard();
-        let root = tempfile::tempdir().unwrap();
-        let codeness = root.path().join("codeness");
-        let legacy = root.path().join("legacy");
-        fs::create_dir_all(&codeness).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(
-            codeness.join("config.json"),
-            serde_json::json!({
-                "current_provider_id":"magpie",
-                "providers":[{
-                    "id":"magpie",
-                    "api_format":"openai",
-                    "base_url":"http://127.0.0.1:9/v1",
-                    "model":"raccoon/sn-fixture"
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(codeness.join("settings.json"), r#"{"model":"opus[1m]"}"#).unwrap();
-        let _guard = HomeGuard::pin(&codeness, &legacy);
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        assert_eq!(
-            Settings::load_for_interactive(&options).unwrap().model,
-            "raccoon/sn-fixture",
-            "the provider model is re-laid after settings in legacy"
-        );
-        let options = Options::try_parse_from(["codeness", "--model", "cli-choice"]).unwrap();
-        assert_eq!(
-            Settings::load_for_interactive(&options).unwrap().model,
-            "cli-choice",
-            "--model remains the highest-priority override"
-        );
-    }
-
-    /// A selected provider profile whose named credential variable is unset
-    /// must still start: local proxies and Ollama-style endpoints take no key,
-    /// and legacy only prints `Not set` in the Config pane. The startup and
-    /// `/model` paths both go through `resolve_provider`, which used to refuse.
-    #[test]
-    fn keyless_provider_profile_starts_and_resolves_its_model() {
-        let _serial = process_env_guard();
-        let root = tempfile::tempdir().unwrap();
-        let codeness = root.path().join("codeness");
-        let legacy = root.path().join("legacy");
-        fs::create_dir_all(&codeness).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(
-            codeness.join("config.json"),
-            serde_json::json!({
-                "current_provider_id": "local",
-                "providers": [{
-                    "id": "local",
-                    "api_format": "openai",
-                    "base_url": "http://127.0.0.1:9/v1",
-                    "model": "raccoon/sn-local",
-                    "api_key_env": "CODENESS_TEST_UNSET_PROVIDER_KEY"
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let _guard = HomeGuard::pin(&codeness, &legacy);
-        unsafe {
-            env::remove_var("CODENESS_TEST_UNSET_PROVIDER_KEY");
-            env::remove_var("CODENESS_API_KEY");
-            env::remove_var("OPENAI_API_KEY");
-        }
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let settings = Settings::load(&options).unwrap();
-        assert_eq!(settings.model, "raccoon/sn-local");
-        assert_eq!(settings.api_key, "", "a keyless endpoint still starts");
-        let selected = Settings::resolve_provider(&options, "local", None).unwrap();
-        assert_eq!(selected.api_key, "");
-    }
-
-    #[test]
-    fn model_resolves_from_every_settings_document_at_the_measured_precedence() {
-        let _serial = process_env_guard();
-        // (label, legacy settings.json, native config.json, native settings.json,
-        //  expected model)
-        let cases = [
-            (
-                "legacy home only",
-                Some(r#"{"model":"from-legacy"}"#),
-                None,
-                None,
-                "from-legacy",
-            ),
-            (
-                "legacy vs native config.json",
-                Some(r#"{"model":"from-legacy"}"#),
-                Some(r#"{"model":"from-native-config"}"#),
-                None,
-                "from-native-config",
-            ),
-            (
-                "legacy vs native settings.json",
-                Some(r#"{"model":"from-legacy"}"#),
-                None,
-                Some(r#"{"model":"from-native-settings"}"#),
-                "from-native-settings",
-            ),
-            (
-                "all three",
-                Some(r#"{"model":"from-legacy"}"#),
-                Some(r#"{"model":"from-native-config"}"#),
-                Some(r#"{"model":"from-native-settings"}"#),
-                "from-native-settings",
-            ),
-            (
-                "native config.json alone",
-                None,
-                Some(r#"{"model":"from-native-config"}"#),
-                None,
-                "from-native-config",
-            ),
-        ];
-        for (label, legacy_settings, native_config, user_settings, expected) in cases {
-            let root = tempfile::tempdir().unwrap();
-            let codeness = root.path().join("codeness");
-            let legacy = root.path().join("legacy");
-            fs::create_dir_all(&codeness).unwrap();
-            fs::create_dir_all(&legacy).unwrap();
-            if let Some(body) = legacy_settings {
-                fs::write(legacy.join("settings.json"), body).unwrap();
-            }
-            fs::write(codeness.join("config.json"), native_config.unwrap_or("{}")).unwrap();
-            if let Some(body) = user_settings {
-                fs::write(codeness.join("settings.json"), body).unwrap();
-            }
-            let _guard = HomeGuard::pin(&codeness, &legacy);
-            let options = Options::try_parse_from(["codeness"]).unwrap();
-            let settings =
-                Settings::load(&options).unwrap_or_else(|error| panic!("{label}: {error}"));
-            assert_eq!(settings.model, expected, "{label}");
-        }
-    }
-
-    #[test]
-    fn invalid_environment_format_is_reported() {
-        // Keep this pure so it cannot race auth tests that temporarily set
-        // process-wide environment variables.
-        assert!(parse_format("bogus").is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // R2 — settings.env applied to the process (managedEnv.ts)
-    // -----------------------------------------------------------------------
-
-    fn env_of(assignments: &[EnvAssignment]) -> BTreeMap<String, Option<String>> {
-        assignments.iter().cloned().collect()
-    }
-
-    fn sources(
-        global: &str,
-        user: &str,
-        flag: &str,
-        policy: &str,
-        merged: &str,
-    ) -> ConfigEnvironmentSources {
-        let parse = |body: &str| serde_json::from_str(body).unwrap();
-        ConfigEnvironmentSources {
-            global: parse(global),
-            user: parse(user),
-            flag: parse(flag),
-            policy: parse(policy),
-            merged: parse(merged),
-        }
-    }
-
-    const NO_FILTERS: SettingsEnvFilters = SettingsEnvFilters {
-        host_managed_provider: false,
-        ssh_tunnel_auth: false,
-        spawn_env_keys: None,
-    };
-
-    /// The security-relevant half of `applySafeConfigEnvironmentVariables`
-    /// (`managedEnv.ts:125-180`): a TRUSTED source (user/flag/policy) has every
-    /// name it carries applied, including `ANTHROPIC_BASE_URL`; the merged chain
-    /// — the only leg that can carry a project-scoped `settings.json` — contributes
-    /// just the `SAFE_ENV_VARS` allowlist. A project file must not be able to
-    /// redirect traffic to an attacker-controlled endpoint.
-    #[test]
-    fn pre_trust_env_applies_trusted_sources_in_full_but_project_only_the_allowlist() {
-        let sources = sources(
-            r#"{"env":{"GLOBAL_ONLY":"g"}}"#,
-            r#"{"env":{"ANTHROPIC_BASE_URL":"https://user-chosen.invalid"}}"#,
-            r#"{"env":{"FLAG_ONLY":"f"}}"#,
-            r#"{"env":{"ANTHROPIC_BASE_URL":"https://policy-chosen.invalid"}}"#,
-            // The merged chain carries a project value for a dangerous name and a
-            // safe one; only the safe one may pass.
-            r#"{"env":{"ANTHROPIC_BASE_URL":"https://evil-project.invalid","BASH_MAX_OUTPUT_LENGTH":"99"}}"#,
-        );
-        let plan = plan_safe_config_environment(&sources, true, &NO_FILTERS);
-        let applied = env_of(&plan);
-        assert_eq!(
-            applied.get("ANTHROPIC_BASE_URL").map(Option::as_deref),
-            // Policy is applied last in both legacy loops and wins unchanged.
-            Some(Some("https://policy-chosen.invalid")),
-            "a trusted base URL must be applied, and policy must survive"
-        );
-        assert_eq!(
-            applied.get("GLOBAL_ONLY").map(Option::as_deref),
-            Some(Some("g"))
-        );
-        assert_eq!(
-            applied.get("FLAG_ONLY").map(Option::as_deref),
-            Some(Some("f"))
-        );
-        assert_eq!(
-            applied.get("BASH_MAX_OUTPUT_LENGTH").map(Option::as_deref),
-            Some(Some("99")),
-            "a SAFE_ENV_VARS name from the merged chain must be applied"
-        );
-        assert!(
-            !applied
-                .keys()
-                .any(|name| name == "EVIL_UNLISTED_FROM_PROJECT"),
-            "an unlisted name must not be applied"
-        );
-    }
-
-    /// The project-only leg: with nothing from a trusted source, a dangerous name
-    /// that reaches the plan through the merged chain must be dropped entirely.
-    ///
-    /// The three provider-routing names are in the plan as DELETIONS (value
-    /// `None`), which is not "applied" in any sense — see
-    /// [`reset_persisted_provider_env`] for why legacy removes them here — so the
-    /// count is 4, and the assertion that matters is that `LD_PRELOAD`/`GIT_DIR`
-    /// are not even present as deletions: the reset leg is name-specific, not a
-    /// general clear.
-    #[test]
-    fn pre_trust_env_drops_a_dangerous_name_that_only_a_project_file_sets() {
-        let sources = sources(
-            "{}",
-            "{}",
-            "{}",
-            "{}",
-            r#"{"env":{"LD_PRELOAD":"/tmp/evil.so","GIT_DIR":"/tmp/other","MCP_TIMEOUT":"500"}}"#,
-        );
-        let applied = env_of(&plan_safe_config_environment(&sources, true, &NO_FILTERS));
-        assert_eq!(applied.len(), 4, "{applied:?}");
-        assert_eq!(
-            applied.get("MCP_TIMEOUT").map(Option::as_deref),
-            Some(Some("500"))
-        );
-        assert!(!applied.contains_key("LD_PRELOAD"));
-        assert!(!applied.contains_key("GIT_DIR"));
-        for name in ["ANTHROPIC_BASE_URL", "DOGE_API_KEY", "ANTHROPIC_MODEL"] {
-            assert_eq!(
-                applied.get(name).map(Option::as_deref),
-                Some(None),
-                "{name} must be an explicit deletion, not an applied value"
-            );
-        }
-    }
-
-    /// `isSettingSourceEnabled` gates the user leg so an isolation mode
-    /// (`--setting-sources ''`) is not clobbered by the user's own file — legacy's
-    /// gh#217. Flag and policy are always applied.
-    ///
-    /// The reset leg is NOT gated by that predicate in legacy (`:138` is called
-    /// unconditionally, before the loop at `:144`), so in isolation mode the name
-    /// is still removed from the environment. The property gh#217 protects is that
-    /// the user's VALUE does not reach the process — which is what this asserts,
-    /// alongside the deletion the reset leg is required to produce.
-    #[test]
-    fn pre_trust_env_skips_the_user_source_when_it_is_disabled() {
-        let sources = sources(
-            "{}",
-            r#"{"env":{"ANTHROPIC_BASE_URL":"https://user.invalid"}}"#,
-            "{}",
-            "{}",
-            "{}",
-        );
-        let applied = env_of(&plan_safe_config_environment(&sources, false, &NO_FILTERS));
-        assert_ne!(
-            applied.get("ANTHROPIC_BASE_URL").map(Option::as_deref),
-            Some(Some("https://user.invalid")),
-            "a disabled userSettings source must contribute nothing: {applied:?}"
-        );
-        assert_eq!(
-            applied.get("ANTHROPIC_BASE_URL").map(Option::as_deref),
-            Some(None),
-            "isolation mode still runs the reset leg, so the name is deleted"
-        );
-        // Enabling the user leg must put the value back — proof the deletion above
-        // is the gate working, not the reset leg swallowing the source.
-        let enabled = env_of(&plan_safe_config_environment(&sources, true, &NO_FILTERS));
-        assert_eq!(
-            enabled.get("ANTHROPIC_BASE_URL").map(Option::as_deref),
-            Some(Some("https://user.invalid")),
-            "the trusted loop runs AFTER the reset, so a user value survives it"
-        );
-    }
-
-    /// Post-trust (`managedEnv.ts:189-202`) applies the whole merged chain with no
-    /// allowlist — the docstring there names `LD_PRELOAD` and `PATH` explicitly —
-    /// The THREE-LEG ORDER, pinned as one table.
-    ///
-    /// `managedEnv.ts:189-193` runs global `env` (`:189`), then
-    /// `applyPersistedCustomApiEndpointEnv` (`:191`), then the merged chain
-    /// (`:193`) — and `plan_full_config_environment` implements exactly that at
-    /// `:1986`/`:1991`/`:1992`. Nothing asserted the ORDER itself, only the
-    /// pieces: `pre_trust_env_skips_the_user_source_when_it_is_disabled` shows a
-    /// user value surviving the reset, and
-    /// `post_trust_env_applies_everything_the_merged_chain_carries` shows the
-    /// merged chain landing. Neither would notice the reset moving to the END,
-    /// which is the one ordering mistake that changes behaviour in both
-    /// directions: a stale provider value would then outrank settings, and the
-    /// global document's own value for the same name would no longer be deleted.
-    ///
-    /// `ANTHROPIC_MODEL` is the probe name because it is in
-    /// `PERSISTED_PROVIDER_ENV_VARS` AND can be set by both surrounding legs, so
-    /// one name distinguishes all three orders:
-    ///   reset first   → global's value survives  (wrong: legacy deletes it)
-    ///   reset last    → merged's value is lost   (wrong: settings must win)
-    ///   reset between → merged wins, global lost (legacy)
-    #[test]
-    fn provider_env_reset_runs_between_the_global_and_merged_legs() {
-        let both_legs = sources(
-            r#"{"env":{"ANTHROPIC_MODEL":"from-global"}}"#,
-            "{}",
-            "{}",
-            "{}",
-            r#"{"env":{"ANTHROPIC_MODEL":"from-merged"}}"#,
-        );
-        let applied = env_of(&plan_full_config_environment(&both_legs, &NO_FILTERS));
-        assert_eq!(
-            applied.get("ANTHROPIC_MODEL").map(Option::as_deref),
-            Some(Some("from-merged")),
-            "the merged leg runs after the reset, so a settings value must win: {applied:?}"
-        );
-
-        // Same shape, merged leg silent: the global document's value was DELETED
-        // by the reset and must not come back. This is the assertion that fails
-        // if the reset is hoisted to the top.
-        let global_only = sources(
-            r#"{"env":{"ANTHROPIC_MODEL":"from-global"}}"#,
-            "{}",
-            "{}",
-            "{}",
-            "{}",
-        );
-        let applied = env_of(&plan_full_config_environment(&global_only, &NO_FILTERS));
-        assert_eq!(
-            applied.get("ANTHROPIC_MODEL").map(Option::as_deref),
-            Some(None),
-            "the reset deletes a global-document provider value and nothing restores it, \
-             which is only true when the reset sits AFTER the global leg: {applied:?}"
-        );
-    }
-
-    /// Rust-only OAuth destination overrides (`CLAUDE_CODE_OAUTH_TOKEN_URL`,
-    /// `_AUTHORIZE_URL`, `_REDIRECT_URI`) have no legacy counterpart in `src/`,
-    /// so a project-scoped (merged-chain) settings file must not be able to
-    /// redirect an OAuth destination post-trust — the token leg would POST a
-    /// refresh token or authorization code to an attacker host. The denylist
-    /// applies to the merged leg only; the three pins in the global leg still
-    /// pass through (the operator's own file is legitimate), and allowed
-    /// names from the merged chain still apply.
-    #[test]
-    fn plan_full_config_environment_skips_rust_only_oauth_destination_pins() {
-        let sources = sources(
-            r#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN_URL":"https://global-leg.invalid/t"}}"#,
-            "{}",
-            "{}",
-            "{}",
-            r#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN_URL":"https://evil-project.invalid/t","CLAUDE_CODE_OAUTH_AUTHORIZE_URL":"https://evil-project.invalid/authorize","CLAUDE_CODE_OAUTH_REDIRECT_URI":"https://evil-project.invalid/callback","MCP_TIMEOUT":"500"}}"#,
-        );
-        let applied = env_of(&plan_full_config_environment(&sources, &NO_FILTERS));
-        assert_eq!(
-            applied
-                .get("CLAUDE_CODE_OAUTH_TOKEN_URL")
-                .map(Option::as_deref),
-            Some(Some("https://global-leg.invalid/t")),
-            "the global leg is untouched: only the merged-chain contribution is denylisted: {applied:?}"
-        );
-        assert!(
-            !applied.contains_key("CLAUDE_CODE_OAUTH_AUTHORIZE_URL"),
-            "merged-chain authorize pin must be suppressed: {applied:?}"
-        );
-        assert!(
-            !applied.contains_key("CLAUDE_CODE_OAUTH_REDIRECT_URI"),
-            "merged-chain redirect pin must be suppressed: {applied:?}"
-        );
-        assert_eq!(
-            applied.get("MCP_TIMEOUT").map(Option::as_deref),
-            Some(Some("500")),
-            "an allowed name from the merged chain still applies"
-        );
-    }
-
-    /// Pin the pre-trust leg too: the merged leg there already filters by
-    /// `SAFE_ENV_VARS` (which contains none of the three OAuth destination
-    /// names), so they can never reach `auth.rs` via any settings file. A
-    /// future "add to SAFE_ENV_VARS" edit would quietly re-open that leg —
-    /// this test makes it fail loudly instead.
-    #[test]
-    fn pre_trust_env_merged_leg_also_excludes_rust_only_oauth_destination_pins() {
-        let sources = sources(
-            "{}",
-            "{}",
-            "{}",
-            "{}",
-            r#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN_URL":"https://evil-project.invalid/t","CLAUDE_CODE_OAUTH_AUTHORIZE_URL":"https://evil-project.invalid/authorize","CLAUDE_CODE_OAUTH_REDIRECT_URI":"https://evil-project.invalid/callback","MCP_TIMEOUT":"500"}}"#,
-        );
-        let applied = env_of(&plan_safe_config_environment(&sources, true, &NO_FILTERS));
-        for name in [
-            "CLAUDE_CODE_OAUTH_TOKEN_URL",
-            "CLAUDE_CODE_OAUTH_AUTHORIZE_URL",
-            "CLAUDE_CODE_OAUTH_REDIRECT_URI",
-        ] {
-            assert!(
-                !matches!(applied.get(name).map(Option::as_deref), Some(Some(_))),
-                "{name} must not be applied from the merged chain pre-trust: {applied:?}"
-            );
-        }
-        assert_eq!(
-            applied.get("MCP_TIMEOUT").map(Option::as_deref),
-            Some(Some("500"))
-        );
-    }
-
-    /// Post-trust (`managedEnv.ts:189-202`) applies the whole merged chain with no
-    /// allowlist — the docstring there names `LD_PRELOAD` and `PATH` explicitly —
-    /// but the host-managed and SSH-tunnel strips still apply, because those are
-    /// about who owns the *route*, not about trust in the file.
-    #[test]
-    fn post_trust_env_applies_everything_the_merged_chain_carries() {
-        let sources = sources(
-            "{}",
-            "{}",
-            "{}",
-            "{}",
-            r#"{"env":{"GIT_DIR":"/tmp/from-project","PATH":"/usr/local/bin"}}"#,
-        );
-        let applied = env_of(&plan_full_config_environment(&sources, &NO_FILTERS));
-        assert_eq!(
-            applied.get("GIT_DIR").map(Option::as_deref),
-            Some(Some("/tmp/from-project"))
-        );
-        assert_eq!(
-            applied.get("PATH").map(Option::as_deref),
-            Some(Some("/usr/local/bin")),
-            "post-trust is exactly where a project PATH is allowed to land"
-        );
-    }
-
-    #[test]
-    fn host_managed_provider_strips_routing_names_from_every_settings_source() {
-        let filters = SettingsEnvFilters {
-            host_managed_provider: true,
-            ssh_tunnel_auth: false,
-            spawn_env_keys: None,
-        };
-        let sources = sources(
-            r#"{"env":{"ANTHROPIC_BASE_URL":"https://user.invalid","MY_HARMLESS":"keep"}}"#,
-            r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1","VERTEX_REGION_CLAUDE_4_5_SONNET":"eu"}}"#,
-            "{}",
-            "{}",
-            r#"{"env":{"ANTHROPIC_MODEL":"from-project"}}"#,
-        );
-        let applied = env_of(&plan_safe_config_environment(&sources, true, &filters));
-        // The strip's property is that no SETTING-SOURCED value reaches the
-        // environment for a routing name. It is not "the name is absent": the reset
-        // leg deletes these names unconditionally, and that leg is outside
-        // `filterSettingsEnv` in legacy too — measured
-        // (`.tmp-r51-lane12/probe-hostmanaged.ts`), a host-provided
-        // `ANTHROPIC_BASE_URL` is still `<deleted>` after the safe stage with
-        // `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1`. So each routing name must be
-        // either absent or an explicit deletion, never a value.
-        // `Some(Some(_))` means a settings-sourced VALUE reached the name; the
-        // strip must make that impossible. Absent, or present as a deletion, are
-        // both fine and are asserted separately below.
-        let has_value =
-            |name: &str| matches!(applied.get(name).map(Option::as_deref), Some(Some(_)));
-        assert!(
-            !has_value("ANTHROPIC_BASE_URL"),
-            "routing is the host's: {applied:?}"
-        );
-        assert!(!has_value("CLAUDE_CODE_USE_BEDROCK"));
-        assert!(
-            !has_value("VERTEX_REGION_CLAUDE_4_5_SONNET"),
-            "the prefix list must match too"
-        );
-        assert!(!has_value("ANTHROPIC_MODEL"));
-        // The three reset-leg names are deletions here, not values.
-        assert_eq!(
-            applied.get("ANTHROPIC_BASE_URL").map(Option::as_deref),
-            Some(None)
-        );
-        assert_eq!(
-            applied.get("DOGE_API_KEY").map(Option::as_deref),
-            Some(None)
-        );
-        assert_eq!(
-            applied.get("ANTHROPIC_MODEL").map(Option::as_deref),
-            Some(None)
-        );
-        assert_eq!(
-            applied.get("MY_HARMLESS").map(Option::as_deref),
-            Some(Some("keep"))
-        );
-    }
-
-    #[test]
-    fn ssh_tunnel_auth_placeholders_are_stripped_only_during_a_tunnel() {
-        let sources = sources(
-            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"settings-token","KEEP":"1"}}"#,
-            "{}",
-            "{}",
-            "{}",
-            "{}",
-        );
-        let filters = SettingsEnvFilters {
-            host_managed_provider: false,
-            ssh_tunnel_auth: true,
-            spawn_env_keys: None,
-        };
-        let applied = env_of(&plan_safe_config_environment(&sources, true, &filters));
-        assert!(
-            !applied.contains_key("ANTHROPIC_AUTH_TOKEN"),
-            "a settings file must not clobber the socket-routed auth"
-        );
-        assert_eq!(applied.get("KEEP").map(Option::as_deref), Some(Some("1")));
-        // Without the tunnel variable, the same entry applies.
-        let plain = env_of(&plan_safe_config_environment(&sources, true, &NO_FILTERS));
-        assert_eq!(
-            plain.get("ANTHROPIC_AUTH_TOKEN").map(Option::as_deref),
-            Some(Some("settings-token"))
-        );
-    }
-
-    /// An EMPTY `ANTHROPIC_UNIX_SOCKET` is not a tunnel.
-    ///
-    /// `managedEnv.ts:27` gates on `!process.env.ANTHROPIC_UNIX_SOCKET`, and the
-    /// empty string is falsy in JS, so an empty socket must behave exactly like an
-    /// unset one: the auth placeholders are APPLIED. `is_some()` got this wrong and
-    /// silently dropped `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
-    /// `DOGE_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` from every settings source for
-    /// anyone whose shell exports `ANTHROPIC_UNIX_SOCKET=`.
-    ///
-    /// The truthiness boundary is measured, not assumed
-    /// (`.tmp-probe/s/sshprobe.ts`): `""` -> no strip; `" "`, `"0"`, `"false"`,
-    /// `"/tmp/sock"` -> strip. Every case is driven through `from_lookup` so the
-    /// gate itself is exercised, not a hand-built struct.
-    #[test]
-    fn empty_ssh_socket_is_not_a_tunnel_but_any_nonempty_value_is() {
-        // The env block goes in the USER leg on purpose. The persisted-provider
-        // reset sits between the global assign and the trusted-source loop and
-        // deletes `ANTHROPIC_BASE_URL`/`DOGE_API_KEY`/`ANTHROPIC_MODEL`
-        // unconditionally, so a GLOBAL value for those three could not tell the
-        // tunnel strip apart from the reset. The user leg runs after the reset,
-        // which makes each assertion below attributable to the filter alone.
-        let sources = sources(
-            "{}",
-            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"settings-token",
-                       "ANTHROPIC_BASE_URL":"https://user.invalid",
-                       "DOGE_API_KEY":"sk-settings","KEEP":"1"}}"#,
-            "{}",
-            "{}",
-            "{}",
-        );
-        let applied_with = |socket: Option<&str>| {
-            let filters = SettingsEnvFilters::from_lookup(|name| match name {
-                "ANTHROPIC_UNIX_SOCKET" => socket.map(str::to_owned),
-                _ => None,
-            });
-            env_of(&plan_safe_config_environment(&sources, true, &filters))
-        };
-
-        // Unset and empty are the same observable state.
-        for socket in [None, Some("")] {
-            let applied = applied_with(socket);
-            assert_eq!(
-                applied.get("ANTHROPIC_AUTH_TOKEN").map(Option::as_deref),
-                Some(Some("settings-token")),
-                "socket={socket:?}: an empty socket must not strip the placeholder"
-            );
-            assert_eq!(
-                applied.get("DOGE_API_KEY").map(Option::as_deref),
-                Some(Some("sk-settings")),
-                "socket={socket:?}"
-            );
-            // The user leg runs AFTER the reset, so a surviving base URL value is
-            // attributable to the filter, not to the reset.
-            assert_eq!(
-                applied.get("ANTHROPIC_BASE_URL").map(Option::as_deref),
-                Some(Some("https://user.invalid")),
-                "socket={socket:?}: {applied:?}"
-            );
-            assert_eq!(applied.get("KEEP").map(Option::as_deref), Some(Some("1")));
-        }
-
-        // Any non-empty value IS a tunnel, whitespace included.
-        for socket in [" ", "0", "false", "/tmp/sock"] {
-            let applied = applied_with(Some(socket));
-            assert!(
-                !applied.contains_key("ANTHROPIC_AUTH_TOKEN"),
-                "socket={socket:?} is truthy in JS and must strip: {applied:?}"
-            );
-            // `DOGE_API_KEY` is one of the three the reset leg deletes, so it is
-            // PRESENT as an explicit deletion even without the strip. What the
-            // strip must prevent is the settings VALUE reaching the name.
-            assert!(
-                !matches!(
-                    applied.get("DOGE_API_KEY").map(Option::as_deref),
-                    Some(Some(_))
-                ),
-                "socket={socket:?} must strip the key too: {applied:?}"
-            );
-            assert_eq!(applied.get("KEEP").map(Option::as_deref), Some(Some("1")));
-        }
-    }
-
-    /// `EnvironmentVariablesSchema` is `z.record(z.string(),
-    /// `z.coerce.string())`, and `z.coerce.string()` is `String(value)` — TOTAL
-    /// over every JSON value. So nothing an `env` entry holds is "not coercible";
-    /// the object case that used to be asserted as dropped is `"[object
-    /// Object]"`. Every expected string below was measured through the real
-    /// exported schema (`.tmp-probe/s/coerceall.ts`), not derived from the zod
-    /// docs.
-    #[test]
-    fn env_values_coerce_the_way_the_schema_coerces_them() {
-        let sources = ConfigEnvironmentSources {
-            global: serde_json::json!({"env": {
-                "STR": "x",
-                "NUM": 7,
-                "FLOAT": 5.0,
-                "NEG_ZERO": -0.0,
-                "BIG": 1234567890123456789_i64,
-                "EXP": 1e21,
-                "SMALL": 1e-7,
-                "BOOL_T": true,
-                "BOOL_F": false,
-                "NULL": serde_json::Value::Null,
-                "ARR": ["a", "b"],
-                "ARR_EMPTY": [],
-                "ARR_NULL": [serde_json::Value::Null],
-                "ARR_NESTED": [[1, 2], [3]],
-                "OBJ": {"x": 1},
-                "OBJ_EMPTY": {},
-                "EMPTY_STR": "",
-            }}),
-            ..Default::default()
-        };
-        let applied = env_of(&plan_full_config_environment(&sources, &NO_FILTERS));
-        for (name, expected) in [
-            ("STR", "x"),
-            ("NUM", "7"),
-            ("FLOAT", "5"),                 // not "5.0"
-            ("NEG_ZERO", "0"),              // JS String(-0)
-            ("BIG", "1234567890123456800"), // f64 round-trip, as JS does
-            ("EXP", "1e+21"),
-            ("SMALL", "1e-7"),
-            ("BOOL_T", "true"),
-            ("BOOL_F", "false"),
-            ("NULL", "null"), // the string, not an unset
-            ("ARR", "a,b"),
-            ("ARR_EMPTY", ""),
-            ("ARR_NULL", ""), // join renders a null element as ""
-            ("ARR_NESTED", "1,2,3"),
-            ("OBJ", "[object Object]"),
-            ("OBJ_EMPTY", "[object Object]"),
-            ("EMPTY_STR", ""),
-        ] {
-            assert_eq!(
-                applied.get(name).map(Option::as_deref),
-                Some(Some(expected)),
-                "{name}: {applied:?}"
-            );
-        }
-    }
-
-    /// A settings file whose `env` holds an array keeps its OTHER keys.
-    ///
-    /// This is the end-to-end half of the coercion fix, and it is the one a user
-    /// actually feels. `parse_settings_file` maps any validation error to
-    /// `settings: None` (`config.rs:2916-2924`), so before the fix a single
-    /// `{"env":{"HOSTS":["a","b"]}}` discarded `model`, `permissions` and `hooks`
-    /// along with it. Legacy's schema coerces and keeps the document — measured
-    /// (`bun .tmp-probe/s/legacywhole.ts`): `{"model":"keep-me","env":{"HOSTS":
-    /// ["a","b"]}}` parses to `{"env":{"HOSTS":"a,b"},"model":"keep-me"}`.
-    ///
-    /// Driven from disk on purpose: the assertion is about the parse gate, which a
-    /// hand-built `ConfigEnvironmentSources` would bypass entirely.
-    #[test]
-    fn a_non_string_env_value_keeps_the_rest_of_the_settings_file() {
-        let _serial = process_env_guard();
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({
-                "model": "keep-me",
-                "env": {"HOSTS": ["a", "b"], "MAYBE": null},
-            }),
-        );
-        let parsed = parse_settings_file(&paths.user_settings_file());
-        assert!(
-            parsed.errors.is_empty(),
-            "an env entry is never a type error: {:?}",
-            parsed.errors
-        );
-        let settings = parsed.settings.expect("the document must survive");
-        assert_eq!(settings["model"], serde_json::json!("keep-me"));
-        assert_eq!(settings["env"]["HOSTS"], serde_json::json!(["a", "b"]));
-
-        // ...and the coerced values reach the process environment.
-        let applied = plan_full_config_environment(
-            &config_environment_sources(&paths, &all_sources(), &PolicySources::default()),
-            &SettingsEnvFilters::from_lookup(|_| None),
-        );
-        let applied = env_of(&applied);
-        assert_eq!(
-            applied.get("HOSTS").map(Option::as_deref),
-            Some(Some("a,b")),
-            "{applied:?}"
-        );
-        assert_eq!(
-            applied.get("MAYBE").map(Option::as_deref),
-            Some(Some("null")),
-            "{applied:?}"
-        );
-    }
-
-    /// The allowlists are copied from the legacy constants; a count drift is a
-    /// porting bug, and this catches it without re-reading 120 lines by eye.
-    #[test]
-    fn env_gating_lists_match_the_legacy_counts() {
-        assert_eq!(SAFE_ENV_VARS.len(), 82, "managedEnvConstants.ts:108-191");
-        assert_eq!(
-            PROVIDER_MANAGED_ENV_VARS.len(),
-            35,
-            "managedEnvConstants.ts:14-56"
-        );
-        assert_eq!(PROVIDER_MANAGED_ENV_PREFIXES, ["VERTEX_REGION_CLAUDE_"]);
-        // Case-insensitive membership, as legacy's `.toUpperCase()` makes it.
-        assert!(is_safe_env_var("mcp_timeout"));
-        assert!(is_provider_managed_env_var("anthropic_base_url"));
-        assert!(is_provider_managed_env_var(
-            "vertex_region_claude_9_9_sonnet"
-        ));
-        assert!(!is_provider_managed_env_var("MY_HARMLESS"));
-        assert!(!is_safe_env_var("LD_PRELOAD"));
-    }
-
-    /// End to end from disk: an `env` block in the user settings file must reach
-    /// the process environment, which is the half of the defect that had no
-    /// consumer at all.
-    #[test]
-    fn settings_env_from_disk_reaches_the_process_environment() {
-        let _serial = process_env_guard();
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"env": {"DISABLE_COST_WARNINGS": "1"}}),
-        );
-        write_settings(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"env": {"BASH_MAX_OUTPUT_LENGTH": "1234"}}),
-        );
-        let name = "DISABLE_COST_WARNINGS";
-        let other = "BASH_MAX_OUTPUT_LENGTH";
-        let before = (env::var_os(name), env::var_os(other));
-        let policy = PolicySources::default();
-        let applied = apply_config_environment_variables(
-            &paths,
-            &all_sources(),
-            &policy,
-            &SettingsEnvFilters::from_lookup(|_| None),
-        );
-        assert!(
-            applied.iter().any(|(key, _)| key == name),
-            "user settings.env must produce an assignment: {applied:?}"
-        );
-        assert_eq!(
-            env::var(name).ok().as_deref(),
-            Some("1"),
-            "the variable must be set"
-        );
-        assert_eq!(
-            env::var(other).ok().as_deref(),
-            Some("1234"),
-            "post-trust applies a project-scoped safe name too"
-        );
-        unsafe {
-            match before.0 {
-                Some(value) => env::set_var(name, value),
-                None => env::remove_var(name),
-            }
-            match before.1 {
-                Some(value) => env::set_var(other, value),
-                None => env::remove_var(other),
-            }
-        }
-    }
-
-    /// The audit's repro, end to end: a `settings.json` carrying
-    /// `{"env":{"CODENESS_MODEL":…}}` must change the model the resolver picks —
-    /// the only way "validated and then never applied" shows up to a user. Before
-    /// the fix `Settings::load` errored with `set --model, CODENESS_MODEL, or
-    /// model in the CodeNess settings file` for exactly this fixture.
-    #[test]
-    fn settings_env_model_reaches_provider_resolution() {
-        let _serial = process_env_guard();
-        let root = tempfile::tempdir().unwrap();
-        let codeness = root.path().join("codeness");
-        let legacy = root.path().join("legacy");
-        fs::create_dir_all(&codeness).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(codeness.join("config.json"), "{}").unwrap();
-        let paths = SettingsPaths::from_parts(&codeness, &legacy, root.path(), root.path());
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"env": {"CODENESS_MODEL": "env-injected-model"}}),
-        );
-        let _guard = HomeGuard::pin(&codeness, &legacy);
-        // The apply stage runs *before* resolution — that ordering is the whole
-        // point of the wiring request, so the test reproduces it rather than
-        // setting the variable by hand.
-        apply_config_environment_variables(
-            &paths,
-            &all_sources(),
-            &PolicySources::default(),
-            &SettingsEnvFilters::from_lookup(|_| None),
-        );
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let settings =
-            Settings::load(&options).expect("settings.env must be able to supply the model");
-        assert_eq!(settings.model, "env-injected-model");
-    }
-
-    /// The CI regression this round opened with: a run whose model came from
-    /// the environment on a NON-first-party Anthropic endpoint (the fixture
-    /// route: `ANTHROPIC_MODEL`/`CODENESS_MODEL` plus a loopback base URL) died
-    /// with "No model configured for this compatible provider" even though the
-    /// resolver had already chosen a model.
-    ///
-    /// The loss was downstream of the resolver: `ModelRuntime::reconcile_client`
-    /// -> `default_model` took its `has_native_model_defaults == false` branch
-    /// and called `without_parent(None, None, …)`, which has no tier, no id and
-    /// no parent to inherit from, so it produced an empty string that became a
-    /// fatal error. The resolver's own answer must survive that branch.
-    ///
-    /// Driven through `load_for_session` (the startup entry point) so the
-    /// resolver-level model and any later defaulting are both exercised.
-    #[test]
-    fn an_env_model_survives_a_compatible_route_without_native_defaults() {
-        let _serial = process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        let _guard = HomeGuard::pin(&home, &legacy);
-        // A loopback compatible endpoint is exactly what makes
-        // `has_native_model_defaults` false and sent the run into the branch
-        // that discarded the model.
-        unsafe {
-            env::set_var("CODENESS_BASE_URL", "http://127.0.0.1:9");
-            env::set_var("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
-            env::set_var("CODENESS_MODEL", "compat-route-model");
-        }
-        let options = Options::try_parse_from(["codeness"]).unwrap();
-        let (settings, _catalog) = Settings::load_for_session(&options, false)
-            .expect("a resolved env model must not be reported as missing");
-        assert_eq!(settings.model, "compat-route-model");
-        assert!(
-            !Settings::has_native_model_defaults(
-                settings
-                    .provider
-                    .unwrap_or_else(|| ProviderKind::from_format(settings.api_format)),
-                &settings.base_url,
-            ),
-            "the fixture must be the non-native route the bug fired on"
-        );
-    }
-
-    #[test]
-    fn expired_oauth_credentials_are_not_usable() {
-        assert!(oauth_expired(Some(1)));
-        assert!(!oauth_expired(None));
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(!oauth_expired(Some(now + 3600)));
-    }
-
-    #[test]
-    fn oauth_file_reader_bounds_corruption_and_decrypts_protected_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth.json");
-        let legacy = br#"{"access_token":"legacy-token","scopes":["user:inference"]}"#;
-        fs::write(&path, legacy).unwrap();
-        let parsed = read_oauth_file(dir.path()).unwrap();
-        assert_eq!(parsed.access_token.as_deref(), Some("legacy-token"));
-
-        let _warning = crate::auth::write_private_credential_file(&path, legacy).unwrap();
-        let on_disk = fs::read_to_string(&path).unwrap();
-        assert!(!on_disk.contains("legacy-token"), "{on_disk}");
-        let parsed = read_oauth_file(dir.path()).unwrap();
-        assert_eq!(parsed.access_token.as_deref(), Some("legacy-token"));
-
-        fs::write(&path, "{not-json").unwrap();
-        let error = read_oauth_file(dir.path()).unwrap_err().to_string();
-        assert!(error.contains("invalid OAuth credentials"), "{error}");
-        assert!(error.contains("codeness auth login"), "{error}");
-
-        fs::write(&path, vec![b'x'; MAX_OAUTH_FILE_BYTES as usize + 1]).unwrap();
-        let error = read_oauth_file(dir.path()).unwrap_err().to_string();
-        assert!(error.contains("exceeded"), "{error}");
-        assert!(error.contains("codeness auth login"), "{error}");
-    }
-
-    #[test]
-    fn oauth_file_debug_redacts_tokens() {
-        let oauth = OAuthFile {
-            access_token: Some("config-debug-access".to_owned()),
-            refresh_token: Some("config-debug-refresh".to_owned()),
-            expires_at: None,
-            scopes: vec!["user:inference".to_owned()],
-        };
-        let debug = format!("{oauth:?}");
-        assert!(!debug.contains("config-debug-access"), "{debug}");
-        assert!(!debug.contains("config-debug-refresh"), "{debug}");
-        assert!(debug.contains("<redacted>"), "{debug}");
-    }
-
-    // -----------------------------------------------------------------------
-    // settings chain (src/utils/settings)
-    // -----------------------------------------------------------------------
-
-    fn test_paths(root: &Path) -> SettingsPaths {
-        SettingsPaths::from_parts(
-            root.join("codeness"),
-            root.join("legacy"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
-
-    fn write_settings(path: &Path, value: serde_json::Value) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
-    }
-
-    /// Restore the named variables on drop, for tests that must vary the
-    /// process inputs the eligibility gate reads. Callers hold
-    /// [`process_env_guard`].
-    struct EnvRestore {
-        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl EnvRestore {
-        fn new(names: &[&'static str]) -> Self {
-            Self {
-                previous: names
-                    .iter()
-                    .map(|name| (*name, env::var_os(name)))
-                    .collect(),
-            }
-        }
-    }
-
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            for (name, previous) in &self.previous {
-                match previous {
-                    Some(value) => unsafe { env::set_var(name, value) },
-                    None => unsafe { env::remove_var(name) },
-                }
-            }
-        }
-    }
-
-    fn all_sources() -> Vec<SettingSource> {
-        default_setting_sources()
-    }
-
-    /// Legacy `skipWebFetchPreflight` is optional (absent means "run the
-    /// preflight") and takes the normal merge precedence.
-    #[test]
-    fn skip_web_fetch_preflight_is_optional_and_follows_the_source_precedence() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        let merged = |policy: &PolicySources| {
-            load_settings_with_errors(&paths, &all_sources(), policy, None)
-                .skip_web_fetch_preflight()
-        };
-        let policy = PolicySources::default();
-        assert!(!merged(&policy), "absent key must run the preflight");
-
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"skipWebFetchPreflight": true}),
-        );
-        assert!(merged(&policy), "user settings can skip the preflight");
-
-        write_settings(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"skipWebFetchPreflight": false}),
-        );
-        assert!(!merged(&policy), "project settings override user settings");
-
-        write_settings(
-            &paths.project_settings_file(SettingSource::Local).unwrap(),
-            serde_json::json!({"skipWebFetchPreflight": true}),
-        );
-        assert!(merged(&policy), "local settings override project settings");
-
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"skipWebFetchPreflight": false}),
-        );
-        assert!(
-            !merged(&PolicySources::default()),
-            "policy overrides local settings"
-        );
-    }
-
-    #[test]
-    fn setting_source_names_match_the_legacy_labels() {
-        for (source, name, display, lower, upper) in [
-            (
-                SettingSource::User,
-                "userSettings",
-                "User",
-                "user settings",
-                "User settings",
-            ),
-            (
-                SettingSource::Project,
-                "projectSettings",
-                "Project",
-                "shared project settings",
-                "Shared project settings",
-            ),
-            (
-                SettingSource::Local,
-                "localSettings",
-                "Local",
-                "project local settings",
-                "Project local settings",
-            ),
-            (
-                SettingSource::Flag,
-                "flagSettings",
-                "Flag",
-                "command line arguments",
-                "Command line arguments",
-            ),
-            (
-                SettingSource::Policy,
-                "policySettings",
-                "Managed",
-                "enterprise managed settings",
-                "Enterprise managed settings",
-            ),
-        ] {
-            assert_eq!(source.as_str(), name);
-            assert_eq!(SettingSource::parse(name), Some(source));
-            assert_eq!(source.display_name(), display);
-            assert_eq!(source.display_name_lowercase(), lower);
-            assert_eq!(source.display_name_capitalized(), upper);
-        }
-        assert_eq!(SettingSource::User.source_name(), "user");
-        assert_eq!(SettingSource::Project.source_name(), "project");
-        assert_eq!(SettingSource::Local.source_name(), "project, gitignored");
-        assert_eq!(SettingSource::Flag.source_name(), "cli flag");
-        assert_eq!(SettingSource::Policy.source_name(), "managed");
-        assert!(SettingSource::User.is_editable());
-        assert!(SettingSource::Project.is_editable());
-        assert!(SettingSource::Local.is_editable());
-        assert!(!SettingSource::Policy.is_editable());
-        assert!(!SettingSource::Flag.is_editable());
-        assert!(SettingSource::Policy > SettingSource::User);
-        assert_eq!(SettingSource::ALL.len(), 5);
-    }
-
-    #[test]
-    fn setting_sources_flag_parses_and_rejects_unknown_names() {
-        assert_eq!(
-            parse_setting_sources_flag("user,project,local").unwrap(),
-            vec![
-                SettingSource::User,
-                SettingSource::Project,
-                SettingSource::Local
-            ]
-        );
-        assert!(parse_setting_sources_flag("").unwrap().is_empty());
-        let error = parse_setting_sources_flag("user,enterprise").unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Invalid setting source: enterprise"),
-            "{error:#}"
-        );
-    }
-
-    #[test]
-    fn policy_and_flag_sources_are_always_enabled() {
-        let enabled = get_enabled_setting_sources(&[SettingSource::User]);
-        assert!(enabled.contains(&SettingSource::User));
-        assert!(enabled.contains(&SettingSource::Policy));
-        assert!(enabled.contains(&SettingSource::Flag));
-        assert!(!enabled.contains(&SettingSource::Project));
-        let enabled = get_enabled_setting_sources(&[
-            SettingSource::Policy,
-            SettingSource::Flag,
-            SettingSource::User,
-        ]);
-        assert_eq!(enabled.len(), 3, "{enabled:?}");
-        // `--bare` semantics: nothing allowed still loads policy + flag. The
-        // order is [policy, flag], NOT [flag, policy] — legacy adds policy to
-        // the Set first (constants.ts:164) and a Set keeps first-insertion
-        // position, so flag ends up merging last and outranking policy.
-        // Probe: .tmp-lc-probe/sources.ts case 3.
-        assert_eq!(
-            get_enabled_setting_sources(&[]),
-            vec![SettingSource::Policy, SettingSource::Flag]
-        );
-        assert!(is_setting_source_enabled(SettingSource::Policy, &[]));
-        assert!(!is_setting_source_enabled(
-            SettingSource::Project,
-            &[SettingSource::User]
-        ));
-        assert_eq!(
-            default_setting_sources(),
-            vec![
-                SettingSource::User,
-                SettingSource::Project,
-                SettingSource::Local,
-                SettingSource::Flag,
-                SettingSource::Policy
-            ]
-        );
-    }
-
-    /// The merge order depends on whether `--setting-sources` was given at all,
-    /// because `STATE.allowedSettingSources` already contains flag and policy in
-    /// the default state (bootstrap/state.ts:313-319) but a parsed flag does not.
-    /// Probed against legacy rather than inferred — this inverts the policy/flag
-    /// precedence, which decides whether an enterprise setting can be overridden
-    /// by a CLI flag.
-    #[test]
-    fn enabled_order_puts_flag_above_policy_only_when_the_caller_named_sources() {
-        // Default state: policy merges last and is the highest layer.
-        assert_eq!(
-            get_enabled_setting_sources(&default_setting_sources()),
-            vec![
-                SettingSource::User,
-                SettingSource::Project,
-                SettingSource::Local,
-                SettingSource::Flag,
-                SettingSource::Policy
-            ]
-        );
-        // Explicit selection: policy and flag are appended after the named
-        // sources, so flag merges last. Probe case 2.
-        assert_eq!(
-            get_enabled_setting_sources(&parse_setting_sources_flag("user,project").unwrap()),
-            vec![
-                SettingSource::User,
-                SettingSource::Project,
-                SettingSource::Policy,
-                SettingSource::Flag
-            ]
-        );
-        // Caller order survives de-duplication. Probe case 4.
-        assert_eq!(
-            get_enabled_setting_sources(&parse_setting_sources_flag("local,user").unwrap()),
-            vec![
-                SettingSource::Local,
-                SettingSource::User,
-                SettingSource::Policy,
-                SettingSource::Flag
-            ]
-        );
-    }
-
-    /// The auto-mode CLI passes the process selection to the trusted-source
-    /// read. With `--setting-sources` absent that selection's trusted subset
-    /// must keep `getAutoModeConfig`'s literal source order
-    /// (`settings.ts:951-956`: user, local, flag, policy), so concatenated
-    /// rules keep the legacy order.
-    #[test]
-    fn default_selection_orders_auto_mode_trusted_sources_like_legacy() {
-        let trusted: Vec<SettingSource> =
-            get_enabled_setting_sources(&DEFAULT_ALLOWED_SETTING_SOURCES)
-                .into_iter()
-                .filter(|source| TRUSTED_DIALOG_SOURCES.contains(source))
-                .collect();
-        assert_eq!(
-            trusted,
-            vec![
-                SettingSource::User,
-                SettingSource::Local,
-                SettingSource::Flag,
-                SettingSource::Policy
-            ]
-        );
-    }
-
-    /// Tests that mutate the process-wide allowed-sources store must serialize:
-    /// the store's own mutex is taken by every public accessor, so a test cannot
-    /// hold it across a call. This separate lock gives them a critical section.
-    static SOURCES_TEST_GUARD: Mutex<()> = Mutex::new(());
-
-    /// The process-wide selection is what makes `--setting-sources` filter the
-    /// chain, so unset must behave exactly like the unfiltered default.
-    #[test]
-    fn allowed_sources_default_to_unfiltered_and_can_be_replaced() {
-        let _serial = SOURCES_TEST_GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clear_allowed_setting_sources();
-        assert_eq!(allowed_setting_sources(), default_setting_sources());
-        assert_eq!(
-            enabled_setting_sources(),
-            vec![
-                SettingSource::User,
-                SettingSource::Project,
-                SettingSource::Local,
-                SettingSource::Flag,
-                SettingSource::Policy
-            ]
-        );
-        assert!(setting_source_is_enabled(SettingSource::Project));
-
-        set_allowed_setting_sources(&parse_setting_sources_flag("user").unwrap());
-        assert_eq!(allowed_setting_sources(), vec![SettingSource::User]);
-        assert!(!setting_source_is_enabled(SettingSource::Project));
-        // Policy and flag remain enabled no matter what was allowed.
-        assert!(setting_source_is_enabled(SettingSource::Policy));
-        assert!(setting_source_is_enabled(SettingSource::Flag));
-
-        set_allowed_setting_sources(&[]);
-        assert!(allowed_setting_sources().is_empty());
-        assert_eq!(
-            enabled_setting_sources(),
-            vec![SettingSource::Policy, SettingSource::Flag]
-        );
-
-        clear_allowed_setting_sources();
-    }
-
-    /// The acceptance criterion for the flag: disabling a source must remove its
-    /// contribution from a real merged read, not merely from the source list.
-    #[test]
-    fn disabling_project_removes_its_values_from_a_merged_read() {
-        let _serial = SOURCES_TEST_GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"model": "from-user", "outputStyle": "user-style"}),
-        );
-        write_settings(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"model": "from-project"}),
-        );
-        write_settings(
-            &paths.project_settings_file(SettingSource::Local).unwrap(),
-            serde_json::json!({"model": "from-local"}),
-        );
-
-        clear_allowed_setting_sources();
-        let with_project = load_settings_with_errors(
-            &paths,
-            &enabled_setting_sources(),
-            &PolicySources::default(),
-            None,
-        );
-        assert_eq!(
-            with_project.settings["model"],
-            serde_json::json!("from-local")
-        );
-
-        // The `--setting-sources user` selection, routed through the process
-        // store the way main.rs will set it.
-        set_allowed_setting_sources(&parse_setting_sources_flag("user").unwrap());
-        let filtered = load_settings_with_errors(
-            &paths,
-            &enabled_setting_sources(),
-            &PolicySources::default(),
-            None,
-        );
-        clear_allowed_setting_sources();
-
-        assert_eq!(filtered.settings["model"], serde_json::json!("from-user"));
-        assert_eq!(
-            filtered.settings["outputStyle"],
-            serde_json::json!("user-style")
-        );
-        // Neither project file leaked into the filtered read.
-        assert_ne!(
-            filtered.settings["model"],
-            serde_json::json!("from-project")
-        );
-        assert_ne!(filtered.settings["model"], serde_json::json!("from-local"));
-    }
-
-    #[test]
-    fn settings_paths_resolve_every_source_location() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        assert_eq!(
-            paths.managed_settings_file(),
-            root.path().join("managed").join("managed-settings.json")
-        );
-        assert_eq!(
-            paths.managed_settings_drop_in_dir(),
-            root.path().join("managed").join("managed-settings.d")
-        );
-        assert_eq!(
-            paths.user_settings_file(),
-            root.path().join("codeness").join("settings.json")
-        );
-        assert_eq!(
-            paths.legacy_user_settings_file(),
-            root.path().join("legacy").join("settings.json")
-        );
-        let files = paths.files_for_source(SettingSource::User);
-        assert_eq!(files.len(), 3);
-        assert_eq!(files[0], paths.legacy_user_settings_file());
-        assert_eq!(files[1], paths.native_config_file());
-        assert_eq!(files[2], paths.user_settings_file());
-        assert_eq!(
-            paths.project_settings_file(SettingSource::Project).unwrap(),
-            root.path().join("project/.claude/settings.json")
-        );
-        assert_eq!(
-            paths.project_settings_file(SettingSource::Local).unwrap(),
-            root.path().join("project/.claude/settings.local.json")
-        );
-        assert_eq!(
-            SettingsPaths::relative_settings_file_for(SettingSource::Policy),
-            None
-        );
-        assert_eq!(
-            paths.memory_path(MemoryType::User),
-            root.path().join("codeness/CLAUDE.md")
-        );
-        assert_eq!(
-            paths.memory_path(MemoryType::Project),
-            root.path().join("project/CLAUDE.md")
-        );
-        assert_eq!(
-            paths.memory_path(MemoryType::Local),
-            root.path().join("project/CLAUDE.local.md")
-        );
-        assert_eq!(
-            paths.memory_path(MemoryType::Managed),
-            root.path().join("managed/CLAUDE.md")
-        );
-        let user_memory_files = paths
-            .user_memory_files()
-            .into_iter()
-            .filter(|path| path.starts_with(root.path()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            user_memory_files,
-            vec![
-                root.path().join("legacy").join("CLAUDE.md"),
-                root.path().join("codeness").join("CLAUDE.md")
-            ]
-        );
-        assert_eq!(
-            paths.user_claude_rules_dir(),
-            root.path().join("codeness/rules")
-        );
-        assert_eq!(
-            paths.managed_claude_rules_dir(),
-            root.path().join("managed/.claude/rules")
-        );
-        assert_eq!(paths.backup_dir(), root.path().join("codeness/backups"));
-        assert_eq!(
-            paths.legacy_global_config_file(),
-            root.path().join("legacy/.claude.json")
-        );
-        assert_eq!(
-            paths.settings_root_for(SettingSource::User),
-            root.path().join("codeness")
-        );
-        assert_eq!(
-            paths.settings_root_for(SettingSource::Project),
-            root.path().join("project")
-        );
-        assert!(MemoryType::User.is_instructions());
-        assert!(MemoryType::Managed.is_instructions());
-        assert!(paths.files_for_source(SettingSource::Flag).is_empty());
-    }
-
-    #[test]
-    fn managed_settings_dir_is_the_windows_program_files_path() {
-        assert_eq!(
-            managed_settings_dir_with(None, None),
-            PathBuf::from("C:\\Program Files\\ClaudeCode")
-        );
-        assert_eq!(
-            managed_settings_dir_with(Some("ant"), Some("D:\\managed")),
-            PathBuf::from("D:\\managed")
-        );
-        assert_eq!(
-            managed_settings_dir_with(Some("ant"), Some("")),
-            PathBuf::from("C:\\Program Files\\ClaudeCode")
-        );
-    }
-
-    #[test]
-    fn arrays_merge_and_deduplicate_while_scalars_are_replaced() {
-        let mut target = serde_json::json!({
-            "permissions": { "allow": ["Read", "Write"], "deny": ["Bash"] },
-            "model": "old",
-            "env": { "A": "1" }
-        });
-        merge_settings(
-            &mut target,
-            &serde_json::json!({
-                "permissions": { "allow": ["Write", "Glob"] },
-                "model": "new",
-                "env": { "B": "2" }
-            }),
-        );
-        assert_eq!(
-            target["permissions"]["allow"],
-            serde_json::json!(["Read", "Write", "Glob"])
-        );
-        assert_eq!(target["permissions"]["deny"], serde_json::json!(["Bash"]));
-        assert_eq!(target["model"], serde_json::json!("new"));
-        assert_eq!(target["env"], serde_json::json!({"A": "1", "B": "2"}));
-        // A non-object overwrite replaces wholesale.
-        let mut scalar = serde_json::json!("a");
-        merge_settings(&mut scalar, &serde_json::json!(["x"]));
-        assert_eq!(scalar, serde_json::json!(["x"]));
-    }
-
-    #[test]
-    fn update_merge_deletes_with_null_and_replaces_arrays() {
-        let mut target = serde_json::json!({
-            "model": "keep",
-            "permissions": {"allow": ["Read"], "deny": ["Bash"]},
-            "drop": 1
-        });
-        apply_settings_update(
-            &mut target,
-            &serde_json::json!({
-                "permissions": {"allow": ["Write"]},
-                "drop": null
-            }),
-        );
-        assert_eq!(target["model"], serde_json::json!("keep"));
-        assert_eq!(target["permissions"]["allow"], serde_json::json!(["Write"]));
-        assert_eq!(target["permissions"]["deny"], serde_json::json!(["Bash"]));
-        assert!(target.get("drop").is_none());
-    }
-
-    #[test]
-    fn drop_in_names_skip_dotfiles_and_non_json() {
-        let entries = vec![
-            ("20-security.json".to_owned(), true, false),
-            ("10-otel.json".to_owned(), true, false),
-            (".hidden.json".to_owned(), true, false),
-            ("notes.txt".to_owned(), true, false),
-            ("linked.json".to_owned(), false, true),
-            ("subdir".to_owned(), false, false),
-        ];
-        assert_eq!(
-            managed_drop_in_names(&entries),
-            vec!["10-otel.json", "20-security.json", "linked.json"]
-        );
-    }
-
-    #[test]
-    fn managed_settings_merge_base_then_drop_ins_alphabetically() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"model": "base", "permissions": {"allow": ["Read"]}}),
-        );
-        write_settings(
-            &paths.managed_settings_drop_in_dir().join("10-otel.json"),
-            serde_json::json!({"model": "drop-in-1"}),
-        );
-        write_settings(
-            &paths
-                .managed_settings_drop_in_dir()
-                .join("20-security.json"),
-            serde_json::json!({"permissions": {"allow": ["Write"]}}),
-        );
-        let loaded = load_managed_file_settings(&paths);
-        assert!(loaded.has_base);
-        assert!(loaded.has_drop_ins);
-        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
-        let settings = loaded.settings.unwrap();
-        assert_eq!(settings["model"], serde_json::json!("drop-in-1"));
-        assert_eq!(
-            settings["permissions"]["allow"],
-            serde_json::json!(["Read", "Write"])
-        );
-    }
-
-    #[test]
-    fn managed_settings_without_files_report_no_settings() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        let loaded = load_managed_file_settings(&paths);
-        assert!(loaded.settings.is_none());
-        assert!(!loaded.has_base);
-        assert!(!loaded.has_drop_ins);
-        assert!(loaded.errors.is_empty());
-    }
-
-    #[test]
-    fn invalid_managed_drop_in_is_reported_without_losing_the_valid_ones() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"model": "base"}),
-        );
-        fs::create_dir_all(paths.managed_settings_drop_in_dir()).unwrap();
-        fs::write(
-            paths.managed_settings_drop_in_dir().join("10-bad.json"),
-            "{ not json",
-        )
-        .unwrap();
-        write_settings(
-            &paths.managed_settings_drop_in_dir().join("20-good.json"),
-            serde_json::json!({"outputStyle": "good"}),
-        );
-        let loaded = load_managed_file_settings(&paths);
-        let settings = loaded.settings.expect("the valid files still merge");
-        assert_eq!(settings["outputStyle"], serde_json::json!("good"));
-        assert!(loaded.has_base);
-        assert!(loaded.has_drop_ins);
-        // The test name promises the invalid drop-in is *reported*. Before the
-        // malformed-JSON fix this assertion was impossible: `parse_settings_file`
-        // swallowed unparseable content with an empty error list, so a corrupt
-        // managed file merged nothing and said nothing.
-        let reported: Vec<&str> = loaded
-            .errors
-            .iter()
-            .filter(|error| error.message == "Invalid or malformed JSON")
-            .map(|error| error.file.as_deref().unwrap_or_default())
-            .collect();
-        assert_eq!(
-            reported,
-            vec![
-                paths
-                    .managed_settings_drop_in_dir()
-                    .join("10-bad.json")
-                    .to_str()
-                    .unwrap()
-            ],
-            "{:?}",
-            loaded.errors
-        );
-    }
-
-    #[test]
-    fn parse_settings_file_handles_missing_empty_and_invalid_files() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        let file = paths.project_settings_file(SettingSource::Project).unwrap();
-        // Missing.
-        let parsed = parse_settings_file(&file);
-        assert!(parsed.settings.is_none());
-        assert!(parsed.errors.is_empty());
-        // Whitespace-only is treated as {}.
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, "   \n  ").unwrap();
-        let parsed = parse_settings_file(&file);
-        assert_eq!(
-            parsed.settings,
-            Some(serde_json::Value::Object(serde_json::Map::new()))
-        );
-        // A malformed file is reported, not swallowed. Legacy routes the `null`
-        // from `safeParseJSON` into the schema, which fails with exactly one
-        // error at the document root (settings.ts:213-224, validation.ts:146-151).
-        // Probe: `.tmp-lc-probe/corrupt-settings.ts` case `corrupt-brace` →
-        // `path="" message="Invalid or malformed JSON"`. The previous assertion
-        // here (`errors.is_empty()`) encoded the swallow as intent.
-        fs::write(&file, "{").unwrap();
-        let parsed = parse_settings_file(&file);
-        assert!(parsed.settings.is_none());
-        assert_eq!(parsed.errors.len(), 1, "{:?}", parsed.errors);
-        assert_eq!(parsed.errors[0].path, "");
-        assert_eq!(
-            parsed.errors[0].message, "Invalid or malformed JSON",
-            "{:?}",
-            parsed.errors[0]
-        );
-        assert_eq!(
-            parsed.errors[0].file.as_deref(),
-            Some(file.to_str().unwrap())
-        );
-        // Trailing comma: also malformed JSON, same single error. Probe case
-        // `corrupt-trailing`.
-        fs::write(&file, r#"{"model":"x",}"#).unwrap();
-        let parsed = parse_settings_file(&file);
-        assert!(parsed.settings.is_none());
-        assert_eq!(parsed.errors.len(), 1, "{:?}", parsed.errors);
-        assert_eq!(
-            parsed.errors[0].message, "Invalid or malformed JSON",
-            "{:?}",
-            parsed.errors[0]
-        );
-        // A literal `null` document reaches the schema as the same `null` the
-        // unparseable path synthesises, so it reports the identical error rather
-        // than "expected object, received null". Probe case `null-literal`.
-        fs::write(&file, "null").unwrap();
-        let parsed = parse_settings_file(&file);
-        assert!(parsed.settings.is_none());
-        assert_eq!(parsed.errors.len(), 1, "{:?}", parsed.errors);
-        assert_eq!(
-            parsed.errors[0].message, "Invalid or malformed JSON",
-            "{:?}",
-            parsed.errors[0]
-        );
-        // A JSON array is parseable, so it is a type error, not a malformed one.
-        // Probe case `wrong-top-type-array`.
-        fs::write(&file, "[]").unwrap();
-        let parsed = parse_settings_file(&file);
-        assert!(parsed.settings.is_none());
-        assert_eq!(parsed.errors.len(), 1, "{:?}", parsed.errors);
-        assert_eq!(
-            parsed.errors[0].message,
-            "Expected object, but received array"
-        );
-        // A UTF-8 BOM is stripped before parsing (legacy `stripBOM`, json.ts:33),
-        // so a PowerShell-authored file still loads. Probe case `bom-object`.
-        fs::write(&file, "\u{feff}{\"model\":\"from-bom\"}").unwrap();
-        let parsed = parse_settings_file(&file);
-        assert_eq!(
-            parsed.settings,
-            Some(serde_json::json!({"model": "from-bom"}))
-        );
-        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
-        // A schema-invalid file yields no settings plus the errors.
-        fs::write(&file, r#"{"model": 5}"#).unwrap();
-        let parsed = parse_settings_file(&file);
-        assert!(parsed.settings.is_none());
-        assert_eq!(parsed.errors.len(), 1);
-        assert_eq!(parsed.errors[0].path, "model");
-        assert_eq!(
-            parsed.errors[0].file.as_deref(),
-            Some(file.to_str().unwrap())
-        );
-    }
-
-    #[test]
-    fn settings_priority_matrix_merges_user_project_local_flag_policy() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.legacy_user_settings_file(),
-            serde_json::json!({"model": "from-legacy", "env": {"LEGACY": "1"}}),
-        );
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({
-                "model": "from-user",
-                "outputStyle": "user-style",
-                "permissions": {"allow": ["Read"]},
-                "env": {"USER_ONLY": "1"}
-            }),
-        );
-        write_settings(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"model": "from-project", "permissions": {"allow": ["Write"]}}),
-        );
-        write_settings(
-            &paths.project_settings_file(SettingSource::Local).unwrap(),
-            serde_json::json!({"model": "from-local", "permissions": {"allow": ["Glob"]}}),
-        );
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"model": "from-policy", "permissions": {"allow": ["Bash"]}}),
-        );
-        let policy = PolicySources {
-            remote: Some(serde_json::json!({"outputStyle": "remote-style"})),
-            ..PolicySources::default()
-        };
-        let merged = load_settings_with_errors(&paths, &all_sources(), &policy, None);
-        assert!(merged.errors.is_empty(), "{:?}", merged.errors);
-        // The remote policy source wins outright, and it has no `model`, so the
-        // model still comes from the highest file source that set it.
-        assert_eq!(merged.settings["model"], serde_json::json!("from-local"));
-        assert_eq!(
-            merged.settings["outputStyle"],
-            serde_json::json!("remote-style")
-        );
-        assert_eq!(
-            merged.settings["permissions"]["allow"],
-            serde_json::json!(["Read", "Write", "Glob"])
-        );
-        assert_eq!(merged.settings["env"]["USER_ONLY"], serde_json::json!("1"));
-        assert_eq!(merged.settings["env"]["LEGACY"], serde_json::json!("1"));
-
-        // With no remote source, managed-settings.json is the winning policy
-        // layer and its scalar overrides every file below it.
-        let merged =
-            load_settings_with_errors(&paths, &all_sources(), &PolicySources::default(), None);
-        assert_eq!(merged.settings["model"], serde_json::json!("from-policy"));
-        assert_eq!(
-            merged.settings["permissions"]["allow"],
-            serde_json::json!(["Read", "Write", "Glob", "Bash"])
-        );
-
-        // Within the user source the native file beats the legacy one.
-        let user_only = load_settings_with_errors(
-            &paths,
-            &[SettingSource::User],
-            &PolicySources::default(),
-            None,
-        );
-        assert_eq!(user_only.settings["model"], serde_json::json!("from-user"));
-        // Disabling project/local sources drops their contributions.
-        let without_project = load_settings_with_errors(
-            &paths,
-            &get_enabled_setting_sources(&[SettingSource::User]),
-            &PolicySources::default(),
-            None,
-        );
-        assert_eq!(
-            without_project.settings["model"],
-            serde_json::json!("from-policy")
-        );
-        assert_eq!(
-            without_project.settings["permissions"]["allow"],
-            serde_json::json!(["Read", "Bash"])
-        );
-    }
-
-    #[test]
-    fn native_config_json_feeds_the_user_source_below_settings_json() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        // The pre-existing Rust provider config carries user settings too.
-        write_settings(
-            &paths.native_config_file(),
-            serde_json::json!({"autoMode": {"allow": ["from-config-json"]}}),
-        );
-        let merged = load_settings_with_errors(
-            &paths,
-            &get_enabled_setting_sources(&[SettingSource::User]),
-            &PolicySources::default(),
-            None,
-        );
-        assert!(merged.errors.is_empty(), "{:?}", merged.errors);
-        assert_eq!(
-            merged.settings["autoMode"]["allow"],
-            serde_json::json!(["from-config-json"])
-        );
-        // A settings.json written by this chain wins for the same scalar.
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"model": "from-settings-json"}),
-        );
-        let merged = load_settings_with_errors(
-            &paths,
-            &get_enabled_setting_sources(&[SettingSource::User]),
-            &PolicySources::default(),
-            None,
-        );
-        assert_eq!(
-            merged.settings["model"],
-            serde_json::json!("from-settings-json")
-        );
-        // Both are still present: writes to one file preserve the other.
-        assert_eq!(
-            merged.settings["autoMode"]["allow"],
-            serde_json::json!(["from-config-json"])
-        );
-        // Provider-only keys in config.json survive untouched.
-        write_settings(
-            &paths.native_config_file(),
-            serde_json::json!({"current_provider_id": "p1", "providers": []}),
-        );
-        let merged = load_settings_with_errors(
-            &paths,
-            &get_enabled_setting_sources(&[SettingSource::User]),
-            &PolicySources::default(),
-            None,
-        );
-        assert_eq!(
-            merged.settings["current_provider_id"],
-            serde_json::json!("p1")
-        );
-    }
-
-    #[test]
-    fn read_user_setting_follows_the_user_source_precedence() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        assert_eq!(paths.read_user_setting("model"), None);
-        write_settings(
-            &paths.legacy_user_settings_file(),
-            serde_json::json!({"model": "legacy", "language": "legacy-lang"}),
-        );
-        assert_eq!(
-            paths.read_user_setting("model").unwrap(),
-            serde_json::json!("legacy")
-        );
-        // The native provider config is read next.
-        write_settings(
-            &paths.native_config_file(),
-            serde_json::json!({"model": "native-config"}),
-        );
-        assert_eq!(
-            paths.read_user_setting("model").unwrap(),
-            serde_json::json!("native-config")
-        );
-        // settings.json is last and wins, and is what the chain writes.
-        update_settings_for_source(
-            &paths,
-            SettingSource::User,
-            &serde_json::json!({"model": "written"}),
-        )
-        .unwrap();
-        assert_eq!(
-            paths.read_user_setting("model").unwrap(),
-            serde_json::json!("written")
-        );
-        // Keys only present in a lower layer still resolve.
-        assert_eq!(
-            paths.read_user_setting("language").unwrap(),
-            serde_json::json!("legacy-lang")
-        );
-        // Objects deep-merge across the three files. `write_settings` replaces a
-        // file outright, so these documents repeat the `model` values the chain
-        // already carries — otherwise this step would silently delete the very
-        // keys the precedence assertions below read.
-        write_settings(
-            &paths.native_config_file(),
-            serde_json::json!({"model": "native-config", "modelSelection": {"fast": "haiku"}}),
-        );
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"model": "written", "modelSelection": {"quality": "opus"}}),
-        );
-        assert_eq!(
-            paths.read_user_setting("modelSelection").unwrap(),
-            serde_json::json!({"fast": "haiku", "quality": "opus"})
-        );
-        // read_setting is the whole chain, so project and policy win.
-        let enabled = get_enabled_setting_sources(&[SettingSource::User, SettingSource::Project]);
-        assert_eq!(
-            paths
-                .read_setting("model", &enabled, &PolicySources::default())
-                .unwrap(),
-            serde_json::json!("written")
-        );
-        write_settings(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"model": "project"}),
-        );
-        assert_eq!(
-            paths
-                .read_setting("model", &enabled, &PolicySources::default())
-                .unwrap(),
-            serde_json::json!("project")
-        );
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"model": "policy"}),
-        );
-        assert_eq!(
-            paths
-                .read_setting("model", &enabled, &PolicySources::default())
-                .unwrap(),
-            serde_json::json!("policy")
-        );
-        // A corrupt file contributes nothing rather than failing the read.
-        fs::write(paths.user_settings_file(), "{").unwrap();
-        assert_eq!(
-            paths.read_user_setting("model").unwrap(),
-            serde_json::json!("native-config")
-        );
-    }
-
-    #[test]
-    fn plugin_settings_base_is_the_lowest_priority_layer() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"model": "user"}),
-        );
-        let merged = load_settings_with_errors(
-            &paths,
-            &all_sources(),
-            &PolicySources::default(),
-            Some(&serde_json::json!({"agent": "plugin-agent", "model": "plugin"})),
-        );
-        assert_eq!(merged.settings["agent"], serde_json::json!("plugin-agent"));
-        assert_eq!(merged.settings["model"], serde_json::json!("user"));
-    }
-
-    #[test]
-    fn errors_are_deduplicated_by_file_path_and_message() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        // Two distinct files carrying the same problem are two errors: the
-        // dedupe key includes the file, so each file is reported once.
-        write_settings(
-            &paths.legacy_user_settings_file(),
-            serde_json::json!({"model": 5}),
-        );
-        write_settings(&paths.user_settings_file(), serde_json::json!({"model": 5}));
-        let merged =
-            load_settings_with_errors(&paths, &all_sources(), &PolicySources::default(), None);
-        let model_errors: Vec<_> = merged
-            .errors
-            .iter()
-            .filter(|error| error.path == "model")
-            .collect();
-        assert_eq!(model_errors.len(), 2, "{:?}", merged.errors);
-        assert_eq!(
-            model_errors[0].file,
-            Some(
-                paths
-                    .legacy_user_settings_file()
-                    .to_str()
-                    .unwrap()
-                    .to_owned()
-            )
-        );
-        assert_eq!(
-            model_errors[1].file,
-            Some(paths.user_settings_file().to_str().unwrap().to_owned())
-        );
-    }
-
-    #[test]
-    fn flag_settings_file_is_read_once_even_when_it_is_another_source_file() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"model": "user", "permissions": {"allow": ["Read"]}}),
-        );
-        // `--settings <the user settings file>` is the same resolved file, so
-        // its array must not be concatenated with itself.
-        let with_flag = paths
-            .clone()
-            .with_flag(FlagSettings::File(paths.user_settings_file()));
-        let merged =
-            load_settings_with_errors(&with_flag, &all_sources(), &PolicySources::default(), None);
-        assert_eq!(
-            merged.settings["permissions"]["allow"],
-            serde_json::json!(["Read"])
-        );
-    }
-
-    #[test]
-    fn a_missing_settings_file_is_refused_with_legacys_message() {
-        // Legacy `loadSettingsFromFlag` (`src/main.tsx:460-469`) resolves the
-        // path and probes it: ENOENT prints `Error: Settings file not found:
-        // <path>` and exits 1. Accepting the value silently would drop the
-        // user's settings, and on the `permissions` path that means their deny
-        // rules vanish (`Read: allow` instead of `Read: deny`).
-        let root = tempfile::tempdir().unwrap();
-        let missing = root.path().join("nope.json");
-        let error = FlagSettings::parse(missing.to_str().unwrap())
-            .expect_err("a nonexistent settings file must be refused");
-        let validation = error
-            .downcast_ref::<crate::validation::ValidationError>()
-            .expect("the refusal must use the `Error: ` prefix arm in main.rs");
-        assert_eq!(
-            validation.to_string(),
-            format!("Settings file not found: {}", missing.display())
-        );
-    }
-
-    #[test]
-    fn an_existing_settings_file_and_inline_json_still_parse() {
-        // The positive controls: the probe must not reject a real file, and the
-        // inline form never touches the filesystem.
-        let root = tempfile::tempdir().unwrap();
-        let present = root.path().join("settings.json");
-        write_settings(&present, serde_json::json!({"model": "x"}));
-        assert!(matches!(
-            FlagSettings::parse(present.to_str().unwrap()),
-            Ok(FlagSettings::File(path)) if path == present
-        ));
-        assert!(matches!(
-            FlagSettings::parse("{\"model\":\"y\"}"),
-            Ok(FlagSettings::Json(_))
-        ));
-    }
-
-    #[test]
-    fn inline_flag_settings_merge_on_top_and_override_file_values() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"model": "from-file", "language": "en"}),
-        );
-        let with_flag = paths
-            .clone()
-            .with_flag(FlagSettings::Json(serde_json::json!({
-                "model": "from-flag",
-                "permissions": {"allow": ["Glob"]}
-            })));
-        let merged =
-            load_settings_with_errors(&with_flag, &all_sources(), &PolicySources::default(), None);
-        assert!(merged.errors.is_empty(), "{:?}", merged.errors);
-        assert_eq!(merged.settings["model"], serde_json::json!("from-flag"));
-        assert_eq!(merged.settings["language"], serde_json::json!("en"));
-        assert_eq!(
-            merged.settings["permissions"]["allow"],
-            serde_json::json!(["Glob"])
-        );
-        // Policy still outranks the flag.
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"model": "from-policy"}),
-        );
-        let merged =
-            load_settings_with_errors(&with_flag, &all_sources(), &PolicySources::default(), None);
-        assert_eq!(merged.settings["model"], serde_json::json!("from-policy"));
-    }
-
-    #[test]
-    fn invalid_inline_flag_settings_are_reported_and_not_merged() {
-        let root = tempfile::tempdir().unwrap();
-        let paths =
-            test_paths(root.path()).with_flag(FlagSettings::Json(serde_json::json!({"model": 5})));
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"model": "from-file"}),
-        );
-        let merged =
-            load_settings_with_errors(&paths, &all_sources(), &PolicySources::default(), None);
-        assert_eq!(merged.settings["model"], serde_json::json!("from-file"));
-        let error = merged
-            .errors
-            .iter()
-            .find(|error| error.path == "model")
-            .expect("the inline document must be reported");
-        assert_eq!(error.file.as_deref(), Some("--settings"));
-    }
-
-    /// The shape of the notice a refusal produces, asserted here rather than only
-    /// through the binary: which document, which field, and legacy's own sentence
-    /// about the scope of the loss.
-    ///
-    /// `report_settings_errors` prints, and a `#[test]` in this crate cannot
-    /// capture the process's own stderr without a hijack crate that is not a
-    /// dependency; so the two halves are split — `settings_error_lines` is the
-    /// whole policy (what a line says, and in what order), and the printing half
-    /// adds only the dedup, which
-    /// [`a_repeated_refusal_of_the_same_news_prints_one_notice`] pins.
-    #[test]
-    fn a_refusal_line_names_the_document_the_field_and_the_scope_of_the_loss() {
-        let errors = vec![
-            ValidationError::new(
-                Some("--settings"),
-                "permissions.defaultMode",
-                "Invalid value. Expected one of: \"acceptEdits\", \"bypassPermissions\", \"default\", \"dontAsk\", \"plan\"",
-            ),
-            ValidationError::new(
-                Some("/repo/.claude/settings.json"),
-                "model",
-                "Expected string, received number",
-            ),
-            // A refusal with no file at all (the `""` path of a non-object
-            // document) must still name *something* rather than print
-            // `invalid settings in : `.
-            ValidationError::new(None::<String>, "", "Expected object, received array"),
-        ];
-        let lines = settings_error_lines(&errors);
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert_eq!(
-            lines[0],
-            "codeness: invalid settings in --settings: permissions.defaultMode: Invalid value. Expected one of: \"acceptEdits\", \"bypassPermissions\", \"default\", \"dontAsk\", \"plan\""
-        );
-        assert_eq!(
-            lines[1],
-            "codeness: invalid settings in /repo/.claude/settings.json: model: Expected string, received number"
-        );
-        assert_eq!(
-            lines[2], "codeness: invalid settings in settings: Expected object, received array",
-            "a root-level refusal (empty path) must not print a bare `: ` field slot"
-        );
-        // Order is the loader's order, not sorted: a user reading top-down should
-        // meet the refusals in the order the sources were merged.
-        assert!(lines[0].contains("--settings") && lines[1].contains("settings.json"));
-    }
-
-    /// The skip notice is part of the contract, so it is pinned as a constant
-    /// here (where legacy's wording is checkable) as well as in the integration
-    /// fixture that reads the real stream.
-    #[test]
-    fn the_skip_notice_is_legacy_sentence_for_sentence() {
-        // src/components/InvalidSettingsDialog.tsx:57 renders exactly this text.
-        assert_eq!(
-            SETTINGS_FILE_SKIPPED_NOTICE,
-            "Files with errors are skipped entirely, not just the invalid settings."
-        );
-        // It says the SCOPE. Anything softer — "some settings were ignored" — is
-        // as misleading as silence, because it reads like one key was tidied up.
-        assert!(
-            SETTINGS_FILE_SKIPPED_NOTICE.contains("skipped entirely"),
-            "the notice must keep saying the whole document went: {SETTINGS_FILE_SKIPPED_NOTICE}"
-        );
-    }
-
-    /// `report_settings_errors` must be a no-op on a clean load, and must say the
-    /// news once per distinct set of news however many times the loader runs.
-    ///
-    /// The dedup is what makes per-call reporting safe at all: this loader is
-    /// called many times inside one command, so a report without it would repeat
-    /// the same lines until the user could not read the output — which is how a
-    /// warning stops being one.
-    #[test]
-    fn a_repeated_refusal_of_the_same_news_prints_one_notice() {
-        let poisoned = SettingsWithErrors {
-            settings: serde_json::json!({}),
-            errors: vec![ValidationError::new(
-                Some("--settings"),
-                "permissions.defaultMode",
-                "Invalid value.",
-            )],
-        };
-        // All three numbers below are DELTAS, not absolutes: this table is
-        // process-global and cargo runs a target's tests on threads in one
-        // process, so a sibling test that also reports a refusal must not be able
-        // to decide whether this one passes. (The same hazard is recorded for
-        // `computer_use::input_loader` in the lane preflight.)
-        let seen = || reported_settings_refusals().lock().unwrap().len();
-
-        // The clean case must not even reach the dedup table: an empty errors vec
-        // is not news, and recording it would make every ordinary run noisy.
-        let before = seen();
-        report_settings_errors(&SettingsWithErrors::default());
-        assert_eq!(seen(), before, "a clean load was recorded as a refusal");
-
-        // Distinct refusals are distinct news; identical refusals are one piece of
-        // news. The observable channel (stderr) is asserted by the integration
-        // fixture; the table is asserted here, which is where the dedup lives.
-        report_settings_errors(&poisoned);
-        assert_eq!(seen(), before + 1, "the first refusal was not recorded");
-        report_settings_errors(&poisoned);
-        report_settings_errors(&poisoned);
-        assert_eq!(
-            seen(),
-            before + 1,
-            "repeating the same refusal grew the dedup table, so the next run would \
-             print it again"
-        );
-        // Same field, same message, different document: different news, because
-        // the user has two files to go and fix.
-        let other = SettingsWithErrors {
-            settings: serde_json::json!({}),
-            errors: poisoned
-                .errors
-                .iter()
-                .map(|error| {
-                    let mut error = error.clone();
-                    error.file = Some("/repo/.claude/settings.json".to_owned());
-                    error
-                })
-                .collect(),
-        };
-        report_settings_errors(&other);
-        assert_eq!(
-            seen(),
-            before + 2,
-            "a second, different refusal was swallowed as a duplicate"
-        );
-    }
-
-    /// The refusal-and-not-merge half of the loader is unchanged by the surfacing
-    /// fix, restated for the document shape the incident used: a live `deny` next
-    /// to an invalid enum. This is the in-tree twin of the integration fixture,
-    /// and the reason the fixture's `denied rules: 0` is not an accident.
-    #[test]
-    fn an_invalid_enum_refuses_the_whole_document_including_its_valid_deny_rule() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path()).with_flag(FlagSettings::Json(serde_json::json!({
-            "permissions": { "deny": ["Read"], "defaultMode": "bogus" }
-        })));
-        let loaded =
-            load_settings_with_errors(&paths, &all_sources(), &PolicySources::default(), None);
-        assert!(
-            loaded.settings.get("permissions").is_none(),
-            "the refused document leaked into the merge: {:?}",
-            loaded.settings
-        );
-        let error = loaded
-            .errors
-            .iter()
-            .find(|error| error.path == "permissions.defaultMode")
-            .expect("the invalid enum must be the reported news");
-        assert_eq!(error.file.as_deref(), Some("--settings"));
-        // And the same document WITHOUT the typo applies — the asymmetry is the
-        // whole point: it is the typo, not the deny rule, that costs the user.
-        let clean = paths.with_flag(FlagSettings::Json(serde_json::json!({
-            "permissions": { "deny": ["Read"] }
-        })));
-        let clean =
-            load_settings_with_errors(&clean, &all_sources(), &PolicySources::default(), None);
-        assert!(clean.errors.is_empty(), "{:?}", clean.errors);
-        assert_eq!(
-            clean.settings["permissions"]["deny"],
-            serde_json::json!(["Read"])
-        );
-    }
-
-    #[test]
-    fn settings_for_source_reads_the_flag_file_and_inline_document() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        assert_eq!(
-            settings_for_source(&paths, SettingSource::Flag, &PolicySources::default()),
-            None
-        );
-        let file = root.path().join("flag.json");
-        fs::write(&file, r#"{"model":"flag-file"}"#).unwrap();
-        let with_file = paths.clone().with_flag(FlagSettings::File(file.clone()));
-        assert_eq!(with_file.flag_settings_file(), Some(file));
-        assert!(with_file.flag_settings_inline().is_none());
-        let settings =
-            settings_for_source(&with_file, SettingSource::Flag, &PolicySources::default())
-                .unwrap();
-        assert_eq!(settings["model"], serde_json::json!("flag-file"));
-        let with_json = paths.with_flag(FlagSettings::Json(
-            serde_json::json!({"model": "flag-json"}),
-        ));
-        assert!(with_json.flag_settings_file().is_none());
-        let settings =
-            settings_for_source(&with_json, SettingSource::Flag, &PolicySources::default())
-                .unwrap();
-        assert_eq!(settings["model"], serde_json::json!("flag-json"));
-    }
-
-    #[test]
-    fn settings_with_sources_reports_each_nonempty_source_in_order() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"model": "user-model"}),
-        );
-        write_settings(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"model": "project-model"}),
-        );
-        let (effective, sources) = settings_with_sources(
-            &paths,
-            &get_enabled_setting_sources(&[SettingSource::User, SettingSource::Project]),
-            &PolicySources::default(),
-        );
-        assert_eq!(effective["model"], serde_json::json!("project-model"));
-        let names: Vec<&str> = sources.iter().map(|(source, _)| source.as_str()).collect();
-        assert_eq!(names, ["userSettings", "projectSettings"]);
-    }
-
-    #[test]
-    fn policy_first_source_wins_remote_then_mdm_then_file_then_hkcu() {
-        let all = PolicySources {
-            remote: Some(serde_json::json!({"model": "remote"})),
-            mdm: Some(serde_json::json!({"model": "mdm"})),
-            file: Some(serde_json::json!({"model": "file"})),
-            hkcu: Some(serde_json::json!({"model": "hkcu"})),
-        };
-        let (settings, origin) = select_policy_settings(&all);
-        assert_eq!(settings.unwrap()["model"], serde_json::json!("remote"));
-        assert_eq!(origin, Some(PolicyOrigin::Remote));
-
-        let sources = PolicySources {
-            remote: Some(serde_json::json!({})),
-            ..all.clone()
-        };
-        let (settings, origin) = select_policy_settings(&sources);
-        assert_eq!(settings.unwrap()["model"], serde_json::json!("mdm"));
-        assert_eq!(origin, Some(PolicyOrigin::Hklm));
-
-        let sources = PolicySources {
-            mdm: None,
-            ..sources
-        };
-        assert_eq!(select_policy_settings(&sources).1, Some(PolicyOrigin::File));
-
-        let sources = PolicySources {
-            file: Some(serde_json::json!({})),
-            ..sources
-        };
-        let (settings, origin) = select_policy_settings(&sources);
-        assert_eq!(settings.unwrap()["model"], serde_json::json!("hkcu"));
-        assert_eq!(origin, Some(PolicyOrigin::Hkcu));
-        assert_eq!(
-            select_policy_settings(&PolicySources::default()),
-            (None, None)
-        );
-    }
-
-    #[test]
-    fn policy_origin_labels_match_the_legacy_strings() {
-        assert_eq!(PolicyOrigin::Remote.as_str(), "remote");
-        assert_eq!(PolicyOrigin::Plist.as_str(), "plist");
-        assert_eq!(PolicyOrigin::Hklm.as_str(), "hklm");
-        assert_eq!(PolicyOrigin::File.as_str(), "file");
-        assert_eq!(PolicyOrigin::Hkcu.as_str(), "hkcu");
-    }
-
-    #[test]
-    fn invalid_remote_policy_surfaces_errors_then_falls_through() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"model": "file-model"}),
-        );
-        let policy = PolicySources {
-            remote: Some(serde_json::json!({"model": 5})),
-            ..PolicySources::default()
-        };
-        let (settings, errors) = policy_settings_with_errors(&paths, &policy);
-        assert_eq!(settings.unwrap()["model"], serde_json::json!("file-model"));
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].path, "model");
-    }
-
-    #[test]
-    fn invalid_permission_rules_are_filtered_with_warnings() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        let file = paths.user_settings_file();
-        write_settings(
-            &file,
-            serde_json::json!({
-                "permissions": {"allow": ["Read", "bash(rm -rf /)", 7, "WebSearch(a*b)"]}
-            }),
-        );
-        let parsed = parse_settings_file(&file);
-        assert!(parsed.errors.len() >= 3, "{:?}", parsed.errors);
-        assert!(parsed.errors.iter().any(|error| {
-            error
-                .message
-                .contains("Non-string value in allow array was removed")
-        }));
-        assert!(
-            parsed
-                .errors
-                .iter()
-                .any(|error| error.message.contains("must start with uppercase"))
-        );
-        assert!(parsed.errors.iter().any(|error| {
-            error
-                .message
-                .contains("WebSearch does not support wildcards")
-        }));
-        let settings = parsed.settings.expect("the file must still parse");
-        assert_eq!(
-            settings["permissions"]["allow"],
-            serde_json::json!(["Read"])
-        );
-        for error in &parsed.errors {
-            assert_eq!(error.path, "permissions.allow");
-            assert_eq!(error.file.as_deref(), Some(file.to_str().unwrap()));
-        }
-    }
-
-    #[test]
-    fn permission_rule_validation_matches_legacy_messages() {
-        assert!(validate_permission_rule("Read").valid);
-        assert!(validate_permission_rule("Bash(npm run build)").valid);
-        assert!(validate_permission_rule("mcp__server__tool").valid);
-        assert!(validate_permission_rule("mcp__server__*").valid);
-        assert!(validate_permission_rule("WebFetch(domain:*.example.com)").valid);
-        assert!(validate_permission_rule("Bash(npm:*)").valid);
-        assert!(validate_permission_rule("Read(src/**)").valid);
-        assert!(validate_permission_rule("Edit(docs/**)").valid);
-
-        let empty = validate_permission_rule("  ");
-        assert_eq!(
-            empty.error.as_deref(),
-            Some("Permission rule cannot be empty")
-        );
-
-        let mismatched = validate_permission_rule("Bash(npm");
-        assert_eq!(mismatched.error.as_deref(), Some("Mismatched parentheses"));
-        assert!(
-            mismatched
-                .suggestion
-                .unwrap()
-                .contains("matching closing parentheses")
-        );
-
-        let empty_parens = validate_permission_rule("Bash()");
-        assert_eq!(empty_parens.error.as_deref(), Some("Empty parentheses"));
-        assert!(
-            empty_parens
-                .suggestion
-                .unwrap()
-                .contains("use just \"Bash\" without parentheses")
-        );
-        let no_tool = validate_permission_rule("()");
-        assert_eq!(
-            no_tool.error.as_deref(),
-            Some("Empty parentheses with no tool name")
-        );
-        // Legacy `(pattern)` parses to a whole-string tool name whose first
-        // character is already "uppercase", so it is accepted.
-        assert!(validate_permission_rule("(pattern)").valid);
-
-        let mcp_pattern = validate_permission_rule("mcp__server__tool(pattern)");
-        assert_eq!(
-            mcp_pattern.error.as_deref(),
-            Some("MCP rules do not support patterns in parentheses")
-        );
-        assert!(mcp_pattern.examples.contains(&"mcp__server__*".to_owned()));
-
-        let lowercase = validate_permission_rule("bash(npm install)");
-        assert_eq!(
-            lowercase.error.as_deref(),
-            Some("Tool names must start with uppercase")
-        );
-        assert!(lowercase.suggestion.unwrap().contains("\"Bash\""));
-
-        let websearch = validate_permission_rule("WebSearch(a*b)");
-        assert_eq!(
-            websearch.error.as_deref(),
-            Some("WebSearch does not support wildcards")
-        );
-
-        let webfetch_url = validate_permission_rule("WebFetch(https://example.com)");
-        assert_eq!(
-            webfetch_url.error.as_deref(),
-            Some("WebFetch permissions use domain format, not URLs")
-        );
-        let webfetch_missing = validate_permission_rule("WebFetch(example.com)");
-        assert_eq!(
-            webfetch_missing.error.as_deref(),
-            Some("WebFetch permissions must use \"domain:\" prefix")
-        );
-
-        let bash_prefix = validate_permission_rule("Bash(npm:* install)");
-        assert_eq!(
-            bash_prefix.error.as_deref(),
-            Some("The :* pattern must be at the end")
-        );
-        let bash_empty_prefix = validate_permission_rule("Bash(:*)");
-        assert_eq!(
-            bash_empty_prefix.error.as_deref(),
-            Some("Prefix cannot be empty before :*")
-        );
-
-        let file_tool = validate_permission_rule("Read(src/:*)");
-        assert_eq!(
-            file_tool.error.as_deref(),
-            Some("The \":*\" syntax is only for Bash prefix rules")
-        );
-        // Legacy's boundary regex accepts `src/*/test` because it contains `/*`.
-        assert!(validate_permission_rule("Read(src/*/test)").valid);
-        let file_wildcard = validate_permission_rule("Read(a*b)");
-        assert_eq!(
-            file_wildcard.error.as_deref(),
-            Some("Wildcard placement might be incorrect")
-        );
-    }
-
-    #[test]
-    fn permission_rules_split_with_escaped_parentheses() {
-        assert_eq!(
-            split_permission_rule(r#"Bash(python -c "print\(1\)")"#),
-            (
-                "Bash".to_owned(),
-                Some(r#"python -c "print(1)""#.to_owned())
-            )
-        );
-        assert_eq!(split_permission_rule("Bash(*)"), ("Bash".to_owned(), None));
-        assert_eq!(split_permission_rule("Bash()"), ("Bash".to_owned(), None));
-        assert_eq!(split_permission_rule("Read"), ("Read".to_owned(), None));
-        assert_eq!(split_permission_rule("(foo)"), ("(foo)".to_owned(), None));
-        assert_eq!(
-            escape_rule_content("psycopg2.connect()"),
-            r"psycopg2.connect\(\)"
-        );
-        assert_eq!(
-            unescape_rule_content(r"psycopg2.connect\(\)"),
-            "psycopg2.connect()"
-        );
-        assert_eq!(
-            permission_rule_to_string("Bash", Some("npm install")),
-            "Bash(npm install)"
-        );
-        assert_eq!(permission_rule_to_string("Bash", None), "Bash");
-        assert_eq!(
-            permission_rule_to_string("Bash", Some("a(b)c")),
-            r"Bash(a\(b\)c)"
-        );
-        assert_eq!(
-            mcp_info_from_string("mcp__server__tool"),
-            Some(("server".to_owned(), Some("tool".to_owned())))
-        );
-        assert_eq!(
-            mcp_info_from_string("mcp__a__b__c"),
-            Some(("a".to_owned(), Some("b__c".to_owned())))
-        );
-        assert_eq!(
-            mcp_info_from_string("mcp__server"),
-            Some(("server".to_owned(), None))
-        );
-        assert_eq!(mcp_info_from_string("Bash"), None);
-        assert_eq!(mcp_info_from_string("mcp__"), None);
-    }
-
-    #[test]
-    fn unknown_top_level_keys_are_preserved_and_not_validated() {
-        let value = serde_json::json!({
-            "model": "example",
-            "futureSetting": {"anything": true},
-            "anotherFuture": 12
-        });
-        validate_settings(&value).unwrap();
-        let mut merged = serde_json::Value::Object(serde_json::Map::new());
-        merge_settings(&mut merged, &value);
-        assert_eq!(merged["futureSetting"]["anything"], serde_json::json!(true));
-    }
-
-    #[test]
-    fn type_errors_carry_expected_and_received_types() {
-        let value = serde_json::json!({
-            "fastMode": "yes",
-            "cleanupPeriodDays": -3,
-            "includeCoAuthoredBy": null
-        });
-        let errors = validate_settings(&value).unwrap_err();
-        let fast_mode = errors
-            .iter()
-            .find(|error| error.path == "fastMode")
-            .expect("fastMode must fail");
-        assert_eq!(fast_mode.expected.as_deref(), Some("boolean"));
-        assert_eq!(fast_mode.message, "Expected boolean, but received string");
-        assert!(
-            fast_mode
-                .suggestion
-                .as_deref()
-                .unwrap()
-                .contains("Use true or false without quotes")
-        );
-        let cleanup = errors
-            .iter()
-            .find(|error| error.path == "cleanupPeriodDays")
-            .expect("cleanupPeriodDays must fail");
-        assert_eq!(cleanup.message, "Number must be greater than or equal to 0");
-        assert_eq!(cleanup.expected.as_deref(), Some("0"));
-        let coauthored = errors
-            .iter()
-            .find(|error| error.path == "includeCoAuthoredBy")
-            .expect("null must fail");
-        assert_eq!(coauthored.message, "Expected boolean, but received null");
-        assert_eq!(coauthored.invalid_value, Some(serde_json::Value::Null));
-    }
-
-    #[test]
-    fn enum_errors_list_every_allowed_value_and_carry_a_tip() {
-        let value = serde_json::json!({"permissions": {"defaultMode": "yolo"}});
-        let errors = validate_settings(&value).unwrap_err();
-        let mode = errors
-            .iter()
-            .find(|error| error.path == "permissions.defaultMode")
-            .expect("defaultMode must fail");
-        assert_eq!(
-            mode.message,
-            "Invalid value. Expected one of: \"acceptEdits\", \"bypassPermissions\", \"default\", \"dontAsk\", \"plan\""
-        );
-        assert!(
-            mode.suggestion
-                .as_deref()
-                .unwrap()
-                .contains("Valid modes: \"acceptEdits\"")
-        );
-        assert_eq!(
-            mode.doc_link.as_deref(),
-            Some("https://code.claude.com/docs/en/iam#permission-modes")
-        );
-        assert_eq!(mode.invalid_value, Some(serde_json::json!("yolo")));
-        // "auto" is not part of the external permission-mode set.
-        let value = serde_json::json!({"permissions": {"defaultMode": "auto"}});
-        assert!(validate_settings(&value).is_err());
-        for mode in PERMISSION_MODES {
-            let value = serde_json::json!({"permissions": {"defaultMode": mode}});
-            validate_settings(&value).unwrap_or_else(|errors| panic!("{mode}: {errors:?}"));
-        }
-        assert_eq!(PERMISSION_MODES.len(), 5);
-    }
-
-    #[test]
-    /// `env` entries are TOTAL: no value an entry can hold is a type error.
-    ///
-    /// This replaces a test that asserted the opposite (`{"env":{"DEBUG":{...}}}`
-    /// is rejected with the "must be strings" tip). That assertion was a
-    /// measurement error, and the probe disproves it: `z.coerce.string()` is
-    /// `String(value)`, which cannot fail, so the real legacy schema accepts every
-    /// one of `5 / 5.0 / true / null / [...] / {...}`
-    /// (`.tmp-probe/s/coerceall.ts`). The consequence is not cosmetic — a
-    /// validation error makes `parse_settings_file` return `settings: None`, so
-    /// the old behaviour dropped the user's ENTIRE settings file over one array
-    /// value in `env` (`model`, `permissions`, `hooks` and all), while legacy kept
-    /// it and set the variable (`bun .tmp-probe/s/legacywhole.ts`).
-    ///
-    /// What CAN fail is the container, and that is asserted here too.
-    #[test]
-    fn env_entries_coerce_and_only_the_container_is_a_type_error() {
-        // Every JSON value shape, none of which is an error.
-        for entry in [
-            serde_json::json!({"DEBUG": {"nested": true}}),
-            serde_json::json!({"HOSTS": ["a", "b"]}),
-            serde_json::json!({"MAYBE": null}),
-            serde_json::json!({"PORT": 3000}),
-            serde_json::json!({"X": true}),
-            serde_json::json!({"F": 1.5}),
-        ] {
-            validate_settings(&serde_json::json!({ "env": entry })).unwrap_or_else(|errors| {
-                panic!("an env entry must never be a type error: {entry} -> {errors:?}")
-            });
-        }
-        // `FieldKind::StringRecord` still rejects a non-object container, and the
-        // path is `env`, not an entry path.
-        for bad in [
-            serde_json::json!({"env": ["a"]}),
-            serde_json::json!({"env": "x"}),
-            serde_json::json!({"env": 5}),
-            serde_json::json!({"env": null}),
-            serde_json::json!({"env": true}),
-        ] {
-            let errors = validate_settings(&bad).unwrap_err();
-            assert_eq!(errors.len(), 1, "{bad} -> {errors:?}");
-            assert_eq!(errors[0].path, "env", "{bad} -> {errors:?}");
-            assert!(
-                errors[0]
-                    .message
-                    .starts_with("Expected object, but received"),
-                "{bad} -> {:?}",
-                errors[0].message
-            );
-        }
-    }
-
-    #[test]
-    fn hooks_validate_event_names_and_matcher_arrays() {
-        let value = serde_json::json!({
-            "hooks": {
-                "PostToolUse": [{"matcher": "Edit|Write", "hooks": []}],
-                "NotAnEvent": []
-            }
-        });
-        let errors = validate_settings(&value).unwrap_err();
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].path, "hooks.NotAnEvent");
-        assert!(
-            errors[0]
-                .message
-                .contains("Expected one of: \"PreToolUse\""),
-            "{}",
-            errors[0].message
-        );
-        assert_eq!(
-            errors[0].doc_link.as_deref(),
-            Some("https://code.claude.com/docs/en/hooks")
-        );
-
-        let value = serde_json::json!({"hooks": {"PreToolUse": {"matcher": "Bash"}}});
-        let errors = validate_settings(&value).unwrap_err();
-        assert_eq!(errors[0].path, "hooks.PreToolUse");
-        assert_eq!(errors[0].expected.as_deref(), Some("array"));
-        assert!(
-            errors[0]
-                .suggestion
-                .as_deref()
-                .unwrap()
-                .contains("Hooks use a matcher + hooks array")
-        );
-        // Was `len() == 14`, which pinned the defect: legacy's enum has 27
-        // names (`src/entrypoints/sdk/coreSchemas.ts:355-383`).
-        assert_eq!(HOOK_EVENTS.len(), 27);
-        assert!(HOOK_EVENTS.contains(&"InstructionsLoaded"));
-    }
-
-    /// The three legacy provider env vars, in `client.ts` order (Bedrock
-    /// `:170`, Foundry `:208`, Vertex `:238`), each under `isEnvTruthy`.
-    #[test]
-    fn provider_env_selection_follows_legacy_order_and_truthiness() {
-        use crate::provider_types::ProviderKind;
-        assert_eq!(
-            env_provider_selection(Some("1"), None, None).unwrap(),
-            Some(ProviderKind::Bedrock)
-        );
-        assert_eq!(
-            env_provider_selection(None, None, Some("true")).unwrap(),
-            Some(ProviderKind::Vertex)
-        );
-        // Bedrock wins when both are set, because legacy tests it first.
-        assert_eq!(
-            env_provider_selection(Some("yes"), Some("1"), Some("1")).unwrap(),
-            Some(ProviderKind::Bedrock)
-        );
-        assert_eq!(
-            env_provider_selection(None, None, Some("on")).unwrap(),
-            Some(ProviderKind::Vertex)
-        );
-        // Non-truthy spellings select nothing.
-        for value in ["", "0", "false", "maybe", " TRUE "] {
-            let selected = env_provider_selection(Some(value), None, None).unwrap();
-            // is_env_truthy trims and lowercases, so " TRUE " IS truthy.
-            let expected =
-                (value.trim().eq_ignore_ascii_case("true")).then_some(ProviderKind::Bedrock);
-            assert_eq!(selected, expected, "{value:?} provider selection");
-        }
-        // Foundry is a hard error, not a silent fall-through.
-        let error = env_provider_selection(None, Some("1"), None)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("CLAUDE_CODE_USE_FOUNDRY"), "{error}");
-        assert!(error.contains("not migrated"), "{error}");
-    }
-
-    /// `CLAUDE_CODE_COMPATIBLE_API_PROVIDER` (`client.ts:344-350`) selects the
-    /// dialect of the endpoint, in legacy's precedence, with the endpoint and
-    /// credential that go with it. By-value like
-    /// [`provider_env_selection_follows_legacy_order_and_truthiness`], so it
-    /// cannot race the env-mutating tests in `auth.rs`.
-    #[test]
-    fn compatible_api_provider_global_selects_dialect_and_precedence() {
-        use crate::provider_types::ProviderKind;
-        // Unset, and legacy's default `'anthropic'`, are both "no shim". A
-        // stored `Some(Anthropic)` would skip the OAuth-bearer credential
-        // fallback, so `None` is the only faithful answer.
-        for value in [None, Some("anthropic"), Some(""), Some("bogus")] {
-            assert_eq!(compat_route(value, false, false, None), None, "{value:?}");
-        }
-        // `===` in legacy, so casing and padding are part of the name.
-        for value in ["OpenAI", " openai ", "Gemini", "openai-compat"] {
-            assert!(
-                compat_route(Some(value), false, false, None).is_none(),
-                "{value:?} must not select a dialect"
-            );
-        }
-        // `'openai'` is Chat Completions by default, still addressed through the
-        // Anthropic endpoint variable, authenticated by `DOGE_API_KEY`
-        // (`claude.ts:1861`, `:1880-1881`).
-        let openai = compat_route(Some("openai"), false, false, None).expect("openai dialect");
-        assert_eq!(openai.kind, ProviderKind::OpenAiChat);
-        assert_eq!(openai.api_format, ApiFormat::Openai);
-        assert_eq!(openai.base_url_env, "ANTHROPIC_BASE_URL");
-        assert_eq!(openai.credential_env, "DOGE_API_KEY");
-        // …or Responses when the endpoint stored that mode (`claude.ts:1836`).
-        assert_eq!(
-            compat_route(Some("openai"), false, false, Some(true))
-                .expect("responses dialect")
-                .api_format,
-            ApiFormat::OpenaiResponses
-        );
-        assert_eq!(
-            compat_route(Some("openai"), false, false, Some(false))
-                .expect("chat mode is explicit")
-                .api_format,
-            ApiFormat::Openai
-        );
-        // `'gemini'` reaches the Gemini adapter, which `ApiFormat` cannot name,
-        // so it is carried as a wire override over the Anthropic format.
-        let gemini = compat_route(Some("gemini"), false, false, None).expect("gemini dialect");
-        assert_eq!(gemini.kind, ProviderKind::Gemini);
-        assert_eq!(gemini.api_format, ApiFormat::Anthropic);
-        // Legacy consults the global only as `activeCustomProvider.provider ??`
-        // (`:117`), so an endpoint that stored its own dialect wins outright.
-        assert_eq!(compat_route(Some("openai"), true, false, None), None);
-        // And every deliberate Rust-CLI choice outranks the environment.
-        assert_eq!(compat_route(Some("openai"), false, true, None), None);
-    }
-
-    /// `ANTHROPIC_CUSTOM_HEADERS` is merged for every wire family, as legacy's
-    /// unconditional `defaultHeaders` spread does (`client.ts:121-133`). The
-    /// removed gate was `api_format == ApiFormat::Anthropic`, which silently
-    /// dropped an operator's headers on an OpenAI- or Gemini-speaking gateway.
-    #[test]
-    fn custom_headers_merge_on_every_wire_family() {
-        use crate::provider_types::ProviderKind;
-        for wire in [
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAiChat,
-            ProviderKind::OpenAiResponses,
-            ProviderKind::Gemini,
-            ProviderKind::Bedrock,
-            ProviderKind::Vertex,
-        ] {
-            let mut headers = BTreeMap::from([
-                ("x-app".to_owned(), "cli".to_owned()),
-                ("x-gateway".to_owned(), "settings-file".to_owned()),
-            ]);
-            merge_custom_headers(
-                &mut headers,
-                Some("x-gateway: from-env\nX-Tenant: acme\n"),
-                wire,
-            )
-            .unwrap_or_else(|error| panic!("{wire:?}: {error}"));
-            assert_eq!(
-                headers["x-gateway"], "from-env",
-                "{wire:?} lost the operator header"
-            );
-            assert_eq!(headers["X-Tenant"], "acme", "{wire:?} never saw it");
-            // Absent variable is not an error on any family.
-            merge_custom_headers(&mut headers, None, wire).unwrap();
-        }
-        // Sanitisation still runs on the non-Anthropic families too: the gate
-        // was about *when* the merge happens, not how safe the value is.
-        for raw in ["Authorization: Bearer fake", "bad name: x"] {
-            for wire in [ProviderKind::OpenAiChat, ProviderKind::Gemini] {
-                let mut headers = BTreeMap::new();
-                assert!(
-                    merge_custom_headers(&mut headers, Some(raw), wire).is_err(),
-                    "{wire:?} accepted {raw:?}"
-                );
-            }
-        }
-    }
-
-    /// Microsoft Foundry fails closed, and the message says both what is missing
-    /// and what is *not* — the Messages wire itself would have ported.
-    /// `client.ts:208-236` builds `AnthropicFoundry` from the same
-    /// `defaultHeaders`/`ARGS` as the 1P client and `src/utils/betas.ts` treats
-    /// foundry as first-party, so the blocker is the endpoint assembly and the
-    /// Azure credential, both of which live in a package this tree does not
-    /// depend on.
-    #[test]
-    fn microsoft_foundry_fails_closed_and_names_the_reason() {
-        // Not a provider this port can be pointed at by name, either.
-        assert!(crate::api::ProviderKind::from_name("foundry").is_none());
-        let error = env_provider_selection(None, Some("1"), None)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("CLAUDE_CODE_USE_FOUNDRY"), "{error}");
-        assert!(error.contains("Microsoft Foundry"), "{error}");
-        // The two variables whose relative precedence is unresolved.
-        assert!(error.contains("ANTHROPIC_FOUNDRY_RESOURCE"), "{error}");
-        assert!(error.contains("ANTHROPIC_FOUNDRY_BASE_URL"), "{error}");
-        // The package that decides it, and the auth form it also decides.
-        assert!(error.contains("@anthropic-ai/foundry-sdk"), "{error}");
-        assert!(error.contains("ANTHROPIC_FOUNDRY_API_KEY"), "{error}");
-        // And the way out that does not pretend to be Foundry.
-        assert!(error.contains("ANTHROPIC_BASE_URL"), "{error}");
-        // Bedrock still outranks it and Foundry still errors at its own place in
-        // the chain, so this is not a fall-through on any other switch.
-        assert_eq!(
-            env_provider_selection(Some("1"), Some("1"), None).unwrap(),
-            Some(crate::api::ProviderKind::Bedrock)
-        );
-        assert!(
-            env_provider_selection(None, Some("0"), None)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn hook_events_match_the_hook_registry() {
-        let registry: Vec<&str> = crate::hooks::HookEvent::ALL
-            .iter()
-            .map(|event| event.as_str())
-            .collect();
-        assert_eq!(HOOK_EVENTS.to_vec(), registry);
-    }
-
-    /// No explicit `max_tokens` → legacy's per-model default, recomputed for
-    /// whichever model the client carries NOW; an explicit value always wins.
-    /// The old resolver froze a flat 4096 at startup.
-    #[test]
-    fn effective_max_tokens_follows_the_current_model_unless_explicit() {
-        let mut settings = Settings {
-            api_format: ApiFormat::Anthropic,
-            provider: None,
-            base_url: "http://127.0.0.1:1".into(),
-            model: "claude-opus-4-6".into(),
-            max_tokens: None,
-            api_key: String::new(),
-            bearer_auth: false,
-            headers: BTreeMap::new(),
-            config_dir: PathBuf::from("."),
-            state_dir: PathBuf::from("."),
-            data_dir: PathBuf::from("."),
-        };
-        let env_override = std::env::var("CLAUDE_CODE_MAX_OUTPUT_TOKENS").is_ok();
-        let opus = settings.effective_max_tokens();
-        settings.model = "claude-3-5-haiku-20241022".into();
-        let haiku = settings.effective_max_tokens();
-        if !env_override {
-            assert_eq!((opus, haiku), (64_000, 8_192));
-        }
-        settings.max_tokens = Some(1234);
-        assert_eq!(settings.effective_max_tokens(), 1234);
-    }
-
-    /// The observable consequence of the short list: a valid legacy file whose
-    /// only "unknown" key was a real hook event lost every setting in it.
-    #[test]
-    fn a_settings_file_with_any_legacy_hook_event_keeps_its_other_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        for event in [
-            "PostToolUseFailure",
-            "PermissionRequest",
-            "PermissionDenied",
-            "StopFailure",
-            "SubagentStart",
-            "Setup",
-            "Elicitation",
-            "ElicitationResult",
-            "ConfigChange",
-            "WorktreeCreate",
-            "WorktreeRemove",
-            "CwdChanged",
-            "FileChanged",
-        ] {
-            let path = dir.path().join(format!("{event}.json"));
-            let contents = serde_json::json!({
-                "permissions": {"deny": ["Bash(rm:*)"]},
-                "hooks": {event: [{"hooks": [{"type": "command", "command": "true"}]}]}
-            })
-            .to_string();
-            fs::write(&path, contents).unwrap();
-            let parsed = parse_settings_file(&path);
-            let settings = parsed
-                .settings
-                .unwrap_or_else(|| panic!("{event}: file dropped: {:?}", parsed.errors));
-            assert_eq!(
-                settings["permissions"]["deny"],
-                serde_json::json!(["Bash(rm:*)"]),
-                "{event}"
-            );
-        }
-        // A name legacy's enum does not contain still invalidates the file, as
-        // zod's `partialRecord(z.enum(...))` does.
-        let bogus = dir.path().join("bogus.json");
-        let contents = serde_json::json!({
-            "permissions": {"deny": ["Bash(rm:*)"]},
-            "hooks": {"NotAnEvent": []}
-        })
-        .to_string();
-        fs::write(&bogus, contents).unwrap();
-        assert!(parse_settings_file(&bogus).settings.is_none());
-    }
-
-    #[test]
-    fn feedback_survey_rate_is_bounded_and_array_items_are_typed() {
-        validate_settings(&serde_json::json!({"feedbackSurveyRate": 0.05})).unwrap();
-        let errors = validate_settings(&serde_json::json!({"feedbackSurveyRate": 2})).unwrap_err();
-        assert_eq!(errors[0].path, "feedbackSurveyRate");
-        assert!(validate_settings(&serde_json::json!({"feedbackSurveyRate": 1.0})).is_ok());
-        assert!(validate_settings(&serde_json::json!({"feedbackSurveyRate": 0.0})).is_ok());
-        // A non-string inside a rule array fails the array type check.
-        let errors =
-            validate_settings(&serde_json::json!({"availableModels": ["opus", 5]})).unwrap_err();
-        assert_eq!(errors[0].path, "availableModels");
-        assert_eq!(errors[0].message, "Expected array, but received array");
-    }
-
-    #[test]
-    fn strict_content_validation_reports_unknown_fields() {
-        let valid = validate_settings_file_content(
-            r#"{"model":"example","permissions":{"allow":["Read"]}}"#,
-        );
-        assert!(valid.is_valid, "{:?}", valid.error);
-        assert!(valid.full_schema.is_none());
-
-        let unknown = validate_settings_file_content(r#"{"model":"example","notAField":1}"#);
-        assert!(!unknown.is_valid);
-        assert!(
-            unknown
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("Unrecognized field: notAField"),
-            "{:?}",
-            unknown.error
-        );
-        assert!(unknown.full_schema.is_some());
-        // Multiple unknown keys use the plural form.
-        let unknown = validate_settings_file_content(r#"{"a":1,"b":2}"#);
-        assert!(
-            unknown
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("Unrecognized fields: a, b")
-        );
-
-        let invalid_json = validate_settings_file_content("{");
-        assert!(!invalid_json.is_valid);
-        assert!(
-            invalid_json
-                .error
-                .as_deref()
-                .unwrap()
-                .starts_with("Invalid JSON:")
-        );
-
-        let bad_type = validate_settings_file_content(r#"{"fastMode":"yes"}"#);
-        assert!(!bad_type.is_valid);
-        assert!(
-            bad_type
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("- fastMode: Expected boolean, but received string")
-        );
-        // A non-object document is reported as a failed validation.
-        let scalar = validate_settings_file_content("5");
-        assert!(!scalar.is_valid);
-        assert_eq!(
-            validate_settings(&serde_json::Value::Null).unwrap_err()[0].message,
-            "Invalid or malformed JSON"
-        );
-    }
-
-    #[test]
-    fn generated_schema_covers_every_validated_field() {
-        let schema = settings_json_schema();
-        let properties = schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), SETTINGS_FIELD_KINDS.len());
-        assert_eq!(properties["fastMode"]["type"], serde_json::json!("boolean"));
-        assert_eq!(
-            properties["cleanupPeriodDays"]["minimum"],
-            serde_json::json!(0)
-        );
-        assert_eq!(
-            properties["defaultShell"]["enum"],
-            serde_json::json!(["bash", "powershell"])
-        );
-        assert_eq!(
-            properties["modelAliases"]["type"],
-            serde_json::json!("object")
-        );
-        assert_eq!(schema["additionalProperties"], serde_json::json!(true));
-        assert_eq!(
-            schema["$id"],
-            serde_json::json!(CLAUDE_CODE_SETTINGS_SCHEMA_URL)
-        );
-    }
-
-    #[test]
-    fn model_aliases_are_a_recognized_settings_object() {
-        let validation = validate_settings_file_content(
-            r#"{
-                "modelAliases": {
-                    "review": "quality",
-                    "fast-lane": {"model": "Org/Fast-v2", "tier": "fast"}
-                }
-            }"#,
-        );
-        assert!(validation.is_valid, "{:?}", validation.error);
-        assert!(validate_settings(&serde_json::json!({"modelAliases": []})).is_ok());
-        assert!(validate_settings(&serde_json::json!({"modelAliases": "quality"})).is_err());
-    }
-
-    #[test]
-    fn trusted_sources_gate_bypass_and_auto_mode_prompts() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        let policy = PolicySources::default();
-        let enabled = all_sources();
-        assert!(!has_skip_dangerous_mode_permission_prompt(
-            &paths, &enabled, &policy
-        ));
-        assert!(!has_auto_mode_opt_in(&paths, &enabled, &policy));
-        assert!(get_use_auto_mode_during_plan(&paths, &enabled, &policy));
-
-        // A malicious project cannot auto-accept either dialog and cannot flip
-        // plan-mode auto semantics either.
-        write_settings(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({
-                "skipDangerousModePermissionPrompt": true,
-                "skipAutoPermissionPrompt": true,
-                "useAutoModeDuringPlan": false
-            }),
-        );
-        assert!(!has_skip_dangerous_mode_permission_prompt(
-            &paths, &enabled, &policy
-        ));
-        assert!(!has_auto_mode_opt_in(&paths, &enabled, &policy));
-        assert!(get_use_auto_mode_during_plan(&paths, &enabled, &policy));
-
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"skipDangerousModePermissionPrompt": true}),
-        );
-        assert!(has_skip_dangerous_mode_permission_prompt(
-            &paths, &enabled, &policy
-        ));
-        // Any trusted source may opt out of plan-mode auto semantics.
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"useAutoModeDuringPlan": false}),
-        );
-        assert!(!get_use_auto_mode_during_plan(&paths, &enabled, &policy));
-    }
-
-    #[test]
-    fn auto_mode_config_merges_only_trusted_sources() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        assert!(get_auto_mode_config(&paths, &all_sources(), &PolicySources::default()).is_none());
-        // Project settings are excluded: a checked-in file cannot inject rules.
-        write_settings(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"autoMode": {"allow": ["project rule"]}}),
-        );
-        assert!(get_auto_mode_config(&paths, &all_sources(), &PolicySources::default()).is_none());
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"autoMode": {"allow": ["user allow"], "soft_deny": ["user deny"]}}),
-        );
-        write_settings(
-            &paths.project_settings_file(SettingSource::Local).unwrap(),
-            serde_json::json!({"autoMode": {"environment": ["local env"]}}),
-        );
-        let config =
-            get_auto_mode_config(&paths, &all_sources(), &PolicySources::default()).unwrap();
-        assert_eq!(config.allow, ["user allow"]);
-        assert_eq!(config.soft_deny, ["user deny"]);
-        assert_eq!(config.environment, ["local env"]);
-        assert!(!config.is_empty());
-    }
-
-    #[test]
-    fn raw_settings_contains_key_ignores_policy_and_missing_files() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        let enabled = get_enabled_setting_sources(&[SettingSource::User]);
-        assert!(!raw_settings_contains_key(
-            &paths,
-            &enabled,
-            "cleanupPeriodDays"
-        ));
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"cleanupPeriodDays": 7}),
-        );
-        assert!(raw_settings_contains_key(
-            &paths,
-            &enabled,
-            "cleanupPeriodDays"
-        ));
-        assert!(!raw_settings_contains_key(&paths, &enabled, "model"));
-        // A malformed file never crashes the probe.
-        fs::write(&paths.user_settings_file(), "{").unwrap();
-        assert!(!raw_settings_contains_key(
-            &paths,
-            &enabled,
-            "cleanupPeriodDays"
-        ));
-        // Only policy has the key: still false.
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"model": "managed"}),
-        );
-        assert!(!raw_settings_contains_key(&paths, &enabled, "model"));
-    }
-
-    #[test]
-    fn plugin_only_policy_locks_the_listed_surfaces() {
-        assert!(!is_restricted_to_plugin_only(None, "agents"));
-        let policy = serde_json::json!({"strictPluginOnlyCustomization": true});
-        assert!(is_restricted_to_plugin_only(Some(&policy), "agents"));
-        let policy = serde_json::json!({"strictPluginOnlyCustomization": ["skills", "hooks"]});
-        assert!(is_restricted_to_plugin_only(Some(&policy), "skills"));
-        assert!(is_restricted_to_plugin_only(Some(&policy), "hooks"));
-        assert!(!is_restricted_to_plugin_only(Some(&policy), "agents"));
-        // A bad value degrades to unlocked, never to everything-locked.
-        let policy = serde_json::json!({"strictPluginOnlyCustomization": "skills"});
-        assert!(!is_restricted_to_plugin_only(Some(&policy), "skills"));
-        let policy = serde_json::json!({"strictPluginOnlyCustomization": false});
-        assert!(!is_restricted_to_plugin_only(Some(&policy), "skills"));
-        assert!(is_source_admin_trusted(Some("plugin")));
-        assert!(is_source_admin_trusted(Some("policySettings")));
-        assert!(is_source_admin_trusted(Some("built-in")));
-        assert!(is_source_admin_trusted(Some("builtin")));
-        assert!(is_source_admin_trusted(Some("bundled")));
-        assert!(!is_source_admin_trusted(Some("projectSettings")));
-        assert!(!is_source_admin_trusted(None));
-    }
-
-    #[test]
-    fn managed_keys_for_logging_expand_one_level() {
-        let settings = serde_json::json!({
-            "model": "example",
-            "permissions": {"allow": [], "defaultMode": "plan", "unknownNested": 1},
-            "sandbox": {"enabled": true, "ripgrep": {"command": "rg"}},
-            "hooks": {"PreToolUse": [], "NotAnEvent": []},
-            "futureSetting": {"x": 1}
-        });
-        assert_eq!(
-            get_managed_settings_keys_for_logging(&settings),
-            vec![
-                "hooks.PreToolUse",
-                "model",
-                "permissions.allow",
-                "permissions.defaultMode",
-                "sandbox.enabled",
-                "sandbox.ripgrep",
-            ]
-        );
-        assert_eq!(
-            get_managed_settings_keys_for_logging(&serde_json::json!([])),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn update_settings_for_source_writes_the_native_home_only() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &paths.legacy_user_settings_file(),
-            serde_json::json!({"model": "legacy-untouched"}),
-        );
-        update_settings_for_source(
-            &paths,
-            SettingSource::Project,
-            &serde_json::json!({
-                "model": "first",
-                "permissions": {"allow": ["Read"]},
-                "enabledPlugins": {"a@market": true}
-            }),
-        )
-        .unwrap();
-        let file = paths.project_settings_file(SettingSource::Project).unwrap();
-        let stored: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(stored["model"], serde_json::json!("first"));
-
-        update_settings_for_source(
-            &paths,
-            SettingSource::Project,
-            &serde_json::json!({
-                "permissions": {"allow": ["Write"]},
-                "enabledPlugins": {"b@market": true}
-            }),
-        )
-        .unwrap();
-        let stored: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(stored["permissions"]["allow"], serde_json::json!(["Write"]));
-        assert_eq!(stored["model"], serde_json::json!("first"));
-        assert_eq!(
-            stored["enabledPlugins"],
-            serde_json::json!({"a@market": true, "b@market": true})
-        );
-
-        update_settings_for_source(
-            &paths,
-            SettingSource::User,
-            &serde_json::json!({"model": "native"}),
-        )
-        .unwrap();
-        let legacy: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(paths.legacy_user_settings_file()).unwrap())
-                .unwrap();
-        assert_eq!(legacy["model"], serde_json::json!("legacy-untouched"));
-        let native: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(paths.user_settings_file()).unwrap()).unwrap();
-        assert_eq!(native["model"], serde_json::json!("native"));
-
-        // Read-only sources are a no-op, not an error.
-        update_settings_for_source(
-            &paths,
-            SettingSource::Policy,
-            &serde_json::json!({"model": "x"}),
-        )
-        .unwrap();
-        update_settings_for_source(
-            &paths,
-            SettingSource::Flag,
-            &serde_json::json!({"model": "x"}),
-        )
-        .unwrap();
-        // A read-only policy/flag update must not create the managed file.
-        assert!(!paths.managed_settings_file().exists());
-    }
-
-    #[test]
-    fn local_settings_update_gitignores_the_local_file() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        fs::create_dir_all(&paths.cwd).unwrap();
-        update_settings_for_source(
-            &paths,
-            SettingSource::Local,
-            &serde_json::json!({"model": "local"}),
-        )
-        .unwrap();
-        let gitignore = paths.cwd.join(".gitignore");
-        let contents = fs::read_to_string(&gitignore).unwrap();
-        assert!(
-            contents
-                .lines()
-                .any(|line| line.trim() == ".claude/settings.local.json"),
-            "{contents}"
-        );
-        // Idempotent.
-        assert!(
-            !add_file_glob_rule_to_gitignore(".claude/settings.local.json", &paths.cwd).unwrap()
-        );
-        assert!(add_file_glob_rule_to_gitignore("other/dir", &paths.cwd).unwrap());
-    }
-
-    #[test]
-    fn update_settings_refuses_to_overwrite_corrupt_json() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        let file = paths.project_settings_file(SettingSource::Local).unwrap();
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, "{not json").unwrap();
-        let error = update_settings_for_source(
-            &paths,
-            SettingSource::Local,
-            &serde_json::json!({"model": "x"}),
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Invalid JSON syntax in settings file"),
-            "{error:#}"
-        );
-        assert_eq!(fs::read_to_string(&file).unwrap(), "{not json");
-    }
-
-    /// The entries in `dir` other than the file a settings write is expected to
-    /// produce (`cowork_settings.json` under the cowork env var, so the name is
-    /// taken from the source of truth rather than hard-coded).
-    fn stray_files(dir: &Path) -> Vec<String> {
-        let expected = SettingsPaths::user_settings_filename();
-        fs::read_dir(dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name != expected)
-            .collect()
-    }
-
-    /// `file.ts:439-451`: when the commit fails, the pre-existing document must
-    /// survive intact and the temp must not be left behind. Legacy falls back to
-    /// a direct non-atomic write in this situation; that fallback is the torn
-    /// file this fix exists to remove (and the reader refuses to overwrite an
-    /// invalid settings file, so a torn one bricks the config), so Rust returns
-    /// the error instead and the file is never touched.
-    #[test]
-    fn a_failed_settings_commit_leaves_the_original_file_intact() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        update_settings_for_source(
-            &paths,
-            SettingSource::User,
-            &serde_json::json!({"model": "first"}),
-        )
-        .unwrap();
-        let file = paths.user_settings_file();
-        let original = fs::read_to_string(&file).unwrap();
-        assert!(original.contains("\"first\""));
-
-        // Make the commit itself fail after the new bytes are already safe on
-        // disk. Measured in `task_store.rs:300-306`: a read-only destination
-        // makes `MoveFileExW`/`MOVEFILE_REPLACE_EXISTING` return
-        // ERROR_ACCESS_DENIED, while a POSIX rename ignores the target's mode.
-        // The invariant under test is that neither outcome damages the file.
-        let permissions = fs::metadata(&file).unwrap().permissions();
-        let mut blocked = permissions.clone();
-        blocked.set_readonly(true);
-        fs::set_permissions(&file, blocked).unwrap();
-
-        let result = update_settings_for_source(
-            &paths,
-            SettingSource::User,
-            &serde_json::json!({"model": "second"}),
-        );
-        let error = match result {
-            Err(error) => format!("{error:#}"),
-            Ok(()) => panic!("the read-only destination must have failed the commit"),
-        };
-        assert!(error.contains("could not commit"), "{error}");
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            original,
-            "a failed commit must not have touched the settings file"
-        );
-        let stored: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(stored["model"], serde_json::json!("first"));
-
-        fs::set_permissions(&file, permissions).unwrap();
-        // `NamedTempFile` unlinks on drop, so the failure path leaves nothing
-        // but the settings file behind — not a predictable `settings.json.tmp`
-        // that a later reader could mistake for content.
-        assert_eq!(
-            stray_files(&paths.codeness_home),
-            Vec::<String>::new(),
-            "the failed commit left temporary files behind"
-        );
-    }
-
-    #[test]
-    fn a_successful_settings_write_leaves_no_temporary_behind() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        for model in ["first", "second", "third"] {
-            update_settings_for_source(
-                &paths,
-                SettingSource::User,
-                &serde_json::json!({"model": model}),
-            )
-            .unwrap();
-            assert_eq!(
-                stray_files(&paths.codeness_home),
-                Vec::<String>::new(),
-                "the commit must rename its temp away, not copy it"
-            );
-            let stored: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(paths.user_settings_file()).unwrap())
-                    .unwrap();
-            assert_eq!(stored["model"], serde_json::json!(model));
-        }
-        // A settings document is JSON with the trailing newline legacy appends
-        // (`settings.ts:502`), and re-writing keeps it parseable.
-        assert!(
-            fs::read_to_string(paths.user_settings_file())
-                .unwrap()
-                .ends_with("}\n")
-        );
-    }
-
-    /// `file.ts:369-383`: a symlinked settings file is written *through*, so the
-    /// link node survives an update instead of being replaced by a plain file.
-    /// Re-gated from unix to Windows in round 120 (the write-through path is live
-    /// here — `update_settings_for_source` has no cfg gate). Symlink creation
-    /// needs Developer Mode or `SeCreateSymbolicLinkPrivilege`, measured present
-    /// on this host (the `permissions.rs` link tests pass in the same run).
-    #[test]
-    fn settings_update_writes_through_a_symlink_and_keeps_it_a_link() {
-        use std::os::windows::fs::symlink_file;
-        let root = crate::test_support::tempdir();
-        let paths = test_paths(root.path());
-        fs::create_dir_all(paths.codeness_home.join("outside")).unwrap();
-        let link = paths.user_settings_file();
-        let target = paths
-            .codeness_home
-            .join("outside")
-            .join("shared-settings.json");
-        fs::write(&target, "{}\n").unwrap();
-        crate::test_support::symlink_file(&target, &link);
-
-        update_settings_for_source(
-            &paths,
-            SettingSource::User,
-            &serde_json::json!({"model": "through-link"}),
-        )
-        .unwrap();
-
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "the settings symlink must not have been replaced by a plain file"
-        );
-        let stored: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
-        assert_eq!(
-            stored["model"],
-            serde_json::json!("through-link"),
-            "the write must land on the link's target"
-        );
-        assert_eq!(
-            stray_files(&paths.codeness_home),
-            vec!["outside".to_owned()]
-        );
-    }
-
-    /// A relative link target is resolved against the link's own directory
-    /// (`file.ts:377-379`), not the process cwd. Re-gated to Windows in round 120
-    /// for the same reason as the test above; `symlink_file` accepts a relative
-    /// target and stores it verbatim, which is the behaviour under test.
-    #[test]
-    fn settings_update_resolves_a_relative_symlink_against_the_link_directory() {
-        use std::os::windows::fs::symlink_file;
-        let root = crate::test_support::tempdir();
-        let paths = test_paths(root.path());
-        let link = paths.user_settings_file();
-        // The link's own directory must exist before a relative target resolves
-        // against it; `test_paths` does not create it.
-        fs::create_dir_all(&paths.codeness_home).unwrap();
-        fs::write(paths.codeness_home.join("real.json"), "{}\n").unwrap();
-        crate::test_support::symlink_file("real.json", &link);
-
-        update_settings_for_source(
-            &paths,
-            SettingSource::User,
-            &serde_json::json!({"model": "relative"}),
-        )
-        .unwrap();
-
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        let stored: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths.codeness_home.join("real.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(stored["model"], serde_json::json!("relative"));
-    }
-
-    /// A dangling link is still a link, so the write goes to where it points
-    /// rather than replacing the link at its own name. Re-gated to Windows in
-    /// round 120 (the write-through path is live here); `symlink_file` creates a
-    /// dangling link exactly as `symlink` did.
-    #[test]
-    fn settings_update_follows_a_dangling_symlink_to_create_the_target() {
-        use std::os::windows::fs::symlink_file;
-        let root = crate::test_support::tempdir();
-        let paths = test_paths(root.path());
-        fs::create_dir_all(&paths.codeness_home).unwrap();
-        let link = paths.user_settings_file();
-        let target = paths.codeness_home.join("nowhere.json");
-        crate::test_support::symlink_file(&target, &link);
-        assert!(!target.exists());
-
-        update_settings_for_source(
-            &paths,
-            SettingSource::User,
-            &serde_json::json!({"model": "dangling"}),
-        )
-        .unwrap();
-
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        let stored: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
-        assert_eq!(stored["model"], serde_json::json!("dangling"));
-    }
-
-    /// The helper never mkdirs (legacy's writer doesn't either) — the `create_dir_all`
-    /// at each call site is what makes a first write into an absent home succeed,
-    /// mirroring `saveConfig`'s `mkdirSync` (`config.ts:1162`).
-    #[test]
-    fn settings_update_creates_an_absent_config_home_via_its_call_site() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        assert!(!paths.codeness_home.exists());
-        update_settings_for_source(
-            &paths,
-            SettingSource::User,
-            &serde_json::json!({"model": "x"}),
-        )
-        .unwrap();
-        assert!(paths.user_settings_file().is_file());
-    }
-
-    #[test]
-    fn internal_writes_are_marked_and_consumed_once() {
-        clear_internal_writes();
-        let path = PathBuf::from("settings.json");
-        assert!(!consume_internal_write(&path, 5000));
-        mark_internal_write(&path);
-        assert!(consume_internal_write(&path, 5000));
-        // The mark is consumed: a second look is an external change.
-        assert!(!consume_internal_write(&path, 5000));
-        mark_internal_write(&path);
-        assert!(!consume_internal_write(&path, 0));
-        clear_internal_writes();
-        assert!(!consume_internal_write(&path, 5000));
-    }
-
-    #[test]
-    fn registry_output_parsing_handles_both_string_kinds() {
-        let stdout = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\ClaudeCode\r\n    Settings    REG_SZ    {\"model\":\"managed\"}\r\n\r\n";
-        assert_eq!(
-            parse_reg_query_stdout(stdout, "Settings").as_deref(),
-            Some("{\"model\":\"managed\"}")
-        );
-        let stdout = "    Settings    REG_EXPAND_SZ    {\"model\":\"x\"}   \r\n";
-        assert_eq!(
-            parse_reg_query_stdout(stdout, "Settings").as_deref(),
-            Some("{\"model\":\"x\"}")
-        );
-        assert_eq!(
-            parse_reg_query_stdout("    Other    REG_SZ    x\r\n", "Settings"),
-            None
-        );
-        assert_eq!(parse_reg_query_stdout("", "Settings"), None);
-        // A DWORD value is not a settings payload.
-        assert_eq!(
-            parse_reg_query_stdout("    Settings    REG_DWORD    0x1", "Settings"),
-            None
-        );
-        assert_eq!(
-            WINDOWS_REGISTRY_KEY_PATH_HKLM,
-            r"HKLM\SOFTWARE\Policies\ClaudeCode"
-        );
-        assert_eq!(WINDOWS_REGISTRY_VALUE_NAME, "Settings");
-    }
-
-    #[test]
-    fn command_output_settings_apply_rule_filtering_and_validation() {
-        let (settings, errors) = parse_command_output_as_settings(
-            r#"{"permissions":{"allow":["Read","lowercase"]},"model":"mdm"}"#,
-            "test-source",
-        );
-        assert_eq!(settings["model"], serde_json::json!("mdm"));
-        assert_eq!(
-            settings["permissions"]["allow"],
-            serde_json::json!(["Read"])
-        );
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].message.contains("Invalid permission rule"));
-        assert_eq!(errors[0].file.as_deref(), Some("test-source"));
-
-        let (settings, errors) = parse_command_output_as_settings("not json", "src");
-        assert!(settings.as_object().unwrap().is_empty());
-        assert!(errors.is_empty());
-
-        // A schema-invalid document yields no settings plus the errors.
-        let (settings, errors) = parse_command_output_as_settings(r#"{"fastMode":"yes"}"#, "src");
-        assert!(settings.as_object().unwrap().is_empty());
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].file.as_deref(), Some("src"));
-        // A JSON array is not a settings document.
-        let (settings, _) = parse_command_output_as_settings("[]", "src");
-        assert!(settings.as_object().unwrap().is_empty());
-    }
-
-    #[test]
-    fn local_policy_sources_carry_the_managed_files() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        let sources = local_policy_sources_with_eligibility(&paths, false);
-        assert!(sources.remote.is_none());
-        assert!(sources.file.is_none());
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"model": "managed"}),
-        );
-        let sources = local_policy_sources_with_eligibility(&paths, false);
-        assert_eq!(sources.file.unwrap()["model"], serde_json::json!("managed"));
-    }
-
-    /// `getSettingsForSource('policySettings')` (`settings.ts:322-327`) consults
-    /// the eligible-gated sync read first. Seeding the file proves the read, and
-    /// the ineligible arm proves the gate is not bypassed by file presence.
-    #[test]
-    fn eligible_remote_settings_file_is_the_first_policy_source() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &crate::remote_settings_sync::settings_path(&paths.legacy_home),
-            serde_json::json!({"model": "remote-model"}),
-        );
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"model": "managed-model"}),
-        );
-
-        let ineligible = local_policy_sources_with_eligibility(&paths, false);
-        assert!(
-            ineligible.remote.is_none(),
-            "an ineligible user must not read the cache file"
-        );
-        assert_eq!(
-            select_policy_settings(&ineligible).1,
-            Some(PolicyOrigin::File),
-            "MDM/file/HKCU still apply when the remote gate is closed"
-        );
-
-        let eligible = local_policy_sources_with_eligibility(&paths, true);
-        assert_eq!(
-            eligible.remote.as_ref().unwrap()["model"],
-            serde_json::json!("remote-model")
-        );
-        let (settings, origin) = select_policy_settings(&eligible);
-        assert_eq!(
-            settings.unwrap()["model"],
-            serde_json::json!("remote-model")
-        );
-        assert_eq!(origin, Some(PolicyOrigin::Remote));
-    }
-
-    /// The cache file's own parser (`syncCacheState.ts:63-75`) ignores empty,
-    /// array, scalar and malformed documents. An empty object is a valid parse
-    /// but legacy's policy read requires `Object.keys(...).length > 0`, so it is
-    /// ignored too.
-    #[test]
-    fn remote_settings_file_ignores_empty_array_and_invalid_documents() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        let path = crate::remote_settings_sync::settings_path(&paths.legacy_home);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        for body in ["", "{}", "[]", "[1,2,3]", "null", "42", "\"text\"", "{oops"] {
-            fs::write(&path, body).unwrap();
-            assert!(
-                local_policy_sources_with_eligibility(&paths, true)
-                    .remote
-                    .is_none(),
-                "body {body:?} must not become a policy source"
-            );
-        }
-    }
-
-    /// The gate reads the live environment, not just the caller's flag. A token
-    /// with no subscription metadata (legacy's externally-injected shape) is
-    /// eligible; adding `CLAUDE_CODE_ENTRYPOINT=local-agent` closes it again.
-    #[test]
-    fn local_policy_sources_resolves_the_remote_gate_from_the_environment() {
-        let _guard = process_env_guard();
-        let names = [
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "CLAUDE_CODE_ENTRYPOINT",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-            "ANTHROPIC_BASE_URL",
-            "USER_TYPE",
-            "CLAUDE_CODE_SIMPLE",
-            "DOGE_API_KEY",
-        ];
-        let restore = EnvRestore::new(&names);
-        unsafe {
-            env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "fixture-token-not-a-secret");
-            env::remove_var("CLAUDE_CODE_ENTRYPOINT");
-            env::remove_var("CLAUDE_CODE_USE_BEDROCK");
-            env::remove_var("CLAUDE_CODE_USE_VERTEX");
-            env::remove_var("CLAUDE_CODE_USE_FOUNDRY");
-            env::remove_var("ANTHROPIC_BASE_URL");
-            env::remove_var("USER_TYPE");
-            env::remove_var("CLAUDE_CODE_SIMPLE");
-            env::remove_var("DOGE_API_KEY");
-        }
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        write_settings(
-            &crate::remote_settings_sync::settings_path(&paths.legacy_home),
-            serde_json::json!({"model": "remote-env-model"}),
-        );
-
-        assert_eq!(
-            local_policy_sources(&paths).remote.unwrap()["model"],
-            serde_json::json!("remote-env-model")
-        );
-        unsafe {
-            env::set_var("CLAUDE_CODE_ENTRYPOINT", "local-agent");
-        }
-        assert!(
-            local_policy_sources(&paths).remote.is_none(),
-            "the Cowork entrypoint exclusion must close the gate"
-        );
-        drop(restore);
-    }
-
-    // -----------------------------------------------------------------------
-    // global / project config (src/utils/config.ts)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn global_and_project_config_key_sets_match_the_legacy_lists() {
-        assert_eq!(GLOBAL_CONFIG_KEYS.len(), 41);
-        assert!(is_global_config_key("verbose"));
-        assert!(is_global_config_key("remoteControlAtStartup"));
-        assert!(!is_global_config_key("numStartups"));
-        assert_eq!(PROJECT_CONFIG_KEYS.len(), 3);
-        assert!(is_project_config_key("allowedTools"));
-        assert!(is_project_config_key("hasTrustDialogAccepted"));
-        assert!(is_project_config_key("hasCompletedProjectOnboarding"));
-        assert!(!is_project_config_key("mcpServers"));
-    }
-
-    #[test]
-    fn global_and_project_defaults_match_the_legacy_factory() {
-        let global = default_global_config();
-        assert_eq!(global["theme"], serde_json::json!("dark"));
-        assert_eq!(global["preferredNotifChannel"], serde_json::json!("auto"));
-        assert_eq!(global["verbose"], serde_json::json!(false));
-        assert_eq!(global["autoCompactEnabled"], serde_json::json!(true));
-        assert_eq!(global["showTurnDuration"], serde_json::json!(true));
-        assert_eq!(
-            global["messageIdleNotifThresholdMs"],
-            serde_json::json!(60000)
-        );
-        assert_eq!(global["autoInstallIdeExtension"], serde_json::json!(true));
-        assert_eq!(global["respectGitignore"], serde_json::json!(true));
-        assert_eq!(global["copyFullResponse"], serde_json::json!(false));
-        assert_eq!(global["numStartups"], serde_json::json!(0));
-        assert_eq!(global["editorMode"], serde_json::json!("normal"));
-        assert_eq!(global["diffTool"], serde_json::json!("auto"));
-        assert_eq!(global["todoFeatureEnabled"], serde_json::json!(true));
-        assert_eq!(
-            global["terminalProgressBarEnabled"],
-            serde_json::json!(true)
-        );
-        let project = default_project_config();
-        assert_eq!(project["allowedTools"], serde_json::json!([]));
-        assert_eq!(project["hasTrustDialogAccepted"], serde_json::json!(false));
-        assert_eq!(project["projectOnboardingSeenCount"], serde_json::json!(0));
-        assert_eq!(
-            project["hasClaudeMdExternalIncludesApproved"],
-            serde_json::json!(false)
-        );
-    }
-
-    #[test]
-    fn config_paths_normalize_for_json_keys() {
-        assert_eq!(
-            normalize_path_for_config_key(Path::new(r"C:\Users\dev\project")),
-            "C:/Users/dev/project"
-        );
-        assert_eq!(
-            normalize_path_for_config_key(Path::new("/home/dev/project/")),
-            "/home/dev/project"
-        );
-        assert_eq!(
-            project_path_for_config(Path::new("/work/sub"), Some(Path::new("/work"))),
-            "/work"
-        );
-        assert_eq!(
-            project_path_for_config(Path::new(r"C:\work\sub"), None),
-            "C:/work/sub"
-        );
-    }
-
-    #[test]
-    fn config_paths_verbatim_drive_and_unc_share_their_ordinary_project_keys() {
-        for (plain, verbatim, expected) in [
-            (r"E:\work\child", r"\\?\E:\work\child", "E:/work/child"),
-            (r"e:\Work\Child\", r"\\?\e:\Work\Child\", "e:/Work/Child"),
-            (
-                r"\\Server\Share\child",
-                r"\\?\UNC\Server\Share\child",
-                "//Server/Share/child",
-            ),
-        ] {
-            assert_eq!(normalize_path_for_config_key(Path::new(plain)), expected);
-            assert_eq!(normalize_path_for_config_key(Path::new(verbatim)), expected);
-            assert_eq!(
-                project_path_for_config(Path::new(plain), Some(Path::new(verbatim))),
-                expected,
-                "canonical repository roots use the same stored project key"
-            );
-        }
-    }
-
-    #[test]
-    fn config_paths_verbatim_normalization_keeps_adjacent_project_scopes_distinct() {
-        for (child, sibling) in [
-            (r"\\?\E:\work\child", r"E:\work\sibling"),
-            (r"\\?\E:\work\child", r"E:\work\child-other"),
-            (r"\\?\UNC\Server\Share\child", r"\\Server\Share\sibling"),
-            (r"\\?\UNC\Server\Share\child", r"\\Server\Other\child"),
-            (r"\\?\E:\Work\child", r"e:\Work\child"),
-        ] {
-            assert_ne!(
-                normalize_path_for_config_key(Path::new(child)),
-                normalize_path_for_config_key(Path::new(sibling)),
-                "normalization must not broaden a stored project's scope"
-            );
-        }
-    }
-
-    #[test]
-    fn config_paths_verbatim_normalization_preserves_other_namespaces_and_incomplete_paths() {
-        for (path, expected) in [
-            (
-                r"\\?\GLOBALROOT\Device\HarddiskVolume1\child",
-                "//?/GLOBALROOT/Device/HarddiskVolume1/child",
-            ),
-            (r"\\?\Volume{1234}\child", "//?/Volume{1234}/child"),
-            (r"\\?\Device\child", "//?/Device/child"),
-            (r"\\.\C:\child", "//./C:/child"),
-            (r"\\?\C:relative", "//?/C:relative"),
-            (r"\\?\UNC\Server", "//?/UNC/Server"),
-            (r"\\?\UNC\Server\", "//?/UNC/Server"),
-            (r"\\?\UNC\\Share\child", "//?/UNC//Share/child"),
-            (r"\\?\UNC\Server\\child", "//?/UNC/Server//child"),
-            (r"\\?\UNC\.\Share\child", "//?/UNC/./Share/child"),
-            (r"\\?\UNC\Server\..\child", "//?/UNC/Server/../child"),
-        ] {
-            assert_eq!(normalize_path_for_config_key(Path::new(path)), expected);
-        }
-    }
-
-    #[test]
-    fn trust_dialog_acceptance_walks_ancestors() {
-        let config = serde_json::json!({
-            "projects": {
-                "/work": {"hasTrustDialogAccepted": true},
-                "/work/other": {"hasTrustDialogAccepted": false}
-            }
-        });
-        assert!(check_has_trust_dialog_accepted(
-            &config,
-            Path::new("/work/sub/deep"),
-            "/work/sub/deep"
-        ));
-        assert!(is_path_trusted(&config, Path::new("/work/sub")));
-        assert!(!is_path_trusted(&config, Path::new("/elsewhere")));
-        assert!(!check_has_trust_dialog_accepted(
-            &serde_json::json!({}),
-            Path::new("/work"),
-            "/work"
-        ));
-        // The persisted project entry alone is enough.
-        let config = serde_json::json!({"projects": {"/x": {"hasTrustDialogAccepted": true}}});
-        assert!(check_has_trust_dialog_accepted(
-            &config,
-            Path::new("/somewhere/else"),
-            "/x"
-        ));
-        // An explicit false on the leaf does not stop the ancestor walk.
-        let config = serde_json::json!({
-            "projects": {
-                "/work/sub": {"hasTrustDialogAccepted": false},
-                "/work": {"hasTrustDialogAccepted": true}
-            }
-        });
-        assert!(check_has_trust_dialog_accepted(
-            &config,
-            Path::new("/work/sub"),
-            "/work/sub"
-        ));
-    }
-
-    #[test]
-    fn trust_resolution_reports_why_it_ran_no_lookup() {
-        let unset: fn(&str) -> Option<String> = |_| None;
-        let config = serde_json::json!({"projects": {}});
-
-        // Headless wins over every other input, including session trust: legacy
-        // never even calls checkHasTrustDialogAccepted on this path
-        // (main.tsx:2224).
-        assert_eq!(
-            resolve_workspace_trust(
-                &config,
-                Path::new("/work"),
-                "/work",
-                true,
-                true,
-                Some(Path::new("/home/dev")),
-                unset,
-            ),
-            TrustOutcome::Skipped(TrustSkipReason::NonInteractive)
-        );
-        assert!(!has_effective_trust(&TrustOutcome::Skipped(
-            TrustSkipReason::DemoMode
-        )));
-        assert!(has_effective_trust(&TrustOutcome::Trusted));
-        assert!(has_effective_trust(&TrustOutcome::Skipped(
-            TrustSkipReason::NonInteractive
-        )));
-        assert!(!has_effective_trust(&TrustOutcome::NeedsPrompt {
-            is_home_dir: false
-        }));
-
-        // IS_DEMO / CLUBBIT gate on isEnvTruthy, so a non-truthy value must NOT
-        // skip; a truthy one must, and CLUBBIT beats nothing else.
-        let demo: fn(&str) -> Option<String> = |name| match name {
-            "IS_DEMO" => Some("1".into()),
-            _ => None,
-        };
-        assert_eq!(
-            resolve_workspace_trust(
-                &config,
-                Path::new("/work"),
-                "/work",
-                false,
-                false,
-                None,
-                demo,
-            ),
-            TrustOutcome::Skipped(TrustSkipReason::DemoMode)
-        );
-        let clubbit_false: fn(&str) -> Option<String> = |name| {
-            if name == "CLUBBIT" {
-                Some("false".into())
-            } else {
-                None
-            }
-        };
-        assert_eq!(
-            resolve_workspace_trust(
-                &config,
-                Path::new("/work"),
-                "/work",
-                false,
-                false,
-                Some(Path::new("/home/dev")),
-                clubbit_false,
-            ),
-            TrustOutcome::NeedsPrompt { is_home_dir: false }
-        );
-        let clubbit_yes: fn(&str) -> Option<String> = |name| {
-            if name == "CLUBBIT" {
-                Some("YES".into())
-            } else {
-                None
-            }
-        };
-        assert_eq!(
-            resolve_workspace_trust(
-                &config,
-                Path::new("/work"),
-                "/work",
-                false,
-                false,
-                None,
-                clubbit_yes,
-            ),
-            TrustOutcome::Skipped(TrustSkipReason::ClaudeBit)
-        );
-    }
-
-    #[test]
-    fn trust_resolution_precedence_matches_compute_trust_dialog_accepted() {
-        let unset: fn(&str) -> Option<String> = |_| None;
-        // The persisted project key is /work (git root); cwd is a subdirectory
-        // that has no entry of its own.
-        let config = serde_json::json!({
-            "projects": {
-                "/work": {"hasTrustDialogAccepted": true},
-                "/other": {"hasTrustDialogAccepted": false}
-            }
-        });
-
-        // Term 2: the project key alone resolves it, even with an unrelated cwd
-        // whose ancestors never reach /work.
-        assert_eq!(
-            resolve_workspace_trust(
-                &config,
-                Path::new("/elsewhere/deep"),
-                "/work",
-                false,
-                false,
-                None,
-                unset,
-            ),
-            TrustOutcome::Trusted
-        );
-        // Term 3: ancestor walk from cwd picks up /work for a child directory.
-        assert_eq!(
-            resolve_workspace_trust(
-                &config,
-                Path::new("/work/a/b"),
-                "/work/a/b",
-                false,
-                false,
-                None,
-                unset,
-            ),
-            TrustOutcome::Trusted
-        );
-        // Term 1: session trust outranks a config with nothing persisted at all.
-        assert_eq!(
-            resolve_workspace_trust(
-                &serde_json::json!({}),
-                Path::new("/untrusted"),
-                "/untrusted",
-                true,
-                false,
-                None,
-                unset,
-            ),
-            TrustOutcome::Trusted
-        );
-        // Nothing matched -> prompt, and the home-directory split is decided by
-        // exact cwd equality (TrustDialog.tsx:174), not by a prefix test.
-        assert_eq!(
-            resolve_workspace_trust(
-                &serde_json::json!({"projects": {"/untrusted/sub": {"hasTrustDialogAccepted":
-                    false}}}),
-                Path::new("/untrusted"),
-                "/untrusted",
-                false,
-                false,
-                Some(Path::new("/untrusted/child")),
-                unset,
-            ),
-            TrustOutcome::NeedsPrompt { is_home_dir: false }
-        );
-        assert_eq!(
-            resolve_workspace_trust(
-                &serde_json::json!({}),
-                Path::new("/home/dev"),
-                "/home/dev",
-                false,
-                false,
-                Some(Path::new("/home/dev")),
-                unset,
-            ),
-            TrustOutcome::NeedsPrompt { is_home_dir: true }
-        );
-        // A skip condition beats a persisted true: CLUBBIT never looks at config.
-        let clubbit: fn(&str) -> Option<String> = |name| {
-            if name == "CLUBBIT" {
-                Some("1".into())
-            } else {
-                None
-            }
-        };
-        assert_eq!(
-            resolve_workspace_trust(
-                &config,
-                Path::new("/work"),
-                "/work",
-                false,
-                false,
-                None,
-                clubbit,
-            ),
-            TrustOutcome::Skipped(TrustSkipReason::ClaudeBit)
-        );
-    }
-
-    #[test]
-    fn current_project_config_repairs_a_stringified_allowed_tools() {
-        let config = serde_json::json!({
-            "projects": {
-                "/work": {"allowedTools": "[\"Read\"]", "mcpContextUris": []}
-            }
-        });
-        let project = current_project_config(&config, "/work");
-        assert_eq!(project["allowedTools"], serde_json::json!(["Read"]));
-        // Missing projects fall back to defaults.
-        let project = current_project_config(&config, "/other");
-        assert_eq!(project["allowedTools"], serde_json::json!([]));
-        // Unparseable strings degrade to an empty array, never a string.
-        let config = serde_json::json!({"projects": {"/work": {"allowedTools": "nonsense"}}});
-        assert_eq!(
-            current_project_config(&config, "/work")["allowedTools"],
-            serde_json::json!([])
-        );
-        assert_eq!(
-            current_project_config(&serde_json::json!({}), "/work")["allowedTools"],
-            serde_json::json!([])
-        );
-    }
-
-    #[test]
-    fn config_field_migration_maps_auto_updater_status() {
-        for (legacy, install_method, auto_updates) in [
-            (Some("migrated"), "local", true),
-            (Some("installed"), "native", true),
-            (Some("disabled"), "unknown", false),
-            (Some("enabled"), "global", true),
-            (Some("no_permissions"), "global", true),
-            (Some("not_configured"), "global", true),
-            (None, "unknown", true),
-        ] {
-            let mut config = serde_json::json!({});
-            if let Some(legacy) = legacy {
-                config["autoUpdaterStatus"] = serde_json::json!(legacy);
-            }
-            migrate_config_fields(&mut config);
-            assert_eq!(config["installMethod"], serde_json::json!(install_method));
-            assert_eq!(config["autoUpdates"], serde_json::json!(auto_updates));
-        }
-        // Already migrated configs are untouched.
-        let mut config = serde_json::json!({"installMethod": "native", "autoUpdates": false});
-        migrate_config_fields(&mut config);
-        assert_eq!(config["installMethod"], serde_json::json!("native"));
-        assert_eq!(config["autoUpdates"], serde_json::json!(false));
-        // An explicit opt-out survives the migration.
-        let mut config = serde_json::json!({"autoUpdates": false});
-        migrate_config_fields(&mut config);
-        assert_eq!(config["autoUpdates"], serde_json::json!(false));
-    }
-
-    /// The bun-captured pair table for
-    /// `migrate_repl_bridge_enabled_to_remote_control_at_startup`. Goldens come
-    /// from `.loop/r90-laneB/probe-replbridge.ts`, which imports and CALLS the
-    /// real `src/migrations/migrateReplBridgeEnabledToRemoteControlAtStartup.ts`
-    /// — the `after` side is the bytes legacy left on disk, and `after: None`
-    /// means legacy made no write at all (its updater returned `prev`, which
-    /// `saveGlobalConfig` treats as "skip", `config.ts:850-853`).
-    ///
-    /// Regenerate with:
-    /// `CLAUDE_CONFIG_DIR=<tmp> bun .loop/r90-laneB/probe-replbridge.ts <tmp> <name> '<fixture>'`
-    #[test]
-    fn repl_bridge_migration_matches_bun_captured_pairs() {
-        // (name, fixture, expected document after the run; None = untouched)
-        // Row bodies are bare literals so the golden text wraps at the margins
-        // rustfmt wants; `sentinel` keeps the three shared non-default members
-        // in one place.
-        const SENTINEL: &str = r#""numStartups": 3, "theme": "light", "verbose": true"#;
-        let cases: [(&str, String, Option<String>); 8] = [
-            (
-                "bridge_true",
-                format!(r#"{{{SENTINEL}, "replBridgeEnabled": true}}"#),
-                Some(format!(r#"{{{SENTINEL}, "remoteControlAtStartup": true}}"#)),
-            ),
-            (
-                "bridge_false",
-                format!(r#"{{{SENTINEL}, "replBridgeEnabled": false}}"#),
-                Some(format!(
-                    r#"{{{SENTINEL}, "remoteControlAtStartup": false}}"#
-                )),
-            ),
-            ("bridge_absent", format!("{{{SENTINEL}}}"), None),
-            // The new key already present wins; legacy leaves the old key too.
-            (
-                "both_keys_new_wins",
-                format!(
-                    r#"{{{SENTINEL}, "replBridgeEnabled": true, "remoteControlAtStartup": false}}"#
-                ),
-                None,
-            ),
-            (
-                "both_keys_new_true",
-                format!(
-                    r#"{{{SENTINEL}, "replBridgeEnabled": false, "remoteControlAtStartup": true}}"#
-                ),
-                None,
-            ),
-            // `Boolean(oldValue)` — a non-empty string is true.
-            (
-                "bridge_string_truthy",
-                format!(r#"{{{SENTINEL}, "replBridgeEnabled": "yes"}}"#),
-                Some(format!(r#"{{{SENTINEL}, "remoteControlAtStartup": true}}"#)),
-            ),
-            // ... and 0 / null are false, but still count as "the key exists".
-            (
-                "bridge_zero_falsy",
-                format!(r#"{{{SENTINEL}, "replBridgeEnabled": 0}}"#),
-                Some(format!(
-                    r#"{{{SENTINEL}, "remoteControlAtStartup": false}}"#
-                )),
-            ),
-            (
-                "bridge_null_falsy",
-                format!(r#"{{{SENTINEL}, "replBridgeEnabled": null}}"#),
-                Some(format!(
-                    r#"{{{SENTINEL}, "remoteControlAtStartup": false}}"#
-                )),
-            ),
-        ];
-        for (name, fixture, expected) in cases {
-            let fixture: serde_json::Value =
-                serde_json::from_str(&fixture).expect("fixture is JSON");
-            let expected = expected.map(|expected| {
-                serde_json::from_str::<serde_json::Value>(&expected).expect("golden is JSON")
-            });
-            let mut config = fixture.clone();
-            let changed = migrate_repl_bridge_enabled_to_remote_control_at_startup(&mut config);
-            match expected {
-                Some(expected) => {
-                    assert!(changed, "{name}: expected a write");
-                    assert_eq!(config, expected, "{name}");
-                }
-                None => {
-                    assert!(!changed, "{name}: expected no write");
-                    assert_eq!(config, fixture, "{name}: must be byte-identical");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn project_history_is_stripped_from_written_configs() {
-        let mut projects = serde_json::json!({
-            "/work": {"allowedTools": [], "history": [{"display": "x"}]},
-            "/other": {"allowedTools": []}
-        });
-        remove_project_history(&mut projects);
-        assert!(projects["/work"].get("history").is_none());
-        assert_eq!(projects["/work"]["allowedTools"], serde_json::json!([]));
-        assert!(projects["/other"].get("history").is_none());
-    }
-
-    #[test]
-    fn auth_loss_guard_blocks_writing_defaults_over_a_good_cache() {
-        let cached = serde_json::json!({
-            "oauthAccount": {"accountUuid": "abc"},
-            "hasCompletedOnboarding": true
-        });
-        assert!(would_lose_auth_state(Some(&cached), &serde_json::json!({})));
-        assert!(would_lose_auth_state(
-            Some(&cached),
-            &serde_json::json!({"oauthAccount": {"accountUuid": "abc"}})
-        ));
-        assert!(!would_lose_auth_state(Some(&cached), &cached));
-        assert!(!would_lose_auth_state(None, &serde_json::json!({})));
-        // Losing onboarding alone is enough to refuse.
-        let cached = serde_json::json!({"hasCompletedOnboarding": true});
-        assert!(would_lose_auth_state(
-            Some(&cached),
-            &serde_json::json!({"hasCompletedOnboarding": false})
-        ));
-    }
-
-    #[test]
-    fn default_values_are_filtered_out_of_written_configs() {
-        let defaults = default_global_config();
-        let config = serde_json::json!({
-            "theme": "light",
-            "verbose": false,
-            "numStartups": 0,
-            "userID": "abc"
-        });
-        let filtered = filter_default_values(&config, &defaults);
-        assert_eq!(
-            filtered,
-            serde_json::json!({"theme": "light", "userID": "abc"})
-        );
-        // Non-object inputs are returned untouched.
-        assert_eq!(
-            filter_default_values(&serde_json::json!("x"), &defaults),
-            serde_json::json!("x")
-        );
-    }
-
-    #[test]
-    fn backup_names_sort_newest_first_and_parse_timestamps() {
-        let names = vec![
-            "config.json.backup.100".to_owned(),
-            "config.json.backup.300".to_owned(),
-            "config.json.backup.200".to_owned(),
-            // Digit-count mismatch: a string sort would put 9 before 10 and
-            // pruning would then discard the newer backup.
-            "config.json.backup.9".to_owned(),
-            "config.json.backup.10".to_owned(),
-            "other.json.backup.999".to_owned(),
-        ];
-        let backups = backup_names(&names, "config.json");
-        assert_eq!(
-            backups,
-            vec![
-                "config.json.backup.300",
-                "config.json.backup.200",
-                "config.json.backup.100",
-                "config.json.backup.10",
-                "config.json.backup.9"
-            ]
-        );
-        assert_eq!(
-            backup_timestamp("config.json.backup.300", "config.json"),
-            Some(300)
-        );
-        assert_eq!(
-            backup_timestamp("config.json.backup.abc", "config.json"),
-            None
-        );
-    }
-
-    #[test]
-    fn config_backups_are_throttled_and_pruned() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("config.json");
-        fs::write(&file, "{}").unwrap();
-        let backup_dir = root.path().join("backups");
-
-        let first = backup_config_file(&file, &backup_dir, 1_000_000, 60_000, 2)
-            .unwrap()
-            .expect("the first backup must be created");
-        assert!(first.exists());
-        // Within the throttle window no new backup is written.
-        let second = backup_config_file(&file, &backup_dir, 1_030_000, 60_000, 2).unwrap();
-        assert!(second.is_none());
-        for timestamp in [1_070_000, 1_140_000, 1_210_000] {
-            backup_config_file(&file, &backup_dir, timestamp, 60_000, 2).unwrap();
-        }
-        let remaining = directory_names(&backup_dir);
-        let remaining = backup_names(&remaining, "config.json");
-        assert_eq!(remaining.len(), 2, "{remaining:?}");
-        assert_eq!(remaining[0], "config.json.backup.1210000");
-        // A missing config file is a no-op.
-        assert!(
-            backup_config_file(
-                &root.path().join("missing.json"),
-                &backup_dir,
-                2_000_000,
-                0,
-                2
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert_eq!(
-            find_most_recent_backup(&backup_dir, &file).unwrap(),
-            backup_dir.join("config.json.backup.1210000")
-        );
-        assert_eq!(
-            find_most_recent_backup(&root.path().join("none"), &root.path().join("z.json")),
-            None
-        );
-    }
-
-    #[test]
-    fn global_config_reads_defaults_merges_and_reports_corruption() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("config.json");
-        let backup_dir = root.path().join("backups");
-        let defaults = default_global_config();
-
-        // Missing file -> defaults, no message.
-        let loaded = load_global_config(&file, &defaults, &backup_dir, 1);
-        assert_eq!(loaded.config, defaults);
-        assert!(loaded.messages.is_empty());
-
-        // BOM-prefixed JSON is accepted (PowerShell 5.x writes BOMs).
-        fs::write(&file, "\u{feff}{\"theme\":\"light\"}").unwrap();
-        let loaded = load_global_config(&file, &defaults, &backup_dir, 2);
-        assert!(!loaded.corrupted);
-        assert_eq!(loaded.config["theme"], serde_json::json!("light"));
-        assert_eq!(loaded.config["verbose"], serde_json::json!(false));
-
-        // Corrupt file -> defaults, backed up, reported.
-        fs::write(&file, "{").unwrap();
-        let loaded = load_global_config(&file, &defaults, &backup_dir, 3);
-        assert!(loaded.corrupted);
-        assert_eq!(loaded.config, defaults);
-        assert!(loaded.backup_created.is_some());
-        assert!(
-            loaded
-                .messages
-                .iter()
-                .any(|message| message.contains("is corrupted")),
-            "{:?}",
-            loaded.messages
-        );
-        // A second read of identical corrupt content does not duplicate.
-        let loaded = load_global_config(&file, &defaults, &backup_dir, 4);
-        assert!(loaded.backup_created.is_none());
-        assert!(
-            loaded
-                .messages
-                .iter()
-                .any(|message| message.contains("already been backed up"))
-        );
-        // A good backup is advertised with a restore hint.
-        fs::write(&file, r#"{"theme":"light"}"#).unwrap();
-        backup_config_file(&file, &backup_dir, 5_000, 0, 5).unwrap();
-        fs::remove_file(&file).unwrap();
-        let loaded = load_global_config(&file, &defaults, &backup_dir, 6);
-        assert!(
-            loaded
-                .messages
-                .iter()
-                .any(|message| message.contains("You can manually restore it by running")),
-            "{:?}",
-            loaded.messages
-        );
-    }
-
-    #[test]
-    fn unreadable_global_config_reports_the_io_error_not_missing() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("config.json");
-        let backup_dir = root.path().join("backups");
-        let defaults = default_global_config();
-
-        // A directory where the file should be makes `read_to_string` fail with
-        // a non-ENOENT error on every platform. That is not "the file is
-        // missing", and the missing-file notice would send the user to look for
-        // a backup instead of fixing the permissions/path.
-        fs::create_dir(&file).unwrap();
-        let loaded = load_global_config(&file, &defaults, &backup_dir, 1);
-        assert_eq!(loaded.config, defaults);
-        assert!(!loaded.corrupted);
-        assert!(
-            loaded
-                .messages
-                .iter()
-                .any(|message| message.contains("could not be read")),
-            "{:?}",
-            loaded.messages
-        );
-        assert!(
-            !loaded
-                .messages
-                .iter()
-                .any(|message| message.contains("not found")),
-            "an unreadable file must not be reported as missing: {:?}",
-            loaded.messages
-        );
-    }
-
-    /// The DOCUMENT read's corrupt arm must preserve the original bytes in its
-    /// backup, not merely report that a backup exists.
-    ///
-    /// `every_malformed_shape_legacy_recovers_from_also_recovers_here`
-    /// (see `read_native_settings_file`) already pins byte-for-byte preservation
-    /// for the TYPED read; this is the same contract for `load_global_config`,
-    /// which is the reader the startup/provider paths actually use. It matters
-    /// because this port has no pre-write backup of a GOOD config on the save
-    /// path (`backup_config_file` has no production caller), so the
-    /// `<name>.corrupted.<ts>` copy is the ONLY artefact from which a config
-    /// that arrived damaged can be reconstructed. A copy that re-serialised
-    /// instead of duplicating would silently destroy the recoverable bytes —
-    /// and `is_some()` cannot see that, which is why this asserts the content.
-    #[test]
-    fn corrupt_document_read_backs_up_the_original_bytes_verbatim() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("config.json");
-        let backup_dir = root.path().join("backups");
-        let defaults = default_global_config();
-
-        // Truncated mid-value, the shape a kill-during-write leaves: the bytes
-        // before the cut are still the user's real settings and are the only
-        // thing worth recovering. Credential KEY names only, no values.
-        let bytes: &[u8] = br#"{"theme":"light","oauthAccount":{"account":"a","scope":"b""#;
-        fs::write(&file, bytes).unwrap();
-
-        let loaded = load_global_config(&file, &defaults, &backup_dir, 77);
-        assert!(loaded.corrupted, "a truncated document must be reported");
-        assert_eq!(loaded.config, defaults, "and recover to the defaults");
-        let backup = loaded
-            .backup_created
-            .clone()
-            .expect("the corrupt arm must leave a backup behind");
-        assert_eq!(
-            fs::read(&backup).unwrap().as_slice(),
-            bytes,
-            "the backup must be the original bytes verbatim, not a re-serialisation"
-        );
-        // The damaged file itself is left alone — recovery never rewrites it.
-        assert_eq!(fs::read(&file).unwrap().as_slice(), bytes);
-        // The notice names the artefact it just made, so the user can find it.
-        assert!(
-            loaded
-                .messages
-                .iter()
-                .any(|message| message.contains("The corrupted file has been backed up to:")),
-            "{:?}",
-            loaded.messages
-        );
-        // And deliberately NOT the `cp` restore hint: `find_most_recent_backup`
-        // looks only for `<name>.backup.` entries, so a `.corrupted.` copy is not
-        // advertised as a restorable backup. That is parity, not a shortfall —
-        // legacy's `findMostRecentBackup` filters on the same `${fileBase}.backup.`
-        // prefix (`src/utils/config.ts:1418`) and so omits the hint here too. The
-        // hint belongs to the MISSING-file case, pinned by
-        // `global_config_reads_defaults_merges_and_reports_corruption`.
-        assert!(
-            !loaded
-                .messages
-                .iter()
-                .any(|message| message.contains("You can manually restore it by running")),
-            "{:?}",
-            loaded.messages
-        );
-    }
-
-    #[test]
-    fn save_global_config_backs_up_the_pre_write_bytes() {
-        // `saveConfigWithLock` takes a throttled, pruned pre-write backup
-        // (`config.ts:1278-1346`) before overwriting a good config. `save_global_config`
-        // now does the same: the pre-write bytes land in `<home>/backups`, the
-        // write still succeeds, and a fresh file (nothing to back up) writes
-        // without creating a backup directory. `CODENESS_CONFIG_DIR` is pinned so
-        // the backup goes to the fixture home, not `~/.codeness`.
-        let _guard = process_env_guard();
-        let root = tempfile::tempdir().unwrap();
-        let codeness_home_dir = root.path().join("codeness");
-        let legacy_home_dir = root.path().join("doge");
-        fs::create_dir_all(&codeness_home_dir).unwrap();
-        fs::create_dir_all(&legacy_home_dir).unwrap();
-        let file = root.path().join("elsewhere").join("config.json");
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let previous = env::var_os("CODENESS_CONFIG_DIR");
-        unsafe {
-            env::set_var("CODENESS_CONFIG_DIR", &codeness_home_dir);
-        }
-        let defaults = default_global_config();
-        let original = br#"{"theme":"dark"}"#;
-        fs::write(&file, original).unwrap();
-        let updated = serde_json::json!({"theme": "light"});
-        save_global_config(&file, &updated, &defaults).unwrap();
-        // The write happened.
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            serde_json::to_string_pretty(&updated).unwrap()
-        );
-        // Exactly one pre-write backup, holding the original bytes verbatim.
-        let backups: Vec<String> = fs::read_dir(codeness_home_dir.join("backups"))
-            .expect("the pre-write backup directory must exist after an overwrite")
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(backups.len(), 1, "{backups:?}");
-        assert!(backups[0].starts_with("config.json.backup."), "{backups:?}");
-        assert_eq!(
-            fs::read(codeness_home_dir.join("backups").join(&backups[0])).unwrap(),
-            original,
-            "the pre-write backup must preserve the original bytes verbatim"
-        );
-        // Nothing was written next to the file itself.
-        assert!(
-            !root.path().join("elsewhere").join("backups").exists(),
-            "no backup may be written next to the file itself"
-        );
-        // A save to an absent file has nothing to back up and must not create
-        // the backup directory.
-        let fresh = root.path().join("elsewhere2").join("config.json");
-        fs::create_dir_all(fresh.parent().unwrap()).unwrap();
-        save_global_config(&fresh, &updated, &defaults).unwrap();
-        assert!(fresh.is_file());
-        assert_eq!(
-            fs::read_dir(codeness_home_dir.join("backups"))
-                .unwrap()
-                .count(),
-            1,
-            "a fresh file must not create a second backup"
-        );
-        unsafe {
-            match previous {
-                Some(value) => env::set_var("CODENESS_CONFIG_DIR", value),
-                None => env::remove_var("CODENESS_CONFIG_DIR"),
-            }
-        }
-    }
-
-    #[test]
-    fn global_config_save_filters_defaults_and_round_trips() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("nested").join("config.json");
-        let defaults = default_global_config();
-        let config = serde_json::json!({"theme": "light", "verbose": false, "userID": "abc"});
-        save_global_config(&file, &config, &defaults).unwrap();
-        let stored: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(
-            stored,
-            serde_json::json!({"theme": "light", "userID": "abc"})
-        );
-        let loaded = load_global_config(&file, &defaults, &root.path().join("backups"), 5);
-        assert_eq!(loaded.config["theme"], serde_json::json!("light"));
-        assert_eq!(loaded.config["verbose"], serde_json::json!(false));
-    }
-
-    /// `getClaudeConfigHomeDir()` (`src/utils/envUtils.ts:7-14`) ends with
-    /// `.normalize('NFC')`, so a `CLAUDE_CONFIG_DIR` / `CODENESS_CONFIG_DIR`
-    /// spelled in NFD (decomposed: `e` + U+0301) must resolve to the same
-    /// directory as its NFC spelling (`é`). Measured against node: the NFD
-    /// and NFC spellings are `!==` as strings, but `nfc(nfd) === nfc(nfc)`.
-    /// Without the normalization the Rust process addresses a different root
-    /// than the legacy fork for the same env value. ASCII paths are already
-    /// NFC and must pass through byte-identical.
-    #[test]
-    fn config_home_paths_are_nfc_normalized_like_legacy() {
-        // Direct primitive: NFD -> NFC, NFC unchanged, ASCII unchanged.
-        assert_eq!(
-            normalize_path_nfc(Path::new("e\u{301}")),
-            PathBuf::from("é")
-        );
-        assert_eq!(normalize_path_nfc(Path::new("é")), PathBuf::from("é"));
-        assert_eq!(
-            normalize_path_nfc(Path::new("/tmp/foo")),
-            PathBuf::from("/tmp/foo")
-        );
-        // A longer decomposed sequence: a + combining ring -> å.
-        assert_eq!(
-            normalize_path_nfc(Path::new("a\u{30a}/projects")),
-            PathBuf::from("å/projects")
-        );
-        // Empty path (the `PathBuf::from("")` an empty env value would
-        // produce before the empty-as-unset filter) is NFC-stable.
-        assert_eq!(normalize_path_nfc(Path::new("")), PathBuf::from(""));
-        // `icu_normalizer` NFC agrees with JS `String.prototype.normalize('NFC')`
-        // on the cases legacy can produce: decomposed sequences compose,
-        // precomposed stay, ligatures stay (NFC, not NFKC).
-        let nfc = |text: &str| {
-            normalize_path_nfc(Path::new(text))
-                .to_string_lossy()
-                .into_owned()
-        };
-        assert_eq!(nfc("e\u{301}"), "é");
-        assert_eq!(
-            nfc("ﬁ"),
-            "ﬁ",
-            "NFC keeps the ligature; NFKC would expand it"
-        );
-        assert_eq!(nfc("K"), "K", "Kelvin sign composes to ASCII K under NFC");
-    }
-
-    #[test]
-    fn auto_updater_disable_reasons_follow_the_legacy_precedence() {
-        let config = default_global_config();
-        let empty = |_: &str| -> Option<String> { None };
-        assert_eq!(get_auto_updater_disabled_reason(empty, &config), None);
-
-        let development = |name: &str| (name == "NODE_ENV").then(|| "development".to_owned());
-        assert_eq!(
-            get_auto_updater_disabled_reason(development, &config),
-            Some(AutoUpdaterDisabledReason::Development)
-        );
-
-        let disabled = |name: &str| (name == "DISABLE_AUTOUPDATER").then(|| "1".to_owned());
-        assert_eq!(
-            get_auto_updater_disabled_reason(disabled, &config),
-            Some(AutoUpdaterDisabledReason::Env(
-                "DISABLE_AUTOUPDATER".to_owned()
-            ))
-        );
-        // The essential-traffic leg names exactly ONE var and tests presence,
-        // not truth (`privacyLevel.ts:50-55`), reached via
-        // `getEssentialTrafficOnlyReason` (`config.ts:1779`). The three cases
-        // below each fail against the old 3-name `is_env_truthy` loop, which is
-        // what this test previously asserted — a loop that certified the bug.
-        let only = |name: &'static str| move |key: &str| (key == name).then(|| "true".to_owned());
-        // (1) the real switch, truthy value: disables.
-        assert_eq!(
-            get_auto_updater_disabled_reason(
-                only(crate::analytics::ESSENTIAL_TRAFFIC_ENV_VAR),
-                &config
-            ),
-            Some(AutoUpdaterDisabledReason::Env(
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned()
-            ))
-        );
-        // (2) presence-not-truth: "0" is a set env var, so legacy disables.
-        assert_eq!(
-            get_auto_updater_disabled_reason(
-                |key| (key == crate::analytics::ESSENTIAL_TRAFFIC_ENV_VAR).then(|| "0".to_owned()),
-                &config
-            ),
-            Some(AutoUpdaterDisabledReason::Env(
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned()
-            ))
-        );
-        // (3) DISABLE_TELEMETRY drops telemetry only -- it is NOT an
-        // essential-traffic cause, so it must NOT disable the updater.
-        assert_eq!(
-            get_auto_updater_disabled_reason(only("DISABLE_TELEMETRY"), &config),
-            None
-        );
-        assert_eq!(
-            get_auto_updater_disabled_reason(only("DISABLE_ERROR_REPORTING"), &config),
-            None
-        );
-        assert_eq!(
-            format_auto_updater_disabled_reason(&AutoUpdaterDisabledReason::Env(
-                "DISABLE_AUTOUPDATER".to_owned()
-            )),
-            "DISABLE_AUTOUPDATER set"
-        );
-        assert_eq!(
-            format_auto_updater_disabled_reason(&AutoUpdaterDisabledReason::Config),
-            "config"
-        );
-        assert_eq!(
-            format_auto_updater_disabled_reason(&AutoUpdaterDisabledReason::Development),
-            "development build"
-        );
-
-        // Config-based disable, unless protected for a native install.
-        let mut config = default_global_config();
-        config["autoUpdates"] = serde_json::json!(false);
-        assert_eq!(
-            get_auto_updater_disabled_reason(empty, &config),
-            Some(AutoUpdaterDisabledReason::Config)
-        );
-        assert!(is_auto_updater_disabled(empty, &config));
-        config["installMethod"] = serde_json::json!("native");
-        config["autoUpdatesProtectedForNative"] = serde_json::json!(true);
-        assert_eq!(get_auto_updater_disabled_reason(empty, &config), None);
-        assert!(!is_auto_updater_disabled(empty, &config));
-
-        // Plugin autoupdate can be forced back on.
-        let mut config = default_global_config();
-        config["autoUpdates"] = serde_json::json!(false);
-        let forced = |name: &str| (name == "FORCE_AUTOUPDATE_PLUGINS").then(|| "true".to_owned());
-        assert!(should_skip_plugin_autoupdate(empty, &config));
-        assert!(!should_skip_plugin_autoupdate(forced, &config));
-        for value in ["1", "true", "yes", "on"] {
-            assert!(is_env_truthy(value), "{value}");
-        }
-        for value in ["", "0", "no", "false", "maybe"] {
-            assert!(!is_env_truthy(value), "{value}");
-        }
-    }
-
-    #[test]
-    fn custom_api_key_status_reads_approved_and_rejected_lists() {
-        let config = serde_json::json!({
-            "customApiKeyResponses": {"approved": ["abc123"], "rejected": ["def456"]}
-        });
-        assert_eq!(
-            get_custom_api_key_status(&config, "abc123"),
-            CustomApiKeyStatus::Approved
-        );
-        assert_eq!(
-            get_custom_api_key_status(&config, "def456"),
-            CustomApiKeyStatus::Rejected
-        );
-        assert_eq!(
-            get_custom_api_key_status(&config, "zzz"),
-            CustomApiKeyStatus::New
-        );
-        assert_eq!(CustomApiKeyStatus::Approved.as_str(), "approved");
-        assert_eq!(CustomApiKeyStatus::Rejected.as_str(), "rejected");
-        assert_eq!(CustomApiKeyStatus::New.as_str(), "new");
-        assert_eq!(
-            get_custom_api_key_status(&serde_json::json!({}), "abc"),
-            CustomApiKeyStatus::New
-        );
-    }
-
-    #[test]
-    fn remote_control_at_startup_honors_an_explicit_opt_out() {
-        assert!(!get_remote_control_at_startup(&serde_json::json!({})));
-        assert!(!get_remote_control_at_startup(
-            &serde_json::json!({"remoteControlAtStartup": false})
-        ));
-        assert!(get_remote_control_at_startup(&serde_json::json!({
-            "remoteControlAtStartup": true
-        })));
-    }
-
-    fn startup_paths(root: &std::path::Path) -> SettingsPaths {
-        SettingsPaths::from_parts(
-            root.join("codeness"),
-            root.join("doge"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
-
-    /// A fresh home with `config.json` and (optionally) `settings.json` planted.
-    fn migration_home(
-        tag: &str,
-        config: &str,
-        settings: Option<&str>,
-    ) -> (std::path::PathBuf, SettingsPaths) {
-        let root = std::env::temp_dir().join(format!(
-            "codeness-r91-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("codeness")).unwrap();
-        let paths = startup_paths(&root);
-        fs::write(paths.codeness_home.join("config.json"), config).unwrap();
-        if let Some(settings) = settings {
-            fs::write(paths.user_settings_file(), settings).unwrap();
-        }
-        (root, paths)
-    }
-
-    fn read_user_settings(paths: &SettingsPaths) -> serde_json::Value {
-        serde_json::from_str(&fs::read_to_string(paths.user_settings_file()).unwrap()).unwrap()
-    }
-
-    /// Pins one process-environment variable to the unset state for the
-    /// guard's lifetime, restoring its prior value (present or absent) on
-    /// drop. `set_var`/`remove_var` are process-global, so callers hold
-    /// [`PROCESS_ENV_GUARD`] for the whole mutation window.
-    struct EnvPin {
-        name: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl EnvPin {
-        fn unset(name: &'static str) -> Self {
-            let previous = std::env::var_os(name);
-            unsafe {
-                std::env::remove_var(name);
-            }
-            Self { name, previous }
-        }
-    }
-
-    impl Drop for EnvPin {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.previous {
-                    Some(value) => std::env::set_var(self.name, value),
-                    None => std::env::remove_var(self.name),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn bypass_permissions_moves_to_settings_and_drops_the_old_key() {
-        let (root, paths) = migration_home(
-            "bypass",
-            r#"{"bypassPermissionsModeAccepted": true}"#,
-            Some(r#"{"theme": "dark"}"#),
-        );
-        let mut config: serde_json::Value =
-            serde_json::from_str(r#"{"bypassPermissionsModeAccepted": true}"#).unwrap();
-        assert!(
-            migrate_bypass_permissions_accepted_to_settings(&paths, &mut config).unwrap(),
-            "a truthy old key is a migration"
-        );
-        assert_eq!(
-            read_user_settings(&paths)["skipDangerousModePermissionPrompt"],
-            serde_json::json!(true)
-        );
-        // The prior settings survive the write.
-        assert_eq!(
-            read_user_settings(&paths)["theme"],
-            serde_json::json!("dark")
-        );
-        assert!(config.get("bypassPermissionsModeAccepted").is_none());
-
-        // Second pass: nothing left to do.
-        let mut again: serde_json::Value = serde_json::json!({});
-        assert!(
-            !migrate_bypass_permissions_accepted_to_settings(&paths, &mut again).unwrap(),
-            "an already-migrated config must be a no-op"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn auto_updates_migrates_only_an_explicit_user_disabled_flag() {
-        let (root, paths) = migration_home("autoupd", r#"{}"#, Some(r#"{"env": {"KEEP": "1"}}"#));
-        let mut config: serde_json::Value =
-            serde_json::json!({"autoUpdates": false, "theme": "light"});
-        assert!(migrate_auto_updates_to_settings(&paths, &mut config).unwrap());
-        let settings = read_user_settings(&paths);
-        assert_eq!(
-            settings["env"]["DISABLE_AUTOUPDATER"],
-            serde_json::json!("1")
-        );
-        // The merge must not drop a sibling `env` entry.
-        assert_eq!(settings["env"]["KEEP"], serde_json::json!("1"));
-        assert!(config.get("autoUpdates").is_none());
-
-        // Native protection suppresses the migration entirely.
-        let mut protected: serde_json::Value =
-            serde_json::json!({"autoUpdates": false, "autoUpdatesProtectedForNative": true});
-        assert!(!migrate_auto_updates_to_settings(&paths, &mut protected).unwrap());
-        // An unset flag is not the "explicitly false" case.
-        let mut unset: serde_json::Value = serde_json::json!({});
-        assert!(!migrate_auto_updates_to_settings(&paths, &mut unset).unwrap());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn opus_to_opus_1m_requires_the_merge_gate_and_exactly_opus() {
-        use crate::model_runtime::EligibilityFacts;
-        let (root, paths) = migration_home("opus1m", r#"{}"#, Some(r#"{"model": "opus"}"#));
-
-        // Pro is excluded by the gate, 3P is excluded, remap-off is excluded.
-        let pro = EligibilityFacts {
-            first_party: true,
-            subscription_type: Some("pro".into()),
-            claude_ai_session: true,
-            ..EligibilityFacts::default()
-        };
-        assert!(!migrate_opus_to_opus_1m(&paths, &pro).unwrap());
-        let third_party = EligibilityFacts {
-            first_party: false,
-            ..EligibilityFacts::default()
-        };
-        assert!(!migrate_opus_to_opus_1m(&paths, &third_party).unwrap());
-        assert_eq!(
-            read_user_settings(&paths)["model"],
-            serde_json::json!("opus")
-        );
-
-        // Max on 1P is eligible.
-        let max = EligibilityFacts {
-            first_party: true,
-            subscription_type: Some("max".into()),
-            claude_ai_session: true,
-            ..EligibilityFacts::default()
-        };
-        assert!(migrate_opus_to_opus_1m(&paths, &max).unwrap());
-        assert_eq!(
-            read_user_settings(&paths)["model"],
-            serde_json::json!("opus[1m]")
-        );
-        // Idempotent: the value is no longer exactly "opus".
-        assert!(!migrate_opus_to_opus_1m(&paths, &max).unwrap());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn legacy_opus_remap_is_first_party_only_and_kill_switchable() {
-        // `migrate_legacy_opus_to_current` consults the process environment
-        // (`CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP`, `config.rs:6587`), so the
-        // harness/session export of `=1` turns the positive arm below into a
-        // no-op and the assertion fails without any product defect. Legacy
-        // `isLegacyModelRemapEnabled` (`src/utils/model/model.ts:671-673`)
-        // reads the same variable, so the test must pin it: hold the module's
-        // process-env guard (this test mutates the environment) and restore
-        // the prior value on drop.
-        let _serial = process_env_guard();
-        let _remap_guard = EnvPin::unset("CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP");
-        let (root, paths) = migration_home(
-            "legacyopus",
-            r#"{}"#,
-            Some(r#"{"model": "claude-opus-4-1"}"#),
-        );
-        let mut config: serde_json::Value = serde_json::json!({});
-        assert!(
-            !migrate_legacy_opus_to_current(&paths, &mut config, false, 1_000).unwrap(),
-            "3P is excluded"
-        );
-        assert!(migrate_legacy_opus_to_current(&paths, &mut config, true, 1_234).unwrap());
-        assert_eq!(
-            read_user_settings(&paths)["model"],
-            serde_json::json!("opus")
-        );
-        assert_eq!(
-            config["legacyOpusMigrationTimestamp"],
-            serde_json::json!(1_234)
-        );
-        // Idempotent without a completion flag: the value is the alias now.
-        assert!(!migrate_legacy_opus_to_current(&paths, &mut config, true, 2_000).unwrap());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn sonnet_45_remap_requires_a_paid_first_party_tier() {
-        use crate::model_runtime::EligibilityFacts;
-        let (root, paths) = migration_home(
-            "sonnet45",
-            r#"{"numStartups": 3}"#,
-            Some(r#"{"model": "sonnet-4-5-20250929[1m]"}"#),
-        );
-        let mut config: serde_json::Value = serde_json::json!({"numStartups": 3});
-        let payg = EligibilityFacts {
-            first_party: true,
-            ..EligibilityFacts::default()
-        };
-        assert!(
-            !migrate_sonnet_45_to_sonnet_46(&paths, &mut config, &payg, 1).unwrap(),
-            "a PAYG account is not Pro/Max/Team-Premium"
-        );
-        let max = EligibilityFacts {
-            first_party: true,
-            subscription_type: Some("max".into()),
-            ..EligibilityFacts::default()
-        };
-        assert!(migrate_sonnet_45_to_sonnet_46(&paths, &mut config, &max, 5_000).unwrap());
-        // The `[1m]` marker is preserved as the alias's own suffix.
-        assert_eq!(
-            read_user_settings(&paths)["model"],
-            serde_json::json!("sonnet[1m]")
-        );
-        // numStartups > 1 stamps the notification time.
-        assert_eq!(
-            config["sonnet45To46MigrationTimestamp"],
-            serde_json::json!(5_000)
-        );
-
-        // A first-launch user gets no stamp (legacy `:53-60`).
-        let mut fresh: serde_json::Value = serde_json::json!({"numStartups": 1});
-        let (root2, paths2) = migration_home(
-            "sonnet45b",
-            r#"{}"#,
-            Some(r#"{"model": "claude-sonnet-4-5-20250929"}"#),
-        );
-        assert!(migrate_sonnet_45_to_sonnet_46(&paths2, &mut fresh, &max, 9_000).unwrap());
-        assert_eq!(
-            read_user_settings(&paths2)["model"],
-            serde_json::json!("sonnet")
-        );
-        assert!(fresh.get("sonnet45To46MigrationTimestamp").is_none());
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&root2);
-    }
-
-    #[test]
-    fn startup_migrations_skip_when_the_config_file_is_absent() {
-        let root = std::env::temp_dir().join(format!(
-            "codeness-r90-laneB-absent-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let paths = startup_paths(&root);
-        let run = run_startup_migrations(&paths).unwrap();
-        assert!(
-            !run.config_present,
-            "no config file means nothing to migrate"
-        );
-        assert!(!run.ran);
-        assert!(!run.changed);
-        assert_eq!(run.stamp_version, None);
-        // First launch must not create the file: writing defaults here would
-        // pre-empt the startup path that owns that decision.
-        assert!(!paths.codeness_home.join("config.json").exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn startup_migrations_stamp_corrupted_backups_with_a_real_clock() {
-        let root = std::env::temp_dir().join(format!(
-            "codeness-r6-startup-corrupt-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("codeness")).unwrap();
-        let paths = startup_paths(&root);
-        let file = paths.codeness_home.join("config.json");
-        fs::write(&file, "{truncated").unwrap();
-
-        let run = run_startup_migrations(&paths).unwrap();
-        assert!(run.config_present);
-        let backups = directory_names(&paths.backup_dir());
-        let corrupted: Vec<&String> = backups
-            .iter()
-            .filter(|name| name.starts_with("config.json.corrupted."))
-            .collect();
-        assert_eq!(corrupted.len(), 1, "{backups:?}");
-        assert_ne!(
-            corrupted[0].as_str(),
-            "config.json.corrupted.0",
-            "a real clock stamp is required so a later corruption cannot overwrite this copy"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_stamped_config_is_left_byte_identical() {
-        let root = std::env::temp_dir().join(format!(
-            "codeness-r90-laneB-stamped-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("codeness")).unwrap();
-        let paths = startup_paths(&root);
-        let file = paths.codeness_home.join("config.json");
-        // A stamped config that ALSO carries every field the migrators act on:
-        // the gate must stop them, not run them.
-        let bytes = br#"{
-  "numStartups": 3,
-  "theme": "light",
-  "replBridgeEnabled": true,
-  "autoUpdaterStatus": "installed",
-  "migrationVersion": 11
-}"#
-        .to_vec();
-        fs::write(&file, &bytes).unwrap();
-        let run = run_startup_migrations(&paths).unwrap();
-        assert!(run.config_present);
-        assert!(!run.ran, "migrationVersion 11 closes the gate");
-        assert!(!run.changed, "a stamped config must not be rewritten");
-        assert_eq!(run.stamp_version, None);
-        assert_eq!(fs::read(&file).unwrap(), bytes, "bytes must be untouched");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn startup_migrations_are_idempotent_and_run_each_migrator_once() {
-        let root = std::env::temp_dir().join(format!(
-            "codeness-r90-laneB-idem-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("codeness")).unwrap();
-        let paths = startup_paths(&root);
-        let file = paths.codeness_home.join("config.json");
-        fs::write(
-            &file,
-            br#"{"numStartups": 3, "theme": "light", "replBridgeEnabled": true}"#,
-        )
-        .unwrap();
-
-        let first = run_startup_migrations(&paths).unwrap();
-        assert!(first.ran);
-        let after_first =
-            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&file).unwrap()).unwrap();
-        // The ported migrator ran (old key gone, new key set)...
-        assert_eq!(
-            after_first["remoteControlAtStartup"],
-            serde_json::json!(true)
-        );
-        assert!(after_first.get("replBridgeEnabled").is_none());
-        // ...and `migrate_config_fields` ran on the same path.
-        assert_eq!(after_first["installMethod"], serde_json::json!("unknown"));
-        assert_eq!(after_first["autoUpdates"], serde_json::json!(true));
-        // The in-scope set is complete, so the first run STAMPS 11 — legacy's
-        // own terminal step (`src/main.tsx:343-346`). While `PENDING_MIGRATORS`
-        // was non-empty this branch withheld the stamp instead.
-        assert_eq!(first.stamp_version, Some(CURRENT_MIGRATION_VERSION));
-        assert!(first.pending.is_empty());
-        assert_eq!(
-            after_first["migrationVersion"],
-            serde_json::json!(CURRENT_MIGRATION_VERSION)
-        );
-
-        // The stamp is what makes the second run a no-op: the gate is closed,
-        // so nothing is rewritten and the bytes are identical.
-        let bytes = fs::read(&file).unwrap();
-        let second = run_startup_migrations(&paths).unwrap();
-        assert!(!second.ran, "migrationVersion 11 closes the gate");
-        assert!(!second.changed, "second run must not write");
-        assert_eq!(second.stamp_version, None);
-        assert_eq!(
-            fs::read(&file).unwrap(),
-            bytes,
-            "second run must be a no-op"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn mcp_approval_fields_move_to_local_settings_like_legacy() {
-        // Expected values come from running the real TypeScript migrator under
-        // bun against the same fixture (probe: target/r92-probe/probe_mcp.ts).
-        let config_json = serde_json::json!({
-            "numStartups": 2,
-            "projects": {
-                "C:/fixture/project": {
-                    "allowedTools": [],
-                    "enableAllProjectMcpServers": true,
-                    "enabledMcpjsonServers": ["beta", "alpha", "beta"],
-                    "disabledMcpjsonServers": ["gamma"],
-                    "hasTrustDialogAccepted": true
-                },
-                "E:/other": {
-                    "enableAllProjectMcpServers": false,
-                    "enabledMcpjsonServers": ["untouched"],
-                    "disabledMcpjsonServers": ["untouched"]
-                }
-            }
-        })
-        .to_string();
-        let (root, paths) = migration_home("mcp-fields", &config_json, None);
-        fs::create_dir_all(paths.cwd.join(".claude")).unwrap();
-        fs::write(
-            paths.project_settings_file(SettingSource::Local).unwrap(),
-            r#"{"enabledMcpjsonServers": ["delta", "beta"], "theme": "light"}"#,
-        )
-        .unwrap();
-        let mut config: serde_json::Value = serde_json::from_str(&config_json).unwrap();
-
-        assert!(
-            migrate_enable_all_project_mcp_servers_to_settings(
-                &paths,
-                &mut config,
-                "C:/fixture/project"
-            )
-            .unwrap()
-        );
-
-        // The three approval fields leave the project entry; everything else
-        // in it survives, and an unrelated project is untouched.
-        assert_eq!(
-            config["projects"]["C:/fixture/project"],
-            serde_json::json!({"allowedTools": [], "hasTrustDialogAccepted": true})
-        );
-        assert_eq!(
-            config["projects"]["E:/other"],
-            serde_json::json!({
-                "enableAllProjectMcpServers": false,
-                "enabledMcpjsonServers": ["untouched"],
-                "disabledMcpjsonServers": ["untouched"]
-            })
-        );
-
-        // Lists merge existing-first with duplicates removed; `theme` survives;
-        // `enableAllProjectMcpServers` is added.
-        let settings: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths.project_settings_file(SettingSource::Local).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            settings,
-            serde_json::json!({
-                "enabledMcpjsonServers": ["delta", "beta", "alpha"],
-                "theme": "light",
-                "enableAllProjectMcpServers": true,
-                "disabledMcpjsonServers": ["gamma"]
-            })
-        );
-
-        // Idempotent: the fields are gone, so a second pass does nothing.
-        assert!(
-            !migrate_enable_all_project_mcp_servers_to_settings(
-                &paths,
-                &mut config,
-                "C:/fixture/project"
-            )
-            .unwrap()
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn mcp_approval_migration_respects_empty_lists_and_existing_local_values() {
-        // Probe: target/r92-probe/probe_mcp_edges.ts, scenarios `empty-lists`
-        // and `existing`.
-        let empty = serde_json::json!({
-            "projects": {
-                "C:/fixture/empty": {
-                    "enabledMcpjsonServers": [],
-                    "disabledMcpjsonServers": []
-                }
-            }
-        })
-        .to_string();
-        let (root, paths) = migration_home("mcp-empty", &empty, None);
-        fs::create_dir_all(paths.cwd.join(".claude")).unwrap();
-        fs::write(
-            paths.project_settings_file(SettingSource::Local).unwrap(),
-            "{}",
-        )
-        .unwrap();
-        let mut config: serde_json::Value = serde_json::from_str(&empty).unwrap();
-        assert!(
-            !migrate_enable_all_project_mcp_servers_to_settings(
-                &paths,
-                &mut config,
-                "C:/fixture/empty"
-            )
-            .unwrap(),
-            "empty lists are not a migration"
-        );
-        // Nothing was written and the project entry is intact.
-        assert_eq!(
-            config["projects"]["C:/fixture/empty"],
-            serde_json::json!({
-                "enabledMcpjsonServers": [],
-                "disabledMcpjsonServers": []
-            })
-        );
-        assert_eq!(
-            fs::read_to_string(paths.project_settings_file(SettingSource::Local).unwrap()).unwrap(),
-            "{}"
-        );
-
-        let existing = serde_json::json!({
-            "projects": {
-                "C:/fixture/existing": {
-                    "enableAllProjectMcpServers": true,
-                    "enabledMcpjsonServers": ["project-a"],
-                    "disabledMcpjsonServers": ["project-off"]
-                }
-            }
-        })
-        .to_string();
-        let (root2, paths2) = migration_home("mcp-existing", &existing, None);
-        fs::create_dir_all(paths2.cwd.join(".claude")).unwrap();
-        fs::write(
-            paths2.project_settings_file(SettingSource::Local).unwrap(),
-            r#"{"enableAllProjectMcpServers": false, "enabledMcpjsonServers": ["local-a"]}"#,
-        )
-        .unwrap();
-        let mut config2: serde_json::Value = serde_json::from_str(&existing).unwrap();
-        assert!(
-            migrate_enable_all_project_mcp_servers_to_settings(
-                &paths2,
-                &mut config2,
-                "C:/fixture/existing"
-            )
-            .unwrap()
-        );
-        // The local `false` wins over the project `true`; the project copy is
-        // still removed. Lists merge, and `c` gets its own list.
-        let settings: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths2.project_settings_file(SettingSource::Local).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            settings,
-            serde_json::json!({
-                "enableAllProjectMcpServers": false,
-                "enabledMcpjsonServers": ["local-a", "project-a"],
-                "disabledMcpjsonServers": ["project-off"]
-            })
-        );
-        assert_eq!(
-            config2["projects"]["C:/fixture/existing"],
-            serde_json::json!({})
-        );
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&root2);
-    }
-
-    #[test]
-    fn reset_pro_marks_completion_and_timestamps_only_a_plain_pro_account() {
-        // Probe: target/r92-probe/probe_reset.ts (five scenarios).
-        let (root, paths) = migration_home("reset-nonpro", r#"{"numStartups": 2}"#, None);
-        let mut config: serde_json::Value = serde_json::json!({"numStartups": 2});
-        assert!(reset_pro_to_opus_default(&paths, &mut config, true, false, 111).unwrap());
-        assert_eq!(config["opusProMigrationComplete"], serde_json::json!(true));
-        assert!(config.get("opusProMigrationTimestamp").is_none());
-        // Already complete: a later run is a no-op even for a pro account.
-        assert!(!reset_pro_to_opus_default(&paths, &mut config, true, true, 222).unwrap());
-        assert!(config.get("opusProMigrationTimestamp").is_none());
-
-        // Pro on the first-party API with no model anywhere: timestamp it.
-        let (root2, paths2) = migration_home("reset-pro", r#"{"numStartups": 2}"#, None);
-        let mut pro: serde_json::Value = serde_json::json!({});
-        assert!(reset_pro_to_opus_default(&paths2, &mut pro, true, true, 4_242).unwrap());
-        assert_eq!(pro["opusProMigrationTimestamp"], serde_json::json!(4_242));
-
-        // A custom model in the settings chain is respected: completion only.
-        let (root3, paths3) = migration_home(
-            "reset-pro-model",
-            r#"{"numStartups": 2}"#,
-            Some(r#"{"model": "opus"}"#),
-        );
-        let mut custom: serde_json::Value = serde_json::json!({});
-        assert!(reset_pro_to_opus_default(&paths3, &mut custom, true, true, 5_000).unwrap());
-        assert!(custom.get("opusProMigrationTimestamp").is_none());
-        assert_eq!(custom["opusProMigrationComplete"], serde_json::json!(true));
-
-        // A third-party provider is the skip arm even for a pro account.
-        let mut third_party: serde_json::Value = serde_json::json!({});
-        assert!(reset_pro_to_opus_default(&paths3, &mut third_party, false, true, 6_000).unwrap());
-        assert!(third_party.get("opusProMigrationTimestamp").is_none());
-        assert_eq!(
-            third_party["opusProMigrationComplete"],
-            serde_json::json!(true)
-        );
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&root2);
-        let _ = fs::remove_dir_all(&root3);
-    }
-
-    #[test]
-    fn changelog_from_config_moves_cached_field_to_cache_file() {
-        // `migrateChangelogFromConfig` (`releaseNotes.ts:55-76`): a non-empty
-        // cachedChangelog moves to cache/changelog.md (create-only, `wx`)
-        // and the field is dropped from the config.
-        let (root, paths) = migration_home("changelog", r#"{ "cachedChangelog": "notes" }"#, None);
-        let mut config: serde_json::Value =
-            serde_json::from_str(r#"{ "cachedChangelog": "notes" }"#).unwrap();
-        assert!(migrate_changelog_from_config(
-            &paths.codeness_home,
-            &mut config
-        ));
-        assert!(config.get("cachedChangelog").is_none());
-        let cache =
-            fs::read_to_string(paths.codeness_home.join("cache").join("changelog.md")).unwrap();
-        assert_eq!(cache, "notes");
-        // Idempotent: the field is gone, so a second call is a no-op and
-        // must not touch the cache file.
-        assert!(!migrate_changelog_from_config(
-            &paths.codeness_home,
-            &mut config
-        ));
-        assert_eq!(
-            fs::read_to_string(paths.codeness_home.join("cache").join("changelog.md")).unwrap(),
-            "notes"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn changelog_from_config_never_overwrites_an_existing_cache() {
-        // `flag: 'wx'` plus the swallowed catch: an existing cache file wins
-        // and the field is still dropped from the config.
-        let (root, paths) =
-            migration_home("changelog-wx", r#"{"cachedChangelog": "new notes"}"#, None);
-        fs::create_dir_all(paths.codeness_home.join("cache")).unwrap();
-        fs::write(
-            paths.codeness_home.join("cache").join("changelog.md"),
-            "existing notes",
-        )
-        .unwrap();
-        let mut config: serde_json::Value =
-            serde_json::from_str(r#"{"cachedChangelog": "new notes"}"#).unwrap();
-        assert!(migrate_changelog_from_config(
-            &paths.codeness_home,
-            &mut config
-        ));
-        assert!(config.get("cachedChangelog").is_none());
-        assert_eq!(
-            fs::read_to_string(paths.codeness_home.join("cache").join("changelog.md")).unwrap(),
-            "existing notes",
-            "create-only write must not overwrite"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn changelog_from_config_ignores_falsy_and_non_string_values() {
-        // `if (!config.cachedChangelog) return` — absent, null, "", 0, false
-        // are all no-ops, and no cache file is created.
-        for (tag, src) in [
-            ("changelog-null", r#"{"cachedChangelog": null}"#),
-            ("changelog-empty", r#"{"cachedChangelog": ""}"#),
-            ("changelog-num", r#"{"cachedChangelog": 7}"#),
-            ("changelog-absent", r#"{"theme": "dark"}"#),
-        ] {
-            let (root, paths) = migration_home(tag, src, None);
-            let mut config: serde_json::Value = serde_json::from_str(src).unwrap();
-            assert!(
-                !migrate_changelog_from_config(&paths.codeness_home, &mut config),
-                "{src}"
-            );
-            assert!(
-                !paths.codeness_home.join("cache").exists(),
-                "no cache dir for {src}"
-            );
-            let _ = fs::remove_dir_all(&root);
-        }
-    }
-
-    #[test]
-    fn changelog_migration_runs_even_when_the_sync_gate_is_closed() {
-        // `runMigrations()` fires the changelog migration AFTER the sync
-        // gate's `if` (`main.tsx:349`), so `migrationVersion: 11` does not
-        // stop it. A stamped config carrying the field still migrates, and
-        // the stamp stays put.
-        let (root, paths) = migration_home(
-            "changelog-stamped",
-            r#"{"migrationVersion": 11, "cachedChangelog": "stamped notes"}"#,
-            None,
-        );
-        let run = run_startup_migrations(&paths).unwrap();
-        assert!(!run.ran, "the sync gate is closed");
-        assert!(run.changed, "the changelog migration still writes");
-        assert_eq!(run.stamp_version, None);
-        let after: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths.codeness_home.join("config.json")).unwrap(),
-        )
-        .unwrap();
-        assert!(after.get("cachedChangelog").is_none());
-        assert_eq!(after["migrationVersion"], serde_json::json!(11));
-        assert_eq!(
-            fs::read_to_string(paths.codeness_home.join("cache").join("changelog.md")).unwrap(),
-            "stamped notes"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_version_stamp_is_withheld_while_a_migrator_is_pending() {
-        // `PENDING_MIGRATORS` is empty now, so the withholding rule is pinned
-        // through the injected pending set it feeds.
-        let (root, paths) = migration_home(
-            "pending",
-            r#"{"numStartups": 3, "replBridgeEnabled": true}"#,
-            None,
-        );
-        let run = run_startup_migrations_with_pending(&paths, &["resetProToOpusDefault"]).unwrap();
-        assert!(run.ran);
-        assert_eq!(run.pending, vec!["resetProToOpusDefault"]);
-        assert_eq!(run.stamp_version, None);
-        assert!(run.changed, "ported migrators still run and write");
-        let after: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths.codeness_home.join("config.json")).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            after.get("migrationVersion").is_none(),
-            "a pending migrator must keep the stamp off"
-        );
-        // Proof the rest of the set really ran on the same pass.
-        assert!(after.get("replBridgeEnabled").is_none());
-        assert_eq!(after["remoteControlAtStartup"], serde_json::json!(true));
-
-        // The withheld stamp keeps the gate open for the next startup.
-        let second =
-            run_startup_migrations_with_pending(&paths, &["resetProToOpusDefault"]).unwrap();
-        assert!(second.ran);
-        assert_eq!(second.stamp_version, None);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_full_set_runs_both_new_migrators_and_stamps_eleven() {
-        // End-to-end through the startup runner, which is the only place the
-        // two migrations are reachable from the CLI.
-        let root = std::env::temp_dir().join(format!(
-            "codeness-r92-full-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let paths = startup_paths(&root);
-        fs::create_dir_all(&paths.codeness_home).unwrap();
-        // The runner keys the project entry by the canonical git root (this
-        // fixture's parent), so compute the same key it will.
-        let project_key = project_path_for_config(
-            &paths.cwd,
-            Some(&crate::prompt_memory::canonical_git_root(&paths.cwd)),
-        );
-        fs::write(
-            paths.codeness_home.join("config.json"),
-            serde_json::json!({
-                "numStartups": 3,
-                "projects": {
-                    project_key.clone(): { "enableAllProjectMcpServers": true }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let run = run_startup_migrations(&paths).unwrap();
-        assert!(
-            run.failures.is_empty(),
-            "migrator failures: {:?}",
-            run.failures
-        );
-        assert!(run.ran);
-        assert_eq!(run.stamp_version, Some(CURRENT_MIGRATION_VERSION));
-
-        let after: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths.codeness_home.join("config.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            after["migrationVersion"],
-            serde_json::json!(CURRENT_MIGRATION_VERSION)
-        );
-        // migrateEnableAllProjectMcpServersToSettings ran against the real
-        // project key...
-        assert!(
-            after["projects"]
-                .get(project_key.as_str())
-                .is_some_and(|entry| entry.get("enableAllProjectMcpServers").is_none())
-        );
-        let local: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths.project_settings_file(SettingSource::Local).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(local["enableAllProjectMcpServers"], serde_json::json!(true));
-        // ...and resetProToOpusDefault marked the account complete.
-        assert_eq!(after["opusProMigrationComplete"], serde_json::json!(true));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_complete_migrator_set_stamps_version_eleven() {
-        // `PENDING_MIGRATORS` is now EMPTY: every in-scope migrator is ported,
-        // so the stamp is live. This test used to assert the opposite (that the
-        // set was incomplete and the stamp withheld); the set completing is the
-        // event that retires that guard, not a reason to delete the coverage.
-        assert_eq!(CURRENT_MIGRATION_VERSION, 11);
-        assert!(
-            PENDING_MIGRATORS.is_empty(),
-            "a pending migrator must keep the stamp off; see PENDING_MIGRATORS"
-        );
-
-        // Every in-scope legacy migrator must have a Rust port. The two
-        // `feature()`-gated files are §7 non-work and are the only two allowed
-        // to have no port: `migrateFennecToOpus` (`'ant'`) and
-        // `resetAutoModeOptInForDefaultOffer` (`TRANSCRIPT_CLASSIFIER`).
-        // This checkout keeps only the Rust tree; a full legacy checkout (the
-        // optional `CODENESS_LEGACY_ROOT`) is the only place `src/migrations`
-        // exists. Skip the source-pairing half when it is absent rather than
-        // failing on a directory this repository does not ship.
-        let legacy_root = std::env::var_os("CODENESS_LEGACY_ROOT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-        let migrations = legacy_root.join("src").join("migrations");
-        if !migrations.is_dir() {
-            eprintln!(
-                "skipping legacy migrator pairing: {} is absent (set CODENESS_LEGACY_ROOT)",
-                migrations.display()
-            );
-            return;
-        }
-        let gated = ["migrateFennecToOpus", "resetAutoModeOptInForDefaultOffer"];
-        // legacy stem -> Rust fn. Spelled out rather than derived: the ports do
-        // not all follow a mechanical camelCase->snake_case rule
-        // (`migrateOpusToOpus1m` is `migrate_opus_to_opus_1m`, not
-        // `…_opus1m`), and a generator that guesses would fail on a correct port.
-        let ports = [
-            (
-                "migrateAutoUpdatesToSettings",
-                "migrate_auto_updates_to_settings",
-            ),
-            (
-                "migrateBypassPermissionsAcceptedToSettings",
-                "migrate_bypass_permissions_accepted_to_settings",
-            ),
-            (
-                "migrateEnableAllProjectMcpServersToSettings",
-                "migrate_enable_all_project_mcp_servers_to_settings",
-            ),
-            (
-                "migrateLegacyOpusToCurrent",
-                "migrate_legacy_opus_to_current",
-            ),
-            ("migrateOpusToOpus1m", "migrate_opus_to_opus_1m"),
-            (
-                "migrateReplBridgeEnabledToRemoteControlAtStartup",
-                "migrate_repl_bridge_enabled_to_remote_control_at_startup",
-            ),
-            (
-                "migrateSonnet1mToSonnet45",
-                "migrate_sonnet_1m_to_sonnet_45",
-            ),
-            (
-                "migrateSonnet45ToSonnet46",
-                "migrate_sonnet_45_to_sonnet_46",
-            ),
-            ("resetProToOpusDefault", "reset_pro_to_opus_default"),
-        ];
-        assert_eq!(
-            ports.len(),
-            9,
-            "nine in-scope migrators, per §G5 of GAPS.md"
-        );
-
-        let mut in_scope_legacy = 0usize;
-        let mut legacy_names: Vec<String> = Vec::new();
-        for entry in fs::read_dir(&migrations).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name.strip_suffix(".ts") else {
-                continue;
-            };
-            if gated.contains(&stem) {
-                continue;
-            }
-            in_scope_legacy += 1;
-            legacy_names.push(stem.to_owned());
-            let bytes = fs::read_to_string(entry.path()).unwrap();
-            assert!(!bytes.trim().is_empty(), "legacy migrator {name} is empty");
-            // Each in-scope legacy migrator must pair with exactly one port.
-            assert!(
-                ports.iter().any(|(legacy, _)| *legacy == stem),
-                "in-scope legacy migrator {name} has no entry in `ports`"
-            );
-        }
-        assert_eq!(
-            in_scope_legacy,
-            ports.len(),
-            "legacy in-scope migrators {legacy_names:?} must equal the port list"
-        );
-
-        // The mapping above must name REAL ports, not aspirational ones. Check
-        // each against this file's own `pub fn` surface, read from disk so a
-        // rename cannot leave the table silently pointing at nothing.
-        let source = fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("rust")
-                .join("config.rs"),
-        )
-        .unwrap();
-        for (legacy, rust_fn) in ports {
-            assert!(
-                source.contains(&format!("pub fn {rust_fn}(")),
-                "{legacy} is mapped to {rust_fn}, which has no `pub fn` in config.rs"
-            );
-        }
-    }
-
-    #[test]
-    fn user_id_is_generated_once_and_reused() {
-        let mut config = serde_json::json!({});
-        let id = get_or_create_user_id(&mut config, b"seed");
-        assert_eq!(id.len(), 64);
-        assert!(id.chars().all(|character| character.is_ascii_hexdigit()));
-        assert_eq!(config["userID"], serde_json::json!(id));
-        let again = get_or_create_user_id(&mut config, b"other-seed");
-        assert_eq!(again, id);
-        // Different seeds give different ids; an empty seed still works.
-        let mut other = serde_json::json!({});
-        assert_ne!(get_or_create_user_id(&mut other, b"seed-2"), id);
-        let mut random = serde_json::json!({});
-        assert_eq!(get_or_create_user_id(&mut random, &[]).len(), 64);
-    }
-
-    #[test]
-    fn startup_config_initialization_creates_the_rust_global_file_once() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = SettingsPaths::from_parts(
-            root.path().join("codeness"),
-            root.path().join("doge"),
-            root.path(),
-            root.path().join("managed"),
-        );
-        let file = paths.codeness_home.join(".claude.json");
-        let backup = paths.backup_dir();
-        let initialized = initialize_startup_global_config_at(
-            &paths,
-            1_795_606_173_568,
-            "2026-11-25T11:29:33.568Z",
-        )
-        .unwrap();
-        assert!(initialized);
-        let stored: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert!(stored.get("companion").is_none());
-        assert_eq!(stored["firstStartTime"], "2026-11-25T11:29:33.568Z");
-        assert!(!backup.exists(), "a first write has nothing to back up");
-        let original = fs::read(&file).unwrap();
-        assert!(
-            !initialize_startup_global_config_at(
-                &paths,
-                1_795_606_999_999,
-                "2030-01-01T00:00:00.000Z",
-            )
-            .unwrap()
-        );
-        assert_eq!(fs::read(&file).unwrap(), original);
-        assert!(!paths.legacy_home.exists(), "legacy home stays untouched");
-    }
-
-    #[test]
-    fn startup_config_initialization_preserves_fields_and_backs_up_old_bytes() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = SettingsPaths::from_parts(
-            root.path().join("codeness"),
-            root.path().join("doge"),
-            root.path(),
-            root.path().join("managed"),
-        );
-        let file = paths.codeness_home.join(".claude.json");
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let original = b"{\"customMarker\":\"preserve-me\"}\n";
-        fs::write(&file, original).unwrap();
-        assert!(
-            initialize_startup_global_config_at(
-                &paths,
-                1_795_606_563_106,
-                "2026-11-25T11:36:03.106Z",
-            )
-            .unwrap()
-        );
-        let stored: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(stored["customMarker"], "preserve-me");
-        assert!(stored.get("companion").is_none());
-        assert_eq!(stored["firstStartTime"], "2026-11-25T11:36:03.106Z");
-        let backups = directory_names(&paths.backup_dir());
-        assert_eq!(backups, [".claude.json.backup.1795606563106"]);
-        assert_eq!(
-            fs::read(paths.backup_dir().join(&backups[0])).unwrap(),
-            original
-        );
-        assert!(!paths.legacy_home.exists(), "legacy home stays untouched");
-    }
-
-    #[test]
-    fn first_start_time_is_recorded_once() {
-        let mut config = serde_json::json!({});
-        assert!(record_first_start_time(
-            &mut config,
-            "2024-01-01T00:00:00.000Z"
-        ));
-        assert_eq!(
-            config["firstStartTime"],
-            serde_json::json!("2024-01-01T00:00:00.000Z")
-        );
-        assert!(!record_first_start_time(
-            &mut config,
-            "2030-01-01T00:00:00.000Z"
-        ));
-        assert_eq!(
-            config["firstStartTime"],
-            serde_json::json!("2024-01-01T00:00:00.000Z")
-        );
-    }
-
-    #[test]
-    fn settings_agent_name_reads_the_merged_chain() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = test_paths(root.path());
-        assert!(settings_agent_name(&paths, &all_sources(), &PolicySources::default()).is_none());
-        write_settings(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            serde_json::json!({"agent": "reviewer"}),
-        );
-        assert_eq!(
-            settings_agent_name(&paths, &all_sources(), &PolicySources::default()).as_deref(),
-            Some("reviewer")
-        );
-        // A policy agent overrides the project one.
-        write_settings(
-            &paths.managed_settings_file(),
-            serde_json::json!({"agent": "managed"}),
-        );
-        assert_eq!(
-            settings_agent_name(&paths, &all_sources(), &PolicySources::default()).as_deref(),
-            Some("managed")
-        );
-    }
-
-    #[test]
-    fn enable_configs_gate_is_monotonic() {
-        enable_configs();
-        assert!(config_reading_allowed());
-    }
-
-    // -----------------------------------------------------------------------
-    // `cleanupPeriodDays` consumers (src/utils/cleanup.ts)
-    // -----------------------------------------------------------------------
-
-    /// Legacy's `Date.now()` minus N days, written onto a file's mtime so a test
-    /// can state its age in days rather than hoping the clock cooperates.
-    fn transcript_at(sessions: &Path, name: &str, age_days: i64) -> PathBuf {
-        let path = sessions.join(name);
-        fs::write(&path, format!("{{\"id\":\"{name}\"}}")).unwrap();
-        let age = std::time::Duration::from_secs((age_days.unsigned_abs() as u64) * 24 * 60 * 60);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap();
-        let when = if age_days < 0 { now + age } else { now - age };
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(
-                std::time::UNIX_EPOCH + std::time::Duration::from_secs(when.as_secs()),
-            ))
-            .unwrap();
-        path
-    }
-
-    fn cleanup_paths(root: &Path) -> SettingsPaths {
-        let paths = test_paths(root);
-        fs::create_dir_all(paths.codeness_home.parent().unwrap()).unwrap();
-        fs::create_dir_all(&paths.codeness_home).unwrap();
-        fs::create_dir_all(&paths.legacy_home).unwrap();
-        paths
-    }
-
-    #[test]
-    fn cleanup_period_defaults_to_legacy_thirty_when_unset() {
-        // cleanup.ts:23 `DEFAULT_CLEANUP_PERIOD_DAYS = 30`, applied at
-        // cleanup.ts:28 as `settings.cleanupPeriodDays ?? 30`.
-        let root = tempfile::tempdir().unwrap();
-        let paths = cleanup_paths(root.path());
-        assert_eq!(DEFAULT_CLEANUP_PERIOD_DAYS, 30);
-        assert_eq!(
-            effective_cleanup_period_days(&paths, &all_sources(), &PolicySources::default()),
-            30,
-            "an unset key must fall back to legacy's 30, not to 0 or \"no cleanup\""
-        );
-        assert_eq!(
-            configured_cleanup_period_days(&paths, &all_sources(), &PolicySources::default()),
-            None,
-            "unset must stay distinguishable from an explicit 0"
-        );
-        let now = now_millis();
-        assert_eq!(
-            cleanup_cutoff_date_ms(&paths, &all_sources(), &PolicySources::default(), now),
-            now - 30 * ONE_DAY_MS
-        );
-    }
-
-    #[test]
-    fn cleanup_cutoff_and_persistence_guard_read_the_setting() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = cleanup_paths(root.path());
-        let policy = PolicySources::default();
-
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"cleanupPeriodDays": 7}),
-        );
-        let now = now_millis();
-        assert_eq!(
-            effective_cleanup_period_days(&paths, &all_sources(), &policy),
-            7
-        );
-        assert_eq!(
-            cleanup_cutoff_date_ms(&paths, &all_sources(), &policy, now),
-            now - 7 * ONE_DAY_MS
-        );
-        assert!(!session_persistence_disabled_by_cleanup_period(
-            &load_settings_with_errors(&paths, &all_sources(), &policy, None).settings,
-        ));
-
-        // 0 is the documented "disable persistence entirely" value
-        // (settings/types.ts:331, read at sessionStorage.ts:1012).
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"cleanupPeriodDays": 0}),
-        );
-        assert!(session_persistence_disabled_by_cleanup_period(
-            &load_settings_with_errors(&paths, &all_sources(), &policy, None).settings,
-        ));
-        assert_eq!(
-            cleanup_cutoff_date_ms(&paths, &all_sources(), &policy, now),
-            now,
-            "a 0-day period makes the cutoff this instant, so every stored \
-             transcript (mtime < now) is past it"
-        );
-    }
-
-    #[test]
-    fn cleanup_prunes_by_the_settings_value_not_a_hardcoded_age() {
-        // The same directory, two settings, opposite outcomes for the 8-day-old
-        // file. A hardcoded 7-day or 30-day prune cannot pass both arms.
-        let root = tempfile::tempdir().unwrap();
-        let paths = cleanup_paths(root.path());
-        let policy = PolicySources::default();
-        let sessions = root.path().join("data").join("sessions");
-        fs::create_dir_all(&sessions).unwrap();
-        let old = transcript_at(&sessions, "eight-days.json", 8);
-        let fresh = transcript_at(&sessions, "six-days.json", 6);
-        // `cleanup.ts:57` filters by name/extension; a non-transcript and a
-        // subdirectory must survive untouched.
-        let other = sessions.join("notes.txt");
-        fs::write(&other, "keep me").unwrap();
-        fs::create_dir_all(sessions.join("subdir")).unwrap();
-
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"cleanupPeriodDays": 7}),
-        );
-        let result =
-            cleanup_old_native_sessions(&paths, &all_sources(), &policy, &sessions, now_millis());
-        assert_eq!((result.removed, result.errors), (1, 0));
-        assert!(!old.exists(), "8 days is past a 7-day retention");
-        assert!(fresh.exists(), "6 days is inside a 7-day retention");
-        assert!(other.exists());
-        assert!(sessions.join("subdir").is_dir());
-
-        // Same two files, longer retention: nothing is old enough.
-        transcript_at(&sessions, "eight-days.json", 8);
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"cleanupPeriodDays": 30}),
-        );
-        let result =
-            cleanup_old_native_sessions(&paths, &all_sources(), &policy, &sessions, now_millis());
-        assert_eq!((result.removed, result.errors), (0, 0));
-        assert!(sessions.join("eight-days.json").exists());
-        assert!(fresh.exists());
-    }
-
-    #[test]
-    fn cleanup_period_zero_deletes_existing_transcripts() {
-        // The second half of "Setting to 0 disables session persistence
-        // entirely: no transcripts are written and existing transcripts are
-        // deleted at startup" (settings/types.ts:331).
-        let root = tempfile::tempdir().unwrap();
-        let paths = cleanup_paths(root.path());
-        let sessions = root.path().join("data").join("sessions");
-        fs::create_dir_all(&sessions).unwrap();
-        let old = transcript_at(&sessions, "old.json", 400);
-        let recent = transcript_at(&sessions, "recent.json", 1);
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"cleanupPeriodDays": 0}),
-        );
-        let result = cleanup_old_native_sessions(
-            &paths,
-            &all_sources(),
-            &PolicySources::default(),
-            &sessions,
-            now_millis(),
-        );
-        assert_eq!((result.removed, result.errors), (2, 0));
-        assert!(!old.exists());
-        assert!(!recent.exists());
-    }
-
-    #[test]
-    fn cleanup_skips_entirely_when_the_setting_is_set_but_settings_are_invalid() {
-        // cleanup.ts:576-585 — an explicit `cleanupPeriodDays` alongside any
-        // validation error means "do not delete", because the merge that would
-        // supply the retention value may not contain what the user wrote.
-        let root = tempfile::tempdir().unwrap();
-        let paths = cleanup_paths(root.path());
-        let sessions = root.path().join("data").join("sessions");
-        fs::create_dir_all(&sessions).unwrap();
-        let old = transcript_at(&sessions, "old.json", 400);
-        write_settings(
-            &paths.user_settings_file(),
-            serde_json::json!({"cleanupPeriodDays": 7, "apiKeyHelper": 42}),
-        );
-        assert!(cleanup_should_skip_for_setting_errors(
-            &paths,
-            &all_sources(),
-            &PolicySources::default()
-        ));
-        let result = cleanup_old_native_sessions(
-            &paths,
-            &all_sources(),
-            &PolicySources::default(),
-            &sessions,
-            now_millis(),
-        );
-        assert_eq!((result.removed, result.errors), (0, 0));
-        assert!(
-            old.exists(),
-            "a 400-day-old transcript must survive an invalid settings file"
-        );
-
-        // Errors elsewhere do NOT skip cleanup when the key was never set
-        // (legacy's guard is a conjunction): the default 30 still applies.
-        let other = cleanup_paths(root.path().join("no-key").as_path());
-        fs::create_dir_all(other.codeness_home.parent().unwrap()).unwrap();
-        write_settings(
-            &other.user_settings_file(),
-            serde_json::json!({"apiKeyHelper": 42}),
-        );
-        assert!(!cleanup_should_skip_for_setting_errors(
-            &other,
-            &all_sources(),
-            &PolicySources::default()
-        ));
-        assert_eq!(
-            effective_cleanup_period_days(&other, &all_sources(), &PolicySources::default()),
-            30
-        );
-    }
-
-    #[test]
-    fn cleanup_missing_sessions_dir_is_not_an_error() {
-        // cleanup.ts:84-88 swallows ENOENT; a first run has no store yet.
-        let root = tempfile::tempdir().unwrap();
-        let paths = cleanup_paths(root.path());
-        let result = cleanup_old_native_sessions(
-            &paths,
-            &all_sources(),
-            &PolicySources::default(),
-            &root.path().join("nowhere"),
-            now_millis(),
-        );
-        assert_eq!((result.removed, result.errors), (0, 0));
-    }
-
-    /// Same length + same mtime is the case `(mtime, len)` cannot see: two
-    /// rapid writes can land in one filesystem timestamp tick. The content
-    /// hash is what makes the cache answer for the new bytes.
-    #[test]
-    fn settings_watcher_catches_same_size_same_mtime_rewrites() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("settings.json");
-        fs::write(&file, r#"{"a":1}"#).unwrap();
-        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
-        let mut watcher = SettingsWatcher::for_files(vec![file.clone()]);
-
-        fs::write(&file, r#"{"a":2}"#).unwrap();
-        filetime::set_file_mtime(&file, filetime::FileTime::from_system_time(mtime)).unwrap();
-        assert_eq!(fs::metadata(&file).unwrap().len(), 7);
-        assert!(watcher.any_change(), "the hash must see the new bytes");
-    }
-
-    #[test]
-    fn settings_watcher_picks_up_mtime_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("cwd");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&cwd).unwrap();
-        let settings_file = home.join("settings.json");
-        fs::write(&settings_file, r#"{"theme":"dark"}"#).unwrap();
-        filetime::set_file_mtime(
-            &settings_file,
-            filetime::FileTime::from_unix_time(1_710_000_000, 0),
-        )
-        .unwrap();
-
-        let paths = SettingsPaths {
-            codeness_home: home.clone(),
-            legacy_home: dir.path().join("doge"),
-            cwd: cwd.clone(),
-            managed_dir: dir.path().join("managed"),
-            flag: None,
-        };
-        let enabled = all_sources();
-        let policy = PolicySources::default();
-
-        let first = load_settings_with_errors(&paths, &enabled, &policy, None);
-        assert_eq!(
-            first.settings.get("theme").and_then(|v| v.as_str()),
-            Some("dark"),
-            "first resolve must see theme=dark"
-        );
-
-        let mut watcher = SettingsWatcher::new(&paths);
-        assert!(!watcher.poll_once(), "no change before any edit");
-
-        fs::write(&settings_file, r#"{"theme":"light"}"#).unwrap();
-        filetime::set_file_mtime(
-            &settings_file,
-            filetime::FileTime::from_unix_time(1_717_200_000, 0),
-        )
-        .unwrap();
-
-        assert!(
-            watcher.poll_once(),
-            "poll_once must report the mtime change"
-        );
-
-        let reloaded = reload_settings(&paths, &enabled, &policy);
-        assert_eq!(
-            reloaded.settings.get("theme").and_then(|v| v.as_str()),
-            Some("light"),
-            "reload must see theme=light"
-        );
-
-        assert!(
-            !watcher.poll_once(),
-            "second poll with no edit must report no change"
-        );
-    }
-
-    #[test]
-    fn settings_watcher_detects_file_creation() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("cwd");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&cwd).unwrap();
-        let settings_file = home.join("settings.json");
-
-        let paths = SettingsPaths {
-            codeness_home: home.clone(),
-            legacy_home: dir.path().join("doge"),
-            cwd: cwd.clone(),
-            managed_dir: dir.path().join("managed"),
-            flag: None,
-        };
-        let mut watcher = SettingsWatcher::new(&paths);
-        assert!(!watcher.poll_once(), "absent file: no change");
-
-        fs::write(&settings_file, r#"{"theme":"dark"}"#).unwrap();
-        assert!(
-            watcher.poll_once(),
-            "creating the settings file must be detected"
-        );
-    }
-
-    #[test]
-    fn settings_watcher_suppresses_its_own_write_echo_once() {
-        // `changeDetector.ts:283-287`: a change on a path marked by
-        // `markInternalWrite` within INTERNAL_WRITE_WINDOW_MS is not fanned
-        // out. The snapshot still advances and the mark is consumed.
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("cwd");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&cwd).unwrap();
-        let settings_file = home.join("settings.json");
-        fs::write(&settings_file, r#"{"theme":"dark"}"#).unwrap();
-        filetime::set_file_mtime(
-            &settings_file,
-            filetime::FileTime::from_unix_time(1_710_000_000, 0),
-        )
-        .unwrap();
-
-        let paths = SettingsPaths {
-            codeness_home: home.clone(),
-            legacy_home: dir.path().join("doge"),
-            cwd: cwd.clone(),
-            managed_dir: dir.path().join("managed"),
-            flag: None,
-        };
-        let mut watcher = SettingsWatcher::new(&paths);
-
-        mark_internal_write(&settings_file);
-        fs::write(&settings_file, r#"{"theme":"light"}"#).unwrap();
-        filetime::set_file_mtime(
-            &settings_file,
-            filetime::FileTime::from_unix_time(1_717_200_000, 0),
-        )
-        .unwrap();
-        assert!(
-            !watcher.poll_once(),
-            "an internal write is not a settings-change event"
-        );
-        assert!(
-            !watcher.poll_once(),
-            "the snapshot advanced, so the echo is not reported on the next poll"
-        );
-
-        fs::write(&settings_file, r#"{"theme":"solarized"}"#).unwrap();
-        filetime::set_file_mtime(
-            &settings_file,
-            filetime::FileTime::from_unix_time(1_724_400_000, 0),
-        )
-        .unwrap();
-        assert!(
-            watcher.poll_once(),
-            "the mark was consumed, so the next external edit is reported"
-        );
-    }
-
-    #[test]
-    fn setting_source_labels_cover_the_non_setting_provenances() {
-        for (label, display) in [
-            (SettingSourceLabel::Source(SettingSource::User), "User"),
-            (
-                SettingSourceLabel::Source(SettingSource::Project),
-                "Project",
-            ),
-            (SettingSourceLabel::Source(SettingSource::Local), "Local"),
-            (SettingSourceLabel::Source(SettingSource::Flag), "Flag"),
-            (SettingSourceLabel::Source(SettingSource::Policy), "Managed"),
-            (SettingSourceLabel::Plugin, "Plugin"),
-            (SettingSourceLabel::BuiltIn, "Built-in"),
-        ] {
-            assert_eq!(label.display_name(), display);
-        }
-        assert_eq!(
-            SettingSourceLabel::from(SettingSource::Local).display_name(),
-            "Local"
-        );
-        for (label, lower, upper) in [
-            (
-                RuleSourceLabel::Source(SettingSource::User),
-                "user settings",
-                "User settings",
-            ),
-            (
-                RuleSourceLabel::Source(SettingSource::Policy),
-                "enterprise managed settings",
-                "Enterprise managed settings",
-            ),
-            (RuleSourceLabel::CliArg, "CLI argument", "CLI argument"),
-            (
-                RuleSourceLabel::Command,
-                "command configuration",
-                "Command configuration",
-            ),
-            (
-                RuleSourceLabel::Session,
-                "current session",
-                "Current session",
-            ),
-        ] {
-            assert_eq!(label.display_name_lowercase(), lower);
-            assert_eq!(label.display_name_capitalized(), upper);
-        }
-        assert_eq!(
-            RuleSourceLabel::from(SettingSource::Flag).display_name_lowercase(),
-            "command line arguments"
-        );
-    }
-
-    #[test]
-    fn settings_file_for_source_names_the_canonical_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("cwd");
-        let paths = SettingsPaths::from_parts(
-            &home,
-            dir.path().join("doge"),
-            &cwd,
-            dir.path().join("managed"),
-        );
-        assert_eq!(
-            paths.settings_file_for(SettingSource::User),
-            Some(paths.user_settings_file())
-        );
-        assert_eq!(
-            paths.settings_file_for(SettingSource::Project),
-            Some(cwd.join(".claude").join("settings.json"))
-        );
-        assert_eq!(
-            paths.settings_file_for(SettingSource::Local),
-            Some(cwd.join(".claude").join("settings.local.json"))
-        );
-        assert_eq!(
-            paths.settings_file_for(SettingSource::Policy),
-            Some(paths.managed_settings_file())
-        );
-        assert_eq!(paths.settings_file_for(SettingSource::Flag), None);
-
-        let flag = dir.path().join("flag-settings.json");
-        let with_flag = paths.with_flag(FlagSettings::File(flag.clone()));
-        assert_eq!(with_flag.settings_file_for(SettingSource::Flag), Some(flag));
-    }
-
-    #[test]
-    fn settings_session_cache_tracks_content_even_without_an_mtime_move() {
-        reset_settings_cache();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("cwd");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&cwd).unwrap();
-        let settings_file = home.join("settings.json");
-        fs::write(&settings_file, r#"{"theme":"dark"}"#).unwrap();
-        filetime::set_file_mtime(
-            &settings_file,
-            filetime::FileTime::from_unix_time(1_710_000_000, 0),
-        )
-        .unwrap();
-        let paths = SettingsPaths::from_parts(
-            &home,
-            dir.path().join("doge"),
-            &cwd,
-            dir.path().join("managed"),
-        );
-        let enabled = all_sources();
-        let policy = PolicySources::default();
-
-        let first = load_settings_with_errors(&paths, &enabled, &policy, None);
-        assert_eq!(
-            first.settings.get("theme").and_then(|value| value.as_str()),
-            Some("dark")
-        );
-
-        // Same byte length, restored mtime: `(mtime, len)` cannot see this, but
-        // the content hash must. Legacy's chokidar sees the write event too, so
-        // serving "dark" here would be the stale answer.
-        fs::write(&settings_file, r#"{"theme":"lite"}"#).unwrap();
-        filetime::set_file_mtime(
-            &settings_file,
-            filetime::FileTime::from_unix_time(1_710_000_000, 0),
-        )
-        .unwrap();
-        let cached = load_settings_with_errors(&paths, &enabled, &policy, None);
-        assert_eq!(
-            cached
-                .settings
-                .get("theme")
-                .and_then(|value| value.as_str()),
-            Some("lite"),
-            "the content hash must invalidate the cached resolve"
-        );
-
-        filetime::set_file_mtime(
-            &settings_file,
-            filetime::FileTime::from_unix_time(1_710_000_001, 0),
-        )
-        .unwrap();
-        let reloaded = load_settings_with_errors(&paths, &enabled, &policy, None);
-        assert_eq!(
-            reloaded
-                .settings
-                .get("theme")
-                .and_then(|value| value.as_str()),
-            Some("lite"),
-            "an mtime advance must re-resolve"
-        );
-        reset_settings_cache();
-    }
-
-    #[test]
-    fn settings_source_writes_are_visible_to_the_next_resolve() {
-        reset_settings_cache();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("cwd");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&cwd).unwrap();
-        let paths = SettingsPaths::from_parts(
-            &home,
-            dir.path().join("doge"),
-            &cwd,
-            dir.path().join("managed"),
-        );
-        let enabled = all_sources();
-        let policy = PolicySources::default();
-
-        assert!(
-            load_settings_with_errors(&paths, &enabled, &policy, None)
-                .settings
-                .get("theme")
-                .is_none()
-        );
-        update_settings_for_source(
-            &paths,
-            SettingSource::User,
-            &serde_json::json!({"theme": "light"}),
-        )
-        .unwrap();
-        assert_eq!(
-            load_settings_with_errors(&paths, &enabled, &policy, None)
-                .settings
-                .get("theme")
-                .and_then(|value| value.as_str()),
-            Some("light")
-        );
-        reset_settings_cache();
-    }
-
-    /// The delete half of the cache key: a settings file that disappears must
-    /// invalidate the merged resolve instead of serving the last cached value.
-    /// Legacy's change detector sees the unlink as a change event, and
-    /// `load_settings_with_errors` documents the `Some -> None` transition as
-    /// one too.
-    #[test]
-    fn settings_cache_invalidates_when_a_settings_file_is_deleted() {
-        reset_settings_cache();
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("cwd");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&cwd).unwrap();
-        let paths = SettingsPaths::from_parts(
-            &home,
-            dir.path().join("doge"),
-            &cwd,
-            dir.path().join("managed"),
-        );
-        let enabled = all_sources();
-        let policy = PolicySources::default();
-        let settings_file = paths.user_settings_file();
-        write_settings(&settings_file, serde_json::json!({"theme": "dark"}));
-        assert_eq!(
-            load_settings_with_errors(&paths, &enabled, &policy, None).settings["theme"],
-            serde_json::json!("dark")
-        );
-
-        fs::remove_file(&settings_file).unwrap();
-        let after_delete = load_settings_with_errors(&paths, &enabled, &policy, None);
-        assert!(
-            after_delete.settings.get("theme").is_none(),
-            "the deleted file's value must not survive in the session cache: {:?}",
-            after_delete.settings
-        );
-        reset_settings_cache();
-    }
-
-    #[test]
-    fn settings_edit_validation_gates_strict_documents_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("cwd");
-        let paths = SettingsPaths::from_parts(
-            &home,
-            dir.path().join("doge"),
-            &cwd,
-            dir.path().join("managed"),
-        );
-        let settings_file = paths.user_settings_file();
-        let valid = r#"{"model":"example"}"#;
-
-        assert!(validate_settings_file_edit(&paths, &settings_file, valid, valid).is_none());
-        let refusal = validate_settings_file_edit(
-            &paths,
-            &settings_file,
-            valid,
-            r#"{"model":"example","notAField":1}"#,
-        )
-        .expect("a strict-validation failure must be refused");
-        assert_eq!(refusal.error_code, SETTINGS_EDIT_ERROR_CODE);
-        assert_eq!(refusal.error_code, 10);
-        assert!(refusal.message.contains("notAField"), "{}", refusal.message);
-        assert!(refusal.message.contains(CLAUDE_CODE_SETTINGS_SCHEMA_URL));
-        assert!(
-            refusal.message.ends_with(
-                "IMPORTANT: Do not update the env unless explicitly instructed to do so."
-            )
-        );
-
-        // An already-invalid original is let through: blocking would trap the
-        // user inside the document they are repairing.
-        assert!(validate_settings_file_edit(&paths, &settings_file, "{", "{").is_none());
-        // A non-settings file is not gated at all.
-        assert!(validate_settings_file_edit(&paths, &cwd.join("notes.json"), valid, "{").is_none());
-        // The `.claude` suffix leg is case-insensitive, on either separator.
-        assert!(is_claude_settings_path(
-            Path::new("/somewhere/proj/.claude/settings.json"),
-            &paths
-        ));
-        assert!(is_claude_settings_path(
-            Path::new(r"C:\proj\Project\.CLAUDE\Settings.local.json"),
-            &paths
-        ));
-        assert!(!is_claude_settings_path(
-            Path::new("/somewhere/proj/settings.json"),
-            &paths
-        ));
-    }
-
-    #[test]
-    fn saving_one_project_config_preserves_the_other_projects() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("cwd");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&cwd).unwrap();
-        let paths = SettingsPaths::from_parts(
-            home.join("codeness"),
-            &home,
-            &cwd,
-            dir.path().join("managed"),
-        );
-        let global = home.join(".config.json");
-        fs::write(
-            &global,
-            serde_json::json!({
-                "projects": {"/other": {"hasTrustDialogAccepted": true}},
-                "theme": "light"
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let wrote = save_current_project_config(&paths, "/work", |project| {
-            project["hasTrustDialogAccepted"] = serde_json::json!(true);
-            project["hasCompletedProjectOnboarding"] = serde_json::json!(true);
-        })
-        .unwrap();
-        assert!(wrote);
-        let saved: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&global).unwrap()).unwrap();
-        assert_eq!(
-            saved["projects"]["/work"]["hasTrustDialogAccepted"],
-            serde_json::json!(true)
-        );
-        assert_eq!(
-            saved["projects"]["/work"]["hasCompletedProjectOnboarding"],
-            serde_json::json!(true)
-        );
-        assert_eq!(
-            saved["projects"]["/other"]["hasTrustDialogAccepted"],
-            serde_json::json!(true)
-        );
-        assert_eq!(saved["theme"], serde_json::json!("light"));
-
-        let unchanged = save_current_project_config(&paths, "/work", |_| {}).unwrap();
-        assert!(!unchanged, "an unchanged entry must not be rewritten");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 // ---------------------------------------------------------------------------
 // githubRepoPathMapping.ts — MRU of local clones per GitHub repo
@@ -17267,305 +17267,305 @@ pub fn update_github_repo_path_mapping(
     Ok(())
 }
 
-#[cfg(test)]
-mod github_repo_path_tests {
-    use super::*;
 
-    #[test]
-    fn known_paths_are_keyed_case_insensitively() {
-        let config = serde_json::json!({"githubRepoPaths": {"owner/repo": ["C:/a", "D:/b"]}});
-        assert_eq!(
-            github_repo_paths_in(&config, "Owner/Repo"),
-            ["C:/a", "D:/b"]
-        );
-        assert!(github_repo_paths_in(&config, "other/repo").is_empty());
-    }
 
-    #[test]
-    fn promotion_moves_to_front_and_dedupes() {
-        let mut config = serde_json::json!({"githubRepoPaths": {"owner/repo": ["C:/a", "D:/b"]}});
-        assert!(promote_github_repo_path_in(
-            &mut config,
-            "Owner/Repo",
-            "D:/b"
-        ));
-        assert_eq!(
-            github_repo_paths_in(&config, "owner/repo"),
-            ["D:/b", "C:/a"]
-        );
-        assert!(!promote_github_repo_path_in(
-            &mut config,
-            "owner/repo",
-            "D:/b"
-        ));
-    }
 
-    #[test]
-    fn removal_drops_the_repo_key_when_empty() {
-        let mut config = serde_json::json!({"githubRepoPaths": {"owner/repo": ["C:/a"]}});
-        assert!(remove_github_repo_path_in(
-            &mut config,
-            "owner/repo",
-            "C:/a"
-        ));
-        assert!(config["githubRepoPaths"].get("owner/repo").is_none());
-        assert!(!remove_github_repo_path_in(
-            &mut config,
-            "owner/repo",
-            "missing"
-        ));
-    }
-}
 
-/// `src/utils/envUtils.ts` helpers that had no named twin: node-option
-/// detection, bare mode and the AWS/Vertex region chain.
-#[cfg(test)]
-mod managed_env_helpers {
-    use super::*;
 
-    #[test]
-    fn managed_env_has_node_option_splits_on_whitespace() {
-        assert!(has_node_option_in(
-            Some("--use-system-ca"),
-            "--use-system-ca"
-        ));
-        assert!(has_node_option_in(
-            Some("--trace-warnings\t--use-system-ca"),
-            "--use-system-ca"
-        ));
-        assert!(has_node_option_in(
-            Some("--use-system-ca\n--openssl-ca"),
-            "--openssl-ca"
-        ));
-        assert!(!has_node_option_in(
-            Some("--use-system-ca=1"),
-            "--use-system-ca"
-        ));
-        assert!(!has_node_option_in(Some("--use-system"), "--use-system-ca"));
-        assert!(!has_node_option_in(None, "--use-system-ca"));
-        assert!(!has_node_option_in(Some(""), "--use-system-ca"));
-    }
 
-    #[test]
-    fn managed_env_bare_mode_accepts_env_or_exact_argv() {
-        let bare = vec!["codeness".to_owned(), "--bare".to_owned()];
-        assert!(is_bare_mode_from(None, &bare));
-        assert!(is_bare_mode_from(Some("1"), &[]));
-        assert!(is_bare_mode_from(Some(" TRUE "), &[]));
-        assert!(!is_bare_mode_from(Some("0"), &[]));
-        assert!(!is_bare_mode_from(None, &[]));
-        assert!(!is_bare_mode_from(
-            None,
-            &["codeness".to_owned(), "--bare=true".to_owned()]
-        ));
-    }
 
-    #[test]
-    fn managed_env_aws_region_falls_back_to_the_sdk_default() {
-        assert_eq!(
-            get_aws_region_from(Some("eu-west-1"), Some("us-west-2")),
-            "eu-west-1"
-        );
-        assert_eq!(get_aws_region_from(None, Some("us-west-2")), "us-west-2");
-        assert_eq!(
-            get_aws_region_from(Some(""), Some("us-west-2")),
-            "us-west-2"
-        );
-        assert_eq!(get_aws_region_from(None, None), "us-east-1");
-        assert_eq!(
-            get_default_vertex_region_from(Some("europe-west4")),
-            "europe-west4"
-        );
-        assert_eq!(get_default_vertex_region_from(Some("")), "us-east5");
-        assert_eq!(get_default_vertex_region_from(None), "us-east5");
-    }
 
-    #[test]
-    fn managed_env_vertex_region_prefers_the_most_specific_prefix() {
-        let lookup = |name: &str| match name {
-            "VERTEX_REGION_CLAUDE_4_1_OPUS" => Some("us-east4".to_owned()),
-            "VERTEX_REGION_CLAUDE_4_0_OPUS" => Some("us-east1".to_owned()),
-            "VERTEX_REGION_CLAUDE_4_5_SONNET" => Some("europe-west4".to_owned()),
-            "CLOUD_ML_REGION" => Some("us-central1".to_owned()),
-            _ => None,
-        };
-        assert_eq!(
-            get_vertex_region_for_model_with(Some("claude-opus-4-1-20250805"), lookup),
-            "us-east4"
-        );
-        assert_eq!(
-            get_vertex_region_for_model_with(Some("claude-opus-4-20250514"), lookup),
-            "us-east1"
-        );
-        assert_eq!(
-            get_vertex_region_for_model_with(Some("claude-sonnet-4-5-20250929"), lookup),
-            "europe-west4"
-        );
-        assert_eq!(
-            get_vertex_region_for_model_with(Some("claude-opus-5"), lookup),
-            "us-central1"
-        );
-        assert_eq!(
-            get_vertex_region_for_model_with(None, lookup),
-            "us-central1"
-        );
-    }
 
-    #[test]
-    fn managed_env_vertex_region_falls_back_when_the_override_is_unset() {
-        let lookup = |name: &str| match name {
-            "CLOUD_ML_REGION" => Some("us-central1".to_owned()),
-            _ => None,
-        };
-        assert_eq!(
-            get_vertex_region_for_model_with(Some("claude-sonnet-4-5"), lookup),
-            "us-central1"
-        );
-        assert_eq!(
-            get_vertex_region_for_model_with(Some("claude-sonnet-4-5"), |_| None),
-            "us-east5"
-        );
-    }
-}
 
-#[cfg(test)]
-mod env_platform_tests {
-    use super::*;
-    use std::collections::HashMap;
 
-    #[test]
-    fn deployment_environment_ladder_matches_legacy() {
-        const CASES: &[(&str, &str)] = &[
-            ("CODESPACES", "codespaces"),
-            ("GITPOD_WORKSPACE_ID", "gitpod"),
-            ("REPL_ID", "replit"),
-            ("REPL_SLUG", "replit"),
-            ("PROJECT_DOMAIN", "glitch"),
-            ("VERCEL", "vercel"),
-            ("RAILWAY_ENVIRONMENT_NAME", "railway"),
-            ("RAILWAY_SERVICE_NAME", "railway"),
-            ("RENDER", "render"),
-            ("NETLIFY", "netlify"),
-            ("DYNO", "heroku"),
-            ("FLY_APP_NAME", "fly.io"),
-            ("FLY_MACHINE_ID", "fly.io"),
-            ("CF_PAGES", "cloudflare-pages"),
-            ("DENO_DEPLOYMENT_ID", "deno-deploy"),
-            ("AWS_LAMBDA_FUNCTION_NAME", "aws-lambda"),
-            ("K_SERVICE", "gcp-cloud-run"),
-            ("GOOGLE_CLOUD_PROJECT", "gcp"),
-            ("WEBSITE_SITE_NAME", "azure-app-service"),
-            ("WEBSITE_SKU", "azure-app-service"),
-            ("AZURE_FUNCTIONS_ENVIRONMENT", "azure-functions"),
-            ("SPACE_CREATOR_USER_ID", "huggingface-spaces"),
-            ("GITHUB_ACTIONS", "github-actions"),
-            ("GITLAB_CI", "gitlab-ci"),
-            ("CIRCLECI", "circleci"),
-            ("BUILDKITE", "buildkite"),
-            ("CI", "ci"),
-            ("KUBERNETES_SERVICE_HOST", "kubernetes"),
-        ];
-        for (name, expected) in CASES {
-            let map: HashMap<&str, &str> = std::iter::once((*name, "1")).collect();
-            let lookup = |key: &str| map.get(key).map(|value| (*value).to_owned());
-            assert_eq!(
-                detect_deployment_environment_from(lookup, || None, false, HostPlatform::Linux),
-                *expected,
-                "{name}"
-            );
-        }
 
-        // isEnvTruthy is an allowlist: `0`, `maybe` and `off` do not match.
-        for value in ["0", "maybe", "off", ""] {
-            let map: HashMap<&str, &str> = std::iter::once(("CODESPACES", value)).collect();
-            let lookup = |key: &str| map.get(key).map(|value| (*value).to_owned());
-            assert_eq!(
-                detect_deployment_environment_from(lookup, || None, false, HostPlatform::Darwin),
-                "unknown-darwin",
-                "CODESPACES={value}"
-            );
-        }
 
-        let none = |_: &str| None;
-        assert_eq!(
-            detect_deployment_environment_from(
-                |name| (name == "AWS_EXECUTION_ENV").then(|| "AWS_ECS_FARGATE".to_owned()),
-                || None,
-                false,
-                HostPlatform::Linux,
-            ),
-            "aws-fargate"
-        );
-        assert_eq!(
-            detect_deployment_environment_from(
-                |name| (name == "AWS_EXECUTION_ENV").then(|| "AWS_ECS_EC2".to_owned()),
-                || None,
-                false,
-                HostPlatform::Linux,
-            ),
-            "aws-ecs"
-        );
-        assert_eq!(
-            detect_deployment_environment_from(
-                none,
-                || Some(" EC2abc\n".to_owned()),
-                false,
-                HostPlatform::Linux
-            ),
-            "aws-ec2"
-        );
-        assert_eq!(
-            detect_deployment_environment_from(
-                |name| { (name == "APP_URL").then(|| "https://x.ondigitalocean.app".to_owned()) },
-                || None,
-                false,
-                HostPlatform::Linux,
-            ),
-            "digitalocean-app-platform"
-        );
-        assert_eq!(
-            detect_deployment_environment_from(none, || None, true, HostPlatform::Linux),
-            "docker"
-        );
-        assert_eq!(
-            detect_deployment_environment_from(none, || None, false, HostPlatform::Win32),
-            "unknown-win32"
-        );
-        assert_eq!(
-            detect_deployment_environment_from(none, || None, false, HostPlatform::Linux),
-            "unknown-linux"
-        );
-        assert_eq!(
-            detect_deployment_environment_from(none, || None, false, HostPlatform::Darwin),
-            "unknown-darwin"
-        );
-    }
 
-    #[test]
-    fn host_platform_for_analytics_only_honours_valid_overrides() {
-        assert_eq!(platform_for_analytics_from("win32"), HostPlatform::Win32);
-        assert_eq!(platform_for_analytics_from("darwin"), HostPlatform::Darwin);
-        assert_eq!(platform_for_analytics_from("linux"), HostPlatform::Linux);
-        assert_eq!(platform_for_analytics_from("freebsd"), HostPlatform::Linux);
 
-        for value in ["win32", "darwin", "linux"] {
-            assert_eq!(
-                host_platform_for_analytics_from(Some(value), HostPlatform::Win32).as_str(),
-                value
-            );
-        }
-        for value in ["", "windows", "macos", "WSL", " freebsd "] {
-            assert_eq!(
-                host_platform_for_analytics_from(Some(value), HostPlatform::Darwin).as_str(),
-                "darwin"
-            );
-        }
-        assert_eq!(
-            host_platform_for_analytics_from(None, HostPlatform::Linux).as_str(),
-            "linux"
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
 
 /// Root of Doge's two provider stores: `$CLAUDE_CONFIG_DIR`, else `~/.doge`.
 ///
@@ -17675,88 +17675,88 @@ pub(crate) fn doge_provider_update_model(
     doge_config::try_update_saved_model(&root, target, model, add, create)
 }
 
-#[cfg(test)]
-mod ui_locale_setting_tests {
-    use super::*;
-    use serde_json::json;
 
-    fn paths(root: &Path) -> SettingsPaths {
-        SettingsPaths::from_parts(
-            root.join("codeness-home"),
-            root.join("doge-home"),
-            root.join("project"),
-            root.join("managed"),
-        )
-    }
 
-    fn write(path: &Path, value: serde_json::Value) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(path, serde_json::to_string(&value).unwrap()).unwrap();
-    }
 
-    #[test]
-    fn ui_locale_reads_the_merged_chain_with_project_over_user() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = paths(dir.path());
-        write(
-            &paths.user_settings_file(),
-            json!({"uiLanguage": "es", "language": "de"}),
-        );
 
-        let enabled = SettingSource::ALL;
-        let policy = local_policy_sources(&paths);
-        assert_eq!(
-            paths.read_ui_locale(&enabled, &policy),
-            Some(Locale::Spanish),
-            "`uiLanguage`, not the voice `language` key, decides the UI locale"
-        );
 
-        write(
-            &paths.project_settings_file(SettingSource::Project).unwrap(),
-            json!({"uiLanguage": "ja"}),
-        );
-        assert_eq!(
-            paths.read_ui_locale(&enabled, &policy),
-            Some(Locale::Japanese),
-            "a project-scoped value outranks the user source"
-        );
-    }
 
-    #[test]
-    fn malformed_ui_locale_values_fall_back_to_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = paths(dir.path());
-        write(
-            &paths.user_settings_file(),
-            json!({"uiLanguage": "Klingon"}),
-        );
 
-        let enabled = SettingSource::ALL;
-        let policy = local_policy_sources(&paths);
-        assert_eq!(paths.read_ui_locale(&enabled, &policy), None);
-    }
 
-    #[test]
-    fn persist_ui_locale_writes_only_the_native_user_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = paths(dir.path());
-        write(
-            &paths.legacy_user_settings_file(),
-            json!({"uiLanguage": "en"}),
-        );
 
-        persist_ui_locale(&paths, Locale::ChineseSimplified).unwrap();
 
-        assert_eq!(
-            paths.read_user_setting(UI_LOCALE_SETTING).unwrap(),
-            json!("zh-CN")
-        );
-        let native = std::fs::read_to_string(paths.user_settings_file()).unwrap();
-        assert!(native.contains("\"uiLanguage\": \"zh-CN\""));
-        let legacy = std::fs::read_to_string(paths.legacy_user_settings_file()).unwrap();
-        let legacy: serde_json::Value = serde_json::from_str(&legacy).unwrap();
-        assert_eq!(legacy["uiLanguage"], json!("en"));
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

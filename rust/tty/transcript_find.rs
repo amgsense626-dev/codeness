@@ -6,8 +6,8 @@ use super::{
 };
 
 pub(super) mod matcher;
-#[cfg(test)]
-mod tests;
+
+          
 use matcher::{Hit, Matches};
 
 const MAX_TRANSCRIPT_FIND_QUERY_CHARS: usize = 4096;

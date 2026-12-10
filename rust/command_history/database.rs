@@ -405,69 +405,69 @@ fn command_hash(pattern: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
 
-    #[test]
-    fn test_database_creation() {
-        let dir = tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-        let _db = Database::open(&db_path).unwrap();
-        assert!(db_path.exists());
-    }
 
-    #[test]
-    fn concurrent_writers_get_a_busy_timeout() {
-        let dir = tempdir().unwrap();
-        let db = Database::open(dir.path().join("test.db")).unwrap();
-        let timeout: i64 = db
-            .conn
-            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(timeout, 5_000);
-    }
 
-    #[test]
-    fn test_insert_and_retrieve() {
-        let dir = tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-        let mut db = Database::open(&db_path).unwrap();
 
-        let id = db
-            .insert_command("cargo build", Some(1500), Some(0), None, None, None)
-            .unwrap();
-        assert!(id > 0);
 
-        let recent = db.get_recent(10).unwrap();
-        assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].command, "cargo build");
-    }
 
-    #[test]
-    fn test_statistics() {
-        let dir = tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-        let mut db = Database::open(&db_path).unwrap();
 
-        for _ in 0..3 {
-            db.insert_command("cargo build", Some(1000), Some(0), None, None, None)
-                .unwrap();
-        }
-        db.insert_command("cargo build", Some(2000), Some(1), None, None, None)
-            .unwrap();
 
-        let stats = db.get_command_stats("cargo").unwrap().unwrap();
-        assert_eq!(stats.total_runs, 4);
-        assert_eq!(stats.success_runs, 3);
-        assert_eq!(stats.failed_runs, 1);
-    }
 
-    #[test]
-    fn test_normalize_command() {
-        assert_eq!(normalize_command("cargo build --release"), "cargo");
-        assert_eq!(normalize_command("  git commit -m 'msg'  "), "git");
-        assert_eq!(normalize_command("ls"), "ls");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

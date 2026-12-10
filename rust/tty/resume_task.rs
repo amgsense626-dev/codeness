@@ -460,409 +460,409 @@ impl TeleportLoadState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    // --- the narrow relative-time table --------------------------------
 
-    #[test]
-    fn narrow_units_step_at_their_thresholds() {
-        assert_eq!(format_relative_time_narrow(-59), "59s ago");
-        assert_eq!(format_relative_time_narrow(-60), "1m ago");
-        assert_eq!(format_relative_time_narrow(-3599), "59m ago");
-        assert_eq!(format_relative_time_narrow(-3600), "1h ago");
-        assert_eq!(format_relative_time_narrow(-86_399), "23h ago");
-        assert_eq!(format_relative_time_narrow(-86_400), "1d ago");
-        assert_eq!(format_relative_time_narrow(-604_800), "1w ago");
-        assert_eq!(format_relative_time_narrow(-604_799), "6d ago");
-        assert_eq!(format_relative_time_narrow(-2_592_000), "1mo ago");
-        assert_eq!(format_relative_time_narrow(-31_536_000), "1y ago");
-        assert_eq!(format_relative_time_narrow(-63_072_000), "2y ago");
-    }
 
-    #[test]
-    fn narrow_zero_and_future_match_the_legacy_arms() {
-        assert_eq!(format_relative_time_narrow(0), "0s ago");
-        assert_eq!(format_relative_time_narrow(-1), "1s ago");
-        assert_eq!(format_relative_time_narrow(30), "in 30s");
-        assert_eq!(format_relative_time_narrow(86_400), "in 1d");
-    }
 
-    // --- the time-column width -----------------------------------------
 
-    #[test]
-    fn pad_end_adds_spaces_only_when_short() {
-        // width 7: a 6-char string pads to 7 — one trailing space; a
-        // 7-char string a 7-char string stays 7 wide (one space in total).
-        assert_eq!(pad_end("5m ago", 7), "5m ago ");
-        assert_eq!(pad_end("1234567", 7), "1234567");
-        // a string already over the width is returned unchanged:
-        // `padEnd` never truncates.
-        assert_eq!(pad_end("12345678", 7), "12345678");
-        // a CJK char (width 2) pads on display width, not char count.
-        assert_eq!(pad_end("あ", 4), "あ  ");
-    }
 
-    #[test]
-    fn pad_end_measures_display_width() {
-        let width = Span::raw("あ").width();
-        assert_eq!(width, 2);
-        let padded = pad_end("あ", 4);
-        assert_eq!(Span::raw(padded.as_str()).width(), 4);
-        assert_eq!(padded, "あ  ");
-    }
 
-    #[test]
-    fn max_time_width_lets_the_header_compete() {
-        assert_eq!(max_time_string_width(&[]), 7); // "Updated"
-        assert_eq!(max_time_string_width(&["5m ago"]), 7);
-        assert_eq!(max_time_string_width(&["12m ago"]), 7);
-        assert_eq!(max_time_string_width(&["123456789"]), 9);
-    }
 
-    #[test]
-    fn header_and_rows_share_the_column() {
-        // the time column is 7 wide: a 6-char time pads to 7, then the
-        // two-space COLUMN_GAP, then the title — three spaces between
-        // "ago" and the title in the visible bytes.
-        assert_eq!(header_row_label(7), "Updated  Session Title");
-        assert_eq!(resume_row_label("5m ago", "hello", 7), "5m ago   hello");
-        assert_eq!(resume_row_label("2h ago", "world", 7), "2h ago   world");
-        assert_eq!(resume_row_label("1w ago", "x", 7), "1w ago   x");
-    }
 
-    // --- layout ---------------------------------------------------------
 
-    #[test]
-    fn max_visible_options_matches_both_dialog_modes() {
-        assert_eq!(max_visible_options(10, 24, false), 10);
-        assert_eq!(max_visible_options(30, 24, false), 16);
-        assert_eq!(max_visible_options(10, 24, true), 5);
-        assert_eq!(max_visible_options(30, 14, true), 1);
-        assert_eq!(max_visible_options(0, 24, false), 1);
-    }
 
-    #[test]
-    fn scroll_position_is_shown_only_when_the_list_overflows() {
-        assert!(show_scroll_position(11, 10));
-        assert!(!show_scroll_position(10, 10));
-        assert!(!show_scroll_position(0, 10));
-    }
 
-    #[test]
-    fn focused_index_starts_at_one() {
-        assert_eq!(FOCUSED_INDEX_INITIAL, 1);
-    }
 
-    // --- ordering --------------------------------------------------------
 
-    #[test]
-    fn newest_first_orders_by_descending_timestamp() {
-        use std::cmp::Ordering::*;
-        assert_eq!(newest_first(100, 200), Greater);
-        assert_eq!(newest_first(300, 200), Less);
-        assert_eq!(newest_first(200, 200), Equal);
-    }
 
-    // --- error classification -------------------------------------------
 
-    #[test]
-    fn classify_runs_in_legacy_order() {
-        use LoadErrorType::*;
-        assert_eq!(classify_load_error("fetch failed"), Network);
-        assert_eq!(classify_load_error("network timeout"), Network);
-        assert_eq!(classify_load_error("token expired"), Auth);
-        assert_eq!(classify_load_error("403 Forbidden"), Auth);
-        assert_eq!(classify_load_error("console account required"), Auth);
-        assert_eq!(classify_load_error("rate limit exceeded"), Api);
-        assert_eq!(classify_load_error("500 internal"), Api);
-        assert_eq!(classify_load_error("529 over capacity"), Api);
-        assert_eq!(classify_load_error("mystery"), Other);
-        // first arm wins: "api" inside an auth message stays auth.
-        assert_eq!(classify_load_error("oauth api error"), Auth);
-        // Bun oracle corpus (evaluated against the real `determineErrorType`
-        // source, `ResumeTask.tsx:227-239`): case-insensitive, and the first
-        // matching arm wins even when a later arm's keyword also appears
-        // ("Fetch ... 401" stays network).
-        assert_eq!(classify_load_error("ECONNREFUSED 127.0.0.1:443"), Other);
-        assert_eq!(classify_load_error("Fetch failed with status 401"), Network);
-        assert_eq!(classify_load_error("NOT AUTHENTICATED"), Auth);
-        assert_eq!(classify_load_error("permission denied"), Auth);
-        assert_eq!(classify_load_error("/login required"), Auth);
-        assert_eq!(classify_load_error("Timeout of 30000ms"), Network);
-    }
 
-    #[test]
-    fn error_guidance_bytes_match_legacy() {
-        assert_eq!(
-            load_error_guidance(LoadErrorType::Network),
-            &["Check your internet connection"]
-        );
-        assert_eq!(
-            load_error_guidance(LoadErrorType::Auth),
-            &[
-                "Teleport requires a Claude account",
-                "Run /login and select \"Claude account with subscription\"",
-            ]
-        );
-        assert_eq!(
-            load_error_guidance(LoadErrorType::Api),
-            &["Sorry, Claude encountered an error"]
-        );
-        assert_eq!(
-            load_error_guidance(LoadErrorType::Other),
-            &["Sorry, Claude Code encountered an error"]
-        );
-    }
 
-    #[test]
-    fn error_view_maps_each_class_to_its_legacy_guidance() {
-        // End-to-end: message -> classify_load_error -> load_error_guidance,
-        // with the heading and retry footer wrapping the guidance exactly as
-        // `ResumeTask.tsx:129-141` stacks them.
-        let hint = "Press Ctrl+R to retry · Press Esc to cancel";
-        assert_eq!(
-            load_error_view("fetch failed", "Esc"),
-            vec![
-                "Error loading Claude Code sessions",
-                "Check your internet connection",
-                hint,
-            ]
-        );
-        assert_eq!(
-            load_error_view("token expired", "Esc"),
-            vec![
-                "Error loading Claude Code sessions",
-                "Teleport requires a Claude account",
-                "Run /login and select \"Claude account with subscription\"",
-                hint,
-            ]
-        );
-        assert_eq!(
-            load_error_view("rate limit exceeded", "Esc"),
-            vec![
-                "Error loading Claude Code sessions",
-                "Sorry, Claude encountered an error",
-                hint,
-            ]
-        );
-        assert_eq!(
-            load_error_view("mystery", "Esc"),
-            vec![
-                "Error loading Claude Code sessions",
-                "Sorry, Claude Code encountered an error",
-                hint,
-            ]
-        );
-    }
 
-    #[test]
-    fn error_view_footer_offers_ctrl_r_retry_with_the_cancel_shortcut() {
-        // The retry affordance (`ResumeTask.tsx:98,138`): Ctrl+R is a
-        // literal, the cancel key is the resolved shortcut display
-        // (`:42,139`).
-        assert_eq!(
-            load_error_retry_hint("Esc"),
-            "Press Ctrl+R to retry · Press Esc to cancel"
-        );
-        assert_eq!(
-            load_error_retry_hint("Ctrl+G"),
-            "Press Ctrl+R to retry · Press Ctrl+G to cancel"
-        );
-        for message in [
-            "fetch failed",
-            "token expired",
-            "rate limit exceeded",
-            "mystery",
-        ] {
-            let view = load_error_view(message, "Esc");
-            let footer = view.last().unwrap();
-            assert!(footer.contains("Ctrl+R"), "{message}: {footer}");
-            assert!(footer.contains("to retry"), "{message}: {footer}");
-        }
-    }
 
-    #[test]
-    fn error_view_replaces_the_raw_message_with_guidance() {
-        // Legacy's error branch never renders the raw loader message
-        // (`ResumeTask.tsx:129-141`): the port must not leak it either.
-        let raw = "ECONNREFUSED 127.0.0.1:443";
-        let view = load_error_view(raw, "Esc");
-        assert!(view.iter().all(|line| !line.contains("ECONNREFUSED")));
-        assert_eq!(view[0], LOAD_ERROR_HEADING);
-        assert_eq!(LOAD_ERROR_HEADING, "Error loading Claude Code sessions");
-    }
 
-    #[test]
-    fn file_size_delegates_the_shared_formatter() {
-        // Same bytes the attachments/image_resizer/mcp copies produce for
-        // the sizes formatLogMetadata actually formats.
-        assert_eq!(format_file_size(500.0), "500 bytes");
-        assert_eq!(format_file_size(1536.0), "1.5KB");
-        assert_eq!(format_file_size(1_048_576.0), "1MB");
-    }
 
-    // --- empty / oversized inputs and terminal heights --------------------
 
-    #[test]
-    fn extreme_relative_times_do_not_panic() {
-        // `i64::MIN.abs()` panicked in debug builds; the formatter now
-        // answers for both ends of the range.
-        assert!(format_relative_time_narrow(i64::MIN).ends_with(" ago"));
-        assert!(format_relative_time_narrow(i64::MAX).starts_with("in "));
-    }
 
-    #[test]
-    fn layout_arithmetic_is_safe_at_every_terminal_height() {
-        // Resize sweep: `max_visible_options` subtracts the layout overhead,
-        // so heights below it used to be the interesting cases.
-        for rows in 0..=200usize {
-            for sessions in [0usize, 1, 2, 5, 16, 17, 100, 500] {
-                for embedded in [false, true] {
-                    let max = max_visible_options(sessions, rows, embedded);
-                    assert!(max >= 1, "rows={rows} sessions={sessions}");
-                    assert!(
-                        max <= sessions.max(1),
-                        "rows={rows} sessions={sessions} embedded={embedded}: {max}"
-                    );
-                }
-            }
-        }
-        // The dialogs' own heights keep their pinned values.
-        assert_eq!(max_visible_options(30, 24, false), 16);
-        assert_eq!(max_visible_options(30, 14, true), 1);
-    }
 
-    #[test]
-    fn time_column_helpers_accept_empty_and_wide_inputs() {
-        assert_eq!(header_row_label(0), "Updated  Session Title");
-        assert_eq!(resume_row_label("", "", 0), "  ");
-        assert_eq!(pad_end("", 0), "");
-        assert_eq!(pad_end("abc", 0), "abc");
-        assert_eq!(max_time_string_width(&[""]), UPDATED_HEADER.len());
-        // A CJK time string widens the column to the header width and pads
-        // on display width, not char count.
-        let width = max_time_string_width(&["あ"]);
-        assert_eq!(width, UPDATED_HEADER.len());
-        assert_eq!(Span::raw(pad_end("あ", width)).width(), width);
-    }
 
-    // --- the retry path --------------------------------------------------
 
-    fn row(id: &str, title: &str, updated_at: &str) -> TeleportResumeRow {
-        TeleportResumeRow {
-            id: id.to_owned(),
-            title: title.to_owned(),
-            repo: "acme/site".to_owned(),
-            updated_at: updated_at.to_owned(),
-        }
-    }
 
-    #[test]
-    fn retry_is_requested_only_while_the_error_screen_is_up() {
-        // `ResumeTask.tsx:98`: `key.ctrl && input === 'r' && loadErrorType`.
-        assert_eq!(load_key_action(true, 'r', true), LoadAction::RetryRequested);
-        // no error -> the key is inert, exactly like legacy.
-        assert_eq!(load_key_action(true, 'r', false), LoadAction::None);
-        // the ctrl half is required (`OverlayKey::Char('r')` is not a retry).
-        assert_eq!(load_key_action(false, 'r', true), LoadAction::None);
-        // the char half is exact: legacy compares `input === 'r'`.
-        assert_eq!(load_key_action(true, 'R', true), LoadAction::None);
-        assert_eq!(load_key_action(true, 'x', true), LoadAction::None);
 
-        let failed = TeleportLoadState::new(Vec::new(), Some("fetch failed".to_owned()));
-        assert_eq!(failed.key_action(true, 'r'), LoadAction::RetryRequested);
-        let loaded = TeleportLoadState::new(vec![row("a", "first", "5m ago")], None);
-        assert_eq!(loaded.key_action(true, 'r'), LoadAction::None);
-        // the state method is the free predicate applied to `is_error()`.
-        assert_eq!(
-            loaded.key_action(true, 'r'),
-            load_key_action(true, 'r', loaded.is_error())
-        );
-        assert_eq!(
-            failed.key_action(true, 'r'),
-            load_key_action(true, 'r', failed.is_error())
-        );
-    }
 
-    #[test]
-    fn retry_footer_is_offered_only_while_the_error_screen_is_up() {
-        let loaded = TeleportLoadState::new(vec![row("a", "first", "5m ago")], None);
-        assert_eq!(loaded.retry_hint("Esc"), None);
-        assert!(loaded.error_view("Esc").is_empty());
 
-        let failed = TeleportLoadState::new(Vec::new(), Some("fetch failed".to_owned()));
-        assert_eq!(
-            failed.retry_hint("Esc").as_deref(),
-            Some("Press Ctrl+R to retry \u{b7} Press Esc to cancel")
-        );
-        assert_eq!(
-            failed.error_view("Esc"),
-            load_error_view("fetch failed", "Esc")
-        );
-    }
 
-    #[test]
-    fn successful_reload_clears_the_error_and_shows_rows() {
-        let mut state = TeleportLoadState::new(Vec::new(), Some("fetch failed".to_owned()));
-        assert!(state.is_error());
 
-        let rows = vec![row("a", "first", "5m ago"), row("b", "second", "2h ago")];
-        assert_eq!(
-            state.apply_load_result(rows.clone(), None),
-            LoadApply::RowsReplaced
-        );
-        assert!(!state.is_error());
-        assert_eq!(state.error(), None);
-        assert_eq!(state.rows(), rows.as_slice());
-        // the error screen's affordances are gone with the error.
-        assert_eq!(state.retry_hint("Esc"), None);
-        assert!(state.error_view("Esc").is_empty());
-        assert_eq!(state.key_action(true, 'r'), LoadAction::None);
-    }
 
-    #[test]
-    fn repeated_failure_replaces_the_message_and_keeps_the_rows() {
-        let rows = vec![row("a", "first", "5m ago")];
-        let mut state = TeleportLoadState::new(rows.clone(), None);
 
-        // First failure: network guidance, and the rows survive because
-        // legacy's `catch` arm never calls `setSessions` (`:72-79`).
-        assert_eq!(
-            state.apply_load_result(Vec::new(), Some("fetch failed".to_owned())),
-            LoadApply::Failed
-        );
-        assert_eq!(state.error(), Some("fetch failed"));
-        assert_eq!(state.rows(), rows.as_slice());
-        assert_eq!(
-            state.error_view("Esc"),
-            vec![
-                "Error loading Claude Code sessions",
-                "Check your internet connection",
-                "Press Ctrl+R to retry \u{b7} Press Esc to cancel",
-            ]
-        );
 
-        // Second failure replaces the message: the guidance swaps to the auth
-        // class, the rows still survive and the retry key still answers.
-        assert_eq!(
-            state.apply_load_result(Vec::new(), Some("token expired".to_owned())),
-            LoadApply::Failed
-        );
-        assert_eq!(state.error(), Some("token expired"));
-        assert_eq!(state.rows(), rows.as_slice());
-        let view = state.error_view("Esc");
-        assert_eq!(view[1], "Teleport requires a Claude account");
-        assert!(view.iter().all(|line| !line.contains("internet")));
-        assert_eq!(state.key_action(true, 'r'), LoadAction::RetryRequested);
 
-        // And a retry that finally succeeds clears the message.
-        assert_eq!(
-            state.apply_load_result(Vec::new(), None),
-            LoadApply::RowsReplaced
-        );
-        assert!(!state.is_error());
-        assert!(state.rows().is_empty());
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -2266,1796 +2266,1796 @@ impl<H: CcrHttp + Send, C: CcrClock + Send> CcrClientTrait for CcrClient<H, C> {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use base64::Engine as _;
-    use std::cell::{Cell, RefCell};
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener, TcpStream};
-    use std::rc::Rc;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
-    const SESSION_URL: &str = "https://ccr.example/v1/code/sessions/sess-1";
-
-    // -- Fixtures ----------------------------------------------------------
-
-    #[derive(Clone)]
-    struct TestClock {
-        now: Rc<Cell<i64>>,
-        sleeps: Rc<RefCell<Vec<u64>>>,
-        randoms: Rc<RefCell<VecDeque<f64>>>,
-    }
-
-    impl TestClock {
-        fn new() -> Self {
-            Self::at(1_000_000)
-        }
-
-        fn at(millis: i64) -> Self {
-            Self {
-                now: Rc::new(Cell::new(millis)),
-                sleeps: Rc::new(RefCell::new(Vec::new())),
-                randoms: Rc::new(RefCell::new(VecDeque::new())),
-            }
-        }
-
-        fn advance(&self, millis: i64) {
-            self.now.set(self.now.get() + millis);
-        }
-
-        fn push_random(&self, value: f64) {
-            self.randoms.borrow_mut().push_back(value);
-        }
-
-        fn sleeps(&self) -> Vec<u64> {
-            self.sleeps.borrow().clone()
-        }
-    }
-
-    impl CcrClock for TestClock {
-        fn now_ms(&self) -> i64 {
-            self.now.get()
-        }
-        fn random_f64(&self) -> f64 {
-            self.randoms.borrow_mut().pop_front().unwrap_or(0.5)
-        }
-        fn sleep_ms(&self, ms: u64) {
-            self.sleeps.borrow_mut().push(ms);
-        }
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct RecordedRequest {
-        method: HttpMethod,
-        url: String,
-        headers: Vec<(String, String)>,
-        body: Option<String>,
-        timeout_ms: u64,
-    }
-
-    impl RecordedRequest {
-        fn header(&self, name: &str) -> Option<&str> {
-            self.headers
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.as_str())
-        }
-
-        fn body_value(&self) -> Value {
-            serde_json::from_str(self.body.as_deref().unwrap_or("null")).unwrap()
-        }
-    }
-
-    #[derive(Clone)]
-    struct RecordingHttp {
-        requests: Rc<RefCell<Vec<RecordedRequest>>>,
-        responses: Rc<RefCell<VecDeque<Result<HttpResponse, HttpTransportError>>>>,
-        default_response: HttpResponse,
-    }
-
-    impl RecordingHttp {
-        fn new() -> Self {
-            Self {
-                requests: Rc::new(RefCell::new(Vec::new())),
-                responses: Rc::new(RefCell::new(VecDeque::new())),
-                default_response: response(200, "{}"),
-            }
-        }
-
-        fn push(&self, result: Result<HttpResponse, HttpTransportError>) {
-            self.responses.borrow_mut().push_back(result);
-        }
-
-        fn push_ok(&self, status: u16, body: &str) {
-            self.push(Ok(response(status, body)));
-        }
-
-        fn push_json(&self, status: u16, body: Value) {
-            self.push_ok(status, &body.to_string());
-        }
-
-        fn push_err(&self, code: Option<&str>, message: &str) {
-            self.push(Err(HttpTransportError::new(
-                code.map(str::to_string),
-                message,
-            )));
-        }
-
-        fn requests(&self) -> Vec<RecordedRequest> {
-            self.requests.borrow().clone()
-        }
-
-        fn request(&self, index: usize) -> RecordedRequest {
-            self.requests.borrow()[index].clone()
-        }
-
-        fn len(&self) -> usize {
-            self.requests.borrow().len()
-        }
-    }
-
-    impl CcrHttp for RecordingHttp {
-        fn execute(&mut self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
-            self.requests.borrow_mut().push(RecordedRequest {
-                method: request.method,
-                url: request.url,
-                headers: request.headers,
-                body: request.body,
-                timeout_ms: request.timeout_ms,
-            });
-            self.responses
-                .borrow_mut()
-                .pop_front()
-                .unwrap_or_else(|| Ok(self.default_response.clone()))
-        }
-    }
-
-    fn response(status: u16, body: &str) -> HttpResponse {
-        HttpResponse {
-            status,
-            headers: Vec::new(),
-            body: body.to_string(),
-        }
-    }
-
-    fn response_with_header(status: u16, body: &str, name: &str, value: &str) -> HttpResponse {
-        HttpResponse {
-            status,
-            headers: vec![(name.to_string(), value.to_string())],
-            body: body.to_string(),
-        }
-    }
-
-    fn auth_env() -> StaticEnvironment {
-        let mut env = StaticEnvironment::bearer("test-token");
-        env.worker_epoch = Some("7".to_string());
-        env
-    }
-
-    fn client_with(
-        http: RecordingHttp,
-        env: StaticEnvironment,
-        clock: TestClock,
-        options: CcrClientOptions,
-    ) -> CcrClient<RecordingHttp, TestClock> {
-        CcrClient::new(http, clock, Box::new(env), SESSION_URL, options).unwrap()
-    }
-
-    fn client() -> (
-        CcrClient<RecordingHttp, TestClock>,
-        RecordingHttp,
-        TestClock,
-    ) {
-        let http = RecordingHttp::new();
-        let clock = TestClock::new();
-        let client = client_with(
-            http.clone(),
-            auth_env(),
-            clock.clone(),
-            CcrClientOptions::default(),
-        );
-        (client, http, clock)
-    }
-
-    fn jwt(exp: i64) -> String {
-        let payload = json!({ "exp": exp }).to_string();
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.as_bytes());
-        format!("sk-ant-si-header.{encoded}.signature")
-    }
-
-    fn init_ok(client: &mut CcrClient<RecordingHttp, TestClock>, http: &RecordingHttp, epoch: i64) {
-        http.push_ok(200, "{}"); // GET /worker
-        http.push_ok(200, "{}"); // PUT /worker
-        client.initialize_with_epoch(Some(epoch)).unwrap();
-    }
-
-    // -- Construction and init --------------------------------------------
-
-    #[test]
-    fn init_error_reasons_render_legacy_messages() {
-        assert_eq!(
-            CcrInitError::new(CcrInitFailReason::NoAuthHeaders).to_string(),
-            "CCRClient init failed: no_auth_headers"
-        );
-        assert_eq!(
-            CcrInitError::new(CcrInitFailReason::MissingEpoch).to_string(),
-            "CCRClient init failed: missing_epoch"
-        );
-        assert_eq!(
-            CcrInitError::new(CcrInitFailReason::WorkerRegisterFailed).to_string(),
-            "CCRClient init failed: worker_register_failed"
-        );
-        assert_eq!(CcrInitFailReason::NoAuthHeaders.as_str(), "no_auth_headers");
-    }
-
-    #[test]
-    fn new_rejects_non_http_url() {
-        let error = CcrClient::new(
-            RecordingHttp::new(),
-            TestClock::new(),
-            Box::new(auth_env()),
-            "ftp://ccr.example/sessions/x",
-            CcrClientOptions::default(),
-        )
-        .err()
-        .expect("ftp URL must be rejected");
-        assert_eq!(
-            error.to_string(),
-            "CCRClient: Expected http(s) URL, got ftp:"
-        );
-    }
-
-    #[test]
-    fn new_rejects_invalid_url() {
-        let error = CcrClient::new(
-            RecordingHttp::new(),
-            TestClock::new(),
-            Box::new(auth_env()),
-            "not a url",
-            CcrClientOptions::default(),
-        )
-        .err()
-        .expect("invalid URL must be rejected");
-        assert_eq!(error.to_string(), "Invalid URL: not a url");
-    }
-
-    #[test]
-    fn new_derives_session_id_and_trims_trailing_slash() {
-        let (client, _http, _clock) = client();
-        assert_eq!(client.session_id(), "sess-1");
-        assert_eq!(
-            client.session_base_url(),
-            "https://ccr.example/v1/code/sessions/sess-1"
-        );
-
-        let http = RecordingHttp::new();
-        let redirected = CcrClient::new(
-            http,
-            TestClock::new(),
-            Box::new(auth_env()),
-            "http://127.0.0.1:8443/v1/code/sessions/abc/",
-            CcrClientOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(redirected.session_id(), "abc");
-        assert_eq!(
-            redirected.session_base_url(),
-            "http://127.0.0.1:8443/v1/code/sessions/abc"
-        );
-    }
-
-    #[test]
-    fn init_fails_without_auth_headers() {
-        let http = RecordingHttp::new();
-        let mut client = client_with(
-            http.clone(),
-            StaticEnvironment::default(),
-            TestClock::new(),
-            CcrClientOptions::default(),
-        );
-        let error = client.initialize_with_epoch(Some(7)).unwrap_err();
-        assert_eq!(error.reason, CcrInitFailReason::NoAuthHeaders);
-        assert_eq!(http.len(), 0);
-        assert!(client.fatal_events().is_empty());
-    }
-
-    #[test]
-    fn init_fails_without_epoch() {
-        let http = RecordingHttp::new();
-        let mut client = client_with(
-            http.clone(),
-            StaticEnvironment::bearer("test-token"),
-            TestClock::new(),
-            CcrClientOptions::default(),
-        );
-        let error = client.initialize().unwrap_err();
-        assert_eq!(error.reason, CcrInitFailReason::MissingEpoch);
-        assert_eq!(http.len(), 0);
-    }
-
-    #[test]
-    fn init_parses_epoch_prefix_from_env() {
-        let http = RecordingHttp::new();
-        let mut env = StaticEnvironment::bearer("test-token");
-        env.worker_epoch = Some("42abc".to_string());
-        let mut client = client_with(
-            http.clone(),
-            env,
-            TestClock::new(),
-            CcrClientOptions::default(),
-        );
-        http.push_ok(200, "{}");
-        http.push_ok(200, "{}");
-        client.initialize().unwrap();
-        assert_eq!(client.worker_epoch(), 42);
-        assert_eq!(http.request(1).body_value()["worker_epoch"], json!(42));
-    }
-
-    #[test]
-    fn init_rejects_non_numeric_env_epoch() {
-        let http = RecordingHttp::new();
-        let mut env = StaticEnvironment::bearer("test-token");
-        env.worker_epoch = Some("abc".to_string());
-        let mut client = client_with(
-            http.clone(),
-            env,
-            TestClock::new(),
-            CcrClientOptions::default(),
-        );
-        let error = client.initialize().unwrap_err();
-        assert_eq!(error.reason, CcrInitFailReason::MissingEpoch);
-    }
-
-    #[test]
-    fn init_success_registers_idle_and_payload_bytes() {
-        let (mut client, http, clock) = client();
-        let restored = client.initialize_with_epoch(Some(7)).unwrap();
-        assert!(restored.is_none());
-
-        let requests = http.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, HttpMethod::Get);
-        assert_eq!(requests[0].url, format!("{SESSION_URL}/worker"));
-        assert_eq!(requests[1].method, HttpMethod::Put);
-        assert_eq!(requests[1].url, format!("{SESSION_URL}/worker"));
-        assert_eq!(
-            requests[1].body.as_deref(),
-            Some(
-                "{\"worker_status\":\"idle\",\"worker_epoch\":7,\"external_metadata\":{\"pending_action\":null,\"task_summary\":null}}"
-            )
-        );
-        assert_eq!(
-            requests[1].header("Authorization"),
-            Some("Bearer test-token")
-        );
-        assert_eq!(requests[1].header("Content-Type"), Some("application/json"));
-        assert_eq!(requests[1].header("anthropic-version"), Some("2023-06-01"));
-        assert_eq!(
-            requests[1].header("User-Agent"),
-            Some(format!("claude-code/{}", env!("CARGO_PKG_VERSION")).as_str())
-        );
-        assert_eq!(requests[1].timeout_ms, DEFAULT_REQUEST_TIMEOUT_MS);
-
-        assert_eq!(client.current_state(), Some(SessionState::Idle));
-        assert!(client.session_activity_registered());
-        assert_eq!(client.heartbeat_due_ms(), Some(clock.now_ms() + 20_000));
-        assert!(
-            client
-                .debug_log()
-                .iter()
-                .any(|entry| entry.message == "CCRClient: initialized, epoch=7")
-        );
-
-        let events: Vec<&str> = client
-            .diagnostics()
-            .iter()
-            .map(|diagnostic| diagnostic.event)
-            .collect();
-        assert_eq!(
-            events,
-            vec![
-                "cli_worker_lifecycle_initialized",
-                "cli_worker_state_restored"
-            ]
-        );
-        assert_eq!(client.diagnostics()[0].fields["epoch"], json!(7));
-        assert_eq!(client.diagnostics()[0].fields["duration_ms"], json!(0));
-        assert_eq!(client.diagnostics()[1].fields["had_state"], json!(false));
-    }
-
-    #[test]
-    fn init_restores_external_metadata() {
-        let (mut client, http, _clock) = client();
-        http.push_json(
-            200,
-            json!({ "worker": { "external_metadata": { "last_turn": 3 } } }),
-        );
-        http.push_ok(200, "{}");
-        let restored = client.initialize_with_epoch(Some(7)).unwrap();
-        assert_eq!(restored, Some(json!({ "last_turn": 3 })));
-        assert_eq!(client.diagnostics()[1].fields["had_state"], json!(true));
-    }
-
-    #[test]
-    fn get_worker_state_without_headers_skips_request() {
-        let http = RecordingHttp::new();
-        let mut client = client_with(
-            http.clone(),
-            StaticEnvironment::default(),
-            TestClock::new(),
-            CcrClientOptions::default(),
-        );
-        assert_eq!(client.get_worker_state(), (None, 0));
-        assert_eq!(http.len(), 0);
-    }
-
-    #[test]
-    fn init_put_failure_returns_worker_register_failed_and_no_heartbeat() {
-        let (mut client, http, _clock) = client();
-        http.push_ok(200, "{}");
-        http.push_ok(500, "{}");
-        let error = client.initialize_with_epoch(Some(7)).unwrap_err();
-        assert_eq!(error.reason, CcrInitFailReason::WorkerRegisterFailed);
-        assert_eq!(client.heartbeat_due_ms(), None);
-        assert_eq!(client.current_state(), None);
-        assert!(
-            !client
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.event == "cli_worker_lifecycle_initialized")
-        );
-    }
-
-    #[test]
-    fn init_409_marks_closed_and_reports_register_failed() {
-        let (mut client, http, _clock) = client();
-        http.push_ok(200, "{}");
-        http.push_ok(409, "{}");
-        let error = client.initialize_with_epoch(Some(7)).unwrap_err();
-        assert_eq!(error.reason, CcrInitFailReason::WorkerRegisterFailed);
-        assert_eq!(client.fatal_events(), &[CcrFatalKind::EpochMismatch]);
-        assert!(client.is_closed());
-        assert_eq!(client.heartbeat_due_ms(), None);
-    }
-
-    // -- request classification -------------------------------------------
-
-    #[test]
-    fn request_2xx_resets_consecutive_auth_failures() {
-        let (mut client, http, _clock) = client();
-        client.consecutive_auth_failures = 5;
-        http.push_ok(200, "{}");
-        client.send_heartbeat();
-        assert_eq!(client.consecutive_auth_failures, 0);
-    }
-
-    #[test]
-    fn auth_401_expired_token_records_fatal() {
-        let http = RecordingHttp::new();
-        let mut env = StaticEnvironment::bearer(&jwt(500));
-        env.worker_epoch = Some("7".to_string());
-        let mut client = client_with(
-            http.clone(),
-            env,
-            TestClock::new(),
-            CcrClientOptions::default(),
-        );
-        http.push_ok(401, "{}");
-        client.send_heartbeat();
-
-        assert_eq!(client.fatal_events(), &[CcrFatalKind::TokenExpired]);
-        assert!(client.is_closed());
-        assert_eq!(client.consecutive_auth_failures, 0);
-        assert!(
-            client
-                .diagnostics()
-                .iter()
-                .any(
-                    |diagnostic| diagnostic.event == "cli_worker_token_expired_no_refresh"
-                        && diagnostic.level == "error"
-                )
-        );
-        assert!(client.debug_log().iter().any(|entry| entry.message
-            == "CCRClient: session_token expired (exp=1970-01-01T00:08:20.000Z) — no refresh was delivered, exiting"));
-    }
-
-    #[test]
-    fn auth_401_valid_token_increments_and_ten_exhausts() {
-        let http = RecordingHttp::new();
-        let mut env = StaticEnvironment::bearer(&jwt(9_999_999_999));
-        env.worker_epoch = Some("7".to_string());
-        let mut client = client_with(
-            http.clone(),
-            env,
-            TestClock::new(),
-            CcrClientOptions::default(),
-        );
-        for _ in 0..10 {
-            http.push_ok(401, "{}");
-        }
-        for attempt in 1..=9 {
-            client.send_heartbeat();
-            assert_eq!(client.consecutive_auth_failures, attempt);
-            assert!(client.fatal_events().is_empty());
-        }
-        client.send_heartbeat();
-        assert_eq!(client.consecutive_auth_failures, 10);
-        assert_eq!(
-            client.fatal_events(),
-            &[CcrFatalKind::AuthFailuresExhausted]
-        );
-        assert!(client.is_closed());
-        assert!(
-            client
-                .diagnostics()
-                .iter()
-                .any(
-                    |diagnostic| diagnostic.event == "cli_worker_auth_failures_exhausted"
-                        && diagnostic.level == "error"
-                )
-        );
-        assert!(client.debug_log().iter().any(|entry| entry.message
-            == "CCRClient: 10 consecutive auth failures with a valid-looking token — server-side auth unrecoverable, exiting"));
-    }
-
-    #[test]
-    fn auth_403_counts_like_401() {
-        let http = RecordingHttp::new();
-        let mut env = StaticEnvironment::bearer(&jwt(9_999_999_999));
-        env.worker_epoch = Some("7".to_string());
-        let mut client = client_with(
-            http.clone(),
-            env,
-            TestClock::new(),
-            CcrClientOptions::default(),
-        );
-        http.push_ok(403, "{}");
-        client.send_heartbeat();
-        assert_eq!(client.consecutive_auth_failures, 1);
-        assert!(client.fatal_events().is_empty());
-        assert!(
-            client
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.event == "cli_worker_request_failed"
-                    && diagnostic.fields["status"] == json!(403))
-        );
-    }
-
-    #[test]
-    fn request_429_on_worker_state_uses_plain_backoff() {
-        // `WorkerStateUploader`'s send closure only reports success/failure
-        // (`ccrClient.ts:347-353`), so the 429 hint is dropped there - unlike
-        // the event uploaders, whose `RetryableError` carries it.
-        let (mut client, http, clock) = client();
-        client.worker_epoch = 7;
-        http.push(Ok(response_with_header(429, "{}", "retry-after", "2")));
-        client.report_state(SessionState::Running, None);
-        client.pump();
-        assert_eq!(clock.sleeps(), vec![750]);
-        assert!(client.worker_state_pending());
-        assert!(
-            client
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.event == "cli_worker_request_failed"
-                    && diagnostic.fields["status"] == json!(429))
-        );
-    }
-
-    #[test]
-    fn request_429_on_client_events_honors_retry_hint() {
-        let (mut client, http, clock) = client();
-        client.worker_epoch = 7;
-        http.push(Ok(response_with_header(429, "{}", "retry-after", "2")));
-        client
-            .write_event(&json!({ "type": "system", "uuid": "u1" }))
-            .unwrap();
-        client.pump();
-        assert_eq!(clock.sleeps(), vec![2_250]);
-        assert_eq!(client.client_events_pending(), 1);
-    }
-
-    #[test]
-    fn request_429_without_hint_uses_exponential_backoff() {
-        let (mut client, http, clock) = client();
-        http.push_ok(429, "{}");
-        client.report_state(SessionState::Running, None);
-        client.pump();
-        assert_eq!(clock.sleeps(), vec![750]);
-    }
-
-    /// A `Retry-After` large enough to overflow the old `seconds as u64 * 1000`
-    /// must be clamped by `retry_delay`, not panicked on (debug) or wrapped into
-    /// a tiny delay (release), which would turn the damping header into a
-    /// retry storm.
-    #[test]
-    fn request_429_with_overflowing_retry_hint_is_clamped() {
-        let (mut client, http, clock) = client();
-        client.worker_epoch = 7;
-        http.push(Ok(response_with_header(
-            429,
-            "{}",
-            "retry-after",
-            "9223372036854775807",
-        )));
-        client
-            .write_event(&json!({ "type": "system", "uuid": "u1" }))
-            .unwrap();
-        client.pump();
-        // Clamped to `UPLOADER_MAX_DELAY_MS` (30 s) plus the test clock's 0.5
-        // of the 0.5 s jitter bound, never an immediate retry.
-        assert_eq!(clock.sleeps(), vec![30_250]);
-        assert_eq!(client.client_events_pending(), 1);
-    }
-
-    #[test]
-    fn request_500_fails_without_retry_hint() {
-        let (mut client, http, clock) = client();
-        http.push_ok(500, "{}");
-        client.report_state(SessionState::Running, None);
-        client.pump();
-        assert_eq!(clock.sleeps(), vec![750]);
-        assert!(client.worker_state_pending());
-    }
-
-    #[test]
-    fn transport_error_records_errno_code() {
-        let (mut client, http, _clock) = client();
-        http.push_err(Some("ECONNREFUSED"), "connection refused");
-        client.report_state(SessionState::Running, None);
-        client.pump();
-        let diagnostic = client
-            .diagnostics()
-            .iter()
-            .find(|diagnostic| diagnostic.event == "cli_worker_request_error")
-            .expect("request error diagnostic");
-        assert_eq!(diagnostic.level, "warn");
-        assert_eq!(diagnostic.fields["error_code"], json!("ECONNREFUSED"));
-        assert!(
-            client
-                .debug_log()
-                .iter()
-                .any(|entry| entry.message == "CCRClient: PUT worker failed: connection refused")
-        );
-    }
-
-    #[test]
-    fn epoch_mismatch_from_heartbeat_is_fatal() {
-        let (mut client, http, _clock) = client();
-        http.push_ok(409, "{}");
-        client.send_heartbeat();
-        assert_eq!(client.fatal_events(), &[CcrFatalKind::EpochMismatch]);
-        assert!(client.is_closed());
-        assert!(
-            client
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.event == "cli_worker_epoch_mismatch"
-                    && diagnostic.level == "error")
-        );
-        assert!(
-            client
-                .debug_log()
-                .iter()
-                .any(|entry| entry.message == "CCRClient: Epoch mismatch (409), shutting down")
-        );
-    }
-
-    // -- State and delivery reporting -------------------------------------
-
-    #[test]
-    fn report_state_payload_bytes() {
-        let (mut client, http, _clock) = client();
-        client.worker_epoch = 7;
-        client.report_state(SessionState::Running, None);
-        assert!(client.worker_state_pending());
-        assert_eq!(client.current_state(), Some(SessionState::Running));
-        client.pump();
-        assert_eq!(
-            http.request(0).body.as_deref(),
-            Some(
-                "{\"worker_status\":\"running\",\"requires_action_details\":null,\"worker_epoch\":7}"
-            )
-        );
-        assert_eq!(http.request(0).method, HttpMethod::Put);
-    }
-
-    #[test]
-    fn report_state_includes_requires_action_details() {
-        let (mut client, http, _clock) = client();
-        client.worker_epoch = 7;
-        let details = RequiresActionDetails {
-            tool_name: "Bash".to_string(),
-            action_description: "Run ls".to_string(),
-            tool_use_id: "tool-1".to_string(),
-            request_id: "req-1".to_string(),
-            input: json!({ "command": "ls" }),
-        };
-        client.report_state(SessionState::RequiresAction, Some(&details));
-        client.pump();
-        assert_eq!(
-            http.request(0).body_value()["requires_action_details"],
-            json!({
-                "tool_name": "Bash",
-                "action_description": "Run ls",
-                "request_id": "req-1",
-            })
-        );
-        assert_eq!(
-            http.request(0).body_value()["worker_status"],
-            json!("requires_action")
-        );
-    }
-
-    #[test]
-    fn report_state_same_state_is_a_noop_unless_details_arrive() {
-        let (mut client, _http, _clock) = client();
-        client.current_state = Some(SessionState::Running);
-        client.report_state(SessionState::Running, None);
-        assert!(!client.worker_state_pending());
-
-        let details = RequiresActionDetails {
-            tool_name: "Bash".to_string(),
-            action_description: "Run ls".to_string(),
-            tool_use_id: "tool-1".to_string(),
-            request_id: "req-1".to_string(),
-            input: json!({}),
-        };
-        client.report_state(SessionState::Running, Some(&details));
-        assert!(client.worker_state_pending());
-    }
-
-    #[test]
-    fn report_metadata_coalesces_into_one_slot() {
-        let (mut client, http, _clock) = client();
-        client.report_metadata(&json!({ "a": 1 }));
-        client.report_metadata(&json!({ "b": 2 }));
-        client.pump();
-        assert_eq!(http.len(), 1);
-        assert_eq!(
-            http.request(0).body_value()["external_metadata"],
-            json!({ "a": 1, "b": 2 })
-        );
-        assert!(!client.worker_state_pending());
-    }
-
-    #[test]
-    fn worker_state_coalesce_merges_metadata_one_level() {
-        let (mut client, http, _clock) = client();
-        client.report_metadata(&json!({ "a": 1, "b": 2 }));
-        client.report_metadata(&json!({ "b": 3, "c": null }));
-        client.pump();
-        assert_eq!(
-            http.request(0).body_value()["external_metadata"],
-            json!({ "a": 1, "b": 3, "c": null })
-        );
-    }
-
-    #[test]
-    fn delivery_batch_payload() {
-        let (mut client, http, _clock) = client();
-        client.worker_epoch = 7;
-        client.report_delivery("evt-1", DeliveryStatus::Received);
-        client.report_delivery("evt-2", DeliveryStatus::Processed);
-        client.pump();
-        let request = http.request(0);
-        assert_eq!(request.method, HttpMethod::Post);
-        assert_eq!(request.url, format!("{SESSION_URL}/worker/events/delivery"));
-        assert_eq!(
-            request.body_value()["updates"],
-            json!([
-                { "event_id": "evt-1", "status": "received" },
-                { "event_id": "evt-2", "status": "processed" },
-            ])
-        );
-        assert_eq!(request.body_value()["worker_epoch"], json!(7));
-    }
-
-    #[test]
-    fn stream_client_event_acks_received() {
-        let (mut client, http, _clock) = client();
-        client.on_stream_client_event(&StreamClientEvent {
-            event_id: "evt-9".to_string(),
-            ..StreamClientEvent::default()
-        });
-        client.pump();
-        assert_eq!(
-            http.request(0).body_value()["updates"],
-            json!([{ "event_id": "evt-9", "status": "received" }])
-        );
-    }
-
-    // -- Client events -----------------------------------------------------
-
-    #[test]
-    fn write_event_injects_uuid() {
-        let (mut client, http, _clock) = client();
-        client
-            .write_event(&json!({ "type": "assistant", "session_id": "s" }))
-            .unwrap();
-        assert_eq!(client.client_events_pending(), 1);
-        client.pump();
-        let event = &http.request(0).body_value()["events"][0];
-        assert_eq!(event["payload"]["type"], json!("assistant"));
-        let uuid = event["payload"]["uuid"].as_str().expect("uuid string");
-        assert_eq!(uuid.len(), 36);
-        assert!(event.get("ephemeral").is_none());
-    }
-
-    #[test]
-    fn write_event_keeps_string_uuid() {
-        let (mut client, http, _clock) = client();
-        client
-            .write_event(&json!({ "type": "system", "uuid": "fixed-uuid" }))
-            .unwrap();
-        client.pump();
-        assert_eq!(
-            http.request(0).body_value()["events"][0]["payload"]["uuid"],
-            json!("fixed-uuid")
-        );
-    }
-
-    #[test]
-    fn write_event_uuid_source_error_propagates() {
-        let http = RecordingHttp::new();
-        let mut options = CcrClientOptions::default();
-        options.id_source = Some(Box::new(|| Err("boom".to_string())));
-        let mut client = client_with(http, auth_env(), TestClock::new(), options);
-        let error = client
-            .write_event(&json!({ "type": "system" }))
-            .unwrap_err();
-        assert_eq!(error.message, "boom");
-        assert_eq!(client.client_events_pending(), 0);
-    }
-
-    #[test]
-    fn stream_event_buffers_until_flush_interval() {
-        let (mut client, _http, clock) = client();
-        let now = clock.now_ms();
-        client
-            .write_event(&json!({
-                "type": "stream_event",
-                "uuid": "u1",
-                "session_id": "s",
-                "parent_tool_use_id": null,
-                "event": { "type": "message_start", "message": { "id": "m1" } },
-            }))
-            .unwrap();
-        assert_eq!(client.client_events_pending(), 0);
-        assert_eq!(client.stream_event_due_ms(), Some(now + 100));
-        client.run_due_timers(now + 99);
-        assert_eq!(client.client_events_pending(), 0);
-        clock.advance(100);
-        client.run_due_timers(clock.now_ms());
-        assert_eq!(client.client_events_pending(), 1);
-        assert_eq!(client.stream_event_due_ms(), None);
-    }
-
-    #[test]
-    fn stream_events_coalesce_text_deltas_into_full_so_far() {
-        let (mut client, http, _clock) = client();
-        let start = json!({
-            "type": "stream_event",
-            "uuid": "u1",
-            "session_id": "s",
-            "parent_tool_use_id": null,
-            "event": { "type": "message_start", "message": { "id": "m1" } },
-        });
-        let delta_one = json!({
-            "type": "stream_event",
-            "uuid": "u2",
-            "session_id": "s",
-            "parent_tool_use_id": null,
-            "event": {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": { "type": "text_delta", "text": "Hel" },
-            },
-        });
-        let delta_two = json!({
-            "type": "stream_event",
-            "uuid": "u3",
-            "session_id": "s",
-            "parent_tool_use_id": null,
-            "event": {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": { "type": "text_delta", "text": "lo" },
-            },
-        });
-        client.write_event(&start).unwrap();
-        client.write_event(&delta_one).unwrap();
-        client.write_event(&delta_two).unwrap();
-        client.flush_stream_event_buffer();
-        assert_eq!(client.client_events_pending(), 2);
-        client.pump();
-        let events = &http.request(0).body_value()["events"];
-        assert_eq!(events[0]["ephemeral"], json!(true));
-        assert_eq!(events[1]["ephemeral"], json!(true));
-        assert_eq!(events[1]["payload"]["uuid"], json!("u2"));
-        assert_eq!(
-            events[1]["payload"]["event"]["delta"]["text"],
-            json!("Hello")
-        );
-    }
-
-    #[test]
-    fn stream_delta_without_message_start_passes_through() {
-        let (mut client, http, _clock) = client();
-        let delta = json!({
-            "type": "stream_event",
-            "uuid": "u9",
-            "session_id": "s",
-            "parent_tool_use_id": null,
-            "event": {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": { "type": "text_delta", "text": "raw" },
-            },
-        });
-        client.write_event(&delta).unwrap();
-        client.flush_stream_event_buffer();
-        client.pump();
-        assert_eq!(http.request(0).body_value()["events"][0]["payload"], delta);
-    }
-
-    #[test]
-    fn non_stream_event_flushes_buffer_first() {
-        let (mut client, http, _clock) = client();
-        client
-            .write_event(&json!({
-                "type": "stream_event",
-                "uuid": "u1",
-                "session_id": "s",
-                "parent_tool_use_id": null,
-                "event": { "type": "message_start", "message": { "id": "m1" } },
-            }))
-            .unwrap();
-        client
-            .write_event(&json!({
-                "type": "stream_event",
-                "uuid": "u2",
-                "session_id": "s",
-                "parent_tool_use_id": null,
-                "event": {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": { "type": "text_delta", "text": "Hi" },
-                },
-            }))
-            .unwrap();
-        client
-            .write_event(&json!({
-                "type": "assistant",
-                "uuid": "a1",
-                "message": { "id": "m1" },
-            }))
-            .unwrap();
-        assert_eq!(client.client_events_pending(), 3);
-        client.pump();
-        let events = &http.request(0).body_value()["events"];
-        assert_eq!(
-            events[0]["payload"]["event"]["type"],
-            json!("message_start")
-        );
-        assert_eq!(events[1]["payload"]["event"]["delta"]["text"], json!("Hi"));
-        assert_eq!(events[2]["payload"]["type"], json!("assistant"));
-        assert!(events[2].get("ephemeral").is_none());
-    }
-
-    #[test]
-    fn assistant_message_clears_the_accumulator() {
-        let (mut client, http, _clock) = client();
-        client
-            .write_event(&json!({
-                "type": "stream_event",
-                "uuid": "u1",
-                "session_id": "s",
-                "parent_tool_use_id": null,
-                "event": { "type": "message_start", "message": { "id": "m1" } },
-            }))
-            .unwrap();
-        client
-            .write_event(&json!({
-                "type": "stream_event",
-                "uuid": "u2",
-                "session_id": "s",
-                "parent_tool_use_id": null,
-                "event": {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": { "type": "text_delta", "text": "A" },
-                },
-            }))
-            .unwrap();
-        client
-            .write_event(&json!({
-                "type": "assistant",
-                "uuid": "a1",
-                "message": { "id": "m1" },
-            }))
-            .unwrap();
-        // No message_start for this one: the scope was cleared, so it must
-        // pass through raw rather than accumulate.
-        client
-            .write_event(&json!({
-                "type": "stream_event",
-                "uuid": "u3",
-                "session_id": "s",
-                "parent_tool_use_id": null,
-                "event": {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": { "type": "text_delta", "text": "B" },
-                },
-            }))
-            .unwrap();
-        client.flush_stream_event_buffer();
-        client.pump();
-        let events = &http.request(0).body_value()["events"];
-        assert_eq!(
-            events[0]["payload"]["event"]["type"],
-            json!("message_start")
-        );
-        assert_eq!(events[1]["payload"]["event"]["delta"]["text"], json!("A"));
-        assert_eq!(events[2]["payload"]["type"], json!("assistant"));
-        assert_eq!(events[3]["payload"]["event"]["delta"]["text"], json!("B"));
-    }
-
-    #[test]
-    fn accumulate_non_text_delta_passes_through() {
-        let mut state = create_stream_accumulator();
-        let delta = json!({
-            "type": "stream_event",
-            "uuid": "u1",
-            "session_id": "s",
-            "parent_tool_use_id": null,
-            "event": {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": { "type": "input_json_delta", "partial_json": "{" },
-            },
-        });
-        let out = accumulate_stream_events(&[delta.clone()], &mut state);
-        assert_eq!(out, vec![delta]);
-    }
-
-    #[test]
-    fn accumulate_passes_through_out_of_range_block_indices_without_allocating() {
-        let start = json!({
-            "type": "stream_event",
-            "uuid": "u0",
-            "session_id": "s",
-            "parent_tool_use_id": null,
-            "event": { "type": "message_start", "message": { "id": "m1" } },
-        });
-        for index in [i64::MAX, -1] {
-            let mut state = create_stream_accumulator();
-            accumulate_stream_events(&[start.clone()], &mut state);
-            let delta = json!({
-                "type": "stream_event",
-                "uuid": "u1",
-                "session_id": "s",
-                "parent_tool_use_id": null,
-                "event": {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": { "type": "text_delta", "text": "x" },
-                },
-            });
-            // Passed through rather than used as a `Vec` length; a `resize`
-            // on `i64::MAX` would abort the process.
-            assert_eq!(
-                accumulate_stream_events(&[delta.clone()], &mut state),
-                vec![delta]
-            );
-            assert!(state.by_message["m1"].is_empty());
-        }
-    }
-
-    #[test]
-    fn scope_key_handles_null_and_missing_parent() {
-        assert_eq!(
-            scope_key(&json!({ "session_id": "s", "parent_tool_use_id": null })),
-            "s:"
-        );
-        assert_eq!(scope_key(&json!({ "session_id": "s" })), "s:");
-        assert_eq!(
-            scope_key(&json!({ "session_id": "s", "parent_tool_use_id": "p" })),
-            "s:p"
-        );
-    }
-
-    // -- Internal events ---------------------------------------------------
-
-    #[test]
-    fn write_internal_event_payload_and_flags() {
-        let (mut client, http, _clock) = client();
-        client.worker_epoch = 7;
-        client
-            .write_internal_event(
-                "transcript",
-                json!({ "type": "override", "uuid": "fixed", "x": 1 }),
-                InternalEventOptions {
-                    is_compaction: true,
-                    agent_id: Some("agent-1".to_string()),
-                },
-            )
-            .unwrap();
-        client.pump();
-        let request = http.request(0);
-        assert_eq!(request.url, format!("{SESSION_URL}/worker/internal-events"));
-        assert_eq!(
-            request.body_value()["events"][0],
-            json!({
-                "payload": { "type": "override", "uuid": "fixed", "x": 1 },
-                "is_compaction": true,
-                "agent_id": "agent-1",
-            })
-        );
-    }
-
-    #[test]
-    fn write_internal_event_omits_falsy_flags() {
-        let (mut client, http, _clock) = client();
-        client
-            .write_internal_event(
-                "transcript",
-                json!({}),
-                InternalEventOptions {
-                    is_compaction: false,
-                    agent_id: Some(String::new()),
-                },
-            )
-            .unwrap();
-        client.pump();
-        let event = &http.request(0).body_value()["events"][0];
-        assert!(event.get("is_compaction").is_none());
-        assert!(event.get("agent_id").is_none());
-        assert_eq!(event["payload"]["type"], json!("transcript"));
-        assert_eq!(event["payload"]["uuid"].as_str().unwrap().len(), 36);
-    }
-
-    #[test]
-    fn flush_internal_events_drains_the_queue() {
-        let (mut client, http, _clock) = client();
-        for index in 0..3 {
-            client
-                .write_internal_event(
-                    "transcript",
-                    json!({ "uuid": format!("u{index}") }),
-                    InternalEventOptions::default(),
-                )
-                .unwrap();
-        }
-        assert_eq!(client.internal_events_pending(), 3);
-        client.flush_internal_events().unwrap();
-        assert_eq!(client.internal_events_pending(), 0);
-        assert_eq!(http.len(), 1);
-        assert_eq!(
-            http.request(0).body_value()["events"]
-                .as_array()
-                .unwrap()
-                .len(),
-            3
-        );
-    }
-
-    #[test]
-    fn client_event_batches_cap_at_one_hundred() {
-        let (mut client, http, _clock) = client();
-        for index in 0..101 {
-            client
-                .write_event(&json!({ "type": "system", "uuid": format!("u{index}") }))
-                .unwrap();
-        }
-        client.pump();
-        assert_eq!(
-            http.request(0).body_value()["events"]
-                .as_array()
-                .unwrap()
-                .len(),
-            100
-        );
-        assert_eq!(client.client_events_pending(), 1);
-        client.pump();
-        assert_eq!(
-            http.request(1).body_value()["events"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(client.client_events_pending(), 0);
-    }
-
-    #[test]
-    fn retry_requeues_and_backs_off_then_succeeds() {
-        let (mut client, http, clock) = client();
-        client.worker_epoch = 7;
-        client.report_state(SessionState::Running, None);
-        http.push_err(None, "network down");
-        client.pump();
-        assert!(client.worker_state_pending());
-        assert_eq!(clock.sleeps(), vec![750]);
-        assert_eq!(http.len(), 1);
-
-        http.push_ok(200, "{}");
-        client.pump();
-        assert!(!client.worker_state_pending());
-        assert_eq!(clock.sleeps(), vec![750]);
-        assert_eq!(http.len(), 2);
-    }
-
-    // -- Heartbeat / timers -------------------------------------------------
-
-    #[test]
-    fn heartbeat_cadence_and_payload() {
-        let (mut client, http, clock) = client();
-        init_ok(&mut client, &http, 7);
-        assert_eq!(client.heartbeat_due_ms(), Some(clock.now_ms() + 20_000));
-
-        clock.advance(20_000);
-        client.run_due_timers(clock.now_ms());
-        assert_eq!(http.len(), 3);
-        let heartbeat = http.request(2);
-        assert_eq!(heartbeat.method, HttpMethod::Post);
-        assert_eq!(heartbeat.url, format!("{SESSION_URL}/worker/heartbeat"));
-        assert_eq!(
-            heartbeat.body.as_deref(),
-            Some("{\"session_id\":\"sess-1\",\"worker_epoch\":7}")
-        );
-        assert_eq!(heartbeat.timeout_ms, HEARTBEAT_TIMEOUT_MS);
-        assert!(
-            client
-                .debug_log()
-                .iter()
-                .any(|entry| entry.message == "CCRClient: Heartbeat sent")
-        );
-        assert_eq!(client.heartbeat_due_ms(), Some(clock.now_ms() + 20_000));
-
-        // Not due yet: no second heartbeat.
-        client.run_due_timers(clock.now_ms());
-        assert_eq!(http.len(), 3);
-    }
-
-    #[test]
-    fn heartbeat_jitter_is_applied() {
-        let http = RecordingHttp::new();
-        let clock = TestClock::new();
-        clock.push_random(0.75);
-        let mut options = CcrClientOptions::default();
-        options.heartbeat_jitter_fraction = 0.5;
-        let mut client = client_with(http, auth_env(), clock.clone(), options);
-        client.start_heartbeat();
-        // 20s * 0.5 * (2*0.75 - 1) = +5s.
-        assert_eq!(client.heartbeat_due_ms(), Some(clock.now_ms() + 25_000));
-    }
-
-    #[test]
-    fn heartbeat_stops_after_close() {
-        let (mut client, http, clock) = client();
-        init_ok(&mut client, &http, 7);
-        client.close();
-        assert_eq!(client.heartbeat_due_ms(), None);
-        clock.advance(100_000);
-        client.run_due_timers(clock.now_ms());
-        assert_eq!(http.len(), 2);
-    }
-
-    #[test]
-    fn close_is_idempotent_and_freezes_pending_count() {
-        let (mut client, _http, _clock) = client();
-        client
-            .write_internal_event("a", json!({}), InternalEventOptions::default())
-            .unwrap();
-        client
-            .write_internal_event("b", json!({}), InternalEventOptions::default())
-            .unwrap();
-        assert_eq!(client.internal_events_pending(), 2);
-        client.close();
-        assert!(client.is_closed());
-        assert!(!client.session_activity_registered());
-        assert_eq!(client.internal_events_pending(), 2);
-        assert_eq!(client.client_events_pending(), 0);
-        assert!(!client.worker_state_pending());
-        assert_eq!(client.delivery_updates_pending(), 0);
-
-        // Enqueues after close are dropped.
-        client.report_delivery("evt", DeliveryStatus::Processed);
-        client.report_state(SessionState::Running, None);
-        assert_eq!(client.delivery_updates_pending(), 0);
-        assert!(!client.worker_state_pending());
-
-        client.close();
-        assert_eq!(client.internal_events_pending(), 2);
-    }
-
-    #[test]
-    fn session_activity_writes_keep_alive_event() {
-        let (mut client, http, _clock) = client();
-        client.on_session_activity().unwrap();
-        client.pump();
-        let event = &http.request(0).body_value()["events"][0];
-        assert_eq!(event["payload"]["type"], json!("keep_alive"));
-        assert!(event["payload"]["uuid"].is_string());
-    }
-
-    // -- Paginated reads ----------------------------------------------------
-
-    #[test]
-    fn read_internal_events_paginates_with_cursor() {
-        let (mut client, http, _clock) = client();
-        http.push_json(
-            200,
-            json!({ "data": [{ "event_id": "e1" }], "next_cursor": "c1" }),
-        );
-        http.push_json(200, json!({ "data": [{ "event_id": "e2" }] }));
-        let events = client.read_internal_events().unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["event_id"], json!("e1"));
-        assert_eq!(events[1]["event_id"], json!("e2"));
-        let requests = http.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, HttpMethod::Get);
-        assert_eq!(
-            requests[0].url,
-            format!("{SESSION_URL}/worker/internal-events")
-        );
-        assert_eq!(
-            requests[1].url,
-            format!("{SESSION_URL}/worker/internal-events?cursor=c1")
-        );
-        assert!(requests[0].header("Content-Type").is_none());
-        assert_eq!(requests[0].timeout_ms, GET_TIMEOUT_MS);
-        assert!(client.debug_log().iter().any(|entry| entry.message
-            == "CCRClient: Read 2 internal events from /worker/internal-events"));
-    }
-
-    #[test]
-    fn read_subagent_internal_events_sets_subagents_param() {
-        let (mut client, http, _clock) = client();
-        http.push_json(200, json!({ "data": [] }));
-        assert_eq!(client.read_subagent_internal_events(), Some(Vec::new()));
-        assert_eq!(
-            http.request(0).url,
-            format!("{SESSION_URL}/worker/internal-events?subagents=true")
-        );
-        assert!(client.debug_log().iter().any(|entry| entry.message
-            == "CCRClient: Read 0 internal events from /worker/internal-events (subagents)"));
-    }
-
-    #[test]
-    fn read_internal_events_without_auth_returns_none() {
-        let http = RecordingHttp::new();
-        let mut client = client_with(
-            http.clone(),
-            StaticEnvironment::default(),
-            TestClock::new(),
-            CcrClientOptions::default(),
-        );
-        assert_eq!(client.read_internal_events(), None);
-        assert_eq!(http.len(), 0);
-    }
-
-    #[test]
-    fn read_internal_events_retries_then_exhausts() {
-        let (mut client, http, clock) = client();
-        for _ in 0..10 {
-            http.push_err(None, "network down");
-        }
-        assert_eq!(client.read_internal_events(), None);
-        assert_eq!(http.len(), 10);
-        assert_eq!(
-            clock.sleeps(),
-            vec![
-                750, 1_250, 2_250, 4_250, 8_250, 16_250, 30_250, 30_250, 30_250
-            ]
-        );
-        let diagnostic = client
-            .diagnostics()
-            .iter()
-            .find(|diagnostic| diagnostic.event == "cli_worker_get_retries_exhausted")
-            .expect("retries exhausted diagnostic");
-        assert_eq!(diagnostic.level, "error");
-        assert_eq!(diagnostic.fields["context"], json!("internal_events"));
-        assert!(
-            client
-                .debug_log()
-                .iter()
-                .any(|entry| entry.message == "CCRClient: GET retries exhausted")
-        );
-    }
-
-    #[test]
-    fn pagination_rejects_a_cyclic_cursor_without_looping_forever() {
-        let (mut client, http, _clock) = client();
-        http.push_json(
-            200,
-            json!({ "data": [{ "event_id": "e1" }], "next_cursor": "loop" }),
-        );
-        http.push_json(
-            200,
-            json!({ "data": [{ "event_id": "e2" }], "next_cursor": "loop" }),
-        );
-        assert_eq!(client.read_internal_events(), None);
-        assert_eq!(http.len(), 2, "the repeated cursor must stop the loop");
-        assert!(client.debug_log().iter().any(|entry| {
-            entry.level == Some("error") && entry.message.contains("cursor repeated")
-        }));
-    }
-
-    #[test]
-    fn read_internal_events_409_is_fatal() {
-        let (mut client, http, _clock) = client();
-        http.push_ok(409, "{}");
-        assert_eq!(client.read_internal_events(), None);
-        assert_eq!(client.fatal_events(), &[CcrFatalKind::EpochMismatch]);
-        assert!(client.is_closed());
-        assert_eq!(http.len(), 1);
-    }
-
-    #[test]
-    fn flush_drains_client_events_but_not_internal_events() {
-        let (mut client, http, _clock) = client();
-        client
-            .write_internal_event("transcript", json!({}), InternalEventOptions::default())
-            .unwrap();
-        client
-            .write_event(&json!({ "type": "system", "uuid": "u1" }))
-            .unwrap();
-        let report = client.flush();
-        assert!(report.converged);
-        assert_eq!(client.client_events_pending(), 0);
-        assert_eq!(client.internal_events_pending(), 1);
-        assert_eq!(http.len(), 1);
-        client.flush_internal_events().unwrap();
-        assert_eq!(client.internal_events_pending(), 0);
-    }
-
-    #[test]
-    fn get_with_retry_accepts_non_json_2xx_body_without_retrying() {
-        let (mut client, http, clock) = client();
-        http.push_ok(200, "not json");
-        assert_eq!(client.read_internal_events(), Some(Vec::new()));
-        assert_eq!(http.len(), 1);
-        assert!(clock.sleeps().is_empty());
-    }
-
-    #[test]
-    fn system_clock_reports_wall_clock_millis() {
-        let clock = SystemClock;
-        assert!(clock.now_ms() > 1_600_000_000_000);
-        let random = clock.random_f64();
-        assert!((0.0..1.0).contains(&random));
-        clock.sleep_ms(0);
-    }
-
-    // -- Pure helpers -------------------------------------------------------
-
-    #[test]
-    fn js_parse_int_matches_javascript_parse_int() {
-        assert_eq!(js_parse_int("42abc"), Some(42));
-        assert_eq!(js_parse_int("  -17x"), Some(-17));
-        assert_eq!(js_parse_int("+5"), Some(5));
-        assert_eq!(js_parse_int("abc"), None);
-        assert_eq!(js_parse_int(""), None);
-        assert_eq!(js_parse_int("   "), None);
-    }
-
-    #[test]
-    fn retry_delay_matches_uploader_rules() {
-        assert_eq!(retry_delay(500, 30_000, 500, 1, None, 0.0), 500);
-        assert_eq!(retry_delay(500, 30_000, 500, 5, None, 0.0), 8_000);
-        assert_eq!(retry_delay(500, 30_000, 500, 20, None, 0.0), 30_000);
-        assert_eq!(retry_delay(500, 30_000, 500, 1, Some(2_000), 0.0), 2_000);
-        assert_eq!(retry_delay(500, 30_000, 500, 1, Some(100), 0.0), 500);
-        assert_eq!(retry_delay(500, 30_000, 500, 1, Some(999_999), 0.0), 30_000);
-        assert_eq!(retry_delay(500, 30_000, 500, 1, None, 0.5), 750);
-    }
-
-    #[test]
-    fn retry_delay_survives_inverted_bounds() {
-        // Both bounds are caller-supplied here; `clamp` would assert.
-        assert_eq!(retry_delay(9_000, 8_000, 0, 1, Some(8_500), 0.0), 8_000);
-        assert_eq!(retry_delay(9_000, 8_000, 0, 1, None, 0.0), 8_000);
-    }
-
-    #[test]
-    fn get_retry_delay_matches_get_with_retry() {
-        assert_eq!(get_retry_delay(1, 0.0), 500);
-        assert_eq!(get_retry_delay(3, 0.0), 2_000);
-        assert_eq!(get_retry_delay(10, 0.0), 30_000);
-        assert_eq!(get_retry_delay(1, 0.5), 750);
-    }
-
-    #[test]
-    fn coalesce_patches_merges_metadata_only() {
-        let base = json!({ "a": 1, "external_metadata": { "x": 1, "y": 2 } })
-            .as_object()
-            .unwrap()
-            .clone();
-        let overlay = json!({ "a": 2, "external_metadata": { "y": 3, "z": null } })
-            .as_object()
-            .unwrap()
-            .clone();
-        assert_eq!(
-            Value::Object(coalesce_patches(base, overlay)),
-            json!({ "a": 2, "external_metadata": { "x": 1, "y": 3, "z": null } })
-        );
-    }
-
-    #[test]
-    fn take_batch_respects_size_and_always_takes_first_item() {
-        let mut queue: VecDeque<Value> = (0..5).map(|index| json!({ "i": index })).collect();
-        let batch = take_batch(&mut queue, 2, None);
-        assert_eq!(batch.len(), 2);
-        assert_eq!(queue.len(), 3);
-
-        let mut queue: VecDeque<Value> = vec![json!("aaaaaaaaaa"), json!("bbbbbbbbbb")].into();
-        let batch = take_batch(&mut queue, 10, Some(1));
-        assert_eq!(batch.len(), 1);
-        assert_eq!(queue.len(), 1);
-    }
-
-    #[test]
-    fn accumulate_message_start_drops_previous_message_blocks() {
-        let mut state = create_stream_accumulator();
-        let first_start = json!({
-            "type": "stream_event", "session_id": "s", "parent_tool_use_id": null,
-            "event": { "type": "message_start", "message": { "id": "m1" } },
-        });
-        let delta = json!({
-            "type": "stream_event", "uuid": "u2", "session_id": "s", "parent_tool_use_id": null,
-            "event": { "type": "content_block_delta", "index": 0,
-                       "delta": { "type": "text_delta", "text": "x" } },
-        });
-        accumulate_stream_events(&[first_start.clone(), delta], &mut state);
-        assert!(state.by_message.contains_key("m1"));
-        let second_start = json!({
-            "type": "stream_event", "session_id": "s", "parent_tool_use_id": null,
-            "event": { "type": "message_start", "message": { "id": "m2" } },
-        });
-        accumulate_stream_events(&[second_start], &mut state);
-        assert!(!state.by_message.contains_key("m1"));
-        assert!(state.by_message.contains_key("m2"));
-        assert_eq!(state.scope_to_message.get("s:"), Some(&"m2".to_string()));
-    }
-
-    // -- Loopback wire fixture ---------------------------------------------
-
-    fn spawn_loopback(
-        responses: Vec<HttpResponse>,
-    ) -> (u16, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&requests);
-        let handle = thread::spawn(move || {
-            for response in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let raw = read_http_request(&mut stream);
-                captured.lock().unwrap().push(raw);
-                let body = response.body;
-                let head = format!(
-                    "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    response.status,
-                    body.len()
-                );
-                stream.write_all(head.as_bytes()).unwrap();
-                stream.write_all(body.as_bytes()).unwrap();
-                stream.flush().unwrap();
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        });
-        (port, requests, handle)
-    }
-
-    fn read_http_request(stream: &mut TcpStream) -> String {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut data = Vec::new();
-        let mut buffer = [0u8; 2048];
-        loop {
-            let read = stream.read(&mut buffer).unwrap();
-            if read == 0 {
-                break;
-            }
-            data.extend_from_slice(&buffer[..read]);
-            if let Some(header_end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&data[..header_end]).to_string();
-                let content_length = head
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        if name.eq_ignore_ascii_case("content-length") {
-                            value.trim().parse::<usize>().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
-                if data.len() >= header_end + 4 + content_length {
-                    break;
-                }
-            }
-        }
-        String::from_utf8_lossy(&data).to_string()
-    }
-
-    /// Minimal HTTP/1.1 client over a loopback socket, so the exact bytes this
-    /// module emits can be inspected without an external dependency.
-    struct LoopbackHttp {
-        port: u16,
-    }
-
-    impl CcrHttp for LoopbackHttp {
-        fn execute(&mut self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
-            let url = RemoteUrl::parse(&request.url)
-                .map_err(|error| HttpTransportError::new(None, error.to_string()))?;
-            let mut path = url.path().to_string();
-            if let Some(query) = url.query() {
-                path.push('?');
-                path.push_str(query);
-            }
-            let mut stream = TcpStream::connect(("127.0.0.1", self.port)).map_err(|error| {
-                HttpTransportError::new(Some("ECONNREFUSED".to_string()), error.to_string())
-            })?;
-            let body = request.body.unwrap_or_default();
-            let mut head = format!(
-                "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n",
-                request.method.as_http(),
-                path,
-                self.port
-            );
-            for (name, value) in &request.headers {
-                head.push_str(&format!("{name}: {value}\r\n"));
-            }
-            if !body.is_empty() {
-                head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-            }
-            head.push_str("Connection: close\r\n\r\n");
-            stream
-                .write_all(head.as_bytes())
-                .and_then(|_| stream.write_all(body.as_bytes()))
-                .map_err(|error| HttpTransportError::new(None, error.to_string()))?;
-            let mut raw = Vec::new();
-            stream
-                .read_to_end(&mut raw)
-                .map_err(|error| HttpTransportError::new(None, error.to_string()))?;
-            let text = String::from_utf8_lossy(&raw).to_string();
-            let (response_head, response_body) =
-                text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
-            let status = response_head
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|code| code.parse().ok())
-                .unwrap_or(0);
-            Ok(HttpResponse {
-                status,
-                headers: Vec::new(),
-                body: response_body.to_string(),
-            })
-        }
-    }
-
-    #[test]
-    fn loopback_wire_registration_bytes() {
-        let (port, requests, handle) =
-            spawn_loopback(vec![response(200, "{}"), response(200, "{}")]);
-        let clock = TestClock::new();
-        let mut client = CcrClient::new(
-            LoopbackHttp { port },
-            clock,
-            Box::new(auth_env()),
-            SESSION_URL,
-            CcrClientOptions::default(),
-        )
-        .unwrap();
-        assert!(client.initialize_with_epoch(Some(7)).unwrap().is_none());
-        handle.join().unwrap();
-
-        let captured = requests.lock().unwrap().clone();
-        assert_eq!(captured.len(), 2);
-        assert!(captured[0].starts_with("GET /v1/code/sessions/sess-1/worker HTTP/1.1"));
-        assert!(captured[1].starts_with("PUT /v1/code/sessions/sess-1/worker HTTP/1.1"));
-        assert!(captured[1].contains("Authorization: Bearer test-token"));
-        assert!(captured[1].contains("Content-Type: application/json"));
-        assert!(captured[1].contains(
-            "\r\n\r\n{\"worker_status\":\"idle\",\"worker_epoch\":7,\"external_metadata\":{\"pending_action\":null,\"task_summary\":null}}"
-        ));
-    }
-
-    #[test]
-    fn reqwest_http_round_trip_over_loopback() {
-        let (port, _requests, handle) = spawn_loopback(vec![response(200, "{\"ok\":true}")]);
-        let mut http = ReqwestHttp::new().unwrap();
-        let response = http
-            .execute(HttpRequest {
-                method: HttpMethod::Get,
-                url: format!("http://127.0.0.1:{port}/ping"),
-                headers: Vec::new(),
-                body: None,
-                timeout_ms: 5_000,
-            })
-            .unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, "{\"ok\":true}");
-        handle.join().unwrap();
-    }
-
-    // --- the park decision, pinned against the SPEC rather than ourselves ----
-
-    /// Walk up from the cwd to the restored fork root (the dir holding
-    /// `src/utils/telemetry`), or `None` in an install dir / tree without it.
-    /// Same skip-when-not-a-checkout policy as `telemetry::tests`, so this
-    /// never fails in a packed install.
-    fn fork_root() -> Option<std::path::PathBuf> {
-        let mut dir = Some(std::env::current_dir().expect("cwd is readable"));
-        while let Some(cwd) = dir {
-            if cwd.join("src").join("utils").join("telemetry").is_dir() {
-                return Some(cwd);
-            }
-            dir = cwd.parent().map(|p| p.to_path_buf());
-        }
-        None
-    }
-
-    /// This module's "parked: no production caller" claim is only safe while
-    /// legacy reaches a concrete `CCRClient` on paths this crate does not have.
-    /// The tests above assert this module against itself (a tautology about
-    /// Rust). This is the disk-side pin: it re-reads the two legacy call sites
-    /// and the gate that closes one of them, so restoring a caller in the fork
-    /// reddens this test instead of quietly making the seam live-by-accident.
-    ///
-    /// Skipped when `src/` is not reachable from the cwd.
-    #[test]
-    fn legacy_ccr_client_callers_are_gated_or_undeclared() {
-        let Some(root) = fork_root() else {
-            eprintln!("legacy src/ not reachable from cwd — fork-pin skipped");
-            return;
-        };
-        let read = |rel: &str| {
-            let p = root.join(rel);
-            std::fs::read_to_string(&p)
-                .unwrap_or_else(|e| panic!("{} is readable: {e}", p.display()))
-                .replace("\r\n", "\n")
-        };
-
-        // (1) remoteIO.ts constructs the concrete client under an env flag that
-        //     this crate reads nowhere — the RemoteIO-host path is the only one.
-        let remote_io = read("src/cli/remoteIO.ts");
-        assert!(
-            remote_io.contains("if (isEnvTruthy(process.env.CLAUDE_CODE_USE_CCR_V2)) {")
-                && remote_io.contains("this.ccrClient = new CCRClient(this.transport, this.url)"),
-            "remoteIO.ts no longer builds a concrete `CCRClient`. A real production \
-             caller may now exist — re-run the reachability probe and reconsider the \
-             `mod ccr_client;` park in rust/main.rs."
-        );
-
-        // (2) RemoteIO is only chosen from print.ts when `--sdk-url` is given,
-        //     and this parser deliberately does not declare `--sdk-url`.
-        let print = read("src/cli/print.ts");
-        assert!(
-            print.contains("return options.sdkUrl\n    ? new RemoteIO(options.sdkUrl, inputStream, options.replayUserMessages)"),
-            "print.ts no longer selects RemoteIO on `options.sdkUrl`. If it now builds \
-             the client on an unflagged path, the park is stale and the `--sdk-url` \
-             refusal in validation.rs must be revisited."
-        );
-
-        // (3) the bridge path (replBridgeTransport.ts → repl bridge) that also
-        //     reaches the client is behind feature('BRIDGE_MODE').
-        let cli = read("src/entrypoints/cli.tsx");
-        assert!(
-            cli.contains("if (feature('BRIDGE_MODE') && (args[0] === 'remote-control' || args[0] === 'rc' || args[0] === 'remote' || args[0] === 'sync' || args[0] === 'bridge')) {"),
-            "cli.tsx:112 no longer gates the bridge fast path on `feature('BRIDGE_MODE')`. \
-             If the bridge now dispatches ungated, `ccr_client` may have a live caller — \
-             re-measure BRIDGE_MODE before trusting the park."
-        );
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

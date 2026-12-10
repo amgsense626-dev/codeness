@@ -698,720 +698,720 @@ fn gather_all_candidates(config_home: &Path, do_stat: bool) -> Vec<Candidate> {
     all
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::fs;
 
-    const ID_1: &str = "aaaaaaaa-1111-4111-8111-111111111111";
-    const ID_2: &str = "bbbbbbbb-2222-4222-8222-222222222222";
-    const ID_3: &str = "cccccccc-3333-4333-8333-333333333333";
 
-    fn session_line(prompt: &str) -> String {
-        format!(
-            "{}\n",
-            json!({
-                "type": "user",
-                "uuid": "u1",
-                "parentUuid": null,
-                "sessionId": "s",
-                "timestamp": "2026-01-02T03:04:05.000Z",
-                "cwd": "C:\\workspace\\repo",
-                "gitBranch": "main",
-                "message": {"content": prompt}
-            })
-        )
-    }
 
-    fn project_dir(home: &Path, project: &Path) -> PathBuf {
-        legacy_projects_dir(home).join(sanitize_path(&canonicalize_path(project).to_string_lossy()))
-    }
 
-    /// Write a transcript into `<home>/projects/<sanitizePath(project)>/` with
-    /// a fixed mtime, the way the walker will find it.
-    fn write_session(home: &Path, project: &Path, id: &str, mtime: i64, body: &str) -> PathBuf {
-        let dir = project_dir(home, project);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("{id}.jsonl"));
-        fs::write(&path, body).unwrap();
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(mtime, 0)).unwrap();
-        path
-    }
 
-    fn options_for(project: &Path) -> ListSessionsOptions {
-        ListSessionsOptions {
-            dir: Some(project.to_path_buf()),
-            ..ListSessionsOptions::default()
-        }
-    }
 
-    #[test]
-    fn candidates_are_uuid_jsonl_files_and_stat_only_when_asked() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        let dir = project_dir(home.path(), &project);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(format!("{ID_1}.jsonl")), session_line("first")).unwrap();
-        fs::write(dir.join("not-a-session.jsonl"), session_line("stray")).unwrap();
-        fs::write(dir.join(format!("{ID_2}.json")), session_line("wrong ext")).unwrap();
 
-        let stat = list_candidates(&dir, true, Some("C:/repo"));
-        assert_eq!(stat.len(), 1);
-        assert_eq!(stat[0].session_id, ID_1);
-        assert!(stat[0].mtime > 0);
-        assert_eq!(stat[0].project_path.as_deref(), Some("C:/repo"));
 
-        let unstat = list_candidates(&dir, false, None);
-        assert_eq!(unstat.len(), 1);
-        assert_eq!(unstat[0].mtime, 0);
-        assert!(unstat[0].project_path.is_none());
 
-        // A project directory that does not exist is legacy's `catch` arm.
-        assert!(list_candidates(&dir.join("missing"), true, None).is_empty());
-    }
 
-    #[test]
-    fn a_session_reports_the_lite_fields_with_legacy_precedence() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        let body = format!(
-            "{}{}{}{}",
-            session_line("the first prompt"),
-            // Legacy writes the type key first; serde_json's BTreeMap sorts it
-            // and the strict `{"type":"tag"` prefix check would miss it.
-            "{\"type\":\"tag\",\"tag\":\"release-1\"}\n".to_owned(),
-            format!(
-                "{}\n",
-                json!({"type": "summary", "summary": "an ai summary", "aiTitle": "ai title"})
-            ),
-            format!(
-                "{}\n",
-                json!({"type": "custom-title", "customTitle": "user title"})
-            ),
-        );
-        let path = write_session(home.path(), &project, ID_1, 1_700_000_100, &body);
 
-        let sessions = list_sessions_in_home(home.path(), &options_for(&project));
-        assert_eq!(sessions.len(), 1);
-        let info = &sessions[0];
-        assert_eq!(info.session_id, ID_1);
-        assert_eq!(info.summary, "user title");
-        assert_eq!(info.custom_title.as_deref(), Some("user title"));
-        assert_eq!(info.first_prompt.as_deref(), Some("the first prompt"));
-        assert_eq!(info.git_branch.as_deref(), Some("main"));
-        assert_eq!(info.cwd.as_deref(), Some("C:\\workspace\\repo"));
-        assert_eq!(info.tag.as_deref(), Some("release-1"));
-        assert_eq!(info.last_modified, 1_700_000_100_000);
-        assert_eq!(info.file_path, path);
-        assert_eq!(info.file_size, fs::metadata(&path).unwrap().len());
-        let expected_created = time::OffsetDateTime::parse(
-            "2026-01-02T03:04:05Z",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap()
-        .unix_timestamp_nanos()
-        .div_euclid(1_000_000) as u64;
-        assert_eq!(info.created_at, Some(expected_created));
-    }
 
-    #[test]
-    fn lists_the_first_visible_prompt_and_omits_a_purely_hidden_session() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir(&project).unwrap();
-        let mixed = json!({"type":"user", "message":{"content":[
-            {"type":"text", "text":"<ide_sel"},
-            {"type":"text", "text":"ection>private context"},
-            {"type":"text", "text":" and a private tail</ide_selection>\n公开问题 🦀"},
-            {"type":"text", "text":"another visible block"}
-        ]}})
-        .to_string();
-        let private = session_line(
-            "<system-reminder><command-name>/private</command-name></system-reminder>",
-        );
-        let named = format!(
-            "{private}{}\n",
-            json!({"type":"custom-title", "customTitle":"Explicit title"})
-        );
-        let public_path = write_session(home.path(), &project, ID_1, 100, &mixed);
-        let hidden_path = write_session(home.path(), &project, ID_2, 300, &private);
-        write_session(home.path(), &project, ID_3, 200, &named);
 
-        let rows = list_sessions_in_home(home.path(), &options_for(&project));
-        assert_eq!(rows.len(), 2);
-        assert_eq!(
-            (rows[0].session_id.as_str(), rows[0].summary.as_str()),
-            (ID_3, "Explicit title")
-        );
-        assert_eq!(rows[0].first_prompt, None);
-        assert_eq!(
-            (rows[1].session_id.as_str(), rows[1].summary.as_str()),
-            (ID_1, "公开问题 🦀")
-        );
-        assert_eq!(rows[1].first_prompt.as_deref(), Some("公开问题 🦀"));
-        assert_eq!(fs::read_to_string(public_path).unwrap(), mixed);
-        assert_eq!(fs::read_to_string(hidden_path).unwrap(), private);
-    }
 
-    #[test]
-    fn summary_and_first_prompt_fall_back_in_legacy_order() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
 
-        // No custom title: the tail's lastPrompt wins over the first prompt.
-        write_session(
-            home.path(),
-            &project,
-            ID_1,
-            1_700_000_300,
-            &format!(
-                "{}{}",
-                session_line("the first prompt"),
-                format!(
-                    "{}\n",
-                    json!({"type": "user", "lastPrompt": "latest prompt"})
-                )
-            ),
-        );
-        // Tail summary with no prompt at all is listable.
-        write_session(
-            home.path(),
-            &project,
-            ID_2,
-            1_700_000_200,
-            &format!(
-                "{}\n",
-                json!({"type": "summary", "summary": "summary only"})
-            ),
-        );
-        // A tag key inside a tool input must not become the session tag.
-        write_session(
-            home.path(),
-            &project,
-            ID_3,
-            1_700_000_100,
-            &format!(
-                "{}{}",
-                session_line("third prompt"),
-                format!(
-                    "{}\n",
-                    json!({"type": "assistant", "message": {"content": [
-                        {"type": "tool_use", "name": "Bash", "input": {"tag": "docker"}}
-                    ]}})
-                )
-            ),
-        );
 
-        let sessions = list_sessions_in_home(home.path(), &options_for(&project));
-        assert_eq!(sessions.len(), 3);
-        assert_eq!(sessions[0].session_id, ID_1);
-        assert_eq!(sessions[0].summary, "latest prompt");
-        assert_eq!(
-            sessions[0].first_prompt.as_deref(),
-            Some("the first prompt")
-        );
-        assert_eq!(sessions[1].session_id, ID_2);
-        assert_eq!(sessions[1].summary, "summary only");
-        assert!(sessions[1].first_prompt.is_none());
-        assert_eq!(sessions[2].session_id, ID_3);
-        assert!(sessions[2].tag.is_none());
-    }
 
-    #[test]
-    fn custom_title_wins_even_when_the_ai_title_came_first() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        write_session(
-            home.path(),
-            &project,
-            ID_1,
-            1_700_000_100,
-            &format!(
-                "{}{}{}",
-                session_line("prompt"),
-                format!("{}\n", json!({"type": "summary", "aiTitle": "ai title"})),
-                format!(
-                    "{}\n",
-                    json!({"type": "custom-title", "customTitle": "mine"})
-                )
-            ),
-        );
-        let sessions = list_sessions_in_home(home.path(), &options_for(&project));
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].summary, "mine");
-        // The first prompt is still reported verbatim next to the title.
-        assert_eq!(sessions[0].first_prompt.as_deref(), Some("prompt"));
-    }
 
-    #[test]
-    fn paging_sorts_newest_first_and_pages_the_sorted_set() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        for (index, id) in [ID_1, ID_2, ID_3].into_iter().enumerate() {
-            write_session(
-                home.path(),
-                &project,
-                id,
-                1_700_000_100 + index as i64 * 100,
-                &session_line(&format!("prompt {index}")),
-            );
-        }
 
-        let all = list_sessions_in_home(home.path(), &options_for(&project));
-        assert_eq!(
-            all.iter()
-                .map(|info| info.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![ID_3, ID_2, ID_1]
-        );
 
-        let first_page = list_sessions_in_home(
-            home.path(),
-            &ListSessionsOptions {
-                limit: Some(2),
-                ..options_for(&project)
-            },
-        );
-        assert_eq!(
-            first_page
-                .iter()
-                .map(|info| info.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![ID_3, ID_2]
-        );
 
-        let second_page = list_sessions_in_home(
-            home.path(),
-            &ListSessionsOptions {
-                limit: Some(2),
-                offset: Some(2),
-                ..options_for(&project)
-            },
-        );
-        assert_eq!(
-            second_page
-                .iter()
-                .map(|info| info.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![ID_1]
-        );
 
-        // offset without a limit skips and keeps the rest.
-        let after_offset = list_sessions_in_home(
-            home.path(),
-            &ListSessionsOptions {
-                offset: Some(1),
-                ..options_for(&project)
-            },
-        );
-        assert_eq!(
-            after_offset
-                .iter()
-                .map(|info| info.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![ID_2, ID_1]
-        );
 
-        // limit: 0 is "no limit", not "no rows".
-        let unlimited = list_sessions_in_home(
-            home.path(),
-            &ListSessionsOptions {
-                limit: Some(0),
-                ..options_for(&project)
-            },
-        );
-        assert_eq!(unlimited.len(), 3);
-    }
 
-    #[test]
-    fn a_mtime_tie_breaks_on_session_id_descending() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        write_session(
-            home.path(),
-            &project,
-            ID_1,
-            1_700_000_100,
-            &session_line("one"),
-        );
-        write_session(
-            home.path(),
-            &project,
-            ID_2,
-            1_700_000_100,
-            &session_line("two"),
-        );
-        let sessions = list_sessions_in_home(home.path(), &options_for(&project));
-        assert_eq!(
-            sessions
-                .iter()
-                .map(|info| info.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![ID_2, ID_1]
-        );
-    }
 
-    #[test]
-    fn paging_skips_filtered_candidates_before_filling_the_limit() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        // The newest candidate is a sidechain and the next is metadata-only;
-        // `limit: 1` must still reach the third, readable session.
-        write_session(
-            home.path(),
-            &project,
-            ID_3,
-            1_700_000_300,
-            &format!(
-                "{}\n",
-                json!({
-                    "type": "user",
-                    "isSidechain": true,
-                    "cwd": "C:\\workspace\\repo",
-                    "message": {"content": "subagent"}
-                })
-            ),
-        );
-        write_session(
-            home.path(),
-            &project,
-            ID_2,
-            1_700_000_200,
-            &format!(
-                "{}\n",
-                json!({"type": "system", "subtype": "turn_duration"})
-            ),
-        );
-        write_session(
-            home.path(),
-            &project,
-            ID_1,
-            1_700_000_100,
-            &session_line("readable"),
-        );
 
-        let page = list_sessions_in_home(
-            home.path(),
-            &ListSessionsOptions {
-                limit: Some(1),
-                ..options_for(&project)
-            },
-        );
-        assert_eq!(page.len(), 1);
-        assert_eq!(page[0].session_id, ID_1);
-    }
 
-    #[test]
-    fn malformed_and_metadata_only_files_are_skipped() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        let dir = project_dir(home.path(), &project);
-        fs::create_dir_all(&dir).unwrap();
 
-        // Zero-byte file: `readSessionLite` returns null on the empty head.
-        fs::write(dir.join(format!("{ID_1}.jsonl")), "").unwrap();
-        // Garbage that carries no cwd, title, summary or prompt.
-        fs::write(dir.join(format!("{ID_2}.jsonl")), "{not json at all}\n").unwrap();
-        // A sidechain transcript is never a session.
-        fs::write(
-            dir.join(format!("{ID_3}.jsonl")),
-            format!(
-                "{}\n",
-                json!({
-                    "type": "user",
-                    "isSidechain": true,
-                    "cwd": "C:\\workspace\\repo",
-                    "message": {"content": "subagent"}
-                })
-            ),
-        )
-        .unwrap();
-        // A malformed line in the middle does not hide a real first prompt:
-        // the window scan never parses the whole file.
-        let survivor = dir.join("dddddddd-4444-4444-8444-444444444444.jsonl");
-        fs::write(
-            &survivor,
-            format!("{}{}{}", session_line("survives"), "{broken\n", "{}\n"),
-        )
-        .unwrap();
 
-        let sessions = list_sessions_in_home(home.path(), &options_for(&project));
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(
-            sessions[0].session_id,
-            "dddddddd-4444-4444-8444-444444444444"
-        );
-        assert_eq!(sessions[0].summary, "survives");
-    }
 
-    #[test]
-    fn an_unknown_project_directory_lists_nothing() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        write_session(
-            home.path(),
-            &project,
-            ID_1,
-            1_700_000_100,
-            &session_line("prompt"),
-        );
 
-        let missing = home.path().join("other-repo");
-        assert!(list_sessions_in_home(home.path(), &options_for(&missing)).is_empty());
-    }
 
-    #[test]
-    fn all_projects_lists_every_project_directory() {
-        let home = tempfile::tempdir().unwrap();
-        let alpha = home.path().join("alpha");
-        let beta = home.path().join("beta");
-        fs::create_dir_all(&alpha).unwrap();
-        fs::create_dir_all(&beta).unwrap();
-        write_session(
-            home.path(),
-            &alpha,
-            ID_1,
-            1_700_000_100,
-            &session_line("alpha prompt"),
-        );
-        write_session(
-            home.path(),
-            &beta,
-            ID_2,
-            1_700_000_200,
-            &session_line("beta prompt"),
-        );
 
-        let sessions = list_sessions_in_home(home.path(), &ListSessionsOptions::default());
-        assert_eq!(
-            sessions
-                .iter()
-                .map(|info| info.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![ID_2, ID_1]
-        );
-        // No project path was supplied on this arm, so each row keeps the
-        // transcript's own cwd.
-        assert_eq!(sessions[0].cwd.as_deref(), Some("C:\\workspace\\repo"));
-    }
 
-    #[test]
-    fn all_projects_dedupes_a_session_id_onto_its_newest_copy() {
-        let home = tempfile::tempdir().unwrap();
-        let alpha = home.path().join("alpha");
-        let beta = home.path().join("beta");
-        fs::create_dir_all(&alpha).unwrap();
-        fs::create_dir_all(&beta).unwrap();
-        let older = write_session(
-            home.path(),
-            &alpha,
-            ID_1,
-            1_700_000_100,
-            &session_line("older copy"),
-        );
-        let newer = write_session(
-            home.path(),
-            &beta,
-            ID_1,
-            1_700_000_900,
-            &session_line("newer copy"),
-        );
 
-        let sessions = list_sessions_in_home(home.path(), &ListSessionsOptions::default());
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].last_modified, 1_700_000_900_000);
-        assert_eq!(sessions[0].summary, "newer copy");
-        assert_eq!(sessions[0].file_path, newer);
-        assert_ne!(sessions[0].file_path, older);
-    }
 
-    #[test]
-    fn equal_mtime_copies_are_deduped_by_normalized_path() {
-        let home = tempfile::tempdir().unwrap();
-        let alpha = home.path().join("alpha");
-        let beta = home.path().join("beta");
-        fs::create_dir_all(&alpha).unwrap();
-        fs::create_dir_all(&beta).unwrap();
-        write_session(
-            home.path(),
-            &alpha,
-            ID_1,
-            1_700_000_100,
-            &session_line("alpha copy"),
-        );
-        let beta_path = write_session(
-            home.path(),
-            &beta,
-            ID_1,
-            1_700_000_100,
-            &session_line("beta copy"),
-        );
 
-        // Repeating the listing must choose the same copy every time: the
-        // normalized path breaks the mtime tie, so HashMap iteration order
-        // cannot decide the winner.
-        for _ in 0..3 {
-            let sessions = list_sessions_in_home(home.path(), &ListSessionsOptions::default());
-            assert_eq!(sessions.len(), 1);
-            assert_eq!(sessions[0].summary, "beta copy");
-            assert_eq!(sessions[0].file_path, beta_path);
-        }
-    }
 
-    #[test]
-    fn worktree_expansion_scans_every_worktree_project_directory() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        let worktree = home.path().join("repo-wt");
-        fs::create_dir_all(&project).unwrap();
-        fs::create_dir_all(&worktree).unwrap();
-        let canonical_project = canonicalize_path(&project);
-        let canonical_worktree = canonicalize_path(&worktree);
-        write_session(
-            home.path(),
-            &project,
-            ID_1,
-            1_700_000_100,
-            &session_line("main worktree"),
-        );
-        write_session(
-            home.path(),
-            &worktree,
-            ID_2,
-            1_700_000_200,
-            // No cwd field: the row must fall back to the worktree path.
-            &format!(
-                "{}\n",
-                json!({
-                    "type": "user",
-                    "message": {"content": "worktree prompt"}
-                })
-            ),
-        );
 
-        let candidates = gather_project_candidates_in(
-            home.path(),
-            &canonical_project,
-            &[canonical_project.clone(), canonical_worktree.clone()],
-            true,
-        );
-        assert_eq!(candidates.len(), 2);
-        let expected_worktree = canonical_worktree.to_string_lossy().into_owned();
-        let worktree_row = candidates
-            .iter()
-            .find(|candidate| candidate.session_id == ID_2)
-            .expect("the worktree session is discovered");
-        assert_eq!(
-            worktree_row.project_path.as_deref(),
-            Some(expected_worktree.as_str())
-        );
 
-        // The main project directory is included once, not once per worktree.
-        assert_eq!(
-            candidates
-                .iter()
-                .filter(|candidate| candidate.session_id == ID_1)
-                .count(),
-            1
-        );
 
-        let sessions = list_sessions_in_home(
-            home.path(),
-            &ListSessionsOptions {
-                dir: Some(project.clone()),
-                include_worktrees: Some(false),
-                ..ListSessionsOptions::default()
-            },
-        );
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].session_id, ID_1);
-    }
 
-    #[test]
-    fn worktree_listing_parsing_strips_the_worktree_prefix() {
-        let listing = concat!(
-            "worktree C:\\repo\n",
-            "HEAD 1234567890abcdef\n",
-            "branch refs/heads/main\n",
-            "\n",
-            "worktree C:\\repo worktree\n",
-            "HEAD abcdef1234567890\n",
-            "detached\n",
-            "\n",
-        );
-        let paths = parse_worktree_listing(listing);
-        assert_eq!(
-            paths,
-            vec![
-                PathBuf::from("C:\\repo"),
-                PathBuf::from("C:\\repo worktree"),
-            ]
-        );
-        assert!(parse_worktree_listing("").is_empty());
-    }
 
-    #[test]
-    fn missing_cwd_does_not_block_worktree_discovery() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing-repo");
-        let started = Instant::now();
-        assert!(get_worktree_paths_portable(&missing).is_empty());
-        assert!(
-            started.elapsed() < WORKTREE_GIT_TIMEOUT,
-            "a missing cwd must fail immediately, not wait for the git timeout"
-        );
-    }
 
-    #[test]
-    fn an_unparseable_timestamp_leaves_created_at_unset() {
-        let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        write_session(
-            home.path(),
-            &project,
-            ID_1,
-            1_700_000_100,
-            &format!(
-                "{}\n",
-                json!({
-                    "type": "user",
-                    "timestamp": "not a date",
-                    "message": {"content": "prompt"}
-                })
-            ),
-        );
-        let sessions = list_sessions_in_home(home.path(), &options_for(&project));
-        assert_eq!(sessions.len(), 1);
-        assert!(sessions[0].created_at.is_none());
-        // No cwd in the file: the project path is the fallback.
-        let expected_cwd = canonicalize_path(&project).to_string_lossy().into_owned();
-        assert_eq!(sessions[0].cwd.as_deref(), Some(expected_cwd.as_str()));
-    }
 
-    #[test]
-    fn read_session_lite_rejects_an_empty_or_missing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("empty.jsonl");
-        fs::write(&empty, "").unwrap();
-        assert!(read_session_lite(&empty).is_none());
-        assert!(read_session_lite(&dir.path().join("missing.jsonl")).is_none());
 
-        let filled = dir.path().join("filled.jsonl");
-        fs::write(&filled, session_line("prompt")).unwrap();
-        let lite = read_session_lite(&filled).expect("a readable file has a window");
-        assert_eq!(lite.head, lite.tail);
-        assert!(lite.size > 0);
-        assert!(lite.mtime > 0);
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 

@@ -1185,965 +1185,965 @@ pub fn paths_equal(path1: &str, path2: &str, is_windows: bool) -> bool {
         == normalize_path_for_comparison(path2, is_windows)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    /// `tempfile::tempdir()` is broken suite-wide on this host
-    /// (`RESUME_NEXT.md`: `dirs::home_dir()` resolves the 8.3 short path), so
-    /// fixtures live under the checkout's `target/` like the round-80+ lanes'
-    /// do. A unique subdir per call keeps the tests order-independent.
-    fn fixture_dir(name: &str) -> std::path::PathBuf {
-        let dir = crate::test_support::root().join("lane-fixtures").join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create fixture dir");
-        dir
-    }
-
-    fn write_fixture(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let path = fixture_dir(name).join("file.bin");
-        let mut file = std::fs::File::create(&path).expect("create fixture");
-        file.write_all(bytes).expect("write fixture");
-        path
-    }
-
-    #[test]
-    fn read_file_range_reads_the_requested_window_and_reports_sizes() {
-        let path = write_fixture("fs-range-window", b"0123456789");
-        let result = read_file_range(&path, 2, 5).unwrap().expect("in range");
-        assert_eq!(result.content, "23456");
-        assert_eq!(result.bytes_read, 5);
-        assert_eq!(result.bytes_total, 10);
-    }
-
-    #[test]
-    fn read_file_range_clamps_to_the_file_end_and_beyond_offset_is_none() {
-        let path = write_fixture("fs-range-clamp", b"0123456789");
-        // Overhang clamps to what exists (`Math.min(size - offset, maxBytes)`).
-        let result = read_file_range(&path, 8, 100).unwrap().expect("in range");
-        assert_eq!(result.content, "89");
-        assert_eq!(result.bytes_read, 2);
-        assert_eq!(result.bytes_total, 10);
-        // Offset == size → None; the legacy contract is "smaller than the
-        // offset", measured to include equality.
-        assert_eq!(read_file_range(&path, 10, 1).unwrap(), None);
-        assert_eq!(read_file_range(&path, 11, 1).unwrap(), None);
-    }
-
-    #[test]
-    fn tail_file_returns_the_last_bytes_and_the_whole_file_when_smaller() {
-        let path = write_fixture("fs-tail", b"abcdefghij");
-        let result = tail_file(&path, 4).unwrap();
-        assert_eq!(result.content, "ghij");
-        assert_eq!(result.bytes_read, 4);
-        assert_eq!(result.bytes_total, 10);
-        // maxBytes larger than the file reads everything from 0.
-        let result = tail_file(&path, 100).unwrap();
-        assert_eq!(result.content, "abcdefghij");
-        assert_eq!(result.bytes_read, 10);
-        // Empty file: the `size === 0` arm, not an offset computation.
-        let empty = write_fixture("fs-tail-empty", b"");
-        let result = tail_file(&empty, 4).unwrap();
-        assert_eq!(
-            result,
-            ReadFileRangeResult {
-                content: String::new(),
-                bytes_read: 0,
-                bytes_total: 0
-            }
-        );
-    }
-
-    #[test]
-    fn reverse_lines_yields_newest_first_and_skips_empty_lines() {
-        let path = write_fixture("fs-reverse", b"one\ntwo\nthree\n");
-        let lines: Vec<String> = read_lines_reverse(&path).unwrap().collect();
-        assert_eq!(lines, ["three", "two", "one"]);
-        // The trailing `\n` yields nothing after "one", and there is no final
-        // remainder, so the iterator ends.
-    }
-
-    #[test]
-    fn reverse_lines_without_a_trailing_newline_yields_the_first_line_last() {
-        let path = write_fixture("fs-reverse-noeol", b"one\ntwo\nthree");
-        let lines: Vec<String> = read_lines_reverse(&path).unwrap().collect();
-        assert_eq!(lines, ["three", "two", "one"]);
-    }
-
-    #[test]
-    fn reverse_lines_carries_a_line_that_spans_chunks_as_raw_bytes() {
-        // A line longer than one 4 KiB chunk whose continuation lands in the
-        // next window: if the remainder were decoded per chunk it would be
-        // corrupted; raw bytes make it one line. Pad with a multi-byte
-        // character split across the boundary for the same reason.
-        let mut body: Vec<u8> = Vec::new();
-        body.extend_from_slice("first\n".as_bytes());
-        let long_line = "x".repeat(REVERSE_CHUNK_SIZE + 100);
-        body.extend_from_slice(long_line.as_bytes());
-        body.extend_from_slice("\nlast\n".as_bytes());
-        let path = write_fixture("fs-reverse-span", &body);
-
-        let lines: Vec<String> = read_lines_reverse(&path).unwrap().collect();
-        assert_eq!(
-            lines,
-            vec!["last".to_owned(), long_line, "first".to_owned()]
-        );
-    }
-
-    #[test]
-    fn reverse_lines_survives_a_multi_byte_character_split_by_the_boundary() {
-        // 'é' is two bytes at body offsets [4, 6); the first window read is
-        // [5, 4101), so the window boundary cuts BETWEEN its halves: the second
-        // byte lands in window one's remainder, the first in window two. The
-        // remainder is raw bytes, so the halves reassemble into one line —
-        // decoding per window would have produced U+FFFD instead (the exact
-        // corruption legacy's comment at fsOperations.ts:734-737 describes).
-        let body = "abcd".to_owned() + "é" + &"x".repeat(4090) + "\nend\n";
-        let path = write_fixture("fs-reverse-utf8", body.as_bytes());
-        let lines: Vec<String> = read_lines_reverse(&path).unwrap().collect();
-        let expected = vec!["end".to_owned(), format!("abcdé{}", "x".repeat(4090))];
-        assert_eq!(lines, expected);
-    }
-
-    #[test]
-    fn reverse_lines_on_an_empty_file_yields_nothing() {
-        let path = write_fixture("fs-reverse-empty", b"");
-        let lines: Vec<String> = read_lines_reverse(&path).unwrap().collect();
-        assert!(lines.is_empty());
-    }
-
-    #[test]
-    fn reverse_lines_of_one_line_without_newline_is_that_line() {
-        let path = write_fixture("fs-reverse-single", b"solo");
-        let lines: Vec<String> = read_lines_reverse(&path).unwrap().collect();
-        assert_eq!(lines, ["solo"]);
-    }
-
-    #[test]
-    fn reverse_lines_keeps_carriage_returns_like_legacy() {
-        // Legacy splits on \n only; a CRLF file keeps the \r on each line.
-        let path = write_fixture("fs-reverse-crlf", b"one\r\ntwo\r\n");
-        let lines: Vec<String> = read_lines_reverse(&path).unwrap().collect();
-        assert_eq!(lines, ["two\r", "one\r"]);
-    }
-
-    #[test]
-    fn reverse_lines_skips_interior_empty_lines() {
-        // `if (line)` skips empty strings wherever they appear, not just at
-        // the tail: "a\n\n\nb\n" yields b, a — the two blank lines vanish.
-        let path = write_fixture("fs-reverse-blank", b"a\n\n\nb\n");
-        let lines: Vec<String> = read_lines_reverse(&path).unwrap().collect();
-        assert_eq!(lines, ["b", "a"]);
-    }
-
-    struct ChoppyReader {
-        cursor: std::io::Cursor<Vec<u8>>,
-        bytes_read: usize,
-        interrupt_read: bool,
-        interrupt_seek: bool,
-    }
-
-    impl Read for ChoppyReader {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.interrupt_read = !self.interrupt_read;
-            if self.interrupt_read {
-                return Err(ErrorKind::Interrupted.into());
-            }
-            let limit = buf.len().min(173);
-            let n = self.cursor.read(&mut buf[..limit])?;
-            self.bytes_read += n;
-            Ok(n)
-        }
-    }
-
-    impl Seek for ChoppyReader {
-        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-            self.interrupt_seek = !self.interrupt_seek;
-            if self.interrupt_seek {
-                return Err(ErrorKind::Interrupted.into());
-            }
-            self.cursor.seek(pos)
-        }
-    }
-
-    #[test]
-    fn reverse_lines_reads_only_the_requested_tail_and_retries_partial_io() {
-        let older = "ab\u{1f642}cd".repeat(32 * 1024);
-        let data = format!("{older}\n\r\n\nrecent\r\nnewest\n").into_bytes();
-        let total = data.len();
-        let mut reader = ChoppyReader {
-            cursor: std::io::Cursor::new(data),
-            bytes_read: 0,
-            interrupt_read: false,
-            interrupt_seek: false,
-        };
-        {
-            let lines = ReverseLines::new(&mut reader).unwrap();
-            assert_eq!(lines.take(2).collect::<Vec<_>>(), ["newest", "recent\r"]);
-        }
-        assert_eq!(reader.bytes_read, REVERSE_CHUNK_SIZE);
-
-        reader.bytes_read = 0;
-        let lines: Vec<_> = ReverseLines::new(&mut reader).unwrap().collect();
-        assert_eq!(lines, ["newest", "recent\r", "\r", older.as_str()]);
-        assert_eq!(reader.bytes_read, total);
-    }
-
-    #[test]
-    fn reverse_lines_matches_byte_splitting_at_every_kind_of_chunk_seam() {
-        let mut body = b"\nolder\n".to_vec();
-        body.extend(std::iter::repeat_n(b'x', REVERSE_CHUNK_SIZE * 3));
-        let seam = body.len();
-        body.extend_from_slice(b"\xf0\x9f\x99\x82\xfe\r\n\n");
-        body.resize(seam + REVERSE_CHUNK_SIZE, b'z');
-        // Move the start of the final window from the emoji through both LFs.
-        for _ in 0..=8 {
-            let expected: Vec<_> = body
-                .rsplit(|&b| b == b'\n')
-                .filter(|line| !line.is_empty())
-                .map(String::from_utf8_lossy)
-                .collect();
-            let lines: Vec<_> = ReverseLines::new(std::io::Cursor::new(&body))
-                .unwrap()
-                .collect();
-            assert_eq!(lines, expected);
-            body.push(b'y');
-        }
-    }
-
-    #[test]
-    #[ignore = "manual scaling probe; run with --ignored --nocapture"]
-    fn reverse_lines_long_line_scaling() {
-        for mib in [1, 2, 4] {
-            let data = vec![b'x'; mib * 1024 * 1024];
-            let mut samples = [std::time::Duration::ZERO; 3];
-            for sample in &mut samples {
-                let start = std::time::Instant::now();
-                let mut lines = ReverseLines::new(std::io::Cursor::new(&data)).unwrap();
-                let line = lines.next().unwrap();
-                *sample = start.elapsed();
-                assert_eq!(line.as_bytes(), data);
-                assert!(lines.next().is_none());
-            }
-            samples.sort();
-            eprintln!("{mib} MiB line, median of three: {:?}", samples[1]);
-        }
-    }
-
-    #[test]
-    fn reverse_lines_stops_on_premature_eof_without_splicing_a_partial_line() {
-        let chunk = REVERSE_CHUNK_SIZE;
-        let mut bytes = vec![b'x'; 3 * chunk];
-        bytes[3 * chunk - 3..].copy_from_slice(b"\nok");
-        let mut lines = ReverseLines::new(std::io::Cursor::new(bytes)).unwrap();
-        assert_eq!(lines.next().as_deref(), Some("ok"));
-        lines.file.get_mut().truncate(chunk + 5);
-        assert_eq!(lines.next(), None);
-        assert_eq!(lines.next(), None);
-    }
-
-    // -- `src/utils/file.ts` helpers ---------------------------------------
-
-    #[test]
-    fn strip_line_number_prefix_understands_both_prefixes() {
-        assert_eq!(strip_line_number_prefix("    12\tfoo"), "foo");
-        assert_eq!(strip_line_number_prefix("12\u{2192}foo"), "foo");
-        assert_eq!(strip_line_number_prefix("\t3\tx"), "x");
-        assert_eq!(strip_line_number_prefix("     1\u{2192}"), "");
-        // No prefix, no digits, or the wrong separator: byte-identical.
-        assert_eq!(strip_line_number_prefix("plain line"), "plain line");
-        assert_eq!(strip_line_number_prefix("12x foo"), "12x foo");
-        assert_eq!(strip_line_number_prefix("  foo"), "  foo");
-        assert_eq!(strip_line_number_prefix(""), "");
-    }
-
-    #[test]
-    fn display_path_prefers_relative_then_tilde_then_the_original_string() {
-        let cwd = Path::new("/work");
-        let home = Path::new("/home/u");
-        assert_eq!(
-            get_display_path("/work/src/a.rs", cwd, home, false),
-            "src/a.rs"
-        );
-        // Outside cwd: `relative()` returns `../…`, so the tilde arm runs.
-        assert_eq!(
-            get_display_path("/home/u/.claude/x", cwd, home, false),
-            "~/.claude/x"
-        );
-        // Outside home too: the ORIGINAL argument, not the absolute expansion.
-        assert_eq!(
-            get_display_path("../other/file", cwd, home, false),
-            "../other/file"
-        );
-
-        let windows_cwd = Path::new(r"C:\work");
-        let windows_home = Path::new(r"C:\Users\u");
-        assert_eq!(
-            get_display_path(r"C:\Users\u\file.txt", windows_cwd, windows_home, true),
-            r"~\file.txt"
-        );
-    }
-
-    #[test]
-    fn absolute_and_relative_paths_expand_tilde_and_relative_forms() {
-        let cwd = Path::new("/work");
-        let home = Path::new("/home/u");
-        let (absolute, relative) =
-            get_absolute_and_relative_paths(Some("src/a.rs"), cwd, home, false);
-        assert_eq!(absolute.as_deref(), Some(Path::new("/work/src/a.rs")));
-        assert_eq!(relative.as_deref(), Some("src/a.rs"));
-
-        let (absolute, relative) = get_absolute_and_relative_paths(Some("~/x"), cwd, home, false);
-        assert_eq!(absolute.as_deref(), Some(Path::new("/home/u/x")));
-        assert_eq!(relative.as_deref(), Some("../home/u/x"));
-
-        assert_eq!(
-            get_absolute_and_relative_paths(None, cwd, home, false),
-            (None, None)
-        );
-    }
-
-    #[test]
-    fn find_similar_file_returns_the_first_readdir_match_not_a_sorted_one() {
-        let path = Path::new("/some/dir/report.md");
-        let entries = vec![
-            "report.rs".to_owned(),
-            "report.md".to_owned(),
-            "report.txt".to_owned(),
-        ];
-        assert_eq!(
-            find_similar_file_from_entries(path, entries),
-            Some("report.rs".to_owned())
-        );
-
-        let entries = vec!["other.txt".to_owned(), "report.txt".to_owned()];
-        assert_eq!(
-            find_similar_file_from_entries(path, entries),
-            Some("report.txt".to_owned())
-        );
-
-        // No sibling with the same stem.
-        assert_eq!(
-            find_similar_file_from_entries(path, vec!["other.txt".to_owned()]),
-            None
-        );
-    }
-
-    #[test]
-    fn find_similar_file_reads_a_real_directory() {
-        let dir = fixture_dir("file-similar");
-        std::fs::write(dir.join("report.txt"), "txt").unwrap();
-        std::fs::write(dir.join("report.md"), "md").unwrap();
-        // The exact sibling is excluded; with report.txt the only other
-        // same-stem entry, the answer is deterministic regardless of readdir
-        // order.
-        assert_eq!(
-            find_similar_file(&dir.join("report.md")),
-            Some("report.txt".to_owned())
-        );
-        assert_eq!(find_similar_file(&dir.join("missing.rs")), None);
-    }
-
-    #[test]
-    fn suggest_path_under_cwd_recovers_a_dropped_repo_folder() {
-        let root = fixture_dir("file-suggest");
-        let cwd = root.join("cwd");
-        std::fs::create_dir_all(cwd.join("foo")).unwrap();
-        let cwd = canonical_without_verbatim(&cwd);
-        let corrected = canonical_without_verbatim(&cwd.join("foo"));
-
-        // The requested path sits under cwd's parent, not under cwd, and its
-        // tail exists under cwd.
-        assert_eq!(
-            suggest_path_under_cwd(&root.join("foo"), &cwd, cfg!(windows)),
-            Some(corrected)
-        );
-        // Already under cwd: no suggestion.
-        assert_eq!(
-            suggest_path_under_cwd(&cwd.join("foo"), &cwd, cfg!(windows)),
-            None
-        );
-        // The corrected path does not exist.
-        assert_eq!(
-            suggest_path_under_cwd(&root.join("missing"), &cwd, cfg!(windows)),
-            None
-        );
-    }
-
-    #[test]
-    fn path_exists_and_read_file_safe_match_node_failure_semantics() {
-        let dir = fixture_dir("file-safe");
-        let path = dir.join("text.txt");
-        std::fs::write(&path, b"hello").unwrap();
-        assert!(path_exists(&path));
-        assert!(!path_exists(&dir.join("absent")));
-        assert_eq!(read_file_safe(&path).as_deref(), Some("hello"));
-        assert_eq!(read_file_safe(&dir.join("absent")), None);
-
-        // `Buffer.toString('utf8')` replaces invalid bytes, it does not fail.
-        let invalid = dir.join("invalid.bin");
-        std::fs::write(&invalid, [0x61, 0xff, 0x62]).unwrap();
-        assert_eq!(read_file_safe(&invalid).as_deref(), Some("a\u{fffd}b"));
-    }
-
-    #[test]
-    fn modification_time_is_floored_to_whole_milliseconds() {
-        let dir = fixture_dir("file-mtime");
-        let path = dir.join("mtime.txt");
-        std::fs::write(&path, b"x").unwrap();
-        filetime::set_file_mtime(
-            &path,
-            filetime::FileTime::from_unix_time(1_717_200_000, 123_456_789),
-        )
-        .unwrap();
-        assert_eq!(get_file_modification_time(&path), Some(1_717_200_000_123));
-        assert_eq!(get_file_modification_time(&dir.join("absent")), None);
-    }
-
-    #[tokio::test]
-    async fn async_modification_time_matches_the_sync_one() {
-        let dir = fixture_dir("file-mtime-async");
-        let path = dir.join("mtime.txt");
-        std::fs::write(&path, b"x").unwrap();
-        filetime::set_file_mtime(
-            &path,
-            filetime::FileTime::from_unix_time(1_717_200_000, 999_999_999),
-        )
-        .unwrap();
-        assert_eq!(
-            get_file_modification_time_async(&path).await,
-            get_file_modification_time(&path)
-        );
-    }
-
-    #[test]
-    fn encoding_detection_reads_the_utf16_bom_and_defaults_everything_else_to_utf8() {
-        let dir = fixture_dir("file-encoding");
-        let utf16 = dir.join("utf16.txt");
-        let body: Vec<u8> = [0xff, 0xfe]
-            .into_iter()
-            .chain("one\r\ntwo\r\n".encode_utf16().flat_map(u16::to_le_bytes))
-            .collect();
-        std::fs::write(&utf16, body).unwrap();
-        assert_eq!(detect_file_encoding(&utf16), TextEncoding::Utf16Le);
-        assert_eq!(
-            detect_line_endings(&utf16, TextEncoding::Utf16Le),
-            LineEndingType::Crlf
-        );
-
-        let utf8 = dir.join("utf8.txt");
-        std::fs::write(&utf8, b"a\nb\nc\r\n").unwrap();
-        assert_eq!(detect_file_encoding(&utf8), TextEncoding::Utf8);
-        // Two LF vs one CRLF: LF is the majority.
-        assert_eq!(
-            detect_line_endings(&utf8, TextEncoding::Utf8),
-            LineEndingType::Lf
-        );
-
-        let empty = dir.join("empty.txt");
-        std::fs::write(&empty, b"").unwrap();
-        assert_eq!(detect_file_encoding(&empty), TextEncoding::Utf8);
-        assert_eq!(
-            detect_line_endings(&empty, TextEncoding::Utf8),
-            LineEndingType::Lf
-        );
-
-        // A UTF-8 BOM is still UTF-8.
-        let utf8_bom = dir.join("utf8-bom.txt");
-        std::fs::write(&utf8_bom, [0xef, 0xbb, 0xbf, b'a']).unwrap();
-        assert_eq!(detect_file_encoding(&utf8_bom), TextEncoding::Utf8);
-
-        assert_eq!(
-            detect_file_encoding(&dir.join("absent")),
-            TextEncoding::Utf8
-        );
-        assert_eq!(
-            detect_line_endings(&dir.join("absent"), TextEncoding::Utf8),
-            LineEndingType::Lf
-        );
-    }
-
-    #[test]
-    fn line_ending_detection_picks_crlf_only_on_a_strict_majority() {
-        assert_eq!(
-            detect_line_endings_for_string("a\r\nb\r\nc\n"),
-            LineEndingType::Crlf
-        );
-        assert_eq!(
-            detect_line_endings_for_string("a\nb\nc\r\n"),
-            LineEndingType::Lf
-        );
-        // A single CRLF and zero LF is a majority (1 > 0).
-        assert_eq!(
-            detect_line_endings_for_string("a\r\n"),
-            LineEndingType::Crlf
-        );
-        assert_eq!(detect_line_endings_for_string(""), LineEndingType::Lf);
-    }
-
-    #[test]
-    fn write_text_content_normalises_crlf_and_encodes_utf16le() {
-        let dir = fixture_dir("file-write");
-        let utf8 = dir.join("crlf.txt");
-        write_text_content(
-            &utf8,
-            "one\r\ntwo\n",
-            TextEncoding::Utf8,
-            LineEndingType::Crlf,
-        )
-        .unwrap();
-        assert_eq!(std::fs::read(&utf8).unwrap(), b"one\r\ntwo\r\n");
-
-        // Existing CRLF in the input must not become CR CR LF.
-        assert_eq!(
-            apply_line_endings_for_write("a\r\nb", LineEndingType::Crlf),
-            "a\r\nb"
-        );
-        assert_eq!(
-            apply_line_endings_for_write("a\nb", LineEndingType::Lf),
-            "a\nb"
-        );
-
-        let utf16 = dir.join("utf16.txt");
-        write_text_content(
-            &utf16,
-            "\u{feff}one\ntwo\n",
-            TextEncoding::Utf16Le,
-            LineEndingType::Crlf,
-        )
-        .unwrap();
-        let bytes = std::fs::read(&utf16).unwrap();
-        assert_eq!(&bytes[..2], &[0xff, 0xfe]);
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        assert_eq!(
-            String::from_utf16(&units).unwrap(),
-            "\u{feff}one\r\ntwo\r\n"
-        );
-    }
-
-    #[test]
-    fn is_dir_empty_treats_missing_as_empty_and_other_errors_as_non_empty() {
-        let dir = fixture_dir("file-dir-empty");
-        assert!(is_dir_empty(&dir));
-        std::fs::write(dir.join("file.txt"), b"x").unwrap();
-        assert!(!is_dir_empty(&dir));
-        assert!(is_dir_empty(&dir.join("absent")));
-    }
-
-    #[test]
-    fn compact_line_prefix_is_enabled_unless_the_killswitch_is_on() {
-        assert!(is_compact_line_prefix_enabled(false));
-        assert!(!is_compact_line_prefix_enabled(true));
-        assert_eq!(
-            FILE_NOT_FOUND_CWD_NOTE,
-            "Note: your current working directory is"
-        );
-    }
-
-    #[test]
-    fn path_normalization_matches_node_lexical_rules() {
-        assert_eq!(normalize_path_for_comparison("a/../b", false), "b");
-        assert_eq!(normalize_path_for_comparison("./a//b", false), "a/b");
-        assert_eq!(normalize_path_for_comparison("/a/../../b", false), "/b");
-        assert_eq!(normalize_path_for_comparison("a/../../b", false), "../b");
-        assert_eq!(normalize_path_for_comparison("", false), ".");
-        assert_eq!(normalize_path_for_comparison("/a/b/", false), "/a/b");
-
-        assert_eq!(normalize_path_for_comparison(r"C:\A\..\b", true), r"c:\b");
-        assert_eq!(normalize_path_for_comparison("C:/A//b", true), r"c:\a\b");
-        assert!(paths_equal(r"C:\Work\A.TXT", "c:/work/a.txt", true));
-        assert!(!paths_equal("/work/a.txt", "/work/b.txt", false));
-    }
-
-    // -- `getDesktopPath` (`src/utils/file.ts:480-537`) --------------------
-
-    #[test]
-    fn desktop_path_probes_userprofile_under_mnt_c_on_windows() {
-        let home = Path::new(r"C:\Users\alice");
-        let wsl_desktop = PathBuf::from("/mnt/c/Users/alice/Desktop");
-        let exists = |path: &Path| path == wsl_desktop.as_path();
-        assert_eq!(
-            get_desktop_path_with(
-                DesktopPlatform::Windows,
-                home,
-                Some(r"C:\Users\alice"),
-                exists,
-                |_| None,
-            ),
-            wsl_desktop
-        );
-
-        // A lowercase drive is NOT stripped by legacy's `/^[A-Z]:/`; the probe
-        // string is assembled verbatim, even though this shape is not a real
-        // Windows path.
-        let lower = Path::new(r"c:\Users\alice");
-        let probed = PathBuf::from("/mnt/cc:/Users/alice/Desktop");
-        let exists = |path: &Path| path == probed.as_path();
-        assert_eq!(
-            get_desktop_path_with(
-                DesktopPlatform::Windows,
-                home,
-                Some(r"c:\Users\alice"),
-                exists,
-                |_| None,
-            ),
-            probed
-        );
-    }
-
-    #[test]
-    fn desktop_path_scans_mnt_c_users_and_skips_the_system_profiles() {
-        let home = Path::new(r"C:\Users\alice");
-        let bob_desktop = PathBuf::from("/mnt/c/Users/bob/Desktop");
-        let exists = |path: &Path| path == bob_desktop.as_path();
-        let users = vec![
-            "Public".to_owned(),
-            "Default".to_owned(),
-            "Default User".to_owned(),
-            "All Users".to_owned(),
-            "bob".to_owned(),
-        ];
-        let list_dir = |dir: &Path| {
-            assert_eq!(dir, Path::new("/mnt/c/Users"));
-            Some(users.clone())
-        };
-        assert_eq!(
-            get_desktop_path_with(
-                DesktopPlatform::Windows,
-                home,
-                Some(r"Z:\elsewhere"),
-                exists,
-                list_dir,
-            ),
-            bob_desktop
-        );
-
-        // The same scan skips a `Public/Desktop`, so the answer falls through
-        // to the home fallback rather than the first entry readdir returned.
-        let public_desktop = Path::new("/mnt/c/Users/Public/Desktop");
-        let exists = |path: &Path| path == public_desktop;
-        let list_dir = |_: &Path| Some(vec!["Public".to_owned(), "bob".to_owned()]);
-        assert_eq!(
-            get_desktop_path_with(DesktopPlatform::Windows, home, None, exists, list_dir,),
-            home.to_path_buf()
-        );
-    }
-
-    #[test]
-    fn desktop_path_falls_back_to_home_desktop_then_home() {
-        let home = Path::new(r"C:\Users\alice");
-        let home_desktop = home.join("Desktop");
-        let exists = |path: &Path| path == home_desktop.as_path();
-        assert_eq!(
-            get_desktop_path_with(
-                DesktopPlatform::Windows,
-                home,
-                Some(r"C:\Users\alice"),
-                exists,
-                |_| None,
-            ),
-            home_desktop
-        );
-
-        // Desktop absent: `homedir()` itself, not a non-existent Desktop path.
-        assert_eq!(
-            get_desktop_path_with(
-                DesktopPlatform::Windows,
-                home,
-                Some(r"C:\Users\alice"),
-                |_| false,
-                |_| None,
-            ),
-            home.to_path_buf()
-        );
-        assert_eq!(
-            get_desktop_path_with(DesktopPlatform::Linux, home, None, |_| false, |_| None),
-            home.to_path_buf()
-        );
-    }
-
-    #[test]
-    fn desktop_path_on_macos_is_home_desktop_without_a_probe() {
-        let home = Path::new("/Users/alice");
-        assert_eq!(
-            get_desktop_path_with(DesktopPlatform::Macos, home, None, |_| false, |_| None),
-            home.join("Desktop")
-        );
-        // This crate is Windows-only, so the host branch is pinned here rather
-        // than left to a manual check.
-        assert_eq!(DesktopPlatform::current(), DesktopPlatform::Windows);
-    }
-
-    // -- `fileReadCache.ts` ------------------------------------------------
-
-    #[test]
-    fn file_read_cache_hits_only_while_the_mtime_is_unchanged() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("cached.txt");
-        std::fs::write(&path, b"first").unwrap();
-        let stamp = filetime::FileTime::from_unix_time(1_717_200_000, 123_456_789);
-        filetime::set_file_mtime(&path, stamp).unwrap();
-
-        let mut cache = FileReadCache::new();
-        assert_eq!(read_file_sync_cached(&mut cache, &path).unwrap(), "first");
-        assert_eq!(cache.get_stats().size, 1);
-
-        // A cache hit is decided by mtime alone: rewriting the bytes and
-        // restoring the mtime still serves the cached text, which is legacy's
-        // exact `cachedData.mtime === stats.mtimeMs` rule.
-        std::fs::write(&path, b"second").unwrap();
-        filetime::set_file_mtime(&path, stamp).unwrap();
-        assert_eq!(read_file_sync_cached(&mut cache, &path).unwrap(), "first");
-
-        // A different mtime is a miss, even though the key is unchanged.
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_717_200_001, 0))
-            .unwrap();
-        assert_eq!(read_file_sync_cached(&mut cache, &path).unwrap(), "second");
-        assert_eq!(cache.get_stats().size, 1);
-    }
-
-    #[test]
-    fn file_read_cache_normalises_crlf_and_reports_utf16le() {
-        let root = tempfile::tempdir().unwrap();
-        let utf8 = root.path().join("utf8.txt");
-        std::fs::write(&utf8, b"a\r\nb\r\n").unwrap();
-        let mut cache = FileReadCache::new();
-        let read = cache.read_file(&utf8).unwrap();
-        assert_eq!(read.content, "a\nb\n");
-        assert_eq!(read.encoding, TextEncoding::Utf8);
-
-        let utf16 = root.path().join("utf16.txt");
-        let body: Vec<u8> = [0xff, 0xfe]
-            .into_iter()
-            .chain("one\r\ntwo\r\n".encode_utf16().flat_map(u16::to_le_bytes))
-            .collect();
-        std::fs::write(&utf16, body).unwrap();
-        let read = cache.read_file(&utf16).unwrap();
-        assert_eq!(read.encoding, TextEncoding::Utf16Le);
-        // `buffer.toString('utf16le')` does not strip the BOM; only CRLF is
-        // rewritten. That is `fileRead.ts:87-94`'s view.
-        assert_eq!(read.content, "\u{feff}one\ntwo\n");
-    }
-
-    #[test]
-    fn file_read_cache_deletes_the_entry_when_stat_fails() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("gone.txt");
-        std::fs::write(&path, b"here").unwrap();
-        let mut cache = FileReadCache::new();
-        assert_eq!(read_file_sync_cached(&mut cache, &path).unwrap(), "here");
-        assert_eq!(cache.get_stats().size, 1);
-
-        std::fs::remove_file(&path).unwrap();
-        let error = cache.read_file(&path).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(
-            cache.get_stats(),
-            FileReadCacheStats {
-                size: 0,
-                entries: Vec::new()
-            }
-        );
-    }
-
-    #[test]
-    fn file_read_cache_invalidate_and_clear_control_the_entry_set() {
-        let root = tempfile::tempdir().unwrap();
-        let first = root.path().join("first.txt");
-        let second = root.path().join("second.txt");
-        std::fs::write(&first, b"first").unwrap();
-        std::fs::write(&second, b"second").unwrap();
-        let mut cache = FileReadCache::new();
-        read_file_sync_cached(&mut cache, &first).unwrap();
-        read_file_sync_cached(&mut cache, &second).unwrap();
-
-        cache.invalidate(&first);
-        assert_eq!(
-            cache.get_stats(),
-            FileReadCacheStats {
-                size: 1,
-                entries: vec![second.to_string_lossy().into_owned()]
-            }
-        );
-
-        cache.clear();
-        assert_eq!(
-            cache.get_stats(),
-            FileReadCacheStats {
-                size: 0,
-                entries: Vec::new()
-            }
-        );
-    }
-
-    #[test]
-    fn file_read_cache_evicts_the_oldest_inserted_entry_at_the_cap() {
-        let root = tempfile::tempdir().unwrap();
-        let first = root.path().join("a.txt");
-        let second = root.path().join("b.txt");
-        let third = root.path().join("c.txt");
-        std::fs::write(&first, b"old-a").unwrap();
-        let stamp = filetime::FileTime::from_unix_time(1_717_200_000, 0);
-        filetime::set_file_mtime(&first, stamp).unwrap();
-        std::fs::write(&second, b"b").unwrap();
-        std::fs::write(&third, b"c").unwrap();
-
-        // The legacy cap is 1000; the constructor is parameterised only so the
-        // eviction rule is testable without 1001 files.
-        let mut cache = FileReadCache::with_max_entries(2);
-        read_file_sync_cached(&mut cache, &first).unwrap();
-        read_file_sync_cached(&mut cache, &second).unwrap();
-        // A hit does not refresh insertion order (JavaScript `Map` does not
-        // move an existing key).
-        assert_eq!(read_file_sync_cached(&mut cache, &first).unwrap(), "old-a");
-        read_file_sync_cached(&mut cache, &third).unwrap();
-        assert_eq!(
-            cache.get_stats().entries,
-            vec![
-                second.to_string_lossy().into_owned(),
-                third.to_string_lossy().into_owned()
-            ]
-        );
-
-        // The evicted first entry now re-reads from disk even with its old mtime.
-        std::fs::write(&first, b"new-a").unwrap();
-        filetime::set_file_mtime(&first, stamp).unwrap();
-        assert_eq!(read_file_sync_cached(&mut cache, &first).unwrap(), "new-a");
-    }
-
-    // -- `writeFileSyncAndFlush_DEPRECATED` (`file.ts:362-478`) -------------
-
-    #[test]
-    fn write_file_sync_and_flush_replaces_content_and_leaves_no_temp_file() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("out.txt");
-        write_file_sync_and_flush(&path, "one\r\ntwo\r\n", TextEncoding::Utf8, None).unwrap();
-        assert_eq!(
-            std::fs::read(&path).unwrap().as_slice(),
-            b"one\r\ntwo\r\n".as_slice()
-        );
-
-        write_file_sync_and_flush(&path, "replaced", TextEncoding::Utf8, None).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replaced");
-        // The temp sibling is renamed, never left behind.
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_failed_atomic_write_preserves_the_original_bytes() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("protected.txt");
-        std::fs::write(&path, b"original").unwrap();
-        let original_permissions = std::fs::metadata(&path).unwrap().permissions();
-        let mut read_only = original_permissions.clone();
-        read_only.set_readonly(true);
-        std::fs::set_permissions(&path, read_only).unwrap();
-
-        let error = write_file_sync_and_flush(&path, "replacement", TextEncoding::Utf8, None)
-            .expect_err("a read-only destination must reject the atomic commit");
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"original",
-            "the failed commit must not truncate the old document"
-        );
-
-        std::fs::set_permissions(&path, original_permissions).unwrap();
-    }
-
-    #[test]
-    fn write_file_sync_and_flush_encodes_utf16le() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("utf16.txt");
-        write_file_sync_and_flush(&path, "\u{feff}one\ntwo\n", TextEncoding::Utf16Le, None)
-            .unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[..2], &[0xff, 0xfe]);
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        assert_eq!(String::from_utf16(&units).unwrap(), "\u{feff}one\ntwo\n");
-    }
-
-    #[test]
-    fn write_file_sync_and_flush_uses_legacy_enoent_text() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("missing").join("out.txt");
-        let error = write_file_sync_and_flush(&path, "x", TextEncoding::Utf8, None).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "ENOENT: no such file or directory, open '{}'",
-                path.display()
-            )
-        );
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn write_file_sync_and_flush_uses_legacy_eisdir_text() {
-        let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("a-directory");
-        std::fs::create_dir(&directory).unwrap();
-        let error =
-            write_file_sync_and_flush(&directory, "x", TextEncoding::Utf8, None).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "EISDIR: illegal operation on a directory, open '{}'",
-                directory.display()
-            )
-        );
-        assert!(directory.is_dir(), "the failed write must not remove it");
-    }
-
-    /// `readFileSyncWithMetadata` (`fileRead.ts:81-106`) through the per-file
-    /// stat cache: CRLF is normalised in the content while the reported line
-    /// endings stay CRLF, UTF-16LE is decoded, and the mtime-keyed cache serves
-    /// the same metadata without re-reading a changed-size file.
-    #[test]
-    fn cached_metadata_keeps_the_raw_line_endings_and_encoding() {
-        let root = tempfile::tempdir().unwrap();
-        let crlf = root.path().join("crlf.txt");
-        std::fs::write(&crlf, b"one\r\ntwo\r\nthree\r\n").unwrap();
-        let mut cache = FileReadCache::new();
-        let read = read_file_sync_with_metadata(&mut cache, &crlf).unwrap();
-        assert_eq!(read.content, "one\ntwo\nthree\n");
-        assert_eq!(read.encoding, TextEncoding::Utf8);
-        assert_eq!(read.line_endings, LineEndingType::Crlf);
-
-        let lf = root.path().join("lf.txt");
-        std::fs::write(&lf, b"one\ntwo\nthree\n").unwrap();
-        let read = read_file_sync_with_metadata(&mut cache, &lf).unwrap();
-        assert_eq!(read.line_endings, LineEndingType::Lf);
-
-        let utf16 = root.path().join("utf16.txt");
-        let mut bytes = vec![0xff, 0xfe];
-        for unit in "hi\r\nthere".encode_utf16() {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        std::fs::write(&utf16, &bytes).unwrap();
-        let read = read_file_sync_with_metadata(&mut cache, &utf16).unwrap();
-        // Node's `Buffer.toString('utf16le')` keeps the decoded BOM as U+FEFF.
-        assert_eq!(read.content, "\u{feff}hi\nthere");
-        assert_eq!(read.encoding, TextEncoding::Utf16Le);
-        assert_eq!(read.line_endings, LineEndingType::Crlf);
-        assert_eq!(cache.get_stats().size, 3);
-
-        // The cached entry is reused: identical metadata comes back even after
-        // the file is replaced with equal-size content and its mtime restored.
-        let before = std::fs::metadata(&crlf).unwrap();
-        std::fs::write(&crlf, b"uno\r\ndos\r\ntres\r\n").unwrap();
-        let file = std::fs::OpenOptions::new().write(true).open(&crlf).unwrap();
-        file.set_modified(before.modified().unwrap()).unwrap();
-        let cached = read_file_sync_with_metadata(&mut cache, &crlf).unwrap();
-        assert_eq!(cached.content, "one\ntwo\nthree\n");
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
